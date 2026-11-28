@@ -492,6 +492,22 @@ describe("retirement list failure diagnostics", () => {
       && typeof projectedId === "string" && !serializedDiagnostic.includes(projectedId)).toBe(true)
   })
 
+  it("classifies replacement IDs after redaction and rejects ambiguous projected rows", () => {
+    const replacementTaskId = "subagent-48273164-2059-4873-8942-123456789013"
+    const projectedId = prepareLifecycleValue(replacementTaskId).safe
+    expect(typeof projectedId === "string" && projectedId !== replacementTaskId).toBe(true)
+
+    const redactedOnly = retirementListTaskDiagnostic({ tasks: [{ taskId: projectedId, status: "completed" }] }, replacementTaskId)
+    expect(redactedOnly).toEqual({ shape: "tasks_array", idMatch: "redacted_only", status: "completed" })
+    const ambiguous = retirementListTaskDiagnostic({ tasks: [
+      { taskId: projectedId, status: "completed" }, { taskId: projectedId, status: "running" },
+    ] }, replacementTaskId)
+    expect(ambiguous).toEqual({ shape: "tasks_array", idMatch: "ambiguous", status: "ambiguous" })
+    const serialized = JSON.stringify({ redactedOnly, ambiguous })
+    expect(!serialized.includes(replacementTaskId)
+      && typeof projectedId === "string" && !serialized.includes(projectedId)).toBe(true)
+  })
+
   it("reports exact identity, malformed shapes, and unknown statuses only through closed values", () => {
     expect(retirementListTaskDiagnostic({ tasks: [{ taskId: "task-1", status: "running" }] }, "task-1"))
       .toEqual({ shape: "tasks_array", idMatch: "exact", status: "running" })
@@ -15855,6 +15871,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let preRetirementGuards: {
       acceptedPlanMatchesReplacement: boolean | null
       replacementHeld: boolean | null
+      replacementListShape: RetirementListDiagnosticShape
+      replacementListIdMatch: RetirementListIdMatch
+      replacementListStatus: RetirementListStatus
       replacementListedPresent: boolean | null
       replacementListedStatus: "not_checked" | "missing" | "other" | "queued" | "running" | "retrying" | "waiting" | "waiting_for_user" | "completed" | "failed" | "interrupted" | "cancelled" | "closed"
       replacementListedRunning: boolean | null
@@ -15867,6 +15886,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       seattleHeld: boolean | null
     } = {
       acceptedPlanMatchesReplacement: null, replacementHeld: null, replacementListedPresent: null,
+      replacementListShape: "not_checked", replacementListIdMatch: "not_checked", replacementListStatus: "not_checked",
       replacementListedStatus: "not_checked", replacementListedRunning: null,
       persistedGraphUnique: null, persistedGraphRevisionMatches: null, retirementToolAvailable: null,
       seattleTaskMatchesOriginalLease: null, seattleLeaseStillLive: null, noSeattleDescendants: null, seattleHeld: null,
@@ -16005,8 +16025,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               yield { type: "completed", finishReason: "tool_calls" }
               return
             }
-            const listing = record(latestToolResult(request, postPlanListCallId))
+            const rawListing = latestToolResult(request, postPlanListCallId)
+            const listing = record(rawListing)
             const listedTasks = Array.isArray(listing?.tasks) ? listing.tasks.map(record) : []
+            const replacementListDiagnostic = retirementListTaskDiagnostic(rawListing, replacement.taskId)
             const persistedGraph = await pool!.query<{ revision: number }>(
               `SELECT item."revision" FROM "agent_items" AS item
                JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
@@ -16016,6 +16038,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
                  AND session."userId" = $5 AND turn."userId" = $5 LIMIT 2`,
               [taskGraphItemId(rootTaskId), value.sessionId, value.turnId, rootTaskId, value.userId])
             preRetirementGuards.replacementHeld = dublinHeld
+            preRetirementGuards.replacementListShape = replacementListDiagnostic.shape
+            preRetirementGuards.replacementListIdMatch = replacementListDiagnostic.idMatch
+            preRetirementGuards.replacementListStatus = replacementListDiagnostic.status
             const listedReplacement = listedTasks.find(task => task?.taskId === replacement.taskId)
             const listedReplacementStatus = listedReplacement?.status
             const safeListedStatuses = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user",
