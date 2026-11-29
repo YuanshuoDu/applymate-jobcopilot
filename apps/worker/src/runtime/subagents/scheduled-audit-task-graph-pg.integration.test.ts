@@ -772,7 +772,7 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
   })
 
   it("rejects Gate without approval rows, items, or events after the internal Prepare Resume writer changes its fallback", async () => {
-    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 2, selectedJobCount: 1 })
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 2, scoutCount: 2, selectedJobCount: 1 })
     fixtureUsers.push(fixture.ids.userId)
     const targetJob = fixture.jobRecords.find(job => !fixture.selectedJobIds.includes(job.id))
     if (!targetJob) throw new Error("scheduled Gate fixture has no unselected Prepare writer Job")
@@ -792,7 +792,7 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
   })
 
   it("commits the Gate receipt before the internal Prepare Resume writer proceeds", async () => {
-    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 2, selectedJobCount: 1 })
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 2, scoutCount: 2, selectedJobCount: 1 })
     fixtureUsers.push(fixture.ids.userId)
     const targetJob = fixture.jobRecords.find(job => !fixture.selectedJobIds.includes(job.id))
     if (!targetJob) throw new Error("scheduled Gate fixture has no unselected Prepare writer Job")
@@ -823,7 +823,7 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
   })
 
   it("rejects Gate without approval rows, items, or events after the internal session-tailoring writer changes its fallback", async () => {
-    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 2, selectedJobCount: 1 })
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 2, scoutCount: 2, selectedJobCount: 1 })
     fixtureUsers.push(fixture.ids.userId)
     const targetJob = fixture.jobRecords.find(job => !fixture.selectedJobIds.includes(job.id))
     if (!targetJob) throw new Error("scheduled Gate fixture has no unselected session-tailoring Job")
@@ -842,7 +842,7 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
   })
 
   it("commits the Gate receipt before the internal session-tailoring writer proceeds", async () => {
-    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 2, selectedJobCount: 1 })
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 2, scoutCount: 2, selectedJobCount: 1 })
     fixtureUsers.push(fixture.ids.userId)
     const targetJob = fixture.jobRecords.find(job => !fixture.selectedJobIds.includes(job.id))
     if (!targetJob) throw new Error("scheduled Gate fixture has no unselected session-tailoring Job")
