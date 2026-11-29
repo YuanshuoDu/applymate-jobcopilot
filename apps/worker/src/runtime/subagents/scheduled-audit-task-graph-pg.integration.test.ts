@@ -902,13 +902,17 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
     fixtureUsers.push(fixture.ids.userId)
     const sourceJob = fixture.jobRecords.find(job => job.id === fixture.selectedJobIds[0])
     if (!sourceJob) throw new Error("scheduled Gate fixture has no selected source Job")
+    await seedScheduledAuditAgentConfig(fixture)
+    await seedScheduledAuditByokSettings(fixture)
+    await pool!.query(`UPDATE "sub_agent_tasks" SET "budgetSnapshot"=$2::jsonb, "outputTokenReservationVersion"=1 WHERE "id"=$1`,
+      [fixture.ids.rootTaskId, JSON.stringify({ limits: { maxOutputTokens: 64 } })])
     const selectedResumeId = `scheduled-gate-resume-${fixture.ids.turnId}`
     const tailorInputResumeId = await seedTailorResumeInput(fixture)
     await pool!.query(`UPDATE "Resume" SET "isDefault"=false WHERE "id"=$1 AND "userId"=$2`,
       [selectedResumeId, fixture.ids.userId])
     let tailorWriter: Promise<Response> | undefined
     let writerWasBlockedByGate = false
-    const response = await setupFetcher(fixture, { useReservedQualityReview: true,
+    const response = await setupFetcher(fixture, { useReservedQualityReview: true, useStoredAiSettings: true,
       beforeSecondGateReceiptFence: async transactionClient => {
         if (!transactionClient || !pool) throw new Error("scheduled Gate receipt transaction is unavailable")
         const queryRawUnsafe = Reflect.get(transactionClient, "$queryRawUnsafe", transactionClient)
