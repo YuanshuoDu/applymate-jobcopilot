@@ -14,6 +14,7 @@ import { personaEvidenceContext } from '@/lib/persona-evidence'
 import { hasEffectiveEntitlement } from '@/lib/entitlements'
 import type { ApplicationAuditFinding } from '@/lib/types'
 import { requireLegacyPolicy } from '@/lib/agent/policy/legacy'
+import { acquireSourceMaterialFence } from '@/lib/agent/source-material-fence'
 import { auditJobBasisHash, auditMaterialBasisHash, readAuditOperation, registerAuditOperation, staleAuditOperation } from '@/lib/application-audit-operation'
 import { AuditMaterialBusyError, lockApplicationAuditMaterials, withApplicationAuditLock } from '@/lib/application-audit-transaction'
 
@@ -259,21 +260,25 @@ export async function POST(req: NextRequest, { params }: Params) {
       return err('The correction could not be confirmed. Refresh and review the latest resume.', 503)
     }
   } else {
-    adapted = await db.resume.create({
-      data: {
-      userId:          prep.userId,
-      name:            `Tailored for ${job.company} - ${job.role}`,
-      content:         adaptedContent as Prisma.InputJsonValue,
-      templateId:      sourceResume.templateId ?? null,
-      templateOptions: sourceResume.templateOptions ?? undefined,
-      isDefault:       false,
-      directionId:     sourceResume.directionId ?? null,
-      kind:            'adapted',
-      parentResumeId:  sourceResume.id,
-      targetJobId:     job.id,
-      origin:          'ai-adapted',
-      basicsDetached:  sourceResume.basicsDetached ?? false,
-    },
+    adapted = await db.$transaction(async tx => {
+      // Do not change the default/latest source selected by Analyze and Gate while their fence is held.
+      await acquireSourceMaterialFence(tx, [prep.userId])
+      return tx.resume.create({
+        data: {
+          userId: prep.userId,
+          name: `Tailored for ${job.company} - ${job.role}`,
+          content: adaptedContent as Prisma.InputJsonValue,
+          templateId: sourceResume.templateId ?? null,
+          templateOptions: sourceResume.templateOptions ?? undefined,
+          isDefault: false,
+          directionId: sourceResume.directionId ?? null,
+          kind: 'adapted',
+          parentResumeId: sourceResume.id,
+          targetJobId: job.id,
+          origin: 'ai-adapted',
+          basicsDetached: sourceResume.basicsDetached ?? false,
+        },
+      })
     })
   }
 
