@@ -626,12 +626,7 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
     expect(response.gateHttpFailures()).toEqual(expect.arrayContaining([
       expect.objectContaining({ status: 409, errorCode: "scheduled_pipeline_turn_stale" }),
     ]))
-    const approvals = await pool!.query(`SELECT "id" FROM "agent_approvals" WHERE "userId"=$1 AND "sessionId"=$2
-      AND "turnId"=$3 AND "type"='review_application'`, [fixture.ids.userId, fixture.ids.sessionId, fixture.ids.turnId])
-    const projectedItems = await pool!.query(`SELECT "id" FROM "agent_items" WHERE "sessionId"=$1 AND "turnId"=$2
-      AND "type"='approval_request'`, [fixture.ids.sessionId, fixture.ids.turnId])
-    expect(approvals.rows).toHaveLength(0)
-    expect(projectedItems.rows).toHaveLength(0)
+    await expectNoGateApprovalWrites(fixture)
   })
 
   it("rejects Gate after the production Job writer changes source between preflight and policy", async () => {
@@ -676,12 +671,7 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
     const current = await pool!.query<{ description: string }>(
       `SELECT "description" FROM "Job" WHERE "id"=$1 AND "userId"=$2`, [sourceJob.id, fixture.ids.userId])
     expect(current.rows[0]?.description).toBe(`${sourceJob.description ?? ""} refreshed during Gate`)
-    const approvals = await pool!.query(`SELECT "id" FROM "agent_approvals" WHERE "userId"=$1 AND "sessionId"=$2
-      AND "turnId"=$3 AND "type"='review_application'`, [fixture.ids.userId, fixture.ids.sessionId, fixture.ids.turnId])
-    const projectedItems = await pool!.query(`SELECT "id" FROM "agent_items" WHERE "sessionId"=$1 AND "turnId"=$2
-      AND "type"='approval_request'`, [fixture.ids.sessionId, fixture.ids.turnId])
-    expect(approvals.rows).toHaveLength(0)
-    expect(projectedItems.rows).toHaveLength(0)
+    await expectNoGateApprovalWrites(fixture)
   })
 
   it("rejects Gate after the authenticated audit-apply writer changes the selected Resume", async () => {
@@ -720,12 +710,7 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
     }))
     const content = debugRecord(currentResume?.content)
     expect(content?.summary).toBe("Supported summary after audit repair.")
-    const approvals = await pool!.query(`SELECT "id" FROM "agent_approvals" WHERE "userId"=$1 AND "sessionId"=$2
-      AND "turnId"=$3 AND "type"='review_application'`, [fixture.ids.userId, fixture.ids.sessionId, fixture.ids.turnId])
-    const projectedItems = await pool!.query(`SELECT "id" FROM "agent_items" WHERE "sessionId"=$1 AND "turnId"=$2
-      AND "type"='approval_request'`, [fixture.ids.sessionId, fixture.ids.turnId])
-    expect(approvals.rows).toHaveLength(0)
-    expect(projectedItems.rows).toHaveLength(0)
+    await expectNoGateApprovalWrites(fixture)
   })
 
   it("rejects Gate after tailored Resume creation changes its latest-source fallback", async () => {
@@ -763,12 +748,7 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
     expect(response.gateHttpFailures()).toEqual(expect.arrayContaining([
       expect.objectContaining({ status: 409, errorCode: "scheduled_pipeline_source_changed" }),
     ]))
-    const approvals = await pool!.query(`SELECT "id" FROM "agent_approvals" WHERE "userId"=$1 AND "sessionId"=$2
-      AND "turnId"=$3 AND "type"='review_application'`, [fixture.ids.userId, fixture.ids.sessionId, fixture.ids.turnId])
-    const projectedItems = await pool!.query(`SELECT "id" FROM "agent_items" WHERE "sessionId"=$1 AND "turnId"=$2
-      AND "type"='approval_request'`, [fixture.ids.sessionId, fixture.ids.turnId])
-    expect(approvals.rows).toHaveLength(0)
-    expect(projectedItems.rows).toHaveLength(0)
+    await expectNoGateApprovalWrites(fixture)
   })
 
   it("rejects Gate without approval rows, items, or events after the internal Prepare Resume writer changes its fallback", async () => {
@@ -813,7 +793,19 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
         expect(await adaptedResumeCount(fixture, targetJob.id)).toBe(0)
       } })
     const gate = await executeGateReceipt(fixture, response)
-    if (!writer) throw new Error("Gate receipt did not start the internal Prepare writer")
+    if (!writer) {
+      const taskStateRow = debugRecord(await taskState(gate.gateTaskId))
+      const outcome = debugRecord(gate.outcome)
+      const statuses = ["queued", "running", "completed", "failed", "interrupted", "waiting_for_dependency", "waiting_for_user"]
+      throw new Error(`Gate receipt did not start the internal Prepare writer: ${JSON.stringify({
+        outcomeStatus: debugSafeEnum(outcome?.status, statuses),
+        taskStatus: debugSafeEnum(taskStateRow?.status, statuses),
+        taskFailureCode: diagnosticWorkerErrorCode(taskStateRow?.failureReason),
+        gateReceiptFenceAssertions: response.gateReceiptFenceAssertions(),
+        gateCalls: response.gateCalls(),
+        gateHttpFailures: response.gateHttpFailures(),
+      })}`)
+    }
     await writer
 
     expect(debugRecord(gate.outcome)?.status).toBe("completed")
@@ -862,7 +854,19 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
         expect(await adaptedResumeCount(fixture, targetJob.id)).toBe(0)
       } })
     const gate = await executeGateReceipt(fixture, response)
-    if (!writer) throw new Error("Gate receipt did not start the internal session-tailoring writer")
+    if (!writer) {
+      const taskStateRow = debugRecord(await taskState(gate.gateTaskId))
+      const outcome = debugRecord(gate.outcome)
+      const statuses = ["queued", "running", "completed", "failed", "interrupted", "waiting_for_dependency", "waiting_for_user"]
+      throw new Error(`Gate receipt did not start the internal session-tailoring writer: ${JSON.stringify({
+        outcomeStatus: debugSafeEnum(outcome?.status, statuses),
+        taskStatus: debugSafeEnum(taskStateRow?.status, statuses),
+        taskFailureCode: diagnosticWorkerErrorCode(taskStateRow?.failureReason),
+        gateReceiptFenceAssertions: response.gateReceiptFenceAssertions(),
+        gateCalls: response.gateCalls(),
+        gateHttpFailures: response.gateHttpFailures(),
+      })}`)
+    }
     await writer
 
     expect(debugRecord(gate.outcome)?.status).toBe("completed")
