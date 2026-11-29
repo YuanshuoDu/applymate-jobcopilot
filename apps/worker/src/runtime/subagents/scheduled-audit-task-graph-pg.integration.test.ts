@@ -944,7 +944,19 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
     const gateTaskId = await findTaskId("scheduled_taskgraph_gate", fixture.ids.rootTaskId)
     runner = startRunner(fixture, response.fetcher)
     const gateOutcome = await dispatchAndWait(runner, gateTaskId, fixture.ids.sessionId)
-    if (!tailorWriter) throw new Error("scheduled Gate receipt did not start the tailor-resume writer")
+    if (!tailorWriter) {
+      const task = debugRecord(await taskState(gateTaskId))
+      const outcome = debugRecord(gateOutcome)
+      const enumValues = ["queued", "running", "completed", "failed", "interrupted", "waiting_for_dependency", "waiting_for_user"]
+      throw new Error(`scheduled Gate receipt did not start the tailor-resume writer: ${JSON.stringify({
+        outcomeStatus: debugSafeEnum(outcome?.status, enumValues),
+        taskStatus: debugSafeEnum(task?.status, enumValues),
+        taskFailureCode: diagnosticWorkerErrorCode(task?.failureReason),
+        gateReceiptFenceAssertions: response.gateReceiptFenceAssertions(),
+        gateCalls: response.gateCalls(),
+        gateHttpFailures: response.gateHttpFailures(),
+      })}`)
+    }
     const tailorResponse = await tailorWriter
     expect(debugRecord(gateOutcome)?.status).toBe("completed")
     expect(response.gateReceiptFenceAssertions()).toBeGreaterThanOrEqual(2)
