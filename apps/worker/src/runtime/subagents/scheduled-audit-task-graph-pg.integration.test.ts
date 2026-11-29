@@ -733,17 +733,18 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
     fixtureUsers.push(fixture.ids.userId)
     const sourceJob = fixture.jobRecords.find(job => job.id === fixture.selectedJobIds[0])
     if (!sourceJob) throw new Error("scheduled Gate fixture has no selected source Job")
-    const baseResumeId = `scheduled-gate-resume-${fixture.ids.turnId}`
+    const selectedResumeId = `scheduled-gate-resume-${fixture.ids.turnId}`
+    const tailorInputResumeId = await seedTailorResumeInput(fixture)
     await pool!.query(`UPDATE "Resume" SET "isDefault"=false WHERE "id"=$1 AND "userId"=$2`,
-      [baseResumeId, fixture.ids.userId])
+      [selectedResumeId, fixture.ids.userId])
     const response = await setupFetcher(fixture)
-    const tailored = await createFixtureTailoredResume(fixture, sourceJob.id, baseResumeId)
+    const tailored = await createFixtureTailoredResume(fixture, sourceJob.id, tailorInputResumeId)
     expect(tailored.status).toBe(200)
     const adapted = debugRecord(await response.webDatabase.resume.findFirst({
       where: { userId: fixture.ids.userId, targetJobId: sourceJob.id, kind: "adapted" },
       orderBy: { createdAt: "desc" }, select: { id: true, isDefault: true, parentResumeId: true },
     }))
-    expect(adapted).toMatchObject({ isDefault: false, parentResumeId: baseResumeId })
+    expect(adapted).toMatchObject({ isDefault: false, parentResumeId: tailorInputResumeId })
 
     const commandPort = createPgTaskGraphCommandPort(pool as never), waitPort = createPgDurableWaitPort(pool!)
     const continuation = createScheduledAutomationGateContinuation({ pool: pool as never, commandPort, waitPort,
@@ -901,9 +902,10 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
     fixtureUsers.push(fixture.ids.userId)
     const sourceJob = fixture.jobRecords.find(job => job.id === fixture.selectedJobIds[0])
     if (!sourceJob) throw new Error("scheduled Gate fixture has no selected source Job")
-    const baseResumeId = `scheduled-gate-resume-${fixture.ids.turnId}`
+    const selectedResumeId = `scheduled-gate-resume-${fixture.ids.turnId}`
+    const tailorInputResumeId = await seedTailorResumeInput(fixture)
     await pool!.query(`UPDATE "Resume" SET "isDefault"=false WHERE "id"=$1 AND "userId"=$2`,
-      [baseResumeId, fixture.ids.userId])
+      [selectedResumeId, fixture.ids.userId])
     let tailorWriter: Promise<Response> | undefined
     let writerWasBlockedByGate = false
     const response = await setupFetcher(fixture, { useReservedQualityReview: true,
@@ -916,7 +918,7 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
         if (typeof blockerPid !== "number" || !Number.isSafeInteger(blockerPid) || blockerPid < 1) {
           throw new Error("scheduled Gate receipt backend PID is invalid")
         }
-        tailorWriter = createFixtureTailoredResume(fixture, sourceJob.id, baseResumeId)
+        tailorWriter = createFixtureTailoredResume(fixture, sourceJob.id, tailorInputResumeId)
         void tailorWriter.catch(() => undefined)
         await waitForScheduledGateSourceFenceWaiters(blockerPid, 1)
         const before = await response.webDatabase.resume.findFirst({
@@ -5022,6 +5024,15 @@ async function createFixtureTailoredResume(fixture: Fixture, jobId: string, resu
   return route.POST(new Request(`http://scheduled-audit-fixture.invalid/api/jobs/${jobId}/tailor-resume`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ resumeId }),
   }), { params: Promise.resolve({ id: jobId }) })
+}
+
+async function seedTailorResumeInput(fixture: Fixture): Promise<string> {
+  const resumeId = `scheduled-tailor-input-${fixture.ids.turnId}`
+  await pool!.query(`INSERT INTO "Resume" ("id", "userId", "name", "content", "kind", "origin", "isDefault", "createdAt", "updatedAt")
+    VALUES ($1, $2, 'Fixture Tailor Input', $3::jsonb, 'base', 'manual', false,
+      CURRENT_TIMESTAMP - INTERVAL '1 day', CURRENT_TIMESTAMP - INTERVAL '1 day')`,
+  [resumeId, fixture.ids.userId, JSON.stringify({ summary: "Grounded fixture summary for a route-level tailor request" })])
+  return resumeId
 }
 
 async function cleanupFixtureUsers(): Promise<void> {
