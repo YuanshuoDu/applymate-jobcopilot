@@ -32,7 +32,7 @@ import { createScheduledGateChildExecutor } from "./scheduled-gate-child-runtime
 import { createScheduledAuditChildExecutor } from "./scheduled-audit-child-runtime.js"
 import { createScheduledGatePrepareFixture } from "./scheduled-gate-prepare-pg-runner.fixture.js"
 import { parseScheduledGateTaskEnvelope, scheduledGatePreparedJobIds } from "./scheduled-gate-contract.js"
-import { scheduledGateRootActions } from "./scheduled-gate-prepare-pg-resume.fixture.js"
+import { scheduledGateRootActions, SCHEDULED_GATE_BASE_RESUME } from "./scheduled-gate-prepare-pg-resume.fixture.js"
 import { parseScheduledAuditReport, SCHEDULED_AUDIT_NODE_CRITERIA, SCHEDULED_AUDIT_NODE_GOAL, SCHEDULED_AUDIT_TASK_TYPE,
   SCHEDULED_AUDIT_TEMPLATE_ID } from "./scheduled-audit-contract.js"
 import { SCHEDULED_POST_GATE_PLAN_REQUIRED_FEEDBACK, SCHEDULED_POST_GATE_PLAN_REQUIRED_INSTRUCTION } from "./scheduled-post-gate-contract.js"
@@ -769,6 +769,168 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
       AND "type"='approval_request'`, [fixture.ids.sessionId, fixture.ids.turnId])
     expect(approvals.rows).toHaveLength(0)
     expect(projectedItems.rows).toHaveLength(0)
+  })
+
+  it("rejects Gate without approval rows, items, or events after the internal Prepare Resume writer changes its fallback", async () => {
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 2, selectedJobCount: 1 })
+    fixtureUsers.push(fixture.ids.userId)
+    const targetJob = fixture.jobRecords.find(job => !fixture.selectedJobIds.includes(job.id))
+    if (!targetJob) throw new Error("scheduled Gate fixture has no unselected Prepare writer Job")
+    const baseResumeId = await prepareNoDefaultResumeFallback(fixture)
+    const task = await seedPrepareWriterTask(fixture, targetJob.id)
+    await seedGateReceiptRequirements(fixture)
+    mockInternalResumeWriterDependencies()
+    const response = await setupFetcher(fixture, { prepareWriterModelResponse: JSON.stringify(SCHEDULED_GATE_BASE_RESUME),
+      useReservedQualityReview: true, useStoredAiSettings: true })
+    await runInternalPrepareResumeWriter(fixture, targetJob, baseResumeId, task.updatedAt)
+
+    await expect(executeGateReceipt(fixture, response)).rejects.toThrow("Subagent lease was fenced")
+    expect(response.gateHttpFailures()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ status: 409, errorCode: "scheduled_pipeline_source_changed" }),
+    ]))
+    await expectNoGateApprovalWrites(fixture)
+  })
+
+  it("commits the Gate receipt before the internal Prepare Resume writer proceeds", async () => {
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 2, selectedJobCount: 1 })
+    fixtureUsers.push(fixture.ids.userId)
+    const targetJob = fixture.jobRecords.find(job => !fixture.selectedJobIds.includes(job.id))
+    if (!targetJob) throw new Error("scheduled Gate fixture has no unselected Prepare writer Job")
+    const baseResumeId = await prepareNoDefaultResumeFallback(fixture)
+    const task = await seedPrepareWriterTask(fixture, targetJob.id)
+    await seedGateReceiptRequirements(fixture)
+    mockInternalResumeWriterDependencies()
+    let writer: Promise<unknown> | undefined
+    let writerBlockedByGate = false
+    const response = await setupFetcher(fixture, { prepareWriterModelResponse: JSON.stringify(SCHEDULED_GATE_BASE_RESUME),
+      useReservedQualityReview: true, useStoredAiSettings: true,
+      beforeSecondGateReceiptFence: async transactionClient => {
+        const blockerPid = await transactionBackendPid(transactionClient)
+        writer = runInternalPrepareResumeWriter(fixture, targetJob, baseResumeId, task.updatedAt)
+        void writer.catch(() => undefined)
+        await waitForScheduledGateSourceFenceWaiters(blockerPid, 1)
+        writerBlockedByGate = true
+        expect(await adaptedResumeCount(fixture, targetJob.id)).toBe(0)
+      } })
+    const gate = await executeGateReceipt(fixture, response)
+    if (!writer) throw new Error("Gate receipt did not start the internal Prepare writer")
+    await writer
+
+    expect(debugRecord(gate.outcome)?.status).toBe("completed")
+    expect(writerBlockedByGate).toBe(true)
+    expect(await assertPersistedGateApprovalWitnesses(pool!, fixture, gate.gateTaskId)).toHaveLength(1)
+    expect(await adaptedResumeCount(fixture, targetJob.id)).toBe(1)
+  })
+
+  it("rejects Gate without approval rows, items, or events after the internal session-tailoring writer changes its fallback", async () => {
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 2, selectedJobCount: 1 })
+    fixtureUsers.push(fixture.ids.userId)
+    const targetJob = fixture.jobRecords.find(job => !fixture.selectedJobIds.includes(job.id))
+    if (!targetJob) throw new Error("scheduled Gate fixture has no unselected session-tailoring Job")
+    const baseResumeId = await prepareNoDefaultResumeFallback(fixture)
+    await seedGateReceiptRequirements(fixture)
+    mockInternalResumeWriterDependencies()
+    const response = await setupFetcher(fixture, { sessionTailoringModelResponse: JSON.stringify(SCHEDULED_GATE_BASE_RESUME),
+      useReservedQualityReview: true, useStoredAiSettings: true })
+    await runInternalSessionTailoringResumeWriter(fixture, targetJob.id, baseResumeId)
+
+    await expect(executeGateReceipt(fixture, response)).rejects.toThrow("Subagent lease was fenced")
+    expect(response.gateHttpFailures()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ status: 409, errorCode: "scheduled_pipeline_source_changed" }),
+    ]))
+    await expectNoGateApprovalWrites(fixture)
+  })
+
+  it("commits the Gate receipt before the internal session-tailoring writer proceeds", async () => {
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 2, selectedJobCount: 1 })
+    fixtureUsers.push(fixture.ids.userId)
+    const targetJob = fixture.jobRecords.find(job => !fixture.selectedJobIds.includes(job.id))
+    if (!targetJob) throw new Error("scheduled Gate fixture has no unselected session-tailoring Job")
+    const baseResumeId = await prepareNoDefaultResumeFallback(fixture)
+    await seedGateReceiptRequirements(fixture)
+    mockInternalResumeWriterDependencies()
+    let writer: Promise<unknown> | undefined
+    let writerBlockedByGate = false
+    const response = await setupFetcher(fixture, { sessionTailoringModelResponse: JSON.stringify(SCHEDULED_GATE_BASE_RESUME),
+      useReservedQualityReview: true, useStoredAiSettings: true,
+      beforeSecondGateReceiptFence: async transactionClient => {
+        const blockerPid = await transactionBackendPid(transactionClient)
+        writer = runInternalSessionTailoringResumeWriter(fixture, targetJob.id, baseResumeId)
+        void writer.catch(() => undefined)
+        await waitForScheduledGateSourceFenceWaiters(blockerPid, 1)
+        writerBlockedByGate = true
+        expect(await adaptedResumeCount(fixture, targetJob.id)).toBe(0)
+      } })
+    const gate = await executeGateReceipt(fixture, response)
+    if (!writer) throw new Error("Gate receipt did not start the internal session-tailoring writer")
+    await writer
+
+    expect(debugRecord(gate.outcome)?.status).toBe("completed")
+    expect(writerBlockedByGate).toBe(true)
+    expect(await assertPersistedGateApprovalWitnesses(pool!, fixture, gate.gateTaskId)).toHaveLength(1)
+    expect(await adaptedResumeCount(fixture, targetJob.id)).toBe(1)
+  })
+
+  it("rejects Gate skip after the internal session-tailoring writer changes its fallback", async () => {
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!)
+    fixtureUsers.push(fixture.ids.userId)
+    const sourceJob = fixture.jobRecords.find(job => job.id === fixture.selectedJobIds[0])
+    if (!sourceJob) throw new Error("scheduled Gate fixture has no selected skip Job")
+    await prepareNoDefaultResumeFallback(fixture)
+    const alternateBaseId = await seedTailorResumeInput(fixture)
+    const task = await seedPrepareWriterTask(fixture, sourceJob.id)
+    const probe = await scheduledGateSkipProbe(fixture)
+    mockInternalResumeWriterDependencies()
+    await setupFetcher(fixture, { sessionTailoringModelResponse: JSON.stringify({
+      summary: "Grounded fixture summary for a route-level tailor request",
+    }) })
+    await runInternalSessionTailoringResumeWriter(fixture, sourceJob.id, alternateBaseId)
+
+    const skipError = await probe.skip(sourceJob.id).then(() => null, error => error)
+    expect(probe.isSourceChanged(skipError)).toBe(true)
+    const taskState = await pool!.query<{ status: string; checkpoint: string | null }>(
+      `SELECT "status", "checkpoint" FROM "application_tasks" WHERE "id"=$1 AND "userId"=$2`, [task.id, fixture.ids.userId])
+    expect(taskState.rows).toEqual([{ status: "analyzing", checkpoint: "match_analysis" }])
+    await expectNoGateApprovalWrites(fixture)
+  })
+
+  it("commits Gate skip before the internal Prepare Resume writer can persist", async () => {
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!)
+    fixtureUsers.push(fixture.ids.userId)
+    const sourceJob = fixture.jobRecords.find(job => job.id === fixture.selectedJobIds[0])
+    if (!sourceJob) throw new Error("scheduled Gate fixture has no selected Prepare Job")
+    const baseResumeId = await prepareNoDefaultResumeFallback(fixture)
+    const task = await seedPrepareWriterTask(fixture, sourceJob.id)
+    const priorResumeCount = await adaptedResumeCount(fixture, sourceJob.id)
+    const probe = await scheduledGateSkipProbe(fixture)
+    mockInternalResumeWriterDependencies()
+    await setupFetcher(fixture, { prepareWriterModelResponse: JSON.stringify(SCHEDULED_GATE_BASE_RESUME) })
+    const skipEntered = testBarrier(), releaseSkip = testBarrier()
+    let blockerPid = 0
+    const sourceHooks = {
+      acquireFence: async (transaction: unknown, userId: string) => {
+        await probe.sourceHooks.acquireFence(transaction, userId)
+        blockerPid = await transactionBackendPid(transaction)
+        skipEntered.release()
+        await releaseSkip.promise
+      },
+      validateSource: probe.sourceHooks.validateSource,
+    }
+    const skip = probe.skip(sourceJob.id, sourceHooks)
+    await waitForBarrier(skipEntered, "Gate skip did not acquire the source fence")
+    const writer = runInternalPrepareResumeWriter(fixture, sourceJob, baseResumeId, task.updatedAt)
+    void writer.catch(() => undefined)
+    await waitForScheduledGateSourceFenceWaiters(blockerPid, 1)
+    expect(await adaptedResumeCount(fixture, sourceJob.id)).toBe(priorResumeCount)
+    releaseSkip.release()
+    await expect(skip).resolves.toBe(true)
+    await writer
+
+    const currentTask = await pool!.query<{ status: string; checkpoint: string | null }>(
+      `SELECT "status", "checkpoint" FROM "application_tasks" WHERE "id"=$1 AND "userId"=$2`, [task.id, fixture.ids.userId])
+    expect(currentTask.rows).toEqual([{ status: "skipped", checkpoint: "below_match_threshold" }])
+    expect(await adaptedResumeCount(fixture, sourceJob.id)).toBe(priorResumeCount)
+    await expectNoGateApprovalWrites(fixture)
   })
 
   it("holds the source fence through Gate receipt commit while the production Job writer waits", async () => {
@@ -2870,7 +3032,7 @@ async function stopRunner(): Promise<void> {
 }
 async function setupFetcher(fixture: Fixture, options: { useReservedQualityReview?: boolean; useStoredAiSettings?: boolean;
   beforeSecondGateReceiptFence?: (transactionClient: unknown) => Promise<void>; beforeGatePolicy?: () => Promise<void>; beforeGateRpc?: () => Promise<void>;
-  gateRpcConnectionProbe?: GateRpcConnectionProbe } = {}) {
+  gateRpcConnectionProbe?: GateRpcConnectionProbe; prepareWriterModelResponse?: string; sessionTailoringModelResponse?: string } = {}) {
   if (options.useReservedQualityReview) vi.doMock(scheduledGateQualityReviewPath, async importOriginal => importOriginal())
   else vi.doMock(scheduledGateQualityReviewPath, () => ({ reviewApplicationQuality: async () => ({ kind: "unavailable" }) }))
   const customRoleLookups: CustomAgentRoleLookup[] = []
@@ -2942,11 +3104,16 @@ async function setupFetcher(fixture: Fixture, options: { useReservedQualityRevie
           inputTokens: 21, outputTokens: 8, provider: "minimax", model: "MiniMax-M3" }
       } }),
     estimateAiCostUsd: () => 0.0001,
-    modelChat: vi.fn(async (_messages: unknown, config: unknown) => {
+    modelChat: vi.fn(async (messages: unknown, config: unknown) => {
       const feature = debugRecord(config)?.usageFeatureKey
       if (typeof feature === "string" && feature.startsWith("custom_")) customModelCalls.push(feature)
+      const prompt = Array.isArray(messages) ? debugRecord(messages[0])?.content : null
+      if (typeof prompt === "string" && options.prepareWriterModelResponse
+        && prompt.includes("Tailor this resume for the target job.")) return { text: options.prepareWriterModelResponse }
+      if (typeof prompt === "string" && options.sessionTailoringModelResponse
+        && prompt.includes("You are the ApplyMate Writer.")) return { text: options.sessionTailoringModelResponse }
       return { text: "fixture model response" }
-    }) }))
+    }), parseAiJson: (value: string) => JSON.parse(value), stripFences: (value: string) => value }))
   const constraintFunctions = await vi.importActual<{ tailoringConstraints(job: unknown, config: unknown): unknown }>("@/lib/agent/stages/prepare")
   const artifactHashes = await vi.importActual<{ hashArtifactConstraints(value: unknown): string }>("@/lib/agent/artifacts/hash")
   if (options.useReservedQualityReview || options.beforeSecondGateReceiptFence) vi.doMock(scheduledGateStagePath, async importOriginal => {
@@ -5037,6 +5204,150 @@ async function createFixtureTailoredResume(fixture: Fixture, jobId: string, resu
   return route.POST(new Request(`http://scheduled-audit-fixture.invalid/api/jobs/${jobId}/tailor-resume`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ resumeId }),
   }), { params: Promise.resolve({ id: jobId }) })
+}
+
+function mockInternalResumeWriterDependencies(): void {
+  vi.doMock("@/lib/persona", () => ({ buildPersona: async () => "Fixture persona" }))
+  vi.doMock("@/lib/persona-evidence", () => ({ personaEvidenceContext: async () => "",
+    retrievePersonaEvidence: async () => [] }))
+}
+
+async function prepareNoDefaultResumeFallback(fixture: Fixture): Promise<string> {
+  const baseResumeId = `scheduled-gate-resume-${fixture.ids.turnId}`
+  const base = await pool!.query<{ id: string }>(`UPDATE "Resume" SET "isDefault"=false,
+      "createdAt"=CURRENT_TIMESTAMP - INTERVAL '10 minutes'
+    WHERE "id"=$1 AND "userId"=$2 AND "kind"='base' RETURNING "id"`, [baseResumeId, fixture.ids.userId])
+  if (base.rows.length !== 1) throw new Error("scheduled Gate base Resume is unavailable")
+  await pool!.query(`UPDATE "Resume" SET "createdAt"=(SELECT "createdAt" FROM "Resume" WHERE "id"=$1) - INTERVAL '1 millisecond'
+    WHERE "userId"=$2 AND "kind"='adapted'`, [baseResumeId, fixture.ids.userId])
+  const state = await pool!.query<{ id: string; hasDefault: boolean }>(`SELECT
+      (SELECT "id" FROM "Resume" WHERE "userId"=$1 ORDER BY "createdAt" DESC, "id" DESC LIMIT 1) AS "id",
+      EXISTS(SELECT 1 FROM "Resume" WHERE "userId"=$1 AND "isDefault"=true) AS "hasDefault"`, [fixture.ids.userId])
+  if (state.rows[0]?.id !== baseResumeId || state.rows[0]?.hasDefault !== false) {
+    throw new Error("scheduled Gate no-default Resume baseline is invalid")
+  }
+  return baseResumeId
+}
+
+async function seedPrepareWriterTask(fixture: Fixture, jobId: string): Promise<{ id: string; updatedAt: Date | string }> {
+  const inserted = await pool!.query<{ id: string; updatedAt: Date | string }>(`INSERT INTO "application_tasks"
+    ("id", "userId", "jobId", "sessionId", "status", "checkpoint", "createdAt", "updatedAt")
+    VALUES ($1, $2, $3, $4, 'analyzing', 'match_analysis', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING "id", "updatedAt"`,
+  [`scheduled-internal-prepare-${randomUUID()}`, fixture.ids.userId, jobId, fixture.ids.sessionId])
+  const task = inserted.rows[0]
+  if (!task) throw new Error("scheduled internal Prepare task was not inserted")
+  return task
+}
+
+async function runInternalPrepareResumeWriter(fixture: Fixture, job: Fixture["jobRecords"][number],
+  baseResumeId: string, taskUpdatedAt: Date | string): Promise<unknown> {
+  const web = await vi.importActual<{ runPrepare(scoredJobs: unknown[], context: unknown, options?: unknown): Promise<unknown> }>(
+    "@/lib/agent/stages/prepare")
+  const resumeRow = await pool!.query<{ id: string; name: string; content: unknown; templateId: string | null;
+    templateOptions: unknown; directionId: string | null; basicsDetached: boolean }>(`SELECT "id", "name", "content", "templateId",
+      "templateOptions", "directionId", "basicsDetached" FROM "Resume" WHERE "id"=$1 AND "userId"=$2`, [baseResumeId, fixture.ids.userId])
+  const resume = resumeRow.rows[0]
+  if (!resume) throw new Error("scheduled internal Prepare base Resume was not found")
+  const analysisFenceAt = taskUpdatedAt instanceof Date ? taskUpdatedAt.toISOString() : new Date(taskUpdatedAt).toISOString()
+  const scoredJob = { job: { ...job, coverLetter: null }, score: 90, matchedKeywords: ["TypeScript"],
+    missingKeywords: [], recommendation: "Review this match after tailoring.", analysisFenceAt }
+  const context = {
+    userId: fixture.ids.userId, sessionId: fixture.ids.sessionId,
+    agentCfg: { minMatchScore: 70, autoCoverLetter: false, coverTone: "professional", throttleMs: 0,
+      targetRoles: ["Software Engineer"], targetLocations: ["Dublin"], excludeCompanies: [], priorityCompanies: [],
+      dailyLimit: 10, autoApply: false, requireApproval: true, useTailoredCV: true, model: "MiniMax-M3" },
+    roleConfigs: { writer: { enabled: false } }, resumeText: JSON.stringify(resume.content), resumeContent: resume.content,
+    defaultResume: { id: resume.id, name: resume.name, templateId: resume.templateId, templateOptions: resume.templateOptions,
+      directionId: resume.directionId, basicsDetached: resume.basicsDetached },
+    aiConfig: { provider: "minimax", model: "MiniMax-M3", apiKey: "fixture-key" }, autonomous: false, emit: () => undefined,
+  }
+  return web.runPrepare([scoredJob], context)
+}
+
+async function runInternalSessionTailoringResumeWriter(fixture: Fixture, jobId: string, baseResumeId: string): Promise<unknown> {
+  const web = await vi.importActual<{ tailorResumeForAgent(input: unknown): Promise<unknown> }>("@/lib/agent/resume-tailoring")
+  return web.tailorResumeForAgent({ userId: fixture.ids.userId, resumeId: baseResumeId, jobId,
+    aiConfig: { provider: "minimax", model: "MiniMax-M3", apiKey: "fixture-key" } })
+}
+
+async function seedGateReceiptRequirements(fixture: Fixture): Promise<void> {
+  await seedScheduledAuditAgentConfig(fixture)
+  await seedScheduledAuditByokSettings(fixture)
+  await pool!.query(`UPDATE "sub_agent_tasks" SET "budgetSnapshot"=$2::jsonb, "outputTokenReservationVersion"=1 WHERE "id"=$1`,
+    [fixture.ids.rootTaskId, JSON.stringify({ limits: { maxOutputTokens: 64 } })])
+}
+
+async function executeGateReceipt(fixture: Fixture, response: Awaited<ReturnType<typeof setupFetcher>>):
+  Promise<{ gateTaskId: string; outcome: unknown }> {
+  const commandPort = createPgTaskGraphCommandPort(pool as never), waitPort = createPgDurableWaitPort(pool!)
+  const continuation = createScheduledAutomationGateContinuation({ pool: pool as never, commandPort, waitPort,
+    nativeQuestionWaitEnabled: false, fetcher: response.fetcher })
+  const wait = await continuation({ owner: fixture.owner,
+    executionOwner: fixture.turnExecutionOwner as TurnExecutionOwnerFence, attestation: fixture.attestation,
+    handoff: fixture.handoff, prepareProof: fixture.prepareProof, scheduledWaitId: fixture.prepareChoiceWaitId,
+    finalStepId: fixture.rootQuestionStepId, recoveryStepId: fixture.rootQuestionStepId,
+    signal: new AbortController().signal })
+  if (wait.status !== "waiting_for_dependency") throw new Error("scheduled Gate wait missing")
+  const gateTaskId = await findTaskId("scheduled_taskgraph_gate", fixture.ids.rootTaskId)
+  runner = startRunner(fixture, response.fetcher)
+  return { gateTaskId, outcome: await dispatchAndWait(runner, gateTaskId, fixture.ids.sessionId) }
+}
+
+async function transactionBackendPid(transactionClient: unknown): Promise<number> {
+  if (!transactionClient || typeof transactionClient !== "object") throw new Error("scheduled Gate transaction is unavailable")
+  const queryRawUnsafe = Reflect.get(transactionClient, "$queryRawUnsafe", transactionClient)
+  if (typeof queryRawUnsafe !== "function") throw new Error("scheduled Gate transaction cannot read its backend PID")
+  const rows = await Reflect.apply(queryRawUnsafe, transactionClient, ["SELECT pg_backend_pid()::int AS pid"])
+  const pid = Array.isArray(rows) ? debugRecord(rows[0])?.pid : undefined
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid < 1) {
+    throw new Error("scheduled Gate transaction backend PID is invalid")
+  }
+  return pid
+}
+
+async function scheduledGateSkipProbe(fixture: Fixture) {
+  const gateSource = await vi.importActual<{
+    acquireScheduledTaskGraphGateSourceFence(tx: unknown, userId: string, ownerUserId: string): Promise<void>
+    assertScheduledTaskGraphGateSourcesCurrent(tx: unknown, input: { owner: Fixture["owner"]; jobId: string }): Promise<void>
+  }>("@/lib/agent/scheduled-taskgraph-gate-source")
+  const sourceHooks = {
+    acquireFence: (tx: unknown, userId: string) => gateSource.acquireScheduledTaskGraphGateSourceFence(tx, userId, fixture.ids.userId),
+    validateSource: (tx: unknown, jobId: string) => gateSource.assertScheduledTaskGraphGateSourcesCurrent(tx,
+      { owner: fixture.owner, jobId }),
+  }
+  const control = await vi.importActual<{
+    skipApplicationForGate(input: { userId: string; jobId: string; sessionId: string; checkpoint: "below_match_threshold";
+      owner: { turnId: string; executionAttempt: { id: string; attemptCount: number }; sourceHooks: typeof sourceHooks } }): Promise<boolean>
+  }>("@/lib/agent/application-control")
+  const analysis = await vi.importActual<{ isAnalyzeSourceChangedError(error: unknown): boolean }>("@/lib/agent/stages/analyze-model-input")
+  return {
+    sourceHooks,
+    isSourceChanged: analysis.isAnalyzeSourceChangedError,
+    skip(jobId: string, hooks: typeof sourceHooks = sourceHooks) {
+      return control.skipApplicationForGate({ userId: fixture.ids.userId, jobId, sessionId: fixture.ids.sessionId,
+        checkpoint: "below_match_threshold", owner: { turnId: fixture.ids.turnId,
+          executionAttempt: { id: fixture.executionOwner.executionId, attemptCount: fixture.executionOwner.executionAttemptCount },
+          sourceHooks: hooks } })
+    },
+  }
+}
+
+async function adaptedResumeCount(fixture: Fixture, jobId: string): Promise<number> {
+  const rows = await pool!.query<{ count: number }>(`SELECT COUNT(*)::int AS count FROM "Resume"
+    WHERE "userId"=$1 AND "targetJobId"=$2 AND "kind"='adapted' AND "origin"='ai-adapted'`, [fixture.ids.userId, jobId])
+  return rows.rows[0]?.count ?? 0
+}
+
+async function expectNoGateApprovalWrites(fixture: Fixture): Promise<void> {
+  const [approvals, items, events] = await Promise.all([
+    pool!.query<{ count: number }>(`SELECT COUNT(*)::int AS count FROM "agent_approvals" WHERE "userId"=$1
+      AND "sessionId"=$2 AND "turnId"=$3 AND "type"='review_application'`, [fixture.ids.userId, fixture.ids.sessionId, fixture.ids.turnId]),
+    pool!.query<{ count: number }>(`SELECT COUNT(*)::int AS count FROM "agent_items" WHERE "sessionId"=$1 AND "turnId"=$2
+      AND "type"='approval_request'`, [fixture.ids.sessionId, fixture.ids.turnId]),
+    pool!.query<{ count: number }>(`SELECT COUNT(*)::int AS count FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2
+      AND "type"='approval.requested'`, [fixture.ids.sessionId, fixture.ids.turnId]),
+  ])
+  expect([approvals.rows[0]?.count, items.rows[0]?.count, events.rows[0]?.count]).toEqual([0, 0, 0])
 }
 
 async function seedTailorResumeInput(fixture: Fixture): Promise<string> {
