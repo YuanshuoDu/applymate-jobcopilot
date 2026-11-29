@@ -2,10 +2,8 @@ import type pg from "pg"
 import { canonicalJson, redactSensitiveText } from "@jobcopilot/shared"
 import { parseCognitiveAgendaReceipt } from "../turns/cognitive-agenda-receipt.js"
 import { steeringReconciliationId, steeringReconciliationRevision, steeringReconciliationSequence, validSteeringReconciliationScope, STEERING_RECONCILIATION_MAX_UNRESOLVED_INPUTS,
-  STEERING_RECONCILIATION_BRANCH_REPAIR_SCHEMA_VERSION, STEERING_RECONCILIATION_FAILED_BRANCH_REPAIR_SCHEMA_VERSION,
-  STEERING_RECONCILIATION_OPERATIONAL_FAILURE_SCHEMA_VERSION,
-  type SteeringReconciliationPendingInput, type SteeringReconciliationScope,
-  type SteeringReconciliationState } from "./steering-reconciliation-contract.js"
+  STEERING_RECONCILIATION_BRANCH_REPAIR_SCHEMA_VERSION, STEERING_RECONCILIATION_FAILED_BRANCH_REPAIR_SCHEMA_VERSION, STEERING_RECONCILIATION_OPERATIONAL_FAILURE_SCHEMA_VERSION,
+  type SteeringReconciliationPendingInput, type SteeringReconciliationScope, type SteeringReconciliationState } from "./steering-reconciliation-contract.js"
 import { lockTaskGraphScope } from "./task-graph-pg-state.js"
 import { taskGraphItemId } from "./task-graph-snapshot.js"
 import { readSteeringReconciliationHistory } from "./steering-reconciliation-history.js"

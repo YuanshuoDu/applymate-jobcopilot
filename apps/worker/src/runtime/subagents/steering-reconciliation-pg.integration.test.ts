@@ -131,13 +131,33 @@ async function insertEvent(input: { id: string; sequence: number; type: string; 
     input.causationId ?? null, input.idempotencyKey, JSON.stringify(input.payload)])
 }
 function acceptedEventPayload(input: { inputId: string; itemId: string; clientMessageId: string; delivery: "steer" | "follow_up";
-  disposition: "started" | "steered" | "queued_follow_up" | "duplicate" | "interrupted" }): unknown {
-  const safe = redactAgentEvent({ type: "input.accepted", body: "", routing: { sessionId: ids.session, turnId: ids.turn, itemId: input.itemId,
-    taskId: null, actor: "user", correlationId: ids.turn, causationId: null, outboxTopic: "agent.session.event" }, data: {
+  disposition: "started" | "steered" | "queued_follow_up" | "duplicate" | "interrupted"; sessionId?: string; turnId?: string }): unknown {
+  const sessionId = input.sessionId ?? ids.session, turnId = input.turnId ?? ids.turn
+  const safe = redactAgentEvent({ type: "input.accepted", body: "", routing: { sessionId, turnId, itemId: input.itemId,
+    taskId: null, actor: "user", correlationId: turnId, causationId: null, outboxTopic: "agent.session.event" }, data: {
     inputId: input.inputId, clientMessageId: input.clientMessageId, delivery: input.delivery, source: "user", disposition: input.disposition,
   } }).data
   if (!safe || typeof safe !== "object" || Array.isArray(safe)) throw new Error("steering reconciliation fixture accepted event was not safe")
   return safe
+}
+async function insertScopedSteer(input: { userId: string; sessionId: string; turnId: string; text: string; inputId: string; clientMessageId: string }): Promise<bigint> {
+  const itemId = randomUUID(), eventId = randomUUID(), parts = [{ type: "text" as const, text: input.text }]
+  const content = { parts, clientMessageId: input.clientMessageId, source: "user", disposition: "steered" }
+  const allocated = await adminPool!.query<{ sequence: string }>(`UPDATE "agent_sessions" SET "eventSequence" = "eventSequence" + 1
+    WHERE "id" = $1 AND "userId" = $2 RETURNING "eventSequence"::text AS "sequence"`, [input.sessionId, input.userId])
+  const sequence = BigInt(allocated.rows[0]?.sequence ?? "0")
+  if (sequence < 1n) throw new Error("could not allocate mixed-input acceptance sequence")
+  await adminPool!.query(`INSERT INTO "agent_items" ("id", "sessionId", "turnId", "type", "status", "phase", "revision", "content", "startedAt", "completedAt", "createdAt", "updatedAt")
+    VALUES ($1, $2, $3, 'user_message', 'completed', 'commentary', 0, $4::jsonb, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+  [itemId, input.sessionId, input.turnId, JSON.stringify(content)])
+  await adminPool!.query(`INSERT INTO "agent_events" (${EVENT_COLUMNS}) VALUES ($1, $2, $3, $4, NULL, $5, 'input.accepted', 'user', $3, NULL, $6, $7::jsonb)`,
+    [eventId, input.sessionId, input.turnId, itemId, sequence.toString(), `agent-command:${input.clientMessageId}`,
+      JSON.stringify(acceptedEventPayload({ inputId: input.inputId, itemId, clientMessageId: input.clientMessageId,
+        delivery: "steer", disposition: "steered", sessionId: input.sessionId, turnId: input.turnId }))])
+  await adminPool!.query(`INSERT INTO "agent_inputs" ("id", "sessionId", "targetTurnId", "userId", "clientMessageId", "delivery", "status", "content", "acceptedSequence")
+    VALUES ($1, $2, $3, $4, $5, 'steer', 'accepted', $6::jsonb, $7::bigint)`,
+  [input.inputId, input.sessionId, input.turnId, input.userId, input.clientMessageId, JSON.stringify(parts), sequence.toString()])
+  return sequence
 }
 async function insertMessage(id: string, clientMessageId: string, sequence: number, delivery: "steer",
   consumedByStepId = id === ids.originalInput ? ids.originStep : sequence === 2 ? ids.keepStep : ids.consumeStep,
@@ -911,5 +931,110 @@ describePg("durable steering reconciliation PostgreSQL acceptance", () => {
       await client.query("ROLLBACK").catch(() => undefined)
       throw error
     } finally { client.release() }
+  })
+
+  it("keeps mixed free-text steering visible while the planner uses an independent current location proof", async () => {
+    const sessionId = `mixed-steer-session-${suffix}`, rootTaskId = `mixed-steer-root-${suffix}`
+    const objective = "Find software engineering roles in Seattle"
+    const freeText = "Keep the current location and focus on cybersecurity analytics with privacy engineering experience."
+    const requirements = { schemaVersion: "agent-harness.v2.objective-requirements.v2" as const,
+      requirements: [{ id: "candidate-location", check: { kind: "candidate_location_in" as const, locations: ["Seattle"] } }] }
+    await adminPool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+      VALUES ($1, $2, $3, 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, ids.user, objective])
+    const web = await createDisposableWebCommands(databaseUrl!)
+    const oldFlag = process.env.AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED
+    let started: WebStartResult | undefined
+    try {
+      process.env.AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED = "1"
+      started = await web.start({ sessionId, userId: ids.user, clientMessageId: `mixed-steer-start-${suffix}`,
+        source: "user", objective, content: [{ type: "text", text: objective }], verificationRequirements: requirements })
+      if (!started) throw new Error("ObjectiveStart did not return a mixed-steer fixture Turn")
+      const turnOwner = `mixed-steer-owner-${suffix}`, leaseExpiresAt = new Date(Date.now() + 10 * 60_000)
+      await adminPool!.query(`INSERT INTO "sub_agent_tasks" ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType", "status", "goal",
+          "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema", "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt", "updatedAt")
+        VALUES ($1, $2, $3, NULL, NULL, $4, 0, 'orchestrator', 'root', 'running', $5, '[]'::jsonb, '[]'::jsonb,
+          '["agent.plan","agent.reconcile"]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 1, 2, $6, $7, CURRENT_TIMESTAMP)`,
+      [rootTaskId, sessionId, started.turnId, `/${rootTaskId}`, objective, turnOwner, leaseExpiresAt])
+      await adminPool!.query(`UPDATE "sub_agent_tasks" SET "rootTaskId" = $1 WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3`,
+        [rootTaskId, sessionId, started.turnId])
+      const turn = await adminPool!.query<{ revision: number; input: unknown }>(`UPDATE "agent_turns" SET "rootTaskId" = $1,
+          "status" = 'in_progress', "leaseOwnerId" = $2, "leaseExpiresAt" = $3, "leaseStartedAt" = CURRENT_TIMESTAMP,
+          "leaseVersion" = 1, "updatedAt" = CURRENT_TIMESTAMP
+        WHERE "id" = $4 AND "sessionId" = $5 AND "userId" = $6 AND "status" = 'queued' RETURNING "revision", "input"`,
+      [rootTaskId, turnOwner, leaseExpiresAt, started.turnId, sessionId, ids.user])
+      expect(turn.rows).toHaveLength(1)
+      const accepted: WebLocationResult[] = []
+      for (const location of ["Dublin", "Berlin"] as const) {
+        const result = await web.acceptLocation({ schemaVersion: "agent-harness.v2.objective-location-steer.v1",
+          clientMessageId: `mixed-location-${location.toLowerCase()}-${suffix}`, expectedTurnId: started.turnId,
+          expectedRevision: turn.rows[0]!.revision, locations: [location], userId: ids.user, sessionId })
+        expect(result.disposition).toBe("steered")
+        accepted.push(result)
+      }
+      const ordinaryInputId = randomUUID()
+      const ordinarySequence = await insertScopedSteer({ userId: ids.user, sessionId, turnId: started.turnId,
+        inputId: ordinaryInputId, clientMessageId: `mixed-free-text-${suffix}`, text: freeText })
+      const scope = { userId: ids.user, sessionId, turnId: started.turnId, rootTaskId, parentTaskId: rootTaskId,
+        turnLeaseOwner: turnOwner, turnLeaseVersion: 1, parentLeaseOwner: turnOwner, parentAttemptCount: 1 }
+      const builder = new StepContextBuilder(createPgInputClaimStore(adminPool!, { userId: ids.user }), undefined, () => new Date(), scope)
+      const lease = { ownerId: turnOwner, leaseVersion: 1, now: new Date() }
+      const stepId = `mixed-steer-plan-${suffix}`, callId = `mixed-steer-plan-call-${suffix}`
+      await seedScopedStep({ id: stepId, sessionId, turnId: started.turnId, rootTaskId, ordinal: 0 })
+      const context = await builder.build({ scope: { userId: ids.user }, sessionId, turnId: started.turnId, taskId: rootTaskId,
+        stepId, rootInputId: started.inputId, lease,
+        snapshot: { system: [], profile: [], goal: { id: "objective", content: objective }, steerHistory: [],
+          businessRefs: [], toolObservations: [], taskGraphRevision: 0 } })
+      expect(context.consumedInputIds).toEqual(expect.arrayContaining([...accepted.map(result => result.inputId), ordinaryInputId]))
+      expect(context.inputThroughSequence).toBe(ordinarySequence)
+      expect(JSON.stringify(context.blocks)).toContain(freeText)
+
+      const locationContract = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2, role: "scout" as const,
+        criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte" as const, minimum: 1 } },
+          { id: "candidate-location", check: { kind: "candidate_location_in" as const, locations: ["berlin"] } }] }
+      const plan = { expectedRevision: 0, nodes: [{ key: "scout-current", templateId: "scout",
+        goal: "Find Berlin security analytics roles with privacy engineering experience",
+        successCriteria: ["Find Berlin roles matching cybersecurity analytics", "Include privacy engineering experience"],
+        dependsOn: [], verification: locationContract }] }
+      await seedScopedAgenda({ sessionId, turnId: started.turnId, rootTaskId, step: context, planRevision: 0 })
+      await seedScopedPlanCall({ sessionId, turnId: started.turnId, rootTaskId, stepId, callId,
+        userId: ids.user, ownerId: turnOwner, leaseVersion: 1, plan })
+      // The positive scheduler witness uses the admin fixture connection because
+      // appendAndSchedule creates a sub_agent_tasks row, while this suite's
+      // restricted Worker role intentionally has no INSERT grant on that table.
+      // Restricted-role denial/allowed-write behavior is covered by the cases above.
+      const port = createPgTaskGraphCommandPort(adminPool!)
+      const planRequirements = resolveRootTaskVerificationRequirements(turn.rows[0]!.input)
+      const result = await port.appendAndScheduleWithReconciliation!({ scope: { ...scope, stepId }, proposal: plan,
+        templates: TASK_GRAPH_TEMPLATES, verificationRequirements: planRequirements },
+      { scope: { ...scope, stepId }, decision: "revise", expectedRevision: 0, callId, rootInputId: started.inputId })
+      expect(result).toMatchObject({ status: "accepted", revision: 1, nodes: [{ key: "scout-current", status: "queued" }] })
+      const client = await adminPool!.connect()
+      try {
+        await client.query("BEGIN")
+        await client.query("SELECT set_config('app.user_id', $1, true)", [ids.user])
+        const reconciliation = await readSteeringReconciliationState(client, { ...scope, stepId })
+        const inputOrder = [...accepted.map(item => item.inputId), ordinaryInputId]
+        const expectedMembers = inputOrder.slice().sort()
+        expect(reconciliation.latestUserRevision?.acceptedSteerInputs?.map(member => member.id)).toEqual(inputOrder)
+        const receipt = await client.query<{ payload: unknown }>(`SELECT "payload" FROM "agent_events"
+          WHERE "sessionId" = $1 AND "turnId" = $2 AND "type" = $3 AND "payload"->>'stepId' = $4 LIMIT 2`,
+        [sessionId, started.turnId, STEERING_RECONCILIATION_EVENT_TYPE, stepId])
+        expect(receipt.rows).toHaveLength(1)
+        expect(record(receipt.rows[0]?.payload)?.steerInputIds).toEqual(expectedMembers)
+        const graph = await loadTaskGraph(client, { userId: ids.user, sessionId, turnId: started.turnId,
+          rootTaskId, parentTaskId: rootTaskId }, false, { includeSourceProvenance: true, currentStepId: stepId, currentStepAttempt: 1 })
+        expect(graph.snapshot?.nodes.map(node => node.key)).toEqual(["scout-current"])
+        expect(graph.sourceInputCheckpointByNodeKey?.get("scout-current")?.inputThroughSequence).toBe(ordinarySequence)
+        expect(graph.tasks.size).toBe(1)
+        await client.query("COMMIT")
+      } catch (error: unknown) {
+        await client.query("ROLLBACK").catch(() => undefined)
+        throw error
+      } finally { client.release() }
+    } finally {
+      await web.prisma.$disconnect()
+      if (oldFlag === undefined) delete process.env.AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED
+      else process.env.AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED = oldFlag
+    }
   })
 })
