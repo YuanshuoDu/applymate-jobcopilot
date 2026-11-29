@@ -26,7 +26,7 @@ import type { ProductionAgentFlags } from "../production-agent-flags.js"
 import type { ProductionWorkerBootstrap, createProductionWorkerBootstrap } from "../../queue/production-bootstrap.js"
 import { createAgentArtifactRepository, findCurrentDraftHeadWithClient, findReviewReceiptWithClient, type AgentArtifactTaskFence } from "../../db/agent-artifact-repo.js"
 import { createArtifactToolStore } from "../tools/artifact-tools.js"
-import { sanitizeLifecyclePreview } from "../tools/redaction.js"
+import { prepareLifecycleValue, sanitizeLifecyclePreview } from "../tools/redaction.js"
 import { createPgDurableWaitPort } from "./durable-wait-store.js"
 import { consumeDurableWaitOutcomes } from "./durable-wait-consumer.js"
 import { reconcileDurableWaits } from "./durable-wait-resolver.js"
@@ -420,6 +420,69 @@ async function createDisposableWebSteerService(connectionString: string): Promis
 
 type Fixture = { userId: string; sessionId: string; turnId: string; ownerId: string; suffix: string }
 type RecordValue = Record<string, unknown>
+
+type RetirementListDiagnosticShape = "not_checked" | "missing_or_null" | "non_object" | "tasks_missing" | "tasks_not_array" | "tasks_array"
+type RetirementListIdMatch = "not_checked" | "exact" | "redacted_only" | "missing" | "ambiguous"
+type RetirementListStatus = "not_checked" | "not_listed" | "ambiguous" | "other" | "queued" | "running" | "retrying"
+  | "waiting" | "waiting_for_user" | "completed" | "failed" | "interrupted" | "cancelled" | "closed"
+const RETIREMENT_LIST_TASK_STATUSES = new Set([
+  "queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed",
+])
+
+function retirementListTaskDiagnostic(value: unknown, expectedTaskId: string): {
+  shape: RetirementListDiagnosticShape
+  idMatch: RetirementListIdMatch
+  status: RetirementListStatus
+} {
+  if (value === null || value === undefined) return { shape: "missing_or_null", idMatch: "not_checked", status: "not_checked" }
+  const listing = record(value)
+  if (!listing) return { shape: "non_object", idMatch: "not_checked", status: "not_checked" }
+  if (!Object.hasOwn(listing, "tasks")) return { shape: "tasks_missing", idMatch: "not_checked", status: "not_checked" }
+  if (!Array.isArray(listing.tasks)) return { shape: "tasks_not_array", idMatch: "not_checked", status: "not_checked" }
+
+  const tasks = listing.tasks.map(record).filter((task): task is RecordValue => task !== null)
+  const exactMatches = tasks.filter(task => task.taskId === expectedTaskId)
+  const projectedId = prepareLifecycleValue(expectedTaskId).safe
+  const redactedMatches = typeof projectedId === "string" && projectedId !== expectedTaskId
+    ? tasks.filter(task => task.taskId === projectedId) : []
+  const matched = exactMatches.length === 1 ? exactMatches[0]
+    : exactMatches.length > 1 ? null
+      : redactedMatches.length === 1 ? redactedMatches[0] : null
+  const idMatch: RetirementListIdMatch = exactMatches.length > 1 || (exactMatches.length === 0 && redactedMatches.length > 1)
+    ? "ambiguous" : exactMatches.length === 1 ? "exact"
+      : redactedMatches.length === 1 ? "redacted_only" : "missing"
+  const status: RetirementListStatus = !matched
+    ? idMatch === "missing" ? "not_listed" : idMatch === "ambiguous" ? "ambiguous" : "not_checked"
+    : typeof matched.status === "string" && RETIREMENT_LIST_TASK_STATUSES.has(matched.status)
+      ? matched.status as RetirementListStatus : "other"
+  return { shape: "tasks_array", idMatch, status }
+}
+
+describe("retirement list failure diagnostics", () => {
+  it("identifies a task ID that matches only after lifecycle redaction without returning either ID", () => {
+    const taskId = "subagent-48273164-2059-4873-8942-123456789012"
+    const projectedId = prepareLifecycleValue(taskId).safe
+    expect(typeof projectedId === "string" && projectedId !== taskId).toBe(true)
+
+    const diagnostic = retirementListTaskDiagnostic({ tasks: [{ taskId: projectedId, status: "running" }] }, taskId)
+    expect(diagnostic).toEqual({ shape: "tasks_array", idMatch: "redacted_only", status: "running" })
+    const serialized = JSON.stringify(diagnostic)
+    expect(!serialized.includes(taskId) && typeof projectedId === "string" && !serialized.includes(projectedId)).toBe(true)
+  })
+
+  it("uses closed values for exact, missing, ambiguous, and malformed list entries", () => {
+    expect(retirementListTaskDiagnostic({ tasks: [{ taskId: "task-1", status: "running" }] }, "task-1"))
+      .toEqual({ shape: "tasks_array", idMatch: "exact", status: "running" })
+    expect(retirementListTaskDiagnostic({ tasks: [] }, "task-1"))
+      .toEqual({ shape: "tasks_array", idMatch: "missing", status: "not_listed" })
+    expect(retirementListTaskDiagnostic({ tasks: [{ taskId: "task-1" }, { taskId: "task-1" }] }, "task-1"))
+      .toEqual({ shape: "tasks_array", idMatch: "ambiguous", status: "ambiguous" })
+    expect(retirementListTaskDiagnostic({ tasks: [{ taskId: "task-1", status: "private" }] }, "task-1"))
+      .toEqual({ shape: "tasks_array", idMatch: "exact", status: "other" })
+    expect(retirementListTaskDiagnostic({ tasks: "invalid" }, "task-1"))
+      .toEqual({ shape: "tasks_not_array", idMatch: "not_checked", status: "not_checked" })
+  })
+})
 type TaskGraphItemRow = {
   id: string; sessionId: string; turnId: string; stepId: string | null; taskId: string | null
   type: string; status: string; phase: string | null; revision: number; content: RecordValue
@@ -16702,6 +16765,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let preRetirementGuards: {
       acceptedPlanMatchesReplacement: boolean | null
       replacementHeld: boolean | null
+      replacementSearchEmissionExactlyOne: boolean | null
+      replacementListShape: RetirementListDiagnosticShape
+      replacementListIdMatch: RetirementListIdMatch
+      replacementListStatus: RetirementListStatus
       replacementListedRunning: boolean | null
       persistedGraphUnique: boolean | null
       persistedGraphRevisionMatches: boolean | null
@@ -16712,6 +16779,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       seattleHeld: boolean | null
     } = {
       acceptedPlanMatchesReplacement: null, replacementHeld: null, replacementListedRunning: null,
+      replacementSearchEmissionExactlyOne: null, replacementListShape: "not_checked",
+      replacementListIdMatch: "not_checked", replacementListStatus: "not_checked",
       persistedGraphUnique: null, persistedGraphRevisionMatches: null, retirementToolAvailable: null,
       seattleTaskMatchesOriginalLease: null, seattleLeaseStillLive: null, noSeattleDescendants: null, seattleHeld: null,
     }
@@ -16873,8 +16942,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               yield { type: "completed", finishReason: "tool_calls" }
               return
             }
-            const listing = record(latestToolResult(request, postPlanListCallId))
+            const rawListing = latestToolResult(request, postPlanListCallId)
+            const listing = record(rawListing)
             const listedTasks = Array.isArray(listing?.tasks) ? listing.tasks.map(record) : []
+            const replacementListDiagnostic = retirementListTaskDiagnostic(rawListing, dublin.taskId)
             const persistedGraph = await pool!.query<{ revision: number }>(
               `SELECT item."revision" FROM "agent_items" AS item
                JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
@@ -16884,6 +16955,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
                  AND session."userId" = $5 AND turn."userId" = $5 LIMIT 2`,
               [taskGraphItemId(rootTaskId), value.sessionId, value.turnId, rootTaskId, value.userId])
             preRetirementGuards.replacementHeld = dublinHeld
+            preRetirementGuards.replacementSearchEmissionExactlyOne = scoutSearchEmissionsByTask.get(dublin.taskId) === 1
+            preRetirementGuards.replacementListShape = replacementListDiagnostic.shape
+            preRetirementGuards.replacementListIdMatch = replacementListDiagnostic.idMatch
+            preRetirementGuards.replacementListStatus = replacementListDiagnostic.status
             preRetirementGuards.replacementListedRunning = listedTasks.some(task => task?.taskId === dublin.taskId
               && task?.status === "running")
             preRetirementGuards.persistedGraphUnique = persistedGraph.rows.length === 1
