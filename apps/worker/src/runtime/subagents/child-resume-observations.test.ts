@@ -273,6 +273,38 @@ describe("durable child wait resume observation", () => {
     expect(JSON.stringify(content.output)).not.toContain(phoneShapedCallId)
   })
 
+  it("preserves only closed persisted sponsorship status with canonical Job IDs", () => {
+    const waitId = NUMERIC_UUID, jobId = "00000000-0000-4000-8000-000000000002"
+    const frame = { jobId, sourceRef: "saved_job_listing", observation: {
+      schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status: "unavailable", reason: "source_missing",
+    }, guidance: "Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source." }
+    const task = { taskId: targetId, status: "completed", role: "scout", result: { sponsorshipObservations: [frame] }, failureReason: null }
+    const output = { waitId, status: "ready", taskIds: [targetId], deadlineAt: "2099-01-01T00:00:00.000Z", matchedTaskIds: [targetId], tasks: [task] }
+    const statusWait = { ...wait, waitId, input: { ...wait.input, taskIds: [targetId] }, output }
+    const restored = mergeDurableWaitObservation([], statusWait)[0]?.content as Record<string, unknown>
+    const projected = restored.output as typeof output
+    expect((projected.tasks[0]?.result as Record<string, unknown>).sponsorshipObservations).toEqual([frame])
+    expect(JSON.stringify(projected)).not.toContain("sourceContext")
+
+    const malformed = { ...statusWait, output: { ...output, tasks: [{ ...task, result: { sponsorshipObservations: [{ ...frame, jobId: "forged" }] } }] } }
+    const fallback = mergeDurableWaitObservation([], malformed)[0]?.content as Record<string, unknown>
+    expect((fallback.output as typeof output).status).toBe("ready")
+    expect(JSON.stringify(fallback.output)).not.toContain("sponsorshipObservations")
+  })
+
+  it("drops a closed status frame when the protected projection exceeds the wait byte ceiling", () => {
+    const jobIds = Array.from({ length: 50 }, (_, index) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`)
+    const observations = jobIds.map(jobId => ({ jobId, sourceRef: "saved_job_listing", observation: {
+      schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status: "unavailable", reason: "source_missing",
+    }, guidance: "Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source." }))
+    const task = { taskId: targetId, status: "completed", role: "scout", result: { sponsorshipObservations: observations }, failureReason: null }
+    const output = { ...wait.output, taskIds: [targetId], matchedTaskIds: [targetId], tasks: [task] }
+    const statusWait = { ...wait, waitId: NUMERIC_UUID, input: { ...wait.input, taskIds: [targetId] }, output: { ...output, waitId: NUMERIC_UUID } }
+    const restored = mergeDurableWaitObservation([], statusWait)[0]?.content as Record<string, unknown>
+    expect(Buffer.byteLength(JSON.stringify(restored.output), "utf8")).toBeLessThanOrEqual(6 * 1024)
+    expect(JSON.stringify(restored.output)).not.toContain("sponsorshipObservations")
+  })
+
   it("preserves only the exact canonical wait ID across the second observation projection", () => {
     const waitId = NUMERIC_UUID
     const ids = [...wait.input.taskIds]
