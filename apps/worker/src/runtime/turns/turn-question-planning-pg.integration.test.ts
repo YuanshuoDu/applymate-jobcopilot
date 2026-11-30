@@ -600,7 +600,7 @@ describePg("planning clarification wait persistence on disposable PostgreSQL", (
     runtimeRoleCreated = true
     await admin.query(`GRANT USAGE ON SCHEMA public TO "${role}"`)
     await admin.query(`GRANT SELECT ON TABLE public."agent_sessions", public."agent_turns", public."sub_agent_tasks", public."agent_steps",
-      public."agent_items", public."agent_events", public."agent_outbox", public."agent_inputs" TO "${role}"`)
+      public."agent_items", public."agent_events", public."agent_outbox", public."agent_inputs", public."agent_context_snapshots" TO "${role}"`)
     await admin.query(`GRANT UPDATE ("eventSequence") ON "agent_sessions" TO "${role}"`)
     await admin.query(`GRANT UPDATE ("status", "revision", "completedAt", "updatedAt") ON "agent_turns" TO "${role}"`)
     await admin.query(`GRANT UPDATE ("attemptCount", "status", "leaseOwner", "leaseExpiresAt", "failureReason", "completedAt", "updatedAt", "allowedActions")
