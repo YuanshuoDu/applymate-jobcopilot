@@ -5063,7 +5063,8 @@ async function removeExactFixtureQueueJob(
   queue: FixtureCleanupQueue,
   redisConnection: FixtureRedisConnection,
   proof: Readonly<{ allWorkersExited: boolean; exactSigkillOwner: boolean;
-    sigkillChildren?: readonly ProcessFixtureChild[]; lockWait?: FixtureLockWait }>,
+    sigkillChildren?: readonly ProcessFixtureChild[]; lockWait?: FixtureLockWait;
+    strictHistoricalSubagentOwner?: Readonly<{ sessionId: string; turnId: string }> }>,
 ): Promise<"absent" | "removed"> {
   const identity = parseFixtureQueueJobIdentity(rawIdentity)
   if (!identity || queue.name !== identity.queueName) throw new Error("Fixture queue job identity is unrecognized")
@@ -5078,9 +5079,17 @@ async function removeExactFixtureQueueJob(
   const removableStates = new Set(["completed", "failed", "waiting", "delayed", "paused", "waiting-children", "active", "prioritized"])
   if (!removableStates.has(state)) throw new Error("Fixture queue job state is unrecognized")
   const historicalSubagent = identity.kind === "subagent" && !identity.currentGeneration
+  const recordedHistoricalSubagentKill = historicalSubagent && proof.sigkillChildren?.some(child =>
+    child.staleBullJobKeys?.has(fixtureJobIdentityKey(identity.queueName, identity.jobId)) === true) === true
+  const strictOwner = proof.strictHistoricalSubagentOwner
+  const strictHistoricalSubagentOwner = historicalSubagent
+    && strictOwner?.sessionId === identity.sessionId
+    && strictOwner?.turnId === identity.turnId
   const exactHistoricalSubagentProof = historicalSubagent && proof.sigkillChildren?.some(child =>
     processFixtureProvesExactSigkill(child, identity, job.data)) === true
-  if (historicalSubagent && !exactHistoricalSubagentProof) {
+  const requiresExactHistoricalSubagentProof = historicalSubagent
+    && (recordedHistoricalSubagentKill || strictHistoricalSubagentOwner || exactHistoricalSubagentProof)
+  if (requiresExactHistoricalSubagentProof && !exactHistoricalSubagentProof) {
     throw new Error(state === "active"
       ? "Active fixture subagent job lacks exact historical SIGKILL proof"
       : "Historical fixture subagent job lacks exact SIGKILL proof")
@@ -5092,12 +5101,29 @@ async function removeExactFixtureQueueJob(
       throw new Error("Active fixture subagent job lacks exact historical SIGKILL proof")
     }
   }
-  if (historicalSubagent || state === "active" && identity.kind === "turn") {
+  if (historicalSubagent && !requiresExactHistoricalSubagentProof) {
+    await assertFixtureQueueLockAbsent(redisConnection, queue.toKey(identity.jobId) + ":lock", "Historical fixture subagent")
+  } else if (historicalSubagent || state === "active" && identity.kind === "turn") {
     await waitForFixtureQueueLockRelease(redisConnection, queue.toKey(identity.jobId) + ":lock", proof.lockWait,
       identity.kind === "turn" ? "Turn" : "historical subagent")
   }
   await job.remove()
   return "removed"
+}
+
+async function assertFixtureQueueLockAbsent(
+  redisConnection: FixtureRedisConnection,
+  lockKey: string,
+  subject: "Historical fixture subagent",
+): Promise<void> {
+  const exists = await redisConnection.exists(lockKey)
+  const ttl = await redisConnection.pttl(lockKey)
+  // PTTL is the later observation and can confirm absence if EXISTS raced with natural expiry.
+  if (ttl === -2) return
+  if (exists === 1 && Number.isSafeInteger(ttl) && ttl >= 0 && ttl <= FIXTURE_QUEUE_LOCK_DURATION_MS) {
+    throw new Error(subject + " lock is still present")
+  }
+  throw new Error(subject + " lock state is unrecognized")
 }
 
 async function waitForFixtureQueueLockRelease(
@@ -9263,6 +9289,7 @@ describe("TaskGraph exact fixture queue cleanup", () => {
     await expect(removeExactFixtureQueueJob(historicalSubagentIdentity, queue, redis, {
       allWorkersExited: true, exactSigkillOwner: false,
       sigkillChildren: [killedSubagentChild(historicalSubagentIdentity, "sigkill-owner")],
+      strictHistoricalSubagentOwner: { sessionId: historicalSubagentIdentity.sessionId, turnId: historicalSubagentIdentity.turnId },
     })).rejects.toThrow("Historical fixture subagent job lacks exact SIGKILL proof")
     expect(redis.del).not.toHaveBeenCalled()
     expect(redis.exists).not.toHaveBeenCalled()
@@ -9279,6 +9306,7 @@ describe("TaskGraph exact fixture queue cleanup", () => {
     const { queue, redis } = subagentCleanupFixture(job)
     await expect(removeExactFixtureQueueJob(historicalSubagentIdentity, queue, redis, {
       allWorkersExited: true, exactSigkillOwner: false,
+      strictHistoricalSubagentOwner: { sessionId: historicalSubagentIdentity.sessionId, turnId: historicalSubagentIdentity.turnId },
     })).rejects.toThrow("Historical fixture subagent job lacks exact SIGKILL proof")
     expect(redis.exists).not.toHaveBeenCalled()
     expect(redis.pttl).not.toHaveBeenCalled()
@@ -9317,8 +9345,63 @@ describe("TaskGraph exact fixture queue cleanup", () => {
     const unrelatedWorker = killedSubagentChild(otherGeneration, "crash-child-owner")
     await expect(removeExactFixtureQueueJob(historicalSubagentIdentity, queue, redis, {
       allWorkersExited: true, exactSigkillOwner: false, sigkillChildren: [unrelatedWorker],
+      strictHistoricalSubagentOwner: { sessionId: historicalSubagentIdentity.sessionId, turnId: historicalSubagentIdentity.turnId },
     })).rejects.toThrow("Historical fixture subagent job lacks exact SIGKILL proof")
     expect(redis.exists).not.toHaveBeenCalled()
+    expect(redis.del).not.toHaveBeenCalled()
+    expect(job.remove).not.toHaveBeenCalled()
+  })
+
+  it("keeps a recorded old queue key strict when its exact SIGKILL payload proof is missing", async () => {
+    const job: FixtureCleanupJob = {
+      id: historicalSubagentIdentity.jobId, name: "subagent",
+      data: { taskId: historicalSubagentIdentity.taskId, sessionId: historicalSubagentIdentity.sessionId,
+        rootTaskId: historicalSubagentIdentity.rootTaskId, ownerId: "recorded-crash-owner" },
+      getState: vi.fn(async () => "waiting"), remove: vi.fn(async () => undefined),
+    }
+    const child = {
+      exitCode: 0, signalCode: "SIGKILL", terminationSignal: "SIGKILL",
+      staleBullJobKeys: new Set([fixtureJobIdentityKey(historicalSubagentIdentity.queueName, historicalSubagentIdentity.jobId)]),
+      fixtureScopes: [{ sessionId: historicalSubagentIdentity.sessionId, turnId: historicalSubagentIdentity.turnId,
+        selectedQueueName: historicalSubagentIdentity.queueName, selectedTaskIds: [historicalSubagentIdentity.taskId] }],
+    } as unknown as ProcessFixtureChild
+    const { queue, redis } = subagentCleanupFixture(job)
+    await expect(removeExactFixtureQueueJob(historicalSubagentIdentity, queue, redis, {
+      allWorkersExited: true, exactSigkillOwner: false, sigkillChildren: [child],
+    })).rejects.toThrow("Historical fixture subagent job lacks exact SIGKILL proof")
+    expect(redis.exists).not.toHaveBeenCalled()
+    expect(redis.del).not.toHaveBeenCalled()
+    expect(job.remove).not.toHaveBeenCalled()
+  })
+
+  it("cleans a known graceful historical delivery only after exact payload and no-lock checks", async () => {
+    const job: FixtureCleanupJob = {
+      id: historicalSubagentIdentity.jobId, name: "subagent",
+      data: { taskId: historicalSubagentIdentity.taskId, sessionId: historicalSubagentIdentity.sessionId,
+        rootTaskId: historicalSubagentIdentity.rootTaskId, ownerId: "graceful-prior-owner" },
+      getState: vi.fn(async () => "completed"), remove: vi.fn(async () => undefined),
+    }
+    const { queue, redis } = subagentCleanupFixture(job)
+    await expect(removeExactFixtureQueueJob(historicalSubagentIdentity, queue, redis, {
+      allWorkersExited: true, exactSigkillOwner: false,
+    })).resolves.toBe("removed")
+    expect(redis.exists).toHaveBeenCalledWith("bull:" + historicalSubagentIdentity.queueName + ":" + historicalSubagentIdentity.jobId + ":lock")
+    expect(redis.pttl).toHaveBeenCalledWith("bull:" + historicalSubagentIdentity.queueName + ":" + historicalSubagentIdentity.jobId + ":lock")
+    expect(redis.del).not.toHaveBeenCalled()
+    expect(job.remove).toHaveBeenCalledTimes(1)
+  })
+
+  it("retains a known graceful historical delivery while its Redis lock is present", async () => {
+    const job: FixtureCleanupJob = {
+      id: historicalSubagentIdentity.jobId, name: "subagent",
+      data: { taskId: historicalSubagentIdentity.taskId, sessionId: historicalSubagentIdentity.sessionId,
+        rootTaskId: historicalSubagentIdentity.rootTaskId, ownerId: "graceful-prior-owner" },
+      getState: vi.fn(async () => "waiting"), remove: vi.fn(async () => undefined),
+    }
+    const { queue, redis } = subagentCleanupFixture(job, { exists: 1, ttl: 500 })
+    await expect(removeExactFixtureQueueJob(historicalSubagentIdentity, queue, redis, {
+      allWorkersExited: true, exactSigkillOwner: false,
+    })).rejects.toThrow("Historical fixture subagent lock is still present")
     expect(redis.del).not.toHaveBeenCalled()
     expect(job.remove).not.toHaveBeenCalled()
   })
@@ -10031,7 +10114,11 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             }, redis!, {
               allWorkersExited: allFixtureWorkersExited,
               exactSigkillOwner: identity.kind === "turn" && staleLockWorkerExited,
-            sigkillChildren: [...fixtureProcessChildren],
+              strictHistoricalSubagentOwner: {
+                sessionId: successiveReplanProcessOwner.sessionId,
+                turnId: successiveReplanProcessOwner.turnId,
+              },
+              sigkillChildren: [...fixtureProcessChildren],
             })
           } catch (error: unknown) {
           if (error instanceof Error && error.message === "Active fixture job has no exact exited SIGKILL owner proof") {
@@ -19487,6 +19574,17 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     } finally {
       if (firstWorker) await killProcessFixture(firstWorker).catch(() => undefined)
       if (resumeWorker) await stopProcessFixture(resumeWorker).catch(() => undefined)
+      const historicalDublinForCleanup = killedDublinDispatch
+      if (historicalDublinForCleanup && redis) {
+        const relatedWorkers = [...fixtureProcessChildren].filter(child => child.fixtureScopes?.some(scope =>
+          scope.sessionId === historicalDublinForCleanup.sessionId && scope.turnId === historicalDublinForCleanup.turnId))
+        if (relatedWorkers.length === 0 || relatedWorkers.some(child => !processFixtureExited(child))) {
+          throw new Error("Restart fixture workers were not proven exited before exact child lock release")
+        }
+        await waitForFixtureQueueLockRelease(redis,
+          "bull:" + historicalDublinForCleanup.queueName + ":" + historicalDublinForCleanup.jobId + ":lock",
+          undefined, "historical subagent")
+      }
     }
   }, 180_000)
 
