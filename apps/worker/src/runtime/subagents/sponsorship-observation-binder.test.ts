@@ -141,10 +141,12 @@ describe("same-Job sponsorship observation receipt binder", () => {
     const observations = await readSponsorshipWaitObservations(f.pool as never, multiCandidateTask) ?? []
 
     expect(observations).toHaveLength(2)
-    expect(observations.map(item => ({ jobId: item.jobId, status: item.observation.status, reason: item.observation.reason }))).toEqual([
-      { jobId, status: "inconclusive", reason: "interpretation_unverified" },
-      { jobId: secondJobId, status: "not_checked", reason: "not_performed" },
-    ])
+    expect(observations[0]).toMatchObject({
+      jobId, observation: { status: "inconclusive", reason: "interpretation_unverified" },
+    })
+    expect(observations[1]).toMatchObject({
+      jobId: secondJobId, observation: { status: "not_checked", reason: "not_performed" },
+    })
     expect(mocks.getJob).toHaveBeenCalledTimes(1)
     expect(mocks.getJob).toHaveBeenCalledWith(task.userId, jobId)
   })
