@@ -82,6 +82,8 @@ type FixtureWebDatabase = Readonly<{ db: {
 } }>
 type GateRpcConnectionProbe = { captureNextSessionLockQuery: boolean; sessionLockBackendPid: number | null; sessionLockQueryCount: number }
 type CustomAgentRoleLookup = Readonly<{ userId: string; insertAfter: string; enabled: true }>
+type GatePreflightTrace = { sourceAssertion: "not_called" | "current" | "rejected"; checkpoint: "not_checked" | "matches" | "mismatch";
+  gateInput: "not_called" | "loaded" | "rejected" | "threw"; handoff: "not_called" | "built" | "rejected" | "threw" }
 type GateFailureDiagnostics = Readonly<Record<string, unknown>>
 type AuditPreflightState = "not_checked" | "passed" | "rejected" | "threw"
 type CompletedAuditReplayDiagnostics = Readonly<{
@@ -216,6 +218,7 @@ const scheduledRunServicePath = "@/lib/agent/run-service"
 const scheduledTaskGraphRunServicePath = "@/lib/agent/scheduled-taskgraph-run-service"
 const scheduledTaskGraphFencePath = "@/lib/agent/scheduled-taskgraph-pipeline-fence"
 const scheduledTaskGraphGateInputPath = "@/lib/agent/scheduled-taskgraph-gate-input"
+const scheduledTaskGraphGateSourcePath = "@/lib/agent/scheduled-taskgraph-gate-source"
 const scheduledTaskGraphGateServicePath = "@/lib/agent/scheduled-taskgraph-gate-service"
 const scheduledTaskGraphGateCheckpointPath = "@/lib/agent/scheduled-taskgraph-gate-checkpoint"
 const scheduledTaskGraphAuditChildFencePath = "@/lib/agent/scheduled-taskgraph-audit-child-fence"
@@ -262,6 +265,7 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
     vi.doUnmock(scheduledTaskGraphRunServicePath)
     vi.doUnmock(scheduledTaskGraphFencePath)
     vi.doUnmock(scheduledTaskGraphGateInputPath)
+    vi.doUnmock(scheduledTaskGraphGateSourcePath)
     vi.doUnmock(scheduledTaskGraphGateServicePath)
     vi.doUnmock(scheduledTaskGraphAuditChildFencePath)
     vi.doUnmock(scheduledTaskGraphAuditPrepareSourcePath)
@@ -804,6 +808,7 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
         gateReceiptFenceAssertions: response.gateReceiptFenceAssertions(),
         gateCalls: response.gateCalls(),
         gateHttpFailures: response.gateHttpFailures(),
+        gatePreflightTrace: response.gatePreflightTrace(),
       })}`)
     }
     await writer
@@ -865,6 +870,7 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
         gateReceiptFenceAssertions: response.gateReceiptFenceAssertions(),
         gateCalls: response.gateCalls(),
         gateHttpFailures: response.gateHttpFailures(),
+        gatePreflightTrace: response.gatePreflightTrace(),
       })}`)
     }
     await writer
@@ -3047,6 +3053,9 @@ async function setupFetcher(fixture: Fixture, options: { useReservedQualityRevie
     constraintMatch: boolean; artifactConstraintHash: string | null; expectedConstraintHash: string | null;
     configMinMatchScore: number | null; configTargetRoles: unknown; configTargetLocations: unknown }> = []
   let gateReceiptFenceAssertions = 0
+  const gatePreflightTrace: GatePreflightTrace = { sourceAssertion: "not_called", checkpoint: "not_checked",
+    gateInput: "not_called", handoff: "not_called" }
+  let captureGatePreflight = false
   const fixtureWebDb = await connectFixtureWebDatabase()
   const databaseWithoutCustomAgents = new Proxy(fixtureWebDb.db, {
     get(target, property, receiver) {
@@ -3209,16 +3218,58 @@ async function setupFetcher(fixture: Fixture, options: { useReservedQualityRevie
       } catch (error) { continuation.prepareWait = "threw"; throw error }
     },
   }))
+  type GateSourceProbe = {
+    assertScheduledTaskGraphGateSourcesCurrent(tx: unknown, input: unknown): Promise<void>
+  }
+  const gateSource = await vi.importActual<GateSourceProbe>(scheduledTaskGraphGateSourcePath)
+  vi.doMock(scheduledTaskGraphGateSourcePath, () => ({
+    ...gateSource,
+    assertScheduledTaskGraphGateSourcesCurrent: async (tx: unknown, input: unknown) => {
+      try {
+        await gateSource.assertScheduledTaskGraphGateSourcesCurrent(tx, input)
+        if (captureGatePreflight && gatePreflightTrace.sourceAssertion === "not_called") gatePreflightTrace.sourceAssertion = "current"
+      } catch (error) {
+        if (captureGatePreflight && gatePreflightTrace.sourceAssertion === "not_called") gatePreflightTrace.sourceAssertion = "rejected"
+        throw error
+      }
+    },
+  }))
   type GateInputProbe = {
-    loadScheduledTaskGraphGateInput(input: unknown): Promise<unknown>
+    loadScheduledTaskGraphGateInput(input: unknown, reader?: unknown): Promise<unknown>
     scheduledTaskGraphAnalyzeCheckpointForGate(value: unknown): Record<string, unknown> | null
     isScheduledTaskGraphGateProofCurrent(input: unknown, tx: unknown): Promise<boolean>
     isScheduledTaskGraphAuditChildGateProofCurrent(input: unknown, tx: unknown): Promise<boolean>
     isScheduledTaskGraphAuditCompletedReportGateProofCurrent(input: unknown, tx: unknown): Promise<boolean>
   }
+  type GateCheckpointProbe = { buildScheduledTaskGraphGateCheckpoint(input: unknown, now?: number): unknown
+    scheduledTaskGraphAnalyzeCheckpointDigest(value: unknown): string | null
+    parseScheduledTaskGraphPrepareProof(value: unknown): { result: { checkpointDigest: string; snapshotDigest: string } } | null }
+  const gateCheckpoint = await vi.importActual<GateCheckpointProbe>(scheduledTaskGraphGateCheckpointPath)
   const gateInput = await vi.importActual<GateInputProbe>(scheduledTaskGraphGateInputPath)
   vi.doMock(scheduledTaskGraphGateInputPath, () => ({
     ...gateInput,
+    loadScheduledTaskGraphGateInput: async (input: unknown, reader?: unknown) => {
+      let result: unknown
+      try { result = await gateInput.loadScheduledTaskGraphGateInput(input, reader) }
+      catch (error) {
+        if (captureGatePreflight && gatePreflightTrace.gateInput === "not_called") gatePreflightTrace.gateInput = "threw"
+        throw error
+      }
+      if (captureGatePreflight && gatePreflightTrace.gateInput === "not_called") {
+        try {
+          const request = debugRecord(input), analyze = debugRecord(request?.analyzeCheckpoint)
+          const digest = request?.analyzeCheckpoint
+            ? gateCheckpoint.scheduledTaskGraphAnalyzeCheckpointDigest(request.analyzeCheckpoint) : null
+          const proof = gateCheckpoint.parseScheduledTaskGraphPrepareProof(request?.prepareProof)
+          const marker = debugRecord(analyze?.scheduledTaskGraphContinuation)
+          gatePreflightTrace.checkpoint = Boolean(digest && proof && marker
+            && proof.result.checkpointDigest === digest && proof.result.snapshotDigest === marker.snapshotDigest)
+            ? "matches" : "mismatch"
+        } catch { gatePreflightTrace.checkpoint = "mismatch" }
+        gatePreflightTrace.gateInput = result ? "loaded" : "rejected"
+      }
+      return result
+    },
     isScheduledTaskGraphAuditChildGateProofCurrent: async (input: unknown, tx: unknown) => {
       try {
         const result = await gateInput.isScheduledTaskGraphAuditChildGateProofCurrent(input, tx)
@@ -3227,16 +3278,16 @@ async function setupFetcher(fixture: Fixture, options: { useReservedQualityRevie
       } catch (error) { continuation.gateProofCurrent = "threw"; throw error }
     },
   }))
-  type GateCheckpointProbe = { buildScheduledTaskGraphGateCheckpoint(input: unknown, now?: number): unknown }
-  const gateCheckpoint = await vi.importActual<GateCheckpointProbe>(scheduledTaskGraphGateCheckpointPath)
   vi.doMock(scheduledTaskGraphGateCheckpointPath, () => ({
     ...gateCheckpoint,
     buildScheduledTaskGraphGateCheckpoint: (input: unknown, now?: number) => {
       try {
         const result = gateCheckpoint.buildScheduledTaskGraphGateCheckpoint(input, now)
+        if (captureGatePreflight && gatePreflightTrace.handoff === "not_called") gatePreflightTrace.handoff = result ? "built" : "rejected"
         continuation.gateHandoff = result && typeof result === "object" ? "built" : "rejected"
         return result
       } catch (error) {
+        if (captureGatePreflight && gatePreflightTrace.handoff === "not_called") gatePreflightTrace.handoff = "threw"
         continuation.gateHandoff = "rejected"
         throw error
       }
@@ -3603,8 +3654,12 @@ async function setupFetcher(fixture: Fixture, options: { useReservedQualityRevie
     let response: Response
     if (body.action === "gate") {
       await options.beforeGateRpc?.()
+      captureGatePreflight = true
       try { response = await route.POST(request) }
-      finally { if (options.gateRpcConnectionProbe) options.gateRpcConnectionProbe.captureNextSessionLockQuery = false }
+      finally {
+        captureGatePreflight = false
+        if (options.gateRpcConnectionProbe) options.gateRpcConnectionProbe.captureNextSessionLockQuery = false
+      }
     } else response = await route.POST(request)
     if (body.action === "scheduled_audit_execute" && response.status === 409) {
       auditPreflight = { ...auditPreflight, completedReportReplay: await inspectCompletedAuditReplay(body) }
@@ -3682,6 +3737,7 @@ async function setupFetcher(fixture: Fixture, options: { useReservedQualityRevie
     fetcher,
     webDatabase: fixtureWebDb.db,
     gateReceiptFenceAssertions: () => gateReceiptFenceAssertions,
+    gatePreflightTrace: () => ({ ...gatePreflightTrace }),
     gateCalls: () => gates,
     gateDiagnostics: () => gateDiagnostics,
     gateHttpFailures: () => [...gateHttpFailures],
