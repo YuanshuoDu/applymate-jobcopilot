@@ -609,7 +609,7 @@ describePg("planning clarification wait persistence on disposable PostgreSQL", (
       ON public."agent_turns" TO "${role}"`)
     await admin.query(`GRANT UPDATE ("status", "errorCode", "finishReason", "inputTokens", "outputTokens", "estimatedCostUsd", "completedAt", "inputThroughSequence", "consumedInputIds") ON "agent_steps" TO "${role}"`)
     await admin.query(`GRANT INSERT ("id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot", "startedAt") ON "agent_steps" TO "${role}"`)
-    await admin.query(`GRANT UPDATE ("status", "content", "revision", "completedAt", "updatedAt") ON "agent_items" TO "${role}"`)
+    await admin.query(`GRANT UPDATE ("status", "phase", "content", "revision", "startedAt", "completedAt", "updatedAt") ON "agent_items" TO "${role}"`)
     await admin.query(`GRANT UPDATE ("status", "consumedByStepId", "consumedAt") ON "agent_inputs" TO "${role}"`)
     await admin.query(`GRANT INSERT ("id", "sessionId", "turnId", "stepId", "taskId", "type", "status", "phase", "revision", "content", "startedAt", "completedAt", "updatedAt") ON "agent_items" TO "${role}"`)
     await admin.query(`GRANT INSERT ("id", "sessionId", "turnId", "itemId", "taskId", "sequence", "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload") ON "agent_events" TO "${role}"`)
