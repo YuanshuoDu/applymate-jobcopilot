@@ -26,7 +26,8 @@ type ObjectiveWavePhaseProof = Readonly<{
     fillTurnStatus: "completed"
     jobStatus: "applied"
     jobWorkflowState: "submitted"
-    fillAttemptCount: 1
+    expectedFillAttemptCount: number
+    fillAttemptCount: number
     submitAttemptCount: 1
     resultReceiptCount: 1
     executionSettlementCount: 1
@@ -54,6 +55,7 @@ type ProjectionBarrierInput = Readonly<{
 }>
 
 export type ObjectiveJobProjectionBarrier = Readonly<{
+  readWaiterCount(): Promise<number>
   waitUntilBlocked(): Promise<void>
   waitUntilUnblocked(): Promise<void>
   release(): Promise<void>
@@ -129,14 +131,16 @@ export async function installObjectiveJobProjectionBarrier(
     if (result.rows[0]?.released !== true) throw new Error("objective_wave_projection_barrier_lock_missing")
     released = true
   }
-  const waitForWaiters = (expected: 0 | 1) => waitForObjectiveProjectionWaiters(async () => {
+  const readWaiterCount = async () => {
     const result = await input.client.query(
       "SELECT count(*)::int AS waiters FROM pg_locks WHERE locktype='advisory' AND classid=(($1::bigint >> 32) & 4294967295)::oid AND objid=($1::bigint & 4294967295)::oid AND objsubid=1 AND NOT granted",
       [lockKey],
     )
     return Number(result.rows[0]?.waiters)
-  }, expected)
+  }
+  const waitForWaiters = (expected: 0 | 1) => waitForObjectiveProjectionWaiters(readWaiterCount, expected)
   return {
+    readWaiterCount,
     waitUntilBlocked: () => waitForWaiters(1),
     waitUntilUnblocked: () => waitForWaiters(0),
     release,
@@ -200,7 +204,7 @@ function parsePhaseProof(value: unknown): ObjectiveWavePhaseProof {
     || value.applications.length < 1 || value.applications.length > 2) {
     throw new Error("objective_wave_rate_limit_phase_invalid")
   }
-  const applicationKeys = ["applicationTaskId", "applicationStatus", "checkpoint", "executionSettlementCount",
+  const applicationKeys = ["applicationTaskId", "applicationStatus", "checkpoint", "executionSettlementCount", "expectedFillAttemptCount",
     "fillAttemptCount", "fillTurnId", "fillTurnStatus", "jobStatus", "jobWorkflowState", "resultReceiptCount",
     "submitAttemptCount"]
   const taskIds = new Set<string>(), turnIds = new Set<string>()
@@ -210,10 +214,17 @@ function parsePhaseProof(value: unknown): ObjectiveWavePhaseProof {
       || taskIds.has(application.applicationTaskId) || turnIds.has(application.fillTurnId)
       || application.applicationStatus !== "submitted" || application.checkpoint !== "submission_verified"
       || application.fillTurnStatus !== "completed" || application.jobStatus !== "applied"
-      || application.jobWorkflowState !== "submitted" || application.fillAttemptCount !== 1
+      || application.jobWorkflowState !== "submitted"
       || application.submitAttemptCount !== 1 || application.resultReceiptCount !== 1
       || application.executionSettlementCount !== 1) {
       throw new Error("objective_wave_rate_limit_phase_invalid")
+    }
+    const expectedAttempt = application.expectedFillAttemptCount
+    if (typeof expectedAttempt !== "number" || !Number.isSafeInteger(expectedAttempt) || expectedAttempt < 1) {
+      throw new Error("objective_wave_rate_limit_phase_invalid: expected_filler_attempt_invalid")
+    }
+    if (application.fillAttemptCount !== expectedAttempt) {
+      throw new Error("objective_wave_rate_limit_phase_invalid: filler_attempt_mismatch")
     }
     taskIds.add(application.applicationTaskId)
     turnIds.add(application.fillTurnId)
