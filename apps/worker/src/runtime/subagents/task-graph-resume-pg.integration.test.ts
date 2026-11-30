@@ -516,6 +516,23 @@ function record(value: unknown): RecordValue | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : null
 }
 
+function safeRetirementRevisionRelation(
+  toolName: unknown,
+  callCount: number,
+  expectedRevision: unknown,
+  resultCount: number,
+  resultContent: unknown,
+): "same" | "different" | "unavailable" {
+  if (toolName !== "agent.retire_superseded_scout" || callCount !== 1 || resultCount !== 1) return "unavailable"
+  const content = record(resultContent), output = record(content?.output)
+  if (content?.errorCode !== "revision_mismatch" || !output
+    || Object.keys(output).sort().join(",") !== "code,currentRevision" || output.code !== "revision_mismatch") return "unavailable"
+  const currentRevision = output.currentRevision
+  if (typeof expectedRevision !== "number" || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0
+    || typeof currentRevision !== "number" || !Number.isSafeInteger(currentRevision) || currentRevision < 0) return "unavailable"
+  return currentRevision === expectedRevision ? "same" : "different"
+}
+
 function deferredSignal<T>() {
   let resolve!: (value: T) => void
   const promise = new Promise<T>(resolvePromise => { resolve = resolvePromise })
@@ -17836,6 +17853,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           outputStatus: typeof output?.status === "string" ? output.status : null,
           outputTaskIdMatches: targetTaskId ? output?.taskId === targetTaskId : null,
           outputAttemptMatches: targetTaskId ? output?.attempt === expectedAttempt : null,
+          ...(isSecondRetirement ? { revisionRelation: safeRetirementRevisionRelation(
+            call?.content.toolName, calls.length, input?.expectedRevision, results.length, resultContent) } : {}),
           policyOutcome: policy && ["allow", "deny", "require_approval", "require_user_input"].includes(policy.outcome)
             ? policy.outcome : null,
           policyReasonCode: policy ? boundedCode(policy.reasonCode) : null,
