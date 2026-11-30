@@ -23422,7 +23422,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               ? {
                 schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
                 candidates: selected.map((job, index) => ({
-                  jobId: String(job.id), source: evidence[index]!.source, url: null, evidenceIds: [evidence[index]!.id],
+                  jobId: String(job.id), source: evidence[index]!.source,
+                  url: typeof job.url === "string" ? job.url : null, evidenceIds: [evidence[index]!.id],
                 })),
                 evidence, summary: "Returned canonical owner-job evidence",
               }
