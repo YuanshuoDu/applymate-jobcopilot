@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 
 import { SessionPauseRequestedError } from "../session-gate.js"
 import { TurnQuestionStoreError, TurnQuestionSteeringRefreshCommittedError, type TurnQuestionStore } from "./turn-question-contract.js"
-import { executeNativeQuestionTool, isTurnStateRefreshRetryError, nativeQuestionCallId, nativeQuestionResultCall, nativeQuestionResultMatches, questionWaitResult, readPendingNativeQuestion, recoverableNativeQuestionCalls, recoverPendingNativeQuestion } from "./turn-execution-question.js"
+import { executeNativeQuestionTool, isCommittedQuestionSteeringRefreshRetryError, isTurnStateRefreshRetryError, nativeQuestionCallId, nativeQuestionResultCall, nativeQuestionResultMatches, questionWaitResult, readPendingNativeQuestion, recoverableNativeQuestionCalls, recoverPendingNativeQuestion } from "./turn-execution-question.js"
 import { OrphanPauseUsageRecoveredError } from "./turn-question-store-events.js"
 import type { TurnExecutionIdentity, TurnExecutionOptions, TurnExecutionStore } from "./turn-execution-types.js"
 import { TurnExecutionEventWriter } from "./turn-execution-events.js"
@@ -185,8 +185,12 @@ describe("native question runtime decisions", () => {
   it("retries uncertain wait commits without converting pause or owner fences", async () => {
     const failed = options({ waitForQuestion: async () => { throw new Error("temporary database failure") } })
     await expect(questionWaitResult(failed, "step-1", "call-1", () => new Date(), 1, 1)).rejects.toMatchObject({ code: "prepared_question_wait_retry_required" })
-    await expect(questionWaitResult(options({ waitForQuestion: async () => { throw new TurnQuestionSteeringRefreshCommittedError() } }),
-    "step-1", "call-1", () => new Date(), 1, 1)).rejects.toMatchObject({ code: "turn_state_refresh_retry_required" })
+    const committedRefresh = new TurnQuestionSteeringRefreshCommittedError()
+    const refreshResult = await questionWaitResult(options({ waitForQuestion: async () => { throw committedRefresh } }),
+      "step-1", "call-1", () => new Date(), 1, 1).then(() => null, error => error as unknown)
+    expect(refreshResult).toBe(committedRefresh)
+    expect(isCommittedQuestionSteeringRefreshRetryError(refreshResult)).toBe(true)
+    expect(isTurnStateRefreshRetryError(refreshResult)).toBe(true)
     const pause = new SessionPauseRequestedError()
     await expect(questionWaitResult(options({ waitForQuestion: async () => { throw pause } }), "step-1", "call-1", () => new Date(), 1, 1)).rejects.toBe(pause)
     const lost = new Error("lost lease")

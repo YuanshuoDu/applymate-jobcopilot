@@ -24,8 +24,12 @@ export class TurnStateRefreshRetryError extends Error {
   constructor() { super("Durable Turn state changed; reload it before replanning"); this.name = "TurnStateRefreshRetryError" }
 }
 
-export function isTurnStateRefreshRetryError(error: unknown): error is TurnStateRefreshRetryError {
-  return error instanceof TurnStateRefreshRetryError
+export function isCommittedQuestionSteeringRefreshRetryError(error: unknown): error is TurnQuestionSteeringRefreshCommittedError {
+  return error instanceof TurnQuestionSteeringRefreshCommittedError
+}
+
+export function isTurnStateRefreshRetryError(error: unknown): error is TurnStateRefreshRetryError | TurnQuestionSteeringRefreshCommittedError {
+  return error instanceof TurnStateRefreshRetryError || isCommittedQuestionSteeringRefreshRetryError(error)
 }
 export function nativeQuestionCallId(output: ModelStepResult, identity: TurnExecutionIdentity): string | null {
   const asks = output.toolCalls.filter(call => call.name === "agent.ask_user")
@@ -136,7 +140,7 @@ async function commitQuestion(
     if (receipt.status === "answered") throw new PreparedQuestionRetryError()
     return { status: "waiting_for_user", waitId: receipt.waitId, stepCount: 0, toolCallCount: 0 }
   } catch (error: unknown) {
-    if (error instanceof TurnQuestionSteeringRefreshCommittedError) throw new TurnStateRefreshRetryError()
+    if (error instanceof TurnQuestionSteeringRefreshCommittedError) throw error
     if (isPreparedQuestionRetryError(error) || error instanceof TurnStateRefreshRetryError || !retryableStoreFailure(options, error)) throw error
     throw new PreparedQuestionRetryError()
   }
