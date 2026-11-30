@@ -524,15 +524,25 @@ describeWithPostgres("PostgreSQL private tool-result persistence (P1 slice)", ()
       expect(inlineDigest).toMatch(/^[a-f0-9]{64}$/)
       expect(inlineReceipt.result.output).toMatchObject({ job: { id: inlineJobId } })
 
+      const inlineCallItem = await adminPool!.query<{ id: string; sessionId: string; turnId: string; taskId: string;
+        stepId: string; type: string; status: string; revision: number; content: unknown }>(`SELECT "id", "sessionId", "turnId", "taskId",
+          "stepId", "type", "status", "revision", "content" FROM "agent_items" WHERE "id" = $1`, [inlineReceipt.callItem.id])
+      expect(inlineCallItem.rows).toHaveLength(1)
+      expect(inlineCallItem.rows[0]).toMatchObject({ id: inlineReceipt.callItem.id, sessionId: ownerProof.sessionId,
+        turnId: ownerProof.turnId, taskId: scoutProof.taskId, stepId: scoutProof.stepIds[0], type: "tool_call",
+        status: "completed", revision: inlineReceipt.callItem.revision,
+        content: { toolCallId: inlineCallId, toolName: "jobs.get", toolVersion: "1", status: "completed", errorCode: null,
+          input: { jobId: inlineJobId } } })
+
       const inlineProof = await adminPool!.query<{ id: string; userId: string; sessionId: string; turnId: string; rootTaskId: string;
-        taskId: string; attemptCount: number; stepId: string; toolCallId: string; callItemId: string; resultItemId: string; resultItemRevision: number;
+        taskId: string; attemptCount: number; stepId: string; toolCallId: string; resultItemId: string; resultItemRevision: number;
         jobId: string; proofSchemaVersion: string; materialDigest: string }>(`SELECT "id", "userId", "sessionId", "turnId", "rootTaskId", "taskId",
-          "attemptCount", "stepId", "toolCallId", "callItemId", "resultItemId", "resultItemRevision", "jobId", "proofSchemaVersion", "materialDigest"
+          "attemptCount", "stepId", "toolCallId", "resultItemId", "resultItemRevision", "jobId", "proofSchemaVersion", "materialDigest"
         FROM "agent_tool_source_proofs" WHERE "resultItemId" = $1`, [inlineReceipt.resultItem.id])
       expect(inlineProof.rows).toHaveLength(1)
       expect(inlineProof.rows[0]).toMatchObject({ userId: ownerProof.userId, sessionId: ownerProof.sessionId,
         turnId: ownerProof.turnId, rootTaskId: ownerProof.rootTaskId, taskId: scoutProof.taskId, attemptCount: 1,
-        stepId: scoutProof.stepIds[0], toolCallId: inlineCallId, callItemId: inlineReceipt.callItem.id,
+        stepId: scoutProof.stepIds[0], toolCallId: inlineCallId,
         resultItemId: inlineReceipt.resultItem.id,
         resultItemRevision: 1, jobId: inlineJobId, proofSchemaVersion: SCOUT_JOB_SOURCE_PROOF_SCHEMA, materialDigest: inlineDigest })
       expect(JSON.stringify(inlineProof.rows[0])).not.toContain(inlineDescription)
@@ -545,6 +555,15 @@ describeWithPostgres("PostgreSQL private tool-result persistence (P1 slice)", ()
       const archiveReceipt = archiveRun.receipt!
       expect(archiveReceipt.callItem.id).toBe(`task:${scoutProof.taskId}:item:tool-call:${archiveCallId}`)
       expect(archiveReceipt.resultItem.id).toBe(`task:${scoutProof.taskId}:item:tool-result:${archiveCallId}`)
+      const archiveCallItem = await adminPool!.query<{ id: string; sessionId: string; turnId: string; taskId: string;
+        stepId: string; type: string; status: string; revision: number; content: unknown }>(`SELECT "id", "sessionId", "turnId", "taskId",
+          "stepId", "type", "status", "revision", "content" FROM "agent_items" WHERE "id" = $1`, [archiveReceipt.callItem.id])
+      expect(archiveCallItem.rows).toHaveLength(1)
+      expect(archiveCallItem.rows[0]).toMatchObject({ id: archiveReceipt.callItem.id, sessionId: ownerProof.sessionId,
+        turnId: ownerProof.turnId, taskId: scoutProof.taskId, stepId: scoutProof.stepIds[1], type: "tool_call",
+        status: "completed", revision: archiveReceipt.callItem.revision,
+        content: { toolCallId: archiveCallId, toolName: "jobs.get", toolVersion: "1", status: "completed", errorCode: null,
+          input: { jobId: archiveJobId } } })
       const archiveOutput = archiveReceipt.result.output
       expect(archiveOutput).toMatchObject({ $ref: expect.any(String), sizeBytes: expect.any(Number), sha256: expect.stringMatching(/^[a-f0-9]{64}$/) })
       const archiveReference = archiveOutput as { $ref: string; sizeBytes: number; sha256: string }
@@ -560,13 +579,13 @@ describeWithPostgres("PostgreSQL private tool-result persistence (P1 slice)", ()
       const expectedArchiveJob: JobRecord = { ...expectedInlineJob, id: archiveJobId, description: archiveDescription }
       const archiveDigest = jobSourceMaterialDigest(expectedArchiveJob)
       const archiveProof = await adminPool!.query<{ userId: string; sessionId: string; turnId: string; rootTaskId: string;
-        taskId: string; attemptCount: number; stepId: string; toolCallId: string; callItemId: string; resultItemId: string; resultItemRevision: number;
+        taskId: string; attemptCount: number; stepId: string; toolCallId: string; resultItemId: string; resultItemRevision: number;
         jobId: string; proofSchemaVersion: string; materialDigest: string }>(`SELECT "userId", "sessionId", "turnId", "rootTaskId", "taskId",
-          "attemptCount", "stepId", "toolCallId", "callItemId", "resultItemId", "resultItemRevision", "jobId", "proofSchemaVersion", "materialDigest"
+          "attemptCount", "stepId", "toolCallId", "resultItemId", "resultItemRevision", "jobId", "proofSchemaVersion", "materialDigest"
         FROM "agent_tool_source_proofs" WHERE "resultItemId" = $1`, [archiveReceipt.resultItem.id])
       expect(archiveProof.rows).toEqual([{ userId: ownerProof.userId, sessionId: ownerProof.sessionId, turnId: ownerProof.turnId,
         rootTaskId: ownerProof.rootTaskId, taskId: scoutProof.taskId, attemptCount: 1, stepId: scoutProof.stepIds[1],
-        toolCallId: archiveCallId, callItemId: archiveReceipt.callItem.id,
+        toolCallId: archiveCallId,
         resultItemId: archiveReceipt.resultItem.id, resultItemRevision: 1, jobId: archiveJobId,
         proofSchemaVersion: SCOUT_JOB_SOURCE_PROOF_SCHEMA, materialDigest: archiveDigest }])
       expect(JSON.stringify(archiveProof.rows[0])).not.toContain(archiveDescription)
