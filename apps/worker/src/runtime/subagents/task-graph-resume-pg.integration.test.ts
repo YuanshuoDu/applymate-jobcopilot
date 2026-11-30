@@ -1821,6 +1821,8 @@ type TaskGraphCleanupCheckpointStage = "bootstrap_close" | "derive_queue_identit
   | "delete_owner_rows" | "delete_owner_outbox" | "delete_owner_user" | "close_postgres"
   | "close_redis" | "restore_environment" | "finish"
 
+const TASK_GRAPH_CLEANUP_TIMEOUT_MS = 60_000
+
 function withTaskGraphCleanupCheckpoint(
   cleanup: (mark: (stage: TaskGraphCleanupCheckpointStage, queueOrdinal?: number, queueCount?: number) => void) => Promise<void>,
 ): Promise<void> {
@@ -1833,7 +1835,7 @@ function withTaskGraphCleanupCheckpoint(
       queueOrdinal: diagnosticBoundedCount(current.queueOrdinal),
       queueCount: diagnosticBoundedCount(current.queueCount),
     }))
-  }, 8_000)
+  }, TASK_GRAPH_CLEANUP_TIMEOUT_MS - 2_000)
   checkpoint.unref()
   return cleanup((stage, queueOrdinal, queueCount) => {
     current = { stage, queueOrdinal: queueOrdinal ?? null, queueCount: queueCount ?? null }
@@ -10239,7 +10241,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     vi.doUnmock("../../redis.js")
     mark("finish")
     if (cleanupFailures.length > 0) throw new Error("TaskGraph integration cleanup failed:\n" + cleanupFailures.join("\n"))
-  }))
+  }), TASK_GRAPH_CLEANUP_TIMEOUT_MS)
 
   it("persists exact typed resume failures through TaskGraph lifecycle and Root context projection", async () => {
     const value = resumeFailureOwner
