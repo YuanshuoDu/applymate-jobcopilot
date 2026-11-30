@@ -1,7 +1,7 @@
 import { createObjectiveTailorWaveDraftModel, waitForObjectiveTailorWave1WriterGate } from "./objective-tailor-wave-draft.fixture.mjs"
 import { createObjectiveTailorWaveSourceModel, diagnoseObjectiveTailorWaveOne, diagnoseObjectiveTailorWaveOneReceipt,
   diagnoseObjectiveTailorWaveGraph, fixturePhaseReady, fixtureObservation,
-  fixtureToolCalls, fixtureToolResult, objectiveTailorCorrectionReceiptStatus, objectiveTailorWaveDiagnosticCode,
+  fixtureAllTasksCompleted, fixtureToolCalls, fixtureToolResult, objectiveTailorCorrectionReceiptStatus, objectiveTailorWaveDiagnosticCode,
   objectiveTailorWaveIdentity, sourcePlan } from "./objective-tailor-wave-source.fixture.mjs"
 import { objectiveTailorWaveSlotsFromCurrentGraph, parseObjectiveTailorWaveOutcomeObservation }
   from "../canonical-turn-objective-tailor-wave-context.ts"
@@ -162,7 +162,15 @@ export function createObjectiveTailorWaveModels({ deps, userId, sessionId, turnI
         const first = acceptedCorrectionReceipt(request, firstCall, graph, say)
         const latest = laterCorrectionCalls.at(-1), latestResult = latest && fixtureToolResult(request, latest)
         if (!latest || latestResult?.error) {
-          const outcomes = readVerifiedWaveOutcomes(request, say)
+          const refreshWait = firstCorrectionFrameWait(request, turnId, first.nodes.map(node => node.taskId).sort())
+          const outcomes = readVerifiedWaveOutcomes(request, say, !refreshWait.completed)
+          if (!outcomes) {
+            if (latest && latestResult.value?.code !== "revision_mismatch"
+              || !request.tools?.some(tool => tool.name === "agent.wait")) throw new Error("fixture_observation_unavailable")
+            say("TAILOR_SECOND_CORRECTION_FRAME_WAIT_EMITTED")
+            yield* emit(refreshWait.callId, "agent.wait", refreshWait.input)
+            return
+          }
           const remaining = eligibleCorrections(outcomes)
           if (remaining.length !== 1) unavailableOutcomes("eligible_slot_count", say)
           if (outcomes.slots.filter(slot => slot.effectivePair === "correction").length !== 1) {
@@ -238,6 +246,38 @@ function hasPhase(request, phase, turnId) {
   const prefix = `${WAIT_PREFIX}${phase}-wait:${turnId}:`
   return fixtureToolCalls(request, "agent.wait").some(call => call.input?.idempotencyKey?.startsWith(prefix))
 }
+function firstCorrectionFrameWait(request, turnId, taskIds) {
+  const prefix = `${WAIT_PREFIX}first-correction-frame-wait:${turnId}:`
+  const input = { idempotencyKey: `${prefix}1`, taskIds, mode: "all", timeoutMs: 30_000 }
+  const callId = `${input.idempotencyKey}:call`
+  const calls = fixtureToolCalls(request, "agent.wait").filter(call => call.id === callId
+    || call.input?.idempotencyKey?.startsWith(prefix))
+  if (!calls.length) return { callId, input, completed: false }
+  const [call] = calls, result = fixtureToolResult(request, call)
+  const waitId = result?.value?.waitId
+  if (calls.length !== 1 || call.id !== callId || call.input?.idempotencyKey !== input.idempotencyKey
+    || call.input.mode !== input.mode || call.input.timeoutMs !== input.timeoutMs
+    || !sameWaitTargets(call.input.taskIds, taskIds) || !result || result.error || typeof waitId !== "string" || !waitId
+    || !sameWaitTargets(result.value.taskIds, taskIds)) throw new Error("fixture_wait_result_error")
+  let outcome = result.value
+  if (outcome.status === "waiting") {
+    // Resumption projects a separate outcome under the original receipt's wait ID.
+    const resumed = fixtureToolCalls(request, "agent.wait").filter(call => call.id === `wait:${waitId}`)
+    const [resumedCall] = resumed
+    if (resumed.length !== 1 || resumedCall.input?.mode !== input.mode
+      || !sameWaitTargets(resumedCall.input.taskIds, taskIds)) throw new Error("fixture_wait_result_error")
+    const resolved = fixtureToolResult(request, resumedCall)
+    if (!resolved || resolved.error || resolved.value?.waitId !== waitId
+      || !sameWaitTargets(resolved.value.targetTaskIds, taskIds)) throw new Error("fixture_wait_result_error")
+    outcome = resolved.value
+  }
+  if (outcome.status !== "ready" || outcome.matchedTaskIds?.length !== taskIds.length
+    || !fixtureAllTasksCompleted(outcome, taskIds)) throw new Error("fixture_wait_result_error")
+  return { completed: true }
+}
+function sameWaitTargets(value, taskIds) {
+  return Array.isArray(value) && value.length === taskIds.length && taskIds.every((id, index) => value[index] === id)
+}
 function acceptedReceipt(request, call, nodeCount) {
   const result = fixtureToolResult(request, call), value = result?.value
   const expectedRevision = call.input?.expectedRevision
@@ -289,13 +329,14 @@ function assertReplayMatches(request, original, replay) {
   if (duplicate.status !== "duplicate" || JSON.stringify(first.nodes) !== JSON.stringify(duplicate.nodes)
     || JSON.stringify(first.readyTaskIds) !== JSON.stringify(duplicate.readyTaskIds)) throw new Error("fixture_wave_replay_identity_mismatch")
 }
-function readVerifiedWaveOutcomes(request, say) {
+function readVerifiedWaveOutcomes(request, say, allowMissing = false) {
   const graph = currentGraph(request)
   const current = objectiveTailorWaveSlotsFromCurrentGraph(graph)
   if (!current || current.graphRevision !== graph?.revision || current.slots.length !== 8) unavailableOutcomes("current_graph_invalid", say)
   let rawObservation
   try { rawObservation = fixtureObservation(request, "objective_tailor_wave_outcomes") } catch (error) {
     if (!(error instanceof Error) || error.message !== "fixture_observation_unavailable") throw error
+    if (allowMissing) { say?.("TAILOR_SECOND_CORRECTION_EVIDENCE frame_missing"); return undefined }
     unavailableOutcomes("frame_missing", say)
   }
   const observation = plainRecord(rawObservation)
