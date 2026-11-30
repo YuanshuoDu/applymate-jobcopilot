@@ -34,8 +34,8 @@ const DESCRIPTION = [
   "After a replacement Scout is accepted on the current TaskGraph, request interruption of one exact superseded Scout by taskId and current graph revision.",
   "The server derives its unique node and verifies the accepted scope. This records only an interruption request, not retirement or evidence; on success, call agent.wait for this exact task and refresh agent.list before replanning or completing.",
   "On revision_mismatch, refresh the owner-scoped current TaskGraph and agent.list; use that refreshed graph's revision as expectedRevision, never the error's currentRevision alone.",
-  "Make at most one further retirement request, and only if fresh evidence confirms the same exact Scout task is still live and superseded and its exact accepted replacement remains current in this owner-scoped TaskGraph; the command still checks its existing preconditions.",
-  "If evidence is unavailable, stale, or ambiguous, the preconditions no longer hold, or the single retry conflicts again, wait for verified state or report the unresolved step; do not infer acceptance or retirement.",
+  "Make at most one further retirement request, and only if fresh evidence from the refreshed graph, agent.list, and current Step/steering state confirms the same exact Scout task is still live and superseded, its exact accepted replacement still represents the latest accepted user scope, and no newer unresolved steer changes that scope; the command still checks its existing preconditions.",
+  "If evidence is unavailable, stale, or ambiguous, a newer steer is unresolved, the preconditions no longer hold, or the single retry conflicts again, wait for verified state or report the unresolved step; do not infer acceptance or retirement.",
 ].join(" ")
 
 function safeCode(error: unknown): string {
