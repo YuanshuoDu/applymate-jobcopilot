@@ -780,7 +780,7 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
     fixtureUsers.push(fixture.ids.userId)
     const targetJob = fixture.jobRecords.find(job => !fixture.selectedJobIds.includes(job.id))
     if (!targetJob) throw new Error("scheduled Gate fixture has no unselected Prepare writer Job")
-    const baseResumeId = await prepareNoDefaultResumeFallback(fixture)
+    const baseResumeId = `scheduled-gate-resume-${fixture.ids.turnId}`
     const task = await seedPrepareWriterTask(fixture, targetJob.id)
     await seedGateReceiptRequirements(fixture)
     mockInternalResumeWriterDependencies()
@@ -843,7 +843,7 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
     fixtureUsers.push(fixture.ids.userId)
     const targetJob = fixture.jobRecords.find(job => !fixture.selectedJobIds.includes(job.id))
     if (!targetJob) throw new Error("scheduled Gate fixture has no unselected session-tailoring Job")
-    const baseResumeId = await prepareNoDefaultResumeFallback(fixture)
+    const baseResumeId = `scheduled-gate-resume-${fixture.ids.turnId}`
     await seedGateReceiptRequirements(fixture)
     mockInternalResumeWriterDependencies()
     let writer: Promise<unknown> | undefined
