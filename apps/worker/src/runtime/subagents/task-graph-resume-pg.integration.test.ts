@@ -22521,12 +22521,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         expect(phaseWaits.length > 0 && phaseWaits.some(wait => readyEvidence.get(wait.id) === true)).toBe(true)
       }
       const refreshPrefix = `p3-1336-first-correction-frame-wait:${value.turnId}:`
+      const refreshKey = `${refreshPrefix}1`
       const refreshWaits = waits.rows.filter(wait => wait.idempotencyKey.startsWith(refreshPrefix))
       expect(refreshWaits).toHaveLength(Number(resumedWorker.output.includes("TAILOR_SECOND_CORRECTION_FRAME_WAIT_EMITTED")))
       for (const wait of refreshWaits) {
         const firstPair = pairFacts.find(slot => slot.correctionWriter && slot.correctionReviewer)
         const targets = exactIds(wait.targetTaskIds)
-        expect(wait.idempotencyKey).toBe(`${refreshPrefix}1`)
+        expect(wait.idempotencyKey).toBe(refreshKey)
         expect(targets).toEqual([firstPair?.correctionWriter, firstPair?.correctionReviewer].sort())
         expect(readyEvidence.get(wait.id)).toBe(true)
       }
@@ -22578,7 +22579,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         && recoveredWave1Wait.consumedAt instanceof Date && waitStateValid.get(firstWait.id) === true
         && (recoveredWave1Wait.status !== "timed_out" || laterReadyWave1Wait !== undefined)
       expect(firstWaitRecovered, `Objective Tailor first wait recovery: ${JSON.stringify(firstWaitDiagnostic)}`).toBe(true)
-      expect(waits.rows.every(wait => /^p3-1336-(?:wave-source|wave-analyst|wave1|wave2|corrections)-wait:[^:]+:[1-9][0-9]*$/.test(wait.idempotencyKey)
+      expect(waits.rows.every(wait =>
+        (wait.idempotencyKey === refreshKey
+          || /^p3-1336-(?:wave-source|wave-analyst|wave1|wave2|corrections)-wait:[^:]+:[1-9][0-9]*$/.test(wait.idempotencyKey))
         && waitStateValid.get(wait.id) === true)).toBe(true)
       const applicationEffects = await pool!.query<{ applicationTasks: string; approvals: string; submissions: string }>(
         `SELECT (SELECT COUNT(*)::text FROM application_tasks WHERE "userId" = $1 AND "jobId" = ANY($2::text[])) AS "applicationTasks",
