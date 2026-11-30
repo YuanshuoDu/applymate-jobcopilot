@@ -213,10 +213,17 @@ function parsePhaseProof(value: unknown): ObjectiveWavePhaseProof {
       || taskIds.has(application.applicationTaskId) || turnIds.has(application.fillTurnId)
       || application.applicationStatus !== "submitted" || application.checkpoint !== "submission_verified"
       || application.fillTurnStatus !== "completed" || application.jobStatus !== "applied"
-      || application.jobWorkflowState !== "submitted" || application.fillAttemptCount !== 1
+      || application.jobWorkflowState !== "submitted"
       || application.submitAttemptCount !== 1 || application.resultReceiptCount !== 1
       || application.executionSettlementCount !== 1) {
       throw new Error("objective_wave_rate_limit_phase_invalid")
+    }
+    if (application.fillAttemptCount !== 1) {
+      const laterAttempt = typeof application.fillAttemptCount === "number"
+        && Number.isSafeInteger(application.fillAttemptCount) && application.fillAttemptCount > 1
+      throw new Error(laterAttempt
+        ? "objective_wave_rate_limit_phase_invalid: filler_attempt_not_first"
+        : "objective_wave_rate_limit_phase_invalid")
     }
     taskIds.add(application.applicationTaskId)
     turnIds.add(application.fillTurnId)

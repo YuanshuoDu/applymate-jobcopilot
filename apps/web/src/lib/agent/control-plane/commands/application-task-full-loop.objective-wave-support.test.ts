@@ -133,6 +133,17 @@ describe("Objective wave test rate-limit window", () => {
     expect(redis.pexpire).not.toHaveBeenCalled()
   })
 
+  it("reports a later Filler attempt before accessing Redis even with exact submission counts", async () => {
+    const redis = redisClient()
+    const phaseProof = proof()
+    phaseProof.applications[1]!.fillAttemptCount = 2
+    await expect(expireObjectiveWaveRateLimitWindow(input(redis, { phaseProof })))
+      .rejects.toThrow("objective_wave_rate_limit_phase_invalid: filler_attempt_not_first")
+    expect(redis.get).not.toHaveBeenCalled()
+    expect(redis.pexpire).not.toHaveBeenCalled()
+    expect(redis.pttl).not.toHaveBeenCalled()
+  })
+
   it("requires the domain key to expire within the fixed bound", async () => {
     vi.useFakeTimers()
     const redis = redisClient({ domainCount: "4" })
