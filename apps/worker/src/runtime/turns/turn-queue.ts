@@ -32,6 +32,7 @@ import { isSessionPauseRequestedError } from "../session-gate.js"
 import { releaseTurnLeaseForPause } from "./pause-lease-release.js"
 import { interruptPollInterval, safePersistedInterrupt, startInterruptProbe, TURN_INTERRUPT_POLL_INTERVAL_MS } from "./turn-interrupt-probe.js"
 import { attachTurnDispatchStateProbe } from "./recovery-scanner-common.js"
+import { assertCanonicalAutomationMode, releaseCommittedQuestionSteeringRefresh } from "./turn-queue-state-refresh.js"
 
 export { TURN_INTERRUPT_POLL_INTERVAL_MS } from "./turn-interrupt-probe.js"
 
@@ -180,6 +181,9 @@ export async function runTurnJob(
       await releaseTurnLease(options.pool, heartbeat.currentLease, "interrupted", options.now?.() ?? new Date()).catch(() => undefined)
       return { status: "interrupted", summary: "Turn stopped by a persisted interrupt" }
     }
+    const refreshHandoff = await releaseCommittedQuestionSteeringRefresh(
+      error, options.pool, heartbeat.currentLease, options.now?.() ?? new Date())
+    if (refreshHandoff) return refreshHandoff
     const decision = classifyTurnFailure(error, job.attemptsMade, TURN_MAX_ATTEMPTS)
     if (decision.disposition === "skip") return { status: "skipped", reasonCode: decision.reasonCode }
     if (decision.disposition === "retry") {
@@ -200,29 +204,6 @@ export async function runTurnJob(
     if (root) options.interrupts?.release(root.target)
     heartbeat.stop()
     active.remove(lease.turnId)
-  }
-}
-
-async function assertCanonicalAutomationMode(pool: LeasePool, payload: TurnJobPayload): Promise<void> {
-  const client = await pool.connect()
-  try {
-    const result = await client.query<{ source: string; executionMode: string | null }>(
-      `SELECT turn."source", turn."executionMode"
-       FROM "agent_turns" AS turn
-       JOIN "agent_sessions" AS session
-         ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
-       WHERE turn."id" = $1 AND turn."sessionId" = $2`,
-      [payload.turnId, payload.sessionId],
-    )
-    const row = result.rows[0]
-    if (row?.source === "automation" && row.executionMode !== "canonical_task_graph") {
-      const error = new Error("Canonical Turn queue rejected an automation Turn without a canonical execution pin")
-      error.name = "AgentRunModeQueueError"
-      Object.assign(error, { code: "automation_mode_not_canonical" })
-      throw error
-    }
-  } finally {
-    client.release()
   }
 }
 
