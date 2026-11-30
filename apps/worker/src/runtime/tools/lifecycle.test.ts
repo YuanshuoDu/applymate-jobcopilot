@@ -1055,6 +1055,37 @@ describe("ToolLifecycle", () => {
     expect(sink.events).toHaveLength(1)
   })
 
+  it("preserves generated IDs only in a validated native agent.list result", async () => {
+    const sink = new InMemoryToolLifecycleSink()
+    const lifecycle = new ToolLifecycle({ sink })
+    const rootTaskId = "subagent-00000000-0000-4000-8000-000000000010"
+    const childTaskId = "subagent-00000000-0000-4000-8000-000000000011"
+    const output = { tasks: [{
+      taskId: childTaskId, rootTaskId, parentTaskId: rootTaskId, path: `root/${childTaskId}`, depth: 1,
+      role: "scout", taskType: "scout", status: "completed", attemptCount: 1, maxAttempts: 3,
+      leaseExpiresAt: null, interruptRequestedAt: null,
+      result: { summary: "Contact candidate@example.com at 202-555-0199" }, failureReason: null,
+    }] }
+    const safeOutput = await lifecycle.completed({ ...call, toolName: "agent.list", taskId: rootTaskId, rootTaskId }, output)
+
+    expect(safeOutput).toMatchObject({ tasks: [{ taskId: childTaskId, rootTaskId, parentTaskId: rootTaskId,
+      result: { summary: "Contact [REDACTED_EMAIL] at [REDACTED_PHONE]" } }] })
+    expect(sink.events.at(-1)?.item).toMatchObject({ type: "tool_result", output: safeOutput })
+  })
+
+  it("keeps the global result-size limit after restoring native task IDs", async () => {
+    const lifecycle = new ToolLifecycle({ sink: new InMemoryToolLifecycleSink() })
+    const rootTaskId = "root-turn-1"
+    const output = { tasks: [{
+      taskId: "subagent-00000000-0000-4000-8000-000000000011", rootTaskId, parentTaskId: rootTaskId,
+      path: "root/child", depth: 1, role: "scout", taskType: "scout", status: "completed",
+      attemptCount: 1, maxAttempts: 3, leaseExpiresAt: null, interruptRequestedAt: null,
+      result: { summary: "x".repeat(1_100_000) }, failureReason: null,
+    }] }
+    await expect(lifecycle.completed({ ...call, toolName: "agent.list", taskId: rootTaskId, rootTaskId }, output))
+      .rejects.toMatchObject({ code: "tool_result_too_large" })
+  })
+
   it("keeps generic redaction for legacy agent.list task IDs", async () => {
     const lifecycle = new ToolLifecycle({ sink: new InMemoryToolLifecycleSink() })
     const output = await lifecycle.completed({ ...call, toolName: "agent.list" }, { tasks: [{ taskId: "+353 87 123 4567" }] })
