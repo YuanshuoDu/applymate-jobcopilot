@@ -7,7 +7,7 @@ import { toRepositoryJson } from "../turns/turn-engine-types.js"
 const harness = vi.hoisted(() => ({ lock: vi.fn(), load: vi.fn(), bind: vi.fn(), redact: vi.fn() }))
 vi.mock("./task-graph-pg-state.js", () => ({ lockTaskGraphScope: harness.lock }))
 vi.mock("./task-graph-pg-verification-receipts.js", () => ({ loadTaskGraphVerificationReceipts: harness.load }))
-vi.mock("./sponsorship-observation-binder-core.js", () => ({
+vi.mock("./sponsorship-observation-binder.js", () => ({
   readSponsorshipTaskObservationsWithClient: harness.bind,
   sponsorshipCandidateJobIds: (task: { result?: { structuredResult?: { candidates?: Array<{ jobId: string }> } } }) =>
     task.result?.structuredResult?.candidates?.map(candidate => candidate.jobId) ?? null,
@@ -109,6 +109,19 @@ describe("private sponsorship context reader", () => {
     harness.load.mockResolvedValueOnce(receipts([waitCall, waitResult], wrongTargets))
     expect(await readPrivateSponsorshipContext(mismatch.pool as never, fence)).toBeUndefined()
     expect(harness.bind).not.toHaveBeenCalled()
+  })
+
+  it("omits unavailable and unchecked source observations from private model context", async () => {
+    const unavailable: SponsorshipObservation = { schemaVersion: SPONSORSHIP_OBSERVATION_SCHEMA,
+      status: "unavailable", reason: "source_drift", binding: { ...binding, materialDigest: null } }
+    const unchecked: SponsorshipObservation = { schemaVersion: SPONSORSHIP_OBSERVATION_SCHEMA,
+      status: "not_checked", reason: "not_performed", binding: { ...binding, sourceReceiptDigest: null, materialDigest: null } }
+
+    for (const candidateObservation of [unavailable, unchecked]) {
+      const f = runtime()
+      harness.bind.mockResolvedValueOnce([{ jobId, observation: candidateObservation }])
+      expect(await readPrivateSponsorshipContext(f.pool as never, fence)).toEqual([])
+    }
   })
 
   it("uses the nearest Root-owned step across child ordinals and never crosses a newer Root step or attempt", async () => {

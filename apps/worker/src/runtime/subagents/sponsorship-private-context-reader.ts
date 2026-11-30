@@ -1,7 +1,7 @@
 import type pg from "pg"
 import type { SponsorshipObservationModelFrame } from "./sponsorship-observation-contract.js"
 import { toSponsorshipObservationModelFrame } from "./sponsorship-observation-contract.js"
-import { readSponsorshipTaskObservationsWithClient, sponsorshipCandidateJobIds, type SponsorshipObservationTask } from "./sponsorship-observation-binder-core.js"
+import { readSponsorshipTaskObservationsWithClient, sponsorshipCandidateJobIds, type SponsorshipWaitTask } from "./sponsorship-observation-binder.js"
 import { loadTaskGraphVerificationReceipts } from "./task-graph-pg-verification-receipts.js"
 import { lockTaskGraphScope } from "./task-graph-pg-state.js"
 import { readNearestRootStepBefore, selectedSponsorshipWaitTargets } from "./sponsorship-private-context-wait.js"
@@ -110,7 +110,7 @@ export async function readPrivateSponsorshipContext(pool: Pool, input: Sponsorsh
     const eligible = taskIds.flatMap(id => {
       const child = byId.get(id)
       if (!child) return []
-      const task = child as unknown as SponsorshipObservationTask
+      const task = child as unknown as SponsorshipWaitTask
       const jobIds = sponsorshipCandidateJobIds(task)
       return jobIds?.length ? [{ task, jobIds }] : []
     })
@@ -122,7 +122,10 @@ export async function readPrivateSponsorshipContext(pool: Pool, input: Sponsorsh
     for (const item of eligible) {
       const observations = await readSponsorshipTaskObservationsWithClient(client, item.task)
       if (!observations || observations.length !== item.jobIds.length) { await client.query("COMMIT"); transactionOpen = false; return undefined }
-      for (const { jobId, observation } of observations) entries.push({ jobId, observation: toSponsorshipObservationModelFrame(observation) })
+      for (const { jobId, observation } of observations) {
+        if (observation.status !== "inconclusive" || !observation.sourceContext) continue
+        entries.push({ jobId, observation: toSponsorshipObservationModelFrame(observation) })
+      }
     }
     await client.query("COMMIT"); transactionOpen = false
     return entries

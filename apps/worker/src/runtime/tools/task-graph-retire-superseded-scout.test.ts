@@ -161,4 +161,22 @@ describe("agent.retire_superseded_scout", () => {
       expectedRevision: -1, taskId: "scout-1",
     })).not.toBe(true)
   })
+
+  it("guides Root through one evidence-based refresh after a revision conflict", () => {
+    const state = fixture()
+    const description = createTaskGraphSupersededScoutRetirementTool(state.options).description
+
+    expect(description).toContain("On revision_mismatch, refresh the owner-scoped current TaskGraph and agent.list")
+    expect(description).toContain("use that refreshed graph's revision as expectedRevision, never the error's currentRevision alone")
+    expect(description).toContain("Make at most one further retirement request")
+    expect(description).toContain("the same exact Scout task is still live and superseded")
+    expect(description).toContain("current Step/steering state confirms")
+    expect(description).toContain("its exact accepted replacement still represents the latest accepted user scope")
+    expect(description).toContain("no newer unresolved steer changes that scope")
+    expect(description).toContain("If evidence is unavailable, stale, or ambiguous")
+    expect(description).toContain("a newer steer is unresolved")
+    expect(description).toContain("or the single retry conflicts again, wait for verified state or report the unresolved step")
+    expect(description).toContain("on success, call agent.wait for this exact task and refresh agent.list before replanning or completing")
+    expect(description).toContain("do not infer acceptance or retirement")
+  })
 })
