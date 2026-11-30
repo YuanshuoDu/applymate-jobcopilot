@@ -19,8 +19,8 @@ const transactionClient = {
   $queryRaw: mocks.clock,
   agentSession: { findFirst: mocks.sessionFindFirst },
   subAgentTask: {
-    findFirst: async (args: { where?: { id?: unknown; status?: unknown } }) => {
-      if (args.where?.id !== "root_1") return mocks.parentFindFirst(args)
+    findFirst: async (args: { where?: { id?: unknown; turnId?: unknown; status?: unknown } }) => {
+      if (args.where?.id !== "root_1" || !args.where.turnId) return mocks.parentFindFirst(args)
       const root = await mocks.rootFindFirst(args)
       const statusFilter = args.where.status
       if (typeof statusFilter === "object" && statusFilter !== null && "notIn" in statusFilter) {
@@ -44,18 +44,34 @@ const targetRows = [
   { id: "child_1", sessionId: "session_1", turnId: "turn_1", rootTaskId: "root_1", parentTaskId: "parent_1", role: "scout", taskType: "job_search", status: "completed" },
 ]
 
-function request(search = "") {
-  return new Request(`http://localhost/api/agent/sessions/session_1/tasks/parent_1/waits${search}`) as never
+function request(search = "", taskId = "parent_1") {
+  return new Request(`http://localhost/api/agent/sessions/session_1/tasks/${taskId}/waits${search}`) as never
 }
 
 function currentWait(overrides: Record<string, unknown> = {}) {
   return {
-    userId: "user_1", sessionId: "session_1", turnId: "turn_1", parentTaskId: "parent_1", stepId: "step_1",
+    id: "wait_1", userId: "user_1", sessionId: "session_1", turnId: "turn_1", parentTaskId: "parent_1", stepId: "step_1",
     targetTaskIds: ["child_2", "child_1"], matchedTaskIds: [], mode: "all", status: "waiting",
     deadlineAt: waitDeadline, suspendedAt: new Date("2026-10-27T10:59:00.000Z"), consumedAt: null,
     ...overrides,
   }
 }
+
+function currentRoot(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "root_1", sessionId: "session_1", turnId: "turn_1", rootTaskId: "root_1", parentTaskId: null,
+    role: "orchestrator", taskType: "root", result: { status: "waiting_for_dependency", waitId: "wait_root_1" },
+    attemptCount: 1, status: "waiting", leaseOwner: null, leaseExpiresAt: null, absoluteDeadlineAt: null,
+    ...overrides,
+  }
+}
+
+function currentRootWait(overrides: Record<string, unknown> = {}) {
+  return currentWait({ id: "wait_root_1", parentTaskId: "root_1", stepId: "root_step_1", ...overrides })
+}
+
+const rootTargets = targetRows.map(target => ({ ...target, parentTaskId: "root_1" }))
+const rootContext = { params: Promise.resolve({ id: "session_1", taskId: "root_1" }) }
 
 describe("authenticated current child-wait route", () => {
   beforeEach(() => {
@@ -74,13 +90,85 @@ describe("authenticated current child-wait route", () => {
       attemptCount: 2, status: "waiting", leaseOwner: null, leaseExpiresAt: null, absoluteDeadlineAt: null,
     })
     mocks.clock.mockResolvedValue([{ now }])
-    mocks.turnFindFirst.mockResolvedValue({ id: "turn_1" })
+    mocks.turnFindFirst.mockResolvedValue({ id: "turn_1", status: "in_progress", leaseOwnerId: "turn_worker", leaseExpiresAt: new Date(now.getTime() + 60_000) })
     mocks.rootFindFirst.mockResolvedValue({ id: "root_1" })
     mocks.stepFindFirst.mockResolvedValue({
       id: "step_1", sessionId: "session_1", turnId: "turn_1", taskId: "parent_1", attempt: 2, ordinal: 4, status: "waiting_for_tool",
     })
     mocks.waitFindMany.mockResolvedValue([currentWait()])
     mocks.targetFindMany.mockResolvedValue(targetRows)
+  })
+
+  it("projects the exact suspended Root wait recorded by its durable outcome", async () => {
+    mocks.parentFindFirst.mockResolvedValueOnce(currentRoot())
+    mocks.turnFindFirst.mockResolvedValueOnce({ id: "turn_1", rootTaskId: "root_1", status: "waiting_for_dependency", leaseOwnerId: null, leaseExpiresAt: null })
+    mocks.stepFindFirst.mockResolvedValueOnce({
+      id: "root_step_1", sessionId: "session_1", turnId: "turn_1", taskId: "root_1", attempt: 1, ordinal: 2, status: "waiting_for_tool",
+    })
+    mocks.waitFindMany.mockResolvedValueOnce([currentRootWait()])
+    mocks.targetFindMany.mockResolvedValueOnce(rootTargets)
+
+    const { GET } = await import("./route")
+    const response = await GET(request("", "root_1"), rootContext)
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ wait: {
+      mode: "all", status: "waiting", deadlineAt: waitDeadline.toISOString(), parentDeadlineAt: null, targets: [
+        { taskId: "child_2", label: "analyst", status: "running", matched: false },
+        { taskId: "child_1", label: "scout", status: "completed", matched: true },
+      ],
+    } })
+    expect(mocks.parentFindFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: "root_1", sessionId: "session_1" } }))
+    expect(mocks.rootFindFirst).not.toHaveBeenCalled()
+    expect(mocks.turnFindFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: "turn_1", sessionId: "session_1", userId: "user_1", status: { notIn: ["completed", "failed", "interrupted", "cancelled", "closed"] } },
+    }))
+    expect(mocks.waitFindMany).toHaveBeenCalledWith(expect.objectContaining({ select: expect.objectContaining({ id: true }) }))
+    expect(mocks.targetFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: { in: ["child_2", "child_1"] }, sessionId: "session_1", turnId: "turn_1", rootTaskId: "root_1", parentTaskId: "root_1" },
+    }))
+  })
+
+  it.each([
+    ["wrong Root type", { taskType: "research" }],
+    ["wrong Root role", { role: "analyst" }],
+    ["malformed self-root identity", { parentTaskId: "parent_1" }],
+    ["Root outcome without a wait status", { result: { status: "completed", waitId: "wait_root_1" } }],
+    ["leased Root", { leaseOwner: "worker_1" }],
+    ["non-waiting Root", { status: "running" }],
+  ] as const)("returns no Root wait for %s", async (_label, overrides) => {
+    mocks.parentFindFirst.mockResolvedValueOnce(currentRoot(overrides))
+    const { GET } = await import("./route")
+    expect((await (await GET(request("", "root_1"), rootContext)).json()).wait).toBeNull()
+    expect(mocks.turnFindFirst).not.toHaveBeenCalled()
+    expect(mocks.waitFindMany).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["the wrong Turn status", { status: "in_progress" }],
+    ["a different Turn Root", { rootTaskId: "other_root" }],
+    ["an active Turn owner", { leaseOwnerId: "turn_worker" }],
+    ["an active Turn lease expiry", { leaseExpiresAt: new Date(now.getTime() + 60_000) }],
+  ] as const)("returns no Root wait with %s", async (_label, overrides) => {
+    mocks.parentFindFirst.mockResolvedValueOnce(currentRoot())
+    mocks.turnFindFirst.mockResolvedValueOnce({ id: "turn_1", rootTaskId: "root_1", status: "waiting_for_dependency", leaseOwnerId: null, leaseExpiresAt: null, ...overrides })
+    const { GET } = await import("./route")
+    expect((await (await GET(request("", "root_1"), rootContext)).json()).wait).toBeNull()
+    expect(mocks.waitFindMany).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["a wait with a different server outcome ID", [currentRootWait({ id: "other_wait" })]],
+    ["ambiguous current waits", [currentRootWait(), currentRootWait({ id: "other_wait" })]],
+  ] as const)("returns no Root projection for %s", async (_label, waits) => {
+    mocks.parentFindFirst.mockResolvedValueOnce(currentRoot())
+    mocks.turnFindFirst.mockResolvedValueOnce({ id: "turn_1", rootTaskId: "root_1", status: "waiting_for_dependency", leaseOwnerId: null, leaseExpiresAt: null })
+    mocks.stepFindFirst.mockResolvedValueOnce({
+      id: "root_step_1", sessionId: "session_1", turnId: "turn_1", taskId: "root_1", attempt: 1, ordinal: 2, status: "waiting_for_tool",
+    })
+    mocks.waitFindMany.mockResolvedValueOnce(waits)
+    const { GET } = await import("./route")
+    expect((await (await GET(request("", "root_1"), rootContext)).json()).wait).toBeNull()
+    expect(mocks.targetFindMany).not.toHaveBeenCalled()
   })
 
   it("returns only a current same-scope wait projection in one RepeatableRead tenant transaction", async () => {
@@ -170,6 +258,8 @@ describe("authenticated current child-wait route", () => {
 
   it.each([
     ["root task", { parentTaskId: null }],
+    ["empty parent", { parentTaskId: "" }],
+    ["missing parent", { parentTaskId: undefined }],
     ["stale attempt", { attemptCount: 1 }],
     ["leased parent", { leaseOwner: "worker_1" }],
     ["non-waiting parent", { status: "running" }],
