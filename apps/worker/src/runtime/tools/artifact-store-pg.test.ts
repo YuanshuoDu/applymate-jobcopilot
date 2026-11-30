@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import type { Pool } from "pg"
+import { vi } from "vitest"
 import type { AgentArtifactSourceDigestReader } from "../../db/agent-artifact-repo.js"
 import { hashArtifactContent } from "../subagents/artifact-adapters.js"
 import { PgArtifactToolStore } from "./artifact-store-pg.js"
@@ -23,6 +24,34 @@ function executionContext(taskId = "task-a", toolCallId = "call-a", leaseOwner =
 }
 
 describe("PgArtifactToolStore immutable persistence", () => {
+  it("preserves stale_hash mapping for duplicate source-base IDs with matching or changed content", async () => {
+    const duplicate = Object.assign(new Error("duplicate key violates unique constraint"), { code: "23505" })
+    const calls: Array<{ sql: string; values?: readonly unknown[] }> = []
+    const client = {
+      query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
+        calls.push({ sql, values })
+        if (sql.includes("pg_current_xact_id()::text AS transaction_id")) return { rows: [{ transaction_id: "42" }], rowCount: 1 }
+        if (sql.startsWith('INSERT INTO "agent_artifact"')) throw duplicate
+        return { rows: [], rowCount: 0 }
+      }),
+      release: vi.fn(),
+    }
+    const pool = { connect: vi.fn(async () => client) } as unknown as Pool
+    const store = new PgArtifactToolStore(pool)
+    const existingBase = { id: "resume-base-a", type: "resume" as const, userId: "user-a", jobId: "job-a", content: { summary: "same" } }
+
+    await expect(store.registerBase(existingBase)).rejects.toMatchObject({ code: "stale_hash" })
+    await expect(store.registerBase({ ...existingBase, content: { summary: "changed" } })).rejects.toMatchObject({ code: "stale_hash" })
+
+    const inserts = calls.filter(call => call.sql.startsWith('INSERT INTO "agent_artifact"'))
+    expect(inserts).toHaveLength(2)
+    expect(inserts.map(call => call.values?.[0])).toEqual(["resume-base-a", "resume-base-a"])
+    expect(inserts.map(call => call.values?.[5])).toEqual(['{"summary":"same"}', '{"summary":"changed"}'])
+    expect(inserts.every(call => !call.sql.includes("ON CONFLICT"))).toBe(true)
+    expect(calls.filter(call => call.sql === "ROLLBACK")).toHaveLength(2)
+    expect(client.release).toHaveBeenCalledTimes(2)
+  })
+
   it("persists, reads exact versions and reviews across store instances", async () => {
     const pool = new FakeArtifactPool() as unknown as Pool
     const writer = new PgArtifactToolStore(pool)
@@ -44,6 +73,89 @@ describe("PgArtifactToolStore immutable persistence", () => {
     await expect(store.writeDraft(scope, input)).resolves.toEqual(first)
     await expect(store.writeDraft(scope, { ...input, content: "changed", requestHash: hashArtifactContent("changed") })).rejects.toMatchObject({ code: "receipt_conflict" })
     expect((await store.listForUser(scope.userId, scope.jobId)).find(row => row.lifecycle === "draft")).toMatchObject({ version: 1, hash: first.contentHash })
+  })
+
+  it("checks scheduled material on the same client after staging the version and before commit", async () => {
+    const pool = new FakeArtifactPool()
+    let guardClient: Pick<import("pg").PoolClient, "query"> | undefined
+    const store = new PgArtifactToolStore(pool as unknown as Pool, undefined, async (client, userId, jobId) => {
+      guardClient = client
+      const result = await client.query("SELECT fake material guard", [userId, jobId])
+      return result.rows[0]?.current === true
+    })
+    const base = await store.registerBase({ id: "base-a", type: "cover_letter", userId: scope.userId, jobId: scope.jobId, content: "base" })
+
+    const version = await store.writeDraft(scope, {
+      baseArtifactId: base.id, baseHash: base.hash, content: "scheduled draft", constraints: {}, requestHash: hashArtifactContent("scheduled"),
+    })
+
+    const statements = pool.transactions.at(-1)!
+    const sourceLock = statements.findIndex(sql => sql.includes("hashtextextended($1::text, 0)"))
+    const sourceVerify = statements.findIndex((sql, index) => index > sourceLock && sql === "SELECT pg_current_xact_id()::text AS transaction_id")
+    const artifactLock = statements.findIndex(sql => sql.includes("pg_advisory_xact_lock(hashtext($1), hashtext($2))"))
+    const staged = statements.findIndex(sql => sql.startsWith('INSERT INTO "agent_artifact_version"'))
+    const jobLock = statements.findIndex(sql => sql.includes('FROM "Job"') && sql.endsWith("FOR SHARE"))
+    const guarded = statements.indexOf("SELECT fake material guard")
+    const leaseChecks = statements.flatMap((sql, index) => sql.includes('SELECT task."leaseExpiresAt" > clock_timestamp()') ? [index] : [])
+    expect(version.version).toBe(1)
+    expect(guardClient).toBe(pool.lastConnectedClient)
+    expect(sourceLock).toBeGreaterThanOrEqual(0)
+    expect(pool.sourceLockKeys.at(-1)).toEqual(["applymate:gate-source-fence:v1:user-a"])
+    expect(sourceVerify).toBeGreaterThan(sourceLock)
+    expect(artifactLock).toBeGreaterThan(sourceVerify)
+    expect(staged).toBeGreaterThan(artifactLock)
+    expect(jobLock).toBeGreaterThan(staged)
+    expect(guarded).toBeGreaterThan(jobLock)
+    expect(leaseChecks.at(-1)).toBeGreaterThan(guarded)
+    expect(statements.at(-1)).toBe("COMMIT")
+  })
+
+  it("rolls back a scheduled draft before writing when the source fence fails", async () => {
+    const pool = new FakeArtifactPool()
+    const guard = vi.fn(async () => true)
+    const store = new PgArtifactToolStore(pool as unknown as Pool, undefined, guard)
+    const base = await store.registerBase({ id: "base-a", type: "cover_letter", userId: scope.userId, jobId: scope.jobId, content: "base" })
+    pool.failSourceFence = true
+
+    await expect(store.writeDraft(scope, {
+      baseArtifactId: base.id, baseHash: base.hash, content: "draft", constraints: {}, requestHash: hashArtifactContent("request"),
+    })).rejects.toThrow("source material fence transaction verification failed")
+    expect(guard).not.toHaveBeenCalled()
+    expect(pool.transactions.at(-1)?.at(-1)).toBe("ROLLBACK")
+    expect(pool.transactions.at(-1)?.some(sql => sql.startsWith('INSERT INTO "agent_artifact_version"'))).toBe(false)
+  })
+
+  it("rolls back a staged scheduled draft when current material is unavailable or stale", async () => {
+    const pool = new FakeArtifactPool()
+    const store = new PgArtifactToolStore(pool as unknown as Pool, undefined, async () => false)
+    const base = await store.registerBase({ id: "base-a", type: "cover_letter", userId: scope.userId, jobId: scope.jobId, content: "base" })
+
+    await expect(store.writeDraft(scope, {
+      baseArtifactId: base.id, baseHash: base.hash, content: "stale draft", constraints: {}, requestHash: hashArtifactContent("stale"),
+    })).rejects.toMatchObject({ code: "stale_source" })
+
+    expect(pool.transactions.at(-1)?.at(-1)).toBe("ROLLBACK")
+    expect(pool.transactions.at(-1)?.some(sql => sql.startsWith('INSERT INTO "agent_artifact_version"'))).toBe(true)
+    await expect(store.listForUser(scope.userId, scope.jobId)).resolves.toHaveLength(1)
+    await expect(store.readVersion(scope, { artifactId: `cover-letter:${hashArtifactContent({ userId: scope.userId, jobId: scope.jobId }).slice(7)}`,
+      version: 1, contentHash: hashArtifactContent("stale draft"), sourceDigest: prep.sourceDigest })).resolves.toBeNull()
+  })
+
+  it("rechecks task lease after a successful scheduled material guard", async () => {
+    const pool = new FakeArtifactPool()
+    const store = new PgArtifactToolStore(pool as unknown as Pool, undefined, async () => {
+      pool.fence.leaseExpiresAt = new Date(0)
+      return true
+    })
+    const base = await store.registerBase({ id: "base-a", type: "cover_letter", userId: scope.userId, jobId: scope.jobId, content: "base" })
+
+    await expect(store.writeDraft(scope, {
+      baseArtifactId: base.id, baseHash: base.hash, content: "expired draft", constraints: {}, requestHash: hashArtifactContent("expired"),
+    })).rejects.toMatchObject({ code: "task_fence_denied" })
+
+    expect(pool.transactions.at(-1)?.at(-1)).toBe("ROLLBACK")
+    expect(pool.transactions.at(-1)?.filter(sql => sql.includes('SELECT task."leaseExpiresAt" > clock_timestamp()')).length).toBe(2)
+    await expect(store.listForUser(scope.userId, scope.jobId)).resolves.toHaveLength(1)
   })
 
   it("checks the expected version and hash under the locked current head", async () => {
@@ -287,6 +399,10 @@ class FakeArtifactPool {
   conflictWinnerReads = 0
   private resolvingVersionConflict = false
   private advisoryLockTail: Promise<void> = Promise.resolve()
+  readonly sourceLockKeys: unknown[][] = []
+  failSourceFence = false
+  readonly transactions: string[][] = []
+  lastConnectedClient: object | undefined
   readonly fence = {
     leaseOwner: "worker-a", attemptCount: 1, status: "running", interruptRequestedAt: null as Date | null,
     leaseExpiresAt: new Date("2099-01-01T00:00:00Z"), sessionStatus: "active", turnStatus: "waiting",
@@ -295,23 +411,47 @@ class FakeArtifactPool {
   }
   async connect() {
     let releaseLock: (() => void) | undefined
-    return {
+    let jobLockHeld = false
+    let transactionStatements: string[] = []
+    let transactionSnapshot: ReturnType<FakeArtifactPool["snapshot"]> | undefined
+    const client = {
       query: async (sql: string, values?: unknown[]) => {
-        if (sql.includes("pg_advisory_xact_lock")) {
+        if (sql.includes("hashtextextended($1::text, 0)")) {
+          transactionStatements.push(sql)
+          this.sourceLockKeys.push(values ?? [])
+          if (this.failSourceFence) throw new Error("fence failure")
+          return this.query(sql, values)
+        }
+        if (sql.includes("pg_advisory_xact_lock(hashtext($1), hashtext($2))")) {
+          if (jobLockHeld) return this.empty()
           const predecessor = this.advisoryLockTail
           this.advisoryLockTail = new Promise<void>(resolve => { releaseLock = resolve })
           await predecessor
-          return this.empty()
+          jobLockHeld = true
+          transactionSnapshot = this.snapshot()
         }
+        if (sql === "BEGIN") transactionSnapshot = this.snapshot()
+        transactionStatements.push(sql)
         const result = await this.query(sql, values)
-        if (sql === "COMMIT" || sql === "ROLLBACK") { releaseLock?.(); releaseLock = undefined }
+        if (sql === "COMMIT" || sql === "ROLLBACK") {
+          if (sql === "ROLLBACK" && transactionSnapshot) this.restore(transactionSnapshot)
+          this.transactions.push(transactionStatements)
+          transactionStatements = []
+          transactionSnapshot = undefined
+          releaseLock?.(); releaseLock = undefined; jobLockHeld = false
+        }
         return result
       },
-      release: () => { releaseLock?.(); releaseLock = undefined },
+      release: () => { releaseLock?.(); releaseLock = undefined; jobLockHeld = false },
     }
+    this.lastConnectedClient = client
+    return client
   }
   async query(sql: string, values: unknown[] = []): Promise<Result> {
+    if (sql.includes("pg_current_xact_id()::text AS transaction_id")) return this.one({ transaction_id: "42" })
     if (/^(BEGIN|COMMIT|ROLLBACK)/.test(sql) || sql.includes("set_config") || sql.includes("pg_advisory_xact_lock")) return { rows: [], rowCount: 0 }
+    if (sql.includes('FROM "Job"') && sql.endsWith("FOR SHARE")) return this.one(values?.[0] === "job-a" && values?.[1] === "user-a" ? { id: "job-a" } : undefined)
+    if (sql === "SELECT fake material guard") return this.one({ current: values?.[0] === "user-a" && values?.[1] === "job-a" })
     if (sql.includes('FROM "sub_agent_tasks" AS task') && sql.includes("selectedJobPreparation")) {
       const valid = (values[0] === "task-a" || values[0] === "review-task") && values[1] === "user-a" && values[2] === "session-a"
         && values[3] === "turn-a" && values[4] === "root-a" && values[5] === "root-a" && values[6] === this.fence.leaseOwner
@@ -407,6 +547,15 @@ class FakeArtifactPool {
     if (!this.expireLeaseAfterReceiptRead) return
     this.expireLeaseAfterReceiptRead = false
     this.fence.leaseExpiresAt = new Date(0)
+  }
+  private snapshot() {
+    const clone = (values: Map<string, Row>) => new Map([...values].map(([key, value]) => [key, { ...value }]))
+    return { artifacts: clone(this.artifacts), versions: clone(this.versions), versionReceipts: clone(this.versionReceipts), reviews: clone(this.reviews), reviewReceipts: clone(this.reviewReceipts) }
+  }
+  private restore(snapshot: ReturnType<FakeArtifactPool["snapshot"]>) {
+    const restore = (target: Map<string, Row>, source: Map<string, Row>) => { target.clear(); for (const [key, value] of source) target.set(key, value) }
+    restore(this.artifacts, snapshot.artifacts); restore(this.versions, snapshot.versions); restore(this.versionReceipts, snapshot.versionReceipts)
+    restore(this.reviews, snapshot.reviews); restore(this.reviewReceipts, snapshot.reviewReceipts)
   }
   private empty(): Result { return { rows: [], rowCount: 0 } }
   private one(row?: Row): Result { return { rows: row ? [row] : [], rowCount: row ? 1 : 0 } }

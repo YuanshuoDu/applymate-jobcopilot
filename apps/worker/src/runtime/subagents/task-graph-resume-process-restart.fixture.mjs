@@ -1,4 +1,5 @@
 import { errorMonitor } from "node:events"
+import { Buffer } from "node:buffer"
 import { isDeepStrictEqual } from "node:util"
 import { Queue, Worker } from "bullmq"
 import { Pool } from "pg"
@@ -12,6 +13,9 @@ import { hashArtifactContent } from "./artifact-adapters.ts"
 import { writerArtifactReferenceFromTaskContext } from "./task-graph-dependency-context.ts"
 import { defaultSubagentPolicy, parseSubagentJobPayload } from "./types.ts"
 import { PgSubagentTaskStore } from "./pg-store.ts"
+import { AgentTreeManager } from "./manager.ts"
+import { parseSubagentDispatchJobId } from "./dispatch-identity.ts"
+import { createCorrectionWriterRestartModel } from "./task-graph-correction-writer-restart.fixture-support.mjs"
 import { TASK_GRAPH_TEMPLATES } from "./task-graph-templates.ts"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.ts"
 import { TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-pg-verification.ts"
@@ -1035,6 +1039,15 @@ async function startSelectedJobQueueWorker(runtime) {
     if (!payload || payload.sessionId !== selected.sessionId || payload.rootTaskId !== selected.rootTaskId) {
       throw new Error("p3_selected_job_queue_payload_scope_invalid")
     }
+    const dispatchIdentity = selected.correctionWriterMode === true
+      ? parseSubagentDispatchJobId(job.id, payload.taskId)
+      : undefined
+    if (selected.correctionWriterMode === true) {
+      if (!dispatchIdentity || payload.taskId !== selected.correctionWriterTaskId) {
+        throw new Error("p3_correction_writer_dispatch_identity_invalid")
+      }
+      say(`P3_CORRECTION_WRITER_BULL_DELIVERY ${payload.taskId} ${dispatchIdentity.generation} ${process.pid}`)
+    }
     if (payload.taskId === selected.stopReviewerTaskId) {
       say("P3_SELECTED_JOB_STOP_REVIEW_QUEUED " + payload.taskId)
       await waitForCommand("start-selected-job-review:" + payload.taskId)
@@ -1049,7 +1062,7 @@ async function startSelectedJobQueueWorker(runtime) {
         throw new Error("p3_selected_job_child_lease_scope_invalid")
       }
       const taskSelection = record(record(lease.context)?.selectedJobPreparation)
-      const selectedTaskIds = [selected.writerTaskId, selected.reviewerTaskId, selected.stopReviewerTaskId]
+      const selectedTaskIds = [selected.writerTaskId, selected.reviewerTaskId, selected.stopReviewerTaskId, selected.correctionWriterTaskId]
         .filter(taskId => typeof taskId === "string")
       if (taskSelection?.jobId !== selected.jobId || !selectedTaskIds.includes(lease.id)) {
         throw new Error("p3_selected_job_task_lineage_invalid")
@@ -1058,10 +1071,31 @@ async function startSelectedJobQueueWorker(runtime) {
         role: lease.role, ownerId: lease.ownerId, attemptCount: lease.attemptCount,
         taskId: lease.id, path: lease.path,
       }
+      const turnStore = createPgTurnEngineStore(pool)
+      const gatedTurnStore = {
+        ...turnStore,
+        async startStep(input) {
+          if (selected.correctionWriterMode === true && selected.pauseAfterCorrectionReceipt === true
+            && input.owner.kind === "task" && input.owner.taskId === selected.correctionWriterTaskId
+            && input.attempt === 1 && observations.predecessorArtifactRead === true
+            && observations.draftToolCallEmitted === true
+            && observations.postDraftStepGateReached !== true) {
+            observations.postDraftStepGateReached = true
+            say(`P3_CORRECTION_WRITER_POST_DRAFT_STEP_GATE ${lease.id} ${lease.attemptCount}`)
+            await waitForCommand(`continue-correction-writer:${lease.id}`)
+          }
+          return turnStore.startStep(input)
+        },
+      }
       const executor = createProductionChildExecutor({
         pool,
+        turnStore: gatedTurnStore,
         authorizeUsage: async () => noReservationUsageAuthorization(),
         modelRuntimeFactory: ({ task }) => {
+          if (task.id === selected.correctionWriterTaskId && selected.correctionWriterMode === true) {
+            return createCorrectionWriterRestartModel({ selected, task, observations, modelProfile,
+              latestToolResult, record, say, roleResultSchema: ROLE_RESULT_SCHEMA })
+          }
           if (task.role === "writer") return selectedJobDraftModel(selected, task, observations)
           if (task.role === "reviewer") return selectedJobReviewerModel(selected, task, observations)
           throw new Error("p3_unexpected_selected_job_child_role")
@@ -1069,9 +1103,10 @@ async function startSelectedJobQueueWorker(runtime) {
       })
       childResult = await executor({ lease })
       return childResult
-    })
+    }, dispatchIdentity)
     const structured = record(record(childResult?.result)?.structuredResult)
-    say("P3_SELECTED_JOB_CHILD_SETTLED " + payload.taskId + " " + JSON.stringify({
+    const settlement = {
+      ...(selected.correctionWriterMode === true && dispatchIdentity ? { dispatchGeneration: dispatchIdentity.generation } : {}),
       ...leaseIdentity,
       managerStatus: outcome.status,
       childStatus: childResult?.status ?? null,
@@ -1079,9 +1114,15 @@ async function startSelectedJobQueueWorker(runtime) {
       reviewStatus: structured?.reviewStatus ?? null,
       reviewHash: structured?.reviewHash ?? null,
       observations,
-    }))
+    }
+    const settlementJson = JSON.stringify(settlement)
+    say("P3_SELECTED_JOB_CHILD_SETTLED " + payload.taskId + " " + settlementJson)
+    if (selected.correctionWriterMode === true && dispatchIdentity) {
+      say(`P3_CORRECTION_WRITER_SETTLED ${payload.taskId} ${dispatchIdentity.generation} ${settlementJson}`)
+    }
     return outcome
-  }, { connection: redisConnection, skipVersionCheck: true, concurrency: 1 })
+  }, { connection: redisConnection, skipVersionCheck: true, concurrency: 1,
+    ...(selected.correctionWriterMode === true ? { lockDuration: 1_000, stalledInterval: 500, maxStalledCount: 1 } : {}) })
   selectedJobWorker = worker
   await worker.waitUntilReady()
   say("P3_SELECTED_JOB_QUEUE_READY " + selected.queueName)
@@ -1090,6 +1131,24 @@ async function startSelectedJobQueueWorker(runtime) {
 function flags() {
   return { cognitiveLoopEnabled: false, planningEnabled: true, planningExecutionEnabled: true, taskGraphPlanningEnabled: true,
     childExecutionEnabled: true, coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false }
+}
+async function runCorrectionWriterRestartWorker(resume) {
+  const selected = record(ids.selectedJob)
+  if (!selected || selected.correctionWriterMode !== true || typeof selected.correctionWriterTaskId !== "string") {
+    throw new Error("p3_correction_writer_restart_scope_missing")
+  }
+  if (resume) {
+    assertNoPrivateArtifactFixtureData(selected, JSON.stringify(selected))
+    if (["body", "baseArtifactId", "baseHash", "predecessorRef", "correctionReadCallId"].some(key => Object.hasOwn(selected, key))) {
+      throw new Error("p3_correction_writer_resume_fixture_input_contains_private_artifact_data")
+    }
+  }
+  const ownerId = `p3-correction-writer-worker-${resume ? "two" : "one"}-${process.pid}`
+  const manager = new AgentTreeManager(new PgSubagentTaskStore(pool, 2_500), { heartbeatMs: 200 })
+  const runtime = await startRuntime(ownerId, resume, manager)
+  await startSelectedJobQueueWorker(runtime)
+  say("P3_CORRECTION_WRITER_RESTART_READY " + (resume ? "worker_two" : "worker_one"))
+  await waitForStop()
 }
 function assertRestoredGraph(request) {
   const graph = graphFromRequest(request), nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : [], expected = ids.expectedSnapshot?.nodes
@@ -1375,10 +1434,11 @@ function node(key, templateId, goal, successCriteria, dependsOn) {
   return { key, templateId, goal, successCriteria, dependsOn, verification }
 }
 function waitArgs(key, taskIds) { return { idempotencyKey: key + ":" + ids.turnId, taskIds, mode: "all", timeoutMs: 30_000 } }
-async function startRuntime(workerOwnerId, resume) {
+async function startRuntime(workerOwnerId, resume, manager) {
   return createCanonicalTurnRuntime(pool, {
     workerId: workerOwnerId, productionFlags: flags(), taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
     taskGraphTemplates: TASK_GRAPH_TEMPLATES, authorizeUsage: async () => noReservationUsageAuthorization(),
+    ...(manager ? { manager } : {}),
     modelRuntimeFactory() {
       let modelRounds = 0
       return { adapter: {
@@ -1454,9 +1514,13 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
       return state
     }
     : undefined
+  const historyManager = ids.scoutHistoryWitness === true
+    ? new (await import("./manager.ts")).AgentTreeManager(new PgSubagentTaskStore(pool, 12_000), { heartbeatMs: 2_000 })
+    : undefined
   return createCanonicalTurnRuntime(pool, {
     workerId: workerOwnerId, productionFlags: flags(), taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
     taskGraphTemplates: TASK_GRAPH_TEMPLATES, authorizeUsage: async () => noReservationUsageAuthorization(),
+    ...(historyManager ? { manager: historyManager } : {}),
     ...(stateLoader ? { stateLoader } : {}),
     modelRuntimeFactory() {
       let modelRounds = 0
@@ -1595,7 +1659,7 @@ async function createArchivedWaitChildren(rootTaskId) {
   return taskIds
 }
 async function startArchivedWaitRuntime(workerOwnerId, resume) {
-  let barrierReached = false, rounds = 0
+  let barrierReached = false, rounds = 0, archivedWaitRequestScope = null, historicalTailProjected = false
   return createCanonicalTurnRuntime(pool, {
     workerId: workerOwnerId,
     productionFlags: { ...flags(), taskGraphPlanningEnabled: false },
@@ -1603,6 +1667,22 @@ async function startArchivedWaitRuntime(workerOwnerId, resume) {
     turnEngineStoreFactory(database, terminalGuard) {
       const base = createPgTurnEngineStore(database, terminalGuard)
       return new Proxy(base, { get(target, property, receiver) {
+        if (property === "appendEvent") return async input => {
+          const owner = record(input?.owner), scope = archivedWaitRequestScope
+          const exactHistoricalCompletion = !resume && !historicalTailProjected && scope
+            && input?.type === "model.completed" && input.correlationId === scope.stepId && input.itemId === null
+            && owner?.kind === "turn" && owner.taskId === scope.rootTaskId && owner.rootTaskId === scope.rootTaskId
+            && owner.sessionId === ids.sessionId && owner.turnId === ids.turnId && owner.userId === ids.userId
+          if (!exactHistoricalCompletion) return target.appendEvent(input)
+          const payload = record(input.payload)
+          if (!payload || JSON.stringify(Object.keys(payload).sort()) !== JSON.stringify(["model", "provider", "taskId", "toolCallCount"])
+            || payload.taskId !== scope.rootTaskId || payload.toolCallCount !== 1) {
+            throw new Error("p3_archived_wait_historical_cut_invalid")
+          }
+          const appended = await target.appendEvent({ ...input, payload: { ...payload, toolCallCount: 2 } })
+          historicalTailProjected = true
+          return appended
+        }
         if (property === "updateStep") return async input => {
           if (!resume && !barrierReached && input.owner.kind === "turn" && input.owner.turnId === ids.turnId
             && input.status === "waiting_for_tool") {
@@ -1625,13 +1705,17 @@ async function startArchivedWaitRuntime(workerOwnerId, resume) {
           if (!resume) archivedWaitProgress("model_stream_entered", rounds)
           if (!resume) {
             if (rounds !== 1) throw new Error("p3_archived_wait_unexpected_first_model_round")
-            if (!request.tools.some(tool => record(tool)?.name === "agent.wait")
-              || !request.tools.some(tool => record(tool)?.name === "agent.list")) {
+            if (!request.tools.some(tool => record(tool)?.name === "agent.wait")) {
               throw new Error("p3_archived_wait_fixture_tools_missing")
             }
             archivedWaitProgress("tools_validated", rounds)
-            const rootTaskId = record(request?.metadata)?.taskId
-            if (typeof rootTaskId !== "string" || !rootTaskId) throw new Error("p3_archived_wait_root_identity_missing")
+            const metadata = record(request?.metadata)
+            const rootTaskId = metadata?.taskId, stepId = metadata?.stepId
+            if (typeof rootTaskId !== "string" || !rootTaskId || metadata?.sessionId !== ids.sessionId
+              || metadata?.turnId !== ids.turnId || typeof stepId !== "string" || !stepId) {
+              throw new Error("p3_archived_wait_root_identity_missing")
+            }
+            archivedWaitRequestScope = { rootTaskId, stepId }
             archivedWaitProgress("root_identity_validated", rounds)
             const taskIds = await createArchivedWaitChildren(rootTaskId)
             say("P3_ARCHIVED_WAIT_TASKS_CREATED " + JSON.stringify({ rootTaskId, taskIds }))
@@ -1639,7 +1723,6 @@ async function startArchivedWaitRuntime(workerOwnerId, resume) {
             yield toolCall(archivedWaitCallId, "agent.wait", {
               idempotencyKey: `p3-process-archived-wait:${ids.turnId}`, taskIds, mode: "all", timeoutMs: 30_000,
             })
-            yield toolCall("p3-process-archived-wait-unexecuted-tail", "agent.list", { includeTerminal: true })
             yield { type: "usage", inputTokens: 23, outputTokens: 11, estimatedCostUsd: 0.004 }
             yield { type: "completed", finishReason: "tool_calls" }
             return
@@ -1940,9 +2023,127 @@ async function runDiscoverySecondWorker() {
   const ownerId = "p3-process-restart-discovery-worker-" + process.pid
   const runtime = await startDiscoveryRuntime(ownerId, true)
   const { createProductionChildExecutor } = await import("./production-child-runtime.ts")
+  const historyModule = ids.scoutHistoryWitness === true
+    ? await import("./task-graph-scout-history-restart.fixture-support.mjs") : undefined
+  const historySupport = historyModule ? historyModule.createScoutHistoryRestartSupport({
+    candidateJobId: ids.jobId, paddingJobId: ids.paddingJobId,
+  }) : undefined
+  const historyTurnStoreModule = historySupport ? await import("../turns/turn-engine-store.ts") : undefined
+  const historyTurnStore = historyTurnStoreModule?.createPgTurnEngineStore(pool)
+  const finalReadBatchEmitted = new Map()
+  let historyBarrierUsed = false
+  const turnStore = historyTurnStore ? {
+    ...historyTurnStore,
+    async startStep(input) {
+      const taskId = input.owner.kind === "task" ? input.owner.taskId : undefined
+      const executionKey = taskId ? `${taskId}:${input.attempt}` : undefined
+      const finalReadBatch = executionKey ? finalReadBatchEmitted.get(executionKey) : undefined
+      if (!historyBarrierUsed && ids.pauseScoutHistoryBeforeNextStep === true && input.owner.kind === "task"
+        && input.attempt === 1 && finalReadBatch) {
+        historyBarrierUsed = true
+        say("P3_DISCOVERY_SCOUT_HISTORY_COMMITTED " + JSON.stringify({
+          attempt: 1, referenceBytes: finalReadBatch.referenceBytes, readCalls: finalReadBatch.readCalls,
+          lastReadStepClosed: true,
+        }))
+        await waitForCommand("continue-scout-history-next-step")
+      }
+      return historyTurnStore.startStep(input)
+    },
+  } : undefined
   const executeChild = createProductionChildExecutor({
     pool, authorizeUsage: async () => noReservationUsageAuthorization(),
+    ...(turnStore ? { turnStore } : {}),
+    ...(historySupport ? { jobDiscoveryClient: historySupport.client } : {}),
     modelRuntimeFactory({ task }) {
+      if (historySupport && task.role === "scout") {
+        let rounds = 0, readBatchIndex = 0, totalReadCalls = 0
+        const callPrefix = `p3-scout-history:${task.id}:${task.attemptCount}`
+        const completedScout = () => {
+          const evidence = [ids.jobId, ids.paddingJobId].map(jobId => ({
+            id: `read:job:${jobId}`, kind: "job", ref: jobId, source: "greenhouse",
+          }))
+          return { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
+            candidates: [ids.jobId, ids.paddingJobId].map((jobId, index) => ({
+              jobId, source: "greenhouse", url: `https://jobs.example.invalid/discovery-history/${index}`,
+              evidenceIds: [`read:job:${jobId}`],
+            })),
+            evidence, summary: "Completed from digest-verified durable discovery history" }
+        }
+        const projection = (request, expected) => {
+          const prefix = "[harness context layer=tool_observation trust=UNTRUSTED_DATA source=tool-or-subagent]\n"
+          const messages = Array.isArray(request.messages) ? request.messages : []
+          const modelMessageBytes = Buffer.byteLength(JSON.stringify(messages), "utf8")
+          const serialized = JSON.stringify(messages)
+          const blocks = messages.flatMap(message => Array.isArray(message?.content) ? message.content : [])
+            .flatMap(part => part?.type === "text" && typeof part.text === "string" && part.text.startsWith(prefix)
+              ? [part.text.slice(prefix.length)] : [])
+            .flatMap(text => { try { const parsed = record(JSON.parse(text)); return parsed ? [parsed] : [] } catch { return [] } })
+            .filter(block => block.schemaVersion === "agent-harness.v2.child-discovery-history")
+          const block = blocks.length === 1 ? blocks[0] : undefined
+          const reference = record(block?.discoveryReference)
+          const candidates = Array.isArray(block?.candidates) ? block.candidates.map(record) : []
+          const omitted = record(block?.omitted)
+          const compact = Boolean(block && Object.keys(block).sort().join(",") === "candidates,discoveryReference,omitted,schemaVersion"
+            && reference && Object.keys(reference).sort().join(",") === "$ref,sha256,sizeBytes"
+            && reference.$ref === expected.ref && reference.sha256 === expected.sha256 && reference.sizeBytes === expected.sizeBytes
+            && candidates.length === 2 && candidates[0]?.jobId === ids.jobId && candidates[0]?.source === "greenhouse"
+            && candidates[1]?.jobId === ids.paddingJobId && candidates[1]?.source === "greenhouse"
+            && candidates.every(candidate => candidate && Object.keys(candidate).sort().join(",") === "jobId,source")
+            && omitted?.reason === "bounded_context" && Array.isArray(omitted.fields)
+            && omitted.fields.join(",") === "company,description,evidence,fullDescription,location,logo,salary,title,url,usage"
+            && modelMessageBytes < 64 * 1024 && !serialized.includes(historyModule.SCOUT_HISTORY_BODY))
+          return { compact, modelMessageBytes, rawHistoryAbsent: !serialized.includes(historyModule.SCOUT_HISTORY_BODY) }
+        }
+        return { id: `p3-scout-history-model-${task.attemptCount}`, profile: modelProfile(), async *stream(request) {
+          rounds += 1
+          if (task.attemptCount === 1 && rounds === 1) {
+            if (!request.tools.some(tool => record(tool)?.name === "jobs.discover")) throw new Error("p3_scout_history_discover_tool_missing")
+            yield toolCall(`${callPrefix}:discover:415-555-0134`, "jobs.discover", historyModule.SCOUT_HISTORY_DISCOVERY_INPUT)
+            yield { type: "completed", finishReason: "tool_calls" }; return
+          }
+          if (task.attemptCount === 1) {
+            const receipt = latestToolResultForExactToolInput(request, "jobs.discover", historyModule.SCOUT_HISTORY_DISCOVERY_INPUT)
+            const reference = record(receipt?.result)
+            const plan = historySupport.planFor(task)
+            if (!reference || typeof reference.$ref !== "string" || !plan
+              || reference.sizeBytes !== plan.sizeBytes || reference.sha256 !== plan.sha256) {
+              throw new Error("p3_scout_history_discovery_reference_missing")
+            }
+            if (readBatchIndex < plan.cursorBatches.length) {
+              const batch = plan.cursorBatches[readBatchIndex++]
+              for (const cursor of batch) {
+                const readInput = { referenceId: reference.$ref, ...(cursor === undefined ? {} : { cursor }) }
+                yield toolCall(`${callPrefix}:read:${totalReadCalls++}:415-555-0134`, "tool_results.read", readInput)
+              }
+              if (readBatchIndex === plan.cursorBatches.length) {
+                finalReadBatchEmitted.set(`${task.id}:${task.attemptCount}`, {
+                  referenceBytes: plan.sizeBytes, readCalls: totalReadCalls,
+                })
+              }
+              yield { type: "completed", finishReason: "tool_calls" }; return
+            }
+            if (ids.pauseScoutHistoryBeforeNextStep === true) throw new Error("p3_scout_history_pre_step_barrier_missing")
+            const compact = projection(request, { ref: reference.$ref, sha256: reference.sha256, sizeBytes: reference.sizeBytes })
+            if (!compact.compact) throw new Error("p3_scout_history_live_projection_missing")
+            yield { type: "text_delta", text: JSON.stringify(completedScout()) }
+            yield { type: "completed", finishReason: "stop" }; return
+          }
+          if (task.attemptCount === 2 && rounds === 1) {
+            const expected = record(ids.historyReference)
+            if (!expected || typeof expected.ref !== "string" || typeof expected.sha256 !== "string"
+              || !Number.isSafeInteger(expected.sizeBytes)) throw new Error("p3_scout_history_resume_reference_missing")
+            const compact = projection(request, expected)
+            if (!compact.compact) throw new Error("p3_scout_history_resume_projection_missing")
+            say("P3_DISCOVERY_SCOUT_HISTORY_RESUMED " + JSON.stringify({
+              attempt: 2, compactContext: compact.compact, modelMessageBytes: compact.modelMessageBytes,
+              rawHistoryAbsent: compact.rawHistoryAbsent,
+            }))
+            yield { type: "text_delta", text: JSON.stringify(completedScout()) }
+            yield { type: "completed", finishReason: "stop" }; return
+          }
+          throw new Error("p3_unexpected_scout_history_model_attempt")
+        } }
+      }
       let rounds = 0
       const callId = `p3-process-restart-discovery-read:${task.id}:${task.attemptCount}:415-555-0134`
       return { id: `p3-process-restart-discovery-${task.role}-model`, profile: modelProfile(), async *stream(request) {
@@ -2063,11 +2264,14 @@ try {
     say("P3_PRIVATE_FIXTURE_GUARD_OK")
     process.stdin.off("data", onStdinData); process.stdin.pause(); process.stdin.destroy()
   }
-  else if (mode === "park-parent" || mode === "resume-parent" || mode === "park-discovery" || mode === "resume-discovery"
+  else if (mode === "correction-writer-worker-one" || mode === "correction-writer-worker-two"
+    || mode === "park-parent" || mode === "resume-parent" || mode === "park-discovery" || mode === "resume-discovery"
     || mode === "crash-archived-wait" || mode === "resume-archived-wait") {
     assertDisposableServiceUrls()
     await loadSharedRedisModule()
-    if (mode === "park-parent") await runFirstWorker()
+    if (mode === "correction-writer-worker-one") await runCorrectionWriterRestartWorker(false)
+    else if (mode === "correction-writer-worker-two") await runCorrectionWriterRestartWorker(true)
+    else if (mode === "park-parent") await runFirstWorker()
     else if (mode === "resume-parent") await runSecondWorker()
     else if (mode === "park-discovery") await runDiscoveryFirstWorker()
     else if (mode === "resume-discovery") await runDiscoverySecondWorker()
