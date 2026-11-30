@@ -30,6 +30,13 @@ const Output = Type.Object({
   taskId: Type.String({ minLength: 1, maxLength: 256 }),
   attempt: Type.Integer({ minimum: 1 }),
 }, { additionalProperties: false })
+const DESCRIPTION = [
+  "After a replacement Scout is accepted on the current TaskGraph, request interruption of one exact superseded Scout by taskId and current graph revision.",
+  "The server derives its unique node and verifies the accepted scope. This records only an interruption request, not retirement or evidence; on success, call agent.wait for this exact task and refresh agent.list before replanning or completing.",
+  "On revision_mismatch, refresh the owner-scoped current TaskGraph and agent.list; use that refreshed graph's revision as expectedRevision, never the error's currentRevision alone.",
+  "Make at most one further retirement request, and only if fresh evidence confirms the same exact Scout task is still live and superseded and its exact accepted replacement remains current in this owner-scoped TaskGraph; the command still checks its existing preconditions.",
+  "If evidence is unavailable, stale, or ambiguous, the preconditions no longer hold, or the single retry conflicts again, wait for verified state or report the unresolved step; do not infer acceptance or retirement.",
+].join(" ")
 
 function safeCode(error: unknown): string {
   if (error instanceof TaskGraphCommandError && ["revision_mismatch", "task_graph_scout_retirement_unavailable"].includes(error.code)) return error.code
@@ -89,7 +96,7 @@ async function executeRetirement(
 export function createTaskGraphSupersededScoutRetirementTool(options: Options): RuntimeToolDefinition {
   return {
     schemaVersion, name: "agent.retire_superseded_scout", version: "1",
-    description: "After a replacement Scout is accepted on the current TaskGraph, request interruption of one exact superseded Scout by taskId and current graph revision. The server derives its unique node and verifies the accepted scope. This records only an interruption request, not retirement or evidence; call agent.wait for this exact task and refresh agent.list before replanning or completing.",
+    description: DESCRIPTION,
     capabilities: ["coordination"], inputSchema: Input, outputSchema: Output,
     risk: "internal_write", domain: "coordination", idempotency: "idempotent", timeoutMs: 15_000,
     requiredCapabilities: ["coordination", "canManageChildren"],
