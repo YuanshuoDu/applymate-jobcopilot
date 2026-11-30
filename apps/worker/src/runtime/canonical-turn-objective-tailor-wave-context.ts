@@ -161,8 +161,9 @@ export function parseObjectiveTailorWaveOutcomeObservation(
       const slot = descriptor?.enumerable && "value" in descriptor
         ? exactRecord(descriptor.value, ["effectivePair", "slotId", "status"]) : undefined
       const expected = expectedSlots?.[index]
-      if (!slot || slot.slotId !== `tailor-${index + 1}` || !EFFECTIVE_PAIRS.has(String(slot.effectivePair))
-        || !OUTCOME_STATUSES.has(String(slot.status)) || expected && (expected.slotId !== slot.slotId || expected.effectivePair !== slot.effectivePair)) return undefined
+      if (!slot || slot.slotId !== `tailor-${index + 1}` || typeof slot.effectivePair !== "string"
+        || !EFFECTIVE_PAIRS.has(slot.effectivePair) || typeof slot.status !== "string" || !OUTCOME_STATUSES.has(slot.status)
+        || expected && (expected.slotId !== slot.slotId || expected.effectivePair !== slot.effectivePair)) return undefined
       slots.push({ slotId: slot.slotId as string, effectivePair: slot.effectivePair as "initial" | "correction",
         status: slot.status as ObjectiveTailorWaveOutcomeObservation["slots"][number]["status"] })
     }
@@ -189,6 +190,8 @@ function validPair(value: unknown): boolean {
 function validChild(value: unknown): boolean {
   const child = exactRecord(value, ["readiness", "status", "taskId"])
   return !!child && typeof child.taskId === "string" && !!child.taskId.trim()
-    && ["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"].includes(String(child.status))
-    && ["ready", "waiting_for_dependencies", "blocked_dependency", "active", "terminal"].includes(String(child.readiness))
+    && typeof child.status === "string"
+    && ["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"].includes(child.status)
+    && typeof child.readiness === "string"
+    && ["ready", "waiting_for_dependencies", "blocked_dependency", "active", "terminal"].includes(child.readiness)
 }

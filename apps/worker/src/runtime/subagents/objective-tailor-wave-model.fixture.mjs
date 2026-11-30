@@ -150,33 +150,36 @@ export function createObjectiveTailorWaveModels({ deps, userId, sessionId, turnI
       const firstCorrectionSlotId = correctionSlotIds[0]
       if (tailors.length === 4 && wrongFeedback && wrongResult?.error && firstCorrectionSlotId
         && !tailors.some(call => call.input?.correctionSlotId === firstCorrectionSlotId)) {
-        const graph = currentGraph(request)
-        if (graph.revision !== Number(wrongFeedback.input?.expectedRevision)) throw new Error("fixture_wrong_feedback_changed_graph")
+        const outcomes = readVerifiedWaveOutcomes(request)
+        if (outcomes.graphRevision !== Number(wrongFeedback.input?.expectedRevision)) throw new Error("fixture_wrong_feedback_changed_graph")
+        const firstEligible = outcomes.slots.find(slot => slot.effectivePair === "initial" && slot.status === "needs_revision")
+        if (firstEligible?.slotId !== firstCorrectionSlotId) throw new Error("fixture_observation_unavailable")
         say("TAILOR_WRONG_FEEDBACK_REJECTED")
         yield* emit(`p3-1336-correct-slot-${slotOrdinal(firstCorrectionSlotId)}:${turnId}`, "agent.tailor",
-          { expectedRevision: graph.revision, correctionSlotId: firstCorrectionSlotId })
+          { expectedRevision: outcomes.graphRevision, correctionSlotId: firstEligible.slotId })
         return
       }
       if (tailors.length === 5 && !laterCorrectionCalls.length) {
-        const secondCorrectionSlotId = correctionSlotIds[1]
-        if (!firstCorrectionSlotId || !secondCorrectionSlotId) throw new Error("fixture_observation_unavailable")
+        const outcomes = readVerifiedWaveOutcomes(request)
+        const secondCorrectionSlotId = remainingCorrectionSlot(outcomes, correctionSlotIds[1])
+        if (!firstCorrectionSlotId) throw new Error("fixture_observation_unavailable")
         acceptedCorrectionReceipt(request, tailors[4], say, slotMarker(firstCorrectionSlotId))
         const graph = currentGraph(request)
         correctionSourceIdentity = objectiveTailorWaveIdentity(graph, SOURCE_KEYS, ANALYST_KEYS, 8, secondCorrectionSlotId)
         if (!correctionSourceIdentity) throw new Error("fixture_correction_receipt_invalid")
         yield* emit(`p3-1336-correct-slot-${slotOrdinal(secondCorrectionSlotId)}-attempt-1:${turnId}`, "agent.tailor",
-          { expectedRevision: graph.revision, correctionSlotId: secondCorrectionSlotId }); return
+          { expectedRevision: outcomes.graphRevision, correctionSlotId: secondCorrectionSlotId }); return
       }
       const lastLaterCorrection = laterCorrectionCalls.at(-1), lastLaterCorrectionResult = lastLaterCorrection && fixtureToolResult(request, lastLaterCorrection)
       if (lastLaterCorrectionResult?.error) {
-        const secondCorrectionSlotId = correctionSlotIds[1]
-        if (!secondCorrectionSlotId) throw new Error("fixture_observation_unavailable")
+        const outcomes = readVerifiedWaveOutcomes(request)
+        const secondCorrectionSlotId = remainingCorrectionSlot(outcomes, correctionSlotIds[1])
         const graph = currentGraph(request), currentIdentity = objectiveTailorWaveIdentity(graph, SOURCE_KEYS, ANALYST_KEYS, 8, secondCorrectionSlotId)
         if (!objectiveTailorCorrectionRetryEligible(lastLaterCorrectionResult, lastLaterCorrection, graph,
           correctionSourceIdentity, currentIdentity, laterCorrectionCalls.length)) throw new Error("fixture_correction_receipt_invalid")
         say(`TAILOR_CORRECTION_SLOT${slotOrdinal(secondCorrectionSlotId)}_RETRY_REVISION_MISMATCH`)
         yield* emit(`p3-1336-correct-slot-${slotOrdinal(secondCorrectionSlotId)}-attempt-${laterCorrectionCalls.length + 1}:${turnId}`,
-          "agent.tailor", { expectedRevision: graph.revision, correctionSlotId: secondCorrectionSlotId }); return
+          "agent.tailor", { expectedRevision: outcomes.graphRevision, correctionSlotId: secondCorrectionSlotId }); return
       }
       if (laterCorrectionCalls.length) {
         const [firstCorrectionId, secondCorrectionId] = correctionSlotIds
@@ -287,6 +290,11 @@ function readVerifiedWaveOutcomes(request) {
     graphRevision: observation.graphRevision, slots: observation.slots }, current.graphRevision, current.slots)
   if (!parsed || parsed.slots.length !== 8) throw new Error("fixture_observation_unavailable")
   return parsed
+}
+function remainingCorrectionSlot(outcomes, expectedSlotId) {
+  const remaining = outcomes.slots.filter(slot => slot.effectivePair === "initial" && slot.status === "needs_revision")
+  if (remaining.length !== 1 || remaining[0].slotId !== expectedSlotId) throw new Error("fixture_observation_unavailable")
+  return remaining[0].slotId
 }
 function plainRecord(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined

@@ -73,6 +73,8 @@ describe("Objective Tailor wave context projection", () => {
       { ...twoOutcomes, slots: [...twoOutcomes.slots].reverse() },
       { ...outcome, slots: [{ ...outcome.slots[0], slotId: "bad-slot" }] },
       { ...outcome, slots: [{ ...outcome.slots[0], status: "approved" }] },
+      { ...outcome, slots: [{ ...outcome.slots[0], status: ["ready"] }] },
+      { ...outcome, slots: [{ ...outcome.slots[0], effectivePair: ["initial"] }] },
       { ...outcome, slots: [{ ...outcome.slots[0], taskId: "private" }] },
     ]) expect(parseObjectiveTailorWaveOutcomeObservation(candidate, 3)).toBeUndefined()
     expect(parseObjectiveTailorWaveOutcomeObservation(twoOutcomes, 3, twoSlots)).toMatchObject({ slots: twoSlots })
@@ -85,5 +87,12 @@ describe("Objective Tailor wave context projection", () => {
     expect(objectiveTailorWaveSlotsFromCurrentGraph({ ...currentGraph, objectiveTailorWave: {
       ...currentGraph.objectiveTailorWave, slots: [{ ...currentGraph.objectiveTailorWave.slots[0], effectivePair: "correction" }],
     } })).toBeUndefined()
+    const [slot] = currentGraph.objectiveTailorWave.slots
+    for (const malformed of [{ status: ["completed"] }, { readiness: ["terminal"] }]) {
+      expect(objectiveTailorWaveSlotsFromCurrentGraph({ ...currentGraph, objectiveTailorWave: {
+        ...currentGraph.objectiveTailorWave, slots: [{ ...slot,
+          initial: { ...slot.initial, writer: { ...slot.initial.writer, ...malformed } } }],
+      } })).toBeUndefined()
+    }
   })
 })
