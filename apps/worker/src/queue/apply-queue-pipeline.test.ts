@@ -579,7 +579,11 @@ describe("apply-queue Phase 5 pipeline", () => {
     }
   }, 15_000);
 
-  it.each(["manual", "throw"] as const)("quiesces the paused Objective request before a %s provider outcome settles", async outcome => {
+  it.each([
+    { outcome: "manual", fenceState: "cancelled" },
+    { outcome: "throw", fenceState: "cancelled" },
+    { outcome: "manual", fenceState: "ready" },
+  ] as const)("quiesces an Objective $outcome outcome with a delayed $fenceState fence", async ({ outcome, fenceState }) => {
     const approvedUrl = "https://boards.greenhouse.io/acme/jobs/123";
     mocks.readApplyQueueMaterialMode.mockResolvedValueOnce("objective");
     mocks.loadTaskContext.mockResolvedValueOnce({ applyUrl: approvedUrl, persona: { fullName: "Ada Lovelace" },
@@ -593,12 +597,23 @@ describe("apply-queue Phase 5 pipeline", () => {
     mocks.fakePage.mainFrame.mockReturnValue(frame);
     const routeAbort = vi.fn(async () => { mocks.submissionEvents.push("route-aborted"); });
     const routeContinue = vi.fn();
-    mocks.acquireStartFence.mockImplementationOnce((_pool: unknown, _scope: unknown, options: { signal: AbortSignal }) =>
-      new Promise(resolve => {
-        const cancelled = (): void => resolve({ state: "cancelled", release: vi.fn().mockResolvedValue(undefined) });
-        if (options.signal.aborted) cancelled();
-        else options.signal.addEventListener("abort", cancelled, { once: true });
-      }));
+    let observeCancellation!: () => void;
+    const cancelled = new Promise<void>(resolve => { observeCancellation = resolve; });
+    let finishLateFence!: () => void;
+    const lateFence = new Promise<void>(resolve => { finishLateFence = resolve; });
+    const release = vi.fn(async () => { mocks.submissionEvents.push("fence-released"); });
+    mocks.acquireStartFence.mockImplementationOnce(async (_pool: unknown, _scope: unknown, { signal }: { signal: AbortSignal }) => {
+      await new Promise<void>(resolve => {
+        if (signal.aborted) resolve();
+        else signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      observeCancellation();
+      if (fenceState === "ready") {
+        await lateFence;
+        mocks.submissionEvents.push("late-fence-ready");
+      }
+      return { state: fenceState, release };
+    });
     mocks.objectiveSubmit.mockImplementationOnce(async (input: {
       task: { beforeSubmit?: (intent: { url: string; method: string }) => Promise<boolean> };
     }) => {
@@ -610,17 +625,60 @@ describe("apply-queue Phase 5 pipeline", () => {
         abort: routeAbort, fallback: vi.fn().mockResolvedValue(undefined) });
       void routeWork?.catch(() => undefined);
       if (outcome === "throw") throw new Error("provider failed");
+      if (fenceState === "ready") {
+        mocks.submissionEvents.push("browser-manual");
+        mocks.objectiveObservation.outcome.mockReturnValueOnce("not_forwarded");
+        return { status: "manual", durationMs: 7 };
+      }
       return { status: "manual", error: "No submit button found", durationMs: 7 };
     });
 
-    await expect(runApplyJob()).resolves.toBeUndefined();
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const job = runApplyJob();
+    try {
+      if (fenceState === "ready") {
+        await Promise.race([
+          cancelled,
+          job.then(() => { throw new Error("Objective job settled without cancelling its pending fence"); }),
+        ]);
+        expect(mocks.submissionEvents).toEqual(["browser-manual"]);
+        expect(routeContinue).not.toHaveBeenCalled();
+        finishLateFence();
+      }
+      await expect(job).resolves.toBeUndefined();
 
-    expect(mocks.acquireStartFence).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({
-      signal: expect.objectContaining({ aborted: true }), timeoutMs: expect.any(Number),
-    }));
-    expect(routeAbort).toHaveBeenCalledOnce();
-    expect(routeContinue).not.toHaveBeenCalled();
-    expect(mocks.submissionEvents).toEqual(["route-aborted", "tool-settled"]);
+      expect(mocks.acquireStartFence).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({
+        signal: expect.objectContaining({ aborted: true }), timeoutMs: expect.any(Number),
+      }));
+      expect(mocks.objectiveSubmit).toHaveBeenCalledOnce();
+      expect(routeAbort).toHaveBeenCalledExactlyOnceWith(fenceState === "ready" ? "failed" : "aborted");
+      expect(routeContinue).not.toHaveBeenCalled();
+      expect(mocks.recordObjectiveSubmitResult).not.toHaveBeenCalled();
+      if (fenceState === "ready") {
+        expect(mocks.objectiveObservation.forward).not.toHaveBeenCalled();
+        expect(mocks.updateJobForSubmission).not.toHaveBeenCalledWith(expect.anything(), expect.anything(),
+          expect.objectContaining({ workflowState: "submitted" }), expect.anything());
+        expect(log).toHaveBeenCalledWith("OBJECTIVE_SUBMIT_OBSERVATION not_forwarded");
+        expect(release).toHaveBeenCalledExactlyOnceWith(false);
+        expect(mocks.submissionEvents).toEqual(["browser-manual", "late-fence-ready", "route-aborted", "fence-released", "tool-settled"]);
+        expect(mocks.finishApplicationTask).toHaveBeenCalledWith(expect.anything(), "application-task-1", "waiting_for_user",
+          "submission_uncertain", expect.any(String), "submit", expect.anything());
+      } else {
+        expect(release).not.toHaveBeenCalled();
+        expect(mocks.submissionEvents).toEqual(["route-aborted", "tool-settled"]);
+      }
+      const prefix = "OBJECTIVE_SUBMIT_BOUNDARY ";
+      const records = log.mock.calls.flatMap(([value]) => typeof value === "string" && value.startsWith(prefix) ? [value] : []);
+      expect(records).toHaveLength(1);
+      expect(JSON.parse(records[0]!.slice(prefix.length))).toEqual({
+        armed: true, candidateSeen: true, fenceEntered: true, taskInactive: false,
+        fenceUnavailable: fenceState === "ready", stopped: false, requestStarted: fenceState === "ready", requestForwarded: false,
+      });
+    } finally {
+      finishLateFence();
+      await job.catch(() => undefined);
+      log.mockRestore();
+    }
   }, 15_000);
 
   it("keeps a forwarded Objective success unknown if its durable result link fails", async () => {
