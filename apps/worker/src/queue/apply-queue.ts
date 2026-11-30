@@ -133,6 +133,7 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
     let pendingSubmissionFence: ApplicationSubmissionStartFence | null = null;
     let submissionFenceTimer: ReturnType<typeof setTimeout> | null = null;
     let armedSubmissionIntent: SubmissionRequestIntent | null = null;
+    let submissionIntentWasArmed = false;
     let submissionCandidateSeen = false;
     const submissionRouteState: {
       cleanup: (() => Promise<void>) | null;
@@ -728,6 +729,7 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
                 await submissionContext.route(routeMatcher, routeHandler);
                 submissionRouteState.cleanup = async () => { await submissionContext.unroute(routeMatcher, routeHandler); };
                 armedSubmissionIntent = requestIntent;
+                submissionIntentWasArmed = true;
                 submissionFenceTimer = setTimeout(() => {
                   if (!armedSubmissionIntent || submissionCandidateSeen || submissionRequestStarted) return;
                   submissionFenceUnavailable = true;
@@ -1007,7 +1009,7 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
 
         if (objectiveMode && harnessResult.status !== "submitted") {
           console.log("OBJECTIVE_SUBMIT_BOUNDARY " + JSON.stringify({
-            armed: armedSubmissionIntent !== null,
+            armed: submissionIntentWasArmed,
             candidateSeen: submissionCandidateSeen,
             fenceEntered: submissionExecutionStartAttempted,
             taskInactive: submissionTaskInactive,
