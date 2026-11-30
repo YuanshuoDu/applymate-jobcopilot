@@ -22804,7 +22804,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       VALUES ($1, $2, $3, 'Software Engineer', $4, 'saved', $5, 'Persisted verification fixture', 'greenhouse', CURRENT_TIMESTAMP)
       ON CONFLICT ("id") DO NOTHING`, [jobId, value.userId, `Verifier Fixture ${jobId}`, location, `https://jobs.example.invalid/${jobId}`])
     await insertJob(firstJobId, locationMismatch ? "Berlin" : "Dublin")
-    if (locationMismatch) await insertJob(secondJobId)
+    if (locationMismatch || _scenario === "evidence-bound criterion failure") await insertJob(secondJobId)
 
     const flags: ProductionAgentFlags = {
       taskGraphPlanningEnabled: true, childExecutionEnabled: true, coordinationEnabled: true,
@@ -22865,6 +22865,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let repairWaitReaderVisible: boolean | null = null
     let repairWaitResolutionReturned = false
     let repairWaitResolvedOutcomeObserved = false
+    let repairWaitSponsorshipWitnessObserved = false
     let repairJobSeeded = false
     let initialPlanTaskIds: string[] | undefined
     let terminalGateLease: TurnLease | undefined
@@ -22986,6 +22987,28 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               }
               repairWaitResolvedOutcomeObserved = true
               repairWaitStatuses.push(String(previousRepairWait.status))
+              if (_scenario === "evidence-bound criterion failure" && previousRepairWait.status === "ready") {
+                const repairedWaitTask = (Array.isArray(previousRepairWait.tasks) ? previousRepairWait.tasks : [])
+                  .map(record).find(task => task?.taskId === repairTaskIds[0])
+                const frames = record(repairedWaitTask?.result)?.sponsorshipObservations
+                expect(Array.isArray(frames)).toBe(true)
+                expect(frames).toHaveLength(2)
+                const frameRows = (Array.isArray(frames) ? frames : []).map(record)
+                expect(frameRows.every(frame => frame !== null)).toBe(true)
+                expect(frameRows.map(frame => frame?.jobId).sort()).toEqual([firstJobId, secondJobId].sort())
+                for (const frame of frameRows) {
+                  expect(Object.keys(frame ?? {}).sort()).toEqual(["guidance", "jobId", "observation", "sourceRef"])
+                  expect(frame).toMatchObject({ sourceRef: "saved_job_listing" })
+                  expect(record(frame?.observation)).toEqual({
+                    schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1",
+                    status: "inconclusive", reason: "interpretation_unverified",
+                  })
+                }
+                const safeFrameJson = JSON.stringify(frames)
+                expect(safeFrameJson).not.toContain("Persisted verification fixture")
+                expect(safeFrameJson).not.toMatch(/bindingDigest|materialDigest|descriptionExcerpt|reviewProof/)
+                repairWaitSponsorshipWitnessObserved = true
+              }
             }
             const repairWaitNeedsPoll = !previousRepairWaitCallId
               || (!hardExecutorFailure && previousRepairWait?.status === "timed_out")
@@ -23263,8 +23286,11 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       return created
     }
     const childLeaseByTaskId = new Map<string, SubagentLease>()
+    const childTurnStore = createPgTurnEngineStore(pool!, undefined, {
+      enableJobSourceProofWrites: _scenario === "evidence-bound criterion failure",
+    })
     const childExecutor = createProductionChildExecutor({
-      pool: pool!, authorizeUsage: authorizeUnreservedUsage,
+      pool: pool!, turnStore: childTurnStore, authorizeUsage: authorizeUnreservedUsage,
       modelRuntimeFactory: ({ task }) => {
         const diagnosticSlot = repairDiagnosticSlotForTask(task.id, task.role)
         let round = 0
@@ -23680,6 +23706,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(repairWaitReferenceObserved).toBe(repairWaitReadCallIds.length > 0)
     }
     expect(repairJobSeeded).toBe(true)
+    if (_scenario === "evidence-bound criterion failure") expect(repairWaitSponsorshipWitnessObserved).toBe(true)
     const turn = await pool!.query<{ status: string; finalResponse: string | null; rootTaskId: string | null }>(`SELECT "status", "finalResponse", "rootTaskId" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2`, [value.turnId, value.sessionId])
     expect(turn.rows[0]?.status).toBe("completed")
     const finalResponse = JSON.parse(turn.rows[0]?.finalResponse ?? "null") as RecordValue
