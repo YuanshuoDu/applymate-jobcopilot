@@ -12,6 +12,8 @@ import type { TurnLease } from "./lease.js"
 import { RootAbortControllerRegistry } from "../interrupt/registry.js"
 import { COGNITIVE_AGENDA_RESUME_FENCE_INVALID } from "./dlq.js"
 import { SessionPauseRequestedError } from "../session-gate.js"
+import { TurnQuestionSteeringRefreshCommittedError } from "./turn-question-contract.js"
+import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
 
 const lease: TurnLease = {
   turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1", userId: "user_1", leaseVersion: 1,
@@ -218,7 +220,7 @@ describe("Turn queue processor", () => {
     const release = fake.queries.find(([sql]) => containsSql(sql, 'SET "status" = $5'))
     expect(release?.[1]?.[4]).toBe("failed")
     expect(fake.queries.some(([sql, params]) => containsSql(sql, 'SET "status" = $5') && params?.[4] === "queued")).toBe(false)
-    expect(fake.calls.some(sql => sql.includes("agent.turn.dlq"))).toBe(false)
+    expect(fake.queries.some(([sql, params]) => sql.includes('INSERT INTO "agent_outbox"') && params?.[1] === "agent.turn.dlq")).toBe(false)
   })
 
   it("requeues a pause-fenced execution without consuming a queue retry or writing a dead letter", async () => {
@@ -231,8 +233,39 @@ describe("Turn queue processor", () => {
     )
 
     expect(result).toEqual({ status: "requeued", reasonCode: "session_pause_requested" })
-    expect(fake.calls.some(sql => sql.includes("agent.turn.dlq"))).toBe(false)
+    expect(fake.queries.some(([sql, params]) => sql.includes('INSERT INTO "agent_outbox"') && params?.[1] === "agent.turn.dlq")).toBe(false)
     expect(fake.calls.some(sql => containsSql(sql, 'SET "status" = \'queued\''))).toBe(true)
+  })
+
+  it("durably requeues a committed steering refresh on the exhausted Bull attempt", async () => {
+    const fake = pool()
+    const refreshCommitted = new TurnQuestionSteeringRefreshCommittedError()
+    const execute = vi.fn(async () => { throw refreshCommitted })
+
+    const result = await runTurnJob(
+      { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 4 },
+      { pool: fake.pool, execute },
+    )
+
+    expect(result).toEqual({ status: "requeued", reasonCode: "question_steering_refresh_committed" })
+    expect(execute).toHaveBeenCalledOnce()
+    expect(fake.calls.some(sql => sql.includes("agent.turn.dlq"))).toBe(false)
+    const release = fake.queries.find(([sql]) => containsSql(sql, 'SET "status" = $5'))
+    expect(release?.[1]?.[4]).toBe("queued")
+    expect(containsSql(release?.[0] ?? "", 'WHERE "id" = $1 AND "sessionId" = $2 AND "leaseOwnerId" = $3 AND "leaseVersion" = $4'))
+      .toBe(true)
+    expect(release?.[0]).toMatch(/"userId"\s*=\s*\$7\s+AND\s+"leaseExpiresAt"\s*>\s*\$6/)
+  })
+
+  it("does not exempt unrelated state refresh retries from the exhausted-attempt DLQ", async () => {
+    const fake = pool()
+    const result = await runTurnJob(
+      { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 4 },
+      { pool: fake.pool, execute: vi.fn(async () => { throw new TurnStateRefreshRetryError() }) },
+    )
+    expect(result).toEqual({ status: "dead_lettered", reasonCode: "max_retries_exhausted" })
+    expect(fake.queries.some(([sql, params]) => sql.includes('INSERT INTO "agent_outbox"') && params?.[1] === "agent.turn.dlq")).toBe(true)
+    expect(fake.queries.some(([sql, params]) => containsSql(sql, 'SET "status" = $5') && params?.[4] === "queued")).toBe(false)
   })
 
   it("releases the turn after canonical runtime persists a user wait", async () => {

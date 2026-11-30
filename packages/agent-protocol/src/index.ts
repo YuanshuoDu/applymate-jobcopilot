@@ -50,6 +50,8 @@ export {
   sameVerifiedShortlistSelectionBinding,
 } from './verified-shortlist-selection.js'
 export type { VerifiedShortlistSelectionBinding, VerifiedShortlistSourceIdentity } from './verified-shortlist-selection.js'
+export { parseSelectedJobBatchGraph } from './selected-job-batch-graph.js'
+export type { SelectedJobBatchGraphNode, SelectedJobBatchGraphPair, SelectedJobBatchGraphSlot } from './selected-job-batch-graph.js'
 export {
   isSelectedJobBatchTemplateId,
   SELECTED_JOB_BATCH_SLOT_IDS,
@@ -57,6 +59,13 @@ export {
   selectedJobBatchTemplatesForSlot,
 } from './selected-job-batch-templates.js'
 export type { SelectedJobBatchSlotId, SelectedJobBatchTemplateEntry, SelectedJobBatchTemplateId } from './selected-job-batch-templates.js'
+export {
+  finalTaskGraphArtifactProofInput,
+  isFinalTaskGraphArtifactVersionProof,
+  parseFinalTaskGraphArtifactRef,
+  TASK_GRAPH_FINAL_ARTIFACT_MANIFEST_SCHEMA,
+} from './task-graph-final-artifact-proof.js'
+export type { FinalTaskGraphArtifactRef } from './task-graph-final-artifact-proof.js'
 export { AgentStepSchema, AgentStepUsageSchema, StepStatusSchema } from './step.js'
 export type { AgentStep, AgentStepUsage, StepStatus } from './step.js'
 export {

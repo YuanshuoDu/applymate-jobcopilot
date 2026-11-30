@@ -5,11 +5,12 @@ import type { HarnessModelRequest, ModelAdapter, ModelStreamEvent } from "@jobco
 import { Buffer } from "node:buffer"
 
 import { createChildExecutor, type ChildToolRuntime } from "./child-executor.js"
+import { TaskGraphWriterReviewFeedbackError } from "./task-graph-writer-review-frame.js"
 import { RootAbortController } from "../interrupt/registry.js"
 import { SessionPauseRequestedError } from "../session-gate.js"
 import { childContextSnapshot, createChildContextBuilder, type ChildMailboxHydrationInput, type ChildMailboxReader } from "./child-context.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
-import { prepareToolResultJson, type CanonicalToolSourceName } from "../tools/tool-result-reference-types.js"
+import { MAX_TOOL_RESULT_READ_BYTES, prepareToolResultJson, type CanonicalToolSourceName } from "../tools/tool-result-reference-types.js"
 import type { SubagentLease } from "./types.js"
 import type { ChildToolReplayReceipt } from "../turns/turn-execution-options.js"
 import type { TreeBudgetExecutionLimits, TreeBudgetReservation, TreeBudgetReservationStore } from "./tree-budget-types.js"
@@ -207,6 +208,26 @@ function restoredRead(id: string, toolName: string, output: unknown, overrides: 
   }
 }
 
+function durableDiscoveryObservations(output: unknown) {
+  const prepared = prepareToolResultJson(output, "jobs.discover" as CanonicalToolSourceName)
+  const referenceId = "tool-result-00000000-0000-4000-8000-000000000001"
+  const bytes = Buffer.from(prepared.encoded, "utf8")
+  const observations = [restoredRead("discover-result", "jobs.discover", {
+    $ref: referenceId, sizeBytes: prepared.bytes, sha256: prepared.sha256,
+  }, { input: { targetRoles: ["Engineer"], targetLocations: ["Dublin"] } })]
+  for (let start = 0; start < bytes.length; start += 3_600) {
+    const end = Math.min(bytes.length, start + 3_600)
+    const output = {
+      ref: referenceId, sha256: prepared.sha256, byteCount: prepared.bytes,
+      chunk: bytes.subarray(start, end).toString("utf8"), nextCursor: end === bytes.length ? null : String(end),
+    }
+    if (Buffer.byteLength(JSON.stringify(output), "utf8") > MAX_TOOL_RESULT_READ_BYTES) throw new Error("fixture_discovery_chunk_too_large")
+    observations.push(restoredRead(`discover-read-${start}`, "tool_results.read", output,
+      { input: { referenceId, ...(start > 0 ? { cursor: String(start) } : {}) } }))
+  }
+  return observations
+}
+
 function finalTextExecutor(model: ModelAdapter, outputs: Readonly<Record<string, unknown>> = {}) {
   return createChildExecutor({
     store: executionStore([], []), treeBudget: budgetStore().store, authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null, settle: async () => undefined, settleUnknown: async () => undefined }),
@@ -284,6 +305,87 @@ describe("child executor composition", () => {
     })
     await expect(executor({ lease: child })).resolves.toMatchObject({ status: "failed", failureReason: "selected_job_sources_unavailable", retryDisposition: "terminal" })
     expect(modelRuntimeFactory).not.toHaveBeenCalled()
+  })
+
+  it("retries only a fresh selected-job Writer receipt-unavailable preflight", async () => {
+    const child: SubagentLease = {
+      ...lease(), role: "writer", taskType: "cover_letter_draft", attemptCount: 1,
+      context: { selectedJobPreparation: { jobId: "job-1" } },
+    }
+    const events: Array<{ type: string; taskId: string }> = []
+    const startStep = vi.fn(async ({ stepId, ordinal }: Parameters<TurnExecutionStore["startStep"]>[0]) => ({ id: stepId, ordinal }))
+    const modelRuntimeFactory = vi.fn(() => textOnlyModel("must not run"))
+    const toolRuntimeFactory = vi.fn(() => { throw new TaskGraphWriterReviewFeedbackError("writer_review_receipt_unavailable") })
+    const executor = createChildExecutor({
+      store: { ...executionStore(events, []), startStep }, treeBudget: budgetStore().store,
+      authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null, settle: async () => undefined, settleUnknown: async () => undefined }),
+      modelRuntimeFactory, toolRuntimeFactory,
+    })
+
+    await expect(executor({ lease: child })).resolves.toMatchObject({
+      status: "failed", failureReason: "writer_review_receipt_unavailable", retryDisposition: "retryable",
+    })
+    expect(toolRuntimeFactory).toHaveBeenCalledOnce()
+    expect(modelRuntimeFactory).not.toHaveBeenCalled()
+    expect(startStep).not.toHaveBeenCalled()
+    expect(events).toEqual([])
+  })
+
+  type RetryExclusion = {
+    name: string
+    role?: SubagentLease["role"]
+    taskType?: string
+    selectedJob?: boolean
+    attemptCount?: number
+    maxAttempts?: number
+    continuation?: boolean
+    errorCode?: ConstructorParameters<typeof TaskGraphWriterReviewFeedbackError>[0]
+    expectedFailureReason: string
+    runtimeFactoryCalls?: number
+  }
+  const retryExclusions: readonly RetryExclusion[] = [
+    { name: "later attempt", attemptCount: 2, expectedFailureReason: "writer_review_receipt_unavailable" },
+    { name: "same-attempt continuation", continuation: true, expectedFailureReason: "writer_review_receipt_unavailable" },
+    { name: "nonselected Writer", selectedJob: false, expectedFailureReason: "selected_job_context_unavailable", runtimeFactoryCalls: 0 },
+    { name: "non-Writer role", role: "analyst", expectedFailureReason: "writer_review_receipt_unavailable" },
+    { name: "wrong Writer task type", taskType: "cover_letter_review", expectedFailureReason: "writer_review_receipt_unavailable" },
+    { name: "exhausted attempt cap", maxAttempts: 1, expectedFailureReason: "writer_review_receipt_unavailable" },
+    { name: "invalid dependency", errorCode: "writer_review_dependency_invalid", expectedFailureReason: "writer_review_dependency_invalid" },
+    { name: "invalid review status", errorCode: "writer_review_status_invalid", expectedFailureReason: "writer_review_status_invalid" },
+    { name: "invalid review findings", errorCode: "writer_review_findings_invalid", expectedFailureReason: "writer_review_findings_invalid" },
+  ]
+
+  it.each(retryExclusions)("keeps $name preflight failure terminal without running a Step or model", async testCase => {
+    const child: SubagentLease = {
+      ...lease(), role: testCase.role ?? "writer", taskType: testCase.taskType ?? "cover_letter_draft",
+      attemptCount: testCase.attemptCount ?? 1, maxAttempts: testCase.maxAttempts ?? 3,
+      context: testCase.selectedJob === false ? {} : { selectedJobPreparation: { jobId: "job-1" } },
+    }
+    const events: Array<{ type: string; taskId: string }> = []
+    const startStep = vi.fn(async ({ stepId, ordinal }: Parameters<TurnExecutionStore["startStep"]>[0]) => ({ id: stepId, ordinal }))
+    const modelRuntimeFactory = vi.fn(() => textOnlyModel("must not run"))
+    const code = testCase.errorCode ?? "writer_review_receipt_unavailable"
+    const toolRuntimeFactory = vi.fn(() => { throw new TaskGraphWriterReviewFeedbackError(code) })
+    const sameAttemptContinuationLoader = vi.fn(async () => ({
+      resume: { nextOrdinal: 1, stepCount: 1, toolCallCount: 0, inputThroughSequence: 0n, consumedInputIds: [],
+        usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 } },
+      observations: [], previousFinalText: "prior completed output", leaseExpiresAt: new Date("2099-09-09T12:30:00.000Z"),
+    }))
+    const executor = createChildExecutor({
+      store: { ...executionStore(events, []), startStep }, treeBudget: budgetStore().store,
+      authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null, settle: async () => undefined, settleUnknown: async () => undefined }),
+      modelRuntimeFactory, toolRuntimeFactory, sameAttemptContinuationLoader,
+    })
+    const result = await executor({
+      lease: child, ...(testCase.continuation ? { continuation: { kind: "children_pending" as const } } : {}),
+    })
+
+    expect(result).toMatchObject({ status: "failed", failureReason: testCase.expectedFailureReason, retryDisposition: "terminal" })
+    expect(toolRuntimeFactory).toHaveBeenCalledTimes(testCase.runtimeFactoryCalls ?? 1)
+    expect(modelRuntimeFactory).not.toHaveBeenCalled()
+    expect(startStep).not.toHaveBeenCalled()
+    expect(events).toEqual([])
+    if (testCase.continuation) expect(sameAttemptContinuationLoader).toHaveBeenCalledOnce()
   })
 
   it.each([
@@ -1136,6 +1238,60 @@ describe("child executor composition", () => {
     expect(context).toContain("descendant-results")
     expect(context).toContain("descendant-wait")
     expect(context).toContain("grandchild-1")
+  })
+
+  it("keeps canonical discovery evidence for verification but projects durable chunks to a compact model prompt", async () => {
+    const child = { ...structuredLease("scout"), taskType: "job_discovery", allowedActions: ["jobs.discover", "tool_results.read"] }
+    const jobIds = ["c123456789012345678901234", "c223456789012345678901234", "c323456789012345678901234"]
+    const sources = ["greenhouse", "lever", "workday"]
+    const privateDescription = "DISCOVERY_DESCRIPTION_CANARY " + "role details ".repeat(6_000)
+    const jobs = jobIds.map((id, index) => ({ id, title: "Senior Engineer", company: `Example ${index + 1}`, location: "Dublin",
+      url: `https://example.test/job/${index + 1}`, description: privateDescription, fullDescription: privateDescription,
+      salary: null, logo: null, source: sources[index]!, evidenceRefs: [`evidence-source-${index + 1}`] }))
+    const job = jobs[0]!, ref = "tool-result-00000000-0000-4000-8000-000000000001"
+    const discovery = { jobs, evidence: jobs.map((item, index) => ({ evidenceId: `evidence-source-${index + 1}`, jobId: item.id,
+      kind: "source", source: item.source, url: item.url, summary: "Employer listing" })), nextCursor: null,
+      usage: { toolName: "jobs.discover", toolVersion: "1", requests: 1, jobsProcessed: 1, jobsSucceeded: 1, jobsFailed: 0,
+        aiCalls: 0, providers: ["greenhouse"], estimatedCostUsd: 0, durationMs: 1 } }
+    const wait = restoredRead("historical-wait", "wait_subagents", {
+      waitId: "durable-wait-a", status: "ready", taskIds: ["subagent-child-a"], deadlineAt: "2026-09-09T11:01:00.000Z",
+      matchedTaskIds: ["subagent-child-a"], tasks: [{ taskId: "subagent-child-a", status: "completed", role: "scout", result: null, failureReason: null }],
+    }, { input: { idempotencyKey: "wait-key-a", taskIds: ["subagent-child-a"], mode: "all", timeoutMs: 1_000 } })
+    const observations = [...durableDiscoveryObservations(discovery), wait]
+    const stepCount = Math.ceil(observations.length / 32)
+    const resumeLoader = async () => ({
+      resume: { nextOrdinal: stepCount + 1, stepCount, toolCallCount: observations.length, inputThroughSequence: 0n, consumedInputIds: [],
+        usage: { inputTokens: 10, outputTokens: 4, estimatedCostUsd: 0.1 } },
+      observations,
+    })
+    const requests: HarnessModelRequest[] = []
+    const resultText = JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
+      candidates: [{ jobId: job.id, source: job.source, url: job.url, evidenceIds: [`read:job:${job.id}`] }],
+      evidence: [{ id: `read:job:${job.id}`, kind: "job", ref: job.id, source: job.source }], summary: "Verified discovered role" })
+    const discoveryTool = { ...tool("jobs.discover", "jobs"), risk: "internal_write" as const, capabilities: ["read", "write"] as const,
+      requiredCapabilities: ["read"] as const, idempotency: "idempotent" as const }
+    const executor = createChildExecutor({
+      store: executionStore([], requests), treeBudget: budgetStore().store,
+      authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null, settle: async () => undefined, settleUnknown: async () => undefined }),
+      modelRuntimeFactory: () => textOnlyModel(resultText, request => requests.push(request)),
+      toolRuntimeFactory: () => childToolRuntime([discoveryTool, tool("tool_results.read", "coordination")]), resumeLoader,
+    })
+
+    const completed = await executor({ lease: child })
+    const prompt = JSON.stringify(requests[0]?.messages)
+    expect(completed).toMatchObject({ status: "completed", result: { status: "completed", structuredResult: { role: "scout" } } })
+    expect(Math.ceil(observations.length / stepCount)).toBeLessThanOrEqual(32)
+    expect(prompt).toContain(ref)
+    expect(prompt).toContain("agent-harness.v2.child-discovery-history")
+    for (let index = 0; index < jobs.length; index += 1) {
+      expect(prompt).toContain(jobs[index]!.id)
+      expect(prompt).toContain(jobs[index]!.source)
+    }
+    expect(prompt).toContain("durable-wait-a")
+    expect(Buffer.byteLength(prompt, "utf8")).toBeLessThan(40 * 1024)
+    expect(prompt).not.toContain("DISCOVERY_DESCRIPTION_CANARY")
+    expect((completed.result as { readonly structuredResult: { readonly candidates: readonly unknown[] } }).structuredResult.candidates)
+      .toEqual([{ jobId: job.id, source: job.source, url: job.url, evidenceIds: [`read:job:${job.id}`] }])
   })
 
   it("binds restored jobs, persona, and resume evidence before a resumed provider call", async () => {

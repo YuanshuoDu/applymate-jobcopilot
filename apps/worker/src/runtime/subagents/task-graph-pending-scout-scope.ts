@@ -3,22 +3,25 @@ import type { TaskGraphObjectiveLineageNode } from "../planning/task-graph-objec
 import { TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
 import { validateTaskGraphVerificationContract } from "../planning/task-graph-verification.js"
 import type { TaskGraphConfirmedLocationSteerResult } from "./task-graph-confirmed-location-steer.js"
+import type { TaskGraphConfirmedLocationBatchResult } from "./task-graph-confirmed-location-batch.js"
 import { NESTED_SCOUT_PROFILE_MARKER, templatesForInteractiveScoutDelegation } from "./nested-scout-profile.js"
 import type { TaskGraphExecutionScope, TaskGraphTaskTemplate } from "./task-graph-command-port.js"
 import { TASK_GRAPH_TEMPLATES } from "./task-graph-template-definitions.js"
 import type { GraphTaskRow, LoadedGraph } from "./task-graph-pg-state.js"
 import { canonicalTaskGraphJson, taskGraphItemId, type StoredTaskGraphNode } from "./task-graph-snapshot.js"
 import { parseRegisteredScoutEnvelope } from "./task-graph-command-port.js"
-import type { PreparedSteeringReconciliation, SteeringReconciliationState } from "./steering-reconciliation-contract.js"
+import { STEERING_RECONCILIATION_MAX_UNRESOLVED_INPUTS, type PreparedSteeringReconciliation, type SteeringReconciliationState } from "./steering-reconciliation-contract.js"
 
 type ConfirmedSteer = Extract<TaskGraphConfirmedLocationSteerResult, { kind: "confirmed" }>
+type ConfirmedBatch = Extract<TaskGraphConfirmedLocationBatchResult, { kind: "confirmed" }>
+type Confirmed = ConfirmedSteer | ConfirmedBatch
 type PersistedGraphNodes = NonNullable<ReturnType<typeof graphNodes>>
 type PendingScopeInput = Readonly<{
   loaded: LoadedGraph
   scope: TaskGraphExecutionScope
   reconciliation: SteeringReconciliationState
   prepared: PreparedSteeringReconciliation
-  confirmed: ConfirmedSteer
+  confirmed: Confirmed
   expectedRevision: number
   nodes: readonly TaskGraphObjectiveLineageNode[]
 }>
@@ -68,6 +71,7 @@ function validAuthority(input: PendingScopeInput): boolean {
     || prepared?.decision !== "revise" || prepared.expectedRevision !== revision || prepared.resultingRevision !== revision + 1
     || !sameScope(prepared.scope, scope) || prepared.inputThroughSequence <= 0n || prepared.inputThroughSequence > MAX_SEQUENCE
     || confirmed?.kind !== "confirmed" || typeof confirmed.acceptedInputSequence !== "bigint"
+    || !validId(confirmed.acceptedInputId)
     || confirmed.acceptedInputSequence <= 0n || confirmed.acceptedInputSequence > prepared.inputThroughSequence
     || !state || state.currentRevision !== revision || state.agendaPlanRevision !== revision
     || state.decisionStepId !== scope.stepId || state.decisionStepAttempt !== 1
@@ -78,12 +82,34 @@ function validAuthority(input: PendingScopeInput): boolean {
     || state.latestUserRevision !== undefined
       && (state.latestUserRevision.inputThroughSequence >= confirmed.acceptedInputSequence
         || state.latestUserRevision.resultingRevision > revision)) return false
-  const pending = state.unresolvedInputs.length === 1 ? state.unresolvedInputs[0] : undefined
-  return prepared.steerInputIds.length === 1 && pending?.status === "consumed"
-    && pending.consumedByStepId === scope.stepId && pending.acceptedSequence === confirmed.acceptedInputSequence
-    && pending.id === prepared.steerInputIds[0]
+  if (!prepared.steerInputIds.length || prepared.steerInputIds.length > STEERING_RECONCILIATION_MAX_UNRESOLVED_INPUTS
+    || new Set(prepared.steerInputIds).size !== prepared.steerInputIds.length
+    || prepared.steerInputIds.some((id, index) => !validId(id) || index > 0 && prepared.steerInputIds[index - 1]! >= id)) return false
+  const expected = state.unresolvedInputs.filter(input => input.acceptedSequence <= prepared.inputThroughSequence)
+  if (expected.length !== prepared.steerInputIds.length || state.unresolvedInputs.length !== expected.length
+    || expected.some(input => input.status !== "consumed" || !consumerMatchesDecisionStep(input, state, scope))
+    || [...expected.map(input => input.id)].sort().join("\0") !== prepared.steerInputIds.join("\0")) return false
+  const sequences = "acceptedInputSequences" in confirmed ? confirmed.acceptedInputSequences : [confirmed.acceptedInputSequence]
+  const ids = "acceptedInputIds" in confirmed ? confirmed.acceptedInputIds : [confirmed.acceptedInputId]
+  return sequences.length === ids.length && ids.length === expected.length
+    && new Set(ids).size === ids.length && new Set(sequences).size === sequences.length
+    && sequences.every(sequence => typeof sequence === "bigint" && sequence > 0n && sequence <= MAX_SEQUENCE)
+    && ids.every((id, index) => id === expected.find(input => input.acceptedSequence === sequences[index])?.id)
+    && ids.slice().sort().join("\0") === prepared.steerInputIds.join("\0")
+    && sequences.reduce((max, sequence) => sequence > max ? sequence : max, 0n) === confirmed.acceptedInputSequence
+    && ids.includes(confirmed.acceptedInputId)
 }
-
+function consumerMatchesDecisionStep(
+  pending: SteeringReconciliationState["unresolvedInputs"][number], state: SteeringReconciliationState,
+  scope: TaskGraphExecutionScope,
+): boolean {
+  const consumerId = pending.consumedByStepId, consumerOrdinal = pending.consumingOrdinal
+  const decisionOrdinal = state.decisionStepOrdinal
+  if (!validId(consumerId) || !validOrdinal(consumerOrdinal) || !validOrdinal(decisionOrdinal)) return false
+  if (consumerId === scope.stepId) return consumerOrdinal === decisionOrdinal
+  return consumerOrdinal < decisionOrdinal
+}
+function validOrdinal(value: unknown): value is number { return Number.isSafeInteger(value) && Number(value) >= 0 }
 function graphNodes(loaded: LoadedGraph, scope: TaskGraphExecutionScope): Array<{
   node: StoredTaskGraphNode; task: GraphTaskRow; checkpoint: bigint
 }> | undefined {
@@ -110,11 +136,17 @@ function graphNodes(loaded: LoadedGraph, scope: TaskGraphExecutionScope): Array<
 }
 
 function ordinaryRunningScout(node: StoredTaskGraphNode, task: GraphTaskRow): boolean {
+  return task.status === "running" && Number.isSafeInteger(task.attemptCount) && task.attemptCount! > 0
+    && isOrdinaryRegisteredScout(node, task)
+}
+
+/** Exact registered Scout shape shared by planning and the private retirement proof. */
+export function isOrdinaryRegisteredScout(node: StoredTaskGraphNode, task: GraphTaskRow): boolean {
   const envelope = parseRegisteredScoutEnvelope(node.registeredScoutEnvelope)
   const contract = node.verification && validateTaskGraphVerificationContract(node.verification, "scout")
   return node.templateId === "scout" && node.verificationDisposition === "typed" && !node.repairOf && !node.nativeDelegation
-    && node.dependsOn.length === 0 && task.role === "scout" && task.taskType === "job_discovery" && task.status === "running"
-    && task.failureReason === null && Number.isSafeInteger(task.attemptCount) && task.attemptCount! > 0
+    && node.dependsOn.length === 0 && task.role === "scout" && task.taskType === "job_discovery"
+    && task.failureReason === null
     && task.contextIsObject === true && task.hasPrivateSelectionContext === false
     && REGISTERED_SCOUT_TEMPLATES.some(template => registeredScoutProfileMatches(template, envelope, task))
     && contract?.ok === true && contract.contract.role === "scout"
