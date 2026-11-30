@@ -181,7 +181,7 @@ async function assertPersistedJobSourceProof(input: {
     resultStatus: string; resultRevision: number
   }>(`SELECT proof."userId", proof."sessionId", proof."turnId", proof."rootTaskId", proof."taskId", proof."attemptCount",
       proof."stepId", proof."toolCallId", proof."resultItemId", proof."resultItemRevision", proof."jobId",
-      proof."proofSchemaVersion", proof."materialDigest", call."status" AS "callStatus", call."revision" AS "callRevision",
+      proof."proofSchemaVersion", proof."materialDigest", call_item."status" AS "callStatus", call_item."revision" AS "callRevision",
       result."status" AS "resultStatus", result."revision" AS "resultRevision"
     FROM "agent_tool_source_proofs" AS proof
     JOIN "agent_sessions" AS session ON session."id" = proof."sessionId" AND session."userId" = proof."userId"
@@ -193,11 +193,11 @@ async function assertPersistedJobSourceProof(input: {
       AND task."attemptCount" = proof."attemptCount"
     JOIN "agent_steps" AS step ON step."id" = proof."stepId" AND step."sessionId" = proof."sessionId"
       AND step."turnId" = proof."turnId" AND step."taskId" = proof."taskId" AND step."attempt" = proof."attemptCount"
-    JOIN "agent_items" AS call ON call."id" = $9 AND call."sessionId" = proof."sessionId" AND call."turnId" = proof."turnId"
-      AND call."taskId" = proof."taskId" AND call."stepId" = proof."stepId" AND call."type" = 'tool_call'
-      AND call."status" = 'completed' AND call."phase" IS NULL AND call."content"->>'toolCallId' = proof."toolCallId'
-      AND call."content"->>'toolName' = 'jobs.get' AND call."content"->>'toolVersion' = '1'
-      AND call."content"->'input'->>'jobId' = $13
+    JOIN "agent_items" AS call_item ON call_item."id" = $9 AND call_item."sessionId" = proof."sessionId" AND call_item."turnId" = proof."turnId"
+      AND call_item."taskId" = proof."taskId" AND call_item."stepId" = proof."stepId" AND call_item."type" = 'tool_call'
+      AND call_item."status" = 'completed' AND call_item."phase" IS NULL AND call_item."content"->>'toolCallId' = proof."toolCallId'
+      AND call_item."content"->>'toolName' = 'jobs.get' AND call_item."content"->>'toolVersion' = '1'
+      AND call_item."content"->'input'->>'jobId' = $13
     JOIN "agent_items" AS result ON result."id" = proof."resultItemId" AND result."sessionId" = proof."sessionId"
       AND result."turnId" = proof."turnId" AND result."taskId" = proof."taskId" AND result."stepId" = proof."stepId"
       AND result."type" = 'tool_result' AND result."status" = 'completed' AND result."phase" IS NULL
@@ -206,7 +206,7 @@ async function assertPersistedJobSourceProof(input: {
     WHERE proof."userId" = $1 AND proof."sessionId" = $2 AND proof."turnId" = $3 AND proof."rootTaskId" = $4
       AND proof."taskId" = $5 AND proof."attemptCount" = $6 AND proof."stepId" = $7 AND proof."toolCallId" = $8
       AND proof."resultItemId" = $11 AND proof."resultItemRevision" = $12 AND proof."jobId" = $13
-      AND call."revision" = $10 AND job."id" = $13
+      AND call_item."revision" = $10 AND job."id" = $13
     LIMIT 2`, [input.value.userId, input.value.sessionId, input.value.turnId, input.rootTaskId, input.child.id,
     input.child.attemptCount, input.stepId, receipt.toolCallId, receipt.callItem.id, receipt.callItem.revision,
     receipt.resultItem.id, receipt.resultItem.revision, input.jobId])
@@ -460,12 +460,12 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         && unchangedObservation.sourceContext.descriptionExcerpt.includes(SOURCE_CANARY)).toBe(true)
     }
 
-    const waitRows = await db.query<{ id: string; resultItemId: string | null }>(`SELECT call."id", result."id" AS "resultItemId"
-      FROM "agent_items" AS call JOIN "agent_items" AS result ON result."taskId" = call."taskId" AND result."stepId" = call."stepId"
-        AND result."turnId" = call."turnId" AND result."sessionId" = call."sessionId" AND result."type" = 'tool_result'
-        AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
-      WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $3 AND call."type" = 'tool_call'
-        AND call."content"->>'toolCallId' = $4`,
+    const waitRows = await db.query<{ id: string; resultItemId: string | null }>(`SELECT call_item."id", result."id" AS "resultItemId"
+      FROM "agent_items" AS call_item JOIN "agent_items" AS result ON result."taskId" = call_item."taskId" AND result."stepId" = call_item."stepId"
+        AND result."turnId" = call_item."turnId" AND result."sessionId" = call_item."sessionId" AND result."type" = 'tool_result'
+        AND result."content"->>'toolCallId' = call_item."content"->>'toolCallId'
+      WHERE call_item."sessionId" = $1 AND call_item."turnId" = $2 AND call_item."taskId" = $3 AND call_item."type" = 'tool_call'
+        AND call_item."content"->>'toolCallId' = $4`,
     [value.sessionId, value.turnId, root.id, rootCallId])
     expect(waitRows.rows).toHaveLength(1)
     const publicRows = await db.query<{ content: unknown }>(`SELECT "content" FROM "agent_items"
