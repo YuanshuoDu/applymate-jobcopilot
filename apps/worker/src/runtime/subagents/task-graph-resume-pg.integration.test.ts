@@ -505,6 +505,86 @@ function record(value: unknown): RecordValue | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : null
 }
 
+type RetirementListDiagnosticShape = "not_checked" | "missing_or_null" | "non_object" | "tasks_missing" | "tasks_not_array" | "tasks_array"
+type RetirementListIdMatch = "not_checked" | "exact" | "redacted_only" | "missing" | "ambiguous"
+type RetirementListStatus = "not_checked" | "not_listed" | "ambiguous" | "other" | "queued" | "running" | "retrying"
+  | "waiting" | "waiting_for_user" | "completed" | "failed" | "interrupted" | "cancelled" | "closed"
+const RETIREMENT_LIST_TASK_STATUSES = new Set([
+  "queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed",
+])
+
+function retirementListTaskDiagnostic(value: unknown, expectedTaskId: string): {
+  shape: RetirementListDiagnosticShape
+  idMatch: RetirementListIdMatch
+  status: RetirementListStatus
+} {
+  if (value === null || value === undefined) return { shape: "missing_or_null", idMatch: "not_checked", status: "not_checked" }
+  const listing = record(value)
+  if (!listing) return { shape: "non_object", idMatch: "not_checked", status: "not_checked" }
+  if (!Object.hasOwn(listing, "tasks")) return { shape: "tasks_missing", idMatch: "not_checked", status: "not_checked" }
+  if (!Array.isArray(listing.tasks)) return { shape: "tasks_not_array", idMatch: "not_checked", status: "not_checked" }
+
+  const tasks = listing.tasks.map(record).filter((task): task is RecordValue => task !== null)
+  const exactMatches = tasks.filter(task => task.taskId === expectedTaskId)
+  const projectedId = prepareLifecycleValue(expectedTaskId).safe
+  const redactedMatches = typeof projectedId === "string" && projectedId !== expectedTaskId
+    ? tasks.filter(task => task.taskId === projectedId) : []
+  const matched = exactMatches.length === 1 ? exactMatches[0]
+    : exactMatches.length > 1 ? null
+      : redactedMatches.length === 1 ? redactedMatches[0] : null
+  const idMatch: RetirementListIdMatch = exactMatches.length > 1 || (exactMatches.length === 0 && redactedMatches.length > 1)
+    ? "ambiguous" : exactMatches.length === 1 ? "exact"
+      : redactedMatches.length === 1 ? "redacted_only" : "missing"
+  const status: RetirementListStatus = !matched
+    ? idMatch === "missing" ? "not_listed" : idMatch === "ambiguous" ? "ambiguous" : "not_checked"
+    : typeof matched.status === "string" && RETIREMENT_LIST_TASK_STATUSES.has(matched.status)
+      ? matched.status as RetirementListStatus : "other"
+  return { shape: "tasks_array", idMatch, status }
+}
+
+describe("retirement list failure diagnostics", () => {
+  it("identifies an old task ID that matches only after the existing lifecycle redactor", () => {
+    const taskId = "subagent-48273164-2059-4873-8942-123456789012"
+    const projectedId = prepareLifecycleValue(taskId).safe
+    expect(typeof projectedId === "string" && projectedId !== taskId).toBe(true)
+
+    const diagnostic = retirementListTaskDiagnostic({ tasks: [{ taskId: projectedId, status: "interrupted" }] }, taskId)
+    expect(diagnostic).toEqual({ shape: "tasks_array", idMatch: "redacted_only", status: "interrupted" })
+    const serializedDiagnostic = JSON.stringify(diagnostic)
+    expect(!serializedDiagnostic.includes(taskId)
+      && typeof projectedId === "string" && !serializedDiagnostic.includes(projectedId)).toBe(true)
+  })
+
+  it("classifies replacement IDs after redaction and rejects ambiguous projected rows", () => {
+    const replacementTaskId = "subagent-48273164-2059-4873-8942-123456789013"
+    const projectedId = prepareLifecycleValue(replacementTaskId).safe
+    expect(typeof projectedId === "string" && projectedId !== replacementTaskId).toBe(true)
+
+    const redactedOnly = retirementListTaskDiagnostic({ tasks: [{ taskId: projectedId, status: "completed" }] }, replacementTaskId)
+    expect(redactedOnly).toEqual({ shape: "tasks_array", idMatch: "redacted_only", status: "completed" })
+    const ambiguous = retirementListTaskDiagnostic({ tasks: [
+      { taskId: projectedId, status: "completed" }, { taskId: projectedId, status: "running" },
+    ] }, replacementTaskId)
+    expect(ambiguous).toEqual({ shape: "tasks_array", idMatch: "ambiguous", status: "ambiguous" })
+    const serialized = JSON.stringify({ redactedOnly, ambiguous })
+    expect(!serialized.includes(replacementTaskId)
+      && typeof projectedId === "string" && !serialized.includes(projectedId)).toBe(true)
+  })
+
+  it("reports exact identity, malformed shapes, and unknown statuses only through closed values", () => {
+    expect(retirementListTaskDiagnostic({ tasks: [{ taskId: "task-1", status: "running" }] }, "task-1"))
+      .toEqual({ shape: "tasks_array", idMatch: "exact", status: "running" })
+    expect(retirementListTaskDiagnostic({ tasks: [{ taskId: "task-1", status: "private status" }] }, "task-1"))
+      .toEqual({ shape: "tasks_array", idMatch: "exact", status: "other" })
+    expect(retirementListTaskDiagnostic({ tasks: [] }, "task-1"))
+      .toEqual({ shape: "tasks_array", idMatch: "missing", status: "not_listed" })
+    expect(retirementListTaskDiagnostic({ tasks: "invalid" }, "task-1"))
+      .toEqual({ shape: "tasks_not_array", idMatch: "not_checked", status: "not_checked" })
+    expect(retirementListTaskDiagnostic(null, "task-1"))
+      .toEqual({ shape: "missing_or_null", idMatch: "not_checked", status: "not_checked" })
+  })
+})
+
 function deferredSignal<T>() {
   let resolve!: (value: T) => void
   const promise = new Promise<T>(resolvePromise => { resolve = resolvePromise })
@@ -15848,10 +15928,18 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let adapterStage = "not_started", proofKind = "not_read", requestHasConfirmation = false, requestHasDublin = false
     let retirementWaitOldMatched: boolean | null = null, retirementWaitReplacementMatched: boolean | null = null
     let retirementListOldMatched: boolean | null = null, retirementListReplacementMatched: boolean | null = null
+    let retirementListShape: RetirementListDiagnosticShape = "not_checked"
+    let retirementListOldIdMatch: RetirementListIdMatch = "not_checked"
+    let retirementListOldStatus: RetirementListStatus = "not_checked"
     let retirementFinalCandidateEmitted = false
     let preRetirementGuards: {
       acceptedPlanMatchesReplacement: boolean | null
       replacementHeld: boolean | null
+      replacementListShape: RetirementListDiagnosticShape
+      replacementListIdMatch: RetirementListIdMatch
+      replacementListStatus: RetirementListStatus
+      replacementListedPresent: boolean | null
+      replacementListedStatus: "not_checked" | "missing" | "other" | "queued" | "running" | "retrying" | "waiting" | "waiting_for_user" | "completed" | "failed" | "interrupted" | "cancelled" | "closed"
       replacementListedRunning: boolean | null
       persistedGraphUnique: boolean | null
       persistedGraphRevisionMatches: boolean | null
@@ -15861,7 +15949,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       noSeattleDescendants: boolean | null
       seattleHeld: boolean | null
     } = {
-      acceptedPlanMatchesReplacement: null, replacementHeld: null, replacementListedRunning: null,
+      acceptedPlanMatchesReplacement: null, replacementHeld: null, replacementListedPresent: null,
+      replacementListShape: "not_checked", replacementListIdMatch: "not_checked", replacementListStatus: "not_checked",
+      replacementListedStatus: "not_checked", replacementListedRunning: null,
       persistedGraphUnique: null, persistedGraphRevisionMatches: null, retirementToolAvailable: null,
       seattleTaskMatchesOriginalLease: null, seattleLeaseStillLive: null, noSeattleDescendants: null, seattleHeld: null,
     }
@@ -15999,8 +16089,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               yield { type: "completed", finishReason: "tool_calls" }
               return
             }
-            const listing = record(latestToolResult(request, postPlanListCallId))
+            const rawListing = latestToolResult(request, postPlanListCallId)
+            const listing = record(rawListing)
             const listedTasks = Array.isArray(listing?.tasks) ? listing.tasks.map(record) : []
+            const replacementListDiagnostic = retirementListTaskDiagnostic(rawListing, replacement.taskId)
             const persistedGraph = await pool!.query<{ revision: number }>(
               `SELECT item."revision" FROM "agent_items" AS item
                JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
@@ -16010,8 +16102,19 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
                  AND session."userId" = $5 AND turn."userId" = $5 LIMIT 2`,
               [taskGraphItemId(rootTaskId), value.sessionId, value.turnId, rootTaskId, value.userId])
             preRetirementGuards.replacementHeld = dublinHeld
-            preRetirementGuards.replacementListedRunning = listedTasks.some(task => task?.taskId === replacement.taskId
-              && task?.status === "running")
+            preRetirementGuards.replacementListShape = replacementListDiagnostic.shape
+            preRetirementGuards.replacementListIdMatch = replacementListDiagnostic.idMatch
+            preRetirementGuards.replacementListStatus = replacementListDiagnostic.status
+            const listedReplacement = listedTasks.find(task => task?.taskId === replacement.taskId)
+            const listedReplacementStatus = listedReplacement?.status
+            const safeListedStatuses = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user",
+              "completed", "failed", "interrupted", "cancelled", "closed"])
+            preRetirementGuards.replacementListedPresent = listedReplacement !== undefined
+            preRetirementGuards.replacementListedStatus = listedReplacement === undefined ? "missing"
+              : typeof listedReplacementStatus === "string" && safeListedStatuses.has(listedReplacementStatus)
+                ? listedReplacementStatus as typeof preRetirementGuards.replacementListedStatus
+                : "other"
+            preRetirementGuards.replacementListedRunning = listedReplacementStatus === "running"
             preRetirementGuards.persistedGraphUnique = persistedGraph.rows.length === 1
             preRetirementGuards.persistedGraphRevisionMatches = persistedGraph.rows.length === 1
               && typeof revision === "number" && revision === persistedGraph.rows[0]?.revision
@@ -16112,8 +16215,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               return
             }
             adapterStage = "final_after_retirement_refresh"
-            const listing = record(latestToolResult(request, postReviseListCallId))
+            const rawListing = latestToolResult(request, postReviseListCallId)
+            const listing = record(rawListing)
             const listedTasks = Array.isArray(listing?.tasks) ? listing.tasks.map(record) : []
+            const oldTaskListDiagnostic = retirementListTaskDiagnostic(rawListing, seattleTaskId)
+            retirementListShape = oldTaskListDiagnostic.shape
+            retirementListOldIdMatch = oldTaskListDiagnostic.idMatch
+            retirementListOldStatus = oldTaskListDiagnostic.status
             retirementListOldMatched = listedTasks.some(task => task?.taskId === seattleTaskId && task?.status === "interrupted")
             retirementListReplacementMatched = listedTasks.some(task => task?.taskId === replacementTaskId && task?.status === "completed")
             if (!retirementListOldMatched || !retirementListReplacementMatched) {
@@ -16374,6 +16482,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         console.info(`P1329_RETIREMENT_RESUME_DIAGNOSTIC:${JSON.stringify({
           adapterStage: knownStages.has(adapterStage) ? adapterStage : "other", postReviseWaitIssued, postReviseListIssued,
           retirementWaitOldMatched, retirementWaitReplacementMatched, retirementListOldMatched, retirementListReplacementMatched,
+          retirementListShape, retirementListOldIdMatch, retirementListOldStatus,
           retirementFinalCandidateEmitted,
         })}`)
         throw error
