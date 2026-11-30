@@ -31,11 +31,12 @@ function outcome(entry: Awaited<ReturnType<typeof readCurrentSponsorshipReviewWi
   if (!entry || !entry.reviewBindingDigest || !entry.reviewerTaskId || !Number.isSafeInteger(entry.reviewerAttempt)) return undefined
   const observation = entry.observation
   if (observation.status === "explicit") return {
-    jobId: entry.jobId, role: observation.sourceContext.role, status: "explicit", polarity: observation.claim.polarity,
+    jobId: entry.jobId, company: observation.sourceContext.company, role: observation.sourceContext.role,
+    status: "explicit", polarity: observation.claim.polarity,
     reviewerTaskId: entry.reviewerTaskId, reviewerAttempt: entry.reviewerAttempt, reviewBindingDigest: entry.reviewBindingDigest,
   }
   if (observation.status === "inconclusive") return {
-    jobId: entry.jobId, role: observation.sourceContext.role, status: "inconclusive",
+    jobId: entry.jobId, company: observation.sourceContext.company, role: observation.sourceContext.role, status: "inconclusive",
     reviewerTaskId: entry.reviewerTaskId, reviewerAttempt: entry.reviewerAttempt, reviewBindingDigest: entry.reviewBindingDigest,
   }
   return undefined

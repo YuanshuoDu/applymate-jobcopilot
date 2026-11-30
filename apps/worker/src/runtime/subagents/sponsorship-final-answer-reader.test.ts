@@ -1,10 +1,13 @@
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 import { readSponsorshipFinalAnswerWithClient } from "./sponsorship-final-answer-reader.js"
 import type { TaskGraphExecutionScope } from "./task-graph-command-port.js"
+import { bindSponsorshipFinalAnswer, sameTaskGraphFinalSummaryBinding } from "./task-graph-final-summary-binding.js"
 
-const controls = vi.hoisted(() => ({ read: vi.fn(async () => []) }))
+const controls = vi.hoisted(() => ({ read: vi.fn(async (): Promise<unknown[]> => []) }))
+const reviews = vi.hoisted(() => ({ read: vi.fn(async (): Promise<unknown> => undefined) }))
 vi.mock("./native-verification-pg-request.js", () => ({ readNativeVerificationControlTasks: controls.read }))
+vi.mock("./sponsorship-review-current-reader.js", () => ({ readCurrentSponsorshipReviewWithClient: reviews.read }))
 
 const scope: TaskGraphExecutionScope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1",
   parentTaskId: "root-1", turnLeaseOwner: "worker-1", turnLeaseVersion: 2, parentLeaseOwner: "worker-1",
@@ -12,6 +15,19 @@ const scope: TaskGraphExecutionScope = { userId: "user-1", sessionId: "session-1
 const countryInput = { goal: "Find roles", intent: { kind: "objective_task_graph_execution", version: 1 },
   sponsorshipTargetCountry: { schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1", countryCode: "IE" } }
 const graphBinding = { rootTaskId: "root-1", graphRevision: 1, members: [], summary: { discoveredJobs: [] } } as never
+const reviewedGraphBinding = { rootTaskId: "root-1", graphItemId: "graph-1", graphRevision: 1,
+  members: [{ nodeIndex: 0, nodeKey: "scout-node", templateId: "scout", taskId: "scout-1", role: "scout",
+    taskType: "job_discovery", taskStatus: "completed", kind: "business" }],
+  summary: { graphRevision: 1, discoveredJobs: [{ jobId: "job-1", taskIds: ["scout-1"] }] } } as never
+
+const reviewControl = { taskId: "review-1", status: "completed", failureReason: null, interruptRequestedAt: null, attemptCount: 2,
+  control: { target: { kind: "sponsorship_source", rootAttemptCount: 3, targetCountryCode: "IE", scoutTaskId: "scout-1", jobId: "job-1" } } }
+
+function reviewEntry(company: string) {
+  return { jobId: "job-1", observation: { status: "explicit", claim: { polarity: "available" },
+    sourceContext: { company, role: "Backend Engineer" } }, reviewerTaskId: "review-1", reviewerAttempt: 2,
+    reviewBindingDigest: `sha256:${"a".repeat(64)}` }
+}
 
 function clientFor(stepStatus: "streaming" | "completed" | "failed") {
   const statements: string[] = []
@@ -31,6 +47,11 @@ function clientFor(stepStatus: "streaming" | "completed" | "failed") {
 }
 
 describe("sponsorship final-answer current reader", () => {
+  beforeEach(() => {
+    controls.read.mockReset(); controls.read.mockResolvedValue([])
+    reviews.read.mockReset(); reviews.read.mockResolvedValue(undefined)
+  })
+
   it("checks a streaming candidate Step inside the scope fence", async () => {
     const fixture = clientFor("streaming")
     const result = await readSponsorshipFinalAnswerWithClient(fixture.client, {
@@ -83,5 +104,24 @@ describe("sponsorship final-answer current reader", () => {
     await expect(readSponsorshipFinalAnswerWithClient(wrongStep.client, {
       scope, rootAttemptCount: 3, targetCountryCode: "IE", graphBinding, expectedStepStatus: "streaming",
     })).resolves.toBeUndefined()
+  })
+
+  it("takes the employer label from the current validated review and binds it into candidate freshness", async () => {
+    controls.read.mockResolvedValue([reviewControl])
+    reviews.read.mockResolvedValueOnce(reviewEntry("Employer One"))
+      .mockResolvedValueOnce(reviewEntry("Employer Two"))
+    const candidate = await readSponsorshipFinalAnswerWithClient(clientFor("streaming").client, {
+      scope, rootAttemptCount: 3, targetCountryCode: "IE", graphBinding: reviewedGraphBinding, expectedStepStatus: "streaming",
+    })
+    const terminal = await readSponsorshipFinalAnswerWithClient(clientFor("completed").client, {
+      scope, rootAttemptCount: 3, targetCountryCode: "IE", graphBinding: reviewedGraphBinding, expectedStepStatus: "completed",
+    })
+    expect(candidate?.outcomes[0]?.company).toBe("Employer One")
+    expect(terminal?.outcomes[0]?.company).toBe("Employer Two")
+    const candidateBinding = bindSponsorshipFinalAnswer(reviewedGraphBinding, candidate)
+    const terminalBinding = bindSponsorshipFinalAnswer(reviewedGraphBinding, terminal)
+    expect(candidateBinding).not.toBeNull()
+    expect(terminalBinding).not.toBeNull()
+    expect(sameTaskGraphFinalSummaryBinding(candidateBinding, terminalBinding)).toBe(false)
   })
 })
