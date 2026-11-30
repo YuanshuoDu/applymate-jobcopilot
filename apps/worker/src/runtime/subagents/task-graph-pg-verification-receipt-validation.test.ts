@@ -152,6 +152,20 @@ describe("TaskGraph canonical verification receipt validation", () => {
     expect(index.jobFacts.facts.get(JOB_ID)).toMatchObject({ location: "dublin, ireland", locationEvidenceStatus: "verified" })
   })
 
+  it("keeps archived jobs.get out of generic evidence and permits only a closed v1 reference in the scoped lane", () => {
+    const output = { $ref: DISCOVERY_REF, sizeBytes: 9000, sha256: "a".repeat(64) }
+    const items = validateTaskGraphVerificationItems(readPair("get-call", "jobs.get", { jobId: JOB_ID }, output, 0), scope)
+    const outcomes = new Map([["get-call", "completed" as const]])
+
+    expect(() => canonicalTaskGraphReadObservations(items, outcomes)).toThrow("task_graph_verification_output_invalid")
+    expect(canonicalTaskGraphReadObservations(items, outcomes, { allowArchivedSponsorshipJobsGet: true })).toEqual([])
+
+    const malformed = validateTaskGraphVerificationItems(readPair("get-call", "jobs.get", { jobId: JOB_ID },
+      { ...output, extra: "not closed" }, 0), scope)
+    expect(() => canonicalTaskGraphReadObservations(malformed, outcomes, { allowArchivedSponsorshipJobsGet: true }))
+      .toThrow("task_graph_verification_output_invalid")
+  })
+
   it("rejects durable reads whose requested reference or chunk metadata does not match", () => {
     const bytes = Buffer.from(JSON.stringify(discoveryOutput()), "utf8")
     const digest = createHash("sha256").update(bytes).digest("hex")
