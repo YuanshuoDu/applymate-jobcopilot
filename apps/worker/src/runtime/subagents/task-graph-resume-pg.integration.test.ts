@@ -5755,6 +5755,10 @@ function projectObjectiveTailorCorrectionWaitSnapshot(
       wrongFeedbackRejected: output.includes("TAILOR_WRONG_FEEDBACK_REJECTED"),
       correctionSlot2ReceiptAccepted: output.includes("TAILOR_CORRECTION_SLOT2_RECEIPT_ACCEPTED"),
       correctionSlot6Receipt: objectiveTailorSlot6ReceiptDiagnostic(output),
+      secondCorrectionEvidence: latestObjectiveTailorMarkerValue(output, "TAILOR_SECOND_CORRECTION_EVIDENCE ", new Set([
+        "current_graph_invalid", "frame_missing", "frame_envelope_invalid", "frame_revision_mismatch",
+        "frame_slots_invalid", "eligible_slot_count", "correction_pair_count",
+      ])),
       correctionsWaitReady: output.includes("TAILOR_CORRECTIONS_WAIT_READY"),
       rootStreamFailed: output.includes("TAILOR_ROOT_STREAM_FAILED"),
     },
@@ -7673,9 +7677,10 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     const observation = (value: unknown) => ({ role: "user", content: [{ type: "text",
       text: `[harness context layer=tool_observation trust=UNTRUSTED_DATA source=tool_or_subagent]\n${JSON.stringify(value)}`,
     }] })
-    const collect = async (frame: typeof outcomes, receiptWriter = correction.writer.taskId) => {
+    const diagnostics: string[] = []
+    const collect = async (frame: typeof outcomes | undefined, receiptWriter = correction.writer.taskId) => {
       const models = createObjectiveTailorWaveModels({ deps: {}, userId, sessionId, turnId,
-        mode: "resume", say: () => undefined, waitForCommand: async () => undefined })
+        mode: "resume", say: (line: string) => diagnostics.push(line), waitForCommand: async () => undefined })
       const { adapter } = models.rootModel({ userId, state: { scope: { userId },
         snapshot: { goal: { id: `turn-goal:${turnId}` } }, rootTaskId: taskId } })
       const events: unknown[] = []
@@ -7688,7 +7693,7 @@ describe("compact TaskGraph wait failure diagnostics", () => {
         toolCall(firstCorrectionId, "agent.tailor", { expectedRevision: revision - 1, correctionSlotId: previousSlot }),
         toolResult(firstCorrectionId, { status: "accepted", revision,
           nodes: [{ taskId: receiptWriter }, { taskId: correction.reviewer.taskId }], readyTaskIds: [receiptWriter] }),
-        observation(graph), observation(frame),
+        observation(graph), ...(frame ? [observation(frame)] : []),
       ] })) events.push(event)
       return events
     }
@@ -7699,6 +7704,12 @@ describe("compact TaskGraph wait failure diagnostics", () => {
       { type: "completed", finishReason: "tool_calls" },
     ])
     await expect(collect({ ...outcomes, graphRevision: revision - 1 })).rejects.toThrow("fixture_root_stream_failed")
+    expect(diagnostics).toContain("TAILOR_SECOND_CORRECTION_EVIDENCE frame_revision_mismatch")
+    await expect(collect(undefined)).rejects.toThrow("fixture_root_stream_failed")
+    expect(diagnostics).toContain("TAILOR_SECOND_CORRECTION_EVIDENCE frame_missing")
+    await expect(collect({ ...outcomes, slots: outcomes.slots.map(slot => slot.slotId === nextSlot
+      ? { ...slot, status: "ready" } : slot) })).rejects.toThrow("fixture_root_stream_failed")
+    expect(diagnostics).toContain("TAILOR_SECOND_CORRECTION_EVIDENCE eligible_slot_count")
     await expect(collect(outcomes, "different-writer")).rejects.toThrow("fixture_root_stream_failed")
   })
 
@@ -7784,13 +7795,18 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     const projected = projectObjectiveTailorCorrectionWaitSnapshot(undefined, [
       "TAILOR_CORRECTION_SLOT2_RECEIPT_ACCEPTED", "TAILOR_ROOT_STREAM_FAILURE fixture_correction_receipt_invalid",
       "TAILOR_ROOT_STREAM_FAILURE synthetic-private-error-text",
+      "TAILOR_SECOND_CORRECTION_EVIDENCE synthetic-private-frame-value",
     ])
     expect(projected).toMatchObject({
       available: false,
-      stages: { correctionSlot2ReceiptAccepted: true, rootStreamFailed: false },
+      stages: { correctionSlot2ReceiptAccepted: true, rootStreamFailed: false, secondCorrectionEvidence: "other" },
       rootStreamFailureCode: "other",
     })
     expect(JSON.stringify(projected)).not.toContain("synthetic-private-error-text")
+    expect(JSON.stringify(projected)).not.toContain("synthetic-private-frame-value")
+    expect(record(projectObjectiveTailorCorrectionWaitSnapshot(undefined, [
+      "TAILOR_SECOND_CORRECTION_EVIDENCE frame_missing",
+    ]).stages)?.secondCorrectionEvidence).toBe("frame_missing")
     expect(projectObjectiveTailorCorrectionWaitSnapshot(undefined, [
       "TAILOR_ROOT_STREAM_FAILURE fixture_correction_receipt_invalid",
     ]).rootStreamFailureCode).toBe("fixture_correction_receipt_invalid")

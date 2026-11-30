@@ -162,10 +162,11 @@ export function createObjectiveTailorWaveModels({ deps, userId, sessionId, turnI
         const first = acceptedCorrectionReceipt(request, firstCall, graph, say)
         const latest = laterCorrectionCalls.at(-1), latestResult = latest && fixtureToolResult(request, latest)
         if (!latest || latestResult?.error) {
-          const outcomes = readVerifiedWaveOutcomes(request)
+          const outcomes = readVerifiedWaveOutcomes(request, say)
           const remaining = eligibleCorrections(outcomes)
-          if (remaining.length !== 1 || outcomes.slots.filter(slot => slot.effectivePair === "correction").length !== 1) {
-            throw new Error("fixture_observation_unavailable")
+          if (remaining.length !== 1) unavailableOutcomes("eligible_slot_count", say)
+          if (outcomes.slots.filter(slot => slot.effectivePair === "correction").length !== 1) {
+            unavailableOutcomes("correction_pair_count", say)
           }
           const secondSlotId = remaining[0].slotId
           const currentIdentity = objectiveTailorWaveIdentity(graph, SOURCE_KEYS, ANALYST_KEYS, 8, secondSlotId)
@@ -288,18 +289,29 @@ function assertReplayMatches(request, original, replay) {
   if (duplicate.status !== "duplicate" || JSON.stringify(first.nodes) !== JSON.stringify(duplicate.nodes)
     || JSON.stringify(first.readyTaskIds) !== JSON.stringify(duplicate.readyTaskIds)) throw new Error("fixture_wave_replay_identity_mismatch")
 }
-function readVerifiedWaveOutcomes(request) {
-  const graph = currentGraph(request), observation = plainRecord(fixtureObservation(request, "objective_tailor_wave_outcomes"))
+function readVerifiedWaveOutcomes(request, say) {
+  const graph = currentGraph(request)
   const current = objectiveTailorWaveSlotsFromCurrentGraph(graph)
-  if (!observation || !exactKeys(observation, ["kind", "schemaVersion", "graphRevision", "slots"])
-    || observation.kind !== "objective_tailor_wave_outcomes" || observation.schemaVersion !== OUTCOME_SCHEMA
-    || !current || current.graphRevision !== graph?.revision || current.slots.length !== 8) {
-    throw new Error("fixture_observation_unavailable")
+  if (!current || current.graphRevision !== graph?.revision || current.slots.length !== 8) unavailableOutcomes("current_graph_invalid", say)
+  let rawObservation
+  try { rawObservation = fixtureObservation(request, "objective_tailor_wave_outcomes") } catch (error) {
+    if (!(error instanceof Error) || error.message !== "fixture_observation_unavailable") throw error
+    unavailableOutcomes("frame_missing", say)
   }
+  const observation = plainRecord(rawObservation)
+  if (!observation || !exactKeys(observation, ["kind", "schemaVersion", "graphRevision", "slots"])
+    || observation.kind !== "objective_tailor_wave_outcomes" || observation.schemaVersion !== OUTCOME_SCHEMA) {
+    unavailableOutcomes("frame_envelope_invalid", say)
+  }
+  if (observation.graphRevision !== current.graphRevision) unavailableOutcomes("frame_revision_mismatch", say)
   const parsed = parseObjectiveTailorWaveOutcomeObservation({ schemaVersion: observation.schemaVersion,
     graphRevision: observation.graphRevision, slots: observation.slots }, current.graphRevision, current.slots)
-  if (!parsed || parsed.slots.length !== 8) throw new Error("fixture_observation_unavailable")
+  if (!parsed || parsed.slots.length !== 8) unavailableOutcomes("frame_slots_invalid", say)
   return parsed
+}
+function unavailableOutcomes(reason, say) {
+  say?.(`TAILOR_SECOND_CORRECTION_EVIDENCE ${reason}`)
+  throw new Error("fixture_observation_unavailable")
 }
 function eligibleCorrections(outcomes) {
   return outcomes.slots.filter(slot => slot.effectivePair === "initial" && slot.status === "needs_revision")
