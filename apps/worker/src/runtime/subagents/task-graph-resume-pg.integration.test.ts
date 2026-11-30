@@ -1816,6 +1816,30 @@ function diagnosticBoundedCount(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 10_000 ? value : null
 }
 
+type TaskGraphCleanupCheckpointStage = "bootstrap_close" | "derive_queue_identities" | "create_queues"
+  | "wait_queue_ready" | "remove_queue_jobs" | "close_queues" | "retry_queue_close"
+  | "delete_owner_rows" | "delete_owner_outbox" | "delete_owner_user" | "close_postgres"
+  | "close_redis" | "restore_environment" | "finish"
+
+function withTaskGraphCleanupCheckpoint(
+  cleanup: (mark: (stage: TaskGraphCleanupCheckpointStage, queueOrdinal?: number, queueCount?: number) => void) => Promise<void>,
+): Promise<void> {
+  let current: { stage: TaskGraphCleanupCheckpointStage; queueOrdinal: number | null; queueCount: number | null } = {
+    stage: "bootstrap_close", queueOrdinal: null, queueCount: null,
+  }
+  const checkpoint = setTimeout(() => {
+    console.warn("[taskgraph-cleanup-checkpoint] " + JSON.stringify({
+      stage: current.stage,
+      queueOrdinal: diagnosticBoundedCount(current.queueOrdinal),
+      queueCount: diagnosticBoundedCount(current.queueCount),
+    }))
+  }, 8_000)
+  checkpoint.unref()
+  return cleanup((stage, queueOrdinal, queueCount) => {
+    current = { stage, queueOrdinal: queueOrdinal ?? null, queueCount: queueCount ?? null }
+  }).finally(() => clearTimeout(checkpoint))
+}
+
 function diagnosticStatusCounts(value: unknown): RecordValue {
   const counts = record(value)
   if (!counts) return {}
@@ -10067,7 +10091,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     bootstrap = undefined
   })
 
-  afterAll(async () => {
+  afterAll(() => withTaskGraphCleanupCheckpoint(async mark => {
     const cleanupFailures: string[] = []
     const attempt = async (label: string, action: () => Promise<unknown>) => {
       try { await action() } catch (error: unknown) {
@@ -10075,6 +10099,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       }
     }
     let bootstrapClosed = bootstrap === undefined
+    mark("bootstrap_close")
     if (bootstrap) {
       try { await bootstrap.close(); bootstrap = undefined; bootstrapClosed = true }
       catch (error: unknown) {
@@ -10097,6 +10122,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const failuresBeforeQueueCleanup = cleanupFailures.length
       let identities: FixtureQueueJobIdentity[] | null = null
       try {
+        mark("derive_queue_identities")
         identities = await readExactFixtureQueueJobs(pool, fixtureOwners, turnQueueName, childQueueName,
           selectedJobQueueName, artifactOwner.sessionId, correctionWriterQueueName, correctionOwner.sessionId)
       } catch (error: unknown) {
@@ -10108,13 +10134,19 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         ...(selectedJobQueueName ? [{ name: selectedJobQueueName, label: "selected-job subagent queue" }] : []),
         ...(correctionWriterQueueName ? [{ name: correctionWriterQueueName, label: "correction Writer subagent queue" }] : []),
       ]
+      let queueOrdinal = 0
       for (const spec of queueSpecs) {
+        queueOrdinal += 1
+        mark("create_queues", queueOrdinal, queueSpecs.length)
         await attempt("create " + spec.label, async () => {
           queues.push({ ...spec, queue: new Queue(spec.name, { connection: redis!, skipVersionCheck: true }) })
         })
       }
       const readyQueues = new Set<string>()
+      queueOrdinal = 0
       for (const currentQueue of queues) {
+        queueOrdinal += 1
+        mark("wait_queue_ready", queueOrdinal, queues.length)
         try {
           await currentQueue.queue.waitUntilReady()
           readyQueues.add(currentQueue.name)
@@ -10123,6 +10155,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         }
       }
       if (identities) for (const [index, identity] of identities.entries()) {
+        mark("remove_queue_jobs", index + 1, identities.length)
         await attempt("remove exact fixture queue job " + index, async () => {
           const queueSpec = queues.find(candidate => candidate.name === identity.queueName)
           const queue = queueSpec?.queue
@@ -10161,13 +10194,19 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         })
       }
       const closedQueues = new Set<Queue>()
+      queueOrdinal = 0
       for (const currentQueue of queues) {
+        queueOrdinal += 1
+        mark("close_queues", queueOrdinal, queues.length)
         try { await currentQueue.queue.close(); closedQueues.add(currentQueue.queue) }
         catch (error: unknown) {
           cleanupFailures.push("close " + currentQueue.label + ": " + (error instanceof Error ? error.stack ?? error.message : String(error)))
         }
       }
+      queueOrdinal = 0
       for (const currentQueue of queues) {
+        queueOrdinal += 1
+        mark("retry_queue_close", queueOrdinal, queues.length)
         if (closedQueues.has(currentQueue.queue)) continue
         await attempt("retry close " + currentQueue.label, () => currentQueue.queue.close())
       }
@@ -10177,23 +10216,30 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     } else if (pool && redis) {
       cleanupFailures.push("fixture queues are unavailable while owner rows remain; queue cleanup was refused")
     }
+    mark("delete_owner_rows")
     if (pool && ownerRowsMayBeDeleted) for (const current of fixtureOwners) {
+      mark("delete_owner_outbox")
       await attempt("delete outbox for fixture owner", () => pool!.query(
         "DELETE FROM \"agent_outbox\" WHERE \"aggregateId\" = $1", [current.sessionId],
       ))
+      mark("delete_owner_user")
       await attempt("delete fixture owner user", () => pool!.query(
         "DELETE FROM \"User\" WHERE \"id\" = $1", [current.userId],
       ))
     }
+    mark("close_postgres")
     await attempt("PostgreSQL pool close", async () => { await pool?.end() })
+    mark("close_redis")
     if (redis && redis.status !== "end") await attempt("Redis connection close", async () => {
       try { await redis!.quit() } catch (error: unknown) { redis!.disconnect(); throw error }
     })
+    mark("restore_environment")
     if (priorStalledIntervalMs === undefined) delete process.env.BULLMQ_STALLED_INTERVAL_MS
     else process.env.BULLMQ_STALLED_INTERVAL_MS = priorStalledIntervalMs
     vi.doUnmock("../../redis.js")
+    mark("finish")
     if (cleanupFailures.length > 0) throw new Error("TaskGraph integration cleanup failed:\n" + cleanupFailures.join("\n"))
-  })
+  }))
 
   it("persists exact typed resume failures through TaskGraph lifecycle and Root context projection", async () => {
     const value = resumeFailureOwner
