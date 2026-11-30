@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
-const graphMocks = vi.hoisted(() => ({ prepare: vi.fn(), persist: vi.fn() }))
+const graphMocks = vi.hoisted(() => ({ prepare: vi.fn(), persist: vi.fn(), readSponsorship: vi.fn() }))
 vi.mock("./task-graph-pg-lifecycle.js", () => ({
   prepareGraphTransition: graphMocks.prepare,
   persistGraphTransition: graphMocks.persist,
 }))
+vi.mock("./sponsorship-observation-binder.js", () => ({ readSponsorshipWaitObservationsWithClient: graphMocks.readSponsorship }))
 
 import { handoffDurableSubagentWait, handoffDurableSubagentWaitWithGraph, recoverExpiredDurableSubagentWaitWithGraph, releaseDurableSubagentWaitWithGraph } from "./durable-subagent-wait-handoff.js"
 
@@ -14,10 +15,10 @@ const lease = {
   ownerId: "worker-1", attemptCount: 3, leaseExpiresAt: new Date(now.getTime() + 60_000),
 }
 
-function fixture(options: { wait?: boolean; waitStatus?: string; stepStatus?: string; targetStatus?: string; taskStatus?: string; suspended?: boolean; expireAtTaskUpdate?: boolean; callMatches?: boolean; targetId?: string; waitId?: string; waitIdempotencyKey?: string; waitTargetTaskIds?: unknown; deadline?: Date } = {}) {
+function fixture(options: { wait?: boolean; waitStatus?: string; stepStatus?: string; targetStatus?: string; taskStatus?: string; scoutTarget?: boolean; suspended?: boolean; expireAtTaskUpdate?: boolean; callMatches?: boolean; targetId?: string; waitId?: string; waitIdempotencyKey?: string; waitTargetTaskIds?: unknown; deadline?: Date } = {}) {
   const targetId = options.targetId ?? "child-1"
   const calls: { sql: string; params: unknown[] }[] = []
-  const state = { taskStatus: options.taskStatus ?? "running", waitStatus: options.waitStatus ?? "waiting", outboxWrites: 0, waitWrites: 0, taskWrites: 0, taskUpdateAttempts: 0 }
+  const state = { taskStatus: options.taskStatus ?? "running", waitStatus: options.waitStatus ?? "waiting", outboxWrites: 0, waitWrites: 0, taskWrites: 0, taskUpdateAttempts: 0, result: null as unknown }
   const client = {
     async query(sql: string, params: unknown[] = []) {
       calls.push({ sql, params })
@@ -44,10 +45,10 @@ function fixture(options: { wait?: boolean; waitStatus?: string; stepStatus?: st
         input: { idempotencyKey: options.callMatches === false ? "wrong-key" : options.waitIdempotencyKey ?? "wait-key-1", mode: "any", taskIds: [targetId], timeoutMs: 10_000 },
       } }], rowCount: 1 }
       if (sql.includes('FROM "sub_agent_tasks" AS task') && sql.includes("ANY($1::text[])")) return { rows: [{
-        id: targetId, parentTaskId: "parent-1", rootTaskId: "root-1", turnId: "turn-1", sessionId: "session-1",
-        status: options.targetStatus ?? "running", role: "writer", result: { summary: "done" }, failureReason: null,
+        id: targetId, parentTaskId: "parent-1", rootTaskId: "root-1", turnId: "turn-1", sessionId: "session-1", userId: "user-1",
+        status: options.targetStatus ?? "running", role: options.scoutTarget ? "scout" : "writer", taskType: options.scoutTarget ? "job_discovery" : "cover_letter_draft", attemptCount: 1, context: {}, result: { summary: "done" }, failureReason: null,
       }], rowCount: 1 }
-      if (sql.includes('UPDATE "agent_wait_conditions"')) { state.waitWrites += 1; state.waitStatus = String(params[0]); return { rows: [], rowCount: 1 } }
+      if (sql.includes('UPDATE "agent_wait_conditions"')) { state.waitWrites += 1; state.waitStatus = String(params[0]); state.result = JSON.parse(String(params[2])) as unknown; return { rows: [], rowCount: 1 } }
       if (sql.includes('UPDATE "sub_agent_tasks"')) {
         state.taskUpdateAttempts += 1
         if (options.expireAtTaskUpdate) return { rows: [], rowCount: 0 }
@@ -64,6 +65,7 @@ describe("handoffDurableSubagentWait", () => {
   beforeEach(() => {
     graphMocks.prepare.mockReset().mockResolvedValue(null)
     graphMocks.persist.mockReset().mockResolvedValue(undefined)
+    graphMocks.readSponsorship.mockReset()
   })
 
   it("preserves the exact live lease when release meets a streaming wait", async () => {
@@ -120,6 +122,21 @@ describe("handoffDurableSubagentWait", () => {
     expect(outbox?.params[2]).toBe("subagent-dispatch:parent-1")
     expect(outbox?.sql).not.toContain('"attemptCount"')
     expect(fake.calls.some(call => call.sql === "BEGIN" || call.sql === "COMMIT")).toBe(false)
+  })
+
+  it("persists caller-read status in immediate and expired handoffs", async () => {
+    const jobId = "11111111-1111-4111-8111-111111111111"
+    graphMocks.readSponsorship.mockResolvedValue([{ jobId, sourceRef: "saved_job_listing", observation: {
+      schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status: "not_checked", reason: "not_performed",
+    }, guidance: "Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source." }])
+    const immediate = fixture({ targetStatus: "completed", scoutTarget: true })
+    await handoffDurableSubagentWait(immediate.client as never, { lease, now })
+    expect(immediate.state.result).toMatchObject({ outcome: { tasks: [{ result: { sponsorshipObservations: [{ jobId }] } }] } })
+
+    const expired = fixture({ targetStatus: "completed", scoutTarget: true, stepStatus: "waiting_for_tool" })
+    await expect(recoverExpiredDurableSubagentWaitWithGraph(expired.client as never, { lease, now })).resolves.toMatchObject({ handoff: "queued" })
+    expect(expired.state.result).toMatchObject({ outcome: { tasks: [{ result: { sponsorshipObservations: [{ jobId }] } }] } })
+    expect(graphMocks.readSponsorship).toHaveBeenCalledTimes(2)
   })
 
   it("preserves only the validated target ID through ordinary handoff sanitization", async () => {

@@ -52,13 +52,23 @@ function receipt(jobValue: unknown = job, inputJobId = jobId, status: "completed
   ]
 }
 
-function runtime(input: { items?: readonly unknown[]; current?: unknown; callCount?: number; resultCount?: number; taskMatches?: boolean; taskResult?: unknown } = {}) {
+function runtime(input: { items?: readonly unknown[]; current?: unknown; callCount?: number; resultCount?: number; taskMatches?: boolean; taskResult?: unknown; failTaskLookup?: boolean } = {}) {
   const taskResult = input.taskResult ?? durableTaskResult
+  let transactionAborted = false
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       void params
-      if (sql.startsWith("BEGIN") || sql.includes("set_config") || sql === "COMMIT" || sql === "ROLLBACK"
-        || sql.startsWith("SAVEPOINT") || sql.startsWith("ROLLBACK TO SAVEPOINT") || sql.startsWith("RELEASE SAVEPOINT")) return { rows: [] }
+      if (sql.startsWith("ROLLBACK TO SAVEPOINT")) { transactionAborted = false; return { rows: [] } }
+      if (sql.startsWith("SAVEPOINT") || sql.startsWith("RELEASE SAVEPOINT")) return { rows: [] }
+      if (sql === "SELECT 1") {
+        if (transactionAborted) throw new Error("transaction remains aborted")
+        return { rows: [{ value: 1 }] }
+      }
+      if (sql.startsWith("BEGIN") || sql.includes("set_config") || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [] }
+      if (input.failTaskLookup && sql.includes('FROM "sub_agent_tasks"')) {
+        transactionAborted = true
+        throw new Error("private owned-read SQL detail")
+      }
       if (sql.includes('FROM "sub_agent_tasks"')) return { rows: input.taskMatches === false ? [] : [{ result: taskResult, context: task.context }] }
       if (sql.includes("COUNT(*) FILTER")) return { rows: [{ callCount: input.callCount ?? input.items?.filter(item => (item as { type: string }).type === "tool_call").length ?? 1,
         resultCount: input.resultCount ?? input.items?.filter(item => (item as { type: string }).type === "tool_result").length ?? 1 }] }
@@ -240,5 +250,26 @@ describe("same-Job sponsorship observation receipt binder", () => {
     const sql = f.client.query.mock.calls.map(([statement]) => statement)
     expect(sql.some(statement => statement.startsWith("BEGIN") || statement === "COMMIT" || statement === "ROLLBACK")).toBe(false)
     expect(f.client.release).not.toHaveBeenCalled()
+  })
+
+  it("rolls back an owned read failure to its savepoint and keeps the caller client usable", async () => {
+    const f = runtime({ failTaskLookup: true })
+    const observations = await readSponsorshipWaitObservationsWithClient(f.client as never, task)
+    expect(observations?.[0]?.observation).toMatchObject({ status: "unavailable", reason: "read_failed" })
+    expect(JSON.stringify(observations)).not.toContain("private owned-read SQL detail")
+
+    const later = await f.client.query("SELECT 1")
+    expect(later.rows).toEqual([{ value: 1 }])
+    const sql = f.client.query.mock.calls.map(([statement]) => statement)
+    const savepoint = sql.indexOf("SAVEPOINT sponsorship_wait_observations")
+    const failedRead = sql.findIndex(statement => statement.includes('FROM "sub_agent_tasks"'))
+    const rollback = sql.indexOf("ROLLBACK TO SAVEPOINT sponsorship_wait_observations")
+    const release = sql.indexOf("RELEASE SAVEPOINT sponsorship_wait_observations")
+    const laterQuery = sql.indexOf("SELECT 1")
+    expect(savepoint).toBeGreaterThanOrEqual(0)
+    expect(failedRead).toBeGreaterThan(savepoint)
+    expect(rollback).toBeGreaterThan(failedRead)
+    expect(release).toBeGreaterThan(rollback)
+    expect(laterQuery).toBeGreaterThan(release)
   })
 })
