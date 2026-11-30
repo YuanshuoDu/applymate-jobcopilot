@@ -7,6 +7,7 @@ import { persistGraphTransition, prepareGraphTransition } from "./task-graph-pg-
 import { parseSubagentJobPayload } from "./types.js"
 import { taskGraphDeadlineLive } from "./pg-store-claim.js"
 import { advanceChildWaitSchedule, childWaitParentDeadlineElapsed, lockDueChildWaitForSession, lockDueChildWaitSessions } from "./durable-subagent-wait-fair-scheduling.js"
+import { persistSponsorshipWaitOutcome, readMatchedDurableSponsorshipWaitObservations, stripSponsorshipWaitObservations } from "./sponsorship-durable-wait.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 type Pool = Pick<pg.Pool, "connect">
@@ -118,7 +119,7 @@ async function fenceBlockedDispatch(client: Queryable, wait: Row): Promise<void>
 async function reconcileOne(client: Queryable, wait: Row, ownerId: string): Promise<"resolved" | "woken" | "waiting" | "ignored"> {
   const parentTaskId = String(wait.parentTaskId); const ids = strictTargetIds(wait.targetTaskIds)
   if (!(wait.mode === "any" || wait.mode === "all") || !ids || ids.includes(parentTaskId)) return "ignored"
-  const targets = (await client.query<Row>(`SELECT task."id", task."parentTaskId", task."rootTaskId", task."turnId", task."sessionId", task."status", task."role", task."result", task."failureReason"
+  const targets = (await client.query<Row>(`SELECT task."id", task."parentTaskId", task."rootTaskId", task."turnId", task."sessionId", task."status", task."role", task."taskType", task."attemptCount", task."context", task."result", task."failureReason", session."userId" AS "userId"
     FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
     WHERE task."id" = ANY($1::text[]) AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4
       AND session."userId" = $5 AND task."parentTaskId" = $6 AND ${OPEN_SESSION} FOR SHARE OF task`,
@@ -131,7 +132,8 @@ async function reconcileOne(client: Queryable, wait: Row, ownerId: string): Prom
   let status: "ready" | "timed_out" | "waiting" = initialDeadline.elapsed
     ? "timed_out" : wait.mode === "any" && matched.length > 0 || wait.mode === "all" && matched.length === ids.length ? "ready" : "waiting"
   if (status === "waiting") return "waiting"
-  const existingResult = object(wait.result); const request = object(existingResult.request)
+  const sponsorship = await readMatchedDurableSponsorshipWaitObservations(client, targets, matched)
+  const existingResult = object(stripSponsorshipWaitObservations(wait.result)); const request = object(existingResult.request)
   const requestIds = strictTargetIds(request.targetTaskIds)
   if (!requestIds || !sameIdsInOrder(requestIds, ids)) return "ignored"
   const safeRequest = { ...request, targetTaskIds: requestIds }
@@ -140,9 +142,11 @@ async function reconcileOne(client: Queryable, wait: Row, ownerId: string): Prom
   })
   let changed = false
   for (let attempt = 0; attempt < 2; attempt++) {
-    const outcome = projectDurableSubagentWait({ ...wait, targetTaskIds: ids, deadlineAt: deadline }, targets, status, matched)
+    const safeTargets = targets.map(target => ({ ...target, result: stripSponsorshipWaitObservations(target.result) }))
+    const outcome = projectDurableSubagentWait({ ...wait, targetTaskIds: ids, deadlineAt: deadline }, safeTargets, status, matched)
     if (!markCanonicalSubagentWaitTargetIds(safeRequest, outcome, ids)) return "ignored"
-    const result = safeSubagentWaitJson({ ...existingResult, request: safeRequest, outcome }, 16_384)
+    const projected = safeSubagentWaitJson({ ...existingResult, request: safeRequest, outcome }, 16_384)
+    const result = persistSponsorshipWaitOutcome(projected, sponsorship) ?? projected
     const updated = await client.query(`UPDATE "agent_wait_conditions" SET "status" = $1, "matchedTaskIds" = $2::jsonb,
         "result" = $3::jsonb, "resolvedAt" = COALESCE("resolvedAt", $4), "updatedAt" = $4
       WHERE "id" = $5 AND "userId" = $6 AND "sessionId" = $7 AND "parentTaskId" = $8 AND "status" = 'waiting'
