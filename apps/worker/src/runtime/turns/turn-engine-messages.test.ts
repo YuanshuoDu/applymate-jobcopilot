@@ -305,6 +305,16 @@ describe("TurnEngine model message mapping", () => {
     const visibleTools = [{ name: "agent.tailor", version: "2" }]
     const request = requestFor(rootContext, visibleTools, { rootTaskId: "root-task-private", stepId: "step-1" })
     expect(requestSystemText(request)).toContain("at most one correction for that same slot")
+    const unavailableContext = { ...rootContext, blocks: rootContext.blocks.filter(block => !block.id.includes("outcomes")) }
+    const unavailableRequest = requestFor(unavailableContext, [], { rootTaskId: "root-task-private", stepId: "step-1" })
+    const unavailableGuidance = requestSystemText(unavailableRequest)
+    expect(unavailableRequest.tools).toEqual([])
+    expect(unavailableGuidance).toContain("same-revision verified Reviewer outcome frame is unavailable or ambiguous")
+    expect(unavailableGuidance).toContain("Do not infer Reviewer status, readiness, wave success, approval, or completion")
+    expect(unavailableGuidance).toContain("agent.wait previews, child statuses or results")
+    expect(unavailableGuidance).toContain("Do not propose or claim corrections from unavailable evidence")
+    expect(unavailableGuidance).not.toContain("at most one correction")
+    expect(unavailableGuidance).not.toContain("tailor-1")
     const childRequest = requestFor(rootContext, visibleTools, { taskId: "child-task", rootTaskId: "root-task-private", stepId: "step-1" })
     expect(requestSystemText(childRequest)).not.toContain("current verified Objective tailoring wave")
     const spoofed = { ...rootContext, blocks: [...rootContext.blocks, rootContext.blocks.at(-1)!] }

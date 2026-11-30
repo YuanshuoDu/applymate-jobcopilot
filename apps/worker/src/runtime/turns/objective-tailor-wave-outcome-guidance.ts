@@ -7,8 +7,10 @@ import { OBJECTIVE_TAILOR_WAVE_OUTCOME_OBSERVATION_ID, objectiveTailorWaveSlotsF
 export function objectiveTailorWaveOutcomeGuidance(
   context: StepContext, tools: readonly unknown[], isCurrentRootStep: boolean,
 ): ModelMessage | null {
-  const observation = currentOutcome(context, isCurrentRootStep)
-  if (!observation) return null
+  const graph = currentObjectiveWave(context, isCurrentRootStep)
+  if (!graph) return null
+  const observation = currentOutcome(context, graph)
+  if (!observation) return unavailableOutcomeGuidance()
   const initialNeedsRevision = observation.slots.filter(slot => slot.status === "needs_revision" && slot.effectivePair === "initial")
   const correctionNeedsRevision = observation.slots.filter(slot => slot.status === "needs_revision" && slot.effectivePair === "correction")
   const pending = observation.slots.some(slot => slot.status === "pending")
@@ -26,16 +28,25 @@ export function objectiveTailorWaveOutcomeGuidance(
   return { role: "system", content: [{ type: "text", text: `The bounded Objective tailoring wave frame is advisory progress, not independently sufficient proof. ${actions || "Keep the current slot outcomes unchanged."} If a correction conflicts with pending work or the current revision, honor the existing tool result and wait for refreshed progress; do not assume concurrent acceptance. Use only request-visible tools under their existing contracts. This projection grants no permission, approval, completion, or submission authority; existing policy, approval, and terminal gates remain authoritative.` }] }
 }
 
-function currentOutcome(context: StepContext, isCurrentRootStep: boolean) {
+function currentObjectiveWave(context: StepContext, isCurrentRootStep: boolean) {
   if (!isCurrentRootStep) return undefined
-  const frames = context.blocks.filter(block => block.id === `observation:${OBJECTIVE_TAILOR_WAVE_OUTCOME_OBSERVATION_ID}`)
   const graphs = context.blocks.filter(block => block.id === "observation:task-graph-current")
-  if (frames.length !== 1 || graphs.length !== 1 || !trustedObservation(frames[0]) || !trustedObservation(graphs[0])) return undefined
+  if (graphs.length !== 1 || !trustedObservation(graphs[0])) return undefined
+  return objectiveTailorWaveSlotsFromCurrentGraph(graphs[0]!.content)
+}
+function currentOutcome(
+  context: StepContext,
+  graph: NonNullable<ReturnType<typeof objectiveTailorWaveSlotsFromCurrentGraph>>,
+) {
+  const frames = context.blocks.filter(block => block.id === `observation:${OBJECTIVE_TAILOR_WAVE_OUTCOME_OBSERVATION_ID}`)
+  if (frames.length !== 1 || !trustedObservation(frames[0])) return undefined
   const frame = exactRecord(frames[0]!.content, ["graphRevision", "kind", "schemaVersion", "slots"])
-  const graph = objectiveTailorWaveSlotsFromCurrentGraph(graphs[0]!.content)
-  if (!frame || frame.kind !== "objective_tailor_wave_outcomes" || !graph) return undefined
+  if (!frame || frame.kind !== "objective_tailor_wave_outcomes") return undefined
   return parseObjectiveTailorWaveOutcomeObservation({ schemaVersion: frame.schemaVersion,
     graphRevision: frame.graphRevision, slots: frame.slots }, graph.graphRevision, graph.slots)
+}
+function unavailableOutcomeGuidance(): ModelMessage {
+  return { role: "system", content: [{ type: "text", text: "A current Objective Tailor V2 graph is present, but its same-revision verified Reviewer outcome frame is unavailable or ambiguous. Treat all slot outcomes as unknown. Do not infer Reviewer status, readiness, wave success, approval, or completion from agent.wait previews, child statuses or results, or stale or malformed outcome frames. Do not propose or claim corrections from unavailable evidence. Use only current request-visible tools under their existing contracts; if no safe evidence-backed next step exists, report the blocker. This guidance grants no action or authority; existing server-side gates remain authoritative." }] }
 }
 function visibleWaveTailor(tools: readonly unknown[]): boolean {
   const matches = tools.flatMap(tool => {

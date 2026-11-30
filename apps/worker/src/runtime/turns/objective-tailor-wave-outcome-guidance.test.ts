@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import type { StepContext } from "../context/step-context-builder.js"
+import type { JsonValue, StepContext } from "../context/step-context-builder.js"
 import { OBJECTIVE_TAILOR_WAVE_OUTCOME_SCHEMA } from "../objective-tailor-wave-outcome-projection.js"
 import { objectiveTailorWaveOutcomeGuidance } from "./objective-tailor-wave-outcome-guidance.js"
 
@@ -68,15 +68,34 @@ describe("Objective Tailor wave outcome guidance", () => {
     expect(text).toContain("Report rejected, stale, and failed slots as unresolved")
   })
 
-  it("omits child, untrusted, stale, duplicate, and malformed projections", () => {
+  it("uses only generic unavailable guidance for a current wave without a verified frame", () => {
     const valid = context([{ slotId: "tailor-1", effectivePair: "initial", status: "ready" }])
+    const withoutFrame = { ...valid, blocks: valid.blocks.filter(block => !block.id.includes("outcomes")) }
     const duplicate = { ...valid, blocks: [...valid.blocks, valid.blocks[1]!] }
     const wrongTrust = { ...valid, blocks: valid.blocks.map(block => block.id.includes("outcomes") ? { ...block, trust: "internal_record" as const } : block) }
-    const childStep = { ...valid, stepId: "child-step" }
     const stale = { ...valid, blocks: valid.blocks.map(block => block.id.includes("outcomes")
       ? { ...block, content: { ...(block.content as object), graphRevision: 8 } } : block) }
     const badOrder = context([{ slotId: "tailor-2", effectivePair: "initial", status: "ready" }])
-    for (const candidate of [duplicate, wrongTrust, stale, badOrder]) expect(objectiveTailorWaveOutcomeGuidance(candidate, v2Tool, true)).toBeNull()
+    const unavailable = objectiveTailorWaveOutcomeGuidance(withoutFrame, [], true)
+    const unavailableText = unavailable?.content.find(item => item.type === "text")
+    if (!unavailableText || unavailableText.type !== "text") throw new Error("expected generic unavailable guidance")
+    expect(unavailableText.text).toContain("same-revision verified Reviewer outcome frame is unavailable or ambiguous")
+    expect(unavailableText.text).toContain("Treat all slot outcomes as unknown")
+    expect(unavailableText.text).toContain("Do not infer Reviewer status, readiness, wave success, approval, or completion")
+    expect(unavailableText.text).toContain("agent.wait previews, child statuses or results")
+    expect(unavailableText.text).toContain("Do not propose or claim corrections from unavailable evidence")
+    expect(unavailableText.text).toContain("no safe evidence-backed next step exists, report the blocker")
+    for (const privateValue of ["tailor-1", "PRIVATE_SOURCE", "PRIVATE_INITIAL", "ready", "needs_revision"])
+      expect(unavailableText.text).not.toContain(privateValue)
+    for (const candidate of [duplicate, wrongTrust, stale, badOrder]) {
+      const message = objectiveTailorWaveOutcomeGuidance(candidate, v2Tool, true)
+      const content = message?.content.find(item => item.type === "text")
+      expect(content?.type === "text" ? content.text : undefined).toBe(unavailableText.text)
+    }
+    const ordinaryGraph = { ...valid, blocks: valid.blocks.map(block => block.id === "observation:task-graph-current"
+      ? { ...block, content: { kind: "task_graph_current", revision: 7 } as JsonValue } : block) }
+    expect(objectiveTailorWaveOutcomeGuidance(ordinaryGraph, [], true)).toBeNull()
+    const childStep = { ...valid, stepId: "child-step" }
     expect(objectiveTailorWaveOutcomeGuidance(childStep, v2Tool, false)).toBeNull()
     expect(objectiveTailorWaveOutcomeGuidance(valid, v2Tool, false)).toBeNull()
     const mixed = guidanceText([{ slotId: "tailor-1", effectivePair: "initial", status: "needs_revision" }],
