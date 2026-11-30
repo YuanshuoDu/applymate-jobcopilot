@@ -137,11 +137,11 @@ function unavailable(scope: TaskGraphVerificationScope, candidate: Candidate, re
   digest: string | null = null): SponsorshipObservation | null {
   return makeObservation(scope, candidate.jobId, "", "unavailable", reason, undefined, digest)
 }
-function observeCandidate(scope: TaskGraphVerificationScope, candidate: Candidate, calls: readonly Receipt[], anyJobsGet: boolean,
+function observeCandidate(scope: TaskGraphVerificationScope, candidate: Candidate, calls: readonly Receipt[],
   invalidJobsGet: boolean, currentJob: Row | null | undefined, readFailed: boolean): SponsorshipObservation | null {
   if (calls.length > 1) return unavailable(scope, candidate, "duplicate_receipt", receiptDigest(calls))
   if (calls.length === 0) return invalidJobsGet ? unavailable(scope, candidate, "invalid_receipt")
-    : anyJobsGet ? unavailable(scope, candidate, "wrong_job") : makeObservation(scope, candidate.jobId, "", "not_checked")
+    : makeObservation(scope, candidate.jobId, "", "not_checked")
   const proofDigest = receiptDigest(calls), receipt = calls[0]!, callInput = record(receipt.callContent.input)
   if (!exactRecord(receipt.callContent, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
     || !exactRecord(receipt.resultContent, ["toolCallId", "output", "errorCode"])
@@ -200,7 +200,6 @@ export async function readSponsorshipWaitObservations(pool: Pool, task: Coordina
     let receipts: TaskGraphVerificationReceipts | undefined
     if (callCount > 0 || resultCount > 0) receipts = await loadTaskGraphVerificationReceipts(client, scope)
     const allCalls = receipts?.items.filter(item => item.type === "tool_call" && record(item.content)?.toolName === "jobs.get") ?? []
-    const anyJobsGet = allCalls.length > 0
     const invalidJobsGet = allCalls.some(item => {
       const call = record(item.content)
       return !call || !exactRecord(call, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
@@ -215,7 +214,7 @@ export async function readSponsorshipWaitObservations(pool: Pool, task: Coordina
         try { currentJob = await createPostgresReadToolDataSource(client).getJob(task.userId, candidate.jobId) as Row | null }
         catch { readFailed = true }
       }
-      const observation = observeCandidate(scope, candidate, calls, anyJobsGet, invalidJobsGet, currentJob, readFailed)
+      const observation = observeCandidate(scope, candidate, calls, invalidJobsGet, currentJob, readFailed)
         ?? unavailable(scope, candidate, "invalid_receipt")
       if (!observation) continue
       observations.push({ jobId: candidate.jobId, sourceRef: "saved_job_listing", observation: toSponsorshipObservationPublicFrame(observation), guidance: GUIDANCE })

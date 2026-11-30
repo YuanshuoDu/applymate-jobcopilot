@@ -10,8 +10,10 @@ vi.mock("./task-graph-pg-verification-receipts.js", () => ({ loadTaskGraphVerifi
 vi.mock("../tools/read-data-source.js", () => ({ createPostgresReadToolDataSource: () => ({ getJob: mocks.getJob }) }))
 
 const jobId = "c123456789012345678901234"
+const secondJobId = "c223456789012345678901234"
 const source = "greenhouse"
 const url = "https://jobs.example/role/123"
+const secondUrl = "https://jobs.example/role/456"
 const job = {
   id: jobId, company: "Example Ltd", description: "Visa sponsorship may be considered for this role in Ireland.",
   keywords: null, location: "Dublin, Ireland", role: "Software Engineer", salary: null, score: null,
@@ -40,12 +42,13 @@ function receipt(jobValue: unknown = job, inputJobId = jobId, status: "completed
   ]
 }
 
-function runtime(input: { items?: readonly unknown[]; current?: unknown; callCount?: number; resultCount?: number; taskMatches?: boolean } = {}) {
+function runtime(input: { items?: readonly unknown[]; current?: unknown; callCount?: number; resultCount?: number; taskMatches?: boolean; taskResult?: unknown } = {}) {
+  const taskResult = input.taskResult ?? durableTaskResult
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       void params
       if (sql.startsWith("BEGIN") || sql.includes("set_config") || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [] }
-      if (sql.includes('FROM "sub_agent_tasks"')) return { rows: input.taskMatches === false ? [] : [{ result: durableTaskResult }] }
+      if (sql.includes('FROM "sub_agent_tasks"')) return { rows: input.taskMatches === false ? [] : [{ result: taskResult }] }
       if (sql.includes("COUNT(*) FILTER")) return { rows: [{ callCount: input.callCount ?? input.items?.filter(item => (item as { type: string }).type === "tool_call").length ?? 1,
         resultCount: input.resultCount ?? input.items?.filter(item => (item as { type: string }).type === "tool_result").length ?? 1 }] }
       throw new Error("unexpected query")
@@ -106,12 +109,44 @@ describe("same-Job sponsorship observation receipt binder", () => {
     expect(mocks.getJob).not.toHaveBeenCalled()
   })
 
-  it("rejects a jobs.get receipt for a different Job", async () => {
-    const f = runtime({ items: receipt(job, "c999999999999999999999999") })
-    mocks.load.mockResolvedValueOnce({ items: receipt(job, "c999999999999999999999999"), outcomes: new Map([["call-1", "completed"]]), replayReceipts: [], evidenceObservations: [] })
+  it("rejects a candidate-bound jobs.get receipt whose returned Job is different", async () => {
+    const mismatchedResult = { ...job, id: secondJobId }
+    const items = receipt(mismatchedResult, jobId)
+    const f = runtime({ items })
+    mocks.load.mockResolvedValueOnce({ items, outcomes: new Map([["call-1", "completed"]]), replayReceipts: [], evidenceObservations: [] })
     const [value] = await readSponsorshipWaitObservations(f.pool as never, task) ?? []
     expect(value?.observation).toMatchObject({ status: "unavailable", reason: "wrong_job" })
+    expect(mocks.getJob).toHaveBeenCalledOnce()
+    expect(mocks.getJob).toHaveBeenCalledWith(task.userId, jobId)
+  })
+
+  it("does not infer a candidate mismatch from an unrelated jobs.get receipt", async () => {
+    const items = receipt(job, "c999999999999999999999999")
+    const f = runtime({ items })
+    mocks.load.mockResolvedValueOnce({ items, outcomes: new Map([["call-1", "completed"]]), replayReceipts: [], evidenceObservations: [] })
+    const [value] = await readSponsorshipWaitObservations(f.pool as never, task) ?? []
+    expect(value?.observation).toMatchObject({ status: "not_checked", reason: "not_performed" })
     expect(mocks.getJob).not.toHaveBeenCalled()
+  })
+
+  it("keeps another listed candidate's successful read from marking an untouched candidate wrong_job", async () => {
+    const secondCandidate = { jobId: secondJobId, source, url: secondUrl, evidenceIds: ["second-source-evidence"] }
+    const multiCandidateResult = { ...durableTaskResult, structuredResult: {
+      ...structuredResult, candidates: [...structuredResult.candidates, secondCandidate],
+      evidence: [...structuredResult.evidence, { id: "second-source-evidence", kind: "job", ref: secondJobId, source }],
+      summary: "Two saved listings.",
+    } }
+    const multiCandidateTask = { ...task, result: multiCandidateResult }
+    const f = runtime({ taskResult: multiCandidateResult })
+    const observations = await readSponsorshipWaitObservations(f.pool as never, multiCandidateTask) ?? []
+
+    expect(observations).toHaveLength(2)
+    expect(observations.map(item => ({ jobId: item.jobId, status: item.observation.status, reason: item.observation.reason }))).toEqual([
+      { jobId, status: "inconclusive", reason: "interpretation_unverified" },
+      { jobId: secondJobId, status: "not_checked", reason: "not_performed" },
+    ])
+    expect(mocks.getJob).toHaveBeenCalledTimes(1)
+    expect(mocks.getJob).toHaveBeenCalledWith(task.userId, jobId)
   })
 
   it("rejects stale saved material and preserves a current source only as inconclusive", async () => {
