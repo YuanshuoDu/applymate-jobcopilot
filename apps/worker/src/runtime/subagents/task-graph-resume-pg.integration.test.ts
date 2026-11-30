@@ -5005,7 +5005,7 @@ type FixtureRedisConnection = {
 type FixtureLockWait = Readonly<{ now?: () => number; sleep?: (milliseconds: number) => Promise<void> }>
 const fixtureProcessChildren = new Set<ProcessFixtureChild>()
 const FIXTURE_DISPATCH_GENERATION_LIMIT = 32
-const FIXTURE_SUBAGENT_LOCK_DURATION_MS = 30_000 // BullMQ Worker default; createSubagentQueue does not override it.
+const FIXTURE_QUEUE_LOCK_DURATION_MS = 30_000 // BullMQ Worker default; neither fixture Worker overrides lockDuration.
 
 function fixtureJobIdentityKey(queueName: string, jobId: string): string {
   return `${queueName}\u0000${jobId}`
@@ -5077,40 +5077,49 @@ async function removeExactFixtureQueueJob(
   const state = await job.getState()
   const removableStates = new Set(["completed", "failed", "waiting", "delayed", "paused", "waiting-children", "active", "prioritized"])
   if (!removableStates.has(state)) throw new Error("Fixture queue job state is unrecognized")
+  const historicalSubagent = identity.kind === "subagent" && !identity.currentGeneration
+  const exactHistoricalSubagentProof = historicalSubagent && proof.sigkillChildren?.some(child =>
+    processFixtureProvesExactSigkill(child, identity, job.data)) === true
+  if (historicalSubagent && !exactHistoricalSubagentProof) {
+    throw new Error(state === "active"
+      ? "Active fixture subagent job lacks exact historical SIGKILL proof"
+      : "Historical fixture subagent job lacks exact SIGKILL proof")
+  }
   if (state === "active") {
     if (identity.kind === "turn") {
       if (!proof.exactSigkillOwner) throw new Error("Active fixture job has no exact exited SIGKILL owner proof")
-      await redisConnection.del(queue.toKey(identity.jobId) + ":lock")
-    } else {
-      if (identity.currentGeneration || !proof.sigkillChildren?.some(child =>
-        processFixtureProvesExactSigkill(child, identity, job.data))) {
-        throw new Error("Active fixture subagent job lacks exact historical SIGKILL proof")
-      }
-      await waitForFixtureSubagentLockRelease(redisConnection, queue.toKey(identity.jobId) + ":lock", proof.lockWait)
+    } else if (identity.currentGeneration || !exactHistoricalSubagentProof) {
+      throw new Error("Active fixture subagent job lacks exact historical SIGKILL proof")
     }
+  }
+  if (historicalSubagent || state === "active" && identity.kind === "turn") {
+    await waitForFixtureQueueLockRelease(redisConnection, queue.toKey(identity.jobId) + ":lock", proof.lockWait,
+      identity.kind === "turn" ? "Turn" : "historical subagent")
   }
   await job.remove()
   return "removed"
 }
 
-async function waitForFixtureSubagentLockRelease(
+async function waitForFixtureQueueLockRelease(
   redisConnection: FixtureRedisConnection,
   lockKey: string,
   options: FixtureLockWait = {},
+  subject: "Turn" | "historical subagent" = "historical subagent",
 ): Promise<void> {
   const now = options.now ?? Date.now
   const sleep = options.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)))
-  const deadline = now() + FIXTURE_SUBAGENT_LOCK_DURATION_MS
+  const deadline = now() + FIXTURE_QUEUE_LOCK_DURATION_MS
   while (true) {
     const exists = await redisConnection.exists(lockKey)
     const ttl = await redisConnection.pttl(lockKey)
+    const label = subject === "Turn" ? "Active fixture Turn lock" : "Historical fixture subagent lock"
     // PTTL is the later atomic observation; it can prove expiry if EXISTS saw the key just before it vanished.
     if (ttl === -2) return
-    if (exists !== 1 || !Number.isSafeInteger(ttl) || ttl < 0 || ttl > FIXTURE_SUBAGENT_LOCK_DURATION_MS) {
-      throw new Error("Historical fixture subagent lock state is unrecognized")
+    if (exists !== 1 || !Number.isSafeInteger(ttl) || ttl < 0 || ttl > FIXTURE_QUEUE_LOCK_DURATION_MS) {
+      throw new Error(label + " state is unrecognized")
     }
     const remaining = deadline - now()
-    if (remaining <= 0) throw new Error("Historical fixture subagent lock did not expire within its BullMQ TTL")
+    if (remaining <= 0) throw new Error(label + " did not expire within its BullMQ TTL")
     await sleep(Math.min(remaining, ttl === 0 ? 25 : 100))
   }
 }
@@ -9091,7 +9100,7 @@ describe("TaskGraph exact fixture queue cleanup", () => {
       fixtureScopes: [{ sessionId: historic.sessionId, turnId: historic.turnId,
         selectedQueueName: historic.queueName, selectedTaskIds: [historic.taskId] }],
     } as unknown as ProcessFixtureChild
-    noteFixtureSigkillSubagentJob(child, { ...historic, ownerId, currentGeneration: true }, historic.userId, 3)
+    noteFixtureSigkillSubagentJob(child, { ...historic, ownerId, currentGeneration: true }, historic.userId, historic.generation + 1)
     return child
   }
 
@@ -9109,17 +9118,20 @@ describe("TaskGraph exact fixture queue cleanup", () => {
       staleBullJobKeys: new Set([fixtureJobIdentityKey(identity.queueName, identity.jobId)]),
     } as unknown as ProcessFixtureChild
     const exactSigkillOwner = processFixtureProvesExactSigkill(killedWorker, identity)
-    redisConnection.del.mockImplementation(async key => { calls.push("del:" + key); return 1 })
+    redisConnection.exists.mockResolvedValueOnce(1).mockResolvedValueOnce(0)
+    redisConnection.pttl.mockResolvedValueOnce(100).mockResolvedValueOnce(-2)
+    let now = 0
 
     await expect(removeExactFixtureQueueJob(identity, queue, redisConnection, {
       allWorkersExited: true, exactSigkillOwner,
+      lockWait: { now: () => now, sleep: async milliseconds => { now += milliseconds } },
     })).resolves.toBe("removed")
     expect(queue.getJob).toHaveBeenCalledWith(identity.jobId)
-    expect(redisConnection.del).toHaveBeenCalledWith(`bull:${identity.queueName}:${identity.jobId}:lock`)
+    expect(redisConnection.exists).toHaveBeenCalledWith(`bull:${identity.queueName}:${identity.jobId}:lock`)
+    expect(redisConnection.pttl).toHaveBeenCalledWith(`bull:${identity.queueName}:${identity.jobId}:lock`)
+    expect(redisConnection.del).not.toHaveBeenCalled()
     expect(job.remove).toHaveBeenCalledTimes(1)
-    expect(calls).toHaveLength(2)
-    expect(calls[0]).toContain(":lock")
-    expect(calls[1]).toBe("remove")
+    expect(calls).toEqual(["remove"])
   })
 
   it("treats an exact already-absent fixture job as idempotent", async () => {
@@ -9245,15 +9257,96 @@ describe("TaskGraph exact fixture queue cleanup", () => {
       id: historicalSubagentIdentity.jobId, name: "subagent",
       data: { taskId: historicalSubagentIdentity.taskId, sessionId: historicalSubagentIdentity.sessionId,
         rootTaskId: historicalSubagentIdentity.rootTaskId, ownerId: "payload-owner" },
-      getState: vi.fn(async () => "active"), remove: vi.fn(async () => undefined),
+      getState: vi.fn(async () => "delayed"), remove: vi.fn(async () => undefined),
     }
     const { queue, redis } = subagentCleanupFixture(job)
     await expect(removeExactFixtureQueueJob(historicalSubagentIdentity, queue, redis, {
       allWorkersExited: true, exactSigkillOwner: false,
       sigkillChildren: [killedSubagentChild(historicalSubagentIdentity, "sigkill-owner")],
-    })).rejects.toThrow("Active fixture subagent job lacks exact historical SIGKILL proof")
+    })).rejects.toThrow("Historical fixture subagent job lacks exact SIGKILL proof")
+    expect(redis.del).not.toHaveBeenCalled()
+    expect(redis.exists).not.toHaveBeenCalled()
+    expect(job.remove).not.toHaveBeenCalled()
+  })
+
+  it("refuses historical waiting subagent cleanup without exact SIGKILL proof", async () => {
+    const job: FixtureCleanupJob = {
+      id: historicalSubagentIdentity.jobId, name: "subagent",
+      data: { taskId: historicalSubagentIdentity.taskId, sessionId: historicalSubagentIdentity.sessionId,
+        rootTaskId: historicalSubagentIdentity.rootTaskId, ownerId: "crash-child-owner" },
+      getState: vi.fn(async () => "waiting"), remove: vi.fn(async () => undefined),
+    }
+    const { queue, redis } = subagentCleanupFixture(job)
+    await expect(removeExactFixtureQueueJob(historicalSubagentIdentity, queue, redis, {
+      allWorkersExited: true, exactSigkillOwner: false,
+    })).rejects.toThrow("Historical fixture subagent job lacks exact SIGKILL proof")
+    expect(redis.exists).not.toHaveBeenCalled()
+    expect(redis.pttl).not.toHaveBeenCalled()
     expect(redis.del).not.toHaveBeenCalled()
     expect(job.remove).not.toHaveBeenCalled()
+  })
+
+  it("refuses historical subagent cleanup until every fixture process has exited", async () => {
+    const job: FixtureCleanupJob = {
+      id: historicalSubagentIdentity.jobId, name: "subagent",
+      data: { taskId: historicalSubagentIdentity.taskId, sessionId: historicalSubagentIdentity.sessionId,
+        rootTaskId: historicalSubagentIdentity.rootTaskId, ownerId: "crash-child-owner" },
+      getState: vi.fn(async () => "waiting"), remove: vi.fn(async () => undefined),
+    }
+    const { queue, redis } = subagentCleanupFixture(job)
+    await expect(removeExactFixtureQueueJob(historicalSubagentIdentity, queue, redis, {
+      allWorkersExited: false, exactSigkillOwner: false,
+      sigkillChildren: [killedSubagentChild(historicalSubagentIdentity)],
+    })).rejects.toThrow("Fixture queue workers are not proven exited")
+    expect(queue.getJob).not.toHaveBeenCalled()
+    expect(redis.exists).not.toHaveBeenCalled()
+    expect(redis.pttl).not.toHaveBeenCalled()
+    expect(job.remove).not.toHaveBeenCalled()
+  })
+
+  it("refuses a historical subagent SIGKILL witness from another queue generation", async () => {
+    const job: FixtureCleanupJob = {
+      id: historicalSubagentIdentity.jobId, name: "subagent",
+      data: { taskId: historicalSubagentIdentity.taskId, sessionId: historicalSubagentIdentity.sessionId,
+        rootTaskId: historicalSubagentIdentity.rootTaskId, ownerId: "crash-child-owner" },
+      getState: vi.fn(async () => "waiting"), remove: vi.fn(async () => undefined),
+    }
+    const { queue, redis } = subagentCleanupFixture(job)
+    const otherGeneration = { ...historicalSubagentIdentity, jobId: subagentDispatchJobId(historicalSubagentIdentity.taskId, 1),
+      generation: 1 }
+    const unrelatedWorker = killedSubagentChild(otherGeneration, "crash-child-owner")
+    await expect(removeExactFixtureQueueJob(historicalSubagentIdentity, queue, redis, {
+      allWorkersExited: true, exactSigkillOwner: false, sigkillChildren: [unrelatedWorker],
+    })).rejects.toThrow("Historical fixture subagent job lacks exact SIGKILL proof")
+    expect(redis.exists).not.toHaveBeenCalled()
+    expect(redis.del).not.toHaveBeenCalled()
+    expect(job.remove).not.toHaveBeenCalled()
+  })
+
+  it("checks the lock before removing a historically proven delayed subagent job", async () => {
+    const sequence: string[] = []
+    const job: FixtureCleanupJob = {
+      id: historicalSubagentIdentity.jobId, name: "subagent",
+      data: { taskId: historicalSubagentIdentity.taskId, sessionId: historicalSubagentIdentity.sessionId,
+        rootTaskId: historicalSubagentIdentity.rootTaskId, ownerId: "crash-child-owner" },
+      getState: vi.fn(async () => "delayed"), remove: vi.fn(async () => { sequence.push("remove") }),
+    }
+    const { queue, redis } = subagentCleanupFixture(job, { exists: 1, ttl: 100 })
+    redis.exists.mockImplementationOnce(async () => { sequence.push("exists"); return 1 })
+      .mockImplementationOnce(async () => { sequence.push("exists"); return 0 })
+    redis.pttl.mockImplementationOnce(async () => { sequence.push("pttl"); return 100 })
+      .mockImplementationOnce(async () => { sequence.push("pttl"); return -2 })
+    let now = 0
+    await expect(removeExactFixtureQueueJob(historicalSubagentIdentity, queue, redis, {
+      allWorkersExited: true, exactSigkillOwner: false,
+      sigkillChildren: [killedSubagentChild(historicalSubagentIdentity)],
+      lockWait: { now: () => now, sleep: async milliseconds => { sequence.push("sleep"); now += milliseconds } },
+    })).resolves.toBe("removed")
+    expect(redis.exists).toHaveBeenCalledTimes(2)
+    expect(redis.pttl).toHaveBeenCalledTimes(2)
+    expect(redis.del).not.toHaveBeenCalled()
+    expect(job.remove).toHaveBeenCalledTimes(1)
+    expect(sequence).toEqual(["exists", "pttl", "sleep", "exists", "pttl", "remove"])
   })
 
   it("waits only within the BullMQ lock TTL and refuses a still-live child lock", async () => {
@@ -9268,7 +9361,7 @@ describe("TaskGraph exact fixture queue cleanup", () => {
     await expect(removeExactFixtureQueueJob(historicalSubagentIdentity, queue, redis, {
       allWorkersExited: true, exactSigkillOwner: false,
       sigkillChildren: [killedSubagentChild(historicalSubagentIdentity)],
-      lockWait: { now: () => now, sleep: async () => { now = FIXTURE_SUBAGENT_LOCK_DURATION_MS } },
+      lockWait: { now: () => now, sleep: async () => { now = FIXTURE_QUEUE_LOCK_DURATION_MS } },
     })).rejects.toThrow("Historical fixture subagent lock did not expire within its BullMQ TTL")
     expect(redis.exists).toHaveBeenCalledWith(`bull:${historicalSubagentIdentity.queueName}:${historicalSubagentIdentity.jobId}:lock`)
     expect(redis.pttl).toHaveBeenCalledWith(`bull:${historicalSubagentIdentity.queueName}:${historicalSubagentIdentity.jobId}:lock`)
@@ -9436,10 +9529,14 @@ describe("TaskGraph exact fixture queue cleanup", () => {
     const redisConnection: FixtureRedisConnection = {
       del: vi.fn(async () => 1), exists: vi.fn(async () => 0), pttl: vi.fn(async () => -2),
     }
+    const priorGenerationWorker = killedSubagentChild(historical, "prior-child-owner")
     await expect(removeExactFixtureQueueJob(historical, queue, redisConnection, {
-      allWorkersExited: true, exactSigkillOwner: false,
+      allWorkersExited: true, exactSigkillOwner: false, sigkillChildren: [priorGenerationWorker],
     })).resolves.toBe("removed")
     expect(job.remove).toHaveBeenCalledTimes(1)
+    expect(redisConnection.exists).toHaveBeenCalledWith(`bull:${historical.queueName}:${historical.jobId}:lock`)
+    expect(redisConnection.pttl).toHaveBeenCalledWith(`bull:${historical.queueName}:${historical.jobId}:lock`)
+    expect(redisConnection.del).not.toHaveBeenCalled()
 
     const foreignRootJob: FixtureCleanupJob = {
       ...job, data: { taskId: historical.taskId, sessionId: historical.sessionId, rootTaskId: "foreign-root", ownerId: "prior-child-owner" },
