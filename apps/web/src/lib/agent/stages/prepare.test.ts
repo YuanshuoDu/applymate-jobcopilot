@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   transaction: vi.fn(),
+  sourceFenceQuery: vi.fn(),
   taskUpdateMany: vi.fn(),
   refreshExecutionAttempt: vi.fn(),
   resumeCreate: vi.fn(),
@@ -83,6 +84,7 @@ function context(withExecutionAttempt = false, autoCoverLetter = false, signal?:
 }
 
 const tx = {
+  $queryRaw: mocks.sourceFenceQuery,
   applicationTask: { updateMany: mocks.taskUpdateMany },
   resume: { create: mocks.resumeCreate },
   coverLetter: {
@@ -105,6 +107,7 @@ describe('runPrepare ownership fences', () => {
   beforeEach(() => {
     Object.values(mocks).forEach(mock => mock.mockReset())
     mocks.transaction.mockImplementation(async (work: (client: unknown) => Promise<unknown>) => work(tx))
+    mocks.sourceFenceQuery.mockResolvedValue([{ transaction_id: '17' }])
     mocks.taskUpdateMany.mockResolvedValue({ count: 1 })
     mocks.refreshExecutionAttempt.mockResolvedValue(true)
     mocks.resumeCreate.mockResolvedValue({ id: 'resume_tailored', name: 'Tailored CV' })
@@ -155,6 +158,16 @@ describe('runPrepare ownership fences', () => {
     expect(mocks.resumeCreate).not.toHaveBeenCalled()
     expect(mocks.coverLetterCreate).not.toHaveBeenCalled()
     expect(result.data?.packages).toEqual([])
+  })
+
+  it('fences the actual tailored Resume insert before Prepare owner-row checks', async () => {
+    await runPrepare([scoredJob()], context(true))
+
+    expect(mocks.sourceFenceQuery).toHaveBeenCalledTimes(2)
+    expect(mocks.modelChat.mock.invocationCallOrder[0]).toBeLessThan(mocks.sourceFenceQuery.mock.invocationCallOrder[0]!)
+    expect(mocks.sourceFenceQuery.mock.invocationCallOrder[0]).toBeLessThan(mocks.refreshExecutionAttempt.mock.invocationCallOrder[2]!)
+    expect(mocks.sourceFenceQuery.mock.invocationCallOrder[0]).toBeLessThan(mocks.taskUpdateMany.mock.invocationCallOrder[1]!)
+    expect(mocks.taskUpdateMany.mock.invocationCallOrder[1]).toBeLessThan(mocks.resumeCreate.mock.invocationCallOrder[0]!)
   })
 
   it('does not persist a tailored resume after the ApplicationTask leaves Prepare', async () => {
