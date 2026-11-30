@@ -949,6 +949,10 @@ const SUPERSEDED_SCOUT_FIXTURE_FAILURE_CODES = new Set([
   "wait_call_mismatch", "wait_receipt_mismatch", "wait_outcome_missing", "wait_target_mismatch",
   "wait_outcome_other", "wait_status_mismatch", "terminal_list_mismatch", "unexpected_graph_state",
 ])
+const SPONSORSHIP_WAIT_WITNESS_STAGES = new Set([
+  "not_started", "wait_task_found", "frame_list", "frame_count", "frame_records", "job_set",
+  "closed_keys", "source_ref", "public_observation", "redaction", "observed",
+])
 const EVENT_DIAGNOSTIC_STATUSES = new Set([
   ...TURN_DIAGNOSTIC_STATUSES, ...ITEM_DIAGNOSTIC_STATUSES, ...WAIT_DIAGNOSTIC_STATUSES,
   ...TASK_DIAGNOSTIC_STATUSES, ...STEP_DIAGNOSTIC_STATUSES,
@@ -19279,7 +19283,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       VALUES ($1, $2, $3, 'Software Engineer', $4, 'saved', $5, 'Persisted verification fixture', 'greenhouse', CURRENT_TIMESTAMP)
       ON CONFLICT ("id") DO NOTHING`, [jobId, value.userId, `Verifier Fixture ${jobId}`, location, `https://jobs.example.invalid/${jobId}`])
     await insertJob(firstJobId, locationMismatch ? "Berlin" : "Dublin")
-    if (locationMismatch || _scenario === "evidence-bound criterion failure") await insertJob(secondJobId)
+    if (locationMismatch) await insertJob(secondJobId)
 
     const flags: ProductionAgentFlags = {
       taskGraphPlanningEnabled: true, childExecutionEnabled: true, coordinationEnabled: true,
@@ -19341,6 +19345,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let repairWaitResolutionReturned = false
     let repairWaitResolvedOutcomeObserved = false
     let repairWaitSponsorshipWitnessObserved = false
+    let repairWaitSponsorshipWitnessStage = "not_started"
+    let repairWaitSponsorshipFailureCode = "none"
     let repairJobSeeded = false
     let initialPlanTaskIds: string[] | undefined
     let terminalGateLease: TurnLease | undefined
@@ -19463,25 +19469,36 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               repairWaitResolvedOutcomeObserved = true
               repairWaitStatuses.push(String(previousRepairWait.status))
               if (_scenario === "evidence-bound criterion failure" && previousRepairWait.status === "ready") {
+                const assertWitness = (stage: string, condition: boolean) => {
+                  repairWaitSponsorshipWitnessStage = stage
+                  if (!condition) {
+                    repairWaitSponsorshipFailureCode = "assertion_failed"
+                    throw new Error("repair_wait_sponsorship_witness_assertion_failed")
+                  }
+                }
+                repairWaitSponsorshipWitnessStage = "wait_task_found"
                 const repairedWaitTask = (Array.isArray(previousRepairWait.tasks) ? previousRepairWait.tasks : [])
                   .map(record).find(task => task?.taskId === repairTaskIds[0])
                 const frames = record(repairedWaitTask?.result)?.sponsorshipObservations
-                expect(Array.isArray(frames)).toBe(true)
-                expect(frames).toHaveLength(2)
+                assertWitness("frame_list", Array.isArray(frames))
+                assertWitness("frame_count", Array.isArray(frames) && frames.length === 2)
                 const frameRows = (Array.isArray(frames) ? frames : []).map(record)
-                expect(frameRows.every(frame => frame !== null)).toBe(true)
-                expect(frameRows.map(frame => frame?.jobId).sort()).toEqual([firstJobId, secondJobId].sort())
+                assertWitness("frame_records", frameRows.length === 2 && frameRows.every(frame => frame !== null))
+                assertWitness("job_set", frameRows.map(frame => frame?.jobId).sort().join("\u0000")
+                  === [firstJobId, secondJobId].sort().join("\u0000"))
                 for (const frame of frameRows) {
-                  expect(Object.keys(frame ?? {}).sort()).toEqual(["guidance", "jobId", "observation", "sourceRef"])
-                  expect(frame).toMatchObject({ sourceRef: "saved_job_listing" })
-                  expect(record(frame?.observation)).toEqual({
-                    schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1",
-                    status: "inconclusive", reason: "interpretation_unverified",
-                  })
+                  assertWitness("closed_keys", Object.keys(frame ?? {}).sort().join(",") === "guidance,jobId,observation,sourceRef")
+                  assertWitness("source_ref", frame?.sourceRef === "saved_job_listing")
+                  const observation = record(frame?.observation)
+                  assertWitness("public_observation", !!observation
+                    && Object.keys(observation).sort().join(",") === "reason,schemaVersion,status"
+                    && observation.schemaVersion === "agent-harness.v2.job-sponsorship-observation-public.v1"
+                    && observation.status === "inconclusive" && observation.reason === "interpretation_unverified")
                 }
                 const safeFrameJson = JSON.stringify(frames)
-                expect(safeFrameJson).not.toContain("Persisted verification fixture")
-                expect(safeFrameJson).not.toMatch(/bindingDigest|materialDigest|descriptionExcerpt|reviewProof/)
+                assertWitness("redaction", !safeFrameJson.includes("Persisted verification fixture")
+                  && !/bindingDigest|materialDigest|descriptionExcerpt|reviewProof/.test(safeFrameJson))
+                repairWaitSponsorshipWitnessStage = "observed"
                 repairWaitSponsorshipWitnessObserved = true
               }
             }
@@ -19880,7 +19897,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               ? {
                 schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
                 candidates: selected.map((job, index) => ({
-                  jobId: String(job.id), source: evidence[index]!.source, url: null, evidenceIds: [evidence[index]!.id],
+                  jobId: String(job.id), source: evidence[index]!.source,
+                  url: typeof job.url === "string" ? job.url : null, evidenceIds: [evidence[index]!.id],
                 })),
                 evidence, summary: "Returned canonical owner-job evidence",
               }
@@ -20125,6 +20143,22 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             : terminalGateLease ? "terminal_gate_preflight" : initialWaitSent ? "initial_wait_sent" : "initial_plan_sent"
       const privateWaitRead = privateWaitDiagnostics.latest()
       throw new Error(combineFailureDiagnostics([
+        { label: "repairWaitFirstFailure", value: "", safeValue: JSON.stringify({
+          repairStage,
+          failureKind,
+          waitFailureClass: repairWaitFailure ?? "not_observed",
+          waitFailureStage: repairWaitFailureStage ?? "not_observed",
+          waitFailureOrdinal: diagnosticBoundedCount(repairWaitFailureOrdinal),
+          waitFailureReadCount: diagnosticBoundedCount(repairWaitFailureReadCount),
+          waitFailureOutcomeStatus: repairWaitFailureOutcomeStatus,
+          waitFailureErrorKind: repairWaitErrorKind ?? "not_observed",
+          waitResolutionReturned: repairWaitResolutionReturned,
+          waitResolvedOutcomeObserved: repairWaitResolvedOutcomeObserved,
+          waitReferenceObserved: repairWaitReferenceObserved,
+          waitStatus: diagnosticEnum(repairWaitStatuses.at(-1), TOOL_RESULT_DIAGNOSTIC_STATUSES) ?? "not_observed",
+          witnessStage: diagnosticEnum(repairWaitSponsorshipWitnessStage, SPONSORSHIP_WAIT_WITNESS_STAGES) ?? "other",
+          witnessFailureCode: repairWaitSponsorshipFailureCode === "assertion_failed" ? "assertion_failed" : "none",
+        }) },
         { label: "failedChildAdapterStages", value: "", safeValue: JSON.stringify(
           repairChildOutcomeDiagnostics.filter(outcome => outcome.status === "failed" || outcome.status === "threw")
             .slice(-4).map(outcome => ({
@@ -20140,21 +20174,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           outcomes: repairChildOutcomeDiagnostics.slice(-8),
           lookups: repairToolLookupDiagnostics.slice(-8),
         }) },
-        { label: "repairStage", value: repairStage, safeValue: repairStage },
         { label: "locationPreflightStage", value: locationPreflightStage, safeValue: locationPreflightStage },
         { label: "terminalGateLeaseCaptured", value: "", safeValue: String(Boolean(terminalGateLease)) },
         { label: "optimisticFinalAttempted", value: "", safeValue: String(optimisticFinalAttempted) },
-        { label: "waitFailureKind", value: failureKind, safeValue: failureKind },
         { label: "privateWaitReaderOrigin", value: "", safeValue: privateWaitRead.origin },
         { label: "privateWaitReaderStage", value: "", safeValue: privateWaitRead.stage },
         { label: "privateWaitRowObservation", value: "", safeValue: privateWaitRead.rowObservation },
         { label: "repairWaitReferenceSizeBytes", value: "", safeValue: repairWaitReferenceSize === null ? "unknown" : String(repairWaitReferenceSize) },
-        { label: "repairWaitFailureClass", value: "", safeValue: repairWaitFailure ?? "not_observed" },
-        { label: "repairWaitFailureStage", value: "", safeValue: repairWaitFailureStage ?? "not_observed" },
-        { label: "repairWaitFailureWaitOrdinal", value: "", safeValue: repairWaitFailureOrdinal === null ? "unavailable" : String(repairWaitFailureOrdinal) },
-        { label: "repairWaitFailureReadCount", value: "", safeValue: repairWaitFailureReadCount === null ? "unavailable" : String(repairWaitFailureReadCount) },
-        { label: "repairWaitFailureOutcomeStatus", value: "", safeValue: repairWaitFailureOutcomeStatus },
-        { label: "repairWaitFailureErrorKind", value: "", safeValue: repairWaitErrorKind ?? "not_observed" },
         { label: "repairWaitReaderVisible", value: "", safeValue: repairWaitReaderVisible === null ? "not_checked" : String(repairWaitReaderVisible) },
         { label: "repairWaitReadCallCount", value: "", safeValue: String(Math.min(VERIFICATION_REPAIR_MAX_REFERENCE_READS, repairWaitReadCallIds.length)) },
         { label: "repairWaitResolutionReturned", value: "", safeValue: String(repairWaitResolutionReturned) },
