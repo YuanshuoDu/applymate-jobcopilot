@@ -48,7 +48,7 @@ function fixture() {
 }
 
 describe("retire a prepared question after late steering", () => {
-  it("writes a closed, non-replayable tool receipt and failed Step without exposing the question", async () => {
+  it("writes a closed receipt and rejects replay from refresh-only history", async () => {
     const f = fixture()
     await retirePreparedQuestionForSteering(f.client as unknown as TurnQuestionQueryClient, { owner, stepId: "step-1", toolCallId: "call-1", callItemId: "call-item-1",
       resultItemId: "result-item-1", usage: { inputTokens: 31, outputTokens: 9, estimatedCostUsd: 0.004 }, now: new Date("2026-11-27T11:00:00Z") })
@@ -63,14 +63,12 @@ describe("retire a prepared question after late steering", () => {
     expect(f.readItems().result).toMatchObject({ output: null, errorCode: QUESTION_STEERING_REFRESH_ERROR_CODE })
     expect(JSON.stringify({ events: f.events, outboxes: f.outboxes })).not.toContain(input.question)
 
-    const restored = restoreToolCallState([
+    // A refresh-only event slice cannot prove the original prepared question receipt.
+    // Complete-history replay is covered by persisted-question-steering-refresh.test.ts.
+    expect(() => restoreToolCallState([
       { id: "call-item-1", stepId: "step-1", taskId: owner.taskId, type: "tool_call", status: "completed", revision: 3, content: f.readItems().call },
       { id: "result-item-1", stepId: "step-1", taskId: owner.taskId, type: "tool_result", status: "completed", revision: 4, content: f.readItems().result },
-    ], f.events.map(event => ({ type: event.type, payload: event.payload })))
-    expect(restored.pending).toEqual([])
-    expect(restored.observations).toHaveLength(1)
-    expect(restored.observations[0]?.content).toMatchObject({ toolCallId: "call-1", status: "failed",
-      errorCode: QUESTION_STEERING_REFRESH_ERROR_CODE, output: null })
+    ], f.events.map(event => ({ type: event.type, payload: event.payload })))).toThrow("tool_result_replay_uncertain")
   })
 
   it("fails closed when the prepared pair is not the exact owner-scoped call", async () => {
