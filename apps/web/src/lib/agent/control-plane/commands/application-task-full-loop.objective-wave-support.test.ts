@@ -36,6 +36,7 @@ function proof(count = 2) {
       fillTurnStatus: "completed",
       jobStatus: "applied",
       jobWorkflowState: "submitted",
+      expectedFillAttemptCount: 1,
       fillAttemptCount: 1,
       submitAttemptCount: 1,
       resultReceiptCount: 1,
@@ -97,7 +98,10 @@ afterEach(() => vi.useRealTimers())
 describe("Objective wave test rate-limit window", () => {
   it("expires only the exact domain key after two completed applications and preserves the user counter", async () => {
     const redis = redisClient({ domainCount: "4", expireAfterReads: 2 })
-    const result = await expireObjectiveWaveRateLimitWindow(input(redis))
+    const phaseProof = proof()
+    phaseProof.applications[1]!.expectedFillAttemptCount = 2
+    phaseProof.applications[1]!.fillAttemptCount = 2
+    const result = await expireObjectiveWaveRateLimitWindow(input(redis, { phaseProof }))
     expect(result).toEqual({ expired: true, completedApplications: 2, expectedCounter: 4, userCounterPreserved: true })
     expect(redis.pexpire).toHaveBeenCalledOnce()
     expect(redis.pexpire).toHaveBeenCalledWith(domainKey, 1_000)
@@ -133,12 +137,30 @@ describe("Objective wave test rate-limit window", () => {
     expect(redis.pexpire).not.toHaveBeenCalled()
   })
 
-  it("reports a later Filler attempt before accessing Redis even with exact submission counts", async () => {
+  it.each([
+    ["mismatched Filler attempt", { fillAttemptCount: 2 }, "objective_wave_rate_limit_phase_invalid: filler_attempt_mismatch"],
+    ["zero observed attempt", { fillAttemptCount: 0 }, "objective_wave_rate_limit_phase_invalid: filler_attempt_mismatch"],
+    ["matching zero attempts", { expectedFillAttemptCount: 0, fillAttemptCount: 0 },
+      "objective_wave_rate_limit_phase_invalid: expected_filler_attempt_invalid"],
+    ["duplicate submit attempts", { submitAttemptCount: 2 }, "objective_wave_rate_limit_phase_invalid"],
+    ["duplicate result receipts", { resultReceiptCount: 2 }, "objective_wave_rate_limit_phase_invalid"],
+    ["duplicate execution settlements", { executionSettlementCount: 2 }, "objective_wave_rate_limit_phase_invalid"],
+  ] as const)("rejects %s before accessing Redis", async (_name, overrides, code) => {
     const redis = redisClient()
     const phaseProof = proof()
-    phaseProof.applications[1]!.fillAttemptCount = 2
+    Object.assign(phaseProof.applications[1]!, overrides)
+    await expect(expireObjectiveWaveRateLimitWindow(input(redis, { phaseProof }))).rejects.toThrow(code)
+    expect(redis.get).not.toHaveBeenCalled()
+    expect(redis.pexpire).not.toHaveBeenCalled()
+    expect(redis.pttl).not.toHaveBeenCalled()
+  })
+
+  it.each(["expectedFillAttemptCount", "fillAttemptCount"] as const)("rejects missing %s before accessing Redis", async key => {
+    const redis = redisClient()
+    const phaseProof = proof()
+    Reflect.deleteProperty(phaseProof.applications[1]!, key)
     await expect(expireObjectiveWaveRateLimitWindow(input(redis, { phaseProof })))
-      .rejects.toThrow("objective_wave_rate_limit_phase_invalid: filler_attempt_not_first")
+      .rejects.toThrow("objective_wave_rate_limit_phase_invalid")
     expect(redis.get).not.toHaveBeenCalled()
     expect(redis.pexpire).not.toHaveBeenCalled()
     expect(redis.pttl).not.toHaveBeenCalled()

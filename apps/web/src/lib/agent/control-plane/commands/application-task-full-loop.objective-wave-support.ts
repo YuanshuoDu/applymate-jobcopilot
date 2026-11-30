@@ -26,7 +26,8 @@ type ObjectiveWavePhaseProof = Readonly<{
     fillTurnStatus: "completed"
     jobStatus: "applied"
     jobWorkflowState: "submitted"
-    fillAttemptCount: 1
+    expectedFillAttemptCount: number
+    fillAttemptCount: number
     submitAttemptCount: 1
     resultReceiptCount: 1
     executionSettlementCount: 1
@@ -203,7 +204,7 @@ function parsePhaseProof(value: unknown): ObjectiveWavePhaseProof {
     || value.applications.length < 1 || value.applications.length > 2) {
     throw new Error("objective_wave_rate_limit_phase_invalid")
   }
-  const applicationKeys = ["applicationTaskId", "applicationStatus", "checkpoint", "executionSettlementCount",
+  const applicationKeys = ["applicationTaskId", "applicationStatus", "checkpoint", "executionSettlementCount", "expectedFillAttemptCount",
     "fillAttemptCount", "fillTurnId", "fillTurnStatus", "jobStatus", "jobWorkflowState", "resultReceiptCount",
     "submitAttemptCount"]
   const taskIds = new Set<string>(), turnIds = new Set<string>()
@@ -218,12 +219,12 @@ function parsePhaseProof(value: unknown): ObjectiveWavePhaseProof {
       || application.executionSettlementCount !== 1) {
       throw new Error("objective_wave_rate_limit_phase_invalid")
     }
-    if (application.fillAttemptCount !== 1) {
-      const laterAttempt = typeof application.fillAttemptCount === "number"
-        && Number.isSafeInteger(application.fillAttemptCount) && application.fillAttemptCount > 1
-      throw new Error(laterAttempt
-        ? "objective_wave_rate_limit_phase_invalid: filler_attempt_not_first"
-        : "objective_wave_rate_limit_phase_invalid")
+    const expectedAttempt = application.expectedFillAttemptCount
+    if (typeof expectedAttempt !== "number" || !Number.isSafeInteger(expectedAttempt) || expectedAttempt < 1) {
+      throw new Error("objective_wave_rate_limit_phase_invalid: expected_filler_attempt_invalid")
+    }
+    if (application.fillAttemptCount !== expectedAttempt) {
+      throw new Error("objective_wave_rate_limit_phase_invalid: filler_attempt_mismatch")
     }
     taskIds.add(application.applicationTaskId)
     turnIds.add(application.fillTurnId)
