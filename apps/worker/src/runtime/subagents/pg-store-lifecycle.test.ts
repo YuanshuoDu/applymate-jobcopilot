@@ -10,6 +10,7 @@ import * as scheduledGateVerification from "./pg-scheduled-task-graph-gate-verif
 import type { PgSubagentPool } from "./types.js"
 import { TASK_GRAPH_ITEM_TYPE, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId, taskGraphLifecycleKey, taskGraphProposalKey } from "./task-graph-snapshot.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
+import { TASK_GRAPH_TEMPLATES } from "./task-graph-template-definitions.js"
 import { parseTaskGraphVerificationReport, taskGraphVerificationReportMatchesStatus } from "./task-graph-command-port.js"
 import { parseScheduledAuditTaskEnvelope, SCHEDULED_AUDIT_ROLE, SCHEDULED_AUDIT_TASK_TYPE, SCHEDULED_AUDIT_TEMPLATE_ID } from "./scheduled-audit-contract.js"
 
@@ -56,7 +57,7 @@ function typedFailureGraph(templateId: "scout" | "analyst", verificationDisposit
   const verification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: templateId,
     criteria: [{ id: "output-count", check: templateId === "scout" ? { kind: "candidate_count_gte", minimum: 1 } : { kind: "finding_count_gte", minimum: 1 } }] }
   const node = { key: templateId, taskId: "child-1", templateId, goal: "Inspect", successCriteria: ["Return evidence"], dependsOn: [],
-    verificationDisposition, verification }
+    verificationDisposition, verification, ...(templateId === "scout" ? { registeredScoutEnvelope: TASK_GRAPH_TEMPLATES.scout } : {}) }
   const graph = { scope: { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1" },
     itemId: "task-graph-item", taskId: "child-1", expectedRevision: 4, snapshot: { nodes: [node] },
     event: { type: "task.failed", nodeKey: templateId, expectedRevision: 4,
@@ -518,6 +519,50 @@ describe("subagent PostgreSQL lifecycle helpers", () => {
       const stored = result.result as Record<string, unknown>
       expect(parseTaskGraphVerificationReport(stored.taskGraphVerificationReport, ["output-count"]))
         .toMatchObject({ status: "unverified", reasonCode: "result_invalid" })
+    } finally { prepare.mockRestore() }
+  })
+
+  it("persists the owned Scout budget denial with the independent unverified report", async () => {
+    const { graph } = typedFailureGraph("scout")
+    const prepare = vi.spyOn(taskGraphLifecycle, "prepareGraphTransition").mockResolvedValue(graph as never)
+    const execution = { status: "failed", stepCount: 1, toolCallCount: 0, finalItemId: "child-final" }
+    try {
+      const finish = await prepareTaskGraphFinish({ query: vi.fn() } as never, {
+        taskId: "child-1", sessionId: "session-1", ownerId: "worker-1", attemptCount: 2, status: "failed",
+        retry: false, taskRole: "scout", taskType: "job_discovery", failureReason: "output_budget_exhausted", result: execution,
+      })
+      expect(finish).toMatchObject({ status: "failed", failureReason: "output_budget_exhausted", result: execution })
+      expect(prepare).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({
+        type: "task.failed", attemptCount: 2, failureReason: "output_budget_exhausted",
+      }))
+      const stored = finish.result as Record<string, unknown>
+      const report = parseTaskGraphVerificationReport(stored.taskGraphVerificationReport, ["output-count"])
+      expect(report).toMatchObject({ status: "unverified", reasonCode: "result_invalid", resultDigest: null, evidenceDigest: null })
+      expect(report && taskGraphVerificationReportMatchesStatus(report, "completed")).toBe(false)
+    } finally { prepare.mockRestore() }
+  })
+
+  it("keeps ineligible budget stops on their existing finish paths", async () => {
+    const { graph } = typedFailureGraph("scout")
+    const prepare = vi.spyOn(taskGraphLifecycle, "prepareGraphTransition").mockResolvedValue(graph as never)
+    const execution = { status: "failed", stepCount: 1, toolCallCount: 0, finalItemId: null }
+    const finishInput = {
+      taskId: "child-1", sessionId: "session-1", ownerId: "worker-1", attemptCount: 2, status: "failed",
+      retry: false, taskRole: "scout", taskType: "job_discovery", failureReason: "output_budget_exhausted", result: execution,
+    }
+    try {
+      for (const ineligible of [
+        { ownerId: undefined }, { taskRole: "analyst" }, { taskType: "research" }, { result: null },
+        { result: { ...execution, structuredResult: { candidates: [] } } },
+        { failureReason: "output_budget_exhausted_extra" },
+      ]) {
+        const finish = await prepareTaskGraphFinish({ query: vi.fn() } as never, { ...finishInput, ...ineligible })
+        expect(finish).toMatchObject({ status: "failed", failureReason: "task_graph_verification_unverified" })
+      }
+      const retrying = await prepareTaskGraphFinish({ query: vi.fn() } as never, { ...finishInput, status: "queued", retry: true })
+      expect(retrying).toMatchObject({ status: "queued", result: execution })
+      expect(retrying.result).not.toHaveProperty("taskGraphVerificationReport")
+      expect(prepare).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ type: "task.retrying" }))
     } finally { prepare.mockRestore() }
   })
 

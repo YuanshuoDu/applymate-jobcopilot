@@ -1,10 +1,12 @@
 import type pg from "pg"
 import { AGENT_STREAM_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
+import { parseDiscoveryAttemptSidecar } from "./child-discovery-attempt.js"
 import { TASK_GRAPH_CHILD_DEADLINE_FAILURE_REASON } from "./task-graph-child-deadline.js"
+import { parseDiscoveryRecovery } from "./task-graph-discovery-recovery-contract.js"
 import { isTaskGraphOperationalNoResultEnvelope } from "./task-graph-pg-operational-failure-evidence.js"
 import { parseTaskGraphVerificationReport, taskGraphVerificationReportMatchesStatus, type TaskGraphVerificationReport } from "./task-graph-command-port.js"
 import type { GraphIdentityScope } from "./task-graph-pg-state.js"
-import { canonicalTaskGraphJson, parseTaskGraphEvent, parseTaskGraphSnapshot, taskGraphItemId, taskGraphLifecycleKey } from "./task-graph-snapshot.js"
+import { canonicalTaskGraphJson, parseTaskGraphEvent, parseTaskGraphSnapshot, taskGraphItemId, taskGraphLifecycleKey, type StoredTaskGraphNode } from "./task-graph-snapshot.js"
 
 type Client = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
@@ -12,12 +14,22 @@ type HistoricalFailureTask = Readonly<Record<string, unknown>>
 type Input = Readonly<{ scope: GraphIdentityScope; task: HistoricalFailureTask; archivedReport: unknown }>
 export type ConsumedTaskGraphFailureReport = Readonly<{ criterionIds: readonly string[]; report: TaskGraphVerificationReport }>
 
+export const SCOUT_SHARED_OUTPUT_BUDGET_DENIAL = "output_budget_exhausted"
 // These reasons are only for re-reading a report already archived in a consumed wait.
 const HISTORICAL_FAILURE_REASONS = new Set([
   "child_resume_unavailable", "child_resume_evidence_unavailable", TASK_GRAPH_CHILD_DEADLINE_FAILURE_REASON,
 ])
+const FAILED_SCOUT_RESULT_FIELDS = ["status", "stepCount", "toolCallCount", "finalItemId", "discoveryAttempt", "discoveryRecovery"]
 const EVENT_LIMIT = 2
 const MAX_SEQUENCE = 9_223_372_036_854_775_807n
+
+export function isOrdinaryBudgetScoutNode(node: StoredTaskGraphNode): boolean {
+  const registered = node.registeredScoutEnvelope
+  return node.templateId === "scout" && node.verificationDisposition === "typed" && node.verification?.role === "scout"
+    && !node.repairOf && !node.nativeDelegation
+    && registered?.role === "scout" && registered.taskType === "job_discovery"
+    && registered.allowedActions.includes("jobs.discover") && !registered.allowedActions.includes("scout.delegate")
+}
 
 function object(value: unknown): Row | null {
   const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return null } })() : value
@@ -32,6 +44,19 @@ function exact(value: Row | null, keys: readonly string[]): value is Row {
   return value !== null && Reflect.ownKeys(value).length === keys.length
     && Reflect.ownKeys(value).every(key => typeof key === "string" && keys.includes(key))
 }
+
+/** Match the server's failed ChildExecutor envelope before or after adding its graph report. */
+export function isSharedOutputBudgetDeniedScoutResult(value: unknown, attemptCount: number, stored: boolean): boolean {
+  const row = object(value)
+  if (!row || row.status !== "failed" || !Number.isSafeInteger(row.stepCount) || Number(row.stepCount) < 0
+    || !Number.isSafeInteger(row.toolCallCount) || Number(row.toolCallCount) < 0
+    || row.finalItemId !== null && (typeof row.finalItemId !== "string" || !row.finalItemId.trim())
+    || Object.hasOwn(row, "taskGraphVerificationReport") !== stored
+    || Object.keys(row).some(key => key !== "taskGraphVerificationReport" && !FAILED_SCOUT_RESULT_FIELDS.includes(key))) return false
+  return (!Object.hasOwn(row, "discoveryAttempt") || parseDiscoveryAttemptSidecar(row.discoveryAttempt, attemptCount) !== null)
+    && (!Object.hasOwn(row, "discoveryRecovery") || parseDiscoveryRecovery(row.discoveryRecovery)?.attemptCount === attemptCount)
+}
+
 function same(left: unknown, right: unknown): boolean {
   try { return canonicalTaskGraphJson(left) === canonicalTaskGraphJson(right) } catch { return false }
 }
@@ -64,6 +89,7 @@ function receiptMatches(row: Row, scope: GraphIdentityScope, taskId: string, att
   const node = snapshot.nodes.find(candidate => candidate.taskId === taskId)
   if (!node || node.templateId !== role || node.verificationDisposition !== "typed"
     || !node.verification || node.verification.role !== role) return null
+  if (reason === SCOUT_SHARED_OUTPUT_BUDGET_DENIAL && !isOrdinaryBudgetScoutNode(node)) return null
   const key = taskGraphLifecycleKey(scope.rootTaskId, node.key, attemptCount, "task.failed")
   const eventSequence = sequence(row.sequence)
   if (!eventSequence || typeof row.id !== "string" || row.sessionId !== scope.sessionId || row.turnId !== scope.turnId
@@ -95,8 +121,10 @@ export async function readConsumedTaskGraphFailureReport(client: Client, input: 
     || typeof taskId !== "string" || taskId.trim() !== taskId || !taskId
     || task.status !== "failed" || typeof attemptCount !== "number" || !Number.isSafeInteger(attemptCount) || attemptCount < 1 || !rolePair
     || role !== "scout" && role !== "analyst"
-    || typeof task.failureReason !== "string" || !HISTORICAL_FAILURE_REASONS.has(task.failureReason)
-    || !isTaskGraphOperationalNoResultEnvelope(task.result) || !authoritativeReport) return null
+    || typeof task.failureReason !== "string" || !authoritativeReport) return null
+  if (task.failureReason === SCOUT_SHARED_OUTPUT_BUDGET_DENIAL
+    ? role !== "scout" || !isSharedOutputBudgetDeniedScoutResult(result, attemptCount, true)
+    : !HISTORICAL_FAILURE_REASONS.has(task.failureReason) || !isTaskGraphOperationalNoResultEnvelope(result)) return null
 
   const rows = await client.query<Row>(`SELECT event."id", event."sessionId", event."turnId", event."itemId", event."taskId", event."sequence"::text AS "sequence",
       event."type", event."actor", event."correlationId", event."causationId", event."idempotencyKey", event."payload",
@@ -119,7 +147,5 @@ export async function readConsumedTaskGraphFailureReport(client: Client, input: 
     && row.idempotencyKey.endsWith(currentAttemptSuffix))
   if (currentAttemptRows.length !== 1) return null
   const row = currentAttemptRows[0]!
-  const resultEnvelope = object(task.result)!
-  return receiptMatches(row, scope, taskId, attemptCount, task.failureReason, role, input.archivedReport,
-    resultEnvelope.taskGraphVerificationReport)
+  return receiptMatches(row, scope, taskId, attemptCount, task.failureReason, role, input.archivedReport, authoritativeReport)
 }
