@@ -29,6 +29,13 @@ function validPathId(value: string): boolean {
   return value.length > 0 && value.length <= MAX_TASK_ID_LENGTH && value.trim() === value
 }
 
+function rootOutcomeWaitId(value: unknown): string | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  const result = value as Record<string, unknown>
+  return result.status === "waiting_for_dependency" && typeof result.waitId === "string" && validPathId(result.waitId)
+    ? result.waitId : null
+}
+
 export async function GET(request: NextRequest, context: RouteContext): Promise<Response> {
   const auth = await requireAuth(request)
   if (isErrorResponse(auth)) return noStore(auth)
@@ -51,11 +58,17 @@ export async function GET(request: NextRequest, context: RouteContext): Promise<
           where: { id: taskId, sessionId },
           select: {
             id: true, sessionId: true, turnId: true, rootTaskId: true, parentTaskId: true,
-            attemptCount: true, status: true, leaseOwner: true, leaseExpiresAt: true, absoluteDeadlineAt: true,
+            role: true, taskType: true, result: true, attemptCount: true, status: true,
+            leaseOwner: true, leaseExpiresAt: true, absoluteDeadlineAt: true,
           },
         })
         if (!parent) return { kind: "not-found" as const }
-        if (!parent.turnId || !parent.rootTaskId || !parent.parentTaskId || parent.status !== "waiting"
+        const isRoot = parent.id === parent.rootTaskId && parent.parentTaskId === null
+        const isNestedChild = parent.id !== parent.rootTaskId && Boolean(parent.parentTaskId)
+        const expectedRootWaitId = isRoot ? rootOutcomeWaitId(parent.result) : null
+        if (!parent.turnId || !parent.rootTaskId || (!isRoot && !isNestedChild)
+          || (isRoot && (parent.role !== "orchestrator" || parent.taskType !== "root" || expectedRootWaitId === null))
+          || parent.status !== "waiting"
           || parent.leaseOwner !== null || parent.leaseExpiresAt !== null
           || !Number.isSafeInteger(parent.attemptCount) || parent.attemptCount < 1) return { kind: "ok" as const, wait: null }
 
@@ -70,14 +83,18 @@ export async function GET(request: NextRequest, context: RouteContext): Promise<
         const [turn, root] = await Promise.all([
           tx.agentTurn.findFirst({
             where: { id: parent.turnId, sessionId, userId: auth.userId, status: { notIn: TERMINAL_TURN_STATUSES } },
-            select: { id: true },
+            select: { id: true, rootTaskId: true, status: true, leaseOwnerId: true, leaseExpiresAt: true },
           }),
-          tx.subAgentTask.findFirst({
+          isRoot ? Promise.resolve({ id: parent.id }) : tx.subAgentTask.findFirst({
             where: { id: parent.rootTaskId, sessionId, turnId: parent.turnId, status: { notIn: TERMINAL_ROOT_STATUSES } },
             select: { id: true },
           }),
         ])
         if (!turn || !root) return { kind: "ok" as const, wait: null }
+        if (isRoot && (turn.rootTaskId !== parent.id || turn.status !== "waiting_for_dependency"
+          || turn.leaseOwnerId !== null || turn.leaseExpiresAt !== null)) {
+          return { kind: "ok" as const, wait: null }
+        }
 
         const step = await tx.agentStep.findFirst({
           where: { sessionId, turnId: parent.turnId, taskId: parent.id, attempt: parent.attemptCount },
@@ -96,7 +113,7 @@ export async function GET(request: NextRequest, context: RouteContext): Promise<
           orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           take: 2,
           select: {
-            userId: true, sessionId: true, turnId: true, parentTaskId: true, stepId: true,
+            id: true, userId: true, sessionId: true, turnId: true, parentTaskId: true, stepId: true,
             targetTaskIds: true, matchedTaskIds: true, mode: true, status: true,
             deadlineAt: true, suspendedAt: true, consumedAt: true,
           },
@@ -104,6 +121,8 @@ export async function GET(request: NextRequest, context: RouteContext): Promise<
         if (waits.length !== 1) return { kind: "ok" as const, wait: null }
 
         const wait = waits[0]
+        const { id: selectedWaitId, ...projectionWait } = wait
+        if (isRoot && selectedWaitId !== expectedRootWaitId) return { kind: "ok" as const, wait: null }
         const targetIds = parseAgentWaitTargetIds(wait.targetTaskIds)
         if (!targetIds) return { kind: "ok" as const, wait: null }
         const targets = await tx.subAgentTask.findMany({
@@ -122,7 +141,7 @@ export async function GET(request: NextRequest, context: RouteContext): Promise<
           userId: auth.userId, sessionId, turnId: parent.turnId, rootTaskId: parent.rootTaskId,
           parentTaskId: parent.id, stepId: step.id,
         }
-        return { kind: "ok" as const, wait: projectCurrentAgentTaskWait(wait, targets, scope, parent.absoluteDeadlineAt) }
+        return { kind: "ok" as const, wait: projectCurrentAgentTaskWait(projectionWait, targets, scope, parent.absoluteDeadlineAt) }
       }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
 
       if (lookup.kind === "not-found") return noStore(sessionNotFound())

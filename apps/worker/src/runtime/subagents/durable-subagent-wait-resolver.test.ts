@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
-const graphMocks = vi.hoisted(() => ({ prepare: vi.fn(), persist: vi.fn() }))
+const graphMocks = vi.hoisted(() => ({ prepare: vi.fn(), persist: vi.fn(), readSponsorship: vi.fn() }))
 vi.mock("./task-graph-pg-lifecycle.js", () => ({
   prepareGraphTransition: graphMocks.prepare,
   persistGraphTransition: graphMocks.persist,
 }))
+vi.mock("./sponsorship-observation-binder.js", () => ({ readSponsorshipWaitObservationsWithClient: graphMocks.readSponsorship }))
 
 import { reconcileDurableSubagentWaits } from "./durable-subagent-wait-resolver.js"
 
@@ -12,7 +13,7 @@ const now = new Date("2026-10-22T10:00:00.000Z")
 
 type DispatchFixture = { id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: Record<string, unknown>; attemptCount: number; publishedAt: Date | null }
 
-function fixture(input: { targetStatus?: string; targetIds?: string[]; request?: Record<string, unknown>; deadline?: Date; rawDeadlineShiftMs?: number; targetParent?: string; rootOwnedWait?: boolean; includeRootOwnedWaitInCandidateScan?: boolean; batchSize?: number; dispatchRow?: DispatchFixture | null; deadlineCrossesDuringResume?: boolean; deadlineCrossesAfterTargets?: boolean; scheduleUpdateMiss?: boolean; parentDeadlineExpiresDuringSchedule?: boolean } = {}) {
+function fixture(input: { targetStatus?: string; targetIds?: string[]; scoutTarget?: boolean; request?: Record<string, unknown>; deadline?: Date; rawDeadlineShiftMs?: number; targetParent?: string; rootOwnedWait?: boolean; includeRootOwnedWaitInCandidateScan?: boolean; batchSize?: number; dispatchRow?: DispatchFixture | null; deadlineCrossesDuringResume?: boolean; deadlineCrossesAfterTargets?: boolean; scheduleUpdateMiss?: boolean; parentDeadlineExpiresDuringSchedule?: boolean } = {}) {
   const calls: { sql: string; params: unknown[] }[] = []
   const queryRowCounts = { candidateSessions: undefined as number | undefined, lockedWaits: undefined as number | undefined }
   const deadlineAt = input.deadline ?? new Date(now.getTime() + 30_000)
@@ -70,8 +71,8 @@ function fixture(input: { targetStatus?: string; targetIds?: string[]; request?:
         return { rows, rowCount: rows.length }
       }
       if (sql.includes('FROM "sub_agent_tasks" AS task') && sql.includes("ANY($1::text[])")) return { rows: targetIds.map((id, index) => ({
-        id, parentTaskId: input.targetParent ?? (input.rootOwnedWait ? "root-1" : "parent-1"), rootTaskId: "root-1", turnId: "turn-1", sessionId: "session-1",
-        status: index === 1 ? input.targetStatus ?? "completed" : "completed", role: index === 0 ? "writer" : "reviewer",
+        id, parentTaskId: input.targetParent ?? (input.rootOwnedWait ? "root-1" : "parent-1"), rootTaskId: "root-1", turnId: "turn-1", sessionId: "session-1", userId: "user-1",
+        status: index === 1 ? input.targetStatus ?? "completed" : "completed", role: input.scoutTarget ? "scout" : index === 0 ? "writer" : "reviewer", taskType: input.scoutTarget ? "job_discovery" : index === 0 ? "cover_letter_draft" : "cover_letter_review", attemptCount: 1, context: {},
         result: index === 0 ? { title: "safe" } : { score: 1 }, failureReason: null,
       })), rowCount: targetIds.length }
       if (sql.includes('UPDATE "agent_wait_conditions"') && sql.includes('SET "nextReconcileAt"')) {
@@ -120,6 +121,7 @@ describe("reconcileDurableSubagentWaits", () => {
   beforeEach(() => {
     graphMocks.prepare.mockReset().mockResolvedValue(null)
     graphMocks.persist.mockReset().mockResolvedValue(undefined)
+    graphMocks.readSponsorship.mockReset()
   })
 
   it("locks sessions before waits, resolves an all-condition, and queues the same parent attempt", async () => {
@@ -141,6 +143,18 @@ describe("reconcileDurableSubagentWaits", () => {
     expect(dispatch?.params[2]).toBe("subagent-dispatch:parent-1")
     expect(dispatch?.sql).toContain("ON CONFLICT (\"idempotencyKey\") DO UPDATE")
     expect(dispatch?.sql).not.toContain('"attemptCount"')
+  })
+
+  it("persists caller-read Scout status and does not reread it across the deadline retry", async () => {
+    const jobId = "11111111-1111-4111-8111-111111111111"
+    graphMocks.readSponsorship.mockResolvedValue([{ jobId, sourceRef: "saved_job_listing", observation: {
+      schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status: "not_checked", reason: "not_performed",
+    }, guidance: "Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source." }])
+    const fake = fixture({ targetIds: ["scout-child"], scoutTarget: true, deadlineCrossesAfterTargets: true })
+    await expect(reconcileDurableSubagentWaits(fake.pool as never, { now })).resolves.toMatchObject({ resolved: 1, woken: 1 })
+    expect(graphMocks.readSponsorship).toHaveBeenCalledTimes(1)
+    expect(fake.state.result).toMatchObject({ outcome: { tasks: [{ result: { sponsorshipObservations: [{ jobId }] } }] } })
+    expect(fake.state.waitStatus).toBe("timed_out")
   })
 
   it("preserves a phone-shaped owner-scoped target ID while redacting sensitive request prose", async () => {

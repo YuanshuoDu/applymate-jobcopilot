@@ -8,7 +8,7 @@ import { PolicyEngine } from "../policy/engine.js"
 import { createWorkerToolRuntime } from "../tools/index.js"
 import { InMemoryToolLifecycleSink } from "../tools/lifecycle.js"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
-import { TurnExecutionEventWriter, executeToolWithItems } from "../turns/turn-execution-events.js"
+import { TurnExecutionEventWriter, executeToolWithItems, type PersistedToolExecutionReceipt } from "../turns/turn-execution-events.js"
 import type { TurnExecutionOptions, TurnExecutionStore } from "../turns/turn-execution-types.js"
 import { claimTurnLease, type TurnLease } from "../turns/lease.js"
 import { createPgDurableWaitPort } from "./durable-wait-store.js"
@@ -151,13 +151,95 @@ async function invokeTool(input: {
   capabilities: readonly string[]
   stepId: string
   call: { id: string; name: string; arguments: unknown }
+  onResultItemPersisted?: (receipt: PersistedToolExecutionReceipt) => void
 }): Promise<unknown> {
   const options = toolOptions(input)
   const step = { id: input.stepId, ordinal: 0 }
   const result = await executeToolWithItems(options, new TurnExecutionEventWriter(options), step,
-    { id: input.call.id, name: input.call.name, arguments: input.call.arguments }, () => new Date())
+    { id: input.call.id, name: input.call.name, arguments: input.call.arguments }, () => new Date(), undefined, input.onResultItemPersisted)
   if (result.status !== "completed") throw new Error(`Fixture ${input.call.name} failed with ${result.errorCode ?? "no error code"}`)
   return result.output
+}
+
+async function assertPersistedJobSourceProof(input: {
+  pool: Pool
+  value: Fixture
+  rootTaskId: string
+  child: SubagentLease
+  stepId: string
+  jobId: string
+  receipt: PersistedToolExecutionReceipt | undefined
+}): Promise<void> {
+  const receipt = input.receipt
+  if (!receipt) throw new Error("Fixture jobs.get did not persist a result receipt")
+  expect(receipt.toolName).toBe("jobs.get")
+  expect(receipt.result.status).toBe("completed")
+  const proofRows = await input.pool.query<{
+    userId: string; sessionId: string; turnId: string; rootTaskId: string; taskId: string; attemptCount: number
+    stepId: string; toolCallId: string; resultItemId: string; resultItemRevision: number; jobId: string
+    proofSchemaVersion: string; materialDigest: string; callStatus: string; callRevision: number
+    resultStatus: string; resultRevision: number
+  }>(`SELECT proof."userId", proof."sessionId", proof."turnId", proof."rootTaskId", proof."taskId", proof."attemptCount",
+      proof."stepId", proof."toolCallId", proof."resultItemId", proof."resultItemRevision", proof."jobId",
+      proof."proofSchemaVersion", proof."materialDigest", call_item."status" AS "callStatus", call_item."revision" AS "callRevision",
+      result."status" AS "resultStatus", result."revision" AS "resultRevision"
+    FROM "agent_tool_source_proofs" AS proof
+    JOIN "agent_sessions" AS session ON session."id" = proof."sessionId" AND session."userId" = proof."userId"
+    JOIN "agent_turns" AS turn ON turn."id" = proof."turnId" AND turn."sessionId" = proof."sessionId"
+      AND turn."userId" = proof."userId" AND turn."rootTaskId" = proof."rootTaskId"
+    JOIN "sub_agent_tasks" AS task ON task."id" = proof."taskId" AND task."sessionId" = proof."sessionId"
+      AND task."turnId" = proof."turnId" AND task."rootTaskId" = proof."rootTaskId"
+      AND task."parentTaskId" = proof."rootTaskId" AND task."role" = 'scout' AND task."taskType" = 'job_discovery'
+      AND task."attemptCount" = proof."attemptCount"
+    JOIN "agent_steps" AS step ON step."id" = proof."stepId" AND step."sessionId" = proof."sessionId"
+      AND step."turnId" = proof."turnId" AND step."taskId" = proof."taskId" AND step."attempt" = proof."attemptCount"
+    JOIN "agent_items" AS call_item ON call_item."id" = $9 AND call_item."sessionId" = proof."sessionId" AND call_item."turnId" = proof."turnId"
+      AND call_item."taskId" = proof."taskId" AND call_item."stepId" = proof."stepId" AND call_item."type" = 'tool_call'
+      AND call_item."status" = 'completed' AND call_item."phase" IS NULL AND call_item."content"->>'toolCallId' = proof."toolCallId"
+      AND call_item."content"->>'toolName' = 'jobs.get' AND call_item."content"->>'toolVersion' = '1'
+      AND call_item."content"->'input'->>'jobId' = $13
+    JOIN "agent_items" AS result ON result."id" = proof."resultItemId" AND result."sessionId" = proof."sessionId"
+      AND result."turnId" = proof."turnId" AND result."taskId" = proof."taskId" AND result."stepId" = proof."stepId"
+      AND result."type" = 'tool_result' AND result."status" = 'completed' AND result."phase" IS NULL
+      AND result."revision" = proof."resultItemRevision" AND result."content"->>'toolCallId' = proof."toolCallId"
+    JOIN "Job" AS job ON job."id" = proof."jobId" AND job."userId" = proof."userId"
+    WHERE proof."userId" = $1 AND proof."sessionId" = $2 AND proof."turnId" = $3 AND proof."rootTaskId" = $4
+      AND proof."taskId" = $5 AND proof."attemptCount" = $6 AND proof."stepId" = $7 AND proof."toolCallId" = $8
+      AND proof."resultItemId" = $11 AND proof."resultItemRevision" = $12 AND proof."jobId" = $13
+      AND call_item."revision" = $10 AND job."id" = $13
+    LIMIT 2`, [input.value.userId, input.value.sessionId, input.value.turnId, input.rootTaskId, input.child.id,
+    input.child.attemptCount, input.stepId, receipt.toolCallId, receipt.callItem.id, receipt.callItem.revision,
+    receipt.resultItem.id, receipt.resultItem.revision, input.jobId])
+  expect(proofRows.rows.length).toBe(1)
+  const proof = proofRows.rows[0]
+  expect(proof?.userId).toBe(input.value.userId)
+  expect(proof?.sessionId).toBe(input.value.sessionId)
+  expect(proof?.turnId).toBe(input.value.turnId)
+  expect(proof?.rootTaskId).toBe(input.rootTaskId)
+  expect(proof?.taskId).toBe(input.child.id)
+  expect(proof?.attemptCount).toBe(input.child.attemptCount)
+  expect(proof?.stepId).toBe(input.stepId)
+  expect(proof?.toolCallId).toBe(receipt.toolCallId)
+  expect(proof?.resultItemId).toBe(receipt.resultItem.id)
+  expect(proof?.resultItemRevision).toBe(receipt.resultItem.revision)
+  expect(proof?.jobId).toBe(input.jobId)
+  expect(proof?.proofSchemaVersion).toBe("agent-harness.v2.scout-job-source-proof.v1")
+  expect(typeof proof?.materialDigest === "string" && /^[a-f0-9]{64}$/.test(proof.materialDigest)).toBe(true)
+  expect(proof?.callStatus).toBe("completed")
+  expect(proof?.callRevision).toBe(receipt.callItem.revision)
+  expect(proof?.resultStatus).toBe("completed")
+  expect(proof?.resultRevision).toBe(receipt.resultItem.revision)
+
+  const completedEvents = await input.pool.query<{ count: number }>(`SELECT COUNT(event."id")::int AS "count"
+    FROM "agent_events" AS event JOIN "agent_items" AS result ON result."id" = $7
+    WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $3 AND event."itemId" = result."id"
+      AND event."type" = 'item.completed' AND event."actor" = 'subagent' AND event."correlationId" = result."id"
+      AND event."idempotencyKey" = $4 AND event."payload"->>'itemId' = result."id"
+      AND event."payload"->>'status' = 'completed' AND event."payload"->'content' = result."content"
+      AND result."stepId" = $5 AND result."revision" = $6`, [input.value.sessionId, input.value.turnId, input.child.id,
+    `task:${input.child.id}:event:tool-result-completed:${receipt.toolCallId}:${receipt.resultItem.id}:${receipt.resultItem.revision}`,
+    input.stepId, receipt.resultItem.revision, receipt.resultItem.id])
+  expect(completedEvents.rows[0]?.count).toBe(1)
 }
 
 async function finishScout(input: {
@@ -225,7 +307,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       childLeases.push(childLease)
     }
 
-    const engine = createPgTurnEngineStore(db)
+    const engine = createPgTurnEngineStore(db, undefined, { enableJobSourceProofWrites: true })
     const lifecycleSink = new InMemoryToolLifecycleSink()
     let currentRootLease: TurnLease = turnLease
     const childLeaseById = new Map(childLeases.map(lease => [lease.id, lease]))
@@ -239,18 +321,22 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       },
     }, makePolicy(), { manager: new AgentTreeManager(tasks), wait: createPgDurableWaitPort(db) })
 
-    // Each child performs a real owner-scoped jobs.get through ToolRouter. The
-    // source proof is reconstructed later from these persisted call/result items.
+    // Each child performs a real owner-scoped jobs.get through the production
+    // ToolLifecycle capture and the TurnEngineStore's canonical proof writer.
     for (let index = 0; index < childLeases.length; index += 1) {
       const child = childLeases[index]!
       const identity = executionOwnerFence({ kind: "task", lease: child })
       const stepId = `p3-sponsorship-private-child-step-${value.suffix}-${index}`
       const step = await engine.startStep({ owner: identity, stepId, ordinal: 0, attempt: child.attemptCount,
         inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL, now: new Date() })
-      const receipt = await invokeTool({ identity, store: engine, router: runtime.router, actorRole: "subagent", capabilities: [], stepId: step.id,
+      let persistedReceipt: PersistedToolExecutionReceipt | undefined
+      const output = await invokeTool({ identity, store: engine, router: runtime.router, actorRole: "subagent", capabilities: [], stepId: step.id,
+        onResultItemPersisted: receipt => { persistedReceipt = receipt },
         call: { id: `p3-sponsorship-private-jobs-get-${value.suffix}-${index}`, name: "jobs.get", arguments: { jobId: value.jobIds[index] } } }) as { job?: { id?: string; description?: string | null } | null }
-      expect(receipt.job?.id).toBe(value.jobIds[index])
-      expect(receipt.job?.description).toContain(SOURCE_CANARY)
+      expect(output.job?.id).toBe(value.jobIds[index])
+      expect(typeof output.job?.description === "string" && output.job.description.includes(SOURCE_CANARY)).toBe(true)
+      await assertPersistedJobSourceProof({ pool: db, value, rootTaskId: root.id, child, stepId: step.id,
+        jobId: value.jobIds[index]!, receipt: persistedReceipt })
       await engine.updateStep({ owner: identity, stepId: step.id, status: "completed", finishReason: "stop", errorCode: null,
         inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
     }
@@ -301,8 +387,19 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     const handoff = await durable.suspendAndRelease({ lease: turnLease, waitId: initial.waitId, now: new Date() })
     expect(handoff).toMatchObject({ handoff: "suspended", waitStatus: "waiting" })
 
-    if (mode === "any") await finishScout({ tasks, child: childLeases[0]!, jobId: value.jobIds[0], candidateIndex: 0 })
-    else await finishScout({ tasks, child: childLeases[1]!, jobId: value.jobIds[1], candidateIndex: 1 })
+    // A still-running child may need another model step after Root's wait step.
+    // Step ordinals are Turn-global, so this child step sits between the wait
+    // and the Root's resumed step and must not hide the nearest Root wait.
+    const completingChildIndex = mode === "any" ? 0 : 1
+    const completingChild = childLeases[completingChildIndex]!
+    const completingChildIdentity = executionOwnerFence({ kind: "task", lease: completingChild })
+    const interleavedChildStep = await engine.startStep({ owner: completingChildIdentity,
+      stepId: `p3-sponsorship-private-child-interleave-${value.suffix}`, ordinal: 0,
+      attempt: completingChild.attemptCount, inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL, now: new Date() })
+    expect(interleavedChildStep.ordinal).toBe(rootWaitStep.ordinal + 1)
+    await engine.updateStep({ owner: completingChildIdentity, stepId: interleavedChildStep.id, status: "completed",
+      finishReason: "stop", errorCode: null, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
+    await finishScout({ tasks, child: completingChild, jobId: value.jobIds[completingChildIndex]!, candidateIndex: completingChildIndex })
     const resolver = await reconcileDurableWaits(db, { ownerId: `p3-sponsorship-private-resolver-${value.suffix}`, now: new Date() })
     expect(resolver.resolved).toBe(1)
     expect(resolver.woken).toBe(1)
@@ -322,6 +419,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     const resumedIdentity = executionOwnerFence({ kind: "turn", taskId: root.id, lease: currentRootLease })
     const currentStep = await engine.startStep({ owner: resumedIdentity, stepId: `p3-sponsorship-private-root-resume-${value.suffix}`,
       ordinal: 0, attempt: 1, inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL, now: new Date() })
+    expect(currentStep.ordinal).toBe(interleavedChildStep.ordinal + 1)
     const currentRoot = await pool!.query<{ parentTaskId: string | null; attemptCount: number }>(
       `SELECT "parentTaskId", "attemptCount" FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3`,
       [root.id, value.sessionId, value.turnId])
@@ -335,8 +433,12 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     expect(context).toHaveLength(expectedCount)
     expect(context?.map(entry => entry.jobId).sort()).toEqual(mode === "all" ? [...value.jobIds].sort() : [value.jobIds[0]])
     for (const entry of context ?? []) {
-      expect(entry.observation).toMatchObject({ status: "inconclusive", reason: "interpretation_unverified",
-        sourceContext: { trustBoundary: "untrusted_saved_job_listing", descriptionExcerpt: expect.stringContaining(SOURCE_CANARY) } })
+      const observation = entry.observation
+      if (observation.status !== "inconclusive") throw new Error("Fixture source observation was not inconclusive")
+      expect(observation.reason).toBe("interpretation_unverified")
+      expect(observation.sourceContext?.trustBoundary).toBe("untrusted_saved_job_listing")
+      expect(typeof observation.sourceContext?.descriptionExcerpt === "string"
+        && observation.sourceContext.descriptionExcerpt.includes(SOURCE_CANARY)).toBe(true)
     }
 
     const wrongOwner = await readPrivateSponsorshipContext(db, { ...readerInput, turnLeaseOwner: "foreign-private-reader-owner" }, restored.snapshot.toolObservations)
@@ -347,17 +449,23 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId])
       const drifted = await readPrivateSponsorshipContext(db, readerInput, restored.snapshot.toolObservations)
       const driftedSourceMatches = drifted?.filter((entry) => entry.jobId === value.jobIds[0]) ?? []
-      expect(driftedSourceMatches).toHaveLength(1)
-      expect(driftedSourceMatches[0]?.observation).toMatchObject({ status: "unavailable", reason: "source_drift" })
-      expect(driftedSourceMatches[0]?.observation).not.toHaveProperty("sourceContext")
+      expect(driftedSourceMatches).toHaveLength(0)
+      const unchanged = drifted?.filter((entry) => entry.jobId === value.jobIds[1]) ?? []
+      expect(unchanged).toHaveLength(1)
+      const unchangedObservation = unchanged[0]?.observation
+      if (unchangedObservation?.status !== "inconclusive") throw new Error("Unchanged source observation was not inconclusive")
+      expect(unchangedObservation.reason).toBe("interpretation_unverified")
+      expect(unchangedObservation.sourceContext?.trustBoundary).toBe("untrusted_saved_job_listing")
+      expect(typeof unchangedObservation.sourceContext?.descriptionExcerpt === "string"
+        && unchangedObservation.sourceContext.descriptionExcerpt.includes(SOURCE_CANARY)).toBe(true)
     }
 
-    const waitRows = await db.query<{ id: string; resultItemId: string | null }>(`SELECT call."id", result."id" AS "resultItemId"
-      FROM "agent_items" AS call JOIN "agent_items" AS result ON result."taskId" = call."taskId" AND result."stepId" = call."stepId"
-        AND result."turnId" = call."turnId" AND result."sessionId" = call."sessionId" AND result."type" = 'tool_result'
-        AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
-      WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $3 AND call."type" = 'tool_call'
-        AND call."content"->>'toolCallId' = $4`,
+    const waitRows = await db.query<{ id: string; resultItemId: string | null }>(`SELECT call_item."id", result."id" AS "resultItemId"
+      FROM "agent_items" AS call_item JOIN "agent_items" AS result ON result."taskId" = call_item."taskId" AND result."stepId" = call_item."stepId"
+        AND result."turnId" = call_item."turnId" AND result."sessionId" = call_item."sessionId" AND result."type" = 'tool_result'
+        AND result."content"->>'toolCallId' = call_item."content"->>'toolCallId'
+      WHERE call_item."sessionId" = $1 AND call_item."turnId" = $2 AND call_item."taskId" = $3 AND call_item."type" = 'tool_call'
+        AND call_item."content"->>'toolCallId' = $4`,
     [value.sessionId, value.turnId, root.id, rootCallId])
     expect(waitRows.rows).toHaveLength(1)
     const publicRows = await db.query<{ content: unknown }>(`SELECT "content" FROM "agent_items"

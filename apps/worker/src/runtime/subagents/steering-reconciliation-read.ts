@@ -2,10 +2,8 @@ import type pg from "pg"
 import { canonicalJson, redactSensitiveText } from "@jobcopilot/shared"
 import { parseCognitiveAgendaReceipt } from "../turns/cognitive-agenda-receipt.js"
 import { steeringReconciliationId, steeringReconciliationRevision, steeringReconciliationSequence, validSteeringReconciliationScope, STEERING_RECONCILIATION_MAX_UNRESOLVED_INPUTS,
-  STEERING_RECONCILIATION_BRANCH_REPAIR_SCHEMA_VERSION, STEERING_RECONCILIATION_FAILED_BRANCH_REPAIR_SCHEMA_VERSION,
-  STEERING_RECONCILIATION_OPERATIONAL_FAILURE_SCHEMA_VERSION,
-  type SteeringReconciliationPendingInput, type SteeringReconciliationScope,
-  type SteeringReconciliationState } from "./steering-reconciliation-contract.js"
+  STEERING_RECONCILIATION_BRANCH_REPAIR_SCHEMA_VERSION, STEERING_RECONCILIATION_FAILED_BRANCH_REPAIR_SCHEMA_VERSION, STEERING_RECONCILIATION_OPERATIONAL_FAILURE_SCHEMA_VERSION,
+  type SteeringReconciliationPendingInput, type SteeringReconciliationScope, type SteeringReconciliationState } from "./steering-reconciliation-contract.js"
 import { lockTaskGraphScope } from "./task-graph-pg-state.js"
 import { taskGraphItemId } from "./task-graph-snapshot.js"
 import { readSteeringReconciliationHistory } from "./steering-reconciliation-history.js"
@@ -214,7 +212,9 @@ async function readSteeringReconciliationStateInternal(client: Client, scope: St
       || input.consumer.ordinal === stored.stepOrdinal && input.consumer.attempt > stored.stepAttempt)
       || expected.map(input => input.id).sort().join("\0") !== stored.receipt.steerInputIds.join("\0")) throw new Error("steering_reconciliation_receipt_incomplete")
     if (stored.receipt.decision === "revise" && expected.length > 0) latestUserRevision = { resultingRevision: stored.receipt.resultingRevision,
-      stepId: stored.receipt.stepId, inputThroughSequence: through, ...(expected.length === 1 ? { soleSteerSequence: expected[0]!.acceptedSequence } : {}),
+      stepId: stored.receipt.stepId, inputThroughSequence: through, decisionStepOrdinal: stored.stepOrdinal,
+      decisionStepAttempt: stored.stepAttempt, acceptedSteerInputs: [...expected].sort(compareInput).map(({ id, acceptedSequence }) => ({ id, acceptedSequence })),
+      ...(expected.length === 1 ? { soleSteerSequence: expected[0]!.acceptedSequence } : {}),
       ...(latestUserRevision ? { previousUserRevisionInputThroughSequence: latestUserRevision.inputThroughSequence } : {}) }
     expected.forEach(input => unresolved.delete(input.id))
   }
