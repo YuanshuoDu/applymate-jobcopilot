@@ -15,6 +15,12 @@ type Input = Readonly<{ scope: GraphIdentityScope; task: HistoricalFailureTask; 
 export type ConsumedTaskGraphFailureReport = Readonly<{ criterionIds: readonly string[]; report: TaskGraphVerificationReport }>
 
 export const SCOUT_SHARED_OUTPUT_BUDGET_DENIAL = "output_budget_exhausted"
+
+export function filterReplayedFailureReason(archived: unknown, authoritative: unknown): unknown {
+  const budgetDenial = SCOUT_SHARED_OUTPUT_BUDGET_DENIAL
+  return archived !== authoritative && (archived === budgetDenial || authoritative === budgetDenial) ? null : archived
+}
+
 // These reasons are only for re-reading a report already archived in a consumed wait.
 const HISTORICAL_FAILURE_REASONS = new Set([
   "child_resume_unavailable", "child_resume_evidence_unavailable", TASK_GRAPH_CHILD_DEADLINE_FAILURE_REASON,
