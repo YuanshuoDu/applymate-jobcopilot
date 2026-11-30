@@ -17,6 +17,7 @@ type Row = Record<string, unknown>
 type Pool = Readonly<{ connect(): Promise<pg.PoolClient> }>
 export type SponsorshipWaitTask = Pick<CoordinationTaskView,
   "id" | "userId" | "sessionId" | "turnId" | "rootTaskId" | "parentTaskId" | "role" | "taskType" | "status" | "attemptCount" | "context" | "result">
+export type BoundSponsorshipObservation = Readonly<{ jobId: string; observation: SponsorshipObservation }>
 const GUIDANCE = "Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source." as const
 const MAX_EXCERPT_BYTES = 1024
 const MAX_CANDIDATES = 50
@@ -65,6 +66,10 @@ function candidatesFrom(value: unknown): SponsorshipCandidate[] | null {
     return candidates.every(candidate => isCanonicalJobId(candidate.jobId))
       && new Set(candidates.map(candidate => candidate.jobId)).size === candidates.length ? candidates : null
   } catch { return null }
+}
+export function sponsorshipCandidateJobIds(task: SponsorshipWaitTask): readonly string[] | null {
+  if (!ordinaryScout(task)) return null
+  return candidatesFrom(task.result)?.map(candidate => candidate.jobId) ?? null
 }
 function receiptDigest(receipts: readonly SponsorshipReceipt[]): string {
   return sha([...receipts].map(receipt => ({
@@ -148,9 +153,9 @@ async function observeCandidate(client: Pick<pg.PoolClient, "query">, scope: Tas
   return parsed
 }
 
-/** Rebinds completed Scout evidence on a caller-owned tenant transaction. */
-export async function readSponsorshipWaitObservationsWithClient(client: Pick<pg.PoolClient, "query">,
-  task: SponsorshipWaitTask): Promise<readonly SponsorshipWaitObservation[] | undefined> {
+/** Returns the canonical verified observations, including ephemeral model-only source context. */
+export async function readSponsorshipTaskObservationsWithClient(client: Pick<pg.PoolClient, "query">,
+  task: SponsorshipWaitTask): Promise<readonly BoundSponsorshipObservation[] | undefined> {
   if (!ordinaryScout(task)) return undefined
   const candidates = candidatesFrom(task.result)
   if (!candidates || candidates.length === 0) return undefined
@@ -166,12 +171,18 @@ export async function readSponsorshipWaitObservationsWithClient(client: Pick<pg.
       await client.query("ROLLBACK TO SAVEPOINT sponsorship_wait_observations").catch(() => undefined)
       await client.query("RELEASE SAVEPOINT sponsorship_wait_observations").catch(() => undefined)
     }
-    return failureFrames(task, candidates, scope)
+    return failureObservations(candidates, scope)
   }
 }
 
+/** Public wait projection stays redacted and typed independently from model-only context. */
+export async function readSponsorshipWaitObservationsWithClient(client: Pick<pg.PoolClient, "query">,
+  task: SponsorshipWaitTask): Promise<readonly SponsorshipWaitObservation[] | undefined> {
+  return publicFrames(await readSponsorshipTaskObservationsWithClient(client, task))
+}
+
 async function readInTransaction(client: Pick<pg.PoolClient, "query">, task: SponsorshipWaitTask,
-  candidates: readonly SponsorshipCandidate[], scope: TaskGraphVerificationScope): Promise<readonly SponsorshipWaitObservation[]> {
+  candidates: readonly SponsorshipCandidate[], scope: TaskGraphVerificationScope): Promise<readonly BoundSponsorshipObservation[]> {
   const result = await client.query(`SELECT task."id", task."sessionId", task."turnId", task."rootTaskId", task."parentTaskId", task."role", task."taskType", task."status", task."attemptCount", task."result", task."context"
       FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
       JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
@@ -202,24 +213,22 @@ async function readInTransaction(client: Pick<pg.PoolClient, "query">, task: Spo
       || !exactSponsorshipRecord(call.input, ["jobId"]) || !isCanonicalJobId(record(call.input)?.jobId)
   })
   const pairs = receipts ? sponsorshipReceiptPairs(receipts, candidates) : new Map<string, SponsorshipReceipt[]>()
-  const observations: SponsorshipWaitObservation[] = [], archiveBudget = { used: 0 }
+  const observations: BoundSponsorshipObservation[] = [], archiveBudget = { used: 0 }
   for (const candidate of candidates) {
     const observation = await observeCandidate(client, scope, candidate, pairs.get(candidate.jobId) ?? [], invalidJobsGet, archiveBudget)
       ?? unavailable(scope, candidate, "invalid_receipt")
-    if (observation) observations.push({ jobId: candidate.jobId, sourceRef: "saved_job_listing",
-      observation: toSponsorshipObservationPublicFrame(observation), guidance: GUIDANCE })
+    if (observation) observations.push({ jobId: candidate.jobId, observation })
   }
   return observations
 }
 
-/** Pool wrapper preserves the original standalone behavior; the durable-wait lane owns its transaction. */
 export async function readSponsorshipWaitObservations(pool: Pool, task: CoordinationTaskView): Promise<readonly SponsorshipWaitObservation[] | undefined> {
   if (!ordinaryScout(task)) return undefined
   const candidates = candidatesFrom(task.result)
   if (!candidates || candidates.length === 0) return undefined
   const scope = scopeFromTask(task)
   let client: Awaited<ReturnType<Pool["connect"]>>
-  try { client = await pool.connect() } catch { return failureFrames(task, candidates, scope) }
+  try { client = await pool.connect() } catch { return publicFrames(failureObservations(candidates, scope)) ?? [] }
   let transactionOpen = false
   try {
     await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"); transactionOpen = true
@@ -229,14 +238,13 @@ export async function readSponsorshipWaitObservations(pool: Pool, task: Coordina
     return observations
   } catch {
     if (transactionOpen) await client.query("ROLLBACK").catch(() => undefined)
-    return failureFrames(task, candidates, scope)
+    return publicFrames(failureObservations(candidates, scope)) ?? []
   } finally { client.release() }
 }
 
-function failureFrames(task: SponsorshipWaitTask, candidates: readonly SponsorshipCandidate[], scope: TaskGraphVerificationScope): readonly SponsorshipWaitObservation[] {
-  return candidates.flatMap(candidate => {
-    const observation = unavailable(scope, candidate, "read_failed")
-    return observation ? [{ jobId: candidate.jobId, sourceRef: "saved_job_listing" as const,
-      observation: toSponsorshipObservationPublicFrame(observation), guidance: GUIDANCE }] : []
-  })
+function failureObservations(candidates: readonly SponsorshipCandidate[], scope: TaskGraphVerificationScope): readonly BoundSponsorshipObservation[] {
+  return candidates.flatMap(candidate => { const observation = unavailable(scope, candidate, "read_failed"); return observation ? [{ jobId: candidate.jobId, observation }] : [] })
+}
+function publicFrames(observations: readonly BoundSponsorshipObservation[] | undefined): readonly SponsorshipWaitObservation[] | undefined {
+  return observations?.map(({ jobId, observation }) => ({ jobId, sourceRef: "saved_job_listing", observation: toSponsorshipObservationPublicFrame(observation), guidance: GUIDANCE }))
 }
