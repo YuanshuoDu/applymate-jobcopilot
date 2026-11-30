@@ -3,8 +3,10 @@ import { createHash } from "node:crypto"
 import type pg from "pg"
 import { SPONSORSHIP_OBSERVATION_SCHEMA, parseSponsorshipObservation, sponsorshipRoleDigest, toSponsorshipObservationPublicFrame,
   type SponsorshipObservation, type SponsorshipObservationBinding, type SponsorshipObservationPublicFrame } from "./sponsorship-observation-contract.js"
-import { scheduledDraftJobMaterialDigest } from "./scheduled-draft-job-material.js"
-import { loadTaskGraphVerificationReceipts, type TaskGraphVerificationReceipts } from "./task-graph-pg-verification-receipts.js"
+import { jobSourceMaterialDigest } from "../tools/job-source-proof.js"
+import { loadTaskGraphSponsorshipReceipts, type TaskGraphVerificationReceipts } from "./task-graph-pg-verification-receipts.js"
+import { archivedSponsorshipJobGetByteCount, exactSponsorshipRecord, readSponsorshipSourceProofWithClient,
+  sponsorshipReceiptPairs, type SponsorshipCandidate, type SponsorshipReceipt } from "./sponsorship-source-proof-reader.js"
 import type { TaskGraphVerificationScope } from "./task-graph-pg-verification-receipt-validation.js"
 import { validateRoleResult } from "./role-results.js"
 import { createPostgresReadToolDataSource } from "../tools/read-data-source.js"
@@ -13,11 +15,12 @@ import type { CoordinationTaskView, SponsorshipWaitObservation } from "../tools/
 
 type Row = Record<string, unknown>
 type Pool = Readonly<{ connect(): Promise<pg.PoolClient> }>
-type Candidate = Readonly<{ jobId: string; source: string; url: string | null }>
-type Receipt = Readonly<{ call: Row; result: Row; callContent: Row; resultContent: Row; outcome: "completed" | "failed" }>
+export type SponsorshipWaitTask = Pick<CoordinationTaskView,
+  "id" | "userId" | "sessionId" | "turnId" | "rootTaskId" | "parentTaskId" | "role" | "taskType" | "status" | "attemptCount" | "context" | "result">
 const GUIDANCE = "Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source." as const
 const MAX_EXCERPT_BYTES = 1024
 const MAX_CANDIDATES = 50
+const MAX_ARCHIVED_BYTES_PER_READ = 2 * 1024 * 1024
 
 function record(value: unknown): Row | undefined {
   if (typeof value === "string") { try { return record(JSON.parse(value) as unknown) } catch { return undefined } }
@@ -41,18 +44,18 @@ function utf8Prefix(value: string, maxBytes: number): string {
   for (const character of value) { const next = Buffer.byteLength(character, "utf8"); if (size + next > maxBytes) break; result += character; size += next }
   return result
 }
-function ordinaryScout(task: CoordinationTaskView): boolean {
+function ordinaryScout(task: SponsorshipWaitTask): boolean {
   const context = record(task.context)
   return task.role === "scout" && task.taskType === "job_discovery" && task.status === "completed"
-    && typeof task.turnId === "string" && text(task.rootTaskId) && text(task.parentTaskId)
+    && text(task.userId) && text(task.id) && text(task.sessionId) && text(task.turnId) && text(task.rootTaskId) && text(task.parentTaskId)
     && Number.isSafeInteger(task.attemptCount) && task.attemptCount > 0 && !!context
     && !["selectedJobPreparation", "coverLetterBase", "writerReviewFeedback"].some(key => Object.hasOwn(context, key))
 }
-function scopeFromTask(task: CoordinationTaskView): TaskGraphVerificationScope {
+function scopeFromTask(task: SponsorshipWaitTask): TaskGraphVerificationScope {
   return { userId: task.userId, sessionId: task.sessionId, turnId: task.turnId!, rootTaskId: task.rootTaskId!,
     parentTaskId: task.parentTaskId!, taskId: task.id, attemptCount: task.attemptCount }
 }
-function candidatesFrom(value: unknown): Candidate[] | null {
+function candidatesFrom(value: unknown): SponsorshipCandidate[] | null {
   const envelope = record(value), structured = envelope && record(envelope.structuredResult)
   if (!structured) return null
   try {
@@ -63,37 +66,7 @@ function candidatesFrom(value: unknown): Candidate[] | null {
       && new Set(candidates.map(candidate => candidate.jobId)).size === candidates.length ? candidates : null
   } catch { return null }
 }
-function receiptPairs(receipts: TaskGraphVerificationReceipts, candidates: readonly Candidate[]): Map<string, Receipt[]> {
-  const candidateIds = new Set(candidates.map(item => item.jobId)), results = new Map<string, Row>()
-  for (const item of receipts.items) {
-    if (item.type !== "tool_result") continue
-    const content = record(item.content)
-    if (content && text(content.toolCallId)) results.set(content.toolCallId, item)
-  }
-  const byJob = new Map<string, Receipt[]>()
-  for (const item of receipts.items) {
-    if (item.type !== "tool_call") continue
-    const callContent = record(item.content), callId = callContent?.toolCallId
-    if (!callContent || !text(callId) || callContent.toolName !== "jobs.get") continue
-    const input = exactRecord(callContent.input, ["jobId"]), jobId = input?.jobId
-    if (typeof jobId !== "string" || !candidateIds.has(jobId)) continue
-    const result = results.get(callId), resultContent = result && record(result.content), outcome = receipts.outcomes.get(callId)
-    const list = byJob.get(jobId) ?? []
-    if (!result || !resultContent || (outcome !== "completed" && outcome !== "failed")) {
-      list.push({ call: item, result: result ?? {}, callContent, resultContent: resultContent ?? {}, outcome: "failed" })
-    } else list.push({ call: item, result, callContent, resultContent, outcome })
-    byJob.set(jobId, list)
-  }
-  return byJob
-}
-function exactRecord(value: unknown, keys: readonly string[]): Row | undefined {
-  const row = record(value)
-  if (!row) return undefined
-  const ownKeys = Reflect.ownKeys(row)
-  if (ownKeys.length !== keys.length || ownKeys.some(key => typeof key !== "string" || !keys.includes(key))) return undefined
-  return keys.every(key => Object.hasOwn(row, key)) ? row : undefined
-}
-function receiptDigest(receipts: readonly Receipt[]): string {
+function receiptDigest(receipts: readonly SponsorshipReceipt[]): string {
   return sha([...receipts].map(receipt => ({
     callItem: [receipt.call.id, receipt.call.revision], resultItem: [receipt.result.id, receipt.result.revision],
     stepId: receipt.call.stepId, attempt: receipt.call.attempt, ordinal: receipt.call.ordinal,
@@ -133,31 +106,41 @@ function sourceContext(job: Row) {
   return { source, sourceUrl, company, role, location,
     descriptionExcerpt: utf8Prefix(description, MAX_EXCERPT_BYTES), descriptionExcerptStartByte: 0 }
 }
-function unavailable(scope: TaskGraphVerificationScope, candidate: Candidate, reason: Extract<SponsorshipObservation, { status: "unavailable" }> ["reason"],
+function unavailable(scope: TaskGraphVerificationScope, candidate: SponsorshipCandidate, reason: Extract<SponsorshipObservation, { status: "unavailable" }> ["reason"],
   digest: string | null = null): SponsorshipObservation | null {
   return makeObservation(scope, candidate.jobId, "", "unavailable", reason, undefined, digest)
 }
-function observeCandidate(scope: TaskGraphVerificationScope, candidate: Candidate, calls: readonly Receipt[],
-  invalidJobsGet: boolean, currentJob: Row | null | undefined, readFailed: boolean): SponsorshipObservation | null {
+async function observeCandidate(client: Pick<pg.PoolClient, "query">, scope: TaskGraphVerificationScope,
+  candidate: SponsorshipCandidate, calls: readonly SponsorshipReceipt[], invalidJobsGet: boolean, archiveBudget: { used: number }): Promise<SponsorshipObservation | null> {
   if (calls.length > 1) return unavailable(scope, candidate, "duplicate_receipt", receiptDigest(calls))
   if (calls.length === 0) return invalidJobsGet ? unavailable(scope, candidate, "invalid_receipt")
     : makeObservation(scope, candidate.jobId, "", "not_checked")
   const proofDigest = receiptDigest(calls), receipt = calls[0]!, callInput = record(receipt.callContent.input)
-  if (!exactRecord(receipt.callContent, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
-    || !exactRecord(receipt.resultContent, ["toolCallId", "output", "errorCode"])
+  if (!exactSponsorshipRecord(receipt.callContent, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
+    || !exactSponsorshipRecord(receipt.resultContent, ["toolCallId", "output", "errorCode"])
     || receipt.outcome !== "completed" || receipt.callContent.status !== "completed" || receipt.callContent.toolVersion !== "1"
     || receipt.resultContent.errorCode !== null || !callInput || callInput.jobId !== candidate.jobId) return unavailable(scope, candidate, "read_failed", proofDigest)
-  const output = exactRecord(receipt.resultContent.output, ["job"]), job = output && record(output.job)
-  if (!job) return unavailable(scope, candidate, output?.job === null ? "source_missing" : "invalid_receipt", proofDigest)
-  if (job.id !== candidate.jobId) return unavailable(scope, candidate, "wrong_job", proofDigest)
-  if (readFailed) return unavailable(scope, candidate, "read_failed", proofDigest)
-  if (!currentJob) return unavailable(scope, candidate, "source_missing", proofDigest)
-  const recordedDigest = scheduledDraftJobMaterialDigest(job), currentDigest = scheduledDraftJobMaterialDigest(currentJob)
-  if (!recordedDigest || !currentDigest) return unavailable(scope, candidate, "invalid_receipt", proofDigest)
-  if (recordedDigest !== currentDigest) return unavailable(scope, candidate, "source_drift", proofDigest)
+  const output = exactSponsorshipRecord(receipt.resultContent.output, ["job"]), initialJob = output && record(output.job)
+  if (output?.job === null) return unavailable(scope, candidate, "source_missing", proofDigest)
+  if (initialJob && initialJob.id !== candidate.jobId) return unavailable(scope, candidate, "wrong_job", proofDigest)
+  const archiveBytes = archivedSponsorshipJobGetByteCount(receipt.resultContent.output)
+  if (archiveBytes !== null) {
+    if (archiveBudget.used + archiveBytes > MAX_ARCHIVED_BYTES_PER_READ) return unavailable(scope, candidate, "read_failed", proofDigest)
+    archiveBudget.used += archiveBytes
+  }
+  const source = await readSponsorshipSourceProofWithClient(client, scope, candidate.jobId, receipt)
+  if (!source) return unavailable(scope, candidate, "invalid_receipt", proofDigest)
+  const job = source.job
   if (typeof job.source !== "string" || !job.source.trim() || candidate.source !== job.source || candidate.url !== job.url
     || typeof job.url !== "string" || !text(job.company) || !text(job.role)) return unavailable(scope, candidate, "source_missing", proofDigest)
-  const materialBinding = binding(scope, candidate.jobId, sponsorshipRoleDigest(job.role), proofDigest, recordedDigest)
+  let currentJob: Row | null
+  try { currentJob = await createPostgresReadToolDataSource(client).getJob(scope.userId, candidate.jobId) as Row | null }
+  catch { return unavailable(scope, candidate, "read_failed", proofDigest) }
+  if (!currentJob) return unavailable(scope, candidate, "source_missing", proofDigest)
+  const currentDigest = jobSourceMaterialDigest(currentJob)
+  if (!currentDigest) return unavailable(scope, candidate, "invalid_receipt", proofDigest)
+  if (source.materialDigest !== currentDigest) return unavailable(scope, candidate, "source_drift", proofDigest)
+  const materialBinding = binding(scope, candidate.jobId, sponsorshipRoleDigest(job.role), proofDigest, `sha256:${source.materialDigest}`)
   const parsed = parseSponsorshipObservation({ schemaVersion: SPONSORSHIP_OBSERVATION_SCHEMA, status: "inconclusive",
     reason: "interpretation_unverified", binding: materialBinding, sourceContext: sourceContext(job) }, {
     binding: materialBinding, sourceContext: sourceContext(job), sourceFields: { description: typeof job.description === "string" ? job.description : null },
@@ -165,30 +148,43 @@ function observeCandidate(scope: TaskGraphVerificationScope, candidate: Candidat
   return parsed
 }
 
-/** Rebinds completed Scout evidence from durable receipts and current owner-scoped Job rows. */
-export async function readSponsorshipWaitObservations(pool: Pool, task: CoordinationTaskView): Promise<readonly SponsorshipWaitObservation[] | undefined> {
+/** Rebinds completed Scout evidence on a caller-owned tenant transaction. */
+export async function readSponsorshipWaitObservationsWithClient(client: Pick<pg.PoolClient, "query">,
+  task: SponsorshipWaitTask): Promise<readonly SponsorshipWaitObservation[] | undefined> {
   if (!ordinaryScout(task)) return undefined
   const candidates = candidatesFrom(task.result)
   if (!candidates || candidates.length === 0) return undefined
-  const requestedScope = scopeFromTask(task)
-  let client: Awaited<ReturnType<Pool["connect"]>>
-  try { client = await pool.connect() } catch { return failureFrames(task, candidates, "read_failed", requestedScope) }
-  let transactionOpen = false
-  let verifiedScope: TaskGraphVerificationScope | undefined = requestedScope
+  const scope = scopeFromTask(task)
+  let savepointOpen = false
   try {
-    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"); transactionOpen = true
-    await client.query("SELECT set_config('app.user_id', $1, true)", [task.userId])
-    const result = await client.query(`SELECT task."id", task."sessionId", task."turnId", task."rootTaskId", task."parentTaskId", task."role", task."taskType", task."status", task."attemptCount", task."result", task."context"
+    await client.query("SAVEPOINT sponsorship_wait_observations"); savepointOpen = true
+    const observations = await readInTransaction(client, task, candidates, scope)
+    await client.query("RELEASE SAVEPOINT sponsorship_wait_observations")
+    return observations
+  } catch {
+    if (savepointOpen) {
+      await client.query("ROLLBACK TO SAVEPOINT sponsorship_wait_observations").catch(() => undefined)
+      await client.query("RELEASE SAVEPOINT sponsorship_wait_observations").catch(() => undefined)
+    }
+    return failureFrames(task, candidates, scope)
+  }
+}
+
+async function readInTransaction(client: Pick<pg.PoolClient, "query">, task: SponsorshipWaitTask,
+  candidates: readonly SponsorshipCandidate[], scope: TaskGraphVerificationScope): Promise<readonly SponsorshipWaitObservation[]> {
+  const result = await client.query(`SELECT task."id", task."sessionId", task."turnId", task."rootTaskId", task."parentTaskId", task."role", task."taskType", task."status", task."attemptCount", task."result", task."context"
       FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
       JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
       WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4 AND task."parentTaskId" = $5
         AND session."userId" = $6 AND turn."userId" = $6 AND turn."rootTaskId" = $4
         AND task."role" = 'scout' AND task."taskType" = 'job_discovery' AND task."status" = 'completed' AND task."attemptCount" = $7`,
     [task.id, task.sessionId, task.turnId, task.rootTaskId, task.parentTaskId, task.userId, task.attemptCount])
-    const row = record(result.rows[0]), durableCandidates = row && candidatesFrom({ structuredResult: record(row.result)?.structuredResult })
-    if (!row || result.rows.length !== 1 || !durableCandidates || stableJson(durableCandidates) !== stableJson(candidates)) throw new Error("sponsorship_task_scope_invalid")
-    const scope = requestedScope
-    const count = await client.query(`SELECT COUNT(*) FILTER (WHERE item."type" = 'tool_call') AS "callCount", COUNT(*) FILTER (WHERE item."type" = 'tool_result') AS "resultCount"
+  const row = record(result.rows[0]), durableContext = record(row?.context)
+  const durableCandidates = row && candidatesFrom({ structuredResult: record(row.result)?.structuredResult })
+  if (!row || result.rows.length !== 1 || !durableContext || !durableCandidates
+    || ["selectedJobPreparation", "coverLetterBase", "writerReviewFeedback"].some(key => Object.hasOwn(durableContext, key))
+    || stableJson(durableCandidates) !== stableJson(candidates)) throw new Error("sponsorship_task_scope_invalid")
+  const count = await client.query(`SELECT COUNT(*) FILTER (WHERE item."type" = 'tool_call') AS "callCount", COUNT(*) FILTER (WHERE item."type" = 'tool_result') AS "resultCount"
       FROM "agent_items" AS item JOIN "agent_steps" AS step ON step."id" = item."stepId" AND step."sessionId" = item."sessionId" AND step."turnId" = item."turnId" AND step."taskId" = item."taskId"
       JOIN "sub_agent_tasks" AS task ON task."id" = item."taskId" AND task."sessionId" = item."sessionId" AND task."turnId" = item."turnId"
       JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
@@ -196,43 +192,50 @@ export async function readSponsorshipWaitObservations(pool: Pool, task: Coordina
       WHERE item."taskId" = $1 AND item."sessionId" = $2 AND item."turnId" = $3 AND item."type" IN ('tool_call','tool_result') AND step."attempt" = $4
         AND task."rootTaskId" = $5 AND task."parentTaskId" = $6 AND session."userId" = $7 AND turn."userId" = $7 AND turn."rootTaskId" = $5`,
     [scope.taskId, scope.sessionId, scope.turnId, scope.attemptCount, scope.rootTaskId, scope.parentTaskId, scope.userId])
-    const counts = record(count.rows[0]), callCount = Number(counts?.callCount ?? 0), resultCount = Number(counts?.resultCount ?? 0)
-    let receipts: TaskGraphVerificationReceipts | undefined
-    if (callCount > 0 || resultCount > 0) receipts = await loadTaskGraphVerificationReceipts(client, scope)
-    const allCalls = receipts?.items.filter(item => item.type === "tool_call" && record(item.content)?.toolName === "jobs.get") ?? []
-    const invalidJobsGet = allCalls.some(item => {
-      const call = record(item.content)
-      return !call || !exactRecord(call, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
-        || !exactRecord(call.input, ["jobId"]) || !isCanonicalJobId(record(call.input)?.jobId)
-    })
-    const pairs = receipts ? receiptPairs(receipts, candidates) : new Map<string, Receipt[]>()
-    const observations: SponsorshipWaitObservation[] = []
-    for (const candidate of candidates) {
-      const calls = pairs.get(candidate.jobId) ?? []
-      let currentJob: Row | null | undefined, readFailed = false
-      if (calls.length === 1 && calls[0]!.outcome === "completed" && record(calls[0]!.resultContent.output)?.job !== null) {
-        try { currentJob = await createPostgresReadToolDataSource(client).getJob(task.userId, candidate.jobId) as Row | null }
-        catch { readFailed = true }
-      }
-      const observation = observeCandidate(scope, candidate, calls, invalidJobsGet, currentJob, readFailed)
-        ?? unavailable(scope, candidate, "invalid_receipt")
-      if (!observation) continue
-      observations.push({ jobId: candidate.jobId, sourceRef: "saved_job_listing", observation: toSponsorshipObservationPublicFrame(observation), guidance: GUIDANCE })
-    }
+  const counts = record(count.rows[0]), callCount = Number(counts?.callCount ?? 0), resultCount = Number(counts?.resultCount ?? 0)
+  let receipts: TaskGraphVerificationReceipts | undefined
+  if (callCount > 0 || resultCount > 0) receipts = await loadTaskGraphSponsorshipReceipts(client, scope)
+  const allCalls = receipts?.items.filter(item => item.type === "tool_call" && record(item.content)?.toolName === "jobs.get") ?? []
+  const invalidJobsGet = allCalls.some(item => {
+    const call = record(item.content)
+    return !call || !exactSponsorshipRecord(call, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
+      || !exactSponsorshipRecord(call.input, ["jobId"]) || !isCanonicalJobId(record(call.input)?.jobId)
+  })
+  const pairs = receipts ? sponsorshipReceiptPairs(receipts, candidates) : new Map<string, SponsorshipReceipt[]>()
+  const observations: SponsorshipWaitObservation[] = [], archiveBudget = { used: 0 }
+  for (const candidate of candidates) {
+    const observation = await observeCandidate(client, scope, candidate, pairs.get(candidate.jobId) ?? [], invalidJobsGet, archiveBudget)
+      ?? unavailable(scope, candidate, "invalid_receipt")
+    if (observation) observations.push({ jobId: candidate.jobId, sourceRef: "saved_job_listing",
+      observation: toSponsorshipObservationPublicFrame(observation), guidance: GUIDANCE })
+  }
+  return observations
+}
+
+/** Pool wrapper preserves the original standalone behavior; the durable-wait lane owns its transaction. */
+export async function readSponsorshipWaitObservations(pool: Pool, task: CoordinationTaskView): Promise<readonly SponsorshipWaitObservation[] | undefined> {
+  if (!ordinaryScout(task)) return undefined
+  const candidates = candidatesFrom(task.result)
+  if (!candidates || candidates.length === 0) return undefined
+  const scope = scopeFromTask(task)
+  let client: Awaited<ReturnType<Pool["connect"]>>
+  try { client = await pool.connect() } catch { return failureFrames(task, candidates, scope) }
+  let transactionOpen = false
+  try {
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"); transactionOpen = true
+    await client.query("SELECT set_config('app.user_id', $1, true)", [task.userId])
+    const observations = await readSponsorshipWaitObservationsWithClient(client, task)
     await client.query("COMMIT"); transactionOpen = false
     return observations
   } catch {
     if (transactionOpen) await client.query("ROLLBACK").catch(() => undefined)
-    return verifiedScope ? failureFrames(task, candidates, "read_failed", verifiedScope) : undefined
+    return failureFrames(task, candidates, scope)
   } finally { client.release() }
 }
 
-function failureFrames(task: CoordinationTaskView, candidates: readonly Candidate[], reason: "read_failed",
-  verifiedScope?: TaskGraphVerificationScope): readonly SponsorshipWaitObservation[] {
-  const scope = verifiedScope ?? { userId: task.userId, sessionId: task.sessionId ?? "", turnId: task.turnId ?? "",
-    rootTaskId: task.rootTaskId ?? "", parentTaskId: task.parentTaskId ?? "", taskId: task.id, attemptCount: task.attemptCount }
+function failureFrames(task: SponsorshipWaitTask, candidates: readonly SponsorshipCandidate[], scope: TaskGraphVerificationScope): readonly SponsorshipWaitObservation[] {
   return candidates.flatMap(candidate => {
-    const observation = unavailable(scope, candidate, reason)
+    const observation = unavailable(scope, candidate, "read_failed")
     return observation ? [{ jobId: candidate.jobId, sourceRef: "saved_job_listing" as const,
       observation: toSponsorshipObservationPublicFrame(observation), guidance: GUIDANCE }] : []
   })
