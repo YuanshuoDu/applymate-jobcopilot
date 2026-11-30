@@ -73,7 +73,9 @@ import { parseStoredTaskGraphVerificationReport, TASK_GRAPH_EMPTY_ANALYST_VERIFI
 import { hasNoCurrentAttemptTaskGraphToolReceipts } from "./task-graph-empty-analyst-proof.js"
 import { rootRecoveryEligibility } from "./task-graph-pg-lifecycle.js"
 // @ts-expect-error Fixture-only JavaScript module has no declaration; Vitest resolves the import at runtime.
-import { objectiveTailorCorrectionReceiptStatus, objectiveTailorCorrectionRetryEligible, objectiveTailorWaveDiagnosticCode, objectiveTailorWaveIdentity, sourcePlan } from "./objective-tailor-wave-source.fixture.mjs"
+import { objectiveTailorCorrectionReceiptStatus, objectiveTailorWaveDiagnosticCode, objectiveTailorWaveIdentity, sourcePlan } from "./objective-tailor-wave-source.fixture.mjs"
+// @ts-expect-error Fixture-only JavaScript module has no declaration; Vitest resolves the import at runtime.
+import { createObjectiveTailorWaveModels, objectiveTailorCorrectionRetryEligible } from "./objective-tailor-wave-model.fixture.mjs"
 import { RUNNABLE_SESSION } from "../session-gate.js"
 import type { WorkerUsageSettlementInput } from "../../queue/ai-usage-bridge.js"
 import { readTaskGraphConfirmedLocationSteer } from "./task-graph-confirmed-location-steer.js"
@@ -5753,6 +5755,10 @@ function projectObjectiveTailorCorrectionWaitSnapshot(
       wrongFeedbackRejected: output.includes("TAILOR_WRONG_FEEDBACK_REJECTED"),
       correctionSlot2ReceiptAccepted: output.includes("TAILOR_CORRECTION_SLOT2_RECEIPT_ACCEPTED"),
       correctionSlot6Receipt: objectiveTailorSlot6ReceiptDiagnostic(output),
+      secondCorrectionEvidence: latestObjectiveTailorMarkerValue(output, "TAILOR_SECOND_CORRECTION_EVIDENCE ", new Set([
+        "current_graph_invalid", "frame_missing", "frame_envelope_invalid", "frame_revision_mismatch",
+        "frame_slots_invalid", "eligible_slot_count", "correction_pair_count",
+      ])),
       correctionsWaitReady: output.includes("TAILOR_CORRECTIONS_WAIT_READY"),
       rootStreamFailed: output.includes("TAILOR_ROOT_STREAM_FAILED"),
     },
@@ -7638,8 +7644,118 @@ describe("persisted TaskGraph wait scope", () => {
 })
 
 describe("compact TaskGraph wait failure diagnostics", () => {
+  it("selects the remaining correction from current verified outcomes, with at most one exact wait to refresh missing evidence", async () => {
+    const userId = "test-user", sessionId = "test-session", turnId = "test-turn", taskId = "test-root"
+    const sourceKeys = ["scout-greenhouse", "scout-lever", "scout-workday", "analyst-greenhouse-a",
+      "analyst-greenhouse-b", "analyst-lever", "analyst-workday"]
+    const previousSlot = "tailor-2", nextSlot = "tailor-7", revision = 12
+    const child = (id: string) => ({ taskId: id, status: "completed", readiness: "terminal" })
+    const pair = (id: string) => ({ writer: child(`writer-${id}`), reviewer: child(`reviewer-${id}`) })
+    const correction = {
+      writer: { taskId: "writer-corrected", status: "running", readiness: "active" },
+      reviewer: { taskId: "reviewer-corrected", status: "waiting", readiness: "waiting_for_dependencies" },
+    }
+    const slots = Array.from({ length: 8 }, (_, i) => {
+      const slotId = `tailor-${i + 1}`
+      return { slotId, sourceAnalystNodeKey: sourceKeys[3 + i % 4], initial: pair(slotId),
+        ...(slotId === previousSlot ? { effectivePair: "correction", correction } : { effectivePair: "initial" }) }
+    })
+    const graph = { kind: "task_graph_current", revision, nodes: sourceKeys.map(key => ({ key })), objectiveTailorWave: {
+      schemaVersion: "agent-harness.v2.objective-tailor-wave-view.v1", graphRevision: revision,
+      sourceNodeCount: sourceKeys.length, ordinaryPlanAppend: "closed", slots,
+    } }
+    const outcomes = { kind: "objective_tailor_wave_outcomes", schemaVersion: "agent-harness.v2.objective-tailor-wave-outcomes.v1",
+      graphRevision: revision, slots: slots.map(({ slotId, effectivePair }) => ({ slotId, effectivePair,
+        status: slotId === previousSlot ? "pending" : slotId === nextSlot ? "needs_revision" : "ready" })) }
+    const probeId = `p3-1336-wrong-feedback:${turnId}`, firstCorrectionId = `p3-1336-correct-slot-2:${turnId}`
+    const toolCall = (id: string, name: string, input: unknown) => ({
+      role: "assistant", content: [{ type: "tool_use", id, name, input }],
+    })
+    const toolResult = (toolUseId: string, value: unknown, isError = false) => ({
+      role: "tool", content: [{ type: "tool_result", toolUseId, content: JSON.stringify(value), isError }],
+    })
+    const observation = (value: unknown) => ({ role: "user", content: [{ type: "text",
+      text: `[harness context layer=tool_observation trust=UNTRUSTED_DATA source=tool_or_subagent]\n${JSON.stringify(value)}`,
+    }] })
+    const diagnostics: string[] = []
+    type WaitHistory = readonly (ReturnType<typeof toolCall> | ReturnType<typeof toolResult>)[]
+    const collect = async (frame: typeof outcomes | undefined, options: {
+      receiptWriter?: string; currentGraph?: typeof graph; waitHistory?: WaitHistory
+    } = {}) => {
+      const { receiptWriter = correction.writer.taskId, currentGraph = graph, waitHistory = [] } = options
+      const models = createObjectiveTailorWaveModels({ deps: {}, userId, sessionId, turnId,
+        mode: "resume", say: (line: string) => diagnostics.push(line), waitForCommand: async () => undefined })
+      const { adapter } = models.rootModel({ userId, state: { scope: { userId },
+        snapshot: { goal: { id: `turn-goal:${turnId}` } }, rootTaskId: taskId } })
+      const events: unknown[] = []
+      for await (const event of adapter.stream({ metadata: { userId, sessionId, turnId, taskId },
+        tools: [{ name: "agent.tailor", version: "2" }, { name: "agent.wait", version: "1" }], messages: [
+        toolCall("source-plan", "agent.plan", {}),
+        ...["wave-1", "wave-1-replay", "wave-2"].map(id => toolCall(id, "agent.tailor", {})),
+        toolCall(probeId, "agent.tailor", { expectedRevision: revision - 1, correctionSlotId: "tailor-1" }),
+        toolResult(probeId, { code: "objective_tailor_correction_stale" }, true),
+        toolCall(firstCorrectionId, "agent.tailor", { expectedRevision: revision - 1, correctionSlotId: previousSlot }),
+        toolResult(firstCorrectionId, { status: "accepted", revision,
+          nodes: [{ taskId: receiptWriter }, { taskId: correction.reviewer.taskId }], readyTaskIds: [receiptWriter] }),
+        ...waitHistory, observation(currentGraph), ...(frame ? [observation(frame)] : []),
+      ] })) events.push(event)
+      return events
+    }
+
+    const expectedCorrection = (expectedRevision: number) => [
+      { type: "tool_call_completed", callId: `p3-1336-correct-slot-7-attempt-1:${turnId}`, name: "agent.tailor",
+        arguments: { expectedRevision, correctionSlotId: nextSlot } },
+      { type: "completed", finishReason: "tool_calls" },
+    ]
+    await expect(collect(outcomes)).resolves.toEqual(expectedCorrection(revision))
+    await expect(collect({ ...outcomes, graphRevision: revision - 1 })).rejects.toThrow("fixture_root_stream_failed")
+    expect(diagnostics).toContain("TAILOR_SECOND_CORRECTION_EVIDENCE frame_revision_mismatch")
+    const waitKey = `p3-1336-first-correction-frame-wait:${turnId}:1`, waitCallId = `${waitKey}:call`
+    const taskIds = [correction.writer.taskId, correction.reviewer.taskId].sort()
+    const waitInput = { idempotencyKey: waitKey, taskIds, mode: "all", timeoutMs: 30_000 }
+    await expect(collect(undefined)).resolves.toEqual([
+      { type: "tool_call_completed", callId: waitCallId, name: "agent.wait", arguments: waitInput },
+      { type: "completed", finishReason: "tool_calls" },
+    ])
+    expect(diagnostics).toContain("TAILOR_SECOND_CORRECTION_EVIDENCE frame_missing")
+    const waitCall = toolCall(waitCallId, "agent.wait", waitInput)
+    const waitId = "wait-11111111-2222-4333-8444-555555555555", resolvedCallId = `wait:${waitId}`
+    const completedTasks = taskIds.map(taskId => ({ taskId, status: "completed" }))
+    const originalWait = [waitCall, toolResult(waitCallId, { status: "waiting", waitId, taskIds })]
+    const resolvedCall = toolCall(resolvedCallId, "agent.wait", { mode: "all", taskIds })
+    const resolvedResult = { status: "ready", waitId, targetTaskIds: taskIds, matchedTaskIds: taskIds, tasks: completedTasks }
+    const resumedWait = [...originalWait, resolvedCall, toolResult(resolvedCallId, resolvedResult)]
+    const settledRevision = revision + 4
+    const settledGraph = { ...graph, revision: settledRevision, objectiveTailorWave: { ...graph.objectiveTailorWave,
+      graphRevision: settledRevision, slots: slots.map(slot => slot.slotId === previousSlot ? {
+        ...slot, correction: { writer: child(correction.writer.taskId), reviewer: child(correction.reviewer.taskId) },
+      } : slot) } }
+    const refreshedFrame = { ...outcomes, graphRevision: settledRevision,
+      slots: outcomes.slots.map(slot => slot.slotId === previousSlot ? { ...slot, status: "ready" } : slot) }
+    const afterResume = { currentGraph: settledGraph, waitHistory: resumedWait }
+    await expect(collect(refreshedFrame, afterResume)).resolves.toEqual(expectedCorrection(settledRevision))
+    await expect(collect(refreshedFrame, { currentGraph: settledGraph, waitHistory: [
+      waitCall, toolResult(waitCallId, { ...resolvedResult, taskIds }),
+    ] })).resolves.toEqual(expectedCorrection(settledRevision))
+    await expect(collect(undefined, afterResume)).rejects.toThrow("fixture_root_stream_failed")
+    await expect(collect(outcomes, afterResume)).rejects.toThrow("fixture_root_stream_failed")
+    await expect(collect({ ...refreshedFrame, slots: refreshedFrame.slots.map(slot => slot.slotId === nextSlot
+      ? { ...slot, effectivePair: "correction" } : slot) }, afterResume)).rejects.toThrow("fixture_root_stream_failed")
+    expect(diagnostics).toContain("TAILOR_SECOND_CORRECTION_EVIDENCE frame_slots_invalid")
+    for (const waitHistory of [
+      originalWait, [...resumedWait, waitCall],
+      [...originalWait, resolvedCall, toolResult(resolvedCallId, { ...resolvedResult, status: "timed_out" })],
+      [...originalWait, resolvedCall, toolResult(resolvedCallId, { ...resolvedResult, waitId: "different-wait" })],
+      [...originalWait, resolvedCall, toolResult(resolvedCallId, { ...resolvedResult, targetTaskIds: ["different-task", taskIds[1]] })],
+    ]) await expect(collect(refreshedFrame, { currentGraph: settledGraph, waitHistory })).rejects.toThrow("fixture_root_stream_failed")
+    await expect(collect({ ...outcomes, slots: outcomes.slots.map(slot => slot.slotId === nextSlot
+      ? { ...slot, status: "ready" } : slot) })).rejects.toThrow("fixture_root_stream_failed")
+    expect(diagnostics).toContain("TAILOR_SECOND_CORRECTION_EVIDENCE eligible_slot_count")
+    await expect(collect(undefined, { receiptWriter: "different-writer" })).rejects.toThrow("fixture_root_stream_failed")
+  })
+
   it("retries only a newer revision mismatch for the exact correction slot and source", () => {
-    const call = { input: { correctionSlotId: "tailor-6", expectedRevision: 11 } }
+    const slotId = "tailor-7", call = { input: { correctionSlotId: slotId, expectedRevision: 11 } }
     const sourceKeys = ["scout-greenhouse", "scout-lever", "scout-workday", "analyst-greenhouse-a", "analyst-greenhouse-b", "analyst-lever", "analyst-workday"]
     const analystKeys = sourceKeys.filter(key => key.startsWith("analyst-")), graph = { revision: 12,
       nodes: sourceKeys.map(key => ({ key })), objectiveTailorWave: { slots: Array.from({ length: 8 }, (_, index) => ({
@@ -7647,24 +7763,26 @@ describe("compact TaskGraph wait failure diagnostics", () => {
         initial: { writer: { taskId: `writer-${index + 1}` }, reviewer: { taskId: `reviewer-${index + 1}` } },
         ...(index === 1 ? { correction: { writer: { taskId: "writer-correction-2" }, reviewer: { taskId: "reviewer-correction-2" } } } : {}),
       })) } }
-    const identity = objectiveTailorWaveIdentity(graph, sourceKeys, analystKeys, 8, "tailor-6")
+    const identity = objectiveTailorWaveIdentity(graph, sourceKeys, analystKeys, 8, slotId)
     expect(identity?.slots).toHaveLength(8)
     const denied = { error: true, value: { code: "revision_mismatch" } }
-    expect(objectiveTailorCorrectionRetryEligible(denied, call, graph, identity, identity, 1)).toBe(true)
-    expect(objectiveTailorCorrectionRetryEligible(denied, call, graph, identity, identity, 2)).toBe(true)
-    expect(objectiveTailorCorrectionRetryEligible(denied, call, graph, identity, identity, 0)).toBe(false)
-    expect(objectiveTailorCorrectionRetryEligible(denied, call, graph, identity, identity, 3)).toBe(false)
-    expect(objectiveTailorCorrectionRetryEligible(denied, call, { revision: 11 }, identity, identity, 1)).toBe(false)
-    expect(objectiveTailorCorrectionRetryEligible({ error: true, value: { code: "objective_tailor_correction_stale" } }, call, graph, identity, identity, 1)).toBe(false)
-    expect(objectiveTailorCorrectionRetryEligible(denied, { input: { ...call.input, correctionSlotId: "tailor-2" } }, graph, identity, identity, 1)).toBe(false)
-    expect(objectiveTailorCorrectionRetryEligible(denied, call, graph, identity, { ...identity, sourceKeys: ["other"] }, 1)).toBe(false)
-    const changedInitial = { ...graph, objectiveTailorWave: { slots: graph.objectiveTailorWave.slots.map(slot => slot.slotId === "tailor-6"
+    const canRetry = (...args: unknown[]) => objectiveTailorCorrectionRetryEligible(...args, slotId)
+    expect(canRetry(denied, call, graph, identity, identity, 1)).toBe(true)
+    expect(canRetry(denied, call, graph, identity, identity, 2)).toBe(true)
+    expect(canRetry(denied, call, graph, identity, identity, 0)).toBe(false)
+    expect(canRetry(denied, call, graph, identity, identity, 3)).toBe(false)
+    expect(canRetry(denied, call, { revision: 11 }, identity, identity, 1)).toBe(false)
+    expect(canRetry({ error: true, value: { code: "objective_tailor_correction_stale" } }, call, graph, identity, identity, 1)).toBe(false)
+    expect(canRetry(denied, { input: { ...call.input, correctionSlotId: "tailor-2" } }, graph, identity, identity, 1)).toBe(false)
+    expect(canRetry(denied, call, graph, undefined, identity, 1)).toBe(false)
+    expect(canRetry(denied, call, graph, identity, { ...identity, sourceKeys: ["other"] }, 1)).toBe(false)
+    const changedInitial = { ...graph, objectiveTailorWave: { slots: graph.objectiveTailorWave.slots.map(slot => slot.slotId === slotId
       ? { ...slot, initial: { ...slot.initial, writer: { taskId: "writer-changed" } } } : slot) } }
-    expect(objectiveTailorCorrectionRetryEligible(denied, call, graph, identity,
-      objectiveTailorWaveIdentity(changedInitial, sourceKeys, analystKeys, 8, "tailor-6"), 1)).toBe(false)
-    const alreadyCorrected = { ...graph, objectiveTailorWave: { slots: graph.objectiveTailorWave.slots.map(slot => slot.slotId === "tailor-6"
-      ? { ...slot, correction: { writer: { taskId: "writer-6c" }, reviewer: { taskId: "reviewer-6c" } } } : slot) } }
-    expect(objectiveTailorWaveIdentity(alreadyCorrected, sourceKeys, analystKeys, 8, "tailor-6")).toBeUndefined()
+    expect(canRetry(denied, call, graph, identity,
+      objectiveTailorWaveIdentity(changedInitial, sourceKeys, analystKeys, 8, slotId), 1)).toBe(false)
+    const alreadyCorrected = { ...graph, objectiveTailorWave: { slots: graph.objectiveTailorWave.slots.map(slot => slot.slotId === slotId
+      ? { ...slot, correction: { writer: { taskId: "writer-7c" }, reviewer: { taskId: "reviewer-7c" } } } : slot) } }
+    expect(objectiveTailorWaveIdentity(alreadyCorrected, sourceKeys, analystKeys, 8, slotId)).toBeUndefined()
   })
 
   it("classifies correction receipts without retaining private error details", () => {
@@ -7718,13 +7836,18 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     const projected = projectObjectiveTailorCorrectionWaitSnapshot(undefined, [
       "TAILOR_CORRECTION_SLOT2_RECEIPT_ACCEPTED", "TAILOR_ROOT_STREAM_FAILURE fixture_correction_receipt_invalid",
       "TAILOR_ROOT_STREAM_FAILURE synthetic-private-error-text",
+      "TAILOR_SECOND_CORRECTION_EVIDENCE synthetic-private-frame-value",
     ])
     expect(projected).toMatchObject({
       available: false,
-      stages: { correctionSlot2ReceiptAccepted: true, rootStreamFailed: false },
+      stages: { correctionSlot2ReceiptAccepted: true, rootStreamFailed: false, secondCorrectionEvidence: "other" },
       rootStreamFailureCode: "other",
     })
     expect(JSON.stringify(projected)).not.toContain("synthetic-private-error-text")
+    expect(JSON.stringify(projected)).not.toContain("synthetic-private-frame-value")
+    expect(record(projectObjectiveTailorCorrectionWaitSnapshot(undefined, [
+      "TAILOR_SECOND_CORRECTION_EVIDENCE frame_missing",
+    ]).stages)?.secondCorrectionEvidence).toBe("frame_missing")
     expect(projectObjectiveTailorCorrectionWaitSnapshot(undefined, [
       "TAILOR_ROOT_STREAM_FAILURE fixture_correction_receipt_invalid",
     ]).rootStreamFailureCode).toBe("fixture_correction_receipt_invalid")
@@ -22091,6 +22214,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         expectedWriterIds, `p3-1336-wave1-wait:${value.turnId}:`, 120_000)
       await waitForProcessLine(resumedWorker, "TAILOR_WAVE1_WAIT_READY", 120_000)
       await waitForProcessLine(resumedWorker, "TAILOR_WAVE2_WAIT_READY", 120_000)
+      const observedOutcomeMarker = await waitForProcessLine(resumedWorker, "TAILOR_WAVE2_VERIFIED_OUTCOMES_CONSUMED ", 120_000)
+      expect(observedOutcomeMarker).toMatch(/^TAILOR_WAVE2_VERIFIED_OUTCOMES_CONSUMED [1-9][0-9]* 8 2$/)
+      expect(resumedWorker.output.filter(line => line.startsWith("TAILOR_WAVE2_VERIFIED_OUTCOMES_CONSUMED "))).toHaveLength(1)
       await waitForProcessLine(resumedWorker, "TAILOR_WRONG_FEEDBACK_REJECTED", 120_000)
       await waitForObjectiveTailorCorrectionsReady(pool!, resumedWorker, value, rootTaskId)
       const finalMarker = await waitForProcessLine(resumedWorker, "TAILOR_FINAL_OUTCOME 6 2", 180_000)
@@ -22394,6 +22520,17 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         const phaseWaits = waits.rows.filter(wait => wait.idempotencyKey.startsWith(`p3-1336-${phase}:${value.turnId}:`))
         expect(phaseWaits.length > 0 && phaseWaits.some(wait => readyEvidence.get(wait.id) === true)).toBe(true)
       }
+      const refreshPrefix = `p3-1336-first-correction-frame-wait:${value.turnId}:`
+      const refreshKey = `${refreshPrefix}1`
+      const refreshWaits = waits.rows.filter(wait => wait.idempotencyKey.startsWith(refreshPrefix))
+      expect(refreshWaits).toHaveLength(Number(resumedWorker.output.includes("TAILOR_SECOND_CORRECTION_FRAME_WAIT_EMITTED")))
+      for (const wait of refreshWaits) {
+        const firstPair = pairFacts.find(slot => slot.correctionWriter && slot.correctionReviewer)
+        const targets = exactIds(wait.targetTaskIds)
+        expect(wait.idempotencyKey).toBe(refreshKey)
+        expect(targets).toEqual([firstPair?.correctionWriter, firstPair?.correctionReviewer].sort())
+        expect(readyEvidence.get(wait.id)).toBe(true)
+      }
       const recoveredWave1Wait = waits.rows.find(wait => wait.id === firstWait.id)
       const otherWave1Waits = waits.rows.filter(wait => wait.id !== firstWait.id
         && wait.idempotencyKey.startsWith(`p3-1336-wave1-wait:${value.turnId}:`))
@@ -22442,7 +22579,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         && recoveredWave1Wait.consumedAt instanceof Date && waitStateValid.get(firstWait.id) === true
         && (recoveredWave1Wait.status !== "timed_out" || laterReadyWave1Wait !== undefined)
       expect(firstWaitRecovered, `Objective Tailor first wait recovery: ${JSON.stringify(firstWaitDiagnostic)}`).toBe(true)
-      expect(waits.rows.every(wait => /^p3-1336-(?:wave-source|wave-analyst|wave1|wave2|corrections)-wait:[^:]+:[1-9][0-9]*$/.test(wait.idempotencyKey)
+      expect(waits.rows.every(wait =>
+        (wait.idempotencyKey === refreshKey
+          || /^p3-1336-(?:wave-source|wave-analyst|wave1|wave2|corrections)-wait:[^:]+:[1-9][0-9]*$/.test(wait.idempotencyKey))
         && waitStateValid.get(wait.id) === true)).toBe(true)
       const applicationEffects = await pool!.query<{ applicationTasks: string; approvals: string; submissions: string }>(
         `SELECT (SELECT COUNT(*)::text FROM application_tasks WHERE "userId" = $1 AND "jobId" = ANY($2::text[])) AS "applicationTasks",
