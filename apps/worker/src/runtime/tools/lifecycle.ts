@@ -15,16 +15,14 @@ import { prepareScoutResultsOutput } from "./scout-results-output-redaction.js"
 import { prepareTaskGraphRetirementLifecycleOutput } from "./task-graph-retirement-output-redaction.js"
 import { ToolExecutionError, type ToolLifecycleFailure, type ToolLifecyclePayload } from "./types.js"
 import { isTaskGraphResultPageLike, prepareAgentListLifecycleInput, prepareTaskGraphResultPageOutput } from "./task-graph-result-page-redaction.js"
+import { prepareAgentListLifecycleOutput } from "./agent-list-output-redaction.js"
 
 export type ToolLifecyclePhase = "started" | "progress" | "completed" | "failed" | "cancelled"
-export type DiscoveryAttemptLifecycleEvent =
-  | Readonly<{ call: LifecycleCall; phase: "started" }>
+export type DiscoveryAttemptLifecycleEvent = Readonly<{ call: LifecycleCall; phase: "started" }>
   | Readonly<{ call: LifecycleCall; phase: "completed" | "failed" | "cancelled"; output: unknown }>
 export interface ToolLifecycleEvent {
-  readonly phase: ToolLifecyclePhase
-  readonly eventType: string
-  readonly item: ToolCallItem | ToolResultItem
-  readonly payload: ToolLifecyclePayload
+  readonly phase: ToolLifecyclePhase; readonly eventType: string
+  readonly item: ToolCallItem | ToolResultItem; readonly payload: ToolLifecyclePayload
 }
 export interface ToolLifecycleSink {
   append(event: ToolLifecycleEvent): Promise<void>
@@ -151,6 +149,9 @@ export class ToolLifecycle {
     if (call.toolName === "agent.list" && (pageCall || isTaskGraphResultPageLike(output))) {
       try { prepared = prepareTaskGraphResultPageOutput(output) }
       catch { throw new ToolExecutionError("task_graph_result_page_invalid", "TaskGraph result page is invalid") }
+    } else if (call.toolName === "agent.list") {
+      try { prepared = prepareAgentListLifecycleOutput(output, call) }
+      catch { throw new ToolExecutionError("agent_list_output_invalid", "Agent list output is invalid") }
     } else if (call.toolName === "agent.plan" || call.toolName === "agent.tailor") {
       try {
         prepared = prepareTaskGraphPlanReceipt(output)
