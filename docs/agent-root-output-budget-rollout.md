@@ -8,13 +8,13 @@ The Web and Worker services may set `AGENT_ROOT_MAX_OUTPUT_TOKENS` to a non-nega
 
 Every current execution-Turn creation path reads that setting only when it creates a new Turn:
 
-- `commands/transaction.ts:createRootTurn` covers command-started Root Turns, including objective and selected-job preparation.
+- `commands/transaction.ts:createRootTurn` covers command-started Root Turns, including objective and selected-job preparation, initial application fill, and a fresh fill-for-review pass after the user confirms an uncertain submission was not received.
 - `session/v2-turn.ts:ensureV2TurnInTransaction` covers compatibility/API Turns created after the session has no active Turn.
 - `automation-session.ts:ensureAutomationTurn` covers newly queued manual and scheduled automation Turns.
 - `turn-engine-terminal-commit.ts:promoteFollowUp` covers a newly queued successor Turn when an accepted follow-up must move off a completed Turn. It reads the Worker server setting inside the same fenced completion transaction before any terminal writes; an invalid setting rolls the transaction back.
 - `agent-fork-service.ts` copies old Turns only as non-executing history, with no Root link, lease, or dispatch; those copies remain unchanged. A fork edit creates a separate executing Turn through `createRootTurn` and receives the current setting.
 
-Reusing an active Turn leaves its persisted snapshot unchanged. A retry reads the failed predecessor's whole `budgetSnapshot` under the existing owner/session/Turn query and copies it to the successor, even if the Web setting changed or is now invalid. The Worker-promoted follow-up is a new Turn and reads its current server setting; it does not inherit the completed Turn's consumed budget. Historical Turns are not backfilled or rewritten. The Worker copies a newly created Turn's snapshot to its Root Task; the existing v1 reservation protocol then shares that Root capacity across Root and child provider calls. Nested Scout admission remains fail-closed until a real disposable Worker-to-Web shared-budget witness passes.
+Reusing an active Turn leaves its persisted snapshot unchanged. Generic Turn retry, explicit application-fill retry, and application-fill resume after persisted answers copy the predecessor's whole `budgetSnapshot` scoped to the same owner and session, even if the Web setting changed or is now invalid. A Worker-promoted follow-up starts a new Turn with the current Worker setting. Historical Turns keep their snapshots. The Worker copies a newly created Turn's snapshot to its Root Task; the existing v1 reservation protocol then shares that Root capacity across Root and child provider calls. Nested Scout admission remains fail-closed until a real disposable Worker-to-Web shared-budget witness passes.
 
 ## Compatibility matrix
 
