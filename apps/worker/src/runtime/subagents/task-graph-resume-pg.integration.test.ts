@@ -42,6 +42,7 @@ import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
 import { claimTurnLease, parseTurnJobPayload, releaseTurnLease, type TurnLease } from "../turns/lease.js"
 import { turnJobId } from "../turns/recovery-scanner.js"
 import { loadCanonicalTurnState } from "../canonical-turn-state.js"
+import { resolveRootTaskVerificationRequirements } from "../context/root-task-objective.js"
 import { loadTaskGraphCurrentObservation, mergeTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
 import { createPgInputClaimStore } from "../context/input-claim-store.js"
 import { createPgContextOwnerFence, StepContextBuilder } from "../context/step-context-builder.js"
@@ -57,11 +58,13 @@ import { NESTED_SCOUT_PROFILE_MARKER, templatesForInteractiveScoutDelegation } f
 import { TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
 import { ROLE_RESULT_SCHEMA, RoleResultValidationError, validateRoleResult, type StructuredRoleResult } from "./role-results.js"
 import { createObservedEvidenceIndex, parseAndBindStructuredResult, recordReadToolOutput } from "./child-evidence.js"
-import { parseTaskGraphVerificationReport, TASK_GRAPH_RESULT_PROJECTION_SCHEMA } from "./task-graph-command-port.js"
+import { parseTaskGraphVerificationReport, TASK_GRAPH_RESULT_PROJECTION_SCHEMA, type TaskGraphCommandPort, type TaskGraphExecutionScope, type TaskGraphScheduleReceipt } from "./task-graph-command-port.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2 } from "../planning/task-graph-verification.js"
 import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "./task-graph-pg-verification.js"
 import { projectValidatedRoleResult } from "./task-graph-result-projection.js"
 import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.js"
+import { scheduleTaskGraph } from "./pg-task-graph-command-port-schedule.js"
+import { appendObjectiveTailorWithClient, readObjectiveTailorCatalogWithClient } from "./pg-task-graph-objective-tailor.js"
 import { PgSubagentTaskStore } from "./pg-store.js"
 import { defaultSubagentPolicy, parseSubagentJobPayload, type SubagentLease, type SubagentTaskRecord } from "./types.js"
 import { subagentDispatchJobId } from "./dispatch-identity.js"
@@ -3948,6 +3951,140 @@ function objectiveTailorCandidateFromRequest(request: HarnessModelRequest): { gr
     throw new Error("Objective Tailor current candidate catalog was unavailable")
   }
   return { graphRevision: Number(catalog.graphRevision), candidateRef: candidate.candidateRef }
+}
+
+type AppendObjectiveTailor = NonNullable<TaskGraphCommandPort["appendObjectiveTailor"]>
+type ObjectiveTailorRequest = Parameters<AppendObjectiveTailor>[0]
+
+async function objectiveTailorAdmissionState(client: Pick<PoolClient, "query">, scope: TaskGraphExecutionScope) {
+  const result = await client.query<{
+    revision: number; graph: string; nodes: number; children: number; pairChildren: number; proposals: number; dispatches: number;
+    artifactVersions: number; reviews: number; applicationTasks: number; approvals: number; submissions: number; applicationCalls: number;
+  }>(`WITH children AS (
+      SELECT task."role" FROM "sub_agent_tasks" AS task
+      WHERE task."sessionId" = $1 AND task."turnId" = $2 AND task."rootTaskId" = $4 AND task."parentTaskId" = $4
+    )
+    SELECT graph."revision", md5(graph."content"::text) AS graph, jsonb_array_length(graph."content"->'nodes') AS nodes,
+      (SELECT COUNT(*)::int FROM children) AS children,
+      (SELECT COUNT(*)::int FROM children WHERE "role" IN ('writer', 'reviewer')) AS "pairChildren",
+      (SELECT COUNT(*)::int FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $4
+        AND "itemId" = graph."id" AND "payload"->>'kind' = 'proposal') AS proposals,
+      (SELECT COUNT(*)::int FROM "agent_outbox" WHERE "aggregateId" = $1 AND "topic" = 'agent.subagent.dispatch') AS dispatches,
+      (SELECT COUNT(*)::int FROM "agent_artifact_version" WHERE "sessionId" = $1 AND "userId" = $3) AS "artifactVersions",
+      (SELECT COUNT(*)::int FROM "agent_artifact_review" WHERE "sessionId" = $1 AND "userId" = $3) AS reviews,
+      (SELECT COUNT(*)::int FROM application_tasks WHERE "userId" = $3) AS "applicationTasks",
+      (SELECT COUNT(*)::int FROM "agent_approvals" WHERE "sessionId" = $1 AND "turnId" = $2 AND "userId" = $3) AS approvals,
+      (SELECT COUNT(*)::int FROM submission_attempt WHERE "userId" = $3) AS submissions,
+      (SELECT COUNT(*)::int FROM "agent_items" WHERE "sessionId" = $1 AND "turnId" = $2
+        AND "type" = 'tool_call' AND "content"->>'toolName' LIKE '%application%') AS "applicationCalls"
+    FROM "agent_items" AS graph
+    JOIN "agent_turns" AS turn ON turn."id" = graph."turnId" AND turn."sessionId" = graph."sessionId" AND turn."rootTaskId" = graph."taskId"
+    JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+    WHERE graph."sessionId" = $1 AND graph."turnId" = $2 AND turn."userId" = $3
+      AND graph."taskId" = $4 AND graph."id" = $5 AND graph."type" = 'task_graph'`,
+  [scope.sessionId, scope.turnId, scope.userId, scope.rootTaskId, taskGraphItemId(scope.rootTaskId)])
+  if (result.rows.length !== 1) throw new Error("Objective Tailor admission graph was not owned and unique")
+  return result.rows[0]!
+}
+
+function differentTailorReference(candidateRef: string): string {
+  return candidateRef.slice(0, -1) + (candidateRef.endsWith("0") ? "1" : "0")
+}
+
+async function checkObjectiveTailorDenials(pool: Pool, input: ObjectiveTailorRequest, jobId: string, analystTaskId: string): Promise<void> {
+  const { scope } = input
+  const client = await pool.connect()
+  try {
+    await client.query("BEGIN")
+    await client.query(`SELECT set_config('app.user_id', $1, true)`, [scope.userId])
+    const deny = async (label: string, request: ObjectiveTailorRequest,
+      failure: Readonly<{ code: string; currentRevision?: number } | { message: string }>) => {
+      const before = await objectiveTailorAdmissionState(client, scope)
+      expect(before.pairChildren, label).toBe(0)
+      await expect(appendObjectiveTailorWithClient(client, request), label).rejects.toMatchObject(failure)
+      expect(await objectiveTailorAdmissionState(client, scope), label).toEqual(before)
+    }
+    // Keep each counterexample isolated on the same live lease and exact persisted proof.
+    const probe = async (run: () => Promise<void>) => {
+      await client.query("SAVEPOINT tailor_denial")
+      try { await run() }
+      finally {
+        await client.query("ROLLBACK TO SAVEPOINT tailor_denial")
+        await client.query("RELEASE SAVEPOINT tailor_denial")
+      }
+    }
+    expect(input.expectedRevision).toBeGreaterThan(1)
+    await deny("stale graph", { ...input, expectedRevision: input.expectedRevision - 1 },
+      { code: "revision_mismatch", currentRevision: input.expectedRevision })
+    await deny("forged candidate", { ...input, candidateRef: differentTailorReference(input.candidateRef) },
+      { code: "objective_tailor_candidate_stale" })
+    await probe(async () => {
+      const changed = await client.query(`UPDATE "Job" SET "description" = "description" || ' changed after selection'
+        WHERE "id" = $1 AND "userId" = $2 AND "description" IS NOT NULL`, [jobId, scope.userId])
+      expect(changed.rowCount).toBe(1)
+      await deny("stale Job source", input, { code: "objective_tailor_candidate_stale" })
+    })
+    await probe(async () => {
+      const corrupted = await client.query(`UPDATE "sub_agent_tasks"
+        SET "result" = jsonb_set("result", '{taskGraphVerificationReport,resultDigest}', to_jsonb($5::text), false)
+        WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4 AND "parentTaskId" = $4
+          AND "role" = 'analyst' AND "status" = 'completed' AND "result"#>>'{taskGraphVerificationReport,resultDigest}' <> $5`,
+      [analystTaskId, scope.sessionId, scope.turnId, scope.rootTaskId, "0".repeat(64)])
+      expect(corrupted.rowCount).toBe(1)
+      await deny("wrong persisted Analyst proof", input, { message: "task_graph_verification_report_invalid" })
+    })
+    await probe(async () => {
+      // The typed graph reserves one repair slot. Six existing nodes leave one ordinary slot for a two-node pair.
+      const turn = await client.query<{ input: unknown }>(`SELECT "input" FROM "agent_turns"
+        WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "rootTaskId" = $4`,
+      [scope.turnId, scope.sessionId, scope.userId, scope.rootTaskId])
+      expect(turn.rows).toHaveLength(1)
+      const extraNodes = Array.from({ length: TASK_GRAPH_LIMITS.maxNodes - 4 }, (_, index) => ({
+        key: `tailor-capacity-${index + 1}`, templateId: "scout", goal: "Reserve an ordinary fixture node",
+        dependsOn: [], successCriteria: ["Return an observed candidate"], verification: SCOUT_VERIFICATION,
+      }))
+      const expanded = await scheduleTaskGraph(client, { scope, templates: TASK_GRAPH_TEMPLATES,
+        proposal: { expectedRevision: input.expectedRevision, nodes: extraNodes },
+        verificationRequirements: resolveRootTaskVerificationRequirements(turn.rows[0]!.input) })
+      expect(expanded.status).toBe("accepted")
+      expect(expanded.nodes).toHaveLength(extraNodes.length)
+      // These supplemental children occupy slots only. They never run and have no verification evidence.
+      const closed = await client.query(`UPDATE "sub_agent_tasks" SET "status" = 'closed',
+        "closedAt" = CURRENT_TIMESTAMP, "completedAt" = CURRENT_TIMESTAMP, "updatedAt" = CURRENT_TIMESTAMP
+        WHERE "id" = ANY($1::text[]) AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4 AND "parentTaskId" = $4
+          AND "status" = 'queued' AND "attemptCount" = 0 AND "result" IS NULL`,
+      [expanded.nodes.map(node => node.taskId), scope.sessionId, scope.turnId, scope.rootTaskId])
+      expect(closed.rowCount).toBe(extraNodes.length)
+      const state = await objectiveTailorAdmissionState(client, scope)
+      expect(state.nodes).toBe(TASK_GRAPH_LIMITS.maxNodes - 2)
+      expect(state.children).toBe(state.nodes)
+      const catalog = await readObjectiveTailorCatalogWithClient(client, scope)
+      if (!catalog || catalog.candidates.length !== 1 || catalog.graphRevision !== state.revision) {
+        throw new Error("Capacity fixture lost its current verified candidate")
+      }
+      await deny("stale catalog after real graph expansion", input, { code: "idempotency_conflict" })
+      await deny("one ordinary slot", { ...input, expectedRevision: catalog.graphRevision,
+        candidateRef: catalog.candidates[0]!.candidateRef }, { code: "node_limit" })
+    })
+  } finally {
+    try { await client.query("ROLLBACK") } finally { client.release() }
+  }
+}
+
+async function checkObjectiveTailorReplay(pool: Pool, append: AppendObjectiveTailor, input: ObjectiveTailorRequest,
+  before: Awaited<ReturnType<typeof objectiveTailorAdmissionState>>, receipt: TaskGraphScheduleReceipt): Promise<void> {
+  const after = await objectiveTailorAdmissionState(pool, input.scope)
+  expect(receipt.status).toBe("accepted")
+  expect(after).toEqual({ ...before, graph: after.graph, revision: input.expectedRevision + 1,
+    nodes: before.nodes + 2, children: before.children + 2, pairChildren: 2, proposals: before.proposals + 1, dispatches: before.dispatches + 1 })
+  expect(after.graph).not.toBe(before.graph)
+  await expect(append(input)).resolves.toEqual({ ...receipt, status: "duplicate" })
+  expect(await objectiveTailorAdmissionState(pool, input.scope)).toEqual(after)
+  await expect(append({ ...input, candidateRef: differentTailorReference(input.candidateRef) }))
+    .rejects.toMatchObject({ code: "idempotency_conflict" })
+  expect(await objectiveTailorAdmissionState(pool, input.scope)).toEqual(after)
+  await expect(append({ ...input, expectedRevision: receipt.revision })).rejects.toMatchObject({ code: "objective_tailor_candidate_stale" })
+  expect(await objectiveTailorAdmissionState(pool, input.scope)).toEqual(after)
 }
 
 function childRuntimeContextFromRequest(request: HarnessModelRequest): RecordValue {
@@ -10111,6 +10248,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   const scoutUnionOwner = fixture()
   const objectiveScoutAuthorityOwner = fixture()
   const objectiveAnalystAuthorityOwner = fixture()
+  const objectiveTailorDenialOwner = fixture()
   const objectiveFindingPartitionOwner = fixture()
   const objectiveEmptySearchOwner = fixture()
   const emptyAnalystOwner = fixture()
@@ -10221,7 +10359,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       successiveReplanOwner, successiveReplanProcessOwner, leaseRecoveryOwner,
       coverageRepairOwner, scoutUnionOwner, emptyAnalystOwner, emptyAnalystOrphanOwner, emptyAnalystCurrentReceiptOwner,
       emptyAnalystMutationOwner, rootRecoveryScanOwner, archivedWaitOwner, objectiveScoutAuthorityOwner,
-      objectiveAnalystAuthorityOwner, objectiveFindingPartitionOwner, objectiveEmptySearchOwner]
+      objectiveAnalystAuthorityOwner, objectiveTailorDenialOwner, objectiveFindingPartitionOwner, objectiveEmptySearchOwner]
     const allFixtureWorkersExited = [...fixtureProcessChildren].every(processFixtureExited)
     if (!allFixtureWorkersExited) cleanupFailures.push("fixture process Workers are not proven exited; queue cleanup was refused")
     let ownerRowsMayBeDeleted = false
@@ -25436,8 +25574,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       releaseScoutExecution.resolve()
     }
   }, 60_000)
-  it("runs ObjectiveStart through verified Analyst evidence and a production Tailor Writer/Reviewer pair", async () => {
-    const value = objectiveAnalystAuthorityOwner
+  async function runObjectiveTailorAcceptance(value: Fixture, checkDenials = false) {
     const analystResultBytes = 8_098
     const [workerQueue, canonical, subagentQueue, commandPortModule] = await Promise.all([
       import("../../queue/production-bootstrap.js"), import("../canonical-turn-runtime.js"),
@@ -25516,6 +25653,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const releaseScoutResult = deferredSignal<void>()
     const analystDispatched = deferredSignal<string>()
     const analystReadObserved = deferredSignal<string>()
+    const denialProof = deferredSignal<{ passed: true } | { failure: unknown }>()
+    let denialWriterTaskId: string | undefined
+    let denialStage = "awaiting_command"
     let targetRootTaskId: string | null = null
     let expectedAnalystTaskId: string | null = null
     let expectedWriterTaskId: string | null = null
@@ -25538,11 +25678,34 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       appendObjectiveTailor: async (input: Parameters<typeof appendObjectiveTailor>[0]) => {
         tailorCommandDiagnostic.entered = true
         try {
+          if (checkDenials) {
+            denialStage = "pausing_consumer"
+            const childWorker = bootstrap?.subagents?.queue.worker
+            if (!childWorker || !expectedAnalystTaskId) throw new Error("Objective Tailor denial fixture did not own its worker and Analyst")
+            // Freeze only this fixture's local consumer after the actual Analyst has completed.
+            await childWorker.pause(true)
+            const before = await objectiveTailorAdmissionState(pool!, input.scope)
+            expect(before).toMatchObject({ revision: input.expectedRevision, nodes: 2, children: 2, pairChildren: 0,
+              proposals: 1, dispatches: 2, artifactVersions: 0, reviews: 0, applicationTasks: 0, approvals: 0,
+              submissions: 0, applicationCalls: 0 })
+            denialStage = "checking_denials"
+            await checkObjectiveTailorDenials(pool!, input, jobId, expectedAnalystTaskId)
+            expect(await objectiveTailorAdmissionState(pool!, input.scope)).toEqual(before)
+            denialStage = "committing_control_pair"
+            const receipt = await appendObjectiveTailor(input)
+            denialWriterTaskId = receipt.readyTaskIds[0]
+            denialStage = "reading_committed_replay"
+            await checkObjectiveTailorReplay(pool!, appendObjectiveTailor, input, before, receipt)
+            tailorCommandDiagnostic.returned = true
+            denialProof.resolve({ passed: true })
+            return receipt
+          }
           const receipt = await appendObjectiveTailor(input)
           tailorCommandDiagnostic.returned = true
           return receipt
         } catch (error) {
           tailorCommandDiagnostic.failureCategory = objectiveTailorCommandFailureCategory(error)
+          if (checkDenials) denialProof.resolve({ failure: error })
           throw error
         }
       },
@@ -25723,6 +25886,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               return
             }
             if (rootModelStage === "pair_wait") {
+              if (checkDenials) {
+                // The separate success case executes the pair. Keep this Root alive until the test shuts down its Worker.
+                await new Promise<void>(resolve => {
+                  if (request.signal.aborted) resolve()
+                  else request.signal.addEventListener("abort", () => resolve(), { once: true })
+                })
+                return
+              }
               rootFinalDiagnosticStage = "pair_wait_request_received"
               const candidateRef = expectedCandidateRef
               const candidateRevision = expectedCandidateRevision
@@ -26113,6 +26284,12 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       releaseScoutResult.resolve()
       expect(await withinIntegrationDeadline(analystDispatched.promise, "Validated Scout did not release the Analyst", 30_000)).toBe(analystTaskId)
       expect(await withinIntegrationDeadline(analystReadObserved.promise, "Analyst did not read the bound Scout job", 30_000)).toBe(analystTaskId)
+      if (checkDenials) {
+        const proof = await withinIntegrationDeadline(denialProof.promise, "Objective Tailor admission decisions were not observed", 30_000)
+          .catch(() => { throw new Error(`Objective Tailor denial fixture did not settle at ${rootFinalDiagnosticStage}/${denialStage}`) })
+        if ("failure" in proof) throw proof.failure
+        return
+      }
       try {
         await waitForTurnStatus(pool!, value.turnId, "completed", 75_000, pairWaitCallId)
       } catch (error) {
@@ -26270,8 +26447,24 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(finalResponse.summary).toContain("analyzed jobs: 1")
     } finally {
       releaseScoutResult.resolve()
+      if (checkDenials) {
+        try {
+          if (denialWriterTaskId) {
+            await new PgSubagentTaskStore(pool!).close({ taskId: denialWriterTaskId, sessionId: value.sessionId, now: new Date() })
+          }
+        } finally {
+          await pool!.query(`UPDATE "agent_sessions" SET "status" = 'aborted', "updatedAt" = CURRENT_TIMESTAMP
+            WHERE "id" = $1 AND "userId" = $2`, [value.sessionId, value.userId])
+        }
+      }
     }
-  }, 120_000)
+  }
+
+  it("runs ObjectiveStart through verified Analyst evidence and a production Tailor Writer/Reviewer pair",
+    () => runObjectiveTailorAcceptance(objectiveAnalystAuthorityOwner), 120_000)
+
+  it("denies stale Objective Tailor proof and full ordinary capacity and replays one persisted pair",
+    () => runObjectiveTailorAcceptance(objectiveTailorDenialOwner, true), 120_000)
 
   it("aggregates distinct findings across Analysts and recovers an actual duplicate shortfall", async () => {
     const value = objectiveFindingPartitionOwner
