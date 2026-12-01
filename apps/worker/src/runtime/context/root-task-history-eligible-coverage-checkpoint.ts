@@ -103,10 +103,11 @@ function advances(current: RootTaskHistoryEligibleCoverageCheckpoint, next: Root
   if (current.phase !== "session_scan") return false
   if (next.phase === "raw_scan_exhausted") return current.activeSession === null
     && next.lastExhaustedSessionId === current.lastExhaustedSessionId
-  if (current.activeSession === null) return next.activeSession !== null
-    && next.lastExhaustedSessionId === current.lastExhaustedSessionId
-    && (current.lastExhaustedSessionId === null || Buffer.compare(Buffer.from(next.activeSession.sessionId), Buffer.from(current.lastExhaustedSessionId)) > 0)
-    && next.activeSession.lastTurnKey === null
+  if (current.activeSession === null) {
+    const last = current.lastExhaustedSessionId, nextLast = next.lastExhaustedSessionId
+    if (next.activeSession === null) return nextLast !== null && (last === null || Buffer.compare(Buffer.from(nextLast), Buffer.from(last)) > 0)
+    return nextLast === last && (last === null || Buffer.compare(Buffer.from(next.activeSession.sessionId), Buffer.from(last)) > 0)
+  }
   if (next.activeSession === null) return next.lastExhaustedSessionId === current.activeSession.sessionId
   if (next.lastExhaustedSessionId !== current.lastExhaustedSessionId) return false
   if (next.activeSession.sessionId !== current.activeSession.sessionId || next.activeSession.lastTurnKey === null) return false
@@ -128,14 +129,14 @@ async function generationForUpdate(client: Queryable, owner: Scope): Promise<Gen
   if (row?.userId !== owner.userId || row.semanticsVersion !== owner.semanticsVersion || !int8(row.generation)) throw conflict()
   return { status: "exact", generation: row.generation }
 }
-async function stored(client: Queryable, owner: Scope, generation: string, lock: "FOR SHARE" | "FOR UPDATE"): Promise<RootTaskHistoryEligibleCoverageCheckpoint | null> {
+async function stored(client: Queryable, owner: Scope, generation: string | undefined, lock: "FOR SHARE" | "FOR UPDATE"): Promise<RootTaskHistoryEligibleCoverageCheckpoint | null> {
   const result = await client.query<Row>(`${SELECT_CHECKPOINT} ${lock}`, [owner.userId, owner.semanticsVersion])
   if (result.rowCount !== result.rows.length || result.rows.length > 1) throw conflict()
   const row = result.rows[0]
   if (!row) return null
   const parsed = checkpoint({ userId: row.userId, semanticsVersion: row.semanticsVersion, sourceGeneration: row.sourceGeneration,
     revision: row.revision, ...rowProgress(row) }, owner)
-  if (parsed.sourceGeneration !== generation) throw conflict()
+  if (generation !== undefined && parsed.sourceGeneration !== generation) throw conflict()
   return parsed
 }
 
@@ -147,6 +148,44 @@ export async function readRootTaskHistoryEligibleCoverageCheckpoint(client: Quer
   const { generation } = await generationForUpdate(client, owner)
   const current = await stored(client, owner, generation, "FOR SHARE")
   return current ? { status: "exact" as const, checkpoint: current } : { status: "absent" as const, sourceGeneration: generation }
+}
+
+/** Starts from the database generation, resetting stale progress without accepting caller cursors. */
+export async function beginOrResumeRootTaskHistoryEligibleCoverageCheckpoint(client: Queryable, ownerInput: Scope,
+  lock: RootTaskHistoryChronologyLock) {
+  const owner = scope(ownerInput)
+  await assertRootTaskHistoryChronologyTransaction(client, owner.userId, lock)
+  const { generation } = await generationForUpdate(client, owner)
+  const current = await stored(client, owner, undefined, "FOR UPDATE")
+  if (!current) return compareAndSetRootTaskHistoryEligibleCoverageCheckpoint(client,
+    { ...owner, sourceGeneration: generation, expected: null,
+      next: { phase: "session_scan", lastExhaustedSessionId: null, activeSession: null } }, lock)
+  if (current.sourceGeneration === generation) return { status: "exact" as const, replayed: true, checkpoint: current }
+  if (BigInt(current.sourceGeneration) > BigInt(generation) || BigInt(current.revision) >= MAX_INT8) throw conflict()
+  await client.query(`SAVEPOINT root_history_eligible_coverage_restart`)
+  try {
+    const active = current.activeSession
+    const updated = await client.query(`UPDATE "agent_root_history_eligible_coverage_checkpoints" SET "sourceGeneration"=$1::bigint,
+      "revision"="revision"+1,"phase"='session_scan',"lastExhaustedSessionId"=NULL,"activeSessionId"=NULL,
+      "activeTurnCreatedAt"=NULL,"activeTurnId"=NULL WHERE "userId"=$2 AND "semanticsVersion"=$3
+        AND "sourceGeneration"=$4::bigint AND "revision"=$5::bigint AND "phase"=$6
+        AND "lastExhaustedSessionId" IS NOT DISTINCT FROM $7 AND "activeSessionId" IS NOT DISTINCT FROM $8
+        AND "activeTurnCreatedAt" IS NOT DISTINCT FROM $9::timestamp(3) AND "activeTurnId" IS NOT DISTINCT FROM $10
+        AND "revision" < $11::bigint RETURNING "userId"`,
+    [generation, owner.userId, owner.semanticsVersion, current.sourceGeneration, current.revision, current.phase,
+      current.lastExhaustedSessionId, active?.sessionId ?? null, active?.lastTurnKey?.createdAt ?? null,
+      active?.lastTurnKey?.turnId ?? null, MAX_INT8.toString()])
+    if (updated.rowCount !== 1 || updated.rows.length !== 1 || (await generationForUpdate(client, owner)).generation !== generation) throw conflict()
+    const restarted = await stored(client, owner, generation, "FOR SHARE")
+    if (!restarted || restarted.revision !== (BigInt(current.revision) + 1n).toString()
+      || restarted.phase !== "session_scan" || restarted.lastExhaustedSessionId !== null || restarted.activeSession !== null) throw conflict()
+    await client.query(`RELEASE SAVEPOINT root_history_eligible_coverage_restart`)
+    return { status: "exact" as const, replayed: false, checkpoint: restarted }
+  } catch (error: unknown) {
+    await client.query(`ROLLBACK TO SAVEPOINT root_history_eligible_coverage_restart`)
+    await client.query(`RELEASE SAVEPOINT root_history_eligible_coverage_restart`)
+    throw error
+  }
 }
 
 /** Dormant storage-only CAS; page completion must be verified by the later trusted coordinator. */

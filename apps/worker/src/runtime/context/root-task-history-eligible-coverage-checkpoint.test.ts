@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from "vitest"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
 import { assertRootTaskHistoryChronologyTransaction, type RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import {
-  compareAndSetRootTaskHistoryEligibleCoverageCheckpoint, readRootTaskHistoryEligibleCoverageCheckpoint,
+  beginOrResumeRootTaskHistoryEligibleCoverageCheckpoint, compareAndSetRootTaskHistoryEligibleCoverageCheckpoint,
+  readRootTaskHistoryEligibleCoverageCheckpoint,
   type RootTaskHistoryEligibleCoverageCheckpoint, type RootTaskHistoryEligibleCoverageProgress,
 } from "./root-task-history-eligible-coverage-checkpoint.js"
 
@@ -23,8 +24,9 @@ function fromCheckpoint(value: RootTaskHistoryEligibleCoverageCheckpoint | null)
     activeSessionId: active?.sessionId ?? null, activeTurnCreatedAt: active?.lastTurnKey?.createdAt ?? null,
     activeTurnId: active?.lastTurnKey?.turnId ?? null }
 }
-function fromProgress(progress: RootTaskHistoryEligibleCoverageProgress, revision: string): RootTaskHistoryEligibleCoverageCheckpoint {
-  return { ...owner, sourceGeneration: generation, revision, ...progress }
+function fromProgress(progress: RootTaskHistoryEligibleCoverageProgress, revision: string,
+  sourceGeneration = generation): RootTaskHistoryEligibleCoverageCheckpoint {
+  return { ...owner, sourceGeneration, revision, ...progress }
 }
 function fake(options: { generation?: string | null; generationReads?: readonly (string | null)[]; checkpoint?: RootTaskHistoryEligibleCoverageCheckpoint | null } = {}) {
   let saved = options.checkpoint ?? null
@@ -53,6 +55,14 @@ function fake(options: { generation?: string | null; generationReads?: readonly 
     }
     if (sql.startsWith("UPDATE \"agent_root_history_eligible_coverage_checkpoints\"")) {
       const current = fromCheckpoint(saved)
+      if (sql.includes('SET "sourceGeneration"=$1::bigint')) {
+        const matches = current && current.sourceGeneration === values[3] && current.revision === values[4]
+          && current.phase === values[5] && current.lastExhaustedSessionId === values[6]
+          && current.activeSessionId === values[7] && current.activeTurnCreatedAt === values[8] && current.activeTurnId === values[9]
+        if (!matches) return { rows: [], rowCount: 0 }
+        saved = fromProgress(initial, (BigInt(String(current.revision)) + 1n).toString(), String(values[0]))
+        return { rows: [{ userId: owner.userId }], rowCount: 1 }
+      }
       const matches = current && current.phase === values[8] && current.revision === values[9]
         && current.lastExhaustedSessionId === values[10] && current.activeSessionId === values[11]
         && current.activeTurnCreatedAt === values[12] && current.activeTurnId === values[13]
@@ -96,6 +106,36 @@ describe("private eligible history coverage checkpoint", () => {
     expect(replay).toMatchObject({ status: "exact", replayed: true, checkpoint: { revision: "1" } })
     expect(db.calls.filter(call => call.sql.startsWith("INSERT INTO")).length).toBe(1)
     expect(db.calls.some(call => call.sql.startsWith("UPDATE "))).toBe(false)
+  })
+
+  it("begins from current durable state and restarts a stale generation without carrying cursors", async () => {
+    const empty = fake()
+    const first = await beginOrResumeRootTaskHistoryEligibleCoverageCheckpoint(empty.client, owner, lock)
+    expect(first).toMatchObject({ status: "exact", replayed: false,
+      checkpoint: { sourceGeneration: generation, revision: "1", phase: "session_scan", lastExhaustedSessionId: null, activeSession: null } })
+    await expect(beginOrResumeRootTaskHistoryEligibleCoverageCheckpoint(empty.client, owner, lock))
+      .resolves.toMatchObject({ replayed: true, checkpoint: { revision: "1" } })
+
+    const oldProgress: RootTaskHistoryEligibleCoverageProgress = { phase: "session_scan", lastExhaustedSessionId: "session-a",
+      activeSession: { sessionId: "session-b", lastTurnKey: { createdAt: "2026-12-01T10:00:00.000Z", turnId: "turn-z" } } }
+    const old = fromProgress(oldProgress, "9", "4")
+    const changed = fake({ generation: "7", checkpoint: old })
+    const restarted = await beginOrResumeRootTaskHistoryEligibleCoverageCheckpoint(changed.client, owner, lock)
+    expect(restarted).toMatchObject({ status: "exact", replayed: false, checkpoint: {
+      sourceGeneration: "7", revision: "10", phase: "session_scan", lastExhaustedSessionId: null, activeSession: null,
+    } })
+    expect(changed.calls.find(call => call.sql.startsWith("UPDATE "))?.sql).toContain('"sourceGeneration"=$1::bigint')
+    await expect(advance(changed, old, { ...initial, activeSession: { sessionId: "session-b", lastTurnKey: null } }, "4"))
+      .rejects.toMatchObject({ code: "persistence_conflict" })
+  })
+
+  it("rolls back a restart if the authoritative generation changes during verification", async () => {
+    const old = fromProgress(initial, "9", "4")
+    const race = fake({ generation: "7", generationReads: ["7", "8"], checkpoint: old })
+    await expect(beginOrResumeRootTaskHistoryEligibleCoverageCheckpoint(race.client, owner, lock))
+      .rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(race.checkpoint).toEqual(old)
+    expect(race.calls.some(call => call.sql.includes("ROLLBACK TO SAVEPOINT root_history_eligible_coverage_restart"))).toBe(true)
   })
 
   it("enforces monotonic C-ordered Session and immutable Turn cursors through terminal phase", async () => {
