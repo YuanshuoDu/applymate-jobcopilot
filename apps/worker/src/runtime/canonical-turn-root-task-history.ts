@@ -7,17 +7,21 @@ import { withRootTaskHistorySessionAuthorization } from "./context/root-task-his
 import { withRootTaskHistoryObjectiveSnapshot, withRootTaskHistorySearchFootprintSnapshot } from "./context/root-task-history-objective-snapshot.js"
 import { readRootTaskHistorySteerEvidence } from "./context/root-task-history-steer-evidence.js"
 import { RETRY_SOURCE_STEERING_OBSERVATION_ID, readRetrySourceSteeringObservation } from "./context/retry-source-steering.js"
-import { readRootTaskHistoryFence } from "./context/root-task-history-fence.js"
+import { readRootTaskHistoryFence, validateRootTaskHistoryFenceInput } from "./context/root-task-history-fence.js"
+import { TurnEngineError } from "./turns/turn-engine-output.js"
+import { ROOT_TASK_HISTORY_CERTIFIED_READER_VERSION,
+  type RootTaskHistoryCertifiedObjectiveReader } from "./context/root-task-history-certified-candidates.js"
 import { projectRootTaskHistory, type ValidatedRootTaskHistoryOutcome } from "./context/root-task-history.js"
 import type { DirectRootTaskHistoryLoadInput, DirectRootTaskHistorySearchFootprintLoadInput } from "./context/root-task-history-direct-store.js"
 import type { ContextSeedBlock, StepContext, StepContextSnapshot } from "./context/step-context-builder.js"
-import { parseRootTaskHistoryChronologyXid8 } from "./context/root-task-history-chronology-witness.js"
+import { acquireRootTaskHistoryChronologyLock, parseRootTaskHistoryChronologyXid8 } from "./context/root-task-history-chronology-witness.js"
 import { canonicalJson } from "./context/context-snapshot-json.js"
 import { rootTaskHistorySearchFootprintObservation, ROOT_TASK_HISTORY_SEARCH_FOOTPRINT_OBSERVATION_ID,
   type RootTaskHistorySearchFootprintContext } from "./context/root-task-history-search-footprint-context.js"
 
 export type DirectRootTaskHistoryReader = Readonly<{
   load(input: DirectRootTaskHistoryLoadInput): Promise<readonly ValidatedRootTaskHistoryOutcome[]>
+  certifiedObjective?: RootTaskHistoryCertifiedObjectiveReader
   loadWithClient?(client: pg.PoolClient, input: DirectRootTaskHistoryLoadInput): Promise<readonly ValidatedRootTaskHistoryOutcome[]>
   loadSearchFootprints?(input: DirectRootTaskHistorySearchFootprintLoadInput): Promise<RootTaskHistorySearchFootprintContext>
   loadSearchFootprintsWithClient?(client: pg.PoolClient, input: DirectRootTaskHistorySearchFootprintLoadInput): Promise<RootTaskHistorySearchFootprintContext>
@@ -67,6 +71,16 @@ async function replaceBuiltHistory(context: StepContext, snapshot: StepContextSn
   return { ...context, blocks, canonicalJson: canonical }
 }
 
+async function hasCurrentHistoryConsent(client: pg.PoolClient, userId: string, version: number): Promise<boolean> {
+  const result = await client.query<{ id: string }>(`SELECT "id" FROM "User" WHERE "id"=$1
+    AND "agentTaskHistoryMemoryEnabled"=TRUE AND "agentTaskHistoryMemoryConsentVersion"=$2`, [userId, version])
+  return result.rows.length === 1 && result.rows[0]?.id === userId
+}
+
+function historyTransactionConflict(): TurnEngineError {
+  return new TurnEngineError("persistence_conflict", "Root task history context transaction could not be verified.")
+}
+
 /** Builds Task History and searchFootprints from their separately authorized channels. */
 export async function buildCanonicalRootTaskHistoryContext(input: Readonly<{
   pool: Pick<pg.Pool, "connect">; scope: TenantScope; lease: TurnLease; rootTaskId: string; rootAttemptCount: number
@@ -77,16 +91,29 @@ export async function buildCanonicalRootTaskHistoryContext(input: Readonly<{
   const now = input.request.now ?? new Date(), historyRequest: DirectRootTaskHistoryLoadInput = {
     lease: input.lease, rootTaskId: input.rootTaskId, rootAttemptCount: input.rootAttemptCount, stepId: input.request.stepId, now,
   }
+  const certified = input.crossSessionRootTaskHistoryEnabled === true ? input.reader.certifiedObjective : undefined
+  if (certified) {
+    validateRootTaskHistoryFenceInput(historyRequest)
+    if (certified.version !== ROOT_TASK_HISTORY_CERTIFIED_READER_VERSION || input.scope.userId !== input.lease.userId
+      || input.request.sessionId !== input.lease.sessionId || input.request.turnId !== input.lease.turnId) throw historyTransactionConflict()
+  }
   const client = await input.pool.connect()
-  let committed = false
+  let discard = false
   try {
-    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED")
+    const begin = await client.query("BEGIN ISOLATION LEVEL READ COMMITTED")
+    if (certified && begin.command !== "BEGIN") throw historyTransactionConflict()
+    const chronology = certified && await acquireRootTaskHistoryChronologyLock(client, input.lease.userId)
     const result = await withRootTaskHistorySessionAuthorization(client, {
       scope: input.scope, lease: input.lease, rootTaskId: input.rootTaskId, rootAttemptCount: input.rootAttemptCount,
       stepId: input.request.stepId, environmentGateEnabled: input.crossSessionRootTaskHistoryEnabled === true,
     }, async (transactionClient, authorization, historyReadAllowed, searchFootprintReadAllowed?: boolean) => {
+      if (certified && transactionClient !== client) throw historyTransactionConflict()
+      // Retained authorization governs replay. Cold capture also needs the live consent epoch.
+      const liveConsent = certified && historyReadAllowed
+        && await hasCurrentHistoryConsent(transactionClient, authorization.userId, authorization.consentVersion)
+      const prepared = historyReadAllowed ? await certified?.prepare(transactionClient, historyRequest) : undefined
       const claimTransaction = createPgInputClaimTransaction(transactionClient, input.scope)
-      const sameSessionOutcomes = await input.reader.loadWithClient!(transactionClient, historyRequest)
+      const sameSessionOutcomes = prepared?.outcomes ?? await input.reader.loadWithClient!(transactionClient, historyRequest)
       const cleanSnapshot = withoutCallerSearchFootprints(input.snapshot)
       let sameSessionSnapshot = appendCanonicalRootTaskHistoryOutcomes({ snapshot: cleanSnapshot,
         sameSessionOutcomes, crossSessionRootTaskHistoryEnabled: false })
@@ -110,10 +137,17 @@ export async function buildCanonicalRootTaskHistoryContext(input: Readonly<{
       if (historyReadAllowed && fence.currentOrigin) {
         const memory = await withRootTaskHistoryObjectiveSnapshot({ client: transactionClient, lease: input.lease,
           rootTaskId: input.rootTaskId, authorization, fence, acceptedInputRevision: built.inputThroughSequence, steerEvidence,
-          loadOutcomes: async sameClient => (await input.reader.loadWithClient!(sameClient as pg.PoolClient, crossRequest))
-            .filter(outcome => outcome.sourceSessionDiffers === true) })
-        if (memory) built = await replaceBuiltHistory(built, appendCanonicalRootTaskHistoryOutcomes({ snapshot: sameSessionSnapshot,
-          sameSessionOutcomes, crossSessionOutcomes: memory.outcomes, crossSessionRootTaskHistoryEnabled: true }))
+          loadOutcomes: async (sameClient, identity) => {
+            if (certified) return liveConsent && prepared && chronology
+              ? prepared.load(sameClient, identity, fence, chronology) : undefined
+            return (await input.reader.loadWithClient!(sameClient as pg.PoolClient, crossRequest))
+              .filter(outcome => outcome.sourceSessionDiffers === true)
+          } })
+        if (memory && (!prepared || memory.outcomes.length)) {
+          const orderedLocal = prepared ? await prepared.ordered(fence) : sameSessionOutcomes
+          if (orderedLocal) built = await replaceBuiltHistory(built, appendCanonicalRootTaskHistoryOutcomes({ snapshot: sameSessionSnapshot,
+            sameSessionOutcomes: orderedLocal, crossSessionOutcomes: memory.outcomes, crossSessionRootTaskHistoryEnabled: true }))
+        }
       }
       if (searchFootprintsAllowed && fence.searchFootprintOrigin && fence.searchFootprintStartWitness
         && input.reader.loadSearchFootprintsWithClient) {
@@ -128,12 +162,18 @@ export async function buildCanonicalRootTaskHistoryContext(input: Readonly<{
       }
       return built
     })
-    await client.query("COMMIT"); committed = true
+    discard = certified !== undefined
+    const completion = await client.query("COMMIT").catch((error: unknown) => {
+      throw certified ? historyTransactionConflict() : error
+    })
+    if (certified && completion.command !== "COMMIT") throw historyTransactionConflict()
+    discard = false
     return result.workResult
   } catch (error: unknown) {
-    if (!committed) await client.query("ROLLBACK").catch(() => undefined)
+    const rollback = await client.query("ROLLBACK").catch(() => undefined)
+    if (certified && rollback?.command !== "ROLLBACK") discard = true
     throw error
-  } finally { client.release() }
+  } finally { if (discard) client.release(true); else client.release() }
 }
 
 /** Replaces any caller-provided reserved block with history read from the canonical owner-scoped source. */

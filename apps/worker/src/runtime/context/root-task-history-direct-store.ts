@@ -2,6 +2,7 @@ import type pg from "pg"
 import { currentTaskGraph, loadTaskGraph, type GraphIdentityScope } from "../subagents/task-graph-pg-state.js"
 import { projectLoadedRootTaskHistoryGraph, type LoadedRootTaskHistoryGraphProjection } from "./root-task-history-lesson-projection.js"
 import type { ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
+import { createRootTaskHistoryCertifiedObjectiveReader } from "./root-task-history-certified-candidates.js"
 import { projectRootTaskHistoryBranchReplacementEpisode } from "./root-task-history-branch-replacement-history.js"
 import { STEERING_RECONCILIATION_EVENT_TYPE, STEERING_RECONCILIATION_FAILED_BRANCH_REPAIR_SCHEMA_VERSION,
   parseSteeringReconciliationReceipt, steeringReconciliationDurableIdempotencyKey, steeringReconciliationId } from "../subagents/steering-reconciliation-contract.js"
@@ -92,10 +93,11 @@ async function lockEligibleSourceSession(client: Client, sessionId: string, user
   return result.rows.length === 1 && result.rows[0]?.id === sessionId
 }
 
-async function graphForCandidate(client: Client, input: RootTaskHistoryFenceInput, source: RootTaskHistoryCandidate): Promise<LoadedRootTaskHistoryGraphProjection | undefined> {
+async function graphForCandidate(client: Client, input: RootTaskHistoryFenceInput, source: RootTaskHistoryCandidate):
+  Promise<LoadedRootTaskHistoryGraphProjection | "source_unavailable" | undefined> {
   const sourceSessionDiffers = input.crossSessionRootTaskHistoryEnabled === true && source.sessionId !== input.lease.sessionId
   if (sourceSessionDiffers
-    && !await lockEligibleSourceSession(client, source.sessionId, input.lease.userId)) return undefined
+    && !await lockEligibleSourceSession(client, source.sessionId, input.lease.userId)) return "source_unavailable"
   const scope: GraphIdentityScope = { userId: input.lease.userId, sessionId: source.sessionId,
     turnId: source.turnId, rootTaskId: source.rootTaskId, parentTaskId: source.rootTaskId }
   try {
@@ -143,33 +145,40 @@ async function readSearchFootprintsWithClient(client: Client, input: DirectRootT
   return mergeRootTaskHistorySearchFootprintSources(sources, fence.searchFootprintStartWitness.xid8) ?? { roles: [], locations: [], atsSources: [] }
 }
 
-export function createPgDirectRootTaskHistoryStore(pool: Pool) {
+async function hydrateHistoryCandidates(client: Client, input: DirectRootTaskHistoryLoadInput,
+  sources: readonly RootTaskHistoryCandidate[], requireSourceLocks?: true): Promise<readonly ValidatedRootTaskHistoryOutcome[] | undefined> {
+  const outcomes: ValidatedRootTaskHistoryOutcome[] = []
+  let graphLoads = 0
+  for (const source of sources) {
+    if (graphLoads >= GRAPH_LOAD_LIMIT) break
+    graphLoads += 1
+    const graph = await graphForCandidate(client, input, source)
+    // The source lock uses SKIP LOCKED, so an unavailable row cannot prove a durable empty result.
+    if (requireSourceLocks && graph === "source_unavailable") return undefined
+    if (!graph || graph === "source_unavailable") continue
+    const branchReplacementEpisode = await branchReplacementEpisodeForCandidate(client, input, source)
+    outcomes.push({ sourceTurnId: source.turnId, sourceRootTaskId: source.rootTaskId,
+      terminalSequence: source.terminalSequence,
+      ...(source.terminalXid8 ? { terminalXid8: source.terminalXid8 } : {}),
+      ...(source.terminalWitnessEventId ? { terminalWitnessEventId: source.terminalWitnessEventId } : {}),
+      ...(input.crossSessionRootTaskHistoryEnabled === true ? { sourceSessionDiffers: source.sessionId !== input.lease.sessionId } : {}),
+      taskGraph: graph.taskGraph, sourceNodeOrdinals: graph.sourceNodeOrdinals,
+      ...(graph.nodeLessons ? { nodeLessons: graph.nodeLessons } : {}), ...(graph.reportedOutputs ? { reportedOutputs: graph.reportedOutputs } : {}),
+      ...(branchReplacementEpisode ? { branchReplacementEpisode } : {}) })
+  }
+  return outcomes
+}
+
+export function createPgDirectRootTaskHistoryStore(pool: Pool, options?: Readonly<{ certifiedObjectiveSnapshot: true }>) {
   async function readWithClient(client: Client, input: DirectRootTaskHistoryLoadInput): Promise<readonly ValidatedRootTaskHistoryOutcome[]> {
     const fence = await readRootTaskHistoryFence(client, input)
     if (!fence) return []
-    const sources = await readRootTaskHistoryCandidates(client, input, fence)
-    const outcomes: ValidatedRootTaskHistoryOutcome[] = []
-    let graphLoads = 0
-    for (const source of sources) {
-      if (graphLoads >= GRAPH_LOAD_LIMIT) break
-      graphLoads += 1
-      const graph = await graphForCandidate(client, input, source)
-      if (graph) {
-        const branchReplacementEpisode = await branchReplacementEpisodeForCandidate(client, input, source)
-        outcomes.push({ sourceTurnId: source.turnId, sourceRootTaskId: source.rootTaskId,
-          terminalSequence: source.terminalSequence,
-          ...(source.terminalXid8 ? { terminalXid8: source.terminalXid8 } : {}),
-          ...(source.terminalWitnessEventId ? { terminalWitnessEventId: source.terminalWitnessEventId } : {}),
-          ...(input.crossSessionRootTaskHistoryEnabled === true ? { sourceSessionDiffers: source.sessionId !== input.lease.sessionId } : {}),
-          taskGraph: graph.taskGraph, sourceNodeOrdinals: graph.sourceNodeOrdinals,
-          ...(graph.nodeLessons ? { nodeLessons: graph.nodeLessons } : {}), ...(graph.reportedOutputs ? { reportedOutputs: graph.reportedOutputs } : {}),
-          ...(branchReplacementEpisode ? { branchReplacementEpisode } : {}) })
-      }
-    }
-    return outcomes
+    return await hydrateHistoryCandidates(client, input, await readRootTaskHistoryCandidates(client, input, fence)) ?? []
   }
 
   return {
+    ...(options?.certifiedObjectiveSnapshot === true
+      ? { certifiedObjective: createRootTaskHistoryCertifiedObjectiveReader(hydrateHistoryCandidates, assertTenantScope) } : {}),
     async loadWithClient(client: Client, input: DirectRootTaskHistoryLoadInput): Promise<readonly ValidatedRootTaskHistoryOutcome[]> {
       validateRootTaskHistoryFenceInput(input)
       await assertTenantScope(client, input.lease.userId)
