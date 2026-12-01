@@ -39,6 +39,7 @@ import { selectedJobArtifactCompletionGate, selectedJobArtifactCompletionGateWit
 import { selectedJobArtifactFinalizationGuard } from "../selected-job-finalization-guard.js"
 import { commitTurnTerminal } from "../turns/turn-engine-terminal-commit.js"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
+import { buildModelRequest } from "../turns/turn-engine-messages.js"
 import { claimTurnLease, parseTurnJobPayload, releaseTurnLease, type TurnLease } from "../turns/lease.js"
 import { turnJobId } from "../turns/recovery-scanner.js"
 import { loadCanonicalTurnState } from "../canonical-turn-state.js"
@@ -74,7 +75,7 @@ import { parseStoredTaskGraphVerificationReport, TASK_GRAPH_EMPTY_ANALYST_VERIFI
 import { hasNoCurrentAttemptTaskGraphToolReceipts } from "./task-graph-empty-analyst-proof.js"
 import { rootRecoveryEligibility } from "./task-graph-pg-lifecycle.js"
 import { RUNNABLE_SESSION } from "../session-gate.js"
-import type { WorkerUsageSettlementInput } from "../../queue/ai-usage-bridge.js"
+import { createWorkerUsageAuthorizer, type WorkerUsageSettlementInput } from "../../queue/ai-usage-bridge.js"
 import { readTaskGraphConfirmedLocationSteer } from "./task-graph-confirmed-location-steer.js"
 import { parseTaskGraphSupersededScoutRetirementReceipt, TASK_GRAPH_SUPERSEDED_SCOUT_RETIREMENT_EVENT_TYPE } from "./task-graph-scout-retirement-contract.js"
 import { readSteeringReconciliationState } from "./steering-reconciliation-read.js"
@@ -10259,17 +10260,20 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   it("persists exact typed resume failures through TaskGraph lifecycle and Root context projection", async () => {
     const value = resumeFailureOwner
     let cleanupRoot: (() => Promise<void>) | undefined
+    let rootSuspended = false
+    turnQueueName ??= (await import("../turns/turn-queue.js")).TURN_QUEUE_NAME
+    childQueueName ??= (await import("../../queue/subagent-queue.js")).SUBAGENT_QUEUE_NAME
     try {
       await activateFixtureTurn(pool!, value)
-      const lease = await claimTurnLease(pool!, { turnId: value.turnId, sessionId: value.sessionId, ownerId: value.ownerId })
+      let lease = await claimTurnLease(pool!, { turnId: value.turnId, sessionId: value.sessionId, ownerId: value.ownerId })
       const { createPgRootTaskStore } = await import("./root-task-store.js")
       const rootStore = createPgRootTaskStore(pool!)
+      const allowedActions = [...new Set([
+        ...TASK_GRAPH_TEMPLATES.scout.allowedActions,
+        ...TASK_GRAPH_TEMPLATES.analyst.allowedActions,
+      ])]
       const root = await rootStore.ensure({
-        lease, goal: "Recover the fixed Scout and Analyst child state",
-        allowedActions: [...new Set([
-          ...TASK_GRAPH_TEMPLATES.scout.allowedActions,
-          ...TASK_GRAPH_TEMPLATES.analyst.allowedActions,
-        ])],
+        lease, goal: "Recover the fixed Scout and Analyst child state", allowedActions,
       })
       cleanupRoot = async () => {
         await rootStore.finish({ lease, rootTaskId: root.id, result: {
@@ -10294,8 +10298,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           { key: "resume-scout", templateId: "scout", goal: "Read current source state", successCriteria: ["Return source evidence"], dependsOn: [], verification: SCOUT_VERIFICATION },
           { key: "resume-analyst", templateId: "analyst", goal: "Read current analysis state", successCriteria: ["Return analysis evidence"], dependsOn: [], verification: ANALYST_VERIFICATION },
           { key: "generic-control", templateId: "scout", goal: "Exercise generic typed failure handling", successCriteria: ["Return source evidence"], dependsOn: [], verification: SCOUT_VERIFICATION },
+          { key: "budget-scout", templateId: "scout", goal: "Read a bounded source", successCriteria: ["Return source evidence"], dependsOn: [], verification: SCOUT_VERIFICATION },
         ] },
-        templates: { ...TASK_GRAPH_TEMPLATES },
+        templates: { ...TASK_GRAPH_TEMPLATES, scout: { ...TASK_GRAPH_TEMPLATES.scout, maxAttempts: 1 } },
       })
       const taskIds = new Map(graph.nodes.map(node => [node.key, node.taskId] as const))
       const store = new PgSubagentTaskStore(pool!, 300_000)
@@ -10364,7 +10369,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const scout = projectedNodes.find(node => node?.key === "resume-scout")
       const analyst = projectedNodes.find(node => node?.key === "resume-analyst")
       const generic = projectedNodes.find(node => node?.key === "generic-control")
-      expect(projectedNodes).toHaveLength(3)
+      expect(projectedNodes).toHaveLength(4)
       expect(scout?.executionFailureCategory).toBe("resume_state_unavailable")
       expect(analyst?.executionFailureCategory).toBe("resume_state_unavailable")
       expect(generic).not.toBeNull()
@@ -10374,9 +10379,76 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(serialized).not.toContain("child_resume_unavailable")
       expect(serialized).not.toContain("child_resume_evidence_unavailable")
       expect(serialized).not.toContain("child_resume_wait_step_lineage")
+
+      const taskId = taskIds.get("budget-scout")!
+      const waitStore = createPgDurableWaitPort(pool!), engine = createPgTurnEngineStore(pool!)
+      await engine.updateStep({ owner: executionOwnerFence({ kind: "turn", taskId: root.id, lease }), stepId: rootStepId,
+        status: "waiting_for_tool", finishReason: "tool_calls", errorCode: null, inputTokens: 0, outputTokens: 0,
+        estimatedCostUsd: 0, now: new Date() })
+      const wait = await waitStore.wait({ userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
+        stepId: rootStepId, taskId: root.id, rootTaskId: root.id, targetTaskIds: [taskId], mode: "all", timeoutMs: 60_000,
+        idempotencyKey: "typed-scout-budget-wait" })
+      await waitStore.suspendAndRelease({ lease, waitId: wait.waitId, now: new Date() })
+      rootSuspended = true
+
+      const childOwner = `p3-budget-denial-child-${value.suffix}`
+      const childLease = await store.claim({ taskId, sessionId: value.sessionId, ownerId: childOwner,
+        policy: defaultSubagentPolicy(), now: new Date() })
+      if (!childLease?.leaseExpiresAt) throw new Error("Budget Scout did not acquire its lease")
+      expect(childLease).toMatchObject({ depth: 1, parentTaskId: root.id, maxAttempts: 1 })
+      const fetchUsage = vi.fn(async () => new Response(JSON.stringify({ code: "output_budget_exhausted" }), { status: 429 }))
+      const stream = vi.fn(async function* () { throw new Error("The budget-denied Scout reached the model") })
+      const { createProductionChildExecutor } = await import("./production-child-runtime.js")
+      const model: ModelAdapter = { id: "fixture-budget-model", stream, profile: {
+        provider: "fixture", model: "fixture-model", nativeTools: true, structuredOutput: true, streaming: true,
+        continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: false,
+        supportsReasoningSummary: false, supportsResponseContinuation: false, supportsProviderConversation: false,
+        supportsBackgroundResponse: false, maxContextTokens: null, maxOutputTokens: 128, costClass: "low",
+      } }
+      const executor = createProductionChildExecutor({ pool: pool!, authorizeUsage: createWorkerUsageAuthorizer({
+        endpointUrl: "http://127.0.0.1/fixture-usage", secret: "fixture-budget-secret", fetch: fetchUsage,
+      }), modelRuntimeFactory: () => model })
+      const execution = await executor({ lease: {
+        ...childLease, ownerId: childOwner, leaseExpiresAt: childLease.leaseExpiresAt, signal: new AbortController().signal,
+      } })
+      expect(execution).toMatchObject({ status: "failed", failureReason: "output_budget_exhausted",
+        result: { status: "failed", stepCount: 1, toolCallCount: 0 } })
+      expect(fetchUsage).toHaveBeenCalledTimes(1)
+      expect(stream).not.toHaveBeenCalled()
+      expect(await store.finish({ ...execution, taskId, sessionId: value.sessionId, ownerId: childOwner,
+        attemptCount: childLease.attemptCount, now: new Date() })).toBe("failed")
+      const failureKey = taskGraphLifecycleKey(root.id, "budget-scout", childLease.attemptCount, "task.failed")
+      const receipt = await pool!.query(`SELECT "payload" FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2
+        AND "taskId" = $3 AND "idempotencyKey" = $4`, [value.sessionId, value.turnId, taskId, failureKey])
+      expect(receipt.rows.map(row => row.payload)).toEqual([expect.objectContaining({
+        event: expect.objectContaining({ type: "task.failed", failureReason: "output_budget_exhausted" }),
+      })])
+
+      lease = await readySuspendedSteerWait(pool!, value, wait.waitId, taskId, "budget-scout")
+      expect((await rootStore.ensure({ lease, goal: root.goal, allowedActions })).id).toBe(root.id)
+      rootSuspended = false
+      const now = new Date(), load = () => loadCanonicalTurnState(pool!, lease, now, { consumeWaitOutcomes: true })
+      const resumed = await load(), replay = await load()
+      const findWait = (state: typeof resumed) => state.snapshot.toolObservations.find(item => item.id === `wait-result:${wait.waitId}`)
+      const expected = { taskId, status: "failed", failureReason: "output_budget_exhausted",
+        verificationReport: { status: "unverified", reasonCode: "result_invalid", evidenceDigest: null, resultDigest: null } }
+      expect(findWait(resumed)?.content).toMatchObject({ toolName: "agent.wait", output: { status: "ready", tasks: [expected] } })
+      expect(findWait(replay)).toEqual(findWait(resumed))
+      const resumeStepId = `${rootStepId}-resumed`
+      await engine.startStep({ owner: executionOwnerFence({ kind: "turn", taskId: root.id, lease }), stepId: resumeStepId,
+        ordinal: 1, attempt: 1, inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: { ...model.profile }, now })
+      const context = await new StepContextBuilder(createPgInputClaimStore(pool!, { userId: value.userId }), createPgContextOwnerFence(pool!)).build({
+        scope: { userId: value.userId }, sessionId: value.sessionId, turnId: value.turnId, taskId: root.id, stepId: resumeStepId,
+        snapshot: resumed.snapshot, lease: { ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, now }, now,
+      })
+      const request = buildModelRequest({ context, model, tools: [], sessionId: value.sessionId, turnId: value.turnId,
+        userId: value.userId, taskId: root.id, rootTaskId: root.id, stepId: resumeStepId, signal: new AbortController().signal })
+      const waitResult = request.messages.flatMap(message => message.content)
+        .find(part => part.type === "tool_result" && part.toolUseId === `wait:${wait.waitId}`)
+      expect(waitResult?.type === "tool_result" && JSON.parse(String(waitResult.content))).toMatchObject({ tasks: [expected] })
     } finally {
       // Quiesce this exact fixture owner so a later database-wide bootstrap cannot reclaim its live Turn.
-      if (cleanupRoot) await cleanupRoot()
+      if (cleanupRoot && !rootSuspended) await cleanupRoot()
     }
   }, 30_000)
 
