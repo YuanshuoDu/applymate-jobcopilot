@@ -2083,7 +2083,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const observationScope = JSON.stringify({ userId, sessionId, fillTurnId, applicationTaskId, rootTaskId, approvalId })
       submitWorkerCommands.write(`arm-reviewed-multipart-runtime-observation ${observationScope}\narm-reviewed-multipart-final ${fillTurnId}\n`)
       await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_ARMED")
-      await waitLine(submitWorker, "REVIEWED_MULTIPART_RUNTIME_OBSERVATION_ARMED")
+      expect(submitWorker.lines.includes("REVIEWED_MULTIPART_RUNTIME_OBSERVATION_ARMED")).toBe(true)
       const approvalResponse = await approve()
       expect(approvalResponse.status).toBe(200)
       const wakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion: pendingFill.leaseVersion }
