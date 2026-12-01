@@ -1,0 +1,367 @@
+import { randomUUID } from "node:crypto"
+import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { Pool, type PoolClient } from "pg"
+import {
+  ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET,
+  readRootTaskHistoryEligiblePage,
+  readRootTaskHistoryEligibleWindow,
+  rootTaskHistoryEligibleScopeKey,
+  rootTaskHistoryEligibleSql,
+  type RootTaskHistoryEligibleCandidate,
+  type RootTaskHistoryEligibleCursor,
+  type RootTaskHistoryEligibleScope,
+} from "./root-task-history-eligible-window.js"
+import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+
+const DATABASE_NAME = "applymate_agent_brain_ci"
+function disposableUrl(): string | null {
+  const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true", value = process.env.AGENT_RUNTIME_PG_TEST_URL
+  if (process.env.CI !== "true" && !required) return null
+  if (!value || process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== "true") {
+    if (required) throw new Error("Eligible history window requires the dedicated disposable PostgreSQL URL")
+    return null
+  }
+  const url = new URL(value)
+  if (url.protocol !== "postgresql:" || url.hostname !== "127.0.0.1" || url.port !== "5432"
+    || url.username !== "postgres" || url.password !== "postgres" || url.pathname !== "/" + DATABASE_NAME || url.search || url.hash) {
+    throw new Error("Eligible history window requires the loopback disposable PostgreSQL service")
+  }
+  return value
+}
+
+type StoredCandidate = RootTaskHistoryEligibleCandidate & Readonly<{ scopeKey: string; semanticsVersion: number }>
+type PlanNode = Readonly<{ "Node Type"?: string; "Index Name"?: string; Alias?: string; "Index Cond"?: unknown;
+  "Rows Removed by Filter"?: number; "Actual Rows"?: number; "Actual Loops"?: number;
+  "Shared Hit Blocks"?: number; "Shared Read Blocks"?: number; Plans?: readonly PlanNode[] }>
+const databaseUrl = disposableUrl(), describePg = databaseUrl ? describe : describe.skip
+const suffix = randomUUID(), userId = `eligible-window-user-${suffix}`, foreignUserId = `eligible-window-foreign-${suffix}`
+const sessionIds = { current: `eligible-window-current-${suffix}`, left: `eligible-window-left-${suffix}`, right: `eligible-window-right-${suffix}`, foreign: `eligible-window-foreign-session-${suffix}` }
+const ordinaryScope: RootTaskHistoryEligibleScope = {
+  semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION,
+  objectiveDigest: "a".repeat(64), canonicalOrigin: JSON.stringify(["user", "none"]), scheduledCriteria: null,
+}
+const ordinaryKey = rootTaskHistoryEligibleScopeKey(ordinaryScope)
+const input = { ...ordinaryScope, userId, currentSessionId: sessionIds.current, currentStartXid8: "11900", scopeKey: ordinaryKey }
+const objectiveDecoy = rootTaskHistoryEligibleScopeKey({ ...ordinaryScope, objectiveDigest: "b".repeat(64) })
+const originDecoy = rootTaskHistoryEligibleScopeKey({ ...ordinaryScope, canonicalOrigin: JSON.stringify(["user", "interactive_discovery_shortlist", 1]) })
+const scheduleCriteria = { targetRoles: ["Engineer"], targetLocations: ["Dublin"], minScore: 70 }
+const scheduleDecoy = rootTaskHistoryEligibleScopeKey({ ...ordinaryScope,
+  canonicalOrigin: JSON.stringify(["automation", "none"]), scheduledCriteria: scheduleCriteria })
+const scheduleCriteriaDecoy = rootTaskHistoryEligibleScopeKey({ ...ordinaryScope,
+  canonicalOrigin: JSON.stringify(["automation", "none"]), scheduledCriteria: { ...scheduleCriteria, minScore: 71 } })
+let pool: Pool | undefined
+let targetCandidates: StoredCandidate[] = []
+
+function compareBytes(left: string, right: string): number { return Buffer.compare(Buffer.from(left), Buffer.from(right)) }
+function cursor(row: RootTaskHistoryEligibleCandidate): RootTaskHistoryEligibleCursor {
+  return { xid8: row.xid8, turnId: row.turnId, terminalEventId: row.terminalEventId, witnessEventId: row.witnessEventId }
+}
+function compareNewest(left: RootTaskHistoryEligibleCursor, right: RootTaskHistoryEligibleCursor): number {
+  const a = BigInt(left.xid8), b = BigInt(right.xid8)
+  if (a !== b) return a > b ? -1 : 1
+  for (const [x, y] of [[left.turnId, right.turnId], [left.terminalEventId, right.terminalEventId], [left.witnessEventId, right.witnessEventId]]) {
+    const compared = compareBytes(x, y)
+    if (compared) return -compared
+  }
+  return 0
+}
+function sorted<T extends RootTaskHistoryEligibleCandidate>(rows: readonly T[]): T[] {
+  return [...rows].sort((a, b) => compareNewest(cursor(a), cursor(b)))
+}
+function makeCandidate(index: number, sessionId: string, xid8: number, scopeKey = ordinaryKey, owner = userId,
+  turnId = `eligible-window-turn-${suffix}-${index}`): StoredCandidate {
+  return { userId: owner, sessionId, turnId, rootTaskId: `eligible-window-root-${suffix}-${index}`,
+    terminalEventId: `eligible-window-terminal-${suffix}-${index}`, witnessEventId: `eligible-window-witness-${suffix}-${index}`,
+    xid8: String(xid8), scopeKey, semanticsVersion: ordinaryScope.semanticsVersion }
+}
+function candidateKey(row: StoredCandidate): string {
+  return JSON.stringify([row.userId, row.semanticsVersion, row.scopeKey, row.sessionId, row.xid8,
+    row.turnId, row.terminalEventId, row.witnessEventId])
+}
+
+function seedRows(): StoredCandidate[] {
+  const rows: StoredCandidate[] = []
+  let index = 0
+  for (let offset = 0; offset < 180; offset++) rows.push(makeCandidate(index++, sessionIds.current, 12000 - offset))
+  for (let offset = 0; offset < 150; offset++) {
+    const xid8 = 11000 - offset
+    rows.push(makeCandidate(index++, sessionIds.current, xid8, ordinaryKey, userId, `tie-current-${String(offset).padStart(3, "0")}`))
+    rows.push(makeCandidate(index++, sessionIds.left, xid8, ordinaryKey, userId, `tie-a-${String(offset).padStart(3, "0")}`))
+    rows.push(makeCandidate(index++, sessionIds.right, xid8, ordinaryKey, userId, `tie-Z-${String(offset).padStart(3, "0")}`))
+  }
+  const ambiguous = rows.find(row => row.turnId === "tie-a-000")!
+  rows.push({ ...ambiguous, terminalEventId: `eligible-window-ambiguous-terminal-${suffix}`,
+    witnessEventId: `eligible-window-ambiguous-witness-${suffix}` })
+  rows.push(makeCandidate(index++, sessionIds.left, 11901))
+  rows.push(makeCandidate(index++, sessionIds.right, 11900))
+  rows.push(makeCandidate(index++, sessionIds.left, 9500))
+  rows.push(makeCandidate(index++, sessionIds.current, 9000))
+  rows.push(makeCandidate(index++, sessionIds.left, 50000, objectiveDecoy))
+  rows.push(makeCandidate(index++, sessionIds.left, 50000, originDecoy))
+  rows.push(makeCandidate(index++, sessionIds.left, 50000, scheduleDecoy))
+  rows.push(makeCandidate(index++, sessionIds.left, 50000, scheduleCriteriaDecoy))
+  rows.push(makeCandidate(index++, sessionIds.foreign, 50000, ordinaryKey, foreignUserId))
+  rows.push({ ...makeCandidate(index++, sessionIds.left, 50000), semanticsVersion: ordinaryScope.semanticsVersion + 1 })
+  return rows
+}
+
+function valuesSql(rows: readonly (readonly unknown[])[], width: number, offset = 0): { sql: string; values: unknown[] } {
+  const values = rows.flat(), tuple = (index: number) => `(${Array.from({ length: width }, (_, column) => `$${offset + index * width + column + 1}`).join(",")})`
+  return { sql: rows.map((_, index) => tuple(index)).join(","), values }
+}
+function castValuesAsText(sql: string): string {
+  return sql.replace(/\$(\d+)/g, (_match, number: string) => `$${number}::text`)
+}
+
+async function seedSessions(): Promise<void> {
+  const users = [userId, foreignUserId]
+  const userValues = valuesSql(users.map((id, index) => [id, `${id}@example.invalid`]), 2)
+  await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ${userValues.sql.replace(/\(([^()]*)\)/g, "($1,CURRENT_TIMESTAMP)")}`, userValues.values)
+  const sessions = Object.entries(sessionIds).map(([name, id]) => [id, name === "foreign" ? foreignUserId : userId,
+    "Eligible window fixture", "running", "user", 1])
+  const sessionValues = valuesSql(sessions, 6)
+  await pool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "eventSequence", "updatedAt")
+    VALUES ${sessionValues.sql.replace(/\(([^()]*)\)/g, "($1,CURRENT_TIMESTAMP)")}`, sessionValues.values)
+}
+
+async function seedTurnAndRootRows(rows: readonly StoredCandidate[]): Promise<void> {
+  const identities = [...new Map(rows.map(row => [row.turnId, row])).values()]
+  const turnValues = valuesSql(identities.map(row => [row.turnId, row.sessionId, row.userId, "interrupted", "user",
+    JSON.stringify({ goal: "Eligible history fixture" })]), 6)
+  await pool!.query(`INSERT INTO "agent_turns" ("id", "sessionId", "userId", "status", "source", "input",
+    "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "completedAt", "updatedAt")
+    VALUES ${turnValues.sql.replace(/\(([^()]*)\)/g, "($1,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)")}`, turnValues.values)
+  const taskValues = valuesSql(identities.map(row => [row.rootTaskId, row.sessionId, row.turnId, "Eligible history fixture"]), 4)
+  await pool!.query(`INSERT INTO "sub_agent_tasks" ("id", "sessionId", "turnId", "parentTaskId", "path", "depth", "role", "taskType", "status",
+    "goal", "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema", "modelProfileSnapshot",
+    "toolPolicySnapshot", "budgetSnapshot", "attemptCount", "maxAttempts", "updatedAt")
+    SELECT input."id", input."sessionId", input."turnId", NULL, '/root', 0, 'orchestrator', 'root', 'interrupted',
+      input."goal", '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 1, 1, CURRENT_TIMESTAMP
+    FROM (VALUES ${castValuesAsText(taskValues.sql)}) AS input("id", "sessionId", "turnId", "goal")`, taskValues.values)
+  const ids = identities.map(row => row.rootTaskId)
+  await pool!.query(`UPDATE "sub_agent_tasks" SET "rootTaskId" = "id" WHERE "id" = ANY($1::text[])`, [ids])
+  const taskLinks = valuesSql(identities.map(row => [row.rootTaskId, row.turnId, row.sessionId]), 3)
+  await pool!.query(`UPDATE "agent_turns" AS turn SET "rootTaskId" = link."rootTaskId"
+    FROM (VALUES ${castValuesAsText(taskLinks.sql)}) AS link("rootTaskId", "turnId", "sessionId")
+    WHERE turn."id" = link."turnId" AND turn."sessionId" = link."sessionId"`, taskLinks.values)
+}
+
+async function insertCandidates(rows: readonly StoredCandidate[]): Promise<Map<string, string>> {
+  const tuples = rows.map(row => [row.userId, row.semanticsVersion, row.scopeKey, row.sessionId, row.turnId,
+    row.rootTaskId, row.terminalEventId, row.witnessEventId, row.xid8])
+  const parameters = valuesSql(tuples, 9)
+  const inserted = await pool!.query<{ candidateId: string; userId: string; semanticsVersion: number; scopeKey: string;
+    sessionId: string; turnId: string; terminalEventId: string; terminalWitnessEventId: string; xid8: string }>(
+    `INSERT INTO "agent_root_history_eligible_candidates" ("userId", "semanticsVersion", "scopeKey", "sessionId",
+      "turnId", "rootTaskId", "terminalEventId", "terminalWitnessEventId", "terminalWitnessXid8")
+     VALUES ${parameters.sql}
+     RETURNING "candidateId"::text AS "candidateId", "userId", "semanticsVersion", "scopeKey", "sessionId", "turnId",
+       "terminalEventId", "terminalWitnessEventId", "terminalWitnessXid8"::text AS "xid8"`, parameters.values)
+  return new Map(inserted.rows.map(row => [candidateKey({ ...row, rootTaskId: "", witnessEventId: row.terminalWitnessEventId }), row.candidateId]))
+}
+
+async function insertCertifiedCurrentRuns(rows: readonly StoredCandidate[], candidateIds: ReadonlyMap<string, string>): Promise<void> {
+  const ordered = sorted(rows.filter(row => row.scopeKey === ordinaryKey && row.semanticsVersion === ordinaryScope.semanticsVersion && row.userId === userId))
+  const runs: Array<readonly unknown[]> = []
+  for (let offset = 0; offset < ordered.length;) {
+    const sessionId = ordered[offset]!.sessionId, first = offset
+    while (offset + 1 < ordered.length && ordered[offset + 1]!.sessionId === sessionId) offset++
+    if (sessionId === sessionIds.current) {
+      const newest = ordered[first]!, oldest = ordered[offset]!
+      runs.push([userId, ordinaryScope.semanticsVersion, ordinaryKey, sessionId,
+        newest.xid8, newest.turnId, newest.terminalEventId, newest.witnessEventId,
+        oldest.xid8, oldest.turnId, oldest.terminalEventId, oldest.witnessEventId,
+        candidateIds.get(candidateKey(newest)), candidateIds.get(candidateKey(oldest)), true])
+    }
+    offset++
+  }
+  const parameters = valuesSql(runs, 15)
+  await pool!.query(`INSERT INTO "agent_root_history_session_runs" ("userId", "semanticsVersion", "scopeKey", "sessionId",
+    "newestXid8", "newestTurnId", "newestTerminalEventId", "newestWitnessEventId", "oldestXid8", "oldestTurnId",
+    "oldestTerminalEventId", "oldestWitnessEventId", "newestCandidateId", "oldestCandidateId", "isCertified")
+    VALUES ${parameters.sql}`, parameters.values)
+}
+
+async function insertUncertifiedScopeDecoy(rows: readonly StoredCandidate[], candidateIds: ReadonlyMap<string, string>): Promise<void> {
+  const row = rows.find(candidate => candidate.scopeKey === originDecoy)!
+  const candidateId = candidateIds.get(candidateKey(row))!
+  await pool!.query(`INSERT INTO "agent_root_history_session_runs" ("userId", "semanticsVersion", "scopeKey", "sessionId",
+    "newestXid8", "newestTurnId", "newestTerminalEventId", "newestWitnessEventId", "oldestXid8", "oldestTurnId",
+    "oldestTerminalEventId", "oldestWitnessEventId", "newestCandidateId", "oldestCandidateId")
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$5,$6,$7,$8,$9,$9)`, [row.userId, row.semanticsVersion, row.scopeKey, row.sessionId,
+    row.xid8, row.turnId, row.terminalEventId, row.witnessEventId, candidateId])
+}
+
+async function insertMismatchedTurnOwner(row: StoredCandidate): Promise<void> {
+  const client = await pool!.connect()
+  try {
+    await client.query("BEGIN")
+    await client.query("SAVEPOINT mismatched_turn_owner")
+    await expect(client.query(`INSERT INTO "agent_root_history_eligible_candidates" ("userId", "semanticsVersion", "scopeKey", "sessionId",
+      "turnId", "rootTaskId", "terminalEventId", "terminalWitnessEventId", "terminalWitnessXid8")
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::xid8)`, [userId, row.semanticsVersion, ordinaryKey, sessionIds.current,
+      row.turnId, row.rootTaskId, row.terminalEventId, row.witnessEventId, row.xid8])).rejects.toMatchObject({ code: "23503" })
+    await client.query("ROLLBACK TO SAVEPOINT mismatched_turn_owner")
+    await client.query("ROLLBACK")
+  } finally {
+    await client.query("ROLLBACK").catch(() => undefined)
+    client.release()
+  }
+}
+
+function planProjection(value: unknown): { indexes: string[]; nodeTypes: string[]; indexScans: Array<{
+  alias: string; index: string; candidateIdBound: boolean; rows: number; loops: number; removedByFilter: number; hitBlocks: number; readBlocks: number
+}> } {
+  const parsed = typeof value === "string" ? JSON.parse(value) as unknown : value
+  if (!Array.isArray(parsed) || !parsed[0] || typeof parsed[0] !== "object") throw new Error("eligible_history_plan_invalid")
+  const root = (parsed[0] as { Plan?: PlanNode }).Plan
+  if (!root || typeof root !== "object") throw new Error("eligible_history_plan_invalid")
+  const allowedIndexes = new Set(["agent_root_history_eligible_candidates_pkey", "agent_root_history_eligible_candidate_tuple_key",
+    "agent_root_history_eligible_candidates_order_idx", "agent_root_history_session_runs_lookup_idx"])
+  const allowedAliases = new Set(["candidate", "run", "newest", "oldest"])
+  const label = (value: string | undefined, allowed: ReadonlySet<string>) => value && allowed.has(value) ? value : "other"
+  const indexes: string[] = [], nodeTypes: string[] = [], indexScans: Array<{
+    alias: string; index: string; candidateIdBound: boolean; rows: number; loops: number; removedByFilter: number; hitBlocks: number; readBlocks: number
+  }> = []
+  const visit = (node: PlanNode) => {
+    if (typeof node["Index Name"] === "string") {
+      const index = label(node["Index Name"], allowedIndexes), alias = label(node.Alias, allowedAliases)
+      indexes.push(index)
+      indexScans.push({ alias, index, candidateIdBound: typeof node["Index Cond"] === "string" && /\bcandidateId\b/.test(node["Index Cond"]),
+        rows: node["Actual Rows"] ?? 0, loops: node["Actual Loops"] ?? 0, removedByFilter: node["Rows Removed by Filter"] ?? 0,
+        hitBlocks: node["Shared Hit Blocks"] ?? 0, readBlocks: node["Shared Read Blocks"] ?? 0 })
+    }
+    if (typeof node["Node Type"] === "string") nodeTypes.push(node["Node Type"])
+    for (const child of node.Plans ?? []) visit(child)
+  }
+  visit(root)
+  return { indexes, nodeTypes, indexScans }
+}
+
+describePg("root task eligible history window on disposable PostgreSQL", () => {
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: databaseUrl!, max: 3 })
+    await seedSessions()
+    targetCandidates = seedRows()
+    await seedTurnAndRootRows(targetCandidates)
+    const candidateIds = await insertCandidates(targetCandidates)
+    await insertCertifiedCurrentRuns(targetCandidates, candidateIds)
+    await insertUncertifiedScopeDecoy(targetCandidates, candidateIds)
+    await insertMismatchedTurnOwner(targetCandidates.find(row => row.userId === foreignUserId)!)
+    await pool.query(`ANALYZE "agent_root_history_eligible_candidates"`)
+    await pool.query(`ANALYZE "agent_root_history_session_runs"`)
+  })
+
+  afterAll(async () => {
+    if (!pool) return
+    await pool.query(`DELETE FROM "User" WHERE "id" = ANY($1::text[])`, [[userId, foreignUserId]]).catch(() => undefined)
+    await pool.end()
+  })
+
+  it("returns the exact as-of non-current order through a long prefix and proves both B-tree seeks", async () => {
+    const client = await pool!.connect()
+    try {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+      const result = await readRootTaskHistoryEligibleWindow(client, input)
+      const expected = sorted(targetCandidates.filter(row => row.userId === userId && row.scopeKey === ordinaryKey
+        && row.semanticsVersion === ordinaryScope.semanticsVersion && row.sessionId !== sessionIds.current
+        && BigInt(row.xid8) < BigInt(input.currentStartXid8))).slice(0, ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET)
+      expect(result.rows).toEqual(expected.map(row => ({ userId: row.userId, sessionId: row.sessionId, turnId: row.turnId,
+        rootTaskId: row.rootTaskId, terminalEventId: row.terminalEventId, witnessEventId: row.witnessEventId, xid8: row.xid8 })))
+      expect(result.rawRowCount).toBe(ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET)
+      expect(result.rows.some(row => BigInt(row.xid8) < 11821n)).toBe(true)
+      expect(result.rows.some(row => BigInt(row.xid8) === 11900n || BigInt(row.xid8) === 11901n)).toBe(false)
+      expect(result.work.candidateSeekCount).toBeLessThanOrEqual(2 * ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET + 2)
+      expect(result.work.runContainmentSeekCount).toBeLessThanOrEqual(ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET + 1)
+      expect(result.work.skippedCurrentSessionRuns).toBe(result.work.runContainmentSeekCount)
+
+      const candidatePlan = await client.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${rootTaskHistoryEligibleSql("first")}`,
+        [userId, ordinaryScope.semanticsVersion, ordinaryKey, input.currentStartXid8])
+      const runCandidate = sorted(targetCandidates.filter(row => row.scopeKey === ordinaryKey && row.userId === userId
+        && row.sessionId === sessionIds.current && BigInt(row.xid8) < BigInt(input.currentStartXid8)))[0]!
+      const run = await client.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${rootTaskHistoryEligibleSql("run")}`,
+        [userId, ordinaryScope.semanticsVersion, ordinaryKey, sessionIds.current, runCandidate.xid8,
+          runCandidate.turnId, runCandidate.terminalEventId, runCandidate.witnessEventId])
+      const candidatePlanFacts = planProjection(candidatePlan.rows[0]?.["QUERY PLAN"]), runPlanFacts = planProjection(run.rows[0]?.["QUERY PLAN"])
+      expect(candidatePlanFacts.indexes).toContain("agent_root_history_eligible_candidates_order_idx")
+      expect(candidatePlanFacts.indexScans.some(scan => scan.index === "agent_root_history_eligible_candidates_order_idx"
+        && scan.rows <= 1 && scan.loops === 1)).toBe(true)
+      expect(candidatePlanFacts.nodeTypes).toContain("Limit")
+      expect(candidatePlanFacts.nodeTypes.some(node => node === "Seq Scan" || node === "Sort")).toBe(false)
+      expect(runPlanFacts.indexes).toContain("agent_root_history_session_runs_lookup_idx")
+      expect(runPlanFacts.indexScans.some(scan => scan.index === "agent_root_history_session_runs_lookup_idx"
+        && scan.rows <= 1 && scan.loops === 1)).toBe(true)
+      const endpointScans = runPlanFacts.indexScans.filter(scan => scan.alias === "newest" || scan.alias === "oldest")
+      expect(endpointScans).toHaveLength(2)
+      expect(endpointScans.map(scan => scan.alias).sort()).toEqual(["newest", "oldest"])
+      expect(endpointScans.every(scan => scan.index === "agent_root_history_eligible_candidates_pkey"
+        && scan.candidateIdBound && scan.rows === 1 && scan.loops === 1 && scan.removedByFilter === 0)).toBe(true)
+      expect(runPlanFacts.nodeTypes).toContain("Limit")
+      expect(runPlanFacts.nodeTypes.some(node => node === "Seq Scan" || node === "Sort")).toBe(false)
+      await client.query("COMMIT")
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined)
+      throw error
+    } finally { client.release() }
+  })
+
+  it("continues the same full tuple cursor without replay and keeps scope lanes separated", async () => {
+    const client = await pool!.connect()
+    try {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+      const first = await readRootTaskHistoryEligiblePage(client, input)
+      const second = await readRootTaskHistoryEligiblePage(client, { ...input, afterCursor: first.cursor! })
+      const joined = [...first.rows, ...second.rows]
+      expect(new Set(joined.map(row => JSON.stringify(cursor(row)))).size).toBe(joined.length)
+      expect(joined).toEqual((await readRootTaskHistoryEligibleWindow(client, input)).rows)
+      expect(joined.some(row => row.turnId.includes("tie-a-"))).toBe(true)
+      expect(joined.some(row => row.turnId.includes("tie-Z-"))).toBe(true)
+      expect(joined.filter(row => row.turnId === "tie-a-000")).toHaveLength(2)
+      await client.query("COMMIT")
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined)
+      throw error
+    } finally { client.release() }
+  })
+
+  it("keeps new run evidence uncertified by default and rejects a zero chronology locator", async () => {
+    const stored = await pool!.query(`SELECT run."isCertified" FROM "agent_root_history_session_runs" AS run
+      WHERE run."scopeKey" = $1 AND run."semanticsVersion" = $2`, [originDecoy, ordinaryScope.semanticsVersion])
+    expect(stored.rows).toEqual([{ isCertified: false }])
+    const invalid = targetCandidates.find(row => row.scopeKey === ordinaryKey && row.sessionId !== sessionIds.current)!
+    await expect(pool!.query(`INSERT INTO "agent_root_history_eligible_candidates" ("userId", "semanticsVersion", "scopeKey", "sessionId",
+      "turnId", "rootTaskId", "terminalEventId", "terminalWitnessEventId", "terminalWitnessXid8")
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'0'::xid8)`, [invalid.userId, invalid.semanticsVersion, invalid.scopeKey,
+      invalid.sessionId, invalid.turnId, invalid.rootTaskId, `zero-${suffix}`, `zero-witness-${suffix}`]))
+      .rejects.toMatchObject({ code: "23514" })
+  })
+
+  it("fails closed when the nearest certified run endpoint disagrees with its candidate row", async () => {
+    const source = targetCandidates.find(row => row.sessionId === sessionIds.current)!
+    const corruptScope = { ...ordinaryScope, objectiveDigest: "c".repeat(64) }
+    const scopeKey = rootTaskHistoryEligibleScopeKey(corruptScope), client = await pool!.connect()
+    try {
+      await client.query("BEGIN")
+      const inserted = await client.query<{ candidateId: string }>(`INSERT INTO "agent_root_history_eligible_candidates"
+        ("userId", "semanticsVersion", "scopeKey", "sessionId", "turnId", "rootTaskId", "terminalEventId",
+          "terminalWitnessEventId", "terminalWitnessXid8")
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'7000'::xid8) RETURNING "candidateId"::text AS "candidateId"`,
+      [userId, ordinaryScope.semanticsVersion, scopeKey, sessionIds.current, source.turnId, source.rootTaskId,
+        `corrupt-terminal-${suffix}`, `corrupt-witness-${suffix}`])
+      const candidateId = inserted.rows[0]!.candidateId, turnId = source.turnId, terminalEventId = `corrupt-terminal-${suffix}`
+      const witnessEventId = `corrupt-witness-${suffix}`
+      await client.query(`INSERT INTO "agent_root_history_session_runs" ("userId", "semanticsVersion", "scopeKey", "sessionId",
+        "newestXid8", "newestTurnId", "newestTerminalEventId", "newestWitnessEventId", "oldestXid8", "oldestTurnId",
+        "oldestTerminalEventId", "oldestWitnessEventId", "newestCandidateId", "oldestCandidateId", "isCertified")
+        VALUES ($1,$2,$3,$4,'7000'::xid8,$5,$6,$7,'7000'::xid8,$8,$9,$10,$11,$11,true)`,
+      [userId, ordinaryScope.semanticsVersion, scopeKey, sessionIds.current, `${turnId}z`, terminalEventId,
+        witnessEventId, turnId, terminalEventId, witnessEventId, candidateId])
+      await expect(readRootTaskHistoryEligiblePage(client, { ...corruptScope, userId, currentSessionId: sessionIds.current,
+        currentStartXid8: "8000", scopeKey }, 1)).rejects.toThrow("root_task_history_eligible_window_invalid")
+      await client.query("ROLLBACK")
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined)
+      throw error
+    } finally { client.release() }
+  })
+})
