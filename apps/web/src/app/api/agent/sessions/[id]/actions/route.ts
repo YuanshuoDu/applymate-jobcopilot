@@ -36,13 +36,13 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
   if (action.type === "retry_application_fill") return handleRetryApplicationFillAction(id, auth.userId, action)
   if (action.type === "confirm_submission_not_received") return handleConfirmSubmissionNotReceivedAction(id, auth.userId, action)
 
-  let approval: ScopedApproval | null = null
+  let approval: (ScopedApproval & { taskId: string | null }) | null = null
   let canonicalSubmissionApproved = false
   if (action.approvalId) {
     approval = await db.agentApproval.findFirst({
       where: { id: action.approvalId, sessionId: id, userId: auth.userId, status: "pending" },
       select: {
-        id: true, type: true, payload: true, turnId: true, toolCallId: true, jobId: true,
+        id: true, type: true, payload: true, taskId: true, turnId: true, toolCallId: true, jobId: true,
         revision: true, expiresAt: true, resourceHash: true, materialHash: true, answersHash: true,
       },
     })
@@ -177,7 +177,7 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
     if (!payload) return err("Submission authorization is missing its task.", 400)
     const job = await db.job.findFirst({ where: { id: payload.jobId, userId: auth.userId }, select: { url: true } })
     if (!job) return err("Job not found", 404)
-    const retryAttempt = approval.turnId && approval.jobId === payload.jobId
+    const retryAttempt = approval.turnId && approval.jobId === payload.jobId && approval.taskId === payload.applicationTaskId
       ? await captureSubmitQueueRetryAttempt({ applicationTaskId: payload.applicationTaskId, userId: auth.userId,
           sessionId: id, jobId: payload.jobId, fillTurnId: approval.turnId }).catch(() => null)
       : null

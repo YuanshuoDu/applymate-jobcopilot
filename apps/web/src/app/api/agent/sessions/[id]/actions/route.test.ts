@@ -768,7 +768,7 @@ describe("agent session actions API", () => {
 
   it("does not reopen a submission task when Stop cancels it during queue continuation", async () => {
     mocks.approvalFindFirst.mockResolvedValueOnce(approvalRecord({
-      type: "submit_application",
+      type: "submit_application", taskId: "task_1",
       payload: { applicationTaskId: "task_1", jobId: "job_1", resumeId: "resume_1", coverLetterId: null },
     }))
     mocks.jobFindFirst.mockResolvedValueOnce({ url: "https://jobs.example/apply" })
@@ -807,7 +807,7 @@ describe("agent session actions API", () => {
   it("sets queue_retry for the same approved Fill Turn when its submit handoff fails", async () => {
     const fillTurnId = "fill_turn_1"
     mocks.approvalFindFirst.mockResolvedValueOnce(approvalRecord({
-      type: "submit_application", turnId: fillTurnId,
+      type: "submit_application", taskId: "task_1", turnId: fillTurnId,
       payload: { applicationTaskId: "task_1", jobId: "job_1", resumeId: "resume_1", coverLetterId: null },
     }))
     mocks.jobFindFirst.mockResolvedValueOnce({ url: "https://jobs.example/apply" })
@@ -840,7 +840,7 @@ describe("agent session actions API", () => {
       status: "waiting_for_authorization", checkpoint: "form_filled",
     }
     mocks.approvalFindFirst.mockResolvedValueOnce(approvalRecord({
-      type: "submit_application", turnId: "fill_turn_1",
+      type: "submit_application", taskId: "task_1", turnId: "fill_turn_1",
       payload: { applicationTaskId: "task_1", jobId: "job_1", resumeId: "resume_1", coverLetterId: null },
     }))
     mocks.jobFindFirst.mockResolvedValueOnce({ url: "https://jobs.example/apply" })
@@ -870,6 +870,24 @@ describe("agent session actions API", () => {
     expect(mocks.applicationTaskUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ fillTurnId: "fill_turn_1", workerTaskId: "worker_original", checkpoint: "form_filled" }),
     }))
+  })
+
+  it("does not capture a retry attempt when the approval task differs from its payload task", async () => {
+    mocks.approvalFindFirst.mockResolvedValueOnce(approvalRecord({
+      type: "submit_application", taskId: "approval_task_other", turnId: "fill_turn_1",
+      payload: { applicationTaskId: "task_1", jobId: "job_1", resumeId: "resume_1", coverLetterId: null },
+    }))
+    mocks.jobFindFirst.mockResolvedValueOnce({ url: "https://jobs.example/apply" })
+    mocks.resolveLegacyApproval.mockResolvedValueOnce(canonicalResolution("approved"))
+    mocks.queueAutonomousApplication.mockRejectedValueOnce(new Error("submission handoff unavailable"))
+
+    const response = await callPost(postRequest({
+      type: "approval_response", approvalId: "approval_1", decision: "approved", receiptNonce: "nonce_1",
+    }) as never, ctx)
+
+    expect(response.status).toBe(409)
+    expect(mocks.applicationTaskFindFirst).not.toHaveBeenCalled()
+    expect(mocks.applicationTaskUpdateMany).not.toHaveBeenCalled()
   })
 
   it("returns a duplicate canonical disposition without replaying the action", async () => {
