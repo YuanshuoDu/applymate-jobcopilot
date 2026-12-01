@@ -31,7 +31,7 @@ function maintenanceRequested(options?: TerminalLocatorOptIn): boolean {
 }
 
 /** Captures the dormant admission before the terminal caller locks Session, Turn or Root rows. */
-export async function prepareSuccessfulRootTerminalMaintenance(client: pg.PoolClient,
+export async function prepareSuccessfulRootTerminalMaintenance(client: Pick<pg.PoolClient, "query">,
   owner: RootTaskHistoryChronologyOwner, lock: RootTaskHistoryChronologyLock,
   options?: TerminalLocatorOptIn): Promise<RootTaskHistoryEligibleTerminalPreparation | undefined> {
   if (!maintenanceRequested(options)) return undefined

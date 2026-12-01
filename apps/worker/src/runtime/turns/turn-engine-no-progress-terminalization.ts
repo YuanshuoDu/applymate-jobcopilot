@@ -81,8 +81,7 @@ export async function commitTurnNoProgress(
 
   return turnEngineTenantTransaction(pool, owner.userId, async client => {
     const chronologyLock = await acquireRootTaskHistoryChronologyLock(client, owner.userId)
-    // The transaction's narrowed client is the PoolClient returned by pool.connect().
-    const maintenance = locatorOptions?.maintainEligibleDirectory === true ? await prepareSuccessfulRootTerminalMaintenance(client as unknown as Parameters<typeof prepareSuccessfulRootTerminalMaintenance>[0],
+    const maintenance = locatorOptions?.maintainEligibleDirectory === true ? await prepareSuccessfulRootTerminalMaintenance(client,
       { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId }, chronologyLock, locatorOptions) : undefined
     if (!await lockTurnEngineOpenSession(client, owner) || !await lockTurnEngineOwnedTurn(client, owner)) throw conflict(`turn ${owner.turnId}`)
     await lockRootTask(client, owner)
