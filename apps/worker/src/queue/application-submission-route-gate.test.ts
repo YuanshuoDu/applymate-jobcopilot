@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Frame, Page, Route } from "playwright-core";
+import { UNCONFIRMED_SUBMISSION_MESSAGE } from "../db/submission-guard.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
-import { createApplicationSubmissionRouteHandler, loadApprovedTurnScope, type SubmissionRequestProtection } from "./application-submission-route-gate.js";
+import {
+  createApplicationSubmissionRouteHandler, loadApprovedTurnScope, type ReviewedSubmissionRelease, type SubmissionRequestProtection,
+} from "./application-submission-route-gate.js";
 
 const mocks = vi.hoisted(() => ({ inspectSubmission: vi.fn(), acquire: vi.fn() }));
 vi.mock("../db/apply-results.js", () => ({ getPool: vi.fn(() => ({})) }));
@@ -66,6 +69,7 @@ describe("approved application route scope", () => {
 describe("paused reviewed request before the database start fence", () => {
   const intent = { url: "https://boards.greenhouse.io/example/apply", method: "POST" };
   const scope = { ...identity, turnId: identity.fillTurnId, workerTaskId: "worker-job", executionId: "execution" };
+  const fakeRelease = () => vi.fn<ReviewedSubmissionRelease>().mockResolvedValue("started");
 
   function paused(protection: SubmissionRequestProtection, options: { isNavigation?: boolean; redirected?: boolean } = {}) {
     const page = {} as Page;
@@ -82,53 +86,76 @@ describe("paused reviewed request before the database start fence", () => {
     const state = {
       approvedTurnScope: scope, armedSubmissionIntent: intent as typeof intent | null, stopController: new AbortController(),
       submissionCandidateSeen: false, submissionRequestStarted: false, submissionExecutionStartAttempted: false,
-      submissionFenceUnavailable: false, submissionRouteState: { work: null as Promise<void> | null },
+      submissionFenceUnavailable: false, submissionAcknowledgementUncertain: false,
+      pendingSubmissionFence: null as object | null, submissionRouteState: { work: null as Promise<void> | null },
     };
     const lifecycle = {
-      closeActivePage: vi.fn().mockResolvedValue(undefined), releaseSubmissionFence: vi.fn().mockResolvedValue(undefined),
+      closeActivePage: vi.fn().mockResolvedValue(undefined), closeActiveSubmissionContext: vi.fn().mockResolvedValue(undefined),
+      releaseSubmissionFence: vi.fn(async (_commit: boolean) => { state.pendingSubmissionFence = null; }),
+      markSubmissionUncertain: vi.fn().mockResolvedValue("written"),
     };
     const context = { payload: { applicationTaskId: identity.applicationTaskId }, state, lifecycle } as unknown as ApplyJobRunContext;
     const handler = createApplicationSubmissionRouteHandler(context, page, intent, frame, new Set([page]), protection);
-    return { handle: () => handler(controls as unknown as Route), request, controls, state, lifecycle };
+    return { handle: (candidate = controls) => handler(candidate as unknown as Route), request, controls, state, lifecycle };
   }
 
   beforeEach(() => mocks.acquire.mockReset().mockResolvedValue({ state: "ready", release: vi.fn() }));
 
   it("aborts a write triggered during field filling while the reviewed request is still unarmed", async () => {
     const verify = vi.fn().mockReturnValue(true);
-    const fixture = paused({ kind: "reviewed-required", verify });
+    const release = fakeRelease();
+    const fixture = paused({ kind: "reviewed-required", verify, release });
     fixture.state.armedSubmissionIntent = null;
     await fixture.handle();
     expect(fixture.controls.abort).toHaveBeenCalledExactlyOnceWith("aborted");
     expect(fixture.state.submissionCandidateSeen).toBe(false);
     expect(verify).not.toHaveBeenCalled();
+    expect(release).not.toHaveBeenCalled();
     expect(mocks.acquire).not.toHaveBeenCalled();
     expect(fixture.controls.continue).not.toHaveBeenCalled();
   });
 
-  it("verifies the matching paused request before acquiring the fence and releases it once", async () => {
+  it("passes the exact still-paused request to the sole release while holding the fence, and requires its acknowledgement", async () => {
     const verify = vi.fn().mockResolvedValue(true);
-    const fixture = paused({ kind: "reviewed-required", verify });
-    await fixture.handle();
+    let acknowledge!: (value: "started") => void;
+    const release = vi.fn<ReviewedSubmissionRelease>(() => new Promise(resolve => { acknowledge = resolve; }));
+    const fixture = paused({ kind: "reviewed-required", verify, release });
+    const work = fixture.handle();
+    await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
     expect(verify).toHaveBeenCalledExactlyOnceWith(fixture.request);
+    expect(release).toHaveBeenCalledExactlyOnceWith(fixture.request, expect.any(AbortSignal));
     expect(mocks.acquire).toHaveBeenCalledExactlyOnceWith(expect.anything(), scope);
     expect(verify.mock.invocationCallOrder[0]).toBeLessThan(mocks.acquire.mock.invocationCallOrder[0]!);
-    expect(mocks.acquire.mock.invocationCallOrder[0]).toBeLessThan(fixture.controls.continue.mock.invocationCallOrder[0]!);
-    expect(fixture.lifecycle.releaseSubmissionFence).toHaveBeenCalledWith(true);
+    expect(mocks.acquire.mock.invocationCallOrder[0]).toBeLessThan(release.mock.invocationCallOrder[0]!);
+    expect(fixture.state.pendingSubmissionFence).toMatchObject({ state: "ready" });
+    expect(fixture.state.submissionRequestStarted).toBe(false);
+    expect(fixture.lifecycle.releaseSubmissionFence).not.toHaveBeenCalled();
+    expect(fixture.controls.abort).not.toHaveBeenCalled();
+    const duplicate = { ...fixture.controls, abort: vi.fn().mockResolvedValue(undefined) };
+    await fixture.handle(duplicate);
+    expect(duplicate.abort).toHaveBeenCalledExactlyOnceWith("aborted");
+    acknowledge("started");
+    await work;
+    expect(fixture.state.submissionRequestStarted).toBe(true);
+    expect(fixture.lifecycle.releaseSubmissionFence).toHaveBeenCalledExactlyOnceWith(true);
+    expect(fixture.controls.abort).toHaveBeenCalledExactlyOnceWith("aborted");
     await fixture.handle();
     expect(verify).toHaveBeenCalledOnce();
-    expect(fixture.controls.continue).toHaveBeenCalledOnce();
-    expect(fixture.controls.abort).toHaveBeenLastCalledWith("aborted");
+    expect(release).toHaveBeenCalledOnce();
+    expect(fixture.controls.continue).not.toHaveBeenCalled();
+    expect(fixture.controls.fallback).not.toHaveBeenCalled();
   });
 
-  it.each(["unbound", "false", "thrown", "redirected", "non-navigation"] as const)(
+  it.each(["unbound", "no release", "false", "thrown", "redirected", "non-navigation"] as const)(
     "aborts and closes the reviewed page before any marker for %s", async kind => {
       const verify = vi.fn().mockImplementation(() => {
         if (kind === "thrown") throw new Error("private browser data");
         return kind !== "false";
       });
+      const release = fakeRelease();
       const fixture = paused(
-        { kind: "reviewed-required", verify: kind === "unbound" ? null : verify },
+        kind === "no release" ? { kind: "reviewed-required", verify } as unknown as SubmissionRequestProtection
+          : { kind: "reviewed-required", verify: kind === "unbound" ? null : verify, release },
         { isNavigation: kind !== "non-navigation", redirected: kind === "redirected" },
       );
       await fixture.handle();
@@ -137,6 +164,7 @@ describe("paused reviewed request before the database start fence", () => {
       expect(fixture.state.submissionRequestStarted).toBe(false);
       expect(fixture.state.submissionExecutionStartAttempted).toBe(false);
       expect(mocks.acquire).not.toHaveBeenCalled();
+      expect(release).not.toHaveBeenCalled();
       expect(fixture.controls.continue).not.toHaveBeenCalled();
       expect(fixture.controls.fallback).not.toHaveBeenCalled();
     },
@@ -144,10 +172,73 @@ describe("paused reviewed request before the database start fence", () => {
 
   it("honors Stop while the matching reviewed request is being checked", async () => {
     const verify = vi.fn(async () => { fixture.state.stopController.abort(); return true; });
-    const fixture = paused({ kind: "reviewed-required", verify });
+    const release = fakeRelease();
+    const fixture = paused({ kind: "reviewed-required", verify, release });
     await fixture.handle();
     expect(fixture.controls.abort).toHaveBeenCalledExactlyOnceWith("aborted");
     expect(mocks.acquire).not.toHaveBeenCalled();
+    expect(release).not.toHaveBeenCalled();
+    expect(fixture.controls.continue).not.toHaveBeenCalled();
+  });
+
+  it.each(["not_started", "uncertain", "throws", "invalid boolean"] as const)(
+    "keeps the existing uncertainty outcome after a durable marker when release returns %s", async outcome => {
+      const release = vi.fn<ReviewedSubmissionRelease>().mockImplementation(async () => {
+        if (outcome === "throws") throw new Error("private browser data");
+        if (outcome === "invalid boolean") return true as unknown as "started";
+        return outcome;
+      });
+      const fixture = paused({ kind: "reviewed-required", verify: vi.fn().mockReturnValue(true), release });
+      await fixture.handle();
+      expect(release).toHaveBeenCalledOnce();
+      expect(fixture.state.submissionRequestStarted).toBe(false);
+      expect(fixture.state.submissionAcknowledgementUncertain).toBe(true);
+      expect(fixture.lifecycle.closeActiveSubmissionContext).toHaveBeenCalledOnce();
+      expect(fixture.lifecycle.releaseSubmissionFence).toHaveBeenCalledExactlyOnceWith(false);
+      expect(fixture.lifecycle.markSubmissionUncertain).toHaveBeenCalledExactlyOnceWith(UNCONFIRMED_SUBMISSION_MESSAGE);
+      expect(fixture.controls.abort).toHaveBeenCalledExactlyOnceWith("failed");
+      expect(fixture.controls.continue).not.toHaveBeenCalled();
+      await fixture.handle();
+      expect(release).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("cancels the protected release on an acknowledgement timeout, without accepting a late acknowledgement", async () => {
+    vi.useFakeTimers();
+    try {
+      let observeStart!: (signal: AbortSignal) => void;
+      let acknowledge!: (value: "started") => void;
+      const start = new Promise<AbortSignal>(resolve => { observeStart = resolve; });
+      const release = vi.fn<ReviewedSubmissionRelease>((_request, signal) => {
+        observeStart(signal);
+        return new Promise(resolve => { acknowledge = resolve; });
+      });
+      const fixture = paused({ kind: "reviewed-required", verify: vi.fn().mockReturnValue(true), release });
+      const work = fixture.handle();
+      const signal = await start;
+      expect(signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(8_000);
+      await work;
+      expect(signal.aborted).toBe(true);
+      acknowledge("started");
+      await Promise.resolve();
+      expect(fixture.state.submissionRequestStarted).toBe(false);
+      expect(fixture.state.submissionAcknowledgementUncertain).toBe(true);
+      expect(fixture.lifecycle.markSubmissionUncertain).toHaveBeenCalledExactlyOnceWith(UNCONFIRMED_SUBMISSION_MESSAGE);
+      expect(fixture.lifecycle.releaseSubmissionFence).toHaveBeenCalledExactlyOnceWith(false);
+      expect(fixture.controls.continue).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(["ordinary", "reviewed-required"] as const)("preserves uncertainty from the %s fence without releasing", async kind => {
+    const release = fakeRelease();
+    const fixture = paused(kind === "ordinary" ? { kind } : { kind, verify: vi.fn().mockReturnValue(true), release });
+    mocks.acquire.mockResolvedValueOnce({ state: "uncertain", release: vi.fn() });
+    await fixture.handle();
+    expect(release).not.toHaveBeenCalled();
+    expect(fixture.state.submissionRequestStarted).toBe(kind === "ordinary");
+    expect(fixture.state.submissionAcknowledgementUncertain).toBe(kind === "reviewed-required");
+    expect(fixture.lifecycle.markSubmissionUncertain).toHaveBeenCalledExactlyOnceWith(UNCONFIRMED_SUBMISSION_MESSAGE);
     expect(fixture.controls.continue).not.toHaveBeenCalled();
   });
 

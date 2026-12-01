@@ -3,7 +3,8 @@ import { runGreenhouseFlow } from "../flows/greenhouse-flow.js";
 import { getPool } from "../db/apply-results.js";
 import { createPgApplicationSubmitTool } from "../runtime/tools/application-submit-tool.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
-import { runApplyBrowserStrategy, runApplySubmitStrategy } from "./apply-browser-strategy.js";
+import type { ReviewedSubmissionRelease } from "./application-submission-route-gate.js";
+import { runApplyBrowserStrategy, runApplySubmitStrategy, type ReviewedBrowserSubmission } from "./apply-browser-strategy.js";
 
 vi.mock("../flows/greenhouse-flow.js", () => ({ runGreenhouseFlow: vi.fn() }));
 vi.mock("../db/apply-results.js", () => ({ getPool: vi.fn().mockReturnValue({}) }));
@@ -45,6 +46,7 @@ describe("private reviewed strategy admission", () => {
   const page = { url: () => applyUrl } as never;
   const createTool = vi.mocked(createPgApplicationSubmitTool);
   const manual = { status: "failed", errorCode: "browser_manual" };
+  const protectedRelease = () => vi.fn<ReviewedSubmissionRelease>().mockResolvedValue("started");
 
   function context(flow: string, dryRun = false) {
     return {
@@ -65,7 +67,7 @@ describe("private reviewed strategy admission", () => {
 
   it.each([["lever", false], ["greenhouse", true]] as const)(
     "keeps reviewed provider unavailable on %s with dry-run=%s even with a runner", async (flow, dryRun) => {
-      await runApplySubmitStrategy(context(flow, dryRun), page, vi.fn(), vi.fn());
+      await runApplySubmitStrategy(context(flow, dryRun), page, vi.fn(), { run: vi.fn(), release: protectedRelease() });
       expect(createTool.mock.calls[0]?.[0]).not.toHaveProperty("submitReviewed");
     },
   );
@@ -75,11 +77,19 @@ describe("private reviewed strategy admission", () => {
     expect(createTool).toHaveBeenCalledExactlyOnceWith({ pool: getPool(), identity: approval, submit: expect.any(Function) });
   });
 
+  it("does not grant reviewed reservation capability to a browser runner without its transport release", async () => {
+    const run = vi.fn();
+    await runApplySubmitStrategy(context("greenhouse"), page, vi.fn(), { run } as unknown as ReviewedBrowserSubmission);
+    expect(createTool.mock.calls[0]?.[0]).not.toHaveProperty("submitReviewed");
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it("waits for the paused request result and never accepts a reviewed success without a released request", async () => {
     const attempt = context("greenhouse");
     const ordinary = vi.fn();
     const reviewed = vi.fn().mockResolvedValue({ status: "submitted", durationMs: 1 });
-    await runApplySubmitStrategy(attempt, page, ordinary, reviewed);
+    const release = protectedRelease();
+    await runApplySubmitStrategy(attempt, page, ordinary, { run: reviewed, release });
     const provider = createTool.mock.calls[0]?.[0].submitReviewed;
     expect(provider).toBeTypeOf("function");
     const request = {
@@ -100,7 +110,7 @@ describe("private reviewed strategy admission", () => {
     await expect(result).resolves.toEqual({ confirmationId: "application:task" });
     expect(reviewed).toHaveBeenCalledWith({
       reviewedCoverLetter: text, approvedApplyUrl: applyUrl, signal: request.context.signal, beforeSubmit: request.beforeSubmit,
-    });
+    }, release);
     expect(ordinary).not.toHaveBeenCalled();
   });
 });

@@ -20,12 +20,18 @@ import { replayPattern } from "../patterns/replay.js";
 import type { Page } from "playwright-core";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { APPLY_TIMEOUT_MS } from "./apply-job-finalization.js";
+import type { ReviewedSubmissionRelease } from "./application-submission-route-gate.js";
+
+export type ReviewedBrowserSubmission = Readonly<{
+  release: ReviewedSubmissionRelease;
+  run(input: Parameters<ReviewedBrowserSubmitRunner>[0], release: ReviewedSubmissionRelease): ReturnType<ReviewedBrowserSubmitRunner>;
+}>;
 
 export async function runApplySubmitStrategy(
   context: ApplyJobRunContext,
   page: Page,
   runBrowserFlow: (typedSubmitGuard?: (intent?: SubmissionRequestIntent) => Promise<boolean>) => Promise<HarnessResult>,
-  runReviewedBrowserFlow?: ReviewedBrowserSubmitRunner,
+  reviewedBrowser?: ReviewedBrowserSubmission,
 ): Promise<HarnessResult> {
   const { payload, submissionIdentity } = context;
   const { userId, jobId, receiptId, constraintHash, applicationTaskId } = payload;
@@ -47,9 +53,11 @@ export async function runApplySubmitStrategy(
     confirmationId,
     postSubmitUrl: () => page.url(),
   });
-  const submitReviewed = state.flow === "greenhouse" && !payload.dryRun && runReviewedBrowserFlow
+  const release = reviewedBrowser?.release;
+  const submitReviewed = state.flow === "greenhouse" && !payload.dryRun
+    && typeof release === "function" && typeof reviewedBrowser?.run === "function"
     ? createReviewedBrowserSubmitProvider({
-      run: async input => finishRouteWork(await runReviewedBrowserFlow(input), true), confirmationId,
+      run: async input => finishRouteWork(await reviewedBrowser.run(input, release), true), confirmationId,
     })
     : undefined;
   const tool = createPgApplicationSubmitTool({ pool: getPool(), submit, identity: submissionIdentity, ...(submitReviewed ? { submitReviewed } : {}) });

@@ -6,7 +6,10 @@ import { readReviewedApplicationSubmitSelection } from "../db/reviewed-applicati
 import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow } from "../flows/greenhouse-flow.js";
 import { runApplySubmitStrategy } from "./apply-browser-strategy.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
-import { isAllowedAtsDestination, prepareReviewedRequestProtection, runApplyBrowserSession } from "./apply-browser-session.js";
+import type { ReviewedSubmissionRelease } from "./application-submission-route-gate.js";
+import {
+  isAllowedAtsDestination, prepareReviewedRequestProtection, runApplyBrowserSession, type ProtectReviewedSubmitTransport,
+} from "./apply-browser-session.js";
 
 vi.mock("../cloak/pool.js", () => ({ withCloakContext: vi.fn() }));
 vi.mock("../cloak/captcha.js", () => ({ detectCaptcha: vi.fn().mockResolvedValue(false) }));
@@ -39,6 +42,7 @@ describe("reviewed private transport handoff", () => {
   const field = { fieldName: "job_application[cover_letter_text]", encoding: "application/x-www-form-urlencoded" } as const;
   const text = "Bonjour résumé team.\nThank you. 📝";
   const manual = { status: "manual", durationMs: 1 } as const;
+  const fakeRelease = () => vi.fn<ReviewedSubmissionRelease>().mockResolvedValue("started");
 
   function fixture() {
     const identity = {
@@ -81,25 +85,32 @@ describe("reviewed private transport handoff", () => {
     expect(runApplySubmitStrategy).toHaveBeenCalledWith(context, expect.anything(), expect.any(Function), undefined);
   });
 
-  it.each(["legacy", "unknown form", "different action origin", "transport unavailable"] as const)(
+  it.each(["legacy", "unknown form", "different action origin", "transport unavailable", "boolean claim", "readback only"] as const)(
     "keeps the private adapter unavailable for %s", async label => {
       const { context } = fixture();
-      const protect = vi.fn().mockResolvedValue(label !== "transport unavailable");
+      const release = fakeRelease();
+      const claimed = {
+        "transport unavailable": null, "boolean claim": true, "readback only": { verify: () => true },
+      };
+      const result = label in claimed ? claimed[label as keyof typeof claimed] : { release };
+      const protect = vi.fn<ProtectReviewedSubmitTransport>().mockResolvedValue(result as Awaited<ReturnType<ProtectReviewedSubmitTransport>>);
       if (label === "legacy") vi.mocked(readReviewedApplicationSubmitSelection).mockResolvedValueOnce({ kind: "absent" });
       if (label === "unknown form") vi.mocked(prepareReviewedGreenhouseSubmitForm).mockResolvedValueOnce(null);
       if (label === "different action origin") vi.mocked(prepareReviewedGreenhouseSubmitForm).mockResolvedValueOnce({
         ...form, intent: { url: "https://outside.example/accept", method: "POST" },
       });
       await runApplyBrowserSession(context, protect);
-      expect(protect).toHaveBeenCalledTimes(label === "transport unavailable" ? 1 : 0);
+      expect(protect).toHaveBeenCalledTimes(label in claimed ? 1 : 0);
       expect(runApplySubmitStrategy).toHaveBeenCalledWith(context, expect.anything(), expect.any(Function), undefined);
       expect(runGreenhouseFlow).not.toHaveBeenCalled();
+      expect(release).not.toHaveBeenCalled();
     },
   );
 
   it("installs a pending reviewed request gate before writing and only arms after the tool guard and field binding", async () => {
     const { context, page, browser, client } = fixture();
-    const protect = vi.fn().mockResolvedValue(true);
+    const release = fakeRelease();
+    const protect = vi.fn<ProtectReviewedSubmitTransport>().mockResolvedValue({ release });
     const approve = vi.fn().mockResolvedValue(true);
     vi.mocked(runGreenhouseFlow).mockImplementation(async (_page, task, reviewed) => {
       expect(task.persona.coverLetter).not.toBe(text);
@@ -111,12 +122,15 @@ describe("reviewed private transport handoff", () => {
       expect(await reviewed.beforeSubmit(form.intent, field)).toBe(true);
       expect(approve).toHaveBeenCalledExactlyOnceWith(form.intent);
       expect(context.state.armedSubmissionIntent).toEqual(form.intent);
+      expect(release).not.toHaveBeenCalled();
       return manual;
     });
     vi.mocked(runApplySubmitStrategy).mockImplementation(async (_context, _page, _ordinary, reviewed) => {
       expect(protect).toHaveBeenCalledExactlyOnceWith(page, form.intent);
       if (!reviewed) throw new Error("Missing reviewed provider");
-      return reviewed({ approvedApplyUrl: applyUrl, reviewedCoverLetter: text, beforeSubmit: approve, signal: new AbortController().signal });
+      return reviewed.run({
+        approvedApplyUrl: applyUrl, reviewedCoverLetter: text, beforeSubmit: approve, signal: new AbortController().signal,
+      }, reviewed.release);
     });
     try { await runApplyBrowserSession(context, protect); } finally {
       if (context.state.submissionFenceTimer) clearTimeout(context.state.submissionFenceTimer);
@@ -128,13 +142,15 @@ describe("reviewed private transport handoff", () => {
   });
 
   it("checks actual paused bytes only after a single private field binding", async () => {
-    const proof = prepareReviewedRequestProtection(text);
+    const release = fakeRelease();
+    const proof = prepareReviewedRequestProtection(text, release);
     const contentType = { name: "Content-Type", value: field.encoding };
     const body = Buffer.from(new URLSearchParams({ [field.fieldName]: text.replace(/\n/g, "\r\n") }).toString());
     const postDataBuffer = vi.fn().mockReturnValue(body);
     const headersArray = vi.fn().mockResolvedValue([contentType, { name: "Content-Length", value: String(body.length) }]);
     const request = { method: () => "POST", headersArray, postDataBuffer } as unknown as Request;
     if (proof.protection.kind !== "reviewed-required" || !proof.protection.verify) throw new Error("Missing body verification");
+    expect(proof.protection.release).toBe(release);
     const verify = proof.protection.verify;
     expect(await verify(request)).toBe(false);
     expect(postDataBuffer).not.toHaveBeenCalled();

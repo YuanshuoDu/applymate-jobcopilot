@@ -12,14 +12,16 @@ import type { ApplyTask } from "../harness/agent-harness.js";
 import type { Page } from "playwright-core";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { SUBMISSION_START_OBSERVATION_TIMEOUT_MS } from "./apply-job-finalization.js";
-import { createApplicationSubmissionRouteHandler, type SubmissionRequestProtection } from "./application-submission-route-gate.js";
-import { runApplyBrowserStrategy, runApplySubmitStrategy } from "./apply-browser-strategy.js";
+import {
+  createApplicationSubmissionRouteHandler, type ReviewedSubmissionRelease, type SubmissionRequestProtection,
+} from "./application-submission-route-gate.js";
+import { runApplyBrowserStrategy, runApplySubmitStrategy, type ReviewedBrowserSubmission } from "./apply-browser-strategy.js";
 import { persistApplyJobOutcome } from "./apply-job-outcomes.js";
-import type { ReviewedBrowserSubmitRunner } from "../runtime/tools/browser-submit-provider.js";
 import { matchesReviewedGreenhouseSubmitRequest } from "./reviewed-greenhouse-submit-request.js";
 
-/** True only after exact native transport protection is installed for the life of this page. */
-export type ProtectReviewedSubmitTransport = (page: Page, intent: SubmissionRequestIntent) => Promise<boolean>;
+/** Register only a transport that owns the exact protected one-hop release. */
+export type ProtectReviewedSubmitTransport = (page: Page, intent: SubmissionRequestIntent) =>
+  Promise<Readonly<{ release: ReviewedSubmissionRelease }> | null>;
 
 export async function runApplyBrowserSession(
   context: ApplyJobRunContext, protectReviewedTransport?: ProtectReviewedSubmitTransport,
@@ -137,13 +139,7 @@ export async function runApplyBrowserSession(
         beforeSubmit: async (intent?: SubmissionRequestIntent): Promise<boolean> => {
           if (!isValidSubmissionIntent(intent) || !await canSubmit()) return false;
           if (!state.approvedTurnScope) return true;
-          if (!await installRoute(intent, { kind: "ordinary" })) {
-            if (state.stopController.signal.aborted || state.turnStopped) {
-              await context.lifecycle!.closeActivePage();
-            }
-            return false;
-          }
-          const armed = arm(intent);
+          const armed = await installRoute(intent, { kind: "ordinary" }) && arm(intent);
           if (!armed && (state.stopController.signal.aborted || state.turnStopped)) await context.lifecycle!.closeActivePage();
           return armed;
         },
@@ -151,26 +147,32 @@ export async function runApplyBrowserSession(
     };
     const runBrowserFlow = (typedSubmitGuard?: (intent?: SubmissionRequestIntent) => Promise<boolean>) =>
       runApplyBrowserStrategy(context, page, applyTask, challengeAllowsAction, typedSubmitGuard);
-    let reviewedRunner: ReviewedBrowserSubmitRunner | undefined;
+    let reviewedBrowser: ReviewedBrowserSubmission | undefined;
     if (protectReviewedTransport && operation === "submit" && state.approvedTurnScope && state.flow === "greenhouse" && !dryRun) {
-      const form = await prepareProtectedReviewedForm(context, page, protectReviewedTransport);
-      if (form && await canSubmit()) reviewedRunner = async ({ reviewedCoverLetter, approvedApplyUrl, signal, beforeSubmit }) => {
-        const unavailable = { status: "manual", durationMs: 0, error: "Reviewed submission is unavailable." } as const;
-        if (approvedApplyUrl.trim() !== taskContext.applyUrl || signal.aborted || !await canSubmit()) return unavailable;
-        const guards = prepareReviewedRequestProtection(reviewedCoverLetter);
-        const stillOriginal = (intent: SubmissionRequestIntent) => matchesSubmissionRequest(form.intent, {
-          url: () => intent.url, method: () => intent.method,
-        });
-        return runGreenhouseFlow(page, applyTask, {
-          form, content: reviewedCoverLetter, signal,
-          beforeWrite: async intent => stillOriginal(intent) && await canSubmit()
-            && await installRoute(intent, guards.protection),
-          beforeSubmit: async (intent, field) => stillOriginal(intent) && await beforeSubmit(intent) && await canSubmit()
-            && guards.bind(field) && arm(intent),
-        });
-      };
+      const prepared = await prepareProtectedReviewedForm(context, page, protectReviewedTransport);
+      if (prepared && await canSubmit()) {
+        const { form } = prepared;
+        reviewedBrowser = {
+          release: prepared.release,
+          async run({ reviewedCoverLetter, approvedApplyUrl, signal, beforeSubmit }, release) {
+            const unavailable = { status: "manual", durationMs: 0, error: "Reviewed submission is unavailable." } as const;
+            if (approvedApplyUrl.trim() !== taskContext.applyUrl || signal.aborted || !await canSubmit()) return unavailable;
+            const guards = prepareReviewedRequestProtection(reviewedCoverLetter, release);
+            const stillOriginal = (intent: SubmissionRequestIntent) => matchesSubmissionRequest(form.intent, {
+              url: () => intent.url, method: () => intent.method,
+            });
+            return runGreenhouseFlow(page, applyTask, {
+              form, content: reviewedCoverLetter, signal,
+              beforeWrite: async intent => stillOriginal(intent) && await canSubmit()
+                && await installRoute(intent, guards.protection),
+              beforeSubmit: async (intent, field) => stillOriginal(intent) && await beforeSubmit(intent) && await canSubmit()
+                && guards.bind(field) && arm(intent),
+            });
+          },
+        };
+      }
     }
-    const harnessResult = await runApplySubmitStrategy(context, page, runBrowserFlow, reviewedRunner);
+    const harnessResult = await runApplySubmitStrategy(context, page, runBrowserFlow, reviewedBrowser);
     if (state.queueCatchStarted || state.submissionSuperseded) return;
     await persistApplyJobOutcome(context, page, harnessResult);
   });
@@ -191,11 +193,13 @@ async function prepareProtectedReviewedForm(context: ApplyJobRunContext, page: P
     const form = await prepareReviewedGreenhouseSubmitForm(page);
     if (!form || new URL(form.intent.url).origin !== new URL(page.url()).origin) return null;
     if (await page.evaluate(() => Boolean(navigator.serviceWorker?.controller))) return null;
-    return await protect(page, form.intent) === true ? form : null;
+    const transport = await protect(page, form.intent);
+    const release = transport?.release;
+    return typeof release === "function" ? { form, release: release.bind(transport) } : null;
   } catch { return null; }
 }
 
-export function prepareReviewedRequestProtection(text: string): {
+export function prepareReviewedRequestProtection(text: string, release: ReviewedSubmissionRelease): {
   protection: SubmissionRequestProtection; bind(field: ReviewedGreenhouseSubmitField): boolean;
 } {
   let bound: ReviewedGreenhouseSubmitField | null = null;
@@ -205,7 +209,7 @@ export function prepareReviewedRequestProtection(text: string): {
       bound = { ...field };
       return true;
     },
-    protection: { kind: "reviewed-required", verify: async request => {
+    protection: { kind: "reviewed-required", release, verify: async request => {
       if (!bound) return false;
       const headers = new Map<string, string>();
       for (const { name, value } of await request.headersArray()) {
