@@ -18,6 +18,7 @@ import type { TurnEngineOptions, TurnEngineStore } from "./turns/turn-engine-typ
 import { loadCanonicalTurnState, type CanonicalTurnState, type CanonicalTurnStateLoadOptions } from "./canonical-turn-state.js"
 import { loadSelectedJobPreparation } from "./selected-job-preparation.js"
 import { taskGraphRuntimeForTurn } from "./subagents/task-graph-templates.js"
+import { createCanonicalSponsorshipFinalAnswerRuntime } from "./canonical-turn-sponsorship-final-answer.js"
 import { readSelectedJobSourceDigestWithClient } from "./subagents/selected-job-artifact-context.js"
 import { AgentTreeManager } from "./subagents/manager.js"
 import { PgSubagentTaskStore } from "./subagents/pg-store.js"
@@ -130,7 +131,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     const { interactiveDiscoveryMode, objectiveTaskGraphMode, taskGraphPlanningEnabled, selectedJobMode, selectedJobBatch, scheduledDraftMode, selectedJobPreparation,
       turnCoordination, nativeQuestionWaitEnabled, toolCapabilities, lifecycle, toolRuntime, rootTools, root, durableWaitPort } = setup
     let { state, runtime: batchRuntime } = prepareCanonicalSelectedJobBatchRuntime({ pool, lease, root, state: setup.state, selectedJobBatch, commandPort: options.taskGraphCommandPort, rootTasks, now })
-    const selectedJobRootMode = selectedJobMode || Boolean(selectedJobBatch)
+    const sponsorshipFinalAnswer = createCanonicalSponsorshipFinalAnswerRuntime({ pool, state, root, turnCoordination }); const selectedJobRootMode = selectedJobMode || Boolean(selectedJobBatch)
     let acceptedGraphWitness: Extract<Awaited<ReturnType<typeof selectedJobArtifactCompletionGateWithWitness>>, { ok: true }>['witness'] | undefined
     const nativeVerification = createCanonicalNativeVerificationRuntime({
       pool, factory: options.nativeVerificationFactory, coordination: turnCoordination, durableWaitPort,
@@ -147,7 +148,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
       draftHeadReader: options.selectedJobArtifactHeadReader, sourceDigestLoader: options.selectedJobSourceDigestLoader,
     }) : undefined
     const terminalGuard = createCanonicalTurnTerminalGuard({
-      enabled: selectedJobMode || objectiveTaskGraphMode || !!rootTasks.checkCompletion || taskGraphPlanningEnabled, nativeVerification,
+      enabled: selectedJobMode || objectiveTaskGraphMode || !!rootTasks.checkCompletion || taskGraphPlanningEnabled || sponsorshipFinalAnswer.required, nativeVerification, ...sponsorshipFinalAnswer.terminalOptions,
       checkRootGraph: rootTasks.checkCompletion || taskGraphPlanningEnabled ? async (client, nativeVerificationPassed, terminalAdmission) => batchRuntime
         ? batchRuntime.checkTerminal(client, nativeVerificationPassed)
         : rootTasks.checkCompletion?.({ lease, rootTaskId: root.id, now: now(), taskGraphVerification: true,
@@ -213,12 +214,12 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     const actorRole = (record(state.toolPolicySnapshot).role as PolicyRole | undefined) ?? "orchestrator"
     let webOwnsExecution = false
     const rootCompletionGate = scheduledPipeline.attachCompletion({ gate: createCanonicalRootCompletionGate({
-      enabled: !!rootTasks.checkCompletion || selectedJobMode || interactiveDiscoveryMode || objectiveTaskGraphMode || taskGraphPlanningEnabled, nativeVerification,
+      enabled: !!rootTasks.checkCompletion || selectedJobMode || interactiveDiscoveryMode || objectiveTaskGraphMode || taskGraphPlanningEnabled || sponsorshipFinalAnswer.required, nativeVerification,
       onCandidateStart: () => { acceptedGraphWitness = undefined; scheduledDraftRuntime?.clear(); batchRuntime?.clear() },
       checkChildren: () => batchRuntime ? batchRuntime.checkCandidate(nativeVerification.accepted()) : rootTasks.checkCompletion?.({ lease, rootTaskId: root.id, now: now(), taskGraphVerification: true, nativeVerificationPassed: nativeVerification.accepted(), requireTaskGraph: objectiveTaskGraphMode }),
       readTaskGraphDenialCheckpoint: taskGraphDenialCheckpointReader({ enabled: taskGraphPlanningEnabled, rootTasks, lease, rootTaskId: root.id, now }),
       interactiveDiscovery: interactiveDiscoveryMode ? () => interactiveDiscoveryCompletionGate({ pool, lease, root, load: options.interactiveDiscoveryShortlistLoader, accept: shortlist => { acceptedDiscoveryShortlist = shortlist }, markUnavailable: () => { discoveryFailureCode = "discovery_runtime_unavailable" } }) : undefined,
-      selectedJobMode, selectedJobCompletion: selectedJobCompletion ?? (scheduledDraftRuntime ? () => scheduledDraftRuntime.complete() : undefined),
+      selectedJobMode, selectedJobCompletion: selectedJobCompletion ?? (scheduledDraftRuntime ? () => scheduledDraftRuntime.complete() : undefined), ...sponsorshipFinalAnswer.candidateOptions,
     }), owner: scheduledPipelineOwner, onWebAccepted: () => { webOwnsExecution = true },
       candidateStore: scheduledCandidateStore, rootAttemptCount: scheduledPipelineOwner?.rootAttemptCount ?? 1,
       waitPort: durableWaitPort,
@@ -236,7 +237,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
       durableWaitControlReader: durableWaitPort, ...(state.recoveredWaitControl ? { recoveredWaitControl: state.recoveredWaitControl } : {}),
       ...(recoveredFinalCandidate !== undefined ? { recoveredFinalCandidate } : {}),
       ...(state.pendingToolCalls?.length ? { toolCallRecovery: classifyToolCallRecovery(state.pendingToolCalls, (name, version) => toolRuntime.registry.resolve(name, version)) } : {}),
-      completionGate: rootCompletionGate,
+      completionGate: rootCompletionGate, ...sponsorshipFinalAnswer.executionOptions,
     })
     await executionProjection.start({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId })
     await sessionProjection.start({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId })
