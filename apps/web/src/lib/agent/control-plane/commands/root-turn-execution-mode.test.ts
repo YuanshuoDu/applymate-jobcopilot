@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import {
-  OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, VERIFIED_SHORTLIST_SELECTION_SCHEMA,
+  OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, REVIEWED_APPLICATION_REVIEW_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, VERIFIED_SHORTLIST_SELECTION_SCHEMA,
   type VerifiedShortlistSelectionBinding,
 } from "@jobcopilot/agent-protocol"
 
@@ -9,6 +9,7 @@ import { rootTurnExecutionData } from "./root-turn-execution-mode"
 const user = { source: "user", clientMessageId: "root-command" } as const
 const rootInput = { goal: "Prepare a job", content: [{ type: "text" as const, text: "Prepare a job" }] }
 const selectedJobPreparation = { jobId: "job_1" }
+const reviewedIntent = { ...REVIEWED_APPLICATION_REVIEW_INTENT, sourceTurnId: "source_turn_1", jobId: "job_1" }
 const verifiedShortlistSelection: VerifiedShortlistSelectionBinding = {
   schemaVersion: VERIFIED_SHORTLIST_SELECTION_SCHEMA,
   source: { sessionId: "session_1", sourceTurnId: "source_turn", rootTaskId: "root_1", graphItemId: "task-graph-root_1", graphRevision: 3 },
@@ -38,6 +39,29 @@ describe("rootTurnExecutionData", () => {
       executionMode: "canonical_task_graph",
       input: { ...rootInput, clientMessageId: user.clientMessageId, intent, verifiedShortlistSelection },
     })
+  })
+
+  it("marks only the exact user reviewed-application intent canonical without adding a selection field", () => {
+    expect(rootTurnExecutionData(user, { ...rootInput, intent: reviewedIntent })).toEqual({
+      executionMode: "canonical_task_graph",
+      input: { ...rootInput, clientMessageId: user.clientMessageId, intent: reviewedIntent },
+    })
+  })
+
+  it.each([
+    ["a mixed selected Job", { selectedJobPreparation }],
+    ["an Objective verification requirement", { verificationRequirements: null }],
+    ["a batch selection", { verifiedShortlistSelection }],
+    ["a missing source Turn", { intent: { ...REVIEWED_APPLICATION_REVIEW_INTENT, jobId: "job_1" } }],
+    ["an empty Job", { intent: { ...REVIEWED_APPLICATION_REVIEW_INTENT, sourceTurnId: "source_turn_1", jobId: " " } }],
+  ] as const)("rejects reviewed intent with %s", (_label, mixed) => {
+    expect(() => rootTurnExecutionData(user, { ...rootInput, intent: reviewedIntent, ...mixed }))
+      .toThrow("reviewed_application_review_turn_binding_invalid")
+  })
+
+  it("keeps reviewed application review restricted to a user Turn", () => {
+    expect(() => rootTurnExecutionData({ ...user, source: "automation" }, { ...rootInput, intent: reviewedIntent }))
+      .toThrow("reviewed_application_review_turn_binding_invalid")
   })
 
   it.each([
