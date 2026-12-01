@@ -50,6 +50,8 @@ const dispatch = { id: "turn-dispatch-1", topic: "agent.turn.dispatch", aggregat
 
 function fixture(options: {
   scopeDenied?: "owner" | "session" | "turn" | "root" | "dispatch"
+  waitShapeRows?: readonly Row[]
+  lockedSession?: Row
   request?: TurnJobPayload
   events?: readonly Row[]
   dispatch?: Row
@@ -69,7 +71,12 @@ function fixture(options: {
     if (sql.includes('SELECT session."userId", turn."rootTaskId"')) return {
       rows: options.scopeDenied === "owner" ? [] : [{ userId: proof.userId, rootTaskId: proof.rootTaskId }],
     }
-    if (sql.includes('SELECT "id" FROM "agent_sessions"')) return { rows: options.scopeDenied === "session" ? [] : [{ id: request.sessionId }] }
+    if (sql.startsWith('SELECT 1 FROM "application_tasks" AS app')) return { rows: options.waitShapeRows ?? [{}] }
+    if (sql.includes('SELECT "id", "userId", "status" FROM "agent_sessions"')) return {
+      rows: options.scopeDenied === "session" ? [] : [options.lockedSession ?? {
+        id: request.sessionId, userId: proof.userId, status: "waiting_for_user",
+      }],
+    }
     if (sql.includes('UPDATE "agent_turns"')) {
       const stopped = options.stopIntent && sql.includes('NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey"=$8)') && args?.[7] === stopKey
       return { rows: stopped || options.scopeDenied === "turn" ? [] : [{
@@ -95,8 +102,13 @@ function fixture(options: {
 
 async function persistedReviewedFill(
   state: CanonicalApprovedApplicationSubmitResumeProof["state"],
-  queueFault?: "missing outbox" | "wrong worker task" | "wrong outbox ID",
+  options: {
+    queueFault?: "missing outbox" | "wrong worker task" | "wrong outbox ID"
+    sessionStatus?: "running" | "waiting_for_user"
+    approvalOverride?: Row
+  } = {},
 ) {
+  const { queueFault, sessionStatus = "waiting_for_user", approvalOverride } = options
   const { applicationTaskId, jobId, userId, sessionId, turnId, rootTaskId, fillerTaskId, approvalId, waitItemId, approvalRevision } = proof
   const binding = { sourceTurnId: "source-1", rootTaskId: "source-root-1", graphRevision: 3, jobId,
     writerTaskId: "writer-1", reviewerTaskId: "reviewer-1", reviewerToolCallId: "review-tool-1", artifactId: "artifact-1", version: 2,
@@ -152,13 +164,13 @@ async function persistedReviewedFill(
   const proofRows: ReadonlyArray<readonly [string, readonly Row[]]> = [
     ['FROM "agent_turns" AS turn JOIN "agent_sessions"', [{ id: turnId, userId, sessionId, source: "user", status: "in_progress",
       executionMode: null, rootTaskId, revision: proof.turnRevision, leaseOwnerId: payload.ownerId, leaseVersion: proof.turnLeaseVersion,
-      leaseExpiresAt: new Date(now.getTime() + leaseMs), sessionStatus: "waiting_for_user",
+      leaseExpiresAt: new Date(now.getTime() + leaseMs), sessionStatus,
       input: { reviewedApplicationMaterialSource: { schemaVersion: "agent-harness.v2.selected-job-reviewed-fill-source.v1", sourceTurnId: binding.sourceTurnId } } }]],
     ['FROM "sub_agent_tasks" AS root', [{ id: rootTaskId, status: "waiting_for_user", attemptCount: 1, leaseOwner: null, leaseExpiresAt: null }]],
     ['FROM "sub_agent_tasks" AS filler', [{ id: fillerTaskId, attemptCount: 1, result: { status: "filled_for_user_review" } }]],
     ['FROM "application_tasks"', [task]],
     ["'reviewed_application_fill_browser_started'", [browserStart]],
-    ['FROM "agent_approvals" AS approval JOIN', [approval]],
+    ['FROM "agent_approvals" AS approval JOIN', [{ ...approval, ...approvalOverride }]],
     ['FROM "agent_artifact"', [{ id: `application:${applicationTaskId}` }]],
     ['FROM "Job"', [{ id: jobId, status: "saved", workflowState: hasIntent ? "queued" : "ready_to_apply", url: applyUrl }]],
     ["'submission_queued'", hasIntent ? [event] : []],
@@ -185,15 +197,17 @@ describe("approved Fill terminal claim", () => {
       readProof.mockImplementationOnce(async (client, identity) => {
         expect(client).toBe(test.client)
         expect(identity).toMatchObject({ rootTaskId: proof.rootTaskId, now, lease: { ...payload, userId: proof.userId, leaseVersion: 4 } })
-        const [begin, isolation, lookup, tenant, source, xid, session, turn, root] = test.query.mock.calls
+        const [begin, isolation, lookup, tenant, waitShape, source, xid, session, turn, root] = test.query.mock.calls
         expect(begin).toEqual(["BEGIN"])
         expect(isolation).toEqual(["SET TRANSACTION ISOLATION LEVEL READ COMMITTED"])
         expect(lookup).toEqual([expect.stringContaining('turn."userId"=session."userId"'), [payload.sessionId, payload.turnId]])
         expect(lookup?.[0]).not.toMatch(/FOR (UPDATE|SHARE)/)
         expect(tenant).toEqual(["SELECT set_config($1, $2, true)", ["app.user_id", proof.userId]])
+        expect(waitShape).toEqual([expect.stringContaining('FROM "application_tasks"'), [payload.turnId, payload.sessionId, proof.userId]])
+        expect(waitShape?.[0]).not.toMatch(/FOR (UPDATE|SHARE)/)
         expect(source).toEqual([expect.stringContaining("pg_advisory_xact_lock"), [buildAgentSourceMaterialFenceKey(proof.userId)]])
         expect(xid).toEqual(["SELECT pg_current_xact_id()::text AS transaction_id"])
-        expect(session).toEqual([expect.stringContaining(`"status"='waiting_for_user' FOR UPDATE`), [payload.sessionId, proof.userId]])
+        expect(session).toEqual([expect.stringContaining(`"status" IN ('running','waiting_for_user') FOR UPDATE`), [payload.sessionId, proof.userId]])
         expect(turn).toEqual([expect.stringContaining('UPDATE "agent_turns"'), [payload.turnId, payload.sessionId, proof.userId,
           payload.ownerId, now, leaseMs, proof.rootTaskId, stopKey]])
         expect(turn?.[0]).toContain('"leaseExpiresAt"=$5::timestamp(3) + ($6 * INTERVAL \'1 millisecond\')')
@@ -226,6 +240,7 @@ describe("approved Fill terminal claim", () => {
   it("keeps exact wake lineage when the server re-arms delivery with a new owner", async () => {
     const request = { ...payload, ownerId: "recovery-worker" }
     const test = fixture({ request, dispatch: { ...dispatch, payload: request, attemptCount: 8 },
+      lockedSession: { id: request.sessionId, userId: proof.userId, status: "running" },
       events: [resolved, { ...wake, payload: { ...approved, answerAvailable: "[REDACTED]" } }, resumed] })
     readProof.mockResolvedValueOnce({ ...proof, turnOwnerId: request.ownerId })
     const lease = await claimApprovedFillTerminalLease({ ...test.input, dispatchGeneration: 8 })
@@ -233,9 +248,16 @@ describe("approved Fill terminal claim", () => {
     expect(getApprovedFillTerminalClaim(lease!)?.approvalId).toBe(proof.approvalId)
   })
 
-  it.each(["form_filled", "submission_authorized"] as const)("accepts exact %s evidence while Session projection is pending", async state => {
-    const stored = await persistedReviewedFill(state)
-    const test = fixture({ proofRows: stored.proofRows })
+  it.each([
+    ["waiting_for_user", "form_filled"],
+    ["waiting_for_user", "submission_authorized"],
+    ["running", "form_filled"],
+    ["running", "submission_authorized"],
+  ] as const)("accepts the exact owned %s Session with %s evidence", async (sessionStatus, state) => {
+    const stored = await persistedReviewedFill(state, { sessionStatus })
+    const test = fixture({ proofRows: stored.proofRows, lockedSession: {
+      id: payload.sessionId, userId: proof.userId, status: sessionStatus,
+    } })
     const lease = await claimApprovedFillTerminalLease(test.input)
     expect(lease).toMatchObject({ ...payload, userId: proof.userId, leaseVersion: 4 })
     expect(getApprovedFillTerminalClaim(lease!)).toMatchObject({ state, approvalScopeHash: stored.scopeHash,
@@ -244,8 +266,63 @@ describe("approved Fill terminal claim", () => {
     expect(test.query.mock.calls.at(-1)).toEqual(["COMMIT"])
   })
 
+  it.each([{ label: "missing", rows: [] }, { label: "ambiguous", rows: [{}, {}] }])(
+    "declines $label qualifying Wait evidence before taking the source fence or row locks",
+    async ({ rows }) => {
+      const test = fixture({ waitShapeRows: rows })
+
+      await expect(claimApprovedFillTerminalLease(test.input)).resolves.toBeNull()
+      const [sql, args] = test.query.mock.calls.find(([query]) => query.startsWith('SELECT 1 FROM "application_tasks"'))!
+      expect(args).toEqual([payload.turnId, payload.sessionId, proof.userId])
+      for (const predicate of [
+        'app."fillTurnId"=$1 AND app."fillTurnSessionId"=$2 AND app."fillTurnUserId"=$3',
+        'app."sessionId"=$2 AND app."userId"=$3',
+        'approval."taskId"=app."id" AND approval."jobId"=app."jobId"',
+        'approval."userId"=app."userId" AND approval."sessionId"=app."sessionId" AND approval."turnId"=app."fillTurnId"',
+        'item."sessionId"=approval."sessionId" AND item."turnId"=approval."turnId"',
+        `approval."type"='submit_application' AND approval."status"='approved'`,
+        'approval."consumedAt" IS NULL',
+        'approval."expiresAt" > clock_timestamp()',
+        `item."type"='approval_request' AND item."status"='completed'`,
+        `item."content"->>'decision'='approved'`,
+      ]) expect(sql).toContain(predicate)
+      expect(test.query.mock.calls.every(([query]) => !/FOR (UPDATE|SHARE)|pg_advisory_xact_lock|UPDATE "agent_turns"/.test(query))).toBe(true)
+      expect(readProof).not.toHaveBeenCalled()
+      expectRollback(test)
+    },
+  )
+
+  it.each([
+    { id: "another-session", userId: proof.userId, status: "running" },
+    { id: payload.sessionId, userId: "another-user", status: "running" },
+    { id: payload.sessionId, userId: proof.userId, status: "paused" },
+  ])("rejects a Session whose locked identity or state no longer matches", async lockedSession => {
+    const test = fixture({ lockedSession })
+    await expect(claimApprovedFillTerminalLease(test.input)).resolves.toBeNull()
+    expect(test.query.mock.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
+    expect(readProof).not.toHaveBeenCalled()
+    expectRollback(test)
+  })
+
+  it.each([
+    { label: "stale", approvalOverride: { expiresAt: now } },
+    { label: "rejected", approvalOverride: { status: "rejected" } },
+    { label: "wrong type", approvalOverride: { type: "review_application" } },
+  ])("rolls back if approval evidence is $label after the read-only filter", async ({ approvalOverride }) => {
+    const stored = await persistedReviewedFill("submission_authorized", { sessionStatus: "running", approvalOverride })
+    const test = fixture({ proofRows: stored.proofRows, lockedSession: {
+      id: payload.sessionId, userId: proof.userId, status: "running",
+    } })
+
+    await expect(claimApprovedFillTerminalLease(test.input)).resolves.toBeNull()
+    const lease = readProof.mock.calls[0]![1].lease as TurnLease
+    expect(getApprovedFillTerminalClaim(lease)).toBeUndefined()
+    expect(test.query.mock.calls.some(([sql]) => sql.startsWith('UPDATE "agent_outbox"'))).toBe(false)
+    expectRollback(test)
+  })
+
   it.each(["missing outbox", "wrong worker task", "wrong outbox ID"] as const)("rolls back the accepted wake with %s in the submit proof", async fault => {
-    const stored = await persistedReviewedFill("submission_authorized", fault)
+    const stored = await persistedReviewedFill("submission_authorized", { queueFault: fault })
     const test = fixture({ proofRows: stored.proofRows })
     await expect(claimApprovedFillTerminalLease(test.input)).resolves.toBeNull()
     expect(test.query.mock.calls.some(([, args]) => String(args?.[0]).startsWith("application-submit:"))).toBe(true)

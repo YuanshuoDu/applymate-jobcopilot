@@ -18,7 +18,7 @@ function dispatchGeneration(turnId: string, jobId: string | undefined): number |
   return Number.isSafeInteger(generation) && generation >= 0 && turnJobId(turnId, generation) === jobId ? generation : undefined
 }
 
-/** A canonical queue caller may try completion-only admission after ordinary ownership is denied. */
+/** Give an exact approved Fill the completion-only lease before ordinary execution can claim it. */
 export async function claimCanonicalTurnQueueLease(input: Readonly<{
   pool: LeasePool
   payload: TurnJobPayload
@@ -28,16 +28,19 @@ export async function claimCanonicalTurnQueueLease(input: Readonly<{
   approvedFillTerminalAdmission?: ApprovedFillTerminalAdmission
 }>): Promise<TurnLease | null> {
   const { pool, payload, jobId, now, leaseMs } = input
+  if (input.approvedFillTerminalAdmission === protectedApprovedFillTerminalAdmission) {
+    const generation = dispatchGeneration(payload.turnId, jobId)
+    if (generation !== undefined) {
+      const lease = await claimApprovedFillTerminalLease({ pool, payload, now: now(), leaseMs, dispatchGeneration: generation })
+      if (lease) return lease
+    }
+  }
   try {
     return await claimTurnLease(pool, payload, now(), leaseMs)
   } catch (error: unknown) {
     if (!(error instanceof TurnLeaseError) || error.code !== "lease_not_available") throw error
+    return null
   }
-
-  if (input.approvedFillTerminalAdmission !== protectedApprovedFillTerminalAdmission) return null
-  const generation = dispatchGeneration(payload.turnId, jobId)
-  if (generation === undefined) return null
-  return claimApprovedFillTerminalLease({ pool, payload, now: now(), leaseMs, dispatchGeneration: generation })
 }
 
 export async function markTurnDispatchClaimed(pool: LeasePool, payload: TurnJobPayload): Promise<void> {

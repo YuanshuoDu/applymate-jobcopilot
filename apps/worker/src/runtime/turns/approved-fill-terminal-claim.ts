@@ -19,7 +19,7 @@ export function getApprovedFillTerminalClaim(lease: TurnLease): CanonicalApprove
   return claims.get(lease)
 }
 
-/** Claims a derived waiting Session's queued Fill only after proving its approved wake. */
+/** Claims a queued Fill in a running or derived waiting Session only after proving its approved wake. */
 export async function claimApprovedFillTerminalLease(input: Readonly<{
   pool: LeasePool; payload: TurnJobPayload; now: Date; leaseMs: number; dispatchGeneration?: number
 }>): Promise<TurnLease | null> {
@@ -33,19 +33,24 @@ export async function claimApprovedFillTerminalLease(input: Readonly<{
   try {
     claimed = await transaction(pool, null, async client => {
       await client.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-      // Discover the server-owned scope without taking any row lock before the source fence.
+      // Resolve the tenant before inspecting the Fill and its Wait, without taking row locks.
       const owner = await client.query<Row>(`SELECT session."userId", turn."rootTaskId" FROM "agent_sessions" AS session
         JOIN "agent_turns" AS turn ON turn."sessionId"=session."id" AND turn."userId"=session."userId"
-        WHERE session."id"=$1 AND turn."id"=$2 AND session."status"='waiting_for_user'
-          AND turn."status"='queued' AND turn."source"='user' LIMIT 2`, [payload.sessionId, payload.turnId])
+        WHERE session."id"=$1 AND turn."id"=$2 AND session."status" IN ('running','waiting_for_user')
+          AND turn."status"='queued' AND turn."source"='user' AND turn."rootTaskId" IS NOT NULL
+          AND (turn."executionMode"='canonical_task_graph' OR turn."executionMode" IS NULL) LIMIT 2`, [payload.sessionId, payload.turnId])
       const { userId, rootTaskId } = owner.rows[0] ?? {}
       if (owner.rows.length !== 1 || !validId(userId) || !validId(rootTaskId)) throw new LeaseUnavailable()
       await client.query("SELECT set_config($1, $2, true)", ["app.user_id", userId])
+      if (!await hasApprovedFillWaitShape(client, payload, userId)) throw new LeaseUnavailable()
+
       await acquireSourceMaterialFence(client, [userId])
 
-      const session = await client.query<{ id: string }>(`SELECT "id" FROM "agent_sessions"
-        WHERE "id"=$1 AND "userId"=$2 AND "status"='waiting_for_user' FOR UPDATE`, [payload.sessionId, userId])
-      if (session.rows.length !== 1 || session.rows[0]?.id !== payload.sessionId) throw new LeaseUnavailable()
+      const session = await client.query<Row>(`SELECT "id", "userId", "status" FROM "agent_sessions"
+        WHERE "id"=$1 AND "userId"=$2 AND "status" IN ('running','waiting_for_user') FOR UPDATE`, [payload.sessionId, userId])
+      const locked = session.rows[0]
+      if (session.rows.length !== 1 || locked?.id !== payload.sessionId || locked.userId !== userId
+        || (locked.status !== "running" && locked.status !== "waiting_for_user")) throw new LeaseUnavailable()
 
       const updated = await client.query<Row>(`UPDATE "agent_turns" AS turn
         SET "status"='in_progress', "leaseOwnerId"=$4, "leaseStartedAt"=$5,
@@ -87,6 +92,27 @@ export async function claimApprovedFillTerminalLease(input: Readonly<{
   }
   claims.set(claimed.lease, Object.freeze({ ...claimed.proof }))
   return claimed.lease
+}
+
+// This only avoids locking ordinary Turns. The locked proof still authorizes the claim.
+async function hasApprovedFillWaitShape(client: Client, payload: TurnJobPayload, userId: string): Promise<boolean> {
+  const result = await client.query(`SELECT 1 FROM "application_tasks" AS app
+    JOIN "agent_approvals" AS approval ON approval."id"='application-fill:' || app."id" || ':' || app."fillTurnId"
+      AND approval."taskId"=app."id" AND approval."jobId"=app."jobId"
+      AND approval."userId"=app."userId" AND approval."sessionId"=app."sessionId" AND approval."turnId"=app."fillTurnId"
+    JOIN "agent_items" AS item ON item."id"='agent-wait:approval:' || approval."id"
+      AND item."sessionId"=approval."sessionId" AND item."turnId"=approval."turnId"
+    WHERE app."fillTurnId"=$1 AND app."fillTurnSessionId"=$2 AND app."fillTurnUserId"=$3
+      AND app."sessionId"=$2 AND app."userId"=$3
+      AND ((app."status"='waiting_for_authorization' AND app."checkpoint"='form_filled' AND app."workerTaskId" IS NULL)
+        OR (app."status"='filling' AND app."checkpoint"='submission_authorized' AND app."workerTaskId" IS NOT NULL))
+      AND approval."type"='submit_application' AND approval."status"='approved'
+      AND approval."toolCallId"='application-submit:' || app."id"
+      AND approval."consumedAt" IS NULL AND approval."decidedAt" IS NOT NULL AND approval."expiresAt" > clock_timestamp()
+      AND item."type"='approval_request' AND item."status"='completed' AND item."revision"=1
+      AND item."content"->>'approvalId'=approval."id" AND item."content"->>'decision'='approved'
+      AND item."content"->>'scopeHash'=approval."scopeHash" LIMIT 2`, [payload.turnId, payload.sessionId, userId])
+  return result.rows.length === 1
 }
 
 function hasPhaseIntentProof(proof: CanonicalApprovedApplicationSubmitResumeProof): boolean {
