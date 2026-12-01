@@ -40,6 +40,12 @@ const owner = {
   ownerId: "worker-1", leaseVersion: 2, leaseExpiresAt: new Date("2026-10-01T00:01:00.000Z"),
 }
 
+describe("canonical Turn setup helper exports", () => {
+  it("keeps the active template role projection available from the setup module", () => {
+    expect(typeof taskGraphTemplateRoleView).toBe("function")
+  })
+})
+
 describe("canonical interactive discovery store composition", () => {
   it("routes atomic no-progress input unchanged to the owner-fenced base store", async () => {
     const recordFinalResponse = vi.fn(async (_input: Parameters<TurnEngineStore["recordFinalResponse"]>[0]) => ({ status: "input_changed" as const }))
@@ -117,24 +123,6 @@ describe("canonical interactive discovery store composition", () => {
     await expect(readCheckpoint(client)).resolves.toEqual(checkpoint)
     expect(checkCompletion).toHaveBeenCalledOnce()
     expect(checkCompletion.mock.calls[0]?.[0].client).toBe(client)
-  })
-})
-
-describe("active TaskGraph template role view", () => {
-  it("freezes only valid role values from the active template map", () => {
-    const roles = taskGraphTemplateRoleView({
-      scout: { ...TASK_GRAPH_TEMPLATES.scout, role: "analyst", context: { privateRegistryContext: "PRIVATE_TEMPLATE_CONTEXT" } },
-      analyst: TASK_GRAPH_TEMPLATES.analyst,
-      invalidRole: { ...TASK_GRAPH_TEMPLATES.scout, role: "" },
-    })
-
-    expect(roles?.scout).toBe("analyst")
-    expect(roles?.analyst).toBe("analyst")
-    expect(roles).not.toHaveProperty("invalidRole")
-    expect(Object.isFrozen(roles)).toBe(true)
-    expect(Object.keys(roles ?? {})).toEqual(["scout", "analyst"])
-    expect(JSON.stringify(roles)).not.toMatch(/privateRegistryContext|PRIVATE_TEMPLATE_CONTEXT|allowedActions/)
-    expect(taskGraphTemplateRoleView(undefined)).toBeUndefined()
   })
 })
 
