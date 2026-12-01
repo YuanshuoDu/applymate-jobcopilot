@@ -2519,6 +2519,59 @@ function compactTurnProgressDiagnostics(progress: string, maxCharacters = 1_600)
   return boundedDiagnostic(JSON.stringify(snapshot), maxCharacters)
 }
 
+const SCOUT_HISTORY_ROOT_FAILURE_STAGES = new Set([
+  "not_started", "second_worker_ready", "history_resumed", "parent_model_failed", "restored_final_graph",
+])
+
+function compactScoutHistoryRootFailureDiagnostics(
+  progress: string,
+  workerOutput: readonly string[],
+): string {
+  let parsed: RecordValue | null = null
+  try { parsed = record(JSON.parse(progress) as unknown) } catch { /* Keep the bounded unavailable witness. */ }
+  const steps = Array.isArray(parsed?.rootSteps)
+    ? parsed.rootSteps.map(record).filter((item): item is RecordValue => item !== null) : []
+  const toolItems = Array.isArray(parsed?.rootToolItems)
+    ? parsed.rootToolItems.map(record).filter((item): item is RecordValue => item !== null)
+      .filter(item => diagnosticFixtureCallId(item.callId) !== null)
+    : []
+  const failedStep = steps.find(step => step.status === "failed" || step.status === "interrupted")
+  const failedTool = toolItems.find(item => item.status === "failed" || item.toolStatus === "failed"
+    || item.errorCode !== null && item.errorCode !== undefined)
+  const lastToolResult = [...toolItems].reverse().find(item => item.type === "tool_result")
+  const rootTool = failedTool ?? lastToolResult ?? toolItems.at(-1)
+  const stageMarkers: readonly (readonly [string, string])[] = [
+    ["P3_DISCOVERY_SECOND_WORKER_READY ", "second_worker_ready"],
+    ["P3_DISCOVERY_SCOUT_HISTORY_RESUMED ", "history_resumed"],
+    ["P3_DISCOVERY_PARENT_MODEL_FAILURE ", "parent_model_failed"],
+    ["P3_DISCOVERY_RESTORED_FINAL_GRAPH ", "restored_final_graph"],
+  ]
+  let workerStage = "not_started"
+  for (const line of workerOutput) {
+    const marker = stageMarkers.find(([prefix]) => line.startsWith(prefix))
+    if (marker) workerStage = diagnosticEnum(marker[1], SCOUT_HISTORY_ROOT_FAILURE_STAGES) ?? "other"
+  }
+  return boundedDiagnostic(JSON.stringify({
+    workerStage,
+    parentModelFailure: processFixtureFailureCategory(workerOutput, "P3_DISCOVERY_PARENT_MODEL_FAILURE "),
+    rootStepFailure: failedStep ? {
+      ordinal: diagnosticBoundedCount(failedStep.ordinal),
+      status: diagnosticEnum(failedStep.status, STEP_DIAGNOSTIC_STATUSES),
+      errorCode: diagnosticErrorCode(failedStep.errorCode),
+    } : null,
+    rootToolFailureOrPhase: rootTool ? {
+      kind: failedTool ? "failed_tool" : "last_observed_tool",
+      callId: diagnosticFixtureCallId(rootTool.callId),
+      type: diagnosticEnum(rootTool.type, TOOL_ITEM_TYPES),
+      status: diagnosticEnum(rootTool.status, ITEM_DIAGNOSTIC_STATUSES),
+      toolName: diagnosticEnum(rootTool.toolName, TOOL_DIAGNOSTIC_NAMES),
+      toolStatus: diagnosticEnum(rootTool.toolStatus, ITEM_DIAGNOSTIC_STATUSES),
+      errorCode: diagnosticErrorCode(rootTool.errorCode),
+      outputStatus: diagnosticEnum(rootTool.outputStatus, TOOL_RESULT_DIAGNOSTIC_STATUSES),
+    } : null,
+  }), 900)
+}
+
 function combineFailureDiagnostics(fields: readonly FailureDiagnosticField[], progress: string, firstWaitPlanGraph?: string | null): string {
   const direct = boundedDiagnostic(fields.map(({ label, value, safeValue }) =>
     `${label}=${safeValue ?? (value.length > 0 && value !== "<not captured>" && value !== "<none>")}`).join("; "), 2_700)
@@ -5609,6 +5662,25 @@ async function readExactFixtureQueueJobs(
 const processRestartFixturePath = fileURLToPath(new URL("./task-graph-resume-process-restart.fixture.mjs", import.meta.url))
 const processRestartWorkerCwd = fileURLToPath(new URL("../../../", import.meta.url))
 const DISCOVERY_TURN_WORKER_MARKER = "P3_DISCOVERY_TURN_WORKER "
+const SCOUT_HISTORY_RESUME_FAILURE_PREFIX = "P3_DISCOVERY_SCOUT_RESUME_FAILURE "
+const SCOUT_HISTORY_RESUME_STAGES = new Set([
+  "repair_consumed_wait_sources", "read_durable_wait", "load_attempt_history",
+])
+const SCOUT_HISTORY_RESUME_CATEGORIES = new Set([
+  "wait_invalid", "wait_conflict", "wait_scope_error", "child_resume_owner_mismatch", "child_resume_lease_expired",
+  "child_resume_step_lineage", "child_resume_usage_overflow", "child_resume_step_limit", "child_resume_item_limit",
+  "child_resume_observation_limit", "child_resume_delegate_receipt_unavailable", "child_resume_item_lineage",
+  "child_resume_invalid_tool_call", "child_resume_wait_lineage", "child_resume_tool_call_conflict",
+  "child_resume_tool_item_conflict", "child_resume_tool_result_conflict", "child_resume_wait_step_lineage",
+  "child_resume_wait_tool_call_conflict", "child_resume_invalid_shape", "database_deadlock", "database_serialization",
+  "database_lock", "database_cancelled", "database_permission", "database_error", "other",
+])
+const SCOUT_HISTORY_RESUME_VALIDATION_STAGES = new Set([
+  "lease_fence", "source_ordinal", "wait_state", "wait_result_shape", "target_scope", "resolved_outcome", "tool_call",
+  "call_binding", "receipt_pair", "receipt_identity", "receipt_ids", "receipt_deadline", "input_target_ids",
+  "output_target_ids", "resume_scope", "source_step", "source_call_count", "source_call_input", "source_item_set",
+  "wait_record_shape", "provenance_marker", "source_lifecycle", "reconciliation",
+])
 const DISCOVERY_TURN_WORKER_NAMES = new Set(["worker2", "worker3"])
 const DISCOVERY_TURN_WORKER_EVENTS = new Set(["observer_attached", "active", "completed", "failed", "error", "stalled"])
 const DISCOVERY_TURN_WORKER_ERROR_NAMES = new Set(["Error", "TypeError", "RangeError", "ReferenceError", "AbortError", "TimeoutError", "ConnectionError", "MaxRetriesPerRequestError", "ReplyError", "other"])
@@ -5970,6 +6042,51 @@ async function waitForProcessLine(child: ProcessFixtureChild, prefix: string, ti
     await new Promise(resolve => setTimeout(resolve, 20))
   }
   throw new Error("Timed out waiting for " + prefix + "; " + processFixtureDiagnostics(child))
+}
+
+function scoutHistoryResumeFailureDiagnostics(output: readonly string[]): RecordValue {
+  let markerCount = 0
+  const markers: string[] = []
+  for (const line of output) {
+    if (!line.startsWith(SCOUT_HISTORY_RESUME_FAILURE_PREFIX)) continue
+    markerCount += 1
+    markers.push(line)
+    if (markers.length > 4) markers.shift()
+  }
+  const events = markers.map(line => {
+    try {
+      const source = record(JSON.parse(line.slice(SCOUT_HISTORY_RESUME_FAILURE_PREFIX.length)) as unknown)
+      if (!source || Object.keys(source).sort().join(",") !== "category,stage,validationStage") return { diagnosticUnavailable: true }
+      const stage = diagnosticEnum(source.stage, SCOUT_HISTORY_RESUME_STAGES)
+      const category = diagnosticEnum(source.category, SCOUT_HISTORY_RESUME_CATEGORIES)
+      const validationStage = source.validationStage === null
+        ? null : diagnosticEnum(source.validationStage, SCOUT_HISTORY_RESUME_VALIDATION_STAGES)
+      if (!stage || !category || source.validationStage !== null && !validationStage) return { diagnosticUnavailable: true }
+      return { stage, category, validationStage }
+    } catch { return { diagnosticUnavailable: true } }
+  })
+  return {
+    markerCount: Math.min(markerCount, 100),
+    events,
+    ...(markerCount > markers.length ? { truncated: true } : {}),
+  }
+}
+
+async function waitForScoutHistoryResumeLine(child: ProcessFixtureChild, timeoutMs: number): Promise<string> {
+  const resumedPrefix = "P3_DISCOVERY_SCOUT_HISTORY_RESUMED "
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const resumed = child.output.find(line => line.startsWith(resumedPrefix))
+    if (resumed) return resumed
+    if (child.output.some(line => line.startsWith(SCOUT_HISTORY_RESUME_FAILURE_PREFIX))) {
+      throw new Error("Scout history resume loader failed before model continuation")
+    }
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error("Worker exited before Scout history resume marker; " + processFixtureDiagnostics(child))
+    }
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  throw new Error("Timed out waiting for Scout history resume marker; " + processFixtureDiagnostics(child))
 }
 
 async function correctionWriterReceiptTimeoutDiagnostics(input: {
@@ -7807,6 +7924,44 @@ describe("persisted TaskGraph wait scope", () => {
 })
 
 describe("compact TaskGraph wait failure diagnostics", () => {
+  it("projects Scout resume failures through a closed stage and category allowlist", () => {
+    const projected = scoutHistoryResumeFailureDiagnostics([
+      `${SCOUT_HISTORY_RESUME_FAILURE_PREFIX}${JSON.stringify({
+        stage: "read_durable_wait", category: "wait_scope_error", validationStage: "receipt_identity",
+      })}`,
+      `${SCOUT_HISTORY_RESUME_FAILURE_PREFIX}${JSON.stringify({
+        stage: "read_durable_wait", category: "private failure", validationStage: "receipt_identity", taskId: "private-task-id",
+      })}`,
+      `${SCOUT_HISTORY_RESUME_FAILURE_PREFIX}${JSON.stringify({
+        stage: "private stage", category: "wait_scope_error", validationStage: "receipt_identity",
+      })}`,
+    ])
+
+    expect(projected).toEqual({
+      markerCount: 3,
+      events: [
+        { stage: "read_durable_wait", category: "wait_scope_error", validationStage: "receipt_identity" },
+        { diagnosticUnavailable: true },
+        { diagnosticUnavailable: true },
+      ],
+    })
+    expect(JSON.stringify(projected)).not.toContain("private")
+    expect(JSON.stringify(projected)).not.toContain("taskId")
+  })
+
+  it.each([
+    "child_resume_observation_limit", "child_resume_delegate_receipt_unavailable", "child_resume_item_lineage",
+    "child_resume_invalid_tool_call", "child_resume_wait_lineage", "child_resume_tool_call_conflict",
+    "child_resume_tool_item_conflict", "child_resume_tool_result_conflict",
+  ] as const)("accepts the fixed Scout resume category %s", category => {
+    expect(scoutHistoryResumeFailureDiagnostics([`${SCOUT_HISTORY_RESUME_FAILURE_PREFIX}${JSON.stringify({
+      stage: "load_attempt_history", category, validationStage: null,
+    })}`])).toEqual({
+      markerCount: 1,
+      events: [{ stage: "load_attempt_history", category, validationStage: null }],
+    })
+  })
+
   it("projects restart child markers through the safe diagnostic allowlists", () => {
     const outcome = latestProcessFixtureJsonDiagnostic([
       `P3_CHILD_OUTCOME ${JSON.stringify({ role: "analyst", status: "failed", failureCode: "invalid_output", resultStatus: "missing", hasResult: false, hasStructuredResult: false, phase: "child_outcome", leaseUserMatchesFixture: true, leaseSessionMatchesFixture: false, leaseTurnMatchesFixture: true, taskId: "private task", prompt: "private" })}`,
@@ -7931,6 +8086,34 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     })
     expect(JSON.stringify(projected)).not.toContain(privateText)
     expect(JSON.stringify(projected)).not.toContain("untrusted-private-call-id")
+  })
+
+  it("puts the Scout restart root failure witness before bounded progress without leaking payloads", () => {
+    const privateText = "private-root-prompt-or-tool-result"
+    const witness = JSON.parse(compactScoutHistoryRootFailureDiagnostics(JSON.stringify({
+      rootSteps: [{ ordinal: 14, status: "failed", errorCode: "turn_execution_failed", message: privateText }],
+      rootToolItems: [
+        { callId: DISCOVERY_RESTART_WAIT_CALL_ID, type: "tool_result", status: "completed", toolName: "agent.wait", outputStatus: "ready" },
+        { callId: DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, type: "tool_result", status: "failed", toolName: "agent.plan", toolStatus: "failed", errorCode: "schema_error", output: privateText },
+      ],
+    }), [
+      "P3_DISCOVERY_SECOND_WORKER_READY " + privateText,
+      "P3_DISCOVERY_SCOUT_HISTORY_RESUMED " + privateText,
+      "P3_DISCOVERY_PARENT_MODEL_FAILURE task_graph_failure",
+    ])) as RecordValue
+
+    expect(witness).toMatchObject({
+      workerStage: "parent_model_failed",
+      parentModelFailure: "task_graph_failure",
+      rootStepFailure: { ordinal: 14, status: "failed", errorCode: "turn_execution_failed" },
+      rootToolFailureOrPhase: {
+        kind: "failed_tool", callId: DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID,
+        type: "tool_result", status: "failed", toolName: "agent.plan", toolStatus: "failed", errorCode: "schema_error",
+      },
+    })
+    expect(JSON.stringify(witness)).not.toContain(privateText)
+    expect(JSON.stringify(witness)).not.toContain("P3_DISCOVERY")
+    expect(JSON.stringify(witness).length).toBeLessThanOrEqual(900)
   })
 
   it("retains allowlisted counts from preprojected root tool diagnostics", () => {
@@ -15476,6 +15659,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let workerTwo: ProcessFixtureChild | undefined
     let workerThree: ProcessFixtureChild | undefined
     let scoutDispatchQueue: Queue | undefined
+    let turnCleanupQueue: Queue | undefined
     let rootTaskIdForCleanup: string | undefined
     let scoutTaskIdForCleanup: string | undefined
     let cleanupFailure: string | undefined
@@ -15775,6 +15959,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             scoutSettledMarkerCount: Math.min(worker.output.filter(line => line.startsWith(settledPrefix)).length, 100),
             stderrLineCount: Math.min(worker.errors.length, 100),
           },
+          resumeLoaderFailure: scoutHistoryResumeFailureDiagnostics(worker.output),
         }
       } catch {
         return { snapshotAvailable: false }
@@ -15835,6 +16020,120 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       throw new Error("Timed out waiting for the recovered owner-scoped Scout queue job to complete")
     }
 
+    const noteExactBaseOwnerTurnAtCrash = async (child: ProcessFixtureChild) => {
+      const processId = child.pid
+      if (typeof processId !== "number" || !Number.isSafeInteger(processId) || processFixtureExited(child)
+        || !turnQueueName || !turnCleanupQueue || !redis) {
+        throw new Error("Base owner crash proof prerequisites are unavailable")
+      }
+      const [dispatch, turn] = await Promise.all([
+        pool!.query<{ payload: unknown; attemptCount: unknown; publishedAt: Date | string | null }>(
+          `SELECT dispatch."payload", dispatch."attemptCount", dispatch."publishedAt"
+           FROM "agent_turns" AS turn
+           JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+           JOIN "agent_outbox" AS dispatch ON dispatch."aggregateId" = turn."sessionId"
+             AND dispatch."topic" = 'agent.turn.dispatch' AND dispatch."idempotencyKey" = 'turn-dispatch:' || turn."id"
+           WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3`,
+          [owner.turnId, owner.sessionId, owner.userId],
+        ),
+        pool!.query<{ status: string; leaseOwnerId: string | null; liveLease: boolean }>(
+          `SELECT "status", "leaseOwnerId", "leaseExpiresAt" > clock_timestamp() AS "liveLease"
+           FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
+          [owner.turnId, owner.sessionId, owner.userId],
+        ),
+      ])
+      if (dispatch.rows.length > 1 || turn.rows.length !== 1) {
+        throw new Error("Base owner crash proof rows are ambiguous")
+      }
+      const row = dispatch.rows[0]
+      if (!row || row.publishedAt === null) return
+      const payload = parseTurnJobPayload(row.payload)
+      if (!payload || payload.turnId !== owner.turnId || payload.sessionId !== owner.sessionId || !payload.ownerId.trim()) {
+        throw new Error("Base owner dispatch is not bound to its registered fixture")
+      }
+      const current = fixtureDispatchGenerations(row.attemptCount, row.publishedAt).find(entry => entry.currentGeneration)
+      if (!current) throw new Error("Base owner dispatch has no current fixture generation")
+      const jobId = turnDispatch.turnJobId(owner.turnId, current.generation)
+      const identity: FixtureQueueJobIdentity = {
+        queueName: turnQueueName, kind: "turn", jobId, sessionId: owner.sessionId, turnId: owner.turnId,
+        ownerId: payload.ownerId, generation: current.generation, currentGeneration: true,
+      }
+      const job = await turnCleanupQueue.getJob(jobId)
+      if (!job) return
+      if (job.id !== jobId || job.name !== "turn" || !fixtureJobPayloadMatches(identity, job.data)) {
+        throw new Error("Base owner Bull job does not match its exact fixture dispatch")
+      }
+      if (await job.getState() !== "active") return
+      const lease = turn.rows[0]!
+      const processOwnerId = `p3-process-restart-discovery-worker-${processId}`
+      const lockPresent = await redis.exists(turnCleanupQueue.toKey(jobId) + ":lock")
+      if (lease.status !== "in_progress" || lease.leaseOwnerId !== processOwnerId || lease.liveLease !== true || lockPresent !== 1) {
+        throw new Error("Active base owner job lacks the exact Worker PID lease and Redis claim")
+      }
+      child.fixtureScopes = [...child.fixtureScopes ?? [], { sessionId: owner.sessionId, turnId: owner.turnId }]
+      noteFixtureSigkillTurnJob(child, turnQueueName, jobId)
+    }
+
+    const noteExactScoutAtCrash = async (child: ProcessFixtureChild, rootTaskId: string) => {
+      const taskId = scoutTaskIdForCleanup
+      if (!taskId || processFixtureExited(child) || !childQueueName || !scoutDispatchQueue || !redis) {
+        throw new Error("Scout crash proof prerequisites are unavailable")
+      }
+      const started = child.output.filter(line => line === `P3_DISCOVERY_CHILD_STARTED ${taskId} scout`)
+      const settled = child.output.filter(line => line.startsWith(`P3_DISCOVERY_CHILD_SETTLED ${taskId} scout `))
+      if (started.length !== 1 || settled.length !== 0) {
+        throw new Error("Scout Worker process did not uniquely own the unsettled child attempt")
+      }
+      const dispatch = await pool!.query<{ payload: unknown; attemptCount: unknown; publishedAt: Date | string | null }>(
+        `SELECT "payload", "attemptCount", "publishedAt" FROM "agent_outbox"
+         WHERE "aggregateId" = $1 AND "topic" = 'agent.subagent.dispatch' AND "idempotencyKey" = $2`,
+        [value.sessionId, `subagent-dispatch:${taskId}`],
+      )
+      const task = await pool!.query<{
+        status: string; attemptCount: number; leaseOwner: string | null; leaseExpiresAt: Date | null; rootTaskId: string | null
+      }>(`SELECT task."status", task."attemptCount", task."leaseOwner", task."leaseExpiresAt", task."rootTaskId"
+          FROM "sub_agent_tasks" AS task
+          JOIN "agent_sessions" AS owner_session ON owner_session."id" = task."sessionId" AND owner_session."userId" = $2
+          JOIN "agent_turns" AS owner_turn ON owner_turn."id" = task."turnId" AND owner_turn."sessionId" = task."sessionId"
+            AND owner_turn."userId" = owner_session."userId" AND owner_turn."rootTaskId" = task."rootTaskId"
+          JOIN "sub_agent_tasks" AS root ON root."id" = task."rootTaskId" AND root."sessionId" = task."sessionId"
+            AND root."turnId" = task."turnId" AND root."rootTaskId" = root."id"
+          WHERE task."id" = $1 AND task."sessionId" = $3 AND task."turnId" = $4
+            AND task."rootTaskId" = $5 AND task."parentTaskId" = $5 AND task."role" = 'scout'
+            AND root."parentTaskId" IS NULL AND root."role" = 'orchestrator'`,
+      [taskId, value.userId, value.sessionId, value.turnId, rootTaskId])
+      if (dispatch.rows.length !== 1 || task.rows.length !== 1) {
+        throw new Error("Scout crash proof rows are missing or ambiguous")
+      }
+      const outbox = dispatch.rows[0]!
+      const payload = parseSubagentJobPayload(outbox.payload)
+      const current = fixtureDispatchGenerations(outbox.attemptCount, outbox.publishedAt).find(entry => entry.currentGeneration)
+      if (!payload || payload.taskId !== taskId || payload.sessionId !== value.sessionId || payload.rootTaskId !== rootTaskId
+        || !payload.ownerId.trim() || !current || outbox.publishedAt === null) {
+        throw new Error("Scout crash dispatch is not bound to its exact published generation")
+      }
+      const identity: FixtureQueueJobIdentity = {
+        queueName: childQueueName, kind: "subagent", jobId: subagentDispatchJobId(taskId, current.generation),
+        userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, taskId, rootTaskId,
+        ownerId: payload.ownerId, generation: current.generation, currentGeneration: true,
+      }
+      const job = await scoutDispatchQueue.getJob(identity.jobId)
+      const active = task.rows[0]!
+      const lockPresent = await redis.exists(scoutDispatchQueue.toKey(identity.jobId) + ":lock")
+      if (!job || job.id !== identity.jobId || job.name !== "subagent" || !fixtureJobPayloadMatches(identity, job.data)
+        || await job.getState() !== "active" || lockPresent !== 1
+        || active.status !== "running" || active.rootTaskId !== rootTaskId
+        || active.attemptCount !== identity.generation + 1 || active.leaseOwner !== payload.ownerId
+        || !(active.leaseExpiresAt instanceof Date) || active.leaseExpiresAt.getTime() <= Date.now()) {
+        throw new Error("Scout crash cut lacks the exact active child job, lease, or Redis claim")
+      }
+      child.fixtureScopes = [...child.fixtureScopes ?? [], {
+        sessionId: value.sessionId, turnId: value.turnId, selectedQueueName: childQueueName, selectedTaskIds: [taskId],
+      }]
+      child.historicalSubagentCleanupEligible = true
+      noteFixtureSigkillSubagentJob(child, identity, value.userId, active.attemptCount)
+    }
+
     const scoutHistoryTurnCleanupSettled = async () => {
       if (!scoutTaskIdForCleanup || !rootTaskIdForCleanup) return true
       const state = await pool!.query<{ turnStatus: string; unsettledChildren: number }>(
@@ -15868,6 +16167,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     try {
       scoutDispatchQueue = new Queue(childQueueName!, { connection: redis!, skipVersionCheck: true })
       await scoutDispatchQueue.waitUntilReady()
+      turnCleanupQueue = new Queue(turnQueueName!, { connection: redis!, skipVersionCheck: true })
+      await turnCleanupQueue.waitUntilReady()
       await pool!.query(`UPDATE "agent_turns" SET "input" = $2::jsonb WHERE "id" = $1 AND "sessionId" = $3 AND "userId" = $4`, [
         value.turnId,
         JSON.stringify({ goal: "Find and rank a software engineering role in Dublin", intent: { kind: "interactive_discovery_shortlist", version: 1 } }),
@@ -15895,6 +16196,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       scoutTaskIdForCleanup = scout.rows[0]!.id
       const dispatch = await waitForOwnedScoutDispatch(scoutTaskIdForCleanup, rootTaskId!)
       const firstExit = waitForProcessExit(workerOne)
+      await noteExactBaseOwnerTurnAtCrash(workerOne)
       noteFixtureSigkillTurnJob(workerOne, turnQueueName!, turnDispatch.turnJobId(value.turnId, 0))
       expect(workerOne.kill("SIGKILL")).toBe(true)
       await firstExit
@@ -15932,6 +16234,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(activeScout.rows[0]).toMatchObject({ status: "running", attemptCount: 1, leaseExpiresAt: expect.any(Date) })
       expect(activeScout.rows[0]!.leaseExpiresAt!.getTime()).toBeGreaterThan(Date.now())
 
+      await noteExactScoutAtCrash(workerTwo, rootTaskId!)
       await killProcessFixture(workerTwo)
       expect(workerTwo.signalCode).toBe("SIGKILL")
       for (const event of processDiscoveryTurnWorkerDiagnostics(workerTwo, undefined)) {
@@ -15945,12 +16248,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
       let resumedLine: string
       try {
-        resumedLine = await waitForProcessLine(workerThree, "P3_DISCOVERY_SCOUT_HISTORY_RESUMED ", 180_000)
+        resumedLine = await waitForScoutHistoryResumeLine(workerThree, 180_000)
       } catch (error) {
         const checkpoint = await scoutHistoryResumeFailureCheckpoint(
           scoutTaskIdForCleanup!, rootTaskId!, before.reference, workerThree,
         )
-        const failureKind = processLineWaitFailureKind(error, "P3_DISCOVERY_SCOUT_HISTORY_RESUMED ")
+        const failureKind = workerThree.output.some(line => line.startsWith(SCOUT_HISTORY_RESUME_FAILURE_PREFIX))
+          ? "resume_loader_rejected" : processLineWaitFailureKind(error, "P3_DISCOVERY_SCOUT_HISTORY_RESUMED ")
         throw new Error(`Resumed Scout history wait failed (${failureKind}); safe checkpoint=${JSON.stringify(checkpoint)}`)
       }
       const resumed = record(JSON.parse(resumedLine.slice("P3_DISCOVERY_SCOUT_HISTORY_RESUMED ".length)))
@@ -15964,12 +16268,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         const checkpoint = await scoutHistoryResumeFailureCheckpoint(
           scoutTaskIdForCleanup!, rootTaskIdForCleanup!, before.reference, workerThree!,
         )
+        let rootFailureWitness = compactScoutHistoryRootFailureDiagnostics("{}", workerThree!.output)
         let progress = JSON.stringify({ available: false })
         try {
-          progress = compactTurnProgressDiagnostics(await turnProgressDiagnostics(pool!, value.turnId,
-            DISCOVERY_RESTART_WAIT_CALL_ID, [DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID]), 900)
+          const rawProgress = await turnProgressDiagnostics(pool!, value.turnId,
+            DISCOVERY_RESTART_WAIT_CALL_ID, [DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID])
+          rootFailureWitness = compactScoutHistoryRootFailureDiagnostics(rawProgress, workerThree!.output)
+          progress = compactTurnProgressDiagnostics(rawProgress, 900)
         } catch { /* Keep the original bounded turn status failure if readback is unavailable. */ }
-        throw new Error(`Scout history root completion failed; status=${JSON.stringify(failure)}; safe checkpoint=${JSON.stringify(checkpoint)}; progress=${progress}`)
+        throw new Error(`Scout history root completion failed; status=${JSON.stringify(failure)}; safe checkpoint=${JSON.stringify(checkpoint)}; rootFailureWitness=${rootFailureWitness}; progress=${progress}`)
       }
 
       const recoveredDispatch = await waitForRecoveredScoutDispatchCompletion(
@@ -16077,6 +16384,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         } finally {
           try { if (scoutDispatchQueue) await scoutDispatchQueue.close() }
           catch (error) { cleanupProblems.push(error instanceof Error ? error.message : "Scout queue shutdown failed") }
+          try { if (turnCleanupQueue) await turnCleanupQueue.close() }
+          catch (error) { cleanupProblems.push(error instanceof Error ? error.message : "Turn cleanup queue shutdown failed") }
         }
       }
       cleanupFailure = cleanupProblems.length ? cleanupProblems.join("; ") : undefined
