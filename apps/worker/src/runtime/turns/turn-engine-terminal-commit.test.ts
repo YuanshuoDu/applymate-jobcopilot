@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 
+import { ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE } from "../context/root-task-history-chronology-witness.js"
+
 import { commitTurnTerminal, type TurnEngineTerminalGuard } from "./turn-engine-terminal-commit.js"
 import { createCanonicalTurnTerminalGuard } from "../canonical-turn-native-verification-runtime.js"
 import { SessionPauseRequestedError, sessionTerminalAdmissionKindFor } from "../session-gate.js"
@@ -42,9 +44,14 @@ const input = {
 }
 type Row = Record<string, unknown>
 type Call = { sql: string; values?: readonly unknown[] }
+const locatorOptIn = { persistTerminalLocator: true } as const
+const terminalGraphId = taskGraphItemId(owner.rootTaskId)
+const terminalXid8 = "9007199254740993"
+const touchesTerminalLocator = ({ sql }: Call) => /SELECT graph\."id"|terminalWitnessXid8/.test(sql)
 
 function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, options: {
   pause?: boolean; planningRoot?: boolean; rootInterrupted?: boolean; leaseActive?: boolean; sessionStatus?: string; applicationTaskRows?: number; applicationFillerRows?: number; source?: string; executionMode?: string | null
+  linkedGraph?: boolean; locatorColumns?: boolean; failLocatorWrite?: boolean
 } = {}) {
   const calls: Call[] = []
   const events = new Map<string, Row>()
@@ -59,7 +66,8 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
   }))
   let sequence = 10n
   let turn: Row = { id: owner.turnId, status: "in_progress", finalResponse: null, source: options.source ?? "user", executionMode: options.executionMode ?? null,
-    ...(currentTurnInput === undefined ? {} : { input: currentTurnInput }) }
+    ...(currentTurnInput === undefined ? {} : { input: currentTurnInput }),
+    ...(options.locatorColumns ? { terminalEventId: null, terminalWitnessEventId: null, terminalWitnessXid8: null } : {}) }
   let root: Row = { id: owner.taskId, status: "running", leaseOwner: owner.ownerId, attemptCount: 1, result: null, interruptRequestedAt: options.rootInterrupted ? now : null,
     allowedActions: options.planningRoot ? ["agent.plan"] : [] }
   const client = {
@@ -67,7 +75,18 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
       calls.push({ sql, values })
       if (/^BEGIN(?: ISOLATION LEVEL READ COMMITTED)?$/.test(sql) || ["COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config")) return { rows: [], rowCount: 0 }
       if (sql.includes("pg_advisory_xact_lock")) return { rows: [], rowCount: 1 }
-      if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "100" }], rowCount: 1 }
+      if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: terminalXid8 }], rowCount: 1 }
+      if (sql.startsWith('SELECT graph."id"') || sql.startsWith('SELECT turn."terminalEventId"')) {
+        const readingLocator = sql.startsWith('SELECT turn."terminalEventId"')
+        if (readingLocator && !options.locatorColumns) throw new Error("Unmigrated fixture reached the locator columns")
+        const [turnId, sessionId, userId, rootTaskId, status, graphId] = values ?? []
+        const linked = options.linkedGraph && turnId === owner.turnId && sessionId === owner.sessionId
+          && userId === owner.userId && rootTaskId === owner.rootTaskId && graphId === terminalGraphId
+          && status === turn.status && status === root.status
+        const { terminalEventId, terminalWitnessEventId, terminalWitnessXid8 } = turn
+        const rows = linked ? [readingLocator ? { terminalEventId, terminalWitnessEventId, terminalWitnessXid8 } : { id: graphId }] : []
+        return { rows, rowCount: rows.length }
+      }
       if (sql.includes('SELECT "eventSequence" FROM "agent_sessions"')) return { rows: [{ eventSequence: sequence }], rowCount: 1 }
       if (sql.includes('JOIN "application_tasks" AS fill_task')) {
         const count = options.pause || options.sessionStatus !== "waiting_for_user" ? 0
@@ -195,6 +214,13 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
         root = { ...root, status: "completed", result: JSON.parse(String(values?.[0])), leaseOwner: null }
         return { rows: [], rowCount: 1 }
       }
+      if (sql.startsWith('UPDATE "agent_turns" SET "terminalEventId"')) {
+        if (!options.locatorColumns) throw new Error("Unmigrated fixture reached the locator columns")
+        if (options.failLocatorWrite) return { rows: [], rowCount: 0 }
+        const [, , , , , terminalEventId, terminalWitnessEventId, terminalWitnessXid8] = values ?? []
+        turn = { ...turn, terminalEventId, terminalWitnessEventId, terminalWitnessXid8 }
+        return { rows: [], rowCount: 1 }
+      }
       if (sql.includes('UPDATE "agent_turns"')) {
         turn = { ...turn, status: "completed", finalResponse: values?.[0] }
         return { rows: [], rowCount: 1 }
@@ -211,11 +237,12 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
 }
 
 describe("atomic Turn terminal commit", () => {
-  it("projects the persisted Root-owned completion receipt and accepts the same event on replay", async () => {
-    const fake = makePool()
+  it("projects and verifies a completion receipt without locator columns on default write and opted-in replay", async () => {
+    const fake = makePool([], undefined, { linkedGraph: true })
     await commitTurnTerminal(fake.pool, input)
     const terminalId = [...fake.events.values()].find(event => event.type === "turn.completed")?.id
-    await commitTurnTerminal(fake.pool, input)
+    await commitTurnTerminal(fake.pool, input, undefined, locatorOptIn)
+    expect(fake.calls.some(touchesTerminalLocator)).toBe(false)
 
     expect(terminalId).toBeDefined()
     expect(updateRootObjectiveHistoryProjectionMock).toHaveBeenNthCalledWith(1, fake.client, {
@@ -230,6 +257,61 @@ describe("atomic Turn terminal commit", () => {
     expect(receipt?.values?.slice(3, 6)).toEqual([input.stepId, input.finalItemId,
       `turn:${owner.turnId}:event:final-completed:${input.finalItemId}:1`])
     expect(fake.calls.filter(call => call.sql.includes('INSERT INTO "agent_events"'))).toHaveLength(4)
+  })
+
+  it("seals the new owned witness at full xid8 precision and keeps a matching replay read-only for the locator", async () => {
+    const fake = makePool([], undefined, { linkedGraph: true, locatorColumns: true })
+    const result = await commitTurnTerminal(fake.pool, input, undefined, locatorOptIn)
+    expect(result).toMatchObject({ status: "completed", finalItemId: input.finalItemId })
+    const [itemStarted, itemCompleted, terminal] = result.events
+    expect(itemStarted?.type).toBe("item.started")
+    expect(itemCompleted?.type).toBe("item.completed")
+    expect(terminal?.type).toBe("turn.completed")
+
+    const witness = [...fake.events.values()].find(event => event.type === ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE)
+    expect(witness?.payload).toMatchObject({ boundary: "root_terminal", boundaryEventId: terminal?.id, xid8: terminalXid8 })
+    expect(fake.state.turn).toMatchObject({
+      terminalEventId: terminal?.id, terminalWitnessEventId: witness?.id, terminalWitnessXid8: terminalXid8,
+    })
+    const graphIndex = fake.calls.findIndex(({ sql }) => sql.startsWith('SELECT graph."id"'))
+    const turnCAS = fake.client.query.mock.invocationCallOrder[fake.calls.findIndex(({ sql }) => sql.includes(`UPDATE "agent_turns" SET "status" = 'completed'`))]
+    expect(fake.calls[graphIndex]?.values).toEqual([owner.turnId, owner.sessionId, owner.userId, owner.rootTaskId, "completed", terminalGraphId])
+    const projection = updateRootObjectiveHistoryProjectionMock.mock.invocationCallOrder[0]!
+    expect(turnCAS).toBeLessThan(projection)
+    expect(projection).toBeLessThan(fake.client.query.mock.invocationCallOrder[graphIndex]!)
+    const witnessOutbox = fake.calls.findIndex(({ sql, values }) => sql.startsWith('SELECT "id","topic","aggregateId","idempotencyKey","payload" FROM "agent_outbox"')
+      && values?.[0] === `agent-event:${witness?.id}`)
+    expect(witnessOutbox).toBeGreaterThan(graphIndex)
+    const locatorWrite = fake.calls.findIndex(({ sql }) => sql.startsWith('UPDATE "agent_turns" SET "terminalEventId"'))
+    expect(locatorWrite).toBeGreaterThan(witnessOutbox)
+    expect(fake.calls[locatorWrite]?.values).toEqual([owner.turnId, owner.sessionId, owner.userId, owner.rootTaskId, "completed", terminal?.id, witness?.id, terminalXid8])
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+    expect(fake.pool.connect).toHaveBeenCalledTimes(1)
+
+    const replayStart = fake.calls.length
+    await expect(commitTurnTerminal(fake.pool, input, undefined, locatorOptIn)).resolves.toEqual(result)
+    const replay = fake.calls.slice(replayStart)
+    expect(replay.some(({ sql, values }) => sql.includes('FROM "agent_events"') && sql.includes("FOR SHARE") && values?.[1] === witness?.id)).toBe(true)
+    expect(replay.some(touchesTerminalLocator)).toBe(false)
+    expect(replay.some(({ sql }) => sql.startsWith('INSERT INTO "agent_events"'))).toBe(false)
+  })
+
+  it("commits successfully with its normal witness when an opted-in Root lacks a linked graph", async () => {
+    const fake = makePool()
+    await expect(commitTurnTerminal(fake.pool, input, undefined, locatorOptIn)).resolves.toMatchObject({ status: "completed" })
+    expect(fake.calls.filter(({ sql }) => sql.startsWith('SELECT graph."id"'))).toHaveLength(1)
+    expect(fake.calls.some(({ sql }) => sql.includes("terminalWitnessXid8"))).toBe(false)
+    expect([...fake.events.values()].find(event => event.type === ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE)?.payload)
+      .toMatchObject({ boundary: "root_terminal", xid8: terminalXid8 })
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("rolls back the surrounding successful terminal transaction on a locator write conflict", async () => {
+    const fake = makePool([], undefined, { linkedGraph: true, locatorColumns: true, failLocatorWrite: true })
+    await expect(commitTurnTerminal(fake.pool, input, undefined, locatorOptIn)).rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(fake.calls.some(({ sql }) => sql.startsWith('UPDATE "agent_turns" SET "terminalEventId"'))).toBe(true)
+    expect(fake.calls.filter(({ sql }) => ["BEGIN", "COMMIT", "ROLLBACK"].includes(sql)).map(({ sql }) => sql)).toEqual(["BEGIN", "ROLLBACK"])
+    expect(fake.client.release).toHaveBeenCalledTimes(1)
   })
 
   it("rolls back Root and Turn completion when the terminal receipt cannot be projected", async () => {
@@ -781,7 +863,9 @@ describe("atomic Turn terminal commit", () => {
     await expect(commitTurnTerminal(otherSession.pool, input)).resolves.toMatchObject({ status: "completed", finalItemId: input.finalItemId })
 
     const wrongOwner = makePool()
-    await expect(commitTurnTerminal(wrongOwner.pool, { ...input, owner: { ...owner, userId: "user-other" } })).rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+    await expect(commitTurnTerminal(wrongOwner.pool, { ...input, owner: { ...owner, userId: "user-other" } }, undefined, locatorOptIn))
+      .rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+    expect(wrongOwner.calls.some(touchesTerminalLocator)).toBe(false)
     expect(wrongOwner.calls.some(({ sql }) => /INSERT INTO "agent_(items|events|outbox)"|UPDATE "(sub_agent_tasks|agent_turns)"/.test(sql))).toBe(false)
   })
 })

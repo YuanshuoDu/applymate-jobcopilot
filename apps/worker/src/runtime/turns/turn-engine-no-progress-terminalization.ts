@@ -18,7 +18,8 @@ import { publishFinalResponse, type TurnExecutionEventWriter } from "./turn-exec
 import { READ_TASK_GRAPH_DENIAL_CHECKPOINT } from "./turn-execution-types.js"
 import { parseTaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
 import { isTaskGraphTerminalDenial, matchedTaskGraphDenialCheckpoint, sameCheckpoint, terminalEntries, validDenial, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminal-contract.js"
-import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
+import { lockLinkedRootTerminalGraph } from "../context/root-task-history-chronology-locator.js"
+import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
 
 export { isTaskGraphTerminalDenial, matchedTaskGraphDenialCheckpoint, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminal-contract.js"
 
@@ -60,6 +61,7 @@ export async function terminalizeNoProgressFailure(input: Readonly<{
   return { status: "failed", stepCount: input.stepCount, toolCallCount: input.toolCallCount, errorCode: "no_progress", finalItemId: terminal.finalItemId }
 }
 
+/** The private locator opt-in is for server callers on the migrated schema. */
 export async function commitTurnNoProgress(
   pool: TurnEnginePool,
   owner: ExecutionOwnerFence,
@@ -67,6 +69,7 @@ export async function commitTurnNoProgress(
   now: Date,
   denial: AtomicTurnNoProgressInput,
   appendEvents: AppendEvents,
+  locatorOptions?: Readonly<{ persistTerminalLocator: true }>,
 ): Promise<AtomicTurnNoProgressResult> {
   if (owner.kind !== "turn" || owner.taskId !== owner.rootTaskId) throw conflict("no-progress root identity")
   if (!validDenial(denial)) throw conflict("no-progress receipt identity")
@@ -145,8 +148,11 @@ export async function commitTurnNoProgress(
       turnId: owner.turnId, rootTaskId: owner.taskId, parentTaskId: null, taskType: "root" }, { kind: "terminal-failed-turn-recovery" }, now)
     const terminalEvent = saved[entries.length - 1]
     if (!terminalEvent || entries[entries.length - 1]?.type !== "turn.failed") throw conflict(`no-progress root terminal event ${owner.turnId}`)
-    await appendRootTaskHistoryChronologyWitness(client, { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId,
-      rootTaskId: owner.rootTaskId, boundary: "root_terminal", boundaryEventId: terminalEvent.id }, chronologyLock)
+    const witnessInput = { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId,
+      rootTaskId: owner.rootTaskId, boundary: "root_terminal" as const, boundaryEventId: terminalEvent.id }
+    const graphLocked = locatorOptions?.persistTerminalLocator === true && await lockLinkedRootTerminalGraph(client, { ...witnessInput, status: "failed" })
+    const locator = graphLocked && !await readRootTaskHistoryChronologyWitness(client, witnessInput) ? locatorOptions : undefined
+    await appendRootTaskHistoryChronologyWitness(client, witnessInput, chronologyLock, locator)
     return { status: "no_progress", finalItemId: denial.finalItemId, events: entries.map((entry, index) => ({
       id: saved[index]!.id, type: entry.type, itemId: entry.itemId, correlationId: entry.correlationId,
       causationId: index ? saved[index - 1]!.id : String(start.rows[0]!.id), payload: toRepositoryJson(entry.payload),
