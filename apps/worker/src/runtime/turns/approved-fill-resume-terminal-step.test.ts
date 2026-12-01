@@ -48,6 +48,7 @@ async function prepare(claimedProof = proof) {
     correlationId: proof.turnId, causationId: resolved.id, idempotencyKey: `${resolved.idempotencyKey}:wakeup`, payload: approved }
   const resumed = { ...route, id: "event-resumed", taskId: null, sequence: "12", type: "turn.resumed", actor: "system",
     correlationId: proof.turnId, causationId: wake.id, idempotencyKey: `agent-wakeup:${wake.id}:resumed`, payload: { ...wait, resumedFromEventId: wake.id } }
+  const dispatchId = "turn-dispatch-1"
   const query = vi.fn(async (sql: string) => {
     if (sql.includes("AS transaction_id") || sql.includes("AS lock_acquired")) return { rows: [{ transaction_id: "77" }] }
     if (sql.includes('SELECT session."userId", turn."rootTaskId"')) return { rows: [{ userId: proof.userId, rootTaskId: proof.rootTaskId }] }
@@ -58,8 +59,9 @@ async function prepare(claimedProof = proof) {
     }] }
     if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ id: proof.rootTaskId }] }
     if (sql.includes('FROM "agent_events"')) return { rows: [resolved, wake, resumed] }
-    if (sql.includes('FROM "agent_outbox" AS dispatch')) return { rows: [{ topic: "agent.turn.dispatch", aggregateId: proof.sessionId,
+    if (sql.includes('FROM "agent_outbox" AS dispatch')) return { rows: [{ id: dispatchId, topic: "agent.turn.dispatch", aggregateId: proof.sessionId,
       idempotencyKey: `turn-dispatch:${proof.turnId}`, payload, publishedAt: null, attemptCount: 6 }] }
+    if (sql.startsWith('UPDATE "agent_outbox"')) return { rows: [{ id: dispatchId }], rowCount: 1 }
     return { rows: [] }
   })
   const pool = { connect: async () => ({ query, release: vi.fn() }) } as unknown as Pick<Pool, "connect">
