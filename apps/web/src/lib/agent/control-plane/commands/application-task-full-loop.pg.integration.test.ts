@@ -222,10 +222,11 @@ const testDb = new PrismaClient({ datasources: { db: { url: databaseUrl ?? DATAB
 const workerRequire = createRequire(new URL("../../../../../../worker/package.json", import.meta.url))
 const { Queue } = workerRequire("bullmq") as { Queue: new (name: string, options: { connection: { host: string; port: number; db: number } }) => {
   getJobs(states: readonly string[], start: number, end: number): Promise<Array<{ id?: string; data: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> }>>
-  getJob(id: string): Promise<{ id?: string; data: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> } | undefined>
+  getJob(id: string): Promise<{ id?: string; name: string; data: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> } | undefined>
   add(name: string, data: unknown, options: { jobId: string }): Promise<{ id?: string; getState(): Promise<string> }>
   pause(): Promise<void>
   resume(): Promise<void>
+  isPaused(): Promise<boolean>
   close(): Promise<void>
   disconnect(): Promise<void>
 } }
@@ -1006,6 +1007,69 @@ async function reviewedTurnTerminal(sessionId: string, turnId: string) {
   })
 }
 
+async function reviewedWakeupCheckpoint(sessionId: string, turnId: string, waitItemId: string) {
+  const outboxSelect = { payload: true, attemptCount: true, publishedAt: true, lastError: true } as const
+  const [turn, wait, wakeEvents, dispatch] = await Promise.all([
+    testDb.agentTurn.findFirst({ where: { userId: ids.user, sessionId, id: turnId },
+      select: { status: true, revision: true, leaseVersion: true, leaseOwnerId: true, leaseExpiresAt: true } }),
+    testDb.agentItem.findFirst({ where: { sessionId, turnId, id: waitItemId, type: "approval_request" },
+      select: { status: true, revision: true, content: true } }),
+    testDb.agentEvent.findMany({ where: { sessionId, turnId, itemId: waitItemId, type: "turn.wakeup", actor: "user" },
+      take: 2, select: { id: true, payload: true } }),
+    testDb.agentOutbox.findFirst({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch",
+      idempotencyKey: `turn-dispatch:${turnId}` }, select: outboxSelect }),
+  ])
+  if (!turn) return { snapshotAvailable: false }
+  const wakeEvent = wakeEvents.length === 1 ? wakeEvents[0] : undefined
+  const wake = wakeEvent ? await testDb.agentOutbox.findFirst({ where: { aggregateId: sessionId,
+    topic: "agent.turn.wakeup", idempotencyKey: `agent-event:${wakeEvent.id}` }, select: outboxSelect }) : null
+
+  const category = (value: unknown, allowed: readonly string[]) =>
+    value == null ? null : typeof value === "string" && allowed.includes(value) ? value : "other"
+  const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 100_000 ? value : null
+  const availability = (payload: unknown) => {
+    const value = jsonRecord(payload)?.answerAvailable
+    return value === false ? "false" : value === "[REDACTED]" ? "redacted" : value === undefined ? "missing" : "other"
+  }
+  const summarize = (row: typeof dispatch) => row ? {
+    attemptCount: count(row.attemptCount), published: row.publishedAt !== null,
+    lastError: category(row.lastError, ["schema_invalid_payload", "outbox_scope_mismatch", "event_lineage_mismatch",
+      "item_lineage_mismatch", "tool_lineage_mismatch", "turn_revision_conflict", "wait_scope_mismatch",
+      "processing_error", "turn_dispatch_lineage_mismatch", "queue_add_failed"]),
+  } : null
+
+  const dispatchSummary = summarize(dispatch)
+  // A published dispatch advances the counter after enqueueing its exact Redis generation.
+  const candidateGeneration = dispatchSummary?.attemptCount == null ? null
+    : dispatchSummary.attemptCount - (dispatchSummary.published ? 1 : 0)
+  const generation = candidateGeneration !== null && candidateGeneration >= 0 ? candidateGeneration : null
+  const jobId = generation === null ? null : `agent-turn-${Buffer.from(turnId, "utf8").toString("base64url")}-${generation}`
+  const [job, queuePaused] = await Promise.all([
+    jobId === null ? undefined : turnQueue?.getJob(jobId),
+    turnQueue?.isPaused(),
+  ])
+  const payload = jsonRecord(dispatch?.payload), jobPayload = jsonRecord(job?.data)
+  const exactJob = job !== undefined && job.id === jobId && job.name === "turn"
+    && payload?.turnId === turnId && payload.sessionId === sessionId && typeof payload.ownerId === "string" && payload.ownerId.trim() !== ""
+    && jobPayload?.turnId === turnId && jobPayload.sessionId === sessionId && jobPayload.ownerId === payload.ownerId
+  return {
+    snapshotAvailable: true,
+    turn: { status: category(turn.status, ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval",
+      "waiting_for_user", "interrupted", "cancelled", "failed", "completed"]), revision: count(turn.revision),
+      leaseVersion: count(turn.leaseVersion), leased: turn.leaseOwnerId !== null,
+      leaseLive: turn.leaseOwnerId !== null && (turn.leaseExpiresAt?.getTime() ?? 0) > Date.now() },
+    wait: wait ? { status: category(wait.status, ["started", "completed", "failed", "cancelled", "interrupted"]),
+      revision: count(wait.revision), decision: category(jsonRecord(wait.content)?.decision, ["approved", "rejected"]) } : null,
+    wakeup: { eventCount: wakeEvents.length, nextRevision: count(jsonRecord(wakeEvent?.payload)?.nextTurnRevision),
+      eventAvailability: availability(wakeEvent?.payload),
+      outboxAvailability: availability(jsonRecord(wake?.payload)?.payload), outbox: summarize(wake) },
+    dispatch: dispatchSummary,
+    queue: { paused: queuePaused ?? null, generation, exactJob,
+      state: exactJob ? category(await job.getState(), ALL_QUEUE_STATES) : job ? "identity_mismatch" : "missing",
+      attemptsStarted: exactJob ? count(job.attemptsStarted) : null, attemptsMade: exactJob ? count(job.attemptsMade) : null },
+  }
+}
+
 async function startReviewedSource(label: "positive" | "denied"): Promise<ReviewedScenario> {
   await seedPrimaryCandidate()
   if (!worker || exited(worker)) {
@@ -1571,7 +1635,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
     })()
 
-    const review = await reviewedTurnTerminal(sessionId, reviewTurnId)
+    const review = await reviewedTurnTerminal(sessionId, reviewTurnId).catch(async (error: unknown) => {
+      if (!(error instanceof Error) || error.message !== "reviewed_turn_terminal_timeout") throw error
+      const checkpoint = await reviewedWakeupCheckpoint(sessionId, reviewTurnId, waitItemId)
+        .catch(() => ({ snapshotAvailable: false }))
+      throw new Error(`reviewed_turn_terminal_timeout; safe checkpoint=${JSON.stringify(checkpoint)}`)
+    })
     expect(review).toMatchObject({ status: "completed", executionMode: "canonical_task_graph", leaseOwnerId: null, leaseExpiresAt: null })
     const reviewRoot = await testDb.subAgentTask.findFirstOrThrow({ where: { id: review.rootTaskId ?? "", rootTaskId: review.rootTaskId ?? "", sessionId,
       turnId: reviewTurnId, parentTaskId: null, role: "orchestrator", taskType: "root" } })
