@@ -7,7 +7,7 @@ import { TurnEngineError, toRepositoryJson } from "../turns/turn-engine-output.j
 import { sealRootTerminalChronologyLocator } from "./root-task-history-chronology-locator.js"
 
 export const ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE = "agent.plan.root_task_history_chronology_witness"
-const WITNESS_SCHEMA = "agent-harness.v2.root-task-history-chronology-witness.v1"
+export const ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_SCHEMA_VERSION = "agent-harness.v2.root-task-history-chronology-witness.v1"
 const SAFE_ERROR = "Root task history chronology could not be verified; start a new Turn."
 const MAX_XID8 = (1n << 64n) - 1n
 const TRANSACTION_LOCK = Symbol("root-task-history-chronology-lock")
@@ -142,7 +142,7 @@ function validWitness(row: EventRow, parent: EventRow, input: RootTaskHistoryChr
     || row.actor !== "orchestrator" || row.itemId !== null || row.correlationId !== input.rootTaskId
     || row.causationId !== parent.id || row.idempotencyKey !== key(input) || !sequence(row.sequence)
     || !value || Object.keys(value).sort().join(",") !== "boundary,boundaryEventId,schemaVersion,xid8"
-    || value.schemaVersion !== WITNESS_SCHEMA || value.boundary !== input.boundary
+    || value.schemaVersion !== ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_SCHEMA_VERSION || value.boundary !== input.boundary
     || value.boundaryEventId !== parent.id || parseRootTaskHistoryChronologyXid8(xid8) === undefined) return undefined
   return xid8 as string
 }
@@ -207,7 +207,7 @@ export async function appendRootTaskHistoryChronologyWitness(
   [input.sessionId, input.userId])
   const eventSequence = sequence(next.rows[0]?.eventSequence)
   if (!eventSequence) throw conflict()
-  const payload: RepositoryJsonValue = { schemaVersion: WITNESS_SCHEMA, boundary: input.boundary,
+  const payload: RepositoryJsonValue = { schemaVersion: ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_SCHEMA_VERSION, boundary: input.boundary,
     boundaryEventId: parent.id, xid8 }
   await client.query(`INSERT INTO "agent_events" ("id","sessionId","turnId","itemId","taskId","sequence","type","actor",
     "correlationId","causationId","idempotencyKey","payload") VALUES ($1,$2,$3,NULL,$4,$5,$6,'orchestrator',$4,$7,$8,$9::jsonb)`,
