@@ -893,7 +893,9 @@ function branchPlanRequest(scope: TaskGraphScheduleInput["scope"], templates: Ta
   return { input, operation, rawCallInput, replaceBranch, replacementKeys, nodes }
 }
 
-async function prepareTypedBranchReplan(pool: PgPool, commandPool: PgPool, roleName: string, value: Fixture, replacementPrefix = "first") {
+async function prepareTypedBranchReplan(
+  pool: PgPool, commandPool: PgPool, roleName: string, value: Fixture, replacementPrefix = "first", retainVerifiedSibling = false,
+) {
   await seed(pool, value)
   const templates = { scout: TASK_GRAPH_TEMPLATES.scout, analyst: TASK_GRAPH_TEMPLATES.analyst }
   const allowedActions = [...new Set(["agent.plan", ...Object.values(templates).flatMap(template => template.allowedActions)])]
@@ -906,26 +908,35 @@ async function prepareTypedBranchReplan(pool: PgPool, commandPool: PgPool, roleN
       dependsOn: [], verification: BRANCH_SCOUT_VERIFICATION },
     { key: "source-analyst", templateId: "analyst", goal: "Score initial candidates", successCriteria: ["Score one candidate"],
       dependsOn: ["source-scout"], verification: branchAnalystVerification("source-scout") },
+    ...(retainVerifiedSibling ? [{ key: "retained-analyst", templateId: "analyst", goal: "Verify independent Job evidence",
+      successCriteria: ["Return one verified finding"], dependsOn: [], verification: ANALYST_VERIFICATION }] : []),
   ]
   const initialInput: TaskGraphScheduleInput = { scope, proposal: { expectedRevision: 0, nodes: initialNodes }, templates }
   const command = createPgTaskGraphCommandPort(restrictedTransactionPool(commandPool, roleName, value.userId))
   const initial = await command.appendAndSchedule(initialInput)
   if (initial.revision !== 1) throw new Error("Typed branch fixture did not create revision one")
+  if (retainVerifiedSibling) {
+    const row = await pool.query<{ content: unknown }>(`SELECT "content" FROM "agent_items"
+      WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3`, [taskGraphItemId(value.rootTaskId), value.sessionId, value.turnId])
+    const snapshot = parseTaskGraphSnapshot(row.rows[0]?.content), sibling = snapshot.nodes.find(node => node.key === "retained-analyst")
+    if (!sibling) throw new Error("Typed branch fixture did not create its independent Analyst")
+    await persistVerifiedScheduledDraftRole(pool, value, snapshot, sibling,
+      scheduledDraftRoleResult("analyst", scheduledDraftJobId(value, "stale-plan-sibling")))
+  }
   const current = await command.readCurrent(readScope(value))
-  if (current.nodes.length !== 2 || current.nodes[0]?.status !== "queued" || current.nodes[1]?.status !== "waiting") {
+  const sourceNodes = current.nodes.filter(node => node.key !== "retained-analyst")
+  if (sourceNodes.length !== 2 || sourceNodes[0]?.status !== "queued" || sourceNodes[1]?.status !== "waiting") {
     throw new Error("Typed branch fixture did not retain its queued Scout and waiting Analyst")
   }
-  await pool.query(`INSERT INTO "agent_steps"
-    ("id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot")
-    VALUES ($1, $2, $3, $4, 2, 1, 'streaming', 0, '[]'::jsonb, '{}'::jsonb)`,
-  [value.branchStepId, value.sessionId, value.turnId, value.rootTaskId])
+  await seedReconciliationStep(pool, value, { id: value.branchStepId, ordinal: retainVerifiedSibling ? 3 : 2,
+    status: "streaming", cursor: 0n, consumedInputIds: [] })
   const branchScope: TaskGraphScheduleInput["scope"] = { ...readScope(value), stepId: value.branchStepId }
   await seedReconciliationAgenda(pool, value, { id: value.branchStepId, sequence: await nextEventSequence(pool, value), cursor: 0n,
     planRevision: current.revision, consumedInputIds: [] })
-  const request = branchPlanRequest(branchScope, templates, current.nodes, current.revision, value.planCallId, replacementPrefix)
+  const request = branchPlanRequest(branchScope, templates, sourceNodes, current.revision, value.planCallId, replacementPrefix)
   await seedReconciliationToolCall(pool, value, { id: value.planCallId, stepId: value.branchStepId, toolName: "agent.plan",
     input: request.rawCallInput, sequence: await nextEventSequence(pool, value) })
-  return { pool, command, value, templates, scope: branchScope, sourceNodes: current.nodes, ...request }
+  return { pool, command, value, templates, scope: branchScope, sourceNodes, ...request }
 }
 
 async function failQueuedTypedTask(pool: PgPool, value: Fixture, taskId: string, ownerId: string): Promise<void> {
@@ -3643,7 +3654,9 @@ describeWithPostgres("PostgreSQL TaskGraph command port (P3 acceptance slice)", 
 
     const claimed = fixture()
     additionalFixtures.push(claimed)
-    const losingRepair = await prepareTypedBranchReplan(adminPool!, commandPool!, roleName, claimed)
+    const losingRepair = await prepareTypedBranchReplan(adminPool!, commandPool!, roleName, claimed, "first", true)
+    const retained = (await losingRepair.command.readCurrent(readScope(claimed))).nodes.find(node => node.key === "retained-analyst")
+    expect(retained).toMatchObject({ status: "completed", verificationReport: { status: "passed", resultDigest: expect.any(String) } })
     const claimHolder = new PgPool({ connectionString: databaseUrl!, max: 1 })
     const commandLoser = new PgPool({ connectionString: databaseUrl!, max: 1 })
     const claimFirstApp = `tg-branch-worker-${randomUUID()}`
@@ -3672,7 +3685,9 @@ describeWithPostgres("PostgreSQL TaskGraph command port (P3 acceptance slice)", 
       ]))
       commandLoserBarrier.release()
       const commandOutcome = await commandPromise
-      expect("error" in commandOutcome ? commandOutcome.error.message : undefined).toBe("steering_reconciliation_revision_conflict")
+      expect(commandOutcome).toMatchObject({ error: {
+        message: "steering_reconciliation_revision_conflict", code: "revision_mismatch", currentRevision: 2,
+      } })
       expect(await supersessionDurableRows(adminPool!, claimed)).toEqual(afterClaim)
     } finally {
       claimBarrier.release()
@@ -3681,10 +3696,47 @@ describeWithPostgres("PostgreSQL TaskGraph command port (P3 acceptance slice)", 
     }
     const unchanged = await losingRepair.command.readCurrent(readScope(claimed))
     expect(unchanged.revision).toBe(2)
-    expect(unchanged.nodes.map(node => node.key)).toEqual(["source-scout", "source-analyst"])
-    expect(unchanged.nodes.map(node => node.status)).toEqual(["running", "waiting"])
+    expect(unchanged.nodes.map(node => node.key)).toEqual(["source-scout", "source-analyst", "retained-analyst"])
+    expect(unchanged.nodes.map(node => node.status)).toEqual(["running", "waiting", "completed"])
+    expect(unchanged.nodes.find(node => node.key === "retained-analyst")).toEqual(retained)
     expect((await adminPool!.query(`SELECT "id" FROM "sub_agent_tasks" WHERE "sessionId" = $1 AND "parentTaskId" = $2
-      AND "id" <> ALL($3::text[])`, [claimed.sessionId, claimed.rootTaskId, losingRepair.sourceNodes.map(node => node.taskId)])).rows).toEqual([])
+      AND "id" <> ALL($3::text[])`, [claimed.sessionId, claimed.rootTaskId, unchanged.nodes.map(node => node.taskId)])).rows).toEqual([])
+
+    const command = losingRepair.command
+    const freshScope = { ...readScope(claimed), stepId: claimed.laterStepId }
+    const proposal: TaskGraphScheduleInput["proposal"] = { expectedRevision: unchanged.revision, nodes: [
+      { key: "remaining-source", templateId: "scout", goal: "Inspect the remaining eligible source",
+        successCriteria: ["Find one candidate from the remaining source"], dependsOn: [], verification: BRANCH_SCOUT_VERIFICATION },
+    ] }
+    const callId = `${claimed.planCallId}-fresh`
+    await adminPool!.query(`UPDATE "agent_steps" SET "status" = 'completed', "completedAt" = CURRENT_TIMESTAMP
+      WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3`, [claimed.branchStepId, claimed.sessionId, claimed.turnId])
+    await seedReconciliationStep(adminPool!, claimed, { id: freshScope.stepId, ordinal: 4, status: "streaming", cursor: 0n, consumedInputIds: [] })
+    await seedReconciliationAgenda(adminPool!, claimed, { id: freshScope.stepId, sequence: await nextEventSequence(adminPool!, claimed),
+      cursor: 0n, planRevision: proposal.expectedRevision, consumedInputIds: [] })
+    await seedReconciliationToolCall(adminPool!, claimed, { id: callId, stepId: freshScope.stepId, toolName: "agent.plan",
+      input: proposal, sequence: await nextEventSequence(adminPool!, claimed) })
+    const freshInput = { scope: freshScope, templates: losingRepair.templates, proposal }
+    const freshOperation = { scope: freshScope, decision: "revise" as const, expectedRevision: proposal.expectedRevision, callId }
+    const beforeFresh = await supersessionDurableRows(adminPool!, claimed)
+    const foreignScope = { ...freshScope, userId: claimed.foreignUserId }
+    await expect(command.appendAndScheduleWithReconciliation!({ ...freshInput, scope: foreignScope }, { ...freshOperation, scope: foreignScope }))
+      .rejects.toThrow("task_graph_session_fenced")
+    expect(await supersessionDurableRows(adminPool!, claimed)).toEqual(beforeFresh)
+
+    const accepted = await command.appendAndScheduleWithReconciliation!(freshInput, freshOperation)
+    expect(accepted).toMatchObject({ status: "accepted", revision: unchanged.revision + 1,
+      nodes: [{ key: "remaining-source", status: "queued" }] })
+    const afterFresh = await supersessionDurableRows(adminPool!, claimed)
+    await expect(command.appendAndScheduleWithReconciliation!(freshInput, freshOperation)).resolves.toEqual({ ...accepted, status: "duplicate" })
+    expect(await supersessionDurableRows(adminPool!, claimed)).toEqual(afterFresh)
+    const revised = await command.readCurrent(readScope(claimed))
+    expect(revised.nodes.find(node => node.key === "retained-analyst")).toEqual(retained)
+    expect(revised.nodes.map(node => node.key)).toEqual(["source-scout", "source-analyst", "retained-analyst", "remaining-source"])
+    const effects = await adminPool!.query(`SELECT
+      (SELECT COUNT(*)::int FROM "agent_approvals" WHERE "sessionId" = $1 AND "userId" = $2) AS "approvals",
+      (SELECT COUNT(*)::int FROM "application_tasks" WHERE "userId" = $2) AS "applications"`, [claimed.sessionId, claimed.userId])
+    expect(effects.rows).toEqual([{ approvals: 0, applications: 0 }])
   }, 60_000)
 
   it("rolls back prior branch cancellations when replacement insertion fails mid-transaction", async () => {
