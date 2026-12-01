@@ -20944,6 +20944,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const startWorker = async (workerId: string) => {
       const runtime = await canonical.createCanonicalTurnRuntime(database, {
         workerId, productionFlags: flags, authorizeUsage: authorizeUnreservedUsage,
+        taskGraphCommandPort: createPgTaskGraphCommandPort(database),
         modelRuntimeFactory: () => {
           const adapter: ModelAdapter = {
             id: "objective-location-root-fixture", profile,
