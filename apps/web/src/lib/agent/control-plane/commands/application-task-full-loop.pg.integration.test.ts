@@ -2135,10 +2135,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const [attempt, terminalTask, approvedReceipt] = await Promise.all([
         testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
         testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } }),
-        testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { status: true, consumedAt: true } }),
+        testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { status: true, consumedAt: true, resourceHash: true } }),
       ])
-      expect(attempt).toMatchObject({ userId, jobId, receiptId: approvalId, constraintHash, artifactHash })
-      expect(approvedReceipt).toEqual({ status: "consumed", consumedAt: expect.any(Date) })
+      const { resourceHash, ...decision } = approvedReceipt
+      if (resourceHash?.length !== 64 || !/^[a-f0-9]{64}$/.test(resourceHash) || artifactHash !== `sha256:${resourceHash}`) {
+        throw new Error("reviewed_multipart_submit_artifact_binding_invalid")
+      }
+      expect(attempt).toMatchObject({ userId, jobId, receiptId: approvalId, constraintHash, artifactHash: resourceHash })
+      expect(decision).toEqual({ status: "consumed", consumedAt: expect.any(Date) })
       if (nativeBound) {
         expect(attempt).toMatchObject({ state: "submitted", responseRef: `application:${applicationTaskId}`, errorCode: null })
         expect(terminalTask).toMatchObject({ status: "submitted", checkpoint: "submission_verified", workerTaskId, fillTurnId })
