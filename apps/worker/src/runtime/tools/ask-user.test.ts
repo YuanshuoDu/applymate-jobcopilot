@@ -1,7 +1,9 @@
+import { validate } from "@jobcopilot/agent-protocol"
 import { describe, expect, it } from "vitest"
 
 import { AskUserInputSchema, AskUserOutputSchema, createAskUserTool, isBuiltInAskUserTool } from "./ask-user.js"
 import type { ToolExecutionContext } from "./types.js"
+import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, OBJECTIVE_ANALYST_LOCATION_QUESTION } from "../turns/turn-question-contract.js"
 
 const root: ToolExecutionContext = {
   scope: { userId: "user-1" }, sessionId: "session-1", turnId: "turn-1", stepId: "step-1", toolCallId: "call-1",
@@ -28,6 +30,22 @@ describe("agent.ask_user", () => {
 
   it("represents free text with an empty options list", async () => {
     await expect(tool.execute(root, { question: "What date works?" })).resolves.toMatchObject({ question: "What date works?", options: [] })
+  })
+
+  it("accepts only the purpose for a server-owned Objective location question", async () => {
+    const request = { purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE }
+    expect(validate(AskUserInputSchema, request)).toBe(true)
+    expect(validate(AskUserInputSchema, { question: "What date works?" })).toBe(true)
+    const output = await tool.execute(root, request)
+    expect(validate(AskUserOutputSchema, output)).toBe(true)
+    expect(output).toMatchObject({ purpose: request.purpose, question: OBJECTIVE_ANALYST_LOCATION_QUESTION, options: [] })
+    for (const invalid of [{}, { choices: [] }, { purpose: "other" },
+      { ...request, question: "Which country?" }, { ...request, choices: [] },
+      { ...request, locations: ["Dublin"] }]) {
+      expect(validate(AskUserInputSchema, invalid)).toBe(false)
+      await expect(tool.execute(root, invalid as never)).rejects.toMatchObject({ code: "ask_user_input_invalid" })
+    }
+    await expect(tool.execute({ ...root, taskId: "child-1" }, request)).rejects.toMatchObject({ code: "ask_user_root_only" })
   })
 
   it("advertises the 2,000-byte question contract without overstating JSON Schema precision", () => {
