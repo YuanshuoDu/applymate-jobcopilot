@@ -25,10 +25,10 @@ type Row = Record<string, unknown>
 type Approval = Prisma.AgentApprovalGetPayload<{}>
 type Input = Readonly<{
   userId: string; sessionId: string; approvalId: string; decision: "approved" | "rejected"; now: Date
-  receiptNonce?: unknown; requestedSourceTurnId?: unknown
+  sourceMaterialFenceAcquired: boolean; receiptNonce?: unknown; requestedSourceTurnId?: unknown
 }>
 type Result = typeof UNAVAILABLE | { status: "legacy" } | { status: "reviewed_rejected" }
-  | { status: "reviewed_approved"; sourceTurnId: string }
+  | { status: "reviewed_approved"; jobId: string; sourceTurnId: string }
 
 /** Run under the owner source-material fence and approval locks, in the same transaction as the caller's CAS. */
 export async function readReviewedApplicationReviewDecision(tx: Tx, input: Input): Promise<Result> {
@@ -58,6 +58,7 @@ export async function readReviewedApplicationReviewDecision(tx: Tx, input: Input
     const marked = intent?.kind === REVIEWED_APPLICATION_REVIEW_INTENT.kind || events.length > 0
       || approval.id.startsWith(APPROVAL_PREFIX) || approval.toolCallId?.startsWith(TOOL_CALL_PREFIX)
     if (!marked) return input.requestedSourceTurnId === undefined ? { status: "legacy" } : UNAVAILABLE
+    if (!input.sourceMaterialFenceAcquired) return UNAVAILABLE
     if (!turn || !envelope || !intent || !id(turnId) || !id(taskId) || events.length !== 1
       || ["aborted", "archived"].includes(approval.session.status)
       || turn.id !== turnId || turn.userId !== input.userId || turn.sessionId !== input.sessionId
@@ -86,7 +87,7 @@ export async function readReviewedApplicationReviewDecision(tx: Tx, input: Input
     const source = await readAgentSelectedJobMaterial(prismaMaterialClient(tx), { userId: approval.userId, jobId: proof.jobId })
     if (source.preparation.jobId !== proof.jobId || source.preparation.sourceDigest !== proof.sourceDigest
       || source.baseResume.id !== task.resumeId) return UNAVAILABLE
-    return { status: "reviewed_approved", sourceTurnId: proof.sourceTurnId }
+    return { status: "reviewed_approved", jobId: proof.jobId, sourceTurnId: proof.sourceTurnId }
   } catch {
     return UNAVAILABLE
   }

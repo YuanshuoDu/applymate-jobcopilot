@@ -113,23 +113,30 @@ async function fixture() {
   }
   type Options = Partial<Parameters<typeof readReviewedApplicationReviewDecision>[1]>
   const decide = (options: Options = {}) => readReviewedApplicationReviewDecision(tx as unknown as Prisma.TransactionClient, {
-    approvalId: approval.id, userId, sessionId, now, decision: "approved", receiptNonce: nonce, ...options,
+    approvalId: approval.id, userId, sessionId, now, decision: "approved", sourceMaterialFenceAcquired: true,
+    receiptNonce: nonce, ...options,
   })
   return { decide, tx, approval, scope, reviewTurn, sourceTurn, issueEvents, issueEvent, wait, request, started, auditEvents,
     task, graph, head, draft, review, reviews, job, baseResume, personaFacts }
 }
 
 const unavailable = { status: "unavailable" }
-const approved = { status: "reviewed_approved", sourceTurnId }
+const approved = { status: "reviewed_approved", jobId, sourceTurnId }
 
 describe("readReviewedApplicationReviewDecision", () => {
-  it("uses the current owned proof and returns only the issued source Turn", async () => {
+  it("uses the current owned proof and returns the verified Job and issued source Turn", async () => {
     const state = await fixture()
     await expect(state.decide()).resolves.toEqual(approved)
     await expect(state.decide({ requestedSourceTurnId: sourceTurnId })).resolves.toEqual(approved)
     expect(state.tx.$queryRawUnsafe.mock.calls.map(([, ...values]) => values).slice(0, 3)).toEqual([
       [jobId, userId], [userId, null], [userId, null, "cover_letter"],
     ])
+  })
+
+  it("refuses a marked review when the owner source fence was not acquired", async () => {
+    const state = await fixture()
+    await expect(state.decide({ sourceMaterialFenceAcquired: false })).resolves.toEqual(unavailable)
+    expect(state.tx.$queryRawUnsafe).not.toHaveBeenCalled()
   })
 
   it("accepts the exact earlier Objective-pinned selected-source envelope", async () => {
