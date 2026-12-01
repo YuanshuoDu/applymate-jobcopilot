@@ -45,6 +45,11 @@ CREATE INDEX "agent_root_history_eligible_candidates_order_idx"
     "terminalWitnessEventId" COLLATE "C" DESC
   ) INCLUDE ("sessionId", "rootTaskId");
 
+CREATE INDEX "agent_root_history_eligible_witness_horizon_idx"
+  ON "agent_root_history_eligible_candidates" (
+    "userId", "semanticsVersion", "scopeKey", "terminalEventId", "terminalWitnessXid8"
+  );
+
 CREATE TABLE "agent_root_history_session_runs" (
   "userId" TEXT NOT NULL,
   "semanticsVersion" INTEGER NOT NULL CHECK ("semanticsVersion" > 0),
