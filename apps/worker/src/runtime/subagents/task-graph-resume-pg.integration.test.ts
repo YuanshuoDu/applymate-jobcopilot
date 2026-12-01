@@ -20939,6 +20939,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let rootStage = 0
     let rootCheck = "not_started"
     let analystCheck = "not_started"
+    let analystOutcome: { status: string; errorCode: string | null } | undefined
     let findingRead = false
     const analystGuidance = new Set<string>()
     const analystRequests: string[] = []
@@ -20952,6 +20953,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           const adapter: ModelAdapter = {
             id: "objective-location-root-fixture", profile,
             async *stream(request) {
+              if (request.metadata.userId !== value.userId || request.metadata.sessionId !== value.sessionId
+                || request.metadata.turnId !== value.turnId) throw new Error("Objective witness Root scope mismatch")
               yield { type: "usage", inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0 }
               const stage = rootStage++
               rootCheck = ["initial_plan", "scout_wait", "scout_graph", "resumed_root", "analyst_plan_receipt"][stage] ?? "final"
@@ -21102,7 +21105,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       return workerQueue.createProductionWorkerBootstrap({
         pool: database, runtime, ownerId: workerId, turnQueueFactory: turns.createTurnQueue, turnRecoveryIntervalMs: 100,
         waitResolver: { intervalMs: 10, batchSize: 10, ownerId: workerId + "-wait-resolver" },
-        subagents: { execute, intervalMs: 10 },
+        subagents: { intervalMs: 10, async execute(input) {
+          const outcome = await execute(input)
+          if (input.lease.role === "analyst" && input.lease.turnId === value.turnId && input.lease.sessionId === value.sessionId) {
+            analystOutcome = { status: outcome.status,
+              errorCode: outcome.failureReason === "task_graph_analyst_location_binding_invalid"
+                ? outcome.failureReason : diagnosticErrorCode(outcome.failureReason) }
+          }
+          return outcome
+        } },
       })
     }
 
@@ -21123,7 +21134,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         SELECT task.role, task.status, task."failureReason" FROM "sub_agent_tasks" AS task
         JOIN "agent_sessions" AS session ON session.id=task."sessionId" AND session."userId"=$3
         WHERE task."sessionId"=$1 AND task."turnId"=$2 ORDER BY task.role`, [value.sessionId, value.turnId, value.userId])
-      const diagnostics = { phase, rootCheck, analystCheck, tasks: tasks.rows.map(task => ({
+      const diagnostics = { phase, rootCheck, analystCheck, analystOutcome, tasks: tasks.rows.map(task => ({
         role: diagnosticEnum(task.role, new Set(["orchestrator", "scout", "analyst", "auditor"])) ?? "other",
         status: diagnosticEnum(task.status, TASK_DIAGNOSTIC_STATUSES) ?? "other",
         errorCode: diagnosticErrorCode(task.failureReason),
