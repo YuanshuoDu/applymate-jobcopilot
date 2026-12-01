@@ -67,7 +67,9 @@ export type CanonicalTurnRuntimeOptions = {
   readonly toolRuntimeFactory?: (input: { pool: pg.Pool; policy: PolicyEngine; manager: AgentTreeManager; state: CanonicalTurnState }) => { registry: { list(capabilities?: readonly string[]): readonly unknown[]; resolve(name: string, version: string): { readonly idempotency: ToolIdempotency }; validateArguments(name: string, input: unknown, version?: string): true | string; register?(definition: RuntimeToolDefinition): void }; router: ToolRouter }
   readonly manager?: AgentTreeManager
   readonly rootTaskStore?: RootTaskStore
-  readonly turnEngineStoreFactory?: (pool: pg.Pool, terminalGuard?: Parameters<typeof createPgTurnEngineStore>[1]) => TurnEngineStore; /** Process-local opt-in for native terminal directory maintenance; ignored with a custom store. */ readonly privateTerminalHistoryMaintenance?: true
+  readonly turnEngineStoreFactory?: (pool: pg.Pool, terminalGuard?: Parameters<typeof createPgTurnEngineStore>[1]) => TurnEngineStore
+  /** Trusted process-local gate; ignored with an injected store. */
+  readonly privateTerminalHistoryMaintenance?: true
   readonly turnBoundaryCompactionRunner?: (input: Parameters<typeof runTurnBoundaryContextCompaction>[0]) => Promise<{ readonly status: string }>
   readonly contextBuilderFactory?: (input: { pool: pg.Pool; scope: { userId: string } }) => TurnEngineOptions["contextBuilder"]
   readonly lifecycleSinkFactory?: (input: { lease: TurnLease; store: TurnEngineStore; owner: ExecutionOwnerFence }) => ToolLifecycleSink
@@ -80,13 +82,7 @@ export type CanonicalTurnRuntimeOptions = {
   readonly now?: () => Date
 }
 function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {} }
-export async function createCanonicalTurnRuntime(pool: pg.Pool, options: CanonicalTurnRuntimeOptions): Promise<{
-  execute: TurnExecutor
-  manager: AgentTreeManager
-  childExecutionEnabled: boolean
-  coordinationEnabled: boolean; terminalLocatorOptions?: NonNullable<Parameters<typeof createPgTurnEngineStore>[2]>["terminalLocatorOptions"]
-  close(): Promise<void>
-}> {
+export async function createCanonicalTurnRuntime(pool: pg.Pool, options: CanonicalTurnRuntimeOptions) {
   if (!options.workerId.trim()) throw new TypeError("workerId must be non-empty")
   const terminalLocatorOptions = options.privateTerminalHistoryMaintenance === true && !options.turnEngineStoreFactory ? Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true } as const) : undefined
   const now = options.now ?? (() => new Date())

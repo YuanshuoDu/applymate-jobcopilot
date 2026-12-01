@@ -28,7 +28,7 @@ export interface CanonicalTurnRuntime {
   readonly childExecutionEnabled: boolean
   readonly coordinationEnabled: boolean
   /** Private native-store capability passed to terminal queue release only. */
-  readonly terminalLocatorOptions?: TerminalLocatorOptIn
+  readonly terminalLocatorOptions?: Extract<TerminalLocatorOptIn, { readonly maintainEligibleDirectory: true }>
   close(): Promise<void>
 }
 

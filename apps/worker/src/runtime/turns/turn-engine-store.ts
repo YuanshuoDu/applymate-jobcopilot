@@ -24,7 +24,7 @@ function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: nu
   }
 }
 export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: TurnEngineTerminalGuard,
-  options: { readonly enableJobSourceProofWrites?: boolean; readonly terminalLocatorOptions?: TerminalLocatorOptIn } = {}): TurnEngineStore {
+  options: { readonly enableJobSourceProofWrites?: boolean; readonly terminalLocatorOptions?: Extract<TerminalLocatorOptIn, { readonly maintainEligibleDirectory: true }> } = {}): TurnEngineStore {
   const enableJobSourceProofWrites = options.enableJobSourceProofWrites ?? process.env.AGENT_SCOUT_JOB_SOURCE_PROOF_WRITES_ENABLED === "true"
   return attachTurnQuestionStore({
     async resolveNativeSemanticProgressMode(input) {

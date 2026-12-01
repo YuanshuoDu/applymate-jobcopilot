@@ -84,7 +84,7 @@ export interface RunTurnJobOptions {
   isInterrupted?: (lease: TurnLease) => Promise<boolean>
   /** Bounded cross-process Stop probe interval; omitted means no probe. */
   interruptPollMs?: number
-  terminalLocatorOptions?: TerminalLocatorOptIn // Private capability returned only by the canonical runtime.
+  terminalLocatorOptions?: Extract<TerminalLocatorOptIn, { readonly maintainEligibleDirectory: true }> // Private capability returned only by the canonical runtime.
 }
 
 export async function markTurnDispatchClaimed(pool: LeasePool, payload: TurnJobPayload): Promise<void> {

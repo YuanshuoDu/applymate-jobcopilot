@@ -910,6 +910,7 @@ describe("createCanonicalTurnRuntime", () => {
     const fixture = setup({ privateTerminalHistoryMaintenance: true, turnEngineStoreFactory: customFactory })
     const customRuntime = await fixture.runtime
     expect(customRuntime.terminalLocatorOptions).toBeUndefined()
+    expect(customRuntime).not.toHaveProperty("terminalLocatorOptions")
     await expect(customRuntime.execute({ lease, signal: new AbortController().signal })).resolves.toMatchObject({ status: "completed" })
     expect(customFactory).toHaveBeenCalledOnce()
     expect(customFactory.mock.calls[0]).toHaveLength(2)
