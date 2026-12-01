@@ -19,7 +19,7 @@ const mocks = vi.hoisted(() => {
   fakePage.mainFrame.mockReturnValue({ page: () => fakePage });
   const submitContextReader = {
     query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
-      if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [], rowCount: 0 };
+      if (sql === "BEGIN" || sql === "BEGIN READ ONLY" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [], rowCount: 0 };
       if (sql === "SELECT set_config($1, $2, true)") {
         expect(values).toEqual(["app.user_id", "user-1"]);
         return { rows: [{ set_config: "user-1" }], rowCount: 1 };
