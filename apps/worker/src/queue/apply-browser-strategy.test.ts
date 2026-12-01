@@ -174,6 +174,19 @@ describe("private reviewed strategy admission", () => {
       expect(run).toHaveBeenCalledExactlyOnceWith({ reviewedCoverLetter: text, approvedApplyUrl: applyUrl, signal, beforeSubmit });
     });
 
+    it("maps only the existing typed reservation callback onto the private milestone", async () => {
+      const observeMilestone = vi.fn();
+      const reviewed = { run: vi.fn(), settle: vi.fn().mockResolvedValue(uncertain) };
+      createTool.mockReturnValueOnce({ execute: vi.fn().mockResolvedValue({ status: "failed" }) } as never);
+      await expect(runCompletedFillSubmitStrategy(context("greenhouse"), { ...options, observeMilestone }, reviewed)).resolves.toEqual(uncertain);
+      expect(observeMilestone).not.toHaveBeenCalled();
+      const { onReservationConfirmed } = createTool.mock.calls[0]![0];
+      expect(onReservationConfirmed).toEqual(expect.any(Function));
+      onReservationConfirmed?.();
+      expect(observeMilestone).toHaveBeenCalledExactlyOnceWith("reservation_confirmed");
+      expect(reviewed.settle).toHaveBeenCalledExactlyOnceWith(false);
+    });
+
     it.each(["replay", "tool-rejection"] as const)("leaves final disposition to the staged proof on %s", async failure => {
       const final = failure === "tool-rejection" ? { state: "stopped" } as const : uncertain;
       const reviewed = { run: vi.fn(), settle: vi.fn().mockResolvedValue(final) };

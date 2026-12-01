@@ -16,7 +16,7 @@ const COORDINATES = ["userId", "sessionId", "jobId", "applicationTaskId", "fillT
 const TRANSPORT = new Set(["REVIEWED_MULTIPART_CAPTURE bound", "REVIEWED_MULTIPART_START_ACKNOWLEDGED",
   "REVIEWED_MULTIPART_RECEIPT_OBSERVING", "REVIEWED_MULTIPART_RECEIPT_VERIFIED"])
 const WORKER_MILESTONES = new Set(["claim_confirmed", "binding_and_queue_checked", "materials_loaded", "policy_allowed",
-  "context_ready", "browser_entered", "transport_ready", "arm_committed"])
+  "context_ready", "browser_entered", "transport_ready", "reservation_confirmed", "arm_committed"])
 const SETTLEMENTS = new Set(["stopped", "submitted", "submission_uncertain", "pre_claim_unavailable",
   "stale_scope", "commit_uncertain", "unchanged", "unavailable"])
 

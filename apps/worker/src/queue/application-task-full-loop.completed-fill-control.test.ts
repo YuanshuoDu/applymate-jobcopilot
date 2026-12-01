@@ -201,7 +201,7 @@ describe("bounded one-shot controller commands on the parent pipe", () => {
     test.parent.send(arm("stop-first"))
     await test.ready.promise
     const stages = ["claim_confirmed", "binding_and_queue_checked", "materials_loaded", "policy_allowed",
-      "context_ready", "browser_entered", "transport_ready", "arm_committed"]
+      "context_ready", "browser_entered", "transport_ready", "reservation_confirmed", "arm_committed"]
     const marker = (stage: string) => `COMPLETED_FILL_WORKER_MILESTONE ${stage}`
     test.fromController(marker("claim_confirmed"))
     test.observeMilestone("private data")

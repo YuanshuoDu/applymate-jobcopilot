@@ -340,7 +340,7 @@ type CompletedFillStageMarker = typeof completedFillStageMarkers[number]
 
 const completedFillWorkerMilestonePrefix = "COMPLETED_FILL_WORKER_MILESTONE"
 const completedFillWorkerMilestones = ["claim_confirmed", "binding_and_queue_checked", "materials_loaded", "policy_allowed",
-  "context_ready", "browser_entered", "transport_ready", "arm_committed"] as const
+  "context_ready", "browser_entered", "transport_ready", "reservation_confirmed", "arm_committed"] as const
 const completedFillSettlementPrefix = "COMPLETED_FILL_STOP_SETTLED"
 const completedFillStopped = "COMPLETED_FILL_STOP_SETTLED stopped"
 const completedFillSubmitted = "COMPLETED_FILL_STOP_SETTLED submitted"
@@ -531,7 +531,7 @@ async function classifyCompletedFillPreArm(
   const stages = events.filter(event => event.type === "submission_stop_protocol")
   const execution = { ...binding, approvalId: receiptId }
   if (queued.length !== 1 || queued[0]?.actor !== "user" || queued[0].body !== "User approved this job for background submission."
-    || !isDeepStrictEqual(queued[0].data, execution) || events.length !== 1 + starts.length + stages.length) return "unknown"
+    || !isDeepStrictEqual(queued[0].data, { ...execution, receiptId }) || events.length !== 1 + starts.length + stages.length) return "unknown"
   const missingArm = starts.length === 0 && stages.length === 0
   if (attempts.length === 0) {
     return missingArm && consumptions.length === 0 && approval.status === "approved" && approval.consumedAt === null
@@ -625,6 +625,16 @@ describe("completed Fill fixture marker diagnostics", () => {
     expect(lastCompletedFillWorkerMilestone(markers)).toBe("browser_entered")
     expect(Object.keys(markers.stages)).toEqual([])
     expect(completedFillMarkerStatus(markers, stopFirstArmed, false)).toBe("early_settlement_submission_uncertain")
+  })
+
+  it("retains a confirmed reservation before arm and refuses an arm that skipped its reservation", () => {
+    const prefix = completedFillWorkerMilestones.slice(0, -2).map(stage => completedFillWorkerMilestonePrefix + " " + stage)
+    const reservation = completedFillWorkerMilestonePrefix + " reservation_confirmed"
+    const arm = completedFillWorkerMilestonePrefix + " arm_committed"
+    const uncertain = completedFillSettlementPrefix + " submission_uncertain"
+    expect(lastCompletedFillWorkerMilestone(observe([...prefix, reservation, uncertain]))).toBe("reservation_confirmed")
+    expect(lastCompletedFillWorkerMilestone(observe([...prefix, reservation, arm]))).toBe("arm_committed")
+    expect(lastCompletedFillWorkerMilestone(observe([...prefix, arm]))).toBe("unknown")
   })
 
   it("fails closed on missing, duplicate, invalid, skipped, or late Worker milestones", () => {
@@ -744,7 +754,7 @@ describe("completed Fill pre-arm boundary readback", () => {
       type: "submit_application", scopeHash: constraintHash, status: "approved", decidedAt, consumedAt: null, expiresAt, resourceHash,
       materialHash, answersHash, nonceHash, revision, payload: { applicationTaskId, jobId } }
     const queued = { id: "queued", type: "submission_queued", actor: "user", body: "User approved this job for background submission.",
-      data: { ...binding, approvalId }, createdAt: decidedAt }
+      data: { ...binding, approvalId, receiptId }, createdAt: decidedAt }
     const claimed = { approvals: [approval], consumptions: [], attempts: [], events: [queued] } satisfies NonNullable<CompletedFillPreArmFacts>
     const consumption = { turnId: fillTurnId, taskId: applicationTaskId, itemId: null, causationId: null,
       correlationId: receiptId, idempotencyKey: `approval:${receiptId}:consumed`, actor: "system", sequence: BigInt(5),
@@ -791,7 +801,10 @@ describe("completed Fill pre-arm boundary readback", () => {
 
   it("fails closed on missing, conflicting, duplicate or out-of-order evidence", async () => {
     const { witness, claimed, reserved, armed, approval, attempt, consumption, queued, start, arm } = await fixture()
+    const { receiptId: _, ...withoutReceipt } = queued.data
     const invalid: CompletedFillPreArmFacts[] = [
+      { ...claimed, events: [{ ...queued, data: withoutReceipt }] },
+      { ...claimed, events: [{ ...queued, data: { ...queued.data, receiptId: "other-receipt" } }] },
       null,
       { ...claimed, approvals: [] },
       { ...claimed, approvals: [approval, approval] },

@@ -85,7 +85,7 @@ export function createCompletedFillExecution(options: ExecutionOptions) {
       if (!cancelled() && !context.state.stopController.signal.aborted) {
         observeCompletedFillMilestone(observeMilestone, "browser_entered")
         result = await joinBrowserSession(context, { scope, completedFillBinding: claim.completedFillBinding,
-          prepareTransport: prepareExactTransport, afterArmed })
+          prepareTransport: prepareExactTransport, afterArmed, ...(observeMilestone ? { observeMilestone } : {}) })
       }
       if (!currentReadyContext()) return staleScope
       return await settle(claim, result)

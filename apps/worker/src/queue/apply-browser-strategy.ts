@@ -99,11 +99,13 @@ export async function runCompletedFillSubmitStrategy(
   context: ApplyJobRunContext, options: CompletedFillBrowserOptions, reviewed: PreparedCompletedFillBrowser,
 ): Promise<CompletedFillBrowserResult> {
   let submitted = false;
+  const { observeMilestone } = options;
   try {
     const result = await executeBrowserSubmitTool(context, options.scope, options.scope, {
       submit: async () => { throw new Error("completed_fill_submit_provider_unavailable"); },
       submitReviewed: createReviewedBrowserSubmitProvider({ run: reviewed.run, confirmationId: "application:" + options.scope.applicationTaskId }),
       completedFillBinding: options.completedFillBinding,
+      ...(observeMilestone ? { onReservationConfirmed: () => observeMilestone("reservation_confirmed") } : {}),
     });
     submitted = result.status === "submitted";
   } catch { /* The route retains its definitive outcome through a tool failure. */ }

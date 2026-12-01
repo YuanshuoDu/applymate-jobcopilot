@@ -69,6 +69,7 @@ function input(overrides: Record<string, unknown> = {}) { return { applicationTa
 function harness(options: {
   resourceHash?: string; approvalError?: string; target?: ApplicationTarget | null; reviewedAdapter?: boolean
   completedFillBinding?: CompletedFillSubmitReservationBinding
+  onReservationConfirmed?: () => void | PromiseLike<unknown>
 } = {}) {
   const artifacts = new InMemoryArtifactToolStore()
   const base = artifacts.registerBase({ id: "artifact-a", type: "resume", jobId, userId, content: "verified resume" })
@@ -88,13 +89,15 @@ function harness(options: {
   const tool = createApplicationSubmitTool({
     identity, targets: { findTarget: vi.fn(async () => options.target === undefined ? target() : options.target) }, attempts, approvals, artifacts, submit,
     ...(options.reviewedAdapter ? { submitReviewed } : {}), completedFillBinding: options.completedFillBinding,
+    onReservationConfirmed: options.onReservationConfirmed,
   })
   return { tool, attempts, approvals, artifacts, submit, submitReviewed, base }
 }
 
 describe("application.submit typed tool", () => {
-  it("matches the bare approved digest to the exact persisted artifact hash before submission", async () => {
-    const tested = harness()
+  it.each([false, true])("matches the approved digest without an ordinary reservation observation (observer=%s)", async observe => {
+    const onReservationConfirmed = vi.fn()
+    const tested = harness(observe ? { onReservationConfirmed } : {})
     await expect(tested.tool.execute(context(), input())).resolves.toMatchObject({ status: "submitted", confirmationId: "confirmation-1" })
     expect(tested.approvals.consumeSubmissionInTransaction).toHaveBeenCalledOnce()
     expect(tested.attempts.rows.get(identity.approvalId)).toMatchObject({
@@ -102,6 +105,7 @@ describe("application.submit typed tool", () => {
     })
     expect(tested.attempts.reviewedOptions).toEqual([undefined])
     expect(tested.submit).toHaveBeenCalledOnce()
+    expect(onReservationConfirmed).not.toHaveBeenCalled()
   })
 
   it("routes a reserved reviewed cover letter only to the reviewed provider", async () => {
@@ -266,8 +270,12 @@ describe("private completed Fill typed submission", () => {
   const fullScope = { ...identity, turnId: identity.fillTurnId, workerTaskId: "worker", executionId: "execution" }
   const completedFillBinding = createCompletedFillSubmitReservationBinding(fullScope)
 
-  it("uses only the private reviewed provider and replays the original result without sending again", async () => {
-    const test = harness({ reviewedAdapter: true, completedFillBinding })
+  it("observes only the confirmed private reservation before using the reviewed provider, then replays without another observation", async () => {
+    const onReservationConfirmed = vi.fn(() => { throw new Error("private observer failure") })
+    const test = harness({ reviewedAdapter: true, completedFillBinding, onReservationConfirmed })
+    let enterReservation!: () => void, finishReservation!: () => void
+    const entered = new Promise<void>(resolve => { enterReservation = resolve })
+    const confirmed = new Promise<void>(resolve => { finishReservation = resolve })
     const artifactHash = test.base.hash.slice("sha256:".length)
     const attempt: SubmissionAttempt = { id: "attempt-a", userId, jobId, receiptId: identity.approvalId, constraintHash, artifactHash,
       state: "reserved", responseRef: null, errorCode: null, createdAt: new Date(), updatedAt: new Date() }
@@ -278,6 +286,8 @@ describe("private completed Fill typed submission", () => {
         expect(reviewed?.completedFillBinding).toBe(completedFillBinding)
         expect(reviewed?.reviewedSubmissionReady).toBe(true)
         await expect(authorize({} as PoolClient, "new")).resolves.toEqual({ kind: "fenced" })
+        enterReservation()
+        await confirmed
         test.attempts.rows.set(identity.approvalId, attempt)
         return { kind: "reserved", attempt, artifactHash, reviewedCoverLetter }
       })
@@ -286,8 +296,16 @@ describe("private completed Fill typed submission", () => {
         return { kind: "replay", attempt: test.attempts.rows.get(identity.approvalId)!, artifactHash }
       })
 
-    await expect(test.tool.execute(context(), input())).resolves.toMatchObject({ status: "submitted", confirmationId: "reviewed-confirmation-1" })
+    const running = test.tool.execute(context(), input())
+    await entered
+    try {
+      expect(onReservationConfirmed).not.toHaveBeenCalled()
+      expect(test.submitReviewed).not.toHaveBeenCalled()
+    } finally { finishReservation() }
+    await expect(running).resolves.toMatchObject({ status: "submitted", confirmationId: "reviewed-confirmation-1" })
     await expect(test.tool.execute(context(), input())).resolves.toMatchObject({ status: "replayed", confirmationId: "reviewed-confirmation-1" })
+    expect(onReservationConfirmed).toHaveBeenCalledExactlyOnceWith()
+    expect(onReservationConfirmed.mock.invocationCallOrder[0]).toBeLessThan(test.submitReviewed.mock.invocationCallOrder[0]!)
     expect(reserve).toHaveBeenCalledTimes(2)
     expect(test.submitReviewed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ reviewedCoverLetter }))
     expect(test.submit).not.toHaveBeenCalled()
@@ -296,8 +314,10 @@ describe("private completed Fill typed submission", () => {
   })
 
   it("keeps the legacy authorizer fenced when the staged reservation proof is unavailable", async () => {
-    const test = harness({ reviewedAdapter: true, completedFillBinding })
+    const onReservationConfirmed = vi.fn()
+    const test = harness({ reviewedAdapter: true, completedFillBinding, onReservationConfirmed })
     await expect(test.tool.execute(context(), input())).resolves.toMatchObject({ status: "failed", errorCode: "submission_attempt_fenced" })
+    expect(onReservationConfirmed).not.toHaveBeenCalled()
     expect(test.attempts.reviewedOptions[0]?.completedFillBinding).toBe(completedFillBinding)
     expect(test.attempts.rows.size).toBe(0)
     expect(test.approvals.consumeSubmissionInTransaction).not.toHaveBeenCalled()
@@ -305,23 +325,30 @@ describe("private completed Fill typed submission", () => {
     expect(test.submitReviewed).not.toHaveBeenCalled()
   })
 
-  it("rejects a reservation without reviewed material and never hands it to the legacy provider", async () => {
-    const test = harness({ reviewedAdapter: true, completedFillBinding })
-    const artifactHash = test.base.hash.slice("sha256:".length)
-    const attempt: SubmissionAttempt = { id: "attempt-a", userId, jobId, receiptId: identity.approvalId, constraintHash, artifactHash,
-      state: "reserved", responseRef: null, errorCode: null, createdAt: new Date(), updatedAt: new Date() }
-    vi.spyOn(test.attempts, "reserveAndConsume").mockImplementationOnce(async () => {
-      test.attempts.rows.set(identity.approvalId, attempt)
-      return { kind: "reserved", attempt, artifactHash }
-    })
-    await expect(test.tool.execute(context(), input())).resolves.toMatchObject({ status: "failed", errorCode: "reviewed_submission_invalid" })
-    expect(test.submit).not.toHaveBeenCalled()
-    expect(test.submitReviewed).not.toHaveBeenCalled()
-  })
+  it.each(["absent observer", "rejection", "pending observer", "wrong receipt"] as const)(
+    "preserves missing reviewed material after reservation with %s",
+    async mode => {
+      const observer = vi.fn(() => mode === "rejection" ? Promise.reject(new Error("private observer failure"))
+        : new Promise<void>(() => undefined))
+      const test = harness({ reviewedAdapter: true, completedFillBinding,
+        onReservationConfirmed: mode === "absent observer" ? undefined : observer })
+      const artifactHash = test.base.hash.slice("sha256:".length)
+      const attempt: SubmissionAttempt = { id: "attempt-a", userId, jobId, receiptId: identity.approvalId, constraintHash, artifactHash,
+        state: "reserved", responseRef: null, errorCode: null, createdAt: new Date(), updatedAt: new Date() }
+      vi.spyOn(test.attempts, "reserveAndConsume").mockImplementationOnce(async () => {
+        test.attempts.rows.set(identity.approvalId, attempt)
+        return { kind: "reserved", attempt: mode === "wrong receipt" ? { ...attempt, receiptId: "other-receipt" } : attempt, artifactHash }
+      })
+      await expect(test.tool.execute(context(), input())).resolves.toMatchObject({ status: "failed", errorCode: "reviewed_submission_invalid" })
+      expect(observer).toHaveBeenCalledTimes(mode === "absent observer" || mode === "wrong receipt" ? 0 : 1)
+      expect(test.submit).not.toHaveBeenCalled()
+      expect(test.submitReviewed).not.toHaveBeenCalled()
+    },
+  )
 
-  it("rejects the binding in the public tool input", async () => {
+  it.each([{ completedFillBinding }, { onReservationConfirmed: "reservation_confirmed" }])("rejects a private port in public tool input", async extra => {
     const test = harness({ reviewedAdapter: true })
-    await expect(test.tool.execute(context(), input({ completedFillBinding })))
+    await expect(test.tool.execute(context(), input(extra)))
       .resolves.toMatchObject({ status: "failed", errorCode: "invalid_input" })
     expect(test.attempts.reviewedOptions).toEqual([])
   })

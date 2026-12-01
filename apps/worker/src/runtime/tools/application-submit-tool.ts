@@ -44,6 +44,7 @@ export type ApplicationSubmitToolDependencies = {
   readonly attempts: SubmissionAttemptStore; readonly approvals: SubmissionApprovalStore; readonly artifacts: ArtifactToolStore
   readonly submit: ApplicationSubmitProvider; readonly submitReviewed?: ApplicationSubmitReviewedProvider; readonly now?: () => Date
   readonly completedFillBinding?: CompletedFillSubmitReservationBinding
+  readonly onReservationConfirmed?: () => void | PromiseLike<unknown>
 }
 function failed(errorCode: string): ApplicationSubmitOutput { return { status: "failed", confirmationId: null, postSubmitUrl: null, errorCode, output: null } }
 function fromAttempt(attempt: SubmissionAttempt): ApplicationSubmitOutput {
@@ -92,7 +93,7 @@ function matchesArtifactHash(artifactHash: string, expectedDigest: string): bool
 }
 
 export function createApplicationSubmitTool(deps: ApplicationSubmitToolDependencies): RuntimeToolDefinition {
-  const completedFillBinding = deps.completedFillBinding
+  const { completedFillBinding, onReservationConfirmed } = deps
   return {
     schemaVersion: "agent-harness.v2", name: "application.submit", version: "1",
     description: "Submit one server-owned job application after a single-use approval receipt and fresh artifact check.",
@@ -127,6 +128,12 @@ export function createApplicationSubmitTool(deps: ApplicationSubmitToolDependenc
         if (claim.kind === "fenced") return failed("submission_attempt_fenced")
         if (claim.kind === "replay") return matchesAttempt(claim.attempt, value, identity) ? fromAttempt(claim.attempt) : failed("idempotency_conflict")
         reserved = true
+        if (completedFillBinding !== undefined && claim.kind === "reserved" && typeof onReservationConfirmed === "function") {
+          void Promise.resolve().then(() => {
+            if (claim.attempt.state === "reserved" && matchesAttempt(claim.attempt, value, identity)
+              && claim.attempt.artifactHash === claim.artifactHash) return onReservationConfirmed()
+          }).catch(() => undefined)
+        }
         const artifact = await readFreshArtifact(deps.artifacts, identity.userId, identity.jobId, claim.artifactHash).catch(() => null)
         if (!artifact || artifact.ownerUserId !== identity.userId || artifact.jobId !== identity.jobId || !matchesArtifactHash(artifact.hash, claim.artifactHash)) {
           await deps.attempts.markFailed(identity, "stale_artifact")
@@ -171,6 +178,7 @@ export function createApplicationSubmitTool(deps: ApplicationSubmitToolDependenc
 export function createPgApplicationSubmitTool(options: {
   pool: Pool; submit: ApplicationSubmitProvider; submitReviewed?: ApplicationSubmitReviewedProvider; identity: ApplicationSubmitIdentity
   completedFillBinding?: CompletedFillSubmitReservationBinding
+  onReservationConfirmed?: ApplicationSubmitToolDependencies["onReservationConfirmed"]
 }): RuntimeToolDefinition {
   const repository = createApplicationSubmitRepository(options.pool)
   const approvalStore = createPgApprovalStore(options.pool, { userId: options.identity.userId })
@@ -181,5 +189,6 @@ export function createPgApplicationSubmitTool(options: {
   return createApplicationSubmitTool({
     identity: options.identity, targets: repository, attempts: repository, approvals, artifacts: new PgArtifactToolStore(options.pool),
     submit: options.submit, submitReviewed: options.submitReviewed, completedFillBinding: options.completedFillBinding,
+    onReservationConfirmed: options.onReservationConfirmed,
   })
 }

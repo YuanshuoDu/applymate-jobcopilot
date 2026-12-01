@@ -17,7 +17,7 @@ import type { ApplyJobRunContext } from "./apply-job-runner.js"
 import { evaluateUnattendedApplyControl } from "./unattended-apply-control.js"
 
 export type CompletedFillWorkerMilestone = "claim_confirmed" | "binding_and_queue_checked" | "materials_loaded" | "policy_allowed"
-  | "context_ready" | "browser_entered" | "transport_ready" | "arm_committed"
+  | "context_ready" | "browser_entered" | "transport_ready" | "reservation_confirmed" | "arm_committed"
 export type CompletedFillMilestoneObserver = (milestone: CompletedFillWorkerMilestone) => void | PromiseLike<unknown>
 
 export function observeCompletedFillMilestone(

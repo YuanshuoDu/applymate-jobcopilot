@@ -12,6 +12,7 @@ import { createPgApplicationSubmitTool, type ApplicationSubmitOutput } from "../
 import type { ReviewedBrowserSubmitRunner } from "../runtime/tools/browser-submit-provider.js"
 import { createHeldSubmissionRouteProtection, readHeldSubmissionRouteOutcome } from "./application-submission-held-route.js"
 import { waitForSubmissionAcknowledgement, type ReviewedSubmissionStartAck, type SubmissionRequestProtection } from "./application-submission-route-gate.js"
+import type { CompletedFillMilestoneObserver } from "./application-completed-fill-runner.js"
 import type { ApplicationSubmitIdentity } from "./application-submit-fence.js"
 import { APPLY_TIMEOUT_MS } from "./apply-job-finalization.js"
 import type { ApplyJobRunContext } from "./apply-job-runner.js"
@@ -32,6 +33,7 @@ export type CompletedFillBrowserOptions = Readonly<{
   completedFillBinding: CompletedFillSubmitReservationBinding
   prepareTransport(page: Page, intent: SubmissionRequestIntent, attemptToken: string): Promise<HeldAdapter | null>
   afterArmed?(signal: AbortSignal): void | Promise<void>
+  observeMilestone?: CompletedFillMilestoneObserver
 }>
 export type CompletedFillBrowserResult = Readonly<{ state: "stopped" | "acknowledged_and_received" }>
   | Readonly<{ state: "uncertain"; dispatchAcknowledged: boolean; receiptVerified: boolean }>

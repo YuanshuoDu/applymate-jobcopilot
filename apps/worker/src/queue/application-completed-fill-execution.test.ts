@@ -176,7 +176,7 @@ describe("private completed Fill Worker execution", () => {
     await expect(test.onReady()).resolves.toBeUndefined()
     expect(mocks.prepare).toHaveBeenCalledExactlyOnceWith(scope, undefined, observeMilestone)
     expect(observeMilestone.mock.calls).toEqual([["browser_entered"]])
-    expect(mocks.browser).toHaveBeenCalledOnce()
+    expect(mocks.browser).toHaveBeenCalledExactlyOnceWith(test.context, expect.objectContaining({ observeMilestone }))
     expect(test.execution.readDisposition()).toEqual(submitted)
     expect(test.dispose).toHaveBeenCalledOnce()
   })
