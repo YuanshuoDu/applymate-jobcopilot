@@ -7,6 +7,7 @@ import {
 } from "./root-task-history-chronology-witness.js"
 import { isEligibleHistoryIdentifier } from "./root-task-history-eligible-run-insert.js"
 import { readRootTaskHistoryEligibleVerifierCheckpoint } from "./root-task-history-eligible-verifier-checkpoint.js"
+import { readRootTaskHistoryEligibleSourceGenerationForUpdate } from "./root-task-history-eligible-generation.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 type Scope = Readonly<{ userId: string; semanticsVersion: number }>
@@ -133,6 +134,34 @@ export async function readRootTaskHistoryEligibleCoverageCertificate(
     const certificate = await readStored(client, scope, "FOR SHARE")
     return certificate && sameCertificate(certificate, authority) ? { status: "exact", certificate } : UNAVAILABLE
   })
+}
+
+/** Strict terminal-transaction read: stale rows stay unavailable; SQL failures remain visible to the owner. */
+export async function readRootTaskHistoryEligibleCoverageCertificateStrict(
+  client: Queryable, input: Scope, lock: RootTaskHistoryChronologyLock,
+): Promise<Exact | Unavailable> {
+  const scope = parseScope(input)
+  if (!scope) return UNAVAILABLE
+  await assertRootTaskHistoryChronologyTransaction(client, scope.userId, lock)
+  const generation = await readRootTaskHistoryEligibleSourceGenerationForUpdate(client, scope, lock)
+  if (generation.status !== "exact") return UNAVAILABLE
+
+  // Compare the stored generation before reading checkpoints; a stale certificate needs no verifier probe.
+  let stored: Certificate | null
+  try { stored = await readStored(client, scope, "FOR SHARE") }
+  catch (error: unknown) {
+    if (error instanceof TurnEngineError && error.code === "persistence_conflict") return UNAVAILABLE
+    throw error
+  }
+  if (!stored || stored.sourceGeneration !== generation.generation) return UNAVAILABLE
+
+  let authority: Certificate | null
+  try { authority = await currentAuthority(client, scope, lock) }
+  catch (error: unknown) {
+    if (error instanceof TurnEngineError && error.code === "persistence_conflict") return UNAVAILABLE
+    throw error
+  }
+  return authority && sameCertificate(stored, authority) ? { status: "exact", certificate: stored } : UNAVAILABLE
 }
 
 /** Seals only the current scans-exhausted proof without changing either checkpoint. */
