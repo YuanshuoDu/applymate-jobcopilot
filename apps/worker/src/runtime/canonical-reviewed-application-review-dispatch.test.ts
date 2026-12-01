@@ -12,6 +12,9 @@ import { resolveProductionAgentFlags } from "./production-agent-flags.js"
 
 const review = vi.hoisted(() => ({ run: vi.fn() }))
 vi.mock("./canonical-reviewed-application-review-turn.js", () => ({ runCanonicalReviewedApplicationReviewTurn: review.run }))
+const approvedFill = vi.hoisted(() => ({ readClaim: vi.fn(), prepare: vi.fn() }))
+vi.mock("./turns/approved-fill-terminal-claim.js", () => ({ getApprovedFillTerminalClaim: approvedFill.readClaim }))
+vi.mock("./canonical-approved-application-submit-resume.js", () => ({ prepareApprovedApplicationFillTerminal: approvedFill.prepare }))
 
 import { prepareCanonicalTurnWithReview } from "./canonical-reviewed-application-review-dispatch.js"
 
@@ -27,7 +30,46 @@ const waitId = "reviewed-application-review:turn-review"
 const pending = { status: "waiting_for_approval", stepCount: 0, toolCallCount: 0, waitId } as const
 
 describe("canonical reviewed application review dispatch", () => {
-  beforeEach(() => review.run.mockReset().mockResolvedValue(pending))
+  beforeEach(() => {
+    review.run.mockReset().mockResolvedValue(pending)
+    approvedFill.readClaim.mockReset()
+    approvedFill.prepare.mockReset()
+  })
+
+  it("routes the exact private Fill claim through owned read-only restoration and the terminal writer", async () => {
+    const f = fixture({ intent: undefined })
+    const proof = Object.freeze({ rootTaskId: f.state.rootTaskId })
+    const commit = vi.fn(async () => ({ status: "completed", finalItemId: "final-fill", events: [] }))
+    approvedFill.readClaim.mockImplementation(current => current === lease ? proof : undefined)
+    approvedFill.prepare.mockResolvedValue({ commit })
+    const stateLoader = vi.fn()
+
+    await expect(prepareCanonicalTurnWithReview({ ...f.input, options: { ...f.input.options, stateLoader } }, f.load, f.prepare))
+      .resolves.toMatchObject({ earlyResult: { status: "completed" } })
+
+    expect(f.load).toHaveBeenCalledExactlyOnceWith(f.input.pool, lease, now, { consumeWaitOutcomes: false, durableWaitControlReader: expect.any(Object) })
+    const request = approvedFill.prepare.mock.calls[0]?.[0]
+    expect(request.lease).toBe(lease)
+    expect(request.proof).toBe(proof)
+    expect(request.state).toBe(f.state)
+    expect(commit).toHaveBeenCalledOnce()
+    expect(stateLoader).not.toHaveBeenCalled()
+    expect(f.prepare).not.toHaveBeenCalled()
+    expect(f.rootTasks.ensure).not.toHaveBeenCalled()
+    expect(review.run).not.toHaveBeenCalled()
+  })
+
+  it("propagates terminal proof drift on the private claim before ordinary setup", async () => {
+    const f = fixture({ intent: undefined })
+    approvedFill.readClaim.mockReturnValueOnce({ rootTaskId: f.state.rootTaskId })
+    const error = new Error("approved_application_fill_resume_unverified")
+    approvedFill.prepare.mockResolvedValue({ commit: vi.fn().mockRejectedValue(error) })
+    await expect(f.execute()).rejects.toBe(error)
+    expect(f.prepare).not.toHaveBeenCalled()
+    expect(f.rootTasks.ensure).not.toHaveBeenCalled()
+    expect(review.run).not.toHaveBeenCalled()
+    expect(f.finishOrder).toEqual([])
+  })
 
   it("parks the exact Root and projects only its stable approval Wait", async () => {
     const f = fixture()
@@ -112,6 +154,7 @@ describe("canonical reviewed application review dispatch", () => {
     expect(f.loadedBySetup).toEqual([f.state])
     expect(review.run).not.toHaveBeenCalled()
     expect(f.rootTasks.ensure).not.toHaveBeenCalled()
+    expect(approvedFill.prepare).not.toHaveBeenCalled()
   })
 })
 

@@ -41,9 +41,10 @@ import { createCanonicalScheduledDraftRuntime } from "./scheduled-draft-runtime.
 import { type ScheduledAutomationPipelineBridgeResult, type ScheduledAutomationPipelineBridgeScope } from "./subagents/scheduled-automation-pipeline-bridge.js"
 import { type ScheduledPipelineCandidateStore } from "./subagents/scheduled-pipeline-candidate-store.js"
 import { createCanonicalTurnScheduledPipeline } from "./canonical-turn-scheduled-pipeline.js"
-import { prepareCanonicalTurnSetup, taskGraphDenialCheckpointReader, turnStoreForInteractiveDiscovery } from "./canonical-turn-runtime-turn-setup.js"
+import { prepareCanonicalTurnSetup, record, taskGraphDenialCheckpointReader, turnStoreForInteractiveDiscovery } from "./canonical-turn-runtime-turn-setup.js"
 import { createCanonicalSelectedJobBatchRuntime, prepareCanonicalSelectedJobBatchRuntime, scopeSelectedJobBatchRootState } from "./canonical-selected-job-batch-runtime.js"
 import { prepareCanonicalTurnWithReview } from "./canonical-reviewed-application-review-dispatch.js"
+import { getApprovedFillTerminalClaim } from "./turns/approved-fill-terminal-claim.js"
 import type { TurnQuestionStore } from "./turns/turn-question-contract.js"
 export { durableLifecycleSink } from "./turns/canonical-runtime-tool-recovery.js"; export type { UsageAuthorization } from "./canonical-turn-runtime-model.js"
 export type CanonicalTurnRuntimeOptions = {
@@ -79,7 +80,6 @@ export type CanonicalTurnRuntimeOptions = {
   readonly sessionProjection?: CanonicalSessionProjection
   readonly now?: () => Date
 }
-function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {} }
 export async function createCanonicalTurnRuntime(pool: pg.Pool, options: CanonicalTurnRuntimeOptions): Promise<{
   execute: TurnExecutor
   manager: AgentTreeManager
@@ -108,7 +108,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
   let closed = false
   const execute: TurnExecutor = async ({ lease, signal }): Promise<TurnExecutionResult> => {
     if (closed) throw new Error("canonical_runtime_closed")
-    const terminal = await reconcileTerminal?.({ lease, now: now() })
+    const terminal = getApprovedFillTerminalClaim(lease) ? undefined : await reconcileTerminal?.({ lease, now: now() })
     // A woke Turn may carry a prior waiting result until ensure() rebinds it; only durable terminal results short-circuit.
     if (terminal && !isResumableRootResult(terminal.result)) {
       await executionProjection.finish({

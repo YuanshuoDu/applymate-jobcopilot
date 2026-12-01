@@ -5,6 +5,9 @@ import type pg from "pg"
 import { buildCognitiveActionAgenda } from "../turns/cognitive-action-agenda.js"
 import { buildCognitiveAgendaReceipt } from "../turns/cognitive-agenda-receipt.js"
 import type { StepContext } from "../context/step-context-builder.js"
+import { acquireRootTaskHistoryChronologyLock } from "../context/root-task-history-chronology-witness.js"
+import type { CanonicalApprovedApplicationSubmitResumeProof } from "../canonical-approved-application-submit-resume-proof.js"
+import { createApprovedFillResumeTerminalStepDescriptor } from "../turns/approved-fill-resume-terminal-step.js"
 import type { TaskGraphExecutionScope } from "./task-graph-command-port.js"
 import {
   parseSteeringReconciliationReceipt,
@@ -26,10 +29,17 @@ import { TASK_GRAPH_FAILED_BRANCH_REPAIR_RELATION_SCHEMA_VERSION, parseTaskGraph
 import { TASK_GRAPH_OPERATIONAL_FAILED_BRANCH_RELATION_SCHEMA_VERSION, parseTaskGraphOperationalFailedBranchRelation,
   taskGraphOperationalFailedBranchFingerprint } from "./task-graph-pg-operational-failed-branch-relation.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
-import { assertSessionTerminalAdmission, SessionPauseRequestedError } from "../session-gate.js"
+import { assertSessionTerminalAdmission, rebindApprovedFillRootForTerminalAdmission, revokeSessionTerminalAdmissionsForClient, SessionPauseRequestedError } from "../session-gate.js"
+import { assertTerminalPlanningRootHasNoUnresolvedSteering } from "./pg-store-create.js"
 import { assertNoUnresolvedSteering, readSteeringReconciliationState, readSteeringReconciliationStateForTerminal } from "./steering-reconciliation-read.js"
 
 const historyOverride = vi.hoisted(() => ({ entries: null as readonly unknown[] | null }))
+const { readClaim, readProof } = vi.hoisted(() => ({ readClaim: vi.fn(), readProof: vi.fn() }))
+vi.mock("../turns/approved-fill-terminal-claim.js", () => ({ getApprovedFillTerminalClaim: readClaim }))
+vi.mock("../canonical-approved-application-submit-resume-proof.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../canonical-approved-application-submit-resume-proof.js")>(),
+  readCanonicalApprovedApplicationSubmitResumeProof: readProof,
+}))
 vi.mock("./steering-reconciliation-history.js", async importOriginal => {
   const actual = await importOriginal<typeof import("./steering-reconciliation-history.js")>()
   return {
@@ -487,7 +497,47 @@ function capacityReadFixture(pendingCount: number, consumedCount = 0) {
   return { client, calls, scope: currentScope }
 }
 
-afterEach(() => { historyOverride.entries = null })
+async function approvedTerminalSteeringFixture() {
+  const f = fixture({ workAdmissionDenied: true, steerStatus: "accepted", steerConsumer: null })
+  const readScope = { ...scope, parentLeaseOwner: scope.turnLeaseOwner, stepId: undefined, rootInputId: null }
+  const transaction = { xid8: "900" as string | null, userId: scope.userId }
+  const leases = { turnLeaseValid: true, parentLeaseValid: true }
+  const lease = { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, ownerId: scope.turnLeaseOwner,
+    leaseVersion: scope.turnLeaseVersion, leaseStartedAt: date, leaseExpiresAt: new Date(date.getTime() + 10_000) }
+  const owner = { kind: "turn" as const, ...lease, rootTaskId: scope.rootTaskId, taskId: scope.rootTaskId }
+  const proof: CanonicalApprovedApplicationSubmitResumeProof = {
+    userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId,
+    turnOwnerId: lease.ownerId, turnLeaseVersion: lease.leaseVersion, turnRevision: 7, applicationTaskId: "app-1", jobId: "job-1",
+    fillerTaskId: "filler-1", fillerAttemptCount: 1, graphRevision: 1, graphFingerprint: "a".repeat(64),
+    approvalId: "approval-1", waitItemId: "wait-1", approvalRevision: 3, resourceHash: "b".repeat(64),
+    materialHash: "c".repeat(64), answersHash: "d".repeat(64), approvalScopeHash: "e".repeat(64),
+    state: "form_filled", workerTaskId: null, outboxId: null,
+  }
+  const query = vi.fn(async (sql: string, values?: unknown[]) => {
+    if (sql.includes("pg_advisory_xact_lock")) return { rows: [] }
+    if (sql.startsWith("SELECT pg_current_xact_id")) return { rows: [{ ...transaction }] }
+    if (sql.includes('SELECT root."id", wall_clock."at"')) return { rows: [{ id: scope.rootTaskId, checkedAt: date,
+      status: "waiting_for_user", leaseOwner: null, leaseExpiresAt: null }] }
+    if (sql.includes('RETURNING root."id"')) return { rows: [{ id: owner.rootTaskId, leaseOwner: owner.ownerId, attemptCount: 1 }], rowCount: 1 }
+    if (sql.includes('AS "parentLeaseValid"')) return { rows: [{ ...leases }] }
+    return f.client.query(sql, values)
+  })
+  const client = { query } as unknown as pg.PoolClient
+  const chronologyLock = await acquireRootTaskHistoryChronologyLock(client, scope.userId)
+  readClaim.mockReturnValueOnce(proof)
+  const descriptor = createApprovedFillResumeTerminalStepDescriptor({ lease, proof, rootTaskId: scope.rootTaskId,
+    ordinal: 2, inputThroughSequence: 10n, modelProfileSnapshot: {}, stepCount: 2, toolCallCount: 0 })
+  readProof.mockResolvedValueOnce(proof)
+  const admission = await rebindApprovedFillRootForTerminalAdmission(client, owner, descriptor, chronologyLock)
+  query.mockClear()
+  return { client, query, transaction, leases, readScope, admission }
+}
+
+afterEach(() => {
+  historyOverride.entries = null
+  readClaim.mockReset()
+  readProof.mockReset()
+})
 
 describe("durable steering reconciliation reader", () => {
   it("keeps ordinary admission strict and permits only the same exact terminal receipt to skip work admission", async () => {
@@ -516,6 +566,46 @@ describe("durable steering reconciliation reader", () => {
     await expect(readSteeringReconciliationStateForTerminal(other.client, scope, admission)).rejects.toThrow("session_terminal_admission_mismatch")
     await expect(readSteeringReconciliationStateForTerminal(f.client, { ...scope, userId: "foreign-user" }, admission))
       .rejects.toThrow("session_terminal_admission_mismatch")
+  })
+
+  it("checks locked exact leases and unresolved steering in a private approved terminal read", async () => {
+    const f = await approvedTerminalSteeringFixture()
+    const state = await readSteeringReconciliationStateForTerminal(f.client, f.readScope, f.admission)
+    expect(state.unresolvedInputs).toEqual([{ id: "steer-1", acceptedSequence: 10n, status: "accepted", consumedByStepId: null, consumingOrdinal: null }])
+    expect(f.query.mock.calls[0]?.[0]).toContain("pg_current_xact_id_if_assigned()")
+    expect(f.query.mock.calls.some(([sql]) => sql.includes("session.pause_requested"))).toBe(false)
+    const rootLock = f.query.mock.calls.find(([sql]) => sql.includes("FOR UPDATE OF task"))
+    expect(rootLock?.[1]).toEqual([scope.rootTaskId, scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId, scope.turnLeaseOwner, 1])
+    await expect(assertTerminalPlanningRootHasNoUnresolvedSteering(f.client, ["agent.plan"], f.readScope, f.admission))
+      .rejects.toThrow("steering_reconciliation_pending")
+    f.leases.parentLeaseValid = false
+    await expect(readSteeringReconciliationStateForTerminal(f.client, f.readScope, f.admission)).rejects.toThrow("task_graph_parent_fenced")
+  })
+
+  it("rejects the approved terminal token across client, tenant, lease and transaction changes", async () => {
+    const f = await approvedTerminalSteeringFixture()
+    const other = fixture({ workAdmissionDenied: true })
+    await expect(readSteeringReconciliationStateForTerminal(other.client, f.readScope, f.admission)).rejects.toThrow("session_terminal_admission_mismatch")
+    for (const changed of [{ userId: "foreign-user" }, { sessionId: "foreign-session" }, { turnId: "foreign-turn" },
+      { rootTaskId: "foreign-root", parentTaskId: "foreign-root" }, { turnLeaseOwner: "old-owner" }, { turnLeaseVersion: 2 },
+      { parentLeaseOwner: "foreign-root-owner" }, { parentAttemptCount: 2 }]) {
+      await expect(readSteeringReconciliationStateForTerminal(f.client, { ...f.readScope, ...changed }, f.admission))
+        .rejects.toThrow("session_terminal_admission_mismatch")
+    }
+    expect(f.query).not.toHaveBeenCalled()
+    f.transaction.userId = "foreign-user"
+    await expect(readSteeringReconciliationStateForTerminal(f.client, f.readScope, f.admission)).rejects.toThrow("session_terminal_admission_mismatch")
+    f.transaction.userId = scope.userId
+    for (const xid8 of ["901", null]) {
+      f.transaction.xid8 = xid8
+      await expect(readSteeringReconciliationStateForTerminal(f.client, f.readScope, f.admission)).rejects.toThrow("session_terminal_admission_mismatch")
+    }
+    expect(f.query.mock.calls.every(([sql]) => sql.includes("pg_current_xact_id_if_assigned()"))).toBe(true)
+    f.transaction.xid8 = "900"
+    revokeSessionTerminalAdmissionsForClient(f.client)
+    f.query.mockClear()
+    await expect(readSteeringReconciliationStateForTerminal(f.client, f.readScope, f.admission)).rejects.toThrow("session_terminal_admission_mismatch")
+    expect(f.query).not.toHaveBeenCalled()
   })
 
   it("excludes the Turn-bound original regardless of delivery and validates historical consumption", async () => {

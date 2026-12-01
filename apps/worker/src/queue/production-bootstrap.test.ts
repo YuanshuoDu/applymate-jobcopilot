@@ -14,6 +14,7 @@ import { createPgDurableWaitPort } from "../runtime/subagents/durable-wait-store
 import { reconcileDurableWaits, startDurableWaitResolver } from "../runtime/subagents/durable-wait-resolver.js"
 import type { createSubagentQueue } from "./subagent-queue.js"
 import { runTurnJob, type createTurnQueue, type TurnExecutor } from "../runtime/turns/turn-queue.js"
+import { protectedApprovedFillTerminalAdmission } from "../runtime/turns/turn-queue-admission.js"
 import type { TurnLease } from "../runtime/turns/lease.js"
 import { recoverTurnQueue, turnJobId } from "../runtime/turns/recovery-scanner.js"
 import { createProductionWorkerBootstrap, startProductionAgentRuntime, type CanonicalTurnRuntime } from "./production-bootstrap.js"
@@ -550,7 +551,10 @@ describe("production Worker bootstrap", () => {
     expect(calls.some(sql => sql.includes('UPDATE "agent_outbox"') && sql.includes('"publishedAt" = CURRENT_TIMESTAMP'))).toBe(true)
   })
 
-  it("binds the canonical executor to the turn consumer and closes recovery before execution resources", async () => {
+  it.each([
+    { lane: "default", admission: undefined },
+    { lane: "guarded", admission: protectedApprovedFillTerminalAdmission },
+  ] as const)("binds the $lane canonical executor and closes recovery before execution resources", async ({ admission }) => {
     const events: string[] = []
     const canonical = runtime(events)
     let turnOptions: Parameters<typeof createTurnQueue>[0] | undefined
@@ -572,11 +576,14 @@ describe("production Worker bootstrap", () => {
       pool: { connect: vi.fn() },
       runtime: canonical,
       turnQueueFactory: turns,
+      approvedFillTerminalAdmission: admission,
       turnRecoveryFactory: recover,
       waitResolverFactory,
     })
 
     expect(turnOptions?.execute).toBe(canonical.execute)
+    expect(turnOptions?.approvedFillTerminalAdmission).toBe(admission)
+    if (admission === undefined) expect(turnOptions).not.toHaveProperty("approvedFillTerminalAdmission")
     await turnOptions?.execute({ lease: {} as never, signal: new AbortController().signal })
     expect(events).toEqual(["execute"])
 
