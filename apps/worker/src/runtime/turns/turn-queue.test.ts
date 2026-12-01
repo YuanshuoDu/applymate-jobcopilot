@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const bullMqMocks = vi.hoisted(() => ({ queueConstructor: vi.fn(), workerConstructor: vi.fn(), processor: undefined as undefined | ((job: { data: unknown; attemptsMade: number }) => Promise<unknown>) }))
 vi.mock("bullmq", async importOriginal => {
@@ -6,8 +6,14 @@ vi.mock("bullmq", async importOriginal => {
   return { ...actual, Queue: bullMqMocks.queueConstructor, Worker: bullMqMocks.workerConstructor }
 })
 vi.mock("ioredis", () => ({ Redis: vi.fn().mockImplementation(() => ({ disconnect: vi.fn() })) }))
+const approvedFill = vi.hoisted(() => ({ claim: vi.fn(), proof: vi.fn() }))
+vi.mock("./approved-fill-terminal-claim.js", () => ({
+  claimApprovedFillTerminalLease: approvedFill.claim, getApprovedFillTerminalClaim: approvedFill.proof,
+}))
 
-import { createTurnQueue, markTurnDispatchClaimed, runTurnJob, TurnExecutionRegistry, type TurnExecutionResult } from "./turn-queue.js"
+import { createTurnQueue, markTurnDispatchClaimed, runTurnJob, TurnExecutionRegistry, type RunTurnJobOptions, type TurnExecutionResult } from "./turn-queue.js"
+import { protectedApprovedFillTerminalAdmission } from "./turn-queue-admission.js"
+import { turnJobId } from "./recovery-scanner-common.js"
 import type { TurnLease } from "./lease.js"
 import { RootAbortControllerRegistry } from "../interrupt/registry.js"
 import { COGNITIVE_AGENDA_RESUME_FENCE_INVALID } from "./dlq.js"
@@ -22,6 +28,143 @@ const lease: TurnLease = {
 
 function compactSql(sql: string): string { return sql.replace(/\s+/g, " ").replace(/\s*=\s*/g, "=").trim() }
 function containsSql(sql: string, fragment: string): boolean { return compactSql(sql).includes(compactSql(fragment)) }
+
+function approvedQueueFixture(execute: RunTurnJobOptions["execute"]) {
+  const queries: Array<[string, unknown[] | undefined]> = []
+  const turn = { status: "in_progress" }
+  const client = { query: vi.fn(async (sql: string, values?: unknown[]) => {
+    queries.push([sql, values])
+    if (sql.includes('SELECT session."userId"')) return { rows: [{ userId: lease.userId }], rowCount: 1 }
+    if (sql.includes(`session."status" = 'running'`)) return { rows: [], rowCount: 0 }
+    if (sql.includes('SELECT "status" FROM "agent_turns"')) return { rows: [{ status: turn.status }], rowCount: 1 }
+    if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: lease.sessionId }], rowCount: 1 }
+    return { rows: [], rowCount: 1 }
+  }), release: vi.fn() }
+  const active = new TurnExecutionRegistry()
+  const options: RunTurnJobOptions = { pool: { connect: vi.fn().mockResolvedValue(client) }, execute, active, now: () => new Date(),
+    approvedFillTerminalAdmission: protectedApprovedFillTerminalAdmission }
+  const job = { data: { turnId: lease.turnId, sessionId: lease.sessionId, ownerId: lease.ownerId },
+    attemptsMade: 4, id: turnJobId(lease.turnId, 17) }
+  return { queries, active, turn, options, job }
+}
+
+function heldCompletion() {
+  let release!: () => void
+  let started!: (signal: AbortSignal) => void
+  const hold = new Promise<void>(resolve => { release = resolve })
+  const entered = new Promise<AbortSignal>(resolve => { started = resolve })
+  const execute = vi.fn<RunTurnJobOptions["execute"]>(async ({ signal }) => {
+    started(signal)
+    await hold
+    signal.throwIfAborted()
+    return { status: "completed" }
+  })
+  return { execute, entered, release }
+}
+
+describe("guarded approved Fill queue completion", () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(lease.leaseStartedAt)
+    approvedFill.claim.mockReset().mockResolvedValue(lease)
+    approvedFill.proof.mockReset().mockImplementation(value => value === lease ? { rootTaskId: "original-root" } : undefined)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    approvedFill.claim.mockReset()
+    approvedFill.proof.mockReset()
+  })
+
+  it("keeps the normal worker disabled and passes only the original approved lease to the opted-in executor", async () => {
+    const execute = vi.fn<RunTurnJobOptions["execute"]>(async () => ({ status: "completed" }))
+    const f = approvedQueueFixture(execute)
+    await expect(runTurnJob(f.job, { ...f.options, approvedFillTerminalAdmission: undefined }))
+      .resolves.toEqual({ status: "skipped", reasonCode: "lease_not_available" })
+    expect(approvedFill.claim).not.toHaveBeenCalled()
+    expect(execute).not.toHaveBeenCalled()
+
+    await expect(runTurnJob(f.job, f.options)).resolves.toEqual({ status: "completed" })
+    expect(approvedFill.claim).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ payload: f.job.data, dispatchGeneration: 17 }))
+    expect(execute.mock.calls[0]?.[0].lease).toBe(lease)
+    expect(f.queries.filter(([sql]) => ['UPDATE "agent_turns"', 'UPDATE "sub_agent_tasks"', 'UPDATE "agent_outbox"']
+      .some(table => sql.includes(table)))).toEqual([])
+    expect(f.active.size).toBe(0)
+  })
+
+  it("keeps the original deadline and joins the writer before recovering an expired claim", async () => {
+    const work = heldCompletion()
+    const f = approvedQueueFixture(work.execute)
+    const pending = runTurnJob(f.job, f.options)
+    try {
+      const signal = await work.entered
+      await vi.advanceTimersByTimeAsync(20_001)
+      expect(signal.aborted).toBe(false)
+      await vi.advanceTimersByTimeAsync(39_999)
+      expect(signal.aborted).toBe(true)
+      expect(f.active.size).toBe(1)
+      expect(f.queries.some(([sql]) => sql.includes('UPDATE "agent_turns"') || sql.includes('UPDATE "sub_agent_tasks"'))).toBe(false)
+      work.release()
+      await expect(pending).resolves.toEqual({ status: "requeued", reasonCode: "lease_lost" })
+      const leaseWrites = f.queries.filter(([sql]) => sql.includes('UPDATE "agent_turns"'))
+      expect(leaseWrites).toHaveLength(1)
+      expect(leaseWrites[0]?.[0]).toContain(`"status" = 'in_progress'`)
+      expect(leaseWrites[0]?.[1]).toEqual([lease.turnId, lease.sessionId, lease.ownerId, lease.leaseVersion, lease.leaseExpiresAt])
+      expect(f.active.size).toBe(0)
+    } finally { work.release(); await pending.catch(() => undefined) }
+  })
+
+  it("joins the private writer and settlement through the active shutdown hook", async () => {
+    const work = heldCompletion()
+    const f = approvedQueueFixture(work.execute)
+    const pending = runTurnJob(f.job, f.options)
+    try {
+      const signal = await work.entered
+      let joined = false
+      const shutdown = f.active.values()[0]!.abort().then(() => { joined = true })
+      await vi.advanceTimersByTimeAsync(1)
+      expect(signal.aborted).toBe(true)
+      expect(joined).toBe(false)
+      expect(f.queries.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
+      work.release()
+      await shutdown
+      expect(joined).toBe(true)
+      await expect(pending).resolves.toEqual({ status: "requeued", reasonCode: "lease_lost" })
+      expect(f.active.size).toBe(0)
+    } finally { work.release(); await pending.catch(() => undefined) }
+  })
+
+  it("observes durable Stop without issuing another terminal or release write", async () => {
+    const interrupts = new RootAbortControllerRegistry()
+    const f = approvedQueueFixture(async ({ signal }) => {
+      f.turn.status = "interrupted"
+      interrupts.stop({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId })
+      signal.throwIfAborted()
+      throw new Error("expected Stop signal")
+    })
+    await expect(runTurnJob(f.job, { ...f.options, interrupts })).resolves.toMatchObject({ status: "interrupted" })
+    expect(f.queries.some(([sql]) => sql.includes('UPDATE "agent_turns"') || sql.includes('UPDATE "sub_agent_tasks"'))).toBe(false)
+  })
+
+  it("expires just the owned Turn for recovery when the private writer encounters Pause", async () => {
+    const f = approvedQueueFixture(async () => { throw new SessionPauseRequestedError() })
+    await expect(runTurnJob(f.job, f.options)).resolves.toEqual({ status: "requeued", reasonCode: "approved_fill_completion_fenced" })
+    expect(f.queries.filter(([sql]) => sql.includes('UPDATE "agent_turns"'))).toEqual([
+      [expect.stringContaining('SET "leaseOwnerId" = NULL'), [lease.turnId, lease.sessionId, lease.ownerId, lease.leaseVersion, lease.leaseStartedAt]],
+    ])
+    expect(f.queries.some(([sql]) => sql.includes('UPDATE "sub_agent_tasks"') || sql.includes('INSERT INTO "agent_outbox"'))).toBe(false)
+  })
+
+  it("releases only the exact current lease before allowing the ordinary bounded retry of a storage failure", async () => {
+    const error = new Error("fixture terminal write failed")
+    const f = approvedQueueFixture(async () => { throw error })
+    await expect(runTurnJob({ ...f.job, attemptsMade: 0 }, f.options)).rejects.toBe(error)
+    const writes = f.queries.filter(([sql]) => sql.includes('UPDATE "agent_turns"'))
+    expect(writes).toEqual([
+      [expect.stringContaining('SET "status"=$5'), [lease.turnId, lease.sessionId, lease.ownerId, lease.leaseVersion, "queued", lease.leaseStartedAt, lease.userId]],
+    ])
+    expect(f.queries.some(([sql]) => sql.includes('UPDATE "sub_agent_tasks"') || sql.includes('INSERT INTO "agent_outbox"'))).toBe(false)
+  })
+})
 
 describe("Turn queue worker polling", () => {
   it("uses the canonical Turn fallback while preserving a valid explicit override", async () => {

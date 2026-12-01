@@ -3,7 +3,6 @@ import { Queue, Worker, type Job } from "bullmq"
 import { redisConnection } from "../../redis.js"
 import { workerPollingOptions } from "../../queue/worker-polling-options.js"
 import {
-  claimTurnLease,
   expireTurnLease,
   parseTurnJobPayload,
   releaseTurnLease,
@@ -33,8 +32,10 @@ import { releaseTurnLeaseForPause } from "./pause-lease-release.js"
 import { interruptPollInterval, safePersistedInterrupt, startInterruptProbe, TURN_INTERRUPT_POLL_INTERVAL_MS } from "./turn-interrupt-probe.js"
 import { attachTurnDispatchStateProbe } from "./recovery-scanner-common.js"
 import { assertCanonicalAutomationMode, releaseCommittedQuestionSteeringRefresh } from "./turn-queue-state-refresh.js"
+import { claimCanonicalTurnQueueLease, markTurnDispatchClaimed, runClaimedApprovedFillTerminalQueueJob, type ApprovedFillTerminalAdmission } from "./turn-queue-admission.js"
 
 export { TURN_INTERRUPT_POLL_INTERVAL_MS } from "./turn-interrupt-probe.js"
+export { markTurnDispatchClaimed } from "./turn-queue-admission.js"
 
 export const TURN_QUEUE_NAME = "agent-turns"
 
@@ -71,6 +72,8 @@ export interface RunTurnJobOptions {
   execute: TurnExecutor
   /** Enforce the canonical runner fence for jobs read from agent-turns. */
   requireCanonicalAutomationMode?: boolean
+  /** Process-local opt-in for the guarded approved Fill continuation. */
+  approvedFillTerminalAdmission?: ApprovedFillTerminalAdmission
   active?: TurnExecutionRegistry
   /** Optional process-local root shared with TurnCancelService. */
   interrupts?: RootAbortControllerRegistry
@@ -85,24 +88,9 @@ export interface RunTurnJobOptions {
   interruptPollMs?: number
 }
 
-export async function markTurnDispatchClaimed(pool: LeasePool, payload: TurnJobPayload): Promise<void> {
-  const client = await pool.connect()
-  try {
-    await client.query(
-      `UPDATE "agent_outbox"
-       SET "publishedAt" = CURRENT_TIMESTAMP, "attemptCount" = "attemptCount" + 1, "lastError" = NULL
-       WHERE "topic" = 'agent.turn.dispatch' AND "idempotencyKey" = $1
-         AND "aggregateId" = $2 AND "publishedAt" IS NULL`,
-      [`turn-dispatch:${payload.turnId}`, payload.sessionId],
-    )
-  } finally {
-    client.release()
-  }
-}
-
 /** The BullMQ processor. Database ownership is established before execute(). */
 export async function runTurnJob(
-  job: Pick<Job<TurnJobPayload>, "data" | "attemptsMade">,
+  job: Pick<Job<TurnJobPayload>, "data" | "attemptsMade" | "id">,
   options: RunTurnJobOptions,
 ): Promise<TurnExecutionResult | { status: "skipped" | "dead_lettered" | "requeued"; reasonCode: string }> {
   const payload = parseTurnJobPayload(job.data)
@@ -115,16 +103,13 @@ export async function runTurnJob(
   if (options.requireCanonicalAutomationMode) await assertCanonicalAutomationMode(options.pool, payload)
   const pollIntervalMs = interruptPollInterval(options.interruptPollMs)
 
-  let lease: TurnLease
-  try {
-    lease = await claimTurnLease(options.pool, payload, options.now?.() ?? new Date(), options.leaseMs ?? TURN_LEASE_WINDOW_MS)
-  } catch (error: unknown) {
-    if (error instanceof TurnLeaseError && error.code === "lease_not_available") {
-      return { status: "skipped", reasonCode: error.code }
-    }
-    throw error
-  }
+  const lease = await claimCanonicalTurnQueueLease({ pool: options.pool, payload, jobId: job.id,
+    now: options.now ?? (() => new Date()), leaseMs: options.leaseMs ?? TURN_LEASE_WINDOW_MS,
+    approvedFillTerminalAdmission: options.approvedFillTerminalAdmission })
+  if (!lease) return { status: "skipped", reasonCode: "lease_not_available" }
 
+  const approvedCompletion = runClaimedApprovedFillTerminalQueueJob(lease, options, pollIntervalMs)
+  if (approvedCompletion) return approvedCompletion
   try {
     await markTurnDispatchClaimed(options.pool, payload)
   } catch (error: unknown) {
@@ -230,6 +215,7 @@ export function createTurnQueue(options: TurnQueueOptions): { queue: TurnQueueLi
       pool: options.pool,
       execute: options.execute,
       requireCanonicalAutomationMode: true,
+       approvedFillTerminalAdmission: options.approvedFillTerminalAdmission,
       waitHandoff: options.waitHandoff,
       active,
       interrupts: options.interrupts,

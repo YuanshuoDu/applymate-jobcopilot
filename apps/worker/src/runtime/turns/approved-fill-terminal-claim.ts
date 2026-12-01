@@ -7,7 +7,7 @@ import {
 } from "../canonical-approved-application-submit-resume-proof.js"
 import { LeaseUnavailable, transaction } from "./lease-transaction.js"
 import { parseTurnJobPayload, TURN_MAX_LEASE_MS, type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
-import { TURN_DISPATCH_TOPIC, turnDispatchKey } from "./recovery-scanner-common.js"
+import { payloadJson, TURN_DISPATCH_TOPIC, turnDispatchKey } from "./recovery-scanner-common.js"
 
 type Client = pg.PoolClient
 type Row = Record<string, unknown>
@@ -78,7 +78,7 @@ export async function claimApprovedFillTerminalLease(input: Readonly<{
         || proof.userId !== userId || proof.sessionId !== lease.sessionId || proof.turnId !== lease.turnId || proof.rootTaskId !== rootTaskId
         || proof.turnOwnerId !== lease.ownerId || proof.turnLeaseVersion !== lease.leaseVersion || proof.turnRevision !== row.revision
         || !await hasExactApprovedWake(client, lease, proof)
-        || !await hasCurrentDispatch(client, lease, proof, payload, dispatchGeneration)) throw new LeaseUnavailable()
+        || !await acknowledgeCurrentDispatch(client, lease, proof, payload, dispatchGeneration)) throw new LeaseUnavailable()
       return { lease, proof }
     })
   } catch (error: unknown) {
@@ -147,11 +147,11 @@ async function hasExactApprovedWake(client: Client, lease: TurnLease, proof: Can
     && before(resolved.sequence, wake.sequence) && before(wake.sequence, resumed.sequence)
 }
 
-async function hasCurrentDispatch(
+async function acknowledgeCurrentDispatch(
   client: Client, lease: TurnLease, proof: CanonicalApprovedApplicationSubmitResumeProof, payload: TurnJobPayload, generation: number,
 ): Promise<boolean> {
   const key = turnDispatchKey(lease.turnId)
-  const result = await client.query<Row>(`SELECT dispatch."topic", dispatch."aggregateId", dispatch."idempotencyKey",
+  const result = await client.query<Row>(`SELECT dispatch."id", dispatch."topic", dispatch."aggregateId", dispatch."idempotencyKey",
       dispatch."payload", dispatch."publishedAt", dispatch."attemptCount"
     FROM "agent_outbox" AS dispatch JOIN "agent_turns" AS turn ON turn."id"=$1 AND turn."sessionId"=dispatch."aggregateId"
     WHERE dispatch."topic"=$2 AND dispatch."aggregateId"=$3 AND dispatch."idempotencyKey"=$4
@@ -161,14 +161,22 @@ async function hasCurrentDispatch(
         AND approval."userId"=turn."userId" AND approval."sessionId"=turn."sessionId" AND approval."turnId"=turn."id"
         AND approval."type"='submit_application' AND approval."status"='approved' AND approval."consumedAt" IS NULL
         AND approval."revision"=$10 AND approval."scopeHash"=$11 AND approval."expiresAt" > clock_timestamp())
-    LIMIT 2 FOR SHARE OF dispatch`,
+     LIMIT 2 FOR UPDATE OF dispatch`,
   [lease.turnId, TURN_DISPATCH_TOPIC, lease.sessionId, key, lease.userId, lease.ownerId, lease.leaseVersion,
     proof.approvalId, proof.applicationTaskId, proof.approvalRevision, proof.approvalScopeHash])
   const row = result.rows[0]
-  if (result.rows.length !== 1 || !row || row.topic !== TURN_DISPATCH_TOPIC || row.aggregateId !== lease.sessionId
+  if (result.rows.length !== 1 || !row || !validId(row.id) || row.topic !== TURN_DISPATCH_TOPIC || row.aggregateId !== lease.sessionId
     || row.idempotencyKey !== key || !isDeepStrictEqual(row.payload, payload)) return false
-  if (row.publishedAt === null) return row.attemptCount === generation
-  return date(row.publishedAt) !== null && row.attemptCount === generation + 1
+  if (row.publishedAt !== null) return date(row.publishedAt) !== null && row.attemptCount === generation + 1
+  if (row.attemptCount !== generation) return false
+
+  // Acknowledge only this delivery while the exact Turn and dispatch row are locked by the claim.
+  const marked = await client.query<{ id: string }>(`UPDATE "agent_outbox"
+    SET "publishedAt"=clock_timestamp(), "attemptCount"="attemptCount"+1, "lastError"=NULL
+    WHERE "id"=$1 AND "topic"=$2 AND "aggregateId"=$3 AND "idempotencyKey"=$4
+      AND "payload"=$5::jsonb AND "attemptCount"=$6 AND "publishedAt" IS NULL
+    RETURNING "id"`, [row.id, TURN_DISPATCH_TOPIC, lease.sessionId, key, payloadJson(payload), generation])
+  return marked.rowCount === 1 && marked.rows.length === 1 && marked.rows[0]?.id === row.id
 }
 
 function before(left: unknown, right: unknown): boolean {

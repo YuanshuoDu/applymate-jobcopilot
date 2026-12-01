@@ -45,7 +45,7 @@ const resumed = { ...route, id: "event-resumed", taskId: null, sequence: "12", t
 
 type Row = Record<string, unknown>
 const stopKey = `agent-task-graph-stop:${payload.sessionId}:${payload.turnId}`
-const dispatch = { topic: "agent.turn.dispatch", aggregateId: payload.sessionId, idempotencyKey: `turn-dispatch:${payload.turnId}`,
+const dispatch = { id: "turn-dispatch-1", topic: "agent.turn.dispatch", aggregateId: payload.sessionId, idempotencyKey: `turn-dispatch:${payload.turnId}`,
   payload, publishedAt: null, attemptCount: 6 }
 
 function fixture(options: {
@@ -53,6 +53,7 @@ function fixture(options: {
   request?: TurnJobPayload
   events?: readonly Row[]
   dispatch?: Row
+  dispatchAckFenced?: boolean
   proofRows?: ReadonlyArray<readonly [string, readonly Row[]]>
   stopIntent?: boolean
   verificationXid?: string
@@ -82,6 +83,8 @@ function fixture(options: {
     if (sql.includes('FROM "sub_agent_tasks"')) return { rows: options.scopeDenied === "root" ? [] : [{ id: proof.rootTaskId }] }
     if (sql.includes('FROM "agent_events"')) return { rows: options.events ?? [resolved, wake, resumed] }
     if (sql.includes('FROM "agent_outbox" AS dispatch')) return { rows: options.scopeDenied === "dispatch" ? [] : [options.dispatch ?? dispatch] }
+    if (sql.startsWith('UPDATE "agent_outbox"')) return options.dispatchAckFenced
+      ? { rows: [], rowCount: 0 } : { rows: [{ id: (options.dispatch ?? dispatch).id }], rowCount: 1 }
     throw new Error("Unexpected approved Fill claim SQL")
   })
   const client = { query, release: vi.fn() }
@@ -201,6 +204,17 @@ describe("approved Fill terminal claim", () => {
       const lease = await claimApprovedFillTerminalLease(test.input)
       expect(lease).toMatchObject({ ...payload, userId: proof.userId, leaseVersion: 4 })
       expect(getApprovedFillTerminalClaim(lease!)).toEqual(proof)
+      const readDispatch = test.query.mock.calls.findIndex(([sql]) => sql.includes('FROM "agent_outbox" AS dispatch'))
+      const markDispatch = test.query.mock.calls.findIndex(([sql]) => sql.startsWith('UPDATE "agent_outbox"'))
+      expect(test.query.mock.calls[readDispatch]?.[0]).toContain("FOR UPDATE OF dispatch")
+      if (row.publishedAt === null) {
+        expect(markDispatch).toBe(readDispatch + 1)
+        expect(test.query.mock.calls[markDispatch]).toEqual([
+          expect.stringContaining('AND "payload"=$5::jsonb AND "attemptCount"=$6 AND "publishedAt" IS NULL'),
+          [dispatch.id, dispatch.topic, dispatch.aggregateId, dispatch.idempotencyKey, JSON.stringify(payload), test.input.dispatchGeneration],
+        ])
+        expect(test.query.mock.calls[markDispatch + 1]).toEqual(["COMMIT"])
+      } else expect(markDispatch).toBe(-1)
       expect(test.query.mock.calls.at(-1)).toEqual(["COMMIT"])
       expect(test.client.release).toHaveBeenCalledOnce()
       expect(Object.isFrozen(lease)).toBe(true)
@@ -336,6 +350,16 @@ describe("approved Fill terminal claim", () => {
   ])("rolls back when dispatch identity or delivery generation drifts", async row => {
     const test = fixture({ dispatch: row })
     await expect(claimApprovedFillTerminalLease(test.input)).resolves.toBeNull()
+    expect(test.query.mock.calls.some(([sql]) => sql.startsWith('UPDATE "agent_outbox"'))).toBe(false)
+    expectRollback(test)
+  })
+
+  it("rolls back the private lease and withholds its capability if the exact dispatch acknowledgment is fenced", async () => {
+    const test = fixture({ dispatchAckFenced: true })
+    await expect(claimApprovedFillTerminalLease(test.input)).resolves.toBeNull()
+    expect(test.query.mock.calls.some(([sql]) => sql.startsWith('UPDATE "agent_outbox"'))).toBe(true)
+    const lease = readProof.mock.calls[0]![1].lease as TurnLease
+    expect(getApprovedFillTerminalClaim(lease)).toBeUndefined()
     expectRollback(test)
   })
 

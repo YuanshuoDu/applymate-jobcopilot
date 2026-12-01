@@ -45,6 +45,7 @@ afterEach(() => vi.unstubAllEnvs())
 import { redactSensitiveValue } from "@jobcopilot/shared"
 import * as canonicalTurnContextBuilderModule from "./canonical-turn-context-builder.js"
 import * as reviewedApplicationReviewTurn from "./canonical-reviewed-application-review-turn.js"
+import * as approvedFillTerminalClaim from "./turns/approved-fill-terminal-claim.js"
 import type { HarnessModelRequest, ModelAdapter, ModelStreamEvent } from "@jobcopilot/agent-model"
 import { createHarnessModelRuntime, type HarnessFetch } from "./harness-model.js"
 import type pg from "pg"
@@ -4901,6 +4902,29 @@ describe("createCanonicalTurnRuntime", () => {
     expect(sessionProjection.finish).toHaveBeenCalledWith(expect.objectContaining({
       userId: "user-1", sessionId: "session-1", turnId: "turn-1", result: expect.objectContaining({ status: "completed" }),
     }))
+  })
+
+  it("loads a completion-only claim through the real owned loader before Root reconciliation or model setup", async () => {
+    const refused = new Error("fixture owned Fill state unavailable")
+    const connect = vi.fn().mockRejectedValue(refused)
+    const roots = { ...rootStore(), reconcileTerminal: vi.fn().mockResolvedValue({ rootTaskId: "other-root", result: { status: "completed" } }) }
+    const sessionProjection = { start: vi.fn(), finish: vi.fn() }
+    const stateLoader = vi.fn(), modelRuntimeFactory = vi.fn()
+    const claim = vi.spyOn(approvedFillTerminalClaim, "getApprovedFillTerminalClaim")
+      .mockImplementation(value => value === lease ? { rootTaskId: "root-1" } as never : undefined)
+    const runtime = await createCanonicalTurnRuntimeImpl({ connect } as unknown as pg.Pool, {
+      workerId: lease.ownerId, stateLoader, modelRuntimeFactory, rootTaskStore: roots, sessionProjection,
+    })
+    try {
+      await expect(runtime.execute({ lease, signal: new AbortController().signal })).rejects.toBe(refused)
+      expect(connect).toHaveBeenCalledOnce()
+      expect(roots.reconcileTerminal).not.toHaveBeenCalled()
+      expect(roots.ensure).not.toHaveBeenCalled()
+      expect(stateLoader).not.toHaveBeenCalled()
+      expect(modelRuntimeFactory).not.toHaveBeenCalled()
+      expect(sessionProjection.start).not.toHaveBeenCalled()
+      expect(sessionProjection.finish).not.toHaveBeenCalled()
+    } finally { claim.mockRestore(); await runtime.close() }
   })
 
   it("reconciles a terminal root on projection retry without rerunning the engine", async () => {
