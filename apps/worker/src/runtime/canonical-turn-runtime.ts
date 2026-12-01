@@ -68,6 +68,8 @@ export type CanonicalTurnRuntimeOptions = {
   readonly manager?: AgentTreeManager
   readonly rootTaskStore?: RootTaskStore
   readonly turnEngineStoreFactory?: (pool: pg.Pool, terminalGuard?: Parameters<typeof createPgTurnEngineStore>[1]) => TurnEngineStore
+  /** Trusted process-local gate; ignored with an injected store. */
+  readonly privateTerminalHistoryMaintenance?: true
   readonly turnBoundaryCompactionRunner?: (input: Parameters<typeof runTurnBoundaryContextCompaction>[0]) => Promise<{ readonly status: string }>
   readonly contextBuilderFactory?: (input: { pool: pg.Pool; scope: { userId: string } }) => TurnEngineOptions["contextBuilder"]
   readonly lifecycleSinkFactory?: (input: { lease: TurnLease; store: TurnEngineStore; owner: ExecutionOwnerFence }) => ToolLifecycleSink
@@ -80,14 +82,9 @@ export type CanonicalTurnRuntimeOptions = {
   readonly now?: () => Date
 }
 function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {} }
-export async function createCanonicalTurnRuntime(pool: pg.Pool, options: CanonicalTurnRuntimeOptions): Promise<{
-  execute: TurnExecutor
-  manager: AgentTreeManager
-  childExecutionEnabled: boolean
-  coordinationEnabled: boolean
-  close(): Promise<void>
-}> {
+export async function createCanonicalTurnRuntime(pool: pg.Pool, options: CanonicalTurnRuntimeOptions) {
   if (!options.workerId.trim()) throw new TypeError("workerId must be non-empty")
+  const terminalLocatorOptions = options.privateTerminalHistoryMaintenance === true && !options.turnEngineStoreFactory ? Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true } as const) : undefined
   const now = options.now ?? (() => new Date())
   const manager = options.manager ?? new AgentTreeManager(new PgSubagentTaskStore(pool), { now })
   const rootTasks = options.rootTaskStore ?? createPgRootTaskStore(pool)
@@ -157,7 +154,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
       }) : scheduledDraftRuntime ? client => scheduledDraftRuntime.finalize(client) : undefined,
     })
     let atomicNoProgressCommitted = false
-    const rawTurnStore = options.turnEngineStoreFactory?.(pool, terminalGuard) ?? createPgTurnEngineStore(pool, terminalGuard)
+    const rawTurnStore = options.turnEngineStoreFactory?.(pool, terminalGuard) ?? createPgTurnEngineStore(pool, terminalGuard, terminalLocatorOptions ? { terminalLocatorOptions } : undefined)
     const baseTurnStore: TurnEngineStore = { ...rawTurnStore, recordFinalResponse: async input => {
       const result = await rawTurnStore.recordFinalResponse(input)
       if (input.noProgress && result?.status === "no_progress") atomicNoProgressCommitted = true
@@ -245,5 +242,5 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     if (!webOwnsExecution) await executionProjection.finish({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, result }); await sessionProjection.finish({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, result })
     return { status: result.status, summary: result.errorCode, ...(result.waitId ? { waitId: result.waitId } : {}) }
   }
-  return { execute, manager, childExecutionEnabled, coordinationEnabled, async close() { closed = true } }
+  return { execute, manager, childExecutionEnabled, coordinationEnabled, ...(terminalLocatorOptions ? { terminalLocatorOptions } : {}), async close() { closed = true } }
 }
