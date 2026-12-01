@@ -29,7 +29,7 @@ import type {
   InterruptSubagentInput,
   ListSubagentsInput,
   SendMessageInput,
-  SpawnSubagentInput,
+  SpawnSubagentInput, SponsorshipReviewInput,
   WaitSubagentsInput,
 } from "./coordination-tools.js"
 import type { TaskGraphReadScope } from "../subagents/task-graph-command-port.js"
@@ -64,7 +64,6 @@ function unavailableSponsorshipObservations(task: CoordinationTaskView): readonl
     observation: { schemaVersion: SPONSORSHIP_OBSERVATION_PUBLIC_SCHEMA, status: "unavailable", reason: "read_failed" },
     guidance: SPONSORSHIP_WAIT_GUIDANCE }))
 }
-
 async function mapConcurrent<T, U>(values: readonly T[], limit: number, visit: (value: T) => Promise<U>): Promise<U[]> {
   const results = new Array<U>(values.length)
   let nextIndex = 0
@@ -210,7 +209,14 @@ export async function executeWaitSubagents(context: ToolExecutionContext, input:
   const aggregate = buildScoutAnalystAggregate(hydratedTargets)
   return { waitId: result.waitId, status: result.status, taskIds: targets.map(task => task.id), deadlineAt: result.deadlineAt, matchedTaskIds: [...result.matchedTaskIds], tasks, ...(aggregate ? { aggregate } : {}) }
 }
-
+export async function executeReviewSponsorship(context: ToolExecutionContext, input: SponsorshipReviewInput, options: CoordinationExecutorOptions) {
+  if (context.actorRole !== "orchestrator" || !context.taskId || context.taskId !== context.rootTaskId
+    || !options.nativeCoordination?.enabled || !options.sponsorshipReviewRequester) throw new CoordinationError("coordination_sponsorship_review_unavailable", "A Root-only sponsorship review is unavailable in this execution mode")
+  try { return await options.sponsorshipReviewRequester(context, input.jobId) } catch (error: unknown) {
+    const code = error instanceof Error && /^sponsorship_review_[a-z_]+$/.test(error.message) ? error.message : "sponsorship_review_unavailable"
+    throw new CoordinationError(`coordination_${code}`, "The saved Job sponsorship review could not be started")
+  }
+}
 export async function executeListSubagents(context: ToolExecutionContext, input: ListSubagentsInput, options: CoordinationExecutorOptions) {
   const current = context.taskId ? await visibleTask(context, context.taskId, options) : null
   const rootTaskId = current?.rootTaskId ?? context.rootTaskId

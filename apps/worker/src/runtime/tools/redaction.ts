@@ -162,6 +162,17 @@ export function prepareSubagentSpawnReceipt(
   return prepareSafeValue(safeOutput)
 }
 
+/** Preserves only the canonical auditor task ID needed by the following Root wait call. */
+export function prepareSponsorshipReviewReceipt(value: unknown, identity: { readonly turnId: string; readonly taskId?: string; readonly rootTaskId?: string }): PreparedLifecycleValue {
+  const { taskId, status } = exactObject(value, ["taskId", "status"], invalidSponsorshipReviewReceipt)
+  if (typeof identity.turnId !== "string" || !identity.turnId.trim()
+    || typeof identity.taskId !== "string" || identity.taskId !== identity.rootTaskId
+    || !isGeneratedRootTaskId(identity.taskId, identity.turnId)
+    || typeof taskId !== "string" || !isSubagentTaskId(taskId)
+    || typeof status !== "string" || !SPAWN_STATUSES.has(status)) throw invalidSponsorshipReviewReceipt()
+  return prepareSafeValue({ taskId, status })
+}
+
 /** Validates and redacts a durable wait result before computing its canonical receipt. */
 export function prepareDurableWaitOutput(value: unknown, toolName: DurableWaitToolName, ownerKind: DurableWaitOwnerKind): PreparedLifecycleValue {
   return prepareSafeValue(redactDurableWaitOutput(value, toolName, ownerKind))
@@ -228,20 +239,9 @@ export function isSubagentTaskId(value: unknown): value is string {
   return typeof value === "string" && SUBAGENT_TASK_ID.test(value)
 }
 
-function isGeneratedRootTaskId(value: unknown, turnId: string): value is string {
-  return isSubagentTaskId(value) || value === `root-${turnId}`
-}
-
-function isGeneratedTaskId(value: unknown, turnId: string): value is string {
-  return isGeneratedRootTaskId(value, turnId)
-}
-
-function invalidSpawnReceipt(): Error {
-  return new Error("subagent_spawn_receipt_invalid")
-}
-
-function invalidPlanReceipt(): Error {
-  return new Error("task_graph_receipt_invalid")
-}
-
+function isGeneratedRootTaskId(value: unknown, turnId: string): value is string { return isSubagentTaskId(value) || value === `root-${turnId}` }
+function isGeneratedTaskId(value: unknown, turnId: string): value is string { return isGeneratedRootTaskId(value, turnId) }
+function invalidSpawnReceipt(): Error { return new Error("subagent_spawn_receipt_invalid") }
+function invalidPlanReceipt(): Error { return new Error("task_graph_receipt_invalid") }
 function invalidScheduledPrepareLifecycleOutput(): Error { return new Error("scheduled_prepare_lifecycle_output_invalid") }
+function invalidSponsorshipReviewReceipt(): Error { return new Error("sponsorship_review_receipt_invalid") }

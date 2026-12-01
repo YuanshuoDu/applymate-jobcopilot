@@ -11,7 +11,7 @@ import { INTERACTIVE_DISCOVERY_INTENT, loadCanonicalTurnState, type CanonicalTur
 import { capabilities } from "./canonical-turn-config.js"
 import { createCanonicalTurnCoordination } from "./canonical-turn-coordination.js"
 import { createCanonicalPolicy } from "./policy/canonical-policy.js"
-import { resolveRootTaskVerificationRequirements } from "./context/root-task-objective.js"
+import { resolveRootTaskSponsorshipTargetCountry, resolveRootTaskVerificationRequirements } from "./context/root-task-objective.js"
 import { failSelectedJobPreparationUnavailable } from "./selected-job-preparation-gate.js"
 import { canonicalSelectedJobBatchRuntimeAvailable, failCanonicalSelectedJobBatchUnavailable, prepareCanonicalSelectedJobBatchForTurn, type CanonicalSelectedJobBatchReady } from "./canonical-selected-job-batch-setup.js"
 import { loadSelectedJobPreparation } from "./selected-job-preparation.js"
@@ -25,7 +25,7 @@ import { createWorkerToolRuntime } from "./tools/index.js"
 import { registerTaskGraphPlanningTool } from "./tools/planning-executors.js"
 import { registerTaskGraphSupersededScoutRetirementTool } from "./tools/task-graph-retire-superseded-scout.js"
 import { assertCanonicalCoordinationSurface, assertCanonicalQuestionSurface, isNativeQuestionWaitEnabled } from "./turns/canonical-runtime-tool-recovery.js"
-import { failInteractiveDiscoveryUnavailable, failObjectiveTaskGraphUnavailable, objectiveTaskGraphRootToolAllowed } from "./interactive-discovery-runtime.js"
+import { failInteractiveDiscoveryUnavailable, failObjectiveTaskGraphUnavailable, objectiveTaskGraphRootToolAllowed, withInteractiveDiscoveryFinalResponse } from "./interactive-discovery-runtime.js"
 import { INTERACTIVE_DISCOVERY_TEMPLATES, rootTaskAllowedActions, rootToolSurface } from "./interactive-discovery-contract.js"
 import { isSelectedJobRootTool } from "./canonical-turn-task-graph-context.js"
 import { toolSafeDurableWaitPort } from "./tools/coordination-executor-support.js"
@@ -35,32 +35,25 @@ import type { SubagentTaskRecord } from "./subagents/types.js"
 import { taskGraphDenialCheckpointFromDecision } from "./turns/task-graph-terminal-assessment.js"
 import type { TurnEngineQueryClient } from "./turns/turn-engine-owner-sql.js"
 import type { DiscoveryShortlistResult } from "./subagents/discovery-shortlist.js"
-import { withInteractiveDiscoveryFinalResponse } from "./interactive-discovery-runtime.js"
 
 type TaskGraphRuntimeResult = Awaited<ReturnType<typeof taskGraphRuntimeForTurn>>
 type RuntimeTool = ReturnType<NonNullable<CanonicalTurnRuntimeOptions["toolRuntimeFactory"]>>
 type RootTask = Awaited<ReturnType<RootTaskStore["ensure"]>>
-
 export type CanonicalTurnSetup = {
   readonly state: CanonicalTurnState
-  readonly interactiveDiscoveryMode: boolean
-  readonly objectiveTaskGraphMode: boolean
-  readonly taskGraphPlanningEnabled: boolean
-  readonly selectedJobMode: boolean
+  readonly interactiveDiscoveryMode: boolean; readonly objectiveTaskGraphMode: boolean
+  readonly taskGraphPlanningEnabled: boolean; readonly selectedJobMode: boolean
   readonly selectedJobBatch?: CanonicalSelectedJobBatchReady
   readonly scheduledDraftMode: boolean
   readonly selectedJobPreparation: TaskGraphRuntimeResult["selectedJobPreparation"]
   readonly taskGraphTemplateRoles: Readonly<Record<string, string>> | undefined
   readonly turnCoordination: ReturnType<typeof createCanonicalTurnCoordination>
-  readonly nativeQuestionWaitEnabled: boolean
-  readonly toolCapabilities: string[]
+  readonly nativeQuestionWaitEnabled: boolean; readonly toolCapabilities: string[]
   readonly durableWaitPort: ReturnType<typeof createPgDurableWaitPort>
   readonly lifecycle: { sink: ToolLifecycleSink | null; owner: ExecutionOwner | null; taskGraphParentAttemptCount: number | null; policyDecisionRecorder: ((decision: RuntimePolicyDecision) => Promise<void>) | null }
-  readonly toolRuntime: RuntimeTool
-  readonly rootTools: readonly unknown[]
+  readonly toolRuntime: RuntimeTool; readonly rootTools: readonly unknown[]
   readonly root: RootTask
 }
-
 export type CanonicalTurnSetupResult = { readonly earlyResult: TurnExecutionResult } | CanonicalTurnSetup
 
 /** Keeps only server-owned active template roles for advisory current-context checks. */
@@ -181,6 +174,7 @@ export async function prepareCanonicalTurnSetup(input: {
   const coordination = input.coordinationEnabled ? {
     manager, store: new PgCoordinationStore(pool), wait: toolSafeDurableWaitPort(durableWaitPort),
     nativeCoordination: turnCoordination.nativeOptions, verificationRequirements, askUserEnabled: nativeQuestionWaitEnabled,
+    sponsorshipReviewEnabled: objectiveTaskGraphMode && graph.enabled && !selectedJobBatch && resolveRootTaskSponsorshipTargetCountry(state.turnInput).status === "valid",
   } : undefined
   const toolRuntime = options.toolRuntimeFactory?.({ pool, policy: selectedPolicy, manager, state })
     ?? createWorkerToolRuntime(pool, { sink: sinkProxy, resolveOwner }, selectedPolicy, coordination,
