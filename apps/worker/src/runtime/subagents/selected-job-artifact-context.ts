@@ -6,7 +6,6 @@ import { createPostgresReadToolDataSource } from "../tools/read-data-source.js"
 import type { SelectedJobPreparation } from "../tools/artifact-tools.js"
 import type { ToolCallRequest, ToolExecutionResult, ToolRouterContext } from "../tools/types.js"
 import type { TurnExecutionStore } from "../turns/turn-execution-types.js"
-import { TurnStateRefreshRetryError } from "../turns/turn-execution-question.js"
 import { hashArtifactContent } from "./artifact-adapters.js"
 import type { StructuredRoleResult } from "./role-results.js"
 
@@ -180,7 +179,7 @@ export async function readSelectedJobSourceDigestWithClient(
     return (await loadSelectedJobArtifactContext(readClient, userId, jobId)).preparation.sourceDigest
   }
   catch {
-    if (options?.throwOnQueryFailure && queryFailure.observed) throw new TurnStateRefreshRetryError()
+    if (options?.throwOnQueryFailure && queryFailure.observed) throw new Error("selected_job_source_refresh_required")
     return null
   }
 }

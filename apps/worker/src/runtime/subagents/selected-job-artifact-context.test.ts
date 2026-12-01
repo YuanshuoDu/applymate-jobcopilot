@@ -4,7 +4,6 @@ import { computeArtifactSourceDigest, InMemoryArtifactToolStore } from "../tools
 import { bindSelectedJobReadInput, loadSelectedJobArtifactContext, readSelectedJobSourceDigestWithClient,
   selectedJobToolAllowed } from "./selected-job-artifact-context.js"
 import { resolveCoverLetterBase } from "./selected-job-artifact-context.js"
-import { TurnStateRefreshRetryError } from "../turns/turn-execution-question.js"
 
 type PersonaFactFixture = {
   id: string
@@ -96,8 +95,8 @@ describe("loadSelectedJobArtifactContext", () => {
     const error = await readSelectedJobSourceDigestWithClient(client as never, "user-1", "job-1", { throwOnQueryFailure: true })
       .then(() => undefined, reason => reason)
 
-    expect(error).toBeInstanceOf(TurnStateRefreshRetryError)
-    expect(error).toMatchObject({ code: "turn_state_refresh_retry_required" })
+    expect(error).toBeInstanceOf(Error)
+    expect(error).toMatchObject({ message: "selected_job_source_refresh_required" })
     expect(String(error)).not.toContain("PRIVATE_SOURCE_QUERY_FAILURE")
     expect(client.calls[0]?.sql).toContain('FROM "User"')
     if (queryFailureAt === 5) expect(client.calls.slice(0, 4).map(call => call.sql.includes('FROM "User"') ? "User"
