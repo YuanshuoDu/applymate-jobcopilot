@@ -15400,6 +15400,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let workerTwo: ProcessFixtureChild | undefined
     let workerThree: ProcessFixtureChild | undefined
     let scoutDispatchQueue: Queue | undefined
+    let turnCleanupQueue: Queue | undefined
     let rootTaskIdForCleanup: string | undefined
     let scoutTaskIdForCleanup: string | undefined
     let cleanupFailure: string | undefined
@@ -15760,6 +15761,112 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       throw new Error("Timed out waiting for the recovered owner-scoped Scout queue job to complete")
     }
 
+    const noteExactBaseOwnerTurnAtCrash = async (child: ProcessFixtureChild) => {
+      const processId = child.pid
+      if (typeof processId !== "number" || !Number.isSafeInteger(processId) || processFixtureExited(child)
+        || !turnQueueName || !turnCleanupQueue || !redis) {
+        throw new Error("Base owner crash proof prerequisites are unavailable")
+      }
+      const [dispatch, turn] = await Promise.all([
+        pool!.query<{ payload: unknown; attemptCount: unknown; publishedAt: Date | string | null }>(
+          `SELECT dispatch."payload", dispatch."attemptCount", dispatch."publishedAt"
+           FROM "agent_turns" AS turn
+           JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+           JOIN "agent_outbox" AS dispatch ON dispatch."aggregateId" = turn."sessionId"
+             AND dispatch."topic" = 'agent.turn.dispatch' AND dispatch."idempotencyKey" = 'turn-dispatch:' || turn."id"
+           WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3`,
+          [owner.turnId, owner.sessionId, owner.userId],
+        ),
+        pool!.query<{ status: string; leaseOwnerId: string | null; liveLease: boolean }>(
+          `SELECT "status", "leaseOwnerId", "leaseExpiresAt" > clock_timestamp() AS "liveLease"
+           FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
+          [owner.turnId, owner.sessionId, owner.userId],
+        ),
+      ])
+      if (dispatch.rows.length > 1 || turn.rows.length !== 1) {
+        throw new Error("Base owner crash proof rows are ambiguous")
+      }
+      const row = dispatch.rows[0]
+      if (!row || row.publishedAt === null) return
+      const payload = parseTurnJobPayload(row.payload)
+      if (!payload || payload.turnId !== owner.turnId || payload.sessionId !== owner.sessionId || !payload.ownerId.trim()) {
+        throw new Error("Base owner dispatch is not bound to its registered fixture")
+      }
+      const current = fixtureDispatchGenerations(row.attemptCount, row.publishedAt).find(entry => entry.currentGeneration)
+      if (!current) throw new Error("Base owner dispatch has no current fixture generation")
+      const jobId = turnDispatch.turnJobId(owner.turnId, current.generation)
+      const identity: FixtureQueueJobIdentity = {
+        queueName: turnQueueName, kind: "turn", jobId, sessionId: owner.sessionId, turnId: owner.turnId,
+        ownerId: payload.ownerId, generation: current.generation, currentGeneration: true,
+      }
+      const job = await turnCleanupQueue.getJob(jobId)
+      if (!job) return
+      if (job.id !== jobId || job.name !== "turn" || !fixtureJobPayloadMatches(identity, job.data)) {
+        throw new Error("Base owner Bull job does not match its exact fixture dispatch")
+      }
+      if (await job.getState() !== "active") return
+      const lease = turn.rows[0]!
+      const processOwnerId = `p3-process-restart-discovery-worker-${processId}`
+      const lockPresent = await redis.exists(turnCleanupQueue.toKey(jobId) + ":lock")
+      if (lease.status !== "in_progress" || lease.leaseOwnerId !== processOwnerId || lease.liveLease !== true || lockPresent !== 1) {
+        throw new Error("Active base owner job lacks the exact Worker PID lease and Redis claim")
+      }
+      child.fixtureScopes = [...child.fixtureScopes ?? [], { sessionId: owner.sessionId, turnId: owner.turnId }]
+      noteFixtureSigkillTurnJob(child, turnQueueName, jobId)
+    }
+
+    const noteExactScoutAtCrash = async (child: ProcessFixtureChild, rootTaskId: string) => {
+      const taskId = scoutTaskIdForCleanup
+      if (!taskId || processFixtureExited(child) || !childQueueName || !scoutDispatchQueue || !redis) {
+        throw new Error("Scout crash proof prerequisites are unavailable")
+      }
+      const started = child.output.filter(line => line === `P3_DISCOVERY_CHILD_STARTED ${taskId} scout`)
+      const settled = child.output.filter(line => line.startsWith(`P3_DISCOVERY_CHILD_SETTLED ${taskId} scout `))
+      if (started.length !== 1 || settled.length !== 0) {
+        throw new Error("Scout Worker process did not uniquely own the unsettled child attempt")
+      }
+      const dispatch = await pool!.query<{ payload: unknown; attemptCount: unknown; publishedAt: Date | string | null }>(
+        `SELECT "payload", "attemptCount", "publishedAt" FROM "agent_outbox"
+         WHERE "aggregateId" = $1 AND "topic" = 'agent.subagent.dispatch' AND "idempotencyKey" = $2`,
+        [value.sessionId, `subagent-dispatch:${taskId}`],
+      )
+      const task = await pool!.query<{
+        status: string; attemptCount: number; leaseOwner: string | null; leaseExpiresAt: Date | null; rootTaskId: string | null
+      }>(`SELECT "status", "attemptCount", "leaseOwner", "leaseExpiresAt", "rootTaskId"
+          FROM "sub_agent_tasks" WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3 AND "turnId" = $4`,
+      [taskId, value.userId, value.sessionId, value.turnId])
+      if (dispatch.rows.length !== 1 || task.rows.length !== 1) {
+        throw new Error("Scout crash proof rows are missing or ambiguous")
+      }
+      const outbox = dispatch.rows[0]!
+      const payload = parseSubagentJobPayload(outbox.payload)
+      const current = fixtureDispatchGenerations(outbox.attemptCount, outbox.publishedAt).find(entry => entry.currentGeneration)
+      if (!payload || payload.taskId !== taskId || payload.sessionId !== value.sessionId || payload.rootTaskId !== rootTaskId
+        || !payload.ownerId.trim() || !current || outbox.publishedAt === null) {
+        throw new Error("Scout crash dispatch is not bound to its exact published generation")
+      }
+      const identity: FixtureQueueJobIdentity = {
+        queueName: childQueueName, kind: "subagent", jobId: subagentDispatchJobId(taskId, current.generation),
+        userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, taskId, rootTaskId,
+        ownerId: payload.ownerId, generation: current.generation, currentGeneration: true,
+      }
+      const job = await scoutDispatchQueue.getJob(identity.jobId)
+      const active = task.rows[0]!
+      const lockPresent = await redis.exists(scoutDispatchQueue.toKey(identity.jobId) + ":lock")
+      if (!job || job.id !== identity.jobId || job.name !== "subagent" || !fixtureJobPayloadMatches(identity, job.data)
+        || await job.getState() !== "active" || lockPresent !== 1
+        || active.status !== "running" || active.rootTaskId !== rootTaskId
+        || active.attemptCount !== identity.generation + 1 || active.leaseOwner !== payload.ownerId
+        || !(active.leaseExpiresAt instanceof Date) || active.leaseExpiresAt.getTime() <= Date.now()) {
+        throw new Error("Scout crash cut lacks the exact active child job, lease, or Redis claim")
+      }
+      child.fixtureScopes = [...child.fixtureScopes ?? [], {
+        sessionId: value.sessionId, turnId: value.turnId, selectedQueueName: childQueueName, selectedTaskIds: [taskId],
+      }]
+      child.historicalSubagentCleanupEligible = true
+      noteFixtureSigkillSubagentJob(child, identity, value.userId, active.attemptCount)
+    }
+
     const scoutHistoryTurnCleanupSettled = async () => {
       if (!scoutTaskIdForCleanup || !rootTaskIdForCleanup) return true
       const state = await pool!.query<{ turnStatus: string; unsettledChildren: number }>(
@@ -15793,6 +15900,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     try {
       scoutDispatchQueue = new Queue(childQueueName!, { connection: redis!, skipVersionCheck: true })
       await scoutDispatchQueue.waitUntilReady()
+      turnCleanupQueue = new Queue(turnQueueName!, { connection: redis!, skipVersionCheck: true })
+      await turnCleanupQueue.waitUntilReady()
       await pool!.query(`UPDATE "agent_turns" SET "input" = $2::jsonb WHERE "id" = $1 AND "sessionId" = $3 AND "userId" = $4`, [
         value.turnId,
         JSON.stringify({ goal: "Find and rank a software engineering role in Dublin", intent: { kind: "interactive_discovery_shortlist", version: 1 } }),
@@ -15820,6 +15929,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       scoutTaskIdForCleanup = scout.rows[0]!.id
       const dispatch = await waitForOwnedScoutDispatch(scoutTaskIdForCleanup, rootTaskId!)
       const firstExit = waitForProcessExit(workerOne)
+      await noteExactBaseOwnerTurnAtCrash(workerOne)
       noteFixtureSigkillTurnJob(workerOne, turnQueueName!, turnDispatch.turnJobId(value.turnId, 0))
       expect(workerOne.kill("SIGKILL")).toBe(true)
       await firstExit
@@ -15857,6 +15967,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(activeScout.rows[0]).toMatchObject({ status: "running", attemptCount: 1, leaseExpiresAt: expect.any(Date) })
       expect(activeScout.rows[0]!.leaseExpiresAt!.getTime()).toBeGreaterThan(Date.now())
 
+      await noteExactScoutAtCrash(workerTwo, rootTaskId!)
       await killProcessFixture(workerTwo)
       expect(workerTwo.signalCode).toBe("SIGKILL")
       for (const event of processDiscoveryTurnWorkerDiagnostics(workerTwo, undefined)) {
@@ -16006,6 +16117,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         } finally {
           try { if (scoutDispatchQueue) await scoutDispatchQueue.close() }
           catch (error) { cleanupProblems.push(error instanceof Error ? error.message : "Scout queue shutdown failed") }
+          try { if (turnCleanupQueue) await turnCleanupQueue.close() }
+          catch (error) { cleanupProblems.push(error instanceof Error ? error.message : "Turn cleanup queue shutdown failed") }
         }
       }
       cleanupFailure = cleanupProblems.length ? cleanupProblems.join("; ") : undefined
