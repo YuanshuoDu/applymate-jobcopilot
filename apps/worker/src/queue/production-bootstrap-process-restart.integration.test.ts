@@ -136,6 +136,9 @@ describe("duplicate redelivery fixture redaction-safe suffix", () => {
 
 type FixtureFollowUp = { clientMessageId: string; text: string }
 type CheckpointKind = "approval" | "question" | "tool-result"
+type WorkerMode = "accept-message" | "park-parent" | "resume-parent" | "duplicate-turn-redelivery" | "park-active-follow-up"
+  | "accept-active-follow-up" | "resume-active-follow-up" | "replay-active-terminal" | "policy-replay-worker1"
+  | "policy-replay-worker2" | "checkpoint-worker1" | "checkpoint-worker2" | "resolve-checkpoint"
 type FixtureIds = {
   suffix: string
   userId: string
@@ -200,11 +203,32 @@ type CommandAcceptance = { accepted: CommandAcceptanceResult; duplicate: Command
 
 const fixturePath = fileURLToPath(new URL("./production-bootstrap-process-restart.fixture.mjs", import.meta.url))
 const workerCwd = fileURLToPath(new URL("../..", import.meta.url))
+const webTsconfigPath = fileURLToPath(new URL("../../../web/tsconfig.json", import.meta.url))
+const WEB_ALIAS_MODES = new Set<WorkerMode>(["accept-message", "accept-active-follow-up", "replay-active-terminal", "resolve-checkpoint"])
 
-function startWorker(mode: "accept-message" | "park-parent" | "resume-parent" | "duplicate-turn-redelivery" | "park-active-follow-up" | "accept-active-follow-up" | "resume-active-follow-up" | "replay-active-terminal" | "policy-replay-worker1" | "policy-replay-worker2" | "checkpoint-worker1" | "checkpoint-worker2" | "resolve-checkpoint", ids: FixtureIds): WorkerChild {
+function tsconfigForWorker(mode: WorkerMode, ids: FixtureIds): string | undefined {
+  return WEB_ALIAS_MODES.has(mode) || mode === "checkpoint-worker1" && ids.checkpointKind === "question" ? webTsconfigPath : undefined
+}
+
+describe("restart fixture process tsconfig selection", () => {
+  it("uses the Web paths only for processes that import Web modules", () => {
+    const ids: FixtureIds = { suffix: "fixture", userId: "user", sessionId: "session", turnId: "turn" }
+    for (const mode of WEB_ALIAS_MODES) expect(tsconfigForWorker(mode, ids)).toBe(webTsconfigPath)
+    expect(tsconfigForWorker("checkpoint-worker1", { ...ids, checkpointKind: "question" })).toBe(webTsconfigPath)
+    expect(tsconfigForWorker("checkpoint-worker1", { ...ids, checkpointKind: "approval" })).toBeUndefined()
+    expect(tsconfigForWorker("checkpoint-worker2", { ...ids, checkpointKind: "question" })).toBeUndefined()
+    expect(tsconfigForWorker("park-parent", ids)).toBeUndefined()
+    expect(webTsconfigPath).toMatch(/[\\/]apps[\\/]web[\\/]tsconfig\.json$/)
+  })
+})
+
+function startWorker(mode: WorkerMode, ids: FixtureIds): WorkerChild {
+  const env: NodeJS.ProcessEnv = { ...process.env, DATABASE_URL: databaseUrl!, REDIS_URL: redisUrl!, AGENT_RUNTIME_PG_TEST_URL: databaseUrl! }
+  const tsconfigPath = tsconfigForWorker(mode, ids)
+  if (tsconfigPath) env.TSX_TSCONFIG_PATH = tsconfigPath
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode, JSON.stringify(ids)], {
     cwd: workerCwd,
-    env: { ...process.env, DATABASE_URL: databaseUrl!, REDIS_URL: redisUrl!, AGENT_RUNTIME_PG_TEST_URL: databaseUrl! },
+    env,
     stdio: ["pipe", "pipe", "pipe"],
   }) as WorkerChild
   child.output = []
