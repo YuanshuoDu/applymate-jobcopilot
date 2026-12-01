@@ -418,7 +418,7 @@ function waitBoundary() {
     query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
       calls.push(sql)
       if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK" || sql.includes("set_config")) return { rows: [], rowCount: 0 }
-      if (sql.includes('FROM "agent_turns"') && sql.includes('"rootTaskId"')) return { rows: [{ rootTaskId }], rowCount: 1 }
+      if (sql.includes('FROM "agent_turns"') && sql.includes('"rootTaskId"')) return { rows: [{ rootTaskId, leaseExpiresAt: lease.leaseExpiresAt }], rowCount: 1 }
       if (sql.includes('INSERT INTO "sub_agent_tasks"')) { rootTaskId = String(values?.[0]); taskStatus = "running"; taskLeaseOwner = String(values?.[9]); return { rows: [], rowCount: 1 } }
       if (sql.includes('UPDATE "agent_turns"')) { rootTaskId = String(values?.[0]); return { rows: [], rowCount: 1 } }
       if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [taskRow()], rowCount: 1 }
@@ -4633,7 +4633,7 @@ describe("createCanonicalTurnRuntime", () => {
     const boundary = waitBoundary()
     const tool = waitingTools()
     const runtime = await createCanonicalTurnRuntime(boundary.pool, {
-      workerId: "worker-1", stateLoader: async () => state(), rootTaskStore: createPgRootTaskStore(boundary.pool),
+      workerId: "worker-1", now: () => lease.leaseStartedAt, stateLoader: async () => state(), rootTaskStore: createPgRootTaskStore(boundary.pool),
       modelRuntimeFactory: async () => ({ adapter: model(() => [{ type: "tool_call_completed", callId: "wait-call", name: "jobs.search", arguments: { location: "Dublin" } }, { type: "completed", finishReason: "tool_calls" }]), registry: {} as never, candidates: [] }),
       toolRuntimeFactory: () => tool as never,
       turnEngineStoreFactory: () => ({ ...store(), waitForUser: async () => boundary.setWaiting() }),
