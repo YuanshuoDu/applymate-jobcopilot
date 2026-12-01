@@ -1800,6 +1800,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     worker = submitWorker
     await waitLine(submitWorker, "WORKER_READY", 90_000)
     const { sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash } = await witnessReviewedFill("multipart", onTestFinished)
+    let nativeBound = false
     try {
       await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_HELD")
       const fill = await testDb.agentTurn.findFirstOrThrow({ where: { id: fillTurnId, userId: ids.user, sessionId },
@@ -1833,7 +1834,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(dispatch.payload).toMatchObject({ userId: ids.user, sessionId, jobId, applicationTaskId, fillTurnId, receiptId: approvalId })
 
       const capture = await waitLine(submitWorker, "REVIEWED_MULTIPART_CAPTURE", 60_000)
-      const nativeBound = capture === "REVIEWED_MULTIPART_CAPTURE bound"
+      nativeBound = capture === "REVIEWED_MULTIPART_CAPTURE bound"
       if (nativeBound) {
         await Promise.all([waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
           waitLine(submitWorker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"), waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")])
@@ -1849,7 +1850,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         receiverCommands.write("release-reviewed-multipart-receipt\n")
         await waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_VERIFIED")
       } else {
-        expect(["attachment_unavailable", "attachment_mismatch", "headers_unavailable", "length_mismatch"]
+        expect(["attachment_unavailable", "attachment_mismatch", "headers_unavailable", "length_mismatch", "first_name_mismatch"]
           .map(status => `REVIEWED_MULTIPART_CAPTURE ${status}`)).toContain(capture)
       }
 
@@ -1884,6 +1885,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         reviewedReceiverAcceptedCount: delivered, reviewedReceiverReceiptCount: delivered })
     } finally { submitWorker.stdin?.write("release-reviewed-multipart-final\n") }
     expect((await reviewedTurnTerminal(sessionId, fillTurnId)).status).toBe("completed")
+    process.stdout.write(nativeBound
+      ? "REVIEWED_MULTIPART_HOST_DELIVERED_EXACT_ATTACHMENT_AND_RECEIPT\n"
+      : "REVIEWED_MULTIPART_HOST_FAIL_CLOSED_ZERO_PRIVATE_REQUESTS\n")
   }, 300_000)
 })
 

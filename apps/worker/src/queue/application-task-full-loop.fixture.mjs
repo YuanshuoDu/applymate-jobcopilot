@@ -348,11 +348,14 @@ async function startWorker({ reviewedSubmit = false } = {}) {
   const publisher = outbox.startApplicationSubmitOutboxPublisher(pool, queue.applyQueue, { pollMs: 250 })
   let applyWorker = queue.applyWorker
   if (multipartGate) {
-    const ca = await readFile(required("AGENT_TEST_TLS_CA_PATH"))
+    const [ca, { getPersonaValue }] = await Promise.all([
+      readFile(required("AGENT_TEST_TLS_CA_PATH")), import("../flows/helpers.js"),
+    ])
     const socketPath = required("APPLICATION_TASK_FULL_LOOP_SOCKET_PATH") + ".rs"
     applyWorker = await createReviewedFixtureQueueWorker(queue, (scope, task) =>
       scope.userId === userId && scope.sessionId === multipartGate.sessionId && task.applyUrl === REVIEWED_MULTIPART_URL
-        ? provisionReviewedSubmitTransport({ socketPath, ca, resumePath: task.resumeTempPath, report: say }) : undefined,
+        ? provisionReviewedSubmitTransport({ socketPath, ca, resumePath: task.resumeTempPath,
+          expectedFirstName: getPersonaValue(task.persona, "firstName"), report: say }) : undefined,
     )
   }
   applyWorker.on("active", job => say(`APPLY_JOB_ACTIVE ${job?.id ?? "unknown"} attemptsMade=${job?.attemptsMade ?? -1} attemptsStarted=${job?.attemptsStarted ?? -1} stalledCounter=${job?.stalledCounter ?? -1}`))
