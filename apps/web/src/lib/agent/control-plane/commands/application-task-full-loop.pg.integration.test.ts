@@ -232,7 +232,7 @@ const testDb = new PrismaClient({ datasources: { db: { url: databaseUrl ?? DATAB
 const workerRequire = createRequire(new URL("../../../../../../worker/package.json", import.meta.url))
 const { Queue } = workerRequire("bullmq") as { Queue: new (name: string, options: { connection: { host: string; port: number; db: number } }) => {
   getJobs(states: readonly string[], start: number, end: number): Promise<Array<{ id?: string; data: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> }>>
-  getJob(id: string): Promise<{ id?: string; name: string; data: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> } | undefined>
+  getJob(id: string): Promise<{ id?: string; name: string; data: unknown; failedReason?: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> } | undefined>
   add(name: string, data: unknown, options: { jobId: string }): Promise<{ id?: string; getState(): Promise<string> }>
   pause(): Promise<void>
   resume(): Promise<void>
@@ -1025,6 +1025,32 @@ async function reviewedTurnTerminal(userId: string, sessionId: string, turnId: s
   })
 }
 
+function reviewedWakeupJobFailure(reason: unknown): string | null {
+  if (reason == null || reason === "") return null
+  if (reason === "approved_fill_terminal_completion_missing") return "approved_fill_terminal_completion_missing"
+  if (reason === "Turn is no longer available for execution") return "lease_not_available"
+  if (reason === 'column "leaseExpiresAt" is of type timestamp without time zone but expression is of type interval') {
+    return "postgres_lease_timestamp_type"
+  }
+  if (typeof reason === "string" && /^(?:could not determine data type of|inconsistent types deduced for) parameter \$[1-9]\d*$/.test(reason)) {
+    return "postgres_parameter_type"
+  }
+  return "other"
+}
+
+describe("ApplicationTask exact wakeup job diagnostic", () => {
+  it("uses fixed categories without exposing job failure text", () => {
+    expect(reviewedWakeupJobFailure(undefined)).toBeNull()
+    expect(reviewedWakeupJobFailure("Turn is no longer available for execution")).toBe("lease_not_available")
+    expect(reviewedWakeupJobFailure("approved_fill_terminal_completion_missing")).toBe("approved_fill_terminal_completion_missing")
+    expect(reviewedWakeupJobFailure("inconsistent types deduced for parameter $5")).toBe("postgres_parameter_type")
+    expect(reviewedWakeupJobFailure('column "leaseExpiresAt" is of type timestamp without time zone but expression is of type interval'))
+      .toBe("postgres_lease_timestamp_type")
+    expect(reviewedWakeupJobFailure("inconsistent types deduced for parameter $5: sensitive details")).toBe("other")
+    expect(reviewedWakeupJobFailure({ code: "42P08", detail: "sensitive details" })).toBe("other")
+  })
+})
+
 async function reviewedWakeupCheckpoint(userId: string, sessionId: string, turnId: string, waitItemId: string) {
   const outboxSelect = { payload: true, attemptCount: true, publishedAt: true, lastError: true } as const
   const [turn, wait, wakeEvents, dispatch] = await Promise.all([
@@ -1070,6 +1096,7 @@ async function reviewedWakeupCheckpoint(userId: string, sessionId: string, turnI
   const exactJob = job !== undefined && job.id === jobId && job.name === "turn"
     && payload?.turnId === turnId && payload.sessionId === sessionId && typeof payload.ownerId === "string" && payload.ownerId.trim() !== ""
     && jobPayload?.turnId === turnId && jobPayload.sessionId === sessionId && jobPayload.ownerId === payload.ownerId
+  const queueState = exactJob ? category(await job.getState(), ALL_QUEUE_STATES) : job ? "identity_mismatch" : "missing"
   return {
     snapshotAvailable: true,
     turn: { status: category(turn.status, ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval",
@@ -1083,7 +1110,7 @@ async function reviewedWakeupCheckpoint(userId: string, sessionId: string, turnI
       outboxAvailability: availability(jsonRecord(wake?.payload)?.payload), outbox: summarize(wake) },
     dispatch: dispatchSummary,
     queue: { paused: queuePaused ?? null, generation, exactJob,
-      state: exactJob ? category(await job.getState(), ALL_QUEUE_STATES) : job ? "identity_mismatch" : "missing",
+      state: queueState, failureCategory: exactJob && queueState === "failed" ? reviewedWakeupJobFailure(job.failedReason) : null,
       attemptsStarted: exactJob ? count(job.attemptsStarted) : null, attemptsMade: exactJob ? count(job.attemptsMade) : null },
   }
 }
@@ -1932,109 +1959,194 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   }
 
 
-  it("completes the original reviewed Fill before creating its approved submit intent", async ({ onTestFinished }) => {
+  async function clearReviewedPreIntentWork(
+    queue: InstanceType<typeof Queue>, scope: (typeof reviewedScopes)[number], fill: ReviewedFillWitness | undefined,
+  ): Promise<void> {
+    const turns = turnQueue, subagents = subagentQueue
+    if (!turns || !subagents) throw new Error("reviewed_pre_intent_queue_unavailable")
+    const { userId, jobId, sessionId } = scope
+    const [session, task, turnRows, childRows, outboxes, attempts] = await Promise.all([
+      testDb.agentSession.findUnique({ where: { id: sessionId }, select: { userId: true, source: true } }),
+      testDb.applicationTask.findFirst({ where: scope, select: { id: true, workerTaskId: true, fillTurnId: true } }),
+      testDb.agentTurn.findMany({ where: { userId, sessionId }, select: { id: true } }),
+      testDb.subAgentTask.findMany({ where: { sessionId, session: { userId } }, select: { id: true } }),
+      testDb.agentOutbox.findMany({ where: { aggregateId: sessionId }, select: { id: true, topic: true, payload: true } }),
+      testDb.submissionAttempt.count({ where: { OR: [{ userId, jobId }, ...(fill ? [{ receiptId: fill.approvalId }] : [])] } }),
+    ])
+    if (session ? session.userId !== userId || session.source !== "application_full_loop"
+      : task || turnRows.length || childRows.length || outboxes.length) throw new Error("reviewed_pre_intent_cleanup_scope_invalid")
+    if (fill && (task?.id !== fill.applicationTaskId || task.fillTurnId !== fill.fillTurnId)) {
+      throw new Error("reviewed_pre_intent_cleanup_task_unbound")
+    }
+    if (attempts !== 0) throw new Error("reviewed_pre_intent_cleanup_submission_present")
+    for (const { topic, payload } of outboxes) {
+      if (topic !== "application.submit.dispatch") continue
+      const intent = jsonRecord(payload)
+      if (!fill || !task?.workerTaskId || intent?.userId !== userId || intent.sessionId !== sessionId || intent.jobId !== jobId
+        || intent.applicationTaskId !== task.id || intent.fillTurnId !== fill.fillTurnId || intent.receiptId !== fill.approvalId
+        || intent.workerTaskId !== task.workerTaskId || intent.operation !== "submit") {
+        throw new Error("reviewed_pre_intent_cleanup_intent_unbound")
+      }
+    }
+
+    const deadline = Date.now() + 20_000
+    if (!await queueOperationBeforeDeadline(queue, () => queue.isPaused(), deadline)) {
+      throw new Error("reviewed_pre_intent_cleanup_dequeue_active")
+    }
+    type QueueJob = { id?: string; data: unknown }
+    const turnIds = new Set(turnRows.map(row => row.id)), childIds = new Set(childRows.map(row => row.id))
+    const sameSession = (job: QueueJob) => jsonString(job.data, "sessionId") === sessionId
+    const targets = [
+      { target: queue, match: (job: QueueJob) => sameSession(job) || Boolean(task && (job.id === task.workerTaskId
+        || jsonString(job.data, "applicationTaskId") === task.id)) },
+      { target: turns, match: (job: QueueJob) => sameSession(job) || turnIds.has(jsonString(job.data, "turnId") ?? "") },
+      { target: subagents, match: (job: QueueJob) => sameSession(job) || childIds.has(jsonString(job.data, "taskId") ?? "") },
+    ]
+    const removed = await Promise.allSettled(targets.map(async ({ target, match }) => {
+      await removeScopedQueueJobs(target, match, deadline)
+      const remaining = await queueOperationBeforeDeadline(target, () => target.getJobs(ALL_QUEUE_STATES, 0, -1), deadline)
+      if (remaining.some(match)) throw new Error("reviewed_pre_intent_cleanup_queue_not_empty")
+    }))
+    if (removed.some(result => result.status === "rejected")) throw new Error("reviewed_pre_intent_cleanup_queue_unverified")
+
+    // Removing the owned Session prevents the next fixture's scanner from re-creating its Turn dispatches.
+    await testDb.$transaction(async tx => {
+      const taskDelete = await tx.applicationTask.deleteMany({ where: scope })
+      if (taskDelete.count !== Number(task !== null)) throw new Error("reviewed_pre_intent_cleanup_task_changed")
+      const sessionDelete = await tx.agentSession.deleteMany({ where: { id: sessionId, userId, source: "application_full_loop" } })
+      if (sessionDelete.count !== Number(session !== null)) throw new Error("reviewed_pre_intent_cleanup_session_changed")
+      const outboxDelete = await tx.agentOutbox.deleteMany({ where: { aggregateId: sessionId, id: { in: outboxes.map(row => row.id) } } })
+      if (outboxDelete.count !== outboxes.length || await tx.agentOutbox.count({ where: { aggregateId: sessionId } }) !== 0) {
+        throw new Error("reviewed_pre_intent_cleanup_outbox_changed")
+      }
+    })
+  }
+
+  it("completes the original reviewed Fill before creating its approved submit intent", async () => {
     const queue = applyQueue
     if (!queue) throw new Error("reviewed_pre_intent_queue_unavailable")
     await stopFixture(worker)
     const wasPaused = await queue.isPaused()
     await queue.pause()
-    let preIntentWorker: Child | undefined
+    const firstScope = reviewedScopes.length
     let fill: ReviewedFillWitness | undefined
     let approvalRequest: Promise<number | "route_error"> | undefined
+    let closeWakeups: (() => Promise<void>) | undefined
     let release = () => {}
     let restoreSpy = () => {}
-    let cleanupStarted = false
+    let witnessFailed = false
     const submitGate = new Promise<void>(resolve => { release = resolve })
-    onTestFinished(async () => {
-      cleanupStarted = true
-      release()
+    try {
+      const preIntentWorker = spawnFixture("reviewed-pre-intent-worker")
+      worker = preIntentWorker
+      await waitLine(preIntentWorker, "WORKER_READY", 90_000)
+      fill = await witnessReviewedFill("pre-intent", stop => { closeWakeups = stop })
+      const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, fillerTaskId, fillerAttemptCount } = fill
+      const pending = await pollReviewed("reviewed_pre_intent_waiting_fill_missing", () => testDb.agentTurn.findFirst({
+        where: { id: fillTurnId, userId, sessionId, status: "waiting_for_approval", leaseOwnerId: null, leaseExpiresAt: null },
+        select: { rootTaskId: true, finalResponse: true, leaseVersion: true },
+      }), 30_000)
+      const { rootTaskId } = pending
+      if (!rootTaskId || pending.finalResponse !== null) throw new Error("reviewed_pre_intent_original_fill_missing")
+      const before = await pollReviewed("reviewed_pre_intent_filler_completion_missing", async () => {
+        const snapshot = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
+        return snapshot.fillers[0]?.status === "completed" ? snapshot : null
+      }, 30_000)
+      expect(before.fillers).toHaveLength(1)
+      const filler = before.fillers[0]!
+      expect(filler.id === fillerTaskId && filler.parentTaskId === rootTaskId && filler.rootTaskId === rootTaskId, "original filler binding").toBe(true)
+      expect(filler.taskType === "application_fill_for_review" && filler.status === "completed" && filler.completedAt instanceof Date
+        && filler.attemptCount === fillerAttemptCount && filler.leaseOwner === null && filler.leaseExpiresAt === null
+        && filler.interruptRequestedAt === null && jsonRecord(filler.result)?.status === "filled_for_user_review",
+      "original filler completed and released its lease").toBe(true)
+      expect(before.steps.length).toBeGreaterThan(0)
+      const browserBefore = await requestFixtureStats()
+
+      const [autoApply, { GET }, { POST }] = await Promise.all([
+        import("@/lib/auto-apply"),
+        import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route"),
+        import("@/app/api/agent/sessions/[id]/actions/route"),
+      ])
+      const token = await signedBearer(userId), prefix = "/api/agent/sessions/" + sessionId
+      const receipt = await GET(apiRequest(prefix + "/approvals/" + approvalId, token, "GET"), {
+        params: Promise.resolve({ id: sessionId, approvalId }),
+      })
+      expect(receipt.status).toBe(200)
+      const nonce = jsonString(await jsonResponse(receipt), "receiptNonce")
+      if (!nonce) throw new Error("reviewed_pre_intent_submit_nonce_unavailable")
+      if (exited(preIntentWorker)) throw new Error("reviewed_pre_intent_worker_inactive")
+
+      const queueApplication = autoApply.queueAutonomousApplication
+      let parkedCalls = 0
+      const spy = vi.spyOn(autoApply, "queueAutonomousApplication").mockImplementation(async input => {
+        if (input.applicationTaskId === applicationTaskId && input.userId === userId && input.sessionId === sessionId
+          && input.jobId === jobId && input.approvalId === approvalId && !input.replayOnly) {
+          parkedCalls += 1
+          await submitGate
+        }
+        return queueApplication(input)
+      })
+      restoreSpy = () => { spy.mockRestore() }
+      let approvalStatus: number | "route_error" | undefined
+      approvalRequest = POST(apiRequest(prefix + "/actions", token, "POST", {
+        type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
+      }), { params: Promise.resolve({ id: sessionId }) }).then(response => response.status, () => "route_error" as const).then(status => {
+        approvalStatus = status
+        return status
+      })
+
+      await pollReviewed("reviewed_pre_intent_submit_entry_timeout", async () => {
+        if (approvalStatus !== undefined) throw new Error("reviewed_pre_intent_submit_entry_not_reached: " + approvalStatus)
+        return parkedCalls > 0 ? true : null
+      }, 30_000)
+      await assertReviewedPreIntent(fill, browserBefore)
+      await assertReviewedPreIntentTerminal(fill, rootTaskId, pending.leaseVersion, before)
+      await assertReviewedPreIntent(fill, browserBefore)
+      expect(parkedCalls).toBe(1)
+      expect(approvalStatus).toBeUndefined()
+    } catch (error) {
+      witnessFailed = true
+      throw error
+    } finally {
+      let cleanupStage = "publisher"
+      let cleanupFailure: string | undefined
       let status: number | "route_error" | undefined
       try {
-        if (approvalRequest) status = await beforeDeadline(() => approvalRequest!, Date.now() + 20_000)
-      } finally {
-        restoreSpy()
-        await stopFixture(preIntentWorker)
+        try {
+          const publisherFixture = worker
+          await stopFixture(publisherFixture)
+          if (publisherFixture && publisherFixture.exitCode !== 0) throw new Error("reviewed_pre_intent_publisher_shutdown_unconfirmed")
+          await closeWakeups?.()
+        } finally {
+          release()
+          try {
+            if (approvalRequest) status = await beforeDeadline(() => approvalRequest!, Date.now() + 20_000)
+          } catch (error) {
+            cleanupStage = "approval_release"
+            throw error
+          } finally {
+            restoreSpy()
+          }
+        }
+        cleanupStage = "scoped_work"
+        const scopes = reviewedScopes.slice(firstScope)
+        const scope = scopes[0]
+        if (scopes.length > 1 || (scope && scope.userId !== preIntentCandidate.userId)
+          || (fill && (!scope || scope.userId !== fill.userId || scope.sessionId !== fill.sessionId || scope.jobId !== fill.jobId))) {
+          throw new Error("reviewed_pre_intent_cleanup_scope_invalid")
+        }
+        if (scope) await clearReviewedPreIntentWork(queue, scope, fill)
+        cleanupStage = "dequeue"
+        if (!wasPaused) await queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 20_000)
+        if (status !== undefined && status !== 200) cleanupFailure = "reviewed_pre_intent_submit_release_failed: " + status
+      } catch {
+        cleanupFailure = "reviewed_pre_intent_cleanup_" + cleanupStage + "_failed"
       }
-      // The publisher is closed. Remove only this disposable scenario's intent and queued work before restoring dequeue.
-      if (fill) {
-        const { userId, sessionId, jobId, applicationTaskId, approvalId } = fill
-        const task = await testDb.applicationTask.findFirst({ where: { id: applicationTaskId, userId, sessionId, jobId }, select: { workerTaskId: true } })
-        await testDb.agentOutbox.deleteMany({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" } })
-        await removeScopedQueueJobs(queue, job => (task?.workerTaskId != null && job.id === task.workerTaskId)
-          || jsonString(job.data, "applicationTaskId") === applicationTaskId, Date.now() + 20_000)
-        expect(await testDb.submissionAttempt.count({ where: { OR: [{ receiptId: approvalId }, { userId, jobId }] } })).toBe(0)
+      if (cleanupFailure) {
+        if (!witnessFailed) throw new Error(cleanupFailure)
+        console.error(cleanupFailure)
       }
-      if (!wasPaused) await queue.resume()
-      if (status !== undefined && status !== 200) throw new Error("reviewed_pre_intent_submit_release_failed: " + status)
-    })
-
-    preIntentWorker = spawnFixture("reviewed-pre-intent-worker")
-    worker = preIntentWorker
-    await waitLine(preIntentWorker, "WORKER_READY", 90_000)
-    fill = await witnessReviewedFill("pre-intent", onTestFinished)
-    const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, fillerTaskId, fillerAttemptCount } = fill
-    const pending = await pollReviewed("reviewed_pre_intent_waiting_fill_missing", () => testDb.agentTurn.findFirst({
-      where: { id: fillTurnId, userId, sessionId, status: "waiting_for_approval", leaseOwnerId: null, leaseExpiresAt: null },
-      select: { rootTaskId: true, finalResponse: true, leaseVersion: true },
-    }), 30_000)
-    const { rootTaskId } = pending
-    if (!rootTaskId || pending.finalResponse !== null) throw new Error("reviewed_pre_intent_original_fill_missing")
-    const before = await pollReviewed("reviewed_pre_intent_filler_completion_missing", async () => {
-      const snapshot = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
-      return snapshot.fillers[0]?.status === "completed" ? snapshot : null
-    }, 30_000)
-    expect(before.fillers).toHaveLength(1)
-    const filler = before.fillers[0]!
-    expect(filler.id === fillerTaskId && filler.parentTaskId === rootTaskId && filler.rootTaskId === rootTaskId, "original filler binding").toBe(true)
-    expect(filler.taskType === "application_fill_for_review" && filler.status === "completed" && filler.completedAt instanceof Date
-      && filler.attemptCount === fillerAttemptCount && filler.leaseOwner === null && filler.leaseExpiresAt === null
-      && filler.interruptRequestedAt === null && jsonRecord(filler.result)?.status === "filled_for_user_review",
-    "original filler completed and released its lease").toBe(true)
-    expect(before.steps.length).toBeGreaterThan(0)
-    const browserBefore = await requestFixtureStats()
-
-    const [autoApply, { GET }, { POST }] = await Promise.all([
-      import("@/lib/auto-apply"),
-      import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route"),
-      import("@/app/api/agent/sessions/[id]/actions/route"),
-    ])
-    const token = await signedBearer(userId), prefix = "/api/agent/sessions/" + sessionId
-    const receipt = await GET(apiRequest(prefix + "/approvals/" + approvalId, token, "GET"), {
-      params: Promise.resolve({ id: sessionId, approvalId }),
-    })
-    expect(receipt.status).toBe(200)
-    const nonce = jsonString(await jsonResponse(receipt), "receiptNonce")
-    if (!nonce) throw new Error("reviewed_pre_intent_submit_nonce_unavailable")
-    if (cleanupStarted || exited(preIntentWorker)) throw new Error("reviewed_pre_intent_worker_inactive")
-
-    const queueApplication = autoApply.queueAutonomousApplication
-    let parkedCalls = 0
-    const spy = vi.spyOn(autoApply, "queueAutonomousApplication").mockImplementation(async input => {
-      if (input.applicationTaskId === applicationTaskId && input.userId === userId && input.sessionId === sessionId
-        && input.jobId === jobId && input.approvalId === approvalId && !input.replayOnly) {
-        parkedCalls += 1
-        await submitGate
-      }
-      return queueApplication(input)
-    })
-    restoreSpy = () => { spy.mockRestore() }
-    let approvalStatus: number | "route_error" | undefined
-    approvalRequest = POST(apiRequest(prefix + "/actions", token, "POST", {
-      type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
-    }), { params: Promise.resolve({ id: sessionId }) }).then(response => response.status, () => "route_error" as const).then(status => {
-      approvalStatus = status
-      return status
-    })
-
-    await pollReviewed("reviewed_pre_intent_submit_entry_timeout", async () => {
-      if (approvalStatus !== undefined) throw new Error("reviewed_pre_intent_submit_entry_not_reached: " + approvalStatus)
-      return parkedCalls > 0 ? true : null
-    }, 30_000)
-    await assertReviewedPreIntent(fill, browserBefore)
-    await assertReviewedPreIntentTerminal(fill, rootTaskId, pending.leaseVersion, before)
-    await assertReviewedPreIntent(fill, browserBefore)
-    expect(parkedCalls).toBe(1)
-    expect(approvalStatus).toBeUndefined()
+    }
   }, 300_000)
 
   let reviewedBrowserContained = false
