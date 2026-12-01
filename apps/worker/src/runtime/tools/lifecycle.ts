@@ -1,5 +1,7 @@
 import {
   schemaVersion,
+  type PolicyRole,
+  type TenantScope,
   type ToolCallItem,
   type ToolResultItem,
 } from "@jobcopilot/agent-protocol"
@@ -13,6 +15,7 @@ import { hasNativeCoordinationEnvelope, prepareResolvedOwnerWaitLifecycleOutput,
 import { prepareScoutDelegateLifecycleOutput } from "./scout-delegate-output-redaction.js"
 import { prepareScoutResultsOutput } from "./scout-results-output-redaction.js"
 import { prepareTaskGraphRetirementLifecycleOutput } from "./task-graph-retirement-output-redaction.js"
+import { bindScoutJobSourceProof, captureScoutJobSourceProof, rememberScoutJobSourceRequest } from "./job-source-proof.js"
 import { ToolExecutionError, type ToolLifecycleFailure, type ToolLifecyclePayload } from "./types.js"
 import { isTaskGraphResultPageLike, prepareAgentListLifecycleInput, prepareTaskGraphResultPageOutput } from "./task-graph-result-page-redaction.js"
 import { prepareAgentListLifecycleOutput } from "./agent-list-output-redaction.js"
@@ -68,6 +71,7 @@ export class ToolLifecycle {
   }
   async started(call: LifecycleCall, input: unknown): Promise<void> {
     const timestamp = this.now()
+    rememberScoutJobSourceRequest(call, input, this.options.resolveOwner)
     const listInput = call.toolName === "agent.list" ? prepareAgentListLifecycleInput(input, this.maxEventBytes) : null
     if (listInput?.pageRequest) this.pageCalls.add(call.id)
     else this.pageCalls.delete(call.id)
@@ -116,6 +120,7 @@ export class ToolLifecycle {
   }
   private async result(call: LifecycleCall, phase: "completed" | "failed" | "cancelled", errorCode: string | null, output: unknown, signal?: AbortSignal, diagnostic?: { detail: unknown }): Promise<unknown> {
     const timestamp = this.now()
+    const sourceProof = captureScoutJobSourceProof(call, phase === "completed" ? output ?? null : null, this.options.resolveOwner)
     const pageCall = this.pageCalls.delete(call.id)
     const discoveryObservation = { output: output ?? null }
     const safeOutput = phase === "completed"
@@ -139,6 +144,7 @@ export class ToolLifecycle {
     }
     if (phase === "completed" && signal?.aborted) throw new ToolExecutionError("cancelled", "Tool execution was interrupted")
     await this.append({ phase, eventType: phase === "completed" ? "tool_call.completed" : "tool_call.failed", item, payload: this.payload(call, phase, { ...(phase === "completed" ? {} : { failureKind: diagnostic ? "diagnostic" : "safe_output" }), ...(diagnostic ? { failureDetail: safeFailureDetail } : {}), output: safeOutput, errorCode }) })
+    if (phase === "completed" && sourceProof) bindScoutJobSourceProof(safeOutput, call, sourceProof)
     this.inputs.delete(call.id)
     this.observeDiscoveryAttempt({ call, phase, output: phase === "completed" ? discoveryObservation.output : diagnostic?.detail ?? output ?? null })
     return safeOutput
@@ -237,13 +243,5 @@ export class ToolLifecycle {
   }
 }
 
-export interface LifecycleCall {
-  readonly id: string
-  readonly toolName: string
-  readonly toolVersion: string
-  readonly sessionId: string
-  readonly turnId: string
-  readonly stepId: string
-  readonly taskId?: string
-  readonly rootTaskId?: string
-}
+export type LifecycleCall = Readonly<{ id: string; toolName: string; toolVersion: string; scope?: Pick<TenantScope, "userId">
+  sessionId: string; turnId: string; stepId: string; taskId?: string; rootTaskId?: string; actorRole?: PolicyRole }>
