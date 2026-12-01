@@ -183,7 +183,8 @@ afterEach(async () => {
 
 describe("guarded completed Fill fixture controller", () => {
   it.each(["stop-first", "grant-first"] as const)("runs the exact paused intent through the %s barrier once", async order => {
-    const test = fixture(order), { controller } = test
+    const observeMilestone = vi.fn()
+    const test = fixture(order, { observeMilestone }), { controller } = test
     const phase = order === "stop-first" ? COMPLETED_FILL_STOP_FIRST_ARMED : COMPLETED_FILL_GRANT_FIRST_ACK_HELD
     const wrong = order === "stop-first" ? COMPLETED_FILL_GRANT_FIRST_ACK_HELD : COMPLETED_FILL_STOP_FIRST_ARMED
     await expect(controller.waitForPhase()).rejects.toThrow(phaseError)
@@ -197,7 +198,9 @@ describe("guarded completed Fill fixture controller", () => {
     expect(mocks.query.mock.calls.at(1)).toEqual(["SELECT set_config($1, $2, true)", ["app.user_id", userId]])
     expect(mocks.query.mock.calls.at(-1)).toEqual(["ROLLBACK"])
     expect(mocks.release.mock.invocationCallOrder[0]).toBeLessThan(test.worker.run.mock.invocationCallOrder[0]!)
-    expect(mocks.execute).toHaveBeenCalledExactlyOnceWith({ target, signal: expect.any(AbortSignal), prepareTransport: expect.any(Function), afterArmed: expect.any(Function) })
+    expect(mocks.execute).toHaveBeenCalledExactlyOnceWith({ target, signal: expect.any(AbortSignal),
+      prepareTransport: expect.any(Function), afterArmed: expect.any(Function), observeMilestone })
+    expect(observeMilestone).not.toHaveBeenCalled()
     expect(mocks.provision).not.toHaveBeenCalled()
     expect(test.queue.applyQueue.resume).not.toHaveBeenCalled()
     expect(test.queue.applyQueue.add).not.toHaveBeenCalled()
@@ -220,6 +223,7 @@ describe("guarded completed Fill fixture controller", () => {
       expect(reachedAck).toHaveBeenCalledExactlyOnceWith(COMPLETED_FILL_GRANT_FIRST_ACK_HELD)
     }
     await expect(controller.waitForPhase(phase)).resolves.toBe(phase)
+    expect(observeMilestone.mock.calls).toEqual([["transport_ready"], ["arm_committed"]])
     expect(test.report.mock.calls).toEqual(order === "stop-first" ? [[phase]] : [[COMPLETED_FILL_GRANT_FIRST_ARMED], [phase]])
     expect(mocks.provision).toHaveBeenCalledExactlyOnceWith({ socketPath, ca, resumePath: facts.resumeTempPath, expectedFirstName: facts.firstName, report: expect.any(Function) })
     expect(test.originalPreparation).toHaveBeenCalledExactlyOnceWith(page, intent, token)

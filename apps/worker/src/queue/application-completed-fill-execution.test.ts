@@ -18,8 +18,12 @@ const mocks = vi.hoisted(() => {
 vi.mock("../db/apply-results.js", () => ({ getPool: mocks.getPool }))
 vi.mock("../db/application-completed-fill-stop-outcome.js", () => ({ settleCompletedFillSubmissionStop: mocks.settleStop }))
 vi.mock("../db/application-completed-fill-submit-outcome.js", () => ({ settleCompletedFillSubmissionOutcome: mocks.settleOutcome }))
-vi.mock("./application-completed-fill-runner.js", () => ({ prepareCompletedFillWorkerContext: mocks.prepare }))
+vi.mock("./application-completed-fill-runner.js", async original => ({
+  ...await original<typeof import("./application-completed-fill-runner.js")>(), prepareCompletedFillWorkerContext: mocks.prepare,
+}))
 vi.mock("./apply-browser-session.js", () => ({ runCompletedFillBrowserSession: mocks.browser }))
+vi.mock("../rate-limit.js", () => ({ checkRateLimit: vi.fn() }))
+vi.mock("./apply-job-finalization.js", () => ({ createApplyJobFinalization: vi.fn() }))
 
 const targetIdentity = {
   userId: "owner", jobId: "fixture-job", applicationTaskId: "application", sessionId: "session", fillTurnId: "fill", receiptId: "approval",
@@ -110,7 +114,7 @@ describe("private completed Fill Worker execution", () => {
     const running = test.onReady()
     void running.then(terminal)
     await entering.promise
-    expect(mocks.prepare).toHaveBeenCalledExactlyOnceWith(scope, undefined)
+    expect(mocks.prepare).toHaveBeenCalledExactlyOnceWith(scope, undefined, undefined)
     expect(mocks.prepare.mock.calls[0]?.[0]).toBe(scope)
     expect(mocks.browser).toHaveBeenCalledExactlyOnceWith(test.context, {
       scope, completedFillBinding: test.completedFillBinding, prepareTransport: expect.any(Function), afterArmed: test.options.afterArmed,
@@ -166,14 +170,27 @@ describe("private completed Fill Worker execution", () => {
     },
   )
 
+  it("observes actual staged browser entry without waiting for the observer", async () => {
+    const observeMilestone = vi.fn(() => new Promise<void>(() => undefined))
+    const test = fixture({ target, prepareTransport: vi.fn(), observeMilestone })
+    await expect(test.onReady()).resolves.toBeUndefined()
+    expect(mocks.prepare).toHaveBeenCalledExactlyOnceWith(scope, undefined, observeMilestone)
+    expect(observeMilestone.mock.calls).toEqual([["browser_entered"]])
+    expect(mocks.browser).toHaveBeenCalledOnce()
+    expect(test.execution.readDisposition()).toEqual(submitted)
+    expect(test.dispose).toHaveBeenCalledOnce()
+  })
+
   it("settles only uncertainty for confirmed-claim setup failure and opens no browser", async () => {
-    const test = fixture()
+    const observeMilestone = vi.fn()
+    const test = fixture({ target, prepareTransport: vi.fn(), observeMilestone })
     mocks.prepare.mockResolvedValueOnce({ kind: "post_claim_unavailable", claim: {
       scope, completedFillBinding: test.completedFillBinding,
     } } satisfies CompletedFillWorkerPreparation)
     mocks.settleOutcome.mockResolvedValueOnce(uncertainty)
     await expect(test.onReady()).resolves.toBeUndefined()
     expect(mocks.browser).not.toHaveBeenCalled()
+    expect(observeMilestone).not.toHaveBeenCalled()
     expect(test.dispose).not.toHaveBeenCalled()
     expect(mocks.settleStop).not.toHaveBeenCalled()
     expect(mocks.settleOutcome).toHaveBeenCalledExactlyOnceWith(mocks.pool, scope, test.completedFillBinding, UNVERIFIED_COMPLETED_FILL_BROWSER)
@@ -310,7 +327,7 @@ describe("staged cancellation and failure containment", () => {
     const reason = new Error("fixture cancellation")
     host.abort(reason)
     await expect(cancelled.promise).resolves.toBe(reason)
-    expect(mocks.prepare).toHaveBeenCalledExactlyOnceWith(scope, host.signal)
+    expect(mocks.prepare).toHaveBeenCalledExactlyOnceWith(scope, host.signal, undefined)
     expect(test.execution.readDisposition()).toBeNull()
     expect(mocks.settleOutcome).not.toHaveBeenCalled()
     expect(test.dispose).not.toHaveBeenCalled()

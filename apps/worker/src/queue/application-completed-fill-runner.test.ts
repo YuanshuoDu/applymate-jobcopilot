@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
 import type { TaskContext } from "../db/load-task-context.js"
 import { createCompletedFillAdmission, createCompletedFillJobProcessor } from "./application-completed-fill-admission.js"
-import { prepareCompletedFillWorkerContext, type CompletedFillWorkerPreparation } from "./application-completed-fill-runner.js"
+import { prepareCompletedFillWorkerContext, type CompletedFillMilestoneObserver, type CompletedFillWorkerPreparation } from "./application-completed-fill-runner.js"
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 
 const mocks = vi.hoisted(() => {
@@ -51,7 +51,7 @@ const preClaimUnavailable = { kind: "pre_claim_unavailable" }
 const handoffFailure = { name: "UnrecoverableError", message: "completed_fill_handoff_failed" }
 
 function bind(
-  onReady?: (scope: Readonly<ApplicationSubmissionStartScope>) => Promise<void>,
+  onReady?: (scope: Readonly<ApplicationSubmissionStartScope>) => Promise<void>, observeMilestone?: CompletedFillMilestoneObserver,
 ) {
   const isQueuePaused = vi.fn(async () => false)
   const worker = new AbortController()
@@ -62,7 +62,7 @@ function bind(
   const admission = createCompletedFillAdmission({ target, async onReady(scope) {
     originalScope = scope
     if (onReady) await onReady(scope)
-    else outcome = await prepareCompletedFillWorkerContext(scope)
+    else outcome = await prepareCompletedFillWorkerContext(scope, undefined, observeMilestone)
   } })
   const processor = createCompletedFillJobProcessor(admission, isQueuePaused)
   return {
@@ -85,6 +85,22 @@ beforeEach(() => {
 })
 
 describe("private completed Fill Worker preparation", () => {
+  it.each(["throws", "rejects", "stays pending"] as const)("keeps ordered proven milestones when the observer %s", async fault => {
+    const observe = vi.fn<CompletedFillMilestoneObserver>(() => {
+      if (fault === "throws") throw new Error("private observer failure")
+      if (fault === "rejects") return Promise.reject(new Error("private observer failure"))
+      return new Promise<void>(() => undefined)
+    })
+    const test = bind(undefined, observe)
+    await expect(test.run()).resolves.toBeUndefined()
+    const result = test.outcome()
+    expect(result?.kind).toBe("ready")
+    if (result?.kind === "ready") result.dispose()
+    expect(observe.mock.calls.flat()).toEqual([
+      "claim_confirmed", "binding_and_queue_checked", "materials_loaded", "policy_allowed", "context_ready",
+    ])
+  })
+
   it("builds the canonical context from the real one-use queue handoff", async () => {
     const test = bind(async scope => {
       await expect(prepareCompletedFillWorkerContext({ ...scope })).resolves.toEqual(preClaimUnavailable)
@@ -131,7 +147,8 @@ describe("private completed Fill Worker preparation", () => {
 
   it.each(["ambiguous", "rolled back"] as const)("reports unavailable before transfer when the claim commit is %s", async fault => {
     let commits = 0
-    const test = bind()
+    const observe = vi.fn<CompletedFillMilestoneObserver>()
+    const test = bind(undefined, observe)
     mocks.client.query.mockImplementation(async (sql: string) => {
       if (sql === "COMMIT" && ++commits === 2) {
         if (fault === "ambiguous") throw new Error("fixture commit acknowledgement lost")
@@ -141,6 +158,7 @@ describe("private completed Fill Worker preparation", () => {
     })
     await expect(test.run()).rejects.toMatchObject(handoffFailure)
     expect(test.outcome()).toEqual(preClaimUnavailable)
+    expect(observe).not.toHaveBeenCalled()
     expect(mocks.claim).toHaveBeenCalledOnce()
     expect(mocks.load).not.toHaveBeenCalled()
     expect(mocks.lifecycle).not.toHaveBeenCalled()
@@ -173,7 +191,8 @@ describe("private completed Fill Worker preparation", () => {
 
   it.each(["paused", "loader error", "destination moved", "approved resume missing", "policy denied", "unsupported flow", "persisted attempt changed"] as const)(
     "returns the exact committed claim without a browser context when %s", async fault => {
-      const test = bind()
+      const observe = vi.fn<CompletedFillMilestoneObserver>()
+      const test = bind(undefined, observe)
       if (fault === "paused") test.isQueuePaused.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
       if (fault === "loader error") mocks.load.mockRejectedValueOnce(new Error("fixture loader failed"))
       if (fault === "destination moved") mocks.load.mockResolvedValueOnce({ ...reviewedTask, applyUrl: applyUrl + "/changed" })
@@ -184,6 +203,9 @@ describe("private completed Fill Worker preparation", () => {
       await expect(test.run()).resolves.toBeUndefined()
       const result = test.outcome()
       expect(result?.kind).toBe("post_claim_unavailable")
+      const last = fault === "paused" ? "claim_confirmed" : fault === "persisted attempt changed" ? "policy_allowed"
+        : fault === "policy denied" || fault === "unsupported flow" ? "materials_loaded" : "binding_and_queue_checked"
+      expect(observe.mock.calls.at(-1)).toEqual([last])
       if (result?.kind !== "post_claim_unavailable") return
       expect(result.claim.scope).toBe(test.scope())
       expect(result.claim.completedFillBinding).toBe(mocks.postClaim.mock.calls[0]?.[3])

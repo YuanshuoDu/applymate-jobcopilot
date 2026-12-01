@@ -13,7 +13,8 @@ type Environment = Readonly<{ userId: string; socketPath: string; ca: Buffer }>
 type Queue = { applyQueue: { isPaused(): Promise<boolean> }; applyWorker: { opts: { autorun: boolean }; isRunning(): boolean } }
 type WorkerFixtureControl = Readonly<{ waitForParent(input: TestParent, onWakeup: (command: WakeupCommand) => void): Promise<void>;
   close(): Promise<CloseResult> }>
-type ControllerInput = Readonly<{ queue: Queue; order: Order; coordinates: StopCoordinates; socketPath: string; ca: Buffer; report(marker: string): void }>
+type ControllerInput = Readonly<{ queue: Queue; order: Order; coordinates: StopCoordinates; socketPath: string; ca: Buffer;
+  report(marker: string): void; observeMilestone(milestone: string): void }>
 type Controller = Readonly<{ start(): Promise<void>; release(marker: string): boolean;
   waitForSettlement(): Promise<Readonly<{ state: string; written?: boolean }>>; close(): Promise<CloseResult> }>
 const createControl = createCompletedFillStopFixtureControl as (input: { queue: Queue; environment: Environment;
@@ -94,7 +95,8 @@ async function fixture() {
   ownedControls.push(control)
   const parentTerminated = control.waitForParent(parent, wakeups)
   const fromController = (marker: string) => mocks.createController.mock.calls[0]![0].report(marker)
-  return { queue, control, parent, wakeups, parentTerminated, controller, settlement, report, ready, aborted, terminal, fromController }
+  const observeMilestone = (milestone: string) => mocks.createController.mock.calls[0]![0].observeMilestone(milestone)
+  return { queue, control, parent, wakeups, parentTerminated, controller, settlement, report, ready, aborted, terminal, fromController, observeMilestone }
 }
 
 beforeEach(() => {
@@ -158,7 +160,7 @@ describe("bounded one-shot controller commands on the parent pipe", () => {
     parent.emit("data", command.slice(17) + "\r\n")
     await test.ready.promise
     expect(mocks.createController).toHaveBeenCalledExactlyOnceWith({ order, coordinates, queue: test.queue, ca,
-      socketPath: `${socket}.rs`, report: expect.any(Function) })
+      socketPath: `${socket}.rs`, report: expect.any(Function), observeMilestone: expect.any(Function) })
     expect(Object.isFrozen(mocks.createController.mock.calls[0]![0].coordinates)).toBe(true)
     expect(controller.start).toHaveBeenCalledOnce()
     expect(controller.release).not.toHaveBeenCalled()
@@ -192,6 +194,25 @@ describe("bounded one-shot controller commands on the parent pipe", () => {
     await expect(test.control.close()).resolves.toBe("closed")
     expect(controller.close).toHaveBeenCalledOnce()
     expect(test.report.mock.calls).toEqual([[readyMarker], ...phases.map(phase => [phase]), [settledMarker(state)]])
+  })
+
+  it("forwards a bounded closed milestone trace without granting release authority", async () => {
+    const test = await fixture()
+    test.parent.send(arm("stop-first"))
+    await test.ready.promise
+    const stages = ["claim_confirmed", "binding_and_queue_checked", "materials_loaded", "policy_allowed",
+      "context_ready", "browser_entered", "transport_ready", "arm_committed"]
+    const marker = (stage: string) => `COMPLETED_FILL_WORKER_MILESTONE ${stage}`
+    test.fromController(marker("claim_confirmed"))
+    test.observeMilestone("private data")
+    for (const stage of [...stages, "claim_confirmed", "materials_loaded"]) test.observeMilestone(stage)
+    test.parent.send(release(armedStop))
+    expect(test.controller.release).not.toHaveBeenCalled()
+    test.settlement.resolve({ state: "submission_uncertain", written: true })
+    await test.terminal.promise
+    test.observeMilestone("arm_committed")
+    expect(test.report.mock.calls.flat()).toEqual([readyMarker, ...stages.map(marker),
+      marker("claim_confirmed"), settledMarker("submission_uncertain")])
   })
 
   it("discards malformed, foreign, duplicated, extended and oversized commands before selecting the intent", async () => {

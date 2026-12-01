@@ -15,6 +15,8 @@ const ABORTED = "COMPLETED_FILL_CONTROLLER_ABORTED"
 const COORDINATES = ["userId", "sessionId", "jobId", "applicationTaskId", "fillTurnId", "approvalId", "rootTaskId"]
 const TRANSPORT = new Set(["REVIEWED_MULTIPART_CAPTURE bound", "REVIEWED_MULTIPART_START_ACKNOWLEDGED",
   "REVIEWED_MULTIPART_RECEIPT_OBSERVING", "REVIEWED_MULTIPART_RECEIPT_VERIFIED"])
+const WORKER_MILESTONES = new Set(["claim_confirmed", "binding_and_queue_checked", "materials_loaded", "policy_allowed",
+  "context_ready", "browser_entered", "transport_ready", "arm_committed"])
 const SETTLEMENTS = new Set(["stopped", "submitted", "submission_uncertain", "pre_claim_unavailable",
   "stale_scope", "commit_uncertain", "unchanged", "unavailable"])
 
@@ -114,8 +116,14 @@ export async function createCompletedFillStopFixtureControl({ queue, environment
       if (stopping) return
       const phases = order === "stop-first" ? [COMPLETED_FILL_STOP_FIRST_ARMED]
         : [COMPLETED_FILL_GRANT_FIRST_ARMED, COMPLETED_FILL_GRANT_FIRST_ACK_HELD]
-      let nextPhase = 0
-      controller = createGuardedCompletedFillFixtureController({ queue, order, coordinates, ca, socketPath, report(marker) {
+      let nextPhase = 0, workerMilestones = 0
+      controller = createGuardedCompletedFillFixtureController({ queue, order, coordinates, ca, socketPath, observeMilestone(milestone) {
+        // Keep one extra known line so the receiver can detect a duplicate instead of trusting a truncated trace.
+        if (!ready || settled || aborted || stopping || !WORKER_MILESTONES.has(milestone)
+          || workerMilestones > WORKER_MILESTONES.size) return
+        workerMilestones += 1
+        return report(`COMPLETED_FILL_WORKER_MILESTONE ${milestone}`)
+      }, report(marker) {
         if (!ready || settled || aborted || stopping) return
         if (TRANSPORT.has(marker)) report(marker)
         else if (!pendingPhase && nextPhase < phases.length && marker === phases[nextPhase]) {

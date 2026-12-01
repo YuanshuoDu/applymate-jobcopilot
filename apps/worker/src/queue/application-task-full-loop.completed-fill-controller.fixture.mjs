@@ -38,7 +38,7 @@ function settlementFor(disposition) {
 
 /** Owns one guarded Apply Worker and its held transport. The fixture owner publishes and resumes the queue. */
 export function createGuardedCompletedFillFixtureController(options) {
-  const { order, queue, coordinates, socketPath, ca, report, signal } = options ?? {}
+  const { order, queue, coordinates, socketPath, ca, report, signal, observeMilestone } = options ?? {}
   const markers = order === "stop-first" ? [COMPLETED_FILL_STOP_FIRST_ARMED]
     : order === "grant-first" ? [COMPLETED_FILL_GRANT_FIRST_ARMED, COMPLETED_FILL_GRANT_FIRST_ACK_HELD] : []
   if (!markers.length || !queue || !coordinates || typeof report !== "function" || !Buffer.isBuffer(ca) || !ca.length
@@ -48,7 +48,7 @@ export function createGuardedCompletedFillFixtureController(options) {
   const lifetime = new AbortController()
   const interrupted = deferred(), settlement = deferred()
   const phases = new Map(markers.map(marker => [marker, deferred()]))
-  let startup, loop, worker, workerClose, active, barriers, timer, closing, pendingPhase
+  let startup, loop, worker, workerClose, active, barriers, timer, closing, pendingPhase, publishMilestone
   let started = false, transported = false, finished = false, nextPhase = 0
 
   function start() {
@@ -70,10 +70,13 @@ export function createGuardedCompletedFillFixtureController(options) {
       if (lifetime.signal.aborted) throw failure("binding")
       const target = await readTarget(scope, lifetime.signal)
       if (!target || lifetime.signal.aborted) throw failure("binding")
-      const { createCompletedFillExecution } = await import("./application-completed-fill-execution.js")
+      const [{ createCompletedFillExecution }, { observeCompletedFillMilestone }] = await Promise.all([
+        import("./application-completed-fill-execution.js"), import("./application-completed-fill-runner.js"),
+      ])
       if (lifetime.signal.aborted) throw failure("binding")
+      publishMilestone = milestone => observeCompletedFillMilestone(observeMilestone, milestone)
       const execution = createCompletedFillExecution({
-        target, signal: lifetime.signal, prepareTransport, afterArmed,
+        target, signal: lifetime.signal, prepareTransport, afterArmed, observeMilestone,
       })
       return { target, onReady(ready) {
         if (!started || active || lifetime.signal.aborted) return Promise.reject(failure("ready"))
@@ -107,10 +110,13 @@ export function createGuardedCompletedFillFixtureController(options) {
     barriers = createCompletedFillStopOrderBarriers({ order, prepareTransport: native,
       reportPhase: marker => reachPhase(marker, () => barriers.release(marker)),
     })
-    return barriers.prepareTransport(page, intent, attemptToken)
+    const adapter = await barriers.prepareTransport(page, intent, attemptToken)
+    if (adapter) publishMilestone?.("transport_ready")
+    return adapter
   }
 
   async function afterArmed(signal) {
+    publishMilestone?.("arm_committed")
     if (!barriers || signal.aborted || lifetime.signal.aborted) throw failure("phase")
     if (order === "stop-first") return barriers.afterArmed(signal)
 

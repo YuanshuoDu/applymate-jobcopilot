@@ -7,7 +7,7 @@ import { readCompletedFillSubmitReservationScope } from "../db/reviewed-applicat
 import { getPersonaValue } from "../flows/helpers.js"
 import type { CompletedFillClaimSettlement } from "./application-completed-fill-admission.js"
 import { UNVERIFIED_COMPLETED_FILL_BROWSER, type CompletedFillBrowserOptions, type CompletedFillBrowserResult } from "./application-completed-fill-browser.js"
-import { prepareCompletedFillWorkerContext } from "./application-completed-fill-runner.js"
+import { observeCompletedFillMilestone, prepareCompletedFillWorkerContext, type CompletedFillMilestoneObserver } from "./application-completed-fill-runner.js"
 import { matchesSubmitJobPayload, type SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 import { runCompletedFillBrowserSession } from "./apply-browser-session.js"
 import type { ApplyJobRunContext } from "./apply-job-runner.js"
@@ -16,6 +16,7 @@ type BrowserPrepareTransport = CompletedFillBrowserOptions["prepareTransport"]
 type ExecutionOptions = Readonly<{
   target: SubmitOutboxIntent
   signal?: AbortSignal
+  observeMilestone?: CompletedFillMilestoneObserver
   prepareTransport(
     ...input: [...Parameters<BrowserPrepareTransport>, facts: Readonly<{ resumeTempPath: string; firstName: string }>]
   ): ReturnType<BrowserPrepareTransport>
@@ -30,7 +31,7 @@ const preClaimUnavailable = { state: "pre_claim_unavailable" } as const
 
 /** Bind a single private admission callback to the fixture's persisted submit intent. */
 export function createCompletedFillExecution(options: ExecutionOptions) {
-  const { target, signal, prepareTransport, afterArmed } = options
+  const { target, signal, prepareTransport, afterArmed, observeMilestone } = options
   const boundTarget = Object.freeze({ ...target, submitPayload: Object.freeze({ ...target.submitPayload }) })
   const configured = matchesSubmitJobPayload(boundTarget.submitPayload, boundTarget) && boundTarget.submitPayload.dryRun !== true
     && typeof prepareTransport === "function" && (afterArmed === undefined || typeof afterArmed === "function")
@@ -61,7 +62,7 @@ export function createCompletedFillExecution(options: ExecutionOptions) {
   async function execute(scope: Readonly<ApplicationSubmissionStartScope>): Promise<ExecutionDisposition> {
     if (!configured || signal?.aborted) return preClaimUnavailable
     if (!matchesTargetScope(scope, boundTarget)) return staleScope
-    const preparation = await prepareCompletedFillWorkerContext(scope, signal)
+    const preparation = await prepareCompletedFillWorkerContext(scope, signal, observeMilestone)
     if (preparation.kind === "pre_claim_unavailable") return preClaimUnavailable
     if (preparation.kind === "post_claim_unavailable") {
       return exactClaim(preparation.claim, scope) ? settle(preparation.claim, UNVERIFIED_COMPLETED_FILL_BROWSER) : staleScope
@@ -80,10 +81,12 @@ export function createCompletedFillExecution(options: ExecutionOptions) {
           || task.resumeTempPath !== resumeTempPath || getPersonaValue(task.persona, "firstName") !== firstName) return null
         return prepareTransport(...input, facts)
       }
-      const result = cancelled() || context.state.stopController.signal.aborted
-        ? UNVERIFIED_COMPLETED_FILL_BROWSER
-        : await joinBrowserSession(context, { scope, completedFillBinding: claim.completedFillBinding,
+      let result: CompletedFillBrowserResult = UNVERIFIED_COMPLETED_FILL_BROWSER
+      if (!cancelled() && !context.state.stopController.signal.aborted) {
+        observeCompletedFillMilestone(observeMilestone, "browser_entered")
+        result = await joinBrowserSession(context, { scope, completedFillBinding: claim.completedFillBinding,
           prepareTransport: prepareExactTransport, afterArmed })
+      }
       if (!currentReadyContext()) return staleScope
       return await settle(claim, result)
     } finally {

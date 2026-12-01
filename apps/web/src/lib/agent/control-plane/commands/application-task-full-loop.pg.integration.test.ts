@@ -338,6 +338,9 @@ const completedFillStageMarkers = [
 ] as const
 type CompletedFillStageMarker = typeof completedFillStageMarkers[number]
 
+const completedFillWorkerMilestonePrefix = "COMPLETED_FILL_WORKER_MILESTONE"
+const completedFillWorkerMilestones = ["claim_confirmed", "binding_and_queue_checked", "materials_loaded", "policy_allowed",
+  "context_ready", "browser_entered", "transport_ready", "arm_committed"] as const
 const completedFillSettlementPrefix = "COMPLETED_FILL_STOP_SETTLED"
 const completedFillStopped = "COMPLETED_FILL_STOP_SETTLED stopped"
 const completedFillSubmitted = "COMPLETED_FILL_STOP_SETTLED submitted"
@@ -351,16 +354,27 @@ type CompletedFillMarkers = {
   controllerAborted: boolean
   runtimeError: boolean
   ackBeforeArm: boolean
+  workerMilestoneCount: number
+  workerMilestoneInvalid: boolean
 }
 
 function createCompletedFillMarkers(): CompletedFillMarkers {
-  return { stages: {}, settlement: null, controllerAborted: false, runtimeError: false, ackBeforeArm: false }
+  return { stages: {}, settlement: null, controllerAborted: false, runtimeError: false, ackBeforeArm: false,
+    workerMilestoneCount: 0, workerMilestoneInvalid: false }
 }
 
 function captureCompletedFillMarker(markers: CompletedFillMarkers, line: string, stdout: boolean): void {
   if (line === "COMPLETED_FILL_CONTROLLER_ABORTED") { markers.controllerAborted = true; return }
   if (line === "COMPLETED_FILL_RUNTIME_ERROR") { markers.runtimeError = true; return }
   if (!stdout) return
+
+  if (line === completedFillWorkerMilestonePrefix || line.startsWith(completedFillWorkerMilestonePrefix + " ")) {
+    if (markers.workerMilestoneInvalid) return
+    const next = completedFillWorkerMilestones[markers.workerMilestoneCount]
+    if (markers.settlement || !next || line !== completedFillWorkerMilestonePrefix + " " + next) markers.workerMilestoneInvalid = true
+    else markers.workerMilestoneCount += 1
+    return
+  }
 
   const stage = completedFillStageMarkers.find(marker => marker === line)
   if (stage) {
@@ -375,6 +389,10 @@ function captureCompletedFillMarker(markers: CompletedFillMarkers, line: string,
   }
   const state = completedFillSettlements.find(value => line === completedFillSettlementPrefix + " " + value) ?? "invalid"
   markers.settlement = { state, count: 1 }
+}
+
+function lastCompletedFillWorkerMilestone(markers: CompletedFillMarkers) {
+  return markers.workerMilestoneInvalid ? "unknown" : completedFillWorkerMilestones[markers.workerMilestoneCount - 1] ?? "unknown"
 }
 
 function allowedCompletedFillPhases(expected: ExpectedCompletedFillMarker): readonly CompletedFillPhase[] {
@@ -600,6 +618,25 @@ describe("completed Fill fixture marker diagnostics", () => {
     for (const line of stderr) captureCompletedFillMarker(markers, line, false)
     return markers
   }
+
+  it("keeps the last proven Worker milestone independently of readiness and arm markers", () => {
+    const lines = completedFillWorkerMilestones.slice(0, 6).map(stage => completedFillWorkerMilestonePrefix + " " + stage)
+    const markers = observe([...lines, completedFillSettlementPrefix + " submission_uncertain"])
+    expect(lastCompletedFillWorkerMilestone(markers)).toBe("browser_entered")
+    expect(Object.keys(markers.stages)).toEqual([])
+    expect(completedFillMarkerStatus(markers, stopFirstArmed, false)).toBe("early_settlement_submission_uncertain")
+  })
+
+  it("fails closed on missing, duplicate, invalid, skipped, or late Worker milestones", () => {
+    const claim = completedFillWorkerMilestonePrefix + " claim_confirmed"
+    const loaded = completedFillWorkerMilestonePrefix + " materials_loaded"
+    const settled = completedFillSettlementPrefix + " submission_uncertain"
+    for (const lines of [[], [claim, claim], [claim, loaded], [claim, completedFillWorkerMilestonePrefix + " raw"],
+      [settled, claim], [completedFillWorkerMilestonePrefix]]) {
+      expect(lastCompletedFillWorkerMilestone(observe(lines))).toBe("unknown")
+    }
+    expect(lastCompletedFillWorkerMilestone(observe([], [claim]))).toBe("unknown")
+  })
 
   it.each(completedFillSettlements)("classifies the closed early %s disposition", state => {
     const markers = observe([completedFillSettlementPrefix + " " + state])
@@ -3603,6 +3640,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     } catch (error) {
       const safe = error instanceof Error && /^completed_fill_[a-z_]{1,90}$/.test(error.message) ? error.message : "unavailable"
       failure = new Error("completed_fill_integration_" + stage + "_" + safe)
+      if (earlyPreArmWitness) failure.message += "_worker_milestone_" + lastCompletedFillWorkerMilestone(earlyPreArmWitness.workerMarkers)
     } finally {
       lifetime.abort()
       let cleanupFailed = false

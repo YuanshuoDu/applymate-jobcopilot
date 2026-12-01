@@ -16,6 +16,20 @@ import { createApplyJobRunContext } from "./apply-job-run-context.js"
 import type { ApplyJobRunContext } from "./apply-job-runner.js"
 import { evaluateUnattendedApplyControl } from "./unattended-apply-control.js"
 
+export type CompletedFillWorkerMilestone = "claim_confirmed" | "binding_and_queue_checked" | "materials_loaded" | "policy_allowed"
+  | "context_ready" | "browser_entered" | "transport_ready" | "arm_committed"
+export type CompletedFillMilestoneObserver = (milestone: CompletedFillWorkerMilestone) => void | PromiseLike<unknown>
+
+export function observeCompletedFillMilestone(
+  observer: CompletedFillMilestoneObserver | undefined, milestone: CompletedFillWorkerMilestone,
+): void {
+  if (typeof observer !== "function") return
+  queueMicrotask(() => {
+    try { void Promise.resolve(observer(milestone)).catch(() => undefined) }
+    catch { /* An observer cannot participate in the staged execution. */ }
+  })
+}
+
 export type CompletedFillWorkerPreparation =
   | Readonly<{ kind: "pre_claim_unavailable" }>
   | Readonly<{ kind: "post_claim_unavailable"; claim: CompletedFillClaimSettlement }>
@@ -23,12 +37,13 @@ export type CompletedFillWorkerPreparation =
 
 /** No transferable claim means there is no authority to open a browser or finalize an attempt. */
 export async function prepareCompletedFillWorkerContext(
-  readyScope: Readonly<ApplicationSubmissionStartScope>, signal?: AbortSignal,
+  readyScope: Readonly<ApplicationSubmissionStartScope>, signal?: AbortSignal, observeMilestone?: CompletedFillMilestoneObserver,
 ): Promise<CompletedFillWorkerPreparation> {
   let claim: CompletedFillClaimHandoff | null
   try {
     const confirmed = await claimCompletedFillBrowser(readyScope, signal)
     if (!confirmed) return { kind: "pre_claim_unavailable" }
+    observeCompletedFillMilestone(observeMilestone, "claim_confirmed")
     claim = takeConfirmedCompletedFillBrowserClaim(confirmed)
     if (!claim) {
       const settlement = takeConfirmedCompletedFillClaimForSettlement(confirmed, readyScope)
@@ -48,12 +63,15 @@ export async function prepareCompletedFillWorkerContext(
       || bound.executionId !== scope.executionId
       || !matchesApplyTaskSubmitPayload(submitPayload, { ...scope, receiptId: scope.approvalId })
       || !isCurrent() || await isQueuePaused() || !isCurrent()) return unavailable
+    observeCompletedFillMilestone(observeMilestone, "binding_and_queue_checked")
 
     const pool = getPool()
     task = await loadTaskContext(pool, scope.userId, scope.jobId, submitPayload.applyUrl, scope.applicationTaskId, scope)
     if (!isCurrent() || task.applyUrl !== submitPayload.applyUrl || !task.resumeTempPath?.trim()) return unavailable
+    observeCompletedFillMilestone(observeMilestone, "materials_loaded")
     const control = await evaluateUnattendedApplyControl(pool, task.applyUrl, scope.userId)
     if (!isCurrent() || !control.allowed || control.flow !== "greenhouse") return unavailable
+    observeCompletedFillMilestone(observeMilestone, "policy_allowed")
 
     const postClaim = await turnEngineTenantTransaction(pool, scope.userId, client =>
       isCurrent() ? inspectApprovedReviewedSubmissionStart(pool, client as PoolClient, scope, completedFillBinding) : Promise.resolve(null))
@@ -74,6 +92,7 @@ export async function prepareCompletedFillWorkerContext(
     cancellation.addEventListener("abort", cancelContext, { once: true })
     const resumeTempPath = task.resumeTempPath
     handedOff = true
+    observeCompletedFillMilestone(observeMilestone, "context_ready")
     let disposed = false
     return {
       kind: "ready", claim, context,
