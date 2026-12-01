@@ -3,7 +3,7 @@ import { Buffer } from "node:buffer"
 import { digestNativeVerificationValue } from "./native-verification-contract.js"
 import { transaction } from "./pg-store-persistence.js"
 import { lockTaskGraphScope, loadTaskGraph } from "./task-graph-pg-state.js"
-import { buildNativeChildPacketContent, buildNativeRootPacketContent, nativeVerificationRootPacketHistory } from "./native-verification-pg-evidence.js"
+import { buildNativeChildPacketContent, buildNativeRootPacketContent, nativeVerificationRootPacketHistory, type NativeVerificationHistoryTarget } from "./native-verification-pg-evidence.js"
 import {
   loadNativeVerificationOwnedState, nativeVerificationBindingDigest, nativeVerificationFrontier,
   nativeVerificationTarget, type NativeVerificationOwnedState,
@@ -200,19 +200,19 @@ function rootWitness(proof: NativeVerificationControlProof): NativeVerificationR
     reportDigest: proof.reportDigest }
 }
 
-function historyTargets(proofs: readonly NativeVerificationControlProof[]) {
-  return proofs.filter(proof => proof.task.control.target.kind !== "sponsorship_source").map(({ task }) => ({
-    controlTaskId: task.taskId, targetKind: task.control.target.kind,
-    ...(task.control.target.kind === "root_goal" ? { candidateDigest: task.control.target.candidateDigest,
-      childBindingSetDigest: task.control.target.childBindingSetDigest } : {}) }))
+function historyTargets(proofs: readonly NativeVerificationControlProof[]): NativeVerificationHistoryTarget[] {
+  return proofs.flatMap(({ task }) => { const target = task.control.target
+    if (target.kind === "sponsorship_source") return []
+    return [{ controlTaskId: task.taskId, targetKind: target.kind,
+      ...(target.kind === "root_goal" ? { candidateDigest: target.candidateDigest,
+        childBindingSetDigest: target.childBindingSetDigest } : {}) }]
+  })
 }
 function nativeVerificationControlPacketMatches(task: NativeVerificationControlTask, content: NonNullable<ReturnType<typeof buildNativeRootPacketContent>>): boolean {
   return nativeVerificationControlContentMatches(task.packet, content)
 }
 
-function rootStateReady(state: NativeVerificationOwnedState): boolean {
-  return state.criteriaValid && !state.turnGoalConflict && Boolean(state.goal) && state.nativeSourcesValid
-}
+function rootStateReady(state: NativeVerificationOwnedState): boolean { return state.criteriaValid && !state.turnGoalConflict && Boolean(state.goal) && state.nativeSourcesValid }
 
 function graphLeavesReadiness(graph: LoadedGraph, state: NativeVerificationOwnedState): Readonly<{ ready: boolean; pendingTaskIds: readonly string[] }> {
   const nodes = state.snapshot?.nodes ?? []
