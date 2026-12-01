@@ -68,8 +68,8 @@ export type CanonicalTurnRuntimeOptions = {
   readonly manager?: AgentTreeManager
   readonly rootTaskStore?: RootTaskStore
   readonly turnEngineStoreFactory?: (pool: pg.Pool, terminalGuard?: Parameters<typeof createPgTurnEngineStore>[1]) => TurnEngineStore
-  /** Trusted process-local gate; ignored with an injected store. */
-  readonly privateTerminalHistoryMaintenance?: true
+  /** Process-local opt-in. Certified reads require the native context and terminal paths. */
+  readonly privateTerminalHistoryMaintenance?: true | "certified"
   readonly turnBoundaryCompactionRunner?: (input: Parameters<typeof runTurnBoundaryContextCompaction>[0]) => Promise<{ readonly status: string }>
   readonly contextBuilderFactory?: (input: { pool: pg.Pool; scope: { userId: string } }) => TurnEngineOptions["contextBuilder"]
   readonly lifecycleSinkFactory?: (input: { lease: TurnLease; store: TurnEngineStore; owner: ExecutionOwnerFence }) => ToolLifecycleSink
@@ -84,7 +84,12 @@ export type CanonicalTurnRuntimeOptions = {
 function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {} }
 export async function createCanonicalTurnRuntime(pool: pg.Pool, options: CanonicalTurnRuntimeOptions) {
   if (!options.workerId.trim()) throw new TypeError("workerId must be non-empty")
-  const terminalLocatorOptions = options.privateTerminalHistoryMaintenance === true && !options.turnEngineStoreFactory ? Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true } as const) : undefined
+  const { privateTerminalHistoryMaintenance: historyMode, productionFlags, turnEngineStoreFactory, contextBuilderFactory } = options
+  const crossSessionRootTaskHistoryEnabled = productionFlags?.crossSessionRootTaskHistoryEnabled === true
+  if (historyMode === "certified" && (!crossSessionRootTaskHistoryEnabled || turnEngineStoreFactory || contextBuilderFactory))
+    throw new TypeError("certified_history_requires_native_runtime_and_cross_session_history")
+  const terminalLocatorOptions = !turnEngineStoreFactory && (historyMode === true || historyMode === "certified")
+    ? Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true } as const) : undefined
   const now = options.now ?? (() => new Date())
   const manager = options.manager ?? new AgentTreeManager(new PgSubagentTaskStore(pool), { now })
   const rootTasks = options.rootTaskStore ?? createPgRootTaskStore(pool)
@@ -98,7 +103,6 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     ...(options.scheduledPipelineCandidateStoreFactory ? { candidateStoreFactory: options.scheduledPipelineCandidateStoreFactory } : {}),
   })
   const reconcileTerminal = options.executionProjection || options.sessionProjection ? rootTasks.reconcileTerminal : undefined
-  const productionFlags = options.productionFlags
   const consumeWaitOutcomes = productionFlags?.consumeWaitOutcomes ?? options.consumeWaitOutcomes === true
   const coordinationEnabled = productionFlags?.coordinationEnabled ?? options.coordinationEnabled === true; const childExecutionEnabled = productionFlags?.childExecutionEnabled ?? coordinationEnabled
   if (coordinationEnabled && !childExecutionEnabled) throw new Error("coordination_requires_child_execution")
@@ -154,7 +158,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
       }) : scheduledDraftRuntime ? client => scheduledDraftRuntime.finalize(client) : undefined,
     })
     let atomicNoProgressCommitted = false
-    const rawTurnStore = options.turnEngineStoreFactory?.(pool, terminalGuard) ?? createPgTurnEngineStore(pool, terminalGuard, terminalLocatorOptions ? { terminalLocatorOptions } : undefined)
+    const rawTurnStore = turnEngineStoreFactory?.call(options, pool, terminalGuard) ?? createPgTurnEngineStore(pool, terminalGuard, terminalLocatorOptions ? { terminalLocatorOptions } : undefined)
     const baseTurnStore: TurnEngineStore = { ...rawTurnStore, recordFinalResponse: async input => {
       const result = await rawTurnStore.recordFinalResponse(input)
       if (input.noProgress && result?.status === "no_progress") atomicNoProgressCommitted = true
@@ -196,14 +200,14 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     const modelSnapshot = preparedContext.modelSnapshot
     const routeTool = createToolRouterExecutor(toolRuntime.router)
     const rootToolGuards = createCanonicalRootToolGuards({ interactiveDiscoveryMode, selectedJobMode: selectedJobRootMode, objectiveTaskGraphMode: objectiveTaskGraphMode || Boolean(selectedJobBatch), objectiveRootTools: rootTools, routeTool, validateArguments: (name, args) => toolRuntime.registry.validateArguments(name, args, "1") })
-    const inputStore = createPgInputClaimStore(pool, state.scope)
     const contextBuilder = createCanonicalTurnContextBuilder({
-      pool, store: inputStore, baseBuilder: options.contextBuilderFactory?.({ pool, scope: state.scope }), scope: state.scope, lease,
+      pool, store: createPgInputClaimStore(pool, state.scope), baseBuilder: contextBuilderFactory?.call(options, { pool, scope: state.scope }), scope: state.scope, lease,
       rootTaskId: root.id, rootAttemptCount: root.attemptCount, rootInputId: state.rootInputId,
       turnInput: state.turnInput, rootTaskObjective: { goal: root.goal, successCriteria: root.successCriteria },
       taskGraphTemplateRoles: setup.taskGraphTemplateRoles,
       planningEnabled: taskGraphPlanningEnabled, selectedJobMode: selectedJobRootMode, discoveryPersonaMemoryEnabled,
-      crossSessionRootTaskHistoryEnabled: productionFlags?.crossSessionRootTaskHistoryEnabled === true && taskGraphPlanningEnabled && !selectedJobRootMode,
+      certifiedObjectiveSnapshot: historyMode === "certified",
+      crossSessionRootTaskHistoryEnabled: crossSessionRootTaskHistoryEnabled && taskGraphPlanningEnabled && !selectedJobRootMode,
       objectiveHistoryIndexEnabled: productionFlags?.objectiveHistoryIndexEnabled === true && taskGraphPlanningEnabled && !selectedJobRootMode,
       selectedJobMemories: state.selectedJobMemories, selectedJobId: selectedJobPreparation?.jobId,
     })
