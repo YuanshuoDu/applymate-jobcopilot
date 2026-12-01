@@ -1,11 +1,25 @@
+import { createHash } from "node:crypto"
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { buildAgentSourceMaterialFenceKey } from "@jobcopilot/shared"
+import { hashApprovalScope } from "@jobcopilot/agent-protocol"
+import {
+  bindReviewedApplicationSubmissionMaterial, buildAgentSourceMaterialFenceKey, buildApplicationSubmissionManifest,
+  hashAgentReceiptValue, hashApplicationSubmissionMaterial,
+} from "@jobcopilot/shared"
+import { protocolScope } from "../approval/types.js"
 import type { CanonicalApprovedApplicationSubmitResumeProof } from "../canonical-approved-application-submit-resume-proof.js"
+import { hashArtifactContent } from "../subagents/artifact-adapters.js"
+import { APPLICATION_FILLER_TEMPLATE_ID } from "../subagents/role-policy.js"
 import { claimApprovedFillTerminalLease, getApprovedFillTerminalClaim } from "./approved-fill-terminal-claim.js"
 import type { LeasePool, TurnJobPayload, TurnLease } from "./lease.js"
 
-const { readProof } = vi.hoisted(() => ({ readProof: vi.fn() }))
+const { readProof, loadGraph, readReviewedArtifact } = vi.hoisted(() => ({
+  readProof: vi.fn(), loadGraph: vi.fn(), readReviewedArtifact: vi.fn(),
+}))
 vi.mock("../canonical-approved-application-submit-resume-proof.js", () => ({ readCanonicalApprovedApplicationSubmitResumeProof: readProof }))
+vi.mock("../subagents/task-graph-pg-state.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../subagents/task-graph-pg-state.js")>(), loadTaskGraph: loadGraph,
+}))
+vi.mock("../selected-job-reviewed-artifact-read.js", () => ({ readSelectedJobReviewedArtifactWithClient: readReviewedArtifact }))
 
 const now = new Date("2026-11-22T10:00:00Z")
 const leaseMs = 60_000
@@ -30,6 +44,7 @@ const resumed = { ...route, id: "event-resumed", taskId: null, sequence: "12", t
   correlationId: payload.turnId, causationId: wake.id, idempotencyKey: `agent-wakeup:${wake.id}:resumed`, payload: { ...wait, resumedFromEventId: wake.id } }
 
 type Row = Record<string, unknown>
+const stopKey = `agent-task-graph-stop:${payload.sessionId}:${payload.turnId}`
 const dispatch = { topic: "agent.turn.dispatch", aggregateId: payload.sessionId, idempotencyKey: `turn-dispatch:${payload.turnId}`,
   payload, publishedAt: null, attemptCount: 6 }
 
@@ -38,11 +53,13 @@ function fixture(options: {
   request?: TurnJobPayload
   events?: readonly Row[]
   dispatch?: Row
+  proofRows?: ReadonlyArray<readonly [string, readonly Row[]]>
+  stopIntent?: boolean
   verificationXid?: string
   commitError?: Error
 } = {}) {
   const request = options.request ?? payload
-  const query = vi.fn(async (sql: string, _args?: readonly unknown[]) => {
+  const query = vi.fn(async (sql: string, args?: readonly unknown[]) => {
     if (sql === "COMMIT" && options.commitError) throw options.commitError
     if (["BEGIN", "COMMIT", "ROLLBACK", "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"].includes(sql)
       || sql.includes("set_config")) return { rows: [] }
@@ -52,11 +69,16 @@ function fixture(options: {
       rows: options.scopeDenied === "owner" ? [] : [{ userId: proof.userId, rootTaskId: proof.rootTaskId }],
     }
     if (sql.includes('SELECT "id" FROM "agent_sessions"')) return { rows: options.scopeDenied === "session" ? [] : [{ id: request.sessionId }] }
-    if (sql.includes('UPDATE "agent_turns"')) return { rows: options.scopeDenied === "turn" ? [] : [{
-      id: request.turnId, sessionId: request.sessionId, userId: proof.userId, rootTaskId: proof.rootTaskId,
-      leaseOwnerId: request.ownerId, leaseVersion: proof.turnLeaseVersion, leaseStartedAt: now,
-      leaseExpiresAt: new Date(now.getTime() + leaseMs), revision: proof.turnRevision,
-    }] }
+    if (sql.includes('UPDATE "agent_turns"')) {
+      const stopped = options.stopIntent && sql.includes('NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey"=$8)') && args?.[7] === stopKey
+      return { rows: stopped || options.scopeDenied === "turn" ? [] : [{
+        id: request.turnId, sessionId: request.sessionId, userId: proof.userId, rootTaskId: proof.rootTaskId,
+        leaseOwnerId: request.ownerId, leaseVersion: proof.turnLeaseVersion, leaseStartedAt: now,
+        leaseExpiresAt: new Date(now.getTime() + leaseMs), revision: proof.turnRevision,
+      }] }
+    }
+    const storedProof = options.proofRows?.find(([queryFragment]) => sql.includes(queryFragment))
+    if (storedProof) return { rows: storedProof[1] }
     if (sql.includes('FROM "sub_agent_tasks"')) return { rows: options.scopeDenied === "root" ? [] : [{ id: proof.rootTaskId }] }
     if (sql.includes('FROM "agent_events"')) return { rows: options.events ?? [resolved, wake, resumed] }
     if (sql.includes('FROM "agent_outbox" AS dispatch')) return { rows: options.scopeDenied === "dispatch" ? [] : [options.dispatch ?? dispatch] }
@@ -68,13 +90,91 @@ function fixture(options: {
   return { client, connect, input, query }
 }
 
+async function persistedReviewedFill(
+  state: CanonicalApprovedApplicationSubmitResumeProof["state"],
+  queueFault?: "missing outbox" | "wrong worker task" | "wrong outbox ID",
+) {
+  const { applicationTaskId, jobId, userId, sessionId, turnId, rootTaskId, fillerTaskId, approvalId, waitItemId, approvalRevision } = proof
+  const binding = { sourceTurnId: "source-1", rootTaskId: "source-root-1", graphRevision: 3, jobId,
+    writerTaskId: "writer-1", reviewerTaskId: "reviewer-1", reviewerToolCallId: "review-tool-1", artifactId: "artifact-1", version: 2,
+    reviewHash: `sha256:${"a".repeat(64)}`, contentHash: `sha256:${"b".repeat(64)}`, sourceDigest: `sha256:${"c".repeat(64)}` }
+  const browserStart = { actor: "worker", createdAt: new Date(now.getTime() - 3 * leaseMs), data: {
+    ...binding, schemaVersion: "agent-harness.v2.reviewed-application-fill-browser-start.v1", userId, sessionId,
+    fillTurnId: turnId, applicationTaskId, fillerTaskId, attemptCount: 1, leaseOwner: "fill-owner",
+    leaseExpiresAt: new Date(now.getTime() - leaseMs).toISOString(),
+  } }
+  const baseMaterial = { applicationTaskId, jobId, resumeId: "resume-1", coverLetterId: null }
+  const material = await bindReviewedApplicationSubmissionMaterial(baseMaterial, binding)
+  const confirmedAnswers = {}
+  const answersHash = await hashAgentReceiptValue("answers", confirmedAnswers)
+  const materialHash = material && await hashApplicationSubmissionMaterial(material)
+  const manifest = material && answersHash && buildApplicationSubmissionManifest(material, answersHash)
+  if (!answersHash || !materialHash || !manifest) throw new Error("Missing synthetic reviewed material proof")
+  const resourceHash = hashArtifactContent(manifest).slice("sha256:".length)
+  const nonceHash = "a".repeat(64), expiresAt = new Date(now.getTime() + 15 * leaseMs), decidedAt = new Date(now.getTime() - leaseMs)
+  const scopeHash = await hashApprovalScope(protocolScope({ userId, sessionId, turnId, jobId, toolCallId: wait.toolCallId,
+    action: "submit_application", resourceHash, materialHash, answersHash, revision: approvalRevision, expiresAt }, nonceHash))
+  const title = "Final submission authorization"
+  const body = "The form was filled without submission. Review the current job, material alignment, required answers, and sensitive declarations before authorizing an external submission."
+  const impact = { externalSubmission: true, jobId }
+  const approval = { id: approvalId, userId, sessionId, turnId, taskId: applicationTaskId, jobId, type: "submit_application",
+    status: "approved", title, body, impact, payload: baseMaterial, resourceHash, materialHash, answersHash, scopeHash,
+    nonceHash, toolCallId: wait.toolCallId, revision: approvalRevision, expiresAt, decidedAt, consumedAt: null,
+    waitItemId, waitStepId: null, waitTaskId: null, waitType: "approval_request", waitStatus: "completed", waitPhase: "commentary", waitRevision: 1,
+    waitContent: { waitKind: "approval", approvalId, toolCallId: wait.toolCallId, action: "submit_application", title, body,
+      impact, scopeHash, receiptRevision: approvalRevision, expiresAt: expiresAt.toISOString(), decision: "approved",
+      responseAvailable: true, respondedAt: decidedAt.toISOString() },
+    resolvedActor: "user", resolvedTaskId: applicationTaskId, resolvedItemId: waitItemId, resolvedType: "approval.resolved",
+    resolvedCorrelationId: approvalId, resolvedPayload: approved }
+
+  const digest = createHash("sha256").update(JSON.stringify([applicationTaskId, turnId, approvalId])).digest("hex")
+  const workerTaskId = `apply-submit-${digest}`, outboxId = `application-submit-outbox-${digest}`
+  const hasIntent = state === "submission_authorized"
+  const task = { id: applicationTaskId, userId, sessionId, jobId, fillTurnId: turnId, fillTurnSessionId: sessionId, fillTurnUserId: userId,
+    status: hasIntent ? "filling" : "waiting_for_authorization", checkpoint: state, resumeId: baseMaterial.resumeId, coverLetterId: null,
+    confirmedAnswers, question: null, workerTaskId: hasIntent ? workerTaskId : null }
+  const intentScope = { applicationTaskId, jobId, userId, sessionId, fillTurnId: turnId, receiptId: approvalId, constraintHash: scopeHash }
+  const applyUrl = "https://boards.greenhouse.io/example/jobs/1"
+  const event = { actor: "user", body: "User approved this job for background submission.", data: { ...intentScope, approvalId, workerTaskId } }
+  const outbox = { id: queueFault === "wrong outbox ID" ? "another-outbox" : outboxId, topic: "application.submit.dispatch", aggregateId: sessionId,
+    idempotencyKey: `application-submit:${digest}`, payload: { ...intentScope,
+      workerTaskId: queueFault === "wrong worker task" ? "another-worker-task" : workerTaskId,
+      submitPayload: { ...intentScope, personaId: "server-side", resumePath: "", operation: "submit", applyUrl } } }
+  const node = { taskId: fillerTaskId, templateId: APPLICATION_FILLER_TEMPLATE_ID, verificationDisposition: "specialized" }
+  loadGraph.mockResolvedValueOnce({ item: { revision: 2 }, snapshot: { nodes: [node] }, state: { nodes: [{ ...node, status: "completed" }] } })
+  readReviewedArtifact.mockResolvedValueOnce({ ...binding, content: "Synthetic reviewed material" })
+  const actual = await vi.importActual<typeof import("../canonical-approved-application-submit-resume-proof.js")>(
+    "../canonical-approved-application-submit-resume-proof.js")
+  readProof.mockImplementationOnce(actual.readCanonicalApprovedApplicationSubmitResumeProof)
+  const proofRows: ReadonlyArray<readonly [string, readonly Row[]]> = [
+    ['FROM "agent_turns" AS turn JOIN "agent_sessions"', [{ id: turnId, userId, sessionId, source: "user", status: "in_progress",
+      executionMode: null, rootTaskId, revision: proof.turnRevision, leaseOwnerId: payload.ownerId, leaseVersion: proof.turnLeaseVersion,
+      leaseExpiresAt: new Date(now.getTime() + leaseMs), sessionStatus: "waiting_for_user",
+      input: { reviewedApplicationMaterialSource: { schemaVersion: "agent-harness.v2.selected-job-reviewed-fill-source.v1", sourceTurnId: binding.sourceTurnId } } }]],
+    ['FROM "sub_agent_tasks" AS root', [{ id: rootTaskId, status: "waiting_for_user", attemptCount: 1, leaseOwner: null, leaseExpiresAt: null }]],
+    ['FROM "sub_agent_tasks" AS filler', [{ id: fillerTaskId, attemptCount: 1, result: { status: "filled_for_user_review" } }]],
+    ['FROM "application_tasks"', [task]],
+    ["'reviewed_application_fill_browser_started'", [browserStart]],
+    ['FROM "agent_approvals" AS approval JOIN', [approval]],
+    ['FROM "agent_artifact"', [{ id: `application:${applicationTaskId}` }]],
+    ['FROM "Job"', [{ id: jobId, status: "saved", workflowState: hasIntent ? "queued" : "ready_to_apply", url: applyUrl }]],
+    ["'submission_queued'", hasIntent ? [event] : []],
+    ['FROM "agent_outbox" WHERE "idempotencyKey"=$1', hasIntent && queueFault !== "missing outbox" ? [outbox] : []],
+  ]
+  return { proofRows, scopeHash, workerTaskId: task.workerTaskId, outboxId: hasIntent ? outboxId : null }
+}
+
 function expectRollback(test: ReturnType<typeof fixture>): void {
   expect(test.query.mock.calls.at(-1)).toEqual(["ROLLBACK"])
   expect(test.client.release).toHaveBeenCalledOnce()
 }
 
 describe("approved Fill terminal claim", () => {
-  beforeEach(() => readProof.mockReset().mockResolvedValue(proof))
+  beforeEach(() => {
+    readProof.mockReset().mockResolvedValue(proof)
+    loadGraph.mockReset()
+    readReviewedArtifact.mockReset()
+  })
 
   it.each([{ label: "unacknowledged", row: dispatch }, { label: "acknowledged", row: { ...dispatch, publishedAt: now, attemptCount: 7 } }])
     ("claims the exact $label durable generation and rechecks proof on the locked client", async ({ row }) => {
@@ -92,7 +192,7 @@ describe("approved Fill terminal claim", () => {
         expect(xid).toEqual(["SELECT pg_current_xact_id()::text AS transaction_id"])
         expect(session).toEqual([expect.stringContaining(`"status"='waiting_for_user' FOR UPDATE`), [payload.sessionId, proof.userId]])
         expect(turn).toEqual([expect.stringContaining('UPDATE "agent_turns"'), [payload.turnId, payload.sessionId, proof.userId,
-          payload.ownerId, now, leaseMs, proof.rootTaskId, `agent-task-graph-stop:${payload.sessionId}:${payload.turnId}`]])
+          payload.ownerId, now, leaseMs, proof.rootTaskId, stopKey]])
         expect(root).toEqual([expect.stringContaining("FOR UPDATE"), [proof.rootTaskId, payload.sessionId, payload.turnId]])
         expect(getApprovedFillTerminalClaim(identity.lease)).toBeUndefined()
         return proof
@@ -116,6 +216,43 @@ describe("approved Fill terminal claim", () => {
     const lease = await claimApprovedFillTerminalLease({ ...test.input, dispatchGeneration: 8 })
     expect(lease?.ownerId).toBe(request.ownerId)
     expect(getApprovedFillTerminalClaim(lease!)?.approvalId).toBe(proof.approvalId)
+  })
+
+  it.each(["form_filled", "submission_authorized"] as const)("accepts exact %s evidence while Session projection is pending", async state => {
+    const stored = await persistedReviewedFill(state)
+    const test = fixture({ proofRows: stored.proofRows })
+    const lease = await claimApprovedFillTerminalLease(test.input)
+    expect(lease).toMatchObject({ ...payload, userId: proof.userId, leaseVersion: 4 })
+    expect(getApprovedFillTerminalClaim(lease!)).toMatchObject({ state, approvalScopeHash: stored.scopeHash,
+      workerTaskId: stored.workerTaskId, outboxId: stored.outboxId })
+    expect(readReviewedArtifact).toHaveBeenCalledWith(test.client, expect.objectContaining({ sourceTurnId: "source-1", userId: proof.userId }))
+    expect(test.query.mock.calls.at(-1)).toEqual(["COMMIT"])
+  })
+
+  it.each(["missing outbox", "wrong worker task", "wrong outbox ID"] as const)("rolls back the accepted wake with %s in the submit proof", async fault => {
+    const stored = await persistedReviewedFill("submission_authorized", fault)
+    const test = fixture({ proofRows: stored.proofRows })
+    await expect(claimApprovedFillTerminalLease(test.input)).resolves.toBeNull()
+    expect(test.query.mock.calls.some(([, args]) => String(args?.[0]).startsWith("application-submit:"))).toBe(true)
+    expect(getApprovedFillTerminalClaim(readProof.mock.calls[0]![1].lease)).toBeUndefined()
+    expectRollback(test)
+  })
+
+  it("keeps the approved submit receipt independent of the exact Wait wake", async () => {
+    const { proofRows } = await persistedReviewedFill("submission_authorized")
+    const test = fixture({ proofRows, events: [resolved, wake] })
+    await expect(claimApprovedFillTerminalLease(test.input)).resolves.toBeNull()
+    await expect(readProof.mock.results[0]?.value).resolves.toMatchObject({ state: "submission_authorized" })
+    expectRollback(test)
+  })
+
+  it("rolls back on the exact durable Stop even with matching submit evidence", async () => {
+    const { proofRows } = await persistedReviewedFill("submission_authorized")
+    const test = fixture({ proofRows, stopIntent: true })
+    await expect(claimApprovedFillTerminalLease(test.input)).resolves.toBeNull()
+    expect(test.query.mock.calls.find(([sql]) => sql.includes('UPDATE "agent_turns"'))?.[1]?.[7]).toBe(stopKey)
+    expect(readProof).not.toHaveBeenCalled()
+    expectRollback(test)
   })
 
   it("rechecks pause, stop, and the absence of an active Turn or Root lease after tenant discovery", async () => {
@@ -166,7 +303,7 @@ describe("approved Fill terminal claim", () => {
     { label: "different Root", value: { ...proof, rootTaskId: "another-root" } },
     { label: "stale lease generation", value: { ...proof, turnLeaseVersion: 3 } },
     { label: "stale Turn revision", value: { ...proof, turnRevision: 6 } },
-    { label: "a durable submit intent while the Session still waits", value: { ...proof, state: "submission_authorized", workerTaskId: "worker-task", outboxId: "submit-outbox" } },
+    { label: "an intent attached to pre-intent evidence", value: { ...proof, workerTaskId: "worker-task", outboxId: "submit-outbox" } },
   ])("rolls back the tentative lease for $label", async ({ value }) => {
     const test = fixture()
     readProof.mockResolvedValueOnce(value)

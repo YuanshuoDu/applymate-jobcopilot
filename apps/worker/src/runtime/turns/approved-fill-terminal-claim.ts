@@ -74,8 +74,7 @@ export async function claimApprovedFillTerminalLease(input: Readonly<{
       if (!lease || !await lockIdleRoot(client, lease, rootTaskId)) throw new LeaseUnavailable()
 
       const proof = await readCanonicalApprovedApplicationSubmitResumeProof(client, { lease, rootTaskId, now })
-      // This claim is scoped to an approved Wait before its submit intent is durable.
-      if (!proof || proof.state !== "form_filled" || proof.workerTaskId !== null || proof.outboxId !== null
+      if (!proof || !hasPhaseIntentProof(proof)
         || proof.userId !== userId || proof.sessionId !== lease.sessionId || proof.turnId !== lease.turnId || proof.rootTaskId !== rootTaskId
         || proof.turnOwnerId !== lease.ownerId || proof.turnLeaseVersion !== lease.leaseVersion || proof.turnRevision !== row.revision
         || !await hasExactApprovedWake(client, lease, proof)
@@ -88,6 +87,11 @@ export async function claimApprovedFillTerminalLease(input: Readonly<{
   }
   claims.set(claimed.lease, Object.freeze({ ...claimed.proof }))
   return claimed.lease
+}
+
+function hasPhaseIntentProof(proof: CanonicalApprovedApplicationSubmitResumeProof): boolean {
+  if (proof.state === "form_filled") return proof.workerTaskId === null && proof.outboxId === null
+  return proof.state === "submission_authorized" && validId(proof.workerTaskId) && validId(proof.outboxId)
 }
 
 function readClaimedLease(row: Row, payload: TurnJobPayload, userId: string): TurnLease | null {
