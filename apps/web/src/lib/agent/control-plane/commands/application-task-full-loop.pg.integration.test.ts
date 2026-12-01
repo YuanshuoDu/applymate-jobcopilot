@@ -1736,7 +1736,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     }, 20_000)
     expect(after.reviewedGetCount).toBeGreaterThan(before.reviewedGetCount)
     await assertNoReviewedSubmit(sessionId, applicationTaskId)
-    return { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId: submit.id, artifactHash: manifest.hash }
+    return { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId: submit.id, artifactHash: manifest.hash,
+      fillerTaskId: browserBinding.fillerTaskId, fillerAttemptCount: browserBinding.attemptCount }
   }
 
   it("carries an authenticated reviewed source through the durable publisher to one submit-disabled Fill", async ({ onTestFinished }) => {
@@ -1805,15 +1806,25 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     await stopFixture(worker)
     const submitWorker = spawnFixture("reviewed-submit-worker")
     worker = submitWorker
+    const submitWorkerCommands = submitWorker.stdin
+    if (!submitWorkerCommands) throw new Error("reviewed_multipart_worker_command_unavailable")
     await waitLine(submitWorker, "WORKER_READY", 90_000)
-    const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash } = await witnessReviewedFill("multipart", onTestFinished)
+    const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash, fillerTaskId, fillerAttemptCount } =
+      await witnessReviewedFill("multipart", onTestFinished)
+    const fillScope = { id: fillTurnId, userId, sessionId }
     let nativeBound = false
     try {
-      await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_HELD")
-      const fill = await testDb.agentTurn.findFirstOrThrow({ where: { id: fillTurnId, userId, sessionId },
-        select: { status: true, executionMode: true, leaseOwnerId: true, leaseExpiresAt: true } })
-      expect(fill).toMatchObject({ status: "in_progress", executionMode: "canonical_task_graph", leaseOwnerId: expect.any(String) })
-      expect(Boolean(fill.leaseExpiresAt && fill.leaseExpiresAt > new Date())).toBe(true)
+      const pendingFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
+        select: { status: true, executionMode: true, rootTaskId: true, leaseVersion: true } })
+      expect(pendingFill).toMatchObject({ status: "waiting_for_approval", executionMode: "canonical_task_graph" })
+      const { rootTaskId } = pendingFill
+      if (!rootTaskId) throw new Error("reviewed_multipart_fill_root_missing")
+      await pollReviewed("reviewed_multipart_filler_completion_missing", () => testDb.subAgentTask.findFirst({
+        where: { id: fillerTaskId, sessionId, turnId: fillTurnId, rootTaskId, attemptCount: fillerAttemptCount,
+          role: "application_filler", taskType: "application_fill_for_review", status: "completed", completedAt: { not: null },
+          leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null },
+        select: { id: true },
+      }), 30_000)
       await assertNoReviewedSubmit(sessionId, applicationTaskId)
       expect(await testDb.submissionAttempt.count({ where: { receiptId: approvalId, userId, jobId } })).toBe(0)
       expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: 0, reviewedReceiverAcceptedCount: 0, reviewedReceiverReceiptCount: 0 })
@@ -1828,17 +1839,28 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(read.status).toBe(200)
       const nonce = jsonString(await jsonResponse(read), "receiptNonce")
       if (!nonce) throw new Error("reviewed_multipart_submit_nonce_unavailable")
-      receiverCommands.write("arm-reviewed-multipart-receiver\n")
-      await waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ARMED")
       const approve = () => POST(apiRequest(actionPath, token, "POST", {
         type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
       }), { params: Promise.resolve({ id: sessionId }) })
+      submitWorkerCommands.write(`arm-reviewed-multipart-final ${fillTurnId}\n`)
+      await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_ARMED")
       expect((await approve()).status).toBe(200)
       const dispatches = await testDb.agentOutbox.findMany({ where: { topic: "application.submit.dispatch", aggregateId: sessionId } })
       expect(dispatches).toHaveLength(1)
       const dispatch = dispatches[0]!, workerTaskId = jsonString(dispatch.payload, "workerTaskId"), constraintHash = jsonString(dispatch.payload, "constraintHash")
       if (!workerTaskId || !constraintHash) throw new Error("reviewed_multipart_submit_dispatch_scope_invalid")
       expect(dispatch.payload).toMatchObject({ userId, sessionId, jobId, applicationTaskId, fillTurnId, receiptId: approvalId })
+
+      // The persisted approval pauses the Fill Turn. The real decision wakes its Root.
+      await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_HELD")
+      const activeFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
+        select: { status: true, executionMode: true, rootTaskId: true, leaseVersion: true, leaseOwnerId: true, leaseExpiresAt: true } })
+      expect(activeFill).toMatchObject({ status: "in_progress", executionMode: "canonical_task_graph", rootTaskId, leaseOwnerId: expect.any(String) })
+      expect(activeFill.leaseVersion).toBeGreaterThan(pendingFill.leaseVersion)
+      expect(Boolean(activeFill.leaseExpiresAt && activeFill.leaseExpiresAt > new Date())).toBe(true)
+      receiverCommands.write("arm-reviewed-multipart-receiver\n")
+      await waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ARMED")
+      submitWorkerCommands.write("start-reviewed-multipart-apply\n")
 
       const capture = await waitLine(submitWorker, "REVIEWED_MULTIPART_CAPTURE", 60_000)
       nativeBound = capture === "REVIEWED_MULTIPART_CAPTURE bound"
@@ -1890,7 +1912,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const delivered = nativeBound ? 1 : 0
       expect(await requestFixtureStats()).toMatchObject({ reviewedSubmitCount: 0, blocked: [], reviewedReceiverRequestCount: delivered,
         reviewedReceiverAcceptedCount: delivered, reviewedReceiverReceiptCount: delivered })
-    } finally { submitWorker.stdin?.write("release-reviewed-multipart-final\n") }
+    } finally { if (!exited(submitWorker)) submitWorkerCommands.write("release-reviewed-multipart-final\n") }
     expect((await reviewedTurnTerminal(userId, sessionId, fillTurnId)).status).toBe("completed")
     process.stdout.write(nativeBound
       ? "REVIEWED_MULTIPART_HOST_DELIVERED_EXACT_ATTACHMENT_AND_RECEIPT\n"

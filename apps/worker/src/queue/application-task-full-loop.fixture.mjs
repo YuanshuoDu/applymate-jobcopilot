@@ -353,7 +353,7 @@ async function startWorker({ reviewedSubmit = false } = {}) {
     ])
     const socketPath = required("APPLICATION_TASK_FULL_LOOP_SOCKET_PATH") + ".rs"
     applyWorker = await createReviewedFixtureQueueWorker(queue, (scope, task) =>
-      scope.userId === userId && scope.sessionId === multipartGate.sessionId && task.applyUrl === REVIEWED_MULTIPART_URL
+      multipartGate.holding && multipartGate.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId) && task.applyUrl === REVIEWED_MULTIPART_URL
         ? provisionReviewedSubmitTransport({ socketPath, ca, resumePath: task.resumeTempPath,
           expectedFirstName: getPersonaValue(task.persona, "firstName"), report: say }) : undefined,
     )
@@ -374,7 +374,9 @@ async function startWorker({ reviewedSubmit = false } = {}) {
   subagents?.on("error", error => say(`SUBAGENT_WORKER_ERROR ${error.message}`))
   subagents?.on("stalled", jobId => say(`SUBAGENT_JOB_STALLED ${jobId}`))
   if (!turns || !subagents) throw new Error("canonical_turn_or_subagent_consumer_missing")
-  void applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")); say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
+  const startApplyWorker = () => { void applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")) }
+  if (!multipartGate) startApplyWorker()
+  say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
   say("WORKER_READY")
   process.stdin.setEncoding("utf8")
   let buffer = ""
@@ -387,6 +389,10 @@ async function startWorker({ reviewedSubmit = false } = {}) {
     const commands = lines.map(line => line.trim())
     if (commands.includes("release-reviewed-multipart-final")) multipartGate?.release()
     if (commands.includes("shutdown")) { multipartGate?.release(); process.stdin.pause(); resolve(); return }
+    const armPrefix = "arm-reviewed-multipart-final "
+    const arm = commands.find(command => command.startsWith(armPrefix))
+    if (arm) multipartGate?.arm(arm.slice(armPrefix.length))
+    if (multipartGate?.holding && commands.includes("start-reviewed-multipart-apply") && !applyWorker.isRunning()) startApplyWorker()
     if (!reviewedWakeups && commands.includes("start-reviewed-wakeups")) {
       reviewedWakeups = import("../runtime/wakeup/consumer.ts").then(({ startAgentWakeupConsumer }) => {
         const consumer = startAgentWakeupConsumer(pool)

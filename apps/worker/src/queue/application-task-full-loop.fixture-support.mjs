@@ -219,13 +219,20 @@ function fillTaskDisposition(waitStatus, matchedTaskIds, targetTaskId, taskStatu
 
 export function reviewedMultipartFinalGate(userId, report) {
   const sessionId = "full-loop-reviewed-session-" + userId.slice("full-loop-user-".length)
-  let pendingRelease, held = false
+  let fillTurnId, pendingRelease, held = false
+  const matchesScope = (candidateUserId, candidateSessionId, candidateTurnId) =>
+    fillTurnId !== undefined && candidateUserId === userId && candidateSessionId === sessionId && candidateTurnId === fillTurnId
   return {
-    sessionId,
+    matchesScope,
+    arm(turnId) {
+      if (fillTurnId || typeof turnId !== "string" || !turnId || turnId.trim() !== turnId) return
+      fillTurnId = turnId
+      report("REVIEWED_MULTIPART_FINAL_ARMED")
+    },
+    get holding() { return pendingRelease !== undefined },
     async beforeFinalResponse(request) {
       const metadata = request.metadata
-      if (held || metadata?.userId !== userId || metadata?.sessionId !== sessionId
-        || typeof metadata.turnId !== "string" || request.signal?.aborted) return
+      if (held || !matchesScope(metadata?.userId, metadata?.sessionId, metadata?.turnId) || request.signal?.aborted) return
       held = true
       await new Promise(resolve => {
         const release = () => {
