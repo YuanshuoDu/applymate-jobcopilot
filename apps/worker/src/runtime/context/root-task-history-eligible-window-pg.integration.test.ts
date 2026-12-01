@@ -11,6 +11,7 @@ import {
   type RootTaskHistoryEligibleCursor,
   type RootTaskHistoryEligibleScope,
 } from "./root-task-history-eligible-window.js"
+import { readRootTaskHistoryEligibleWitnessHorizon } from "./root-task-history-eligible-witness-horizon.js"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
@@ -22,7 +23,9 @@ function disposableUrl(): string | null {
     return null
   }
   const url = new URL(value)
-  if (url.protocol !== "postgresql:" || url.hostname !== "127.0.0.1" || url.port !== "5432"
+  const expectedPort = process.env.CI === "true" ? "5432" : process.env.AGENT_RUNTIME_PG_TEST_PORT ?? "5432"
+  if (!/^[1-9][0-9]{0,4}$/.test(expectedPort) || Number(expectedPort) > 65535
+    || url.protocol !== "postgresql:" || url.hostname !== "127.0.0.1" || url.port !== expectedPort
     || url.username !== "postgres" || url.password !== "postgres" || url.pathname !== "/" + DATABASE_NAME || url.search || url.hash) {
     throw new Error("Eligible history window requires the loopback disposable PostgreSQL service")
   }
@@ -210,24 +213,27 @@ async function insertMismatchedTurnOwner(row: StoredCandidate): Promise<void> {
 }
 
 function planProjection(value: unknown): { indexes: string[]; nodeTypes: string[]; indexScans: Array<{
-  alias: string; index: string; candidateIdBound: boolean; rows: number; loops: number; removedByFilter: number; hitBlocks: number; readBlocks: number
+  alias: string; index: string; candidateIdBound: boolean; xid8RangeBound: boolean; rows: number; loops: number; removedByFilter: number; hitBlocks: number; readBlocks: number
 }> } {
   const parsed = typeof value === "string" ? JSON.parse(value) as unknown : value
   if (!Array.isArray(parsed) || !parsed[0] || typeof parsed[0] !== "object") throw new Error("eligible_history_plan_invalid")
   const root = (parsed[0] as { Plan?: PlanNode }).Plan
   if (!root || typeof root !== "object") throw new Error("eligible_history_plan_invalid")
   const allowedIndexes = new Set(["agent_root_history_eligible_candidates_pkey", "agent_root_history_eligible_candidate_tuple_key",
-    "agent_root_history_eligible_candidates_order_idx", "agent_root_history_session_runs_lookup_idx"])
+    "agent_root_history_eligible_candidates_order_idx", "agent_root_history_session_runs_lookup_idx",
+    "agent_root_history_eligible_witness_horizon_idx"])
   const allowedAliases = new Set(["candidate", "run", "newest", "oldest"])
   const label = (value: string | undefined, allowed: ReadonlySet<string>) => value && allowed.has(value) ? value : "other"
   const indexes: string[] = [], nodeTypes: string[] = [], indexScans: Array<{
-    alias: string; index: string; candidateIdBound: boolean; rows: number; loops: number; removedByFilter: number; hitBlocks: number; readBlocks: number
+    alias: string; index: string; candidateIdBound: boolean; xid8RangeBound: boolean; rows: number; loops: number; removedByFilter: number; hitBlocks: number; readBlocks: number
   }> = []
   const visit = (node: PlanNode) => {
     if (typeof node["Index Name"] === "string") {
       const index = label(node["Index Name"], allowedIndexes), alias = label(node.Alias, allowedAliases)
+      const indexCondition = typeof node["Index Cond"] === "string" ? node["Index Cond"] : ""
       indexes.push(index)
-      indexScans.push({ alias, index, candidateIdBound: typeof node["Index Cond"] === "string" && /\bcandidateId\b/.test(node["Index Cond"]),
+      indexScans.push({ alias, index, candidateIdBound: /\bcandidateId\b/.test(indexCondition),
+        xid8RangeBound: /terminalWitnessXid8"?\s*<.*::xid8/i.test(indexCondition),
         rows: node["Actual Rows"] ?? 0, loops: node["Actual Loops"] ?? 0, removedByFilter: node["Rows Removed by Filter"] ?? 0,
         hitBlocks: node["Shared Hit Blocks"] ?? 0, readBlocks: node["Shared Read Blocks"] ?? 0 })
     }
@@ -358,6 +364,59 @@ describePg("root task eligible history window on disposable PostgreSQL", () => {
         witnessEventId, turnId, terminalEventId, witnessEventId, candidateId])
       await expect(readRootTaskHistoryEligiblePage(client, { ...corruptScope, userId, currentSessionId: sessionIds.current,
         currentStartXid8: "8000", scopeKey }, 1)).rejects.toThrow("root_task_history_eligible_window_invalid")
+      await client.query("ROLLBACK")
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined)
+      throw error
+    } finally { client.release() }
+  })
+
+  it("proves same-terminal witness multiplicity at the strict XID8 horizon without a page cursor", async () => {
+    const owned = targetCandidates.find(row => row.userId === userId && row.scopeKey === ordinaryKey
+      && row.sessionId === sessionIds.left)!
+    const foreign = targetCandidates.find(row => row.userId === foreignUserId)!
+    const terminalEventId = `eligible-horizon-terminal-${suffix}`
+    const rows: StoredCandidate[] = [
+      { ...owned, terminalEventId, witnessEventId: `eligible-horizon-lower-${suffix}`, xid8: "10000" },
+      { ...owned, terminalEventId, witnessEventId: `eligible-horizon-boundary-${suffix}`, xid8: "12000" },
+      { ...foreign, terminalEventId, witnessEventId: `eligible-horizon-owner-decoy-${suffix}`, xid8: "9000" },
+      { ...owned, scopeKey: objectiveDecoy, terminalEventId,
+        witnessEventId: `eligible-horizon-scope-decoy-${suffix}`, xid8: "8000" },
+    ]
+    const parameters = valuesSql(rows.map(row => [row.userId, row.semanticsVersion, row.scopeKey, row.sessionId,
+      row.turnId, row.rootTaskId, row.terminalEventId, row.witnessEventId, row.xid8]), 9)
+    const client = await pool!.connect()
+    try {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+      await client.query(`INSERT INTO "agent_root_history_eligible_candidates" ("userId", "semanticsVersion", "scopeKey", "sessionId",
+        "turnId", "rootTaskId", "terminalEventId", "terminalWitnessEventId", "terminalWitnessXid8")
+        VALUES ${parameters.sql}`, parameters.values)
+      const candidate: RootTaskHistoryEligibleCandidate = { userId, sessionId: owned.sessionId, turnId: owned.turnId,
+        rootTaskId: owned.rootTaskId, terminalEventId, witnessEventId: rows[0]!.witnessEventId, xid8: rows[0]!.xid8 }
+      const captured: Array<{ sql: string; values: unknown[] }> = []
+      const observedClient = { query: (sql: string, values?: unknown[]) => {
+        captured.push({ sql, values: values ? [...values] : [] })
+        return client.query(sql, values)
+      } } as unknown as PoolClient
+      const unique = await readRootTaskHistoryEligibleWitnessHorizon(observedClient, { ...ordinaryScope, userId,
+        scopeKey: ordinaryKey, currentStartXid8: "12000", candidate })
+      const ambiguous = await readRootTaskHistoryEligibleWitnessHorizon(observedClient, { ...ordinaryScope, userId,
+        scopeKey: ordinaryKey, currentStartXid8: "12001", candidate })
+      expect(unique.kind).toBe("unique")
+      expect(unique.kind === "unique" && unique.candidate.witnessEventId === candidate.witnessEventId).toBe(true)
+      expect(ambiguous.kind).toBe("ambiguous")
+      const call = [...captured].reverse().find(({ sql }) => sql.includes('"terminalWitnessXid8" < $5::xid8')
+        && sql.includes("LIMIT 2"))
+      if (!call) throw new Error("eligible_horizon_query_not_captured")
+      expect(call.sql.toLowerCase().includes("cursor")).toBe(false)
+      expect(call.values.length === 5).toBe(true)
+      const plan = await client.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${call.sql}`, call.values)
+      const facts = planProjection(plan.rows[0]?.["QUERY PLAN"])
+      expect(facts.indexes).toContain("agent_root_history_eligible_witness_horizon_idx")
+      expect(facts.indexScans.some(scan => scan.index === "agent_root_history_eligible_witness_horizon_idx"
+        && scan.xid8RangeBound && scan.rows <= 2 && scan.loops === 1)).toBe(true)
+      expect(facts.nodeTypes).toContain("Limit")
+      expect(facts.nodeTypes.some(node => node === "Seq Scan" || node === "Sort")).toBe(false)
       await client.query("ROLLBACK")
     } catch (error) {
       await client.query("ROLLBACK").catch(() => undefined)
