@@ -217,12 +217,12 @@ async function startWorker() {
   const noOpProjection = { start: async () => undefined, finish: async () => undefined }
   const [{ createCanonicalTurnRuntime }, { createOptionalProductionChildExecutor }, { startProductionAgentRuntime },
     { startProductionWorkerRuntime }, { resolveProductionAgentFlags }, taskGraphCommandPortModule,
-    taskGraphTemplatesModule, queue, outbox, { withCloakContext, closeAllSlots }, redis, reviewedOutbox, { startAgentWakeupConsumer }] = await Promise.all([
+    taskGraphTemplatesModule, queue, outbox, { withCloakContext, closeAllSlots }, redis, reviewedOutbox] = await Promise.all([
     import("../runtime/canonical-turn-runtime.ts"), import("../runtime/subagents/production-child-runtime.ts"),
     import("./production-bootstrap.ts"), import("./production-worker-runtime.ts"), import("../runtime/production-agent-flags.ts"),
     import("../runtime/subagents/pg-task-graph-command-port.ts"), import("../runtime/subagents/task-graph-templates.ts"),
     import("./apply-queue.ts"), import("./application-submit-outbox.ts"), import("../cloak/pool.js"), import("../redis.ts"),
-    import("./reviewed-fill-handoff-outbox.ts"), import("../runtime/wakeup/consumer.ts"),
+    import("./reviewed-fill-handoff-outbox.ts"),
   ])
   const flags = { ...resolveProductionAgentFlags(), taskGraphPlanningEnabled: true, childExecutionEnabled: true,
     coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false }
@@ -288,19 +288,34 @@ async function startWorker() {
   subagents?.on("error", error => say(`SUBAGENT_WORKER_ERROR ${error.message}`))
   subagents?.on("stalled", jobId => say(`SUBAGENT_JOB_STALLED ${jobId}`))
   if (!turns || !subagents) throw new Error("canonical_turn_or_subagent_consumer_missing")
-  // The production entry point starts approval wakeups after the runtime bootstrap.
-  const wakeupConsumer = startAgentWakeupConsumer(pool)
   void queue.applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")); say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
   say("WORKER_READY")
   process.stdin.setEncoding("utf8")
   let buffer = ""
+  // The approval wakeup consumer belongs to the reviewed witness window.
+  let reviewedWakeups, closedReviewedWakeups
   await new Promise(resolve => process.stdin.on("data", chunk => {
     buffer += chunk
     const lines = buffer.split("\n")
     buffer = lines.pop() ?? ""
-    if (lines.some(line => line.trim() === "shutdown")) { process.stdin.pause(); resolve() }
+    const commands = lines.map(line => line.trim())
+    if (commands.includes("shutdown")) { process.stdin.pause(); resolve(); return }
+    if (!reviewedWakeups && commands.includes("start-reviewed-wakeups")) {
+      reviewedWakeups = import("../runtime/wakeup/consumer.ts").then(({ startAgentWakeupConsumer }) => {
+        const consumer = startAgentWakeupConsumer(pool)
+        say("REVIEWED_WAKEUP_CONSUMER_READY")
+        return consumer
+      }).catch(() => { say("REVIEWED_WAKEUP_CONSUMER_START_FAILED") })
+    }
+    if (reviewedWakeups && !closedReviewedWakeups && commands.includes("stop-reviewed-wakeups")) {
+      closedReviewedWakeups = reviewedWakeups.then(async consumer => {
+        await consumer?.close()
+        say("REVIEWED_WAKEUP_CONSUMER_CLOSED")
+      })
+    }
   }))
-  await wakeupConsumer.close()
+  if (closedReviewedWakeups) await closedReviewedWakeups
+  else await (await reviewedWakeups)?.close()
   await publisher.close()
   await bootstrap?.close()
   await queue.applyWorker.close()

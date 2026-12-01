@@ -1528,13 +1528,22 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     expect((await requestFixtureStats()).submitCount).toBe(1)
   }, 300_000)
 
-  it("carries an authenticated reviewed source through the durable publisher to one submit-disabled Fill", async () => {
+  it("carries an authenticated reviewed source through the durable publisher to one submit-disabled Fill", async ({ onTestFinished }) => {
     const scenario = await startReviewedSource("positive")
     const proof = await readReviewedSourceProof(scenario)
     const { sessionId, jobId, sourceTurnId } = scenario
     const { approvalId, waitItemId, reviewTurnId, applicationTaskId, approve } = await issueReviewedWait(scenario, "positive")
     const before = await requestFixtureStats()
     if (!turnQueue) throw new Error("reviewed_turn_queue_unavailable")
+    const reviewedWorker = worker, reviewedStdin = reviewedWorker?.stdin
+    if (!reviewedWorker || !reviewedStdin) throw new Error("reviewed_worker_command_unavailable")
+    onTestFinished(async () => {
+      if (exited(reviewedWorker)) return
+      reviewedStdin.write("stop-reviewed-wakeups\n")
+      await waitLine(reviewedWorker, "REVIEWED_WAKEUP_CONSUMER_CLOSED")
+    })
+    reviewedStdin.write("start-reviewed-wakeups\n")
+    await waitLine(reviewedWorker, "REVIEWED_WAKEUP_CONSUMER_READY")
     // Let the real publisher run while only the successor Turn dequeue is paused.
     // The accepted decision and its wakeup/outbox are still written by the broker.
     await turnQueue.pause()
