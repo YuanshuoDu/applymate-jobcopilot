@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer"
 import { describe, expect, it } from "vitest"
 import {
   NATIVE_VERIFICATION_CONTROL_SCHEMA, NATIVE_VERIFICATION_MODEL_REPORT_SCHEMA, NATIVE_VERIFICATION_PACKET_SCHEMA,
@@ -56,6 +57,62 @@ describe("private sponsorship review readback", () => {
     expect(source.sourceContext.sourceUrl).toBe("https://jobs.example.test/role")
     expect(canonicalNativeVerificationJson(observation)).not.toMatch(/secret|token=private|#fragment/u)
     expect(canonicalNativeVerificationJson(observation)).not.toContain("controlTaskId")
+  })
+
+  it("keeps an 8 KiB reviewed listing private while projecting only its verified bounded segment", () => {
+    const description = `For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-SPONSORSHIP-REVIEW-CANARY. ${"Additional listing details. ".repeat(285)}`
+    expect(Buffer.byteLength(description, "utf8")).toBeGreaterThan(1024)
+    const { source, packet, control } = setup(description)
+    const selected = packet.evidence.find(item => item.summary.includes("PRIVATE-SPONSORSHIP-REVIEW-CANARY"))!
+    const segment = JSON.parse(selected.summary) as { startByte: number; endByte: number; quote: string }
+    const observation = resultFor(source, packet, control, [
+      { disposition: "passed", reasonCode: "meets_criterion", evidenceReferenceIds: [selected.referenceId] },
+      { disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
+    ])
+
+    expect(observation?.status).toBe("explicit")
+    if (observation?.status !== "explicit") throw new Error("expected explicit observation")
+    expect(observation.sourceContext.descriptionExcerpt).toBe(segment.quote)
+    expect(observation.sourceContext.descriptionExcerptStartByte).toBe(segment.startByte)
+    expect(Buffer.byteLength(observation.sourceContext.descriptionExcerpt, "utf8")).toBeLessThanOrEqual(900)
+    expect(observation.sourceContext.descriptionExcerpt).toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+    expect(JSON.stringify(observation)).not.toContain(description)
+  })
+
+  it("keeps a late verified UTF-8 citation as a bounded source-offset excerpt", () => {
+    const description = `${"€".repeat(900)}${"x".repeat(1800)} For this Backend Engineer role in Ireland, work visa sponsorship is available.`
+    const { source, packet, control } = setup(description)
+    const selected = packet.evidence.at(-1)!
+    const segment = JSON.parse(selected.summary) as { startByte: number; endByte: number; quote: string }
+    const observation = resultFor(source, packet, control, [
+      { disposition: "passed", reasonCode: "meets_criterion", evidenceReferenceIds: [selected.referenceId] },
+      { disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
+    ])
+
+    expect(observation?.status).toBe("explicit")
+    if (observation?.status !== "explicit") throw new Error("expected explicit observation")
+    expect(segment.startByte).toBeGreaterThan(1024)
+    expect(Buffer.byteLength(segment.quote, "utf8")).toBeLessThanOrEqual(900)
+    expect(observation.sourceContext).toMatchObject({ descriptionExcerpt: segment.quote, descriptionExcerptStartByte: segment.startByte })
+    expect(observation.citation).toEqual({ field: "description", startByte: segment.startByte,
+      endByte: segment.endByte, quote: segment.quote })
+    expect(Buffer.byteLength(observation.sourceContext.descriptionExcerpt, "utf8")).toBeLessThanOrEqual(1024)
+  })
+
+  it("bounds inconclusive Root excerpts at a UTF-8 boundary without changing source-relative origin", () => {
+    const description = `${"€".repeat(900)} No sponsorship information is present.`
+    const { source, packet, control } = setup(description)
+    const observation = resultFor(source, packet, control, [
+      { disposition: "uncertain", reasonCode: "evidence_missing", evidenceReferenceIds: [] },
+      { disposition: "uncertain", reasonCode: "evidence_missing", evidenceReferenceIds: [] },
+    ])
+
+    expect(observation?.status).toBe("inconclusive")
+    if (observation?.status !== "inconclusive") throw new Error("expected inconclusive observation")
+    const excerpt = Buffer.from(observation.sourceContext.descriptionExcerpt, "utf8")
+    expect(excerpt.byteLength).toBeLessThanOrEqual(1024)
+    expect(observation.sourceContext.descriptionExcerptStartByte).toBe(0)
+    expect(Buffer.from(description, "utf8").subarray(0, excerpt.byteLength)).toEqual(excerpt)
   })
 
   it("keeps omissions, uncertainty, conflicting criteria, and multiple references inconclusive", () => {
