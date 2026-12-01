@@ -6,6 +6,7 @@ import type { TaskTreeNode } from './types'
 
 const MAX_TURN_REVISION = 2_147_483_647
 const ACTIVE_TURN_STATUSES = new Set(['queued', 'in_progress', 'waiting_for_dependency', 'waiting_for_approval', 'waiting_for_user'])
+const TERMINAL_TURN_STATUSES = new Set(['completed', 'failed', 'interrupted', 'cancelled'])
 
 export interface CurrentRootWaitSelectionWatermark {
   latestTurnId: string | null | undefined
@@ -96,9 +97,7 @@ export function selectedWorkerForNode(selectedNode: TaskTreeNode | undefined, ta
 function rootWaitTurn(sessionId: string, value: unknown, turns: readonly SupervisorTurnSummary[], watermark: CurrentRootWaitSelectionWatermark) {
   if (!safeId(sessionId) || !isRecord(value)) return null
   if (value.activeTurnId === null && value.activeTurn === null) {
-    if (watermark.latestTurnId) watermark.latestStatus = '__inactive__'
-    watermark.rootTask = null
-    watermark.rootTaskConflictAt = null
+    observeTerminalTurn(sessionId, turns, watermark)
     return null
   }
   if (!safeId(value.activeTurnId) || !isRecord(value.activeTurn)) return null
@@ -116,6 +115,26 @@ function rootWaitTurn(sessionId: string, value: unknown, turns: readonly Supervi
   if (activeRows.length > 1 || activeRows.some(turn => turn.id !== id)) return null
   if (!observeActiveTurn(id, createdAt, active.revision, active.status, watermark)) return null
   return active.status === 'waiting_for_dependency' ? { id } : null
+}
+
+function observeTerminalTurn(sessionId: string, turns: readonly SupervisorTurnSummary[], watermark: CurrentRootWaitSelectionWatermark): void {
+  if (!watermark.latestTurnId) return
+  const matches = turns.filter(turn => turn.id === watermark.latestTurnId)
+  const turn = matches[0]
+  if (matches.length !== 1 || !turn || turn.sessionId !== sessionId
+    || parseCanonicalTime(turn.createdAt) !== watermark.latestCreatedAt
+    || !TERMINAL_TURN_STATUSES.has(turn.status) || !safeRevision(turn.revision)
+    || turn.revision < watermark.latestRevision) return
+  if (turn.revision === watermark.latestRevision && watermark.latestStatus !== turn.status) {
+    watermark.latestStatus = '__terminal_conflict__'
+    watermark.rootTask = null
+    watermark.rootTaskConflictAt = null
+    return
+  }
+  watermark.latestRevision = turn.revision
+  watermark.latestStatus = turn.status
+  watermark.rootTask = null
+  watermark.rootTaskConflictAt = null
 }
 
 function observeActiveTurn(id: string, createdAt: number, revision: number, status: string, watermark: CurrentRootWaitSelectionWatermark): boolean {

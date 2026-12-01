@@ -104,6 +104,32 @@ describe('current Root wait selection', () => {
     expect(derive({ watermark: second.watermark }).nodeId).toBeNull()
   })
 
+  it('does not let an unversioned empty or partial projection poison a later exact waiting read', () => {
+    const first = derive()
+    const emptyProjection = { activeTurnId: null, activeTurn: null }
+    const transient = derive({ watermark: first.watermark, active: emptyProjection })
+    expect(transient.nodeId).toBeNull()
+    expect(transient.watermark).toEqual(first.watermark)
+    const partial = derive({ watermark: transient.watermark, active: emptyProjection, turns: [] })
+    expect(partial.nodeId).toBeNull()
+    expect(partial.watermark).toEqual(first.watermark)
+    expect(derive({ watermark: partial.watermark }).nodeId).toBe(`task:${rootId}`)
+  })
+
+  it('uses an exact terminal Turn row to block a late stale waiting projection', () => {
+    const first = derive()
+    const terminal: SupervisorTurnSummary = { ...turn, status: 'completed', revision: turn.revision + 1 }
+    const inactive = derive({ watermark: first.watermark, active: { activeTurnId: null, activeTurn: null }, turns: [terminal], tasks: [] })
+    expect(inactive.nodeId).toBeNull()
+    expect(inactive.watermark).toMatchObject({ latestTurnId: turnId, latestRevision: terminal.revision, latestStatus: 'completed' })
+    expect(derive({ watermark: inactive.watermark }).nodeId).toBeNull()
+
+    const foreignTerminal = { ...terminal, sessionId: 'session-foreign' }
+    const untrusted = derive({ watermark: first.watermark, active: { activeTurnId: null, activeTurn: null }, turns: [foreignTerminal], tasks: [] })
+    expect(untrusted.watermark).toEqual(first.watermark)
+    expect(derive({ watermark: untrusted.watermark }).nodeId).toBe(`task:${rootId}`)
+  })
+
   it('rejects stale Root task rows whose durable update time goes backwards', () => {
     const first = derive({ tasks: [{ ...root, updatedAt: '2026-10-27T12:00:00.000Z' }] })
     expect(first.nodeId).toBe(`task:${rootId}`)
