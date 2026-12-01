@@ -2,8 +2,9 @@ import { describe, expect, it, vi } from "vitest"
 
 import { computeArtifactSourceDigest, InMemoryArtifactToolStore } from "../tools/artifact-tools.js"
 import { bindSelectedJobReadInput, loadSelectedJobArtifactContext, readSelectedJobSourceDigestWithClient,
-  SelectedJobSourceReadUnavailableError, selectedJobToolAllowed } from "./selected-job-artifact-context.js"
+  selectedJobToolAllowed } from "./selected-job-artifact-context.js"
 import { resolveCoverLetterBase } from "./selected-job-artifact-context.js"
+import { TurnStateRefreshRetryError } from "../turns/turn-execution-question.js"
 
 type PersonaFactFixture = {
   id: string
@@ -95,8 +96,8 @@ describe("loadSelectedJobArtifactContext", () => {
     const error = await readSelectedJobSourceDigestWithClient(client as never, "user-1", "job-1", { throwOnQueryFailure: true })
       .then(() => undefined, reason => reason)
 
-    expect(error).toBeInstanceOf(SelectedJobSourceReadUnavailableError)
-    expect(error).toMatchObject({ code: "selected_job_source_read_unavailable" })
+    expect(error).toBeInstanceOf(TurnStateRefreshRetryError)
+    expect(error).toMatchObject({ code: "turn_state_refresh_retry_required" })
     expect(String(error)).not.toContain("PRIVATE_SOURCE_QUERY_FAILURE")
     expect(client.calls[0]?.sql).toContain('FROM "User"')
     if (queryFailureAt === 5) expect(client.calls.slice(0, 4).map(call => call.sql.includes('FROM "User"') ? "User"

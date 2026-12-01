@@ -6,6 +6,7 @@ import { createPostgresReadToolDataSource } from "../tools/read-data-source.js"
 import type { SelectedJobPreparation } from "../tools/artifact-tools.js"
 import type { ToolCallRequest, ToolExecutionResult, ToolRouterContext } from "../tools/types.js"
 import type { TurnExecutionStore } from "../turns/turn-execution-types.js"
+import { TurnStateRefreshRetryError } from "../turns/turn-execution-question.js"
 import { hashArtifactContent } from "./artifact-adapters.js"
 import type { StructuredRoleResult } from "./role-results.js"
 
@@ -15,13 +16,6 @@ export type SelectedJobArtifactContextBundle = Readonly<{
   baseResumeId: string
   transientSources: readonly ArtifactSourceMaterial[]
 }>
-export type SelectedJobSourceDigestReadOptions = Readonly<{ throwOnQueryFailure?: true }>
-
-export class SelectedJobSourceReadUnavailableError extends Error {
-  readonly code = "selected_job_source_read_unavailable"
-  constructor() { super("Selected Job source could not be read"); this.name = "SelectedJobSourceReadUnavailableError" }
-}
-
 const SELECTED_JOB_READ_TOOLS = new Set(["jobs.get", "persona.retrieve", "resume.get_base"])
 const SELECTED_JOB_PRIVATE_PLACEHOLDER = "[Private selected-job response withheld]"
 
@@ -177,37 +171,30 @@ export async function readSelectedJobSourceDigestWithClient(
   client: Pick<pg.PoolClient, "query">,
   userId: string,
   jobId: string,
-  options?: SelectedJobSourceDigestReadOptions,
+  options?: Readonly<{ throwOnQueryFailure?: true }>,
 ): Promise<string | null> {
   const queryFailure = { observed: false }
   const readClient = options?.throwOnQueryFailure ? trackQueryFailures(client, queryFailure) : client
   try {
     if (!await lockSelectedJobSourceRows(readClient, userId, jobId)) return null
-    const digest = (await loadSelectedJobArtifactContext(readClient, userId, jobId)).preparation.sourceDigest
-    if (options?.throwOnQueryFailure && queryFailure.observed) throw new SelectedJobSourceReadUnavailableError()
-    return digest
+    return (await loadSelectedJobArtifactContext(readClient, userId, jobId)).preparation.sourceDigest
   }
   catch {
-    if (options?.throwOnQueryFailure && queryFailure.observed) throw new SelectedJobSourceReadUnavailableError()
+    if (options?.throwOnQueryFailure && queryFailure.observed) throw new TurnStateRefreshRetryError()
     return null
   }
 }
 
-function trackQueryFailures<T extends Pick<pg.PoolClient, "query">>(client: T, state: { observed: boolean }): T {
+function trackQueryFailures(client: Pick<pg.PoolClient, "query">, state: { observed: boolean }) {
   return new Proxy(client, { get(target, property, receiver) {
     const method = Reflect.get(target, property, receiver) as unknown
     if (property !== "query" || typeof method !== "function") return method
-    return (...args: unknown[]) => {
-      try {
-        return Promise.resolve(Reflect.apply(method, target, args)).catch(error => {
-          state.observed = true
-          throw error
-        })
-      } catch (error: unknown) {
+    return (...args: unknown[]) => Promise.resolve()
+      .then(() => Reflect.apply(method, target, args))
+      .catch(error => {
         state.observed = true
         throw error
-      }
-    }
+      })
   } })
 }
 
