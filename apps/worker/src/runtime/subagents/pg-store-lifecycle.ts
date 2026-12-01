@@ -5,7 +5,8 @@ import type { TaskGraphVerificationReport } from "./task-graph-verification-repo
 import { currentTaskGraph, loadTaskGraph } from "./task-graph-pg-state.js"
 import { verifyScheduledPrepareTaskGraphEvidence } from "./scheduled-prepare-task-graph-verification.js"
 import { taskGraphVerificationDependencyNodeKeys } from "../planning/task-graph-verification.js"
-import { verifyCompletedScoutDependencies } from "./task-graph-pg-completed-dependency-verification.js"
+import { readTaskGraphAnalystLocationAuthority, refineTaskGraphAnalystLocationFinish, verifyTaskGraphAnalystLocationDependencies,
+  type TaskGraphAnalystLocationAuthority } from "./task-graph-pg-analyst-location-verification.js"
 import { canonicalTaskGraphJson, taskGraphLifecycleKey, type StoredTaskGraphNode } from "./task-graph-snapshot.js"
 import { dateValue, transaction } from "./pg-store-persistence.js"
 import type { PgSubagentPool, SubagentTaskRecord } from "./types.js"
@@ -118,20 +119,25 @@ export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { tas
   const envelope = plainObject(safeInputResult)
   const structuredResult = envelope?.structuredResult
   const dependencyKeys = node.verification ? taskGraphVerificationDependencyNodeKeys(node.verification) : []
-  let dependencyProof: Awaited<ReturnType<typeof verifyCompletedScoutDependencies>> = null
-  if (dependencyKeys.length) {
+  const typedAnalyst = node.templateId === "analyst" && node.verificationDisposition === "typed"
+  let authority: TaskGraphAnalystLocationAuthority = { status: typedAnalyst ? "invalid_required" : "not_required" }
+  let dependencyProof: Awaited<ReturnType<typeof verifyTaskGraphAnalystLocationDependencies>> = null
+  if (typedAnalyst || dependencyKeys.length) {
     const loaded = await loadTaskGraph(client, graph.scope, true)
-    if (loaded.item && loaded.snapshot && loaded.state && loaded.state.revision === graph.expectedRevision
+    if (loaded.item?.id === graph.itemId && loaded.item.revision === graph.expectedRevision
+      && loaded.snapshot && loaded.state?.revision === graph.expectedRevision
       && canonicalTaskGraphJson(loaded.snapshot) === canonicalTaskGraphJson(graph.snapshot)) {
-      dependencyProof = await verifyCompletedScoutDependencies(client, graph.scope, loaded.snapshot, node)
+      if (typedAnalyst) authority = await readTaskGraphAnalystLocationAuthority(client, graph.scope, loaded, node)
+      if (dependencyKeys.length) dependencyProof = await verifyTaskGraphAnalystLocationDependencies(client, graph.scope, loaded.snapshot, node, authority)
     }
   }
-  const evidence = node.verificationDisposition === "typed" && node.verification
+  const ordinary = node.verificationDisposition === "typed" && node.verification
     ? await verifyTaskGraphNodeEvidence(client, { scope: { ...graph.scope, taskId: input.taskId, attemptCount: input.attemptCount }, snapshot: graph.snapshot, node, structuredResult,
       ...(dependencyKeys.length && dependencyProof ? { dependencies: dependencyProof.projections, dependencyBindings: dependencyProof.bindings } : {}),
       ...(dependencyKeys.length && dependencyProof ? { scoutJobDescriptionWitnesses: dependencyProof.jobDescriptionWitnesses } : {}),
       graphRevision: graph.expectedRevision })
     : { verified: false, report: unverifiedFailureReport(node) }
+  const evidence = "evaluation" in ordinary ? refineTaskGraphAnalystLocationFinish(ordinary, { node, authority, dependencies: dependencyProof }) : ordinary
   const typedPass = node.verificationDisposition === "typed" && evidence.verified && evidence.report.status === "passed"
   const repairReceipt = typedPass && node.repairOf ? await validateRepairTarget(client, graph, node, input.taskId, evidence.report) : null
   const repairRejected = typedPass && Boolean(node.repairOf) && !repairReceipt
