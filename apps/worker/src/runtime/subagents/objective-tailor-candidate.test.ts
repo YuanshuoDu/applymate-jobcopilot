@@ -107,7 +107,7 @@ describe("ordinary Objective tailor candidate admission", () => {
     expect(client.query).toHaveBeenCalledTimes(1)
     const [sql, values] = client.query.mock.calls[0]!
     expect(sql).toContain('FROM "Job" WHERE "userId" = $1 AND "id" = ANY($2::text[])')
-    expect(values).toEqual([scope.userId, [jobId], 512 * 1024])
+    expect(values).toEqual([scope.userId, [jobId]])
     const selection = await resolveObjectiveTailorCandidate(client as never, scope, loaded, 4, catalog!.candidates[0]!.candidateRef)
     expect(selection).toMatchObject({ candidate: { jobId, score: 8.5, materialDigest: material }, sourceAnalystKeys: ["analyst-node"] })
     expect(await resolveObjectiveTailorCandidate(client as never, scope, loaded, 3, catalog!.candidates[0]!.candidateRef)).toBeUndefined()
@@ -256,7 +256,7 @@ describe("ordinary Objective tailor candidate admission", () => {
   })
 
   it("revalidates the accepted proof after Root lease release from the current graph and source", async () => {
-    const initial = setup([{ jobId, score: 8 }])
+    const initial = setup([{ jobId, score: 8 }, { jobId: uuid(20), score: 7 }])
     const catalog = await buildObjectiveTailorCandidateCatalog(initial.client as never, scope, initial.loaded)
     const selection = await resolveObjectiveTailorCandidate(initial.client as never, scope, initial.loaded, 4, catalog!.candidates[0]!.candidateRef)
     const keys = objectiveTailorNodeKeysForCandidate(selection!.candidateRef)!
@@ -275,7 +275,10 @@ describe("ordinary Objective tailor candidate admission", () => {
       ["reviewer-task", { id: "reviewer-task", role: "reviewer", status: "queued" as const, failureReason: null, result: null }]])
     const current: LoadedGraph = { ...initial.loaded, item: { ...initial.loaded.item!, revision: 5, content: snapshot }, snapshot,
       state: taskGraphState(snapshot, 5, statuses, []), tasks }
+    initial.client.query.mockClear()
     expect(await revalidateObjectiveTailorCandidateWitness(initial.client as never, scope, current, witness)).toMatchObject({ candidateRef: witness.candidateRef })
+    expect(initial.client.query).toHaveBeenCalledTimes(1)
+    expect(initial.client.query.mock.calls[0]?.[1]?.[1]).toEqual([jobId])
     const suffixSnapshot = parseTaskGraphSnapshot({ ...snapshot, nodes: [...snapshot.nodes,
       { key: "later-scout", taskId: "later-scout-task", templateId: "scout", goal: "Explore another branch",
         successCriteria: ["Report findings"], dependsOn: [], depth: 1 },

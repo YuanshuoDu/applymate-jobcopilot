@@ -17,7 +17,7 @@ import { makeObjectiveTailorCandidateSelection, parseObjectiveTailorCandidateWit
 
 export const OBJECTIVE_TAILOR_CANDIDATE_CATALOG_SCHEMA = "agent-harness.v2.objective-tailor-candidate-catalog.v1" as const
 const MAX_ANALYSTS = 8, MAX_FINDINGS = 512, MAX_CANDIDATES = 8
-const MAX_RECONCILED_JOBS = MAX_ANALYSTS * MAX_FINDINGS, JOB_READ_BATCH_SIZE = 64, MAX_JOB_SOURCE_BYTES = 512 * 1024
+const MAX_RECONCILED_JOBS = MAX_ANALYSTS * MAX_FINDINGS, JOB_READ_BATCH_SIZE = 64
 const BATCH_TEMPLATES = new Set<string>(SELECTED_JOB_BATCH_TEMPLATE_CATALOG.flatMap(entry => [entry.writerTemplateId, entry.reviewerTemplateId]))
 type Queryable = Pick<pg.PoolClient, "query">
 export type ObjectiveTailorCandidateCard = Readonly<{ candidateRef: string; title: string; company: string; score: number }>
@@ -28,7 +28,7 @@ export type ObjectiveTailorCandidateCatalog = Readonly<{
 }>
 type CandidateEntry = Readonly<{ selection: ObjectiveTailorCandidateSelection; card: ObjectiveTailorCandidateCard }>
 type CandidatePool = Readonly<{ catalog: ObjectiveTailorCandidateCatalog; entries: readonly CandidateEntry[] }>
-type CurrentFinding = FindingOccurrence & Readonly<{ job: JobRecord; materialDigest: string }>
+type CurrentFinding = FindingOccurrence & Readonly<{ jobId: string; materialDigest: string; title: string; company: string }>
 
 /** Build the public-safe selector from the exact graph already locked and loaded by its caller. */
 export async function buildObjectiveTailorCandidateCatalog(
@@ -59,19 +59,17 @@ async function objectiveTailorCandidatePool(
   const graphDigest = sha256(graph.snapshot), statusDigest = sha256(graph.state.nodes.map(node => ({ key: node.key, status: node.status })))
   const proofByKey = new Map(proofs.map(proof => [proof.binding.nodeKey, proof] as const))
   const ranked = [...currentFindings.values()]
-    .map(finding => ({ ...finding, jobId: finding.job.id, sourceAnalystKeys: [finding.analystKey], proof: proofByKey.get(finding.analystKey) }))
+    .map(finding => ({ ...finding, sourceAnalystKeys: [finding.analystKey], proof: proofByKey.get(finding.analystKey) }))
     .sort((a, b) => b.score - a.score || compare(a.jobId, b.jobId)).slice(0, MAX_CANDIDATES)
   const entries: CandidateEntry[] = []
   for (const rankedJob of ranked) {
-    const job = rankedJob.job
-    const candidate: ObjectiveTailorCandidateProof = { jobId: job.id, score: rankedJob.score, materialDigest: rankedJob.materialDigest }
+    const candidate: ObjectiveTailorCandidateProof = { jobId: rankedJob.jobId, score: rankedJob.score, materialDigest: rankedJob.materialDigest }
     if (!rankedJob.proof) continue
     const selection = makeObjectiveTailorCandidateSelection({ scope, sourceGraphRevision: graph.revision,
       sourceGraphDigest: graphDigest, sourceStatusDigest: statusDigest, analystProofDigest: sha256(rankedJob.proof.binding),
       candidate, sourceAnalystKeys: rankedJob.sourceAnalystKeys })
     if (!selection) continue
-    entries.push({ selection, card: { candidateRef: selection.candidateRef, title: job.role.trim().slice(0, 160).trim(),
-      company: job.company.trim().slice(0, 160).trim(), score: rankedJob.score } })
+    entries.push({ selection, card: { candidateRef: selection.candidateRef, title: rankedJob.title, company: rankedJob.company, score: rankedJob.score } })
   }
   return { catalog: { schemaVersion: OBJECTIVE_TAILOR_CANDIDATE_CATALOG_SCHEMA,
     graphRevision: graph.revision, candidates: entries.map(entry => entry.card) }, entries }
@@ -105,7 +103,7 @@ export async function revalidateObjectiveTailorCandidateWitness(
   if (sha256(sourceSnapshot) !== witness.sourceGraphDigest || sourceStatusDigest !== witness.sourceStatusDigest) return undefined
   const proofs = await readAnalystProofs(client, scope, sourceSnapshot, graph.state, loaded)
   if (!proofs) return undefined
-  const current = await reconcileCurrentFindings(client, scope.userId, proofs), finding = current?.get(witness.candidate.jobId)
+  const current = await reconcileCurrentFindings(client, scope.userId, proofs, witness.candidate.jobId), finding = current?.get(witness.candidate.jobId)
   const sourceProof = finding && proofs.find(proof => proof.binding.nodeKey === finding.analystKey)
   if (!finding || !sourceProof || finding.analystKey !== witness.sourceAnalystKeys[0] || finding.score !== witness.candidate.score
     || finding.materialDigest !== witness.candidate.materialDigest || sha256(sourceProof.binding) !== witness.analystProofDigest) return undefined
@@ -163,38 +161,30 @@ async function readAnalystProofs(client: Queryable, scope: GraphIdentityScope, s
   }
   return proofs
 }
-async function reconcileCurrentFindings(client: Queryable, userId: string, proofs: readonly ScheduledDraftAnalystProof[]): Promise<Map<string, CurrentFinding> | undefined> {
+async function reconcileCurrentFindings(client: Queryable, userId: string, proofs: readonly ScheduledDraftAnalystProof[], onlyJobId?: string): Promise<Map<string, CurrentFinding> | undefined> {
   const occurrences = collectFindings(proofs)
   if (occurrences.size > MAX_RECONCILED_JOBS) return undefined
-  const jobs = await readCurrentJobs(client, userId, [...occurrences.keys()])
-  if (!jobs) return undefined
-  const current = new Map<string, CurrentFinding>()
-  for (const [jobId, rows] of occurrences) {
-    const job = jobs.get(jobId), materialDigest = job && validDisplayJob(job, jobId) ? scheduledDraftJobMaterialDigest(job) : null
-    const selected = materialDigest && currentOccurrence(rows.filter(row => row.materialDigest === materialDigest))
-    if (selected && job && materialDigest) current.set(jobId, { ...selected, job, materialDigest })
-  }
-  return current
+  const jobIds = [...occurrences.keys()].filter(id => !onlyJobId || id === onlyJobId)
+  return readCurrentJobs(client, userId, jobIds, occurrences)
 }
-async function readCurrentJobs(client: Queryable, userId: string, jobIds: readonly string[]): Promise<Map<string, JobRecord> | undefined> {
+async function readCurrentJobs(client: Queryable, userId: string, jobIds: readonly string[], occurrences: ReadonlyMap<string, readonly FindingOccurrence[]>): Promise<Map<string, CurrentFinding> | undefined> {
   if (!userId.trim() || jobIds.length > MAX_RECONCILED_JOBS || jobIds.some(id => !isCanonicalJobId(id))) return undefined
-  const ids = [...new Set(jobIds)].sort(compare), jobs = new Map<string, JobRecord>()
+  const ids = [...new Set(jobIds)].sort(compare), current = new Map<string, CurrentFinding>()
   try {
     for (let offset = 0; offset < ids.length; offset += JOB_READ_BATCH_SIZE) {
-      const batch = ids.slice(offset, offset + JOB_READ_BATCH_SIZE), requested = new Set(batch)
+      const batch = ids.slice(offset, offset + JOB_READ_BATCH_SIZE), requested = new Set(batch), seen = new Set<string>()
       const result = await client.query<JobRecord>(`SELECT "id", "company", "role", "location", "status", "score", "url", "source", "salary", "description", "keywords"
-        FROM "Job" WHERE "userId" = $1 AND "id" = ANY($2::text[])
-          AND octet_length("id") + octet_length("status"::text) + octet_length(COALESCE("company", '')) + octet_length(COALESCE("role", ''))
-            + octet_length(COALESCE("description", '')) + octet_length(COALESCE("keywords", ''))
-            + octet_length(COALESCE("location", '')) + octet_length(COALESCE("salary", ''))
-            + octet_length(COALESCE("source", '')) + octet_length(COALESCE("url", '')) <= $3`,
-      [userId, batch, MAX_JOB_SOURCE_BYTES])
+        FROM "Job" WHERE "userId" = $1 AND "id" = ANY($2::text[])`, [userId, batch])
       for (const row of result.rows) {
-        if (!requested.has(row.id) || jobs.has(row.id)) return undefined
-        jobs.set(row.id, normalizeJob(row))
+        if (!requested.has(row.id) || seen.has(row.id)) return undefined
+        seen.add(row.id)
+        const job = normalizeJob(row), materialDigest = validDisplayJob(job, row.id) ? scheduledDraftJobMaterialDigest(job) : null
+        const selected = materialDigest && currentOccurrence((occurrences.get(row.id) ?? []).filter(item => item.materialDigest === materialDigest))
+        if (selected && materialDigest) current.set(row.id, { ...selected, jobId: row.id, materialDigest,
+          title: job.role.trim().slice(0, 160).trim(), company: job.company.trim().slice(0, 160).trim() })
       }
     }
-    return jobs
+    return current
   } catch { return undefined }
 }
 function normalizeJob(row: JobRecord): JobRecord {
