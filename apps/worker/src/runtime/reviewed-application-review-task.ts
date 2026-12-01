@@ -205,8 +205,10 @@ function safeReadyTask(row: Row, input: { userId: string; sessionId: string; job
     && row.startedAt === null && row.completedAt === null
 }
 async function parseBinding(value: unknown): Promise<ReviewedApplicationReviewBinding | null> {
-  const row = record(value), scope = record(row?.receiptScope), proof = record(row?.proof)
-  if (!row || !scope || !proof || !exactKeys(row, "applicationTaskId,approvalId,jobId,proof,receiptScope,reviewTurnId,schemaVersion,sessionId,userId")
+  const row = record(value)
+  if (!row || typeof row.proof !== "object" || typeof row.receiptScope !== "object") return null
+  const proof = record(row.proof), scope = record(row.receiptScope)
+  if (!scope || !proof || !exactKeys(row, "applicationTaskId,approvalId,jobId,proof,receiptScope,reviewTurnId,schemaVersion,sessionId,userId")
     || !exactKeys(scope, "action,answersHash,expiresAt,materialHash,resourceHash,revision,toolCallId")
     || row.schemaVersion !== REVIEW_BINDING_SCHEMA || ![row.userId, row.sessionId, row.reviewTurnId, row.applicationTaskId, row.jobId, row.approvalId].every(value => text(value, 256))
     || proof.jobId !== row.jobId || proof.sourceTurnId === row.reviewTurnId

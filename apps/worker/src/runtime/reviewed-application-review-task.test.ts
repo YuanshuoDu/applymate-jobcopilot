@@ -79,6 +79,10 @@ describe("reviewed application review task binding", () => {
     query.mockResolvedValueOnce({ rows: [{ ...row, data: { ...binding,
       proof: { ...proof, reviewHash: `sha256:${"7".repeat(64)}` } } }], rowCount: 1 })
     await expect(readBinding()).resolves.toBeNull()
+    query.mockResolvedValueOnce({ rows: [{ ...row, data: { ...binding, proof: JSON.stringify(proof) } }], rowCount: 1 })
+    await expect(readBinding()).resolves.toBeNull()
+    query.mockResolvedValueOnce({ rows: [{ ...row, data: { ...binding, receiptScope: JSON.stringify(binding.receiptScope) } }], rowCount: 1 })
+    await expect(readBinding()).resolves.toBeNull()
     const mismatchedRow = { ...row, data: { ...binding, reviewTurnId: "other-turn" } }
     query.mockResolvedValueOnce({ rows: [mismatchedRow], rowCount: 1 })
     await expect(readBinding()).resolves.toBeNull()
