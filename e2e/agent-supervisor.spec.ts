@@ -12,6 +12,10 @@ const ITEM_A = 'fixture-item-a'
 const ITEM_B = 'fixture-item-b'
 const CHILD_TASK_A = 'task-child-a'
 const WAIT_TARGET_TASK = 'task-wait-target'
+const ROOT_WAIT_TASK = 'task-root-wait'
+const UNLISTED_WAIT_TARGET_TASK = 'task-unlisted-wait-target'
+const OLDEST_HISTORY_TURN = 'fixture-oldest-history-turn'
+const OLDEST_HISTORY_ROOT_TASK = 'fixture-oldest-history-root'
 const APPROVAL_ID = 'fixture-approval-a'
 const SELECTED_JOB_TURN_A = 'fixture-preparation-turn'
 const SELECTED_JOB_TURN_B = 'fixture-preparation-turn-next'
@@ -75,6 +79,11 @@ function turn(sessionId: string, turnId: string, status: string, activeStepId: s
   }
 }
 
+function rootWaitTask(sessionId: string) {
+  return { id: ROOT_WAIT_TASK, sessionId, turnId: TURN_A, rootTaskId: ROOT_WAIT_TASK, parentTaskId: null,
+    role: 'orchestrator', taskType: 'root', status: 'waiting', goal: 'Find current roles', hasResult: false, updatedAt: times.updated }
+}
+
 function event(sessionId: string, turnId: string, id: string, sequence: string, type: string, payload: unknown, extra: Record<string, unknown> = {}) {
   return {
     schemaVersion: SCHEMA,
@@ -91,7 +100,7 @@ function event(sessionId: string, turnId: string, id: string, sequence: string, 
   }
 }
 
-async function installSupervisorFixture(page: Page, selectedJobEnabled = false, selectedJobTurnGateRegression = false, selectedJobPendingWriter = false, selectedJobHistoricalArtifact = false, waitDetailsEnabled = false) {
+async function installSupervisorFixture(page: Page, selectedJobEnabled = false, selectedJobTurnGateRegression = false, selectedJobPendingWriter = false, selectedJobHistoricalArtifact = false, waitDetailsEnabled = false, rootWaitRestoreEnabled = false, rootWaitTargetProjectionOnly = false) {
   const fixture = {
     aStreamCount: 0,
     eventSequence: 0,
@@ -105,6 +114,15 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
     childTaskCompleted: false,
     taskLifecycleConnections: [] as number[],
     tasksQueryCount: 0,
+    turnHistoryRequests: [] as string[],
+    taskHistoryRequests: [] as string[],
+    rootTaskLookupRequests: [] as string[],
+    rootWaitGraphTaskLookups: [] as Array<{
+      method: string; queryKeys: string[]; taskIds: string[]; graphItemId: string | null; graphTurnId: string | null
+      rootTaskId: string | null; graphRevision: string | null; verificationSummaryVersion: string | null
+    }>,
+    rootWaitPagedTurnIds: [] as string[],
+    rootWaitPagedTaskIds: [] as string[],
     tasksQueryCountAtStartEvent: 0,
     tasksQueryCountAtCompletedEvent: 0,
     retryTurnStatus: null as string | null,
@@ -340,6 +358,7 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
       return json(route, { disposition: 'resolved' }, 202)
     }
     if (resource === 'turns') {
+      fixture.turnHistoryRequests.push(`${url.pathname}${url.search}`)
       if (parts[6] === 'retry' && route.request().method() === 'POST') {
         fixture.retryRequests.push({
           sessionId,
@@ -349,14 +368,28 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
         })
         return json(route, { inputId: 'fixture-retry-input', turnId: TURN_A, disposition: 'started', sequence: '1' }, 202)
       }
-      const selectedStatus = sessionId === SESSION_A ? stageStatus() : 'completed'
+      const selectedStatus = sessionId === SESSION_A
+        ? rootWaitRestoreEnabled ? 'waiting_for_dependency' : stageStatus()
+        : 'completed'
       const selected = sessionId === SESSION_A
         ? turn(SESSION_A, TURN_A, selectedStatus, selectedStatus === 'completed' || selectedStatus === 'failed' ? null : STEP_A)
         : turn(SESSION_B, TURN_B, 'completed', null)
+      const projectionOnlyRootWait = rootWaitTargetProjectionOnly && sessionId === SESSION_A
       const preparationTurn = selectedJobPendingWriter && sessionId === SESSION_A && fixture.selectedJobStarted
         ? { ...turn(SESSION_A, SELECTED_JOB_TURN_A, 'in_progress', null), selectedJobId: 'fixture-selected-job' }
         : null
-      return json(route, { turns: preparationTurn ? [selected, preparationTurn] : [selected], projection: { activeTurnId: selected.status === 'completed' ? null : selected.id, activeTurn: selected.status === 'completed' ? null : { id: selected.id, status: selected.status, revision: selected.revision }, queuedInputCount: 0 } })
+      const visibleTurns = projectionOnlyRootWait
+        ? [{ ...turn(SESSION_A, OLDEST_HISTORY_TURN, 'completed', null), createdAt: '2026-08-01T10:00:00.000Z', updatedAt: '2026-08-01T10:01:00.000Z', completedAt: '2026-08-01T10:01:00.000Z' }]
+        : preparationTurn ? [selected, preparationTurn] : [selected]
+      if (projectionOnlyRootWait) fixture.rootWaitPagedTurnIds.push(...visibleTurns.map(row => row.id))
+      return json(route, { turns: visibleTurns, page: {
+        hasMore: projectionOnlyRootWait, nextCursor: projectionOnlyRootWait ? 'older-turn-page' : null,
+      }, projection: {
+        activeTurnId: selected.status === 'completed' ? null : selected.id,
+        activeTurn: selected.status === 'completed' ? null : { id: selected.id, status: selected.status, revision: selected.revision },
+        ...(projectionOnlyRootWait ? { currentRootWaitTarget: { turn: selected, rootTaskId: ROOT_WAIT_TASK } } : {}),
+        queuedInputCount: 0,
+      } })
     }
     if (resource === 'tasks' && parts[6] === 'waits' && route.request().method() === 'GET') {
       const parentTaskId = parts[5] ?? ''
@@ -378,9 +411,12 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
         fixture.releaseWaitRequest = null
       }
       if (delayRegistration) setTimeout(() => { fixture.waitRegistered = true }, 180)
-      const wait = waitDetailsEnabled && sessionId === SESSION_A && parentTaskId === CHILD_TASK_A && fixture.waitRegistered
+      const childWait = waitDetailsEnabled && sessionId === SESSION_A && parentTaskId === CHILD_TASK_A && fixture.waitRegistered
+      const rootWait = rootWaitRestoreEnabled && sessionId === SESSION_A && parentTaskId === ROOT_WAIT_TASK
+      const wait = (childWait || rootWait)
         ? { mode: 'any', status: 'waiting', deadlineAt: fixture.waitDeadlineAt ?? '2026-10-27T12:00:10.000Z', parentDeadlineAt: fixture.waitParentDeadlineAt, targets: [
           { taskId: WAIT_TARGET_TASK, label: 'analyst', status: 'queued', matched: false },
+          ...(rootWaitTargetProjectionOnly && rootWait ? [{ taskId: UNLISTED_WAIT_TARGET_TASK, label: 'unlisted target', status: 'queued', matched: false }] : []),
         ] }
         : null
       if (waitDetailsEnabled && sessionId === SESSION_A && parentTaskId === CHILD_TASK_A && fixture.waitRegistrationScheduled && fixture.waitRegistered) fixture.waitRegistrationRetryServed = true
@@ -388,15 +424,38 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
       return json(route, { wait })
     }
     if (resource === 'tasks') {
+      const taskIds = url.searchParams.getAll('taskId')
+      if (rootWaitTargetProjectionOnly && taskIds.length > 0) {
+        if (sessionId === SESSION_A && url.searchParams.has('graphItemId')) {
+          fixture.rootWaitGraphTaskLookups.push({ method: route.request().method(), queryKeys: [...url.searchParams.keys()], taskIds,
+            graphItemId: url.searchParams.get('graphItemId'), graphTurnId: url.searchParams.get('graphTurnId'),
+            rootTaskId: url.searchParams.get('rootTaskId'), graphRevision: url.searchParams.get('graphRevision'),
+            verificationSummaryVersion: url.searchParams.get('verificationSummaryVersion') })
+          return json(route, { tasks: [], page: { hasMore: false, nextCursor: null } })
+        }
+        fixture.rootTaskLookupRequests.push(`${route.request().method()} ${url.pathname}${url.search}`)
+        const exactRootWaitLookup = sessionId === SESSION_A && route.request().method() === 'GET' && taskIds.length === 1
+          && taskIds[0] === ROOT_WAIT_TASK && [...url.searchParams.keys()].join(',') === 'taskId'
+        return json(route, { tasks: exactRootWaitLookup ? [rootWaitTask(sessionId)] : [],
+          page: { hasMore: false, nextCursor: null } })
+      }
+      fixture.taskHistoryRequests.push(`${url.pathname}${url.search}`)
       fixture.tasksQueryCount += 1
-      const selected = sessionId === SESSION_A ? stageStatus() : 'completed'
-      const tasks = [{ id: `task-${sessionId}`, sessionId, turnId: sessionId === SESSION_A ? TURN_A : TURN_B, parentTaskId: null, role: 'Scout', taskType: 'read', status: selected, goal: sessionId === SESSION_A ? 'Inspect saved roles' : 'B session evidence', hasResult: selected === 'completed' }]
+      const selected = sessionId === SESSION_A ? rootWaitRestoreEnabled ? 'waiting' : stageStatus() : 'completed'
+      const rootWait = rootWaitRestoreEnabled && sessionId === SESSION_A
+      const oldestHistoryRoot = { id: OLDEST_HISTORY_ROOT_TASK, sessionId, turnId: OLDEST_HISTORY_TURN,
+        rootTaskId: OLDEST_HISTORY_ROOT_TASK, parentTaskId: null, role: 'orchestrator', taskType: 'root',
+        status: 'completed', goal: 'Earlier completed work', hasResult: true, updatedAt: '2026-08-01T10:01:00.000Z' }
+      const tasks: Array<Record<string, unknown>> = rootWait
+        ? rootWaitTargetProjectionOnly ? [oldestHistoryRoot] : [rootWaitTask(sessionId)]
+        : [{ id: `task-${sessionId}`, sessionId, turnId: sessionId === SESSION_A ? TURN_A : TURN_B, parentTaskId: null, role: 'Scout', taskType: 'read', status: selected, goal: sessionId === SESSION_A ? 'Inspect saved roles' : 'B session evidence', hasResult: selected === 'completed' }]
       const selectedJobTaskGoal = selectedJobPendingWriter ? 'Prepare Systems Engineer at Fixture Systems' : 'Prepare the selected saved job'
-      if (sessionId === SESSION_A) tasks.push({ id: CHILD_TASK_A, sessionId, turnId: TURN_A, ...(waitDetailsEnabled ? { rootTaskId: `task-${SESSION_A}` } : {}), parentTaskId: `task-${SESSION_A}`, role: 'Scout', taskType: 'research', status: childStatus(), goal: 'Check child evidence', hasResult: childStatus() === 'completed' })
-      if (sessionId === SESSION_A && waitDetailsEnabled) tasks.push({
-        id: WAIT_TARGET_TASK, sessionId, turnId: TURN_A, rootTaskId: `task-${SESSION_A}`, parentTaskId: CHILD_TASK_A,
+      if (sessionId === SESSION_A && !rootWaitTargetProjectionOnly) tasks.push({ id: CHILD_TASK_A, sessionId, turnId: TURN_A, ...(waitDetailsEnabled ? { rootTaskId: rootWait ? ROOT_WAIT_TASK : `task-${SESSION_A}` } : {}), parentTaskId: rootWait ? ROOT_WAIT_TASK : `task-${SESSION_A}`, role: 'Scout', taskType: 'research', status: rootWait ? 'waiting' : childStatus(), goal: 'Check child evidence', hasResult: !rootWait && childStatus() === 'completed' })
+      if (sessionId === SESSION_A && waitDetailsEnabled && !rootWaitTargetProjectionOnly) tasks.push({
+        id: WAIT_TARGET_TASK, sessionId, turnId: TURN_A, rootTaskId: rootWait ? ROOT_WAIT_TASK : `task-${SESSION_A}`, parentTaskId: rootWait ? ROOT_WAIT_TASK : CHILD_TASK_A,
         role: 'analyst', taskType: 'research', status: 'queued', goal: 'Inspect the awaited child', hasResult: false,
       })
+      if (rootWaitTargetProjectionOnly && sessionId === SESSION_A) fixture.rootWaitPagedTaskIds.push(...tasks.map(task => String(task.id)))
       if (sessionId === SESSION_A && selectedJobTurnGateRegression) {
         tasks.push({
           id: 'selected-job-plan-root', sessionId, turnId: SELECTED_JOB_TURN_A, rootTaskId: 'selected-job-plan-root', parentTaskId: null,
@@ -420,7 +479,7 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
             updatedAt: times.updated,
           })
         }
-      } else if (sessionId === SESSION_A) {
+      } else if (sessionId === SESSION_A && !rootWaitTargetProjectionOnly) {
         tasks.push({
           id: 'selected-job-plan-root', sessionId, turnId: 'fixture-preparation-turn', rootTaskId: 'selected-job-plan-root', parentTaskId: null,
           role: 'orchestrator', taskType: 'root', status: 'running', goal: selectedJobTaskGoal, hasResult: false,
@@ -432,7 +491,10 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
           updatedAt: times.updated,
         })
       }
-      return json(route, { tasks })
+      return json(route, { tasks, page: {
+        hasMore: rootWaitTargetProjectionOnly && sessionId === SESSION_A,
+        nextCursor: rootWaitTargetProjectionOnly && sessionId === SESSION_A ? 'older-task-page' : null,
+      } })
     }
     if (resource === 'timeline') {
       if (sessionId === SESSION_A && selectedJobPendingWriter) {
@@ -1198,4 +1260,108 @@ test('durable child wait details revalidate in the mounted mocked supervisor fix
   await page.clock.fastForward(30_000)
   await expect.poll(() => fixture.waitQueryCount).toBeGreaterThan(afterSelection)
   expect(fixture.waitParentIds.slice(afterSelection).every(id => id === WAIT_TARGET_TASK)).toBe(true)
+})
+
+test('restores the current Root wait after reload while preserving manual selection and current navigation', async ({ page }, testInfo) => {
+  // This mounted browser fixture mocks auth and session routes; the owner-authenticated route itself is covered separately.
+  const fixture = await installSupervisorFixture(page, false, false, false, false, true, true)
+  const isZh = testInfo.project.name.includes('zh')
+  const copy = isZh
+    ? { any: '任一子任务', select: '选择analyst', returnToCurrent: '返回当前计划' }
+    : { any: 'Any child', select: 'Select analyst', returnToCurrent: 'Return to current plan' }
+  await page.goto(`/agent-preview?supervisor=1&locale=${isZh ? 'zh' : 'en'}&sessionId=${SESSION_A}`)
+  await showTaskDetails(page, isZh)
+
+  const rootNode = page.locator(`[data-task-node-id="task:${ROOT_WAIT_TASK}"]`)
+  const childNode = page.locator(`[data-task-node-id="task:${CHILD_TASK_A}"]`)
+  const waitCard = page.locator('[data-agent-task-wait-details="true"]')
+  await expect(rootNode).toBeVisible({ timeout: 20_000 })
+  await expect(rootNode).toHaveAttribute('aria-current', 'true')
+  await expect(waitCard).toContainText(copy.any)
+  await expect.poll(() => fixture.waitParentIds.filter(id => id === ROOT_WAIT_TASK).length).toBeGreaterThanOrEqual(1)
+
+  await childNode.click()
+  await expect(childNode).toHaveAttribute('aria-current', 'true')
+  await expect(page.getByRole('button', { name: copy.returnToCurrent })).toBeVisible()
+  await page.getByRole('button', { name: copy.returnToCurrent }).click()
+  await expect(rootNode).toHaveAttribute('aria-current', 'true')
+  await expect(waitCard).toContainText(copy.any)
+
+  const rootReadsBeforeReload = fixture.waitParentIds.filter(id => id === ROOT_WAIT_TASK).length
+  await page.reload()
+  await showTaskDetails(page, isZh)
+  await expect(rootNode).toBeVisible({ timeout: 20_000 })
+  await expect(rootNode).toHaveAttribute('aria-current', 'true')
+  await expect(waitCard).toContainText(copy.any)
+  await expect.poll(() => fixture.waitParentIds.filter(id => id === ROOT_WAIT_TASK).length).toBeGreaterThan(rootReadsBeforeReload)
+
+  await waitCard.getByRole('button', { name: copy.select }).click()
+  const targetNode = page.locator(`[data-task-node-id="task:${WAIT_TARGET_TASK}"]`)
+  await expect(targetNode).toHaveAttribute('aria-current', 'true')
+  await expect.poll(() => fixture.waitParentIds.at(-1)).toBe(WAIT_TARGET_TASK)
+})
+
+test('restores a current Root wait omitted from both history pages through its scoped projection', async ({ page }, testInfo) => {
+  const fixture = await installSupervisorFixture(page, false, false, false, false, true, true, true)
+  await page.clock.install({ time: new Date('2026-10-27T11:59:00.000Z') })
+  const isZh = testInfo.project.name.includes('zh')
+  const copy = isZh
+    ? { any: '任一子任务', waitDeadline: '等待截止时间' }
+    : { any: 'Any child', waitDeadline: 'Wait deadline' }
+  const loadMoreLabel = isZh ? '加载更多记录' : 'Load more records'
+  const expectedLookup = `GET /api/agent/sessions/${encodeURIComponent(SESSION_A)}/tasks?taskId=${encodeURIComponent(ROOT_WAIT_TASK)}`
+  const graphLookupValid = () => fixture.rootWaitGraphTaskLookups.length > 0 && fixture.rootWaitGraphTaskLookups.every(request =>
+    request.method === 'GET' && request.queryKeys.join(',') === 'taskId,taskId,graphItemId,graphTurnId,rootTaskId,graphRevision,verificationSummaryVersion'
+    && request.taskIds.join(',') === 'selected-job-plan-root,writer-fixture-draft'
+    && request.graphItemId === 'fixture-selected-job-task-graph' && request.graphTurnId === 'fixture-preparation-turn'
+    && request.rootTaskId === 'selected-job-plan-root' && request.graphRevision === '4' && request.verificationSummaryVersion === '2')
+  await page.goto(`/agent-preview?supervisor=1&locale=${isZh ? 'zh' : 'en'}&sessionId=${SESSION_A}`)
+  await showTaskDetails(page, isZh)
+
+  const rootNode = page.locator(`[data-task-node-id="task:${ROOT_WAIT_TASK}"]`)
+  const waitCard = page.locator('[data-agent-task-wait-details="true"]')
+  await expect(rootNode).toBeVisible({ timeout: 20_000 })
+  await expect(rootNode).toHaveAttribute('aria-current', 'true')
+  await expect(waitCard).toContainText(copy.any)
+  await expect(waitCard).toContainText(copy.waitDeadline)
+  await expect(waitCard.locator('time[datetime="2026-10-27T12:00:10.000Z"]')).toBeVisible()
+  await expect(page.getByRole('button', { name: loadMoreLabel })).toBeVisible()
+  const listedTarget = waitCard.locator(`[data-agent-wait-target="${WAIT_TARGET_TASK}"]`)
+  const unlistedTarget = waitCard.locator(`[data-agent-wait-target="${UNLISTED_WAIT_TARGET_TASK}"]`)
+  await expect(listedTarget).toBeVisible()
+  await expect(listedTarget.getByRole('button')).toHaveCount(0)
+  await expect(unlistedTarget).toBeVisible()
+  await expect(unlistedTarget.getByRole('button')).toHaveCount(0)
+  await expect.poll(() => fixture.rootTaskLookupRequests.length).toBeGreaterThan(0)
+  expect(fixture.rootTaskLookupRequests.every(request => request === expectedLookup)).toBe(true)
+  expect(graphLookupValid()).toBe(true)
+  expect(fixture.rootWaitPagedTurnIds).toContain(OLDEST_HISTORY_TURN)
+  expect(fixture.rootWaitPagedTurnIds).not.toContain(TURN_A)
+  expect(fixture.rootWaitPagedTaskIds).toContain(OLDEST_HISTORY_ROOT_TASK)
+  expect(fixture.rootWaitPagedTaskIds).not.toContain(ROOT_WAIT_TASK)
+  expect(fixture.rootWaitPagedTaskIds).not.toContain(CHILD_TASK_A)
+  expect(fixture.rootWaitPagedTaskIds).not.toContain(WAIT_TARGET_TASK)
+  const hasCursor = (request: string) => new URL(request, 'http://fixture.local').searchParams.has('cursor')
+  expect(fixture.turnHistoryRequests.every(request => !hasCursor(request))).toBe(true)
+  expect(fixture.taskHistoryRequests.every(request => !hasCursor(request))).toBe(true)
+  expect(fixture.waitParentIds.every(taskId => taskId === ROOT_WAIT_TASK)).toBe(true)
+
+  const lookupsBeforeReload = fixture.rootTaskLookupRequests.length
+  await page.reload()
+  await showTaskDetails(page, isZh)
+  await expect(rootNode).toBeVisible({ timeout: 20_000 })
+  await expect(rootNode).toHaveAttribute('aria-current', 'true')
+  await expect(waitCard).toContainText(copy.any)
+  await expect(waitCard).toContainText(copy.waitDeadline)
+  await expect(waitCard.locator('time[datetime="2026-10-27T12:00:10.000Z"]')).toBeVisible()
+  await expect(page.getByRole('button', { name: loadMoreLabel })).toBeVisible()
+  await expect.poll(() => fixture.rootTaskLookupRequests.length).toBeGreaterThan(lookupsBeforeReload)
+  expect(fixture.rootTaskLookupRequests.every(request => request === expectedLookup)).toBe(true)
+  expect(graphLookupValid()).toBe(true)
+  await expect(waitCard.locator(`[data-agent-wait-target="${WAIT_TARGET_TASK}"]`)).toBeVisible()
+  await expect(waitCard.locator(`[data-agent-wait-target="${WAIT_TARGET_TASK}"]`).getByRole('button')).toHaveCount(0)
+  expect(fixture.turnHistoryRequests.every(request => !hasCursor(request))).toBe(true)
+  expect(fixture.taskHistoryRequests.every(request => !hasCursor(request))).toBe(true)
+  expect(fixture.waitParentIds.every(taskId => taskId === ROOT_WAIT_TASK)).toBe(true)
+  expect(fixture.waitParentIds).not.toContain(UNLISTED_WAIT_TARGET_TASK)
 })

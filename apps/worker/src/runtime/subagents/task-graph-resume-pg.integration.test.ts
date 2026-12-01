@@ -34,7 +34,7 @@ import { recoverExpired as recoverExpiredSubagentTasks } from "./pg-store-expiry
 import { childContextSnapshot, createChildContextBuilder } from "./child-context.js"
 import { hashArtifactContent } from "./artifact-adapters.js"
 import { loadSelectedJobArtifactContext, readSelectedJobSourceDigestWithClient, resolveCoverLetterBase } from "./selected-job-artifact-context.js"
-import { TASK_GRAPH_DEPENDENCY_CONTEXT_BYTE_LIMIT, materializeTaskGraphDependencyContext } from "./task-graph-dependency-context.js"
+import { TASK_GRAPH_DEPENDENCY_CONTEXT_BYTE_LIMIT, materializeTaskGraphDependencyContext, writerArtifactReferenceFromTaskContext } from "./task-graph-dependency-context.js"
 import { selectedJobArtifactCompletionGate, selectedJobArtifactCompletionGateWithWitness } from "../selected-job-completion-gate.js"
 import { selectedJobArtifactFinalizationGuard } from "../selected-job-finalization-guard.js"
 import { commitTurnTerminal } from "../turns/turn-engine-terminal-commit.js"
@@ -43,6 +43,7 @@ import { buildModelRequest } from "../turns/turn-engine-messages.js"
 import { claimTurnLease, parseTurnJobPayload, releaseTurnLease, type TurnLease } from "../turns/lease.js"
 import { turnJobId } from "../turns/recovery-scanner.js"
 import { loadCanonicalTurnState } from "../canonical-turn-state.js"
+import { resolveRootTaskVerificationRequirements } from "../context/root-task-objective.js"
 import { loadTaskGraphCurrentObservation, mergeTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
 import { createPgInputClaimStore } from "../context/input-claim-store.js"
 import { createPgContextOwnerFence, StepContextBuilder } from "../context/step-context-builder.js"
@@ -58,11 +59,13 @@ import { NESTED_SCOUT_PROFILE_MARKER, templatesForInteractiveScoutDelegation } f
 import { TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
 import { ROLE_RESULT_SCHEMA, RoleResultValidationError, validateRoleResult, type StructuredRoleResult } from "./role-results.js"
 import { createObservedEvidenceIndex, parseAndBindStructuredResult, recordReadToolOutput } from "./child-evidence.js"
-import { parseTaskGraphVerificationReport, TASK_GRAPH_RESULT_PROJECTION_SCHEMA } from "./task-graph-command-port.js"
+import { parseTaskGraphVerificationReport, TASK_GRAPH_RESULT_PROJECTION_SCHEMA, type TaskGraphCommandPort, type TaskGraphExecutionScope, type TaskGraphScheduleReceipt } from "./task-graph-command-port.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2 } from "../planning/task-graph-verification.js"
 import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "./task-graph-pg-verification.js"
 import { projectValidatedRoleResult } from "./task-graph-result-projection.js"
 import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.js"
+import { scheduleTaskGraph } from "./pg-task-graph-command-port-schedule.js"
+import { appendObjectiveTailorWithClient, readObjectiveTailorCatalogWithClient } from "./pg-task-graph-objective-tailor.js"
 import { PgSubagentTaskStore } from "./pg-store.js"
 import { defaultSubagentPolicy, parseSubagentJobPayload, type SubagentLease, type SubagentTaskRecord } from "./types.js"
 import { subagentDispatchJobId } from "./dispatch-identity.js"
@@ -70,7 +73,7 @@ import { drainTaskGraphStopOutbox, TASK_GRAPH_STOP_OUTBOX_TOPIC } from "./task-g
 import { TASK_GRAPH_SNAPSHOT_VERSION, parseTaskGraphSnapshot, taskGraphItemId, taskGraphLifecycleKey, taskGraphProposalKey } from "./task-graph-snapshot.js"
 import { buildTaskGraphFinalSummaryBinding, TASK_GRAPH_FINAL_SUMMARY_BINDING } from "./task-graph-final-summary-binding.js"
 import { buildGroundedTaskGraphFinalResponse } from "./task-graph-final-response.js"
-import { loadTaskGraph } from "./task-graph-pg-state.js"
+import { loadTaskGraph, lockTaskGraphScope } from "./task-graph-pg-state.js"
 import { parseStoredTaskGraphVerificationReport, TASK_GRAPH_EMPTY_ANALYST_VERIFIER_VERSION } from "./task-graph-verification-report.js"
 import { hasNoCurrentAttemptTaskGraphToolReceipts } from "./task-graph-empty-analyst-proof.js"
 import { rootRecoveryEligibility } from "./task-graph-pg-lifecycle.js"
@@ -98,6 +101,7 @@ const ARCHIVED_WAIT_CALL_ID = "p3-process-archived-wait-call"
 const ARCHIVED_WAIT_TAIL_CALL_ID = "p3-process-archived-wait-unexecuted-tail"
 const ARCHIVED_WAIT_FRESH_LIST_CALL_ID = "p3-process-archived-wait-fresh-list"
 const ARCHIVED_WAIT_IDEMPOTENCY_KEY = "p3-process-archived-wait"
+const OBJECTIVE_TAILOR_DIAGNOSTIC_CALL_PREFIX = "p3-1327-objective-tailor:"
 const DISCOVERY_RESTART_DIAGNOSTIC_CALL_IDS = new Set([
   DISCOVERY_RESTART_WAIT_CALL_ID, DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID,
 ])
@@ -1025,7 +1029,48 @@ const ROOT_FAILURE_EVENT_TYPES = new Set(["turn.failed", "step.completed", "fina
 const TOOL_ITEM_TYPES = new Set(["tool_call", "tool_result"])
 const TOOL_RESULT_DIAGNOSTIC_STATUSES = new Set(["accepted", "duplicate", "waiting", "ready", "timed_out", "interrupted", "closed"])
 const WAIT_DIAGNOSTIC_STATUSES = new Set(["waiting", "ready", "timed_out", "consumed", "failed", "cancelled", "interrupted", "closed"])
-const TOOL_DIAGNOSTIC_NAMES = new Set(["agent.plan", "agent.wait", "jobs.search"])
+const TOOL_DIAGNOSTIC_NAMES = new Set(["agent.plan", "agent.tailor", "agent.wait", "jobs.search"])
+const OBJECTIVE_TAILOR_DATABASE_SQLSTATES = new Set(["42501", "42703", "23502", "23505", "40001", "40P01", "55P03"])
+const OBJECTIVE_TAILOR_COMMAND_FAILURE_CATEGORIES = new Map([
+  ["objective_tailor_root_only", "root_authority_rejected"], ["objective_tailor_not_eligible", "root_authority_rejected"],
+  ["task_graph_scope_unavailable", "root_authority_rejected"], ["task_graph_scope_invalid", "root_authority_rejected"],
+  ["task_graph_session_fenced", "root_authority_rejected"], ["task_graph_turn_fenced", "root_authority_rejected"],
+  ["task_graph_parent_fenced", "root_authority_rejected"], ["task_graph_step_fenced", "root_authority_rejected"],
+  ["objective_tailor_graph_scope_mismatch", "root_authority_rejected"], ["objective_tailor_terminal_scope_mismatch", "root_authority_rejected"],
+  ["task_graph_runtime_dependencies_unavailable", "root_authority_rejected"], ["task_graph_task_scope_invalid", "root_authority_rejected"],
+  ["steering_reconciliation_unavailable", "root_steering_rejected"], ["steering_reconciliation_operation_invalid", "root_steering_rejected"],
+  ["steering_reconciliation_root_policy_invalid", "root_steering_rejected"], ["steering_reconciliation_root_scope_invalid", "root_steering_rejected"],
+  ["steering_reconciliation_planning_root_invalid", "root_steering_rejected"], ["steering_reconciliation_pending", "root_steering_rejected"],
+  ["steering_reconciliation_pending_set_changed", "root_steering_rejected"],
+  ["node_limit", "graph_node_limit"], ["task_graph_application_filler_limit", "graph_node_limit"],
+  ["depth_limit", "graph_depth_limit"], ["subagent_depth_limit", "graph_depth_limit"],
+  ["task_graph_proposal_fan_out_limit", "graph_fan_out_limit"], ["subagent_fan_out_limit", "graph_fan_out_limit"],
+  ["missing_dependency", "graph_dependency_rejected"], ["dependency_cycle", "graph_dependency_rejected"],
+  ["dependencies_incomplete", "graph_dependency_rejected"], ["blocked_dependency", "graph_dependency_rejected"],
+  ["task_graph_dependency_unverified", "graph_dependency_rejected"], ["task_graph_dependency_blocked", "graph_dependency_rejected"],
+  ["task_graph_dependency_task_missing", "graph_dependency_rejected"], ["task_graph_template_policy_rejected", "child_action_policy_rejected"],
+  ["child_allowed_actions_exceed_parent_policy", "child_action_policy_rejected"],
+  ["node_not_found", "graph_node_rejected"], ["invalid_transition", "graph_node_rejected"],
+  ["verification_required", "graph_node_rejected"], ["verification_invalid", "graph_node_rejected"],
+  ["unsupported_verification_template", "graph_node_rejected"], ["repair_invalid", "graph_node_rejected"],
+  ["task_graph_objective_requirements_invalid", "objective_verification_rejected"],
+  ["task_graph_objective_coverage_incomplete", "objective_verification_rejected"],
+  ["task_graph_scheduled_draft_candidate_dependency_missing", "graph_dependency_rejected"],
+  ["objective_tailor_input_invalid", "candidate_input_invalid"], ["objective_tailor_unavailable", "tailor_unavailable"],
+  ["objective_tailor_source_material_stale", "candidate_source_stale"], ["objective_tailor_candidate_stale", "candidate_proof_stale"],
+  ["objective_tailor_pair_invalid", "candidate_pair_invalid"], ["revision_mismatch", "graph_revision_stale"],
+  ["revision_limit", "graph_revision_limit"], ["task_graph_state_missing", "graph_state_missing"],
+  ["idempotency_conflict", "idempotency_conflict"], ["task_graph_continuation_budget_required", "continuation_budget_required"],
+  ["task_graph_proposal_too_large", "graph_proposal_too_large"], ["task_graph_scheduled_application_filler_rejected", "graph_node_rejected"],
+  ["task_graph_repair_conflict", "graph_node_rejected"], ["invalid_shape", "graph_node_rejected"],
+  ["invalid_options", "graph_node_rejected"], ["invalid_state", "graph_state_invalid"], ["empty_proposal", "graph_node_rejected"],
+  ["duplicate_key", "graph_node_rejected"], ["unknown_template", "graph_node_rejected"],
+  ["task_graph_schedule_failed", "graph_schedule_failed"], ["objective_tailor_failed", "tailor_failed"],
+])
+const OBJECTIVE_TAILOR_COMMAND_FAILURE_MESSAGES = new Map([
+  ["Child allowed actions exceed parent policy", "child_action_policy_rejected"],
+  ["Subagent depth limit reached", "graph_depth_limit"], ["Subagent fan-out limit reached", "graph_fan_out_limit"],
+])
 const ERROR_DIAGNOSTIC_CODES = new Set([
   "final_unverified", "step_limit", "model_incomplete", "persistence_conflict", "invalid_output", "turn_execution_failed",
   "budget_exhausted", "no_progress", "evidence_missing", "evidence_conflict", "business_precondition_failed",
@@ -1037,7 +1082,16 @@ const ERROR_DIAGNOSTIC_CODES = new Set([
   "task_graph_schedule_failed", "task_graph_dispatch_conflict", "task_graph_dependency_blocked",
   "task_graph_dependency_task_missing", "task_graph_child_wait_state_failed", "revision_mismatch",
   "task_graph_revision_mismatch", "task_graph_verification_failed", "task_graph_verification_unverified",
-  "revision_limit", "idempotency_conflict",
+  "revision_limit", "idempotency_conflict", "objective_tailor_root_only", "objective_tailor_unavailable",
+  "objective_tailor_input_invalid", "objective_tailor_failed", "objective_tailor_source_material_stale",
+  "objective_tailor_candidate_stale", "objective_tailor_not_eligible", "objective_tailor_pair_invalid",
+  "objective_tailor_graph_scope_mismatch", "objective_tailor_terminal_scope_mismatch", "task_graph_task_scope_invalid",
+  "task_graph_runtime_dependencies_unavailable", "task_graph_turn_fenced", "task_graph_parent_fenced", "task_graph_step_fenced",
+  "steering_reconciliation_unavailable", "steering_reconciliation_operation_invalid", "steering_reconciliation_root_policy_invalid",
+  "steering_reconciliation_root_scope_invalid", "steering_reconciliation_planning_root_invalid", "steering_reconciliation_pending",
+  "steering_reconciliation_pending_set_changed", "task_graph_objective_requirements_invalid", "task_graph_objective_coverage_incomplete",
+  "task_graph_template_policy_rejected", "child_allowed_actions_exceed_parent_policy", "task_graph_scheduled_draft_candidate_missing",
+  "task_graph_scheduled_draft_candidate_dependency_missing", "task_graph_proposal_fan_out_limit",
 ])
 const CHILD_OUTCOME_STATUSES = new Set(["completed", "failed", "waiting", "waiting_for_user"])
 const CHILD_OUTCOME_RETRY_DISPOSITIONS = new Set(["terminal", "retryable"])
@@ -1399,6 +1453,18 @@ function diagnosticErrorCode(value: unknown): string | null {
   return /^task_graph_[a-z0-9_]{1,80}$/.test(value) ? "task_graph_other" : "other"
 }
 
+function objectiveTailorCommandFailureCategory(error: unknown): string {
+  const codeDescriptor = error && typeof error === "object" ? Object.getOwnPropertyDescriptor(error, "code") : undefined
+  const code = typeof codeDescriptor?.value === "string" ? codeDescriptor.value : null
+  const message = error instanceof Error ? error.message : null
+  const value = code ?? message
+  if (!value) return "other"
+  if (OBJECTIVE_TAILOR_DATABASE_SQLSTATES.has(value)) return value
+  if (/^[0-9A-Z]{5}$/.test(value)) return "database_sqlstate"
+  return OBJECTIVE_TAILOR_COMMAND_FAILURE_CATEGORIES.get(value)
+    ?? OBJECTIVE_TAILOR_COMMAND_FAILURE_MESSAGES.get(value) ?? "other"
+}
+
 function diagnosticErrorClass(value: unknown): string | null {
   if (typeof value !== "string" || value.length === 0) return null
   if (/^[0-9A-Z]{5}$/.test(value)) return "database"
@@ -1415,8 +1481,12 @@ function diagnosticErrorClass(value: unknown): string | null {
 }
 
 function diagnosticFixtureCallId(value: unknown): string | null {
-  return typeof value === "string" && DISCOVERY_RESTART_DIAGNOSTIC_CALL_IDS.has(value)
-    ? boundedDiagnostic(value, 128)
+  if (typeof value !== "string") return null
+  if (DISCOVERY_RESTART_DIAGNOSTIC_CALL_IDS.has(value)) return boundedDiagnostic(value, 128)
+  const suffix = value.startsWith(OBJECTIVE_TAILOR_DIAGNOSTIC_CALL_PREFIX)
+    ? value.slice(OBJECTIVE_TAILOR_DIAGNOSTIC_CALL_PREFIX.length) : ""
+  return suffix.length > 0 && suffix.length <= 128 && /^[A-Za-z0-9_-]+$/.test(suffix)
+    ? "objective-tailor-call"
     : null
 }
 
@@ -4087,6 +4157,215 @@ function latestToolResult(request: HarnessModelRequest, callId: string): unknown
     }
   }
   return null
+}
+
+function objectiveTailorCandidateFromRequest(request: HarnessModelRequest): { graphRevision: number; candidateRef: string } {
+  const catalogs: RecordValue[] = []
+  for (const message of request.messages) for (const part of message.content) {
+    if (part.type !== "text" || !part.text.includes("objective_tailor_candidate_catalog")) continue
+    const separator = part.text.indexOf("\n")
+    if (separator < 0) continue
+    try {
+      const observation = record(JSON.parse(part.text.slice(separator + 1)) as unknown)
+      const catalog = record(observation?.catalog)
+      if (observation?.kind === "objective_tailor_candidate_catalog"
+        && catalog?.schemaVersion === "agent-harness.v2.objective-tailor-candidate-catalog.v1") catalogs.push(catalog)
+    } catch { /* Ignore malformed historical observations; only a current closed catalog can be selected. */ }
+  }
+  const catalog = catalogs.at(-1)
+  const candidates = Array.isArray(catalog?.candidates) ? catalog.candidates.map(record) : []
+  const candidate = candidates[0]
+  if (!catalog || !Number.isSafeInteger(catalog.graphRevision) || candidates.length !== 1
+    || typeof candidate?.candidateRef !== "string" || !/^otc1_[a-f0-9]{64}$/.test(candidate.candidateRef)) {
+    throw new Error("Objective Tailor current candidate catalog was unavailable")
+  }
+  return { graphRevision: Number(catalog.graphRevision), candidateRef: candidate.candidateRef }
+}
+
+type ObjectiveTailorRequest = Parameters<NonNullable<TaskGraphCommandPort["appendObjectiveTailor"]>>[0]
+
+async function objectiveTailorAdmissionState(client: Pick<PoolClient, "query">, scope: TaskGraphExecutionScope) {
+  const result = await client.query<{
+    revision: number; graph: string; nodes: number; children: number; pairChildren: number; proposals: number; dispatches: number;
+    artifactVersions: number; reviews: number; applicationTasks: number; approvals: number; submissions: number; applicationCalls: number;
+  }>(`WITH children AS (
+      SELECT task."role" FROM "sub_agent_tasks" AS task
+      WHERE task."sessionId" = $1 AND task."turnId" = $2 AND task."rootTaskId" = $4 AND task."parentTaskId" = $4
+    )
+    SELECT graph."revision", md5(graph."content"::text) AS graph, jsonb_array_length(graph."content"->'nodes') AS nodes,
+      (SELECT COUNT(*)::int FROM children) AS children,
+      (SELECT COUNT(*)::int FROM children WHERE "role" IN ('writer', 'reviewer')) AS "pairChildren",
+      (SELECT COUNT(*)::int FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $4
+        AND "itemId" = graph."id" AND "payload"->>'kind' = 'proposal') AS proposals,
+      (SELECT COUNT(*)::int FROM "agent_outbox" WHERE "aggregateId" = $1 AND "topic" = 'agent.subagent.dispatch') AS dispatches,
+      (SELECT COUNT(*)::int FROM "agent_artifact_version" WHERE "sessionId" = $1 AND "userId" = $3) AS "artifactVersions",
+      (SELECT COUNT(*)::int FROM "agent_artifact_review" WHERE "sessionId" = $1 AND "userId" = $3) AS reviews,
+      (SELECT COUNT(*)::int FROM application_tasks WHERE "userId" = $3) AS "applicationTasks",
+      (SELECT COUNT(*)::int FROM "agent_approvals" WHERE "sessionId" = $1 AND "turnId" = $2 AND "userId" = $3) AS approvals,
+      (SELECT COUNT(*)::int FROM submission_attempt WHERE "userId" = $3) AS submissions,
+      (SELECT COUNT(*)::int FROM "agent_items" WHERE "sessionId" = $1 AND "turnId" = $2
+        AND "type" = 'tool_call' AND "content"->>'toolName' LIKE '%application%') AS "applicationCalls"
+    FROM "agent_items" AS graph
+    JOIN "agent_turns" AS turn ON turn."id" = graph."turnId" AND turn."sessionId" = graph."sessionId" AND turn."rootTaskId" = graph."taskId"
+    JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+    WHERE graph."sessionId" = $1 AND graph."turnId" = $2 AND turn."userId" = $3
+      AND graph."taskId" = $4 AND graph."id" = $5 AND graph."type" = 'task_graph'`,
+  [scope.sessionId, scope.turnId, scope.userId, scope.rootTaskId, taskGraphItemId(scope.rootTaskId)])
+  if (result.rows.length !== 1) throw new Error("Objective Tailor admission graph was not owned and unique")
+  return result.rows[0]!
+}
+
+function differentTailorReference(candidateRef: string): string {
+  return candidateRef.slice(0, -1) + (candidateRef.endsWith("0") ? "1" : "0")
+}
+
+async function waitForObjectiveTailorAnalyst(pool: Pool, value: Fixture, rootTaskId: string, taskId: string) {
+  const deadline = Date.now() + 30_000
+  while (Date.now() < deadline) {
+    const task = await pool.query<{ status: string; report: unknown }>(`SELECT task."status",
+        task."result"->'taskGraphVerificationReport' AS report
+      FROM "sub_agent_tasks" AS task
+      JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+        AND turn."rootTaskId" = task."rootTaskId"
+      JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+      WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 AND turn."userId" = $4
+        AND task."rootTaskId" = $5 AND task."parentTaskId" = $5 AND task."role" = 'analyst'`,
+    [taskId, value.sessionId, value.turnId, value.userId, rootTaskId])
+    const row = task.rows[0]
+    if (task.rows.length !== 1 || !row) throw new Error("Objective Tailor fixture lost its owned Analyst")
+    if (row.status === "completed") {
+      expectPassedVerificationReport(row.report, "finding-count", "findings-from-scout")
+      return
+    }
+    if (row.status !== "running" && row.status !== "queued") throw new Error("Objective Tailor fixture Analyst did not complete successfully")
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  throw new Error("Objective Tailor fixture did not persist its completed Analyst")
+}
+
+async function checkObjectiveTailorDenials(pool: Pool, input: ObjectiveTailorRequest, jobId: string, analystTaskId: string): Promise<void> {
+  const { scope } = input
+  const client = await pool.connect()
+  try {
+    await client.query("BEGIN")
+    await client.query(`SELECT set_config('app.user_id', $1, true)`, [scope.userId])
+    const deny = async (label: string, request: ObjectiveTailorRequest,
+      failure: Readonly<{ code: string; currentRevision?: number } | { message: string }>) => {
+      const before = await objectiveTailorAdmissionState(client, scope)
+      expect(before.pairChildren, label).toBe(0)
+      await expect(appendObjectiveTailorWithClient(client, request), label).rejects.toMatchObject(failure)
+      expect(await objectiveTailorAdmissionState(client, scope), label).toEqual(before)
+    }
+    // Keep each counterexample isolated on the same live lease and exact persisted proof.
+    const probe = async (run: () => Promise<void>) => {
+      await client.query("SAVEPOINT tailor_denial")
+      try { await run() }
+      finally {
+        await client.query("ROLLBACK TO SAVEPOINT tailor_denial")
+        await client.query("RELEASE SAVEPOINT tailor_denial")
+      }
+    }
+    expect(input.expectedRevision).toBeGreaterThan(1)
+    await deny("stale graph", { ...input, expectedRevision: input.expectedRevision - 1 },
+      { code: "revision_mismatch", currentRevision: input.expectedRevision })
+    await deny("forged candidate", { ...input, candidateRef: differentTailorReference(input.candidateRef) },
+      { code: "objective_tailor_candidate_stale" })
+    await probe(async () => {
+      const changed = await client.query(`UPDATE "Job" SET "description" = "description" || ' changed after selection'
+        WHERE "id" = $1 AND "userId" = $2 AND "description" IS NOT NULL`, [jobId, scope.userId])
+      expect(changed.rowCount).toBe(1)
+      await deny("stale Job source", input, { code: "objective_tailor_candidate_stale" })
+    })
+    await probe(async () => {
+      const corrupted = await client.query(`UPDATE "sub_agent_tasks"
+        SET "result" = jsonb_set("result", '{taskGraphVerificationReport,resultDigest}', to_jsonb($5::text), false)
+        WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4 AND "parentTaskId" = $4
+          AND "role" = 'analyst' AND "status" = 'completed' AND "result"#>>'{taskGraphVerificationReport,resultDigest}' <> $5`,
+      [analystTaskId, scope.sessionId, scope.turnId, scope.rootTaskId, "0".repeat(64)])
+      expect(corrupted.rowCount).toBe(1)
+      await deny("wrong persisted Analyst proof", input, { message: "task_graph_verification_report_invalid" })
+    })
+    await probe(async () => {
+      // The typed graph reserves one repair slot. Six existing nodes leave one ordinary slot for a two-node pair.
+      const turn = await client.query<{ input: unknown }>(`SELECT "input" FROM "agent_turns"
+        WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "rootTaskId" = $4`,
+      [scope.turnId, scope.sessionId, scope.userId, scope.rootTaskId])
+      expect(turn.rows).toHaveLength(1)
+      const extraNodes = Array.from({ length: TASK_GRAPH_LIMITS.maxNodes - 4 }, (_, index) => ({
+        key: `tailor-capacity-${index + 1}`, templateId: "scout", goal: "Reserve an ordinary fixture node",
+        dependsOn: [], successCriteria: ["Return an observed candidate"],
+        // Keep the Objective's canonical candidate-count lineage on its original Scout.
+        verification: { ...SCOUT_VERIFICATION, criteria: [{ ...SCOUT_VERIFICATION.criteria[0], id: `tailor-capacity-count-${index + 1}` }] },
+      }))
+      const expanded = await scheduleTaskGraph(client, { scope, templates: TASK_GRAPH_TEMPLATES,
+        proposal: { expectedRevision: input.expectedRevision, nodes: extraNodes },
+        verificationRequirements: resolveRootTaskVerificationRequirements(turn.rows[0]!.input) })
+      expect(expanded.status).toBe("accepted")
+      expect(expanded.nodes).toHaveLength(extraNodes.length)
+      // These supplemental children occupy slots only. They never run and have no verification evidence.
+      const closed = await client.query(`UPDATE "sub_agent_tasks" SET "status" = 'closed',
+        "closedAt" = CURRENT_TIMESTAMP, "completedAt" = CURRENT_TIMESTAMP, "updatedAt" = CURRENT_TIMESTAMP
+        WHERE "id" = ANY($1::text[]) AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4 AND "parentTaskId" = $4
+          AND "status" = 'queued' AND "attemptCount" = 0 AND "result" IS NULL`,
+      [expanded.nodes.map(node => node.taskId), scope.sessionId, scope.turnId, scope.rootTaskId])
+      expect(closed.rowCount).toBe(extraNodes.length)
+      const state = await objectiveTailorAdmissionState(client, scope)
+      expect(state.nodes).toBe(TASK_GRAPH_LIMITS.maxNodes - 2)
+      expect(state.children).toBe(state.nodes)
+      const catalog = await readObjectiveTailorCatalogWithClient(client, scope)
+      if (!catalog || catalog.candidates.length !== 1 || catalog.graphRevision !== state.revision) {
+        throw new Error("Capacity fixture lost its current verified candidate")
+      }
+      await deny("stale catalog after real graph expansion", input, { code: "idempotency_conflict" })
+      await deny("one ordinary slot", { ...input, expectedRevision: catalog.graphRevision,
+        candidateRef: catalog.candidates[0]!.candidateRef }, { code: "node_limit" })
+    })
+  } finally {
+    try { await client.query("ROLLBACK") } finally { client.release() }
+  }
+}
+
+async function checkObjectiveTailorReplay(pool: Pool, input: ObjectiveTailorRequest,
+  before: Awaited<ReturnType<typeof objectiveTailorAdmissionState>>, receipt: TaskGraphScheduleReceipt): Promise<void> {
+  const { scope } = input
+  const client = await pool.connect()
+  try {
+    // The pair is already committed. Hold the graph while comparing each follow-up with the same persisted state.
+    await client.query("BEGIN")
+    await client.query(`SELECT set_config('app.user_id', $1, true)`, [scope.userId])
+    await lockTaskGraphScope(client, scope, true)
+    const after = await objectiveTailorAdmissionState(client, scope)
+    expect(receipt.status).toBe("accepted")
+    expect(after).toEqual({ ...before, graph: after.graph, revision: input.expectedRevision + 1,
+      nodes: before.nodes + 2, children: before.children + 2, pairChildren: 2, proposals: before.proposals + 1, dispatches: before.dispatches + 1 })
+    expect(after.graph).not.toBe(before.graph)
+    await expect(appendObjectiveTailorWithClient(client, input)).resolves.toEqual({ ...receipt, status: "duplicate" })
+    expect(await objectiveTailorAdmissionState(client, scope)).toEqual(after)
+    await expect(appendObjectiveTailorWithClient(client, { ...input, candidateRef: differentTailorReference(input.candidateRef) }))
+      .rejects.toMatchObject({ code: "idempotency_conflict" })
+    expect(await objectiveTailorAdmissionState(client, scope)).toEqual(after)
+    await expect(appendObjectiveTailorWithClient(client, { ...input, expectedRevision: after.revision }))
+      .rejects.toMatchObject({ code: "objective_tailor_candidate_stale" })
+    expect(await objectiveTailorAdmissionState(client, scope)).toEqual(after)
+  } finally {
+    try { await client.query("ROLLBACK") } finally { client.release() }
+  }
+}
+
+function childRuntimeContextFromRequest(request: HarnessModelRequest): RecordValue {
+  const contexts: RecordValue[] = []
+  for (const message of request.messages) for (const part of message.content) {
+    if (part.type !== "text" || !part.text.includes("\"runtimeContext\"")) continue
+    const separator = part.text.indexOf("\n")
+    if (separator < 0) continue
+    try {
+      const profile = record(JSON.parse(part.text.slice(separator + 1)) as unknown)
+      const context = record(profile?.runtimeContext)
+      if (context) contexts.push(context)
+    } catch { /* Other request text is not a child runtime projection. */ }
+  }
+  if (contexts.length !== 1) throw new Error("Objective Tailor child runtime context was unavailable")
+  return contexts[0]!
 }
 
 function latestToolResultErrorFlag(request: HarnessModelRequest, callId: string): boolean | null {
@@ -10376,6 +10655,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   const scoutUnionOwner = fixture()
   const objectiveScoutAuthorityOwner = fixture()
   const objectiveAnalystAuthorityOwner = fixture()
+  const objectiveTailorAcceptanceOwner = fixture()
+  const objectiveTailorDenialOwner = fixture()
   const objectiveFindingPartitionOwner = fixture()
   const objectiveEmptySearchOwner = fixture()
   const emptyAnalystOwner = fixture()
@@ -10486,7 +10767,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       successiveReplanOwner, successiveReplanProcessOwner, leaseRecoveryOwner,
       coverageRepairOwner, scoutUnionOwner, emptyAnalystOwner, emptyAnalystOrphanOwner, emptyAnalystCurrentReceiptOwner,
       emptyAnalystMutationOwner, rootRecoveryScanOwner, archivedWaitOwner, objectiveScoutAuthorityOwner,
-      objectiveAnalystAuthorityOwner, objectiveFindingPartitionOwner, objectiveEmptySearchOwner]
+      objectiveAnalystAuthorityOwner, objectiveTailorAcceptanceOwner, objectiveTailorDenialOwner,
+      objectiveFindingPartitionOwner, objectiveEmptySearchOwner]
     const allFixtureWorkersExited = [...fixtureProcessChildren].every(processFixtureExited)
     if (!allFixtureWorkersExited) cleanupFailures.push("fixture process Workers are not proven exited; queue cleanup was refused")
     let ownerRowsMayBeDeleted = false
@@ -27041,6 +27323,927 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       releaseScoutResult.resolve()
     }
   }, 120_000)
+
+  async function runObjectiveTailorAcceptance(value: Fixture, checkDenials = false) {
+    const analystResultBytes = 8_098
+    const [workerQueue, canonical, subagentQueue, commandPortModule] = await Promise.all([
+      import("../../queue/production-bootstrap.js"), import("../canonical-turn-runtime.js"),
+      import("../../queue/subagent-queue.js"), import("./pg-task-graph-command-port.js"),
+    ])
+    const { createProductionChildExecutor } = await import("./production-child-runtime.js")
+    const { createTurnQueue, TURN_QUEUE_NAME } = await import("../turns/turn-queue.js")
+    turnQueueName = TURN_QUEUE_NAME
+    childQueueName = subagentQueue.SUBAGENT_QUEUE_NAME
+
+    await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+      [value.userId, `${value.userId}@example.invalid`])
+    await pool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+      VALUES ($1, $2, 'Objective Analyst authority fixture', 'running', 'test', CURRENT_TIMESTAMP)`, [value.sessionId, value.userId])
+    const objective = "Find and assess one software engineering role in Dublin"
+    const requirements = {
+      schemaVersion: "agent-harness.v2.objective-requirements.v1",
+      requirements: [
+        { id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } },
+        { id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } },
+      ],
+    } as const satisfies ObjectiveStartFixtureCommand["verificationRequirements"]
+    const startService = await createDisposableWebObjectiveStartService(databaseUrl!)
+    let started: ObjectiveStartFixtureResult | undefined
+    try {
+      started = await startService.commands.start({
+        sessionId: value.sessionId, userId: value.userId, clientMessageId: `p3-1231-objective-start:${value.suffix}`,
+        source: "user", objective, content: [{ type: "text", text: objective }], verificationRequirements: requirements,
+      })
+    } finally {
+      await startService.prisma.$disconnect()
+    }
+    if (!started) throw new Error("Production ObjectiveStart did not return a Turn")
+    expect(started.disposition).toBe("started")
+    value.turnId = started.turnId
+    const persistedTurn = await pool!.query<{ input: unknown; executionMode: string | null }>(
+      `SELECT "input", "executionMode" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
+      [value.turnId, value.sessionId, value.userId],
+    )
+    expect(persistedTurn.rows[0]?.executionMode).toBe("canonical_task_graph")
+    expect(record(persistedTurn.rows[0]?.input)).toMatchObject({
+      intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, verificationRequirements: requirements,
+    })
+    const jobId = fixtureJobId(value.suffix)
+    await pool!.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "location", "status", "url", "description", "source", "updatedAt")
+      VALUES ($1, $2, 'Objective Analyst Fixture', 'Software Engineer', 'Dublin', 'saved',
+        'https://jobs.example.invalid/objective-analyst', 'Build reliable services', 'greenhouse', CURRENT_TIMESTAMP)
+      ON CONFLICT ("id") DO NOTHING`, [jobId, value.userId])
+    await pool!.query(`INSERT INTO "Resume" ("id", "userId", "name", "content", "kind", "origin", "isDefault", "updatedAt")
+      VALUES ($1, $2, 'Objective Tailor integration base', $3::jsonb, 'base', 'manual', TRUE, CURRENT_TIMESTAMP)`,
+    [`p3-1327-tailor-resume-${value.suffix}`, value.userId, JSON.stringify({ text: `Synthetic resume evidence ${value.suffix}` })])
+    await pool!.query(`INSERT INTO persona_facts
+      ("id", "userId", "key", "category", "value", "normalized_value", "source", "source_ref", "confidence", "status", "allowedUses", "updated_at")
+      VALUES ($1, $2, 'language', 'language', $3, 'english-c1', 'resume', $4, 0.98, 'confirmed', ARRAY['cover_letter']::text[], CURRENT_TIMESTAMP)`,
+    [`p3-1327-tailor-fact-${value.suffix}`, value.userId, `Synthetic confirmed profile fact ${value.suffix}`, `resume:p3-1327-tailor-resume-${value.suffix}:language`])
+
+    const flags: ProductionAgentFlags = {
+      taskGraphPlanningEnabled: true, childExecutionEnabled: true, coordinationEnabled: true,
+      consumeWaitOutcomes: true, objectiveTailorEnabled: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false,
+    }
+    const profile = {
+      provider: "fixture", model: "fixture-model", nativeTools: true, structuredOutput: true, streaming: true,
+      continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: false,
+      supportsReasoningSummary: false, supportsResponseContinuation: false, supportsProviderConversation: false,
+      supportsBackgroundResponse: false, maxContextTokens: null, maxOutputTokens: 128, costClass: "low" as const,
+    }
+    const planCallId = `p3-1231-analyst-plan:${value.turnId}`
+    const waitCallId = `p3-1231-analyst-wait:${value.turnId}`
+    const waitKey = `p3-1231-analyst-wait:${value.turnId}`
+    const tailorCallId = `p3-1327-objective-tailor:${value.turnId}`
+    const pairWaitCallId = `p3-1327-tailor-pair-wait:${value.turnId}`
+    const pairWaitKey = `p3-1327-tailor-pair-wait:${value.turnId}`
+    const rootToolNames = deferredSignal<string[]>()
+    const planReceipt = deferredSignal<RecordValue>()
+    const scoutReadObserved = deferredSignal<void>()
+    const releaseScoutResult = deferredSignal<void>()
+    const analystDispatched = deferredSignal<string>()
+    const analystReadObserved = deferredSignal<string>()
+    const denialSourceReady = deferredSignal<boolean>()
+    const denialProof = deferredSignal<{ passed: true } | { failure: unknown }>()
+    let denialWriterTaskId: string | undefined
+    let denialStage = "awaiting_command"
+    let targetRootTaskId: string | null = null
+    let expectedAnalystTaskId: string | null = null
+    let expectedWriterTaskId: string | null = null
+    let expectedReviewerTaskId: string | null = null
+    let expectedCandidateRef: string | null = null
+    let expectedCandidateRevision: number | null = null
+    let analystExecutionStarted = false
+    let expectedAnalystDisplayBytes = 0
+    let rootFinalDiagnosticStage = "runtime_setup"
+    let finalWaitCallDiagnostic: RepairWaitCallInputDiagnostic | null = null
+    let finalWaitOutputDiagnostic: RecordValue = { available: false }
+    let tailorReceiptDiagnostic: RecordValue = { available: false }
+    const tailorCommandDiagnostic = { entered: false, returned: false, failureCategory: "none" }
+    let rootModelStage: "plan" | "wait" | "tailor" | "pair_wait" | "final" | "done" = "plan"
+    const taskGraphCommandPort = commandPortModule.createPgTaskGraphCommandPort(pool!)
+    const appendObjectiveTailor = taskGraphCommandPort.appendObjectiveTailor
+    if (!appendObjectiveTailor) throw new Error("Production Objective Tailor command is unavailable")
+    const observedTaskGraphCommandPort = {
+      ...taskGraphCommandPort,
+      appendObjectiveTailor: async (input: Parameters<typeof appendObjectiveTailor>[0]) => {
+        tailorCommandDiagnostic.entered = true
+        try {
+          if (checkDenials) {
+            denialStage = "pausing_consumer"
+            const childWorker = bootstrap?.subagents?.queue.worker
+            if (!childWorker || !expectedAnalystTaskId) throw new Error("Objective Tailor denial fixture did not own its worker and Analyst")
+            // Freeze only this fixture's local consumer after the actual Analyst has completed.
+            await childWorker.pause(true)
+            const before = await objectiveTailorAdmissionState(pool!, input.scope)
+            expect(before).toMatchObject({ revision: input.expectedRevision, nodes: 2, children: 2, pairChildren: 0,
+              proposals: 1, dispatches: 2, artifactVersions: 0, reviews: 0, applicationTasks: 0, approvals: 0,
+              submissions: 0, applicationCalls: 0 })
+            denialStage = "checking_denials"
+            await checkObjectiveTailorDenials(pool!, input, jobId, expectedAnalystTaskId)
+            expect(await objectiveTailorAdmissionState(pool!, input.scope)).toEqual(before)
+            denialStage = "committing_control_pair"
+            const receipt = await appendObjectiveTailor(input)
+            denialWriterTaskId = receipt.readyTaskIds[0]
+            denialStage = "reading_committed_replay"
+            await checkObjectiveTailorReplay(pool!, input, before, receipt)
+            tailorCommandDiagnostic.returned = true
+            denialProof.resolve({ passed: true })
+            return receipt
+          }
+          const receipt = await appendObjectiveTailor(input)
+          tailorCommandDiagnostic.returned = true
+          return receipt
+        } catch (error) {
+          tailorCommandDiagnostic.failureCategory = objectiveTailorCommandFailureCategory(error)
+          if (checkDenials) denialProof.resolve({ failure: error })
+          throw error
+        }
+      },
+    }
+    const runtime = await canonical.createCanonicalTurnRuntime(pool!, {
+      workerId: value.ownerId, productionFlags: flags, authorizeUsage: authorizeUnreservedUsage,
+      taskGraphTemplates: TASK_GRAPH_TEMPLATES, taskGraphCommandPort: observedTaskGraphCommandPort,
+      modelRuntimeFactory: async ({ userId: factoryUserId, state }) => {
+        const stateRootTaskId = typeof state.rootTaskId === "string" && state.rootTaskId.length > 0
+          ? state.rootTaskId : null
+        const targetFactoryCandidate = factoryUserId === value.userId && state.scope.userId === value.userId
+          && state.goal === objective && state.snapshot.goal?.id === `turn-goal:${value.turnId}`
+        const targetTurn = targetFactoryCandidate ? await pool!.query<{
+          id: string; sessionId: string; userId: string; rootTaskId: string; rootLeaseOwner: string
+          leaseVersion: number; rootAttemptCount: number
+        }>(
+          `SELECT turn."id", turn."sessionId", turn."userId", turn."leaseVersion", root."id" AS "rootTaskId",
+             root."leaseOwner" AS "rootLeaseOwner", root."attemptCount" AS "rootAttemptCount"
+           FROM "agent_turns" AS turn
+           JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+           JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
+             AND root."turnId" = turn."id" AND root."rootTaskId" = root."id"
+           WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
+             AND turn."executionMode" = 'canonical_task_graph' AND turn."status" = 'in_progress'
+             AND turn."leaseOwnerId" IS NOT NULL AND turn."leaseExpiresAt" > CURRENT_TIMESTAMP
+             AND root."parentTaskId" IS NULL AND root."role" = 'orchestrator' AND root."status" = 'running'
+             AND root."leaseOwner" = turn."leaseOwnerId" AND root."leaseExpiresAt" > CURRENT_TIMESTAMP`,
+          [value.turnId, value.sessionId, value.userId],
+        ) : undefined
+        const targetTurnMatches = targetTurn?.rows.length === 1 && targetTurn.rows[0]?.id === value.turnId
+          && targetTurn.rows[0]?.sessionId === value.sessionId && targetTurn.rows[0]?.userId === value.userId
+          && typeof targetTurn.rows[0]?.rootTaskId === "string" && targetTurn.rows[0].rootTaskId.length > 0
+          && typeof targetTurn.rows[0]?.rootLeaseOwner === "string" && targetTurn.rows[0].rootLeaseOwner.length > 0
+        if (targetTurnMatches) {
+          const persistedRootTaskId = targetTurn.rows[0]!.rootTaskId
+          if (stateRootTaskId !== null && stateRootTaskId !== persistedRootTaskId) {
+            throw new Error("p3_1231_root_state_mismatch")
+          }
+          if (targetRootTaskId !== null && targetRootTaskId !== persistedRootTaskId) {
+            throw new Error("p3_1231_root_identity_changed")
+          }
+          targetRootTaskId = persistedRootTaskId
+        }
+        const targetFactory = targetTurnMatches && targetRootTaskId === targetTurn.rows[0]?.rootTaskId
+        if (!targetFactory) {
+          const adapter: ModelAdapter = {
+            id: "p3-1231-non-target-recovery-guard", profile,
+            async *stream(request) {
+              void request
+              throw new Error("p3_1231_non_target_turn_blocked")
+            },
+          }
+          return { adapter, registry: {} as never, candidates: [] }
+        }
+        let modelRequests = 0
+        const finalProjectionFailure = async (stage: "wait" | "graph"): Promise<never> => {
+          let diagnostics = JSON.stringify({ available: false })
+          try {
+            diagnostics = compactTurnProgressDiagnostics(
+              await turnProgressDiagnostics(pool!, value.turnId, waitCallId), 900,
+            )
+          } catch { /* Keep failures bounded and fixed when the readback is unavailable. */ }
+          throw new Error(`Objective Analyst final ${stage} projection failed: ${diagnostics}`)
+        }
+        const adapter: ModelAdapter = {
+          id: "p3-1231-objective-analyst-authority-fixture", profile,
+          async *stream(request) {
+            if (request.metadata.userId !== value.userId || request.metadata.sessionId !== value.sessionId
+              || request.metadata.turnId !== value.turnId || request.metadata.taskId !== targetRootTaskId) {
+              throw new Error("p3_1231_model_request_scope_mismatch")
+            }
+            modelRequests += 1
+            if (rootModelStage === "plan") {
+              rootFinalDiagnosticStage = "plan_emitting"
+              rootModelStage = "wait"
+              rootToolNames.resolve(request.tools.map(tool => record(tool)?.name)
+                .filter((name): name is string => typeof name === "string").sort())
+              yield { type: "tool_call_completed", callId: planCallId, name: "agent.plan", arguments: {
+                expectedRevision: 0,
+                nodes: [
+                  { key: "scout", templateId: "scout", goal: "Find one current software engineering role in Dublin",
+                    successCriteria: ["Return one candidate with observed source evidence"], dependsOn: [], verification: SCOUT_VERIFICATION },
+                  { key: "analyst", templateId: "analyst", goal: "Analyze the Scout candidate and its observed evidence",
+                    successCriteria: ["Return one evidence-bound finding"], dependsOn: ["scout"], verification: DISCOVERY_ANALYST_VERIFICATION },
+                ],
+              } }
+              yield { type: "completed", finishReason: "tool_calls" }
+              rootFinalDiagnosticStage = "plan_completed"
+              return
+            }
+            if (rootModelStage === "wait") {
+              const plan = record(latestToolResult(request, planCallId))
+              if (!plan) throw new Error("Objective Analyst plan result was missing from the next model request")
+              const taskIds = planTaskIds(request, planCallId, 2)
+              const analystTaskId = taskIds[1]
+              if (!analystTaskId) throw new Error("Objective Analyst plan omitted its dependent task")
+              expectedAnalystTaskId = analystTaskId
+              planReceipt.resolve(plan)
+              if (checkDenials) {
+                rootFinalDiagnosticStage = "awaiting_persisted_analyst"
+                if (!await denialSourceReady.promise || request.signal.aborted) return
+                try {
+                  const root = targetTurn!.rows[0]!
+                  const catalog = await taskGraphCommandPort.readObjectiveTailorCatalog?.({
+                    userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId: root.rootTaskId,
+                    parentTaskId: root.rootTaskId, turnLeaseOwner: root.rootLeaseOwner, turnLeaseVersion: root.leaseVersion,
+                    parentLeaseOwner: root.rootLeaseOwner, parentAttemptCount: root.rootAttemptCount,
+                  })
+                  if (catalog?.candidates.length !== 1) throw new Error("Objective Tailor denial fixture did not read its current candidate")
+                  rootFinalDiagnosticStage = "tailor_emitting"
+                  rootModelStage = "pair_wait"
+                  yield { type: "tool_call_completed", callId: tailorCallId, name: "agent.tailor", arguments: {
+                    expectedRevision: catalog.graphRevision, candidateRef: catalog.candidates[0]!.candidateRef,
+                  } }
+                  yield { type: "completed", finishReason: "tool_calls" }
+                } catch (error) {
+                  denialProof.resolve({ failure: error })
+                  throw error
+                }
+                return
+              }
+              rootFinalDiagnosticStage = "wait_emitting"
+              rootModelStage = "tailor"
+              yield { type: "tool_call_completed", callId: waitCallId, name: "agent.wait", arguments: {
+                idempotencyKey: waitKey, taskIds: [analystTaskId], mode: "all", timeoutMs: 30_000,
+              } }
+              yield { type: "completed", finishReason: "tool_calls" }
+              rootFinalDiagnosticStage = "wait_completed"
+              return
+            }
+            if (rootModelStage === "tailor") {
+              rootFinalDiagnosticStage = "analyst_wait_outcome_received"
+              const expectedAnalystId = expectedAnalystTaskId
+              if (!expectedAnalystId) {
+                await finalProjectionFailure("wait")
+                throw new Error("Objective Analyst target was not bound")
+              }
+              rootFinalDiagnosticStage = "wait_call_outcome_resolving"
+              let wait: RecordValue | null = null
+              try {
+                wait = repairWaitOutcomeFromRequest(request, waitCallId, [expectedAnalystId], undefined,
+                  diagnostic => { finalWaitCallDiagnostic = diagnostic })
+              } catch { await finalProjectionFailure("wait") }
+              if (!wait) {
+                await finalProjectionFailure("wait")
+                throw new Error("Objective Analyst wait outcome was not resolved")
+              }
+              rootFinalDiagnosticStage = "wait_outcome_resolved"
+              const waitTasks = Array.isArray(wait.tasks) ? wait.tasks : []
+              const waitedAnalyst = record(waitTasks[0])
+              const targetIds = Array.isArray(wait.targetTaskIds) ? wait.targetTaskIds
+                : Array.isArray(wait.taskIds) ? wait.taskIds : []
+              const matchedIds = Array.isArray(wait.matchedTaskIds) ? wait.matchedTaskIds : []
+              finalWaitOutputDiagnostic = {
+                available: true,
+                status: diagnosticEnum(wait.status, WAIT_DIAGNOSTIC_STATUSES) ?? "other",
+                taskCount: diagnosticBoundedCount(waitTasks.length),
+                targetCount: diagnosticBoundedCount(targetIds.length),
+                targetMatchesAnalyst: targetIds.length === 1 && targetIds[0] === expectedAnalystId,
+                matchedCount: diagnosticBoundedCount(matchedIds.length),
+                matchedAnalyst: matchedIds.length === 1 && matchedIds[0] === expectedAnalystId,
+                taskMatchesAnalyst: waitedAnalyst?.taskId === expectedAnalystId,
+                role: diagnosticEnum(waitedAnalyst?.role, new Set(["scout", "analyst", "orchestrator"])) ?? "other",
+                taskStatus: diagnosticEnum(waitedAnalyst?.status, TASK_DIAGNOSTIC_STATUSES) ?? "other",
+                verificationReportPresent: record(waitedAnalyst?.verificationReport) !== null,
+              }
+              if (wait.status !== "ready"
+                || targetIds.length !== 1 || targetIds[0] !== expectedAnalystId
+                || matchedIds.length !== 1 || matchedIds[0] !== expectedAnalystId
+                || !waitedAnalyst || waitedAnalyst.taskId !== expectedAnalystId
+                || waitedAnalyst.role !== "analyst" || waitedAnalyst.status !== "completed") {
+                await finalProjectionFailure("wait")
+              }
+              rootFinalDiagnosticStage = "wait_target_validated"
+              try { expectPassedVerificationReport(waitedAnalyst?.verificationReport, "finding-count", "findings-from-scout") }
+              catch { await finalProjectionFailure("wait") }
+              rootFinalDiagnosticStage = "wait_evidence_validated"
+              let graph: RecordValue | null = null
+              try { graph = record(currentGraphFromRequest(request)) } catch { await finalProjectionFailure("graph") }
+              rootFinalDiagnosticStage = "graph_projection_read"
+              const nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
+              if (nodes.length !== 2 || nodes[0]?.key !== "scout" || nodes[0]?.status !== "completed"
+                || nodes[1]?.key !== "analyst" || nodes[1]?.status !== "completed") await finalProjectionFailure("graph")
+              rootFinalDiagnosticStage = "graph_nodes_validated"
+              try {
+                expectPassedVerificationReport(nodes[0]?.verificationReport, "candidate-count")
+                expectPassedVerificationReport(nodes[1]?.verificationReport, "finding-count", "findings-from-scout")
+              } catch { await finalProjectionFailure("graph") }
+              rootFinalDiagnosticStage = "graph_evidence_validated"
+              const selection = objectiveTailorCandidateFromRequest(request)
+              if (selection.graphRevision !== graph?.revision || !request.tools.some(tool => record(tool)?.name === "agent.tailor")) {
+                throw new Error("Objective Tailor catalog did not match the current graph or visible tool")
+              }
+              expectedCandidateRef = selection.candidateRef
+              expectedCandidateRevision = selection.graphRevision
+              rootModelStage = "pair_wait"
+              rootFinalDiagnosticStage = "tailor_emitting"
+              yield { type: "tool_call_completed", callId: tailorCallId, name: "agent.tailor", arguments: {
+                expectedRevision: selection.graphRevision, candidateRef: selection.candidateRef,
+              } }
+              yield { type: "completed", finishReason: "tool_calls" }
+              rootFinalDiagnosticStage = "tailor_completed"
+              return
+            }
+            if (rootModelStage === "pair_wait") {
+              if (checkDenials) {
+                // The separate success case executes the pair. Keep this Root alive until the test shuts down its Worker.
+                await new Promise<void>(resolve => {
+                  if (request.signal.aborted) resolve()
+                  else request.signal.addEventListener("abort", () => resolve(), { once: true })
+                })
+                return
+              }
+              rootFinalDiagnosticStage = "pair_wait_request_received"
+              const candidateRef = expectedCandidateRef
+              const candidateRevision = expectedCandidateRevision
+              const tailorReceipt = record(latestToolResult(request, tailorCallId))
+              const tailorNodes = Array.isArray(tailorReceipt?.nodes) ? tailorReceipt.nodes.map(record) : []
+              tailorReceiptDiagnostic = {
+                available: tailorReceipt !== null,
+                status: diagnosticEnum(tailorReceipt?.status, new Set(["accepted", "duplicate", "failed"])),
+                revisionMatches: Number.isSafeInteger(tailorReceipt?.revision) && candidateRevision !== null
+                  ? tailorReceipt?.revision === candidateRevision + 1 : false,
+                nodeCount: diagnosticBoundedCount(tailorNodes.length),
+                nodeStatuses: tailorNodes.slice(0, 3).map(node => diagnosticEnum(node?.status, new Set(["queued", "waiting", "running", "completed", "failed"])) ?? "other"),
+                nodeTaskIdCount: diagnosticBoundedCount(tailorNodes.filter(node => typeof node?.taskId === "string").length),
+              }
+              rootFinalDiagnosticStage = "pair_wait_receipt_read"
+              if (!candidateRef || candidateRevision === null || tailorReceipt?.status !== "accepted"
+                || tailorReceipt.revision !== candidateRevision + 1 || tailorNodes.length !== 2
+                || tailorNodes[0]?.status !== "queued" || tailorNodes[1]?.status !== "waiting") {
+                throw new Error("Objective Tailor did not persist the expected Writer/Reviewer pair")
+              }
+              expectedWriterTaskId = typeof tailorNodes[0]?.taskId === "string" ? tailorNodes[0].taskId : null
+              expectedReviewerTaskId = typeof tailorNodes[1]?.taskId === "string" ? tailorNodes[1].taskId : null
+              if (!expectedWriterTaskId || !expectedReviewerTaskId) throw new Error("Objective Tailor pair task identities were missing")
+              rootFinalDiagnosticStage = "pair_wait_receipt_validated"
+              rootModelStage = "final"
+              yield { type: "tool_call_completed", callId: pairWaitCallId, name: "agent.wait", arguments: {
+                idempotencyKey: pairWaitKey, taskIds: [expectedWriterTaskId, expectedReviewerTaskId], mode: "all", timeoutMs: 30_000,
+              } }
+              yield { type: "completed", finishReason: "tool_calls" }
+              return
+            }
+            if (rootModelStage === "final") {
+              const writerTaskId = expectedWriterTaskId, reviewerTaskId = expectedReviewerTaskId
+              if (!writerTaskId || !reviewerTaskId) throw new Error("Objective Tailor pair was not bound before final review")
+              let wait: RecordValue | null = null
+              try { wait = repairWaitOutcomeFromRequest(request, pairWaitCallId, [writerTaskId, reviewerTaskId], undefined,
+                diagnostic => { finalWaitCallDiagnostic = diagnostic }) }
+              catch { await finalProjectionFailure("wait") }
+              const waitTasks = Array.isArray(wait?.tasks) ? wait.tasks.map(record) : []
+              const targetIds = Array.isArray(wait?.targetTaskIds) ? wait.targetTaskIds
+                : Array.isArray(wait?.taskIds) ? wait.taskIds : []
+              const matchedIds = Array.isArray(wait?.matchedTaskIds) ? wait.matchedTaskIds : []
+              const waitedWriter = waitTasks.find(task => task?.taskId === writerTaskId)
+              const waitedReviewer = waitTasks.find(task => task?.taskId === reviewerTaskId)
+              finalWaitOutputDiagnostic = {
+                available: wait !== null,
+                status: diagnosticEnum(wait?.status, WAIT_DIAGNOSTIC_STATUSES) ?? "other",
+                taskCount: diagnosticBoundedCount(waitTasks.length),
+                targetCount: diagnosticBoundedCount(targetIds.length),
+                matchedCount: diagnosticBoundedCount(matchedIds.length),
+                writerCompleted: waitedWriter?.role === "writer" && waitedWriter.status === "completed",
+                reviewerCompleted: waitedReviewer?.role === "reviewer" && waitedReviewer.status === "completed",
+              }
+              if (wait?.status !== "ready" || targetIds.length !== 2 || new Set(targetIds).size !== 2
+                || writerTaskId === reviewerTaskId || !targetIds.includes(writerTaskId) || !targetIds.includes(reviewerTaskId)
+                || matchedIds.length !== 2 || !matchedIds.includes(writerTaskId) || !matchedIds.includes(reviewerTaskId)
+                || waitedWriter?.role !== "writer" || waitedWriter.status !== "completed"
+                || waitedReviewer?.role !== "reviewer" || waitedReviewer.status !== "completed") await finalProjectionFailure("wait")
+              let graph: RecordValue | null = null
+              try { graph = record(currentGraphFromRequest(request)) } catch { await finalProjectionFailure("graph") }
+              const nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
+              const writerNode = nodes.find(node => node?.taskId === writerTaskId)
+              const reviewerNode = nodes.find(node => node?.taskId === reviewerTaskId)
+              if (nodes.length !== 4 || nodes[0]?.key !== "scout" || nodes[0]?.status !== "completed"
+                || nodes[1]?.key !== "analyst" || nodes[1]?.status !== "completed"
+                || writerNode?.templateId !== "cover_letter_writer" || writerNode.status !== "completed"
+                || reviewerNode?.templateId !== "cover_letter_reviewer" || reviewerNode.status !== "completed") await finalProjectionFailure("graph")
+              rootFinalDiagnosticStage = "tailor_graph_validated"
+              rootModelStage = "done"
+              rootFinalDiagnosticStage = "final_text_emitting"
+              yield { type: "text_delta", text: JSON.stringify({
+                schemaVersion: "agent-harness.v2.final", response: "The verified role was found, assessed, drafted, and reviewed.",
+              }) }
+              rootFinalDiagnosticStage = "completion_emitting"
+              yield { type: "completed", finishReason: "stop" }
+              rootFinalDiagnosticStage = "completion_emitted"
+              return
+            }
+            throw new Error(`Objective Analyst root reached an unexpected model request ${modelRequests}`)
+          },
+        }
+        return { adapter, registry: {} as never, candidates: [] }
+      },
+    })
+    const childExecutor = createProductionChildExecutor({
+      pool: pool!, authorizeUsage: authorizeUnreservedUsage,
+      modelRuntimeFactory: ({ task }) => {
+        if (task.userId !== value.userId || task.sessionId !== value.sessionId || task.turnId !== value.turnId
+          || task.rootTaskId !== targetRootTaskId || task.parentTaskId !== targetRootTaskId) {
+          throw new Error("p3_1231_child_factory_scope_mismatch")
+        }
+        if (task.role === "writer" || task.role === "reviewer") {
+          const context = record(task.context), selected = record(context?.selectedJobPreparation)
+          const witness = record(context?.objectiveTailorCandidateWitness)
+          if (selected?.jobId !== jobId || context?.objectiveTailorCandidateMode !== true
+            || !expectedCandidateRef || witness?.candidateRef !== expectedCandidateRef
+            || (task.role === "writer" && task.taskType !== "cover_letter_draft")
+            || (task.role === "reviewer" && task.taskType !== "cover_letter_review")) {
+            throw new Error("p3_1327_tailor_child_binding_mismatch")
+          }
+        }
+        if (task.role === "analyst") {
+          analystExecutionStarted = true
+          analystDispatched.resolve(task.id)
+        }
+        let round = 0
+        const callId = `p3-1231-read:${task.role}:${task.id}:${task.attemptCount}`
+        const draftCallId = `p3-1327-tailor-draft:${task.id}:${task.attemptCount}`
+        const versionReadCallId = `p3-1327-tailor-version-read:${task.id}:${task.attemptCount}`
+        const reviewCallId = `p3-1327-tailor-review:${task.id}:${task.attemptCount}`
+        const searchInput = { target: "Software Engineer", location: "Dublin", limit: 10 }
+        let draftInput: RecordValue | null = null
+        let artifactRef: RecordValue | null = null
+        const reviewerArtifactRef = task.role === "reviewer" ? writerArtifactReferenceFromTaskContext(task.context, jobId) : null
+        const adapter: ModelAdapter = {
+          id: `p3-1231-${task.role}-child-fixture`, profile,
+          async *stream(request) {
+            if (request.metadata.userId !== value.userId || request.metadata.sessionId !== value.sessionId
+              || request.metadata.turnId !== value.turnId || request.metadata.taskId !== task.id) {
+              throw new Error("p3_1231_child_model_request_scope_mismatch")
+            }
+            round += 1
+            if (task.role === "writer") {
+              const base = record(childRuntimeContextFromRequest(request).coverLetterBase)
+              if (round === 1) {
+                if (request.tools.map(tool => record(tool)?.name).includes("cover_letter.draft") !== true
+                  || typeof base?.artifactId !== "string" || typeof base.baseHash !== "string") {
+                  throw new Error("Objective Tailor Writer did not receive its server-resolved draft capability")
+                }
+                draftInput = { baseArtifactId: base.artifactId, baseHash: base.baseHash,
+                  content: "Synthetic fixture letter based on confirmed profile evidence.", constraints: { maxWords: 160 } }
+                yield { type: "tool_call_completed", callId: draftCallId, name: "cover_letter.draft", arguments: draftInput }
+                yield { type: "completed", finishReason: "tool_calls" }
+                return
+              }
+              const paired = draftInput && inspectToolResultForExactToolInput(request, "cover_letter.draft", draftInput)
+              const output = paired?.status === "paired" ? record(paired.pair.result) : null
+              artifactRef = record(output?.artifactRef)
+              if (round !== 2 || !artifactRef || typeof artifactRef.artifactId !== "string"
+                || artifactRef.version !== 1 || typeof artifactRef.contentHash !== "string" || typeof artifactRef.sourceDigest !== "string") {
+                throw new Error("Objective Tailor Writer did not persist an artifact version")
+              }
+              yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA,
+                role: "writer", status: "completed", artifactRef }) }
+              yield { type: "completed", finishReason: "stop" }
+              return
+            }
+            if (task.role === "reviewer") {
+              if (!reviewerArtifactRef) throw new Error("Objective Tailor Reviewer had no exact Writer reference")
+              const readInput = { artifactRef: reviewerArtifactRef }
+              const reviewInput = { artifactRef: reviewerArtifactRef, decision: "passed", findings: [] }
+              if (round === 1) {
+                if (request.tools.map(tool => record(tool)?.name).includes("artifact.version.read") !== true) {
+                  throw new Error("Objective Tailor Reviewer could not read its immutable Writer version")
+                }
+                yield { type: "tool_call_completed", callId: versionReadCallId, name: "artifact.version.read", arguments: readInput }
+                yield { type: "completed", finishReason: "tool_calls" }
+                return
+              }
+              if (round === 2) {
+                const paired = inspectToolResultForExactToolInput(request, "artifact.version.read", readInput)
+                const output = paired.status === "paired" ? record(paired.pair.result) : null
+                const readRef = record(output?.artifactRef)
+                if (!readRef || readRef.artifactId !== reviewerArtifactRef.artifactId
+                  || readRef.version !== reviewerArtifactRef.version || readRef.contentHash !== reviewerArtifactRef.contentHash
+                  || readRef.sourceDigest !== reviewerArtifactRef.sourceDigest || !Object.hasOwn(output ?? {}, "content")) {
+                  throw new Error("Objective Tailor Reviewer could not verify the exact immutable version")
+                }
+                yield { type: "tool_call_completed", callId: reviewCallId, name: "artifact.review", arguments: reviewInput }
+                yield { type: "completed", finishReason: "tool_calls" }
+                return
+              }
+              const paired = inspectToolResultForExactToolInput(request, "artifact.review", reviewInput)
+              const output = paired.status === "paired" ? record(paired.pair.result) : null
+              if (round !== 3 || output?.status !== "passed" || typeof output.reviewHash !== "string") {
+                throw new Error("Objective Tailor Reviewer did not persist a passed review receipt")
+              }
+              yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA,
+                role: "reviewer", status: "completed", artifactRef: reviewerArtifactRef,
+                reviewStatus: "passed", reviewHash: output.reviewHash }) }
+              yield { type: "completed", finishReason: "stop" }
+              return
+            }
+            if (task.role === "scout") {
+              if (round === 1) {
+                expect(request.tools.map(tool => record(tool)?.name)).toContain("jobs.search")
+                yield { type: "tool_call_completed", callId, name: "jobs.search", arguments: searchInput }
+                yield { type: "completed", finishReason: "tool_calls" }
+                return
+              }
+              if (round !== 2) throw new Error("Objective Scout reached an unexpected model round")
+              const paired = latestToolResultForExactToolInput(request, "jobs.search", searchInput)
+              const output = record(paired?.result)
+              const jobs = Array.isArray(output?.jobs) ? output.jobs.map(record) : []
+              const job = jobs.find(candidate => candidate?.id === jobId)
+              if (!job || job.source !== "greenhouse") throw new Error("Objective Scout did not observe its owner job through jobs.search")
+              scoutReadObserved.resolve()
+              await releaseScoutResult.promise
+              const evidence = { id: `read:job:${jobId}`, kind: "job", ref: jobId, source: job.source }
+              const result = {
+                schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
+                candidates: [{ jobId, source: job.source, url: null, evidenceIds: [evidence.id] }],
+                evidence: [evidence], summary: "Found one owner-scoped Dublin role",
+              }
+              yield { type: "text_delta", text: JSON.stringify(result) }
+              yield { type: "completed", finishReason: "stop" }
+              return
+            }
+            if (task.role !== "analyst") throw new Error("Objective child executor received an unsupported role")
+            if (round === 1) {
+              const context = taskGraphDependencyContextFromModelRequest(request)
+              const items = Array.isArray(context.items) ? context.items.map(record) : []
+              const source = items.find(item => item?.dependencyKey === "scout")
+              expect(items).toHaveLength(1)
+              expect(source).toMatchObject({ dependencyKey: "scout", role: "scout", taskStatus: "completed" })
+              expect(record(source?.result)).toMatchObject({
+                schemaVersion: TASK_GRAPH_RESULT_PROJECTION_SCHEMA, trust: "untrusted", availability: "available",
+                role: "scout", status: "completed", candidateCount: 1, evidenceCount: 1,
+                candidates: [{ jobId, source: "greenhouse", evidenceKinds: ["job"] }],
+              })
+              expectPassedVerificationReport(source?.verification, "candidate-count")
+              expect(request.tools.map(tool => record(tool)?.name)).toContain("jobs.get")
+              yield { type: "tool_call_completed", callId, name: "jobs.get", arguments: { jobId } }
+              yield { type: "completed", finishReason: "tool_calls" }
+              return
+            }
+            if (round !== 2) throw new Error("Objective Analyst reached an unexpected model round")
+            const paired = inspectToolResultForExactToolInput(request, "jobs.get", { jobId })
+            if (paired.status !== "paired" || record(record(paired.pair.result)?.job)?.id !== jobId) {
+              throw new Error("Objective Analyst did not observe the bound job through jobs.get")
+            }
+            const readJob = record(record(paired.pair.result)?.job)
+            if (!readJob || readJob.source !== "greenhouse") throw new Error("Objective Analyst job receipt source was invalid")
+            analystReadObserved.resolve(task.id)
+            const evidence = { id: `read:job:${jobId}`, kind: "job", ref: jobId, source: readJob.source }
+            const result = {
+              schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed",
+              findings: [{ jobId, score: 8.5, evidenceIds: [evidence.id] }], evidence: [evidence],
+              summary: "Assessed the Scout role using the owner job record",
+            }
+            result.summary += "x".repeat(analystResultBytes - Buffer.byteLength(JSON.stringify(result), "utf8"))
+            const text = JSON.stringify(result)
+            expectedAnalystDisplayBytes = Buffer.byteLength(redactSensitiveText(text), "utf8")
+            yield { type: "text_delta", text }
+            yield { type: "completed", finishReason: "stop" }
+          },
+        }
+        return adapter
+      },
+    })
+    bootstrap = await workerQueue.createProductionWorkerBootstrap({
+      pool: pool!, runtime, ownerId: value.ownerId, turnQueueFactory: createTurnQueue, turnRecoveryIntervalMs: 100,
+      waitResolver: { intervalMs: 10, batchSize: 10, ownerId: `p3-1231-objective-wait-resolver-${value.suffix}` },
+      subagents: { execute: childExecutor, intervalMs: 10 },
+    })
+
+    try {
+      const expectedRootControls = ["agent.ask_user", "agent.list", "agent.plan", "agent.reconcile", "agent.retire_superseded_scout", "agent.tailor", "agent.wait"]
+      let names: string[]
+      try {
+        names = await withinIntegrationDeadline(rootToolNames.promise, "ObjectiveStart Root did not request its tools", 30_000)
+      } catch {
+        const progress = await turnProgressDiagnostics(pool!, value.turnId, planCallId, [])
+        throw new Error(`ObjectiveStart Analyst root tools first failure: ${compactTurnProgressDiagnostics(progress, 3_000)}`)
+      }
+      expect(names).toEqual(expectedRootControls)
+      let plan: RecordValue
+      try {
+        plan = await withinIntegrationDeadline(planReceipt.promise, "ObjectiveStart Root did not return the Analyst plan result", 30_000)
+      } catch {
+        const progress = await turnProgressDiagnostics(pool!, value.turnId, planCallId, [])
+        throw new Error(`ObjectiveStart Analyst first failure: ${compactTurnProgressDiagnostics(progress, 3_000)}`)
+      }
+      expect(plan).toMatchObject({ status: "accepted", revision: 1 })
+      const receiptNodes = Array.isArray(plan.nodes) ? plan.nodes.map(record) : []
+      expect(receiptNodes).toHaveLength(2)
+      expect(receiptNodes[0]).toMatchObject({ key: "scout", status: "queued" })
+      expect(receiptNodes[1]).toMatchObject({ key: "analyst", status: "waiting" })
+      const scoutTaskId = receiptNodes[0]?.taskId
+      const analystTaskId = receiptNodes[1]?.taskId
+      expect(typeof scoutTaskId).toBe("string")
+      expect(typeof analystTaskId).toBe("string")
+      if (typeof scoutTaskId !== "string" || typeof analystTaskId !== "string") throw new Error("Objective plan child IDs were missing")
+      const persistedRootId = targetRootTaskId
+      if (!persistedRootId) throw new Error("Objective Analyst Root identity was not persisted")
+      if (!checkDenials) await waitForPersistedTaskWait(pool!, value.turnId, waitKey, 30_000, waitCallId, undefined, undefined, {
+        userId: value.userId, sessionId: value.sessionId, parentTaskId: persistedRootId,
+      })
+      await withinIntegrationDeadline(scoutReadObserved.promise, "Objective Scout did not observe the fixture Job", 30_000)
+      const scoutReadReceipt = await pool!.query<{ callContent: unknown; resultContent: unknown }>(
+        `SELECT callItem."content" AS "callContent", resultItem."content" AS "resultContent"
+         FROM "agent_items" AS callItem
+         JOIN "agent_items" AS resultItem ON resultItem."sessionId" = callItem."sessionId"
+           AND resultItem."turnId" = callItem."turnId" AND resultItem."taskId" = callItem."taskId"
+           AND resultItem."type" = 'tool_result' AND resultItem."content"->>'toolCallId' = callItem."content"->>'toolCallId'
+         JOIN "agent_sessions" AS session ON session."id" = callItem."sessionId"
+         JOIN "agent_turns" AS turn ON turn."id" = callItem."turnId" AND turn."sessionId" = callItem."sessionId"
+         WHERE callItem."sessionId" = $1 AND callItem."turnId" = $2 AND callItem."taskId" = $3
+           AND callItem."type" = 'tool_call' AND callItem."content"->>'toolName' = 'jobs.search'
+           AND callItem."content"->>'toolCallId' = $4 AND session."userId" = $5 AND turn."userId" = $5`,
+        [value.sessionId, value.turnId, scoutTaskId, `p3-1231-read:scout:${scoutTaskId}:1`, value.userId],
+      )
+      expect(scoutReadReceipt.rows).toHaveLength(1)
+      expect(record(record(scoutReadReceipt.rows[0]?.callContent)?.input)).toEqual({
+        target: "Software Engineer", location: "Dublin", limit: 10,
+      })
+      const scoutSearchJobs = record(record(scoutReadReceipt.rows[0]?.resultContent)?.output)?.jobs
+      expect(Array.isArray(scoutSearchJobs) && scoutSearchJobs.map(record).some(job => job?.id === jobId && job.source === "greenhouse")).toBe(true)
+
+      const persistedRoot = await pool!.query<{ id: string; role: string; allowedActions: string[] }>(
+        `SELECT root."id", root."role", root."allowedActions" FROM "agent_turns" AS turn
+         JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
+         JOIN "agent_sessions" AS session ON session."id" = turn."sessionId"
+         WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND session."userId" = $3`,
+        [value.turnId, value.sessionId, value.userId],
+      )
+      expect(persistedRoot.rows).toHaveLength(1)
+      const root = persistedRoot.rows[0]!
+      expect(root.role).toBe("orchestrator")
+      expect(root.allowedActions.slice().sort()).toEqual(expectedRootControls)
+      expect(root.allowedActions).not.toContain("jobs.search")
+
+      const graphResult = await pool!.query<{ content: unknown; revision: number }>(
+        `SELECT item."content", item."revision" FROM "agent_items" AS item
+         JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = item."sessionId"
+         JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
+         WHERE item."id" = $1 AND item."sessionId" = $2 AND item."turnId" = $3 AND item."taskId" = $4
+           AND item."type" = 'task_graph' AND turn."userId" = $5 AND session."userId" = $5`,
+        [taskGraphItemId(root.id), value.sessionId, value.turnId, root.id, value.userId],
+      )
+      expect(graphResult.rows).toHaveLength(1)
+      expect([1, 2]).toContain(graphResult.rows[0]?.revision)
+      const graph = record(graphResult.rows[0]?.content)
+      expect(graph?.schemaVersion).toBe(TASK_GRAPH_SNAPSHOT_VERSION)
+      const graphNodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
+      const scoutNode = graphNodes.find(node => node?.key === "scout")
+      const analystNode = graphNodes.find(node => node?.key === "analyst")
+      expect(scoutNode).toMatchObject({
+        taskId: scoutTaskId, templateId: "scout", dependsOn: [], verificationDisposition: "typed", verification: SCOUT_VERIFICATION,
+      })
+      expect(analystNode).toMatchObject({
+        taskId: analystTaskId, templateId: "analyst", dependsOn: ["scout"], verificationDisposition: "typed",
+        verification: DISCOVERY_ANALYST_VERIFICATION,
+      })
+      expect(analystNode?.verification).toMatchObject({ criteria: [
+        { id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } },
+        { id: "findings-from-scout", check: { kind: "findings_from_scout_dependency", dependencyNodeKey: "scout" } },
+      ] })
+
+      const children = await pool!.query<{
+        id: string; role: string; taskType: string; status: string; depth: number; allowedActions: string[]
+        constraints: string[]; expectedOutputSchema: unknown; rootTaskId: string; parentTaskId: string; userId: string
+      }>(
+        `SELECT child."id", child."role", child."taskType", child."status", child."depth", child."allowedActions",
+           child."constraints", child."expectedOutputSchema", child."rootTaskId", child."parentTaskId", session."userId"
+         FROM "sub_agent_tasks" AS child
+         JOIN "agent_sessions" AS session ON session."id" = child."sessionId"
+         JOIN "agent_turns" AS turn ON turn."id" = child."turnId" AND turn."sessionId" = child."sessionId"
+         WHERE child."id" = ANY($1::text[]) AND child."sessionId" = $2 AND child."turnId" = $3
+           AND child."rootTaskId" = $4 AND child."parentTaskId" = $4 AND session."userId" = $5 AND turn."userId" = $5`,
+        [[scoutTaskId, analystTaskId], value.sessionId, value.turnId, root.id, value.userId],
+      )
+      expect(children.rows).toHaveLength(2)
+      const scout = children.rows.find(child => child.id === scoutTaskId)
+      const analyst = children.rows.find(child => child.id === analystTaskId)
+      expect(scout).toMatchObject({
+        id: scoutTaskId, role: "scout", taskType: "job_discovery", status: "running", depth: 1,
+        rootTaskId: root.id, parentTaskId: root.id, userId: value.userId,
+        allowedActions: [...TASK_GRAPH_TEMPLATES.scout.allowedActions, "wait_subagents", "scout.delegate", "scout.results"],
+        constraints: TASK_GRAPH_TEMPLATES.scout.constraints, expectedOutputSchema: TASK_GRAPH_TEMPLATES.scout.expectedOutputSchema,
+      })
+      expect(analyst).toMatchObject({
+        id: analystTaskId, role: "analyst", taskType: TASK_GRAPH_TEMPLATES.analyst.taskType, status: "waiting", depth: 1,
+        rootTaskId: root.id, parentTaskId: root.id, userId: value.userId,
+        allowedActions: TASK_GRAPH_TEMPLATES.analyst.allowedActions,
+        constraints: TASK_GRAPH_TEMPLATES.analyst.constraints,
+        expectedOutputSchema: TASK_GRAPH_TEMPLATES.analyst.expectedOutputSchema,
+      })
+      expect(analystExecutionStarted).toBe(false)
+      const dispatches = await pool!.query<{ taskId: string }>(
+        `SELECT dispatch."payload"->>'taskId' AS "taskId" FROM "agent_outbox" AS dispatch
+         WHERE dispatch."topic" = 'agent.subagent.dispatch' AND dispatch."aggregateId" = $1
+           AND dispatch."payload"->>'taskId' = ANY($2::text[]) ORDER BY dispatch."payload"->>'taskId'`,
+        [value.sessionId, [scoutTaskId, analystTaskId]],
+      )
+      expect(dispatches.rows.map(dispatch => dispatch.taskId)).toEqual([scoutTaskId])
+      expect(analystExecutionStarted).toBe(false)
+      releaseScoutResult.resolve()
+      expect(await withinIntegrationDeadline(analystDispatched.promise, "Validated Scout did not release the Analyst", 30_000)).toBe(analystTaskId)
+      expect(await withinIntegrationDeadline(analystReadObserved.promise, "Analyst did not read the bound Scout job", 30_000)).toBe(analystTaskId)
+      if (checkDenials) {
+        await waitForObjectiveTailorAnalyst(pool!, value, persistedRootId, analystTaskId)
+        denialSourceReady.resolve(true)
+        const proof = await withinIntegrationDeadline(denialProof.promise, "Objective Tailor admission decisions were not observed", 30_000)
+          .catch(() => { throw new Error(`Objective Tailor denial fixture did not settle at ${rootFinalDiagnosticStage}/${denialStage}`) })
+        if ("failure" in proof) throw proof.failure
+        return
+      }
+      try {
+        await waitForTurnStatus(pool!, value.turnId, "completed", 75_000, pairWaitCallId)
+      } catch (error) {
+        const failure = waitForTurnStatusFailureDiagnostic(error)
+        let progress = JSON.stringify({ available: false })
+        try {
+          progress = compactTurnProgressDiagnostics(
+            await turnProgressDiagnostics(pool!, value.turnId, pairWaitCallId, [tailorCallId]), 1_600,
+          )
+        } catch { /* Keep fixture failure output bounded if readback is unavailable. */ }
+        throw new Error(`Objective Analyst completion failed at ${rootFinalDiagnosticStage}; status=${JSON.stringify(failure)}; waitCall=${JSON.stringify(finalWaitCallDiagnostic ?? { available: false })}; waitOutput=${JSON.stringify(finalWaitOutputDiagnostic)}; tailorReceipt=${JSON.stringify(tailorReceiptDiagnostic)}; tailorCommand=${JSON.stringify(tailorCommandDiagnostic)}; progress=${progress}`)
+      }
+
+      if (!expectedWriterTaskId || !expectedReviewerTaskId || !expectedCandidateRef) throw new Error("Objective Tailor proof was not retained through terminal completion")
+      const completedChildren = await pool!.query<{ id: string; role: string; status: string; result: unknown; context: unknown }>(
+        `SELECT child."id", child."role", child."status", child."result", child."context" FROM "sub_agent_tasks" AS child
+         JOIN "agent_sessions" AS session ON session."id" = child."sessionId"
+         JOIN "agent_turns" AS turn ON turn."id" = child."turnId" AND turn."sessionId" = child."sessionId"
+         WHERE child."id" = ANY($1::text[]) AND child."sessionId" = $2 AND child."turnId" = $3
+           AND child."rootTaskId" = $4 AND child."parentTaskId" = $4 AND session."userId" = $5 AND turn."userId" = $5`,
+        [[scoutTaskId, analystTaskId, expectedWriterTaskId, expectedReviewerTaskId], value.sessionId, value.turnId, persistedRootId, value.userId],
+      )
+      expect(completedChildren.rows).toHaveLength(4)
+      expect(completedChildren.rows.map(child => `${child.role}:${child.status}`).sort()).toEqual([
+        "analyst:completed", "reviewer:completed", "scout:completed", "writer:completed",
+      ])
+      const scoutResult = record(record(completedChildren.rows.find(child => child.role === "scout")?.result)?.structuredResult)
+      const analystEnvelope = record(completedChildren.rows.find(child => child.id === analystTaskId && child.role === "analyst")?.result)
+      const analystResult = record(analystEnvelope?.structuredResult)
+      const finalText = analystEnvelope?.finalText
+      expect(expectedAnalystDisplayBytes).toBeGreaterThan(0)
+      expect(expectedAnalystDisplayBytes).toBeLessThan(analystResultBytes)
+      expect(typeof finalText === "string" ? Buffer.byteLength(finalText, "utf8") : 0).toBe(expectedAnalystDisplayBytes)
+      expect(Buffer.byteLength(JSON.stringify(analystResult), "utf8")).toBe(analystResultBytes)
+      expect(Buffer.byteLength(JSON.stringify(analystEnvelope), "utf8")).toBeGreaterThan(16 * 1024)
+      expect(Buffer.byteLength(JSON.stringify({ ...analystEnvelope, finalText: "" }), "utf8")).toBeLessThanOrEqual(16 * 1024)
+      const writerResult = record(record(completedChildren.rows.find(child => child.role === "writer")?.result)?.structuredResult)
+      const reviewerResult = record(record(completedChildren.rows.find(child => child.role === "reviewer")?.result)?.structuredResult)
+      expect(scoutResult).toMatchObject({ role: "scout", status: "completed", candidates: [{ jobId, source: "greenhouse" }] })
+      expect(analystResult).toMatchObject({ role: "analyst", status: "completed", findings: [{ jobId, score: 8.5 }] })
+      expect(writerResult?.role === "writer" && writerResult.status === "completed"
+        && reviewerResult?.role === "reviewer" && reviewerResult.status === "completed"
+        && reviewerResult.reviewStatus === "passed").toBe(true)
+      expect(scoutResult?.candidates).toEqual([{ jobId, source: "greenhouse", url: null, evidenceIds: [`read:job:${jobId}`] }])
+      expect(analystResult?.findings).toEqual([{ jobId, score: 8.5, evidenceIds: [`read:job:${jobId}`] }])
+      expect(scoutResult?.evidence).toEqual([{ id: `read:job:${jobId}`, kind: "job", ref: jobId, source: "greenhouse" }])
+      expect(analystResult?.evidence).toEqual([{ id: `read:job:${jobId}`, kind: "job", ref: jobId, source: "greenhouse" }])
+      const analystReadReceipt = await pool!.query<{ resultContent: unknown }>(
+        `SELECT resultItem."content" AS "resultContent" FROM "agent_items" AS callItem
+         JOIN "agent_items" AS resultItem ON resultItem."sessionId" = callItem."sessionId"
+           AND resultItem."turnId" = callItem."turnId" AND resultItem."taskId" = callItem."taskId"
+           AND resultItem."type" = 'tool_result' AND resultItem."content"->>'toolCallId' = callItem."content"->>'toolCallId'
+         JOIN "agent_sessions" AS session ON session."id" = callItem."sessionId"
+         JOIN "agent_turns" AS turn ON turn."id" = callItem."turnId" AND turn."sessionId" = callItem."sessionId"
+         WHERE callItem."sessionId" = $1 AND callItem."turnId" = $2 AND callItem."taskId" = $3
+           AND callItem."type" = 'tool_call' AND callItem."content"->>'toolName' = 'jobs.get'
+           AND callItem."content"->>'toolCallId' = $4 AND session."userId" = $5 AND turn."userId" = $5`,
+        [value.sessionId, value.turnId, analystTaskId, `p3-1231-read:analyst:${analystTaskId}:1`, value.userId],
+      )
+      expect(analystReadReceipt.rows).toHaveLength(1)
+      expect(record(record(analystReadReceipt.rows[0]?.resultContent)?.output)?.job).toMatchObject({ id: jobId, source: "greenhouse" })
+      expectPassedVerificationReport(record(completedChildren.rows.find(child => child.role === "scout")?.result)?.taskGraphVerificationReport, "candidate-count")
+      const analystReport = record(analystEnvelope?.taskGraphVerificationReport)
+      expectPassedVerificationReport(analystReport, "finding-count", "findings-from-scout")
+      const sourceBindings = Array.isArray(analystReport?.dependencyBindings) ? analystReport.dependencyBindings.map(record) : []
+      expect(sourceBindings).toHaveLength(1)
+      expect(sourceBindings[0]).toMatchObject({ nodeKey: "scout", taskId: scoutTaskId, attemptCount: 1 })
+      for (const field of ["nodeDigest", "resultDigest", "evidenceDigest", "reportDigest"] as const) {
+        expect(sourceBindings[0]?.[field]).toMatch(/^[a-f0-9]{64}$/)
+      }
+      const writerContext = record(completedChildren.rows.find(child => child.id === expectedWriterTaskId)?.context)
+      const reviewerContext = record(completedChildren.rows.find(child => child.id === expectedReviewerTaskId)?.context)
+      const writerWitness = record(writerContext?.objectiveTailorCandidateWitness)
+      const reviewerWitness = record(reviewerContext?.objectiveTailorCandidateWitness)
+      expect(writerWitness?.sourceAnalystKeys).toEqual(["analyst"])
+      const writerDependencies = record(writerContext?.taskGraphDependencyResults)?.items
+      expect(writerDependencies).toMatchObject([{
+        dependencyKey: "analyst", role: "analyst",
+        result: { findings: [{ jobId, score: 8.5 }] },
+        verification: { resultDigest: analystReport?.resultDigest, evidenceDigest: analystReport?.evidenceDigest },
+      }])
+      expect(record(Array.isArray(writerDependencies) ? record(writerDependencies[0])?.result : null)).not.toHaveProperty("summary")
+      expect(writerContext?.objectiveTailorCandidateMode === true && reviewerContext?.objectiveTailorCandidateMode === true
+        && writerWitness?.candidateRef === expectedCandidateRef && reviewerWitness?.candidateRef === expectedCandidateRef
+        && writerWitness?.candidateRef === reviewerWitness?.candidateRef
+        && record(writerContext?.selectedJobPreparation)?.jobId === jobId
+        && record(reviewerContext?.selectedJobPreparation)?.jobId === jobId).toBe(true)
+      const writerArtifactRef = record(writerResult?.artifactRef), reviewerArtifactRef = record(reviewerResult?.artifactRef)
+      const versions = await pool!.query<{ artifactId: string; version: number; contentHash: string; sourceDigest: string; taskId: string; jobId: string }>(
+        `SELECT version."artifactId", version."version", version."contentHash", version."sourceDigest", version."taskId", version."jobId"
+         FROM "agent_artifact_version" AS version
+         JOIN "agent_sessions" AS session ON session."id" = version."sessionId"
+         JOIN "agent_turns" AS turn ON turn."id" = $5 AND turn."sessionId" = version."sessionId"
+         WHERE version."sessionId" = $1 AND version."jobId" = $2 AND version."taskId" = $3
+           AND session."userId" = $4 AND turn."userId" = $4`,
+        [value.sessionId, jobId, expectedWriterTaskId, value.userId, value.turnId],
+      )
+      const reviews = await pool!.query<{ artifactId: string; version: number; status: string; reviewHash: string; taskId: string; jobId: string }>(
+        `SELECT review."artifactId", review."version", review."status", review."reviewHash", review."taskId", review."jobId"
+         FROM "agent_artifact_review" AS review
+         JOIN "agent_sessions" AS session ON session."id" = review."sessionId"
+         JOIN "agent_turns" AS turn ON turn."id" = $5 AND turn."sessionId" = review."sessionId"
+         WHERE review."sessionId" = $1 AND review."jobId" = $2 AND review."taskId" = $3
+           AND session."userId" = $4 AND turn."userId" = $4`,
+        [value.sessionId, jobId, expectedReviewerTaskId, value.userId, value.turnId],
+      )
+      expect(versions.rows.length === 1 && reviews.rows.length === 1
+        && versions.rows[0]?.version === 1 && versions.rows[0]?.taskId === expectedWriterTaskId
+        && versions.rows[0]?.jobId === jobId && versions.rows[0]?.artifactId === writerArtifactRef?.artifactId
+        && versions.rows[0]?.contentHash === writerArtifactRef?.contentHash && versions.rows[0]?.sourceDigest === writerArtifactRef?.sourceDigest
+        && reviewerArtifactRef?.artifactId === writerArtifactRef?.artifactId && reviewerArtifactRef?.version === writerArtifactRef?.version
+        && reviewerArtifactRef?.contentHash === writerArtifactRef?.contentHash && reviewerArtifactRef?.sourceDigest === writerArtifactRef?.sourceDigest
+        && reviews.rows[0]?.status === "passed" && reviews.rows[0]?.taskId === expectedReviewerTaskId
+        && reviews.rows[0]?.jobId === jobId && reviews.rows[0]?.artifactId === writerArtifactRef?.artifactId
+        && reviews.rows[0]?.version === writerArtifactRef?.version
+        && reviews.rows[0]?.reviewHash === reviewerResult?.reviewHash).toBe(true)
+      const toolReceipts = await pool!.query<{ taskId: string; toolName: string; callStatus: string | null; resultStatus: string }>(
+        `SELECT call."taskId", call."content"->>'toolName' AS "toolName", call."content"->>'status' AS "callStatus", result."status" AS "resultStatus"
+         FROM "agent_items" AS call
+         JOIN "agent_items" AS result ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId"
+           AND result."taskId" = call."taskId" AND result."stepId" = call."stepId" AND result."type" = 'tool_result'
+           AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+         JOIN "agent_sessions" AS session ON session."id" = call."sessionId"
+         JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId"
+         WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = ANY($3::text[])
+           AND call."type" = 'tool_call' AND session."userId" = $4 AND turn."userId" = $4`,
+        [value.sessionId, value.turnId, [expectedWriterTaskId, expectedReviewerTaskId], value.userId],
+      )
+      expect(toolReceipts.rows.map(row => `${row.taskId === expectedWriterTaskId ? "writer" : "reviewer"}:${row.toolName}:${row.callStatus}:${row.resultStatus}`).sort()).toEqual([
+        "reviewer:artifact.review:completed:completed", "reviewer:artifact.version.read:completed:completed", "writer:cover_letter.draft:completed:completed",
+      ])
+      const applicationEffects = await pool!.query<{ applicationTasks: string; approvals: string; submissions: string }>(
+        `SELECT (SELECT COUNT(*)::text FROM application_tasks WHERE "userId" = $1 AND "jobId" = $2) AS "applicationTasks",
+          (SELECT COUNT(*)::text FROM "agent_approvals" WHERE "userId" = $1 AND "sessionId" = $3 AND "turnId" = $4) AS "approvals",
+          (SELECT COUNT(*)::text FROM submission_attempt WHERE "userId" = $1 AND "jobId" = $2) AS "submissions"`,
+        [value.userId, jobId, value.sessionId, value.turnId],
+      )
+      expect(applicationEffects.rows[0]).toEqual({ applicationTasks: "0", approvals: "0", submissions: "0" })
+      const completedTurn = await pool!.query<{ status: string; rootTaskId: string | null; finalResponse: string | null }>(
+        `SELECT turn."status", turn."rootTaskId", turn."finalResponse" FROM "agent_turns" AS turn
+         JOIN "agent_sessions" AS session ON session."id" = turn."sessionId"
+         WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND session."userId" = $3`,
+        [value.turnId, value.sessionId, value.userId],
+      )
+      expect(completedTurn.rows).toHaveLength(1)
+      expect(completedTurn.rows[0]?.status).toBe("completed")
+      expect(completedTurn.rows[0]?.rootTaskId).toBe(persistedRootId)
+      const finalResponse = record(JSON.parse(completedTurn.rows[0]?.finalResponse ?? "null"))
+      if (!finalResponse) throw new Error("Objective Analyst final response was not persisted")
+      expect(finalResponse).toMatchObject({ schemaVersion: "agent-harness.v2.final", completed: true, terminalReason: "goal_satisfied" })
+      await expectGroundedTaskGraphFinalCopies(pool!, value, persistedRootId, finalResponse, "The verified role was found, assessed, drafted, and reviewed.")
+      expect(finalResponse.response).toContain("Search results: 1 unique job reported (complete coverage).")
+      expect(finalResponse.response).toContain("Analysis results: 1 unique job with findings reported (complete coverage).")
+      expect(finalResponse.summary).toContain("discovered jobs: 1")
+      expect(finalResponse.summary).toContain("analyzed jobs: 1")
+    } finally {
+      releaseScoutResult.resolve()
+      if (checkDenials) {
+        denialSourceReady.resolve(false)
+        try {
+          if (denialWriterTaskId) {
+            await new PgSubagentTaskStore(pool!).close({ taskId: denialWriterTaskId, sessionId: value.sessionId, now: new Date() })
+          }
+        } finally {
+          await pool!.query(`UPDATE "agent_sessions" SET "status" = 'aborted', "updatedAt" = CURRENT_TIMESTAMP
+            WHERE "id" = $1 AND "userId" = $2`, [value.sessionId, value.userId])
+        }
+      }
+    }
+  }
+
+  it("runs ObjectiveStart through verified Analyst evidence and a production Tailor Writer/Reviewer pair",
+    () => runObjectiveTailorAcceptance(objectiveTailorAcceptanceOwner), 120_000)
+
+  it("denies stale Objective Tailor proof and insufficient capacity and replays one persisted pair",
+    () => runObjectiveTailorAcceptance(objectiveTailorDenialOwner, true), 120_000)
 
   it("aggregates distinct findings across Analysts and recovers an actual duplicate shortfall", async () => {
     const value = objectiveFindingPartitionOwner
