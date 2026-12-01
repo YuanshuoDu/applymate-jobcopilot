@@ -2386,12 +2386,25 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   }, 300_000)
 
   let reviewedBrowserContained = false
+  let needsFreshMultipartSite = false
   async function witnessBrowserContainment() {
+    if (needsFreshMultipartSite) {
+      assertCompletedFillIntegrationGuard()
+      const queue = applyQueue, priorSite = site
+      if (!queue || priorSite?.exitCode !== 0 || (worker && !exited(worker))
+        || await queue.isPaused() || await queue.getWorkersCount() !== 0) {
+        throw new Error("reviewed_multipart_fixture_not_restored")
+      }
+      await liveCompletedFillJob(queue)
+      site = spawnFixture("site")
+      await waitCompletedFillMarker(site, "FIXTURE_READY")
+      needsFreshMultipartSite = false
+    }
     if (!site?.stdin) throw new Error("reviewed_browser_containment_site_unavailable")
     const before = await requestFixtureStats()
     expect(before).toMatchObject({ reviewedBrowserWritesSealed: false, deniedBrowserWriteCount: 0,
       reviewedReceiverRequestCount: 0, blocked: [] })
-    // Keep write denial latched through teardown, after the existing submission witnesses.
+    // Keep write denial latched for the lifetime of this site.
     site.stdin.write("seal-reviewed-browser-writes\n")
     await waitLine(site, "REVIEWED_BROWSER_WRITES_SEALED")
     const probe = spawnFixture("reviewed-browser-probe")
@@ -2406,6 +2419,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   }
 
   it("denies an unrouted native reviewed POST at the browser front door", witnessBrowserContainment, 90_000)
+  // The legacy multipart test can leave its published job pending if the final hold fails.
+  it.each(completedFillOrders)("settles the real completed-Fill submission with %s", witnessCompletedFillStop, 300_000)
 
   it("requires the actual native multipart attachment before one protected submission and receipt", async ({ onTestFinished }) => {
     if (!reviewedBrowserContained) await witnessBrowserContainment()
@@ -2646,7 +2661,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     return intent
   }
 
-  it.each(completedFillOrders)("settles the real completed-Fill submission with %s", async order => {
+  async function witnessCompletedFillStop(order: CompletedFillOrder) {
+    reviewedBrowserContained = false
+    needsFreshMultipartSite = true
     const queue = applyQueue, observer = completedFillObserver
     if (!queue || !observer || !turnQueue || !subagentQueue) throw new Error("completed_fill_fixture_resources_unavailable")
     const lifetime = new AbortController()
@@ -2762,7 +2779,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (cleanupFailed) throw new Error(failure ? failure.message + "_cleanup_unconfirmed" : "completed_fill_integration_cleanup_unconfirmed")
     }
     if (failure) throw failure
-  }, 300_000)
+  }
 })
 
 async function requestFixtureStats(): Promise<FixtureStats> {
