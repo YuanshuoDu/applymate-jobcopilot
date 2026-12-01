@@ -154,7 +154,8 @@ async function defaultTools(pool: pg.Pool, store: TurnEngineStore, task: Subagen
     }
   }
   const coverLetterBase = task.role === "writer" && selectedJobPreparation && artifacts
-    ? await resolveCoverLetterBase(artifacts, task.userId, selectedJobPreparation.jobId)
+    ? await (selectedJobSource?.resolveCoverLetterBase?.(artifacts)
+      ?? resolveCoverLetterBase(artifacts, task.userId, selectedJobPreparation.jobId))
     : undefined
   const serverContext = selectedJobPreparation ? {
     selectedJobPreparation,

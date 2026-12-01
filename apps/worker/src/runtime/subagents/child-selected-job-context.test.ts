@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 import type { ModelAdapter } from "@jobcopilot/agent-model"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
+import { createPgInterruptPersistence } from "../interrupt/persistence.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification-contract.js"
 import { buildModelRequest } from "../turns/turn-engine-messages.js"
 import { childContextSnapshot, createChildContextBuilder } from "./child-context.js"
@@ -20,8 +21,14 @@ import { defaultSubagentPolicy, type SubagentLease, type SubagentStore, type Sub
 const mocks = vi.hoisted(() => ({ loadGraph: vi.fn(), loadObjective: vi.fn(), loadScheduled: vi.fn(), readBinding: vi.fn() }))
 vi.mock("./objective-tailor-current-binding.js", () => ({ readCurrentObjectiveTailorBinding: mocks.readBinding }))
 vi.mock("./task-graph-pg-state.js", () => ({ loadTaskGraph: mocks.loadGraph }))
-vi.mock("./objective-tailor-writer-source.js", () => ({ loadObjectiveTailorChildSource: mocks.loadObjective }))
-vi.mock("./scheduled-draft-writer-source.js", () => ({ loadSelectedJobArtifactContextForChild: mocks.loadScheduled }))
+vi.mock("./objective-tailor-writer-source.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./objective-tailor-writer-source.js")>(),
+  loadObjectiveTailorChildSource: mocks.loadObjective,
+}))
+vi.mock("./scheduled-draft-writer-source.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./scheduled-draft-writer-source.js")>(),
+  loadSelectedJobArtifactContextForChild: mocks.loadScheduled,
+}))
 
 const scope: GraphIdentityScope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1" }
 const jobId = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
@@ -58,6 +65,81 @@ function fakePool() {
   }
   const pool = { connect: vi.fn(async () => client) }
   return { client, connect: pool.connect, pool: pool as unknown as pg.Pool }
+}
+
+function barrier() {
+  let open!: () => void
+  const reached = new Promise<void>(resolve => { open = resolve })
+  return { reached, open }
+}
+
+function objectiveBaseStopRace(lease: SubagentLease, order: "stop first" | "base first") {
+  const writerBoundary = barrier(), resumeWriter = barrier(), stopAtSession = barrier(), baseReleased = barrier()
+  const trace: string[] = []
+  let baseHoldsSession = false, interrupted = false
+  let pendingBase: Record<string, unknown> | undefined, committedBase: Record<string, unknown> | undefined
+  const rows = (...values: Record<string, unknown>[]) => ({ rows: values, rowCount: values.length })
+  const readClient = { query: vi.fn(async (sql: string) => {
+    if (sql === "COMMIT") trace.push("snapshot committed")
+    return rows()
+  }), release: vi.fn() }
+  const baseClient = { query: vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+    if (sql.includes("pg_current_xact_id()")) return rows({ transaction_id: "101" })
+    if (sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")) {
+      baseHoldsSession = true
+      trace.push("base locked Session")
+      return rows({ id: lease.sessionId, status: "running" })
+    }
+    if (sql.includes('FROM "agent_turns"') && sql.includes("FOR UPDATE")) {
+      trace.push("base checked Turn")
+      return interrupted ? rows() : rows({ id: lease.turnId })
+    }
+    if (sql.includes("FOR UPDATE OF session, turn, root, task")) {
+      trace.push("base locked task fence")
+      return interrupted ? rows() : rows({ id: lease.id })
+    }
+    if (sql.includes('FROM "sub_agent_tasks" AS parent')) return rows({ id: lease.rootTaskId })
+    if (sql.startsWith('INSERT INTO "agent_artifact"')) {
+      trace.push("base insert")
+      if (order === "base first") { writerBoundary.open(); await resumeWriter.reached }
+      pendingBase = { id: values[0], userId: values[1], jobId: values[2], artifactType: values[3],
+        lifecycle: "base", version: 1, baseId: values[0], baseHash: values[4], content: JSON.parse(String(values[5])),
+        hash: values[6], constraintHash: values[7], provenanceRefs: values[8], evidenceRefs: values[9],
+        previousHash: null, createdAt: new Date(), updatedAt: new Date() }
+      return rows(pendingBase)
+    }
+    if (sql.includes('SELECT task."leaseExpiresAt" > clock_timestamp()')) {
+      trace.push("base rechecked lease")
+      return rows({ live: !interrupted })
+    }
+    if (sql === "COMMIT") { committedBase = pendingBase; trace.push("base committed") }
+    if (sql === "COMMIT" || sql === "ROLLBACK") { baseHoldsSession = false; baseReleased.open() }
+    return rows()
+  }), release: vi.fn() }
+  const stopClient = { query: vi.fn(async (sql: string) => {
+    if (sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")) {
+      stopAtSession.open()
+      if (baseHoldsSession) await baseReleased.reached
+      return rows({ status: "running" })
+    }
+    if (sql.includes('FROM "agent_turns"') && sql.includes("FOR UPDATE")) return rows({ status: "in_progress" })
+    if (sql.includes('UPDATE "agent_turns"')) return { rows: [], rowCount: 1 }
+    if (sql.includes('UPDATE "agent_sessions"')) return rows({ eventSequence: "1" })
+    if (sql === "COMMIT") { interrupted = true; trace.push("Stop committed") }
+    return rows()
+  }), release: vi.fn() }
+  const pool = {
+    connect: vi.fn().mockResolvedValueOnce(readClient).mockResolvedValueOnce(readClient).mockResolvedValue(baseClient),
+    query: vi.fn(async (sql: string) => {
+      if (sql.includes('FROM "agent_artifact"') && order === "stop first") {
+        writerBoundary.open()
+        await resumeWriter.reached
+      }
+      return rows()
+    }),
+  } as unknown as pg.Pool
+  const stop = createPgInterruptPersistence({ connect: async () => stopClient as unknown as pg.PoolClient })
+  return { pool, stop, trace, writerBoundary, resumeWriter, stopAtSession, baseClient, committedBase: () => committedBase }
 }
 
 describe("child selected-job context", () => {
@@ -168,7 +250,9 @@ describe("child selected-job context", () => {
     mocks.loadObjective.mockResolvedValueOnce(source).mockResolvedValueOnce(undefined)
     mocks.loadScheduled.mockReset()
 
-    await expect(loadChildSelectedJobSource(pool, objectiveLease(), jobId)).resolves.toBe(source)
+    await expect(loadChildSelectedJobSource(pool, objectiveLease(), jobId)).resolves.toMatchObject({
+      ...source, resolveCoverLetterBase: expect.any(Function),
+    })
     expect(mocks.loadGraph).toHaveBeenCalledWith(expect.objectContaining({ query: expect.any(Function) }), scope, false)
     const reader = mocks.loadGraph.mock.calls[0]?.[0]
     expect(mocks.loadObjective).toHaveBeenCalledWith(reader, scope, loaded, expect.objectContaining({ id: "writer-1" }))
@@ -246,6 +330,57 @@ describe("child selected-job context", () => {
       if (stage === "material") expect(client.query).toHaveBeenCalledWith(expect.stringContaining('FROM "Job" WHERE'), [jobId, scope.userId])
     },
   )
+
+  it.each(["stop first", "base first"] as const)("serializes the Objective base and Stop with %s", async order => {
+    const lease = objectiveLease()
+    const race = objectiveBaseStopRace(lease, order)
+    mocks.loadGraph.mockResolvedValue({ rootTaskId: lease.rootTaskId,
+      snapshot: { nodes: [{ taskId: lease.id, templateId: "cover_letter_writer", dependsOn: [] }] }, tasks: new Map([[lease.id, lease]]) })
+    mocks.loadObjective.mockResolvedValue({ context: {
+      preparation: { jobId, sourceDigest: `sha256:${"e".repeat(64)}`, evidenceRefs: [`job:${jobId}`] },
+      baseResumeId: "fixture-resume", transientSources: [{ sourceRef: `job:${jobId}`, content: { id: jobId } }],
+    } })
+    const writerHeld = new Error("Writer parked before model setup")
+    const treeBudget = { reserve: vi.fn(), settle: vi.fn(), readRootLimits: vi.fn().mockRejectedValue(writerHeld) }
+    const modelRuntimeFactory = vi.fn(() => { throw new Error("model must not start") })
+    const authorizeUsage = vi.fn(() => { throw new Error("usage must not be authorized") })
+    const execute = createProductionChildExecutor({ pool: race.pool, treeBudget, modelRuntimeFactory, authorizeUsage })
+    const writer = execute({ lease }).then(result => ({ result }), (error: unknown) => ({ error }))
+    try {
+      await Promise.race([race.writerBoundary.reached, writer.then(outcome => {
+        const detail = "error" in outcome ? String(outcome.error) : outcome.result.failureReason ?? outcome.result.status
+        throw new Error(`Writer exited before the race boundary (${detail})`)
+      })])
+      expect(race.trace.filter(stage => stage === "snapshot committed")).toHaveLength(2)
+      const stop = race.stop.persist({ userId: lease.userId, sessionId: lease.sessionId, turnId: scope.turnId, requestId: "fixture-stop" })
+      if (order === "base first") {
+        await race.stopAtSession.reached
+        race.resumeWriter.open()
+      }
+      await expect(stop).resolves.toMatchObject({ disposition: "accepted" })
+    } finally { race.resumeWriter.open() }
+
+    const writerOutcome = await writer
+    if (order === "stop first") {
+      expect(race.committedBase()).toBeUndefined()
+      expect(race.trace).not.toContain("base insert")
+      expect(race.trace).toContain("Stop committed")
+      expect(writerOutcome).toMatchObject({ error: { name: "SubagentLeaseError", code: "lost", message: "objective_tailor_base_task_fenced" } })
+    } else {
+      expect(writerOutcome).toEqual({ error: writerHeld })
+      expect(race.trace.slice(-7)).toEqual(["base locked Session", "base checked Turn", "base locked task fence",
+        "base insert", "base rechecked lease", "base committed", "Stop committed"])
+      expect(race.committedBase()).toMatchObject({ artifactType: "cover_letter", lifecycle: "base", version: 1,
+        jobId, userId: lease.userId })
+      expect(race.committedBase()?.content).toEqual({ kind: "cover_letter_base", jobId })
+      const fenceQuery = race.baseClient.query.mock.calls.find(([sql]) => sql.includes("FOR UPDATE OF session, turn, root, task"))
+      expect(fenceQuery?.[1]).toEqual([lease.id, lease.userId, lease.sessionId, lease.turnId, lease.rootTaskId,
+        lease.parentTaskId, lease.ownerId, lease.attemptCount, jobId, "selected_job", null, null])
+    }
+    expect(modelRuntimeFactory).not.toHaveBeenCalled()
+    expect(authorizeUsage).not.toHaveBeenCalled()
+    expect(mocks.loadScheduled).not.toHaveBeenCalled()
+  })
 
   it("rejects a private Objective marker with no selected Job before opening a source connection", async () => {
     const { pool } = fakePool()

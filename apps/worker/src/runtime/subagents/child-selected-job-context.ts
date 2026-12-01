@@ -1,8 +1,10 @@
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import type pg from "pg"
+import type { ArtifactToolStore } from "../tools/artifact-tools.js"
+import type { CoverLetterBaseReference } from "./selected-job-artifact-context.js"
 import { parseObjectiveTailorCandidateWitness } from "./objective-tailor-witness.js"
 import { loadTaskGraph, type GraphIdentityScope } from "./task-graph-pg-state.js"
-import { loadObjectiveTailorChildSource } from "./objective-tailor-writer-source.js"
+import { loadObjectiveTailorChildSource, resolveObjectiveTailorCoverLetterBase } from "./objective-tailor-writer-source.js"
 import { loadSelectedJobArtifactContextForChild, type SelectedJobArtifactContextForChild } from "./scheduled-draft-writer-source.js"
 import { parseStoredTaskGraphVerificationReport } from "./task-graph-verification-report.js"
 import { TaskGraphWriterReviewFeedbackError } from "./task-graph-writer-review-frame.js"
@@ -17,6 +19,10 @@ export type ChildTaskContextProjection = Readonly<{
   context: RepositoryJsonValue
   selectedJobId?: string
   scheduledDraft: boolean
+}>
+
+type ChildSelectedJobSource = SelectedJobArtifactContextForChild & Readonly<{
+  resolveCoverLetterBase?: (store: Pick<ArtifactToolStore, "listForUser">) => Promise<CoverLetterBaseReference>
 }>
 
 export function normalizeChildJson(value: unknown): RepositoryJsonValue {
@@ -67,14 +73,15 @@ export function projectChildTaskContext(task: SubagentTaskRecord): ChildTaskCont
 
 export async function loadChildSelectedJobSource(
   pool: pg.Pool, lease: SubagentLease, selectedJobId: string | undefined,
-): Promise<SelectedJobArtifactContextForChild | undefined> {
+): Promise<ChildSelectedJobSource | undefined> {
   if (hasObjectiveTailorPrivateFields(lease.context)) {
     let projection: ChildTaskContextProjection
     try { projection = projectChildTaskContext(lease) } catch { throw objectiveSourceUnavailable() }
     if (!selectedJobId || projection.selectedJobId !== selectedJobId) throw objectiveSourceUnavailable()
     const source = await loadObjectiveTailorSource(pool, lease)
     if (!source) throw objectiveSourceUnavailable()
-    return source
+    if (lease.role !== "writer") return source
+    return { ...source, resolveCoverLetterBase: store => resolveObjectiveTailorCoverLetterBase(pool, store, lease, selectedJobId) }
   }
   if (!selectedJobId) return undefined
   return loadSelectedJobArtifactContextForChild(pool, lease.userId, selectedJobId,
