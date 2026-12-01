@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { ToolRegistry } from "./registry.js"
 import { createAgentTailorTool, registerAgentTailorTool } from "./agent-tailor.js"
+import { sanitizeLifecyclePreview } from "./redaction.js"
 import type { ToolExecutionContext } from "./types.js"
 
 const receipt = { status: "accepted" as const, revision: 5,
@@ -89,5 +90,79 @@ describe("agent.tailor", () => {
       code: "objective_tailor_stale", safeOutput: { code: "objective_tailor_stale", currentRevision: 5 },
     })
     await expect(tool.execute(context(), { expectedRevision: 4, candidateRef })).rejects.not.toThrow("PRIVATE_JOB_CONTENT")
+  })
+
+  it("returns bounded canonical missing coverage for Root replanning without accepting a pair", async () => {
+    const appendObjectiveTailor = vi.fn(async () => { throw Object.assign(new Error("PRIVATE_JOB_CONTENT"), {
+      code: "task_graph_objective_coverage_incomplete", currentRevision: 5,
+      requirements: [
+        { id: "candidate-location", kind: "candidate_location_in", role: "scout", locations: ["berlin, germany", "dublin", "washington (dc)"] },
+        { id: "candidate-total", kind: "candidate_count_gte", role: "scout", minimum: 2 },
+        { id: "finding-total", kind: "finding_count_gte", role: "analyst", minimum: 1 },
+      ], jobId: "private-job-id", sourceText: "PRIVATE_JOB_CONTENT",
+    }) })
+    const tool = createAgentTailorTool({ appendObjectiveTailor } as unknown as Parameters<typeof createAgentTailorTool>[0], options)
+
+    const failure = await tool.execute(context(), { expectedRevision: 4, candidateRef }).then(() => undefined, error => error)
+    expect(failure).toMatchObject({ code: "task_graph_objective_coverage_incomplete" })
+    const safeOutput = failure && typeof failure === "object" && "safeOutput" in failure ? failure.safeOutput : undefined
+    expect(safeOutput).toEqual({
+        code: "task_graph_objective_coverage_incomplete", currentRevision: 5,
+        requirements: [
+          { id: "candidate-location", kind: "candidate_location_in", role: "scout", locations: ["berlin, germany", "dublin", "washington (dc)"] },
+          { id: "candidate-total", kind: "candidate_count_gte", role: "scout", minimum: 2 },
+          { id: "finding-total", kind: "finding_count_gte", role: "analyst", minimum: 1 },
+        ],
+    })
+    expect(sanitizeLifecyclePreview(safeOutput)).toEqual(safeOutput)
+    expect(String(failure)).not.toContain("PRIVATE_JOB_CONTENT")
+    expect(appendObjectiveTailor).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ["extra job text", [{ id: "candidate-count", kind: "candidate_count_gte", role: "scout", minimum: 2, jobText: "private" }]],
+    ["sensitive location text", [{ id: "candidate-location", kind: "candidate_location_in", role: "scout", locations: ["private employer access_token=secret"] }]],
+    ["ambiguous location text", [{ id: "candidate-location", kind: "candidate_location_in", role: "scout", locations: ["PRIVATE_JOB_CONTENT"] }]],
+    ["duplicate requirement id", [
+      { id: "candidate-count", kind: "candidate_count_gte", role: "scout", minimum: 2 },
+      { id: "candidate-count", kind: "finding_count_gte", role: "analyst", minimum: 1 },
+    ]],
+  ])("omits malformed coverage details with %s", async (_label, requirements) => {
+    const appendObjectiveTailor = vi.fn(async () => { throw Object.assign(new Error("PRIVATE_JOB_CONTENT"), {
+      code: "task_graph_objective_coverage_incomplete", requirements,
+    }) })
+    const tool = createAgentTailorTool({ appendObjectiveTailor } as unknown as Parameters<typeof createAgentTailorTool>[0], options)
+
+    await expect(tool.execute(context(), { expectedRevision: 4, candidateRef })).rejects.toMatchObject({
+      code: "task_graph_objective_coverage_incomplete", safeOutput: { code: "task_graph_objective_coverage_incomplete" },
+    })
+  })
+
+  it("never forwards coverage details for a different error variant", async () => {
+    const appendObjectiveTailor = vi.fn(async () => { throw Object.assign(new Error("PRIVATE_JOB_CONTENT"), {
+      code: "objective_tailor_stale", requirements: [
+        { id: "candidate-count", kind: "candidate_count_gte", role: "scout", minimum: 2 },
+      ],
+    }) })
+    const tool = createAgentTailorTool({ appendObjectiveTailor } as unknown as Parameters<typeof createAgentTailorTool>[0], options)
+
+    await expect(tool.execute(context(), { expectedRevision: 4, candidateRef })).rejects.toMatchObject({
+      code: "objective_tailor_stale", safeOutput: { code: "objective_tailor_stale" },
+    })
+  })
+
+  it("omits coverage detail that would exceed the lifecycle inline bound", async () => {
+    const requirements = Array.from({ length: 12 }, (_, row) => ({
+      id: `candidate-location-${row}`, kind: "candidate_location_in", role: "scout",
+      locations: Array.from({ length: 8 }, (_, location) => `${"a".repeat(120)} ${location}`),
+    }))
+    const appendObjectiveTailor = vi.fn(async () => { throw Object.assign(new Error("PRIVATE_JOB_CONTENT"), {
+      code: "task_graph_objective_coverage_incomplete", requirements,
+    }) })
+    const tool = createAgentTailorTool({ appendObjectiveTailor } as unknown as Parameters<typeof createAgentTailorTool>[0], options)
+
+    await expect(tool.execute(context(), { expectedRevision: 4, candidateRef })).rejects.toMatchObject({
+      code: "task_graph_objective_coverage_incomplete", safeOutput: { code: "task_graph_objective_coverage_incomplete" },
+    })
   })
 })

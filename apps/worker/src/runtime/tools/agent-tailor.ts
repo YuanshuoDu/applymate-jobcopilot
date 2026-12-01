@@ -1,6 +1,11 @@
+import { Buffer } from "node:buffer"
 import { Type } from "@sinclair/typebox"
 import { schemaVersion } from "@jobcopilot/agent-protocol"
+import { normalizeAgentLocationAllowlist, redactSensitiveText } from "@jobcopilot/shared"
+import { TASK_GRAPH_VERIFICATION_LIMITS } from "../planning/task-graph-verification.js"
+import type { TaskGraphObjectiveCoverageRejection } from "../planning/task-graph-objective-coverage.js"
 import type { TaskGraphCommandPort } from "../subagents/task-graph-command-port.js"
+import { DEFAULT_MAX_LIFECYCLE_BYTES } from "./redaction.js"
 import { taskGraphExecutionScope, type ReconciliationFenceOptions } from "./steering-reconciliation.js"
 import { ToolExecutionError, type RuntimeToolDefinition } from "./types.js"
 
@@ -18,6 +23,84 @@ const Output = Type.Object({
     status: Type.Union([Type.Literal("queued"), Type.Literal("waiting")]) }, { additionalProperties: false })),
   readyTaskIds: Type.Array(Id),
 }, { additionalProperties: false })
+
+const COVERAGE_ID = /^[a-z][a-z0-9._-]{0,63}$/
+const SAFE_LOCATION_LABEL = /^[\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N} ,.'’()&+\/-]*$/u
+
+function exactRecord(value: unknown, keys: readonly string[]): Record<string, unknown> | undefined {
+  try {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+    const ownKeys = Reflect.ownKeys(value)
+    if ((Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
+      || ownKeys.length !== keys.length || ownKeys.some(key => typeof key !== "string" || !keys.includes(key))) return undefined
+    const descriptors = Object.getOwnPropertyDescriptors(value)
+    const row: Record<string, unknown> = Object.create(null) as Record<string, unknown>
+    for (const key of keys) {
+      const descriptor = descriptors[key]
+      if (!descriptor || !("value" in descriptor) || !descriptor.enumerable) return undefined
+      row[key] = descriptor.value
+    }
+    return row
+  } catch { return undefined }
+}
+
+function denseArray(value: unknown, maximum: number): unknown[] | undefined {
+  try {
+    if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) return undefined
+    const keys = Reflect.ownKeys(value), descriptors = Object.getOwnPropertyDescriptors(value) as unknown as Record<string, PropertyDescriptor>
+    const length = descriptors.length?.value
+    if (!Number.isSafeInteger(length) || typeof length !== "number" || length < 1 || length > maximum
+      || keys.length !== length + 1 || keys.some(key => typeof key !== "string"
+        || (key !== "length" && (!/^(0|[1-9]\d*)$/u.test(key) || Number(key) >= length)))) return undefined
+    const rows: unknown[] = []
+    for (let index = 0; index < length; index += 1) {
+      const descriptor = descriptors[String(index)]
+      if (!descriptor || !("value" in descriptor) || !descriptor.enumerable) return undefined
+      rows.push(descriptor.value)
+    }
+    return rows
+  } catch { return undefined }
+}
+
+function safeCoverageRequirements(value: unknown): readonly TaskGraphObjectiveCoverageRejection[] | undefined {
+  const rows = denseArray(value, TASK_GRAPH_VERIFICATION_LIMITS.maxCriteria)
+  if (!rows) return undefined
+  const seen = new Set<string>(), safe: TaskGraphObjectiveCoverageRejection[] = []
+  for (const value of rows) {
+    const count = exactRecord(value, ["id", "kind", "role", "minimum"])
+    const location = count ? undefined : exactRecord(value, ["id", "kind", "role", "locations"])
+    const row = count ?? location
+    if (!row || typeof row.id !== "string" || !COVERAGE_ID.test(row.id) || seen.has(row.id)) return undefined
+    seen.add(row.id)
+    if (count) {
+      const expectedRole = count.kind === "candidate_count_gte" ? "scout"
+        : count.kind === "finding_count_gte" ? "analyst" : undefined
+      if (!expectedRole || count.role !== expectedRole || typeof count.minimum !== "number"
+        || !Number.isSafeInteger(count.minimum) || count.minimum < 1
+        || count.minimum > TASK_GRAPH_VERIFICATION_LIMITS.maxItems) return undefined
+      safe.push(count.kind === "candidate_count_gte"
+        ? { id: row.id, kind: "candidate_count_gte", role: "scout", minimum: count.minimum }
+        : { id: row.id, kind: "finding_count_gte", role: "analyst", minimum: count.minimum })
+      continue
+    }
+    if (!location || location.kind !== "candidate_location_in" || location.role !== "scout") return undefined
+    const sourceLocations = denseArray(location.locations, 8)
+    const normalized = normalizeAgentLocationAllowlist(location.locations)
+    if (!sourceLocations || !normalized || sourceLocations.length !== normalized.length
+      || sourceLocations.some((item, index) => item !== normalized[index])
+      || normalized.some(item => redactSensitiveText(item) !== item || !SAFE_LOCATION_LABEL.test(item))) return undefined
+    safe.push({ id: row.id, kind: "candidate_location_in", role: "scout", locations: normalized })
+  }
+  return safe
+}
+
+function ownDataValue(value: unknown, key: string): unknown {
+  try {
+    if (!value || typeof value !== "object") return undefined
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)
+    return descriptor && "value" in descriptor && descriptor.enumerable ? descriptor.value : undefined
+  } catch { return undefined }
+}
 
 export function createAgentTailorTool(commandPort: TaskGraphCommandPort, options: ReconciliationFenceOptions): RuntimeToolDefinition {
   return {
@@ -48,9 +131,17 @@ export function createAgentTailorTool(commandPort: TaskGraphCommandPort, options
       } catch (error: unknown) {
         const code = error && typeof error === "object" && "code" in error && typeof error.code === "string"
           && /^[a-z][a-z0-9_]{0,79}$/.test(error.code) ? error.code : "objective_tailor_failed"
+        const safeOutput: { code: string; currentRevision?: number; requirements?: readonly TaskGraphObjectiveCoverageRejection[] } = { code }
+        const currentRevision = error && typeof error === "object" && "currentRevision" in error ? error.currentRevision : undefined
+        if (typeof currentRevision === "number" && Number.isSafeInteger(currentRevision)) safeOutput.currentRevision = currentRevision
+        if (code === "task_graph_objective_coverage_incomplete") {
+          const requirements = safeCoverageRequirements(ownDataValue(error, "requirements"))
+          if (requirements) safeOutput.requirements = requirements
+        }
+        const encoded = JSON.stringify(safeOutput)
+        if (!encoded || Buffer.byteLength(encoded, "utf8") > DEFAULT_MAX_LIFECYCLE_BYTES) delete safeOutput.requirements
         throw new ToolExecutionError(code, "The candidate could not be added to the current objective graph",
-          error && typeof error === "object" && "currentRevision" in error && Number.isSafeInteger(error.currentRevision)
-            ? { code, currentRevision: error.currentRevision } : { code })
+          safeOutput)
       }
     },
   }
