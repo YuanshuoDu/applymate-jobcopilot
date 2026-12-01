@@ -13,6 +13,7 @@ import { evaluateUnattendedApplyControl } from "../../queue/unattended-apply-con
 import { checkRateLimit } from "../../rate-limit.js"
 import { reviewedApplicationFillSelector, type BrowserStartClaim } from "../reviewed-application-fill-binding.js"
 import { claimApplicationFillBrowserStart } from "./application-fill-browser-claim.js"
+import { captureReviewedCoverLetter, type ReviewedApplicationFillReadback } from "./application-fill-reviewed-readback.js"
 import type { SubagentExecutionResult, SubagentLease } from "./types.js"
 type WaitDetail = "captcha_required" | "authentication_required" | "mfa_required" | "unknown_sensitive_field" | "required_field" | "stale_review" | "review_required" | "fill_outcome_uncertain" | "unattended_apply_unavailable" | "cancelled"; type WaitCheckpoint = "fill_outcome_uncertain" | "form_answer_required"
 export type ApplicationFillStageObservation = Readonly<{ stage: "entry_validation" | "wait_persistence" | "completion"; outcome: "accepted" | "rejected" | "waiting" | "completed" | "stale" | "conflict" | "failed" | "cancelled" | "unavailable"; leaseLost: boolean; signalAborted: boolean; staleGate?: ApplicationFillCompletionStaleGate }>
@@ -42,8 +43,7 @@ export async function executeApplicationFillForReview(input: { pool: Pool; lease
   const selector = reviewedApplicationFillSelector(context.turnInput)
   if (selector.kind === "invalid") return failed("fill_start_conflict")
   if (needsCompletionReplay(context)) {
-    if (selector.kind === "selected") return failed("fill_completion_conflict")
-    const completion = input.stageObserver ? await completeForReview(pool, lease, input.stageObserver) : await completeApplicationFillForReview(pool, { lease })
+    const completion = await completeForReview(pool, lease, input.stageObserver)
     return completion.status === "completed" ? { status: "completed", result: { status: "filled_for_user_review" } } : lease.signal.aborted ? acknowledgeCancellation(pool, lease) : failed(completion.status === "stale" ? "lease_lost" : "fill_completion_conflict")
   }
   if (context.accountStatus !== "active") return failed("account_inactive")
@@ -56,7 +56,6 @@ export async function executeApplicationFillForReview(input: { pool: Pool; lease
   try {
     task = buildFillInput(context, selector.kind === "selected")
   } catch { return preBrowserFailure(pool, lease, "fill_material_unavailable") }
-  let control: Awaited<ReturnType<typeof evaluateUnattendedApplyControl>>
   try {
     const rate = await checkRateLimit(lease.userId, new URL(task.applyUrl).hostname)
     if (!rate.allowed) return preBrowserFailure(pool, lease, "fill_rate_limited")
@@ -76,13 +75,15 @@ export async function executeApplicationFillForReview(input: { pool: Pool; lease
   if (start.status === "already_started") { discardResume(resumePath); return wait(pool, lease, "fill_outcome_uncertain", "fill_outcome_uncertain", undefined, input.stageObserver) }
   if (start.status !== "claimed") { discardResume(resumePath); return start.status === "stale" || lease.signal.aborted || lease.interruptRequestedAt ? acknowledgeCancellation(pool, lease) : failed("fill_start_conflict") }
   try {
-    // The reviewed browser adapter and completion must be enabled together.
-    if (selector.kind === "selected") {
+    const material = start.reviewedMaterial
+    if ((selector.kind === "selected") !== Boolean(material)) {
+      return wait(pool, lease, "form_answer_required", "stale_review", undefined, input.stageObserver)
+    }
+    const control = await evaluateUnattendedApplyControl(pool, task.applyUrl, lease.userId)
+    if (!control.allowed || (material && control.flow !== "greenhouse")) {
       return wait(pool, lease, "form_answer_required", "unattended_apply_unavailable", undefined, input.stageObserver)
     }
-    control = await evaluateUnattendedApplyControl(pool, task.applyUrl, lease.userId)
-    if (!control.allowed) return wait(pool, lease, "form_answer_required", "unattended_apply_unavailable", undefined, input.stageObserver)
-    const pattern = await findFormPattern(lease.userId, new URL(task.applyUrl).hostname, urlPattern(task.applyUrl)).catch(() => null)
+    const pattern = material ? null : await findFormPattern(lease.userId, new URL(task.applyUrl).hostname, urlPattern(task.applyUrl)).catch(() => null)
     const outcome = await withCloakContext(lease.userId, async page => {
       const closeOnAbort = () => { void page.close().catch(() => undefined) }
       lease.signal.addEventListener("abort", closeOnAbort, { once: true })
@@ -96,6 +97,7 @@ export async function executeApplicationFillForReview(input: { pool: Pool; lease
         const browserWait = await detectBrowserWait(page)
         if (browserWait) return { kind: "wait" as const, detail: waitDetail(browserWait.reason) }
         if (lease.signal.aborted) return cancelledOutcome()
+        const reviewed = material ? captureReviewedCoverLetter(material, lease, context.applicationTaskId) : undefined
         const result = await executeBrowserFill({
           jobId: "server-bound-application",
           applyUrl: task.applyUrl,
@@ -107,7 +109,10 @@ export async function executeApplicationFillForReview(input: { pool: Pool; lease
           jobDescription: task.jobDescription,
           resumePath,
           submit: false,
-        }, { page, pattern, aiAvailable: true, harnessConfig: { userId: lease.userId, signal: lease.signal } })
+        }, {
+          page, pattern, aiAvailable: true, harnessConfig: { userId: lease.userId, signal: lease.signal },
+          ...(reviewed ? { reviewedCoverLetter: reviewed.delivery } : {}),
+        })
         if (lease.signal.aborted || result.classification === "cancelled") return cancelledOutcome()
         if (result.waitReason) return { kind: "wait" as const, detail: waitDetail(result.waitReason) }
         if (result.reviewReady) {
@@ -116,7 +121,9 @@ export async function executeApplicationFillForReview(input: { pool: Pool; lease
           if (needs.missing.length || needs.sensitive.length) {
             return { kind: "needs" as const, needs, detail: needs.sensitive.length ? "unknown_sensitive_field" as const : "required_field" as const }
           }
-          return { kind: "ready" as const, result }
+          const readback = reviewed ? await reviewed.readback(result) : undefined
+          if (reviewed && !readback) return { kind: "wait" as const, detail: "stale_review" as const }
+          return { kind: "ready" as const, readback: readback ?? undefined }
         }
         return { kind: "wait" as const, detail: waitDetailFromResult(result) }
       } finally { lease.signal.removeEventListener("abort", closeOnAbort) }
@@ -125,7 +132,8 @@ export async function executeApplicationFillForReview(input: { pool: Pool; lease
     if (outcome.kind === "wait") return wait(pool, lease, outcome.detail === "fill_outcome_uncertain" ? "fill_outcome_uncertain" : "form_answer_required", outcome.detail, undefined, input.stageObserver)
     if (outcome.kind === "needs") return wait(pool, lease, "form_answer_required", outcome.detail, outcome.needs, input.stageObserver)
     if (outcome.kind !== "ready") return failed("fill_outcome_uncertain")
-    const completed = input.stageObserver ? await completeForReview(pool, lease, input.stageObserver) : await completeApplicationFillForReview(pool, { lease })
+    const completed = await completeForReview(pool, lease, input.stageObserver, outcome.readback)
+    if (completed.status === "waiting") return { status: "waiting_for_user", failureReason: "stale_review" }
     return completed.status === "completed" ? { status: "completed", result: { status: "filled_for_user_review" } }
       : lease.signal.aborted ? acknowledgeCancellation(pool, lease) : failed(completed.status === "stale" ? "lease_lost" : "fill_completion_conflict")
   } catch {
@@ -158,10 +166,15 @@ async function preBrowserFailure(pool: Pool, lease: SubagentLease, reason: strin
 }
 function cancelledOutcome() { return { kind: "wait" as const, detail: "cancelled" as const } }; function needsCompletionReplay(row: FillContext): boolean { return row.turnStatus === "waiting_for_approval" && ((row.taskStatus === "waiting_for_authorization" && row.checkpoint === "form_filled" && row.sessionStatus === "waiting_for_user") || (row.taskStatus === "filling" && row.checkpoint === "submission_authorized" && ["running", "waiting_for_user"].includes(row.sessionStatus)) || (row.taskStatus === "waiting_for_authorization" && row.checkpoint === "queue_retry" && ["running", "waiting_for_user"].includes(row.sessionStatus))) }
 function discardResume(path: string): void { try { unlinkSync(path) } catch { /* temporary file may already be gone */ } }; function observeStage(observer: StageObserver | undefined, event: ApplicationFillStageObservation): void { if (observer) try { observer(event) } catch {} }
-async function completeForReview(pool: Pool, lease: SubagentLease, observer?: StageObserver) {
+async function completeForReview(
+  pool: Pool, lease: SubagentLease, observer?: StageObserver, reviewedFillReadback?: ReviewedApplicationFillReadback,
+) {
   try {
     let staleGate: ApplicationFillCompletionStaleGate | undefined
-    const result = await completeApplicationFillForReview(pool, { lease, ...(observer ? { onStaleGate: (gate: ApplicationFillCompletionStaleGate) => { staleGate = gate } } : {}) })
+    const result = await completeApplicationFillForReview(pool, {
+      lease, ...(reviewedFillReadback ? { reviewedFillReadback } : {}),
+      ...(observer ? { onStaleGate: (gate: ApplicationFillCompletionStaleGate) => { staleGate = gate } } : {}),
+    })
     if (observer) observeStage(observer, { stage: "completion", outcome: result.status, leaseLost: result.status === "stale" && !lease.signal.aborted, signalAborted: lease.signal.aborted, ...(result.status === "stale" && staleGate ? { staleGate } : {}) }); return result
   } catch (error) { if (observer) observeStage(observer, { stage: "completion", outcome: "unavailable", leaseLost: false, signalAborted: lease.signal.aborted }); throw error }
 }

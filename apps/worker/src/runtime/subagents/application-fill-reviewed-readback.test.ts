@@ -1,9 +1,9 @@
-import type { Page } from "playwright-core"
+import type { Locator, Page } from "playwright-core"
 import { describe, expect, it, vi } from "vitest"
 import { hashReviewedApplicationMaterialProof, parseReviewedApplicationFillBrowserStartEvent } from "@jobcopilot/shared"
 import type { HarnessResult } from "../../harness/agent-harness.js"
 import type { SelectedJobReviewedArtifact } from "../selected-job-reviewed-artifact-read.js"
-import { matchesReviewedApplicationFillReadback, reviewedMaterialWasFilled } from "./application-fill-reviewed-readback.js"
+import { captureReviewedCoverLetter, matchesReviewedApplicationFillReadback, reviewedMaterialWasFilled } from "./application-fill-reviewed-readback.js"
 import type { SubagentLease } from "./types.js"
 
 const proof: SelectedJobReviewedArtifact = {
@@ -92,6 +92,21 @@ describe("reviewedMaterialWasFilled", () => {
     expect(await reviewedMaterialWasFilled(page, { ...result, ...override }, proof, lease, "application")).toBeNull()
     expect(locator).not.toHaveBeenCalled()
   })
+
+  it("reads only the captured write locator and requires its exact logged selector", async () => {
+    const { field } = browser();
+    const fields = { selector: "#reviewed-letter", locator: field as unknown as Locator };
+    const capture = captureReviewedCoverLetter(proof, lease, "application");
+    expect(await capture.readback(result)).toBeNull();
+    capture.delivery.onFilled(fields);
+    await expect(capture.readback(result)).resolves.toMatchObject({ applicationTaskId: "application", sourceTurnId: proof.sourceTurnId });
+    expect(field.evaluate).toHaveBeenCalledOnce();
+    await expect(capture.readback({ ...result, log: [{ field: "coverLetter", selector: "#unrelated", action: "fill" }] }))
+      .resolves.toBeNull();
+    expect(field.evaluate).toHaveBeenCalledOnce();
+    capture.delivery.onFilled(fields);
+    expect(await capture.readback(result)).toBeNull();
+  });
 
   it("rejects a field read failure or an abort during the read", async () => {
     const failed = browser()

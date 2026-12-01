@@ -1,5 +1,6 @@
 import type { Page } from "playwright-core"
 import { hashReviewedApplicationMaterialProof, type ReviewedApplicationFillBrowserStartBinding } from "@jobcopilot/shared"
+import type { ReviewedGreenhouseCoverLetter, ReviewedGreenhouseField } from "../../flows/greenhouse-flow.js"
 import type { HarnessResult } from "../../harness/agent-harness.js"
 import type { SelectedJobReviewedArtifact } from "../selected-job-reviewed-artifact-read.js"
 import type { SubagentLease } from "./types.js"
@@ -23,9 +24,27 @@ export type ReviewedApplicationFillReadback = Readonly<{
 
 const observedContent = new WeakMap<ReviewedApplicationFillReadback, string>()
 
+/** Connects the one server-owned browser write to its final readback within the same page callback. */
+export function captureReviewedCoverLetter(
+  proof: SelectedJobReviewedArtifact, lease: SubagentLease, applicationTaskId: string,
+) {
+  let field: ReviewedGreenhouseField | null | undefined
+  const delivery: ReviewedGreenhouseCoverLetter = {
+    content: proof.content,
+    signal: lease.signal,
+    onFilled: target => { field = field === undefined ? target : null },
+  }
+  return {
+    delivery,
+    readback: (result: HarnessResult) => field
+      ? reviewedMaterialWasFilled(field, result, proof, lease, applicationTaskId)
+      : Promise.resolve(null),
+  }
+}
+
 /** Attests the exact field observed on the current fill attempt inside the browser callback. */
 export async function reviewedMaterialWasFilled(
-  page: Pick<Page, "locator">,
+  target: ReviewedGreenhouseField | Pick<Page, "locator">,
   result: HarnessResult,
   proof: SelectedJobReviewedArtifact,
   lease: SubagentLease,
@@ -45,7 +64,8 @@ export async function reviewedMaterialWasFilled(
   const reviewedCoverLetterHash = await hashReviewedApplicationMaterialProof(identity)
   if (!reviewedCoverLetterHash) return null
   try {
-    const field = page.locator(selector)
+    if ("selector" in target && target.selector !== selector) return null
+    const field = "selector" in target ? target.locator : target.locator(selector)
     if (await field.count() !== 1 || !await field.isVisible()) return null
     const value = await field.evaluate(element => {
       if (element.tagName === "TEXTAREA") return (element as HTMLTextAreaElement).value

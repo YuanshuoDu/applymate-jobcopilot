@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from "pg"
-import type { Page } from "playwright-core"
+import type { Locator, Page } from "playwright-core"
+import { hashReviewedApplicationMaterialProof } from "@jobcopilot/shared"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { withCloakContext } from "../../cloak/pool.js"
 import { acknowledgeApplicationFillCancellation, completeApplicationFillForReview, failApplicationFillBeforeBrowser, persistApplicationFillWait } from "../../db/application-task-completion.js"
@@ -50,6 +51,25 @@ const reviewedProof = {
   contentHash: `sha256:${"b".repeat(64)}`,
   sourceDigest: `sha256:${"c".repeat(64)}`,
   content: "Authoritative private draft.",
+}
+
+function reviewedBrowserResult(options: { omitLocator?: boolean; current?: string } = {}) {
+  const selector = "textarea[name*='cover' i]"
+  const locator = {
+    count: vi.fn(async () => 1),
+    isVisible: vi.fn(async () => true),
+    evaluate: vi.fn(async (read: (el: Element) => unknown) => read({
+      tagName: "TEXTAREA", value: options.current ?? reviewedProof.content,
+    } as unknown as Element)),
+  }
+  vi.mocked(executeBrowserFill).mockImplementation(async (_input, browser) => {
+    if (!options.omitLocator) browser.reviewedCoverLetter?.onFilled({ selector, locator: locator as unknown as Locator })
+    return {
+      status: "manual", error: null, durationMs: 1, reviewReady: true,
+      log: [{ field: "coverLetter", selector, action: "fill" }],
+    }
+  })
+  return locator
 }
 
 const browserPageMock = {
@@ -267,26 +287,79 @@ describe("executeApplicationFillForReview", () => {
     expect(JSON.stringify(vi.mocked(executeBrowserFill).mock.calls[0]?.[0])).not.toContain("Private candidate answer")
   })
 
-  it("binds the selected proof with stale legacy cover-letter data and stops before browser or approval", async () => {
+  it("hands off only server-reviewed material and completes with the exact field readback", async () => {
     vi.mocked(readSelectedJobReviewedArtifactWithClient).mockResolvedValue(reviewedProof)
+    const locator = reviewedBrowserResult()
     const { pool, queries } = poolFor(context({
       turnInput: reviewedTurnInput,
       coverLetterId: "stale-cover-letter",
       coverLetterContent: null,
       jobCoverLetter: "Superseded letter.",
+      personaFields: [{ key: "coverLetter", value: "Persona legacy letter." }],
     }))
-    expect(await executeApplicationFillForReview({ pool, lease: lease() })).toEqual({
-      status: "waiting_for_user", failureReason: "unattended_apply_unavailable",
+    const active = lease()
+    expect(await executeApplicationFillForReview({ pool, lease: active })).toEqual({
+      status: "completed", result: { status: "filled_for_user_review" },
     })
     expect(queries.mock.calls.some(([sql]) => sql.includes('INSERT INTO "application_task_events"'))).toBe(true)
     expect(queries.mock.calls.some(([sql]) => sql.startsWith("UPDATE application_tasks"))).toBe(true)
     expect(readSelectedJobReviewedArtifactWithClient).toHaveBeenCalledWith(
       expect.any(Object), { userId: "user-1", sessionId: "session-1", jobId: "job-1", sourceTurnId: "source-turn" },
     )
+    expect(withCloakContext).toHaveBeenCalledOnce()
+    expect(executeBrowserFill).toHaveBeenCalledOnce()
+    const [jsonInput, browserContext] = vi.mocked(executeBrowserFill).mock.calls[0]!
+    expect(jsonInput).toMatchObject({ submit: false, atsType: "greenhouse" })
+    expect(JSON.stringify(jsonInput)).not.toMatch(/Superseded letter|Persona legacy letter|Authoritative private draft|reviewedCoverLetter/)
+    expect(browserContext.reviewedCoverLetter).toMatchObject({ content: reviewedProof.content, signal: active.signal })
+    expect(findFormPattern).not.toHaveBeenCalled()
+    expect(locator.evaluate).toHaveBeenCalledOnce()
+    const { content, ...proofIdentity } = reviewedProof
+    expect(completeApplicationFillForReview).toHaveBeenCalledExactlyOnceWith(pool, {
+      lease: active,
+      reviewedFillReadback: expect.objectContaining({
+        applicationTaskId: "app-1", fillTurnId: active.turnId, fillerTaskId: active.id, attemptCount: active.attemptCount,
+        sourceTurnId: reviewedProof.sourceTurnId, reviewedCoverLetterHash: await hashReviewedApplicationMaterialProof(proofIdentity),
+      }),
+    })
+    expect(JSON.stringify(vi.mocked(completeApplicationFillForReview).mock.calls[0]?.[1])).not.toContain(content)
+  })
+
+  it.each([{ omitLocator: true }, { current: "Different live field value" }])(
+    "stays in manual review if the exact live locator cannot attest the filled value %#", async options => {
+      vi.mocked(readSelectedJobReviewedArtifactWithClient).mockResolvedValue(reviewedProof)
+      reviewedBrowserResult(options)
+      const { pool } = poolFor(context({ turnInput: reviewedTurnInput }))
+      expect(await executeApplicationFillForReview({ pool, lease: lease() })).toEqual({
+        status: "waiting_for_user", failureReason: "stale_review",
+      })
+      expect(persistApplicationFillWait).toHaveBeenCalledWith(pool, expect.objectContaining({ detail: "stale_review" }))
+      expect(completeApplicationFillForReview).not.toHaveBeenCalled()
+    },
+  )
+
+  it("keeps a reviewed fill on an unsupported ATS in manual handling before launching a browser", async () => {
+    vi.mocked(readSelectedJobReviewedArtifactWithClient).mockResolvedValue(reviewedProof)
+    vi.mocked(evaluateUnattendedApplyControl).mockResolvedValue({ allowed: true, flow: "lever", message: null })
+    const { pool } = poolFor(context({ turnInput: reviewedTurnInput }))
+    expect(await executeApplicationFillForReview({ pool, lease: lease() })).toEqual({
+      status: "waiting_for_user", failureReason: "unattended_apply_unavailable",
+    })
     expect(withCloakContext).not.toHaveBeenCalled()
     expect(executeBrowserFill).not.toHaveBeenCalled()
     expect(completeApplicationFillForReview).not.toHaveBeenCalled()
-    expect(JSON.stringify(vi.mocked(persistApplicationFillWait).mock.calls)).not.toContain(reviewedProof.content)
+  })
+
+  it("projects a completion-time source change from the durable reviewed wait", async () => {
+    vi.mocked(readSelectedJobReviewedArtifactWithClient).mockResolvedValue(reviewedProof)
+    reviewedBrowserResult()
+    vi.mocked(completeApplicationFillForReview).mockResolvedValue({ status: "waiting" })
+    const { pool } = poolFor(context({ turnInput: reviewedTurnInput }))
+    expect(await executeApplicationFillForReview({ pool, lease: lease() })).toEqual({
+      status: "waiting_for_user", failureReason: "stale_review",
+    })
+    expect(completeApplicationFillForReview).toHaveBeenCalledOnce()
+    expect(persistApplicationFillWait).not.toHaveBeenCalled()
   })
 
   it("never relaunches with the legacy material when a selected source fails validation", async () => {
@@ -310,15 +383,16 @@ describe("executeApplicationFillForReview", () => {
     expect(withCloakContext).not.toHaveBeenCalled()
   })
 
-  it("keeps a marked completion replay outside the legacy approval sink", async () => {
+  it("recovers a marked completion through the exact durable completion check without opening a browser", async () => {
     const { pool } = poolFor(context({
       turnInput: reviewedTurnInput, checkpoint: "form_filled", taskStatus: "waiting_for_authorization",
       sessionStatus: "waiting_for_user", turnStatus: "waiting_for_approval",
     }))
-    expect(await executeApplicationFillForReview({ pool, lease: lease() })).toEqual({
-      status: "failed", failureReason: "fill_completion_conflict",
+    const active = lease()
+    expect(await executeApplicationFillForReview({ pool, lease: active })).toEqual({
+      status: "completed", result: { status: "filled_for_user_review" },
     })
-    expect(completeApplicationFillForReview).not.toHaveBeenCalled()
+    expect(completeApplicationFillForReview).toHaveBeenCalledExactlyOnceWith(pool, { lease: active })
     expect(withCloakContext).not.toHaveBeenCalled()
   })
 

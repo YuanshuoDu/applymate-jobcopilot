@@ -124,6 +124,143 @@ describe("runGreenhouseFlow", () => {
   });
 });
 
+const reviewedText = "Verified cover letter.\nUse the full wording.";
+const reviewedSelector = "textarea[name*='cover' i], textarea[id*='cover' i], textarea[placeholder*='cover' i]";
+const reviewedTask = {
+  jobId: "job-review",
+  applyUrl: "https://boards.greenhouse.io/test-org/jobs/123",
+  persona: { coverLetter: "Superseded legacy material" },
+  jobTitle: "Engineer",
+  jobCompany: "Example",
+  resumePath: "db:resume",
+};
+
+function reviewedPage(input: {
+  count?: number; current?: string; maxLength?: number; readOnly?: boolean; disabled?: boolean;
+  replacedValue?: string; unsupported?: boolean; writeFailed?: boolean;
+} = {}) {
+  const page = mockPage();
+  let value = input.current ?? "";
+  const field = {
+    count: vi.fn(async () => input.count ?? 1),
+    evaluate: vi.fn(async (check: (element: Element, length: number) => boolean, length: number) => check({
+      tagName: input.unsupported ? "INPUT" : "TEXTAREA",
+      value,
+      readOnly: input.readOnly ?? false,
+      maxLength: input.maxLength ?? -1,
+      matches: (selector: string) => selector === ":disabled" && !!input.disabled,
+    } as unknown as Element, length)),
+    inputValue: vi.fn(async () => value),
+    fill: vi.fn(async (next: string) => {
+      if (input.writeFailed) throw new Error("Write failed");
+      value = input.replacedValue ?? next;
+    }),
+    click: vi.fn(),
+  };
+  const filter = vi.fn(() => field);
+  const oldLocator = vi.mocked(page.locator).getMockImplementation()!;
+  vi.mocked(page.locator).mockImplementation((selector, options) => selector === reviewedSelector
+    ? { filter } as unknown as ReturnType<Page["locator"]>
+    : oldLocator(selector, options));
+  vi.mocked(page.$$).mockResolvedValue([]);
+  return { page, field, filter };
+}
+
+describe("reviewed Greenhouse cover-letter write", () => {
+  it("writes the exact material once in the unique visible empty textarea and returns that locator", async () => {
+    const { page, field, filter } = reviewedPage();
+    const onFilled = vi.fn();
+    const beforeSubmit = vi.fn();
+    const result = await runGreenhouseFlow(page, { ...reviewedTask, allowSubmit: false, beforeSubmit }, {
+      content: reviewedText, signal: new AbortController().signal, onFilled,
+    });
+
+    expect(filter).toHaveBeenCalledExactlyOnceWith({ visible: true });
+    expect(field.fill).toHaveBeenCalledExactlyOnceWith(reviewedText, { timeout: 1_000 });
+    expect(field.inputValue).toHaveBeenCalledOnce();
+    expect(onFilled).toHaveBeenCalledExactlyOnceWith({ selector: reviewedSelector, locator: field });
+    expect(result).toMatchObject({
+      status: "manual", reviewReady: true, log: [{ field: "coverLetter", selector: reviewedSelector, action: "fill" }],
+    });
+    expect(JSON.stringify(result)).not.toContain("Verified cover letter");
+    expect(JSON.stringify(result)).not.toContain("Superseded legacy material");
+    expect(page.fill).not.toHaveBeenCalled();
+    expect(page.type).not.toHaveBeenCalled();
+    expect(field.click).not.toHaveBeenCalled();
+    expect(beforeSubmit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { count: 0 }, { count: 2 }, { current: "Already typed" }, { current: " " },
+    { maxLength: 3 }, { readOnly: true }, { disabled: true }, { unsupported: true },
+  ])("pauses without a write or generic fill for an unsupported control %#", async input => {
+    const { page, field } = reviewedPage(input);
+    const onFilled = vi.fn();
+    const result = await runGreenhouseFlow(page, { ...reviewedTask, persona: { ...reviewedTask.persona, firstName: "Ada" } }, {
+      content: reviewedText, signal: new AbortController().signal, onFilled,
+    });
+    expect(result).toMatchObject({ status: "manual", reviewReady: false, waitReason: "stale_review", log: [] });
+    expect(field.fill).not.toHaveBeenCalled();
+    expect(page.fill).not.toHaveBeenCalled();
+    expect(page.$$).not.toHaveBeenCalled();
+    expect(onFilled).not.toHaveBeenCalled();
+  });
+
+  it.each(["", "a".repeat(2_001)])("pauses without truncation on an unavailable or long reviewed draft %#", async content => {
+    const { page, field } = reviewedPage();
+    const result = await runGreenhouseFlow(page, reviewedTask, {
+      content, signal: new AbortController().signal, onFilled: vi.fn(),
+    });
+    expect(result.reviewReady).toBe(false);
+    expect(page.locator).not.toHaveBeenCalled();
+    expect(field.fill).not.toHaveBeenCalled();
+  });
+
+  it.each([{ replacedValue: "Modified by form" }, { writeFailed: true }])(
+    "stops without retrying when the only write cannot be proved %#", async input => {
+      const { page, field } = reviewedPage(input);
+      const onFilled = vi.fn();
+      const result = await runGreenhouseFlow(page, reviewedTask, {
+        content: reviewedText, signal: new AbortController().signal, onFilled,
+      });
+      expect(result).toMatchObject({ reviewReady: false, waitReason: "stale_review" });
+      expect(field.fill).toHaveBeenCalledOnce();
+      expect(onFilled).not.toHaveBeenCalled();
+      expect(page.$$).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps the reviewed textarea outside the personal field fallback selectors", async () => {
+    const { page } = reviewedPage();
+    const result = await runGreenhouseFlow(page, {
+      ...reviewedTask, persona: { firstName: "Ada", location: "Dublin" },
+    }, { content: reviewedText, signal: new AbortController().signal, onFilled: vi.fn() });
+    expect(result.reviewReady).toBe(true);
+    for (const [selector] of vi.mocked(page.fill).mock.calls) {
+      expect(selector).toContain(`:not(:is(${reviewedSelector}))`);
+    }
+    expect(page.fill).toHaveBeenCalled();
+  });
+
+  it("honors Stop before writing and keeps the reviewed context out of the submit path", async () => {
+    const { page, field } = reviewedPage();
+    const controller = new AbortController();
+    const onFilled = vi.fn();
+    field.evaluate.mockImplementationOnce(async () => { controller.abort(); return true; });
+    const delivery = { content: reviewedText, signal: controller.signal, onFilled };
+    const stopped = await runGreenhouseFlow(page, reviewedTask, delivery);
+    expect(stopped.reviewReady).toBe(false);
+    const beforeSubmit = vi.fn();
+    const denied = await runGreenhouseFlow(page, { ...reviewedTask, allowSubmit: true, beforeSubmit }, {
+      ...delivery, signal: new AbortController().signal,
+    });
+    expect(denied.reviewReady).toBe(false);
+    expect(field.fill).not.toHaveBeenCalled();
+    expect(beforeSubmit).not.toHaveBeenCalled();
+    expect(onFilled).not.toHaveBeenCalled();
+  });
+});
+
 describe("detectFlow", () => {
   it("greenhouse URL detected", () => {
     expect(detectFlow("https://boards.greenhouse.io/booking/jobs/123")).toBe("greenhouse");

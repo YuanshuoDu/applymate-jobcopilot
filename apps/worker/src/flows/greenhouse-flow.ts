@@ -1,4 +1,4 @@
-import type { Page } from "playwright-core";
+import type { Locator, Page } from "playwright-core";
 import type { ApplyTask, HarnessResult } from "../harness/agent-harness.js";
 import { clickSubmit, fillCustomQuestions, getPersonaValue, tryFill, uploadResume } from "./helpers.js";
 
@@ -24,9 +24,22 @@ const COVER_LETTER_SELECTORS = [
   "textarea[placeholder*='cover' i]",
 ];
 
+const COVER_LETTER_SELECTOR = COVER_LETTER_SELECTORS.join(", ");
+const COVER_LETTER_LIMIT = 2_000;
+const REVIEWED_FIELD_TIMEOUT = 1_000;
+
+export type ReviewedGreenhouseField = Readonly<{ selector: string; locator: Locator }>;
+
+export type ReviewedGreenhouseCoverLetter = Readonly<{
+  content: string;
+  signal: AbortSignal;
+  onFilled: (field: ReviewedGreenhouseField) => void;
+}>;
+
 export async function runGreenhouseFlow(
   page: Page,
-  task: ApplyTask
+  task: ApplyTask,
+  reviewed?: ReviewedGreenhouseCoverLetter,
 ): Promise<HarnessResult> {
   const startedAt = Date.now();
   if (task.dryRun) {
@@ -36,13 +49,25 @@ export async function runGreenhouseFlow(
 
   const log: Array<{ field?: string; selector?: string; action: string }> = [];
   let filled = 0;
+  if (reviewed) {
+    const field = task.allowSubmit === true ? null : await fillReviewedCoverLetter(page, reviewed);
+    if (!field) {
+      return {
+        status: "manual", error: "Reviewed cover letter could not be safely filled.", durationMs: Date.now() - startedAt,
+        reviewReady: false, classification: "waiting_for_user", waitReason: "stale_review", log,
+      };
+    }
+    reviewed.onFilled(field);
+    log.push({ field: "coverLetter", selector: field.selector, action: "fill" });
+  }
 
   // Fill personal info fields
   for (const field of PERSONAL_FIELDS) {
     const value = getPersonaValue(task.persona, field.key);
     if (!value) continue;
 
-    for (const sel of field.selectors) {
+    for (const selector of field.selectors) {
+      const sel = reviewed ? `:is(${selector}):not(:is(${COVER_LETTER_SELECTOR}))` : selector;
       try {
         const el = page.locator(sel).first();
         if (!(await el.count())) continue;
@@ -66,8 +91,8 @@ export async function runGreenhouseFlow(
     if (await uploadResume(page, RESUME_SELECTORS, task.resumePath, log)) filled++;
   }
 
-  if (task.persona.coverLetter) {
-    if (await tryFill(page, COVER_LETTER_SELECTORS, task.persona.coverLetter.slice(0, 2000), "coverLetter", log)) filled++;
+  if (!reviewed && task.persona.coverLetter) {
+    if (await tryFill(page, COVER_LETTER_SELECTORS, task.persona.coverLetter.slice(0, COVER_LETTER_LIMIT), "coverLetter", log)) filled++;
   }
 
   // Sensitive custom questions are only filled from answers explicitly
@@ -110,4 +135,27 @@ export async function runGreenhouseFlow(
     durationMs: Date.now() - startedAt,
     log,
   };
+}
+
+async function fillReviewedCoverLetter(
+  page: Page, reviewed: ReviewedGreenhouseCoverLetter,
+): Promise<ReviewedGreenhouseField | null> {
+  const { content, signal } = reviewed;
+  if (!content.trim() || content.length > COVER_LETTER_LIMIT || signal.aborted) return null;
+  try {
+    const locator = page.locator(COVER_LETTER_SELECTOR).filter({ visible: true });
+    if (await locator.count() !== 1) return null;
+    const canFill = await locator.evaluate((element, length) => {
+      if (element.tagName !== "TEXTAREA") return false;
+      const textarea = element as HTMLTextAreaElement;
+      return textarea.value === "" && !textarea.readOnly && !textarea.matches(":disabled")
+        && (textarea.maxLength === -1 || length <= textarea.maxLength);
+    }, content.length, { timeout: REVIEWED_FIELD_TIMEOUT });
+    if (!canFill || signal.aborted) return null;
+    await locator.fill(content, { timeout: REVIEWED_FIELD_TIMEOUT });
+    if (await locator.inputValue({ timeout: REVIEWED_FIELD_TIMEOUT }) !== content || signal.aborted) return null;
+    return { selector: COVER_LETTER_SELECTOR, locator };
+  } catch {
+    return null;
+  }
 }
