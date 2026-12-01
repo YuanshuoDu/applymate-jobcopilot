@@ -3,8 +3,9 @@ import { createHash } from "node:crypto"
 import { evaluateTaskGraphVerification, evaluateTaskGraphVerificationWithExactEmptyScoutResult, evaluateTaskGraphVerificationWithReverifiedEmptyAnalyst, evaluateTaskGraphVerificationWithVerifiedEmptyDiscovery, taskGraphVerificationDependencyNodeKeys, taskGraphVerificationRole, TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_EVIDENCE_V2_SCHEMA_VERSION, type TaskGraphVerificationContract, type TaskGraphVerificationEvaluation, type TaskGraphVerificationEvidenceProjection, type TaskGraphVerificationReasonCode } from "../planning/task-graph-verification.js"
 import { parseTaskGraphSnapshot, canonicalTaskGraphJson, type StoredTaskGraphNode, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import { createObservedEvidenceIndex, hydrateObservedEvidence, parseAndBindStructuredResult } from "./child-evidence.js"
+import { isOrdinaryScout } from "./child-executor-admission.js"
 import { observedJobLocationProjection } from "./child-observed-job-facts.js"
-import { loadTaskGraphVerificationReceipts } from "./task-graph-pg-verification-receipts.js"
+import { loadTaskGraphCurrentScoutReceipts, loadTaskGraphVerificationReceipts } from "./task-graph-pg-verification-receipts.js"
 import { taskGraphEvidenceDigest, type TaskGraphVerificationScope } from "./task-graph-pg-verification-receipt-validation.js"
 import { taskGraphJobDescriptionConflict, taskGraphJobDescriptionDependencyNodeKeys, taskGraphJobDescriptionWitnesses, type TaskGraphJobDescriptionWitnesses } from "./task-graph-job-description-proof.js"
 import { TASK_GRAPH_EMPTY_ANALYST_VERIFIER_VERSION, TASK_GRAPH_VERIFIER_VERSION, type TaskGraphVerificationDependencyBinding, type TaskGraphVerificationReport } from "./task-graph-verification-report.js"
@@ -90,7 +91,12 @@ async function verifyTaskGraphEvidenceForStatus(client: Queryable, input: Verify
         role: task.role, taskType: task.taskType, context: task.context, allowedActions: task.allowedActions,
       })
       : undefined
-    const receipts = priorScoutReceipts ?? await loadTaskGraphVerificationReceipts(client, input.scope)
+    const currentScout = storedNode.templateId === "scout" && storedNode.repairOf === undefined
+      && input.scope.exclusiveBeforeOrdinal === undefined && task.taskType === "job_discovery"
+      && isOrdinaryScout({ role, taskType: task.taskType, context: task.context }, role, undefined, undefined)
+      && Array.isArray(task.allowedActions) && task.allowedActions.includes("jobs.get")
+    const loadCurrentReceipts = currentScout ? loadTaskGraphCurrentScoutReceipts : loadTaskGraphVerificationReceipts
+    const receipts = priorScoutReceipts ?? await loadCurrentReceipts(client, input.scope)
     const index = createObservedEvidenceIndex()
     hydrateObservedEvidence(index, receipts.evidenceObservations)
     if (index.conflicts.size > 0) return unavailable(contract, "canonical_evidence_ambiguous")
@@ -115,7 +121,7 @@ async function verifyTaskGraphEvidenceForStatus(client: Queryable, input: Verify
         if (evaluation.status === "failed" && evaluation.criteria.every(item => item.status !== "unverified")
           && objectiveCriterionIds.every(id => evaluation.criteria.some(item => item.criterionId === id && item.status === "failed"))) {
           const resultDigest = taskGraphResultDigest(bound)
-          const digest = taskGraphEvidenceDigest(receipts.items, receipts.outcomes, [], resultDigest, receipts.replayReceipts)
+          const digest = taskGraphEvidenceDigest(receipts.items, receipts.outcomes, [], resultDigest, receipts.replayReceipts, receipts.archivedJobEvents)
           return { verified: false, report: report(evaluation, digest, resultDigest), evaluation, projection, structuredResult: bound, jobDescriptionWitnesses }
         }
       }
@@ -153,7 +159,7 @@ async function verifyTaskGraphEvidenceForStatus(client: Queryable, input: Verify
       : evaluateTaskGraphVerification(contract, projection, input.dependencies)
     const resultDigest = taskGraphResultDigest(bound)
     const digestEvidenceIds = verifiedEmptyDiscoveryDigest ? [...projection.evidenceIds, `read:source:jobs.discover:${verifiedEmptyDiscoveryDigest}`] : projection.evidenceIds
-    const digest = taskGraphEvidenceDigest(receipts.items, receipts.outcomes, digestEvidenceIds, resultDigest, receipts.replayReceipts)
+    const digest = taskGraphEvidenceDigest(receipts.items, receipts.outcomes, digestEvidenceIds, resultDigest, receipts.replayReceipts, receipts.archivedJobEvents)
     return { verified: evaluation.status === "passed", report: report(evaluation, digest, resultDigest), evaluation, projection, structuredResult: bound, jobDescriptionWitnesses }
   } catch (error) {
     const reason = error instanceof Error && /ambiguous|duplicate|conflict|replay_uncertain/.test(error.message)
