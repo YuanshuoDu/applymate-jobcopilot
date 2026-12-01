@@ -25,6 +25,7 @@ import {
 import { runRootTaskHistoryEligibleVerifierStep } from "./root-task-history-eligible-verifier-step.js"
 
 type Client = pg.PoolClient
+export type RootTaskHistoryEligibleOwnerBuildAdmission = (client: Pick<Client, "query">, scope: TenantScope) => Promise<boolean>
 type Owner = Readonly<{ userId: string; semanticsVersion: number }>
 export type RootTaskHistoryEligibleOwnerBuildIntent = Readonly<{ expectedConsentVersion: number }> & (
   Readonly<{ kind: "bootstrap" }> | Readonly<{ kind: "advance"; expectedSourceGeneration: string }>
@@ -152,12 +153,17 @@ async function advanceOwner(client: Client, { owner, generation }: Request, lock
   return { status: "ready", certificate: verified.certificate, replayed: issued.replayed }
 }
 
-async function work(client: Client, request: Request): Promise<Outcome> {
+async function work(client: Client, request: Request, requireCurrentIntent?: RootTaskHistoryEligibleOwnerBuildAdmission): Promise<Outcome> {
   const { owner, generation, bootstrap } = request
   const lock = await acquireRootTaskHistoryChronologyLock(client, owner.userId)
   // Same owner consent advisory key used by the Web writer and the Worker reader.
   await client.query("SELECT pg_advisory_xact_lock(hashtextextended('applymate:agent-task-history-memory:' || $1::text, 0))", [owner.userId])
   if (!await currentConsent(client, request)) return UNAVAILABLE
+  // The trusted callback may hold a Session share lock on this transaction through commit.
+  if (requireCurrentIntent !== undefined
+    && (typeof requireCurrentIntent !== "function" || await requireCurrentIntent(client, Object.freeze({ userId: owner.userId })) !== true)) {
+    return UNAVAILABLE
+  }
 
   let outcome: Outcome
   if (bootstrap) {
@@ -179,7 +185,7 @@ async function work(client: Client, request: Request): Promise<Outcome> {
 
 /** Caller supplies a trusted tenant scope and the consent epoch from its authenticated request. */
 export async function runRootTaskHistoryEligibleOwnerBuildStep(pool: Pick<pg.Pool, "connect">, scope: TenantScope,
-  intent: RootTaskHistoryEligibleOwnerBuildIntent): Promise<Outcome> {
+  intent: RootTaskHistoryEligibleOwnerBuildIntent, requireCurrentIntent?: RootTaskHistoryEligibleOwnerBuildAdmission): Promise<Outcome> {
   const request = capture(scope, intent)
   const client = await pool.connect()
   let commitSent = false, closed = false, discard = false
@@ -188,7 +194,7 @@ export async function runRootTaskHistoryEligibleOwnerBuildStep(pool: Pick<pg.Poo
     if ((await client.query("BEGIN ISOLATION LEVEL READ COMMITTED")).command !== "BEGIN") throw conflict()
     const tenant = await client.query<{ owner: string }>("SELECT set_config($1, $2, true) AS owner", ["app.user_id", request.owner.userId])
     if (tenant.rowCount !== 1 || tenant.rows.length !== 1 || tenant.rows[0]?.owner !== request.owner.userId) throw conflict()
-    const result = await work(client, request)
+    const result = await work(client, request, requireCurrentIntent)
     commitSent = result.status !== "unavailable"
     const command = commitSent ? "COMMIT" : "ROLLBACK"
     if ((await client.query(command)).command !== command) throw conflict()
