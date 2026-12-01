@@ -141,6 +141,12 @@ describe("ordinary eligible history insertion", () => {
     expect(raw.sql).not.toContain('turn."terminalWitnessXid8"')
     expect(fake.calls.find(candidateWrite)?.args).toEqual([owner.userId, version, "7", key, owner.sessionId, owner.rootTaskId,
       xid8, owner.turnId, terminalId, witnessId])
+    const rawIndex = fake.calls.findIndex(call => call.sql.startsWith('SELECT event."id" AS "terminalEventId"'))
+    const generationIndex = fake.calls.findIndex(call => call.sql.includes('FROM "agent_root_history_eligible_source_generations"'))
+    const candidateIndex = fake.calls.findIndex(candidateWrite)
+    expect(rawIndex).toBeGreaterThanOrEqual(0)
+    expect(generationIndex).toBeGreaterThan(rawIndex)
+    expect(candidateIndex).toBeGreaterThan(generationIndex)
     const run = fake.calls.find(runWrite)
     expect(run?.args).toEqual([owner.userId, version, "7", key, owner.sessionId, xid8, owner.turnId, terminalId, witnessId,
       xid8, owner.turnId, terminalId, witnessId, "123", "123"])
