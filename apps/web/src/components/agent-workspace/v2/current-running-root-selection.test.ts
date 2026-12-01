@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import {
-  currentRunningRootRowViews, currentRunningRootTargetRequestKey, findCurrentRunningRootTask,
+  currentRunningRootRowViews, currentRunningRootTargetRequestKey, observeCurrentRunningRootProjection,
   parseCurrentRunningRootTaskResponse, readCurrentRunningRootTarget,
 } from './current-running-root-selection'
 import type { ChildWorkerTask } from './ChildWorkerAttachView'
@@ -17,6 +17,10 @@ const turn: SupervisorTurnSummary = {
 }
 const target = { turn, rootTaskId }
 const active = { id: turn.id, sessionId, status: 'in_progress', revision: turn.revision, goal: turn.goal }
+function projectionFor(value = target) {
+  return { activeTurnId: value.turn.id, activeTurn: { id: value.turn.id, sessionId, status: 'in_progress',
+    revision: value.turn.revision, goal: value.turn.goal }, currentRunningRootTarget: value }
+}
 
 function root(overrides: Record<string, unknown> = {}): ChildWorkerTask {
   return {
@@ -62,14 +66,6 @@ describe('current running Root projection', () => {
     expect(rows?.display.turns).toEqual([turn])
   })
 
-  it('uses a current page task without requiring a lookup and rejects duplicates or wrong lineage', () => {
-    expect(findCurrentRunningRootTask(target, [root()])).toEqual({ kind: 'ready', task: root() })
-    expect(findCurrentRunningRootTask(target, [])).toEqual({ kind: 'missing' })
-    expect(findCurrentRunningRootTask(target, [root(), root()])).toEqual({ kind: 'invalid' })
-    expect(findCurrentRunningRootTask(target, [root({ turnId: 'another-turn' })])).toEqual({ kind: 'invalid' })
-    expect(findCurrentRunningRootTask(target, [root({ status: 'completed', hasResult: true })])).toEqual({ kind: 'invalid' })
-  })
-
   it('accepts only one canonical running Root from the exact task lookup', () => {
     expect(parseCurrentRunningRootTaskResponse(target, { tasks: [root()] })).toEqual(root())
     for (const tasks of [[], [root(), root()], [root({ sessionId: 'foreign-session' })], [root({ status: 'waiting' })],
@@ -96,6 +92,48 @@ describe('current running Root projection', () => {
     expect(observed.watermark.latestRevision).toBe(turn.revision)
     expect(observed.watermark.rootTask).toEqual({ id: rootTaskId, updatedAt: Date.parse(earlierRoot.updatedAt ?? ''), status: 'running' })
     expect(currentRunningRootRowViews(target, root({ updatedAt: '2026-10-27T11:59:58.000Z' }), [turn], [], [turn], [], observed.watermark)).toBeNull()
+  })
+
+  it('rejects a regressed active Turn even when the off-page Root looks fresh', () => {
+    const newerTurn = { ...turn, revision: 10, updatedAt: '2026-10-27T12:00:02.000Z' }
+    const newerTarget = { turn: newerTurn, rootTaskId }
+    const first = observeCurrentRunningRootProjection(sessionId, projectionFor(newerTarget), [], newerTarget,
+      createCurrentRootWaitSelectionWatermark())
+    const regressed = observeCurrentRunningRootProjection(sessionId, projectionFor(), [], target, first.watermark)
+
+    expect(first.targetObserved).toBe(true)
+    expect(regressed.targetObserved).toBe(false)
+    expect(currentRunningRootRowViews(target, root({ updatedAt: '2026-10-27T12:00:05.000Z' }), [turn], [], [turn], [], regressed.watermark)).toBeNull()
+  })
+
+  it('remembers a later active Turn while the running target is absent', () => {
+    const first = observeCurrentRunningRootProjection(sessionId, projectionFor(), [], target, createCurrentRootWaitSelectionWatermark())
+    const later = { ...turn, id: 'turn-later', createdAt: '2026-10-27T12:01:00.000Z', updatedAt: '2026-10-27T12:01:01.000Z', revision: 1 }
+    const absentTarget = observeCurrentRunningRootProjection(sessionId, {
+      activeTurnId: later.id, activeTurn: { id: later.id, status: 'in_progress', revision: later.revision },
+    }, [], null, first.watermark)
+    const stale = observeCurrentRunningRootProjection(sessionId, projectionFor(), [], target, absentTarget.watermark)
+
+    expect(absentTarget.watermark.latestStatus).toBe('__superseded__')
+    expect(stale.targetObserved).toBe(false)
+  })
+
+  it('remembers terminal evidence before rejecting a late running projection', () => {
+    const first = observeCurrentRunningRootProjection(sessionId, projectionFor(), [], target, createCurrentRootWaitSelectionWatermark())
+    const terminal = { ...turn, status: 'completed', revision: 10, updatedAt: '2026-10-27T12:01:00.000Z', completedAt: '2026-10-27T12:01:00.000Z' }
+    const cleared = observeCurrentRunningRootProjection(sessionId, { activeTurnId: null, activeTurn: null }, [terminal], null, first.watermark)
+    const stale = observeCurrentRunningRootProjection(sessionId, projectionFor(), [], target, cleared.watermark)
+
+    expect(cleared.watermark.latestRevision).toBe(10)
+    expect(stale.targetObserved).toBe(false)
+    expect(currentRunningRootRowViews(target, root(), [turn], [], [turn], [], stale.watermark)).toBeNull()
+  })
+
+  it('does not accept an active target with ambiguous session Turn rows', () => {
+    const other = { ...turn, id: 'turn-other', createdAt: '2026-10-27T12:01:00.000Z' }
+    const observed = observeCurrentRunningRootProjection(sessionId, projectionFor(), [turn, other], target,
+      createCurrentRootWaitSelectionWatermark())
+    expect(observed.targetObserved).toBe(false)
   })
 
   it('uses a newer matching running Root row while keeping Turn revision as the lifecycle fence', () => {

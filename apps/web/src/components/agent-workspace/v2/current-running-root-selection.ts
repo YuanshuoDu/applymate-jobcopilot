@@ -12,19 +12,10 @@ export interface CurrentRunningRootTarget {
   readonly rootTaskId: string
 }
 
-export type CurrentRunningRootProjection =
-  | { readonly kind: 'absent' }
-  | { readonly kind: 'invalid' }
-  | { readonly kind: 'ready'; readonly target: CurrentRunningRootTarget }
+export type CurrentRunningRootProjection = { readonly kind: 'absent' } | { readonly kind: 'invalid' } | { readonly kind: 'ready'; readonly target: CurrentRunningRootTarget }
 
-type RunningRootLookup = { readonly kind: 'missing' } | { readonly kind: 'invalid' }
-  | { readonly kind: 'ready'; readonly task: ChildWorkerTask }
-
-export function readCurrentRunningRootTarget(
-  sessionId: string,
-  projection: unknown,
-  pageTurns: readonly SupervisorTurnSummary[],
-): CurrentRunningRootProjection {
+export function readCurrentRunningRootTarget(sessionId: string, projection: unknown,
+  pageTurns: readonly SupervisorTurnSummary[]): CurrentRunningRootProjection {
   if (!isRecord(projection) || !Object.hasOwn(projection, 'currentRunningRootTarget')) return { kind: 'absent' }
   if (Object.hasOwn(projection, 'currentRootWaitTarget')) return { kind: 'invalid' }
   const raw = projection.currentRunningRootTarget
@@ -42,53 +33,43 @@ export function readCurrentRunningRootTarget(
   return { kind: 'ready', target: { turn, rootTaskId: raw.rootTaskId } }
 }
 
-export function parseCurrentRunningRootTaskResponse(
-  target: CurrentRunningRootTarget,
-  value: unknown,
-): ChildWorkerTask | null {
+export function parseCurrentRunningRootTaskResponse(target: CurrentRunningRootTarget, value: unknown): ChildWorkerTask | null {
   const rows = isRecord(value) && Array.isArray(value.tasks) ? value.tasks : null
   return rows?.length === 1 ? parseRunningRootTask(target, rows[0]) : null
 }
 
-export function findCurrentRunningRootTask(
-  target: CurrentRunningRootTarget,
-  tasks: readonly ChildWorkerTask[],
-): RunningRootLookup {
-  const rows = tasks.filter(task => task.id === target.rootTaskId)
-  if (!rows.length) return { kind: 'missing' }
-  const task = rows.length === 1 ? parseRunningRootTask(target, rows[0]) : null
-  return task ? { kind: 'ready', task } : { kind: 'invalid' }
-}
-
-export function currentRunningRootRowViews(
-  target: CurrentRunningRootTarget,
-  task: ChildWorkerTask,
-  pageTurns: readonly SupervisorTurnSummary[],
-  pageTasks: readonly ChildWorkerTask[],
-  displayTurns: readonly SupervisorTurnSummary[],
-  displayTasks: readonly ChildWorkerTask[],
-  watermark?: CurrentRootWaitSelectionWatermark,
+export function currentRunningRootRowViews(target: CurrentRunningRootTarget, task: ChildWorkerTask,
+  pageTurns: readonly SupervisorTurnSummary[], pageTasks: readonly ChildWorkerTask[],
+  displayTurns: readonly SupervisorTurnSummary[], displayTasks: readonly ChildWorkerTask[], watermark?: CurrentRootWaitSelectionWatermark,
 ): { readonly selection: CurrentRootWaitRows; readonly display: CurrentRootWaitRows } | null {
-  const pageTask = findCurrentRunningRootTask(target, pageTasks)
-  if (pageTask.kind === 'invalid' || pageTask.kind === 'ready' && pageTask.task.id !== task.id) return null
+  if (watermark && !matchesActiveRunningTurn(target.turn, watermark)) return null
   const turnRows = displayTurns.filter(row => row.id === target.turn.id)
   const taskRows = displayTasks.filter(row => row.id === target.rootTaskId)
   if (turnRows.length > 1 || taskRows.length > 1) return null
   const turn = freshestRunningTurn(target.turn, turnRows[0])
   const root = freshestRunningRoot(target, task, taskRows[0])
   if (!turn || !root || watermark && !observeRunningRootTask(root, watermark)) return null
-  return {
-    selection: {
-      turns: replace(pageTurns, target.turn.id, turn),
-      tasks: replace(pageTasks, target.rootTaskId, root),
-    },
-    display: { turns: replace(displayTurns, target.turn.id, turn), tasks: replace(displayTasks, target.rootTaskId, root) },
-  }
+  return { selection: { turns: replace(pageTurns, target.turn.id, turn), tasks: replace(pageTasks, target.rootTaskId, root) },
+    display: { turns: replace(displayTurns, target.turn.id, turn), tasks: replace(displayTasks, target.rootTaskId, root) } }
 }
 
 export function currentRunningRootTargetRequestKey(target: CurrentRunningRootTarget, lifecycleRevision: number): string {
-  return JSON.stringify([target.turn.sessionId, target.turn.id, target.turn.createdAt, target.turn.revision,
-    target.turn.status, target.turn.updatedAt, target.rootTaskId, lifecycleRevision])
+  return JSON.stringify([target.turn.sessionId, target.turn.id, target.turn.createdAt, target.turn.revision, target.turn.status,
+    target.turn.updatedAt, target.rootTaskId, lifecycleRevision])
+}
+
+export function observeCurrentRunningRootProjection(
+  sessionId: string, projection: unknown, turns: readonly SupervisorTurnSummary[], target: CurrentRunningRootTarget | null,
+  prior: CurrentRootWaitSelectionWatermark,
+): { readonly watermark: CurrentRootWaitSelectionWatermark; readonly targetObserved: boolean } {
+  const scoped = turns.filter(turn => turn.sessionId === sessionId)
+  const matching = target ? scoped.filter(turn => turn.id === target.turn.id) : []
+  const active = scoped.filter(turn => ACTIVE_TURN_STATUSES.has(turn.status))
+  const unique = !target || matching.length <= 1 && active.length <= 1 && active.every(turn => turn.id === target.turn.id)
+  const observed = deriveCurrentRootWaitSelection({ sessionId, projection,
+    turns: target && unique ? replace(scoped, target.turn.id, target.turn) : scoped, tasks: [], tree: [], watermark: prior }).watermark
+  if (!target) observeMissingRootProjection(sessionId, projection, observed)
+  return { watermark: observed, targetObserved: Boolean(target && unique && matchesActiveRunningTurn(target.turn, observed)) }
 }
 
 export function useCurrentRunningRootSelection(input: {
@@ -102,15 +83,17 @@ export function useCurrentRunningRootSelection(input: {
   readonly enabled: boolean
 }): { readonly turns: readonly SupervisorTurnSummary[]; readonly tasks: readonly ChildWorkerTask[];
   readonly selection: string | null; readonly turnId: string | null } {
+  const watermark = useRef(createCurrentRootWaitSelectionWatermark())
   const parsed = useMemo(() => readCurrentRunningRootTarget(input.sessionId, input.projection, input.pageTurns),
     [input.pageTurns, input.projection, input.sessionId])
   const target = parsed.kind === 'ready' ? parsed.target : null
-  const pageTask = target ? findCurrentRunningRootTask(target, input.pageTasks) : { kind: 'invalid' as const }
-  const needsLookup = input.enabled && target !== null && pageTask.kind === 'missing'
+  const turnObservation = observeCurrentRunningRootProjection(input.sessionId, input.projection, input.turns, target, watermark.current)
+  const pageRows = target ? input.pageTasks.filter(task => task.id === target.rootTaskId) : []
+  const pageTask = pageRows.length === 1 && target ? parseRunningRootTask(target, pageRows[0]) : null
+  const needsLookup = input.enabled && target !== null && turnObservation.targetObserved && pageRows.length === 0
   const requestKey = needsLookup && target ? currentRunningRootTargetRequestKey(target, input.lifecycleRevision) : null
   const url = needsLookup && target ? currentRootWaitTaskLookupUrl(input.sessionId, target.rootTaskId) : null
   const fence = useRef(createCurrentRootWaitReadFence())
-  const watermark = useRef(createCurrentRootWaitSelectionWatermark())
   const [lease, setLease] = useState<CurrentRootWaitReadLease | null>(null)
   const [read, setRead] = useState<{ readonly lease: CurrentRootWaitReadLease; readonly task: ChildWorkerTask | null } | null>(null)
 
@@ -137,24 +120,21 @@ export function useCurrentRunningRootSelection(input: {
 
   const fetched = Boolean(lease && lease.key === requestKey && read?.lease.generation === lease.generation
     && fence.current.isCurrent(lease)) ? read?.task ?? null : null
-  const root = pageTask.kind === 'ready' ? pageTask.task : fetched
+  const root = pageRows.length > 0 && !pageTask ? null : pageTask ?? fetched
   const observed = useMemo(() => {
-    if (!target) return null
-    const turn = deriveCurrentRootWaitSelection({ sessionId: input.sessionId, projection: input.projection,
-      turns: replace(input.pageTurns, target.turn.id, target.turn), tasks: [], tree: [], watermark: watermark.current })
-    const rows = input.enabled && root
-      ? currentRunningRootRowViews(target, root, input.pageTurns, input.pageTasks, input.turns, input.tasks, turn.watermark) : null
-    return { rows, watermark: turn.watermark }
-  }, [input.enabled, input.lifecycleRevision, input.pageTasks, input.pageTurns, input.projection, input.sessionId, input.tasks, input.turns, root, target])
-  useEffect(() => { if (observed) watermark.current = observed.watermark }, [observed])
+    const rowWatermark = { ...turnObservation.watermark, rootTask: turnObservation.watermark.rootTask && { ...turnObservation.watermark.rootTask } }
+    const rows = input.enabled && target && turnObservation.targetObserved && root
+      ? currentRunningRootRowViews(target, root, input.pageTurns, input.pageTasks, input.turns, input.tasks, rowWatermark) : null
+    return { rows, watermark: rowWatermark }
+  }, [input.enabled, input.pageTasks, input.pageTurns, input.tasks, input.turns, root, target, turnObservation])
+  useLayoutEffect(() => { watermark.current = observed.watermark }, [observed])
   const rows = observed?.rows ?? null
   return { turns: rows?.display.turns ?? input.turns, tasks: rows?.display.tasks ?? input.tasks,
     selection: rows ? `task:${target!.rootTaskId}` : null, turnId: rows ? target!.turn.id : null }
 }
 
 export function useCurrentRootTargets(input: Parameters<typeof useCurrentRunningRootSelection>[0] & {
-  readonly items: readonly TimelineItem[]; readonly labels: SupervisorTreeLabels
-}) {
+  readonly items: readonly TimelineItem[]; readonly labels: SupervisorTreeLabels }) {
   const waiting = useCurrentRootWaitTarget(input)
   const running = useCurrentRunningRootSelection(input)
   return running.turnId ? running : { ...waiting, turnId: null }
@@ -227,6 +207,31 @@ function observeRunningRootTask(task: ChildWorkerTask, watermark: CurrentRootWai
   if (watermark.rootTaskConflictAt !== null && updatedAt > watermark.rootTaskConflictAt) watermark.rootTaskConflictAt = null
   watermark.rootTask = { id: task.id, updatedAt, status: task.status }
   return true
+}
+function matchesActiveRunningTurn(turn: SupervisorTurnSummary, watermark: CurrentRootWaitSelectionWatermark): boolean {
+  return watermark.latestTurnId === turn.id && watermark.latestCreatedAt === time(turn.createdAt)
+    && watermark.latestRevision === turn.revision && watermark.latestStatus === 'in_progress'
+}
+function observeMissingRootProjection(sessionId: string, projection: unknown, watermark: CurrentRootWaitSelectionWatermark): void {
+  if (!isRecord(projection)) return
+  const id = projection.activeTurnId, active = projection.activeTurn
+  if (id === null && active === null) { if (watermark.latestTurnId) invalidateTurn(watermark, '__inactive__'); return }
+  if (!safeId(id) || !isRecord(active) || active.id !== id || !ACTIVE_TURN_STATUSES.has(String(active.status))
+    || !safeRevision(active.revision) || active.sessionId !== undefined && active.sessionId !== sessionId) return
+  if (id !== watermark.latestTurnId) {
+    if (watermark.latestTurnId) invalidateTurn(watermark, '__superseded__')
+    return
+  }
+  if (active.revision > watermark.latestRevision) {
+    watermark.latestRevision = active.revision; watermark.latestStatus = String(active.status)
+    watermark.rootTask = null; watermark.rootTaskConflictAt = null
+  } else if (active.revision === watermark.latestRevision && active.status !== watermark.latestStatus) {
+    invalidateTurn(watermark, '__conflicted__')
+  }
+}
+
+function invalidateTurn(watermark: CurrentRootWaitSelectionWatermark, status: string): void {
+  watermark.latestStatus = status; watermark.rootTask = null; watermark.rootTaskConflictAt = null
 }
 function safeId(value: unknown, maximum = 256): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= maximum && value.trim() === value
