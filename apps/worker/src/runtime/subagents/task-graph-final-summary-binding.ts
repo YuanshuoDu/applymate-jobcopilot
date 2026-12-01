@@ -135,8 +135,7 @@ export function buildTaskGraphFinalSummaryBinding(
 }
 
 /** Attaches a private, closed current-source projection to an otherwise valid objective summary. */
-export function bindSponsorshipFinalAnswer(binding: TaskGraphFinalSummaryBinding | null | undefined,
-  value: unknown): TaskGraphFinalSummaryBinding | null {
+export function bindSponsorshipFinalAnswer(binding: TaskGraphFinalSummaryBinding | null | undefined, value: unknown): TaskGraphFinalSummaryBinding | null {
   const sponsorshipFinalAnswer = parseSponsorshipFinalAnswerBinding(value)
   if (!binding || !sponsorshipFinalAnswer || binding.rootTaskId !== sponsorshipFinalAnswer.rootTaskId) return null
   return { ...binding, sponsorshipFinalAnswer }
@@ -158,9 +157,8 @@ export function sameTaskGraphFinalSummaryBinding(
       if (!readBoundSelectedJobBatchFinalOutcome(left) || !readBoundSelectedJobBatchFinalOutcome(right)) return false
     } else if (leftBatch !== undefined || rightBatch !== undefined) return false
     const leftSponsorship = left.sponsorshipFinalAnswer, rightSponsorship = right.sponsorshipFinalAnswer
-    if (leftSponsorship !== undefined || rightSponsorship !== undefined) {
-      if (!leftSponsorship || !rightSponsorship || !sameSponsorshipFinalAnswerBinding(leftSponsorship, rightSponsorship)) return false
-    }
+    if ((leftSponsorship !== undefined || rightSponsorship !== undefined)
+      && (!leftSponsorship || !rightSponsorship || !sameSponsorshipFinalAnswerBinding(leftSponsorship, rightSponsorship))) return false
     if (left.rootTaskId !== right.rootTaskId || left.graphItemId !== right.graphItemId
       || JSON.stringify(left.members) !== JSON.stringify(right.members) || left.graphRevision !== right.graphRevision
       || JSON.stringify(left.resolvedRepairTaskIds) !== JSON.stringify(right.resolvedRepairTaskIds)
