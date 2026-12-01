@@ -1,5 +1,6 @@
 import {
   OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, REVIEWED_APPLICATION_REVIEW_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT,
+  TurnIntentSchema, validate,
   type InputContentPart, type VerifiedShortlistSelectionBinding,
 } from "@jobcopilot/agent-protocol"
 
@@ -53,8 +54,5 @@ export function rootTurnExecutionData(
 }
 
 function exactReviewedApplicationReviewIntent(intent: ServerAgentTurnIntent): boolean {
-  if (intent.kind !== REVIEWED_APPLICATION_REVIEW_INTENT.kind || intent.version !== REVIEWED_APPLICATION_REVIEW_INTENT.version) return false
-  return Reflect.ownKeys(intent).length === 4
-    && Reflect.ownKeys(intent).every((key) => key === "kind" || key === "version" || key === "sourceTurnId" || key === "jobId")
-    && [intent.sourceTurnId, intent.jobId].every((value) => typeof value === "string" && value.length > 0 && value.length <= 256)
+  return intent.kind === REVIEWED_APPLICATION_REVIEW_INTENT.kind && validate(TurnIntentSchema, intent)
 }

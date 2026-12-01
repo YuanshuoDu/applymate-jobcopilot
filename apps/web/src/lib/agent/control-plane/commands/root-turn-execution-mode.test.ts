@@ -51,12 +51,20 @@ describe("rootTurnExecutionData", () => {
   it.each([
     ["a mixed selected Job", { selectedJobPreparation }],
     ["an Objective verification requirement", { verificationRequirements: null }],
-    ["a batch selection", { verifiedShortlistSelection }],
-    ["a missing source Turn", { intent: { ...REVIEWED_APPLICATION_REVIEW_INTENT, jobId: "job_1" } }],
-    ["an empty Job", { intent: { ...REVIEWED_APPLICATION_REVIEW_INTENT, sourceTurnId: "source_turn_1", jobId: " " } }],
+    ["a missing source Turn", { intent: { ...REVIEWED_APPLICATION_REVIEW_INTENT, jobId: "job_1" } as unknown as typeof reviewedIntent }],
+    ["an empty Job", { intent: { ...reviewedIntent, jobId: "" } }],
+    ["a whitespace-only Job", { intent: { ...reviewedIntent, jobId: " " } }],
+    ["a leading-space source Turn", { intent: { ...reviewedIntent, sourceTurnId: " source_turn_1" } }],
+    ["a trailing-space Job", { intent: { ...reviewedIntent, jobId: "job_1 " } }],
+    ["an extra intent field", { intent: { ...reviewedIntent, extra: true } }],
   ] as const)("rejects reviewed intent with %s", (_label, mixed) => {
     expect(() => rootTurnExecutionData(user, { ...rootInput, intent: reviewedIntent, ...mixed }))
       .toThrow("reviewed_application_review_turn_binding_invalid")
+  })
+
+  it("rejects a batch binding mixed into a reviewed intent", () => {
+    expect(() => rootTurnExecutionData(user, { ...rootInput, intent: reviewedIntent, verifiedShortlistSelection }))
+      .toThrow("selected_job_batch_turn_binding_invalid")
   })
 
   it("keeps reviewed application review restricted to a user Turn", () => {
