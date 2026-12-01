@@ -2,9 +2,7 @@ import { createServer as createHttpsServer } from "node:https"
 import { createServer as createHttpServer, request as createHttpRequest } from "node:http"
 import { connect as connectTcp } from "node:net"
 import { createHash } from "node:crypto"
-import { readFile } from "node:fs/promises"
-import { unlink } from "node:fs/promises"
-import { Pool } from "pg"
+import { chmod, readFile, unlink } from "node:fs/promises"
 import { HOST, REVIEWED_COVER_LETTER, REVIEWED_FILL_BRIDGE_PATH, REVIEWED_SOURCE_GOAL,
   fixtureModel, required, reviewedChildModel, reviewedPlanModel, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
 import { applicationFillStageTrace, traceApplicationFillExecutor } from "./application-task-full-loop.trace-support.mjs"
@@ -12,6 +10,8 @@ import { applicationFillStageTrace, traceApplicationFillExecutor } from "./appli
 const [, , mode] = process.argv
 const SOCKET = process.env.APPLICATION_TASK_FULL_LOOP_SOCKET_PATH
 const REVIEWED_FORM_PATH = "/example-reviewed/jobs/1"
+const REVIEWED_CONTAINMENT_PATH = "/__reviewed-submit-containment"
+const REVIEWED_BROWSER_DENIAL = "reviewed-browser-write-denied"
 const stageObserver = process.env.APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST === "true" ? applicationFillStageTrace() : undefined
 const tls = async () => {
   const cert = await readFile(required("AGENT_TEST_TLS_CERT_PATH"))
@@ -29,8 +29,12 @@ function listen(server, ...args) {
 async function startSite() {
   if (!SOCKET) throw new Error("APPLICATION_TASK_FULL_LOOP_SOCKET_PATH_required")
   const reviewedBridgeSocket = required("APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH")
+  const reviewedReceiverSocket = `${SOCKET}.rs`
+  if (reviewedReceiverSocket === reviewedBridgeSocket) throw new Error("reviewed_submit_socket_conflict")
   const reviewedHash = createHash("sha256").update(REVIEWED_COVER_LETTER).digest("hex")
   await unlink(SOCKET).catch(() => undefined)
+  let reviewedBrowserWritesSealed = false
+  let deniedBrowserWriteCount = 0, reviewedReceiverRequestCount = 0
   let submitCount = 0
   let reviewedGetCount = 0, reviewedMaterialExactCount = 0, reviewedSubmitCount = 0
   const requests = []
@@ -40,8 +44,26 @@ async function startSite() {
   const held = new Set()
   const siteSockets = new Set()
   const proxySockets = new Set()
-  const site = createHttpsServer(await tls(), (request, response) => {
+  const certificates = await tls()
+  const site = createHttpsServer(certificates, (request, response) => {
     const requestUrl = new URL(request.url ?? "/", "https://boards.greenhouse.io")
+    const trace = request.method === "POST" && requestUrl.pathname === "/__trace"
+    if (reviewedBrowserWritesSealed && request.method !== "GET" && request.method !== "HEAD" && !trace) {
+      deniedBrowserWriteCount += 1
+      request.resume()
+      response.writeHead(403, { "x-applymate-fixture-result": REVIEWED_BROWSER_DENIAL }).end()
+      return
+    }
+    if (reviewedBrowserWritesSealed && request.method === "GET" && request.url === REVIEWED_CONTAINMENT_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store",
+        "content-security-policy": "default-src 'none'; form-action 'self'" })
+      response.end(`<!doctype html><title>Fixture POST containment</title>
+        <form method="post" action="${REVIEWED_FORM_PATH}" enctype="application/x-www-form-urlencoded">
+          <input type="hidden" name="probe" value="synthetic">
+          <button type="submit">Send containment probe</button>
+        </form>`)
+      return
+    }
     requests.push(`${request.method ?? "GET"} ${requestUrl.pathname}`)
     if (requests.length > 20) requests.shift()
     if (request.method === "POST" && requestUrl.pathname === "/__trace") {
@@ -123,11 +145,19 @@ async function startSite() {
     }
     response.writeHead(404).end("fixture route not found")
   })
-  site.on("connection", socket => {
+  // CONNECT only reaches the browser front door. The private receiver is closed to submissions by default.
+  const reviewedReceiver = createHttpsServer(certificates, (request, response) => {
+    reviewedReceiverRequestCount += 1
+    request.resume()
+    response.writeHead(403).end()
+  })
+  for (const server of [site, reviewedReceiver]) server.on("connection", socket => {
     siteSockets.add(socket)
     socket.once("close", () => siteSockets.delete(socket))
   })
   await listen(site, SOCKET)
+  await listen(reviewedReceiver, reviewedReceiverSocket)
+  await chmod(reviewedReceiverSocket, 0o600)
   const proxy = createHttpServer((request, response) => {
     if (request.method === "POST" && request.url === REVIEWED_FILL_BRIDGE_PATH) {
       const forwarded = createHttpRequest({
@@ -184,8 +214,13 @@ async function startSite() {
     const lines = buffer.split("\n")
     buffer = lines.pop() ?? ""
     for (const line of lines.map(value => value.trim())) {
+      if (line === "seal-reviewed-browser-writes") {
+        reviewedBrowserWritesSealed = true
+        say("REVIEWED_BROWSER_WRITES_SEALED")
+      }
       if (line === "stats") say(`FIXTURE_STATE ${JSON.stringify({ submitCount, reviewedGetCount, reviewedMaterialExactCount,
-        reviewedSubmitCount, blocked, requests, browserTrace, browserProgress })}`)
+        reviewedSubmitCount, reviewedBrowserWritesSealed, deniedBrowserWriteCount, reviewedReceiverRequestCount,
+        blocked, requests, browserTrace, browserProgress })}`)
       if (line === "shutdown") {
         process.stdin.pause()
         for (const response of held) response.destroy()
@@ -194,12 +229,44 @@ async function startSite() {
         void Promise.all([
           new Promise(resolve => proxy.close(() => resolve())),
           new Promise(resolve => site.close(() => resolve())),
-        ]).then(() => unlink(SOCKET)).catch(error => {
+          new Promise(resolve => reviewedReceiver.close(() => resolve())),
+        ]).then(() => Promise.all([SOCKET, reviewedReceiverSocket].map(path => unlink(path).catch(error => {
+          if (error?.code !== "ENOENT") throw error
+        })))).catch(error => {
           process.stderr.write(`FIXTURE_SHUTDOWN_FAILED ${error instanceof Error ? error.message : String(error)}\n`)
         })
       }
     }
   })
+}
+
+async function runUnroutedReviewedPostProbe() {
+  const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
+  if (!userId.startsWith("full-loop-user-") || process.platform !== "linux" || process.env.CI !== "true"
+    || process.env.APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED !== "true"
+    || process.env.CLOAK_PROXY_URL !== "http://127.0.0.1:9443"
+    || process.env.CLOAKBROWSER_AUTO_UPDATE !== "false") throw new Error("reviewed_browser_containment_guard_failed")
+  const { withCloakContext, closeAllSlots } = await import("../cloak/pool.js")
+  try {
+    // This fresh browser process has no application runner or request interception.
+    await withCloakContext(`${userId}-containment`, async page => {
+      const origin = "https://boards.greenhouse.io"
+      const document = await page.goto(`${origin}${REVIEWED_CONTAINMENT_PATH}`, { waitUntil: "domcontentloaded", timeout: 30_000 })
+      if (document?.status() !== 200 || document.url() !== `${origin}${REVIEWED_CONTAINMENT_PATH}`) {
+        throw new Error("reviewed_browser_containment_page_unavailable")
+      }
+      const [denial] = await Promise.all([
+        page.waitForResponse(response => response.url() === `${origin}${REVIEWED_FORM_PATH}`
+          && response.request().method() === "POST" && response.request().isNavigationRequest(), { timeout: 10_000 }),
+        page.getByRole("button", { name: "Send containment probe", exact: true }).click({ timeout: 10_000 }),
+      ])
+      if (denial.status() !== 403 || denial.request().redirectedFrom() !== null
+        || await denial.headerValue("x-applymate-fixture-result") !== REVIEWED_BROWSER_DENIAL) {
+        throw new Error("reviewed_browser_containment_denial_unavailable")
+      }
+    })
+  } finally { await closeAllSlots() }
+  say("REVIEWED_BROWSER_NATIVE_POST_DENIED")
 }
 
 async function startWorker() {
@@ -213,6 +280,7 @@ async function startWorker() {
     || process.env.AGENT_TURN_REDIS_TEST_DISPOSABLE !== "true"
     || process.env.APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED !== "true"
     || process.env.CLOAK_PROXY_URL !== "http://127.0.0.1:9443") throw new Error("application_task_full_loop_service_guard_failed")
+  const { Pool } = await import("pg")
   const pool = new Pool({ connectionString: databaseUrl, max: 8 })
   const noOpProjection = { start: async () => undefined, finish: async () => undefined }
   const [{ createCanonicalTurnRuntime }, { createOptionalProductionChildExecutor }, { startProductionAgentRuntime },
@@ -329,4 +397,7 @@ async function startWorker() {
 
 if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()
-else throw new Error("fixture_mode_must_be_site_or_worker")
+else if (mode === "reviewed-browser-probe") {
+  try { await runUnroutedReviewedPostProbe() }
+  catch { process.stderr.write("REVIEWED_BROWSER_CONTAINMENT_PROBE_FAILED\n"); process.exitCode = 1 }
+} else throw new Error("fixture_mode_invalid")

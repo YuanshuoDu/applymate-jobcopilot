@@ -188,6 +188,9 @@ type FixtureStats = {
   reviewedGetCount: number
   reviewedMaterialExactCount: number
   reviewedSubmitCount: number
+  reviewedBrowserWritesSealed: boolean
+  deniedBrowserWriteCount: number
+  reviewedReceiverRequestCount: number
   blocked: string[]
   requests: string[]
   browserTrace: string[]
@@ -268,7 +271,7 @@ async function assertEgressBlocked(): Promise<void> {
   }
 }
 
-function spawnFixture(mode: "site" | "worker"): Child {
+function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe"): Child {
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode], {
     cwd: workerCwd,
     env: {
@@ -281,7 +284,7 @@ function spawnFixture(mode: "site" | "worker"): Child {
       APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH: reviewedBridgeSocket,
       APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST: mode === "worker" ? "true" : "false",
       BULLMQ_STALLED_INTERVAL_MS: "30000",
-      ...(mode === "worker" ? { APPLICATION_TASK_FULL_LOOP_USER_ID: ids.user } : {}),
+      ...(mode !== "site" ? { APPLICATION_TASK_FULL_LOOP_USER_ID: ids.user } : {}),
     },
     stdio: ["pipe", "pipe", "pipe"],
   }) as Child
@@ -1752,6 +1755,24 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     expect(after.reviewedMaterialExactCount).toBe(before.reviewedMaterialExactCount)
     await assertNoReviewedSubmit(scenario.sessionId, applicationTaskId)
   }, 300_000)
+
+  it("denies an unrouted native reviewed POST at the browser front door", async () => {
+    if (!site?.stdin) throw new Error("reviewed_browser_containment_site_unavailable")
+    const before = await requestFixtureStats()
+    expect(before).toMatchObject({ reviewedBrowserWritesSealed: false, deniedBrowserWriteCount: 0,
+      reviewedReceiverRequestCount: 0, blocked: [] })
+    // Keep write denial latched through teardown, after the existing submission witnesses.
+    site.stdin.write("seal-reviewed-browser-writes\n")
+    await waitLine(site, "REVIEWED_BROWSER_WRITES_SEALED")
+    const probe = spawnFixture("reviewed-browser-probe")
+    try {
+      await waitLine(probe, "REVIEWED_BROWSER_NATIVE_POST_DENIED", 60_000)
+      expect(await waitExit(probe, 10_000)).toBe(true)
+      expect(probe.exitCode).toBe(0)
+      expect(await requestFixtureStats()).toMatchObject({ reviewedBrowserWritesSealed: true, deniedBrowserWriteCount: 1,
+        reviewedReceiverRequestCount: 0, submitCount: before.submitCount, reviewedSubmitCount: before.reviewedSubmitCount, blocked: [] })
+    } finally { await stopFixture(probe) }
+  }, 90_000)
 })
 
 async function requestFixtureStats(): Promise<FixtureStats> {
