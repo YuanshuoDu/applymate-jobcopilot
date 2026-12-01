@@ -5,6 +5,7 @@ CREATE TABLE "agent_root_history_eligible_candidates" (
   "candidateId" BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   "userId" TEXT NOT NULL,
   "semanticsVersion" INTEGER NOT NULL CHECK ("semanticsVersion" > 0),
+  "sourceGeneration" BIGINT NOT NULL CHECK ("sourceGeneration" > 0),
   "scopeKey" VARCHAR(64) COLLATE "C" NOT NULL
     CHECK ("scopeKey" ~ '^[0-9a-f]{64}$'),
   "sessionId" TEXT NOT NULL,
@@ -28,31 +29,34 @@ CREATE TABLE "agent_root_history_eligible_candidates" (
   CONSTRAINT "agent_root_history_eligible_candidate_turn_fkey"
     FOREIGN KEY ("turnId", "sessionId", "userId") REFERENCES "agent_turns" ("id", "sessionId", "userId") ON DELETE CASCADE,
   CONSTRAINT "agent_root_history_eligible_candidate_root_fkey"
-    FOREIGN KEY ("rootTaskId", "sessionId") REFERENCES "sub_agent_tasks" ("id", "sessionId") ON DELETE CASCADE
+    FOREIGN KEY ("rootTaskId", "sessionId") REFERENCES "sub_agent_tasks" ("id", "sessionId") ON DELETE CASCADE,
+  CONSTRAINT "agent_root_history_eligible_candidate_generation_key"
+    UNIQUE ("candidateId", "sourceGeneration")
 );
 
 -- Distinct terminal/witness tuples for one Turn stay separate; an exact duplicate blocks coverage writes.
 CREATE UNIQUE INDEX "agent_root_history_eligible_candidate_tuple_key"
   ON "agent_root_history_eligible_candidates" (
-    "userId", "semanticsVersion", "scopeKey", "sessionId", "terminalWitnessXid8",
+    "userId", "semanticsVersion", "sourceGeneration", "scopeKey", "sessionId", "terminalWitnessXid8",
     "turnId" COLLATE "C", "terminalEventId" COLLATE "C", "terminalWitnessEventId" COLLATE "C"
   );
 
 CREATE INDEX "agent_root_history_eligible_candidates_order_idx"
   ON "agent_root_history_eligible_candidates" (
-    "userId", "semanticsVersion", "scopeKey", "terminalWitnessXid8" DESC,
+    "userId", "semanticsVersion", "sourceGeneration", "scopeKey", "terminalWitnessXid8" DESC,
     "turnId" COLLATE "C" DESC, "terminalEventId" COLLATE "C" DESC,
     "terminalWitnessEventId" COLLATE "C" DESC
   ) INCLUDE ("sessionId", "rootTaskId");
 
 CREATE INDEX "agent_root_history_eligible_witness_horizon_idx"
   ON "agent_root_history_eligible_candidates" (
-    "userId", "semanticsVersion", "scopeKey", "terminalEventId", "terminalWitnessXid8"
+    "userId", "semanticsVersion", "sourceGeneration", "scopeKey", "terminalEventId", "terminalWitnessXid8"
   );
 
 CREATE TABLE "agent_root_history_session_runs" (
   "userId" TEXT NOT NULL,
   "semanticsVersion" INTEGER NOT NULL CHECK ("semanticsVersion" > 0),
+  "sourceGeneration" BIGINT NOT NULL CHECK ("sourceGeneration" > 0),
   "scopeKey" VARCHAR(64) COLLATE "C" NOT NULL
     CHECK ("scopeKey" ~ '^[0-9a-f]{64}$'),
   "sessionId" TEXT NOT NULL,
@@ -68,7 +72,7 @@ CREATE TABLE "agent_root_history_session_runs" (
   "oldestCandidateId" BIGINT NOT NULL,
   "isCertified" BOOLEAN NOT NULL DEFAULT FALSE,
   CONSTRAINT "agent_root_history_session_runs_pkey"
-    PRIMARY KEY ("userId", "semanticsVersion", "scopeKey", "sessionId", "oldestXid8",
+    PRIMARY KEY ("userId", "semanticsVersion", "sourceGeneration", "scopeKey", "sessionId", "oldestXid8",
       "oldestTurnId", "oldestTerminalEventId", "oldestWitnessEventId"),
   CONSTRAINT "agent_root_history_session_runs_ordered_endpoints_check"
     CHECK (ROW("newestXid8", "newestTurnId", "newestTerminalEventId", "newestWitnessEventId")
@@ -76,14 +80,16 @@ CREATE TABLE "agent_root_history_session_runs" (
   CONSTRAINT "agent_root_history_session_runs_session_fkey"
     FOREIGN KEY ("sessionId", "userId") REFERENCES "agent_sessions" ("id", "userId") ON DELETE CASCADE,
   CONSTRAINT "agent_root_history_session_runs_newest_fkey"
-    FOREIGN KEY ("newestCandidateId") REFERENCES "agent_root_history_eligible_candidates" ("candidateId") ON DELETE CASCADE,
+    FOREIGN KEY ("newestCandidateId", "sourceGeneration")
+      REFERENCES "agent_root_history_eligible_candidates" ("candidateId", "sourceGeneration") ON DELETE CASCADE,
   CONSTRAINT "agent_root_history_session_runs_oldest_fkey"
-    FOREIGN KEY ("oldestCandidateId") REFERENCES "agent_root_history_eligible_candidates" ("candidateId") ON DELETE CASCADE
+    FOREIGN KEY ("oldestCandidateId", "sourceGeneration")
+      REFERENCES "agent_root_history_eligible_candidates" ("candidateId", "sourceGeneration") ON DELETE CASCADE
 );
 
 CREATE INDEX "agent_root_history_session_runs_lookup_idx"
   ON "agent_root_history_session_runs" (
-    "userId", "semanticsVersion", "scopeKey", "sessionId", "newestXid8" ASC,
+    "userId", "semanticsVersion", "sourceGeneration", "scopeKey", "sessionId", "newestXid8" ASC,
     "newestTurnId" COLLATE "C" ASC, "newestTerminalEventId" COLLATE "C" ASC,
     "newestWitnessEventId" COLLATE "C" ASC
   ) INCLUDE ("oldestXid8", "oldestTurnId", "oldestTerminalEventId", "oldestWitnessEventId",

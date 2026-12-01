@@ -6,6 +6,9 @@ const mockState = vi.hoisted(() => ({
   pending: new Set<string>(),
   outcomes: new Map<string, { kind: string; reason?: string; objectiveDigest?: string; canonicalOriginDigest?: string | null; semanticsVersion?: number }>(),
   snapshots: [] as unknown[],
+  rekeyFenceCalls: [] as Array<{ client: unknown; ownerIds: readonly string[] }>,
+  order: [] as string[],
+  projectionError: null as Error | null,
   terminalSuccess: true,
   verificationErrorCode: null as string | null,
 }))
@@ -14,6 +17,8 @@ vi.mock("./objective-history-projection.js", () => ({
   OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION: 2,
   isValidRootObjectiveHistoryTerminalReceipt: vi.fn(async () => mockState.terminalSuccess),
   projectRootObjectiveHistoryForBackfill: vi.fn(async (_client: unknown, identity: { turnId: string }, expected?: unknown) => {
+    mockState.order.push(`projection:${identity.turnId}`)
+    if (mockState.projectionError) throw mockState.projectionError
     if (expected) mockState.snapshots.push(expected)
     const outcome = mockState.outcomes.get(identity.turnId) ?? {
       kind: "evaluated_indexable", objectiveDigest: "a".repeat(64), canonicalOriginDigest: null, semanticsVersion: 2,
@@ -24,7 +29,14 @@ vi.mock("./objective-history-projection.js", () => ({
   updateRootObjectiveHistoryProjection: vi.fn(async (_client: unknown, _identity: unknown, options?: { terminalEventId?: string }) =>
     options?.terminalEventId ? mockState.terminalSuccess : true),
 }))
+vi.mock("./root-task-history-eligible-rekey-fence.js", () => ({
+  invalidateRootTaskHistoryEligibleRekeyFence: vi.fn(async (client: unknown, ownerIds: readonly string[]) => {
+    mockState.rekeyFenceCalls.push({ client, ownerIds: [...ownerIds] })
+    mockState.order.push("rekey-fence")
+  }),
+}))
 
+import { invalidateRootTaskHistoryEligibleRekeyFence } from "./root-task-history-eligible-rekey-fence.js"
 import { backfillObjectiveHistoryProjection } from "./objective-history-backfill.js"
 
 type Candidate = { turnId: string; sessionId: string; userId: string; rootTaskId: string; inputJsonbText: string | null; source: string; goal: string; successCriteriaJsonbText: string | null }
@@ -62,7 +74,7 @@ function harness(rows: Candidate[], consistent = true, hasTerminalEvent = false,
   })
   const client = { query, release: vi.fn() } as unknown as pg.PoolClient
   const pool = { connect: vi.fn(async () => client) } as unknown as Pick<pg.Pool, "connect">
-  return { pool, calls, query }
+  return { pool, calls, query, client }
 }
 
 function candidate(turnId: string): Candidate {
@@ -73,8 +85,9 @@ function candidate(turnId: string): Candidate {
 describe("objective history backfill bounds", () => {
   beforeEach(() => {
     mockState.pending.clear(); mockState.outcomes.clear(); mockState.terminalSuccess = true; mockState.verificationErrorCode = null
-    mockState.snapshots = []
+    mockState.snapshots = []; mockState.rekeyFenceCalls = []; mockState.order = []; mockState.projectionError = null
     vi.mocked(isValidRootObjectiveHistoryTerminalReceipt).mockClear()
+    vi.mocked(invalidateRootTaskHistoryEligibleRekeyFence).mockClear()
   })
 
   it("caps a transaction at 100 Turns and stops at the fixed invocation batch limit", async () => {
@@ -95,9 +108,45 @@ describe("objective history backfill bounds", () => {
 
     expect(report).toMatchObject({ conflicts: 0, evaluated: 1, ready: true })
     expect(mockState.snapshots).toEqual([row])
+    expect(invalidateRootTaskHistoryEligibleRekeyFence).not.toHaveBeenCalled()
     const candidateQuery = h.calls.find(call => call.sql.includes('SELECT turn."id" AS "turnId"'))?.sql
     expect(candidateQuery).toContain('turn."input"::text AS "inputJsonbText"')
     expect(candidateQuery).toContain('root."successCriteria"::text AS "successCriteriaJsonbText"')
+  })
+
+  it("locks the exact page owners before projecting when the private rekey option is enabled", async () => {
+    const rows = [
+      { ...candidate("a"), userId: "owner-z" },
+      { ...candidate("b"), userId: "owner-a" },
+      { ...candidate("c"), userId: "owner-z" },
+    ]
+    const h = harness(rows)
+
+    const report = await backfillObjectiveHistoryProjection(h.pool, { privateEligibleRekeyFence: true })
+
+    expect(report).toMatchObject({ evaluated: 3, ready: true })
+    expect(mockState.rekeyFenceCalls).toEqual([{ client: h.client, ownerIds: ["owner-z", "owner-a", "owner-z"] }])
+    expect(mockState.order).toEqual(["rekey-fence", "projection:a", "projection:b", "projection:c"])
+  })
+
+  it("does not run the private fence for verification-only pages", async () => {
+    const h = harness([])
+
+    await expect(backfillObjectiveHistoryProjection(h.pool, { privateEligibleRekeyFence: true })).resolves.toMatchObject({ ready: true })
+
+    expect(invalidateRootTaskHistoryEligibleRekeyFence).not.toHaveBeenCalled()
+  })
+
+  it("rolls back the page transaction when projection fails after the rekey fence", async () => {
+    const h = harness([candidate("a")]), failure = new Error("projection failed")
+    mockState.projectionError = failure
+
+    await expect(backfillObjectiveHistoryProjection(h.pool, { privateEligibleRekeyFence: true })).rejects.toBe(failure)
+
+    expect(mockState.order).toEqual(["rekey-fence", "projection:a"])
+    expect(h.calls.filter(call => call.sql === "BEGIN")).toHaveLength(2)
+    expect(h.calls.filter(call => call.sql === "COMMIT")).toHaveLength(1)
+    expect(h.calls.filter(call => call.sql === "ROLLBACK")).toHaveLength(1)
   })
 
   it("resumes after committed batches and reaches readiness only after consistency passes", async () => {

@@ -1,15 +1,18 @@
 import type pg from "pg"
 import { TurnEngineError } from "../turns/turn-engine-output.js"
 import { assertRootTaskHistoryChronologyTransaction, type RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
+import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
 import {
   assertRootTaskHistoryChronologyBackfillPageInput, readOwnedRootTaskHistoryChronologyTurnPage,
   type RootTaskHistoryChronologyBackfillCursor, type RootTaskHistoryChronologyBackfillScope,
 } from "./root-task-history-chronology-locator-backfill.js"
 import { insertRootTaskHistoryEligibleCandidate } from "./root-task-history-eligible-window-insert.js"
+import { readRootTaskHistoryEligibleSourceGeneration } from "./root-task-history-eligible-generation.js"
+import { isRootTaskHistoryEligibleSourceGeneration } from "./root-task-history-eligible-directory-generation.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 type Input = RootTaskHistoryChronologyBackfillScope & Readonly<{
-  limit: number; after?: RootTaskHistoryChronologyBackfillCursor
+  limit: number; sourceGeneration: string; after?: RootTaskHistoryChronologyBackfillCursor
 }>
 type PageResult = Readonly<{
   scanned: number; inserted: number; exact: number; ineligible: number
@@ -23,6 +26,12 @@ function conflict(): TurnEngineError {
 function terminalStatus(value: string): boolean {
   return value === "completed" || value === "failed" || value === "interrupted"
 }
+async function assertGeneration(client: Queryable, input: Input): Promise<void> {
+  const found = await readRootTaskHistoryEligibleSourceGeneration(client,
+    { userId: input.userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION })
+  if (!isRootTaskHistoryEligibleSourceGeneration(input.sourceGeneration) || found.status !== "exact"
+    || found.generation !== input.sourceGeneration) throw conflict()
+}
 
 /** Indexes one raw immutable Turn page; the caller owns the transaction and chronology lock. */
 export async function backfillRootTaskHistoryEligibleWindowPage(client: Queryable, input: Input,
@@ -31,6 +40,7 @@ export async function backfillRootTaskHistoryEligibleWindowPage(client: Queryabl
   await assertRootTaskHistoryChronologyTransaction(client, input.userId, lock)
   await client.query(`SAVEPOINT ${SAVEPOINT}`)
   try {
+    await assertGeneration(client, input)
     const page = await readOwnedRootTaskHistoryChronologyTurnPage(client, input)
     const counts = { inserted: 0, exact: 0, ineligible: 0 }
     for (const row of page.rows) {
@@ -43,7 +53,7 @@ export async function backfillRootTaskHistoryEligibleWindowPage(client: Queryabl
       }
       const disposition = await insertRootTaskHistoryEligibleCandidate(client, {
         userId: input.userId, sessionId: input.sessionId, turnId: row.turnId, rootTaskId: row.rootTaskId,
-      }, lock)
+      }, lock, input.sourceGeneration)
       switch (disposition.status) {
         case "incompatible": throw conflict()
         case "ineligible": counts.ineligible++; break
@@ -55,6 +65,7 @@ export async function backfillRootTaskHistoryEligibleWindowPage(client: Queryabl
         default: throw conflict()
       }
     }
+    await assertGeneration(client, input)
     await client.query(`RELEASE SAVEPOINT ${SAVEPOINT}`)
     return { scanned: page.rows.length, nextCursor: page.nextCursor, ...counts }
   } catch (error: unknown) {

@@ -4,24 +4,24 @@ import type pg from "pg"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
 import { parseRootTaskHistoryChronologyXid8 } from "./root-task-history-chronology-witness.js"
 import type { ScheduledAutomationCriteria } from "../subagents/scheduled-automation-snapshot.js"
+import {
+  compareRootTaskHistoryEligibleCursors, isRootTaskHistoryEligibleCursor, isRootTaskHistoryEligibleSourceGeneration,
+  rootTaskHistoryEligibleCursorOf, type RootTaskHistoryEligibleCandidate, type RootTaskHistoryEligibleCursor,
+  type RootTaskHistoryEligibleSourceGeneration,
+} from "./root-task-history-eligible-directory-generation.js"
+export type { RootTaskHistoryEligibleCandidate, RootTaskHistoryEligibleCursor } from "./root-task-history-eligible-directory-generation.js"
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
 const MAX_IDENTIFIER_BYTES = 256
 export const ROOT_TASK_HISTORY_ELIGIBLE_PAGE_SIZE = 64
 export const ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET = 128
-export type RootTaskHistoryEligibleCursor = Readonly<{
-  xid8: string; turnId: string; terminalEventId: string; witnessEventId: string
-}>
-export type RootTaskHistoryEligibleCandidate = Readonly<{
-  userId: string; sessionId: string; turnId: string; rootTaskId: string
-  terminalEventId: string; witnessEventId: string; xid8: string
-}>
 export type RootTaskHistoryEligibleScope = Readonly<{
   semanticsVersion: number; objectiveDigest: string; canonicalOrigin: string
   scheduledCriteria: ScheduledAutomationCriteria | null
 }>
 export type RootTaskHistoryEligibleInput = RootTaskHistoryEligibleScope & Readonly<{
-  userId: string; currentSessionId: string; currentStartXid8: string; scopeKey: string
+  userId: string; sourceGeneration: RootTaskHistoryEligibleSourceGeneration
+  currentSessionId: string; currentStartXid8: string; scopeKey: string
   afterCursor?: RootTaskHistoryEligibleCursor
 }>
 export type RootTaskHistoryEligibleWork = Readonly<{
@@ -31,7 +31,6 @@ export type RootTaskHistoryEligiblePage = Readonly<{
   rows: readonly RootTaskHistoryEligibleCandidate[]; rawRowCount: number
   cursor: RootTaskHistoryEligibleCursor | null; work: RootTaskHistoryEligibleWork
 }>
-export type RootTaskHistoryEligibleWindow = RootTaskHistoryEligiblePage
 const SCOPE_SCHEMA = "agent-harness.v2.root-task-history-eligible-ordinary-scope.v1"
 function safeError(): Error { return new Error("root_task_history_eligible_window_invalid") }
 function text(value: unknown): value is string {
@@ -78,28 +77,13 @@ export function rootTaskHistoryEligibleScopeKey(scope: RootTaskHistoryEligibleSc
   return createHash("sha256").update(JSON.stringify([SCOPE_SCHEMA, scope.semanticsVersion,
     scope.objectiveDigest, scope.canonicalOrigin, criteria])).digest("hex")
 }
-function validCursor(value: RootTaskHistoryEligibleCursor | undefined, start: bigint): boolean {
-  return value === undefined || (parseRootTaskHistoryChronologyXid8(value.xid8) !== undefined
-    && BigInt(value.xid8) < start && text(value.turnId) && text(value.terminalEventId) && text(value.witnessEventId))
-}
-function compareText(left: string, right: string): number { return Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8")) }
-function compareTuple(left: RootTaskHistoryEligibleCursor, right: RootTaskHistoryEligibleCursor): number {
-  const xid = BigInt(left.xid8), other = BigInt(right.xid8)
-  if (xid !== other) return xid < other ? -1 : 1
-  for (const [a, b] of [[left.turnId, right.turnId], [left.terminalEventId, right.terminalEventId], [left.witnessEventId, right.witnessEventId]]) {
-    const order = compareText(a, b)
-    if (order) return order
-  }
-  return 0
-}
-function cursorOf(candidate: RootTaskHistoryEligibleCandidate): RootTaskHistoryEligibleCursor {
-  return { xid8: candidate.xid8, turnId: candidate.turnId, terminalEventId: candidate.terminalEventId, witnessEventId: candidate.witnessEventId }
-}
 function validateInput(input: RootTaskHistoryEligibleInput, limit: number): bigint {
   const start = parseRootTaskHistoryChronologyXid8(input.currentStartXid8)
-  if (!text(input.userId) || !text(input.currentSessionId) || !scopeKeyShape(input.scopeKey) || !start
+  if (!text(input.userId) || !isRootTaskHistoryEligibleSourceGeneration(input.sourceGeneration)
+    || !text(input.currentSessionId) || !scopeKeyShape(input.scopeKey) || !start
     || input.semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
-    || rootTaskHistoryEligibleScopeKey(input) !== input.scopeKey || !validCursor(input.afterCursor, start)
+    || rootTaskHistoryEligibleScopeKey(input) !== input.scopeKey
+    || !isRootTaskHistoryEligibleCursor(input.afterCursor, start, input.sourceGeneration)
     || !Number.isInteger(limit) || limit < 1 || limit > ROOT_TASK_HISTORY_ELIGIBLE_PAGE_SIZE) throw safeError()
   return start
 }
@@ -109,13 +93,15 @@ export function rootTaskHistoryEligibleSql(kind: RootTaskHistoryEligibleSqlKind)
   if (kind === "run") return runSql()
   const cursor = kind === "after" ? `AND (candidate."terminalWitnessXid8", candidate."turnId" COLLATE "C",
       candidate."terminalEventId" COLLATE "C", candidate."terminalWitnessEventId" COLLATE "C")
-      < ($4::xid8, $5::text COLLATE "C", $6::text COLLATE "C", $7::text COLLATE "C")`
-    : 'AND candidate."terminalWitnessXid8" < $4::xid8'
-  return `SELECT candidate."userId", candidate."semanticsVersion", candidate."scopeKey", candidate."sessionId",
-      candidate."turnId", candidate."rootTaskId", candidate."terminalEventId", candidate."terminalWitnessEventId",
+      < ($5::xid8, $6::text COLLATE "C", $7::text COLLATE "C", $8::text COLLATE "C")`
+    : 'AND candidate."terminalWitnessXid8" < $5::xid8'
+  return `SELECT candidate."userId", candidate."semanticsVersion", candidate."sourceGeneration"::text AS "sourceGeneration",
+      candidate."scopeKey", candidate."sessionId", candidate."turnId", candidate."rootTaskId",
+      candidate."terminalEventId", candidate."terminalWitnessEventId",
       candidate."terminalWitnessXid8"::text AS "xid8", current_setting('server_encoding') AS "serverEncoding"
     FROM "agent_root_history_eligible_candidates" AS candidate
-    WHERE candidate."userId" = $1 AND candidate."semanticsVersion" = $2 AND candidate."scopeKey" = $3 ${cursor}
+    WHERE candidate."userId" = $1 AND candidate."semanticsVersion" = $2
+      AND candidate."sourceGeneration" = $3::bigint AND candidate."scopeKey" = $4 ${cursor}
     ORDER BY candidate."terminalWitnessXid8" DESC, candidate."turnId" COLLATE "C" DESC,
       candidate."terminalEventId" COLLATE "C" DESC, candidate."terminalWitnessEventId" COLLATE "C" DESC
     LIMIT 1`
@@ -123,33 +109,37 @@ export function rootTaskHistoryEligibleSql(kind: RootTaskHistoryEligibleSqlKind)
 function runSql(): string {
   return `WITH nearest AS MATERIALIZED (
       SELECT run.* FROM "agent_root_history_session_runs" AS run
-      WHERE run."userId" = $1 AND run."semanticsVersion" = $2 AND run."scopeKey" = $3 AND run."sessionId" = $4
+      WHERE run."userId" = $1 AND run."semanticsVersion" = $2 AND run."sourceGeneration" = $3::bigint
+        AND run."scopeKey" = $4 AND run."sessionId" = $5
         AND (run."newestXid8", run."newestTurnId" COLLATE "C", run."newestTerminalEventId" COLLATE "C",
-          run."newestWitnessEventId" COLLATE "C") >= ($5::xid8, $6::text COLLATE "C", $7::text COLLATE "C", $8::text COLLATE "C")
+          run."newestWitnessEventId" COLLATE "C") >= ($6::xid8, $7::text COLLATE "C", $8::text COLLATE "C", $9::text COLLATE "C")
       ORDER BY run."newestXid8" ASC, run."newestTurnId" COLLATE "C" ASC,
         run."newestTerminalEventId" COLLATE "C" ASC, run."newestWitnessEventId" COLLATE "C" ASC
       LIMIT 1
     )
-    SELECT run."userId", run."semanticsVersion", run."scopeKey", run."sessionId", run."isCertified",
+    SELECT run."userId", run."semanticsVersion", run."sourceGeneration"::text AS "sourceGeneration",
+      run."scopeKey", run."sessionId", run."isCertified",
       run."newestXid8"::text AS "newestXid8", run."newestTurnId", run."newestTerminalEventId", run."newestWitnessEventId",
       run."oldestXid8"::text AS "oldestXid8", run."oldestTurnId", run."oldestTerminalEventId", run."oldestWitnessEventId",
       run."newestCandidateId"::text AS "newestCandidateId", newest_endpoint."candidateId"::text AS "newestEndpointCandidateId",
       newest_endpoint."userId" AS "newestCandidateUserId", newest_endpoint."semanticsVersion" AS "newestCandidateSemanticsVersion",
+      newest_endpoint."sourceGeneration"::text AS "newestCandidateSourceGeneration",
       newest_endpoint."scopeKey" AS "newestCandidateScopeKey", newest_endpoint."sessionId" AS "newestCandidateSessionId",
       newest_endpoint."terminalWitnessXid8" AS "newestCandidateXid8", newest_endpoint."turnId" AS "newestCandidateTurnId",
       newest_endpoint."terminalEventId" AS "newestCandidateTerminalEventId", newest_endpoint."terminalWitnessEventId" AS "newestCandidateWitnessEventId",
       run."oldestCandidateId"::text AS "oldestCandidateId", oldest_endpoint."candidateId"::text AS "oldestEndpointCandidateId",
       oldest_endpoint."userId" AS "oldestCandidateUserId", oldest_endpoint."semanticsVersion" AS "oldestCandidateSemanticsVersion",
+      oldest_endpoint."sourceGeneration"::text AS "oldestCandidateSourceGeneration",
       oldest_endpoint."scopeKey" AS "oldestCandidateScopeKey", oldest_endpoint."sessionId" AS "oldestCandidateSessionId",
       oldest_endpoint."terminalWitnessXid8" AS "oldestCandidateXid8", oldest_endpoint."turnId" AS "oldestCandidateTurnId",
       oldest_endpoint."terminalEventId" AS "oldestCandidateTerminalEventId", oldest_endpoint."terminalWitnessEventId" AS "oldestCandidateWitnessEventId"
     FROM nearest AS run
-    JOIN LATERAL (SELECT newest."candidateId"::text AS "candidateId", newest."userId", newest."semanticsVersion",
+    JOIN LATERAL (SELECT newest."candidateId"::text AS "candidateId", newest."userId", newest."semanticsVersion", newest."sourceGeneration",
         newest."scopeKey", newest."sessionId", newest."terminalWitnessXid8"::text AS "terminalWitnessXid8",
         newest."turnId", newest."terminalEventId", newest."terminalWitnessEventId"
       FROM "agent_root_history_eligible_candidates" AS newest
       WHERE newest."candidateId" = run."newestCandidateId" LIMIT 1) AS newest_endpoint ON TRUE
-    JOIN LATERAL (SELECT oldest."candidateId"::text AS "candidateId", oldest."userId", oldest."semanticsVersion",
+    JOIN LATERAL (SELECT oldest."candidateId"::text AS "candidateId", oldest."userId", oldest."semanticsVersion", oldest."sourceGeneration",
         oldest."scopeKey", oldest."sessionId", oldest."terminalWitnessXid8"::text AS "terminalWitnessXid8",
         oldest."turnId", oldest."terminalEventId", oldest."terminalWitnessEventId"
       FROM "agent_root_history_eligible_candidates" AS oldest
@@ -157,32 +147,37 @@ function runSql(): string {
 }
 
 function rowCursor(row: Row, xidKey: string, turnKey: string, eventKey: string, witnessKey: string): RootTaskHistoryEligibleCursor | undefined {
-  const value = { xid8: row[xidKey], turnId: row[turnKey], terminalEventId: row[eventKey], witnessEventId: row[witnessKey] }
-  return parseRootTaskHistoryChronologyXid8(value.xid8) !== undefined && text(value.turnId)
+  const value = { sourceGeneration: row.sourceGeneration, xid8: row[xidKey], turnId: row[turnKey], terminalEventId: row[eventKey], witnessEventId: row[witnessKey] }
+  return isRootTaskHistoryEligibleSourceGeneration(value.sourceGeneration)
+    && parseRootTaskHistoryChronologyXid8(value.xid8) !== undefined && text(value.turnId)
     && text(value.terminalEventId) && text(value.witnessEventId) ? value as RootTaskHistoryEligibleCursor : undefined
 }
 
 async function nextCandidate(client: Queryable, input: RootTaskHistoryEligibleInput, start: bigint,
   cursor: RootTaskHistoryEligibleCursor | undefined): Promise<RootTaskHistoryEligibleCandidate | undefined> {
   const values = cursor
-    ? [input.userId, input.semanticsVersion, input.scopeKey, cursor.xid8, cursor.turnId, cursor.terminalEventId, cursor.witnessEventId]
-    : [input.userId, input.semanticsVersion, input.scopeKey, start.toString()]
+    ? [input.userId, input.semanticsVersion, input.sourceGeneration, input.scopeKey,
+      cursor.xid8, cursor.turnId, cursor.terminalEventId, cursor.witnessEventId]
+    : [input.userId, input.semanticsVersion, input.sourceGeneration, input.scopeKey, start.toString()]
   const result = await client.query<Row>(rootTaskHistoryEligibleSql(cursor ? "after" : "first"), values)
   if (result.rows.length > 1) throw safeError()
   const row = result.rows[0]
   if (!row) return undefined
   const order = rowCursor(row, "xid8", "turnId", "terminalEventId", "terminalWitnessEventId")
-  if (row.userId !== input.userId || row.semanticsVersion !== input.semanticsVersion || row.scopeKey !== input.scopeKey
+  if (row.userId !== input.userId || row.semanticsVersion !== input.semanticsVersion
+    || row.sourceGeneration !== input.sourceGeneration || row.scopeKey !== input.scopeKey
     || row.serverEncoding !== "UTF8" || !text(row.sessionId) || !text(row.rootTaskId) || !order || BigInt(order.xid8) >= start
-    || (cursor && compareTuple(order, cursor) >= 0)) throw safeError()
-  return { userId: input.userId, sessionId: row.sessionId, turnId: order.turnId, rootTaskId: row.rootTaskId,
+    || (cursor && compareRootTaskHistoryEligibleCursors(order, cursor) >= 0)) throw safeError()
+  return { userId: input.userId, sourceGeneration: input.sourceGeneration, sessionId: row.sessionId,
+    turnId: order.turnId, rootTaskId: row.rootTaskId,
     terminalEventId: order.terminalEventId, witnessEventId: order.witnessEventId, xid8: order.xid8 }
 }
 
 async function containingRun(client: Queryable, input: RootTaskHistoryEligibleInput,
   candidate: RootTaskHistoryEligibleCandidate): Promise<Readonly<{ oldest: RootTaskHistoryEligibleCursor; newest: RootTaskHistoryEligibleCursor }>> {
-  const tuple = cursorOf(candidate)
-  const result = await client.query<Row>(runSql(), [input.userId, input.semanticsVersion, input.scopeKey, candidate.sessionId,
+  const tuple = rootTaskHistoryEligibleCursorOf(candidate)
+  const result = await client.query<Row>(runSql(), [input.userId, input.semanticsVersion, input.sourceGeneration,
+    input.scopeKey, candidate.sessionId,
     tuple.xid8, tuple.turnId, tuple.terminalEventId, tuple.witnessEventId])
   if (result.rows.length !== 1) throw safeError()
   const row = result.rows[0]!, oldest = rowCursor(row, "oldestXid8", "oldestTurnId", "oldestTerminalEventId", "oldestWitnessEventId")
@@ -190,14 +185,18 @@ async function containingRun(client: Queryable, input: RootTaskHistoryEligibleIn
   const endpointMatches = (side: "oldest" | "newest", bound: RootTaskHistoryEligibleCursor | undefined) => {
     const stored = rowCursor(row, `${side}CandidateXid8`, `${side}CandidateTurnId`, `${side}CandidateTerminalEventId`, `${side}CandidateWitnessEventId`), id = row[`${side}CandidateId`]
     return typeof id === "string" && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
+      && row[`${side}CandidateSourceGeneration`] === input.sourceGeneration
       && row[`${side}EndpointCandidateId`] === id && !!bound && !!stored && row[`${side}CandidateUserId`] === input.userId
       && row[`${side}CandidateSemanticsVersion`] === input.semanticsVersion && row[`${side}CandidateScopeKey`] === input.scopeKey
-      && row[`${side}CandidateSessionId`] === input.currentSessionId && compareTuple(stored, bound) === 0
+      && row[`${side}CandidateSessionId`] === input.currentSessionId
+      && compareRootTaskHistoryEligibleCursors(stored, bound) === 0
   }
-  if (row.userId !== input.userId || row.semanticsVersion !== input.semanticsVersion || row.scopeKey !== input.scopeKey
+  if (row.userId !== input.userId || row.semanticsVersion !== input.semanticsVersion
+    || row.sourceGeneration !== input.sourceGeneration || row.scopeKey !== input.scopeKey
     || row.sessionId !== input.currentSessionId || row.isCertified !== true || !oldest || !newest
     || !endpointMatches("oldest", oldest) || !endpointMatches("newest", newest)
-    || compareTuple(oldest, tuple) > 0 || compareTuple(tuple, newest) > 0) throw safeError()
+    || compareRootTaskHistoryEligibleCursors(oldest, tuple) > 0
+    || compareRootTaskHistoryEligibleCursors(tuple, newest) > 0) throw safeError()
   return { oldest, newest }
 }
 
@@ -211,12 +210,13 @@ export async function readRootTaskHistoryEligiblePage(client: Queryable, input: 
     const candidate = await nextCandidate(client, input, start, cursor)
     candidateSeekCount++
     if (!candidate) break
-    const tuple = cursorOf(candidate)
+    const tuple = rootTaskHistoryEligibleCursorOf(candidate)
     if (candidate.sessionId === input.currentSessionId) {
       if (runContainmentSeekCount >= limit + 1) throw safeError()
       const run = await containingRun(client, input, candidate)
       runContainmentSeekCount++
-      if (compareTuple(run.oldest, tuple) > 0 || (cursor && compareTuple(run.oldest, cursor) >= 0)) throw safeError()
+      if (compareRootTaskHistoryEligibleCursors(run.oldest, tuple) > 0
+        || (cursor && compareRootTaskHistoryEligibleCursors(run.oldest, cursor) >= 0)) throw safeError()
       cursor = run.oldest
       skippedCurrentSessionRuns++
       continue
@@ -225,13 +225,13 @@ export async function readRootTaskHistoryEligiblePage(client: Queryable, input: 
     cursor = tuple
   }
   const full = rows.length === limit
-  return { rows, rawRowCount: rows.length, cursor: full ? cursorOf(rows[rows.length - 1]!) : null,
+  return { rows, rawRowCount: rows.length, cursor: full ? rootTaskHistoryEligibleCursorOf(rows[rows.length - 1]!) : null,
     work: { candidateSeekCount, runContainmentSeekCount, skippedCurrentSessionRuns } }
 }
 
 /** Reads at most the canonical two-page raw lane; accepted/graph caps remain downstream. */
 export async function readRootTaskHistoryEligibleWindow(client: Queryable,
-  input: RootTaskHistoryEligibleInput): Promise<RootTaskHistoryEligibleWindow> {
+  input: RootTaskHistoryEligibleInput): Promise<RootTaskHistoryEligiblePage> {
   validateInput(input, 1)
   const rows: RootTaskHistoryEligibleCandidate[] = []
   let cursor = input.afterCursor, candidateSeekCount = 0, runContainmentSeekCount = 0, skippedCurrentSessionRuns = 0, exhausted = false
@@ -245,6 +245,6 @@ export async function readRootTaskHistoryEligibleWindow(client: Queryable,
     if (page.rows.length < limit) { exhausted = true; break }
     cursor = page.cursor ?? undefined
   }
-  return { rows, rawRowCount: rows.length, cursor: exhausted ? null : rows.length ? cursorOf(rows[rows.length - 1]!) : null,
+  return { rows, rawRowCount: rows.length, cursor: exhausted ? null : rows.length ? rootTaskHistoryEligibleCursorOf(rows[rows.length - 1]!) : null,
     work: { candidateSeekCount, runContainmentSeekCount, skippedCurrentSessionRuns } }
 }

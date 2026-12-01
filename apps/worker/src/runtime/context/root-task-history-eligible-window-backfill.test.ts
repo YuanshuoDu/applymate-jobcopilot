@@ -3,12 +3,15 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { insertRootTaskHistoryEligibleCandidate } from "./root-task-history-eligible-window-insert.js"
 import { backfillRootTaskHistoryEligibleWindowPage } from "./root-task-history-eligible-window-backfill.js"
 import { assertRootTaskHistoryChronologyTransaction, type RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
+import { readRootTaskHistoryEligibleSourceGeneration } from "./root-task-history-eligible-generation.js"
 
 vi.mock("./root-task-history-eligible-window-insert.js", () => ({ insertRootTaskHistoryEligibleCandidate: vi.fn() }))
 vi.mock("./root-task-history-chronology-witness.js", () => ({ assertRootTaskHistoryChronologyTransaction: vi.fn() }))
+vi.mock("./root-task-history-eligible-generation.js", () => ({ readRootTaskHistoryEligibleSourceGeneration: vi.fn() }))
 
 const owner = { userId: "owner", sessionId: "session" }
-const input = { ...owner, limit: 2 }
+const sourceGeneration = "7"
+const input = { ...owner, limit: 2, sourceGeneration }
 const lock = { userId: owner.userId, xid8: "500" } as RootTaskHistoryChronologyLock
 const createdAt = "2026-03-01T00:00:00.001Z"
 type Turn = { turnId: string; status: string; rootTaskId: string | null; hasLocator: boolean; createdAt: string }
@@ -29,6 +32,7 @@ describe("private eligible history window backfill", () => {
   beforeEach(() => {
     vi.resetAllMocks()
     vi.mocked(assertRootTaskHistoryChronologyTransaction).mockResolvedValue(undefined)
+    vi.mocked(readRootTaskHistoryEligibleSourceGeneration).mockResolvedValue({ status: "exact", generation: sourceGeneration })
     vi.mocked(insertRootTaskHistoryEligibleCandidate).mockResolvedValue({ status: "ineligible" })
   })
 
@@ -50,9 +54,9 @@ describe("private eligible history window backfill", () => {
     const end = await backfillRootTaskHistoryEligibleWindowPage(db.client, { ...input, after: second.nextCursor! }, lock)
     expect(end).toEqual({ scanned: 0, inserted: 0, exact: 0, ineligible: 0, nextCursor: null })
     expect(insertRootTaskHistoryEligibleCandidate).toHaveBeenNthCalledWith(1, db.client,
-      { ...owner, turnId: "a", rootTaskId: "root-a" }, lock)
+      { ...owner, turnId: "a", rootTaskId: "root-a" }, lock, sourceGeneration)
     expect(insertRootTaskHistoryEligibleCandidate).toHaveBeenNthCalledWith(2, db.client,
-      { ...owner, turnId: "c", rootTaskId: "root-c" }, lock)
+      { ...owner, turnId: "c", rootTaskId: "root-c" }, lock, sourceGeneration)
     expect(assertRootTaskHistoryChronologyTransaction).toHaveBeenCalledTimes(3)
     expect(db.query.mock.calls.filter(([sql]) => sql.includes('FROM "agent_turns" AS turn')).map(([, values]) => values)).toEqual([
       [owner.sessionId, owner.userId, null, null, 2],
@@ -108,7 +112,7 @@ describe("private eligible history window backfill", () => {
     await expect(backfillRootTaskHistoryEligibleWindowPage(db.client, input, lock))
       .rejects.toMatchObject({ code: "persistence_conflict" })
     expect(insertRootTaskHistoryEligibleCandidate).toHaveBeenCalledWith(db.client,
-      { ...owner, turnId: "a", rootTaskId: "root-a" }, lock)
+      { ...owner, turnId: "a", rootTaskId: "root-a" }, lock, sourceGeneration)
   })
 
   it("counts locator-backed rows as ineligible only after the writer proves no legacy position", async () => {
@@ -129,5 +133,18 @@ describe("private eligible history window backfill", () => {
     const replay = await backfillRootTaskHistoryEligibleWindowPage(db.client, input, lock)
     expect(replay.nextCursor).toEqual(first.nextCursor)
     expect(replay).toEqual({ scanned: 2, inserted: 0, exact: 2, ineligible: 0, nextCursor: first.nextCursor })
+  })
+
+  it("rolls back a raw page when the authoritative generation drifts during classification", async () => {
+    const db = database([[turn("a", "running", false, null)]])
+    vi.mocked(readRootTaskHistoryEligibleSourceGeneration).mockResolvedValueOnce({ status: "exact", generation: sourceGeneration })
+      .mockResolvedValueOnce({ status: "exact", generation: "8" })
+    await expect(backfillRootTaskHistoryEligibleWindowPage(db.client, input, lock))
+      .rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(insertRootTaskHistoryEligibleCandidate).not.toHaveBeenCalled()
+    expect(db.query.mock.calls.slice(-2).map(([sql]) => sql)).toEqual([
+      "ROLLBACK TO SAVEPOINT root_task_history_eligible_window_backfill_page",
+      "RELEASE SAVEPOINT root_task_history_eligible_window_backfill_page",
+    ])
   })
 })

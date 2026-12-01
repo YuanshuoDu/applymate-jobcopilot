@@ -13,11 +13,14 @@ import { insertRootTaskHistoryEligibleRunCandidate, isEligibleHistoryIdentifier 
 import { rootTaskHistoryEligibleScopeKey } from "./root-task-history-eligible-window.js"
 import { rootTaskHistoryObjectiveDigest, rootTaskHistoryOrigin } from "./root-task-history-fence.js"
 import { ROOT_TASK_HISTORY_EXACT_GRAPH_EXISTS_SQL } from "./root-task-history-source-window.js"
+import { readRootTaskHistoryEligibleSourceGeneration } from "./root-task-history-eligible-generation.js"
+import { isRootTaskHistoryEligibleSourceGeneration } from "./root-task-history-eligible-directory-generation.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
 type TerminalStatus = RootTerminalChronologyScope["status"]
 type Incompatibility = "ambiguous_raw_candidates" | "locator_mismatch" | "invalid_scope" | "invalid_receipt"
+  | "generation_unavailable" | "generation_mismatch"
 type InsertResult =
   | { status: "inserted" | "exact" | "ineligible" }
   | { status: "incompatible"; reason: Incompatibility }
@@ -113,7 +116,10 @@ async function verifiedReceipt(client: Queryable, scope: RootTerminalChronologyS
 
 /** Projects one ordinary historical position inside the caller's owner-chronology-locked transaction. */
 export async function insertRootTaskHistoryEligibleCandidate(client: Queryable, owner: RootTaskHistoryChronologyOwner,
-  lock: RootTaskHistoryChronologyLock): Promise<InsertResult> {
+  lock: RootTaskHistoryChronologyLock, expectedSourceGeneration?: string): Promise<InsertResult> {
+  if (expectedSourceGeneration !== undefined && !isRootTaskHistoryEligibleSourceGeneration(expectedSourceGeneration)) {
+    return { status: "incompatible", reason: "generation_mismatch" }
+  }
   const { userId, sessionId, turnId, rootTaskId } = owner
   const identity = [userId, sessionId, turnId, rootTaskId]
   if (!identity.every(value => typeof value === "string" && value.length > 0 && !value.includes("\0"))) throw conflict()
@@ -151,8 +157,14 @@ export async function insertRootTaskHistoryEligibleCandidate(client: Queryable, 
   if (!await verifiedReceipt(client, scope, terminalEventId, witnessEventId, xid8)) {
     return { status: "incompatible", reason: "invalid_receipt" }
   }
+  const generation = await readRootTaskHistoryEligibleSourceGeneration(client, { userId, semanticsVersion })
+  if (generation.status === "absent") return { status: "incompatible", reason: "generation_unavailable" }
+  if (expectedSourceGeneration !== undefined && expectedSourceGeneration !== generation.generation) {
+    return { status: "incompatible", reason: "generation_mismatch" }
+  }
 
   return { status: await insertRootTaskHistoryEligibleRunCandidate(client, {
-    userId, sessionId, turnId, rootTaskId, terminalEventId, witnessEventId, xid8, semanticsVersion, scopeKey,
+    userId, sourceGeneration: generation.generation, sessionId, turnId, rootTaskId,
+    terminalEventId, witnessEventId, xid8, semanticsVersion, scopeKey,
   }) }
 }
