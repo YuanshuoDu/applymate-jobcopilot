@@ -6,7 +6,6 @@ import { isTaskGraphTerminal } from "../planning/task-graph-transition-rules.js"
 import { hasScheduledDraftMembershipRequirement, readScheduledDraftAnalystProof, type ScheduledDraftAnalystProof,
   type ScheduledDraftAnalystRepairProof } from "./scheduled-draft-candidate-analyst-proof.js"
 import { scheduledDraftJobMaterialDigest } from "./scheduled-draft-job-material.js"
-import { createPostgresReadToolDataSource } from "../tools/read-data-source.js"
 import type { JobRecord } from "../tools/read-tools.js"
 import { isCanonicalJobId } from "../tools/job-read-output-redaction.js"
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
@@ -18,6 +17,7 @@ import { makeObjectiveTailorCandidateSelection, parseObjectiveTailorCandidateWit
 
 export const OBJECTIVE_TAILOR_CANDIDATE_CATALOG_SCHEMA = "agent-harness.v2.objective-tailor-candidate-catalog.v1" as const
 const MAX_ANALYSTS = 8, MAX_FINDINGS = 512, MAX_CANDIDATES = 8
+const MAX_RECONCILED_JOBS = MAX_ANALYSTS * MAX_FINDINGS, JOB_READ_BATCH_SIZE = 64, MAX_JOB_SOURCE_BYTES = 512 * 1024
 const BATCH_TEMPLATES = new Set<string>(SELECTED_JOB_BATCH_TEMPLATE_CATALOG.flatMap(entry => [entry.writerTemplateId, entry.reviewerTemplateId]))
 type Queryable = Pick<pg.PoolClient, "query">
 export type ObjectiveTailorCandidateCard = Readonly<{ candidateRef: string; title: string; company: string; score: number }>
@@ -28,6 +28,7 @@ export type ObjectiveTailorCandidateCatalog = Readonly<{
 }>
 type CandidateEntry = Readonly<{ selection: ObjectiveTailorCandidateSelection; card: ObjectiveTailorCandidateCard }>
 type CandidatePool = Readonly<{ catalog: ObjectiveTailorCandidateCatalog; entries: readonly CandidateEntry[] }>
+type CurrentFinding = FindingOccurrence & Readonly<{ job: JobRecord; materialDigest: string }>
 
 /** Build the public-safe selector from the exact graph already locked and loaded by its caller. */
 export async function buildObjectiveTailorCandidateCatalog(
@@ -53,20 +54,17 @@ async function objectiveTailorCandidatePool(
   if (!graph) return undefined
   const proofs = await readAnalystProofs(client, scope, graph.snapshot, graph.state, loaded)
   if (!proofs) return undefined
+  const currentFindings = await reconcileCurrentFindings(client, scope.userId, proofs)
+  if (!currentFindings) return undefined
   const graphDigest = sha256(graph.snapshot), statusDigest = sha256(graph.state.nodes.map(node => ({ key: node.key, status: node.status })))
   const proofByKey = new Map(proofs.map(proof => [proof.binding.nodeKey, proof] as const))
-  const nodeOrder = new Map(graph.snapshot.nodes.map((node, index) => [node.key, index] as const))
-  const occurrences = collectFindings(proofs), ranked = [...occurrences.entries()]
-    .map(([jobId, rows]) => ({ jobId, latest: latestOccurrence(rows, nodeOrder) }))
-    .filter((item): item is { jobId: string; latest: FindingOccurrence } => Boolean(item.latest?.materialDigest))
-    .map(({ jobId, latest }) => ({ jobId, score: latest.score, materialDigest: latest.materialDigest!, sourceAnalystKeys: [latest.analystKey], proof: proofByKey.get(latest.analystKey)! }))
+  const ranked = [...currentFindings.values()]
+    .map(finding => ({ ...finding, jobId: finding.job.id, sourceAnalystKeys: [finding.analystKey], proof: proofByKey.get(finding.analystKey) }))
     .sort((a, b) => b.score - a.score || compare(a.jobId, b.jobId)).slice(0, MAX_CANDIDATES)
-  const source = createPostgresReadToolDataSource(client), entries: CandidateEntry[] = []
+  const entries: CandidateEntry[] = []
   for (const rankedJob of ranked) {
-    if (!rankedJob.materialDigest) continue
-    const job = await source.getJob(scope.userId, rankedJob.jobId)
-    if (!validDisplayJob(job, rankedJob.jobId) || scheduledDraftJobMaterialDigest(job) !== rankedJob.materialDigest) continue
-    const candidate: ObjectiveTailorCandidateProof = { jobId: rankedJob.jobId, score: rankedJob.score, materialDigest: rankedJob.materialDigest }
+    const job = rankedJob.job
+    const candidate: ObjectiveTailorCandidateProof = { jobId: job.id, score: rankedJob.score, materialDigest: rankedJob.materialDigest }
     if (!rankedJob.proof) continue
     const selection = makeObjectiveTailorCandidateSelection({ scope, sourceGraphRevision: graph.revision,
       sourceGraphDigest: graphDigest, sourceStatusDigest: statusDigest, analystProofDigest: sha256(rankedJob.proof.binding),
@@ -107,13 +105,11 @@ export async function revalidateObjectiveTailorCandidateWitness(
   if (sha256(sourceSnapshot) !== witness.sourceGraphDigest || sourceStatusDigest !== witness.sourceStatusDigest) return undefined
   const proofs = await readAnalystProofs(client, scope, sourceSnapshot, graph.state, loaded)
   if (!proofs) return undefined
-  const latest = latestOccurrence(collectFindings(proofs).get(witness.candidate.jobId) ?? [], new Map(sourceSnapshot.nodes.map((node, index) => [node.key, index] as const)))
-  const sourceProof = latest && proofs.find(proof => proof.binding.nodeKey === latest.analystKey)
-  if (!latest || !sourceProof || latest.analystKey !== witness.sourceAnalystKeys[0] || latest.score !== witness.candidate.score
-    || latest.materialDigest !== witness.candidate.materialDigest || sha256(sourceProof.binding) !== witness.analystProofDigest) return undefined
-  const sourceAnalystKeys = [latest.analystKey]
-  const job = await createPostgresReadToolDataSource(client).getJob(scope.userId, witness.candidate.jobId)
-  if (!validDisplayJob(job, witness.candidate.jobId) || scheduledDraftJobMaterialDigest(job) !== witness.candidate.materialDigest) return undefined
+  const current = await reconcileCurrentFindings(client, scope.userId, proofs), finding = current?.get(witness.candidate.jobId)
+  const sourceProof = finding && proofs.find(proof => proof.binding.nodeKey === finding.analystKey)
+  if (!finding || !sourceProof || finding.analystKey !== witness.sourceAnalystKeys[0] || finding.score !== witness.candidate.score
+    || finding.materialDigest !== witness.candidate.materialDigest || sha256(sourceProof.binding) !== witness.analystProofDigest) return undefined
+  const sourceAnalystKeys = [finding.analystKey]
   const selection = makeObjectiveTailorCandidateSelection({ scope, sourceGraphRevision: witness.sourceGraphRevision,
     sourceGraphDigest: witness.sourceGraphDigest, sourceStatusDigest: witness.sourceStatusDigest,
     analystProofDigest: witness.analystProofDigest, candidate: witness.candidate, sourceAnalystKeys })
@@ -167,6 +163,45 @@ async function readAnalystProofs(client: Queryable, scope: GraphIdentityScope, s
   }
   return proofs
 }
+async function reconcileCurrentFindings(client: Queryable, userId: string, proofs: readonly ScheduledDraftAnalystProof[]): Promise<Map<string, CurrentFinding> | undefined> {
+  const occurrences = collectFindings(proofs)
+  if (occurrences.size > MAX_RECONCILED_JOBS) return undefined
+  const jobs = await readCurrentJobs(client, userId, [...occurrences.keys()])
+  if (!jobs) return undefined
+  const current = new Map<string, CurrentFinding>()
+  for (const [jobId, rows] of occurrences) {
+    const job = jobs.get(jobId), materialDigest = job && validDisplayJob(job, jobId) ? scheduledDraftJobMaterialDigest(job) : null
+    const selected = materialDigest && currentOccurrence(rows.filter(row => row.materialDigest === materialDigest))
+    if (selected && job && materialDigest) current.set(jobId, { ...selected, job, materialDigest })
+  }
+  return current
+}
+async function readCurrentJobs(client: Queryable, userId: string, jobIds: readonly string[]): Promise<Map<string, JobRecord> | undefined> {
+  if (!userId.trim() || jobIds.length > MAX_RECONCILED_JOBS || jobIds.some(id => !isCanonicalJobId(id))) return undefined
+  const ids = [...new Set(jobIds)].sort(compare), jobs = new Map<string, JobRecord>()
+  try {
+    for (let offset = 0; offset < ids.length; offset += JOB_READ_BATCH_SIZE) {
+      const batch = ids.slice(offset, offset + JOB_READ_BATCH_SIZE), requested = new Set(batch)
+      const result = await client.query<JobRecord>(`SELECT "id", "company", "role", "location", "status", "score", "url", "source", "salary", "description", "keywords"
+        FROM "Job" WHERE "userId" = $1 AND "id" = ANY($2::text[])
+          AND octet_length("id") + octet_length("status"::text) + octet_length(COALESCE("company", '')) + octet_length(COALESCE("role", ''))
+            + octet_length(COALESCE("description", '')) + octet_length(COALESCE("keywords", ''))
+            + octet_length(COALESCE("location", '')) + octet_length(COALESCE("salary", ''))
+            + octet_length(COALESCE("source", '')) + octet_length(COALESCE("url", '')) <= $3`,
+      [userId, batch, MAX_JOB_SOURCE_BYTES])
+      for (const row of result.rows) {
+        if (!requested.has(row.id) || jobs.has(row.id)) return undefined
+        jobs.set(row.id, normalizeJob(row))
+      }
+    }
+    return jobs
+  } catch { return undefined }
+}
+function normalizeJob(row: JobRecord): JobRecord {
+  return { id: row.id, company: row.company, role: row.role, location: row.location ?? null, status: row.status,
+    score: row.score ?? null, url: row.url ?? null, source: row.source ?? null, salary: row.salary ?? null,
+    description: row.description ?? null, keywords: row.keywords ?? null }
+}
 async function readRepairedAnalystProof(client: Queryable, scope: GraphIdentityScope, snapshot: EligibleGraph["snapshot"],
   node: EligibleGraph["snapshot"]["nodes"][number], task: NonNullable<ReturnType<LoadedGraph["tasks"]["get"]>>): Promise<ScheduledDraftAnalystProof | null> {
   const relation = node.repairOf, result = recordJson(task.result), verification = node.verification
@@ -196,14 +231,13 @@ function collectFindings(proofs: readonly ScheduledDraftAnalystProof[]): Map<str
   }
   return result
 }
-function latestOccurrence(rows: readonly FindingOccurrence[], order: ReadonlyMap<string, number>): FindingOccurrence | undefined {
+function currentOccurrence(rows: readonly FindingOccurrence[]): FindingOccurrence | undefined {
   const byAnalyst = new Map<string, FindingOccurrence>()
   for (const row of rows) {
     if (byAnalyst.has(row.analystKey)) return undefined
     byAnalyst.set(row.analystKey, row)
   }
-  const latest = [...rows].sort((a, b) => (order.get(b.analystKey) ?? -1) - (order.get(a.analystKey) ?? -1))[0]
-  return latest && typeof latest.materialDigest === "string" && /^sha256:[a-f0-9]{64}$/.test(latest.materialDigest) ? latest : undefined
+  return [...rows].sort((a, b) => b.score - a.score || compare(a.analystKey, b.analystKey))[0]
 }
 function validDisplayJob(job: JobRecord | null, jobId: string): job is JobRecord {
   return Boolean(job && job.id === jobId && typeof job.role === "string" && job.role.trim().length > 0
