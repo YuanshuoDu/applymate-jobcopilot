@@ -181,3 +181,69 @@ it("rebinds the admitted Answer and exact historical Plan call without a live Ro
   query.mockResolvedValueOnce({ rows: [question] }).mockResolvedValueOnce({ rows: [{ ...planEvent, itemId: "different-plan" }] })
   await expect(revalidateConsumedObjectiveLocationAnswer(client, historical, askStep, planCall, 4, taskGraphFingerprint(proposal))).resolves.toBeNull()
 })
+
+describe("historical Plan identifiers", () => {
+  const historical = { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId,
+    parentTaskId: scope.parentTaskId, stepId: scope.stepId, parentAttemptCount: scope.parentAttemptCount }
+  const uuid = "00000000-0000-4000-8000-000000000001"
+  const maximumCallId = "p".repeat(256)
+
+  function persistedPlan(callId: string) {
+    const idempotencyKey = `turn:${scope.turnId}:event:tool-started:${callId}`
+    return {
+      id: `${idempotencyKey}:${uuid}`, sequence: "17", sessionId: scope.sessionId, turnId: scope.turnId,
+      type: "tool_call.started", actor: "orchestrator", taskId: scope.rootTaskId, correlationId: callId, idempotencyKey,
+      itemId: `turn:${scope.turnId}:item:tool-call:${callId}:${uuid}`,
+      payload: { toolCallId: callId, toolName: "agent.plan", taskId: scope.rootTaskId },
+    }
+  }
+
+  const planEvent = persistedPlan(maximumCallId)
+
+  function rebind(callId: string, rows: unknown[], planCallItemId: string, chain = events()) {
+    const query = vi.fn().mockResolvedValueOnce({ rows: [{ ...question, planCallItemId }] })
+      .mockResolvedValueOnce({ rows }).mockResolvedValueOnce({ rows: chain })
+    const client = { query } as unknown as Queryable
+    return revalidateConsumedObjectiveLocationAnswer(client, historical, askStep, callId, 4, taskGraphFingerprint(proposal))
+  }
+
+  it("rebinds the maximum-length admitted Plan and preserves its exact start sequence", async () => {
+    await expect(rebind(maximumCallId, [planEvent], planEvent.itemId))
+      .resolves.toMatchObject({ planCallSequence: "17", planStepStartedEventId: "new-step" })
+  })
+
+  it.each([
+    ["foreign session", { sessionId: "foreign-session" }],
+    ["foreign Turn", { turnId: "foreign-turn" }],
+    ["foreign Root", { taskId: "foreign-root" }],
+    ["wrong actor", { actor: "subagent" }],
+    ["wrong correlation", { correlationId: "different-call" }],
+    ["wrong key", { idempotencyKey: planEvent.idempotencyKey + "x" }],
+    ["wrong tool payload", { payload: { ...planEvent.payload, toolName: "agent.reconcile" } }],
+    ["forged event prefix", { id: planEvent.id.replace(":tool-started:", ":item-started:") }],
+    ["forged event suffix", { id: planEvent.id.slice(0, -36) + "0".repeat(36) }],
+    ["overlong event ID", { id: planEvent.id + "\n" }],
+    ["sequence equal to the Root Step start", { sequence: "16" }],
+  ] as const)("rejects a historical Plan with %s", async (_label, patch) => {
+    await expect(rebind(maximumCallId, [{ ...planEvent, ...patch }], planEvent.itemId)).resolves.toBeNull()
+  })
+
+  it("rejects a forged composite item even if both reads refer to it", async () => {
+    const forgedItemId = planEvent.itemId.replace(":item:tool-call:", ":item:tool-result:")
+    await expect(rebind(maximumCallId, [{ ...planEvent, itemId: forgedItemId }], forgedItemId)).resolves.toBeNull()
+  })
+
+  it("rejects a complete composite identity for a Call ID past the model limit", async () => {
+    const tooLong = persistedPlan(maximumCallId + "p")
+    await expect(rebind(tooLong.correlationId, [tooLong], tooLong.itemId)).resolves.toBeNull()
+  })
+
+  it("rejects ambiguous historical starts", async () => {
+    await expect(rebind(maximumCallId, [planEvent, planEvent], planEvent.itemId)).resolves.toBeNull()
+  })
+
+  it("keeps the existing ID rule for the resumed Root Step event", async () => {
+    const chain = events().map(event => event.type === "step.started" ? { ...event, id: planEvent.id } : event)
+    await expect(rebind(maximumCallId, [planEvent], planEvent.itemId, chain)).resolves.toBeNull()
+  })
+})

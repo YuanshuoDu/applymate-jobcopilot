@@ -12,6 +12,7 @@ import type { GraphIdentityScope } from "./task-graph-pg-state.js"
 import { canonicalTaskGraphJson, taskGraphFingerprint } from "./task-graph-snapshot.js"
 
 const ISSUANCE_EVENT = "agent.plan.objective_location_question"
+const GENERATED_PLAN_ID_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u
 type Row = Record<string, unknown>
 type PlanScope = GraphIdentityScope & Readonly<{ stepId: string }>
 type ConsumptionScope = PlanScope & Pick<TaskGraphExecutionScope, "parentAttemptCount">
@@ -95,10 +96,13 @@ async function readQuestion(client: Queryable, scope: PlanScope, askStepId: stri
 type Wait = Readonly<{ waitId: string; questionItemId: string; toolCallId: string; stepId: string }>
 type ResumeChain = Pick<ConsumedObjectiveLocationAnswer, "questionStartedEventId" | "answerEventId" | "wakeupEventId" | "resumeEventId" | "planStepStartedEventId">
 
-function matchesEvent(row: Row, scope: PlanScope, expected: Row): row is Row & { id: string; idempotencyKey: string } {
-  return steeringReconciliationId(row.id) && steeringReconciliationId(row.idempotencyKey)
-    && row.sessionId === scope.sessionId && row.turnId === scope.turnId
+function matchesEventFields(row: Row, scope: PlanScope, expected: Row): boolean {
+  return row.sessionId === scope.sessionId && row.turnId === scope.turnId
     && Object.entries(expected).every(([key, value]) => Object.hasOwn(row, key) && canonicalTaskGraphJson(row[key]) === canonicalTaskGraphJson(value))
+}
+
+function matchesEvent(row: Row, scope: PlanScope, expected: Row): row is Row & { id: string; idempotencyKey: string } {
+  return steeringReconciliationId(row.id) && steeringReconciliationId(row.idempotencyKey) && matchesEventFields(row, scope, expected)
 }
 
 /** Wakeup is a separate broker/worker lineage. Root Step events are ordered after it but have their own causation. */
@@ -149,15 +153,25 @@ async function readResumeChain(client: Queryable, scope: PlanScope, wait: Wait, 
     resumeEventId: resume.id, planStepStartedEventId: step.id }
 }
 
+/** The Root writer appends a UUID to the exact Turn and Call prefix when generating these IDs. */
+function matchesHistoricalPlanId(value: unknown, prefix: string): boolean {
+  if (steeringReconciliationId(value)) return true
+  return typeof value === "string" && value.length === prefix.length + 36 && value.startsWith(prefix)
+    && GENERATED_PLAN_ID_UUID.test(value.slice(prefix.length))
+}
+
 async function historicalPlanCallSequence(client: Queryable, scope: PlanScope, callId: string, itemId: unknown): Promise<bigint | null> {
-  const key = `turn:${scope.turnId}:event:tool-started:${callId}`
+  if (!steeringReconciliationId(scope.turnId) || !steeringReconciliationId(callId)) return null
+  const prefix = `turn:${scope.turnId}`
+  if (!matchesHistoricalPlanId(itemId, `${prefix}:item:tool-call:${callId}:`)) return null
+  const key = `${prefix}:event:tool-started:${callId}`
   const result = await client.query<Row>(`SELECT "id", "sequence", "sessionId", "turnId", "type", "actor", "taskId",
       "itemId", "correlationId", "idempotencyKey", "payload" FROM "agent_events"
     WHERE "sessionId" = $1 AND "turnId" = $2 AND ("idempotencyKey" = $3
       OR ("type" = 'tool_call.started' AND "taskId" = $4 AND "correlationId" = $5)) LIMIT 2`,
   [scope.sessionId, scope.turnId, key, scope.rootTaskId, callId])
   const [event] = result.rows
-  return result.rows.length === 1 && event && steeringReconciliationId(itemId) && matchesEvent(event, scope, {
+  return result.rows.length === 1 && event && matchesHistoricalPlanId(event.id, `${key}:`) && matchesEventFields(event, scope, {
     type: "tool_call.started", actor: "orchestrator", taskId: scope.rootTaskId, itemId, correlationId: callId, idempotencyKey: key,
     payload: { toolCallId: callId, toolName: "agent.plan", taskId: scope.rootTaskId },
   }) ? steeringReconciliationSequence(event.sequence) : null
