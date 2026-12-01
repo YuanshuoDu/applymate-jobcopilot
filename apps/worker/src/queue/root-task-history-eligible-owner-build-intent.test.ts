@@ -7,6 +7,7 @@ import type { RootTaskHistoryEligibleOwnerBuildIntent } from "../runtime/context
 import {
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC as TOPIC,
   persistRootTaskHistoryEligibleOwnerBuildIntent as persist, readRootTaskHistoryEligibleOwnerBuildIntent as read,
+  verifyLockedRootTaskHistoryEligibleOwnerBuildIntent as verifyLocked,
 } from "./root-task-history-eligible-owner-build-intent.js"
 import {
   bindRootTaskHistoryEligibleOwnerBuildJob, createRootTaskHistoryEligibleOwnerBuildJobProcessor,
@@ -103,8 +104,11 @@ function database() {
       expect(sql).toContain('intent."id"=$1')
       expect(sql).toContain('intent."topic"=$4')
       expect(sql).toContain("current_setting('transaction_isolation')='read committed'")
+      const locked = sql.includes("FOR SHARE OF session")
+      if (locked) expect(sql).toContain('AND session."id"=$5 FOR SHARE OF session')
       const row = outbox.get(String(args[0]))
-      return finish("read", packet(row?.topic === args[3] && state.isolation === "read committed"
+      return finish(locked ? "locked-read" : "read", packet(row?.topic === args[3] && state.isolation === "read committed"
+        && (!locked || row?.aggregateId === args[4])
         && matchingPlanning(String(row?.aggregateId), args[1], args[2]) ? [{ ...row, userId: args[1] }] : []))
     }
     if (sql.startsWith("SAVEPOINT")) {
@@ -315,5 +319,63 @@ describe("private Session-anchored owner build intent", () => {
     await expect(persist(db.client, owner, anchor, advance)).rejects.toBe(offline)
     expect(db.outbox.size).toBe(0)
     await expect(read(db.client, owner, job.id)).rejects.toBe(offline)
+  })
+})
+
+describe("locked revalidation of the original intent", () => {
+  it.each([false, true])("locks the exact planning Session when published is %s", async published => {
+    const db = database()
+    await persist(db.client, owner, anchor, advance)
+    const observed = await read(db.client, owner, job.id)
+    if (observed.status !== "exact") throw new Error("expected the original intent")
+    db.outbox.get(id)!.published = published
+
+    await expect(verifyLocked(db.client, owner, observed)).resolves.toBe(true)
+    expect(db.stages.slice(-2)).toEqual(["read", "locked-read"])
+    expect(db.query.mock.lastCall?.[1]).toEqual([id, owner.userId,
+      JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), TOPIC, anchor])
+  })
+
+  it("denies a different same-owner planning anchor even if the row is otherwise valid", async () => {
+    const db = database()
+    await persist(db.client, owner, anchor, advance)
+    const original = await read(db.client, owner, job.id)
+    if (original.status !== "exact") throw new Error("expected the original intent")
+    const row = db.outbox.get(id)!
+    db.outbox.set(id, { ...row, aggregateId: second, idempotencyKey: anchorKey(job.id, second) })
+
+    await expect(read(db.client, owner, job.id)).resolves.toMatchObject({ status: "exact", sessionId: second })
+    await expect(verifyLocked(db.client, owner, original)).resolves.toBe(false)
+    expect(db.stages.at(-1)).toBe("locked-read")
+  })
+
+  it.each(["removed", "exited", "foreign", "drifted-payload"])("fails closed when the original proof is %s", async state => {
+    const db = database()
+    await persist(db.client, owner, anchor, advance)
+    const original = await read(db.client, owner, job.id)
+    if (original.status !== "exact") throw new Error("expected the original intent")
+    if (state === "removed") db.outbox.delete(id)
+    if (state === "exited") db.sessions.set(anchor, openSession({ status: "aborted" }))
+    if (state === "foreign") db.sessions.set(anchor, openSession({ userId: other.userId }))
+    if (state === "drifted-payload") db.outbox.get(id)!.payload = { ...job.data, expectedConsentVersion: 5 }
+    await expect(verifyLocked(db.client, owner, original)).resolves.toBe(false)
+  })
+
+  it("checks the original bound envelope as well as the nominated job ID", async () => {
+    const db = database()
+    await persist(db.client, owner, anchor, advance)
+    const wrong = { ...job, data: { ...job.data, expectedConsentVersion: 5 } }
+    await expect(verifyLocked(db.client, owner, { sessionId: anchor, binding: wrong })).resolves.toBe(false)
+  })
+
+  it("lets a lock query error propagate", async () => {
+    const db = database()
+    await persist(db.client, owner, anchor, advance)
+    const failed = new Error("intent lock failed")
+    db.state.alterResult = (stage, result) => {
+      if (stage === "locked-read") throw failed
+      return result
+    }
+    await expect(verifyLocked(db.client, owner, { sessionId: anchor, binding: job })).rejects.toBe(failed)
   })
 })
