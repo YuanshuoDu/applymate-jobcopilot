@@ -99,7 +99,8 @@ function matchesPairContext(value: unknown, template: Readonly<{ context?: unkno
       if (!dependencyNode || !task) throw new Error("task_graph_dependency_missing")
       return { ...scope, key, taskId: dependencyNode.taskId, status: task.status, role: task.role,
         expectedOutputSchema: task.expectedOutputSchema, result: task.result, failureReason: task.failureReason,
-        verificationDisposition: dependencyNode.verificationDisposition, verification: dependencyNode.verification }
+        verificationDisposition: dependencyNode.verificationDisposition, verification: dependencyNode.verification,
+        ...(dependencyNode.repairOf ? { repairOf: dependencyNode.repairOf } : {}) }
     })
     const expectedContext = materializeTaskGraphDependencyContext(expected, scope, node.dependsOn, dependencies)
     return canonicalTaskGraphJson(context) === canonicalTaskGraphJson(expectedContext)

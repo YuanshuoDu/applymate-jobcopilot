@@ -74,6 +74,27 @@ describe("current Objective tailor binding", () => {
     expect(mocks.revalidate).toHaveBeenCalledWith(client, scope, loaded, witness)
   })
 
+  it("retains the exact originating Analyst relation when rebuilding dependency evidence", async () => {
+    const { client, loaded } = fixture(), original = loaded.snapshot!.nodes.find(node => node.key === "analyst-node")!
+    const repairOf = { graphRootTaskId: scope.rootTaskId, nodeKey: "analyst-origin", taskId: "analyst-origin-task", criterionIds: ["membership"] }
+    const nodes = loaded.snapshot!.nodes.flatMap(node => node.key === original.key
+      ? [{ ...original, key: "analyst-origin", taskId: "analyst-origin-task", goal: "Original analysis" }, { ...original, repairOf }]
+      : [node])
+    const snapshot = parseTaskGraphSnapshot({ ...loaded.snapshot!, nodes })
+    const statuses = new Map(snapshot.nodes.map(node => {
+      const current = loaded.state!.nodes.find(item => item.taskId === node.taskId)
+      return [node.taskId, { status: node.key === "analyst-origin" ? "failed" as const : current!.status,
+        failureReason: node.key === "analyst-origin" ? "task_graph_verification_failed" : current!.failureReason ?? null }] as const
+    }))
+    const tasks = new Map(loaded.tasks).set("analyst-origin-task", { ...loaded.tasks.get("analyst-task")!, id: "analyst-origin-task",
+      status: "failed" as const, failureReason: "task_graph_verification_failed" })
+    const repaired: LoadedGraph = { ...loaded, item: { ...loaded.item!, content: snapshot }, snapshot, tasks,
+      state: taskGraphState(snapshot, 5, statuses, []) }
+    expect(await readCurrentObjectiveTailorBinding(client as never, scope, repaired)).toMatchObject({ status: "bound" })
+    const dependencies = mocks.materialize.mock.calls[0]?.[3] as Array<Record<string, unknown>>
+    expect(dependencies[0]?.repairOf).toEqual(repairOf)
+  })
+
   it("returns absent for an ordinary legacy graph with no Objective markers", async () => {
     const { client, loaded, rows, setTurn } = fixture()
     rows.splice(0)

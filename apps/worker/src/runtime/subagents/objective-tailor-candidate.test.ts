@@ -1,8 +1,13 @@
+import { createHash } from "node:crypto"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import { createPostgresReadToolDataSource } from "../tools/read-data-source.js"
-import { taskGraphItemId, parseTaskGraphSnapshot, taskGraphState } from "./task-graph-snapshot.js"
+import { canonicalTaskGraphJson, taskGraphItemId, parseTaskGraphSnapshot, taskGraphState } from "./task-graph-snapshot.js"
 import { scheduledDraftJobMaterialDigest } from "./scheduled-draft-job-material.js"
+import { TASK_GRAPH_REPAIR_RECEIPT_SCHEMA_VERSION, TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-command-port.js"
+import { taskGraphResultDigest } from "./task-graph-pg-verification.js"
+import { ROLE_RESULT_SCHEMA, validateRoleResult } from "./role-results.js"
+import type { ScheduledDraftAnalystProof } from "./scheduled-draft-candidate-analyst-proof.js"
 import { buildObjectiveTailorCandidateCatalog, resolveObjectiveTailorCandidate, revalidateObjectiveTailorCandidateWitness } from "./objective-tailor-candidate.js"
 import { bindObjectiveTailorCandidateWitness } from "./objective-tailor-witness.js"
 import { objectiveTailorNodeKeysForCandidate } from "./objective-task-graph-child-authority.js"
@@ -34,10 +39,10 @@ function graph(): LoadedGraph {
     snapshot, state: taskGraphState(snapshot, 4, statuses, []), tasks, discoveryTurnEligibility: "ordinary" }
 }
 function proof(findings: readonly Readonly<{ jobId: string; score: number }>[], key = "analyst-node", materialDigest: string | null = material) {
-  const binding = { nodeKey: key, taskId: `${key}-task`, attemptCount: 1, resultDigest: digest,
+  const binding: ScheduledDraftAnalystProof["binding"] = { nodeKey: key, taskId: `${key}-task`, attemptCount: 1, resultDigest: digest,
     evidenceDigest: "b".repeat(64), reportDigest: "c".repeat(64), scouts: [] }
   const digests = materialDigest ? new Map(findings.map(item => [item.jobId, materialDigest])) : new Map()
-  return { result: { findings } as never, materialDigests: digests, binding } as never
+  return { result: { findings } as never, materialDigests: digests, binding }
 }
 function job(id = jobId) { return { id, company: "Acme", role: "Software Engineer", location: null, status: "saved",
   score: 8, url: "https://example.test/job", source: "manual", salary: null, description: "Role details", keywords: null } }
@@ -48,6 +53,45 @@ function setup(findings: readonly Readonly<{ jobId: string; score: number }>[]) 
   mocks.dataSource.mockReturnValue({ getJob: mocks.getJob })
   mocks.digest.mockReturnValue(material)
   return { loaded, client }
+}
+function repairedAnalystFixture(wrongLineage = false) {
+  const original = graph(), scout = original.snapshot!.nodes[0]!, analyst = original.snapshot!.nodes[1]!
+  const relation = { graphRootTaskId: scope.rootTaskId, nodeKey: "analyst-origin", taskId: "analyst-origin-task", criterionIds: ["proof"] }
+  const originalResult = validateRoleResult({ schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed", findings: [], evidence: [], summary: "Original attempt." }, "analyst")
+  const repairedResult = validateRoleResult({ schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed",
+    findings: [{ jobId, score: 9, evidenceIds: [`read:job:${jobId}`] }], evidence: [{ id: `read:job:${jobId}`, kind: "job", ref: jobId, source: "manual" }], summary: "Repaired analysis." }, "analyst")
+  const report = (result: typeof originalResult, status: "failed" | "passed") => ({ verifierVersion: TASK_GRAPH_VERIFIER_VERSION,
+    status, reasonCode: status === "failed" ? "criterion_not_met" : "criteria_met",
+    criteria: [{ criterionId: "proof", status, reasonCode: status === "failed" ? "criterion_not_met" : "criteria_met" }],
+    evidenceDigest: status === "failed" ? "e".repeat(64) : "f".repeat(64), resultDigest: taskGraphResultDigest(result) })
+  const failedReport = report(originalResult, "failed"), passedReport = report(repairedResult, "passed")
+  const receipt = { schemaVersion: TASK_GRAPH_REPAIR_RECEIPT_SCHEMA_VERSION, graphRootTaskId: scope.rootTaskId,
+    targetNodeKey: relation.nodeKey, targetTaskId: wrongLineage ? "foreign-origin-task" : relation.taskId, criterionIds: ["proof"],
+    repairNodeKey: "analyst-repair", repairTaskId: "analyst-repair-task", verifierVersion: TASK_GRAPH_VERIFIER_VERSION,
+    evidenceDigest: passedReport.evidenceDigest }
+  const envelope = (structuredResult: unknown, taskGraphVerificationReport: unknown, taskGraphRepairReceipt?: unknown) => ({
+    finalItemId: "final-item", finalText: "completed", status: "completed", stepCount: 1, toolCallCount: 1, structuredResult,
+    taskGraphVerificationReport, ...(taskGraphRepairReceipt ? { taskGraphRepairReceipt } : {}),
+  })
+  const snapshot = parseTaskGraphSnapshot({ schemaVersion: "agent-harness.v2.task-graph", nodes: [scout,
+    { ...analyst, key: "analyst-origin", taskId: "analyst-origin-task", goal: "Original analysis" },
+    { ...analyst, key: "analyst-repair", taskId: "analyst-repair-task", goal: "Repair analysis", repairOf: relation },
+  ] })
+  const originResult = envelope(originalResult, failedReport), repairResult = envelope(repairedResult, passedReport, receipt)
+  const statuses = new Map(snapshot.nodes.map(node => [node.taskId, { status: node.key === "analyst-origin" ? "failed" as const : "completed" as const,
+    failureReason: node.key === "analyst-origin" ? "task_graph_verification_failed" : null }]))
+  const tasks = new Map(snapshot.nodes.map(node => [node.taskId, { id: node.taskId, status: statuses.get(node.taskId)!.status,
+    role: node.templateId, taskType: node.templateId, failureReason: statuses.get(node.taskId)!.failureReason,
+    result: node.key === "analyst-origin" ? originResult : node.key === "analyst-repair" ? repairResult : null }]))
+  const loaded: LoadedGraph = { ...original, item: { ...original.item!, content: snapshot }, snapshot, tasks,
+    state: taskGraphState(snapshot, 4, statuses, []) }
+  const row = { id: "analyst-repair-task", sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId,
+    parentTaskId: scope.parentTaskId, turnRootTaskId: scope.rootTaskId, userId: scope.userId, status: "completed", result: repairResult }
+  const client = { query: vi.fn(async () => ({ rows: [row], rowCount: 1 })) }
+  mocks.getJob.mockResolvedValue(job())
+  mocks.dataSource.mockReturnValue({ getJob: mocks.getJob })
+  mocks.digest.mockReturnValue(material)
+  return { loaded, client, repairResult }
 }
 beforeEach(() => { vi.clearAllMocks() })
 
@@ -64,6 +108,30 @@ describe("ordinary Objective tailor candidate admission", () => {
     expect(selection).toMatchObject({ candidate: { jobId, score: 8.5, materialDigest: material }, sourceAnalystKeys: ["analyst-node"] })
     expect(await resolveObjectiveTailorCandidate(client as never, scope, loaded, 3, catalog!.candidates[0]!.candidateRef)).toBeUndefined()
     expect(await resolveObjectiveTailorCandidate(client as never, scope, loaded, 4, "otc1_unknown")).toBeUndefined()
+  })
+
+  it("admits a typed repaired Analyst only with its exact verified receipt binding", async () => {
+    const { loaded, client, repairResult } = repairedAnalystFixture(), receipt = repairResult.taskGraphRepairReceipt as Record<string, unknown>
+    const receiptDigest = createHash("sha256").update(canonicalTaskGraphJson(receipt)).digest("hex")
+    mocks.proof.mockImplementation(async (_client: unknown, _scope: unknown, _snapshot: unknown, node: { key: string },
+      repair?: { repairOf: Record<string, unknown>; receipt: Record<string, unknown> }) => {
+      expect(repair).toMatchObject({ repairOf: { graphRootTaskId: scope.rootTaskId, nodeKey: "analyst-origin", taskId: "analyst-origin-task" }, receipt })
+      const base = proof([{ jobId, score: 9 }], node.key)
+      return { ...base, binding: { ...base.binding, repairReceiptDigest: receiptDigest } }
+    })
+    const catalog = await buildObjectiveTailorCandidateCatalog(client as never, scope, loaded)
+    expect(catalog?.candidates).toHaveLength(1)
+    const selection = await resolveObjectiveTailorCandidate(client as never, scope, loaded, 4, catalog!.candidates[0]!.candidateRef)
+    expect(selection?.sourceAnalystKeys).toEqual(["analyst-repair"])
+    expect(selection?.analystProofDigest).toBe(createHash("sha256").update(canonicalTaskGraphJson({
+      ...proof([{ jobId, score: 9 }], "analyst-repair").binding, repairReceiptDigest: receiptDigest,
+    })).digest("hex"))
+  })
+
+  it("rejects a repaired Analyst receipt bound to a different originating task", async () => {
+    const { loaded, client } = repairedAnalystFixture(true)
+    expect(await buildObjectiveTailorCandidateCatalog(client as never, scope, loaded)).toBeUndefined()
+    expect(mocks.proof).not.toHaveBeenCalled()
   })
 
   it.each(["scheduled", "unknown"] as const)("fails closed when graph provenance is %s", async eligibility => {

@@ -3,13 +3,16 @@ import { createHash } from "node:crypto"
 import type pg from "pg"
 import { SELECTED_JOB_BATCH_TEMPLATE_CATALOG } from "@jobcopilot/agent-protocol"
 import { isTaskGraphTerminal } from "../planning/task-graph-transition-rules.js"
-import { hasScheduledDraftMembershipRequirement, readScheduledDraftAnalystProof, type ScheduledDraftAnalystProof } from "./scheduled-draft-candidate-analyst-proof.js"
+import { hasScheduledDraftMembershipRequirement, readScheduledDraftAnalystProof, type ScheduledDraftAnalystProof,
+  type ScheduledDraftAnalystRepairProof } from "./scheduled-draft-candidate-analyst-proof.js"
 import { scheduledDraftJobMaterialDigest } from "./scheduled-draft-job-material.js"
 import { createPostgresReadToolDataSource } from "../tools/read-data-source.js"
 import type { JobRecord } from "../tools/read-tools.js"
 import { isCanonicalJobId } from "../tools/job-read-output-redaction.js"
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
 import { canonicalTaskGraphJson, parseTaskGraphSnapshot, taskGraphItemId } from "./task-graph-snapshot.js"
+import { resolveTaskGraphRepairDependencies } from "./task-graph-dependency-context.js"
+import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport } from "./task-graph-command-port.js"
 import { makeObjectiveTailorCandidateSelection, parseObjectiveTailorCandidateWitness,
   type ObjectiveTailorCandidateProof, type ObjectiveTailorCandidateSelection } from "./objective-tailor-witness.js"
 
@@ -149,13 +152,38 @@ async function readAnalystProofs(client: Queryable, scope: GraphIdentityScope, s
     && hasScheduledDraftMembershipRequirement(node.verification)
     && state.nodes.find(current => current.key === node.key)?.status === "completed")
   if (analysts.length > MAX_ANALYSTS) return undefined
+  let repairedTargets: Set<string> | undefined
+  if (snapshot.nodes.some(node => node.repairOf)) {
+    try { repairedTargets = new Set(resolveTaskGraphRepairDependencies(snapshot, loaded.tasks, scope.rootTaskId).satisfied) }
+    catch { return undefined }
+  }
   const proofs: ScheduledDraftAnalystProof[] = []
   for (const node of analysts) {
-    const task = loaded.tasks.get(node.taskId), proof = task?.status === "completed" && await readScheduledDraftAnalystProof(client, scope, snapshot, node)
+    const task = loaded.tasks.get(node.taskId), proof = task?.status === "completed" && (node.repairOf
+      ? repairedTargets?.has(node.repairOf.nodeKey) ? await readRepairedAnalystProof(client, scope, snapshot, node, task) : undefined
+      : await readScheduledDraftAnalystProof(client, scope, snapshot, node))
     if (!proof || proof.result.findings.length > MAX_FINDINGS) return undefined
     proofs.push(proof)
   }
   return proofs
+}
+async function readRepairedAnalystProof(client: Queryable, scope: GraphIdentityScope, snapshot: EligibleGraph["snapshot"],
+  node: EligibleGraph["snapshot"]["nodes"][number], task: NonNullable<ReturnType<LoadedGraph["tasks"]["get"]>>): Promise<ScheduledDraftAnalystProof | null> {
+  const relation = node.repairOf, result = recordJson(task.result), verification = node.verification
+  if (!relation || !result || !verification) return null
+  const report = parseTaskGraphVerificationReport(result.taskGraphVerificationReport, verification.criteria.map(item => item.id))
+  const receipt = parseTaskGraphRepairReceipt(result.taskGraphRepairReceipt, { repairOf: relation,
+    repairNodeKey: node.key, repairTaskId: node.taskId, report })
+  if (!receipt) return null
+  const repair: ScheduledDraftAnalystRepairProof = { repairOf: relation, receipt }
+  return readScheduledDraftAnalystProof(client, scope, snapshot, node, repair)
+}
+function recordJson(value: unknown): Record<string, unknown> | undefined {
+  let parsed = value
+  if (typeof value === "string") { try { parsed = JSON.parse(value) as unknown } catch { return undefined } }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined
+  try { return (Object.getPrototypeOf(parsed) === Object.prototype || Object.getPrototypeOf(parsed) === null)
+    ? parsed as Record<string, unknown> : undefined } catch { return undefined }
 }
 type FindingOccurrence = Readonly<{ analystKey: string; score: number; materialDigest?: string }>
 function collectFindings(proofs: readonly ScheduledDraftAnalystProof[]): Map<string, FindingOccurrence[]> {
