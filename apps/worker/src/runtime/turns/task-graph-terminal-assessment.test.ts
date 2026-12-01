@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
-import { SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "../subagents/durable-wait-historical-failure-proof.js"
+import { SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "../subagents/scout-shared-output-budget-denial.js"
 import { ROLE_RESULT_SCHEMA } from "../subagents/role-results.js"
 import { TASK_GRAPH_REPAIR_RECEIPT_SCHEMA_VERSION } from "../subagents/task-graph-command-port.js"
 import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "../subagents/task-graph-pg-verification.js"
