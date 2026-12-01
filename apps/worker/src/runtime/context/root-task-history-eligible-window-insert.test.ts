@@ -32,6 +32,7 @@ type Overrides = {
   locator?: "missing" | "stale"
   invalidFinal?: boolean
   invalidWitnessOutbox?: boolean
+  generation?: string | null
 }
 
 function fixture(options: Overrides = {}) {
@@ -58,6 +59,10 @@ function fixture(options: Overrides = {}) {
     calls.push({ sql, args })
     if (sql.includes("pg_advisory_xact_lock")) return { rows: [] }
     if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: currentXid }] }
+    if (sql.includes('FROM "agent_root_history_eligible_source_generations"')) return {
+      rows: options.generation === null ? [] : [{ userId: owner.userId, semanticsVersion: version, generation: options.generation ?? "7" }],
+      rowCount: options.generation === null ? 0 : 1,
+    }
     if (sql.startsWith('SELECT "id", "userId", "status"')) {
       expect(args).toEqual([owner.sessionId, owner.userId])
       return { rows: [{ id: owner.sessionId, userId: options.sessionUser ?? owner.userId, status: options.sessionStatus ?? "completed" }] }
@@ -134,10 +139,10 @@ describe("ordinary eligible history insertion", () => {
     expect(raw.sql).toContain("LIMIT 2")
     expect(raw.sql).toContain("IS NOT FALSE")
     expect(raw.sql).not.toContain('turn."terminalWitnessXid8"')
-    expect(fake.calls.find(candidateWrite)?.args).toEqual([owner.userId, version, key, owner.sessionId, owner.rootTaskId,
+    expect(fake.calls.find(candidateWrite)?.args).toEqual([owner.userId, version, "7", key, owner.sessionId, owner.rootTaskId,
       xid8, owner.turnId, terminalId, witnessId])
     const run = fake.calls.find(runWrite)
-    expect(run?.args).toEqual([owner.userId, version, key, owner.sessionId, xid8, owner.turnId, terminalId, witnessId,
+    expect(run?.args).toEqual([owner.userId, version, "7", key, owner.sessionId, xid8, owner.turnId, terminalId, witnessId,
       xid8, owner.turnId, terminalId, witnessId, "123", "123"])
     expect(run?.sql).toContain("FALSE)")
     expect(fake.calls.at(-1)?.sql).toBe("RELEASE SAVEPOINT root_task_history_eligible_insert")
@@ -156,7 +161,7 @@ describe("ordinary eligible history insertion", () => {
 
     const key = rootTaskHistoryEligibleScopeKey({ semanticsVersion: version, objectiveDigest: digest,
       canonicalOrigin: JSON.stringify(["automation", "none"]), scheduledCriteria })
-    expect(fake.calls.find(candidateWrite)?.args[2]).toBe(key)
+    expect(fake.calls.find(candidateWrite)?.args[3]).toBe(key)
     const raw = fake.calls.find(call => call.sql.startsWith('SELECT event."id" AS "terminalEventId"'))
     expect(raw?.args[4]).toBe(JSON.stringify(scheduledCriteria))
     expect(raw?.sql).toContain("$5::jsonb")
@@ -181,11 +186,28 @@ describe("ordinary eligible history insertion", () => {
     { options: { input: { ...objective, intent: { kind: null, version: 1 } } }, reason: "invalid_scope" },
     { options: { invalidFinal: true }, reason: "invalid_receipt" },
     { options: { invalidWitnessOutbox: true }, reason: "invalid_receipt" },
+    { options: { generation: null }, reason: "generation_unavailable" },
   ])("returns an explicit incompatibility for a raw position with $options", async ({ options, reason }) => {
     const fake = fixture(options)
     const lock = await acquireRootTaskHistoryChronologyLock(fake.client, owner.userId)
     await expect(insertRootTaskHistoryEligibleCandidate(fake.client, owner, lock)).resolves.toEqual({ status: "incompatible", reason })
     expect(fake.calls.some(call => call.sql.includes("agent_root_history_eligible_candidates"))).toBe(false)
+  })
+
+  it("binds an explicit canonical generation to the same-client owner read", async () => {
+    const fake = fixture({ generation: "9007199254740993" })
+    const lock = await acquireRootTaskHistoryChronologyLock(fake.client, owner.userId)
+    await expect(insertRootTaskHistoryEligibleCandidate(fake.client, owner, lock, "9007199254740993"))
+      .resolves.toEqual({ status: "inserted" })
+    expect(fake.calls.find(candidateWrite)?.args[2]).toBe("9007199254740993")
+    expect(fake.calls.find(runWrite)?.args[2]).toBe("9007199254740993")
+
+    const stale = fixture()
+    const staleLock = await acquireRootTaskHistoryChronologyLock(stale.client, owner.userId)
+    await expect(insertRootTaskHistoryEligibleCandidate(stale.client, owner, staleLock, "8"))
+      .resolves.toEqual({ status: "incompatible", reason: "generation_mismatch" })
+    expect(stale.calls.some(candidateWrite)).toBe(false)
+    expect(stale.calls.some(runWrite)).toBe(false)
   })
 
   it("rejects a lock from another owner, another transaction, or inconsistent owned Session before candidate work", async () => {

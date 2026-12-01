@@ -44,7 +44,8 @@ const ordinaryScope: RootTaskHistoryEligibleScope = {
   objectiveDigest: "a".repeat(64), canonicalOrigin: JSON.stringify(["user", "none"]), scheduledCriteria: null,
 }
 const ordinaryKey = rootTaskHistoryEligibleScopeKey(ordinaryScope)
-const input = { ...ordinaryScope, userId, currentSessionId: sessionIds.current, currentStartXid8: "11900", scopeKey: ordinaryKey }
+const sourceGeneration = "7"
+const input = { ...ordinaryScope, userId, sourceGeneration, currentSessionId: sessionIds.current, currentStartXid8: "11900", scopeKey: ordinaryKey }
 const objectiveDecoy = rootTaskHistoryEligibleScopeKey({ ...ordinaryScope, objectiveDigest: "b".repeat(64) })
 const originDecoy = rootTaskHistoryEligibleScopeKey({ ...ordinaryScope, canonicalOrigin: JSON.stringify(["user", "interactive_discovery_shortlist", 1]) })
 const scheduleCriteria = { targetRoles: ["Engineer"], targetLocations: ["Dublin"], minScore: 70 }
@@ -57,7 +58,8 @@ let targetCandidates: StoredCandidate[] = []
 
 function compareBytes(left: string, right: string): number { return Buffer.compare(Buffer.from(left), Buffer.from(right)) }
 function cursor(row: RootTaskHistoryEligibleCandidate): RootTaskHistoryEligibleCursor {
-  return { xid8: row.xid8, turnId: row.turnId, terminalEventId: row.terminalEventId, witnessEventId: row.witnessEventId }
+  return { sourceGeneration: row.sourceGeneration, xid8: row.xid8, turnId: row.turnId,
+    terminalEventId: row.terminalEventId, witnessEventId: row.witnessEventId }
 }
 function compareNewest(left: RootTaskHistoryEligibleCursor, right: RootTaskHistoryEligibleCursor): number {
   const a = BigInt(left.xid8), b = BigInt(right.xid8)
@@ -73,12 +75,12 @@ function sorted<T extends RootTaskHistoryEligibleCandidate>(rows: readonly T[]):
 }
 function makeCandidate(index: number, sessionId: string, xid8: number, scopeKey = ordinaryKey, owner = userId,
   turnId = `eligible-window-turn-${suffix}-${index}`): StoredCandidate {
-  return { userId: owner, sessionId, turnId, rootTaskId: `eligible-window-root-${suffix}-${index}`,
+  return { userId: owner, sourceGeneration, sessionId, turnId, rootTaskId: `eligible-window-root-${suffix}-${index}`,
     terminalEventId: `eligible-window-terminal-${suffix}-${index}`, witnessEventId: `eligible-window-witness-${suffix}-${index}`,
     xid8: String(xid8), scopeKey, semanticsVersion: ordinaryScope.semanticsVersion }
 }
 function candidateKey(row: StoredCandidate): string {
-  return JSON.stringify([row.userId, row.semanticsVersion, row.scopeKey, row.sessionId, row.xid8,
+  return JSON.stringify([row.userId, row.semanticsVersion, row.sourceGeneration, row.scopeKey, row.sessionId, row.xid8,
     row.turnId, row.terminalEventId, row.witnessEventId])
 }
 
@@ -125,6 +127,9 @@ async function seedSessions(): Promise<void> {
   const sessionValues = valuesSql(sessions, 6)
   await pool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "eventSequence", "updatedAt")
     VALUES ${sessionValues.sql.replace(/\(([^()]*)\)/g, "($1,CURRENT_TIMESTAMP)")}`, sessionValues.values)
+  await pool!.query(`INSERT INTO "agent_root_history_eligible_source_generations" ("userId", "semanticsVersion", "generation")
+    VALUES ($1, $3, $4::bigint), ($2, $3, $4::bigint)`,
+  [userId, foreignUserId, ordinaryScope.semanticsVersion, sourceGeneration])
 }
 
 async function seedTurnAndRootRows(rows: readonly StoredCandidate[]): Promise<void> {
@@ -150,15 +155,15 @@ async function seedTurnAndRootRows(rows: readonly StoredCandidate[]): Promise<vo
 }
 
 async function insertCandidates(rows: readonly StoredCandidate[]): Promise<Map<string, string>> {
-  const tuples = rows.map(row => [row.userId, row.semanticsVersion, row.scopeKey, row.sessionId, row.turnId,
+  const tuples = rows.map(row => [row.userId, row.semanticsVersion, row.sourceGeneration, row.scopeKey, row.sessionId, row.turnId,
     row.rootTaskId, row.terminalEventId, row.witnessEventId, row.xid8])
-  const parameters = valuesSql(tuples, 9)
-  const inserted = await pool!.query<{ candidateId: string; userId: string; semanticsVersion: number; scopeKey: string;
+  const parameters = valuesSql(tuples, 10)
+  const inserted = await pool!.query<{ candidateId: string; userId: string; semanticsVersion: number; sourceGeneration: string; scopeKey: string;
     sessionId: string; turnId: string; terminalEventId: string; terminalWitnessEventId: string; xid8: string }>(
-    `INSERT INTO "agent_root_history_eligible_candidates" ("userId", "semanticsVersion", "scopeKey", "sessionId",
+    `INSERT INTO "agent_root_history_eligible_candidates" ("userId", "semanticsVersion", "sourceGeneration", "scopeKey", "sessionId",
       "turnId", "rootTaskId", "terminalEventId", "terminalWitnessEventId", "terminalWitnessXid8")
      VALUES ${parameters.sql}
-     RETURNING "candidateId"::text AS "candidateId", "userId", "semanticsVersion", "scopeKey", "sessionId", "turnId",
+     RETURNING "candidateId"::text AS "candidateId", "userId", "semanticsVersion", "sourceGeneration"::text AS "sourceGeneration", "scopeKey", "sessionId", "turnId",
        "terminalEventId", "terminalWitnessEventId", "terminalWitnessXid8"::text AS "xid8"`, parameters.values)
   return new Map(inserted.rows.map(row => [candidateKey({ ...row, rootTaskId: "", witnessEventId: row.terminalWitnessEventId }), row.candidateId]))
 }
@@ -171,15 +176,15 @@ async function insertCertifiedCurrentRuns(rows: readonly StoredCandidate[], cand
     while (offset + 1 < ordered.length && ordered[offset + 1]!.sessionId === sessionId) offset++
     if (sessionId === sessionIds.current) {
       const newest = ordered[first]!, oldest = ordered[offset]!
-      runs.push([userId, ordinaryScope.semanticsVersion, ordinaryKey, sessionId,
+      runs.push([userId, ordinaryScope.semanticsVersion, sourceGeneration, ordinaryKey, sessionId,
         newest.xid8, newest.turnId, newest.terminalEventId, newest.witnessEventId,
         oldest.xid8, oldest.turnId, oldest.terminalEventId, oldest.witnessEventId,
         candidateIds.get(candidateKey(newest)), candidateIds.get(candidateKey(oldest)), true])
     }
     offset++
   }
-  const parameters = valuesSql(runs, 15)
-  await pool!.query(`INSERT INTO "agent_root_history_session_runs" ("userId", "semanticsVersion", "scopeKey", "sessionId",
+  const parameters = valuesSql(runs, 16)
+  await pool!.query(`INSERT INTO "agent_root_history_session_runs" ("userId", "semanticsVersion", "sourceGeneration", "scopeKey", "sessionId",
     "newestXid8", "newestTurnId", "newestTerminalEventId", "newestWitnessEventId", "oldestXid8", "oldestTurnId",
     "oldestTerminalEventId", "oldestWitnessEventId", "newestCandidateId", "oldestCandidateId", "isCertified")
     VALUES ${parameters.sql}`, parameters.values)
@@ -188,10 +193,11 @@ async function insertCertifiedCurrentRuns(rows: readonly StoredCandidate[], cand
 async function insertUncertifiedScopeDecoy(rows: readonly StoredCandidate[], candidateIds: ReadonlyMap<string, string>): Promise<void> {
   const row = rows.find(candidate => candidate.scopeKey === originDecoy)!
   const candidateId = candidateIds.get(candidateKey(row))!
-  await pool!.query(`INSERT INTO "agent_root_history_session_runs" ("userId", "semanticsVersion", "scopeKey", "sessionId",
+  await pool!.query(`INSERT INTO "agent_root_history_session_runs" ("userId", "semanticsVersion", "sourceGeneration", "scopeKey", "sessionId",
     "newestXid8", "newestTurnId", "newestTerminalEventId", "newestWitnessEventId", "oldestXid8", "oldestTurnId",
     "oldestTerminalEventId", "oldestWitnessEventId", "newestCandidateId", "oldestCandidateId")
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$5,$6,$7,$8,$9,$9)`, [row.userId, row.semanticsVersion, row.scopeKey, row.sessionId,
+    VALUES ($1,$2,$3::bigint,$4,$5,$6,$7,$8,$9,$6,$7,$8,$9,$10,$10)`, [row.userId, row.semanticsVersion,
+    row.sourceGeneration, row.scopeKey, row.sessionId,
     row.xid8, row.turnId, row.terminalEventId, row.witnessEventId, candidateId])
 }
 
@@ -200,10 +206,10 @@ async function insertMismatchedTurnOwner(row: StoredCandidate): Promise<void> {
   try {
     await client.query("BEGIN")
     await client.query("SAVEPOINT mismatched_turn_owner")
-    await expect(client.query(`INSERT INTO "agent_root_history_eligible_candidates" ("userId", "semanticsVersion", "scopeKey", "sessionId",
+    await expect(client.query(`INSERT INTO "agent_root_history_eligible_candidates" ("userId", "semanticsVersion", "sourceGeneration", "scopeKey", "sessionId",
       "turnId", "rootTaskId", "terminalEventId", "terminalWitnessEventId", "terminalWitnessXid8")
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::xid8)`, [userId, row.semanticsVersion, ordinaryKey, sessionIds.current,
-      row.turnId, row.rootTaskId, row.terminalEventId, row.witnessEventId, row.xid8])).rejects.toMatchObject({ code: "23503" })
+      VALUES ($1,$2,$3::bigint,$4,$5,$6,$7,$8,$9,$10::xid8)`, [userId, row.semanticsVersion, row.sourceGeneration,
+      ordinaryKey, sessionIds.current, row.turnId, row.rootTaskId, row.terminalEventId, row.witnessEventId, row.xid8])).rejects.toMatchObject({ code: "23503" })
     await client.query("ROLLBACK TO SAVEPOINT mismatched_turn_owner")
     await client.query("ROLLBACK")
   } finally {
@@ -220,7 +226,7 @@ function planProjection(value: unknown): { indexes: string[]; nodeTypes: string[
   const root = (parsed[0] as { Plan?: PlanNode }).Plan
   if (!root || typeof root !== "object") throw new Error("eligible_history_plan_invalid")
   const allowedIndexes = new Set(["agent_root_history_eligible_candidates_pkey", "agent_root_history_eligible_candidate_tuple_key",
-    "agent_root_history_eligible_candidates_order_idx", "agent_root_history_session_runs_lookup_idx",
+    "agent_root_history_eligible_candidate_generation_key", "agent_root_history_eligible_candidates_order_idx", "agent_root_history_session_runs_lookup_idx",
     "agent_root_history_eligible_witness_horizon_idx"])
   const allowedAliases = new Set(["candidate", "run", "newest", "oldest"])
   const label = (value: string | undefined, allowed: ReadonlySet<string>) => value && allowed.has(value) ? value : "other"
@@ -270,9 +276,11 @@ describePg("root task eligible history window on disposable PostgreSQL", () => {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
       const result = await readRootTaskHistoryEligibleWindow(client, input)
       const expected = sorted(targetCandidates.filter(row => row.userId === userId && row.scopeKey === ordinaryKey
-        && row.semanticsVersion === ordinaryScope.semanticsVersion && row.sessionId !== sessionIds.current
+        && row.semanticsVersion === ordinaryScope.semanticsVersion && row.sourceGeneration === sourceGeneration
+        && row.sessionId !== sessionIds.current
         && BigInt(row.xid8) < BigInt(input.currentStartXid8))).slice(0, ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET)
-      expect(result.rows).toEqual(expected.map(row => ({ userId: row.userId, sessionId: row.sessionId, turnId: row.turnId,
+      expect(result.rows).toEqual(expected.map(row => ({ userId: row.userId, sourceGeneration: row.sourceGeneration,
+        sessionId: row.sessionId, turnId: row.turnId,
         rootTaskId: row.rootTaskId, terminalEventId: row.terminalEventId, witnessEventId: row.witnessEventId, xid8: row.xid8 })))
       expect(result.rawRowCount).toBe(ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET)
       expect(result.rows.some(row => BigInt(row.xid8) < 11821n)).toBe(true)
@@ -282,11 +290,11 @@ describePg("root task eligible history window on disposable PostgreSQL", () => {
       expect(result.work.skippedCurrentSessionRuns).toBe(result.work.runContainmentSeekCount)
 
       const candidatePlan = await client.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${rootTaskHistoryEligibleSql("first")}`,
-        [userId, ordinaryScope.semanticsVersion, ordinaryKey, input.currentStartXid8])
+        [userId, ordinaryScope.semanticsVersion, sourceGeneration, ordinaryKey, input.currentStartXid8])
       const runCandidate = sorted(targetCandidates.filter(row => row.scopeKey === ordinaryKey && row.userId === userId
         && row.sessionId === sessionIds.current && BigInt(row.xid8) < BigInt(input.currentStartXid8)))[0]!
       const run = await client.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${rootTaskHistoryEligibleSql("run")}`,
-        [userId, ordinaryScope.semanticsVersion, ordinaryKey, sessionIds.current, runCandidate.xid8,
+        [userId, ordinaryScope.semanticsVersion, sourceGeneration, ordinaryKey, sessionIds.current, runCandidate.xid8,
           runCandidate.turnId, runCandidate.terminalEventId, runCandidate.witnessEventId])
       const candidatePlanFacts = planProjection(candidatePlan.rows[0]?.["QUERY PLAN"]), runPlanFacts = planProjection(run.rows[0]?.["QUERY PLAN"])
       expect(candidatePlanFacts.indexes).toContain("agent_root_history_eligible_candidates_order_idx")
@@ -300,7 +308,8 @@ describePg("root task eligible history window on disposable PostgreSQL", () => {
       const endpointScans = runPlanFacts.indexScans.filter(scan => scan.alias === "newest" || scan.alias === "oldest")
       expect(endpointScans).toHaveLength(2)
       expect(endpointScans.map(scan => scan.alias).sort()).toEqual(["newest", "oldest"])
-      expect(endpointScans.every(scan => scan.index === "agent_root_history_eligible_candidates_pkey"
+      expect(endpointScans.every(scan => (scan.index === "agent_root_history_eligible_candidates_pkey"
+        || scan.index === "agent_root_history_eligible_candidate_generation_key")
         && scan.candidateIdBound && scan.rows === 1 && scan.loops === 1 && scan.removedByFilter === 0)).toBe(true)
       expect(runPlanFacts.nodeTypes).toContain("Limit")
       expect(runPlanFacts.nodeTypes.some(node => node === "Seq Scan" || node === "Sort")).toBe(false)
@@ -332,14 +341,54 @@ describePg("root task eligible history window on disposable PostgreSQL", () => {
 
   it("keeps new run evidence uncertified by default and rejects a zero chronology locator", async () => {
     const stored = await pool!.query(`SELECT run."isCertified" FROM "agent_root_history_session_runs" AS run
-      WHERE run."scopeKey" = $1 AND run."semanticsVersion" = $2`, [originDecoy, ordinaryScope.semanticsVersion])
+      WHERE run."scopeKey" = $1 AND run."semanticsVersion" = $2 AND run."sourceGeneration" = $3::bigint`,
+    [originDecoy, ordinaryScope.semanticsVersion, sourceGeneration])
     expect(stored.rows).toEqual([{ isCertified: false }])
     const invalid = targetCandidates.find(row => row.scopeKey === ordinaryKey && row.sessionId !== sessionIds.current)!
-    await expect(pool!.query(`INSERT INTO "agent_root_history_eligible_candidates" ("userId", "semanticsVersion", "scopeKey", "sessionId",
+    await expect(pool!.query(`INSERT INTO "agent_root_history_eligible_candidates" ("userId", "semanticsVersion", "sourceGeneration", "scopeKey", "sessionId",
       "turnId", "rootTaskId", "terminalEventId", "terminalWitnessEventId", "terminalWitnessXid8")
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'0'::xid8)`, [invalid.userId, invalid.semanticsVersion, invalid.scopeKey,
-      invalid.sessionId, invalid.turnId, invalid.rootTaskId, `zero-${suffix}`, `zero-witness-${suffix}`]))
+      VALUES ($1,$2,$3::bigint,$4,$5,$6,$7,$8,$9,'0'::xid8)`, [invalid.userId, invalid.semanticsVersion,
+      invalid.sourceGeneration, invalid.scopeKey, invalid.sessionId, invalid.turnId, invalid.rootTaskId, `zero-${suffix}`, `zero-witness-${suffix}`]))
       .rejects.toMatchObject({ code: "23514" })
+  })
+
+  it("keeps a duplicate tuple in a new generation separate and rejects cross-generation run endpoints", async () => {
+    const source = targetCandidates.find(row => row.sessionId === sessionIds.current && row.xid8 === "9000")!
+    const client = await pool!.connect(), nextGeneration = "8"
+    try {
+      await client.query("BEGIN")
+      const inserted = await client.query<{ candidateId: string }>(`INSERT INTO "agent_root_history_eligible_candidates"
+        ("userId", "semanticsVersion", "sourceGeneration", "scopeKey", "sessionId", "turnId", "rootTaskId",
+          "terminalEventId", "terminalWitnessEventId", "terminalWitnessXid8")
+        VALUES ($1,$2,$3::bigint,$4,$5,$6,$7,$8,$9,$10::xid8) RETURNING "candidateId"::text AS "candidateId"`,
+      [source.userId, source.semanticsVersion, nextGeneration, source.scopeKey, source.sessionId, source.turnId,
+        source.rootTaskId, source.terminalEventId, source.witnessEventId, source.xid8])
+      const candidateId = inserted.rows[0]!.candidateId
+      await client.query(`INSERT INTO "agent_root_history_session_runs" ("userId", "semanticsVersion", "sourceGeneration",
+        "scopeKey", "sessionId", "newestXid8", "newestTurnId", "newestTerminalEventId", "newestWitnessEventId",
+        "oldestXid8", "oldestTurnId", "oldestTerminalEventId", "oldestWitnessEventId", "newestCandidateId", "oldestCandidateId", "isCertified")
+        VALUES ($1,$2,$3::bigint,$4,$5,$6::xid8,$7,$8,$9,$6::xid8,$7,$8,$9,$10,$10,true)`,
+      [source.userId, source.semanticsVersion, nextGeneration, source.scopeKey, source.sessionId, source.xid8,
+        source.turnId, source.terminalEventId, source.witnessEventId, candidateId])
+
+      await client.query("SAVEPOINT cross_generation_endpoint")
+      await expect(client.query(`INSERT INTO "agent_root_history_session_runs" ("userId", "semanticsVersion", "sourceGeneration",
+        "scopeKey", "sessionId", "newestXid8", "newestTurnId", "newestTerminalEventId", "newestWitnessEventId",
+        "oldestXid8", "oldestTurnId", "oldestTerminalEventId", "oldestWitnessEventId", "newestCandidateId", "oldestCandidateId")
+        VALUES ($1,$2,9::bigint,$3,$4,$5::xid8,$6,$7,$8,$5::xid8,$6,$7,$8,$9,$9)`,
+      [source.userId, source.semanticsVersion, source.scopeKey, source.sessionId, source.xid8, source.turnId,
+        source.terminalEventId, source.witnessEventId, candidateId])).rejects.toMatchObject({ code: "23503" })
+      await client.query("ROLLBACK TO SAVEPOINT cross_generation_endpoint")
+
+      const page = await readRootTaskHistoryEligiblePage(client, { ...input, sourceGeneration: nextGeneration,
+        currentStartXid8: "10000" }, 1)
+      expect(page.rows).toEqual([])
+      expect(page.work.runContainmentSeekCount).toBe(1)
+      await client.query("ROLLBACK")
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined)
+      throw error
+    } finally { client.release() }
   })
 
   it("fails closed when the nearest certified run endpoint disagrees with its candidate row", async () => {
@@ -349,21 +398,21 @@ describePg("root task eligible history window on disposable PostgreSQL", () => {
     try {
       await client.query("BEGIN")
       const inserted = await client.query<{ candidateId: string }>(`INSERT INTO "agent_root_history_eligible_candidates"
-        ("userId", "semanticsVersion", "scopeKey", "sessionId", "turnId", "rootTaskId", "terminalEventId",
+        ("userId", "semanticsVersion", "sourceGeneration", "scopeKey", "sessionId", "turnId", "rootTaskId", "terminalEventId",
           "terminalWitnessEventId", "terminalWitnessXid8")
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'7000'::xid8) RETURNING "candidateId"::text AS "candidateId"`,
-      [userId, ordinaryScope.semanticsVersion, scopeKey, sessionIds.current, source.turnId, source.rootTaskId,
+        VALUES ($1,$2,$3::bigint,$4,$5,$6,$7,$8,$9,'7000'::xid8) RETURNING "candidateId"::text AS "candidateId"`,
+      [userId, ordinaryScope.semanticsVersion, sourceGeneration, scopeKey, sessionIds.current, source.turnId, source.rootTaskId,
         `corrupt-terminal-${suffix}`, `corrupt-witness-${suffix}`])
       const candidateId = inserted.rows[0]!.candidateId, turnId = source.turnId, terminalEventId = `corrupt-terminal-${suffix}`
       const witnessEventId = `corrupt-witness-${suffix}`
-      await client.query(`INSERT INTO "agent_root_history_session_runs" ("userId", "semanticsVersion", "scopeKey", "sessionId",
+      await client.query(`INSERT INTO "agent_root_history_session_runs" ("userId", "semanticsVersion", "sourceGeneration", "scopeKey", "sessionId",
         "newestXid8", "newestTurnId", "newestTerminalEventId", "newestWitnessEventId", "oldestXid8", "oldestTurnId",
         "oldestTerminalEventId", "oldestWitnessEventId", "newestCandidateId", "oldestCandidateId", "isCertified")
-        VALUES ($1,$2,$3,$4,'7000'::xid8,$5,$6,$7,'7000'::xid8,$8,$9,$10,$11,$11,true)`,
-      [userId, ordinaryScope.semanticsVersion, scopeKey, sessionIds.current, `${turnId}z`, terminalEventId,
+        VALUES ($1,$2,$3::bigint,$4,$5,'7000'::xid8,$6,$7,$8,'7000'::xid8,$9,$10,$11,$12,$12,true)`,
+      [userId, ordinaryScope.semanticsVersion, sourceGeneration, scopeKey, sessionIds.current, `${turnId}z`, terminalEventId,
         witnessEventId, turnId, terminalEventId, witnessEventId, candidateId])
       await expect(readRootTaskHistoryEligiblePage(client, { ...corruptScope, userId, currentSessionId: sessionIds.current,
-        currentStartXid8: "8000", scopeKey }, 1)).rejects.toThrow("root_task_history_eligible_window_invalid")
+        sourceGeneration, currentStartXid8: "8000", scopeKey }, 1)).rejects.toThrow("root_task_history_eligible_window_invalid")
       await client.query("ROLLBACK")
     } catch (error) {
       await client.query("ROLLBACK").catch(() => undefined)
@@ -383,15 +432,15 @@ describePg("root task eligible history window on disposable PostgreSQL", () => {
       { ...owned, scopeKey: objectiveDecoy, terminalEventId,
         witnessEventId: `eligible-horizon-scope-decoy-${suffix}`, xid8: "8000" },
     ]
-    const parameters = valuesSql(rows.map(row => [row.userId, row.semanticsVersion, row.scopeKey, row.sessionId,
-      row.turnId, row.rootTaskId, row.terminalEventId, row.witnessEventId, row.xid8]), 9)
+    const parameters = valuesSql(rows.map(row => [row.userId, row.semanticsVersion, row.sourceGeneration, row.scopeKey, row.sessionId,
+      row.turnId, row.rootTaskId, row.terminalEventId, row.witnessEventId, row.xid8]), 10)
     const client = await pool!.connect()
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
-      await client.query(`INSERT INTO "agent_root_history_eligible_candidates" ("userId", "semanticsVersion", "scopeKey", "sessionId",
+      await client.query(`INSERT INTO "agent_root_history_eligible_candidates" ("userId", "semanticsVersion", "sourceGeneration", "scopeKey", "sessionId",
         "turnId", "rootTaskId", "terminalEventId", "terminalWitnessEventId", "terminalWitnessXid8")
         VALUES ${parameters.sql}`, parameters.values)
-      const candidate: RootTaskHistoryEligibleCandidate = { userId, sessionId: owned.sessionId, turnId: owned.turnId,
+      const candidate: RootTaskHistoryEligibleCandidate = { userId, sourceGeneration, sessionId: owned.sessionId, turnId: owned.turnId,
         rootTaskId: owned.rootTaskId, terminalEventId, witnessEventId: rows[0]!.witnessEventId, xid8: rows[0]!.xid8 }
       const captured: Array<{ sql: string; values: unknown[] }> = []
       const observedClient = { query: (sql: string, values?: unknown[]) => {
@@ -399,17 +448,17 @@ describePg("root task eligible history window on disposable PostgreSQL", () => {
         return client.query(sql, values)
       } } as unknown as PoolClient
       const unique = await readRootTaskHistoryEligibleWitnessHorizon(observedClient, { ...ordinaryScope, userId,
-        scopeKey: ordinaryKey, currentStartXid8: "12000", candidate })
+        sourceGeneration, scopeKey: ordinaryKey, currentStartXid8: "12000", candidate })
       const ambiguous = await readRootTaskHistoryEligibleWitnessHorizon(observedClient, { ...ordinaryScope, userId,
-        scopeKey: ordinaryKey, currentStartXid8: "12001", candidate })
+        sourceGeneration, scopeKey: ordinaryKey, currentStartXid8: "12001", candidate })
       expect(unique.kind).toBe("unique")
       expect(unique.kind === "unique" && unique.candidate.witnessEventId === candidate.witnessEventId).toBe(true)
       expect(ambiguous.kind).toBe("ambiguous")
-      const call = [...captured].reverse().find(({ sql }) => sql.includes('"terminalWitnessXid8" < $5::xid8')
+      const call = [...captured].reverse().find(({ sql }) => sql.includes('"terminalWitnessXid8" < $6::xid8')
         && sql.includes("LIMIT 2"))
       if (!call) throw new Error("eligible_horizon_query_not_captured")
       expect(call.sql.toLowerCase().includes("cursor")).toBe(false)
-      expect(call.values.length === 5).toBe(true)
+      expect(call.values.length === 6).toBe(true)
       const plan = await client.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${call.sql}`, call.values)
       const facts = planProjection(plan.rows[0]?.["QUERY PLAN"])
       expect(facts.indexes).toContain("agent_root_history_eligible_witness_horizon_idx")

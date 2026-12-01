@@ -22,15 +22,16 @@ const scope: RootTaskHistoryEligibleScope = {
 }
 const scopeKey = rootTaskHistoryEligibleScopeKey(scope)
 const input: RootTaskHistoryEligibleInput = {
-  ...scope, userId: "user-a", currentSessionId: "session-current", currentStartXid8: "11900", scopeKey,
+  ...scope, userId: "user-a", sourceGeneration: "7", currentSessionId: "session-current", currentStartXid8: "11900", scopeKey,
 }
 
 function candidate(xid8: number, sessionId: string, key: string, event = "event", witness = "witness"): RootTaskHistoryEligibleCandidate {
-  return { userId: input.userId, sessionId, turnId: key, rootTaskId: `root-${key}`,
+  return { userId: input.userId, sourceGeneration: input.sourceGeneration, sessionId, turnId: key, rootTaskId: `root-${key}`,
     terminalEventId: `${event}-${key}`, witnessEventId: `${witness}-${key}`, xid8: String(xid8) }
 }
 function tuple(row: RootTaskHistoryEligibleCandidate): RootTaskHistoryEligibleCursor {
-  return { xid8: row.xid8, turnId: row.turnId, terminalEventId: row.terminalEventId, witnessEventId: row.witnessEventId }
+  return { sourceGeneration: row.sourceGeneration, xid8: row.xid8, turnId: row.turnId,
+    terminalEventId: row.terminalEventId, witnessEventId: row.witnessEventId }
 }
 function compareBytes(left: string, right: string): number { return Buffer.compare(Buffer.from(left), Buffer.from(right)) }
 function compareNewest(left: RootTaskHistoryEligibleCursor, right: RootTaskHistoryEligibleCursor): number {
@@ -46,16 +47,18 @@ function compareOldest(left: RootTaskHistoryEligibleCursor, right: RootTaskHisto
   return -compareNewest(left, right)
 }
 
-type Run = { sessionId: string; newest: RootTaskHistoryEligibleCursor; oldest: RootTaskHistoryEligibleCursor; isCertified: boolean;
+type Run = { sessionId: string; sourceGeneration: string; newest: RootTaskHistoryEligibleCursor; oldest: RootTaskHistoryEligibleCursor; isCertified: boolean;
   newestCandidateId: string; oldestCandidateId: string; newestEndpoint: RootTaskHistoryEligibleCandidate; oldestEndpoint: RootTaskHistoryEligibleCandidate }
 function maximalRuns(rows: readonly RootTaskHistoryEligibleCandidate[]): Run[] {
   const sorted = [...rows].sort((a, b) => compareNewest(tuple(a), tuple(b))), result: Run[] = []
   const candidateIds = new Map(sorted.map((row, index) => [row, String(index + 1)]))
   for (let index = 0; index < sorted.length;) {
-    const sessionId = sorted[index]!.sessionId, first = index
-    while (index + 1 < sorted.length && sorted[index + 1]!.sessionId === sessionId) index++
+    const sessionId = sorted[index]!.sessionId, generation = sorted[index]!.sourceGeneration, first = index
+    while (index + 1 < sorted.length && sorted[index + 1]!.sessionId === sessionId
+      && sorted[index + 1]!.sourceGeneration === generation) index++
     const newestEndpoint = sorted[first]!, oldestEndpoint = sorted[index]!
-    result.push({ sessionId, newest: tuple(newestEndpoint), oldest: tuple(oldestEndpoint), isCertified: true,
+    result.push({ sessionId, sourceGeneration: newestEndpoint.sourceGeneration,
+      newest: tuple(newestEndpoint), oldest: tuple(oldestEndpoint), isCertified: true,
       newestCandidateId: candidateIds.get(newestEndpoint)!, oldestCandidateId: candidateIds.get(oldestEndpoint)!,
       newestEndpoint, oldestEndpoint })
     index++
@@ -71,18 +74,22 @@ function fakeClient(rows: readonly RootTaskHistoryEligibleCandidate[], options: 
   const query = vi.fn(async (sql: string, values: readonly unknown[] = []) => {
     calls.push({ sql, values })
     if (sql.includes("WITH nearest AS MATERIALIZED")) {
-      const sought = { xid8: String(values[4]), turnId: String(values[5]), terminalEventId: String(values[6]), witnessEventId: String(values[7]) }
-      const found = (options.noRuns ? [] : runs).filter(run => run.sessionId === values[3] && compareNewest(run.newest, sought) <= 0)
+      const sought = { sourceGeneration: String(values[2]), xid8: String(values[5]), turnId: String(values[6]), terminalEventId: String(values[7]), witnessEventId: String(values[8]) }
+      const found = (options.noRuns ? [] : runs).filter(run => run.sourceGeneration === values[2]
+        && run.sessionId === values[4] && compareNewest(run.newest, sought) <= 0)
         .sort((a, b) => compareOldest(a.newest, b.newest))[0]
       if (!found) return { rows: [] }
       const run = options.run ? options.run(found) : found
-      return { rows: [{ userId: input.userId, semanticsVersion: input.semanticsVersion, scopeKey,
+      return { rows: [{ userId: input.userId, semanticsVersion: input.semanticsVersion,
+        sourceGeneration: run.sourceGeneration, scopeKey,
         sessionId: run.sessionId, isCertified: run.isCertified,
         newestCandidateId: options.missingEndpointIds ? undefined : run.newestCandidateId,
         oldestCandidateId: options.missingEndpointIds ? undefined : run.oldestCandidateId,
         newestEndpointCandidateId: options.missingEndpointIds ? undefined : found.newestCandidateId,
         oldestEndpointCandidateId: options.missingEndpointIds ? undefined : found.oldestCandidateId,
         newestCandidateUserId: found.newestEndpoint.userId, oldestCandidateUserId: found.oldestEndpoint.userId,
+        newestCandidateSourceGeneration: found.newestEndpoint.sourceGeneration,
+        oldestCandidateSourceGeneration: found.oldestEndpoint.sourceGeneration,
         newestCandidateSemanticsVersion: input.semanticsVersion, oldestCandidateSemanticsVersion: input.semanticsVersion,
         newestCandidateScopeKey: scopeKey, oldestCandidateScopeKey: scopeKey,
         newestCandidateSessionId: found.newestEndpoint.sessionId, oldestCandidateSessionId: found.oldestEndpoint.sessionId,
@@ -96,13 +103,14 @@ function fakeClient(rows: readonly RootTaskHistoryEligibleCandidate[], options: 
         oldestTerminalEventId: run.oldest.terminalEventId, oldestWitnessEventId: run.oldest.witnessEventId }] }
     }
     if (sql.includes('FROM "agent_root_history_eligible_candidates"')) {
-      const after = sql.includes("< ($4::xid8")
-      const bound = BigInt(String(values[3]))
-      const cursor = after ? { xid8: String(values[3]), turnId: String(values[4]), terminalEventId: String(values[5]), witnessEventId: String(values[6]) } : undefined
-      const match = options.candidate ?? sorted.find(row => row.userId === values[0]
+      const after = sql.includes("< ($5::xid8")
+      const bound = BigInt(String(values[4]))
+      const cursor = after ? { sourceGeneration: String(values[2]), xid8: String(values[4]), turnId: String(values[5]), terminalEventId: String(values[6]), witnessEventId: String(values[7]) } : undefined
+      const match = options.candidate ?? sorted.find(row => row.userId === values[0] && row.sourceGeneration === values[2]
         && row.xid8 !== "0" && BigInt(row.xid8) < (after ? BigInt(input.currentStartXid8) : bound)
         && (!cursor || compareOldest(tuple(row), cursor) < 0))
-      return { rows: match ? [{ userId: match.userId, semanticsVersion: input.semanticsVersion, scopeKey,
+      return { rows: match ? [{ userId: match.userId, semanticsVersion: input.semanticsVersion,
+        sourceGeneration: match.sourceGeneration, scopeKey,
         sessionId: match.sessionId, turnId: match.turnId, rootTaskId: match.rootTaskId,
         terminalEventId: match.terminalEventId, terminalWitnessEventId: match.witnessEventId, xid8: match.xid8,
         serverEncoding: options.serverEncoding ?? "UTF8" }] : [] }
@@ -169,7 +177,8 @@ describe("root-task-history-eligible-window", () => {
     expect(result.work.runContainmentSeekCount).toBeGreaterThan(50)
     expect(calls.filter(call => call.sql.includes('FROM "agent_root_history_eligible_candidates"')).every(call => call.sql.includes("LIMIT 1"))).toBe(true)
     expect(calls.filter(call => call.sql.includes('FROM "agent_root_history_session_runs"')).every(call => call.sql.includes("LIMIT 1"))).toBe(true)
-    expect(rootTaskHistoryEligibleSql("first")).toContain('candidate."terminalWitnessXid8" < $4::xid8')
+    expect(rootTaskHistoryEligibleSql("first")).toContain('candidate."terminalWitnessXid8" < $5::xid8')
+    expect(rootTaskHistoryEligibleSql("first")).toContain('candidate."sourceGeneration" = $3::bigint')
     expect(rootTaskHistoryEligibleSql("after")).toContain('candidate."terminalWitnessEventId" COLLATE "C")')
     expect(rootTaskHistoryEligibleSql("first")).not.toContain('sessionId" <>')
     expect(rootTaskHistoryEligibleSql("run")).toContain('WHERE newest."candidateId" = run."newestCandidateId" LIMIT 1')
@@ -185,6 +194,24 @@ describe("root-task-history-eligible-window", () => {
     expect(second.rows).toHaveLength(ROOT_TASK_HISTORY_ELIGIBLE_PAGE_SIZE)
     expect(new Set([...first.rows, ...second.rows].map(row => JSON.stringify(tuple(row)))).size).toBe(128)
     await expect(readRootTaskHistoryEligiblePage(fake.client, input, 65)).rejects.toThrow("root_task_history_eligible_window_invalid")
+  })
+
+  it("rejects a cursor from another generation before issuing an indexed seek", async () => {
+    const fake = fakeClient(manyCandidates())
+    await expect(readRootTaskHistoryEligiblePage(fake.client, { ...input, afterCursor: {
+      sourceGeneration: "8", xid8: "9000", turnId: "cursor-turn", terminalEventId: "cursor-event", witnessEventId: "cursor-witness",
+    } }, 1)).rejects.toThrow("root_task_history_eligible_window_invalid")
+    expect(fake.calls).toEqual([])
+  })
+
+  it("does not borrow a same-tuple run endpoint from another generation", async () => {
+    const base = candidate(9000, input.currentSessionId, "same-generation-position")
+    const next = { ...base, sourceGeneration: "8" }
+    const fake = fakeClient([base, next], { run: run => ({ ...run, sourceGeneration: input.sourceGeneration }) })
+    await expect(readRootTaskHistoryEligiblePage(fake.client, { ...input, sourceGeneration: "8" }, 1))
+      .rejects.toThrow("root_task_history_eligible_window_invalid")
+    expect(fake.calls.filter(call => call.sql.includes('FROM "agent_root_history_eligible_candidates"'))[0]?.values[2]).toBe("8")
+    expect(fake.calls.filter(call => call.sql.includes("WITH nearest AS MATERIALIZED"))[0]?.values[2]).toBe("8")
   })
 
   it("rejects missing, uncertified, wrong-session and non-advancing run proofs", async () => {
@@ -209,7 +236,9 @@ describe("root-task-history-eligible-window", () => {
     const query = vi.fn(async (sql: string) => {
       if (sql.includes("WITH nearest AS MATERIALIZED")) {
         const xid8 = String(9001 - candidateIndex), endpointId = xid8
-        return { rows: [{ userId: input.userId, semanticsVersion: input.semanticsVersion, scopeKey,
+        return { rows: [{ userId: input.userId, semanticsVersion: input.semanticsVersion,
+          sourceGeneration: input.sourceGeneration, newestCandidateSourceGeneration: input.sourceGeneration,
+          oldestCandidateSourceGeneration: input.sourceGeneration, scopeKey,
           sessionId: input.currentSessionId, isCertified: true,
           newestCandidateId: endpointId, oldestCandidateId: endpointId,
           newestEndpointCandidateId: endpointId, oldestEndpointCandidateId: endpointId,
@@ -226,12 +255,14 @@ describe("root-task-history-eligible-window", () => {
       }
       if (sql.includes('FROM "agent_root_history_eligible_candidates"')) {
         const xid8 = String(9000 - candidateIndex++)
-        return { rows: [{ userId: input.userId, semanticsVersion: input.semanticsVersion, scopeKey, sessionId: input.currentSessionId,
+        return { rows: [{ userId: input.userId, semanticsVersion: input.semanticsVersion,
+          sourceGeneration: input.sourceGeneration, scopeKey, sessionId: input.currentSessionId,
           turnId: `current-${xid8}`, rootTaskId: `root-${xid8}`, terminalEventId: `event-${xid8}`,
           terminalWitnessEventId: `witness-${xid8}`, xid8, serverEncoding: "UTF8" }] }
       }
       const xid8 = String(9001 - candidateIndex)
-      return { rows: [{ userId: input.userId, semanticsVersion: input.semanticsVersion, scopeKey, sessionId: input.currentSessionId,
+      return { rows: [{ userId: input.userId, semanticsVersion: input.semanticsVersion,
+        sourceGeneration: input.sourceGeneration, scopeKey, sessionId: input.currentSessionId,
         isCertified: true, newestXid8: xid8, newestTurnId: `current-${xid8}`, newestTerminalEventId: `event-${xid8}`,
         newestWitnessEventId: `witness-${xid8}`, oldestXid8: xid8, oldestTurnId: `current-${xid8}`,
         oldestTerminalEventId: `event-${xid8}`, oldestWitnessEventId: `witness-${xid8}` }] }
@@ -261,7 +292,8 @@ describe("root-task-history-eligible-window", () => {
       candidate(9000, input.currentSessionId, "run-oldest"),
       candidate(8800, "other-after-run", "after-run"),
     ])
-    const afterCursor = { xid8: "9200", turnId: "cursor-turn", terminalEventId: "cursor-event", witnessEventId: "cursor-witness" }
+    const afterCursor = { sourceGeneration: input.sourceGeneration, xid8: "9200", turnId: "cursor-turn",
+      terminalEventId: "cursor-event", witnessEventId: "cursor-witness" }
     const result = await readRootTaskHistoryEligiblePage(crossing.client, { ...input, afterCursor }, 1)
     expect(result.rows.map(row => row.turnId)).toEqual(["after-run"])
     expect(result.work.runContainmentSeekCount).toBe(1)

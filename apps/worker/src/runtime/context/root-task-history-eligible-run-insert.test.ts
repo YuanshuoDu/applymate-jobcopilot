@@ -6,11 +6,11 @@ type Candidate = Parameters<typeof insertRootTaskHistoryEligibleRunCandidate>[1]
 type Point = Pick<Candidate, "xid8" | "turnId" | "terminalEventId" | "witnessEventId">
 type Stored = Candidate & { candidateId: string }
 type Endpoint = Point & { candidateId: string }
-type Run = Pick<Candidate, "userId" | "scopeKey" | "semanticsVersion" | "sessionId">
-  & { oldest: Endpoint; newest: Endpoint; isCertified: boolean }
+type Run = Omit<Pick<Candidate, "userId" | "sourceGeneration" | "scopeKey" | "semanticsVersion" | "sessionId">, "sourceGeneration">
+  & { sourceGeneration: string; oldest: Endpoint; newest: Endpoint; isCertified: boolean }
 type Call = { sql: string; args: readonly unknown[] }
 const userId = "user-1", scopeKey = "a".repeat(64), semanticsVersion = 2
-const scope = { userId, scopeKey, semanticsVersion }
+const sourceGeneration = "9007199254740993", scope = { userId, sourceGeneration, scopeKey, semanticsVersion }
 
 function candidate(xid8: string, sessionId: string, turnId = `turn-${xid8}`, terminalEventId = `event-${turnId}`, witnessEventId = `witness-${terminalEventId}`): Candidate {
   return { ...scope, xid8, sessionId, turnId, rootTaskId: `root-${turnId}`, terminalEventId, witnessEventId }
@@ -25,8 +25,8 @@ function pointFrom(args: readonly unknown[], start: number): Point {
   const [xid8, turnId, terminalEventId, witnessEventId] = args.slice(start, start + 4).map(String)
   return { xid8: xid8!, turnId: turnId!, terminalEventId: terminalEventId!, witnessEventId: witnessEventId! }
 }
-function inScope(row: Pick<Candidate, "userId" | "semanticsVersion" | "scopeKey">, args: readonly unknown[]): boolean {
-  return row.userId === args[0] && row.semanticsVersion === args[1] && row.scopeKey === args[2]
+function inScope(row: Pick<Candidate, "userId" | "semanticsVersion" | "sourceGeneration" | "scopeKey">, args: readonly unknown[]): boolean {
+  return row.userId === args[0] && row.semanticsVersion === args[1] && row.sourceGeneration === args[2] && row.scopeKey === args[3]
 }
 
 function store(options: { corruptEndpoint?: boolean; rejectRunInsert?: boolean; rejectRunUpdate?: boolean } = {}) {
@@ -36,14 +36,16 @@ function store(options: { corruptEndpoint?: boolean; rejectRunInsert?: boolean; 
   const calls: Call[] = []
   function endpointExists(run: Run, point: Endpoint) {
     return candidates.some(row => row.candidateId === point.candidateId && row.sessionId === run.sessionId
-      && inScope(row, [run.userId, run.semanticsVersion, run.scopeKey]) && compare(row, point) === 0)
+      && row.sourceGeneration === run.sourceGeneration
+      && inScope(row, [run.userId, run.semanticsVersion, run.sourceGeneration, run.scopeKey]) && compare(row, point) === 0)
   }
   const query = vi.fn(async (sql: string, args: readonly unknown[] = []) => {
     calls.push({ sql, args })
     if (sql.startsWith('SELECT candidate."candidateId"')) {
-      const expected = pointFrom(args, 3)
-      const operator = sql.match(/\) ([<=>]) \(\$4::xid8/)?.[1]
+      const expected = pointFrom(args, 4)
+      const operator = sql.match(/\) ([<=>]) \(\$5::xid8/)?.[1]
       expect(["<", "=", ">"]).toContain(operator)
+      expect(sql).toContain('candidate."sourceGeneration" = $3::bigint')
       expect(sql).toContain('candidate."turnId" COLLATE "C"')
       expect(sql).toContain('candidate."terminalEventId" COLLATE "C"')
       expect(sql).toContain('candidate."terminalWitnessEventId" COLLATE "C"')
@@ -52,10 +54,11 @@ function store(options: { corruptEndpoint?: boolean; rejectRunInsert?: boolean; 
       return { rows: matches.map(row => ({ ...row, terminalWitnessXid8: row.xid8, terminalWitnessEventId: row.witnessEventId })) }
     }
     if (sql.startsWith("WITH nearest")) {
-      const key = pointFrom(args, 4)
+      const key = pointFrom(args, 5)
       expect(sql).toContain('LIMIT 2 FOR UPDATE')
       expect(sql).toContain('endpoint."sessionId" = run."sessionId"')
-      return { rows: runs.filter(run => inScope(run, args) && run.sessionId === args[3] && compare(run.newest, key) >= 0)
+      expect(sql).toContain('endpoint."sourceGeneration" = run."sourceGeneration"')
+      return { rows: runs.filter(run => inScope(run, args) && run.sessionId === args[4] && compare(run.newest, key) >= 0)
         .sort((left, right) => compare(left.newest, right.newest)).slice(0, 2).map(run => ({
           ...run,
           oldestMatches: !options.corruptEndpoint && endpointExists(run, run.oldest), newestMatches: endpointExists(run, run.newest),
@@ -80,22 +83,22 @@ function store(options: { corruptEndpoint?: boolean; rejectRunInsert?: boolean; 
       return { rows: [] }
     }
     if (sql.startsWith('INSERT INTO "agent_root_history_eligible_candidates"')) {
-      expect(sql).toContain("$6::xid8")
+      expect(sql).toContain("$7::xid8")
       const candidateId = (++sequence).toString()
-      candidates.push({ userId: String(args[0]), semanticsVersion: Number(args[1]), scopeKey: String(args[2]),
-        sessionId: String(args[3]), rootTaskId: String(args[4]), ...pointFrom(args, 5), candidateId })
+      candidates.push({ userId: String(args[0]), semanticsVersion: Number(args[1]), sourceGeneration: String(args[2]),
+        scopeKey: String(args[3]), sessionId: String(args[4]), rootTaskId: String(args[5]), ...pointFrom(args, 6), candidateId })
       return { rows: [{ candidateId }], rowCount: 1 }
     }
     if (/^(INSERT INTO|UPDATE) "agent_root_history_session_runs"/.test(sql)) {
-      const run = { userId: String(args[0]), semanticsVersion: Number(args[1]), scopeKey: String(args[2]), sessionId: String(args[3]),
-        oldest: { ...pointFrom(args, 4), candidateId: String(args[12]) },
-        newest: { ...pointFrom(args, 8), candidateId: String(args[13]) }, isCertified: false }
+      const run = { userId: String(args[0]), semanticsVersion: Number(args[1]), sourceGeneration: String(args[2]),
+        scopeKey: String(args[3]), sessionId: String(args[4]), oldest: { ...pointFrom(args, 5), candidateId: String(args[13]) },
+        newest: { ...pointFrom(args, 9), candidateId: String(args[14]) }, isCertified: false }
       expect(endpointExists(run, run.oldest)).toBe(true)
       expect(endpointExists(run, run.newest)).toBe(true)
       if (sql.startsWith("UPDATE")) {
-        const previous = pointFrom(args, 14)
+        const previous = pointFrom(args, 15)
         const index = runs.findIndex(row => inScope(row, args) && row.sessionId === run.sessionId && !row.isCertified
-          && compare(row.oldest, previous) === 0 && row.oldest.candidateId === args[18] && row.newest.candidateId === args[19])
+          && compare(row.oldest, previous) === 0 && row.oldest.candidateId === args[19] && row.newest.candidateId === args[20])
         if (index < 0 || options.rejectRunUpdate) return { rows: [], rowCount: 0 }
         runs[index] = run
       } else {
@@ -119,6 +122,26 @@ const runWrite = ({ sql }: Call) => /^(UPDATE|INSERT INTO) "agent_root_history_s
 const anyWrite = ({ sql }: Call) => /^(UPDATE|INSERT INTO) "agent_root_history_/.test(sql)
 
 describe("eligible history candidate and run insertion", () => {
+  it("keeps identical positions and maximal runs isolated by canonical source generation", async () => {
+    const fake = store(), first = candidate("20", "session-a")
+    const second = { ...first, sourceGeneration: "9223372036854775807" }
+    await expect(fake.insert(first)).resolves.toBe("inserted")
+    await expect(fake.insert(second)).resolves.toBe("inserted")
+    expect(fake.candidates).toHaveLength(2)
+    expect(fake.runs.map(run => run.sourceGeneration).sort()).toEqual([sourceGeneration, second.sourceGeneration].sort())
+    const generationSeek = fake.calls.find(call => call.sql.startsWith('SELECT candidate."candidateId"')
+      && call.args[2] === second.sourceGeneration)
+    expect(generationSeek?.sql).toContain('candidate."sourceGeneration" = $3::bigint')
+    expect(generationSeek?.args[2]).toBe(second.sourceGeneration)
+  })
+
+  it("rejects malformed or out-of-range generation before any query", async () => {
+    const fake = store()
+    await expect(fake.insert({ ...candidate("20", "session-a"), sourceGeneration: "01" }))
+      .rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(fake.calls).toEqual([])
+  })
+
   it("creates an empty directory, extends either end, and appends an interior row without rewriting its run", async () => {
     const fake = store()
     for (const xid8 of ["20", "10", "30"]) await expect(fake.insert(candidate(xid8, "session-a"))).resolves.toBe("inserted")
@@ -194,7 +217,7 @@ describe("eligible history candidate and run insertion", () => {
     expect(sql).toContain('endpoint."terminalWitnessXid8", endpoint."turnId" COLLATE "C", endpoint."terminalEventId" COLLATE "C", endpoint."terminalWitnessEventId" COLLATE "C"')
   })
 
-  it.each(["wrong endpoint", "no run", "separate same-Session runs", "certified run"])("fails closed on %s before writing", async corruption => {
+  it.each(["wrong endpoint", "no run", "separate same-Session runs", "certified run", "cross-generation endpoint"])("fails closed on %s before writing", async corruption => {
     const fake = store()
     await fake.insert(candidate("20", "session-a"))
     await fake.insert(candidate("40", "session-a"))
@@ -204,6 +227,7 @@ describe("eligible history candidate and run insertion", () => {
     if (corruption === "separate same-Session runs") fake.runs.splice(0, 1,
       { ...run, newest: run.oldest }, { ...run, oldest: run.newest })
     if (corruption === "certified run") run.isCertified = true
+    if (corruption === "cross-generation endpoint") run.sourceGeneration = "1"
     const before = fake.calls.length
     await expect(fake.insert(candidate("30", "session-b"))).rejects.toMatchObject({ code: "persistence_conflict" })
     expect(fake.calls.slice(before).some(anyWrite)).toBe(false)
