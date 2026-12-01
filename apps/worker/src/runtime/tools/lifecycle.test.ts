@@ -28,6 +28,7 @@ const planCall: LifecycleCall = { ...call, toolName: "agent.plan" }
 const tailorCall: LifecycleCall = { ...call, toolName: "agent.tailor" }
 const numericDelegateTaskId = "subagent-00000000-0000-4000-8000-000000000002"
 const scoutDelegateCall: LifecycleCall = { ...call, id: "delegate-call", toolName: "scout.delegate", taskId: "parent-1", rootTaskId: "root-1" }
+const retirementCall: LifecycleCall = { ...call, toolName: "agent.retire_superseded_scout", taskId: "root-1", rootTaskId: "root-1" }
 const prepareTaskId = "subagent-abcdefab-cdef-4abc-8def-abcdefabcdef"
 const scheduledPrepareSummary = {
   schemaVersion: ROLE_RESULT_SCHEMA, role: "prepare", status: "completed", taskId: prepareTaskId, attemptCount: 2,
@@ -267,6 +268,16 @@ describe("ToolLifecycle", () => {
     expect(returned).toEqual(prepareLifecycleValue(raw).safe)
     expect(returned).not.toEqual(raw)
   })
+  it("keeps unmarked retirement IDs on generic redaction", async () => {
+    const sink = new InMemoryToolLifecycleSink()
+    const lifecycle = new ToolLifecycle({ sink })
+    const raw = { taskId: numericDelegateTaskId, status: "interrupt_requested", attempt: 2 }
+    const returned = await lifecycle.completed(retirementCall, raw)
+    expect(returned).toEqual(prepareLifecycleValue(raw).safe)
+    expect(returned).toMatchObject({ taskId: "subagent-[REDACTED_PHONE]", status: "interrupt_requested", attempt: 2 })
+    expect(sink.events[0]?.payload.output).toEqual(returned)
+  })
+
   it("emits replayable started, progress, and result Items without raw sensitive data", async () => {
     const sink = new InMemoryToolLifecycleSink()
     const lifecycle = new ToolLifecycle({ sink, references: new InMemoryToolResultReferenceStore(), now: () => "2026-08-31T12:00:00.000Z" })
@@ -1055,6 +1066,37 @@ describe("ToolLifecycle", () => {
       schemaVersion: TASK_GRAPH_RESULT_PAGE_SCHEMA, availability: "available", email: "secret@example.com",
     })).rejects.toMatchObject({ code: "task_graph_result_page_invalid" })
     expect(sink.events).toHaveLength(1)
+  })
+
+  it("preserves generated IDs only in a validated native agent.list result", async () => {
+    const sink = new InMemoryToolLifecycleSink()
+    const lifecycle = new ToolLifecycle({ sink })
+    const rootTaskId = "subagent-00000000-0000-4000-8000-000000000010"
+    const childTaskId = "subagent-00000000-0000-4000-8000-000000000011"
+    const output = { tasks: [{
+      taskId: childTaskId, rootTaskId, parentTaskId: rootTaskId, path: `root/${childTaskId}`, depth: 1,
+      role: "scout", taskType: "scout", status: "completed", attemptCount: 1, maxAttempts: 3,
+      leaseExpiresAt: null, interruptRequestedAt: null,
+      result: { summary: "Contact candidate@example.com at 202-555-0199" }, failureReason: null,
+    }] }
+    const safeOutput = await lifecycle.completed({ ...call, toolName: "agent.list", taskId: rootTaskId, rootTaskId }, output)
+
+    expect(safeOutput).toMatchObject({ tasks: [{ taskId: childTaskId, rootTaskId, parentTaskId: rootTaskId,
+      result: { summary: "Contact [REDACTED_EMAIL] at [REDACTED_PHONE]" } }] })
+    expect(sink.events.at(-1)?.item).toMatchObject({ type: "tool_result", output: safeOutput })
+  })
+
+  it("keeps the global result-size limit after restoring native task IDs", async () => {
+    const lifecycle = new ToolLifecycle({ sink: new InMemoryToolLifecycleSink() })
+    const rootTaskId = "root-turn-1"
+    const output = { tasks: [{
+      taskId: "subagent-00000000-0000-4000-8000-000000000011", rootTaskId, parentTaskId: rootTaskId,
+      path: "root/child", depth: 1, role: "scout", taskType: "scout", status: "completed",
+      attemptCount: 1, maxAttempts: 3, leaseExpiresAt: null, interruptRequestedAt: null,
+      result: { summary: "x".repeat(1_100_000) }, failureReason: null,
+    }] }
+    await expect(lifecycle.completed({ ...call, toolName: "agent.list", taskId: rootTaskId, rootTaskId }, output))
+      .rejects.toMatchObject({ code: "tool_result_too_large" })
   })
 
   it("keeps generic redaction for legacy agent.list task IDs", async () => {
