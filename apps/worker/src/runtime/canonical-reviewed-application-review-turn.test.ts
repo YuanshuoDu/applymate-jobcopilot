@@ -52,8 +52,13 @@ describe("canonical reviewed application review Turn", () => {
       stepId: `reviewed-application-review:terminal:${TURN}`, inputThroughSequence: ROOT_INPUT_SEQUENCE,
       consumedInputIds: [],
     }))
-    expect(f.store.updateStep).toHaveBeenCalledWith(expect.objectContaining({ status: "completed", finishReason: "stop" }))
+    expect(f.store.updateStep).toHaveBeenCalledWith(expect.objectContaining({ status: "completed", finishReason: "stop",
+      inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }))
     expect(f.store.recordFinalResponse).toHaveBeenCalledOnce()
+    const firstDecisionRead = f.inputQuery.mock.calls.findIndex(([sql]) => sql.includes('JOIN "agent_events" AS resolved'))
+    expect(firstDecisionRead).toBeGreaterThan(0)
+    expect(f.inputQuery.mock.invocationCallOrder[firstDecisionRead]).toBeLessThan(vi.mocked(f.store.startStep).mock.invocationCallOrder[0]!)
+    expect(f.query).toHaveBeenCalledWith(expect.stringContaining('JOIN "agent_events" AS resolved'), [APPROVAL, WAIT_ITEM, USER, SESSION, TURN, JOB])
     const final = JSON.parse(String(f.recorded?.response)) as Record<string, unknown>
     expect(final).toMatchObject({ completed: true, terminalReason: "goal_satisfied", evidenceRefs: [`approval:${APPROVAL}`] })
     expect(f.appendEvent.mock.calls.map(([event]) => event.type)).toEqual(["turn.started", "step.started", "step.completed"])
@@ -77,8 +82,8 @@ describe("canonical reviewed application review Turn", () => {
     await expect(runCanonicalReviewedApplicationReviewTurn(productionInput)).resolves.toMatchObject({
       status: "failed", errorCode: "reviewed_application_review_denied",
     })
-    expect(f.inputQuery).toHaveBeenCalledWith(expect.stringContaining('SELECT "rootTaskId", "input", "revision" FROM "agent_turns"'),
-      [TURN, SESSION, USER, ROOT, lease.ownerId, lease.leaseVersion, lease.leaseExpiresAt])
+    expect(f.inputQuery).toHaveBeenCalledWith(expect.stringContaining('SELECT "rootTaskId", "input", "revision", "leaseExpiresAt" FROM "agent_turns"'),
+      [TURN, SESSION, USER, ROOT, lease.ownerId, lease.leaseVersion])
     expect(f.store.startStep).not.toHaveBeenCalled()
   })
 
@@ -115,10 +120,12 @@ describe("canonical reviewed application review Turn", () => {
     expect(f.store.recordFinalResponse).not.toHaveBeenCalled()
   })
 
-  it("rejects terminalization when the private binding names a different reviewed source", async () => {
+  it("rejects a private binding for a different reviewed source before opening or accounting for a Step", async () => {
     const f = fixture({ issueStatus: "approved", sourceTurnId: "other-source-turn" })
     await expect(runCanonicalReviewedApplicationReviewTurn(f.input)).rejects.toThrow("reviewed_application_decision_unverified")
-    expect(f.store.recordFinalResponse).toHaveBeenCalledOnce()
+    expect(f.store.startStep).not.toHaveBeenCalled()
+    expect(f.store.updateStep).not.toHaveBeenCalled()
+    expect(f.store.recordFinalResponse).not.toHaveBeenCalled()
   })
 
   it.each([{ taskId: "other-root" }, { leaseVersion: lease.leaseVersion + 1 }])(
@@ -151,9 +158,58 @@ describe("canonical reviewed application review Turn", () => {
     expect(f.store.startStep).not.toHaveBeenCalled()
   })
 
-  it("rejects terminalization when resolved Wait evidence disagrees with the approval decision", async () => {
-    const f = fixture({ issueStatus: "rejected", resolvedStatus: "approved" })
+  it.each(["approved", "missing"] as const)("blocks successful Step accounting when the user decision is %s for a rejected receipt", async resolvedStatus => {
+    const f = fixture({ issueStatus: "rejected", resolvedStatus })
     await expect(runCanonicalReviewedApplicationReviewTurn(f.input)).rejects.toThrow("reviewed_application_decision_unverified")
+    expect(f.store.startStep).not.toHaveBeenCalled()
+    expect(f.store.updateStep).not.toHaveBeenCalled()
+    expect(f.contextBuild).not.toHaveBeenCalled()
+    expect(f.appendEvent.mock.calls.map(([event]) => event.type)).toEqual(["turn.started"])
+    expect(f.store.recordFinalResponse).not.toHaveBeenCalled()
+  })
+
+  it("reverifies the user decision under the terminal transaction", async () => {
+    const f = fixture({ issueStatus: "approved", terminalResolvedStatus: "missing" })
+    await expect(runCanonicalReviewedApplicationReviewTurn(f.input)).rejects.toThrow("reviewed_application_decision_unverified")
+    expect(f.store.updateStep).toHaveBeenCalledOnce()
+    expect(f.store.recordFinalResponse).toHaveBeenCalledOnce()
+    expect(f.query).toHaveBeenCalledWith(expect.stringContaining('JOIN "agent_events" AS resolved'), [APPROVAL, WAIT_ITEM, USER, SESSION, TURN, JOB])
+  })
+
+  it("preserves the first completion time when a new lease resumes after the Step completed", async () => {
+    const f = fixture({ inputStatus: "consumed" })
+    vi.mocked(f.store.recordFinalResponse).mockRejectedValueOnce(new Error("worker lost before final commit"))
+    await expect(runCanonicalReviewedApplicationReviewTurn(f.input)).rejects.toThrow("worker lost before final commit")
+    expect(f.terminalStep).toEqual({ status: "completed", completedAt: NOW, exactCompletion: true })
+    const resumedAt = new Date(NOW.getTime() + 2_000)
+    const reclaimed = { ...lease, ownerId: "worker-reclaimed", leaseVersion: lease.leaseVersion + 1, leaseStartedAt: resumedAt }
+    await expect(runCanonicalReviewedApplicationReviewTurn({ ...f.input, lease: reclaimed, now: () => resumedAt }))
+      .resolves.toMatchObject({ status: "completed", stepCount: 1, toolCallCount: 0 })
+    expect(f.terminalStep?.completedAt).toEqual(NOW)
+    expect(f.store.updateStep).toHaveBeenCalledOnce()
+    expect(f.store.startStep).toHaveBeenLastCalledWith(expect.objectContaining({ stepId: TERMINAL_STEP, attempt: 1,
+      owner: expect.objectContaining({ ownerId: reclaimed.ownerId, leaseVersion: reclaimed.leaseVersion }) }))
+    expect(f.inputQuery).toHaveBeenCalledWith(expect.stringContaining('"exactCompletion"'), [TERMINAL_STEP, SESSION, TURN, ROOT])
+    const completedEvents = f.appendEvent.mock.calls.filter(([event]) => event.type === "step.completed")
+    expect(completedEvents.map(([event]) => event.idempotencyKey)).toEqual([
+      `turn:${TURN}:event:step-completed:${TERMINAL_STEP}`, `turn:${TURN}:event:step-completed:${TERMINAL_STEP}`,
+    ])
+  })
+
+  it("appends a missing completion event without rewriting an exact completed Step", async () => {
+    const firstCompletion = new Date(NOW.getTime() - 3_000)
+    const f = fixture({ inputStatus: "consumed", savedTerminalStep: { status: "completed", completedAt: firstCompletion, exactCompletion: true } })
+    await expect(runCanonicalReviewedApplicationReviewTurn(f.input)).resolves.toMatchObject({ status: "completed" })
+    expect(f.store.updateStep).not.toHaveBeenCalled()
+    expect(f.terminalStep?.completedAt).toEqual(firstCompletion)
+    expect(f.appendEvent.mock.calls.map(([event]) => event.type)).toEqual(["turn.started", "step.started", "step.completed"])
+  })
+
+  it("rejects nonmatching completed Step accounting before writing a terminal result", async () => {
+    const f = fixture({ inputStatus: "consumed", savedTerminalStep: { status: "completed", completedAt: NOW, exactCompletion: false } })
+    await expect(runCanonicalReviewedApplicationReviewTurn(f.input)).rejects.toThrow("reviewed_application_terminal_step_invalid")
+    expect(f.store.updateStep).not.toHaveBeenCalled()
+    expect(f.store.recordFinalResponse).not.toHaveBeenCalled()
   })
 
   it("rejects an approval or Wait identity outside the stable same-Turn scope", async () => {
@@ -163,9 +219,13 @@ describe("canonical reviewed application review Turn", () => {
   })
 })
 
+type ResolvedStatus = "approved" | "rejected" | "missing"
+type SavedTerminalStep = { status: string; completedAt: Date | null; exactCompletion: boolean }
+
 function fixture(options: {
   issueStatus?: "issued" | "waiting" | "approved" | "rejected" | "denied"
-  approvalId?: string; sourceTurnId?: string; resolvedStatus?: "approved" | "rejected"; decidedAt?: Date
+  approvalId?: string; sourceTurnId?: string; resolvedStatus?: ResolvedStatus; terminalResolvedStatus?: ResolvedStatus; decidedAt?: Date
+  savedTerminalStep?: SavedTerminalStep
   ownerOverride?: Partial<Pick<TurnExecutionOwnerFence, "taskId" | "leaseVersion">>
   inputStatus?: "accepted" | "consumed"; consumedByStepId?: string | null
   savedCheckpoint?: { inputThroughSequence: bigint; consumedInputIds: readonly string[] }
@@ -174,23 +234,29 @@ function fixture(options: {
   let terminalGuard: TurnEngineTerminalGuard | undefined
   let recorded: Parameters<TurnEngineStore["recordFinalResponse"]>[0] | undefined
   const proof = reviewedProof(options.sourceTurnId ?? SOURCE)
-  const query = vi.fn(async (sql: string) => {
+  let terminalStep = options.savedTerminalStep ?? (options.inputStatus === "consumed"
+    ? { status: "streaming", completedAt: null, exactCompletion: false } : null)
+  async function decisionRead(sql: string, resolvedStatus: ResolvedStatus | undefined) {
     const materialHash = await hashReviewedApplicationMaterialProof(proof)
     if (!materialHash) throw new Error("invalid fixture proof")
     if (sql.includes('FROM "agent_approvals"')) {
+      if (resolvedStatus === "missing") return { rows: [], rowCount: 0 }
       const status = issueStatus === "rejected" ? "rejected" : "approved"
-      return { rows: [approvalRow({ approvalId, status, materialHash, resolvedStatus: options.resolvedStatus, decidedAt: options.decidedAt })], rowCount: 1 }
+      return { rows: [approvalRow({ approvalId, status, materialHash, resolvedStatus, decidedAt: options.decidedAt })], rowCount: 1 }
     }
     if (sql.includes('FROM "application_task_events"')) {
       return { rows: [{ taskId: APP, type: "reviewed_application_review_issued", actor: "worker",
         body: "Reviewed application approval binding recorded.", data: bindingData(proof, materialHash) }], rowCount: 1 }
     }
     throw new Error(`unexpected test query: ${sql}`)
-  })
+  }
+  const query = vi.fn(async (sql: string, _values?: readonly unknown[]) => decisionRead(sql, options.terminalResolvedStatus ?? options.resolvedStatus))
   const client = { query } as unknown as PoolClient
-  const inputQuery = vi.fn(async (sql: string) => ({ rows: sql.includes('FROM "agent_sessions"')
-    ? [{ id: SESSION }]
-    : sql.includes("pg_current_xact_id") ? [{ transaction_id: "1" }]
+  const inputQuery = vi.fn(async (sql: string, _values?: readonly unknown[]) => {
+    if (sql.includes('FROM "agent_approvals"') || sql.includes('FROM "application_task_events"')) return decisionRead(sql, options.resolvedStatus)
+    if (sql.includes('"exactCompletion"')) return { rows: terminalStep ? [terminalStep] : [], rowCount: terminalStep ? 1 : 0 }
+    const rows = sql.includes('FROM "agent_sessions"') ? [{ id: SESSION }]
+      : sql.includes("pg_current_xact_id") ? [{ transaction_id: "1" }]
       : sql.includes('FROM "agent_turns"') ? [{ id: TURN }]
       : sql.includes('FROM "agent_steps"') ? [{ inputThroughSequence: options.savedCheckpoint?.inputThroughSequence ?? ROOT_INPUT_SEQUENCE,
         consumedInputIds: options.savedCheckpoint?.consumedInputIds ?? [ROOT_INPUT] }]
@@ -198,11 +264,17 @@ function fixture(options: {
         clientMessageId: "review-command", delivery: "follow_up", status: options.inputStatus ?? "accepted", content: [{ type: "text", text: "Review application materials" }], acceptedSequence: ROOT_INPUT_SEQUENCE,
         consumedByStepId: options.inputStatus === "consumed" ? options.consumedByStepId ?? TERMINAL_STEP : null,
         consumedAt: options.inputStatus === "consumed" ? NOW : null, createdAt: NOW }]
-        : [], rowCount: 1 }))
+        : []
+    return { rows, rowCount: rows.length }
+  })
   const pool = { connect: vi.fn(async () => ({ query: inputQuery, release: vi.fn() })) } as unknown as Pool
   const store: TurnEngineStore = {
     startStep: vi.fn(async input => ({ id: input.stepId, ordinal: 0 })),
-    updateStep: vi.fn(async () => undefined),
+    updateStep: vi.fn(async (input: Parameters<TurnEngineStore["updateStep"]>[0]) => {
+      terminalStep = { status: input.status, completedAt: input.now,
+        exactCompletion: input.finishReason === "stop" && input.errorCode === null
+          && input.inputTokens === 0 && input.outputTokens === 0 && input.estimatedCostUsd === 0 }
+    }),
     createItem: vi.fn(async input => ({ id: input.itemId, revision: 1 })),
     updateItem: vi.fn(async (input: Parameters<TurnEngineStore["updateItem"]>[0]) => ({ id: input.itemId, revision: input.expectedRevision + 1 })),
     appendEvent: vi.fn(async (input: Parameters<TurnEngineStore["appendEvent"]>[0]) => ({ id: input.id })),
@@ -227,7 +299,9 @@ function fixture(options: {
     rootInputId: ROOT_INPUT, rootContextInputId: ROOT_INPUT, signal: new AbortController().signal, issue,
     now: () => NOW, storeFactory: vi.fn((_pool: Pool, guard?: TurnEngineTerminalGuard) => { terminalGuard = guard; return store }),
   }
-  return { input, issue, contextBuild, store, query, inputQuery, appendEvent: store.appendEvent as ReturnType<typeof vi.fn>, get recorded() { return recorded } }
+  return { input, issue, contextBuild, store, query, inputQuery, appendEvent: store.appendEvent as ReturnType<typeof vi.fn>,
+    get recorded() { return recorded }, get terminalStep() { return terminalStep },
+  }
 }
 
 function approvalRow(options: { approvalId: string; status: "approved" | "rejected"; materialHash: string;

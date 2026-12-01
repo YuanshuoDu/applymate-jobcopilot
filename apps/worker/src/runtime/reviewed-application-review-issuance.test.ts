@@ -13,8 +13,9 @@ const mocks = vi.hoisted(() => ({
     scope: null as Record<string, unknown> | null, binding: null as Record<string, unknown> | null,
     wait: null as Record<string, unknown> | null, requestEvent: null as Record<string, unknown> | null,
     startedEvent: null as Record<string, unknown> | null, paused: false, admissionParams: [] as unknown[],
-    persistedInput: {} as Record<string, unknown>, turnLockParams: [] as readonly unknown[], turnLeaseLive: true,
-    bindingWriteFails: false,
+    persistedInput: {} as Record<string, unknown>, turnLockParams: [] as readonly unknown[], rootLockParams: [] as readonly unknown[],
+    persistedLease: null as Pick<TurnLease, "ownerId" | "leaseVersion" | "leaseExpiresAt"> | null, turnStatus: "in_progress",
+    persistedRootExpiry: null as Date | null, bindingWriteFails: false,
   },
 }))
 vi.mock("../db/source-material-fence.js", () => ({ acquireSourceMaterialFence: mocks.fence }))
@@ -54,14 +55,23 @@ function client() {
       return { rows: mocks.state.paused ? [] : [{ id: "session-1" }], rowCount: mocks.state.paused ? 0 : 1 }
     }
     if (sql.includes("FROM \"agent_sessions\"")) return { rows: [{ id: "session-1" }], rowCount: 1 }
-    if (sql.includes('SELECT "rootTaskId", "input", "revision" FROM "agent_turns"')) {
+    if (sql.includes('SELECT "rootTaskId", "input", "revision", "leaseExpiresAt" FROM "agent_turns"')) {
       mocks.state.turnLockParams = params
-      const rows = mocks.state.turnLeaseLive ? [{ rootTaskId: "review-root-1", input: mocks.state.persistedInput, revision: 4 }] : []
+      const live = mocks.state.persistedLease ?? lease
+      const matches = params[3] === "review-root-1" && params[4] === live.ownerId && params[5] === live.leaseVersion
+        && live.leaseExpiresAt > now && mocks.state.turnStatus === "in_progress"
+      const rows = matches ? [{ rootTaskId: "review-root-1", input: mocks.state.persistedInput, revision: 4, leaseExpiresAt: live.leaseExpiresAt }] : []
       return { rows, rowCount: rows.length }
     }
-    if (sql.includes("FROM \"sub_agent_tasks\"")) return { rows: [{ id: "review-root-1", status: "running", role: "orchestrator", taskType: "root",
-      depth: 0, attemptCount: 1, leaseOwner: lease.ownerId, leaseExpiresAt: lease.leaseExpiresAt,
-      interruptRequestedAt: null, failureReason: null, completedAt: null, closedAt: null, nextAttemptAt: null }], rowCount: 1 }
+    if (sql.includes('FROM "sub_agent_tasks"')) {
+      mocks.state.rootLockParams = params
+      const live = mocks.state.persistedLease ?? lease, expiry = mocks.state.persistedRootExpiry ?? live.leaseExpiresAt
+      const rows = params[4] === live.ownerId && params[5] instanceof Date && params[5].getTime() === expiry.getTime() && expiry > now
+        ? [{ id: "review-root-1", status: "running", role: "orchestrator", taskType: "root",
+          depth: 0, attemptCount: 1, leaseOwner: live.ownerId, leaseExpiresAt: expiry,
+          interruptRequestedAt: null, failureReason: null, completedAt: null, closedAt: null, nextAttemptAt: null }] : []
+      return { rows, rowCount: rows.length }
+    }
     if (sql.includes("INSERT INTO \"application_tasks\"")) return { rows: [], rowCount: 1 }
     if (sql.includes("FROM \"application_tasks\"")) return { rows: [mocks.state.task], rowCount: 1 }
     if (sql.includes("FROM \"agent_approvals\"")) return { rows: mocks.state.approval ? [mocks.state.approval] : [], rowCount: mocks.state.approval ? 1 : 0 }
@@ -95,7 +105,8 @@ beforeEach(() => {
   mocks.state.order = []; mocks.state.task = freshTask(); mocks.state.approval = null; mocks.state.scope = null
   mocks.state.binding = null; mocks.state.wait = null; mocks.state.requestEvent = null; mocks.state.startedEvent = null
   mocks.state.paused = false; mocks.state.admissionParams = []; mocks.state.bindingWriteFails = false
-  mocks.state.persistedInput = { intent }; mocks.state.turnLockParams = []; mocks.state.turnLeaseLive = true
+  mocks.state.persistedInput = { intent }; mocks.state.turnLockParams = []; mocks.state.rootLockParams = []
+  mocks.state.persistedLease = null; mocks.state.persistedRootExpiry = null; mocks.state.turnStatus = "in_progress"
   mocks.fence.mockImplementation(async (_client: unknown, _users: unknown) => { mocks.state.order.push("source-fence") })
   mocks.readContext.mockResolvedValue({ baseResumeId: "resume-1", preparation: { jobId: proof.jobId, sourceDigest: proof.sourceDigest } })
   mocks.readProof.mockResolvedValue({ ...proof })
@@ -172,9 +183,12 @@ describe("issueOrReplayReviewedApplicationReview", () => {
     expect(bindingWrite).toBeGreaterThan(issueWait)
     expect(order.indexOf("COMMIT")).toBeGreaterThan(bindingWrite)
     expect(order[turnLock]).toContain('"source"=\'user\' AND "executionMode"=\'canonical_task_graph\'')
+    expect(order[turnLock]).toContain('"leaseOwnerId"=$5 AND "leaseVersion"=$6')
     expect(order[turnLock]).toContain('"leaseExpiresAt">clock_timestamp() FOR UPDATE')
+    expect(order[turnLock]).not.toContain("date_trunc")
     expect(mocks.state.turnLockParams).toEqual([lease.turnId, lease.sessionId, lease.userId, "review-root-1",
-      lease.ownerId, lease.leaseVersion, lease.leaseExpiresAt])
+      lease.ownerId, lease.leaseVersion])
+    expect(mocks.state.rootLockParams).toEqual(["review-root-1", lease.userId, lease.sessionId, lease.turnId, lease.ownerId, lease.leaseExpiresAt])
     expect(mocks.issue).toHaveBeenCalledTimes(1)
     const transactionClient = mocks.fence.mock.calls[0]?.[0]
     expect(mocks.readProof).toHaveBeenCalledWith(transactionClient, {
@@ -188,6 +202,8 @@ describe("issueOrReplayReviewedApplicationReview", () => {
     expect(rootSql).toContain('JOIN "agent_sessions" AS session')
     expect(rootSql).toContain('JOIN "agent_turns" AS turn')
     expect(rootSql).toContain('FOR UPDATE OF root')
+    expect(rootSql).toContain('root."leaseOwner"=$5 AND root."attemptCount"=1')
+    expect(rootSql).toContain('root."leaseExpiresAt">clock_timestamp()')
     expect(rootSql).not.toContain('root."userId"')
     const issue = mocks.issue.mock.calls[0]?.[1] as { projectWait?: boolean; taskId: string; scope: ApprovalScopeInput; payload: unknown }
     expect(issue.projectWait).toBeUndefined()
@@ -258,6 +274,44 @@ describe("issueOrReplayReviewedApplicationReview", () => {
     expect(mocks.issue).toHaveBeenCalledTimes(1)
   })
 
+  it("issues and replays on the locked renewed expiry in the same generation after the original snapshot expired", async () => {
+    const initialExpiry = lease.leaseExpiresAt
+    now = new Date(initialExpiry.getTime() + 1_000)
+    const renewedExpiry = new Date(now.getTime() + 20_000)
+    mocks.state.persistedLease = { ...lease, leaseExpiresAt: renewedExpiry }
+    await expect(issueOrReplayReviewedApplicationReview(input())).resolves.toMatchObject({ status: "issued" })
+    expect(mocks.state.turnLockParams).toEqual([lease.turnId, lease.sessionId, lease.userId, "review-root-1", lease.ownerId, lease.leaseVersion])
+    expect(mocks.state.rootLockParams[5]).toEqual(renewedExpiry)
+    expect(lease.leaseExpiresAt).toEqual(initialExpiry)
+    const decidedAt = persistDecision("approved")
+    const nextRenewedExpiry = new Date(renewedExpiry.getTime() + 10_000)
+    mocks.state.persistedLease = { ...lease, leaseExpiresAt: nextRenewedExpiry }
+    await expect(issueOrReplayReviewedApplicationReview(input({ now: decidedAt }))).resolves.toMatchObject({ status: "approved" })
+    expect(mocks.state.rootLockParams[5]).toEqual(nextRenewedExpiry)
+    expect(mocks.issue).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ["generation", { leaseVersion: 6 }],
+    ["owner", { ownerId: "replacement-worker" }],
+    ["expired deadline", { leaseExpiresAt: new Date("2026-11-21T10:00:00.000Z") }],
+  ] as const)("rejects an obsolete %s according to the locked Turn", async (_case, replacement) => {
+    mocks.state.persistedLease = { ...lease, ...replacement }
+    await expect(issueOrReplayReviewedApplicationReview(input())).resolves.toEqual({ status: "denied" })
+    expect(mocks.state.rootLockParams).toEqual([])
+    expect(mocks.issue).not.toHaveBeenCalled()
+  })
+
+  it("rejects a still-live Root whose deadline belongs to the old snapshot", async () => {
+    const renewedExpiry = new Date(lease.leaseExpiresAt.getTime() + 20_000)
+    mocks.state.persistedLease = { ...lease, leaseExpiresAt: renewedExpiry }
+    mocks.state.persistedRootExpiry = lease.leaseExpiresAt
+    await expect(issueOrReplayReviewedApplicationReview(input())).resolves.toEqual({ status: "denied" })
+    expect(mocks.state.rootLockParams[5]).toEqual(renewedExpiry)
+    expect(mocks.readProof).not.toHaveBeenCalled()
+    expect(mocks.issue).not.toHaveBeenCalled()
+  })
+
   it("denies a changed, still structurally valid proof on an already approved receipt", async () => {
     await expect(issueOrReplayReviewedApplicationReview(input())).resolves.toMatchObject({ status: "issued" })
     const decidedAt = persistDecision("approved")
@@ -290,7 +344,7 @@ describe("issueOrReplayReviewedApplicationReview", () => {
     mocks.state.persistedInput = { intent: { ...intent, sourceTurnId: "different-source" } }
     await expect(issueOrReplayReviewedApplicationReview(input())).resolves.toEqual({ status: "denied" })
     mocks.state.persistedInput = { intent }
-    mocks.state.turnLeaseLive = false
+    mocks.state.turnStatus = "queued"
     await expect(issueOrReplayReviewedApplicationReview(input())).resolves.toEqual({ status: "denied" })
     expect(mocks.readProof).not.toHaveBeenCalled()
     expect(mocks.issue).not.toHaveBeenCalled()

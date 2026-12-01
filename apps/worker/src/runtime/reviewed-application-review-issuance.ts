@@ -32,7 +32,7 @@ export async function issueOrReplayReviewedApplicationReview(input: {
 }): Promise<ReviewedApplicationReviewResult> {
   const { lease } = input
   const now = input.now ?? new Date(), request = parseReviewedApplicationReviewIntent(input.intent)
-  if (!request || request.sourceTurnId === lease.turnId || !validLease(lease, input.rootTaskId, now)) return { status: "denied" }
+  if (!request || request.sourceTurnId === lease.turnId || !hasLeaseIdentity(lease, input.rootTaskId) || !date(now)) return { status: "denied" }
   const approvalId = reviewedApplicationApprovalId(lease.turnId), toolCallId = `review_application:${lease.turnId}`
   const client = await input.pool.connect()
   let open = false
@@ -42,9 +42,11 @@ export async function issueOrReplayReviewedApplicationReview(input: {
     await acquireSourceMaterialFence(client, [lease.userId])
     if (!await lockSession(client, lease)) return await finish(client, "ROLLBACK", { status: "denied" })
     await assertSessionWorkAdmission(client, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId })
-    const revision = await lockReviewTurn(client, lease, input.rootTaskId, request)
-    if (revision === null) return await finish(client, "ROLLBACK", { status: "denied" })
-    if (!await lockLiveRoot(client, lease, input.rootTaskId)) return await finish(client, "ROLLBACK", { status: "denied" })
+    const lockedTurn = await lockReviewTurn(client, lease, input.rootTaskId, request)
+    if (!lockedTurn || !await lockLiveRoot(client, lease, input.rootTaskId, lockedTurn.leaseExpiresAt)) {
+      return await finish(client, "ROLLBACK", { status: "denied" })
+    }
+    const { revision } = lockedTurn
     const priorRows = (await client.query(`SELECT "taskId", "status" FROM "agent_approvals"
       WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "turnId"=$4 LIMIT 2`,
     [approvalId, lease.userId, lease.sessionId, lease.turnId])).rows
@@ -108,23 +110,22 @@ async function lockSession(client: Queryable, lease: TurnLease): Promise<boolean
   return result.rows.length === 1
 }
 async function lockReviewTurn(client: Queryable, lease: TurnLease, rootTaskId: string,
-  intent: ReviewedApplicationReviewIntent): Promise<number | null> {
-  const result = await client.query(`SELECT "rootTaskId", "input", "revision" FROM "agent_turns"
+  intent: ReviewedApplicationReviewIntent): Promise<{ revision: number; leaseExpiresAt: Date } | null> {
+  const result = await client.query(`SELECT "rootTaskId", "input", "revision", "leaseExpiresAt" FROM "agent_turns"
     WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3
       AND "source"='user' AND "executionMode"='canonical_task_graph' AND "status"='in_progress'
       AND "rootTaskId"=$4 AND "leaseOwnerId"=$5 AND "leaseVersion"=$6
-      AND date_trunc('milliseconds',"leaseExpiresAt")=date_trunc('milliseconds',$7::timestamptz)
       AND "leaseExpiresAt">clock_timestamp() FOR UPDATE`,
-  [lease.turnId, lease.sessionId, lease.userId, rootTaskId, lease.ownerId, lease.leaseVersion, lease.leaseExpiresAt])
+  [lease.turnId, lease.sessionId, lease.userId, rootTaskId, lease.ownerId, lease.leaseVersion])
   if (result.rows.length !== 1) return null
   const row = record(result.rows[0]), envelope = record(row?.input)
-  const persisted = parseReviewedApplicationReviewIntent(envelope?.intent)
-  if (!row || row.rootTaskId !== rootTaskId || !Number.isSafeInteger(row.revision) || Number(row.revision) < 0
+  const persisted = parseReviewedApplicationReviewIntent(envelope?.intent), leaseExpiresAt = date(row?.leaseExpiresAt)
+  if (!row || !leaseExpiresAt || row.rootTaskId !== rootTaskId || !Number.isSafeInteger(row.revision) || Number(row.revision) < 0
     || !envelope || ["selectedJobPreparation", "verifiedShortlistSelection", "verificationRequirements"].some(key => Object.hasOwn(envelope, key))
     || !persisted || persisted.sourceTurnId !== intent.sourceTurnId || persisted.jobId !== intent.jobId) return null
-  return Number(row.revision)
+  return { revision: Number(row.revision), leaseExpiresAt }
 }
-async function lockLiveRoot(client: Queryable, lease: TurnLease, rootTaskId: string): Promise<boolean> {
+async function lockLiveRoot(client: Queryable, lease: TurnLease, rootTaskId: string, turnExpiry: Date): Promise<boolean> {
   const result = await client.query(`SELECT root."id", root."status", root."role", root."taskType", root."depth", root."attemptCount", root."leaseOwner",
       root."leaseExpiresAt", root."interruptRequestedAt", root."failureReason", root."completedAt", root."closedAt", root."nextAttemptAt"
     FROM "sub_agent_tasks" AS root
@@ -136,11 +137,11 @@ async function lockLiveRoot(client: Queryable, lease: TurnLease, rootTaskId: str
       AND date_trunc('milliseconds',root."leaseExpiresAt")=date_trunc('milliseconds',$6::timestamptz)
       AND root."leaseExpiresAt">clock_timestamp() AND root."interruptRequestedAt" IS NULL AND root."failureReason" IS NULL
       AND root."completedAt" IS NULL AND root."closedAt" IS NULL AND root."nextAttemptAt" IS NULL FOR UPDATE OF root`,
-  [rootTaskId, lease.userId, lease.sessionId, lease.turnId, lease.ownerId, lease.leaseExpiresAt])
+  [rootTaskId, lease.userId, lease.sessionId, lease.turnId, lease.ownerId, turnExpiry])
   const row = record(result.rows[0])
   return result.rows.length === 1 && row?.id === rootTaskId && row.status === "running" && row.role === "orchestrator"
     && row.taskType === "root" && row.depth === 0 && row.attemptCount === 1 && row.leaseOwner === lease.ownerId
-    && sameMillis(row.leaseExpiresAt, lease.leaseExpiresAt) && row.interruptRequestedAt === null && row.failureReason === null
+    && sameMillis(row.leaseExpiresAt, turnExpiry) && row.interruptRequestedAt === null && row.failureReason === null
     && row.completedAt === null && row.closedAt === null && row.nextAttemptAt === null
 }
 
@@ -186,10 +187,9 @@ export function parseReviewedApplicationReviewIntent(value: unknown): ReviewedAp
     || !text(row.jobId, 256) || !text(row.sourceTurnId, 256)) return null
   return { ...REVIEWED_APPLICATION_REVIEW_INTENT, jobId: row.jobId, sourceTurnId: row.sourceTurnId }
 }
-function validLease(lease: TurnLease, rootTaskId: string, now: Date): boolean {
+function hasLeaseIdentity(lease: TurnLease, rootTaskId: string): boolean {
   return [lease.userId, lease.sessionId, lease.turnId, lease.ownerId, rootTaskId].every(value => text(value, 256))
-    && Number.isSafeInteger(lease.leaseVersion) && lease.leaseVersion > 0 && date(lease.leaseStartedAt) !== null
-    && lease.leaseStartedAt <= now && date(lease.leaseExpiresAt) !== null && lease.leaseExpiresAt > now
+    && Number.isSafeInteger(lease.leaseVersion) && lease.leaseVersion > 0
 }
 export function reviewedApplicationApprovalId(turnId: string): string { return `reviewed-application-review:${turnId}` }
 function bareHash(value: string): string { return value.startsWith("sha256:") ? value.slice(7) : value }

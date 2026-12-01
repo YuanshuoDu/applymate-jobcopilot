@@ -1,15 +1,16 @@
 import { randomUUID } from "node:crypto"
 import { isApprovalHash, type RepositoryJsonValue, type TenantScope } from "@jobcopilot/agent-protocol"
-import type { Pool, PoolClient } from "pg"
+import type { Pool } from "pg"
 import {
   issueOrReplayReviewedApplicationReview, parseReviewedApplicationReviewIntent, reviewedApplicationApprovalId,
   REVIEW_APPLICATION_BODY, REVIEW_APPLICATION_TITLE, type ReviewedApplicationReviewIntent,
 } from "./reviewed-application-review-issuance.js"
 import { readReviewedApplicationReviewBinding } from "./reviewed-application-review-task.js"
-import { createPgInputClaimStore } from "./context/input-claim-store.js"
+import { createPgInputClaimTransaction } from "./context/input-claim-store.js"
 import { executionOwnerFence, type TurnExecutionOwnerFence } from "./execution-owner.js"
 import type { TurnLease } from "./turns/lease.js"
 import { createPgTurnEngineStore } from "./turns/turn-engine-store.js"
+import { turnEngineTenantTransaction, type TurnEngineQueryClient } from "./turns/turn-engine-owner-sql.js"
 import type { TurnEngineOptions, TurnEngineResult, TurnEngineStore } from "./turns/turn-engine-types.js"
 import type { TurnEngineTerminalGuard } from "./turns/turn-engine-terminal-commit.js"
 import { toRepositoryJson } from "./turns/turn-engine-types.js"
@@ -17,6 +18,7 @@ import { verifyCandidateFinal } from "./verifier.js"
 import { finalizeTurn, serializeFinalResponse } from "./finalizer.js"
 
 type Decision = Readonly<{ status: "approved" | "rejected"; approvalId: string; waitItemId: string }>
+type ReviewDecisionScope = { owner: TurnExecutionOwnerFence; intent: ReviewedApplicationReviewIntent; decision: Decision }
 type RecordValue = Record<string, unknown>
 type StoreFactory = (pool: Pool, guard?: TurnEngineTerminalGuard) => TurnEngineStore
 
@@ -62,11 +64,12 @@ export async function runCanonicalReviewedApplicationReviewTurn(input: Canonical
   decision = { status: result.status, approvalId: result.approvalId, waitItemId: result.waitItemId }
 
   const stepId = `${STEP_PREFIX}${owner.turnId}`
-  const rootCheckpoint = await rootInputCheckpoint(input, owner, stepId, now())
+  const rootCheckpoint = await rootInputCheckpoint(input, { owner, intent, decision }, stepId, now())
   if (input.signal.aborted) return CANCELLED
   const step = await store.startStep({ owner, stepId, ordinal: 0, attempt: 1,
     inputThroughSequence: rootCheckpoint.inputThroughSequence, consumedInputIds: rootCheckpoint.consumedInputIds,
     modelProfileSnapshot: toRepositoryJson(input.modelProfileSnapshot), now: now() })
+  if (step.id !== stepId || step.ordinal !== 0) throw new Error("reviewed_application_terminal_step_invalid")
   const stepStarted = await store.appendEvent({ owner, id: eventId(owner.turnId, `step-started:${step.id}`), itemId: null,
     type: "step.started", correlationId: step.id, causationId: start.id, idempotencyKey: `turn:${owner.turnId}:event:step-started:${step.id}`,
     payload: { stepId: step.id, ordinal: step.ordinal, taskId: owner.taskId } })
@@ -77,7 +80,7 @@ export async function runCanonicalReviewedApplicationReviewTurn(input: Canonical
   if (!context.consumedInputIds.includes(input.rootInputId) || context.inputThroughSequence < rootCheckpoint.inputThroughSequence) throw new Error("reviewed_application_root_input_unclaimed")
   const stepCount = step.ordinal + 1, toolCallCount = 0
   const message = decisionMessage(decision.status)
-  await store.updateStep({ owner, stepId: step.id, status: "completed", finishReason: "stop", errorCode: null,
+  if (!rootCheckpoint.completed) await store.updateStep({ owner, stepId: step.id, status: "completed", finishReason: "stop", errorCode: null,
     inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: now() })
   await store.appendEvent({ owner, id: eventId(owner.turnId, `step-completed:${step.id}`), itemId: null, type: "step.completed",
     correlationId: step.id, causationId: stepStarted.id, idempotencyKey: `turn:${owner.turnId}:event:step-completed:${step.id}`,
@@ -96,31 +99,46 @@ export async function runCanonicalReviewedApplicationReviewTurn(input: Canonical
   return { status: "completed", finalItemId, finalText: message, stepCount, toolCallCount }
 }
 
-async function rootInputCheckpoint(input: CanonicalReviewedApplicationReviewTurnInput, owner: TurnExecutionOwnerFence, stepId: string, now: Date) {
-  return createPgInputClaimStore(input.pool, input.scope).withTransaction(async transaction => {
+async function rootInputCheckpoint(input: CanonicalReviewedApplicationReviewTurnInput, proof: ReviewDecisionScope, stepId: string, now: Date) {
+  const { owner } = proof
+  return turnEngineTenantTransaction(input.pool, owner.userId, async client => {
+    const transaction = createPgInputClaimTransaction(client, input.scope)
     const lease = { ownerId: owner.ownerId, leaseVersion: owner.leaseVersion, now }
     const found = await transaction.loadRootInputContext?.({ sessionId: owner.sessionId, turnId: owner.turnId, inputId: input.rootInputId, lease })
     if (!found || found.id !== input.rootInputId || found.userId !== owner.userId || found.sessionId !== owner.sessionId
       || found.targetTurnId !== owner.turnId || found.delivery !== "follow_up") throw new Error("reviewed_application_root_input_unavailable")
+    if (!await resolvedDecisionMatches(client, proof)) throw new Error("reviewed_application_decision_unverified")
+    const completed = await terminalStepCompleted(client, owner, stepId)
     if (found.status !== "consumed") {
-      if ((found.status !== "accepted" && found.status !== "queued") || found.consumedByStepId !== null || found.consumedAt !== null) {
+      if (completed || (found.status !== "accepted" && found.status !== "queued") || found.consumedByStepId !== null || found.consumedAt !== null) {
         throw new Error("reviewed_application_root_input_unavailable")
       }
-      return { inputThroughSequence: found.acceptedSequence, consumedInputIds: [] as readonly string[], mode: "new" as const }
+      return { inputThroughSequence: found.acceptedSequence, consumedInputIds: [] as readonly string[], mode: "new" as const, completed }
     }
     if (found.consumedByStepId !== stepId || found.consumedAt === null) throw new Error("reviewed_application_root_input_unavailable")
     const checkpoint = await transaction.getCheckpoint({ sessionId: owner.sessionId, turnId: owner.turnId, stepId, lease })
     if (checkpoint.inputThroughSequence < found.acceptedSequence || !checkpoint.consumedInputIds.includes(input.rootInputId)) {
       throw new Error("reviewed_application_root_checkpoint_invalid")
     }
-    return { ...checkpoint, mode: "retry" as const }
+    return { ...checkpoint, mode: "retry" as const, completed }
   })
 }
 
-async function verifyDecisionAtCommit(client: PoolClient, terminal: Parameters<TurnEngineTerminalGuard>[1], input: {
-  owner: TurnExecutionOwnerFence; intent: ReviewedApplicationReviewIntent; decision: Decision
-}): Promise<{ ok: true } | { ok: false; blocker: string; feedback: string }> {
-  const { owner, intent, decision } = input, denied = { ok: false as const, blocker: "reviewed_application_decision_unverified", feedback: "The matching user decision receipt was unavailable." }
+async function terminalStepCompleted(client: TurnEngineQueryClient, owner: TurnExecutionOwnerFence, stepId: string): Promise<boolean> {
+  const { rows } = await client.query<RecordValue>(`SELECT "status", "completedAt",
+    ("finishReason"='stop' AND "errorCode" IS NULL AND "inputTokens"=0 AND "outputTokens"=0 AND "estimatedCostUsd"=0) AS "exactCompletion"
+    FROM "agent_steps" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "taskId"=$4 AND "attempt"=1 AND "ordinal"=0`,
+  [stepId, owner.sessionId, owner.turnId, owner.taskId])
+  const row = rows[0]
+  if (!row || (row.status === "streaming" && row.completedAt === null)) return false
+  if (row.status === "completed" && row.exactCompletion === true && timestamp(row.completedAt)) return true
+  throw new Error("reviewed_application_terminal_step_invalid")
+}
+
+async function verifyDecisionAtCommit(
+  client: TurnEngineQueryClient, terminal: Parameters<TurnEngineTerminalGuard>[1], input: ReviewDecisionScope,
+): Promise<{ ok: true } | { ok: false; blocker: string; feedback: string }> {
+  const { owner, decision } = input, denied = { ok: false as const, blocker: "reviewed_application_decision_unverified", feedback: "The matching user decision receipt was unavailable." }
   if (terminal.owner.turnId !== owner.turnId || terminal.owner.sessionId !== owner.sessionId || terminal.owner.userId !== owner.userId
     || terminal.owner.taskId !== owner.taskId || terminal.owner.rootTaskId !== owner.rootTaskId
     || terminal.owner.ownerId !== owner.ownerId || terminal.owner.leaseVersion !== owner.leaseVersion
@@ -128,6 +146,10 @@ async function verifyDecisionAtCommit(client: PoolClient, terminal: Parameters<T
     || terminal.stepCount !== 1 || terminal.toolCallCount !== 0) return denied
   const message = decisionMessage(decision.status)
   if (!finalCopiesMatch(terminal.response, terminal.finalContent, message, `approval:${decision.approvalId}`)) return denied
+  return await resolvedDecisionMatches(client, input) ? { ok: true } : denied
+}
+
+async function resolvedDecisionMatches(client: TurnEngineQueryClient, { owner, intent, decision }: ReviewDecisionScope): Promise<boolean> {
   const receipt = await client.query<RecordValue>(`SELECT approval."id", approval."userId", approval."sessionId", approval."turnId", approval."taskId", approval."jobId",
       approval."type", approval."status", approval."toolCallId", approval."payload", approval."resourceHash", approval."materialHash", approval."answersHash",
       approval."scopeHash", approval."revision", approval."expiresAt", approval."decidedAt", approval."consumedAt",
@@ -142,12 +164,10 @@ async function verifyDecisionAtCommit(client: PoolClient, terminal: Parameters<T
     WHERE approval."id" = $1 AND approval."userId" = $3 AND approval."sessionId" = $4 AND approval."turnId" = $5
       AND approval."jobId" = $6 AND approval."type" = 'review_application' LIMIT 2`,
   [decision.approvalId, decision.waitItemId, owner.userId, owner.sessionId, owner.turnId, intent.jobId])
-  if (receipt.rows.length !== 1 || !approvalWaitMatches(receipt.rows[0]!, owner, intent, decision)) return denied
-  const receiptRow = receipt.rows[0]!, taskId = receiptRow.taskId
-  if (!validId(taskId)) return denied
-  const binding = await readReviewedApplicationReviewBinding(client, taskId, owner.turnId, decision.approvalId)
-  if (!bindingMatches(binding, receiptRow, owner, intent, decision)) return denied
-  return { ok: true }
+  const row = receipt.rows[0]
+  if (receipt.rows.length !== 1 || !row || !approvalWaitMatches(row, owner, intent, decision) || !validId(row.taskId)) return false
+  const binding = await readReviewedApplicationReviewBinding(client, row.taskId, owner.turnId, decision.approvalId)
+  return bindingMatches(binding, row, owner, intent, decision)
 }
 
 function approvalWaitMatches(row: RecordValue, owner: TurnExecutionOwnerFence, intent: ReviewedApplicationReviewIntent, decision: Decision): boolean {
