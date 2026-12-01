@@ -122,27 +122,21 @@ function readAutomationDraft(value: unknown): AutomationDraft | null {
   }
 }
 
-function text(value: unknown) {
-  return typeof value === "string" ? value.trim() : ""
-}
+function text(value: unknown) { return typeof value === "string" ? value.trim() : "" }
 
 function stringList(value: unknown) {
   if (!Array.isArray(value)) return []
   return value.map(item => text(item)).filter(Boolean)
 }
 
-function bool(value: unknown, fallback: boolean) {
-  return typeof value === "boolean" ? value : fallback
-}
+function bool(value: unknown, fallback: boolean) { return typeof value === "boolean" ? value : fallback }
 
 function numberInRange(value: unknown, fallback: number, min: number, max: number) {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback
   return Math.min(max, Math.max(min, Math.round(value)))
 }
 
-function isApprovalDecision(value: string): value is ApprovalDecision {
-  return value === "approved" || value === "rejected" || value === "cancelled" || value === "review"
-}
+function isApprovalDecision(value: string): value is ApprovalDecision { return value === "approved" || value === "rejected" || value === "cancelled" || value === "review" }
 
 function approvalBody(decision: ApprovalDecision) {
   if (decision === "approved") return "Approved the requested action."
