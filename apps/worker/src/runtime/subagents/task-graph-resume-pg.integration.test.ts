@@ -18021,7 +18021,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               return
             }
             if (!dublinRetirementRetryAttempted) {
-              adapterStage = "verify_dublin_retirement_refresh"
+              adapterStage = "verify_dublin_refresh_task_projection"
               const listing = latestToolResult(request, dublinRetirementRecoveryListCallId)
               const dublinList = retirementListTaskDiagnostic(listing, dublinTaskId)
               const berlinList = retirementListTaskDiagnostic(listing, berlinTaskId)
@@ -18040,18 +18040,27 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
                 || dublinList.status !== "running" || berlinList.shape !== "tasks_array"
                 || !["exact", "redacted_only"].includes(berlinList.idMatch) || berlinList.status !== "running"
                 || !dublin?.taskId || dublin.taskId !== dublinTaskId || !berlin?.taskId || berlin.taskId !== berlinTaskId
-                || acceptedPlan?.status !== "accepted" || acceptedBerlin?.taskId !== berlinTaskId
+                || acceptedPlan?.status !== "accepted" || acceptedBerlin?.taskId !== berlinTaskId || acceptedBerlin?.status !== "queued"
                 || typeof freshGraphRevision !== "number" || !Number.isSafeInteger(freshGraphRevision)
+                || acceptedPlan.revision !== freshGraphRevision
                 || fresh.state.currentRevision !== freshGraphRevision || fresh.state.agendaPlanRevision !== freshGraphRevision
-                || fresh.state.unresolvedInputs.length !== 0 || !latestSteerMatches
+                || fresh.state.unresolvedInputs.length !== 0) {
+                throw new Error("Dublin retirement refresh task projection or current graph is invalid")
+              }
+              adapterStage = "verify_dublin_refresh_latest_steer"
+              if (!latestSteerMatches
                 || latestSteer?.resultingRevision !== acceptedPlan.revision
                 || proof.kind !== "confirmed" || proof.acceptedInputId !== acceptedBerlinSteerInputId
                 || proof.acceptedInputSequence.toString() !== acceptedBerlinSteerSequence
-                || proof.locations.length !== 1 || proof.locations[0] !== "berlin"
-                || !messages.includes(confirmationCue) || !requestHasBerlin || !dublinFirstMismatchObserved
-                || dublinMismatchCurrentRevision !== freshGraphRevision) {
-                throw new Error("Dublin retirement refresh did not prove the same live target, current Berlin plan, and latest settled steer")
+                || proof.locations.length !== 1 || proof.locations[0] !== "berlin") {
+                throw new Error("Dublin retirement refresh is missing the latest accepted Berlin steer proof")
               }
+              adapterStage = "verify_dublin_refresh_continuation"
+              if (!secondConfirmationVisible || !requestHasBerlin || !dublinFirstMismatchObserved
+                || dublinMismatchCurrentRevision !== freshGraphRevision) {
+                throw new Error("Dublin retirement refresh lacks the earlier confirmed Berlin plan or exact no-write mismatch")
+              }
+              adapterStage = "verify_dublin_refresh_live_leases"
               const liveTasks = await pool!.query<{ id: string; status: string; role: string; attemptCount: number;
                 leaseOwner: string | null; leaseExpiresAt: Date | null; leaseSegmentStartedAt: Date | null;
                 interruptRequestedAt: Date | null; rootTaskId: string | null; parentTaskId: string | null }>(
@@ -18088,6 +18097,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               dublinRetirementRetryAttempted = true
               dublinRetirementRetryLeaseAtRequestVerified = true
               dublinRetirementRetryExpectedRevision = freshGraphRevision
+              adapterStage = "verify_dublin_retry_capability"
               rootToolsAtBerlinRetirement = request.tools.map(tool => record(tool)?.name).filter((name): name is string => typeof name === "string")
               if (!rootToolsAtBerlinRetirement.includes("agent.retire_superseded_scout")) {
                 throw new Error("Typed Objective Root omitted the scoped retry retirement tool")
