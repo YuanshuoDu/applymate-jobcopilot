@@ -4,10 +4,8 @@ import { matchesApplyTaskSubmitPayload, parseReviewedApplicationFillBrowserStart
 import type { PoolClient } from "pg"
 import { acquireSourceMaterialFence } from "../../db/source-material-fence.js"
 import { readReviewedApplicationSubmitMaterial, readReviewedApplicationSubmitSelection } from "../../db/reviewed-application-submit-material.js"
-import {
-  ApplicationSubmitFenceError, isValidApplicationSubmitTerminalObservation, lockApplicationSubmitFence,
-  matchesExactApplicationSubmitTerminalProof, type ApplicationSubmitIdentity,
-} from "../../queue/application-submit-fence.js"
+import { ApplicationSubmitFenceError, isValidApplicationSubmitTerminalObservation, lockApplicationSubmitFence,
+  matchesExactApplicationSubmitTerminalProof, type ApplicationSubmitIdentity } from "../../queue/application-submit-fence.js"
 import { ApprovalStoreError } from "../approval/types.js"
 import type { TurnLease } from "./lease.js"
 type Row = Record<string, unknown>
@@ -51,28 +49,33 @@ export async function readApprovedFillSettledTerminalProof(
   const identity: ApplicationSubmitIdentity = { ...identityBase, constraintHash }
   try { if (await lockApplicationSubmitFence(client, identity) !== "current") return null }
   catch (error: unknown) { if (error instanceof ApplicationSubmitFenceError) return null; throw error }
-
   const scope = await readLockedScope(client, input, identity)
   if (!scope) return null
   const selection = await readReviewedApplicationSubmitSelection(client, identity)
   if (selection.kind !== "selected") return null
+  const expectedWorkerTaskId = submitWorkerTaskId(identity)
   const fillerEvents = await client.query<Row>(`SELECT "id", "type", "actor", "body", "data", "createdAt" FROM "application_task_events"
-    WHERE "taskId"=$1 AND "type" IN (${EVENT_TYPES.map((_, i) => `$${i + 2}`).join(",")}) LIMIT 12`,
-  [applicationTaskId, ...EVENT_TYPES])
+    WHERE "taskId"=$1 AND "type" IN (${EVENT_TYPES.map((_, i) => `$${i + 6}`).join(",")}) AND (
+      ("type"='reviewed_application_fill_browser_started' AND "data"->>'fillerTaskId'=$2 AND "data"->>'attemptCount'=$3)
+      OR ("type"<>'reviewed_application_fill_browser_started' AND ("data"->>'approvalId'=$4 OR "data"->>'receiptId'=$4 OR "data"->>'workerTaskId'=$5))) LIMIT 12`,
+  [applicationTaskId, scope.fillerTaskId, String(scope.fillerAttemptCount), approvalId, expectedWorkerTaskId, ...EVENT_TYPES])
   const events = exactEventSet(fillerEvents.rows, scope, identity, selection.sourceTurnId)
   if (!events) return null
   const attempts = await client.query<Row>(`SELECT "id", "userId", "jobId", "receiptId", "constraintHash", "artifactHash", "state", "responseRef", "errorCode", "createdAt", "updatedAt"
     FROM "submission_attempt" WHERE "receiptId"=$1 AND "userId"=$2 AND "jobId"=$3 AND "constraintHash"=$4 FOR UPDATE`,
   [approvalId, lease.userId, identity.jobId, constraintHash])
   const attempt = attempts.rows[0]
+  const attemptCreatedAt = date(attempt?.createdAt), attemptUpdatedAt = date(attempt?.updatedAt)
   if (attempts.rows.length !== 1 || !attempt || !validId(attempt.id) || attempt.state !== "submitted"
-    || !validId(attempt.responseRef) || attempt.errorCode !== null || typeof attempt.artifactHash !== "string" || !HEX.test(attempt.artifactHash)) return null
+    || attempt.responseRef !== `application:${applicationTaskId}` || attempt.errorCode !== null || typeof attempt.artifactHash !== "string" || !HEX.test(attempt.artifactHash)
+    || !attemptCreatedAt || !attemptUpdatedAt || attemptCreatedAt > attemptUpdatedAt || attemptUpdatedAt > scope.checkedAt
+    || attempt.receiptId !== approvalId || attempt.constraintHash !== constraintHash || attempt.userId !== lease.userId || attempt.jobId !== identity.jobId) return null
   let approval: AgentApproval | null
   try { approval = await input.approvals.inspectSubmissionInTransaction(client, approvalId, identity, scope.checkedAt) }
   catch (error: unknown) { if (error instanceof ApprovalStoreError && ["approval_not_found", "approval_scope_mismatch", "approval_integrity_error", "approval_expired", "approval_not_approved"].includes(error.code)) return null; throw error }
   if (!approval || approval.status !== "consumed") return null
   const approvalConsumedAt = date(approval.consumedAt), approvalDecidedAt = date(approval.decidedAt)
-  if (!approvalConsumedAt || !approvalDecidedAt || approvalConsumedAt > scope.checkedAt || approvalDecidedAt > approvalConsumedAt
+  if (!approvalConsumedAt || !approvalDecidedAt
     || approval.scopeHash !== constraintHash || approval.scope.userId !== lease.userId || approval.scope.sessionId !== lease.sessionId
     || approval.scope.turnId !== lease.turnId || approval.scope.jobId !== identity.jobId || approval.scope.action !== "submit_application"
     || approval.scope.toolCallId !== `application-submit:${applicationTaskId}` || approval.scope.resourceHash !== attempt.artifactHash
@@ -81,7 +84,7 @@ export async function readApprovedFillSettledTerminalProof(
     approval: { ...approval.scope, payload: approval.payload }, currentSource: false })
   if (!material || material.artifactHash !== attempt.artifactHash || material.artifactHash !== approval.scope.resourceHash) return null
   const outbox = await readPublishedOutbox(client, scope, identity, approvalId)
-  if (!outbox || !matchesEventTimeline(events, attempt, approvalConsumedAt, outbox, scope.checkedAt, identity)) return null
+  if (!outbox || !matchesEventTimeline(events, outbox, scope.checkedAt)) return null
   const start = events.started.data as Row
   const terminal = events.terminal.data as Row
   const sourceProof = events.browser?.proof
@@ -220,16 +223,13 @@ async function readPublishedOutbox(client: PoolClient, scope: Scope, identity: A
     || createdAt > publishedAt || publishedAt > scope.checkedAt) return null
   return { id: outboxId, workerTaskId, publishedAt, createdAt }
 }
-function matchesEventTimeline(events: EventSet, attempt: Row, consumedAt: Date, outbox: Outbox, checkedAt: Date, identity: ApplicationSubmitIdentity): boolean {
-  const attemptCreated = date(attempt.createdAt), attemptUpdated = date(attempt.updatedAt)
-  return !!attemptCreated && !!attemptUpdated && events.queued.createdAt <= outbox.createdAt && outbox.publishedAt <= events.started.createdAt
-    && events.started.createdAt <= consumedAt && consumedAt <= attemptCreated && attemptCreated <= attemptUpdated
-    && attemptUpdated <= events.settled.createdAt && events.settled.createdAt <= events.terminal.createdAt
-    && events.terminal.createdAt <= checkedAt && events.started.parsed.executionId === events.settled.parsed.executionId
+function matchesEventTimeline(events: EventSet, outbox: Outbox, checkedAt: Date): boolean {
+  return events.started.createdAt <= events.settled.createdAt && events.settled.createdAt <= events.terminal.createdAt
+    && events.started.parsed.executionId === events.settled.parsed.executionId
     && events.started.parsed.workerTaskId === outbox.workerTaskId && events.terminal.parsed.workerTaskId === outbox.workerTaskId
-    && events.queued.parsed.workerTaskId === outbox.workerTaskId && attempt.receiptId === identity.approvalId
-    && attempt.constraintHash === identity.constraintHash && attempt.userId === identity.userId && attempt.jobId === identity.jobId
+    && events.queued.parsed.workerTaskId === outbox.workerTaskId && events.terminal.createdAt <= checkedAt
 }
+function submitWorkerTaskId(identity: ApplicationSubmitIdentity): string { return `apply-submit-${createHash("sha256").update(JSON.stringify([identity.applicationTaskId, identity.fillTurnId, identity.approvalId])).digest("hex")}` }
 function matchesSubmitPayloadKeys(value: Row): boolean {
   const keys = ["applicationTaskId", "jobId", "userId", "applyUrl", "personaId", "resumePath", "operation", "sessionId", "fillTurnId", "receiptId", "constraintHash"]
   if (Object.hasOwn(value, "coverLetterPath")) keys.push("coverLetterPath")

@@ -24,9 +24,9 @@ const ids = { rootTaskId, applicationTaskId, approvalId, jobId, fillerTaskId: "f
 const hashes = { constraint: "c".repeat(64), resource: "a".repeat(64), material: "b".repeat(64), answers: "d".repeat(64) }
 const times = {
   browser: new Date("2026-12-01T09:58:00.000Z"), queued: new Date("2026-12-01T10:00:00.000Z"),
-  outbox: new Date("2026-12-01T10:00:00.000Z"), published: new Date("2026-12-01T10:01:00.000Z"),
+  outbox: new Date("2026-12-01T10:00:00.000Z"), published: new Date("2026-12-01T10:03:00.000Z"),
   started: new Date("2026-12-01T10:02:00.000Z"), decided: new Date("2026-12-01T09:50:00.000Z"),
-  consumed: new Date("2026-12-01T10:03:00.000Z"), attemptCreated: new Date("2026-12-01T10:04:00.000Z"),
+  consumed: new Date("2026-12-01T10:01:30.000Z"), attemptCreated: new Date("2026-12-01T10:01:45.000Z"),
   attemptUpdated: new Date("2026-12-01T10:05:00.000Z"), settled: new Date("2026-12-01T10:06:00.000Z"),
   terminal: new Date("2026-12-01T10:07:00.000Z"),
 }
@@ -62,7 +62,7 @@ const approval = (status: "consumed" | "approved" = "consumed") => ({ id: ids.ap
   payload: { applicationTaskId: ids.applicationTaskId, jobId: ids.jobId }, decidedAt: times.decided,
   consumedAt: status === "consumed" ? times.consumed : null })
 const attempt = () => ({ id: "attempt-a", userId: lease.userId, jobId: ids.jobId, receiptId: ids.approvalId,
-  constraintHash: hashes.constraint, artifactHash: hashes.resource, state: "submitted", responseRef: "confirmation-a",
+  constraintHash: hashes.constraint, artifactHash: hashes.resource, state: "submitted", responseRef: `application:${applicationTaskId}`,
   errorCode: null, createdAt: times.attemptCreated, updatedAt: times.attemptUpdated })
 const outboxPayload = () => ({ applicationTaskId: ids.applicationTaskId, userId: lease.userId, jobId: ids.jobId,
   sessionId: lease.sessionId, fillTurnId: lease.turnId, receiptId: ids.approvalId, constraintHash: hashes.constraint,
@@ -73,7 +73,7 @@ const outbox = () => ({ id: ids.outboxId, topic: "application.submit.dispatch", 
   idempotencyKey: `application-submit:${dispatchDigest}`, payload: outboxPayload(), publishedAt: times.published, createdAt: times.outbox, attemptCount: 1 })
 
 function fixture(options: { events?: Record<string, unknown>[]; approval?: ReturnType<typeof approval> | null; attempt?: Record<string, unknown>; outbox?: Record<string, unknown>; turn?: Record<string, unknown>; task?: Record<string, unknown>; failAt?: string } = {}) {
-  const calls: string[] = [], order: string[] = []
+  const calls: string[] = [], order: string[] = [], eventQueries: Array<{ sql: string; params: unknown[] }> = []
   const taskHint = { id: ids.applicationTaskId, userId: lease.userId, jobId: ids.jobId, sessionId: lease.sessionId,
     fillTurnId: lease.turnId, fillTurnSessionId: lease.sessionId, fillTurnUserId: lease.userId }
   const taskState = { ...taskHint, workerTaskId: ids.workerTaskId, status: "submitted", checkpoint: "submission_verified",
@@ -86,7 +86,7 @@ function fixture(options: { events?: Record<string, unknown>[]; approval?: Retur
     rootTaskId: ids.rootTaskId, leaseOwnerId: lease.ownerId, leaseVersion: lease.leaseVersion,
     leaseStartedAt: lease.leaseStartedAt, leaseExpiresAt: lease.leaseExpiresAt, sessionStatus: "running",
     checkedAt, notStopped: true, notPaused: true, ...options.turn }
-  const values = vi.fn(async (sql: string, _params?: unknown[]) => {
+  const values = vi.fn(async (sql: string, params?: unknown[]) => {
     calls.push(sql)
     if (options.failAt && sql.includes(options.failAt)) throw new Error("database read failed")
     if (sql.includes("FROM \"agent_sessions\" WHERE")) return { rows: [{ id: lease.sessionId }] }
@@ -103,7 +103,16 @@ function fixture(options: { events?: Record<string, unknown>[]; approval?: Retur
     if (sql.includes("WITH wall_clock AS MATERIALIZED")) return { rows: [turn] }
     if (sql.includes("FROM \"sub_agent_tasks\" AS root")) return { rows: [root] }
     if (sql.includes("FROM \"sub_agent_tasks\"")) return { rows: [{ id: ids.fillerTaskId, attemptCount: 2 }] }
-    if (sql.includes("FROM \"application_task_events\"")) return { rows: options.events ?? events() }
+    if (sql.includes("FROM \"application_task_events\"")) {
+      eventQueries.push({ sql, params: params ?? [] })
+      const currentEvents = options.events ?? events()
+      return { rows: currentEvents.filter(row => {
+        const data = row.data as Record<string, unknown>
+        return row.type === "reviewed_application_fill_browser_started"
+          ? data.fillerTaskId === params?.[1] && String(data.attemptCount) === params?.[2]
+          : data.approvalId === params?.[3] || data.receiptId === params?.[3] || data.workerTaskId === params?.[4]
+      }) }
+    }
     if (sql.includes("FROM \"agent_outbox\"")) return { rows: [options.outbox ?? outbox()] }
     throw new Error("unexpected SQL read")
   })
@@ -112,7 +121,7 @@ function fixture(options: { events?: Record<string, unknown>[]; approval?: Retur
   mocks.sourceFence.mockImplementation(async () => { order.push("source") })
   mocks.selection.mockResolvedValue({ kind: "selected", sourceTurnId: "source-turn" })
   mocks.material.mockImplementation(async () => { order.push("historical-material"); return { artifactHash: hashes.resource } })
-  return { client, calls, order, approvals, read: () => readApprovedFillSettledTerminalProof(client, { lease, ...ids, approvals }) }
+  return { client, calls, order, eventQueries, approvals, read: () => readApprovedFillSettledTerminalProof(client, { lease, ...ids, approvals }) }
 }
 
 beforeEach(() => { vi.clearAllMocks() })
@@ -129,6 +138,11 @@ describe("approved Fill settled terminal proof", () => {
     expect(test.calls.every(sql => !/^\s*(INSERT|UPDATE|DELETE)\b/i.test(sql))).toBe(true)
     expect(mocks.sourceFence).toHaveBeenCalledWith(test.client, [lease.userId])
     expect(mocks.material).toHaveBeenCalledWith(expect.objectContaining({ client: test.client, sourceTurnId: "source-turn", currentSource: false }))
+    expect(test.eventQueries[0]?.sql).toContain("\"data\"->>'approvalId'=$4")
+    expect(test.eventQueries[0]?.sql).toContain("\"data\"->>'workerTaskId'=$5")
+    expect(test.eventQueries[0]?.sql).toContain("\"data\"->>'attemptCount'=$3")
+    expect(test.eventQueries[0]?.params.slice(0, 5)).toEqual([ids.applicationTaskId, ids.fillerTaskId, "2", ids.approvalId, ids.workerTaskId])
+    expect(test.eventQueries[0]?.sql).toContain("LIMIT 12")
     const locks = [
       test.calls.findIndex(sql => sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")),
       test.calls.findIndex(sql => sql.includes('FROM "agent_turns" WHERE') && sql.includes("FOR UPDATE")),
@@ -151,6 +165,24 @@ describe("approved Fill settled terminal proof", () => {
   ])("fails closed on %s", async (_label, change) => {
     const test = fixture({ events: change() })
     await expect(test.read()).resolves.toBeNull()
+  })
+
+  it("ignores a prior completed attempt with disjoint Fill, worker, and approval identities", async () => {
+    const prior = events().map(row => ({ ...row, id: `prior-${row.id}`, data: {
+      ...(row.data as Record<string, unknown>), fillTurnId: "prior-fill", workerTaskId: "prior-worker",
+      approvalId: "prior-approval", receiptId: "prior-approval", fillerTaskId: "prior-filler", attemptCount: 1,
+    } }))
+    await expect(fixture({ events: [...prior, ...events()] }).read()).resolves.not.toBeNull()
+  })
+
+  it("accepts queue delivery before outbox acknowledgement and skewed approval timestamps", async () => {
+    const skewedApproval = { ...approval(), decidedAt: new Date("2026-12-01T12:00:01.000Z"),
+      consumedAt: new Date("2026-12-01T12:00:02.000Z") }
+    await expect(fixture({ approval: skewedApproval, outbox: outbox() }).read()).resolves.not.toBeNull()
+  })
+
+  it("requires the native provider confirmation to identify this exact ApplicationTask", async () => {
+    await expect(fixture({ attempt: { ...attempt(), responseRef: "application:another-task" } }).read()).resolves.toBeNull()
   })
 
   it("rejects an approved but unconsumed receipt and a mismatched outbox identity", async () => {
