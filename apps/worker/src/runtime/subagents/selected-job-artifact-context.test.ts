@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest"
 
 import { computeArtifactSourceDigest, InMemoryArtifactToolStore } from "../tools/artifact-tools.js"
-import { bindSelectedJobReadInput, loadSelectedJobArtifactContext, readSelectedJobSourceDigestWithClient, selectedJobToolAllowed } from "./selected-job-artifact-context.js"
+import { bindSelectedJobReadInput, loadSelectedJobArtifactContext, readSelectedJobSourceDigestWithClient,
+  SelectedJobSourceReadUnavailableError, selectedJobToolAllowed } from "./selected-job-artifact-context.js"
 import { resolveCoverLetterBase } from "./selected-job-artifact-context.js"
 
 type PersonaFactFixture = {
@@ -15,11 +16,13 @@ type PersonaFactFixture = {
   allowedUses: string[]
 }
 
-function pool(options: { job?: boolean; resume?: boolean; resumeName?: string; personaFacts?: PersonaFactFixture[]; busyUser?: boolean } = {}) {
+function pool(options: { job?: boolean; resume?: boolean; resumeName?: string; personaFacts?: PersonaFactFixture[];
+  busyUser?: boolean; queryFailureAt?: number } = {}) {
   const calls: Array<{ sql: string; values: readonly unknown[] }> = []
   const client = {
     query: vi.fn(async (sql: string, values: readonly unknown[] = []) => {
       calls.push({ sql, values })
+      if (options.queryFailureAt === calls.length) throw Object.assign(new Error("PRIVATE_SOURCE_QUERY_FAILURE"), { code: "08006" })
       if (sql.includes("FOR UPDATE NOWAIT")) {
         if (options.busyUser) throw Object.assign(new Error("could not obtain lock on row"), { code: "55P03" })
         return { rows: [{ id: "user-1" }] }
@@ -85,6 +88,28 @@ describe("loadSelectedJobArtifactContext", () => {
     expect(client.calls).toHaveLength(1)
     expect(client.calls[0]?.sql).toContain('FROM "User"')
     expect(client.calls[0]?.sql).toContain("FOR UPDATE NOWAIT")
+  })
+
+  it.each([1, 5])("exposes rejected source query %i only for retry-aware callers", async queryFailureAt => {
+    const client = pool({ queryFailureAt })
+    const error = await readSelectedJobSourceDigestWithClient(client as never, "user-1", "job-1", { throwOnQueryFailure: true })
+      .then(() => undefined, reason => reason)
+
+    expect(error).toBeInstanceOf(SelectedJobSourceReadUnavailableError)
+    expect(error).toMatchObject({ code: "selected_job_source_read_unavailable" })
+    expect(String(error)).not.toContain("PRIVATE_SOURCE_QUERY_FAILURE")
+    expect(client.calls[0]?.sql).toContain('FROM "User"')
+    if (queryFailureAt === 5) expect(client.calls.slice(0, 4).map(call => call.sql.includes('FROM "User"') ? "User"
+      : call.sql.includes('FROM "Job"') ? "Job" : call.sql.includes('FROM "Resume"') ? "Resume" : "persona_facts")).toEqual([
+      "User", "Job", "Resume", "persona_facts",
+    ])
+  })
+
+  it("keeps absent and invalid source evidence definitive with retry-aware reads", async () => {
+    await expect(readSelectedJobSourceDigestWithClient(pool({ job: false }) as never, "user-1", "job-1",
+      { throwOnQueryFailure: true })).resolves.toBeNull()
+    await expect(readSelectedJobSourceDigestWithClient(pool({ resume: false }) as never, "user-1", "job-1",
+      { throwOnQueryFailure: true })).resolves.toBeNull()
   })
 
   it("loads only owner-scoped job, base resume and cover-letter-approved persona evidence", async () => {

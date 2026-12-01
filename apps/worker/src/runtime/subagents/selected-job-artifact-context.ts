@@ -15,6 +15,12 @@ export type SelectedJobArtifactContextBundle = Readonly<{
   baseResumeId: string
   transientSources: readonly ArtifactSourceMaterial[]
 }>
+export type SelectedJobSourceDigestReadOptions = Readonly<{ throwOnQueryFailure?: true }>
+
+export class SelectedJobSourceReadUnavailableError extends Error {
+  readonly code = "selected_job_source_read_unavailable"
+  constructor() { super("Selected Job source could not be read"); this.name = "SelectedJobSourceReadUnavailableError" }
+}
 
 const SELECTED_JOB_READ_TOOLS = new Set(["jobs.get", "persona.retrieve", "resume.get_base"])
 const SELECTED_JOB_PRIVATE_PLACEHOLDER = "[Private selected-job response withheld]"
@@ -171,12 +177,38 @@ export async function readSelectedJobSourceDigestWithClient(
   client: Pick<pg.PoolClient, "query">,
   userId: string,
   jobId: string,
+  options?: SelectedJobSourceDigestReadOptions,
 ): Promise<string | null> {
+  const queryFailure = { observed: false }
+  const readClient = options?.throwOnQueryFailure ? trackQueryFailures(client, queryFailure) : client
   try {
-    if (!await lockSelectedJobSourceRows(client, userId, jobId)) return null
-    return (await loadSelectedJobArtifactContext(client, userId, jobId)).preparation.sourceDigest
+    if (!await lockSelectedJobSourceRows(readClient, userId, jobId)) return null
+    const digest = (await loadSelectedJobArtifactContext(readClient, userId, jobId)).preparation.sourceDigest
+    if (options?.throwOnQueryFailure && queryFailure.observed) throw new SelectedJobSourceReadUnavailableError()
+    return digest
   }
-  catch { return null }
+  catch {
+    if (options?.throwOnQueryFailure && queryFailure.observed) throw new SelectedJobSourceReadUnavailableError()
+    return null
+  }
+}
+
+function trackQueryFailures<T extends Pick<pg.PoolClient, "query">>(client: T, state: { observed: boolean }): T {
+  return new Proxy(client, { get(target, property, receiver) {
+    const method = Reflect.get(target, property, receiver) as unknown
+    if (property !== "query" || typeof method !== "function") return method
+    return (...args: unknown[]) => {
+      try {
+        return Promise.resolve(Reflect.apply(method, target, args)).catch(error => {
+          state.observed = true
+          throw error
+        })
+      } catch (error: unknown) {
+        state.observed = true
+        throw error
+      }
+    }
+  } })
 }
 
 async function lockSelectedJobSourceRows(

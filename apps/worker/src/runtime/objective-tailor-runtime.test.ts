@@ -23,7 +23,8 @@ const deps = vi.hoisted(() => ({
   finalize: vi.fn<SelectedJobArtifactFinalizationGuard>(),
   draft: vi.fn<(_client: PoolClient, _scope: unknown) => Promise<AgentArtifactDraftHead | null>>(),
   review: vi.fn(async (_client: PoolClient, scope: AgentArtifactReviewReceiptScope) => ({ ...scope, toolCallId: "review-call-1" })),
-  digest: vi.fn<(_client: PoolClient, _userId: string, _jobId: string) => Promise<string | null>>(),
+  digest: vi.fn<(_client: PoolClient, _userId: string, _jobId: string,
+    _options?: { throwOnQueryFailure?: true }) => Promise<string | null>>(),
 }))
 vi.mock("./subagents/task-graph-pg-state.js", () => ({
   lockTaskGraphScope: deps.lock, loadTaskGraph: deps.load, currentTaskGraph: deps.graph,
@@ -207,6 +208,25 @@ describe("createCanonicalObjectiveTailorRuntime", () => {
     await expect(runtime.finalize(client)).resolves.toMatchObject({ ok: false })
     await expect(runtime.complete()).resolves.toEqual({ ok: true })
     await expect(runtime.finalize(client)).resolves.toEqual({ ok: true })
+  })
+
+  it.each(["candidate", "terminal"] as const)("opts into query-failure reporting for Objective source reads at %s", async phase => {
+    await useVerifiedPair()
+    const runtime = createCanonicalObjectiveTailorRuntime({ pool, lease, root, commandPort })
+    if (phase === "terminal") await expect(runtime.complete()).resolves.toEqual({ ok: true })
+    deps.digest.mockRejectedValueOnce(Object.assign(new Error("Selected Job source could not be read"), {
+      code: "selected_job_source_read_unavailable",
+    }))
+
+    const retry = await (phase === "candidate" ? runtime.complete() : runtime.finalize(client)).catch(error => error)
+    expect(retry).toBeInstanceOf(TurnStateRefreshRetryError)
+    expect(String(retry)).not.toContain("Selected Job source could not be read")
+    expect(deps.digest).toHaveBeenLastCalledWith(client, "user-1", "job-1", { throwOnQueryFailure: true })
+    if (phase === "candidate") {
+      expect(query).toHaveBeenCalledWith("ROLLBACK")
+      expect(query).not.toHaveBeenCalledWith("COMMIT")
+      expect(release).toHaveBeenCalledOnce()
+    }
   })
 
   it("blocks a changed pair, a newly appeared pair after absence, and an invalid binding", async () => {

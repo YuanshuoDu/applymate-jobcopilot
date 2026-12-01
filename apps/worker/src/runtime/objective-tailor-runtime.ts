@@ -103,7 +103,8 @@ export function createCanonicalObjectiveTailorRuntime(input: Input): Readonly<{
         commandPort: graphReader(graph), lease: input.lease, root: input.root,
         selectedJobId: binding.witness.candidate.jobId,
         readCurrentDraftHead: headScope => read(() => findCurrentDraftHeadWithClient(txClient, headScope)),
-        readCurrentSourceDigest: () => read(() => readSelectedJobSourceDigestWithClient(txClient, input.lease.userId, binding.witness.candidate.jobId)),
+        readCurrentSourceDigest: () => read(() => readSelectedJobSourceDigestWithClient(txClient, input.lease.userId,
+          binding.witness.candidate.jobId, { throwOnQueryFailure: true })),
         readCurrentReviewReceipt: reviewScope => read(() => findReviewReceiptWithClient(txClient, reviewScope)),
       }))
       if (!gate.ok) return undefined
@@ -151,7 +152,8 @@ export function createCanonicalObjectiveTailorRuntime(input: Input): Readonly<{
           client, commandPort: terminalPort, lease: input.lease, root: input.root,
           selectedJobId: prior.witness.candidate.jobId, acceptedGraphWitness: prior.graphWitness,
           readCurrentDraftHead: (queryClient, headScope) => read(() => findCurrentDraftHeadWithClient(queryClient, headScope)),
-          readCurrentSourceDigest: (queryClient, source) => read(() => readSelectedJobSourceDigestWithClient(queryClient, source.userId, source.jobId)),
+          readCurrentSourceDigest: (queryClient, source) => read(() => readSelectedJobSourceDigestWithClient(queryClient,
+            source.userId, source.jobId, { throwOnQueryFailure: true })),
           readCurrentReviewReceipt: (queryClient, reviewScope) => read(() => findReviewReceiptWithClient(queryClient, reviewScope)),
         }))
       } catch (error: unknown) {
