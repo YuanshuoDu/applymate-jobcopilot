@@ -21,7 +21,11 @@ export interface AgentTaskWaitDetailsCardProps {
 const ACTIVE_PARENT_STATUSES = new Set(['queued', 'running', 'retrying', 'waiting', 'waiting_for_user'])
 
 export function isEligibleWaitParent(task: ChildWorkerTask): boolean {
-  return Boolean(task.rootTaskId && task.parentTaskId && task.id !== task.rootTaskId && ACTIVE_PARENT_STATUSES.has(task.status))
+  if (!task.rootTaskId) return false
+  if (task.id === task.rootTaskId) {
+    return task.status === 'waiting' && task.parentTaskId === null && task.role === 'orchestrator' && task.taskType === 'root'
+  }
+  return Boolean(task.parentTaskId && ACTIVE_PARENT_STATUSES.has(task.status))
 }
 
 export function AgentTaskWaitDetailsCard(props: AgentTaskWaitDetailsCardProps) {

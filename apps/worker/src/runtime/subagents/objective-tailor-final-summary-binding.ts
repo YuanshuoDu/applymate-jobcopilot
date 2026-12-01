@@ -9,7 +9,7 @@ import { parseObjectiveTailorCorrectionProof } from "./objective-tailor-correcti
 import { canonicalTaskGraphJson, parseTaskGraphSnapshot, taskGraphItemId } from "./task-graph-snapshot.js"
 import type { LoadedGraph } from "./task-graph-pg-state.js"
 import type { TaskGraphFinalSummaryBinding } from "./task-graph-final-summary-binding.js"
-import { validateObjectiveSourceBinding } from "./task-graph-follow-up-validation.js"
+import { validateTaskGraphFollowUpBinding } from "./task-graph-follow-up-validation.js"
 
 type OrdinarySummaryBuilder = (loaded: LoadedGraph, historical?: ReadonlySet<number>, resolved?: ReadonlySet<string>) => TaskGraphFinalSummaryBinding | null
 
@@ -95,17 +95,17 @@ export function hasObjectiveTailorFinalOutcome(value: unknown): boolean {
   const row = record(value)
   return Boolean(row && Object.hasOwn(row, "objectiveTailorFinalOutcome"))
 }
-
 export function readBoundObjectiveTailorFinalOutcome(value: unknown): ObjectiveTailorFinalOutcomeProjection | null {
   const row = record(value)
   if (!row || !Object.hasOwn(row, "objectiveTailorFinalOutcome")) return null
   try {
     const descriptor = Object.getOwnPropertyDescriptor(row, "objectiveTailorFinalOutcome")
     const outcome = descriptor?.enumerable && "value" in descriptor ? parseObjectiveTailorFinalOutcome(descriptor.value) : null
-    const members = row.members
-    if (!outcome || !validateObjectiveSourceBinding(row) || row.graphRevision !== outcome.graphRevision || row.summary && record(row.summary)?.graphRevision !== outcome.graphRevision
-      || typeof row.rootTaskId !== "string" || !row.rootTaskId.trim()
-      || typeof row.graphItemId !== "string" || row.graphItemId !== taskGraphItemId(row.rootTaskId) || !dense(members, 8) || members.length !== outcome.sourceNodeCount) return null
+    const { rootTaskId, graphItemId, graphRevision, members, summary } = row
+    if (!outcome || !validateTaskGraphFollowUpBinding({ rootTaskId, graphItemId, graphRevision, members, summary })
+      || graphRevision !== outcome.graphRevision || summary && record(summary)?.graphRevision !== outcome.graphRevision
+      || typeof rootTaskId !== "string" || !rootTaskId.trim() || graphItemId !== taskGraphItemId(rootTaskId)
+      || !dense(members, 8) || members.length !== outcome.sourceNodeCount) return null
     const taskIds = new Set<string>()
     for (let index = 0; index < members.length; index += 1) {
       const member = record(members[index])

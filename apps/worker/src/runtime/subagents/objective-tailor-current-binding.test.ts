@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
@@ -6,6 +7,8 @@ import { taskGraphItemId, parseTaskGraphSnapshot, taskGraphState } from "./task-
 import { bindObjectiveTailorCandidateWitness, makeObjectiveTailorCandidateSelection } from "./objective-tailor-witness.js"
 import { objectiveTailorNodeKeysForCandidate, objectiveTailorPlan } from "./objective-task-graph-child-authority.js"
 import { readCurrentObjectiveTailorBinding } from "./objective-tailor-current-binding.js"
+import { materializeTaskGraphDependencyContext } from "./task-graph-dependency-context-projection.js"
+import { taskGraphResultDigest, TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-pg-verification.js"
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
 
 const mocks = vi.hoisted(() => ({ revalidate: vi.fn(), materialize: vi.fn() }))
@@ -72,6 +75,55 @@ describe("current Objective tailor binding", () => {
     const result = await readCurrentObjectiveTailorBinding(client as never, scope, loaded)
     expect(result).toEqual({ status: "bound", witness, writerTaskId: "writer-task", reviewerTaskId: "reviewer-task" })
     expect(mocks.revalidate).toHaveBeenCalledWith(client, scope, loaded, witness)
+  })
+
+  it("retains the exact originating Analyst relation when rebuilding dependency evidence", async () => {
+    const { client, loaded } = fixture(), original = loaded.snapshot!.nodes.find(node => node.key === "analyst-node")!
+    const repairOf = { graphRootTaskId: scope.rootTaskId, nodeKey: "analyst-origin", taskId: "analyst-origin-task", criterionIds: ["membership"] }
+    const nodes = loaded.snapshot!.nodes.flatMap(node => node.key === original.key
+      ? [{ ...original, key: "analyst-origin", taskId: "analyst-origin-task", goal: "Original analysis" }, { ...original, repairOf }]
+      : [node])
+    const snapshot = parseTaskGraphSnapshot({ ...loaded.snapshot!, nodes })
+    const statuses = new Map(snapshot.nodes.map(node => {
+      const current = loaded.state!.nodes.find(item => item.taskId === node.taskId)
+      return [node.taskId, { status: node.key === "analyst-origin" ? "failed" as const : current!.status,
+        failureReason: node.key === "analyst-origin" ? "task_graph_verification_failed" : current!.failureReason ?? null }] as const
+    }))
+    const tasks = new Map(loaded.tasks).set("analyst-origin-task", { ...loaded.tasks.get("analyst-task")!, id: "analyst-origin-task",
+      status: "failed" as const, failureReason: "task_graph_verification_failed" })
+    const repaired: LoadedGraph = { ...loaded, item: { ...loaded.item!, content: snapshot }, snapshot, tasks,
+      state: taskGraphState(snapshot, 5, statuses, []) }
+    expect(await readCurrentObjectiveTailorBinding(client as never, scope, repaired)).toMatchObject({ status: "bound" })
+    const dependencies = mocks.materialize.mock.calls[0]?.[3] as Array<Record<string, unknown>>
+    expect(dependencies[0]?.repairOf).toEqual(repairOf)
+  })
+
+  it("rebuilds the same Writer context from a near-limit Analyst after current proof validation", async () => {
+    const { client, loaded, rows } = fixture()
+    const node = loaded.snapshot!.nodes.find(item => item.key === "analyst-node")!
+    const task = loaded.tasks.get(node.taskId)!
+    const roleResult = { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed", summary: "",
+      findings: [{ jobId, score: 8, evidenceIds: ["read-evidence"] }],
+      evidence: [{ id: "read-evidence", kind: "job", ref: jobId, source: "greenhouse" }] }
+    roleResult.summary = "x".repeat(8098 - Buffer.byteLength(JSON.stringify(roleResult), "utf8"))
+    const result = { finalItemId: "final", finalText: JSON.stringify(roleResult), status: "completed", stepCount: 2, toolCallCount: 1,
+      structuredResult: roleResult, taskGraphVerificationReport: { verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: "passed",
+        reasonCode: "criteria_met", criteria: [{ criterionId: "membership", status: "passed", reasonCode: "criteria_met" }],
+        evidenceDigest: "a".repeat(64), resultDigest: taskGraphResultDigest(roleResult) } }
+    expect(Buffer.byteLength(JSON.stringify(result), "utf8")).toBeGreaterThan(16 * 1024)
+    const templateContext = objectiveTailorPlan(witness)!.templates.cover_letter_writer!.context
+    // The projected context is identical when the stored display copy is short enough for the old source cap.
+    rows[0]!.context = materializeTaskGraphDependencyContext(templateContext, scope, ["analyst-node"], [{
+      ...scope, key: node.key, taskId: task.id, status: task.status, role: task.role, expectedOutputSchema: task.expectedOutputSchema,
+      verificationDisposition: node.verificationDisposition, verification: node.verification, result: { ...result, finalText: "" },
+    }])
+    mocks.materialize.mockImplementationOnce(materializeTaskGraphDependencyContext)
+    const current = { ...loaded, tasks: new Map(loaded.tasks).set(task.id, { ...task, result }) }
+
+    await expect(readCurrentObjectiveTailorBinding(client as never, scope, current)).resolves.toMatchObject({ status: "bound", witness })
+    expect(mocks.materialize).toHaveBeenCalledWith(templateContext, scope, ["analyst-node"],
+      [expect.objectContaining({ result })], { verifiedObjectiveTailorAnalystKeys: witness.sourceAnalystKeys })
+    expect(mocks.revalidate.mock.invocationCallOrder[0]).toBeLessThan(mocks.materialize.mock.invocationCallOrder[0]!)
   })
 
   it("returns absent for an ordinary legacy graph with no Objective markers", async () => {
@@ -151,5 +203,6 @@ describe("current Objective tailor binding", () => {
       : { rows: [{ input: { intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, source: "user", executionMode: "canonical_task_graph", rootTaskId: scope.rootTaskId }], rowCount: 1 })
     mocks.revalidate.mockResolvedValue(undefined)
     expect(await readCurrentObjectiveTailorBinding(client as never, scope, loaded)).toEqual({ status: "invalid" })
+    expect(mocks.materialize).not.toHaveBeenCalled()
   })
 })

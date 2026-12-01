@@ -6,7 +6,7 @@ import { createHarnessModelRuntime, type HarnessModelRuntime } from "./harness-m
 import { createPgInputClaimStore } from "./context/input-claim-store.js"
 import { createCanonicalTurnContextBuilder } from "./canonical-turn-context-builder.js"
 import { type ToolLifecycleSink, type ToolRouter } from "./tools/index.js"
-import type { TaskGraphCommandPort, TaskGraphTaskTemplate } from "./subagents/task-graph-command-port.js"
+import type { ObjectiveTailorWaveCommandPort, TaskGraphTaskTemplate } from "./subagents/task-graph-command-port.js"
 import type { RuntimeToolDefinition, ToolIdempotency } from "./tools/types.js"
 import { createPgTurnEngineStore } from "./turns/turn-engine-store.js"
 import { createToolRouterExecutor } from "./turns/turn-engine-helpers.js"
@@ -41,7 +41,7 @@ import { createCanonicalScheduledDraftRuntime } from "./scheduled-draft-runtime.
 import { type ScheduledAutomationPipelineBridgeResult, type ScheduledAutomationPipelineBridgeScope } from "./subagents/scheduled-automation-pipeline-bridge.js"
 import { type ScheduledPipelineCandidateStore } from "./subagents/scheduled-pipeline-candidate-store.js"
 import { createCanonicalTurnScheduledPipeline } from "./canonical-turn-scheduled-pipeline.js"
-import { prepareCanonicalTurnSetup, taskGraphDenialCheckpointReader, turnStoreForInteractiveDiscovery } from "./canonical-turn-runtime-turn-setup.js"
+import { prepareCanonicalTurnSetup, record, taskGraphDenialCheckpointReader, turnStoreForInteractiveDiscovery } from "./canonical-turn-runtime-turn-setup.js"
 import { createCanonicalSelectedJobBatchRuntime, prepareCanonicalSelectedJobBatchRuntime, scopeSelectedJobBatchRootState } from "./canonical-selected-job-batch-runtime.js"
 import { createCanonicalObjectiveTailorRuntime } from "./objective-tailor-runtime.js"
 import type { TurnEngineQueryClient } from "./turns/turn-engine-owner-sql.js"
@@ -61,7 +61,7 @@ export type CanonicalTurnRuntimeOptions = {
   readonly modelRuntimeFactory?: (input: { userId: string; config?: AiConfig; state: Omit<CanonicalTurnState, "turnInput"> }) => Promise<HarnessModelRuntime> | HarnessModelRuntime
   readonly authorizeUsage?: UsageAuthorizer
   /** Server-owned scheduler and trusted template registry; model input never supplies its task/tenant fence. */
-  readonly taskGraphCommandPort?: TaskGraphCommandPort
+  readonly taskGraphCommandPort?: ObjectiveTailorWaveCommandPort
   /** Focused caller seam; production defaults to the PostgreSQL-backed verifier runtime. */
   readonly nativeVerificationFactory?: (pool: pg.Pool) => NativeVerificationRuntime
   readonly taskGraphTemplates?: Readonly<Record<string, TaskGraphTaskTemplate>>
@@ -80,7 +80,6 @@ export type CanonicalTurnRuntimeOptions = {
   readonly sessionProjection?: CanonicalSessionProjection
   readonly now?: () => Date
 }
-function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {} }
 export async function createCanonicalTurnRuntime(pool: pg.Pool, options: CanonicalTurnRuntimeOptions): Promise<{
   execute: TurnExecutor
   manager: AgentTreeManager

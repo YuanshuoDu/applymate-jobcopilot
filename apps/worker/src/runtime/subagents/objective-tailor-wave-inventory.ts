@@ -2,7 +2,8 @@ import { createHash } from "node:crypto"
 import type pg from "pg"
 import { parseObjectiveTailorGraph, type ObjectiveTailorGraph } from "@jobcopilot/agent-protocol"
 import { isTaskGraphTerminal } from "../planning/task-graph-transition-rules.js"
-import { readScheduledDraftAnalystProof, type ScheduledDraftAnalystProof } from "./scheduled-draft-candidate-analyst-proof.js"
+import type { ScheduledDraftAnalystProof } from "./scheduled-draft-candidate-analyst-proof.js"
+import { createObjectiveTailorAnalystProofReader } from "./objective-tailor-candidate.js"
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
 import { canonicalTaskGraphJson, parseTaskGraphSnapshot, taskGraphItemId, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import { makeObjectiveTailorWaveCandidateSelection, objectiveTailorWavePairPlan,
@@ -55,6 +56,8 @@ export async function readObjectiveTailorWaveInventory(
     || rows.length !== expectedRows) return undefined
   const source = sourceInventory(graph, parsed.sourceNodeCount)
   if (!source) return undefined
+  const readProof = createObjectiveTailorAnalystProofReader(client, scope, source.sourceSnapshot, graph.tasks)
+  if (!readProof) return undefined
   const occupied: ObjectiveTailorWaveOccupiedSlot[] = [], jobs = new Set<string>(), usedRows = new Set<string>()
   const analysts = new Map<string, ScheduledDraftAnalystProof>()
   for (const slot of parsed.slots) {
@@ -82,7 +85,7 @@ export async function readObjectiveTailorWaveInventory(
     if (!proof) {
       const sourceNode = source.sourceSnapshot.nodes.find(node => node.key === witness.sourceAnalystKeys[0])
       if (!sourceNode) return undefined
-      proof = await readScheduledDraftAnalystProof(client, scope, source.sourceSnapshot, sourceNode) ?? undefined
+      proof = await readProof(sourceNode) ?? undefined
       if (!proof) return undefined
       analysts.set(witness.sourceAnalystKeys[0], proof)
     }

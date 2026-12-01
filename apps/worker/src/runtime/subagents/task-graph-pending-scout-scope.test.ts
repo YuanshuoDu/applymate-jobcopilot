@@ -90,14 +90,14 @@ const reconciliation: SteeringReconciliationState = {
     consumedByStepId: scope.stepId, consumingOrdinal: 2 }],
 }
 
-function prepared(): PreparedSteeringReconciliation {
-  const inputIds = ["input-1"], callId = "plan-call-1"
+function prepared(inputIds = ["input-1"], through = acceptedInputSequence): PreparedSteeringReconciliation {
+  const callId = "plan-call-1"
   return {
     scope, callId, decision: "revise", expectedRevision: 1, resultingRevision: 2, steerInputIds: inputIds,
-    inputThroughSequence: acceptedInputSequence, idempotencyKey: steeringReconciliationIdempotencyKey(scope, callId)!,
+    inputThroughSequence: through, idempotencyKey: steeringReconciliationIdempotencyKey(scope, callId)!,
     receipt: { schemaVersion: STEERING_RECONCILIATION_SCHEMA_VERSION, sessionId: scope.sessionId, turnId: scope.turnId,
       rootTaskId: scope.rootTaskId, stepId: scope.stepId, decision: "revise", observedRevision: 1, resultingRevision: 2,
-      steerInputIds: inputIds, inputCheckpoint: { throughSequence: acceptedInputSequence.toString() } },
+      steerInputIds: inputIds, inputCheckpoint: { throughSequence: through.toString() } },
   }
 }
 
@@ -115,9 +115,10 @@ function decide(specs: readonly Spec[], options: Readonly<{
   reconciliation?: SteeringReconciliationState
   acceptedSequence?: bigint
   added?: readonly TaskGraphObjectiveLineageNode[]
+  scope?: TaskGraphExecutionScope
 }> = {}) {
   const loaded = loadedGraph(specs)
-  return classifyPendingSupersededScouts({ loaded, scope, reconciliation: options.reconciliation ?? reconciliation,
+  return classifyPendingSupersededScouts({ loaded, scope: options.scope ?? scope, reconciliation: options.reconciliation ?? reconciliation,
     prepared: options.prepared ?? prepared(), confirmed: { ...confirmed,
       acceptedInputSequence: options.acceptedSequence ?? acceptedInputSequence }, expectedRevision: 1,
     nodes: lineage(loaded, options.added) })
@@ -136,6 +137,63 @@ describe("pending superseded Scout scope", () => {
     expect(result).toEqual({ status: "available", pendingNodeKeys: new Set(["old-berlin"]) })
     expect(JSON.stringify(loaded.snapshot)).toBe(before)
     expect([...loaded.tasks.values()].map(task => task.status)).toEqual(["running", "running"])
+  })
+
+  it("admits a multi-steer partition only when every prepared member is in the verified batch", () => {
+    const loaded = { ...loadedGraph([{ key: "old-berlin", taskId: "task-berlin", locations: ["berlin"] }]),
+      currentInputCheckpoint: { inputThroughSequence: 30n } }
+    const state = { ...reconciliation, decisionInputThroughSequence: 30n, unresolvedInputs: [
+      { id: "input-1", acceptedSequence: 20n, status: "consumed" as const, consumedByStepId: scope.stepId, consumingOrdinal: 2 },
+      { id: "input-2", acceptedSequence: 30n, status: "consumed" as const, consumedByStepId: scope.stepId, consumingOrdinal: 2 },
+    ] }
+    const batch = { kind: "confirmed" as const, locations: ["dublin"], acceptedInputSequence: 30n, acceptedInputId: "input-2",
+      acceptedInputIds: ["input-1", "input-2"], acceptedInputSequences: [20n, 30n] }
+    const valid = classifyPendingSupersededScouts({ loaded, scope, reconciliation: state, prepared: prepared(["input-1", "input-2"], 30n),
+      confirmed: batch, expectedRevision: 1, nodes: lineage(loaded) })
+    expect(valid).toEqual({ status: "available", pendingNodeKeys: new Set(["old-berlin"]) })
+    const partial = classifyPendingSupersededScouts({ loaded, scope, reconciliation: state, prepared: prepared(["input-1", "input-2"], 30n),
+      confirmed: { ...batch, acceptedInputIds: ["input-2"], acceptedInputSequences: [30n] }, expectedRevision: 1, nodes: lineage(loaded) })
+    expect(partial).toEqual({ status: "unavailable" })
+  })
+
+  it("accepts the exact confirmed input consumed by an earlier owned Root Step", () => {
+    const priorConsumer = { ...reconciliation, decisionStepOrdinal: 3, unresolvedInputs: [
+      { ...reconciliation.unresolvedInputs[0]!, consumedByStepId: "step-earlier", consumingOrdinal: 2 },
+    ] }
+    expect(decide([{ key: "old-seattle", taskId: "task-seattle", locations: ["seattle"] }],
+      { reconciliation: priorConsumer })).toEqual({ status: "available", pendingNodeKeys: new Set(["old-seattle"]) })
+  })
+
+  it("rejects a different consumer at the current decision ordinal", () => {
+    const wrongConsumer = { ...reconciliation, decisionStepOrdinal: 3, unresolvedInputs: [
+      { ...reconciliation.unresolvedInputs[0]!, consumedByStepId: "step-other", consumingOrdinal: 3 },
+    ] }
+    expect(decide([{ key: "old-seattle", taskId: "task-seattle", locations: ["seattle"] }],
+      { reconciliation: wrongConsumer })).toEqual({ status: "unavailable" })
+  })
+
+  it.each([
+    ["missing consumer", null, 2], ["missing ordinal", "step-other", null],
+    ["invalid ordinal", "step-other", -1], ["future ordinal", "step-other", 4],
+  ] as const)("rejects %s persisted ordering", (_label, consumerId, ordinal) => {
+    const invalidConsumer = { ...reconciliation, decisionStepOrdinal: 3, unresolvedInputs: [
+      { ...reconciliation.unresolvedInputs[0]!, consumedByStepId: consumerId, consumingOrdinal: ordinal },
+    ] }
+    expect(decide([{ key: "old-seattle", taskId: "task-seattle", locations: ["seattle"] }],
+      { reconciliation: invalidConsumer })).toEqual({ status: "unavailable" })
+  })
+
+  it("keeps owner lease and exact accepted-input fences for an earlier consumer", () => {
+    const priorConsumer = { ...reconciliation, decisionStepOrdinal: 3, unresolvedInputs: [
+      { ...reconciliation.unresolvedInputs[0]!, consumedByStepId: "step-earlier", consumingOrdinal: 2 },
+    ] }
+    const specs = [{ key: "old-seattle", taskId: "task-seattle", locations: ["seattle"] }]
+    expect(decide(specs, { reconciliation: priorConsumer })).toMatchObject({ status: "available" })
+    expect(decide(specs, { reconciliation: priorConsumer, scope: { ...scope, turnLeaseVersion: 2 } }))
+      .toEqual({ status: "unavailable" })
+    expect(decide(specs, { reconciliation: priorConsumer, acceptedSequence: 21n })).toEqual({ status: "unavailable" })
+    expect(decide(specs, { reconciliation: priorConsumer, prepared: { ...prepared(), steerInputIds: ["other-input"] } }))
+      .toEqual({ status: "unavailable" })
   })
 
   it("uses verifier label equality and refuses policy-recognized remote or wildcard selectors", () => {

@@ -1,7 +1,12 @@
 import type pg from "pg"
+import { AgentArtifactRepositoryError, insertAgentArtifactBaseWithClient, type AgentArtifactTaskFence } from "../../db/agent-artifact-repo.js"
+import { artifactTaskFenceIsCurrent, artifactTaskLeaseIsLive } from "../../db/agent-artifact-repo-helpers.js"
+import { withFencedArtifactWriteTransaction } from "../../db/agent-artifact-write-transaction.js"
+import type { ArtifactToolStore } from "../tools/artifact-tools.js"
+import { hashArtifactContent } from "./artifact-adapters.js"
 import { canonicalTaskGraphJson } from "./task-graph-snapshot.js"
 import { RUNNABLE_SESSION } from "../session-gate.js"
-import { loadSelectedJobArtifactContext, type SelectedJobArtifactContextBundle } from "./selected-job-artifact-context.js"
+import { loadSelectedJobArtifactContext, type CoverLetterBaseReference, type SelectedJobArtifactContextBundle } from "./selected-job-artifact-context.js"
 import { readCurrentObjectiveTailorBinding } from "./objective-tailor-current-binding.js"
 import { parseObjectiveTailorCandidateWitness, type ObjectiveTailorCandidateWitness } from "./objective-tailor-witness.js"
 import { parseObjectiveTailorWaveCandidateWitness, type ObjectiveTailorWaveCandidateWitness } from "./objective-tailor-wave-witness.js"
@@ -10,11 +15,50 @@ import { parseObjectiveTailorCorrectionProof } from "./objective-tailor-correcti
 import { readObjectiveTailorCorrectionChildBinding } from "./objective-tailor-correction-child-source.js"
 import { readCurrentScheduledDraftJobMaterialDigest, scheduledDraftJobMaterialDigest } from "./scheduled-draft-job-material.js"
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
-import type { SubagentLease } from "./types.js"
+import { lockSubagentSession, lockSubagentTurn, SubagentTurnUnavailableError } from "./pg-store-create.js"
+import { SubagentLeaseError, type SubagentLease } from "./types.js"
 import type { SelectedJobArtifactContextForChild } from "./scheduled-draft-writer-source.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
+
+export async function resolveObjectiveTailorCoverLetterBase(
+  pool: pg.Pool, store: Pick<ArtifactToolStore, "listForUser">, lease: SubagentLease, jobId: string,
+): Promise<CoverLetterBaseReference> {
+  const { userId, sessionId, turnId, rootTaskId, parentTaskId, id: taskId, ownerId: leaseOwner, attemptCount } = lease
+  if (!turnId || lease.role !== "writer" || lease.taskType !== "cover_letter_draft" || lease.signal.aborted) throw baseTaskFenced()
+  const fence: AgentArtifactTaskFence = { userId, sessionId, turnId, rootTaskId, parentTaskId, taskId, leaseOwner, attemptCount }
+  try {
+    const existing = (await store.listForUser(userId, jobId)).find(record =>
+      record.type === "cover_letter" && record.lifecycle === "base" && record.id.length > 0 && record.hash.length > 0)
+    return await withFencedArtifactWriteTransaction(pool, userId, jobId, async client => {
+      // Stop takes the Session lock before writing the Turn.
+      await lockSubagentSession(client, fence)
+      await lockSubagentTurn(client, fence)
+      if (lease.signal.aborted) throw baseTaskFenced()
+      if (existing) {
+        if (!await artifactTaskFenceIsCurrent(client, fence, jobId) || !await artifactTaskLeaseIsLive(client, fence)) throw baseTaskFenced()
+        return { artifactId: existing.id, baseHash: existing.hash }
+      }
+      const id = `cover-letter-base:${hashArtifactContent({ userId, jobId }).slice(7)}`
+      const content = { kind: "cover_letter_base", jobId }, hash = hashArtifactContent(content)
+      const base = await insertAgentArtifactBaseWithClient(client, {
+        id, userId, jobId, artifactType: "cover_letter", content, hash, constraintHash: hash, provenanceRefs: [id], evidenceRefs: [id],
+      }, fence)
+      if (lease.signal.aborted) throw baseTaskFenced()
+      return { artifactId: base.id, baseHash: base.hash }
+    })
+  } catch (error: unknown) {
+    if (error instanceof SubagentLeaseError || error instanceof SubagentTurnUnavailableError
+      || error instanceof AgentArtifactRepositoryError && error.code === "task_fence_denied"
+      || error instanceof Error && error.message === "Session is unavailable") throw baseTaskFenced()
+    throw new Error("cover_letter_base_unavailable")
+  }
+}
+
+function baseTaskFenced(): SubagentLeaseError {
+  return new SubagentLeaseError("lost", "objective_tailor_base_task_fenced")
+}
 
 /** Resolve only the witnessed pair's exact current Job source for its running child lease. */
 export async function loadObjectiveTailorChildSource(

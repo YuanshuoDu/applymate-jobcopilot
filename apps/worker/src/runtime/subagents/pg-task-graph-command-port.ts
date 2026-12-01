@@ -1,5 +1,5 @@
 import type { PoolClient } from "pg"
-import { TaskGraphCommandError, type TaskGraphCommandPort, type TaskGraphScheduleInput, type TaskGraphScheduledPrepareInput, type TaskGraphScheduledPrepareReceipt, type TaskGraphScheduleReceipt, type TaskGraphReadScope, type TaskGraphExecutionScope, type TaskGraphCurrentState, type TaskGraphPlanningCurrentState, type TaskGraphNativeCommandInput, type TaskGraphNativeCommandReceipt } from "./task-graph-command-port.js"
+import { TaskGraphCommandError, type ObjectiveTailorWaveCommandPort, type TaskGraphScheduleInput, type TaskGraphScheduledPrepareInput, type TaskGraphScheduledPrepareReceipt, type TaskGraphScheduleReceipt, type TaskGraphReadScope, type TaskGraphExecutionScope, type TaskGraphCurrentState, type TaskGraphPlanningCurrentState, type TaskGraphNativeCommandInput, type TaskGraphNativeCommandReceipt } from "./task-graph-command-port.js"
 import type { PgSubagentPool } from "./types.js"
 import { transaction, type Queryable } from "./pg-store-persistence.js"
 import { lockTaskGraphScope, loadTaskGraph, currentTaskGraph, type TaskGraphSourceOptions } from "./task-graph-pg-state.js"
@@ -34,7 +34,7 @@ import { hasPersistedPlanReceipt, scheduleTaskGraph } from "./pg-task-graph-comm
 import { requestSupersededScoutRetirement as requestSupersededScoutRetirementCommand } from "./task-graph-pg-scout-retirement.js"
 type Row = Record<string, unknown>
 type LoadedCurrentGraph = Awaited<ReturnType<typeof loadTaskGraph>> & Readonly<{ rootSuccessCriteria?: readonly string[] }>
-export function createPgTaskGraphCommandPort(pool: PgSubagentPool): TaskGraphCommandPort {
+export function createPgTaskGraphCommandPort(pool: PgSubagentPool): ObjectiveTailorWaveCommandPort {
   const historicalDiscoveryPageStore = createPgRootTaskHistoryResultPageStore(pool)
   return {
     async appendAndSchedule(input: TaskGraphScheduleInput): Promise<TaskGraphScheduleReceipt> {

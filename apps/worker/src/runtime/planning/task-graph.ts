@@ -36,7 +36,6 @@ export const TASK_GRAPH_LIMITS = {
   maxCriterionLength: 320,
   maxDependencies: 8,
 } as const
-
 export type TaskGraphEventType = "task.started" | "task.queued" | "task.gate_choice_resumed" | "task.waiting" | "task.waiting_for_user" | "task.retrying" | "task.completed" | "task.failed" | "task.interrupted" | "task.cancelled" | "task.closed"
 type TaskGraphEventBase = Readonly<{ idempotencyKey: string; expectedRevision: number; nodeKey: string }>
 export type TaskGraphEvent = TaskGraphEventBase & (

@@ -5,10 +5,10 @@ import type { StoredTaskGraphNode } from "./task-graph-snapshot.js"
 import { validateRoleResult } from "./role-results.js"
 import type { SubagentTaskStatus } from "./types.js"
 import { normalizeResolvedRepairTaskIds, readResolvedRepairTaskIds as readOrdinaryResolvedRepairTaskIds } from "./task-graph-final-summary-repair-binding.js"
-import { hasSelectedJobBatchMembers, readBoundSelectedJobBatchFinalOutcome, renderSelectedJobBatchFinalOutcome } from "./selected-job-batch-final-outcome.js"
-import type { SelectedJobBatchFinalOutcome } from "./selected-job-batch-final-outcome.js"
-import { hasObjectiveTailorFinalOutcome, readBoundObjectiveTailorFinalOutcome, renderObjectiveTailorFinalOutcome, type ObjectiveTailorFinalOutcomeProjection } from "./objective-tailor-final-summary-binding.js"
-export { hasObjectiveTailorFinalOutcome, readBoundObjectiveTailorFinalOutcome, renderObjectiveTailorFinalOutcome, renderSelectedJobBatchFinalOutcome }
+import { hasSelectedJobBatchMembers, readBoundSelectedJobBatchFinalOutcome, type SelectedJobBatchFinalOutcome } from "./selected-job-batch-final-outcome.js"
+import { buildFinalExecutionFailureOutcomes, readFinalExecutionFailureOutcomes } from "./task-graph-final-failure-outcomes.js"
+import type { TaskGraphExecutionFailureCategory } from "./task-graph-failure-category.js"
+import { hasObjectiveTailorFinalOutcome, readBoundObjectiveTailorFinalOutcome, type ObjectiveTailorFinalOutcomeProjection } from "./objective-tailor-final-summary-binding.js"
 
 export const TASK_GRAPH_FINAL_SUMMARY_BINDING: unique symbol = Symbol("task_graph_final_summary_binding")
 
@@ -42,6 +42,7 @@ export type TaskGraphFinalSummaryBinding = Readonly<{
   graphRevision: number
   members?: readonly TaskGraphFinalSummaryMember[]
   resolvedRepairTaskIds?: readonly string[]
+  executionFailureOutcomes?: readonly Readonly<{ taskId: string; category: TaskGraphExecutionFailureCategory }>[]
   selectedJobBatchFinalOutcome?: SelectedJobBatchFinalOutcome
   objectiveTailorFinalOutcome?: ObjectiveTailorFinalOutcomeProjection
   summary: TaskGraphFinalSummary
@@ -124,8 +125,10 @@ export function buildTaskGraphFinalSummaryBinding(
   const graphRevision = loaded.item.revision
   const summary = reduceTaskGraphFinalSummary({ graphRevision, nodes })
   const resolved = normalizeResolvedRepairTaskIds(resolvedRepairTaskIds, boundMembers, summary)
+  const failureOutcomes = buildFinalExecutionFailureOutcomes(loaded, boundMembers, summary)
   return { rootTaskId: loaded.rootTaskId, graphItemId: loaded.item.id, graphRevision, members: boundMembers,
-    ...(resolved ? { resolvedRepairTaskIds: resolved } : {}), summary }
+    ...(resolved ? { resolvedRepairTaskIds: resolved } : {}),
+    ...(failureOutcomes ? { executionFailureOutcomes: failureOutcomes } : {}), summary }
 }
 
 /** Reads only bounded failed business members confirmed by this private binding. */
@@ -133,10 +136,8 @@ export function readResolvedRepairTaskIds(value: unknown): ReadonlySet<string> {
   try {
     if (!value || typeof value !== "object" || Array.isArray(value)) return new Set()
     const binding = jsonRecord(value)
-    if (!binding) return new Set()
-    if (hasObjectiveTailorFinalOutcome(binding) && !readBoundObjectiveTailorFinalOutcome(binding)) return new Set()
-    const legacyBinding = { ...binding }
-    Reflect.deleteProperty(legacyBinding, "objectiveTailorFinalOutcome")
+    if (!binding || (hasObjectiveTailorFinalOutcome(binding) && !readBoundObjectiveTailorFinalOutcome(binding))) return new Set()
+    const { objectiveTailorFinalOutcome: _waveOutcome, ...legacyBinding } = binding
     return readOrdinaryResolvedRepairTaskIds(legacyBinding)
   } catch { return new Set() }
 }
@@ -148,6 +149,8 @@ export function sameTaskGraphFinalSummaryBinding(
 ): boolean {
   try {
     if (!left || !right) return false
+    if (JSON.stringify([...readFinalExecutionFailureOutcomes(left)])
+      !== JSON.stringify([...readFinalExecutionFailureOutcomes(right)])) return false
     const leftHasBatch = hasSelectedJobBatchMembers(left), rightHasBatch = hasSelectedJobBatchMembers(right)
     const leftHasTailor = hasObjectiveTailorFinalOutcome(left), rightHasTailor = hasObjectiveTailorFinalOutcome(right)
     if (leftHasBatch !== rightHasBatch || leftHasTailor !== rightHasTailor) return false
@@ -163,8 +166,7 @@ export function sameTaskGraphFinalSummaryBinding(
       || JSON.stringify(leftBatch) !== JSON.stringify(rightBatch) || JSON.stringify(leftTailor) !== JSON.stringify(rightTailor)
       || left.summary.graphRevision !== left.graphRevision || right.summary.graphRevision !== right.graphRevision) return false
     return JSON.stringify(left.summary) === JSON.stringify(right.summary)
-  }
-  catch { return false }
+  } catch { return false }
 }
 
 const TASK_STATUSES = new Set<SubagentTaskStatus>(["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"])

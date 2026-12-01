@@ -8,7 +8,9 @@ import { currentTaskGraph, loadTaskGraph, lockTaskGraphScope } from "./subagents
 import { canonicalTaskGraphJson } from "./subagents/task-graph-snapshot.js"
 import type { TaskGraphCommandPort, TaskGraphCurrentState, TaskGraphReadScope } from "./subagents/task-graph-command-port.js"
 import type { SubagentTaskRecord } from "./subagents/types.js"
-import type { TurnLease } from "./turns/lease.js"
+import { isSessionPauseRequestedError } from "./session-gate.js"
+import { TurnLeaseError, type TurnLease } from "./turns/lease.js"
+import { isTurnStateRefreshRetryError, TurnStateRefreshRetryError } from "./turns/turn-execution-question.js"
 import type { TurnEngineCompletionGateResult } from "./turns/turn-execution-types.js"
 import { selectedJobArtifactCompletionGateWithWitness, type SelectedJobCompletionGraphWitness } from "./selected-job-completion-gate.js"
 import { selectedJobArtifactFinalizationGuard } from "./selected-job-finalization-guard.js"
@@ -33,6 +35,27 @@ const BLOCKED: Extract<TurnEngineCompletionGateResult, { ok: false }> = Object.f
   ok: false, blocker: "selected_job_draft_review_required",
   feedback: "Complete and review the current Objective cover-letter pair before finishing.",
 })
+
+type EvidenceRead = <T>(lookup: () => Promise<T>) => Promise<T>
+
+async function verifyReadableEvidence<T>(verify: (read: EvidenceRead) => Promise<T>): Promise<T> {
+  let failedRead: { error: unknown } | undefined
+  const result = await verify(async lookup => {
+    try { return await lookup() }
+    catch (error: unknown) {
+      // The shared Selected Job guards convert callback failures to a proof denial.
+      failedRead = { error }
+      throw error
+    }
+  })
+  if (failedRead) throw failedRead.error
+  return result
+}
+
+function retryEvidenceRead(error: unknown): never {
+  if (error instanceof TurnLeaseError || isSessionPauseRequestedError(error) || isTurnStateRefreshRetryError(error)) throw error
+  throw new TurnStateRefreshRetryError()
+}
 
 /** Root-only candidate and terminal fence for a persisted Objective Writer/Reviewer pair. */
 export function createCanonicalObjectiveTailorRuntime(input: Input): Readonly<{
@@ -86,20 +109,21 @@ export function createCanonicalObjectiveTailorRuntime(input: Input): Readonly<{
         return { status: "absent" }
       }
       const graph = currentTaskGraph(loaded)
-      const gate = await selectedJobArtifactCompletionGateWithWitness({
+      const gate = await verifyReadableEvidence(read => selectedJobArtifactCompletionGateWithWitness({
         commandPort: graphReader(graph), lease: input.lease, root: input.root,
         selectedJobId: binding.witness.candidate.jobId,
-        readCurrentDraftHead: headScope => findCurrentDraftHeadWithClient(txClient, headScope),
-        readCurrentSourceDigest: () => readSelectedJobSourceDigestWithClient(txClient, input.lease.userId, binding.witness.candidate.jobId),
-        readCurrentReviewReceipt: reviewScope => findReviewReceiptWithClient(txClient, reviewScope),
-      })
+        readCurrentDraftHead: headScope => read(() => findCurrentDraftHeadWithClient(txClient, headScope)),
+        readCurrentSourceDigest: () => read(() => readSelectedJobSourceDigestWithClient(txClient, input.lease.userId,
+          binding.witness.candidate.jobId, { throwOnQueryFailure: true })),
+        readCurrentReviewReceipt: reviewScope => read(() => findReviewReceiptWithClient(txClient, reviewScope)),
+      }))
       if (!gate.ok) return undefined
       await txClient.query("COMMIT")
       committed = true
       return { status: "bound", witness: binding.witness, writerTaskId: binding.writerTaskId,
         reviewerTaskId: binding.reviewerTaskId, graphWitness: gate.witness }
-    } catch {
-      return undefined
+    } catch (error: unknown) {
+      retryEvidenceRead(error)
     } finally {
       if (client) {
         if (!committed) await client.query("ROLLBACK").catch(() => undefined)
@@ -141,15 +165,17 @@ export function createCanonicalObjectiveTailorRuntime(input: Input): Readonly<{
             return graph
           },
         }
-        return await selectedJobArtifactFinalizationGuard({
+        return await verifyReadableEvidence(read => selectedJobArtifactFinalizationGuard({
           client, commandPort: terminalPort, lease: input.lease, root: input.root,
           selectedJobId: prior.witness.candidate.jobId, acceptedGraphWitness: prior.graphWitness,
-          readCurrentDraftHead: findCurrentDraftHeadWithClient,
-          readCurrentSourceDigest: (queryClient, source) => readSelectedJobSourceDigestWithClient(queryClient, source.userId, source.jobId),
-          readCurrentReviewReceipt: findReviewReceiptWithClient,
-        })
-      } catch {
-        return BLOCKED
+          readCurrentDraftHead: (queryClient, headScope) => read(() => findCurrentDraftHeadWithClient(queryClient, headScope)),
+          readCurrentSourceDigest: (queryClient, source) => read(() => readSelectedJobSourceDigestWithClient(queryClient,
+            source.userId, source.jobId, { throwOnQueryFailure: true })),
+          readCurrentReviewReceipt: (queryClient, reviewScope) => read(() => findReviewReceiptWithClient(queryClient, reviewScope)),
+        }))
+      } catch (error: unknown) {
+        accepted = undefined
+        retryEvidenceRead(error)
       }
     },
   }
