@@ -34,6 +34,7 @@ import { TurnStateRefreshRetryError } from "./turns/turn-execution-question.js"
 import { classifyTurnFailure } from "./turns/dlq.js"
 import type { DirectSelectedJobHistoryReader, SelectedJobHistoryReader } from "./canonical-turn-selected-job-history.js"
 import type { DirectRootTaskHistoryReader } from "./canonical-turn-root-task-history.js"
+import * as rootTaskHistoryDirectStore from "./context/root-task-history-direct-store.js"
 import type { DirectRootTaskHistoryLoadInput } from "./context/root-task-history-direct-store.js"
 import type { StepContext } from "./context/step-context-builder.js"
 import type { TurnLease } from "./turns/lease.js"
@@ -543,12 +544,48 @@ describe("canonical Turn context builder", () => {
     expect(calls).toEqual([])
   })
 
+  it.each([
+    { name: "the legacy switches", expected: "legacy", overrides: {
+      objectiveHistoryIndexEnabled: true, turnInput: { certifiedObjectiveSnapshot: true, privateTerminalHistoryMaintenance: "certified" },
+    } },
+    { name: "the explicit private option on an ordinary planner", expected: "certified", overrides: { certifiedObjectiveSnapshot: true } },
+    { name: "the disabled cross-Session switch", expected: "legacy", overrides: {
+      certifiedObjectiveSnapshot: true, crossSessionRootTaskHistoryEnabled: false,
+    } },
+    { name: "a supplied base context adapter", expected: "legacy", overrides: {
+      certifiedObjectiveSnapshot: true, baseBuilder: new StepContextBuilder(store([])),
+    } },
+    { name: "a non-planning Turn", expected: "none", overrides: { certifiedObjectiveSnapshot: true, planningEnabled: false } },
+    { name: "a selected-job Root", expected: "none", overrides: { certifiedObjectiveSnapshot: true, selectedJobMode: true } },
+  ] satisfies ReadonlyArray<{
+    name: string; expected: string; overrides: Partial<Parameters<typeof createCanonicalTurnContextBuilder>[0]>
+  }>)("selects the native history store for $name", ({ expected, overrides }) => {
+    const { pool } = checkedOutPool()
+    const directStore = vi.spyOn(rootTaskHistoryDirectStore, "createPgDirectRootTaskHistoryStore")
+    try {
+      createCanonicalTurnContextBuilder({
+        pool, store: store([]), scope, lease, rootTaskId: "root-a", rootAttemptCount: 1,
+        planningEnabled: true, selectedJobMode: false, crossSessionRootTaskHistoryEnabled: true, ...overrides,
+      })
+      if (expected === "none") {
+        expect(directStore).not.toHaveBeenCalled()
+      } else if (expected === "certified") {
+        expect(directStore).toHaveBeenCalledExactlyOnceWith(pool, { certifiedObjectiveSnapshot: true })
+        expect(directStore.mock.results[0]?.value.certifiedObjective).toMatchObject({ version: 1 })
+      } else {
+        expect(directStore).toHaveBeenCalledExactlyOnceWith(pool)
+        expect(directStore.mock.results[0]?.value.certifiedObjective).toBeUndefined()
+      }
+      expect(pool.connect).not.toHaveBeenCalled()
+    } finally { directStore.mockRestore() }
+  })
+
   it("refuses cross-session reads through a legacy reader even when caller flags request them", async () => {
     const load = vi.fn(async (_request: DirectRootTaskHistoryLoadInput) => [])
     const reader: DirectRootTaskHistoryReader = { load }
     const pool = { connect: async () => { throw new Error("injected readers avoid a database connection") } } as unknown as Pick<pg.Pool, "connect">
     const build = (options: { planningEnabled: boolean; selectedJobMode: boolean; objectiveHistoryIndexEnabled?: boolean;
-      crossSessionRootTaskHistoryEnabled?: boolean; turnInput?: unknown }) => createCanonicalTurnContextBuilder({
+      certifiedObjectiveSnapshot?: boolean; crossSessionRootTaskHistoryEnabled?: boolean; turnInput?: unknown }) => createCanonicalTurnContextBuilder({
       pool, store: store([]), scope, lease, rootTaskId: "root-a", rootAttemptCount: 2,
       ...options, rootTaskHistoryDirectReader: reader,
       currentRootBudgetReader: async () => unavailableBudget,
@@ -560,7 +597,7 @@ describe("canonical Turn context builder", () => {
     expect(load).toHaveBeenCalledWith(expect.objectContaining({ crossSessionRootTaskHistoryEnabled: false }))
     load.mockClear()
     await build({ planningEnabled: true, selectedJobMode: false, crossSessionRootTaskHistoryEnabled: true,
-      turnInput: { objectiveHistoryIndexEnabled: true } })
+      certifiedObjectiveSnapshot: true, turnInput: { objectiveHistoryIndexEnabled: true } })
     expect(load).toHaveBeenCalledWith(expect.objectContaining({ crossSessionRootTaskHistoryEnabled: false }))
     load.mockClear()
     await build({ planningEnabled: false, selectedJobMode: false, objectiveHistoryIndexEnabled: true, crossSessionRootTaskHistoryEnabled: true })
