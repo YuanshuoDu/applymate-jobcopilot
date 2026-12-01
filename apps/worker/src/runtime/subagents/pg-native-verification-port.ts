@@ -201,11 +201,11 @@ function rootWitness(proof: NativeVerificationControlProof): NativeVerificationR
 }
 
 function historyTargets(proofs: readonly NativeVerificationControlProof[]) {
-  return proofs.map(proof => ({ controlTaskId: proof.task.taskId, targetKind: proof.task.control.target.kind,
-    ...(proof.task.control.target.kind === "root_goal" ? { candidateDigest: proof.task.control.target.candidateDigest,
-      childBindingSetDigest: proof.task.control.target.childBindingSetDigest } : {}) }))
+  return proofs.filter(proof => proof.task.control.target.kind !== "sponsorship_source").map(({ task }) => ({
+    controlTaskId: task.taskId, targetKind: task.control.target.kind,
+    ...(task.control.target.kind === "root_goal" ? { candidateDigest: task.control.target.candidateDigest,
+      childBindingSetDigest: task.control.target.childBindingSetDigest } : {}) }))
 }
-
 function nativeVerificationControlPacketMatches(task: NativeVerificationControlTask, content: NonNullable<ReturnType<typeof buildNativeRootPacketContent>>): boolean {
   return nativeVerificationControlContentMatches(task.packet, content)
 }

@@ -69,7 +69,10 @@ function runtime(input: { items?: readonly unknown[]; current?: unknown; callCou
         transactionAborted = true
         throw new Error("private owned-read SQL detail")
       }
-      if (sql.includes('FROM "sub_agent_tasks"')) return { rows: input.taskMatches === false ? [] : [{ result: taskResult, context: task.context }] }
+      if (sql.includes('FROM "sub_agent_tasks"')) return { rows: input.taskMatches === false ? [] : [{ id: task.id, userId: task.userId,
+        sessionId: task.sessionId, turnId: task.turnId, rootTaskId: task.rootTaskId, parentTaskId: task.parentTaskId,
+        role: task.role, taskType: task.taskType, status: task.status, attemptCount: task.attemptCount,
+        result: taskResult, context: task.context }] }
       if (sql.includes("COUNT(*) FILTER")) return { rows: [{ callCount: input.callCount ?? input.items?.filter(item => (item as { type: string }).type === "tool_call").length ?? 1,
         resultCount: input.resultCount ?? input.items?.filter(item => (item as { type: string }).type === "tool_result").length ?? 1 }] }
       throw new Error("unexpected query")
