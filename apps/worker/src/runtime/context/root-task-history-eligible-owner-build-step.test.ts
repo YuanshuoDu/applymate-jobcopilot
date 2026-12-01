@@ -292,9 +292,12 @@ describe("private owner history build", () => {
     expect(drift.trace.at(-1)).toBe("rollback")
   })
 
-  it("rolls back an unavailable verifier page including any newly prepared verifier checkpoint", async () => {
+  it.each([
+    { status: "unavailable" },
+    { status: "incompatible", phase: "raw_to_candidate", reason: "candidate_missing" },
+  ])("rolls back a declined verifier page (%j) including its newly prepared checkpoint", async step => {
     const db = fixture({ generation: "1", producer: producer("raw_scan_exhausted") })
-    mocks.runVerifier.mockResolvedValueOnce({ status: "unavailable" })
+    mocks.runVerifier.mockResolvedValueOnce(step)
     await expect(db.run()).resolves.toEqual(unavailable)
     expect(db.durable().verifier).toBeUndefined()
     expect(mocks.runVerifier).toHaveBeenCalledTimes(1)
@@ -317,12 +320,33 @@ describe("private owner history build", () => {
     expect(db.trace.at(-1)).toBe("rollback")
   })
 
-  it("requires the actual certificate re-read with exact owner, generation and both revisions", async () => {
+  it("keeps explicit certificate issuer conflict as a typed denial", async () => {
     const db = fixture({ generation: "1", producer: producer("raw_scan_exhausted"), verifier: verifier("scans_exhausted") })
-    mocks.readCertificate.mockResolvedValueOnce({ status: "exact", certificate: { ...owner, sourceGeneration: "1",
-      producerRevision: "3", verifierRevision: "9" } })
+    mocks.issue.mockResolvedValueOnce({ status: "conflict" })
     await expect(db.run()).resolves.toEqual(unavailable)
+    expect(mocks.readCertificate).not.toHaveBeenCalled()
+    expect(db.trace.at(-1)).toBe("rollback")
+  })
+
+  it("propagates unavailable issuance under exact exhausted checkpoints as a persistence conflict", async () => {
+    const db = fixture({ generation: "1", producer: producer("raw_scan_exhausted"), verifier: verifier("scans_exhausted") })
+    mocks.issue.mockResolvedValueOnce({ status: "unavailable" })
+    await expect(db.run()).rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(mocks.readCertificate).not.toHaveBeenCalled()
+    expect(db.trace).not.toContain("commit")
+    expect(db.trace.at(-1)).toBe("rollback")
+  })
+
+  it.each([
+    { status: "unavailable" },
+    { status: "exact", certificate: { ...owner, sourceGeneration: "1", producerRevision: "3", verifierRevision: "9" } },
+  ])("rolls back with a persistence conflict when the issued certificate cannot be reread exactly (%j)", async reread => {
+    const db = fixture({ generation: "1", producer: producer("raw_scan_exhausted"), verifier: verifier("scans_exhausted") })
+    mocks.readCertificate.mockResolvedValueOnce(reread)
+    await expect(db.run()).rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(mocks.issue).toHaveBeenCalledTimes(1)
     expect(db.durable().certificate).toBeUndefined()
+    expect(db.trace).not.toContain("commit")
     expect(db.trace.at(-1)).toBe("rollback")
   })
 

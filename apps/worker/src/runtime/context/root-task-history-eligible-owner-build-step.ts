@@ -140,16 +140,15 @@ async function advanceOwner(client: Client, { owner, generation }: Request, lock
     return { status: "advanced", phase: "verifier", sourceGeneration: generation }
   }
 
+  // With both checkpoints exhausted, an unavailable certificate operation is ambiguous.
   const issued = await issueRootTaskHistoryEligibleCoverageCertificate(client, owner, lock)
-  if ((issued?.status === "unavailable" || issued?.status === "conflict") && exactFields(issued, ["status"])) return UNAVAILABLE
+  if (issued?.status === "conflict" && exactFields(issued, ["status"])) return UNAVAILABLE
   if (issued?.status !== "exact" || !exactFields(issued, ["status", "replayed", "certificate"])
     || typeof issued.replayed !== "boolean"
     || !exactCertificate(issued.certificate, owner, generation, producerStart.revision, verifierStart.revision)) throw conflict()
   const verified = await readRootTaskHistoryEligibleCoverageCertificate(client, owner, lock)
   if (verified?.status !== "exact" || !exactFields(verified, ["status", "certificate"])
-    || !exactCertificate(verified.certificate, owner, generation, producerStart.revision, verifierStart.revision)) {
-    return UNAVAILABLE
-  }
+    || !exactCertificate(verified.certificate, owner, generation, producerStart.revision, verifierStart.revision)) throw conflict()
   return { status: "ready", certificate: verified.certificate, replayed: issued.replayed }
 }
 
