@@ -1,7 +1,6 @@
 import { db } from "@/lib/db";
 import { Prisma } from "@prisma/client";
-import { hashApprovalNonce, hashApprovalScope, type ApprovalScope } from "@jobcopilot/agent-protocol";
-import { hashAgentReceiptValue, matchesApplyTaskSubmitPayload, type ApplyTaskSubmitPayload } from "@jobcopilot/shared";
+import { lockAndReadReviewedSubmitMaterial, replayReceiptScopeMatches } from "@/lib/agent/approval/reviewed-submit-material";
 import { createSubmitIntent, enqueueApplyTask, isReplayableSubmitState, resolveExistingSubmitIntent } from "@/lib/apply-queue-client";
 import { AgentCommandService } from '@/lib/agent/control-plane/commands/agent-command-service'
 import { claimUnmarkedLegacyApplicationFill } from "@/lib/agent/approval/reviewed-fill-admission"
@@ -70,6 +69,11 @@ export async function queueApplicationFill(input: {
   }
 }
 
+const SUBMIT_SCOPE_REQUIRED = "A current, explicit approval is required before this application can be submitted.";
+const SUBMIT_SCOPE_CHANGED = "The approved submission receipt changed or its material proof is unavailable.";
+const SUBMIT_EXPIRED = "The approval expired before its submit intent was committed.";
+const SUBMIT_NOT_READY = "This application is no longer ready for the approved submission step.";
+
 export async function queueAutonomousApplication(input: {
   userId: string;
   jobId: string;
@@ -79,160 +83,128 @@ export async function queueAutonomousApplication(input: {
   approvalId: string;
   receiptNonce?: string;
   sessionId?: string;
-  /** Read-only replay of an already persisted submit intent. */
+  /** Acknowledges an exact intent, or recovers an approved decision before dispatch. */
   replayOnly?: boolean;
 }): Promise<{ taskId: string }> {
-  await assertActiveAccount(input.userId)
-  let applyUrl = input.replayOnly ? "" : validateAutoApplyUrl(input.applyUrl)
-  if (!input.replayOnly) {
-    await assertUnattendedApplyEnabled(input.userId)
-    await assertJobPreflight(input)
-  }
-  const approval = await db.agentApproval.findFirst({
-    where: {
-      id: input.approvalId, userId: input.userId, type: "submit_application",
-      status: input.replayOnly ? { in: ["approved", "consumed"] } : "approved",
-    },
-    select: { id: true, status: true, payload: true, sessionId: true, taskId: true, turnId: true, toolCallId: true, jobId: true, revision: true, expiresAt: true, scopeHash: true, nonceHash: true, resourceHash: true, materialHash: true, answersHash: true },
-  });
-  const payload = asRecord(approval?.payload);
-  const taskSnapshot = await db.applicationTask.findFirst({
-    where: { id: input.applicationTaskId, userId: input.userId, jobId: input.jobId },
-    select: { sessionId: true, fillTurnId: true, workerTaskId: true, resumeId: true, coverLetterId: true, confirmedAnswers: true },
-  });
-  const material = {
-    applicationTaskId: input.applicationTaskId,
-    jobId: input.jobId,
-    resumeId: taskSnapshot?.resumeId ?? null,
-    coverLetterId: taskSnapshot?.coverLetterId ?? null,
-  };
-  const snapshotMaterialHash = await hashAgentReceiptValue("material", material);
-  const snapshotAnswersHash = await hashAgentReceiptValue("answers", taskSnapshot?.confirmedAnswers ?? null);
-  let replayReceiptValid = !input.replayOnly;
-  if (input.replayOnly && approval && input.receiptNonce && approval.nonceHash && approval.resourceHash && approval.materialHash && approval.answersHash && approval.expiresAt && approval.sessionId && approval.turnId && approval.toolCallId && approval.jobId) {
-    const scope: ApprovalScope = {
-      userId: input.userId, sessionId: approval.sessionId, turnId: approval.turnId, jobId: approval.jobId,
-      toolCallId: approval.toolCallId, action: "submit_application", resourceHash: approval.resourceHash,
-      materialHash: approval.materialHash, answersHash: approval.answersHash, revision: approval.revision,
-      nonceHash: approval.nonceHash, expiresAt: approval.expiresAt.toISOString(),
-    };
-    replayReceiptValid = approval.nonceHash === await hashApprovalNonce(input.receiptNonce) &&
-      approval.scopeHash === await hashApprovalScope(scope);
-  }
-  if (!approval || !taskSnapshot?.sessionId || !taskSnapshot.fillTurnId ||
-    (input.sessionId && input.sessionId !== taskSnapshot.sessionId) || approval.sessionId !== taskSnapshot.sessionId ||
-    approval.taskId !== input.applicationTaskId || approval.turnId !== taskSnapshot.fillTurnId ||
-    payload.applicationTaskId !== input.applicationTaskId || payload.jobId !== input.jobId ||
-    payload.resumeId !== material.resumeId || payload.coverLetterId !== material.coverLetterId ||
-    ("confirmedAnswers" in payload && JSON.stringify(payload.confirmedAnswers ?? null) !== JSON.stringify(taskSnapshot?.confirmedAnswers ?? null)) ||
-    approval.materialHash !== snapshotMaterialHash || approval.answersHash !== snapshotAnswersHash ||
-    !approval.toolCallId || approval.jobId !== input.jobId || !approval.expiresAt ||
-    !approval.scopeHash || !input.receiptNonce || !replayReceiptValid) {
-    throw new AutoApplyError("A current, explicit approval is required before this application can be submitted.");
-  }
-  const receiptSessionId = taskSnapshot.sessionId;
-  const fillTurnId = taskSnapshot.fillTurnId;
-
-  const submitIdentity = { applicationTaskId: input.applicationTaskId, jobId: input.jobId, userId: input.userId,
-    personaId: "server-side", resumePath: "", operation: "submit" as const, sessionId: receiptSessionId,
-    fillTurnId, receiptId: approval.id, constraintHash: approval.scopeHash };
-  const stableWorkerTaskId = createSubmitIntent({ ...submitIdentity, applyUrl }).payload.workerTaskId;
-  let expectedJobUrl: string | undefined = input.replayOnly ? undefined : input.applyUrl ?? undefined;
-  if (input.replayOnly && taskSnapshot.workerTaskId !== stableWorkerTaskId && approval.status === "approved") {
-    if (approval.expiresAt <= new Date()) throw new AutoApplyError("The approval expired before its submit intent was committed.");
-    await assertUnattendedApplyEnabled(input.userId);
-    const job = await db.job.findFirst({ where: { id: input.jobId, userId: input.userId }, select: { url: true } });
-    if (!job?.url) throw new AutoApplyError("The job could not be found for application preflight.");
-    expectedJobUrl = job.url;
-    applyUrl = validateAutoApplyUrl(job.url);
-    await assertJobPreflight(input);
-  }
-  const submitPayload: ApplyTaskSubmitPayload = { ...submitIdentity, applyUrl };
-  const intent = createSubmitIntent(submitPayload);
-
+  const { userId, jobId, applicationTaskId, approvalId, receiptNonce, replayOnly } = input;
   try {
-    if (!input.replayOnly) requireLegacyPolicy({
-      userId: input.userId, sessionId: receiptSessionId, turnId: approval.turnId,
-      stepId: `submit:${input.applicationTaskId}`, toolCallId: approval.toolCallId, toolName: "application.submit",
-      domain: "application", risk: "external_write", capabilities: ["read", "write", "external_write"],
-      input: { requiresReceipt: true, receiptValidated: true, unknownSensitiveFacts: false },
+    await assertActiveAccount(userId);
+    let expectedJobUrl = replayOnly ? "" : input.applyUrl ?? "";
+    let applyUrl = replayOnly ? "" : validateAutoApplyUrl(expectedJobUrl);
+    if (!replayOnly) {
+      await assertUnattendedApplyEnabled(userId);
+      await assertJobPreflight(input);
+    }
+
+    const [approval, task] = await Promise.all([
+      db.agentApproval.findFirst({
+        where: { id: approvalId, userId, type: "submit_application", status: replayOnly ? { in: ["approved", "consumed"] } : "approved" },
+        select: { id: true, status: true, payload: true, sessionId: true, taskId: true, turnId: true, toolCallId: true, jobId: true,
+          revision: true, expiresAt: true, scopeHash: true, nonceHash: true, resourceHash: true, materialHash: true, answersHash: true },
+      }),
+      db.applicationTask.findFirst({ where: { id: applicationTaskId, userId, jobId }, select: { sessionId: true, fillTurnId: true, workerTaskId: true } }),
+    ]);
+    const { sessionId, fillTurnId } = task ?? {};
+    if (!sessionId || !fillTurnId || (input.sessionId && input.sessionId !== sessionId) || !receiptNonce
+      || approval?.id !== approvalId || approval.sessionId !== sessionId || approval.turnId !== fillTurnId
+      || approval.taskId !== applicationTaskId || approval.jobId !== jobId
+      || !approval.scopeHash || !approval.expiresAt || !approval.toolCallId
+      || !submitPayloadMatches(approval.payload, applicationTaskId, jobId)
+      || !await replayReceiptScopeMatches(approval, { userId, receiptNonce })) throw new AutoApplyError(SUBMIT_SCOPE_REQUIRED);
+
+    const scope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, receiptNonce };
+    const taskWhere = { id: applicationTaskId, userId, sessionId, jobId, fillTurnId, fillTurnSessionId: sessionId, fillTurnUserId: userId };
+    const { expiresAt, toolCallId, scopeHash: constraintHash } = approval;
+    const identity = { applicationTaskId, jobId, userId, sessionId, fillTurnId, receiptId: approvalId, constraintHash,
+      personaId: "server-side", resumePath: "", operation: "submit" as const };
+    const knownIntent = task?.workerTaskId === createSubmitIntent({ ...identity, applyUrl }).payload.workerTaskId;
+    const canQueue = !knownIntent && approval.status === "approved";
+    if (canQueue && expiresAt <= new Date()) throw new AutoApplyError(SUBMIT_EXPIRED);
+    if (replayOnly && canQueue) {
+      await assertUnattendedApplyEnabled(userId);
+      const job = await db.job.findFirst({ where: { id: jobId, userId }, select: { url: true } });
+      if (!job?.url) throw new AutoApplyError("The job could not be found for application preflight.");
+      expectedJobUrl = job.url;
+      applyUrl = validateAutoApplyUrl(job.url);
+      await assertJobPreflight(input);
+    }
+    const intent = createSubmitIntent({ ...identity, applyUrl });
+    const { workerTaskId } = intent.payload;
+
+    const taskId = await db.$transaction(async tx => {
+      // A new intent acquires the owner source fence, then Session, Turn, ApplicationTask, Job and receipt.
+      const proof = canQueue ? await lockAndReadReviewedSubmitMaterial(tx, scope) : null;
+      const current = await tx.applicationTask.findFirst({ where: taskWhere,
+        select: { status: true, checkpoint: true, workerTaskId: true, resumeId: true, coverLetterId: true, confirmedAnswers: true, question: true } });
+      if (current?.workerTaskId === workerTaskId) {
+        if (!isReplayableSubmitState(current.status, current.checkpoint)) throw new AutoApplyError(SUBMIT_NOT_READY);
+        return acknowledgeSubmitIntent(tx, intent, receiptNonce);
+      }
+      if (!canQueue || !current?.resumeId || current.question !== null || current.status !== "waiting_for_authorization"
+        || !(current.checkpoint === "form_filled" || (replayOnly && current.checkpoint === "queue_retry"))) throw new AutoApplyError(SUBMIT_NOT_READY);
+      if (expiresAt <= new Date()) throw new AutoApplyError(SUBMIT_EXPIRED);
+      if (!proof || proof.mode === "unavailable" || proof.scopeHash !== constraintHash) throw new AutoApplyError(SUBMIT_SCOPE_CHANGED);
+
+      try {
+        requireLegacyPolicy({
+          userId, sessionId, turnId: fillTurnId, stepId: `submit:${applicationTaskId}`, toolCallId, toolName: "application.submit",
+          domain: "application", risk: "external_write", capabilities: ["read", "write", "external_write"],
+          input: { requiresReceipt: true, receiptValidated: true, unknownSensitiveFacts: false },
+        });
+      } catch (error) {
+        throw new AutoApplyError(error instanceof Error ? error.message : "Submission policy denied this application.");
+      }
+
+      const [outbox, event] = await Promise.all([
+        tx.agentOutbox.findUnique({ where: { idempotencyKey: intent.idempotencyKey }, select: { id: true } }),
+        tx.applicationTaskEvent.findFirst({ where: { taskId: applicationTaskId, type: "submission_queued", OR: [
+          { data: { path: ["fillTurnId"], equals: fillTurnId } }, { data: { path: ["receiptId"], equals: approvalId } },
+          { data: { path: ["workerTaskId"], equals: workerTaskId } },
+        ] }, select: { id: true } }),
+      ]);
+      if (outbox || event) throw new AutoApplyError(SUBMIT_NOT_READY);
+      if (expiresAt <= new Date()) throw new AutoApplyError(SUBMIT_EXPIRED);
+
+      const claim = await tx.applicationTask.updateMany({
+        where: { ...taskWhere, workerTaskId: current.workerTaskId, status: "waiting_for_authorization", checkpoint: current.checkpoint,
+          resumeId: current.resumeId, coverLetterId: current.coverLetterId,
+          confirmedAnswers: { equals: current.confirmedAnswers === null ? Prisma.DbNull : current.confirmedAnswers as Prisma.InputJsonValue },
+          question: { equals: Prisma.DbNull } },
+        data: { status: "filling", checkpoint: "submission_authorized", question: Prisma.DbNull, workerTaskId, startedAt: new Date() },
+      });
+      if (claim.count !== 1) throw new AutoApplyError(SUBMIT_NOT_READY);
+      const job = await tx.job.updateMany({
+        where: { id: jobId, userId, url: expectedJobUrl, status: "saved", workflowState: "ready_to_apply", appliedAt: null },
+        data: { workflowState: "queued", analysisNote: "[Approved submission] Applying in the background after explicit user authorization." },
+      });
+      if (job.count !== 1) throw new AutoApplyError(SUBMIT_NOT_READY);
+
+      await tx.applicationTaskEvent.create({ data: {
+        taskId: applicationTaskId, type: "submission_queued", actor: "user", body: "User approved this job for background submission.",
+        data: { applicationTaskId, userId, jobId, sessionId, fillTurnId, approvalId, receiptId: approvalId, constraintHash, workerTaskId },
+      } });
+      await tx.agentOutbox.create({ data: { ...intent, payload: intent.payload as unknown as Prisma.InputJsonObject } });
+      await tx.activity.create({ data: { userId, jobId, type: "agent_action",
+        text: "Agent queued this application after explicit per-job user authorization.", color: "#7C3AED" } });
+      return workerTaskId;
     });
+    return { taskId };
   } catch (error) {
-    throw new AutoApplyError(error instanceof Error ? error.message : "Submission policy denied this application.");
+    if (error instanceof AutoApplyError) throw error;
+    throw new AutoApplyError("Application submission is temporarily unavailable.");
   }
+}
 
-  if (!matchesApplyTaskSubmitPayload(submitPayload, {
-    applicationTaskId: input.applicationTaskId, userId: input.userId, jobId: input.jobId,
-    sessionId: receiptSessionId, fillTurnId, receiptId: approval.id, constraintHash: approval.scopeHash,
-  })) throw new AutoApplyError("The submit payload does not match the current approved application attempt.");
+async function acknowledgeSubmitIntent(tx: Prisma.TransactionClient, intent: ReturnType<typeof createSubmitIntent>, receiptNonce: string) {
+  const { receiptId, userId, sessionId, applicationTaskId, fillTurnId, jobId, constraintHash } = intent.payload;
+  const receipt = await tx.agentApproval.findFirst({ where: { id: receiptId, userId, sessionId, taskId: applicationTaskId, turnId: fillTurnId,
+    jobId, scopeHash: constraintHash, type: "submit_application", status: { in: ["approved", "consumed"] } } });
+  if (!receipt || !submitPayloadMatches(receipt.payload, applicationTaskId, jobId)
+    || !await replayReceiptScopeMatches(receipt, { userId, receiptNonce })) throw new AutoApplyError(SUBMIT_SCOPE_CHANGED);
+  return resolveExistingSubmitIntent(tx, intent);
+}
 
-  const taskId = await db.$transaction(async tx => {
-    const taskWhere = { id: input.applicationTaskId, userId: input.userId, jobId: input.jobId, sessionId: receiptSessionId, fillTurnId };
-    const current = await tx.applicationTask.findFirst({
-      where: taskWhere,
-      select: { status: true, checkpoint: true, workerTaskId: true, resumeId: true, coverLetterId: true, confirmedAnswers: true, question: true },
-    });
-    if (!current) return false;
-    if (current.resumeId !== material.resumeId || current.coverLetterId !== material.coverLetterId ||
-      JSON.stringify(current.confirmedAnswers ?? null) !== JSON.stringify(taskSnapshot.confirmedAnswers ?? null)) return false;
-    if (current.workerTaskId === intent.payload.workerTaskId) {
-      if (!isReplayableSubmitState(current.status, current.checkpoint)) return false;
-      return resolveExistingSubmitIntent(tx, intent);
-    }
-    if (input.replayOnly && approval.status !== "approved") return false;
-    if (current.status !== "waiting_for_authorization" || current.checkpoint !== "form_filled" || !current.resumeId || current.question !== null) return false;
-
-    const resume = await tx.resume.findFirst({
-      where: { id: current.resumeId, userId: input.userId, OR: [{ targetJobId: input.jobId }, { isDefault: true }] }, select: { id: true },
-    });
-    if (!resume) return false;
-    if (current.coverLetterId && !await tx.coverLetter.findFirst({
-      where: { id: current.coverLetterId, userId: input.userId, jobId: input.jobId, resumeId: current.resumeId }, select: { id: true },
-    })) return false;
-
-    const claim = await tx.applicationTask.updateMany({
-      where: { ...taskWhere, workerTaskId: current.workerTaskId, status: "waiting_for_authorization", checkpoint: "form_filled",
-        resumeId: material.resumeId, coverLetterId: material.coverLetterId,
-        confirmedAnswers: { equals: taskSnapshot.confirmedAnswers === null ? Prisma.DbNull : taskSnapshot.confirmedAnswers as Prisma.InputJsonValue }, question: { equals: Prisma.DbNull } },
-      data: { status: "filling", checkpoint: "submission_authorized", question: Prisma.DbNull, workerTaskId: intent.payload.workerTaskId, startedAt: new Date() },
-    });
-    if (claim.count !== 1) {
-      const raced = await tx.applicationTask.findFirst({ where: taskWhere, select: { workerTaskId: true, status: true, checkpoint: true } });
-      return raced?.workerTaskId === intent.payload.workerTaskId && isReplayableSubmitState(raced.status, raced.checkpoint)
-        ? resolveExistingSubmitIntent(tx, intent) : false;
-    }
-    const job = await tx.job.updateMany({
-      where: { id: input.jobId, userId: input.userId, ...(expectedJobUrl ? { url: expectedJobUrl } : {}), status: "saved", workflowState: "ready_to_apply" },
-      data: { workflowState: "queued", analysisNote: "[Approved submission] Applying in the background after explicit user authorization." },
-    });
-    if (job.count !== 1) throw new AutoApplyError("This application is no longer ready for the approved submission step.");
-
-    const lockedApproval = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
-      SELECT "id" FROM "agent_approvals"
-      WHERE "id" = ${approval.id} AND "userId" = ${input.userId} AND "sessionId" = ${receiptSessionId}
-        AND "taskId" = ${input.applicationTaskId} AND "turnId" = ${fillTurnId}
-        AND "jobId" = ${input.jobId} AND "toolCallId" = ${approval.toolCallId}
-        AND "type" = 'submit_application' AND "status" = 'approved' AND "scopeHash" = ${approval.scopeHash}
-        AND "nonceHash" = ${approval.nonceHash} AND "resourceHash" = ${approval.resourceHash}
-        AND "materialHash" = ${snapshotMaterialHash} AND "answersHash" = ${snapshotAnswersHash}
-        AND "revision" = ${approval.revision} AND "expiresAt" = ${approval.expiresAt} AND "expiresAt" > CURRENT_TIMESTAMP
-        AND "payload" = ${JSON.stringify(approval.payload)}::jsonb
-      FOR UPDATE
-    `);
-    if (lockedApproval.length !== 1) throw new AutoApplyError("The approved submission receipt changed before its intent was committed.");
-
-    const identity = intent.payload;
-    await tx.applicationTaskEvent.create({ data: {
-      taskId: input.applicationTaskId, type: "submission_queued", actor: "user", body: "User approved this job for background submission.",
-      data: { applicationTaskId: identity.applicationTaskId, userId: identity.userId, jobId: identity.jobId,
-        sessionId: identity.sessionId, fillTurnId: identity.fillTurnId, approvalId: identity.receiptId, receiptId: identity.receiptId,
-        constraintHash: identity.constraintHash, workerTaskId: identity.workerTaskId },
-    } });
-    await tx.agentOutbox.create({ data: { ...intent, payload: intent.payload as unknown as Prisma.InputJsonObject } });
-    await tx.activity.create({ data: { userId: input.userId, jobId: input.jobId, type: "agent_action",
-      text: "Agent queued this application after explicit per-job user authorization.", color: "#7C3AED" } });
-    return identity.workerTaskId;
-  });
-  if (!taskId) throw new AutoApplyError("This application is no longer ready for the approved submission step.");
-  return { taskId };
+function submitPayloadMatches(value: unknown, applicationTaskId: string, jobId: string): boolean {
+  const payload = asRecord(value);
+  return payload.applicationTaskId === applicationTaskId && payload.jobId === jobId;
 }

@@ -10,7 +10,8 @@ import {
 } from "@jobcopilot/shared"
 
 import { hashArtifactContent } from "../artifacts/hash"
-import { lockOpenSession } from "../session/v2-turn"
+import { AgentCommandError } from "../control-plane/commands/errors"
+import { lockOpenSession } from "../control-plane/commands/transaction"
 import { acquireSourceMaterialFence } from "../source-material-fence"
 import { protocolScope } from "./types"
 
@@ -37,7 +38,12 @@ export async function lockAndReadReviewedSubmitMaterial(tx: Tx, input: ReviewedS
   const hint = parseReviewedApplicationFillSource(fill.input)
   if (hint.kind === "invalid") return UNAVAILABLE
   if (hint.kind === "selected") await acquireSourceMaterialFence(tx, [userId])
-  await lockOpenSession(tx, { userId, sessionId })
+  try {
+    await lockOpenSession(tx, sessionId, userId)
+  } catch (error) {
+    if (error instanceof AgentCommandError && error.code === "agent_session_not_found") return UNAVAILABLE
+    throw error
+  }
   const locks = [
     [Prisma.sql`SELECT "id" FROM "agent_turns" WHERE "id"=${fillTurnId} AND "sessionId"=${sessionId} AND "userId"=${userId} FOR UPDATE`, fillTurnId],
     [Prisma.sql`SELECT "id" FROM "application_tasks" WHERE "id"=${applicationTaskId} AND "sessionId"=${sessionId}
@@ -45,7 +51,8 @@ export async function lockAndReadReviewedSubmitMaterial(tx: Tx, input: ReviewedS
       AND "fillTurnSessionId"=${sessionId} AND "fillTurnUserId"=${userId} FOR UPDATE`, applicationTaskId],
     [Prisma.sql`SELECT "id" FROM "Job" WHERE "id"=${jobId} AND "userId"=${userId} FOR UPDATE`, jobId],
     [Prisma.sql`SELECT "id" FROM "agent_approvals" WHERE "id"=${approvalId} AND "sessionId"=${sessionId} AND "userId"=${userId}
-      AND "taskId"=${applicationTaskId} AND "turnId"=${fillTurnId} AND "jobId"=${jobId} AND "type"='submit_application' FOR UPDATE`, approvalId],
+      AND "taskId"=${applicationTaskId} AND "turnId"=${fillTurnId} AND "jobId"=${jobId} AND "type"='submit_application'
+      AND "status"='approved' AND "consumedAt" IS NULL AND "expiresAt" > clock_timestamp() FOR UPDATE`, approvalId],
   ] as const
   for (const [sql, id] of locks) {
     const rows = await tx.$queryRaw<{ id: string }[]>(sql)
@@ -82,6 +89,7 @@ export async function resolveReviewedSubmitMaterial(
     tx.agentArtifact.findFirst({ where: { id: "application:" + applicationTaskId, userId } }),
   ])
   const legacy = { applicationTaskId, jobId, resumeId: task.resumeId, coverLetterId: task.coverLetterId }
+  if (!await ownedFormMaterials(tx, userId, legacy)) return UNAVAILABLE
   let material: ApplicationSubmissionMaterial = legacy
   if (selection.kind === "selected") {
     const start = starts.length === 1 ? starts[0] : null
@@ -102,7 +110,7 @@ export async function resolveReviewedSubmitMaterial(
     const reviewed = await bindReviewedApplicationSubmissionMaterial(legacy, binding.proof)
     if (!reviewed) return UNAVAILABLE
     material = reviewed
-    if (!await ownedFormMaterials(tx, userId, legacy) || !await currentReviewedSource(tx, userId, sessionId, binding.proof)) return UNAVAILABLE
+    if (!await currentReviewedSource(tx, userId, sessionId, binding.proof)) return UNAVAILABLE
   } else if (starts.length !== 0) return UNAVAILABLE
 
   const answersHash = await hashAgentReceiptValue("answers", task.confirmedAnswers ?? null)
@@ -209,7 +217,10 @@ async function currentReviewedSource(tx: Tx, userId: string, sessionId: string, 
       rows: await tx.$queryRawUnsafe<T[]>(sql, ...params),
     }) }, { userId, jobId })
     return current.preparation.jobId === jobId && current.preparation.sourceDigest === sourceDigest
-  } catch { return false }
+  } catch (error) {
+    if (error instanceof Error && ["selected_job_not_found", "selected_job_base_resume_missing", "selected_job_material_invalid"].includes(error.message)) return false
+    throw error
+  }
 }
 
 function legacyPayloadMatches(value: unknown, material: LegacyApplicationSubmissionMaterial, answers: unknown): boolean {

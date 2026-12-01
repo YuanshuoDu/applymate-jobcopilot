@@ -7,10 +7,12 @@ const mocks = vi.hoisted(() => ({
   approvalFindFirst: vi.fn(),
   transaction: vi.fn(),
   transactionCommit: vi.fn(),
+  txApprovalFindFirst: vi.fn(),
   txTaskFindFirst: vi.fn(),
   txTaskUpdateMany: vi.fn(),
   txTurnFindFirst: vi.fn(),
   approvalLock: vi.fn(),
+  txQueuedEventFindFirst: vi.fn(),
   txTaskEventFindMany: vi.fn(),
   txTaskEventCreate: vi.fn(),
   outboxFindUnique: vi.fn(),
@@ -32,11 +34,14 @@ const mocks = vi.hoisted(() => ({
   resolveAiAccess: vi.fn(),
   startApplicationFillForReview: vi.fn(),
 }));
-let transactionClient: unknown;
+const submitReceipt = vi.hoisted(() => ({ row: null as unknown }));
 
 vi.mock("@/lib/db", () => ({
   db: {
-    agentApproval: { findFirst: mocks.approvalFindFirst },
+    agentApproval: { findFirst: async (input: unknown) => {
+      submitReceipt.row = await mocks.approvalFindFirst(input);
+      return submitReceipt.row;
+    } },
     $transaction: mocks.transaction,
     applicationTask: { findFirst: mocks.taskFindFirst, update: mocks.taskUpdate, updateMany: mocks.taskUpdate },
     resume: { findFirst: mocks.resumeFindFirst },
@@ -101,23 +106,59 @@ describe("auto-apply authorization", () => {
     const materialHash = await hashAgentReceiptValue("material", material), answersHash = await hashAgentReceiptValue("answers", confirmedAnswers ?? null);
     const scopeHash = await hashApprovalScope({
       userId: input.userId, sessionId: "session_1", turnId: "turn_1", jobId: "job_1", toolCallId: "call_1",
-      action: "submit_application", resourceHash: "r".repeat(64), materialHash, answersHash, revision: 0,
+      action: "submit_application", resourceHash: "c".repeat(64), materialHash, answersHash, revision: 0,
       nonceHash, expiresAt: expiresAt.toISOString(),
     });
     return {
-      id: "approval_1", status, nonceHash, resourceHash: "r".repeat(64), payload: material, taskId,
+      id: "approval_1", type: "submit_application", userId: input.userId, status, nonceHash, resourceHash: "c".repeat(64), payload: material, taskId,
       sessionId: "session_1", turnId: "turn_1", toolCallId: "call_1", jobId: "job_1", revision: 0,
-      expiresAt, scopeHash, materialHash, answersHash,
+      expiresAt, scopeHash, materialHash, answersHash, consumedAt: status === "consumed" ? new Date() : null,
     };
   };
+
+  function submitTransactionClient() {
+    let taskSnapshot: Promise<Record<string, unknown> | null> | undefined;
+    return {
+      agentSession: { findFirst: async () => ({ id: input.sessionId }) },
+      agentTurn: { findFirst: mocks.txTurnFindFirst },
+      agentArtifact: { findFirst: async () => null },
+      agentApproval: { findFirst: mocks.txApprovalFindFirst },
+      applicationTask: {
+        findFirst: async (query: { where: { status?: string } }) => {
+          taskSnapshot ??= mocks.txTaskFindFirst(query);
+          const task = await taskSnapshot;
+          if (!task || (query.where.status && query.where.status !== task.status)) return null;
+          return { id: input.applicationTaskId, question: null, confirmedAnswers: null, ...task };
+        },
+        updateMany: mocks.txTaskUpdateMany,
+      },
+      resume: { findFirst: mocks.resumeFindFirst },
+      coverLetter: { findFirst: mocks.coverLetterFindFirst },
+      job: { findFirst: async () => ({ id: input.jobId }), updateMany: mocks.jobUpdateMany },
+      applicationTaskEvent: {
+        findFirst: mocks.txQueuedEventFindFirst,
+        findMany: (query: { where: { type: string } }) => query.where.type === "submission_queued" ? mocks.txTaskEventFindMany(query) : Promise.resolve([]),
+        create: mocks.txTaskEventCreate,
+      },
+      agentOutbox: { findUnique: mocks.outboxFindUnique, create: mocks.outboxCreate },
+      activity: { create: mocks.txActivityCreate },
+      $queryRaw: (query: Prisma.Sql | TemplateStringsArray) => !("text" in query) || query.text.includes('"agent_approvals"')
+        ? mocks.approvalLock(query)
+        : Promise.resolve([{ id: query.values[0] }]),
+    };
+  }
 
   beforeEach(async () => {
     vi.resetModules();
     Object.values(mocks).forEach(mock => mock.mockReset());
     mocks.approvalFindFirst.mockResolvedValue(await makeApproval());
+    submitReceipt.row = null;
+    mocks.txApprovalFindFirst.mockImplementation(async () => submitReceipt.row);
+    mocks.txTurnFindFirst.mockResolvedValue({ id: "turn_1", input: null, status: "completed" });
     mocks.taskFindFirst.mockResolvedValue({ sessionId: "session_1", fillTurnId: "turn_1", resumeId: "resume_1", coverLetterId: null, confirmedAnswers: null });
     mocks.txTaskFindFirst.mockResolvedValue({ status: "waiting_for_authorization", checkpoint: "form_filled", workerTaskId: null, resumeId: "resume_1", coverLetterId: null, confirmedAnswers: null, question: null });
     mocks.txTaskEventFindMany.mockResolvedValue([]);
+    mocks.txQueuedEventFindFirst.mockResolvedValue(null);
     mocks.resumeFindFirst.mockResolvedValue({ id: "resume_1" });
     mocks.coverLetterFindFirst.mockResolvedValue({ id: "cover_1" });
     mocks.jobFindFirst.mockResolvedValue({
@@ -125,20 +166,9 @@ describe("auto-apply authorization", () => {
     });
     mocks.userFindUnique.mockResolvedValue({ accountStatus: "active" });
     mocks.approvalLock.mockResolvedValue([{ id: "approval_1" }]);
-    transactionClient = {
-      applicationTask: { findFirst: mocks.txTaskFindFirst, updateMany: mocks.txTaskUpdateMany },
-      agentTurn: { findFirst: mocks.txTurnFindFirst },
-      resume: { findFirst: mocks.resumeFindFirst },
-      coverLetter: { findFirst: mocks.coverLetterFindFirst },
-      job: { updateMany: mocks.jobUpdateMany },
-      applicationTaskEvent: { findMany: mocks.txTaskEventFindMany, create: mocks.txTaskEventCreate },
-      agentOutbox: { findUnique: mocks.outboxFindUnique, create: mocks.outboxCreate },
-      activity: { create: mocks.txActivityCreate },
-      $queryRaw: mocks.approvalLock,
-    };
     mocks.transaction.mockImplementation(async (callback: (tx: unknown) => unknown) => {
       if (typeof callback === "function") {
-        const result = await callback(transactionClient);
+        const result = await callback(submitTransactionClient());
         mocks.transactionCommit();
         return result;
       }
@@ -184,8 +214,10 @@ describe("auto-apply authorization", () => {
       payload: expect.objectContaining({ workerTaskId: result.taskId, receiptId: "approval_1", submitPayload: expect.objectContaining({ receiptId: "approval_1" }) }),
     }) }));
     const approvalLockQuery = mocks.approvalLock.mock.calls[0]?.[0] as { text?: string; values?: unknown[] } | undefined;
-    expect(approvalLockQuery?.text).toMatch(/"taskId" = \$\d+/);
+    expect(approvalLockQuery?.text).toMatch(/"taskId"\s*=\s*\$\d+/);
+    expect(approvalLockQuery?.text).toContain('"expiresAt" > clock_timestamp()');
     expect(approvalLockQuery?.values).toContain(input.applicationTaskId);
+    expect(mocks.approvalLock.mock.invocationCallOrder[0]).toBeLessThan(mocks.txTaskUpdateMany.mock.invocationCallOrder[0]);
     expect(mocks.transaction).toHaveBeenCalled();
   }, 15_000);
 
@@ -321,7 +353,7 @@ describe("auto-apply authorization", () => {
       let release!: () => void;
       transactionQueue = new Promise<void>(resolve => { release = resolve; });
       await previous;
-      try { const result = await callback(transactionClient); mocks.transactionCommit(); return result; }
+      try { const result = await callback(submitTransactionClient()); mocks.transactionCommit(); return result; }
       finally { release(); }
     });
     const { queueAutonomousApplication } = await import("./auto-apply");
@@ -336,7 +368,7 @@ describe("auto-apply authorization", () => {
     expect(mocks.jobUpdateMany).toHaveBeenCalledTimes(1);
     expect(mocks.txTaskEventCreate).toHaveBeenCalledTimes(1);
     expect(mocks.outboxCreate).toHaveBeenCalledTimes(1);
-    expect(mocks.approvalLock).toHaveBeenCalledTimes(1);
+    expect(mocks.approvalLock).toHaveBeenCalledTimes(2);
     expect(mocks.outboxCreate.mock.calls[0]?.[0]?.data.payload.submitPayload.applyUrl).toBe(input.applyUrl);
     expect(mocks.jobUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ url: input.applyUrl }) }));
     expect(mocks.runtimeFeatureEnabled).toHaveBeenCalled();
@@ -377,15 +409,15 @@ describe("auto-apply authorization", () => {
     expect(mocks.enqueueApplyTask).not.toHaveBeenCalled();
   });
 
-  it("rolls back task and job claims when the locked receipt no longer matches the ApplicationTask", async () => {
+  it("does not claim the task or Job when the receipt no longer matches under the locks", async () => {
     mocks.approvalLock.mockResolvedValueOnce([]);
     const { queueAutonomousApplication } = await import("./auto-apply");
 
     await expect(queueAutonomousApplication({ ...input, replayOnly: true })).rejects.toThrow("receipt changed");
-    expect(mocks.txTaskUpdateMany).toHaveBeenCalledTimes(1);
-    expect(mocks.jobUpdateMany).toHaveBeenCalledTimes(1);
+    expect(mocks.txTaskUpdateMany).not.toHaveBeenCalled();
+    expect(mocks.jobUpdateMany).not.toHaveBeenCalled();
     const lockedApprovalQuery = mocks.approvalLock.mock.calls[0]?.[0] as { text?: string; values?: unknown[] } | undefined;
-    expect(lockedApprovalQuery?.text).toContain('"taskId" =');
+    expect(lockedApprovalQuery?.text).toContain('"taskId"=');
     expect(lockedApprovalQuery?.values).toContain(input.applicationTaskId);
     expect(mocks.transactionCommit).not.toHaveBeenCalled();
     expect(mocks.txTaskEventCreate).not.toHaveBeenCalled();
@@ -463,7 +495,7 @@ describe("auto-apply authorization", () => {
     });
     const { queueAutonomousApplication } = await import("./auto-apply");
 
-    await expect(queueAutonomousApplication(input)).rejects.toThrow("no longer ready");
+    await expect(queueAutonomousApplication(input)).rejects.toThrow("material proof is unavailable");
     expect(mocks.txTaskUpdateMany).not.toHaveBeenCalled();
     expect(mocks.jobUpdateMany).not.toHaveBeenCalled();
     expect(mocks.txTaskEventCreate).not.toHaveBeenCalled();
@@ -506,7 +538,7 @@ describe("auto-apply authorization", () => {
     mocks.outboxCreate.mockRejectedValueOnce(new Error("outbox unavailable"));
     const { queueAutonomousApplication } = await import("./auto-apply");
 
-    await expect(queueAutonomousApplication(input)).rejects.toThrow("outbox unavailable");
+    await expect(queueAutonomousApplication(input)).rejects.toThrow("temporarily unavailable");
     expect(mocks.transactionCommit).not.toHaveBeenCalled();
     expect(mocks.txTaskUpdateMany).toHaveBeenCalledTimes(1);
     expect(mocks.jobUpdateMany).toHaveBeenCalledTimes(1)
@@ -525,7 +557,9 @@ describe("auto-apply authorization", () => {
     };
     const taskBefore = structuredClone(state.task), jobBefore = structuredClone(state.job);
     let taskWrites = 0, jobWrites = 0, eventWrites = 0, outboxWrites = 0, activityWrites = 0;
+    const reads = submitTransactionClient();
     const tx = {
+      ...reads,
       applicationTask: {
         findFirst: async () => structuredClone(state.task),
         updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
@@ -538,9 +572,9 @@ describe("auto-apply authorization", () => {
       job: { updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
         if (where.url !== state.job.url || where.workflowState !== state.job.workflowState) return { count: 0 };
         jobWrites++; Object.assign(state.job, data); return { count: 1 };
-      } },
+      }, findFirst: reads.job.findFirst },
       applicationTaskEvent: {
-        findMany: async () => state.events,
+        ...reads.applicationTaskEvent,
         create: async ({ data }: { data: unknown }) => { eventWrites++; state.events.push(structuredClone(data)); return data; },
       },
       agentOutbox: {
@@ -548,7 +582,6 @@ describe("auto-apply authorization", () => {
         create: async ({ data }: { data: unknown }) => { outboxWrites++; state.outbox.push(structuredClone(data)); return data; },
       },
       activity: { create: async () => { activityWrites++; throw new Error("post-outbox write failed"); } },
-      $queryRaw: mocks.approvalLock,
     };
     mocks.transaction.mockImplementation(async (callback: (tx: unknown) => unknown) => {
       const before: ProducerState = structuredClone(state);
@@ -563,7 +596,7 @@ describe("auto-apply authorization", () => {
     });
     const { queueAutonomousApplication } = await import("./auto-apply");
 
-    await expect(queueAutonomousApplication(input)).rejects.toThrow("post-outbox write failed");
+    await expect(queueAutonomousApplication(input)).rejects.toThrow("temporarily unavailable");
 
     expect(taskWrites).toBe(1);
     expect(jobWrites).toBe(1);
@@ -723,7 +756,7 @@ describe("auto-apply authorization", () => {
     mocks.resumeFindFirst.mockResolvedValueOnce(null);
     const { queueAutonomousApplication } = await import("./auto-apply");
 
-    await expect(queueAutonomousApplication(input)).rejects.toThrow("no longer ready");
+    await expect(queueAutonomousApplication(input)).rejects.toThrow("material proof is unavailable");
 
     expect(mocks.enqueueApplyTask).not.toHaveBeenCalled();
   });
@@ -737,7 +770,7 @@ describe("auto-apply authorization", () => {
     mocks.coverLetterFindFirst.mockResolvedValueOnce(null);
     const { queueAutonomousApplication } = await import("./auto-apply");
 
-    await expect(queueAutonomousApplication(input)).rejects.toThrow("no longer ready");
+    await expect(queueAutonomousApplication(input)).rejects.toThrow("material proof is unavailable");
 
     expect(mocks.enqueueApplyTask).not.toHaveBeenCalled();
   });

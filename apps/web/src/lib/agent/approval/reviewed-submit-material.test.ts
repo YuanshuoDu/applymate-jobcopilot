@@ -6,11 +6,26 @@ import {
   hashAgentReceiptValue, hashApplicationSubmissionMaterial, REVIEWED_APPLICATION_FILL_BROWSER_START_SCHEMA,
   REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA,
 } from "@jobcopilot/shared"
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { hashArtifactContent } from "../artifacts/hash"
 import { protocolScope } from "./types"
 import { lockAndReadReviewedSubmitMaterial, replayReceiptScopeMatches, resolveReviewedSubmitMaterial } from "./reviewed-submit-material"
+
+const queue = vi.hoisted(() => ({
+  db: {
+    user: { findUnique: vi.fn() }, job: { findFirst: vi.fn() }, applicationTask: { findFirst: vi.fn() },
+    agentApproval: { findFirst: vi.fn() }, $transaction: vi.fn(),
+  },
+  entitlement: vi.fn(), aiAccess: vi.fn(), feature: vi.fn(), enqueue: vi.fn(),
+}))
+vi.mock("@/lib/db", () => ({ db: queue.db }))
+vi.mock("@/lib/entitlements", () => ({ isFeatureAllowed: queue.entitlement, resolveAiAccess: queue.aiAccess }))
+vi.mock("@/lib/runtime-feature-flags", () => ({ isRuntimeFeatureEnabled: queue.feature }))
+vi.mock("@/lib/agent/control-plane/commands/agent-command-service", () => ({ AgentCommandService: vi.fn() }))
+vi.mock("@/lib/apply-queue-client", async original => ({
+  ...await original<typeof import("@/lib/apply-queue-client")>(), enqueueApplyTask: queue.enqueue,
+}))
 
 type Where = Record<string, unknown>
 type Query = { where: Where }
@@ -48,8 +63,8 @@ async function fixture(kind: "reviewed" | "legacy" | "objective" = "reviewed") {
   const approvalId = reviewed || kind === "objective" ? `application-fill:${taskId}:${fillTurnId}` : "legacy-v1-approval"
   const input = { ...ids, approvalId }
   const session = { id: sessionId, userId, status: "waiting_for_user" }
-  const job = { id: jobId, userId, company: "Synthetic company", role: "Engineer", location: "Dublin", status: "saved",
-    score: null, url: "https://example.invalid/synthetic-role", source: null, salary: null, description: "Owned synthetic role",
+  const job = { id: jobId, userId, company: "Acme", role: "Engineer", location: "Dublin", status: "saved",
+    score: null, url: "https://jobs.lever.co/acme/synthetic-role", source: "lever", salary: null, description: "Join Acme. Build products.",
     keywords: null, workflowState: "ready_to_apply", appliedAt: null }
   const { userId: _owner, workflowState: _workflow, appliedAt: _applied, ...jobSnapshot } = job
   const resume = { id: "resume-1", kind: "base", userId, targetJobId: null, isDefault: true, name: "Synthetic CV",
@@ -66,7 +81,7 @@ async function fixture(kind: "reviewed" | "legacy" | "objective" = "reviewed") {
   const payload = { applicationTaskId: taskId, jobId, resumeId: resume.id, coverLetterId: cover.id }
   const answers: Record<string, string> = { rightToWork: "confirmed" }
   const task = { id: taskId, userId, sessionId, jobId, fillTurnId, fillTurnSessionId: sessionId, fillTurnUserId: userId,
-    status: "waiting_for_authorization", checkpoint: "form_filled", question: null as unknown, confirmedAnswers: answers,
+    status: "waiting_for_authorization", checkpoint: "form_filled", workerTaskId: null as string | null, question: null as unknown, confirmedAnswers: answers,
     resumeId: payload.resumeId, coverLetterId: payload.coverLetterId }
   const material = reviewed ? await bindReviewedApplicationSubmissionMaterial(payload, proof) : payload
   const answersHash = await hashAgentReceiptValue("answers", answers)
@@ -147,6 +162,7 @@ async function fixture(kind: "reviewed" | "legacy" | "objective" = "reviewed") {
         if (text.includes(`"${table}"`) && text.includes("FOR UPDATE")) {
           trace.push(boundary)
           locks.before(boundary)
+          if (boundary === "approval" && (approval.status !== "approved" || approval.consumedAt !== null || approval.expiresAt <= new Date())) return []
           return [{ id }]
         }
       }
@@ -163,13 +179,22 @@ async function fixture(kind: "reviewed" | "legacy" | "objective" = "reviewed") {
   }
   const client = tx as unknown as Prisma.TransactionClient
   const read = (changes: Partial<typeof input> = {}) => resolveReviewedSubmitMaterial(client, { ...input, ...changes })
-  const locked = () => lockAndReadReviewedSubmitMaterial(client, input)
+  const locked = () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(now)
+    return lockAndReadReviewedSubmitMaterial(client, input)
+  }
   const expected = { mode: reviewed ? "reviewed" : "legacy", resourceHash, materialHash, answersHash, scopeHash: approval.scopeHash }
   return { input, client, tx, trace, locks, read, locked, expected, scopeInput, session, job, resume, cover, persona, fill, task, approval, base,
     artifacts, start, starts, filler, fillers, source, graph, head, draft, review, reviews, audit, events }
 }
 
 const unavailable = { mode: "unavailable" }
+afterEach(() => {
+  vi.useRealTimers()
+  vi.clearAllMocks()
+})
+
 describe("reviewed submit material", () => {
   it("uses the reviewed fence before scope locks and returns only matching digests", async () => {
     const state = await fixture()
@@ -293,5 +318,169 @@ describe("reviewed submit material", () => {
     const state = await fixture()
     change(state)
     await expect(state.read()).resolves.toEqual(unavailable)
+  })
+})
+
+async function mountQueue(state: Awaited<ReturnType<typeof fixture>>) {
+  vi.useFakeTimers({ toFake: ["Date"] })
+  vi.setSystemTime(now)
+  const { queueAutonomousApplication } = await import("../../auto-apply")
+  const { tx, task, job, trace } = state
+  const intents: { id: string; idempotencyKey: string; payload: unknown }[] = []
+  const events: { taskId: string; type: string; data: unknown }[] = []
+  const producer = {
+    ...tx,
+    applicationTask: { ...tx.applicationTask, updateMany: vi.fn(async ({ where, data }: { where: Where; data: object }) => {
+      if (where.workerTaskId !== task.workerTaskId || where.status !== task.status || where.checkpoint !== task.checkpoint) return { count: 0 }
+      trace.push("task-cas")
+      Object.assign(task, data)
+      return { count: 1 }
+    }) },
+    job: { ...tx.job, updateMany: vi.fn(async ({ where, data }: { where: Where; data: object }) => {
+      if (!matches(job, where)) return { count: 0 }
+      trace.push("job-cas")
+      Object.assign(job, data)
+      return { count: 1 }
+    }) },
+    applicationTaskEvent: {
+      findFirst: findFirst(events),
+      findMany: (input: Query & { take: number }) => input.where.type === "submission_queued"
+        ? Promise.resolve(events.filter(row => matches(row, input.where))) : tx.applicationTaskEvent.findMany(input),
+      create: vi.fn(async ({ data }: { data: typeof events[number] }) => {
+        trace.push("event-write")
+        events.push(data)
+      }),
+    },
+    agentOutbox: { findUnique: findFirst(intents), create: vi.fn(async ({ data }: { data: typeof intents[number] }) => {
+      trace.push("outbox-write")
+      intents.push(data)
+    }) },
+    activity: { create: vi.fn(async () => { trace.push("activity-write") }) },
+  }
+  queue.db.user.findUnique.mockResolvedValue({ accountStatus: "active" })
+  queue.db.job.findFirst.mockImplementation(findFirst([job]))
+  queue.db.applicationTask.findFirst.mockImplementation(async input => {
+    const found = await tx.applicationTask.findFirst(input)
+    return found && { ...found }
+  })
+  queue.db.agentApproval.findFirst.mockImplementation(async input => {
+    const found = await tx.agentApproval.findFirst(input)
+    return found && { ...found }
+  })
+  queue.db.$transaction.mockImplementation(async (callback: (client: typeof producer) => unknown) => {
+    trace.push("transaction")
+    const result = await callback(producer)
+    trace.push("commit")
+    return result
+  })
+  queue.entitlement.mockResolvedValue(true)
+  queue.aiAccess.mockResolvedValue("allowed")
+  queue.feature.mockResolvedValue(true)
+  return {
+    submit: (replayOnly = false) => queueAutonomousApplication({ ...state.input, applyUrl: replayOnly ? null : job.url, replayOnly }),
+    producer, intents, events,
+  }
+}
+
+describe("reviewed submit proof at the Web queue boundary", () => {
+  it("writes one intent under the owner fence and the actual v2 proof, with identity only in durable data", async () => {
+    const state = await fixture(), mounted = await mountQueue(state)
+    const result = await mounted.submit()
+    expect(state.trace).toEqual(["transaction", "hint", "source-fence", "verify-fence", "session", "turn", "task", "job",
+      "approval", "source-read", "source-read", "source-read", "task-cas", "job-cas", "event-write", "outbox-write", "activity-write", "commit"])
+    expect(state.task.workerTaskId).toBe(result.taskId)
+    expect(mounted.intents).toHaveLength(1)
+    expect(mounted.events).toHaveLength(1)
+    expect(mounted.intents[0].payload).toMatchObject({ receiptId: state.approval.id, workerTaskId: result.taskId,
+      sessionId, fillTurnId, applicationTaskId, jobId, userId, constraintHash: state.approval.scopeHash })
+    const durable = JSON.stringify([mounted.intents, mounted.events])
+    for (const secret of [receiptNonce, body, sourceTurnId, state.start.data.leaseOwner, state.review.reviewHash, "rightToWork"]) {
+      expect(durable).not.toContain(secret)
+    }
+    expect(queue.enqueue).not.toHaveBeenCalled()
+  })
+
+  it("acknowledges only exact committed evidence after Worker consumption and source expiry", async () => {
+    const state = await fixture(), mounted = await mountQueue(state)
+    const first = await mounted.submit()
+    state.approval.status = "consumed"
+    state.approval.consumedAt = now
+    state.task.status = "submitted"
+    state.task.checkpoint = "submission_verified"
+    state.starts.length = 0
+    state.head.version++
+    vi.setSystemTime(new Date(expiresAt.getTime() + 1_000))
+    state.trace.length = 0
+    queue.feature.mockResolvedValue(false).mockClear()
+    await expect(mounted.submit(true)).resolves.toEqual(first)
+    expect(state.trace).toEqual(["transaction", "commit"])
+    expect(queue.feature).not.toHaveBeenCalled()
+    expect(mounted.producer.applicationTask.updateMany).toHaveBeenCalledOnce()
+    expect(mounted.intents).toHaveLength(1)
+    mounted.events.length = 0
+    await expect(mounted.submit(true)).rejects.toThrow("existing submit intent conflicts")
+    expect(mounted.intents).toHaveLength(1)
+    expect(queue.enqueue).not.toHaveBeenCalled()
+  })
+
+  it.each(["legacy", "objective"] as const)("queues the %s v1 artifact with its original receipt scope", async kind => {
+    const state = await fixture(kind), mounted = await mountQueue(state)
+    await expect(mounted.submit()).resolves.toHaveProperty("taskId", expect.stringMatching(/^apply-submit-/))
+    expect(state.trace).not.toContain("source-fence")
+    expect(mounted.intents[0]?.payload).toMatchObject({ constraintHash: state.approval.scopeHash })
+    expect(queue.enqueue).not.toHaveBeenCalled()
+  })
+
+  it("recovers queue_retry only on an explicit same-receipt decision replay and publishes once", async () => {
+    const state = await fixture(), mounted = await mountQueue(state)
+    state.task.checkpoint = "queue_retry"
+    await expect(mounted.submit()).rejects.toThrow("no longer ready")
+    expect(mounted.producer.applicationTask.updateMany).not.toHaveBeenCalled()
+    const queued = await mounted.submit(true)
+    await expect(mounted.submit(true)).resolves.toEqual(queued)
+    expect(mounted.producer.applicationTask.updateMany).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      where: expect.objectContaining({ checkpoint: "queue_retry", fillTurnId, status: "waiting_for_authorization" }),
+    }))
+    expect(mounted.intents).toHaveLength(1)
+    expect(mounted.events).toHaveLength(1)
+  })
+
+  it("rejects a pre-dispatch retry when the same Fill Turn already has a queued event", async () => {
+    const state = await fixture(), mounted = await mountQueue(state)
+    state.task.checkpoint = "queue_retry"
+    mounted.events.push({ taskId: applicationTaskId, type: "submission_queued", data: { fillTurnId, receiptId: "other-receipt" } })
+    await expect(mounted.submit(true)).rejects.toThrow("no longer ready")
+    expect(mounted.producer.applicationTask.updateMany).not.toHaveBeenCalled()
+    expect(mounted.producer.agentOutbox.create).not.toHaveBeenCalled()
+  })
+
+  it.each<[string, (state: Awaited<ReturnType<typeof fixture>>) => void, string]>([
+    ["lost selector with a v2 manifest", s => { s.fill.input = null }, "material proof is unavailable"],
+    ["a missing browser receipt", s => { s.starts.length = 0 }, "material proof is unavailable"],
+    ["source drift once the Job locks", s => {
+      s.locks.before = boundary => { if (boundary === "job") s.job.description = "Source changed" }
+    }, "material proof is unavailable"],
+    ["changed confirmed answers", s => { s.task.confirmedAnswers.rightToWork = "changed" }, "material proof is unavailable"],
+    ["an expired receipt under the locks", s => {
+      s.locks.before = boundary => { if (boundary === "approval") vi.setSystemTime(expiresAt) }
+    }, "approval expired"],
+    ["a retired receipt under the locks", s => {
+      s.locks.before = boundary => { if (boundary === "approval") s.approval.status = "expired" }
+    }, "material proof is unavailable"],
+    ["a stopped Fill Turn", s => {
+      s.locks.before = boundary => { if (boundary === "turn") s.task.status = "cancelled" }
+    }, "no longer ready"],
+    ["a source store exception", s => {
+      s.tx.$queryRawUnsafe.mockRejectedValueOnce(new Error("private source store details"))
+    }, "temporarily unavailable"],
+  ])("rejects %s before the task, Job or outbox changes", async (_label, arrange, message) => {
+    const state = await fixture(), mounted = await mountQueue(state)
+    arrange(state)
+    await expect(mounted.submit()).rejects.toThrow(message)
+    expect(mounted.producer.applicationTask.updateMany).not.toHaveBeenCalled()
+    expect(mounted.producer.job.updateMany).not.toHaveBeenCalled()
+    expect(mounted.producer.applicationTaskEvent.create).not.toHaveBeenCalled()
+    expect(mounted.producer.agentOutbox.create).not.toHaveBeenCalled()
+    expect(queue.enqueue).not.toHaveBeenCalled()
   })
 })
