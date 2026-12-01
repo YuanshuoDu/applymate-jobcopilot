@@ -264,6 +264,63 @@ function budgetStore(failConsumed = false, rootLimits?: TreeBudgetExecutionLimit
 }
 
 describe("child executor composition", () => {
+  it("adds the verified Analyst city only to model requests and preserves candidates, goal and tools", async () => {
+    const child = { ...structuredLease("analyst"), taskType: "job_analysis", goal: "Rank the existing Scout candidates",
+      context: { selectedLocation: "parent-claim", taskGraphDependencyResults: { candidates: ["scout-job-one", "scout-job-two"] } } }
+    const run = async (location: { kind: "scoped"; selectedLocation: string } | { kind: "ordinary" }) => {
+      const requests: HarnessModelRequest[] = [], eventPayloads: unknown[] = []
+      const adapter = finalTextModel(JSON.stringify(validAnalystResult()))
+      const loadObjectiveAnalystLocationModelContext = vi.fn(async () => location)
+      const executor = createChildExecutor({
+        store: executionStore([], requests, eventPayloads), treeBudget: budgetStore().store,
+        authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null, settle: async () => undefined, settleUnknown: async () => undefined }),
+        modelRuntimeFactory: () => ({ ...adapter, stream: request => { requests.push(request); return adapter.stream(request) } }),
+        toolRuntimeFactory: () => childToolRuntime([tool("jobs.search", "jobs"), tool("persona.retrieve", "persona")],
+          async (_context, request) => ({ ...request, status: "completed", output: { jobs: [{ id: "job-1", source: "greenhouse" }] }, errorCode: null })),
+        loadObjectiveAnalystLocationModelContext,
+      })
+      const result = await executor({ lease: child })
+      expect(result).toMatchObject({ status: "completed" })
+      expect(loadObjectiveAnalystLocationModelContext).toHaveBeenCalledExactlyOnceWith(child)
+      return { requests, eventPayloads, result }
+    }
+    const ordinary = await run({ kind: "ordinary" }), scoped = await run({ kind: "scoped", selectedLocation: "dublin" })
+    const city = '"selectedLocation":"dublin"'
+    const system = (request: HarnessModelRequest) => request.messages.filter(message => message.role === "system")
+      .flatMap(message => message.content).flatMap(part => part.type === "text" ? [part.text] : []).join("\n")
+
+    expect(scoped.requests).toHaveLength(2)
+    for (const [index, request] of scoped.requests.entries()) {
+      expect(system(request)).toContain(city)
+      expect(system(ordinary.requests[index]!)).not.toContain("selected city")
+      expect(request.tools).toEqual(ordinary.requests[index]?.tools)
+      const prompt = JSON.stringify(request.messages)
+      expect(prompt).toContain(child.goal)
+      expect(prompt).toContain("scout-job-one")
+      expect(prompt).toContain("scout-job-two")
+    }
+    expect(scoped.result).toEqual(ordinary.result)
+    expect(JSON.stringify(scoped.eventPayloads)).not.toMatch(/dublin|objective-analyst-location/u)
+  })
+
+  it("terminates before constructing a tool or model for invalid required Analyst location authority", async () => {
+    const toolRuntimeFactory = vi.fn(() => childToolRuntime([tool("jobs.search", "jobs")]))
+    const modelRuntimeFactory = vi.fn(() => textOnlyModel("must not run"))
+    const events: Array<{ type: string; taskId: string }> = []
+    const executor = createChildExecutor({
+      store: executionStore(events, []), treeBudget: budgetStore().store,
+      authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null, settle: async () => undefined, settleUnknown: async () => undefined }),
+      modelRuntimeFactory, toolRuntimeFactory,
+      loadObjectiveAnalystLocationModelContext: async () => ({ kind: "invalid" }),
+    })
+    await expect(executor({ lease: structuredLease("analyst") })).resolves.toEqual({
+      status: "failed", failureReason: "task_graph_analyst_location_binding_invalid", retryDisposition: "terminal",
+    })
+    expect(modelRuntimeFactory).not.toHaveBeenCalled()
+    expect(toolRuntimeFactory).not.toHaveBeenCalled()
+    expect(events).toEqual([])
+  })
+
   it("starts the logical successor of a source-only resolved wait and acknowledges its persisted physical step", async () => {
     const child = lease(), requests: HarnessModelRequest[] = [], started: Array<{ id: string; ordinal: number }> = []
     const waitInput = { idempotencyKey: "wait-key", taskIds: ["grandchild-1"], mode: "all", timeoutMs: 5_000 }
