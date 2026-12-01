@@ -25,7 +25,7 @@ describe("multipart runtime failure observation", () => {
   it("reports only the scoped state-loader phase and preserves its original exception", async () => {
     const emit = vi.fn(), failure = new Error("turn_not_owned")
     const observe = await createObservation(emit)
-    const createRuntime = async (_pool: unknown, options: { stateLoader: typeof sourceState }) => ({
+    const createRuntime = async (_pool: unknown, options: { stateLoader: Loader }) => ({
       execute: async () => options.stateLoader("pool", lease),
     })
     const runtime = await observe.wrapRuntimeFactory(createRuntime, async () => { throw failure }, sourceState)("pool", {})
@@ -38,7 +38,7 @@ describe("multipart runtime failure observation", () => {
   it("classifies the genuine fill-preparation loader and preserves its original throw", async () => {
     const emit = vi.fn(), failure = new Error("application_fill_state_invalid")
     const observe = await createObservation(emit)
-    const runtime = await observe.wrapRuntimeFactory(async (_pool: unknown, options: { applicationFillPreparationLoader: typeof sourceState }) => ({
+    const runtime = await observe.wrapRuntimeFactory(async (_pool: unknown, options: { applicationFillPreparationLoader: Loader }) => ({
       execute: async () => options.applicationFillPreparationLoader("pool", lease),
     }), sourceState, async () => { throw failure })("pool", {})
     expect(observe.arm(scope)).toBe(true)
