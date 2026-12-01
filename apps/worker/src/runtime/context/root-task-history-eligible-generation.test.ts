@@ -3,6 +3,7 @@ import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-p
 import { acquireRootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import {
   bumpRootTaskHistoryEligibleSourceGeneration, readRootTaskHistoryEligibleSourceGeneration,
+  readRootTaskHistoryEligibleSourceGenerationForUpdate,
 } from "./root-task-history-eligible-generation.js"
 
 type Client = Parameters<typeof readRootTaskHistoryEligibleSourceGeneration>[0]
@@ -75,6 +76,39 @@ describe("private Root history source generation", () => {
     await expect(readRootTaskHistoryEligibleSourceGeneration(fake.client, scope)).resolves.toMatchObject({ generation: "43" })
     await fake.client.query("ROLLBACK")
     await expect(readRootTaskHistoryEligibleSourceGeneration(fake.client, scope)).resolves.toEqual({ status: "exact", generation: "42" })
+  })
+
+  it("locks only an existing exact generation after validating the owner transaction", async () => {
+    const fake = transactionClient("42")
+    const lock = await acquireRootTaskHistoryChronologyLock(fake.client, scope.userId)
+    await expect(readRootTaskHistoryEligibleSourceGenerationForUpdate(fake.client, scope, lock))
+      .resolves.toEqual({ status: "exact", generation: "42" })
+    const statements = fake.query.mock.calls.map(([sql]) => sql)
+    const xidCheck = statements.findIndex(sql => sql.includes("pg_current_xact_id"))
+    const rowLock = statements.findIndex(sql => sql.startsWith('SELECT "userId"'))
+    expect(xidCheck).toBeLessThan(rowLock)
+    expect(statements[rowLock]).toContain("FOR UPDATE")
+    expect(statements.some(sql => /^(INSERT|UPDATE|DELETE)/.test(sql))).toBe(false)
+
+    const absent = transactionClient()
+    const absentLock = await acquireRootTaskHistoryChronologyLock(absent.client, scope.userId)
+    await expect(readRootTaskHistoryEligibleSourceGenerationForUpdate(absent.client, scope, absentLock))
+      .resolves.toEqual({ status: "absent" })
+  })
+
+  it("rejects foreign owner and transaction locks before locking a generation row", async () => {
+    const fake = transactionClient("7")
+    const foreign = await acquireRootTaskHistoryChronologyLock(fake.client, foreignScope.userId)
+    const before = fake.query.mock.calls.length
+    await expect(readRootTaskHistoryEligibleSourceGenerationForUpdate(fake.client, scope, foreign))
+      .rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(fake.query.mock.calls).toHaveLength(before)
+    const owned = await acquireRootTaskHistoryChronologyLock(fake.client, scope.userId)
+    const other = transactionClient("7")
+    other.setXid("101")
+    await expect(readRootTaskHistoryEligibleSourceGenerationForUpdate(other.client, scope, owned))
+      .rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(other.query.mock.calls.map(([sql]) => sql)).toEqual(['SELECT pg_current_xact_id()::text AS "xid8"'])
   })
 
   it("rejects another owner's lock and a lock from another transaction before writing", async () => {
