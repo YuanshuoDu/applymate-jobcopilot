@@ -1,0 +1,142 @@
+import type { Pool, PoolClient } from "pg"
+import type { ReviewedApplicationFillSourceSelection } from "@jobcopilot/shared"
+import { withExactAttemptFence } from "../queue/application-submit-fence.js"
+import { createPgApprovalStore } from "../runtime/approval/pg-store.js"
+import type { ApplicationSubmissionStartScope } from "./application-task-state.js"
+import {
+  hasReviewedSubmissionEvidence,
+  readReviewedApplicationSubmitMaterial,
+  readReviewedApplicationSubmitSelection,
+} from "./reviewed-application-submit-material.js"
+import { acquireSourceMaterialFence } from "./source-material-fence.js"
+
+type ReviewedRequestProof = Readonly<{
+  kind: "reviewed"
+  sourceTurnId: string
+  reservationId: string
+  artifactHash: string
+  consumedAt: string
+}>
+export type SubmissionRequestProof = Readonly<{ kind: "legacy" }> | ReviewedRequestProof
+type RequestPhase = Readonly<{ kind: "marker" }> | Readonly<{ kind: "boundary"; marker: SubmissionRequestProof }>
+type RequestProofResult = Readonly<{ kind: "current"; proof: SubmissionRequestProof }>
+  | Readonly<{ kind: "stopped" | "inactive" | "superseded" }>
+type AttemptRow = {
+  id: string; userId: string; jobId: string; receiptId: string; constraintHash: string; artifactHash: string; state: string
+}
+
+/** Checks one phase on the open tenant transaction and leaves its fences held for the caller. */
+export async function inspectApplicationSubmitRequestFence(
+  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, phase: RequestPhase,
+): Promise<RequestProofResult> {
+  const hint = await readReviewedApplicationSubmitSelection(client, scope)
+  const expected = phase.kind === "boundary" ? phase.marker : undefined
+  const needsSourceFence = hint.kind === "selected" || expected?.kind === "reviewed"
+  if (needsSourceFence) await acquireSourceMaterialFence(client, [scope.userId])
+
+  const result = await withExactAttemptFence(client, scope, async (): Promise<RequestProofResult> => {
+    if (await readApplicationSubmissionStoppedWithClient(client, scope)) return { kind: "stopped" }
+    const selection = await readReviewedApplicationSubmitSelection(client, scope)
+    if (!sameSelection(hint, selection) || selection.kind === "invalid") return { kind: "inactive" }
+    if (selection.kind === "absent") {
+      if (expected?.kind === "reviewed" || await hasReviewedSubmissionEvidence(client, scope)) return { kind: "inactive" }
+      return { kind: "current", proof: { kind: "legacy" } }
+    }
+    if (expected && (expected.kind !== "reviewed" || expected.sourceTurnId !== selection.sourceTurnId)) {
+      return { kind: "inactive" }
+    }
+    const proof = await readCurrentReviewedRequest(pool, client, scope, phase.kind, selection.sourceTurnId)
+    if (!proof || (expected?.kind === "reviewed" && !sameReservation(expected, proof))) return { kind: "inactive" }
+    return { kind: "current", proof }
+  })
+  if (result.kind === "superseded") {
+    return { kind: phase.kind === "boundary" && (hint.kind !== "absent" || expected?.kind === "reviewed") ? "inactive" : "superseded" }
+  }
+  return result.value
+}
+
+function sameSelection(a: ReviewedApplicationFillSourceSelection, b: ReviewedApplicationFillSourceSelection): boolean {
+  return a.kind === b.kind && (a.kind !== "selected" || (b.kind === "selected" && a.sourceTurnId === b.sourceTurnId))
+}
+
+function sameReservation(a: ReviewedRequestProof, b: ReviewedRequestProof): boolean {
+  return a.sourceTurnId === b.sourceTurnId && a.reservationId === b.reservationId
+    && a.artifactHash === b.artifactHash && a.consumedAt === b.consumedAt
+}
+
+async function readCurrentReviewedRequest(
+  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, phase: RequestPhase["kind"], sourceTurnId: string,
+): Promise<ReviewedRequestProof | null> {
+  if (scope.turnId !== scope.fillTurnId || !scope.workerTaskId.trim() || !scope.executionId.trim()) return null
+  const expectedCheckpoint = phase === "marker" ? "browser_active" : "submission_request_started"
+  const tasks = await client.query<{ status: string; checkpoint: string; workerTaskId: string | null }>(
+    `SELECT "status", "checkpoint", "workerTaskId" FROM "application_tasks"
+       WHERE "id" = $1 AND "userId" = $2 AND "jobId" = $3 AND "sessionId" = $4
+         AND "fillTurnId" = $5 AND "fillTurnSessionId" = $4 AND "fillTurnUserId" = $2 LIMIT 2`,
+    [scope.applicationTaskId, scope.userId, scope.jobId, scope.sessionId, scope.fillTurnId],
+  )
+  const task = tasks.rows[0]
+  if (tasks.rows.length !== 1 || task?.status !== "filling" || task.checkpoint !== expectedCheckpoint
+    || task.workerTaskId !== scope.workerTaskId) return null
+
+  const attempts = await client.query<AttemptRow>(
+    `SELECT "id", "userId", "jobId", "receiptId", "constraintHash", "artifactHash", "state"
+       FROM "submission_attempt" WHERE "receiptId" = $1 AND "userId" = $2 AND "jobId" = $3 LIMIT 2 FOR UPDATE`,
+    [scope.approvalId, scope.userId, scope.jobId],
+  )
+  const attempt = attempts.rows[0]
+  if (attempts.rows.length !== 1 || !attempt?.id || attempt.userId !== scope.userId || attempt.jobId !== scope.jobId
+    || attempt.receiptId !== scope.approvalId || attempt.constraintHash !== scope.constraintHash || attempt.state !== "reserved") return null
+
+  const approvals = createPgApprovalStore(pool, { userId: scope.userId })
+  const approval = await approvals.inspectSubmissionInTransaction(client, scope.approvalId, scope)
+  if (!approval || approval.status !== "consumed" || approval.scope.toolCallId !== `application-submit:${scope.applicationTaskId}`
+    || attempt.artifactHash !== approval.scope.resourceHash || !approval.consumedAt) return null
+  const decidedAt = Date.parse(approval.decidedAt ?? "")
+  const consumedAt = Date.parse(approval.consumedAt)
+  const expiresAt = Date.parse(approval.scope.expiresAt)
+  if (!(decidedAt <= consumedAt && consumedAt < expiresAt)) return null
+
+  if (!await hasExpectedStartMarker(client, scope, phase)) return null
+  const material = await readReviewedApplicationSubmitMaterial({
+    client, identity: scope, sourceTurnId, currentSource: true, approval: { ...approval.scope, payload: approval.payload },
+  })
+  if (!material?.reviewedCoverLetter || material.artifactHash !== approval.scope.resourceHash) return null
+  return { kind: "reviewed", sourceTurnId, reservationId: attempt.id, artifactHash: material.artifactHash, consumedAt: approval.consumedAt }
+}
+
+async function hasExpectedStartMarker(client: PoolClient, scope: ApplicationSubmissionStartScope, phase: RequestPhase["kind"]): Promise<boolean> {
+  const id = `evt_${scope.executionId}`
+  const payload = {
+    executionId: scope.executionId, workerTaskId: scope.workerTaskId, applicationTaskId: scope.applicationTaskId,
+    userId: scope.userId, jobId: scope.jobId, sessionId: scope.sessionId, fillTurnId: scope.fillTurnId,
+    approvalId: scope.approvalId, constraintHash: scope.constraintHash,
+  }
+  const starts = await client.query<{ id: string; actor: string; exact: boolean }>(
+    `SELECT "id", "actor", ("data" = $4::jsonb) AS "exact" FROM "application_task_events"
+       WHERE "taskId" = $1 AND "type" = 'submission_execution_started'
+         AND ("data"->>'approvalId' = $2 OR "id" = $3 OR "data"->>'workerTaskId' = $5) LIMIT 2 FOR UPDATE`,
+    [scope.applicationTaskId, scope.approvalId, id, JSON.stringify(payload), scope.workerTaskId],
+  )
+  if (phase === "marker") return starts.rows.length === 0
+  const marker = starts.rows[0]
+  return starts.rows.length === 1 && marker?.id === id && marker.actor === "worker" && marker.exact === true
+}
+
+export async function readApplicationSubmissionStoppedWithClient(client: PoolClient, scope: ApplicationSubmissionStartScope): Promise<boolean> {
+  const session = await client.query<{ status: string }>(
+    `SELECT "status" FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2`, [scope.sessionId, scope.userId],
+  )
+  const turn = await client.query<{ status: string }>(
+    `SELECT "status" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
+    [scope.turnId, scope.sessionId, scope.userId],
+  )
+  const interrupted = await client.query<{ stopped: boolean }>(
+    `SELECT EXISTS (SELECT 1 FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "type" = 'turn.interrupted') AS "stopped"`,
+    [scope.sessionId, scope.turnId],
+  )
+  const sessionStatus = session.rows[0]?.status
+  const turnStatus = turn.rows[0]?.status
+  return !sessionStatus || ["aborted", "archived", "closed", "completed", "failed", "cancelled"].includes(sessionStatus)
+    || !turnStatus || ["interrupted", "cancelled", "completed", "failed"].includes(turnStatus) || interrupted.rows[0]?.stopped === true
+}
