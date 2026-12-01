@@ -3861,6 +3861,18 @@ function latestToolResult(request: HarnessModelRequest, callId: string): unknown
   return null
 }
 
+function latestToolResultErrorFlag(request: HarnessModelRequest, callId: string): boolean | null {
+  for (let messageIndex = request.messages.length - 1; messageIndex >= 0; messageIndex -= 1) {
+    const content = request.messages[messageIndex]!.content
+    for (let partIndex = content.length - 1; partIndex >= 0; partIndex -= 1) {
+      const part = content[partIndex]!
+      if (part.type !== "tool_result" || part.toolUseId !== callId) continue
+      return typeof part.isError === "boolean" ? part.isError : null
+    }
+  }
+  return null
+}
+
 type ExactToolResultPair = Readonly<{
   toolUseId: string
   resultToolUseId: string
@@ -17956,11 +17968,11 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           }
           if (dublinRetirementAttempted && !finalWaitIssued) {
             if (!dublinRetirementRecoveryListIssued) {
-              adapterStage = "refresh_after_dublin_revision_mismatch"
-              const result = record(latestToolResult(request, dublinRetireCallId))
-              const output = record(result?.output)
+              adapterStage = "validate_dublin_revision_mismatch_packet"
+              const output = record(latestToolResult(request, dublinRetireCallId))
+              const isError = latestToolResultErrorFlag(request, dublinRetireCallId)
               const currentRevision = output?.currentRevision
-              if (!result || result.errorCode !== "revision_mismatch" || !output
+              if (!output || isError !== true
                 || Object.keys(output).sort().join(",") !== "code,currentRevision" || output.code !== "revision_mismatch"
                 || typeof dublinRetirementExpectedRevision !== "number"
                 || typeof currentRevision !== "number" || !Number.isSafeInteger(currentRevision)
@@ -17969,6 +17981,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
                 throw new Error("First Dublin retirement did not return the exact no-write revision mismatch")
               }
               dublinMismatchCurrentRevision = currentRevision
+              adapterStage = "verify_dublin_revision_mismatch_no_write"
               const [target, events] = await Promise.all([
                 pool!.query<{ status: string; role: string; attemptCount: number; leaseOwner: string | null;
                   leaseExpiresAt: Date | null; leaseSegmentStartedAt: Date | null; interruptRequestedAt: Date | null }>(
@@ -18001,6 +18014,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               }
               dublinFirstMismatchObserved = true
               dublinRetirementRecoveryListIssued = true
+              adapterStage = "issue_dublin_retirement_refresh"
               yield { type: "tool_call_completed", callId: dublinRetirementRecoveryListCallId,
                 name: "agent.list", arguments: { includeTerminal: true } }
               yield { type: "completed", finishReason: "tool_calls" }
