@@ -208,6 +208,7 @@ type Child = ChildProcess & {
   readonly lines: string[]
   readonly errors: string[]
   readonly runtimeObservationLines: string[]
+  readonly completedFillMarkers: CompletedFillMarkers
 }
 
 function captureMultipartRuntimeObservationLine(target: string[], line: string): void {
@@ -325,7 +326,90 @@ const liveApplyStates = ["waiting", "paused", "active", "delayed", "prioritized"
 const stopFirstArmed = "COMPLETED_FILL_STOP_FIRST_ARMED"
 const grantFirstArmed = "COMPLETED_FILL_GRANT_FIRST_ARMED"
 const grantFirstAckHeld = "COMPLETED_FILL_GRANT_FIRST_ACK_HELD"
-type CompletedFillPhase = typeof stopFirstArmed | typeof grantFirstArmed | typeof grantFirstAckHeld
+const completedFillPhases = [stopFirstArmed, grantFirstArmed, grantFirstAckHeld] as const
+type CompletedFillPhase = typeof completedFillPhases[number]
+const completedFillStageMarkers = [
+  "FIXTURE_READY", "WORKER_READY", "COMPLETED_FILL_CONTROLLER_READY", "REVIEWED_BROWSER_WRITES_SEALED",
+  "REVIEWED_MULTIPART_RECEIVER_ARMED", "REVIEWED_MULTIPART_RECEIVER_ACCEPTED", "REVIEWED_MULTIPART_RECEIPT_RELEASED",
+  "REVIEWED_MULTIPART_RECEIPT_OBSERVING", ...completedFillPhases,
+] as const
+type CompletedFillStageMarker = typeof completedFillStageMarkers[number]
+
+const completedFillSettlementPrefix = "COMPLETED_FILL_STOP_SETTLED"
+const completedFillStopped = "COMPLETED_FILL_STOP_SETTLED stopped"
+const completedFillSubmitted = "COMPLETED_FILL_STOP_SETTLED submitted"
+const completedFillSettlements = ["stopped", "submitted", "submission_uncertain", "pre_claim_unavailable",
+  "stale_scope", "commit_uncertain", "unchanged", "unavailable"] as const
+type CompletedFillSettlement = typeof completedFillSettlements[number] | "invalid"
+type ExpectedCompletedFillMarker = CompletedFillStageMarker | typeof completedFillStopped | typeof completedFillSubmitted
+type CompletedFillMarkers = {
+  stages: Partial<Record<CompletedFillStageMarker, 1 | 2>>
+  settlement: { state: CompletedFillSettlement; count: 1 | 2 } | null
+  controllerAborted: boolean
+  runtimeError: boolean
+  ackBeforeArm: boolean
+}
+
+function createCompletedFillMarkers(): CompletedFillMarkers {
+  return { stages: {}, settlement: null, controllerAborted: false, runtimeError: false, ackBeforeArm: false }
+}
+
+function captureCompletedFillMarker(markers: CompletedFillMarkers, line: string, stdout: boolean): void {
+  if (line === "COMPLETED_FILL_CONTROLLER_ABORTED") { markers.controllerAborted = true; return }
+  if (line === "COMPLETED_FILL_RUNTIME_ERROR") { markers.runtimeError = true; return }
+  if (!stdout) return
+
+  const stage = completedFillStageMarkers.find(marker => marker === line)
+  if (stage) {
+    if (stage === grantFirstAckHeld && !markers.stages[grantFirstArmed]) markers.ackBeforeArm = true
+    markers.stages[stage] = markers.stages[stage] ? 2 : 1
+    return
+  }
+  if (line !== completedFillSettlementPrefix && !line.startsWith(completedFillSettlementPrefix + " ")) return
+  if (markers.settlement) {
+    markers.settlement.count = 2
+    return
+  }
+  const state = completedFillSettlements.find(value => line === completedFillSettlementPrefix + " " + value) ?? "invalid"
+  markers.settlement = { state, count: 1 }
+}
+
+function allowedCompletedFillPhases(expected: ExpectedCompletedFillMarker): readonly CompletedFillPhase[] {
+  switch (expected) {
+    case stopFirstArmed:
+    case completedFillStopped:
+      return [stopFirstArmed]
+    case grantFirstArmed:
+      return [grantFirstArmed]
+    case grantFirstAckHeld:
+    case "REVIEWED_MULTIPART_RECEIPT_OBSERVING":
+    case completedFillSubmitted:
+      return [grantFirstArmed, grantFirstAckHeld]
+    default:
+      return []
+  }
+}
+
+type CompletedFillMarkerStatus = "pending" | "ready" | "marker_duplicate" | "controller_aborted" | "runtime_error"
+  | "wrong_phase" | "process_exited" | `early_settlement_${CompletedFillSettlement}` | `unexpected_settlement_${CompletedFillSettlement}`
+
+function completedFillMarkerStatus(
+  markers: CompletedFillMarkers, expected: ExpectedCompletedFillMarker, hasExited: boolean,
+): CompletedFillMarkerStatus {
+  const expectedSettlement = expected === completedFillStopped ? "stopped" : expected === completedFillSubmitted ? "submitted" : null
+  const { settlement, stages } = markers
+  if (settlement?.count === 2 || completedFillStageMarkers.some(marker => stages[marker] === 2)) return "marker_duplicate"
+  if (markers.controllerAborted) return "controller_aborted"
+  if (markers.runtimeError) return "runtime_error"
+  if (settlement && settlement.state !== expectedSettlement) {
+    return expectedSettlement ? `unexpected_settlement_${settlement.state}` : `early_settlement_${settlement.state}`
+  }
+  const allowed = allowedCompletedFillPhases(expected)
+  if (markers.ackBeforeArm || completedFillPhases.some(phase => stages[phase] && !allowed.includes(phase))) return "wrong_phase"
+  if (settlement || (expected !== completedFillStopped && expected !== completedFillSubmitted && stages[expected] === 1)) return "ready"
+  return hasExited ? "process_exited" : "pending"
+}
+
 type PersistedCompletedFillIntent = Parameters<typeof requireCompletedFillStopSettlement>[0]["intent"]
 
 async function writeCompletedFillCommand(child: Child, command: string): Promise<void> {
@@ -342,20 +426,87 @@ async function writeCompletedFillCommand(child: Child, command: string): Promise
   })
 }
 
-async function waitCompletedFillMarker(child: Child, expected: string, timeoutMs = 30_000): Promise<void> {
+async function waitCompletedFillMarker(child: Child, expected: ExpectedCompletedFillMarker, timeoutMs = 30_000): Promise<void> {
   const deadlineAt = Date.now() + timeoutMs
   while (Date.now() < deadlineAt) {
-    const matches = child.lines.filter(line => line === expected).length
-    if (matches > 1 || child.lines.some(line => line === "COMPLETED_FILL_CONTROLLER_ABORTED"
-      || line === "COMPLETED_FILL_RUNTIME_ERROR" || (line.startsWith("COMPLETED_FILL_STOP_SETTLED ") && line !== expected))) {
-      throw new Error("completed_fill_fixture_marker_conflict")
-    }
-    if (matches === 1) return
-    if (exited(child)) throw new Error("completed_fill_fixture_process_exited")
+    const status = completedFillMarkerStatus(child.completedFillMarkers, expected, exited(child))
+    if (status === "ready") return
+    if (status !== "pending") throw new Error("completed_fill_fixture_" + status)
     await delay(20)
   }
   throw new Error("completed_fill_fixture_marker_timeout")
 }
+
+describe("completed Fill fixture marker diagnostics", () => {
+  function observe(stdout: readonly string[], stderr: readonly string[] = []) {
+    const markers = createCompletedFillMarkers()
+    for (const line of stdout) captureCompletedFillMarker(markers, line, true)
+    for (const line of stderr) captureCompletedFillMarker(markers, line, false)
+    return markers
+  }
+
+  it.each(completedFillSettlements)("classifies the closed early %s disposition", state => {
+    const markers = observe([completedFillSettlementPrefix + " " + state])
+    expect(completedFillMarkerStatus(markers, stopFirstArmed, false)).toBe("early_settlement_" + state)
+  })
+
+  it("keeps an early settlement fatal even when the expected phase is already visible", () => {
+    const markers = observe([stopFirstArmed, completedFillStopped])
+    expect(completedFillMarkerStatus(markers, stopFirstArmed, false)).toBe("early_settlement_stopped")
+    expect(completedFillMarkerStatus(markers, completedFillStopped, false)).toBe("ready")
+    expect(completedFillMarkerStatus(observe([completedFillStopped]), completedFillSubmitted, false))
+      .toBe("unexpected_settlement_stopped")
+  })
+
+  it("retains only fixed fields for an unrecognized disposition and unrelated output", () => {
+    const privateText = "private-user-id and raw error material"
+    const markers = observe([privateText, completedFillSettlementPrefix + " stopped " + privateText], [privateText])
+    expect(completedFillMarkerStatus(markers, stopFirstArmed, false)).toBe("early_settlement_invalid")
+    expect(JSON.stringify(markers)).not.toContain(privateText)
+  })
+
+  it("distinguishes controller abort, runtime error, clean absence and process exit", () => {
+    expect(completedFillMarkerStatus(observe(["COMPLETED_FILL_CONTROLLER_ABORTED"]), stopFirstArmed, false)).toBe("controller_aborted")
+    expect(completedFillMarkerStatus(observe([], ["COMPLETED_FILL_CONTROLLER_ABORTED"]), stopFirstArmed, true)).toBe("controller_aborted")
+    expect(completedFillMarkerStatus(observe(["COMPLETED_FILL_RUNTIME_ERROR"]), grantFirstArmed, false)).toBe("runtime_error")
+    const markers = observe([], [stopFirstArmed, completedFillStopped])
+    expect(completedFillMarkerStatus(markers, stopFirstArmed, false)).toBe("pending")
+    expect(completedFillMarkerStatus(markers, stopFirstArmed, true)).toBe("process_exited")
+  })
+
+  it("saturates duplicate observations and rejects a second disposition", () => {
+    const repeated = observe(Array(100).fill(stopFirstArmed))
+    expect(repeated.stages[stopFirstArmed]).toBe(2)
+    expect(completedFillMarkerStatus(repeated, stopFirstArmed, false)).toBe("marker_duplicate")
+    expect(completedFillMarkerStatus(observe([completedFillStopped, completedFillSubmitted]), completedFillStopped, false))
+      .toBe("marker_duplicate")
+  })
+
+  it("rejects foreign, premature and out-of-order phases while allowing the retained grant-first predecessor", () => {
+    expect(completedFillMarkerStatus(observe([grantFirstArmed]), stopFirstArmed, false)).toBe("wrong_phase")
+    const ordered = observe([grantFirstArmed, grantFirstAckHeld])
+    expect(completedFillMarkerStatus(ordered, grantFirstArmed, false)).toBe("wrong_phase")
+    expect(completedFillMarkerStatus(ordered, grantFirstAckHeld, false)).toBe("ready")
+    expect(completedFillMarkerStatus(observe([grantFirstAckHeld, grantFirstArmed]), grantFirstAckHeld, false)).toBe("wrong_phase")
+    expect(completedFillMarkerStatus(observe([grantFirstArmed]), grantFirstAckHeld, false)).toBe("pending")
+  })
+
+  it("throws the closed diagnostic instead of succeeding on an armed marker followed by early settlement", async () => {
+    const child = { completedFillMarkers: observe([stopFirstArmed, "COMPLETED_FILL_STOP_SETTLED commit_uncertain"]),
+      exitCode: null, signalCode: null } as Child
+    await expect(waitCompletedFillMarker(child, stopFirstArmed)).rejects.toThrow("completed_fill_fixture_early_settlement_commit_uncertain")
+  })
+
+  it("accepts the receiver's exact receipt-release marker", () => {
+    const marker = "REVIEWED_MULTIPART_RECEIPT_RELEASED"
+    expect(completedFillMarkerStatus(observe([marker]), marker, false)).toBe("ready")
+  })
+
+  it("keeps the ordinary timeout classification when no marker arrives", async () => {
+    const child = { completedFillMarkers: observe([]), exitCode: null, signalCode: null } as Child
+    await expect(waitCompletedFillMarker(child, stopFirstArmed, 0)).rejects.toThrow("completed_fill_fixture_marker_timeout")
+  })
+})
 
 async function joinCompletedFillProcess(child: Child | undefined): Promise<boolean> {
   if (!child) return true
@@ -418,7 +569,10 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
     },
     stdio: ["pipe", "pipe", "pipe"],
   }) as Child
-  Object.defineProperties(child, { lines: { value: [] }, errors: { value: [] }, runtimeObservationLines: { value: [] } })
+  Object.defineProperties(child, {
+    lines: { value: [] }, errors: { value: [] }, runtimeObservationLines: { value: [] },
+    completedFillMarkers: { value: createCompletedFillMarkers() },
+  })
   for (const [stream, target] of [[child.stdout, child.lines], [child.stderr, child.errors]] as const) {
     let pending = ""
     stream?.setEncoding("utf8")
@@ -428,8 +582,10 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       pending = parts.pop() ?? ""
       const lines = parts.map(line => line.trim()).filter(Boolean)
       target.push(...lines)
-      if (target === child.lines) {
-        for (const line of lines) captureMultipartRuntimeObservationLine(child.runtimeObservationLines, line)
+      for (const line of lines) {
+        const stdout = target === child.lines
+        captureCompletedFillMarker(child.completedFillMarkers, line, stdout)
+        if (stdout) captureMultipartRuntimeObservationLine(child.runtimeObservationLines, line)
       }
     })
   }
@@ -3154,7 +3310,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
 
       stage = "settlement"
       const expectedState = order === "stop-first" ? "stopped" : "submitted"
-      await waitCompletedFillMarker(stagedWorker, "COMPLETED_FILL_STOP_SETTLED " + expectedState)
+      await waitCompletedFillMarker(stagedWorker, order === "stop-first" ? completedFillStopped : completedFillSubmitted)
       const settlement = await requireCompletedFillStopSettlement({
         assertGuarded: assertCompletedFillIntegrationGuard, db: testDb, queue, intent, originalFill, order, web,
         receiverBaseline, signal: lifetime.signal,
