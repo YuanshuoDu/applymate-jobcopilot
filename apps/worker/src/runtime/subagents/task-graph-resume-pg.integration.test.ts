@@ -2343,6 +2343,59 @@ function compactTurnProgressDiagnostics(progress: string, maxCharacters = 1_600)
   return boundedDiagnostic(JSON.stringify(snapshot), maxCharacters)
 }
 
+const SCOUT_HISTORY_ROOT_FAILURE_STAGES = new Set([
+  "not_started", "second_worker_ready", "history_resumed", "parent_model_failed", "restored_final_graph",
+])
+
+function compactScoutHistoryRootFailureDiagnostics(
+  progress: string,
+  workerOutput: readonly string[],
+): string {
+  let parsed: RecordValue | null = null
+  try { parsed = record(JSON.parse(progress) as unknown) } catch { /* Keep the bounded unavailable witness. */ }
+  const steps = Array.isArray(parsed?.rootSteps)
+    ? parsed.rootSteps.map(record).filter((item): item is RecordValue => item !== null) : []
+  const toolItems = Array.isArray(parsed?.rootToolItems)
+    ? parsed.rootToolItems.map(record).filter((item): item is RecordValue => item !== null)
+      .filter(item => diagnosticFixtureCallId(item.callId) !== null)
+    : []
+  const failedStep = steps.find(step => step.status === "failed" || step.status === "interrupted")
+  const failedTool = toolItems.find(item => item.status === "failed" || item.toolStatus === "failed"
+    || item.errorCode !== null && item.errorCode !== undefined)
+  const lastToolResult = [...toolItems].reverse().find(item => item.type === "tool_result")
+  const rootTool = failedTool ?? lastToolResult ?? toolItems.at(-1)
+  const stageMarkers: readonly (readonly [string, string])[] = [
+    ["P3_DISCOVERY_SECOND_WORKER_READY ", "second_worker_ready"],
+    ["P3_DISCOVERY_SCOUT_HISTORY_RESUMED ", "history_resumed"],
+    ["P3_DISCOVERY_PARENT_MODEL_FAILURE ", "parent_model_failed"],
+    ["P3_DISCOVERY_RESTORED_FINAL_GRAPH ", "restored_final_graph"],
+  ]
+  let workerStage = "not_started"
+  for (const line of workerOutput) {
+    const marker = stageMarkers.find(([prefix]) => line.startsWith(prefix))
+    if (marker) workerStage = diagnosticEnum(marker[1], SCOUT_HISTORY_ROOT_FAILURE_STAGES) ?? "other"
+  }
+  return boundedDiagnostic(JSON.stringify({
+    workerStage,
+    parentModelFailure: processFixtureFailureCategory(workerOutput, "P3_DISCOVERY_PARENT_MODEL_FAILURE "),
+    rootStepFailure: failedStep ? {
+      ordinal: diagnosticBoundedCount(failedStep.ordinal),
+      status: diagnosticEnum(failedStep.status, STEP_DIAGNOSTIC_STATUSES),
+      errorCode: diagnosticErrorCode(failedStep.errorCode),
+    } : null,
+    rootToolFailureOrPhase: rootTool ? {
+      kind: failedTool ? "failed_tool" : "last_observed_tool",
+      callId: diagnosticFixtureCallId(rootTool.callId),
+      type: diagnosticEnum(rootTool.type, TOOL_ITEM_TYPES),
+      status: diagnosticEnum(rootTool.status, ITEM_DIAGNOSTIC_STATUSES),
+      toolName: diagnosticEnum(rootTool.toolName, TOOL_DIAGNOSTIC_NAMES),
+      toolStatus: diagnosticEnum(rootTool.toolStatus, ITEM_DIAGNOSTIC_STATUSES),
+      errorCode: diagnosticErrorCode(rootTool.errorCode),
+      outputStatus: diagnosticEnum(rootTool.outputStatus, TOOL_RESULT_DIAGNOSTIC_STATUSES),
+    } : null,
+  }), 900)
+}
+
 function combineFailureDiagnostics(fields: readonly FailureDiagnosticField[], progress: string, firstWaitPlanGraph?: string | null): string {
   const direct = boundedDiagnostic(fields.map(({ label, value, safeValue }) =>
     `${label}=${safeValue ?? (value.length > 0 && value !== "<not captured>" && value !== "<none>")}`).join("; "), 2_700)
@@ -7845,6 +7898,34 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     })
     expect(JSON.stringify(projected)).not.toContain(privateText)
     expect(JSON.stringify(projected)).not.toContain("untrusted-private-call-id")
+  })
+
+  it("puts the Scout restart root failure witness before bounded progress without leaking payloads", () => {
+    const privateText = "private-root-prompt-or-tool-result"
+    const witness = JSON.parse(compactScoutHistoryRootFailureDiagnostics(JSON.stringify({
+      rootSteps: [{ ordinal: 14, status: "failed", errorCode: "turn_execution_failed", message: privateText }],
+      rootToolItems: [
+        { callId: DISCOVERY_RESTART_WAIT_CALL_ID, type: "tool_result", status: "completed", toolName: "agent.wait", outputStatus: "ready" },
+        { callId: DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, type: "tool_result", status: "failed", toolName: "agent.plan", toolStatus: "failed", errorCode: "schema_error", output: privateText },
+      ],
+    }), [
+      "P3_DISCOVERY_SECOND_WORKER_READY " + privateText,
+      "P3_DISCOVERY_SCOUT_HISTORY_RESUMED " + privateText,
+      "P3_DISCOVERY_PARENT_MODEL_FAILURE task_graph_failure",
+    ])) as RecordValue
+
+    expect(witness).toMatchObject({
+      workerStage: "parent_model_failed",
+      parentModelFailure: "task_graph_failure",
+      rootStepFailure: { ordinal: 14, status: "failed", errorCode: "turn_execution_failed" },
+      rootToolFailureOrPhase: {
+        kind: "failed_tool", callId: DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID,
+        type: "tool_result", status: "failed", toolName: "agent.plan", toolStatus: "failed", errorCode: "schema_error",
+      },
+    })
+    expect(JSON.stringify(witness)).not.toContain(privateText)
+    expect(JSON.stringify(witness)).not.toContain("P3_DISCOVERY")
+    expect(JSON.stringify(witness).length).toBeLessThanOrEqual(900)
   })
 
   it("retains allowlisted counts from preprojected root tool diagnostics", () => {
@@ -15809,12 +15890,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         const checkpoint = await scoutHistoryResumeFailureCheckpoint(
           scoutTaskIdForCleanup!, rootTaskIdForCleanup!, before.reference, workerThree!,
         )
+        let rootFailureWitness = compactScoutHistoryRootFailureDiagnostics("{}", workerThree!.output)
         let progress = JSON.stringify({ available: false })
         try {
-          progress = compactTurnProgressDiagnostics(await turnProgressDiagnostics(pool!, value.turnId,
-            DISCOVERY_RESTART_WAIT_CALL_ID, [DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID]), 900)
+          const rawProgress = await turnProgressDiagnostics(pool!, value.turnId,
+            DISCOVERY_RESTART_WAIT_CALL_ID, [DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID])
+          rootFailureWitness = compactScoutHistoryRootFailureDiagnostics(rawProgress, workerThree!.output)
+          progress = compactTurnProgressDiagnostics(rawProgress, 900)
         } catch { /* Keep the original bounded turn status failure if readback is unavailable. */ }
-        throw new Error(`Scout history root completion failed; status=${JSON.stringify(failure)}; safe checkpoint=${JSON.stringify(checkpoint)}; progress=${progress}`)
+        throw new Error(`Scout history root completion failed; status=${JSON.stringify(failure)}; safe checkpoint=${JSON.stringify(checkpoint)}; rootFailureWitness=${rootFailureWitness}; progress=${progress}`)
       }
 
       const recoveredDispatch = await waitForRecoveredScoutDispatchCompletion(
