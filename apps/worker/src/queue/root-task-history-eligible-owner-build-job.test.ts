@@ -1,0 +1,313 @@
+import { createHash } from "node:crypto"
+import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "@jobcopilot/shared"
+import { DelayedError, UnrecoverableError } from "bullmq"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import {
+  bindRootTaskHistoryEligibleOwnerBuildJob, createRootTaskHistoryEligibleOwnerBuildJobProcessor,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_LOCK_MS, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_MAX_DELIVERIES,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME, type RootTaskHistoryEligibleOwnerBuildJobBinding,
+} from "./root-task-history-eligible-owner-build-job.js"
+import type { RootTaskHistoryEligibleOwnerBuildIntent } from "../runtime/context/root-task-history-eligible-owner-build-step.js"
+
+const { runStep } = vi.hoisted(() => ({ runStep: vi.fn() }))
+vi.mock("../runtime/context/root-task-history-eligible-owner-build-step.js", () => ({
+  runRootTaskHistoryEligibleOwnerBuildStep: runStep,
+}))
+
+const owner = { userId: "owner-a" }
+const semantics = OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
+const advance = { kind: "advance", expectedConsentVersion: 4, expectedSourceGeneration: "9007199254740993" } as const
+const bootstrap = { kind: "bootstrap", expectedConsentVersion: 4 } as const
+const token = "bull-worker:15"
+const nextToken = "bull-worker:16"
+const advanced = (phase: "producer" | "verifier" = "producer") =>
+  ({ status: "advanced", phase, sourceGeneration: advance.expectedSourceGeneration })
+const exactCertificate = { userId: owner.userId, semanticsVersion: semantics,
+  sourceGeneration: advance.expectedSourceGeneration, producerRevision: "3", verifierRevision: "7" }
+
+function jobFor(binding: RootTaskHistoryEligibleOwnerBuildJobBinding, activeToken = token) {
+  return {
+    id: binding.id, name: binding.name, queueName: binding.queueName, token: activeToken, attemptsStarted: 1,
+    repeatJobKey: undefined as string | undefined, data: structuredClone(binding.data) as unknown,
+    extendLock: vi.fn(async (_token: string, _duration: number) => 1),
+    moveToDelayed: vi.fn(async (_timestamp: number, _token?: string) => undefined),
+  }
+}
+function fixture(intent: RootTaskHistoryEligibleOwnerBuildIntent = advance) {
+  const binding = bindRootTaskHistoryEligibleOwnerBuildJob(owner, intent)
+  const pool = { connect: vi.fn() }
+  const process = createRootTaskHistoryEligibleOwnerBuildJobProcessor(pool, binding)!
+  return { binding, pool, process, job: jobFor(binding) }
+}
+function deferred() {
+  let resolve!: () => void
+  const promise = new Promise<void>(complete => { resolve = complete })
+  return { promise, resolve }
+}
+beforeEach(() => {
+  runStep.mockReset()
+  vi.spyOn(Date, "now").mockReturnValue(10_000)
+})
+afterEach(() => vi.restoreAllMocks())
+
+describe("private owner history build job", () => {
+  it("binds the private job and deterministic ID to the complete canonical envelope", () => {
+    const { binding } = fixture()
+    expect(binding.queueName).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME)
+    expect(binding.name).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME)
+    expect(binding.data).toEqual({ schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA,
+      semanticsVersion: semantics, userId: owner.userId, ...advance })
+    const key = [ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA, semantics, owner.userId,
+      advance.expectedConsentVersion, "advance", advance.expectedSourceGeneration]
+    const digest = createHash("sha256").update(JSON.stringify(key)).digest("hex")
+    expect(binding.id).toBe("root-task-history-eligible-owner-build-" + digest)
+    expect(binding.id).not.toContain(":")
+    expect(bindRootTaskHistoryEligibleOwnerBuildJob(owner, advance).id).toBe(binding.id)
+    const different = [
+      bindRootTaskHistoryEligibleOwnerBuildJob({ userId: "owner-b" }, advance),
+      bindRootTaskHistoryEligibleOwnerBuildJob(owner, { ...advance, expectedConsentVersion: 5 }),
+      bindRootTaskHistoryEligibleOwnerBuildJob(owner, { ...advance, expectedSourceGeneration: "9007199254740994" }),
+      bindRootTaskHistoryEligibleOwnerBuildJob(owner, bootstrap),
+    ]
+    expect(new Set([binding, ...different].map(candidate => candidate.id)).size).toBe(5)
+    expect(Object.isFrozen(binding)).toBe(true)
+    expect(Object.isFrozen(binding.data)).toBe(true)
+  })
+
+  it("is disabled without a private binding and rejects a copy carrying the same descriptor", () => {
+    const { pool, binding, job } = fixture()
+    expect(createRootTaskHistoryEligibleOwnerBuildJobProcessor(pool)).toBeUndefined()
+    expect(() => createRootTaskHistoryEligibleOwnerBuildJobProcessor(pool, { ...binding })).toThrow("root_task_history_owner_build_binding_invalid")
+    expect(pool.connect).not.toHaveBeenCalled()
+    expect(runStep).not.toHaveBeenCalled()
+    expect(job.extendLock).not.toHaveBeenCalled()
+    expect(job.moveToDelayed).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { userId: " owner-a" }, { userId: "owner\0a" }, { userId: "x".repeat(257) }, { userId: "\ud800" },
+  ])("rejects a noncanonical owner before issuing a private binding", scope => {
+    expect(() => bindRootTaskHistoryEligibleOwnerBuildJob(scope, advance)).toThrow("root_task_history_owner_build_binding_invalid")
+  })
+
+  it.each([
+    { kind: "bootstrap", expectedConsentVersion: 4, expectedSourceGeneration: "1" },
+    { kind: "advance", expectedConsentVersion: 4, expectedSourceGeneration: "01" },
+    { kind: "advance", expectedConsentVersion: 4, expectedSourceGeneration: "9223372036854775808" },
+    { kind: "advance", expectedConsentVersion: 2_147_483_648, expectedSourceGeneration: "1" },
+    { kind: "bootstrap", expectedConsentVersion: -0 },
+  ])("rejects noncanonical or mixed intent %j", intent => {
+    expect(() => bindRootTaskHistoryEligibleOwnerBuildJob(owner, intent as RootTaskHistoryEligibleOwnerBuildIntent))
+      .toThrow("root_task_history_owner_build_binding_invalid")
+  })
+
+  it.each([
+    { id: "wrong-job" }, { name: "unrelated-job" }, { queueName: "agent-turns" }, { repeatJobKey: "repeat" },
+  ])("rejects a different delivery identity before touching BullMQ or the database", async drift => {
+    const db = fixture()
+    await expect(db.process({ ...db.job, ...drift }, token)).rejects.toBeInstanceOf(UnrecoverableError)
+    expect(db.job.extendLock).not.toHaveBeenCalled()
+    expect(db.job.moveToDelayed).not.toHaveBeenCalled()
+    expect(runStep).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { userId: "owner-b" }, { expectedConsentVersion: 5 }, { expectedSourceGeneration: "9007199254740994" },
+    { schemaVersion: "unsupported" }, { semanticsVersion: -1 }, { kind: "bootstrap" }, { modelText: "unexpected" },
+  ])("rejects a forged or drifted Redis envelope even when the job ID is retained", async drift => {
+    const db = fixture()
+    db.job.data = { ...db.binding.data, ...drift }
+    await expect(db.process(db.job, token)).rejects.toBeInstanceOf(UnrecoverableError)
+    expect(db.job.extendLock).not.toHaveBeenCalled()
+    expect(runStep).not.toHaveBeenCalled()
+  })
+
+  it("rejects non-enumerable identity facts that a serialized BullMQ envelope cannot retain", async () => {
+    const hiddenConsent = Object.defineProperty({ ...advance }, "expectedConsentVersion", { value: 4, enumerable: false })
+    expect(() => bindRootTaskHistoryEligibleOwnerBuildJob(owner, hiddenConsent)).toThrow("root_task_history_owner_build_binding_invalid")
+    const { process, binding, job } = fixture()
+    job.data = Object.defineProperty({ ...binding.data }, "userId", { value: owner.userId, enumerable: false })
+    await expect(process(job, token)).rejects.toBeInstanceOf(UnrecoverableError)
+    expect(job.extendLock).not.toHaveBeenCalled()
+  })
+
+  it("rejects an accessor in the envelope without invoking it", async () => {
+    const { process, binding, job } = fixture()
+    const access = vi.fn(() => owner.userId)
+    job.data = Object.defineProperty({ ...binding.data }, "userId", { get: access })
+    await expect(process(job, token)).rejects.toBeInstanceOf(UnrecoverableError)
+    expect(access).not.toHaveBeenCalled()
+    expect(runStep).not.toHaveBeenCalled()
+  })
+
+  it.each([undefined, "", "0", " token", nextToken])("requires the actual Worker token before any lock confirmation", async supplied => {
+    const { process, job } = fixture()
+    await expect(process(job, supplied)).rejects.toThrow("root_task_history_owner_build_lock_unconfirmed")
+    expect(job.extendLock).not.toHaveBeenCalled()
+    expect(job.moveToDelayed).not.toHaveBeenCalled()
+    expect(runStep).not.toHaveBeenCalled()
+  })
+
+  it("requires a confirmed current BullMQ lock and propagates transport errors", async () => {
+    const { process, job } = fixture()
+    job.extendLock.mockResolvedValueOnce(0)
+    await expect(process(job, token)).rejects.toThrow("root_task_history_owner_build_lock_unconfirmed")
+    const transport = new Error("could not confirm lock")
+    job.extendLock.mockRejectedValueOnce(transport)
+    await expect(process(job, token)).rejects.toBe(transport)
+    expect(runStep).not.toHaveBeenCalled()
+    expect(job.moveToDelayed).not.toHaveBeenCalled()
+  })
+
+  it("rechecks the delivery envelope after waiting for Redis lock confirmation", async () => {
+    const { process, binding, job } = fixture()
+    job.extendLock.mockImplementationOnce(async () => {
+      job.data = { ...binding.data, expectedConsentVersion: 5 }
+      return 1
+    })
+    await expect(process(job, token)).rejects.toThrow("root_task_history_owner_build_lock_unconfirmed")
+    expect(runStep).not.toHaveBeenCalled()
+  })
+
+  it("awaits the same job's park acknowledgement before signaling DelayedError", async () => {
+    const { process, job, pool } = fixture()
+    const parked = deferred(), ack = deferred()
+    runStep.mockResolvedValueOnce(advanced())
+    job.moveToDelayed.mockImplementationOnce(async () => { parked.resolve(); await ack.promise })
+    const running = process(job, token)
+    let settled = false
+    const markSettled = () => { settled = true }
+    void running.then(markSettled, markSettled)
+    const outcome = expect(running).rejects.toBeInstanceOf(DelayedError)
+    try {
+      await parked.promise
+      await Promise.resolve()
+      expect(settled).toBe(false)
+      expect(job.extendLock).toHaveBeenCalledExactlyOnceWith(token, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_LOCK_MS)
+      expect(runStep).toHaveBeenCalledExactlyOnceWith(pool, owner, advance)
+      expect(job.moveToDelayed).toHaveBeenCalledExactlyOnceWith(10_500, token)
+      expect(job.extendLock.mock.invocationCallOrder[0]).toBeLessThan(runStep.mock.invocationCallOrder[0]!)
+      expect(runStep.mock.invocationCallOrder[0]).toBeLessThan(job.moveToDelayed.mock.invocationCallOrder[0]!)
+    } finally { ack.resolve() }
+    await outcome
+  })
+
+  it("uses the immutable authorized scope and intent and returns only a confirmed ready status", async () => {
+    const mutableOwner = { ...owner }, mutableIntent = { ...advance, expectedConsentVersion: 4 }
+    const binding = bindRootTaskHistoryEligibleOwnerBuildJob(mutableOwner, mutableIntent)
+    const pool = { connect: vi.fn() }, job = jobFor(binding)
+    const process = createRootTaskHistoryEligibleOwnerBuildJobProcessor(pool, binding)!
+    mutableOwner.userId = "foreign"
+    mutableIntent.expectedConsentVersion = 5
+    runStep.mockResolvedValueOnce({ status: "ready", certificate: exactCertificate, replayed: true })
+    await expect(process(job, token)).resolves.toEqual({ status: "ready", replayed: true })
+    expect(runStep).toHaveBeenCalledExactlyOnceWith(pool, owner, advance)
+    expect(job.moveToDelayed).not.toHaveBeenCalled()
+  })
+
+  it("ends an unavailable stale or revoked binding without deferral or a replacement request", async () => {
+    const { process, job, pool } = fixture()
+    runStep.mockResolvedValueOnce({ status: "unavailable" })
+    await expect(process(job, token)).resolves.toEqual({ status: "unavailable" })
+    expect(runStep).toHaveBeenCalledExactlyOnceWith(pool, owner, advance)
+    expect(job.moveToDelayed).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])("ends a confirmed bootstrap even when generation one was already initialized (%s)", async replayed => {
+    const { process, job, pool } = fixture(bootstrap)
+    runStep.mockResolvedValueOnce({ status: "bootstrapped", sourceGeneration: "1", replayed })
+    await expect(process(job, token)).resolves.toEqual({ status: "bootstrapped", replayed })
+    expect(runStep).toHaveBeenCalledExactlyOnceWith(pool, owner, bootstrap)
+    expect(job.moveToDelayed).not.toHaveBeenCalled()
+  })
+
+  it("never advances, parks or marks ready on a bootstrap delivery with an unexpected result", async () => {
+    const { process, job } = fixture(bootstrap)
+    runStep.mockResolvedValueOnce(advanced())
+      .mockResolvedValueOnce({ status: "ready", certificate: exactCertificate, replayed: false })
+      .mockResolvedValueOnce({ status: "bootstrapped", sourceGeneration: "2", replayed: false })
+    for (let delivery = 1; delivery <= 3; delivery++) {
+      job.attemptsStarted = delivery
+      await expect(process(job, token)).rejects.toThrow("root_task_history_owner_build_result_invalid")
+    }
+    expect(job.moveToDelayed).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { ...advanced(), sourceGeneration: "1" },
+    { ...advanced(), phase: "certificate" },
+    { status: "done" },
+    { status: "unavailable", details: "unexpected" },
+    { status: "bootstrapped", sourceGeneration: "1", replayed: false },
+    { status: "ready", replayed: true, certificate: { ...exactCertificate, userId: "foreign" } },
+    { status: "ready", replayed: false, certificate: { ...exactCertificate, sourceGeneration: "1" } },
+    { status: "ready", replayed: false, certificate: { ...exactCertificate, verifierRevision: "0" } },
+  ])("rejects unexpected step results without delaying or returning success", async result => {
+    const { process, job } = fixture()
+    runStep.mockResolvedValueOnce(result)
+    await expect(process(job, token)).rejects.toThrow("root_task_history_owner_build_result_invalid")
+    expect(runStep).toHaveBeenCalledTimes(1)
+    expect(job.moveToDelayed).not.toHaveBeenCalled()
+  })
+
+  it("propagates loss of park acknowledgement and re-enters the real step on the same job after a restart", async () => {
+    const { binding, process, job, pool } = fixture()
+    const parkAckLost = new Error("park acknowledgement lost")
+    runStep.mockResolvedValueOnce(advanced("producer")).mockResolvedValueOnce(advanced("verifier"))
+    job.moveToDelayed.mockRejectedValueOnce(parkAckLost)
+    await expect(process(job, token)).rejects.toBe(parkAckLost)
+    expect(job.moveToDelayed).toHaveBeenCalledExactlyOnceWith(10_500, token)
+    const redelivery = jobFor(binding, nextToken)
+    redelivery.attemptsStarted = 2
+    const restart = createRootTaskHistoryEligibleOwnerBuildJobProcessor(pool,
+      bindRootTaskHistoryEligibleOwnerBuildJob(owner, advance))!
+    await expect(restart(redelivery, nextToken)).rejects.toBeInstanceOf(DelayedError)
+    expect(redelivery.id).toBe(job.id)
+    expect(redelivery.moveToDelayed).toHaveBeenCalledExactlyOnceWith(10_500, nextToken)
+    expect(runStep.mock.calls).toEqual([[pool, owner, advance], [pool, owner, advance]])
+  })
+
+  it("propagates all operational step failures and re-enters from the durable state on BullMQ redelivery", async () => {
+    const { binding, process, job, pool } = fixture()
+    const exhaustedCommit = new Error("database commit acknowledgement lost")
+    let committed = false
+    runStep.mockImplementation(async () => {
+      if (!committed) {
+        committed = true
+        throw exhaustedCommit
+      }
+      return { status: "ready", replayed: true, certificate: exactCertificate }
+    })
+    await expect(process(job, token)).rejects.toBe(exhaustedCommit)
+    expect(job.moveToDelayed).not.toHaveBeenCalled()
+    const redelivery = jobFor(binding, nextToken)
+    redelivery.attemptsStarted = 2
+    await expect(process(redelivery, nextToken)).resolves.toEqual({ status: "ready", replayed: true })
+    expect(redelivery.moveToDelayed).not.toHaveBeenCalled()
+    expect(runStep.mock.calls).toEqual([[pool, owner, advance], [pool, owner, advance]])
+  })
+
+  it("does not park a different job identity or worker token after the step commits", async () => {
+    const { process, job } = fixture()
+    runStep.mockImplementation(async () => {
+      job.token = nextToken
+      return advanced()
+    })
+    await expect(process(job, token)).rejects.toThrow("root_task_history_owner_build_lock_unconfirmed")
+    expect(job.moveToDelayed).not.toHaveBeenCalled()
+  })
+
+  it("fails closed at the delivery bound after a committed nonterminal step", async () => {
+    const { process, job } = fixture()
+    job.attemptsStarted = ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_MAX_DELIVERIES
+    runStep.mockResolvedValueOnce(advanced())
+    await expect(process(job, token)).rejects.toBeInstanceOf(UnrecoverableError)
+    expect(runStep).toHaveBeenCalledTimes(1)
+    expect(job.moveToDelayed).not.toHaveBeenCalled()
+    job.attemptsStarted += 1
+    await expect(process(job, token)).rejects.toBeInstanceOf(UnrecoverableError)
+    expect(runStep).toHaveBeenCalledTimes(1)
+    expect(job.extendLock).toHaveBeenCalledTimes(1)
+  })
+})
