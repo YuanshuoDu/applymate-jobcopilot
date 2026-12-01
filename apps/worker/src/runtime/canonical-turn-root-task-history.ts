@@ -108,9 +108,6 @@ export async function buildCanonicalRootTaskHistoryContext(input: Readonly<{
       stepId: input.request.stepId, environmentGateEnabled: input.crossSessionRootTaskHistoryEnabled === true,
     }, async (transactionClient, authorization, historyReadAllowed, searchFootprintReadAllowed?: boolean) => {
       if (certified && transactionClient !== client) throw historyTransactionConflict()
-      // Retained authorization governs replay. Cold capture also needs the live consent epoch.
-      const liveConsent = certified && historyReadAllowed
-        && await hasCurrentHistoryConsent(transactionClient, authorization.userId, authorization.consentVersion)
       const prepared = historyReadAllowed ? await certified?.prepare(transactionClient, historyRequest) : undefined
       const claimTransaction = createPgInputClaimTransaction(transactionClient, input.scope)
       const sameSessionOutcomes = prepared?.outcomes ?? await input.reader.loadWithClient!(transactionClient, historyRequest)
@@ -138,7 +135,8 @@ export async function buildCanonicalRootTaskHistoryContext(input: Readonly<{
         const memory = await withRootTaskHistoryObjectiveSnapshot({ client: transactionClient, lease: input.lease,
           rootTaskId: input.rootTaskId, authorization, fence, acceptedInputRevision: built.inputThroughSequence, steerEvidence,
           loadOutcomes: async (sameClient, identity) => {
-            if (certified) return liveConsent && prepared && chronology
+            if (certified) return prepared && chronology
+              && await hasCurrentHistoryConsent(transactionClient, identity.userId, identity.consentVersion)
               ? prepared.load(sameClient, identity, fence, chronology) : undefined
             return (await input.reader.loadWithClient!(sameClient as pg.PoolClient, crossRequest))
               .filter(outcome => outcome.sourceSessionDiffers === true)

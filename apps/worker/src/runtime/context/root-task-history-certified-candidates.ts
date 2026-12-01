@@ -155,7 +155,7 @@ export async function readRootTaskHistoryCertifiedCandidates(client: pg.PoolClie
 }
 
 type Hydrate = (client: pg.PoolClient, input: RootTaskHistoryFenceInput, sources: readonly Candidate[],
-  requireSourceLocks?: true) => Promise<readonly Outcome[] | undefined>
+  requireGraphEvidence?: true) => Promise<readonly Outcome[] | undefined>
 
 export type RootTaskHistoryCertifiedObjectiveReader = Readonly<{
   version: typeof ROOT_TASK_HISTORY_CERTIFIED_READER_VERSION

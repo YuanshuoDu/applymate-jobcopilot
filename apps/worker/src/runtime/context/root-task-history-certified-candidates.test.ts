@@ -95,6 +95,8 @@ function sameSessionPage(local: Tuple | undefined): readonly Row[] {
   }]
 }
 
+type GraphRead = "missing-item" | "missing-snapshot" | "missing-state" | "evidence-error" | "owner-error" | "unprojectable" | "empty"
+
 type Options = {
   tuples?: readonly Tuple[]
   local?: Tuple
@@ -107,6 +109,7 @@ type Options = {
   failRelease?: boolean
   failRollbackTo?: "throw" | "wrong-command"
   sourceLockBusy?: boolean
+  crossGraph?: GraphRead
   commit?: "rolled-back" | "lost-ack"
 }
 
@@ -268,15 +271,27 @@ function fixture(options: Options = {}) {
     return options.local && !options.localWitnessMissing ? { eventId: options.local.witnessEventId, xid8: options.local.xid8 } : undefined
   })
   mocks.graph.mockImplementation(async (_client, scope: { sessionId: string; turnId: string }) => {
-    trace.push(scope.sessionId === currentSession ? "local-graph" : "cross-graph")
-    return { item: scope, snapshot: {}, state: {} }
+    const cross = scope.sessionId !== currentSession
+    trace.push(cross ? "cross-graph" : "local-graph")
+    const graphRead = cross ? options.crossGraph : undefined
+    if (graphRead === "evidence-error") throw new Error("task_graph_snapshot_invalid")
+    if (graphRead === "owner-error") throw new Error("task_graph_task_scope_invalid")
+    const nodes = graphRead === "empty" ? [] : [{}]
+    return {
+      item: graphRead === "missing-item" ? null : { ...scope, revision: 1 },
+      snapshot: graphRead === "missing-snapshot" ? null : { nodes },
+      state: graphRead === "missing-state" ? null : { nodes, revision: 1 },
+    }
   })
-  mocks.graphProjection.mockImplementation(loaded => ({
-    taskGraph: { revision: 1, nodes: [{ key: "historical-node", templateId: "scout", goal: "Retained synthetic goal",
-      successCriteria: [], dependsOn: [], taskId: loaded.item.turnId, status: loaded.item.sessionId === currentSession ? "failed" : "completed",
-      readiness: "terminal" }] },
-    sourceNodeOrdinals: [1],
-  }))
+  mocks.graphProjection.mockImplementation(loaded => {
+    const cross = loaded.item.sessionId !== currentSession
+    if (cross && options.crossGraph === "unprojectable") return undefined
+    return {
+      taskGraph: { revision: 1, nodes: [{ key: "historical-node", templateId: "scout", goal: "Retained synthetic goal",
+        successCriteria: [], dependsOn: [], taskId: loaded.item.turnId, status: cross ? "completed" : "failed", readiness: "terminal" }] },
+      sourceNodeOrdinals: [1],
+    }
+  })
   const pool = { connect: async () => client }, scope = { userId }
   const snapshot = { system: [], profile: [], steerHistory: [], businessRefs: [],
     toolObservations: [{ id: "root-task-history", content: { forged: true } }] }
@@ -482,7 +497,7 @@ describe("canonical context with a private certified Objective reader", () => {
     expect(chronology).toBeGreaterThan(0)
     expect(chronology).toBeLessThan(consent)
     expect(consent).toBeLessThan(owner)
-    expect(db.trace).toEqual(["live-consent", "same-session", "local-graph", "certificate", "directory", "directory",
+    expect(db.trace).toEqual(["same-session", "local-graph", "live-consent", "certificate", "directory", "directory",
       "certificate", "source-proof", "projection", "certificate", "cross-graph", "local-graph"])
     expect(mocks.witness.mock.calls.filter(call => call[1].boundary === "root_terminal")).toHaveLength(1)
 
@@ -490,7 +505,7 @@ describe("canonical context with a private certified Objective reader", () => {
     db.trace.length = 0
     const replay = await db.build()
     expect(replay.canonicalJson).toBe(first.canonicalJson)
-    expect(db.trace).toEqual(["live-consent", "same-session", "local-graph"])
+    expect(db.trace).toEqual(["same-session", "local-graph"])
     expect(objectiveEvents(db)).toEqual([captured])
     expect(db.outboxes).toHaveLength(2)
   })
@@ -524,7 +539,9 @@ describe("canonical context with a private certified Objective reader", () => {
     expect(proofReads).toBeGreaterThan(0)
 
     covered = false
+    db.trace.length = 0
     expect((await db.build()).canonicalJson).toBe(first.canonicalJson)
+    expect(db.trace).toEqual(["same-session", "local-graph"])
     expect(mocks.certificate).toHaveBeenCalledTimes(proofReads)
     expect(objectiveEvents(db)).toEqual([event])
   })
@@ -538,7 +555,7 @@ describe("canonical context with a private certified Objective reader", () => {
     expect(prior?.payload).toMatchObject({ outcomes: [] })
     db.trace.length = 0
     expect((await db.build()).canonicalJson).toBe(legacy.canonicalJson)
-    expect(db.trace).toEqual(["live-consent", "same-session"])
+    expect(db.trace).toEqual(["same-session"])
     expect(mocks.certificate).not.toHaveBeenCalled()
     expect(objectiveEvents(db)).toEqual([prior])
   })
@@ -574,6 +591,32 @@ describe("canonical context with a private certified Objective reader", () => {
     options.sourceLockBusy = false
     expect(history(await db.build())?.historical).toBe(true)
     expect(objectiveEvents(db)).toHaveLength(1)
+  })
+
+  it.each<GraphRead>(["missing-item", "missing-snapshot", "missing-state", "evidence-error", "owner-error", "unprojectable"])(
+    "keeps cold capture retryable when exact source proof leads to an unavailable graph (%s)", async crossGraph => {
+      const options: Options = { local, crossGraph }
+      const db = fixture(options)
+      const fallback = await db.build()
+      expect(history(fallback)?.historical).toBeUndefined()
+      expect(history(fallback)?.turns.map(turn => turn.nodes[0]?.status)).toEqual(["failed"])
+      expect(db.trace).toEqual(expect.arrayContaining(["certificate", "source-proof", "projection", "cross-graph"]))
+      expect(objectiveEvents(db)).toEqual([])
+      expect(db.outboxes).toHaveLength(1)
+
+      delete options.crossGraph
+      expect(history(await db.build())?.historical).toBe(true)
+      expect(objectiveEvents(db)).toHaveLength(1)
+      expect(db.outboxes).toHaveLength(2)
+    },
+  )
+
+  it("can persist an empty Objective outcome for a successfully loaded empty graph", async () => {
+    const db = fixture({ local, crossGraph: "empty" })
+    expect(history(await db.build())?.turns.map(turn => turn.nodes[0]?.status)).toEqual(["failed"])
+    expect(db.trace).toContain("cross-graph")
+    expect(objectiveEvents(db).map(event => event.payload)).toEqual([expect.objectContaining({ outcomes: [] })])
+    expect(db.outboxes).toHaveLength(2)
   })
 
   it("continues ordinary same-Session context when its own native ordering cannot be verified", async () => {
@@ -617,6 +660,6 @@ describe("canonical context with a private certified Objective reader", () => {
     db.trace.length = 0
     expect(history(await db.build())?.historical).toBe(true)
     expect(objectiveEvents(db)).toEqual([saved])
-    expect(db.trace).toEqual(["live-consent", "same-session", "local-graph"])
+    expect(db.trace).toEqual(["same-session", "local-graph"])
   })
 })
