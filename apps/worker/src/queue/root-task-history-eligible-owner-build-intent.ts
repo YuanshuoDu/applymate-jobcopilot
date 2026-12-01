@@ -1,0 +1,202 @@
+import { Buffer } from "node:buffer"
+import { createHash } from "node:crypto"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, type TenantScope } from "@jobcopilot/agent-protocol"
+import type pg from "pg"
+import {
+  acquireRootTaskHistoryChronologyLock, assertRootTaskHistoryChronologyTransaction,
+} from "../runtime/context/root-task-history-chronology-witness.js"
+import type { RootTaskHistoryEligibleOwnerBuildIntent } from "../runtime/context/root-task-history-eligible-owner-build-step.js"
+import { isEligibleHistoryIdentifier } from "../runtime/context/root-task-history-eligible-run-insert.js"
+import { OPEN_SESSION } from "../runtime/session-gate.js"
+import { TurnEngineError } from "../runtime/turns/turn-engine-output.js"
+import {
+  bindRootTaskHistoryEligibleOwnerBuildJob, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME,
+  type RootTaskHistoryEligibleOwnerBuildJobBinding,
+} from "./root-task-history-eligible-owner-build-job.js"
+
+export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC = "agent.root-task-history.owner-build.intent.v1"
+const TOPIC = ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC
+const JOB_ID_PREFIX = ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME + "-"
+const PLANNING_INTENT = JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)
+const TENANT = `NULLIF(current_setting('app.user_id', true), '')`
+const PLANNING_SESSION = `${OPEN_SESSION} AND EXISTS (
+  SELECT 1 FROM "agent_turns" AS turn
+  WHERE turn."sessionId"=session."id" AND turn."userId"=session."userId"
+    AND turn."source"='user' AND turn."executionMode"='canonical_task_graph'
+    AND turn."input"->'intent'=$3::jsonb
+)`
+const SAVEPOINT = "root_task_history_owner_build_intent"
+const activeWrites = new WeakSet<Queryable>()
+const UNAVAILABLE = Object.freeze({ status: "unavailable" as const })
+const CONFLICT = Object.freeze({ status: "conflict" as const })
+
+type Queryable = Pick<pg.PoolClient, "query">
+type Row = Record<string, unknown>
+type Publication = "pending" | "published"
+type StoredIntent = Readonly<{ sessionId: string; publication: Publication; payload: unknown }>
+type BuildBinding = RootTaskHistoryEligibleOwnerBuildJobBinding
+type IntentReceipt = typeof UNAVAILABLE | typeof CONFLICT | Readonly<{
+  status: "exact"; sessionId: string; publication: Publication; jobId: string; replayed: boolean
+}>
+type ReadIntent = typeof UNAVAILABLE | Readonly<{
+  status: "exact"; sessionId: string; publication: Publication; binding: BuildBinding
+}>
+
+function conflict(): TurnEngineError {
+  return new TurnEngineError("persistence_conflict", "Root task history owner build intent could not be verified.")
+}
+
+function canonicalId(value: unknown): value is string {
+  return isEligibleHistoryIdentifier(value) && Buffer.from(value, "utf8").toString("utf8") === value
+}
+
+function rowId(jobId: string): string { return "agent-outbox-" + jobId }
+
+function idempotencyKey(jobId: string, sessionId: string): string {
+  // The row ID deduplicates all Sessions; the key also seals the original anchor.
+  return TOPIC + ":" + createHash("sha256").update(JSON.stringify([jobId, sessionId])).digest("hex")
+}
+
+function bind(scope: TenantScope, intent: RootTaskHistoryEligibleOwnerBuildIntent): BuildBinding | undefined {
+  try {
+    return bindRootTaskHistoryEligibleOwnerBuildJob(scope, intent)
+  } catch (error) {
+    if (error instanceof TypeError && error.message === "root_task_history_owner_build_binding_invalid") return undefined
+    throw error
+  }
+}
+
+function samePayload(payload: unknown, data: BuildBinding["data"]): payload is Row {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false
+  const prototype = Object.getPrototypeOf(payload), fields = Object.entries(data)
+  return (prototype === Object.prototype || prototype === null) && Reflect.ownKeys(payload).length === fields.length
+    && fields.every(([key, value]) => {
+      const field = Object.getOwnPropertyDescriptor(payload, key)
+      return field?.enumerable === true && Object.hasOwn(field, "value") && Object.is(field.value, value)
+    })
+}
+
+function fromPayload(userId: string, jobId: string, payload: unknown): BuildBinding | undefined {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined
+  const kind: unknown = Object.getOwnPropertyDescriptor(payload, "kind")?.value
+  const expectedConsentVersion: unknown = Object.getOwnPropertyDescriptor(payload, "expectedConsentVersion")?.value
+  if (typeof expectedConsentVersion !== "number") return undefined
+  const expectedSourceGeneration: unknown = Object.getOwnPropertyDescriptor(payload, "expectedSourceGeneration")?.value
+  const intent = kind === "bootstrap" ? { kind, expectedConsentVersion } as const
+    : kind === "advance" && typeof expectedSourceGeneration === "string"
+      ? { kind, expectedConsentVersion, expectedSourceGeneration } as const : undefined
+  const binding = intent && bind({ userId }, intent)
+  return binding?.id === jobId && samePayload(payload, binding.data) ? binding : undefined
+}
+
+async function currentTenant(client: Queryable, userId: string): Promise<boolean> {
+  const result = await client.query<Row>(`SELECT ${TENANT} AS "userId", current_setting('transaction_isolation') AS isolation`)
+  const row = result.rows[0]
+  return result.rowCount === 1 && result.rows.length === 1 && row?.userId === userId && row.isolation === "read committed"
+}
+
+async function approvedSession(client: Queryable, binding: BuildBinding, sessionId: string): Promise<boolean> {
+  const { userId, expectedConsentVersion } = binding.data
+  const lock = await acquireRootTaskHistoryChronologyLock(client, userId)
+  await assertRootTaskHistoryChronologyTransaction(client, userId, lock)
+  await client.query("SELECT pg_advisory_xact_lock(hashtextextended('applymate:agent-task-history-memory:' || $1::text, 0))", [userId])
+  const consent = await client.query<Row>(`SELECT "id","agentTaskHistoryMemoryEnabled","agentTaskHistoryMemoryConsentVersion"
+    FROM "User" WHERE "id"=$1 AND "id"=${TENANT}`, [userId])
+  const owner = consent.rows[0]
+  if (consent.rowCount !== consent.rows.length || consent.rows.length > 1) throw conflict()
+  if (owner?.id !== userId || owner.agentTaskHistoryMemoryEnabled !== true
+    || owner.agentTaskHistoryMemoryConsentVersion !== expectedConsentVersion) return false
+
+  const result = await client.query<Row>(`SELECT session."id",session."userId" FROM "agent_sessions" AS session
+    WHERE session."id"=$1 AND session."userId"=$2 AND session."userId"=${TENANT} AND ${PLANNING_SESSION}
+    FOR SHARE OF session`, [sessionId, userId, PLANNING_INTENT])
+  if (result.rowCount !== result.rows.length || result.rows.length > 1) throw conflict()
+  return result.rows[0]?.id === sessionId && result.rows[0]?.userId === userId
+}
+
+async function readStoredIntent(client: Queryable, userId: string, jobId: string,
+  lockedSessionId?: string): Promise<StoredIntent | undefined> {
+  const values = [rowId(jobId), userId, PLANNING_INTENT, TOPIC]
+  if (lockedSessionId !== undefined) values.push(lockedSessionId)
+  const sessionFence = lockedSessionId === undefined ? "" : 'AND session."id"=$5 FOR SHARE OF session'
+  const result = await client.query<Row>(`SELECT intent."id",intent."topic",intent."aggregateId",intent."idempotencyKey",
+    intent."payload",intent."publishedAt" IS NOT NULL AS "published",session."userId"
+    FROM "agent_outbox" AS intent JOIN "agent_sessions" AS session ON session."id"=intent."aggregateId"
+    WHERE intent."id"=$1 AND session."userId"=$2 AND session."userId"=${TENANT}
+      AND current_setting('transaction_isolation')='read committed'
+      AND ${PLANNING_SESSION} AND intent."topic"=$4 ${sessionFence}`, values)
+  if (result.rowCount !== result.rows.length || result.rows.length > 1) throw conflict()
+  const row = result.rows[0]
+  if (!row || row.id !== rowId(jobId) || row.topic !== TOPIC || row.userId !== userId || !canonicalId(row.aggregateId)
+    || (lockedSessionId !== undefined && row.aggregateId !== lockedSessionId)
+    || row.idempotencyKey !== idempotencyKey(jobId, row.aggregateId) || typeof row.published !== "boolean") return undefined
+  return { sessionId: row.aggregateId, publication: row.published ? "published" : "pending", payload: row.payload }
+}
+
+async function writeIntent(client: Queryable, binding: BuildBinding, sessionId: string): Promise<IntentReceipt> {
+  const { id: jobId, data } = binding
+  const id = rowId(jobId)
+  if ((await client.query(`SAVEPOINT ${SAVEPOINT}`)).command !== "SAVEPOINT") throw conflict()
+  try {
+    const inserted = await client.query<Row>(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")
+      VALUES ($1,$2,$3,$4,$5::jsonb) ON CONFLICT DO NOTHING RETURNING "id"`,
+    [id, TOPIC, sessionId, idempotencyKey(jobId, sessionId), JSON.stringify(data)])
+    if (inserted.command !== "INSERT" || inserted.rowCount !== inserted.rows.length || inserted.rows.length > 1
+      || (inserted.rowCount === 1 && inserted.rows[0]?.id !== id)) throw conflict()
+    const replayed = inserted.rowCount === 0
+    const stored = await readStoredIntent(client, data.userId, jobId)
+    const exact = stored && stored.sessionId === sessionId && samePayload(stored.payload, data)
+    if (!replayed && (!exact || stored.publication !== "pending")) throw conflict()
+    if ((await client.query(`RELEASE SAVEPOINT ${SAVEPOINT}`)).command !== "RELEASE") throw conflict()
+    return exact ? { status: "exact", sessionId, publication: stored.publication, jobId, replayed } : CONFLICT
+  } catch (error) {
+    try {
+      if ((await client.query(`ROLLBACK TO SAVEPOINT ${SAVEPOINT}`)).command !== "ROLLBACK"
+        || (await client.query(`RELEASE SAVEPOINT ${SAVEPOINT}`)).command !== "RELEASE") throw conflict()
+    } catch { throw conflict() }
+    throw error
+  }
+}
+
+/** Stage an intent in the caller's tenant transaction before taking any Session lock. The caller commits it. */
+export async function persistRootTaskHistoryEligibleOwnerBuildIntent(client: Queryable, scope: TenantScope,
+  sessionId: string, intent: RootTaskHistoryEligibleOwnerBuildIntent): Promise<IntentReceipt> {
+  if (!canonicalId(sessionId)) return UNAVAILABLE
+  const binding = bind(scope, intent)
+  if (!binding) return UNAVAILABLE
+  if (activeWrites.has(client)) throw conflict()
+  activeWrites.add(client)
+  try {
+    if (!await currentTenant(client, binding.data.userId) || !await approvedSession(client, binding, sessionId)) return UNAVAILABLE
+    return await writeIntent(client, binding, sessionId)
+  } finally { activeWrites.delete(client) }
+}
+
+async function readIntent(client: Queryable, scope: TenantScope, jobId: string, lockedSessionId?: string): Promise<ReadIntent> {
+  if (!scope || typeof scope !== "object" || Reflect.ownKeys(scope).length !== 1) return UNAVAILABLE
+  const prototype = Object.getPrototypeOf(scope), owner = Object.getOwnPropertyDescriptor(scope, "userId")
+  const userId: unknown = owner?.value
+  if ((prototype !== Object.prototype && prototype !== null) || owner?.enumerable !== true
+    || !canonicalId(userId) || typeof jobId !== "string"
+    || !jobId.startsWith(JOB_ID_PREFIX) || !/^[0-9a-f]{64}$/.test(jobId.slice(JOB_ID_PREFIX.length))) return UNAVAILABLE
+  const stored = await readStoredIntent(client, userId, jobId, lockedSessionId)
+  if (!stored) return UNAVAILABLE
+  const binding = fromPayload(userId, jobId, stored.payload)
+  return binding ? { status: "exact", sessionId: stored.sessionId, publication: stored.publication, binding } : UNAVAILABLE
+}
+
+/** Read one committed request on a guarded read-committed tenant client. The build step rechecks consent and generation. */
+export async function readRootTaskHistoryEligibleOwnerBuildIntent(client: Queryable, scope: TenantScope,
+  jobId: string): Promise<ReadIntent> {
+  return readIntent(client, scope, jobId)
+}
+
+/** Recheck the original intent only in the build-step transaction, after its chronology and consent locks. */
+export async function verifyLockedRootTaskHistoryEligibleOwnerBuildIntent(client: Queryable, scope: TenantScope,
+  expected: Readonly<{ sessionId: string; binding: BuildBinding }>): Promise<boolean> {
+  if (!expected || !canonicalId(expected.sessionId) || !expected.binding) return false
+  const { sessionId, binding } = expected
+  const current = await readIntent(client, scope, binding.id, sessionId)
+  return current.status === "exact" && current.binding.name === binding.name && current.binding.queueName === binding.queueName
+    && samePayload(binding.data, current.binding.data)
+}
