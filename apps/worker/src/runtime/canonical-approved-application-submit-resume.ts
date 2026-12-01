@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto"
 import type { Pool, PoolClient } from "pg"
 import { parseReviewedApplicationFillSource } from "@jobcopilot/shared"
 import type { CanonicalTurnState } from "./canonical-turn-state.js"
@@ -15,6 +14,8 @@ import { buildGroundedTaskGraphFinalResponse } from "./subagents/task-graph-fina
 import { TASK_GRAPH_FINAL_SUMMARY_BINDING, type TaskGraphFinalSummaryBinding } from "./subagents/task-graph-final-summary-binding.js"
 import { formatTaskGraphFinalSummary } from "./subagents/task-graph-final-summary-format.js"
 import { buildTaskGraphFinalSourceManifest } from "./subagents/task-graph-final-source-manifest.js"
+import { approvedFillResumeTerminalStepId, createApprovedFillResumeTerminalStepDescriptor } from "./turns/approved-fill-resume-terminal-step.js"
+import { getApprovedFillTerminalClaim } from "./turns/approved-fill-terminal-claim.js"
 import type { TurnLease } from "./turns/lease.js"
 import { turnEngineTenantTransaction } from "./turns/turn-engine-owner-sql.js"
 import { commitTurnTerminal, type TurnEngineTerminalGuard } from "./turns/turn-engine-terminal-commit.js"
@@ -42,13 +43,12 @@ const DENIED = {
   feedback: "The completed application fill is no longer verified.",
 }
 
-/**
- * Prepares completion for an already-leased, ordinary running Session.
- * The caller must arrange an exact durable terminal Step before commit.
- */
+/** Prepares the grounded Fill receipt. A completion-only claim binds its Step to the terminal transaction. */
 export async function prepareApprovedApplicationFillTerminal(input: Input): Promise<PreparedTerminal> {
   const { pool, lease, state, proof, signal, now } = input
   const { rootTaskId } = proof
+  const claim = getApprovedFillTerminalClaim(lease)
+  if (claim && claim !== proof) throw new Error("approved_application_fill_resume_claim_mismatch")
   const { checkCompletion } = input.rootTasks
   if (!checkCompletion || state.rootTaskId !== rootTaskId || state.scope.userId !== lease.userId || state.source !== "user"
     || state.automationRunMode !== undefined || proof.userId !== lease.userId || proof.sessionId !== lease.sessionId
@@ -64,12 +64,13 @@ export async function prepareApprovedApplicationFillTerminal(input: Input): Prom
     throw new Error("approved_application_fill_resume_count_invalid")
   }
   if (signal.aborted) throw new Error("approved_application_fill_resume_interrupted")
+  const sessionStatus = claim ? `session."status" IN ('running','waiting_for_user')` : `session."status"='running'`
   const current = await turnEngineTenantTransaction(pool, lease.userId, async client => {
     const turn = await client.query<{ input: unknown }>(`SELECT turn."input" FROM "agent_turns" AS turn
       JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
       WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$4
         AND turn."status"='in_progress' AND turn."leaseOwnerId"=$5 AND turn."leaseVersion"=$6 AND turn."leaseExpiresAt">$7
-        AND session."status"='running' LIMIT 2`,
+        AND ${sessionStatus} LIMIT 2`,
     [lease.turnId, lease.sessionId, lease.userId, rootTaskId, lease.ownerId, lease.leaseVersion, now()])
     if (turn.rows.length !== 1) return null
     const selector = parseReviewedApplicationFillSource(turn.rows[0]!.input)
@@ -84,7 +85,7 @@ export async function prepareApprovedApplicationFillTerminal(input: Input): Prom
   const graph = await checkCompletion({ ...graphScope, now: now() })
   const binding = graph.ok ? graph[TASK_GRAPH_FINAL_SUMMARY_BINDING] : undefined
   if (!binding || !matchesFillGraph(binding, current.proof)) throw new Error("approved_application_fill_resume_graph_unverified")
-  const step = Object.freeze({ id: `approved-fill-resume:${createHash("sha256").update(lease.turnId, "utf8").digest("hex")}:${lease.leaseVersion}:${resume.nextOrdinal}`,
+  const step = Object.freeze({ id: approvedFillResumeTerminalStepId(lease, resume.nextOrdinal),
     ordinal: resume.nextOrdinal, inputThroughSequence: resume.inputThroughSequence })
   const finalItemId = `turn:${lease.turnId}:item:final:${step.id}`
   const message = buildGroundedTaskGraphFinalResponse(binding)
@@ -93,6 +94,8 @@ export async function prepareApprovedApplicationFillTerminal(input: Input): Prom
     evidence: [{ id: evidenceRef, status: "verified" }] })
   if (!verification.ok) throw new Error("approved_application_fill_resume_verification_failed")
   const stepCount = resume.stepCount + 1, toolCallCount = resume.toolCallCount, usage = resume.usage
+  const descriptor = claim && createApprovedFillResumeTerminalStepDescriptor({ proof: claim, lease, rootTaskId,
+    ordinal: step.ordinal, inputThroughSequence: step.inputThroughSequence, modelProfileSnapshot: state.modelProfileSnapshot, stepCount, toolCallCount })
   const final = finalizeTurn({ goal: state.goal, verification, terminalReason: "goal_satisfied", response: message,
     summaryOverride: formatTaskGraphFinalSummary(binding.summary), usage, stepCount, toolCallCount })
   const response = serializeFinalResponse(final)
@@ -102,14 +105,15 @@ export async function prepareApprovedApplicationFillTerminal(input: Input): Prom
     [TASK_GRAPH_FINAL_SUMMARY_BINDING]: binding }
 
   const guard: TurnEngineTerminalGuard = async (client, candidate, admission) => {
-    if (signal.aborted || !admission || sessionTerminalAdmissionKindFor(admission, client, owner) !== "work"
+    if (signal.aborted || !admission
       || candidate.owner.userId !== owner.userId || candidate.owner.sessionId !== owner.sessionId || candidate.owner.turnId !== owner.turnId
       || candidate.owner.taskId !== rootTaskId || candidate.owner.rootTaskId !== rootTaskId || candidate.owner.ownerId !== lease.ownerId
       || candidate.owner.leaseVersion !== lease.leaseVersion || candidate.stepId !== step.id || candidate.finalItemId !== finalItemId
       || candidate.response !== response || candidate.stepCount !== stepCount || candidate.toolCallCount !== toolCallCount) return DENIED
+    if (await sessionTerminalAdmissionKindFor(admission, client, owner) !== (descriptor ? "approved_fill" : "work")) return DENIED
     const latest = await readCanonicalApprovedApplicationSubmitResumeProof(client, { lease, rootTaskId, now: now() })
     if (!latest || !sameCanonicalApprovedApplicationSubmitResumeProof(current.proof, latest)
-      || !await hasCompletedTerminalStep(client, lease, rootTaskId, step)) return DENIED
+      || (!descriptor && !await hasCompletedTerminalStep(client, lease, rootTaskId, step))) return DENIED
     const graph = await checkCompletion({ ...graphScope, now: now(), client, terminalAdmission: admission })
     const latestBinding = graph.ok ? graph[TASK_GRAPH_FINAL_SUMMARY_BINDING] : undefined
     return !signal.aborted && latestBinding && matchesFillGraph(latestBinding, latest)
@@ -121,7 +125,7 @@ export async function prepareApprovedApplicationFillTerminal(input: Input): Prom
     async commit() {
       if (signal.aborted) throw new Error("approved_application_fill_resume_interrupted")
       return commitTurnTerminal(pool, { ...terminal, owner, response, now: now() }, guard,
-        current.reviewed ? { reviewedFillSourceFence: true } : undefined)
+        descriptor ? { approvedFillResumeStep: descriptor } : current.reviewed ? { reviewedFillSourceFence: true } : undefined)
     },
   })
 }

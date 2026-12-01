@@ -46,7 +46,7 @@ describe("Worker session gates", () => {
 
     const client = { query } as never
     const admission = await assertSessionTerminalAdmission(client, input)
-    expect(sessionTerminalAdmissionKindFor(admission, client, input)).toBe("derived_fill")
+    await expect(sessionTerminalAdmissionKindFor(admission, client, input)).resolves.toBe("derived_fill")
 
     expect(query).toHaveBeenCalledTimes(2)
     expect(query.mock.calls[0]?.[0]).toContain(SESSION_WORK_ADMISSION)
@@ -70,7 +70,7 @@ describe("Worker session gates", () => {
     const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", source: "user", executionMode: "canonical_task_graph" }
     const admission = await assertSessionTerminalAdmission(client, scope)
     revokeSessionTerminalAdmissionsForClient(client)
-    expect(() => sessionTerminalAdmissionKindFor(admission, client, scope)).toThrow("session_terminal_admission_mismatch")
+    await expect(sessionTerminalAdmissionKindFor(admission, client, scope)).rejects.toThrow("session_terminal_admission_mismatch")
   })
 
   it("admits the production null-mode Fill Turn only with the exact completed Fill child and wait", async () => {

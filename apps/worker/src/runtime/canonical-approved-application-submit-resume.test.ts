@@ -9,11 +9,12 @@ import { reduceTaskGraphFinalSummary } from "./subagents/task-graph-final-summar
 import { taskGraphItemId } from "./subagents/task-graph-snapshot.js"
 import type { TurnLease } from "./turns/lease.js"
 
-const { readProof } = vi.hoisted(() => ({ readProof: vi.fn() }))
+const { readProof, readClaim } = vi.hoisted(() => ({ readProof: vi.fn(), readClaim: vi.fn() }))
 vi.mock("./canonical-approved-application-submit-resume-proof.js", async importOriginal => ({
   ...await importOriginal<typeof import("./canonical-approved-application-submit-resume-proof.js")>(),
   readCanonicalApprovedApplicationSubmitResumeProof: readProof,
 }))
+vi.mock("./turns/approved-fill-terminal-claim.js", () => ({ getApprovedFillTerminalClaim: readClaim }))
 
 const rootTaskId = "root-fill"
 const lease: TurnLease = {
@@ -94,7 +95,10 @@ function harness(options: {
   return { input, controller, rootTasks, connect, terminalClient, readClient, statements, insertFailure }
 }
 
-beforeEach(() => readProof.mockReset().mockResolvedValue(proof))
+beforeEach(() => {
+  readProof.mockReset().mockResolvedValue(proof)
+  readClaim.mockReset()
+})
 
 describe("private approved application Fill terminal continuation", () => {
   it("prepares exact stable Step coordinates without writing or starting a model", async () => {
@@ -114,6 +118,19 @@ describe("private approved application Fill terminal continuation", () => {
     expect(readProof).not.toHaveBeenCalled()
     expect(test.rootTasks.checkCompletion).not.toHaveBeenCalled()
     expect(test.terminalClient.query).not.toHaveBeenCalled()
+  })
+
+  it("rejects copied proof and lease objects as completion-only claims", async () => {
+    readClaim.mockImplementation(candidate => candidate === lease ? proof : undefined)
+    const test = harness({ waitingSession: true })
+    await expect(prepareApprovedApplicationFillTerminal({ ...test.input, proof: { ...proof } }))
+      .rejects.toThrow("approved_application_fill_resume_claim_mismatch")
+    expect(test.connect).not.toHaveBeenCalled()
+
+    await expect(prepareApprovedApplicationFillTerminal({ ...test.input, lease: { ...lease } }))
+      .rejects.toThrow("approved_application_fill_resume_not_admitted")
+    expect(readProof).not.toHaveBeenCalled()
+    expect(test.rootTasks.checkCompletion).not.toHaveBeenCalled()
   })
 
   it("requires a restored scope and ordinal before reading the proof", async () => {

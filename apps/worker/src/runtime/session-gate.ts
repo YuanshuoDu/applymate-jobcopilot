@@ -1,20 +1,24 @@
 import type pg from "pg"
 import type { RootTaskHistoryChronologyLock } from "./context/root-task-history-chronology-witness.js"
 import type { TurnExecutionOwnerFence } from "./execution-owner.js"
+import type { SteeringReconciliationScope } from "./subagents/steering-reconciliation-contract.js"
 import type { ApprovedFillResumeTerminalStepDescriptor } from "./turns/approved-fill-resume-terminal-step.js"
 
 const terminalAdmissionBrand: unique symbol = Symbol("SessionTerminalAdmission")
 type TerminalAdmissionInput = Readonly<{ sessionId: string; userId: string; turnId: string; rootTaskId: string }>
-type TerminalAdmissionEvidence = TerminalAdmissionInput & Readonly<{
-  client: Pick<pg.PoolClient, "query">; kind: "work" | "derived_fill" | "approved_fill"
-}>
+type TerminalAdmissionLease = Pick<TurnExecutionOwnerFence, "ownerId" | "leaseVersion">
+type TerminalSteeringLease = Pick<SteeringReconciliationScope, "turnLeaseOwner" | "turnLeaseVersion" | "parentLeaseOwner" | "parentAttemptCount">
+type TerminalAdmissionScope = TerminalAdmissionInput & (Partial<TerminalAdmissionLease> | TerminalSteeringLease)
+type TerminalAdmissionAuthority = Readonly<{ kind: "work" | "derived_fill" }>
+  | (TerminalAdmissionLease & Readonly<{ kind: "approved_fill"; xid8: string }>)
+type TerminalAdmissionEvidence = TerminalAdmissionInput & TerminalAdmissionAuthority & Readonly<{ client: Pick<pg.PoolClient, "query"> }>
 const terminalAdmissions = new WeakMap<object, TerminalAdmissionEvidence>()
 const terminalAdmissionsByClient = new WeakMap<object, Set<object>>()
 export type SessionTerminalAdmission = Readonly<{ [terminalAdmissionBrand]: true }>
 
-function terminalAdmission(client: Pick<pg.PoolClient, "query">, input: TerminalAdmissionInput, kind: TerminalAdmissionEvidence["kind"]): SessionTerminalAdmission {
+function terminalAdmission(client: Pick<pg.PoolClient, "query">, input: TerminalAdmissionInput, authority: TerminalAdmissionAuthority): SessionTerminalAdmission {
   const receipt = Object.freeze({ [terminalAdmissionBrand]: true as const })
-  terminalAdmissions.set(receipt, { ...input, client, kind })
+  terminalAdmissions.set(receipt, { ...input, ...authority, client })
   const receipts = terminalAdmissionsByClient.get(client) ?? new Set<object>()
   receipts.add(receipt)
   terminalAdmissionsByClient.set(client, receipts)
@@ -26,12 +30,23 @@ export function revokeSessionTerminalAdmissionsForClient(client: Pick<pg.PoolCli
   terminalAdmissionsByClient.delete(client)
 }
 
-export function sessionTerminalAdmissionKindFor(
-  admission: SessionTerminalAdmission, client: Pick<pg.PoolClient, "query">, scope: TerminalAdmissionInput,
-): TerminalAdmissionEvidence["kind"] {
-  const evidence = terminalAdmissions.get(admission as object)
+export async function sessionTerminalAdmissionKindFor(
+  admission: SessionTerminalAdmission, client: Pick<pg.PoolClient, "query">, scope: TerminalAdmissionScope,
+): Promise<TerminalAdmissionEvidence["kind"]> {
+  const evidence = terminalAdmissions.get(admission)
   if (!evidence || evidence.client !== client || evidence.sessionId !== scope.sessionId || evidence.userId !== scope.userId
     || evidence.turnId !== scope.turnId || evidence.rootTaskId !== scope.rootTaskId) throw new Error("session_terminal_admission_mismatch")
+  if (evidence.kind === "approved_fill") {
+    const sameLease = "turnLeaseOwner" in scope
+      ? scope.turnLeaseOwner === evidence.ownerId && scope.parentLeaseOwner === evidence.ownerId
+        && scope.turnLeaseVersion === evidence.leaseVersion && scope.parentAttemptCount === 1
+      : scope.ownerId === evidence.ownerId && scope.leaseVersion === evidence.leaseVersion
+    if (!sameLease) throw new Error("session_terminal_admission_mismatch")
+    const current = await client.query<{ xid8: string | null; userId: string | null }>(
+      `SELECT pg_current_xact_id_if_assigned()::text AS "xid8", current_setting('app.user_id', true) AS "userId"`)
+    if (current.rows.length !== 1 || current.rows[0]?.xid8 !== evidence.xid8 || current.rows[0]?.userId !== evidence.userId
+      || terminalAdmissions.get(admission) !== evidence) throw new Error("session_terminal_admission_mismatch")
+  }
   return evidence.kind
 }
 
@@ -88,7 +103,7 @@ export async function assertSessionTerminalAdmission(
 ): Promise<SessionTerminalAdmission> {
   try {
     await assertSessionWorkAdmission(client, input)
-    return terminalAdmission(client, input, "work")
+    return terminalAdmission(client, input, { kind: "work" })
   } catch (error: unknown) {
     if (!isSessionPauseRequestedError(error)) throw error
   }
@@ -108,7 +123,7 @@ export async function assertSessionTerminalAdmission(
     [input.sessionId, input.userId, input.turnId, input.rootTaskId],
   )
   if (wait.rows.length !== 1) throw new SessionPauseRequestedError()
-  return terminalAdmission(client, input, "derived_fill")
+  return terminalAdmission(client, input, { kind: "derived_fill" })
 }
 
 const APPROVED_FILL_CLOCK = `WITH wall_clock AS MATERIALIZED (SELECT clock_timestamp() AS "at")`
@@ -169,5 +184,5 @@ export async function rebindApprovedFillRootForTerminalAdmission(
   const root = rebound.rows[0]
   if (rebound.rowCount !== 1 || rebound.rows.length !== 1 || root?.id !== owner.rootTaskId
     || root.leaseOwner !== owner.ownerId || root.attemptCount !== 1) throw new SessionPauseRequestedError()
-  return terminalAdmission(client, owner, "approved_fill")
+  return terminalAdmission(client, owner, { kind: "approved_fill", xid8: chronologyLock.xid8, ownerId: owner.ownerId, leaseVersion: owner.leaseVersion })
 }

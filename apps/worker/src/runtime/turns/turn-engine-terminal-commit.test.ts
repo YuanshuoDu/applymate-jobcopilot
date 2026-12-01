@@ -4,6 +4,7 @@ import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 
 import { commitTurnTerminal, type TurnEngineTerminalGuard } from "./turn-engine-terminal-commit.js"
 import { createCanonicalTurnTerminalGuard } from "../canonical-turn-native-verification-runtime.js"
+import { prepareApprovedApplicationFillTerminal } from "../canonical-approved-application-submit-resume.js"
 import type { CanonicalApprovedApplicationSubmitResumeProof } from "../canonical-approved-application-submit-resume-proof.js"
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
 import { SessionPauseRequestedError, sessionTerminalAdmissionKindFor } from "../session-gate.js"
@@ -14,7 +15,7 @@ import { completeTurnCandidate } from "./turn-execution-final-candidate.js"
 import type { TurnExecutionEventWriter } from "./turn-execution-events.js"
 import type { TurnExecutionOptions } from "./turn-execution-types.js"
 import { buildGroundedTaskGraphFinalResponse } from "../subagents/task-graph-final-response.js"
-import { buildTaskGraphFinalSummaryBinding, TASK_GRAPH_FINAL_SUMMARY_BINDING } from "../subagents/task-graph-final-summary-binding.js"
+import { buildTaskGraphFinalSummaryBinding, TASK_GRAPH_FINAL_SUMMARY_BINDING, type TaskGraphFinalSummaryBinding } from "../subagents/task-graph-final-summary-binding.js"
 import { reduceTaskGraphFinalSummary } from "../subagents/task-graph-final-summary.js"
 import { formatTaskGraphFinalSummary } from "../subagents/task-graph-final-summary-format.js"
 import { taskGraphItemId, taskGraphState, TASK_GRAPH_SNAPSHOT_VERSION, type TaskGraphSnapshot } from "../subagents/task-graph-snapshot.js"
@@ -131,6 +132,13 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
       }
       if (options.approvedFill && sql.includes("current_setting")) return { rows: [{ xid8: "100", userId: owner.userId }], rowCount: 1 }
       if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "100" }], rowCount: 1 }
+      if (options.approvedFill && sql.startsWith('SELECT turn."input"')) {
+        const exactScope = values?.[0] === owner.turnId && values[1] === owner.sessionId && values[2] === owner.userId
+          && values[3] === turn.rootTaskId && values[4] === owner.ownerId && values[5] === owner.leaseVersion
+        const allowed = options.sessionStatus === "waiting_for_user" && sql.includes(`session."status" IN ('running','waiting_for_user')`)
+        const rows = exactScope && allowed && turn.status === "in_progress" ? [{ input: turn.input ?? {} }] : []
+        return { rows, rowCount: rows.length }
+      }
       if (sql.includes('SELECT "eventSequence" FROM "agent_sessions"')) return { rows: [{ eventSequence: sequence }], rowCount: 1 }
       if (sql.includes('JOIN "application_tasks" AS fill_task')) {
         const count = options.pause || options.sessionStatus !== "waiting_for_user" ? 0
@@ -345,7 +353,65 @@ async function prepareApprovedCommit(
   return { fake, candidate, options: { approvedFillResumeStep: descriptor } }
 }
 
+async function prepareClaimedFill() {
+  const { fake } = await prepareApprovedCommit({ planningRoot: true })
+  const { fillerTaskId, graphRevision, rootTaskId } = approvedProof
+  const binding: TaskGraphFinalSummaryBinding = {
+    rootTaskId, graphRevision, graphItemId: taskGraphItemId(rootTaskId),
+    members: [{ nodeIndex: 0, nodeKey: "application-fill", templateId: "application_filler", taskId: fillerTaskId,
+      role: "application_filler", taskType: "application_fill_for_review", taskStatus: "completed", kind: "business" }],
+    summary: reduceTaskGraphFinalSummary({ graphRevision, nodes: [{ kind: "business", taskId: fillerTaskId,
+      role: "application_filler", taskStatus: "completed" }] }),
+  }
+  const rootTasks = { checkCompletion: vi.fn(async () => ({ ok: true as const, [TASK_GRAPH_FINAL_SUMMARY_BINDING]: binding })) }
+  const terminal = await prepareApprovedApplicationFillTerminal({ pool: fake.pool, lease: approvedLease, proof: approvedProof,
+    rootTasks, now: () => now, signal: new AbortController().signal,
+    state: { rootTaskId, source: "user", scope: { userId: owner.userId }, goal: "Fill the approved application form", modelProfileSnapshot: {},
+      toolPolicySnapshot: {}, budgetSnapshot: {}, snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
+      resume: { nextOrdinal: 2, inputThroughSequence: 4n, stepCount: 1, toolCallCount: 1, consumedInputIds: [], usage: input.usage } },
+  })
+  return { fake, terminal, rootTasks, binding }
+}
+
 describe("completion-only approved Fill transaction", () => {
+  it("commits the grounded preparation and zero-model Step for the exact waiting claim after submit intent lands", async () => {
+    const { fake, terminal, rootTasks } = await prepareClaimedFill()
+    expect(fake.state.root).toMatchObject(idleRoot)
+    expect(fake.steps.size).toBe(0)
+    expect(fake.calls.some(isWrite)).toBe(false)
+    readApprovedProof.mockResolvedValue(submittedIntentProof)
+
+    const written = await terminal.commit()
+
+    expect(written.finalItemId).toBe(`turn:${owner.turnId}:item:final:${terminal.step.id}`)
+    expect(fake.items.get(written.finalItemId)?.content).toMatchObject({ text: expect.stringContaining("do not confirm that an application was submitted") })
+    expect(fake.steps.get(terminal.step.id)).toMatchObject({ status: "completed", inputTokens: 0, outputTokens: 0, consumedInputIds: [] })
+    expect(fake.calls.some(({ sql }) => sql.startsWith('SELECT step."id" FROM "agent_steps"'))).toBe(false)
+    expect(rootTasks.checkCompletion).toHaveBeenLastCalledWith(expect.objectContaining({ lease: approvedLease, rootTaskId: owner.rootTaskId,
+      client: fake.client, terminalAdmission: expect.any(Object), requireTaskGraph: true }))
+    expect(readApprovedProof).toHaveBeenCalledTimes(4)
+    expect(fake.state).toMatchObject({ turn: { status: "completed" }, root: { status: "completed", attemptCount: 1 } })
+
+    const replayStart = fake.calls.length
+    await expect(terminal.commit()).resolves.toEqual(written)
+    expect(fake.calls.slice(replayStart).some(isWrite)).toBe(false)
+    expect(readApprovedProof).toHaveBeenCalledTimes(4)
+  })
+
+  it.each(["material", "graph"] as const)("rolls back the prepared commit when current %s changes after Root rebind", async changed => {
+    const { fake, terminal, rootTasks, binding } = await prepareClaimedFill()
+    if (changed === "material") readApprovedProof.mockResolvedValueOnce(approvedProof)
+      .mockResolvedValueOnce({ ...approvedProof, materialHash: "f".repeat(64) })
+    else rootTasks.checkCompletion.mockResolvedValueOnce({ ok: true, [TASK_GRAPH_FINAL_SUMMARY_BINDING]: { ...binding, graphRevision: 3 } })
+
+    await expect(terminal.commit()).rejects.toThrow("approved_application_fill_resume_unverified")
+    expect(fake.calls.filter(isRebind)).toHaveLength(1)
+    expect(fake.state.root).toMatchObject(idleRoot)
+    expect(fake.steps.size).toBe(0)
+    expect(fake.items.size).toBe(0)
+    expect(fake.calls.at(-1)?.sql).toBe("ROLLBACK")
+  })
+
   it.each([
     { proof: approvedProof, original: idleRoot, label: "waiting-for-user before intent" },
     { proof: submittedIntentProof, original: { ...idleRoot, status: "waiting" }, label: "waiting after intent" },
@@ -360,7 +426,7 @@ describe("completion-only approved Fill transaction", () => {
     let receipt: Parameters<typeof sessionTerminalAdmissionKindFor>[0] | undefined
     const guard = vi.fn<TurnEngineTerminalGuard>(async (client, _input, admission) => {
       expect(client).toBe(fake.client)
-      expect(admission && sessionTerminalAdmissionKindFor(admission, client, owner)).toBe("approved_fill")
+      expect(admission && await sessionTerminalAdmissionKindFor(admission, client, owner)).toBe("approved_fill")
       receipt = admission
       expect(fake.steps.size).toBe(0)
       expect(fake.state.root).toMatchObject({ id: owner.rootTaskId, status: "running", leaseOwner: owner.ownerId,
@@ -398,7 +464,7 @@ describe("completion-only approved Fill transaction", () => {
     expect(fake.outboxes.get(`agent-event:${completedId}`)?.payload).toMatchObject({ eventId: completedId })
     expect(fake.state.root.status).toBe("completed")
     expect(fake.state.turn.status).toBe("completed")
-    expect(() => sessionTerminalAdmissionKindFor(receipt!, fake.client as unknown as pg.PoolClient, owner)).toThrow("session_terminal_admission_mismatch")
+    await expect(sessionTerminalAdmissionKindFor(receipt!, fake.client as unknown as pg.PoolClient, owner)).rejects.toThrow("session_terminal_admission_mismatch")
 
     const replayStart = fake.calls.length
     readApprovedProof.mockReset().mockResolvedValue(null)
@@ -416,7 +482,7 @@ describe("completion-only approved Fill transaction", () => {
     terminalSteeringReadMock.mockImplementationOnce(async (client, scope, admission) => {
       expect(client).toBe(fake.client)
       expect(scope).toMatchObject({ rootTaskId: owner.rootTaskId, parentLeaseOwner: owner.ownerId, parentAttemptCount: 1 })
-      expect(sessionTerminalAdmissionKindFor(admission, client, scope)).toBe("approved_fill")
+      await expect(sessionTerminalAdmissionKindFor(admission, client, scope)).resolves.toBe("approved_fill")
       expect(fake.state.root).toMatchObject({ status: "running", leaseOwner: owner.ownerId, allowedActions: ["agent.plan"] })
       return { unresolvedInputs: [{ id: "steer-1" }] }
     })
@@ -586,8 +652,8 @@ describe("atomic Turn terminal commit", () => {
     expect(terminalSteeringReadMock).toHaveBeenCalledOnce()
     expect(terminalScope).toMatchObject({ sessionId: owner.sessionId, userId: owner.userId, turnId: owner.turnId, rootTaskId: owner.rootTaskId })
     expect(admission).toEqual(expect.any(Object))
-    expect(() => sessionTerminalAdmissionKindFor(admission as never, client as never, terminalScope as never))
-      .toThrow("session_terminal_admission_mismatch")
+    await expect(sessionTerminalAdmissionKindFor(admission as never, client as never, terminalScope as never))
+      .rejects.toThrow("session_terminal_admission_mismatch")
     expect(fake.state).toMatchObject({ turn: { status: "completed" }, root: { status: "completed" } })
   })
 

@@ -26,6 +26,11 @@ type DescriptorInput = Readonly<{
 type DescriptorData = Readonly<Omit<DescriptorInput, "modelProfileSnapshot"> & { stepId: string; modelProfileSnapshot: string }>
 const descriptors = new WeakMap<object, DescriptorData>()
 
+export function approvedFillResumeTerminalStepId(lease: TurnLease, ordinal: number): string {
+  const turnHash = createHash("sha256").update(lease.turnId, "utf8").digest("hex")
+  return `approved-fill-resume:${turnHash}:${lease.leaseVersion}:${ordinal}`
+}
+
 /** Plans one terminal Step using only the receipt on the exact in-process claimed lease. */
 export function createApprovedFillResumeTerminalStepDescriptor(input: DescriptorInput): ApprovedFillResumeTerminalStepDescriptor {
   const { proof, lease, rootTaskId, ordinal, inputThroughSequence, stepCount, toolCallCount } = input
@@ -36,8 +41,7 @@ export function createApprovedFillResumeTerminalStepDescriptor(input: Descriptor
     || !Number.isSafeInteger(stepCount) || stepCount < 1 || !Number.isSafeInteger(toolCallCount) || toolCallCount < 0) {
     throw new Error("approved_fill_terminal_descriptor_invalid")
   }
-  const turnHash = createHash("sha256").update(lease.turnId, "utf8").digest("hex")
-  const stepId = `approved-fill-resume:${turnHash}:${lease.leaseVersion}:${ordinal}`
+  const stepId = approvedFillResumeTerminalStepId(lease, ordinal)
   const token = Object.freeze({ [descriptorBrand]: true as const })
   descriptors.set(token, Object.freeze({ ...input, stepId, modelProfileSnapshot: canonicalJson(input.modelProfileSnapshot) }))
   return token
