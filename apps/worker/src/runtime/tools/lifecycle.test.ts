@@ -8,6 +8,7 @@ import type { ExecutionOwner } from "../execution-owner.js"
 import { InMemoryToolLifecycleSink, ToolLifecycle, type LifecycleCall } from "./lifecycle.js"
 import { createToolResultReferenceRepository } from "./tool-result-reference-repo.js"
 import { redactJobReadOutput } from "./job-read-output-redaction.js"
+import { consumeScoutJobSourceProof, jobSourceMaterialDigest } from "./job-source-proof.js"
 import { prepareScoutResultsOutput } from "./scout-results-output-redaction.js"
 import { InMemoryToolResultReferenceStore, prepareLifecycleValue } from "./redaction.js"
 import { markScoutDelegateOutput } from "./scout-delegate-output-redaction.js"
@@ -134,6 +135,9 @@ const owner: ExecutionOwner = {
     leaseStartedAt: new Date("2026-08-31T11:59:00.000Z"), leaseExpiresAt: new Date("2099-01-01T00:00:00.000Z"),
   },
 }
+const scoutOwner = { kind: "task", lease: { id: "scout-1", userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1",
+  role: "scout", taskType: "job_discovery", status: "running", interruptRequestedAt: null, leaseOwner: "worker-1", ownerId: "worker-1",
+  attemptCount: 1, signal: new AbortController().signal } } as unknown as ExecutionOwner
 const verifiedReadRef = "tool-result-00000000-0000-4000-8000-000000000000"
 
 async function verifiedReadOutput(toolCallId: string) {
@@ -344,6 +348,44 @@ describe("ToolLifecycle", () => {
     })
     expect(sink.events[0]?.item).toMatchObject({ type: "tool_result", output })
     expect(sink.events[0]?.payload.output).toEqual(output)
+  })
+
+  it("keeps the exact Scout jobs.get digest private for inline and archived results", async () => {
+    const sourceCall: LifecycleCall = { ...call, id: "scout-job-read", toolName: "jobs.get", actorRole: "subagent",
+      scope: { userId: "user-1" }, taskId: "scout-1", rootTaskId: "root-1" }
+    const raw = { job: { id: cuidJobId, company: "Example", role: "Engineer", location: "Dublin", status: "saved", score: 5,
+      url: "https://jobs.example/1", source: "greenhouse", salary: null, description: "Contact recruiter@example.com",
+      keywords: "typescript" } }
+    const inlineSink = new InMemoryToolLifecycleSink(), inlineLifecycle = new ToolLifecycle({ sink: inlineSink, resolveOwner: () => scoutOwner })
+    await inlineLifecycle.started(sourceCall, { jobId: cuidJobId })
+    const inline = await inlineLifecycle.completed(sourceCall, raw)
+    expect(inline).toEqual(redactJobReadOutput("jobs.get", raw))
+    expect(consumeScoutJobSourceProof(inline, { ...sourceCall, ownerId: "worker-1", attemptCount: 1 })).toEqual({
+      schemaVersion: "agent-harness.v2.scout-job-source-proof.v1", jobId: cuidJobId,
+      materialDigest: jobSourceMaterialDigest(raw.job),
+    })
+    expect(JSON.stringify(inlineSink.events)).not.toContain("materialDigest")
+    expect(JSON.stringify(inlineSink.events)).not.toContain("recruiter@example.com")
+
+    const archivedCall = { ...sourceCall, id: "scout-job-read-archived" }
+    const put = vi.fn(async (_owner: ExecutionOwner, input: { stepId: string; toolCallId: string; value: unknown }) => ({
+      id: "job-result-reference", userId: "user-1", sessionId: "session-1", turnId: "turn-1", stepId: input.stepId,
+      taskId: "scout-1", toolCallId: input.toolCallId, sanitizedJson: input.value as never, sha256: "a".repeat(64),
+      byteCount: 9_000, createdAt: new Date(), updatedAt: new Date(),
+    }))
+    const repository = { put, read: vi.fn() } as unknown as ToolResultReferenceRepository
+    const archivedSink = new InMemoryToolLifecycleSink()
+    const archivedLifecycle = new ToolLifecycle({ sink: archivedSink, durableResults: repository, resolveOwner: () => scoutOwner, maxEventBytes: 256 })
+    await archivedLifecycle.started(archivedCall, { jobId: cuidJobId })
+    const archived = await archivedLifecycle.completed(archivedCall, { job: { ...raw.job, description: "x".repeat(600) } })
+    expect(archived).toMatchObject({ $ref: "job-result-reference" })
+    expect(consumeScoutJobSourceProof(archived, { ...archivedCall, ownerId: "worker-1", attemptCount: 1 })?.jobId).toBe(cuidJobId)
+    expect(archivedSink.events[1]?.payload.output).toEqual(archived)
+
+    const failedCall = { ...sourceCall, id: "scout-job-read-failed" }
+    await inlineLifecycle.started(failedCall, { jobId: cuidJobId })
+    const failure = await inlineLifecycle.failed(failedCall, "failed", "source_read_failed", { kind: "safe_output", output: { error: "failed" } })
+    expect(consumeScoutJobSourceProof(failure, { ...failedCall, ownerId: "worker-1", attemptCount: 1 })).toBeNull()
   })
 
   it("preserves canonical jobs.discover job and evidence references in lifecycle events", async () => {
