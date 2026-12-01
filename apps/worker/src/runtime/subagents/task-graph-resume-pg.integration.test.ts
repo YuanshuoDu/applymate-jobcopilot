@@ -77,6 +77,7 @@ import { RUNNABLE_SESSION } from "../session-gate.js"
 import type { WorkerUsageSettlementInput } from "../../queue/ai-usage-bridge.js"
 import { readTaskGraphConfirmedLocationSteer } from "./task-graph-confirmed-location-steer.js"
 import { parseTaskGraphSupersededScoutRetirementReceipt, TASK_GRAPH_SUPERSEDED_SCOUT_RETIREMENT_EVENT_TYPE } from "./task-graph-scout-retirement-contract.js"
+import { readSteeringReconciliationState } from "./steering-reconciliation-read.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const authorizeUnreservedUsage = async () => ({
@@ -17350,6 +17351,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const postReviseListCallId = `p3-1240-post-revise-list:${value.turnId}`
     const berlinPlanCallId = `p3-1246-berlin-plan:${value.turnId}`
     const dublinRetireCallId = `p3-1246-retire-dublin:${value.turnId}`
+    const dublinRetirementRecoveryListCallId = `p3-1481-retirement-refresh:${value.turnId}`
+    const dublinRetireRetryCallId = `p3-1481-retire-dublin-retry:${value.turnId}`
     const finalWaitCallId = `p3-1246-final-wait:${value.turnId}`
     const finalListCallId = `p3-1246-final-list:${value.turnId}`
     const initialWaitKey = `p3-1240-initial:${value.turnId}`
@@ -17361,6 +17364,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let preRetirementListMatched = false, receiptObserved = false, confirmationVisible = false
     let dublinVisible = false, retirementResultObserved = false, retirementLeaseAtRequestVerified = false
     let dublinTaskId = "", berlinTaskId = "", berlinPlanAttempted = false, dublinRetirementAttempted = false
+    let dublinRetirementRecoveryListIssued = false, dublinRetirementRecoveryListVerified = false
+    let dublinRetirementRetryAttempted = false, dublinRetirementRetryLeaseAtRequestVerified = false
     let finalWaitIssued = false, finalListIssued = false, secondReceiptObserved = false
     let secondConfirmationVisible = false, berlinVisible = false, dublinLeaseAtRequestVerified = false
     let acceptedSteerSequence: string | null = null
@@ -17368,6 +17373,11 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let rootToolsAtBerlinRetirement: string[] = []
     let initialGraphRevision: number | undefined, reviseExpectedRevision: number | undefined, retirementExpectedRevision: number | undefined
     let berlinPlanExpectedRevision: number | undefined, dublinRetirementExpectedRevision: number | undefined
+    let dublinRetirementRetryExpectedRevision: number | undefined, berlinStartedLifecycleRevision: number | undefined
+    let berlinStartedAttemptCount: number | undefined, berlinStartedLeaseOwner: string | undefined
+    let dublinMismatchCurrentRevision: number | undefined
+    let acceptedBerlinSteerInputId: string | undefined, acceptedBerlinSteerSequence: string | undefined
+    let dublinFirstMismatchObserved = false
     let rootTaskId = "", replacementTaskId: string | undefined
     let seattleHeld = false, dublinHeld = false
     const scoutSearchEmissionsByTask = new Map<string, number>()
@@ -17403,6 +17413,28 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const releaseSeattleGate = new Promise<void>(resolve => { releaseSeattle = resolve })
     let releaseDublin!: () => void
     const releaseDublinGate = new Promise<void>(resolve => { releaseDublin = resolve })
+    let childDispatchQueue: Queue | undefined, childDispatchQueuePaused = false
+    const pauseChildDispatch = async () => {
+      if (!childDispatchQueue) childDispatchQueue = new Queue(childQueueName!, { connection: redis!, skipVersionCheck: true })
+      await childDispatchQueue.waitUntilReady()
+      if (await childDispatchQueue.isPaused()) throw new Error("TaskGraph fixture child queue was already paused")
+      const pending = await childDispatchQueue.getJobCounts("wait", "delayed", "paused", "prioritized")
+      if (Object.values(pending).some(count => count !== 0)) throw new Error("TaskGraph fixture child queue has unrelated pending work")
+      try {
+        await childDispatchQueue.pause()
+        childDispatchQueuePaused = await childDispatchQueue.isPaused()
+        if (!childDispatchQueuePaused) throw new Error("TaskGraph fixture child queue did not pause")
+      } catch (error: unknown) {
+        childDispatchQueuePaused = await childDispatchQueue.isPaused().catch(() => false)
+        throw error
+      }
+    }
+    const resumeChildDispatch = async () => {
+      if (!childDispatchQueue || !childDispatchQueuePaused) throw new Error("TaskGraph fixture child queue pause proof is missing")
+      await childDispatchQueue.resume()
+      childDispatchQueuePaused = await childDispatchQueue.isPaused()
+      if (childDispatchQueuePaused) throw new Error("TaskGraph fixture child queue did not resume")
+    }
     const childHeld = async () => {
       const deadline = Date.now() + 25_000
       while (Date.now() < deadline && !seattleHeld) await new Promise(resolve => setTimeout(resolve, 25))
@@ -17467,6 +17499,93 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         await client.query("COMMIT")
         return proof
       } finally { await client.query("ROLLBACK").catch(() => undefined); client.release() }
+    }
+    const readFreshRetirementRecoveryEvidence = async () => {
+      const client = await pool!.connect()
+      try {
+        await client.query("BEGIN")
+        await client.query("SELECT set_config('app.user_id', $1, true)", [value.userId])
+        const active = await client.query<{ turnLeaseOwner: string | null; turnLeaseVersion: number; parentLeaseOwner: string | null;
+          parentAttemptCount: number; stepId: string; inputThroughSequence: string | bigint }>(
+          `SELECT turn."leaseOwnerId" AS "turnLeaseOwner", turn."leaseVersion" AS "turnLeaseVersion",
+             root."leaseOwner" AS "parentLeaseOwner", root."attemptCount" AS "parentAttemptCount",
+             step."id" AS "stepId", step."inputThroughSequence"
+           FROM "agent_turns" AS turn
+           JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+           JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
+             AND root."turnId" = turn."id" AND root."rootTaskId" = root."id" AND root."parentTaskId" IS NULL
+           JOIN "agent_steps" AS step ON step."sessionId" = turn."sessionId" AND step."turnId" = turn."id"
+             AND step."taskId" = root."id" AND step."status" = 'streaming'
+           WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = root."id"
+             AND session."status" = 'running' ORDER BY step."ordinal" DESC LIMIT 2`,
+          [value.turnId, value.sessionId, value.userId])
+        const row = active.rows[0]
+        if (active.rows.length !== 1 || !row?.turnLeaseOwner || !row.parentLeaseOwner
+          || !Number.isSafeInteger(row.turnLeaseVersion) || row.turnLeaseVersion < 1
+          || !Number.isSafeInteger(row.parentAttemptCount) || row.parentAttemptCount < 1) {
+          throw new Error("Second retirement refresh omitted one exact active Root lease and Step")
+        }
+        const scope = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId,
+          parentTaskId: rootTaskId, stepId: row.stepId, turnLeaseOwner: row.turnLeaseOwner,
+          turnLeaseVersion: row.turnLeaseVersion, parentLeaseOwner: row.parentLeaseOwner,
+          parentAttemptCount: row.parentAttemptCount }
+        const state = await readSteeringReconciliationState(client, { ...scope, rootInputId: started?.inputId })
+        const proof = await readTaskGraphConfirmedLocationSteer(client,
+          { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId },
+          BigInt(row.inputThroughSequence))
+        await client.query("COMMIT")
+        return { state, proof, stepId: row.stepId }
+      } finally { await client.query("ROLLBACK").catch(() => undefined); client.release() }
+    }
+    const waitForBerlinStartedAfter = async (expectedRevision: number) => {
+      const deadline = Date.now() + 25_000
+      while (Date.now() < deadline) {
+        const task = await pool!.query<{ status: string; role: string; attemptCount: number; leaseOwner: string | null;
+          leaseExpiresAt: Date | null; rootTaskId: string | null; parentTaskId: string | null }>(
+          `SELECT task."status", task."role", task."attemptCount", task."leaseOwner", task."leaseExpiresAt",
+             task."rootTaskId", task."parentTaskId"
+           FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
+           JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+           WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4
+             AND task."parentTaskId" = $4 AND turn."rootTaskId" = $4 AND turn."userId" = $5 AND session."userId" = $5`,
+          [berlinTaskId, value.sessionId, value.turnId, rootTaskId, value.userId])
+        const started = task.rows[0]
+        if (task.rows.length === 1 && started?.status === "running" && started.role === "scout"
+          && Number.isSafeInteger(started.attemptCount) && started.attemptCount > 0 && started.leaseOwner
+          && started.leaseExpiresAt instanceof Date && started.leaseExpiresAt.getTime() > Date.now()) {
+          const key = taskGraphLifecycleKey(rootTaskId, "scout-berlin-final", started.attemptCount, "task.started")
+          const [event, graph] = await Promise.all([
+            pool!.query<{ actor: string; correlationId: string; itemId: string | null; taskId: string | null;
+              idempotencyKey: string; payload: unknown; hasOutbox: boolean }>(
+              `SELECT event."actor", event."correlationId", event."itemId", event."taskId", event."idempotencyKey", event."payload",
+                 EXISTS (SELECT 1 FROM "agent_outbox" AS outbox WHERE outbox."idempotencyKey" = 'agent-event:' || event."id") AS "hasOutbox"
+               FROM "agent_events" AS event JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
+               JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
+               WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $3
+                 AND event."type" = 'item.delta' AND event."payload"->'event'->>'type' = 'task.started'
+                 AND event."idempotencyKey" = $4 AND event."itemId" = $5 AND event."correlationId" = $2
+                 AND turn."rootTaskId" = $6 AND turn."userId" = $7 AND session."userId" = $7 LIMIT 2`,
+              [value.sessionId, value.turnId, berlinTaskId, key, taskGraphItemId(rootTaskId), rootTaskId, value.userId]),
+            pool!.query<{ revision: number }>(
+              `SELECT item."revision" FROM "agent_items" AS item JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
+               JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = item."sessionId"
+               WHERE item."id" = $1 AND item."sessionId" = $2 AND item."turnId" = $3 AND item."taskId" = $4
+                 AND item."type" = 'task_graph' AND turn."rootTaskId" = $4 AND turn."userId" = $5 AND session."userId" = $5 LIMIT 2`,
+              [taskGraphItemId(rootTaskId), value.sessionId, value.turnId, rootTaskId, value.userId]),
+          ])
+          const payload = record(event.rows[0]?.payload), lifecycle = record(payload?.event)
+          const revision = graph.rows[0]?.revision
+          if (event.rows.length === 1 && event.rows[0]?.actor === "system" && event.rows[0]?.taskId === berlinTaskId
+            && event.rows[0]?.itemId === taskGraphItemId(rootTaskId) && event.rows[0]?.correlationId === value.turnId
+            && event.rows[0]?.idempotencyKey === key && event.rows[0]?.hasOutbox === true
+            && payload?.kind === "lifecycle" && lifecycle?.type === "task.started"
+            && graph.rows.length === 1 && Number.isSafeInteger(revision) && revision! > expectedRevision) {
+            return { revision: revision!, attemptCount: started.attemptCount, leaseOwner: started.leaseOwner }
+          }
+        }
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+      throw new Error("Berlin replacement did not persist its exact post-plan task.started revision")
     }
     const rootRuntime = await canonical.createCanonicalTurnRuntime(pool!, {
       workerId: value.ownerId, productionFlags: flags,
@@ -17755,6 +17874,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             if (typeof revision !== "number") throw new Error("Second typed location replan omitted its graph revision")
             berlinPlanExpectedRevision = revision
             berlinPlanAttempted = true
+            await pauseChildDispatch()
             yield { type: "tool_call_completed", callId: berlinPlanCallId, name: "agent.plan", arguments: {
               expectedRevision: revision, nodes: [{ key: "scout-berlin-final", templateId: "scout",
                 goal: "Find the final software engineering role in Berlin", successCriteria: ["Return one Berlin role"],
@@ -17770,9 +17890,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             const acceptedBerlin = acceptedPlanNodes.find(node => node?.key === "scout-berlin-final")
             const revision = graph?.revision
             if (planResult?.status !== "accepted" || typeof planResult.revision !== "number"
-              || typeof revision !== "number" || revision < planResult.revision
+              || typeof revision !== "number" || revision !== planResult.revision
               || typeof berlin?.taskId !== "string" || acceptedBerlin?.taskId !== berlin.taskId
-              || !dublin?.taskId || dublin.taskId !== dublinTaskId) {
+              || acceptedBerlin?.status !== "queued" || !dublin?.taskId || dublin.taskId !== dublinTaskId
+              || !childDispatchQueuePaused || !childDispatchQueue || !(await childDispatchQueue.isPaused())) {
               throw new Error("Second retirement did not follow the accepted Berlin replacement plan")
             }
             berlinTaskId = berlin.taskId
@@ -17811,6 +17932,22 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             dublinLeaseAtRequestVerified = true
             dublinRetirementExpectedRevision = revision
             dublinRetirementAttempted = true
+            const queuedBerlin = await pool!.query<{ status: string; attemptCount: number }>(
+              `SELECT task."status", task."attemptCount" FROM "sub_agent_tasks" AS task
+               JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
+               JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+               WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4
+                 AND task."parentTaskId" = $4 AND turn."rootTaskId" = $4 AND turn."userId" = $5 AND session."userId" = $5`,
+              [berlinTaskId, value.sessionId, value.turnId, rootTaskId, value.userId])
+            if (queuedBerlin.rows.length !== 1 || queuedBerlin.rows[0]?.status !== "queued"
+              || queuedBerlin.rows[0]?.attemptCount !== 0) {
+              throw new Error("Berlin replacement was not still queued behind the exact fixture dispatch barrier")
+            }
+            await resumeChildDispatch()
+            const startedLifecycle = await waitForBerlinStartedAfter(revision)
+            berlinStartedLifecycleRevision = startedLifecycle.revision
+            berlinStartedAttemptCount = startedLifecycle.attemptCount
+            berlinStartedLeaseOwner = startedLifecycle.leaseOwner
             yield { type: "tool_call_completed", callId: dublinRetireCallId, name: "agent.retire_superseded_scout", arguments: {
               expectedRevision: revision, taskId: dublinTaskId,
             } }
@@ -17818,11 +17955,139 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             return
           }
           if (dublinRetirementAttempted && !finalWaitIssued) {
+            if (!dublinRetirementRecoveryListIssued) {
+              adapterStage = "refresh_after_dublin_revision_mismatch"
+              const result = record(latestToolResult(request, dublinRetireCallId))
+              const output = record(result?.output)
+              const currentRevision = output?.currentRevision
+              if (!result || result.errorCode !== "revision_mismatch" || !output
+                || Object.keys(output).sort().join(",") !== "code,currentRevision" || output.code !== "revision_mismatch"
+                || typeof dublinRetirementExpectedRevision !== "number"
+                || typeof currentRevision !== "number" || !Number.isSafeInteger(currentRevision)
+                || currentRevision <= dublinRetirementExpectedRevision
+                || currentRevision !== berlinStartedLifecycleRevision) {
+                throw new Error("First Dublin retirement did not return the exact no-write revision mismatch")
+              }
+              dublinMismatchCurrentRevision = currentRevision
+              const [target, events] = await Promise.all([
+                pool!.query<{ status: string; role: string; attemptCount: number; leaseOwner: string | null;
+                  leaseExpiresAt: Date | null; leaseSegmentStartedAt: Date | null; interruptRequestedAt: Date | null }>(
+                  `SELECT task."status", task."role", task."attemptCount", task."leaseOwner", task."leaseExpiresAt",
+                     task."leaseSegmentStartedAt", task."interruptRequestedAt"
+                   FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
+                   JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+                   WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4
+                     AND task."parentTaskId" = $4 AND turn."rootTaskId" = $4 AND turn."userId" = $5 AND session."userId" = $5`,
+                  [dublinTaskId, value.sessionId, value.turnId, rootTaskId, value.userId]),
+                pool!.query<{ count: number }>(
+                  `SELECT COUNT(*)::int AS "count" FROM "agent_events" AS event
+                   JOIN "agent_items" AS call ON call."sessionId" = event."sessionId" AND call."turnId" = event."turnId"
+                     AND call."taskId" = $3 AND call."type" = 'tool_call' AND call."content"->>'toolCallId' = $4
+                   JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
+                   JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
+                   WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."type" = $5
+                     AND event."taskId" = $6 AND event."itemId" = $7 AND turn."rootTaskId" = $3
+                     AND turn."userId" = $8 AND session."userId" = $8`,
+                  [value.sessionId, value.turnId, rootTaskId, dublinRetireCallId,
+                    TASK_GRAPH_SUPERSEDED_SCOUT_RETIREMENT_EVENT_TYPE, dublinTaskId, taskGraphItemId(rootTaskId), value.userId]),
+              ])
+              const row = target.rows[0]
+              if (target.rows.length !== 1 || !row || row.status !== "running" || row.role !== "scout"
+                || row.attemptCount !== originalDublinLease?.attemptCount || row.leaseOwner !== originalDublinLease?.leaseOwner
+                || row.leaseSegmentStartedAt?.getTime() !== originalDublinLease?.leaseSegmentStartedAt?.getTime()
+                || !row.leaseExpiresAt || row.leaseExpiresAt.getTime() <= Date.now() || row.interruptRequestedAt !== null
+                || events.rows[0]?.count !== 0) {
+                throw new Error("Dublin revision mismatch changed the exact live target or wrote a retirement receipt")
+              }
+              dublinFirstMismatchObserved = true
+              dublinRetirementRecoveryListIssued = true
+              yield { type: "tool_call_completed", callId: dublinRetirementRecoveryListCallId,
+                name: "agent.list", arguments: { includeTerminal: true } }
+              yield { type: "completed", finishReason: "tool_calls" }
+              return
+            }
+            if (!dublinRetirementRetryAttempted) {
+              adapterStage = "verify_dublin_retirement_refresh"
+              const listing = latestToolResult(request, dublinRetirementRecoveryListCallId)
+              const dublinList = retirementListTaskDiagnostic(listing, dublinTaskId)
+              const berlinList = retirementListTaskDiagnostic(listing, berlinTaskId)
+              const fresh = await readFreshRetirementRecoveryEvidence()
+              const proof = fresh.proof
+              const latestSteer = fresh.state.latestUserRevision
+              const latestSteerInputs = latestSteer?.acceptedSteerInputs ?? []
+              const latestSteerMatches = latestSteerInputs.length === 1
+                && latestSteerInputs[0]?.id === acceptedBerlinSteerInputId
+                && latestSteerInputs[0]?.acceptedSequence.toString() === acceptedBerlinSteerSequence
+              const acceptedPlan = record(latestToolResult(request, berlinPlanCallId))
+              const acceptedPlanNodes = Array.isArray(acceptedPlan?.nodes) ? acceptedPlan.nodes.map(record) : []
+              const acceptedBerlin = acceptedPlanNodes.find(node => node?.key === "scout-berlin-final")
+              const freshGraphRevision = graph?.revision
+              if (dublinList.shape !== "tasks_array" || !["exact", "redacted_only"].includes(dublinList.idMatch)
+                || dublinList.status !== "running" || berlinList.shape !== "tasks_array"
+                || !["exact", "redacted_only"].includes(berlinList.idMatch) || berlinList.status !== "running"
+                || !dublin?.taskId || dublin.taskId !== dublinTaskId || !berlin?.taskId || berlin.taskId !== berlinTaskId
+                || acceptedPlan?.status !== "accepted" || acceptedBerlin?.taskId !== berlinTaskId
+                || typeof freshGraphRevision !== "number" || !Number.isSafeInteger(freshGraphRevision)
+                || fresh.state.currentRevision !== freshGraphRevision || fresh.state.agendaPlanRevision !== freshGraphRevision
+                || fresh.state.unresolvedInputs.length !== 0 || !latestSteerMatches
+                || latestSteer?.resultingRevision !== acceptedPlan.revision
+                || proof.kind !== "confirmed" || proof.acceptedInputId !== acceptedBerlinSteerInputId
+                || proof.acceptedInputSequence.toString() !== acceptedBerlinSteerSequence
+                || proof.locations.length !== 1 || proof.locations[0] !== "berlin"
+                || !messages.includes(confirmationCue) || !requestHasBerlin || !dublinFirstMismatchObserved
+                || dublinMismatchCurrentRevision !== freshGraphRevision) {
+                throw new Error("Dublin retirement refresh did not prove the same live target, current Berlin plan, and latest settled steer")
+              }
+              const liveTasks = await pool!.query<{ id: string; status: string; role: string; attemptCount: number;
+                leaseOwner: string | null; leaseExpiresAt: Date | null; leaseSegmentStartedAt: Date | null;
+                interruptRequestedAt: Date | null; rootTaskId: string | null; parentTaskId: string | null }>(
+                `SELECT task."id", task."status", task."role", task."attemptCount", task."leaseOwner", task."leaseExpiresAt",
+                   task."leaseSegmentStartedAt", task."interruptRequestedAt", task."rootTaskId", task."parentTaskId"
+                 FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
+                 JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+                 WHERE task."id" = ANY($1::text[]) AND task."sessionId" = $2 AND task."turnId" = $3
+                   AND task."rootTaskId" = $4 AND task."parentTaskId" = $4 AND turn."rootTaskId" = $4
+                   AND turn."userId" = $5 AND session."userId" = $5`,
+                [[dublinTaskId, berlinTaskId], value.sessionId, value.turnId, rootTaskId, value.userId])
+              const taskById = new Map(liveTasks.rows.map(task => [task.id, task]))
+              const currentDublin = taskById.get(dublinTaskId), currentBerlin = taskById.get(berlinTaskId)
+              const [descendants] = await Promise.all([pool!.query<{ count: number }>(
+                `SELECT COUNT(*)::int AS "count" FROM "sub_agent_tasks" AS child
+                 JOIN "agent_sessions" AS session ON session."id" = child."sessionId"
+                 JOIN "agent_turns" AS turn ON turn."id" = child."turnId" AND turn."sessionId" = child."sessionId"
+                 WHERE child."parentTaskId" = $1 AND child."sessionId" = $2 AND child."turnId" = $3
+                   AND child."rootTaskId" = $4 AND turn."rootTaskId" = $4 AND turn."userId" = $5 AND session."userId" = $5`,
+                [dublinTaskId, value.sessionId, value.turnId, rootTaskId, value.userId])])
+              if (liveTasks.rows.length !== 2 || !currentDublin || !currentBerlin
+                || currentDublin.status !== "running" || currentDublin.role !== "scout"
+                || currentDublin.attemptCount !== originalDublinLease?.attemptCount
+                || currentDublin.leaseOwner !== originalDublinLease?.leaseOwner || !currentDublin.leaseExpiresAt
+                || currentDublin.leaseExpiresAt.getTime() <= Date.now() || currentDublin.interruptRequestedAt !== null
+                || currentDublin.leaseSegmentStartedAt?.getTime() !== originalDublinLease?.leaseSegmentStartedAt?.getTime()
+                || currentBerlin.status !== "running" || currentBerlin.role !== "scout"
+                || currentBerlin.attemptCount !== berlinStartedAttemptCount || currentBerlin.leaseOwner !== berlinStartedLeaseOwner
+                || !currentBerlin.leaseExpiresAt || currentBerlin.leaseExpiresAt.getTime() <= Date.now()
+                || currentBerlin.interruptRequestedAt !== null || descendants.rows[0]?.count !== 0 || !dublinHeld) {
+                throw new Error("Dublin retirement refresh no longer matches the original live Scout and current Berlin replacement")
+              }
+              dublinRetirementRecoveryListVerified = true
+              dublinRetirementRetryAttempted = true
+              dublinRetirementRetryLeaseAtRequestVerified = true
+              dublinRetirementRetryExpectedRevision = freshGraphRevision
+              rootToolsAtBerlinRetirement = request.tools.map(tool => record(tool)?.name).filter((name): name is string => typeof name === "string")
+              if (!rootToolsAtBerlinRetirement.includes("agent.retire_superseded_scout")) {
+                throw new Error("Typed Objective Root omitted the scoped retry retirement tool")
+              }
+              yield { type: "tool_call_completed", callId: dublinRetireRetryCallId,
+                name: "agent.retire_superseded_scout", arguments: { expectedRevision: freshGraphRevision, taskId: dublinTaskId } }
+              yield { type: "completed", finishReason: "tool_calls" }
+              return
+            }
             adapterStage = "final_scope_wait"
-            const result = record(latestToolResult(request, dublinRetireCallId))
+            const result = record(latestToolResult(request, dublinRetireRetryCallId))
             if (result?.status !== "interrupt_requested" || result.taskId !== dublinTaskId
               || result.attempt !== originalDublinLease?.attemptCount) {
-              throw new Error("Second retirement tool did not return the exact pending acknowledgement")
+              throw new Error("Single fresh-revision Dublin retirement retry did not return the exact pending acknowledgement")
             }
             const taskIds = [dublinTaskId, berlinTaskId]
             finalWaitIssued = true
@@ -17922,7 +18187,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     }
     const readSafeBoundary = async (rootId: string) => {
       const callIds = [planCallId, initialWaitCallId, reviseCallId, postPlanListCallId, retireCallId, postReviseWaitCallId, postReviseListCallId,
-        berlinPlanCallId, dublinRetireCallId, finalWaitCallId, finalListCallId]
+        berlinPlanCallId, dublinRetireCallId, dublinRetirementRecoveryListCallId, dublinRetireRetryCallId, finalWaitCallId, finalListCallId]
       const [items, events, graph, policies] = await Promise.all([
         pool!.query<{ type: string; status: string; stepId: string | null; content: unknown }>(
           `SELECT item."type", item."status", item."stepId", item."content" FROM "agent_items" AS item
@@ -17976,9 +18241,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         const requestedTaskIds = Array.isArray(input?.taskIds)
           ? input.taskIds.filter((id): id is string => typeof id === "string") : []
         const isFirstRetirement = callId === retireCallId
-        const isSecondRetirement = callId === dublinRetireCallId
-        const targetTaskId = isFirstRetirement ? seattleTaskId : isSecondRetirement ? dublinTaskId : null
-        const expectedRevision = isFirstRetirement ? retirementExpectedRevision : dublinRetirementExpectedRevision
+        const isDublinFirstRetirement = callId === dublinRetireCallId
+        const isDublinRetirementRetry = callId === dublinRetireRetryCallId
+        const targetTaskId = isFirstRetirement ? seattleTaskId
+          : isDublinFirstRetirement || isDublinRetirementRetry ? dublinTaskId : null
+        const expectedRevision = isFirstRetirement ? retirementExpectedRevision
+          : isDublinFirstRetirement ? dublinRetirementExpectedRevision
+            : isDublinRetirementRetry ? dublinRetirementRetryExpectedRevision : undefined
         const expectedAttempt = isFirstRetirement ? originalSeattleLease?.attemptCount : originalDublinLease?.attemptCount
         const policy = policies.rows.find(row => row.callId === callId)
         return {
@@ -17992,7 +18261,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           outputStatus: typeof output?.status === "string" ? output.status : null,
           outputTaskIdMatches: targetTaskId ? output?.taskId === targetTaskId : null,
           outputAttemptMatches: targetTaskId ? output?.attempt === expectedAttempt : null,
-          ...(isSecondRetirement ? { revisionRelation: safeRetirementRevisionRelation(
+          ...(isDublinFirstRetirement || isDublinRetirementRetry ? { revisionRelation: safeRetirementRevisionRelation(
             call?.content.toolName, calls.length, input?.expectedRevision, results.length, resultContent) } : {}),
           policyOutcome: policy && ["allow", "deny", "require_approval", "require_user_input"].includes(policy.outcome)
             ? policy.outcome : null,
@@ -18014,7 +18283,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         firstRetirementWait: summarize(postReviseWaitCallId, "agent.wait"),
         firstRefresh: summarize(postReviseListCallId, "agent.list"),
         secondReplacementPlan: summarize(berlinPlanCallId, "agent.plan"),
-        secondRetirement: summarize(dublinRetireCallId, "agent.retire_superseded_scout"),
+        secondRetirementFirstAttempt: summarize(dublinRetireCallId, "agent.retire_superseded_scout"),
+        secondRetirementRefresh: summarize(dublinRetirementRecoveryListCallId, "agent.list"),
+        secondRetirementRetry: summarize(dublinRetireRetryCallId, "agent.retire_superseded_scout"),
         finalWait: summarize(finalWaitCallId, "agent.wait"),
         finalRefresh: summarize(finalListCallId, "agent.list"),
         graphRevision: graph.rows.length === 1 ? graph.rows[0]?.revision ?? null : null,
@@ -18195,12 +18466,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       } finally { await steerServiceSecond.prisma.$disconnect() }
       expect(acceptedSecond.disposition).toBe("steered")
       expect(acceptedSecond.turnId).toBe(value.turnId)
+      acceptedBerlinSteerInputId = acceptedSecond.inputId
+      acceptedBerlinSteerSequence = String(acceptedSecond.sequence)
       expect((await reconcileDurableWaits(pool!, { ownerId: `p3-1246-wake-berlin-${value.suffix}` })).woken).toBeGreaterThan(0)
       await waitForRootWaitBoundary(rootTaskId, finalWaitKey, "final Berlin scope", berlinPlanCallId)
       await waitForFinalReplanReady(rootTaskId)
       await reconcileDurableWaits(pool!, { ownerId: `p3-1246-retirement-wake-berlin-${value.suffix}` })
       await waitForTurnStatus(pool!, value.turnId, "completed", 60_000, finalWaitCallId,
-        [reviseCallId, postPlanListCallId, retireCallId, postReviseListCallId, berlinPlanCallId, dublinRetireCallId, finalListCallId])
+        [reviseCallId, postPlanListCallId, retireCallId, postReviseListCallId, berlinPlanCallId,
+          dublinRetireCallId, dublinRetirementRecoveryListCallId, dublinRetireRetryCallId, finalListCallId])
 
       const checkpoint = await pool!.connect()
       try {
@@ -18311,6 +18585,26 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
              AND item."content"->>'toolCallId' = $4 AND turn."rootTaskId" = $3
              AND session."userId" = $5 AND turn."userId" = $5 ORDER BY item."createdAt" DESC LIMIT 1`,
           [value.sessionId, value.turnId, rootTaskId, dublinRetireCallId, value.userId])
+        const dublinRetireRetryResult = await checkpoint.query<{ output: unknown; errorCode: string | null }>(
+          `SELECT item."content"->'output' AS "output", item."content"->>'errorCode' AS "errorCode"
+           FROM "agent_items" AS item JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
+           JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = item."sessionId"
+           WHERE item."sessionId" = $1 AND item."turnId" = $2 AND item."taskId" = $3 AND item."type" = 'tool_result'
+             AND item."content"->>'toolCallId' = $4 AND turn."rootTaskId" = $3
+             AND session."userId" = $5 AND turn."userId" = $5 ORDER BY item."createdAt" DESC LIMIT 1`,
+          [value.sessionId, value.turnId, rootTaskId, dublinRetireRetryCallId, value.userId])
+        const dublinRetirementCallRows = await checkpoint.query<{ callId: string; stepId: string | null; stepOrdinal: number; expectedRevision: string | null }>(
+          `SELECT item."content"->>'toolCallId' AS "callId", item."stepId", step."ordinal" AS "stepOrdinal",
+             item."content"->'input'->>'expectedRevision' AS "expectedRevision"
+           FROM "agent_items" AS item JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
+           JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = item."sessionId"
+           JOIN "agent_steps" AS step ON step."id" = item."stepId" AND step."sessionId" = item."sessionId"
+             AND step."turnId" = item."turnId" AND step."taskId" = item."taskId"
+           WHERE item."sessionId" = $1 AND item."turnId" = $2 AND item."taskId" = $3 AND item."type" = 'tool_call'
+             AND item."content"->>'toolName' = 'agent.retire_superseded_scout'
+             AND item."content"->'input'->>'taskId' = $4 AND turn."rootTaskId" = $3
+             AND session."userId" = $5 AND turn."userId" = $5 ORDER BY step."ordinal", item."createdAt" LIMIT 3`,
+          [value.sessionId, value.turnId, rootTaskId, dublinTaskId, value.userId])
         const retirementEvent = await checkpoint.query<{ id: string; sequence: string | bigint; type: string; actor: string; correlationId: string;
           itemId: string | null; taskId: string | null; causationId: string | null; idempotencyKey: string;
           payload: unknown; actionStepId: string | null }>(
@@ -18339,6 +18633,17 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
            WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."type" = $5 AND event."taskId" = $6
              AND event."itemId" = $7 AND turn."rootTaskId" = $3 AND session."userId" = $8 AND turn."userId" = $8
            ORDER BY event."sequence" LIMIT 2`,
+          [value.sessionId, value.turnId, rootTaskId, dublinRetireRetryCallId, TASK_GRAPH_SUPERSEDED_SCOUT_RETIREMENT_EVENT_TYPE,
+            dublinTaskId, taskGraphItemId(rootTaskId), value.userId])
+        const dublinFirstRetirementEvent = await checkpoint.query<{ count: number }>(
+          `SELECT COUNT(*)::int AS "count" FROM "agent_events" AS event
+           JOIN "agent_items" AS call ON call."sessionId" = event."sessionId" AND call."turnId" = event."turnId"
+             AND call."taskId" = $3 AND call."type" = 'tool_call' AND call."content"->>'toolCallId' = $4
+           JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
+           JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
+           WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."type" = $5
+             AND event."taskId" = $6 AND event."itemId" = $7 AND turn."rootTaskId" = $3
+             AND turn."userId" = $8 AND session."userId" = $8`,
           [value.sessionId, value.turnId, rootTaskId, dublinRetireCallId, TASK_GRAPH_SUPERSEDED_SCOUT_RETIREMENT_EVENT_TYPE,
             dublinTaskId, taskGraphItemId(rootTaskId), value.userId])
         const acceptedInterrupt = await checkpoint.query<{ actor: string; payload: unknown }>(
@@ -18472,7 +18777,12 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         const dublinRetirementRequestTimeMatchesTask = !!dublinRetirementProof && currentDublinLease?.interruptRequestedAt instanceof Date
           && dublinRetirementProof.interruptRequestedAt === currentDublinLease.interruptRequestedAt.toISOString()
         const safeRetireOutput = record(retireResult.rows[0]?.output)
-        const safeDublinRetireOutput = record(dublinRetireResult.rows[0]?.output)
+        const safeDublinFirstMismatchOutput = record(dublinRetireResult.rows[0]?.output)
+        const safeDublinRetireOutput = record(dublinRetireRetryResult.rows[0]?.output)
+        const dublinFirstMismatchShapeValid = !!safeDublinFirstMismatchOutput
+          && Object.keys(safeDublinFirstMismatchOutput).sort().join(",") === "code,currentRevision"
+          && safeDublinFirstMismatchOutput.code === "revision_mismatch"
+          && Number.isSafeInteger(safeDublinFirstMismatchOutput.currentRevision)
         const acceptedInterruptPayloads = acceptedInterrupt.rows.map(row => ({ actor: row.actor, payload: record(row.payload) }))
         const acceptedDublinInterruptPayloads = acceptedDublinInterrupt.rows.map(row => ({ actor: row.actor, payload: record(row.payload) }))
         const interruptedLifecycle = interruptedEvent.rows[0]
@@ -18584,8 +18894,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               idempotencyKey: interruptedLifecycle.idempotencyKey, hasOutbox: interruptedLifecycle.hasOutbox,
               payloadKind: interruptedPayload?.kind ?? null, eventType: interruptedTaskGraphEvent?.type ?? null },
             lease: currentSeattleLease, attemptPreserved: seattleAttemptPreserved },
-          secondRetirement: { leaseAtRequestVerified: dublinLeaseAtRequestVerified, expectedRevision: dublinRetirementExpectedRevision,
-            result: { output: safeDublinRetireOutput, errorCode: dublinRetireResult.rows[0]?.errorCode },
+          secondRetirementFirstAttempt: { leaseAtRequestVerified: dublinLeaseAtRequestVerified,
+            expectedRevision: dublinRetirementExpectedRevision,
+            result: { output: safeDublinFirstMismatchOutput, errorCode: dublinRetireResult.rows[0]?.errorCode },
+            exactClosedMismatch: dublinFirstMismatchShapeValid, noRetirementEvent: dublinFirstRetirementEvent.rows[0]?.count === 0,
+            lifecycleRevisionMatches: dublinMismatchCurrentRevision === berlinStartedLifecycleRevision },
+          secondRetirementRetry: { leaseAtRequestVerified: dublinRetirementRetryLeaseAtRequestVerified,
+            recoveryListVerified: dublinRetirementRecoveryListVerified, mismatchObserved: dublinFirstMismatchObserved,
+            expectedRevision: dublinRetirementRetryExpectedRevision,
+            result: { output: safeDublinRetireOutput, errorCode: dublinRetireRetryResult.rows[0]?.errorCode },
             eventCount: dublinRetirementEvent.rows.length, beforeWorkerAck: dublinRetirementBeforeWorkerAck,
             eventIdentity: dublinRetirementEvent.rows[0] && { type: dublinRetirementEvent.rows[0].type,
               actor: dublinRetirementEvent.rows[0].actor, correlationId: dublinRetirementEvent.rows[0].correlationId,
@@ -18599,6 +18916,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               idempotencyKey: dublinInterruptedLifecycle.idempotencyKey, hasOutbox: dublinInterruptedLifecycle.hasOutbox,
               payloadKind: dublinInterruptedPayload?.kind ?? null, eventType: dublinInterruptedTaskGraphEvent?.type ?? null },
             lease: currentDublinLease, attemptPreserved: dublinAttemptPreserved },
+          dublinRetirementCalls: dublinRetirementCallRows.rows,
+          retryUsesNewStep: dublinRetirementCallRows.rows.length === 2
+            && dublinRetirementCallRows.rows[0]?.callId === dublinRetireCallId
+            && dublinRetirementCallRows.rows[1]?.callId === dublinRetireRetryCallId
+            && !!dublinRetirementCallRows.rows[0]?.stepId
+            && !!dublinRetirementCallRows.rows[1]?.stepId
+            && dublinRetirementCallRows.rows[0]?.stepId !== dublinRetirementCallRows.rows[1]?.stepId
+            && dublinRetirementCallRows.rows[1]!.stepOrdinal > dublinRetirementCallRows.rows[0]!.stepOrdinal,
           graphRevision: loaded.item?.revision, graphKeys: loaded.snapshot?.nodes.map(node => node.key),
           dublinDependencies: replacementNode.dependsOn, dublinTask: replacementTask.rows[0],
           berlinDependencies: finalNode.dependsOn, berlinTask: finalTask.rows[0], berlinCandidates: finalCandidates,
@@ -18628,13 +18953,17 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             lease: { id: seattleTaskId, status: "interrupted", role: "scout", leaseOwner: null,
               attemptCount: originalSeattleLease?.attemptCount, leaseExpiresAt: null, interruptRequestedAt: expect.any(Date),
               rootTaskId, parentTaskId: rootTaskId }, attemptPreserved: true },
-          secondRetirement: { leaseAtRequestVerified: true, expectedRevision: expect.any(Number),
+          secondRetirementFirstAttempt: { leaseAtRequestVerified: true, expectedRevision: expect.any(Number),
+            result: { output: { code: "revision_mismatch", currentRevision: expect.any(Number) }, errorCode: "revision_mismatch" },
+            exactClosedMismatch: true, noRetirementEvent: true, lifecycleRevisionMatches: true },
+          secondRetirementRetry: { leaseAtRequestVerified: true, recoveryListVerified: true, mismatchObserved: true,
+            expectedRevision: expect.any(Number),
             result: { output: { status: "interrupt_requested", taskId: dublinTaskId, attempt: originalDublinLease?.attemptCount }, errorCode: null },
             eventCount: 1, beforeWorkerAck: true, eventIdentity: { type: TASK_GRAPH_SUPERSEDED_SCOUT_RETIREMENT_EVENT_TYPE,
               actor: "system", correlationId: value.turnId, itemId: taskGraphItemId(rootTaskId), taskId: dublinTaskId,
               causationIdMatchesActionStep: true }, requestTimeMatchesTask: true,
             proof: { sessionId: value.sessionId, turnId: value.turnId, rootTaskId, taskId: dublinTaskId,
-              attempt: originalDublinLease?.attemptCount, graphRevision: dublinRetirementExpectedRevision,
+              attempt: originalDublinLease?.attemptCount, graphRevision: dublinRetirementRetryExpectedRevision,
               acceptedPlanRevision: acceptedBerlinRevision, acceptedSteerSequence: acceptedSecond.sequence,
               replacementNodeKey: "scout-berlin-final", replacementTaskId: berlinTaskId },
             acceptedInterrupts: [{ actor: "system", payload: expect.objectContaining({ status: "accepted", taskId: dublinTaskId }) }],
@@ -18644,6 +18973,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             lease: { id: dublinTaskId, status: "interrupted", role: "scout", leaseOwner: null,
               attemptCount: originalDublinLease?.attemptCount, leaseExpiresAt: null, interruptRequestedAt: expect.any(Date),
               rootTaskId, parentTaskId: rootTaskId }, attemptPreserved: true },
+          dublinRetirementCalls: [
+            { callId: dublinRetireCallId, stepId: expect.any(String), stepOrdinal: expect.any(Number),
+              expectedRevision: String(dublinRetirementExpectedRevision) },
+            { callId: dublinRetireRetryCallId, stepId: expect.any(String), stepOrdinal: expect.any(Number),
+              expectedRevision: String(dublinRetirementRetryExpectedRevision) },
+          ],
+          retryUsesNewStep: true,
           graphRevision: expect.any(Number), graphKeys: ["scout-seattle", "scout-dublin-replacement", "scout-berlin-final"],
           dublinDependencies: [], dublinTask: { id: dublinTaskId, status: "interrupted", role: "scout",
             goal: "Find a fresh software engineering role in Dublin", rootTaskId, parentTaskId: rootTaskId },
@@ -18667,8 +19003,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         await checkpoint.query("COMMIT")
       } finally { await checkpoint.query("ROLLBACK").catch(() => undefined); checkpoint.release() }
     } finally {
-      releaseSeattle()
-      if (seattleTaskId) await settleSeattle().catch(() => undefined)
+      try {
+        if (childDispatchQueuePaused) await resumeChildDispatch()
+      } finally {
+        releaseSeattle()
+        if (seattleTaskId) await settleSeattle().catch(() => undefined)
+        await childDispatchQueue?.close()
+      }
     }
   }, 120_000)
 
