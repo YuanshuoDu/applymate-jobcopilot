@@ -177,7 +177,8 @@ export async function createGraphTasks(
     const contextDependencies = template.role === "analyst" ? dependencyResults
       : dependencyResults.map(({ sourceIntent: _sourceIntent, ...dependency }) => dependency)
     const context = status === "queued" && node.dependsOn.length > 0
-      ? materializeTaskGraphDependencyContext(candidateContext, input.scope, node.dependsOn, contextDependencies)
+      ? materializeTaskGraphDependencyContext(candidateContext, input.scope, node.dependsOn, contextDependencies,
+        tailorNodeKeys?.has(node.key) && node.templateId === "cover_letter_writer" ? { verifiedObjectiveTailorAnalystKeys: node.dependsOn } : undefined)
       : candidateContext
     const nestedScoutAuthority = node.templateId === "scout" && REGISTERED_NESTED_SCOUT
       && canonicalTaskGraphJson(template) === canonicalTaskGraphJson(REGISTERED_NESTED_SCOUT) ? "parent_template" as const : undefined
