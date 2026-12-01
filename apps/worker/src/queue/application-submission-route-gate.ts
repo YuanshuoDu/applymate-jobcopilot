@@ -7,15 +7,14 @@ import { UNCONFIRMED_SUBMISSION_MESSAGE } from "../db/submission-guard.js";
 import { acquireApplicationSubmissionStartFence } from "../runtime/interrupt/application-submission-probe.js";
 import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
-
 const ROUTE_CONTINUATION_ACK_TIMEOUT_MS = 8_000;
 
 /** Acknowledge only dispatch of this exact paused request through the protected single hop. */
-export type ReviewedSubmissionRelease = (request: Request, signal: AbortSignal) => Promise<"started" | "not_started" | "uncertain">;
+export type ReviewedSubmissionStartAck = Readonly<{ status: "started" | "not_started" | "uncertain"; attemptToken: string }>;
+export type ReviewedSubmissionRelease = (request: Request, signal: AbortSignal) => Promise<ReviewedSubmissionStartAck>;
 export type SubmissionRequestProtection =
   | Readonly<{ kind: "ordinary" }>
-  | Readonly<{ kind: "reviewed-required"; release: ReviewedSubmissionRelease; verify: ((request: Request) => boolean | Promise<boolean>) | null }>;
-
+  | Readonly<{ kind: "reviewed-required"; release: ReviewedSubmissionRelease; verify: ((request: Request) => boolean | Promise<boolean>) | null; attemptToken: string; afterFenceCommitted?: () => void }>;
 export async function loadApprovedTurnScope(
   identity: ApplicationSubmitIdentity,
   executionId: string,
@@ -111,7 +110,6 @@ export function createApplicationSubmissionRouteHandler(
       await route.abort("aborted").catch(() => undefined);
       return;
     }
-
     // Hold the exact Session -> Turn -> ApplicationTask fence while the named request is paused.
     const reviewed = protection.kind === "reviewed-required" ? { ...protection } : null;
     state.submissionCandidateSeen = true;
@@ -166,14 +164,15 @@ export function createApplicationSubmissionRouteHandler(
         continuationAttempted = true;
         const stop = state.stopController.signal;
         if (reviewed) {
-          const outcome = await waitForRouteContinuationAcknowledgement(signal => reviewed.release(request, signal), stop);
-          if (outcome !== "started") throw new Error("Reviewed request start was not acknowledged.");
+          const outcome = await waitForSubmissionAcknowledgement(signal => reviewed.release(request, signal), stop);
+          if (!isStartAck(outcome, reviewed.attemptToken) || outcome.status !== "started") throw new Error("Reviewed request start was not acknowledged.");
           state.submissionRequestStarted = true;
         } else {
           state.submissionRequestStarted = true;
-          await waitForRouteContinuationAcknowledgement(() => route.continue(), stop);
+          await waitForSubmissionAcknowledgement(() => route.continue(), stop);
         }
         await lifecycle!.releaseSubmissionFence(true);
+        reviewed?.afterFenceCommitted?.();
         // The browser route still must not send a second copy after the protected start.
         if (reviewed) await abort();
       } catch (error: unknown) {
@@ -219,8 +218,7 @@ export function createApplicationSubmissionRouteHandler(
     }
   };
 }
-
-async function waitForRouteContinuationAcknowledgement<T>(start: (signal: AbortSignal) => Promise<T>, stop: AbortSignal): Promise<T> {
+export async function waitForSubmissionAcknowledgement<T>(start: (signal: AbortSignal) => Promise<T>, stop: AbortSignal): Promise<T> {
   const deadline = new AbortController();
   const signal = AbortSignal.any([stop, deadline.signal]);
   const timeout = setTimeout(() => deadline.abort(new Error("Submission route acknowledgement timed out.")), ROUTE_CONTINUATION_ACK_TIMEOUT_MS);
@@ -242,4 +240,11 @@ async function waitForRouteContinuationAcknowledgement<T>(start: (signal: AbortS
     clearTimeout(timeout);
     if (onAbort) signal.removeEventListener("abort", onAbort);
   }
+}
+function isStartAck(value: unknown, attemptToken: string): value is ReviewedSubmissionStartAck {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return Object.keys(record).length === 2 && Object.hasOwn(record, "status") && Object.hasOwn(record, "attemptToken")
+    && typeof record.status === "string" && ["started", "not_started", "uncertain"].includes(record.status)
+    && attemptToken.length > 0 && attemptToken.length <= 64 && typeof record.attemptToken === "string" && record.attemptToken.length <= 64 && record.attemptToken === attemptToken;
 }

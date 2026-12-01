@@ -11,9 +11,7 @@ import { runPersonioFlow } from "../flows/personio-flow.js";
 import { runSmartRecruitersFlow } from "../flows/smartrecruiters-flow.js";
 import type { SubmissionRequestIntent } from "../flows/submission-intent.js";
 import { createPgApplicationSubmitTool, type ApplicationSubmitOutput } from "../runtime/tools/application-submit-tool.js";
-import {
-  createBrowserApplicationSubmitProvider, createReviewedBrowserSubmitProvider, type ReviewedBrowserSubmitRunner,
-} from "../runtime/tools/browser-submit-provider.js";
+import { createBrowserApplicationSubmitProvider, createReviewedBrowserSubmitProvider, type ReviewedBrowserSubmitRunner } from "../runtime/tools/browser-submit-provider.js";
 import { linkAbortSignals } from "../runtime/interrupt/bridge.js";
 import { shouldUsePattern } from "../patterns/confidence.js";
 import { replayPattern } from "../patterns/replay.js";
@@ -21,22 +19,24 @@ import type { Page } from "playwright-core";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { APPLY_TIMEOUT_MS } from "./apply-job-finalization.js";
 import type { ReviewedSubmissionRelease } from "./application-submission-route-gate.js";
-
+export type ReviewedSubmissionReceipt = Readonly<{ status: "received" | "unavailable" | "uncertain"; attemptToken: string }>;
 export type ReviewedBrowserSubmission = Readonly<{
-  release: ReviewedSubmissionRelease;
-  run(input: Parameters<ReviewedBrowserSubmitRunner>[0], release: ReviewedSubmissionRelease): ReturnType<ReviewedBrowserSubmitRunner>;
-}>;
-
+  attemptToken: string; release: ReviewedSubmissionRelease;
+  run(input: Parameters<ReviewedBrowserSubmitRunner>[0], release: ReviewedSubmissionRelease): Promise<Readonly<{ result: HarnessResult; receipt: ReviewedSubmissionReceipt }>>; }>;
 export async function runApplySubmitStrategy(
   context: ApplyJobRunContext,
   page: Page,
   runBrowserFlow: (typedSubmitGuard?: (intent?: SubmissionRequestIntent) => Promise<boolean>) => Promise<HarnessResult>,
   reviewedBrowser?: ReviewedBrowserSubmission,
+  reviewedRequired = false,
 ): Promise<HarnessResult> {
   const { payload, submissionIdentity } = context;
   const { userId, jobId, receiptId, constraintHash, applicationTaskId } = payload;
   const approvedTurnScope = context.state.approvedTurnScope;
-  if (payload.operation !== "submit" || !submissionIdentity) return runBrowserFlow();
+  if (payload.operation !== "submit") return runBrowserFlow();
+  if (!submissionIdentity) return reviewedRequired
+    ? { status: "manual", turns: 0, durationMs: 0, error: UNCONFIRMED_SUBMISSION_MESSAGE, log: [] }
+    : runBrowserFlow();
   if (!approvedTurnScope) throw new Error("Approved application submission is missing its durable Turn scope.");
   const { state } = context;
   const finishRouteWork = async (result: HarnessResult, reviewed: boolean): Promise<HarnessResult> => {
@@ -49,17 +49,28 @@ export async function runApplySubmitStrategy(
   };
   const confirmationId = "application:" + applicationTaskId;
   const submit = createBrowserApplicationSubmitProvider({
-    run: async beforeSubmit => finishRouteWork(await runBrowserFlow(beforeSubmit), false),
+    run: async beforeSubmit => reviewedRequired
+      ? { status: "manual", turns: 0, durationMs: 0, error: UNCONFIRMED_SUBMISSION_MESSAGE, log: [] }
+      : finishRouteWork(await runBrowserFlow(beforeSubmit), false),
     confirmationId,
     postSubmitUrl: () => page.url(),
   });
   const release = reviewedBrowser?.release;
-  const submitReviewed = state.flow === "greenhouse" && !payload.dryRun
+  const canSubmitReviewed = state.flow === "greenhouse" && !payload.dryRun
     && typeof release === "function" && typeof reviewedBrowser?.run === "function"
-    ? createReviewedBrowserSubmitProvider({
-      run: async input => finishRouteWork(await reviewedBrowser.run(input, release), true), confirmationId,
-    })
-    : undefined;
+    && reviewedBrowser.attemptToken.length > 0 && reviewedBrowser.attemptToken.length <= 64;
+  const submitReviewed = canSubmitReviewed ? createReviewedBrowserSubmitProvider({
+    run: async input => {
+      if (!reviewedBrowser) return { status: "manual", turns: 0, durationMs: 0, error: UNCONFIRMED_SUBMISSION_MESSAGE, log: [] };
+      const { result, receipt } = await reviewedBrowser.run(input, release!);
+      if (state.submissionRouteState.work) await state.submissionRouteState.work;
+      const confirmed = isReviewedSubmissionReceipt(receipt, reviewedBrowser.attemptToken) && receipt.status === "received"
+        && state.submissionRequestStarted && !state.submissionAcknowledgementUncertain && !state.submissionFenceUnavailable;
+      return finishRouteWork(confirmed ? { ...result, status: "submitted", error: null } : {
+        ...result, status: "manual", error: UNCONFIRMED_SUBMISSION_MESSAGE,
+      }, true);
+    }, confirmationId,
+  }) : undefined;
   const tool = createPgApplicationSubmitTool({ pool: getPool(), submit, identity: submissionIdentity, ...(submitReviewed ? { submitReviewed } : {}) });
   const linkedSignal = linkAbortSignals([AbortSignal.timeout(APPLY_TIMEOUT_MS), context.state.stopController.signal]);
   let toolResult: ApplicationSubmitOutput;
@@ -99,6 +110,14 @@ export async function runApplySubmitStrategy(
         error: toolResult.errorCode ?? "submission_failed",
         log: [],
       };
+}
+
+export function isReviewedSubmissionReceipt(value: unknown, attemptToken: string): value is ReviewedSubmissionReceipt {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return Object.keys(record).length === 2 && Object.hasOwn(record, "status") && Object.hasOwn(record, "attemptToken")
+    && typeof record.status === "string" && ["received", "unavailable", "uncertain"].includes(record.status)
+    && attemptToken.length > 0 && attemptToken.length <= 64 && typeof record.attemptToken === "string" && record.attemptToken.length <= 64 && record.attemptToken === attemptToken;
 }
 export async function runApplyBrowserStrategy(
   context: ApplyJobRunContext,

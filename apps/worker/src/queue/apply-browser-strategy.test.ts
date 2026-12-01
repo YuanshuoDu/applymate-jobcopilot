@@ -46,7 +46,8 @@ describe("private reviewed strategy admission", () => {
   const page = { url: () => applyUrl } as never;
   const createTool = vi.mocked(createPgApplicationSubmitTool);
   const manual = { status: "failed", errorCode: "browser_manual" };
-  const protectedRelease = () => vi.fn<ReviewedSubmissionRelease>().mockResolvedValue("started");
+  const attemptToken = "123e4567-e89b-12d3-a456-426614174000";
+  const protectedRelease = () => vi.fn<ReviewedSubmissionRelease>().mockResolvedValue({ status: "started", attemptToken });
 
   function context(flow: string, dryRun = false) {
     return {
@@ -67,7 +68,7 @@ describe("private reviewed strategy admission", () => {
 
   it.each([["lever", false], ["greenhouse", true]] as const)(
     "keeps reviewed provider unavailable on %s with dry-run=%s even with a runner", async (flow, dryRun) => {
-      await runApplySubmitStrategy(context(flow, dryRun), page, vi.fn(), { run: vi.fn(), release: protectedRelease() });
+      await runApplySubmitStrategy(context(flow, dryRun), page, vi.fn(), { attemptToken, run: vi.fn(), release: protectedRelease() });
       expect(createTool.mock.calls[0]?.[0]).not.toHaveProperty("submitReviewed");
     },
   );
@@ -79,7 +80,7 @@ describe("private reviewed strategy admission", () => {
 
   it("does not grant reviewed reservation capability to a browser runner without its transport release", async () => {
     const run = vi.fn();
-    await runApplySubmitStrategy(context("greenhouse"), page, vi.fn(), { run } as unknown as ReviewedBrowserSubmission);
+    await runApplySubmitStrategy(context("greenhouse"), page, vi.fn(), { attemptToken, run } as unknown as ReviewedBrowserSubmission);
     expect(createTool.mock.calls[0]?.[0]).not.toHaveProperty("submitReviewed");
     expect(run).not.toHaveBeenCalled();
   });
@@ -87,9 +88,9 @@ describe("private reviewed strategy admission", () => {
   it("waits for the paused request result and never accepts a reviewed success without a released request", async () => {
     const attempt = context("greenhouse");
     const ordinary = vi.fn();
-    const reviewed = vi.fn().mockResolvedValue({ status: "submitted", durationMs: 1 });
+    const reviewed = vi.fn().mockResolvedValue({ result: { status: "manual", durationMs: 1 }, receipt: { status: "received", attemptToken } });
     const release = protectedRelease();
-    await runApplySubmitStrategy(attempt, page, ordinary, { run: reviewed, release });
+    await runApplySubmitStrategy(attempt, page, ordinary, { attemptToken, run: reviewed, release });
     const provider = createTool.mock.calls[0]?.[0].submitReviewed;
     expect(provider).toBeTypeOf("function");
     const request = {
@@ -112,5 +113,37 @@ describe("private reviewed strategy admission", () => {
       reviewedCoverLetter: text, approvedApplyUrl: applyUrl, signal: request.context.signal, beforeSubmit: request.beforeSubmit,
     }, release);
     expect(ordinary).not.toHaveBeenCalled();
+  });
+
+  it.each(["foreign token", "unavailable", "fence uncertain"] as const)("does not confirm reviewed submit for %s", async failure => {
+    const attempt = context("greenhouse");
+    const reviewed = vi.fn().mockResolvedValue({
+      result: { status: "submitted", durationMs: 1 },
+      receipt: { status: failure === "unavailable" ? "unavailable" : "received", attemptToken: failure === "foreign token" ? "other-attempt" : attemptToken },
+    });
+    attempt.state.submissionRequestStarted = true;
+    if (failure === "fence uncertain") attempt.state.submissionFenceUnavailable = true;
+    await runApplySubmitStrategy(attempt, page, vi.fn(), { attemptToken, run: reviewed, release: protectedRelease() });
+    const provider = createTool.mock.calls[0]?.[0].submitReviewed;
+    await expect(provider!(
+      { reviewedCoverLetter: text, target: { applyUrl }, artifact: {}, context: { signal: attempt.state.stopController.signal }, beforeSubmit: vi.fn() } as never,
+    )).rejects.toMatchObject({ code: "browser_manual" });
+  });
+
+  it("does not advertise reviewed readiness when selected source has no safe transport", async () => {
+    const attempt = context("greenhouse");
+    await runApplySubmitStrategy(attempt, page, vi.fn(), undefined, true);
+    const options = createTool.mock.calls[0]?.[0];
+    expect(options).not.toHaveProperty("submitReviewed");
+    await expect(options!.submit({ beforeSubmit: vi.fn() } as never)).rejects.toMatchObject({ code: "browser_manual" });
+  });
+
+  it("fails closed before any provider when reviewed selection has no submission identity", async () => {
+    const attempt = context("greenhouse") as unknown as { submissionIdentity?: unknown };
+    delete attempt.submissionIdentity;
+    const ordinary = vi.fn();
+    await expect(runApplySubmitStrategy(attempt as never, page, ordinary, undefined, true)).resolves.toMatchObject({ status: "manual" });
+    expect(ordinary).not.toHaveBeenCalled();
+    expect(createTool).not.toHaveBeenCalled();
   });
 });

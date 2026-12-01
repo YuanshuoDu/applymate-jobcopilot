@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { withCloakContext } from "../cloak/pool.js";
 import { getPool } from "../db/apply-results.js";
 import { detectCaptcha } from "../cloak/captcha.js";
@@ -8,20 +9,16 @@ import { isValidSubmissionIntent, matchesSubmissionRequest, type SubmissionReque
 import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow, type ReviewedGreenhouseSubmitField } from "../flows/greenhouse-flow.js";
 import { readReviewedApplicationSubmitSelection } from "../db/reviewed-application-submit-material.js";
 import type { FlowType } from "../flows/index.js";
-import type { ApplyTask } from "../harness/agent-harness.js";
+import type { ApplyTask, HarnessResult } from "../harness/agent-harness.js";
 import type { Page } from "playwright-core";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { SUBMISSION_START_OBSERVATION_TIMEOUT_MS } from "./apply-job-finalization.js";
-import {
-  createApplicationSubmissionRouteHandler, type ReviewedSubmissionRelease, type SubmissionRequestProtection,
-} from "./application-submission-route-gate.js";
-import { runApplyBrowserStrategy, runApplySubmitStrategy, type ReviewedBrowserSubmission } from "./apply-browser-strategy.js";
+import { createApplicationSubmissionRouteHandler, waitForSubmissionAcknowledgement, type ReviewedSubmissionRelease, type SubmissionRequestProtection } from "./application-submission-route-gate.js";
+import { isReviewedSubmissionReceipt, runApplyBrowserStrategy, runApplySubmitStrategy, type ReviewedBrowserSubmission, type ReviewedSubmissionReceipt } from "./apply-browser-strategy.js";
 import { persistApplyJobOutcome } from "./apply-job-outcomes.js";
 import { matchesReviewedGreenhouseSubmitRequest } from "./reviewed-greenhouse-submit-request.js";
-
-/** Register only a transport that owns the exact protected one-hop release. */
-export type ProtectReviewedSubmitTransport = (page: Page, intent: SubmissionRequestIntent) =>
-  Promise<Readonly<{ release: ReviewedSubmissionRelease }> | null>;
+export type ProtectReviewedSubmitTransport = (page: Page, intent: SubmissionRequestIntent, attemptToken: string) =>
+  Promise<Readonly<{ release: ReviewedSubmissionRelease; observeReceipt(signal: AbortSignal): Promise<ReviewedSubmissionReceipt> }> | null>;
 
 export async function runApplyBrowserSession(
   context: ApplyJobRunContext, protectReviewedTransport?: ProtectReviewedSubmitTransport,
@@ -147,69 +144,79 @@ export async function runApplyBrowserSession(
     };
     const runBrowserFlow = (typedSubmitGuard?: (intent?: SubmissionRequestIntent) => Promise<boolean>) =>
       runApplyBrowserStrategy(context, page, applyTask, challengeAllowsAction, typedSubmitGuard);
+    const reviewedSelection = operation === "submit" ? await readReviewedSubmissionRequirement(context) : "absent";
     let reviewedBrowser: ReviewedBrowserSubmission | undefined;
-    if (protectReviewedTransport && operation === "submit" && state.approvedTurnScope && state.flow === "greenhouse" && !dryRun) {
-      const prepared = await prepareProtectedReviewedForm(context, page, protectReviewedTransport);
+    if (reviewedSelection === "selected" && protectReviewedTransport && state.approvedTurnScope && state.flow === "greenhouse" && !dryRun) {
+      const prepared = await prepareProtectedReviewedForm(page, protectReviewedTransport, randomUUID());
       if (prepared && await canSubmit()) {
         const { form } = prepared;
-        reviewedBrowser = {
-          release: prepared.release,
+        reviewedBrowser = { attemptToken: prepared.attemptToken, release: prepared.release,
           async run({ reviewedCoverLetter, approvedApplyUrl, signal, beforeSubmit }, release) {
-            const unavailable = { status: "manual", durationMs: 0, error: "Reviewed submission is unavailable." } as const;
-            if (approvedApplyUrl.trim() !== taskContext.applyUrl || signal.aborted || !await canSubmit()) return unavailable;
-            const guards = prepareReviewedRequestProtection(reviewedCoverLetter, release);
+            const unavailable: HarnessResult = { status: "manual", durationMs: 0, error: "Reviewed submission is unavailable.", log: [] }; const uncertain = { status: "uncertain", attemptToken: prepared.attemptToken } as const;
+            if (approvedApplyUrl.trim() !== taskContext.applyUrl || signal.aborted || !await canSubmit()) return { result: unavailable, receipt: uncertain };
+            let receiptPromise: Promise<ReviewedSubmissionReceipt> | null = null;
+            const startReceiptObservation = () => {
+              if (receiptPromise) return;
+              receiptPromise = waitForSubmissionAcknowledgement(observerSignal => prepared.observeReceipt(observerSignal), signal)
+                .then(value => isReviewedSubmissionReceipt(value, prepared.attemptToken) ? value : uncertain).catch(() => uncertain);
+            };
+            const guards = prepareReviewedRequestProtection(reviewedCoverLetter, release, prepared.attemptToken, startReceiptObservation);
             const stillOriginal = (intent: SubmissionRequestIntent) => matchesSubmissionRequest(form.intent, {
               url: () => intent.url, method: () => intent.method,
             });
-            return runGreenhouseFlow(page, applyTask, {
+            const result = await runGreenhouseFlow(page, applyTask, {
               form, content: reviewedCoverLetter, signal,
               beforeWrite: async intent => stillOriginal(intent) && await canSubmit()
                 && await installRoute(intent, guards.protection),
               beforeSubmit: async (intent, field) => stillOriginal(intent) && await beforeSubmit(intent) && await canSubmit()
                 && guards.bind(field) && arm(intent),
             });
+            return { result, receipt: receiptPromise ? await receiptPromise : uncertain };
           },
         };
       }
     }
-    const harnessResult = await runApplySubmitStrategy(context, page, runBrowserFlow, reviewedBrowser);
+    const harnessResult = await runApplySubmitStrategy(context, page, runBrowserFlow, reviewedBrowser, reviewedSelection !== "absent");
     if (state.queueCatchStarted || state.submissionSuperseded) return;
     await persistApplyJobOutcome(context, page, harnessResult);
   });
 }
 
-async function prepareProtectedReviewedForm(context: ApplyJobRunContext, page: Page, protect: ProtectReviewedSubmitTransport) {
-  const { submissionIdentity } = context;
-  if (!submissionIdentity) return null;
+async function readReviewedSubmissionRequirement(context: ApplyJobRunContext): Promise<"absent" | "selected" | "required"> {
+  const identity = context.submissionIdentity; if (!identity) return "required";
   try {
     const client = await getPool().connect();
     try {
-      await client.query("BEGIN READ ONLY");
-      await client.query("SELECT set_config($1, $2, true)", ["app.user_id", submissionIdentity.userId]);
-      if ((await readReviewedApplicationSubmitSelection(client, submissionIdentity)).kind !== "selected") return null;
-    } finally {
-      try { await client.query("ROLLBACK"); } finally { client.release(); }
-    }
+      await client.query("BEGIN READ ONLY"); await client.query("SELECT set_config($1, $2, true)", ["app.user_id", identity.userId]);
+      const selection = await readReviewedApplicationSubmitSelection(client, identity);
+      return selection.kind === "absent" ? "absent" : selection.kind === "selected" ? "selected" : "required";
+    } finally { try { await client.query("ROLLBACK"); } catch {} client.release(); }
+  } catch { return "required"; }
+}
+
+async function prepareProtectedReviewedForm(page: Page, protect: ProtectReviewedSubmitTransport, attemptToken: string) {
+  try {
     const form = await prepareReviewedGreenhouseSubmitForm(page);
-    if (!form || new URL(form.intent.url).origin !== new URL(page.url()).origin) return null;
-    if (await page.evaluate(() => Boolean(navigator.serviceWorker?.controller))) return null;
-    const transport = await protect(page, form.intent);
-    const release = transport?.release;
-    return typeof release === "function" ? { form, release: release.bind(transport) } : null;
+    if (!form || new URL(form.intent.url).origin !== new URL(page.url()).origin || await page.evaluate(() => Boolean(navigator.serviceWorker?.controller))) return null;
+    const transport = await protect(page, form.intent, attemptToken);
+    if (typeof transport?.release !== "function" || typeof transport.observeReceipt !== "function") return null;
+    let released = false;
+    const release: ReviewedSubmissionRelease = async (request, signal) => {
+      if (released) return { status: "uncertain", attemptToken };
+      released = true;
+      return transport.release(request, signal);
+    };
+    return { form, attemptToken, release, observeReceipt: transport.observeReceipt.bind(transport) };
   } catch { return null; }
 }
 
-export function prepareReviewedRequestProtection(text: string, release: ReviewedSubmissionRelease): {
+export function prepareReviewedRequestProtection(text: string, release: ReviewedSubmissionRelease, attemptToken: string, afterFenceCommitted: () => void): {
   protection: SubmissionRequestProtection; bind(field: ReviewedGreenhouseSubmitField): boolean;
 } {
   let bound: ReviewedGreenhouseSubmitField | null = null;
   return {
-    bind(field) {
-      if (bound) return false;
-      bound = { ...field };
-      return true;
-    },
-    protection: { kind: "reviewed-required", release, verify: async request => {
+    bind(field) { if (bound) return false; bound = { ...field }; return true; },
+    protection: { kind: "reviewed-required", release, attemptToken, afterFenceCommitted, verify: async request => {
       if (!bound) return false;
       const headers = new Map<string, string>();
       for (const { name, value } of await request.headersArray()) {
@@ -220,10 +227,7 @@ export function prepareReviewedRequestProtection(text: string, release: Reviewed
       }
       const contentType = headers.get("content-type");
       if (contentType?.split(";", 1)[0]?.trim().toLowerCase() !== bound.encoding) return false;
-      return matchesReviewedGreenhouseSubmitRequest({
-        method: request.method(), contentType, contentEncoding: headers.get("content-encoding"),
-        contentLength: headers.get("content-length"), body: request.postDataBuffer(),
-      }, { fieldName: bound.fieldName, text });
+      return matchesReviewedGreenhouseSubmitRequest({ method: request.method(), contentType, contentEncoding: headers.get("content-encoding"), contentLength: headers.get("content-length"), body: request.postDataBuffer() }, { fieldName: bound.fieldName, text });
     } },
   };
 }
