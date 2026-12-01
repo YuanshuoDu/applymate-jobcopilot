@@ -35,7 +35,7 @@ const marker = {
 const accepted = {
   id: "event_input_1", sequence: 17n, actor: "user", itemId: "item_input_1", taskId: null,
   correlationId: scope.turnId, causationId: null, idempotencyKey: "agent-command:client_1",
-  payload: { inputId: "input_1", clientMessageId: "client_1", delivery: "follow_up", source: "user", disposition: "interrupted" },
+  payload: { inputId: "input_1", clientMessageId: "client_1", delivery: "steer", source: "user", disposition: "interrupted" },
 }
 const interruption = {
   id: "event_interrupt_1", actor: "orchestrator", itemId: null, taskId: null,
@@ -45,6 +45,7 @@ const interruption = {
 
 type Options = {
   interruptActor?: string; interruptReason?: string; inputActor?: string; disposition?: string
+  acceptedDelivery?: string; inputDelivery?: string
   inputOwner?: string; inputTurn?: string; inputSequence?: string; duplicateInterrupt?: boolean; duplicateAccepted?: boolean
   readStopUnavailable?: boolean
 }
@@ -58,8 +59,9 @@ function fixture(options: Options = {}) {
     interruptions: [{ ...interruption, actor: options.interruptActor ?? interruption.actor,
       payload: { ...interruption.payload, reason: options.interruptReason ?? interruption.payload.reason } }],
     accepted: [{ ...accepted, actor: options.inputActor ?? accepted.actor,
-      payload: { ...accepted.payload, disposition: options.disposition ?? accepted.payload.disposition } }],
-    input: { id: "input_1", acceptedSequence: options.inputSequence ?? "17", userId: options.inputOwner ?? scope.userId,
+      payload: { ...accepted.payload, delivery: options.acceptedDelivery ?? accepted.payload.delivery,
+        disposition: options.disposition ?? accepted.payload.disposition } }],
+    input: { id: "input_1", acceptedSequence: options.inputSequence ?? "17", delivery: options.inputDelivery ?? "steer", userId: options.inputOwner ?? scope.userId,
       sessionId: scope.sessionId, targetTurnId: options.inputTurn ?? scope.turnId, clientMessageId: "client_1" },
   }
   if (options.duplicateInterrupt) state.interruptions.push({ ...state.interruptions[0]!, id: "duplicate_interrupt" })
@@ -81,7 +83,8 @@ function fixture(options: Options = {}) {
     if (sql.includes('FROM "agent_inputs"')) {
       const [inputId, sessionId, userId, turnId, clientMessageId] = values
       return result(state.input.id === inputId && state.input.sessionId === sessionId && state.input.userId === userId
-        && state.input.targetTurnId === turnId && state.input.clientMessageId === clientMessageId ? [state.input] : [])
+        && state.input.targetTurnId === turnId && state.input.clientMessageId === clientMessageId
+        ? [{ ...state.input, delivery: state.input.delivery }] : [])
     }
     if (sql.includes('FROM "application_task_events"') && sql.includes("reviewed_application_fill_browser_started")) {
       return result([state.browser])
@@ -161,6 +164,9 @@ describe("reviewed submission stop before request release", () => {
     ["other reason", { interruptReason: "runtime_shutdown" }],
     ["non-user input", { inputActor: "system" }],
     ["non-interrupt disposition", { disposition: "accepted" }],
+    ["follow-up accepted event", { acceptedDelivery: "follow_up" }],
+    ["follow-up stored input", { inputDelivery: "follow_up" }],
+    ["mismatched accepted and stored delivery", { acceptedDelivery: "steer", inputDelivery: "follow_up" }],
     ["foreign owner input", { inputOwner: "another_user" }],
     ["different target Turn", { inputTurn: "another_turn" }],
     ["different accepted sequence", { inputSequence: "18" }],

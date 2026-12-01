@@ -11,6 +11,7 @@ export type ReviewedSubmissionStopProof = Readonly<{ sourceTurnId: string; reser
 type EventRow = Readonly<{ id: string; actor: string; data: unknown; createdAt?: Date | string }>
 type InterruptRow = Readonly<{ id: string; actor: string; itemId: string | null; taskId: string | null; correlationId: string; causationId: string | null; idempotencyKey: string | null; payload: unknown }>
 type AcceptedInputRow = InterruptRow & Readonly<{ sequence: bigint | string | number }>
+type StoredInputRow = Readonly<{ id: string; acceptedSequence: bigint | string | number; delivery: string }>
 type StopWitness = Readonly<{ interruptEventId: string; inputEventId: string; inputId: string }>
 type StopRecord = Readonly<{
   schemaVersion: typeof REVIEWED_SUBMISSION_STOP_SCHEMA
@@ -91,13 +92,13 @@ async function explicitCommandInterrupt(client: Pick<PoolClient, "query">, scope
     || accepted.taskId !== null || accepted.correlationId !== scope.turnId || accepted.causationId !== null
     || !acceptedPayload || !hasKeys(acceptedPayload, ["inputId", "clientMessageId", "delivery", "source", "disposition"])
     || acceptedPayload.clientMessageId !== clientMessageId || acceptedPayload.source !== "user"
-    || acceptedPayload.disposition !== "interrupted" || typeof acceptedPayload.inputId !== "string"
-    || !acceptedPayload.inputId.trim() || typeof acceptedPayload.delivery !== "string") return null
-  const inputs = await client.query<{ id: string; acceptedSequence: bigint | string | number }>(
-    `SELECT "id","acceptedSequence" FROM "agent_inputs" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "targetTurnId"=$4 AND "clientMessageId"=$5 LIMIT 2`,
+    || acceptedPayload.disposition !== "interrupted" || acceptedPayload.delivery !== "steer"
+    || typeof acceptedPayload.inputId !== "string" || !acceptedPayload.inputId.trim()) return null
+  const inputs = await client.query<StoredInputRow>(
+    `SELECT "id","acceptedSequence","delivery" FROM "agent_inputs" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "targetTurnId"=$4 AND "clientMessageId"=$5 LIMIT 2`,
     [acceptedPayload.inputId, scope.sessionId, scope.userId, scope.turnId, clientMessageId],
   )
-  if (inputs.rows.length !== 1 || inputs.rows[0]?.id !== acceptedPayload.inputId
+  if (inputs.rows.length !== 1 || inputs.rows[0]?.id !== acceptedPayload.inputId || inputs.rows[0]?.delivery !== "steer"
     || String(inputs.rows[0]?.acceptedSequence) !== String(accepted.sequence)) return null
   return { interruptEventId: interruption.id, inputEventId: accepted.id, inputId: acceptedPayload.inputId }
 }
