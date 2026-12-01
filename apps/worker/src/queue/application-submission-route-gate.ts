@@ -1,4 +1,4 @@
-import type { Frame, Page, Route } from "playwright-core";
+import type { Frame, Page, Request, Route } from "playwright-core";
 import { getPool } from "../db/apply-results.js";
 import { createPgApprovalStore } from "../runtime/approval/pg-store.js";
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js";
@@ -10,6 +10,10 @@ import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 
 const ROUTE_CONTINUATION_ACK_TIMEOUT_MS = 8_000;
+
+export type SubmissionRequestProtection =
+  | Readonly<{ kind: "ordinary" }>
+  | Readonly<{ kind: "reviewed-required"; verify: ((request: Request) => boolean | Promise<boolean>) | null }>;
 
 export async function loadApprovedTurnScope(
   identity: ApplicationSubmitIdentity,
@@ -38,6 +42,7 @@ export function createApplicationSubmissionRouteHandler(
   requestIntent: SubmissionRequestIntent,
   submissionFrame: Frame,
   pagesPresentWhenArmed: Set<Page>,
+  protection: SubmissionRequestProtection,
 ): (route: Route) => Promise<void> {
   return async (route: Route): Promise<void> => {
     const { state, payload } = context;
@@ -126,6 +131,17 @@ export function createApplicationSubmissionRouteHandler(
     const work = (async () => {
       let continuationAttempted = false;
       try {
+        if (protection.kind === "reviewed-required") {
+          const verified = isNavigationRequest && await Promise.resolve()
+            .then(() => request.redirectedFrom() === null && protection.verify?.(request))
+            .catch(() => false);
+          if (verified !== true) {
+            state.submissionFenceUnavailable = true;
+            await route.abort("failed").catch(() => undefined);
+            await context.lifecycle!.closeActivePage().catch(() => undefined);
+            return;
+          }
+        }
         if (state.queueCatchStarted || state.stopController.signal.aborted || state.turnStopped || state.submissionFenceUnavailable) {
           await route.abort("aborted").catch(() => undefined);
           return;

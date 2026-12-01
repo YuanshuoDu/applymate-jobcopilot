@@ -114,6 +114,7 @@ export async function runApplyBrowserSession(context: ApplyJobRunContext): Promi
             const routeMatcher = (): boolean => true;
             const routeHandler = createApplicationSubmissionRouteHandler(
               context, page, requestIntent, submissionFrame, pagesPresentWhenArmed,
+              { kind: "ordinary" },
             );
             await submissionContext.route(routeMatcher, routeHandler);
             state.submissionRouteState.cleanup = async () => { await submissionContext.unroute(routeMatcher, routeHandler); };
