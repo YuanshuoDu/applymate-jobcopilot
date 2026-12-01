@@ -148,9 +148,9 @@ test('authenticated application rejects through its canonical action without enq
       (SELECT COUNT(*)::int FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2
         AND "correlationId" = $3 AND "type" = 'approval.requested' AND "taskId" = 'fixture-approval-task') AS requested_for_task,
       (SELECT COUNT(*)::int FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2
-        AND "correlationId" = $3 AND "type" = 'approval.resolved' AND "taskId" IS NULL) AS resolved_without_task`,
+        AND "correlationId" = $3 AND "type" = 'approval.resolved' AND "taskId" = 'fixture-approval-task') AS resolved_for_task`,
       [sessionId, turnId, approvalId])
-    expect(lineage.rows).toEqual([{ requested_for_task: 1, resolved_without_task: 0 }])
+    expect(lineage.rows).toEqual([{ requested_for_task: 1, resolved_for_task: 1 }])
     // A reload reconstructs the decision from persisted events rather than
     // relying on transient button feedback in the current React tree.
     await page.reload()
