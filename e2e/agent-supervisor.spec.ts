@@ -117,6 +117,10 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
     turnHistoryRequests: [] as string[],
     taskHistoryRequests: [] as string[],
     rootTaskLookupRequests: [] as string[],
+    rootWaitGraphTaskLookups: [] as Array<{
+      method: string; queryKeys: string[]; taskIds: string[]; graphItemId: string | null; graphTurnId: string | null
+      rootTaskId: string | null; graphRevision: string | null; verificationSummaryVersion: string | null
+    }>,
     rootWaitPagedTurnIds: [] as string[],
     rootWaitPagedTaskIds: [] as string[],
     tasksQueryCountAtStartEvent: 0,
@@ -421,10 +425,19 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
     }
     if (resource === 'tasks') {
       const taskIds = url.searchParams.getAll('taskId')
-      if (rootWaitTargetProjectionOnly && sessionId === SESSION_A && taskIds.length > 0) {
+      if (rootWaitTargetProjectionOnly && taskIds.length > 0) {
+        if (sessionId === SESSION_A && url.searchParams.has('graphItemId')) {
+          fixture.rootWaitGraphTaskLookups.push({ method: route.request().method(), queryKeys: [...url.searchParams.keys()], taskIds,
+            graphItemId: url.searchParams.get('graphItemId'), graphTurnId: url.searchParams.get('graphTurnId'),
+            rootTaskId: url.searchParams.get('rootTaskId'), graphRevision: url.searchParams.get('graphRevision'),
+            verificationSummaryVersion: url.searchParams.get('verificationSummaryVersion') })
+          return json(route, { tasks: [], page: { hasMore: false, nextCursor: null } })
+        }
         fixture.rootTaskLookupRequests.push(`${route.request().method()} ${url.pathname}${url.search}`)
-        return json(route, { tasks: taskIds.length === 1 && taskIds[0] === ROOT_WAIT_TASK ? [rootWaitTask(sessionId)] : [],
-        page: { hasMore: false, nextCursor: null } })
+        const exactRootWaitLookup = sessionId === SESSION_A && route.request().method() === 'GET' && taskIds.length === 1
+          && taskIds[0] === ROOT_WAIT_TASK && [...url.searchParams.keys()].join(',') === 'taskId'
+        return json(route, { tasks: exactRootWaitLookup ? [rootWaitTask(sessionId)] : [],
+          page: { hasMore: false, nextCursor: null } })
       }
       fixture.taskHistoryRequests.push(`${url.pathname}${url.search}`)
       fixture.tasksQueryCount += 1
@@ -1297,6 +1310,11 @@ test('restores a current Root wait omitted from both history pages through its s
     : { any: 'Any child', waitDeadline: 'Wait deadline' }
   const loadMoreLabel = isZh ? '加载更多记录' : 'Load more records'
   const expectedLookup = `GET /api/agent/sessions/${encodeURIComponent(SESSION_A)}/tasks?taskId=${encodeURIComponent(ROOT_WAIT_TASK)}`
+  const graphLookupValid = () => fixture.rootWaitGraphTaskLookups.length > 0 && fixture.rootWaitGraphTaskLookups.every(request =>
+    request.method === 'GET' && request.queryKeys.join(',') === 'taskId,taskId,graphItemId,graphTurnId,rootTaskId,graphRevision,verificationSummaryVersion'
+    && request.taskIds.join(',') === 'selected-job-plan-root,writer-fixture-draft'
+    && request.graphItemId === 'fixture-selected-job-task-graph' && request.graphTurnId === 'fixture-preparation-turn'
+    && request.rootTaskId === 'selected-job-plan-root' && request.graphRevision === '4' && request.verificationSummaryVersion === '2')
   await page.goto(`/agent-preview?supervisor=1&locale=${isZh ? 'zh' : 'en'}&sessionId=${SESSION_A}`)
   await showTaskDetails(page, isZh)
 
@@ -1316,6 +1334,7 @@ test('restores a current Root wait omitted from both history pages through its s
   await expect(unlistedTarget.getByRole('button')).toHaveCount(0)
   await expect.poll(() => fixture.rootTaskLookupRequests.length).toBeGreaterThan(0)
   expect(fixture.rootTaskLookupRequests.every(request => request === expectedLookup)).toBe(true)
+  expect(graphLookupValid()).toBe(true)
   expect(fixture.rootWaitPagedTurnIds).toContain(OLDEST_HISTORY_TURN)
   expect(fixture.rootWaitPagedTurnIds).not.toContain(TURN_A)
   expect(fixture.rootWaitPagedTaskIds).toContain(OLDEST_HISTORY_ROOT_TASK)
@@ -1338,6 +1357,7 @@ test('restores a current Root wait omitted from both history pages through its s
   await expect(page.getByRole('button', { name: loadMoreLabel })).toBeVisible()
   await expect.poll(() => fixture.rootTaskLookupRequests.length).toBeGreaterThan(lookupsBeforeReload)
   expect(fixture.rootTaskLookupRequests.every(request => request === expectedLookup)).toBe(true)
+  expect(graphLookupValid()).toBe(true)
   await expect(waitCard.locator(`[data-agent-wait-target="${WAIT_TARGET_TASK}"]`)).toBeVisible()
   await expect(waitCard.locator(`[data-agent-wait-target="${WAIT_TARGET_TASK}"]`).getByRole('button')).toHaveCount(0)
   expect(fixture.turnHistoryRequests.every(request => !hasCursor(request))).toBe(true)
