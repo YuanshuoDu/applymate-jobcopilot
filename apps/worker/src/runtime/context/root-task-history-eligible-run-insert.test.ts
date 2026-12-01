@@ -172,6 +172,28 @@ describe("eligible history candidate and run insertion", () => {
     await expect(fake.insert({ ...record, rootTaskId: "other-root" })).rejects.toMatchObject({ code: "persistence_conflict" })
   })
 
+  it.each(["oldest", "newest"] as const)("rejects an incorrect %s ID even when its declared tuple is present", async kind => {
+    const fake = store()
+    await fake.insert(candidate("20", "session-a"))
+    await fake.insert(candidate("40", "session-a"))
+    const run = fake.runs[0]!
+    const other = kind === "oldest" ? run.newest : run.oldest
+    run[kind] = { ...run[kind], candidateId: other.candidateId }
+    const before = fake.calls.length
+
+    await expect(fake.insert(candidate("30", "session-b"))).rejects.toMatchObject({ code: "persistence_conflict" })
+    const calls = fake.calls.slice(before)
+    expect(calls.some(anyWrite)).toBe(false)
+    const sql = calls.find(call => call.sql.startsWith("WITH nearest"))!.sql
+    const keys = [...sql.matchAll(/WHERE "candidateId" = run\."(oldest|newest)CandidateId"\s+LIMIT 1\s+\) AS endpoint\s+WHERE endpoint\."userId" = run\."userId"/g)]
+      .map(match => match[1])
+    expect(keys).toEqual(["oldest", "newest"])
+    expect(sql).toContain('endpoint."semanticsVersion" = run."semanticsVersion"')
+    expect(sql).toContain('endpoint."scopeKey" = run."scopeKey"')
+    expect(sql).toContain('endpoint."sessionId" = run."sessionId"')
+    expect(sql).toContain('endpoint."terminalWitnessXid8", endpoint."turnId" COLLATE "C", endpoint."terminalEventId" COLLATE "C", endpoint."terminalWitnessEventId" COLLATE "C"')
+  })
+
   it.each(["wrong endpoint", "no run", "separate same-Session runs", "certified run"])("fails closed on %s before writing", async corruption => {
     const fake = store()
     await fake.insert(candidate("20", "session-a"))

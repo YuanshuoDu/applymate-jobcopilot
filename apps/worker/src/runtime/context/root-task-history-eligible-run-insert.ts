@@ -78,10 +78,19 @@ async function seekCandidate(client: Queryable, target: Candidate, relation: See
 }
 
 function endpointMatches(kind: "oldest" | "newest", key: readonly string[]): string {
-  return `EXISTS (SELECT 1 FROM ${CANDIDATES} AS endpoint WHERE endpoint."candidateId" = run."${kind}CandidateId"
-    AND endpoint."userId" = run."userId" AND endpoint."semanticsVersion" = run."semanticsVersion"
-    AND endpoint."scopeKey" = run."scopeKey" AND endpoint."sessionId" = run."sessionId"
-    AND (${columns("endpoint", CANDIDATE_KEY).join(", ")}) = (${columns("run", key).join(", ")}))`
+  // Bind the primary key before comparing the endpoint's scope and tuple.
+  return `EXISTS (
+    SELECT 1 FROM (
+      SELECT "userId", "semanticsVersion", "scopeKey", "sessionId",
+        "terminalWitnessXid8", "turnId", "terminalEventId", "terminalWitnessEventId"
+      FROM ${CANDIDATES}
+      WHERE "candidateId" = run."${kind}CandidateId"
+      LIMIT 1
+    ) AS endpoint
+    WHERE endpoint."userId" = run."userId" AND endpoint."semanticsVersion" = run."semanticsVersion"
+      AND endpoint."scopeKey" = run."scopeKey" AND endpoint."sessionId" = run."sessionId"
+      AND (${columns("endpoint", CANDIDATE_KEY).join(", ")}) = (${columns("run", key).join(", ")})
+  )`
 }
 const NEWEST_ORDER = columns("run", NEWEST_KEY)
 const CONTAINING_RUN = `WITH nearest AS MATERIALIZED (
