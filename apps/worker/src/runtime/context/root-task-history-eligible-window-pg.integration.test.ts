@@ -30,7 +30,8 @@ function disposableUrl(): string | null {
 }
 
 type StoredCandidate = RootTaskHistoryEligibleCandidate & Readonly<{ scopeKey: string; semanticsVersion: number }>
-type PlanNode = Readonly<{ "Node Type"?: string; "Index Name"?: string; "Actual Rows"?: number; "Actual Loops"?: number;
+type PlanNode = Readonly<{ "Node Type"?: string; "Index Name"?: string; Alias?: string; "Index Cond"?: unknown;
+  "Rows Removed by Filter"?: number; "Actual Rows"?: number; "Actual Loops"?: number;
   "Shared Hit Blocks"?: number; "Shared Read Blocks"?: number; Plans?: readonly PlanNode[] }>
 const databaseUrl = disposableUrl(), describePg = databaseUrl ? describe : describe.skip
 const suffix = randomUUID(), userId = `eligible-window-user-${suffix}`, foreignUserId = `eligible-window-foreign-${suffix}`
@@ -209,19 +210,25 @@ async function insertMismatchedTurnOwner(row: StoredCandidate): Promise<void> {
 }
 
 function planProjection(value: unknown): { indexes: string[]; nodeTypes: string[]; indexScans: Array<{
-  index: string; rows: number; loops: number; hitBlocks: number; readBlocks: number
+  alias: string; index: string; candidateIdBound: boolean; rows: number; loops: number; removedByFilter: number; hitBlocks: number; readBlocks: number
 }> } {
   const parsed = typeof value === "string" ? JSON.parse(value) as unknown : value
   if (!Array.isArray(parsed) || !parsed[0] || typeof parsed[0] !== "object") throw new Error("eligible_history_plan_invalid")
   const root = (parsed[0] as { Plan?: PlanNode }).Plan
   if (!root || typeof root !== "object") throw new Error("eligible_history_plan_invalid")
+  const allowedIndexes = new Set(["agent_root_history_eligible_candidates_pkey", "agent_root_history_eligible_candidate_tuple_key",
+    "agent_root_history_eligible_candidates_order_idx", "agent_root_history_session_runs_lookup_idx"])
+  const allowedAliases = new Set(["candidate", "run", "newest", "oldest"])
+  const label = (value: string | undefined, allowed: ReadonlySet<string>) => value && allowed.has(value) ? value : "other"
   const indexes: string[] = [], nodeTypes: string[] = [], indexScans: Array<{
-    index: string; rows: number; loops: number; hitBlocks: number; readBlocks: number
+    alias: string; index: string; candidateIdBound: boolean; rows: number; loops: number; removedByFilter: number; hitBlocks: number; readBlocks: number
   }> = []
   const visit = (node: PlanNode) => {
     if (typeof node["Index Name"] === "string") {
-      indexes.push(node["Index Name"])
-      indexScans.push({ index: node["Index Name"], rows: node["Actual Rows"] ?? 0, loops: node["Actual Loops"] ?? 0,
+      const index = label(node["Index Name"], allowedIndexes), alias = label(node.Alias, allowedAliases)
+      indexes.push(index)
+      indexScans.push({ alias, index, candidateIdBound: typeof node["Index Cond"] === "string" && /\bcandidateId\b/.test(node["Index Cond"]),
+        rows: node["Actual Rows"] ?? 0, loops: node["Actual Loops"] ?? 0, removedByFilter: node["Rows Removed by Filter"] ?? 0,
         hitBlocks: node["Shared Hit Blocks"] ?? 0, readBlocks: node["Shared Read Blocks"] ?? 0 })
     }
     if (typeof node["Node Type"] === "string") nodeTypes.push(node["Node Type"])
@@ -284,10 +291,11 @@ describePg("root task eligible history window on disposable PostgreSQL", () => {
       expect(runPlanFacts.indexes).toContain("agent_root_history_session_runs_lookup_idx")
       expect(runPlanFacts.indexScans.some(scan => scan.index === "agent_root_history_session_runs_lookup_idx"
         && scan.rows <= 1 && scan.loops === 1)).toBe(true)
-      const endpointScans = runPlanFacts.indexScans.filter(scan => ["agent_root_history_eligible_candidates_pkey",
-        "agent_root_history_eligible_candidate_tuple_key"].includes(scan.index))
+      const endpointScans = runPlanFacts.indexScans.filter(scan => scan.alias === "newest" || scan.alias === "oldest")
       expect(endpointScans).toHaveLength(2)
-      expect(endpointScans.every(scan => scan.rows <= 1 && scan.loops === 1)).toBe(true)
+      expect(endpointScans.map(scan => scan.alias).sort()).toEqual(["newest", "oldest"])
+      expect(endpointScans.every(scan => scan.index === "agent_root_history_eligible_candidates_pkey"
+        && scan.candidateIdBound && scan.rows === 1 && scan.loops === 1 && scan.removedByFilter === 0)).toBe(true)
       expect(runPlanFacts.nodeTypes).toContain("Limit")
       expect(runPlanFacts.nodeTypes.some(node => node === "Seq Scan" || node === "Sort")).toBe(false)
       await client.query("COMMIT")
