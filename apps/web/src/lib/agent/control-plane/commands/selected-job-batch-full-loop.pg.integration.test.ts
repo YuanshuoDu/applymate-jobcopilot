@@ -512,8 +512,16 @@ describeWithServices("selected-job batch production full-loop", () => {
     const planCalls = completedPlanItems.map(item => plain(item.content)).filter((item): item is Record<string, unknown> => item !== null)
       .filter(item => item.toolName === "agent.plan")
     expect(planCalls).toHaveLength(3)
-    expect(planCalls[2]?.status).toBe("completed")
-    const correctionPlanInput = plain(planCalls[2]?.input)
+    const correctionPlanCalls = planCalls.filter(call => {
+      const input = plain(call.input)
+      if (!Array.isArray(input?.nodes) || input.nodes.length !== 2) return false
+      const nodes = input.nodes.map(plain)
+      return nodes[0]?.key === "writer-correction-slot-1" && nodes[1]?.key === "reviewer-correction-slot-1"
+    })
+    expect(correctionPlanCalls).toHaveLength(1)
+    const correctionPlanCall = correctionPlanCalls[0]
+    expect(correctionPlanCall?.status).toBe("completed")
+    const correctionPlanInput = plain(correctionPlanCall?.input)
     const correctionPlanNodes = Array.isArray(correctionPlanInput?.nodes)
       ? correctionPlanInput.nodes.map(plain).filter((node): node is Record<string, unknown> => node !== null) : []
     expect(correctionPlanNodes.map(node => node.key)).toEqual(["writer-correction-slot-1", "reviewer-correction-slot-1"])
