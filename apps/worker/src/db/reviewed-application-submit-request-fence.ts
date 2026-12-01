@@ -9,6 +9,7 @@ import {
   readReviewedApplicationSubmitSelection,
 } from "./reviewed-application-submit-material.js"
 import { acquireSourceMaterialFence } from "./source-material-fence.js"
+import { persistReviewedSubmissionStopBeforeRelease } from "./reviewed-application-submit-stop.js"
 
 type ReviewedRequestProof = Readonly<{
   kind: "reviewed"
@@ -20,6 +21,8 @@ type ReviewedRequestProof = Readonly<{
 export type SubmissionRequestProof = Readonly<{ kind: "legacy" }> | ReviewedRequestProof
 type RequestPhase = Readonly<{ kind: "marker" }> | Readonly<{ kind: "boundary"; marker: SubmissionRequestProof }>
 type RequestProofResult = Readonly<{ kind: "current"; proof: SubmissionRequestProof }>
+  | Readonly<{ kind: "stopped_before_release" }>
+  | Readonly<{ kind: "reviewed_stop_unproven" }>
   | Readonly<{ kind: "stopped" | "inactive" | "superseded" }>
 type AttemptRow = {
   id: string; userId: string; jobId: string; receiptId: string; constraintHash: string; artifactHash: string; state: string
@@ -35,18 +38,25 @@ export async function inspectApplicationSubmitRequestFence(
   if (needsSourceFence) await acquireSourceMaterialFence(client, [scope.userId])
 
   const result = await withExactAttemptFence(client, scope, async (): Promise<RequestProofResult> => {
-    if (await readApplicationSubmissionStoppedWithClient(client, scope)) return { kind: "stopped" }
+    const stopped = await readApplicationSubmissionStoppedWithClient(client, scope)
+    const exactReviewedBoundary = phase.kind === "boundary" && expected?.kind === "reviewed"
+    const stoppedResult = (): RequestProofResult => exactReviewedBoundary ? { kind: "reviewed_stop_unproven" } : { kind: "stopped" }
+    if (stopped && !exactReviewedBoundary) return { kind: "stopped" }
     const selection = await readReviewedApplicationSubmitSelection(client, scope)
-    if (!sameSelection(hint, selection) || selection.kind === "invalid") return { kind: "inactive" }
+    if (!sameSelection(hint, selection) || selection.kind === "invalid") return stopped ? stoppedResult() : { kind: "inactive" }
     if (selection.kind === "absent") {
-      if (expected?.kind === "reviewed" || await hasReviewedSubmissionEvidence(client, scope)) return { kind: "inactive" }
+      if (expected?.kind === "reviewed" || await hasReviewedSubmissionEvidence(client, scope)) return stopped ? stoppedResult() : { kind: "inactive" }
       return { kind: "current", proof: { kind: "legacy" } }
     }
     if (expected && (expected.kind !== "reviewed" || expected.sourceTurnId !== selection.sourceTurnId)) {
-      return { kind: "inactive" }
+      return stopped ? stoppedResult() : { kind: "inactive" }
     }
     const proof = await readCurrentReviewedRequest(pool, client, scope, phase.kind, selection.sourceTurnId)
-    if (!proof || (expected?.kind === "reviewed" && !sameReservation(expected, proof))) return { kind: "inactive" }
+    if (!proof || (expected?.kind === "reviewed" && !sameReservation(expected, proof))) return stopped ? stoppedResult() : { kind: "inactive" }
+    if (stopped && proof.kind === "reviewed" && await persistReviewedSubmissionStopBeforeRelease(client, scope, proof)) {
+      return { kind: "stopped_before_release" }
+    }
+    if (stopped) return stoppedResult()
     return { kind: "current", proof }
   })
   if (result.kind === "superseded") {

@@ -18,12 +18,13 @@ const scope = {
   workerTaskId: "worker_1", executionId: "execution_1",
 };
 
-function fakePool(turnStatus = "in_progress", interrupted = false, markerRowCount = 1, markerCommitFails = false) {
+function fakePool(turnStatus = "in_progress", interrupted = false, markerRowCount = 1, markerCommitFails = false, boundaryCommitFails = false) {
   const clients: Array<{ role: "marker" | "boundary"; query: ReturnType<typeof vi.fn>; release: ReturnType<typeof vi.fn> }> = [];
   const connect = vi.fn(async () => {
     const role: "marker" | "boundary" = clients.length % 2 === 0 ? "marker" : "boundary";
     const query = vi.fn(async (sql: string) => {
       if (sql === "COMMIT" && role === "marker" && markerCommitFails) throw new Error("connection lost during marker commit");
+      if (sql === "COMMIT" && role === "boundary" && boundaryCommitFails) throw new Error("connection lost during boundary commit");
       if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config")) return { rows: [], rowCount: 1 };
       if (sql.includes("UPDATE application_tasks")) return { rows: markerRowCount === 1 ? [{ id: "task_1" }] : [], rowCount: markerRowCount };
       if (sql.startsWith('SELECT "input" FROM "agent_turns"')) return { rows: [{ input: {} }], rowCount: 1 };
@@ -279,6 +280,7 @@ describe("reviewed submission request boundary", () => {
     ["changed proof", "inactive", "uncertain"],
     ["unavailable proof", "throw", "uncertain"],
     ["explicit Stop", "stopped", "stopped"],
+    ["unproven reviewed Stop after marker", "reviewed_stop_unproven", "uncertain"],
   ] as const)("closes the boundary after marker commit on %s", async (_label, result, state) => {
     const { pool, clients, connect } = fakePool();
     vi.spyOn(reviewedFence, "inspectApplicationSubmitRequestFence")
@@ -296,6 +298,35 @@ describe("reviewed submission request boundary", () => {
     expect(clients[0]?.release).toHaveBeenCalledOnce();
     expect(clients[1]?.release).toHaveBeenCalledOnce();
     await fence.release(false);
+    expect(clients[1]?.release).toHaveBeenCalledOnce();
+  });
+
+  it("commits the exact no-grant stop terminalization and never returns a route grant", async () => {
+    const { pool, clients } = fakePool();
+    const exactProof = { kind: "reviewed", sourceTurnId: "source_1", reservationId: "attempt_1",
+      artifactHash: "a".repeat(64), consumedAt: "2000-01-01T00:02:00.000Z" } as const;
+    vi.spyOn(reviewedFence, "inspectApplicationSubmitRequestFence")
+      .mockResolvedValueOnce({ kind: "current", proof: exactProof })
+      .mockResolvedValueOnce({ kind: "stopped_before_release" });
+
+    await expect(acquireApplicationSubmissionStartFence(pool, scope)).resolves.toMatchObject({ state: "stopped" });
+    expect(clients[0]?.query).toHaveBeenLastCalledWith("COMMIT");
+    expect(clients[1]?.query).toHaveBeenLastCalledWith("COMMIT");
+    expect(clients[1]?.query).not.toHaveBeenCalledWith("ROLLBACK");
+    expect(clients[1]?.release).toHaveBeenCalledOnce();
+  });
+
+  it("returns uncertain when the no-grant boundary commit cannot be confirmed", async () => {
+    const { pool, clients } = fakePool("in_progress", false, 1, false, true);
+    const exactProof = { kind: "reviewed", sourceTurnId: "source_1", reservationId: "attempt_1",
+      artifactHash: "a".repeat(64), consumedAt: "2000-01-01T00:02:00.000Z" } as const;
+    vi.spyOn(reviewedFence, "inspectApplicationSubmitRequestFence")
+      .mockResolvedValueOnce({ kind: "current", proof: exactProof })
+      .mockResolvedValueOnce({ kind: "stopped_before_release" });
+
+    await expect(acquireApplicationSubmissionStartFence(pool, scope)).resolves.toMatchObject({ state: "uncertain" });
+    expect(clients[1]?.query).toHaveBeenCalledWith("COMMIT");
+    expect(clients[1]?.query).toHaveBeenCalledWith("ROLLBACK");
     expect(clients[1]?.release).toHaveBeenCalledOnce();
   });
 

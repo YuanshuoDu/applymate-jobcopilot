@@ -12,10 +12,15 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { protocolScope, type ApprovalScopeInput } from "../runtime/approval/types.js"
 import { readSelectedJobReviewedArtifactWithClient, type SelectedJobReviewedArtifact } from "../runtime/selected-job-reviewed-artifact-read.js"
 import { hashArtifactContent } from "../runtime/subagents/artifact-adapters.js"
+const persistReviewedSubmissionStopBeforeRelease = vi.hoisted(() => vi.fn().mockResolvedValue(false))
+vi.mock("./reviewed-application-submit-stop.js", () => ({ persistReviewedSubmissionStopBeforeRelease }))
 import { inspectApplicationSubmitRequestFence, type SubmissionRequestProof } from "./reviewed-application-submit-request-fence.js"
 
 vi.mock("../runtime/selected-job-reviewed-artifact-read.js", () => ({ readSelectedJobReviewedArtifactWithClient: vi.fn() }))
-afterEach(() => vi.mocked(readSelectedJobReviewedArtifactWithClient).mockReset())
+afterEach(() => {
+  vi.mocked(readSelectedJobReviewedArtifactWithClient).mockReset()
+  persistReviewedSubmissionStopBeforeRelease.mockReset().mockResolvedValue(false)
+})
 
 const occurrence = {
   userId: "owner", sessionId: "session", jobId: "job", fillTurnId: "fill-turn",
@@ -240,11 +245,25 @@ describe("reviewed application submit request proof", () => {
     await expect(request.inspect({ ...request.expected, ...previous })).resolves.toEqual({ kind: "inactive" })
   })
 
-  it("preserves explicit Stop after the marker before continuing proof reads", async () => {
-    const request = await fixture({ stopped: true, sourceDrift: true })
-    await expect(request.inspect(request.expected)).resolves.toEqual({ kind: "stopped" })
-    expect(readSelectedJobReviewedArtifactWithClient).not.toHaveBeenCalled()
-    expect(request.query).not.toHaveBeenCalledWith(expect.stringContaining('FROM "submission_attempt"'), expect.anything())
+  it("keeps an unproven post-marker Stop conservative after rechecking current material", async () => {
+    const request = await fixture({ stopped: true, sourceDrift: true, checkpoint: "submission_request_started", marker: "exact" })
+    await expect(request.inspect(request.expected)).resolves.toEqual({ kind: "reviewed_stop_unproven" })
+    expect(readSelectedJobReviewedArtifactWithClient).toHaveBeenCalledOnce()
+    expect(persistReviewedSubmissionStopBeforeRelease).not.toHaveBeenCalled()
+  })
+
+  it("records the distinct stop result only after the exact reviewed proof remains current", async () => {
+    const request = await fixture({ stopped: true, checkpoint: "submission_request_started", marker: "exact" })
+    persistReviewedSubmissionStopBeforeRelease.mockResolvedValueOnce(true)
+    await expect(request.inspect(request.expected)).resolves.toEqual({ kind: "stopped_before_release" })
+    expect(persistReviewedSubmissionStopBeforeRelease).toHaveBeenCalledWith(request.client, request.scope, request.expected)
+  })
+
+  it("keeps ordinary unmarked legacy Stop behavior separate from the reviewed boundary", async () => {
+    const request = await fixture({ stopped: true, hint: {}, artifact: "legacy", browser: "absent",
+      checkpoint: "submission_request_started", marker: "exact" })
+    await expect(request.inspect({ kind: "legacy" })).resolves.toEqual({ kind: "stopped" })
+    expect(persistReviewedSubmissionStopBeforeRelease).not.toHaveBeenCalled()
   })
 
   it.each([

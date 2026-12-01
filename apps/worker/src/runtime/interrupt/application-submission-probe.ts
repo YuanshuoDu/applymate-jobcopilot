@@ -115,6 +115,12 @@ export async function acquireApplicationSubmissionStartFence(
       releaseBoundaryClient()
       return declined("inactive", releasePermitOnce)
     }
+    if (boundaryAttempt.kind === "stopped_before_release") {
+      await boundary.query("COMMIT")
+      open = false
+      releaseBoundaryClient()
+      return declined("stopped", releasePermitOnce)
+    }
     if (boundaryAttempt.kind !== "current") {
       await boundary.query("ROLLBACK")
       open = false
