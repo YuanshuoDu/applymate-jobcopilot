@@ -1,14 +1,17 @@
 import { createServer as createHttpsServer } from "node:https"
-import { createServer as createHttpServer } from "node:http"
+import { createServer as createHttpServer, request as createHttpRequest } from "node:http"
 import { connect as connectTcp } from "node:net"
+import { createHash } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import { unlink } from "node:fs/promises"
 import { Pool } from "pg"
-import { HOST, fixtureModel, required, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
+import { HOST, REVIEWED_COVER_LETTER, REVIEWED_FILL_BRIDGE_PATH, REVIEWED_SOURCE_GOAL,
+  fixtureModel, required, reviewedChildModel, reviewedPlanModel, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
 import { applicationFillStageTrace, traceApplicationFillExecutor } from "./application-task-full-loop.trace-support.mjs"
 
 const [, , mode] = process.argv
 const SOCKET = process.env.APPLICATION_TASK_FULL_LOOP_SOCKET_PATH
+const REVIEWED_FORM_PATH = "/example-reviewed/jobs/1"
 const stageObserver = process.env.APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST === "true" ? applicationFillStageTrace() : undefined
 const tls = async () => {
   const cert = await readFile(required("AGENT_TEST_TLS_CERT_PATH"))
@@ -25,8 +28,11 @@ function listen(server, ...args) {
 }
 async function startSite() {
   if (!SOCKET) throw new Error("APPLICATION_TASK_FULL_LOOP_SOCKET_PATH_required")
+  const reviewedBridgeSocket = required("APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH")
+  const reviewedHash = createHash("sha256").update(REVIEWED_COVER_LETTER).digest("hex")
   await unlink(SOCKET).catch(() => undefined)
   let submitCount = 0
+  let reviewedGetCount = 0, reviewedMaterialExactCount = 0, reviewedSubmitCount = 0
   const requests = []
   const browserTrace = []
   const browserProgress = []
@@ -50,6 +56,9 @@ async function startSite() {
         if (event === "dom_ready") {
           browserTrace.push("dom_ready")
           if (Number.isFinite(elapsedMs) && elapsedMs >= 0) browserProgress.push({ event, elapsedMs })
+        } else if (event === "input" && field === "cover_letter" && trace.valueHash === reviewedHash) {
+          reviewedMaterialExactCount += 1
+          browserTrace.push("input:cover_letter")
         } else if (event === "input" && ["first_name", "work_authorization"].includes(field)) {
           browserTrace.push(`input:${field}`)
           if (Number.isFinite(elapsedMs) && elapsedMs >= 0 && Number.isSafeInteger(length) && length >= 0) {
@@ -60,6 +69,29 @@ async function startSite() {
       if (browserTrace.length > 20) browserTrace.shift()
       if (browserProgress.length > 40) browserProgress.shift()
       response.writeHead(204).end()
+      return
+    }
+    if (request.method === "GET" && requestUrl.pathname === REVIEWED_FORM_PATH) {
+      reviewedGetCount += 1
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+      response.end(`<!doctype html><title>Fixture Application</title><form method="post" action="${REVIEWED_FORM_PATH}">
+        <label for="first_name">First name</label><input id="first_name" name="first_name" required>
+        <label for="cover_letter">Cover letter</label><textarea id="cover_letter" name="cover_letter" required></textarea>
+        <button id="submit-app" type="submit">Submit application</button></form>
+        <script>
+          document.getElementById('cover_letter').addEventListener('input', async event => {
+            const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(event.target.value));
+            const valueHash = [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, '0')).join('');
+            const trace = new URLSearchParams({ event: 'input', field: 'cover_letter', valueHash });
+            fetch('/__trace?' + trace, { method: 'POST', keepalive: true }).catch(() => {});
+          });
+        </script>`)
+      return
+    }
+    if (request.method === "POST" && requestUrl.pathname === REVIEWED_FORM_PATH) {
+      reviewedSubmitCount += 1
+      request.resume()
+      response.writeHead(409).end()
       return
     }
     if (request.method === "GET" && request.url === "/example/jobs/1") {
@@ -97,6 +129,25 @@ async function startSite() {
   })
   await listen(site, SOCKET)
   const proxy = createHttpServer((request, response) => {
+    if (request.method === "POST" && request.url === REVIEWED_FILL_BRIDGE_PATH) {
+      const forwarded = createHttpRequest({
+        socketPath: reviewedBridgeSocket, path: "/api/internal/agent-runtime/reviewed-fill", method: "POST",
+        headers: {
+          ...(typeof request.headers["content-type"] === "string" ? { "content-type": request.headers["content-type"] } : {}),
+          ...(typeof request.headers["x-agent-worker-secret"] === "string" ? { "x-agent-worker-secret": request.headers["x-agent-worker-secret"] } : {}),
+        },
+      }, routed => {
+        response.writeHead(routed.statusCode ?? 502, { "content-type": routed.headers["content-type"] ?? "application/json" })
+        routed.on("aborted", () => response.destroy())
+        routed.on("error", () => response.destroy())
+        routed.pipe(response)
+      })
+      forwarded.on("error", () => response.destroy())
+      request.on("aborted", () => forwarded.destroy())
+      response.on("close", () => forwarded.destroy())
+      request.pipe(forwarded)
+      return
+    }
     blocked.push(safeBlockedTarget(request.url))
     response.writeHead(405).end("CONNECT required")
   })
@@ -133,7 +184,8 @@ async function startSite() {
     const lines = buffer.split("\n")
     buffer = lines.pop() ?? ""
     for (const line of lines.map(value => value.trim())) {
-      if (line === "stats") say(`FIXTURE_STATE ${JSON.stringify({ submitCount, blocked, requests, browserTrace, browserProgress })}`)
+      if (line === "stats") say(`FIXTURE_STATE ${JSON.stringify({ submitCount, reviewedGetCount, reviewedMaterialExactCount,
+        reviewedSubmitCount, blocked, requests, browserTrace, browserProgress })}`)
       if (line === "shutdown") {
         process.stdin.pause()
         for (const response of held) response.destroy()
@@ -165,11 +217,12 @@ async function startWorker() {
   const noOpProjection = { start: async () => undefined, finish: async () => undefined }
   const [{ createCanonicalTurnRuntime }, { createOptionalProductionChildExecutor }, { startProductionAgentRuntime },
     { startProductionWorkerRuntime }, { resolveProductionAgentFlags }, taskGraphCommandPortModule,
-    taskGraphTemplatesModule, queue, outbox, { withCloakContext, closeAllSlots }, redis] = await Promise.all([
+    taskGraphTemplatesModule, queue, outbox, { withCloakContext, closeAllSlots }, redis, reviewedOutbox] = await Promise.all([
     import("../runtime/canonical-turn-runtime.ts"), import("../runtime/subagents/production-child-runtime.ts"),
     import("./production-bootstrap.ts"), import("./production-worker-runtime.ts"), import("../runtime/production-agent-flags.ts"),
     import("../runtime/subagents/pg-task-graph-command-port.ts"), import("../runtime/subagents/task-graph-templates.ts"),
     import("./apply-queue.ts"), import("./application-submit-outbox.ts"), import("../cloak/pool.js"), import("../redis.ts"),
+    import("./reviewed-fill-handoff-outbox.ts"),
   ])
   const flags = { ...resolveProductionAgentFlags(), taskGraphPlanningEnabled: true, childExecutionEnabled: true,
     coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false }
@@ -190,14 +243,18 @@ async function startWorker() {
   await startProductionWorkerRuntime({ pool, workerId: `application-full-loop-${process.pid}`, productionFlags: flags,
     onBootstrapReady: value => { bootstrap = value }, startAgentRunWorker() {} }, {
     createOptionalProductionChildExecutor: options => traceApplicationFillExecutor(options.enabled
-      ? createOptionalProductionChildExecutor({ ...options, authorizeUsage, ...(stageObserver ? { applicationFillStageObserver: stageObserver } : {}) }) : undefined),
+      ? createOptionalProductionChildExecutor({ ...options, authorizeUsage, modelRuntimeFactory: ({ task }) => reviewedChildModel(task, pool, userId),
+        ...(stageObserver ? { applicationFillStageObserver: stageObserver } : {}) }) : undefined),
     createCanonicalTurnRuntime: (runtimePool, productionOptions) => createCanonicalTurnRuntime(runtimePool, {
       ...productionOptions, ...taskGraphTemplatesModule.taskGraphRuntimeOptions(taskGraphCommandPort),
-      modelRuntimeFactory: () => fixtureModel(), authorizeUsage,
+      modelRuntimeFactory: ({ state }) => state.goal === REVIEWED_SOURCE_GOAL ? reviewedPlanModel() : fixtureModel(), authorizeUsage,
     }),
     createWorkerUsageAuthorizer: () => authorizeUsage,
     createCanonicalExecutionProjection: () => noOpProjection,
     createCanonicalSessionProjection: () => noOpProjection,
+    startReviewedFillHandoffOutboxPublisher: publisherPool => reviewedOutbox.startReviewedFillHandoffOutboxPublisher(publisherPool, {
+      endpointUrl: `http://127.0.0.1:9443${REVIEWED_FILL_BRIDGE_PATH}`, secret: required("AGENT_WORKER_SECRET"), pollMs: 250,
+    }),
     startProductionAgentRuntime: options => startProductionAgentRuntime({
       ...options,
       bootstrapOptions: runtime => {
