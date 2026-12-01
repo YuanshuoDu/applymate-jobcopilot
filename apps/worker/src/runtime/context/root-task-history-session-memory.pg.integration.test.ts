@@ -625,21 +625,37 @@ async function failAndReleaseRoot(fixture: Fixture): Promise<void> {
   }
 }
 
+async function prepareLocatorLeaseRelease(fixture: Fixture, status: "failed" | "interrupted") {
+  const { userId, sessionId, turnId, rootTaskId } = fixture
+  await appendRootTurnStarted(fixture)
+  const errorCode = status === "failed" ? "provider_error" : "interrupted"
+  const type = status === "failed" ? "turn.failed" : "turn.interrupted"
+  const key = `turn:${turnId}:event:${status === "failed" ? `turn-failed:${errorCode}` : "turn-interrupted"}`
+  const saved = await createPgTurnEngineStore(testPool(workerApplication) as never).appendEvent({
+    owner: turnOwner(fixture), id: key, itemId: null, type, correlationId: turnId,
+    causationId: null, idempotencyKey: key,
+    payload: status === "failed" ? { turnId, taskId: rootTaskId, errorCode, finalItemId: null } : { turnId, taskId: rootTaskId, errorCode },
+  })
+  const root = await pool!.query(`UPDATE "sub_agent_tasks" SET "status"=$6, "failureReason"=$5,
+    "leaseOwner"=NULL, "leaseExpiresAt"=NULL, "completedAt"=CURRENT_TIMESTAMP, "updatedAt"=CURRENT_TIMESTAMP
+    WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "rootTaskId"=$1 AND "leaseOwner"=$4 AND "status"='running'`,
+  [rootTaskId, sessionId, turnId, fixture.lease.ownerId, errorCode, status])
+  expect(root.rowCount).toBe(1)
+  return { userId, sessionId, turnId, rootTaskId, boundary: "root_terminal" as const, boundaryEventId: saved.id }
+}
+
+async function readReleaseLocatorState(fixture: Fixture) {
+  const result = await pool!.query(`SELECT "status", "leaseOwnerId", "leaseVersion", "leaseExpiresAt", "revision", "completedAt",
+      "terminalEventId", "terminalWitnessEventId", "terminalWitnessXid8"::text, pg_typeof("terminalWitnessXid8")::text AS "xidType"
+    FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "rootTaskId"=$4`,
+  [fixture.turnId, fixture.sessionId, fixture.userId, fixture.rootTaskId])
+  return result.rows[0]
+}
+
 async function seedHistoricalLocatorFailure(userId: string, sessionId: string, witnessed: boolean) {
   const fixture = await createTurn(userId, sessionId)
   await addCanonicalTaskGraph(fixture)
-  await appendRootTurnStarted(fixture)
-  const errorCode = "provider_error", key = `turn:${fixture.turnId}:event:turn-failed:${errorCode}`
-  const saved = await createPgTurnEngineStore(testPool(workerApplication) as never).appendEvent({
-    owner: turnOwner(fixture), id: key, itemId: null, type: "turn.failed", correlationId: fixture.turnId,
-    causationId: null, idempotencyKey: key,
-    payload: { turnId: fixture.turnId, taskId: fixture.rootTaskId, errorCode, finalItemId: null },
-  })
-  const root = await pool!.query(`UPDATE "sub_agent_tasks" SET "status"='failed', "failureReason"=$5,
-    "leaseOwner"=NULL, "leaseExpiresAt"=NULL, "completedAt"=CURRENT_TIMESTAMP, "updatedAt"=CURRENT_TIMESTAMP
-    WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "rootTaskId"=$1 AND "leaseOwner"=$4 AND "status"='running'`,
-  [fixture.rootTaskId, sessionId, fixture.turnId, fixture.lease.ownerId, errorCode])
-  expect(root.rowCount).toBe(1)
+  const receipt = await prepareLocatorLeaseRelease(fixture, "failed")
   if (witnessed) {
     expect(await releaseTurnLease(pool! as never, fixture.lease, "failed")).toBe(true)
   } else {
@@ -649,8 +665,6 @@ async function seedHistoricalLocatorFailure(userId: string, sessionId: string, w
     [fixture.turnId, sessionId, userId, fixture.rootTaskId])
     expect(turn.rowCount).toBe(1)
   }
-  const receipt = { userId, sessionId, turnId: fixture.turnId, rootTaskId: fixture.rootTaskId,
-    boundary: "root_terminal" as const, boundaryEventId: saved.id }
   return { fixture, receipt }
 }
 
@@ -1195,6 +1209,64 @@ describePg("root task history Session authorization PostgreSQL serialization", (
     expect(BigInt(releasedWitness!.xid8)).toBeGreaterThan(BigInt(beforeRelease.fence.currentStartWitness!.xid8))
     const afterRelease = await readCrossSessionCandidates(current)
     expect(afterRelease.candidates.map(candidate => candidate.turnId)).not.toContain(source.turnId)
+  })
+
+  it.each(["failed", "interrupted"] as const)("commits the exact Root locator with a real opted-in %s lease release", async status => {
+    const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    await addCanonicalTaskGraph(fixture)
+    const receipt = await prepareLocatorLeaseRelease(fixture, status)
+    expect(await readChronologyWitness(receipt)).toBeUndefined()
+    expect(await readReleaseLocatorState(fixture)).toMatchObject({
+      status: "in_progress", terminalEventId: null, terminalWitnessEventId: null, terminalWitnessXid8: null,
+    })
+
+    expect(await releaseTurnLease(pool! as never, fixture.lease, status, new Date(), { persistTerminalLocator: true })).toBe(true)
+    const witness = await readChronologyWitness(receipt)
+    expect(witness).toBeDefined()
+    expect(await readReleaseLocatorState(fixture)).toMatchObject({
+      status, leaseOwnerId: null, terminalEventId: receipt.boundaryEventId,
+      terminalWitnessEventId: witness!.eventId, terminalWitnessXid8: witness!.xid8, xidType: "xid8",
+    })
+    expect(await chronologyState(sessionId)).toMatchObject({ events: "1", outboxes: "1" })
+  })
+
+  it.each(["default", "missing graph", "mislinked graph"] as const)("keeps the existing lease release witness with %s", async mode => {
+    const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    if (mode !== "missing graph") await addCanonicalTaskGraph(fixture)
+    if (mode === "mislinked graph") {
+      const item = await pool!.query(`UPDATE "agent_items" SET "taskId"=NULL
+        WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "taskId"=$4`,
+      [taskGraphItemId(fixture.rootTaskId), sessionId, fixture.turnId, fixture.rootTaskId])
+      expect(item.rowCount).toBe(1)
+    }
+    const receipt = await prepareLocatorLeaseRelease(fixture, "failed")
+    const options = mode === "default" ? undefined : { persistTerminalLocator: true } as const
+    expect(await releaseTurnLease(pool! as never, fixture.lease, "failed", new Date(), options)).toBe(true)
+    expect(await readChronologyWitness(receipt)).toBeDefined()
+    expect(await readReleaseLocatorState(fixture)).toMatchObject({
+      status: "failed", leaseOwnerId: null, terminalEventId: null, terminalWitnessEventId: null, terminalWitnessXid8: null,
+    })
+    expect(await chronologyState(sessionId)).toMatchObject({ events: "1", outboxes: "1" })
+  })
+
+  it("rolls back the opted-in lease release and its witness outbox on a conflicting locator", async () => {
+    const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    await addCanonicalTaskGraph(fixture)
+    const receipt = await prepareLocatorLeaseRelease(fixture, "failed")
+    const seeded = await pool!.query(`UPDATE "agent_turns" SET "terminalEventId"='conflicting-event',
+      "terminalWitnessEventId"='conflicting-witness', "terminalWitnessXid8"='18446744073709551615'::xid8
+      WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "rootTaskId"=$4`,
+    [fixture.turnId, sessionId, userId, fixture.rootTaskId])
+    expect(seeded.rowCount).toBe(1)
+    const locatorBefore = await readReleaseLocatorState(fixture), chronologyBefore = await chronologyState(sessionId)
+    expect(locatorBefore?.status).toBe("in_progress")
+    expect(chronologyBefore).toMatchObject({ events: "0", outboxes: "0" })
+
+    await expect(releaseTurnLease(pool! as never, fixture.lease, "failed", new Date(), { persistTerminalLocator: true }))
+      .rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(await readReleaseLocatorState(fixture)).toEqual(locatorBefore)
+    expect(await chronologyState(sessionId)).toEqual(chronologyBefore)
+    expect(await readChronologyWitness(receipt)).toBeUndefined()
   })
 
   it("seals the opted-in Root terminal locator atomically and replays only the exact tuple", async () => {
