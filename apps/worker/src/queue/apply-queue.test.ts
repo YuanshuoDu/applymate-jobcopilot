@@ -59,7 +59,7 @@ const mockTurnClient = vi.hoisted(() => {
   return {
     transaction,
     query: vi.fn(async (sql: string) => {
-      if (sql === "BEGIN") {
+      if (sql === "BEGIN" || sql === "BEGIN READ ONLY") {
         transaction.currentId = String(transaction.nextId++);
         return { rows: [], rowCount: 1 };
       }
@@ -1182,6 +1182,7 @@ describe("apply-queue (unit — mocked)", () => {
     let acknowledgementRejected = false;
     let releasedBeforeAcknowledgement = false;
     let releasesWhenContinuationStarted = 0;
+    let queryCountAtContinuationStart = 0;
     const baseQuery = mockTurnClient.query.getMockImplementation();
     const intervalSpy = vi.spyOn(globalThis, "setInterval").mockReturnValue({ unref: vi.fn() } as unknown as ReturnType<typeof setInterval>);
     mockTurnClient.query.mockImplementation(async (sql: string) => {
@@ -1191,6 +1192,7 @@ describe("apply-queue (unit — mocked)", () => {
     mockProviderSubmitClick.mockImplementationOnce(() => {
       continuationStartedFlag = true;
       releasesWhenContinuationStarted = mockTurnClient.release.mock.calls.length;
+      queryCountAtContinuationStart = mockTurnClient.query.mock.calls.length;
       signalContinuationStarted();
     });
     submitToolMocks.create.mockImplementation(({ submit }: { submit: (input: unknown) => Promise<unknown> }) => ({
@@ -1235,7 +1237,8 @@ describe("apply-queue (unit — mocked)", () => {
       expect(mockProviderSubmitClick).toHaveBeenCalledOnce();
       expect(mockTurnClient.release).toHaveBeenCalledTimes(releasesWhenContinuationStarted + 1);
       expect(mockTurnClient.query).toHaveBeenCalledWith("COMMIT");
-      expect(mockTurnClient.query).not.toHaveBeenCalledWith("ROLLBACK");
+      expect(mockTurnClient.query.mock.calls.slice(queryCountAtContinuationStart)
+        .some(([sql]) => sql === "ROLLBACK")).toBe(false);
       expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
         status: "manual",
         error: expect.stringContaining("started"),
@@ -1451,6 +1454,7 @@ describe("apply-queue (unit — mocked)", () => {
     const order: string[] = [];
     const baseQuery = mockTurnClient.query.getMockImplementation();
     let markerTransactionId: string | null = null;
+    let markerRollbackOrder: number | null = null;
     mockMarkSubmissionRequestStarted.mockImplementationOnce(async (client: unknown, scope: unknown) => {
       expect(client).toBe(mockTurnClient);
       expect(scope).toMatchObject(expectedSubmissionIdentity);
@@ -1459,7 +1463,10 @@ describe("apply-queue (unit — mocked)", () => {
       return "started";
     });
     mockTurnClient.query.mockImplementation(async (sql: string) => {
-      if (sql === "ROLLBACK") order.push("fence-release");
+      if (sql === "ROLLBACK" && markerTransactionId && mockTurnClient.transaction.currentId === markerTransactionId) {
+        order.push("fence-release");
+        markerRollbackOrder = mockTurnClient.query.mock.invocationCallOrder[mockTurnClient.query.mock.calls.length - 1] ?? null;
+      }
       if (sql === "COMMIT" && markerTransactionId && mockTurnClient.transaction.currentId === markerTransactionId) {
         throw new Error("injected ambiguous marker commit");
       }
@@ -1496,8 +1503,8 @@ describe("apply-queue (unit — mocked)", () => {
       );
       expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({ status: "manual" }));
       expect(order).toEqual(["fence-release", "finish-uncertain"]);
-      const rollbackIndex = mockTurnClient.query.mock.calls.findIndex(([sql]) => sql === "ROLLBACK");
-      const rollbackOrder = mockTurnClient.query.mock.invocationCallOrder[rollbackIndex];
+      const rollbackOrder = markerRollbackOrder;
+      if (rollbackOrder === null) throw new Error("Expected the exact request-start fence rollback");
       const finishOrder = mockFinishApplicationTask.mock.invocationCallOrder[0];
       expect(mockTurnClient.release.mock.invocationCallOrder.some(callOrder => callOrder > rollbackOrder && callOrder < finishOrder)).toBe(true);
     } finally {
