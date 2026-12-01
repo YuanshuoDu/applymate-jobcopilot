@@ -40,7 +40,7 @@ describe('approval action command', () => {
     }, fetcher)).resolves.toEqual({ disposition: 'resolved' })
 
     expect(fetcher).toHaveBeenNthCalledWith(1, '/api/agent/sessions/session-1/approvals/reviewed-application-review%3Aturn-1', {
-      method: 'GET', headers: { Accept: 'application/json' },
+      method: 'GET', cache: 'no-store', headers: { Accept: 'application/json' },
     })
     expect(fetcher).toHaveBeenNthCalledWith(2,
       '/api/agent/sessions/session-1/approvals/reviewed-application-review%3Aturn-1',

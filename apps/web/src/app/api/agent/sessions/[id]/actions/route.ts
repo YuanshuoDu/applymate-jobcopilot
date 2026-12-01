@@ -30,6 +30,9 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
 
   const action = readBody(await req.json().catch(() => null))
   if (!action) return err("Unsupported action type", 400)
+  if (action.type === "approval_response" && action.reviewedSourceTurnId && !action.approvalId) {
+    return err("A reviewed source selector requires an approval", 400)
+  }
   if (action.type === "create_automation") return handleCreateAutomationAction(id, auth.userId, action)
   if (action.type === "retry_application_fill") return handleRetryApplicationFillAction(id, auth.userId, action)
   if (action.type === "confirm_submission_not_received") return handleConfirmSubmissionNotReceivedAction(id, auth.userId, action)
@@ -80,6 +83,10 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
       return err("Approval is no longer pending", 409)
     }
 
+    if (action.reviewedSourceTurnId && (approval.type !== "review_application" || action.decision !== "approved")) {
+      return err("A reviewed source selector is only valid for an approved review application", 400)
+    }
+
     const policyError = approvalActionPolicyError(approval, action.decision, Boolean(action.receiptNonce), auth.userId, id)
     if (policyError) return policyError
     if (action.decision === "approved" && !action.receiptNonce) return err("A scoped receipt is required to approve this action", 428)
@@ -90,16 +97,23 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
       if (aiAccess === "exhausted") return err("Monthly AI credits exhausted", 429)
     }
     try {
+      const resolutionOptions = {
+        beforeResolve: action.decision === "approved"
+          ? () => validateReceiptForApproval(approval!, action.receiptNonce!, auth.userId, id)
+          : undefined,
+        ...(approval.type === "review_application" && action.decision === "approved"
+          ? {
+              ...(action.receiptNonce ? { receiptNonce: action.receiptNonce } : {}),
+              ...(action.reviewedSourceTurnId ? { requestedSourceTurnId: action.reviewedSourceTurnId } : {}),
+            }
+          : {}),
+      }
       const resolution = await resolveLegacyApproval(db, {
         approval,
         userId: auth.userId,
         sessionId: id,
         decision: action.decision === "approved" ? "approved" : "rejected",
-      }, {
-        beforeResolve: action.decision === "approved"
-          ? () => validateReceiptForApproval(approval!, action.receiptNonce!, auth.userId, id)
-          : undefined,
-      })
+      }, resolutionOptions)
       if (resolution?.disposition === "canonical_wait") {
         const canonicalSubmissionDeclined = approval.type === "submit_application"
           && (action.decision === "rejected" || action.decision === "cancelled")

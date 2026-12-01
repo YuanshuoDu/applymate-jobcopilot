@@ -504,6 +504,61 @@ describe("agent session actions API", () => {
     })
   })
 
+  it("forwards the nonce and exact reviewed source only for an approved review application", async () => {
+    mocks.approvalFindFirst.mockResolvedValueOnce(approvalRecord({ type: "review_application" }))
+    mocks.resolveLegacyApproval.mockResolvedValueOnce(canonicalResolution("approved"))
+
+    const response = await callPost(postRequest({
+      type: "approval_response", approvalId: "approval_1", decision: "approved", receiptNonce: "nonce_1",
+      reviewedSourceTurnId: "source_turn_1",
+    }) as never, ctx)
+
+    expect(response.status).toBe(202)
+    expect(mocks.resolveLegacyApproval).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ decision: "approved" }), expect.objectContaining({
+      receiptNonce: "nonce_1", requestedSourceTurnId: "source_turn_1",
+    }))
+  })
+
+  it("rejects an explicit reviewed source selector on an unrelated approval", async () => {
+    mocks.approvalFindFirst.mockResolvedValueOnce(approvalRecord({ type: "submit_application" }))
+
+    const response = await callPost(postRequest({
+      type: "approval_response", approvalId: "approval_1", decision: "approved", receiptNonce: "nonce_1",
+      reviewedSourceTurnId: "source_turn_1",
+    }) as never, ctx)
+
+    expect(response.status).toBe(400)
+    expect(mocks.resolveLegacyApproval).not.toHaveBeenCalled()
+  })
+
+  it("forwards a nonce for a marked review approval without inventing a source selector", async () => {
+    const approvalId = "reviewed-application-review:turn_1"
+    mocks.approvalFindFirst.mockResolvedValueOnce(approvalRecord({ id: approvalId, type: "review_application", turnId: "turn_1" }))
+    mocks.resolveLegacyApproval.mockResolvedValueOnce(canonicalResolution("approved"))
+
+    await callPost(postRequest({
+      type: "approval_response", approvalId, decision: "approved", receiptNonce: "nonce_1",
+    }) as never, ctx)
+
+    expect(mocks.resolveLegacyApproval).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({ beforeResolve: expect.any(Function) }))
+    const options = mocks.resolveLegacyApproval.mock.calls[0]?.[2]
+    expect(options).toHaveProperty("receiptNonce", "nonce_1")
+    expect(options).not.toHaveProperty("requestedSourceTurnId")
+  })
+
+  it("leaves non-review approval resolve options unchanged", async () => {
+    mocks.resolveLegacyApproval.mockResolvedValueOnce(canonicalResolution("approved"))
+
+    await callPost(postRequest({
+      type: "approval_response", approvalId: "approval_1", decision: "approved", receiptNonce: "nonce_1",
+    }) as never, ctx)
+
+    expect(mocks.resolveLegacyApproval).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({ beforeResolve: expect.any(Function) }))
+    const options = mocks.resolveLegacyApproval.mock.calls[0]?.[2]
+    expect(options).not.toHaveProperty("receiptNonce")
+    expect(options).not.toHaveProperty("requestedSourceTurnId")
+  })
+
   it.each([
     ["approved", "approved"],
     ["rejected", "rejected"],

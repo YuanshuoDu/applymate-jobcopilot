@@ -89,7 +89,7 @@ function isMarkedReviewedApplicationReceipt(request: ApprovalActionRequest): boo
 }
 
 async function readReceiptNonce(fetcher: typeof fetch, url: string, approvalId: string): Promise<string> {
-  const response = await fetcher(url, { method: 'GET', headers: { Accept: 'application/json' } })
+  const response = await fetcher(url, { method: 'GET', cache: 'no-store', headers: { Accept: 'application/json' } })
   const body = await response.json().catch(() => null) as unknown
   if (response.status !== 200 || !isRecord(body) || body.approvalId !== approvalId
     || !isNonEmptyIdentifier(body.receiptNonce) || body.receiptNonce.length > 512) {

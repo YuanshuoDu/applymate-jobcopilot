@@ -12,6 +12,7 @@ vi.mock("@/lib/api-helpers", () => ({
   requireAuth: mocks.requireAuth,
   isErrorResponse: (value: unknown) => value instanceof Response,
   ok: (data: unknown, status = 200) => Response.json(data, { status }),
+  err: (message: string, status = 400) => Response.json({ error: message }, { status }),
 }))
 vi.mock("@/lib/db", () => ({ db: {} }))
 vi.mock("@/lib/agent/broker/store", () => ({ decideApproval: mocks.decideApproval }))
@@ -41,8 +42,17 @@ describe("approval decision command API", () => {
     const response = await GET(request({}) as never, context)
 
     expect(response.status).toBe(200)
+    expect(response.headers.get("Cache-Control")).toBe("no-store")
     await expect(response.json()).resolves.toEqual(expect.objectContaining({ approvalId: "approval_1", receiptNonce: "nonce_1" }))
     expect(mocks.reissueApprovalNonce).toHaveBeenCalledWith(expect.anything(), { approvalId: "approval_1", sessionId: "session_1", userId: "user_1" })
+  })
+
+  it("prevents caching a nonce refresh error response", async () => {
+    mocks.reissueApprovalNonce.mockRejectedValueOnce(new Error("unavailable"))
+    const response = await GET(request({}) as never, context)
+
+    expect(response.status).toBe(409)
+    expect(response.headers.get("Cache-Control")).toBe("no-store")
   })
 
   it("accepts a typed decision with the authenticated owner and expected revision", async () => {
