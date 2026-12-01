@@ -3,11 +3,19 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const supervisorApi = vi.hoisted(() => ({ calls: [] as string[], responses: new Map<string, unknown>() }))
+const draftView = vi.hoisted(() => ({ sourceTurnIds: [] as Array<string | null | undefined> }))
 vi.mock('@/lib/hooks', () => ({ useApi: (url: string) => {
   supervisorApi.calls.push(url)
   return supervisorApi.responses.get(url) ?? { data: null, loading: false, error: null, refetch: () => undefined }
 } }))
 vi.mock('next-auth/react', () => ({ useSession: () => ({ data: null, status: 'unauthenticated' }) }))
+vi.mock('./SelectedJobDraftArtifact', async importOriginal => {
+  const actual = await importOriginal<typeof import('./SelectedJobDraftArtifact')>()
+  return { ...actual, SelectedJobDraftArtifact: (props: React.ComponentProps<typeof actual.SelectedJobDraftArtifact>) => {
+    draftView.sourceTurnIds.push(props.reviewSourceTurnId)
+    return <actual.SelectedJobDraftArtifact {...props} />
+  } }
+})
 
 import { translate } from '@/lib/i18n'
 import { AgentSupervisorPanel, EvidenceSummary, projectSelectedEvidence, selectedWorkerForNode } from './AgentSupervisorPanel'
@@ -40,7 +48,7 @@ function pendingApprovalTimeline(): AgentTimelineSnapshot {
 }
 
 describe('AgentSupervisorPanel selected evidence', () => {
-  beforeEach(() => { supervisorApi.calls = []; supervisorApi.responses.clear() })
+  beforeEach(() => { supervisorApi.calls = []; supervisorApi.responses.clear(); draftView.sourceTurnIds = [] })
 
   it('resolves the selected child node to exactly that worker task', () => {
     const tasks = [
@@ -230,7 +238,7 @@ describe('AgentSupervisorPanel selected evidence', () => {
     }
   })
 
-  it('keeps the current preparation query and restored draft bound to the preparation Turn', () => {
+  it('keeps the current preparation query, draft and review source bound to the same pinned Turn', () => {
     const now = '2026-10-01T12:00:00.000Z'
     const graph = item({ id: 'graph-current', turnId: 'turn-current', taskId: 'root-current', type: 'task_graph', revision: 2,
       content: { schemaVersion: 'agent-harness.v2.task-graph', nodes: [{ key: 'writer', templateId: 'writer', goal: 'Prepare a cover letter', successCriteria: ['Save the draft'], dependsOn: [], depth: 1, taskId: 'writer-current' }] } })
@@ -243,8 +251,15 @@ describe('AgentSupervisorPanel selected evidence', () => {
     } satisfies AgentTimelineSnapshot
     const currentUrl = buildTaskGraphTaskLookupUrl('session-1', [graph, request], 'turn-current')!
     const artifactRef = { artifactId: 'draft-current', version: 2, contentHash: `sha256:${'a'.repeat(64)}`, sourceDigest: `sha256:${'b'.repeat(64)}` }
+    const turnsUrl = '/api/agent/sessions/session-1/turns?limit=100'
+    const turn = { id: 'turn-current', sessionId: 'session-1', source: 'user', status: 'completed', selectedJobId: 'job-1',
+      reviewedApplicationSource: true, goal: 'Prepare selected Job', revision: 3, activeStepId: null, finalItemId: null,
+      createdAt: now, updatedAt: now, completedAt: now }
+    const useTurns = (turns: unknown[], projection: unknown = { activeTurnId: null, activeTurn: null }) =>
+      supervisorApi.responses.set(turnsUrl, { data: { turns, projection }, loading: false, error: null, refetch: vi.fn() })
+    useTurns([turn])
     supervisorApi.responses.set(currentUrl, { data: { tasks: [
-      { id: 'root-current', sessionId: 'session-1', turnId: 'turn-current', rootTaskId: 'root-current', role: 'orchestrator', taskType: 'root', status: 'completed', goal: 'Current root', hasResult: false },
+      { id: 'root-current', sessionId: 'session-1', turnId: 'turn-current', rootTaskId: 'root-current', parentTaskId: null, role: 'orchestrator', taskType: 'root', status: 'passed', goal: 'Current root', hasResult: false },
       { id: 'writer-current', sessionId: 'session-1', turnId: 'turn-current', rootTaskId: 'root-current', role: 'writer', taskType: 'cover_letter_draft', status: 'completed', goal: 'Current draft', hasResult: true, artifactRef },
       { id: 'writer-old', sessionId: 'session-1', turnId: 'turn-old', rootTaskId: 'root-old', role: 'writer', taskType: 'cover_letter_draft', status: 'completed', goal: 'Older draft', hasResult: true,
         artifactRef: { ...artifactRef, artifactId: 'draft-old', version: 99 } },
@@ -257,6 +272,21 @@ describe('AgentSupervisorPanel selected evidence', () => {
     expect(html).toContain('data-draft-version="2"')
     expect(html).not.toContain('data-draft-version="99"')
     expect(html).not.toContain('Plan for selected turn')
+    expect(draftView.sourceTurnIds.at(-1)).toBe('turn-current')
+
+    useTurns([{ ...turn, reviewedApplicationSource: undefined }])
+    const historical = renderToStaticMarkup(<AgentSupervisorPanel sessionId="session-1" timeline={timeline} />)
+    expect(historical).toContain('data-draft-version="2"')
+    expect(draftView.sourceTurnIds.at(-1)).toBeNull()
+
+    useTurns([turn], { activeTurnId: 'current-batch', activeTurn: { id: 'current-batch', status: 'in_progress', revision: 2,
+      selectedJobBatchPreparation: true } })
+    renderToStaticMarkup(<AgentSupervisorPanel sessionId="session-1" timeline={timeline} />)
+    expect(draftView.sourceTurnIds.at(-1)).toBeNull()
+
+    useTurns([turn])
+    renderToStaticMarkup(<AgentSupervisorPanel sessionId="session-1" timeline={{ ...timeline, sessionId: 'other-session' }} />)
+    expect(draftView.sourceTurnIds.at(-1)).toBeNull()
   })
 
   it('projects bounded audit metadata and renders only safe references', () => {

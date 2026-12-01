@@ -159,7 +159,7 @@ export async function validateLegacyReceipt(db: PrismaClient, input: LegacyRecei
 
 export async function resolveLegacyApproval(
   db: PrismaClient,
-  input: { approval: ScopedApprovalRecord; userId: string; sessionId: string; decision: "approved" | "rejected" },
+  input: { approval: ScopedApprovalRecord; userId: string; sessionId: string; decision: "approved" | "rejected"; receiptNonce?: unknown; requestedSourceTurnId?: unknown },
   options: { beforeResolve?: () => Promise<void>; beforeLegacyOnlyResolve?: () => Promise<void> } = {},
 ): Promise<LegacyApprovalResolution> {
   const approval = input.approval
@@ -183,14 +183,22 @@ export async function resolveLegacyApproval(
     select: { id: true, revision: true },
   })
   if (!turn) throw new Error("Approval turn is no longer available")
+  const commandId = `legacy-approval:${approval.id}:${input.decision}`
+  const replay = await db.agentEvent.findFirst({
+    where: { sessionId: input.sessionId, idempotencyKey: `agent-wait-command:${commandId}` }, select: { payload: true },
+  })
+  const nextRevision = replay?.payload && typeof replay.payload === "object" && !Array.isArray(replay.payload)
+    ? (replay.payload as Record<string, unknown>).nextTurnRevision : null
   const result = await decideApproval(db, {
     waitId: approval.id,
     sessionId: input.sessionId,
     userId: input.userId,
-    clientMessageId: `legacy-approval:${approval.id}:${input.decision}`,
+    clientMessageId: commandId,
     expectedTurnId: approval.turnId,
-    expectedRevision: turn.revision,
+    expectedRevision: typeof nextRevision === "number" && Number.isSafeInteger(nextRevision) && nextRevision > 0 ? nextRevision - 1 : turn.revision,
     decision: input.decision,
+    receiptNonce: input.receiptNonce,
+    requestedSourceTurnId: input.requestedSourceTurnId,
   })
   return { disposition: "canonical_wait", decision: input.decision, result }
 }

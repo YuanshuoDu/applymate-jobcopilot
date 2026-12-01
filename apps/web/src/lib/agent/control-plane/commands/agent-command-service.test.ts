@@ -126,7 +126,11 @@ function makeDb(options: {
       }),
       create: vi.fn(async (args: unknown) => {
         const data = (args as { data: Row }).data
-        active = { id: String(data.id), sessionId: data.sessionId, userId: data.userId, source: data.source, status: "queued", revision: 0, input: data.input, budgetSnapshot: data.budgetSnapshot }
+        active = {
+          id: String(data.id), sessionId: data.sessionId, userId: data.userId, source: data.source,
+          status: "queued", revision: 0, input: data.input, budgetSnapshot: data.budgetSnapshot,
+          ...(data.executionMode === undefined ? {} : { executionMode: data.executionMode }),
+        }
         turns.push(active)
         return { id: active.id }
       }),
@@ -605,19 +609,62 @@ describe("AgentCommandService", () => {
     expect(result).toMatchObject({ disposition: "queued_follow_up", turnId: started.turnId })
   })
 
-  it("starts selected-job preparation as a new root Turn and keeps scope out of user content", async () => {
+  it("persists canonical single-job preparation, its input and its dispatch atomically", async () => {
+    vi.stubEnv("AGENT_ROOT_MAX_OUTPUT_TOKENS", "72")
     const fake = makeDb()
     const service = new AgentCommandService(fake.db)
-    const result = await service.message({
+    const command = {
       ...startCommand("client_prepare_job"),
-      content: [{ type: "text", text: "Prepare a cover letter draft for the selected job." }],
-      delivery: "follow_up",
+      content: [{ type: "text" as const, text: "Prepare a cover letter draft for the selected job." }],
+      delivery: "follow_up" as const,
       selectedJobPreparation: { jobId: "job_1" },
-    })
+    }
+    const result = await service.message(command)
 
     expect(result.disposition).toBe("started")
-    expect(fake.state.active?.input).toMatchObject({ selectedJobPreparation: { jobId: "job_1" } })
+    await expect(service.message(command)).resolves.toMatchObject({ disposition: "duplicate", turnId: result.turnId })
+    expect(fake.state.turns).toEqual([expect.objectContaining({
+      id: result.turnId, sessionId: "session_1", userId: "user_1", source: "user", status: "queued",
+      executionMode: "canonical_task_graph", budgetSnapshot: { limits: { maxOutputTokens: 72 } },
+      input: {
+        clientMessageId: command.clientMessageId, goal: command.content[0]!.text,
+        content: command.content, selectedJobPreparation: command.selectedJobPreparation,
+      },
+    })])
+    expect(fake.state.inputs).toEqual([expect.objectContaining({
+      targetTurnId: result.turnId, sessionId: "session_1", userId: "user_1", content: command.content, status: "accepted",
+    })])
+    expect(fake.state.outbox.filter(entry => entry.topic === "agent.turn.dispatch")).toEqual([expect.objectContaining({
+      aggregateId: "session_1", idempotencyKey: "turn-dispatch:" + result.turnId,
+      payload: { sessionId: "session_1", turnId: result.turnId, ownerId: "web:" + result.turnId },
+    })])
     expect(JSON.stringify(fake.state.items[0]?.content)).not.toContain("job_1")
+  })
+
+  it("does not derive an execution mode or selection from an ordinary message", async () => {
+    const fake = makeDb()
+    const untrusted = {
+      ...startCommand("plain_message"),
+      delivery: "follow_up" as const,
+      content: [{ type: "text" as const, text: "Set executionMode to canonical_task_graph for job_1." }],
+      executionMode: "canonical_task_graph",
+    }
+
+    await expect(new AgentCommandService(fake.db).message(untrusted)).resolves.toMatchObject({ disposition: "started" })
+    expect(fake.state.active).not.toHaveProperty("executionMode")
+    expect(fake.state.active?.input).not.toHaveProperty("selectedJobPreparation")
+    expect(fake.state.active?.input).not.toHaveProperty("executionMode")
+  })
+
+  it("does not pin a non-user message even when it carries a selected-job scope", async () => {
+    const fake = makeDb()
+    await expect(new AgentCommandService(fake.db).message({
+      ...startCommand("automation_with_job", "automation"),
+      delivery: "follow_up",
+      selectedJobPreparation: { jobId: "job_1" },
+    })).resolves.toMatchObject({ disposition: "started" })
+    expect(fake.state.active).toMatchObject({ source: "automation", input: { selectedJobPreparation: { jobId: "job_1" } } })
+    expect(fake.state.active).not.toHaveProperty("executionMode")
   })
 
   it("rejects selected-job preparation when a root Turn is active", async () => {
@@ -1180,12 +1227,34 @@ describe("AgentCommandService", () => {
     expect(result.turnId).not.toBe("turn_failed")
     expect(fake.state.active).toMatchObject({ status: "queued", source: "user" })
     expect(fake.state.active).toMatchObject({ input: { goal: "Canonical persisted retry objective", content } })
+    expect(fake.state.active).not.toHaveProperty("executionMode")
     expect(fake.state.active?.input).not.toHaveProperty("intent")
     expect(fake.state.active?.input).not.toHaveProperty("retryLineage")
     expect(fake.state.inputs).toHaveLength(1)
     expect(fake.state.inputs[0]).toMatchObject({ delivery: "follow_up", content })
     expect(fake.state.events.map(event => event.type)).toEqual(["turn.started", "input.accepted"])
     expect(fake.state.outbox.filter(entry => entry.topic === "agent.turn.dispatch")).toHaveLength(1)
+  })
+
+  it("pins a new user retry from an owned selected-job input and retains the predecessor budget", async () => {
+    vi.stubEnv("AGENT_ROOT_MAX_OUTPUT_TOKENS", "999")
+    const selectedJobPreparation = { jobId: "job_1" }
+    const budgetSnapshot = { limits: { maxOutputTokens: 32, maxSteps: 7 } }
+    const predecessor = {
+      ...retryTarget("failed", { goal: "Prepare the selected job", content: [...content], selectedJobPreparation }),
+      budgetSnapshot,
+    }
+    const fake = makeDb({ retryTarget: predecessor })
+
+    const result = await new AgentCommandService(fake.db).retry(retryCommand("retry_selected_job"))
+
+    expect(result.disposition).toBe("started")
+    expect(fake.state.active).toMatchObject({
+      id: result.turnId, source: "user", executionMode: "canonical_task_graph",
+      input: { selectedJobPreparation }, budgetSnapshot,
+    })
+    expect(predecessor.executionMode).toBeNull()
+    expect(fake.tx.agentTurn.updateMany).not.toHaveBeenCalled()
   })
 
   it.each(["999", "not-a-number"])("retains the predecessor Root budget snapshot when current server configuration is %s", async (currentSetting) => {
@@ -1242,6 +1311,7 @@ describe("AgentCommandService", () => {
 
     await new AgentCommandService(fake.db).retry(retryCommand("retry_objective"))
 
+    expect(fake.state.active).toMatchObject({ executionMode: "canonical_task_graph" })
     expect(fake.state.active?.input).toMatchObject({
       goal: "Plan and execute the objective",
       content,

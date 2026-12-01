@@ -7,6 +7,11 @@ import { projectApprovalLedgerRow } from "@/components/agent-workspace/v2/approv
 import { createApprovalLedgerState, reduceApprovalLedger, selectApprovalLedgerProjection } from "@/components/agent-workspace/v2/approval-ledger-view"
 import { normalizeTimelineEvent } from "@/components/agent-workspace/v2/timeline-event-normalizer"
 
+const sourceFence = vi.hoisted(() => ({ acquire: vi.fn(async (_tx: unknown, _users: readonly string[]) => undefined) }))
+const reviewDecision = vi.hoisted(() => ({ read: vi.fn(async () => ({ status: "legacy" as const })) }))
+vi.mock("../source-material-fence", () => ({ acquireSourceMaterialFence: sourceFence.acquire }))
+vi.mock("../approval/reviewed-application-review-decision", () => ({ readReviewedApplicationReviewDecision: reviewDecision.read }))
+
 type Row = Record<string, any> // Test fixture rows mirror Prisma JSON records.
 
 function fakeDb(taskId: string | null = null) {
@@ -17,9 +22,10 @@ function fakeDb(taskId: string | null = null) {
   }
   const approval: Row = {
     id: "approval_1", sessionId: "session_1", userId: "user_1", turnId: "turn_1", taskId, toolCallId: "call_approval",
-    status: "pending", revision: 4, scopeHash: "scope_hash", expiresAt: new Date("2026-09-02T00:00:00.000Z"),
+    type: "submit_application", status: "pending", revision: 4, scopeHash: "scope_hash", expiresAt: new Date("2026-09-02T00:00:00.000Z"),
   }
   const events: Row[] = []
+  const taskEvents: Row[] = []
   const outbox: Row[] = []
   const tx = {
     $queryRaw: vi.fn(async (query: unknown) => {
@@ -48,14 +54,16 @@ function fakeDb(taskId: string | null = null) {
       findFirst: vi.fn(async () => approval),
       updateMany: vi.fn(async ({ data }: { data: Row }) => { Object.assign(approval, data); return { count: 1 } }),
     },
+    applicationTaskEvent: { findMany: vi.fn(async ({ where, take }: { where: Row; take: number }) => taskEvents.filter(event =>
+      event.taskId === where.taskId && event.type === where.type && event.data?.[where.data.path[0]] === where.data.equals).slice(0, take)) },
     agentEvent: {
-      findFirst: vi.fn(async ({ where }: { where: Row }) => events.find((event) => event.idempotencyKey === where.idempotencyKey) ?? null),
+      findFirst: vi.fn(async ({ where }: { where: Row }) => events.find((event) => event.sessionId === where.sessionId && event.idempotencyKey === where.idempotencyKey) ?? null),
       create: vi.fn(async ({ data }: { data: Row }) => { const event = { ...data, id: data.id ?? `event_${events.length + 1}`, sequence: BigInt(events.length + 10) }; events.push(event); return event }),
     },
     agentOutbox: { create: vi.fn(async ({ data }: { data: Row }) => { outbox.push(data); return data }) },
   }
   const db = { $transaction: vi.fn(async (work: (value: typeof tx) => Promise<unknown>) => work(tx)) } as unknown as PrismaClient
-  return { db, tx, turn, item, approval, events, outbox }
+  return { db, tx, turn, item, approval, events, taskEvents, outbox }
 }
 
 describe("Agent wait broker", () => {
@@ -110,6 +118,89 @@ describe("Agent wait broker", () => {
     expect(first.disposition).toBe("resolved")
     expect(second).toMatchObject({ disposition: "duplicate", sequence: first.sequence, turnId: "turn_1" })
     expect(fake.tx.agentItem.updateMany).toHaveBeenCalledTimes(1)
+  })
+
+  it("does not acknowledge an idempotency key whose durable resolution belongs to another Session", async () => {
+    const fake = fakeDb()
+    fake.turn.status = "waiting_for_user"
+    fake.turn.revision = 5
+    const request = {
+      waitId: "question_1", sessionId: "session_1", userId: "user_1", expectedTurnId: "turn_1", expectedRevision: 5,
+      clientMessageId: "answer_cross_session", answer: "yes",
+    }
+    await answerQuestion(fake.db, request)
+    fake.events[0]!.sessionId = "another_session"
+
+    await expect(answerQuestion(fake.db, request)).rejects.toMatchObject({ code: "wait_revision_mismatch" })
+    expect(fake.tx.agentItem.updateMany).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(["event Turn", "event Item", "wait kind", "wait ID"])("rejects a duplicate whose durable %s differs", async mismatch => {
+    const fake = fakeDb()
+    fake.turn.status = "waiting_for_user"
+    fake.turn.revision = 5
+    const request = {
+      waitId: "question_1", sessionId: "session_1", userId: "user_1", expectedTurnId: "turn_1", expectedRevision: 5,
+      clientMessageId: "answer_scope_replay", answer: "yes",
+    }
+    await answerQuestion(fake.db, request)
+    if (mismatch === "event Turn") fake.events[0]!.turnId = "another_turn"
+    if (mismatch === "event Item") fake.events[0]!.itemId = "another_item"
+    if (mismatch === "wait kind") fake.events[0]!.payload.waitKind = "approval"
+    if (mismatch === "wait ID") fake.events[0]!.payload.waitId = "another_wait"
+
+    await expect(answerQuestion(fake.db, request)).rejects.toMatchObject({ code: "wait_not_pending" })
+    expect(fake.tx.agentItem.updateMany).toHaveBeenCalledTimes(1)
+  })
+
+  it("requires a marked review approval replay to carry the exact same durable decision", async () => {
+    const fake = fakeDb("application_task_1")
+    fake.approval.id = "reviewed-application-review:turn_1"
+    fake.approval.type = "review_application"
+    fake.approval.status = "approved"
+    fake.approval.jobId = "job_1"
+    fake.approval.toolCallId = "review_application:turn_1"
+    fake.turn.status = "waiting_for_approval"
+    fake.turn.revision = 5
+    const itemId = "agent-wait:approval:" + fake.approval.id
+    fake.item.id = itemId
+    fake.item.content = { waitKind: "approval", approvalId: fake.approval.id, toolCallId: "review_application:turn_1", scopeHash: "scope_hash" }
+    const request = {
+      waitId: fake.approval.id, sessionId: "session_1", userId: "user_1", expectedTurnId: "turn_1", expectedRevision: 5,
+      clientMessageId: "approval_decision_replay", decision: "approved" as const, now: new Date("2026-09-01T00:00:00.000Z"),
+    }
+    fake.events.push({ sessionId: "session_1", turnId: "turn_1", itemId, taskId: "application_task_1", type: "approval.resolved", actor: "user",
+      correlationId: request.waitId, causationId: itemId, idempotencyKey: "agent-wait-command:" + request.clientMessageId,
+      sequence: BigInt(10), payload: { waitKind: "approval", waitId: request.waitId, itemId, turnId: "turn_1",
+        toolCallId: "review_application:turn_1", status: "approved", nextTurnRevision: 6, answerAvailable: false } })
+    fake.taskEvents.push({ taskId: "application_task_1", type: "reviewed_material_source_bound", actor: "user",
+      body: "Reviewed material source bound.", data: {
+        schemaVersion: "agent-harness.v2.reviewed-material-source-binding.v1", approvalId: request.waitId,
+        reviewTurnId: "turn_1", applicationTaskId: "application_task_1", userId: "user_1", sessionId: "session_1",
+        jobId: "job_1", sourceTurnId: "source_turn_1",
+      } })
+
+    await expect(decideApproval(fake.db, { ...request, requestedSourceTurnId: "source_turn_1" })).resolves.toMatchObject({ disposition: "duplicate", status: "approved" })
+
+    await expect(decideApproval(fake.db, { ...request, decision: "rejected" })).rejects.toMatchObject({ code: "wait_not_pending" })
+    await expect(decideApproval(fake.db, { ...request, requestedSourceTurnId: "other_source" })).rejects.toMatchObject({ code: "wait_not_pending" })
+    expect(fake.tx.agentItem.updateMany).not.toHaveBeenCalled()
+    expect(fake.tx.agentApproval.updateMany).not.toHaveBeenCalled()
+  })
+
+  it("acknowledges an ordinary approved replay after its receipt is consumed", async () => {
+    const fake = fakeDb()
+    fake.turn.status = "waiting_for_approval"
+    fake.turn.revision = 5
+    fake.item.id = "agent-wait:approval:approval_1"
+    fake.item.content = { waitKind: "approval", approvalId: "approval_1", toolCallId: "call_approval", scopeHash: "scope_hash" }
+    const request = { waitId: "approval_1", sessionId: "session_1", userId: "user_1", expectedTurnId: "turn_1", expectedRevision: 5,
+      clientMessageId: "ordinary_approval_retry", decision: "approved" as const, now: new Date("2026-09-01T00:00:00.000Z") }
+    const first = await decideApproval(fake.db, request)
+    fake.approval.status = "consumed"
+
+    await expect(decideApproval(fake.db, request)).resolves.toMatchObject({ disposition: "duplicate", sequence: first.sequence, status: "approved" })
+    expect(fake.tx.agentApproval.updateMany).toHaveBeenCalledTimes(1)
   })
 
   it.each([

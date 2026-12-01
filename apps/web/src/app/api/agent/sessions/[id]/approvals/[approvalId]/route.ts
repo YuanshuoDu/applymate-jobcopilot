@@ -15,16 +15,24 @@ interface RouteContext {
 
 export const runtime = "nodejs"
 
+function noStore(response: Response): Response {
+  response.headers.set("Cache-Control", "no-store")
+  return response
+}
+
 export async function GET(_request: NextRequest, context: RouteContext) {
   const auth = await requireAuth(_request)
-  if (isErrorResponse(auth)) return auth
+  if (isErrorResponse(auth)) return noStore(auth)
   const { id: sessionId, approvalId } = await context.params
   try {
-    return ok(await reissueApprovalNonce(db, { approvalId, sessionId, userId: auth.userId }))
+    return noStore(ok(await reissueApprovalNonce(db, { approvalId, sessionId, userId: auth.userId })))
   } catch (error: unknown) {
-    if (error instanceof ApprovalStoreError && error.code === "approval_expired") return err(error.message, 410)
-    if (error instanceof ApprovalStoreError && error.code === "approval_not_found") return err(error.message, 404)
-    return err(error instanceof Error ? error.message : "Approval receipt could not be refreshed", 409)
+    const response = error instanceof ApprovalStoreError && error.code === "approval_expired"
+      ? err(error.message, 410)
+      : error instanceof ApprovalStoreError && error.code === "approval_not_found"
+        ? err(error.message, 404)
+        : err(error instanceof Error ? error.message : "Approval receipt could not be refreshed", 409)
+    return noStore(response)
   }
 }
 

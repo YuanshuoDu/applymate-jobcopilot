@@ -59,7 +59,7 @@ const mockTurnClient = vi.hoisted(() => {
   return {
     transaction,
     query: vi.fn(async (sql: string) => {
-      if (sql === "BEGIN") {
+      if (sql === "BEGIN" || sql === "BEGIN READ ONLY") {
         transaction.currentId = String(transaction.nextId++);
         return { rows: [], rowCount: 1 };
       }
@@ -79,6 +79,10 @@ const mockTurnClient = vi.hoisted(() => {
       if (sql.includes('FROM "Job"')) return { rows: [{ id: "job-1" }], rowCount: 1 };
       if (sql.includes("INSERT INTO apply_results")) return { rows: [{ id: 1 }], rowCount: 1 };
       if (sql.includes('FROM "agent_sessions"')) return { rows: [{ status: mockTurnState.sessionStatus }], rowCount: 1 };
+      if (sql.startsWith('SELECT "input" FROM "agent_turns"')) {
+        const goal = "Fill the server-bound application form for user review. Never submit it.";
+        return { rows: [{ input: { goal, content: [{ type: "text", text: goal }], clientMessageId: "fill-request-1" } }], rowCount: 1 };
+      }
       if (sql.includes('FROM "agent_turns"')) return { rows: [{ id: "agent-turn-1", status: mockTurnState.turnStatus }], rowCount: 1 };
       if (sql.includes('FROM "agent_events"')) return { rows: [{ stopped: mockTurnState.interrupted }], rowCount: 1 };
       return { rows: [], rowCount: 1 };
@@ -1178,6 +1182,7 @@ describe("apply-queue (unit — mocked)", () => {
     let acknowledgementRejected = false;
     let releasedBeforeAcknowledgement = false;
     let releasesWhenContinuationStarted = 0;
+    let queryCountAtContinuationStart = 0;
     const baseQuery = mockTurnClient.query.getMockImplementation();
     const intervalSpy = vi.spyOn(globalThis, "setInterval").mockReturnValue({ unref: vi.fn() } as unknown as ReturnType<typeof setInterval>);
     mockTurnClient.query.mockImplementation(async (sql: string) => {
@@ -1187,6 +1192,7 @@ describe("apply-queue (unit — mocked)", () => {
     mockProviderSubmitClick.mockImplementationOnce(() => {
       continuationStartedFlag = true;
       releasesWhenContinuationStarted = mockTurnClient.release.mock.calls.length;
+      queryCountAtContinuationStart = mockTurnClient.query.mock.calls.length;
       signalContinuationStarted();
     });
     submitToolMocks.create.mockImplementation(({ submit }: { submit: (input: unknown) => Promise<unknown> }) => ({
@@ -1231,7 +1237,8 @@ describe("apply-queue (unit — mocked)", () => {
       expect(mockProviderSubmitClick).toHaveBeenCalledOnce();
       expect(mockTurnClient.release).toHaveBeenCalledTimes(releasesWhenContinuationStarted + 1);
       expect(mockTurnClient.query).toHaveBeenCalledWith("COMMIT");
-      expect(mockTurnClient.query).not.toHaveBeenCalledWith("ROLLBACK");
+      expect(mockTurnClient.query.mock.calls.slice(queryCountAtContinuationStart)
+        .some(([sql]) => sql === "ROLLBACK")).toBe(false);
       expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
         status: "manual",
         error: expect.stringContaining("started"),
@@ -1446,13 +1453,21 @@ describe("apply-queue (unit — mocked)", () => {
   it("aborts without continuing when the durable request-start COMMIT is ambiguous", async () => {
     const order: string[] = [];
     const baseQuery = mockTurnClient.query.getMockImplementation();
-    let markerCommitFailed = false;
-    let commitCount = 0;
+    let markerTransactionId: string | null = null;
+    let markerRollbackOrder: number | null = null;
+    mockMarkSubmissionRequestStarted.mockImplementationOnce(async (client: unknown, scope: unknown) => {
+      expect(client).toBe(mockTurnClient);
+      expect(scope).toMatchObject(expectedSubmissionIdentity);
+      markerTransactionId = mockTurnClient.transaction.currentId;
+      expect(markerTransactionId).not.toBeNull();
+      return "started";
+    });
     mockTurnClient.query.mockImplementation(async (sql: string) => {
-      if (sql === "ROLLBACK") order.push("fence-release");
-      if (sql === "COMMIT") commitCount += 1;
-      if (sql === "COMMIT" && commitCount === 2 && !markerCommitFailed) {
-        markerCommitFailed = true;
+      if (sql === "ROLLBACK" && markerTransactionId && mockTurnClient.transaction.currentId === markerTransactionId) {
+        order.push("fence-release");
+        markerRollbackOrder = mockTurnClient.query.mock.invocationCallOrder[mockTurnClient.query.mock.calls.length - 1] ?? null;
+      }
+      if (sql === "COMMIT" && markerTransactionId && mockTurnClient.transaction.currentId === markerTransactionId) {
         throw new Error("injected ambiguous marker commit");
       }
       return baseQuery!(sql);
@@ -1488,8 +1503,8 @@ describe("apply-queue (unit — mocked)", () => {
       );
       expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({ status: "manual" }));
       expect(order).toEqual(["fence-release", "finish-uncertain"]);
-      const rollbackIndex = mockTurnClient.query.mock.calls.findIndex(([sql]) => sql === "ROLLBACK");
-      const rollbackOrder = mockTurnClient.query.mock.invocationCallOrder[rollbackIndex];
+      const rollbackOrder = markerRollbackOrder;
+      if (rollbackOrder === null) throw new Error("Expected the exact request-start fence rollback");
       const finishOrder = mockFinishApplicationTask.mock.invocationCallOrder[0];
       expect(mockTurnClient.release.mock.invocationCallOrder.some(callOrder => callOrder > rollbackOrder && callOrder < finishOrder)).toBe(true);
     } finally {
@@ -1715,22 +1730,25 @@ describe("apply-queue (unit — mocked)", () => {
   it("aborts a paused submission when timeout catch starts before fence acquisition resolves", async () => {
     let releaseFenceAcquisition!: () => void;
     const fenceAcquisitionGate = new Promise<void>((resolve) => { releaseFenceAcquisition = resolve; });
-    let beginCount = 0;
+    let markerFenceEntered = false;
     let commitCountBeforeFence = 0;
-    const defaultTurnQuery = mockTurnClient.query.getMockImplementation();
-    mockTurnClient.query.mockImplementation(async (sql: string) => {
-      if (sql === "BEGIN") {
-        beginCount += 1;
-        if (beginCount === 2) {
-          commitCountBeforeFence = mockTurnClient.query.mock.calls.filter(([query]) => query === "COMMIT").length;
-          await fenceAcquisitionGate;
-        }
+    let releaseCountBeforeFence = 0;
+    vi.resetModules();
+    const requestFence = await import("../db/reviewed-application-submit-request-fence.js");
+    const inspectFence = requestFence.inspectApplicationSubmitRequestFence;
+    const inspectFenceSpy = vi.spyOn(requestFence, "inspectApplicationSubmitRequestFence").mockImplementation(async (pool, client, scope, phase) => {
+      if (phase.kind === "marker") {
+        expect(client).toBe(mockTurnClient);
+        expect(scope).toMatchObject(expectedSubmissionIdentity);
+        commitCountBeforeFence = mockTurnClient.query.mock.calls.filter(([query]) => query === "COMMIT").length;
+        releaseCountBeforeFence = mockTurnClient.release.mock.calls.length;
+        markerFenceEntered = true;
+        await fenceAcquisitionGate;
       }
-      return defaultTurnQuery!(sql);
+      return inspectFence(pool, client, scope, phase);
     });
 
     vi.stubEnv("APPLY_TIMEOUT_MS", "100");
-    vi.resetModules();
     const pausedRoute: { current: MockPageRouteResult | null } = { current: null };
     configureMockBrowserSubmitTool();
     mockHarnessRun.mockImplementation(async (_page: unknown, task: { beforeSubmit?: (intent?: { url: string; method: string }) => Promise<boolean> }) => {
@@ -1752,19 +1770,23 @@ describe("apply-queue (unit — mocked)", () => {
           receiptId: "approval-1", constraintHash: "c".repeat(64),
         },
       }));
-      await vi.waitFor(() => expect(beginCount).toBe(2), { timeout: 2_000 });
+      await vi.waitFor(() => expect(markerFenceEntered).toBe(true), { timeout: 2_000 });
       await vi.waitFor(() => {
         expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
           status: "manual",
           error: expect.stringContaining("Apply timeout"),
         }));
       }, { timeout: 2_000 });
+      expect(mockMarkSubmissionRequestStarted).not.toHaveBeenCalled();
     } finally {
       releaseFenceAcquisition();
-      if (pendingProcessor) await pendingProcessor;
-      mockTurnClient.query.mockImplementation(defaultTurnQuery!);
-      vi.unstubAllEnvs();
-      vi.resetModules();
+      try {
+        if (pendingProcessor) await pendingProcessor;
+      } finally {
+        inspectFenceSpy.mockRestore();
+        vi.unstubAllEnvs();
+        vi.resetModules();
+      }
     }
 
     expect(pausedRoute.current).not.toBeNull();
@@ -1774,7 +1796,7 @@ describe("apply-queue (unit — mocked)", () => {
     expect(mockMarkSubmissionRequestStarted).toHaveBeenCalledOnce();
     expect(mockTurnClient.query).toHaveBeenCalledWith("ROLLBACK");
     expect(mockTurnClient.query.mock.calls.filter(([sql]) => sql === "COMMIT")).toHaveLength(commitCountBeforeFence + 1);
-    expect(mockTurnClient.release).toHaveBeenCalledTimes(3);
+    expect(mockTurnClient.release).toHaveBeenCalledTimes(releaseCountBeforeFence + 2);
     expect(mockFinishApplicationTask).toHaveBeenCalledWith(
       expect.anything(), "application-task-1", "waiting_for_user", "submission_uncertain", expect.stringContaining("Apply timeout"), "submit", expectedSubmissionIdentity,
     );

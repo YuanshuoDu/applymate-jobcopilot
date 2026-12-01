@@ -29,6 +29,15 @@ describe("session action support", () => {
     expect(approvalTitle("cancelled")).toBe("Cancelled")
   })
 
+  it("preserves only a bounded exact reviewed source selector on approval responses", () => {
+    expect(readBody({ type: "approval_response", decision: "approved", reviewedSourceTurnId: "source_turn_1" }))
+      .toMatchObject({ type: "approval_response", reviewedSourceTurnId: "source_turn_1" })
+    for (const reviewedSourceTurnId of ["", " source_turn_1", "source_turn_1 ", "x".repeat(257), null, 7]) {
+      expect(readBody({ type: "approval_response", decision: "approved", reviewedSourceTurnId })).toBeNull()
+    }
+    expect(readBody({ type: "retry_application_fill", applicationTaskId: "task_1", requestId: "retry_12345678", reviewedSourceTurnId: "source_turn_1" })).toBeNull()
+  })
+
   it("requires a stable request ID for explicit fill retries", () => {
     expect(readBody({ type: "retry_application_fill", applicationTaskId: " task_1 ", requestId: "retry_12345678" })).toEqual({
       type: "retry_application_fill", applicationTaskId: "task_1", requestId: "retry_12345678",

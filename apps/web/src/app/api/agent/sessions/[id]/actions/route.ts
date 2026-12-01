@@ -5,6 +5,7 @@ import { applicationFillTaskGraphEnabled, queueApplicationFill, queueAutonomousA
 import { resolveLegacyApproval } from "@/lib/agent/approval/legacy-receipt"
 import { updateAgentSession } from "@/lib/agent/session/repository"
 import { resumeLegacyApprovalTurnInTransaction } from "@/lib/agent/approval/legacy-approval-fence"
+import { captureSubmitQueueRetryAttempt, markSubmitQueueRetry } from "@/lib/agent/session-actions/submit-queue-retry"
 import { isFeatureAllowed, resolveAiAccess } from "@/lib/entitlements"
 import {
   approvalActionPolicyError, applicationPayload, approvalTitle, canonicalApprovalResponse, legacyApprovalErrorResponse,
@@ -16,9 +17,7 @@ import {
   validateReceiptForApproval,
 } from "@/lib/agent/session-actions/handlers"
 
-interface RouteCtx {
-  params: Promise<{ id: string }>
-}
+type RouteCtx = { params: Promise<{ id: string }> }
 
 export async function POST(req: NextRequest, ctx: RouteCtx) {
   const auth = await requireAuth(req)
@@ -30,17 +29,20 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
 
   const action = readBody(await req.json().catch(() => null))
   if (!action) return err("Unsupported action type", 400)
+  if (action.type === "approval_response" && action.reviewedSourceTurnId && !action.approvalId) {
+    return err("A reviewed source selector requires an approval", 400)
+  }
   if (action.type === "create_automation") return handleCreateAutomationAction(id, auth.userId, action)
   if (action.type === "retry_application_fill") return handleRetryApplicationFillAction(id, auth.userId, action)
   if (action.type === "confirm_submission_not_received") return handleConfirmSubmissionNotReceivedAction(id, auth.userId, action)
 
-  let approval: ScopedApproval | null = null
+  let approval: (ScopedApproval & { taskId: string | null }) | null = null
   let canonicalSubmissionApproved = false
   if (action.approvalId) {
     approval = await db.agentApproval.findFirst({
       where: { id: action.approvalId, sessionId: id, userId: auth.userId, status: "pending" },
       select: {
-        id: true, type: true, payload: true, turnId: true, toolCallId: true, jobId: true,
+        id: true, type: true, payload: true, taskId: true, turnId: true, toolCallId: true, jobId: true,
         revision: true, expiresAt: true, resourceHash: true, materialHash: true, answersHash: true,
       },
     })
@@ -80,6 +82,10 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
       return err("Approval is no longer pending", 409)
     }
 
+    if (action.reviewedSourceTurnId && (approval.type !== "review_application" || action.decision !== "approved")) {
+      return err("A reviewed source selector is only valid for an approved review application", 400)
+    }
+
     const policyError = approvalActionPolicyError(approval, action.decision, Boolean(action.receiptNonce), auth.userId, id)
     if (policyError) return policyError
     if (action.decision === "approved" && !action.receiptNonce) return err("A scoped receipt is required to approve this action", 428)
@@ -90,16 +96,23 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
       if (aiAccess === "exhausted") return err("Monthly AI credits exhausted", 429)
     }
     try {
+      const resolutionOptions = {
+        beforeResolve: action.decision === "approved"
+          ? () => validateReceiptForApproval(approval!, action.receiptNonce!, auth.userId, id)
+          : undefined,
+        ...(approval.type === "review_application" && action.decision === "approved"
+          ? {
+              ...(action.receiptNonce ? { receiptNonce: action.receiptNonce } : {}),
+              ...(action.reviewedSourceTurnId ? { requestedSourceTurnId: action.reviewedSourceTurnId } : {}),
+            }
+          : {}),
+      }
       const resolution = await resolveLegacyApproval(db, {
         approval,
         userId: auth.userId,
         sessionId: id,
         decision: action.decision === "approved" ? "approved" : "rejected",
-      }, {
-        beforeResolve: action.decision === "approved"
-          ? () => validateReceiptForApproval(approval!, action.receiptNonce!, auth.userId, id)
-          : undefined,
-      })
+      }, resolutionOptions)
       if (resolution?.disposition === "canonical_wait") {
         const canonicalSubmissionDeclined = approval.type === "submit_application"
           && (action.decision === "rejected" || action.decision === "cancelled")
@@ -164,6 +177,10 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
     if (!payload) return err("Submission authorization is missing its task.", 400)
     const job = await db.job.findFirst({ where: { id: payload.jobId, userId: auth.userId }, select: { url: true } })
     if (!job) return err("Job not found", 404)
+    const retryAttempt = approval.turnId && approval.jobId === payload.jobId && approval.taskId === payload.applicationTaskId
+      ? await captureSubmitQueueRetryAttempt({ applicationTaskId: payload.applicationTaskId, userId: auth.userId,
+          sessionId: id, jobId: payload.jobId, fillTurnId: approval.turnId }).catch(() => null)
+      : null
     let queued: { taskId: string }
     try {
       queued = await queueAutonomousApplication({
@@ -172,10 +189,7 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : "Could not queue the approved application."
-      await db.applicationTask.updateMany({
-        where: { id: payload.applicationTaskId, userId: auth.userId, status: "waiting_for_authorization" },
-        data: { status: "waiting_for_authorization", checkpoint: "queue_retry", error: message },
-      })
+      if (retryAttempt) await markSubmitQueueRetry(retryAttempt, message)
       return err(message, 409)
     }
 

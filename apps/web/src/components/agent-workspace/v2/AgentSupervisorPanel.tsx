@@ -15,6 +15,8 @@ import { buildTaskGraphTaskLookupUrl, selectedJobIdForTurn, selectedJobPreparati
 import type { AgentTimelineSnapshot } from './use-agent-timeline'
 import { SelectedJobPreparationCard } from './SelectedJobPreparationCard'
 import { SelectedJobDraftArtifact } from './SelectedJobDraftArtifact'
+import { resolveCurrentSelectedJobBatchTurn } from './SelectedJobBatchPlanProgress'
+import { reviewedApplicationSourceTurnId } from './reviewed-application-review-action'
 import { latestWriterArtifact } from './draft-artifact-projection'
 import { startSelectedJobBatch } from './selected-job-batch-command'
 import type { ChildWorkerTask } from './ChildWorkerAttachView'
@@ -50,15 +52,9 @@ function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: s
   const [loadingMore, setLoadingMore] = useState(false)
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null)
   const [acceptedPreparation, setAcceptedPreparation] = useState<{ sessionId: string; turnId: string; sequence: string } | null>(null)
-  const encodedSessionId = sessionId ? encodeURIComponent(sessionId) : ''
-  const turnsQuery = useApi<TurnsResponse>(
-    sessionId ? `/api/agent/sessions/${encodedSessionId}/turns?limit=100` : '',
-    { enabled: Boolean(sessionId) },
-  )
-  const tasksQuery = useApi<TasksResponse>(
-    sessionId ? `/api/agent/sessions/${encodedSessionId}/tasks?limit=100` : '',
-    { enabled: Boolean(sessionId) },
-  )
+  const encodedSessionId = encodeURIComponent(sessionId)
+  const turnsQuery = useApi<TurnsResponse>(`/api/agent/sessions/${encodedSessionId}/turns?limit=100`)
+  const tasksQuery = useApi<TasksResponse>(`/api/agent/sessions/${encodedSessionId}/tasks?limit=100`)
   const selectedPreparationTurnId = useMemo(() => sessionId ? selectedJobPreparationTurnId(timeline.items, sessionId, acceptedPreparation?.sessionId === sessionId ? acceptedPreparation : null) : null, [acceptedPreparation, sessionId, timeline.items])
   const graphTasksUrl = useMemo(() => buildTaskGraphTaskLookupUrl(sessionId, timeline.items, selectedPreparationTurnId), [sessionId, selectedPreparationTurnId, timeline.items])
   const graphTasksQuery = useApi<TasksResponse>(graphTasksUrl ?? '', { enabled: Boolean(graphTasksUrl) })
@@ -122,7 +118,6 @@ function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: s
   }, [encodedSessionId, hasMore, loadingMore, sessionId, tasksPage?.hasMore, tasksPage?.nextCursor, turnsPage?.hasMore, turnsPage?.nextCursor])
 
   useEffect(() => {
-    if (!sessionId) return
     if (previousLifecycleKey.current === null) {
       previousLifecycleKey.current = lifecycleKey
       return
@@ -160,11 +155,15 @@ function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: s
     refetchTasks()
     refetchGraphTasks()
   }, [refetchGraphTasks, refetchTasks, refetchTurns])
-  const draftArtifactRef = useMemo(() => {
-    if (!sessionId) return null
-    const identity = selectedTaskGraphIdentity(timeline.items, sessionId, selectedPreparationTurnId)
-    return latestWriterArtifact(sessionId, graphTasksQuery.data?.tasks ?? [], identity)
-  }, [graphTasksQuery.data, selectedPreparationTurnId, sessionId, timeline.items])
+  const draft = useMemo(() => {
+    const graph = selectedTaskGraphIdentity(timeline.items, sessionId, selectedPreparationTurnId)
+    return { graph, artifactRef: latestWriterArtifact(sessionId, graphTasksData?.tasks ?? [], graph) }
+  }, [graphTasksData, selectedPreparationTurnId, sessionId, timeline.items])
+  const reviewSourceTurnId = reviewedApplicationSourceTurnId({
+    sessionId, sourceTurnId: timeline.sessionId === sessionId && !timeline.restoring ? selectedPreparationTurnId : null,
+    graph: draft.graph, graphTasks: graphTasksData?.tasks ?? [], turns, tasks, items: timeline.items, selectedNodeId: selectedId, selectedNode,
+    currentBatchTurnId: resolveCurrentSelectedJobBatchTurn(turns, sessionId, turnsData?.projection).turnId,
+  })
 
   const handlePreparationAccepted = useCallback((turnId: string, sequence: string) => { if (sessionId) setAcceptedPreparation({ sessionId, turnId, sequence }); refetchSupervisorRecords() }, [refetchSupervisorRecords, sessionId])
 
@@ -217,7 +216,8 @@ function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: s
           return result
         })}
         onReturnToCurrent={selectionControls.onReturnToCurrent} />
-      <SelectedJobDraftArtifact sessionId={sessionId} artifactRef={draftArtifactRef} />
+      <SelectedJobDraftArtifact sessionId={sessionId} artifactRef={draft.artifactRef} reviewSourceTurnId={reviewSourceTurnId}
+        onReviewRequested={refetchSupervisorRecords} />
       {timeline.cognitiveAgenda && <CognitiveAgendaCard agenda={timeline.cognitiveAgenda} agendas={timeline.cognitiveAgendas} taskLabels={agendaTaskLabels} />}
       {!loading && !nodes.length && !error && <p style={messageStyle}>{t('agent.noTaskRecords')}</p>}
       {!!nodes.length && <TaskTreePanel nodes={nodes} selectedId={selectedId} showHeading={false} onSelect={selectionControls.onSelect} />}

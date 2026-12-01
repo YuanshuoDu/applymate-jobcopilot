@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   txItemFindMany: vi.fn(),
   txApprovalFindMany: vi.fn(),
   txTurnFindFirst: vi.fn(),
+  rootAgentEventFindFirst: vi.fn(),
   queryRaw: vi.fn(),
   lockOpenSession: vi.fn(),
   refreshAgentExecutionAttempt: vi.fn(),
@@ -62,11 +63,13 @@ function fakeDb() {
     agentTurn: { findFirst: mocks.txTurnFindFirst },
     agentItem: { findFirst: mocks.txItemFindFirst, findMany: mocks.txItemFindMany },
     agentApproval: { findMany: mocks.txApprovalFindMany },
+    agentEvent: { findFirst: mocks.rootAgentEventFindFirst },
   }
   return {
     $transaction: vi.fn(async (callback: (value: typeof tx) => Promise<unknown>) => callback(tx)),
     agentTurn: { findFirst: mocks.rootTurnFindFirst },
     agentItem: { findFirst: mocks.rootItemFindFirst },
+    agentEvent: { findFirst: mocks.rootAgentEventFindFirst },
   } as never
 }
 
@@ -76,6 +79,7 @@ describe("resolveLegacyApproval same-Turn fence", () => {
     Object.values(mocks).forEach((mock) => mock.mockReset())
     mocks.rootItemFindFirst.mockResolvedValue(null)
     mocks.rootTurnFindFirst.mockResolvedValue({ id: "turn_1", status: "in_progress", revision: 0 })
+    mocks.rootAgentEventFindFirst.mockResolvedValue(null)
     mocks.queryRaw.mockResolvedValue([{ id: "session_1" }])
     mocks.txTurnFindFirst.mockResolvedValue({ id: "turn_1", status: "in_progress" })
     mocks.txItemFindFirst.mockResolvedValue(null)
@@ -92,12 +96,32 @@ describe("resolveLegacyApproval same-Turn fence", () => {
     mocks.rootItemFindFirst.mockResolvedValue({ id: "agent-wait:approval:approval_1", revision: 2 })
     const { resolveLegacyApproval } = await import("./legacy-receipt")
 
-    const result = await resolveLegacyApproval(fakeDb(), { approval: approvalRecord(), userId: "user_1", sessionId: "session_1", decision: "approved" })
+    const result = await resolveLegacyApproval(fakeDb(), {
+      approval: approvalRecord(), userId: "user_1", sessionId: "session_1", decision: "approved",
+      receiptNonce: "nonce_1", requestedSourceTurnId: "source_turn_1",
+    })
 
     expect(result).toMatchObject({ disposition: "canonical_wait", decision: "approved" })
-    expect(mocks.decideApproval).toHaveBeenCalledTimes(1)
+    expect(mocks.decideApproval).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      receiptNonce: "nonce_1", requestedSourceTurnId: "source_turn_1", decision: "approved",
+    }))
     expect(mocks.resolvePendingApprovalInTransaction).not.toHaveBeenCalled()
   }, 10_000)
+
+  it("reuses the durable resolution revision for an exact retry after Turn advancement", async () => {
+    mocks.rootItemFindFirst.mockResolvedValue({ id: "agent-wait:approval:approval_1", revision: 1, status: "completed" })
+    mocks.rootTurnFindFirst.mockResolvedValue({ id: "turn_1", status: "waiting_for_approval", revision: 6 })
+    mocks.rootAgentEventFindFirst.mockResolvedValue({ payload: { nextTurnRevision: 6 } })
+    const { resolveLegacyApproval } = await import("./legacy-receipt")
+
+    await resolveLegacyApproval(fakeDb(), { approval: approvalRecord(), userId: "user_1", sessionId: "session_1", decision: "approved" })
+
+    expect(mocks.rootAgentEventFindFirst).toHaveBeenCalledWith({
+      where: { sessionId: "session_1", idempotencyKey: "agent-wait-command:legacy-approval:approval_1:approved" },
+      select: { payload: true },
+    })
+    expect(mocks.decideApproval).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ expectedRevision: 5 }))
+  })
 
   it("fails closed for another active approval Item in the same Turn", async () => {
     mocks.txItemFindMany.mockResolvedValue([{ content: { approvalId: "approval_2" } }])

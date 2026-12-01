@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => {
   const agentRun = vi.fn().mockResolvedValue({ status: "submitted", durationMs: 11 });
   const outcomeTransaction = { nextId: 1000, currentId: null as string | null };
-  const outcomeQuery = vi.fn(async (sql: string) => {
+  const outcomeQuery = vi.fn(async (sql: string, values?: readonly unknown[]) => {
     if (sql === "BEGIN") {
       outcomeTransaction.currentId = String(outcomeTransaction.nextId++);
       return { rows: [], rowCount: 1 };
@@ -17,6 +17,11 @@ const mocks = vi.hoisted(() => {
     }
     if (sql.includes('SELECT "sessionId" FROM application_tasks')) return { rows: [{ sessionId: "session-1" }], rowCount: 1 };
     if (sql.includes('FROM agent_sessions')) return { rows: [{ id: "session-1" }], rowCount: 1 };
+    if (sql.startsWith('SELECT "input" FROM "agent_turns"')) {
+      expect(values).toEqual(["agent-turn-1", "agent-session-1", "user-1"]);
+      const goal = "Fill the server-bound application form for user review. Never submit it.";
+      return { rows: [{ input: { goal, content: [{ type: "text", text: goal }], clientMessageId: "fill-request-1" } }], rowCount: 1 };
+    }
     if (sql.includes('FROM agent_turns')) return { rows: [{ id: "turn-1" }], rowCount: 1 };
     if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ id: "filler-1" }], rowCount: 1 };
     if (sql.includes('SELECT "sessionId", "fillTurnId", "fillTurnSessionId", "fillTurnUserId"')) {

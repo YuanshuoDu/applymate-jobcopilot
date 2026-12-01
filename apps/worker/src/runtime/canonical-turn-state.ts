@@ -1,6 +1,6 @@
 import type pg from "pg"
-import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, TurnIntentSchema, validate, type TenantScope, type RepositoryJsonValue, type TurnIntent, type TurnSource } from "@jobcopilot/agent-protocol"
-
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, REVIEWED_APPLICATION_REVIEW_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, TurnIntentSchema, validate, type TenantScope, type RepositoryJsonValue, type TurnIntent, type TurnSource } from "@jobcopilot/agent-protocol"
+import { loadReviewedApplicationReviewState } from "./canonical-reviewed-application-review-dispatch.js"
 import { loadCanonicalTurnSnapshot } from "./context/canonical-turn-snapshot-loader.js"
 import type { SelectedJobMemoryRecord } from "./context/selected-job-memory.js"
 import type { StepContextSnapshot } from "./context/step-context-builder.js"
@@ -20,18 +20,16 @@ import { restoreTaskGraphDenialProgress, TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE
 export type CanonicalTurnState = {
   readonly scope: TenantScope
   readonly source?: TurnSource
+  readonly executionMode?: "canonical_task_graph"
   readonly automationRunMode?: "scheduled" | "manual"
   readonly goal: string
-  /** Original persisted Turn payload for canonical objective resolution only; never model context. */
-  readonly turnInput?: unknown
+  /** Original persisted Turn payload; never model context. */ readonly turnInput?: unknown
   readonly modelProfileSnapshot: RepositoryJsonValue
   readonly toolPolicySnapshot: unknown
   readonly budgetSnapshot: unknown
   readonly rootTaskId?: string
   readonly rootInputId?: string
-  /** Exact server-owned supported intent restored from the Turn envelope. */
-  readonly intent?: CanonicalTurnIntent
-  /** Loaded Turns always provide this; optional for existing injected stateLoader fixtures. */
+  /** Exact server-owned intent restored from the Turn envelope. */ readonly intent?: CanonicalTurnIntent
   readonly contextSnapshotPinned?: boolean
   readonly snapshot: StepContextSnapshot
   /** Bounded server-owned TaskGraph projection; only an exact selected-job Turn may expose it to the model. */
@@ -43,7 +41,6 @@ export type CanonicalTurnState = {
   readonly resume?: TurnResumeState
   readonly recoveredWaitControl?: import("./turns/turn-execution-wait.js").RecoveredArchivedWaitControl
 }
-
 export type CanonicalTurnIntent = TurnIntent
 export const INTERACTIVE_DISCOVERY_INTENT: Extract<TurnIntent, { kind: "interactive_discovery_shortlist" }> = Object.freeze({ kind: "interactive_discovery_shortlist", version: 1 })
 type Row = Record<string, unknown>
@@ -56,7 +53,6 @@ function json(value: unknown): RepositoryJsonValue {
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).filter(([, child]) => child !== undefined).map(([key, child]) => [key, json(child)]))
   return null
 }
-
 function eventPayload(value: unknown): Row { const payload = object(value); return object(payload.payload ?? payload) }
 function turnGoal(value: unknown): string {
   const root = object(value)
@@ -66,11 +62,11 @@ function turnGoal(value: unknown): string {
   if (typeof goal !== "string" || !goal.trim()) throw new Error("turn_goal_missing")
   return goal.trim()
 }
-
 function turnIntent(value: unknown): CanonicalTurnIntent | undefined {
   const root = object(value)
   const input = object(root.input)
   const source = Object.keys(input).length > 0 ? input : root
+  if (source !== root && object(root.intent).kind === REVIEWED_APPLICATION_REVIEW_INTENT.kind) throw new Error("turn_intent_invalid")
   if (!Object.hasOwn(source, "intent")) return undefined
   const intent = source.intent
   if (!validate(TurnIntentSchema, intent)) throw new Error("turn_intent_invalid")
@@ -78,9 +74,9 @@ function turnIntent(value: unknown): CanonicalTurnIntent | undefined {
   if (parsed.kind === INTERACTIVE_DISCOVERY_INTENT.kind) return INTERACTIVE_DISCOVERY_INTENT
   if (parsed.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind) return OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT
   if (parsed.kind === SELECTED_JOB_BATCH_PREPARATION_INTENT.kind) return SELECTED_JOB_BATCH_PREPARATION_INTENT
+  if (parsed.kind === REVIEWED_APPLICATION_REVIEW_INTENT.kind) return parsed
   throw new Error("turn_intent_invalid")
 }
-
 function cognitiveAgendaReceipt(events: readonly Row[], lease: TurnLease, rootTaskId: unknown): CognitiveAgendaReceipt | undefined {
   const rows = events.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE)
   if (rows.length === 0) return undefined
@@ -101,14 +97,12 @@ function cognitiveAgendaReceipt(events: readonly Row[], lease: TurnLease, rootTa
   }
   return latest
 }
-
 function validateAgendaResumeFence(receipt: CognitiveAgendaReceipt | undefined, steps: readonly Row[]): void {
   const fence = receipt?.resumeFence
   if (!fence) return
   const last = steps[steps.length - 1]
   if (!last || last.id !== receipt.stepId || String(last.inputThroughSequence ?? "") !== fence.inputThroughSequence || !Array.isArray(last.consumedInputIds) || JSON.stringify(last.consumedInputIds) !== JSON.stringify(fence.consumedInputIds)) throw new Error("cognitive_agenda_resume_fence_invalid")
 }
-
 export type CanonicalTurnStateLoadOptions = { readonly consumeWaitOutcomes?: boolean; readonly durableWaitControlReader?: import("./tools/coordination-types.js").DurableWaitControlReader }
 export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lease: TurnLease, now = new Date(), options: CanonicalTurnStateLoadOptions = {}): Promise<CanonicalTurnState> {
   const client = await pool.connect()
@@ -118,13 +112,12 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", lease.userId])
     const scope = { userId: lease.userId } satisfies TenantScope
     if (options.consumeWaitOutcomes) {
-      // Expiry recovery locks Session before Turn; preserve that order during wait consumption.
-      // Leave a missing Session row to the existing Turn ownership check below.
+      // Preserve expiry recovery's Session-before-Turn lock order; the Turn ownership check handles a missing Session.
       await client.query(`SELECT "id" FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2 FOR SHARE`, [lease.sessionId, lease.userId])
     }
     const turnResult = await client.query<Row>(
       `SELECT "id", "sessionId", "userId", "source", "status", "leaseOwnerId", "leaseVersion", "leaseExpiresAt", "createdAt",
-              "input", "rootTaskId", "contextSnapshotId", "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot"
+              "input", "rootTaskId", "contextSnapshotId", "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "executionMode"
        FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3
          AND "leaseOwnerId" = $4 AND "leaseVersion" = $5 AND "leaseExpiresAt" > $6 AND "status" = 'in_progress'
        FOR UPDATE`,
@@ -136,6 +129,13 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     if (Object.hasOwn(persistedInput, "verifiedShortlistSelection")) {
       const intent = object(persistedInput.intent)
       if (!validate(TurnIntentSchema, intent) || intent.kind !== SELECTED_JOB_BATCH_PREPARATION_INTENT.kind || intent.version !== SELECTED_JOB_BATCH_PREPARATION_INTENT.version) throw new Error("turn_intent_invalid")
+    }
+    const intent = turnIntent(turn.input)
+    if (intent?.kind === REVIEWED_APPLICATION_REVIEW_INTENT.kind) {
+      const review = await loadReviewedApplicationReviewState({ client, lease, turn, intent, goal: turnGoal(turn.input), source: turnSource(turn.source) })
+      await client.query("COMMIT")
+      committed = true
+      return review
     }
     const consumedWaits = options.consumeWaitOutcomes ? await consumeDurableWaitOutcomes({ client, lease, turn, now }) : []
     const stepsResult = await client.query<Row>(
@@ -232,7 +232,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     const resume = baseResume && restoredAgenda ? { ...baseResume, cognitiveAgendaReceipt: restoredAgenda } : baseResume
     if (resume?.finalEvidenceRecoveryUsed) snapshot = applyCompletionRecovery(snapshot, "resume", FINAL_EVIDENCE_RECOVERY_FEEDBACK)
     validateAgendaResumeFence(restoredAgenda, stepsResult.rows)
-    const intent = turnIntent(turn.input), result = {
+    const result = {
       scope, goal, turnInput: turn.input, ...(source ? { source } : {}), ...(runMode ? { automationRunMode: runMode } : {}), modelProfileSnapshot: json(turn.modelProfileSnapshot), toolPolicySnapshot: turn.toolPolicySnapshot ?? {}, budgetSnapshot: turn.budgetSnapshot ?? {},
       ...(intent ? { intent } : {}),
       contextSnapshotPinned: turn.contextSnapshotId !== null && turn.contextSnapshotId !== undefined,

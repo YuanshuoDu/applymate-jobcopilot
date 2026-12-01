@@ -1,5 +1,11 @@
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { Prisma } from "@prisma/client"
+
+const reviewDecision = vi.hoisted(() => ({ read: vi.fn(async (): Promise<
+  | { status: "legacy" } | { status: "unavailable" } | { status: "reviewed_rejected" }
+  | { status: "reviewed_approved"; jobId: string; sourceTurnId: string }
+> => ({ status: "legacy" })) }))
+vi.mock("./reviewed-application-review-decision", () => ({ readReviewedApplicationReviewDecision: reviewDecision.read }))
 
 import { resolvePendingApprovalInTransaction } from "./decision"
 
@@ -37,9 +43,14 @@ function makeTransaction(
       findFirst: vi.fn(async () => row),
       updateMany: vi.fn(async () => ({ count: 1 })),
     },
+    applicationTaskEvent: {
+      findMany: vi.fn(async () => []),
+      create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => data),
+    },
+    agentOutbox: { create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => data) },
     agentTurn: { findFirst: vi.fn(async () => ({ id: row.turnId, status: turnStatus })) },
   }
-  return { row, tx: tx as unknown as Prisma.TransactionClient, rawQuery: tx.$queryRaw, turnFindFirst: tx.agentTurn.findFirst }
+  return { row, tx: tx as unknown as Prisma.TransactionClient, raw: tx, rawQuery: tx.$queryRaw, turnFindFirst: tx.agentTurn.findFirst }
 }
 
 const input = {
@@ -51,6 +62,8 @@ const input = {
 }
 
 describe("Web pending approval freshness", () => {
+  beforeEach(() => reviewDecision.read.mockReset().mockResolvedValue({ status: "legacy" }))
+
   it("rejects a pending approval after a goal revision event", async () => {
     const fake = makeTransaction("pending", { hasRequest: true, hasGoalRevision: true })
 
@@ -68,6 +81,50 @@ describe("Web pending approval freshness", () => {
 
     await expect(resolvePendingApprovalInTransaction(fake.tx, input)).rejects.toMatchObject({ code: "approval_integrity_error" })
     expect(fake.tx.agentApproval.updateMany).not.toHaveBeenCalled()
+  })
+
+  it("does not let an unavailable reviewed proof reach the legacy decision CAS", async () => {
+    const fake = makeTransaction()
+    reviewDecision.read.mockResolvedValueOnce({ status: "unavailable" })
+
+    await expect(resolvePendingApprovalInTransaction(fake.tx, input)).rejects.toMatchObject({
+      code: "approval_scope_mismatch",
+    })
+    expect(fake.tx.agentApproval.updateMany).not.toHaveBeenCalled()
+    expect(fake.tx.$queryRaw).not.toHaveBeenCalled()
+  })
+
+  it("commits the private source binding and Fill outbox only for a verified reviewed approval", async () => {
+    const fake = makeTransaction()
+    fake.row.type = "review_application"
+    reviewDecision.read.mockResolvedValueOnce({ status: "reviewed_approved", jobId: "job_1", sourceTurnId: "source_turn_1" })
+
+    await expect(resolvePendingApprovalInTransaction(fake.tx, { ...input, sourceMaterialFenceAcquired: true })).resolves.toMatchObject({ status: "pending" })
+
+    expect(fake.raw.agentApproval.updateMany).toHaveBeenCalledOnce()
+    expect(fake.raw.applicationTaskEvent.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+      taskId: "task_1", type: "reviewed_material_source_bound", actor: "user",
+      data: expect.objectContaining({ approvalId: "approval_1", reviewTurnId: "turn_1", applicationTaskId: "task_1",
+        userId: "user_1", sessionId: "session_1", jobId: "job_1", sourceTurnId: "source_turn_1" }),
+    }) })
+    expect(fake.raw.agentOutbox.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+      topic: "agent.reviewed-fill.dispatch", aggregateId: "session_1", idempotencyKey: "agent-reviewed-fill:approval_1",
+      payload: expect.objectContaining({ schemaVersion: "agent-harness.v2.reviewed-fill-handoff.v1", predecessorTurnId: "turn_1" }),
+    }) })
+    expect(fake.raw.agentApproval.updateMany.mock.invocationCallOrder[0]).toBeLessThan(fake.raw.applicationTaskEvent.create.mock.invocationCallOrder[0])
+    expect(fake.raw.applicationTaskEvent.create.mock.invocationCallOrder[0]).toBeLessThan(fake.raw.agentOutbox.create.mock.invocationCallOrder[0])
+  })
+
+  it("resolves a reviewed rejection without writing a Fill binding or handoff", async () => {
+    const fake = makeTransaction()
+    fake.row.type = "review_application"
+    reviewDecision.read.mockResolvedValueOnce({ status: "reviewed_rejected" })
+
+    await expect(resolvePendingApprovalInTransaction(fake.tx, { ...input, decision: "rejected", sourceMaterialFenceAcquired: true }))
+      .resolves.toMatchObject({ status: "pending" })
+    expect(fake.raw.agentApproval.updateMany).toHaveBeenCalledOnce()
+    expect(fake.raw.applicationTaskEvent.create).not.toHaveBeenCalled()
+    expect(fake.raw.agentOutbox.create).not.toHaveBeenCalled()
   })
 
   it("rejects a terminal Turn after locking its session", async () => {

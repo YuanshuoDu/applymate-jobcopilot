@@ -67,6 +67,30 @@ describe("agent turns query API", () => {
     expect(mocks.inputCount).toHaveBeenCalledWith({ where: { sessionId: "session_1", userId: "user_1", status: "accepted", delivery: "follow_up" } })
   })
 
+  it("provides a completed reviewed source marker only in the authenticated owner's Turn list", async () => {
+    const pinned = turn("pinned_source", 1)
+    const input = { ...pinned.input, selectedJobPreparation: { jobId: "job_1" }, clientMessageId: "private-message" }
+    mocks.turnFindMany.mockResolvedValueOnce([
+      { ...pinned, input, executionMode: "canonical_task_graph" },
+      { ...turn("historical_source", 2), input, executionMode: null },
+      { ...turn("ordinary_turn", 3), executionMode: "canonical_task_graph" },
+    ])
+    mocks.turnFindFirst.mockResolvedValueOnce(null)
+    const response = await GET(request() as never, params)
+    expect(response.status).toBe(200)
+    const body = await response.json()
+    expect(body.turns[0]).toMatchObject({ id: "pinned_source", reviewedApplicationSource: true })
+    for (const row of body.turns.slice(1)) expect(row).not.toHaveProperty("reviewedApplicationSource")
+    expect(JSON.stringify(body)).not.toMatch(/canonical_task_graph|private-message|PRIVATE_CONTEXT/)
+    expect(mocks.sessionFindFirst).toHaveBeenCalledWith({ where: { id: "session_1", userId: "user_1" }, select: { id: true } })
+    expect(mocks.turnFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: { sessionId: "session_1", userId: "user_1" } }))
+
+    mocks.requireAuth.mockResolvedValueOnce({ userId: "other_owner" })
+    mocks.sessionFindFirst.mockResolvedValueOnce(null)
+    expect((await GET(request() as never, params)).status).toBe(404)
+    expect(mocks.turnFindMany).toHaveBeenCalledOnce()
+  })
+
   it("projects the active batch marker independently when its Turn is beyond the chronological page", async () => {
     const goal = "Prepare draft materials for the selected Jobs from the verified shortlist. Do not submit applications."
     const binding = {
@@ -88,6 +112,7 @@ describe("agent turns query API", () => {
     expect(body.turns).toEqual([expect.objectContaining({ id: "old_turn" })])
     expect(body.turns[0]).not.toHaveProperty("selectedJobBatchPreparation")
     expect(body.projection.activeTurn).toMatchObject({ id: "batch_turn", selectedJobBatchPreparation: true })
+    expect(body.projection.activeTurn).not.toHaveProperty("reviewedApplicationSource")
     for (const privateValue of ["private_source_turn", "private_source_root", "private_source_graph", "private_job_1"]) {
       expect(JSON.stringify(body)).not.toContain(privateValue)
     }

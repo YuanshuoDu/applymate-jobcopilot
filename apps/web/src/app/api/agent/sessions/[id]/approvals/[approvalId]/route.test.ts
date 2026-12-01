@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { AgentWaitError } from "@/lib/agent/broker/errors"
+import { GET, POST } from "./route"
 
 const mocks = vi.hoisted(() => ({
   requireAuth: vi.fn(),
@@ -11,6 +12,7 @@ vi.mock("@/lib/api-helpers", () => ({
   requireAuth: mocks.requireAuth,
   isErrorResponse: (value: unknown) => value instanceof Response,
   ok: (data: unknown, status = 200) => Response.json(data, { status }),
+  err: (message: string, status = 400) => Response.json({ error: message }, { status }),
 }))
 vi.mock("@/lib/db", () => ({ db: {} }))
 vi.mock("@/lib/agent/broker/store", () => ({ decideApproval: mocks.decideApproval }))
@@ -37,24 +39,48 @@ describe("approval decision command API", () => {
   })
 
   it("reissues a scoped nonce without exposing it in the transcript", async () => {
-    const { GET } = await import("./route")
     const response = await GET(request({}) as never, context)
 
     expect(response.status).toBe(200)
+    expect(response.headers.get("Cache-Control")).toBe("no-store")
     await expect(response.json()).resolves.toEqual(expect.objectContaining({ approvalId: "approval_1", receiptNonce: "nonce_1" }))
     expect(mocks.reissueApprovalNonce).toHaveBeenCalledWith(expect.anything(), { approvalId: "approval_1", sessionId: "session_1", userId: "user_1" })
   })
 
+  it("prevents caching a nonce refresh error response", async () => {
+    mocks.reissueApprovalNonce.mockRejectedValueOnce(new Error("unavailable"))
+    const response = await GET(request({}) as never, context)
+
+    expect(response.status).toBe(409)
+    expect(response.headers.get("Cache-Control")).toBe("no-store")
+  })
+
   it("accepts a typed decision with the authenticated owner and expected revision", async () => {
-    const { POST } = await import("./route")
     const response = await POST(request({ clientMessageId: "decision_1", expectedTurnId: "turn_1", expectedRevision: 5, decision: "approved" }) as never, context)
 
     expect(response.status).toBe(202)
     expect(mocks.decideApproval).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ sessionId: "session_1", userId: "user_1", waitId: "approval_1", expectedRevision: 5, decision: "approved" }))
   })
 
+  it("passes a bounded receipt nonce to the canonical broker decision", async () => {
+    const receiptNonce = "a".repeat(64)
+    const response = await POST(request({ clientMessageId: "decision_receipt", expectedTurnId: "turn_1", expectedRevision: 5, decision: "approved", receiptNonce }) as never, context)
+
+    expect(response.status).toBe(202)
+    expect(mocks.decideApproval).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      sessionId: "session_1", userId: "user_1", waitId: "approval_1", receiptNonce,
+    }))
+  })
+
+  it("rejects empty or oversized receipt nonces before the broker", async () => {
+    for (const receiptNonce of ["", "a".repeat(129), ` ${"a".repeat(64)} `]) {
+      const response = await POST(request({ clientMessageId: "invalid_receipt", expectedTurnId: "turn_1", expectedRevision: 5, decision: "approved", receiptNonce }) as never, context)
+      expect(response.status).toBe(422)
+    }
+    expect(mocks.decideApproval).not.toHaveBeenCalled()
+  })
+
   it("rejects client-supplied ownership or payload fields before the broker", async () => {
-    const { POST } = await import("./route")
     const response = await POST(request({ clientMessageId: "unsafe", expectedTurnId: "turn_1", expectedRevision: 5, decision: "approved", userId: "other", payload: { submit: true } }) as never, context)
 
     expect(response.status).toBe(422)
@@ -63,7 +89,6 @@ describe("approval decision command API", () => {
 
   it("maps broker scope and revision conflicts", async () => {
     mocks.decideApproval.mockRejectedValueOnce(new AgentWaitError("wait_revision_mismatch", "stale", 409, { expected: 5, actual: 6 }))
-    const { POST } = await import("./route")
     const response = await POST(request({ clientMessageId: "stale", expectedTurnId: "turn_1", expectedRevision: 5, decision: "rejected" }) as never, context)
 
     expect(response.status).toBe(409)
