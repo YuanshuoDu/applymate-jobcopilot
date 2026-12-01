@@ -76,7 +76,7 @@ export function reviewedWaitReference(input: { turnId: string; source: string; e
 }
 
 export function rootFinishStatusPredicate(status: string): string {
-  if (status === "waiting_for_approval") return `"status" = 'waiting_for_approval'`
+  if (status === "waiting_for_approval") return `"status" IN ('in_progress', 'waiting_for_approval')`
   if (status === "waiting_for_user") return `"status" IN ('in_progress', 'waiting_for_user')`
   return `"status" = 'in_progress'`
 }
@@ -138,12 +138,13 @@ export async function verifyReviewedWait(client: Client, input: {
 
 export async function assertRootReviewedWaitSettlement(client: Client, input: {
   identity: Pick<Identity, "userId" | "sessionId" | "turnId">
-  turn: { source: string; executionMode: string | null; input: unknown; revision: unknown }; waitId: string | null
+  turn: { status: string; source: string; executionMode: string | null; input: unknown; revision: unknown }; waitId: string | null
 }): Promise<void> {
   const reference = reviewedWaitReference({ turnId: input.identity.turnId, source: input.turn.source,
     executionMode: input.turn.executionMode, input: input.turn.input })
+  if (reference.kind === "none" && input.turn.status === "in_progress") return
   const revision = input.turn.revision
-  if (reference.kind !== "valid" || input.waitId !== reference.value.approvalId
+  if (reference.kind !== "valid" || input.turn.status !== "waiting_for_approval" || input.waitId !== reference.value.approvalId
     || typeof revision !== "number" || !Number.isSafeInteger(revision)
     || !await verifyReviewedWait(client, { identity: { ...input.identity, ...reference.value }, reference: reference.value,
       turnRevision: revision, phase: "settle" })) throw new Error("root_turn_fenced")

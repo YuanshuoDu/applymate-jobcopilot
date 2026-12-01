@@ -103,7 +103,7 @@ function reviewedWaitPool(inputOverrides: Record<string, unknown> = {}) {
     calls.push({ sql, values })
     if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config")) return { rows: [], rowCount: 0 }
     if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: "session-1", userId: "user-1", status: "running" }], rowCount: 1 }
-    if (sql.includes('FROM "agent_turns"') && sql.includes('"input"')) return turn.status === "waiting_for_approval" ? { rows: [turn], rowCount: 1 } : { rows: [], rowCount: 0 }
+    if (sql.includes('FROM "agent_turns"') && sql.includes('"input"')) return ["in_progress", "waiting_for_approval"].includes(String(turn.status)) ? { rows: [turn], rowCount: 1 } : { rows: [], rowCount: 0 }
     if (sql.includes('FROM "agent_approvals"')) return { rows: [approval], rowCount: 1 }
     if (sql.includes('FROM "agent_items"')) return { rows: [item], rowCount: 1 }
     if (sql.includes('FROM "agent_events"')) return { rows: [], rowCount: 0 }
@@ -398,11 +398,41 @@ describe("createPgRootTaskStore", () => {
       status: "waiting_for_approval", waitId: "reviewed-application-review:turn-1", stepCount: 0, toolCallCount: 0,
     } })
     const turnLock = fake.client.query.mock.calls.find(([sql]) => sql.includes('"input"') && sql.includes('FROM "agent_turns"'))
-    expect(turnLock?.[0]).toContain('"status" = \'waiting_for_approval\'')
+    expect(turnLock?.[0]).toContain('"status" IN (\'in_progress\', \'waiting_for_approval\')')
     expect(fake.calls.some(call => call.sql.includes('FROM "agent_approvals"'))).toBe(true)
     expect(fake.calls.some(call => call.sql.includes('FROM "agent_items"'))).toBe(true)
     expect(fake.calls.some(call => call.sql.includes('UPDATE "sub_agent_tasks" SET'))).toBe(true)
     expect(fake.root.status).toBe("waiting_for_user")
+  })
+
+  it("keeps ordinary approval Wait settlement on the in-progress Turn path", async () => {
+    const fake = fakePool(row({ status: "running", leaseOwner: "worker-1" }))
+    await createPgRootTaskStore(fake.pool).finish({ lease, rootTaskId: "root-turn-1", result: {
+      status: "waiting_for_approval", waitId: "ordinary-approval-wait", stepCount: 0, toolCallCount: 0,
+    } })
+    const turnLock = fake.client.query.mock.calls.find(([sql]) => sql.includes('SELECT "id", "rootTaskId", "status"'))
+    expect(turnLock?.[0]).toContain('"status" IN (\'in_progress\', \'waiting_for_approval\')')
+    expect(fake.calls.some(sql => sql.includes('FROM "agent_approvals"'))).toBe(false)
+    expect(fake.client.query.mock.calls.some(([sql]) => sql.includes('UPDATE "sub_agent_tasks" SET'))).toBe(true)
+  })
+
+  it("rejects an ordinary approval wait already persisted on the Turn", async () => {
+    const fake = reviewedWaitPool({ input: { goal: "ordinary" } })
+    await expect(createPgRootTaskStore(fake.pool).finish({ lease, rootTaskId: "root-turn-1", result: {
+      status: "waiting_for_approval", waitId: "ordinary-approval-wait", stepCount: 0, toolCallCount: 0,
+    } })).rejects.toThrow("root_turn_fenced")
+    expect(fake.calls.some(call => call.sql.includes('FROM "agent_approvals"'))).toBe(false)
+    expect(fake.calls.some(call => call.sql.startsWith('UPDATE "sub_agent_tasks"'))).toBe(false)
+    expect(fake.calls.some(call => call.sql === "ROLLBACK")).toBe(true)
+  })
+
+  it("requires reviewed approval waits to be persisted before Root settlement", async () => {
+    const fake = reviewedWaitPool({ status: "in_progress" })
+    await expect(createPgRootTaskStore(fake.pool).finish({ lease, rootTaskId: "root-turn-1", result: {
+      status: "waiting_for_approval", waitId: "reviewed-application-review:turn-1", stepCount: 0, toolCallCount: 0,
+    } })).rejects.toThrow("root_turn_fenced")
+    expect(fake.calls.some(call => call.sql.includes('FROM "agent_approvals"'))).toBe(false)
+    expect(fake.calls.some(call => call.sql.startsWith('UPDATE "sub_agent_tasks"'))).toBe(false)
   })
 
   it("rejects reviewed approval settlement when the result names another wait", async () => {

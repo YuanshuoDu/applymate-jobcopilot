@@ -198,7 +198,7 @@ export function createPgRootTaskStore(pool: PgSubagentPool): RootTaskStore {
           const turn = ownedTurn.rows[0]
           await assertRootReviewedWaitSettlement(client, { identity: { userId: input.lease.userId,
             sessionId: input.lease.sessionId, turnId: input.lease.turnId }, turn: {
-            source: String(turn.source), executionMode: typeof turn.executionMode === "string" ? turn.executionMode : null,
+            status: String(turn.status), source: String(turn.source), executionMode: typeof turn.executionMode === "string" ? turn.executionMode : null,
             input: turn.input, revision: turn.revision,
           }, waitId: input.result.waitId ?? null })
         }
