@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { createWorkerUsageAuthorizer, isTrustedWorkerBudgetDenial } from "../../queue/ai-usage-bridge.js"
+import { InterruptRequestedError } from "../interrupt/registry.js"
 import { SESSION_WORK_ADMISSION } from "../session-gate.js"
 import type { AtomicTurnNoProgressInput, TurnEngineEventInput } from "./turn-engine-types.js"
 import type { TurnEnginePool, TurnEngineQueryClient } from "./turn-engine-owner-sql.js"
@@ -220,5 +222,34 @@ describe("atomic no-progress terminalization", () => {
     expect(cleanupMock).not.toHaveBeenCalled()
     expect(fake.calls.some(({ sql }) => /^(INSERT|UPDATE) "(?:agent_items|agent_steps|agent_turns|sub_agent_tasks|agent_events|agent_outbox|agent_inputs)"/.test(sql))).toBe(false)
     expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("carries only an authenticated usage-bridge denial onto a failed Turn result", async () => {
+    const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://applymate.example/usage", secret: "secret",
+      fetch: async () => new Response(JSON.stringify({ code: "output_budget_exhausted" }), { status: 429 }) })
+    let denial: unknown
+    try {
+      await authorize({ userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, stepId: "step-budget",
+        leaseOwnerId: owner.ownerId, leaseVersion: owner.leaseVersion, featureKey: "agent", provider: "minimax", model: "MiniMax-M3" })
+    } catch (error: unknown) { denial = error }
+    expect(isTrustedWorkerBudgetDenial(denial)).toBe(true)
+    const run = (error: unknown, signal = new AbortController().signal) => terminalizeTurnExecutionError({
+      error, options: { identity: owner, goal: "Discover jobs", store: {} } as unknown as TurnExecutionOptions,
+      writer: { append: vi.fn(async () => undefined) } as never, signal, lastStep: null, stepOpen: false, stepCount: 0, toolCallCount: 0,
+      usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }, now: () => now, inputThroughSequence: 0n, consumedInputIds: [],
+    })
+
+    const result = await run(denial)
+
+    expect(result).toMatchObject({ status: "failed", errorCode: "output_budget_exhausted" })
+    expect(isTrustedWorkerBudgetDenial(result)).toBe(true)
+    const providerResult = await run(Object.assign(new Error("provider failure"), { code: "output_budget_exhausted" }))
+    expect(providerResult).toMatchObject({ status: "failed", errorCode: "output_budget_exhausted" })
+    expect(isTrustedWorkerBudgetDenial(providerResult)).toBe(false)
+    const interrupted = new AbortController()
+    interrupted.abort(new InterruptRequestedError({ userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId }))
+    const interruptedResult = await run(denial, interrupted.signal)
+    expect(interruptedResult).toMatchObject({ status: "interrupted", errorCode: "output_budget_exhausted" })
+    expect(isTrustedWorkerBudgetDenial(interruptedResult)).toBe(false)
   })
 })

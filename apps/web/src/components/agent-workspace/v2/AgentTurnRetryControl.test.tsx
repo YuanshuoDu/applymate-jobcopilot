@@ -6,10 +6,13 @@ import { I18nProvider, translate } from '@/lib/i18n'
 
 import {
   AgentTurnRetryControl,
+  agentTurnRetryConflictText,
+  agentTurnRetryFeedbackSelectionKey,
   createAgentTurnRetryMessageId,
   isCurrentAgentTurnRetryRequest,
   isRetryableRootTurn,
   postAgentTurnRetry,
+  settleAgentTurnRetryOutcome,
   type AgentTurnRetryRequest,
 } from './AgentTurnRetryControl'
 import type { SupervisorTurnSummary } from './task-tree-projection'
@@ -73,6 +76,94 @@ describe('AgentTurnRetryControl', () => {
     await expect(postAgentTurnRetry({ sessionId: 's', turnId: 't', expectedRevision: 1, clientMessageId: 'retry-message-2' }, fetchMock)).rejects.toThrow('status 409')
     fetchMock.mockResolvedValueOnce(response({ disposition: 'started' }))
     await expect(postAgentTurnRetry({ sessionId: 's', turnId: 't', expectedRevision: 1, clientMessageId: 'retry-message-3' }, fetchMock)).rejects.toThrow('invalid response')
+  })
+
+  it('refreshes once when another client has already scheduled the retry', async () => {
+    let active = false
+    const overlappingFetch = vi.fn<typeof fetch>().mockImplementation(async () => {
+      if (!active) {
+        active = true
+        return response({ inputId: 'input-b', turnId: 'turn-b', disposition: 'started', sequence: '2' })
+      }
+      return response({ error: { code: 'retry_active_conflict', details: { turnId: 'server-only-turn' } } }, 409)
+    })
+    const request = (clientMessageId: string): AgentTurnRetryRequest => ({
+      sessionId: 'session/one', turnId: 'turn-failed', expectedRevision: 9, clientMessageId,
+    })
+
+    await expect(postAgentTurnRetry(request('retry-tab-b'), overlappingFetch)).resolves.toMatchObject({ disposition: 'started' })
+    let staleError: unknown
+    try {
+      await postAgentTurnRetry(request('retry-tab-a'), overlappingFetch)
+    } catch (error: unknown) {
+      staleError = error
+    }
+
+    const refresh = vi.fn()
+    const feedback = settleAgentTurnRetryOutcome({ kind: 'rejected', error: staleError }, () => true, refresh)
+    expect(feedback).toBe('active_conflict')
+    expect(overlappingFetch).toHaveBeenCalledTimes(2)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(String(staleError)).not.toContain('server-only-turn')
+    expect(agentTurnRetryConflictText('active_conflict', 'en')).toBe('Another task is already running. Refreshing the current task list.')
+    expect(agentTurnRetryConflictText('active_conflict', 'zh')).toBe('已有另一个任务正在运行。正在刷新当前任务列表。')
+  })
+
+  it('localizes a changed retry target and refreshes the accepted state', async () => {
+    fetchMock.mockResolvedValueOnce(response({ error: { code: 'retry_target_changed', details: { actualRevision: 10 } } }, 409))
+    let error: unknown
+    try {
+      await postAgentTurnRetry({ sessionId: 's', turnId: 't', expectedRevision: 9, clientMessageId: 'retry-stale' }, fetchMock)
+    } catch (caught: unknown) {
+      error = caught
+    }
+    const refresh = vi.fn()
+    expect(settleAgentTurnRetryOutcome({ kind: 'rejected', error }, () => true, refresh)).toBe('target_changed')
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(agentTurnRetryConflictText('target_changed', 'en')).toContain('This task changed')
+    expect(agentTurnRetryConflictText('target_changed', 'zh')).toContain('任务已发生变化')
+
+    const acceptedRefresh = vi.fn()
+    expect(settleAgentTurnRetryOutcome({ kind: 'accepted' }, () => true, acceptedRefresh)).toBe('accepted')
+    expect(acceptedRefresh).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps unknown, malformed, and non-409 errors generic without refreshing', async () => {
+    const refresh = vi.fn()
+    for (const [body, status] of [
+      [{ error: { code: 'retry_other_conflict' } }, 409],
+      [{ error: { code: 'retry_active_conflict' } }, 503],
+      [null, 409],
+    ] as const) {
+      fetchMock.mockResolvedValueOnce(response(body, status))
+      let error: unknown
+      try {
+        await postAgentTurnRetry({ sessionId: 's', turnId: 't', expectedRevision: 1, clientMessageId: `retry-${status}` }, fetchMock)
+      } catch (caught: unknown) {
+        error = caught
+      }
+      expect(settleAgentTurnRetryOutcome({ kind: 'rejected', error }, () => true, refresh)).toBe('failed')
+    }
+    expect(refresh).not.toHaveBeenCalled()
+  })
+
+  it('drops late outcomes after selection changes but retains feedback identity across same-Turn refresh', async () => {
+    fetchMock.mockResolvedValueOnce(response({ error: { code: 'retry_active_conflict' } }, 409))
+    let error: unknown
+    try {
+      await postAgentTurnRetry({ sessionId: 's', turnId: 't', expectedRevision: 9, clientMessageId: 'retry-late' }, fetchMock)
+    } catch (caught: unknown) {
+      error = caught
+    }
+    const refresh = vi.fn()
+    expect(settleAgentTurnRetryOutcome({ kind: 'rejected', error }, () => false, refresh)).toBeNull()
+    expect(refresh).not.toHaveBeenCalled()
+    expect(agentTurnRetryFeedbackSelectionKey('session/one', turn({ revision: 9 })))
+      .toBe(agentTurnRetryFeedbackSelectionKey('session/one', turn({ revision: 10 })))
+    expect(agentTurnRetryFeedbackSelectionKey('session/one', turn()))
+      .not.toBe(agentTurnRetryFeedbackSelectionKey('session/one', turn({ id: 'turn-other' })))
+    expect(agentTurnRetryFeedbackSelectionKey('session/one', turn()))
+      .not.toBe(agentTurnRetryFeedbackSelectionKey('session/one', turn({ status: 'interrupted' })))
   })
 
   it('discards late responses after session or same-session selection changes', () => {
