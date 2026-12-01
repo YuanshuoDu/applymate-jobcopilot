@@ -181,7 +181,8 @@ async function readConsumption(client: Queryable, scope: ConsumptionScope, askSt
   if (!issuance?.selectedLocation || issuance.receipt.rootAttemptCount !== scope.parentAttemptCount
     || issuance.receipt.graphRevisionAtAsk !== expectedRevision
     || issuance.receipt.inputThroughSequence !== cursor.toString()) return null
-  const steer = await readTaskGraphConfirmedLocationSteer(client, scope, cursor)
+  const { userId, sessionId, turnId, rootTaskId } = scope
+  const steer = await readTaskGraphConfirmedLocationSteer(client, { userId, sessionId, turnId, rootTaskId }, cursor)
   const expectedSteerSequence = issuance.receipt.confirmedLocationSteerSequence
   if (expectedSteerSequence === null ? steer.kind !== "absent"
     : steer.kind !== "confirmed" || steer.acceptedInputSequence.toString() !== expectedSteerSequence

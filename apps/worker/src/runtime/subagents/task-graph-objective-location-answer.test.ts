@@ -102,6 +102,21 @@ describe("readConsumedObjectiveLocationAnswer", () => {
       [scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId, scope.stepId, askStep, planCall, true])
   })
 
+  it("passes the exact owner scope required by the real confirmed-location Steer reader", async () => {
+    const { readTaskGraphConfirmedLocationSteer } =
+      await vi.importActual<typeof import("./task-graph-confirmed-location-steer.js")>("./task-graph-confirmed-location-steer.js")
+    mocks.steer.mockImplementationOnce(readTaskGraphConfirmedLocationSteer)
+    const query = vi.fn().mockResolvedValueOnce({ rows: [question] }).mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: events() })
+    const client = { query } as unknown as Queryable
+
+    await expect(readConsumedObjectiveLocationAnswer(client, scope, askStep, planCall, proposal))
+      .resolves.toMatchObject({ selectedLocation: "dublin", confirmedLocationSteerSequence: null })
+    expect(mocks.steer).toHaveBeenCalledWith(client, {
+      userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId,
+    }, 2n)
+  })
+
   it.each([
     [[], "missing Question"],
     [[question, question], "duplicate Question"],
@@ -159,6 +174,9 @@ it("rebinds the admitted Answer and exact historical Plan call without a live Ro
     .resolves.toMatchObject({ selectedLocation: "dublin", resumeEventId: "resumed", planCallSequence: "17" })
   expect(query).toHaveBeenNthCalledWith(1, expect.stringContaining("NOT $8::boolean"),
     [scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId, scope.stepId, askStep, planCall, false])
+  expect(mocks.steer).toHaveBeenCalledWith(client, {
+    userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId,
+  }, 2n)
   expect(mocks.plan).not.toHaveBeenCalled()
   query.mockResolvedValueOnce({ rows: [question] }).mockResolvedValueOnce({ rows: [{ ...planEvent, itemId: "different-plan" }] })
   await expect(revalidateConsumedObjectiveLocationAnswer(client, historical, askStep, planCall, 4, taskGraphFingerprint(proposal))).resolves.toBeNull()
