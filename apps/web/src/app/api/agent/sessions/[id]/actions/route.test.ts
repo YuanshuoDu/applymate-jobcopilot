@@ -772,6 +772,8 @@ describe("agent session actions API", () => {
       payload: { applicationTaskId: "task_1", jobId: "job_1", resumeId: "resume_1", coverLetterId: null },
     }))
     mocks.jobFindFirst.mockResolvedValueOnce({ url: "https://jobs.example/apply" })
+    mocks.applicationTaskFindFirst.mockResolvedValueOnce({ workerTaskId: null })
+    mocks.resolveLegacyApproval.mockResolvedValueOnce(canonicalResolution("approved"))
     mocks.queueAutonomousApplication.mockImplementationOnce(async () => {
       turnStatus = "interrupted"
       applicationTaskStatus = "cancelled"
@@ -789,13 +791,85 @@ describe("agent session actions API", () => {
     expect(turnStatus).toBe("interrupted")
     expect(applicationTaskStatus).toBe("cancelled")
     expect(mocks.applicationTaskUpdateMany).toHaveBeenCalledWith({
-      where: { id: "task_1", userId: "user_1", status: "waiting_for_authorization" },
+      where: {
+        id: "task_1", userId: "user_1", sessionId: "session_1", jobId: "job_1", fillTurnId: "turn_1",
+        fillTurnSessionId: "session_1", fillTurnUserId: "user_1", workerTaskId: null,
+        status: "waiting_for_authorization", checkpoint: "form_filled",
+      },
       data: {
         status: "waiting_for_authorization",
         checkpoint: "queue_retry",
         error: "This application is no longer ready for the approved submission step.",
       },
     })
+  })
+
+  it("sets queue_retry for the same approved Fill Turn when its submit handoff fails", async () => {
+    const fillTurnId = "fill_turn_1"
+    mocks.approvalFindFirst.mockResolvedValueOnce(approvalRecord({
+      type: "submit_application", turnId: fillTurnId,
+      payload: { applicationTaskId: "task_1", jobId: "job_1", resumeId: "resume_1", coverLetterId: null },
+    }))
+    mocks.jobFindFirst.mockResolvedValueOnce({ url: "https://jobs.example/apply" })
+    mocks.applicationTaskFindFirst.mockResolvedValueOnce({ workerTaskId: "worker_fill_1" })
+    mocks.resolveLegacyApproval.mockResolvedValueOnce(canonicalResolution("approved"))
+    mocks.queueAutonomousApplication.mockRejectedValueOnce(new Error("submission handoff unavailable"))
+
+    const response = await callPost(postRequest({
+      type: "approval_response", approvalId: "approval_1", decision: "approved", receiptNonce: "nonce_1",
+    }) as never, ctx)
+
+    expect(response.status).toBe(409)
+    expect(mocks.queueAutonomousApplication).toHaveBeenCalledWith(expect.objectContaining({
+      approvalId: "approval_1", receiptNonce: "nonce_1", sessionId: "session_1", applicationTaskId: "task_1",
+    }))
+    expect(mocks.applicationTaskUpdateMany).toHaveBeenCalledWith({
+      where: {
+        id: "task_1", userId: "user_1", sessionId: "session_1", jobId: "job_1", fillTurnId,
+        fillTurnSessionId: "session_1", fillTurnUserId: "user_1", workerTaskId: "worker_fill_1",
+        status: "waiting_for_authorization", checkpoint: "form_filled",
+      },
+      data: { status: "waiting_for_authorization", checkpoint: "queue_retry", error: "submission handoff unavailable" },
+    })
+  })
+
+  it("does not mark a successor Fill Turn retryable after an older handoff rejects", async () => {
+    const currentAttempt: Record<string, unknown> = {
+      id: "task_1", userId: "user_1", sessionId: "session_1", jobId: "job_1", fillTurnId: "fill_turn_1",
+      fillTurnSessionId: "session_1", fillTurnUserId: "user_1", workerTaskId: "worker_original",
+      status: "waiting_for_authorization", checkpoint: "form_filled",
+    }
+    mocks.approvalFindFirst.mockResolvedValueOnce(approvalRecord({
+      type: "submit_application", turnId: "fill_turn_1",
+      payload: { applicationTaskId: "task_1", jobId: "job_1", resumeId: "resume_1", coverLetterId: null },
+    }))
+    mocks.jobFindFirst.mockResolvedValueOnce({ url: "https://jobs.example/apply" })
+    mocks.applicationTaskFindFirst.mockResolvedValueOnce({ workerTaskId: "worker_original" })
+    mocks.resolveLegacyApproval.mockResolvedValueOnce(canonicalResolution("approved"))
+    mocks.queueAutonomousApplication.mockImplementationOnce(async () => {
+      currentAttempt.fillTurnId = "fill_turn_successor"
+      currentAttempt.workerTaskId = "worker_successor"
+      throw new Error("late submission handoff failure")
+    })
+    mocks.applicationTaskUpdateMany.mockImplementationOnce(async (args: {
+      where: Record<string, unknown>; data: Record<string, unknown>
+    }) => {
+      if (!Object.entries(args.where).every(([key, value]) => currentAttempt[key] === value)) return { count: 0 }
+      Object.assign(currentAttempt, args.data)
+      return { count: 1 }
+    })
+
+    const response = await callPost(postRequest({
+      type: "approval_response", approvalId: "approval_1", decision: "approved", receiptNonce: "nonce_1",
+    }) as never, ctx)
+
+    expect(response.status).toBe(409)
+    expect(mocks.applicationTaskFindFirst.mock.invocationCallOrder[0]).toBeLessThan(mocks.queueAutonomousApplication.mock.invocationCallOrder[0])
+    expect(currentAttempt).toMatchObject({ fillTurnId: "fill_turn_successor", workerTaskId: "worker_successor",
+      status: "waiting_for_authorization", checkpoint: "form_filled" })
+    expect(mocks.applicationTaskUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ fillTurnId: "fill_turn_1", workerTaskId: "worker_original", checkpoint: "form_filled" }),
+    }))
   })
 
   it("returns a duplicate canonical disposition without replaying the action", async () => {

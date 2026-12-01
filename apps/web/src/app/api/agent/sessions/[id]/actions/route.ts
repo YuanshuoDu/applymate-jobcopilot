@@ -5,6 +5,7 @@ import { applicationFillTaskGraphEnabled, queueApplicationFill, queueAutonomousA
 import { resolveLegacyApproval } from "@/lib/agent/approval/legacy-receipt"
 import { updateAgentSession } from "@/lib/agent/session/repository"
 import { resumeLegacyApprovalTurnInTransaction } from "@/lib/agent/approval/legacy-approval-fence"
+import { captureSubmitQueueRetryAttempt, markSubmitQueueRetry } from "@/lib/agent/session-actions/submit-queue-retry"
 import { isFeatureAllowed, resolveAiAccess } from "@/lib/entitlements"
 import {
   approvalActionPolicyError, applicationPayload, approvalTitle, canonicalApprovalResponse, legacyApprovalErrorResponse,
@@ -16,9 +17,7 @@ import {
   validateReceiptForApproval,
 } from "@/lib/agent/session-actions/handlers"
 
-interface RouteCtx {
-  params: Promise<{ id: string }>
-}
+type RouteCtx = { params: Promise<{ id: string }> }
 
 export async function POST(req: NextRequest, ctx: RouteCtx) {
   const auth = await requireAuth(req)
@@ -178,6 +177,10 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
     if (!payload) return err("Submission authorization is missing its task.", 400)
     const job = await db.job.findFirst({ where: { id: payload.jobId, userId: auth.userId }, select: { url: true } })
     if (!job) return err("Job not found", 404)
+    const retryAttempt = approval.turnId && approval.jobId === payload.jobId
+      ? await captureSubmitQueueRetryAttempt({ applicationTaskId: payload.applicationTaskId, userId: auth.userId,
+          sessionId: id, jobId: payload.jobId, fillTurnId: approval.turnId }).catch(() => null)
+      : null
     let queued: { taskId: string }
     try {
       queued = await queueAutonomousApplication({
@@ -186,10 +189,7 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : "Could not queue the approved application."
-      await db.applicationTask.updateMany({
-        where: { id: payload.applicationTaskId, userId: auth.userId, status: "waiting_for_authorization" },
-        data: { status: "waiting_for_authorization", checkpoint: "queue_retry", error: message },
-      })
+      if (retryAttempt) await markSubmitQueueRetry(retryAttempt, message)
       return err(message, 409)
     }
 
