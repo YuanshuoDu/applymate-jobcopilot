@@ -1,0 +1,177 @@
+import { createHash } from "node:crypto"
+import type { PoolClient } from "pg"
+import { beforeEach, describe, expect, it, vi } from "vitest"
+
+const mocks = vi.hoisted(() => ({
+  sourceFence: vi.fn(), selection: vi.fn(), material: vi.fn(),
+}))
+vi.mock("../../db/source-material-fence.js", () => ({ acquireSourceMaterialFence: mocks.sourceFence }))
+vi.mock("../../db/reviewed-application-submit-material.js", () => ({
+  readReviewedApplicationSubmitSelection: mocks.selection,
+  readReviewedApplicationSubmitMaterial: mocks.material,
+}))
+
+import { ApprovalStoreError } from "../approval/types.js"
+import { readApprovedFillSettledTerminalProof } from "./approved-fill-settled-terminal-proof.js"
+
+const checkedAt = new Date("2026-12-01T12:00:00.000Z")
+const lease = { userId: "user-a", sessionId: "session-a", turnId: "turn-a", ownerId: "owner-a", leaseVersion: 4,
+  leaseStartedAt: new Date("2026-12-01T11:00:00.000Z"), leaseExpiresAt: new Date("2026-12-01T12:01:00.000Z") }
+const rootTaskId = "root-a", applicationTaskId = "application-a", approvalId = "approval-a", jobId = "job-a"
+const dispatchDigest = createHash("sha256").update(JSON.stringify([applicationTaskId, lease.turnId, approvalId])).digest("hex")
+const ids = { rootTaskId, applicationTaskId, approvalId, jobId, fillerTaskId: "filler-a",
+  workerTaskId: `apply-submit-${dispatchDigest}`, outboxId: `application-submit-outbox-${dispatchDigest}` }
+const hashes = { constraint: "c".repeat(64), resource: "a".repeat(64), material: "b".repeat(64), answers: "d".repeat(64) }
+const times = {
+  browser: new Date("2026-12-01T09:58:00.000Z"), queued: new Date("2026-12-01T10:00:00.000Z"),
+  outbox: new Date("2026-12-01T10:00:00.000Z"), published: new Date("2026-12-01T10:01:00.000Z"),
+  started: new Date("2026-12-01T10:02:00.000Z"), decided: new Date("2026-12-01T09:50:00.000Z"),
+  consumed: new Date("2026-12-01T10:03:00.000Z"), attemptCreated: new Date("2026-12-01T10:04:00.000Z"),
+  attemptUpdated: new Date("2026-12-01T10:05:00.000Z"), settled: new Date("2026-12-01T10:06:00.000Z"),
+  terminal: new Date("2026-12-01T10:07:00.000Z"),
+}
+const expectedIntent = { applicationTaskId: ids.applicationTaskId, userId: lease.userId, jobId: ids.jobId,
+  sessionId: lease.sessionId, fillTurnId: lease.turnId, receiptId: ids.approvalId, constraintHash: hashes.constraint }
+const browserData = () => ({ schemaVersion: "agent-harness.v2.reviewed-application-fill-browser-start.v1",
+  userId: lease.userId, sessionId: lease.sessionId, fillTurnId: lease.turnId, jobId: ids.jobId,
+  applicationTaskId: ids.applicationTaskId, fillerTaskId: ids.fillerTaskId, attemptCount: 2, leaseOwner: "fill-owner",
+  leaseExpiresAt: "2026-12-01T10:00:30.000Z", sourceTurnId: "source-turn", rootTaskId: "source-root", graphRevision: 7,
+  writerTaskId: "writer-a", reviewerTaskId: "reviewer-a", reviewerToolCallId: "review-call-a",
+  reviewHash: `sha256:${"e".repeat(64)}`, artifactId: "reviewed-artifact", version: 3,
+  contentHash: `sha256:${"f".repeat(64)}`, sourceDigest: `sha256:${"1".repeat(64)}` })
+const event = (type: string, id: string, createdAt: Date, data: Record<string, unknown>, actor: string, body: string) =>
+  ({ id, type, actor, body, data, createdAt })
+const events = () => {
+  const submitQueued = { ...expectedIntent, approvalId: ids.approvalId, workerTaskId: ids.workerTaskId }
+  const execution = { applicationTaskId: ids.applicationTaskId, approvalId: ids.approvalId, constraintHash: hashes.constraint,
+    executionId: "execution-a", fillTurnId: lease.turnId, jobId: ids.jobId, sessionId: lease.sessionId,
+    userId: lease.userId, workerTaskId: ids.workerTaskId }
+  const terminal = { ...submitQueued, terminalState: "completed", attemptsMade: 1, attempts: 3 }
+  return [
+    event("reviewed_application_fill_browser_started", "event-browser", times.browser, browserData(), "worker", "Reviewed application material bound to browser-start attempt."),
+    event("submission_queued", "event-queued", times.queued, submitQueued, "user", "User approved this job for background submission."),
+    event("submission_execution_started", "event-started", times.started, execution, "worker", "Submit execution started"),
+    event("submission_execution_settled", "event-settled", times.settled, execution, "worker", "Submit execution settled"),
+    event("submission_terminal_observed", "event-terminal", times.terminal, terminal, "worker", "Worker observed a final terminal submit delivery"),
+  ]
+}
+const approval = (status: "consumed" | "approved" = "consumed") => ({ id: ids.approvalId, status,
+  scopeHash: hashes.constraint, scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, jobId: ids.jobId,
+    toolCallId: `application-submit:${ids.applicationTaskId}`, action: "submit_application", resourceHash: hashes.resource,
+    materialHash: hashes.material, answersHash: hashes.answers, revision: 8, expiresAt: new Date("2026-12-01T11:00:00Z") },
+  payload: { applicationTaskId: ids.applicationTaskId, jobId: ids.jobId }, decidedAt: times.decided,
+  consumedAt: status === "consumed" ? times.consumed : null })
+const attempt = () => ({ id: "attempt-a", userId: lease.userId, jobId: ids.jobId, receiptId: ids.approvalId,
+  constraintHash: hashes.constraint, artifactHash: hashes.resource, state: "submitted", responseRef: "confirmation-a",
+  errorCode: null, createdAt: times.attemptCreated, updatedAt: times.attemptUpdated })
+const outboxPayload = () => ({ applicationTaskId: ids.applicationTaskId, userId: lease.userId, jobId: ids.jobId,
+  sessionId: lease.sessionId, fillTurnId: lease.turnId, receiptId: ids.approvalId, constraintHash: hashes.constraint,
+  workerTaskId: ids.workerTaskId, submitPayload: { applicationTaskId: ids.applicationTaskId, userId: lease.userId,
+    jobId: ids.jobId, applyUrl: "https://example.test/apply", personaId: "server-side", resumePath: "", operation: "submit",
+    sessionId: lease.sessionId, fillTurnId: lease.turnId, receiptId: ids.approvalId, constraintHash: hashes.constraint } })
+const outbox = () => ({ id: ids.outboxId, topic: "application.submit.dispatch", aggregateId: lease.sessionId,
+  idempotencyKey: `application-submit:${dispatchDigest}`, payload: outboxPayload(), publishedAt: times.published, createdAt: times.outbox, attemptCount: 1 })
+
+function fixture(options: { events?: Record<string, unknown>[]; approval?: ReturnType<typeof approval> | null; attempt?: Record<string, unknown>; outbox?: Record<string, unknown>; turn?: Record<string, unknown>; task?: Record<string, unknown>; failAt?: string } = {}) {
+  const calls: string[] = [], order: string[] = []
+  const taskHint = { id: ids.applicationTaskId, userId: lease.userId, jobId: ids.jobId, sessionId: lease.sessionId,
+    fillTurnId: lease.turnId, fillTurnSessionId: lease.sessionId, fillTurnUserId: lease.userId }
+  const taskState = { ...taskHint, workerTaskId: ids.workerTaskId, status: "submitted", checkpoint: "submission_verified",
+    completedAt: times.terminal, error: null, question: null, jobStatus: "applied", workflowState: "submitted",
+    appliedAt: times.terminal, url: "https://example.test/apply", ...options.task }
+  const root = { id: ids.rootTaskId, status: "running", leaseOwner: lease.ownerId, attemptCount: 1,
+    leaseExpiresAt: lease.leaseExpiresAt, interruptRequestedAt: null, completedAt: null, closedAt: null,
+    nextAttemptAt: null, failureReason: null }
+  const turn = { id: lease.turnId, source: "user", executionMode: "canonical_task_graph", status: "in_progress",
+    rootTaskId: ids.rootTaskId, leaseOwnerId: lease.ownerId, leaseVersion: lease.leaseVersion,
+    leaseStartedAt: lease.leaseStartedAt, leaseExpiresAt: lease.leaseExpiresAt, sessionStatus: "running",
+    checkedAt, notStopped: true, notPaused: true, ...options.turn }
+  const values = vi.fn(async (sql: string, _params?: unknown[]) => {
+    calls.push(sql)
+    if (options.failAt && sql.includes(options.failAt)) throw new Error("database read failed")
+    if (sql.includes("FROM \"agent_sessions\" WHERE")) return { rows: [{ id: lease.sessionId }] }
+    if (sql.includes("FROM \"agent_turns\" WHERE")) return { rows: [{ id: lease.turnId }] }
+    if (sql.includes("ORDER BY filler.\"id\" FOR UPDATE")) return { rows: [{ id: ids.fillerTaskId }] }
+    if (sql.includes("SELECT \"sessionId\", \"fillTurnId\", \"fillTurnSessionId\"")) return { rows: [{ sessionId: lease.sessionId,
+      fillTurnId: lease.turnId, fillTurnSessionId: lease.sessionId, fillTurnUserId: lease.userId }] }
+    if (sql.includes("FROM \"Job\" WHERE")) return { rows: [{ id: ids.jobId }] }
+    if (sql.includes("FROM \"application_tasks\" AS app JOIN \"Job\"")) return { rows: [taskState] }
+    if (sql.includes("FROM \"application_tasks\" WHERE")) return { rows: [taskHint] }
+    if (sql.includes("FROM \"submission_attempt\"") && sql.includes("FOR UPDATE")) return { rows: [options.attempt ?? attempt()] }
+    if (sql.includes("FROM \"submission_attempt\"")) return { rows: [{ receiptId: ids.approvalId, userId: lease.userId,
+      jobId: ids.jobId, constraintHash: hashes.constraint }] }
+    if (sql.includes("WITH wall_clock AS MATERIALIZED")) return { rows: [turn] }
+    if (sql.includes("FROM \"sub_agent_tasks\" AS root")) return { rows: [root] }
+    if (sql.includes("FROM \"sub_agent_tasks\"")) return { rows: [{ id: ids.fillerTaskId, attemptCount: 2 }] }
+    if (sql.includes("FROM \"application_task_events\"")) return { rows: options.events ?? events() }
+    if (sql.includes("FROM \"agent_outbox\"")) return { rows: [options.outbox ?? outbox()] }
+    throw new Error("unexpected SQL read")
+  })
+  const client = { query: vi.fn(async (sql: string, params?: unknown[]) => values(sql, params)) } as unknown as PoolClient
+  const approvals = { inspectSubmissionInTransaction: vi.fn(async () => { order.push("approval"); return options.approval === undefined ? approval() as never : options.approval as never }) }
+  mocks.sourceFence.mockImplementation(async () => { order.push("source") })
+  mocks.selection.mockResolvedValue({ kind: "selected", sourceTurnId: "source-turn" })
+  mocks.material.mockImplementation(async () => { order.push("historical-material"); return { artifactHash: hashes.resource } })
+  return { client, calls, order, approvals, read: () => readApprovedFillSettledTerminalProof(client, { lease, ...ids, approvals }) }
+}
+
+beforeEach(() => { vi.clearAllMocks() })
+
+describe("approved Fill settled terminal proof", () => {
+  it("returns a frozen exact proof only after queue, consumed scope, material, and local success agree", async () => {
+    const test = fixture(), result = await test.read()
+    expect(test.order).toEqual(["source", "approval", "historical-material"])
+    expect(result).toMatchObject({ schemaVersion: "agent-harness.v2.approved-fill-settled-terminal-proof.v1",
+      applicationTaskId: ids.applicationTaskId, jobId: ids.jobId, approvalId: ids.approvalId, terminalState: "completed",
+      sourceTurnId: "source-turn", reviewedArtifactVersion: 3, workerTaskId: ids.workerTaskId, outboxId: ids.outboxId })
+    expect(Object.isFrozen(result)).toBe(true)
+    expect(test.order).toEqual(["source", "approval", "historical-material"])
+    expect(test.calls.every(sql => !/^\s*(INSERT|UPDATE|DELETE)\b/i.test(sql))).toBe(true)
+    expect(mocks.sourceFence).toHaveBeenCalledWith(test.client, [lease.userId])
+    expect(mocks.material).toHaveBeenCalledWith(expect.objectContaining({ client: test.client, sourceTurnId: "source-turn", currentSource: false }))
+    const locks = [
+      test.calls.findIndex(sql => sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")),
+      test.calls.findIndex(sql => sql.includes('FROM "agent_turns" WHERE') && sql.includes("FOR UPDATE")),
+      test.calls.findIndex(sql => sql.includes('ORDER BY filler."id" FOR UPDATE')),
+      test.calls.findIndex(sql => sql.includes('SELECT "sessionId", "fillTurnId"') && sql.includes("FOR UPDATE")),
+      test.calls.findIndex(sql => sql.includes('FROM "Job" WHERE') && sql.includes("FOR UPDATE")),
+      test.calls.findIndex(sql => sql.includes('FROM "submission_attempt"') && sql.includes("FOR UPDATE")),
+    ]
+    expect(locks.every(index => index >= 0)).toBe(true)
+    expect(locks).toEqual([...locks].sort((a, b) => a - b))
+    expect(test.approvals.inspectSubmissionInTransaction).toHaveBeenCalledWith(test.client, ids.approvalId,
+      expect.objectContaining({ applicationTaskId: ids.applicationTaskId, constraintHash: hashes.constraint }), expect.any(Date))
+  })
+
+  it.each([
+    ["failed terminal queue receipt", () => events().map(row => row.type === "submission_terminal_observed" ? { ...row, data: { ...(row.data as object), terminalState: "failed", attemptsMade: 3 } } : row)],
+    ["duplicate terminal receipt", () => [...events(), events().at(-1)!]],
+    ["foreign terminal attempt", () => events().map(row => row.type === "submission_terminal_observed" ? { ...row, data: { ...(row.data as object), workerTaskId: "other-worker" } } : row)],
+    ["historical source drift", () => events().map(row => row.type === "reviewed_application_fill_browser_started" ? { ...row, data: { ...(row.data as object), sourceTurnId: "stale-source" } } : row)],
+  ])("fails closed on %s", async (_label, change) => {
+    const test = fixture({ events: change() })
+    await expect(test.read()).resolves.toBeNull()
+  })
+
+  it("rejects an approved but unconsumed receipt and a mismatched outbox identity", async () => {
+    await expect(fixture({ approval: approval("approved") }).read()).resolves.toBeNull()
+    await expect(fixture({ outbox: { ...outbox(), aggregateId: "foreign-session" } }).read()).resolves.toBeNull()
+  })
+
+  it("requires exact current Root/Turn ownership, no Stop or unresolved pause, and final task/job state", async () => {
+    await expect(fixture({ turn: { leaseVersion: lease.leaseVersion + 1 } }).read()).resolves.toBeNull()
+    await expect(fixture({ turn: { notStopped: false } }).read()).resolves.toBeNull()
+    await expect(fixture({ turn: { notPaused: false } }).read()).resolves.toBeNull()
+    await expect(fixture({ task: { checkpoint: "submission_uncertain" } }).read()).resolves.toBeNull()
+  })
+
+  it("propagates operational reads and treats only known approval absence as ineligible", async () => {
+    await expect(fixture({ failAt: "FROM \"submission_attempt\"" }).read()).rejects.toThrow("database read failed")
+    const unavailable = fixture()
+    unavailable.approvals.inspectSubmissionInTransaction.mockRejectedValueOnce(new Error("inspector failed"))
+    await expect(unavailable.read()).rejects.toThrow("inspector failed")
+    const absent = fixture()
+    absent.approvals.inspectSubmissionInTransaction.mockRejectedValueOnce(new ApprovalStoreError("approval_not_found", "missing"))
+    await expect(absent.read()).resolves.toBeNull()
+  })
+})
