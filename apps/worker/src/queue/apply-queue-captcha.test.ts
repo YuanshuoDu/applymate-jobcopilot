@@ -17,8 +17,40 @@ const mocks = vi.hoisted(() => {
   };
   fakePage.context.mockReturnValue(fakeContext);
   fakePage.mainFrame.mockReturnValue({ page: () => fakePage });
+  const submitContextReader = {
+    query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
+      if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [], rowCount: 0 };
+      if (sql === "SELECT set_config($1, $2, true)") {
+        expect(values).toEqual(["app.user_id", "user-1"]);
+        return { rows: [{ set_config: "user-1" }], rowCount: 1 };
+      }
+      if (sql.includes('FROM "application_tasks"') && sql.includes('"workerTaskId" = $6')) {
+        expect(values).toEqual(["application-task-1", "user-1", "job-1", "agent-session-1", "agent-turn-1", "captcha-worker-task-1"]);
+        return { rows: [{ sessionId: "agent-session-1", fillTurnId: "agent-turn-1",
+          fillTurnSessionId: "agent-session-1", fillTurnUserId: "user-1" }], rowCount: 1 };
+      }
+      if (sql.startsWith('SELECT "input" FROM "agent_turns"')) {
+        expect(values).toEqual(["agent-turn-1", "agent-session-1", "user-1"]);
+        const goal = "Fill the server-bound application form for user review. Never submit it.";
+        return { rows: [{ input: { goal, content: [{ type: "text", text: goal }], clientMessageId: "fill-request-1" } }], rowCount: 1 };
+      }
+      if (sql.includes('FROM "application_task_events"')) {
+        expect(values).toEqual(["application-task-1", "agent-turn-1"]);
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql.includes('FROM "agent_artifact"')) {
+        expect(values).toEqual(["application:application-task-1", "user-1", "job-1"]);
+        return { rows: [{ content: { schemaVersion: "agent-harness.application-submission.v1",
+          applicationTaskId: "application-task-1", jobId: "job-1", resumeId: "resume-1", coverLetterId: null,
+          answersHash: "a".repeat(64) } }], rowCount: 1 };
+      }
+      throw new Error("Unexpected submit context query");
+    }),
+    release: vi.fn(),
+  };
 
   return {
+    submitContextReader,
     workerHandler: undefined as undefined | ((job: { id: string; data: Record<string, unknown> }) => Promise<void>),
     fakePage,
     fakeContext,
@@ -88,7 +120,7 @@ vi.mock("../cloak/captcha.js", () => ({
 }));
 vi.mock("../db/apply-results.js", () => ({
   insertApplyResult: mocks.insertApplyResult,
-  getPool: vi.fn(() => ({ query: mocks.query })),
+  getPool: vi.fn(() => ({ query: mocks.query, connect: vi.fn(async () => mocks.submitContextReader) })),
 }));
 vi.mock("../db/budget.js", () => ({
   checkBudget: vi.fn().mockResolvedValue({ allowed: true, used: 0, limit: 10 }),
