@@ -57,7 +57,6 @@ async function resumeInTransaction(client: Client, payload: AgentTurnWakeupPaylo
   if (content.waitKind !== payload.waitKind || itemWaitId !== payload.waitId) throw new TerminalWakeupError("item_lineage_mismatch", "Agent wait item lineage does not match wakeup")
   const itemToolCallId = typeof content.toolCallId === "string" ? content.toolCallId : null
   if (itemToolCallId !== payload.toolCallId) throw new TerminalWakeupError("tool_lineage_mismatch", "Agent wait tool lineage does not match wakeup")
-
   const reviewedWait = reviewedWaitReference({ turnId: payload.turnId, source: turn.source, executionMode: turn.executionMode, input: turn.input })
   if (reviewedWait.kind === "invalid") throw new TerminalWakeupError("wait_scope_mismatch", "Reviewed application wait intent is invalid")
   if (reviewedWait.kind === "valid") {

@@ -149,7 +149,6 @@ export async function assertRootReviewedWaitSettlement(client: Client, input: {
     || !await verifyReviewedWait(client, { identity: { ...input.identity, ...reference.value }, reference: reference.value,
       turnRevision: revision, phase: "settle" })) throw new Error("root_turn_fenced")
 }
-
 export async function lockReviewedRootLease(client: Client, input: { userId: string; sessionId: string; turnId: string; rootTaskId: string; ownerId: string; leaseVersion: number }): Promise<boolean> {
   const result = await client.query<Row>(`SELECT root."id", root."status", root."leaseOwner" FROM "sub_agent_tasks" root
     JOIN "agent_sessions" session ON session."id" = root."sessionId" AND session."userId" = $1
