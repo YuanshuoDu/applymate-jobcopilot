@@ -79,7 +79,7 @@ export function findWaitTargetTask(
 export function mergeWaitTargetTask(tasks: readonly ChildWorkerTask[], task: ChildWorkerTask): ChildWorkerTask[] | null {
   const matches = tasks.filter(candidate => candidate.id === task.id)
   if (matches.length > 1 || matches.some(candidate => !sameLineage(candidate, task))) return null
-  return [...tasks.filter(candidate => candidate.id !== task.id), task]
+  return matches.length === 1 ? [...tasks] : [...tasks, task]
 }
 
 export function shouldRetainManualWaitTarget(task: ChildWorkerTask, selectedTaskId?: string): boolean {
@@ -147,12 +147,13 @@ export function useAgentWaitTargetNavigation(input: {
 
   const openTarget = useCallback(async (parent: ChildWorkerTask, targetId: string, allowedTargetIds: readonly string[]): Promise<WaitTargetOpenResult> => {
     const current = latest.current
-    const existing = findWaitTargetTask(current.sessionId, parent, targetId, allowedTargetIds,
-      [...current.tasks, ...(targetTask ? [targetTask] : [])])
+    if (parentKey(latestParent.current) !== parentKey(parent)) return 'stale'
+    const lookupTasks = targetTask ? mergeWaitTargetTask(current.tasks, targetTask) : [...current.tasks]
+    if (!lookupTasks) return 'unavailable'
+    const existing = findWaitTargetTask(current.sessionId, parent, targetId, allowedTargetIds, lookupTasks)
     if (existing.kind === 'ready') { cancelPending(); current.onSelectNode(`task:${targetId}`); return 'selected' }
     if (existing.kind === 'invalid') return 'unavailable'
     cancelPending()
-    setTargetTask(null)
     const key = JSON.stringify([current.sessionId, current.lifecycleRevision, parentKey(parent), targetId, allowedTargetIds])
     const lease = fence.current.begin(key)
     const request = new AbortController()
@@ -177,7 +178,11 @@ export function useAgentWaitTargetNavigation(input: {
     }
   }, [cancelPending, targetTask])
 
-  const selectNode = useCallback((id: string) => { cancelPending(); setTargetTask(null); latest.current.onSelectNode(id) }, [cancelPending])
+  const selectNode = useCallback((id: string) => {
+    cancelPending()
+    if (!targetTask || !shouldRetainManualWaitTarget(targetTask, id)) setTargetTask(null)
+    latest.current.onSelectNode(id)
+  }, [cancelPending, targetTask])
   const returnToCurrent = useCallback(() => {
     cancelPending()
     setTargetTask(null)

@@ -62,6 +62,14 @@ describe('wait target navigation', () => {
     expect(mergeWaitTargetTask([{ ...target, parentTaskId: 'foreign-parent' }], target)).toBeNull()
   })
 
+  it('prefers the canonical in-page task over a stale cached row for display and selection', () => {
+    const cached = { ...target, status: 'running', hasResult: false }
+    const canonical = { ...target, status: 'completed', hasResult: true, updatedAt: '2026-10-27T11:59:00.000Z' }
+    const merged = mergeWaitTargetTask([canonical], cached)
+    expect(merged).toEqual([canonical])
+    expect(findWaitTargetTask('session-1', parent, 'target-1', allowed, merged ?? [])).toEqual({ kind: 'ready', task: canonical })
+  })
+
   it('keeps the fetched row while its task remains the manual selection after its wait card mounts', () => {
     expect(shouldRetainManualWaitTarget(target, 'task:target-1')).toBe(true)
     expect(shouldRetainManualWaitTarget(target, 'task:other')).toBe(false)
