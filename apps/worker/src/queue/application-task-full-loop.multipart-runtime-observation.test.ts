@@ -1,15 +1,30 @@
 import { describe, expect, it, vi } from "vitest"
-import { createMultipartRuntimeObservation } from "./application-task-full-loop.multipart-runtime-observation.fixture.mjs"
 
 const scope = { userId: "fixture-user", sessionId: "fixture-session", fillTurnId: "fixture-turn",
   applicationTaskId: "fixture-application", rootTaskId: "fixture-root", approvalId: "fixture-approval" }
 const lease = { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId }
-const sourceState = async (...args: unknown[]) => args
+const sourceState = async (...args: unknown[]): Promise<unknown> => args
+type Loader = (pool: unknown, scopedLease: typeof lease, ...args: unknown[]) => Promise<unknown>
+type FixtureRuntime = { execute(input: { lease: typeof lease }): Promise<unknown> }
+type FixtureContract = {
+  createMultipartRuntimeObservation(input: { expectedUserId: string; emit(line: string): void }): {
+    arm(scope: unknown): boolean
+    armFromCommands(commands: string[]): boolean
+    wrapRuntimeFactory(
+      createRuntime: (pool: unknown, options: { stateLoader: Loader; applicationFillPreparationLoader: Loader }) => Promise<FixtureRuntime>,
+      loadState: Loader,
+      loadFillPreparation: Loader,
+    ): (pool: unknown, options: unknown) => Promise<FixtureRuntime>
+  }
+}
+const createObservation = async (emit: (line: string) => void) =>
+  (await vi.importActual<FixtureContract>("./application-task-full-loop.multipart-runtime-observation.fixture.mjs"))
+    .createMultipartRuntimeObservation({ expectedUserId: scope.userId, emit })
 
 describe("multipart runtime failure observation", () => {
   it("reports only the scoped state-loader phase and preserves its original exception", async () => {
     const emit = vi.fn(), failure = new Error("turn_not_owned")
-    const observe = createMultipartRuntimeObservation({ expectedUserId: scope.userId, emit })
+    const observe = await createObservation(emit)
     const createRuntime = async (_pool: unknown, options: { stateLoader: typeof sourceState }) => ({
       execute: async () => options.stateLoader("pool", lease),
     })
@@ -22,7 +37,7 @@ describe("multipart runtime failure observation", () => {
 
   it("classifies the genuine fill-preparation loader and preserves its original throw", async () => {
     const emit = vi.fn(), failure = new Error("application_fill_state_invalid")
-    const observe = createMultipartRuntimeObservation({ expectedUserId: scope.userId, emit })
+    const observe = await createObservation(emit)
     const runtime = await observe.wrapRuntimeFactory(async (_pool: unknown, options: { applicationFillPreparationLoader: typeof sourceState }) => ({
       execute: async () => options.applicationFillPreparationLoader("pool", lease),
     }), sourceState, async () => { throw failure })("pool", {})
@@ -33,14 +48,14 @@ describe("multipart runtime failure observation", () => {
 
   it("records a returned machine failure and redacts unknown exception details", async () => {
     const emit = vi.fn(), result = { status: "failed", summary: "persistence_conflict" }
-    const observe = createMultipartRuntimeObservation({ expectedUserId: scope.userId, emit })
+    const observe = await createObservation(emit)
     const runtime = await observe.wrapRuntimeFactory(async () => ({ execute: async () => result }), sourceState, sourceState)("pool", {})
     expect(observe.arm(scope)).toBe(true)
     await expect(runtime.execute({ lease })).resolves.toBe(result)
     expect(emit).toHaveBeenCalledWith(expect.stringContaining('{"phase":"canonical_execute","outcome":"returned_failure","category":"persistence_conflict"}'))
 
     const unknownEmit = vi.fn(), unknown = new Error("private message, stack, and identity")
-    const unknownObserver = createMultipartRuntimeObservation({ expectedUserId: scope.userId, emit: unknownEmit })
+    const unknownObserver = await createObservation(unknownEmit)
     const unknownRuntime = await unknownObserver.wrapRuntimeFactory(async () => ({ execute: async () => { throw unknown } }), sourceState, sourceState)("pool", {})
     expect(unknownObserver.arm(scope)).toBe(true)
     await expect(unknownRuntime.execute({ lease })).rejects.toBe(unknown)
@@ -49,7 +64,7 @@ describe("multipart runtime failure observation", () => {
   })
 
   it("rejects malformed, foreign, or different-turn observer arms", async () => {
-    const emit = vi.fn(), observe = createMultipartRuntimeObservation({ expectedUserId: scope.userId, emit })
+    const emit = vi.fn(), observe = await createObservation(emit)
     expect(observe.arm({ ...scope, extra: "ignored" })).toBe(false)
     expect(observe.arm({ ...scope, userId: "foreign-user" })).toBe(false)
     expect(observe.arm(scope)).toBe(true)
@@ -60,7 +75,7 @@ describe("multipart runtime failure observation", () => {
 
   it("arms only the fixed observation and multipart-final fixture commands", async () => {
     const emit = vi.fn(), gate = { arm: vi.fn() }
-    const observe = createMultipartRuntimeObservation({ expectedUserId: scope.userId, emit })
+    const observe = await createObservation(emit)
     expect(observe.armFromCommands([`arm-reviewed-multipart-runtime-observation ${JSON.stringify(scope)}`])).toBe(true)
     expect(observe.armFromCommands(["arm-reviewed-multipart-runtime-observation {bad"])).toBe(false)
     expect(gate.arm).not.toHaveBeenCalled()
