@@ -30,6 +30,9 @@ import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, updateRootObjectiveHistoryPr
 import { bumpRootTaskHistoryEligibleSourceGeneration } from "./root-task-history-eligible-generation.js"
 import { readRootTaskHistoryEligibleCoverageCheckpoint } from "./root-task-history-eligible-coverage-checkpoint.js"
 import { runRootTaskHistoryEligibleCoverageStep } from "./root-task-history-eligible-coverage-step.js"
+import { runRootTaskHistoryEligibleVerifierStep } from "./root-task-history-eligible-verifier-step.js"
+import { issueRootTaskHistoryEligibleCoverageCertificate } from "./root-task-history-eligible-coverage-certificate.js"
+import { readRootTaskHistoryCertifiedCandidates } from "./root-task-history-certified-candidates.js"
 import { readRootTaskHistoryFence, type RootTaskHistoryFenceInput } from "./root-task-history-fence.js"
 import { readRootTaskHistoryCandidates } from "./root-task-history-source-store.js"
 import { parseTaskGraphSnapshot, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId } from "../subagents/task-graph-snapshot.js"
@@ -1642,9 +1645,9 @@ describePg("root task history Session authorization PostgreSQL serialization", (
       if (!terminalEvent) throw new Error("Opted-in Worker terminal event is missing")
       const witness = await readChronologyWitness({ userId, sessionId, turnId: fixture.turnId,
         rootTaskId: fixture.rootTaskId, boundary: "root_terminal", boundaryEventId: terminalEvent.id })
-      expect(witness).toBeDefined()
+      if (!witness) throw new Error("Opted-in Worker terminal witness is missing")
       expect(await readReleaseLocatorState(fixture)).toMatchObject({ terminalEventId: terminalEvent.id,
-        terminalWitnessEventId: witness!.eventId, terminalWitnessXid8: witness!.xid8 })
+        terminalWitnessEventId: witness.eventId, terminalWitnessXid8: witness.xid8 })
       const directoryBefore = await pool!.query<{ candidates: string; runs: string }>(`SELECT
         (SELECT COUNT(*)::text FROM "agent_root_history_eligible_candidates" WHERE "userId"=$1 AND "sessionId"=$2
           AND "sourceGeneration"=1) AS candidates,
@@ -1676,6 +1679,61 @@ describePg("root task history Session authorization PostgreSQL serialization", (
       expect(resumed.checkpoint).toMatchObject({ status: "exact", checkpoint: {
         sourceGeneration: "1", revision: "3", phase: "raw_scan_exhausted", lastExhaustedSessionId: sessionId, activeSession: null,
       } })
+
+      await setConsent(userId, true, 0)
+      const current = await createTurn(userId, await createSession(userId))
+      await setMatchingHistoryObjective(current)
+      await appendRootTurnStarted(current)
+
+      // The completed source and the current in-progress Turn are both visited by the real verifier.
+      for (const expected of [
+        { status: "advanced", phase: "raw_to_candidate", verifiedCount: 1 },
+        { status: "advanced", phase: "raw_to_candidate", verifiedCount: 1 },
+        { status: "phase_advanced", phase: "candidate_to_source", verifiedCount: 0 },
+        { status: "phase_advanced", phase: "run_integrity", verifiedCount: 1 },
+        { status: "scans_exhausted", phase: "scans_exhausted", verifiedCount: 1 },
+      ]) {
+        const step = await inLocatorHistoryTransaction(userId,
+          (client, lock) => runRootTaskHistoryEligibleVerifierStep(client, userId, lock), resumePool)
+        expect(step).toEqual(expected)
+      }
+      const ownerScope = { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }
+      const certificate = await inLocatorHistoryTransaction(userId,
+        (client, lock) => issueRootTaskHistoryEligibleCoverageCertificate(client, ownerScope, lock), resumePool)
+      expect(certificate).toEqual({ status: "exact", replayed: false, certificate: {
+        ...ownerScope, sourceGeneration: "1", producerRevision: "3", verifierRevision: "6",
+      } })
+
+      const readBoth = () => inLocatorHistoryTransaction(userId, async (client, lock) => {
+        const result = await withRootTaskHistorySessionAuthorization(client, workerInput(current),
+          async (authorizedClient, _authorization, allowed) => {
+            if (!allowed) throw new Error("Certified history fixture lacks history consent")
+            const input: RootTaskHistoryFenceInput = {
+              lease: current.lease, rootTaskId: current.rootTaskId, rootAttemptCount: 1, stepId: current.stepId,
+              now: new Date(), crossSessionRootTaskHistoryEnabled: true,
+            }
+            const fence = await readRootTaskHistoryFence(authorizedClient, input)
+            if (!fence?.currentStartWitness) throw new Error("Certified history fixture lacks a witnessed current start")
+            return {
+              currentStart: fence.currentStartWitness,
+              canonical: await readRootTaskHistoryCandidates(authorizedClient, input, fence),
+              certified: await readRootTaskHistoryCertifiedCandidates(authorizedClient, input, lock),
+            }
+          })
+        return result.workResult
+      }, resumePool)
+
+      const receipt = await pool!.query<{ sequence: string }>(`SELECT "sequence"::text AS "sequence" FROM "agent_events"
+        WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "taskId"=$4 AND "type"='turn.completed'`,
+      [terminalEvent.id, sessionId, fixture.turnId, fixture.rootTaskId])
+      if (receipt.rows.length !== 1 || !receipt.rows[0]?.sequence) throw new Error("Certified history fixture lacks a terminal sequence")
+      const beforeDelete = await readBoth()
+      expect(BigInt(witness.xid8)).toBeLessThan(BigInt(beforeDelete.currentStart.xid8))
+      expect(beforeDelete.canonical).toEqual([{
+        sessionId, turnId: fixture.turnId, rootTaskId: fixture.rootTaskId, terminalEventId: terminalEvent.id,
+        terminalSequence: BigInt(receipt.rows[0].sequence), terminalWitnessEventId: witness.eventId, terminalXid8: witness.xid8,
+      }])
+      expect(beforeDelete.certified).toEqual({ status: "exact", candidates: beforeDelete.canonical })
 
       const ownerLocked = deferred<{ pid: number }>(), releaseOwner = deferred<void>()
       let held: Promise<unknown> | undefined, deletion: Promise<number> | undefined
@@ -1716,14 +1774,26 @@ describePg("root task history Session authorization PostgreSQL serialization", (
       [userId, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, sessionId])
       expect(afterDelete.rows[0]).toEqual({ generation: "2", sessions: "0", candidates: "0", runs: "0" })
 
+      expect(await readBoth()).toEqual({
+        currentStart: beforeDelete.currentStart, canonical: [], certified: { status: "unavailable" },
+      })
+
       const restarted = await inLocatorHistoryTransaction(userId, async (client, lock) => ({
         step: await runRootTaskHistoryEligibleCoverageStep(client, userId, lock),
-        checkpoint: await readRootTaskHistoryEligibleCoverageCheckpoint(client,
-          { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock),
+        checkpoint: await readRootTaskHistoryEligibleCoverageCheckpoint(client, ownerScope, lock),
       }), resumePool)
-      expect(restarted.step).toEqual({ status: "raw_scan_exhausted", scanned: 0, inserted: 0, exact: 0, ineligible: 0 })
+      expect(restarted.step).toEqual({ status: "advanced", scanned: 1, inserted: 0, exact: 0, ineligible: 1 })
       expect(restarted.checkpoint).toMatchObject({ status: "exact", checkpoint: {
-        sourceGeneration: "2", revision: "5", phase: "raw_scan_exhausted", lastExhaustedSessionId: null, activeSession: null,
+        sourceGeneration: "2", revision: "5", phase: "session_scan", lastExhaustedSessionId: current.sessionId, activeSession: null,
+      } })
+
+      const exhausted = await inLocatorHistoryTransaction(userId, async (client, lock) => ({
+        step: await runRootTaskHistoryEligibleCoverageStep(client, userId, lock),
+        checkpoint: await readRootTaskHistoryEligibleCoverageCheckpoint(client, ownerScope, lock),
+      }), resumePool)
+      expect(exhausted.step).toEqual({ status: "raw_scan_exhausted", scanned: 0, inserted: 0, exact: 0, ineligible: 0 })
+      expect(exhausted.checkpoint).toMatchObject({ status: "exact", checkpoint: {
+        sourceGeneration: "2", revision: "6", phase: "raw_scan_exhausted", lastExhaustedSessionId: current.sessionId, activeSession: null,
       } })
     } finally {
       await Promise.all([firstPool.end(), resumePool.end()])
