@@ -88,6 +88,25 @@ describe('AgentSupervisorPanel selected evidence', () => {
     expect(renderToStaticMarkup(<AgentSupervisorPanel sessionId={null} timeline={timeline} />)).toBe('')
   })
 
+  it('restores the exact waiting Root details from the authenticated current Turn and task rows', () => {
+    const activeTurn = { id: 'turn-waiting', sessionId: 'session-1', source: 'user', goal: 'Find current roles',
+      status: 'waiting_for_dependency', revision: 6, activeStepId: null, finalItemId: null, createdAt: '2026-10-27T11:58:00.000Z', updatedAt: '2026-10-27T11:58:00.000Z', completedAt: null }
+    supervisorApi.responses.set('/api/agent/sessions/session-1/turns?limit=100', { data: {
+      turns: [activeTurn], projection: { activeTurnId: activeTurn.id, activeTurn: { id: activeTurn.id, status: activeTurn.status, revision: activeTurn.revision } },
+    }, loading: false, error: null, refetch: vi.fn() })
+    supervisorApi.responses.set('/api/agent/sessions/session-1/tasks?limit=100', { data: { tasks: [
+      { id: 'root-waiting', sessionId: 'session-1', turnId: activeTurn.id, rootTaskId: 'root-waiting', parentTaskId: null,
+        role: 'orchestrator', taskType: 'root', status: 'waiting', goal: 'Find current roles', hasResult: false, updatedAt: '2026-10-27T11:59:00.000Z' },
+      { id: 'child-waiting', sessionId: 'session-1', turnId: activeTurn.id, rootTaskId: 'root-waiting', parentTaskId: 'root-waiting',
+        role: 'scout', taskType: 'job_discovery', status: 'waiting', goal: 'Find roles', hasResult: false },
+    ] }, loading: false, error: null, refetch: vi.fn() })
+
+    const html = renderToStaticMarkup(<AgentSupervisorPanel sessionId="session-1" timeline={pendingApprovalTimeline()} />)
+    expect(html).toContain('aria-current="true"')
+    expect(html).toContain('Find current roles')
+    expect(html).toContain('data-agent-task-wait-details="true"')
+  })
+
   it('passes the scoped current Turn projection to question lookup without adding it to the tree', () => {
     const pageTurns = Array.from({ length: 100 }, (_, index) => ({
       id: `turn-${index}`, sessionId: 'session-1', source: 'user', goal: `Goal ${index}`, status: 'completed', revision: 1,
