@@ -72,7 +72,8 @@ type ScheduledPrepareDiagnosticStage = "fixture_seed" | "fixture_inputs" | "anal
   | "continuation_enqueue" | "continuation_first_delivery" | "continuation_retry"
   | "prepare_candidate" | "prepare_initial_wait" | "choice_wait_create" | "choice_answer"
   | "wakeup_resume" | "resume_bridge" | "route_handoff" | "prepare_resume_admission"
-  | "prepare_task_admission" | "prepare_dispatch" | "prepare_worker_ready"
+  | "prepare_task_admission" | "prepare_dispatch" | "prepare_dispatch_imports"
+  | "prepare_queue_ready" | "prepare_outbox_dispatch" | "prepare_queue_job_read" | "prepare_worker_ready"
   | "prepare_child_executor"
   | "prepare_tool_model" | "prepare_tool_result_model" | "prepare_resume_model" | "prepare_cover_letter_model"
   | "prepare_material_started" | "prepare_cancel_dispatch" | "prepare_completion"
@@ -1362,10 +1363,12 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
         .rejects.toMatchObject({ code: "scheduled_prepare_graph_mismatch" })
 
       scheduledPreparePhase(scenario.mode, "prepare_dispatch", "start")
+      scheduledPreparePhase(scenario.mode, "prepare_dispatch_imports", "start")
       const [childRuntime, childStore, childManager, childRunner, childQueue, dispatchIdentity] = await Promise.all([
         import("./production-child-runtime.js"), import("./pg-store.js"), import("./manager.js"),
         import("../../queue/subagent-pause-dispatch.js"), import("../../queue/subagent-queue.js"), import("./dispatch-identity.js"),
       ])
+      scheduledPreparePhase(scenario.mode, "prepare_dispatch_imports", "pass")
       const profile: ModelAdapter["profile"] = {
         provider: "fixture", model: "scheduled-prepare-integration", nativeTools: true, structuredOutput: true, streaming: true,
         continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: false, supportsReasoningSummary: false,
@@ -1440,11 +1443,17 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       const executor = childRuntime.createProductionChildExecutor({ pool: pool!, authorizeUsage, modelRuntimeFactory })
       const manager = new childManager.AgentTreeManager(new childStore.PgSubagentTaskStore(pool!))
       prepareManager = manager
+      scheduledPreparePhase(scenario.mode, "prepare_queue_ready", "start")
       await prepareQueue.waitUntilReady()
+      scheduledPreparePhase(scenario.mode, "prepare_queue_ready", "pass")
+      scheduledPreparePhase(scenario.mode, "prepare_outbox_dispatch", "start")
       await childQueue.dispatchPendingSubagentOutbox(pool as never, prepareQueue, 10)
+      scheduledPreparePhase(scenario.mode, "prepare_outbox_dispatch", "pass")
+      scheduledPreparePhase(scenario.mode, "prepare_queue_job_read", "start")
       const prepareQueueJobId = childQueue.subagentJobId(prepareTaskId)
       const queuedPrepare = await prepareQueue.getJob(prepareQueueJobId)
       expect(queuedPrepare?.data).toEqual({ taskId: prepareTaskId, sessionId: value.sessionId, rootTaskId: value.rootTaskId, ownerId: expect.any(String) })
+      scheduledPreparePhase(scenario.mode, "prepare_queue_job_read", "pass")
       scheduledPreparePhase(scenario.mode, "prepare_dispatch", "pass")
       prepareWorker = new Worker<SubagentJobPayload, unknown>(prepareQueueName, async job => {
         const identity = dispatchIdentity.parseSubagentDispatchJobId(job.id, job.data.taskId)
