@@ -14,7 +14,7 @@ import { assertTerminalPlanningRootHasNoUnresolvedSteering } from "../subagents/
 import { updateRootObjectiveHistoryProjection } from "../context/objective-history-projection.js"
 import { STEERING_MARKER_EVENT_TYPE, parseSteeringMarkerPayload, type SteeringMarkerPayload } from "../context/steering-marker.js"
 import { acquireRootTaskHistoryChronologyLock } from "../context/root-task-history-chronology-witness.js"
-import { persistSuccessfulRootTerminalHistory, type TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
+import { persistSuccessfulRootTerminalHistory, prepareSuccessfulRootTerminalMaintenance, type TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 
 type Pool = Pick<pg.Pool, "connect">
 type Client = pg.PoolClient
@@ -146,7 +146,7 @@ export async function commitTurnTerminal(pool: Pool, input: TerminalInput, final
   const owner = input.owner
   if (owner.taskId !== owner.rootTaskId) throw conflict(`root task ${owner.taskId}`)
   return transaction(pool, owner.userId, async client => {
-    const chronologyLock = await acquireRootTaskHistoryChronologyLock(client, owner.userId)
+    const chronologyLock = await acquireRootTaskHistoryChronologyLock(client, owner.userId); const terminalMaintenance = await prepareSuccessfulRootTerminalMaintenance(client, owner, chronologyLock, locatorOptions)
     const session = await client.query<Row>(`SELECT "id" FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2 AND "status" NOT IN ('aborted', 'archived') FOR UPDATE`, [owner.sessionId, owner.userId])
     if (!session.rows[0]) throw conflict(`session ${owner.sessionId}`)
     const turn = await client.query<Row>(`SELECT turn."id", turn."status", turn."finalResponse", turn."source", turn."executionMode", turn."input" FROM "agent_turns" AS turn
@@ -244,7 +244,7 @@ export async function commitTurnTerminal(pool: Pool, input: TerminalInput, final
         await promoteFollowUp(client, owner, turnRow.source, turnRow.input, pendingFollowUp, pendingFollowUpBudget, input.now)
       }
     }
-    if (!await persistSuccessfulRootTerminalHistory(client, owner, saved.at(-1), chronologyLock, committed, locatorOptions)) throw conflict(`terminal objective history ${owner.turnId}`)
+    if (!await persistSuccessfulRootTerminalHistory(client, owner, saved.at(-1), chronologyLock, committed, locatorOptions, terminalMaintenance)) throw conflict(`terminal objective history ${owner.turnId}`)
     return { status: "completed", finalItemId: input.finalItemId, events: saved }
   }, Boolean(finalizationGuard))
 }
