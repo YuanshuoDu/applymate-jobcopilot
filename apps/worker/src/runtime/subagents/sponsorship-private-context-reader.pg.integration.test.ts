@@ -452,7 +452,7 @@ async function executeSponsorshipAuditor(pool: Pool, input: Readonly<{ taskId: s
   } finally { await manager.shutdown() }
 }
 
-async function startFixtureScoutGraph(db: Pool, value: Fixture, scoutCount = value.jobIds.length) {
+async function startFixtureScoutGraph(db: Pool, value: Fixture, scoutCount: 1 | 2 = value.jobIds.length) {
   const turnLease = await claimTurnLease(db, { turnId: value.turnId, sessionId: value.sessionId, ownerId: value.ownerId }, new Date(), 300_000)
   const rootStore = createPgRootTaskStore(db)
   const root = await rootStore.ensure({ lease: turnLease, goal: "Check saved job sponsorship evidence",
