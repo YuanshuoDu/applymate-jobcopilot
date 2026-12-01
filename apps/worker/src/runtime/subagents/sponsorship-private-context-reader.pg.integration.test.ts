@@ -417,17 +417,31 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       await assertPersistedJobSourceProof({ pool: db, value, rootTaskId: root.id, child, stepId: step.id,
         jobId: value.jobIds[index]!, receipt: persistedReceipt })
       if (mode === "any" && index === 0) {
-        const archive = persistedReceipt?.result.output as { $ref?: unknown; sizeBytes?: unknown; sha256?: unknown } | undefined
+        const receipt = persistedReceipt
+        if (!receipt) throw new Error("Fixture jobs.get did not persist its result item identity")
+        const storedResultRows = await db.query<{ status: string; revision: number; content: unknown }>(`SELECT "status", "revision", "content"
+          FROM "agent_items" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "stepId" = $5
+            AND "type" = 'tool_result' AND "status" = 'completed' AND "phase" IS NULL AND "revision" = $6`,
+        [receipt.resultItem.id, value.sessionId, value.turnId, child.id, step.id, receipt.resultItem.revision])
+        expect(storedResultRows.rows).toHaveLength(1)
+        expect(storedResultRows.rows[0]).toMatchObject({ status: "completed", revision: receipt.resultItem.revision })
+        const storedContent = storedResultRows.rows[0]!.content as { toolCallId?: unknown; output?: unknown; errorCode?: unknown }
+        expect(storedContent.toolCallId).toBe(receipt.toolCallId)
+        expect(storedContent.errorCode).toBeNull()
+        const archive = storedContent.output as { $ref?: unknown; sizeBytes?: unknown; sha256?: unknown } | undefined
+        expect(Object.keys(archive ?? {}).sort()).toEqual(["$ref", "sha256", "sizeBytes"])
         expect(typeof archive?.$ref === "string" && Number(archive.sizeBytes) > 8 * 1024
           && typeof archive.sha256 === "string" && /^[a-f0-9]{64}$/.test(archive.sha256)).toBe(true)
         if (typeof archive?.$ref !== "string") throw new Error("Fixture review jobs.get did not archive its result")
         const archiveRows = await db.query<{ userId: string; sessionId: string; turnId: string; stepId: string; taskId: string;
-          toolCallId: string; byteCount: number; sanitizedJson: unknown }>(`SELECT "userId", "sessionId", "turnId", "stepId", "taskId",
-            "toolCallId", "byteCount", "sanitizedJson" FROM "agent_tool_result_references" WHERE "id" = $1`, [archive.$ref])
+          toolCallId: string; sha256: string; byteCount: number; sanitizedJson: unknown }>(`SELECT "userId", "sessionId", "turnId", "stepId", "taskId",
+            "toolCallId", "sha256", "byteCount", "sanitizedJson" FROM "agent_tool_result_references"
+          WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3 AND "turnId" = $4 AND "stepId" = $5 AND "taskId" = $6 AND "toolCallId" = $7`,
+        [archive.$ref, value.userId, value.sessionId, value.turnId, step.id, child.id, receipt.toolCallId])
         expect(archiveRows.rows).toHaveLength(1)
         const archived = archiveRows.rows[0]!
         expect(archived).toMatchObject({ userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
-          stepId: step.id, taskId: child.id, toolCallId: persistedReceipt!.toolCallId })
+          stepId: step.id, taskId: child.id, toolCallId: receipt.toolCallId, sha256: archive.sha256 })
         expect(archived.byteCount).toBeGreaterThan(8 * 1024)
         expect(archived.byteCount).toBe(Number(archive.sizeBytes))
         const archivedJob = (archived.sanitizedJson as { job?: { id?: unknown; description?: unknown } }).job
