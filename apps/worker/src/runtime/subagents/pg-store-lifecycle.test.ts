@@ -14,6 +14,14 @@ import { TASK_GRAPH_TEMPLATES } from "./task-graph-template-definitions.js"
 import { parseTaskGraphVerificationReport, taskGraphVerificationReportMatchesStatus } from "./task-graph-command-port.js"
 import { parseScheduledAuditTaskEnvelope, SCHEDULED_AUDIT_ROLE, SCHEDULED_AUDIT_TASK_TYPE, SCHEDULED_AUDIT_TEMPLATE_ID } from "./scheduled-audit-contract.js"
 
+const { isTrustedWorkerBudgetDenial } = vi.hoisted(() => ({
+  isTrustedWorkerBudgetDenial: vi.fn<(value: unknown) => boolean>(() => false),
+}))
+vi.mock("../../queue/ai-usage-bridge.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../queue/ai-usage-bridge.js")>(),
+  isTrustedWorkerBudgetDenial,
+}))
+
 function taskRow(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     id: "task-1", userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "task-1", parentTaskId: null,
@@ -522,15 +530,17 @@ describe("subagent PostgreSQL lifecycle helpers", () => {
     } finally { prepare.mockRestore() }
   })
 
-  it("persists the owned Scout budget denial with the independent unverified report", async () => {
+  it("persists a trusted Scout denial and falls back for an unmarked result with the same code and shape", async () => {
     const { graph } = typedFailureGraph("scout")
     const prepare = vi.spyOn(taskGraphLifecycle, "prepareGraphTransition").mockResolvedValue(graph as never)
     const execution = { status: "failed", stepCount: 1, toolCallCount: 0, finalItemId: "child-final" }
+    const finishInput = {
+      taskId: "child-1", sessionId: "session-1", ownerId: "worker-1", attemptCount: 2, status: "failed",
+      retry: false, taskRole: "scout", taskType: "job_discovery", failureReason: "output_budget_exhausted", result: execution,
+    }
+    isTrustedWorkerBudgetDenial.mockImplementation(value => value === execution)
     try {
-      const finish = await prepareTaskGraphFinish({ query: vi.fn() } as never, {
-        taskId: "child-1", sessionId: "session-1", ownerId: "worker-1", attemptCount: 2, status: "failed",
-        retry: false, taskRole: "scout", taskType: "job_discovery", failureReason: "output_budget_exhausted", result: execution,
-      })
+      const finish = await prepareTaskGraphFinish({ query: vi.fn() } as never, finishInput)
       expect(finish).toMatchObject({ status: "failed", failureReason: "output_budget_exhausted", result: execution })
       expect(prepare).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({
         type: "task.failed", attemptCount: 2, failureReason: "output_budget_exhausted",
@@ -539,7 +549,14 @@ describe("subagent PostgreSQL lifecycle helpers", () => {
       const report = parseTaskGraphVerificationReport(stored.taskGraphVerificationReport, ["output-count"])
       expect(report).toMatchObject({ status: "unverified", reasonCode: "result_invalid", resultDigest: null, evidenceDigest: null })
       expect(report && taskGraphVerificationReportMatchesStatus(report, "completed")).toBe(false)
-    } finally { prepare.mockRestore() }
+
+      const plain = await prepareTaskGraphFinish({ query: vi.fn() } as never, { ...finishInput, result: { ...execution } })
+      expect(plain).toMatchObject({ status: "failed", failureReason: "task_graph_verification_unverified",
+        result: { taskGraphVerificationReport: report } })
+      expect(prepare).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({
+        type: "task.failed", attemptCount: 2, failureReason: "task_graph_verification_unverified",
+      }))
+    } finally { isTrustedWorkerBudgetDenial.mockReset(); prepare.mockRestore() }
   })
 
   it("keeps ineligible budget stops on their existing finish paths", async () => {
@@ -550,6 +567,7 @@ describe("subagent PostgreSQL lifecycle helpers", () => {
       taskId: "child-1", sessionId: "session-1", ownerId: "worker-1", attemptCount: 2, status: "failed",
       retry: false, taskRole: "scout", taskType: "job_discovery", failureReason: "output_budget_exhausted", result: execution,
     }
+    isTrustedWorkerBudgetDenial.mockReturnValue(true)
     try {
       for (const ineligible of [
         { ownerId: undefined }, { taskRole: "analyst" }, { taskType: "research" }, { result: null },
@@ -563,7 +581,7 @@ describe("subagent PostgreSQL lifecycle helpers", () => {
       expect(retrying).toMatchObject({ status: "queued", result: execution })
       expect(retrying.result).not.toHaveProperty("taskGraphVerificationReport")
       expect(prepare).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ type: "task.retrying" }))
-    } finally { prepare.mockRestore() }
+    } finally { isTrustedWorkerBudgetDenial.mockReset(); prepare.mockRestore() }
   })
 
   it("keeps the generic contract-invalid report for a legacy-unverified graph node", async () => {

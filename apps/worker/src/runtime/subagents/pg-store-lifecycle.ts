@@ -1,4 +1,5 @@
 import type pg from "pg"
+import { isTrustedWorkerBudgetDenial } from "../../queue/ai-usage-bridge.js"
 import { verifyTaskGraphNodeEvidence } from "./task-graph-pg-verification.js"
 import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport, taskGraphVerificationReportMatchesStatus } from "./task-graph-command-port.js"
 import type { TaskGraphVerificationReport } from "./task-graph-verification-report.js"
@@ -114,6 +115,7 @@ export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { tas
         && !input.retry && Boolean(input.ownerId?.trim()) && !graph.duplicate
         && input.taskRole === "scout" && input.taskType === "job_discovery" && isOrdinaryBudgetScoutNode(node)
         && isSharedOutputBudgetDeniedScoutResult(input.result, input.attemptCount, false)
+        && isTrustedWorkerBudgetDenial(input.result)
       const failureReason = preserveResumeFailure ? resumeFailureReason
         : preserveScoutBudgetDenial ? SCOUT_SHARED_OUTPUT_BUDGET_DENIAL : "task_graph_verification_unverified"
       graph = await prepareGraphTransition(client, { taskId: input.taskId, sessionId: input.sessionId, type: "task.failed", attemptCount: input.attemptCount, failureReason })
