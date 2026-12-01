@@ -184,10 +184,10 @@ describe("reviewed approval wakeup availability redaction contract", () => {
 
     const missing = redactWakeup({ ...wakeupPayload, answerAvailable: undefined })
     expect(missing).not.toHaveProperty("answerAvailable")
-    const privateData = redactWakeup({ ...wakeupPayload, answer: "private answer", sourceText: "private source" })
+    const privateData = redactWakeup({ ...wakeupPayload, answer: "private answer", rawText: "private source" })
     expect(privateData.answerAvailable).toBe("[REDACTED]")
     expect(privateData.answer).toBe("[REDACTED]")
-    expect(privateData.sourceText).toBe("[REDACTED]")
+    expect(privateData.rawText).toBe("[REDACTED]")
   })
 })
 
