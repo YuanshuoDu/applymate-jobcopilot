@@ -1,4 +1,5 @@
 import type pg from "pg"
+import { isTrustedWorkerBudgetDenial } from "../../queue/ai-usage-bridge.js"
 import { verifyTaskGraphNodeEvidence } from "./task-graph-pg-verification.js"
 import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport, taskGraphVerificationReportMatchesStatus } from "./task-graph-command-port.js"
 import type { TaskGraphVerificationReport } from "./task-graph-verification-report.js"
@@ -17,6 +18,7 @@ import { SCHEDULED_AUDIT_ROLE, SCHEDULED_AUDIT_TASK_TYPE, SCHEDULED_AUDIT_TEMPLA
 import { prepareScheduledPostGateFinish } from "./pg-scheduled-post-gate-lifecycle.js"
 import { plainObject, stripNonterminalDiscoveryRecovery, stripTaskGraphMetadata, taskGraphVerificationResult, unverifiedFailureReport } from "./pg-store-lifecycle-result.js"
 import { interruptMatchingInSession, type SubagentInterruptSelector } from "./pg-store-subtree-interrupt.js"
+import { isOrdinaryBudgetScoutNode, isSharedOutputBudgetDeniedScoutResult, SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "./durable-wait-historical-failure-proof.js"
 export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { taskId: string; sessionId: string; attemptCount: number; status: string; retry: boolean; failureReason?: string; result: unknown; ownerId?: string; taskRole?: string; taskType?: string }): Promise<{ graph: GraphTransitionPreparation; status: string; failureReason?: string; result: unknown; reconcileDependents?: boolean }> {
   const safeInputResult = stripTaskGraphMetadata(input.result)
   const finalizedResult = (value: unknown, status: string): unknown => stripNonterminalDiscoveryRecovery(value, status, input.retry)
@@ -109,7 +111,13 @@ export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { tas
           || node.templateId === "analyst" && input.taskRole === "analyst" && input.taskType === "job_analysis")
       const preserveResumeFailure = !input.retry && (input.result === null || input.result === undefined)
         && fixedTypedResumeNode && resumeFailureReason !== undefined
-      const failureReason = preserveResumeFailure ? resumeFailureReason : "task_graph_verification_unverified"
+      const preserveScoutBudgetDenial = input.failureReason === SCOUT_SHARED_OUTPUT_BUDGET_DENIAL
+        && !input.retry && Boolean(input.ownerId?.trim()) && !graph.duplicate
+        && input.taskRole === "scout" && input.taskType === "job_discovery" && isOrdinaryBudgetScoutNode(node)
+        && isSharedOutputBudgetDeniedScoutResult(input.result, input.attemptCount, false)
+        && isTrustedWorkerBudgetDenial(input.result)
+      const failureReason = preserveResumeFailure ? resumeFailureReason
+        : preserveScoutBudgetDenial ? SCOUT_SHARED_OUTPUT_BUDGET_DENIAL : "task_graph_verification_unverified"
       graph = await prepareGraphTransition(client, { taskId: input.taskId, sessionId: input.sessionId, type: "task.failed", attemptCount: input.attemptCount, failureReason })
       return { graph, status: input.status, failureReason, result: finalizedResult(taskGraphVerificationResult(safeInputResult, report, undefined, null), input.status) }
     }
