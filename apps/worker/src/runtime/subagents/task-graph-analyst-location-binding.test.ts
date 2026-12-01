@@ -141,12 +141,65 @@ function originalProposal() {
         taskId: owner.rootTaskId, type: "task_graph", revision: plan.resultingRevision, stepId: plan.stepId, content: after } } }
 }
 
-function readBackClient(rows: unknown[], origin = [originalProposal()]) {
+function readBackClient(rows: unknown[], origin: readonly unknown[] = [originalProposal()]) {
   const query = vi.fn().mockResolvedValueOnce({ rows: origin }).mockResolvedValueOnce({ rows })
   return { query, client: { query } as unknown as Queryable }
 }
 
+function ineligibleLegacyProposal() {
+  const original = originalProposal()
+  return { ...original, eligible: false, causationId: null,
+    payload: { ...original.payload, item: { ...original.payload.item, stepId: null } } }
+}
+
 describe("readObjectiveAnalystLocationPlanBinding", () => {
+  it("keeps an owned ineligible Turn ordinary with a no-Step proposal or no proposal", async () => {
+    for (const proposal of [ineligibleLegacyProposal(), { eligible: false, id: null }]) {
+      const { client, query } = readBackClient([], [proposal])
+      await expect(readObjectiveAnalystLocationPlanBinding(client, owner, currentGraph, analystNode)).resolves.toEqual({ kind: "absent" })
+      expect(query).toHaveBeenCalledTimes(2)
+    }
+    expect(mocks.optIn).not.toHaveBeenCalled()
+    expect(mocks.revalidate).not.toHaveBeenCalled()
+  })
+
+  it("rejects a private binding on an ineligible Turn whether exact or mismatched", async () => {
+    const row = await persistedRow(), proposal = ineligibleLegacyProposal()
+    for (const stored of [row, { ...row, causationId: "another-proposal" }]) {
+      const { client } = readBackClient([stored], [proposal])
+      await expect(readObjectiveAnalystLocationPlanBinding(client, owner, currentGraph, analystNode)).resolves.toEqual({ kind: "invalid" })
+    }
+    expect(mocks.optIn).not.toHaveBeenCalled()
+    expect(mocks.revalidate).not.toHaveBeenCalled()
+  })
+
+  it("rejects a missing eligible Plan whether or not its binding remains", async () => {
+    const row = await persistedRow()
+    for (const rows of [[row], []]) {
+      const { client } = readBackClient(rows, [{ eligible: true, id: null }])
+      await expect(readObjectiveAnalystLocationPlanBinding(client, owner, currentGraph, analystNode)).resolves.toEqual({ kind: "invalid" })
+    }
+  })
+
+  it("does not infer ordinary from missing ownership or ambiguous proposals", async () => {
+    const proposal = ineligibleLegacyProposal()
+    for (const origin of [[], [proposal, proposal]]) {
+      const { client, query } = readBackClient([], origin)
+      await expect(readObjectiveAnalystLocationPlanBinding(client, owner, currentGraph, analystNode)).resolves.toEqual({ kind: "invalid" })
+      expect(query).toHaveBeenCalledTimes(1)
+    }
+  })
+
+  it("propagates ownership and private-binding query failures", async () => {
+    const failure = new Error("database query failed"), proposal = ineligibleLegacyProposal()
+    const ownership = clientFor(), privateBinding = clientFor()
+    ownership.query.mockRejectedValueOnce(failure)
+    privateBinding.query.mockResolvedValueOnce({ rows: [proposal] }).mockRejectedValueOnce(failure)
+    for (const { client } of [ownership, privateBinding]) {
+      await expect(readObjectiveAnalystLocationPlanBinding(client, owner, currentGraph, analystNode)).rejects.toBe(failure)
+    }
+  })
+
   it("rejects changes to the immutable Analyst node after the plan revision", async () => {
     const row = await persistedRow()
     mocks.optIn.mockResolvedValue(answer.askStepId)

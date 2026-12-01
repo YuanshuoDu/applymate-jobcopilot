@@ -148,7 +148,7 @@ export async function readObjectiveAnalystLocationPlanBinding(client: Queryable,
   const [event] = result.rows
   if (result.rows.length !== 1 || !event || typeof event.eligible !== "boolean") return { kind: "invalid" }
   const stored = await readObjectiveAnalystLocationBinding(client, scope, analyst.taskId)
-  if (!event.eligible && event.id == null) return stored.kind === "absent" ? stored : { kind: "invalid" }
+  if (!event.eligible) return stored.kind === "absent" ? stored : { kind: "invalid" }
   const payload = record(event.payload), planItem = record(payload?.item), receipt = record(payload?.receipt)
   const step = planItem?.stepId
   if (!steeringReconciliationId(event.id) || !steeringReconciliationId(step) || event.causationId !== step
@@ -159,7 +159,7 @@ export async function readObjectiveAnalystLocationPlanBinding(client: Queryable,
   } catch { return { kind: "invalid" } }
   const askStep = await readObjectiveLocationOptInStep(client, { ...scope, stepId: step })
   if (askStep === undefined && stored.kind === "absent") return stored
-  if (!event.eligible || !askStep || stored.kind !== "bound" || stored.binding.answer.askStepId !== askStep || !receipt
+  if (!askStep || stored.kind !== "bound" || stored.binding.answer.askStepId !== askStep || !receipt
     || receipt.status !== "accepted" || event.type !== "item.delta" || Object.hasOwn(payload!, "observedRevision")
     || !Array.isArray(receipt.nodes) || receipt.nodes.length !== 1) return { kind: "invalid" }
   const added = record(receipt.nodes[0])
