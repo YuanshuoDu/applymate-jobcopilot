@@ -10,9 +10,9 @@ import { setTimeout as delay } from "node:timers/promises"
 import { isDeepStrictEqual } from "node:util"
 
 import { Prisma, PrismaClient } from "@prisma/client"
-import { hashApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol"
+import { hashApprovalNonce, hashApprovalScope, isApprovalHash } from "@jobcopilot/agent-protocol"
 import { bindReviewedApplicationSubmissionMaterial, canonicalJson, hashApplicationSubmissionMaterial, hashReviewedApplicationMaterialProof, isApplicationSubmissionManifest,
-  parseReviewedApplicationFillBrowserStartEvent, REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA } from "@jobcopilot/shared"
+  matchesApplyTaskSubmitPayload, parseReviewedApplicationFillBrowserStartEvent, REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, type ApplyTaskSubmitIdentity } from "@jobcopilot/shared"
 import { SignJWT } from "jose"
 import { NextRequest } from "next/server"
 import { afterAll, beforeAll, describe, expect, it, onTestFailed, vi } from "vitest"
@@ -1074,6 +1074,66 @@ function reviewedWakeupJobFailure(reason: unknown): string | null {
   return "other"
 }
 
+type ReviewedPreIntentSubmitOutbox = {
+  id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: unknown
+}
+
+async function matchesReviewedPreIntentSubmitOutbox(
+  row: ReviewedPreIntentSubmitOutbox, identity: ApplyTaskSubmitIdentity, workerTaskId: string,
+): Promise<boolean> {
+  const intent = jsonRecord(row.payload)
+  if (!intent || !isApprovalHash(identity.constraintHash) || !matchesApplyTaskSubmitPayload(intent.submitPayload, identity)) return false
+  const { applyUrl, personaId, resumePath, coverLetterPath, dryRun } = intent.submitPayload
+  const { createSubmitIntent } = await import("@/lib/apply-queue-client")
+  const expected = createSubmitIntent({
+    ...identity, operation: "submit", applyUrl, personaId, resumePath,
+    ...(coverLetterPath === undefined ? {} : { coverLetterPath }),
+    ...(dryRun === undefined ? {} : { dryRun }),
+  })
+  return row.id === expected.id && row.topic === expected.topic && row.aggregateId === expected.aggregateId
+    && row.idempotencyKey === expected.idempotencyKey && workerTaskId === expected.payload.workerTaskId
+    && isDeepStrictEqual(intent, expected.payload)
+}
+
+describe("ApplicationTask pre-intent cleanup submission identity", () => {
+  it("accepts the production submit outbox and rejects mismatched scope, operation or identity", async () => {
+    const { createSubmitIntent } = await import("@/lib/apply-queue-client")
+    const identity: ApplyTaskSubmitIdentity = {
+      userId: "owner", sessionId: "session", jobId: "job", applicationTaskId: "task",
+      fillTurnId: "originating-turn", receiptId: "approved-receipt", constraintHash: "a".repeat(64),
+    }
+    const row = createSubmitIntent({
+      ...identity, operation: "submit", applyUrl: "https://example.test/jobs/1", personaId: "fixture", resumePath: "",
+    })
+    const { payload } = row
+    const accepts = (candidate: ReviewedPreIntentSubmitOutbox, workerTaskId = payload.workerTaskId) =>
+      matchesReviewedPreIntentSubmitOutbox(candidate, identity, workerTaskId)
+
+    expect(await accepts(row)).toBe(true)
+    for (const key of ["userId", "sessionId", "jobId", "applicationTaskId", "fillTurnId", "receiptId", "constraintHash"] as const) {
+      const wrong = key === "constraintHash" ? "b".repeat(64) : "other"
+      expect(await accepts({ ...row, payload: { ...payload, [key]: wrong } }), key).toBe(false)
+      expect(await accepts({ ...row, payload: { ...payload, submitPayload: { ...payload.submitPayload, [key]: wrong } } }), key).toBe(false)
+    }
+    const wrongIdentity = { ...identity, constraintHash: "b".repeat(64) }
+    const wrongApprovedScope = createSubmitIntent({ ...payload.submitPayload, ...wrongIdentity })
+    expect(await accepts(wrongApprovedScope)).toBe(false)
+
+    const wrongRows = [
+      { ...row, id: "other-outbox" },
+      { ...row, aggregateId: "other-session" },
+      { ...row, topic: "other-topic" },
+      { ...row, idempotencyKey: "other-dispatch" },
+      { ...row, payload: { ...payload, workerTaskId: "other-worker-task" } },
+      { ...row, payload: { ...payload, submitPayload: { ...payload.submitPayload, operation: "fill" } } },
+      { ...row, payload: { ...payload, operation: "submit" } },
+      { ...row, payload: { ...payload, submitPayload: { ...payload.submitPayload, workerTaskId: "other-worker-task" } } },
+    ]
+    for (const incorrect of wrongRows) expect(await accepts(incorrect)).toBe(false)
+    expect(await accepts(row, "other-worker-task")).toBe(false)
+  })
+})
+
 describe("ApplicationTask exact wakeup job diagnostic", () => {
   it("uses fixed categories without exposing job failure text", () => {
     expect(reviewedWakeupJobFailure(undefined)).toBeNull()
@@ -2007,7 +2067,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       testDb.applicationTask.findFirst({ where: scope, select: { id: true, workerTaskId: true, fillTurnId: true } }),
       testDb.agentTurn.findMany({ where: { userId, sessionId }, select: { id: true } }),
       testDb.subAgentTask.findMany({ where: { sessionId, session: { userId } }, select: { id: true } }),
-      testDb.agentOutbox.findMany({ where: { aggregateId: sessionId }, select: { id: true, topic: true, payload: true } }),
+      testDb.agentOutbox.findMany({ where: { aggregateId: sessionId }, select: { id: true, topic: true, aggregateId: true, idempotencyKey: true, payload: true } }),
       testDb.submissionAttempt.count({ where: { OR: [{ userId, jobId }, ...(fill ? [{ receiptId: fill.approvalId }] : [])] } }),
     ])
     if (session ? session.userId !== userId || session.source !== "application_full_loop"
@@ -2016,14 +2076,18 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       throw new Error("reviewed_pre_intent_cleanup_task_unbound")
     }
     if (attempts !== 0) throw new Error("reviewed_pre_intent_cleanup_submission_present")
-    for (const { topic, payload } of outboxes) {
-      if (topic !== "application.submit.dispatch") continue
-      const intent = jsonRecord(payload)
-      if (!fill || !task?.workerTaskId || intent?.userId !== userId || intent.sessionId !== sessionId || intent.jobId !== jobId
-        || intent.applicationTaskId !== task.id || intent.fillTurnId !== fill.fillTurnId || intent.receiptId !== fill.approvalId
-        || intent.workerTaskId !== task.workerTaskId || intent.operation !== "submit") {
-        throw new Error("reviewed_pre_intent_cleanup_intent_unbound")
-      }
+    const submitOutboxes = outboxes.filter(row => row.topic === "application.submit.dispatch")
+    if (submitOutboxes.length) {
+      if (submitOutboxes.length !== 1 || !fill || !task?.workerTaskId) throw new Error("reviewed_pre_intent_cleanup_intent_unbound")
+      const approval = await testDb.agentApproval.findFirst({
+        where: { id: fill.approvalId, userId, sessionId, jobId, taskId: task.id, turnId: fill.fillTurnId,
+          type: "submit_application", status: "approved", decidedAt: { not: null }, consumedAt: null },
+        select: { scopeHash: true },
+      })
+      if (!approval?.scopeHash || !await matchesReviewedPreIntentSubmitOutbox(submitOutboxes[0]!, {
+        userId, sessionId, jobId, applicationTaskId: task.id, fillTurnId: fill.fillTurnId,
+        receiptId: fill.approvalId, constraintHash: approval.scopeHash,
+      }, task.workerTaskId)) throw new Error("reviewed_pre_intent_cleanup_intent_unbound")
     }
 
     const deadline = Date.now() + 20_000
