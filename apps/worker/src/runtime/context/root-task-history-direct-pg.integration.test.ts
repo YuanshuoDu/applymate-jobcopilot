@@ -50,16 +50,31 @@ type RootHistoryDiagnosticFailure = "lock_timeout" | "statement_cancelled" | "cl
 type RootHistoryDiagnosticLeaseReporter = (cancel: (() => void) | undefined) => void
 const ROOT_HISTORY_DIAGNOSTIC_ABORT = new Error("root_history_diagnostic_client_discarded")
 const MAX_ROOT_HISTORY_DIAGNOSTIC_EVENTS = 64
-let rootHistoryDiagnosticEventCount = 0
+// Reserve timeout, wrapped-load completion, and each of the three bounded failure sites.
+const ROOT_HISTORY_DIAGNOSTIC_TERMINAL_RESERVE = 5
+type RootHistoryDiagnosticEvent = "start" | "pass" | "near_timeout" | "failure"
+type RootHistoryDiagnosticBudget = { count: number }
+const rootHistoryDiagnosticBudget: RootHistoryDiagnosticBudget = { count: 0 }
+
+function reserveRootHistoryDiagnosticEvent(
+  budget: RootHistoryDiagnosticBudget,
+  event: RootHistoryDiagnosticEvent,
+  stage: RootHistoryDiagnosticStage,
+): boolean {
+  const terminal = event === "near_timeout" || event === "failure" || (event === "pass" && stage === "wrapped_store_load")
+  const limit = terminal ? MAX_ROOT_HISTORY_DIAGNOSTIC_EVENTS
+    : MAX_ROOT_HISTORY_DIAGNOSTIC_EVENTS - ROOT_HISTORY_DIAGNOSTIC_TERMINAL_RESERVE
+  if (budget.count >= limit) return false
+  budget.count += 1
+  return true
+}
 
 function writeRootHistoryDiagnostic(
-  event: "start" | "pass" | "near_timeout" | "failure",
+  event: RootHistoryDiagnosticEvent,
   stage: RootHistoryDiagnosticStage,
   failure?: RootHistoryDiagnosticFailure,
 ): void {
-  if (rootHistoryDiagnosticEventCount >= MAX_ROOT_HISTORY_DIAGNOSTIC_EVENTS
-    && event !== "near_timeout" && event !== "failure") return
-  if (rootHistoryDiagnosticEventCount < MAX_ROOT_HISTORY_DIAGNOSTIC_EVENTS) rootHistoryDiagnosticEventCount += 1
+  if (!reserveRootHistoryDiagnosticEvent(rootHistoryDiagnosticBudget, event, stage)) return
   const kind = failure ? ` kind=${failure}` : ""
   process.stderr.write(`[root-history-pg] ${event} stage=${stage}${kind}\n`)
 }
@@ -1287,6 +1302,19 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
   }, 60_000)
 
   it("keeps full cross-session witness multiplicity across keyset pages without weakening table constraints", async () => {
+    const budget = { count: 0 }
+    for (let index = 0; index < MAX_ROOT_HISTORY_DIAGNOSTIC_EVENTS; index += 1) {
+      reserveRootHistoryDiagnosticEvent(budget, "start", "wrapped_other_query")
+    }
+    expect(budget.count).toBe(MAX_ROOT_HISTORY_DIAGNOSTIC_EVENTS - ROOT_HISTORY_DIAGNOSTIC_TERMINAL_RESERVE)
+    expect(reserveRootHistoryDiagnosticEvent(budget, "pass", "wrapped_store_load")).toBe(true)
+    expect(reserveRootHistoryDiagnosticEvent(budget, "near_timeout", "wrapped_other_query")).toBe(true)
+    for (let index = 0; index < 3; index += 1) {
+      expect(reserveRootHistoryDiagnosticEvent(budget, "failure", "wrapped_other_query")).toBe(true)
+    }
+    expect(budget.count).toBe(MAX_ROOT_HISTORY_DIAGNOSTIC_EVENTS)
+    expect(reserveRootHistoryDiagnosticEvent(budget, "failure", "wrapped_other_query")).toBe(false)
+
     const input: DirectRootTaskHistoryLoadInput = { lease, rootTaskId: currentRootTaskId,
       rootAttemptCount: 2, stepId: currentStepId, now: new Date(), crossSessionRootTaskHistoryEnabled: true }
     expect(duplicateWitnessFixtureScope).toEqual([
