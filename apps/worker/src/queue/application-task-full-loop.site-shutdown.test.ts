@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process"
 import { EventEmitter } from "node:events"
 import { describe, expect, it, vi } from "vitest"
 
@@ -16,12 +17,7 @@ type SiteShutdownModule = {
     timeoutMs?: number
   }): Promise<ShutdownResult>
   waitForSiteFixtureShutdown(
-    input: {
-      setEncoding(encoding: string): void
-      on(event: "data", listener: (chunk: unknown) => void): unknown
-      off(event: "data", listener: (chunk: unknown) => void): unknown
-      pause(): void
-    },
+    input: object,
     onCommand: (line: string) => void,
     shutdown: () => Promise<ShutdownResult>,
     onFailure: (code: string) => void,
@@ -30,6 +26,14 @@ type SiteShutdownModule = {
 
 async function loadSiteShutdown(): Promise<SiteShutdownModule> {
   return vi.importActual<SiteShutdownModule>("./application-task-full-loop.site-shutdown.fixture.mjs")
+}
+
+function createInputMock() {
+  const input = Object.assign(new EventEmitter(), {
+    setEncoding: vi.fn(), pause: vi.fn(), destroy: vi.fn(),
+  })
+  input.destroy.mockImplementation(() => { input.emit("close") })
+  return input
 }
 
 describe("application full-loop site fixture shutdown", () => {
@@ -85,7 +89,7 @@ describe("application full-loop site fixture shutdown", () => {
 
   it("removes its stdin listener at shutdown and waits for cleanup", async () => {
     const { waitForSiteFixtureShutdown } = await loadSiteShutdown()
-    const input = Object.assign(new EventEmitter(), { setEncoding: vi.fn(), pause: vi.fn() })
+    const input = createInputMock()
     const commands: string[] = []
     const failures: string[] = []
     let finish: ((result: ShutdownResult) => void) | undefined
@@ -100,6 +104,7 @@ describe("application full-loop site fixture shutdown", () => {
     expect(commands).toEqual(["stats"])
     expect(input.listenerCount("data")).toBe(0)
     expect(input.pause).toHaveBeenCalledOnce()
+    expect(input.destroy).toHaveBeenCalledOnce()
     expect(shutdown).toHaveBeenCalledOnce()
     expect(failures).toEqual([])
     let settled = false
@@ -114,7 +119,7 @@ describe("application full-loop site fixture shutdown", () => {
 
   it("reports only a fixed cleanup code and resolves non-success on failure", async () => {
     const { waitForSiteFixtureShutdown } = await loadSiteShutdown()
-    const input = Object.assign(new EventEmitter(), { setEncoding: vi.fn(), pause: vi.fn() })
+    const input = createInputMock()
     const failures: string[] = []
     const pending = waitForSiteFixtureShutdown(
       input as unknown as Parameters<SiteShutdownModule["waitForSiteFixtureShutdown"]>[0],
@@ -123,5 +128,75 @@ describe("application full-loop site fixture shutdown", () => {
     input.emit("data", "shutdown\n")
     await expect(pending).resolves.toEqual({ ok: false, code: "server_close" })
     expect(failures).toEqual(["server_close"])
+  })
+
+  it("does not report success when the owned stdin cannot close", async () => {
+    const { waitForSiteFixtureShutdown } = await loadSiteShutdown()
+    const input = createInputMock()
+    input.destroy.mockImplementation(() => { throw new Error("private stdin close detail") })
+    const failures: string[] = []
+    const shutdown = vi.fn(async () => ({ ok: true as const }))
+    const pending = waitForSiteFixtureShutdown(
+      input as unknown as Parameters<SiteShutdownModule["waitForSiteFixtureShutdown"]>[0],
+      () => undefined, shutdown, code => failures.push(code),
+    )
+    input.emit("data", "shutdown\n")
+    await expect(pending).resolves.toEqual({ ok: false, code: "stdin_close" })
+    expect(shutdown).toHaveBeenCalledOnce()
+    expect(failures).toEqual(["stdin_close"])
+  })
+
+  it("exits with the parent stdin pipe still open after shutdown", async () => {
+    const moduleUrl = new URL("./application-task-full-loop.site-shutdown.fixture.mjs", import.meta.url).href
+    const probe = [
+      "import { closeSiteFixtureResources, waitForSiteFixtureShutdown } from " + JSON.stringify(moduleUrl),
+      'process.stdout.write("READY\\n")',
+      "const result = await waitForSiteFixtureShutdown(process.stdin, () => {}, () => closeSiteFixtureResources({",
+      "  servers: [{ close(callback) { setImmediate(() => callback()) }, closeAllConnections() {} }],",
+      "  heldResponses: [], socketSets: [], socketPaths: [],",
+      "}), code => { process.exitCode = 1; process.stderr.write('FIXED_FAILURE ' + code + '\\n') })",
+      'process.stdout.write(result.ok ? "CLEAN\\n" : "FAIL\\n")',
+      "if (!result.ok) process.exitCode = 1",
+    ].join("\n")
+    const child = spawn(process.execPath, ["--input-type=module", "-e", probe], {
+      stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+    })
+    let output = ""
+    child.stdout.setEncoding("utf8").on("data", chunk => { output += String(chunk) })
+    child.stderr.on("data", () => undefined)
+    child.stdin.on("error", () => undefined)
+    const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+      child.once("close", (code, signal) => resolve({ code, signal }))
+    })
+
+    let readyTimer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const ready = new Promise<void>((resolve, reject) => {
+        const check = () => {
+          if (output.includes("READY\n")) resolve()
+        }
+        child.stdout.on("data", check)
+        readyTimer = setTimeout(() => reject(new Error("site shutdown child did not become ready")), 3_000)
+      })
+      await ready
+      if (readyTimer) clearTimeout(readyTimer)
+      child.stdin.write("shutdown\n")
+      expect(child.stdin.writableEnded).toBe(false)
+      let exitTimer: ReturnType<typeof setTimeout> | undefined
+      const result = await Promise.race([
+        closed,
+        new Promise<null>(resolve => { exitTimer = setTimeout(() => resolve(null), 3_000) }),
+      ])
+      if (exitTimer) clearTimeout(exitTimer)
+      expect(result).toEqual({ code: 0, signal: null })
+      expect(output).toContain("CLEAN\n")
+      expect(child.stdin.writableEnded).toBe(false)
+    } finally {
+      if (readyTimer) clearTimeout(readyTimer)
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill()
+        await closed
+      }
+    }
   })
 })

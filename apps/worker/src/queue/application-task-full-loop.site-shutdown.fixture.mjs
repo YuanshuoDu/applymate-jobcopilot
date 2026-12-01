@@ -1,6 +1,7 @@
 import { unlink } from "node:fs/promises"
 
 const SHUTDOWN_TIMEOUT_MS = 5_000
+const INPUT_CLOSE_TIMEOUT_MS = 1_000
 
 function beginServerClose(server) {
   return new Promise(resolve => {
@@ -20,6 +21,30 @@ async function waitForCloseResults(closures, timeoutMs) {
   })
   try { return await Promise.race([settled, timeout]) }
   finally { if (timer) clearTimeout(timer) }
+}
+
+function destroyOwnedInput(input) {
+  return new Promise(resolve => {
+    let timer, settled = false, failed = false
+    const finish = closed => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      input.off("close", onClose)
+      if (closed) input.off("error", onError)
+      else input.once("close", () => input.off("error", onError))
+      resolve({ ok: closed && !failed })
+    }
+    const onClose = () => finish(true)
+    const onError = () => { failed = true }
+    input.once("close", onClose)
+    input.on("error", onError)
+    timer = setTimeout(() => finish(false), INPUT_CLOSE_TIMEOUT_MS)
+    try {
+      if (typeof input.destroy !== "function") { failed = true; finish(false); return }
+      input.destroy()
+    } catch { failed = true; finish(false) }
+  })
 }
 
 /** Close only servers and connections explicitly owned by the synthetic site fixture. */
@@ -69,12 +94,17 @@ export function waitForSiteFixtureShutdown(input, onCommand, shutdown, onFailure
         }
         input.off("data", onData)
         input.pause()
-        void Promise.resolve().then(shutdown).then(result => {
-          if (!result?.ok) reportFailure(result?.code ?? "shutdown_failed")
-          resolve(result?.ok ? result : { ok: false, code: result?.code ?? "shutdown_failed" })
-        }, () => {
-          reportFailure("shutdown_failed")
-          resolve({ ok: false, code: "shutdown_failed" })
+        const inputClosed = destroyOwnedInput(input)
+        const fail = code => {
+          reportFailure(code)
+          resolve({ ok: false, code })
+        }
+        void Promise.resolve().then(shutdown).then(async result => {
+          if (!(await inputClosed).ok) return fail("stdin_close")
+          if (!result?.ok) return fail(result?.code ?? "shutdown_failed")
+          resolve({ ok: true })
+        }, async () => {
+          fail((await inputClosed).ok ? "shutdown_failed" : "stdin_close")
         })
         return
       }
