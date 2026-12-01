@@ -13,6 +13,7 @@ import type {
 } from "../runtime/turns/turn-queue.js"
 import type { startTurnRecoveryScanner, TurnDispatchQueue } from "../runtime/turns/recovery-scanner.js"
 import type { RootAbortControllerRegistry } from "../runtime/interrupt/registry.js"
+import type { TerminalLocatorOptIn } from "../runtime/turns/turn-engine-terminal-history.js"
 import { TurnShutdownController } from "../runtime/turns/shutdown.js"
 import { createPgDurableWaitPort } from "../runtime/subagents/durable-wait-store.js"
 import { startDurableWaitResolver, type DurableWaitResolverOptions } from "../runtime/subagents/durable-wait-resolver.js"
@@ -26,6 +27,8 @@ export interface CanonicalTurnRuntime {
   /** Server-owned gates used to reject partial child-agent production wiring. */
   readonly childExecutionEnabled: boolean
   readonly coordinationEnabled: boolean
+  /** Private native-store capability passed to terminal queue release only. */
+  readonly terminalLocatorOptions?: TerminalLocatorOptIn
   close(): Promise<void>
 }
 
@@ -165,6 +168,7 @@ export async function createProductionWorkerBootstrap(
       pool: options.pool,
       execute: options.runtime.execute,
       interrupts: options.interrupts,
+      terminalLocatorOptions: options.runtime.terminalLocatorOptions,
       waitHandoff: async input => {
         await createPgDurableWaitPort(options.pool).suspendAndRelease(input)
       },
