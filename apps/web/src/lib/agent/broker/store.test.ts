@@ -188,6 +188,21 @@ describe("Agent wait broker", () => {
     expect(fake.tx.agentApproval.updateMany).not.toHaveBeenCalled()
   })
 
+  it("acknowledges an ordinary approved replay after its receipt is consumed", async () => {
+    const fake = fakeDb()
+    fake.turn.status = "waiting_for_approval"
+    fake.turn.revision = 5
+    fake.item.id = "agent-wait:approval:approval_1"
+    fake.item.content = { waitKind: "approval", approvalId: "approval_1", toolCallId: "call_approval", scopeHash: "scope_hash" }
+    const request = { waitId: "approval_1", sessionId: "session_1", userId: "user_1", expectedTurnId: "turn_1", expectedRevision: 5,
+      clientMessageId: "ordinary_approval_retry", decision: "approved" as const, now: new Date("2026-09-01T00:00:00.000Z") }
+    const first = await decideApproval(fake.db, request)
+    fake.approval.status = "consumed"
+
+    await expect(decideApproval(fake.db, request)).resolves.toMatchObject({ disposition: "duplicate", sequence: first.sequence, status: "approved" })
+    expect(fake.tx.agentApproval.updateMany).toHaveBeenCalledTimes(1)
+  })
+
   it.each([
     { decision: "approved" as const, taskId: "task_approval" },
     { decision: "rejected" as const, taskId: "task_approval" },

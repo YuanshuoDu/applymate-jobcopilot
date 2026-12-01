@@ -50,8 +50,10 @@ async function duplicateResult(tx: Tx, key: string, expected: ExpectedDuplicate)
     const approval = await tx.agentApproval.findFirst({ where: { id: expected.waitId, userId: expected.userId, sessionId: expected.sessionId },
       select: { id: true, userId: true, sessionId: true, turnId: true, taskId: true, jobId: true, toolCallId: true, type: true, status: true } })
     const markedReview = expected.waitId.startsWith("reviewed-application-review:") || approval?.toolCallId?.startsWith("review_application:")
+    const statusMatches = approval?.status === expected.status
+      || (!markedReview && expected.status === "approved" && approval?.status === "consumed")
     if (!approval || approval.id !== expected.waitId || approval.userId !== expected.userId || approval.sessionId !== expected.sessionId
-      || approval.turnId !== expected.turnId || approval.status !== expected.status || toolCallId !== approval.toolCallId || event.taskId !== approval.taskId
+      || approval.turnId !== expected.turnId || !statusMatches || toolCallId !== approval.toolCallId || event.taskId !== approval.taskId
       || (markedReview && approval.type !== "review_application")) throw new AgentWaitError("wait_not_pending", "The previous approval decision is unavailable", 409)
     if (expected.status === "answered" || !await hasExactReviewedFillReplayBinding(tx, {
       approvalId: approval.id, reviewTurnId: approval.turnId, applicationTaskId: approval.taskId, userId: approval.userId,
