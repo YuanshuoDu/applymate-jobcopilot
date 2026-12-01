@@ -5,21 +5,20 @@ import type { ExecutionOwnerFence } from "../execution-owner.js"
 import { finalizeTurn, serializeFinalResponse } from "../finalizer.js"
 import { NoProgressError } from "../progress.js"
 import { signalWasInterrupted } from "../interrupt/registry.js"
-import { isSessionPauseRequestedError } from "../session-gate.js"
+import { assertSessionWorkAdmission, isSessionPauseRequestedError } from "../session-gate.js"
 import { cleanupFailedRootTaskGraph } from "../subagents/task-graph-pg-root-failure-cleanup.js"
-import { assertSessionWorkAdmission } from "../session-gate.js"
 import { conflict } from "./turn-engine-terminal-commit.js"
 import { lockTurnEngineOpenSession, lockTurnEngineOwnedTurn, turnEngineTenantTransaction, type TurnEnginePool, type TurnEngineQueryClient, type TurnEngineRow } from "./turn-engine-owner-sql.js"
 import { toRepositoryJson, TurnEngineError, type AtomicTurnNoProgressInput, type AtomicTurnNoProgressResult, type TurnEngineEventInput, type TurnEngineResult, type TurnEngineStep } from "./turn-engine-types.js"
 import { isPreparedQuestionRetryError, isTurnStateRefreshRetryError, PreparedQuestionRetryError, TurnStateRefreshRetryError } from "./turn-execution-question.js"
 import { canPersistFinalResponse, totalTurnUsage, turnErrorCode, updateExecutionStep } from "./turn-engine-helpers.js"
-import { executionId, type TurnExecutionOptions } from "./turn-execution-types.js"
+import { executionId, READ_TASK_GRAPH_DENIAL_CHECKPOINT, type TurnExecutionOptions } from "./turn-execution-types.js"
 import { publishFinalResponse, type TurnExecutionEventWriter } from "./turn-execution-events.js"
-import { READ_TASK_GRAPH_DENIAL_CHECKPOINT } from "./turn-execution-types.js"
 import { parseTaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
 import { isTaskGraphTerminalDenial, matchedTaskGraphDenialCheckpoint, sameCheckpoint, terminalEntries, validDenial, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminal-contract.js"
 import { lockLinkedRootTerminalGraph } from "../context/root-task-history-chronology-locator.js"
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
+import { insertRootTaskHistoryEligibleCandidate } from "../context/root-task-history-eligible-window-insert.js"
 
 export { isTaskGraphTerminalDenial, matchedTaskGraphDenialCheckpoint, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminal-contract.js"
 
@@ -69,7 +68,7 @@ export async function commitTurnNoProgress(
   now: Date,
   denial: AtomicTurnNoProgressInput,
   appendEvents: AppendEvents,
-  locatorOptions?: Readonly<{ persistTerminalLocator: true }>,
+  locatorOptions?: Readonly<{ persistTerminalLocator: true; persistEligibleCandidate?: true }>,
 ): Promise<AtomicTurnNoProgressResult> {
   if (owner.kind !== "turn" || owner.taskId !== owner.rootTaskId) throw conflict("no-progress root identity")
   if (!validDenial(denial)) throw conflict("no-progress receipt identity")
@@ -153,6 +152,7 @@ export async function commitTurnNoProgress(
     const graphLocked = locatorOptions?.persistTerminalLocator === true && await lockLinkedRootTerminalGraph(client, { ...witnessInput, status: "failed" })
     const locator = graphLocked && !await readRootTaskHistoryChronologyWitness(client, witnessInput) ? locatorOptions : undefined
     await appendRootTaskHistoryChronologyWitness(client, witnessInput, chronologyLock, locator)
+    if (locatorOptions?.persistEligibleCandidate === true && (await insertRootTaskHistoryEligibleCandidate(client, owner, chronologyLock)).status === "incompatible") throw conflict(`no-progress eligible candidate ${owner.turnId}`)
     return { status: "no_progress", finalItemId: denial.finalItemId, events: entries.map((entry, index) => ({
       id: saved[index]!.id, type: entry.type, itemId: entry.itemId, correlationId: entry.correlationId,
       causationId: index ? saved[index - 1]!.id : String(start.rows[0]!.id), payload: toRepositoryJson(entry.payload),
