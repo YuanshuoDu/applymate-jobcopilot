@@ -1,15 +1,27 @@
 import { describe, expect, it, vi } from "vitest"
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness,
   ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE } from "../context/root-task-history-chronology-witness.js"
+import { insertRootTaskHistoryEligibleCandidate } from "../context/root-task-history-eligible-window-insert.js"
 import { taskGraphItemId } from "../subagents/task-graph-receipt-keys.js"
 import { releaseTurnLease } from "./lease-release.js"
 import type { LeasePool, TurnLease } from "./lease.js"
+
+vi.mock("../context/root-task-history-eligible-window-insert.js", () => ({
+  insertRootTaskHistoryEligibleCandidate: vi.fn(),
+}))
 
 const now = new Date("2026-10-20T12:00:00Z")
 const lease: TurnLease = { turnId: "turn-1", sessionId: "session-1", userId: "user-1", ownerId: "owner-1", leaseVersion: 4,
   leaseStartedAt: now, leaseExpiresAt: new Date("2026-10-20T12:01:00Z") }
 const rootId = "root-1"
 const optIn = { persistTerminalLocator: true } as const
+const candidateOptIn = { ...optIn, persistEligibleCandidate: true } as const
+type CandidateWrite = Awaited<ReturnType<typeof insertRootTaskHistoryEligibleCandidate>>
+function candidateWriter(result: CandidateWrite = { status: "ineligible" }) {
+  const writer = vi.mocked(insertRootTaskHistoryEligibleCandidate)
+  writer.mockReset().mockResolvedValue(result)
+  return writer
+}
 const terminal = { id: "terminal-event", sessionId: lease.sessionId, turnId: lease.turnId, taskId: rootId, itemId: "final-1",
   sequence: "12", type: "turn.failed", actor: "orchestrator", correlationId: lease.turnId, causationId: "final-completed",
   idempotencyKey: `turn:${lease.turnId}:event:turn-failed:provider_error`, payload: { turnId: lease.turnId, taskId: rootId,
@@ -20,7 +32,8 @@ const graph = { id: taskGraphItemId(rootId), sessionId: lease.sessionId, turnId:
 const emptyLocator = { terminalEventId: null, terminalWitnessEventId: null, terminalWitnessXid8: null }
 
 function fixture(input: { rootRow?: Record<string, unknown>; parent?: typeof terminal | typeof interrupted;
-  graph?: typeof graph; locator?: Record<keyof typeof emptyLocator, string | null> } = {}) {
+  graph?: typeof graph; locator?: Record<keyof typeof emptyLocator, string | null>; turnUpdateRows?: number;
+  noProgressReceipt?: boolean } = {}) {
   const calls: Array<{ sql: string; values?: unknown[] }> = []
   const parent = input.parent ?? terminal
   const { id, ...parentFields } = parent
@@ -44,7 +57,11 @@ function fixture(input: { rootRow?: Record<string, unknown>; parent?: typeof ter
       return { rows: [input.locator] }
     }
     if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: lease.sessionId }], rowCount: 1 }
-    if (sql.includes('UPDATE "agent_turns"')) return { rows: [{ rootTaskId: rootId }], rowCount: 1 }
+    if (sql.startsWith('SELECT turn."id"') && sql.includes('JOIN "agent_steps" AS step')) {
+      return { rows: input.noProgressReceipt ? [{ id: lease.turnId }] : [], rowCount: input.noProgressReceipt ? 1 : 0 }
+    }
+    if (sql.startsWith('SELECT "rootTaskId" FROM "agent_turns"')) return { rows: [{ rootTaskId: rootId }], rowCount: 1 }
+    if (sql.includes('UPDATE "agent_turns"')) return { rows: [{ rootTaskId: rootId }], rowCount: input.turnUpdateRows ?? 1 }
     if (sql.includes('UPDATE "agent_inputs"')) return { rows: [], rowCount: 0 }
     if (sql.includes('FROM "sub_agent_tasks"')) return input.rootRow === null ? { rows: [], rowCount: 0 } : { rows: [input.rootRow ?? root], rowCount: 1 }
     if (sql.includes('FROM "agent_events"')) {
@@ -128,6 +145,53 @@ describe("terminal Turn lease chronology", () => {
     expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
   })
 
+  it.each(["failed", "interrupted"] as const)("writes an eligible candidate after a fresh %s witness and locator", async status => {
+    const writer = candidateWriter({ status: "inserted" })
+    const parent = status === "failed" ? terminal : interrupted
+    const fake = fixture({ rootRow: { ...root, status }, parent, graph, locator: emptyLocator })
+    writer.mockImplementationOnce(async (_client, owner, lock) => {
+      fake.calls.push({ sql: "eligible-candidate-writer", values: [owner] })
+      expect(lock.userId).toBe(lease.userId)
+      return { status: "inserted" }
+    })
+    await expect(releaseTurnLease(fake.pool, lease, status, now, candidateOptIn)).resolves.toBe(true)
+    expect(writer).toHaveBeenCalledOnce()
+    expect(writer.mock.calls[0]?.[0]).toBe(fake.client)
+    expect(writer.mock.calls[0]?.[1]).toEqual({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: rootId })
+    const witness = fake.calls.findIndex(call => call.sql.includes('INSERT INTO "agent_events"'))
+    const locator = fake.calls.findIndex(call => call.sql.includes('SET "terminalEventId"'))
+    const candidate = fake.calls.findIndex(call => call.sql === "eligible-candidate-writer")
+    expect(witness).toBeGreaterThanOrEqual(0)
+    expect(locator).toBeGreaterThan(witness)
+    expect(candidate).toBeGreaterThan(locator)
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it.each(["exact", "ineligible"] as const)("commits the fresh release when candidate classification is %s", async status => {
+    const writer = candidateWriter({ status })
+    const fake = fixture({ graph, locator: emptyLocator })
+    await expect(releaseTurnLease(fake.pool, lease, "failed", now, candidateOptIn)).resolves.toBe(true)
+    expect(writer).toHaveBeenCalledOnce()
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("classifies a fresh raw position even when no linked graph locator was written", async () => {
+    const writer = candidateWriter({ status: "ineligible" })
+    const fake = fixture()
+    await expect(releaseTurnLease(fake.pool, lease, "failed", now, candidateOptIn)).resolves.toBe(true)
+    expect(writer).toHaveBeenCalledOnce()
+    expect(fake.calls.some(call => call.sql.includes('SET "terminalEventId"'))).toBe(false)
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it.each(["default", "locator-only"] as const)("keeps %s release from classifying eligible candidates", async mode => {
+    const writer = candidateWriter()
+    const fake = fixture({ graph, locator: emptyLocator })
+    await expect(releaseTurnLease(fake.pool, lease, "failed", now, mode === "locator-only" ? optIn : undefined)).resolves.toBe(true)
+    expect(writer).not.toHaveBeenCalled()
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
   it("preserves the release and fresh witness when the graph is absent or mislinked", async () => {
     for (const item of [undefined, { ...graph, taskId: "foreign-root" }]) {
       const fake = fixture({ graph: item })
@@ -140,6 +204,7 @@ describe("terminal Turn lease chronology", () => {
   })
 
   it("leaves an existing verified witness and its empty locator on the replay path", async () => {
+    const writer = candidateWriter()
     const fake = fixture({ graph })
     const client = await fake.pool.connect()
     try {
@@ -151,9 +216,27 @@ describe("terminal Turn lease chronology", () => {
     } finally { client.release() }
     const previous = [...fake.events]
     fake.calls.length = 0
-    await expect(releaseTurnLease(fake.pool, lease, "failed", now, optIn)).resolves.toBe(true)
+    await expect(releaseTurnLease(fake.pool, lease, "failed", now, candidateOptIn)).resolves.toBe(true)
     expect([...fake.events]).toEqual(previous)
     expect(fake.calls.some(call => /INSERT INTO "agent_(events|outbox)"|SELECT graph\."id"|terminalWitnessXid8/.test(call.sql))).toBe(false)
+    expect(writer).not.toHaveBeenCalled()
+  })
+
+  it("does not classify a missing terminal receipt or a persisted no-progress replay", async () => {
+    const writer = candidateWriter()
+    const missing = fixture({ rootRow: { ...root, status: "running", leaseOwner: lease.ownerId,
+      leaseExpiresAt: lease.leaseExpiresAt, completedAt: null } })
+    await expect(releaseTurnLease(missing.pool, lease, "failed", now, candidateOptIn)).resolves.toBe(true)
+    expect(writer).not.toHaveBeenCalled()
+
+    const terminalReplay = { ...terminal, idempotencyKey: `turn:${lease.turnId}:event:turn-failed:no_progress`,
+      payload: { ...terminal.payload, errorCode: "no_progress" } }
+    const replay = fixture({ parent: terminalReplay, turnUpdateRows: 0, noProgressReceipt: true })
+    await expect(releaseTurnLease(replay.pool, lease, "failed", now, candidateOptIn)).resolves.toBe(true)
+    expect(writer).not.toHaveBeenCalled()
+    expect(replay.calls.some(call => call.sql.includes('INSERT INTO "agent_events"')
+      || call.sql.includes('INSERT INTO "agent_outbox"'))).toBe(false)
+    expect(replay.calls.at(-1)?.sql).toBe("COMMIT")
   })
 
   it("rolls back the release and new witness when the opted-in locator conflicts", async () => {
@@ -162,6 +245,20 @@ describe("terminal Turn lease chronology", () => {
     expect(fake.calls.some(call => call.sql.includes('INSERT INTO "agent_events"'))).toBe(true)
     expect(fake.calls.some(call => call.sql.includes('INSERT INTO "agent_outbox"'))).toBe(true)
     expect(fake.calls.some(call => call.sql.includes('SET "terminalEventId"'))).toBe(false)
+    expect(fake.calls.at(-1)?.sql).toBe("ROLLBACK")
+  })
+
+  it.each(["incompatible", "storage"] as const)("rolls back the fresh release and witness on candidate %s", async failure => {
+    const writer = candidateWriter()
+    if (failure === "incompatible") writer.mockResolvedValue({ status: "incompatible", reason: "invalid_receipt" })
+    else writer.mockRejectedValue(new Error("fixture_candidate_storage_failure"))
+    const fake = fixture({ graph, locator: emptyLocator })
+    const result = releaseTurnLease(fake.pool, lease, "failed", now, candidateOptIn)
+    if (failure === "incompatible") await expect(result).rejects.toMatchObject({ code: "persistence_conflict" })
+    else await expect(result).rejects.toThrow("fixture_candidate_storage_failure")
+    expect(writer).toHaveBeenCalledOnce()
+    expect(fake.calls.some(call => call.sql.includes('INSERT INTO "agent_events"'))).toBe(true)
+    expect(fake.calls.some(call => call.sql.includes('INSERT INTO "agent_outbox"'))).toBe(true)
     expect(fake.calls.at(-1)?.sql).toBe("ROLLBACK")
   })
 
