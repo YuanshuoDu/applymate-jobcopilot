@@ -4,6 +4,7 @@ import { parseObjectiveTailorCandidateWitness } from "./objective-tailor-witness
 import { loadTaskGraph, type GraphIdentityScope } from "./task-graph-pg-state.js"
 import { loadObjectiveTailorChildSource } from "./objective-tailor-writer-source.js"
 import { loadSelectedJobArtifactContextForChild, type SelectedJobArtifactContextForChild } from "./scheduled-draft-writer-source.js"
+import { parseStoredTaskGraphVerificationReport } from "./task-graph-verification-report.js"
 import { TaskGraphWriterReviewFeedbackError } from "./task-graph-writer-review-frame.js"
 import type { SubagentLease, SubagentTaskRecord } from "./types.js"
 
@@ -58,7 +59,7 @@ export function projectChildTaskContext(task: SubagentTaskRecord): ChildTaskCont
   }
   const scheduledDraft = scheduledJobId !== undefined && (task.role === "writer" || task.role === "reviewer")
   return {
-    context: childTaskContextJson(task, selectedJobId, scheduledDraft),
+    context: childTaskContextJson(task, selectedJobId, scheduledDraft, hasObjectiveMode && task.role === "writer"),
     ...(selectedJobId ? { selectedJobId } : {}),
     scheduledDraft,
   }
@@ -133,7 +134,9 @@ function objectiveSourceUnavailable(): TaskGraphWriterReviewFeedbackError {
   return new TaskGraphWriterReviewFeedbackError("writer_review_receipt_unavailable")
 }
 
-function childTaskContextJson(task: SubagentTaskRecord, selectedJobId: string | undefined, scheduledDraft: boolean): RepositoryJsonValue {
+function childTaskContextJson(
+  task: SubagentTaskRecord, selectedJobId: string | undefined, scheduledDraft: boolean, objectiveWriter: boolean,
+): RepositoryJsonValue {
   const context = projectChildModelContext(task.context)
   if (!selectedJobId || (task.role !== "writer" && task.role !== "reviewer")) return context
   const errorCode = scheduledDraft ? "scheduled_draft_child_context_invalid" : "objective_tailor_child_context_invalid"
@@ -153,11 +156,28 @@ function childTaskContextJson(task: SubagentTaskRecord, selectedJobId: string | 
     if (item.role === "analyst" || result?.role === "analyst") {
       if (item.role !== "analyst" || result?.role !== "analyst" || !Array.isArray(result.findings)) return []
       const findings = result.findings.filter(finding => isJsonRecord(finding) && finding.jobId === selectedJobId)
-      return findings.length ? [{ ...item, result: { ...result, findings, findingCount: findings.length } }] : []
+      if (!findings.length) return []
+      const dependency = objectiveWriter ? projectObjectiveWriterAnalystDependency(item) : item
+      return [{ ...dependency, result: { ...result, findings, findingCount: findings.length } }]
     }
     return [item]
   })
   return { ...context, taskGraphDependencyResults: { ...dependencies, items } }
+}
+
+function projectObjectiveWriterAnalystDependency(item: Record<string, RepositoryJsonValue>): Record<string, RepositoryJsonValue> {
+  const { verification, ...dependency } = item
+  if (!isJsonRecord(verification) || !Array.isArray(verification.criteria)) return dependency
+  const criterionIds: string[] = []
+  for (const criterion of verification.criteria) {
+    if (!isJsonRecord(criterion) || typeof criterion.criterionId !== "string") return dependency
+    criterionIds.push(criterion.criterionId)
+  }
+  const report = parseStoredTaskGraphVerificationReport(verification, criterionIds)
+  if (report?.status !== "passed") return dependency
+  // The Planner's criterion IDs can refer to Jobs outside the selected finding.
+  const { verifierVersion, status, reasonCode, evidenceDigest, resultDigest } = report
+  return { ...dependency, verification: { verifierVersion, status, reasonCode, evidenceDigest, resultDigest } }
 }
 
 function isJsonRecord(value: RepositoryJsonValue | undefined): value is { [key: string]: RepositoryJsonValue } {

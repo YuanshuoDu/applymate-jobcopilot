@@ -1,9 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type pg from "pg"
+import type { ModelAdapter } from "@jobcopilot/agent-model"
+import type { ExecutionOwnerFence } from "../execution-owner.js"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification-contract.js"
+import { buildModelRequest } from "../turns/turn-engine-messages.js"
+import { childContextSnapshot, createChildContextBuilder } from "./child-context.js"
 import { loadChildSelectedJobSource, projectChildTaskContext } from "./child-selected-job-context.js"
 import { bindObjectiveTailorCandidateWitness, makeObjectiveTailorCandidateSelection } from "./objective-tailor-witness.js"
 import { objectiveTailorNodeKeysForCandidate } from "./objective-task-graph-child-authority.js"
+import { ROLE_RESULT_SCHEMA } from "./role-results.js"
+import { materializeTaskGraphDependencyContext } from "./task-graph-dependency-context.js"
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
+import { taskGraphResultDigest } from "./task-graph-pg-verification.js"
+import { TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-verification-report.js"
 import type { SubagentLease, SubagentTaskRecord } from "./types.js"
 
 const mocks = vi.hoisted(() => ({ loadGraph: vi.fn(), loadObjective: vi.fn(), loadScheduled: vi.fn() }))
@@ -72,6 +81,63 @@ describe("child selected-job context", () => {
       { result: { findings: [{ jobId, note: "keep" }], findingCount: 1 } },
       { result: { candidates: [{ jobId, score: 8 }], candidateCount: 1 } },
     ] } })
+  })
+
+  it("renders a closed verification summary beside the selected Analyst finding in the Writer request", async () => {
+    const otherJobId = "2b9c7d54-008f-4d88-a716-8ba51497c63b"
+    const criterionId = `finding-${otherJobId}`
+    const jobIds = [jobId, otherJobId]
+    const structuredResult = {
+      schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed", summary: "Two findings",
+      findings: jobIds.map((id, index) => ({ jobId: id, score: 8.5 - index, evidenceIds: [`job-evidence-${index}`] })),
+      evidence: jobIds.map((id, index) => ({ id: `job-evidence-${index}`, kind: "job", ref: id, source: "fixture" })),
+    }
+    const verification = {
+      verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: "passed", reasonCode: "criteria_met",
+      evidenceDigest: "e".repeat(64), resultDigest: taskGraphResultDigest(structuredResult),
+    } as const
+    const writer = objectiveLease()
+    const { taskGraphDependencyResults: _emptyDependencies, ...templateContext } = writer.context as Record<string, unknown>
+    const task = {
+      ...writer, turnId: scope.turnId,
+      context: materializeTaskGraphDependencyContext(templateContext, scope, ["analyst-1"], [{
+        ...scope, key: "analyst-1", taskId: "analyst-task-1", status: "completed", role: "analyst",
+        expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst" }, verificationDisposition: "typed",
+        verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst",
+          criteria: [{ id: criterionId, check: { kind: "finding_count_gte", minimum: 2 } }] },
+        result: { status: "completed", finalItemId: null, finalText: "", stepCount: 1, toolCallCount: 0, structuredResult,
+          taskGraphVerificationReport: { ...verification, criteria: [{ criterionId, status: "passed", reasonCode: "criteria_met" }] } },
+      }]),
+    }
+    const identity: ExecutionOwnerFence = {
+      kind: "task", userId: task.userId, sessionId: task.sessionId, turnId: task.turnId,
+      taskId: task.id, rootTaskId: task.rootTaskId, ownerId: task.ownerId,
+      attemptCount: task.attemptCount, leaseExpiresAt: task.leaseExpiresAt,
+    }
+    const stepId = "objective-tailor-writer-step"
+    const snapshot = childContextSnapshot(task)
+    const context = await createChildContextBuilder(task, snapshot).build({
+      scope: { userId: task.userId }, identity, stepId, snapshot,
+    })
+    const model = { profile: { provider: "fixture", model: "fixture", nativeTools: true, structuredOutput: false,
+      streaming: true, continuationCursor: false } } as unknown as ModelAdapter
+    const request = buildModelRequest({
+      context, model, tools: [], sessionId: task.sessionId, turnId: task.turnId, stepId,
+      userId: task.userId, taskId: task.id, rootTaskId: task.rootTaskId, signal: task.signal,
+    })
+    const modelText = request.messages.flatMap(message => message.content.flatMap(part => part.type === "text" ? [part.text] : []))
+    const dependencyText = modelText.find(message => message.startsWith("[harness context layer=profile trust=UNTRUSTED_DATA source=subagent-task]\n"))
+    expect(dependencyText).toBeDefined()
+    expect(modelText.join("\n")).not.toContain(otherJobId)
+    const profile = JSON.parse(dependencyText!.slice(dependencyText!.indexOf("\n") + 1))
+    expect(profile.context.taskGraphDependencyResults.items).toEqual([{
+      dependencyKey: "analyst-1", role: "analyst", taskStatus: "completed", verification,
+      result: expect.objectContaining({ findingCount: 1, findings: [{ jobId, score: 8.5, evidenceKinds: ["job"] }] }),
+    }])
+    expect(task.context).toMatchObject({ taskGraphDependencyResults: { items: [{
+      verification: { ...verification, criteria: [{ criterionId, status: "passed", reasonCode: "criteria_met" }] },
+      result: { findingCount: 2, findings: [{ jobId }, { jobId: otherJobId }] },
+    }] } })
   })
 
   it.each([
