@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { readFile, stat } from "node:fs/promises"
 import { createServer, request as httpsRequest } from "node:https"
 import { basename } from "node:path"
+import { createStage8Transport } from "./application-task-full-loop.stage8-transport.fixture.mjs"
 import { REVIEWED_COVER_LETTER } from "./application-task-full-loop.fixture-support.mjs"
 
 const HOST = "boards.greenhouse.io"
@@ -13,6 +14,9 @@ const MAX_RECEIPT_BYTES = 1024
 const NATIVE_HEADERS = new Set(["content-type", "content-length", "content-encoding"])
 const RECEIVER_HEADERS = new Set([...NATIVE_HEADERS, "host", ATTEMPT, "transfer-encoding"])
 
+const reviewedPostHeaders = (capture, attemptToken) => ({
+  ...capture.headers, host: HOST, "content-length": String(capture.body.length), [ATTEMPT]: attemptToken,
+})
 const hash = body => createHash("sha256").update(body).digest("hex")
 const exactToken = value => typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)
 const multipartType = value => typeof value === "string" && value.length <= 256
@@ -151,7 +155,7 @@ function startProtectedPost(socketPath, ca, capture, attemptToken, signal) {
   const request = httpsRequest({
     socketPath, path: REVIEWED_MULTIPART_PATH, method: "POST", hostname: HOST, servername: HOST, ca,
     rejectUnauthorized: true, agent: false, signal,
-    headers: { ...capture.headers, host: HOST, "content-length": String(capture.body.length), [ATTEMPT]: attemptToken },
+    headers: reviewedPostHeaders(capture, attemptToken),
   }, incoming => {
     incoming.pause()
     incoming.on("error", () => resolveResponse(null))
@@ -201,6 +205,22 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
         started = status === "started"
         if (started) report("REVIEWED_MULTIPART_START_ACKNOWLEDGED")
         return { status, attemptToken }
+      },
+      // The Stage 8 fixture can reserve the same one-use slot while capture finishes.
+      prepareHeld(request, token) {
+        if (used || !observed || observed.request !== request || token !== attemptToken
+          || typeof socketPath !== "string" || !socketPath) return null
+        used = true
+        page.off("request", inspect)
+        return createStage8Transport({
+          socketPath, ca, host: HOST, path: REVIEWED_MULTIPART_PATH, attemptToken, proof: observed.proof,
+          headers: capture => reviewedPostHeaders(capture, attemptToken),
+          onStarted(sent) {
+            report("REVIEWED_MULTIPART_START_ACKNOWLEDGED")
+            flight = sent
+            started = true
+          },
+        })
       },
       async observeReceipt(signal) {
         const sent = flight
