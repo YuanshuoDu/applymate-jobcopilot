@@ -1,8 +1,9 @@
 import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
 import { MAX_TOOL_RESULT_BYTES, prepareToolResultJson, type CanonicalToolSourceName } from "../tools/tool-result-reference-types.js"
-import { readTaskGraphScoutJobGetArchives } from "./task-graph-pg-job-get-archive.js"
+import { isTypedScoutJobGetArchiveNode, readTaskGraphScoutJobGetArchives } from "./task-graph-pg-job-get-archive.js"
 import type { TaskGraphVerificationScope } from "./task-graph-pg-verification-receipt-validation.js"
+import { parseTaskGraphSnapshot } from "./task-graph-snapshot.js"
 
 const scope: TaskGraphVerificationScope = {
   userId: "user", sessionId: "session", turnId: "turn", rootTaskId: "root",
@@ -33,6 +34,19 @@ function client(rows: readonly Record<string, unknown>[]) {
 }
 
 describe("readTaskGraphScoutJobGetArchives", () => {
+  it("excludes native delegation from the common typed Scout gate", () => {
+    const nativeDelegation = { schemaVersion: "agent-harness.v2.task-graph.native-delegation.v1", operationKind: "spawn",
+      operationId: "native-scout", requestFingerprint: "a".repeat(64), callerTaskId: scope.rootTaskId,
+      role: "scout", taskType: "job_discovery", contextDigest: "b".repeat(64), contextBytes: 16 } as const
+    const scout = parseTaskGraphSnapshot({ schemaVersion: "agent-harness.v2.task-graph",
+      nodes: [{ key: "scout", templateId: "scout", goal: "Inspect saved Job", successCriteria: ["Return a candidate"],
+        dependsOn: [], depth: 1, taskId: scope.taskId, verificationDisposition: "typed",
+        verification: { schemaVersion: "agent-harness.v2.task-graph-verification.v1", role: "scout",
+          criteria: [{ id: "count", check: { kind: "candidate_count_gte", minimum: 1 } }] } }] }).nodes[0]!
+    expect(isTypedScoutJobGetArchiveNode(scout)).toBe(true)
+    expect(isTypedScoutJobGetArchiveNode({ ...scout, nativeDelegation })).toBe(false)
+  })
+
   it("uses the current owned occurrence and returns only the facts used by inline verification", async () => {
     const { archive, items, outcomes } = fixture()
     const db = client([archive])

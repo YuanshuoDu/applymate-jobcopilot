@@ -6,6 +6,7 @@ import type { TaskGraphWriterReviewFeedbackFrame } from "./task-graph-writer-rev
 import type { DiscoveryAttemptSidecar } from "./child-discovery-attempt.js"
 import type { DiscoveryRecoverySnapshot } from "./task-graph-discovery-recovery-contract.js"
 import type { ScheduledPrepareReferenceResolver } from "./child-scheduled-prepare-reference.js"
+import type { ChildArchivedJobEvidenceReader } from "./child-archived-job-evidence.js"
 import type { DurableWaitResume } from "./child-resume-observations.js"
 import type { TurnExecutionStore } from "../turns/turn-execution-types.js"
 import type { PrepareFinalDependencyWait } from "../turns/turn-execution-options.js"
@@ -28,6 +29,7 @@ export type ChildToolRuntime = {
   readonly discoveryAttemptSidecar?: () => DiscoveryAttemptSidecar | undefined
   readonly discoveryRecoverySidecar?: () => DiscoveryRecoverySnapshot | undefined
   readonly resolveScheduledPrepareReference?: ScheduledPrepareReferenceResolver
+  readonly readArchivedJobEvidence?: ChildArchivedJobEvidenceReader
   readonly prepareFinalDependencyWait?: PrepareFinalDependencyWait
   readonly executePrivateTool?: (context: PrivateArtifactToolContext, request: ToolCallRequest) => Promise<ToolExecutionResult>
   readonly validateArguments?: (name: string, input: unknown, version?: string) => true | string

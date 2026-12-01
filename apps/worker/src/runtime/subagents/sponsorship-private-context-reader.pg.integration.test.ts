@@ -41,6 +41,7 @@ import type { TurnEngineToolExecutor } from "../turns/turn-engine-tool-executor.
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const SOURCE_CANARY = "PRIVATE-SOURCING-CANARY: visa sponsorship may be considered for this role."
+const PRIVATE_REVIEW_DESCRIPTION = `For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-SPONSORSHIP-REVIEW-CANARY. ${"Additional listing details. ".repeat(285)}`
 const MODEL = { provider: "fixture", model: "fixture-model" }
 
 type Fixture = Readonly<{ userId: string; sessionId: string; turnId: string; ownerId: string; jobIds: readonly [string, string]; suffix: string }>
@@ -450,13 +451,45 @@ async function executeSponsorshipAuditor(pool: Pool, input: Readonly<{ taskId: s
   } finally { await manager.shutdown() }
 }
 
+async function startFixtureScoutGraph(db: Pool, value: Fixture, scoutCount = value.jobIds.length) {
+  const turnLease = await claimTurnLease(db, { turnId: value.turnId, sessionId: value.sessionId, ownerId: value.ownerId }, new Date(), 300_000)
+  const rootStore = createPgRootTaskStore(db)
+  const root = await rootStore.ensure({ lease: turnLease, goal: "Check saved job sponsorship evidence",
+    allowedActions: ["agent.wait", "jobs.get", "agent.review_sponsorship"], modelProfileSnapshot: MODEL,
+    toolPolicySnapshot: { version: "policy.v1", rules: [] }, budgetSnapshot: { limits: { maxSteps: 12, maxToolCalls: 24 } } })
+  const engine = createPgTurnEngineStore(db, undefined, { enableJobSourceProofWrites: true })
+  const rootIdentity = executionOwnerFence({ kind: "turn", taskId: root.id, lease: turnLease })
+  await engine.appendEvent({ owner: rootIdentity, id: `p3-sponsorship-private-turn-started-${value.suffix}`, itemId: null,
+    type: "turn.started", correlationId: value.turnId, causationId: null,
+    idempotencyKey: `turn:${value.turnId}:event:turn-started`,
+    payload: { goal: "Check saved job sponsorship evidence", taskId: root.id, rootTaskId: root.id } })
+  const rootWaitStep = await engine.startStep({ owner: rootIdentity, stepId: `p3-sponsorship-private-root-wait-${value.suffix}`,
+    ordinal: 0, attempt: 1, inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL, now: new Date() })
+  const graph = await createPgTaskGraphCommandPort(db).appendAndSchedule({
+    scope: { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId: root.id, parentTaskId: root.id,
+      stepId: rootWaitStep.id, turnLeaseOwner: turnLease.ownerId, turnLeaseVersion: turnLease.leaseVersion,
+      parentLeaseOwner: root.leaseOwner!, parentAttemptCount: root.attemptCount },
+    proposal: { expectedRevision: 0, nodes: value.jobIds.slice(0, scoutCount).map((_, index) => ({
+      key: `scout-${index + 1}`, templateId: "scout", goal: `Inspect fixture listing ${index + 1}`,
+      successCriteria: ["Return the current saved listing as a structured candidate."], dependsOn: [],
+      verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout" as const,
+        criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte" as const, minimum: 1 } }] },
+    })) },
+    templates: TASK_GRAPH_TEMPLATES,
+  })
+  expect(graph.nodes).toHaveLength(scoutCount)
+  return { turnLease, rootStore, root, engine, rootIdentity, rootWaitStep, graph }
+}
+
 describeWithDisposablePostgres("private sponsorship context reader with disposable PostgreSQL", () => {
   let pool: Pool | undefined
+  let productionChildRuntime: typeof import("./production-child-runtime.js")
 
   beforeAll(async () => {
     if (!databaseUrl) return
     pool = new Pool({ connectionString: databaseUrl, max: 8 })
     await pool.query("SELECT 1")
+    productionChildRuntime = await import("./production-child-runtime.js")
   })
 
   afterEach(async () => {
@@ -469,11 +502,94 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
 
   afterAll(async () => { await pool?.end() })
 
+  it.each(["valid", "missing", "foreign_step", "invalid_digest"] as const)("binds the native Scout only to its persisted archived Job (%s)", async mode => {
+    const db = pool
+    if (!db) throw new Error("Disposable PostgreSQL fixture was not initialized")
+    const value = fixture(), jobId = value.jobIds[0]
+    await seed(db, value)
+    await db.query('UPDATE "Job" SET "description" = $3 WHERE "id" = $1 AND "userId" = $2', [jobId, value.userId, PRIVATE_REVIEW_DESCRIPTION])
+    const { engine, graph, rootWaitStep } = await startFixtureScoutGraph(db, value, 1)
+    const tasks = new PgSubagentTaskStore(db, 300_000), ownerId = `native-archive-scout-${value.suffix}`
+    const claimed = await tasks.claim({ taskId: graph.nodes[0]!.taskId, sessionId: value.sessionId,
+      ownerId, policy: defaultSubagentPolicy(), now: new Date() })
+    if (!claimed) throw new Error("Fixture Scout did not acquire a lease")
+    const child = subagentLease(claimed, ownerId)
+    const callId = `native-archive-job-get-${value.suffix}`
+    const profile: ModelCapabilityProfile = {
+      provider: "fixture", model: "native-archive-scout", nativeTools: true, structuredOutput: true, streaming: true,
+      continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: false, supportsReasoningSummary: false,
+      supportsResponseContinuation: false, supportsProviderConversation: false, supportsBackgroundResponse: false,
+      maxContextTokens: null, maxOutputTokens: 512, costClass: "low",
+    }
+    let invocations = 0
+    const executor = productionChildRuntime.createProductionChildExecutor({
+      pool: db, turnStore: engine,
+      authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null, settle: async () => undefined, settleUnknown: async () => undefined }),
+      jobDiscoveryClient: { async discover() { throw new Error("Fixture only permits the saved Job read") } },
+      modelRuntimeFactory: () => ({
+        id: "native-archive-scout", profile,
+        async *stream(request) {
+          invocations += 1
+          if (invocations === 1) {
+            yield { type: "tool_call_completed", callId, name: "jobs.get", arguments: { jobId } }
+            yield { type: "completed", finishReason: "tool_calls" }
+            return
+          }
+          expect(JSON.stringify(request.messages)).not.toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+          const stored = await db.query<{ id: string; byteCount: number; stepStatus: string; attempt: number }>(`SELECT archive."id",
+              archive."byteCount", step."status" AS "stepStatus", step."attempt"
+            FROM "agent_items" AS item
+            JOIN "agent_steps" AS step ON step."id" = item."stepId" AND step."sessionId" = item."sessionId"
+              AND step."turnId" = item."turnId" AND step."taskId" = item."taskId"
+            JOIN "agent_tool_result_references" AS archive ON archive."id" = item."content"->'output'->>'$ref'
+              AND archive."sessionId" = item."sessionId" AND archive."turnId" = item."turnId" AND archive."taskId" = item."taskId"
+              AND archive."stepId" = item."stepId" AND archive."toolCallId" = item."content"->>'toolCallId'
+            WHERE item."type" = 'tool_result' AND item."status" = 'completed' AND archive."toolCallId" = $1
+              AND archive."taskId" = $2 AND archive."sessionId" = $3 AND archive."userId" = $4`,
+          [callId, child.id, value.sessionId, value.userId])
+          expect(stored.rows).toHaveLength(1)
+          const archive = stored.rows[0]!
+          expect(archive).toMatchObject({ stepStatus: "completed", attempt: child.attemptCount })
+          expect(archive.byteCount).toBeGreaterThan(8 * 1024)
+          if (mode === "missing") {
+            expect((await db.query('DELETE FROM "agent_tool_result_references" WHERE "id" = $1 AND "userId" = $2', [archive.id, value.userId])).rowCount).toBe(1)
+          } else if (mode === "foreign_step") {
+            expect((await db.query('UPDATE "agent_tool_result_references" SET "stepId" = $3 WHERE "id" = $1 AND "userId" = $2',
+              [archive.id, value.userId, rootWaitStep.id])).rowCount).toBe(1)
+          } else if (mode === "invalid_digest") {
+            expect((await db.query(`UPDATE "agent_tool_result_references" SET "sanitizedJson" = jsonb_set("sanitizedJson",
+              '{job,location}', '"Cork"'::jsonb) WHERE "id" = $1 AND "userId" = $2`, [archive.id, value.userId])).rowCount).toBe(1)
+          }
+          yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
+            candidates: [{ jobId, source: "greenhouse", url: null, evidenceIds: ["fixture-job"] }],
+            evidence: [{ id: "fixture-job", kind: "job", ref: jobId, source: "greenhouse" }], summary: "Found one saved Job" }) }
+          yield { type: "completed", finishReason: "stop" }
+        },
+      }),
+    })
+    const outcome = await executor({ lease: child })
+    expect(invocations).toBe(2)
+    if (mode !== "valid") {
+      expect(outcome).toMatchObject({ status: "failed", failureReason: "invalid_structured_result",
+        result: { structuredOutputFailureCategory: "evidence_binding_invalid" } })
+      return
+    }
+    expect(outcome).toMatchObject({ status: "completed", result: { toolCallCount: 1, structuredResult: {
+      candidates: [{ jobId, evidenceIds: [`read:job:${jobId}`] }],
+    } } })
+    expect(JSON.stringify(outcome.result)).not.toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+    expect(await tasks.finish({ taskId: child.id, sessionId: child.sessionId, ownerId: child.ownerId,
+      attemptCount: child.attemptCount, status: "completed", result: outcome.result, now: new Date() })).toBe("completed")
+    expect(await tasks.get(child.id, child.sessionId)).toMatchObject({ status: "completed", result: {
+      taskGraphVerificationReport: { status: "passed", evidenceDigest: expect.stringMatching(/^[a-f0-9]{64}$/) },
+    } })
+  })
+
   it.each(["all", "any"] as const)("rebinds a consumed async %s wait to current same-owner source and keeps excerpts out of public events", async mode => {
     const db = pool
     if (!db) throw new Error("Disposable PostgreSQL fixture was not initialized")
     const value = fixture()
-    const privateReviewDescription = `For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-SPONSORSHIP-REVIEW-CANARY. ${"Additional listing details. ".repeat(285)}`
+    const privateReviewDescription = PRIVATE_REVIEW_DESCRIPTION
     expect(Buffer.byteLength(privateReviewDescription, "utf8")).toBeLessThanOrEqual(8 * 1024)
     await seed(db, value)
     if (mode === "any") {
@@ -482,34 +598,9 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         "https://jobs.example.test/role-1"])
     }
 
-    const turnLease = await claimTurnLease(db, { turnId: value.turnId, sessionId: value.sessionId, ownerId: value.ownerId }, new Date(), 300_000)
-    const rootStore = createPgRootTaskStore(db)
-    const root = await rootStore.ensure({ lease: turnLease, goal: "Check saved job sponsorship evidence",
-      allowedActions: ["agent.wait", "jobs.get", "agent.review_sponsorship"], modelProfileSnapshot: MODEL,
-      toolPolicySnapshot: { version: "policy.v1", rules: [] }, budgetSnapshot: { limits: { maxSteps: 12, maxToolCalls: 24 } } })
+    const { turnLease, rootStore, root, engine, rootIdentity, rootWaitStep, graph } = await startFixtureScoutGraph(db, value)
     const tasks = new PgSubagentTaskStore(db, 300_000)
     const policy = defaultSubagentPolicy()
-    const engine = createPgTurnEngineStore(db, undefined, { enableJobSourceProofWrites: true })
-    const rootIdentity = executionOwnerFence({ kind: "turn", taskId: root.id, lease: turnLease })
-    await engine.appendEvent({ owner: rootIdentity, id: `p3-sponsorship-private-turn-started-${value.suffix}`, itemId: null,
-      type: "turn.started", correlationId: value.turnId, causationId: null,
-      idempotencyKey: `turn:${value.turnId}:event:turn-started`,
-      payload: { goal: "Check saved job sponsorship evidence", taskId: root.id, rootTaskId: root.id } })
-    const rootWaitStep = await engine.startStep({ owner: rootIdentity, stepId: `p3-sponsorship-private-root-wait-${value.suffix}`,
-      ordinal: 0, attempt: 1, inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL, now: new Date() })
-    const graph = await createPgTaskGraphCommandPort(db).appendAndSchedule({
-      scope: { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId: root.id, parentTaskId: root.id,
-        stepId: rootWaitStep.id, turnLeaseOwner: turnLease.ownerId, turnLeaseVersion: turnLease.leaseVersion,
-        parentLeaseOwner: root.leaseOwner!, parentAttemptCount: root.attemptCount },
-      proposal: { expectedRevision: 0, nodes: value.jobIds.map((_, index) => ({
-        key: `scout-${index + 1}`, templateId: "scout", goal: `Inspect fixture listing ${index + 1}`,
-        successCriteria: ["Return the current saved listing as a structured candidate."], dependsOn: [],
-        verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout" as const,
-          criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte" as const, minimum: 1 } }] },
-      })) },
-      templates: TASK_GRAPH_TEMPLATES,
-    })
-    expect(graph.nodes).toHaveLength(value.jobIds.length)
     const childLeases: SubagentLease[] = []
     for (let index = 0; index < value.jobIds.length; index += 1) {
       const graphNode = graph.nodes[index]

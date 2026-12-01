@@ -15,6 +15,7 @@ export type TaskGraphVerificationReceipts = Readonly<{
   outcomes: ReadonlyMap<string, "completed" | "failed">
   replayReceipts: readonly TaskGraphReplayReceipt[]
   evidenceObservations: readonly { id: string; content: Row }[]
+  archivedJobObservations?: readonly { id: string; content: Row }[]
   archivedJobEvents?: readonly (readonly [string, number])[]
 }>
 
@@ -123,8 +124,9 @@ async function loadTaskGraphReceipts(client: Queryable, scope: TaskGraphVerifica
         if (typeof event.id !== "string" || !event.id) throw new Error("task_graph_verification_event_invalid")
         return [event.id, Number(event.sequence)] as const
       }) : undefined
-  return { items, outcomes: validation.outcomes, replayReceipts,
-    ...(archivedJobEvents ? { archivedJobEvents } : {}),
-    evidenceObservations: canonicalTaskGraphReadObservations(items, validation.outcomes,
-      { allowArchivedSponsorshipJobsGet: archiveLane === "sponsorship", archivedJobsGet }) }
+  const evidenceObservations = canonicalTaskGraphReadObservations(items, validation.outcomes,
+    { allowArchivedSponsorshipJobsGet: archiveLane === "sponsorship", archivedJobsGet })
+  return { items, outcomes: validation.outcomes, replayReceipts, evidenceObservations,
+    ...(archivedJobEvents ? { archivedJobEvents, archivedJobObservations: evidenceObservations.filter(({ content }) =>
+      typeof content.toolCallId === "string" && archivedJobsGet?.has(content.toolCallId)) } : {}) }
 }

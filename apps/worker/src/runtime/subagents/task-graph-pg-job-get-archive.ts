@@ -5,6 +5,7 @@ import { MAX_TOOL_RESULT_BYTES, prepareToolResultJson, type CanonicalToolSourceN
 import { parseDurableDiscoveryReference } from "./child-durable-discovery.js"
 import type { TaskGraphReplayReceipt } from "./task-graph-pg-event-validation.js"
 import type { TaskGraphVerificationScope } from "./task-graph-pg-verification-receipt-validation.js"
+import type { StoredTaskGraphNode } from "./task-graph-snapshot.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
@@ -12,6 +13,22 @@ type ArchiveRequest = Readonly<{
   ref: string; byteCount: number; sha256: string; stepId: string; callId: string; jobId: string
 }>
 const JOBS_GET = "jobs.get" as CanonicalToolSourceName
+
+export function isTypedScoutJobGetArchiveNode(node: StoredTaskGraphNode | undefined): boolean {
+  return node?.templateId === "scout" && node.verificationDisposition === "typed"
+    && node.verification?.role === "scout" && node.repairOf === undefined && node.nativeDelegation === undefined
+}
+
+export function isScoutJobGetArchiveTask(task: Readonly<{ role: unknown; taskType?: unknown; allowedActions?: unknown }>,
+  hasPrivateSelectionContext: boolean | undefined): boolean {
+  return task.role === "scout" && task.taskType === "job_discovery" && hasPrivateSelectionContext === false
+    && Array.isArray(task.allowedActions) && task.allowedActions.includes("jobs.get")
+}
+
+export function hasScoutArchivePrivateSelectionContext(context: unknown): boolean {
+  const value = record(context)
+  return value !== undefined && ["selectedJobPreparation", "coverLetterBase", "writerReviewFeedback"].some(key => Object.hasOwn(value, key))
+}
 
 function record(value: unknown): Row | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Row : undefined
