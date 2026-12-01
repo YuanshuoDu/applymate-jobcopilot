@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { SELECTED_JOB_BATCH_PREPARATION_INTENT, VERIFIED_SHORTLIST_SELECTION_SCHEMA } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, VERIFIED_SHORTLIST_SELECTION_SCHEMA } from "@jobcopilot/agent-protocol"
 import { projectFinalAnswerContent } from "@/lib/agent/session/final-answer-evidence-projection"
 import { canonicalTaskGraphSourceKey } from "@/lib/agent/session/final-task-graph-source-detail"
 import { TASK_GRAPH_SOURCES_SCHEMA_VERSION } from "@/lib/agent/session/final-task-graph-source-manifest"
@@ -400,6 +400,39 @@ describe("agent query DTO redaction", () => {
     }
   })
 
+  it("marks only completed user Turns pinned for the exact selected Job", () => {
+    const input = {
+      clientMessageId: "private-message", goal: "Prepare materials", content: [{ type: "text", text: "private prompt" }],
+      selectedJobPreparation: { jobId: "job_1" },
+    }
+    const row = {
+      id: "turn_1", sessionId: "session_1", source: "user", executionMode: "canonical_task_graph", status: "completed", revision: 3,
+      input, steps: [], items: [], createdAt: date, updatedAt: date, completedAt: date,
+    }
+    for (const persisted of [input, { ...input, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }]) {
+      const dto = turnDto({ ...row, input: persisted })
+      expect(dto).toMatchObject({ reviewedApplicationSource: true, selectedJobId: "job_1" })
+      expect(JSON.stringify(dto)).not.toMatch(/canonical_task_graph|private-message|private prompt/)
+    }
+    for (const candidate of [
+      { ...row, executionMode: null },
+      { ...row, executionMode: undefined },
+      { ...row, executionMode: "legacy" },
+      { ...row, status: "in_progress" },
+      { ...row, status: "failed" },
+      { ...row, source: "automation" },
+      { ...row, input: { clientMessageId: input.clientMessageId, goal: input.goal, content: input.content } },
+      { ...row, input: { ...input, content: null } },
+      { ...row, input: { ...input, intent: null } },
+      { ...row, input: { ...input, intent: { ...OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, version: 2 } } },
+      { ...row, input: { ...input, intent: { ...OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, nonce: "private" } } },
+      { ...row, input: { ...input, intent: SELECTED_JOB_BATCH_PREPARATION_INTENT } },
+      { ...row, input: { ...input, verificationRequirements: null } },
+      { ...row, input: { ...input, verifiedShortlistSelection: {} } },
+      { ...row, input: { ...input, selectedJobPreparation: { jobId: "job_1", sourceDigest: "private" } } },
+    ]) expect(turnDto(candidate)).not.toHaveProperty("reviewedApplicationSource")
+  })
+
   it("projects only a literal marker for the exact user-owned canonical batch Turn", () => {
     const goal = "Prepare draft materials for the selected Jobs from the verified shortlist. Do not submit applications."
     const input = {
@@ -419,6 +452,7 @@ describe("agent query DTO redaction", () => {
     }
     const dto = turnDto(base)
     expect(dto.selectedJobBatchPreparation).toBe(true)
+    expect(dto).not.toHaveProperty("reviewedApplicationSource")
     expect(dto).not.toHaveProperty("verifiedShortlistSelection")
     for (const privateValue of ["private-source-session", "private-source-turn", "private-root", "private-graph", "private-job-1"]) {
       expect(JSON.stringify(dto)).not.toContain(privateValue)

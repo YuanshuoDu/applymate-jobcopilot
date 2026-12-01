@@ -1,5 +1,5 @@
-import { schemaVersion } from "@jobcopilot/agent-protocol"
-import { projectCompletedAnswerEvidence, projectFinalAnswerText, redactFinalAnswerText } from "@/lib/agent/session/final-answer-evidence-projection"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, schemaVersion } from "@jobcopilot/agent-protocol"
+import { projectCompletedAnswerEvidence, projectFinalAnswerText, redactFinalAnswerText as redactString } from "@/lib/agent/session/final-answer-evidence-projection"
 import { projectFinalSummary } from "@/lib/agent/session/final-summary-projection"
 import { projectFinalAnswerTaskGraphSourceContent } from "@/lib/agent/session/final-task-graph-source-detail"
 import { projectLegacySubAgentTask } from "@/lib/agent/session/subagent-task-compat"
@@ -11,7 +11,6 @@ import { projectTaskEvidencePreview } from "./task-evidence-preview"
 import { parseSelectedJobBatchTurnIdentity, projectSelectedJobId } from "@/lib/agent/session/selected-job-batch-turn-identity"
 
 const SENSITIVE_KEY = /(api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|cookie|password|secret|private[_-]?key|credential|token|answer|(?:full[_-]?)?resume(?:[_-]?(text|content|data))?|cv(?:[_-]?(text|content|data))?|raw[_-]?(content|text))/i
-function redactString(value: string): string { return redactFinalAnswerText(value) }
 
 function redactValue(value: unknown, key: string | null = null, depth = 0): unknown {
   if (key && SENSITIVE_KEY.test(key)) return "[REDACTED]"
@@ -76,8 +75,7 @@ export function itemDto(row: ItemQueryRow) {
     const answerEvidence = projectCompletedAnswerEvidence(row.content, row.phase, row.status)
     const answerText = projectFinalAnswerText(row.content, { answerEvidence }) ?? displayText(row.content)
     content = projectFinalAnswerTaskGraphSourceContent(row.id, row.phase, row.status, answerText, summary, answerEvidence, raw)
-  }
-  else if (row.type === "approval_request") content = {
+  } else if (row.type === "approval_request") content = {
     waitKind: "approval",
     approvalId: typeof raw.approvalId === "string" ? raw.approvalId : null,
     toolCallId: publicToolCallIdOrNull(row.sessionId, row.turnId, raw.toolCallId),
@@ -132,7 +130,6 @@ export function itemDto(row: ItemQueryRow) {
 }
 
 export interface TurnQueryRow extends CursorRow {
-  id: string
   sessionId: string
   source: string
   executionMode?: string | null
@@ -147,8 +144,14 @@ export interface TurnQueryRow extends CursorRow {
 }
 
 export function turnDto(row: TurnQueryRow) {
-  const input = record(row.input)
-  const selectedJobId = projectSelectedJobId(input.selectedJobPreparation)
+  const input = record(row.input), keys = Object.keys(input).sort().join(",")
+  const selectedJobId = projectSelectedJobId(input.selectedJobPreparation), intent = record(input.intent)
+  const reviewedApplicationSource = row.source === "user" && row.status === "completed" && row.executionMode === "canonical_task_graph"
+    && selectedJobId && boundedIdentifier(input.clientMessageId) && !/[\u0000-\u001f\u007f]/.test(selectedJobId + input.clientMessageId)
+    && typeof input.goal === "string" && Array.isArray(input.content)
+    && (keys === "clientMessageId,content,goal,selectedJobPreparation"
+      || (keys === "clientMessageId,content,goal,intent,selectedJobPreparation" && Object.keys(intent).sort().join(",") === "kind,version"
+        && intent.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && intent.version === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.version))
   const selectedJobBatchPreparation = row.source === "user" && row.executionMode === "canonical_task_graph"
     && parseSelectedJobBatchTurnIdentity(row.input) ? true : undefined
   return {
@@ -158,6 +161,7 @@ export function turnDto(row: TurnQueryRow) {
     source: row.source,
     goal: typeof input.goal === "string" ? redactString(input.goal) : "Process agent task",
     ...(selectedJobId ? { selectedJobId } : {}), ...(selectedJobBatchPreparation ? { selectedJobBatchPreparation } : {}),
+    ...(reviewedApplicationSource ? { reviewedApplicationSource: true as const } : {}),
     status: row.status,
     revision: row.revision,
     activeStepId: row.steps[0]?.id ?? null,
@@ -169,7 +173,6 @@ export function turnDto(row: TurnQueryRow) {
 }
 
 export interface TaskQueryRow extends CursorRow {
-  id: string
   sessionId: string
   turnId: string | null
   rootTaskId: string | null
@@ -222,7 +225,6 @@ function isDigest(value: unknown): value is string {
 }
 
 export function taskDto(row: TaskQueryRow) {
-  const legacy = projectLegacySubAgentTask(row)
   const evidencePreview = projectTaskEvidencePreview(row)
   const artifactRef = projectArtifactRef(row.result, row.role, row.taskType, row.status)
   return {
@@ -235,7 +237,7 @@ export function taskDto(row: TaskQueryRow) {
     path: row.path,
     role: row.role,
     taskType: row.taskType,
-    status: legacy.status,
+    status: projectLegacySubAgentTask(row).status,
     goal: redactString(row.goal),
     confidence: row.confidence, attemptCount: Number.isSafeInteger(row.attemptCount) && Number(row.attemptCount) > 0 ? Number(row.attemptCount) : null,
     failureReason: row.failureReason ? redactString(row.failureReason) : null,
