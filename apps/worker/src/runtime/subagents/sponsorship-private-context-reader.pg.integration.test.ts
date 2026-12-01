@@ -66,6 +66,7 @@ function dedicatedDisposableUrl(): string | null {
 }
 
 const databaseUrl = dedicatedDisposableUrl()
+const productionChildRuntime = databaseUrl ? await import("./production-child-runtime.js") : null
 const describeWithDisposablePostgres = databaseUrl ? describe : describe.skip
 const fixtures: Fixture[] = []
 
@@ -483,13 +484,11 @@ async function startFixtureScoutGraph(db: Pool, value: Fixture, scoutCount = val
 
 describeWithDisposablePostgres("private sponsorship context reader with disposable PostgreSQL", () => {
   let pool: Pool | undefined
-  let productionChildRuntime: typeof import("./production-child-runtime.js")
 
   beforeAll(async () => {
     if (!databaseUrl) return
     pool = new Pool({ connectionString: databaseUrl, max: 8 })
     await pool.query("SELECT 1")
-    productionChildRuntime = await import("./production-child-runtime.js")
   })
 
   afterEach(async () => {
@@ -504,7 +503,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
 
   it.each(["valid", "missing", "foreign_step", "invalid_digest"] as const)("binds the native Scout only to its persisted archived Job (%s)", async mode => {
     const db = pool
-    if (!db) throw new Error("Disposable PostgreSQL fixture was not initialized")
+    if (!db || !productionChildRuntime) throw new Error("Disposable PostgreSQL fixture was not initialized")
     const value = fixture(), jobId = value.jobIds[0]
     await seed(db, value)
     await db.query('UPDATE "Job" SET "description" = $3 WHERE "id" = $1 AND "userId" = $2', [jobId, value.userId, PRIVATE_REVIEW_DESCRIPTION])
