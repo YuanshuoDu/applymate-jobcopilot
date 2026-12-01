@@ -17384,7 +17384,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let rootToolsAtRevise: string[] = [], rootToolsAtRetirement: string[] = []
     let rootToolsAtBerlinRetirement: string[] = []
     let initialGraphRevision: number | undefined, reviseExpectedRevision: number | undefined, retirementExpectedRevision: number | undefined
-    let berlinPlanExpectedRevision: number | undefined, dublinRetirementExpectedRevision: number | undefined
+    let berlinPlanExpectedRevision: number | undefined, berlinPlanAcceptedRevision: number | undefined
+    let dublinRetirementExpectedRevision: number | undefined
     let dublinRetirementRetryExpectedRevision: number | undefined, berlinStartedLifecycleRevision: number | undefined
     let berlinStartedAttemptCount: number | undefined, berlinStartedLeaseOwner: string | undefined
     let dublinMismatchCurrentRevision: number | undefined
@@ -17908,6 +17909,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               || !childDispatchQueuePaused || !childDispatchQueue || !(await childDispatchQueue.isPaused())) {
               throw new Error("Second retirement did not follow the accepted Berlin replacement plan")
             }
+            berlinPlanAcceptedRevision = planResult.revision
             berlinTaskId = berlin.taskId
             rootToolsAtBerlinRetirement = request.tools.map(tool => record(tool)?.name).filter((name): name is string => typeof name === "string")
             if (!rootToolsAtBerlinRetirement.includes("agent.retire_superseded_scout")) {
@@ -18036,13 +18038,17 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               const acceptedPlanNodes = Array.isArray(acceptedPlan?.nodes) ? acceptedPlan.nodes.map(record) : []
               const acceptedBerlin = acceptedPlanNodes.find(node => node?.key === "scout-berlin-final")
               const freshGraphRevision = graph?.revision
+              const expectedBerlinPlanRevision = typeof berlinPlanExpectedRevision === "number"
+                && Number.isSafeInteger(berlinPlanExpectedRevision) ? berlinPlanExpectedRevision + 1 : null
               if (dublinList.shape !== "tasks_array" || !["exact", "redacted_only"].includes(dublinList.idMatch)
                 || dublinList.status !== "running" || berlinList.shape !== "tasks_array"
                 || !["exact", "redacted_only"].includes(berlinList.idMatch) || berlinList.status !== "running"
                 || !dublin?.taskId || dublin.taskId !== dublinTaskId || !berlin?.taskId || berlin.taskId !== berlinTaskId
                 || acceptedPlan?.status !== "accepted" || acceptedBerlin?.taskId !== berlinTaskId || acceptedBerlin?.status !== "queued"
+                || typeof acceptedPlan.revision !== "number" || !Number.isSafeInteger(acceptedPlan.revision)
+                || expectedBerlinPlanRevision === null || acceptedPlan.revision !== expectedBerlinPlanRevision
+                || berlinPlanAcceptedRevision !== acceptedPlan.revision
                 || typeof freshGraphRevision !== "number" || !Number.isSafeInteger(freshGraphRevision)
-                || acceptedPlan.revision !== freshGraphRevision
                 || fresh.state.currentRevision !== freshGraphRevision || fresh.state.agendaPlanRevision !== freshGraphRevision
                 || fresh.state.unresolvedInputs.length !== 0) {
                 throw new Error("Dublin retirement refresh task projection or current graph is invalid")
@@ -18057,6 +18063,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               }
               adapterStage = "verify_dublin_refresh_continuation"
               if (!secondConfirmationVisible || !requestHasBerlin || !dublinFirstMismatchObserved
+                || freshGraphRevision !== berlinStartedLifecycleRevision
+                || berlinPlanAcceptedRevision === undefined || freshGraphRevision <= berlinPlanAcceptedRevision
                 || dublinMismatchCurrentRevision !== freshGraphRevision) {
                 throw new Error("Dublin retirement refresh lacks the earlier confirmed Berlin plan or exact no-write mismatch")
               }
