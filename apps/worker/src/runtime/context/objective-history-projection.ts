@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto"
 import type pg from "pg"
+import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "@jobcopilot/shared"
 import { hasSelectedJobPreparation, rootTaskHistoryObjectiveDigest, rootTaskHistoryOrigin } from "./root-task-history-fence.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
-export const OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION = 2
+export { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }
 const TERMINAL_TYPES = ["turn.completed", "turn.failed", "turn.interrupted"] as const
 
 export type RootObjectiveHistoryIdentity = Readonly<{
