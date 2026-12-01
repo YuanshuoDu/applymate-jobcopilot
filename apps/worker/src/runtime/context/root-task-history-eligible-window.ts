@@ -4,13 +4,11 @@ import type pg from "pg"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
 import { parseRootTaskHistoryChronologyXid8 } from "./root-task-history-chronology-witness.js"
 import type { ScheduledAutomationCriteria } from "../subagents/scheduled-automation-snapshot.js"
-
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
 const MAX_IDENTIFIER_BYTES = 256
 export const ROOT_TASK_HISTORY_ELIGIBLE_PAGE_SIZE = 64
 export const ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET = 128
-
 export type RootTaskHistoryEligibleCursor = Readonly<{
   xid8: string; turnId: string; terminalEventId: string; witnessEventId: string
 }>
@@ -34,9 +32,7 @@ export type RootTaskHistoryEligiblePage = Readonly<{
   cursor: RootTaskHistoryEligibleCursor | null; work: RootTaskHistoryEligibleWork
 }>
 export type RootTaskHistoryEligibleWindow = RootTaskHistoryEligiblePage
-
 const SCOPE_SCHEMA = "agent-harness.v2.root-task-history-eligible-ordinary-scope.v1"
-
 function safeError(): Error { return new Error("root_task_history_eligible_window_invalid") }
 function text(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.trim() === value
@@ -62,8 +58,8 @@ function normalizedList(value: unknown, minimum: number): readonly string[] {
   } catch { throw safeError() }
   const normalized: string[] = []
   for (const item of entries) {
-    if (!text(item) || item.length > 160) throw safeError()
-    normalized.push(item)
+    if (typeof item !== "string" || !item.trim() || item.includes("\0") || item.length > 160) throw safeError()
+    normalized.push(item.trim())
   }
   return normalized
 }
@@ -74,7 +70,6 @@ function normalizedCriteria(value: ScheduledAutomationCriteria | null): readonly
     return [normalizedList(value.targetRoles, 1), normalizedList(value.targetLocations, 0), value.minScore]
   } catch { throw safeError() }
 }
-
 /** Hashes the ordinary complete Objective digest, origin and normalized role/location/minScore criteria. */
 export function rootTaskHistoryEligibleScopeKey(scope: RootTaskHistoryEligibleScope): string {
   if (scope.semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
@@ -83,7 +78,6 @@ export function rootTaskHistoryEligibleScopeKey(scope: RootTaskHistoryEligibleSc
   return createHash("sha256").update(JSON.stringify([SCOPE_SCHEMA, scope.semanticsVersion,
     scope.objectiveDigest, scope.canonicalOrigin, criteria])).digest("hex")
 }
-
 function validCursor(value: RootTaskHistoryEligibleCursor | undefined, start: bigint): boolean {
   return value === undefined || (parseRootTaskHistoryChronologyXid8(value.xid8) !== undefined
     && BigInt(value.xid8) < start && text(value.turnId) && text(value.terminalEventId) && text(value.witnessEventId))
@@ -138,20 +132,28 @@ function runSql(): string {
     )
     SELECT run."userId", run."semanticsVersion", run."scopeKey", run."sessionId", run."isCertified",
       run."newestXid8"::text AS "newestXid8", run."newestTurnId", run."newestTerminalEventId", run."newestWitnessEventId",
-      run."oldestXid8"::text AS "oldestXid8", run."oldestTurnId", run."oldestTerminalEventId", run."oldestWitnessEventId"
+      run."oldestXid8"::text AS "oldestXid8", run."oldestTurnId", run."oldestTerminalEventId", run."oldestWitnessEventId",
+      run."newestCandidateId"::text AS "newestCandidateId", newest_endpoint."candidateId"::text AS "newestEndpointCandidateId",
+      newest_endpoint."userId" AS "newestCandidateUserId", newest_endpoint."semanticsVersion" AS "newestCandidateSemanticsVersion",
+      newest_endpoint."scopeKey" AS "newestCandidateScopeKey", newest_endpoint."sessionId" AS "newestCandidateSessionId",
+      newest_endpoint."terminalWitnessXid8" AS "newestCandidateXid8", newest_endpoint."turnId" AS "newestCandidateTurnId",
+      newest_endpoint."terminalEventId" AS "newestCandidateTerminalEventId", newest_endpoint."terminalWitnessEventId" AS "newestCandidateWitnessEventId",
+      run."oldestCandidateId"::text AS "oldestCandidateId", oldest_endpoint."candidateId"::text AS "oldestEndpointCandidateId",
+      oldest_endpoint."userId" AS "oldestCandidateUserId", oldest_endpoint."semanticsVersion" AS "oldestCandidateSemanticsVersion",
+      oldest_endpoint."scopeKey" AS "oldestCandidateScopeKey", oldest_endpoint."sessionId" AS "oldestCandidateSessionId",
+      oldest_endpoint."terminalWitnessXid8" AS "oldestCandidateXid8", oldest_endpoint."turnId" AS "oldestCandidateTurnId",
+      oldest_endpoint."terminalEventId" AS "oldestCandidateTerminalEventId", oldest_endpoint."terminalWitnessEventId" AS "oldestCandidateWitnessEventId"
     FROM nearest AS run
-    JOIN "agent_root_history_eligible_candidates" AS newest ON newest."candidateId" = run."newestCandidateId"
-      AND newest."userId" = run."userId" AND newest."semanticsVersion" = run."semanticsVersion"
-      AND newest."scopeKey" = run."scopeKey" AND newest."sessionId" = run."sessionId"
-      AND ROW(newest."terminalWitnessXid8", newest."turnId" COLLATE "C", newest."terminalEventId" COLLATE "C",
-        newest."terminalWitnessEventId" COLLATE "C") = ROW(run."newestXid8", run."newestTurnId" COLLATE "C",
-        run."newestTerminalEventId" COLLATE "C", run."newestWitnessEventId" COLLATE "C")
-    JOIN "agent_root_history_eligible_candidates" AS oldest ON oldest."candidateId" = run."oldestCandidateId"
-      AND oldest."userId" = run."userId" AND oldest."semanticsVersion" = run."semanticsVersion"
-      AND oldest."scopeKey" = run."scopeKey" AND oldest."sessionId" = run."sessionId"
-      AND ROW(oldest."terminalWitnessXid8", oldest."turnId" COLLATE "C", oldest."terminalEventId" COLLATE "C",
-        oldest."terminalWitnessEventId" COLLATE "C") = ROW(run."oldestXid8", run."oldestTurnId" COLLATE "C",
-        run."oldestTerminalEventId" COLLATE "C", run."oldestWitnessEventId" COLLATE "C")`
+    JOIN LATERAL (SELECT newest."candidateId"::text AS "candidateId", newest."userId", newest."semanticsVersion",
+        newest."scopeKey", newest."sessionId", newest."terminalWitnessXid8"::text AS "terminalWitnessXid8",
+        newest."turnId", newest."terminalEventId", newest."terminalWitnessEventId"
+      FROM "agent_root_history_eligible_candidates" AS newest
+      WHERE newest."candidateId" = run."newestCandidateId" LIMIT 1) AS newest_endpoint ON TRUE
+    JOIN LATERAL (SELECT oldest."candidateId"::text AS "candidateId", oldest."userId", oldest."semanticsVersion",
+        oldest."scopeKey", oldest."sessionId", oldest."terminalWitnessXid8"::text AS "terminalWitnessXid8",
+        oldest."turnId", oldest."terminalEventId", oldest."terminalWitnessEventId"
+      FROM "agent_root_history_eligible_candidates" AS oldest
+      WHERE oldest."candidateId" = run."oldestCandidateId" LIMIT 1) AS oldest_endpoint ON TRUE`
 }
 
 function rowCursor(row: Row, xidKey: string, turnKey: string, eventKey: string, witnessKey: string): RootTaskHistoryEligibleCursor | undefined {
@@ -185,8 +187,16 @@ async function containingRun(client: Queryable, input: RootTaskHistoryEligibleIn
   if (result.rows.length !== 1) throw safeError()
   const row = result.rows[0]!, oldest = rowCursor(row, "oldestXid8", "oldestTurnId", "oldestTerminalEventId", "oldestWitnessEventId")
   const newest = rowCursor(row, "newestXid8", "newestTurnId", "newestTerminalEventId", "newestWitnessEventId")
+  const endpointMatches = (side: "oldest" | "newest", bound: RootTaskHistoryEligibleCursor | undefined) => {
+    const stored = rowCursor(row, `${side}CandidateXid8`, `${side}CandidateTurnId`, `${side}CandidateTerminalEventId`, `${side}CandidateWitnessEventId`), id = row[`${side}CandidateId`]
+    return typeof id === "string" && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
+      && row[`${side}EndpointCandidateId`] === id && !!bound && !!stored && row[`${side}CandidateUserId`] === input.userId
+      && row[`${side}CandidateSemanticsVersion`] === input.semanticsVersion && row[`${side}CandidateScopeKey`] === input.scopeKey
+      && row[`${side}CandidateSessionId`] === input.currentSessionId && compareTuple(stored, bound) === 0
+  }
   if (row.userId !== input.userId || row.semanticsVersion !== input.semanticsVersion || row.scopeKey !== input.scopeKey
     || row.sessionId !== input.currentSessionId || row.isCertified !== true || !oldest || !newest
+    || !endpointMatches("oldest", oldest) || !endpointMatches("newest", newest)
     || compareTuple(oldest, tuple) > 0 || compareTuple(tuple, newest) > 0) throw safeError()
   return { oldest, newest }
 }
