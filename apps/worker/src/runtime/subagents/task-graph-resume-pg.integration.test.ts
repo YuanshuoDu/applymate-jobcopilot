@@ -18674,6 +18674,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
            JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
            JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
            WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."type" = $5
+             AND event."causationId" = call."stepId"
              AND event."taskId" = $6 AND event."itemId" = $7 AND turn."rootTaskId" = $3
              AND turn."userId" = $8 AND session."userId" = $8`,
           [value.sessionId, value.turnId, rootTaskId, dublinRetireCallId, TASK_GRAPH_SUPERSEDED_SCOUT_RETIREMENT_EVENT_TYPE,
