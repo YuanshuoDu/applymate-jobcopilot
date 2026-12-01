@@ -217,7 +217,35 @@ function fillTaskDisposition(waitStatus, matchedTaskIds, targetTaskId, taskStatu
   failModel("application_fill_child_terminal_status_invalid")
 }
 
-function fixtureModel() {
+export function reviewedMultipartFinalGate(userId, report) {
+  const sessionId = "full-loop-reviewed-session-" + userId.slice("full-loop-user-".length) + "-multipart"
+  let pendingRelease, held = false
+  return {
+    sessionId,
+    async beforeFinalResponse(request) {
+      const metadata = request.metadata
+      if (held || metadata?.userId !== userId || metadata?.sessionId !== sessionId
+        || typeof metadata.turnId !== "string" || request.signal?.aborted) return
+      held = true
+      await new Promise(resolve => {
+        const release = () => {
+          clearTimeout(deadline)
+          request.signal?.removeEventListener("abort", release)
+          pendingRelease = undefined
+          resolve()
+        }
+        const deadline = setTimeout(release, 45_000)
+        deadline.unref?.()
+        request.signal?.addEventListener("abort", release, { once: true })
+        pendingRelease = release
+        report("REVIEWED_MULTIPART_FINAL_HELD")
+      })
+    },
+    release() { pendingRelease?.() },
+  }
+}
+
+function fixtureModel({ beforeFinalResponse } = {}) {
   return {
     adapter: {
       id: "application-task-full-loop-model", profile: modelProfile(),
@@ -236,6 +264,7 @@ function fixtureModel() {
 
         const { history: waitHistory, requestedCount } = agentWaitHistory(request, targetTaskId)
         if (waitHistory.at(-1)?.disposition === "complete") {
+          await beforeFinalResponse?.(request)
           yield { type: "text_delta", text: "The synthetic application fill reached its durable review boundary." }
           yield { type: "completed", finishReason: "stop" }
           return

@@ -30,6 +30,7 @@ const candidateEmail = `${runId.slice(0, 1)}@${runId.slice(1, 3)}.co`
 const reviewedGoal = "FULL_LOOP_REVIEWED_SOURCE: produce and review a selected-job cover letter"
 const reviewedLetter = "SYNTHETIC REVIEWED COVER LETTER — isolated fill only."
 const reviewedDestination = "https://boards.greenhouse.io/example-reviewed/jobs/1"
+const reviewedMultipartDestination = "https://boards.greenhouse.io/example-reviewed-native/jobs/1"
 const reviewedBridgeSecret = `full-loop-reviewed-bridge-${runId}`
 const reviewedBridgeSocket = join(tmpdir(), `am-${runId.slice(0, 16)}-rf.sock`)
 const ids = {
@@ -191,6 +192,8 @@ type FixtureStats = {
   reviewedBrowserWritesSealed: boolean
   deniedBrowserWriteCount: number
   reviewedReceiverRequestCount: number
+  reviewedReceiverAcceptedCount: number
+  reviewedReceiverReceiptCount: number
   blocked: string[]
   requests: string[]
   browserTrace: string[]
@@ -271,7 +274,7 @@ async function assertEgressBlocked(): Promise<void> {
   }
 }
 
-function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe"): Child {
+function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker"): Child {
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode], {
     cwd: workerCwd,
     env: {
@@ -526,7 +529,9 @@ async function startReviewedBridge(): Promise<void> {
       }))
       const body = await response.text()
       const status = response.status === 200 ? jsonString(JSON.parse(body), "status") ?? null : null
-      const lost = status === "queued" && !dropped
+      const owner = status === "queued" && !dropped && outboxId
+        ? await testDb.agentOutbox.findUnique({ where: { id: outboxId }, select: { aggregateId: true } }) : null
+      const lost = owner?.aggregateId === `full-loop-reviewed-session-${runId}-positive`
       if (outboxId && reviewedBridgeAttempts.length < 256) reviewedBridgeAttempts.push({ outboxId, status, lost })
       if (lost) { dropped = true; outgoing.destroy(); return }
       outgoing.writeHead(response.status, { "content-type": "application/json" }).end(body)
@@ -1073,7 +1078,7 @@ async function reviewedWakeupCheckpoint(sessionId: string, turnId: string, waitI
   }
 }
 
-async function startReviewedSource(label: "positive" | "denied"): Promise<ReviewedScenario> {
+async function startReviewedSource(label: "positive" | "denied" | "multipart"): Promise<ReviewedScenario> {
   await seedPrimaryCandidate()
   if (!worker || exited(worker)) {
     worker = spawnFixture("worker")
@@ -1083,7 +1088,8 @@ async function startReviewedSource(label: "positive" | "denied"): Promise<Review
   reviewedScopes.push(scope)
   await testDb.job.create({ data: {
     id: scope.jobId, userId: ids.user, company: "ApplyMate Synthetic Fixture Employer", role: "Software Engineer", location: "Dublin",
-    url: reviewedDestination, description: "Synthetic selected-job description for isolated reviewed form-fill testing.",
+    url: label === "multipart" ? reviewedMultipartDestination : reviewedDestination,
+    description: "Synthetic selected-job description for isolated reviewed form-fill testing.",
     keywords: "TypeScript", score: 92, workflowState: "ready_to_apply", status: "saved",
   } })
   await testDb.agentSession.create({ data: { id: scope.sessionId, userId: ids.user, goal: "Review a synthetic job application", status: "running", source: "application_full_loop" } })
@@ -1595,16 +1601,17 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     expect((await requestFixtureStats()).submitCount).toBe(1)
   }, 300_000)
 
-  it("carries an authenticated reviewed source through the durable publisher to one submit-disabled Fill", async ({ onTestFinished }) => {
-    const scenario = await startReviewedSource("positive")
+  async function witnessReviewedFill(label: "positive" | "multipart", cleanup: (callback: () => Promise<void>) => void) {
+    const bridgeOffset = reviewedBridgeAttempts.length
+    const scenario = await startReviewedSource(label)
     const proof = await readReviewedSourceProof(scenario)
     const { sessionId, jobId, sourceTurnId } = scenario
-    const { approvalId, waitItemId, reviewTurnId, applicationTaskId, approve } = await issueReviewedWait(scenario, "positive")
+    const { approvalId, waitItemId, reviewTurnId, applicationTaskId, approve } = await issueReviewedWait(scenario, label)
     const before = await requestFixtureStats()
     if (!turnQueue) throw new Error("reviewed_turn_queue_unavailable")
     const reviewedWorker = worker, reviewedStdin = reviewedWorker?.stdin
     if (!reviewedWorker || !reviewedStdin) throw new Error("reviewed_worker_command_unavailable")
-    onTestFinished(async () => {
+    cleanup(async () => {
       if (exited(reviewedWorker)) return
       reviewedStdin.write("stop-reviewed-wakeups\n")
       await waitLine(reviewedWorker, "REVIEWED_WAKEUP_CONSUMER_CLOSED")
@@ -1616,7 +1623,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     await turnQueue.pause()
     const handoff = await (async () => {
       try {
-        const decision = await approve("positive")
+        const decision = await approve(label)
         expect(decision.status).toBe(202)
         expect(await jsonResponse(decision)).toMatchObject({ waitId: approvalId, turnId: reviewTurnId, status: "approved", disposition: "resolved" })
         const outboxes = await testDb.agentOutbox.findMany({ where: { topic: "agent.reviewed-fill.dispatch", aggregateId: sessionId } })
@@ -1664,9 +1671,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       return current.publishedAt ? current : null
     }, 30_000)
     expect(published.attemptCount).toBe(1)
-    expect(reviewedBridgeAttempts.every(attempt => attempt.outboxId === handoff.id)).toBe(true)
-    expect(reviewedBridgeAttempts.filter(attempt => attempt.status !== "deferred").map(({ status, lost }) => ({ status, lost })))
-      .toEqual([{ status: "queued", lost: true }, { status: "duplicate", lost: false }])
+    const attempts = reviewedBridgeAttempts.slice(bridgeOffset)
+    expect(attempts.every(attempt => attempt.outboxId === handoff.id)).toBe(true)
+    expect(attempts.filter(attempt => attempt.status !== "deferred").map(({ status, lost }) => ({ status, lost })))
+      .toEqual(label === "positive" ? [{ status: "queued", lost: true }, { status: "duplicate", lost: false }] : [{ status: "queued", lost: false }])
 
     const fill = await pollReviewed("reviewed_fill_form_filled_timeout", async () => {
       const task = await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } })
@@ -1721,6 +1729,11 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     }, 20_000)
     expect(after.reviewedGetCount).toBeGreaterThan(before.reviewedGetCount)
     await assertNoReviewedSubmit(sessionId, applicationTaskId)
+    return { sessionId, jobId, applicationTaskId, fillTurnId, approvalId: submit.id, artifactHash: manifest.hash }
+  }
+
+  it("carries an authenticated reviewed source through the durable publisher to one submit-disabled Fill", async ({ onTestFinished }) => {
+    await witnessReviewedFill("positive", onTestFinished)
   }, 300_000)
 
   it("denies the actual issued reviewed receipt after expiry and denies changed source material before browser fill", async () => {
@@ -1756,7 +1769,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     await assertNoReviewedSubmit(scenario.sessionId, applicationTaskId)
   }, 300_000)
 
-  it("denies an unrouted native reviewed POST at the browser front door", async () => {
+  let reviewedBrowserContained = false
+  async function witnessBrowserContainment() {
     if (!site?.stdin) throw new Error("reviewed_browser_containment_site_unavailable")
     const before = await requestFixtureStats()
     expect(before).toMatchObject({ reviewedBrowserWritesSealed: false, deniedBrowserWriteCount: 0,
@@ -1771,8 +1785,106 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(probe.exitCode).toBe(0)
       expect(await requestFixtureStats()).toMatchObject({ reviewedBrowserWritesSealed: true, deniedBrowserWriteCount: 1,
         reviewedReceiverRequestCount: 0, submitCount: before.submitCount, reviewedSubmitCount: before.reviewedSubmitCount, blocked: [] })
+      reviewedBrowserContained = true
     } finally { await stopFixture(probe) }
-  }, 90_000)
+  }
+
+  it("denies an unrouted native reviewed POST at the browser front door", witnessBrowserContainment, 90_000)
+
+  it("requires the actual native multipart attachment before one protected submission and receipt", async ({ onTestFinished }) => {
+    if (!reviewedBrowserContained) await witnessBrowserContainment()
+    const receiver = site, receiverCommands = receiver?.stdin
+    if (!receiver || !receiverCommands) throw new Error("reviewed_multipart_receiver_unavailable")
+    await stopFixture(worker)
+    const submitWorker = spawnFixture("reviewed-submit-worker")
+    worker = submitWorker
+    await waitLine(submitWorker, "WORKER_READY", 90_000)
+    const { sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash } = await witnessReviewedFill("multipart", onTestFinished)
+    try {
+      await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_HELD")
+      const fill = await testDb.agentTurn.findFirstOrThrow({ where: { id: fillTurnId, userId: ids.user, sessionId },
+        select: { status: true, executionMode: true, leaseOwnerId: true, leaseExpiresAt: true } })
+      expect(fill).toMatchObject({ status: "in_progress", executionMode: "canonical_task_graph", leaseOwnerId: expect.any(String) })
+      expect(Boolean(fill.leaseExpiresAt && fill.leaseExpiresAt > new Date())).toBe(true)
+      await assertNoReviewedSubmit(sessionId, applicationTaskId)
+      expect(await testDb.submissionAttempt.count({ where: { receiptId: approvalId, userId: ids.user, jobId } })).toBe(0)
+      expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: 0, reviewedReceiverAcceptedCount: 0, reviewedReceiverReceiptCount: 0 })
+
+      const [{ GET }, { POST }] = await Promise.all([
+        import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route"), import("@/app/api/agent/sessions/[id]/actions/route"),
+      ])
+      const token = await signedBearer(ids.user), actionPath = `/api/agent/sessions/${sessionId}/actions`
+      const read = await GET(apiRequest(`/api/agent/sessions/${sessionId}/approvals/${approvalId}`, token, "GET"), {
+        params: Promise.resolve({ id: sessionId, approvalId }),
+      })
+      expect(read.status).toBe(200)
+      const nonce = jsonString(await jsonResponse(read), "receiptNonce")
+      if (!nonce) throw new Error("reviewed_multipart_submit_nonce_unavailable")
+      receiverCommands.write("arm-reviewed-multipart-receiver\n")
+      await waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ARMED")
+      const approve = () => POST(apiRequest(actionPath, token, "POST", {
+        type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
+      }), { params: Promise.resolve({ id: sessionId }) })
+      expect((await approve()).status).toBe(200)
+      const dispatches = await testDb.agentOutbox.findMany({ where: { topic: "application.submit.dispatch", aggregateId: sessionId } })
+      expect(dispatches).toHaveLength(1)
+      const dispatch = dispatches[0]!, workerTaskId = jsonString(dispatch.payload, "workerTaskId"), constraintHash = jsonString(dispatch.payload, "constraintHash")
+      if (!workerTaskId || !constraintHash) throw new Error("reviewed_multipart_submit_dispatch_scope_invalid")
+      expect(dispatch.payload).toMatchObject({ userId: ids.user, sessionId, jobId, applicationTaskId, fillTurnId, receiptId: approvalId })
+
+      const capture = await waitLine(submitWorker, "REVIEWED_MULTIPART_CAPTURE", 60_000)
+      const nativeBound = capture === "REVIEWED_MULTIPART_CAPTURE bound"
+      if (nativeBound) {
+        await Promise.all([waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
+          waitLine(submitWorker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"), waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")])
+        expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: 1, reviewedReceiverAcceptedCount: 1, reviewedReceiverReceiptCount: 0 })
+        const locked = await testDb.$queryRaw<Array<{ checkpoint: string }>>`
+          SELECT task."checkpoint" FROM "application_tasks" AS task
+          JOIN "agent_sessions" AS session ON session."id" = task."sessionId" AND session."userId" = task."userId"
+          JOIN "agent_turns" AS turn ON turn."id" = task."fillTurnId" AND turn."sessionId" = session."id" AND turn."userId" = session."userId"
+          WHERE task."id" = ${applicationTaskId} AND task."userId" = ${ids.user} AND task."jobId" = ${jobId}
+            AND task."sessionId" = ${sessionId} AND task."fillTurnId" = ${fillTurnId} AND task."workerTaskId" = ${workerTaskId}
+          FOR UPDATE OF session, turn, task NOWAIT`
+        expect(locked).toEqual([{ checkpoint: "submission_request_started" }])
+        receiverCommands.write("release-reviewed-multipart-receipt\n")
+        await waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_VERIFIED")
+      } else {
+        expect(["attachment_unavailable", "attachment_mismatch", "headers_unavailable", "length_mismatch"]
+          .map(status => `REVIEWED_MULTIPART_CAPTURE ${status}`)).toContain(capture)
+      }
+
+      await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId: ids.user, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
+      const [attempt, terminalTask, approvedReceipt] = await Promise.all([
+        testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
+        testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } }),
+        testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { status: true, consumedAt: true } }),
+      ])
+      expect(attempt).toMatchObject({ userId: ids.user, jobId, receiptId: approvalId, constraintHash, artifactHash })
+      expect(approvedReceipt).toEqual({ status: "consumed", consumedAt: expect.any(Date) })
+      if (nativeBound) {
+        expect(attempt).toMatchObject({ state: "submitted", responseRef: `application:${applicationTaskId}`, errorCode: null })
+        expect(terminalTask).toMatchObject({ status: "submitted", checkpoint: "submission_verified", workerTaskId, fillTurnId })
+        const starts = await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
+          type: "submission_execution_started", actor: "worker" }, select: { data: true } })
+        expect(starts).toEqual([{ data: expect.objectContaining({ applicationTaskId, userId: ids.user, jobId, sessionId,
+          fillTurnId, workerTaskId, approvalId, constraintHash }) }])
+      } else {
+        expect(attempt.state).not.toBe("submitted")
+        expect(attempt.responseRef).toBeNull()
+        expect(submitWorker.lines).not.toContain("REVIEWED_MULTIPART_START_ACKNOWLEDGED")
+        expect(submitWorker.lines).not.toContain("REVIEWED_MULTIPART_RECEIPT_VERIFIED")
+      }
+      const { isReplayableSubmitState } = await import("@/lib/apply-queue-client")
+      const replay = await approve()
+      expect(replay.status).toBe(isReplayableSubmitState(terminalTask.status, terminalTask.checkpoint) ? 200 : 409)
+      if (replay.status === 200) expect(await jsonResponse(replay)).toMatchObject({ queued: true, taskId: workerTaskId, duplicate: true })
+      expect(await testDb.agentOutbox.count({ where: { topic: "application.submit.dispatch", aggregateId: sessionId } })).toBe(1)
+      const delivered = nativeBound ? 1 : 0
+      expect(await requestFixtureStats()).toMatchObject({ reviewedSubmitCount: 0, blocked: [], reviewedReceiverRequestCount: delivered,
+        reviewedReceiverAcceptedCount: delivered, reviewedReceiverReceiptCount: delivered })
+    } finally { submitWorker.stdin?.write("release-reviewed-multipart-final\n") }
+    expect((await reviewedTurnTerminal(sessionId, fillTurnId)).status).toBe("completed")
+  }, 300_000)
 })
 
 async function requestFixtureStats(): Promise<FixtureStats> {

@@ -4,8 +4,10 @@ import { connect as connectTcp } from "node:net"
 import { createHash } from "node:crypto"
 import { chmod, readFile, unlink } from "node:fs/promises"
 import { HOST, REVIEWED_COVER_LETTER, REVIEWED_FILL_BRIDGE_PATH, REVIEWED_SOURCE_GOAL,
-  fixtureModel, required, reviewedChildModel, reviewedPlanModel, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
+  fixtureModel, required, reviewedChildModel, reviewedMultipartFinalGate, reviewedPlanModel, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
 import { applicationFillStageTrace, traceApplicationFillExecutor } from "./application-task-full-loop.trace-support.mjs"
+import { createReviewedFixtureQueueWorker, createReviewedSubmitReceiver, provisionReviewedSubmitTransport,
+  REVIEWED_MULTIPART_PATH, REVIEWED_MULTIPART_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
 
 const [, , mode] = process.argv
 const SOCKET = process.env.APPLICATION_TASK_FULL_LOOP_SOCKET_PATH
@@ -34,7 +36,7 @@ async function startSite() {
   const reviewedHash = createHash("sha256").update(REVIEWED_COVER_LETTER).digest("hex")
   await unlink(SOCKET).catch(() => undefined)
   let reviewedBrowserWritesSealed = false
-  let deniedBrowserWriteCount = 0, reviewedReceiverRequestCount = 0
+  let deniedBrowserWriteCount = 0
   let submitCount = 0
   let reviewedGetCount = 0, reviewedMaterialExactCount = 0, reviewedSubmitCount = 0
   const requests = []
@@ -93,10 +95,13 @@ async function startSite() {
       response.writeHead(204).end()
       return
     }
-    if (request.method === "GET" && requestUrl.pathname === REVIEWED_FORM_PATH) {
+    const multipart = reviewedBrowserWritesSealed && requestUrl.pathname === REVIEWED_MULTIPART_PATH
+    if (request.method === "GET" && (requestUrl.pathname === REVIEWED_FORM_PATH || multipart)) {
       reviewedGetCount += 1
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
-      response.end(`<!doctype html><title>Fixture Application</title><form method="post" action="${REVIEWED_FORM_PATH}">
+      const action = multipart ? REVIEWED_MULTIPART_PATH : REVIEWED_FORM_PATH
+      response.end(`<!doctype html><title>Fixture Application</title><form method="post" action="${action}"${multipart ? ' enctype="multipart/form-data"' : ""}>
+        ${multipart ? '<label for="resume">Resume</label><input id="resume" name="resume" type="file" required>' : ""}
         <label for="first_name">First name</label><input id="first_name" name="first_name" required>
         <label for="cover_letter">Cover letter</label><textarea id="cover_letter" name="cover_letter" required></textarea>
         <button id="submit-app" type="submit">Submit application</button></form>
@@ -146,17 +151,13 @@ async function startSite() {
     response.writeHead(404).end("fixture route not found")
   })
   // CONNECT only reaches the browser front door. The private receiver is closed to submissions by default.
-  const reviewedReceiver = createHttpsServer(certificates, (request, response) => {
-    reviewedReceiverRequestCount += 1
-    request.resume()
-    response.writeHead(403).end()
-  })
-  for (const server of [site, reviewedReceiver]) server.on("connection", socket => {
+  const reviewedReceiver = createReviewedSubmitReceiver(certificates, say)
+  for (const server of [site, reviewedReceiver.server]) server.on("connection", socket => {
     siteSockets.add(socket)
     socket.once("close", () => siteSockets.delete(socket))
   })
   await listen(site, SOCKET)
-  await listen(reviewedReceiver, reviewedReceiverSocket)
+  await listen(reviewedReceiver.server, reviewedReceiverSocket)
   await chmod(reviewedReceiverSocket, 0o600)
   const proxy = createHttpServer((request, response) => {
     if (request.method === "POST" && request.url === REVIEWED_FILL_BRIDGE_PATH) {
@@ -218,8 +219,12 @@ async function startSite() {
         reviewedBrowserWritesSealed = true
         say("REVIEWED_BROWSER_WRITES_SEALED")
       }
+      if (line === "arm-reviewed-multipart-receiver" && reviewedBrowserWritesSealed && reviewedReceiver.arm()) {
+        say("REVIEWED_MULTIPART_RECEIVER_ARMED")
+      }
+      if (line === "release-reviewed-multipart-receipt" && reviewedReceiver.deliverReceipt()) say("REVIEWED_MULTIPART_RECEIPT_RELEASED")
       if (line === "stats") say(`FIXTURE_STATE ${JSON.stringify({ submitCount, reviewedGetCount, reviewedMaterialExactCount,
-        reviewedSubmitCount, reviewedBrowserWritesSealed, deniedBrowserWriteCount, reviewedReceiverRequestCount,
+        reviewedSubmitCount, reviewedBrowserWritesSealed, deniedBrowserWriteCount, ...reviewedReceiver.stats(),
         blocked, requests, browserTrace, browserProgress })}`)
       if (line === "shutdown") {
         process.stdin.pause()
@@ -229,7 +234,7 @@ async function startSite() {
         void Promise.all([
           new Promise(resolve => proxy.close(() => resolve())),
           new Promise(resolve => site.close(() => resolve())),
-          new Promise(resolve => reviewedReceiver.close(() => resolve())),
+          new Promise(resolve => reviewedReceiver.server.close(() => resolve())),
         ]).then(() => Promise.all([SOCKET, reviewedReceiverSocket].map(path => unlink(path).catch(error => {
           if (error?.code !== "ENOENT") throw error
         })))).catch(error => {
@@ -269,7 +274,7 @@ async function runUnroutedReviewedPostProbe() {
   say("REVIEWED_BROWSER_NATIVE_POST_DENIED")
 }
 
-async function startWorker() {
+async function startWorker({ reviewedSubmit = false } = {}) {
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
   const databaseUrl = required("AGENT_RUNTIME_PG_TEST_URL")
@@ -303,6 +308,7 @@ async function startWorker() {
     settleUnknown: async () => undefined,
   })
   let bootstrap
+  const multipartGate = reviewedSubmit ? reviewedMultipartFinalGate(userId, say) : undefined
   await withCloakContext(userId, async page => {
     const response = await page.goto("https://boards.greenhouse.io/example/jobs/1")
     if (response?.status() !== 200) throw new Error("application_task_full_loop_browser_warmup_http_status_unexpected")
@@ -315,7 +321,7 @@ async function startWorker() {
         ...(stageObserver ? { applicationFillStageObserver: stageObserver } : {}) }) : undefined),
     createCanonicalTurnRuntime: (runtimePool, productionOptions) => createCanonicalTurnRuntime(runtimePool, {
       ...productionOptions, ...taskGraphTemplatesModule.taskGraphRuntimeOptions(taskGraphCommandPort),
-      modelRuntimeFactory: ({ state }) => state.goal === REVIEWED_SOURCE_GOAL ? reviewedPlanModel() : fixtureModel(), authorizeUsage,
+      modelRuntimeFactory: ({ state }) => state.goal === REVIEWED_SOURCE_GOAL ? reviewedPlanModel() : fixtureModel({ beforeFinalResponse: multipartGate?.beforeFinalResponse }), authorizeUsage,
     }),
     createWorkerUsageAuthorizer: () => authorizeUsage,
     createCanonicalExecutionProjection: () => noOpProjection,
@@ -340,9 +346,18 @@ async function startWorker() {
     }),
   })
   const publisher = outbox.startApplicationSubmitOutboxPublisher(pool, queue.applyQueue, { pollMs: 250 })
-  queue.applyWorker.on("active", job => say(`APPLY_JOB_ACTIVE ${job?.id ?? "unknown"} attemptsMade=${job?.attemptsMade ?? -1} attemptsStarted=${job?.attemptsStarted ?? -1} stalledCounter=${job?.stalledCounter ?? -1}`))
-  queue.applyWorker.on("stalled", (jobId, previousState) => say(`APPLY_JOB_STALLED ${jobId} previousState=${previousState}`))
-  queue.applyWorker.on("failed", (job, error) => say(`APPLY_JOB_FAILED ${job?.id ?? "unknown"} ${error.message}`))
+  let applyWorker = queue.applyWorker
+  if (multipartGate) {
+    const ca = await readFile(required("AGENT_TEST_TLS_CA_PATH"))
+    const socketPath = required("APPLICATION_TASK_FULL_LOOP_SOCKET_PATH") + ".rs"
+    applyWorker = await createReviewedFixtureQueueWorker(queue, (scope, task) =>
+      scope.userId === userId && scope.sessionId === multipartGate.sessionId && task.applyUrl === REVIEWED_MULTIPART_URL
+        ? provisionReviewedSubmitTransport({ socketPath, ca, resumePath: task.resumeTempPath, report: say }) : undefined,
+    )
+  }
+  applyWorker.on("active", job => say(`APPLY_JOB_ACTIVE ${job?.id ?? "unknown"} attemptsMade=${job?.attemptsMade ?? -1} attemptsStarted=${job?.attemptsStarted ?? -1} stalledCounter=${job?.stalledCounter ?? -1}`))
+  applyWorker.on("stalled", (jobId, previousState) => say(`APPLY_JOB_STALLED ${jobId} previousState=${previousState}`))
+  applyWorker.on("failed", (job, error) => say(`APPLY_JOB_FAILED ${job?.id ?? "unknown"} ${error.message}`))
   const turns = bootstrap?.turns.worker
   turns?.on("active", job => say(`TURN_JOB_ACTIVE ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"}`))
   turns?.on("completed", (job, result) => say(`TURN_JOB_COMPLETED ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"} status=${result?.status ?? "unknown"}`))
@@ -356,7 +371,7 @@ async function startWorker() {
   subagents?.on("error", error => say(`SUBAGENT_WORKER_ERROR ${error.message}`))
   subagents?.on("stalled", jobId => say(`SUBAGENT_JOB_STALLED ${jobId}`))
   if (!turns || !subagents) throw new Error("canonical_turn_or_subagent_consumer_missing")
-  void queue.applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")); say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
+  void applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")); say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
   say("WORKER_READY")
   process.stdin.setEncoding("utf8")
   let buffer = ""
@@ -367,7 +382,8 @@ async function startWorker() {
     const lines = buffer.split("\n")
     buffer = lines.pop() ?? ""
     const commands = lines.map(line => line.trim())
-    if (commands.includes("shutdown")) { process.stdin.pause(); resolve(); return }
+    if (commands.includes("release-reviewed-multipart-final")) multipartGate?.release()
+    if (commands.includes("shutdown")) { multipartGate?.release(); process.stdin.pause(); resolve(); return }
     if (!reviewedWakeups && commands.includes("start-reviewed-wakeups")) {
       reviewedWakeups = import("../runtime/wakeup/consumer.ts").then(({ startAgentWakeupConsumer }) => {
         const consumer = startAgentWakeupConsumer(pool)
@@ -386,7 +402,7 @@ async function startWorker() {
   else await (await reviewedWakeups)?.close()
   await publisher.close()
   await bootstrap?.close()
-  await queue.applyWorker.close()
+  await applyWorker.close()
   await queue.applyQueue.close()
   await closeAllSlots()
   const { getPool } = await import("../db/apply-results.ts")
@@ -397,6 +413,7 @@ async function startWorker() {
 
 if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()
+else if (mode === "reviewed-submit-worker") await startWorker({ reviewedSubmit: true })
 else if (mode === "reviewed-browser-probe") {
   try { await runUnroutedReviewedPostProbe() }
   catch { process.stderr.write("REVIEWED_BROWSER_CONTAINMENT_PROBE_FAILED\n"); process.exitCode = 1 }

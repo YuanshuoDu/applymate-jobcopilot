@@ -1,0 +1,228 @@
+import { createHash } from "node:crypto"
+import { readFile, stat } from "node:fs/promises"
+import { createServer, request as httpsRequest } from "node:https"
+import { basename } from "node:path"
+import { REVIEWED_COVER_LETTER } from "./application-task-full-loop.fixture-support.mjs"
+
+const HOST = "boards.greenhouse.io"
+export const REVIEWED_MULTIPART_PATH = "/example-reviewed-native/jobs/1"
+export const REVIEWED_MULTIPART_URL = "https://" + HOST + REVIEWED_MULTIPART_PATH
+const ATTEMPT = "x-applymate-fixture-attempt"
+const MAX_BODY_BYTES = 5 * 1024 * 1024 + 256 * 1024
+const MAX_RECEIPT_BYTES = 1024
+const NATIVE_HEADERS = new Set(["content-type", "content-length", "content-encoding"])
+const RECEIVER_HEADERS = new Set([...NATIVE_HEADERS, "host", ATTEMPT, "transfer-encoding"])
+
+const hash = body => createHash("sha256").update(body).digest("hex")
+const exactToken = value => typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)
+const multipartType = value => typeof value === "string" && value.length <= 256
+  && /^multipart\/form-data\s*;\s*boundary=/i.test(value) && !/[\r\n]/.test(value)
+const identityEncoding = value => value === undefined || /^identity$/i.test(value.trim())
+function selectedHeaders(entries, wanted) {
+  const values = new Map()
+  for (const { name, value } of entries) {
+    const key = name.toLowerCase()
+    if (!wanted.has(key)) continue
+    if (values.has(key) || typeof value !== "string" || /[\r\n]/.test(value)) return null
+    values.set(key, value)
+  }
+  return values
+}
+
+async function nativeAttachment(body, contentType) {
+  try {
+    const form = await new Response(body, { headers: { "content-type": contentType } }).formData()
+    const letters = form.getAll("cover_letter"), files = form.getAll("resume"), firstNames = form.getAll("first_name")
+    if (letters.length !== 1 || letters[0] !== REVIEWED_COVER_LETTER || firstNames.length !== 1
+      || typeof firstNames[0] !== "string" || !firstNames[0] || [...form.keys()].length !== 3) return null
+    const file = files[0]
+    if (files.length !== 1 || !file || typeof file === "string" || file.type !== "application/pdf"
+      || !file.size || file.size > MAX_BODY_BYTES) return null
+    const bytes = Buffer.from(await file.arrayBuffer())
+    return bytes.subarray(0, 5).toString("ascii") === "%PDF-" ? { name: file.name, bytes } : null
+  } catch { return null }
+}
+
+async function readBounded(stream, limit) {
+  const chunks = []
+  let length = 0
+  for await (const chunk of stream) {
+    length += chunk.length
+    if (length > limit) return null
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks, length)
+}
+
+export function createReviewedSubmitReceiver(certificates, report) {
+  let armed = false, spent = false, pending = null
+  let reviewedReceiverRequestCount = 0, reviewedReceiverAcceptedCount = 0, reviewedReceiverReceiptCount = 0
+  const deny = (incoming, outgoing) => {
+    incoming.resume()
+    if (!outgoing.destroyed) outgoing.writeHead(403, { connection: "close" }).end()
+  }
+  const receive = async (incoming, outgoing) => {
+    reviewedReceiverRequestCount += 1
+    if (!armed || spent || incoming.method !== "POST" || incoming.url !== REVIEWED_MULTIPART_PATH) return deny(incoming, outgoing)
+    const entries = []
+    for (let i = 0; i < incoming.rawHeaders.length; i += 2) {
+      entries.push({ name: incoming.rawHeaders[i], value: incoming.rawHeaders[i + 1] })
+    }
+    const headers = selectedHeaders(entries, RECEIVER_HEADERS), attemptToken = headers?.get(ATTEMPT)
+    const contentType = headers?.get("content-type"), length = Number(headers?.get("content-length"))
+    if (headers?.get("host") !== HOST || !exactToken(attemptToken) || !multipartType(contentType)
+      || headers.has("transfer-encoding") || !identityEncoding(headers.get("content-encoding"))
+      || !Number.isSafeInteger(length) || length < 1 || length > MAX_BODY_BYTES
+      || headers.get("content-length") !== String(length)) return deny(incoming, outgoing)
+    spent = true
+    const body = await readBounded(incoming, MAX_BODY_BYTES)
+    if (body?.length !== length) return deny(incoming, outgoing)
+    const attachment = await nativeAttachment(body, contentType)
+    if (!attachment || outgoing.destroyed) return deny(incoming, outgoing)
+    const data = JSON.stringify({ attemptToken, bodySha256: hash(body), resumeSha256: hash(attachment.bytes) })
+    pending = { outgoing, data }
+    reviewedReceiverAcceptedCount += 1
+    report("REVIEWED_MULTIPART_RECEIVER_ACCEPTED")
+  }
+  return {
+    server: createServer(certificates, (incoming, outgoing) => {
+      void receive(incoming, outgoing).catch(() => outgoing.destroy())
+    }),
+    arm() {
+      if (armed || spent) return false
+      armed = true
+      return true
+    },
+    deliverReceipt() {
+      const current = pending
+      pending = null
+      if (!current || current.outgoing.destroyed) return false
+      current.outgoing.writeHead(201, { "content-type": "application/json",
+        "content-length": String(Buffer.byteLength(current.data)), connection: "close" }).end(current.data)
+      reviewedReceiverReceiptCount += 1
+      return true
+    },
+    stats() { return { reviewedReceiverRequestCount, reviewedReceiverAcceptedCount, reviewedReceiverReceiptCount } },
+  }
+}
+
+export async function createReviewedFixtureQueueWorker(queue, reviewedTransport) {
+  const [{ Worker }, { createApplyJobProcessor }, { reconcileTerminalSubmitJob }, { getPool }] = await Promise.all([
+    import("bullmq"), import("./apply-job-runner.js"), import("./application-submit-outbox-terminal-recovery.js"), import("../db/apply-results.js"),
+  ])
+  const options = { ...queue.applyWorker.opts, connection: queue.connection, autorun: false }
+  await queue.applyWorker.close()
+  const worker = new Worker(queue.QUEUE_NAME,
+    createApplyJobProcessor({ isQueuePaused: () => queue.applyQueue.isPaused() }, reviewedTransport), options)
+  const reconcile = (job, status) => reconcileTerminalSubmitJob(getPool(), queue.applyQueue, job, status)
+    .catch(() => { process.stderr.write("REVIEWED_MULTIPART_QUEUE_RECONCILE_FAILED\n") })
+  worker.on("completed", job => reconcile(job, "completed"))
+  worker.on("failed", job => {
+    if (job && job.attemptsMade >= (job.opts.attempts ?? 1)) void reconcile(job, "failed")
+  })
+  return worker
+}
+
+async function captureMultipart(request, approvedAttachment, fileName) {
+  const raw = request.postDataBuffer()
+  if (!Buffer.isBuffer(raw) || !raw.length || raw.length > MAX_BODY_BYTES) return { status: "attachment_unavailable" }
+  const body = Buffer.from(raw)
+  const headers = selectedHeaders(await request.headersArray(), NATIVE_HEADERS)
+  const contentType = headers?.get("content-type")
+  if (!headers || !multipartType(contentType) || !identityEncoding(headers.get("content-encoding"))) return { status: "headers_unavailable" }
+  const attachment = await nativeAttachment(body, contentType)
+  if (!attachment) return { status: "attachment_unavailable" }
+  if (attachment.name !== fileName || !attachment.bytes.equals(approvedAttachment)) return { status: "attachment_mismatch" }
+  // Chromium may omit the wire length while a request is paused. The complete bounded
+  // form is required here, including its validated file part and all fixture controls.
+  const length = headers.get("content-length")
+  if (length !== undefined && length !== String(body.length)) return { status: "length_mismatch" }
+  return { status: "bound", body, headers: Object.fromEntries(headers),
+    bodySha256: hash(body), resumeSha256: hash(approvedAttachment) }
+}
+
+function startProtectedPost(socketPath, ca, capture, attemptToken, signal) {
+  let resolveStarted, resolveResponse
+  const started = new Promise(resolve => { resolveStarted = resolve })
+  const response = new Promise(resolve => { resolveResponse = resolve })
+  let authorized = false, flushed = false
+  const acknowledge = () => { if (authorized && flushed) resolveStarted("started") }
+  const request = httpsRequest({
+    socketPath, path: REVIEWED_MULTIPART_PATH, method: "POST", hostname: HOST, servername: HOST, ca,
+    rejectUnauthorized: true, agent: false, signal,
+    headers: { ...capture.headers, host: HOST, "content-length": String(capture.body.length), [ATTEMPT]: attemptToken },
+  }, incoming => {
+    incoming.pause()
+    incoming.on("error", () => resolveResponse(null))
+    resolveResponse(incoming)
+  })
+  request.once("socket", socket => {
+    if (socket.authorized) { authorized = true; acknowledge() }
+    else socket.once("secureConnect", () => { authorized = socket.authorized === true; acknowledge() })
+  })
+  request.once("finish", () => { flushed = true; acknowledge() })
+  request.once("error", () => { resolveStarted("uncertain"); resolveResponse(null) })
+  request.once("close", () => { resolveStarted("uncertain"); resolveResponse(null) })
+  request.end(capture.body)
+  return { started, response, abort: () => request.destroy() }
+}
+
+export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, report }) {
+  return async (page, intent, attemptToken) => {
+    if (intent.method !== "POST" || intent.url !== REVIEWED_MULTIPART_URL || page.url() !== REVIEWED_MULTIPART_URL
+      || !exactToken(attemptToken) || !resumePath) return null
+    const file = await stat(resumePath)
+    if (!file.isFile() || !file.size || file.size > MAX_BODY_BYTES) return null
+    const approvedAttachment = await readFile(resumePath)
+    if (approvedAttachment.length !== file.size) return null
+    let observed, flight, used = false, started = false, observing = false
+    const inspect = request => {
+      if (observed || request.method() !== "POST" || request.url() !== intent.url || request.redirectedFrom() !== null
+        || !request.isNavigationRequest() || request.frame() !== page.mainFrame()) return
+      const proof = captureMultipart(request, approvedAttachment, basename(resumePath))
+        .catch(() => ({ status: "attachment_unavailable" }))
+        .then(capture => { report("REVIEWED_MULTIPART_CAPTURE " + capture.status); return capture })
+      observed = { request, proof }
+    }
+    page.on("request", inspect)
+    page.once("close", () => page.off("request", inspect))
+
+    return {
+      async release(request, signal) {
+        if (used || signal.aborted) return { status: "not_started", attemptToken }
+        used = true
+        page.off("request", inspect)
+        if (!observed || observed.request !== request) return { status: "not_started", attemptToken }
+        const capture = await observed.proof
+        if (capture.status !== "bound" || signal.aborted) return { status: "not_started", attemptToken }
+        flight = { ...startProtectedPost(socketPath, ca, capture, attemptToken, signal), capture }
+        const status = await flight.started
+        started = status === "started"
+        if (started) report("REVIEWED_MULTIPART_START_ACKNOWLEDGED")
+        return { status, attemptToken }
+      },
+      async observeReceipt(signal) {
+        const sent = flight
+        if (!sent || !started || observing || signal.aborted) return { status: "uncertain", attemptToken }
+        observing = true
+        report("REVIEWED_MULTIPART_RECEIPT_OBSERVING")
+        signal.addEventListener("abort", sent.abort, { once: true })
+        try {
+          const incoming = await sent.response
+          if (!incoming || incoming.statusCode !== 201 || incoming.headers["content-type"] !== "application/json") {
+            incoming?.destroy()
+            return { status: "uncertain", attemptToken }
+          }
+          const data = await readBounded(incoming, MAX_RECEIPT_BYTES)
+          const parsed = data && JSON.parse(data.toString("utf8"))
+          if (signal.aborted || !parsed || Object.keys(parsed).sort().join(",") !== "attemptToken,bodySha256,resumeSha256"
+            || parsed.attemptToken !== attemptToken || parsed.bodySha256 !== sent.capture.bodySha256
+            || parsed.resumeSha256 !== sent.capture.resumeSha256) return { status: "uncertain", attemptToken }
+          report("REVIEWED_MULTIPART_RECEIPT_VERIFIED")
+          return { status: "received", attemptToken }
+        } catch { return { status: "uncertain", attemptToken } }
+        finally { signal.removeEventListener("abort", sent.abort) }
+      },
+    }
+  }
+}
