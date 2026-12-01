@@ -72,11 +72,9 @@ export async function loadChildSelectedJobSource(
     let projection: ChildTaskContextProjection
     try { projection = projectChildTaskContext(lease) } catch { throw objectiveSourceUnavailable() }
     if (!selectedJobId || projection.selectedJobId !== selectedJobId) throw objectiveSourceUnavailable()
-    try {
-      const source = await loadObjectiveTailorSource(pool, lease)
-      if (!source) throw objectiveSourceUnavailable()
-      return source
-    } catch { throw objectiveSourceUnavailable() }
+    const source = await loadObjectiveTailorSource(pool, lease)
+    if (!source) throw objectiveSourceUnavailable()
+    return source
   }
   if (!selectedJobId) return undefined
   return loadSelectedJobArtifactContextForChild(pool, lease.userId, selectedJobId,
@@ -85,28 +83,38 @@ export async function loadChildSelectedJobSource(
 
 async function loadObjectiveTailorSource(pool: pg.Pool, lease: SubagentLease): Promise<SelectedJobArtifactContextForChild | undefined> {
   if (!lease.turnId) return undefined
-  const client = await pool.connect()
-  let transactionStarted = false
+  let client: pg.PoolClient
+  try { client = await pool.connect() } catch { throw objectiveSourceReadUnavailable() }
+  let readFailure: Error | undefined
+  let discardClient = false
+  const query = async (...args: [sql: string, values?: unknown[]]) => {
+    try { return await client.query(...args) }
+    catch {
+      readFailure ??= objectiveSourceReadUnavailable()
+      throw readFailure
+    }
+  }
+  // The graph and material readers use promise-based queries on this same connection.
+  const reader = { query: query as pg.PoolClient["query"] }
   try {
-    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-    transactionStarted = true
-    await client.query("SELECT set_config('app.user_id', $1, true)", [lease.userId])
+    await query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    await query("SELECT set_config('app.user_id', $1, true)", [lease.userId])
     const scope: GraphIdentityScope = {
       userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId,
       rootTaskId: lease.rootTaskId, parentTaskId: lease.rootTaskId,
     }
-    const loaded = await loadTaskGraph(client, scope, false)
-    const source = await loadObjectiveTailorChildSource(client, scope, loaded, lease)
-    await client.query(source ? "COMMIT" : "ROLLBACK")
-    transactionStarted = false
+    const loaded = await loadTaskGraph(reader, scope, false)
+    const source = await loadObjectiveTailorChildSource(reader, scope, loaded, lease)
+    // Inner readers may reduce a failed query to missing material.
+    if (readFailure) throw readFailure
+    await query(source ? "COMMIT" : "ROLLBACK")
     return source
   } catch {
-    if (transactionStarted) {
-      try { await client.query("ROLLBACK") } catch { /* Preserve the fail-closed source result. */ }
-    }
+    try { await client.query("ROLLBACK") } catch { discardClient = true }
+    if (readFailure) throw readFailure
     return undefined
   } finally {
-    client.release()
+    client.release(discardClient || undefined)
   }
 }
 
@@ -128,6 +136,11 @@ export function hasObjectiveTailorPrivateFields(value: unknown): boolean {
   const source = plainRecord(value)
   return source !== undefined && (Object.hasOwn(source, "objectiveTailorCandidateMode")
     || Object.hasOwn(source, "objectiveTailorCandidateWitness"))
+}
+
+function objectiveSourceReadUnavailable(): Error {
+  // A sanitized execution error goes through the manager's existing bounded retry path.
+  return new Error("objective_tailor_source_read_unavailable")
 }
 
 function objectiveSourceUnavailable(): TaskGraphWriterReviewFeedbackError {

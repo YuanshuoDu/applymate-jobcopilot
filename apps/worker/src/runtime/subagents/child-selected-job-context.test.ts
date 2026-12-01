@@ -6,16 +6,19 @@ import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-v
 import { buildModelRequest } from "../turns/turn-engine-messages.js"
 import { childContextSnapshot, createChildContextBuilder } from "./child-context.js"
 import { loadChildSelectedJobSource, projectChildTaskContext } from "./child-selected-job-context.js"
+import { runClaimedSubagent } from "./manager-run-outcome.js"
 import { bindObjectiveTailorCandidateWitness, makeObjectiveTailorCandidateSelection } from "./objective-tailor-witness.js"
 import { objectiveTailorNodeKeysForCandidate } from "./objective-task-graph-child-authority.js"
+import { createProductionChildExecutor } from "./production-child-runtime.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import { materializeTaskGraphDependencyContext } from "./task-graph-dependency-context.js"
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
 import { taskGraphResultDigest } from "./task-graph-pg-verification.js"
 import { TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-verification-report.js"
-import type { SubagentLease, SubagentTaskRecord } from "./types.js"
+import { defaultSubagentPolicy, type SubagentLease, type SubagentStore, type SubagentTaskRecord } from "./types.js"
 
-const mocks = vi.hoisted(() => ({ loadGraph: vi.fn(), loadObjective: vi.fn(), loadScheduled: vi.fn() }))
+const mocks = vi.hoisted(() => ({ loadGraph: vi.fn(), loadObjective: vi.fn(), loadScheduled: vi.fn(), readBinding: vi.fn() }))
+vi.mock("./objective-tailor-current-binding.js", () => ({ readCurrentObjectiveTailorBinding: mocks.readBinding }))
 vi.mock("./task-graph-pg-state.js", () => ({ loadTaskGraph: mocks.loadGraph }))
 vi.mock("./objective-tailor-writer-source.js", () => ({ loadObjectiveTailorChildSource: mocks.loadObjective }))
 vi.mock("./scheduled-draft-writer-source.js", () => ({ loadSelectedJobArtifactContextForChild: mocks.loadScheduled }))
@@ -49,13 +52,21 @@ function objectiveLease(role: "writer" | "reviewer" = "writer"): SubagentLease {
 }
 
 function fakePool() {
-  const client = { query: vi.fn(async (_sql: string, _values?: readonly unknown[]) => ({ rows: [] })), release: vi.fn() }
+  const client = {
+    query: vi.fn(async (_sql: string, _values?: readonly unknown[]): Promise<{ rows: unknown[] }> => ({ rows: [] })),
+    release: vi.fn(),
+  }
   const pool = { connect: vi.fn(async () => client) }
-  return { client, pool: pool as unknown as pg.Pool }
+  return { client, connect: pool.connect, pool: pool as unknown as pg.Pool }
 }
 
 describe("child selected-job context", () => {
-  beforeEach(() => { mocks.loadGraph.mockReset(); mocks.loadObjective.mockReset(); mocks.loadScheduled.mockReset() })
+  beforeEach(() => {
+    mocks.loadGraph.mockReset()
+    mocks.loadObjective.mockReset()
+    mocks.loadScheduled.mockReset()
+    mocks.readBinding.mockReset()
+  })
 
   it("projects only the selected Job's dependency evidence and strips private Objective proof", () => {
     const baseContext = objectiveTask().context as Record<string, unknown>
@@ -158,8 +169,9 @@ describe("child selected-job context", () => {
     mocks.loadScheduled.mockReset()
 
     await expect(loadChildSelectedJobSource(pool, objectiveLease(), jobId)).resolves.toBe(source)
-    expect(mocks.loadGraph).toHaveBeenCalledWith(client, scope, false)
-    expect(mocks.loadObjective).toHaveBeenCalledWith(client, scope, loaded, expect.objectContaining({ id: "writer-1" }))
+    expect(mocks.loadGraph).toHaveBeenCalledWith(expect.objectContaining({ query: expect.any(Function) }), scope, false)
+    const reader = mocks.loadGraph.mock.calls[0]?.[0]
+    expect(mocks.loadObjective).toHaveBeenCalledWith(reader, scope, loaded, expect.objectContaining({ id: "writer-1" }))
     expect(client.query.mock.calls).toEqual([
       ["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"],
       ["SELECT set_config('app.user_id', $1, true)", ["user-1"]],
@@ -174,6 +186,66 @@ describe("child selected-job context", () => {
     expect(mocks.loadScheduled).not.toHaveBeenCalled()
     expect(client.release).toHaveBeenCalledTimes(2)
   })
+
+  it.each(["connect", "graph", "material", "invalid proof"] as const)(
+    "preserves the production Reviewer failure classification at the %s boundary",
+    async stage => {
+      const { client, connect, pool } = fakePool()
+      const reviewer = objectiveLease("reviewer")
+      const { taskGraphDependencyResults: _emptyDependencies, ...templateContext } = reviewer.context as Record<string, unknown>
+      const lease: SubagentLease = {
+        ...reviewer, maxAttempts: defaultSubagentPolicy().maxAttempts,
+        context: materializeTaskGraphDependencyContext(templateContext, scope, [witness.writerNodeKey], [{
+          ...scope, key: witness.writerNodeKey, taskId: "writer-1", status: "completed", role: "writer",
+          expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "writer" },
+          result: { status: "completed", finalItemId: null, finalText: "", stepCount: 1, toolCallCount: 1, structuredResult: {
+            schemaVersion: ROLE_RESULT_SCHEMA, role: "writer", status: "completed", artifactRef: {
+              artifactId: "draft-1", version: 1, contentHash: `sha256:${"e".repeat(64)}`, sourceDigest: `sha256:${"f".repeat(64)}`,
+            },
+          } },
+        }]),
+      }
+      expect(lease.attemptCount).toBeLessThan(lease.maxAttempts)
+      const databaseError = Object.assign(new Error("synthetic private database diagnostics"), { code: "57014" })
+      if (stage === "connect") connect.mockRejectedValueOnce(databaseError)
+      const graph = await vi.importActual<typeof import("./task-graph-pg-state.js")>("./task-graph-pg-state.js")
+      const source = await vi.importActual<typeof import("./objective-tailor-writer-source.js")>("./objective-tailor-writer-source.js")
+      if (stage === "graph") mocks.loadGraph.mockImplementationOnce(graph.loadTaskGraph)
+      else mocks.loadGraph.mockResolvedValue({ rootTaskId: scope.rootTaskId })
+      mocks.loadObjective.mockImplementation(source.loadObjectiveTailorChildSource)
+      mocks.readBinding.mockResolvedValue(stage === "invalid proof" ? { status: "invalid" } : {
+        status: "bound", witness, reviewerTaskId: lease.id, writerTaskId: "writer-1",
+      })
+      client.query.mockImplementation(async (sql) => {
+        if (sql.includes('FROM "agent_items" AS item') || sql.includes('FROM "Job" WHERE')) throw databaseError
+        return { rows: sql.startsWith("WITH live AS MATERIALIZED") ? [lease] : [] }
+      })
+
+      const modelRuntimeFactory = vi.fn(() => { throw new Error("model must not start") })
+      const authorizeUsage = vi.fn(() => { throw new Error("usage must not be authorized") })
+      const execute = createProductionChildExecutor({ pool, modelRuntimeFactory, authorizeUsage })
+      const finish = vi.fn<SubagentStore["finish"]>().mockResolvedValue("failed")
+      const payload = { taskId: lease.id, sessionId: lease.sessionId, rootTaskId: lease.rootTaskId, ownerId: lease.ownerId }
+      await runClaimedSubagent({ finish }, payload, lease, { lost: new Promise(() => undefined), interrupted: false },
+        execute, () => new Date(), vi.fn())
+
+      const invalid = stage === "invalid proof"
+      expect(finish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        taskId: lease.id, attemptCount: lease.attemptCount, status: "failed",
+        failureReason: invalid ? "writer_review_receipt_unavailable" : "objective_tailor_source_read_unavailable",
+        retryDisposition: invalid ? "terminal" : undefined,
+      }))
+      expect(modelRuntimeFactory).not.toHaveBeenCalled()
+      expect(authorizeUsage).not.toHaveBeenCalled()
+      expect(mocks.loadScheduled).not.toHaveBeenCalled()
+      if (stage === "connect") expect(client.query).not.toHaveBeenCalled()
+      else {
+        expect(client.query.mock.calls.at(-1)).toEqual(["ROLLBACK"])
+        expect(client.release).toHaveBeenCalledOnce()
+      }
+      if (stage === "material") expect(client.query).toHaveBeenCalledWith(expect.stringContaining('FROM "Job" WHERE'), [jobId, scope.userId])
+    },
+  )
 
   it("rejects a private Objective marker with no selected Job before opening a source connection", async () => {
     const { pool } = fakePool()
