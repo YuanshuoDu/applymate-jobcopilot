@@ -32,6 +32,7 @@ import { loadOrCreateDiscoveryPersonaSnapshot } from "./context/discovery-person
 import { discoveryPersonaContextBlocks } from "./context/discovery-persona-context-blocks.js"
 import { TurnEngineError } from "./turns/turn-engine-output.js"
 import { TurnLeaseError } from "./turns/lease.js"
+import { TurnStateRefreshRetryError } from "./turns/turn-execution-question.js"
 
 type ContextBuilder = TurnEngineOptions["contextBuilder"]
 type BaseBuilder = Pick<ContextBuilder, "build"> & {
@@ -176,6 +177,7 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
           snapshot = appendObjectiveTailorCandidateCatalog(snapshot, catalog, snapshot.taskGraphRevision)
         } catch (error: unknown) {
           if (error instanceof TurnLeaseError || error instanceof TurnEngineError) throw error
+          throw new TurnStateRefreshRetryError()
         }
       }
       let built: import("./context/step-context-builder.js").StepContext

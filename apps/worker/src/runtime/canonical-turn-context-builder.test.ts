@@ -30,6 +30,8 @@ import { TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID } from "./context/task-gra
 import { createCanonicalTurnContextBuilder } from "./canonical-turn-context-builder.js"
 import { mergeTaskGraphCurrentObservation, OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID } from "./canonical-turn-task-graph-context.js"
 import { OBJECTIVE_TAILOR_CANDIDATE_CATALOG_SCHEMA } from "./subagents/objective-tailor-candidate.js"
+import { TurnStateRefreshRetryError } from "./turns/turn-execution-question.js"
+import { classifyTurnFailure } from "./turns/dlq.js"
 import type { DirectSelectedJobHistoryReader, SelectedJobHistoryReader } from "./canonical-turn-selected-job-history.js"
 import type { DirectRootTaskHistoryReader } from "./canonical-turn-root-task-history.js"
 import type { DirectRootTaskHistoryLoadInput } from "./context/root-task-history-direct-store.js"
@@ -317,7 +319,7 @@ describe("canonical Turn context builder", () => {
   it("loads and projects the current tailoring catalog only for an exact Objective TaskGraph root", async () => {
     const catalog = { schemaVersion: OBJECTIVE_TAILOR_CANDIDATE_CATALOG_SCHEMA, graphRevision: 7,
       candidates: [{ candidateRef: `otc1_${"b".repeat(64)}`, title: "Engineer", company: "Example", score: 8 }] }
-    const reader = vi.fn(async (_scope: TaskGraphReadScope) => catalog)
+    const reader = vi.fn(async (_scope: TaskGraphReadScope) => catalog as typeof catalog | undefined)
     let captured: StepContextRequest["snapshot"] | undefined
     const baseBuilder = { build: vi.fn(async request => {
       captured = request.snapshot
@@ -345,6 +347,19 @@ describe("canonical Turn context builder", () => {
     expect(reader.mock.calls[0]?.[0]).toEqual({ userId: scope.userId, sessionId: lease.sessionId, turnId: lease.turnId,
       rootTaskId: "root-a", parentTaskId: "root-a", turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
       parentLeaseOwner: lease.ownerId, parentAttemptCount: 2 })
+
+    reader.mockResolvedValueOnce(undefined)
+    await build(true, false)
+    expect(captured?.toolObservations.some(item => item.id === OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID)).toBe(false)
+
+    reader.mockRejectedValueOnce(new Error("PRIVATE_CATALOG_READ_FAILURE"))
+    const beforeUnavailableRead = baseBuilder.build.mock.calls.length
+    const retryError = await build(true, false).then(() => undefined, error => error)
+    expect(retryError).toBeInstanceOf(TurnStateRefreshRetryError)
+    expect(String(retryError)).not.toContain("PRIVATE_CATALOG_READ_FAILURE")
+    expect(classifyTurnFailure(retryError, 0)).toEqual({ disposition: "retry", reasonCode: "execution_failed" })
+    expect(classifyTurnFailure(retryError, 4)).toEqual({ disposition: "dead_letter", reasonCode: "max_retries_exhausted" })
+    expect(baseBuilder.build).toHaveBeenCalledTimes(beforeUnavailableRead)
 
     reader.mockClear()
     await build(false, false)
