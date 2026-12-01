@@ -13,12 +13,14 @@ const MAX_BATCH_SIZE = 25
 const MAX_WIRE_BYTES = 1_024
 
 type Cursor = { createdAt: string; id: string }
+type Sweep = { after?: Cursor; through: Cursor }
+type BoundRow = QueryResultRow & { id: string; createdAtCursor: string }
 type SelectedRow = QueryResultRow & {
   id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: unknown; createdAtCursor: string
 }
 type Ack = "queued" | "duplicate" | "deferred" | "terminal"
 type Bridge = { url: string; secret: string; fetcher: typeof fetch; timeoutMs: number }
-const cursors = new WeakMap<Pool, Cursor>()
+const sweeps = new WeakMap<Pool, Sweep>()
 
 type OutboxOptions = {
   endpointUrl?: string
@@ -124,24 +126,48 @@ function query<Row extends QueryResultRow>(pool: Pool, text: string, values: unk
   return pool.query<Row>(config)
 }
 
-async function selectPending(pool: Pool, limit: number, shutdown: AbortSignal): Promise<SelectedRow[]> {
-  const cursor = cursors.get(pool)
-  const select = (after?: Cursor) => query<SelectedRow>(pool, `SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload",
+function cursor(row: BoundRow | undefined): Cursor | null {
+  return row && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}$/.test(row.createdAtCursor) ? { createdAt: row.createdAtCursor, id: row.id } : null
+}
+
+async function beginSweep(pool: Pool): Promise<Sweep | null> {
+  const result = await query<BoundRow>(pool, `SELECT "id", to_char("createdAt", 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS "createdAtCursor" FROM "agent_outbox"
+    WHERE "topic" = $1 AND "publishedAt" IS NULL ORDER BY "createdAt" DESC, "id" DESC LIMIT 1`, [REVIEWED_FILL_HANDOFF_TOPIC])
+  const through = cursor(result.rows[0])
+  return through ? { through } : null
+}
+
+async function selectSweepPage(pool: Pool, limit: number, sweep: Sweep): Promise<SelectedRow[]> {
+  const after = sweep.after
+  const result = await query<SelectedRow>(pool, `SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload",
     to_char("createdAt", 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS "createdAtCursor"
     FROM "agent_outbox" WHERE "topic" = $1 AND "publishedAt" IS NULL
-    ${after ? `AND ("createdAt", "id") > ($2::timestamp, $3::text)` : ""}
-    ORDER BY "createdAt" ASC, "id" ASC LIMIT $${after ? 4 : 2}`,
-  after ? [REVIEWED_FILL_HANDOFF_TOPIC, after.createdAt, after.id, limit] : [REVIEWED_FILL_HANDOFF_TOPIC, limit])
-  let rows = (await select(cursor)).rows
-  if (!rows.length && cursor && !shutdown.aborted) {
-    cursors.delete(pool)
-    rows = (await select()).rows
-  }
-  const last = rows.at(-1)
-  if (last && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}$/.test(last.createdAtCursor)) {
-    cursors.set(pool, { createdAt: last.createdAtCursor, id: last.id })
-  }
-  return rows
+      AND ("createdAt", "id") <= ($2::timestamp, $3::text)
+      ${after ? `AND ("createdAt", "id") > ($4::timestamp, $5::text)` : ""}
+    ORDER BY "createdAt" ASC, "id" ASC LIMIT $${after ? 6 : 4}`,
+  after
+    ? [REVIEWED_FILL_HANDOFF_TOPIC, sweep.through.createdAt, sweep.through.id, after.createdAt, after.id, limit]
+    : [REVIEWED_FILL_HANDOFF_TOPIC, sweep.through.createdAt, sweep.through.id, limit])
+  const last = result.rows.at(-1)
+  const next = cursor(last)
+  if (next) sweep.after = next
+  return result.rows
+}
+
+async function selectPending(pool: Pool, limit: number, shutdown: AbortSignal): Promise<SelectedRow[]> {
+  if (shutdown.aborted) return []
+  let sweep = sweeps.get(pool) ?? await beginSweep(pool) ?? undefined
+  if (!sweep || shutdown.aborted) return []
+  sweeps.set(pool, sweep)
+  const rows = await selectSweepPage(pool, limit, sweep)
+  if (rows.length || shutdown.aborted) return rows
+
+  // The finite snapshot was exhausted; start a fresh sweep so deferred rows retry.
+  sweeps.delete(pool)
+  const next = await beginSweep(pool)
+  if (!next || shutdown.aborted) return []
+  sweeps.set(pool, next)
+  return selectSweepPage(pool, limit, next)
 }
 
 async function markPublished(pool: Pool, row: ReviewedFillHandoffOutboxRow): Promise<boolean> {

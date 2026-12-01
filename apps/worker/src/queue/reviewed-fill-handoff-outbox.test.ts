@@ -25,12 +25,21 @@ function fixture(rows: Entry[]) {
     const values = typeof input === "string" ? passedValues : input.values ?? []
     statements.push(sql)
     if (sql.startsWith("SELECT")) {
-      const after = sql.includes('("createdAt", "id") >')
-        ? { createdAt: String(values[1]), id: String(values[2]) } : null
-      const limit = Number(values[after ? 3 : 1])
-      const found = rows.filter(row => row.topic === values[0] && row.publishedAt === null)
+      const pending = rows.filter(row => row.topic === values[0] && row.publishedAt === null)
         .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id))
-        .filter(row => !after || dateCursor(row.createdAt) > after.createdAt || dateCursor(row.createdAt) === after.createdAt && row.id > after.id)
+      if (sql.includes('ORDER BY "createdAt" DESC')) {
+        const newest = pending.at(-1)
+        return { rows: newest ? [{ id: newest.id, createdAtCursor: dateCursor(newest.createdAt) }] : [], rowCount: newest ? 1 : 0 }
+      }
+      const after = sql.includes('("createdAt", "id") >')
+        ? { createdAt: String(values[3]), id: String(values[4]) } : null
+      const through = { createdAt: String(values[1]), id: String(values[2]) }
+      const limit = Number(values[after ? 5 : 3])
+      const found = pending
+        .filter(row => dateCursor(row.createdAt) < through.createdAt
+          || dateCursor(row.createdAt) === through.createdAt && row.id <= through.id)
+        .filter(row => !after || dateCursor(row.createdAt) > after.createdAt
+          || dateCursor(row.createdAt) === after.createdAt && row.id > after.id)
         .slice(0, limit).map(row => ({ ...row, createdAtCursor: dateCursor(row.createdAt) }))
       return { rows: found, rowCount: found.length }
     }
@@ -151,6 +160,42 @@ describe("reviewed fill handoff outbox publisher", () => {
     expect(one).toBe(0)
     expect(two).toBe(1)
     expect(state.rows.map(row => row.publishedAt !== null)).toEqual([false, true])
+  })
+
+  it("retries a deferred row after a finite sweep while newer rows keep arriving", async () => {
+    const state = fixture([
+      entry("oldest", "2026-01-01T00:00:00.000Z"),
+      entry("seed", "2026-01-02T00:00:00.000Z"),
+    ])
+    let arrivals = 0
+    let responses = 0
+    const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+      responses += 1
+      const { outboxId } = JSON.parse(String(init?.body)) as { outboxId: string }
+      if (arrivals < 2) {
+        arrivals += 1
+        const day = String(arrivals + 2).padStart(2, "0")
+        const createdAt = "2026-01-" + day + "T00:00:00.000Z"
+        const message = buildReviewedFillHandoffOutboxData({ ...identity, approvalId: "arrival_" + arrivals })!
+        state.rows.push(entry("arrival_" + arrivals, createdAt, message.payload, message))
+      }
+      const status = outboxId === "oldest" && responses === 1 ? "deferred" : "queued"
+      return response(200, { status })
+    })
+
+    await expect(drainReviewedFillHandoffOutbox(state.pool, { ...options, batchSize: 1, fetch: fetcher })).resolves.toBe(0)
+    await expect(drainReviewedFillHandoffOutbox(state.pool, { ...options, batchSize: 1, fetch: fetcher })).resolves.toBe(1)
+    await expect(drainReviewedFillHandoffOutbox(state.pool, { ...options, batchSize: 1, fetch: fetcher })).resolves.toBe(1)
+    expect(fetcher.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).outboxId)).toEqual([
+      "oldest", "seed", "oldest",
+    ])
+    expect(state.rows.find(row => row.id === "oldest")?.publishedAt).toBeInstanceOf(Date)
+
+    while (state.rows.some(row => row.publishedAt === null)) {
+      await drainReviewedFillHandoffOutbox(state.pool, { ...options, batchSize: 1, fetch: fetcher })
+    }
+    expect(state.rows.every(row => row.publishedAt instanceof Date)).toBe(true)
+    expect(state.rows.map(row => row.id)).toEqual(["oldest", "seed", "arrival_1", "arrival_2"])
   })
 
   it("aborts the in-flight bounded request and waits for drain completion on close", async () => {
