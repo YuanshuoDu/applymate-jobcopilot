@@ -6,6 +6,7 @@ import {
   updateRootObjectiveHistoryProjection,
   type RootObjectiveHistoryIdentity,
 } from "./objective-history-projection.js"
+import { invalidateRootTaskHistoryEligibleRekeyFence } from "./root-task-history-eligible-rekey-fence.js"
 
 const INDEX_NAME = "agent_turns_objective_history"
 const MAX_TURNS_PER_BATCH = 100
@@ -20,8 +21,7 @@ type Candidate = RootObjectiveHistoryIdentity & Readonly<{
   goal: unknown
   successCriteriaJsonbText: string | null
 }>
-
-export type ObjectiveHistoryBackfillOptions = Readonly<{ batchSize?: number; maxBatches?: number }>
+export type ObjectiveHistoryBackfillOptions = Readonly<{ batchSize?: number; maxBatches?: number; privateEligibleRekeyFence?: true }>
 export type ObjectiveHistoryBackfillReport = Readonly<{
   batches: number
   evaluated: number
@@ -42,7 +42,6 @@ export type ObjectiveHistoryBackfillReport = Readonly<{
 function boundedInteger(value: number | undefined, fallback: number, maximum: number): number {
   return Number.isFinite(value) ? Math.max(1, Math.min(maximum, Math.floor(value!))) : fallback
 }
-
 async function transaction<T>(client: Client, work: () => Promise<T>): Promise<T> {
   await client.query("BEGIN")
   try {
@@ -207,6 +206,7 @@ export async function backfillObjectiveHistoryProjection(
       try {
         page = await transaction(client, async () => {
           const rows = await candidates(client, cursor, batchSize)
+          if (options.privateEligibleRekeyFence) await invalidateRootTaskHistoryEligibleRekeyFence(client, rows.map(row => row.userId))
           for (const row of rows) {
             const counts = await projectCandidate(client, row)
             pageCounts.evaluated += counts.evaluated; pageCounts.unindexable += counts.unindexable
