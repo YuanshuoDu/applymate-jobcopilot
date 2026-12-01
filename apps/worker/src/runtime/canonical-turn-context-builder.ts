@@ -62,6 +62,7 @@ type Input = Readonly<{
   /** Explicit adapter for callers that still supply compaction-captured records. Production uses the direct source reader. */
   selectedJobHistoryReader?: SelectedJobHistoryReader
   rootTaskHistoryDirectReader?: DirectRootTaskHistoryReader
+  certifiedObjectiveSnapshot?: boolean
   crossSessionRootTaskHistoryEnabled?: boolean
   objectiveHistoryIndexEnabled?: boolean
   currentRootBudgetReader?: (owner: ExecutionOwnerFence) => Promise<CurrentRootBudgetObservation>
@@ -112,8 +113,11 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
   const directHistoryReader = input.selectedJobMode
     ? input.selectedJobDirectHistoryReader ?? (input.selectedJobHistoryReader ? undefined : createPgDirectSelectedJobHistoryStore(input.pool))
     : undefined
+  const certified = input.certifiedObjectiveSnapshot === true && input.crossSessionRootTaskHistoryEnabled === true && !input.baseBuilder
   const rootTaskHistoryReader = input.planningEnabled && !input.selectedJobMode
-    ? input.rootTaskHistoryDirectReader ?? createPgDirectRootTaskHistoryStore(input.pool)
+    ? input.rootTaskHistoryDirectReader ?? (certified
+      ? createPgDirectRootTaskHistoryStore(input.pool, { certifiedObjectiveSnapshot: true })
+      : createPgDirectRootTaskHistoryStore(input.pool))
     : undefined
   return {
     objectiveProgressGoalRevision: () => input.rootTaskObjective
