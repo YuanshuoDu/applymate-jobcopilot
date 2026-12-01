@@ -30,7 +30,8 @@ function makeDb(options: {
     .mockResolvedValueOnce(options.sourceRows ?? [{ input: sourceInput(), rootTaskId: "source_root_1" }])
   const agentTurnFindFirst = vi.fn(async (args: { where?: { id?: string } }) => {
     if (args.where?.id) return options.existingTurnInput === undefined ? null : {
-      input: options.existingTurnInput, executionMode: options.existingTurnMode ?? "canonical_task_graph",
+      input: options.existingTurnInput,
+      executionMode: Object.hasOwn(options, "existingTurnMode") ? options.existingTurnMode : "canonical_task_graph",
     }
     return options.active ?? null
   })
