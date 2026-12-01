@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import type { TaskGraphVerificationReasonCode } from "../planning/task-graph-verification.js"
-import { isOrdinaryBudgetScoutNode, isSharedOutputBudgetDeniedScoutResult, SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "../subagents/durable-wait-historical-failure-proof.js"
+import { isOrdinaryBudgetScoutNode, isSharedOutputBudgetDeniedScoutResult, SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "../subagents/scout-shared-output-budget-denial.js"
 import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "../subagents/task-graph-pg-verification.js"
 import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state.js"
 import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport } from "../subagents/task-graph-command-port.js"
