@@ -114,16 +114,21 @@ async function approvedSession(client: Queryable, binding: BuildBinding, session
   return result.rows[0]?.id === sessionId && result.rows[0]?.userId === userId
 }
 
-async function readStoredIntent(client: Queryable, userId: string, jobId: string): Promise<StoredIntent | undefined> {
+async function readStoredIntent(client: Queryable, userId: string, jobId: string,
+  lockedSessionId?: string): Promise<StoredIntent | undefined> {
+  const values = [rowId(jobId), userId, PLANNING_INTENT, TOPIC]
+  if (lockedSessionId !== undefined) values.push(lockedSessionId)
+  const sessionFence = lockedSessionId === undefined ? "" : 'AND session."id"=$5 FOR SHARE OF session'
   const result = await client.query<Row>(`SELECT intent."id",intent."topic",intent."aggregateId",intent."idempotencyKey",
     intent."payload",intent."publishedAt" IS NOT NULL AS "published",session."userId"
     FROM "agent_outbox" AS intent JOIN "agent_sessions" AS session ON session."id"=intent."aggregateId"
     WHERE intent."id"=$1 AND session."userId"=$2 AND session."userId"=${TENANT}
       AND current_setting('transaction_isolation')='read committed'
-      AND ${PLANNING_SESSION} AND intent."topic"=$4`, [rowId(jobId), userId, PLANNING_INTENT, TOPIC])
+      AND ${PLANNING_SESSION} AND intent."topic"=$4 ${sessionFence}`, values)
   if (result.rowCount !== result.rows.length || result.rows.length > 1) throw conflict()
   const row = result.rows[0]
   if (!row || row.id !== rowId(jobId) || row.topic !== TOPIC || row.userId !== userId || !canonicalId(row.aggregateId)
+    || (lockedSessionId !== undefined && row.aggregateId !== lockedSessionId)
     || row.idempotencyKey !== idempotencyKey(jobId, row.aggregateId) || typeof row.published !== "boolean") return undefined
   return { sessionId: row.aggregateId, publication: row.published ? "published" : "pending", payload: row.payload }
 }
@@ -167,17 +172,31 @@ export async function persistRootTaskHistoryEligibleOwnerBuildIntent(client: Que
   } finally { activeWrites.delete(client) }
 }
 
-/** Read one committed request on a guarded read-committed tenant client. The build step rechecks consent and generation. */
-export async function readRootTaskHistoryEligibleOwnerBuildIntent(client: Queryable, scope: TenantScope,
-  jobId: string): Promise<ReadIntent> {
+async function readIntent(client: Queryable, scope: TenantScope, jobId: string, lockedSessionId?: string): Promise<ReadIntent> {
   if (!scope || typeof scope !== "object" || Reflect.ownKeys(scope).length !== 1) return UNAVAILABLE
   const prototype = Object.getPrototypeOf(scope), owner = Object.getOwnPropertyDescriptor(scope, "userId")
   const userId: unknown = owner?.value
   if ((prototype !== Object.prototype && prototype !== null) || owner?.enumerable !== true
     || !canonicalId(userId) || typeof jobId !== "string"
     || !jobId.startsWith(JOB_ID_PREFIX) || !/^[0-9a-f]{64}$/.test(jobId.slice(JOB_ID_PREFIX.length))) return UNAVAILABLE
-  const stored = await readStoredIntent(client, userId, jobId)
+  const stored = await readStoredIntent(client, userId, jobId, lockedSessionId)
   if (!stored) return UNAVAILABLE
   const binding = fromPayload(userId, jobId, stored.payload)
   return binding ? { status: "exact", sessionId: stored.sessionId, publication: stored.publication, binding } : UNAVAILABLE
+}
+
+/** Read one committed request on a guarded read-committed tenant client. The build step rechecks consent and generation. */
+export async function readRootTaskHistoryEligibleOwnerBuildIntent(client: Queryable, scope: TenantScope,
+  jobId: string): Promise<ReadIntent> {
+  return readIntent(client, scope, jobId)
+}
+
+/** Recheck the original intent only in the build-step transaction, after its chronology and consent locks. */
+export async function verifyLockedRootTaskHistoryEligibleOwnerBuildIntent(client: Queryable, scope: TenantScope,
+  expected: Readonly<{ sessionId: string; binding: BuildBinding }>): Promise<boolean> {
+  if (!expected || !canonicalId(expected.sessionId) || !expected.binding) return false
+  const { sessionId, binding } = expected
+  const current = await readIntent(client, scope, binding.id, sessionId)
+  return current.status === "exact" && current.binding.name === binding.name && current.binding.queueName === binding.queueName
+    && samePayload(binding.data, current.binding.data)
 }

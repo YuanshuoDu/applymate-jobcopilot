@@ -1,13 +1,20 @@
+import { createHash } from "node:crypto"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import type pg from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { ROOT_TASK_HISTORY_CHRONOLOGY_LOCK_NAMESPACE } from "@jobcopilot/shared"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
 import {
-  runRootTaskHistoryEligibleOwnerBuildStep, type RootTaskHistoryEligibleOwnerBuildIntent,
+  runRootTaskHistoryEligibleOwnerBuildStep, type RootTaskHistoryEligibleOwnerBuildAdmission, type RootTaskHistoryEligibleOwnerBuildIntent,
 } from "./root-task-history-eligible-owner-build-step.js"
 import type { RootTaskHistoryEligibleCoverageCheckpoint } from "./root-task-history-eligible-coverage-checkpoint.js"
 import type { RootTaskHistoryEligibleVerifierCheckpoint } from "./root-task-history-eligible-verifier-checkpoint.js"
 import type { RootTaskHistoryEligibleCoverageCertificate } from "./root-task-history-eligible-coverage-certificate.js"
+import {
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC as INTENT_TOPIC,
+  readRootTaskHistoryEligibleOwnerBuildIntent, verifyLockedRootTaskHistoryEligibleOwnerBuildIntent,
+} from "../../queue/root-task-history-eligible-owner-build-intent.js"
+import { bindRootTaskHistoryEligibleOwnerBuildJob } from "../../queue/root-task-history-eligible-owner-build-job.js"
 
 const mocks = vi.hoisted(() => ({
   startProducer: vi.fn(), readProducer: vi.fn(), runProducer: vi.fn(), startVerifier: vi.fn(),
@@ -33,6 +40,10 @@ const owner = { ...scope, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VE
 const bootstrap = { kind: "bootstrap", expectedConsentVersion: 4 } as const
 const advance = { kind: "advance", expectedConsentVersion: 4, expectedSourceGeneration: "1" } as const
 const unavailable = { status: "unavailable" }
+const planningSession = "planning-session"
+const bootstrapBinding = bindRootTaskHistoryEligibleOwnerBuildJob(scope, bootstrap)
+const outboxId = "agent-outbox-" + bootstrapBinding.id
+const intentKey = INTENT_TOPIC + ":" + createHash("sha256").update(JSON.stringify([bootstrapBinding.id, planningSession])).digest("hex")
 type Producer = RootTaskHistoryEligibleCoverageCheckpoint
 type Verifier = RootTaskHistoryEligibleVerifierCheckpoint
 type Certificate = RootTaskHistoryEligibleCoverageCertificate
@@ -60,6 +71,7 @@ function fixture(options: Options = {}) {
     generation: options.generation, producer: options.producer, verifier: options.verifier, certificate: options.certificate,
   }
   let pending: State | undefined, consentReads = 0, generationReads = 0, commitFailure = options.commitFailure
+  let openAnchor = true
   const trace: string[] = []
   const calls: { sql: string; args: readonly unknown[] }[] = []
   const release = vi.fn()
@@ -91,6 +103,21 @@ function fixture(options: Options = {}) {
       const row = options.consent ? options.consent(++consentReads) : { id: scope.userId, enabled: true, version: 4 }
       return respond("SELECT", row ? [{ id: row.id, agentTaskHistoryMemoryEnabled: row.enabled,
         agentTaskHistoryMemoryConsentVersion: row.version }] : [])
+    }
+    if (sql.includes('FROM "agent_outbox" AS intent')) {
+      const locked = sql.includes("FOR SHARE OF session")
+      trace.push(locked ? "intent-fence" : "intent-read")
+      const expectedArgs = [outboxId, scope.userId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), INTENT_TOPIC]
+      if (locked) {
+        active()
+        expect(sql).toContain('AND session."id"=$5 FOR SHARE OF session')
+        expectedArgs.push(planningSession)
+      }
+      expect(args).toEqual(expectedArgs)
+      return respond("SELECT", openAnchor
+        ? [{ id: outboxId, topic: INTENT_TOPIC, aggregateId: planningSession, idempotencyKey: intentKey,
+          payload: bootstrapBinding.data, published: false, userId: scope.userId }]
+        : [])
     }
     if (sql.includes('FROM "agent_root_history_eligible_source_generations"')) {
       trace.push("generation-lock")
@@ -179,7 +206,9 @@ function fixture(options: Options = {}) {
   const pool = { connect } as Pick<pg.Pool, "connect">
   return { trace, client, calls, release, pool, connect, durable: () => durable,
     rekey: (generation: string) => { durable.generation = generation },
-    run: (intent: RootTaskHistoryEligibleOwnerBuildIntent = advance) => runRootTaskHistoryEligibleOwnerBuildStep(pool, scope, intent) }
+    exitPlanningSession: () => { openAnchor = false },
+    run: (intent: RootTaskHistoryEligibleOwnerBuildIntent = advance, requireCurrentIntent?: RootTaskHistoryEligibleOwnerBuildAdmission) =>
+      runRootTaskHistoryEligibleOwnerBuildStep(pool, scope, intent, requireCurrentIntent) }
 }
 function deferred() {
   let resolve!: () => void
@@ -379,5 +408,90 @@ describe("private owner history build", () => {
     expect(db.trace.at(-1)).toBe("rollback")
     expect(db.release).toHaveBeenLastCalledWith(true)
     expect(mocks.startVerifier).not.toHaveBeenCalled()
+  })
+})
+
+describe("private durable intent admission", () => {
+  it("blocks bootstrap when the Session exits after the initial read and before the owner lock", async () => {
+    const waiting = deferred(), afterExit = deferred()
+    const db = fixture({ onChronology: async () => { waiting.resolve(); await afterExit.promise } })
+    const original = await readRootTaskHistoryEligibleOwnerBuildIntent(db.client, scope, bootstrapBinding.id)
+    if (original.status !== "exact") throw new Error("expected an admitted request before the Session exit")
+    const guard = vi.fn<RootTaskHistoryEligibleOwnerBuildAdmission>((client, owner) =>
+      verifyLockedRootTaskHistoryEligibleOwnerBuildIntent(client, owner, original))
+    const blocked = db.run(bootstrap, guard)
+    try {
+      await waiting.promise
+      expect(db.trace).toEqual(["intent-read", "begin", "tenant", "chronology"])
+      db.exitPlanningSession()
+    } finally { afterExit.resolve() }
+
+    await expect(blocked).resolves.toEqual(unavailable)
+    expect(guard).toHaveBeenCalledExactlyOnceWith(db.client, scope)
+    expect(db.trace.slice(-4)).toEqual(["consent-lock", "consent", "intent-fence", "rollback"])
+    expect(db.durable().generation).toBeUndefined()
+    expect(mocks.startProducer).not.toHaveBeenCalled()
+  })
+
+  it("holds the original planning Session on the same client through bootstrap and commit", async () => {
+    const db = fixture()
+    const original = await readRootTaskHistoryEligibleOwnerBuildIntent(db.client, scope, bootstrapBinding.id)
+    if (original.status !== "exact") throw new Error("expected the original durable intent")
+    const guard = vi.fn<RootTaskHistoryEligibleOwnerBuildAdmission>((client, capturedScope) => {
+      expect(client).toBe(db.client)
+      expect(Object.isFrozen(capturedScope)).toBe(true)
+      return verifyLockedRootTaskHistoryEligibleOwnerBuildIntent(client, capturedScope, original)
+    })
+    await expect(db.run(bootstrap, guard)).resolves.toEqual({ status: "bootstrapped", sourceGeneration: "1", replayed: false })
+    expect(guard).toHaveBeenCalledExactlyOnceWith(db.client, scope)
+    expect(db.trace).toEqual(["intent-read", "begin", "tenant", "chronology", "consent-lock", "consent", "intent-fence",
+      "generation-lock", "generation-init", "consent", "generation-lock", "commit"])
+    expect(db.durable().generation).toBe("1")
+  })
+
+  it("awaits the guard before starting an advance on the same client", async () => {
+    const db = fixture({ generation: "1" })
+    const entered = deferred(), letWork = deferred()
+    const guard = vi.fn<RootTaskHistoryEligibleOwnerBuildAdmission>(async () => {
+      entered.resolve()
+      await letWork.promise
+      return true
+    })
+    const running = db.run(advance, guard)
+    try {
+      await entered.promise
+      expect(db.trace).toEqual(["begin", "tenant", "chronology", "consent-lock", "consent"])
+      expect(mocks.startProducer).not.toHaveBeenCalled()
+    } finally { letWork.resolve() }
+
+    await expect(running).resolves.toEqual({ status: "advanced", phase: "producer", sourceGeneration: "1" })
+    expect(guard).toHaveBeenCalledExactlyOnceWith(db.client, scope)
+    expect(mocks.startProducer.mock.calls[0]?.[0]).toBe(db.client)
+    expect(db.trace.at(-1)).toBe("commit")
+  })
+
+  it("does not call the guard with revoked consent", async () => {
+    const db = fixture({ consent: () => ({ id: scope.userId, enabled: false, version: 4 }) })
+    const guard = vi.fn(async () => true)
+    await expect(db.run(bootstrap, guard)).resolves.toEqual(unavailable)
+    expect(guard).not.toHaveBeenCalled()
+    expect(db.trace.at(-1)).toBe("rollback")
+  })
+
+  it.each([false, { status: "unavailable" }])("requires exact positive admission before any advance", async decision => {
+    const db = fixture({ generation: "1" })
+    const guard = vi.fn<RootTaskHistoryEligibleOwnerBuildAdmission>().mockResolvedValue(decision as boolean)
+    await expect(db.run(advance, guard)).resolves.toEqual(unavailable)
+    expect(db.trace).toEqual(["begin", "tenant", "chronology", "consent-lock", "consent", "rollback"])
+    expect(mocks.startProducer).not.toHaveBeenCalled()
+  })
+
+  it("rolls back and propagates an operational guard failure for the queue retry", async () => {
+    const db = fixture()
+    const failure = new Error("intent fence I/O")
+    const guard = vi.fn<RootTaskHistoryEligibleOwnerBuildAdmission>().mockRejectedValue(failure)
+    await expect(db.run(bootstrap, guard)).rejects.toBe(failure)
+    expect(db.trace).toEqual(["begin", "tenant", "chronology", "consent-lock", "consent", "rollback"])
+    expect(db.durable().generation).toBeUndefined()
   })
 })
