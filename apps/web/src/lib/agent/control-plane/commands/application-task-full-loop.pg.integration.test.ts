@@ -1177,7 +1177,50 @@ function multipartApprovalProjection(ack: Record<string, unknown>) {
   return ack.projectionPending === undefined && jsonRecord(ack.event) ? "completed" : "unknown"
 }
 
-async function readMultipartWakeDiagnostic(scope: MultipartWakeScope) {
+function multipartRuntimeObservationProjection(lines: readonly string[] | undefined) {
+  if (!lines) return { state: "unavailable" as const }
+  const prefix = "REVIEWED_MULTIPART_RUNTIME_OBSERVATION "
+  const records = lines.slice(-64).filter(line => line.startsWith(prefix))
+  if (records.length === 0) return { state: "missing" as const }
+  if (records.length > 4) return { state: "ambiguous" as const }
+  const phases = ["state_loader", "fill_preparation_loader", "canonical_execute"], outcomes = ["threw", "returned_failure"]
+  const categories = ["unknown", "application_fill_binding_invalid", "application_fill_state_invalid",
+    "application_fill_material_unavailable", "turn_not_owned", "turn_goal_missing", "turn_intent_invalid",
+    "selected_job_preparation_invalid", "scheduled_automation_context_invalid", "cognitive_agenda_receipt_invalid",
+    "cognitive_agenda_resume_fence_invalid", "lease_not_available", "lease_lost", "persistence_conflict",
+    "database_foreign_key_conflict", "database_unique_conflict", "database_serialization_failure", "database_deadlock",
+    "database_lock_unavailable", "database_query_cancelled"]
+  const observations: Array<{ phase: string; outcome: string; category: string }> = []
+  for (const line of records) {
+    try {
+      const row = jsonRecord(JSON.parse(line.slice(prefix.length)))
+      if (!row || Object.keys(row).sort().join(",") !== ["category", "outcome", "phase"].join(",")
+        || typeof row.phase !== "string" || !phases.includes(row.phase)
+        || typeof row.outcome !== "string" || !outcomes.includes(row.outcome)
+        || typeof row.category !== "string" || !categories.includes(row.category)) return { state: "invalid" as const }
+      observations.push({ phase: row.phase, outcome: row.outcome, category: row.category })
+    } catch { return { state: "invalid" as const } }
+  }
+  return { state: "observed" as const, observations }
+}
+
+describe("multipart runtime observation projection", () => {
+  it("keeps only the fixed phase and machine category", () => {
+    const privateText = "private error text, material, body, and identity"
+    const line = `REVIEWED_MULTIPART_RUNTIME_OBSERVATION ${JSON.stringify({ phase: "canonical_execute",
+      outcome: "threw", category: "application_fill_state_invalid", message: privateText })}`
+    expect(multipartRuntimeObservationProjection([line])).toEqual({ state: "invalid" })
+    const safe = multipartRuntimeObservationProjection([`REVIEWED_MULTIPART_RUNTIME_OBSERVATION ${JSON.stringify({
+      phase: "fill_preparation_loader", outcome: "threw", category: "application_fill_state_invalid",
+    })}`])
+    expect(safe).toEqual({ state: "observed", observations: [
+      { phase: "fill_preparation_loader", outcome: "threw", category: "application_fill_state_invalid" },
+    ] })
+    expect(JSON.stringify(safe)).not.toContain(privateText)
+  })
+})
+
+async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWorker?: Child) {
   const { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion } = scope
   const turnScope = { sessionId, turnId: fillTurnId }
   const waitItemId = "agent-wait:approval:" + approvalId
@@ -1262,13 +1305,14 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope) {
       errorCode: diagnosticMachineErrorCode(lastStep?.errorCode) ?? "none",
       modelStartedAfterWake: Boolean(modelStart),
     },
+    runtimeObservation: multipartRuntimeObservationProjection(runtimeWorker?.lines),
   }
 }
 
-function captureMultipartWakeDiagnostic(scope: MultipartWakeScope, ack?: Response) {
+function captureMultipartWakeDiagnostic(scope: MultipartWakeScope, ack?: Response, runtimeWorker?: Child) {
   return beforeDeadline(async () => {
     const [sample, projection] = await Promise.all([
-      readMultipartWakeDiagnostic(scope),
+      readMultipartWakeDiagnostic(scope, runtimeWorker),
       ack ? jsonResponse(ack).then(multipartApprovalProjection) : undefined,
     ])
     if (sample === MULTIPART_WAKE_UNAVAILABLE) return sample
@@ -2036,12 +2080,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const approve = () => POST(apiRequest(actionPath, token, "POST", {
         type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
       }), { params: Promise.resolve({ id: sessionId }) })
-      submitWorkerCommands.write(`arm-reviewed-multipart-final ${fillTurnId}\n`)
+      const observationScope = JSON.stringify({ userId, sessionId, fillTurnId, applicationTaskId, rootTaskId, approvalId })
+      submitWorkerCommands.write(`arm-reviewed-multipart-runtime-observation ${observationScope}\narm-reviewed-multipart-final ${fillTurnId}\n`)
       await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_ARMED")
+      await waitLine(submitWorker, "REVIEWED_MULTIPART_RUNTIME_OBSERVATION_ARMED")
       const approvalResponse = await approve()
       expect(approvalResponse.status).toBe(200)
       const wakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion: pendingFill.leaseVersion }
-      const atApprovalAck = captureMultipartWakeDiagnostic(wakeScope, approvalResponse)
+      const atApprovalAck = captureMultipartWakeDiagnostic(wakeScope, approvalResponse, submitWorker)
       const dispatches = await testDb.agentOutbox.findMany({ where: { topic: "application.submit.dispatch", aggregateId: sessionId } })
       expect(dispatches).toHaveLength(1)
       const dispatch = dispatches[0]!, workerTaskId = jsonString(dispatch.payload, "workerTaskId"), constraintHash = jsonString(dispatch.payload, "constraintHash")
@@ -2051,7 +2097,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       // The persisted approval pauses the Fill Turn. The real decision wakes its Root.
       await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_HELD").catch((error: unknown) => {
         if (error instanceof Error && error.message.startsWith("Fixture line REVIEWED_MULTIPART_FINAL_HELD missing;")) {
-          holdTimeoutDiagnostics = Promise.all([atApprovalAck, captureMultipartWakeDiagnostic(wakeScope)])
+          holdTimeoutDiagnostics = Promise.all([atApprovalAck, captureMultipartWakeDiagnostic(wakeScope, undefined, submitWorker)])
         }
         throw error
       })
