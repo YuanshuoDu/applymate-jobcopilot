@@ -1,17 +1,22 @@
 import type pg from "pg"
 import { OPEN_SESSION } from "../session-gate.js"
 import { lockLinkedRootTerminalGraph } from "../context/root-task-history-chronology-locator.js"
+import { insertRootTaskHistoryEligibleCandidate } from "../context/root-task-history-eligible-window-insert.js"
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
 import type { LeasePool, LeaseReleaseStatus, TurnLease } from "./lease.js"
 import { hasPersistedNoProgressTerminalReceipt, LeaseUnavailable, transaction, withOpenLease } from "./lease-transaction.js"
+import { TurnEngineError } from "./turn-engine-output.js"
 
 type Row = Record<string, unknown>
 type Client = pg.PoolClient
-type TerminalLocatorOptIn = Readonly<{ persistTerminalLocator: true }>
+type TerminalLocatorOptIn = Readonly<{ persistTerminalLocator: true; persistEligibleCandidate?: true }>
 function conflict(): Error {
   const error = new Error("TurnEngine persistence conflict: root terminal chronology receipt")
   error.name = "TurnEnginePersistenceConflict"
   return error
+}
+function candidateConflict(): TurnEngineError {
+  return new TurnEngineError("persistence_conflict", "Root task history candidate source could not be verified.")
 }
 function terminalRoot(row: Row | undefined, rootTaskId: string, status: "failed" | "interrupted"): boolean {
   return !!row && row.id === rootTaskId && row.rootTaskId === rootTaskId && row.parentTaskId === null
@@ -45,6 +50,20 @@ async function appendTerminalWitness(client: Client, current: TurnLease, status:
   const locator = options?.persistTerminalLocator === true && await lockLinkedRootTerminalGraph(client, { ...input, status })
     ? options : undefined
   await appendRootTaskHistoryChronologyWitness(client, input, lock, locator)
+  if (options?.persistEligibleCandidate === true) {
+    const candidate = await insertRootTaskHistoryEligibleCandidate(client, {
+      userId: current.userId, sessionId: current.sessionId, turnId: current.turnId, rootTaskId,
+    }, lock)
+    switch (candidate.status) {
+      case "inserted":
+      case "exact":
+      case "ineligible":
+        break
+      case "incompatible":
+      default:
+        throw candidateConflict()
+    }
+  }
 }
 async function noProgressReplayWitness(client: Client, current: TurnLease): Promise<void> {
   if (!await hasPersistedNoProgressTerminalReceipt(client, current)) throw new LeaseUnavailable("Turn lease is no longer owned")
