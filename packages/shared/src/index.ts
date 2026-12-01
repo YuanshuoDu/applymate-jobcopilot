@@ -36,6 +36,43 @@ export { pinnedFetch, validatePinnedUrl, type PinnedFetchOptions } from "./pinne
 export { redactAgentEvent, redactSensitiveText, redactSensitiveValue } from "./agent-redaction.js";
 export { hashAgentReceiptValue } from "./agent-receipt.js";
 export {
+  REVIEWED_FILL_HANDOFF_SCHEMA,
+  REVIEWED_FILL_HANDOFF_TOPIC,
+  buildReviewedFillHandoffIntent,
+  buildReviewedFillHandoffOutboxData,
+  parseReviewedFillHandoffIntent,
+  parseReviewedFillHandoffOutboxRow,
+  reviewedFillHandoffIdempotencyKey,
+  type ReviewedFillHandoffIdentity,
+  type ReviewedFillHandoffIntent,
+  type ReviewedFillHandoffOutboxData,
+  type ReviewedFillHandoffOutboxRow,
+} from "./agent-reviewed-fill-handoff.js";
+export {
+  bindReviewedApplicationSubmissionMaterial,
+  buildApplicationSubmissionManifest,
+  hashApplicationSubmissionMaterial,
+  hashReviewedApplicationMaterialProof,
+  isApplicationSubmissionManifest,
+  isApplicationSubmissionMaterial,
+  matchesReviewedApplicationMaterialProof,
+  type ApplicationSubmissionManifest,
+  type ApplicationSubmissionMaterial,
+  type LegacyApplicationSubmissionManifest,
+  type LegacyApplicationSubmissionMaterial,
+  type ReviewedApplicationMaterialProof,
+  type ReviewedApplicationSubmissionManifest,
+  type ReviewedApplicationSubmissionMaterial,
+} from "./application-submission-material.js";
+export {
+  parseReviewedApplicationFillBrowserStartEvent,
+  parseReviewedApplicationFillSource,
+  REVIEWED_APPLICATION_FILL_BROWSER_START_SCHEMA,
+  REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA,
+  type ReviewedApplicationFillBrowserStartBinding,
+  type ReviewedApplicationFillSourceSelection,
+} from "./application-reviewed-fill-proof.js";
+export {
   buildAgentSourceMaterialFenceKey,
   normalizeAgentSourceMaterialFenceError,
   sortUniqueAgentSourceMaterialFenceUserIds,
