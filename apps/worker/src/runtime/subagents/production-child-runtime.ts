@@ -56,7 +56,6 @@ export type ProductionChildRuntimeOptions = {
   readonly jobDiscoveryClient?: JobDiscoveryClient
   readonly applicationFillStageObserver?: Parameters<typeof import("./application-fill-for-review.js").executeApplicationFillForReview>[0]["stageObserver"]
 }
-
 function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {} }
 type WriterReviewRevision = Readonly<{
   context: ArtifactToolRevisionContext
@@ -112,7 +111,6 @@ function withoutIdentity<T extends { identity: ExecutionOwnerFence }>(input: T):
   const { identity: _identity, ...rest } = input
   return rest
 }
-
 async function defaultTools(pool: pg.Pool, store: TurnEngineStore, task: SubagentTaskRecord, lease: SubagentLease, owner: ExecutionOwnerFence, discoveryClient?: JobDiscoveryClient, prepareOptions?: ScheduledPrepareRuntimeOptions, subagentManager?: ProductionChildRuntimeOptions["subagentManager"]): Promise<ChildToolRuntime> {
   const executionOwner: ExecutionOwner = { kind: "task", lease }
   const selectedJobRole = task.role === "scout" || task.role === "analyst" || task.role === "writer" || task.role === "reviewer"
