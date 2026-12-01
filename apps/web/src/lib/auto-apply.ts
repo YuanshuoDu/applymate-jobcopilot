@@ -4,6 +4,7 @@ import { hashApprovalNonce, hashApprovalScope, type ApprovalScope } from "@jobco
 import { hashAgentReceiptValue, matchesApplyTaskSubmitPayload, type ApplyTaskSubmitPayload } from "@jobcopilot/shared";
 import { createSubmitIntent, enqueueApplyTask, isReplayableSubmitState, resolveExistingSubmitIntent } from "@/lib/apply-queue-client";
 import { AgentCommandService } from '@/lib/agent/control-plane/commands/agent-command-service'
+import { claimUnmarkedLegacyApplicationFill } from "@/lib/agent/approval/reviewed-fill-admission"
 import { requireLegacyPolicy } from '@/lib/agent/policy/legacy'
 import { applicationFillTaskGraphEnabled, asRecord, assertActiveAccount, assertJobPreflight, assertUnattendedApplyEnabled, AutoApplyError, validateAutoApplyUrl } from "./auto-apply-guards";
 
@@ -56,17 +57,7 @@ export async function queueApplicationFill(input: {
     })
     return { taskId: result.turnId, turnId: result.turnId, disposition: result.disposition }
   }
-  const claimed = await db.applicationTask.updateMany({
-    where: {
-      id: input.applicationTaskId,
-      userId: input.userId,
-      jobId: input.jobId,
-      status: "waiting_for_user",
-      checkpoint: input.resumeAfterUserInput ? "form_answer_required" : "materials_ready",
-    },
-    data: { status: "filling", checkpoint: "form_fill_queued", question: Prisma.DbNull, startedAt: new Date() },
-  });
-  if (claimed.count !== 1) throw new AutoApplyError("This application is no longer ready for the form-fill review pass.");
+  if (!await claimUnmarkedLegacyApplicationFill(db, input)) throw new AutoApplyError("This application is no longer ready for the form-fill review pass.");
 
   try {
     const taskId = await enqueueApplyTask({ applicationTaskId: input.applicationTaskId, jobId: input.jobId, userId: input.userId, applyUrl, operation: "fill" });

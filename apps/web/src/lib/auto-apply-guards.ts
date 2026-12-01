@@ -15,7 +15,7 @@ export async function assertActiveAccount(userId: string): Promise<void> {
   if (user?.accountStatus !== "active") throw new AutoApplyError("Account is not active.");
 }
 
-export async function assertUnattendedApplyEnabled(userId: string): Promise<void> {
+export async function assertUnattendedApplyEnabled(userId: string, options: { preserveUnexpectedErrors?: boolean } = {}): Promise<void> {
   try {
     if (!await isFeatureAllowed(userId, "auto_apply")) throw new AutoApplyError("This feature is not included in your current plan.");
     const aiAccess = await resolveAiAccess(userId);
@@ -25,7 +25,7 @@ export async function assertUnattendedApplyEnabled(userId: string): Promise<void
       throw new AutoApplyError("Unattended applications are temporarily unavailable.");
     }
   } catch (error) {
-    if (error instanceof AutoApplyError) throw error;
+    if (error instanceof AutoApplyError || options.preserveUnexpectedErrors) throw error;
     throw new AutoApplyError("Unattended applications are temporarily unavailable.");
   }
 }
@@ -52,7 +52,7 @@ export function validateAutoApplyUrl(rawUrl: string | null | undefined): string 
   return parsed.toString();
 }
 
-export async function assertJobPreflight(input: { userId: string; jobId: string }): Promise<void> {
+export async function readApplicationJobPreflight(input: { userId: string; jobId: string }) {
   const job = await db.job.findFirst({
     where: { id: input.jobId, userId: input.userId },
     select: { company: true, description: true, source: true, url: true },
@@ -69,6 +69,11 @@ export async function assertJobPreflight(input: { userId: string; jobId: string 
   }
   const preflight = assessApplicationPreflight(job);
   if (!preflight.canAutomate) throw new AutoApplyError(preflight.issues.map(issue => issue.message).join(" "));
+  return job;
+}
+
+export async function assertJobPreflight(input: { userId: string; jobId: string }): Promise<void> {
+  await readApplicationJobPreflight(input);
 }
 
 export function asRecord(value: unknown): Record<string, unknown> {

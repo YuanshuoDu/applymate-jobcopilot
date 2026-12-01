@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-const mocks = vi.hoisted(() => ({ db: {}, receive: vi.fn() }))
+const mocks = vi.hoisted(() => ({ db: {}, receive: vi.fn(), launch: vi.fn() }))
 vi.mock("@/lib/db", () => ({ db: mocks.db }))
+vi.mock("@/lib/agent/control-plane/commands/application-fill-command", () => ({ startReviewedApplicationFillForReview: mocks.launch }))
 vi.mock("@/lib/agent/approval/reviewed-fill-handoff-receiver", async importOriginal => ({
   ...await importOriginal<typeof import("@/lib/agent/approval/reviewed-fill-handoff-receiver")>(),
   receiveReviewedFillHandoff: mocks.receive,
@@ -22,6 +23,7 @@ describe("reviewed fill Worker bridge", () => {
   beforeEach(() => {
     vi.stubEnv("AGENT_WORKER_SECRET", secret)
     mocks.receive.mockReset().mockResolvedValue("queued")
+    mocks.launch.mockReset().mockResolvedValue("queued")
   })
   afterEach(() => vi.unstubAllEnvs())
 
@@ -30,6 +32,11 @@ describe("reviewed fill Worker bridge", () => {
     vi.stubEnv("AGENT_WORKER_SECRET", undefined)
     expect((await POST(request('{"outboxId":"handoff"}'))).status).toBe(401)
     expect(mocks.receive).not.toHaveBeenCalled()
+  })
+
+  it("uses the same normalized secret as the Worker publisher", async () => {
+    vi.stubEnv("AGENT_WORKER_SECRET", `  ${secret}  `)
+    expect((await POST(request('{"outboxId":"handoff"}'))).status).toBe(200)
   })
 
   it.each([
@@ -59,6 +66,14 @@ describe("reviewed fill Worker bridge", () => {
     const response = await POST(request('{"outboxId":"handoff"}'))
     expect(response.status).toBe(404)
     expect(await response.json()).toEqual({ error: "Handoff not found" })
+  })
+
+  it("passes the receiver's persisted delivery to the existing Fill command", async () => {
+    const delivery = { row: { id: "handoff" }, published: false }
+    mocks.receive.mockImplementationOnce((_db, _id, dispatch: (value: typeof delivery) => Promise<string>) => dispatch(delivery))
+    const response = await POST(request('{"outboxId":"handoff"}'))
+    expect(await response.json()).toEqual({ status: "queued" })
+    expect(mocks.launch).toHaveBeenCalledExactlyOnceWith(mocks.db, delivery)
   })
 
   it("keeps temporary and unexpected dispatcher results retryable with a bounded response", async () => {

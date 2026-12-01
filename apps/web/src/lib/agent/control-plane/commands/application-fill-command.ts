@@ -1,6 +1,10 @@
 import { Prisma, type PrismaClient } from "@prisma/client"
 
 import { requirePersistedRootBudgetSnapshot } from "../root-output-token-budget"
+import { acquireSourceMaterialFence } from "../../source-material-fence"
+import { dispatchReviewedFillHandoff } from "../../approval/reviewed-fill-admission"
+import type { ReviewedFillDelivery } from "../../approval/reviewed-fill-handoff-receiver"
+import { assertFillSourceReservation, existingFillResult, persistReviewedFillSource, readFillPredecessor } from "../../approval/reviewed-fill-handoff"
 import { interruptActiveTurn } from "./execution-cancellation"
 import { AgentCommandError, invalidCommand, isUniqueViolation } from "./errors"
 import { assertApplicationFillPreflight, assertApplicationFillRetryReady, lockApplicationFillTask } from "./application-fill-preflight"
@@ -9,19 +13,6 @@ import type { CommandIdentity, CommandResult, InterruptCommand } from "./types"
 
 const START_CHECKPOINTS = ["materials_ready"]
 const CONTENT = [{ type: "text" as const, text: "Fill the server-bound application form for user review. Never submit it." }]
-
-async function existingFillResult(tx: CommandTransaction, turnId: string, identity: CommandIdentity): Promise<CommandResult> {
-  const turn = await tx.agentTurn.findFirst({
-    where: { id: turnId, sessionId: identity.sessionId, userId: identity.userId }, select: { id: true },
-  })
-  if (!turn) throw new AgentCommandError("retry_target_invalid", "The bound application fill Turn is unavailable", 409)
-  const input = await tx.agentInput.findFirst({
-    where: { sessionId: identity.sessionId, userId: identity.userId, targetTurnId: turnId },
-    orderBy: { createdAt: "asc" }, select: { id: true, acceptedSequence: true },
-  })
-  if (!input) throw new AgentCommandError("retry_target_invalid", "The bound application fill command is unavailable", 409)
-  return { inputId: input.id, turnId, disposition: "duplicate", originalDisposition: "started", sequence: input.acceptedSequence.toString() }
-}
 
 type FillCommand = {
   sessionId: string
@@ -32,16 +23,26 @@ type FillCommand = {
   resumeAfterUserInput?: boolean
 }
 
+export function startReviewedApplicationFillForReview(db: PrismaClient, delivery: ReviewedFillDelivery) {
+  return dispatchReviewedFillHandoff(db, delivery, async (tx, { identity, task, sourceTurnId, expiresAt }) => {
+    await assertApplicationFillPreflight(tx, task.id, identity)
+    if (expiresAt.getTime() <= Date.now()) throw new AgentCommandError("retry_target_invalid", "The reviewed fill request expired before launch", 409)
+    return createFillTurn(tx, identity, task, task.id, false, sourceTurnId)
+  })
+}
+
 export async function startApplicationFillForReview(db: PrismaClient, command: FillCommand): Promise<CommandResult> {
-  for (const [name, value] of Object.entries(command)) {
-    if (name === "retry" || name === "resumeAfterUserInput") continue
+  for (const name of ["sessionId", "userId", "clientMessageId", "applicationTaskId"] as const) {
+    const value = command[name]
     if (typeof value !== "string" || !value.trim() || value.length > 256) throw invalidCommand(`Application fill requires a valid ${name}`)
   }
+  if (command.clientMessageId.startsWith("agent-reviewed-fill:")) throw invalidCommand("Reviewed fill requires its accepted handoff")
   if ((command.retry !== undefined && typeof command.retry !== "boolean") || (command.resumeAfterUserInput !== undefined && typeof command.resumeAfterUserInput !== "boolean")
     || (command.retry && command.resumeAfterUserInput)) throw invalidCommand("Application fill retry and user-input resume are separate actions")
   const identity: CommandIdentity = { sessionId: command.sessionId, userId: command.userId, clientMessageId: command.clientMessageId, source: "user" }
   try {
     return await db.$transaction(async (tx) => {
+      await acquireSourceMaterialFence(tx, [identity.userId])
       await lockOpenSession(tx, identity.sessionId, identity.userId)
       if (!command.resumeAfterUserInput) {
         const existing = await findExistingCommand(tx, identity.sessionId, identity.clientMessageId)
@@ -126,18 +127,15 @@ async function createFillTurn(
   task: { id: string; status: string; checkpoint: string | null; fillTurnId: string | null },
   applicationTaskId: string,
   resumeSession = false,
+  acceptedSourceTurnId?: string,
 ): Promise<CommandResult> {
   // A bound predecessor has already passed the retry or user-answer resume checks.
-  let budgetSnapshot: Prisma.InputJsonValue | undefined
-  if (task.fillTurnId) {
-    const predecessor = await tx.agentTurn.findFirst({
-      where: { id: task.fillTurnId, sessionId: identity.sessionId, userId: identity.userId },
-      select: { budgetSnapshot: true },
-    })
-    if (!predecessor) throw new AgentCommandError("retry_target_invalid", "The bound application fill Turn is unavailable", 409)
-    budgetSnapshot = requirePersistedRootBudgetSnapshot(predecessor.budgetSnapshot)
-  }
+  const predecessor = task.fillTurnId ? await readFillPredecessor(tx, identity, task.fillTurnId) : undefined
+  const budgetSnapshot = predecessor ? requirePersistedRootBudgetSnapshot(predecessor.budgetSnapshot) : undefined
+  const sourceTurnId = acceptedSourceTurnId ?? predecessor?.sourceTurnId
+  if (!acceptedSourceTurnId) await assertFillSourceReservation(tx, { ...identity, applicationTaskId }, sourceTurnId)
   const turn = await createRootTurn(tx, identity, CONTENT, undefined, undefined, undefined, undefined, undefined, { budgetSnapshot })
+  if (sourceTurnId) await persistReviewedFillSource(tx, identity, turn.id, sourceTurnId)
   const accepted = await acceptInputFacts(tx, identity, CONTENT, turn, "follow_up", "started", true)
   const claim = await tx.applicationTask.updateMany({
     where: { id: applicationTaskId, userId: identity.userId, sessionId: identity.sessionId,
