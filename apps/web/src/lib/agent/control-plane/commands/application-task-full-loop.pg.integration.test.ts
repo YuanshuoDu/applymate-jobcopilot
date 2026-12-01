@@ -186,7 +186,19 @@ const redisUrl = serviceUrl(process.env.AGENT_TURN_REDIS_TEST_URL, "redis")
 const enabled = databaseUrl !== null && redisUrl !== null
 const describeWithServices = enabled ? describe : describe.skip
 
-type Child = ChildProcess & { readonly lines: string[]; readonly errors: string[] }
+const MULTIPART_RUNTIME_OBSERVATION_PREFIX = "REVIEWED_MULTIPART_RUNTIME_OBSERVATION "
+const MULTIPART_RUNTIME_OBSERVATION_LIMIT = 5
+
+type Child = ChildProcess & {
+  readonly lines: string[]
+  readonly errors: string[]
+  readonly runtimeObservationLines: string[]
+}
+
+function captureMultipartRuntimeObservationLine(target: string[], line: string): void {
+  if (target.length < MULTIPART_RUNTIME_OBSERVATION_LIMIT
+    && line.startsWith(MULTIPART_RUNTIME_OBSERVATION_PREFIX)) target.push(line)
+}
 type FixtureStats = {
   submitCount: number
   reviewedGetCount: number
@@ -296,7 +308,7 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
     },
     stdio: ["pipe", "pipe", "pipe"],
   }) as Child
-  Object.defineProperties(child, { lines: { value: [] }, errors: { value: [] } })
+  Object.defineProperties(child, { lines: { value: [] }, errors: { value: [] }, runtimeObservationLines: { value: [] } })
   for (const [stream, target] of [[child.stdout, child.lines], [child.stderr, child.errors]] as const) {
     let pending = ""
     stream?.setEncoding("utf8")
@@ -304,7 +316,11 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       pending += String(chunk)
       const parts = pending.split("\n")
       pending = parts.pop() ?? ""
-      target.push(...parts.map(line => line.trim()).filter(Boolean))
+      const lines = parts.map(line => line.trim()).filter(Boolean)
+      target.push(...lines)
+      if (target === child.lines) {
+        for (const line of lines) captureMultipartRuntimeObservationLine(child.runtimeObservationLines, line)
+      }
     })
   }
   return child
@@ -1179,8 +1195,7 @@ function multipartApprovalProjection(ack: Record<string, unknown>) {
 
 function multipartRuntimeObservationProjection(lines: readonly string[] | undefined) {
   if (!lines) return { state: "unavailable" as const }
-  const prefix = "REVIEWED_MULTIPART_RUNTIME_OBSERVATION "
-  const records = lines.slice(-64).filter(line => line.startsWith(prefix))
+  const records = lines.filter(line => line.startsWith(MULTIPART_RUNTIME_OBSERVATION_PREFIX))
   if (records.length === 0) return { state: "missing" as const }
   if (records.length > 4) return { state: "ambiguous" as const }
   const phases = ["state_loader", "fill_preparation_loader", "canonical_execute"], outcomes = ["threw", "returned_failure"]
@@ -1193,7 +1208,7 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
   const observations: Array<{ phase: string; outcome: string; category: string }> = []
   for (const line of records) {
     try {
-      const row = jsonRecord(JSON.parse(line.slice(prefix.length)))
+      const row = jsonRecord(JSON.parse(line.slice(MULTIPART_RUNTIME_OBSERVATION_PREFIX.length)))
       if (!row || Object.keys(row).sort().join(",") !== ["category", "outcome", "phase"].join(",")
         || typeof row.phase !== "string" || !phases.includes(row.phase)
         || typeof row.outcome !== "string" || !outcomes.includes(row.outcome)
@@ -1217,6 +1232,33 @@ describe("multipart runtime observation projection", () => {
       { phase: "fill_preparation_loader", outcome: "threw", category: "application_fill_state_invalid" },
     ] })
     expect(JSON.stringify(safe)).not.toContain(privateText)
+  })
+
+  it("retains a matching diagnostic across later unrelated child output", () => {
+    const observations: string[] = []
+    const line = MULTIPART_RUNTIME_OBSERVATION_PREFIX + JSON.stringify({
+      phase: "canonical_execute", outcome: "threw", category: "unknown",
+    })
+    captureMultipartRuntimeObservationLine(observations, line)
+    for (let index = 0; index < 80; index++) {
+      captureMultipartRuntimeObservationLine(observations, "unrelated worker line " + index)
+    }
+    expect(observations).toEqual([line])
+    expect(multipartRuntimeObservationProjection(observations)).toEqual({
+      state: "observed", observations: [{ phase: "canonical_execute", outcome: "threw", category: "unknown" }],
+    })
+  })
+
+  it("bounds captured diagnostics and keeps excess records ambiguous", () => {
+    const observations: string[] = []
+    for (let index = 0; index < MULTIPART_RUNTIME_OBSERVATION_LIMIT + 2; index++) {
+      const line = MULTIPART_RUNTIME_OBSERVATION_PREFIX + JSON.stringify({
+        phase: "canonical_execute", outcome: "threw", category: "unknown",
+      })
+      captureMultipartRuntimeObservationLine(observations, line)
+    }
+    expect(observations).toHaveLength(MULTIPART_RUNTIME_OBSERVATION_LIMIT)
+    expect(multipartRuntimeObservationProjection(observations)).toEqual({ state: "ambiguous" })
   })
 })
 
@@ -1420,7 +1462,7 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
       errorCode: diagnosticMachineErrorCode(lastStep?.errorCode) ?? "none",
       modelStartedAfterWake: Boolean(modelStart),
     },
-    runtimeObservation: multipartRuntimeObservationProjection(runtimeWorker?.lines),
+    runtimeObservation: multipartRuntimeObservationProjection(runtimeWorker?.runtimeObservationLines),
   }
 }
 
