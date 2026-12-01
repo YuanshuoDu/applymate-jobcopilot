@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 import {
-  acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, parseRootTaskHistoryChronologyXid8,
-  readRootTaskHistoryChronologyWitness, ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE,
+  acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, assertRootTaskHistoryChronologyTransaction,
+  parseRootTaskHistoryChronologyXid8, readRootTaskHistoryChronologyWitness, readVerifiedRootTerminalChronologyReceipt,
+  ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE,
 } from "./root-task-history-chronology-witness.js"
 
 const boundary = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1",
@@ -11,19 +12,30 @@ const parent = { id: boundary.boundaryEventId, sessionId: boundary.sessionId, tu
   sequence: "7", type: "turn.started", actor: "orchestrator", itemId: null, correlationId: boundary.turnId, causationId: null,
   idempotencyKey: `turn:${boundary.turnId}:event:turn-started`, payload: { taskId: boundary.rootTaskId, rootTaskId: boundary.rootTaskId } }
 
-function fixture(xid8 = "42") {
+function fixture(xid8 = "42", parentEvent: Record<string, unknown> = parent) {
   const calls: Array<{ sql: string; values?: unknown[] }> = []
-  const events = new Map<string, Record<string, unknown>>([[parent.idempotencyKey, parent]])
+  const events = new Map<string, Record<string, unknown>>([[String(parentEvent.idempotencyKey), parentEvent]])
+  const parentOutboxKey = `agent-event:${parentEvent.id}`
   const outboxes = new Map<string, Record<string, unknown>>([[
-    `agent-event:${parent.id}`, { id: `agent-outbox-${parent.id}`, topic: "agent.events", aggregateId: parent.sessionId,
-      idempotencyKey: `agent-event:${parent.id}`, payload: { eventId: parent.id, sessionId: parent.sessionId, turnId: parent.turnId,
-        taskId: parent.taskId, itemId: null, sequence: parent.sequence, type: parent.type, actor: parent.actor,
-        correlationId: parent.correlationId, causationId: null, idempotencyKey: parent.idempotencyKey, payload: parent.payload } },
+    parentOutboxKey, { id: `agent-outbox-${parentEvent.id}`, topic: "agent.events", aggregateId: parentEvent.sessionId,
+      idempotencyKey: parentOutboxKey, payload: { eventId: parentEvent.id, sessionId: parentEvent.sessionId, turnId: parentEvent.turnId,
+        taskId: parentEvent.taskId, itemId: null, sequence: parentEvent.sequence, type: parentEvent.type, actor: parentEvent.actor,
+        correlationId: parentEvent.correlationId, causationId: null, idempotencyKey: parentEvent.idempotencyKey, payload: parentEvent.payload } },
   ]])
+  let locator: Record<string, unknown> | undefined
   let currentXid8 = xid8
   const client = { query: vi.fn(async (sql: string, values?: unknown[]) => {
     calls.push({ sql, values })
     if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: currentXid8 }], rowCount: 1 }
+    if (sql.includes('SELECT turn."terminalEventId"')) {
+      if (!locator) throw new Error("Unmigrated fixture reached the locator")
+      return { rows: [locator] }
+    }
+    if (sql.includes('SET "terminalEventId"')) {
+      const [terminalEventId, terminalWitnessEventId, terminalWitnessXid8] = values?.slice(5) ?? []
+      locator = { terminalEventId, terminalWitnessEventId, terminalWitnessXid8 }
+      return { rowCount: 1 }
+    }
     if (sql.includes("FROM \"agent_events\"") && sql.includes('WHERE "id"=$1 AND "sessionId"=$2')) {
       const found = [...events.values()].filter(event => event.id === values?.[0] && event.sessionId === values?.[1]
         && event.turnId === values?.[2] && event.taskId === values?.[3])
@@ -45,7 +57,9 @@ function fixture(xid8 = "42") {
       const found = [...outboxes.values()].filter(row => row.idempotencyKey === values?.[0] || row.id === values?.[1])
       return { rows: found, rowCount: found.length }
     }
-    if (sql.includes('UPDATE "agent_sessions"')) return { rows: [{ eventSequence: "8" }], rowCount: 1 }
+    if (sql.includes('UPDATE "agent_sessions"')) {
+      return { rows: [{ eventSequence: (BigInt(String(parentEvent.sequence)) + 1n).toString() }], rowCount: 1 }
+    }
     if (sql.includes('INSERT INTO "agent_events"')) {
       const [id, sessionId, turnId, taskId, sequence, type, causationId, idempotencyKey, rawPayload] = values ?? []
       events.set(String(idempotencyKey), { id, sessionId, turnId, taskId, sequence, type, actor: "orchestrator", itemId: null,
@@ -59,7 +73,10 @@ function fixture(xid8 = "42") {
     }
     return { rows: [], rowCount: 1 }
   }) }
-  return { client: client as unknown as Pick<pg.PoolClient, "query">, calls, events, outboxes, setXid8: (value: string) => { currentXid8 = value } }
+  return { client: client as unknown as Pick<pg.PoolClient, "query">, calls, events, outboxes,
+    setXid8: (value: string) => { currentXid8 = value },
+    migrateLocator: () => { locator = { terminalEventId: null, terminalWitnessEventId: null, terminalWitnessXid8: null } },
+  }
 }
 
 describe("root task history chronology witnesses", () => {
@@ -93,6 +110,69 @@ describe("root task history chronology witnesses", () => {
     fake.setXid8("43")
     await expect(appendRootTaskHistoryChronologyWitness(fake.client, boundary, lock)).rejects.toThrow(/chronology could not be verified/)
     expect(fake.calls.some(call => call.sql.includes('INSERT INTO "agent_events"'))).toBe(false)
+  })
+
+  it("requires the chronology lock for the exact owner and current transaction", async () => {
+    const fake = fixture()
+    const lock = await acquireRootTaskHistoryChronologyLock(fake.client, boundary.userId)
+    await expect(assertRootTaskHistoryChronologyTransaction(fake.client, boundary.userId, lock)).resolves.toBeUndefined()
+    const checks = fake.calls.length
+    await expect(assertRootTaskHistoryChronologyTransaction(fake.client, "foreign-owner", lock)).rejects.toThrow(/chronology could not be verified/)
+    expect(fake.calls).toHaveLength(checks)
+    fake.setXid8("43")
+    await expect(assertRootTaskHistoryChronologyTransaction(fake.client, boundary.userId, lock)).rejects.toThrow(/chronology could not be verified/)
+  })
+
+  it("reads a verified historical terminal without allocating or replacing its XID8", async () => {
+    const fake = terminalFixture("turn.failed", `turn:${boundary.turnId}:event:turn-failed:provider_error`)
+    const lock = await acquireRootTaskHistoryChronologyLock(fake.client, fake.input.userId)
+    const saved = await appendRootTaskHistoryChronologyWitness(fake.client, fake.input, lock)
+    const calls = fake.calls.length
+    const scope = { ...boundary, status: "failed" as const }
+    await expect(readVerifiedRootTerminalChronologyReceipt(fake.client, scope, fake.input.boundaryEventId))
+      .resolves.toMatchObject({ status: "failed", terminalEventId: fake.input.boundaryEventId, witness: saved })
+    await expect(readVerifiedRootTerminalChronologyReceipt(fake.client, { ...scope, status: "interrupted" }, fake.input.boundaryEventId))
+      .rejects.toThrow(/chronology could not be verified/)
+    expect(fake.calls.slice(calls).some(call => /pg_current_xact_id|INSERT|^UPDATE/.test(call.sql))).toBe(false)
+  })
+
+  it("leaves an unmigrated default terminal caller and an opted-in start caller on the original path", async () => {
+    const terminal = terminalFixture("turn.failed", `turn:${boundary.turnId}:event:turn-failed:provider_error`)
+    const lock = await acquireRootTaskHistoryChronologyLock(terminal.client, terminal.input.userId)
+    const saved = await appendRootTaskHistoryChronologyWitness(terminal.client, terminal.input, lock)
+    await expect(readRootTaskHistoryChronologyWitness(terminal.client, terminal.input)).resolves.toEqual(saved)
+    await expect(appendRootTaskHistoryChronologyWitness(terminal.client, terminal.input, lock)).rejects.toThrow(/chronology could not be verified/)
+    expect(terminal.calls.some(call => call.sql.includes("terminalWitnessXid8"))).toBe(false)
+
+    const start = fixture()
+    const startLock = await acquireRootTaskHistoryChronologyLock(start.client, boundary.userId)
+    await appendRootTaskHistoryChronologyWitness(start.client, boundary, startLock, { persistTerminalLocator: true })
+    expect(start.calls.some(call => call.sql.includes("terminalWitnessXid8"))).toBe(false)
+  })
+
+  it("seals only after reading back the exact terminal witness and keeps the original XID8 on replay", async () => {
+    const fake = terminalFixture("turn.failed", `turn:${boundary.turnId}:event:turn-failed:provider_error`)
+    fake.migrateLocator()
+    const lock = await acquireRootTaskHistoryChronologyLock(fake.client, fake.input.userId)
+    const options = { persistTerminalLocator: true } as const
+    const saved = await appendRootTaskHistoryChronologyWitness(fake.client, fake.input, lock, options)
+    const witnessOutboxKey = `agent-event:${saved.eventId}`
+    const outboxChecks = fake.calls.map((call, index) => call.sql.includes('FROM "agent_outbox"')
+      && call.values?.[0] === witnessOutboxKey ? index : -1).filter(index => index >= 0)
+    expect(outboxChecks).toHaveLength(3) // Orphan check, append verification, and authoritative readback.
+    const writes = () => fake.calls.filter(call => call.sql.includes('SET "terminalEventId"'))
+    expect(fake.calls.indexOf(writes()[0]!)).toBeGreaterThan(outboxChecks[2]!)
+    expect(writes()[0]?.values?.slice(5)).toEqual([fake.input.boundaryEventId, saved.eventId, saved.xid8])
+
+    fake.setXid8("43")
+    const replayLock = await acquireRootTaskHistoryChronologyLock(fake.client, fake.input.userId)
+    await expect(appendRootTaskHistoryChronologyWitness(fake.client, fake.input, replayLock, options)).resolves.toEqual(saved)
+    expect(writes()).toHaveLength(1)
+
+    fake.outboxes.delete(witnessOutboxKey)
+    const locatorReads = fake.calls.filter(call => call.sql.includes('SELECT turn."terminalEventId"')).length
+    await expect(appendRootTaskHistoryChronologyWitness(fake.client, fake.input, replayLock, options)).rejects.toThrow(/chronology could not be verified/)
+    expect(fake.calls.filter(call => call.sql.includes('SELECT turn."terminalEventId"'))).toHaveLength(locatorReads)
   })
 
   it("accepts a completed parent whose correlation points to its distinct canonical Step", async () => {
@@ -173,19 +253,5 @@ function terminalFixture(type: "turn.failed" | "turn.interrupted", idempotencyKe
   const input = { ...boundary, boundary: "root_terminal" as const, boundaryEventId: `${type}-event` }
   const parentEvent = { ...parent, id: input.boundaryEventId, sequence: "9", type, itemId: null,
     idempotencyKey, payload: { turnId: input.turnId, taskId: input.rootTaskId, errorCode: "provider_error" } }
-  const outbox = { id: `agent-outbox-${parentEvent.id}`, topic: "agent.events", aggregateId: input.sessionId,
-    idempotencyKey: `agent-event:${parentEvent.id}`, payload: { eventId: parentEvent.id, sessionId: input.sessionId,
-      turnId: input.turnId, taskId: input.rootTaskId, itemId: null, sequence: parentEvent.sequence, type,
-      actor: "orchestrator", correlationId: parentEvent.correlationId, causationId: null, idempotencyKey, payload: parentEvent.payload } }
-  const client = { query: vi.fn(async (sql: string, values?: unknown[]) => {
-    if (sql.includes('FROM "agent_events"') && sql.includes('WHERE "id"=$1 AND "sessionId"=$2')) {
-      return values?.[0] === parentEvent.id ? { rows: [parentEvent], rowCount: 1 } : { rows: [], rowCount: 0 }
-    }
-    if (sql.includes('FROM "agent_outbox"')) {
-      return values?.[0] === outbox.idempotencyKey || values?.[1] === outbox.id
-        ? { rows: [outbox], rowCount: 1 } : { rows: [], rowCount: 0 }
-    }
-    return { rows: [], rowCount: 0 }
-  }) }
-  return { input, client: client as unknown as Pick<pg.PoolClient, "query"> }
+  return { input, ...fixture("42", parentEvent) }
 }
