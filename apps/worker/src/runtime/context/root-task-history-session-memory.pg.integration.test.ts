@@ -20,7 +20,8 @@ import { executionOwnerFence, type TurnExecutionOwnerFence } from "../execution-
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
 import { toRepositoryJson } from "../turns/turn-engine-output.js"
 import { releaseTurnLease, type TurnLease } from "../turns/lease.js"
-import { readRootTaskHistoryChronologyWitness } from "./root-task-history-chronology-witness.js"
+import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness,
+  type RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import { updateRootObjectiveHistoryProjection } from "./objective-history-projection.js"
 import { readRootTaskHistoryFence, type RootTaskHistoryFenceInput } from "./root-task-history-fence.js"
 import { readRootTaskHistoryCandidates } from "./root-task-history-source-store.js"
@@ -1138,6 +1139,95 @@ describePg("root task history Session authorization PostgreSQL serialization", (
     expect(BigInt(releasedWitness!.xid8)).toBeGreaterThan(BigInt(beforeRelease.fence.currentStartWitness!.xid8))
     const afterRelease = await readCrossSessionCandidates(current)
     expect(afterRelease.candidates.map(candidate => candidate.turnId)).not.toContain(source.turnId)
+  })
+
+  it("seals the opted-in Root terminal locator atomically and replays only the exact tuple", async () => {
+    const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    await addCanonicalTaskGraph(fixture)
+    await appendRootTurnStarted(fixture)
+    const errorCode = "provider_error", failureKey = `turn:${fixture.turnId}:event:turn-failed:${errorCode}`
+    const failure = await createPgTurnEngineStore(testPool(workerApplication) as never).appendEvent({
+      owner: turnOwner(fixture), id: failureKey, itemId: null, type: "turn.failed", correlationId: fixture.turnId,
+      causationId: null, idempotencyKey: failureKey,
+      payload: { turnId: fixture.turnId, taskId: fixture.rootTaskId, errorCode, finalItemId: null },
+    })
+    const finishedRoot = await pool!.query(`UPDATE "sub_agent_tasks" SET "status"='failed', "failureReason"=$5,
+      "leaseOwner"=NULL, "leaseExpiresAt"=NULL, "completedAt"=CURRENT_TIMESTAMP, "updatedAt"=CURRENT_TIMESTAMP
+      WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "rootTaskId"=$1 AND "leaseOwner"=$4 AND "status"='running'`,
+    [fixture.rootTaskId, sessionId, fixture.turnId, fixture.lease.ownerId, errorCode])
+    expect(finishedRoot.rowCount).toBe(1)
+    const input = { userId, sessionId, turnId: fixture.turnId, rootTaskId: fixture.rootTaskId,
+      boundary: "root_terminal" as const, boundaryEventId: failure.id }
+    const append = (client: PoolClient, lock: RootTaskHistoryChronologyLock) =>
+      appendRootTaskHistoryChronologyWitness(client, input, lock, { persistTerminalLocator: true })
+    const inTransaction = async <T>(work: (client: PoolClient, lock: RootTaskHistoryChronologyLock) => Promise<T>,
+      commit = true, tenant = userId) => {
+      const client = await pool!.connect()
+      try {
+        await client.query("BEGIN")
+        await client.query("SELECT set_config('app.user_id',$1,true)", [tenant])
+        const result = await work(client, await acquireRootTaskHistoryChronologyLock(client, tenant))
+        await client.query(commit ? "COMMIT" : "ROLLBACK")
+        return result
+      } catch (error: unknown) {
+        await client.query("ROLLBACK").catch(() => undefined)
+        throw error
+      } finally { client.release() }
+    }
+    const locator = async (client: Pick<PoolClient, "query"> = pool!) => (await client.query(
+      `SELECT "terminalEventId", "terminalWitnessEventId", "terminalWitnessXid8"::text
+       FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`, [fixture.turnId, sessionId, userId])).rows[0]
+    const empty = { terminalEventId: null, terminalWitnessEventId: null, terminalWitnessXid8: null }
+    const before = await chronologyState(sessionId)
+    expect(await locator()).toEqual(empty)
+    await expect(inTransaction(append)).rejects.toThrow(/chronology could not be verified/)
+    expect(await chronologyState(sessionId)).toEqual(before)
+
+    const stage = async (client: PoolClient, lock: RootTaskHistoryChronologyLock) => {
+      const released = await client.query(`UPDATE "agent_turns" SET "status"='failed', "completedAt"=CURRENT_TIMESTAMP,
+        "leaseOwnerId"=NULL, "leaseExpiresAt"=NULL, "leaseStartedAt"=NULL
+        WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "rootTaskId"=$4 AND "status"='in_progress'
+          AND "leaseOwnerId"=$5 AND "leaseVersion"=$6`,
+      [fixture.turnId, sessionId, userId, fixture.rootTaskId, fixture.lease.ownerId, fixture.lease.leaseVersion])
+      expect(released.rowCount).toBe(1)
+      const witness = await append(client, lock)
+      expect(witness.xid8).toBe(lock.xid8)
+      expect(await locator(client)).toEqual({ terminalEventId: failure.id,
+        terminalWitnessEventId: witness.eventId, terminalWitnessXid8: lock.xid8 })
+      return witness
+    }
+    await inTransaction(stage, false)
+    expect(await locator()).toEqual(empty)
+    expect(await chronologyState(sessionId)).toEqual(before)
+
+    const witness = await inTransaction(stage)
+    expect(await readChronologyWitness(input)).toEqual(witness)
+    const sealed = { terminalEventId: failure.id, terminalWitnessEventId: witness.eventId, terminalWitnessXid8: witness.xid8 }
+    expect(await locator()).toEqual(sealed)
+    const committed = await chronologyState(sessionId)
+    expect(committed).toMatchObject({ events: "1", outboxes: "1" })
+    await expect(inTransaction(append)).resolves.toEqual(witness)
+    expect(await locator()).toEqual(sealed)
+    expect(await chronologyState(sessionId)).toEqual(committed)
+
+    const otherOwner = await createUser()
+    await expect(inTransaction((client, lock) => appendRootTaskHistoryChronologyWitness(client,
+      { ...input, userId: otherOwner }, lock, { persistTerminalLocator: true }), true, otherOwner))
+      .rejects.toThrow(/chronology could not be verified/)
+    await expect(inTransaction(async (client, lock) => {
+      const removedLink = await client.query(`UPDATE "agent_items" SET "taskId"=NULL WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3`,
+        [taskGraphItemId(fixture.rootTaskId), sessionId, fixture.turnId])
+      expect(removedLink.rowCount).toBe(1)
+      return append(client, lock)
+    })).rejects.toThrow(/chronology could not be verified/)
+    expect(await locator()).toEqual(sealed)
+
+    const drift = { ...sealed, terminalWitnessXid8: "18446744073709551615" }
+    await pool!.query(`UPDATE "agent_turns" SET "terminalWitnessXid8"=$4::xid8
+      WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`, [fixture.turnId, sessionId, userId, drift.terminalWitnessXid8])
+    await expect(inTransaction(append)).rejects.toThrow(/chronology could not be verified/)
+    expect(await locator()).toEqual(drift)
+    expect(await chronologyState(sessionId)).toEqual(committed)
   })
 
   it("makes a same-session failed outcome visible only after its release commits before the next Turn", async () => {
