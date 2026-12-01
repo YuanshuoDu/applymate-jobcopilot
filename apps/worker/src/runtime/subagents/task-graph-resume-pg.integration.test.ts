@@ -72,7 +72,7 @@ import { drainTaskGraphStopOutbox, TASK_GRAPH_STOP_OUTBOX_TOPIC } from "./task-g
 import { TASK_GRAPH_SNAPSHOT_VERSION, parseTaskGraphSnapshot, taskGraphItemId, taskGraphLifecycleKey, taskGraphProposalKey } from "./task-graph-snapshot.js"
 import { buildTaskGraphFinalSummaryBinding, TASK_GRAPH_FINAL_SUMMARY_BINDING } from "./task-graph-final-summary-binding.js"
 import { buildGroundedTaskGraphFinalResponse } from "./task-graph-final-response.js"
-import { loadTaskGraph } from "./task-graph-pg-state.js"
+import { loadTaskGraph, lockTaskGraphScope } from "./task-graph-pg-state.js"
 import { parseStoredTaskGraphVerificationReport, TASK_GRAPH_EMPTY_ANALYST_VERIFIER_VERSION } from "./task-graph-verification-report.js"
 import { hasNoCurrentAttemptTaskGraphToolReceipts } from "./task-graph-empty-analyst-proof.js"
 import { rootRecoveryEligibility } from "./task-graph-pg-lifecycle.js"
@@ -3953,8 +3953,7 @@ function objectiveTailorCandidateFromRequest(request: HarnessModelRequest): { gr
   return { graphRevision: Number(catalog.graphRevision), candidateRef: candidate.candidateRef }
 }
 
-type AppendObjectiveTailor = NonNullable<TaskGraphCommandPort["appendObjectiveTailor"]>
-type ObjectiveTailorRequest = Parameters<AppendObjectiveTailor>[0]
+type ObjectiveTailorRequest = Parameters<NonNullable<TaskGraphCommandPort["appendObjectiveTailor"]>>[0]
 
 async function objectiveTailorAdmissionState(client: Pick<PoolClient, "query">, scope: TaskGraphExecutionScope) {
   const result = await client.query<{
@@ -4097,20 +4096,31 @@ async function checkObjectiveTailorDenials(pool: Pool, input: ObjectiveTailorReq
   }
 }
 
-async function checkObjectiveTailorReplay(pool: Pool, append: AppendObjectiveTailor, input: ObjectiveTailorRequest,
+async function checkObjectiveTailorReplay(pool: Pool, input: ObjectiveTailorRequest,
   before: Awaited<ReturnType<typeof objectiveTailorAdmissionState>>, receipt: TaskGraphScheduleReceipt): Promise<void> {
-  const after = await objectiveTailorAdmissionState(pool, input.scope)
-  expect(receipt.status).toBe("accepted")
-  expect(after).toEqual({ ...before, graph: after.graph, revision: input.expectedRevision + 1,
-    nodes: before.nodes + 2, children: before.children + 2, pairChildren: 2, proposals: before.proposals + 1, dispatches: before.dispatches + 1 })
-  expect(after.graph).not.toBe(before.graph)
-  await expect(append(input)).resolves.toEqual({ ...receipt, status: "duplicate" })
-  expect(await objectiveTailorAdmissionState(pool, input.scope)).toEqual(after)
-  await expect(append({ ...input, candidateRef: differentTailorReference(input.candidateRef) }))
-    .rejects.toMatchObject({ code: "idempotency_conflict" })
-  expect(await objectiveTailorAdmissionState(pool, input.scope)).toEqual(after)
-  await expect(append({ ...input, expectedRevision: receipt.revision })).rejects.toMatchObject({ code: "objective_tailor_candidate_stale" })
-  expect(await objectiveTailorAdmissionState(pool, input.scope)).toEqual(after)
+  const { scope } = input
+  const client = await pool.connect()
+  try {
+    // The pair is already committed. Hold the graph while comparing each follow-up with the same persisted state.
+    await client.query("BEGIN")
+    await client.query(`SELECT set_config('app.user_id', $1, true)`, [scope.userId])
+    await lockTaskGraphScope(client, scope, true)
+    const after = await objectiveTailorAdmissionState(client, scope)
+    expect(receipt.status).toBe("accepted")
+    expect(after).toEqual({ ...before, graph: after.graph, revision: input.expectedRevision + 1,
+      nodes: before.nodes + 2, children: before.children + 2, pairChildren: 2, proposals: before.proposals + 1, dispatches: before.dispatches + 1 })
+    expect(after.graph).not.toBe(before.graph)
+    await expect(appendObjectiveTailorWithClient(client, input)).resolves.toEqual({ ...receipt, status: "duplicate" })
+    expect(await objectiveTailorAdmissionState(client, scope)).toEqual(after)
+    await expect(appendObjectiveTailorWithClient(client, { ...input, candidateRef: differentTailorReference(input.candidateRef) }))
+      .rejects.toMatchObject({ code: "idempotency_conflict" })
+    expect(await objectiveTailorAdmissionState(client, scope)).toEqual(after)
+    await expect(appendObjectiveTailorWithClient(client, { ...input, expectedRevision: after.revision }))
+      .rejects.toMatchObject({ code: "objective_tailor_candidate_stale" })
+    expect(await objectiveTailorAdmissionState(client, scope)).toEqual(after)
+  } finally {
+    try { await client.query("ROLLBACK") } finally { client.release() }
+  }
 }
 
 function childRuntimeContextFromRequest(request: HarnessModelRequest): RecordValue {
@@ -25722,7 +25732,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             const receipt = await appendObjectiveTailor(input)
             denialWriterTaskId = receipt.readyTaskIds[0]
             denialStage = "reading_committed_replay"
-            await checkObjectiveTailorReplay(pool!, appendObjectiveTailor, input, before, receipt)
+            await checkObjectiveTailorReplay(pool!, input, before, receipt)
             tailorCommandDiagnostic.returned = true
             denialProof.resolve({ passed: true })
             return receipt
