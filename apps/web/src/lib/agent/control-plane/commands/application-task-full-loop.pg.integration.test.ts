@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises"
 
 import { Prisma, PrismaClient } from "@prisma/client"
 import { hashApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol"
-import { hashApplicationSubmissionMaterial, hashReviewedApplicationMaterialProof, isApplicationSubmissionManifest,
+import { bindReviewedApplicationSubmissionMaterial, canonicalJson, hashApplicationSubmissionMaterial, hashReviewedApplicationMaterialProof, isApplicationSubmissionManifest,
   parseReviewedApplicationFillBrowserStartEvent, REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA } from "@jobcopilot/shared"
 import { SignJWT } from "jose"
 import { NextRequest } from "next/server"
@@ -1683,7 +1683,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const browserProofs = await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
       type: "reviewed_application_fill_browser_started", actor: "worker" }, select: { data: true } })
     expect(browserProofs).toHaveLength(1)
-    expect(parseReviewedApplicationFillBrowserStartEvent(browserProofs[0]?.data)).toMatchObject({
+    const browserBinding = parseReviewedApplicationFillBrowserStartEvent(browserProofs[0]?.data)
+    if (!browserBinding) throw new Error("reviewed_fill_browser_binding_invalid")
+    expect(browserBinding).toMatchObject({
       jobId, applicationTaskId, fillTurnId, userId: ids.user, sessionId, proof,
     })
     expect(await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: "form_filled", actor: "worker" },
@@ -1697,10 +1699,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const approvals = await testDb.agentApproval.findMany({ where: { userId: ids.user, sessionId, type: "submit_application" } })
     expect(approvals).toHaveLength(1)
     const submit = approvals[0]!
-    const approvedMaterial = { applicationTaskId, jobId, resumeId: fill.resumeId, coverLetterId: fill.coverLetterId, reviewedCoverLetterHash }
-    expect(submit).toMatchObject({ status: "pending", consumedAt: null, decidedAt: null, jobId, taskId: applicationTaskId, turnId: fillTurnId, payload: approvedMaterial })
-    expect(submit.materialHash).toBe(await hashApplicationSubmissionMaterial(approvedMaterial))
-    expect(manifest.content).toEqual({ schemaVersion: "agent-harness.application-submission.v2", ...approvedMaterial, answersHash: submit.answersHash })
+    const receiptPayload = { applicationTaskId, jobId, resumeId: fill.resumeId, coverLetterId: fill.coverLetterId }
+    expect(submit).toMatchObject({ status: "pending", consumedAt: null, decidedAt: null, jobId, taskId: applicationTaskId, turnId: fillTurnId })
+    expect(canonicalJson(submit.payload) === canonicalJson(receiptPayload)).toBe(true)
+    const approvedMaterial = await bindReviewedApplicationSubmissionMaterial(submit.payload, browserBinding.proof)
+    if (!approvedMaterial) throw new Error("reviewed_submit_material_binding_invalid")
+    expect(approvedMaterial.reviewedCoverLetterHash === reviewedCoverLetterHash).toBe(true)
+    expect(submit.materialHash === await hashApplicationSubmissionMaterial(approvedMaterial)).toBe(true)
+    const expectedManifest = { schemaVersion: "agent-harness.application-submission.v2", ...approvedMaterial, answersHash: submit.answersHash }
+    expect(canonicalJson(manifest.content) === canonicalJson(expectedManifest)).toBe(true)
+    expect(manifest.hash === `sha256:${submit.resourceHash}`).toBe(true)
     expect(await testDb.agentItem.findUniqueOrThrow({ where: { id: `agent-wait:approval:${submit.id}` } })).toMatchObject({
       sessionId, turnId: fillTurnId, type: "approval_request", status: "started", content: { approvalId: submit.id, action: "submit_application" },
     })
