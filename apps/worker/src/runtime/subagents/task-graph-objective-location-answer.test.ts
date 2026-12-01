@@ -174,6 +174,9 @@ it("rebinds the admitted Answer and exact historical Plan call without a live Ro
     .resolves.toMatchObject({ selectedLocation: "dublin", resumeEventId: "resumed", planCallSequence: "17" })
   expect(query).toHaveBeenNthCalledWith(1, expect.stringContaining("NOT $8::boolean"),
     [scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId, scope.stepId, askStep, planCall, false])
+  expect(query).toHaveBeenNthCalledWith(2, expect.stringMatching(
+    /\("idempotencyKey" = \$3\s+OR \("type" = 'tool_call\.started' AND "taskId" = \$4 AND "correlationId" = \$5\s+AND "itemId" = \$6\)\) LIMIT 2/),
+    [scope.sessionId, scope.turnId, planEvent.idempotencyKey, scope.rootTaskId, planCall, question.planCallItemId])
   expect(mocks.steer).toHaveBeenCalledWith(client, {
     userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId,
   }, 2n)
@@ -238,8 +241,9 @@ describe("historical Plan identifiers", () => {
     await expect(rebind(tooLong.correlationId, [tooLong], tooLong.itemId)).resolves.toBeNull()
   })
 
-  it("rejects ambiguous historical starts", async () => {
-    await expect(rebind(maximumCallId, [planEvent, planEvent], planEvent.itemId)).resolves.toBeNull()
+  it("rejects a second start on the same Plan item under a different key", async () => {
+    const competingStart = { ...planEvent, id: "another-start", idempotencyKey: "another-key" }
+    await expect(rebind(maximumCallId, [planEvent, competingStart], planEvent.itemId)).resolves.toBeNull()
   })
 
   it("keeps the existing ID rule for the resumed Root Step event", async () => {

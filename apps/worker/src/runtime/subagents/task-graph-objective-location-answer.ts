@@ -165,11 +165,13 @@ async function historicalPlanCallSequence(client: Queryable, scope: PlanScope, c
   const prefix = `turn:${scope.turnId}`
   if (!matchesHistoricalPlanId(itemId, `${prefix}:item:tool-call:${callId}:`)) return null
   const key = `${prefix}:event:tool-started:${callId}`
+  // Include a misattached exact key so the final identity check can reject it.
   const result = await client.query<Row>(`SELECT "id", "sequence", "sessionId", "turnId", "type", "actor", "taskId",
       "itemId", "correlationId", "idempotencyKey", "payload" FROM "agent_events"
     WHERE "sessionId" = $1 AND "turnId" = $2 AND ("idempotencyKey" = $3
-      OR ("type" = 'tool_call.started' AND "taskId" = $4 AND "correlationId" = $5)) LIMIT 2`,
-  [scope.sessionId, scope.turnId, key, scope.rootTaskId, callId])
+      OR ("type" = 'tool_call.started' AND "taskId" = $4 AND "correlationId" = $5
+        AND "itemId" = $6)) LIMIT 2`,
+  [scope.sessionId, scope.turnId, key, scope.rootTaskId, callId, itemId])
   const [event] = result.rows
   return result.rows.length === 1 && event && matchesHistoricalPlanId(event.id, `${key}:`) && matchesEventFields(event, scope, {
     type: "tool_call.started", actor: "orchestrator", taskId: scope.rootTaskId, itemId, correlationId: callId, idempotencyKey: key,
