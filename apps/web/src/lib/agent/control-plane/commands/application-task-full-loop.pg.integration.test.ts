@@ -46,6 +46,7 @@ const ids = {
 const multipartCandidate = { userId: `${ids.user}-multipart`, resumeId: `${ids.resume}-multipart`, email: `m${candidateEmail}` }
 const SAFE_DIAGNOSTIC_ERROR_CODES = new Set([
   "turn_execution_failed",
+  "no_progress",
   "reviewed_application_review_denied",
   "model_execution_failed",
   "application_fill_state_invalid",
@@ -1097,6 +1098,80 @@ function multipartDiagnosticState(value: unknown, allowed: readonly string[]): s
   return typeof value === "string" && allowed.includes(value) ? value : "other"
 }
 
+function multipartRootFailureProjection(input: {
+  rootRows: readonly unknown[]; failedEvents: readonly unknown[]; userId: string; sessionId: string
+  turnId: string; rootTaskId: string; turnStatus: unknown; turnError: unknown
+}) {
+  const root = input.rootRows.length === 1 ? jsonRecord(input.rootRows[0]) : null
+  const exactRoot = root?.id === input.rootTaskId && root.rootTaskId === input.rootTaskId && root.parentTaskId === null
+    && root.sessionId === input.sessionId && root.turnId === input.turnId && root.role === "orchestrator" && root.taskType === "root"
+  const rootStatus = exactRoot ? multipartDiagnosticState(root.status,
+    ["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"])
+    : input.rootRows.length > 1 ? "ambiguous" : "missing"
+  const prefix = `turn:${input.turnId}:event:turn-failed:`
+  let eventState = input.failedEvents.length === 0 ? "missing" : input.failedEvents.length > 1 ? "ambiguous" : "invalid"
+  let eventErrorCode = "none"
+  if (input.failedEvents.length === 1) {
+    const event = jsonRecord(input.failedEvents[0]), payload = jsonRecord(event?.payload)
+    const code = payload?.errorCode
+    const finalItemId = payload?.finalItemId
+    const suffix = typeof event?.idempotencyKey === "string" && event.idempotencyKey.startsWith(prefix)
+      ? event.idempotencyKey.slice(prefix.length) : null
+    const sequence = event?.sequence
+    const validSequence = typeof sequence === "bigint" ? sequence > BigInt(0)
+      : typeof sequence === "number" ? Number.isSafeInteger(sequence) && sequence > 0
+        : typeof sequence === "string" && /^[1-9][0-9]*$/.test(sequence)
+    const valid = exactRoot && input.turnStatus === "failed" && root.status === "failed"
+      && typeof event?.id === "string" && event.id.length > 0 && event.sessionId === input.sessionId
+      && event.turnId === input.turnId && event.taskId === input.rootTaskId && event.type === "turn.failed"
+      && event.actor === "orchestrator" && event.correlationId === input.turnId
+      && (finalItemId === null || typeof finalItemId === "string") && event.itemId === finalItemId
+      && payload?.turnId === input.turnId && payload.taskId === input.rootTaskId
+      && typeof code === "string" && code.length > 0 && suffix === code && validSequence
+    if (valid) {
+      eventState = "valid"
+      eventErrorCode = diagnosticMachineErrorCode(code) ?? "none"
+    }
+  }
+  return {
+    rootStatus, rootFailureReasonCode: exactRoot ? diagnosticMachineErrorCode(root.failureReason) ?? "none" : "none",
+    turnErrorCode: diagnosticMachineErrorCode(input.turnError) ?? "none", terminalEventState: eventState, terminalEventErrorCode: eventErrorCode,
+  }
+}
+
+describe("multipart root terminal diagnostic projection", () => {
+  const identity = { userId: "owner-private", sessionId: "session-private", turnId: "turn-private", rootTaskId: "root-private" }
+  const root = { id: identity.rootTaskId, rootTaskId: identity.rootTaskId, parentTaskId: null, sessionId: identity.sessionId,
+    turnId: identity.turnId, role: "orchestrator", taskType: "root", status: "failed", failureReason: "model_execution_failed" }
+  const event = { id: "event-private", sessionId: identity.sessionId, turnId: identity.turnId, taskId: identity.rootTaskId,
+    type: "turn.failed", actor: "orchestrator", correlationId: identity.turnId, itemId: "final-private", sequence: BigInt(4),
+    idempotencyKey: `turn:${identity.turnId}:event:turn-failed:model_execution_failed`,
+    payload: { turnId: identity.turnId, taskId: identity.rootTaskId, errorCode: "model_execution_failed", finalItemId: "final-private",
+      final: { response: "private prose and materials" } } }
+
+  it("keeps exact terminal machine codes while dropping all identities and prose", () => {
+    const projected = multipartRootFailureProjection({ ...identity, rootRows: [root], failedEvents: [event],
+      turnStatus: "failed", turnError: "private raw error details" })
+    expect(projected).toEqual({ rootStatus: "failed", rootFailureReasonCode: "model_execution_failed",
+      turnErrorCode: "present", terminalEventState: "valid", terminalEventErrorCode: "model_execution_failed" })
+    const serialized = JSON.stringify(projected)
+    for (const privateValue of Object.values(identity).concat(["event-private", "final-private", "private prose and materials", "private raw error details"])) {
+      expect(serialized.includes(privateValue)).toBe(false)
+    }
+  })
+
+  it("fails closed for mismatched, duplicate, or absent terminal evidence", () => {
+    const mismatch = multipartRootFailureProjection({ ...identity, rootRows: [root], failedEvents: [{ ...event, taskId: "foreign-root" }],
+      turnStatus: "failed", turnError: null })
+    expect(mismatch.terminalEventState).toBe("invalid")
+    const duplicate = multipartRootFailureProjection({ ...identity, rootRows: [root], failedEvents: [event, event],
+      turnStatus: "failed", turnError: null })
+    expect(duplicate.terminalEventState).toBe("ambiguous")
+    const absent = multipartRootFailureProjection({ ...identity, rootRows: [], failedEvents: [], turnStatus: "failed", turnError: null })
+    expect(absent).toMatchObject({ rootStatus: "missing", rootFailureReasonCode: "none", terminalEventState: "missing", terminalEventErrorCode: "none" })
+  })
+})
+
 function multipartApprovalProjection(ack: Record<string, unknown>) {
   if (ack.projectionPending === true) return "pending"
   return ack.projectionPending === undefined && jsonRecord(ack.event) ? "completed" : "unknown"
@@ -1106,14 +1181,15 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope) {
   const { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion } = scope
   const turnScope = { sessionId, turnId: fillTurnId }
   const waitItemId = "agent-wait:approval:" + approvalId
-  const [session, approval] = await Promise.all([
+  const [session, approval, turn] = await Promise.all([
     testDb.agentSession.findFirst({ where: { id: sessionId, userId, source: "application_full_loop" }, select: { status: true } }),
     testDb.agentApproval.findFirst({ where: {
       id: approvalId, userId, sessionId, jobId, taskId: applicationTaskId, turnId: fillTurnId, type: "submit_application",
       turn: { id: fillTurnId, userId, sessionId, rootTaskId },
     }, select: { status: true, toolCallId: true } }),
+    testDb.agentTurn.findFirst({ where: { id: fillTurnId, userId, sessionId, rootTaskId }, select: { status: true, error: true } }),
   ])
-  if (!session || !approval) return MULTIPART_WAKE_UNAVAILABLE
+  if (!session || !approval || !turn) return MULTIPART_WAKE_UNAVAILABLE
 
   const [wakeEvents, pauseEvent, lastStep] = await Promise.all([
     testDb.agentEvent.findMany({ where: { ...turnScope, itemId: waitItemId, type: "turn.wakeup", actor: "user" },
@@ -1141,6 +1217,18 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope) {
       actor: "orchestrator", sequence: { gt: resumed.sequence } }, select: { type: true } }) : null,
   ])
   if (!checkpoint.turn || checkpoint.wakeup.eventCount !== wakeEvents.length) return MULTIPART_WAKE_UNAVAILABLE
+  const [rootRows, failedEvents] = await Promise.all([
+    testDb.subAgentTask.findMany({ where: { id: rootTaskId, rootTaskId, parentTaskId: null, sessionId, turnId: fillTurnId,
+      role: "orchestrator", taskType: "root", turn: { is: { id: fillTurnId, sessionId, userId } } }, take: 2,
+    select: { id: true, rootTaskId: true, parentTaskId: true, sessionId: true, turnId: true, role: true, taskType: true, status: true, failureReason: true } }),
+    testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId, taskId: rootTaskId, type: "turn.failed",
+      actor: "orchestrator", correlationId: fillTurnId,
+      idempotencyKey: { startsWith: `turn:${fillTurnId}:event:turn-failed:` } }, orderBy: { sequence: "desc" }, take: 2,
+    select: { id: true, sessionId: true, turnId: true, taskId: true, type: true, actor: true, correlationId: true,
+      itemId: true, sequence: true, idempotencyKey: true, payload: true } }),
+  ])
+  const rootFailure = multipartRootFailureProjection({ rootRows, failedEvents, userId, sessionId, turnId: fillTurnId,
+    rootTaskId, turnStatus: turn.status, turnError: turn.error })
 
   const wakeOutbox = checkpoint.wakeup.outbox
   return {
@@ -1149,7 +1237,7 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope) {
     wake: {
       recorded: Boolean(wake),
       outbox: !wakeOutbox ? "missing" : wakeOutbox.published ? "published" : wakeOutbox.lastError ? "errored" : "pending",
-      errorCode: wakeOutbox?.lastError ?? "none",
+      errorCode: diagnosticMachineErrorCode(wakeOutbox?.lastError) ?? "none",
     },
     requeuedByApproval: Boolean(resumed),
     dispatch: !resumed ? "not_requeued" : !checkpoint.dispatch ? "missing" : checkpoint.dispatch.published ? "published" : "pending",
@@ -1162,10 +1250,14 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope) {
     },
     turn: {
       status: checkpoint.turn.status ?? "missing",
+      errorCode: rootFailure.turnErrorCode,
       leaseAdvanced: checkpoint.turn.leaseVersion !== null && checkpoint.turn.leaseVersion > priorLeaseVersion,
       leaseLive: checkpoint.turn.leaseLive,
     },
     root: {
+      status: rootFailure.rootStatus,
+      failureReasonCode: rootFailure.rootFailureReasonCode,
+      terminalEvent: { state: rootFailure.terminalEventState, errorCode: rootFailure.terminalEventErrorCode },
       lastStep: multipartDiagnosticState(lastStep?.status, ["queued", "running", "streaming", "waiting_for_tool", "completed", "failed", "interrupted", "cancelled"]),
       errorCode: diagnosticMachineErrorCode(lastStep?.errorCode) ?? "none",
       modelStartedAfterWake: Boolean(modelStart),
