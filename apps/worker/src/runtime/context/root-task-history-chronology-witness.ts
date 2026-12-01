@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import type pg from "pg"
+import { ROOT_TASK_HISTORY_CHRONOLOGY_LOCK_NAMESPACE } from "@jobcopilot/shared"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import { matchesAgentOutboxIdentity, type AgentOutboxIdentity, type AgentOutboxPayload } from "../outbox-identity.js"
 import { TurnEngineError, toRepositoryJson } from "../turns/turn-engine-output.js"
@@ -7,7 +8,6 @@ import { sealRootTerminalChronologyLocator } from "./root-task-history-chronolog
 
 export const ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE = "agent.plan.root_task_history_chronology_witness"
 const WITNESS_SCHEMA = "agent-harness.v2.root-task-history-chronology-witness.v1"
-const LOCK_NAMESPACE = "applymate:root-task-history-chronology:"
 const SAFE_ERROR = "Root task history chronology could not be verified; start a new Turn."
 const MAX_XID8 = (1n << 64n) - 1n
 const TRANSACTION_LOCK = Symbol("root-task-history-chronology-lock")
@@ -150,7 +150,7 @@ function validWitness(row: EventRow, parent: EventRow, input: RootTaskHistoryChr
 /** Acquires the lock and captures this transaction's full xid8 before any row lock or write. */
 export async function acquireRootTaskHistoryChronologyLock(client: Queryable, userId: string): Promise<RootTaskHistoryChronologyLock> {
   if (!text(userId)) throw conflict()
-  await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1::text || $2::text, 0))`, [LOCK_NAMESPACE, userId])
+  await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1::text || $2::text, 0))`, [ROOT_TASK_HISTORY_CHRONOLOGY_LOCK_NAMESPACE, userId])
   const result = await client.query<{ xid8: string }>(`SELECT pg_current_xact_id()::text AS "xid8"`)
   const xid8 = result.rows[0]?.xid8
   if (result.rows.length !== 1 || parseRootTaskHistoryChronologyXid8(xid8) === undefined) throw conflict()
