@@ -16,7 +16,8 @@ import { canPersistFinalResponse, totalTurnUsage, turnErrorCode, updateExecution
 import { executionId, type TurnExecutionOptions } from "./turn-execution-types.js"
 import { publishFinalResponse, type TurnExecutionEventWriter } from "./turn-execution-events.js"
 import { READ_TASK_GRAPH_DENIAL_CHECKPOINT } from "./turn-execution-types.js"
-import { parseTaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
+import { parseTaskGraphDenialCheckpoint, taskGraphScoutPartialProgress } from "./task-graph-terminal-assessment.js"
+import { projectNoProgressScoutResponse } from "./turn-engine-no-progress-partial-response.js"
 import { isTaskGraphTerminalDenial, matchedTaskGraphDenialCheckpoint, sameCheckpoint, terminalEntries, validDenial, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminal-contract.js"
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
 
@@ -73,7 +74,7 @@ export async function commitTurnNoProgress(
   const checkpoint = parseTaskGraphDenialCheckpoint(denial.taskGraphDenialCheckpoint, owner.rootTaskId)
   const readCheckpoint = denial.readTaskGraphDenialCheckpoint
   if (!checkpoint || !readCheckpoint) return { status: "input_changed" }
-  const final = JSON.parse(response) as RepositoryJsonValue
+  const fallback = { denial, response, final: JSON.parse(response) as RepositoryJsonValue }
   const result = { status: "failed", stepCount: denial.stepCount, toolCallCount: denial.toolCallCount, finalItemId: denial.finalItemId, waitId: null }
 
   return turnEngineTenantTransaction(pool, owner.userId, async client => {
@@ -98,6 +99,7 @@ export async function commitTurnNoProgress(
 
     const current = parseTaskGraphDenialCheckpoint(await readCheckpoint(client), owner.rootTaskId)
     if (!sameCheckpoint(checkpoint, current)) return { status: "input_changed" }
+    const terminal = projectNoProgressScoutResponse(taskGraphScoutPartialProgress(current), fallback)
 
     const prefix = `turn:${owner.turnId}:event:`
     const start = await client.query<TurnEngineRow>(`SELECT "id" FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "idempotencyKey"=$3`,
@@ -106,7 +108,7 @@ export async function commitTurnNoProgress(
 
     const item = await client.query(`INSERT INTO "agent_items" ("id","sessionId","turnId","stepId","taskId","type","status","phase","revision","content","startedAt","completedAt","updatedAt")
       VALUES ($1,$2,$3,$4,$5,'agent_message','completed','final_answer',1,$6::jsonb,$7,$7,$7) ON CONFLICT ("id") DO NOTHING RETURNING "id"`,
-    [denial.finalItemId, owner.sessionId, owner.turnId, denial.stepId, owner.taskId, json(denial.finalContent), now])
+    [denial.finalItemId, owner.sessionId, owner.turnId, denial.stepId, owner.taskId, json(terminal.denial.finalContent), now])
     if (item.rowCount !== 1) throw conflict(`no-progress final item ${denial.finalItemId}`)
 
     const closed = await client.query(`UPDATE "agent_steps" SET "status"='failed',"finishReason"=NULL,"errorCode"='no_progress',
@@ -115,7 +117,7 @@ export async function commitTurnNoProgress(
     [now, denial.stepId, owner.sessionId, owner.turnId, owner.taskId])
     if (closed.rowCount !== 1) throw conflict(`no-progress Step ${denial.stepId} close`)
 
-    const entries = terminalEntries(owner, denial, final)
+    const entries = terminalEntries(owner, terminal.denial, terminal.final)
     const inputs = entries.map((entry, index): TurnEngineEventInput => ({ owner, id: `${prefix}${entry.suffix}`, itemId: entry.itemId,
       type: entry.type, correlationId: entry.correlationId, causationId: index ? entry.causationId : String(start.rows[0]!.id),
       idempotencyKey: `${prefix}${entry.suffix}`, payload: toRepositoryJson(entry.payload) }))
@@ -126,7 +128,7 @@ export async function commitTurnNoProgress(
       "leaseStartedAt"=NULL,"completedAt"=$7,"finalResponse"=$8,"error"='no_progress',"revision"="revision"+1,"updatedAt"=$7
       WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "rootTaskId"=$4 AND "leaseOwnerId"=$5 AND "leaseVersion"=$6
         AND "leaseExpiresAt">$7 AND "status"='in_progress'`,
-    [owner.turnId, owner.sessionId, owner.userId, owner.taskId, owner.ownerId, owner.leaseVersion, now, response])
+    [owner.turnId, owner.sessionId, owner.userId, owner.taskId, owner.ownerId, owner.leaseVersion, now, terminal.response])
     if (turn.rowCount !== 1) throw conflict(`no-progress Turn ${owner.turnId}`)
 
     const root = await client.query(`UPDATE "sub_agent_tasks" SET "status"='failed',"result"=$6::jsonb,"failureReason"='no_progress',
