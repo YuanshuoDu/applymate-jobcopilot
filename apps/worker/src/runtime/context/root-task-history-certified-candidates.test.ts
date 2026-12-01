@@ -1,5 +1,11 @@
 import type pg from "pg"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { buildCanonicalRootTaskHistoryContext } from "../canonical-turn-root-task-history.js"
+import { createPgInputClaimStore } from "./input-claim-store.js"
+import { StepContextBuilder, type StepContext, type StepContextRequest } from "./step-context-builder.js"
+import { createPgDirectRootTaskHistoryStore } from "./root-task-history-direct-store.js"
+import { ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE } from "./root-task-history-objective-snapshot.js"
+import { ROOT_TASK_HISTORY_SESSION_AUTHORIZATION_EVENT_TYPE } from "./root-task-history-session-memory.js"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
 import { readRootTaskHistoryCertifiedCandidates } from "./root-task-history-certified-candidates.js"
 import { acquireRootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
@@ -8,7 +14,15 @@ import { rootTaskHistoryEligibleScopeKey, type RootTaskHistoryEligibleCandidate 
 import type { RootTaskHistoryEligibleSourceResult, RootTaskHistoryEligibleSourceTuple } from "./root-task-history-eligible-window-source.js"
 import { rootTaskHistoryObjectiveDigest, type RootTaskHistoryFenceInput } from "./root-task-history-fence.js"
 
-const mocks = vi.hoisted(() => ({ certificate: vi.fn(), eligibleSource: vi.fn(), witness: vi.fn() }))
+const mocks = vi.hoisted(() => ({ certificate: vi.fn(), eligibleSource: vi.fn(), witness: vi.fn(), graph: vi.fn(), graphProjection: vi.fn() }))
+vi.mock("../subagents/task-graph-pg-state.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../subagents/task-graph-pg-state.js")>(),
+  loadTaskGraph: mocks.graph,
+}))
+vi.mock("./root-task-history-lesson-projection.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./root-task-history-lesson-projection.js")>(),
+  projectLoadedRootTaskHistoryGraph: mocks.graphProjection,
+}))
 vi.mock("./root-task-history-eligible-coverage-certificate.js", () => ({
   readRootTaskHistoryEligibleCoverageCertificate: mocks.certificate,
 }))
@@ -81,6 +95,8 @@ function sameSessionPage(local: Tuple | undefined): readonly Row[] {
   }]
 }
 
+type GraphRead = "missing-item" | "missing-snapshot" | "missing-state" | "evidence-error" | "owner-error" | "unprojectable" | "empty"
+
 type Options = {
   tuples?: readonly Tuple[]
   local?: Tuple
@@ -91,6 +107,10 @@ type Options = {
   cert?: (index: number) => RootTaskHistoryEligibleCoverageCertificate | undefined
   projection?: (base: Row, index: number) => readonly Row[]
   failRelease?: boolean
+  failRollbackTo?: "throw" | "wrong-command"
+  sourceLockBusy?: boolean
+  crossGraph?: GraphRead
+  commit?: "rolled-back" | "lost-ack"
 }
 
 function fixture(options: Options = {}) {
@@ -98,7 +118,19 @@ function fixture(options: Options = {}) {
   const tuples = options.tuples ?? [first]
   const calls: { sql: string; args: readonly unknown[] }[] = []
   const trace: string[] = []
-  let certificateReads = 0, releaseFailed = false
+  const events: Row[] = [], outboxes: Row[] = []
+  const consent = { id: userId, agentTaskHistoryMemoryEnabled: true, agentTaskHistoryMemoryConsentVersion: 4 }
+  const release = vi.fn()
+  let certificateReads = 0, sequence = 70, checkpoint = 12n
+  let startingPosition: { events: number; outboxes: number; sequence: number; checkpoint: bigint } | undefined
+  function rollback() {
+    if (!startingPosition) return
+    events.length = startingPosition.events
+    outboxes.length = startingPosition.outboxes
+    sequence = startingPosition.sequence
+    checkpoint = startingPosition.checkpoint
+    startingPosition = undefined
+  }
   const project = (tuple: Tuple, index: number) => {
     const row = richRow(tuple, "9007199254740993")
     return options.projection ? options.projection(row, index) : [row]
@@ -106,18 +138,78 @@ function fixture(options: Options = {}) {
   const reply = (rows: readonly Row[], command = "SELECT") => ({ rows, rowCount: rows.length, command })
   const query = vi.fn(async (sql: string, args: readonly unknown[] = []) => {
     calls.push({ sql, args })
+    if (sql.startsWith("BEGIN ")) {
+      startingPosition = { events: events.length, outboxes: outboxes.length, sequence, checkpoint }
+      return reply([], "BEGIN")
+    }
+    if (sql === "COMMIT") {
+      const outcome = options.commit
+      delete options.commit
+      if (outcome === "rolled-back") { rollback(); return reply([], "ROLLBACK") }
+      startingPosition = undefined
+      if (outcome === "lost-ack") throw new Error("untrusted detail")
+      return reply([], "COMMIT")
+    }
+    if (sql === "ROLLBACK") { rollback(); return reply([], "ROLLBACK") }
     if (sql.startsWith("SELECT pg_advisory_xact_lock")) return reply([])
     if (sql.startsWith("SELECT pg_current_xact_id()")) return reply([{ xid8: options.txXid ?? "18446744073709551615" }])
     if (sql.startsWith("SAVEPOINT")) return reply([], "SAVEPOINT")
-    if (sql.startsWith("ROLLBACK TO SAVEPOINT")) return reply([], "ROLLBACK")
-    if (sql.startsWith("RELEASE SAVEPOINT")) {
-      if (options.failRelease && !releaseFailed && sql.endsWith("root_task_history_certified_candidates")) {
-        releaseFailed = true
-        throw new Error("untrusted detail")
+    if (sql.startsWith("ROLLBACK TO SAVEPOINT")) {
+      if (sql.endsWith("root_task_history_certified_candidates")) {
+        if (options.failRollbackTo === "throw") throw new Error("untrusted detail")
+        if (options.failRollbackTo === "wrong-command") return reply([], "SELECT")
       }
+      return reply([], "ROLLBACK")
+    }
+    if (sql.startsWith("RELEASE SAVEPOINT")) {
+      if (options.failRelease && sql.endsWith("root_task_history_certified_candidates")) throw new Error("untrusted detail")
       return reply([], "RELEASE")
     }
-    if (sql.startsWith('SELECT "id" FROM "agent_sessions"')) return reply([{ id: currentSession }])
+    if (sql.startsWith('SELECT "id" FROM "agent_sessions"')) {
+      if (sql.includes("SKIP LOCKED")) return reply(options.sourceLockBusy ? [] : [{ id: args[0] }])
+      return reply([{ id: currentSession }])
+    }
+    if (sql.startsWith('SELECT session."id" FROM "agent_sessions"') || sql.includes('SELECT "id"\n     FROM "agent_sessions"')) {
+      return reply([{ id: currentSession }])
+    }
+    if (sql.startsWith("SELECT set_config")) return reply([])
+    if (sql.startsWith("SELECT current_setting")) return reply([{ userId }])
+    if (sql.startsWith('SELECT "id","agentTaskHistoryMemoryEnabled"')) return reply([consent])
+    if (sql.startsWith('SELECT "id" FROM "User"')) {
+      trace.push("live-consent")
+      expect(args[0]).toBe(userId)
+      return reply(consent.agentTaskHistoryMemoryEnabled && args[1] === consent.agentTaskHistoryMemoryConsentVersion ? [{ id: userId }] : [])
+    }
+    if (sql.includes('FROM "agent_events"') && sql.includes('WHERE "idempotencyKey"=$1 OR "id"=$2')) {
+      return reply(events.filter(row => row.idempotencyKey === args[0] || row.id === args[1]))
+    }
+    if (sql.includes('FROM "agent_outbox"') && sql.includes('WHERE "idempotencyKey"=$1 OR "id"=$2')) {
+      return reply(outboxes.filter(row => row.idempotencyKey === args[0] || row.id === args[1]))
+    }
+    if (sql.startsWith('UPDATE "agent_sessions"')) return reply([{ eventSequence: String(++sequence) }], "UPDATE")
+    if (sql.startsWith('INSERT INTO "agent_events"')) {
+      const [id, sessionId, turnId, taskId, eventSequence, type, idempotencyKey, payload] = args
+      events.push({ id, sessionId, turnId, taskId, sequence: eventSequence, type, actor: "orchestrator", itemId: null,
+        correlationId: taskId, causationId: null, idempotencyKey, payload: JSON.parse(String(payload)) as unknown })
+      return reply([], "INSERT")
+    }
+    if (sql.startsWith('INSERT INTO "agent_outbox"')) {
+      const [id, topic, aggregateId, idempotencyKey, payload] = args
+      outboxes.push({ id, topic, aggregateId, idempotencyKey, payload: JSON.parse(String(payload)) as unknown })
+      return reply([], "INSERT")
+    }
+    if (sql.startsWith('SELECT turn."id", root."id" AS "rootId"')) return reply([{ id: currentTurn, rootId: input.rootTaskId }])
+    if (sql.startsWith('SELECT task."id" FROM "sub_agent_tasks" task') || sql.startsWith('SELECT root."id" FROM "agent_turns"')) {
+      return reply([{ id: input.rootTaskId }])
+    }
+    if (sql.startsWith('SELECT turn."id"')) return reply([{ id: currentTurn }])
+    if (sql.startsWith('SELECT "inputThroughSequence", "consumedInputIds"')) {
+      return reply([{ inputThroughSequence: checkpoint.toString(), consumedInputIds: [] }])
+    }
+    if (sql.startsWith('UPDATE "agent_steps"')) { checkpoint = BigInt(String(args[0])); return { ...reply([], "UPDATE"), rowCount: 1 } }
+    if (sql.includes('FROM "agent_inputs"') || sql.includes('AS "acceptedEventId"') || sql.includes('outbox."idempotencyKey" AS "outboxIdempotencyKey"')) {
+      return reply([])
+    }
     if (sql.startsWith('SELECT "id" FROM "agent_turns"')) return reply([{ id: currentTurn }])
     if (sql.startsWith('SELECT task.*')) return reply([{ ...objective, id: input.rootTaskId, userId, sessionId: currentSession,
       turnId: currentTurn, rootTaskId: input.rootTaskId, parentTaskId: null, role: "orchestrator", taskType: "root",
@@ -153,9 +245,13 @@ function fixture(options: Options = {}) {
       trace.push("same-session")
       return reply(sameSessionPage(options.local))
     }
+    if (sql.includes("page_meta") && sql.includes('event."sessionId" <> $1')) {
+      trace.push("legacy-directory")
+      return reply(sameSessionPage(undefined))
+    }
     throw new Error("Unexpected query in certified history fixture")
   })
-  const client = { query } as unknown as pg.PoolClient
+  const client = { query, release } as unknown as pg.PoolClient
   mocks.certificate.mockImplementation(async () => {
     trace.push("certificate")
     const result = options.cert ? options.cert(++certificateReads) : certificate
@@ -174,11 +270,47 @@ function fixture(options: Options = {}) {
     if (boundary.boundary === "turn_start") return options.currentWitnessMissing ? undefined : { eventId: "current-witness", xid8: startXid8 }
     return options.local && !options.localWitnessMissing ? { eventId: options.local.witnessEventId, xid8: options.local.xid8 } : undefined
   })
+  mocks.graph.mockImplementation(async (_client, scope: { sessionId: string; turnId: string }) => {
+    const cross = scope.sessionId !== currentSession
+    trace.push(cross ? "cross-graph" : "local-graph")
+    const graphRead = cross ? options.crossGraph : undefined
+    if (graphRead === "evidence-error") throw new Error("task_graph_snapshot_invalid")
+    if (graphRead === "owner-error") throw new Error("task_graph_task_scope_invalid")
+    const nodes = graphRead === "empty" ? [] : [{}]
+    return {
+      item: graphRead === "missing-item" ? null : { ...scope, revision: 1 },
+      snapshot: graphRead === "missing-snapshot" ? null : { nodes },
+      state: graphRead === "missing-state" ? null : { nodes, revision: 1 },
+    }
+  })
+  mocks.graphProjection.mockImplementation(loaded => {
+    const cross = loaded.item.sessionId !== currentSession
+    if (cross && options.crossGraph === "unprojectable") return undefined
+    return {
+      taskGraph: { revision: 1, nodes: [{ key: "historical-node", templateId: "scout", goal: "Retained synthetic goal",
+        successCriteria: [], dependsOn: [], taskId: loaded.item.turnId, status: cross ? "completed" : "failed", readiness: "terminal" }] },
+      sourceNodeOrdinals: [1],
+    }
+  })
+  const pool = { connect: async () => client }, scope = { userId }
+  const snapshot = { system: [], profile: [], steerHistory: [], businessRefs: [],
+    toolObservations: [{ id: "root-task-history", content: { forged: true } }] }
+  const request: StepContextRequest = { scope, sessionId: currentSession, turnId: currentTurn, stepId: input.stepId,
+    snapshot, lease: { ownerId, leaseVersion: input.lease.leaseVersion, now: input.now }, now: input.now, mode: "rebuild" }
   const lock = () => acquireRootTaskHistoryChronologyLock(client, userId)
-  return { client, calls, trace, lock, read: async () => readRootTaskHistoryCertifiedCandidates(client, input, await lock()) }
+  return {
+    client, calls, trace, lock, release, consent, events, outboxes,
+    read: async () => readRootTaskHistoryCertifiedCandidates(client, input, await lock()),
+    build: (optIn = true, gate = true) => buildCanonicalRootTaskHistoryContext({
+      ...input, reader: createPgDirectRootTaskHistoryStore(pool, optIn ? { certifiedObjectiveSnapshot: true } : undefined),
+      base: new StepContextBuilder(createPgInputClaimStore(pool, scope)),
+      pool, scope, request, snapshot, crossSessionRootTaskHistoryEnabled: gate,
+    }),
+  }
 }
 
-beforeEach(() => { vi.resetAllMocks() })
+beforeEach(() => { vi.resetAllMocks(); vi.stubEnv("ENABLE_AGENT_SEARCH_FOOTPRINT_MEMORY", "0") })
+afterEach(() => vi.unstubAllEnvs())
 
 describe("certified root history candidate materialization", () => {
   it("uses the current owned fence, same client and C8A tuple, then rechecks coverage after exact projection", async () => {
@@ -321,8 +453,213 @@ describe("certified root history candidate materialization", () => {
   it("does not return candidate data if the source binding disappears or savepoint release fails", async () => {
     const missing = fixture({ projection: () => [] })
     await expect(missing.read()).resolves.toEqual({ status: "unavailable" })
+    expect(missing.calls.slice(-2).map(call => call.sql)).toEqual([
+      "ROLLBACK TO SAVEPOINT root_task_history_certified_candidates", "RELEASE SAVEPOINT root_task_history_certified_candidates",
+    ])
     const rejected = fixture({ failRelease: true })
-    await expect(rejected.read()).resolves.toEqual({ status: "unavailable" })
-    expect(rejected.calls.at(-2)?.sql).toBe("ROLLBACK TO SAVEPOINT root_task_history_certified_candidates")
+    await expect(rejected.read()).rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(rejected.calls.at(-1)?.sql).toBe("RELEASE SAVEPOINT root_task_history_certified_candidates")
+  })
+})
+
+const local = tuple(200, { sessionId: currentSession, xid8: "200" })
+function history(context: StepContext) {
+  return context.blocks.find(block => block.id === "observation:root-task-history")?.content as {
+    historical?: true; turns: Array<{ nodes: Array<{ status: string }> }>
+  } | undefined
+}
+
+function objectiveEvents(db: ReturnType<typeof fixture>): Row[] {
+  return db.events.filter(event => event.type === ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE)
+}
+
+describe("canonical context with a private certified Objective reader", () => {
+  it("captures from exact owned evidence and replays the same v2 snapshot without cross-Session reads", async () => {
+    let covered = true
+    const db = fixture({ local, cert: () => covered ? certificate : undefined })
+    const first = await db.build()
+    expect(history(first)?.historical).toBe(true)
+    expect(history(first)?.turns.map(turn => turn.nodes[0]?.status)).toEqual(["completed", "failed"])
+    expect(first.inputThroughSequence).toBe(12n)
+    expect(db.events.map(row => row.type)).toEqual([ROOT_TASK_HISTORY_SESSION_AUTHORIZATION_EVENT_TYPE, ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE])
+    const [captured] = objectiveEvents(db)
+    expect(captured?.payload).toMatchObject({ userId, sessionId: currentSession, authorizationEventId: db.events[0]?.id,
+      consentVersion: 4, acceptedInputRevision: "12", startWitnessEventId: "current-witness", startWitnessXid8: startXid8,
+      outcomes: [expect.objectContaining({ sourceTurnId: "turn-0", terminalXid8: "300" })] })
+    expect(captured?.payload).not.toHaveProperty("sourceGeneration")
+    expect(captured?.payload).not.toHaveProperty("readerVersion")
+    expect(first.canonicalJson).not.toContain("prior-session")
+    expect(first.canonicalJson).not.toContain("forged")
+    const sql = db.calls.map(call => call.sql)
+    const chronology = db.calls.findIndex(call => call.args.length === 2 && call.sql.startsWith("SELECT pg_advisory_xact_lock"))
+    const consent = sql.findIndex(statement => statement.includes("applymate:agent-task-history-memory:"))
+    const owner = sql.findIndex(statement => statement.startsWith('SELECT "id" FROM "agent_sessions"'))
+    expect(chronology).toBeGreaterThan(0)
+    expect(chronology).toBeLessThan(consent)
+    expect(consent).toBeLessThan(owner)
+    expect(db.trace).toEqual(["same-session", "local-graph", "live-consent", "certificate", "directory", "directory",
+      "certificate", "source-proof", "projection", "certificate", "cross-graph", "local-graph"])
+    expect(mocks.witness.mock.calls.filter(call => call[1].boundary === "root_terminal")).toHaveLength(1)
+
+    covered = false
+    db.trace.length = 0
+    const replay = await db.build()
+    expect(replay.canonicalJson).toBe(first.canonicalJson)
+    expect(db.trace).toEqual(["same-session", "local-graph"])
+    expect(objectiveEvents(db)).toEqual([captured])
+    expect(db.outboxes).toHaveLength(2)
+  })
+
+  it("retains same-Session history on recovered unavailability and can capture later under the same key", async () => {
+    let covered = false
+    const db = fixture({ local, cert: () => covered ? certificate : undefined })
+    const fallback = await db.build()
+    expect(history(fallback)?.historical).toBeUndefined()
+    expect(history(fallback)?.turns.map(turn => turn.nodes[0]?.status)).toEqual(["failed"])
+    expect(objectiveEvents(db)).toEqual([])
+    expect(db.outboxes).toHaveLength(1)
+    expect(db.calls.map(call => call.sql)).toEqual(expect.arrayContaining([
+      "ROLLBACK TO SAVEPOINT root_task_history_certified_candidates", "RELEASE SAVEPOINT root_task_history_certified_candidates", "COMMIT",
+    ]))
+
+    covered = true
+    expect(history(await db.build())?.historical).toBe(true)
+    expect(objectiveEvents(db)).toHaveLength(1)
+    expect(db.outboxes).toHaveLength(2)
+  })
+
+  it("persists a certified empty result and replays it after the certificate is unavailable", async () => {
+    let covered = true
+    const db = fixture({ local, tuples: [], cert: () => covered ? certificate : undefined })
+    const first = await db.build()
+    expect(history(first)?.turns).toHaveLength(1)
+    const [event] = objectiveEvents(db)
+    expect(event?.payload).toMatchObject({ outcomes: [] })
+    const proofReads = mocks.certificate.mock.calls.length
+    expect(proofReads).toBeGreaterThan(0)
+
+    covered = false
+    db.trace.length = 0
+    expect((await db.build()).canonicalJson).toBe(first.canonicalJson)
+    expect(db.trace).toEqual(["same-session", "local-graph"])
+    expect(mocks.certificate).toHaveBeenCalledTimes(proofReads)
+    expect(objectiveEvents(db)).toEqual([event])
+  })
+
+  it("keeps the legacy reader default and replays its v2 key after the private mode is injected", async () => {
+    const db = fixture({ tuples: [], cert: () => { throw new Error("certified read on legacy replay") } })
+    const legacy = await db.build(false)
+    expect(db.trace).not.toContain("live-consent")
+    expect(db.calls.some(call => call.sql.includes("pg_current_xact_id"))).toBe(false)
+    const [prior] = objectiveEvents(db)
+    expect(prior?.payload).toMatchObject({ outcomes: [] })
+    db.trace.length = 0
+    expect((await db.build()).canonicalJson).toBe(legacy.canonicalJson)
+    expect(db.trace).toEqual(["same-session"])
+    expect(mocks.certificate).not.toHaveBeenCalled()
+    expect(objectiveEvents(db)).toEqual([prior])
+  })
+
+  it("requires both the existing gate and the live pinned consent version for cold capture", async () => {
+    const db = fixture({ local })
+    await db.build(true, false)
+    expect(db.calls.some(call => call.sql.includes("pg_current_xact_id"))).toBe(false)
+    expect(db.trace).not.toContain("live-consent")
+    db.consent.agentTaskHistoryMemoryConsentVersion += 1
+    expect(history(await db.build())?.turns.map(turn => turn.nodes[0]?.status)).toEqual(["failed"])
+    expect(db.trace).toContain("live-consent")
+    expect(mocks.certificate).not.toHaveBeenCalled()
+    expect(objectiveEvents(db)).toEqual([])
+  })
+
+  it("shares the existing graph load budget between the local and certified lanes", async () => {
+    const db = fixture({ local: { ...local, xid8: "350" }, tuples: Array.from({ length: 12 }, (_, index) => tuple(index)) })
+    expect(history(await db.build())?.historical).toBe(true)
+    expect(db.trace.filter(value => value === "same-session")).toHaveLength(1)
+    expect(db.trace.filter(value => value === "local-graph")).toHaveLength(2)
+    expect(db.trace.filter(value => value === "cross-graph")).toHaveLength(7)
+    expect(mocks.eligibleSource).toHaveBeenCalledTimes(12)
+  })
+
+  it("does not freeze empty history when a certified graph source is temporarily locked", async () => {
+    const options = { local, sourceLockBusy: true }
+    const db = fixture(options)
+    expect(history(await db.build())?.turns.map(turn => turn.nodes[0]?.status)).toEqual(["failed"])
+    expect(objectiveEvents(db)).toEqual([])
+    expect(db.trace).toContain("source-proof")
+    expect(db.trace).not.toContain("cross-graph")
+    options.sourceLockBusy = false
+    expect(history(await db.build())?.historical).toBe(true)
+    expect(objectiveEvents(db)).toHaveLength(1)
+  })
+
+  it.each<GraphRead>(["missing-item", "missing-snapshot", "missing-state", "evidence-error", "owner-error", "unprojectable"])(
+    "keeps cold capture retryable when exact source proof leads to an unavailable graph (%s)", async crossGraph => {
+      const options: Options = { local, crossGraph }
+      const db = fixture(options)
+      const fallback = await db.build()
+      expect(history(fallback)?.historical).toBeUndefined()
+      expect(history(fallback)?.turns.map(turn => turn.nodes[0]?.status)).toEqual(["failed"])
+      expect(db.trace).toEqual(expect.arrayContaining(["certificate", "source-proof", "projection", "cross-graph"]))
+      expect(objectiveEvents(db)).toEqual([])
+      expect(db.outboxes).toHaveLength(1)
+
+      delete options.crossGraph
+      expect(history(await db.build())?.historical).toBe(true)
+      expect(objectiveEvents(db)).toHaveLength(1)
+      expect(db.outboxes).toHaveLength(2)
+    },
+  )
+
+  it("can persist an empty Objective outcome for a successfully loaded empty graph", async () => {
+    const db = fixture({ local, crossGraph: "empty" })
+    expect(history(await db.build())?.turns.map(turn => turn.nodes[0]?.status)).toEqual(["failed"])
+    expect(db.trace).toContain("cross-graph")
+    expect(objectiveEvents(db).map(event => event.payload)).toEqual([expect.objectContaining({ outcomes: [] })])
+    expect(db.outboxes).toHaveLength(2)
+  })
+
+  it("continues ordinary same-Session context when its own native ordering cannot be verified", async () => {
+    const db = fixture({ local, localWitnessMissing: true })
+    const built = await db.build()
+    expect(history(built)?.historical).toBeUndefined()
+    expect(history(built)?.turns).toHaveLength(1)
+    expect(mocks.certificate).not.toHaveBeenCalled()
+    expect(objectiveEvents(db)).toEqual([])
+  })
+
+  it.each<Options>([
+    { failRelease: true, cert: () => undefined },
+    { failRollbackTo: "throw", cert: () => undefined },
+    { failRollbackTo: "wrong-command", cert: () => undefined },
+  ])("rolls back context when the candidate savepoint cannot be closed (%j)", async options => {
+    const db = fixture({ ...options, local })
+    await expect(db.build()).rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(db.calls.at(-1)?.sql).toBe("ROLLBACK")
+    expect(db.events).toEqual([])
+    expect(db.outboxes).toEqual([])
+  })
+
+  it("fails context and discards the connection when COMMIT reports ROLLBACK", async () => {
+    const db = fixture({ local, commit: "rolled-back" })
+    await expect(db.build()).rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(db.calls.slice(-2).map(call => call.sql)).toEqual(["COMMIT", "ROLLBACK"])
+    expect(db.release).toHaveBeenCalledWith(true)
+    expect(db.events).toEqual([])
+    expect(db.outboxes).toEqual([])
+  })
+
+  it("fails on a lost COMMIT acknowledgement and replays the retained snapshot on rebuild", async () => {
+    let covered = true
+    const db = fixture({ local, commit: "lost-ack", cert: () => covered ? certificate : undefined })
+    await expect(db.build()).rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(db.release).toHaveBeenCalledWith(true)
+    const [saved] = objectiveEvents(db)
+    expect(saved).toBeDefined()
+    covered = false
+    db.trace.length = 0
+    expect(history(await db.build())?.historical).toBe(true)
+    expect(objectiveEvents(db)).toEqual([saved])
+    expect(db.trace).toEqual(["same-session", "local-graph"])
   })
 })
