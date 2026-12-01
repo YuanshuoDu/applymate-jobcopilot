@@ -20900,14 +20900,20 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       [dublinId, value.userId, amsterdamId])
 
     const startService = await createDisposableWebObjectiveStartService(databaseUrl!)
+    const priorLocationVerification = process.env.AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED
     try {
+      process.env.AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED = "1"
       const started = await startService.commands.start({
         sessionId: value.sessionId, userId: value.userId, clientMessageId: "objective-location-start:" + value.suffix,
         source: "user", objective, content: [{ type: "text", text: objective }], verificationRequirements: requirements,
       })
       expect(started.disposition).toBe("started")
       value.turnId = started.turnId
-    } finally { await startService.prisma.$disconnect() }
+    } finally {
+      if (priorLocationVerification === undefined) delete process.env.AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED
+      else process.env.AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED = priorLocationVerification
+      await startService.prisma.$disconnect()
+    }
 
     const flags: ProductionAgentFlags = {
       taskGraphPlanningEnabled: true, childExecutionEnabled: true, coordinationEnabled: true,
