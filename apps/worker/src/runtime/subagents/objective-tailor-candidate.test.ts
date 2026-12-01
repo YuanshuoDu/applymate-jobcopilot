@@ -255,6 +255,18 @@ describe("ordinary Objective tailor candidate admission", () => {
     }
   })
 
+  it("surfaces current Job read failures so the caller can retry", async () => {
+    const { loaded, client } = setup([{ jobId, score: 8 }]), readFailure = new Error()
+    client.query.mockRejectedValueOnce(readFailure)
+    await expect(buildObjectiveTailorCandidateCatalog(client as never, scope, loaded)).rejects.toBe(readFailure)
+  })
+
+  it("fails closed when the owner-scoped current Job query returns an unexpected row", async () => {
+    const { loaded, client } = setup([{ jobId, score: 8 }])
+    client.query.mockResolvedValueOnce({ rows: [job(uuid(500))], rowCount: 1 })
+    expect(await buildObjectiveTailorCandidateCatalog(client as never, scope, loaded)).toBeUndefined()
+  })
+
   it("revalidates the accepted proof after Root lease release from the current graph and source", async () => {
     const initial = setup([{ jobId, score: 8 }, { jobId: uuid(20), score: 7 }])
     const catalog = await buildObjectiveTailorCandidateCatalog(initial.client as never, scope, initial.loaded)

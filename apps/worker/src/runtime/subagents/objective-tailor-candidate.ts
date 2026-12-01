@@ -170,22 +170,20 @@ async function reconcileCurrentFindings(client: Queryable, userId: string, proof
 async function readCurrentJobs(client: Queryable, userId: string, jobIds: readonly string[], occurrences: ReadonlyMap<string, readonly FindingOccurrence[]>): Promise<Map<string, CurrentFinding> | undefined> {
   if (!userId.trim() || jobIds.length > MAX_RECONCILED_JOBS || jobIds.some(id => !isCanonicalJobId(id))) return undefined
   const ids = [...new Set(jobIds)].sort(compare), current = new Map<string, CurrentFinding>()
-  try {
-    for (let offset = 0; offset < ids.length; offset += JOB_READ_BATCH_SIZE) {
-      const batch = ids.slice(offset, offset + JOB_READ_BATCH_SIZE), requested = new Set(batch), seen = new Set<string>()
-      const result = await client.query<JobRecord>(`SELECT "id", "company", "role", "location", "status", "score", "url", "source", "salary", "description", "keywords"
-        FROM "Job" WHERE "userId" = $1 AND "id" = ANY($2::text[])`, [userId, batch])
-      for (const row of result.rows) {
-        if (!requested.has(row.id) || seen.has(row.id)) return undefined
-        seen.add(row.id)
-        const job = normalizeJob(row), materialDigest = validDisplayJob(job, row.id) ? scheduledDraftJobMaterialDigest(job) : null
-        const selected = materialDigest && currentOccurrence((occurrences.get(row.id) ?? []).filter(item => item.materialDigest === materialDigest))
-        if (selected && materialDigest) current.set(row.id, { ...selected, jobId: row.id, materialDigest,
-          title: job.role.trim().slice(0, 160).trim(), company: job.company.trim().slice(0, 160).trim() })
-      }
+  for (let offset = 0; offset < ids.length; offset += JOB_READ_BATCH_SIZE) {
+    const batch = ids.slice(offset, offset + JOB_READ_BATCH_SIZE), requested = new Set(batch), seen = new Set<string>()
+    const result = await client.query<JobRecord>(`SELECT "id", "company", "role", "location", "status", "score", "url", "source", "salary", "description", "keywords"
+      FROM "Job" WHERE "userId" = $1 AND "id" = ANY($2::text[])`, [userId, batch])
+    for (const row of result.rows) {
+      if (!requested.has(row.id) || seen.has(row.id)) return undefined
+      seen.add(row.id)
+      const job = normalizeJob(row), materialDigest = validDisplayJob(job, row.id) ? scheduledDraftJobMaterialDigest(job) : null
+      const selected = materialDigest && currentOccurrence((occurrences.get(row.id) ?? []).filter(item => item.materialDigest === materialDigest))
+      if (selected && materialDigest) current.set(row.id, { ...selected, jobId: row.id, materialDigest,
+        title: job.role.trim().slice(0, 160).trim(), company: job.company.trim().slice(0, 160).trim() })
     }
-    return current
-  } catch { return undefined }
+  }
+  return current
 }
 function normalizeJob(row: JobRecord): JobRecord {
   return { id: row.id, company: row.company, role: row.role, location: row.location ?? null, status: row.status,
