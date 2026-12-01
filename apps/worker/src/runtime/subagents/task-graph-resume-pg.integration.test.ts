@@ -21199,7 +21199,6 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         const loaded = await loadTaskGraph(client, scope, false)
         const current = currentTaskGraph(loaded)
         expect(current.nodes.map(node => node.key)).toEqual(["scout", "analyst"])
-        expect(current.revision).toBe(graphRevisionAtAsk + 1)
         const [scout, analyst] = current.nodes
         expect(scout).toMatchObject({ taskId: scoutTaskId, status: "completed" })
         expect(analyst).toMatchObject({ taskId: analystTaskId, goal: analystGoal, dependsOn: ["scout"], status: expectedTurnStatus })
@@ -21210,7 +21209,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         expect(binding.answer.rootAttemptCount).toBe(1)
         expect(binding.answer.waitId === question.waitId && binding.answer.questionItemId === question.itemId).toBe(true)
         expect(binding.plan.expectedRevision).toBe(graphRevisionAtAsk)
-        expect(binding.plan.resultingRevision).toBe(current.revision)
+        const admittedRevision = graphRevisionAtAsk + 1
+        expect(binding.plan.resultingRevision).toBe(admittedRevision)
         expect(binding.plan.callId).toBe(analystPlanCall)
         expect(binding.scout.taskId === scoutTaskId && binding.scout.attemptCount === 1).toBe(true)
 
@@ -21246,8 +21246,11 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           expect(final?.summary).toContain("analyzed jobs: 1")
         }
 
-        const events = await client.query<{ id: string; type: string; itemId: string | null; payload: unknown; published: boolean }>(`
-          SELECT event."id", event."type", event."itemId", event."payload", EXISTS (
+        const events = await client.query<{
+          id: string; type: string; itemId: string | null; taskId: string | null
+          sequence: string; payload: unknown; published: boolean
+        }>(`
+          SELECT event."id", event."type", event."itemId", event."taskId", event."sequence"::text AS "sequence", event."payload", EXISTS (
             SELECT 1 FROM "agent_outbox" AS outbox WHERE outbox."aggregateId" = event."sessionId"
               AND (outbox."idempotencyKey" = 'agent-event:' || event."id" OR outbox."payload"->>'eventId' = event."id")
           ) AS "published"
@@ -21255,6 +21258,23 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
           WHERE event."sessionId" = $1 AND event."turnId" = $2 ORDER BY event."sequence"`,
         [value.sessionId, value.turnId, value.userId])
+        const graphItemId = taskGraphItemId(rootTaskId)
+        expect(events.rows.find(event => event.id === binding.plan.receiptId)).toMatchObject({
+          type: "item.delta", itemId: graphItemId, taskId: rootTaskId, sequence: binding.plan.receiptSequence,
+          payload: { kind: "proposal", fingerprint: binding.plan.fingerprint, revision: admittedRevision,
+            item: { stepId: binding.plan.stepId, revision: admittedRevision },
+            receipt: { status: "accepted", revision: admittedRevision, nodes: [{ key: "analyst", taskId: analystTaskId }] } },
+        })
+        const analystLifecycle = events.rows.filter(event => event.itemId === graphItemId && event.taskId === analystTaskId
+          && record(event.payload)?.kind === "lifecycle")
+        expect(analystLifecycle).toMatchObject([
+          { type: "item.delta", payload: { revision: admittedRevision + 1,
+            event: { type: "task.started", nodeKey: "analyst", expectedRevision: admittedRevision } } },
+          { type: "item.delta", payload: { revision: admittedRevision + 2,
+            event: { type: expectedTurnStatus === "completed" ? "task.completed" : "task.failed",
+              nodeKey: "analyst", expectedRevision: admittedRevision + 1 } } },
+        ])
+        expect(current.revision).toBeGreaterThanOrEqual(admittedRevision + 2)
         const questionEvents = events.rows.filter(event => event.itemId === question.itemId
           && (event.type === "question.answered" || event.type === "turn.resumed"))
         expect(questionEvents.map(event => event.type)).toEqual(["question.answered", "turn.resumed"])
