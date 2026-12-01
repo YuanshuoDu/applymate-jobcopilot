@@ -15,7 +15,7 @@ import { canPersistFinalResponse, totalTurnUsage, turnErrorCode, updateExecution
 import { executionId, READ_TASK_GRAPH_DENIAL_CHECKPOINT, type TurnExecutionOptions } from "./turn-execution-types.js"
 import { publishFinalResponse, type TurnExecutionEventWriter } from "./turn-execution-events.js"
 import { parseTaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
-import { isTaskGraphTerminalDenial, matchedTaskGraphDenialCheckpoint, sameCheckpoint, terminalEntries, validDenial, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminal-contract.js"
+import { isTaskGraphTerminalDenial, matchedTaskGraphDenialCheckpoint, sameCheckpoint, sameInputIds, terminalEntries, validDenial, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminal-contract.js"
 import { lockLinkedRootTerminalGraph } from "../context/root-task-history-chronology-locator.js"
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
 import { insertRootTaskHistoryEligibleCandidate } from "../context/root-task-history-eligible-window-insert.js"
@@ -25,10 +25,6 @@ export { isTaskGraphTerminalDenial, matchedTaskGraphDenialCheckpoint, withTaskGr
 
 const json = (value: unknown) => JSON.stringify(toRepositoryJson(value))
 type AppendEvents = (pool: TurnEnginePool, inputs: readonly TurnEngineEventInput[], client: TurnEngineQueryClient) => Promise<readonly { id: string }[]>
-function sameInputIds(value: unknown, expected: readonly string[]): boolean {
-  return Array.isArray(value) && value.length === expected.length
-    && value.every((candidate: unknown, index: number) => candidate === expected[index])
-}
 export async function terminalizeNoProgressFailure(input: Readonly<{
   error: NoProgressError; options: TurnExecutionOptions; writer: TurnExecutionEventWriter; step: TurnEngineStep | null; stepOpen: boolean
   stepCount: number; toolCallCount: number; usage: import("../budget.js").TurnUsage; now: () => Date
