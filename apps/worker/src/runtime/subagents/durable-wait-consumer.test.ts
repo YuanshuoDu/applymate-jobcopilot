@@ -9,7 +9,10 @@ import { TASK_GRAPH_EMPTY_ANALYST_VERIFIER_VERSION } from "./task-graph-verifica
 
 const { loadGraph, readFailureReport } = vi.hoisted(() => ({ loadGraph: vi.fn(), readFailureReport: vi.fn() }))
 vi.mock("./task-graph-pg-state.js", () => ({ loadTaskGraph: loadGraph }))
-vi.mock("./durable-wait-historical-failure-proof.js", () => ({ readConsumedTaskGraphFailureReport: readFailureReport }))
+vi.mock("./durable-wait-historical-failure-proof.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./durable-wait-historical-failure-proof.js")>(),
+  readConsumedTaskGraphFailureReport: readFailureReport,
+}))
 
 const lease: TurnLease = {
   turnId: "turn-1", sessionId: "session-1", ownerId: "worker-1", userId: "user-1", leaseVersion: 2,
@@ -187,6 +190,30 @@ describe("durable wait outcome consumer", () => {
     expect(fake.state.updates).toBe(0)
     const corrupt = fixture({ consumed: true, snapshot, targetStatuses: ["failed"], storedReport: { ...waitVerificationReport, criteria: [] } })
     await expect(consumeDurableWaitOutcomes({ client: corrupt.client as never, lease, turn, now })).rejects.toThrow("wait_consume_outcome_invalid")
+  })
+
+  it.each([
+    ["output_budget_exhausted", "task_graph_verification_unverified", null],
+    ["task_graph_verification_unverified", "output_budget_exhausted", null],
+    ["output_budget_exhausted", "output_budget_exhausted", "output_budget_exhausted"],
+    ["archived failure", "current failure", "archived failure"],
+  ] as const)("replays archived cause %s against current cause %s without dropping the wait", async (archived, authoritative, expected) => {
+    const fake = fixture({
+      consumed: true, snapshot: waitSnapshot(["child-1"]), targetStatuses: ["failed"], targetRole: "scout",
+      targetTaskTypes: ["job_discovery"], archivedTargetRole: "scout", targetFailureReasons: [authoritative],
+      storedReport: resumeFailureReport, targetResults: [{ taskGraphVerificationReport: resumeFailureReport }],
+    })
+    const archive = fake.state.result.outcome as OutcomeOutput
+    archive.tasks[0]!.failureReason = archived
+    const projections = await consumeDurableWaitOutcomes({ client: fake.client as never, lease, turn, now })
+    expect(outputOf(projections[0]!.content)).toMatchObject({
+      waitId: "wait-1", status: "ready", targetTaskIds: ["child-1"], matchedTaskIds: ["child-1"],
+      tasks: [{ taskId: "child-1", status: "failed", role: "scout", result: null,
+        failureReason: expected, verificationReport: resumeFailureReport }],
+    })
+    expect(archive.tasks[0]!.failureReason).toBe(archived)
+    expect(fake.state.updates).toBe(0)
+    expect(readFailureReport).not.toHaveBeenCalled()
   })
 
   it("replays a consumed failed report from server proof when the current graph removed its typed node", async () => {
