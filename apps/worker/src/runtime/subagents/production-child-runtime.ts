@@ -29,6 +29,7 @@ import { createProductionChildPolicy } from "./production-child-policy.js"
 import { createHarnessModelRuntime } from "../harness-model.js"
 import { createScheduledApplicationPrepareRuntime } from "./scheduled-application-prepare-runtime.js"
 import { createScheduledPrepareReferenceResolver } from "./child-scheduled-prepare-reference.js"
+import { createChildArchivedJobEvidenceReader } from "./child-archived-job-evidence.js"
 import { createPrivateSelectedJobToolExecutor, registerProductionChildWaitTool } from "./production-child-tools.js"
 import { createScheduledGateChildExecutor, isScheduledGateTask } from "./scheduled-gate-child-runtime.js"
 import { SCHEDULED_GATE_TASK_TYPE } from "./scheduled-gate-contract.js"
@@ -181,6 +182,7 @@ async function defaultTools(pool: pg.Pool, store: TurnEngineStore, task: Subagen
   registerProductionChildWaitTool({ pool, task, lease, registry: runtime.registry })
   return {
     definitions: runtime.registry.list(), router: runtime.router,
+    readArchivedJobEvidence: createChildArchivedJobEvidenceReader(pool, lease),
     ...(scheduledPrepare ? { resolveScheduledPrepareReference: createScheduledPrepareReferenceResolver(pool, runtime.durableResults, executionOwner) } : {}),
     ...(discoveryObservers ? {
       discoveryAttemptSidecar: () => discoveryObservers.discoveryAttemptSidecar(),

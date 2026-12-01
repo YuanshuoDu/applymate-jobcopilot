@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
+import { prepareToolResultJson, type CanonicalToolSourceName } from "../tools/tool-result-reference-types.js"
 import { TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2, type TaskGraphVerificationEvidenceProjection } from "../planning/task-graph-verification.js"
 import { SCHEDULED_AUTOMATION_SNAPSHOT_SCHEMA_VERSION } from "./scheduled-automation-snapshot.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
@@ -52,7 +53,7 @@ const structuredResult = {
   evidence: [{ id: "model-job-ref", kind: "job", ref: "job-1", source: "greenhouse" }], summary: "Found one job",
 }
 
-function durableRows(overrides: { items?: Record<string, unknown>[]; events?: Record<string, unknown>[]; task?: Record<string, unknown>; replaySources?: Record<string, unknown>[]; replayEvents?: Record<string, unknown>[]; toolName?: string; input?: unknown; output?: unknown; turn?: Record<string, unknown> } = {}) {
+function durableRows(overrides: { items?: Record<string, unknown>[]; events?: Record<string, unknown>[]; task?: Record<string, unknown>; replaySources?: Record<string, unknown>[]; replayEvents?: Record<string, unknown>[]; archiveRows?: Record<string, unknown>[]; toolName?: string; input?: unknown; output?: unknown; turn?: Record<string, unknown> } = {}) {
   const toolName = overrides.toolName ?? "jobs.search"
   const output = overrides.output ?? { jobs: [{ id: "job-1", source: "greenhouse" }] }
   const callContent = { toolCallId: "call-1", toolName, toolVersion: "1", input: overrides.input ?? {}, status: "completed", errorCode: null }
@@ -66,7 +67,7 @@ function durableRows(overrides: { items?: Record<string, unknown>[]; events?: Re
     { id: "completed", ...common, type: "tool_call.completed", sequence: 2, payload: { taskId: scope.taskId, toolCallId: "call-1", toolName, status: "completed", errorCode: null } },
   ]
   const turn = overrides.turn ?? scheduledTurnFixture
-  const task = { ...(overrides.task ?? { id: scope.taskId, sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId, turnRootTaskId: scope.rootTaskId, parentTaskId: scope.parentTaskId, attemptCount: 1, status: "running", role: "scout", userId: scope.userId }), taskType: "job_discovery", context: {}, allowedActions: ["jobs.discover", "tool_results.read"], turnSource: turn.source, turnExecutionMode: turn.executionMode, turnInput: turn.input }
+  const task = { ...(overrides.task ?? { id: scope.taskId, sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId, turnRootTaskId: scope.rootTaskId, parentTaskId: scope.parentTaskId, attemptCount: 1, status: "running", role: "scout", userId: scope.userId }), taskType: "job_discovery", context: overrides.task?.context ?? {}, allowedActions: overrides.task?.allowedActions ?? ["jobs.discover", "tool_results.read"], turnSource: turn.source, turnExecutionMode: turn.executionMode, turnInput: turn.input }
   const query = vi.fn(async (sql: string, values?: unknown[]) => {
     if (sql.includes('SELECT task."id"')) return { rows: [task], rowCount: 1 }
     if (sql.includes('WITH task_attempt_steps AS')) return { rows: [], rowCount: 0 }
@@ -88,6 +89,7 @@ function durableRows(overrides: { items?: Record<string, unknown>[]; events?: Re
       return { rows: attemptItems, rowCount: attemptItems.length }
     }
     if (sql.includes('SELECT result."sessionId"')) return { rows: overrides.replaySources ?? [], rowCount: overrides.replaySources?.length ?? 0 }
+    if (sql.includes('JOIN "agent_tool_result_references" AS archive')) return { rows: overrides.archiveRows ?? [] }
     if (sql.includes('SELECT event."id"')) {
       if (sql.includes('event."taskId" = $5')) return { rows: overrides.replayEvents ?? [], rowCount: overrides.replayEvents?.length ?? 0 }
       const itemIds = Array.isArray(values?.[3]) ? (values[3] as unknown[]).filter((value): value is string => typeof value === "string") : []
@@ -682,6 +684,47 @@ describe("TaskGraph PostgreSQL verification evidence", () => {
     expect(result).toMatchObject({ verified: true, report: { status: "passed" } })
     expect(result.projection).toMatchObject({ candidates: [{ jobId: "job-1", evidenceIds: ["read:job:job-1"] }] })
     expect(data.items.filter(item => item.type === "tool_call").map(item => (item.content as Record<string, unknown>).toolName)).toEqual(["jobs.get"])
+  })
+
+  it("binds the real archive pointer and terminal event identities across running and completed typed Scout verification", async () => {
+    const jobId = "c" + "j".repeat(24)
+    const scopedResult = { ...structuredResult, candidates: [{ ...structuredResult.candidates[0], jobId }],
+      evidence: [{ ...structuredResult.evidence[0], ref: jobId }] }
+    const listing = { job: { id: jobId, source: "greenhouse", location: "Dublin, Ireland", description: "Synthetic evidence" } }
+    const prepared = prepareToolResultJson(listing, "jobs.get" as CanonicalToolSourceName)
+    const ref = "tool-result-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    const output = { $ref: ref, sizeBytes: prepared.bytes, sha256: prepared.sha256 }
+    const archive = { ...scope, id: ref, attempt: scope.attemptCount, stepId: "step-1", toolCallId: "call-1",
+      sanitizedJson: prepared.value, sha256: prepared.sha256, byteCount: prepared.bytes }
+    const task = { ...scope, id: scope.taskId, turnRootTaskId: scope.rootTaskId, status: "running", role: "scout", allowedActions: ["jobs.get"] }
+    const bindings = { toolName: "jobs.get", input: { jobId }, output, task, archiveRows: [archive] }
+    const data = durableRows(bindings)
+    const graph = locationGraph(["dublin, ireland"])
+    const args = { scope, ...graph, structuredResult: scopedResult }
+    const result = await verifyTaskGraphNodeEvidence(data.client, args)
+    expect(result).toMatchObject({ verified: true, report: { status: "passed", evidenceDigest: expect.stringMatching(/^[a-f0-9]{64}$/) } })
+    expect(result.projection).toMatchObject({
+      candidates: [{ jobId, observedLocation: "dublin, ireland", locationEvidenceStatus: "verified" }],
+    })
+    const inline = await verifyTaskGraphNodeEvidence(durableRows({ ...bindings, output: listing }).client, args)
+    expect(result.projection).toEqual(inline.projection)
+    expect(result.report.evidenceDigest).not.toBe(inline.report.evidenceDigest)
+
+    const completedTask = { ...task, status: "completed", result: { status: "completed", structuredResult: result.structuredResult } }
+    const readbackArgs = { ...args, structuredResult: result.structuredResult }
+    const readback = await verifyCompletedTaskGraphNodeEvidence(durableRows({ ...bindings, task: completedTask }).client, readbackArgs)
+    expect(readback.report).toEqual(result.report)
+    const replacedEventRows = data.events.map(event => event.type === "tool_call.completed" ? { ...event, id: "different-completion-event" } : event)
+    const replaced = await verifyCompletedTaskGraphNodeEvidence(durableRows({ ...bindings, task: completedTask, events: replacedEventRows }).client, readbackArgs)
+    expect(replaced).toMatchObject({ verified: true, projection: result.projection })
+    expect(replaced.report.evidenceDigest).not.toBe(result.report.evidenceDigest)
+    const sameInline = await verifyTaskGraphNodeEvidence(durableRows({ ...bindings, output: listing, events: replacedEventRows }).client, args)
+    expect(sameInline.report.evidenceDigest).toBe(inline.report.evidenceDigest)
+
+    const selectedJob = durableRows({ ...bindings, task: { ...task, context: { selectedJobPreparation: { jobId } } } })
+    const denied = await verifyTaskGraphNodeEvidence(selectedJob.client, args)
+    expect(denied).toMatchObject({ verified: false, report: { reasonCode: "canonical_evidence_invalid" } })
+    expect(selectedJob.query.mock.calls.some(([sql]) => sql.includes('JOIN "agent_tool_result_references" AS archive'))).toBe(false)
   })
 
   it("projects the observed location from a successful current-attempt Job receipt, never from the Scout result", async () => {

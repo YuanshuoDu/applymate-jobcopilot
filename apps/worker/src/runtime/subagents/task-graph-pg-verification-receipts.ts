@@ -1,6 +1,7 @@
 import type pg from "pg"
 import { restoreToolCallState } from "../turns/persisted-tool-call-state.js"
 import { validateTaskGraphReplaySources, validateTaskGraphToolEvents, type TaskGraphReplayReceipt } from "./task-graph-pg-event-validation.js"
+import { readTaskGraphScoutJobGetArchives } from "./task-graph-pg-job-get-archive.js"
 import { canonicalTaskGraphReadObservations, validateTaskGraphVerificationItems, type TaskGraphVerificationScope } from "./task-graph-pg-verification-receipt-validation.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
@@ -14,19 +15,26 @@ export type TaskGraphVerificationReceipts = Readonly<{
   outcomes: ReadonlyMap<string, "completed" | "failed">
   replayReceipts: readonly TaskGraphReplayReceipt[]
   evidenceObservations: readonly { id: string; content: Row }[]
+  archivedJobObservations?: readonly { id: string; content: Row }[]
+  archivedJobEvents?: readonly (readonly [string, number])[]
 }>
 
 /** Reconstruct exact-attempt tool receipts and completed read observations under the caller's transaction. */
 export async function loadTaskGraphVerificationReceipts(client: Queryable, scope: TaskGraphVerificationScope): Promise<TaskGraphVerificationReceipts> {
-  return loadTaskGraphReceipts(client, scope, false)
+  return loadTaskGraphReceipts(client, scope)
+}
+
+/** Current-attempt path for an ordinary typed Scout whose persisted node and task were verified by the caller. */
+export async function loadTaskGraphCurrentScoutReceipts(client: Queryable, scope: TaskGraphVerificationScope): Promise<TaskGraphVerificationReceipts> {
+  return loadTaskGraphReceipts(client, scope, "scout")
 }
 
 /** Sponsorship-only lane: validate archived jobs.get receipts without projecting them as generic evidence. */
 export async function loadTaskGraphSponsorshipReceipts(client: Queryable, scope: TaskGraphVerificationScope): Promise<TaskGraphVerificationReceipts> {
-  return loadTaskGraphReceipts(client, scope, true)
+  return loadTaskGraphReceipts(client, scope, "sponsorship")
 }
 
-async function loadTaskGraphReceipts(client: Queryable, scope: TaskGraphVerificationScope, allowArchivedSponsorshipJobsGet: boolean): Promise<TaskGraphVerificationReceipts> {
+async function loadTaskGraphReceipts(client: Queryable, scope: TaskGraphVerificationScope, archiveLane?: "scout" | "sponsorship"): Promise<TaskGraphVerificationReceipts> {
   if (scope.exclusiveBeforeOrdinal !== undefined
     && (!Number.isSafeInteger(scope.exclusiveBeforeOrdinal) || scope.exclusiveBeforeOrdinal < 0)) {
     throw new Error("task_graph_verification_ordinal_scope_invalid")
@@ -105,9 +113,20 @@ async function loadTaskGraphReceipts(client: Queryable, scope: TaskGraphVerifica
   }
   const restored = restoreToolCallState(items, eventResult.rows)
   if (restored.pending.length > 0 || restored.observations.length > MAX_OBSERVATIONS) throw new Error("task_graph_verification_observation_limit")
-  const restoredBytes = JSON.stringify(restored.observations)
-  if (restoredBytes === undefined || Buffer.byteLength(restoredBytes, "utf8") > MAX_TOTAL_BYTES) throw new Error("task_graph_verification_observation_limit")
-  return { items, outcomes: validation.outcomes, replayReceipts,
-    evidenceObservations: canonicalTaskGraphReadObservations(items, validation.outcomes,
-      allowArchivedSponsorshipJobsGet ? { allowArchivedSponsorshipJobsGet: true } : undefined) }
+  const encoded = JSON.stringify(restored.observations)
+  if (encoded === undefined) throw new Error("task_graph_verification_observation_limit")
+  const remainingBytes = MAX_TOTAL_BYTES - Buffer.byteLength(encoded, "utf8")
+  if (remainingBytes < 0) throw new Error("task_graph_verification_observation_limit")
+  const archivedJobsGet = archiveLane === "scout"
+    ? await readTaskGraphScoutJobGetArchives(client, scope, items, validation.outcomes, replayReceipts, remainingBytes) : undefined
+  const archivedJobEvents = archivedJobsGet?.size
+    ? eventResult.rows.filter(event => archivedJobsGet.has(event.correlationId)).map(event => {
+        if (typeof event.id !== "string" || !event.id) throw new Error("task_graph_verification_event_invalid")
+        return [event.id, Number(event.sequence)] as const
+      }) : undefined
+  const evidenceObservations = canonicalTaskGraphReadObservations(items, validation.outcomes,
+    { allowArchivedSponsorshipJobsGet: archiveLane === "sponsorship", archivedJobsGet })
+  return { items, outcomes: validation.outcomes, replayReceipts, evidenceObservations,
+    ...(archivedJobEvents ? { archivedJobEvents, archivedJobObservations: evidenceObservations.filter(({ content }) =>
+      typeof content.toolCallId === "string" && archivedJobsGet?.has(content.toolCallId)) } : {}) }
 }

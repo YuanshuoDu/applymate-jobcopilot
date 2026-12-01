@@ -4,7 +4,7 @@ import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import type { ExecutionOwnerFence, TurnExecutionOwnerFence } from "../execution-owner.js"
 import { assertSessionTerminalAdmission, revokeSessionTerminalAdmissionsForClient, type SessionTerminalAdmission } from "../session-gate.js"
 import { matchesAgentOutboxIdentity, type AgentOutboxIdentity } from "../outbox-identity.js"
-import { toRepositoryJson, type AtomicTurnCompletionInput, type AtomicTurnCompletionResult, type TurnEngineEvent, type TurnEngineEventInput } from "./turn-engine-types.js"
+import { toRepositoryJson, type AtomicTurnCompletionResult, type TurnEngineEvent, type TurnEngineEventInput } from "./turn-engine-types.js"
 import type { TurnEngineCompletionGateResult } from "./turn-execution-types.js"
 import { steeringReconciliationRecoveryError, TASK_GRAPH_VERIFICATION_BLOCKER } from "./turn-execution-completion-gate.js"
 import { tagTaskGraphRepairRecovery, TASK_GRAPH_RECOVERY_REVISION } from "./completion-recovery-context.js"
@@ -13,12 +13,13 @@ import { assertTerminalPlanningRootHasNoUnresolvedSteering } from "../subagents/
 import { updateRootObjectiveHistoryProjection } from "../context/objective-history-projection.js"
 import { STEERING_MARKER_EVENT_TYPE, parseSteeringMarkerPayload, type SteeringMarkerPayload } from "../context/steering-marker.js"
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
+import { requireSponsorshipFinalAnswerTerminalTurnRow, type SponsorshipAwareTurnEngineTerminalGuard,
+  type SponsorshipTerminalInput } from "./turn-sponsorship-final-guard.js"
 
 type Pool = Pick<pg.Pool, "connect">
 type Client = pg.PoolClient
 type Row = Record<string, unknown>
-type TerminalInput = AtomicTurnCompletionInput & { readonly owner: TurnExecutionOwnerFence; readonly response: string; readonly now: Date }
-export type TurnEngineTerminalGuard = (client: pg.PoolClient, input: TerminalInput, admission?: SessionTerminalAdmission) => Promise<TurnEngineCompletionGateResult>
+export type { SponsorshipAwareTurnEngineTerminalGuard as TurnEngineTerminalGuard } from "./turn-sponsorship-final-guard.js"
 const json = (value: unknown) => JSON.stringify(value)
 const sameJson = (left: unknown, right: unknown) => json(toRepositoryJson(left)) === json(toRepositoryJson(right))
 function markerIdentity(value: SteeringMarkerPayload): string { return JSON.stringify({ schemaVersion: value.schemaVersion, kind: value.kind, status: value.status, sessionId: value.sessionId, turnId: value.turnId, taskId: value.taskId, inputId: value.inputId, idempotencyKey: value.idempotencyKey, obligationId: value.obligationId, goalRevision: value.goalRevision, planRevision: value.planRevision, acceptedSequence: value.acceptedSequence }) }
@@ -125,7 +126,7 @@ async function appendEvent(client: Client, input: TurnEngineEventInput): Promise
   return event
 }
 
-function events(input: TerminalInput, startedBy: string): TurnEngineEventInput[] {
+function events(input: SponsorshipTerminalInput, startedBy: string): TurnEngineEventInput[] {
   const prefix = `turn:${input.owner.turnId}:event:`
   const finalCompletedKey = `final-completed:${input.finalItemId}:1`
   const completedPayload: RepositoryJsonValue = { itemId: input.finalItemId, status: "completed", content: input.finalContent }
@@ -140,7 +141,7 @@ function events(input: TerminalInput, startedBy: string): TurnEngineEventInput[]
     idempotencyKey: `${prefix}${entry.suffix}`, payload: toRepositoryJson(entry.payload),
   }))
 }
-export async function commitTurnTerminal(pool: Pool, input: TerminalInput, finalizationGuard?: TurnEngineTerminalGuard): Promise<AtomicTurnCompletionResult> {
+export async function commitTurnTerminal(pool: Pool, input: SponsorshipTerminalInput, finalizationGuard?: SponsorshipAwareTurnEngineTerminalGuard): Promise<AtomicTurnCompletionResult> {
   if (input.owner.kind !== "turn") throw conflict(`child final response ${input.owner.taskId}`)
   const owner = input.owner
   if (owner.taskId !== owner.rootTaskId) throw conflict(`root task ${owner.taskId}`)
@@ -153,8 +154,7 @@ export async function commitTurnTerminal(pool: Pool, input: TerminalInput, final
         (turn."status" = 'in_progress' AND turn."leaseOwnerId" = $4 AND turn."leaseVersion" = $5 AND turn."leaseExpiresAt" > CURRENT_TIMESTAMP)
         OR (turn."status" = 'completed' AND turn."leaseOwnerId" IS NULL AND turn."leaseExpiresAt" IS NULL AND turn."leaseVersion" = $5)) FOR UPDATE`,
     [owner.turnId, owner.sessionId, owner.userId, owner.ownerId, owner.leaseVersion, owner.taskId])
-    const turnRow = turn.rows[0]
-    if (!turnRow) throw conflict(`turn ${owner.turnId}`)
+    const turnRow = requireSponsorshipFinalAnswerTerminalTurnRow(turn.rows[0], owner.turnId, input, finalizationGuard, conflict)
     const root = await client.query<Row>(`SELECT "id", "status", "leaseOwner", "attemptCount", "result", "interruptRequestedAt", "allowedActions" FROM "sub_agent_tasks"
       WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $1 FOR UPDATE`, [owner.taskId, owner.sessionId, owner.turnId])
     const task = root.rows[0]
@@ -190,7 +190,7 @@ export async function commitTurnTerminal(pool: Pool, input: TerminalInput, final
       [owner.sessionId, owner.turnId, `turn:${owner.turnId}:event:step-completed:${input.stepId}`])
     if (!prior.rows[0]) throw conflict(`completed step event ${input.stepId}`)
     if (!committed && finalizationGuard) {
-      const decision = await finalizationGuard(client, input, terminalAdmission!)
+      const decision = await finalizationGuard(client, { ...input, persistedTurnInput: turnRow.input }, terminalAdmission!)
       if (!decision || typeof decision !== "object" || decision.ok !== true) {
         if (decision && decision.blocker === TASK_GRAPH_VERIFICATION_BLOCKER && typeof decision.feedback === "string" && decision.feedback.length <= 512) {
           const stamped: unknown = Reflect.get(decision, TASK_GRAPH_RECOVERY_REVISION)
