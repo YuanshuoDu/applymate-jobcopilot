@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "@jobcopilot/shared"
-import { DelayedError, UnrecoverableError } from "bullmq"
+import { DelayedError, Job, QueueKeys, UnrecoverableError, Worker, type JobJsonRaw } from "bullmq"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   bindRootTaskHistoryEligibleOwnerBuildJob, createRootTaskHistoryEligibleOwnerBuildJobProcessor,
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA,
-  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_LOCK_MS, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_MAX_DELIVERIES,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_LOCK_MS,
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME, type RootTaskHistoryEligibleOwnerBuildJobBinding,
 } from "./root-task-history-eligible-owner-build-job.js"
 import type { RootTaskHistoryEligibleOwnerBuildIntent } from "../runtime/context/root-task-history-eligible-owner-build-step.js"
@@ -298,16 +298,45 @@ describe("private owner history build job", () => {
     expect(job.moveToDelayed).not.toHaveBeenCalled()
   })
 
-  it("fails closed at the delivery bound after a committed nonterminal step", async () => {
+  it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])("rejects an invalid started-attempt count (%s) before locking", async attempts => {
     const { process, job } = fixture()
-    job.attemptsStarted = ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_MAX_DELIVERIES
+    job.attemptsStarted = attempts
+    await expect(process(job, token)).rejects.toBeInstanceOf(UnrecoverableError)
+    expect(job.extendLock).not.toHaveBeenCalled()
+    expect(runStep).not.toHaveBeenCalled()
+  })
+
+  it("uses the real BullMQ delivery token and advances once on delivery 513", async () => {
+    const { binding, process, pool } = fixture()
     runStep.mockResolvedValueOnce(advanced())
-    await expect(process(job, token)).rejects.toBeInstanceOf(UnrecoverableError)
-    expect(runStep).toHaveBeenCalledTimes(1)
-    expect(job.moveToDelayed).not.toHaveBeenCalled()
-    job.attemptsStarted += 1
-    await expect(process(job, token)).rejects.toBeInstanceOf(UnrecoverableError)
-    expect(runStep).toHaveBeenCalledTimes(1)
-    expect(job.extendLock).toHaveBeenCalledTimes(1)
+    const queueKeys = new QueueKeys("bull")
+    const toKey = (part: string) => queueKeys.toKey(binding.queueName, part)
+    const runCommand = vi.fn(async (command: string, args: readonly unknown[]) => {
+      if (command === "extendLock:5.81.3") return args[2] === token ? 1 : 0
+      if (command === "moveToDelayed:5.81.3") return 0
+      throw new Error("Unexpected BullMQ command")
+    })
+    // Use the real loader, Job and processor dispatch. No Worker or Redis connection is constructed.
+    const worker = Object.assign(Object.create(Worker.prototype) as {
+      nextJobFromJobData(raw: JobJsonRaw, id: string, token: string): Promise<Job>
+      callProcessJob(job: Job, token: string): Promise<unknown>
+    }, {
+      name: binding.queueName, opts: { prefix: "bull" }, toKey,
+      keys: queueKeys.getKeys(binding.queueName), qualifiedName: queueKeys.getQueueQualifiedName(binding.queueName),
+      connection: { client: Promise.resolve({ runCommand }) }, processFn: process, emit: vi.fn(),
+    })
+    const active = await worker.nextJobFromJobData({
+      id: binding.id, name: binding.name, data: JSON.stringify(binding.data), opts: "{}",
+      ats: "513", delay: "0", progress: "0", priority: "0", timestamp: "10000", failedReason: "", returnvalue: "null",
+    }, binding.id, token)
+    expect(active).toBeInstanceOf(Job)
+    expect(active.token).toBe(token)
+    expect(active.attemptsStarted).toBe(513)
+    await expect(worker.callProcessJob(active, token)).rejects.toBeInstanceOf(DelayedError)
+    expect(runStep).toHaveBeenCalledExactlyOnceWith(pool, owner, advance)
+    expect(runCommand.mock.calls.map(([command]) => command)).toEqual(["extendLock:5.81.3", "moveToDelayed:5.81.3"])
+    expect(runCommand.mock.calls[0]?.[1]).toEqual([toKey(binding.id) + ":lock", toKey("stalled"),
+      token, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_LOCK_MS, binding.id])
+    expect(runCommand.mock.calls[1]?.[1].slice(13, 18)).toEqual([10_000, binding.id, token, 500, "1"])
   })
 })

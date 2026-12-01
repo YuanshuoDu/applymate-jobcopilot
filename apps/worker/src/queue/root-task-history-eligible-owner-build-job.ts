@@ -16,7 +16,6 @@ export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME = "root-task-hist
 export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME = "owner-build-step"
 export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA = "agent-harness.v2.root-task-history-eligible-owner-build-job.v1"
 export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_LOCK_MS = 30_000
-export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_MAX_DELIVERIES = 512
 const DELAY_MS = 500
 const ID_PREFIX = "root-task-history-eligible-owner-build-"
 const SEMANTICS = OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
@@ -119,9 +118,8 @@ export function createRootTaskHistoryEligibleOwnerBuildJobProcessor(pool: Pick<p
 
   return async (job, token) => {
     if (!matchesDelivery(job, binding)) throw new UnrecoverableError("root_task_history_owner_build_identity_invalid")
-    const delivery = job.attemptsStarted
-    if (!Number.isSafeInteger(delivery) || delivery < 1 || delivery > ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_MAX_DELIVERIES) {
-      throw new UnrecoverableError("root_task_history_owner_build_delivery_limit")
+    if (!Number.isSafeInteger(job.attemptsStarted) || job.attemptsStarted < 1) {
+      throw new UnrecoverableError("root_task_history_owner_build_delivery_invalid")
     }
     if (!currentToken(job, token) || await job.extendLock(token, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_LOCK_MS) !== 1
       || !matchesDelivery(job, binding) || !currentToken(job, token)) {
@@ -144,9 +142,6 @@ export function createRootTaskHistoryEligibleOwnerBuildJobProcessor(pool: Pick<p
     if (result?.status !== "advanced" || !closedRecord(result, ["status", "phase", "sourceGeneration"])
       || (result.phase !== "producer" && result.phase !== "verifier") || result.sourceGeneration !== data.expectedSourceGeneration) {
       throw resultInvalid()
-    }
-    if (delivery === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_MAX_DELIVERIES) {
-      throw new UnrecoverableError("root_task_history_owner_build_delivery_limit")
     }
     if (!matchesDelivery(job, binding) || !currentToken(job, token)) throw new Error("root_task_history_owner_build_lock_unconfirmed")
     await job.moveToDelayed(Date.now() + DELAY_MS, token)
