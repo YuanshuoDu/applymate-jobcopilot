@@ -12,6 +12,7 @@ const ITEM_A = 'fixture-item-a'
 const ITEM_B = 'fixture-item-b'
 const CHILD_TASK_A = 'task-child-a'
 const WAIT_TARGET_TASK = 'task-wait-target'
+const ROOT_WAIT_TASK = 'task-root-wait'
 const APPROVAL_ID = 'fixture-approval-a'
 const SELECTED_JOB_TURN_A = 'fixture-preparation-turn'
 const SELECTED_JOB_TURN_B = 'fixture-preparation-turn-next'
@@ -91,7 +92,7 @@ function event(sessionId: string, turnId: string, id: string, sequence: string, 
   }
 }
 
-async function installSupervisorFixture(page: Page, selectedJobEnabled = false, selectedJobTurnGateRegression = false, selectedJobPendingWriter = false, selectedJobHistoricalArtifact = false, waitDetailsEnabled = false) {
+async function installSupervisorFixture(page: Page, selectedJobEnabled = false, selectedJobTurnGateRegression = false, selectedJobPendingWriter = false, selectedJobHistoricalArtifact = false, waitDetailsEnabled = false, rootWaitRestoreEnabled = false) {
   const fixture = {
     aStreamCount: 0,
     eventSequence: 0,
@@ -349,7 +350,9 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
         })
         return json(route, { inputId: 'fixture-retry-input', turnId: TURN_A, disposition: 'started', sequence: '1' }, 202)
       }
-      const selectedStatus = sessionId === SESSION_A ? stageStatus() : 'completed'
+      const selectedStatus = sessionId === SESSION_A
+        ? rootWaitRestoreEnabled ? 'waiting_for_dependency' : stageStatus()
+        : 'completed'
       const selected = sessionId === SESSION_A
         ? turn(SESSION_A, TURN_A, selectedStatus, selectedStatus === 'completed' || selectedStatus === 'failed' ? null : STEP_A)
         : turn(SESSION_B, TURN_B, 'completed', null)
@@ -378,7 +381,9 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
         fixture.releaseWaitRequest = null
       }
       if (delayRegistration) setTimeout(() => { fixture.waitRegistered = true }, 180)
-      const wait = waitDetailsEnabled && sessionId === SESSION_A && parentTaskId === CHILD_TASK_A && fixture.waitRegistered
+      const childWait = waitDetailsEnabled && sessionId === SESSION_A && parentTaskId === CHILD_TASK_A && fixture.waitRegistered
+      const rootWait = rootWaitRestoreEnabled && sessionId === SESSION_A && parentTaskId === ROOT_WAIT_TASK
+      const wait = (childWait || rootWait)
         ? { mode: 'any', status: 'waiting', deadlineAt: fixture.waitDeadlineAt ?? '2026-10-27T12:00:10.000Z', parentDeadlineAt: fixture.waitParentDeadlineAt, targets: [
           { taskId: WAIT_TARGET_TASK, label: 'analyst', status: 'queued', matched: false },
         ] }
@@ -389,12 +394,15 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
     }
     if (resource === 'tasks') {
       fixture.tasksQueryCount += 1
-      const selected = sessionId === SESSION_A ? stageStatus() : 'completed'
-      const tasks = [{ id: `task-${sessionId}`, sessionId, turnId: sessionId === SESSION_A ? TURN_A : TURN_B, parentTaskId: null, role: 'Scout', taskType: 'read', status: selected, goal: sessionId === SESSION_A ? 'Inspect saved roles' : 'B session evidence', hasResult: selected === 'completed' }]
+      const selected = sessionId === SESSION_A ? rootWaitRestoreEnabled ? 'waiting' : stageStatus() : 'completed'
+      const rootWait = rootWaitRestoreEnabled && sessionId === SESSION_A
+      const tasks: Array<Record<string, unknown>> = [rootWait
+        ? { id: ROOT_WAIT_TASK, sessionId, turnId: TURN_A, rootTaskId: ROOT_WAIT_TASK, parentTaskId: null, role: 'orchestrator', taskType: 'root', status: 'waiting', goal: 'Find current roles', hasResult: false, updatedAt: times.updated }
+        : { id: `task-${sessionId}`, sessionId, turnId: sessionId === SESSION_A ? TURN_A : TURN_B, parentTaskId: null, role: 'Scout', taskType: 'read', status: selected, goal: sessionId === SESSION_A ? 'Inspect saved roles' : 'B session evidence', hasResult: selected === 'completed' }]
       const selectedJobTaskGoal = selectedJobPendingWriter ? 'Prepare Systems Engineer at Fixture Systems' : 'Prepare the selected saved job'
-      if (sessionId === SESSION_A) tasks.push({ id: CHILD_TASK_A, sessionId, turnId: TURN_A, ...(waitDetailsEnabled ? { rootTaskId: `task-${SESSION_A}` } : {}), parentTaskId: `task-${SESSION_A}`, role: 'Scout', taskType: 'research', status: childStatus(), goal: 'Check child evidence', hasResult: childStatus() === 'completed' })
+      if (sessionId === SESSION_A) tasks.push({ id: CHILD_TASK_A, sessionId, turnId: TURN_A, ...(waitDetailsEnabled ? { rootTaskId: rootWait ? ROOT_WAIT_TASK : `task-${SESSION_A}` } : {}), parentTaskId: rootWait ? ROOT_WAIT_TASK : `task-${SESSION_A}`, role: 'Scout', taskType: 'research', status: rootWait ? 'waiting' : childStatus(), goal: 'Check child evidence', hasResult: !rootWait && childStatus() === 'completed' })
       if (sessionId === SESSION_A && waitDetailsEnabled) tasks.push({
-        id: WAIT_TARGET_TASK, sessionId, turnId: TURN_A, rootTaskId: `task-${SESSION_A}`, parentTaskId: CHILD_TASK_A,
+        id: WAIT_TARGET_TASK, sessionId, turnId: TURN_A, rootTaskId: rootWait ? ROOT_WAIT_TASK : `task-${SESSION_A}`, parentTaskId: rootWait ? ROOT_WAIT_TASK : CHILD_TASK_A,
         role: 'analyst', taskType: 'research', status: 'queued', goal: 'Inspect the awaited child', hasResult: false,
       })
       if (sessionId === SESSION_A && selectedJobTurnGateRegression) {
@@ -1198,4 +1206,43 @@ test('durable child wait details revalidate in the mounted mocked supervisor fix
   await page.clock.fastForward(30_000)
   await expect.poll(() => fixture.waitQueryCount).toBeGreaterThan(afterSelection)
   expect(fixture.waitParentIds.slice(afterSelection).every(id => id === WAIT_TARGET_TASK)).toBe(true)
+})
+
+test('restores the current Root wait after reload while preserving manual selection and current navigation', async ({ page }, testInfo) => {
+  // This mounted browser fixture mocks auth and session routes; the owner-authenticated route itself is covered separately.
+  const fixture = await installSupervisorFixture(page, false, false, false, false, true, true)
+  const isZh = testInfo.project.name.includes('zh')
+  const copy = isZh
+    ? { any: '任一子任务', select: '选择analyst', returnToCurrent: '返回当前计划' }
+    : { any: 'Any child', select: 'Select analyst', returnToCurrent: 'Return to current plan' }
+  await page.goto(`/agent-preview?supervisor=1&locale=${isZh ? 'zh' : 'en'}&sessionId=${SESSION_A}`)
+  await showTaskDetails(page, isZh)
+
+  const rootNode = page.locator(`[data-task-node-id="task:${ROOT_WAIT_TASK}"]`)
+  const childNode = page.locator(`[data-task-node-id="task:${CHILD_TASK_A}"]`)
+  const waitCard = page.locator('[data-agent-task-wait-details="true"]')
+  await expect(rootNode).toBeVisible({ timeout: 20_000 })
+  await expect(rootNode).toHaveAttribute('aria-current', 'true')
+  await expect(waitCard).toContainText(copy.any)
+  await expect.poll(() => fixture.waitParentIds.filter(id => id === ROOT_WAIT_TASK).length).toBeGreaterThanOrEqual(1)
+
+  await childNode.click()
+  await expect(childNode).toHaveAttribute('aria-current', 'true')
+  await expect(page.getByRole('button', { name: copy.returnToCurrent })).toBeVisible()
+  await page.getByRole('button', { name: copy.returnToCurrent }).click()
+  await expect(rootNode).toHaveAttribute('aria-current', 'true')
+  await expect(waitCard).toContainText(copy.any)
+
+  const rootReadsBeforeReload = fixture.waitParentIds.filter(id => id === ROOT_WAIT_TASK).length
+  await page.reload()
+  await showTaskDetails(page, isZh)
+  await expect(rootNode).toBeVisible({ timeout: 20_000 })
+  await expect(rootNode).toHaveAttribute('aria-current', 'true')
+  await expect(waitCard).toContainText(copy.any)
+  await expect.poll(() => fixture.waitParentIds.filter(id => id === ROOT_WAIT_TASK).length).toBeGreaterThan(rootReadsBeforeReload)
+
+  await waitCard.getByRole('button', { name: copy.select }).click()
+  const targetNode = page.locator(`[data-task-node-id="task:${WAIT_TARGET_TASK}"]`)
+  await expect(targetNode).toHaveAttribute('aria-current', 'true')
+  await expect.poll(() => fixture.waitParentIds.at(-1)).toBe(WAIT_TARGET_TASK)
 })
