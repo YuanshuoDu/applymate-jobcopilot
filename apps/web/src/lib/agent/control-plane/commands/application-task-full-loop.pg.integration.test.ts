@@ -5644,7 +5644,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
               return { applicationTaskId: proof.durable.task.id, fillTurnId: proof.durable.fillTurnId,
                 applicationStatus: proof.durable.task.status, checkpoint: proof.durable.task.checkpoint,
                 fillTurnStatus: proof.durable.turn.status, jobStatus: proof.durable.job.status,
-                jobWorkflowState: proof.durable.job.workflowState, fillAttemptCount: fillers[0].attemptCount,
+                jobWorkflowState: proof.durable.job.workflowState, expectedFillAttemptCount: recorded.attemptCount,
+                fillAttemptCount: fillers[0].attemptCount,
                 submitAttemptCount, resultReceiptCount: proof.durable.result.count,
                 executionSettlementCount: proof.durable.execution.settledCount }
             }))

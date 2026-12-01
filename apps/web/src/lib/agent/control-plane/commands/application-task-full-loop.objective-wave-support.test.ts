@@ -36,6 +36,7 @@ function proof(count = 2) {
       fillTurnStatus: "completed",
       jobStatus: "applied",
       jobWorkflowState: "submitted",
+      expectedFillAttemptCount: 1,
       fillAttemptCount: 1,
       submitAttemptCount: 1,
       resultReceiptCount: 1,
@@ -113,8 +114,9 @@ describe("Objective wave test rate-limit window", () => {
     expect(redis.pexpire).toHaveBeenCalledWith(domainKey, 1_000)
   })
 
-  it("accepts a retried fill attempt when submission evidence remains unique", async () => {
+  it("accepts a retried Fill lease only when its exact browser-start attempt is bound", async () => {
     const phaseProof = proof(1)
+    phaseProof.applications[0].expectedFillAttemptCount = 2
     phaseProof.applications[0].fillAttemptCount = 2
     const redis = redisClient({ domainCount: "2", expireAfterReads: 1 })
     await expect(expireObjectiveWaveRateLimitWindow(input(redis, { phaseProof })))
@@ -123,16 +125,38 @@ describe("Objective wave test rate-limit window", () => {
   })
 
   it.each([0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1])(
-    "rejects an invalid fill attempt count (%s) before Redis access",
+    "rejects an observed attempt that differs from its browser-start binding (%s) before Redis access",
     async count => {
       const phaseProof = proof(1)
       phaseProof.applications[0].fillAttemptCount = count
       const redis = redisClient()
       await expect(expireObjectiveWaveRateLimitWindow(input(redis, { phaseProof })))
-        .rejects.toThrow("objective_wave_rate_limit_phase_invalid")
+        .rejects.toThrow("objective_wave_rate_limit_phase_invalid: filler_attempt_mismatch")
       expect(redis.get).not.toHaveBeenCalled()
+      expect(redis.pexpire).not.toHaveBeenCalled()
     },
   )
+
+  it("rejects a changed Filler attempt even when the count remains positive", async () => {
+    const phaseProof = proof(1)
+    phaseProof.applications[0].fillAttemptCount = 2
+    const redis = redisClient()
+    await expect(expireObjectiveWaveRateLimitWindow(input(redis, { phaseProof })))
+      .rejects.toThrow("objective_wave_rate_limit_phase_invalid: filler_attempt_mismatch")
+    expect(redis.get).not.toHaveBeenCalled()
+    expect(redis.pexpire).not.toHaveBeenCalled()
+  })
+
+  it("rejects a nonpositive expected browser-start attempt before Redis access", async () => {
+    const phaseProof = proof(1)
+    phaseProof.applications[0].expectedFillAttemptCount = 0
+    phaseProof.applications[0].fillAttemptCount = 0
+    const redis = redisClient()
+    await expect(expireObjectiveWaveRateLimitWindow(input(redis, { phaseProof })))
+      .rejects.toThrow("objective_wave_rate_limit_phase_invalid: expected_filler_attempt_invalid")
+    expect(redis.get).not.toHaveBeenCalled()
+    expect(redis.pexpire).not.toHaveBeenCalled()
+  })
 
   it.each([
     ["wrong Redis service", { ...environment, REDIS_URL: "redis://127.0.0.1:6379/0" }, {}],
