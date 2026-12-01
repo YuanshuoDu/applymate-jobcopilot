@@ -1,5 +1,6 @@
 import type pg from "pg"
 import { lockLinkedRootTerminalGraph } from "../context/root-task-history-chronology-locator.js"
+import { insertRootTaskHistoryEligibleCandidate } from "../context/root-task-history-eligible-window-insert.js"
 import {
   appendRootTaskHistoryChronologyWitness,
   readRootTaskHistoryChronologyWitness,
@@ -8,9 +9,14 @@ import {
   type RootTaskHistoryChronologyWitnessInput,
 } from "../context/root-task-history-chronology-witness.js"
 import { updateRootObjectiveHistoryProjection } from "../context/objective-history-projection.js"
+import { TurnEngineError } from "./turn-engine-output.js"
 import type { TurnEngineEvent } from "./turn-engine-types.js"
 
-export type TerminalLocatorOptIn = Readonly<{ persistTerminalLocator: true }>
+export type TerminalLocatorOptIn = Readonly<{ persistTerminalLocator: true; persistEligibleCandidate?: true }>
+
+function candidateConflict(): TurnEngineError {
+  return new TurnEngineError("persistence_conflict", "Root task history candidate source could not be verified.")
+}
 
 export async function persistSuccessfulRootTerminalHistory(
   client: pg.PoolClient,
@@ -37,5 +43,17 @@ export async function persistSuccessfulRootTerminalHistory(
   // Preserve the fresh-commit conflict if a witness already exists.
   const locator = graphLocked && !await readRootTaskHistoryChronologyWitness(client, chronologyInput) ? locatorOptions : undefined
   await appendRootTaskHistoryChronologyWitness(client, chronologyInput, chronologyLock, locator)
+  if (locatorOptions?.persistEligibleCandidate === true) {
+    const candidate = await insertRootTaskHistoryEligibleCandidate(client, scope, chronologyLock)
+    switch (candidate.status) {
+      case "inserted":
+      case "exact":
+      case "ineligible":
+        break
+      case "incompatible":
+      default:
+        throw candidateConflict()
+    }
+  }
   return true
 }

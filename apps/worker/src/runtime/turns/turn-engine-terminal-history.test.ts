@@ -7,10 +7,12 @@ import {
   readRootTaskHistoryChronologyWitness,
   type RootTaskHistoryChronologyLock,
 } from "../context/root-task-history-chronology-witness.js"
+import { insertRootTaskHistoryEligibleCandidate } from "../context/root-task-history-eligible-window-insert.js"
 import { persistSuccessfulRootTerminalHistory } from "./turn-engine-terminal-history.js"
 
 vi.mock("../context/objective-history-projection.js", () => ({ updateRootObjectiveHistoryProjection: vi.fn() }))
 vi.mock("../context/root-task-history-chronology-locator.js", () => ({ lockLinkedRootTerminalGraph: vi.fn() }))
+vi.mock("../context/root-task-history-eligible-window-insert.js", () => ({ insertRootTaskHistoryEligibleCandidate: vi.fn() }))
 vi.mock("../context/root-task-history-chronology-witness.js", () => ({
   appendRootTaskHistoryChronologyWitness: vi.fn(),
   readRootTaskHistoryChronologyWitness: vi.fn(),
@@ -22,14 +24,17 @@ const lock = { userId: scope.userId, xid8: "42" } as RootTaskHistoryChronologyLo
 const completed = { id: "terminal-1", type: "turn.completed" }
 const chronologyInput = { ...scope, boundary: "root_terminal", boundaryEventId: completed.id }
 const optIn = { persistTerminalLocator: true } as const
+const dualWriteOptIn = { persistTerminalLocator: true, persistEligibleCandidate: true } as const
 const project = vi.mocked(updateRootObjectiveHistoryProjection)
 const lockGraph = vi.mocked(lockLinkedRootTerminalGraph)
 const readWitness = vi.mocked(readRootTaskHistoryChronologyWitness)
 const appendWitness = vi.mocked(appendRootTaskHistoryChronologyWitness)
+const insertCandidate = vi.mocked(insertRootTaskHistoryEligibleCandidate)
 
 beforeEach(() => {
   vi.resetAllMocks()
   project.mockResolvedValue(true)
+  insertCandidate.mockResolvedValue({ status: "inserted" })
 })
 
 describe("successful Root terminal history", () => {
@@ -52,11 +57,51 @@ describe("successful Root terminal history", () => {
 
   it("preserves replay of a legacy completion without a witness", async () => {
     readWitness.mockResolvedValue(undefined)
-    await expect(persistSuccessfulRootTerminalHistory(client, scope, completed, lock, true, optIn)).resolves.toBe(true)
+    await expect(persistSuccessfulRootTerminalHistory(client, scope, completed, lock, true, dualWriteOptIn)).resolves.toBe(true)
     expect(readWitness).toHaveBeenCalledExactlyOnceWith(client, chronologyInput)
     expect(project.mock.invocationCallOrder[0]).toBeLessThan(readWitness.mock.invocationCallOrder[0]!)
     expect(lockGraph).not.toHaveBeenCalled()
     expect(appendWitness).not.toHaveBeenCalled()
+    expect(insertCandidate).not.toHaveBeenCalled()
+  })
+
+  it("keeps candidate persistence dormant for default and locator-only callers", async () => {
+    lockGraph.mockResolvedValue(true)
+    await persistSuccessfulRootTerminalHistory(client, scope, completed, lock, false)
+    await persistSuccessfulRootTerminalHistory(client, scope, completed, lock, false, optIn)
+    expect(insertCandidate).not.toHaveBeenCalled()
+  })
+
+  it("writes an exact candidate after the terminal witness and locator on the same client", async () => {
+    lockGraph.mockResolvedValue(true)
+    await persistSuccessfulRootTerminalHistory(client, scope, completed, lock, false, dualWriteOptIn)
+    expect(appendWitness).toHaveBeenCalledExactlyOnceWith(client, chronologyInput, lock, dualWriteOptIn)
+    expect(insertCandidate).toHaveBeenCalledExactlyOnceWith(client, scope, lock)
+    expect(appendWitness.mock.invocationCallOrder[0]).toBeLessThan(insertCandidate.mock.invocationCallOrder[0]!)
+  })
+
+  it.each([false, true])("lets the writer classify an ineligible raw source with graph=%s", async graphExists => {
+    lockGraph.mockResolvedValue(graphExists)
+    insertCandidate.mockResolvedValue({ status: "ineligible" })
+    await expect(persistSuccessfulRootTerminalHistory(client, scope, completed, lock, false, dualWriteOptIn)).resolves.toBe(true)
+    expect(insertCandidate).toHaveBeenCalledExactlyOnceWith(client, scope, lock)
+    expect(appendWitness).toHaveBeenCalledExactlyOnceWith(client, chronologyInput, lock, graphExists ? dualWriteOptIn : undefined)
+  })
+
+  it("fails closed after the witness when raw candidate evidence is incompatible", async () => {
+    lockGraph.mockResolvedValue(false)
+    insertCandidate.mockResolvedValue({ status: "incompatible", reason: "locator_mismatch" })
+    await expect(persistSuccessfulRootTerminalHistory(client, scope, completed, lock, false, dualWriteOptIn))
+      .rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(appendWitness).toHaveBeenCalledOnce()
+    expect(insertCandidate).toHaveBeenCalledOnce()
+    expect(appendWitness.mock.invocationCallOrder[0]).toBeLessThan(insertCandidate.mock.invocationCallOrder[0]!)
+  })
+
+  it("propagates candidate storage faults so the caller rolls back", async () => {
+    insertCandidate.mockRejectedValue(new Error("candidate storage failed"))
+    await expect(persistSuccessfulRootTerminalHistory(client, scope, completed, lock, false, dualWriteOptIn))
+      .rejects.toThrow("candidate storage failed")
   })
 
   it("retains the original fresh-append conflict when a terminal witness already exists", async () => {
