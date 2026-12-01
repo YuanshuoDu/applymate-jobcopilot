@@ -5,11 +5,12 @@ import { isTaskGraphTerminal } from "../planning/task-graph-transition-rules.js"
 import { createPostgresReadToolDataSource } from "../tools/read-data-source.js"
 import type { JobRecord } from "../tools/read-tools.js"
 import { isCanonicalJobId } from "../tools/job-read-output-redaction.js"
-import { readScheduledDraftAnalystProof, hasScheduledDraftMembershipRequirement,
+import { hasScheduledDraftMembershipRequirement,
   type ScheduledDraftAnalystProof } from "./scheduled-draft-candidate-analyst-proof.js"
 import { scheduledDraftJobMaterialDigest } from "./scheduled-draft-job-material.js"
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
-import { canonicalTaskGraphJson, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
+import { canonicalTaskGraphJson } from "./task-graph-snapshot.js"
+import { createObjectiveTailorAnalystProofReader } from "./objective-tailor-candidate.js"
 import { readObjectiveTailorWaveInventory, type ObjectiveTailorWaveInventory } from "./objective-tailor-wave-inventory.js"
 import { makeObjectiveTailorWaveCandidateSelection, parseObjectiveTailorWaveCandidateRefs,
   type ObjectiveTailorWaveCandidateSelection } from "./objective-tailor-wave-witness.js"
@@ -64,9 +65,11 @@ async function candidatePool(client: Queryable, scope: GraphIdentityScope, loade
     const status = loaded.state?.nodes.find(current => current.key === node.key)?.status
     return status === undefined || !isTaskGraphTerminal(status)
   })) return undefined
+  const readProof = createObjectiveTailorAnalystProofReader(client, scope, inventory.sourceSnapshot, loaded.tasks)
+  if (!readProof) return undefined
   const proofs = new Map<string, ScheduledDraftAnalystProof>()
   for (const node of analysts) {
-    const proof = await readScheduledDraftAnalystProof(client, scope, inventory.sourceSnapshot, node)
+    const proof = await readProof(node)
     if (!proof || proof.result.findings.length > MAX_FINDINGS) return undefined
     proofs.set(node.key, proof)
   }
