@@ -3,7 +3,7 @@ import type pg from "pg"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import { parseRootOutputTokenBudget, ROOT_OUTPUT_TOKEN_BUDGET_ENV } from "@jobcopilot/shared/root-output-token-budget"
 import type { ExecutionOwnerFence, TurnExecutionOwnerFence } from "../execution-owner.js"
-import { assertApprovedFillResumeTerminalAdmission, assertSessionTerminalAdmission, type SessionTerminalAdmission } from "../session-gate.js"
+import { assertSessionTerminalAdmission, rebindApprovedFillRootForTerminalAdmission, type SessionTerminalAdmission } from "../session-gate.js"
 import { toRepositoryJson, type AtomicTurnCompletionInput, type AtomicTurnCompletionResult, type TurnEngineEvent, type TurnEngineEventInput } from "./turn-engine-types.js"
 import type { TurnEngineCompletionGateResult } from "./turn-execution-types.js"
 import { steeringReconciliationRecoveryError, TASK_GRAPH_VERIFICATION_BLOCKER } from "./turn-execution-completion-gate.js"
@@ -129,18 +129,19 @@ export async function commitTurnTerminal(
     const committed = turnRow.status === "completed"
     const privateReplay = committed && descriptor !== undefined
     if (committed && (turnRow.finalResponse !== input.response || task.status !== "completed" || task.leaseOwner !== null || Number(task.attemptCount) !== 1 || !sameJson(task.result, result))) throw conflict(`terminal receipt ${owner.turnId}`)
-    if (!committed && (turnRow.status !== "in_progress" || task.status !== "running" || task.leaseOwner !== owner.ownerId || Number(task.attemptCount) !== 1)) throw conflict(`root task ${owner.taskId} fence`)
+    if (!committed && (turnRow.status !== "in_progress" || Number(task.attemptCount) !== 1
+      || (descriptor === undefined && (task.status !== "running" || task.leaseOwner !== owner.ownerId)))) throw conflict(`root task ${owner.taskId} fence`)
     let terminalAdmission: SessionTerminalAdmission | undefined
     if (!committed) {
       terminalAdmission = descriptor === undefined
         ? await assertSessionTerminalAdmission(client, { ...owner, source: typeof turnRow.source === "string" ? turnRow.source : null, executionMode: typeof turnRow.executionMode === "string" ? turnRow.executionMode : null })
-        : await assertApprovedFillResumeTerminalAdmission(client, owner, descriptor, chronologyLock)
+        : await rebindApprovedFillRootForTerminalAdmission(client, owner, descriptor, chronologyLock)
       if (task.interruptRequestedAt != null) throw conflict(`root task ${owner.taskId} interrupted`)
       try {
         await assertTerminalPlanningRootHasNoUnresolvedSteering(client, task.allowedActions, {
           userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.taskId, parentTaskId: owner.taskId,
           turnLeaseOwner: owner.ownerId, turnLeaseVersion: owner.leaseVersion,
-          parentLeaseOwner: String(task.leaseOwner), parentAttemptCount: Number(task.attemptCount),
+          parentLeaseOwner: owner.ownerId, parentAttemptCount: Number(task.attemptCount),
         }, terminalAdmission)
       } catch (error: unknown) {
         if (error instanceof Error && error.message === STEERING_RECONCILIATION_BLOCKER) throw steeringReconciliationRecoveryError()

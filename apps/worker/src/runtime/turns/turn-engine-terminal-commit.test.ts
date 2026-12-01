@@ -56,10 +56,17 @@ const input = {
 }
 type Row = Record<string, unknown>
 type Call = { sql: string; values?: readonly unknown[] }
+const storedTurnExpiry = new Date(owner.leaseExpiresAt.getTime() + 15_000)
+const oldRootExpiry = new Date(now.getTime() - 15_000)
+const idleRoot = { status: "waiting_for_user", leaseOwner: null, leaseExpiresAt: null }
+const expiredRoot = { status: "running", leaseOwner: "old-owner", leaseExpiresAt: oldRootExpiry }
+const isRebind = ({ sql }: Call) => sql.includes('"leaseOwner"=turn."leaseOwnerId"')
+const isWrite = ({ sql }: Call) => /(?:^|\n)\s*(INSERT INTO|UPDATE) "/.test(sql)
 
 function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, options: {
   pause?: boolean; planningRoot?: boolean; rootInterrupted?: boolean; leaseActive?: boolean; sessionStatus?: string; applicationTaskRows?: number; applicationFillerRows?: number; source?: string; executionMode?: string | null
-  approvedFill?: { rootWaiting?: boolean; rootExpired?: boolean; stop?: boolean; failTurnWrite?: boolean }
+  approvedFill?: { root?: { status: string; leaseOwner: string | null; leaseExpiresAt: Date | null }; missingRoot?: boolean
+    linkedRootId?: string | null; stop?: boolean; lateBlock?: "pause" | "stop" | "lease expiry" | "root tuple"; failTurnWrite?: boolean }
 } = {}) {
   const calls: Call[] = []
   const events = new Map<string, Row>()
@@ -75,10 +82,15 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
   }))
   let sequence = 10n
   let turn: Row = { id: owner.turnId, status: "in_progress", finalResponse: null, source: options.source ?? "user", executionMode: options.executionMode ?? null,
+    rootTaskId: options.approvedFill?.linkedRootId === undefined ? owner.rootTaskId : options.approvedFill.linkedRootId,
+    revision: 7, leaseExpiresAt: storedTurnExpiry,
     ...(currentTurnInput === undefined ? {} : { input: currentTurnInput }) }
-  let root: Row = { id: owner.taskId, status: options.approvedFill?.rootWaiting ? "waiting_for_user" : "running",
-    leaseOwner: options.approvedFill?.rootWaiting ? null : owner.ownerId, attemptCount: 1, result: null, interruptRequestedAt: options.rootInterrupted ? now : null,
+  let root: Row = { id: owner.taskId, ...(options.approvedFill ? options.approvedFill.root ?? idleRoot
+    : { status: "running", leaseOwner: owner.ownerId, leaseExpiresAt: owner.leaseExpiresAt }),
+    attemptCount: 1, result: null, interruptRequestedAt: options.rootInterrupted ? now : null,
     allowedActions: options.planningRoot ? ["agent.plan"] : [] }
+  const canRebind = () => ((root.status === "waiting" || root.status === "waiting_for_user") && root.leaseOwner === null && root.leaseExpiresAt === null)
+    || (root.status === "running" && typeof root.leaseOwner === "string" && root.leaseExpiresAt instanceof Date && root.leaseExpiresAt <= now)
   const tables = [events, outboxes, items, steps]
   let snapshot: { tables: Map<string, Row>[]; turn: Row; root: Row; sequence: bigint } | undefined
   const client = {
@@ -99,9 +111,23 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
       if (sql.includes("AS transaction_id")) return { rows: [{ transaction_id: "100" }], rowCount: 1 }
       if (sql.includes("pg_advisory_xact_lock")) return { rows: [], rowCount: 1 }
       if (options.approvedFill && sql.includes('AS "checkedAt"')) {
-        const blocked = options.pause || options.rootInterrupted || options.approvedFill.rootExpired || options.approvedFill.stop || turn.status !== "in_progress"
-        const id = sql.startsWith('SELECT session."id"') ? owner.sessionId : owner.turnId
-        return { rows: blocked ? [] : [{ id, checkedAt: now }], rowCount: blocked ? 0 : 1 }
+        const blocked = options.pause || options.rootInterrupted || options.approvedFill.stop || turn.status !== "in_progress"
+        const beforeRebind = sql.includes('SELECT root."id", wall_clock."at"')
+        const validRoot = beforeRebind ? canRebind() : root.status === "running" && root.leaseOwner === owner.ownerId
+          && root.leaseExpiresAt instanceof Date && root.leaseExpiresAt > now
+        return { rows: !blocked && validRoot ? [beforeRebind ? { ...root, checkedAt: now } : { id: owner.turnId, checkedAt: now }] : [] }
+      }
+      if (options.approvedFill && sql.includes('"leaseOwner"=turn."leaseOwnerId"')) {
+        const lateBlock = options.approvedFill.lateBlock
+        const blocked = (lateBlock === "stop" && sql.includes('WHERE "idempotencyKey"=$8'))
+          || (lateBlock === "pause" && sql.includes(`pause_request."type" = 'session.pause_requested'`))
+          || (lateBlock === "lease expiry" && sql.includes('turn."leaseExpiresAt" > wall_clock."at"'))
+          || (lateBlock === "root tuple" && sql.includes('root."leaseExpiresAt" IS NOT DISTINCT FROM $11'))
+        const exact = values?.[3] === root.id && values?.[4] === owner.ownerId && values?.[5] === owner.leaseVersion
+          && values?.[8] === root.status && values?.[9] === root.leaseOwner && values?.[10] === root.leaseExpiresAt && values?.[11] === turn.revision
+        if (blocked || !canRebind() || !exact) return { rows: [], rowCount: 0 }
+        root = { ...root, status: "running", leaseOwner: owner.ownerId, leaseExpiresAt: turn.leaseExpiresAt }
+        return { rows: [{ id: root.id, leaseOwner: root.leaseOwner, attemptCount: root.attemptCount }], rowCount: 1 }
       }
       if (options.approvedFill && sql.includes("current_setting")) return { rows: [{ xid8: "100", userId: owner.userId }], rowCount: 1 }
       if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "100" }], rowCount: 1 }
@@ -121,6 +147,7 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
       }
       if (sql.includes('FROM "agent_turns" AS turn')) {
         if (values?.[0] !== owner.turnId || values[1] !== owner.sessionId || values[2] !== owner.userId || values[5] !== owner.taskId) return { rows: [], rowCount: 0 }
+        if (options.approvedFill && turn.rootTaskId !== values[5]) return { rows: [], rowCount: 0 }
         if (options.leaseActive === false) return { rows: [], rowCount: 0 }
         if (turn.status === "completed") return { rows: [{ ...turn }], rowCount: 1 }
         if (values[3] !== owner.ownerId || values[4] !== owner.leaseVersion) return { rows: [], rowCount: 0 }
@@ -128,6 +155,7 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
       }
       if (sql.includes('FROM "sub_agent_tasks"')) {
         if (values?.[0] !== owner.taskId || values[1] !== owner.sessionId || values[2] !== owner.turnId) return { rows: [], rowCount: 0 }
+        if (options.approvedFill?.missingRoot) return { rows: [], rowCount: 0 }
         return { rows: [{ ...root }], rowCount: 1 }
       }
       if (sql.includes('FROM "agent_steps" AS step')) {
@@ -266,7 +294,7 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
         return { rows: row ? [{ ...row }] : [], rowCount: row ? 1 : 0 }
       }
       if (sql.includes('UPDATE "sub_agent_tasks"')) {
-        root = { ...root, status: "completed", result: JSON.parse(String(values?.[0])), leaseOwner: null }
+        root = { ...root, status: "completed", result: JSON.parse(String(values?.[0])), leaseOwner: null, leaseExpiresAt: null }
         return { rows: [], rowCount: 1 }
       }
       if (sql.includes('UPDATE "agent_turns"')) {
@@ -318,14 +346,25 @@ async function prepareApprovedCommit(
 }
 
 describe("completion-only approved Fill transaction", () => {
-  it.each([approvedProof, submittedIntentProof])("commits the $state Step and exact terminal receipt under the existing owner locks", async proof => {
-    const { fake, candidate, options } = await prepareApprovedCommit({}, proof)
+  it.each([
+    { proof: approvedProof, original: idleRoot, label: "waiting-for-user before intent" },
+    { proof: submittedIntentProof, original: { ...idleRoot, status: "waiting" }, label: "waiting after intent" },
+    { proof: submittedIntentProof, original: expiredRoot, label: "expired previous Root owner" },
+  ])("rebinds the $label and commits its exact terminal receipt under the existing locks", async ({ proof, original }) => {
+    const { fake, candidate, options } = await prepareApprovedCommit({ approvedFill: { root: original } }, proof)
+    readApprovedProof.mockImplementation(async () => {
+      fake.calls.push({ sql: "APPROVED_PROOF" })
+      if (readApprovedProof.mock.calls.length === 1) expect(fake.state.root).toMatchObject(original)
+      return proof
+    })
     let receipt: Parameters<typeof sessionTerminalAdmissionKindFor>[0] | undefined
     const guard = vi.fn<TurnEngineTerminalGuard>(async (client, _input, admission) => {
       expect(client).toBe(fake.client)
       expect(admission && sessionTerminalAdmissionKindFor(admission, client, owner)).toBe("approved_fill")
       receipt = admission
       expect(fake.steps.size).toBe(0)
+      expect(fake.state.root).toMatchObject({ id: owner.rootTaskId, status: "running", leaseOwner: owner.ownerId,
+        leaseExpiresAt: storedTurnExpiry, attemptCount: 1, allowedActions: [] })
       fake.calls.push({ sql: "GRAPH_GUARD" })
       return { ok: true }
     })
@@ -337,12 +376,20 @@ describe("completion-only approved Fill transaction", () => {
       fake.calls.findIndex(({ sql }) => sql.includes('FROM "agent_sessions" WHERE') && sql.includes("FOR UPDATE")),
       fake.calls.findIndex(({ sql }) => sql.includes('FROM "agent_turns" AS turn') && sql.includes("FOR UPDATE")),
       fake.calls.findIndex(({ sql }) => sql.includes('FROM "sub_agent_tasks"') && sql.includes("FOR UPDATE")),
+      fake.calls.findIndex(({ sql }) => sql === "APPROVED_PROOF"),
+      fake.calls.findIndex(isRebind),
       fake.calls.findIndex(({ sql }) => sql === "GRAPH_GUARD"),
       fake.calls.findIndex(({ sql }) => sql.startsWith('INSERT INTO "agent_steps"')),
       fake.calls.findIndex(({ sql }) => sql.startsWith('INSERT INTO "agent_items"')),
     ]
     expect(index[0]).toBeGreaterThan(1)
     expect(index.every((value, i) => i === 0 || value > index[i - 1]!)).toBe(true)
+    const rebind = fake.calls.find(isRebind)!
+    expect(rebind.sql).toContain('"leaseExpiresAt"=turn."leaseExpiresAt"')
+    expect(rebind.sql).toContain('root."attemptCount"=1')
+    expect(rebind.sql).toContain('root."leaseOwner" IS NOT DISTINCT FROM $10 AND root."leaseExpiresAt" IS NOT DISTINCT FROM $11')
+    expect(rebind.values?.slice(8)).toEqual([original.status, original.leaseOwner, original.leaseExpiresAt, proof.turnRevision])
+    expect(fake.calls.some(({ sql }) => sql.includes('INSERT INTO "sub_agent_tasks"'))).toBe(false)
     expect(readApprovedProof).toHaveBeenCalledTimes(2)
     expect(readApprovedProof).toHaveBeenLastCalledWith(fake.client, { lease: approvedLease, rootTaskId: owner.rootTaskId, now })
     expect(fake.steps.get(candidate.stepId)).toMatchObject({ status: "completed", consumedInputIds: [], inputTokens: 0, outputTokens: 0 })
@@ -358,8 +405,27 @@ describe("completion-only approved Fill transaction", () => {
     await expect(commitTurnTerminal(fake.pool, { ...candidate, now: new Date(now.getTime() + 100) }, guard, options)).resolves.toEqual(written)
     expect(readApprovedProof).not.toHaveBeenCalled()
     expect(guard).toHaveBeenCalledOnce()
-    expect(fake.calls.slice(replayStart).some(({ sql }) => /^(INSERT|UPDATE) /.test(sql))).toBe(false)
+    expect(fake.calls.slice(replayStart).some(isWrite)).toBe(false)
     expect(fake.steps.size).toBe(1)
+    expect(fake.calls.filter(isRebind)).toHaveLength(1)
+  })
+
+  it("passes the newly bound Root owner to the terminal steering guard and rolls back if steering is unresolved", async () => {
+    const { fake, candidate, options } = await prepareApprovedCommit({ planningRoot: true, approvedFill: { root: expiredRoot } })
+    const guard = vi.fn<TurnEngineTerminalGuard>(async () => ({ ok: true }))
+    terminalSteeringReadMock.mockImplementationOnce(async (client, scope, admission) => {
+      expect(client).toBe(fake.client)
+      expect(scope).toMatchObject({ rootTaskId: owner.rootTaskId, parentLeaseOwner: owner.ownerId, parentAttemptCount: 1 })
+      expect(sessionTerminalAdmissionKindFor(admission, client, scope)).toBe("approved_fill")
+      expect(fake.state.root).toMatchObject({ status: "running", leaseOwner: owner.ownerId, allowedActions: ["agent.plan"] })
+      return { unresolvedInputs: [{ id: "steer-1" }] }
+    })
+
+    await expect(commitTurnTerminal(fake.pool, candidate, guard, options)).rejects.toThrow("steering_reconciliation_pending")
+    expect(terminalSteeringReadMock).toHaveBeenCalledOnce()
+    expect(guard).not.toHaveBeenCalled()
+    expect(fake.state.root).toMatchObject(expiredRoot)
+    expect(fake.steps.size).toBe(0)
   })
 
   it("fails closed if a committed replay is missing a final event outbox", async () => {
@@ -370,49 +436,81 @@ describe("completion-only approved Fill transaction", () => {
     fake.outboxes.delete(key)
     fake.calls.length = 0
     await expect(commitTurnTerminal(fake.pool, candidate, guard, options)).rejects.toThrow("event outbox")
-    expect(fake.calls.some(({ sql }) => /^(INSERT|UPDATE) /.test(sql))).toBe(false)
+    expect(fake.calls.some(isWrite)).toBe(false)
     expect(fake.outboxes.has(key)).toBe(false)
   })
 
   it.each([
-    { label: "unrebound Root", fixture: { approvedFill: { rootWaiting: true } } },
-    { label: "expired Root", fixture: { approvedFill: { rootExpired: true } } },
+    { label: "live foreign Root", fixture: { approvedFill: { root: { ...expiredRoot, leaseExpiresAt: storedTurnExpiry } } } },
+    { label: "still-live same textual Root owner", fixture: { approvedFill: { root: { ...expiredRoot, leaseOwner: owner.ownerId, leaseExpiresAt: storedTurnExpiry } } } },
+    { label: "malformed waiting Root", fixture: { approvedFill: { root: { ...idleRoot, leaseOwner: "old-owner" } } } },
+    { label: "non-resumable Root status", fixture: { approvedFill: { root: { ...idleRoot, status: "retrying" } } } },
+    { label: "missing original Root", fixture: { approvedFill: { missingRoot: true } } },
+    { label: "cleared Turn Root link", fixture: { approvedFill: { linkedRootId: null } } },
+    { label: "repointed Turn Root link", fixture: { approvedFill: { linkedRootId: "another-root" } } },
     { label: "unresolved Pause", fixture: { pause: true } },
     { label: "persisted Stop", fixture: { approvedFill: { stop: true } } },
-  ])("rejects $label before admitting the guard or writing a Step", async ({ fixture }) => {
+  ])("rejects $label before the proof or any Root/Step write", async ({ fixture }) => {
     const { fake, candidate, options } = await prepareApprovedCommit(fixture)
     const guard = vi.fn<TurnEngineTerminalGuard>()
     await expect(commitTurnTerminal(fake.pool, candidate, guard, options)).rejects.toThrow()
     expect(readApprovedProof).not.toHaveBeenCalled()
     expect(guard).not.toHaveBeenCalled()
-    expect(fake.calls.some(({ sql }) => /^(INSERT|UPDATE) /.test(sql))).toBe(false)
+    expect(fake.calls.some(isWrite)).toBe(false)
     expect(fake.calls.at(-1)?.sql).toBe("ROLLBACK")
-    const admission = fake.calls.find(({ sql }) => sql.startsWith('SELECT session."id", clock_timestamp()'))
+    const admission = fake.calls.find(({ sql }) => sql.includes('SELECT root."id", wall_clock."at"'))
     if (admission) {
       expect(admission.sql).toContain(`pause_request."type" = 'session.pause_requested'`)
       expect(admission.sql).toContain(`stopped."type"='turn.interrupted'`)
-      expect(admission.sql).toContain('root."leaseExpiresAt" > clock_timestamp()')
+      expect(admission.sql).toContain('root."leaseExpiresAt" <= wall_clock."at"')
       expect(admission.values?.at(-1)).toBe(`agent-task-graph-stop:${owner.sessionId}:${owner.turnId}`)
     }
   })
 
+  it.each(["stop", "pause", "lease expiry", "root tuple"] as const)("rechecks %s at the CAS after the same approval proof", async lateBlock => {
+    const { fake, candidate, options } = await prepareApprovedCommit({ approvedFill: { lateBlock } })
+    const before = fake.state.root
+    const guard = vi.fn<TurnEngineTerminalGuard>()
+    await expect(commitTurnTerminal(fake.pool, candidate, guard, options)).rejects.toBeInstanceOf(SessionPauseRequestedError)
+    expect(readApprovedProof).toHaveBeenCalledOnce()
+    expect(fake.calls.filter(isRebind)).toHaveLength(1)
+    expect(fake.calls.filter(isWrite)).toEqual(fake.calls.filter(isRebind))
+    expect(guard).not.toHaveBeenCalled()
+    expect(fake.calls.at(-1)?.sql).toBe("ROLLBACK")
+    expect(fake.state.root).toEqual(before)
+  })
+
+  it("keeps a waiting Root unclaimable by the ordinary terminal path", async () => {
+    const { fake, candidate } = await prepareApprovedCommit()
+    const guard = vi.fn<TurnEngineTerminalGuard>()
+    await expect(commitTurnTerminal(fake.pool, candidate, guard)).rejects.toThrow("root task root-1 fence")
+    expect(guard).not.toHaveBeenCalled()
+    expect(fake.calls.some(isWrite)).toBe(false)
+    expect(fake.calls.some(({ sql }) => sql.includes("AS lock_acquired"))).toBe(false)
+  })
+
   it("denies an unreadable proof before admission and material drift after the graph guard", async () => {
     const { fake, candidate, options } = await prepareApprovedCommit()
+    const before = fake.state.root
     const guard = vi.fn<TurnEngineTerminalGuard>(async () => ({ ok: true }))
     readApprovedProof.mockResolvedValueOnce(null)
     await expect(commitTurnTerminal(fake.pool, candidate, guard, options)).rejects.toBeInstanceOf(SessionPauseRequestedError)
     expect(guard).not.toHaveBeenCalled()
+    expect(fake.calls.some(isWrite)).toBe(false)
     readApprovedProof.mockResolvedValueOnce(approvedProof).mockResolvedValueOnce({ ...approvedProof, materialHash: "another" })
     await expect(commitTurnTerminal(fake.pool, candidate, guard, options)).rejects.toThrow("approved_application_fill_terminal_step_conflict")
     expect(guard).toHaveBeenCalledOnce()
-    expect(fake.calls.some(({ sql }) => /^(INSERT|UPDATE) /.test(sql))).toBe(false)
+    expect(fake.calls.filter(isWrite)).toEqual(fake.calls.filter(isRebind))
+    expect(fake.state.root).toEqual(before)
   })
 
   it("checks graph finalization before Step writes and rolls back a later terminal write failure", async () => {
-    const { fake, candidate, options } = await prepareApprovedCommit({ approvedFill: { failTurnWrite: true } })
+    const { fake, candidate, options } = await prepareApprovedCommit({ approvedFill: { failTurnWrite: true, root: expiredRoot } })
+    const original = fake.state.root
     const guard = vi.fn<TurnEngineTerminalGuard>(async () => ({ ok: false, blocker: "denied", feedback: "changed graph" }))
     await expect(commitTurnTerminal(fake.pool, candidate, guard, options)).rejects.toThrow("denied")
-    expect(fake.calls.some(({ sql }) => /^(INSERT|UPDATE) /.test(sql))).toBe(false)
+    expect(fake.calls.filter(isWrite)).toEqual(fake.calls.filter(isRebind))
+    expect(fake.state.root).toEqual(original)
     const before = structuredClone({ events: fake.events, outboxes: fake.outboxes })
     guard.mockResolvedValueOnce({ ok: true })
     await expect(commitTurnTerminal(fake.pool, candidate, guard, options)).rejects.toThrow(`turn ${owner.turnId} completion`)
@@ -422,7 +520,7 @@ describe("completion-only approved Fill transaction", () => {
     expect(fake.items.size).toBe(0)
     expect(fake.events).toEqual(before.events)
     expect(fake.outboxes).toEqual(before.outboxes)
-    expect(fake.state.root.status).toBe("running")
+    expect(fake.state.root).toEqual(original)
     expect(fake.state.turn.status).toBe("in_progress")
   })
 
