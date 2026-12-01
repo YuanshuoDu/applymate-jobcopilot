@@ -71,18 +71,19 @@ describe('current Root wait selection', () => {
     expect(select({ turns: [turn, { ...turn, id: 'turn-other', status: 'in_progress' }] })).toBeNull()
   })
 
-  it.each([
-    [{ ...root, status: 'running' }],
-    [{ ...root, status: 'completed' }],
-    [{ ...root, hasResult: true }],
-    [{ ...root, role: 'scout' }],
-    [{ ...root, taskType: 'scout' }],
-    [{ ...root, parentTaskId: 'other-parent' }],
-    [{ ...root, rootTaskId: 'different-root' }],
-    [{ ...root, sessionId: 'session-foreign' }],
-    [child],
-  ])('does not select when the only Root row is not an exact current waiting orchestrator: %j', tasks => {
-    expect(select({ tasks })).toBeNull()
+  const nonCanonicalRootRows: SupervisorTaskSummary[] = [
+    { ...root, status: 'running' },
+    { ...root, status: 'completed' },
+    { ...root, hasResult: true },
+    { ...root, role: 'scout' },
+    { ...root, taskType: 'scout' },
+    { ...root, parentTaskId: 'other-parent' },
+    { ...root, rootTaskId: 'different-root' },
+    { ...root, sessionId: 'session-foreign' },
+    child,
+  ]
+  it.each(nonCanonicalRootRows)('does not select when the only Root row is not an exact current waiting orchestrator: %j', task => {
+    expect(select({ tasks: [task] })).toBeNull()
   })
 
   it('rejects duplicate Roots, a foreign same-Turn task, and a Root missing from the visible tree', () => {
