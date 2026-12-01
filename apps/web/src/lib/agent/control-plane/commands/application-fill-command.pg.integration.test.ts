@@ -280,6 +280,8 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
       const observer = observerClient
       await worker.query("BEGIN")
       await worker.query("SELECT set_config($1, $2, true)", ["app.user_id", workerFirst.userId])
+      const workerPid = Number((await worker.query("SELECT pg_backend_pid() AS pid")).rows[0]?.pid)
+      if (!Number.isSafeInteger(workerPid) || workerPid <= 0) throw new Error("Legacy outcome writer PID is unavailable")
       const outcome = (async () => {
         const result = await persistLegacyApplicationTaskOutcome(worker as unknown as Parameters<typeof persistLegacyApplicationTaskOutcome>[0], {
           applicationTaskId: workerFirst.taskId, userId: workerFirst.userId, jobId: workerFirst.jobId,
@@ -304,9 +306,9 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
       bindingAttemptPromise = bindingAttempt
       let blocked = false
       for (let attempt = 0; attempt < 200; attempt++) {
-        const state = await observer.query(`SELECT pid FROM pg_stat_activity
-          WHERE wait_event_type = 'Lock' AND query ILIKE '%agent_sessions%' AND query ILIKE '%FOR UPDATE%'
-            AND application_name = $1`, [applicationName])
+        const state = await observer.query(`SELECT waiting.pid FROM pg_stat_activity AS waiting
+          WHERE waiting.wait_event_type = 'Lock' AND waiting.query ILIKE '%pg_advisory_xact_lock%'
+            AND waiting.application_name = $1 AND $2 = ANY(pg_blocking_pids(waiting.pid))`, [applicationName, workerPid])
         if (state.rows.length > 0) {
           blocked = true
           break
