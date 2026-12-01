@@ -58,8 +58,8 @@ function normalizedList(value: unknown, minimum: number): readonly string[] {
   } catch { throw safeError() }
   const normalized: string[] = []
   for (const item of entries) {
-    if (!text(item) || item.length > 160) throw safeError()
-    normalized.push(item)
+    if (typeof item !== "string" || !item.trim() || item.includes("\0") || item.length > 160) throw safeError()
+    normalized.push(item.trim())
   }
   return normalized
 }
@@ -188,9 +188,9 @@ async function containingRun(client: Queryable, input: RootTaskHistoryEligibleIn
   const row = result.rows[0]!, oldest = rowCursor(row, "oldestXid8", "oldestTurnId", "oldestTerminalEventId", "oldestWitnessEventId")
   const newest = rowCursor(row, "newestXid8", "newestTurnId", "newestTerminalEventId", "newestWitnessEventId")
   const endpointMatches = (side: "oldest" | "newest", bound: RootTaskHistoryEligibleCursor | undefined) => {
-    const stored = rowCursor(row, `${side}CandidateXid8`, `${side}CandidateTurnId`, `${side}CandidateTerminalEventId`, `${side}CandidateWitnessEventId`)
-    return !!bound && !!stored && row[`${side}EndpointCandidateId`] === row[`${side}CandidateId`]
-      && row[`${side}CandidateUserId`] === input.userId
+    const stored = rowCursor(row, `${side}CandidateXid8`, `${side}CandidateTurnId`, `${side}CandidateTerminalEventId`, `${side}CandidateWitnessEventId`), id = row[`${side}CandidateId`]
+    return typeof id === "string" && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
+      && row[`${side}EndpointCandidateId`] === id && !!bound && !!stored && row[`${side}CandidateUserId`] === input.userId
       && row[`${side}CandidateSemanticsVersion`] === input.semanticsVersion && row[`${side}CandidateScopeKey`] === input.scopeKey
       && row[`${side}CandidateSessionId`] === input.currentSessionId && compareTuple(stored, bound) === 0
   }

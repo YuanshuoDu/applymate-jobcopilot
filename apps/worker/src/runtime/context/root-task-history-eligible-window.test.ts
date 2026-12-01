@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { describe, expect, it, vi } from "vitest"
 import {
   ROOT_TASK_HISTORY_ELIGIBLE_PAGE_SIZE,
@@ -49,12 +50,13 @@ type Run = { sessionId: string; newest: RootTaskHistoryEligibleCursor; oldest: R
   newestCandidateId: string; oldestCandidateId: string; newestEndpoint: RootTaskHistoryEligibleCandidate; oldestEndpoint: RootTaskHistoryEligibleCandidate }
 function maximalRuns(rows: readonly RootTaskHistoryEligibleCandidate[]): Run[] {
   const sorted = [...rows].sort((a, b) => compareNewest(tuple(a), tuple(b))), result: Run[] = []
+  const candidateIds = new Map(sorted.map((row, index) => [row, String(index + 1)]))
   for (let index = 0; index < sorted.length;) {
     const sessionId = sorted[index]!.sessionId, first = index
     while (index + 1 < sorted.length && sorted[index + 1]!.sessionId === sessionId) index++
     const newestEndpoint = sorted[first]!, oldestEndpoint = sorted[index]!
     result.push({ sessionId, newest: tuple(newestEndpoint), oldest: tuple(oldestEndpoint), isCertified: true,
-      newestCandidateId: `id-${newestEndpoint.turnId}`, oldestCandidateId: `id-${oldestEndpoint.turnId}`,
+      newestCandidateId: candidateIds.get(newestEndpoint)!, oldestCandidateId: candidateIds.get(oldestEndpoint)!,
       newestEndpoint, oldestEndpoint })
     index++
   }
@@ -62,7 +64,7 @@ function maximalRuns(rows: readonly RootTaskHistoryEligibleCandidate[]): Run[] {
 }
 
 function fakeClient(rows: readonly RootTaskHistoryEligibleCandidate[], options: {
-  run?: (row: Run) => Run; noRuns?: boolean; candidate?: RootTaskHistoryEligibleCandidate; serverEncoding?: string
+  run?: (row: Run) => Run; noRuns?: boolean; candidate?: RootTaskHistoryEligibleCandidate; serverEncoding?: string; missingEndpointIds?: boolean
 } = {}) {
   const sorted = [...rows].sort((a, b) => compareNewest(tuple(a), tuple(b)))
   const runs = maximalRuns(sorted), calls: Array<{ sql: string; values: readonly unknown[] }> = []
@@ -76,8 +78,10 @@ function fakeClient(rows: readonly RootTaskHistoryEligibleCandidate[], options: 
       const run = options.run ? options.run(found) : found
       return { rows: [{ userId: input.userId, semanticsVersion: input.semanticsVersion, scopeKey,
         sessionId: run.sessionId, isCertified: run.isCertified,
-        newestCandidateId: run.newestCandidateId, oldestCandidateId: run.oldestCandidateId,
-        newestEndpointCandidateId: found.newestCandidateId, oldestEndpointCandidateId: found.oldestCandidateId,
+        newestCandidateId: options.missingEndpointIds ? undefined : run.newestCandidateId,
+        oldestCandidateId: options.missingEndpointIds ? undefined : run.oldestCandidateId,
+        newestEndpointCandidateId: options.missingEndpointIds ? undefined : found.newestCandidateId,
+        oldestEndpointCandidateId: options.missingEndpointIds ? undefined : found.oldestCandidateId,
         newestCandidateUserId: found.newestEndpoint.userId, oldestCandidateUserId: found.oldestEndpoint.userId,
         newestCandidateSemanticsVersion: input.semanticsVersion, oldestCandidateSemanticsVersion: input.semanticsVersion,
         newestCandidateScopeKey: scopeKey, oldestCandidateScopeKey: scopeKey,
@@ -136,6 +140,21 @@ describe("root-task-history-eligible-window", () => {
     expect(() => rootTaskHistoryEligibleScopeKey({ ...base, canonicalOrigin: '["automation", "none", 2]' })).toThrow("root_task_history_eligible_window_invalid")
   })
 
+  it("preserves legacy Unicode trimming and the 160 UTF-16-unit criteria bound", () => {
+    const long = "工".repeat(100), roles = `\u3000${long}\u3000`, locations = `\u00a0${long}\u00a0`
+    const base = { ...scope, canonicalOrigin: JSON.stringify(["automation", "none"]),
+      scheduledCriteria: { targetRoles: [roles], targetLocations: [locations], minScore: 70 } }
+    expect(Buffer.byteLength(roles, "utf8")).toBeGreaterThan(256)
+    expect(rootTaskHistoryEligibleScopeKey(base)).toBe(createHash("sha256").update(JSON.stringify([
+      "agent-harness.v2.root-task-history-eligible-ordinary-scope.v1", scope.semanticsVersion, scope.objectiveDigest,
+      base.canonicalOrigin, [[long], [long], 70],
+    ])).digest("hex"))
+    expect(() => rootTaskHistoryEligibleScopeKey({ ...base,
+      scheduledCriteria: { ...base.scheduledCriteria, targetRoles: ["工".repeat(161)] } })).toThrow("root_task_history_eligible_window_invalid")
+    expect(() => rootTaskHistoryEligibleScopeKey({ ...base,
+      scheduledCriteria: { ...base.scheduledCriteria, targetLocations: ["\0"] } })).toThrow("root_task_history_eligible_window_invalid")
+  })
+
   it("skips only certified containing runs after the exact global candidate seek", async () => {
     const rows = manyCandidates(), { client, calls } = fakeClient(rows)
     const result = await readRootTaskHistoryEligibleWindow(client, input)
@@ -181,13 +200,15 @@ describe("root-task-history-eligible-window", () => {
       const bad = fakeClient([current], { run: mutate })
       await expect(readRootTaskHistoryEligiblePage(bad.client, input, 1)).rejects.toThrow("root_task_history_eligible_window_invalid")
     }
+    const missingIds = fakeClient([current], { missingEndpointIds: true })
+    await expect(readRootTaskHistoryEligiblePage(missingIds.client, input, 1)).rejects.toThrow("root_task_history_eligible_window_invalid")
   })
 
   it("caps repeated current-Session run seeks even if a directory is malformed", async () => {
     let candidateIndex = 0
     const query = vi.fn(async (sql: string) => {
       if (sql.includes("WITH nearest AS MATERIALIZED")) {
-        const xid8 = String(9001 - candidateIndex), endpointId = `id-${xid8}`
+        const xid8 = String(9001 - candidateIndex), endpointId = xid8
         return { rows: [{ userId: input.userId, semanticsVersion: input.semanticsVersion, scopeKey,
           sessionId: input.currentSessionId, isCertified: true,
           newestCandidateId: endpointId, oldestCandidateId: endpointId,
