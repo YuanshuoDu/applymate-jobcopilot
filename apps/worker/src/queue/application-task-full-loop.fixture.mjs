@@ -289,14 +289,16 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
   const { Pool } = await import("pg")
   const pool = new Pool({ connectionString: databaseUrl, max: 8 })
   const noOpProjection = { start: async () => undefined, finish: async () => undefined }
-  const [{ createCanonicalTurnRuntime }, { createOptionalProductionChildExecutor }, { startProductionAgentRuntime },
+  const [{ createCanonicalTurnRuntime }, { loadCanonicalTurnState }, { loadApplicationFillPreparation },
+    { createMultipartRuntimeObserver, armMultipartRuntimeObservation, armMultipartFinalGate }, { createOptionalProductionChildExecutor }, { startProductionAgentRuntime },
     { startProductionWorkerRuntime }, { resolveProductionAgentFlags }, taskGraphCommandPortModule,
     taskGraphTemplatesModule, queue, outbox, { withCloakContext, closeAllSlots }, redis, reviewedOutbox] = await Promise.all([
-    import("../runtime/canonical-turn-runtime.ts"), import("../runtime/subagents/production-child-runtime.ts"),
+    import("../runtime/canonical-turn-runtime.ts"), import("../runtime/canonical-turn-state.ts"),
+    import("../runtime/application-fill-preparation.ts"), import("./application-task-full-loop.multipart-runtime-observation.fixture.mjs"),
+    import("../runtime/subagents/production-child-runtime.ts"),
     import("./production-bootstrap.ts"), import("./production-worker-runtime.ts"), import("../runtime/production-agent-flags.ts"),
     import("../runtime/subagents/pg-task-graph-command-port.ts"), import("../runtime/subagents/task-graph-templates.ts"),
-    import("./apply-queue.ts"), import("./application-submit-outbox.ts"), import("../cloak/pool.js"), import("../redis.ts"),
-    import("./reviewed-fill-handoff-outbox.ts"),
+    import("./apply-queue.ts"), import("./application-submit-outbox.ts"), import("../cloak/pool.js"), import("../redis.ts"), import("./reviewed-fill-handoff-outbox.ts"),
   ])
   if (reviewedPreIntent && !await queue.applyQueue.isPaused()) throw new Error("reviewed_pre_intent_queue_not_paused")
   const approvedFillTerminalAdmission = reviewedPreIntent
@@ -312,7 +314,9 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
     settleUnknown: async () => undefined,
   })
   let bootstrap
-  const multipartGate = reviewedSubmit ? reviewedMultipartFinalGate(userId, say) : undefined
+  const multipartGate = reviewedSubmit ? reviewedMultipartFinalGate(userId, say) : undefined,
+    observer = createMultipartRuntimeObserver(reviewedSubmit, userId, say, createCanonicalTurnRuntime,
+      loadCanonicalTurnState, loadApplicationFillPreparation)
   await withCloakContext(userId, async page => {
     const response = await page.goto("https://boards.greenhouse.io/example/jobs/1")
     if (response?.status() !== 200) throw new Error("application_task_full_loop_browser_warmup_http_status_unexpected")
@@ -323,7 +327,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
     createOptionalProductionChildExecutor: options => traceApplicationFillExecutor(options.enabled
       ? createOptionalProductionChildExecutor({ ...options, authorizeUsage, modelRuntimeFactory: ({ task }) => reviewedChildModel(task, pool, userId),
         ...(stageObserver ? { applicationFillStageObserver: stageObserver } : {}) }) : undefined),
-    createCanonicalTurnRuntime: (runtimePool, productionOptions) => createCanonicalTurnRuntime(runtimePool, {
+    createCanonicalTurnRuntime: (runtimePool, productionOptions) => observer.factory(runtimePool, {
       ...productionOptions, ...taskGraphTemplatesModule.taskGraphRuntimeOptions(taskGraphCommandPort),
       modelRuntimeFactory: ({ state }) => state.goal === REVIEWED_SOURCE_GOAL ? reviewedPlanModel() : fixtureModel({ beforeFinalResponse: multipartGate?.beforeFinalResponse }), authorizeUsage,
     }),
@@ -397,11 +401,10 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
       resolve(true)
       return
     }
+    armMultipartRuntimeObservation(commands, observer.observation, say)
     if (commands.includes("release-reviewed-multipart-final")) multipartGate?.release()
     if (commands.includes("shutdown")) { multipartGate?.release(); process.stdin.pause(); resolve(false); return }
-    const armPrefix = "arm-reviewed-multipart-final "
-    const arm = commands.find(command => command.startsWith(armPrefix))
-    if (arm) multipartGate?.arm(arm.slice(armPrefix.length))
+    armMultipartFinalGate(commands, multipartGate)
     if (multipartGate?.holding && commands.includes("start-reviewed-multipart-apply") && !applyWorker.isRunning()) startApplyWorker()
     if (!reviewedWakeups && commands.includes("start-reviewed-wakeups")) {
       reviewedWakeups = import("../runtime/wakeup/consumer.ts").then(({ startAgentWakeupConsumer }) => {
