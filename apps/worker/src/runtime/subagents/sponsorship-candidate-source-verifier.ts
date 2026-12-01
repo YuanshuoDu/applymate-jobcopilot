@@ -207,7 +207,8 @@ export async function readSponsorshipReviewerSourceWithClient(client: Queryable,
   jobId: string): Promise<Readonly<{ job: Row; scoutResultDigest: string; sourceReceiptDigest: string; materialDigest: string }> | undefined> {
   const resolved = await resolveCandidates(client, task, [jobId]), selected = resolved?.[0]
   return selected?.status === "verified"
-    ? { ...selected.source, scoutResultDigest: selected.scoutResultDigest, sourceReceiptDigest: selected.receiptDigest }
+    ? { ...selected.source, materialDigest: `sha256:${selected.source.materialDigest}`,
+      scoutResultDigest: selected.scoutResultDigest, sourceReceiptDigest: selected.receiptDigest }
     : undefined
 }
 

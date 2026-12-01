@@ -55,7 +55,7 @@ describe("canonical sponsorship candidate source verifier", () => {
     const f = runtime()
     const source = await readSponsorshipReviewerSourceWithClient(f.client, task, jobId)
 
-    expect(source).toEqual({ job, materialDigest: jobSourceMaterialDigest(job), scoutResultDigest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+    expect(source).toEqual({ job, materialDigest: `sha256:${jobSourceMaterialDigest(job)}`, scoutResultDigest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
       sourceReceiptDigest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/) })
     expect(source?.job.description).toBe(job.description)
     expect(source?.job.description).not.toBe("redacted archived listing")
@@ -76,6 +76,19 @@ describe("canonical sponsorship candidate source verifier", () => {
       rootTaskId: task.rootTaskId, parentTaskId: task.parentTaskId, role: task.role, taskType: task.taskType,
       status: task.status, attemptCount: 2, context: task.context, result: task.result } })
     await expect(readSponsorshipReviewerSourceWithClient(changed.client, task, jobId)).rejects.toThrow("sponsorship_task_scope_invalid")
+  })
+
+  it.each(["inline", "archived"] as const)("returns one prefixed digest for %s Reviewer source receipts", async kind => {
+    const f = runtime()
+    const output = kind === "inline" ? { job } : { $ref: "tool-result-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      sizeBytes: 16_384, sha256: "a".repeat(64) }
+    mocks.load.mockResolvedValueOnce({ ...receiptSet, items: [callItem, resultItem(output)] })
+
+    const source = await readSponsorshipReviewerSourceWithClient(f.client, task, jobId)
+
+    expect(source?.materialDigest).toBe(`sha256:${jobSourceMaterialDigest(job)}`)
+    expect(source?.scoutResultDigest).toMatch(/^sha256:[a-f0-9]{64}$/)
+    expect(source?.sourceReceiptDigest).toMatch(/^sha256:[a-f0-9]{64}$/)
   })
 
   it("keeps bounded archived resolution in candidate order and gives ordinary callers only inconclusive excerpts", async () => {
