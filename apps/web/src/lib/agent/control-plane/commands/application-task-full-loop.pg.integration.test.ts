@@ -490,6 +490,42 @@ async function stopFixture(child: Child | undefined): Promise<void> {
   if (child.exitCode !== 0) throw new Error(`Fixture exited with nonzero status; child=${JSON.stringify(childSummary(child))}`)
 }
 
+const REVIEWED_PRE_INTENT_SHUTDOWN = [
+  ["wakeups_close", "REVIEWED_PRE_INTENT_WAKEUPS_CLOSED"],
+  ["submit_publisher_close", "REVIEWED_PRE_INTENT_SUBMIT_PUBLISHER_CLOSED"],
+  ["runtime_close", "REVIEWED_PRE_INTENT_PRODUCERS_STOPPED"],
+  ["resources_close", "REVIEWED_PRE_INTENT_WORKER_DRAINED"],
+] as const
+type ReviewedPreIntentShutdownFailure = (typeof REVIEWED_PRE_INTENT_SHUTDOWN)[number][0] | "worker_exit"
+
+async function stopReviewedPreIntentFixture(child: Child): Promise<ReviewedPreIntentShutdownFailure | null> {
+  const input = child.stdin
+  const deadlineAt = Date.now() + 30_000
+  let stage: ReviewedPreIntentShutdownFailure = "worker_exit"
+  let inputFailed = false
+  try {
+    if (!input || input.destroyed || input.writableEnded || exited(child)) return stage
+    input.on("error", () => { inputFailed = true })
+    input.write("quiesce-reviewed-pre-intent\n")
+    for (const [nextStage, marker] of REVIEWED_PRE_INTENT_SHUTDOWN) {
+      stage = nextStage
+      await waitLine(child, marker, deadlineAt - Date.now())
+    }
+    stage = "worker_exit"
+    if (inputFailed || input.destroyed || input.writableEnded || exited(child)) return stage
+    input.end()
+    if (!await waitExit(child, Math.max(0, deadlineAt - Date.now()))) return stage
+    return child.exitCode === 0 && !inputFailed ? null : stage
+  } catch {
+    return stage
+  } finally {
+    if (!exited(child)) {
+      child.kill("SIGKILL")
+      await waitExit(child, 1_000)
+    }
+  }
+}
+
 async function signedBearer(userId: string): Promise<string> {
   return new SignJWT({ authVersion: 1 }).setProtectedHeader({ alg: "HS256" })
     .setIssuer(EXTENSION_TOKEN_ISSUER).setAudience(EXTENSION_TOKEN_AUDIENCE)
@@ -1119,6 +1155,7 @@ async function startReviewedSource(label: "positive" | "denied" | "multipart" | 
   const candidate = label === "multipart" ? multipartCandidate : label === "pre-intent" ? preIntentCandidate : undefined
   const { userId, id: resumeId } = await seedCandidate(candidate)
   if (!worker || exited(worker)) {
+    if (label === "pre-intent") throw new Error("reviewed_pre_intent_worker_inactive")
     worker = spawnFixture("worker")
     await waitLine(worker, "WORKER_READY", 90_000)
   }
@@ -1639,7 +1676,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     expect((await requestFixtureStats()).submitCount).toBe(1)
   }, 300_000)
 
-  async function witnessReviewedFill(label: "positive" | "multipart" | "pre-intent", cleanup: (callback: () => Promise<void>) => void) {
+  async function witnessReviewedFill(label: "positive" | "multipart" | "pre-intent", cleanup?: (callback: () => Promise<void>) => void) {
     const bridgeOffset = reviewedBridgeAttempts.length
     const scenario = await startReviewedSource(label)
     const proof = await readReviewedSourceProof(scenario)
@@ -1649,7 +1686,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     if (!turnQueue) throw new Error("reviewed_turn_queue_unavailable")
     const reviewedWorker = worker, reviewedStdin = reviewedWorker?.stdin
     if (!reviewedWorker || !reviewedStdin) throw new Error("reviewed_worker_command_unavailable")
-    cleanup(async () => {
+    cleanup?.(async () => {
       if (exited(reviewedWorker)) return
       reviewedStdin.write("stop-reviewed-wakeups\n")
       await waitLine(reviewedWorker, "REVIEWED_WAKEUP_CONSUMER_CLOSED")
@@ -2031,16 +2068,19 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const firstScope = reviewedScopes.length
     let fill: ReviewedFillWitness | undefined
     let approvalRequest: Promise<number | "route_error"> | undefined
-    let closeWakeups: (() => Promise<void>) | undefined
+    let preIntentWorker: Child | undefined
+    let submissionBaseline: FixtureStats | undefined
     let release = () => {}
     let restoreSpy = () => {}
     let witnessFailed = false
     const submitGate = new Promise<void>(resolve => { release = resolve })
     try {
-      const preIntentWorker = spawnFixture("reviewed-pre-intent-worker")
-      worker = preIntentWorker
-      await waitLine(preIntentWorker, "WORKER_READY", 90_000)
-      fill = await witnessReviewedFill("pre-intent", stop => { closeWakeups = stop })
+      submissionBaseline = await requestFixtureStats()
+      const reviewedWorker = spawnFixture("reviewed-pre-intent-worker")
+      preIntentWorker = reviewedWorker
+      worker = reviewedWorker
+      await waitLine(reviewedWorker, "WORKER_READY", 90_000)
+      fill = await witnessReviewedFill("pre-intent")
       const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, fillerTaskId, fillerAttemptCount } = fill
       const pending = await pollReviewed("reviewed_pre_intent_waiting_fill_missing", () => testDb.agentTurn.findFirst({
         where: { id: fillTurnId, userId, sessionId, status: "waiting_for_approval", leaseOwnerId: null, leaseExpiresAt: null },
@@ -2074,7 +2114,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(receipt.status).toBe(200)
       const nonce = jsonString(await jsonResponse(receipt), "receiptNonce")
       if (!nonce) throw new Error("reviewed_pre_intent_submit_nonce_unavailable")
-      if (exited(preIntentWorker)) throw new Error("reviewed_pre_intent_worker_inactive")
+      if (exited(reviewedWorker)) throw new Error("reviewed_pre_intent_worker_inactive")
 
       const queueApplication = autoApply.queueAutonomousApplication
       let parkedCalls = 0
@@ -2083,6 +2123,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           && input.jobId === jobId && input.approvalId === approvalId && !input.replayOnly) {
           parkedCalls += 1
           await submitGate
+          if (!exited(reviewedWorker)) throw new Error("reviewed_pre_intent_worker_still_active")
         }
         return queueApplication(input)
       })
@@ -2108,15 +2149,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       witnessFailed = true
       throw error
     } finally {
-      let cleanupStage = "publisher"
+      let cleanupStage = "worker_exit"
+      let shutdownFailure: ReviewedPreIntentShutdownFailure | null = null
       let cleanupFailure: string | undefined
       let status: number | "route_error" | undefined
       try {
         try {
-          const publisherFixture = worker
-          await stopFixture(publisherFixture)
-          if (publisherFixture && publisherFixture.exitCode !== 0) throw new Error("reviewed_pre_intent_publisher_shutdown_unconfirmed")
-          await closeWakeups?.()
+          if (preIntentWorker) {
+            shutdownFailure = await stopReviewedPreIntentFixture(preIntentWorker)
+            if (!exited(preIntentWorker)) throw new Error("reviewed_pre_intent_worker_still_active")
+          }
         } finally {
           release()
           try {
@@ -2136,11 +2178,20 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           throw new Error("reviewed_pre_intent_cleanup_scope_invalid")
         }
         if (scope) await clearReviewedPreIntentWork(queue, scope, fill)
+        cleanupStage = "submission_requests"
+        const stats = await requestFixtureStats()
+        if (!submissionBaseline || stats.submitCount !== submissionBaseline.submitCount || stats.reviewedSubmitCount !== 0
+          || stats.reviewedReceiverRequestCount !== 0 || stats.deniedBrowserWriteCount !== submissionBaseline.deniedBrowserWriteCount
+          || stats.blocked.length !== 0) throw new Error("reviewed_pre_intent_submit_request_unverified")
+        if (status !== undefined && status !== 200) {
+          cleanupStage = "approval_release"
+          throw new Error("reviewed_pre_intent_submit_release_unconfirmed")
+        }
+        if (shutdownFailure) throw new Error("reviewed_pre_intent_quiescence_unconfirmed")
         cleanupStage = "dequeue"
         if (!wasPaused) await queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 20_000)
-        if (status !== undefined && status !== 200) cleanupFailure = "reviewed_pre_intent_submit_release_failed: " + status
       } catch {
-        cleanupFailure = "reviewed_pre_intent_cleanup_" + cleanupStage + "_failed"
+        cleanupFailure = "reviewed_pre_intent_cleanup_" + (shutdownFailure ?? cleanupStage) + "_failed"
       }
       if (cleanupFailure) {
         if (!witnessFailed) throw new Error(cleanupFailure)

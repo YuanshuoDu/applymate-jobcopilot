@@ -1,4 +1,5 @@
 import { createServer as createHttpsServer } from "node:https"
+import { closeFullLoopFixtureWorker } from "./application-task-full-loop.pre-intent-shutdown.fixture.mjs"
 import { createServer as createHttpServer, request as createHttpRequest } from "node:http"
 import { connect as connectTcp } from "node:net"
 import { createHash } from "node:crypto"
@@ -386,13 +387,18 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
   let buffer = ""
   // The approval wakeup consumer belongs to the reviewed witness window.
   let reviewedWakeups, closedReviewedWakeups
-  await new Promise(resolve => process.stdin.on("data", chunk => {
+  const quiescenceRequested = await new Promise(resolve => process.stdin.on("data", function onWorkerCommand(chunk) {
     buffer += chunk
     const lines = buffer.split("\n")
     buffer = lines.pop() ?? ""
     const commands = lines.map(line => line.trim())
+    if (reviewedPreIntent && commands.includes("quiesce-reviewed-pre-intent")) {
+      process.stdin.off("data", onWorkerCommand)
+      resolve(true)
+      return
+    }
     if (commands.includes("release-reviewed-multipart-final")) multipartGate?.release()
-    if (commands.includes("shutdown")) { multipartGate?.release(); process.stdin.pause(); resolve(); return }
+    if (commands.includes("shutdown")) { multipartGate?.release(); process.stdin.pause(); resolve(false); return }
     const armPrefix = "arm-reviewed-multipart-final "
     const arm = commands.find(command => command.startsWith(armPrefix))
     if (arm) multipartGate?.arm(arm.slice(armPrefix.length))
@@ -411,17 +417,11 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
       })
     }
   }))
-  if (closedReviewedWakeups) await closedReviewedWakeups
-  else await (await reviewedWakeups)?.close()
-  await publisher.close()
-  await bootstrap?.close()
-  await applyWorker.close()
-  await queue.applyQueue.close()
-  await closeAllSlots()
-  const { getPool } = await import("../db/apply-results.ts")
-  await getPool().end()
-  await pool.end()
-  await redis.closeSharedRedisConnections()
+  await closeFullLoopFixtureWorker({
+    quiescenceRequested, reviewedWakeups, closedReviewedWakeups, publisher, bootstrap,
+    applyWorker, applyQueue: queue.applyQueue, closeAllSlots, pool, redis,
+    loadApplyResultsPool: async () => (await import("../db/apply-results.ts")).getPool(),
+  })
 }
 
 if (mode === "site") await startSite()
