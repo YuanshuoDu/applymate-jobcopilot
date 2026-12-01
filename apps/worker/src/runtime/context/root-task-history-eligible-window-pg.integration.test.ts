@@ -226,7 +226,7 @@ function planProjection(value: unknown): { indexes: string[]; nodeTypes: string[
   const root = (parsed[0] as { Plan?: PlanNode }).Plan
   if (!root || typeof root !== "object") throw new Error("eligible_history_plan_invalid")
   const allowedIndexes = new Set(["agent_root_history_eligible_candidates_pkey", "agent_root_history_eligible_candidate_tuple_key",
-    "agent_root_history_eligible_candidates_order_idx", "agent_root_history_session_runs_lookup_idx",
+    "agent_root_history_eligible_candidate_generation_key", "agent_root_history_eligible_candidates_order_idx", "agent_root_history_session_runs_lookup_idx",
     "agent_root_history_eligible_witness_horizon_idx"])
   const allowedAliases = new Set(["candidate", "run", "newest", "oldest"])
   const label = (value: string | undefined, allowed: ReadonlySet<string>) => value && allowed.has(value) ? value : "other"
@@ -308,7 +308,8 @@ describePg("root task eligible history window on disposable PostgreSQL", () => {
       const endpointScans = runPlanFacts.indexScans.filter(scan => scan.alias === "newest" || scan.alias === "oldest")
       expect(endpointScans).toHaveLength(2)
       expect(endpointScans.map(scan => scan.alias).sort()).toEqual(["newest", "oldest"])
-      expect(endpointScans.every(scan => scan.index === "agent_root_history_eligible_candidates_pkey"
+      expect(endpointScans.every(scan => (scan.index === "agent_root_history_eligible_candidates_pkey"
+        || scan.index === "agent_root_history_eligible_candidate_generation_key")
         && scan.candidateIdBound && scan.rows === 1 && scan.loops === 1 && scan.removedByFilter === 0)).toBe(true)
       expect(runPlanFacts.nodeTypes).toContain("Limit")
       expect(runPlanFacts.nodeTypes.some(node => node === "Seq Scan" || node === "Sort")).toBe(false)
