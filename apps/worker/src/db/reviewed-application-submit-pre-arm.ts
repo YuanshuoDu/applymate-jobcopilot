@@ -6,15 +6,20 @@ import {
 } from "@jobcopilot/shared"
 import { APPLICATION_SUBMISSION_STOP_STAGES, applicationSubmissionStopEventId } from "@jobcopilot/shared/application-submission-stop-protocol"
 import type { Pool, PoolClient } from "pg"
+import type { AgentApproval } from "@jobcopilot/agent-protocol"
 import { withExactAttemptFence } from "../queue/application-submit-fence.js"
 import { createPgApprovalStore } from "../runtime/approval/pg-store.js"
 import { hasNormallyCompletedApplicationSubmissionTurnWithClient, hasExpectedApplicationSubmissionStartMarkerWithClient } from "./reviewed-application-submit-turn-state.js"
 import type { ApplicationSubmissionStartScope } from "./application-task-state.js"
-import { readReviewedApplicationSubmitMaterial, readReviewedApplicationSubmitSelection } from "./reviewed-application-submit-material.js"
+import {
+  readCompletedFillSubmitReservationScope, readReviewedApplicationSubmitMaterial, readReviewedApplicationSubmitSelection,
+  type CompletedFillSubmitReservationBinding, type ReviewedApplicationSubmitMaterial,
+} from "./reviewed-application-submit-material.js"
 import { acquireSourceMaterialFence } from "./source-material-fence.js"
 
 export type ApprovedReviewedSubmissionObservation = Readonly<{ kind: "approved_reviewed_unreserved" }>
 export type QueuedReviewedSubmissionReadiness = Readonly<{ kind: "ready" | "not_ready" | "unavailable" }>
+type UnreservedReviewedAuthority = Readonly<{ approval: AgentApproval; material: ReviewedApplicationSubmitMaterial }>
 const APPROVED_REVIEWED_UNRESERVED: ApprovedReviewedSubmissionObservation = Object.freeze({ kind: "approved_reviewed_unreserved" })
 const READY: QueuedReviewedSubmissionReadiness = Object.freeze({ kind: "ready" })
 const NOT_READY: QueuedReviewedSubmissionReadiness = Object.freeze({ kind: "not_ready" })
@@ -33,7 +38,8 @@ export async function inspectQueuedReviewedSubmissionReadiness(
       const selection = await readReviewedApplicationSubmitSelection(client, scope)
       if (!sameSelection(hint, selection) || selection.kind !== "selected") return UNAVAILABLE
       const queued = await readQueuedOwnerState(client, scope)
-      if (!queued || !await hasUnreservedReviewedAuthority(pool, client, scope, selection, true)) return UNAVAILABLE
+      if (!queued || await hasSubmissionAttempt(client, scope)
+        || !isFresh(await readUnreservedReviewedAuthority(pool, client, scope, selection.sourceTurnId, "queued"))) return UNAVAILABLE
       if (queued.turnStatus === "completed") {
         return await hasNormallyCompletedApplicationSubmissionTurnWithClient(client, scope) ? READY : UNAVAILABLE
       }
@@ -53,17 +59,25 @@ export async function inspectQueuedReviewedSubmissionReadiness(
   }
 }
 
-/** Existing post-claim pre-arm proof; its contract remains unchanged. */
+/** Post-claim observation. The private completed-Fill lane still requires a fresh proof at reservation. */
 export async function inspectApprovedReviewedSubmissionStart(
-  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope,
+  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, completedFillBinding?: CompletedFillSubmitReservationBinding,
 ): Promise<ApprovedReviewedSubmissionObservation | null> {
   if (!exactFillScope(scope)) return null
+  const completedFillScope = completedFillBinding === undefined ? undefined : readCompletedFillSubmitReservationScope(completedFillBinding, scope)
+  if (completedFillScope === null || (completedFillScope && (completedFillScope.workerTaskId !== scope.workerTaskId
+    || completedFillScope.executionId !== scope.executionId))) return null
   const hint = await readReviewedApplicationSubmitSelection(client, scope)
   if (hint.kind !== "selected") return null
   await acquireSourceMaterialFence(client, [scope.userId])
   const fenced = await withExactAttemptFence(client, scope, async () => {
     const selection = await readReviewedApplicationSubmitSelection(client, scope)
     if (!sameSelection(hint, selection) || selection.kind !== "selected") return null
+    if (completedFillScope) {
+      if (await hasSubmissionAttempt(client, completedFillScope)) return null
+      const authority = await readCompletedFillReservationAuthorityWithClient(pool, client, completedFillScope, selection.sourceTurnId)
+      return isFresh(authority) ? APPROVED_REVIEWED_UNRESERVED : null
+    }
     const session = await client.query<{ status: string }>(
       'SELECT "status" FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2', [scope.sessionId, scope.userId],
     )
@@ -81,42 +95,46 @@ export async function inspectApprovedReviewedSubmissionStart(
       || !["in_progress", "waiting_for_approval", "completed"].includes(turnStatus ?? "")
       || (sessionStatus === "completed" && turnStatus !== "completed")) return null
 
-    const task = await client.query<{ status: string; checkpoint: string; workerTaskId: string | null }>(
-      `SELECT "status", "checkpoint", "workerTaskId" FROM "application_tasks"
-       WHERE "id" = $1 AND "userId" = $2 AND "jobId" = $3 AND "sessionId" = $4
-         AND "fillTurnId" = $5 AND "fillTurnSessionId" = $4 AND "fillTurnUserId" = $2 LIMIT 2`,
-      [scope.applicationTaskId, scope.userId, scope.jobId, scope.sessionId, scope.fillTurnId],
-    )
-    if (task.rows.length !== 1 || task.rows[0]?.status !== "filling" || task.rows[0].checkpoint !== "browser_active"
-      || task.rows[0].workerTaskId !== scope.workerTaskId) return null
-    const job = await client.query<{ status: string; workflowState: string }>(
-      'SELECT "status", "workflowState" FROM "Job" WHERE "id" = $1 AND "userId" = $2', [scope.jobId, scope.userId],
-    )
-    if (job.rows.length !== 1 || job.rows[0]?.status !== "saved" || job.rows[0]?.workflowState !== "submitting") return null
-    if (!await hasUnreservedReviewedAuthority(pool, client, scope, selection, false)) return null
+    if (!await hasReviewedOwnerState(client, scope, "submitting") || await hasSubmissionAttempt(client, scope)
+      || !isFresh(await readUnreservedReviewedAuthority(pool, client, scope, selection.sourceTurnId, "active"))) return null
     return APPROVED_REVIEWED_UNRESERVED
   })
   return fenced.kind === "current" ? fenced.value : null
 }
 
-async function hasUnreservedReviewedAuthority(
-  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope,
-  selection: Extract<ReviewedApplicationFillSourceSelection, { kind: "selected" }>, requireOutbox: boolean,
-): Promise<boolean> {
-  const attempts = await client.query(`SELECT "id" FROM "submission_attempt" WHERE "receiptId" = $1 LIMIT 2 FOR UPDATE`, [scope.approvalId])
-  if (attempts.rows.length !== 0) return false
+/** Caller holds the source and exact attempt fences and has checked for an existing reservation. */
+export async function readCompletedFillReservationAuthorityWithClient(
+  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, sourceTurnId: string,
+): Promise<UnreservedReviewedAuthority | null> {
+  if (!await hasNormallyCompletedApplicationSubmissionTurnWithClient(client, scope)
+    || !await hasReviewedOwnerState(client, scope, "submitting")) return null
+  return readUnreservedReviewedAuthority(pool, client, scope, sourceTurnId, "completed")
+}
+
+async function hasSubmissionAttempt(client: PoolClient, scope: ApplicationSubmissionStartScope): Promise<boolean> {
+  const attempts = await client.query('SELECT "id" FROM "submission_attempt" WHERE "receiptId" = $1 LIMIT 2 FOR UPDATE', [scope.approvalId])
+  return attempts.rows.length !== 0
+}
+
+function isFresh(authority: UnreservedReviewedAuthority | null): boolean {
+  return !!authority && Date.parse(authority.approval.scope.expiresAt) > Date.now()
+}
+
+async function readUnreservedReviewedAuthority(
+  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, sourceTurnId: string, phase: "queued" | "active" | "completed",
+): Promise<UnreservedReviewedAuthority | null> {
   const approval = await createPgApprovalStore(pool, { userId: scope.userId }).inspectSubmissionInTransaction(client, scope.approvalId, scope)
   if (!approval || approval.status !== "approved" || approval.consumedAt !== null || approval.type !== "submit_application"
     || approval.scope.toolCallId !== `application-submit:${scope.applicationTaskId}`
-    || !await hasExactQueuedSubmissionIntent(client, approval.payload, scope)) return false
-  if (requireOutbox && !await hasExactQueuedSubmissionOutbox(client, scope)) return false
+    || !await hasExactQueuedSubmissionIntent(client, approval.payload, scope)) return null
+  if (phase !== "active" && !await hasExactQueuedSubmissionOutbox(client, scope)) return null
   const expiry = Date.parse(approval.scope.expiresAt), decided = Date.parse(approval.decidedAt ?? "")
-  if (!Number.isFinite(expiry) || !Number.isFinite(decided) || decided >= expiry || expiry <= Date.now()
-    || !await hasExpectedApplicationSubmissionStartMarkerWithClient(client, scope, "marker")) return false
+  if (!Number.isFinite(expiry) || !Number.isFinite(decided) || decided >= expiry
+    || (phase !== "completed" && expiry <= Date.now()) || !await hasExpectedApplicationSubmissionStartMarkerWithClient(client, scope, "marker")) return null
   const occupiedStart = await client.query<{ id: string }>(
     'SELECT "id" FROM "application_task_events" WHERE "id" = $1', [`evt_${scope.executionId}`],
   )
-  if (occupiedStart.rows.length !== 0) return false
+  if (occupiedStart.rows.length !== 0) return null
   const key = {
     sessionId: scope.sessionId, fillTurnId: scope.fillTurnId, applicationTaskId: scope.applicationTaskId,
     userId: scope.userId, jobId: scope.jobId, approvalId: scope.approvalId, receiptId: scope.approvalId,
@@ -124,12 +142,12 @@ async function hasUnreservedReviewedAuthority(
   }
   const stopIds = APPLICATION_SUBMISSION_STOP_STAGES.map(stage => applicationSubmissionStopEventId(key, stage))
   const stop = await client.query('SELECT "id" FROM "application_task_events" WHERE "id" = ANY($1::text[]) LIMIT 4', [stopIds])
-  if (stop.rows.length !== 0) return false
+  if (stop.rows.length !== 0) return null
   const material = await readReviewedApplicationSubmitMaterial({
-    client, identity: scope, sourceTurnId: selection.sourceTurnId, currentSource: true,
+    client, identity: scope, sourceTurnId, currentSource: true,
     approval: { ...approval.scope, payload: approval.payload },
   })
-  return !!material?.reviewedCoverLetter && material.artifactHash === approval.scope.resourceHash && expiry > Date.now()
+  return material?.reviewedCoverLetter && material.artifactHash === approval.scope.resourceHash ? { approval, material } : null
 }
 
 async function hasExactQueuedSubmissionIntent(client: PoolClient, payload: unknown, scope: ApplicationSubmissionStartScope): Promise<boolean> {
@@ -172,21 +190,28 @@ async function hasExactQueuedSubmissionOutbox(client: PoolClient, scope: Applica
     && !!submit && !!submitKeys && allowed.includes(submitKeys) && matchesApplyTaskSubmitPayload(submit, identity)
 }
 
-async function readQueuedOwnerState(client: PoolClient, scope: ApplicationSubmissionStartScope): Promise<{
-  sessionStatus: string; turnStatus: string; completedAt: Date | null
-} | null> {
+async function hasReviewedOwnerState(
+  client: PoolClient, scope: ApplicationSubmissionStartScope, workflowState: "queued" | "submitting",
+): Promise<boolean> {
+  const checkpoint = workflowState === "queued" ? "submission_authorized" : "browser_active"
   const task = await client.query<{ status: string; checkpoint: string; workerTaskId: string | null }>(
     `SELECT "status", "checkpoint", "workerTaskId" FROM "application_tasks"
      WHERE "id" = $1 AND "userId" = $2 AND "jobId" = $3 AND "sessionId" = $4
        AND "fillTurnId" = $5 AND "fillTurnSessionId" = $4 AND "fillTurnUserId" = $2 LIMIT 2`,
     [scope.applicationTaskId, scope.userId, scope.jobId, scope.sessionId, scope.fillTurnId],
   )
-  if (task.rows.length !== 1 || task.rows[0]?.status !== "filling" || task.rows[0].checkpoint !== "submission_authorized"
-    || task.rows[0].workerTaskId !== scope.workerTaskId) return null
+  if (task.rows.length !== 1 || task.rows[0]?.status !== "filling" || task.rows[0].checkpoint !== checkpoint
+    || task.rows[0].workerTaskId !== scope.workerTaskId) return false
   const job = await client.query<{ status: string; workflowState: string }>(
     'SELECT "status", "workflowState" FROM "Job" WHERE "id" = $1 AND "userId" = $2', [scope.jobId, scope.userId],
   )
-  if (job.rows.length !== 1 || job.rows[0]?.status !== "saved" || job.rows[0]?.workflowState !== "queued") return null
+  return job.rows.length === 1 && job.rows[0]?.status === "saved" && job.rows[0].workflowState === workflowState
+}
+
+async function readQueuedOwnerState(client: PoolClient, scope: ApplicationSubmissionStartScope): Promise<{
+  sessionStatus: string; turnStatus: string; completedAt: Date | null
+} | null> {
+  if (!await hasReviewedOwnerState(client, scope, "queued")) return null
   const state = await client.query<{ sessionStatus: string; turnStatus: string; completedAt: Date | null }>(
     `SELECT session."status" AS "sessionStatus", turn."status" AS "turnStatus", turn."completedAt"
      FROM "agent_sessions" AS session JOIN "agent_turns" AS turn

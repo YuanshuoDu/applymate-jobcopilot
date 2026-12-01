@@ -4,7 +4,10 @@ import type { PoolClient } from "pg"
 
 import { InMemoryArtifactToolStore } from "./artifact-tools.js"
 import { createApplicationSubmitTool, type SubmissionApprovalStore, type SubmissionAttemptStore } from "./application-submit-tool.js"
-import type { ApplicationTarget, SubmissionAttempt } from "../../db/application-submit-repo.js"
+import type { ApplicationTarget, ReviewedReservationOptions, SubmissionAttempt } from "../../db/application-submit-repo.js"
+import {
+  createCompletedFillSubmitReservationBinding, type CompletedFillSubmitReservationBinding,
+} from "../../db/reviewed-application-submit-material.js"
 import type { ApplicationSubmitIdentity } from "../../queue/application-submit-fence.js"
 import type { SubmissionRequestIntent } from "../../flows/submission-intent.js"
 
@@ -26,10 +29,10 @@ class Attempts implements SubmissionAttemptStore {
   readonly rows = new Map<string, SubmissionAttempt>()
   superseded = false
   audit: string[] = []
-  reviewedOptions: Array<{ readonly reviewedSubmissionReady: true } | undefined> = []
+  reviewedOptions: Array<ReviewedReservationOptions | undefined> = []
   reviewedCoverLetterForClaim: string | null = null
   forceReviewedClaim = false
-  async reserveAndConsume(attemptIdentity: ApplicationSubmitIdentity, authorize: (client: PoolClient, mode: "new" | "replay") => Promise<{ kind: "authorized"; artifactHash: string } | { kind: "fenced" }>, reviewed?: { readonly reviewedSubmissionReady: true }) {
+  async reserveAndConsume(attemptIdentity: ApplicationSubmitIdentity, authorize: (client: PoolClient, mode: "new" | "replay") => Promise<{ kind: "authorized"; artifactHash: string } | { kind: "fenced" }>, reviewed?: ReviewedReservationOptions) {
     this.reviewedOptions.push(reviewed)
     if (this.superseded) { this.audit.push("claim"); return { kind: "fenced" as const } }
     const existing = this.rows.get(attemptIdentity.approvalId)
@@ -63,7 +66,10 @@ function context(overrides: Record<string, unknown> = {}) {
   return { scope: { userId }, sessionId: identity.sessionId, turnId: identity.fillTurnId, stepId: "application.submit", taskId: identity.applicationTaskId, signal: new AbortController().signal, capabilities: ["submission"], reportProgress: vi.fn(), ...overrides }
 }
 function input(overrides: Record<string, unknown> = {}) { return { applicationTargetId: jobId, receiptId: identity.approvalId, constraintHash, ...overrides } }
-function harness(options: { resourceHash?: string; approvalError?: string; target?: ApplicationTarget | null; reviewedAdapter?: boolean } = {}) {
+function harness(options: {
+  resourceHash?: string; approvalError?: string; target?: ApplicationTarget | null; reviewedAdapter?: boolean
+  completedFillBinding?: CompletedFillSubmitReservationBinding
+} = {}) {
   const artifacts = new InMemoryArtifactToolStore()
   const base = artifacts.registerBase({ id: "artifact-a", type: "resume", jobId, userId, content: "verified resume" })
   const attempts = new Attempts()
@@ -81,7 +87,7 @@ function harness(options: { resourceHash?: string; approvalError?: string; targe
   const submitReviewed = vi.fn(async (_input: { reviewedCoverLetter: string; beforeSubmit: (intent?: SubmissionRequestIntent) => Promise<boolean> }) => ({ confirmationId: "reviewed-confirmation-1", postSubmitUrl: "https://jobs.example/confirmation" }))
   const tool = createApplicationSubmitTool({
     identity, targets: { findTarget: vi.fn(async () => options.target === undefined ? target() : options.target) }, attempts, approvals, artifacts, submit,
-    ...(options.reviewedAdapter ? { submitReviewed } : {}),
+    ...(options.reviewedAdapter ? { submitReviewed } : {}), completedFillBinding: options.completedFillBinding,
   })
   return { tool, attempts, approvals, artifacts, submit, submitReviewed, base }
 }
@@ -253,5 +259,83 @@ describe("application.submit typed tool", () => {
     tested.submit.mockRejectedValueOnce({ provider: "Greenhouse", statusCode: 422, message: "candidate secret" })
     await expect(tested.tool.execute(context(), input())).resolves.toMatchObject({ status: "failed", errorCode: "greenhouse_422", output: null })
     expect(tested.attempts.rows.get(identity.approvalId)).toMatchObject({ state: "failed", errorCode: "greenhouse_422" })
+  })
+})
+
+describe("private completed Fill typed submission", () => {
+  const fullScope = { ...identity, turnId: identity.fillTurnId, workerTaskId: "worker", executionId: "execution" }
+  const completedFillBinding = createCompletedFillSubmitReservationBinding(fullScope)
+
+  it("uses only the private reviewed provider and replays the original result without sending again", async () => {
+    const test = harness({ reviewedAdapter: true, completedFillBinding })
+    const artifactHash = test.base.hash.slice("sha256:".length)
+    const attempt: SubmissionAttempt = { id: "attempt-a", userId, jobId, receiptId: identity.approvalId, constraintHash, artifactHash,
+      state: "reserved", responseRef: null, errorCode: null, createdAt: new Date(), updatedAt: new Date() }
+    const reviewedCoverLetter = "Private reviewed cover letter"
+    const reserve = vi.spyOn(test.attempts, "reserveAndConsume")
+      .mockImplementationOnce(async (expected, authorize, reviewed) => {
+        expect(expected).toBe(identity)
+        expect(reviewed?.completedFillBinding).toBe(completedFillBinding)
+        expect(reviewed?.reviewedSubmissionReady).toBe(true)
+        await expect(authorize({} as PoolClient, "new")).resolves.toEqual({ kind: "fenced" })
+        test.attempts.rows.set(identity.approvalId, attempt)
+        return { kind: "reserved", attempt, artifactHash, reviewedCoverLetter }
+      })
+      .mockImplementationOnce(async (_identity, authorize) => {
+        await expect(authorize({} as PoolClient, "replay")).resolves.toEqual({ kind: "fenced" })
+        return { kind: "replay", attempt: test.attempts.rows.get(identity.approvalId)!, artifactHash }
+      })
+
+    await expect(test.tool.execute(context(), input())).resolves.toMatchObject({ status: "submitted", confirmationId: "reviewed-confirmation-1" })
+    await expect(test.tool.execute(context(), input())).resolves.toMatchObject({ status: "replayed", confirmationId: "reviewed-confirmation-1" })
+    expect(reserve).toHaveBeenCalledTimes(2)
+    expect(test.submitReviewed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ reviewedCoverLetter }))
+    expect(test.submit).not.toHaveBeenCalled()
+    expect(test.approvals.consumeSubmissionInTransaction).not.toHaveBeenCalled()
+    expect(test.approvals.inspectSubmissionInTransaction).not.toHaveBeenCalled()
+  })
+
+  it("keeps the legacy authorizer fenced when the staged reservation proof is unavailable", async () => {
+    const test = harness({ reviewedAdapter: true, completedFillBinding })
+    await expect(test.tool.execute(context(), input())).resolves.toMatchObject({ status: "failed", errorCode: "submission_attempt_fenced" })
+    expect(test.attempts.reviewedOptions[0]?.completedFillBinding).toBe(completedFillBinding)
+    expect(test.attempts.rows.size).toBe(0)
+    expect(test.approvals.consumeSubmissionInTransaction).not.toHaveBeenCalled()
+    expect(test.submit).not.toHaveBeenCalled()
+    expect(test.submitReviewed).not.toHaveBeenCalled()
+  })
+
+  it("rejects a reservation without reviewed material and never hands it to the legacy provider", async () => {
+    const test = harness({ reviewedAdapter: true, completedFillBinding })
+    const artifactHash = test.base.hash.slice("sha256:".length)
+    const attempt: SubmissionAttempt = { id: "attempt-a", userId, jobId, receiptId: identity.approvalId, constraintHash, artifactHash,
+      state: "reserved", responseRef: null, errorCode: null, createdAt: new Date(), updatedAt: new Date() }
+    vi.spyOn(test.attempts, "reserveAndConsume").mockImplementationOnce(async () => {
+      test.attempts.rows.set(identity.approvalId, attempt)
+      return { kind: "reserved", attempt, artifactHash }
+    })
+    await expect(test.tool.execute(context(), input())).resolves.toMatchObject({ status: "failed", errorCode: "reviewed_submission_invalid" })
+    expect(test.submit).not.toHaveBeenCalled()
+    expect(test.submitReviewed).not.toHaveBeenCalled()
+  })
+
+  it("rejects the binding in the public tool input", async () => {
+    const test = harness({ reviewedAdapter: true })
+    await expect(test.tool.execute(context(), input({ completedFillBinding })))
+      .resolves.toMatchObject({ status: "failed", errorCode: "invalid_input" })
+    expect(test.attempts.reviewedOptions).toEqual([])
+  })
+
+  it.each([
+    { completedFillBinding: {} as CompletedFillSubmitReservationBinding, reviewedAdapter: true, errorCode: "submission_scope_mismatch" },
+    { completedFillBinding: createCompletedFillSubmitReservationBinding({ ...fullScope, approvalId: "other-approval" }),
+      reviewedAdapter: true, errorCode: "submission_scope_mismatch" },
+    { completedFillBinding, reviewedAdapter: false, errorCode: "reviewed_submission_adapter_unavailable" },
+  ])("rejects an invalid server binding or unavailable reviewed adapter before reservation %#", async options => {
+    const test = harness(options)
+    await expect(test.tool.execute(context(), input())).resolves.toMatchObject({ status: "failed", errorCode: options.errorCode })
+    expect(test.attempts.reviewedOptions).toEqual([])
+    expect(test.submit).not.toHaveBeenCalled()
+    expect(test.submitReviewed).not.toHaveBeenCalled()
   })
 })

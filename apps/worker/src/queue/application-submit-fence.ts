@@ -98,6 +98,34 @@ export async function appendFencedSubmitAudit(client: PoolClient, identity: Appl
   )
 }
 
+/** The caller holds the exact attempt fence and commits this execution receipt. */
+export async function recordSubmissionExecutionSettledWithClient(
+  client: PoolClient, scope: ApplicationSubmissionExecution,
+): Promise<boolean> {
+  const result = await client.query(
+    `WITH starts AS (
+      SELECT 1 FROM "application_task_events" WHERE "taskId" = $1 AND "type" = 'submission_execution_started'
+        AND "actor" = 'worker' AND "data"->>'workerTaskId' = $2
+    )
+    INSERT INTO "application_task_events" ("id", "taskId", "type", "actor", "body", "data", "createdAt")
+    SELECT $10, $1, 'submission_execution_settled', 'worker', 'Submit execution settled',
+      jsonb_build_object('executionId', $3::text, 'workerTaskId', $2::text, 'applicationTaskId', $1::text, 'userId', $4::text,
+        'jobId', $5::text, 'sessionId', $6::text, 'fillTurnId', $7::text, 'approvalId', $8::text, 'constraintHash', $9::text), NOW()
+    WHERE (SELECT COUNT(*) FROM starts) = 1
+      AND EXISTS (SELECT 1 FROM "application_task_events" WHERE "taskId" = $1 AND "type" = 'submission_execution_started'
+        AND "actor" = 'worker' AND "data"->>'workerTaskId' = $2 AND "data"->>'executionId' = $3
+        AND "data"->>'applicationTaskId' = $1 AND "data"->>'userId' = $4 AND "data"->>'jobId' = $5
+        AND "data"->>'sessionId' = $6 AND "data"->>'fillTurnId' = $7 AND "data"->>'approvalId' = $8
+        AND "data"->>'constraintHash' = $9)
+      AND NOT EXISTS (SELECT 1 FROM "application_task_events" WHERE "taskId" = $1
+        AND "type" = 'submission_execution_settled' AND "actor" = 'worker' AND "data"->>'workerTaskId' = $2)
+    RETURNING "id"`,
+    [scope.applicationTaskId, scope.workerTaskId, scope.executionId, scope.userId, scope.jobId,
+      scope.sessionId, scope.fillTurnId, scope.approvalId, scope.constraintHash, `evt_${randomUUID()}`],
+  )
+  return result.rowCount === 1
+}
+
 /** Persist terminal proof only for the invocation that atomically wrote its start event. */
 export async function recordSubmissionExecutionSettled(pool: Pool, scope: ApplicationSubmissionExecution): Promise<boolean> {
   if (!validIdentity(scope) || !scope.workerTaskId.trim() || !scope.executionId.trim()) return false
@@ -108,30 +136,7 @@ export async function recordSubmissionExecutionSettled(pool: Pool, scope: Applic
   try {
     await client.query("BEGIN"); transactionOpen = true
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
-    const fenced = await withExactAttemptFence(client, scope, async () => {
-      const result = await client.query(
-        `WITH starts AS (
-          SELECT 1 FROM "application_task_events" WHERE "taskId" = $1 AND "type" = 'submission_execution_started'
-            AND "actor" = 'worker' AND "data"->>'workerTaskId' = $2
-        )
-        INSERT INTO "application_task_events" ("id", "taskId", "type", "actor", "body", "data", "createdAt")
-        SELECT $10, $1, 'submission_execution_settled', 'worker', 'Submit execution settled',
-          jsonb_build_object('executionId', $3::text, 'workerTaskId', $2::text, 'applicationTaskId', $1::text, 'userId', $4::text,
-            'jobId', $5::text, 'sessionId', $6::text, 'fillTurnId', $7::text, 'approvalId', $8::text, 'constraintHash', $9::text), NOW()
-        WHERE (SELECT COUNT(*) FROM starts) = 1
-          AND EXISTS (SELECT 1 FROM "application_task_events" WHERE "taskId" = $1 AND "type" = 'submission_execution_started'
-            AND "actor" = 'worker' AND "data"->>'workerTaskId' = $2 AND "data"->>'executionId' = $3
-            AND "data"->>'applicationTaskId' = $1 AND "data"->>'userId' = $4 AND "data"->>'jobId' = $5
-            AND "data"->>'sessionId' = $6 AND "data"->>'fillTurnId' = $7 AND "data"->>'approvalId' = $8
-            AND "data"->>'constraintHash' = $9)
-          AND NOT EXISTS (SELECT 1 FROM "application_task_events" WHERE "taskId" = $1
-            AND "type" = 'submission_execution_settled' AND "actor" = 'worker' AND "data"->>'workerTaskId' = $2)
-        RETURNING "id"`,
-        [scope.applicationTaskId, scope.workerTaskId, scope.executionId, scope.userId, scope.jobId,
-          scope.sessionId, scope.fillTurnId, scope.approvalId, scope.constraintHash, `evt_${randomUUID()}`],
-      )
-      return result.rowCount === 1
-    })
+    const fenced = await withExactAttemptFence(client, scope, () => recordSubmissionExecutionSettledWithClient(client, scope))
     if (fenced.kind === "superseded") await appendFencedSubmitAudit(client, scope, "submission_execution_settled")
     await client.query("COMMIT"); transactionOpen = false
     if (fenced.kind === "current") {

@@ -3,10 +3,14 @@ import type { Pool, PoolClient } from "pg"
 import type { ReviewedApplicationFillSourceSelection } from "@jobcopilot/shared"
 import { appendFencedSubmitAudit, lockApplicationSubmitFence, type ApplicationSubmitIdentity } from "../queue/application-submit-fence.js"
 import { createPgApprovalStore } from "../runtime/approval/pg-store.js"
+import type { ApplicationSubmissionStartScope } from "./application-task-state.js"
 import {
-  hasReviewedSubmissionEvidence, readReviewedApplicationSubmitMaterial, readReviewedApplicationSubmitSelection,
-  reviewedApplicationSubmitIsOpen, type ReviewedApplicationSubmitMaterial,
+  hasReviewedSubmissionEvidence, readCompletedFillSubmitReservationScope,
+  readReviewedApplicationSubmitMaterial, readReviewedApplicationSubmitSelection, reviewedApplicationSubmitIsOpen,
+  type CompletedFillSubmitReservationBinding, type ReviewedApplicationSubmitMaterial,
 } from "./reviewed-application-submit-material.js"
+import { readCompletedFillReservationAuthorityWithClient } from "./reviewed-application-submit-pre-arm.js"
+import { hasExpectedApplicationSubmissionStartMarkerWithClient } from "./reviewed-application-submit-turn-state.js"
 import { acquireSourceMaterialFence } from "./source-material-fence.js"
 
 export type SubmissionAttemptState = "reserved" | "submitted" | "failed"
@@ -20,7 +24,10 @@ export type SubmissionClaim =
   | { readonly kind: "reserved"; readonly attempt: SubmissionAttempt; readonly artifactHash: string; readonly reviewedCoverLetter?: string }
   | { readonly kind: "replay"; readonly attempt: SubmissionAttempt; readonly artifactHash: string }
   | { readonly kind: "fenced" }
-type ReviewedReservationOptions = Readonly<{ reviewedSubmissionReady: true }>
+export type ReviewedReservationOptions = Readonly<{
+  reviewedSubmissionReady: true
+  completedFillBinding?: CompletedFillSubmitReservationBinding
+}>
 export type SubmissionClaimAuthorizer = (client: PoolClient, mode: "new" | "replay") => Promise<SubmissionAuthorization>
 export type SubmissionAttemptWrite = { readonly kind: "updated"; readonly attempt: SubmissionAttempt } | { readonly kind: "fenced" }
 
@@ -77,14 +84,19 @@ function sameSelection(a: ReviewedApplicationFillSourceSelection, b: ReviewedApp
 
 async function authorizeReviewedSubmission(
   pool: Pool, client: PoolClient, identity: ApplicationSubmitIdentity, sourceTurnId: string, mode: "new" | "replay",
+  completedFillScope?: Readonly<ApplicationSubmissionStartScope>,
 ): Promise<ReviewedApplicationSubmitMaterial | null> {
   const issuing = mode === "new"
-  if (issuing && !await reviewedApplicationSubmitIsOpen(client, identity)) return null
+  if (issuing && !completedFillScope && !await reviewedApplicationSubmitIsOpen(client, identity)) return null
+  const completedFillAuthority = completedFillScope
+    ? await readCompletedFillReservationAuthorityWithClient(pool, client, completedFillScope, sourceTurnId)
+    : undefined
+  if (completedFillAuthority === null) return null
   const store = createPgApprovalStore(pool, { userId: identity.userId })
-  const receipt = await store.inspectSubmissionInTransaction(client, identity.approvalId, identity)
+  const receipt = completedFillAuthority?.approval ?? await store.inspectSubmissionInTransaction(client, identity.approvalId, identity)
   if (!receipt || receipt.scope.toolCallId !== `application-submit:${identity.applicationTaskId}`
     || (issuing ? receipt.status !== "approved" || receipt.consumedAt !== null : receipt.status !== "consumed" || !receipt.consumedAt)) return null
-  const material = await readReviewedApplicationSubmitMaterial({
+  const material = completedFillAuthority?.material ?? await readReviewedApplicationSubmitMaterial({
     client, identity, sourceTurnId,
     approval: { ...receipt.scope, payload: receipt.payload },
     currentSource: issuing,
@@ -110,9 +122,13 @@ export function createApplicationSubmitRepository(pool: Pool) {
     async reserveAndConsume(
       identity: ApplicationSubmitIdentity, authorize: SubmissionClaimAuthorizer, reviewed?: ReviewedReservationOptions,
     ): Promise<SubmissionClaim> {
+      const binding = reviewed?.completedFillBinding
+      const completedFillScope = binding === undefined ? undefined : readCompletedFillSubmitReservationScope(binding, identity)
+      if (completedFillScope === null || (completedFillScope && reviewed?.reviewedSubmissionReady !== true)) return { kind: "fenced" }
       try {
         return await withTransaction(pool, identity.userId, async client => {
           const hint = await readReviewedApplicationSubmitSelection(client, identity)
+          if (completedFillScope && hint.kind !== "selected") return { kind: "fenced" }
           if (hint.kind === "selected") await acquireSourceMaterialFence(client, [identity.userId])
           if (await lockApplicationSubmitFence(client, identity) === "superseded") {
             await appendFencedSubmitAudit(client, identity, "claim")
@@ -128,7 +144,9 @@ export function createApplicationSubmitRepository(pool: Pool) {
             const authorization = source.kind === "selected"
               ? await authorizeReviewedSubmission(pool, client, identity, source.sourceTurnId, "replay")
               : await authorize(client, "replay")
-            if (!authorization || ("kind" in authorization && authorization.kind === "fenced")) {
+            if (!authorization || ("kind" in authorization && authorization.kind === "fenced")
+              || (completedFillScope && existing.state === "submitted"
+                && !await hasExpectedApplicationSubmissionStartMarkerWithClient(client, completedFillScope, "boundary"))) {
               await appendFencedSubmitAudit(client, identity, "replay")
               return { kind: "fenced" }
             }
@@ -138,7 +156,7 @@ export function createApplicationSubmitRepository(pool: Pool) {
           // The two-argument caller still points at the legacy browser adapter.
           if (source.kind === "selected" && reviewed?.reviewedSubmissionReady !== true) return { kind: "fenced" }
           const authorization = source.kind === "selected"
-            ? await authorizeReviewedSubmission(pool, client, identity, source.sourceTurnId, "new")
+            ? await authorizeReviewedSubmission(pool, client, identity, source.sourceTurnId, "new", completedFillScope)
             : await authorize(client, "new")
           if (!authorization || ("kind" in authorization && authorization.kind === "fenced")) {
             await appendFencedSubmitAudit(client, identity, "claim")

@@ -6,31 +6,48 @@ import { applicationTaskStillActive } from "../db/application-task-state.js";
 import { evaluateUnattendedApplyControl } from "./unattended-apply-control.js";
 import { isApplicationSubmissionStopped } from "../runtime/interrupt/application-submission-probe.js";
 import { isValidSubmissionIntent, matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js";
-import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow, type ReviewedGreenhouseSubmitField } from "../flows/greenhouse-flow.js";
-import { readReviewedApplicationSubmitSelection } from "../db/reviewed-application-submit-material.js";
+import { runGreenhouseFlow, type ReviewedGreenhouseSubmitField } from "../flows/greenhouse-flow.js";
 import type { FlowType } from "../flows/index.js";
 import type { ApplyTask, HarnessResult } from "../harness/agent-harness.js";
 import type { Page } from "playwright-core";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { SUBMISSION_START_OBSERVATION_TIMEOUT_MS } from "./apply-job-finalization.js";
 import { createApplicationSubmissionRouteHandler, waitForSubmissionAcknowledgement, type ReviewedSubmissionRelease, type SubmissionRequestProtection } from "./application-submission-route-gate.js";
-import { isReviewedSubmissionReceipt, runApplyBrowserStrategy, runApplySubmitStrategy, type ReviewedBrowserSubmission, type ReviewedSubmissionReceipt } from "./apply-browser-strategy.js";
+import { isReviewedSubmissionReceipt, runApplyBrowserStrategy, runApplySubmitStrategy, runCompletedFillSubmitStrategy, type ReviewedBrowserSubmission, type ReviewedSubmissionReceipt } from "./apply-browser-strategy.js";
 import { persistApplyJobOutcome } from "./apply-job-outcomes.js";
-import { matchesReviewedGreenhouseSubmitRequest } from "./reviewed-greenhouse-submit-request.js";
+import {
+  prepareCompletedFillReviewedBrowser, prepareReviewedRequestVerification, readProtectedReviewedForm, readReviewedSubmissionRequirement,
+  UNVERIFIED_COMPLETED_FILL_BROWSER, validateCompletedFillBrowserOptions, type CompletedFillBrowserOptions, type CompletedFillBrowserResult,
+} from "./application-completed-fill-browser.js";
 export type ProtectReviewedSubmitTransport = (page: Page, intent: SubmissionRequestIntent, attemptToken: string) =>
   Promise<Readonly<{ release: ReviewedSubmissionRelease; observeReceipt(signal: AbortSignal): Promise<ReviewedSubmissionReceipt> }> | null>;
 
-export async function runApplyBrowserSession(
-  context: ApplyJobRunContext, protectReviewedTransport?: ProtectReviewedSubmitTransport,
-): Promise<void> {
+export async function runApplyBrowserSession(context: ApplyJobRunContext, protectReviewedTransport?: ProtectReviewedSubmitTransport): Promise<void> {
+  await runBrowserSession(context, protectReviewedTransport);
+}
+export async function runCompletedFillBrowserSession(context: ApplyJobRunContext, options: CompletedFillBrowserOptions): Promise<CompletedFillBrowserResult> {
+  try {
+    const staged = validateCompletedFillBrowserOptions(context, options);
+    if (!staged || !isAllowedAtsDestination(context.payload.applyUrl, "greenhouse", context.payload.applyUrl)
+      || await context.isQueuePaused() || await readReviewedSubmissionRequirement(context) !== "selected"
+      || !(await evaluateUnattendedApplyControl(getPool(), context.taskContext!.applyUrl, staged.scope.userId)).allowed) {
+      return UNVERIFIED_COMPLETED_FILL_BROWSER;
+    }
+    return await runBrowserSession(context, undefined, staged) ?? UNVERIFIED_COMPLETED_FILL_BROWSER;
+  } catch { return UNVERIFIED_COMPLETED_FILL_BROWSER; }
+}
+async function runBrowserSession(
+  context: ApplyJobRunContext, protectReviewedTransport?: ProtectReviewedSubmitTransport, staged?: CompletedFillBrowserOptions,
+): Promise<CompletedFillBrowserResult | void> {
   const { payload, state } = context;
   const { applicationTaskId, operation, userId, jobId, resumePath, coverLetterPath, dryRun } = payload;
   const taskContext = context.taskContext!;
-  await withCloakContext(userId, async (page) => {
+  return withCloakContext(userId, async (page) => {
     state.activePageCloseRef.current = async () => { await page.close(); };
     const submissionBrowserContext = page.context();
     state.activeSubmissionContextClose = async () => { await submissionBrowserContext.close(); };
     if (state.stopController.signal.aborted || state.turnStopped) {
+      if (staged) return UNVERIFIED_COMPLETED_FILL_BROWSER;
       await context.lifecycle!.closeActivePage();
       if (state.submissionClaimed) throw new Error("Agent turn was stopped before the application submission request started.");
       return;
@@ -39,6 +56,7 @@ export async function runApplyBrowserSession(
       getPool(),
       applicationTaskId, userId, jobId, operation === "submit" ? "submit" : "fill", context.submissionIdentity ?? undefined,
     )) {
+      if (staged) return UNVERIFIED_COMPLETED_FILL_BROWSER;
       if (state.approvedTurnScope && await isApplicationSubmissionStopped(
         getPool(), state.approvedTurnScope,
       )) {
@@ -48,9 +66,11 @@ export async function runApplyBrowserSession(
       return;
     }
 
+    if (staged && (state.stopController.signal.aborted || !taskContext.resumeTempPath)) return UNVERIFIED_COMPLETED_FILL_BROWSER;
     state.browserAttemptStarted = true;
-    console.log("[apply-worker] Navigating to " + taskContext.applyUrl + " (user=" + userId + ", job=" + jobId + ", dryRun=" + (dryRun ?? false) + ")");
+    if (!staged) console.log("[apply-worker] Navigating to " + taskContext.applyUrl + " (user=" + userId + ", job=" + jobId + ", dryRun=" + (dryRun ?? false) + ")");
     await page.goto(taskContext.applyUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
+    if (staged && page.url() !== taskContext.applyUrl) return UNVERIFIED_COMPLETED_FILL_BROWSER;
     if (!isAllowedAtsDestination(page.url(), state.flow, taskContext.applyUrl)) {
       throw new Error("Application page redirected outside the approved ATS origin.");
     }
@@ -64,7 +84,7 @@ export async function runApplyBrowserSession(
         return true;
       } catch (error: unknown) {
         state.challengeBoundary = "detection_error";
-        console.warn("[apply-worker] Challenge detection failed; requesting user takeover.", error);
+        if (!staged) console.warn("[apply-worker] Challenge detection failed; requesting user takeover.", error);
         return false;
       }
     };
@@ -73,7 +93,8 @@ export async function runApplyBrowserSession(
     const canSubmit = async (): Promise<boolean> => {
       if (submissionInterrupted() || !await challengeAllowsAction() || await context.isQueuePaused()) return false;
       if (!await applicationTaskStillActive(getPool(), applicationTaskId, userId, jobId, "submit", context.submissionIdentity ?? undefined)) {
-        if (state.approvedTurnScope) {
+        if (staged) state.submissionTaskInactive = true;
+        else if (state.approvedTurnScope) {
           try {
             if (await isApplicationSubmissionStopped(getPool(), state.approvedTurnScope)) await context.lifecycle!.interruptStoppedTurn();
             else state.submissionTaskInactive = true;
@@ -81,7 +102,7 @@ export async function runApplyBrowserSession(
         }
         return false;
       }
-      if (!isAllowedAtsDestination(page.url(), state.flow, taskContext.applyUrl)) return false;
+      if ((staged && page.url() !== taskContext.applyUrl) || !isAllowedAtsDestination(page.url(), state.flow, taskContext.applyUrl)) return false;
       return (await evaluateUnattendedApplyControl(getPool(), taskContext.applyUrl, userId)).allowed && !submissionInterrupted();
     };
     const canArm = () => !state.armedSubmissionIntent && !state.submissionCandidateSeen && !state.submissionRequestStarted;
@@ -115,7 +136,8 @@ export async function runApplyBrowserSession(
         if (!state.stopController.signal.aborted) {
           state.stopController.abort(new Error("The approved submission request did not start after the final approval gate."));
         }
-        void context.lifecycle!.closeActivePage();
+        if (staged) void page.close().catch(() => undefined);
+        else void context.lifecycle!.closeActivePage();
       }, SUBMISSION_START_OBSERVATION_TIMEOUT_MS);
       state.submissionFenceTimer.unref?.();
       return true;
@@ -123,16 +145,16 @@ export async function runApplyBrowserSession(
     const applyTask: ApplyTask = {
       jobId,
       applyUrl: taskContext.applyUrl,
-      persona: { ...taskContext.persona, coverLetter: taskContext.coverLetterText ?? "" },
+      persona: { ...taskContext.persona, coverLetter: staged ? "" : (taskContext.coverLetterText ?? "") },
       jobTitle: taskContext.jobTitle,
       jobCompany: taskContext.jobCompany,
       jobKeywords: taskContext.jobKeywords,
-      resumePath: taskContext.resumeTempPath ?? resumePath,
-      coverLetterPath,
+      resumePath: staged ? taskContext.resumeTempPath! : taskContext.resumeTempPath ?? resumePath,
+      coverLetterPath: staged ? undefined : coverLetterPath,
       dryRun: dryRun ?? false,
       allowSubmit: operation === "submit",
       confirmedAnswers: taskContext.confirmedAnswers,
-      ...(operation === "submit" ? {
+      ...(operation === "submit" && !staged ? {
         beforeSubmit: async (intent?: SubmissionRequestIntent): Promise<boolean> => {
           if (!isValidSubmissionIntent(intent) || !await canSubmit()) return false;
           if (!state.approvedTurnScope) return true;
@@ -142,6 +164,10 @@ export async function runApplyBrowserSession(
         },
       } : {}),
     };
+    if (staged) {
+      const prepared = await prepareCompletedFillReviewedBrowser(context, page, applyTask, staged, { canSubmit, installRoute, arm });
+      return prepared ? runCompletedFillSubmitStrategy(context, staged, prepared) : UNVERIFIED_COMPLETED_FILL_BROWSER;
+    }
     const runBrowserFlow = (typedSubmitGuard?: (intent?: SubmissionRequestIntent) => Promise<boolean>) =>
       runApplyBrowserStrategy(context, page, applyTask, challengeAllowsAction, typedSubmitGuard);
     const reviewedSelection = operation === "submit" ? await readReviewedSubmissionRequirement(context) : "absent";
@@ -182,22 +208,10 @@ export async function runApplyBrowserSession(
   });
 }
 
-async function readReviewedSubmissionRequirement(context: ApplyJobRunContext): Promise<"absent" | "selected" | "required"> {
-  const identity = context.submissionIdentity; if (!identity) return "required";
-  try {
-    const client = await getPool().connect();
-    try {
-      await client.query("BEGIN READ ONLY"); await client.query("SELECT set_config($1, $2, true)", ["app.user_id", identity.userId]);
-      const selection = await readReviewedApplicationSubmitSelection(client, identity);
-      return selection.kind === "absent" ? "absent" : selection.kind === "selected" ? "selected" : "required";
-    } finally { try { await client.query("ROLLBACK"); } catch {} client.release(); }
-  } catch { return "required"; }
-}
-
 async function prepareProtectedReviewedForm(page: Page, protect: ProtectReviewedSubmitTransport, attemptToken: string) {
   try {
-    const form = await prepareReviewedGreenhouseSubmitForm(page);
-    if (!form || new URL(form.intent.url).origin !== new URL(page.url()).origin || await page.evaluate(() => Boolean(navigator.serviceWorker?.controller))) return null;
+    const form = await readProtectedReviewedForm(page);
+    if (!form) return null;
     const transport = await protect(page, form.intent, attemptToken);
     if (typeof transport?.release !== "function" || typeof transport.observeReceipt !== "function") return null;
     let released = false;
@@ -213,23 +227,8 @@ async function prepareProtectedReviewedForm(page: Page, protect: ProtectReviewed
 export function prepareReviewedRequestProtection(text: string, release: ReviewedSubmissionRelease, attemptToken: string, afterFenceCommitted: () => void): {
   protection: SubmissionRequestProtection; bind(field: ReviewedGreenhouseSubmitField): boolean;
 } {
-  let bound: ReviewedGreenhouseSubmitField | null = null;
-  return {
-    bind(field) { if (bound) return false; bound = { ...field }; return true; },
-    protection: { kind: "reviewed-required", release, attemptToken, afterFenceCommitted, verify: async request => {
-      if (!bound) return false;
-      const headers = new Map<string, string>();
-      for (const { name, value } of await request.headersArray()) {
-        const key = name.toLowerCase();
-        if (key !== "content-type" && key !== "content-encoding" && key !== "content-length") continue;
-        if (headers.has(key)) return false;
-        headers.set(key, value);
-      }
-      const contentType = headers.get("content-type");
-      if (contentType?.split(";", 1)[0]?.trim().toLowerCase() !== bound.encoding) return false;
-      return matchesReviewedGreenhouseSubmitRequest({ method: request.method(), contentType, contentEncoding: headers.get("content-encoding"), contentLength: headers.get("content-length"), body: request.postDataBuffer() }, { fieldName: bound.fieldName, text });
-    } },
-  };
+  const { bind, verify } = prepareReviewedRequestVerification(text);
+  return { bind, protection: { kind: "reviewed-required", release, attemptToken, afterFenceCommitted, verify } };
 }
 
 export function isAllowedAtsDestination(rawUrl: string, flow: FlowType | null, approvedUrl: string): boolean {

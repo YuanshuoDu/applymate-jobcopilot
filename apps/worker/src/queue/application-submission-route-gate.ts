@@ -7,19 +7,16 @@ import { UNCONFIRMED_SUBMISSION_MESSAGE } from "../db/submission-guard.js";
 import { acquireApplicationSubmissionStartFence } from "../runtime/interrupt/application-submission-probe.js";
 import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
+import { runHeldSubmissionRoute, type HeldSubmissionRouteProtection } from "./application-submission-held-route.js";
 const ROUTE_CONTINUATION_ACK_TIMEOUT_MS = 8_000;
 
 /** Acknowledge only dispatch of this exact paused request through the protected single hop. */
 export type ReviewedSubmissionStartAck = Readonly<{ status: "started" | "not_started" | "uncertain"; attemptToken: string }>;
 export type ReviewedSubmissionRelease = (request: Request, signal: AbortSignal) => Promise<ReviewedSubmissionStartAck>;
-export type SubmissionRequestProtection =
+export type SubmissionRequestProtection = HeldSubmissionRouteProtection
   | Readonly<{ kind: "ordinary" }>
   | Readonly<{ kind: "reviewed-required"; release: ReviewedSubmissionRelease; verify: ((request: Request) => boolean | Promise<boolean>) | null; attemptToken: string; afterFenceCommitted?: () => void }>;
-export async function loadApprovedTurnScope(
-  identity: ApplicationSubmitIdentity,
-  executionId: string,
-  workerTaskId: string,
-): Promise<ApplicationSubmissionStartScope> {
+export async function loadApprovedTurnScope(identity: ApplicationSubmitIdentity, executionId: string, workerTaskId: string): Promise<ApplicationSubmissionStartScope> {
   const approval = await createPgApprovalStore(getPool(), { userId: identity.userId }).inspectSubmission(identity.approvalId, identity);
   const payload = approval.payload;
   if (
@@ -115,7 +112,16 @@ export function createApplicationSubmissionRouteHandler(
     state.submissionCandidateSeen = true;
     if (state.submissionFenceTimer) clearTimeout(state.submissionFenceTimer);
     state.submissionFenceTimer = null;
-    const work = (async () => {
+    const work = protection.kind === "reviewed-held"
+      ? Promise.resolve().then(() => runHeldSubmissionRoute(context, request, isNavigationRequest, protection, () => route.abort("aborted")))
+      : runExistingFence();
+    state.submissionRouteState.work = work;
+    try {
+      await work;
+    } finally {
+      if (state.submissionRouteState.work === work) state.submissionRouteState.work = null;
+    }
+    async function runExistingFence(): Promise<void> {
       let continuationAttempted = false;
       try {
         if (reviewed) {
@@ -209,12 +215,6 @@ export function createApplicationSubmissionRouteHandler(
           });
         }
       }
-    })();
-    state.submissionRouteState.work = work;
-    try {
-      await work;
-    } finally {
-      if (state.submissionRouteState.work === work) state.submissionRouteState.work = null;
     }
   };
 }

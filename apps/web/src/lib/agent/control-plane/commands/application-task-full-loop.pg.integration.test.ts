@@ -20,6 +20,8 @@ import { afterAll, beforeAll, describe, expect, it, onTestFailed, vi } from "vit
 import { EXTENSION_TOKEN_AUDIENCE, EXTENSION_TOKEN_ISSUER, getAuthJwtSecret } from "@/lib/auth-secret"
 import { protocolScope, type ApprovalScopeInput } from "@/lib/agent/approval/types"
 import type { ApplicationPackage, PipelineCtx } from "@/lib/agent/types"
+import { prepareCompletedFillStopWitness } from "./application-task-full-loop.completed-fill-stop-witness"
+import { requireCompletedFillStopSettlement } from "./application-task-full-loop.completed-fill-stop-settlement"
 
 vi.mock("@/lib/safe-auth", () => ({ safeAuth: async () => null }))
 
@@ -46,6 +48,17 @@ const ids = {
 // Earlier full-loop cases can exhaust the primary applicant's Greenhouse rate limit.
 const multipartCandidate = { userId: `${ids.user}-multipart`, resumeId: `${ids.resume}-multipart`, email: `m${candidateEmail}` }
 const preIntentCandidate = { userId: `${ids.user}-pre-intent`, resumeId: `${ids.resume}-pre-intent`, email: `p${candidateEmail}` }
+const completedFillOrders = ["stop-first", "grant-first"] as const
+type CompletedFillOrder = typeof completedFillOrders[number]
+type ReviewedSourceLabel = "positive" | "denied" | "multipart" | "pre-intent" | CompletedFillOrder
+const completedFillCandidates = {
+  "stop-first": { userId: `${ids.user}-stop-first`, resumeId: `${ids.resume}-stop-first`, email: `s${candidateEmail}` },
+  "grant-first": { userId: `${ids.user}-grant-first`, resumeId: `${ids.resume}-grant-first`, email: `g${candidateEmail}` },
+}
+const webApplicationName = `full-loop-web.${runId}`
+const observerApplicationName = `full-loop-observer.${runId}`
+const workerApplicationName = (order: CompletedFillOrder) => `full-loop-worker.${runId}.${order}`
+const taggedWebUrl = `${DATABASE_URL}?application_name=${webApplicationName}`
 const SAFE_DIAGNOSTIC_ERROR_CODES = new Set([
   "turn_execution_failed",
   "reviewed_application_review_denied",
@@ -237,6 +250,7 @@ const { Queue } = workerRequire("bullmq") as { Queue: new (name: string, options
   pause(): Promise<void>
   resume(): Promise<void>
   isPaused(): Promise<boolean>
+  getWorkersCount(): Promise<number>
   close(): Promise<void>
   disconnect(): Promise<void>
 } }
@@ -251,6 +265,8 @@ let priorApplicationFillTaskGraph: string | undefined
 let priorWorkerSecret: string | undefined
 let reviewedBridge: Server | undefined
 let reviewedRouteDb: PrismaClient | undefined
+let completedFillObserver: PrismaClient | undefined
+let priorWebDatabaseUrl: string | undefined
 const reviewedScopes: Array<{ userId: string; sessionId: string; jobId: string }> = []
 const reviewedBridgeAttempts: Array<{ outboxId: string; status: string | null; lost: boolean }> = []
 
@@ -263,6 +279,92 @@ function checkTlsAndIsolation(): void {
   }
   if (process.platform !== "linux") throw new Error("ApplicationTask full-loop browser fixture requires the isolated Linux CI runner")
   for (const name of tlsPaths) if (!process.env[name]) throw new Error(`${name} is required for browser certificate verification`)
+}
+
+// The non-service intent identity test also imports the module that creates the Web DB singleton.
+beforeAll(() => {
+  if (!enabled) return
+  checkTlsAndIsolation()
+  if (databaseUrl !== DATABASE_URL || process.env.DATABASE_URL !== databaseUrl) throw new Error("reviewed_web_datasource_unavailable")
+  priorWebDatabaseUrl = process.env.DATABASE_URL
+  process.env.DATABASE_URL = taggedWebUrl
+})
+
+afterAll(() => {
+  if (priorWebDatabaseUrl !== undefined) process.env.DATABASE_URL = priorWebDatabaseUrl
+})
+
+async function requireTaggedConnection(client: PrismaClient, applicationName: string): Promise<void> {
+  const rows = await client.$queryRaw<Array<{ guarded: boolean }>>`
+    SELECT current_database() = 'applymate_agent_brain_ci' AND inet_server_port() = 5432
+      AND current_setting('application_name') = ${applicationName} AS guarded
+  `
+  if (rows.length !== 1 || rows[0]?.guarded !== true) throw new Error("reviewed_tagged_pg_connection_unavailable")
+}
+
+function assertCompletedFillIntegrationGuard(): void {
+  checkTlsAndIsolation()
+  if (!enabled || databaseUrl !== DATABASE_URL || redisUrl !== REDIS_URL || process.env.DATABASE_URL !== taggedWebUrl
+    || process.env.CLOAKBROWSER_AUTO_UPDATE !== "false") throw new Error("completed_fill_fixture_guard_unavailable")
+}
+
+const liveApplyStates = ["waiting", "paused", "active", "delayed", "prioritized", "waiting-children"] as const
+const stopFirstArmed = "COMPLETED_FILL_STOP_FIRST_ARMED"
+const grantFirstArmed = "COMPLETED_FILL_GRANT_FIRST_ARMED"
+const grantFirstAckHeld = "COMPLETED_FILL_GRANT_FIRST_ACK_HELD"
+type CompletedFillPhase = typeof stopFirstArmed | typeof grantFirstArmed | typeof grantFirstAckHeld
+type PersistedCompletedFillIntent = Parameters<typeof requireCompletedFillStopSettlement>[0]["intent"]
+
+async function writeCompletedFillCommand(child: Child, command: string): Promise<void> {
+  const input = child.stdin
+  if (!input || input.destroyed || input.writableEnded || exited(child)) throw new Error("completed_fill_fixture_command_unavailable")
+  await new Promise<void>((ready, reject) => {
+    const failed = () => reject(new Error("completed_fill_fixture_command_failed"))
+    input.once("error", failed)
+    input.write(command + "\n", error => {
+      if (error) { failed(); return }
+      input.off("error", failed)
+      ready()
+    })
+  })
+}
+
+async function waitCompletedFillMarker(child: Child, expected: string, timeoutMs = 30_000): Promise<void> {
+  const deadlineAt = Date.now() + timeoutMs
+  while (Date.now() < deadlineAt) {
+    const matches = child.lines.filter(line => line === expected).length
+    if (matches > 1 || child.lines.some(line => line === "COMPLETED_FILL_CONTROLLER_ABORTED"
+      || line === "COMPLETED_FILL_RUNTIME_ERROR" || (line.startsWith("COMPLETED_FILL_STOP_SETTLED ") && line !== expected))) {
+      throw new Error("completed_fill_fixture_marker_conflict")
+    }
+    if (matches === 1) return
+    if (exited(child)) throw new Error("completed_fill_fixture_process_exited")
+    await delay(20)
+  }
+  throw new Error("completed_fill_fixture_marker_timeout")
+}
+
+async function joinCompletedFillProcess(child: Child | undefined): Promise<boolean> {
+  if (!child) return true
+  if (!exited(child)) {
+    const commandSent = await beforeDeadline(() => writeCompletedFillCommand(child, "shutdown"), Date.now() + 1_000)
+      .then(() => true, () => false)
+    if (commandSent && await waitExit(child, 10_000)) return child.exitCode === 0
+    if (!exited(child)) {
+      child.kill("SIGKILL")
+      await waitExit(child, 1_000)
+    }
+    return false
+  }
+  return child.exitCode === 0
+}
+
+async function liveCompletedFillJob(queue: InstanceType<typeof Queue>, intent?: PersistedCompletedFillIntent) {
+  const jobs = await queue.getJobs(liveApplyStates, 0, 1)
+  const job = jobs[0]
+  if (jobs.length > 1 || (job && (!intent || job.id !== intent.workerTaskId
+    || !isDeepStrictEqual(job.data, intent.submitPayload)))) throw new Error("completed_fill_fixture_queue_conflict")
+  return job
 }
 
 async function assertEgressBlocked(): Promise<void> {
@@ -278,7 +380,10 @@ async function assertEgressBlocked(): Promise<void> {
   }
 }
 
-function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker"): Child {
+function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker"
+  | "reviewed-completed-fill-worker", order?: CompletedFillOrder): Child {
+  if ((mode === "reviewed-completed-fill-worker") !== (order !== undefined)) throw new Error("completed_fill_fixture_mode_unavailable")
+  if (order) assertCompletedFillIntegrationGuard()
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode], {
     cwd: workerCwd,
     env: {
@@ -292,9 +397,11 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST: mode === "worker" ? "true" : "false",
       BULLMQ_STALLED_INTERVAL_MS: "30000",
       ...(mode !== "site" ? {
-        APPLICATION_TASK_FULL_LOOP_USER_ID: mode === "reviewed-submit-worker" ? multipartCandidate.userId
-          : mode === "reviewed-pre-intent-worker" ? preIntentCandidate.userId : ids.user,
+        APPLICATION_TASK_FULL_LOOP_USER_ID: order ? completedFillCandidates[order].userId
+          : mode === "reviewed-submit-worker" ? multipartCandidate.userId
+            : mode === "reviewed-pre-intent-worker" ? preIntentCandidate.userId : ids.user,
       } : {}),
+      ...(order ? { PGAPPNAME: workerApplicationName(order) } : {}),
     },
     stdio: ["pipe", "pipe", "pipe"],
   }) as Child
@@ -550,6 +657,7 @@ async function jsonResponse(response: Response): Promise<Record<string, unknown>
 async function startReviewedBridge(): Promise<void> {
   const { db } = await import("@/lib/db")
   reviewedRouteDb = db
+  await requireTaggedConnection(db, webApplicationName)
   const { POST } = await import("@/app/api/internal/agent-runtime/reviewed-fill/route")
   const route = "/api/internal/agent-runtime/reviewed-fill"
   let dropped = false
@@ -1211,11 +1319,13 @@ async function reviewedWakeupCheckpoint(userId: string, sessionId: string, turnI
   }
 }
 
-async function startReviewedSource(label: "positive" | "denied" | "multipart" | "pre-intent"): Promise<ReviewedScenario> {
-  const candidate = label === "multipart" ? multipartCandidate : label === "pre-intent" ? preIntentCandidate : undefined
+async function startReviewedSource(label: ReviewedSourceLabel): Promise<ReviewedScenario> {
+  const order = label === "stop-first" || label === "grant-first" ? label : undefined
+  const candidate = order ? completedFillCandidates[order]
+    : label === "multipart" ? multipartCandidate : label === "pre-intent" ? preIntentCandidate : undefined
   const { userId, id: resumeId } = await seedCandidate(candidate)
   if (!worker || exited(worker)) {
-    if (label === "pre-intent") throw new Error("reviewed_pre_intent_worker_inactive")
+    if (order || label === "pre-intent") throw new Error("reviewed_pre_intent_worker_inactive")
     worker = spawnFixture("worker")
     await waitLine(worker, "WORKER_READY", 90_000)
   }
@@ -1223,7 +1333,7 @@ async function startReviewedSource(label: "positive" | "denied" | "multipart" | 
   reviewedScopes.push(scope)
   await testDb.job.create({ data: {
     id: scope.jobId, userId, company: "ApplyMate Synthetic Fixture Employer", role: "Software Engineer", location: "Dublin",
-    url: label === "multipart" ? reviewedMultipartDestination : reviewedDestination,
+    url: order || label === "multipart" ? reviewedMultipartDestination : reviewedDestination,
     description: "Synthetic selected-job description for isolated reviewed form-fill testing.",
     keywords: "TypeScript", score: 92, workflowState: "ready_to_apply", status: "saved",
   } })
@@ -1337,6 +1447,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     subagentQueue = new Queue("agent-subagents", { connection: { host: "127.0.0.1", port: 6379, db: 15 } })
     await testDb.$connect()
     dbConnected = true
+    const observerUrl = taggedWebUrl.replace(webApplicationName, observerApplicationName)
+      + "&connection_limit=1&connect_timeout=2&pool_timeout=2&socket_timeout=2"
+    completedFillObserver = new PrismaClient({ datasources: { db: { url: observerUrl } } })
+    await requireTaggedConnection(completedFillObserver, observerApplicationName)
     await startReviewedBridge()
     site = spawnFixture("site")
     await waitLine(site, "FIXTURE_READY")
@@ -1349,6 +1463,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     try { await stopFixture(worker) } catch (error) { cleanupError = error }
     try { await stopFixture(site) } catch (error) { cleanupError ??= error }
     try { await stopReviewedBridge() } catch (error) { cleanupError ??= error }
+    try { await completedFillObserver?.$disconnect() } catch (error) { cleanupError ??= error }
     try { await cleanRunArtifacts() } catch (error) { cleanupError ??= error }
     const queueCloseDeadline = Date.now() + 4_000
     try { await closeQueueWithinDeadline(applyQueue, queueCloseDeadline) } catch (error) { cleanupError ??= error }
@@ -1736,7 +1851,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     expect((await requestFixtureStats()).submitCount).toBe(1)
   }, 300_000)
 
-  async function witnessReviewedFill(label: "positive" | "multipart" | "pre-intent", cleanup?: (callback: () => Promise<void>) => void) {
+  async function witnessReviewedFill(label: Exclude<ReviewedSourceLabel, "denied">, cleanup?: (callback: () => Promise<void>) => void) {
     const bridgeOffset = reviewedBridgeAttempts.length
     const scenario = await startReviewedSource(label)
     const proof = await readReviewedSourceProof(scenario)
@@ -1864,7 +1979,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     }, 20_000)
     expect(after.reviewedGetCount).toBeGreaterThan(before.reviewedGetCount)
     await assertNoReviewedSubmit(sessionId, applicationTaskId)
-    return { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId: submit.id, artifactHash: manifest.hash,
+    return { userId, sessionId, jobId, applicationTaskId, fillTurnId, sourceTurnId, approvalId: submit.id, artifactHash: manifest.hash,
       fillerTaskId: browserBinding.fillerTaskId, fillerAttemptCount: browserBinding.attemptCount }
   }
 
@@ -2053,6 +2168,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       && completion.sequence === turn.terminalEventSequence && completionPayload?.finalItemId === item.id
       && completionPayload.turnId === fillTurnId && completionPayload.taskId === rootTaskId,
     "Turn completion receipt binds the resumed Fill to its terminal Step and final Item").toBe(true)
+    if (!turn.completedAt || turn.terminalEventSequence === null || typeof turn.finalResponse !== "string") {
+      throw new Error("reviewed_pre_intent_terminal_fingerprint_unavailable")
+    }
+    return Object.freeze({ rootTaskId, revision: turn.revision, leaseVersion: turn.leaseVersion,
+      completedAt: turn.completedAt.toISOString(), terminalEventSequence: turn.terminalEventSequence, stepOrdinal: step.ordinal,
+      finalResponseSha256: createHash("sha256").update(turn.finalResponse).digest("hex") })
   }
 
 
@@ -2404,6 +2525,243 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     process.stdout.write(nativeBound
       ? "REVIEWED_MULTIPART_HOST_DELIVERED_EXACT_ATTACHMENT_AND_RECEIPT\n"
       : "REVIEWED_MULTIPART_HOST_FAIL_CLOSED_ZERO_PRIVATE_REQUESTS\n")
+  }, 300_000)
+
+  async function completeReviewedOriginalFill(order: CompletedFillOrder, queue: InstanceType<typeof Queue>) {
+    const fill = await witnessReviewedFill(order)
+    const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, fillerTaskId, fillerAttemptCount } = fill
+    const pending = await pollReviewed("completed_fill_fixture_original_wait_missing", () => testDb.agentTurn.findFirst({
+      where: { id: fillTurnId, userId, sessionId, status: "waiting_for_approval", leaseOwnerId: null, leaseExpiresAt: null },
+      select: { rootTaskId: true, finalResponse: true, leaseVersion: true },
+    }), 30_000)
+    const rootTaskId = pending.rootTaskId
+    if (!rootTaskId || pending.finalResponse !== null) throw new Error("completed_fill_fixture_original_root_missing")
+    const before = await pollReviewed("completed_fill_fixture_original_filler_missing", async () => {
+      const snapshot = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
+      if (snapshot.fillers[0]?.status !== "completed") return null
+      const filler = snapshot.fillers[0]
+      if (snapshot.fillers.length !== 1 || !snapshot.steps.length || filler.id !== fillerTaskId || filler.rootTaskId !== rootTaskId
+        || filler.parentTaskId !== rootTaskId || filler.taskType !== "application_fill_for_review" || !filler.completedAt
+        || filler.attemptCount !== fillerAttemptCount || filler.leaseOwner !== null || filler.leaseExpiresAt !== null
+        || filler.interruptRequestedAt !== null || jsonRecord(filler.result)?.status !== "filled_for_user_review") {
+        throw new Error("completed_fill_fixture_original_filler_invalid")
+      }
+      return snapshot
+    }, 30_000)
+    const browserBefore = await requestFixtureStats()
+    const [autoApply, { GET }, { POST }] = await Promise.all([
+      import("@/lib/auto-apply"),
+      import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route"),
+      import("@/app/api/agent/sessions/[id]/actions/route"),
+    ])
+    const token = await signedBearer(userId), prefix = "/api/agent/sessions/" + sessionId
+    const receipt = await GET(apiRequest(prefix + "/approvals/" + approvalId, token, "GET"), {
+      params: Promise.resolve({ id: sessionId, approvalId }),
+    })
+    const nonce = receipt.status === 200 ? jsonString(await jsonResponse(receipt), "receiptNonce") : undefined
+    if (!nonce) throw new Error("completed_fill_fixture_approval_receipt_unavailable")
+
+    let release!: (allowed: boolean) => void
+    const gate = new Promise<boolean>(resolve => { release = resolve })
+    let parkedCalls = 0, status: number | "route_error" | undefined, verified = false
+    const originalQueue = autoApply.queueAutonomousApplication
+    const spy = vi.spyOn(autoApply, "queueAutonomousApplication").mockImplementation(async input => {
+      if (input.applicationTaskId === applicationTaskId && input.userId === userId && input.sessionId === sessionId
+        && input.jobId === jobId && input.approvalId === approvalId && !input.replayOnly) {
+        parkedCalls += 1
+        if (!await gate) throw new Error("completed_fill_fixture_submit_entry_closed")
+      }
+      return originalQueue(input)
+    })
+    let approvalRequest: Promise<number | "route_error"> | undefined
+    try {
+      approvalRequest = POST(apiRequest(prefix + "/actions", token, "POST", {
+        type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
+      }), { params: Promise.resolve({ id: sessionId }) }).then(
+        response => { status = response.status; return status },
+        () => { status = "route_error"; return status },
+      )
+      await pollReviewed("completed_fill_fixture_submit_entry_timeout", async () => {
+        if (status !== undefined) throw new Error("completed_fill_fixture_submit_entry_missing")
+        return parkedCalls > 0 ? true : null
+      }, 30_000)
+      await assertReviewedPreIntent(fill, browserBefore)
+      const originalFill = await assertReviewedPreIntentTerminal(fill, rootTaskId, pending.leaseVersion, before)
+      await assertReviewedPreIntent(fill, browserBefore)
+      if (parkedCalls !== 1 || status !== undefined || !await queue.isPaused()) {
+        throw new Error("completed_fill_fixture_submit_entry_unverified")
+      }
+      verified = true
+      return { fill, originalFill, token }
+    } finally {
+      release(verified)
+      try {
+        const response = approvalRequest && await beforeDeadline(() => approvalRequest!, Date.now() + 20_000)
+        if (verified && response !== 200) throw new Error("completed_fill_fixture_submit_approval_unconfirmed")
+      } finally { spy.mockRestore() }
+    }
+  }
+
+  async function publishCompletedFillIntent(queue: InstanceType<typeof Queue>, fill: ReviewedFillWitness): Promise<PersistedCompletedFillIntent> {
+    const { userId, jobId, sessionId, applicationTaskId, fillTurnId, approvalId } = fill
+    const [approval, rows] = await Promise.all([
+      testDb.agentApproval.findFirst({ where: { id: approvalId, userId, jobId, sessionId, taskId: applicationTaskId, turnId: fillTurnId,
+        type: "submit_application", status: "approved", decidedAt: { not: null }, consumedAt: null }, select: { scopeHash: true } }),
+      testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" }, take: 2 }),
+    ])
+    const row = rows[0], payload = jsonRecord(row?.payload), workerTaskId = jsonString(payload, "workerTaskId")
+    const constraintHash = approval?.scopeHash
+    if (rows.length !== 1 || !row || row.publishedAt !== null || row.lastError !== null || row.attemptCount !== 0
+      || !workerTaskId || !constraintHash) throw new Error("completed_fill_fixture_original_intent_missing")
+    const identity = { userId, jobId, sessionId, applicationTaskId, fillTurnId, receiptId: approvalId, constraintHash }
+    const submitPayload = payload?.submitPayload
+    if (!matchesApplyTaskSubmitPayload(submitPayload, identity) || submitPayload.applyUrl !== reviewedMultipartDestination
+      || submitPayload.personaId !== "server-side" || submitPayload.resumePath !== ""
+      || !await matchesReviewedPreIntentSubmitOutbox(row, identity, workerTaskId)) throw new Error("completed_fill_fixture_original_intent_invalid")
+    const intent = { ...identity, workerTaskId, submitPayload }
+
+    await liveCompletedFillJob(queue)
+    if (!await queue.isPaused() || await queue.getWorkersCount() > 1) throw new Error("completed_fill_fixture_publisher_guard_unavailable")
+    // The F.2 ready child has one dormant ordinary Worker. Only its outbox publisher can advance this intent.
+    try {
+      await queue.resume()
+      await pollReviewed("completed_fill_fixture_publish_timeout", async () => {
+        const [current, delivery] = await Promise.all([
+          testDb.agentOutbox.findUnique({ where: { id: row.id }, select: { publishedAt: true, lastError: true, attemptCount: true, payload: true } }),
+          liveCompletedFillJob(queue, intent),
+        ])
+        if (!current || current.lastError !== null || !isDeepStrictEqual(current.payload, row.payload)
+          || (delivery && (await delivery.getState() !== "waiting" || delivery.attemptsStarted !== 0 || delivery.attemptsMade !== 0))) {
+          throw new Error("completed_fill_fixture_delivery_invalid")
+        }
+        return current.publishedAt && current.attemptCount === 1 && delivery ? true : null
+      }, 30_000)
+    } finally { await queue.pause() }
+
+    const delivered = await liveCompletedFillJob(queue, intent)
+    // BullMQ reports jobs in the paused list as waiting.
+    if (!await queue.isPaused() || !delivered || !["waiting", "paused"].includes(await delivered.getState())
+      || delivered.attemptsStarted !== 0 || delivered.attemptsMade !== 0 || delivered.stalledCounter !== 0
+      || await queue.getWorkersCount() > 1) throw new Error("completed_fill_fixture_paused_delivery_unconfirmed")
+    return intent
+  }
+
+  it.each(completedFillOrders)("settles the real completed-Fill submission with %s", async order => {
+    const queue = applyQueue, observer = completedFillObserver
+    if (!queue || !observer || !turnQueue || !subagentQueue) throw new Error("completed_fill_fixture_resources_unavailable")
+    const lifetime = new AbortController()
+    let selected: Child | undefined, receiver: Child | undefined, joined: Promise<boolean> | undefined
+    let wasPaused: boolean | undefined, failure: Error | undefined
+    let stage = "setup"
+    const retire = () => joined ??= joinCompletedFillProcess(selected)
+    const abort = () => { lifetime.abort(); void retire() }
+    try {
+      assertCompletedFillIntegrationGuard()
+      wasPaused = await queue.isPaused()
+      await queue.pause()
+      await stopFixture(worker)
+      if ((worker && !exited(worker)) || await queue.getWorkersCount() !== 0
+        || await turnQueue.isPaused() || await subagentQueue.isPaused()) throw new Error("completed_fill_fixture_previous_worker_not_closed")
+      await liveCompletedFillJob(queue)
+      if (!await joinCompletedFillProcess(site)) throw new Error("completed_fill_fixture_previous_receiver_not_closed")
+      site = receiver = spawnFixture("site")
+      await waitCompletedFillMarker(receiver, "FIXTURE_READY")
+      await writeCompletedFillCommand(receiver, "seal-reviewed-browser-writes")
+      await waitCompletedFillMarker(receiver, "REVIEWED_BROWSER_WRITES_SEALED")
+      const receiverBaseline = await requestFixtureStats()
+      if (!receiverBaseline.reviewedBrowserWritesSealed || receiverBaseline.blocked.length !== 0
+        || [receiverBaseline.reviewedReceiverRequestCount, receiverBaseline.reviewedReceiverAcceptedCount,
+          receiverBaseline.reviewedReceiverReceiptCount].some(count => count !== 0)) throw new Error("completed_fill_fixture_receiver_baseline_invalid")
+
+      stage = "original_fill"
+      worker = selected = spawnFixture("reviewed-completed-fill-worker", order)
+      const stagedWorker = selected
+      await waitCompletedFillMarker(stagedWorker, "WORKER_READY", 90_000)
+      const { fill, originalFill, token } = await completeReviewedOriginalFill(order, queue)
+      const { userId, jobId, sessionId, applicationTaskId, fillTurnId, approvalId, sourceTurnId } = fill
+
+      stage = "published_delivery"
+      const intent = await publishCompletedFillIntent(queue, fill)
+      const coordinates = { userId, jobId, sessionId, applicationTaskId, fillTurnId, approvalId, rootTaskId: originalFill.rootTaskId, sourceTurnId }
+      await writeCompletedFillCommand(stagedWorker, "arm-completed-fill-stop " + JSON.stringify({ order, coordinates }))
+      await waitCompletedFillMarker(stagedWorker, "COMPLETED_FILL_CONTROLLER_READY")
+      await writeCompletedFillCommand(receiver, "arm-reviewed-multipart-receiver")
+      await waitCompletedFillMarker(receiver, "REVIEWED_MULTIPART_RECEIVER_ARMED")
+
+      stage = "armed"
+      await queue.resume()
+      await waitCompletedFillMarker(stagedWorker, order === "stop-first" ? stopFirstArmed : grantFirstArmed, 60_000)
+      // The exact job is already active. Pause the publisher's terminal recovery while proving BullMQ completion.
+      await queue.pause()
+      const active = await liveCompletedFillJob(queue, intent)
+      if (!active || await active.getState() !== "active" || active.attemptsStarted !== 1 || active.attemptsMade !== 0) {
+        throw new Error("completed_fill_fixture_armed_delivery_unconfirmed")
+      }
+      const witness = await prepareCompletedFillStopWitness({ assertGuarded: assertCompletedFillIntegrationGuard, observer,
+        scope: { userId, sessionId, fillTurnId, jobId, applicationTaskId, workerTaskId: intent.workerTaskId }, ownerToken: token, signal: lifetime.signal })
+      const release = (phase: CompletedFillPhase) => async () => {
+        await writeCompletedFillCommand(stagedWorker, "release-completed-fill-stop " + phase)
+        return true
+      }
+
+      stage = "stop_order"
+      const web = await (async () => {
+        if (order === "stop-first") return witness.run({ order, release: release(stopFirstArmed), abort })
+        await release(grantFirstArmed)()
+        await waitCompletedFillMarker(stagedWorker, grantFirstAckHeld, 8_000)
+        const outcome = await witness.run({ order, release: release(grantFirstAckHeld), abort,
+          webApplicationName, workerApplicationName: workerApplicationName(order) })
+        await waitCompletedFillMarker(stagedWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")
+        await waitCompletedFillMarker(receiver!, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED")
+        await writeCompletedFillCommand(receiver!, "release-reviewed-multipart-receipt")
+        await waitCompletedFillMarker(receiver!, "REVIEWED_MULTIPART_RECEIPT_RELEASED")
+        return outcome
+      })()
+
+      stage = "settlement"
+      const expectedState = order === "stop-first" ? "stopped" : "submitted"
+      await waitCompletedFillMarker(stagedWorker, "COMPLETED_FILL_STOP_SETTLED " + expectedState)
+      const settlement = await requireCompletedFillStopSettlement({
+        assertGuarded: assertCompletedFillIntegrationGuard, db: testDb, queue, intent, originalFill, order, web,
+        receiverBaseline, signal: lifetime.signal,
+        async readReceiver() {
+          const stats = await requestFixtureStats()
+          if (!stats.reviewedBrowserWritesSealed || stats.blocked.length !== 0 || stats.submitCount !== receiverBaseline.submitCount
+            || stats.reviewedSubmitCount !== receiverBaseline.reviewedSubmitCount
+            || stats.deniedBrowserWriteCount !== receiverBaseline.deniedBrowserWriteCount) throw new Error("completed_fill_fixture_receiver_containment_failed")
+          return stats
+        },
+        async readWorker() {
+          return {
+            localStartAcknowledgements: stagedWorker.lines.filter(line => line === "REVIEWED_MULTIPART_START_ACKNOWLEDGED").length,
+            tokenMatchedReceipts: stagedWorker.lines.filter(line => line === "REVIEWED_MULTIPART_RECEIPT_VERIFIED").length,
+          }
+        },
+      })
+      expect(settlement.state).toBe(expectedState)
+    } catch (error) {
+      const safe = error instanceof Error && /^completed_fill_[a-z_]{1,90}$/.test(error.message) ? error.message : "unavailable"
+      failure = new Error("completed_fill_integration_" + stage + "_" + safe)
+    } finally {
+      lifetime.abort()
+      let cleanupFailed = false
+      if (wasPaused !== undefined) {
+        try { await queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 4_000) } catch { cleanupFailed = true }
+      }
+      const workerClosed = await retire()
+      const siteClosed = await joinCompletedFillProcess(receiver)
+      cleanupFailed ||= !workerClosed || !siteClosed
+      if (!failure && !cleanupFailed && wasPaused !== undefined) {
+        try {
+          await liveCompletedFillJob(queue)
+          if (await queue.getWorkersCount() !== 0) throw new Error("completed_fill_fixture_worker_not_closed")
+          if (!wasPaused) await queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 4_000)
+        } catch { cleanupFailed = true }
+      }
+      // A failed case leaves dequeue paused for the suite's existing exact owned-artifact cleanup.
+      if (cleanupFailed) throw new Error(failure ? failure.message + "_cleanup_unconfirmed" : "completed_fill_integration_cleanup_unconfirmed")
+    }
+    if (failure) throw failure
   }, 300_000)
 })
 

@@ -1,0 +1,369 @@
+import type { Frame, Page, Request, Route } from "playwright-core"
+import { beforeEach, describe, expect, it, vi } from "vitest"
+import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
+import { createCompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
+import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow } from "../flows/greenhouse-flow.js"
+import type { SubmissionRequestIntent } from "../flows/submission-intent.js"
+import {
+  prepareCompletedFillReviewedBrowser, type CompletedFillBrowserOptions, type ReviewedSubmissionReceipt,
+} from "./application-completed-fill-browser.js"
+import { createApplicationSubmissionRouteHandler, type ReviewedSubmissionStartAck, type SubmissionRequestProtection } from "./application-submission-route-gate.js"
+import type { ApplyJobRunContext } from "./apply-job-runner.js"
+
+const db = vi.hoisted(() => ({ pool: { connect: vi.fn() }, inspect: vi.fn(), record: vi.fn(), markStarted: vi.fn(), hasGrant: vi.fn() }))
+vi.mock("../db/apply-results.js", () => ({ getPool: () => db.pool }))
+vi.mock("../db/application-task-state.js", () => ({ markSubmissionRequestStarted: db.markStarted }))
+vi.mock("../db/reviewed-application-submit-request-fence.js", () => ({ inspectApplicationSubmitRequestFence: db.inspect }))
+vi.mock("../db/application-submission-stop-state.js", () => ({
+  recordApplicationSubmissionStopStage: db.record, hasExactApplicationSubmissionDispatchGrantWithClient: db.hasGrant,
+}))
+vi.mock("../flows/greenhouse-flow.js", () => ({ prepareReviewedGreenhouseSubmitForm: vi.fn(), runGreenhouseFlow: vi.fn() }))
+
+const scope: ApplicationSubmissionStartScope = {
+  userId: "owner", sessionId: "session", jobId: "job", fillTurnId: "fill", turnId: "fill", applicationTaskId: "task",
+  approvalId: "receipt", constraintHash: "a".repeat(64), workerTaskId: "worker-job", executionId: "execution",
+}
+const applyUrl = "https://boards.greenhouse.io/acme/jobs/123"
+const intent = { method: "POST", url: "https://boards.greenhouse.io/acme/apply" } as const
+const reviewed = "Approved material with résumé and line endings.\nThank you."
+const field = { fieldName: "job_application[cover_letter_text]", encoding: "application/x-www-form-urlencoded" } as const
+const manual = { status: "manual", log: [], durationMs: 0 } as const
+const marker = { kind: "reviewed", sourceTurnId: "source", reservationId: "reservation", artifactHash: "artifact", consumedAt: "consumed" }
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(done => { resolve = done })
+  return { promise, resolve }
+}
+
+function client() {
+  return { query: vi.fn<(statement: string) => Promise<unknown>>().mockResolvedValue({}), release: vi.fn() }
+}
+
+function nativeGuards(input: Parameters<typeof runGreenhouseFlow>[2]) {
+  if (!input || !("form" in input)) throw new Error("Missing native reviewed form")
+  return input
+}
+
+function fixture({ afterArmed, body = reviewed }: { afterArmed?: CompletedFillBrowserOptions["afterArmed"]; body?: string } = {}) {
+  const state = {
+    approvedTurnScope: scope, stopController: new AbortController(), armedSubmissionIntent: null as typeof intent | null,
+    submissionRouteState: { cleanup: null as null | (() => Promise<void>), work: null }, submissionFenceTimer: null,
+    queueCatchStarted: false, turnStopped: false, submissionCandidateSeen: false, submissionFenceUnavailable: false,
+    submissionRequestStarted: false, submissionAcknowledgementUncertain: false, submissionPageCloseConfirmed: false, submissionContextCloseConfirmed: false,
+  }
+  const context = {
+    state, submissionIdentity: scope, validSubmitPayload: true, payload: { operation: "submit", applicationTaskId: scope.applicationTaskId },
+    workerTaskId: scope.workerTaskId, executionId: scope.executionId,
+  } as unknown as ApplyJobRunContext
+  const pageClose = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
+  const page = { url: () => applyUrl, evaluate: vi.fn().mockResolvedValue(false), close: pageClose } as unknown as Page
+  const frame = { page: () => page } as unknown as Frame
+  const request = {
+    frame: () => frame, method: () => intent.method, url: () => intent.url, isNavigationRequest: () => true, redirectedFrom: () => null,
+    headersArray: async () => [{ name: "Content-Type", value: field.encoding }],
+    postDataBuffer: () => Buffer.from(new URLSearchParams({ [field.fieldName]: body }).toString()),
+  } as unknown as Request
+  const routeAbort = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
+  const routeContinue = vi.fn()
+  const route = { request: () => request, abort: routeAbort, continue: routeContinue, fallback: vi.fn() } as unknown as Route
+  const cleanup = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
+  let handler: ReturnType<typeof createApplicationSubmissionRouteHandler>
+  const installRoute = vi.fn(async (_action: SubmissionRequestIntent, protection: SubmissionRequestProtection) => {
+    handler = createApplicationSubmissionRouteHandler(context, page, intent, frame, new Set([page]), protection)
+    state.submissionRouteState.cleanup = cleanup
+    return true
+  })
+  const arm = vi.fn((_action: SubmissionRequestIntent) => {
+    state.armedSubmissionIntent = intent
+    return true
+  })
+  let attemptToken = ""
+  const start = vi.fn<(signal: AbortSignal) => Promise<ReviewedSubmissionStartAck>>()
+    .mockImplementation(async () => ({ status: "started", attemptToken }))
+  const close = vi.fn<() => Promise<"closed" | "uncertain">>().mockResolvedValue("closed")
+  const observeReceipt = vi.fn<(signal: AbortSignal) => Promise<ReviewedSubmissionReceipt>>()
+    .mockImplementation(async () => ({ status: "received", attemptToken }))
+  const prepareHeld = vi.fn((_captured: Request, token: string) => ({ continue: start, close, attemptToken: token }))
+  const prepareTransport = vi.fn<CompletedFillBrowserOptions["prepareTransport"]>().mockImplementation(async (_page, _action, token) => {
+    attemptToken = token
+    return { prepareHeld, observeReceipt }
+  })
+  const completedFillBinding = createCompletedFillSubmitReservationBinding(scope)
+  const task = { jobId: scope.jobId, applyUrl, persona: {}, jobTitle: "Engineer", jobCompany: "Example", resumePath: "/tmp/bound-resume.pdf", allowSubmit: true }
+  const form = { intent, submit: vi.fn() }
+  vi.mocked(prepareReviewedGreenhouseSubmitForm).mockResolvedValue(form)
+  const armClient = client(), grantClient = client(), holdClient = client()
+  db.pool.connect.mockResolvedValueOnce(armClient).mockResolvedValueOnce(grantClient).mockResolvedValueOnce(holdClient)
+  const submitController = new AbortController()
+  const input = {
+    reviewedCoverLetter: reviewed, approvedApplyUrl: applyUrl, signal: submitController.signal,
+    beforeSubmit: vi.fn().mockResolvedValue(true),
+  }
+
+  return {
+    state, page, pageClose, request, routeAbort, routeContinue, cleanup, installRoute, arm, scope, form, input, submitController,
+    prepareHeld, prepareTransport, start, close, observeReceipt, armClient, grantClient, holdClient,
+    token: () => attemptToken,
+    prepare: () => prepareCompletedFillReviewedBrowser(
+      context, page, task, { scope, completedFillBinding, prepareTransport, afterArmed }, { canSubmit: async () => true, installRoute, arm },
+    ),
+    click({ reject = false, goThroughFence = true } = {}) {
+      vi.mocked(runGreenhouseFlow).mockImplementation(async (_page, _task, options) => {
+        const guards = nativeGuards(options)
+        if (!await guards.beforeWrite(intent) || !await guards.beforeSubmit(intent, field)) return { ...manual, log: [] }
+        if (goThroughFence) void handler(route)
+        if (reject) throw new Error("Native click rejected")
+        return { ...manual, log: [] }
+      })
+    },
+    dispatchLate: () => {
+      const abort = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
+      return { abort, work: handler({ ...route, abort } as Route) }
+    },
+  }
+}
+
+beforeEach(() => {
+  vi.resetAllMocks()
+  db.inspect.mockResolvedValue({ kind: "current", proof: marker })
+  db.record.mockResolvedValue("recorded")
+  db.markStarted.mockResolvedValue("started")
+  db.hasGrant.mockResolvedValue(true)
+})
+
+describe("staged browser settlement", () => {
+  it.each([false, true])("joins the held commit and browser abort after native completion (reject=%s)", async reject => {
+    const test = fixture()
+    test.click({ reject })
+    const committing = deferred<void>(), commit = deferred<void>()
+    test.holdClient.query.mockImplementation(statement => {
+      if (statement !== "COMMIT") return Promise.resolve({})
+      committing.resolve(undefined)
+      return commit.promise
+    })
+    const aborting = deferred<void>(), aborted = deferred<void>()
+    test.routeAbort.mockImplementationOnce(() => {
+      aborting.resolve(undefined)
+      return aborted.promise
+    })
+    const closing = deferred<void>(), closed = deferred<"closed">()
+    test.close.mockImplementation(() => {
+      closing.resolve(undefined)
+      return closed.promise
+    })
+
+    const stage = (await test.prepare())!
+    expect(test.prepareTransport).toHaveBeenCalledExactlyOnceWith(test.page, intent, test.token())
+    expect(test.prepareHeld).not.toHaveBeenCalled()
+    const result = stage.run(test.input)
+    await committing.promise
+
+    expect(test.input.beforeSubmit).toHaveBeenCalledExactlyOnceWith(intent)
+    expect(vi.mocked(runGreenhouseFlow).mock.calls[0]?.[2]).toMatchObject({ form: test.form, content: reviewed })
+    expect(test.prepareHeld).toHaveBeenCalledExactlyOnceWith(test.request, test.token())
+    expect(test.start).toHaveBeenCalledOnce()
+    expect(test.observeReceipt).not.toHaveBeenCalled()
+    expect(test.state.submissionRequestStarted).toBe(false)
+    expect(test.state.armedSubmissionIntent).toBeNull()
+
+    const delayed = test.dispatchLate()
+    await delayed.work
+    expect(delayed.abort).toHaveBeenCalledOnce()
+    expect(test.routeContinue).not.toHaveBeenCalled()
+    expect(test.prepareHeld).toHaveBeenCalledOnce()
+
+    commit.resolve(undefined)
+    await aborting.promise
+    expect(test.observeReceipt).not.toHaveBeenCalled()
+    aborted.resolve(undefined)
+    await closing.promise
+    expect(test.state.submissionRequestStarted).toBe(true)
+    expect(test.observeReceipt).toHaveBeenCalledOnce()
+    const completed = vi.fn()
+    void result.then(completed)
+    await Promise.resolve()
+    expect(completed).not.toHaveBeenCalled()
+
+    closed.resolve("closed")
+    await expect(result).resolves.toMatchObject({ status: "submitted" })
+    await expect(stage.settle(true)).resolves.toEqual({ state: "acknowledged_and_received" })
+    expect(test.pageClose.mock.invocationCallOrder[0]).toBeLessThan(test.cleanup.mock.invocationCallOrder[0]!)
+    expect(test.start).toHaveBeenCalledOnce()
+    await expect(stage.run(test.input)).resolves.toMatchObject({ status: "manual" })
+  })
+
+  it("keeps a definite Stop through a native rejection and a concurrently failing typed caller", async () => {
+    const armed = deferred<void>(), barrier = deferred<void>()
+    const afterArmed = vi.fn(() => {
+      armed.resolve(undefined)
+      return barrier.promise
+    })
+    const test = fixture({ afterArmed })
+    db.record.mockResolvedValueOnce("recorded").mockResolvedValueOnce("stopped")
+    test.click({ reject: true })
+    const stage = (await test.prepare())!
+    const provider = stage.run(test.input)
+    await armed.promise
+    const resolved = vi.fn()
+    const final = stage.settle(false)
+    void final.then(resolved)
+    await Promise.resolve()
+    expect(resolved).not.toHaveBeenCalled()
+    expect(test.start).not.toHaveBeenCalled()
+    expect(test.observeReceipt).not.toHaveBeenCalled()
+    expect(test.armClient.query).toHaveBeenCalledWith("COMMIT")
+
+    barrier.resolve(undefined)
+    await expect(provider).resolves.toMatchObject({ status: "manual" })
+    await expect(final).resolves.toEqual({ state: "stopped" })
+    expect(test.close).toHaveBeenCalledOnce()
+    expect(test.routeAbort).toHaveBeenCalledOnce()
+    expect(test.routeContinue).not.toHaveBeenCalled()
+    expect(test.state.turnStopped).toBe(false)
+  })
+
+  it("keeps the gated route and returns uncertainty when a definite Stop lacks page closure", async () => {
+    const test = fixture()
+    db.record.mockResolvedValueOnce("recorded").mockResolvedValueOnce("stopped")
+    test.pageClose.mockRejectedValueOnce(new Error("Page closure unavailable"))
+    test.click({ reject: true })
+    const stage = (await test.prepare())!
+
+    await expect(stage.run(test.input)).resolves.toMatchObject({ status: "manual" })
+    await expect(stage.settle(false)).resolves.toEqual({ state: "uncertain", dispatchAcknowledged: false, receiptVerified: false })
+    expect(test.routeAbort).toHaveBeenCalledOnce()
+    expect(test.close).toHaveBeenCalledOnce()
+    expect(test.start).not.toHaveBeenCalled()
+    expect(test.observeReceipt).not.toHaveBeenCalled()
+    expect(test.pageClose).toHaveBeenCalledOnce()
+    expect(test.state.submissionPageCloseConfirmed).toBe(false)
+    expect(test.cleanup).not.toHaveBeenCalled()
+    expect(test.state.submissionRouteState.cleanup).toBe(test.cleanup)
+    const delayed = test.dispatchLate()
+    await delayed.work
+    expect(delayed.abort).toHaveBeenCalledOnce()
+    expect(test.routeContinue).not.toHaveBeenCalled()
+  })
+
+  it("preserves confirmed page closure and its cleanup hook when unroute rejects", async () => {
+    const test = fixture()
+    db.record.mockResolvedValueOnce("recorded").mockResolvedValueOnce("stopped")
+    test.cleanup.mockRejectedValueOnce(new Error("Unroute unavailable"))
+    test.click()
+    const stage = (await test.prepare())!
+
+    await expect(stage.run(test.input)).resolves.toMatchObject({ status: "manual" })
+    await expect(stage.settle(false)).resolves.toEqual({ state: "uncertain", dispatchAcknowledged: false, receiptVerified: false })
+    expect(test.state.submissionPageCloseConfirmed).toBe(true)
+    expect(test.pageClose.mock.invocationCallOrder[0]).toBeLessThan(test.cleanup.mock.invocationCallOrder[0]!)
+    expect(test.state.submissionRouteState.cleanup).toBe(test.cleanup)
+  })
+
+  it.each(["wrong-token", "uncertain-close", "page-close-rejected"] as const)("withholds success after a committed ACK on %s", async failure => {
+    const test = fixture()
+    test.click()
+    if (failure === "wrong-token") test.observeReceipt.mockResolvedValueOnce({ status: "received", attemptToken: "another-attempt" })
+    if (failure === "uncertain-close") test.close.mockResolvedValueOnce("uncertain")
+    if (failure === "page-close-rejected") test.pageClose.mockRejectedValueOnce(new Error("Page closure unavailable"))
+    const stage = (await test.prepare())!
+    await expect(stage.run(test.input)).resolves.toMatchObject({ status: failure === "page-close-rejected" ? "submitted" : "manual" })
+    await expect(stage.settle(true)).resolves.toEqual({
+      state: "uncertain", dispatchAcknowledged: true, receiptVerified: failure !== "wrong-token",
+    })
+    expect(test.observeReceipt).toHaveBeenCalledOnce()
+    expect(test.close).toHaveBeenCalledOnce()
+  })
+
+  it.each(["changed-body", "ack-uncertain"] as const)("never consults a receipt on %s", async failure => {
+    const test = fixture({ body: failure === "changed-body" ? "changed text" : reviewed })
+    test.click()
+    if (failure === "ack-uncertain") {
+      test.start.mockImplementationOnce(async () => ({ status: "uncertain", attemptToken: test.token() }))
+    }
+    const stage = (await test.prepare())!
+    await expect(stage.run(test.input)).resolves.toMatchObject({ status: "manual" })
+    await expect(stage.settle(false)).resolves.toEqual({ state: "uncertain", dispatchAcknowledged: false, receiptVerified: false })
+    expect(test.observeReceipt).not.toHaveBeenCalled()
+    expect(test.routeAbort).toHaveBeenCalledOnce()
+    expect(test.routeContinue).not.toHaveBeenCalled()
+    expect(test.prepareHeld).toHaveBeenCalledTimes(failure === "changed-body" ? 0 : 1)
+  })
+
+  it("propagates a typed cancellation to the held continuation and joins its close", async () => {
+    const test = fixture()
+    test.click({ reject: true })
+    const start = deferred<AbortSignal>(), started = deferred<ReviewedSubmissionStartAck>()
+    test.start.mockImplementationOnce(signal => {
+      start.resolve(signal)
+      return started.promise
+    })
+    const close = deferred<void>(), closed = deferred<"closed">()
+    test.close.mockImplementationOnce(() => {
+      close.resolve(undefined)
+      return closed.promise
+    })
+    const stage = (await test.prepare())!
+    const provider = stage.run(test.input)
+    const heldSignal = await start.promise
+    test.submitController.abort()
+    await close.promise
+    expect(heldSignal.aborted).toBe(true)
+    expect(test.holdClient.query).not.toHaveBeenCalledWith("ROLLBACK")
+    expect(test.observeReceipt).not.toHaveBeenCalled()
+    started.resolve({ status: "started", attemptToken: test.token() })
+    closed.resolve("closed")
+
+    await expect(provider).resolves.toMatchObject({ status: "manual" })
+    await expect(stage.settle(false)).resolves.toEqual({ state: "uncertain", dispatchAcknowledged: false, receiptVerified: false })
+    expect(test.holdClient.query).toHaveBeenCalledWith("ROLLBACK")
+    expect(test.holdClient.query).not.toHaveBeenCalledWith("COMMIT")
+    expect(test.observeReceipt).not.toHaveBeenCalled()
+  })
+
+  it("joins an installation in flight when the native flow throws", async () => {
+    const test = fixture()
+    const installing = deferred<void>(), installed = deferred<void>()
+    const install = test.installRoute.getMockImplementation()!
+    test.installRoute.mockImplementationOnce(async (...args) => {
+      installing.resolve(undefined)
+      await installed.promise
+      return install(...args)
+    })
+    vi.mocked(runGreenhouseFlow).mockImplementation(async (_page, _task, options) => {
+      void nativeGuards(options).beforeWrite(intent)
+      await installing.promise
+      throw new Error("Native flow failed during route registration")
+    })
+    const stage = (await test.prepare())!
+    const provider = stage.run(test.input)
+    await installing.promise
+    const resolved = vi.fn()
+    const final = stage.settle(false)
+    void final.then(resolved)
+    await Promise.resolve()
+    expect(resolved).not.toHaveBeenCalled()
+    expect(test.pageClose).not.toHaveBeenCalled()
+    installed.resolve(undefined)
+
+    await expect(provider).resolves.toMatchObject({ status: "manual" })
+    await expect(final).resolves.toEqual({ state: "uncertain", dispatchAcknowledged: false, receiptVerified: false })
+    expect(test.arm).not.toHaveBeenCalled()
+    expect(test.prepareHeld).not.toHaveBeenCalled()
+    expect(test.cleanup).toHaveBeenCalledOnce()
+  })
+
+  it("seals an armed page before any late paused route can start", async () => {
+    const test = fixture()
+    test.click({ reject: true, goThroughFence: false })
+    const stage = (await test.prepare())!
+    await expect(stage.run(test.input)).resolves.toMatchObject({ status: "manual" })
+    expect(test.state.armedSubmissionIntent).toBeNull()
+    const delayed = test.dispatchLate()
+    await delayed.work
+    expect(delayed.abort).toHaveBeenCalledOnce()
+    expect(test.prepareHeld).not.toHaveBeenCalled()
+    expect(db.pool.connect).not.toHaveBeenCalled()
+    await expect(stage.settle(false)).resolves.toEqual({ state: "uncertain", dispatchAcknowledged: false, receiptVerified: false })
+  })
+})

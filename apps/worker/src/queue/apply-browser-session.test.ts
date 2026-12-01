@@ -1,29 +1,34 @@
 import type { Frame, Page, Request, Route } from "playwright-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { detectCaptcha } from "../cloak/captcha.js";
 import { withCloakContext } from "../cloak/pool.js";
 import { getPool } from "../db/apply-results.js";
-import { readReviewedApplicationSubmitSelection } from "../db/reviewed-application-submit-material.js";
+import { applicationTaskStillActive, type ApplicationSubmissionStartScope } from "../db/application-task-state.js";
+import { createCompletedFillSubmitReservationBinding, readReviewedApplicationSubmitSelection } from "../db/reviewed-application-submit-material.js";
 import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow } from "../flows/greenhouse-flow.js";
-import { acquireApplicationSubmissionStartFence } from "../runtime/interrupt/application-submission-probe.js";
-import { runApplySubmitStrategy } from "./apply-browser-strategy.js";
+import { acquireApplicationSubmissionStartFence, isApplicationSubmissionStopped } from "../runtime/interrupt/application-submission-probe.js";
+import { runApplyBrowserStrategy, runApplySubmitStrategy, runCompletedFillSubmitStrategy, type ReviewedSubmissionReceipt } from "./apply-browser-strategy.js";
+import type { CompletedFillBrowserOptions } from "./application-completed-fill-browser.js";
+import { persistApplyJobOutcome } from "./apply-job-outcomes.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import type { ReviewedSubmissionRelease } from "./application-submission-route-gate.js";
-import type { ReviewedSubmissionReceipt } from "./apply-browser-strategy.js";
 import {
-  isAllowedAtsDestination, prepareReviewedRequestProtection, runApplyBrowserSession, type ProtectReviewedSubmitTransport,
+  isAllowedAtsDestination, prepareReviewedRequestProtection, runApplyBrowserSession, runCompletedFillBrowserSession, type ProtectReviewedSubmitTransport,
 } from "./apply-browser-session.js";
 
 vi.mock("../cloak/pool.js", () => ({ withCloakContext: vi.fn() }));
 vi.mock("../cloak/captcha.js", () => ({ detectCaptcha: vi.fn().mockResolvedValue(false) }));
 vi.mock("../db/apply-results.js", () => ({ getPool: vi.fn() }));
 vi.mock("../db/application-task-state.js", () => ({ applicationTaskStillActive: vi.fn().mockResolvedValue(true) }));
-vi.mock("../db/reviewed-application-submit-material.js", () => ({ readReviewedApplicationSubmitSelection: vi.fn() }));
+vi.mock("../db/reviewed-application-submit-material.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../db/reviewed-application-submit-material.js")>(), readReviewedApplicationSubmitSelection: vi.fn(),
+}));
 vi.mock("../runtime/interrupt/application-submission-probe.js", () => ({
   acquireApplicationSubmissionStartFence: vi.fn(), isApplicationSubmissionStopped: vi.fn().mockResolvedValue(false),
 }));
 vi.mock("../flows/greenhouse-flow.js", () => ({ prepareReviewedGreenhouseSubmitForm: vi.fn(), runGreenhouseFlow: vi.fn() }));
 vi.mock("./unattended-apply-control.js", () => ({ evaluateUnattendedApplyControl: vi.fn().mockResolvedValue({ allowed: true }) }));
-vi.mock("./apply-browser-strategy.js", () => ({ runApplySubmitStrategy: vi.fn(), runApplyBrowserStrategy: vi.fn() }));
+vi.mock("./apply-browser-strategy.js", () => ({ runApplySubmitStrategy: vi.fn(), runApplyBrowserStrategy: vi.fn(), runCompletedFillSubmitStrategy: vi.fn() }));
 vi.mock("./apply-job-outcomes.js", () => ({ persistApplyJobOutcome: vi.fn().mockResolvedValue(undefined) }));
 
 describe("application destination guard", () => {
@@ -86,6 +91,107 @@ describe("reviewed private transport handoff", () => {
     vi.mocked(prepareReviewedGreenhouseSubmitForm).mockReset().mockResolvedValue(form);
     vi.mocked(runApplySubmitStrategy).mockReset().mockResolvedValue(manual);
     vi.mocked(runGreenhouseFlow).mockReset();
+  });
+
+  describe("private completed Fill browser entry", () => {
+    const unverified = { state: "uncertain", dispatchAcknowledged: false, receiptVerified: false } as const;
+
+    function completedFixture() {
+      const current = fixture();
+      const { context } = current;
+      const scope: ApplicationSubmissionStartScope = {
+        ...context.submissionIdentity!, turnId: "fill", executionId: "exact-execution", workerTaskId: "exact-worker-job",
+      };
+      context.workerTaskId = scope.workerTaskId;
+      context.executionId = scope.executionId;
+      context.job = { id: scope.workerTaskId } as ApplyJobRunContext["job"];
+      context.validSubmitPayload = true;
+      context.state.approvedTurnScope = scope;
+      context.state.submissionClaimed = true;
+      context.taskContext!.resumeTempPath = "/tmp/bound-resume.pdf";
+      context.payload = {
+        ...scope, receiptId: scope.approvalId, operation: "submit", applyUrl, resumePath: "db:resume", personaId: "persona",
+      };
+      const prepareTransport = vi.fn<CompletedFillBrowserOptions["prepareTransport"]>().mockResolvedValue({
+        prepareHeld: vi.fn(), observeReceipt: vi.fn(),
+      });
+      const options: CompletedFillBrowserOptions = {
+        scope, completedFillBinding: createCompletedFillSubmitReservationBinding(scope), prepareTransport, afterArmed: vi.fn(),
+      };
+      return { ...current, options, prepareTransport };
+    }
+
+    beforeEach(() => {
+      vi.mocked(withCloakContext).mockClear();
+      vi.mocked(isApplicationSubmissionStopped).mockClear();
+      vi.mocked(applicationTaskStillActive).mockReset().mockResolvedValue(true);
+      vi.mocked(detectCaptcha).mockReset().mockResolvedValue(false);
+      vi.mocked(runCompletedFillSubmitStrategy).mockReset().mockResolvedValue({ state: "stopped" });
+      vi.mocked(runApplyBrowserStrategy).mockClear();
+      vi.mocked(persistApplyJobOutcome).mockClear();
+    });
+
+    it("forwards the exact private binding without performing ordinary outcome writes or fallback", async () => {
+      const { context, options, page, prepareTransport } = completedFixture();
+      await expect(runCompletedFillBrowserSession(context, options)).resolves.toEqual({ state: "stopped" });
+      expect(page.goto).toHaveBeenCalledOnce();
+      expect(prepareTransport).toHaveBeenCalledExactlyOnceWith(page, form.intent, expect.stringMatching(/^[a-f0-9-]{36}$/));
+      expect(runCompletedFillSubmitStrategy).toHaveBeenCalledExactlyOnceWith(context, options, {
+        run: expect.any(Function), settle: expect.any(Function),
+      });
+      expect(isApplicationSubmissionStopped).not.toHaveBeenCalled();
+      expect(runApplySubmitStrategy).not.toHaveBeenCalled();
+      expect(runApplyBrowserStrategy).not.toHaveBeenCalled();
+      expect(persistApplyJobOutcome).not.toHaveBeenCalled();
+      await expect(runCompletedFillBrowserSession(context, options)).resolves.toEqual(unverified);
+      expect(withCloakContext).toHaveBeenCalledOnce();
+    });
+
+    it.each(["unbranded", "foreign", "worker-execution", "scope-mismatch", "not-claimed", "resume-unavailable"] as const)(
+      "fails before navigation with %s handoff", async mismatch => {
+        const { context, options, prepareTransport } = completedFixture();
+        let selection = options;
+        if (mismatch === "unbranded") selection = { ...options, completedFillBinding: { ...options.completedFillBinding } };
+        if (mismatch === "foreign") selection = {
+          ...options, completedFillBinding: createCompletedFillSubmitReservationBinding({ ...options.scope, userId: "another-owner" }),
+        };
+        if (mismatch === "worker-execution") context.executionId = "another-execution";
+        if (mismatch === "scope-mismatch") selection = { ...options, scope: { ...options.scope, workerTaskId: "another-job" } };
+        if (mismatch === "not-claimed") context.state.submissionClaimed = false;
+        if (mismatch === "resume-unavailable") context.taskContext!.resumeTempPath = undefined;
+        await expect(runCompletedFillBrowserSession(context, selection)).resolves.toEqual(unverified);
+        expect(withCloakContext).not.toHaveBeenCalled();
+        expect(readReviewedApplicationSubmitSelection).not.toHaveBeenCalled();
+        expect(prepareTransport).not.toHaveBeenCalled();
+        expect(runApplySubmitStrategy).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["absent", "invalid"] as const)("fails before opening a page when reviewed material is %s", async kind => {
+      const { context, options, prepareTransport } = completedFixture();
+      vi.mocked(readReviewedApplicationSubmitSelection).mockResolvedValueOnce({ kind });
+      await expect(runCompletedFillBrowserSession(context, options)).resolves.toEqual(unverified);
+      expect(withCloakContext).not.toHaveBeenCalled();
+      expect(prepareTransport).not.toHaveBeenCalled();
+      expect(runApplySubmitStrategy).not.toHaveBeenCalled();
+    });
+
+    it.each(["initially-inactive", "later-inactive", "captcha", "adapter-missing"] as const)(
+      "keeps the staged path closed for %s without classifying the completed Fill as Stop", async boundary => {
+        const { context, options, prepareTransport } = completedFixture();
+        if (boundary === "initially-inactive") vi.mocked(applicationTaskStillActive).mockResolvedValueOnce(false);
+        if (boundary === "later-inactive") vi.mocked(applicationTaskStillActive).mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+        if (boundary === "captcha") vi.mocked(detectCaptcha).mockResolvedValueOnce(true);
+        if (boundary === "adapter-missing") prepareTransport.mockResolvedValueOnce(null);
+        await expect(runCompletedFillBrowserSession(context, options)).resolves.toEqual(unverified);
+        expect(isApplicationSubmissionStopped).not.toHaveBeenCalled();
+        expect(runCompletedFillSubmitStrategy).not.toHaveBeenCalled();
+        expect(runApplyBrowserStrategy).not.toHaveBeenCalled();
+        expect(runApplySubmitStrategy).not.toHaveBeenCalled();
+        expect(persistApplyJobOutcome).not.toHaveBeenCalled();
+        if (boundary !== "adapter-missing") expect(prepareTransport).not.toHaveBeenCalled();
+      },
+    );
   });
 
   it("fails closed for reviewed source when the existing production entry has no protected transport", async () => {

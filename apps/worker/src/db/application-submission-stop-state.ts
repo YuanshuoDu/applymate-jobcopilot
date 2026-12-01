@@ -11,6 +11,7 @@ import {
 } from "@jobcopilot/shared/application-submission-stop-protocol"
 import { createPgApprovalStore } from "../runtime/approval/pg-store.js"
 import type { ApplicationSubmissionStartScope } from "./application-task-state.js"
+import { hasExpectedApplicationSubmissionStartMarkerWithClient } from "./reviewed-application-submit-turn-state.js"
 import { withExactSubmissionClientWrite } from "./submission-guard.js"
 
 export type WorkerSubmissionStopStage = Extract<ApplicationSubmissionStopStage, "armed" | "dispatch_granted">
@@ -52,16 +53,46 @@ function matchesStartedEvent(row: StartEventRow | undefined, attempt: Applicatio
     && data.sessionId === attempt.sessionId && data.userId === attempt.userId && data.workerTaskId === attempt.workerTaskId
 }
 
+type StopDisposition = "missing" | "armed" | "granted" | "recorded" | "conflict"
+
+function exactStopAttempt(scope: ApplicationSubmissionStartScope): ApplicationSubmissionStopAttempt | null {
+  if (scope.turnId !== scope.fillTurnId) return null
+  return parseApplicationSubmissionStopRecord({
+    ...stopAttempt(scope), schemaVersion: APPLICATION_SUBMISSION_STOP_PROTOCOL_SCHEMA, stage: "armed",
+  })
+}
+
+/** Reads the closed stage set under caller-owned tenant/source/attempt locks. */
+export async function readExactApplicationSubmissionStopDispositionWithClient(
+  client: PoolClient, scope: ApplicationSubmissionStartScope,
+): Promise<StopDisposition> {
+  const attempt = exactStopAttempt(scope)
+  return attempt ? readStopDisposition(client, attempt) : "conflict"
+}
+
+async function readStopDisposition(client: PoolClient, attempt: ApplicationSubmissionStopAttempt): Promise<StopDisposition> {
+  const stages = await readStopStages(client, attempt)
+  if (!stages) return "conflict"
+  if (!stages.size) return "missing"
+  if (!stages.has("armed") || stages.size > 2) return "conflict"
+  if (stages.size === 1) return "armed"
+  return stages.has("dispatch_granted") ? "granted" : "recorded"
+}
+
 /** Caller must already hold the exact source and attempt locks in one tenant transaction. */
 export async function hasExactApplicationSubmissionDispatchGrantWithClient(
   client: PoolClient, scope: ApplicationSubmissionStartScope,
 ): Promise<boolean> {
-  if (scope.turnId !== scope.fillTurnId || !scope.turnId.trim()) return false
-  const attempt = parseApplicationSubmissionStopRecord({ schemaVersion: APPLICATION_SUBMISSION_STOP_PROTOCOL_SCHEMA,
-    stage: "dispatch_granted", ...stopAttempt(scope) })
-  if (!attempt) return false
-  const stages = await readStopStages(client, attempt)
-  return stages?.size === 2 && stages.has("armed") && stages.has("dispatch_granted") && !stages.has("stop_requested")
+  return await readExactApplicationSubmissionStopDispositionWithClient(client, scope) === "granted"
+}
+
+/** Caller holds the source and ownership locks in the same tenant transaction. */
+export async function hasExactApplicationSubmissionStopBeforeGrantWithClient(
+  client: PoolClient, scope: ApplicationSubmissionStartScope,
+): Promise<boolean> {
+  const attempt = exactStopAttempt(scope)
+  return !!attempt && await hasExpectedApplicationSubmissionStartMarkerWithClient(client, scope, "boundary")
+    && await readStopDisposition(client, attempt) === "recorded"
 }
 
 /** Writes one Worker stage inside the caller's transaction; the caller commits before any request release. */

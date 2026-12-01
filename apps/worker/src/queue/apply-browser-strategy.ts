@@ -1,6 +1,5 @@
 import { checkBudget, incrementBudget } from "../db/budget.js";
 import { CAPTCHA_USER_TAKEOVER_MESSAGE, CHALLENGE_DETECTION_FAILED_MESSAGE } from "../db/application-task-state.js";
-import { getPool } from "../db/apply-results.js";
 import { UNCONFIRMED_SUBMISSION_MESSAGE } from "../db/submission-guard.js";
 import { findFormPattern, recordPatternFailure, upsertFormPattern } from "../db/form-patterns.js";
 import { AgentHarness, type ApplyTask, type HarnessResult } from "../harness/agent-harness.js";
@@ -10,16 +9,17 @@ import { runLeverFlow } from "../flows/lever-flow.js";
 import { runPersonioFlow } from "../flows/personio-flow.js";
 import { runSmartRecruitersFlow } from "../flows/smartrecruiters-flow.js";
 import type { SubmissionRequestIntent } from "../flows/submission-intent.js";
-import { createPgApplicationSubmitTool, type ApplicationSubmitOutput } from "../runtime/tools/application-submit-tool.js";
 import { createBrowserApplicationSubmitProvider, createReviewedBrowserSubmitProvider, type ReviewedBrowserSubmitRunner } from "../runtime/tools/browser-submit-provider.js";
-import { linkAbortSignals } from "../runtime/interrupt/bridge.js";
 import { shouldUsePattern } from "../patterns/confidence.js";
 import { replayPattern } from "../patterns/replay.js";
 import type { Page } from "playwright-core";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
-import { APPLY_TIMEOUT_MS } from "./apply-job-finalization.js";
 import type { ReviewedSubmissionRelease } from "./application-submission-route-gate.js";
-export type ReviewedSubmissionReceipt = Readonly<{ status: "received" | "unavailable" | "uncertain"; attemptToken: string }>;
+import {
+  executeBrowserSubmitTool, isReviewedSubmissionReceipt, type CompletedFillBrowserOptions, type CompletedFillBrowserResult,
+  type PreparedCompletedFillBrowser, type ReviewedSubmissionReceipt,
+} from "./application-completed-fill-browser.js";
+export { isReviewedSubmissionReceipt, type ReviewedSubmissionReceipt };
 export type ReviewedBrowserSubmission = Readonly<{
   attemptToken: string; release: ReviewedSubmissionRelease;
   run(input: Parameters<ReviewedBrowserSubmitRunner>[0], release: ReviewedSubmissionRelease): Promise<Readonly<{ result: HarnessResult; receipt: ReviewedSubmissionReceipt }>>; }>;
@@ -31,7 +31,7 @@ export async function runApplySubmitStrategy(
   reviewedRequired = false,
 ): Promise<HarnessResult> {
   const { payload, submissionIdentity } = context;
-  const { userId, jobId, receiptId, constraintHash, applicationTaskId } = payload;
+  const { applicationTaskId } = payload;
   const approvedTurnScope = context.state.approvedTurnScope;
   if (payload.operation !== "submit") return runBrowserFlow();
   if (!submissionIdentity) return reviewedRequired
@@ -71,27 +71,9 @@ export async function runApplySubmitStrategy(
       }, true);
     }, confirmationId,
   }) : undefined;
-  const tool = createPgApplicationSubmitTool({ pool: getPool(), submit, identity: submissionIdentity, ...(submitReviewed ? { submitReviewed } : {}) });
-  const linkedSignal = linkAbortSignals([AbortSignal.timeout(APPLY_TIMEOUT_MS), context.state.stopController.signal]);
-  let toolResult: ApplicationSubmitOutput;
-  try {
-    toolResult = await tool.execute(
-      {
-        scope: { userId },
-        sessionId: approvedTurnScope.sessionId,
-        turnId: approvedTurnScope.turnId,
-        stepId: "application.submit",
-        toolCallId: "application-submit:" + applicationTaskId,
-        taskId: applicationTaskId,
-        signal: linkedSignal.signal,
-        capabilities: ["submission", "write", "external_write", "coordination"],
-        reportProgress: async () => undefined,
-      },
-      { applicationTargetId: jobId, receiptId: receiptId!, constraintHash: constraintHash! },
-    ) as ApplicationSubmitOutput;
-  } finally {
-    linkedSignal.dispose();
-  }
+  const toolResult = await executeBrowserSubmitTool(context, approvedTurnScope, submissionIdentity, {
+    submit, ...(submitReviewed ? { submitReviewed } : {}),
+  });
   if (context.state.queueCatchStarted) return {
     status: "failed", turns: 0, durationMs: Date.now() - context.startedAt,
     error: "Apply execution was interrupted.", log: [],
@@ -112,12 +94,20 @@ export async function runApplySubmitStrategy(
       };
 }
 
-export function isReviewedSubmissionReceipt(value: unknown, attemptToken: string): value is ReviewedSubmissionReceipt {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const record = value as Record<string, unknown>;
-  return Object.keys(record).length === 2 && Object.hasOwn(record, "status") && Object.hasOwn(record, "attemptToken")
-    && typeof record.status === "string" && ["received", "unavailable", "uncertain"].includes(record.status)
-    && attemptToken.length > 0 && attemptToken.length <= 64 && typeof record.attemptToken === "string" && record.attemptToken.length <= 64 && record.attemptToken === attemptToken;
+/** The staged tool may use only the completed-Fill reviewed provider. */
+export async function runCompletedFillSubmitStrategy(
+  context: ApplyJobRunContext, options: CompletedFillBrowserOptions, reviewed: PreparedCompletedFillBrowser,
+): Promise<CompletedFillBrowserResult> {
+  let submitted = false;
+  try {
+    const result = await executeBrowserSubmitTool(context, options.scope, options.scope, {
+      submit: async () => { throw new Error("completed_fill_submit_provider_unavailable"); },
+      submitReviewed: createReviewedBrowserSubmitProvider({ run: reviewed.run, confirmationId: "application:" + options.scope.applicationTaskId }),
+      completedFillBinding: options.completedFillBinding,
+    });
+    submitted = result.status === "submitted";
+  } catch { /* The route retains its definitive outcome through a tool failure. */ }
+  return reviewed.settle(submitted);
 }
 export async function runApplyBrowserStrategy(
   context: ApplyJobRunContext,

@@ -134,14 +134,11 @@ async function terminalPostconditions(client: Pick<PoolClient, "query">, scope: 
     && row.workerTaskId === scope.workerTaskId && row.jobStatus === jobStatus && row.workflowState === workflowState
 }
 
-export async function persistReviewedSubmissionStopBeforeRelease(
-  client: PoolClient, scope: ApplicationSubmissionStartScope, proof: ReviewedSubmissionStopProof,
-): Promise<boolean> {
+export async function persistReviewedSubmissionStopBeforeRelease(client: PoolClient, scope: ApplicationSubmissionStartScope, proof: ReviewedSubmissionStopProof): Promise<boolean> {
   const witness = await explicitCommandInterrupt(client, scope)
   const browserStart = await currentBrowserStart(client, scope, proof)
   if (!witness || !browserStart) return false
-  const data = stopRecord(scope, proof, witness, browserStart.id, browserStart.binding)
-  const eventId = "evt_stopped_" + scope.executionId
+  const data = stopRecord(scope, proof, witness, browserStart.id, browserStart.binding), eventId = "evt_stopped_" + scope.executionId
   const prior = await client.query<EventRow>(
     `SELECT "id","actor","data" FROM "application_task_events" WHERE "id"=$1 AND "taskId"=$2 LIMIT 2 FOR UPDATE`,
     [eventId, scope.applicationTaskId],
@@ -160,6 +157,10 @@ export async function persistReviewedSubmissionStopBeforeRelease(
     [eventId, scope.applicationTaskId, REVIEWED_SUBMISSION_STOP_EVENT, STOPPED_BEFORE_SUBMISSION_MESSAGE, JSON.stringify(data)],
   )
   if (inserted.rowCount !== 1) throw new Error("reviewed_submission_stop_receipt_write_failed")
+  return writeStoppedSubmissionTaskAndJobWithClient(client, scope)
+}
+/** Caller holds the exact owner locks and has validated the durable Stop proof. */
+export async function writeStoppedSubmissionTaskAndJobWithClient(client: PoolClient, scope: ApplicationSubmissionStartScope): Promise<true> {
   const task = await client.query(
     `UPDATE "application_tasks" SET "status"='failed',"checkpoint"='turn_stopped_before_submit',error=$7,"completedAt"=NOW(),"updatedAt"=NOW() WHERE "id"=$1 AND "userId"=$2 AND "jobId"=$3 AND "sessionId"=$4 AND "fillTurnId"=$5 AND "fillTurnSessionId"=$4 AND "fillTurnUserId"=$2 AND "workerTaskId"=$6 AND "status"='filling' AND "checkpoint"='submission_request_started' RETURNING "id"`,
     [scope.applicationTaskId, scope.userId, scope.jobId, scope.sessionId, scope.fillTurnId, scope.workerTaskId, STOPPED_BEFORE_SUBMISSION_MESSAGE],
@@ -172,7 +173,6 @@ export async function persistReviewedSubmissionStopBeforeRelease(
   if (job.rowCount !== 1) throw new Error("reviewed_submission_stop_job_changed")
   return true
 }
-
 function sameStopRecord(value: unknown, expected: StopRecord): boolean {
   const parsed = parseStopRecord(value)
   if (!parsed) return false

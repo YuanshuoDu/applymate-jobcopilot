@@ -1,0 +1,184 @@
+import { readFile } from "node:fs/promises"
+import { posix } from "node:path"
+import process from "node:process"
+import {
+  COMPLETED_FILL_GRANT_FIRST_ACK_HELD, COMPLETED_FILL_STOP_FIRST_ARMED,
+} from "./application-task-full-loop.completed-fill-barriers.fixture.mjs"
+
+const DATABASE = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+const REDIS = "redis://127.0.0.1:6379/15"
+const MAX_LINE = 4096
+const ARM = "arm-completed-fill-stop "
+const RELEASE = "release-completed-fill-stop "
+const ABORTED = "COMPLETED_FILL_CONTROLLER_ABORTED"
+const COORDINATES = ["userId", "sessionId", "jobId", "applicationTaskId", "fillTurnId", "approvalId", "rootTaskId"]
+const TRANSPORT = new Set(["REVIEWED_MULTIPART_CAPTURE bound", "REVIEWED_MULTIPART_START_ACKNOWLEDGED",
+  "REVIEWED_MULTIPART_RECEIPT_OBSERVING", "REVIEWED_MULTIPART_RECEIPT_VERIFIED"])
+const SETTLEMENTS = new Set(["stopped", "submitted", "submission_uncertain", "pre_claim_unavailable",
+  "stale_scope", "commit_uncertain", "unchanged", "unavailable"])
+
+export async function readCompletedFillWorkerFixtureEnvironment() {
+  const env = process.env
+  const userId = env.APPLICATION_TASK_FULL_LOOP_USER_ID, path = env.APPLICATION_TASK_FULL_LOOP_SOCKET_PATH
+  const socketPath = `${path}.rs`, caPath = env.AGENT_TEST_TLS_CA_PATH
+  const tag = env.PGAPPNAME
+  if (process.platform !== "linux" || env.CI !== "true" || env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== "true"
+    || env.AGENT_RUNTIME_PG_TEST_REQUIRED !== "true" || env.AGENT_RUNTIME_PG_TEST_URL !== DATABASE || env.DATABASE_URL !== DATABASE
+    || env.AGENT_TURN_REDIS_TEST_DISPOSABLE !== "true" || env.RUN_AGENT_TURN_REDIS_INTEGRATION !== "1"
+    || env.AGENT_TURN_REDIS_TEST_URL !== REDIS || env.REDIS_URL !== REDIS
+    || env.APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED !== "true" || env.CLOAK_PROXY_URL !== "http://127.0.0.1:9443"
+    || env.CLOAKBROWSER_AUTO_UPDATE !== "false" || !env.AGENT_TEST_TLS_CERT_PATH || !env.AGENT_TEST_TLS_KEY_PATH || !caPath
+    || typeof userId !== "string" || userId.length > 128 || !/^full-loop-user-[a-zA-Z0-9_-]+$/.test(userId)
+    || typeof tag !== "string" || !/^[A-Za-z0-9_.-]{1,63}$/.test(tag)
+    || !path || !posix.isAbsolute(path) || posix.normalize(path) !== path
+    || socketPath === env.APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH) throw new Error(ABORTED)
+  const ca = await readFile(caPath).catch(() => null)
+  if (!ca?.length) throw new Error(ABORTED)
+  return Object.freeze({ userId, socketPath, ca })
+}
+
+const exact = (value, keys) => value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype
+  && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key))
+const validId = value => typeof value === "string" && value.length > 0 && value.length <= 256
+  && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value)
+
+function parseArm(json, userId) {
+  try {
+    const data = JSON.parse(json)
+    if (!exact(data, ["order", "coordinates"]) || (data.order !== "stop-first" && data.order !== "grant-first")) return null
+    const coords = data.coordinates
+    const keys = coords && Object.hasOwn(coords, "sourceTurnId") ? [...COORDINATES, "sourceTurnId"] : COORDINATES
+    if (!exact(coords, keys) || !keys.every(key => validId(coords[key])) || coords.userId !== userId
+      || coords.approvalId !== `application-fill:${coords.applicationTaskId}:${coords.fillTurnId}`
+      || coords.sourceTurnId === coords.fillTurnId) return null
+    // Count key tokens before accepting the decoded shape, so overwritten duplicate keys fail closed.
+    const keyCount = [...json.matchAll(/"(?:[^"\\]|\\.)*"\s*(:)?/g)].filter(token => token[1]).length
+    if (keyCount !== keys.length + 2) return null
+    return { order: data.order, coordinates: Object.freeze(coords) }
+  } catch { return null }
+}
+
+/** One worker fixture, with the parent pipe as the sole command source. */
+export async function createCompletedFillStopFixtureControl({ queue, environment, report }) {
+  const ordinaryIdle = () => queue.applyWorker.opts?.autorun === false && queue.applyWorker.isRunning() === false
+  if (!ordinaryIdle() || await queue.applyQueue.isPaused() !== true || !ordinaryIdle()) throw new Error(ABORTED)
+  const { userId, socketPath, ca } = environment
+  let controller, attempt, controllerClose, closing, detachParent, pendingPhase
+  let ready = false, settled = false, aborted = false, stopping = false, listening = false
+
+  function abort() {
+    if (aborted) return
+    aborted = true
+    report(ABORTED)
+  }
+
+  function closeController() {
+    if (controller && !controllerClose) {
+      controllerClose = Promise.resolve().then(() => controller.close()).then(
+        outcome => outcome === "closed" ? "closed" : "uncertain", () => "uncertain",
+      )
+    }
+    return controllerClose
+  }
+
+  async function arm({ order, coordinates }) {
+    try {
+      const { createGuardedCompletedFillFixtureController, COMPLETED_FILL_GRANT_FIRST_ARMED } =
+        await import("./application-task-full-loop.completed-fill-controller.fixture.mjs")
+      if (stopping) return
+      const phases = order === "stop-first" ? [COMPLETED_FILL_STOP_FIRST_ARMED]
+        : [COMPLETED_FILL_GRANT_FIRST_ARMED, COMPLETED_FILL_GRANT_FIRST_ACK_HELD]
+      let nextPhase = 0
+      controller = createGuardedCompletedFillFixtureController({ queue, order, coordinates, ca, socketPath, report(marker) {
+        if (!ready || settled || aborted || stopping) return
+        if (TRANSPORT.has(marker)) report(marker)
+        else if (!pendingPhase && nextPhase < phases.length && marker === phases[nextPhase]) {
+          nextPhase += 1
+          pendingPhase = marker
+          report(marker)
+        }
+      } })
+      await controller.start()
+      if (stopping) return
+      ready = true
+      report("COMPLETED_FILL_CONTROLLER_READY")
+      const result = await controller.waitForSettlement()
+      if (stopping) return
+      if (!SETTLEMENTS.has(result?.state)) throw new Error(ABORTED)
+      settled = true
+      pendingPhase = undefined
+      report(`COMPLETED_FILL_STOP_SETTLED ${result.state}`)
+    } catch {
+      if (!stopping) abort()
+      await closeController()
+    }
+  }
+
+  function accept(line) {
+    if (stopping || aborted || settled) return
+    if (line.startsWith(ARM)) {
+      const parsed = !attempt && parseArm(line.slice(ARM.length), userId)
+      if (parsed) attempt = arm(parsed)
+    } else if (ready && pendingPhase && line === RELEASE + pendingPhase) {
+      try {
+        if (controller.release(pendingPhase) === true) pendingPhase = undefined
+      } catch {
+        abort()
+        void closeController()
+      }
+    }
+  }
+
+  function waitForParent(input, onWakeupCommand) {
+    if (listening || stopping) return Promise.reject(new Error(ABORTED))
+    listening = true
+    return new Promise(resolve => {
+      let frame = "", discarded = false
+      const done = () => {
+        input.off("data", receive).off("end", done).off("error", done)
+        input.pause()
+        frame = ""
+        detachParent = undefined
+        resolve()
+      }
+      detachParent = done
+      function receive(chunk) {
+        if (typeof chunk !== "string") return
+        for (let cursor = 0; cursor < chunk.length && detachParent;) {
+          const end = chunk.indexOf("\n", cursor), limit = end < 0 ? chunk.length : end
+          if (!discarded && frame.length + limit - cursor <= MAX_LINE) frame += chunk.slice(cursor, limit)
+          else { discarded = true; frame = "" }
+          if (end < 0) return
+          if (!discarded) {
+            const line = frame.endsWith("\r") ? frame.slice(0, -1) : frame
+            if (line === "shutdown") { done(); return }
+            if (line === "start-reviewed-wakeups" || line === "stop-reviewed-wakeups") onWakeupCommand(line)
+            else accept(line)
+          }
+          frame = ""
+          discarded = false
+          cursor = end + 1
+        }
+      }
+      input.on("data", receive).once("end", done).once("error", done)
+      if (input.readableEnded || input.destroyed) done()
+    })
+  }
+
+  function close() {
+    if (closing) return closing
+    stopping = true
+    detachParent?.()
+    if (attempt && !settled) abort()
+    void closeController()
+    closing = Promise.resolve().then(async () => {
+      await attempt
+      const outcome = await closeController() ?? "closed"
+      if (outcome !== "closed") abort()
+      return outcome
+    })
+    return closing
+  }
+
+  return Object.freeze({ waitForParent, close })
+}
