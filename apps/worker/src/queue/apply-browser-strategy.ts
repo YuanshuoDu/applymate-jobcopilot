@@ -11,7 +11,9 @@ import { runPersonioFlow } from "../flows/personio-flow.js";
 import { runSmartRecruitersFlow } from "../flows/smartrecruiters-flow.js";
 import type { SubmissionRequestIntent } from "../flows/submission-intent.js";
 import { createPgApplicationSubmitTool, type ApplicationSubmitOutput } from "../runtime/tools/application-submit-tool.js";
-import { createBrowserApplicationSubmitProvider } from "../runtime/tools/browser-submit-provider.js";
+import {
+  createBrowserApplicationSubmitProvider, createReviewedBrowserSubmitProvider, type ReviewedBrowserSubmitRunner,
+} from "../runtime/tools/browser-submit-provider.js";
 import { linkAbortSignals } from "../runtime/interrupt/bridge.js";
 import { shouldUsePattern } from "../patterns/confidence.js";
 import { replayPattern } from "../patterns/replay.js";
@@ -23,25 +25,34 @@ export async function runApplySubmitStrategy(
   context: ApplyJobRunContext,
   page: Page,
   runBrowserFlow: (typedSubmitGuard?: (intent?: SubmissionRequestIntent) => Promise<boolean>) => Promise<HarnessResult>,
+  runReviewedBrowserFlow?: ReviewedBrowserSubmitRunner,
 ): Promise<HarnessResult> {
   const { payload, submissionIdentity } = context;
   const { userId, jobId, receiptId, constraintHash, applicationTaskId } = payload;
   const approvedTurnScope = context.state.approvedTurnScope;
   if (payload.operation !== "submit" || !submissionIdentity) return runBrowserFlow();
   if (!approvedTurnScope) throw new Error("Approved application submission is missing its durable Turn scope.");
+  const { state } = context;
+  const finishRouteWork = async (result: HarnessResult, reviewed: boolean): Promise<HarnessResult> => {
+    if (state.submissionRouteState.work) await state.submissionRouteState.work;
+    if (state.submissionAcknowledgementUncertain
+      || (reviewed && result.status === "submitted" && (!state.submissionRequestStarted || state.submissionFenceUnavailable))) {
+      return { ...result, status: "manual", error: UNCONFIRMED_SUBMISSION_MESSAGE };
+    }
+    return result;
+  };
+  const confirmationId = "application:" + applicationTaskId;
   const submit = createBrowserApplicationSubmitProvider({
-    run: async (beforeSubmit) => {
-      const result = await runBrowserFlow(beforeSubmit);
-      const activeRouteWork = context.state.submissionRouteState.work;
-      if (activeRouteWork) await activeRouteWork;
-      return context.state.submissionAcknowledgementUncertain
-        ? { ...result, status: "manual", error: UNCONFIRMED_SUBMISSION_MESSAGE }
-        : result;
-    },
-    confirmationId: "application:" + applicationTaskId,
+    run: async beforeSubmit => finishRouteWork(await runBrowserFlow(beforeSubmit), false),
+    confirmationId,
     postSubmitUrl: () => page.url(),
   });
-  const tool = createPgApplicationSubmitTool({ pool: getPool(), submit, identity: submissionIdentity });
+  const submitReviewed = state.flow === "greenhouse" && !payload.dryRun && runReviewedBrowserFlow
+    ? createReviewedBrowserSubmitProvider({
+      run: async input => finishRouteWork(await runReviewedBrowserFlow(input), true), confirmationId,
+    })
+    : undefined;
+  const tool = createPgApplicationSubmitTool({ pool: getPool(), submit, identity: submissionIdentity, ...(submitReviewed ? { submitReviewed } : {}) });
   const linkedSignal = linkAbortSignals([AbortSignal.timeout(APPLY_TIMEOUT_MS), context.state.stopController.signal]);
   let toolResult: ApplicationSubmitOutput;
   try {
