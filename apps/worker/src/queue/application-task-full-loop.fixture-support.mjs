@@ -218,7 +218,7 @@ function fillTaskDisposition(waitStatus, matchedTaskIds, targetTaskId, taskStatu
 }
 
 export function reviewedMultipartFinalGate(userId, report) {
-  const sessionId = "full-loop-reviewed-session-" + userId.slice("full-loop-user-".length) + "-multipart"
+  const sessionId = "full-loop-reviewed-session-" + userId.slice("full-loop-user-".length)
   let pendingRelease, held = false
   return {
     sessionId,
