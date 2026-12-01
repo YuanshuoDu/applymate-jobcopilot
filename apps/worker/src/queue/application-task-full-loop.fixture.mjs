@@ -264,6 +264,8 @@ async function startWorker() {
         const subagents = bootstrapOptions.subagents
         return {
           ...bootstrapOptions,
+          // Source admission and dependency resume both pass through the real Turn dispatch scan.
+          turnRecoveryIntervalMs: 250,
           ...(subagents ? { subagents: { ...subagents, intervalMs: 250 } } : {}),
         }
       },
