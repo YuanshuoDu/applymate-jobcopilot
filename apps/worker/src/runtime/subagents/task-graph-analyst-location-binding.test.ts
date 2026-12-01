@@ -147,6 +147,18 @@ function readBackClient(rows: unknown[], origin = [originalProposal()]) {
 }
 
 describe("readObjectiveAnalystLocationPlanBinding", () => {
+  it("rejects changes to the immutable Analyst node after the plan revision", async () => {
+    const row = await persistedRow()
+    mocks.optIn.mockResolvedValue(answer.askStepId)
+    mocks.revalidate.mockResolvedValue(answer)
+    const changedAnalyst = { ...analystNode, goal: "Use a different analysis goal" }
+    const snapshot = { ...after, nodes: [sourceNode, changedAnalyst] }
+    const graph = { ...currentGraph, item: { ...currentGraph.item, content: snapshot }, snapshot }
+
+    await expect(readObjectiveAnalystLocationPlanBinding(readBackClient([row]).client, owner, graph, changedAnalyst))
+      .resolves.toEqual({ kind: "invalid" })
+    expect(mocks.revalidate).not.toHaveBeenCalled()
+  })
   it("derives requiredness from the original owned Plan Step when its private binding is missing", async () => {
     const { client, query } = readBackClient([])
     mocks.optIn.mockResolvedValue(answer.askStepId)

@@ -8,7 +8,7 @@ import { parsePersistedTaskGraphReceipt } from "./task-graph-pg-event-validation
 import { verifyCompletedScoutDependencies } from "./task-graph-pg-completed-dependency-verification.js"
 import { appendTaskGraphReceipt } from "./task-graph-pg-events.js"
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
-import { canonicalTaskGraphJson, type StoredTaskGraphNode, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
+import { canonicalTaskGraphJson, parseTaskGraphSnapshot, type StoredTaskGraphNode, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import type { TaskGraphVerificationDependencyBinding } from "./task-graph-verification-report.js"
 
 export const OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT = "native_verification.objective_analyst_location_binding_receipt"
@@ -168,6 +168,10 @@ export async function readObjectiveAnalystLocationPlanBinding(client: Queryable,
   if (plan.receiptId !== event.id || plan.receiptSequence !== steeringReconciliationSequence(event.sequence)?.toString()
     || plan.stepId !== step || plan.fingerprint !== payload?.fingerprint || plan.resultingRevision !== receipt.revision
     || plan.analystNodeKey !== analyst.key) return { kind: "invalid" }
+  try {
+    const admitted = parseTaskGraphSnapshot(planItem?.content).nodes.find(node => node.key === analyst.key && node.taskId === analyst.taskId)
+    if (!admitted || canonicalTaskGraphJson(admitted) !== canonicalTaskGraphJson(analyst)) return { kind: "invalid" }
+  } catch { return { kind: "invalid" } }
   const answer = await revalidateConsumedObjectiveLocationAnswer(client,
     { ...scope, stepId: step, parentAttemptCount: stored.binding.answer.rootAttemptCount },
     askStep, plan.callId, plan.expectedRevision, plan.fingerprint)
