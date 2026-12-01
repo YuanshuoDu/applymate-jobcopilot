@@ -66,6 +66,7 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
     query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
       calls.push({ sql, values })
       if (/^BEGIN(?: ISOLATION LEVEL READ COMMITTED)?$/.test(sql) || ["COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config")) return { rows: [], rowCount: 0 }
+      if (sql.includes("AS transaction_id")) return { rows: [{ transaction_id: "100" }], rowCount: 1 }
       if (sql.includes("pg_advisory_xact_lock")) return { rows: [], rowCount: 1 }
       if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "100" }], rowCount: 1 }
       if (sql.includes('SELECT "eventSequence" FROM "agent_sessions"')) return { rows: [{ eventSequence: sequence }], rowCount: 1 }
@@ -617,7 +618,10 @@ describe("atomic Turn terminal commit", () => {
       `turn:${owner.turnId}:event:final-completed:${recorded.terminal.finalItemId}:1`])
   })
 
-  it("validates before terminal writes and bypasses the guard on committed replay after source changes", async () => {
+  it.each([
+    { lane: "ordinary", options: undefined },
+    { lane: "reviewed Fill", options: { reviewedFillSourceFence: true } as const },
+  ])("validates $lane before terminal writes and replays only the exact committed response after source changes", async ({ options }) => {
     const fake = makePool()
     let sourceCurrent = true
     const guard = vi.fn(async (client: pg.PoolClient) => {
@@ -630,11 +634,14 @@ describe("atomic Turn terminal commit", () => {
       }
     })
 
-    await expect(commitTurnTerminal(fake.pool, input, guard)).resolves.toMatchObject({ status: "completed" })
+    const completed = await commitTurnTerminal(fake.pool, input, guard, options)
+    expect(completed.status).toBe("completed")
     expect(guard).toHaveBeenCalledTimes(1)
     sourceCurrent = false
 
-    await expect(commitTurnTerminal(fake.pool, input, guard)).resolves.toMatchObject({ status: "completed" })
+    await expect(commitTurnTerminal(fake.pool, input, guard, options)).resolves.toEqual(completed)
+    await expect(commitTurnTerminal(fake.pool, { ...input, finalContent: { text: "different" } }, guard, options))
+      .rejects.toThrow("final item")
     expect(guard).toHaveBeenCalledTimes(1)
     expect(fake.items.size).toBe(1)
     expect(fake.events.size).toBe(4)
@@ -642,6 +649,14 @@ describe("atomic Turn terminal commit", () => {
     const guardIndex = fake.calls.findIndex(({ sql }) => sql === "GUARD")
     const itemIndex = fake.calls.findIndex(({ sql }) => sql.includes('INSERT INTO "agent_items"'))
     expect(guardIndex).toBeLessThan(itemIndex)
+    expect(fake.calls.filter(({ sql }) => sql.includes("AS lock_acquired"))).toHaveLength(options ? 3 : 0)
+  })
+
+  it("rejects the reviewed source-fence option without a finalization guard before opening a transaction", async () => {
+    const fake = makePool()
+    await expect(commitTurnTerminal(fake.pool, input, undefined, { reviewedFillSourceFence: true }))
+      .rejects.toThrow("reviewed Fill finalization guard")
+    expect(fake.pool.connect).not.toHaveBeenCalled()
   })
 
   it("rolls back a blocked finalization before creating any terminal record", async () => {

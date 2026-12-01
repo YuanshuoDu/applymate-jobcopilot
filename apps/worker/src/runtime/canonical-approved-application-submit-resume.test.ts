@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { Pool } from "pg"
+import { buildAgentSourceMaterialFenceKey } from "@jobcopilot/shared"
 import type { CanonicalApprovedApplicationSubmitResumeProof } from "./canonical-approved-application-submit-resume-proof.js"
 import { prepareApprovedApplicationFillTerminal } from "./canonical-approved-application-submit-resume.js"
 import type { CanonicalTurnState } from "./canonical-turn-state.js"
@@ -49,15 +50,15 @@ function harness(options: {
 } = {}) {
   const statements: Array<{ sql: string; args: readonly unknown[] }> = []
   const insertFailure = new Error("offline final Item write interrupted")
+  const inputMarker = options.reviewed ? { reviewedApplicationMaterialSource: {
+    schemaVersion: "agent-harness.v2.selected-job-reviewed-fill-source.v1", sourceTurnId: "source-1",
+  } } : {}
   const readClient = {
     query: vi.fn(async (sql: string, args: readonly unknown[] = []) => {
       if (sql.includes('SELECT turn."input"')) {
         expect(sql).toContain(`session."status"='running'`)
         expect(args).toEqual([lease.turnId, lease.sessionId, lease.userId, rootTaskId, lease.ownerId, lease.leaseVersion, now()])
-        const input = options.reviewed ? { reviewedApplicationMaterialSource: {
-          schemaVersion: "agent-harness.v2.selected-job-reviewed-fill-source.v1", sourceTurnId: "source-1",
-        } } : {}
-        return { rows: options.waitingSession ? [] : [{ input }] }
+        return { rows: options.waitingSession ? [] : [{ input: inputMarker }] }
       }
       if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config")) return { rows: [] }
       throw new Error("unexpected preparation SQL")
@@ -67,12 +68,13 @@ function harness(options: {
   const terminalClient = {
     query: vi.fn(async (sql: string, args: readonly unknown[] = []) => {
       statements.push({ sql, args })
+      if (sql.includes("AS transaction_id")) return { rows: [{ transaction_id: "177" }] }
       if (sql.includes("AS \"xid8\"")) return { rows: [{ xid8: "177" }] }
       if (sql.includes("pg_advisory_xact_lock") || sql.includes("set_config") || sql.startsWith("BEGIN") || sql === "ROLLBACK") return { rows: [] }
       if (options.derivedAdmissionAtCommit && sql.includes(`session."status" = 'running'`)) return { rows: [] }
       if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: lease.sessionId }] }
       if (sql.includes('FROM "agent_turns" AS turn')) return { rows: [{
-        id: lease.turnId, status: "in_progress", finalResponse: null, source: "user", executionMode: "canonical_task_graph", input: {},
+        id: lease.turnId, status: "in_progress", finalResponse: null, source: "user", executionMode: "canonical_task_graph", input: inputMarker,
       }] }
       if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{
         id: rootTaskId, status: "running", leaseOwner: lease.ownerId, attemptCount: 1, result: null, interruptRequestedAt: null, allowedActions: [],
@@ -128,11 +130,29 @@ describe("private approved application Fill terminal continuation", () => {
     expect(test.terminalClient.query).not.toHaveBeenCalled()
   })
 
-  it("keeps a reviewed result read-only until the writer can take the source fence before Session locks", async () => {
+  it("revalidates reviewed Fill under the exact owner source fence before the canonical writer writes", async () => {
     const test = harness({ reviewed: true })
     const terminal = await prepareApprovedApplicationFillTerminal(test.input)
-    await expect(terminal.commit()).rejects.toThrow("approved_application_fill_resume_source_fence_unavailable")
-    expect(test.terminalClient.query).not.toHaveBeenCalled()
+    expect(test.readClient.query.mock.calls.some(([sql]) => sql.includes("pg_advisory_xact_lock"))).toBe(false)
+    readProof.mockImplementationOnce(async () => {
+      expect(test.statements.slice(0, 9)).toEqual([
+        { sql: "BEGIN ISOLATION LEVEL READ COMMITTED", args: [] },
+        { sql: "SELECT set_config($1, $2, true)", args: ["app.user_id", lease.userId] },
+        { sql: expect.stringContaining("AS lock_acquired"), args: [buildAgentSourceMaterialFenceKey(lease.userId)] },
+        { sql: "SELECT pg_current_xact_id()::text AS transaction_id", args: [] },
+        { sql: expect.stringContaining("pg_advisory_xact_lock"), args: ["applymate:root-task-history-chronology:", lease.userId] },
+        { sql: 'SELECT pg_current_xact_id()::text AS "xid8"', args: [] },
+        { sql: expect.stringMatching(/FROM "agent_sessions" .*FOR UPDATE/), args: [lease.sessionId, lease.userId] },
+        { sql: expect.stringMatching(/FROM "agent_turns" AS turn[\s\S]*FOR UPDATE/), args: [lease.turnId, lease.sessionId, lease.userId, lease.ownerId, lease.leaseVersion, rootTaskId] },
+        { sql: expect.stringMatching(/FROM "sub_agent_tasks"[\s\S]*FOR UPDATE/), args: [rootTaskId, lease.sessionId, lease.turnId] },
+      ])
+      expect(test.statements.some(({ sql }) => sql.startsWith("INSERT"))).toBe(false)
+      return proof
+    })
+    await expect(terminal.commit()).rejects.toBe(test.insertFailure)
+    expect(readProof).toHaveBeenLastCalledWith(test.terminalClient, { lease, rootTaskId, now: now() })
+    expect(test.rootTasks.checkCompletion).toHaveBeenLastCalledWith(expect.objectContaining({ client: test.terminalClient, terminalAdmission: expect.any(Object) }))
+    expect(test.statements.at(-1)?.sql).toBe("ROLLBACK")
   })
 
   it("does not reuse the writer's existing submission-uncertainty admission", async () => {
@@ -154,10 +174,11 @@ describe("private approved application Fill terminal continuation", () => {
     expect(test.statements.some(({ sql }) => sql.startsWith("INSERT"))).toBe(false)
   })
 
-  it.each(["approval changed", "step changed", "graph changed"] as const)("rolls back before writing when the %s", async reason => {
-    const test = harness({ mismatchedStep: reason === "step changed" })
+  it.each(["approval changed", "reviewed material no longer verifies", "step changed", "graph changed"] as const)("rolls back before writing when the %s", async reason => {
+    const test = harness({ reviewed: reason === "reviewed material no longer verifies", mismatchedStep: reason === "step changed" })
     const terminal = await prepareApprovedApplicationFillTerminal(test.input)
     if (reason === "approval changed") readProof.mockResolvedValueOnce({ ...proof, approvalScopeHash: "f".repeat(64) })
+    if (reason === "reviewed material no longer verifies") readProof.mockResolvedValueOnce(null)
     if (reason === "graph changed") test.rootTasks.checkCompletion.mockResolvedValueOnce({
       ok: true, [TASK_GRAPH_FINAL_SUMMARY_BINDING]: { ...binding, graphRevision: binding.graphRevision + 1 },
     })
@@ -180,6 +201,7 @@ describe("private approved application Fill terminal continuation", () => {
       `turn:${lease.turnId}:event:step-completed:${terminal.step.id}`])
     const insert = test.statements.find(({ sql }) => sql.startsWith('INSERT INTO "agent_items"'))
     expect(insert?.args.slice(1, 5)).toEqual([lease.sessionId, lease.turnId, terminal.step.id, rootTaskId])
+    expect(test.statements.some(({ sql }) => sql.includes("AS lock_acquired"))).toBe(false)
     const final = JSON.parse(String(insert?.args[5])) as { text: string }
     expect(final.text).toContain("do not confirm that an application was submitted")
     expect(test.terminalClient.query).toHaveBeenCalledWith("ROLLBACK")

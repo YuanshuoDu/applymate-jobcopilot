@@ -120,9 +120,8 @@ export async function prepareApprovedApplicationFillTerminal(input: Input): Prom
     step,
     async commit() {
       if (signal.aborted) throw new Error("approved_application_fill_resume_interrupted")
-      // The current writer invokes its guard after taking the Session lock.
-      if (current.reviewed) throw new Error("approved_application_fill_resume_source_fence_unavailable")
-      return commitTurnTerminal(pool, { ...terminal, owner, response, now: now() }, guard)
+      return commitTurnTerminal(pool, { ...terminal, owner, response, now: now() }, guard,
+        current.reviewed ? { reviewedFillSourceFence: true } : undefined)
     },
   })
 }
