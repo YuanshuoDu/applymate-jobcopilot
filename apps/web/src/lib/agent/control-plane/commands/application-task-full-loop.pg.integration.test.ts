@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
 import { spawn, type ChildProcess } from "node:child_process"
 import { createServer, type Server } from "node:http"
@@ -7,6 +7,7 @@ import { access, unlink } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
+import { isDeepStrictEqual } from "node:util"
 
 import { Prisma, PrismaClient } from "@prisma/client"
 import { hashApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol"
@@ -44,6 +45,7 @@ const ids = {
 }
 // Earlier full-loop cases can exhaust the primary applicant's Greenhouse rate limit.
 const multipartCandidate = { userId: `${ids.user}-multipart`, resumeId: `${ids.resume}-multipart`, email: `m${candidateEmail}` }
+const preIntentCandidate = { userId: `${ids.user}-pre-intent`, resumeId: `${ids.resume}-pre-intent`, email: `p${candidateEmail}` }
 const SAFE_DIAGNOSTIC_ERROR_CODES = new Set([
   "turn_execution_failed",
   "reviewed_application_review_denied",
@@ -276,7 +278,7 @@ async function assertEgressBlocked(): Promise<void> {
   }
 }
 
-function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker"): Child {
+function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker"): Child {
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode], {
     cwd: workerCwd,
     env: {
@@ -290,7 +292,8 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST: mode === "worker" ? "true" : "false",
       BULLMQ_STALLED_INTERVAL_MS: "30000",
       ...(mode !== "site" ? {
-        APPLICATION_TASK_FULL_LOOP_USER_ID: mode === "reviewed-submit-worker" ? multipartCandidate.userId : ids.user,
+        APPLICATION_TASK_FULL_LOOP_USER_ID: mode === "reviewed-submit-worker" ? multipartCandidate.userId
+          : mode === "reviewed-pre-intent-worker" ? preIntentCandidate.userId : ids.user,
       } : {}),
     },
     stdio: ["pipe", "pipe", "pipe"],
@@ -1085,8 +1088,9 @@ async function reviewedWakeupCheckpoint(userId: string, sessionId: string, turnI
   }
 }
 
-async function startReviewedSource(label: "positive" | "denied" | "multipart"): Promise<ReviewedScenario> {
-  const { userId, id: resumeId } = await seedCandidate(label === "multipart" ? multipartCandidate : undefined)
+async function startReviewedSource(label: "positive" | "denied" | "multipart" | "pre-intent"): Promise<ReviewedScenario> {
+  const candidate = label === "multipart" ? multipartCandidate : label === "pre-intent" ? preIntentCandidate : undefined
+  const { userId, id: resumeId } = await seedCandidate(candidate)
   if (!worker || exited(worker)) {
     worker = spawnFixture("worker")
     await waitLine(worker, "WORKER_READY", 90_000)
@@ -1608,7 +1612,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     expect((await requestFixtureStats()).submitCount).toBe(1)
   }, 300_000)
 
-  async function witnessReviewedFill(label: "positive" | "multipart", cleanup: (callback: () => Promise<void>) => void) {
+  async function witnessReviewedFill(label: "positive" | "multipart" | "pre-intent", cleanup: (callback: () => Promise<void>) => void) {
     const bridgeOffset = reviewedBridgeAttempts.length
     const scenario = await startReviewedSource(label)
     const proof = await readReviewedSourceProof(scenario)
@@ -1775,6 +1779,262 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     expect(after.reviewedGetCount).toBe(before.reviewedGetCount)
     expect(after.reviewedMaterialExactCount).toBe(before.reviewedMaterialExactCount)
     await assertNoReviewedSubmit(scenario.sessionId, applicationTaskId)
+  }, 300_000)
+
+
+  type ReviewedFillWitness = Awaited<ReturnType<typeof witnessReviewedFill>>
+  type FillEventScope = { sessionId: string; turnId: string }
+
+  async function assertReviewedPreIntent(fill: ReviewedFillWitness, browserBefore: FixtureStats) {
+    const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId } = fill
+    const [approval, wait, session, task, outboxCount, queuedEventCount, attemptCount, jobs, stats] = await Promise.all([
+      testDb.agentApproval.findFirstOrThrow({ where: { id: approvalId, userId, sessionId, jobId, turnId: fillTurnId,
+        taskId: applicationTaskId, type: "submit_application" }, select: { status: true, decidedAt: true, consumedAt: true, revision: true } }),
+      testDb.agentItem.findFirstOrThrow({ where: { id: "agent-wait:approval:" + approvalId, sessionId, turnId: fillTurnId,
+        type: "approval_request" }, select: { status: true, revision: true, content: true } }),
+      testDb.agentSession.findFirstOrThrow({ where: { id: sessionId, userId }, select: { status: true } }),
+      testDb.applicationTask.findFirstOrThrow({ where: { id: applicationTaskId, userId, sessionId, jobId,
+        fillTurnId, fillTurnSessionId: sessionId, fillTurnUserId: userId }, select: { status: true, checkpoint: true, workerTaskId: true, question: true } }),
+      testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" } }),
+      testDb.applicationTaskEvent.count({ where: { taskId: applicationTaskId, type: "submission_queued" } }),
+      testDb.submissionAttempt.count({ where: { OR: [{ receiptId: approvalId }, { userId, jobId }] } }),
+      submitQueueJobs(),
+      requestFixtureStats(),
+    ])
+    expect(approval).toMatchObject({ status: "approved", decidedAt: expect.any(Date), consumedAt: null })
+    const content = jsonRecord(wait.content)
+    expect(wait.status === "completed" && wait.revision === 1 && content?.waitKind === "approval"
+      && content.approvalId === approvalId && content.action === "submit_application" && content.decision === "approved"
+      && content.toolCallId === "application-submit:" + applicationTaskId && content.receiptRevision === approval.revision
+      && content.responseAvailable === true && content.respondedAt === approval.decidedAt?.toISOString(), "exact resolved Wait").toBe(true)
+    expect(session.status).toBe("waiting_for_user")
+    expect(task.status === "waiting_for_authorization" && task.checkpoint === "form_filled" && task.workerTaskId === null
+      && task.question === null, "owned application remains paused at form_filled").toBe(true)
+    expect({ outboxCount, queuedEventCount, attemptCount, scopedJobs: jobs.filter(job => jsonString(job.data, "applicationTaskId") === applicationTaskId).length })
+      .toEqual({ outboxCount: 0, queuedEventCount: 0, attemptCount: 0, scopedJobs: 0 })
+    expect({
+      submitCount: stats.submitCount, reviewedSubmitCount: stats.reviewedSubmitCount,
+      receiverRequests: stats.reviewedReceiverRequestCount, deniedBrowserWrites: stats.deniedBrowserWriteCount,
+      reviewedGets: stats.reviewedGetCount, reviewedMaterialReads: stats.reviewedMaterialExactCount, blockedRequests: stats.blocked.length,
+    }).toEqual({
+      submitCount: browserBefore.submitCount, reviewedSubmitCount: 0, receiverRequests: 0, deniedBrowserWrites: browserBefore.deniedBrowserWriteCount,
+      reviewedGets: browserBefore.reviewedGetCount, reviewedMaterialReads: browserBefore.reviewedMaterialExactCount, blockedRequests: 0,
+    })
+  }
+
+  async function readReviewedFillHistory(scope: FillEventScope) {
+    const [steps, fillers, executionStarts] = await Promise.all([
+      testDb.agentStep.findMany({ where: scope, orderBy: [{ ordinal: "asc" }, { attempt: "asc" }], select: {
+        id: true, taskId: true, ordinal: true, attempt: true, status: true, finishReason: true, errorCode: true,
+        inputTokens: true, outputTokens: true, estimatedCostUsd: true, providerResponseId: true, providerConversationId: true,
+        consumedInputIds: true, startedAt: true, completedAt: true,
+      } }),
+      testDb.subAgentTask.findMany({ where: { ...scope, role: "application_filler" }, select: {
+        id: true, parentTaskId: true, rootTaskId: true, taskType: true, status: true, attemptCount: true,
+        leaseOwner: true, leaseExpiresAt: true, interruptRequestedAt: true, completedAt: true, result: true,
+      } }),
+      testDb.agentEvent.count({ where: { ...scope, type: { in: ["model.started", "tool_call.started"] } } }),
+    ])
+    return { steps, fillers, executionStarts }
+  }
+
+  async function assertReviewedPreIntentTerminal(fill: ReviewedFillWitness, rootTaskId: string, pendingLeaseVersion: number,
+    before: Awaited<ReturnType<typeof readReviewedFillHistory>>) {
+    const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash } = fill
+    const scope = { sessionId, turnId: fillTurnId }, waitItemId = "agent-wait:approval:" + approvalId
+    const turn = await reviewedTurnTerminal(userId, sessionId, fillTurnId).catch(async (error: unknown) => {
+      if (!(error instanceof Error) || error.message !== "reviewed_turn_terminal_timeout") throw error
+      const checkpoint = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
+        .catch(() => ({ snapshotAvailable: false }))
+      throw new Error("reviewed_pre_intent_terminal_timeout; safe checkpoint=" + JSON.stringify(checkpoint))
+    })
+    expect(turn.status === "completed", "original Fill terminal status").toBe(true)
+    expect(turn.rootTaskId === rootTaskId, "original Fill Root").toBe(true)
+    expect(turn.leaseVersion).toBeGreaterThan(pendingLeaseVersion)
+    expect({ leased: turn.leaseOwnerId !== null || turn.leaseExpiresAt !== null, error: diagnosticMachineErrorCode(turn.error) })
+      .toEqual({ leased: false, error: null })
+
+    const [after, roots, items, wakeEvents, artifactCount, turnCount] = await Promise.all([
+      readReviewedFillHistory(scope),
+      testDb.subAgentTask.findMany({ where: { ...scope, parentTaskId: null, role: "orchestrator", taskType: "root" },
+        select: { id: true, rootTaskId: true, status: true, attemptCount: true, leaseOwner: true, leaseExpiresAt: true, completedAt: true, result: true } }),
+      testDb.agentItem.findMany({ where: { ...scope, type: "agent_message", phase: "final_answer", status: "completed" },
+        select: { id: true, taskId: true, stepId: true, revision: true, completedAt: true, content: true } }),
+      testDb.agentEvent.findMany({ where: { ...scope, itemId: waitItemId, type: { in: ["approval.resolved", "turn.wakeup", "turn.resumed"] } },
+        orderBy: { sequence: "asc" }, take: 4, select: { id: true, type: true, actor: true, taskId: true, causationId: true, sequence: true, payload: true } }),
+      testDb.agentArtifact.count({ where: { id: "application:" + applicationTaskId, userId, jobId, hash: artifactHash } }),
+      testDb.agentTurn.count({ where: { userId, sessionId } }),
+    ])
+    expect({ artifactCount, turnCount, executionStarts: after.executionStarts }).toEqual({ artifactCount: 1, turnCount: 3, executionStarts: before.executionStarts })
+    expect(isDeepStrictEqual(after.fillers, before.fillers), "original filler retained its completed attempt").toBe(true)
+    expect(after.steps).toHaveLength(before.steps.length + 1)
+    expect(after.steps.slice(0, -1).every((step, index) => step.id === before.steps[index]?.id), "original Fill Steps retained").toBe(true)
+    const step = after.steps.at(-1)!
+    const turnDigest = createHash("sha256").update(fillTurnId).digest("hex")
+    const terminalStepId = "approved-fill-resume:" + turnDigest + ":" + turn.leaseVersion + ":" + step.ordinal
+    expect(step.id === terminalStepId && step.taskId === rootTaskId && step.ordinal === before.steps.at(-1)!.ordinal + 1,
+      "new deterministic Step on the original Root").toBe(true)
+    expect(step.status === "completed" && step.finishReason === "stop" && step.errorCode === null && step.attempt === 1
+      && step.inputTokens === 0 && step.outputTokens === 0 && Number(step.estimatedCostUsd) === 0
+      && step.providerResponseId === null && step.providerConversationId === null && isDeepStrictEqual(step.consumedInputIds, []),
+    "terminal Step records zero model usage and no consumed inputs").toBe(true)
+    expect(roots).toHaveLength(1)
+    expect(items).toHaveLength(1)
+    const root = roots[0]!, item = items[0]!
+    const finalItemId = "turn:" + fillTurnId + ":item:final:" + step.id
+    expect(root.id === rootTaskId && root.rootTaskId === rootTaskId && item.id === finalItemId
+      && item.taskId === rootTaskId && item.stepId === step.id && item.revision === 1, "same Root, final Item and terminal Step").toBe(true)
+    const stepCount = before.steps.filter(previous => previous.taskId === null || previous.taskId === rootTaskId).length + 1
+    const rootResult = jsonRecord(root.result)
+    expect(root.status === "completed" && root.attemptCount === 1 && root.leaseOwner === null && root.leaseExpiresAt === null
+      && rootResult?.status === "completed" && rootResult.finalItemId === finalItemId
+      && rootResult.waitId === null && rootResult.stepCount === stepCount, "original Root completed with the same final Item").toBe(true)
+    expect([root.completedAt, step.startedAt, step.completedAt, item.completedAt]).toEqual(Array(4).fill(turn.completedAt))
+    expect(turn.completedAt).toBeInstanceOf(Date)
+
+    let final: Record<string, unknown> | null
+    try { final = jsonRecord(JSON.parse(turn.finalResponse ?? "")) }
+    catch { throw new Error("reviewed_pre_intent_final_receipt_invalid") }
+    const itemContent = jsonRecord(item.content), response = jsonString(final, "response")
+    expect(final?.schemaVersion === "agent-harness.v2.final" && final.completed === true && final.terminalReason === "goal_satisfied"
+      && final.stepCount === stepCount && final.toolCallCount === rootResult?.toolCallCount
+      && isDeepStrictEqual(final.evidenceRefs, ["approved-application-fill-completed"])
+      && response?.startsWith("Task-reported results:") === true && itemContent?.text === response
+      && isDeepStrictEqual(itemContent.final, final), "grounded Fill receipt matches the persisted final Item").toBe(true)
+
+    expect(wakeEvents.map(event => event.type)).toEqual(["approval.resolved", "turn.wakeup", "turn.resumed"])
+    const [resolved, wake, resumed] = wakeEvents
+    expect(resolved?.actor === "user" && resolved.taskId === applicationTaskId && resolved.causationId === waitItemId
+      && jsonRecord(resolved.payload)?.status === "approved" && wake?.actor === "user" && wake.causationId === resolved.id
+      && resumed?.actor === "system" && resumed.causationId === wake.id && jsonRecord(resumed.payload)?.resumedFromEventId === wake.id,
+    "user decision through the real Worker wakeup").toBe(true)
+    const wakeOutbox = await testDb.agentOutbox.findFirstOrThrow({ where: { aggregateId: sessionId, topic: "agent.turn.wakeup",
+      idempotencyKey: "agent-event:" + wake!.id }, select: { publishedAt: true, lastError: true } })
+    expect(wakeOutbox).toEqual({ publishedAt: expect.any(Date), lastError: null })
+
+    const events = await testDb.agentEvent.findMany({ where: { ...scope, OR: [
+      { correlationId: step.id, type: { in: ["step.started", "step.completed"] } },
+      { itemId: item.id, type: { in: ["item.started", "item.completed"] } },
+      { type: "turn.completed" },
+    ] }, orderBy: { sequence: "asc" }, select: {
+      id: true, type: true, taskId: true, itemId: true, actor: true, sequence: true, correlationId: true, causationId: true, payload: true,
+    } })
+    expect(events.map(event => event.type)).toEqual(["step.started", "step.completed", "item.started", "item.completed", "turn.completed"])
+    expect(events.every((event, index) => event.actor === "orchestrator" && event.taskId === rootTaskId
+      && (index === 0 || event.causationId === events[index - 1]?.id)), "continuous terminal event chain on the original Root").toBe(true)
+    const [stepStarted, stepCompleted, , , completion] = events
+    const completionPayload = jsonRecord(completion?.payload)
+    expect(stepStarted!.sequence > resumed!.sequence && jsonRecord(stepStarted?.payload)?.stepId === step.id
+      && jsonRecord(stepCompleted?.payload)?.stepId === step.id && completion?.itemId === item.id && completion.correlationId === step.id
+      && completion.sequence === turn.terminalEventSequence && completionPayload?.finalItemId === item.id
+      && completionPayload.turnId === fillTurnId && completionPayload.taskId === rootTaskId,
+    "Turn completion receipt binds the resumed Fill to its terminal Step and final Item").toBe(true)
+  }
+
+
+  it("completes the original reviewed Fill before creating its approved submit intent", async ({ onTestFinished }) => {
+    const queue = applyQueue
+    if (!queue) throw new Error("reviewed_pre_intent_queue_unavailable")
+    await stopFixture(worker)
+    const wasPaused = await queue.isPaused()
+    await queue.pause()
+    let preIntentWorker: Child | undefined
+    let fill: ReviewedFillWitness | undefined
+    let approvalRequest: Promise<number | "route_error"> | undefined
+    let release = () => {}
+    let restoreSpy = () => {}
+    let cleanupStarted = false
+    const submitGate = new Promise<void>(resolve => { release = resolve })
+    onTestFinished(async () => {
+      cleanupStarted = true
+      release()
+      let status: number | "route_error" | undefined
+      try {
+        if (approvalRequest) status = await beforeDeadline(() => approvalRequest!, Date.now() + 20_000)
+      } finally {
+        restoreSpy()
+        await stopFixture(preIntentWorker)
+      }
+      // The publisher is closed. Remove only this disposable scenario's intent and queued work before restoring dequeue.
+      if (fill) {
+        const { userId, sessionId, jobId, applicationTaskId, approvalId } = fill
+        const task = await testDb.applicationTask.findFirst({ where: { id: applicationTaskId, userId, sessionId, jobId }, select: { workerTaskId: true } })
+        await testDb.agentOutbox.deleteMany({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" } })
+        await removeScopedQueueJobs(queue, job => (task?.workerTaskId != null && job.id === task.workerTaskId)
+          || jsonString(job.data, "applicationTaskId") === applicationTaskId, Date.now() + 20_000)
+        expect(await testDb.submissionAttempt.count({ where: { OR: [{ receiptId: approvalId }, { userId, jobId }] } })).toBe(0)
+      }
+      if (!wasPaused) await queue.resume()
+      if (status !== undefined && status !== 200) throw new Error("reviewed_pre_intent_submit_release_failed: " + status)
+    })
+
+    preIntentWorker = spawnFixture("reviewed-pre-intent-worker")
+    worker = preIntentWorker
+    await waitLine(preIntentWorker, "WORKER_READY", 90_000)
+    fill = await witnessReviewedFill("pre-intent", onTestFinished)
+    const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, fillerTaskId, fillerAttemptCount } = fill
+    const pending = await pollReviewed("reviewed_pre_intent_waiting_fill_missing", () => testDb.agentTurn.findFirst({
+      where: { id: fillTurnId, userId, sessionId, status: "waiting_for_approval", leaseOwnerId: null, leaseExpiresAt: null },
+      select: { rootTaskId: true, finalResponse: true, leaseVersion: true },
+    }), 30_000)
+    const { rootTaskId } = pending
+    if (!rootTaskId || pending.finalResponse !== null) throw new Error("reviewed_pre_intent_original_fill_missing")
+    const before = await pollReviewed("reviewed_pre_intent_filler_completion_missing", async () => {
+      const snapshot = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
+      return snapshot.fillers[0]?.status === "completed" ? snapshot : null
+    }, 30_000)
+    expect(before.fillers).toHaveLength(1)
+    const filler = before.fillers[0]!
+    expect(filler.id === fillerTaskId && filler.parentTaskId === rootTaskId && filler.rootTaskId === rootTaskId, "original filler binding").toBe(true)
+    expect(filler.taskType === "application_fill_for_review" && filler.status === "completed" && filler.completedAt instanceof Date
+      && filler.attemptCount === fillerAttemptCount && filler.leaseOwner === null && filler.leaseExpiresAt === null
+      && filler.interruptRequestedAt === null && jsonRecord(filler.result)?.status === "filled_for_user_review",
+    "original filler completed and released its lease").toBe(true)
+    expect(before.steps.length).toBeGreaterThan(0)
+    const browserBefore = await requestFixtureStats()
+
+    const [autoApply, { GET }, { POST }] = await Promise.all([
+      import("@/lib/auto-apply"),
+      import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route"),
+      import("@/app/api/agent/sessions/[id]/actions/route"),
+    ])
+    const token = await signedBearer(userId), prefix = "/api/agent/sessions/" + sessionId
+    const receipt = await GET(apiRequest(prefix + "/approvals/" + approvalId, token, "GET"), {
+      params: Promise.resolve({ id: sessionId, approvalId }),
+    })
+    expect(receipt.status).toBe(200)
+    const nonce = jsonString(await jsonResponse(receipt), "receiptNonce")
+    if (!nonce) throw new Error("reviewed_pre_intent_submit_nonce_unavailable")
+    if (cleanupStarted || exited(preIntentWorker)) throw new Error("reviewed_pre_intent_worker_inactive")
+
+    const queueApplication = autoApply.queueAutonomousApplication
+    let parkedCalls = 0
+    const spy = vi.spyOn(autoApply, "queueAutonomousApplication").mockImplementation(async input => {
+      if (input.applicationTaskId === applicationTaskId && input.userId === userId && input.sessionId === sessionId
+        && input.jobId === jobId && input.approvalId === approvalId && !input.replayOnly) {
+        parkedCalls += 1
+        await submitGate
+      }
+      return queueApplication(input)
+    })
+    restoreSpy = () => { spy.mockRestore() }
+    let approvalStatus: number | "route_error" | undefined
+    approvalRequest = POST(apiRequest(prefix + "/actions", token, "POST", {
+      type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
+    }), { params: Promise.resolve({ id: sessionId }) }).then(response => response.status, () => "route_error" as const).then(status => {
+      approvalStatus = status
+      return status
+    })
+
+    await pollReviewed("reviewed_pre_intent_submit_entry_timeout", async () => {
+      if (approvalStatus !== undefined) throw new Error("reviewed_pre_intent_submit_entry_not_reached: " + approvalStatus)
+      return parkedCalls > 0 ? true : null
+    }, 30_000)
+    await assertReviewedPreIntent(fill, browserBefore)
+    await assertReviewedPreIntentTerminal(fill, rootTaskId, pending.leaseVersion, before)
+    await assertReviewedPreIntent(fill, browserBefore)
+    expect(parkedCalls).toBe(1)
+    expect(approvalStatus).toBeUndefined()
   }, 300_000)
 
   let reviewedBrowserContained = false
