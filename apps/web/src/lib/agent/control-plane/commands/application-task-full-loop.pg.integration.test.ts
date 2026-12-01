@@ -1220,6 +1220,112 @@ describe("multipart runtime observation projection", () => {
   })
 })
 
+type MultipartWakeAttempt = Readonly<{ turnId: string; sessionId: string; ownerId: string }>
+
+const MULTIPART_DLQ_REASONS = ["schema_invalid_payload", "max_retries_exhausted"]
+const MULTIPART_DLQ_ERRORS = ["invalid_payload", "turn_execution_error", "cognitive_agenda_resume_fence_invalid", "lease_not_available", "lease_lost"]
+const MULTIPART_LEASE_RESULTS = ["queued", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user", "interrupted", "failed", "completed"]
+const MULTIPART_QUEUE_RESULT_REASONS = {
+  skipped: ["lease_not_available", "lease_lost"],
+  requeued: ["session_pause_requested", "lease_lost", "question_steering_refresh_committed"],
+  dead_lettered: MULTIPART_DLQ_REASONS,
+} as const
+
+function multipartAttemptMatches(payload: Record<string, unknown> | null, attempt: MultipartWakeAttempt) {
+  return payload?.turnId === attempt.turnId && payload.sessionId === attempt.sessionId && payload.ownerId === attempt.ownerId
+}
+
+function multipartAttemptCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 100_000 ? value : null
+}
+
+function multipartTurnDlqProjection(rows: readonly { aggregateId: string; topic: string; idempotencyKey: string; payload: unknown }[],
+  attempt: MultipartWakeAttempt) {
+  if (rows.length === 0) return { state: "missing" as const }
+  if (rows.length > 1) return { state: "ambiguous" as const }
+  const row = rows[0], payload = jsonRecord(row?.payload)
+  if (!row || row.topic !== "agent.turn.dlq" || row.aggregateId !== attempt.turnId || !payload
+    || Object.keys(payload).sort().join(",") !== "attemptsMade,error_code,ownerId,reason_code,sessionId,turnId"
+    || !multipartAttemptMatches(payload, attempt)) return { state: "invalid" as const }
+  const { reason_code: reasonCode, error_code: errorCode } = payload
+  const attemptsMade = multipartAttemptCount(payload.attemptsMade)
+  if (!attemptsMade || typeof reasonCode !== "string" || !MULTIPART_DLQ_REASONS.includes(reasonCode)
+    || typeof errorCode !== "string" || !MULTIPART_DLQ_ERRORS.includes(errorCode)
+    || row.idempotencyKey !== `turn-dlq:${attempt.turnId}:${attemptsMade}:${reasonCode}`) return { state: "invalid" as const }
+  return { state: "exact" as const, reasonCode, errorCode, attemptsMade }
+}
+
+function multipartTurnReturnvalueProjection(value: unknown) {
+  if (value == null) return { state: "missing" as const }
+  const result = jsonRecord(value), status = result?.status, reasonCode = result?.reasonCode
+  if (typeof status !== "string") return { state: "invalid" as const }
+  if (MULTIPART_LEASE_RESULTS.includes(status) && reasonCode === undefined) {
+    return { state: "exact" as const, status, reasonCode: null }
+  }
+  if (typeof reasonCode === "string" && Object.hasOwn(MULTIPART_QUEUE_RESULT_REASONS, status)
+    && (MULTIPART_QUEUE_RESULT_REASONS[status as keyof typeof MULTIPART_QUEUE_RESULT_REASONS] as readonly string[]).includes(reasonCode)) {
+    return { state: "exact" as const, status, reasonCode }
+  }
+  return { state: "invalid" as const }
+}
+
+function multipartTurnJobProjection(value: unknown, expectedJobId: string | null, attempt: MultipartWakeAttempt) {
+  if (value == null) return { state: "missing" as const }
+  const job = jsonRecord(value), payload = jsonRecord(job?.data)
+  if (!expectedJobId || !job || job.id !== expectedJobId || job.name !== "turn" || !payload
+    || Object.keys(payload).sort().join(",") !== "ownerId,sessionId,turnId" || !multipartAttemptMatches(payload, attempt)) {
+    return { state: "invalid" as const }
+  }
+  return { state: "exact" as const, attemptsMade: multipartAttemptCount(job.attemptsMade),
+    attemptsStarted: multipartAttemptCount(job.attemptsStarted), attemptLimit: multipartAttemptCount(jsonRecord(job.opts)?.attempts),
+    result: multipartTurnReturnvalueProjection(job.returnvalue) }
+}
+
+describe("multipart resumed Turn queue diagnostic", () => {
+  const attempt = { turnId: "private-fill-turn", sessionId: "private-session", ownerId: "wakeup:private-event" }
+  const reasonCode = "max_retries_exhausted", errorCode = "turn_execution_error", attemptsMade = 5
+  const dlq = { topic: "agent.turn.dlq", aggregateId: attempt.turnId, idempotencyKey: `turn-dlq:${attempt.turnId}:${attemptsMade}:${reasonCode}`,
+    payload: { ...attempt, attemptsMade, reason_code: reasonCode, error_code: errorCode } }
+  const job = { id: "private-resumed-queue-job", name: "turn", data: attempt, attemptsMade: 5, attemptsStarted: 5, opts: { attempts: 5 },
+    returnvalue: { status: "dead_lettered", reasonCode, summary: "private exception prose", waitId: "private-wait" } }
+
+  it("reports closed durable DLQ and queue outcomes for the exact approval-wakeup owner", () => {
+    const stored = multipartTurnDlqProjection([dlq], attempt)
+    const delivered = multipartTurnJobProjection(job, job.id, attempt)
+    expect(stored).toEqual({ state: "exact", reasonCode, errorCode, attemptsMade })
+    expect(delivered).toEqual({ state: "exact", attemptsMade: 5, attemptsStarted: 5, attemptLimit: 5,
+      result: { state: "exact", status: "dead_lettered", reasonCode } })
+    expect(JSON.stringify({ stored, delivered })).not.toContain("private")
+  })
+
+  it("distinguishes no DLQ, ambiguity, and invalid or foreign durable evidence", () => {
+    expect(multipartTurnDlqProjection([], attempt)).toEqual({ state: "missing" })
+    expect(multipartTurnDlqProjection([dlq, dlq], attempt)).toEqual({ state: "ambiguous" })
+    const badRows = [{ ...dlq, idempotencyKey: "foreign-key" }, { ...dlq, aggregateId: "foreign-aggregate" },
+      ...[{ turnId: "foreign-turn" }, { sessionId: "foreign-session" }, { ownerId: "foreign-owner" }, { attemptsMade: 0 },
+        { reason_code: "private reason" }, { error_code: "private backend error" }, { rawError: "private prose" }]
+        .map(overrides => ({ ...dlq, payload: { ...dlq.payload, ...overrides } }))]
+    for (const row of badRows) expect(multipartTurnDlqProjection([row], attempt)).toEqual({ state: "invalid" })
+  })
+
+  it("fails closed on queue identity drift and unallowlisted result values or reason pairs", () => {
+    expect(multipartTurnJobProjection(undefined, job.id, attempt)).toEqual({ state: "missing" })
+    for (const mismatch of [{ ...job, id: "wrong-job" }, { ...job, name: "wrong-name" },
+      ...[{ ownerId: "wrong-owner" }, { sessionId: "wrong-session" }, { turnId: "wrong-turn" }]
+        .map(overrides => ({ ...job, data: { ...attempt, ...overrides } }))]) {
+      expect(multipartTurnJobProjection(mismatch, job.id, attempt)).toEqual({ state: "invalid" })
+    }
+    for (const value of ["private text", { status: "private status", reasonCode },
+      { status: "requeued", reasonCode }, { status: "dead_lettered", reasonCode: "private reason" }]) {
+      expect(multipartTurnJobProjection({ ...job, returnvalue: value }, job.id, attempt)).toMatchObject({ result: { state: "invalid" } })
+    }
+    expect(multipartTurnJobProjection({ ...job, returnvalue: null, attemptsStarted: Infinity, attemptsMade: -1 }, job.id, attempt))
+      .toMatchObject({ attemptsMade: null, attemptsStarted: null, result: { state: "missing" } })
+    expect(multipartTurnJobProjection({ ...job, returnvalue: { status: "failed", summary: "private text" } }, job.id, attempt))
+      .toMatchObject({ result: { state: "exact", status: "failed", reasonCode: null } })
+  })
+})
+
 async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWorker?: Child) {
   const { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion } = scope
   const turnScope = { sessionId, turnId: fillTurnId }
@@ -1252,7 +1358,7 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
   const resumed = wake ? await testDb.agentEvent.findFirst({
     where: { ...turnScope, itemId: waitItemId, type: "turn.resumed", actor: "system", causationId: wake.id,
       idempotencyKey: "agent-wakeup:" + wake.id + ":resumed", sequence: { gt: wake.sequence } },
-    select: { sequence: true },
+    select: { sequence: true, createdAt: true },
   }) : null
   const [checkpoint, modelStart] = await Promise.all([
     reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId),
@@ -1260,7 +1366,11 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
       actor: "orchestrator", sequence: { gt: resumed.sequence } }, select: { type: true } }) : null,
   ])
   if (!checkpoint.turn || checkpoint.wakeup.eventCount !== wakeEvents.length) return MULTIPART_WAKE_UNAVAILABLE
-  const [rootRows, failedEvents] = await Promise.all([
+  // The actual wake consumer binds its resumed delivery to this durable event's lease owner.
+  const attempt = wake && resumed ? { ...turnScope, ownerId: `wakeup:${wake.id}` } : null
+  const generation = checkpoint.dispatch?.published ? checkpoint.queue.generation : null
+  const resumedJobId = attempt && generation !== null ? `agent-turn-${Buffer.from(fillTurnId, "utf8").toString("base64url")}-${generation}` : null
+  const [rootRows, failedEvents, dlqRows, resumedJob] = await Promise.all([
     testDb.subAgentTask.findMany({ where: { id: rootTaskId, rootTaskId, parentTaskId: null, sessionId, turnId: fillTurnId,
       role: "orchestrator", taskType: "root", turn: { is: { id: fillTurnId, sessionId, userId } } }, take: 2,
     select: { id: true, rootTaskId: true, parentTaskId: true, sessionId: true, turnId: true, role: true, taskType: true, status: true, failureReason: true } }),
@@ -1269,6 +1379,9 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
       idempotencyKey: { startsWith: `turn:${fillTurnId}:event:turn-failed:` } }, orderBy: { sequence: "desc" }, take: 2,
     select: { id: true, sessionId: true, turnId: true, taskId: true, type: true, actor: true, correlationId: true,
       itemId: true, sequence: true, idempotencyKey: true, payload: true } }),
+    resumed ? testDb.agentOutbox.findMany({ where: { topic: "agent.turn.dlq", aggregateId: fillTurnId,
+      createdAt: { gte: resumed.createdAt } }, take: 2, select: { topic: true, aggregateId: true, idempotencyKey: true, payload: true } }) : [],
+    resumedJobId === null ? undefined : turnQueue?.getJob(resumedJobId),
   ])
   const rootFailure = multipartRootFailureProjection({ rootRows, failedEvents, userId, sessionId, turnId: fillTurnId,
     rootTaskId, turnStatus: turn.status, turnError: turn.error })
@@ -1287,6 +1400,8 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
     turnQueuePaused: typeof checkpoint.queue.paused === "boolean" ? checkpoint.queue.paused : "unknown",
     turnJob: resumed ? checkpoint.queue.state ?? "unknown" : "not_requeued",
     turnJobStarted: Boolean(resumed && checkpoint.queue.exactJob && (checkpoint.queue.attemptsStarted ?? 0) > 0),
+    turnDlq: attempt ? multipartTurnDlqProjection(dlqRows, attempt) : { state: "not_requeued" as const },
+    turnJobResult: attempt ? multipartTurnJobProjection(resumedJob, resumedJobId, attempt) : { state: "not_requeued" as const },
     session: {
       status: multipartDiagnosticState(session.status, ["running", "waiting_for_user", "paused", "completed", "failed", "aborted", "archived"]),
       pauseRequested: pauseEvent?.type === "session.pause_requested",
