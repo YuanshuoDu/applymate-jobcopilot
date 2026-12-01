@@ -13,12 +13,15 @@ import { Prisma, PrismaClient } from "@prisma/client"
 import { hashApprovalNonce, hashApprovalScope, isApprovalHash } from "@jobcopilot/agent-protocol"
 import { bindReviewedApplicationSubmissionMaterial, canonicalJson, hashApplicationSubmissionMaterial, hashReviewedApplicationMaterialProof, isApplicationSubmissionManifest,
   matchesApplyTaskSubmitPayload, parseReviewedApplicationFillBrowserStartEvent, REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, type ApplyTaskSubmitIdentity } from "@jobcopilot/shared"
+import { APPLICATION_SUBMISSION_STOP_PROTOCOL_SCHEMA, applicationSubmissionStopEventId, matchesExactApplicationSubmissionStopAttempt,
+  parseApplicationSubmissionStopRecord } from "@jobcopilot/shared/application-submission-stop-protocol"
 import { SignJWT } from "jose"
 import { NextRequest } from "next/server"
 import { afterAll, beforeAll, describe, expect, it, onTestFailed, vi } from "vitest"
 
 import { EXTENSION_TOKEN_AUDIENCE, EXTENSION_TOKEN_ISSUER, getAuthJwtSecret } from "@/lib/auth-secret"
 import { protocolScope, type ApprovalScopeInput } from "@/lib/agent/approval/types"
+import { acquireSourceMaterialFence } from "@/lib/agent/source-material-fence"
 import type { ApplicationPackage, PipelineCtx } from "@/lib/agent/types"
 import { prepareCompletedFillStopWitness } from "./application-task-full-loop.completed-fill-stop-witness"
 import { requireCompletedFillStopSettlement } from "./application-task-full-loop.completed-fill-stop-settlement"
@@ -308,7 +311,7 @@ afterAll(() => {
   if (priorWebDatabaseUrl !== undefined) process.env.DATABASE_URL = priorWebDatabaseUrl
 })
 
-async function requireTaggedConnection(client: PrismaClient, applicationName: string): Promise<void> {
+async function requireTaggedConnection(client: Pick<Prisma.TransactionClient, "$queryRaw">, applicationName: string): Promise<void> {
   const rows = await client.$queryRaw<Array<{ guarded: boolean }>>`
     SELECT current_database() = 'applymate_agent_brain_ci' AND inet_server_port() = 5432
       AND current_setting('application_name') = ${applicationName} AS guarded
@@ -411,6 +414,159 @@ function completedFillMarkerStatus(
 }
 
 type PersistedCompletedFillIntent = Parameters<typeof requireCompletedFillStopSettlement>[0]["intent"]
+
+const completedFillEarlyUncertain = "completed_fill_fixture_early_settlement_submission_uncertain"
+type CompletedFillPreArmBoundary = "claim_without_reservation" | "reserved_without_arm" | "armed_without_marker" | "unknown"
+type CompletedFillOriginalReceipt = Parameters<typeof requireCompletedFillStopSettlement>[0]["originalFill"]
+type CompletedFillPreArmWitness = Readonly<{
+  intent: PersistedCompletedFillIntent
+  originalFill: CompletedFillOriginalReceipt
+  workerMarkers: CompletedFillMarkers
+  receiverMarkers: CompletedFillMarkers
+}>
+const preArmEventTypes = ["submission_queued", "submission_execution_started", "submission_stop_protocol",
+  "submission_execution_settled", "submission_evidence_recorded", "submitted"] as const
+
+function hasCompletedFillPreArmWitness(order: CompletedFillOrder, witness: CompletedFillPreArmWitness): boolean {
+  const { intent, workerMarkers, receiverMarkers } = witness
+  const phase = order === "stop-first" ? stopFirstArmed : grantFirstArmed
+  return intent.userId === completedFillCandidates[order].userId && isApprovalHash(intent.constraintHash)
+    && intent.submitPayload.applyUrl === reviewedMultipartDestination && matchesApplyTaskSubmitPayload(intent.submitPayload, intent)
+    && intent.receiptId === `application-fill:${intent.applicationTaskId}:${intent.fillTurnId}`
+    && workerMarkers.stages.WORKER_READY === 1 && workerMarkers.stages.COMPLETED_FILL_CONTROLLER_READY === 1
+    && Object.keys(workerMarkers.stages).length === 2
+    && completedFillMarkerStatus(workerMarkers, phase, false) === "early_settlement_submission_uncertain"
+    && receiverMarkers.stages.FIXTURE_READY === 1 && receiverMarkers.stages.REVIEWED_BROWSER_WRITES_SEALED === 1
+    && Object.keys(receiverMarkers.stages).length === 3
+    && completedFillMarkerStatus(receiverMarkers, "REVIEWED_MULTIPART_RECEIVER_ARMED", false) === "ready"
+}
+
+async function readCompletedFillPreArmFacts(
+  tx: Prisma.TransactionClient, { intent, originalFill }: CompletedFillPreArmWitness,
+) {
+  const { applicationTaskId, userId, sessionId, fillTurnId, jobId, workerTaskId, receiptId, submitPayload } = intent
+  const owner = await tx.applicationTask.findUnique({ where: {
+    id: applicationTaskId, userId, sessionId, fillTurnId, fillTurnSessionId: sessionId, fillTurnUserId: userId, jobId, workerTaskId,
+    status: "waiting_for_user", checkpoint: "submission_uncertain", completedAt: null,
+    job: { is: { userId, status: "saved", workflowState: "submitting", appliedAt: null, url: submitPayload.applyUrl } },
+    fillTurn: { is: { status: "completed", error: null, rootTaskId: originalFill.rootTaskId, revision: originalFill.revision,
+      leaseVersion: originalFill.leaseVersion, completedAt: new Date(originalFill.completedAt), terminalEventSequence: originalFill.terminalEventSequence,
+      leaseOwnerId: null, leaseStartedAt: null, leaseExpiresAt: null } },
+  }, select: { id: true } })
+  if (owner?.id !== applicationTaskId) return null
+
+  // Read before comparing exact identity so scoped conflicts cannot look absent.
+  const [approvals, consumptions, attempts, events, otherReservations] = await Promise.all([
+    tx.agentApproval.findMany({
+      where: { OR: [{ id: receiptId }, { userId, sessionId, turnId: fillTurnId, taskId: applicationTaskId, type: "submit_application" }] },
+      take: 2, select: { id: true, userId: true, sessionId: true, turnId: true, taskId: true, jobId: true, toolCallId: true,
+        type: true, scopeHash: true, status: true, decidedAt: true, consumedAt: true, expiresAt: true, resourceHash: true,
+        materialHash: true, answersHash: true, nonceHash: true, revision: true, payload: true },
+    }),
+    tx.agentEvent.findMany({
+      where: { sessionId, type: "approval.consumed", OR: [
+        { correlationId: receiptId }, { idempotencyKey: `approval:${receiptId}:consumed` }, { turnId: fillTurnId, taskId: applicationTaskId },
+      ] }, take: 2,
+      select: { turnId: true, taskId: true, itemId: true, causationId: true, correlationId: true,
+        idempotencyKey: true, actor: true, sequence: true, payload: true },
+    }),
+    tx.submissionAttempt.findMany({
+      where: { OR: [{ receiptId }, { userId, jobId }] }, take: 2,
+      select: { id: true, userId: true, jobId: true, receiptId: true, constraintHash: true, artifactHash: true,
+        state: true, responseRef: true, errorCode: true, createdAt: true },
+    }),
+    tx.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: { in: [...preArmEventTypes] } },
+      take: 4, select: { id: true, type: true, actor: true, body: true, data: true, createdAt: true } }),
+    tx.agentActionReservation.findMany({ where: { OR: [{ approvalId: receiptId },
+      { userId, sessionId, turnId: fillTurnId, jobId, toolCallId: `application-submit:${applicationTaskId}`, action: "submit_application" },
+    ] }, take: 1, select: { id: true } }),
+  ])
+  return otherReservations.length === 0 ? { approvals, consumptions, attempts, events } : null
+}
+
+type CompletedFillPreArmFacts = Awaited<ReturnType<typeof readCompletedFillPreArmFacts>>
+
+async function classifyCompletedFillPreArm(
+  { intent, originalFill }: CompletedFillPreArmWitness, facts: CompletedFillPreArmFacts,
+): Promise<CompletedFillPreArmBoundary> {
+  if (!facts) return "unknown"
+  const { approvals, consumptions, attempts, events } = facts
+  const { submitPayload: _, receiptId, ...binding } = intent
+  const { userId, sessionId, fillTurnId, applicationTaskId, jobId, constraintHash } = binding
+  const toolCallId = `application-submit:${applicationTaskId}`
+  const approval = approvals[0]
+  if (approvals.length !== 1 || !approval || approval.id !== receiptId || approval.userId !== userId
+    || approval.sessionId !== sessionId || approval.turnId !== fillTurnId || approval.taskId !== applicationTaskId
+    || approval.jobId !== jobId || approval.toolCallId !== toolCallId || approval.type !== "submit_application"
+    || approval.scopeHash !== constraintHash || !approval.decidedAt || !approval.expiresAt || approval.decidedAt >= approval.expiresAt
+    || jsonString(jsonRecord(approval.payload), "applicationTaskId") !== applicationTaskId
+    || jsonString(jsonRecord(approval.payload), "jobId") !== jobId) return "unknown"
+
+  const { materialHash, answersHash, nonceHash, revision, expiresAt, resourceHash } = approval
+  if (!isApprovalHash(resourceHash) || !isApprovalHash(materialHash) || !isApprovalHash(answersHash) || !isApprovalHash(nonceHash)
+    || !Number.isSafeInteger(revision) || revision < 0
+    || await hashApprovalScope(protocolScope({ userId, sessionId, turnId: fillTurnId, jobId, toolCallId,
+      action: "submit_application", resourceHash, materialHash, answersHash, revision, expiresAt }, nonceHash)) !== constraintHash) return "unknown"
+
+  const queued = events.filter(event => event.type === "submission_queued")
+  const starts = events.filter(event => event.type === "submission_execution_started")
+  const stages = events.filter(event => event.type === "submission_stop_protocol")
+  const execution = { ...binding, approvalId: receiptId }
+  if (queued.length !== 1 || queued[0]?.actor !== "user" || queued[0].body !== "User approved this job for background submission."
+    || !isDeepStrictEqual(queued[0].data, execution) || events.length !== 1 + starts.length + stages.length) return "unknown"
+  const missingArm = starts.length === 0 && stages.length === 0
+  if (attempts.length === 0) {
+    return missingArm && consumptions.length === 0 && approval.status === "approved" && approval.consumedAt === null
+      ? "claim_without_reservation" : "unknown"
+  }
+  const attempt = attempts[0], consumption = consumptions[0]
+  if (attempts.length !== 1 || !attempt?.id || attempt.userId !== userId || attempt.jobId !== jobId || attempt.receiptId !== receiptId
+    || attempt.constraintHash !== constraintHash || attempt.artifactHash !== resourceHash || attempt.responseRef !== null
+    || !(queued[0].createdAt <= attempt.createdAt)
+    || !(attempt.state === "reserved" && attempt.errorCode === null
+      || attempt.state === "failed" && typeof attempt.errorCode === "string" && attempt.errorCode.trim())
+    || approval.status !== "consumed" || !approval.consumedAt || approval.consumedAt < approval.decidedAt || approval.consumedAt >= expiresAt
+    || consumptions.length !== 1 || !consumption || consumption.turnId !== fillTurnId || consumption.taskId !== applicationTaskId
+    || consumption.itemId !== null || consumption.causationId !== null || consumption.actor !== "system"
+    || consumption.correlationId !== receiptId || consumption.idempotencyKey !== `approval:${receiptId}:consumed`
+    || consumption.sequence <= originalFill.terminalEventSequence || !isDeepStrictEqual(consumption.payload, {
+      approvalId: receiptId, action: "submit_application", scopeHash: constraintHash, revision,
+    })) return "unknown"
+  if (missingArm) return "reserved_without_arm"
+
+  const arm = stages[0], start = starts[0], record = parseApplicationSubmissionStopRecord(arm?.data)
+  if (starts.length !== 1 || stages.length !== 1 || !start || !arm || record?.stage !== "armed") return "unknown"
+  const expectedStart = { ...execution, executionId: record.executionId }
+  const expectedArm = { ...expectedStart, receiptId }
+  // The staged gate writes both receipts with NOW() in the same arm transaction.
+  return start.createdAt.getTime() === arm.createdAt.getTime() && attempt.createdAt <= start.createdAt
+    && start.id === `evt_${record.executionId}` && start.actor === "worker" && start.body === "Submit execution started"
+    && isDeepStrictEqual(start.data, expectedStart)
+    && arm.id === applicationSubmissionStopEventId(expectedArm, "armed") && arm.actor === "worker"
+    && arm.body === "Application submission Stop protocol state recorded."
+    && matchesExactApplicationSubmissionStopAttempt(arm.data, expectedArm) ? "armed_without_marker" : "unknown"
+}
+
+async function readCompletedFillPreArmBoundary(
+  observer: Pick<PrismaClient, "$transaction">, order: CompletedFillOrder, witness: CompletedFillPreArmWitness,
+): Promise<CompletedFillPreArmBoundary> {
+  try {
+    assertCompletedFillIntegrationGuard()
+    if (!hasCompletedFillPreArmWitness(order, witness)) return "unknown"
+    const { lockOpenSession } = await import("./transaction")
+    const { userId, sessionId } = witness.intent
+    return await observer.$transaction(async tx => {
+      await requireTaggedConnection(tx, observerApplicationName)
+      await tx.$queryRaw`SELECT set_config('app.user_id', ${userId}, true),
+        set_config('lock_timeout', '300ms', true), set_config('statement_timeout', '600ms', true)`
+      await acquireSourceMaterialFence(tx, [userId])
+      await lockOpenSession(tx, sessionId, userId)
+      return classifyCompletedFillPreArm(witness, await readCompletedFillPreArmFacts(tx, witness))
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, maxWait: 250, timeout: 1_000 })
+  } catch {
+    return "unknown"
+  }
+}
 
 async function writeCompletedFillCommand(child: Child, command: string): Promise<void> {
   const input = child.stdin
@@ -522,6 +678,112 @@ async function joinCompletedFillProcess(child: Child | undefined): Promise<boole
   }
   return child.exitCode === 0
 }
+
+describe("completed Fill pre-arm boundary readback", () => {
+  async function fixture(order: CompletedFillOrder = "stop-first") {
+    const { createSubmitIntent } = await import("@/lib/apply-queue-client")
+    const userId = completedFillCandidates[order].userId
+    const sessionId = "session", jobId = "job", fillTurnId = "fill-turn", applicationTaskId = "task"
+    const receiptId = `application-fill:${applicationTaskId}:${fillTurnId}`, toolCallId = `application-submit:${applicationTaskId}`
+    const resourceHash = "a".repeat(64), materialHash = "b".repeat(64), answersHash = "c".repeat(64), nonceHash = "d".repeat(64)
+    const expiresAt = new Date("2026-01-01T02:00:00Z"), decidedAt = new Date("2026-01-01T00:00:00Z")
+    const consumedAt = new Date("2026-01-01T01:00:00Z"), revision = 1
+    const constraintHash = await hashApprovalScope(protocolScope({ userId, sessionId, turnId: fillTurnId, jobId, toolCallId,
+      action: "submit_application", resourceHash, materialHash, answersHash, revision, expiresAt }, nonceHash))
+    const { payload: intent } = createSubmitIntent({ userId, sessionId, fillTurnId, jobId, applicationTaskId,
+      receiptId, constraintHash, operation: "submit", applyUrl: reviewedMultipartDestination, personaId: "server-side", resumePath: "" })
+    const { submitPayload: _, receiptId: approvalId, ...binding } = intent
+    const workerMarkers = createCompletedFillMarkers(), receiverMarkers = createCompletedFillMarkers()
+    for (const marker of ["WORKER_READY", "COMPLETED_FILL_CONTROLLER_READY", "COMPLETED_FILL_STOP_SETTLED submission_uncertain"]) {
+      captureCompletedFillMarker(workerMarkers, marker, true)
+    }
+    for (const marker of ["FIXTURE_READY", "REVIEWED_BROWSER_WRITES_SEALED", "REVIEWED_MULTIPART_RECEIVER_ARMED"]) {
+      captureCompletedFillMarker(receiverMarkers, marker, true)
+    }
+    const originalFill: CompletedFillOriginalReceipt = { rootTaskId: "root", revision: 1, leaseVersion: 1,
+      completedAt: decidedAt.toISOString(), terminalEventSequence: BigInt(4), stepOrdinal: 1, finalResponseSha256: "e".repeat(64) }
+    const witness = { intent, originalFill, workerMarkers, receiverMarkers }
+    const approval = { id: receiptId, userId, sessionId, turnId: fillTurnId, taskId: applicationTaskId, jobId, toolCallId,
+      type: "submit_application", scopeHash: constraintHash, status: "approved", decidedAt, consumedAt: null, expiresAt, resourceHash,
+      materialHash, answersHash, nonceHash, revision, payload: { applicationTaskId, jobId } }
+    const queued = { id: "queued", type: "submission_queued", actor: "user", body: "User approved this job for background submission.",
+      data: { ...binding, approvalId }, createdAt: decidedAt }
+    const claimed = { approvals: [approval], consumptions: [], attempts: [], events: [queued] } satisfies NonNullable<CompletedFillPreArmFacts>
+    const consumption = { turnId: fillTurnId, taskId: applicationTaskId, itemId: null, causationId: null,
+      correlationId: receiptId, idempotencyKey: `approval:${receiptId}:consumed`, actor: "system", sequence: BigInt(5),
+      payload: { approvalId, action: "submit_application", scopeHash: constraintHash, revision } }
+    const attempt = { id: "attempt", userId, jobId, receiptId, constraintHash, artifactHash: resourceHash,
+      state: "reserved", responseRef: null, errorCode: null, createdAt: consumedAt } as const
+    const reserved = { approvals: [{ ...approval, status: "consumed", consumedAt }], consumptions: [consumption], attempts: [attempt],
+      events: [queued] } satisfies NonNullable<CompletedFillPreArmFacts>
+    const executionId = "execution", createdAt = new Date("2026-01-01T01:00:01Z")
+    const start = { id: `evt_${executionId}`, type: "submission_execution_started", actor: "worker", body: "Submit execution started",
+      data: { ...binding, approvalId, executionId }, createdAt }
+    const arm = { id: applicationSubmissionStopEventId({ ...binding, approvalId, receiptId }, "armed"),
+      type: "submission_stop_protocol", actor: "worker", body: "Application submission Stop protocol state recorded.", createdAt,
+      data: { ...start.data, receiptId, schemaVersion: APPLICATION_SUBMISSION_STOP_PROTOCOL_SCHEMA, stage: "armed" } }
+    return { witness, claimed, reserved, armed: { ...reserved, events: [queued, start, arm] }, approval, attempt, consumption, queued, start, arm }
+  }
+
+  it.each(completedFillOrders)("binds the early failure to the exact %s witness", async order => {
+    const { witness } = await fixture(order)
+    expect(hasCompletedFillPreArmWitness(order, witness)).toBe(true)
+    expect(hasCompletedFillPreArmWitness(order === "stop-first" ? "grant-first" : "stop-first", witness)).toBe(false)
+    captureCompletedFillMarker(witness.workerMarkers, order === "stop-first" ? stopFirstArmed : grantFirstArmed, true)
+    expect(hasCompletedFillPreArmWitness(order, witness)).toBe(false)
+  })
+
+  it("excludes duplicate, missing, or premature markers", async () => {
+    const { witness } = await fixture()
+    const workerMarkers = { ...witness.workerMarkers, settlement: { state: "submission_uncertain", count: 2 } } as const
+    expect(hasCompletedFillPreArmWitness("stop-first", { ...witness, workerMarkers })).toBe(false)
+    const receiverMarkers = createCompletedFillMarkers()
+    expect(hasCompletedFillPreArmWitness("stop-first", { ...witness, receiverMarkers })).toBe(false)
+    captureCompletedFillMarker(witness.receiverMarkers, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED", true)
+    expect(hasCompletedFillPreArmWitness("stop-first", witness)).toBe(false)
+  })
+
+  it("distinguishes the three exact persisted boundaries", async () => {
+    const { witness, claimed, reserved, armed, attempt } = await fixture()
+    await expect(classifyCompletedFillPreArm(witness, claimed)).resolves.toBe("claim_without_reservation")
+    await expect(classifyCompletedFillPreArm(witness, reserved)).resolves.toBe("reserved_without_arm")
+    await expect(classifyCompletedFillPreArm(witness, { ...reserved, attempts: [{ ...attempt, state: "failed", errorCode: "denied" }] }))
+      .resolves.toBe("reserved_without_arm")
+    await expect(classifyCompletedFillPreArm(witness, armed)).resolves.toBe("armed_without_marker")
+  })
+
+  it("fails closed on missing, conflicting, duplicate or out-of-order evidence", async () => {
+    const { witness, claimed, reserved, armed, approval, attempt, consumption, queued, start, arm } = await fixture()
+    const invalid: CompletedFillPreArmFacts[] = [
+      null,
+      { ...claimed, approvals: [] },
+      { ...claimed, approvals: [approval, approval] },
+      { ...claimed, approvals: [{ ...approval, userId: "foreign-owner" }] },
+      { ...claimed, approvals: [{ ...approval, answersHash: "f".repeat(64) }] },
+      { ...claimed, events: [queued, queued] },
+      { ...claimed, consumptions: [consumption] },
+      { ...claimed, events: armed.events },
+      { ...reserved, attempts: [attempt, { ...attempt, receiptId: "other-receipt" }] },
+      { ...reserved, attempts: [{ ...attempt, userId: "foreign-owner" }] },
+      { ...reserved, attempts: [{ ...attempt, state: "submitted" }] },
+      { ...reserved, attempts: [{ ...attempt, createdAt: new Date(0) }] },
+      { ...reserved, attempts: [] },
+      { ...reserved, consumptions: [consumption, consumption] },
+      { ...reserved, consumptions: [{ ...consumption, sequence: witness.originalFill.terminalEventSequence }] },
+      { ...reserved, events: [queued, start] },
+      { ...reserved, events: [queued, arm] },
+      { ...armed, events: [queued, start, arm, arm] },
+      { ...armed, events: [queued, start, { ...arm, data: { ...arm.data, stage: "dispatch_granted" } }] },
+      { ...armed, events: [queued, start, { ...arm, data: { ...arm.data, executionId: "different-execution" } }] },
+      { ...armed, events: [queued, start, { ...arm, id: "wrong-arm-id" }] },
+      { ...armed, events: [queued, start, { ...arm, createdAt: attempt.createdAt }] },
+      { ...armed, events: [...armed.events, { ...start, type: "submission_execution_settled" }] },
+    ]
+    for (const facts of invalid) {
+      await expect(classifyCompletedFillPreArm(witness, facts)).resolves.toBe("unknown")
+    }
+  })
+})
 
 async function liveCompletedFillJob(queue: InstanceType<typeof Queue>, intent?: PersistedCompletedFillIntent) {
   const jobs = await queue.getJobs(liveApplyStates, 0, 1)
@@ -3242,6 +3504,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const lifetime = new AbortController()
     let selected: Child | undefined, receiver: Child | undefined, joined: Promise<boolean> | undefined
     let wasPaused: boolean | undefined, failure: Error | undefined
+    let earlyPreArmWitness: CompletedFillPreArmWitness | undefined
     let stage = "setup"
     const retire = () => joined ??= joinCompletedFillProcess(selected)
     const abort = () => { lifetime.abort(); void retire() }
@@ -3280,7 +3543,15 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
 
       stage = "armed"
       await queue.resume()
-      await waitCompletedFillMarker(stagedWorker, order === "stop-first" ? stopFirstArmed : grantFirstArmed, 60_000)
+      try {
+        await waitCompletedFillMarker(stagedWorker, order === "stop-first" ? stopFirstArmed : grantFirstArmed, 60_000)
+      } catch (error) {
+        if (error instanceof Error && error.message === completedFillEarlyUncertain) {
+          earlyPreArmWitness = { intent, originalFill, workerMarkers: stagedWorker.completedFillMarkers,
+            receiverMarkers: receiver.completedFillMarkers }
+        }
+        throw error
+      }
       // The exact job is already active. Pause the publisher's terminal recovery while proving BullMQ completion.
       await queue.pause()
       const active = await liveCompletedFillJob(queue, intent)
@@ -3350,6 +3621,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
       // A failed case leaves dequeue paused for the suite's existing exact owned-artifact cleanup.
       if (cleanupFailed) throw new Error(failure ? failure.message + "_cleanup_unconfirmed" : "completed_fill_integration_cleanup_unconfirmed")
+    }
+    if (failure && earlyPreArmWitness) {
+      failure.message += "_" + await readCompletedFillPreArmBoundary(observer, order, earlyPreArmWitness)
     }
     if (failure) throw failure
   }
