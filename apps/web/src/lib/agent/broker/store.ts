@@ -4,40 +4,22 @@ import { appendAgentEventWithOutboxInTransaction } from "../session/fact-store"
 import { projectQuestionWaitInTransaction } from "./item-projector"
 import { waitItemId } from "./item-ids"
 import { resolvePendingApprovalInTransaction } from "../approval/decision"
+import { hasExactReviewedFillReplayBinding, lockReviewedApprovalPrefix } from "../approval/reviewed-fill-source-binding"
 import { ApprovalStoreError } from "../approval/types"
-import {
-  AgentWaitError,
-  invalidAnswer,
-  invalidWaitCommand,
-  waitExpired,
-  waitNotFound,
-  waitNotPending,
-  waitRevisionMismatch,
-  waitScopeMismatch,
-} from "./errors"
-import type {
-  ApprovalDecisionInput,
-  QuestionAnswerInput,
-  QuestionWaitInput,
-  WaitCommandResult,
-} from "./types"
+import { AgentWaitError, invalidAnswer, invalidWaitCommand, waitExpired, waitNotFound, waitNotPending, waitRevisionMismatch, waitScopeMismatch } from "./errors"
+import type { ApprovalDecisionInput, QuestionAnswerInput, QuestionWaitInput, WaitCommandResult } from "./types"
 
 type Tx = Prisma.TransactionClient
 type JsonRecord = Record<string, unknown>
+type ExpectedDuplicate = { sessionId: string; userId: string; waitKind: "approval" | "question"; waitId: string; itemId: string; turnId: string; status: "approved" | "rejected" | "answered"; nextTurnRevision: number; requestedSourceTurnId?: unknown }
 
 const WAITING_STATUSES = new Set(["waiting_for_approval", "waiting_for_user"])
 
-function json(value: unknown): Prisma.InputJsonValue {
-  return value as Prisma.InputJsonValue
-}
+function json(value: unknown): Prisma.InputJsonValue { return value as Prisma.InputJsonValue }
 
-function record(value: unknown): JsonRecord {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : {}
-}
+function record(value: unknown): JsonRecord { return value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : {} }
 
-function commandKey(clientMessageId: string): string {
-  return `agent-wait-command:${clientMessageId}`
-}
+function commandKey(clientMessageId: string): string { return `agent-wait-command:${clientMessageId}` }
 
 async function lockSession(tx: Tx, sessionId: string, userId: string): Promise<void> {
   const rows = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
@@ -48,36 +30,49 @@ async function lockSession(tx: Tx, sessionId: string, userId: string): Promise<v
   if (!rows[0]) throw waitNotFound()
 }
 
-async function duplicateResult(tx: Tx, key: string): Promise<WaitCommandResult | null> {
+async function duplicateResult(tx: Tx, key: string, expected: ExpectedDuplicate): Promise<WaitCommandResult | null> {
   const event = await tx.agentEvent.findFirst({
-    where: { idempotencyKey: key },
-    select: { sequence: true, payload: true },
+    where: { sessionId: expected.sessionId, idempotencyKey: key },
+    select: { sessionId: true, turnId: true, itemId: true, taskId: true, type: true, actor: true, correlationId: true, causationId: true, idempotencyKey: true, sequence: true, payload: true },
   })
   if (!event) return null
   const payload = record(event.payload)
   const kind = payload.waitKind === "approval" || payload.waitKind === "question" ? payload.waitKind : null
-  const waitId = typeof payload.waitId === "string" ? payload.waitId : null
-  const itemId = typeof payload.itemId === "string" ? payload.itemId : null
-  const turnId = typeof payload.turnId === "string" ? payload.turnId : null
-  if (!kind || !waitId || !itemId || !turnId) throw new AgentWaitError("wait_not_pending", "The previous wait command has incomplete state", 409)
+  const toolCallId = typeof payload.toolCallId === "string" ? payload.toolCallId : payload.toolCallId === null ? null : undefined
+  if (!kind || kind !== expected.waitKind || payload.waitId !== expected.waitId || payload.itemId !== expected.itemId
+    || payload.turnId !== expected.turnId || payload.status !== expected.status || payload.nextTurnRevision !== expected.nextTurnRevision
+    || payload.answerAvailable !== (expected.status === "answered") || toolCallId === undefined
+    || event.sessionId !== expected.sessionId || event.turnId !== expected.turnId || event.itemId !== expected.itemId
+    || event.type !== (expected.waitKind === "approval" ? "approval.resolved" : "question.answered")
+    || event.actor !== "user" || event.correlationId !== expected.waitId || event.causationId !== expected.itemId
+    || event.idempotencyKey !== key) throw new AgentWaitError("wait_not_pending", "The previous wait command does not match this request", 409)
+  if (expected.waitKind === "approval") {
+    const approval = await tx.agentApproval.findFirst({ where: { id: expected.waitId, userId: expected.userId, sessionId: expected.sessionId },
+      select: { id: true, userId: true, sessionId: true, turnId: true, taskId: true, jobId: true, toolCallId: true, type: true, status: true } })
+    const markedReview = expected.waitId.startsWith("reviewed-application-review:") || approval?.toolCallId?.startsWith("review_application:")
+    if (!approval || approval.id !== expected.waitId || approval.userId !== expected.userId || approval.sessionId !== expected.sessionId
+      || approval.turnId !== expected.turnId || approval.status !== expected.status || toolCallId !== approval.toolCallId || event.taskId !== approval.taskId
+      || (markedReview && approval.type !== "review_application")) throw new AgentWaitError("wait_not_pending", "The previous approval decision is unavailable", 409)
+    if (expected.status === "answered" || !await hasExactReviewedFillReplayBinding(tx, {
+      approvalId: approval.id, reviewTurnId: approval.turnId, applicationTaskId: approval.taskId, userId: approval.userId,
+      sessionId: approval.sessionId, jobId: approval.jobId, toolCallId: approval.toolCallId, type: approval.type,
+      decision: expected.status, requestedSourceTurnId: expected.requestedSourceTurnId,
+    })) throw new AgentWaitError("wait_not_pending", "The previous reviewed decision binding is unavailable", 409)
+  } else if (event.taskId !== null) throw new AgentWaitError("wait_not_pending", "The previous question answer is unavailable", 409)
   return {
     waitKind: kind,
-    waitId,
-    itemId,
-    turnId,
-    toolCallId: typeof payload.toolCallId === "string" ? payload.toolCallId : null,
+    waitId: expected.waitId,
+    itemId: expected.itemId,
+    turnId: expected.turnId,
+    toolCallId,
     disposition: "duplicate",
-    status: payload.status === "answered" ? "answered" : payload.status === "rejected" ? "rejected" : "approved",
-    nextTurnRevision: typeof payload.nextTurnRevision === "number" ? payload.nextTurnRevision : 0,
+    status: expected.status,
+    nextTurnRevision: expected.nextTurnRevision,
     sequence: event.sequence.toString(),
   }
 }
 
-async function activeWait(
-  tx: Tx,
-  input: { sessionId: string; userId: string; itemId: string; expectedTurnId: string; expectedRevision: number },
-  kind: "approval" | "question",
-) {
+async function activeWait(tx: Tx, input: { sessionId: string; userId: string; itemId: string; expectedTurnId: string; expectedRevision: number }, kind: "approval" | "question") {
   const turn = await tx.agentTurn.findFirst({
     where: { id: input.expectedTurnId, sessionId: input.sessionId, userId: input.userId },
     select: { id: true, status: true, revision: true },
@@ -184,10 +179,11 @@ export async function createQuestionWait(db: PrismaClient, input: QuestionWaitIn
 
 export async function decideApproval(db: PrismaClient, input: ApprovalDecisionInput): Promise<WaitCommandResult> {
   return db.$transaction(async (tx) => {
-    await lockSession(tx, input.sessionId, input.userId)
-    const duplicate = await duplicateResult(tx, commandKey(input.clientMessageId))
-    if (duplicate) return duplicate
+    const sourceMaterialFenceAcquired = await lockReviewedApprovalPrefix(tx,
+      { approvalId: input.waitId, userId: input.userId, sessionId: input.sessionId }, () => lockSession(tx, input.sessionId, input.userId))
     const itemId = waitItemId("approval", input.waitId)
+    const duplicate = await duplicateResult(tx, commandKey(input.clientMessageId), { sessionId: input.sessionId, userId: input.userId, waitKind: "approval", waitId: input.waitId, itemId, turnId: input.expectedTurnId, status: input.decision, nextTurnRevision: input.expectedRevision + 1, requestedSourceTurnId: input.requestedSourceTurnId })
+    if (duplicate) return duplicate
     const { turn, item } = await activeWait(tx, { ...input, itemId }, "approval")
     if (item.id !== itemId) throw waitScopeMismatch()
     const now = input.now ?? new Date()
@@ -195,6 +191,7 @@ export async function decideApproval(db: PrismaClient, input: ApprovalDecisionIn
     try {
       approval = await resolvePendingApprovalInTransaction(tx, {
         id: input.waitId, userId: input.userId, sessionId: input.sessionId, decision: input.decision, now,
+        sourceMaterialFenceAcquired, receiptNonce: input.receiptNonce, requestedSourceTurnId: input.requestedSourceTurnId,
       })
     } catch (error) {
       if (error instanceof ApprovalStoreError) {
@@ -223,9 +220,9 @@ export async function answerQuestion(db: PrismaClient, input: QuestionAnswerInpu
   if (!answer || answer.length > 20_000) throw invalidAnswer("Answer must contain between 1 and 20,000 characters")
   return db.$transaction(async (tx) => {
     await lockSession(tx, input.sessionId, input.userId)
-    const duplicate = await duplicateResult(tx, commandKey(input.clientMessageId))
-    if (duplicate) return duplicate
     const itemId = waitItemId("question", input.waitId)
+    const duplicate = await duplicateResult(tx, commandKey(input.clientMessageId), { sessionId: input.sessionId, userId: input.userId, waitKind: "question", waitId: input.waitId, itemId, turnId: input.expectedTurnId, status: "answered", nextTurnRevision: input.expectedRevision + 1 })
+    if (duplicate) return duplicate
     const { turn, item } = await activeWait(tx, { ...input, itemId }, "question")
     const content = record(item.content)
     if (content.questionId !== input.waitId) throw waitScopeMismatch()

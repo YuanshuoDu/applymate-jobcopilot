@@ -9,8 +9,10 @@ import { buildReviewedFillHandoffOutboxData } from "@jobcopilot/shared"
 import { acquireSourceMaterialFence } from "../source-material-fence"
 import {
   appendReviewedFillSourceBindingInTransaction,
+  hasExactReviewedFillReplayBinding,
   lockReviewedApprovalPrefix,
   parseReviewedMaterialSourceBindingEvent,
+  readReviewedMaterialSourceBindingInTransaction,
   REVIEWED_MATERIAL_SOURCE_BOUND,
   REVIEWED_MATERIAL_SOURCE_BINDING_SCHEMA,
 } from "./reviewed-fill-source-binding"
@@ -24,7 +26,10 @@ function transaction(type = "review_application") {
   const order: string[] = []
   const tx = {
     agentApproval: { findFirst: vi.fn(async () => { order.push("approval-read"); return { id: "approval_1", type } }) },
-    applicationTaskEvent: { create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => data) },
+    applicationTaskEvent: {
+      create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => data),
+      findMany: vi.fn(async () => [] as Record<string, unknown>[]),
+    },
     agentOutbox: { create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => data) },
   }
   return { tx: tx as unknown as Tx, raw: tx, order }
@@ -125,6 +130,52 @@ describe("reviewed fill source binding", () => {
       approvalId: "approval_1", reviewTurnId: "review_turn_1", applicationTaskId: "application_task_1",
       userId: "user_1", sessionId: "session_1", jobId: "job_1", sourceTurnId: expectedSource,
     })).toBeNull()
+  })
+
+  it("restores only a unique exact event from the requested task and approval", async () => {
+    const fake = transaction()
+    const data = {
+      schemaVersion: REVIEWED_MATERIAL_SOURCE_BINDING_SCHEMA, approvalId: "approval_1", reviewTurnId: "review_turn_1",
+      applicationTaskId: "application_task_1", userId: "user_1", sessionId: "session_1", jobId: "job_1", sourceTurnId: "source_turn_1",
+    }
+    const event = { taskId: "application_task_1", type: REVIEWED_MATERIAL_SOURCE_BOUND,
+      actor: "user", body: "Reviewed material source bound.", data }
+    fake.raw.applicationTaskEvent.findMany.mockResolvedValue([event])
+    const expected = { approvalId: "approval_1", reviewTurnId: "review_turn_1", applicationTaskId: "application_task_1",
+      userId: "user_1", sessionId: "session_1", jobId: "job_1", sourceTurnId: "source_turn_1" }
+
+    await expect(readReviewedMaterialSourceBindingInTransaction(fake.tx, expected)).resolves.toEqual(data)
+    expect(fake.raw.applicationTaskEvent.findMany).toHaveBeenCalledWith({
+      where: { taskId: "application_task_1", type: REVIEWED_MATERIAL_SOURCE_BOUND,
+        data: { path: ["approvalId"], equals: "approval_1" } },
+      take: 2, select: { taskId: true, type: true, actor: true, body: true, data: true },
+    })
+    fake.raw.applicationTaskEvent.findMany.mockResolvedValue([event, event])
+    await expect(readReviewedMaterialSourceBindingInTransaction(fake.tx, expected)).resolves.toBeNull()
+  })
+
+  it("requires an approved retry to match the private selector and exact review identity", async () => {
+    const fake = transaction()
+    const binding = {
+      schemaVersion: REVIEWED_MATERIAL_SOURCE_BINDING_SCHEMA, approvalId: "approval_1", reviewTurnId: "review_turn_1",
+      applicationTaskId: "application_task_1", userId: "user_1", sessionId: "session_1", jobId: "job_1", sourceTurnId: "source_turn_1",
+    }
+    fake.raw.applicationTaskEvent.findMany.mockResolvedValue([{
+      taskId: "application_task_1", type: REVIEWED_MATERIAL_SOURCE_BOUND,
+      actor: "user", body: "Reviewed material source bound.", data: binding,
+    }])
+    const retry = {
+      approvalId: "approval_1", reviewTurnId: "review_turn_1", applicationTaskId: "application_task_1",
+      userId: "user_1", sessionId: "session_1", jobId: "job_1", toolCallId: "review_application:review_turn_1",
+      type: "review_application", decision: "approved" as const,
+    }
+
+    await expect(hasExactReviewedFillReplayBinding(fake.tx, { ...retry, requestedSourceTurnId: "source_turn_1" })).resolves.toBe(true)
+    await expect(hasExactReviewedFillReplayBinding(fake.tx, { ...retry, requestedSourceTurnId: "other_source" })).resolves.toBe(false)
+    fake.raw.applicationTaskEvent.findMany.mockResolvedValue([])
+    await expect(hasExactReviewedFillReplayBinding(fake.tx, { ...retry, decision: "rejected" })).resolves.toBe(true)
+    fake.raw.applicationTaskEvent.findMany.mockResolvedValue([{ id: "unexpected_binding" }])
+    await expect(hasExactReviewedFillReplayBinding(fake.tx, { ...retry, decision: "rejected" })).resolves.toBe(false)
   })
 
   it("fails closed before writing either record when the verified binding is incomplete", async () => {

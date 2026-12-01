@@ -54,6 +54,51 @@ export function parseReviewedMaterialSourceBindingEvent(
   }
 }
 
+/** Reads at most two scoped records so missing or ambiguous bindings cannot restore a fill selector. */
+export async function readReviewedMaterialSourceBindingInTransaction(
+  tx: Tx,
+  expected: ReviewedMaterialSourceBindingExpectation,
+): Promise<ReviewedMaterialSourceBinding | null> {
+  const events = await tx.applicationTaskEvent.findMany({
+    where: { taskId: expected.applicationTaskId, type: REVIEWED_MATERIAL_SOURCE_BOUND,
+      data: { path: ["approvalId"], equals: expected.approvalId } },
+    take: 2,
+    select: { taskId: true, type: true, actor: true, body: true, data: true },
+  })
+  if (events.length !== 1) return null
+  return parseReviewedMaterialSourceBindingEvent(events[0], expected)
+}
+
+/** Confirms that an approval retry still addresses its single accepted reviewed source. */
+export async function hasExactReviewedFillReplayBinding(
+  tx: Tx,
+  input: {
+    approvalId: string; reviewTurnId: string; applicationTaskId: string | null; userId: string; sessionId: string
+    jobId: string | null; toolCallId: string | null; type: string; decision: "approved" | "rejected"; requestedSourceTurnId?: unknown
+  },
+): Promise<boolean> {
+  const marked = input.approvalId.startsWith("reviewed-application-review:") || input.toolCallId?.startsWith("review_application:")
+  if (!marked) return input.requestedSourceTurnId === undefined
+  if (input.type !== "review_application" || !safeId(input.reviewTurnId) || !safeId(input.approvalId)) return false
+  if (input.decision === "rejected") {
+    if (input.requestedSourceTurnId !== undefined || !safeId(input.applicationTaskId)) return false
+    const events = await tx.applicationTaskEvent.findMany({
+      where: { taskId: input.applicationTaskId, type: REVIEWED_MATERIAL_SOURCE_BOUND,
+        data: { path: ["approvalId"], equals: input.approvalId } },
+      take: 2, select: { id: true },
+    })
+    return events.length === 0
+  }
+  if (!safeId(input.applicationTaskId) || !safeId(input.jobId)
+    || (input.requestedSourceTurnId !== undefined && !safeId(input.requestedSourceTurnId))) return false
+  const requestedSourceTurnId = input.requestedSourceTurnId
+  return Boolean(await readReviewedMaterialSourceBindingInTransaction(tx, {
+    approvalId: input.approvalId, reviewTurnId: input.reviewTurnId, applicationTaskId: input.applicationTaskId,
+    userId: input.userId, sessionId: input.sessionId, jobId: input.jobId,
+    ...(typeof requestedSourceTurnId === "string" ? { sourceTurnId: requestedSourceTurnId } : {}),
+  }))
+}
+
 /** Acquire the source fence before the caller locks the owning Session. */
 export async function lockReviewedApprovalPrefix(
   tx: Tx,

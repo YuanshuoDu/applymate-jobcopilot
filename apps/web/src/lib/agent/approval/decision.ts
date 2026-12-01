@@ -1,6 +1,8 @@
 import { Prisma } from "@prisma/client"
 
 import { ACTIVE_TURN_STATUSES } from "../control-plane/commands/transaction"
+import { readReviewedApplicationReviewDecision } from "./reviewed-application-review-decision"
+import { appendReviewedFillSourceBindingInTransaction } from "./reviewed-fill-source-binding"
 import { ApprovalStoreError, type ApprovalDecision } from "./types"
 
 type Tx = Prisma.TransactionClient
@@ -11,6 +13,9 @@ export interface PendingApprovalDecisionInput {
   sessionId: string
   decision: ApprovalDecision
   now: Date
+  sourceMaterialFenceAcquired?: boolean
+  receiptNonce?: unknown
+  requestedSourceTurnId?: unknown
 }
 
 export interface ResolvedApprovalRow {
@@ -102,13 +107,28 @@ export async function resolvePendingApprovalInTransaction(
   if (!row) throw new ApprovalStoreError("approval_not_found", "Approval receipt was not found")
   const turnId = row.turnId
   if (typeof turnId !== "string" || turnId.length === 0) throw new ApprovalStoreError("approval_integrity_error", "Legacy approval records cannot become scoped receipts")
+  const resolvedRow = { ...row, turnId }
   if (row.status !== "pending") throw new ApprovalStoreError(row.status === "consumed" ? "approval_already_consumed" : "approval_not_approved", "Approval receipt is no longer pending")
   if (row.expiresAt && row.expiresAt <= input.now) throw new ApprovalStoreError("approval_expired", "Approval receipt has expired")
+  const reviewed = await readReviewedApplicationReviewDecision(tx, {
+    approvalId: input.id,
+    userId: input.userId,
+    sessionId: input.sessionId,
+    decision: input.decision,
+    now: input.now,
+    sourceMaterialFenceAcquired: input.sourceMaterialFenceAcquired === true,
+    receiptNonce: input.receiptNonce,
+    requestedSourceTurnId: input.requestedSourceTurnId,
+  })
+  if (reviewed.status === "unavailable") {
+    throw new ApprovalStoreError("approval_scope_mismatch", "Reviewed application approval is unavailable")
+  }
   await assertApprovalFreshnessInTransaction(tx, { id: row.id, sessionId: row.sessionId, turnId, userId: input.userId })
   const updated = await tx.agentApproval.updateMany({
     where: { id: input.id, userId: input.userId, sessionId: input.sessionId, status: "pending", turnId, revision: row.revision },
     data: { status: input.decision, decidedAt: input.now },
   })
   if (updated.count !== 1) throw new ApprovalStoreError("approval_not_approved", "Approval receipt resolution raced with another decision")
-  return { ...row, turnId }
+  if (reviewed.status === "reviewed_approved") await appendReviewedFillSourceBindingInTransaction(tx, resolvedRow, reviewed)
+  return resolvedRow
 }
