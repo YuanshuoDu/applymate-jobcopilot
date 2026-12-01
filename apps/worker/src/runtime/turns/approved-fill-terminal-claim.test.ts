@@ -196,6 +196,7 @@ describe("approved Fill terminal claim", () => {
         expect(session).toEqual([expect.stringContaining(`"status"='waiting_for_user' FOR UPDATE`), [payload.sessionId, proof.userId]])
         expect(turn).toEqual([expect.stringContaining('UPDATE "agent_turns"'), [payload.turnId, payload.sessionId, proof.userId,
           payload.ownerId, now, leaseMs, proof.rootTaskId, stopKey]])
+        expect(turn?.[0]).toContain('"leaseExpiresAt"=$5::timestamp(3) + ($6 * INTERVAL \'1 millisecond\')')
         expect(root).toEqual([expect.stringContaining("FOR UPDATE"), [proof.rootTaskId, payload.sessionId, payload.turnId]])
         expect(getApprovedFillTerminalClaim(identity.lease)).toBeUndefined()
         return proof

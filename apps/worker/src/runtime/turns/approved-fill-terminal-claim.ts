@@ -49,7 +49,7 @@ export async function claimApprovedFillTerminalLease(input: Readonly<{
 
       const updated = await client.query<Row>(`UPDATE "agent_turns" AS turn
         SET "status"='in_progress', "leaseOwnerId"=$4, "leaseStartedAt"=$5,
-          "leaseExpiresAt"=$5 + ($6 * INTERVAL '1 millisecond'),
+          "leaseExpiresAt"=$5::timestamp(3) + ($6 * INTERVAL '1 millisecond'),
           "leaseVersion"=turn."leaseVersion" + 1, "revision"=turn."revision" + 1,
           "startedAt"=COALESCE(turn."startedAt", $5), "updatedAt"=$5
         WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$7
