@@ -22,12 +22,13 @@ export type RootTaskHistoryChronologyWitnessInput = RootTaskHistoryChronologyOwn
   boundaryEventId: string
 }>
 
-export type VerifiedRootTerminalChronologyReceipt = RootTaskHistoryChronologyOwner & Readonly<{
+export type RootTerminalChronologyScope = RootTaskHistoryChronologyOwner & Readonly<{
+  status: "completed" | "failed" | "interrupted"
+}>
+export type VerifiedRootTerminalChronologyReceipt = RootTerminalChronologyScope & Readonly<{
   [TERMINAL_LOCATOR_RECEIPT]: true
   terminalEventId: string
-  status: "completed" | "failed" | "interrupted"
   witness: RootTaskHistoryChronologyWitness
-  newWitness: boolean
 }>
 
 type Row = Record<string, unknown>
@@ -156,14 +157,28 @@ export async function acquireRootTaskHistoryChronologyLock(client: Queryable, us
   return Object.freeze({ userId, xid8, [TRANSACTION_LOCK]: true as const })
 }
 
+export async function assertRootTaskHistoryChronologyTransaction(client: Queryable, userId: string, lock: RootTaskHistoryChronologyLock): Promise<void> {
+  if (!lock || lock[TRANSACTION_LOCK] !== true || lock.userId !== userId || parseRootTaskHistoryChronologyXid8(lock.xid8) === undefined) throw conflict()
+  const current = await client.query<{ xid8: string }>(`SELECT pg_current_xact_id()::text AS "xid8"`)
+  if (current.rows.length !== 1 || current.rows[0]?.xid8 !== lock.xid8) throw conflict()
+}
+
+export async function readVerifiedRootTerminalChronologyReceipt(client: Queryable, scope: RootTerminalChronologyScope,
+  terminalEventId: string): Promise<VerifiedRootTerminalChronologyReceipt | undefined> {
+  const witness = await readRootTaskHistoryChronologyWitness(client,
+    { ...scope, boundary: "root_terminal", boundaryEventId: terminalEventId }, `turn.${scope.status}`)
+  return witness && { ...scope, [TERMINAL_LOCATOR_RECEIPT]: true, terminalEventId, witness }
+}
+
 async function sealTerminalLocator(client: Queryable, input: RootTaskHistoryChronologyWitnessInput, parent: EventRow,
   newlyAppended?: RootTaskHistoryChronologyWitness): Promise<RootTaskHistoryChronologyWitness> {
-  const witness = await readRootTaskHistoryChronologyWitness(client, input)
-  if (!witness || (newlyAppended && (witness.eventId !== newlyAppended.eventId || witness.xid8 !== newlyAppended.xid8))) throw conflict()
   const status = parent.type === "turn.completed" ? "completed" : parent.type === "turn.failed" ? "failed"
     : parent.type === "turn.interrupted" ? "interrupted" : undefined
-  if (!status || !await sealRootTerminalChronologyLocator(client, { ...input, [TERMINAL_LOCATOR_RECEIPT]: true,
-    terminalEventId: parent.id, status, witness, newWitness: newlyAppended !== undefined })) throw conflict()
+  const receipt = status && await readVerifiedRootTerminalChronologyReceipt(client, { ...input, status }, parent.id)
+  if (!receipt) throw conflict()
+  const { witness } = receipt
+  if ((newlyAppended && (witness.eventId !== newlyAppended.eventId || witness.xid8 !== newlyAppended.xid8))
+    || await sealRootTerminalChronologyLocator(client, receipt, newlyAppended !== undefined) === "conflict") throw conflict()
   return witness
 }
 
@@ -175,8 +190,7 @@ export async function appendRootTaskHistoryChronologyWitness(
   if (!validOwner(input) || !lock || lock[TRANSACTION_LOCK] !== true || lock.userId !== input.userId
     || parseRootTaskHistoryChronologyXid8(lock.xid8) === undefined) throw conflict()
   const parent = await readParent(client, input)
-  const current = await client.query<{ xid8: string }>(`SELECT pg_current_xact_id()::text AS "xid8"`)
-  if (current.rows.length !== 1 || current.rows[0]?.xid8 !== lock.xid8) throw conflict()
+  await assertRootTaskHistoryChronologyTransaction(client, input.userId, lock)
   const xid8 = lock.xid8
   const witnessKey = key(input), eventId = idempotencyId(witnessKey)
   const writeLocator = options?.persistTerminalLocator === true && input.boundary === "root_terminal"
@@ -216,9 +230,11 @@ async function appendOutbox(client: Queryable, row: EventRow, payload: Repositor
 /** Reads only a fully owner-bound witness; a missing legacy witness stays missing. */
 export async function readRootTaskHistoryChronologyWitness(
   client: Queryable, input: RootTaskHistoryChronologyWitnessInput,
+  expectedTerminalType?: `turn.${RootTerminalChronologyScope["status"]}`,
 ): Promise<RootTaskHistoryChronologyWitness | undefined> {
   if (!validOwner(input)) throw conflict()
   const parent = await readParent(client, input), witnessId = idempotencyId(key(input))
+  if (expectedTerminalType && parent.type !== expectedTerminalType) throw conflict()
   const result = await client.query<EventRow>(`SELECT "id","sessionId","turnId","taskId","sequence","type","actor","itemId",
     "correlationId","causationId","idempotencyKey","payload" FROM "agent_events"
     WHERE "idempotencyKey"=$1 OR "id"=$2 FOR SHARE`, [key(input), witnessId])

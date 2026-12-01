@@ -22,6 +22,7 @@ import { toRepositoryJson } from "../turns/turn-engine-output.js"
 import { releaseTurnLease, type TurnLease } from "../turns/lease.js"
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness,
   type RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
+import { backfillRootTerminalChronologyLocatorPage } from "./root-task-history-chronology-locator-backfill.js"
 import { updateRootObjectiveHistoryProjection } from "./objective-history-projection.js"
 import { readRootTaskHistoryFence, type RootTaskHistoryFenceInput } from "./root-task-history-fence.js"
 import { readRootTaskHistoryCandidates } from "./root-task-history-source-store.js"
@@ -622,6 +623,61 @@ async function failAndReleaseRoot(fixture: Fixture): Promise<void> {
   if (!await releaseTurnLease(pool! as never, fixture.lease, "failed", new Date())) {
     throw new Error("Branch history fixture could not commit the failed Root terminal witness")
   }
+}
+
+async function seedHistoricalLocatorFailure(userId: string, sessionId: string, witnessed: boolean) {
+  const fixture = await createTurn(userId, sessionId)
+  await addCanonicalTaskGraph(fixture)
+  await appendRootTurnStarted(fixture)
+  const errorCode = "provider_error", key = `turn:${fixture.turnId}:event:turn-failed:${errorCode}`
+  const saved = await createPgTurnEngineStore(testPool(workerApplication) as never).appendEvent({
+    owner: turnOwner(fixture), id: key, itemId: null, type: "turn.failed", correlationId: fixture.turnId,
+    causationId: null, idempotencyKey: key,
+    payload: { turnId: fixture.turnId, taskId: fixture.rootTaskId, errorCode, finalItemId: null },
+  })
+  const root = await pool!.query(`UPDATE "sub_agent_tasks" SET "status"='failed', "failureReason"=$5,
+    "leaseOwner"=NULL, "leaseExpiresAt"=NULL, "completedAt"=CURRENT_TIMESTAMP, "updatedAt"=CURRENT_TIMESTAMP
+    WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "rootTaskId"=$1 AND "leaseOwner"=$4 AND "status"='running'`,
+  [fixture.rootTaskId, sessionId, fixture.turnId, fixture.lease.ownerId, errorCode])
+  expect(root.rowCount).toBe(1)
+  if (witnessed) {
+    expect(await releaseTurnLease(pool! as never, fixture.lease, "failed")).toBe(true)
+  } else {
+    const turn = await pool!.query(`UPDATE "agent_turns" SET "status"='failed', "completedAt"=CURRENT_TIMESTAMP,
+      "leaseOwnerId"=NULL, "leaseExpiresAt"=NULL, "leaseStartedAt"=NULL
+      WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "rootTaskId"=$4 AND "status"='in_progress'`,
+    [fixture.turnId, sessionId, userId, fixture.rootTaskId])
+    expect(turn.rowCount).toBe(1)
+  }
+  const receipt = { userId, sessionId, turnId: fixture.turnId, rootTaskId: fixture.rootTaskId,
+    boundary: "root_terminal" as const, boundaryEventId: saved.id }
+  return { fixture, receipt }
+}
+
+async function inLocatorHistoryTransaction<T>(userId: string,
+  work: (client: PoolClient, lock: RootTaskHistoryChronologyLock) => Promise<T>, writerPool: Pick<Pool, "connect"> = pool!) {
+  const client = await writerPool.connect()
+  try {
+    await client.query("BEGIN")
+    await client.query("SELECT set_config('app.user_id',$1,true)", [userId])
+    const result = await work(client, await acquireRootTaskHistoryChronologyLock(client, userId))
+    await client.query("COMMIT")
+    return result
+  } catch (error: unknown) {
+    await client.query("ROLLBACK").catch(() => undefined)
+    throw error
+  } finally { client.release() }
+}
+
+async function locatorSourceState(sessionId: string) {
+  const result = await pool!.query(`SELECT
+    (SELECT md5(COALESCE(jsonb_agg(to_jsonb(event) ORDER BY "id")::text, '[]')) FROM "agent_events" AS event
+      WHERE "sessionId"=$1) AS events,
+    (SELECT md5(COALESCE(jsonb_agg(to_jsonb(outbox) ORDER BY "id")::text, '[]')) FROM "agent_outbox" AS outbox
+      WHERE "aggregateId"=$1) AS outboxes,
+    (SELECT to_jsonb(ready) FROM "agent_objective_history_index_readiness" AS ready
+      WHERE "indexName"='agent_turns_root_history_chronology_locator' AND "semanticsVersion"=1) AS readiness`, [sessionId])
+  return result.rows[0]
 }
 
 async function buildPlannerHistoryContext(fixture: Fixture) {
@@ -1228,6 +1284,103 @@ describePg("root task history Session authorization PostgreSQL serialization", (
     await expect(inTransaction(append)).rejects.toThrow(/chronology could not be verified/)
     expect(await locator()).toEqual(drift)
     expect(await chronologyState(sessionId)).toEqual(committed)
+  })
+
+  it("backfills exact historical locators across raw creation-time ties and leaves proofs unchanged", async () => {
+    const userId = await createUser(), sessionId = await createSession(userId)
+    const legacy = await seedHistoricalLocatorFailure(userId, sessionId, false)
+    const history = await seedHistoricalLocatorFailure(userId, sessionId, true)
+    const active = await createTurn(userId, sessionId)
+    const scope = { userId, sessionId }
+    const tiedAt = "2026-03-01T00:00:00.001Z"
+    const ordered = [legacy.fixture.turnId, history.fixture.turnId, active.turnId].sort()
+    await pool!.query(`UPDATE "agent_turns" SET "createdAt"=$3::timestamp WHERE "sessionId"=$1 AND "userId"=$2`,
+      [sessionId, userId, tiedAt])
+    const witness = await readChronologyWitness(history.receipt)
+    expect(witness).toBeDefined()
+    expect(await readChronologyWitness(legacy.receipt)).toBeUndefined()
+    const before = await locatorSourceState(sessionId)
+    expect(before?.readiness?.isReady).toBe(false)
+
+    type Page = Awaited<ReturnType<typeof backfillRootTerminalChronologyLocatorPage>>
+    const step = (limit: number, after?: NonNullable<Page["nextCursor"]>) => inLocatorHistoryTransaction(userId,
+      (client, lock) => backfillRootTerminalChronologyLocatorPage(client, { ...scope, limit, ...(after ? { after } : {}) }, lock))
+    let after: NonNullable<Page["nextCursor"]> | undefined
+    for (const turnId of ordered) {
+      const page = await step(1, after)
+      expect(page.scanned).toBe(1)
+      expect(page.nextCursor).toEqual({ ...scope, turnId, createdAt: tiedAt })
+      expect([page.written, page.legacyAbsent, page.ineligible, page.exact]).toEqual([
+        Number(turnId === history.fixture.turnId), Number(turnId === legacy.fixture.turnId), Number(turnId === active.turnId), 0,
+      ])
+      after = page.nextCursor!
+    }
+    expect(await step(1, after)).toEqual({ scanned: 0, written: 0, exact: 0, legacyAbsent: 0, ineligible: 0, nextCursor: null })
+    expect(await step(64)).toEqual({ scanned: 3, written: 0, exact: 1, legacyAbsent: 1, ineligible: 1, nextCursor: null })
+
+    const locators = await pool!.query(`SELECT "id", "terminalEventId", "terminalWitnessEventId",
+      "terminalWitnessXid8"::text, pg_typeof("terminalWitnessXid8")::text AS "xidType"
+      FROM "agent_turns" WHERE "sessionId"=$1 AND "userId"=$2 ORDER BY "id" COLLATE "C"`, [sessionId, userId])
+    expect(locators.rows).toEqual(ordered.map(id => id === history.fixture.turnId
+      ? { id, terminalEventId: history.receipt.boundaryEventId, terminalWitnessEventId: witness!.eventId,
+          terminalWitnessXid8: witness!.xid8, xidType: "xid8" }
+      : { id, terminalEventId: null, terminalWitnessEventId: null, terminalWitnessXid8: null, xidType: "xid8" }))
+    const foreign = await createUser()
+    await expect(inLocatorHistoryTransaction(foreign, (client, lock) =>
+      backfillRootTerminalChronologyLocatorPage(client, { userId: foreign, sessionId, limit: 1 }, lock)))
+      .rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(await locatorSourceState(sessionId)).toEqual(before)
+  })
+
+  it("rolls back an ambiguous historical page and fences archive before acquiring Turn locks", async () => {
+    const userId = await createUser(), sessionId = await createSession(userId)
+    const first = await seedHistoricalLocatorFailure(userId, sessionId, true)
+    const second = await seedHistoricalLocatorFailure(userId, sessionId, true)
+    await pool!.query(`UPDATE "agent_turns" SET "createdAt"=CASE WHEN "id"=$3 THEN '2026-03-01'::timestamp
+      ELSE '2026-03-02'::timestamp END WHERE "sessionId"=$1 AND "userId"=$2`, [sessionId, userId, first.fixture.turnId])
+    const decoyKey = `turn:${second.fixture.turnId}:event:turn-failed:alternate_error`
+    await pool!.query(`WITH next AS (UPDATE "agent_sessions" SET "eventSequence"="eventSequence"+1
+      WHERE "id"=$2 AND "userId"=$6 RETURNING "eventSequence")
+      INSERT INTO "agent_events" ("id","sessionId","turnId","taskId","sequence","type","actor","correlationId","idempotencyKey","payload")
+      SELECT $1,$2,$3,$4,next."eventSequence",'turn.failed','orchestrator',$3,$1,$5::jsonb FROM next`,
+    [decoyKey, sessionId, second.fixture.turnId, second.fixture.rootTaskId,
+      JSON.stringify({ turnId: second.fixture.turnId, taskId: second.fixture.rootTaskId, errorCode: "alternate_error", finalItemId: null }), userId])
+    const before = await locatorSourceState(sessionId)
+    const input = { userId, sessionId, limit: 2 }
+    const page = (client: PoolClient, lock: RootTaskHistoryChronologyLock) => backfillRootTerminalChronologyLocatorPage(client, input, lock)
+    await inLocatorHistoryTransaction(userId, async (client, lock) => {
+      await expect(page(client, lock)).rejects.toMatchObject({ code: "persistence_conflict" })
+      const rows = await client.query(`SELECT COUNT(*)::int AS "sealed" FROM "agent_turns"
+        WHERE "sessionId"=$1 AND "userId"=$2 AND "terminalWitnessXid8" IS NOT NULL`, [sessionId, userId])
+      expect(rows.rows).toEqual([{ sealed: 0 }])
+    })
+    expect(await locatorSourceState(sessionId)).toEqual(before)
+
+    const removed = await pool!.query(`DELETE FROM "agent_events" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "taskId"=$4`,
+      [decoyKey, sessionId, second.fixture.turnId, second.fixture.rootTaskId])
+    expect(removed.rowCount).toBe(1)
+    const beforeArchive = await locatorSourceState(sessionId)
+    const archive = await pool!.connect()
+    const readerApplication = `locator-archive-${suffix}`
+    let pending: Promise<unknown> | undefined
+    try {
+      await archive.query("BEGIN")
+      const backend = await archive.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+      await archive.query(`UPDATE "agent_sessions" SET "status"='archived' WHERE "id"=$1 AND "userId"=$2`, [sessionId, userId])
+      pending = inLocatorHistoryTransaction(userId, page, testPool(readerApplication))
+      const rejected = expect(pending).rejects.toMatchObject({ code: "persistence_conflict" })
+      await waitForBlockedBy(readerApplication, backend.rows[0]!.pid, BLOCKING_PROOF_TIMEOUT_MS)
+      await archive.query("COMMIT")
+      await rejected
+    } finally {
+      await archive.query("ROLLBACK").catch(() => undefined)
+      archive.release()
+      if (pending) await Promise.allSettled([pending])
+    }
+    const remaining = await pool!.query(`SELECT COUNT(*)::int AS "sealed" FROM "agent_turns"
+      WHERE "sessionId"=$1 AND "userId"=$2 AND "terminalWitnessXid8" IS NOT NULL`, [sessionId, userId])
+    expect(remaining.rows).toEqual([{ sealed: 0 }])
+    expect(await locatorSourceState(sessionId)).toEqual(beforeArchive)
   })
 
   it("makes a same-session failed outcome visible only after its release commits before the next Turn", async () => {

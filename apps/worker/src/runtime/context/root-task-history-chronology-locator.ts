@@ -1,20 +1,20 @@
 import type pg from "pg"
 import { taskGraphItemId } from "../subagents/task-graph-receipt-keys.js"
-import type { VerifiedRootTerminalChronologyReceipt } from "./root-task-history-chronology-witness.js"
+import type { RootTerminalChronologyScope, VerifiedRootTerminalChronologyReceipt } from "./root-task-history-chronology-witness.js"
 
+type Queryable = Pick<pg.PoolClient, "query">
 type LocatorRow = Readonly<{
   terminalEventId: string | null
   terminalWitnessEventId: string | null
   terminalWitnessXid8: string | null
 }>
 
-/** Seals the verified receipt on its owned Turn inside the witness transaction. */
-export async function sealRootTerminalChronologyLocator(
-  client: Pick<pg.PoolClient, "query">,
-  receipt: VerifiedRootTerminalChronologyReceipt,
-): Promise<boolean> {
-  const { terminalEventId, witness } = receipt
-  const scope = [receipt.turnId, receipt.sessionId, receipt.userId, receipt.rootTaskId, receipt.status]
+function scopeValues(scope: RootTerminalChronologyScope): readonly string[] {
+  return [scope.turnId, scope.sessionId, scope.userId, scope.rootTaskId, scope.status]
+}
+
+/** Callers hold the owned Session fence before locking the exact terminal Turn and Root. */
+export async function lockRootTerminalChronologyLocator(client: Queryable, scope: RootTerminalChronologyScope): Promise<LocatorRow | undefined> {
   const result = await client.query<LocatorRow>(`SELECT turn."terminalEventId", turn."terminalWitnessEventId",
       turn."terminalWitnessXid8"::text AS "terminalWitnessXid8"
     FROM "agent_turns" AS turn
@@ -26,18 +26,25 @@ export async function sealRootTerminalChronologyLocator(
     WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = $4
       AND root."parentTaskId" IS NULL AND root."role" = 'orchestrator' AND root."taskType" = 'root'
       AND turn."status" = $5 AND root."status" = $5 AND session."status" NOT IN ('aborted', 'archived')
-    FOR UPDATE OF turn FOR SHARE OF session, root, graph`, [...scope, taskGraphItemId(receipt.rootTaskId)])
-  const row = result.rows[0]
-  if (result.rows.length !== 1 || !row) return false
+    FOR UPDATE OF turn FOR SHARE OF session, root, graph`, [...scopeValues(scope), taskGraphItemId(scope.rootTaskId)])
+  return result.rows.length === 1 ? result.rows[0] : undefined
+}
+
+/** Seals the verified receipt on its owned Turn inside the witness transaction. */
+export async function sealRootTerminalChronologyLocator(client: Queryable, receipt: VerifiedRootTerminalChronologyReceipt,
+  allowInitialize: boolean): Promise<"written" | "exact" | "conflict"> {
+  const { terminalEventId, witness } = receipt
+  const row = await lockRootTerminalChronologyLocator(client, receipt)
+  if (!row) return "conflict"
   if (row.terminalEventId === terminalEventId && row.terminalWitnessEventId === witness.eventId
-    && row.terminalWitnessXid8 === witness.xid8) return true
-  if (!receipt.newWitness || row.terminalEventId !== null || row.terminalWitnessEventId !== null
-    || row.terminalWitnessXid8 !== null) return false
+    && row.terminalWitnessXid8 === witness.xid8) return "exact"
+  if (!allowInitialize || row.terminalEventId !== null || row.terminalWitnessEventId !== null
+    || row.terminalWitnessXid8 !== null) return "conflict"
 
   const updated = await client.query(`UPDATE "agent_turns" SET "terminalEventId" = $6, "terminalWitnessEventId" = $7,
       "terminalWitnessXid8" = $8::xid8
     WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "rootTaskId" = $4 AND "status" = $5
       AND "terminalEventId" IS NULL AND "terminalWitnessEventId" IS NULL AND "terminalWitnessXid8" IS NULL`,
-  [...scope, terminalEventId, witness.eventId, witness.xid8])
-  return updated.rowCount === 1
+  [...scopeValues(receipt), terminalEventId, witness.eventId, witness.xid8])
+  return updated.rowCount === 1 ? "written" : "conflict"
 }

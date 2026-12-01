@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 import {
-  acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, parseRootTaskHistoryChronologyXid8,
-  readRootTaskHistoryChronologyWitness, ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE,
+  acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, assertRootTaskHistoryChronologyTransaction,
+  parseRootTaskHistoryChronologyXid8, readRootTaskHistoryChronologyWitness, readVerifiedRootTerminalChronologyReceipt,
+  ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE,
 } from "./root-task-history-chronology-witness.js"
 
 const boundary = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1",
@@ -109,6 +110,30 @@ describe("root task history chronology witnesses", () => {
     fake.setXid8("43")
     await expect(appendRootTaskHistoryChronologyWitness(fake.client, boundary, lock)).rejects.toThrow(/chronology could not be verified/)
     expect(fake.calls.some(call => call.sql.includes('INSERT INTO "agent_events"'))).toBe(false)
+  })
+
+  it("requires the chronology lock for the exact owner and current transaction", async () => {
+    const fake = fixture()
+    const lock = await acquireRootTaskHistoryChronologyLock(fake.client, boundary.userId)
+    await expect(assertRootTaskHistoryChronologyTransaction(fake.client, boundary.userId, lock)).resolves.toBeUndefined()
+    const checks = fake.calls.length
+    await expect(assertRootTaskHistoryChronologyTransaction(fake.client, "foreign-owner", lock)).rejects.toThrow(/chronology could not be verified/)
+    expect(fake.calls).toHaveLength(checks)
+    fake.setXid8("43")
+    await expect(assertRootTaskHistoryChronologyTransaction(fake.client, boundary.userId, lock)).rejects.toThrow(/chronology could not be verified/)
+  })
+
+  it("reads a verified historical terminal without allocating or replacing its XID8", async () => {
+    const fake = terminalFixture("turn.failed", `turn:${boundary.turnId}:event:turn-failed:provider_error`)
+    const lock = await acquireRootTaskHistoryChronologyLock(fake.client, fake.input.userId)
+    const saved = await appendRootTaskHistoryChronologyWitness(fake.client, fake.input, lock)
+    const calls = fake.calls.length
+    const scope = { ...boundary, status: "failed" as const }
+    await expect(readVerifiedRootTerminalChronologyReceipt(fake.client, scope, fake.input.boundaryEventId))
+      .resolves.toMatchObject({ status: "failed", terminalEventId: fake.input.boundaryEventId, witness: saved })
+    await expect(readVerifiedRootTerminalChronologyReceipt(fake.client, { ...scope, status: "interrupted" }, fake.input.boundaryEventId))
+      .rejects.toThrow(/chronology could not be verified/)
+    expect(fake.calls.slice(calls).some(call => /pg_current_xact_id|INSERT|^UPDATE/.test(call.sql))).toBe(false)
   })
 
   it("leaves an unmigrated default terminal caller and an opted-in start caller on the original path", async () => {

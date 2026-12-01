@@ -6,7 +6,7 @@ import type { VerifiedRootTerminalChronologyReceipt } from "./root-task-history-
 
 const receipt = {
   userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root", status: "failed",
-  terminalEventId: "terminal", witness: { eventId: "witness", xid8: "18446744073709551615" }, newWitness: true,
+  terminalEventId: "terminal", witness: { eventId: "witness", xid8: "18446744073709551615" },
 } as VerifiedRootTerminalChronologyReceipt
 const empty = { terminalEventId: null, terminalWitnessEventId: null, terminalWitnessXid8: null }
 const exact = { terminalEventId: receipt.terminalEventId, terminalWitnessEventId: receipt.witness.eventId,
@@ -22,7 +22,7 @@ function database(rows: readonly Record<string, string | null>[], updated = 1) {
 describe("private Root terminal chronology locator", () => {
   it("locks exact ownership, terminal states and graph linkage, then writes the native XID8 losslessly", async () => {
     const db = database([empty])
-    await expect(sealRootTerminalChronologyLocator(db.client, receipt)).resolves.toBe(true)
+    await expect(sealRootTerminalChronologyLocator(db.client, receipt, true)).resolves.toBe("written")
     const [[select, scope], [write, parameters]] = db.query.mock.calls
     expect(scope).toEqual(["turn", "session", "owner", "root", "failed", taskGraphItemId("root")])
     for (const predicate of [
@@ -40,10 +40,9 @@ describe("private Root terminal chronology locator", () => {
   })
 
   it("accepts an exact replay without updating and leaves an old unsealed witness alone", async () => {
-    const replay = { ...receipt, newWitness: false }
     const existing = database([exact]), legacy = database([empty])
-    await expect(sealRootTerminalChronologyLocator(existing.client, replay)).resolves.toBe(true)
-    await expect(sealRootTerminalChronologyLocator(legacy.client, replay)).resolves.toBe(false)
+    await expect(sealRootTerminalChronologyLocator(existing.client, receipt, false)).resolves.toBe("exact")
+    await expect(sealRootTerminalChronologyLocator(legacy.client, receipt, false)).resolves.toBe("conflict")
     expect(existing.query).toHaveBeenCalledTimes(1)
     expect(legacy.query).toHaveBeenCalledTimes(1)
   })
@@ -53,13 +52,13 @@ describe("private Root terminal chronology locator", () => {
       { ...exact, terminalEventId: "other-terminal" },
     ], [{ ...exact, terminalWitnessEventId: "other-witness" }], [{ ...exact, terminalWitnessXid8: "42" }]]) {
       const db = database(rows)
-      await expect(sealRootTerminalChronologyLocator(db.client, receipt)).resolves.toBe(false)
+      await expect(sealRootTerminalChronologyLocator(db.client, receipt, true)).resolves.toBe("conflict")
       expect(db.query).toHaveBeenCalledTimes(1)
     }
   })
 
   it("refuses a failed empty-tuple compare-and-set", async () => {
     const db = database([empty], 0)
-    await expect(sealRootTerminalChronologyLocator(db.client, receipt)).resolves.toBe(false)
+    await expect(sealRootTerminalChronologyLocator(db.client, receipt, true)).resolves.toBe("conflict")
   })
 })
