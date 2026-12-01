@@ -1,6 +1,5 @@
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import { randomUUID } from "node:crypto"
-
 import { signalWasInterrupted } from "../interrupt/registry.js"
 import type { FinalResponse } from "../finalizer.js"
 import { toRepositoryJson, type JobSourceProofCompletion, type TurnEngineItemPhase, type TurnEngineItemStatus, type TurnEngineItemType } from "./turn-engine-types.js"
@@ -16,7 +15,6 @@ import { consumeScoutJobSourceProof } from "../tools/job-source-proof.js"
 type BatchAppendEntryBase = { correlationId: string; itemId: string | null; payload: unknown; key: string }
 export type BatchAppendEntry = (BatchAppendEntryBase & { type: typeof STEERING_MARKER_EVENT_TYPE; actor?: "system" })
   | (BatchAppendEntryBase & { type: string; actor?: never })
-
 export type PersistedToolExecutionReceipt = Readonly<{ toolCallId: string; toolName: string; input: RepositoryJsonValue
   callItem: Readonly<{ id: string; revision: number }>; resultItem: Readonly<{ id: string; revision: number }>
   result: Readonly<{ status: TurnEngineToolResult["status"]; output: RepositoryJsonValue; errorCode: string | null }> }>
@@ -24,7 +22,6 @@ export type PersistedToolExecutionReceipt = Readonly<{ toolCallId: string; toolN
 export class TurnExecutionEventWriter {
   private causationId: string | null = null
   private readonly key: string
-
   constructor(private readonly options: TurnExecutionOptions) { this.key = executionKey(options.identity) }
 
   seedCausationId(id: string): void { if (!id.trim()) throw new Error("event_causation_id_invalid"); this.causationId = id }
@@ -115,12 +112,13 @@ export async function executeToolWithItems(
   onResultItemPersisted?: (receipt: PersistedToolExecutionReceipt) => void,
 ): Promise<TurnEngineToolResult> {
   const input = toRepositoryJson(call.arguments)
+  const toolVersion = options.toolVersionForCall?.(call.name) ?? "1"
   const rejectionMarker = options.dependencyWaitBatchRejected === true
     ? { [DEPENDENCY_WAIT_BATCH_REJECTION_ITEM_KEY]: DEPENDENCY_WAIT_BATCH_REJECTION_MARKER }
     : {}
   const callItem = await writer.startItem({
     id: itemId(options, `item:tool-call:${call.id}`), stepId: step.id, type: "tool_call", phase: null,
-    content: { toolCallId: call.id, toolName: call.name, toolVersion: "1", input, ...rejectionMarker }, now: now(),
+    content: { toolCallId: call.id, toolName: call.name, toolVersion, input, ...rejectionMarker }, now: now(),
   })
   onCallItemPersisted?.()
   const startKey = options.childWaitCallStartKey?.(step.id, call) ?? `tool-started:${call.id}`
@@ -130,7 +128,7 @@ export async function executeToolWithItems(
     if (!isSessionPauseRequestedError(error)) throw error
     const interruptedCall = { toolCallId: call.id, toolName: call.name, status: "interrupted", errorCode: "session_pause_requested" }
     const interruptedPrivateCall = options.dependencyWaitBatchRejected === true
-      ? { ...interruptedCall, toolVersion: "1", input, ...rejectionMarker }
+      ? { ...interruptedCall, toolVersion, input, ...rejectionMarker }
       : interruptedCall
     await writer.updateItem(callItem, "interrupted", interruptedPrivateCall, now(), "tool-start-denied", interruptedCall)
     throw error
@@ -143,14 +141,17 @@ export async function executeToolWithItems(
       scope: options.scope, sessionId: options.identity.sessionId, turnId: options.identity.turnId, stepId: step.id,
       taskId: options.identity.taskId, rootTaskId: options.identity.rootTaskId, actorRole: options.actorRole,
       signal: options.signal ?? new AbortController().signal, capabilities: options.capabilities,
-      call: { id: call.id, toolName: call.name, toolVersion: "1", input: call.arguments },
+      call: { id: call.id, toolName: call.name, toolVersion, input: call.arguments },
     })
   } catch (error: unknown) {
     if (signalWasInterrupted(options.signal ?? new AbortController().signal)) throw error
     if (isSessionPauseRequestedError(error)) {
       pauseError = error
-      result = { id: call.id, toolName: call.name, toolVersion: "1", status: "failed", errorCode: "session_pause_requested" }
-    } else result = { id: call.id, toolName: call.name, toolVersion: "1", status: "failed", errorCode: "tool_execution_failed" }
+      result = { id: call.id, toolName: call.name, toolVersion, status: "failed", errorCode: "session_pause_requested" }
+    } else result = { id: call.id, toolName: call.name, toolVersion, status: "failed", errorCode: "tool_execution_failed" }
+  }
+  if (toolVersion === "2" && (result.id !== call.id || result.toolName !== call.name || result.toolVersion !== toolVersion)) {
+    result = { id: call.id, toolName: call.name, toolVersion, status: "failed", errorCode: "tool_result_identity_mismatch" }
   }
   const sourceDraft = result.status === "completed" && result.errorCode === null && options.identity.kind === "task"
     && options.actorRole === "subagent" && !options.signal?.aborted && result.id === call.id && result.toolName === call.name && result.toolVersion === "1"
