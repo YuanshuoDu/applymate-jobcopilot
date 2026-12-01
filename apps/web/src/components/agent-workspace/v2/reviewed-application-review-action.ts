@@ -14,7 +14,7 @@ interface ReviewedApplicationReviewReceipt {
   readonly disposition: 'started' | 'duplicate'
 }
 
-type DraftSelection = Parameters<typeof resolveTaskGraphPlanInspectionSelection>[0] & {
+type DraftSelection = Omit<Parameters<typeof resolveTaskGraphPlanInspectionSelection>[0], 'turns'> & {
   readonly sourceTurnId: string | null
   readonly turns: readonly (SupervisorTurnSummary & { readonly reviewedApplicationSource?: unknown })[]
   readonly graph: TaskGraphIdentity | null
