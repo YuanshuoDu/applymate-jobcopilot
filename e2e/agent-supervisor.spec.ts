@@ -117,6 +117,7 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
     turnHistoryRequests: [] as string[],
     taskHistoryRequests: [] as string[],
     rootTaskLookupRequests: [] as string[],
+    waitTargetLookupRequests: [] as string[],
     rootWaitPagedTurnIds: [] as string[],
     rootWaitPagedTaskIds: [] as string[],
     tasksQueryCountAtStartEvent: 0,
@@ -422,9 +423,18 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
     if (resource === 'tasks') {
       const taskIds = url.searchParams.getAll('taskId')
       if (rootWaitTargetProjectionOnly && sessionId === SESSION_A && taskIds.length > 0) {
-        fixture.rootTaskLookupRequests.push(`${route.request().method()} ${url.pathname}${url.search}`)
-        return json(route, { tasks: taskIds.length === 1 && taskIds[0] === ROOT_WAIT_TASK ? [rootWaitTask(sessionId)] : [],
-        page: { hasMore: false, nextCursor: null } })
+        const request = `${route.request().method()} ${url.pathname}${url.search}`
+        if (taskIds.length === 1 && taskIds[0] === ROOT_WAIT_TASK) {
+          fixture.rootTaskLookupRequests.push(request)
+          return json(route, { tasks: [rootWaitTask(sessionId)], page: { hasMore: false, nextCursor: null } })
+        }
+        fixture.waitTargetLookupRequests.push(request)
+        const target = taskIds.length === 1 && taskIds[0] === WAIT_TARGET_TASK ? [{
+          id: WAIT_TARGET_TASK, sessionId, turnId: TURN_A, rootTaskId: ROOT_WAIT_TASK, parentTaskId: ROOT_WAIT_TASK,
+          role: 'analyst', taskType: 'research', status: 'queued', goal: 'Inspect the awaited child', hasResult: false,
+          attemptCount: 1, failureReason: null, createdAt: times.created, updatedAt: times.updated,
+        }] : []
+        return json(route, { tasks: target, page: { hasMore: false, nextCursor: null } })
       }
       fixture.taskHistoryRequests.push(`${url.pathname}${url.search}`)
       fixture.tasksQueryCount += 1
@@ -1311,11 +1321,12 @@ test('restores a current Root wait omitted from both history pages through its s
   const listedTarget = waitCard.locator(`[data-agent-wait-target="${WAIT_TARGET_TASK}"]`)
   const unlistedTarget = waitCard.locator(`[data-agent-wait-target="${UNLISTED_WAIT_TARGET_TASK}"]`)
   await expect(listedTarget).toBeVisible()
-  await expect(listedTarget.getByRole('button')).toHaveCount(0)
+  await expect(listedTarget.getByRole('button')).toBeVisible()
   await expect(unlistedTarget).toBeVisible()
-  await expect(unlistedTarget.getByRole('button')).toHaveCount(0)
+  await expect(unlistedTarget.getByRole('button')).toBeVisible()
   await expect.poll(() => fixture.rootTaskLookupRequests.length).toBeGreaterThan(0)
   expect(fixture.rootTaskLookupRequests.every(request => request === expectedLookup)).toBe(true)
+  expect(fixture.waitTargetLookupRequests).toEqual([])
   expect(fixture.rootWaitPagedTurnIds).toContain(OLDEST_HISTORY_TURN)
   expect(fixture.rootWaitPagedTurnIds).not.toContain(TURN_A)
   expect(fixture.rootWaitPagedTaskIds).toContain(OLDEST_HISTORY_ROOT_TASK)
@@ -1339,7 +1350,12 @@ test('restores a current Root wait omitted from both history pages through its s
   await expect.poll(() => fixture.rootTaskLookupRequests.length).toBeGreaterThan(lookupsBeforeReload)
   expect(fixture.rootTaskLookupRequests.every(request => request === expectedLookup)).toBe(true)
   await expect(waitCard.locator(`[data-agent-wait-target="${WAIT_TARGET_TASK}"]`)).toBeVisible()
-  await expect(waitCard.locator(`[data-agent-wait-target="${WAIT_TARGET_TASK}"]`).getByRole('button')).toHaveCount(0)
+  const expectedTargetLookup = `GET /api/agent/sessions/${encodeURIComponent(SESSION_A)}/tasks?taskId=${encodeURIComponent(WAIT_TARGET_TASK)}`
+  await waitCard.locator(`[data-agent-wait-target="${WAIT_TARGET_TASK}"]`).getByRole('button').click()
+  const targetNode = page.locator(`[data-task-node-id="task:${WAIT_TARGET_TASK}"]`)
+  await expect(targetNode).toBeVisible()
+  await expect(targetNode).toHaveAttribute('aria-current', 'true')
+  await expect.poll(() => fixture.waitTargetLookupRequests).toEqual([expectedTargetLookup])
   expect(fixture.turnHistoryRequests.every(request => !hasCursor(request))).toBe(true)
   expect(fixture.taskHistoryRequests.every(request => !hasCursor(request))).toBe(true)
   expect(fixture.waitParentIds.every(taskId => taskId === ROOT_WAIT_TASK)).toBe(true)
