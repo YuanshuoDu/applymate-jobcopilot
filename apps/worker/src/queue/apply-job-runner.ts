@@ -24,7 +24,7 @@ import type { FlowType } from "../flows/index.js";
 import type { SubmissionRequestIntent } from "../flows/submission-intent.js";
 import type { HarnessResult } from "../harness/agent-harness.js";
 import { APPLY_TIMEOUT_MS, createApplyJobFinalization, finalizeApplyJob, handleApplyJobFailure, persistStoppedSubmission } from "./apply-job-finalization.js";
-import { runApplyBrowserSession } from "./apply-browser-session.js";
+import { runApplyBrowserSession, type ProtectReviewedSubmitTransport } from "./apply-browser-session.js";
 import { loadApprovedTurnScope } from "./application-submission-route-gate.js";
 import { handOffUnavailableUnattendedTask } from "./apply-job-outcomes.js";
 import { turnEngineTenantTransaction } from "../runtime/turns/turn-engine-owner-sql.js";
@@ -72,9 +72,7 @@ export type ApplyJobLifecycle = {
   releaseSubmissionFence(commit: boolean): Promise<void>;
   markSubmissionUncertain(message: string): Promise<SubmissionUncertainTaskWrite>;
 };
-
 export type SubmissionUncertainTaskWrite = "written" | "superseded" | "failed";
-
 export type ApplyJobRunContext = {
   job: Job<ApplyTaskPayload>;
   payload: ApplyTaskPayload;
@@ -89,8 +87,10 @@ export type ApplyJobRunContext = {
   isQueuePaused(): Promise<boolean>;
   state: ApplyJobRunState;
 };
-
-export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise<boolean> }) {
+export function createApplyJobProcessor(
+  dependencies: { isQueuePaused(): Promise<boolean> },
+  reviewedTransport?: (scope: ApplicationSubmitIdentity, task: TaskContext) => ProtectReviewedSubmitTransport | undefined,
+) {
   return async (job: Job<ApplyTaskPayload>): Promise<void> => {
     const payload = job.data;
     const workerTaskId = typeof job.id === "string" ? job.id : "";
@@ -235,7 +235,7 @@ export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise
         state.submissionClaimed = true;
       }
 
-      const browserExecution = runApplyBrowserSession(context);
+      const browserExecution = runApplyBrowserSession(context, reviewed ? reviewedTransport?.(reviewed, context.taskContext) : undefined);
       state.activeBrowserExecution = browserExecution;
       await Promise.race([
         browserExecution,

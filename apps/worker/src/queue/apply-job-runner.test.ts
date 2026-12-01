@@ -115,7 +115,25 @@ describe("submit context admission before the browser and legacy materials", () 
     expect(mocks.loadApprovedTurnScope.mock.invocationCallOrder[0]).toBeLessThan(selectionOrder);
     expect(selectionOrder).toBeLessThan(mocks.loadTaskContext.mock.invocationCallOrder[0]);
     expect(mocks.loadTaskContext.mock.invocationCallOrder[0]).toBeLessThan(mocks.claim.mock.invocationCallOrder[0]);
-    expect(mocks.runBrowser).toHaveBeenCalledOnce();
+    expect(mocks.runBrowser).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ submissionIdentity: identity }), undefined);
+  });
+
+  it("injects a reviewed transport only after the claimed, server-owned attempt is loaded", async () => {
+    const protect = vi.fn(async () => null);
+    const createTransport = vi.fn(() => protect);
+    const injected = createApplyJobProcessor({ isQueuePaused: vi.fn(async () => false) }, createTransport);
+
+    await expect(injected(job)).resolves.toBeUndefined();
+    expect(createTransport).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(identity), expect.objectContaining({ applyUrl }));
+    expect(mocks.claim.mock.invocationCallOrder[0]).toBeLessThan(createTransport.mock.invocationCallOrder[0]);
+    expect(mocks.runBrowser).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ submissionIdentity: identity }), protect);
+    expect(protect).not.toHaveBeenCalled();
+
+    vi.clearAllMocks();
+    ledger.turns = [{ input: null }];
+    await expect(injected(job)).resolves.toBeUndefined();
+    expect(createTransport).not.toHaveBeenCalled();
+    expect(mocks.runBrowser).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ submissionIdentity: identity }), undefined);
   });
 
   it.each([["ordinary", null], ["Objective", { intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }]] as const)(
