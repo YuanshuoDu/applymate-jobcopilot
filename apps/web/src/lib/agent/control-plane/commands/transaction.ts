@@ -4,19 +4,16 @@ import { Prisma } from "@prisma/client"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, type InputContentPart, type TurnSource, type VerifiedShortlistSelectionBinding } from "@jobcopilot/agent-protocol"
 
 import { appendAgentEventWithOutboxInTransaction } from "../../session/fact-store"
-import { readRootOutputTokenBudgetSnapshot } from "../root-output-token-budget"
+import { readNewRootBudgetSnapshot, type RootTurnCreationOptions } from "./objective-tailor-execution-budget"
 import { activeTurnChanged, sessionNotFound } from "./errors"
 import type { CommandDisposition, CommandIdentity, InterruptDisposition, ObjectiveVerificationRequirements, SelectedJobPreparationScope, ServerAgentTurnIntent } from "./types"
 
 export { fallbackDisposition, findExistingCommand } from "./existing-command"
 export type { ExistingCommand } from "./existing-command"
+export type { RootTurnCreationOptions } from "./objective-tailor-execution-budget"
 
 export const ACTIVE_TURN_STATUSES = [
-  "queued",
-  "in_progress",
-  "waiting_for_dependency",
-  "waiting_for_approval",
-  "waiting_for_user",
+  "queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user",
 ] as const
 
 /** Durable topic consumed by the Worker's canonical Turn queue. */
@@ -40,11 +37,6 @@ export interface AcceptedCommandFacts {
   inputId: string
   turnId: string
   sequence: string
-}
-
-export interface RootTurnCreationOptions {
-  /** Retries pass the predecessor's persisted snapshot instead of rereading configuration. */
-  budgetSnapshot?: Prisma.InputJsonValue
 }
 
 function json(value: unknown): Prisma.InputJsonValue {
@@ -122,7 +114,8 @@ export async function createRootTurn(
       }),
       modelProfileSnapshot: json({}),
       toolPolicySnapshot: json({}),
-      budgetSnapshot: json(options.budgetSnapshot ?? readRootOutputTokenBudgetSnapshot()),
+      budgetSnapshot: options.budgetSnapshot ?? readNewRootBudgetSnapshot(command.source, intent,
+        selectedJobPreparation !== undefined || verifiedShortlistSelection !== undefined),
     },
     select: { id: true },
   })
