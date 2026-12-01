@@ -33,6 +33,7 @@ export type ProductionWorkerRuntimeInput = {
   readonly pool: pg.Pool
   readonly workerId: string
   readonly productionFlags: ProductionAgentFlags
+  readonly rootTaskHistoryOwnerBuild?: true
   readonly onBootstrapReady?: ProductionAgentRuntimeStartupOptions["onBootstrapReady"]
   readonly startAgentRunWorker: ProductionAgentRuntimeStartupOptions["startAgentRunWorker"]
 }
@@ -66,6 +67,7 @@ export async function startProductionWorkerRuntime(
     bootstrapOptions: () => ({
       ...(childExecutor ? { subagents: { execute: childExecutor } } : {}),
       ...(waitResolver ? { waitResolver } : {}),
+      ...(input.rootTaskHistoryOwnerBuild === true ? { rootTaskHistoryOwnerBuild: true } : {}),
     }),
     onBootstrapReady: input.onBootstrapReady,
     startAgentRunWorker: input.startAgentRunWorker,

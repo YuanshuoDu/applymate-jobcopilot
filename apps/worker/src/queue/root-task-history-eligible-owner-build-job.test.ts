@@ -4,6 +4,7 @@ import { DelayedError, Job, QueueKeys, UnrecoverableError, Worker, type JobJsonR
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   bindRootTaskHistoryEligibleOwnerBuildJob, createRootTaskHistoryEligibleOwnerBuildJobProcessor,
+  inspectRootTaskHistoryEligibleOwnerBuildDelivery,
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA,
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_LOCK_MS,
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME, type RootTaskHistoryEligibleOwnerBuildJobBinding,
@@ -73,6 +74,17 @@ describe("private owner history build job", () => {
     expect(new Set([binding, ...different].map(candidate => candidate.id)).size).toBe(5)
     expect(Object.isFrozen(binding)).toBe(true)
     expect(Object.isFrozen(binding.data)).toBe(true)
+  })
+
+  it("exposes only the exact durable lookup selector from a current BullMQ delivery", () => {
+    const { binding, job } = fixture()
+    expect(inspectRootTaskHistoryEligibleOwnerBuildDelivery(job, token)).toEqual({ jobId: binding.id, userId: owner.userId })
+    expect(() => inspectRootTaskHistoryEligibleOwnerBuildDelivery({ ...job, attemptsStarted: 0 }, token))
+      .toThrow(UnrecoverableError)
+    expect(() => inspectRootTaskHistoryEligibleOwnerBuildDelivery(job, nextToken))
+      .toThrow("root_task_history_owner_build_lock_unconfirmed")
+    expect(job.extendLock).not.toHaveBeenCalled()
+    expect(runStep).not.toHaveBeenCalled()
   })
 
   it("is disabled without a private binding and rejects a copy carrying the same descriptor", () => {
