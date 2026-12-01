@@ -577,6 +577,7 @@ describe("production Worker bootstrap", () => {
     })
 
     expect(turnOptions?.execute).toBe(canonical.execute)
+    expect(turnOptions?.terminalLocatorOptions).toBeUndefined()
     await turnOptions?.execute({ lease: {} as never, signal: new AbortController().signal })
     expect(events).toEqual(["execute"])
 
@@ -584,6 +585,24 @@ describe("production Worker bootstrap", () => {
     await bootstrap.close()
     expect(events).toEqual(["execute", "turn.pause", "turn.recovery.close", "turn.close", "manager.shutdown", "runtime.close"])
     expect(waitResolverFactory).not.toHaveBeenCalled()
+  })
+
+  it("forwards the exact private terminal capability from runtime to queue construction", async () => {
+    const capability = Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true } as const)
+    const canonical = { ...runtime([]), terminalLocatorOptions: capability }
+    let turnOptions: Parameters<typeof createTurnQueue>[0] | undefined
+    const turnQueue = { queue: { add: vi.fn(), close: vi.fn() }, worker: { pause: vi.fn() }, active: { size: 0, values: () => [] }, close: vi.fn() }
+    const turnQueueFactory = vi.fn((input: Parameters<typeof createTurnQueue>[0]) => {
+      turnOptions = input
+      return turnQueue as never
+    }) as unknown as Parameters<typeof createProductionWorkerBootstrap>[0]["turnQueueFactory"]
+    const turnRecoveryFactory = vi.fn(() => ({ close: vi.fn(async () => undefined) })) as never
+    const bootstrap = await createProductionWorkerBootstrap({
+      pool: { connect: vi.fn() }, runtime: canonical, turnQueueFactory, turnRecoveryFactory,
+    })
+
+    expect(turnOptions?.terminalLocatorOptions).toBe(capability)
+    await bootstrap.close()
   })
 
   it("starts and closes the dependency resolver only when explicitly configured", async () => {
