@@ -536,12 +536,14 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
 
     // Each child performs a real owner-scoped jobs.get through the production
     // ToolLifecycle capture and the TurnEngineStore's canonical proof writer.
+    const scoutEvidenceSteps: Array<{ id: string; taskId: string; ordinal: number }> = []
     for (let index = 0; index < childLeases.length; index += 1) {
       const child = childLeases[index]!
       const identity = executionOwnerFence({ kind: "task", lease: child })
       const stepId = `p3-sponsorship-private-child-step-${value.suffix}-${index}`
       const step = await engine.startStep({ owner: identity, stepId, ordinal: 0, attempt: child.attemptCount,
         inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL, now: new Date() })
+      scoutEvidenceSteps.push({ id: step.id, taskId: child.id, ordinal: step.ordinal })
       let persistedReceipt: PersistedToolExecutionReceipt | undefined
       const output = await invokeTool({ identity, store: engine, router: runtime.router, actorRole: "subagent", capabilities: [], stepId: step.id,
         onResultItemPersisted: receipt => { persistedReceipt = receipt },
@@ -641,7 +643,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     const interleavedChildStep = await engine.startStep({ owner: completingChildIdentity,
       stepId: `p3-sponsorship-private-child-interleave-${value.suffix}`, ordinal: 0,
       attempt: completingChild.attemptCount, inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL, now: new Date() })
-    expect(interleavedChildStep.ordinal).toBe(rootWaitStep.ordinal + 1)
+    expect(interleavedChildStep.ordinal).toBeGreaterThan(rootWaitStep.ordinal)
     await engine.updateStep({ owner: completingChildIdentity, stepId: interleavedChildStep.id, status: "completed",
       finishReason: "stop", errorCode: null, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
     await finishScout({ tasks, child: completingChild, jobId: value.jobIds[completingChildIndex]!, candidateIndex: completingChildIndex })
@@ -666,7 +668,20 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     const resumedIdentity = executionOwnerFence({ kind: "turn", taskId: root.id, lease: currentRootLease })
     const currentStep = await engine.startStep({ owner: resumedIdentity, stepId: `p3-sponsorship-private-root-resume-${value.suffix}`,
       ordinal: 0, attempt: 1, inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL, now: new Date() })
-    expect(currentStep.ordinal).toBe(interleavedChildStep.ordinal + 1)
+    expect(currentStep.ordinal).toBeGreaterThan(interleavedChildStep.ordinal)
+    const expectedStepOrder = [
+      { id: rootWaitStep.id, taskId: root.id, ordinal: rootWaitStep.ordinal },
+      ...scoutEvidenceSteps,
+      { id: interleavedChildStep.id, taskId: completingChild.id, ordinal: interleavedChildStep.ordinal },
+      { id: currentStep.id, taskId: resumedRoot.id, ordinal: currentStep.ordinal },
+    ]
+    const persistedStepOrder = await db.query<{ id: string; taskId: string; ordinal: number }>(`SELECT step."id", step."taskId", step."ordinal"
+      FROM "agent_steps" AS step
+      JOIN "agent_turns" AS turn ON turn."id" = step."turnId" AND turn."sessionId" = step."sessionId"
+      WHERE step."sessionId" = $1 AND step."turnId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = $4
+        AND step."id" = ANY($5::text[]) ORDER BY step."ordinal"`,
+    [value.sessionId, value.turnId, value.userId, root.id, expectedStepOrder.map(step => step.id)])
+    expect(persistedStepOrder.rows).toEqual(expectedStepOrder)
     const currentRoot = await pool!.query<{ parentTaskId: string | null; attemptCount: number }>(
       `SELECT "parentTaskId", "attemptCount" FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3`,
       [root.id, value.sessionId, value.turnId])
