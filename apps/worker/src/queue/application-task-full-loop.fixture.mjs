@@ -1,5 +1,6 @@
 import { createServer as createHttpsServer } from "node:https"
 import { closeFullLoopFixtureWorker } from "./application-task-full-loop.pre-intent-shutdown.fixture.mjs"
+import { closeSiteFixtureResources, waitForSiteFixtureShutdown } from "./application-task-full-loop.site-shutdown.fixture.mjs"
 import { createServer as createHttpServer, request as createHttpRequest } from "node:http"
 import { connect as connectTcp } from "node:net"
 import { createHash } from "node:crypto"
@@ -209,40 +210,26 @@ async function startSite() {
   })
   await listen(proxy, 9443, "127.0.0.1")
   say("FIXTURE_READY")
-  process.stdin.setEncoding("utf8")
-  let buffer = ""
-  process.stdin.on("data", chunk => {
-    buffer += chunk
-    const lines = buffer.split("\n")
-    buffer = lines.pop() ?? ""
-    for (const line of lines.map(value => value.trim())) {
-      if (line === "seal-reviewed-browser-writes") {
-        reviewedBrowserWritesSealed = true
-        say("REVIEWED_BROWSER_WRITES_SEALED")
-      }
-      if (line === "arm-reviewed-multipart-receiver" && reviewedBrowserWritesSealed && reviewedReceiver.arm()) {
-        say("REVIEWED_MULTIPART_RECEIVER_ARMED")
-      }
-      if (line === "release-reviewed-multipart-receipt" && reviewedReceiver.deliverReceipt()) say("REVIEWED_MULTIPART_RECEIPT_RELEASED")
-      if (line === "stats") say(`FIXTURE_STATE ${JSON.stringify({ submitCount, reviewedGetCount, reviewedMaterialExactCount,
-        reviewedSubmitCount, reviewedBrowserWritesSealed, deniedBrowserWriteCount, ...reviewedReceiver.stats(),
-        blocked, requests, browserTrace, browserProgress })}`)
-      if (line === "shutdown") {
-        process.stdin.pause()
-        for (const response of held) response.destroy()
-        for (const socket of proxySockets) socket.destroy()
-        for (const socket of siteSockets) socket.destroy()
-        void Promise.all([
-          new Promise(resolve => proxy.close(() => resolve())),
-          new Promise(resolve => site.close(() => resolve())),
-          new Promise(resolve => reviewedReceiver.server.close(() => resolve())),
-        ]).then(() => Promise.all([SOCKET, reviewedReceiverSocket].map(path => unlink(path).catch(error => {
-          if (error?.code !== "ENOENT") throw error
-        })))).catch(error => {
-          process.stderr.write(`FIXTURE_SHUTDOWN_FAILED ${error instanceof Error ? error.message : String(error)}\n`)
-        })
-      }
+  await waitForSiteFixtureShutdown(process.stdin, line => {
+    if (line === "seal-reviewed-browser-writes") {
+      reviewedBrowserWritesSealed = true
+      say("REVIEWED_BROWSER_WRITES_SEALED")
     }
+    if (line === "arm-reviewed-multipart-receiver" && reviewedBrowserWritesSealed && reviewedReceiver.arm()) {
+      say("REVIEWED_MULTIPART_RECEIVER_ARMED")
+    }
+    if (line === "release-reviewed-multipart-receipt" && reviewedReceiver.deliverReceipt()) say("REVIEWED_MULTIPART_RECEIPT_RELEASED")
+    if (line === "stats") say("FIXTURE_STATE " + JSON.stringify({ submitCount, reviewedGetCount, reviewedMaterialExactCount,
+      reviewedSubmitCount, reviewedBrowserWritesSealed, deniedBrowserWriteCount, ...reviewedReceiver.stats(),
+      blocked, requests, browserTrace, browserProgress }))
+  }, () => closeSiteFixtureResources({
+    servers: [proxy, site, reviewedReceiver.server],
+    heldResponses: held,
+    socketSets: [proxySockets, siteSockets],
+    socketPaths: [SOCKET, reviewedReceiverSocket],
+  }), code => {
+    process.exitCode = 1
+    process.stderr.write("FIXTURE_SHUTDOWN_FAILED " + code + "\n")
   })
 }
 
