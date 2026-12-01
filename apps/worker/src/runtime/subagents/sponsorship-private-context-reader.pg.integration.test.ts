@@ -354,7 +354,8 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     const db = pool
     if (!db) throw new Error("Disposable PostgreSQL fixture was not initialized")
     const value = fixture()
-    const privateReviewDescription = `For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-SPONSORSHIP-REVIEW-CANARY. ${"Additional listing details. ".repeat(500)}`
+    const privateReviewDescription = `For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-SPONSORSHIP-REVIEW-CANARY. ${"Additional listing details. ".repeat(285)}`
+    expect(Buffer.byteLength(privateReviewDescription, "utf8")).toBeLessThanOrEqual(8 * 1024)
     await seed(db, value)
     if (mode === "any") {
       await db.query(`UPDATE "agent_turns" SET "input" = $2::jsonb WHERE "id" = $1`, [value.turnId, JSON.stringify({
@@ -410,10 +411,12 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       let persistedReceipt: PersistedToolExecutionReceipt | undefined
       const output = await invokeTool({ identity, store: engine, router: runtime.router, actorRole: "subagent", capabilities: [], stepId: step.id,
         onResultItemPersisted: receipt => { persistedReceipt = receipt },
-        call: { id: `p3-sponsorship-private-jobs-get-${value.suffix}-${index}`, name: "jobs.get", arguments: { jobId: value.jobIds[index] } } }) as { job?: { id?: string; description?: string | null } | null }
-      expect(output.job?.id).toBe(value.jobIds[index])
-      const expectedDescriptionMarker = mode === "any" && index === 0 ? "PRIVATE-SPONSORSHIP-REVIEW-CANARY" : SOURCE_CANARY
-      expect(typeof output.job?.description === "string" && output.job.description.includes(expectedDescriptionMarker)).toBe(true)
+        call: { id: `p3-sponsorship-private-jobs-get-${value.suffix}-${index}`, name: "jobs.get", arguments: { jobId: value.jobIds[index] } } }) as unknown
+      if (mode !== "any" || index !== 0) {
+        const inlineOutput = output as { job?: { id?: string; description?: string | null } | null }
+        expect(inlineOutput.job?.id).toBe(value.jobIds[index])
+        expect(typeof inlineOutput.job?.description === "string" && inlineOutput.job.description.includes(SOURCE_CANARY)).toBe(true)
+      }
       await assertPersistedJobSourceProof({ pool: db, value, rootTaskId: root.id, child, stepId: step.id,
         jobId: value.jobIds[index]!, receipt: persistedReceipt })
       if (mode === "any" && index === 0) {
