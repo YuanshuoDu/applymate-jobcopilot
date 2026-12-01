@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process"
 import { EventEmitter } from "node:events"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 // @ts-expect-error The Worker does not emit declarations for fixture-only ESM modules.
@@ -56,6 +57,10 @@ class TestParent extends EventEmitter {
   readonly pause = vi.fn()
   readableEnded = false
   destroyed = false
+  readonly destroy = vi.fn(() => {
+    this.destroyed = true
+    this.emit("close")
+  })
   send(...lines: string[]) { this.emit("data", lines.join("\n") + "\n") }
 }
 
@@ -237,6 +242,7 @@ describe("bounded one-shot controller commands on the parent pipe", () => {
     if (termination === "parent EOF") parent.emit("end")
     else parent.send("shutdown")
     await test.parentTerminated
+    expect(parent.destroy).toHaveBeenCalledTimes(termination === "shutdown command" ? 1 : 0)
     const closing = control.close()
     void closing.then(total)
     try {
@@ -253,6 +259,68 @@ describe("bounded one-shot controller commands on the parent pipe", () => {
     expect(test.report.mock.calls).toEqual([[readyMarker], [armedGrant], [abortMarker]])
   })
 
+  it("waits for the owned input close and ignores commands following explicit shutdown", async () => {
+    const { parent, parentTerminated, control, wakeups } = await fixture()
+    parent.destroy.mockImplementationOnce(() => { parent.destroyed = true })
+    parent.send("shutdown", "start-reviewed-wakeups", "shutdown")
+    await parentTerminated
+
+    const joined = vi.fn()
+    const closing = control.close()
+    void closing.then(joined)
+    expect(parent.destroy).toHaveBeenCalledOnce()
+    expect(parent.listenerCount("data")).toBe(0)
+    expect(wakeups).not.toHaveBeenCalled()
+    await Promise.resolve()
+    expect(joined).not.toHaveBeenCalled()
+    parent.emit("close")
+    await expect(closing).resolves.toBe("closed")
+    expect(parent.listenerCount("close")).toBe(0)
+    expect(parent.listenerCount("error")).toBe(0)
+  })
+
+  it.each(["destroy throws", "stream error", "close unconfirmed"] as const)(
+    "reports one fixed close failure while joining the controller when %s", async failure => {
+      vi.useFakeTimers()
+      try {
+        const { parent, parentTerminated, control, ready, controller, report } = await fixture()
+        parent.destroy.mockImplementationOnce(() => {
+          if (failure === "destroy throws") throw new Error("private input failure")
+          parent.destroyed = true
+          if (failure === "stream error") {
+            parent.emit("error", new Error("private input failure"))
+            parent.emit("close")
+          }
+        })
+        parent.send(arm("stop-first"))
+        await ready.promise
+        parent.send("shutdown")
+        await parentTerminated
+
+        const closing = control.close()
+        if (failure === "close unconfirmed") await vi.advanceTimersByTimeAsync(1_000)
+        await expect(closing).resolves.toBe("uncertain")
+        expect(controller.close).toHaveBeenCalledOnce()
+        expect(report.mock.calls).toEqual([[readyMarker], [abortMarker]])
+        if (failure === "close unconfirmed") parent.emit("close")
+        expect(parent.listenerCount("error")).toBe(0)
+      } finally {
+        vi.useRealTimers()
+      }
+    },
+  )
+
+  it.each(["EOF", "input error", "explicit control close"] as const)("leaves stdin ownership unchanged on %s", async termination => {
+    const { parent, parentTerminated, control } = await fixture()
+    if (termination === "EOF") parent.emit("end")
+    else if (termination === "input error") parent.emit("error", new Error("fixture input ended"))
+    else void control.close()
+    await parentTerminated
+    await expect(control.close()).resolves.toBe("closed")
+    expect(parent.destroy).not.toHaveBeenCalled()
+    expect(parent.listenerCount("data")).toBe(0)
+  })
+
   it("contains an invalid settlement and uncertain close using only fixed output", async () => {
     const test = await fixture()
     test.controller.close.mockResolvedValueOnce("uncertain")
@@ -264,3 +332,62 @@ describe("bounded one-shot controller commands on the parent pipe", () => {
     expect(test.report.mock.calls).toEqual([[readyMarker], [abortMarker]])
   })
 })
+
+async function waitForPipeProbe<T>(result: Promise<T>, description: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      result,
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(description)), 2_500) }),
+    ])
+  } finally { if (timer) clearTimeout(timer) }
+}
+
+it("joins a real Worker child while its parent's stdin pipe stays open", async () => {
+  const moduleUrl = new URL("./application-task-full-loop.completed-fill-control.fixture.mjs", import.meta.url).href
+  const probe = [
+    "import { createCompletedFillStopFixtureControl } from " + JSON.stringify(moduleUrl),
+    "const applyWorker = { opts: { autorun: false }, isRunning: () => false, close: () => new Promise(resolve => setImmediate(resolve)) }",
+    "const queue = { applyWorker, applyQueue: { isPaused: async () => true } }",
+    "const control = await createCompletedFillStopFixtureControl({ queue, environment: {}, report: () => {} })",
+    'process.stdin.setEncoding("utf8")',
+    "const stopped = control.waitForParent(process.stdin, () => {})",
+    'process.stdout.write("PIPE_READY\\n")',
+    "await stopped",
+    "const result = await control.close()",
+    "await applyWorker.close()",
+    'const clean = result === "closed" && process.stdin.destroyed',
+    'process.stdout.write(clean ? "WORKER_JOINED\\n" : "WORKER_CLOSE_UNCONFIRMED\\n")',
+    "if (!clean) process.exitCode = 1",
+  ].join("\n")
+  const child = spawn(process.execPath, ["--input-type=module", "-e", probe], {
+    stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+  })
+  let output = "", stderr = ""
+  const ready = deferred<void>()
+  child.stdout.setEncoding("utf8").on("data", chunk => {
+    output += String(chunk)
+    if (output.includes("PIPE_READY\n")) ready.resolve(undefined)
+  })
+  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += String(chunk) })
+  child.stdin.on("error", () => undefined)
+  child.once("error", () => ready.resolve(undefined))
+  const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+    child.once("close", (code, signal) => resolve({ code, signal }))
+  })
+  try {
+    await waitForPipeProbe(Promise.race([ready.promise, closed]), "The Worker pipe probe did not become ready")
+    expect(output).toBe("PIPE_READY\n")
+    child.stdin.write("shutdown\n")
+    expect(child.stdin.writableEnded).toBe(false)
+    await expect(waitForPipeProbe(closed, "The Worker stayed alive after shutdown")).resolves.toEqual({ code: 0, signal: null })
+    expect(output).toBe("PIPE_READY\nWORKER_JOINED\n")
+    expect(stderr).toBe("")
+    expect(child.stdin.writableEnded).toBe(false)
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill()
+      await closed
+    }
+  }
+}, 7_000)

@@ -8,6 +8,7 @@ import {
 const DATABASE = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 const REDIS = "redis://127.0.0.1:6379/15"
 const MAX_LINE = 4096
+const INPUT_CLOSE_TIMEOUT_MS = 1_000
 const ARM = "arm-completed-fill-stop "
 const RELEASE = "release-completed-fill-stop "
 const ABORTED = "COMPLETED_FILL_CONTROLLER_ABORTED"
@@ -58,12 +59,37 @@ function parseArm(json, userId) {
   } catch { return null }
 }
 
+function closeOwnedParentInput(input) {
+  return new Promise(resolve => {
+    let settled = false, closed = false, failed = false
+    const removeErrorListener = () => input.off("error", onError)
+    const onError = () => { failed = true }
+    const onClose = () => {
+      closed = true
+      queueMicrotask(finish)
+    }
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      input.off("close", onClose)
+      if (closed || !input.destroyed) removeErrorListener()
+      else input.once("close", removeErrorListener)
+      resolve(closed && !failed)
+    }
+    const timer = setTimeout(finish, INPUT_CLOSE_TIMEOUT_MS)
+    input.once("close", onClose).on("error", onError)
+    try { input.destroy() }
+    catch { failed = true; finish() }
+  })
+}
+
 /** One worker fixture, with the parent pipe as the sole command source. */
 export async function createCompletedFillStopFixtureControl({ queue, environment, report }) {
   const ordinaryIdle = () => queue.applyWorker.opts?.autorun === false && queue.applyWorker.isRunning() === false
   if (!ordinaryIdle() || await queue.applyQueue.isPaused() !== true || !ordinaryIdle()) throw new Error(ABORTED)
   const { userId, socketPath, ca } = environment
-  let controller, attempt, controllerClose, closing, detachParent, pendingPhase
+  let controller, attempt, controllerClose, closing, detachParent, parentInputClose, pendingPhase
   let ready = false, settled = false, aborted = false, stopping = false, listening = false
 
   function abort() {
@@ -134,11 +160,16 @@ export async function createCompletedFillStopFixtureControl({ queue, environment
     listening = true
     return new Promise(resolve => {
       let frame = "", discarded = false
-      const done = () => {
+      const done = () => stopReading(false)
+      function stopReading(explicitShutdown) {
         input.off("data", receive).off("end", done).off("error", done)
         input.pause()
         frame = ""
         detachParent = undefined
+        if (explicitShutdown) {
+          stopping = true
+          parentInputClose = closeOwnedParentInput(input)
+        }
         resolve()
       }
       detachParent = done
@@ -151,7 +182,7 @@ export async function createCompletedFillStopFixtureControl({ queue, environment
           if (end < 0) return
           if (!discarded) {
             const line = frame.endsWith("\r") ? frame.slice(0, -1) : frame
-            if (line === "shutdown") { done(); return }
+            if (line === "shutdown") { stopReading(true); return }
             if (line === "start-reviewed-wakeups" || line === "stop-reviewed-wakeups") onWakeupCommand(line)
             else accept(line)
           }
@@ -174,8 +205,11 @@ export async function createCompletedFillStopFixtureControl({ queue, environment
     closing = Promise.resolve().then(async () => {
       await attempt
       const outcome = await closeController() ?? "closed"
-      if (outcome !== "closed") abort()
-      return outcome
+      // The bootstrap still joins the Worker after this result, including on an input close failure.
+      const inputClosed = await parentInputClose ?? true
+      if (outcome === "closed" && inputClosed) return "closed"
+      abort()
+      return "uncertain"
     })
     return closing
   }
