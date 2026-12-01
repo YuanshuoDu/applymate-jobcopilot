@@ -1085,6 +1085,107 @@ async function reviewedWakeupCheckpoint(userId: string, sessionId: string, turnI
   }
 }
 
+type MultipartWakeScope = Readonly<{
+  userId: string; sessionId: string; jobId: string; applicationTaskId: string
+  fillTurnId: string; rootTaskId: string; approvalId: string; priorLeaseVersion: number
+}>
+
+const MULTIPART_WAKE_UNAVAILABLE = "unavailable" as const
+
+function multipartDiagnosticState(value: unknown, allowed: readonly string[]): string {
+  if (value == null) return "missing"
+  return typeof value === "string" && allowed.includes(value) ? value : "other"
+}
+
+function multipartApprovalProjection(ack: Record<string, unknown>) {
+  if (ack.projectionPending === true) return "pending"
+  return ack.projectionPending === undefined && jsonRecord(ack.event) ? "completed" : "unknown"
+}
+
+async function readMultipartWakeDiagnostic(scope: MultipartWakeScope) {
+  const { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion } = scope
+  const turnScope = { sessionId, turnId: fillTurnId }
+  const waitItemId = "agent-wait:approval:" + approvalId
+  const [session, approval] = await Promise.all([
+    testDb.agentSession.findFirst({ where: { id: sessionId, userId, source: "application_full_loop" }, select: { status: true } }),
+    testDb.agentApproval.findFirst({ where: {
+      id: approvalId, userId, sessionId, jobId, taskId: applicationTaskId, turnId: fillTurnId, type: "submit_application",
+      turn: { id: fillTurnId, userId, sessionId, rootTaskId },
+    }, select: { status: true, toolCallId: true } }),
+  ])
+  if (!session || !approval) return MULTIPART_WAKE_UNAVAILABLE
+
+  const [wakeEvents, pauseEvent, lastStep] = await Promise.all([
+    testDb.agentEvent.findMany({ where: { ...turnScope, itemId: waitItemId, type: "turn.wakeup", actor: "user" },
+      take: 2, select: { id: true, sequence: true, payload: true } }),
+    testDb.agentEvent.findFirst({ where: { ...turnScope, type: { in: ["session.pause_requested", "session.resume_requested"] } },
+      orderBy: { sequence: "desc" }, select: { type: true } }),
+    testDb.agentStep.findFirst({ where: { ...turnScope, taskId: rootTaskId }, orderBy: { ordinal: "desc" },
+      select: { status: true, errorCode: true } }),
+  ])
+  const wake = wakeEvents[0]
+  const payload = jsonRecord(wake?.payload)
+  if (wakeEvents.length > 1 || (wake && (payload?.waitKind !== "approval" || payload.waitId !== approvalId
+    || payload.itemId !== waitItemId || payload.turnId !== fillTurnId || payload.toolCallId !== approval.toolCallId
+    || payload.status !== "approved"))) return MULTIPART_WAKE_UNAVAILABLE
+
+  // Only the resume event caused by this approval proves a requeue. The initial Fill already had a dispatch.
+  const resumed = wake ? await testDb.agentEvent.findFirst({
+    where: { ...turnScope, itemId: waitItemId, type: "turn.resumed", actor: "system", causationId: wake.id,
+      idempotencyKey: "agent-wakeup:" + wake.id + ":resumed", sequence: { gt: wake.sequence } },
+    select: { sequence: true },
+  }) : null
+  const [checkpoint, modelStart] = await Promise.all([
+    reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId),
+    resumed ? testDb.agentEvent.findFirst({ where: { ...turnScope, taskId: rootTaskId, type: "model.started",
+      actor: "orchestrator", sequence: { gt: resumed.sequence } }, select: { type: true } }) : null,
+  ])
+  if (!checkpoint.turn || checkpoint.wakeup.eventCount !== wakeEvents.length) return MULTIPART_WAKE_UNAVAILABLE
+
+  const wakeOutbox = checkpoint.wakeup.outbox
+  return {
+    approval: multipartDiagnosticState(approval.status, ["pending", "approved", "rejected", "expired", "consumed"]),
+    wait: checkpoint.wait?.status ?? "missing",
+    wake: {
+      recorded: Boolean(wake),
+      outbox: !wakeOutbox ? "missing" : wakeOutbox.published ? "published" : wakeOutbox.lastError ? "errored" : "pending",
+      errorCode: wakeOutbox?.lastError ?? "none",
+    },
+    requeuedByApproval: Boolean(resumed),
+    dispatch: !resumed ? "not_requeued" : !checkpoint.dispatch ? "missing" : checkpoint.dispatch.published ? "published" : "pending",
+    turnQueuePaused: typeof checkpoint.queue.paused === "boolean" ? checkpoint.queue.paused : "unknown",
+    turnJob: resumed ? checkpoint.queue.state ?? "unknown" : "not_requeued",
+    turnJobStarted: Boolean(resumed && checkpoint.queue.exactJob && (checkpoint.queue.attemptsStarted ?? 0) > 0),
+    session: {
+      status: multipartDiagnosticState(session.status, ["running", "waiting_for_user", "paused", "completed", "failed", "aborted", "archived"]),
+      pauseRequested: pauseEvent?.type === "session.pause_requested",
+    },
+    turn: {
+      status: checkpoint.turn.status ?? "missing",
+      leaseAdvanced: checkpoint.turn.leaseVersion !== null && checkpoint.turn.leaseVersion > priorLeaseVersion,
+      leaseLive: checkpoint.turn.leaseLive,
+    },
+    root: {
+      lastStep: multipartDiagnosticState(lastStep?.status, ["queued", "running", "streaming", "waiting_for_tool", "completed", "failed", "interrupted", "cancelled"]),
+      errorCode: diagnosticMachineErrorCode(lastStep?.errorCode) ?? "none",
+      modelStartedAfterWake: Boolean(modelStart),
+    },
+  }
+}
+
+function captureMultipartWakeDiagnostic(scope: MultipartWakeScope, ack?: Response) {
+  return beforeDeadline(async () => {
+    const [sample, projection] = await Promise.all([
+      readMultipartWakeDiagnostic(scope),
+      ack ? jsonResponse(ack).then(multipartApprovalProjection) : undefined,
+    ])
+    if (sample === MULTIPART_WAKE_UNAVAILABLE) return sample
+    return { ...sample, ...(projection === undefined ? {} : { approvalProjection: projection }) }
+  }, Date.now() + 2_000).catch(() => MULTIPART_WAKE_UNAVAILABLE)
+}
+
+type MultipartWakeDiagnostic = Awaited<ReturnType<typeof captureMultipartWakeDiagnostic>>
+
 async function startReviewedSource(label: "positive" | "denied" | "multipart"): Promise<ReviewedScenario> {
   const { userId, id: resumeId } = await seedCandidate(label === "multipart" ? multipartCandidate : undefined)
   if (!worker || exited(worker)) {
@@ -1813,6 +1914,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await witnessReviewedFill("multipart", onTestFinished)
     const fillScope = { id: fillTurnId, userId, sessionId }
     let nativeBound = false
+    let holdTimeoutDiagnostics: Promise<[MultipartWakeDiagnostic, MultipartWakeDiagnostic]> | undefined
     try {
       const pendingFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
         select: { status: true, executionMode: true, rootTaskId: true, leaseVersion: true } })
@@ -1844,7 +1946,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }), { params: Promise.resolve({ id: sessionId }) })
       submitWorkerCommands.write(`arm-reviewed-multipart-final ${fillTurnId}\n`)
       await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_ARMED")
-      expect((await approve()).status).toBe(200)
+      const approvalResponse = await approve()
+      expect(approvalResponse.status).toBe(200)
+      const wakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion: pendingFill.leaseVersion }
+      const atApprovalAck = captureMultipartWakeDiagnostic(wakeScope, approvalResponse)
       const dispatches = await testDb.agentOutbox.findMany({ where: { topic: "application.submit.dispatch", aggregateId: sessionId } })
       expect(dispatches).toHaveLength(1)
       const dispatch = dispatches[0]!, workerTaskId = jsonString(dispatch.payload, "workerTaskId"), constraintHash = jsonString(dispatch.payload, "constraintHash")
@@ -1852,7 +1957,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(dispatch.payload).toMatchObject({ userId, sessionId, jobId, applicationTaskId, fillTurnId, receiptId: approvalId })
 
       // The persisted approval pauses the Fill Turn. The real decision wakes its Root.
-      await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_HELD")
+      await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_HELD").catch((error: unknown) => {
+        if (error instanceof Error && error.message.startsWith("Fixture line REVIEWED_MULTIPART_FINAL_HELD missing;")) {
+          holdTimeoutDiagnostics = Promise.all([atApprovalAck, captureMultipartWakeDiagnostic(wakeScope)])
+        }
+        throw error
+      })
       const activeFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
         select: { status: true, executionMode: true, rootTaskId: true, leaseVersion: true, leaseOwnerId: true, leaseExpiresAt: true } })
       expect(activeFill).toMatchObject({ status: "in_progress", executionMode: "canonical_task_graph", rootTaskId, leaseOwnerId: expect.any(String) })
@@ -1912,7 +2022,15 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const delivered = nativeBound ? 1 : 0
       expect(await requestFixtureStats()).toMatchObject({ reviewedSubmitCount: 0, blocked: [], reviewedReceiverRequestCount: delivered,
         reviewedReceiverAcceptedCount: delivered, reviewedReceiverReceiptCount: delivered })
-    } finally { if (!exited(submitWorker)) submitWorkerCommands.write("release-reviewed-multipart-final\n") }
+    } finally {
+      if (!exited(submitWorker)) submitWorkerCommands.write("release-reviewed-multipart-final\n")
+      if (holdTimeoutDiagnostics) {
+        try {
+          const [approvalAck, holdTimeout] = await holdTimeoutDiagnostics
+          console.error("reviewed_multipart_wake_diagnostic " + JSON.stringify({ approvalAck, holdTimeout }))
+        } catch { /* The original fixture timeout owns the test outcome. */ }
+      }
+    }
     expect((await reviewedTurnTerminal(userId, sessionId, fillTurnId)).status).toBe("completed")
     process.stdout.write(nativeBound
       ? "REVIEWED_MULTIPART_HOST_DELIVERED_EXACT_ATTACHMENT_AND_RECEIPT\n"
