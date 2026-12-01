@@ -32,6 +32,7 @@ import { isSelectedJobRootTool } from "../canonical-turn-task-graph-context.js"
 import { buildCognitiveActionAgenda } from "../turns/cognitive-action-agenda.js"
 import { buildCognitiveAgendaReceipt, COGNITIVE_AGENDA_EVENT_TYPE } from "../turns/cognitive-agenda-receipt.js"
 import type { StepContext } from "../context/step-context-builder.js"
+import { createTaskGraphPlanningTool } from "../tools/planning-executors.js"
 import { steeringReconciliationIdempotencyKey, STEERING_RECONCILIATION_EVENT_TYPE } from "./steering-reconciliation-contract.js"
 import type { SteeringReconciliationOperation } from "./steering-reconciliation-contract.js"
 import type { TaskGraphOperationalFailureReplacement } from "../planning/task-graph-operational-failure-replacement.js"
@@ -3738,6 +3739,50 @@ describeWithPostgres("PostgreSQL TaskGraph command port (P3 acceptance slice)", 
       (SELECT COUNT(*)::int FROM "application_tasks" WHERE "userId" = $2) AS "applications"`, [claimed.sessionId, claimed.userId])
     expect(effects.rows).toEqual([{ approvals: 0, applications: 0 }])
   }, 60_000)
+
+  it("returns a bounded conflict from ordinary agent.plan after a child advances the graph", async () => {
+    const value = fixture()
+    additionalFixtures.push(value)
+    await seed(adminPool!, value)
+    await adminPool!.query(`UPDATE "sub_agent_tasks" SET "allowedActions" = '["agent.plan"]'::jsonb WHERE "id" = $1`, [value.rootTaskId])
+    const command = createPgTaskGraphCommandPort(restrictedTransactionPool(commandPool!, roleName, value.userId))
+    const initialInput = scheduleInput(value, 1)
+    await seedReconciliationAgenda(adminPool!, value, { id: value.stepId, sequence: await nextEventSequence(adminPool!, value),
+      cursor: 0n, planRevision: initialInput.proposal.expectedRevision, consumedInputIds: [] })
+    const initial = await command.appendAndSchedule(initialInput)
+    const scope = { ...initialInput.scope, stepId: value.laterStepId }
+    const proposal = { expectedRevision: initial.revision, nodes: [{
+      ...initialInput.proposal.nodes[0]!, key: "remaining-analysis", goal: "Analyze the remaining eligible source",
+    }] }
+    await adminPool!.query(`UPDATE "agent_steps" SET "status" = 'completed', "completedAt" = CURRENT_TIMESTAMP
+      WHERE "id" = $1`, [value.stepId])
+    await seedReconciliationStep(adminPool!, value, { id: scope.stepId, ordinal: 2, status: "streaming", cursor: 0n, consumedInputIds: [] })
+    await seedReconciliationAgenda(adminPool!, value, { id: scope.stepId, sequence: await nextEventSequence(adminPool!, value),
+      cursor: 0n, planRevision: initial.revision, consumedInputIds: [] })
+    await seedReconciliationToolCall(adminPool!, value, { id: value.planCallId, stepId: scope.stepId, toolName: "agent.plan",
+      input: proposal, sequence: await nextEventSequence(adminPool!, value) })
+
+    const claim = await new PgSubagentTaskStore(adminPool!).claim({
+      taskId: initial.nodes[0]!.taskId, sessionId: value.sessionId, ownerId: "worker-before-ordinary-plan", now: new Date(),
+      policy: { maxConcurrency: 8, maxDepth: 8, maxFanOut: 8, maxAttempts: 2 },
+    })
+    expect(claim).toMatchObject({ status: "running" })
+    const current = await command.readCurrent(readScope(value))
+    expect(current.revision).toBe(initial.revision + 1)
+    const afterClaim = await supersessionDurableRows(adminPool!, value)
+    const tool = createTaskGraphPlanningTool({
+      commandPort: command, templates: initialInput.templates, turnLeaseOwner: scope.turnLeaseOwner,
+      turnLeaseVersion: scope.turnLeaseVersion, parentLeaseOwner: scope.parentLeaseOwner,
+      parentAttemptCount: () => scope.parentAttemptCount,
+    })
+
+    await expect(tool.execute({
+      scope: { userId: scope.userId }, sessionId: scope.sessionId, turnId: scope.turnId, stepId: scope.stepId,
+      rootTaskId: scope.rootTaskId, taskId: scope.rootTaskId, toolCallId: value.planCallId, remainingTurnSteps: 3,
+      signal: new AbortController().signal, capabilities: ["coordination", "canManageChildren"], reportProgress: async () => undefined,
+    }, proposal)).rejects.toHaveProperty("safeOutput", { code: "revision_mismatch", currentRevision: current.revision })
+    expect(await supersessionDurableRows(adminPool!, value)).toEqual(afterClaim)
+  })
 
   it("rolls back prior branch cancellations when replacement insertion fails mid-transaction", async () => {
     const value = fixture()

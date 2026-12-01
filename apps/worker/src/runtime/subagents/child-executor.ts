@@ -1,4 +1,5 @@
 import type { ModelAdapter } from "@jobcopilot/agent-model"
+import { carryTrustedWorkerBudgetDenial } from "../../queue/ai-usage-bridge.js"
 import { loadWorkerAiConfig } from "@jobcopilot/shared/llm"
 import { applyChildModelProfileSnapshot } from "./child-model-config-snapshot.js"
 import { executionOwnerFence } from "../execution-owner.js"
@@ -236,11 +237,8 @@ export function createChildExecutor(options: ChildExecutorOptions): (input: { le
       return { status: "completed", mailboxMessageIds: contextBuilder.getMailboxMessageIds(), result: { ...childResult, ...discoveryAttemptField, ...discoveryRecoveryField(), finalText: safeFinalText, structuredResult: safeStructuredResult }, failureReason: result.errorCode }
     }
     const status = resultStatus(result.status)
-    return {
-      status,
-      ...(status === "completed" ? { mailboxMessageIds: contextBuilder.getMailboxMessageIds() } : {}),
-      result: { ...childResult, ...discoveryAttemptField, ...(result.status === "failed" ? discoveryRecoveryField() : {}), ...(result.status === "completed" && typeof result.finalText === "string" ? { finalText: projectChildFinalText(result.finalText) } : {}) },
-      failureReason: result.errorCode,
-    }
+    const envelope = { ...childResult, ...discoveryAttemptField, ...(result.status === "failed" ? discoveryRecoveryField() : {}), ...(result.status === "completed" && typeof result.finalText === "string" ? { finalText: projectChildFinalText(result.finalText) } : {}) }
+    const safeEnvelope = result.status === "failed" ? carryTrustedWorkerBudgetDenial(result, envelope) : envelope
+    return { status, ...(status === "completed" ? { mailboxMessageIds: contextBuilder.getMailboxMessageIds() } : {}), result: safeEnvelope, failureReason: result.errorCode }
   }
 }

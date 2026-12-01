@@ -1,4 +1,5 @@
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
+import { carryTrustedWorkerBudgetDenial } from "../../queue/ai-usage-bridge.js"
 import { BudgetExceededError, type TurnUsage } from "../budget.js"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
 import { finalizeTurn, serializeFinalResponse } from "../finalizer.js"
@@ -228,8 +229,9 @@ export async function terminalizeTurnExecutionError(input: Readonly<{
   await writer.append("turn.failed", options.identity.turnId, finalItem?.id ?? null,
     { turnId: options.identity.turnId, taskId: options.identity.taskId, errorCode: code, finalItemId: finalItem?.id ?? null, final: finalResponse },
     `turn-failed:${code}`).catch(() => undefined)
-  return { status: "failed", stepCount: input.stepCount, toolCallCount: input.toolCallCount, errorCode: code,
+  const result: TurnEngineResult = { status: "failed", stepCount: input.stepCount, toolCallCount: input.toolCallCount, errorCode: code,
     ...(finalItem ? { finalItemId: finalItem.id } : {}) }
+  return carryTrustedWorkerBudgetDenial(error, result)
 }
 
 async function lockRootTask(client: TurnEngineQueryClient, owner: Extract<ExecutionOwnerFence, { kind: "turn" }>): Promise<void> {

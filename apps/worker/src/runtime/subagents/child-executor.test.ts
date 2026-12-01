@@ -23,6 +23,7 @@ import { createDurableSubagentWaitTool } from "./durable-subagent-wait-tool.js"
 import { markCanonicalSubagentWaitId, markCanonicalSubagentWaitTargetIds } from "./subagent-wait-structural-ids.js"
 import { NESTED_SCOUT_PROFILE_MARKER } from "./nested-scout-profile.js"
 import type { DurableWaitResume } from "./child-resume-observations.js"
+import { createWorkerUsageAuthorizer, isTrustedWorkerBudgetDenial } from "../../queue/ai-usage-bridge.js"
 import type { WorkerUsageAuthorizationInput, WorkerUsageSettlementInput } from "../../queue/ai-usage-bridge.js"
 import { NATIVE_VERIFICATION_CONTROL_SCHEMA, NATIVE_VERIFICATION_MODEL_REPORT_SCHEMA, NATIVE_VERIFICATION_PACKET_SCHEMA, canonicalNativeVerificationJson, digestNativeVerificationValue, type NativeVerificationControl, type NativeVerificationPacket } from "./native-verification-contract.js"
 import { createNativeVerificationContext } from "./native-verification-packet.js"
@@ -2235,6 +2236,37 @@ describe("child executor composition", () => {
     expect(budget.store.settle).not.toHaveBeenCalled()
   })
 
+  it("carries an actual usage authorization 429 onto the server-built child envelope", async () => {
+    const child = lease(), providerCall = vi.fn()
+    const model: ModelAdapter = { id: "fixture-model", profile, async *stream() { providerCall(); yield { type: "completed", finishReason: "stop" } } }
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: "output_budget_exhausted" }), { status: 429 }))
+    const authorizeUsage = createWorkerUsageAuthorizer({ endpointUrl: "https://applymate.example/usage", secret: "secret", fetch: fetcher })
+    const executor = createChildExecutor({ store: executionStore([], []), treeBudget: budgetStore().store, authorizeUsage,
+      modelRuntimeFactory: () => model, toolRuntimeFactory: () => childToolRuntime([]) })
+
+    const result = await executor({ lease: child })
+    expect(result).toMatchObject({ status: "failed", failureReason: "output_budget_exhausted", result: { status: "failed" } })
+    expect(isTrustedWorkerBudgetDenial(result.result)).toBe(true)
+    expect(providerCall).not.toHaveBeenCalled()
+    expect(fetcher).toHaveBeenCalledOnce()
+  })
+
+  it("does not attach provenance to a provider error with the same code", async () => {
+    const child = lease(), providerCall = vi.fn()
+    const model: ModelAdapter = {
+      id: "fixture-model", profile,
+      async *stream() { providerCall(); throw Object.assign(new Error("provider error"), { code: "output_budget_exhausted" }); yield { type: "completed", finishReason: "stop" } },
+    }
+    const authorizeUsage = vi.fn(async () => ({ outputReservationRequired: false, maxOutputTokens: null,
+      settle: async () => undefined, settleUnknown: async () => undefined }))
+    const executor = createChildExecutor({ store: executionStore([], []), treeBudget: budgetStore().store, authorizeUsage,
+      modelRuntimeFactory: () => model, toolRuntimeFactory: () => childToolRuntime([]) })
+
+    const result = await executor({ lease: child })
+    expect(result).toMatchObject({ status: "failed", failureReason: "output_budget_exhausted" })
+    expect(isTrustedWorkerBudgetDenial(result.result)).toBe(false)
+    expect(providerCall).toHaveBeenCalledOnce()
+  })
   it("releases tree budget on account denial before provider and emits no semantic report", async () => {
     const native = nativeVerifierTask()
     const modelCall = vi.fn()
