@@ -1,4 +1,4 @@
-import type pg from "pg"
+import { turnEngineTenantTransaction, type TurnEnginePool } from "../turns/turn-engine-owner-sql.js"
 import type { TurnEngineToolResult } from "../turns/turn-engine-tool-types.js"
 import type { ChildToolReplayReceipt } from "../turns/turn-execution-options.js"
 import { parseDurableDiscoveryReference } from "./child-durable-discovery.js"
@@ -12,7 +12,7 @@ import type { SubagentLease } from "./types.js"
 export type ChildArchivedJobEvidenceReader = () => Promise<NonNullable<TaskGraphVerificationReceipts["archivedJobObservations"]>>
 
 export function createChildArchivedJobEvidenceReader(
-  pool: Pick<pg.Pool, "connect">, lease: SubagentLease,
+  pool: TurnEnginePool, lease: SubagentLease,
 ): ChildArchivedJobEvidenceReader | undefined {
   if (!lease.turnId || lease.parentTaskId !== lease.rootTaskId
     || !isScoutJobGetArchiveTask(lease, hasScoutArchivePrivateSelectionContext(lease.context))) return undefined
@@ -22,10 +22,7 @@ export function createChildArchivedJobEvidenceReader(
   }
   return async () => {
     if (lease.signal.aborted) return []
-    const client = await pool.connect()
-    try {
-      await client.query("BEGIN")
-      await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
+    return turnEngineTenantTransaction(pool, scope.userId, async client => {
       await lockAndLoadCurrentChildResume(client, lease, new Date())
       const graph = await loadTaskGraph(client, scope, false)
       const node = graph.snapshot?.nodes.find(item => item.taskId === scope.taskId)
@@ -34,12 +31,8 @@ export function createChildArchivedJobEvidenceReader(
         && task?.status === "running" && task.attemptCount === scope.attemptCount
         && isScoutJobGetArchiveTask(task, task.hasPrivateSelectionContext)
       const receipts = ordinary ? await loadTaskGraphCurrentScoutReceipts(client, scope) : undefined
-      await client.query("COMMIT")
       return receipts?.archivedJobObservations ?? []
-    } catch (error) {
-      await client.query("ROLLBACK").catch(() => undefined)
-      throw error
-    } finally { client.release() }
+    })
   }
 }
 
@@ -65,6 +58,7 @@ export function trackChildArchivedJobEvidence(read: ChildArchivedJobEvidenceRead
       const observations = await read().catch(() => [])
       if (lease.signal.aborted) return
       for (const { content } of observations) {
+        // The Job evidence recorder uses observedSource for the fact and source for the evidence label.
         recordReadToolOutput(index, "jobs.get", content.output)
       }
     },

@@ -45,6 +45,17 @@ describe("trackChildArchivedJobEvidence", () => {
     expect(read).not.toHaveBeenCalled()
   })
 
+  it("keeps a fallback evidence label separate from a missing observed source", async () => {
+    const read = async () => [{ id: "observation", content: { output: {
+      job: { id: jobId, source: "jobs.read", observedSource: null, location: "Dublin" },
+    } } }]
+    const index = createObservedEvidenceIndex(), tracker = trackChildArchivedJobEvidence(read, lease)!
+    tracker.observe(result)
+    await tracker.bind(index)
+    expect([...index.entries.values()]).toEqual([{ id: `read:job:${jobId}`, kind: "job", ref: jobId, source: "jobs.read" }])
+    expect(index.jobFacts.facts.get(jobId)).toEqual({ source: null, location: "dublin", locationEvidenceStatus: "verified" })
+  })
+
   it("recognizes only a replay receipt scoped to the current Child attempt", async () => {
     const read = vi.fn(async () => [jobObservation])
     const tracker = trackChildArchivedJobEvidence(read, lease)!
