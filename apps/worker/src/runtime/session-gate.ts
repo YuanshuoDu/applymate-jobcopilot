@@ -1,8 +1,13 @@
 import type pg from "pg"
+import type { RootTaskHistoryChronologyLock } from "./context/root-task-history-chronology-witness.js"
+import type { TurnExecutionOwnerFence } from "./execution-owner.js"
+import type { ApprovedFillResumeTerminalStepDescriptor } from "./turns/approved-fill-resume-terminal-step.js"
 
 const terminalAdmissionBrand: unique symbol = Symbol("SessionTerminalAdmission")
 type TerminalAdmissionInput = Readonly<{ sessionId: string; userId: string; turnId: string; rootTaskId: string }>
-type TerminalAdmissionEvidence = TerminalAdmissionInput & Readonly<{ client: Pick<pg.PoolClient, "query">; kind: "work" | "derived_fill" }>
+type TerminalAdmissionEvidence = TerminalAdmissionInput & Readonly<{
+  client: Pick<pg.PoolClient, "query">; kind: "work" | "derived_fill" | "approved_fill"
+}>
 const terminalAdmissions = new WeakMap<object, TerminalAdmissionEvidence>()
 const terminalAdmissionsByClient = new WeakMap<object, Set<object>>()
 export type SessionTerminalAdmission = Readonly<{ [terminalAdmissionBrand]: true }>
@@ -23,7 +28,7 @@ export function revokeSessionTerminalAdmissionsForClient(client: Pick<pg.PoolCli
 
 export function sessionTerminalAdmissionKindFor(
   admission: SessionTerminalAdmission, client: Pick<pg.PoolClient, "query">, scope: TerminalAdmissionInput,
-): "work" | "derived_fill" {
+): TerminalAdmissionEvidence["kind"] {
   const evidence = terminalAdmissions.get(admission as object)
   if (!evidence || evidence.client !== client || evidence.sessionId !== scope.sessionId || evidence.userId !== scope.userId
     || evidence.turnId !== scope.turnId || evidence.rootTaskId !== scope.rootTaskId) throw new Error("session_terminal_admission_mismatch")
@@ -104,4 +109,45 @@ export async function assertSessionTerminalAdmission(
   )
   if (wait.rows.length !== 1) throw new SessionPauseRequestedError()
   return terminalAdmission(client, input, "derived_fill")
+}
+
+/** Called under the canonical terminal transaction's source, history and owner locks. */
+export async function assertApprovedFillResumeTerminalAdmission(
+  client: pg.PoolClient,
+  owner: TurnExecutionOwnerFence,
+  descriptor: ApprovedFillResumeTerminalStepDescriptor,
+  chronologyLock: RootTaskHistoryChronologyLock,
+): Promise<SessionTerminalAdmission> {
+  const { approvedFillResumeTerminalStepData } = await import("./turns/approved-fill-resume-terminal-step.js")
+  const state = approvedFillResumeTerminalStepData(descriptor)
+  const proof = state?.proof
+  if (!state || !proof || owner.kind !== "turn" || owner.taskId !== owner.rootTaskId || state.rootTaskId !== owner.rootTaskId
+    || proof.userId !== owner.userId || proof.sessionId !== owner.sessionId || proof.turnId !== owner.turnId
+    || proof.turnOwnerId !== owner.ownerId || proof.turnLeaseVersion !== owner.leaseVersion
+    || chronologyLock?.userId !== owner.userId) throw new SessionPauseRequestedError()
+
+  const scope = await client.query<{ id: string; checkedAt: Date }>(`SELECT session."id", clock_timestamp() AS "checkedAt"
+    FROM "agent_sessions" AS session
+    JOIN "agent_turns" AS turn ON turn."sessionId"=session."id" AND turn."userId"=session."userId"
+    JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."rootTaskId"=root."id"
+      AND root."sessionId"=session."id" AND root."turnId"=turn."id"
+    WHERE session."id"=$1 AND session."userId"=$2 AND turn."id"=$3 AND root."id"=$4
+      AND session."status" IN ('running','waiting_for_user') AND ${NO_UNRESOLVED_SESSION_PAUSE}
+      AND turn."source"='user' AND (turn."executionMode"='canonical_task_graph' OR turn."executionMode" IS NULL)
+      AND turn."status"='in_progress' AND turn."leaseOwnerId"=$5 AND turn."leaseVersion"=$6 AND turn."leaseExpiresAt" > clock_timestamp()
+      AND root."status"='running' AND root."leaseOwner"=$5 AND root."attemptCount"=1
+      AND root."leaseExpiresAt" > clock_timestamp() AND root."interruptRequestedAt" IS NULL
+      AND current_setting('app.user_id', true)=$2 AND pg_current_xact_id()::text=$7
+      AND NOT EXISTS (SELECT 1 FROM "agent_events" AS stopped WHERE stopped."sessionId"=$1 AND stopped."turnId"=$3 AND stopped."type"='turn.interrupted')
+      AND NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey"=$8) LIMIT 2`,
+  [owner.sessionId, owner.userId, owner.turnId, owner.rootTaskId, owner.ownerId, owner.leaseVersion, chronologyLock.xid8,
+    `agent-task-graph-stop:${owner.sessionId}:${owner.turnId}`])
+  const row = scope.rows[0]
+  if (scope.rows.length !== 1 || row?.id !== owner.sessionId || !(row.checkedAt instanceof Date) || !Number.isFinite(row.checkedAt.getTime())) {
+    throw new SessionPauseRequestedError()
+  }
+  const { readCanonicalApprovedApplicationSubmitResumeProof, sameCanonicalApprovedApplicationSubmitResumeProof } = await import("./canonical-approved-application-submit-resume-proof.js")
+  const current = await readCanonicalApprovedApplicationSubmitResumeProof(client, { lease: state.lease, rootTaskId: owner.rootTaskId, now: row.checkedAt })
+  if (!current || !sameCanonicalApprovedApplicationSubmitResumeProof(proof, current)) throw new SessionPauseRequestedError()
+  return terminalAdmission(client, owner, "approved_fill")
 }
