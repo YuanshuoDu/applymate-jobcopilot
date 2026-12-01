@@ -20937,6 +20937,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let graphRevisionAtAsk = 0
     let choiceValue = ""
     let rootStage = 0
+    let rootCheck = "not_started"
+    let analystCheck = "not_started"
     let findingRead = false
     const analystGuidance = new Set<string>()
     const analystRequests: string[] = []
@@ -20952,6 +20954,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             async *stream(request) {
               yield { type: "usage", inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0 }
               const stage = rootStage++
+              rootCheck = ["initial_plan", "scout_wait", "scout_graph", "resumed_root", "analyst_plan_receipt"][stage] ?? "final"
               if (stage === 0) {
                 rootTaskId = await readOwnedTaskGraphRootId(database, value, request.metadata.taskId)
                 yield { type: "tool_call_completed", callId: scoutPlanCall, name: "agent.plan", arguments: {
@@ -20969,16 +20972,20 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
                 const graph = currentGraphFromRequest(request)
                 const scout = Array.isArray(graph?.nodes) ? record(graph.nodes[0]) : null
                 expect(scout).toMatchObject({ key: "scout", taskId: scoutTaskId, status: "completed" })
+                rootCheck = "scout_report"
                 expectPassedVerificationReport(scout?.verificationReport, "candidate-count", "candidate-location")
                 if (typeof graph?.revision !== "number") throw new Error("Missing current Scout graph revision")
                 graphRevisionAtAsk = graph.revision
+                rootCheck = "native_question_tool"
                 expect(request.tools.some(tool => record(tool)?.name === "agent.ask_user")).toBe(true)
                 yield { type: "tool_call_completed", callId: questionCall, name: "agent.ask_user", arguments: {
                   purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE,
                 } }
               } else if (stage === 3) {
                 expect(request.metadata.taskId).toBe(rootTaskId)
+                rootCheck = "recovered_question_observation"
                 expectAdmittedNativeClarificationObservation(request, OBJECTIVE_ANALYST_LOCATION_QUESTION, choiceValue, graphRevisionAtAsk)
+                rootCheck = "recovered_scout_graph"
                 const graph = currentGraphFromRequest(request)
                 expect(graph?.revision).toBe(graphRevisionAtAsk)
                 const nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
@@ -21039,6 +21046,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             id: "objective-location-" + role + "-fixture", profile,
             async *stream(request) {
               if (role === "analyst") {
+                analystCheck = "selected_city_guidance"
                 expect(task.goal).toBe(analystGoal)
                 const systemTexts = request.messages.filter(message => message.role === "system")
                   .flatMap(message => message.content.flatMap(part => part.type === "text" ? [part.text] : []))
@@ -21052,6 +21060,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
                 analystRequests.push(JSON.stringify(request.messages))
               }
               if (!readIssued) {
+                if (role === "analyst") analystCheck = "job_read_tool"
                 readIssued = true
                 expect(request.tools.some(tool => record(tool)?.name === toolName)).toBe(true)
                 yield { type: "tool_call_completed", callId: "objective-location-read-" + role, name: toolName, arguments: toolInput }
@@ -21075,6 +21084,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
                   evidence: jobIds.map(evidenceFor), summary: "Found two eligible engineering roles.",
                 }) }
               } else {
+                analystCheck = "bound_job_receipt"
                 expect(record(output.job)).toMatchObject({ id: findingJobId, location: findingCity, source: "greenhouse" })
                 findingRead = true
                 const evidence = evidenceFor(findingJobId)
@@ -21108,11 +21118,27 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       return result.rows[0]!
     }
 
+    const phaseFailure = async (phase: "question_wait" | "analyst_read"): Promise<Error> => {
+      const tasks = await database.query<{ role: string; status: string; failureReason: string | null }>(`
+        SELECT task.role, task.status, task."failureReason" FROM "sub_agent_tasks" AS task
+        JOIN "agent_sessions" AS session ON session.id=task."sessionId" AND session."userId"=$3
+        WHERE task."sessionId"=$1 AND task."turnId"=$2 ORDER BY task.role`, [value.sessionId, value.turnId, value.userId])
+      const diagnostics = { phase, rootCheck, analystCheck, tasks: tasks.rows.map(task => ({
+        role: diagnosticEnum(task.role, new Set(["orchestrator", "scout", "analyst", "auditor"])) ?? "other",
+        status: diagnosticEnum(task.status, TASK_DIAGNOSTIC_STATUSES) ?? "other",
+        errorCode: diagnosticErrorCode(task.failureReason),
+      })) }
+      return new Error("Objective location witness boundary: " + JSON.stringify(diagnostics))
+    }
+
     bootstrap = await startWorker(value.ownerId)
     await turns.enqueueTurn(database, bootstrap.turns.queue, {
       turnId: value.turnId, sessionId: value.sessionId, ownerId: value.ownerId,
     })
-    const question = await waitForPersistedNativeQuestion(database, value, questionCall)
+    let question: NativeQuestionFixture
+    try {
+      question = await waitForPersistedNativeQuestion(database, value, questionCall)
+    } catch { throw await phaseFailure("question_wait") }
     expect(question.content.question).toBe(OBJECTIVE_ANALYST_LOCATION_QUESTION)
     const options = Array.isArray(question.content.options) ? question.content.options.map(record) : []
     expect(options.map(option => option?.label).sort()).toEqual(["amsterdam", "dublin"])
@@ -21146,7 +21172,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     await waitForTurnStatus(database, value.turnId, expectedTurnStatus, 50_000, analystPlanCall, [questionCall, scoutPlanCall])
     await bootstrap.close()
     bootstrap = undefined
-    expect(findingRead).toBe(true)
+    if (!findingRead) throw await phaseFailure("analyst_read")
     expect(analystGuidance.size).toBe(1)
     expect(isDeepStrictEqual(await scoutRow(), originalScout)).toBe(true)
 
