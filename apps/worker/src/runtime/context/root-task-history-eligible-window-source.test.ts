@@ -1,9 +1,11 @@
 import type pg from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_SCHEMA_VERSION } from "./root-task-history-chronology-witness.js"
 import { readRootTaskHistoryEligibleSource } from "./root-task-history-eligible-window-source.js"
 import { rootTaskHistoryEligibleScopeKey } from "./root-task-history-eligible-window.js"
 import { rootTaskHistoryObjectiveDigest } from "./root-task-history-fence.js"
+import { buildRootTaskHistoryCrossSessionWindow } from "./root-task-history-source-window.js"
 
 const mocks = vi.hoisted(() => ({
   assertTransaction: vi.fn(),
@@ -82,6 +84,21 @@ beforeEach(() => {
 })
 
 describe("eligible history source proof", () => {
+  it("matches the exact schema emitted by the chronology writer in both source windows", async () => {
+    const fake = fixture()
+    await readRootTaskHistoryEligibleSource(fake.client as unknown as pg.PoolClient, owner, lock)
+    const eligibleSql = fake.calls[2]!.sql
+    const crossSessionSql = buildRootTaskHistoryCrossSessionWindow({ currentSessionId: owner.sessionId,
+      userId: owner.userId, currentTurnId: owner.turnId, currentStartXid8: "200", scheduledCriteria: null,
+      objectiveDigest: digest, semanticsVersion: version, canonicalOrigin: JSON.stringify(["user", "none"]), limit: 1 }).sql
+    const exactPredicate = `witness.payload = jsonb_build_object('schemaVersion', '${ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_SCHEMA_VERSION}'`
+    const mistypedSchema = "agent-harness.v2.root_task_history_chronology_witness.v1"
+    for (const sql of [eligibleSql, crossSessionSql]) {
+      expect(sql).toContain(exactPredicate)
+      expect(sql).not.toContain(mistypedSchema)
+    }
+  })
+
   it("returns only the exact closed tuple from the caller's client and performs no index writes", async () => {
     const fake = fixture()
     const result = await readRootTaskHistoryEligibleSource(fake.client as unknown as pg.PoolClient, owner, lock)

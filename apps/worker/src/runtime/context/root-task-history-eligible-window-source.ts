@@ -6,7 +6,8 @@ import {
 import { isValidRootObjectiveHistoryTerminalReceipt, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
 import { lockRootTerminalChronologyLocator } from "./root-task-history-chronology-locator.js"
 import {
-  assertRootTaskHistoryChronologyTransaction, parseRootTaskHistoryChronologyXid8, readVerifiedRootTerminalChronologyReceipt,
+  ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_SCHEMA_VERSION, assertRootTaskHistoryChronologyTransaction,
+  parseRootTaskHistoryChronologyXid8, readVerifiedRootTerminalChronologyReceipt,
   type RootTaskHistoryChronologyLock, type RootTaskHistoryChronologyOwner, type RootTerminalChronologyScope,
 } from "./root-task-history-chronology-witness.js"
 import { isEligibleHistoryIdentifier } from "./root-task-history-eligible-run-insert.js"
@@ -63,7 +64,7 @@ const LEGACY_RAW_CANDIDATES = `SELECT event."id" AS "terminalEventId", witness."
     AND witness."type" = 'agent.plan.root_task_history_chronology_witness' AND witness."actor" = 'orchestrator'
     AND witness."correlationId" = event."taskId" AND witness."causationId" = event."id"
     AND witness."idempotencyKey" = ('root-task-history-chronology-witness:root_terminal:' || event."id" || ':v1')
-    AND witness.payload = jsonb_build_object('schemaVersion', 'agent-harness.v2.root_task_history_chronology_witness.v1',
+    AND witness.payload = jsonb_build_object('schemaVersion', '${ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_SCHEMA_VERSION}',
       'boundary', 'root_terminal', 'boundaryEventId', event."id", 'xid8', witness.payload->>'xid8')
     AND jsonb_typeof(witness.payload->'xid8') = 'string'
     AND CASE WHEN witness.payload->>'xid8' ~ '^[1-9][0-9]{0,19}$'
