@@ -3991,6 +3991,30 @@ function differentTailorReference(candidateRef: string): string {
   return candidateRef.slice(0, -1) + (candidateRef.endsWith("0") ? "1" : "0")
 }
 
+async function waitForObjectiveTailorAnalyst(pool: Pool, value: Fixture, rootTaskId: string, taskId: string) {
+  const deadline = Date.now() + 30_000
+  while (Date.now() < deadline) {
+    const task = await pool.query<{ status: string; report: unknown }>(`SELECT task."status",
+        task."result"->'taskGraphVerificationReport' AS report
+      FROM "sub_agent_tasks" AS task
+      JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+        AND turn."rootTaskId" = task."rootTaskId"
+      JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+      WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 AND turn."userId" = $4
+        AND task."rootTaskId" = $5 AND task."parentTaskId" = $5 AND task."role" = 'analyst'`,
+    [taskId, value.sessionId, value.turnId, value.userId, rootTaskId])
+    const row = task.rows[0]
+    if (task.rows.length !== 1 || !row) throw new Error("Objective Tailor fixture lost its owned Analyst")
+    if (row.status === "completed") {
+      expectPassedVerificationReport(row.report, "finding-count", "findings-from-scout")
+      return
+    }
+    if (row.status !== "running" && row.status !== "queued") throw new Error("Objective Tailor fixture Analyst did not complete successfully")
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  throw new Error("Objective Tailor fixture did not persist its completed Analyst")
+}
+
 async function checkObjectiveTailorDenials(pool: Pool, input: ObjectiveTailorRequest, jobId: string, analystTaskId: string): Promise<void> {
   const { scope } = input
   const client = await pool.connect()
@@ -4041,7 +4065,9 @@ async function checkObjectiveTailorDenials(pool: Pool, input: ObjectiveTailorReq
       expect(turn.rows).toHaveLength(1)
       const extraNodes = Array.from({ length: TASK_GRAPH_LIMITS.maxNodes - 4 }, (_, index) => ({
         key: `tailor-capacity-${index + 1}`, templateId: "scout", goal: "Reserve an ordinary fixture node",
-        dependsOn: [], successCriteria: ["Return an observed candidate"], verification: SCOUT_VERIFICATION,
+        dependsOn: [], successCriteria: ["Return an observed candidate"],
+        // Keep the Objective's canonical candidate-count lineage on its original Scout.
+        verification: { ...SCOUT_VERIFICATION, criteria: [{ ...SCOUT_VERIFICATION.criteria[0], id: `tailor-capacity-count-${index + 1}` }] },
       }))
       const expanded = await scheduleTaskGraph(client, { scope, templates: TASK_GRAPH_TEMPLATES,
         proposal: { expectedRevision: input.expectedRevision, nodes: extraNodes },
@@ -25653,6 +25679,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const releaseScoutResult = deferredSignal<void>()
     const analystDispatched = deferredSignal<string>()
     const analystReadObserved = deferredSignal<string>()
+    const denialSourceReady = deferredSignal<boolean>()
     const denialProof = deferredSignal<{ passed: true } | { failure: unknown }>()
     let denialWriterTaskId: string | undefined
     let denialStage = "awaiting_command"
@@ -25720,8 +25747,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           && state.goal === objective && state.snapshot.goal?.id === `turn-goal:${value.turnId}`
         const targetTurn = targetFactoryCandidate ? await pool!.query<{
           id: string; sessionId: string; userId: string; rootTaskId: string; rootLeaseOwner: string
+          leaseVersion: number; rootAttemptCount: number
         }>(
-          `SELECT turn."id", turn."sessionId", turn."userId", root."id" AS "rootTaskId", root."leaseOwner" AS "rootLeaseOwner"
+          `SELECT turn."id", turn."sessionId", turn."userId", turn."leaseVersion", root."id" AS "rootTaskId",
+             root."leaseOwner" AS "rootLeaseOwner", root."attemptCount" AS "rootAttemptCount"
            FROM "agent_turns" AS turn
            JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
            JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
@@ -25802,6 +25831,29 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               if (!analystTaskId) throw new Error("Objective Analyst plan omitted its dependent task")
               expectedAnalystTaskId = analystTaskId
               planReceipt.resolve(plan)
+              if (checkDenials) {
+                rootFinalDiagnosticStage = "awaiting_persisted_analyst"
+                if (!await denialSourceReady.promise || request.signal.aborted) return
+                try {
+                  const root = targetTurn!.rows[0]!
+                  const catalog = await taskGraphCommandPort.readObjectiveTailorCatalog?.({
+                    userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId: root.rootTaskId,
+                    parentTaskId: root.rootTaskId, turnLeaseOwner: root.rootLeaseOwner, turnLeaseVersion: root.leaseVersion,
+                    parentLeaseOwner: root.rootLeaseOwner, parentAttemptCount: root.rootAttemptCount,
+                  })
+                  if (catalog?.candidates.length !== 1) throw new Error("Objective Tailor denial fixture did not read its current candidate")
+                  rootFinalDiagnosticStage = "tailor_emitting"
+                  rootModelStage = "pair_wait"
+                  yield { type: "tool_call_completed", callId: tailorCallId, name: "agent.tailor", arguments: {
+                    expectedRevision: catalog.graphRevision, candidateRef: catalog.candidates[0]!.candidateRef,
+                  } }
+                  yield { type: "completed", finishReason: "tool_calls" }
+                } catch (error) {
+                  denialProof.resolve({ failure: error })
+                  throw error
+                }
+                return
+              }
               rootFinalDiagnosticStage = "wait_emitting"
               rootModelStage = "tailor"
               yield { type: "tool_call_completed", callId: waitCallId, name: "agent.wait", arguments: {
@@ -26179,7 +26231,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       if (typeof scoutTaskId !== "string" || typeof analystTaskId !== "string") throw new Error("Objective plan child IDs were missing")
       const persistedRootId = targetRootTaskId
       if (!persistedRootId) throw new Error("Objective Analyst Root identity was not persisted")
-      await waitForPersistedTaskWait(pool!, value.turnId, waitKey, 30_000, waitCallId, undefined, undefined, {
+      if (!checkDenials) await waitForPersistedTaskWait(pool!, value.turnId, waitKey, 30_000, waitCallId, undefined, undefined, {
         userId: value.userId, sessionId: value.sessionId, parentTaskId: persistedRootId,
       })
       await withinIntegrationDeadline(scoutReadObserved.promise, "Objective Scout did not observe the fixture Job", 30_000)
@@ -26285,6 +26337,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(await withinIntegrationDeadline(analystDispatched.promise, "Validated Scout did not release the Analyst", 30_000)).toBe(analystTaskId)
       expect(await withinIntegrationDeadline(analystReadObserved.promise, "Analyst did not read the bound Scout job", 30_000)).toBe(analystTaskId)
       if (checkDenials) {
+        await waitForObjectiveTailorAnalyst(pool!, value, persistedRootId, analystTaskId)
+        denialSourceReady.resolve(true)
         const proof = await withinIntegrationDeadline(denialProof.promise, "Objective Tailor admission decisions were not observed", 30_000)
           .catch(() => { throw new Error(`Objective Tailor denial fixture did not settle at ${rootFinalDiagnosticStage}/${denialStage}`) })
         if ("failure" in proof) throw proof.failure
@@ -26448,6 +26502,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     } finally {
       releaseScoutResult.resolve()
       if (checkDenials) {
+        denialSourceReady.resolve(false)
         try {
           if (denialWriterTaskId) {
             await new PgSubagentTaskStore(pool!).close({ taskId: denialWriterTaskId, sessionId: value.sessionId, now: new Date() })
@@ -26463,7 +26518,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   it("runs ObjectiveStart through verified Analyst evidence and a production Tailor Writer/Reviewer pair",
     () => runObjectiveTailorAcceptance(objectiveAnalystAuthorityOwner), 120_000)
 
-  it("denies stale Objective Tailor proof and full ordinary capacity and replays one persisted pair",
+  it("denies stale Objective Tailor proof and insufficient capacity and replays one persisted pair",
     () => runObjectiveTailorAcceptance(objectiveTailorDenialOwner, true), 120_000)
 
   it("aggregates distinct findings across Analysts and recovers an actual duplicate shortfall", async () => {
