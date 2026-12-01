@@ -52,7 +52,7 @@ describe("private Root terminal chronology locator backfill", () => {
     vi.mocked(sealRootTerminalChronologyLocator).mockResolvedValue("written")
   })
 
-  it("locks the owned Session before the Turn page and advances across raw ties and filtered rows", async () => {
+  it("keeps missing legacy witnesses unprojected while advancing the owned raw Turn page", async () => {
     const db = database([[turn("a", "waiting_for_user"), turn("b")], [turn("c"), turn("d", "failed", true)], []])
     vi.mocked(readVerifiedRootTerminalChronologyReceipt).mockResolvedValueOnce(undefined)
     vi.mocked(sealRootTerminalChronologyLocator).mockResolvedValueOnce("written").mockResolvedValueOnce("exact")
