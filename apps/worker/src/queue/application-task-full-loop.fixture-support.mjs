@@ -1,7 +1,7 @@
 const HOST = "boards.greenhouse.io:443"
 const REVIEWED_SOURCE_GOAL = "FULL_LOOP_REVIEWED_SOURCE: produce and review a selected-job cover letter"
 const REVIEWED_COVER_LETTER = "SYNTHETIC REVIEWED COVER LETTER — isolated fill only."
-const REVIEWED_FILL_BRIDGE_PATH = "/__applymate-reviewed-fill"
+const REVIEWED_FILL_BRIDGE_PATH = "/api/internal/agent-runtime/reviewed-fill"
 const REVIEWED_SOURCE_SCHEMA = "agent-harness.v2.subagent.result"
 const MODEL_FAILURE_CODES = new Set([
   "application_fill_fixture_model_validation_failed", "application_fill_tool_transcript_invalid", "application_fill_tool_use_id_invalid",
