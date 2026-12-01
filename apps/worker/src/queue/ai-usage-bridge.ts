@@ -1,3 +1,7 @@
+import { OUTPUT_BUDGET_CLASSIFICATION_VERSION, postWorkerUsageRequest, UsageBridgeError, type WorkerUsageBridgeOptions } from "./ai-usage-bridge-http.js"
+export { carryTrustedWorkerBudgetDenial, isTrustedWorkerBudgetDenial, UsageBridgeError } from "./ai-usage-bridge-http.js"
+export type { WorkerOutputBudgetDisposition, WorkerUsageBridgeOptions } from "./ai-usage-bridge-http.js"
+
 export type WorkerUsageExecutionOwner =
   | { kind: "turn"; leaseOwnerId: string; leaseVersion: number }
   | { kind: "task"; taskId: string; rootTaskId: string; ownerId: string; attemptCount: number }
@@ -37,35 +41,6 @@ export interface WorkerUsageAuthorization {
   release?(): Promise<void> | void
   settle(input: WorkerKnownUsageSettlementInput): Promise<void> | void
   settleUnknown?(input: WorkerUsageSettlementInput): Promise<void> | void
-}
-
-const OUTPUT_BUDGET_CLASSIFICATION_VERSION = 1 as const
-export type WorkerOutputBudgetDisposition =
-  | "configured_zero_limit"
-  | "settled_exhausted"
-  | "active_reservation_hold"
-
-type UsageBridgeFetch = typeof fetch
-
-export type WorkerUsageBridgeOptions = {
-  endpointUrl?: string
-  secret?: string
-  fetch?: UsageBridgeFetch
-  timeoutMs?: number
-  /** Opt in to the authorize-only, versioned output-budget denial metadata. */
-  outputBudgetClassificationVersion?: typeof OUTPUT_BUDGET_CLASSIFICATION_VERSION
-}
-
-export class UsageBridgeError extends Error {
-  constructor(
-    readonly code: string,
-    message = code,
-    readonly retryable = false,
-    readonly outputBudgetDisposition?: WorkerOutputBudgetDisposition,
-  ) {
-    super(message)
-    this.name = "UsageBridgeError"
-  }
 }
 
 export async function settleWorkerUsage(authorization: WorkerUsageAuthorization, input: WorkerUsageSettlementInput): Promise<void> {
@@ -110,10 +85,6 @@ function endpointFromEnvironment(): string | undefined {
   return base ? `${base.replace(/\/$/, "")}${USAGE_PATH}` : undefined
 }
 
-function safeCode(value: unknown, fallback: string): string {
-  return typeof value === "string" && /^[a-z0-9_.-]{1,64}$/i.test(value) ? value : fallback
-}
-
 function protocolInput(input: WorkerUsageAuthorizationInput): WorkerUsageAuthorizationInput & { startProtocolVersion: 1 } {
   const { outputBudgetClassificationVersion: ignored, ...identity } = input as WorkerUsageAuthorizationInput & { outputBudgetClassificationVersion?: unknown }
   void ignored
@@ -142,45 +113,6 @@ function requiredContext(input: WorkerUsageAuthorizationInput): void {
   }
 }
 
-async function post(
-  endpoint: string,
-  secret: string,
-  body: unknown,
-  fetcher: UsageBridgeFetch,
-  timeoutMs: number,
-  outputBudgetClassificationVersion?: typeof OUTPUT_BUDGET_CLASSIFICATION_VERSION,
-): Promise<Record<string, unknown>> {
-  let response: Response
-  try {
-    response = await fetcher(endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-agent-worker-secret": secret },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    })
-  } catch {
-    throw new UsageBridgeError("usage_broker_unavailable", undefined, true)
-  }
-  const payload = await response.json().catch(() => null) as unknown
-  if (!response.ok) {
-    const row = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : {}
-    const transient = response.status >= 500
-    const code = transient ? "usage_broker_unavailable" : safeCode(row.code, "usage_denied")
-    const disposition = !transient && response.status === 429 &&
-      outputBudgetClassificationVersion === OUTPUT_BUDGET_CLASSIFICATION_VERSION &&
-      code === "output_budget_exhausted" &&
-      row.outputBudgetClassificationVersion === OUTPUT_BUDGET_CLASSIFICATION_VERSION &&
-      (row.outputBudgetDisposition === "configured_zero_limit" ||
-        row.outputBudgetDisposition === "settled_exhausted" ||
-        row.outputBudgetDisposition === "active_reservation_hold")
-      ? row.outputBudgetDisposition
-      : undefined
-    throw new UsageBridgeError(code, undefined, transient, disposition)
-  }
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new UsageBridgeError("usage_broker_unavailable")
-  return payload as Record<string, unknown>
-}
-
 /** Bridge Worker model calls to the Web entitlement and usage authority. */
 export function createWorkerUsageAuthorizer(options: WorkerUsageBridgeOptions = {}) {
   const endpoint = options.endpointUrl?.trim() || endpointFromEnvironment()
@@ -200,7 +132,7 @@ export function createWorkerUsageAuthorizer(options: WorkerUsageBridgeOptions = 
     const identity = protocolInput(input)
     for (let attempt = 0; ; attempt++) {
       try {
-        const response = await post(endpoint, secret, { operation: "release", input: identity }, fetcher, timeoutMs)
+        const response = await postWorkerUsageRequest(endpoint, secret, { operation: "release", input: identity }, fetcher, timeoutMs)
         if (response.status !== "released") throw new UsageBridgeError("usage_broker_unavailable")
         return
       } catch (error: unknown) {
@@ -219,7 +151,7 @@ export function createWorkerUsageAuthorizer(options: WorkerUsageBridgeOptions = 
       : baseProtocolInput
     let response: Record<string, unknown>
     try {
-      response = await post(endpoint, secret, { operation: "authorize", input: authorizationInput }, fetcher, timeoutMs,
+      response = await postWorkerUsageRequest(endpoint, secret, { operation: "authorize", input: authorizationInput }, fetcher, timeoutMs,
         outputBudgetClassificationVersion)
     } catch (error: unknown) {
       if (error instanceof UsageBridgeError && error.code === "usage_broker_unavailable") await release(input).catch(() => undefined)
@@ -242,7 +174,7 @@ export function createWorkerUsageAuthorizer(options: WorkerUsageBridgeOptions = 
     const maxOutputTokens = response.maxOutputTokens === null ? null : Number(response.maxOutputTokens)
     let startCalled = false
     const settle = async (settlement: WorkerUsageSettlementInput): Promise<void> => {
-      await post(endpoint, secret, {
+      await postWorkerUsageRequest(endpoint, secret, {
         operation: "settle",
         input: { operationId, userId: input.userId, provider: input.provider, model: input.model, ...settlement },
       }, fetcher, timeoutMs)
@@ -255,7 +187,7 @@ export function createWorkerUsageAuthorizer(options: WorkerUsageBridgeOptions = 
       start: async () => {
         if (startCalled) throw new UsageBridgeError("usage_start_replayed")
         startCalled = true
-        const started = await post(endpoint, secret, {
+        const started = await postWorkerUsageRequest(endpoint, secret, {
           operation: "start", input: { ...baseProtocolInput, operationId },
         }, fetcher, timeoutMs)
         if (started.status !== "started" || started.startProtocolVersion !== 1 || started.outputReservationRequired !== outputReservationRequired ||
