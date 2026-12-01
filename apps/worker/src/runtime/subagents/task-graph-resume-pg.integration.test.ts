@@ -25438,6 +25438,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   }, 60_000)
   it("runs ObjectiveStart through verified Analyst evidence and a production Tailor Writer/Reviewer pair", async () => {
     const value = objectiveAnalystAuthorityOwner
+    const analystResultBytes = 8_098
     const [workerQueue, canonical, subagentQueue, commandPortModule] = await Promise.all([
       import("../../queue/production-bootstrap.js"), import("../canonical-turn-runtime.js"),
       import("../../queue/subagent-queue.js"), import("./pg-task-graph-command-port.js"),
@@ -25522,6 +25523,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let expectedCandidateRef: string | null = null
     let expectedCandidateRevision: number | null = null
     let analystExecutionStarted = false
+    let expectedAnalystDisplayBytes = 0
     let rootFinalDiagnosticStage = "runtime_setup"
     let finalWaitCallDiagnostic: RepairWaitCallInputDiagnostic | null = null
     let finalWaitOutputDiagnostic: RecordValue = { available: false }
@@ -25961,7 +25963,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               findings: [{ jobId, score: 8.5, evidenceIds: [evidence.id] }], evidence: [evidence],
               summary: "Assessed the Scout role using the owner job record",
             }
-            yield { type: "text_delta", text: JSON.stringify(result) }
+            result.summary += "x".repeat(analystResultBytes - Buffer.byteLength(JSON.stringify(result), "utf8"))
+            const text = JSON.stringify(result)
+            expectedAnalystDisplayBytes = Buffer.byteLength(redactSensitiveText(text), "utf8")
+            yield { type: "text_delta", text }
             yield { type: "completed", finishReason: "stop" }
           },
         }
@@ -26135,7 +26140,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         "analyst:completed", "reviewer:completed", "scout:completed", "writer:completed",
       ])
       const scoutResult = record(record(completedChildren.rows.find(child => child.role === "scout")?.result)?.structuredResult)
-      const analystResult = record(record(completedChildren.rows.find(child => child.role === "analyst")?.result)?.structuredResult)
+      const analystEnvelope = record(completedChildren.rows.find(child => child.id === analystTaskId && child.role === "analyst")?.result)
+      const analystResult = record(analystEnvelope?.structuredResult)
+      const finalText = analystEnvelope?.finalText
+      expect(expectedAnalystDisplayBytes).toBeGreaterThan(0)
+      expect(expectedAnalystDisplayBytes).toBeLessThan(analystResultBytes)
+      expect(typeof finalText === "string" ? Buffer.byteLength(finalText, "utf8") : 0).toBe(expectedAnalystDisplayBytes)
+      expect(Buffer.byteLength(JSON.stringify(analystResult), "utf8")).toBe(analystResultBytes)
+      expect(Buffer.byteLength(JSON.stringify(analystEnvelope), "utf8")).toBeGreaterThan(16 * 1024)
+      expect(Buffer.byteLength(JSON.stringify({ ...analystEnvelope, finalText: "" }), "utf8")).toBeLessThanOrEqual(16 * 1024)
       const writerResult = record(record(completedChildren.rows.find(child => child.role === "writer")?.result)?.structuredResult)
       const reviewerResult = record(record(completedChildren.rows.find(child => child.role === "reviewer")?.result)?.structuredResult)
       expect(scoutResult).toMatchObject({ role: "scout", status: "completed", candidates: [{ jobId, source: "greenhouse" }] })
@@ -26162,7 +26175,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(analystReadReceipt.rows).toHaveLength(1)
       expect(record(record(analystReadReceipt.rows[0]?.resultContent)?.output)?.job).toMatchObject({ id: jobId, source: "greenhouse" })
       expectPassedVerificationReport(record(completedChildren.rows.find(child => child.role === "scout")?.result)?.taskGraphVerificationReport, "candidate-count")
-      const analystReport = record(record(completedChildren.rows.find(child => child.role === "analyst")?.result)?.taskGraphVerificationReport)
+      const analystReport = record(analystEnvelope?.taskGraphVerificationReport)
       expectPassedVerificationReport(analystReport, "finding-count", "findings-from-scout")
       const sourceBindings = Array.isArray(analystReport?.dependencyBindings) ? analystReport.dependencyBindings.map(record) : []
       expect(sourceBindings).toHaveLength(1)
@@ -26174,6 +26187,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const reviewerContext = record(completedChildren.rows.find(child => child.id === expectedReviewerTaskId)?.context)
       const writerWitness = record(writerContext?.objectiveTailorCandidateWitness)
       const reviewerWitness = record(reviewerContext?.objectiveTailorCandidateWitness)
+      expect(writerWitness?.sourceAnalystKeys).toEqual(["analyst"])
+      const writerDependencies = record(writerContext?.taskGraphDependencyResults)?.items
+      expect(writerDependencies).toMatchObject([{
+        dependencyKey: "analyst", role: "analyst",
+        result: { findings: [{ jobId, score: 8.5 }] },
+        verification: { resultDigest: analystReport?.resultDigest, evidenceDigest: analystReport?.evidenceDigest },
+      }])
+      expect(record(Array.isArray(writerDependencies) ? record(writerDependencies[0])?.result : null)).not.toHaveProperty("summary")
       expect(writerContext?.objectiveTailorCandidateMode === true && reviewerContext?.objectiveTailorCandidateMode === true
         && writerWitness?.candidateRef === expectedCandidateRef && reviewerWitness?.candidateRef === expectedCandidateRef
         && writerWitness?.candidateRef === reviewerWitness?.candidateRef

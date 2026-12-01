@@ -1,10 +1,9 @@
 import { Buffer } from "node:buffer"
 import { parseArtifactReference, ROLE_RESULT_SCHEMA, validateRoleResult, type ArtifactVersionReference, type StructuredRole, type StructuredRoleResult } from "./role-results.js"
 import { projectValidatedRoleResult } from "./task-graph-result-projection.js"
-import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport, taskGraphVerificationReportMatchesStatus } from "./task-graph-command-port.js"
+import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport, taskGraphVerificationReportMatchesStatus, type TaskGraphRepairReceipt, type TaskGraphVerificationReport } from "./task-graph-command-port.js"
 import { taskGraphResultDigest } from "./task-graph-pg-verification.js"
 import { parseDiscoveryAttemptSidecar } from "./child-discovery-attempt.js"
-import type { TaskGraphRepairReceipt, TaskGraphVerificationReport } from "./task-graph-command-port.js"
 import { projectTaskGraphDependencySourceIntent } from "./task-graph-source-intent-context.js"
 import { MAX_EVIDENCE_BYTES } from "./child-structured-result-outcome.js"
 import type { GraphIdentityScope } from "./task-graph-pg-state.js"
@@ -83,11 +82,12 @@ export function materializeTaskGraphDependencyContext(
       throw new Error("task_graph_dependency_result_contract_invalid")
     }
     const source = dependency.result, sourceBytes = encodedBytes(source)
-    const verifiedAnalyst = options?.verifiedObjectiveTailorAnalystKeys?.includes(key) && dependency.role === "analyst"
-      && dependency.verificationDisposition === "typed" && dependency.verification?.role === "analyst"
-      && !dependency.repairComposite && isPlainRecord(source) ? source : undefined
-    const rawLimit = verifiedAnalyst ? VERIFIED_ANALYST_RAW_SOURCE_LIMIT : TASK_GRAPH_DEPENDENCY_SOURCE_BYTE_LIMIT
-    if (sourceBytes > rawLimit) throw new Error("task_graph_dependency_source_too_large")
+    const selectedAnalyst = options?.verifiedObjectiveTailorAnalystKeys?.includes(key)
+    const typedAnalyst = dependency.role === "analyst" && dependency.verificationDisposition === "typed"
+      && dependency.verification?.role === "analyst" && !dependency.repairComposite
+    const verifiedAnalyst = selectedAnalyst && typedAnalyst && isPlainRecord(source) ? source : undefined
+    if (sourceBytes > (verifiedAnalyst ? VERIFIED_ANALYST_RAW_SOURCE_LIMIT : TASK_GRAPH_DEPENDENCY_SOURCE_BYTE_LIMIT)) throw new Error("task_graph_dependency_source_too_large")
+    if (selectedAnalyst && !typedAnalyst) throw new Error("task_graph_dependency_result_contract_invalid")
     const displayBytes = verifiedAnalyst ? boundedAnalystDisplayBytes(verifiedAnalyst) : 0
     let validated: StructuredRoleResult
     try {

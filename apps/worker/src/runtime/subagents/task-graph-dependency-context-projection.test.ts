@@ -83,6 +83,15 @@ describe("Objective Tailor Writer dependency source budget", () => {
     expect(() => project({ ...dependency, repairComposite: true })).toThrow("task_graph_dependency_source_too_large")
   })
 
+  it("requires typed evidence for the selected key even below the legacy limit", () => {
+    const { dependency, envelope } = source(1024)
+    const { taskGraphVerificationReport: _report, ...legacyEnvelope } = envelope
+    const legacy = { ...dependency, verificationDisposition: "legacy_unverified", result: legacyEnvelope } as const
+    expect(() => materializeTaskGraphDependencyContext({}, scope, [legacy.key], [legacy])).not.toThrow()
+    expect(() => project(legacy)).toThrow("task_graph_dependency_result_contract_invalid")
+    expect(() => project({ ...dependency, result: JSON.stringify(envelope) })).not.toThrow()
+  })
+
   it("enforces finalText and rebound structuredResult byte limits independently", () => {
     const largeDisplay = source()
     expect(() => project({ ...largeDisplay.dependency, result: { ...largeDisplay.envelope, finalText: "x".repeat(8193) } }))
