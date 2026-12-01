@@ -14,9 +14,16 @@ import { commitTurnNoProgress, matchedTaskGraphDenialCheckpoint, terminalizeNoPr
 import { TurnEngineError } from "./turn-engine-types.js"
 import { stopForRepeatedTaskGraphDenial } from "./turn-execution-final-candidate.js"
 
-const { cleanupMock } = vi.hoisted(() => ({ cleanupMock: vi.fn(async () => undefined) }))
+const { cleanupMock, eligibleCandidateMock } = vi.hoisted(() => ({
+  cleanupMock: vi.fn(async () => undefined),
+  eligibleCandidateMock: vi.fn(async (): Promise<{ status: string; reason?: string }> => ({ status: "inserted" })),
+}))
 vi.mock("../subagents/task-graph-pg-root-failure-cleanup.js", () => ({ cleanupFailedRootTaskGraph: cleanupMock }))
-beforeEach(() => cleanupMock.mockReset().mockResolvedValue(undefined))
+vi.mock("../context/root-task-history-eligible-window-insert.js", () => ({ insertRootTaskHistoryEligibleCandidate: eligibleCandidateMock }))
+beforeEach(() => {
+  cleanupMock.mockReset().mockResolvedValue(undefined)
+  eligibleCandidateMock.mockReset().mockResolvedValue({ status: "inserted" })
+})
 
 const owner = {
   kind: "turn" as const, userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "root-1", rootTaskId: "root-1",
@@ -31,6 +38,7 @@ const denial = {
 const response = JSON.stringify({ completed: false, terminalReason: "no_progress", response: "safe stop" })
 const checkpoint: TaskGraphDenialCheckpoint = { schemaVersion: TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, taskId: owner.rootTaskId, graphRevision: 3, verificationDigest: "a".repeat(64) }
 const locatorOptIn = { persistTerminalLocator: true } as const
+const eligibleCandidateOptIn = { persistTerminalLocator: true, persistEligibleCandidate: true } as const
 const graphId = taskGraphItemId(owner.rootTaskId)
 
 function fixture(input: { pending?: boolean; staleStepFence?: boolean; differentConsumedInputs?: boolean
@@ -214,6 +222,7 @@ describe("atomic no-progress terminalization", () => {
     expect(graphReadOrder).toBeGreaterThan(rootLockOrder)
     expect(graphReadOrder).toBeLessThan(firstWriteOrder)
     expect(fake.calls.some(({ sql }) => /SELECT graph\."id"|terminalWitnessXid8/.test(sql))).toBe(false)
+    expect(eligibleCandidateMock).not.toHaveBeenCalled()
     expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
   })
 
@@ -283,6 +292,49 @@ describe("atomic no-progress terminalization", () => {
     expect(fake.calls.filter(({ sql }) => ["BEGIN", "COMMIT", "ROLLBACK"].includes(sql)).map(({ sql }) => sql))
       .toEqual(["BEGIN", "ROLLBACK"])
     expect(fake.client.release).toHaveBeenCalledTimes(1)
+  })
+
+  it("calls the eligible writer after the terminal witness and locator on the same client", async () => {
+    const fake = fixture({ linkedGraph: true, locatorColumns: true })
+    eligibleCandidateMock.mockResolvedValueOnce({ status: "exact" })
+
+    await expect(commitTurnNoProgress(fake.pool, owner, response, now, withCheckpoint(fake.readCheckpoint), fake.appendEvents, eligibleCandidateOptIn))
+      .resolves.toMatchObject({ status: "no_progress" })
+
+    const witness = [...fake.events.values()].find(event => event.type === ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE)
+    const witnessOutboxKey = `agent-event:${String(witness?.id)}`
+    const locatorWrite = fake.calls.findIndex(({ sql }) => sql.startsWith('UPDATE "agent_turns" SET "terminalEventId"'))
+    const witnessOutbox = fake.calls.findIndex(({ sql, values }) => sql.startsWith('INSERT INTO "agent_outbox"') && values?.[3] === witnessOutboxKey)
+    const writerOrder = eligibleCandidateMock.mock.invocationCallOrder[0]!
+    expect(eligibleCandidateMock).toHaveBeenCalledWith(fake.client, owner, expect.objectContaining({ userId: owner.userId, xid8: "77" }))
+    expect(writerOrder).toBeGreaterThan(fake.client.query.mock.invocationCallOrder[locatorWrite]!)
+    expect(writerOrder).toBeGreaterThan(fake.client.query.mock.invocationCallOrder[witnessOutbox]!)
+  })
+
+  it.each([{ linkedGraph: true, locatorColumns: true }, { linkedGraph: false, locatorColumns: false }])
+  ("allows an ineligible raw classification to finish with linkedGraph=$linkedGraph", async scope => {
+    const fake = fixture(scope)
+    eligibleCandidateMock.mockResolvedValueOnce({ status: "ineligible" })
+
+    await expect(commitTurnNoProgress(fake.pool, owner, response, now, withCheckpoint(fake.readCheckpoint), fake.appendEvents, eligibleCandidateOptIn))
+      .resolves.toMatchObject({ status: "no_progress" })
+    expect(eligibleCandidateMock).toHaveBeenCalledWith(fake.client, owner, expect.objectContaining({ userId: owner.userId, xid8: "77" }))
+    expect([...fake.events.values()].some(event => event.type === ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE)).toBe(true)
+  })
+
+  it("rolls back every no-progress write when eligible classification is incompatible or fails", async () => {
+    const incompatible = fixture({ linkedGraph: true, locatorColumns: true })
+    eligibleCandidateMock.mockResolvedValueOnce({ status: "incompatible", reason: "invalid_receipt" })
+    await expect(commitTurnNoProgress(incompatible.pool, owner, response, now, withCheckpoint(incompatible.readCheckpoint), incompatible.appendEvents, eligibleCandidateOptIn))
+      .rejects.toThrow("no-progress eligible candidate turn-1")
+    expect(incompatible.calls.at(-1)?.sql).toBe("ROLLBACK")
+    expect(incompatible.calls.some(({ sql }) => sql.includes('UPDATE "agent_turns" SET "status"=\'failed\''))).toBe(true)
+
+    const unavailable = fixture({ linkedGraph: true, locatorColumns: true })
+    eligibleCandidateMock.mockRejectedValueOnce(new Error("classification unavailable"))
+    await expect(commitTurnNoProgress(unavailable.pool, owner, response, now, withCheckpoint(unavailable.readCheckpoint), unavailable.appendEvents, eligibleCandidateOptIn))
+      .rejects.toThrow("classification unavailable")
+    expect(unavailable.calls.at(-1)?.sql).toBe("ROLLBACK")
   })
 
   it("refreshes instead of failing when the TaskGraph checkpoint changes before the transaction read", async () => {
