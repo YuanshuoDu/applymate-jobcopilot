@@ -15832,9 +15832,17 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       )
       const task = await pool!.query<{
         status: string; attemptCount: number; leaseOwner: string | null; leaseExpiresAt: Date | null; rootTaskId: string | null
-      }>(`SELECT "status", "attemptCount", "leaseOwner", "leaseExpiresAt", "rootTaskId"
-          FROM "sub_agent_tasks" WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3 AND "turnId" = $4`,
-      [taskId, value.userId, value.sessionId, value.turnId])
+      }>(`SELECT task."status", task."attemptCount", task."leaseOwner", task."leaseExpiresAt", task."rootTaskId"
+          FROM "sub_agent_tasks" AS task
+          JOIN "agent_sessions" AS owner_session ON owner_session."id" = task."sessionId" AND owner_session."userId" = $2
+          JOIN "agent_turns" AS owner_turn ON owner_turn."id" = task."turnId" AND owner_turn."sessionId" = task."sessionId"
+            AND owner_turn."userId" = owner_session."userId" AND owner_turn."rootTaskId" = task."rootTaskId"
+          JOIN "sub_agent_tasks" AS root ON root."id" = task."rootTaskId" AND root."sessionId" = task."sessionId"
+            AND root."turnId" = task."turnId" AND root."rootTaskId" = root."id"
+          WHERE task."id" = $1 AND task."sessionId" = $3 AND task."turnId" = $4
+            AND task."rootTaskId" = $5 AND task."parentTaskId" = $5 AND task."role" = 'scout'
+            AND root."parentTaskId" IS NULL AND root."role" = 'orchestrator'`,
+      [taskId, value.userId, value.sessionId, value.turnId, rootTaskId])
       if (dispatch.rows.length !== 1 || task.rows.length !== 1) {
         throw new Error("Scout crash proof rows are missing or ambiguous")
       }
