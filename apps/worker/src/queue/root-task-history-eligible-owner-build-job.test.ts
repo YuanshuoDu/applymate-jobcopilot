@@ -5,12 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob, bindRootTaskHistoryEligibleOwnerBuildJob,
   createRootTaskHistoryEligibleOwnerBuildJobProcessor,
-  inspectRootTaskHistoryEligibleOwnerBuildDelivery,
+  inspectRootTaskHistoryEligibleOwnerBuildDelivery, restoreRootTaskHistoryEligibleOwnerBuildJobBinding,
   parseRootTaskHistoryEligibleOwnerBuildJobData,
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA,
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2,
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_LOCK_MS,
-  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME, type RootTaskHistoryEligibleOwnerBuildJobBinding,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_V3_QUEUE_NAME,
+  type RootTaskHistoryEligibleOwnerBuildJobBinding,
 } from "./root-task-history-eligible-owner-build-job.js"
 import type { RootTaskHistoryEligibleOwnerBuildIntent } from "../runtime/context/root-task-history-eligible-owner-build-step.js"
 import type pg from "pg"
@@ -192,6 +193,7 @@ describe("private owner history build job", () => {
     }
     expect(binding.data.schemaVersion).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3)
     expect(binding.data.semanticsVersion).toBe(3)
+    expect(binding.queueName).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_V3_QUEUE_NAME)
     expect(binding.data).toMatchObject({ sourceSessionId: expectedAnchor.sessionId, sourceTurnId: expectedAnchor.turnId,
       sourceRootTaskId: expectedAnchor.rootTaskId, nativeStartEventId: expectedAnchor.nativeStartEventId,
       nativeStartEventIdempotencyKey: expectedAnchor.nativeStartEventIdempotencyKey,
@@ -208,7 +210,11 @@ describe("private owner history build job", () => {
       `"nativeStartOutboxIdempotencyKey":"${expectedAnchor.nativeStartOutboxIdempotencyKey}",` +
       `"startWitnessEventId":"${expectedAnchor.startWitnessEventId}","startWitnessXid8":"${expectedAnchor.startWitnessXid8}"}`)
     expect(parseRootTaskHistoryEligibleOwnerBuildJobData(JSON.parse(JSON.stringify(binding.data)))).toEqual(binding.data)
+    expect(restoreRootTaskHistoryEligibleOwnerBuildJobBinding(JSON.parse(JSON.stringify(binding.data)))).toMatchObject({
+      id: binding.id, name: binding.name, queueName: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_V3_QUEUE_NAME, data: binding.data,
+    })
     const v2 = bindRootTaskHistoryEligibleOwnerBuildJob(owner, advance, anchor)
+    expect(v2.queueName).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME)
     expect(binding.id).not.toBe(v2.id)
     const different = [
       bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob(owner, { ...advance, expectedConsentVersion: 5 }, anchor),

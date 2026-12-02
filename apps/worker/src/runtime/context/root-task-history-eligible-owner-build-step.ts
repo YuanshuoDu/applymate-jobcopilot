@@ -36,8 +36,10 @@ export type RootTaskHistoryEligibleOwnerBuildIntent = Readonly<{ expectedConsent
 )
 const UNAVAILABLE = Object.freeze({ status: "unavailable" as const })
 type Progress = Readonly<{ status: "advanced"; phase: "producer" | "verifier"; sourceGeneration: string }>
-type Outcome = typeof UNAVAILABLE | Progress
-  | Readonly<{ status: "bootstrapped"; sourceGeneration: string; replayed: boolean }>
+type Bootstrapped = Readonly<{ status: "bootstrapped"; sourceGeneration: string; replayed: boolean }>
+export type RootTaskHistoryExplicitBootstrapContinuation = (client: Pick<Client, "query">, scope: TenantScope,
+  lock: RootTaskHistoryChronologyLock, bootstrap: Bootstrapped) => Promise<boolean>
+type Outcome = typeof UNAVAILABLE | Progress | Bootstrapped
   | Readonly<{ status: "ready"; certificate: RootTaskHistoryEligibleCoverageCertificate; replayed: boolean }>
 const INITIAL = ROOT_TASK_HISTORY_ELIGIBLE_INITIAL_GENERATION
 const VERIFIER_NEXT = { raw_to_candidate: "candidate_to_source", candidate_to_source: "run_integrity",
@@ -157,7 +159,8 @@ async function advanceOwner(client: Client, { owner, generation }: Request, lock
   return { status: "ready", certificate: verified.certificate, replayed: issued.replayed }
 }
 
-async function work(client: Client, request: Request, requireCurrentIntent?: RootTaskHistoryEligibleOwnerBuildAdmission): Promise<Outcome> {
+async function work(client: Client, request: Request, requireCurrentIntent?: RootTaskHistoryEligibleOwnerBuildAdmission,
+  continueBootstrap?: RootTaskHistoryExplicitBootstrapContinuation): Promise<Outcome> {
   const { owner, generation, bootstrap } = request
   const lock = await acquireRootTaskHistoryChronologyLock(client, owner.userId)
   if (owner.semanticsVersion === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION) {
@@ -170,8 +173,12 @@ async function work(client: Client, request: Request, requireCurrentIntent?: Roo
         const outcome = await advanceOwner(client, { ...request, generation: sourceGeneration }, lock)
         return outcome.status === "unavailable" ? undefined : outcome
       })
+    if (built.status === "advanced") return built.value
     if (built.status === "unavailable") return UNAVAILABLE
-    return built.status === "bootstrapped" ? built : built.value
+    // The stamped generation and its continuation commit together on this client.
+    if (continueBootstrap !== undefined
+      && await continueBootstrap(client, Object.freeze({ userId: owner.userId }), lock, Object.freeze(built)) !== true) return UNAVAILABLE
+    return built
   }
   // Same owner consent advisory key used by the Web writer and the Worker reader.
   await client.query("SELECT pg_advisory_xact_lock(hashtextextended('applymate:agent-task-history-memory:' || $1::text, 0))", [owner.userId])
@@ -202,7 +209,8 @@ async function work(client: Client, request: Request, requireCurrentIntent?: Roo
 
 async function runOwnerBuildStep(pool: Pick<pg.Pool, "connect">, scope: TenantScope,
   intent: RootTaskHistoryEligibleOwnerBuildIntent, semanticsVersion: RootTaskHistoryCoverageSemanticsVersion,
-  requireCurrentIntent?: RootTaskHistoryEligibleOwnerBuildAdmission): Promise<Outcome> {
+  requireCurrentIntent?: RootTaskHistoryEligibleOwnerBuildAdmission,
+  continueBootstrap?: RootTaskHistoryExplicitBootstrapContinuation, confirmBeforeCommit?: () => Promise<void>): Promise<Outcome> {
   const request = capture(scope, intent, semanticsVersion)
   const client = await pool.connect()
   let commitSent = false, closed = false, discard = false
@@ -211,7 +219,8 @@ async function runOwnerBuildStep(pool: Pick<pg.Pool, "connect">, scope: TenantSc
     if ((await client.query("BEGIN ISOLATION LEVEL READ COMMITTED")).command !== "BEGIN") throw conflict()
     const tenant = await client.query<{ owner: string }>("SELECT set_config($1, $2, true) AS owner", ["app.user_id", request.owner.userId])
     if (tenant.rowCount !== 1 || tenant.rows.length !== 1 || tenant.rows[0]?.owner !== request.owner.userId) throw conflict()
-    const result = await work(client, request, requireCurrentIntent)
+    const result = await work(client, request, requireCurrentIntent, continueBootstrap)
+    if (confirmBeforeCommit !== undefined && result.status !== "unavailable") await confirmBeforeCommit()
     commitSent = result.status !== "unavailable"
     const command = commitSent ? "COMMIT" : "ROLLBACK"
     if ((await client.query(command)).command !== command) throw conflict()
@@ -231,6 +240,8 @@ export async function runRootTaskHistoryEligibleOwnerBuildStep(pool: Pick<pg.Poo
 
 /** The explicit Objective caller must already have selected the private coverage-3 lane. */
 export async function runExplicitObjectiveRootTaskHistoryEligibleOwnerBuildStep(pool: Pick<pg.Pool, "connect">, scope: TenantScope,
-  intent: RootTaskHistoryEligibleOwnerBuildIntent, requireCurrentIntent?: RootTaskHistoryEligibleOwnerBuildAdmission): Promise<Outcome> {
-  return runOwnerBuildStep(pool, scope, intent, EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, requireCurrentIntent)
+  intent: RootTaskHistoryEligibleOwnerBuildIntent, requireCurrentIntent?: RootTaskHistoryEligibleOwnerBuildAdmission,
+  continueBootstrap?: RootTaskHistoryExplicitBootstrapContinuation, confirmBeforeCommit?: () => Promise<void>): Promise<Outcome> {
+  return runOwnerBuildStep(pool, scope, intent, EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION,
+    requireCurrentIntent, continueBootstrap, confirmBeforeCommit)
 }
