@@ -300,11 +300,14 @@ async function assertEgressBlocked(): Promise<void> {
 }
 
 function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker" | "workbench-submit-recovery-publisher",
-  terminalWitness: "pre-intent" | "post-intent" = "pre-intent",
+  reviewedWitness: "pre-intent" | "post-intent" | "submit-recovery" = "pre-intent",
   recoveryPublisher?: { ownerId: string; pgUrl: string },
 ): Child {
   if ((mode === "workbench-submit-recovery-publisher") !== Boolean(recoveryPublisher)) {
     throw new Error("workbench_submit_recovery_publisher_scope_missing")
+  }
+  if (reviewedWitness === "submit-recovery" && mode !== "worker") {
+    throw new Error("workbench_submit_recovery_fill_worker_mode_invalid")
   }
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode], {
     cwd: workerCwd,
@@ -324,7 +327,8 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       ...(mode !== "site" ? {
         APPLICATION_TASK_FULL_LOOP_USER_ID: mode === "reviewed-submit-worker" ? multipartCandidate.userId
           : mode === "reviewed-pre-intent-worker"
-            ? (terminalWitness === "post-intent" ? postIntentCandidate : preIntentCandidate).userId : ids.user,
+            ? (reviewedWitness === "post-intent" ? postIntentCandidate : preIntentCandidate).userId
+            : reviewedWitness === "submit-recovery" ? submitRecoveryCandidate.userId : ids.user,
       } : {}),
     },
     stdio: ["pipe", "pipe", "pipe"],
@@ -1633,6 +1637,7 @@ async function startReviewedSource(label: "positive" | "denied" | "multipart" | 
   if (!worker || exited(worker)) {
     if (label === "pre-intent") throw new Error("reviewed_pre_intent_worker_inactive")
     if (label === "post-intent") throw new Error("reviewed_post_intent_worker_inactive")
+    if (label === "submit-recovery") throw new Error("workbench_submit_recovery_fill_worker_missing")
     worker = spawnFixture("worker")
     await waitLine(worker, "WORKER_READY", 90_000)
   }
@@ -2951,9 +2956,15 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     let roles: Awaited<ReturnType<typeof provisionWorkbenchRestartRoles>> | undefined
     let recoveryDb: PrismaClient | undefined
     let restoreRecovery: (() => void) | undefined
-    let stage = "reviewed_fill"
+    let stage = "reviewed_fill_worker"
     let failure: Error | undefined
     try {
+      await stopFixture(worker)
+      const originalWorker = spawnFixture("worker", "submit-recovery")
+      worker = originalWorker
+      await waitLine(originalWorker, "WORKER_READY", 90_000)
+
+      stage = "reviewed_fill"
       const fill = approvedFill = await witnessReviewedFill("submit-recovery")
       const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId } = fill
       const turnWhere = { id: fillTurnId, userId, sessionId }
@@ -2961,8 +2972,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const toolCallId = "application-submit:" + applicationTaskId
       const actionsPath = "/api/agent/sessions/" + sessionId + "/actions"
       await queue.pause()
-      const originalWorker = worker
-      if (!originalWorker || exited(originalWorker)) throw new Error("workbench_submit_recovery_fill_worker_missing")
+      if (worker !== originalWorker || exited(originalWorker)) throw new Error("workbench_submit_recovery_fill_worker_missing")
       await stopFixture(originalWorker)
       if (originalWorker.exitCode !== 0 || !await queue.isPaused() || await queue.getWorkersCount() !== 0) {
         throw new Error("workbench_submit_recovery_apply_isolation_unconfirmed")
