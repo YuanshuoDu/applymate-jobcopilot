@@ -13,7 +13,7 @@ function assertDisposableServices(env) {
 }
 
 function inScope(input) {
-  if (!input || !["a", "b"].includes(input.mode) || Object.keys(input).sort().join(",") !== "mode,ownerId,probeGoal,sourceSessionId"
+  if (!input || !["a", "b", "dispatch"].includes(input.mode) || Object.keys(input).sort().join(",") !== "mode,ownerId,probeGoal,sourceSessionId"
     || ![input.ownerId, input.probeGoal, input.sourceSessionId].every(value =>
       typeof value === "string" && value.length > 0 && value.length <= 160 && value.trim() === value)) {
     throw new Error("owner_build_fixture_input_invalid")
@@ -22,6 +22,31 @@ function inScope(input) {
 }
 
 function marker(value) { process.stdout.write(value + "\n") }
+
+function restrictedNominationPool() {
+  const pool = new Pool({ connectionString: pgUrl, application_name: "owner-build-nominator-" + process.pid, max: 1 })
+  return {
+    async connect() {
+      const client = await pool.connect()
+      const release = client.release.bind(client)
+      try {
+        if ((await client.query('SET ROLE "applymate_owner_history_build_nominator"')).command !== "SET") throw new Error()
+        const role = await client.query("SELECT CURRENT_USER::text AS role")
+        if (role.rowCount !== 1 || role.rows[0]?.role !== "applymate_owner_history_build_nominator") throw new Error()
+        marker("OWNER_BUILD_NOMINATOR_ATTESTED")
+        client.release = error => {
+          if (error) return release(error)
+          void client.query("RESET ROLE").then(() => release(), () => release(true))
+        }
+        return client
+      } catch {
+        release(true)
+        throw new Error("owner_build_nomination_role_unavailable")
+      }
+    },
+    end: () => pool.end(),
+  }
+}
 
 function observeQueries(pool, sourceSessionId, phase) {
   const calls = { coverage: false, source: false, replay: false }
@@ -143,13 +168,16 @@ async function startRuntime(pool, input, control, readStats, storeBootstrap) {
   ])
   const workerId = "owner-build-witness-" + process.pid
   // ObjectiveStart already persists canonical Turn dispatch for the bootstrap recovery scanner.
-  await startup.startProductionWorkerRuntime({ pool, workerId, rootTaskHistoryOwnerBuild: true,
+  const nominationPool = input.mode === "dispatch" ? restrictedNominationPool() : undefined
+  try {
+    await startup.startProductionWorkerRuntime({ pool, workerId,
+      rootTaskHistoryOwnerBuild: nominationPool ? { nominationPool } : true,
     productionFlags: {
       taskGraphPlanningEnabled: true, childExecutionEnabled: true, coordinationEnabled: true, consumeWaitOutcomes: true,
       canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false, crossSessionRootTaskHistoryEnabled: true,
     },
     onBootstrapReady: storeBootstrap, startAgentRunWorker() {},
-  }, {
+    }, {
     createCanonicalTurnRuntime(runtimePool, options) {
       return runtime.createCanonicalTurnRuntime(runtimePool, { ...options, privateTerminalHistoryMaintenance: "certified",
         privateObjectiveHistoryBuildIntent: true, modelRuntimeFactory: modelFactory(input, control, readStats),
@@ -167,7 +195,12 @@ async function startRuntime(pool, input, control, readStats, storeBootstrap) {
         ...options.bootstrapOptions(instance), ownerId: workerId, turnRecoveryIntervalMs: 40,
       }) })
     },
-  })
+    })
+  } catch (error) {
+    await nominationPool?.end().catch(() => undefined)
+    throw error
+  }
+  return nominationPool
 }
 
 async function run(input) {
@@ -175,9 +208,9 @@ async function run(input) {
     max: 8, connectionTimeoutMillis: 5_000 })
   const control = controls()
   const reads = observeQueries(pool, input.sourceSessionId, control.phase)
-  let bootstrap
+  let bootstrap, nominationPool
   try {
-    await startRuntime(pool, input, control, reads, value => { bootstrap = value })
+    nominationPool = await startRuntime(pool, input, control, reads, value => { bootstrap = value })
     marker("OWNER_BUILD_READY")
     await control.stopped
   } finally {
@@ -186,6 +219,7 @@ async function run(input) {
     let closeFailed = false
     const close = async action => { try { await action() } catch { closeFailed = true } }
     await close(async () => { await bootstrap?.close() })
+    await close(async () => { await nominationPool?.end() })
     await close(() => pool.end())
     await close(async () => { await (await import("../../redis.ts")).closeSharedRedisConnections() })
     if (closeFailed) throw new Error("owner_build_cleanup_failed")

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { spawn, type ChildProcess } from "node:child_process"
 import { fileURLToPath } from "node:url"
@@ -1174,6 +1175,7 @@ const ownerBuildTopic = ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC
 const ownerBuildSemantics = OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
 const ownerBuildMarkers = new Set([
   "OWNER_BUILD_READY", "OWNER_BUILD_PROBE_ARMED", "OWNER_BUILD_CAPTURED", "OWNER_BUILD_REPLAYED", "OWNER_BUILD_CLOSED",
+  "OWNER_BUILD_NOMINATOR_ATTESTED",
 ])
 type BuildWitnessWorker = { process: ChildProcess; markers: Set<string>; failed: boolean; joined: boolean }
 type BuildWitnessQueue = Queue<RootTaskHistoryEligibleOwnerBuildJobData>
@@ -1202,7 +1204,7 @@ function sameV2OwnerBuildIntent(left: BuildWitnessRead, right: BuildWitnessRead)
     && canonicalJson(left.binding.data) === canonicalJson(right.binding.data)
 }
 
-function startOwnerBuildWitnessWorker(mode: "a" | "b", ownerId: string, sourceSessionId: string): BuildWitnessWorker {
+function startOwnerBuildWitnessWorker(mode: "a" | "b" | "dispatch", ownerId: string, sourceSessionId: string): BuildWitnessWorker {
   const env = {
     PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, CI: "true", NODE_ENV: "test",
     DATABASE_URL: databaseUrl!, AGENT_RUNTIME_PG_TEST_URL: databaseUrl!, AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true",
@@ -1346,6 +1348,60 @@ async function ownerBuildIntent(observer: Pool, anchor: Pick<BuildWitnessAnchor,
       && observed.binding.data.sourceSessionId === anchor.sessionId, "exact_staged_v2_binding_missing")
     return observed
   })
+}
+
+const nominationInstaller = readFileSync(new URL("../../../../web/prisma/rls/owner-history-relay.sql", import.meta.url), "utf8")
+const nominationRole = "applymate_owner_history_build_nominator"
+const nominationRoutine = "public.nominate_agent_owner_history_builds(timestamptz,text,integer)"
+
+async function installOwnerBuildNominationSelector(observer: Pool, markInstalled: () => void): Promise<void> {
+  const client = await observer.connect()
+  let committed = false
+  try {
+    await client.query("BEGIN")
+    const existing = await client.query<{ rolePresent: boolean; functionPresent: boolean }>(
+      "SELECT pg_catalog.to_regrole($1) IS NOT NULL AS \"rolePresent\","
+      + " pg_catalog.to_regprocedure($2) IS NOT NULL AS \"functionPresent\"", [nominationRole, nominationRoutine])
+    ownerBuildCheck(existing.rowCount === 1 && existing.rows[0]?.rolePresent === false
+      && existing.rows[0]?.functionPresent === false, "nomination_fixture_objects_preexist")
+    await client.query(nominationInstaller)
+    ownerBuildCheck((await client.query("COMMIT")).command === "COMMIT", "nomination_fixture_install_unconfirmed")
+    committed = true
+    markInstalled()
+    const installed = await client.query<{ rolePresent: boolean; functionPresent: boolean }>(
+      "SELECT pg_catalog.to_regrole($1) IS NOT NULL AS \"rolePresent\","
+      + " pg_catalog.to_regprocedure($2) IS NOT NULL AS \"functionPresent\"", [nominationRole, nominationRoutine])
+    ownerBuildCheck(installed.rowCount === 1 && installed.rows[0]?.rolePresent === true
+      && installed.rows[0]?.functionPresent === true, "nomination_fixture_install_unverified")
+  } finally {
+    if (!committed) await client.query("ROLLBACK").catch(() => undefined)
+    client.release(!committed)
+  }
+}
+
+async function removeOwnerBuildNominationSelector(observer: Pool): Promise<void> {
+  const client = await observer.connect()
+  let committed = false
+  try {
+    await client.query("BEGIN")
+    const installed = await client.query<{ rolePresent: boolean; functionPresent: boolean }>(
+      "SELECT pg_catalog.to_regrole($1) IS NOT NULL AS \"rolePresent\","
+      + " pg_catalog.to_regprocedure($2) IS NOT NULL AS \"functionPresent\"", [nominationRole, nominationRoutine])
+    ownerBuildCheck(installed.rowCount === 1 && installed.rows[0]?.rolePresent === true
+      && installed.rows[0]?.functionPresent === true, "nomination_fixture_cleanup_unowned")
+    await client.query("DROP FUNCTION " + nominationRoutine)
+    await client.query('DROP ROLE "' + nominationRole + '"')
+    ownerBuildCheck((await client.query("COMMIT")).command === "COMMIT", "nomination_fixture_cleanup_unconfirmed")
+    committed = true
+    const removed = await client.query<{ rolePresent: boolean; functionPresent: boolean }>(
+      "SELECT pg_catalog.to_regrole($1) IS NOT NULL AS \"rolePresent\","
+      + " pg_catalog.to_regprocedure($2) IS NOT NULL AS \"functionPresent\"", [nominationRole, nominationRoutine])
+    ownerBuildCheck(removed.rowCount === 1 && removed.rows[0]?.rolePresent === false
+      && removed.rows[0]?.functionPresent === false, "nomination_fixture_cleanup_unverified")
+  } finally {
+    if (!committed) await client.query("ROLLBACK").catch(() => undefined)
+    client.release(!committed)
+  }
 }
 
 async function waitOwnerBuildCompleted(queue: BuildWitnessQueue, intent: BuildWitnessRead,
@@ -1611,6 +1667,7 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
   const jobIds = new Set<string>(), delayed = new Set<string>()
   const workers: BuildWitnessWorker[] = [], sessionIds: string[] = [], userIds: string[] = []
   let web: Awaited<ReturnType<typeof createOwnerBuildWeb>> | undefined
+  let nominationInstalled = false
   let wasPaused: boolean | undefined, failure: string | undefined, stage = "setup"
   let eventLoop: Promise<void> | undefined
   const cleanupFailures: string[] = []
@@ -1759,11 +1816,70 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     ownerBuildCheck(jobs.completed === jobIds.size && Object.entries(jobs).every(([status, count]) => status === "completed" || count === 0),
       "unexpected_queue_identity")
     await joinOwnerBuildWorker(workerB, true)
+
+    stage = "native_auto_discovery"
+    const automaticOwner = await addUser(), automaticConsent = await web.enable(automaticOwner)
+    const automaticSource = await web.start(automaticOwner, await addSession(automaticOwner), OBJECTIVE)
+    await commitOwnerBuildHistoricalRoot(observer, automaticSource)
+    await queue.pause()
+    ownerBuildCheck(await queue.isPaused(), "automatic_queue_not_held")
+    const discoveryA = startOwnerBuildWitnessWorker("a", automaticOwner, automaticSource.sessionId)
+    workers.push(discoveryA)
+    await ownerBuildMarker(discoveryA, "OWNER_BUILD_READY")
+    const automaticTurn = await web.start(automaticOwner, await addSession(automaticOwner), "Discover pending owner history")
+    await waitBuildTurnParked(observer, automaticTurn, discoveryA)
+    const pending = await ownerBuildIntent(observer, automaticTurn)
+    ownerBuildCheck(pending.publication === "pending" && pending.binding.data.kind === "bootstrap"
+      && pending.binding.data.expectedConsentVersion === automaticConsent
+      && pending.binding.data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2
+      && pending.binding.data.sourceSessionId === automaticSource.sessionId
+      && await queue.getJob(pending.binding.id) === undefined, "native_unpublished_intent_unproved")
+    jobIds.add(pending.binding.id)
+    await joinOwnerBuildWorker(discoveryA, true)
+    const afterA = await ownerBuildIntent(observer, automaticTurn)
+    ownerBuildCheck(afterA.publication === "pending" && sameV2OwnerBuildIntent(afterA, pending)
+      && await queue.getJob(pending.binding.id) === undefined, "consumer_only_worker_published_intent")
+
+    await installOwnerBuildNominationSelector(observer, () => { nominationInstalled = true })
+    const discoveryB = startOwnerBuildWitnessWorker("dispatch", automaticOwner, automaticSource.sessionId)
+    workers.push(discoveryB)
+    await ownerBuildMarker(discoveryB, "OWNER_BUILD_NOMINATOR_ATTESTED")
+    await ownerBuildMarker(discoveryB, "OWNER_BUILD_READY")
+    ownerBuildCheck(discoveryA.process.pid !== undefined && discoveryB.process.pid !== undefined
+      && discoveryA.process.pid !== discoveryB.process.pid && await queue.isPaused(), "automatic_dispatcher_scope_unproved")
+    const dispatched = await waitForOwnerBuild("native_auto_publication", async () => {
+      const current = await ownerBuildIntent(observer, automaticTurn)
+      if (current.publication !== "published") return undefined
+      const job = await queue.getJob(pending.binding.id)
+      ownerBuildCheck(job && job.id === pending.binding.id && job.name === pending.binding.name
+        && job.queueName === pending.binding.queueName && canonicalJson(job.data) === canonicalJson(pending.binding.data),
+      "automatic_dispatch_job_identity_mismatch")
+      ownerBuildCheck(["paused", "waiting"].includes(await job.getState()), "automatic_job_escaped_queue_hold")
+      return { current, job }
+    }, discoveryB)
+    ownerBuildCheck(sameV2OwnerBuildIntent(dispatched.current, pending), "automatic_published_payload_changed")
+    await queue.resume()
+    const automaticJob = await waitOwnerBuildCompleted(queue, dispatched.current, discoveryB, "bootstrapped")
+    ownerBuildCheck(automaticJob.id === pending.binding.id && automaticJob.name === pending.binding.name
+      && automaticJob.queueName === pending.binding.queueName && canonicalJson(automaticJob.data) === canonicalJson(pending.binding.data),
+    "automatic_processed_job_identity_changed")
+    const automaticCheckpoint = await ownerBuildCheckpoint(observer, automaticOwner)
+    ownerBuildCheck(automaticCheckpoint.generation === "1" && automaticCheckpoint.producerRevision === null
+      && !automaticCheckpoint.issued, "automatic_bootstrap_unproved")
+    await joinOwnerBuildWorker(discoveryB, true)
+    await removeOwnerBuildNominationSelector(observer)
+    nominationInstalled = false
   } catch (error: unknown) {
     failure ??= stage + ":" + (error instanceof OwnerBuildWitnessError ? error.message : "operation_failed")
   } finally {
     if (wasPaused !== undefined) await cleanupStep("pause", () => queue.pause())
     for (const worker of workers) await cleanupStep("worker_join", () => joinOwnerBuildWorker(worker))
+    if (nominationInstalled && workers.every(worker => worker.joined)) {
+      await cleanupStep("nomination_cleanup", async () => {
+        await removeOwnerBuildNominationSelector(observer)
+        nominationInstalled = false
+      })
+    }
     if (wasPaused !== undefined && cleanupFailures.length === 0) {
       await cleanupStep("owned_work", () => cleanOwnerBuildWitnessWork(observer, queue, redis, jobIds, userIds, sessionIds))
     }
