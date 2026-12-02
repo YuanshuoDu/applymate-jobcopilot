@@ -121,12 +121,15 @@ type RuntimeOptions = Pick<CanonicalTurnRuntimeOptions, "privateTerminalHistoryM
 export function objectiveHistoryRuntimeOptions(options: RuntimeOptions) {
   const { privateTerminalHistoryMaintenance: historyMode, productionFlags, turnEngineStoreFactory, contextBuilderFactory } = options
   const crossSessionRootTaskHistoryEnabled = productionFlags?.crossSessionRootTaskHistoryEnabled === true
-  if (historyMode === "certified" && (!crossSessionRootTaskHistoryEnabled || turnEngineStoreFactory || contextBuilderFactory))
+  const explicit = historyMode === "certified-explicit"
+  const certifiedObjectiveSnapshot = explicit ? historyMode : historyMode === "certified"
+  if (certifiedObjectiveSnapshot && (!crossSessionRootTaskHistoryEnabled || turnEngineStoreFactory || contextBuilderFactory))
     throw new TypeError("certified_history_requires_native_runtime_and_cross_session_history")
-  const terminalLocatorOptions = !turnEngineStoreFactory && (historyMode === true || historyMode === "certified")
-    ? Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true } as const) : undefined
+  const terminalLocatorOptions = !turnEngineStoreFactory && (historyMode === true || certifiedObjectiveSnapshot)
+    ? Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true,
+      ...(explicit ? { maintainExplicitObjectiveDirectory: true } : {}) } as const) : undefined
   const requestBuild = options.privateObjectiveHistoryBuildIntent === true && historyMode === "certified"
-  return { crossSessionRootTaskHistoryEnabled, terminalLocatorOptions,
+  return { crossSessionRootTaskHistoryEnabled, terminalLocatorOptions, certifiedObjectiveSnapshot,
     turnStoreOptions: (objective: boolean) => objective && requestBuild ? { terminalLocatorOptions, objectiveHistoryBuildIntent: true } as const
       : terminalLocatorOptions ? { terminalLocatorOptions } : undefined }
 }

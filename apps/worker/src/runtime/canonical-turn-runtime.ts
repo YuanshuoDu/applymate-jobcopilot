@@ -71,7 +71,7 @@ export type CanonicalTurnRuntimeOptions = {
   readonly rootTaskStore?: RootTaskStore
   readonly turnEngineStoreFactory?: (pool: pg.Pool, terminalGuard?: Parameters<typeof createPgTurnEngineStore>[1]) => TurnEngineStore
   /** Process-local opt-in. Certified reads require the native context and terminal paths. */
-  readonly privateTerminalHistoryMaintenance?: true | "certified"
+  readonly privateTerminalHistoryMaintenance?: true | "certified" | "certified-explicit"
   readonly privateObjectiveHistoryBuildIntent?: true
   readonly turnBoundaryCompactionRunner?: (input: Parameters<typeof runTurnBoundaryContextCompaction>[0]) => Promise<{ readonly status: string }>
   readonly contextBuilderFactory?: (input: { pool: pg.Pool; scope: { userId: string } }) => TurnEngineOptions["contextBuilder"]
@@ -86,8 +86,8 @@ export type CanonicalTurnRuntimeOptions = {
 }
 export async function createCanonicalTurnRuntime(pool: pg.Pool, options: CanonicalTurnRuntimeOptions) {
   if (!options.workerId.trim()) throw new TypeError("workerId must be non-empty")
-  const { privateTerminalHistoryMaintenance: historyMode, productionFlags, turnEngineStoreFactory, contextBuilderFactory } = options
-  const { crossSessionRootTaskHistoryEnabled, terminalLocatorOptions, turnStoreOptions } = objectiveHistoryRuntimeOptions(options)
+  const { productionFlags, turnEngineStoreFactory, contextBuilderFactory } = options
+  const { crossSessionRootTaskHistoryEnabled, terminalLocatorOptions, turnStoreOptions, certifiedObjectiveSnapshot } = objectiveHistoryRuntimeOptions(options)
   const now = options.now ?? (() => new Date())
   const manager = options.manager ?? new AgentTreeManager(new PgSubagentTaskStore(pool), { now })
   const rootTasks = options.rootTaskStore ?? createPgRootTaskStore(pool)
@@ -206,7 +206,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
       taskGraphTemplateRoles: setup.taskGraphTemplateRoles,
       planningEnabled: taskGraphPlanningEnabled, selectedJobMode: selectedJobRootMode, objectiveTaskGraphMode, discoveryPersonaMemoryEnabled,
       readObjectiveTailorCatalog: productionFlags?.objectiveTailorEnabled === true ? options.taskGraphCommandPort?.readObjectiveTailorCatalog?.bind(options.taskGraphCommandPort) : undefined,
-      certifiedObjectiveSnapshot: historyMode === "certified",
+      certifiedObjectiveSnapshot,
       crossSessionRootTaskHistoryEnabled: crossSessionRootTaskHistoryEnabled && taskGraphPlanningEnabled && !selectedJobRootMode,
       objectiveHistoryIndexEnabled: productionFlags?.objectiveHistoryIndexEnabled === true && taskGraphPlanningEnabled && !selectedJobRootMode,
       selectedJobMemories: state.selectedJobMemories, selectedJobId: selectedJobPreparation?.jobId,

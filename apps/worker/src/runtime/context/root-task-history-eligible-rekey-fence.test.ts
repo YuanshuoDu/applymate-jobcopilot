@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest"
 import { invalidateRootTaskHistoryEligibleRekeyFence } from "./root-task-history-eligible-rekey-fence.js"
-import { EXPLICIT_OBJECTIVE_TURN_FILTER_VALUES, rootTaskHistoryExplicitObjectiveTurnPredicate } from "./root-task-history-origin.js"
+import {
+  EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, EXPLICIT_OBJECTIVE_TURN_FILTER_VALUES, rootTaskHistoryExplicitObjectiveTurnPredicate,
+} from "./root-task-history-origin.js"
 
 type Client = Parameters<typeof invalidateRootTaskHistoryEligibleRekeyFence>[0]
 type Row = Record<string, unknown>
@@ -38,7 +40,8 @@ function client(initial: Record<string, string> = {}, explicitTurns: readonly st
     const generation = generations.get(key)
     if (sql.startsWith('SELECT "userId"')) {
       expect(sql).toContain("FOR UPDATE")
-      return generation === undefined ? result() : result([{ userId, semanticsVersion, generation }])
+      return generation === undefined ? result() : result([{ userId, semanticsVersion, generation,
+        ...(semanticsVersion === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION ? { consentVersion: 4 } : {}) }])
     }
     if (sql.startsWith('UPDATE "agent_root_history_eligible_source_generations"')) {
       expect(sql).toContain('"generation"=$3::bigint')
