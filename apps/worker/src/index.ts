@@ -11,6 +11,7 @@ import { startAgentEventOutboxConsumer } from "./runtime/events/outbox-consumer.
 import { startTaskGraphStopOutboxConsumer } from "./runtime/subagents/task-graph-stop-outbox.js";
 import { startTaskInterruptOutboxConsumer } from "./runtime/subagents/task-interrupt-outbox.js";
 import { startAgentWakeupConsumer } from "./runtime/wakeup/consumer.js";
+import { prepareProductionV3HistoryNominationResource } from "./queue/production-v3-history-nomination-resource.js";
 import { resolveProductionAgentFlags } from "./runtime/production-agent-flags.js";
 import { createCanonicalExecutionProjection } from "./runtime/canonical-execution-projection.js";
 import { createCanonicalSessionProjection } from "./runtime/canonical-session-projection.js";
@@ -104,6 +105,7 @@ async function main() {
     ? taskGraphCommandPortModule.createPgTaskGraphCommandPort(pool)
     : undefined;
   let canonicalBootstrap: Awaited<ReturnType<typeof productionBootstrapModule.createProductionWorkerBootstrap>> | undefined;
+  let nominationResource: Awaited<ReturnType<typeof prepareProductionV3HistoryNominationResource>>;
   let agentWakeupConsumer: ReturnType<typeof startAgentWakeupConsumer> | undefined;
   let agentMailboxOutboxConsumer: ReturnType<typeof startSubagentMailboxOutboxConsumer> | undefined;
   let agentEventOutboxConsumer: ReturnType<typeof startAgentEventOutboxConsumer> | undefined;
@@ -119,6 +121,7 @@ async function main() {
     () => agentTaskInterruptOutboxConsumer?.close(),
     () => closeAgentRunResources(),
     async () => { await canonicalBootstrap?.close(); },
+    () => nominationResource?.close(),
     () => closeDeadLetterResources(),
     () => automationScheduler?.close(),
     () => closeAllSlots(),
@@ -131,20 +134,17 @@ async function main() {
     () => closeSharedRedisConnections(),
   ]);
   try {
+    nominationResource = await prepareProductionV3HistoryNominationResource({ env: process.env, productionFlags });
     canonicalBootstrap = await productionWorkerRuntimeModule.startProductionWorkerRuntime({
       pool,
       workerId: process.env.WORKER_ID ?? `worker-${process.pid}`,
       productionFlags,
+      ...(nominationResource ? { rootTaskHistoryOwnerBuild: nominationResource.dispatcherOptions } : {}),
       onBootstrapReady: bootstrap => {
         canonicalBootstrap = bootstrap;
         console.log("[worker] Canonical Turn consumer and recovery scanner started");
       },
-      startAgentRunWorker: () => {
-        // The agent-runs queue routes into canonical Turn. Register it only
-        // after the execution and recovery boundary is ready.
-        startAgentRunWorker();
-        console.log("[worker] Agent run router started");
-      },
+      startAgentRunWorker,
     }, {
       ...canonicalModelRoutingModule.bindProductionModelFactories(
         productionChildRuntimeModule, canonicalRuntimeModule, () => taskGraphRuntimeOptions(taskGraphCommandPort)),
@@ -153,6 +153,7 @@ async function main() {
       createCanonicalSessionProjection,
       startProductionAgentRuntime: productionBootstrapModule.startProductionAgentRuntime,
     });
+    console.log("[worker] Agent run router started");
 
     agentWakeupConsumer = startAgentWakeupConsumer();
     console.log("[worker] Agent Turn wakeup consumer started");
