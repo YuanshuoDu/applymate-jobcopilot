@@ -62,6 +62,7 @@ function exactStoredGeneration(row: Row, snapshot: ScopeSnapshot): string {
 export async function bootstrapRootTaskHistoryEligibleSourceGeneration(client: Client, scope: Scope,
   lock: RootTaskHistoryChronologyLock): Promise<Readonly<{ status: "initialized" | "existing"; generation: string }>> {
   const snapshot = capture(scope, lock)
+  if (snapshot.semanticsVersion === 3) throw conflict()
   const current = await readRootTaskHistoryEligibleSourceGenerationForUpdate(client, snapshot.scope, lock)
   assertCapture(snapshot)
   if (current.status === "exact") return { status: "existing", generation: current.generation }
