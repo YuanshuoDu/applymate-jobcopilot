@@ -48,8 +48,13 @@ function derive(overrides: {
 function select(overrides: Parameters<typeof derive>[0] = {}) { return derive(overrides).nodeId }
 
 describe('current Root wait selection', () => {
-  it('selects only the visible exact waiting Root from the authenticated current Turn', () => {
-    expect(select()).toBe(`task:${rootId}`)
+  it.each([false, true])('selects the exact current waiting Root (hasResult=%s)', hasResult => {
+    expect(select({ tasks: [{ ...root, hasResult }, child] })).toBe(`task:${rootId}`)
+  })
+
+  it.each([undefined, null, 'true'])('rejects a waiting Root with malformed or absent result presence: %j', hasResult => {
+    const task = { ...root, hasResult } as unknown as SupervisorTaskSummary
+    expect(select({ tasks: [task, child] })).toBeNull()
   })
 
   it.each([
@@ -73,8 +78,7 @@ describe('current Root wait selection', () => {
 
   const nonCanonicalRootRows: SupervisorTaskSummary[] = [
     { ...root, status: 'running' },
-    { ...root, status: 'completed' },
-    { ...root, hasResult: true },
+    { ...root, status: 'completed', hasResult: true },
     { ...root, role: 'scout' },
     { ...root, taskType: 'scout' },
     { ...root, parentTaskId: 'other-parent' },

@@ -70,7 +70,7 @@ export function parseCurrentRootWaitTaskResponse(
   const row = tasks?.length === 1 && isRecord(tasks[0]) ? tasks[0] : null
   if (!row || row.id !== target.rootTaskId || row.sessionId !== target.turn.sessionId || row.turnId !== target.turn.id
     || row.rootTaskId !== target.rootTaskId || row.parentTaskId !== null || row.role !== 'orchestrator' || row.taskType !== 'root'
-    || row.status !== 'waiting' || row.hasResult !== false || typeof row.goal !== 'string'
+    || row.status !== 'waiting' || typeof row.hasResult !== 'boolean' || typeof row.goal !== 'string'
     || parseCanonicalTime(row.updatedAt) === null) return null
   return row as unknown as ChildWorkerTask
 }
