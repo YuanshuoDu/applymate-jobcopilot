@@ -20,6 +20,14 @@ const reviewedPostHeaders = (capture, attemptToken) => ({
 })
 const hash = body => createHash("sha256").update(body).digest("hex")
 const exactToken = value => typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)
+const contentLengthRelation = (headers, size) => {
+  if (!headers) return "unavailable"
+  const value = headers.get("content-length")
+  if (value === undefined) return "absent"
+  const normalized = value.replace(/^[ \t]+|[ \t]+$/g, "")
+  if (value.length > 23 || !/^\d+$/.test(normalized)) return "invalid"
+  return normalized === String(size) ? "matches" : "mismatch"
+}
 const multipartType = value => typeof value === "string" && value.length <= 256
   && /^multipart\/form-data\s*;\s*boundary=/i.test(value) && !/[\r\n]/.test(value)
 const identityEncoding = value => value === undefined || /^identity$/i.test(value.trim())
@@ -116,22 +124,23 @@ export async function createReviewedFixtureQueueWorker(queue, reviewedTransport)
 
 async function captureMultipart(request, approvedAttachment, fileName, expectedFirstName) {
   const raw = request.postDataBuffer()
-  if (!Buffer.isBuffer(raw) || !raw.length || raw.length > MAX_BODY_BYTES) return { status: "attachment_unavailable", diagnostic: "request_body_unavailable" }
+  if (!Buffer.isBuffer(raw) || !raw.length || raw.length > MAX_BODY_BYTES) return { status: "attachment_unavailable", diagnostic: "request_body_unavailable", lengthRelation: "unavailable" }
   const body = Buffer.from(raw)
   const headers = selectedHeaders(await request.headersArray(), NATIVE_HEADERS)
   const contentType = headers?.get("content-type")
-  if (!headers || !multipartType(contentType) || !identityEncoding(headers.get("content-encoding"))) return { status: "headers_unavailable" }
+  const lengthRelation = contentLengthRelation(headers, body.length)
+  if (!headers || !multipartType(contentType) || !identityEncoding(headers.get("content-encoding"))) return { status: "headers_unavailable", lengthRelation }
   const parsed = await inspectNativeMultipartAttachment(body, contentType, REVIEWED_COVER_LETTER, MAX_BODY_BYTES)
-  if (parsed.kind !== "accepted") return { status: "attachment_unavailable", diagnostic: parsed.reason }
+  if (parsed.kind !== "accepted") return { status: "attachment_unavailable", diagnostic: parsed.reason, lengthRelation }
   const attachment = parsed.attachment
-  if (attachment.name !== fileName || !attachment.bytes.equals(approvedAttachment)) return { status: "attachment_mismatch" }
-  if (attachment.firstName !== expectedFirstName) return { status: "first_name_mismatch" }
+  if (attachment.name !== fileName || !attachment.bytes.equals(approvedAttachment)) return { status: "attachment_mismatch", lengthRelation }
+  if (attachment.firstName !== expectedFirstName) return { status: "first_name_mismatch", lengthRelation }
   // Chromium may omit the wire length while a request is paused. The complete bounded
   // form is required here, including its validated file part and all fixture controls.
   const length = headers.get("content-length")
-  if (length !== undefined && length !== String(body.length)) return { status: "length_mismatch" }
+  if (length !== undefined && length !== String(body.length)) return { status: "length_mismatch", lengthRelation }
   return { status: "bound", body, headers: Object.fromEntries(headers),
-    bodySha256: hash(body), resumeSha256: hash(approvedAttachment) }
+    bodySha256: hash(body), resumeSha256: hash(approvedAttachment), lengthRelation }
 }
 function startProtectedPost(socketPath, ca, capture, attemptToken, signal) {
   let resolveStarted, resolveResponse
@@ -166,13 +175,14 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
       resumePath, maxBytes: MAX_BODY_BYTES, nativeResume })
     if (!prepared) return null
     const { approvedAttachment, placeApprovedResume } = prepared
-    let observed, flight, used = false, started = false, observing = false
+    let observed, flight, used = false, started = false, observing = false, releaseReported = false
     const inspect = request => {
       if (observed || request.method() !== "POST" || request.url() !== intent.url || request.redirectedFrom() !== null
         || !request.isNavigationRequest() || request.frame() !== page.mainFrame()) return
       const proof = captureMultipart(request, approvedAttachment, basename(resumePath), expectedFirstName)
         .catch(() => ({ status: "attachment_unavailable", diagnostic: "capture_observation_failed" }))
         .then(capture => {
+          if (nativeResume === "path-attested") report("REVIEWED_MULTIPART_CONTENT_LENGTH_RELATION " + (capture.lengthRelation ?? "unavailable"))
           report("REVIEWED_MULTIPART_CAPTURE " + capture.status)
           if (capture.diagnostic) report("REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC " + capture.diagnostic)
           return capture
@@ -184,6 +194,7 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
     return {
       ...(placeApprovedResume ? { placeApprovedResume } : {}),
       async release(request, signal) {
+        if (nativeResume === "path-attested" && !releaseReported) { releaseReported = true; report("REVIEWED_MULTIPART_RELEASE_ENTERED") }
         if (used || signal.aborted) return { status: "not_started", attemptToken }
         used = true
         page.off("request", inspect)

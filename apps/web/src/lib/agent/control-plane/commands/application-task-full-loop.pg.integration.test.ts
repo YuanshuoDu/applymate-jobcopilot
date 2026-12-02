@@ -359,6 +359,9 @@ const completedFillAttachmentDiagnosticPrefix = "REVIEWED_MULTIPART_CAPTURE_DIAG
 const completedFillAttachmentDiagnostics = ["request_body_unavailable", "multipart_attachment_rejected", "capture_observation_failed",
   "multipart_parse_rejected", "multipart_structure_rejected", "cover_letter_rejected", "first_name_rejected",
   "resume_part_rejected", "resume_mime_rejected", "resume_size_rejected", "resume_read_rejected", "resume_signature_rejected"] as const
+const reviewedMultipartReleaseEntryMarker = "REVIEWED_MULTIPART_RELEASE_ENTERED"
+const reviewedMultipartContentLengthPrefix = "REVIEWED_MULTIPART_CONTENT_LENGTH_RELATION"
+const reviewedMultipartContentLengthRelations = ["absent", "matches", "mismatch", "invalid", "unavailable"] as const
 const completedFillRouteBoundaryPrefix = "COMPLETED_FILL_ROUTE_BOUNDARY"
 const completedFillRouteBoundaries = ["route_install_registered", "route_install_unconfirmed", "route_arm_accepted", "route_arm_rejected",
   "route_entry_same_page_main_frame", "route_entry_other_page", "route_entry_other_frame", "route_entry_relation_unknown",
@@ -1494,8 +1497,23 @@ function completedFillAttachmentDiagnostic(lines: readonly string[]) {
   return completedFillAttachmentDiagnostics.find(value => line === completedFillAttachmentDiagnosticPrefix + " " + value) ?? "unknown"
 }
 
+function reviewedMultipartReleaseEntry(lines: readonly string[]) {
+  const candidates = lines.filter(line => line === reviewedMultipartReleaseEntryMarker || line.startsWith(reviewedMultipartReleaseEntryMarker + " "))
+  if (candidates.length === 0) return "not_observed"
+  return candidates.length === 1 && candidates[0] === reviewedMultipartReleaseEntryMarker ? "entered" : "unknown"
+}
+
+function reviewedMultipartContentLengthRelation(lines: readonly string[]) {
+  const candidates = lines.filter(line => line === reviewedMultipartContentLengthPrefix || line.startsWith(reviewedMultipartContentLengthPrefix + " "))
+  if (candidates.length === 0) return "not_observed"
+  if (candidates.length !== 1) return "unknown"
+  const prefix = reviewedMultipartContentLengthPrefix + " "
+  return reviewedMultipartContentLengthRelations.find(value => candidates[0] === prefix + value) ?? "unknown"
+}
+
 function multipartTerminalProofDiagnosticProjection(input: {
-  attachmentCapture: unknown; attachmentDetail: unknown; receiver: unknown; task: unknown; attempt: unknown; queue: unknown; proof: unknown; reconciliationFailed: unknown
+  attachmentCapture: unknown; attachmentDetail: unknown; releaseEntry: unknown; contentLengthRelation: unknown
+  receiver: unknown; task: unknown; attempt: unknown; queue: unknown; proof: unknown; reconciliationFailed: unknown
 }) {
   const receiver = jsonRecord(input.receiver), task = jsonRecord(input.task), attempt = jsonRecord(input.attempt)
   const queue = jsonRecord(input.queue), proof = jsonRecord(input.proof)
@@ -1503,6 +1521,8 @@ function multipartTerminalProofDiagnosticProjection(input: {
   return {
     attachmentCapture: safeDiagnosticEnum(input.attachmentCapture, captureLabels),
     attachmentDetail: safeDiagnosticEnum(input.attachmentDetail, MULTIPART_ATTACHMENT_DIAGNOSTIC_STATES),
+    releaseEntry: safeDiagnosticEnum(input.releaseEntry, ["entered", "not_observed", "unknown"], "unknown"),
+    contentLengthRelation: safeDiagnosticEnum(input.contentLengthRelation, [...reviewedMultipartContentLengthRelations, "not_observed", "unknown"], "unknown"),
     receiver: { requests: safeDiagnosticCount(receiver?.requests), accepted: safeDiagnosticCount(receiver?.accepted), receipts: safeDiagnosticCount(receiver?.receipts) },
     task: {
       identity: safeDiagnosticEnum(task?.identity, ["exact", "missing", "ambiguous", "unavailable"]),
@@ -1587,6 +1607,8 @@ async function multipartTerminalProofDiagnostic(input: {
   return multipartTerminalProofDiagnosticProjection({
     attachmentCapture: input.attachmentCapture,
     attachmentDetail: completedFillAttachmentDiagnostic(input.worker.lines),
+    releaseEntry: reviewedMultipartReleaseEntry(input.worker.lines),
+    contentLengthRelation: reviewedMultipartContentLengthRelation(input.worker.lines),
     receiver: stats && { requests: stats.reviewedReceiverRequestCount, accepted: stats.reviewedReceiverAcceptedCount, receipts: stats.reviewedReceiverReceiptCount },
     task, attempt, queue, proof, reconciliationFailed: input.worker.lines.includes("REVIEWED_MULTIPART_QUEUE_RECONCILE_FAILED"),
   })
@@ -1596,9 +1618,19 @@ describe("multipart terminal proof diagnostic projection", () => {
   it.each(completedFillAttachmentDiagnostics)("preserves the finite parser detail %s", detail => {
     const projected = multipartTerminalProofDiagnosticProjection({
       attachmentCapture: "attachment_unavailable", attachmentDetail: detail,
+      releaseEntry: "not_observed", contentLengthRelation: "not_observed",
       receiver: null, task: null, attempt: null, queue: null, proof: null, reconciliationFailed: false,
     })
     expect(projected.attachmentDetail).toBe(detail)
+  })
+
+  it("keeps one exact release entry and finite captured length relation", () => {
+    expect(reviewedMultipartReleaseEntry([reviewedMultipartReleaseEntryMarker])).toBe("entered")
+    expect(reviewedMultipartReleaseEntry([])).toBe("not_observed")
+    expect(reviewedMultipartReleaseEntry([reviewedMultipartReleaseEntryMarker, reviewedMultipartReleaseEntryMarker])).toBe("unknown")
+    expect(reviewedMultipartContentLengthRelation([reviewedMultipartContentLengthPrefix + " mismatch"])).toBe("mismatch")
+    expect(reviewedMultipartContentLengthRelation([reviewedMultipartContentLengthPrefix + " private-value"])).toBe("unknown")
+    expect(reviewedMultipartContentLengthRelation([])).toBe("not_observed")
   })
 
   it("keeps exact bounded state while dropping identities and payloads", () => {
@@ -1606,7 +1638,8 @@ describe("multipart terminal proof diagnostic projection", () => {
       completedFillAttachmentDiagnosticPrefix + " request_body_unavailable",
     ])
     const projected = multipartTerminalProofDiagnosticProjection({
-      attachmentCapture: "bound", attachmentDetail, receiver: { requests: 1, accepted: 1, receipts: 1, body: "private_body" },
+      attachmentCapture: "bound", attachmentDetail, releaseEntry: "entered", contentLengthRelation: "mismatch",
+      receiver: { requests: 1, accepted: 1, receipts: 1, body: "private_body" },
       task: { identity: "exact", status: "submitted", checkpoint: "submission_verified", id: "private_task" },
       attempt: { identity: "exact", state: "submitted", responsePresent: true, constraintMatches: true, responseRef: "private_response" },
       queue: { identity: "exact", state: "completed", attemptsMade: 1, attemptsStarted: 1, stalledCounter: 0, attempts: 3,
@@ -1615,6 +1648,7 @@ describe("multipart terminal proof diagnostic projection", () => {
       reconciliationFailed: true,
     })
     expect(projected).toEqual({ attachmentCapture: "bound", attachmentDetail: "request_body_unavailable",
+      releaseEntry: "entered", contentLengthRelation: "mismatch",
       receiver: { requests: 1, accepted: 1, receipts: 1 },
       task: { identity: "exact", status: "submitted", checkpoint: "submission_verified" },
       attempt: { identity: "exact", state: "submitted", responsePresent: true, constraintMatches: true },
@@ -1636,6 +1670,7 @@ describe("multipart terminal proof diagnostic projection", () => {
     expect(completedFillAttachmentDiagnostic([completedFillAttachmentDiagnosticPrefix + " " + privateText])).toBe("unknown")
     const projected = multipartTerminalProofDiagnosticProjection({
       attachmentCapture: "private_error", attachmentDetail: privateText,
+      releaseEntry: privateText, contentLengthRelation: privateText,
       receiver: { requests: -1, accepted: Number.MAX_SAFE_INTEGER, receipts: "private_count" },
       task: { identity: "private_id", status: "private_status", checkpoint: "private_checkpoint" },
       attempt: { identity: "private_id", state: "private_state", responsePresent: "private_ref", constraintMatches: 1 },
@@ -1644,6 +1679,7 @@ describe("multipart terminal proof diagnostic projection", () => {
       reconciliationFailed: "private_error",
     })
     expect(projected).toEqual({ attachmentCapture: "other", attachmentDetail: "other",
+      releaseEntry: "unknown", contentLengthRelation: "unknown",
       receiver: { requests: null, accepted: null, receipts: null },
       task: { identity: "other", status: "other", checkpoint: "other" },
       attempt: { identity: "other", state: "other", responsePresent: false, constraintMatches: false },
