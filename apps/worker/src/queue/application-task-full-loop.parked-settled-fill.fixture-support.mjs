@@ -20,7 +20,6 @@ export function matchesParkedSettledApplyJob(job, expected) {
   return record(job) !== null && job.id === expected.workerTaskId && job.name === "apply"
     && isDeepStrictEqual(job.data, expected.submitPayload)
 }
-
 export function matchesParkedSettledScope(scope, expected) {
   return keysAre(scope, APPROVED_SCOPE_KEYS) && scope.applicationTaskId === expected.applicationTaskId && scope.userId === expected.userId
     && scope.jobId === expected.jobId && scope.sessionId === expected.sessionId && scope.fillTurnId === expected.fillTurnId
@@ -70,12 +69,10 @@ async function assertRole(pool, expected, nomination) {
     || role.superuser !== false || role.bypassRls !== false || role.canLogin !== true || role.sessionRls !== true || role.outboxRls !== true
     || role.payloadSelect !== !nomination) throw new Error("parked_settled_role_boundary_invalid")
 }
-
 function submitIdentity(intent) {
   const { applicationTaskId, userId, jobId, sessionId, fillTurnId, receiptId, constraintHash, workerTaskId } = intent
   return { applicationTaskId, userId, jobId, sessionId, fillTurnId, approvalId: receiptId, constraintHash, workerTaskId }
 }
-
 async function resolveExactIntent(pool, userId, workerTaskId, destination, matcher) {
   const { turnEngineTenantTransaction } = await import("../runtime/turns/turn-engine-owner-sql.js")
   return turnEngineTenantTransaction(pool, userId, async client => {
@@ -189,10 +186,11 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
   let queue, applyWorker, applyRun, privateRuntime, applyResultsPool, closeSlots, redis, wakeObserver, runFailed = false
   try {
     await Promise.all([assertRole(workerPool, guard.worker.login, false), assertRole(nominationPool, guard.nomination.login, true)])
-    const [queueModule, privateModule, transportModule, shared, cloak, redisModule, applyResults, wakeDiagnostic] = await Promise.all([
+    const [queueModule, privateModule, transportModule, shared, cloak, redisModule, applyResults, wakeDiagnostic, holdValidators, wakeTypes] = await Promise.all([
       import("./apply-queue.js"), import("./private-settled-fill-runtime.js"), import("./application-task-full-loop.reviewed-submit-transport.mjs"),
       import("@jobcopilot/shared"), import("../cloak/pool.js"), import("../redis.js"), import("../db/apply-results.js"),
       import("./application-task-full-loop.parked-settled-wake-diagnostic.fixture.mjs"),
+      import("../runtime/wakeup/settled-fill-hold.js"), import("../runtime/wakeup/types.js"),
     ])
     queue = queueModule
     await queue.applyWorker.close()
@@ -202,7 +200,9 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
     const destination = transportModule.REVIEWED_MULTIPART_URL
     await assertRunnableQueue(queue, undefined, false)
     const prepared = await privateModule.preparePrivateSettledFillRuntime({ workerPool, submitQueue: queue.applyQueue, nomination: { pool: nominationPool, owners: [guard.userId] } })
-    wakeObserver = wakeDiagnostic.observeParkedSettledWakeFailures(workerPool, guard.userId, report)
+    wakeObserver = wakeDiagnostic.observeParkedSettledWakeFailures(
+      workerPool, guard.userId, report,
+      { exactApprovedFillWait: holdValidators.exactApprovedFillWait, scopeMatches: holdValidators.scopeMatches, parseWakeup: wakeTypes.parseWakeup })
     privateRuntime = await privateModule.startPrivateSettledFillRuntime(prepared)
     report("PARKED_SETTLED_FILL_READY")
     const line = await readCommand(input)

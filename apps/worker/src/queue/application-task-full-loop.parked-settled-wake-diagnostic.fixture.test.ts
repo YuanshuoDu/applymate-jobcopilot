@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest"
 
 type WakeDiagnostic = {
-  observeParkedSettledWakeFailures(pool: PoolLike, ownerId: string, report: (line: string) => void): { close(): void }
+  observeParkedSettledWakeFailures(pool: PoolLike, ownerId: string, report: (line: string) => void,
+    validators?: { parseWakeup(value: unknown): unknown; exactApprovedFillWait(input: unknown): boolean; scopeMatches(approval: unknown, identity: unknown): Promise<boolean> }): { close(): void }
 }
 type QueryResult = { rows: unknown[]; rowCount: number; command?: string }
 type PoolClient = {
@@ -28,6 +29,8 @@ const SOURCE_SELECTOR_SQL = `SELECT "input" FROM "agent_turns" WHERE "id"=$1 AND
 const REVIEWED_MATERIAL_SQL = `SELECT "id", "userId", "jobId" FROM "agent_artifact"`
 const GENERIC_FALLBACK_SQL = `SELECT wake."id",wake."aggregateId",wake."payload",wake."publishedAt" FROM "agent_outbox" AS wake
   WHERE wake."id"=$1 AND wake."topic"=$2 AND wake."aggregateId"=$3 FOR UPDATE OF wake`
+const SET_CONFIG_SQL = "SELECT set_config($1,$2,true)"
+const SESSION_PROOF_SQL = 'SELECT "id","userId","status" FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2 FOR UPDATE'
 
 function hintRow(overrides: Record<string, unknown> = {}) {
   const waitId = "application-fill:application-a:turn-a"
@@ -202,6 +205,44 @@ describe("parked settled wake diagnostic observer", () => {
     }
   })
 
+  it("emits the cached proof only after the exact fenced processing error commits", async () => {
+    const { observeParkedSettledWakeFailures } = await loadDiagnostic()
+    const fixture = createFixture(), output: string[] = []
+    const validators = {
+      parseWakeup: (value: unknown) => {
+        const row = value as { type?: unknown; payload?: unknown }
+        return row.type === "turn.wakeup" ? { eventId: "wake-a", sessionId: SESSION, turnId: "turn-a",
+          itemId: "agent-wait:approval:application-fill:application-a:turn-a",
+          waitKind: "approval", waitId: "application-fill:application-a:turn-a", toolCallId: "application-submit:application-a",
+          status: "approved", nextTurnRevision: 4 } : null
+      },
+      exactApprovedFillWait: vi.fn(() => true),
+      scopeMatches: vi.fn(async () => true),
+    }
+    const observer = observeParkedSettledWakeFailures(fixture.pool, OWNER, line => output.push(line), validators)
+    const client = await fixture.pool.connect()
+    await observeHint(client)
+    await client.query("BEGIN")
+    await client.query(SET_CONFIG_SQL, ["app.user_id", OWNER])
+    await client.query(SESSION_PROOF_SQL, [SESSION, OWNER])
+    await client.query(EVENT_LINEAGE_SQL, [SESSION, "turn-a"])
+    await client.query("ROLLBACK")
+    await client.query("BEGIN")
+    await client.query(SET_CONFIG_SQL, ["app.user_id", OWNER])
+    await client.query(UPDATE_SQL, UPDATE_VALUES)
+    expect(output).toEqual([])
+    await client.query("COMMIT")
+    await new Promise(resolve => setImmediate(resolve))
+    expect(output).toHaveLength(1)
+    const marker = output[0]!.slice("PARKED_SETTLED_WAKE_DIAGNOSTIC ".length)
+    const diagnostic = JSON.parse(marker) as { proof?: Record<string, unknown> }
+    expect(diagnostic.proof).toMatchObject({ capture: "incomplete", headers: "incomplete", wait: "incomplete", scope: "incomplete" })
+    expect(JSON.stringify(diagnostic)).not.toContain(SESSION)
+    expect(validators.exactApprovedFillWait).not.toHaveBeenCalled()
+    expect(validators.scopeMatches).not.toHaveBeenCalled()
+    observer.close()
+  })
+
   it("suppresses a pending marker when COMMIT fails", async () => {
     const { observeParkedSettledWakeFailures } = await loadDiagnostic()
     const fixture = createFixture(), output: string[] = []
@@ -276,6 +317,17 @@ describe("parked settled wake diagnostic observer", () => {
 
   it("rejects ambiguous wake candidates and unrelated acknowledgement writes", async () => {
     const { observeParkedSettledWakeFailures } = await loadDiagnostic()
+    const repeated = createFixture(), repeatedOutput: string[] = []
+    const repeatedObserver = observeParkedSettledWakeFailures(repeated.pool, OWNER, line => repeatedOutput.push(line))
+    const repeatedClient = await repeated.pool.connect()
+    await observeHint(repeatedClient)
+    await observeHint(repeatedClient)
+    await repeatedClient.query("BEGIN")
+    await repeatedClient.query(UPDATE_SQL, UPDATE_VALUES)
+    await repeatedClient.query("COMMIT")
+    expect(repeatedOutput).toHaveLength(1)
+    repeatedObserver.close()
+
     const two = createFixture(), ambiguous: string[] = []
     two.setHintRows([hintRow(), hintRow({ id: "wake-b" })])
     const first = observeParkedSettledWakeFailures(two.pool, OWNER, line => ambiguous.push(line))
@@ -286,6 +338,20 @@ describe("parked settled wake diagnostic observer", () => {
     await client.query("COMMIT")
     expect(ambiguous).toEqual([])
     first.close()
+
+    const conflicting = createFixture(), sameIdAmbiguous: string[] = []
+    const changed = hintRow()
+    const changedEvent = changed.payload as { eventId: string }
+    changedEvent.eventId = "event-b"
+    conflicting.setHintRows([hintRow(), changed])
+    const conflictingObserver = observeParkedSettledWakeFailures(conflicting.pool, OWNER, line => sameIdAmbiguous.push(line))
+    const conflictingClient = await conflicting.pool.connect()
+    await observeHint(conflictingClient)
+    await conflictingClient.query("BEGIN")
+    await conflictingClient.query(UPDATE_SQL, UPDATE_VALUES)
+    await conflictingClient.query("COMMIT")
+    expect(sameIdAmbiguous).toEqual([])
+    conflictingObserver.close()
 
     const other = createFixture(), unrelated: string[] = []
     const second = observeParkedSettledWakeFailures(other.pool, OWNER, line => unrelated.push(line))

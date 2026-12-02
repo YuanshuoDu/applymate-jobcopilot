@@ -316,19 +316,42 @@ const PARKED_SETTLED_WAKE_DIAGNOSTIC_HANDLINGS = new Set(["processing_error_comm
 const PARKED_SETTLED_WAKE_DIAGNOSTIC_PHASES = new Set(["source_fence", "current_scope", "task_graph", "approval_lineage",
   "reservation_waits", "competing_waits", "source_selector", "reviewed_material", "submit_queue", "wake_ack",
   "generic_fallback", "unclassified"])
-type ParkedSettledWakeDiagnostic = Readonly<{ category: string; family: string; handling: string; phase: string }>
+const PARKED_SETTLED_WAKE_PROOF_ENUMS = Object.freeze({
+  capture: new Set(["complete", "incomplete"]), headers: new Set(["match", "mismatch", "incomplete", "ambiguous"]),
+  approval: new Set(["approved", "consumed", "missing", "other", "ambiguous", "incomplete"]),
+  item: new Set(["exact", "mismatch", "missing", "ambiguous", "incomplete"]),
+  events: new Set(["none", "turn_resumed", "other", "ambiguous", "incomplete"]),
+  attempt: new Set(["none", "exact", "mismatched", "ambiguous", "incomplete"]),
+  wait: new Set(["match", "mismatch", "incomplete"]), scope: new Set(["match", "mismatch", "incomplete"]),
+})
+type ParkedSettledWakeProof = Readonly<{ capture: string; headers: string; approval: string; item: string; events: string;
+  eventCount: number; attempt: string; wait: string; scope: string }>
+type ParkedSettledWakeDiagnostic = Readonly<{ category: string; family: string; handling: string; phase: string; proof?: ParkedSettledWakeProof }>
+
+function parseParkedSettledWakeProof(value: unknown): ParkedSettledWakeProof | null {
+  const row = jsonRecord(value)
+  if (!row || Object.keys(row).sort().join(",") !== "approval,attempt,capture,eventCount,events,headers,item,scope,wait"
+    || !Object.entries(PARKED_SETTLED_WAKE_PROOF_ENUMS).every(([key, allowed]) => typeof row[key] === "string" && allowed.has(row[key] as string))
+    || !Number.isInteger(row.eventCount) || (row.eventCount as number) < 0 || (row.eventCount as number) > 5) return null
+  return { capture: row.capture as string, headers: row.headers as string, approval: row.approval as string,
+    item: row.item as string, events: row.events as string, eventCount: row.eventCount as number,
+    attempt: row.attempt as string, wait: row.wait as string, scope: row.scope as string }
+}
 
 function parseParkedSettledWakeDiagnostic(line: unknown): ParkedSettledWakeDiagnostic | null {
   if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX)) return null
   let value: unknown
   try { value = JSON.parse(line.slice(PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX.length)) } catch { return null }
   const row = jsonRecord(value)
-  return row && Object.keys(row).sort().join(",") === "category,family,handling,phase"
-    && typeof row.category === "string" && PARKED_SETTLED_WAKE_DIAGNOSTIC_CATEGORIES.has(row.category)
-    && typeof row.family === "string" && PARKED_SETTLED_WAKE_DIAGNOSTIC_FAMILIES.has(row.family)
-    && typeof row.handling === "string" && PARKED_SETTLED_WAKE_DIAGNOSTIC_HANDLINGS.has(row.handling)
-    && typeof row.phase === "string" && PARKED_SETTLED_WAKE_DIAGNOSTIC_PHASES.has(row.phase)
-    ? { category: row.category, family: row.family, handling: row.handling, phase: row.phase } : null
+  if (!row || typeof row.category !== "string" || !PARKED_SETTLED_WAKE_DIAGNOSTIC_CATEGORIES.has(row.category)
+    || typeof row.family !== "string" || !PARKED_SETTLED_WAKE_DIAGNOSTIC_FAMILIES.has(row.family)
+    || typeof row.handling !== "string" || !PARKED_SETTLED_WAKE_DIAGNOSTIC_HANDLINGS.has(row.handling)
+    || typeof row.phase !== "string" || !PARKED_SETTLED_WAKE_DIAGNOSTIC_PHASES.has(row.phase)) return null
+  const keys = Object.keys(row).sort().join(",")
+  const proof = keys === "category,family,handling,phase,proof" ? parseParkedSettledWakeProof(row.proof) : null
+  if (keys !== "category,family,handling,phase" && !proof) return null
+  return { category: row.category, family: row.family, handling: row.handling, phase: row.phase,
+    ...(proof ? { proof } : {}) }
 }
 
 function parkedSettledWakeProcessingDiagnostic(lines: readonly string[] | undefined): ParkedSettledWakeDiagnostic {
@@ -1368,6 +1391,21 @@ describe("Parked settled wake timeout diagnostic", () => {
     expect(parseParkedSettledWakeDiagnostic(`${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}{"category":"secret","family":"artifact","handling":"processing_error_committed","phase":"reviewed_material"}`)).toBeNull()
     expect(parseParkedSettledWakeDiagnostic(`${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}{"category":"non_query","family":"none","handling":"processing_error_committed","phase":"secret"}`)).toBeNull()
     expect(parseParkedSettledWakeDiagnostic("private error text")).toBeNull()
+  })
+
+  it("accepts only the bounded exact approval proof projection", () => {
+    const base = { category: "non_query", family: "none", handling: "processing_error_committed", phase: "reservation_waits" }
+    const proof = { capture: "complete", headers: "match", approval: "approved", item: "exact", events: "turn_resumed",
+      eventCount: 1, attempt: "none", wait: "mismatch", scope: "match" }
+    const marker = `${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}${JSON.stringify({ ...base, proof })}`
+    expect(parseParkedSettledWakeDiagnostic(marker)).toEqual({ ...base, proof })
+    expect(parkedSettledWakeProcessingDiagnostic([marker])).toEqual({ ...base, proof })
+    expect(parseParkedSettledWakeDiagnostic(`${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}${JSON.stringify({ ...base,
+      proof: { ...proof, eventCount: 6 } })}`)).toBeNull()
+    expect(parseParkedSettledWakeDiagnostic(`${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}${JSON.stringify({ ...base,
+      proof: { ...proof, eventId: "private" } })}`)).toBeNull()
+    expect(parseParkedSettledWakeDiagnostic(`${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}${JSON.stringify({ ...base,
+      proof: { ...proof, scope: "private" } })}`)).toBeNull()
   })
 })
 

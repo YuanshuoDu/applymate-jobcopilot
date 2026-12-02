@@ -1,7 +1,9 @@
+import { isDeepStrictEqual } from "node:util"
+import { createWakeApprovalProofCapture, postgresErrorClass, queryClassification, reviewedWakeCandidate }
+  from "./application-task-full-loop.parked-settled-wake-approval-proof.fixture.mjs"
+
 const CANDIDATE_LIMIT = 64
 const DIAGNOSTIC_PREFIX = "PARKED_SETTLED_WAKE_DIAGNOSTIC "
-const ENVELOPE_KEYS = "actor,causationId,correlationId,eventId,idempotencyKey,itemId,payload,sequence,sessionId,taskId,turnId,type"
-const WAKE_KEYS = "answerAvailable,itemId,nextTurnRevision,status,toolCallId,turnId,waitId,waitKind"
 
 function record(value) {
   if (typeof value === "string") {
@@ -16,66 +18,6 @@ function queryParts(args) {
     sql: typeof args[0] === "string" ? args[0] : typeof config?.text === "string" ? config.text : "",
     values: Array.isArray(args[1]) ? args[1] : Array.isArray(config?.values) ? config.values : [],
   }
-}
-
-function exactKeys(value, keys) {
-  return value && Object.keys(value).sort().join(",") === keys
-}
-
-function queryClassification(sql, previous) {
-  const query = sql.replace(/\s+/g, " ").toLowerCase()
-  if (query.includes("pg_advisory_xact_lock")) return { family: "source_fence", phase: "source_fence" }
-  if (query.includes("set_config(")) return { family: "tenant_context", phase: null }
-  if (query.includes('from "agent_sessions"')) return { family: "session", phase: "current_scope" }
-  if (query.includes('from "agent_turns"')) return { family: "turn", phase: query.startsWith('select "input"') ? "source_selector"
-    : query.startsWith('select turn."id"') ? "current_scope" : query.startsWith('select "id" from') ? "competing_waits" : null }
-  if (query.includes('from "sub_agent_tasks"')) return { family: "task_graph",
-    phase: query.startsWith('select filler."id", filler."attemptcount"') ? "reviewed_material" : "task_graph" }
-  if (query.includes('from "application_tasks"')) return { family: "application_task", phase: query.includes("for update") ? "current_scope" : "reviewed_material" }
-  if (query.includes('from "job"')) return { family: "job", phase: "current_scope" }
-  if (query.includes('from "agent_items"')) return { family: "wait_item", phase: query.startsWith('select "id" from') ? "competing_waits" : "approval_lineage" }
-  if (query.includes('from "agent_approvals"')) return { family: "approval", phase: query.startsWith('select "id" from') ? "competing_waits" : "approval_lineage" }
-  if (query.includes('from "agent_events"')) return { family: "event_lineage", phase: "approval_lineage" }
-  if (query.includes('from "submission_attempt"')) return { family: "submission_attempt", phase: "reservation_waits" }
-  if (query.includes('from "application_task_events"')) return { family: "application_event",
-    phase: query.startsWith('select "actor", "data", "createdat"') ? "reviewed_material" : "submit_queue" }
-  if (query.includes('from "agent_artifact')) return { family: "artifact", phase: "reviewed_material" }
-  if (query.includes('from "agent_outbox"')) return { family: "outbox", phase: query.startsWith('select wake."id",wake."aggregateid",wake."payload",wake."publishedat"')
-    ? query.includes('wake."createdat"') ? null : previous === "submit_queue" ? "wake_ack" : "generic_fallback"
-    : query.startsWith('select "id","topic","aggregateid","idempotencykey","payload"') ? "submit_queue" : null }
-  if (query.includes('from "agent_wait_conditions"')) return { family: "wait_condition", phase: "competing_waits" }
-  return { family: "other", phase: null }
-}
-
-function postgresErrorClass(error) {
-  const code = error && typeof error === "object" ? error.code : null
-  if (typeof code !== "string" || !/^[0-9A-Z]{5}$/.test(code)) return "non_postgres_query_error"
-  if (code === "42501") return "permission_denied"
-  if (code === "25P02") return "transaction_aborted"
-  if (code === "40P01") return "deadlock"
-  if (code === "40001") return "serialization"
-  if (code.startsWith("23")) return "constraint"
-  if (code.startsWith("08")) return "connection"
-  return "postgres_other"
-}
-
-function reviewedWakeCandidate(row, ownerId) {
-  const event = record(row?.payload), body = record(event?.payload)
-  if (!event || !body || !exactKeys(event, ENVELOPE_KEYS) || !exactKeys(body, WAKE_KEYS)
-    || row.nominatedOwnerUserId !== ownerId || row.aggregateId !== event.sessionId
-    || event.type !== "turn.wakeup" || typeof event.eventId !== "string" || !event.eventId
-    || event.actor !== "user" || event.taskId !== null || event.correlationId !== event.turnId
-    || typeof event.sequence !== "string" || !/^\d+$/.test(event.sequence)
-    || typeof event.causationId !== "string" || !event.causationId
-    || typeof event.idempotencyKey !== "string" || !event.idempotencyKey.startsWith("agent-wait-command:")
-    || !event.idempotencyKey.endsWith(":wakeup") || event.turnId !== body.turnId || event.itemId !== body.itemId
-    || body.waitKind !== "approval" || body.status !== "approved" || !Number.isSafeInteger(body.nextTurnRevision)
-    || typeof body.waitId !== "string" || typeof body.itemId !== "string" || typeof body.toolCallId !== "string") return null
-  const match = /^application-fill:([^:]+):(.+)$/.exec(body.waitId)
-  if (!match || match[2] !== body.turnId || body.toolCallId !== `application-submit:${match[1]}`
-    || body.itemId !== `agent-wait:approval:${body.waitId}` || typeof row.id !== "string" || !row.id) return null
-  if (body.answerAvailable !== false && body.answerAvailable !== "[REDACTED]") return null
-  return { id: row.id }
 }
 
 function wakeHintQuery(sql) {
@@ -97,7 +39,7 @@ function processingErrorWrite(sql, values, ownerId) {
 }
 
 /** Observes only the disposable private Worker pool and emits a closed category for one reviewed wake. */
-export function observeParkedSettledWakeFailures(pool, ownerId, report) {
+export function observeParkedSettledWakeFailures(pool, ownerId, report, proofValidators) {
   const originalConnect = pool.connect
   const candidates = new Map()
   const clientStates = new WeakMap()
@@ -106,13 +48,29 @@ export function observeParkedSettledWakeFailures(pool, ownerId, report) {
 
   const emit = (pending) => {
     if (emitted || candidateOverflow || candidates.size !== 1 || !candidates.has(pending.id)
-      || candidates.get(pending.id) !== pending.sessionId) return
+      || candidates.get(pending.id)?.sessionId !== pending.sessionId) return
     emitted = true
     const category = pending.failure?.category ?? "non_query"
     const family = pending.failure?.family ?? "none"
-    try { report(`${DIAGNOSTIC_PREFIX}${JSON.stringify({ category, family, handling: "processing_error_committed", phase: pending.phase })}`) }
-    catch { /* Diagnostics cannot affect runtime. */ }
+    const base = { category, family, handling: "processing_error_committed", phase: pending.phase }
+    const publish = proof => {
+      if (candidateOverflow || candidates.size !== 1 || candidates.get(pending.id)?.sessionId !== pending.sessionId) {
+        candidates.clear()
+        return
+      }
+      try { report(`${DIAGNOSTIC_PREFIX}${JSON.stringify(proof ? { ...base, proof } : base)}`) }
+      catch { /* Diagnostics cannot affect runtime. */ }
+      candidates.clear()
+    }
+    if (!pending.proofCapture || !proofValidators) { publish(null); return }
+    void pending.proofCapture.summarize(new Date()).then(publish, () => publish({ capture: "incomplete", headers: "incomplete",
+      approval: "incomplete", item: "incomplete", events: "incomplete", eventCount: 0,
+      attempt: "incomplete", wait: "incomplete", scope: "incomplete" }))
   }
+
+  const isProofStart = (sql, values, candidate) => sql.replace(/\s+/g, " ").toLowerCase()
+    .startsWith('select "id","userid","status" from "agent_sessions"')
+    && values[0] === candidate.sessionId && values[1] === ownerId
 
   const observeSuccess = (state, sql, values, result) => {
     const command = sql.trim().split(/\s+/, 1)[0]?.toUpperCase()
@@ -125,6 +83,9 @@ export function observeParkedSettledWakeFailures(pool, ownerId, report) {
       state.phase = state.carriedPhase
       state.carriedPhase = null
       state.pending = null
+      state.proofCapture = state.carriedProofCapture
+      state.carriedProofCapture = null
+      state.tenantOwner = null
       state.inTransaction = true
     } else if (command === "ROLLBACK") {
       state.pending = null
@@ -133,6 +94,9 @@ export function observeParkedSettledWakeFailures(pool, ownerId, report) {
       state.failure = null
       state.failurePhase = null
       state.phase = null
+      state.carriedProofCapture = state.proofCapture
+      state.proofCapture = null
+      state.tenantOwner = null
       state.inTransaction = false
     } else if (command === "COMMIT") {
       if (state.inTransaction && result?.command === "COMMIT" && state.pending) emit(state.pending)
@@ -142,25 +106,42 @@ export function observeParkedSettledWakeFailures(pool, ownerId, report) {
       state.failurePhase = null
       state.carriedPhase = null
       state.phase = null
+      state.proofCapture = null
+      state.carriedProofCapture = null
+      state.tenantOwner = null
       state.inTransaction = false
     }
+    if (sql.replace(/\s+/g, " ").toLowerCase().startsWith("select set_config($1,$2,true)")
+      && values[0] === "app.user_id") state.tenantOwner = values[1]
+    if (!state.proofCapture && state.inTransaction && state.tenantOwner === ownerId && candidates.size === 1) {
+      const candidate = candidates.values().next().value
+      if (candidate && isProofStart(sql, values, candidate))
+        state.proofCapture = createWakeApprovalProofCapture(ownerId, candidate, proofValidators)
+    }
+    state.proofCapture?.capture(sql, values, result)
     if (state.inTransaction && !update) state.phase = classification.phase ?? state.phase
     if (wakeHintQuery(sql) && Array.isArray(result?.rows)) {
       for (const row of result.rows) {
         const candidate = reviewedWakeCandidate(row, ownerId)
-        if (!candidate || candidates.has(candidate.id)) continue
+        if (!candidate) continue
+        const prior = candidates.get(candidate.id)
+        if (prior) {
+          if (prior.sessionId !== candidate.sessionId || !isDeepStrictEqual(prior.envelope, candidate.envelope)) candidateOverflow = true
+          continue
+        }
         if (candidates.size >= CANDIDATE_LIMIT) { candidateOverflow = true; break }
-        candidates.set(candidate.id, row.aggregateId)
+        candidates.set(candidate.id, candidate)
       }
       if (result.rows.length >= 10) candidateOverflow = true
     }
     if (state.inTransaction && update && result?.rowCount === 1 && !candidateOverflow && candidates.size === 1
-      && candidates.get(update.id) === update.sessionId) {
-      state.pending = { ...update, failure: state.failure, phase: state.failurePhase ?? state.phase ?? "unclassified" }
+      && candidates.get(update.id)?.sessionId === update.sessionId) {
+      state.pending = { ...update, failure: state.failure, phase: state.failurePhase ?? state.phase ?? "unclassified",
+        proofCapture: state.proofCapture }
     }
   }
 
-  const observeFailure = (state, sql, error) => {
+  const observeFailure = (state, sql, values, error) => {
     if (sql.trim().split(/\s+/, 1)[0]?.toUpperCase() === "COMMIT") {
       state.pending = null
       state.failure = null
@@ -169,8 +150,19 @@ export function observeParkedSettledWakeFailures(pool, ownerId, report) {
       state.carriedPhase = null
       state.phase = null
       state.inTransaction = false
+      state.proofCapture = null
+      state.carriedProofCapture = null
+      state.tenantOwner = null
       return
     }
+    if (!state.proofCapture && state.inTransaction && state.tenantOwner === ownerId && candidates.size === 1) {
+      const candidate = candidates.values().next().value
+      if (candidate && isProofStart(sql, values, candidate)) {
+        // A failed Session read still yields an incomplete, owner-bound snapshot.
+        state.proofCapture = createWakeApprovalProofCapture(ownerId, candidate, proofValidators)
+      }
+    }
+    state.proofCapture?.failed(sql)
     if (state.failure === null) {
       const classification = queryClassification(sql, state.phase)
       state.failure = { category: postgresErrorClass(error), family: classification.family }
@@ -182,7 +174,8 @@ export function observeParkedSettledWakeFailures(pool, ownerId, report) {
     if (closed || !client) return
     let state = clientStates.get(client)
     if (!state) {
-      state = { client, failure: null, carriedFailure: null, failurePhase: null, carriedPhase: null, phase: null, pending: null, inTransaction: false }
+      state = { client, failure: null, carriedFailure: null, failurePhase: null, carriedPhase: null, phase: null,
+        pending: null, inTransaction: false, proofCapture: null, carriedProofCapture: null, tenantOwner: null }
       clientStates.set(client, state)
     } else {
       state.client = client
@@ -193,6 +186,9 @@ export function observeParkedSettledWakeFailures(pool, ownerId, report) {
       state.phase = null
       state.pending = null
       state.inTransaction = false
+      state.proofCapture = null
+      state.carriedProofCapture = null
+      state.tenantOwner = null
     }
     if (client.query !== state.observedQuery) {
       state.originalQuery = client.query
@@ -200,9 +196,9 @@ export function observeParkedSettledWakeFailures(pool, ownerId, report) {
         const { sql, values } = queryParts(args)
         let result
         try { result = state.originalQuery.apply(this, args) }
-        catch (error) { observeFailure(state, sql, error); throw error }
+        catch (error) { observeFailure(state, sql, values, error); throw error }
         if (result && typeof result.then === "function") {
-          void result.then(value => observeSuccess(state, sql, values, value), error => observeFailure(state, sql, error))
+          void result.then(value => observeSuccess(state, sql, values, value), error => observeFailure(state, sql, values, error))
         }
         return result
       }
@@ -215,6 +211,9 @@ export function observeParkedSettledWakeFailures(pool, ownerId, report) {
         state.carriedFailure = null
         state.pending = null
         state.inTransaction = false
+        state.proofCapture = null
+        state.carriedProofCapture = null
+        state.tenantOwner = null
         return state.originalRelease.apply(this, args)
       }
       client.release = state.observedRelease
@@ -235,7 +234,11 @@ export function observeParkedSettledWakeFailures(pool, ownerId, report) {
     for (const state of restoreClients) {
       if (state.client?.query === state.observedQuery) state.client.query = state.originalQuery
       if (state.client?.release === state.observedRelease) state.client.release = state.originalRelease
+      state.proofCapture = null
+      state.carriedProofCapture = null
+      state.pending = null
     }
+    candidates.clear()
     restoreClients.clear()
   } })
 }
