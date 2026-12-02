@@ -12,7 +12,7 @@ vi.mock("../../db/reviewed-application-submit-material.js", () => ({
 }))
 
 import { ApprovalStoreError } from "../approval/types.js"
-import { readApprovedFillSettledTerminalProof } from "./approved-fill-settled-terminal-proof.js"
+import { parkedSettledFillProof, readApprovedFillSettledTerminalProof } from "./approved-fill-settled-terminal-proof.js"
 
 const checkedAt = new Date("2026-12-01T12:00:00.000Z")
 const lease = { userId: "user-a", sessionId: "session-a", turnId: "turn-a", ownerId: "owner-a", leaseVersion: 4,
@@ -72,7 +72,7 @@ const outboxPayload = () => ({ applicationTaskId: ids.applicationTaskId, userId:
 const outbox = () => ({ id: ids.outboxId, topic: "application.submit.dispatch", aggregateId: lease.sessionId,
   idempotencyKey: `application-submit:${dispatchDigest}`, payload: outboxPayload(), publishedAt: times.published, createdAt: times.outbox, attemptCount: 1 })
 
-function fixture(options: { events?: Record<string, unknown>[]; approval?: ReturnType<typeof approval> | null; attempt?: Record<string, unknown>; outbox?: Record<string, unknown>; turn?: Record<string, unknown>; task?: Record<string, unknown>; failAt?: string } = {}) {
+function fixture(options: { events?: Record<string, unknown>[]; approval?: ReturnType<typeof approval> | null; attempt?: Record<string, unknown>; outbox?: Record<string, unknown>; turn?: Record<string, unknown>; task?: Record<string, unknown>; root?: Record<string, unknown>; failAt?: string } = {}) {
   const calls: string[] = [], order: string[] = [], eventQueries: Array<{ sql: string; params: unknown[] }> = []
   const taskHint = { id: ids.applicationTaskId, userId: lease.userId, jobId: ids.jobId, sessionId: lease.sessionId,
     fillTurnId: lease.turnId, fillTurnSessionId: lease.sessionId, fillTurnUserId: lease.userId }
@@ -81,7 +81,7 @@ function fixture(options: { events?: Record<string, unknown>[]; approval?: Retur
     appliedAt: times.terminal, url: "https://example.test/apply", ...options.task }
   const root = { id: ids.rootTaskId, status: "running", leaseOwner: lease.ownerId, attemptCount: 1,
     leaseExpiresAt: lease.leaseExpiresAt, interruptRequestedAt: null, completedAt: null, closedAt: null,
-    nextAttemptAt: null, failureReason: null }
+    nextAttemptAt: null, failureReason: null, ...options.root }
   const turn = { id: lease.turnId, source: "user", executionMode: "canonical_task_graph", status: "in_progress",
     rootTaskId: ids.rootTaskId, leaseOwnerId: lease.ownerId, leaseVersion: lease.leaseVersion,
     leaseStartedAt: lease.leaseStartedAt, leaseExpiresAt: lease.leaseExpiresAt, sessionStatus: "running",
@@ -121,12 +121,22 @@ function fixture(options: { events?: Record<string, unknown>[]; approval?: Retur
   mocks.sourceFence.mockImplementation(async () => { order.push("source") })
   mocks.selection.mockResolvedValue({ kind: "selected", sourceTurnId: "source-turn" })
   mocks.material.mockImplementation(async () => { order.push("historical-material"); return { artifactHash: hashes.resource } })
-  return { client, calls, order, eventQueries, approvals, read: () => readApprovedFillSettledTerminalProof(client, { lease, ...ids, approvals }) }
+  return { client, calls, order, eventQueries, approvals,
+    read: (parked?: typeof parkedSettledFillProof) => readApprovedFillSettledTerminalProof(client, { lease, ...ids, approvals }, parked) }
 }
 
 beforeEach(() => { vi.clearAllMocks() })
 
 describe("approved Fill settled terminal proof", () => {
+  it("uses the idle waiting root only with the private nomination reader and keeps the final read strict", async () => {
+    const root = { status: "waiting_for_user", leaseOwner: null, leaseExpiresAt: null }
+    const test = fixture({ root, turn: { sessionStatus: "completed" } })
+    await expect(test.read()).resolves.toBeNull()
+    await expect(test.read(parkedSettledFillProof)).resolves.toMatchObject({ rootTaskId, terminalEventId: "event-terminal" })
+    await expect(fixture().read(parkedSettledFillProof)).resolves.toBeNull()
+    await expect(fixture({ root: { ...root, leaseExpiresAt: new Date(1) } }).read(parkedSettledFillProof)).resolves.toBeNull()
+  })
+
   it("returns a frozen exact proof only after queue, consumed scope, material, and local success agree", async () => {
     const test = fixture(), result = await test.read()
     expect(test.order).toEqual(["source", "approval", "historical-material"])
