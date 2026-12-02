@@ -1,3 +1,5 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { AgentTaskWaitDto, AgentTaskWaitResponse } from '@/app/api/agent/sessions/[id]/tasks/[taskId]/waits/wait-projection'
@@ -11,7 +13,8 @@ const hook = vi.hoisted(() => ({
 }))
 
 // Keep render and passive effects separate so a transient stale render fails the test.
-vi.mock('react', () => ({
+vi.mock('react', async importOriginal => ({
+  ...await importOriginal<typeof import('react')>(),
   useState(initial: unknown) {
     const index = hook.next++
     if (!(index in hook.slots)) hook.slots[index] = typeof initial === 'function' ? initial() : initial
@@ -148,10 +151,19 @@ describe('Agent task wait lifecycle rendering', () => {
       .mockResolvedValueOnce(first.response)
       .mockResolvedValueOnce(old.response)
       .mockResolvedValueOnce(latest.response)
+    type Snapshot = ReturnType<typeof useAgentTaskWait>
+    function WaitHookFixture({ lifecycleRevision, capture }: { lifecycleRevision: number; capture: (snapshot: Snapshot) => void }) {
+      const snapshot = useAgentTaskWait({ sessionId: 'same-session', parentTaskId: 'same-root', lifecycleRevision, enabled: true, fetcher })
+      capture(snapshot)
+      return null
+    }
     const render = (lifecycleRevision: number) => {
       hook.next = 0
       hook.pending = []
-      return useAgentTaskWait({ sessionId: 'same-session', parentTaskId: 'same-root', lifecycleRevision, enabled: true, fetcher })
+      const observed: { snapshot?: Snapshot } = {}
+      renderToStaticMarkup(createElement(WaitHookFixture, { lifecycleRevision, capture: snapshot => { observed.snapshot = snapshot } }))
+      if (!observed.snapshot) throw new Error('Wait hook fixture did not render')
+      return observed.snapshot
     }
     const commitEffects = () => hook.pending.splice(0).forEach(effect => effect())
     render(0)
