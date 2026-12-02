@@ -306,7 +306,7 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
   if ((mode === "workbench-submit-recovery-publisher") !== Boolean(recoveryPublisher)) {
     throw new Error("workbench_submit_recovery_publisher_scope_missing")
   }
-  if (reviewedWitness === "submit-recovery" && mode !== "worker") {
+  if (reviewedWitness === "submit-recovery" && mode !== "reviewed-pre-intent-worker") {
     throw new Error("workbench_submit_recovery_fill_worker_mode_invalid")
   }
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode], {
@@ -325,10 +325,10 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST: mode === "worker" ? "true" : "false",
       BULLMQ_STALLED_INTERVAL_MS: "30000",
       ...(mode !== "site" ? {
-        APPLICATION_TASK_FULL_LOOP_USER_ID: mode === "reviewed-submit-worker" ? multipartCandidate.userId
+        APPLICATION_TASK_FULL_LOOP_USER_ID: reviewedWitness === "submit-recovery" ? submitRecoveryCandidate.userId
+          : mode === "reviewed-submit-worker" ? multipartCandidate.userId
           : mode === "reviewed-pre-intent-worker"
-            ? (reviewedWitness === "post-intent" ? postIntentCandidate : preIntentCandidate).userId
-            : reviewedWitness === "submit-recovery" ? submitRecoveryCandidate.userId : ids.user,
+            ? (reviewedWitness === "post-intent" ? postIntentCandidate : preIntentCandidate).userId : ids.user,
       } : {}),
     },
     stdio: ["pipe", "pipe", "pipe"],
@@ -2956,11 +2956,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     let roles: Awaited<ReturnType<typeof provisionWorkbenchRestartRoles>> | undefined
     let recoveryDb: PrismaClient | undefined
     let restoreRecovery: (() => void) | undefined
-    let stage = "reviewed_fill_worker"
+    let stage = "apply_queue_setup"
     let failure: Error | undefined
     try {
+      await queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 10_000)
+      stage = "reviewed_fill_worker"
       await stopFixture(worker)
-      const originalWorker = spawnFixture("worker", "submit-recovery")
+      const originalWorker = spawnFixture("reviewed-pre-intent-worker", "submit-recovery")
       worker = originalWorker
       await waitLine(originalWorker, "WORKER_READY", 90_000)
 
@@ -2971,13 +2973,23 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const waitId = "agent-wait:approval:" + approvalId
       const toolCallId = "application-submit:" + applicationTaskId
       const actionsPath = "/api/agent/sessions/" + sessionId + "/actions"
-      await queue.pause()
+      stage = "reviewed_fill_quiescence"
       if (worker !== originalWorker || exited(originalWorker)) throw new Error("workbench_submit_recovery_fill_worker_missing")
-      await stopFixture(originalWorker)
-      if (originalWorker.exitCode !== 0 || !await queue.isPaused() || await queue.getWorkersCount() !== 0) {
-        throw new Error("workbench_submit_recovery_apply_isolation_unconfirmed")
+      const isolationError = "workbench_submit_recovery_apply_isolation_unconfirmed"
+      const shutdownFailure = await stopReviewedPreIntentFixture(originalWorker)
+      if (shutdownFailure) {
+        stage = "reviewed_fill_quiescence_" + shutdownFailure
+        throw new Error(isolationError)
       }
+      stage = "apply_worker_exit"
+      if (originalWorker.exitCode !== 0) throw new Error(isolationError)
       worker = undefined
+
+      const isolationDeadline = Date.now() + 10_000
+      stage = "apply_queue_pause"
+      if (!await queueOperationBeforeDeadline(queue, () => queue.isPaused(), isolationDeadline)) throw new Error(isolationError)
+      stage = "apply_worker_count"
+      if (await queueOperationBeforeDeadline(queue, () => queue.getWorkersCount(), isolationDeadline) !== 0) throw new Error(isolationError)
 
       stage = "receipt"
       const [legacy, autoApply, handoffs, { GET }, { POST }] = await Promise.all([
