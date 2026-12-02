@@ -154,12 +154,14 @@ export function objectiveHistoryRuntimeOptions(options: RuntimeOptions) {
   const certifiedObjectiveSnapshot = explicit ? historyMode : historyMode === "certified"
   if (certifiedObjectiveSnapshot && (!crossSessionRootTaskHistoryEnabled || turnEngineStoreFactory || contextBuilderFactory))
     throw new TypeError("certified_history_requires_native_runtime_and_cross_session_history")
+  const buildIntent = options.privateObjectiveHistoryBuildIntent === true && historyMode === "certified" ? true
+    : options.privateObjectiveHistoryBuildIntent === "explicit-v3" && historyMode === "certified-explicit" ? "explicit-v3" : undefined
   const terminalLocatorOptions = !turnEngineStoreFactory && (historyMode === true || certifiedObjectiveSnapshot)
     ? Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true,
       ...(explicit ? { maintainExplicitObjectiveDirectory: true } : {}) } as const) : undefined
-  const buildIntent = options.privateObjectiveHistoryBuildIntent === true && historyMode === "certified" ? true
-    : options.privateObjectiveHistoryBuildIntent === "explicit-v3" && historyMode === "certified-explicit" ? "explicit-v3" : undefined
+  const turnStoreLocatorOptions = buildIntent === "explicit-v3" && terminalLocatorOptions
+    ? Object.freeze({ ...terminalLocatorOptions, refreshExplicitObjectiveBuild: true } as const) : terminalLocatorOptions
   return { crossSessionRootTaskHistoryEnabled, terminalLocatorOptions, certifiedObjectiveSnapshot,
-    turnStoreOptions: (objective: boolean) => objective && buildIntent !== undefined ? { terminalLocatorOptions, objectiveHistoryBuildIntent: buildIntent } as const
+    turnStoreOptions: (objective: boolean) => objective && buildIntent !== undefined ? { terminalLocatorOptions: turnStoreLocatorOptions, objectiveHistoryBuildIntent: buildIntent } as const
       : terminalLocatorOptions ? { terminalLocatorOptions } : undefined }
 }

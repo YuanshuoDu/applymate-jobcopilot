@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 import { Pool, type PoolClient } from "pg"
+import { DelayedError } from "bullmq"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import { redactAgentEvent, redactSensitiveText } from "@jobcopilot/shared"
 // @ts-expect-error Worker Vitest supplies the Web alias for this cross-workspace race proof.
 import { setAgentTaskHistoryMemoryConsent } from "@/lib/agent-task-history-memory-consent"
@@ -23,6 +25,20 @@ import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
 import { commitTurnTerminal } from "../turns/turn-engine-terminal-commit.js"
 import { toRepositoryJson } from "../turns/turn-engine-output.js"
 import { releaseTurnLease, type TurnLease } from "../turns/lease.js"
+import { processRootTaskHistoryExplicitOwnerBuildJob } from "../../queue/root-task-history-explicit-owner-build-processor.js"
+import {
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC,
+  readRootTaskHistoryEligibleOwnerBuildIntent,
+} from "../../queue/root-task-history-eligible-owner-build-intent.js"
+import {
+  inspectRootTaskHistoryEligibleOwnerBuildDelivery,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_V3_QUEUE_NAME,
+  ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE,
+  type RootTaskHistoryEligibleOwnerBuildJobBinding,
+  type RootTaskHistoryOwnerBuildDelivery,
+} from "../../queue/root-task-history-eligible-owner-build-job.js"
+import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3 } from "../../queue/root-task-history-eligible-owner-build-job-wire.js"
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness,
   type RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import { backfillRootTerminalChronologyLocatorPage } from "./root-task-history-chronology-locator-backfill.js"
@@ -55,6 +71,7 @@ import { STEERING_RECONCILIATION_EVENT_TYPE, parseSteeringReconciliationReceipt 
 import type { TaskGraphReadScope, TaskGraphScheduleInput } from "../subagents/task-graph-command-port.js"
 import type { SteeringReconciliationOperation } from "../subagents/steering-reconciliation-contract.js"
 import type { StepContext } from "./step-context-builder.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION } from "./root-task-history-origin.js"
 
 type WebPrisma = {
   $connect(): Promise<void>; $disconnect(): Promise<void>
@@ -72,6 +89,9 @@ const DATABASE_NAME = "applymate_agent_brain_ci"
 const WAIT_TIMEOUT_MS = 8_000
 const BLOCKING_PROOF_TIMEOUT_MS = 3_500
 const ACCEPTANCE_APPLICATION = `history-consent-accept-${randomUUID()}`
+const EXPLICIT_OBJECTIVE_TERMINAL_OPTIONS = Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true,
+  maintainExplicitObjectiveDirectory: true, refreshExplicitObjectiveBuild: true } as const)
+const EXPLICIT_BOOTSTRAP_CONTINUATION_TOPIC = "agent.root-task-history.owner-build.bootstrap-continuation.v1"
 
 function disposableUrl(): string | null {
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
@@ -499,6 +519,179 @@ async function setMatchingHistoryObjective(fixture: Fixture): Promise<void> {
     await client.query("ROLLBACK").catch(() => undefined)
     throw error
   } finally { client.release() }
+}
+
+async function setExplicitObjectiveTurn(fixture: Fixture): Promise<void> {
+  const updated = await pool!.query(`UPDATE "agent_turns" SET "executionMode"='canonical_task_graph', "input"=$1::jsonb
+    WHERE "id"=$2 AND "sessionId"=$3 AND "userId"=$4 AND "rootTaskId"=$5`,
+  [JSON.stringify({ goal: "History consent integration", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }),
+    fixture.turnId, fixture.sessionId, fixture.userId, fixture.rootTaskId])
+  if (updated.rowCount !== 1) throw new Error("Explicit Objective Turn fixture did not persist")
+}
+
+async function appendExplicitObjectiveRootTurnStarted(fixture: Fixture) {
+  const store = createPgTurnEngineStore(pool! as never, undefined, {
+    terminalLocatorOptions: EXPLICIT_OBJECTIVE_TERMINAL_OPTIONS, objectiveHistoryBuildIntent: "explicit-v3",
+  })
+  const key = `turn:${fixture.turnId}:event:turn-started`
+  return store.appendEvent({ owner: turnOwner(fixture), id: key, itemId: null, type: "turn.started",
+    correlationId: fixture.turnId, causationId: null, idempotencyKey: key,
+    payload: { goal: "History consent integration", taskId: fixture.rootTaskId, rootTaskId: fixture.rootTaskId } })
+}
+
+async function findExplicitOwnerBuildJobId(fixture: Fixture, kind: "bootstrap" | "advance", generation?: string): Promise<string> {
+  const rows = await pool!.query<{ id: string }>(`SELECT intent."id" FROM "agent_outbox" AS intent
+    JOIN "agent_sessions" AS session ON session."id"=intent."aggregateId"
+    WHERE session."id"=$1 AND session."userId"=$2 AND intent."topic"=$3
+      AND intent."payload"->>'sourceSessionId'=$1 AND intent."payload"->>'sourceTurnId'=$4
+      AND intent."payload"->>'sourceRootTaskId'=$7 AND intent."payload"->>'kind'=$5
+      AND ($6::text IS NULL OR intent."payload"->>'expectedSourceGeneration'=$6)
+    ORDER BY intent."id" LIMIT 2`, [fixture.sessionId, fixture.userId,
+    ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC, fixture.turnId, kind, generation ?? null, fixture.rootTaskId])
+  if (rows.rowCount !== rows.rows.length || rows.rows.length !== 1
+    || !rows.rows[0]?.id.startsWith("agent-outbox-root-task-history-eligible-owner-build-")) {
+    throw new Error("Exact explicit Objective owner-build outbox identity is missing")
+  }
+  return rows.rows[0].id.slice("agent-outbox-".length)
+}
+
+async function readExplicitOwnerBuildBinding(fixture: Fixture, jobId: string): Promise<RootTaskHistoryEligibleOwnerBuildJobBinding> {
+  const client = await pool!.connect()
+  let committed = false
+  try {
+    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY")
+    const tenant = await client.query<{ owner: string }>("SELECT set_config('app.user_id',$1,true) AS owner", [fixture.userId])
+    if (tenant.rowCount !== 1 || tenant.rows.length !== 1 || tenant.rows[0]?.owner !== fixture.userId) {
+      throw new Error("Explicit Objective intent tenant readback is unavailable")
+    }
+    const intent = await readRootTaskHistoryEligibleOwnerBuildIntent(client, { userId: fixture.userId }, jobId)
+    await client.query("COMMIT"); committed = true
+    if (intent.status !== "exact" || intent.sessionId !== fixture.sessionId
+      || intent.binding.data.schemaVersion !== ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3) {
+      throw new Error("Exact explicit Objective owner-build intent readback is unavailable")
+    }
+    return intent.binding
+  } catch (error: unknown) {
+    if (!committed) await client.query("ROLLBACK").catch(() => undefined)
+    throw error
+  } finally { client.release() }
+}
+
+type ExplicitOwnerBuildDeliveryResult =
+  | Readonly<{ kind: "processed"; result: Awaited<ReturnType<typeof processRootTaskHistoryExplicitOwnerBuildJob>> }>
+  | Readonly<{ kind: "delayed" }>
+
+async function deliverExplicitOwnerBuildIntent(fixture: Fixture, binding: RootTaskHistoryEligibleOwnerBuildJobBinding,
+  attemptsStarted = 1): Promise<ExplicitOwnerBuildDeliveryResult> {
+  const token = `history-owner-build-${randomUUID()}`
+  const job = {
+    id: binding.id, name: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME,
+    queueName: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_V3_QUEUE_NAME, data: binding.data,
+    token, attemptsStarted, repeatJobKey: undefined,
+    extendLock: async (received: string) => received === token ? 1 : 0,
+    moveToDelayed: async () => undefined,
+  } as unknown as RootTaskHistoryOwnerBuildDelivery
+  const inspected = inspectRootTaskHistoryEligibleOwnerBuildDelivery(job, token, ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE)
+  if (inspected.jobId !== binding.id || inspected.userId !== fixture.userId) {
+    throw new Error("Explicit Objective owner-build delivery identity changed")
+  }
+  try {
+    return { kind: "processed", result: await processRootTaskHistoryExplicitOwnerBuildJob(pool!, job, token,
+      { sessionId: fixture.sessionId, binding }) }
+  } catch (error: unknown) {
+    if (error instanceof DelayedError) return { kind: "delayed" }
+    throw error
+  }
+}
+
+async function prepareExplicitObjectiveBuild(fixture: Fixture) {
+  await addCanonicalTaskGraph(fixture)
+  await setExplicitObjectiveTurn(fixture)
+  await setMatchingHistoryObjective(fixture)
+  await setConsent(fixture.userId, true, 0)
+  const started = await appendExplicitObjectiveRootTurnStarted(fixture)
+  const startWitness = await readChronologyWitness({ userId: fixture.userId, sessionId: fixture.sessionId,
+    turnId: fixture.turnId, rootTaskId: fixture.rootTaskId, boundary: "turn_start", boundaryEventId: started.id })
+  if (!startWitness) throw new Error("Native explicit Objective start witness is missing")
+  const bootstrapJobId = await findExplicitOwnerBuildJobId(fixture, "bootstrap")
+  const bootstrapBinding = await readExplicitOwnerBuildBinding(fixture, bootstrapJobId)
+  const bootstrapped = await deliverExplicitOwnerBuildIntent(fixture, bootstrapBinding)
+  if (bootstrapped.kind !== "processed" || bootstrapped.result.status !== "bootstrapped") {
+    throw new Error("Native explicit Objective bootstrap did not commit")
+  }
+  const advanceBinding = await readExplicitOwnerBuildBinding(fixture, bootstrapped.result.successorJobId)
+  if (advanceBinding.data.kind !== "advance" || advanceBinding.data.expectedSourceGeneration !== bootstrapped.result.sourceGeneration) {
+    throw new Error("Native explicit Objective bootstrap continuation is not generation-bound")
+  }
+  return { started, startWitness, bootstrapBinding, bootstrapped: bootstrapped.result, advanceBinding }
+}
+
+async function explicitOwnerBuildOutbox(fixture: Fixture) {
+  const rows = await pool!.query(`SELECT intent."id",intent."topic",intent."aggregateId",intent."idempotencyKey",intent."payload"
+    FROM "agent_outbox" AS intent JOIN "agent_sessions" AS session ON session."id"=intent."aggregateId"
+    WHERE session."id"=$1 AND session."userId"=$2 AND intent."topic"=ANY($3::text[])
+    ORDER BY intent."id"`, [fixture.sessionId, fixture.userId,
+    [ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC, EXPLICIT_BOOTSTRAP_CONTINUATION_TOPIC]])
+  return rows.rows
+}
+
+async function explicitObjectiveDurableState(fixture: Fixture) {
+  const result = await pool!.query(`SELECT
+    (SELECT jsonb_build_object('generation',generation."generation"::text,'consentVersion',generation."consentVersion")
+      FROM "agent_root_history_eligible_source_generations" AS generation
+      WHERE generation."userId"=$1 AND generation."semanticsVersion"=$2) AS generation,
+    (SELECT to_jsonb(checkpoint) FROM "agent_root_history_eligible_coverage_checkpoints" AS checkpoint
+      WHERE checkpoint."userId"=$1 AND checkpoint."semanticsVersion"=$2) AS producer,
+    (SELECT to_jsonb(checkpoint) FROM "agent_root_history_eligible_verifier_checkpoints" AS checkpoint
+      WHERE checkpoint."userId"=$1 AND checkpoint."semanticsVersion"=$2) AS verifier,
+    (SELECT to_jsonb(certificate) FROM "agent_root_history_eligible_coverage_certificates" AS certificate
+      WHERE certificate."userId"=$1 AND certificate."semanticsVersion"=$2) AS certificate,
+    COALESCE((SELECT jsonb_agg(to_jsonb(candidate) ORDER BY candidate."candidateId")
+      FROM "agent_root_history_eligible_candidates" AS candidate
+      WHERE candidate."userId"=$1 AND candidate."semanticsVersion"=$2 AND candidate."sessionId"=$3), '[]'::jsonb) AS candidates,
+    COALESCE((SELECT jsonb_agg(to_jsonb(run) ORDER BY run."sourceGeneration",run."scopeKey",run."sessionId",
+        run."oldestXid8",run."oldestTurnId" COLLATE "C",run."oldestTerminalEventId" COLLATE "C",run."oldestWitnessEventId" COLLATE "C")
+      FROM "agent_root_history_session_runs" AS run
+      WHERE run."userId"=$1 AND run."semanticsVersion"=$2 AND run."sessionId"=$3), '[]'::jsonb) AS runs,
+    (SELECT jsonb_build_object('status',turn."status",'finalResponse',turn."finalResponse")
+      FROM "agent_turns" AS turn WHERE turn."id"=$4 AND turn."sessionId"=$3 AND turn."userId"=$1) AS turn,
+    (SELECT jsonb_build_object('status',root."status",'result',root."result")
+      FROM "sub_agent_tasks" AS root WHERE root."id"=$5 AND root."sessionId"=$3 AND root."turnId"=$4) AS root,
+    COALESCE((SELECT jsonb_agg(to_jsonb(event) ORDER BY event."sequence") FROM "agent_events" AS event
+      WHERE event."sessionId"=$3 AND event."turnId"=$4), '[]'::jsonb) AS events,
+    COALESCE((SELECT jsonb_agg(to_jsonb(box) ORDER BY box."id") FROM "agent_outbox" AS box
+      WHERE box."aggregateId"=$3 AND box."topic"='agent.events'), '[]'::jsonb) AS eventOutbox`,
+  [fixture.userId, EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, fixture.sessionId, fixture.turnId, fixture.rootTaskId])
+  return result.rows[0]
+}
+
+async function prepareExplicitObjectiveTerminalInput(fixture: Fixture) {
+  const prepared = await prepareCompletedStep(fixture)
+  return {
+    owner: prepared.owner, response: JSON.stringify({ response: "Terminal history fixture" }), now: prepared.now,
+    stepId: fixture.stepId, finalItemId: `history-final-${fixture.turnId}`,
+    finalContent: { text: "Terminal history fixture" }, stepCount: 1, toolCallCount: 0,
+    usage: { inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0 },
+  }
+}
+
+function failExplicitOwnerBuildIntentInsert(base: Pick<Pool, "connect">): Pick<Pool, "connect"> {
+  return { async connect() {
+    const client = await base.connect()
+    const query = (...args: Parameters<PoolClient["query"]>) => {
+      const sql = typeof args[0] === "string" ? args[0] : ""
+      const values = Array.isArray(args[1]) ? args[1] : []
+      if (sql.startsWith('INSERT INTO "agent_outbox"') && values[1] === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC) {
+        throw new Error("fixture_explicit_owner_build_intent_write_unconfirmed")
+      }
+      return client.query(...args)
+    }
+    return new Proxy(client, { get(target, property) {
+      if (property === "query") return query
+      const value: unknown = Reflect.get(target, property, target)
+      return typeof value === "function" ? value.bind(target) : value
+    } })
+  } }
 }
 
 const BRANCH_SCOUT_VERIFICATION = {
@@ -1939,5 +2132,82 @@ describePg("root task history Session authorization PostgreSQL serialization", (
     } finally {
       await Promise.all([firstPool.end(), resumePool.end()])
     }
+  })
+
+  it("renews one native v3 advance after successful terminal invalidation and keeps the stale receipt inert", async () => {
+    const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    const prepared = await prepareExplicitObjectiveBuild(fixture)
+    expect(prepared.bootstrapped).toMatchObject({ status: "bootstrapped", sourceGeneration: "1", replayed: false })
+    expect(prepared.advanceBinding.data).toMatchObject({ kind: "advance", expectedSourceGeneration: "1",
+      sourceSessionId: sessionId, sourceTurnId: fixture.turnId, sourceRootTaskId: fixture.rootTaskId,
+      nativeStartEventId: prepared.started.id, startWitnessEventId: prepared.startWitness.eventId,
+      startWitnessXid8: prepared.startWitness.xid8 })
+
+    const afterBootstrap = await explicitOwnerBuildOutbox(fixture)
+    const bootstrapReplay = await deliverExplicitOwnerBuildIntent(fixture, prepared.bootstrapBinding, 2)
+    expect(bootstrapReplay).toMatchObject({ kind: "processed", result: { status: "bootstrapped", sourceGeneration: "1", replayed: true,
+      successorJobId: prepared.advanceBinding.id } })
+    expect(await explicitOwnerBuildOutbox(fixture)).toEqual(afterBootstrap)
+
+    expect(await deliverExplicitOwnerBuildIntent(fixture, prepared.advanceBinding)).toEqual({ kind: "delayed" })
+    expect((await explicitObjectiveDurableState(fixture)).producer).toMatchObject({ sourceGeneration: 1 })
+    const terminalInput = await prepareExplicitObjectiveTerminalInput(fixture)
+    const completed = await commitTurnTerminal(pool!, terminalInput, undefined, EXPLICIT_OBJECTIVE_TERMINAL_OPTIONS)
+    expect(completed.status).toBe("completed")
+    const terminal = completed.events.find(event => event.type === "turn.completed")
+    if (!terminal) throw new Error("Native explicit Objective terminal event is missing")
+    const terminalWitness = await readChronologyWitness({ userId, sessionId, turnId: fixture.turnId,
+      rootTaskId: fixture.rootTaskId, boundary: "root_terminal", boundaryEventId: terminal.id })
+    if (!terminalWitness) throw new Error("Native explicit Objective terminal witness is missing")
+    expect(BigInt(prepared.startWitness.xid8)).toBeLessThan(BigInt(terminalWitness.xid8))
+
+    const terminalState = await explicitObjectiveDurableState(fixture)
+    expect(terminalState.generation).toEqual({ generation: "2", consentVersion: prepared.bootstrapBinding.data.expectedConsentVersion })
+    expect(terminalState.turn).toMatchObject({ status: "completed" })
+    const replacementJobId = await findExplicitOwnerBuildJobId(fixture, "advance", "2")
+    const replacement = await readExplicitOwnerBuildBinding(fixture, replacementJobId)
+    expect(replacement.data).toMatchObject({ kind: "advance", expectedConsentVersion: prepared.bootstrapBinding.data.expectedConsentVersion,
+      expectedSourceGeneration: "2", sourceSessionId: sessionId, sourceTurnId: fixture.turnId,
+      sourceRootTaskId: fixture.rootTaskId, nativeStartEventId: prepared.started.id,
+      startWitnessEventId: prepared.startWitness.eventId, startWitnessXid8: prepared.startWitness.xid8 })
+    expect(replacement.id).not.toBe(prepared.advanceBinding.id)
+    const outboxAfterTerminal = await explicitOwnerBuildOutbox(fixture)
+    expect(outboxAfterTerminal.filter(row => row.topic === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC)).toHaveLength(3)
+    expect(outboxAfterTerminal.filter(row => row.topic === EXPLICIT_BOOTSTRAP_CONTINUATION_TOPIC)).toHaveLength(1)
+
+    const beforeStale = await explicitObjectiveDurableState(fixture)
+    const stale = await deliverExplicitOwnerBuildIntent(fixture, prepared.advanceBinding, 2)
+    expect(stale).toEqual({ kind: "processed", result: { status: "unavailable" } })
+    expect(await explicitObjectiveDurableState(fixture)).toEqual(beforeStale)
+    expect(await explicitOwnerBuildOutbox(fixture)).toEqual(outboxAfterTerminal)
+
+    expect(await deliverExplicitOwnerBuildIntent(fixture, replacement)).toEqual({ kind: "delayed" })
+    const resumed = await explicitObjectiveDurableState(fixture)
+    expect(resumed.generation).toEqual(terminalState.generation)
+    expect(resumed.producer).toMatchObject({ sourceGeneration: 2 })
+    const beforeTerminalReplay = await explicitObjectiveDurableState(fixture)
+    const terminalReplay = await commitTurnTerminal(pool!, terminalInput, undefined, EXPLICIT_OBJECTIVE_TERMINAL_OPTIONS)
+    expect(terminalReplay.status).toBe("completed")
+    expect(terminalReplay.events.map(event => event.id)).toEqual(completed.events.map(event => event.id))
+    expect(await explicitObjectiveDurableState(fixture)).toEqual(beforeTerminalReplay)
+    expect(await explicitOwnerBuildOutbox(fixture)).toEqual(outboxAfterTerminal)
+  })
+
+  it("rolls back terminal history and generation when its exact v3 refresh write cannot be confirmed", async () => {
+    const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    const prepared = await prepareExplicitObjectiveBuild(fixture)
+    const terminalInput = await prepareExplicitObjectiveTerminalInput(fixture)
+    const before = await explicitObjectiveDurableState(fixture), outboxBefore = await explicitOwnerBuildOutbox(fixture)
+    await expect(commitTurnTerminal(failExplicitOwnerBuildIntentInsert(pool!) as never, terminalInput, undefined,
+      EXPLICIT_OBJECTIVE_TERMINAL_OPTIONS)).rejects.toThrow("fixture_explicit_owner_build_intent_write_unconfirmed")
+    expect(await explicitObjectiveDurableState(fixture)).toEqual(before)
+    expect(await explicitOwnerBuildOutbox(fixture)).toEqual(outboxBefore)
+    expect(before.generation).toEqual({ generation: "1", consentVersion: prepared.bootstrapBinding.data.expectedConsentVersion })
+    expect(before.turn).toMatchObject({ status: "in_progress", finalResponse: null })
+    expect(before.root).toMatchObject({ status: "running" })
+    const terminalEvents = await pool!.query<{ count: string }>(`SELECT COUNT(*)::text AS count FROM "agent_events"
+      WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3 AND "type"='turn.completed'`,
+    [fixture.sessionId, fixture.turnId, fixture.rootTaskId])
+    expect(terminalEvents.rows[0]?.count).toBe("0")
   })
 })
