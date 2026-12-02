@@ -2589,6 +2589,46 @@ function compactTurnProgressDiagnostics(progress: string, maxCharacters = 1_600)
   return boundedDiagnostic(JSON.stringify(snapshot), maxCharacters)
 }
 
+const scoutRestartWorkerPrefix = "P3_SCOUT_RESTART_CHECKPOINT "
+const scoutRestartWaitObservations = [
+  "receipt_absent", "receipt_other", "scope_mismatch", "inline_ready", "archive_absent", "archive_timed_out", "archive_ready", "archive_other",
+]
+const scoutRestartWorkerCheckpoints = new Set([
+  "expired_scout_attempt_recovered", "scout_attempt_two_claimed", "scout_attempt_two_completed", "root_model_entered",
+  "root_scout_projection_completed", "root_analyst_replan_requested", "root_current_analyst_dependency", "root_analyst_wait_requested",
+  ...scoutRestartWaitObservations.flatMap(stage => ["scout_wait_" + stage, "analyst_wait_" + stage]),
+  ...["scout_projection_incomplete", "completed_wait_projection_missing", "replan_tool_missing", "analyst_plan_receipt_missing",
+    "analyst_plan_target_missing", "analyst_plan_target_mismatch", "analyst_wait_tool_missing", "analyst_task_missing",
+    "analyst_wait_receipt_invalid", "analyst_verification_missing", "final_graph_incomplete", "other"].map(reason => "root_failure_" + reason),
+])
+const scoutRestartParentCheckpoints = new Set([
+  "waiting_for_root_suspension", "root_wait_suspended", "parent_worker_killed", "waiting_for_first_attempt_history",
+  "first_attempt_history_verified", "first_scout_attempt_killed", "waiting_for_scout_recovery",
+  "scout_attempt_two_history_verified", "waiting_for_root_completion", "original_root_completed", "cleanup_started",
+])
+
+function createScoutHistoryCheckpoints(emit: (line: string) => void) {
+  const reported = new Set<string>()
+  let collecting = true
+  const report = (source: "fixture" | "before_scout_kill" | "after_scout_kill", stage: string) => {
+    const key = source + " " + stage
+    if (!collecting || reported.has(key)) return
+    reported.add(key)
+    emit("Scout restart checkpoint " + key)
+  }
+  return {
+    fixture(stage: string) {
+      if (scoutRestartParentCheckpoints.has(stage)) report("fixture", stage)
+    },
+    worker(source: "before_scout_kill" | "after_scout_kill", line: string) {
+      if (!line.startsWith(scoutRestartWorkerPrefix)) return
+      const stage = line.slice(scoutRestartWorkerPrefix.length)
+      if (scoutRestartWorkerCheckpoints.has(stage)) report(source, stage)
+    },
+    close() { collecting = false },
+  }
+}
+
 const SCOUT_HISTORY_ROOT_FAILURE_STAGES = new Set([
   "not_started", "second_worker_ready", "history_resumed", "parent_model_failed", "restored_final_graph",
 ])
@@ -6024,6 +6064,7 @@ function startTaskGraphRestartWorker(
     | "correction-writer-worker-one" | "correction-writer-worker-two" | "worker2-input-guard-self-test",
   value: Record<string, unknown>,
   envOverrides: Record<string, string> = {},
+  onLine?: (line: string) => void,
 ): ProcessFixtureChild {
   const child = spawn(process.execPath, ["--import", "tsx", processRestartFixturePath, mode, JSON.stringify(value)], {
     cwd: processRestartWorkerCwd,
@@ -6050,7 +6091,9 @@ function startTaskGraphRestartWorker(
     stdout += chunk
     const lines = stdout.split("\n")
     stdout = lines.pop() ?? ""
-    child.output.push(...lines.map(line => line.trim()).filter(Boolean))
+    const complete = lines.map(line => line.trim()).filter(Boolean)
+    child.output.push(...complete)
+    if (onLine) complete.forEach(onLine)
   })
   child.stderr?.on("data", (chunk: string) => {
     stderr += chunk
@@ -8365,6 +8408,31 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     })
     expect(JSON.stringify(projected)).not.toContain(privateText)
     expect(JSON.stringify(projected)).not.toContain("untrusted-private-call-id")
+  })
+
+  it("reports closed Scout milestones live and never turns payloads or cleanup activity into recovery proof", () => {
+    const lines: string[] = []
+    const checkpoint = createScoutHistoryCheckpoints(line => lines.push(line))
+    checkpoint.fixture("root_wait_suspended")
+    checkpoint.fixture("private-tenant")
+    checkpoint.worker("before_scout_kill", "P3_SCOUT_RESTART_CHECKPOINT scout_wait_archive_timed_out")
+    checkpoint.worker("before_scout_kill", "P3_SCOUT_RESTART_CHECKPOINT scout_wait_archive_timed_out")
+    checkpoint.worker("after_scout_kill", "P3_DISCOVERY_CHILD_SETTLED private-task scout completed")
+    checkpoint.worker("after_scout_kill", "P3_SCOUT_RESTART_CHECKPOINT scout_attempt_two_completed private-id")
+    checkpoint.worker("after_scout_kill", "P3_SCOUT_RESTART_CHECKPOINT scout_attempt_two_completed")
+    checkpoint.worker("after_scout_kill", "P3_SCOUT_RESTART_CHECKPOINT analyst_wait_inline_ready")
+    checkpoint.worker("after_scout_kill", "P3_SCOUT_RESTART_CHECKPOINT root_failure_analyst_wait_receipt_invalid")
+    checkpoint.fixture("cleanup_started")
+    checkpoint.close()
+    checkpoint.worker("after_scout_kill", "P3_SCOUT_RESTART_CHECKPOINT root_current_analyst_dependency")
+    expect(lines).toEqual([
+      "Scout restart checkpoint fixture root_wait_suspended",
+      "Scout restart checkpoint before_scout_kill scout_wait_archive_timed_out",
+      "Scout restart checkpoint after_scout_kill scout_attempt_two_completed",
+      "Scout restart checkpoint after_scout_kill analyst_wait_inline_ready",
+      "Scout restart checkpoint after_scout_kill root_failure_analyst_wait_receipt_invalid",
+      "Scout restart checkpoint fixture cleanup_started",
+    ])
   })
 
   it("puts the Scout restart root failure witness before bounded progress without leaking payloads", () => {
@@ -15934,6 +16002,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     turnQueueName = TURN_QUEUE_NAME
     childQueueName = subagentQueue.SUBAGENT_QUEUE_NAME
     const value = scoutHistoryRestartOwner
+    const checkpoints = createScoutHistoryCheckpoints(line => console.info(line))
     const jobId = fixtureJobId(value.suffix)
     const paddingJobId = fixtureJobId(value.suffix, 1)
     const restartWorkerEnv = { BULLMQ_STALLED_INTERVAL_MS: "30000" }
@@ -16460,6 +16529,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         VALUES ($1, $2, 'Restart Fixture Labs', 'Software Engineer', 'Dublin', 'saved', 'https://jobs.example.invalid/restart-scout-history', 'Read the oversized fixture discovery result', 'greenhouse', CURRENT_TIMESTAMP)`, [
         jobId, value.userId,
       ])
+      checkpoints.fixture("waiting_for_root_suspension")
       workerOne = startTaskGraphRestartWorker("park-discovery", { ...value, jobId }, restartWorkerEnv)
       await waitForProcessLine(workerOne, "P3_DISCOVERY_PARENT_SUSPENDED ", 45_000)
       const turn = await pool!.query<{ status: string; rootTaskId: string | null }>(
@@ -16476,6 +16546,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(scout.rows).toHaveLength(1)
       expect(scout.rows[0]?.status).toBe("queued")
       scoutTaskIdForCleanup = scout.rows[0]!.id
+      checkpoints.fixture("root_wait_suspended")
       const dispatch = await waitForOwnedScoutDispatch(scoutTaskIdForCleanup, rootTaskId!)
       const firstExit = waitForProcessExit(workerOne)
       await noteExactBaseOwnerTurnAtCrash(workerOne)
@@ -16485,9 +16556,12 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(workerOne.signalCode).toBe("SIGKILL")
       expect(dispatch.attemptCount).toBeGreaterThan(0)
 
+      checkpoints.fixture("parent_worker_killed")
+      checkpoints.fixture("waiting_for_first_attempt_history")
       workerTwo = startTaskGraphRestartWorker("resume-discovery", {
         ...value, jobId, paddingJobId, scoutHistoryWitness: true, pauseScoutHistoryBeforeNextStep: true,
-      }, restartWorkerEnv)
+        rootTaskId, scoutTaskId: scoutTaskIdForCleanup,
+      }, restartWorkerEnv, line => checkpoints.worker("before_scout_kill", line))
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
       let committedLine: string
       try {
@@ -16517,16 +16591,20 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(activeScout.rows[0]!.leaseExpiresAt!.getTime()).toBeGreaterThan(Date.now())
 
       await noteExactScoutAtCrash(workerTwo, rootTaskId!)
+      checkpoints.fixture("first_attempt_history_verified")
       await killProcessFixture(workerTwo)
       expect(workerTwo.signalCode).toBe("SIGKILL")
+      checkpoints.fixture("first_scout_attempt_killed")
       for (const event of processDiscoveryTurnWorkerDiagnostics(workerTwo, undefined)) {
         if (event.event === "active" && typeof event.generation === "number") {
           noteFixtureSigkillTurnJob(workerTwo, turnQueueName!, turnDispatch.turnJobId(value.turnId, event.generation))
         }
       }
+      checkpoints.fixture("waiting_for_scout_recovery")
       workerThree = startTaskGraphRestartWorker("resume-discovery", {
         ...value, jobId, paddingJobId, scoutHistoryWitness: true, historyReference: before.reference,
-      }, restartWorkerEnv)
+        rootTaskId, scoutTaskId: scoutTaskIdForCleanup,
+      }, restartWorkerEnv, line => checkpoints.worker("after_scout_kill", line))
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
       let resumedLine: string
       try {
@@ -16542,6 +16620,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const resumed = record(JSON.parse(resumedLine.slice("P3_DISCOVERY_SCOUT_HISTORY_RESUMED ".length)))
       expect(resumed).toMatchObject({ attempt: 2, compactContext: true, rawHistoryAbsent: true })
       expect(typeof resumed?.modelMessageBytes === "number" && resumed.modelMessageBytes < 64 * 1024).toBe(true)
+      checkpoints.fixture("scout_attempt_two_history_verified")
+      checkpoints.fixture("waiting_for_root_completion")
       try {
         await waitForTurnStatus(pool!, value.turnId, "completed", 90_000,
           DISCOVERY_RESTART_WAIT_CALL_ID, [DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID])
@@ -16628,7 +16708,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(turnResult.rows[0]?.status).toBe("completed")
       if (!finalResponse || !rootTaskId) throw new Error("Scout history restart final proof was missing")
       await expectGroundedTaskGraphFinalCopies(pool!, value, rootTaskId, finalResponse, "p3-process-restart-discovery-shortlist-ready")
+      checkpoints.fixture("original_root_completed")
     } finally {
+      checkpoints.fixture("cleanup_started")
+      checkpoints.close()
       const cleanupProblems: string[] = []
       try {
         for (const child of [workerOne, workerTwo]) {
