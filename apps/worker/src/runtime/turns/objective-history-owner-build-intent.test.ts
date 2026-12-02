@@ -1,0 +1,317 @@
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, ROOT_TASK_HISTORY_CHRONOLOGY_LOCK_NAMESPACE } from "@jobcopilot/shared"
+import type pg from "pg"
+import { describe, expect, it, vi } from "vitest"
+import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC as INTENT_TOPIC } from "../../queue/root-task-history-eligible-owner-build-intent.js"
+import { bindRootTaskHistoryEligibleOwnerBuildJob } from "../../queue/root-task-history-eligible-owner-build-job.js"
+import type { TurnExecutionOwnerFence } from "../execution-owner.js"
+import { SESSION_WORK_ADMISSION } from "../session-gate.js"
+import { createPgTurnEngineStore } from "./turn-engine-store.js"
+import type { TurnEngineEventInput } from "./turn-engine-types.js"
+
+const owner: TurnExecutionOwnerFence = { kind: "turn", userId: "user-1", sessionId: "session-1", turnId: "turn-1",
+  taskId: "root-1", rootTaskId: "root-1", ownerId: "worker-1", leaseVersion: 3, leaseExpiresAt: new Date("2026-12-01T00:01:00Z") }
+const highGeneration = "9007199254740993"
+const savepoint = "objective_history_owner_build_intent"
+type Row = Record<string, unknown>
+type Packet = { command: string; rows: Row[]; rowCount: number }
+const packet = (command: string, rows: Row[] = [], rowCount = rows.length): Packet => ({ command, rows, rowCount })
+type Settings = {
+  source?: string
+  sessionOwner?: string
+  root?: string
+  rootInterrupted?: boolean
+  sessionStatus?: string
+  unresolvedPause?: boolean
+  executionMode?: string
+  planningIntent?: unknown
+  liveLease?: boolean
+  sameTransactionTenant?: string
+  consentEnabled?: boolean
+  consentEpoch?: unknown
+  generation?: unknown
+  generationFailure?: Error
+  generationAmbiguous?: boolean
+  writeFailure?: Error
+  rollbackUnconfirmed?: boolean
+  rollbackReleaseUnconfirmed?: boolean
+  consentLockFailure?: Error
+}
+function startEvent(fence = owner, id = "first-native-start"): TurnEngineEventInput {
+  return { owner: fence, id, type: "turn.started", itemId: null, correlationId: fence.turnId, causationId: null,
+    idempotencyKey: `turn:${fence.turnId}:event:turn-started`, payload: { goal: "Plan", taskId: fence.taskId, rootTaskId: fence.rootTaskId } }
+}
+
+function database(settings: Settings = {}) {
+  const events = new Map<string, Row>(), outbox = new Map<string, Row>()
+  const trace: string[] = []
+  let sequence = 0, currentOwner = owner, tenant = ""
+  const snapshot = () => ({ events: new Map(events), outbox: new Map(outbox), sequence })
+  let initial = snapshot()
+  const savepoints: Array<ReturnType<typeof snapshot> & { name: string; rolledBack?: boolean }> = []
+  const restore = (saved: ReturnType<typeof snapshot>) => {
+    events.clear(); outbox.clear()
+    for (const [k,v] of saved.events) events.set(k,v)
+    for (const [k,v] of saved.outbox) outbox.set(k,v)
+    sequence = saved.sequence
+  }
+  const exactConsent = () => ({ id: currentOwner.userId, agentTaskHistoryMemoryEnabled: settings.consentEnabled ?? true,
+    agentTaskHistoryMemoryConsentVersion: settings.consentEpoch ?? 8 })
+  const record = (stage: string, result = packet("SELECT")) => { trace.push(stage); return result }
+  const query = vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+    if (sql === "BEGIN") {
+      initial = snapshot()
+      return record("begin", packet("BEGIN"))
+    }
+    if (sql === "COMMIT") return record("commit", packet("COMMIT"))
+    if (sql === "ROLLBACK") {
+      restore(initial)
+      savepoints.length = 0
+      return record("rollback", packet("ROLLBACK"))
+    }
+    const savepointCommand = /^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT) (\w+)$/.exec(sql)
+    if (savepointCommand) {
+      const [, command, name] = savepointCommand
+      if (command === "SAVEPOINT") {
+        savepoints.push({ ...snapshot(), name: name! })
+        return record("save:" + name, packet("SAVEPOINT"))
+      }
+      const saved = savepoints.at(-1)
+      if (!saved || saved.name !== name) throw new Error("unexpected savepoint")
+      if (command === "ROLLBACK TO SAVEPOINT") {
+        if (settings.rollbackUnconfirmed && name === savepoint) return record("unconfirmed-rollback", packet("UNKNOWN"))
+        restore(saved)
+        saved.rolledBack = true
+        return record("undo:" + name, packet("ROLLBACK"))
+      }
+      if (settings.rollbackReleaseUnconfirmed && saved.rolledBack && name === savepoint)
+        return record("unconfirmed-release", packet("UNKNOWN"))
+      savepoints.pop()
+      return record("release:" + name, packet("RELEASE"))
+    }
+    if (sql.includes("set_config")) {
+      expect(values).toEqual(["app.user_id", currentOwner.userId])
+      tenant = settings.sameTransactionTenant ?? currentOwner.userId
+      return record("tenant")
+    }
+    if (sql.includes("pg_advisory_xact_lock")) {
+      if (sql.includes("applymate:agent-task-history-memory:")) {
+        expect(values).toEqual([currentOwner.userId])
+        if (settings.consentLockFailure) throw settings.consentLockFailure
+        return record("consent-lock", packet("SELECT", [{}]))
+      }
+      expect(values).toEqual([ROOT_TASK_HISTORY_CHRONOLOGY_LOCK_NAMESPACE, currentOwner.userId])
+      return record("chronology", packet("SELECT", [{}]))
+    }
+    if (sql.includes("pg_current_xact_id")) return record("xid", packet("SELECT", [{ xid8: "701" }]))
+    if (sql.includes('FROM "agent_sessions" AS session') && sql.includes("FOR SHARE OF session"))
+      return record("intent-session-lock", packet("SELECT", [{ id: currentOwner.sessionId, userId: currentOwner.userId }]))
+    if (sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")) {
+      expect(values).toEqual([currentOwner.sessionId, currentOwner.userId])
+      return record("native-session-lock", packet("SELECT", [{ id: currentOwner.sessionId }]))
+    }
+    if (sql.includes('SELECT turn."id"')) {
+      expect(values).toEqual([currentOwner.userId, currentOwner.ownerId, currentOwner.leaseVersion,
+        currentOwner.taskId, currentOwner.turnId, currentOwner.sessionId])
+      return record("native-turn-lock", packet("SELECT", settings.liveLease === false ? [] : [{ id: currentOwner.turnId }]))
+    }
+    if (sql.includes('SELECT profile."id"')) {
+      expect(values).toEqual([currentOwner.sessionId, currentOwner.userId, currentOwner.turnId, currentOwner.userId,
+        currentOwner.ownerId, currentOwner.leaseVersion, currentOwner.taskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)])
+      for (const clause of [
+        'turn."source"=\'user\'', 'turn."executionMode"=\'canonical_task_graph\'', 'turn."input"->\'intent\'=$8::jsonb',
+        'session."userId"=turn."userId"', 'turn."rootTaskId"=$7', 'turn."leaseOwnerId" = $5', 'turn."leaseVersion" = $6',
+        'turn."sessionId"=$1 AND turn."userId"=$2 AND turn."id"=$3', 'turn."leaseExpiresAt" > clock_timestamp()',
+        'root."id"=turn."rootTaskId" AND root."rootTaskId"=root."id"', 'root."sessionId"=session."id" AND root."turnId"=turn."id"',
+        'root."interruptRequestedAt" IS NULL', "FOR SHARE OF root", SESSION_WORK_ADMISSION,
+        "current_setting('app.user_id', true)", "current_setting('transaction_isolation')='read committed'",
+      ]) expect(sql).toContain(clause)
+      const admitted = (settings.source ?? "user") === "user" && (settings.executionMode ?? "canonical_task_graph") === "canonical_task_graph"
+        && (settings.sessionOwner ?? currentOwner.userId) === currentOwner.userId && (settings.root ?? currentOwner.rootTaskId) === currentOwner.rootTaskId
+        && tenant === currentOwner.userId && JSON.stringify(settings.planningIntent ?? OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT) === values[7]
+        && (settings.sessionStatus ?? "running") === "running" && !settings.unresolvedPause && !settings.rootInterrupted
+      return record("objective-consent", packet("SELECT", admitted ? [exactConsent()] : []))
+    }
+    if (sql.includes('FROM "agent_root_history_eligible_source_generations"')) {
+      expect(values).toEqual([currentOwner.userId, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION])
+      if (settings.generationFailure) throw settings.generationFailure
+      return record("generation", packet("SELECT", settings.generation === undefined ? [] : [{
+        userId: currentOwner.userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, generation: settings.generation,
+      }], settings.generationAmbiguous ? 2 : undefined))
+    }
+    if (sql.includes('AS "userId", current_setting(\'transaction_isolation\')')) {
+      return record("intent-tenant", packet("SELECT", [{ userId: tenant, isolation: "read committed" }]))
+    }
+    if (sql.includes('FROM "User"')) return record("intent-consent", packet("SELECT", [exactConsent()]))
+    if (sql.includes('FROM "agent_outbox" AS intent')) {
+      const row = outbox.get(String(values[0]))
+      if (settings.writeFailure) throw settings.writeFailure
+      return record("intent-readback", packet("SELECT", row ? [{ ...row, published: false, userId: tenant }] : []))
+    }
+    if (sql.includes('FROM "agent_events"')) {
+      const row = [...events.values()].find(event => sql.includes('WHERE "id"=$1 AND "sessionId"=$2')
+        ? event.id === values[0] && event.sessionId === values[1] && event.turnId === values[2] && event.taskId === values[3]
+        : event.idempotencyKey === values[0] || event.id === values[1] || event.idempotencyKey === values[1])
+      return packet("SELECT", row ? [row] : [])
+    }
+    if (sql.includes('FROM "agent_outbox"')) {
+      const row = [...outbox.values()].find(entry => entry.idempotencyKey === values[0] || entry.id === values[1])
+      return packet("SELECT", row ? [row] : [])
+    }
+    if (sql.includes('UPDATE "agent_sessions"')) return packet("UPDATE", [{ eventSequence: String(++sequence) }])
+    if (sql.includes('INSERT INTO "agent_events"')) {
+      let event: Row
+      if (/VALUES\s*\(\$1,\s*\$2,\s*\$3,\s*NULL,\s*\$4,\s*\$5,\s*\$6,\s*'orchestrator'/.test(sql)) {
+        const [id, sessionId, turnId, taskId, sequence, type, causationId, idempotencyKey, payload] = values
+        event = { id, sessionId, turnId, taskId, sequence, type, actor: "orchestrator", itemId: null,
+          correlationId: taskId, causationId, idempotencyKey, payload: JSON.parse(String(payload)) }
+      } else {
+        const [id, sessionId, turnId, itemId, taskId, sequence, type, actor, correlationId, causationId, idempotencyKey, payload] = values
+        event = { id, sessionId, turnId, itemId, taskId, sequence, type, actor, correlationId, causationId, idempotencyKey, payload: JSON.parse(String(payload)) }
+      }
+      expect(events.has(String(event.idempotencyKey))).toBe(false)
+      events.set(String(event.idempotencyKey), event)
+      return record(event.type === "turn.started" ? "native-start" : "native-witness", packet("INSERT", [], 1))
+    }
+    if (sql.includes('INSERT INTO "agent_outbox"')) {
+      const [id, topic, aggregateId, idempotencyKey, payload] = values.length === 5 ? values : [values[0], "agent.events", ...values.slice(1)]
+      const key = String(id), optional = topic === INTENT_TOPIC
+      if (sql.includes("ON CONFLICT") && outbox.has(key)) return packet("INSERT")
+      outbox.set(key, { id, topic, aggregateId, idempotencyKey, payload: JSON.parse(String(payload)) })
+      return optional ? record("intent-write", packet("INSERT", [{ id }])) : packet("INSERT", [], 1)
+    }
+    throw new Error("unexpected Objective history fixture query")
+  })
+  const client = { query, release: vi.fn() } as unknown as pg.PoolClient
+  const pool = { connect: vi.fn(async () => client) } as Pick<pg.Pool, "connect">
+  const append = (enabled?: true, input = startEvent(), nativeWriter = enabled === true) => {
+    if (input.owner.kind !== "turn") throw new Error("expected a root turn fixture")
+    currentOwner = input.owner
+    return createPgTurnEngineStore(pool, undefined, {
+      objectiveHistoryBuildIntent: enabled,
+      ...(nativeWriter ? { terminalLocatorOptions: { persistTerminalLocator: true, maintainEligibleDirectory: true } } : {}),
+    }).appendEvent(input)
+  }
+  const intents = () => [...outbox.values()].filter(row => row.topic === INTENT_TOPIC)
+  return { events, intents, trace, append }
+}
+
+describe("first native Objective start build intent", () => {
+  it("uses the same transaction and stages one bootstrap after the persisted start and witness", async () => {
+    const db = database()
+    await expect(db.append(true)).resolves.toEqual({ id: "first-native-start" })
+    const job = bindRootTaskHistoryEligibleOwnerBuildJob({ userId: owner.userId }, { kind: "bootstrap", expectedConsentVersion: 8 })
+    expect(db.intents()).toEqual([expect.objectContaining({ id: "agent-outbox-" + job.id, aggregateId: owner.sessionId, payload: job.data })])
+    const order = ["begin", "tenant", "chronology", "consent-lock", "native-session-lock", "native-turn-lock",
+      "native-start", "native-witness", "objective-consent", "generation", "intent-session-lock", "intent-write", "intent-readback", "commit"]
+    const observed = order.map(stage => db.trace.indexOf(stage))
+    expect(observed.every((index, i) => index >= 0 && (i === 0 || index > observed[i - 1]!))).toBe(true)
+  })
+
+  it("does not retarget a replay after bootstrap and lets a later fresh start request exact advance", async () => {
+    const settings: Settings = {}
+    const db = database(settings)
+    await db.append(true)
+    settings.generation = highGeneration
+    db.trace.length = 0
+
+    await expect(db.append(true, startEvent(owner, "replayed-start"))).resolves.toEqual({ id: "first-native-start" })
+    expect(db.trace).not.toContain("objective-consent")
+    expect(db.trace).not.toContain("generation")
+    expect(db.trace).not.toContain("intent-write")
+    expect(db.intents()).toHaveLength(1)
+
+    const later = { ...owner, turnId: "turn-2", taskId: "root-2", rootTaskId: "root-2" }
+    await expect(db.append(true, startEvent(later, "later-native-start"))).resolves.toEqual({ id: "later-native-start" })
+    const job = bindRootTaskHistoryEligibleOwnerBuildJob({ userId: owner.userId },
+      { kind: "advance", expectedConsentVersion: 8, expectedSourceGeneration: highGeneration })
+    expect(db.intents()).toHaveLength(2)
+    expect(db.intents()[1]).toMatchObject({ id: "agent-outbox-" + job.id, aggregateId: owner.sessionId, payload: job.data })
+  })
+
+  it("preserves the native start and witness when the trigger is disabled or the key is ordinary", async () => {
+    const disabled = database()
+    await expect(disabled.append()).resolves.toEqual({ id: "first-native-start" })
+    expect(disabled.trace).not.toContain("consent-lock")
+    expect(disabled.trace).not.toContain("generation")
+    expect(disabled.trace).toContain("native-witness")
+    const ordinary = database()
+    await expect(ordinary.append(true, { ...startEvent(), idempotencyKey: "other-start" })).resolves.toEqual({ id: "first-native-start" })
+    expect(ordinary.trace).not.toContain("consent-lock")
+    expect(ordinary.intents()).toEqual([])
+  })
+
+  it.each<Settings>([{ sessionStatus: "paused" }, { unresolvedPause: true }, { rootInterrupted: true }])(
+    "keeps the normal native start while denying new work under %j", async settings => {
+      const db = database(settings)
+      await expect(db.append(true)).resolves.toEqual({ id: "first-native-start" })
+      expect(db.trace).toContain("objective-consent")
+      expect(db.trace).not.toContain("generation")
+      expect(db.trace.slice(-3)).toEqual(["undo:" + savepoint, "release:" + savepoint, "commit"])
+      expect(db.events.size).toBe(2)
+      expect(db.intents()).toEqual([])
+    },
+  )
+
+  it("does not start optional work without the native terminal writer", async () => {
+    const db = database()
+    await expect(db.append(true, startEvent(), false)).resolves.toEqual({ id: "first-native-start" })
+    expect(db.trace).not.toContain("consent-lock")
+    expect(db.trace).toContain("native-witness")
+    expect(db.intents()).toEqual([])
+  })
+
+  it.each<Settings>([
+    { source: "automation" }, { executionMode: "legacy" }, { sessionOwner: "other-user" }, { root: "other-root" },
+    { sameTransactionTenant: "other-user" }, { consentEnabled: false }, { consentEpoch: "8" }, { consentEpoch: -1 },
+    { planningIntent: { kind: "selected_job_batch_preparation", version: 1 } },
+    { planningIntent: { kind: "objective_task_graph_execution", version: 1, generation: "1" } },
+  ])("rejects a wrong persisted Objective or current consent before checking generation (%j)", async settings => {
+    const db = database(settings)
+    await expect(db.append(true)).resolves.toEqual({ id: "first-native-start" })
+    expect(db.trace).not.toContain("generation")
+    expect(db.trace).toContain("undo:" + savepoint)
+    expect(db.trace.at(-1)).toBe("commit")
+    expect(db.intents()).toEqual([])
+  })
+
+  it("rejects a lost native lease before any native or optional write", async () => {
+    const db = database({ liveLease: false })
+    await expect(db.append(true)).rejects.toThrow("turn turn-1")
+    expect(db.trace).not.toContain("objective-consent")
+    expect(db.events.size).toBe(0)
+    expect(db.intents()).toEqual([])
+    expect(db.trace.at(-1)).toBe("rollback")
+  })
+
+  it.each<Settings>([
+    { generationFailure: new Error("permission denied") }, { generationAmbiguous: true }, { generation: "01" },
+    { consentLockFailure: new Error("consent lock I/O") },
+  ])("keeps unavailable database proof out of bootstrap while preserving the start (%j)", async settings => {
+    const db = database(settings)
+    await expect(db.append(true)).resolves.toEqual({ id: "first-native-start" })
+    expect(db.trace).toContain("undo:" + savepoint)
+    expect(db.intents()).toEqual([])
+    expect(db.trace.at(-1)).toBe("commit")
+  })
+
+  it("keeps the normal start after a confirmed rollback of the optional write", async () => {
+    const db = database({ writeFailure: new Error("intent read-back failed") })
+    await expect(db.append(true)).resolves.toEqual({ id: "first-native-start" })
+    expect(db.trace).toContain("intent-write")
+    expect(db.trace.slice(-3)).toEqual(["undo:" + savepoint, "release:" + savepoint, "commit"])
+    expect(db.intents()).toEqual([])
+    expect(db.events.size).toBe(2)
+  })
+
+  it.each<Settings>([{ rollbackUnconfirmed: true }, { rollbackReleaseUnconfirmed: true }])(
+    "rolls back the primary start if the optional rollback cannot be proved", async fault => {
+      const db = database({ writeFailure: new Error("optional effect failed"), ...fault })
+      await expect(db.append(true)).rejects.toMatchObject({ code: "persistence_conflict" })
+      expect(db.trace).not.toContain("commit")
+      expect(db.trace.at(-1)).toBe("rollback")
+      expect(db.intents()).toEqual([])
+      expect(db.events.size).toBe(0)
+    },
+  )
+})

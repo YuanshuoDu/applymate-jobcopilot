@@ -200,3 +200,14 @@ export async function verifyLockedRootTaskHistoryEligibleOwnerBuildIntent(client
   return current.status === "exact" && current.binding.name === binding.name && current.binding.queueName === binding.queueName
     && samePayload(binding.data, current.binding.data)
 }
+
+/** Hold the shared owner fences before a relay locks and rechecks its exact outbox row. */
+export async function authorizeRootTaskHistoryEligibleOwnerBuildPublication(client: Queryable, scope: TenantScope,
+  expected: Readonly<{ sessionId: string; binding: BuildBinding }>): Promise<boolean> {
+  if (!expected || !canonicalId(expected.sessionId) || !expected.binding) return false
+  if (!scope || typeof scope !== "object" || Reflect.ownKeys(scope).length !== 1) return false
+  const prototype = Object.getPrototypeOf(scope), owner = Object.getOwnPropertyDescriptor(scope, "userId")
+  if ((prototype !== Object.prototype && prototype !== null) || owner?.enumerable !== true
+    || !canonicalId(owner.value) || owner.value !== expected.binding.data.userId) return false
+  return await currentTenant(client, owner.value) && await approvedSession(client, expected.binding, expected.sessionId)
+}
