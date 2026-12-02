@@ -114,6 +114,15 @@ function diagnosticMachineErrorCode(value: unknown): string | null {
   return typeof value === "string" && SAFE_DIAGNOSTIC_ERROR_CODES.has(value) ? value : "present"
 }
 
+const SAFE_MODEL_FAILURE_CODES = new Set([
+  "application_fill_fixture_model_validation_failed", "application_fill_tool_transcript_invalid", "application_fill_tool_use_id_invalid",
+  "application_fill_plan_receipt_missing_ready_task", "application_fill_plan_receipt_invalid", "application_fill_wait_limit_exceeded",
+  "application_fill_wait_output_missing", "application_fill_wait_output_invalid", "application_fill_wait_scope_or_status_invalid",
+  "application_fill_wait_terminal_interrupted", "application_fill_wait_terminal_closed", "application_fill_child_terminal_status_invalid",
+  "model_execution_failed", "final_unverified", "step_limit", "model_incomplete", "persistence_conflict", "invalid_output",
+  "budget_exhausted", "no_progress", "evidence_missing", "evidence_conflict", "business_precondition_failed", "discovery_memory_overflow",
+])
+
 const SAFE_SUBMIT_OUTBOX_ERROR_CATEGORIES = [
   "queue_delivery_or_ack_failed",
   "terminal:invalid_intent_payload",
@@ -2068,6 +2077,85 @@ describe("multipart root terminal diagnostic projection", () => {
   })
 })
 
+function exactMultipartModelEvent(value: unknown, input: { sessionId: string; turnId: string; rootTaskId: string; stepId: string },
+  type: "model.started" | "model.failed", afterSequence: bigint) {
+  const event = jsonRecord(value), payload = jsonRecord(event?.payload)
+  const payloadKeys = type === "model.started" ? "model,provider,taskId" : "errorCode,model,provider,taskId"
+  const codeValid = type === "model.started" || typeof payload?.errorCode === "string" && payload.errorCode.length > 0
+  return Boolean(event && payload && Object.keys(payload).sort().join(",") === payloadKeys && codeValid
+    && typeof event.id === "string" && event.id.length > 0 && event.sessionId === input.sessionId && event.turnId === input.turnId
+    && event.taskId === input.rootTaskId && event.itemId === null && event.type === type && event.actor === "orchestrator"
+    && event.correlationId === input.stepId && event.idempotencyKey === `turn:${input.turnId}:event:${type === "model.started" ? "model-started" : "model-failed"}:${input.stepId}`
+    && typeof event.sequence === "bigint" && event.sequence > afterSequence && payload.taskId === input.rootTaskId
+    && typeof payload.provider === "string" && payload.provider.length > 0 && typeof payload.model === "string" && payload.model.length > 0)
+}
+
+function multipartModelFailureProjection(input: {
+  sessionId: string; turnId: string; rootTaskId: string; stepId: string; resumedSequence: bigint
+  modelStartedEvents: readonly unknown[]; modelFailedEvents: readonly unknown[]; stepErrorCode?: unknown
+}) {
+  if (input.modelStartedEvents.length === 0) return { state: "missing" as const, errorCode: "none" }
+  if (input.modelStartedEvents.length > 1) return { state: "ambiguous" as const, errorCode: "none" }
+  const started = jsonRecord(input.modelStartedEvents[0])
+  const startedSequence = started?.sequence
+  if (typeof startedSequence !== "bigint" || !exactMultipartModelEvent(started, input, "model.started", input.resumedSequence)) {
+    return { state: "invalid" as const, errorCode: "none" }
+  }
+  if (input.modelFailedEvents.length === 0) {
+    const stepErrorCode = input.stepErrorCode
+    const errorCode = stepErrorCode == null ? "none"
+      : typeof stepErrorCode === "string" && SAFE_MODEL_FAILURE_CODES.has(stepErrorCode) ? stepErrorCode : "present"
+    return { state: "missing" as const, errorCode }
+  }
+  if (input.modelFailedEvents.length > 1) return { state: "ambiguous" as const, errorCode: "none" }
+  const failed = jsonRecord(input.modelFailedEvents[0]), payload = jsonRecord(failed?.payload)
+  if (!exactMultipartModelEvent(failed, input, "model.failed", startedSequence)) return { state: "invalid" as const, errorCode: "none" }
+  const code = payload?.errorCode
+  return { state: "exact" as const, errorCode: typeof code === "string" && SAFE_MODEL_FAILURE_CODES.has(code) ? code : "unknown" }
+}
+
+describe("multipart durable model failure projection", () => {
+  const identity = { sessionId: "private-session", turnId: "private-turn", rootTaskId: "private-root", stepId: "private-step" }
+  const started = { id: "private-start-event", ...identity, taskId: identity.rootTaskId, itemId: null, type: "model.started",
+    actor: "orchestrator", correlationId: identity.stepId, idempotencyKey: `turn:${identity.turnId}:event:model-started:${identity.stepId}`,
+    sequence: BigInt(11), payload: { taskId: identity.rootTaskId, provider: "fixture", model: "fixture-model" } }
+  const failed = { ...started, id: "private-failed-event", type: "model.failed", idempotencyKey: `turn:${identity.turnId}:event:model-failed:${identity.stepId}`,
+    sequence: BigInt(12), payload: { taskId: identity.rootTaskId, provider: "fixture", model: "fixture-model",
+      errorCode: "application_fill_tool_transcript_invalid" } }
+
+  it("projects the exact post-resume Step failure as a closed code only", () => {
+    const projected = multipartModelFailureProjection({ ...identity, resumedSequence: BigInt(10),
+      modelStartedEvents: [started], modelFailedEvents: [failed] })
+    expect(projected).toEqual({ state: "exact", errorCode: "application_fill_tool_transcript_invalid" })
+    expect(JSON.stringify(projected)).not.toContain("private")
+  })
+
+  it("rejects duplicate or mismatched Step evidence and redacts unknown codes", () => {
+    const base = { ...identity, resumedSequence: BigInt(10), modelStartedEvents: [started], modelFailedEvents: [failed] }
+    expect(multipartModelFailureProjection({ ...base, modelStartedEvents: [started, started] }).state).toBe("ambiguous")
+    expect(multipartModelFailureProjection({ ...base, modelFailedEvents: [failed, failed] }).state).toBe("ambiguous")
+    expect(multipartModelFailureProjection({ ...base, modelFailedEvents: [{ ...failed, idempotencyKey: "wrong-key" }] }).state).toBe("invalid")
+    expect(multipartModelFailureProjection({ ...base, modelFailedEvents: [{ ...failed, sequence: BigInt(11) }] }).state).toBe("invalid")
+    expect(multipartModelFailureProjection({ ...base, modelStartedEvents: [{ ...started, sequence: BigInt(10) }], modelFailedEvents: [] }).state).toBe("invalid")
+    const unknown = multipartModelFailureProjection({ ...base, modelFailedEvents: [{ ...failed,
+      payload: { taskId: identity.rootTaskId, provider: "fixture", model: "fixture-model", errorCode: "private-unlisted-code" } }] })
+    expect(unknown).toEqual({ state: "exact", errorCode: "unknown" })
+    expect(JSON.stringify(unknown)).not.toContain("private-unlisted-code")
+  })
+
+  it("uses only a post-resume latest-Step engine error as the missing-event fallback", () => {
+    const startedOnly = { ...identity, resumedSequence: BigInt(10), modelStartedEvents: [started], modelFailedEvents: [] }
+    expect(multipartModelFailureProjection({ ...startedOnly, stepErrorCode: "invalid_output" }))
+      .toEqual({ state: "missing", errorCode: "invalid_output" })
+    expect(multipartModelFailureProjection({ ...startedOnly, stepErrorCode: "private-error" }))
+      .toEqual({ state: "missing", errorCode: "present" })
+    expect(multipartModelFailureProjection({ ...startedOnly, stepErrorCode: null }))
+      .toEqual({ state: "missing", errorCode: "none" })
+    expect(multipartModelFailureProjection({ ...startedOnly, modelStartedEvents: [], stepErrorCode: "invalid_output" }))
+      .toEqual({ state: "missing", errorCode: "none" })
+  })
+})
+
 function multipartApprovalProjection(ack: Record<string, unknown>) {
   if (ack.projectionPending === true) return "pending"
   return ack.projectionPending === undefined && jsonRecord(ack.event) ? "completed" : "unknown"
@@ -2268,7 +2356,7 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
     testDb.agentEvent.findFirst({ where: { ...turnScope, type: { in: ["session.pause_requested", "session.resume_requested"] } },
       orderBy: { sequence: "desc" }, select: { type: true } }),
     testDb.agentStep.findFirst({ where: { ...turnScope, taskId: rootTaskId }, orderBy: { ordinal: "desc" },
-      select: { status: true, errorCode: true } }),
+      select: { id: true, status: true, errorCode: true } }),
   ])
   const wake = wakeEvents[0]
   const payload = jsonRecord(wake?.payload)
@@ -2282,17 +2370,25 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
       idempotencyKey: "agent-wakeup:" + wake.id + ":resumed", sequence: { gt: wake.sequence } },
     select: { sequence: true, createdAt: true },
   }) : null
-  const [checkpoint, modelStart] = await Promise.all([
+  const [checkpoint, modelStartedEvents] = await Promise.all([
     reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId),
-    resumed ? testDb.agentEvent.findFirst({ where: { ...turnScope, taskId: rootTaskId, type: "model.started",
-      actor: "orchestrator", sequence: { gt: resumed.sequence } }, select: { type: true } }) : null,
+    resumed && lastStep ? testDb.agentEvent.findMany({ where: { ...turnScope, taskId: rootTaskId, type: "model.started",
+      actor: "orchestrator", correlationId: lastStep.id, idempotencyKey: `turn:${fillTurnId}:event:model-started:${lastStep.id}`,
+      sequence: { gt: resumed.sequence } }, orderBy: { sequence: "asc" }, take: 2,
+    select: { id: true, sessionId: true, turnId: true, taskId: true, itemId: true, type: true, actor: true,
+      correlationId: true, idempotencyKey: true, sequence: true, payload: true } }) : [],
   ])
+  const modelStepId = typeof lastStep?.id === "string" ? lastStep.id : ""
+  const modelEventScope = { sessionId, turnId: fillTurnId, rootTaskId, stepId: modelStepId }
+  const modelStart = resumed && modelStartedEvents.length === 1
+    && exactMultipartModelEvent(modelStartedEvents[0], modelEventScope, "model.started", resumed.sequence)
+    ? modelStartedEvents[0] : null
   if (!checkpoint.turn || checkpoint.wakeup.eventCount !== wakeEvents.length) return MULTIPART_WAKE_UNAVAILABLE
   // The actual wake consumer binds its resumed delivery to this durable event's lease owner.
   const attempt = wake && resumed ? { ...turnScope, ownerId: `wakeup:${wake.id}` } : null
   const generation = checkpoint.dispatch?.published ? checkpoint.queue.generation : null
   const resumedJobId = attempt && generation !== null ? `agent-turn-${Buffer.from(fillTurnId, "utf8").toString("base64url")}-${generation}` : null
-  const [rootRows, failedEvents, dlqRows, resumedJob] = await Promise.all([
+  const [rootRows, failedEvents, dlqRows, resumedJob, modelFailedEvents] = await Promise.all([
     testDb.subAgentTask.findMany({ where: { id: rootTaskId, rootTaskId, parentTaskId: null, sessionId, turnId: fillTurnId,
       role: "orchestrator", taskType: "root", turn: { is: { id: fillTurnId, sessionId, userId } } }, take: 2,
     select: { id: true, rootTaskId: true, parentTaskId: true, sessionId: true, turnId: true, role: true, taskType: true, status: true, failureReason: true } }),
@@ -2304,7 +2400,14 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
     resumed ? testDb.agentOutbox.findMany({ where: { topic: "agent.turn.dlq", aggregateId: fillTurnId,
       createdAt: { gte: resumed.createdAt } }, take: 2, select: { topic: true, aggregateId: true, idempotencyKey: true, payload: true } }) : [],
     resumedJobId === null ? undefined : turnQueue?.getJob(resumedJobId),
+    modelStart ? testDb.agentEvent.findMany({ where: { ...turnScope, taskId: rootTaskId, type: "model.failed", actor: "orchestrator",
+      correlationId: modelStepId, idempotencyKey: `turn:${fillTurnId}:event:model-failed:${modelStepId}`,
+      sequence: { gt: modelStart.sequence } }, orderBy: { sequence: "asc" }, take: 2,
+    select: { id: true, sessionId: true, turnId: true, taskId: true, itemId: true, type: true, actor: true,
+      correlationId: true, idempotencyKey: true, sequence: true, payload: true } }) : [],
   ])
+  const modelFailure = multipartModelFailureProjection({ ...modelEventScope, resumedSequence: resumed?.sequence ?? BigInt(0),
+    modelStartedEvents, modelFailedEvents, stepErrorCode: lastStep?.errorCode })
   const rootFailure = multipartRootFailureProjection({ rootRows, failedEvents, userId, sessionId, turnId: fillTurnId,
     rootTaskId, turnStatus: turn.status, turnError: turn.error })
 
@@ -2341,6 +2444,7 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
       lastStep: multipartDiagnosticState(lastStep?.status, ["queued", "running", "streaming", "waiting_for_tool", "completed", "failed", "interrupted", "cancelled"]),
       errorCode: diagnosticMachineErrorCode(lastStep?.errorCode) ?? "none",
       modelStartedAfterWake: Boolean(modelStart),
+      modelFailure,
     },
     runtimeObservation: multipartRuntimeObservationProjection(runtimeWorker?.runtimeObservationLines),
   }
