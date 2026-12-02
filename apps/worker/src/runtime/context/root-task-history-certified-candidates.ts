@@ -2,19 +2,18 @@ import type pg from "pg"
 import { TurnEngineError } from "../turns/turn-engine-output.js"
 import type { RootTaskHistoryObjectiveSnapshotIdentity } from "./root-task-history-objective-snapshot-codec.js"
 import type { ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
-import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, rootTaskHistoryCoverageSemanticsForOrigin } from "./root-task-history-origin.js"
 import {
   assertRootTaskHistoryChronologyTransaction, parseRootTaskHistoryChronologyXid8, type RootTaskHistoryChronologyLock,
 } from "./root-task-history-chronology-witness.js"
-import {
-  readRootTaskHistoryEligibleCoverageCertificate, type RootTaskHistoryEligibleCoverageCertificate,
-} from "./root-task-history-eligible-coverage-certificate.js"
+import type { RootTaskHistoryEligibleCoverageCertificate } from "./root-task-history-eligible-coverage-certificate.js"
 import {
   compareRootTaskHistoryEligibleCursors, isRootTaskHistoryEligibleCursor, isRootTaskHistoryEligibleSourceGeneration,
   rootTaskHistoryEligibleCursorOf, type RootTaskHistoryEligibleCursor,
 } from "./root-task-history-eligible-directory-generation.js"
 import {
-  readRootTaskHistoryEligibleCertifiedWindow, ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET, rootTaskHistoryEligibleScopeKey,
+  readRootTaskHistoryBoundWindowCertificate, readRootTaskHistoryEligibleCertifiedWindow, ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET,
+  rootTaskHistoryEligibleScopeKey, sameRootTaskHistoryEligibleCoverageProof,
 } from "./root-task-history-eligible-window.js"
 import { text } from "./root-task-history-eligible-window-scope.js"
 import { readRootTaskHistoryEligibleSource } from "./root-task-history-eligible-window-source.js"
@@ -30,36 +29,32 @@ type Candidate = RootTaskHistoryCandidate
 type Outcome = ValidatedRootTaskHistoryOutcome
 
 export const ROOT_TASK_HISTORY_CERTIFIED_READER_VERSION = 1
+export type RootTaskHistoryCertifiedSnapshotMode = true | "certified-explicit"
 
 // The accepted quota matches the canonical source scan, independently of the raw window size.
 const ACCEPTED_LIMIT = 64
 
-function sameCertificate(before: Certificate, after: Certificate): boolean {
-  return before.userId === after.userId && before.semanticsVersion === after.semanticsVersion
-    && before.sourceGeneration === after.sourceGeneration && before.producerRevision === after.producerRevision
-    && before.verifierRevision === after.verifierRevision
-}
-
-function certifiedScope(fence: RootTaskHistoryFence) {
+function certifiedScope(fence: RootTaskHistoryFence, allowExplicit: boolean) {
   const { currentOrigin: canonicalOrigin, currentStartWitness: start } = fence
   if (!canonicalOrigin || !start || !text(start.eventId) || parseRootTaskHistoryChronologyXid8(start.xid8) === undefined) return undefined
-  const scope = { objectiveDigest: fence.objectiveDigest, canonicalOrigin,
+  const semanticsVersion = rootTaskHistoryCoverageSemanticsForOrigin(canonicalOrigin)
+  if (semanticsVersion === undefined || (!allowExplicit && semanticsVersion === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION)) return
+  const scope = { objectiveDigest: fence.objectiveDigest, canonicalOrigin, semanticsVersion,
     scheduledCriteria: fence.scheduledAutomationCriteria ?? null }
-  try {
-    return { ...scope, start, scopeKey: rootTaskHistoryEligibleScopeKey({ ...scope, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }) }
-  } catch { return undefined }
+  try { return { ...scope, start, scopeKey: rootTaskHistoryEligibleScopeKey(scope) } }
+  catch { return undefined }
 }
 type CertifiedScope = NonNullable<ReturnType<typeof certifiedScope>>
 
 /** Hydrates only certified prior Sessions under the supplied, already admitted current Root fence. */
 async function readCrossSession(client: pg.PoolClient, input: RootTaskHistoryFenceInput, fence: RootTaskHistoryFence,
-  scope: CertifiedScope, lock: RootTaskHistoryChronologyLock): Promise<{ certificate: Certificate; candidates: Candidate[] } | undefined> {
+  scope: CertifiedScope, lock: RootTaskHistoryChronologyLock, explicitConsentVersion?: number):
+  Promise<{ certificate: Certificate; candidates: Candidate[] } | undefined> {
   const { userId, sessionId: currentSessionId, turnId: currentTurnId } = input.lease
-  const { objectiveDigest, canonicalOrigin, scheduledCriteria, scopeKey, start: { xid8: currentStartXid8 } } = scope
+  const { objectiveDigest, canonicalOrigin, scheduledCriteria, scopeKey, semanticsVersion, start: { xid8: currentStartXid8 } } = scope
   const start = BigInt(currentStartXid8)
-  const semanticsVersion = OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
   const before = await readRootTaskHistoryEligibleCertifiedWindow(client,
-    { objectiveDigest, canonicalOrigin, scheduledCriteria, userId, currentSessionId, currentStartXid8, scopeKey }, lock)
+    { objectiveDigest, canonicalOrigin, scheduledCriteria, userId, currentSessionId, currentStartXid8, scopeKey }, lock, explicitConsentVersion)
   if (before.status !== "exact") return undefined
   const { certificate, window } = before
   if (certificate.userId !== userId || certificate.semanticsVersion !== semanticsVersion
@@ -77,7 +72,7 @@ async function readCrossSession(client: pg.PoolClient, input: RootTaskHistoryFen
     previous = order
 
     const proof = await readRootTaskHistoryEligibleSource(client,
-      { userId, sessionId: tuple.sessionId, turnId: tuple.turnId, rootTaskId: tuple.rootTaskId }, lock)
+      { userId, sessionId: tuple.sessionId, turnId: tuple.turnId, rootTaskId: tuple.rootTaskId }, lock, semanticsVersion)
     if (proof.status !== "proved") return undefined
     const source = proof.source
     if (source.userId !== userId || source.sessionId !== tuple.sessionId || source.turnId !== tuple.turnId
@@ -87,22 +82,26 @@ async function readCrossSession(client: pg.PoolClient, input: RootTaskHistoryFen
 
     const row = await readRootTaskHistorySourceCandidateRow(client, source, currentTurnId)
     const candidate = row && validateRootTaskHistoryCandidate(row, input, fence)
-    if (!candidate) continue
+    if (!candidate) {
+      if (explicitConsentVersion !== undefined) return
+      continue
+    }
     const key = JSON.stringify([candidate.turnId, candidate.rootTaskId])
     if (!accepted.has(key)) accepted.set(key, candidate)
     if (accepted.size === ACCEPTED_LIMIT) break
   }
-  const after = await readRootTaskHistoryEligibleCoverageCertificate(client, { userId, semanticsVersion }, lock)
-  return after.status === "exact" && sameCertificate(certificate, after.certificate)
-    ? { certificate, candidates: [...accepted.values()] } : undefined
+  const cross = { certificate, candidates: [...accepted.values()] }
+  if (explicitConsentVersion !== undefined) return window.cursor && accepted.size < ACCEPTED_LIMIT ? undefined : cross
+  const after = await readRootTaskHistoryBoundWindowCertificate(client, { userId, semanticsVersion }, lock)
+  return after && sameRootTaskHistoryEligibleCoverageProof(certificate, after) ? cross : undefined
 }
 
 const SAVEPOINT = "root_task_history_certified_candidates"
 const activeCertifiedCandidateReads = new WeakSet<pg.PoolClient>()
 const UNAVAILABLE = Object.freeze({ status: "unavailable" as const })
-type CandidateProof = Readonly<{ certificate: Certificate; candidates: readonly Candidate[] }>
+type CandidateProof = Readonly<{ certificate: Certificate; candidates: readonly Candidate[]; outcomes?: readonly Outcome[] }>
 type LocalLane = Awaited<ReturnType<typeof readRootTaskHistorySameSessionChronologyLane>>
-type CandidateBoundary = Readonly<{ scope: CertifiedScope; orderLocal: (xid8: string) => Promise<LocalLane> }>
+type CandidateBoundary = Readonly<{ scope: CertifiedScope; orderLocal: (xid8: string) => Promise<LocalLane>; consentVersion?: number }>
 
 function transactionFailure(): TurnEngineError {
   return new TurnEngineError("persistence_conflict", "Root task history candidate transaction could not be verified.")
@@ -114,11 +113,13 @@ async function requireSavepointCommand(client: pg.PoolClient, sql: string, comma
 }
 
 async function readProof(client: pg.PoolClient, input: RootTaskHistoryFenceInput, lock: RootTaskHistoryChronologyLock,
-  expected?: CandidateBoundary): Promise<CandidateProof | undefined> {
+  expected?: CandidateBoundary, hydrate?: Hydrate): Promise<CandidateProof | undefined> {
   if (input.crossSessionRootTaskHistoryEnabled !== true || activeCertifiedCandidateReads.has(client)) return undefined
   activeCertifiedCandidateReads.add(client)
   try {
-    const admitted = { ...input, lease: { ...input.lease }, searchFootprintReadAllowed: false }
+    const consentVersion = expected?.consentVersion
+    const admitted = { ...input, lease: { ...input.lease }, searchFootprintReadAllowed: false,
+      explicitObjectiveHistoryEnabled: consentVersion === undefined ? undefined : true as const }
     try { validateRootTaskHistoryFenceInput(admitted) } catch { return undefined }
     try { await assertRootTaskHistoryChronologyTransaction(client, admitted.lease.userId, lock) }
     catch (error: unknown) {
@@ -130,14 +131,24 @@ async function readProof(client: pg.PoolClient, input: RootTaskHistoryFenceInput
     let proof: CandidateProof | undefined
     try {
       const fence = await readRootTaskHistoryFence(client, admitted)
-      const scope = fence && certifiedScope(fence)
+      const scope = fence && certifiedScope(fence, consentVersion !== undefined)
       if (fence && scope && (!expected || (scope.scopeKey === expected.scope.scopeKey
         && scope.start.eventId === expected.scope.start.eventId && scope.start.xid8 === expected.scope.start.xid8))) {
         const local = expected ? await expected.orderLocal(scope.start.xid8) : await readRootTaskHistorySameSessionChronologyLane(
           client, admitted, await readRootTaskHistoryCandidates(client, { ...admitted, crossSessionRootTaskHistoryEnabled: false }, fence),
           BigInt(scope.start.xid8))
-        const cross = local.unverified ? undefined : await readCrossSession(client, admitted, fence, scope, lock)
-        if (cross) proof = { certificate: cross.certificate, candidates: mergeRootTaskHistoryChronologyLanes(local.candidates, cross.candidates) }
+        const cross = local.unverified ? undefined : await readCrossSession(client, admitted, fence, scope, lock, consentVersion)
+        if (cross) {
+          const candidates = mergeRootTaskHistoryChronologyLanes(local.candidates, cross.candidates)
+          if (consentVersion === undefined) proof = { certificate: cross.certificate, candidates }
+          else {
+            const outcomes = await hydrate?.(client, admitted, candidates, true)
+            const after = outcomes && await readRootTaskHistoryBoundWindowCertificate(client,
+              { userId: admitted.lease.userId, semanticsVersion: scope.semanticsVersion }, lock, consentVersion)
+            if (outcomes && after && sameRootTaskHistoryEligibleCoverageProof(cross.certificate, after))
+              proof = { certificate: cross.certificate, candidates, outcomes }
+          }
+        }
       }
     } catch { /* The owning transaction may continue only after confirmed savepoint recovery. */ }
 
@@ -159,6 +170,7 @@ type Hydrate = (client: pg.PoolClient, input: RootTaskHistoryFenceInput, sources
 
 export type RootTaskHistoryCertifiedObjectiveReader = Readonly<{
   version: typeof ROOT_TASK_HISTORY_CERTIFIED_READER_VERSION
+  readonly explicitObjective?: true
   prepare(client: pg.PoolClient, input: RootTaskHistoryFenceInput): Promise<Readonly<{
     outcomes: readonly Outcome[]
     ordered(fence: RootTaskHistoryFence): Promise<readonly Outcome[] | undefined>
@@ -169,9 +181,12 @@ export type RootTaskHistoryCertifiedObjectiveReader = Readonly<{
 
 /** Creates a private snapshot reader that keeps the local lane on its original bounded scan. */
 export function createRootTaskHistoryCertifiedObjectiveReader(hydrate: Hydrate,
-  assertTenant: (client: pg.PoolClient, userId: string) => Promise<void>): RootTaskHistoryCertifiedObjectiveReader {
+  assertTenant: (client: pg.PoolClient, userId: string) => Promise<void>,
+  mode: RootTaskHistoryCertifiedSnapshotMode = true): RootTaskHistoryCertifiedObjectiveReader {
+  const explicit = mode === "certified-explicit"
   return Object.freeze({
     version: ROOT_TASK_HISTORY_CERTIFIED_READER_VERSION,
+    ...(explicit ? { explicitObjective: true as const } : {}),
     async prepare(client, input) {
       const localInput = { ...input, crossSessionRootTaskHistoryEnabled: false }
       validateRootTaskHistoryFenceInput(localInput)
@@ -202,16 +217,18 @@ export function createRootTaskHistoryCertifiedObjectiveReader(hydrate: Hydrate,
           })
         },
         async load(sameClient, identity, fence, lock) {
-          const scope = certifiedScope(fence)
+          const scope = certifiedScope(fence, explicit)
           if (!scope || !matchesLocalFence(fence) || sameClient !== client
             || identity.userId !== input.lease.userId || identity.sessionId !== input.lease.sessionId
             || identity.objectiveDigest !== scope.objectiveDigest || identity.canonicalOrigin !== scope.canonicalOrigin
             || identity.startWitnessEventId !== scope.start.eventId || identity.startWitnessXid8 !== scope.start.xid8) return undefined
           const crossInput = { ...input, crossSessionRootTaskHistoryEnabled: true }
           // The pinned certificate and source proof remain covered by the same chronology lock through snapshot append.
-          const proof = await readProof(client, crossInput, lock, { scope, orderLocal })
+          const consentVersion = scope.semanticsVersion === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+            ? identity.consentVersion : undefined
+          const proof = await readProof(client, crossInput, lock, { scope, orderLocal, consentVersion }, hydrate)
           if (!proof || proof.certificate.userId !== identity.userId) return undefined
-          const hydrated = await hydrate(client, crossInput, proof.candidates, true)
+          const hydrated = proof.outcomes ?? await hydrate(client, crossInput, proof.candidates, true)
           return hydrated?.filter(outcome => outcome.sourceSessionDiffers === true)
         },
       }

@@ -1,12 +1,15 @@
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "@jobcopilot/shared"
-import { persistRootTaskHistoryEligibleOwnerBuildIntent } from "../../queue/root-task-history-eligible-owner-build-intent.js"
+import {
+  persistExplicitObjectiveRootTaskHistoryEligibleOwnerBuildIntent, persistRootTaskHistoryEligibleOwnerBuildIntent,
+} from "../../queue/root-task-history-eligible-owner-build-intent.js"
 import { readRootTaskHistoryOwnerBuildStartAnchor } from "../../queue/root-task-history-owner-build-start-anchor.js"
 import {
   acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, assertRootTaskHistoryChronologyTransaction,
   readRootTaskHistoryChronologyWitness, type RootTaskHistoryChronologyLock,
 } from "../context/root-task-history-chronology-witness.js"
 import { readRootTaskHistoryEligibleSourceGeneration } from "../context/root-task-history-eligible-generation.js"
+import { classifyRootTaskHistoryExplicitConsentGenerationStamp } from "../context/root-task-history-explicit-consent-generation.js"
 import type { CanonicalTurnRuntimeOptions } from "../canonical-turn-runtime.js"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { SESSION_WORK_ADMISSION } from "../session-gate.js"
@@ -17,6 +20,7 @@ import type { TurnEngineEventInput } from "./turn-engine-types.js"
 
 const SAVEPOINT = "objective_history_owner_build_intent"
 const OBJECTIVE_INTENT = JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)
+export type ObjectiveHistoryBuildIntentMode = true | "explicit-v3"
 
 function isNativeRootStart(input: TurnEngineEventInput): boolean {
   const { owner, payload } = input
@@ -102,11 +106,30 @@ async function stageObjectiveHistoryIntent(client: QueryClient, owner: TurnExecu
   return stored.status === "exact"
 }
 
+async function stageExplicitObjectiveHistoryIntent(client: QueryClient, owner: TurnExecutionOwnerFence,
+  lock: RootTaskHistoryChronologyLock, nativeStartEventId: string): Promise<boolean> {
+  await assertRootTaskHistoryChronologyTransaction(client, owner.userId, lock)
+  const expectedConsentVersion = await currentObjectiveConsent(client, owner)
+  if (expectedConsentVersion === undefined) return false
+  const stamp = await classifyRootTaskHistoryExplicitConsentGenerationStamp(client, owner.userId, expectedConsentVersion, lock)
+  const intent = stamp.status === "absent" || stamp.status === "older"
+    ? { kind: "bootstrap", expectedConsentVersion } as const
+    : stamp.status === "current" ? { kind: "advance", expectedConsentVersion, expectedSourceGeneration: stamp.sourceGeneration } as const
+      : undefined
+  if (!intent) return false
+  const scope = { userId: owner.userId }
+  const anchor = await readRootTaskHistoryOwnerBuildStartAnchor(client, scope, { sessionId: owner.sessionId,
+    turnId: owner.turnId, rootTaskId: owner.rootTaskId, nativeStartEventId }, lock)
+  if (!anchor) return false
+  const stored = await persistExplicitObjectiveRootTaskHistoryEligibleOwnerBuildIntent(client, scope, owner.sessionId, intent, anchor)
+  return stored.status === "exact"
+}
+
 /** Set up before the event writer locks Session and Turn. The returned writer shares that transaction. */
 export async function prepareNativeRootStart(client: QueryClient, owner: TurnExecutionOwnerFence,
-  enableObjectiveHistoryIntent: boolean): Promise<(eventId: string, created: boolean) => Promise<void>> {
+  objectiveHistoryBuildIntent?: ObjectiveHistoryBuildIntentMode): Promise<(eventId: string, created: boolean) => Promise<void>> {
   const chronology = await acquireRootTaskHistoryChronologyLock(client, owner.userId)
-  const historyConsentLocked = enableObjectiveHistoryIntent && await optionalEffect(client, () => consentLock(client, owner))
+  const historyConsentLocked = objectiveHistoryBuildIntent !== undefined && await optionalEffect(client, () => consentLock(client, owner))
   return async (eventId, created) => {
     const witness = { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId,
       boundary: "turn_start" as const, boundaryEventId: eventId }
@@ -115,7 +138,9 @@ export async function prepareNativeRootStart(client: QueryClient, owner: TurnExe
       return
     }
     await appendRootTaskHistoryChronologyWitness(client, witness, chronology)
-    if (historyConsentLocked) await optionalEffect(client, () => stageObjectiveHistoryIntent(client, owner, chronology, eventId))
+    if (historyConsentLocked) await optionalEffect(client, () => objectiveHistoryBuildIntent === "explicit-v3"
+      ? stageExplicitObjectiveHistoryIntent(client, owner, chronology, eventId)
+      : stageObjectiveHistoryIntent(client, owner, chronology, eventId))
   }
 }
 
@@ -125,12 +150,16 @@ type RuntimeOptions = Pick<CanonicalTurnRuntimeOptions, "privateTerminalHistoryM
 export function objectiveHistoryRuntimeOptions(options: RuntimeOptions) {
   const { privateTerminalHistoryMaintenance: historyMode, productionFlags, turnEngineStoreFactory, contextBuilderFactory } = options
   const crossSessionRootTaskHistoryEnabled = productionFlags?.crossSessionRootTaskHistoryEnabled === true
-  if (historyMode === "certified" && (!crossSessionRootTaskHistoryEnabled || turnEngineStoreFactory || contextBuilderFactory))
+  const explicit = historyMode === "certified-explicit"
+  const certifiedObjectiveSnapshot = explicit ? historyMode : historyMode === "certified"
+  if (certifiedObjectiveSnapshot && (!crossSessionRootTaskHistoryEnabled || turnEngineStoreFactory || contextBuilderFactory))
     throw new TypeError("certified_history_requires_native_runtime_and_cross_session_history")
-  const terminalLocatorOptions = !turnEngineStoreFactory && (historyMode === true || historyMode === "certified")
-    ? Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true } as const) : undefined
-  const requestBuild = options.privateObjectiveHistoryBuildIntent === true && historyMode === "certified"
-  return { crossSessionRootTaskHistoryEnabled, terminalLocatorOptions,
-    turnStoreOptions: (objective: boolean) => objective && requestBuild ? { terminalLocatorOptions, objectiveHistoryBuildIntent: true } as const
+  const terminalLocatorOptions = !turnEngineStoreFactory && (historyMode === true || certifiedObjectiveSnapshot)
+    ? Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true,
+      ...(explicit ? { maintainExplicitObjectiveDirectory: true } : {}) } as const) : undefined
+  const buildIntent = options.privateObjectiveHistoryBuildIntent === true && historyMode === "certified" ? true
+    : options.privateObjectiveHistoryBuildIntent === "explicit-v3" && historyMode === "certified-explicit" ? "explicit-v3" : undefined
+  return { crossSessionRootTaskHistoryEnabled, terminalLocatorOptions, certifiedObjectiveSnapshot,
+    turnStoreOptions: (objective: boolean) => objective && buildIntent !== undefined ? { terminalLocatorOptions, objectiveHistoryBuildIntent: buildIntent } as const
       : terminalLocatorOptions ? { terminalLocatorOptions } : undefined }
 }

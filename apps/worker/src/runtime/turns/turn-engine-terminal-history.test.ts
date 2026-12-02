@@ -1,6 +1,7 @@
 import type pg from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { updateRootObjectiveHistoryProjection } from "../context/objective-history-projection.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION } from "../context/root-task-history-origin.js"
 import { lockLinkedRootTerminalGraph } from "../context/root-task-history-chronology-locator.js"
 import {
   appendRootTaskHistoryChronologyWitness,
@@ -28,6 +29,7 @@ const chronologyInput = { ...scope, boundary: "root_terminal", boundaryEventId: 
 const optIn = { persistTerminalLocator: true } as const
 const dualWriteOptIn = { persistTerminalLocator: true, persistEligibleCandidate: true } as const
 const terminalMaintenanceOptIn = { persistTerminalLocator: true, maintainEligibleDirectory: true } as const
+const explicitOptIn = { ...terminalMaintenanceOptIn, maintainExplicitObjectiveDirectory: true } as const
 const project = vi.mocked(updateRootObjectiveHistoryProjection)
 const lockGraph = vi.mocked(lockLinkedRootTerminalGraph)
 const readWitness = vi.mocked(readRootTaskHistoryChronologyWitness)
@@ -91,6 +93,52 @@ describe("successful Root terminal history", () => {
     const invalid = { ...terminalMaintenanceOptIn, persistEligibleCandidate: true } as unknown as TerminalLocatorOptIn
     await expect(prepareSuccessfulRootTerminalMaintenance(client, scope, lock, invalid)).rejects.toMatchObject({ code: "persistence_conflict" })
     expect(prepareMaintenance).toHaveBeenCalledOnce()
+  })
+
+  it("preadmits v2 then v3 and joins their writes only after the same-client witness", async () => {
+    const maintainExplicit = vi.fn(async () => ({ status: "ineligible" as const }))
+    prepareMaintenance.mockResolvedValueOnce(preparedTerminal).mockResolvedValueOnce({ status: "prepared", maintain: maintainExplicit })
+    const prepared = await prepareSuccessfulRootTerminalMaintenance(client, scope, lock, explicitOptIn)
+    expect(prepareMaintenance).toHaveBeenNthCalledWith(1, client, scope, lock)
+    expect(prepareMaintenance).toHaveBeenNthCalledWith(2, client, scope, lock, EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION)
+    lockGraph.mockResolvedValue(true)
+    await expect(persistSuccessfulRootTerminalHistory(client, scope, completed, lock, false, explicitOptIn, prepared)).resolves.toBe(true)
+    expect(appendWitness).toHaveBeenCalledExactlyOnceWith(client, chronologyInput, lock, explicitOptIn)
+    expect(appendWitness.mock.invocationCallOrder[0]).toBeLessThan(maintainTerminal.mock.invocationCallOrder[0]!)
+    expect(maintainTerminal.mock.invocationCallOrder[0]).toBeLessThan(maintainExplicit.mock.invocationCallOrder[0]!)
+  })
+
+  it("carries missing or prior witness evidence only to the independently admitted v3 path", async () => {
+    const maintainExplicit = vi.fn(async () => ({ status: "ineligible" as const }))
+    prepareMaintenance.mockResolvedValueOnce(preparedTerminal).mockResolvedValueOnce({ status: "prepared", maintain: maintainExplicit })
+    const prepared = await prepareSuccessfulRootTerminalMaintenance(client, scope, lock, explicitOptIn)
+    if (prepared?.status !== "prepared" || !prepared.maintainWithoutFreshWitness) throw new Error("Missing explicit preparation")
+    const prior = { terminalEventId: completed.id, eventId: "prior", xid8: "41" }
+    await prepared.maintainWithoutFreshWitness("unavailable")
+    await prepared.maintainWithoutFreshWitness(prior)
+    expect(maintainExplicit.mock.calls).toEqual([["unavailable"], [prior]])
+    expect(maintainTerminal).not.toHaveBeenCalled()
+  })
+
+  it("retains v2-only preparation when v3 has no generation", async () => {
+    prepareMaintenance.mockResolvedValueOnce(preparedTerminal).mockResolvedValueOnce({ status: "dormant" })
+    await expect(prepareSuccessfulRootTerminalMaintenance(client, scope, lock, explicitOptIn)).resolves.toBe(preparedTerminal)
+  })
+
+  it("runs the independently admitted v3 path when v2 is dormant", async () => {
+    const maintainExplicit = vi.fn(async () => ({ status: "ineligible" as const }))
+    prepareMaintenance.mockResolvedValueOnce({ status: "dormant" }).mockResolvedValueOnce({ status: "prepared", maintain: maintainExplicit })
+    const prepared = await prepareSuccessfulRootTerminalMaintenance(client, scope, lock, explicitOptIn)
+    if (prepared?.status !== "prepared") throw new Error("Missing explicit preparation")
+    await prepared.maintain()
+    expect(maintainExplicit).toHaveBeenCalledOnce()
+    expect(maintainTerminal).not.toHaveBeenCalled()
+  })
+
+  it("rejects an explicit capability without ordinary directory maintenance", async () => {
+    const invalid = { ...optIn, maintainExplicitObjectiveDirectory: true } as unknown as TerminalLocatorOptIn
+    await expect(prepareSuccessfulRootTerminalMaintenance(client, scope, lock, invalid)).rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(prepareMaintenance).not.toHaveBeenCalled()
   })
 
   it("writes an exact candidate after the terminal witness and locator on the same client", async () => {

@@ -888,6 +888,10 @@ async function routeCanonicalRootMutation(toolName: "agent.spawn" | "spawn_subag
 describe("createCanonicalTurnRuntime", () => {
   it.each([
     { name: "private certified Objective", mode: "certified", optIn: true, crossSession: true, objective: true, expected: true },
+    { name: "private explicit reader with no v2 queue publication", mode: "certified-explicit", optIn: true, crossSession: true, objective: true, expected: undefined },
+    { name: "private explicit-v3 native source trigger", mode: "certified-explicit", optIn: "explicit-v3", crossSession: true, objective: true, expected: "explicit-v3" },
+    { name: "explicit-v3 request without explicit reader", mode: "certified", optIn: "explicit-v3", crossSession: true, objective: true, expected: undefined },
+    { name: "v2 request with explicit reader", mode: "certified-explicit", optIn: true, crossSession: true, objective: true, expected: undefined },
     { name: "no process opt-in", mode: "certified", optIn: undefined, crossSession: true, objective: true, expected: undefined },
     { name: "cross-Session memory is off", mode: undefined, optIn: true, crossSession: false, objective: true, expected: undefined },
     { name: "ordinary planning", mode: "certified", optIn: true, crossSession: true, objective: false, expected: undefined },
@@ -922,7 +926,9 @@ describe("createCanonicalTurnRuntime", () => {
       const options = nativeStore.mock.calls[0]?.[2]
       expect(options?.objectiveHistoryBuildIntent).toBe(expected)
       expect(options?.terminalLocatorOptions).toBe(runtime.terminalLocatorOptions)
-      expect(buildContext).toHaveBeenCalledWith(expect.objectContaining({ certifiedObjectiveSnapshot: mode === "certified" }))
+      expect(buildContext).toHaveBeenCalledWith(expect.objectContaining({
+        certifiedObjectiveSnapshot: mode === "certified-explicit" ? mode : mode === "certified",
+      }))
     } finally {
       nativeStore.mockRestore()
       buildContext.mockRestore()
@@ -967,6 +973,7 @@ describe("createCanonicalTurnRuntime", () => {
     { name: "default", mode: undefined, maintainsDirectory: false, usesCertifiedReader: false },
     { name: "writer-only", mode: true, maintainsDirectory: true, usesCertifiedReader: false },
     { name: "certified", mode: "certified", maintainsDirectory: true, usesCertifiedReader: true },
+    { name: "certified-explicit", mode: "certified-explicit", maintainsDirectory: true, usesCertifiedReader: "certified-explicit" },
   ] as const)("binds the $name mode at the native runtime boundary", async ({ mode, maintainsDirectory, usesCertifiedReader }) => {
     const nativeStoreModule = await import("./turns/turn-engine-store.js")
     const nativeStore = vi.spyOn(nativeStoreModule, "createPgTurnEngineStore").mockReturnValue(store())
@@ -998,7 +1005,8 @@ describe("createCanonicalTurnRuntime", () => {
       const capability = runtime.terminalLocatorOptions
       expect(nativeStore.mock.calls[0]?.[2]?.terminalLocatorOptions).toBe(capability)
       if (maintainsDirectory) {
-        expect(capability).toEqual({ persistTerminalLocator: true, maintainEligibleDirectory: true })
+        expect(capability).toEqual({ persistTerminalLocator: true, maintainEligibleDirectory: true,
+          ...(mode === "certified-explicit" ? { maintainExplicitObjectiveDirectory: true } : {}) })
         expect(Object.isFrozen(capability)).toBe(true)
       } else {
         expect(runtime).not.toHaveProperty("terminalLocatorOptions")
@@ -1016,13 +1024,15 @@ describe("createCanonicalTurnRuntime", () => {
     { name: "an injected Turn store", overrides: { turnEngineStoreFactory: () => store() } },
     { name: "an injected context builder", overrides: { contextBuilderFactory: () => contextBuilder() } },
   ] satisfies Array<{ name: string; overrides: Partial<CanonicalTurnRuntimeOptions> }>)(
-    "rejects the certified mode at construction with $name", async ({ overrides }) => {
+    "rejects both certified modes at construction with $name", async ({ overrides }) => {
       const connect = vi.fn()
-      await expect(createCanonicalTurnRuntimeImpl({ connect } as never, {
-        workerId: lease.ownerId, privateTerminalHistoryMaintenance: "certified",
-        productionFlags: resolveProductionAgentFlags({ ENABLE_AGENT_CROSS_SESSION_ROOT_TASK_HISTORY: "1" }),
-        ...overrides,
-      })).rejects.toThrow("certified_history_requires_native_runtime_and_cross_session_history")
+      for (const mode of ["certified", "certified-explicit"] as const) {
+        await expect(createCanonicalTurnRuntimeImpl({ connect } as never, {
+          workerId: lease.ownerId, privateTerminalHistoryMaintenance: mode,
+          productionFlags: resolveProductionAgentFlags({ ENABLE_AGENT_CROSS_SESSION_ROOT_TASK_HISTORY: "1" }),
+          ...overrides,
+        })).rejects.toThrow("certified_history_requires_native_runtime_and_cross_session_history")
+      }
       expect(connect).not.toHaveBeenCalled()
     },
   )

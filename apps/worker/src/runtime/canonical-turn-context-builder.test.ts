@@ -548,7 +548,9 @@ describe("canonical Turn context builder", () => {
     { name: "the legacy switches", expected: "legacy", overrides: {
       objectiveHistoryIndexEnabled: true, turnInput: { certifiedObjectiveSnapshot: true, privateTerminalHistoryMaintenance: "certified" },
     } },
-    { name: "the explicit private option on an ordinary planner", expected: "certified", overrides: { certifiedObjectiveSnapshot: true } },
+    { name: "the private v2 option on an ordinary planner", expected: "certified", overrides: { certifiedObjectiveSnapshot: true } },
+    { name: "the native explicit mode", expected: "certified-explicit", overrides: { certifiedObjectiveSnapshot: "certified-explicit" } },
+    { name: "a selected-job Root in explicit mode", expected: "none", overrides: { certifiedObjectiveSnapshot: "certified-explicit", selectedJobMode: true } },
     { name: "the disabled cross-Session switch", expected: "legacy", overrides: {
       certifiedObjectiveSnapshot: true, crossSessionRootTaskHistoryEnabled: false,
     } },
@@ -569,9 +571,10 @@ describe("canonical Turn context builder", () => {
       })
       if (expected === "none") {
         expect(directStore).not.toHaveBeenCalled()
-      } else if (expected === "certified") {
-        expect(directStore).toHaveBeenCalledExactlyOnceWith(pool, { certifiedObjectiveSnapshot: true })
-        expect(directStore.mock.results[0]?.value.certifiedObjective).toMatchObject({ version: 1 })
+      } else if (expected === "certified" || expected === "certified-explicit") {
+        expect(directStore).toHaveBeenCalledExactlyOnceWith(pool, { certifiedObjectiveSnapshot: expected === "certified-explicit" ? expected : true })
+        expect(directStore.mock.results[0]?.value.certifiedObjective).toMatchObject({ version: 1,
+          ...(expected === "certified-explicit" ? { explicitObjective: true } : {}) })
       } else {
         expect(directStore).toHaveBeenCalledExactlyOnceWith(pool)
         expect(directStore.mock.results[0]?.value.certifiedObjective).toBeUndefined()
@@ -579,6 +582,18 @@ describe("canonical Turn context builder", () => {
       expect(pool.connect).not.toHaveBeenCalled()
     } finally { directStore.mockRestore() }
   })
+
+  it.each([{ baseBuilder: new StepContextBuilder(store([])) }, { rootTaskHistoryDirectReader: { load: async () => [] } }])(
+    "rejects an injected context adapter in explicit mode", overrides => {
+      const { pool } = checkedOutPool()
+      expect(() => createCanonicalTurnContextBuilder({
+        pool, store: store([]), scope, lease, rootTaskId: "root-a", rootAttemptCount: 1,
+        planningEnabled: true, selectedJobMode: false, crossSessionRootTaskHistoryEnabled: true,
+        certifiedObjectiveSnapshot: "certified-explicit", ...overrides,
+      })).toThrow("certified_history_requires_native_runtime_and_cross_session_history")
+      expect(pool.connect).not.toHaveBeenCalled()
+    },
+  )
 
   it("refuses cross-session reads through a legacy reader even when caller flags request them", async () => {
     const load = vi.fn(async (_request: DirectRootTaskHistoryLoadInput) => [])
