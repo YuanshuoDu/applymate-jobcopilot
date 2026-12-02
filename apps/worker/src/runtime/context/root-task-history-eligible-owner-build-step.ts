@@ -20,6 +20,7 @@ import {
 } from "./root-task-history-eligible-directory-generation.js"
 import { bootstrapRootTaskHistoryEligibleSourceGeneration } from "./root-task-history-eligible-generation-maintenance.js"
 import { readRootTaskHistoryEligibleSourceGenerationForUpdate } from "./root-task-history-eligible-generation.js"
+import { runRootTaskHistoryExplicitConsentGenerationBuild } from "./root-task-history-explicit-consent-generation.js"
 import { isEligibleHistoryIdentifier } from "./root-task-history-eligible-run-insert.js"
 import { ROOT_TASK_HISTORY_ELIGIBLE_SESSION_PAGE_SIZE } from "./root-task-history-eligible-session-page.js"
 import {
@@ -159,6 +160,19 @@ async function advanceOwner(client: Client, { owner, generation }: Request, lock
 async function work(client: Client, request: Request, requireCurrentIntent?: RootTaskHistoryEligibleOwnerBuildAdmission): Promise<Outcome> {
   const { owner, generation, bootstrap } = request
   const lock = await acquireRootTaskHistoryChronologyLock(client, owner.userId)
+  if (owner.semanticsVersion === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION) {
+    const intent = bootstrap ? { kind: "bootstrap" as const, expectedConsentVersion: request.epoch }
+      : { kind: "advance" as const, expectedConsentVersion: request.epoch, expectedSourceGeneration: generation }
+    const built = await runRootTaskHistoryExplicitConsentGenerationBuild(client, owner.userId, intent, lock,
+      async () => requireCurrentIntent !== undefined && typeof requireCurrentIntent === "function"
+        && await requireCurrentIntent(client, Object.freeze({ userId: owner.userId })) === true,
+      async sourceGeneration => {
+        const outcome = await advanceOwner(client, { ...request, generation: sourceGeneration }, lock)
+        return outcome.status === "unavailable" ? undefined : outcome
+      })
+    if (built.status === "unavailable") return UNAVAILABLE
+    return built.status === "bootstrapped" ? built : built.value
+  }
   // Same owner consent advisory key used by the Web writer and the Worker reader.
   await client.query("SELECT pg_advisory_xact_lock(hashtextextended('applymate:agent-task-history-memory:' || $1::text, 0))", [owner.userId])
   if (!await currentConsent(client, request)) return UNAVAILABLE

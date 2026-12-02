@@ -70,7 +70,9 @@ function fixture(options: Overrides = {}) {
     if (sql.includes("pg_advisory_xact_lock")) return { rows: [] }
     if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: currentXid }] }
     if (sql.includes('FROM "agent_root_history_eligible_source_generations"')) return {
-      rows: options.generation === null ? [] : [{ userId: owner.userId, semanticsVersion: options.coverageVersion ?? version, generation: options.generation ?? "7" }],
+      rows: options.generation === null ? [] : [{ userId: owner.userId, semanticsVersion: options.coverageVersion ?? version,
+        generation: options.generation ?? "7", ...(options.coverageVersion === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+          ? { consentVersion: 4 } : {}) }],
       rowCount: options.generation === null ? 0 : 1,
     }
     if (sql.startsWith('SELECT "id", "userId", "status"')) {
@@ -307,7 +309,7 @@ describe("explicit Objective coverage owner build", () => {
       certificate: old,
     }
     type State = Partial<Record<Table | "candidate" | "run", Row>>
-    let durable: State = {}, pending: State | undefined, xid = 40
+    let durable: State = {}, pending: State | undefined, xid = 40, revokeAfterRebind = false, revocationReads = 0
     const rows = (items: Row[] = [], command = "SELECT") => ({ rows: structuredClone(items), rowCount: items.length, command })
     const query = vi.fn(async (sql: string, values: readonly unknown[] = []) => {
       if (sql === "BEGIN ISOLATION LEVEL READ COMMITTED") { pending = structuredClone(durable); xid++; return rows([], "BEGIN") }
@@ -317,8 +319,8 @@ describe("explicit Objective coverage owner build", () => {
       if (sql.includes("pg_advisory_xact_lock")) return rows([{}])
       if (sql.includes("pg_current_xact_id()")) return rows([{ xid8: String(xid) }])
       if (sql.includes("set_config")) return rows([{ owner: values[1] }])
-      if (sql.includes('FROM "User"')) return rows([{ id: tenant.userId,
-        agentTaskHistoryMemoryEnabled: true, agentTaskHistoryMemoryConsentVersion: consent.expectedConsentVersion }])
+      if (sql.includes('FROM "User"')) return rows([{ id: tenant.userId, agentTaskHistoryMemoryEnabled: true,
+        agentTaskHistoryMemoryConsentVersion: revokeAfterRebind ? (revocationReads++ === 0 ? 5 : 6) : consent.expectedConsentVersion }])
       const savepointCommand = /^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT) /.exec(sql)?.[1]?.split(" ")[0]
       if (savepointCommand) return rows([], savepointCommand)
 
@@ -335,8 +337,16 @@ describe("explicit Objective coverage owner build", () => {
         expect(values.slice(offset, offset + 2)).toEqual([tenant.userId, semanticsVersion])
         const current = pending[table]
         expect(!!current).toBe(!insert)
-        const revision = insert ? "1" : String(BigInt(String(current?.revision)) + 1n)
-        if (table === "generation") pending.generation = { ...explicit, generation: sourceGeneration }
+        const revision = table === "generation" || insert ? "1" : String(BigInt(String(current?.revision)) + 1n)
+        if (table === "generation") {
+          if (insert) {
+            expect(values).toEqual([tenant.userId, semanticsVersion, consent.expectedConsentVersion])
+            pending.generation = { ...explicit, generation: "1", consentVersion: values[2] }
+          } else {
+            expect(values).toEqual([tenant.userId, semanticsVersion, current?.generation, current?.consentVersion, consent.expectedConsentVersion])
+            pending.generation = { ...explicit, generation: String(BigInt(String(current?.generation)) + 1n), consentVersion: values[4] }
+          }
+        }
         else if (table === "producer") pending.producer = { ...explicit, sourceGeneration: values[offset + 2], revision,
           ...columnValues(producerColumns, insert ? values.slice(3) : values.slice(0, 5)) }
         else if (table === "verifier") pending.verifier = { ...explicit, sourceGeneration: values[2], producerRevision: values[3],
@@ -392,7 +402,7 @@ describe("explicit Objective coverage owner build", () => {
     const client = { query, release: vi.fn() } as unknown as pg.PoolClient
     const pool = { connect: async () => client }
     const build = (intent: RootTaskHistoryEligibleOwnerBuildIntent = advance) =>
-      runExplicitObjectiveRootTaskHistoryEligibleOwnerBuildStep(pool, tenant, intent)
+      runExplicitObjectiveRootTaskHistoryEligibleOwnerBuildStep(pool, tenant, intent, async () => true)
     const readProof = async (target: { userId: string; semanticsVersion: number }) => {
       await query("BEGIN ISOLATION LEVEL READ COMMITTED")
       try {
@@ -405,8 +415,12 @@ describe("explicit Objective coverage owner build", () => {
     await expect(readProof(explicit)).resolves.toEqual({ status: "unavailable" })
     await expect(build({ ...advance, expectedSourceGeneration: old.sourceGeneration })).resolves.toEqual({ status: "unavailable" })
     expect(durable).toEqual({})
+    await expect(runExplicitObjectiveRootTaskHistoryEligibleOwnerBuildStep(pool, tenant,
+      { ...consent, kind: "bootstrap" })).resolves.toEqual({ status: "unavailable" })
+    expect(durable).toEqual({})
     await expect(build({ ...consent, kind: "bootstrap" })).resolves.toEqual({ status: "bootstrapped", sourceGeneration, replayed: false })
     expect(Object.keys(durable)).toEqual(["generation"])
+    expect(durable.generation).toMatchObject({ ...explicit, generation: sourceGeneration, consentVersion: consent.expectedConsentVersion })
 
     await expect(build()).resolves.toEqual({ status: "advanced", phase: "producer", sourceGeneration })
     expect(durable.producer).toMatchObject({ ...explicit, revision: "2", lastExhaustedSessionId: owner.sessionId })
@@ -431,5 +445,12 @@ describe("explicit Objective coverage owner build", () => {
     expect(query.mock.calls.filter(([sql]) => sql.startsWith("INSERT INTO " + tableNames.certificate))).toHaveLength(1)
     await expect(readProof(explicit)).resolves.toEqual({ status: "exact", certificate })
     await expect(readProof(legacy)).resolves.toEqual({ status: "exact", certificate: old })
+
+    const beforeRevokedRebind = structuredClone(durable.generation)
+    consent.expectedConsentVersion = 5
+    revokeAfterRebind = true
+    await expect(build({ kind: "bootstrap", expectedConsentVersion: 5 })).resolves.toEqual({ status: "unavailable" })
+    expect(durable.generation).toEqual(beforeRevokedRebind)
+    expect(durable.certificate).toEqual(certificate)
   })
 })
