@@ -8,7 +8,7 @@ import { acquireApplicationSubmissionStartFence } from "../runtime/interrupt/app
 import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { hasHeldSubmissionRouteBoundaryObserver, observeHeldSubmissionRouteBoundary, runHeldSubmissionRoute, type HeldSubmissionRouteProtection } from "./application-submission-held-route.js";
-import { abortActiveReviewedRouteBeforeInspection, abortObservedCompletedFillRoute, createSubmissionRouteCandidateObserver, finishUnmatchedSubmissionRoute, handleStartedCompletedFillRoute, invokeActiveReviewedRelease, isCompletedFillNativeNavigation, observeActiveReviewedFence, observeActiveReviewedRouteEntry, observeActiveReviewedRoutePhase, type ActiveReviewedRoutePhaseObserver } from "./application-submission-route-candidate.js";
+import { abortActiveReviewedRouteBeforeInspection, abortObservedCompletedFillRoute, createActiveReviewedFenceObserver, createSubmissionRouteCandidateObserver, finishUnmatchedSubmissionRoute, handleStartedCompletedFillRoute, invokeActiveReviewedRelease, isCompletedFillNativeNavigation, observeActiveReviewedFence, observeActiveReviewedRouteEntry, observeActiveReviewedRoutePhase, type ActiveReviewedRoutePhaseObserver } from "./application-submission-route-candidate.js";
 import { notifyCompletedFillRouteCandidate } from "./application-completed-fill-route-observation.js";
 const ROUTE_CONTINUATION_ACK_TIMEOUT_MS = 8_000;
 /** Acknowledge only dispatch of this exact paused request through the protected single hop. */
@@ -139,7 +139,7 @@ export function createApplicationSubmissionRouteHandler(
           return;
         }
         state.submissionExecutionStartAttempted = true;
-        const fence = await acquireApplicationSubmissionStartFence(getPool(), state.approvedTurnScope!);
+        const fence = await acquireApplicationSubmissionStartFence(getPool(), state.approvedTurnScope!, createActiveReviewedFenceObserver(reviewed?.observePhase));
         observeActiveReviewedFence(reviewed?.observePhase, fence.state);
         if (fence.state === "uncertain") {
           state.pendingSubmissionFence = fence;

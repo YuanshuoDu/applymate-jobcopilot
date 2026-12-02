@@ -21,6 +21,8 @@ vi.mock("./reviewed-application-submit-stop.js", () => ({ persistReviewedSubmiss
 import {
   inspectApplicationSubmitRequestFence,
   inspectApprovedReviewedSubmissionStart,
+  type ApplicationSubmitFenceDiagnostic,
+  type ApplicationSubmitFenceDiagnosticCapture,
   type SubmissionRequestProof,
 } from "./reviewed-application-submit-request-fence.js"
 
@@ -212,8 +214,9 @@ async function fixture(options: Options = {}) {
     query, client, connect, scope,
     expected: { kind: "reviewed", sourceTurnId: source.sourceTurnId, reservationId: attempt.id,
       artifactHash: approvalScope.resourceHash, consumedAt: consumedTime.toISOString() } as const,
-    inspect: (marker?: SubmissionRequestProof) => inspectApplicationSubmitRequestFence(pool, client, scope,
-      marker ? { kind: "boundary", marker } : { kind: "marker" }),
+    inspect: (marker?: SubmissionRequestProof, diagnosticCapture?: ApplicationSubmitFenceDiagnosticCapture) => inspectApplicationSubmitRequestFence(
+      pool, client, scope, marker ? { kind: "boundary", marker } : { kind: "marker" }, diagnosticCapture,
+    ),
     inspectNormallyCompletedMarker: () => inspectApplicationSubmitRequestFence(pool, client, scope, { kind: "normal_completed_marker" }),
     inspectNormallyCompletedGrant: (marker: SubmissionRequestProof) => inspectApplicationSubmitRequestFence(pool, client, scope,
       { kind: "normal_completed_grant", marker }),
@@ -402,6 +405,36 @@ describe("reviewed application submit request proof", () => {
       })
       expect(phase.connect).not.toHaveBeenCalled()
     }
+  })
+
+  const fenceRejections = [
+    { label: "scope", options: { scopeTurnId: "another-turn" }, rejection: "scope_mismatch" },
+    { label: "selection", options: { lockedInput: changedInput }, rejection: "selection_mismatch" },
+    { label: "task state", options: { checkpoint: "form_fill_complete" }, rejection: "task_state_mismatch" },
+    { label: "attempt", options: { attempt: "wrong-hash" }, rejection: "attempt_mismatch" },
+    { label: "approval time", options: { approval: "consumed-at-expiry" }, rejection: "approval_mismatch" },
+    { label: "start marker", options: { marker: "exact" }, rejection: "start_marker_mismatch" },
+    { label: "material proof", options: { sourceDrift: true }, rejection: "material_proof_mismatch" },
+  ] satisfies Array<{ label: string; options: Options; rejection: ApplicationSubmitFenceDiagnostic["rejection"] }>
+
+  it.each(fenceRejections)("observes only the fixed marker rejection class for $label", async ({ options, rejection }) => {
+    const request = await fixture(options)
+    const diagnosticCapture: ApplicationSubmitFenceDiagnosticCapture = {}
+    await expect(request.inspect(undefined, diagnosticCapture)).resolves.toEqual({ kind: "inactive" })
+    expect(diagnosticCapture.value).toEqual({ phase: "marker", rejection })
+    expect(JSON.stringify(diagnosticCapture)).not.toContain(content)
+  })
+
+  it("distinguishes marker and boundary lineage supersession without changing their result", async () => {
+    const marker = await fixture({ superseded: true })
+    const markerDiagnostic: ApplicationSubmitFenceDiagnosticCapture = {}
+    await expect(marker.inspect(undefined, markerDiagnostic)).resolves.toEqual({ kind: "superseded" })
+    expect(markerDiagnostic.value).toEqual({ phase: "marker", rejection: "lineage_superseded" })
+
+    const boundary = await fixture({ superseded: true, checkpoint: "submission_request_started", marker: "exact" })
+    const boundaryDiagnostic: ApplicationSubmitFenceDiagnosticCapture = {}
+    await expect(boundary.inspect(boundary.expected, boundaryDiagnostic)).resolves.toEqual({ kind: "inactive" })
+    expect(boundaryDiagnostic.value).toEqual({ phase: "boundary", rejection: "lineage_superseded" })
   })
 
   it.each([

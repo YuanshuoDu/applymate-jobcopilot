@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Frame, Page, Request, Route } from "playwright-core";
+import type { ApplicationSubmitFenceDiagnosticObserver } from "../db/reviewed-application-submit-request-fence.js";
 import { UNCONFIRMED_SUBMISSION_MESSAGE } from "../db/submission-guard.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { createHeldSubmissionRouteProtection, readHeldSubmissionRouteOutcome } from "./application-submission-held-route.js";
@@ -177,6 +178,23 @@ describe("paused reviewed request before the database start fence", () => {
     },
   )
 
+  it("forwards a locked fence rejection only through the active fixture observer", async () => {
+    const phases: string[] = []
+    const release = fakeRelease()
+    const fixture = paused({ kind: "reviewed-required", verify: vi.fn().mockReturnValue(true), release,
+      observePhase: phase => { phases.push(phase) } })
+    mocks.acquire.mockResolvedValueOnce({ state: "inactive", release: vi.fn() })
+    await fixture.handle()
+
+    const observer = mocks.acquire.mock.calls[0]?.[2] as ApplicationSubmitFenceDiagnosticObserver | undefined
+    expect(observer).toBeTypeOf("function")
+    observer?.({ phase: "marker", rejection: "approval_mismatch" })
+    expect(phases).toEqual(["route_entry", "candidate_admitted", "verification_accepted", "fence_inactive",
+      "fence_marker_approval_mismatch"])
+    expect(release).not.toHaveBeenCalled()
+    expect(fixture.controls.continue).not.toHaveBeenCalled()
+  })
+
   it("keeps the release method receiver and suppresses duplicate or foreign route phases", async () => {
     const phases: string[] = []
     const release = vi.fn<ReviewedSubmissionRelease>(function (this: { attemptToken: string }) {
@@ -208,7 +226,7 @@ describe("paused reviewed request before the database start fence", () => {
     await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
     expect(verify).toHaveBeenCalledExactlyOnceWith(fixture.request);
     expect(release).toHaveBeenCalledExactlyOnceWith(fixture.request, expect.any(AbortSignal));
-    expect(mocks.acquire).toHaveBeenCalledExactlyOnceWith(expect.anything(), scope);
+    expect(mocks.acquire).toHaveBeenCalledExactlyOnceWith(expect.anything(), scope, undefined);
     expect(verify.mock.invocationCallOrder[0]).toBeLessThan(mocks.acquire.mock.invocationCallOrder[0]!);
     expect(mocks.acquire.mock.invocationCallOrder[0]).toBeLessThan(release.mock.invocationCallOrder[0]!);
     expect(fixture.state.pendingSubmissionFence).toMatchObject({ state: "ready" });

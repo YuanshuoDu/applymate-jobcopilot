@@ -1,4 +1,5 @@
 import type { Frame, Page, Request, Route } from "playwright-core"
+import type { ApplicationSubmitFenceDiagnostic, ApplicationSubmitFenceDiagnosticObserver, ApplicationSubmitFenceRejection } from "../db/reviewed-application-submit-request-fence.js"
 import { matchesSubmissionRequest } from "../flows/submission-intent.js"
 import type { SubmissionRequestIntent } from "../flows/submission-intent.js"
 
@@ -12,7 +13,13 @@ export type CompletedFillRouteBoundary = typeof COMPLETED_FILL_ROUTE_BOUNDARIES[
 export type CompletedFillRouteBoundaryObserver = (value: CompletedFillRouteBoundary) => void | PromiseLike<unknown>
 type RouteCandidateObserver = (value: CompletedFillRouteBoundary) => unknown
 export const ACTIVE_REVIEWED_ROUTE_PHASES = ["route_entry", "candidate_admitted", "candidate_rejected", "verification_rejected",
-  "verification_accepted", "fence_stopped", "fence_inactive", "fence_uncertain", "fence_ready", "release_invoked"] as const
+  "verification_accepted", "fence_stopped", "fence_inactive", "fence_uncertain", "fence_ready", "release_invoked",
+  "fence_marker_lineage_superseded", "fence_marker_scope_mismatch", "fence_marker_selection_mismatch",
+  "fence_marker_task_state_mismatch", "fence_marker_attempt_mismatch", "fence_marker_approval_mismatch",
+  "fence_marker_start_marker_mismatch", "fence_marker_material_proof_mismatch", "fence_marker_cas_miss",
+  "fence_boundary_lineage_superseded", "fence_boundary_scope_mismatch", "fence_boundary_selection_mismatch",
+  "fence_boundary_task_state_mismatch", "fence_boundary_attempt_mismatch", "fence_boundary_approval_mismatch",
+  "fence_boundary_start_marker_mismatch", "fence_boundary_material_proof_mismatch"] as const
 export type ActiveReviewedRoutePhase = typeof ACTIVE_REVIEWED_ROUTE_PHASES[number]
 export type ActiveReviewedRoutePhaseObserver = (value: ActiveReviewedRoutePhase) => void | PromiseLike<unknown>
 type ActiveReviewedProtection = Readonly<{ kind: string; observePhase?: ActiveReviewedRoutePhaseObserver }>
@@ -83,6 +90,30 @@ export function observeActiveReviewedFence(
   const phase = state === "ready" ? "fence_ready" : state === "stopped" ? "fence_stopped"
     : state === "inactive" ? "fence_inactive" : "fence_uncertain"
   observeActiveReviewedRoutePhase(observer, phase)
+}
+
+export function createActiveReviewedFenceObserver(
+  observer: ActiveReviewedRoutePhaseObserver | undefined,
+): ApplicationSubmitFenceDiagnosticObserver | undefined {
+  if (typeof observer !== "function") return undefined
+  return diagnostic => observeActiveReviewedRoutePhase(observer, activeFenceDiagnosticPhase(diagnostic))
+}
+
+function activeFenceDiagnosticPhase(diagnostic: ApplicationSubmitFenceDiagnostic): ActiveReviewedRoutePhase {
+  const marker: Record<ApplicationSubmitFenceRejection, ActiveReviewedRoutePhase> = {
+    lineage_superseded: "fence_marker_lineage_superseded", scope_mismatch: "fence_marker_scope_mismatch",
+    selection_mismatch: "fence_marker_selection_mismatch", task_state_mismatch: "fence_marker_task_state_mismatch",
+    attempt_mismatch: "fence_marker_attempt_mismatch", approval_mismatch: "fence_marker_approval_mismatch",
+    start_marker_mismatch: "fence_marker_start_marker_mismatch", material_proof_mismatch: "fence_marker_material_proof_mismatch",
+    marker_cas_miss: "fence_marker_cas_miss",
+  }
+  const boundary: Record<Exclude<ApplicationSubmitFenceRejection, "marker_cas_miss">, ActiveReviewedRoutePhase> = {
+    lineage_superseded: "fence_boundary_lineage_superseded", scope_mismatch: "fence_boundary_scope_mismatch",
+    selection_mismatch: "fence_boundary_selection_mismatch", task_state_mismatch: "fence_boundary_task_state_mismatch",
+    attempt_mismatch: "fence_boundary_attempt_mismatch", approval_mismatch: "fence_boundary_approval_mismatch",
+    start_marker_mismatch: "fence_boundary_start_marker_mismatch", material_proof_mismatch: "fence_boundary_material_proof_mismatch",
+  }
+  return diagnostic.phase === "marker" ? marker[diagnostic.rejection] : boundary[diagnostic.rejection]
 }
 
 export function invokeActiveReviewedRelease<T>(

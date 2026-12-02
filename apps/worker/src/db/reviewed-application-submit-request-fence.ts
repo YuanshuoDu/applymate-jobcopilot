@@ -33,6 +33,15 @@ type RequestProofResult = Readonly<{ kind: "current"; proof: SubmissionRequestPr
   | Readonly<{ kind: "stopped_before_release" }>
   | Readonly<{ kind: "reviewed_stop_unproven" }>
   | Readonly<{ kind: "stopped" | "inactive" | "superseded" }>
+export type ApplicationSubmitFenceRejection = "lineage_superseded" | "scope_mismatch" | "selection_mismatch"
+  | "task_state_mismatch" | "attempt_mismatch" | "approval_mismatch" | "start_marker_mismatch" | "material_proof_mismatch"
+  | "marker_cas_miss"
+type ApplicationSubmitFenceProofRejection = Exclude<ApplicationSubmitFenceRejection, "marker_cas_miss">
+export type ApplicationSubmitFenceDiagnostic =
+  | Readonly<{ phase: "marker"; rejection: ApplicationSubmitFenceProofRejection | "marker_cas_miss" }>
+  | Readonly<{ phase: "boundary"; rejection: ApplicationSubmitFenceProofRejection }>
+export type ApplicationSubmitFenceDiagnosticObserver = (diagnostic: ApplicationSubmitFenceDiagnostic) => void | PromiseLike<unknown>
+export type ApplicationSubmitFenceDiagnosticCapture = { value?: ApplicationSubmitFenceDiagnostic }
 type AttemptRow = {
   id: string; userId: string; jobId: string; receiptId: string; constraintHash: string; artifactHash: string; state: string
 }
@@ -40,6 +49,7 @@ type AttemptRow = {
 /** Checks one phase on the open tenant transaction and leaves its fences held for the caller. */
 export async function inspectApplicationSubmitRequestFence(
   pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, phase: RequestPhase,
+  diagnosticCapture?: ApplicationSubmitFenceDiagnosticCapture,
 ): Promise<RequestProofResult> {
   const normalCompletedMarker = phase.kind === "normal_completed_marker"
   const normalCompletedGrant = phase.kind === "normal_completed_grant"
@@ -52,23 +62,36 @@ export async function inspectApplicationSubmitRequestFence(
   const needsSourceFence = hint.kind === "selected" || expected?.kind === "reviewed"
   if (needsSourceFence) await acquireSourceMaterialFence(client, [scope.userId])
 
+  let inactiveRejection: ApplicationSubmitFenceRejection | undefined
+  const reject = (reason: ApplicationSubmitFenceRejection): RequestProofResult => {
+    inactiveRejection = reason
+    return { kind: "inactive" }
+  }
+  const report = (reason: ApplicationSubmitFenceRejection): void => {
+    if (phase.kind === "marker") {
+      if (diagnosticCapture) diagnosticCapture.value = { phase: "marker", rejection: reason }
+    } else if (phase.kind === "boundary" && reason !== "marker_cas_miss") {
+      if (diagnosticCapture) diagnosticCapture.value = { phase: "boundary", rejection: reason }
+    }
+  }
   const result = await withExactAttemptFence(client, scope, async (): Promise<RequestProofResult> => {
     const normalCompletion = normalCompletionPhase && await hasNormallyCompletedApplicationSubmissionTurnWithClient(client, scope)
-    if (normalCompletionPhase && !normalCompletion) return { kind: "inactive" }
+    if (normalCompletionPhase && !normalCompletion) return reject("scope_mismatch")
     const stopped = normalCompletion ? false : await readApplicationSubmissionStoppedWithClient(client, scope)
     const exactReviewedBoundary = (phase.kind === "boundary" || normalCompletedGrant) && expected?.kind === "reviewed"
     const stoppedResult = (): RequestProofResult => exactReviewedBoundary ? { kind: "reviewed_stop_unproven" } : { kind: "stopped" }
-    const invalidProof = (): RequestProofResult => stopped && !normalCompletion ? stoppedResult() : { kind: "inactive" }
+    const invalidProof = (reason: ApplicationSubmitFenceRejection): RequestProofResult => stopped && !normalCompletion
+      ? stoppedResult() : reject(reason)
     if (stopped && !normalCompletion && !exactReviewedBoundary) return { kind: "stopped" }
     const selection = await readReviewedApplicationSubmitSelection(client, scope)
-    if (!sameSelection(hint, selection) || selection.kind === "invalid") return invalidProof()
+    if (!sameSelection(hint, selection) || selection.kind === "invalid") return invalidProof("selection_mismatch")
     if (selection.kind === "absent") {
-      if (normalCompletionPhase) return { kind: "inactive" }
-      if (expected?.kind === "reviewed" || await hasReviewedSubmissionEvidence(client, scope)) return stopped ? stoppedResult() : { kind: "inactive" }
+      if (normalCompletionPhase) return reject("selection_mismatch")
+      if (expected?.kind === "reviewed" || await hasReviewedSubmissionEvidence(client, scope)) return invalidProof("selection_mismatch")
       return { kind: "current", proof: { kind: "legacy" } }
     }
     if (expected && (expected.kind !== "reviewed" || expected.sourceTurnId !== selection.sourceTurnId)) {
-      return invalidProof()
+      return invalidProof("selection_mismatch")
     }
     if (normalCompletedMarker) {
       const key = {
@@ -80,11 +103,13 @@ export async function inspectApplicationSubmitRequestFence(
         'SELECT "id" FROM "application_task_events" WHERE "id" = ANY($1::text[]) LIMIT 4',
         [APPLICATION_SUBMISSION_STOP_STAGES.map(stage => applicationSubmissionStopEventId(key, stage))],
       )
-      if (priorStages.rows.length !== 0) return { kind: "inactive" }
+      if (priorStages.rows.length !== 0) return reject("start_marker_mismatch")
     }
     const requestPhase = phase.kind === "marker" || normalCompletedMarker ? "marker" : "boundary"
-    const proof = await readCurrentReviewedRequest(pool, client, scope, requestPhase, selection.sourceTurnId)
-    if (!proof || (expected?.kind === "reviewed" && !sameReservation(expected, proof))) return invalidProof()
+    const proofRead = await readCurrentReviewedRequest(pool, client, scope, requestPhase, selection.sourceTurnId)
+    if (proofRead.kind !== "current") return invalidProof(proofRead.rejection)
+    const proof = proofRead.proof
+    if (expected?.kind === "reviewed" && !sameReservation(expected, proof)) return invalidProof("attempt_mismatch")
     if (stopped && !normalCompletion && proof.kind === "reviewed" && await persistReviewedSubmissionStopBeforeRelease(client, scope, proof)) {
       return { kind: "stopped_before_release" }
     }
@@ -92,8 +117,10 @@ export async function inspectApplicationSubmitRequestFence(
     return { kind: "current", proof }
   })
   if (result.kind === "superseded") {
+    report("lineage_superseded")
     return { kind: (phase.kind === "boundary" || normalCompletedGrant) && (hint.kind !== "absent" || expected?.kind === "reviewed") ? "inactive" : "superseded" }
   }
+  if (result.kind === "current" && result.value.kind === "inactive" && inactiveRejection) report(inactiveRejection)
   return result.value
 }
 
@@ -108,8 +135,10 @@ function sameReservation(a: ReviewedRequestProof, b: ReviewedRequestProof): bool
 
 async function readCurrentReviewedRequest(
   pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, phase: "marker" | "boundary", sourceTurnId: string,
-): Promise<ReviewedRequestProof | null> {
-  if (scope.turnId !== scope.fillTurnId || !scope.workerTaskId.trim() || !scope.executionId.trim()) return null
+): Promise<Readonly<{ kind: "current"; proof: ReviewedRequestProof } | { kind: "inactive"; rejection: ApplicationSubmitFenceRejection }>> {
+  if (scope.turnId !== scope.fillTurnId || !scope.workerTaskId.trim() || !scope.executionId.trim()) {
+    return { kind: "inactive", rejection: "scope_mismatch" }
+  }
   const expectedCheckpoint = phase === "marker" ? "browser_active" : "submission_request_started"
   const tasks = await client.query<{ status: string; checkpoint: string; workerTaskId: string | null }>(
     `SELECT "status", "checkpoint", "workerTaskId" FROM "application_tasks"
@@ -119,7 +148,7 @@ async function readCurrentReviewedRequest(
   )
   const task = tasks.rows[0]
   if (tasks.rows.length !== 1 || task?.status !== "filling" || task.checkpoint !== expectedCheckpoint
-    || task.workerTaskId !== scope.workerTaskId) return null
+    || task.workerTaskId !== scope.workerTaskId) return { kind: "inactive", rejection: "task_state_mismatch" }
 
   const attempts = await client.query<AttemptRow>(
     `SELECT "id", "userId", "jobId", "receiptId", "constraintHash", "artifactHash", "state"
@@ -128,23 +157,34 @@ async function readCurrentReviewedRequest(
   )
   const attempt = attempts.rows[0]
   if (attempts.rows.length !== 1 || !attempt?.id || attempt.userId !== scope.userId || attempt.jobId !== scope.jobId
-    || attempt.receiptId !== scope.approvalId || attempt.constraintHash !== scope.constraintHash || attempt.state !== "reserved") return null
+    || attempt.receiptId !== scope.approvalId || attempt.constraintHash !== scope.constraintHash || attempt.state !== "reserved") {
+    return { kind: "inactive", rejection: "attempt_mismatch" }
+  }
 
   const approvals = createPgApprovalStore(pool, { userId: scope.userId })
   const approval = await approvals.inspectSubmissionInTransaction(client, scope.approvalId, scope)
   if (!approval || approval.status !== "consumed" || approval.scope.toolCallId !== `application-submit:${scope.applicationTaskId}`
-    || attempt.artifactHash !== approval.scope.resourceHash || !approval.consumedAt) return null
+    || !approval.consumedAt) {
+    return { kind: "inactive", rejection: "approval_mismatch" }
+  }
+  if (attempt.artifactHash !== approval.scope.resourceHash) return { kind: "inactive", rejection: "attempt_mismatch" }
   const decidedAt = Date.parse(approval.decidedAt ?? "")
   const consumedAt = Date.parse(approval.consumedAt)
   const expiresAt = Date.parse(approval.scope.expiresAt)
-  if (!(decidedAt <= consumedAt && consumedAt < expiresAt)) return null
+  if (!(decidedAt <= consumedAt && consumedAt < expiresAt)) return { kind: "inactive", rejection: "approval_mismatch" }
 
-  if (!await hasExpectedApplicationSubmissionStartMarkerWithClient(client, scope, phase)) return null
+  if (!await hasExpectedApplicationSubmissionStartMarkerWithClient(client, scope, phase)) {
+    return { kind: "inactive", rejection: "start_marker_mismatch" }
+  }
   const material = await readReviewedApplicationSubmitMaterial({
     client, identity: scope, sourceTurnId, currentSource: true, approval: { ...approval.scope, payload: approval.payload },
   })
-  if (!material?.reviewedCoverLetter || material.artifactHash !== approval.scope.resourceHash) return null
-  return { kind: "reviewed", sourceTurnId, reservationId: attempt.id, artifactHash: material.artifactHash, consumedAt: approval.consumedAt }
+  if (!material?.reviewedCoverLetter || material.artifactHash !== approval.scope.resourceHash) {
+    return { kind: "inactive", rejection: "material_proof_mismatch" }
+  }
+  return { kind: "current", proof: {
+    kind: "reviewed", sourceTurnId, reservationId: attempt.id, artifactHash: material.artifactHash, consumedAt: approval.consumedAt,
+  } }
 }
 
 export async function readApplicationSubmissionStoppedWithClient(client: PoolClient, scope: ApplicationSubmissionStartScope): Promise<boolean> {
