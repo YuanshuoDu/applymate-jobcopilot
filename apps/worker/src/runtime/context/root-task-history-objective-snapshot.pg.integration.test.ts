@@ -1905,8 +1905,10 @@ async function readOwnerBuildPlannerPlan(observer: Pool, anchor: BuildWitnessAnc
     "probe_plan_receipt_unproved")
     const completed = await client.query<{ id: string; itemId: string | null; correlationId: string | null; taskId: string | null; payload: unknown }>(
       'SELECT "id","itemId","correlationId","taskId","payload" FROM "agent_events"'
-      + ' WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3 AND "type"=$4 AND "correlationId"=$5 LIMIT 2',
-      [anchor.sessionId, anchor.turnId, rootTaskId, "tool_call.completed", "owner-build-plan"],
+      + ' WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3 AND "type"=$4 AND "correlationId"=$5'
+      + ' AND "itemId"=$6 AND "idempotencyKey"=$7 LIMIT 2',
+      [anchor.sessionId, anchor.turnId, rootTaskId, "tool_call.completed", "owner-build-plan",
+        call.id, `turn:${anchor.turnId}:event:tool-finished:owner-build-plan`],
     )
     const event = completed.rows[0], payload = ownerBuildRecord(event?.payload)
     ownerBuildCheck(completed.rows.length === 1 && event?.itemId === call.id && event.correlationId === "owner-build-plan"
