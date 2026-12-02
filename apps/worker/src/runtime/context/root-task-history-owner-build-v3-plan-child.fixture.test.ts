@@ -1,5 +1,7 @@
 import { fileURLToPath } from "node:url"
+import { Value } from "@sinclair/typebox/value"
 import { describe, expect, it } from "vitest"
+import { WaitSubagentsInputSchema } from "../tools/coordination-tools"
 
 const modulePath = fileURLToPath(new URL("./root-task-history-owner-build-v3-plan-child.fixture.mjs", import.meta.url))
 const modeModulePath = fileURLToPath(new URL("./root-task-history-owner-build-v3-restart-mode.fixture.mjs", import.meta.url))
@@ -95,9 +97,13 @@ describe("owner build fresh planned child fixture", () => {
   it("waits on the one accepted child using the same Root Turn before completing", async () => {
     const request = { metadata: { turnId: "probe-turn" }, messages: [] }
     const parts = await collect(fixture.ownerBuildV3PlanChildWait(input, taskId, request, usage)) as Array<Record<string, unknown>>
-    expect(parts).toContainEqual({ type: "tool_call_completed", callId: "owner-build-child-wait", name: "agent.wait", arguments: {
-      idempotencyKey: "owner-build-child-wait:probe-turn", taskIds: [taskId], mode: "all", timeoutMs: 120_000,
+    const wait = parts.find(part => part.type === "tool_call_completed" && part.name === "agent.wait")
+    expect(wait).toMatchObject({ callId: "owner-build-child-wait", arguments: {
+      idempotencyKey: "owner-build-child-wait:probe-turn", taskIds: [taskId], mode: "all", timeoutMs: 30_000,
     } })
+    const args = wait && typeof wait.arguments === "object" ? wait.arguments : undefined
+    expect(Value.Check(WaitSubagentsInputSchema, args)).toBe(true)
+    expect(Value.Check(WaitSubagentsInputSchema, { ...(args as object), timeoutMs: 30_001 })).toBe(false)
   })
 
   it("emits the final response only for the exact durable wait and current typed result", () => {

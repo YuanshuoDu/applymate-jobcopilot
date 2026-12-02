@@ -1189,6 +1189,7 @@ const ownerBuildMarkers = new Set([
   "OWNER_BUILD_READY", "OWNER_BUILD_PROBE_ARMED", "OWNER_BUILD_CAPTURED", "OWNER_BUILD_PLAN_ACCEPTED", "OWNER_BUILD_REPLAYED", "OWNER_BUILD_CLOSED",
   "OWNER_BUILD_NOMINATOR_ATTESTED", "OWNER_BUILD_NOMINATION_HELD", "OWNER_BUILD_COLD_ARMED", "OWNER_BUILD_COLD_HISTORY_UNAVAILABLE",
   "OWNER_BUILD_PROBE_MODEL_SELECTED", "OWNER_BUILD_PROBE_MODEL_NOT_SELECTED", "OWNER_BUILD_CAPTURE_FAILED", "OWNER_BUILD_CHILD_RESULT_VERIFIED",
+  "OWNER_BUILD_CHILD_WAIT_ISSUED", "OWNER_BUILD_CHILD_WAIT_REPLY_SEEN", "OWNER_BUILD_CHILD_WAIT_RESUMED_RESULT_SEEN",
 ])
 type BuildWitnessWorker = { process: ChildProcess; markers: Set<string>; failed: boolean; joined: boolean }
 type BuildWitnessQueue = Queue<RootTaskHistoryEligibleOwnerBuildJobData>
@@ -1515,7 +1516,13 @@ async function waitBuildTurnParked(observer: Pool, anchor: BuildWitnessAnchor, w
     [anchor.turnId, anchor.sessionId, anchor.userId, "turn.started", "orchestrator", "user", JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)])).rows
     ownerBuildCheck(row.length <= 1, "ambiguous_native_start")
     if (!row[0]) return undefined
-    ownerBuildCheck(row[0].executionMode === "canonical_task_graph" && row[0].status !== "failed", "native_turn_failed")
+    if (row[0].status === "failed") {
+      const phase = worker.markers.has("OWNER_BUILD_CHILD_WAIT_RESUMED_RESULT_SEEN") ? "wait_resumed_result"
+        : worker.markers.has("OWNER_BUILD_CHILD_WAIT_REPLY_SEEN") ? "wait_reply"
+        : worker.markers.has("OWNER_BUILD_CHILD_WAIT_ISSUED") ? "wait_issued_no_reply" : "wait_not_issued"
+      ownerBuildCheck(false, "native_turn_failed_" + phase)
+    }
+    ownerBuildCheck(row[0].executionMode === "canonical_task_graph", "native_turn_mode_invalid")
     return row[0].status === expected ? { ...anchor, rootTaskId: row[0].rootTaskId, startEventId: row[0].startEventId } : undefined
   }, worker)
 }

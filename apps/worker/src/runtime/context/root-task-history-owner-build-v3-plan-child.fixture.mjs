@@ -49,13 +49,16 @@ export async function* ownerBuildV3PlanChildWait(input, taskId, request, usage, 
   const initialWait = toolOutput(request, "owner-build-child-wait")
   yield usage
   if (initialWait === undefined) {
+    marker("OWNER_BUILD_CHILD_WAIT_ISSUED")
     yield { type: "tool_call_completed", callId: "owner-build-child-wait", name: "agent.wait", arguments: {
-      idempotencyKey: "owner-build-child-wait:" + request.metadata.turnId, taskIds: [taskId], mode: "all", timeoutMs: 120_000,
+      idempotencyKey: "owner-build-child-wait:" + request.metadata.turnId, taskIds: [taskId], mode: "all", timeoutMs: 30_000,
     } }
     yield { type: "completed", finishReason: "tool_calls" }
     return
   }
+  marker("OWNER_BUILD_CHILD_WAIT_REPLY_SEEN")
   const resumedWait = initialWait?.status === "waiting" ? toolOutput(request, "wait:" + initialWait.waitId) : undefined
+  if (resumedWait !== undefined) marker("OWNER_BUILD_CHILD_WAIT_RESUMED_RESULT_SEEN")
   const final = ownerBuildV3FreshChildFinal(input, taskId, initialWait, resumedWait)
   marker("OWNER_BUILD_CHILD_RESULT_VERIFIED")
   yield { type: "text_delta", text: JSON.stringify(final) }
