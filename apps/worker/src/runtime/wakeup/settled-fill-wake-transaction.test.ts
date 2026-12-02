@@ -30,7 +30,8 @@ const BODY = "The form was filled without submission. Review the current job, ma
 const QUEUED_BODY = "User approved this job for background submission."
 
 async function fixture(options: { phase?: "prequeue" | "queued"; stop?: boolean; pause?: boolean; otherWait?: boolean;
-  ownerMismatch?: boolean; eventMismatch?: boolean; ackRows?: number; liveTurnLease?: boolean } = {}) {
+  ownerMismatch?: boolean; eventMismatch?: boolean; ackRows?: number; liveTurnLease?: boolean;
+  queueFault?: "wrong-wrapper-receipt" | "extra-wrapper-approval" | "wrong-submit-receipt" | "extra-submit-approval" } = {}) {
   const expiresAt = new Date("2099-01-01T00:00:00.000Z"), decidedAt = new Date("2026-01-01T00:00:00.000Z"), revision = 5
   const scope = { userId: USER, sessionId: SESSION, turnId: TURN, jobId: JOB, toolCallId: TOOL,
     action: "submit_application" as const, resourceHash: RESOURCE, materialHash: MATERIAL, answersHash: ANSWERS, revision, expiresAt }
@@ -76,7 +77,7 @@ async function fixture(options: { phase?: "prequeue" | "queued"; stop?: boolean;
     resumeId: "resume_1", question: null }
   const job = { id: JOB, userId: USER, url: "https://example.test/apply", status: "saved",
     workflowState: "ready_to_apply", appliedAt: null }
-  const queueRows = options.phase === "queued" ? queuedSubmission(scopeHash) : { event: null, outbox: null, app: null, job: null }
+  const queueRows = options.phase === "queued" ? queuedSubmission(scopeHash, options.queueFault) : { event: null, outbox: null, app: null, job: null }
   if (queueRows.app) Object.assign(app, queueRows.app)
   if (queueRows.job) Object.assign(job, queueRows.job)
   const calls: Array<{ sql: string; params?: unknown[] }> = []
@@ -106,23 +107,32 @@ async function fixture(options: { phase?: "prequeue" | "queued"; stop?: boolean;
   const client = { query, release: vi.fn() } as unknown as pg.PoolClient
   proofState.selection = { kind: "selected", sourceTurnId: SOURCE }
   proofState.material = { artifactHash: RESOURCE, reviewedCoverLetter: "current" }
-  return { client, calls, payload, hint: { id: "wake_outbox", aggregateId: SESSION, payload }, app, job, scopeHash }
+  return { client, calls, payload, hint: { id: "wake_outbox", aggregateId: SESSION, payload }, app, job, scopeHash, queueRows }
 }
 
-function queuedSubmission(scopeHash: string) {
+function queuedSubmission(scopeHash: string, fault?: "wrong-wrapper-receipt" | "extra-wrapper-approval" | "wrong-submit-receipt" | "extra-submit-approval") {
   const digest = createHash("sha256").update(JSON.stringify([APP, TURN, APPROVAL])).digest("hex")
   const workerTaskId = `apply-submit-${digest}`
   const common = { applicationTaskId: APP, userId: USER, jobId: JOB, sessionId: SESSION, fillTurnId: TURN,
     approvalId: APPROVAL, receiptId: APPROVAL, constraintHash: scopeHash, workerTaskId }
+  const submitPayload: Record<string, unknown> = {
+    applicationTaskId: APP, jobId: JOB, userId: USER, applyUrl: "https://example.test/apply", personaId: "server-side",
+    resumePath: "", operation: "submit", sessionId: SESSION, fillTurnId: TURN,
+    receiptId: fault === "wrong-submit-receipt" ? "another-approval" : APPROVAL, constraintHash: scopeHash,
+  }
+  if (fault === "extra-submit-approval") submitPayload.approvalId = APPROVAL
+  const outboxPayload: Record<string, unknown> = {
+    applicationTaskId: APP, userId: USER, jobId: JOB, sessionId: SESSION, fillTurnId: TURN,
+    receiptId: fault === "wrong-wrapper-receipt" ? "another-approval" : APPROVAL,
+    constraintHash: scopeHash, workerTaskId, submitPayload,
+  }
+  if (fault === "extra-wrapper-approval") outboxPayload.approvalId = APPROVAL
   return {
     app: { status: "filling", checkpoint: "submission_authorized", workerTaskId },
     job: { workflowState: "queued" },
     event: { id: "queued_event", actor: "user", body: QUEUED_BODY, data: common },
     outbox: { id: `application-submit-outbox-${digest}`, topic: "application.submit.dispatch", aggregateId: SESSION,
-      idempotencyKey: `application-submit:${digest}`, payload: { ...common, submitPayload: {
-        applicationTaskId: APP, jobId: JOB, userId: USER, applyUrl: "https://example.test/apply", personaId: "server-side",
-        resumePath: "", operation: "submit", sessionId: SESSION, fillTurnId: TURN, receiptId: APPROVAL, constraintHash: scopeHash,
-      } } },
+      idempotencyKey: `application-submit:${digest}`, payload: outboxPayload },
   }
 }
 
@@ -136,6 +146,13 @@ describe("settled Fill wake transaction", () => {
     const state = await fixture({ phase })
     const result = await runSettledFillWakeHold(state.client, state.hint, USER)
     expect(result).toBe("acknowledged")
+    if (phase === "queued") {
+      const wrapper = state.queueRows.outbox?.payload as Record<string, unknown> | undefined
+      const eventData = state.queueRows.event?.data as Record<string, unknown> | undefined
+      expect(Object.keys(wrapper ?? {}).sort()).toEqual(["applicationTaskId", "constraintHash", "fillTurnId", "jobId", "receiptId", "sessionId", "submitPayload", "userId", "workerTaskId"])
+      expect(wrapper?.approvalId).toBeUndefined()
+      expect(eventData?.approvalId).toBe(APPROVAL)
+    }
     const fence = state.calls.findIndex(call => call.sql === "SOURCE_MATERIAL_FENCE")
     const session = state.calls.findIndex(call => call.sql.includes('FROM "agent_sessions"') && call.sql.includes("FOR UPDATE"))
     const rowLocks = state.calls.filter(call => call.sql.includes("FOR UPDATE"))
@@ -150,6 +167,14 @@ describe("settled Fill wake transaction", () => {
       .toEqual(["wake_outbox", "agent.turn.wakeup", SESSION, "settled_fill_approval_held", USER])
     expect(state.calls.some(call => call.sql.startsWith('UPDATE "agent_turns"') || call.sql.includes('INSERT INTO "agent_events"'))).toBe(false)
   })
+
+  it.each(["wrong-wrapper-receipt", "extra-wrapper-approval", "wrong-submit-receipt", "extra-submit-approval"] as const)(
+    "blocks a queued submit with noncanonical %s identity", async queueFault => {
+      const state = await fixture({ phase: "queued", queueFault })
+      await expect(runSettledFillWakeHold(state.client, state.hint, USER)).resolves.toBe("acknowledged")
+      expect(state.calls.find(call => call.sql.startsWith('UPDATE "agent_outbox"'))?.params?.[3]).toBe("settled_fill_approval_blocked")
+      expect(state.calls.some(call => call.sql.startsWith('UPDATE "agent_turns"'))).toBe(false)
+    })
 
   it("leaves rejected, review_application, and question wakes outside the private hold", async () => {
     const state = await fixture()
