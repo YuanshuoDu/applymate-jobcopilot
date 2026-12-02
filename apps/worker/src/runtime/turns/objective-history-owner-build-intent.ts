@@ -8,7 +8,7 @@ import {
 import { readRootTaskHistoryEligibleSourceGeneration } from "../context/root-task-history-eligible-generation.js"
 import type { CanonicalTurnRuntimeOptions } from "../canonical-turn-runtime.js"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
-import { OPEN_SESSION } from "../session-gate.js"
+import { SESSION_WORK_ADMISSION } from "../session-gate.js"
 import { TurnEngineError } from "./turn-engine-output.js"
 import { ownerFenceSql, type TurnEngineQueryClient as QueryClient, type TurnEngineRow as Row } from "./turn-engine-owner-sql.js"
 import { conflict } from "./turn-engine-terminal-commit.js"
@@ -63,18 +63,22 @@ async function consentLock(client: QueryClient, owner: TurnExecutionOwnerFence):
 }
 
 async function currentObjectiveConsent(client: QueryClient, owner: TurnExecutionOwnerFence): Promise<number | undefined> {
-  const fence = ownerFenceSql(owner, 1)
+  const fence = ownerFenceSql(owner, 4)
   const result = await client.query<Row>(`SELECT profile."id",profile."agentTaskHistoryMemoryEnabled",profile."agentTaskHistoryMemoryConsentVersion"
     FROM "agent_turns" AS turn
     JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
     JOIN "User" AS profile ON profile."id"=session."userId"
-    WHERE ${fence.where} AND ${OPEN_SESSION}
-      AND turn."id"=$5 AND turn."sessionId"=$6 AND turn."rootTaskId"=$4
+    JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."rootTaskId"=root."id"
+      AND root."sessionId"=session."id" AND root."turnId"=turn."id"
+    WHERE ${fence.where} AND ${SESSION_WORK_ADMISSION}
+      AND turn."sessionId"=$1 AND turn."userId"=$2 AND turn."id"=$3 AND turn."rootTaskId"=$7
+      AND root."interruptRequestedAt" IS NULL
       AND turn."userId"=NULLIF(current_setting('app.user_id', true), '')
       AND current_setting('transaction_isolation')='read committed'
       AND turn."leaseExpiresAt" > clock_timestamp()
-      AND turn."source"='user' AND turn."executionMode"='canonical_task_graph' AND turn."input"->'intent'=$7::jsonb`,
-  [...fence.values, owner.turnId, owner.sessionId, OBJECTIVE_INTENT])
+      AND turn."source"='user' AND turn."executionMode"='canonical_task_graph' AND turn."input"->'intent'=$8::jsonb
+    FOR SHARE OF root`,
+  [owner.sessionId, owner.userId, owner.turnId, ...fence.values, OBJECTIVE_INTENT])
   if (result.command !== "SELECT" || result.rowCount !== 1 || result.rows.length !== 1) return
   const row = result.rows[0], epoch = row?.agentTaskHistoryMemoryConsentVersion
   if (row?.id === owner.userId && row.agentTaskHistoryMemoryEnabled === true && typeof epoch === "number"
@@ -121,8 +125,7 @@ export function objectiveHistoryRuntimeOptions(options: RuntimeOptions) {
     throw new TypeError("certified_history_requires_native_runtime_and_cross_session_history")
   const terminalLocatorOptions = !turnEngineStoreFactory && (historyMode === true || historyMode === "certified")
     ? Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true } as const) : undefined
-  const requestBuild = options.privateObjectiveHistoryBuildIntent === true && crossSessionRootTaskHistoryEnabled
-    && !turnEngineStoreFactory && !contextBuilderFactory
+  const requestBuild = options.privateObjectiveHistoryBuildIntent === true && historyMode === "certified"
   return { crossSessionRootTaskHistoryEnabled, terminalLocatorOptions,
     turnStoreOptions: (objective: boolean) => objective && requestBuild ? { terminalLocatorOptions, objectiveHistoryBuildIntent: true } as const
       : terminalLocatorOptions ? { terminalLocatorOptions } : undefined }

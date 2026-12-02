@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest"
 import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC as INTENT_TOPIC } from "../../queue/root-task-history-eligible-owner-build-intent.js"
 import { bindRootTaskHistoryEligibleOwnerBuildJob } from "../../queue/root-task-history-eligible-owner-build-job.js"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
+import { SESSION_WORK_ADMISSION } from "../session-gate.js"
 import { createPgTurnEngineStore } from "./turn-engine-store.js"
 import type { TurnEngineEventInput } from "./turn-engine-types.js"
 
@@ -19,6 +20,9 @@ type Settings = {
   source?: string
   sessionOwner?: string
   root?: string
+  rootInterrupted?: boolean
+  sessionStatus?: string
+  unresolvedPause?: boolean
   executionMode?: string
   planningIntent?: unknown
   liveLease?: boolean
@@ -112,17 +116,20 @@ function database(settings: Settings = {}) {
       return record("native-turn-lock", packet("SELECT", settings.liveLease === false ? [] : [{ id: currentOwner.turnId }]))
     }
     if (sql.includes('SELECT profile."id"')) {
-      expect(values).toEqual([currentOwner.userId, currentOwner.ownerId, currentOwner.leaseVersion,
-        currentOwner.taskId, currentOwner.turnId, currentOwner.sessionId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)])
+      expect(values).toEqual([currentOwner.sessionId, currentOwner.userId, currentOwner.turnId, currentOwner.userId,
+        currentOwner.ownerId, currentOwner.leaseVersion, currentOwner.taskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)])
       for (const clause of [
-        'turn."source"=\'user\'', 'turn."executionMode"=\'canonical_task_graph\'', 'turn."input"->\'intent\'=$7::jsonb',
-        'session."userId"=turn."userId"', 'turn."rootTaskId"=$4', 'turn."leaseOwnerId" = $2', 'turn."leaseVersion" = $3',
-        'turn."id"=$5 AND turn."sessionId"=$6', 'turn."leaseExpiresAt" > clock_timestamp()', 'owner_task."rootTaskId" = owner_task."id"',
+        'turn."source"=\'user\'', 'turn."executionMode"=\'canonical_task_graph\'', 'turn."input"->\'intent\'=$8::jsonb',
+        'session."userId"=turn."userId"', 'turn."rootTaskId"=$7', 'turn."leaseOwnerId" = $5', 'turn."leaseVersion" = $6',
+        'turn."sessionId"=$1 AND turn."userId"=$2 AND turn."id"=$3', 'turn."leaseExpiresAt" > clock_timestamp()',
+        'root."id"=turn."rootTaskId" AND root."rootTaskId"=root."id"', 'root."sessionId"=session."id" AND root."turnId"=turn."id"',
+        'root."interruptRequestedAt" IS NULL', "FOR SHARE OF root", SESSION_WORK_ADMISSION,
         "current_setting('app.user_id', true)", "current_setting('transaction_isolation')='read committed'",
       ]) expect(sql).toContain(clause)
       const admitted = (settings.source ?? "user") === "user" && (settings.executionMode ?? "canonical_task_graph") === "canonical_task_graph"
         && (settings.sessionOwner ?? currentOwner.userId) === currentOwner.userId && (settings.root ?? currentOwner.rootTaskId) === currentOwner.rootTaskId
-        && tenant === currentOwner.userId && JSON.stringify(settings.planningIntent ?? OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT) === values[6]
+        && tenant === currentOwner.userId && JSON.stringify(settings.planningIntent ?? OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT) === values[7]
+        && (settings.sessionStatus ?? "running") === "running" && !settings.unresolvedPause && !settings.rootInterrupted
       return record("objective-consent", packet("SELECT", admitted ? [exactConsent()] : []))
     }
     if (sql.includes('FROM "agent_root_history_eligible_source_generations"')) {
@@ -177,10 +184,13 @@ function database(settings: Settings = {}) {
   })
   const client = { query, release: vi.fn() } as unknown as pg.PoolClient
   const pool = { connect: vi.fn(async () => client) } as Pick<pg.Pool, "connect">
-  const append = (enabled?: true, input = startEvent()) => {
+  const append = (enabled?: true, input = startEvent(), nativeWriter = enabled === true) => {
     if (input.owner.kind !== "turn") throw new Error("expected a root turn fixture")
     currentOwner = input.owner
-    return createPgTurnEngineStore(pool, undefined, { objectiveHistoryBuildIntent: enabled }).appendEvent(input)
+    return createPgTurnEngineStore(pool, undefined, {
+      objectiveHistoryBuildIntent: enabled,
+      ...(nativeWriter ? { terminalLocatorOptions: { persistTerminalLocator: true, maintainEligibleDirectory: true } } : {}),
+    }).appendEvent(input)
   }
   const intents = () => [...outbox.values()].filter(row => row.topic === INTENT_TOPIC)
   return { events, intents, trace, append }
@@ -229,6 +239,26 @@ describe("first native Objective start build intent", () => {
     await expect(ordinary.append(true, { ...startEvent(), idempotencyKey: "other-start" })).resolves.toEqual({ id: "first-native-start" })
     expect(ordinary.trace).not.toContain("consent-lock")
     expect(ordinary.intents()).toEqual([])
+  })
+
+  it.each<Settings>([{ sessionStatus: "paused" }, { unresolvedPause: true }, { rootInterrupted: true }])(
+    "keeps the normal native start while denying new work under %j", async settings => {
+      const db = database(settings)
+      await expect(db.append(true)).resolves.toEqual({ id: "first-native-start" })
+      expect(db.trace).toContain("objective-consent")
+      expect(db.trace).not.toContain("generation")
+      expect(db.trace.slice(-3)).toEqual(["undo:" + savepoint, "release:" + savepoint, "commit"])
+      expect(db.events.size).toBe(2)
+      expect(db.intents()).toEqual([])
+    },
+  )
+
+  it("does not start optional work without the native terminal writer", async () => {
+    const db = database()
+    await expect(db.append(true, startEvent(), false)).resolves.toEqual({ id: "first-native-start" })
+    expect(db.trace).not.toContain("consent-lock")
+    expect(db.trace).toContain("native-witness")
+    expect(db.intents()).toEqual([])
   })
 
   it.each<Settings>([

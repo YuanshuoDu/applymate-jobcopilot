@@ -887,11 +887,13 @@ async function routeCanonicalRootMutation(toolName: "agent.spawn" | "spawn_subag
 
 describe("createCanonicalTurnRuntime", () => {
   it.each([
-    { name: "private canonical Objective", optIn: true, crossSession: true, objective: true, expected: true },
-    { name: "no process opt-in", optIn: undefined, crossSession: true, objective: true, expected: undefined },
-    { name: "cross-Session memory is off", optIn: true, crossSession: false, objective: true, expected: undefined },
-    { name: "ordinary planning", optIn: true, crossSession: true, objective: false, expected: undefined },
-  ] as const)("uses the native store's build request option only for $name", async ({ optIn, crossSession, objective, expected }) => {
+    { name: "private certified Objective", mode: "certified", optIn: true, crossSession: true, objective: true, expected: true },
+    { name: "no process opt-in", mode: "certified", optIn: undefined, crossSession: true, objective: true, expected: undefined },
+    { name: "cross-Session memory is off", mode: undefined, optIn: true, crossSession: false, objective: true, expected: undefined },
+    { name: "ordinary planning", mode: "certified", optIn: true, crossSession: true, objective: false, expected: undefined },
+    { name: "trigger without private maintenance", mode: undefined, optIn: true, crossSession: true, objective: true, expected: undefined },
+    { name: "terminal writer-only mode", mode: true, optIn: true, crossSession: true, objective: true, expected: undefined },
+  ] as const)("uses the native store's build request option only for $name", async ({ mode, optIn, crossSession, objective, expected }) => {
     const nativeModule = await import("./turns/turn-engine-store.js")
     const nativeStore = vi.spyOn(nativeModule, "createPgTurnEngineStore").mockReturnValue(store())
     const buildContext = vi.spyOn(canonicalTurnContextBuilderModule, "createCanonicalTurnContextBuilder").mockImplementation(contextBuilder)
@@ -904,7 +906,7 @@ describe("createCanonicalTurnRuntime", () => {
     let runtime: Awaited<ReturnType<typeof createCanonicalTurnRuntime>> | undefined
     try {
       runtime = await setup({
-        privateObjectiveHistoryBuildIntent: optIn, privateTerminalHistoryMaintenance: true, productionFlags,
+        privateObjectiveHistoryBuildIntent: optIn, privateTerminalHistoryMaintenance: mode, productionFlags,
         coordinationEnabled: true, turnEngineStoreFactory: undefined, contextBuilderFactory: undefined,
         taskGraphCommandPort: {
           appendAndSchedule: async () => ({ status: "accepted", revision: 1, nodes: [], readyTaskIds: [] }),
@@ -920,6 +922,7 @@ describe("createCanonicalTurnRuntime", () => {
       const options = nativeStore.mock.calls[0]?.[2]
       expect(options?.objectiveHistoryBuildIntent).toBe(expected)
       expect(options?.terminalLocatorOptions).toBe(runtime.terminalLocatorOptions)
+      expect(buildContext).toHaveBeenCalledWith(expect.objectContaining({ certifiedObjectiveSnapshot: mode === "certified" }))
     } finally {
       nativeStore.mockRestore()
       buildContext.mockRestore()

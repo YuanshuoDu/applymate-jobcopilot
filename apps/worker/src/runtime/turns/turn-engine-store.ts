@@ -27,6 +27,9 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
   options: { readonly enableJobSourceProofWrites?: boolean; readonly terminalLocatorOptions?: Extract<TerminalLocatorOptIn, { readonly maintainEligibleDirectory: true }>;
     readonly objectiveHistoryBuildIntent?: true } = {}): TurnEngineStore {
   const enableJobSourceProofWrites = options.enableJobSourceProofWrites ?? process.env.AGENT_SCOUT_JOB_SOURCE_PROOF_WRITES_ENABLED === "true"
+  const objectiveHistoryBuildIntent = options.objectiveHistoryBuildIntent === true
+    && options.terminalLocatorOptions?.persistTerminalLocator === true && options.terminalLocatorOptions.maintainEligibleDirectory === true
+    ? true : undefined
   return attachTurnQuestionStore({
     async resolveNativeSemanticProgressMode(input) {
       try { return await tenantTransaction(pool, input.owner.userId, client => resolveNativeSemanticProgressModeWithClient(client, input)) }
@@ -190,7 +193,7 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
       })
     },
     async appendEvent(input): Promise<{ id: string }> {
-      return (await appendTurnEngineEventBatch(pool, [input], undefined, options.objectiveHistoryBuildIntent))[0]!
+      return (await appendTurnEngineEventBatch(pool, [input], undefined, objectiveHistoryBuildIntent))[0]!
     },
     async appendEvents(inputs): Promise<readonly { id: string }[]> { return appendTurnEngineEventBatch(pool, inputs) },
     async recordFinalResponse(input) {
