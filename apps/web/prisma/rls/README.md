@@ -29,3 +29,31 @@ pnpm --filter @jobcopilot/web exec tsx scripts/verify-rls.ts
 The verifier creates a temporary `NOBYPASSRLS` role, runs the policy inside a
 rolled-back transaction, checks two tenant contexts and the empty-context case,
 then drops the temporary role.
+
+## Owner history build nomination
+
+Apply the separately reviewed `owner-history-relay.sql` script as an explicit database
+operation. Use a trusted provisioning identity with `CREATEROLE` and permission to
+create a routine in public. The routine runs as that identity. It must own
+`agent_outbox` and `agent_sessions` without forced RLS, or have approved RLS bypass
+and SELECT on both tables. Run it against UTF-8 PostgreSQL 16 or later. Treat
+existing objects with the same names as a provisioning conflict.
+
+The script creates the `NOLOGIN` role `applymate_owner_history_build_nominator` and
+grants it schema usage and execution of
+`public.nominate_agent_owner_history_builds(timestamptz, text, integer)`.
+The routine returns `user_id`, `job_id`, `created_at`, and `row_id`. For the first page
+supply two null cursors. For subsequent pages pass the previous row's UTC
+`created_at` at millisecond precision and its exact `row_id`. The page size is 1–64.
+The routine nominates committed pending v1 intents with a matching Session
+anchor. The Worker relay rechecks the owner, current consent, and planning
+Session before publishing.
+
+The installation assigns no callers. PostgreSQL may record an admin-only edge
+for a non-superuser provisioner with neither inheritance nor SET ROLE access.
+Before activation, independently verify the actual definer and execution ACL,
+there is no capability membership available to existing application identities,
+and the separately approved selector connection can call the routine while
+raw outbox table access and unrelated private routines remain denied. Keep
+selector credentials separate from the tenant relay pool. Production role
+assignment and activation require a coordinated release.

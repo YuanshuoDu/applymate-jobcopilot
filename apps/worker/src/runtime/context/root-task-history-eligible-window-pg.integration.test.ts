@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
+import { readFileSync } from "node:fs"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { Pool, type PoolClient } from "pg"
 import {
@@ -13,6 +14,12 @@ import {
 } from "./root-task-history-eligible-window.js"
 import { readRootTaskHistoryEligibleWitnessHorizon } from "./root-task-history-eligible-witness-horizon.js"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import {
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC,
+} from "../../queue/root-task-history-eligible-owner-build-intent.js"
+import {
+  bindRootTaskHistoryEligibleOwnerBuildJob,
+} from "../../queue/root-task-history-eligible-owner-build-job.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 function disposableUrl(): string | null {
@@ -270,6 +277,8 @@ describePg("root task eligible history window on disposable PostgreSQL", () => {
     await pool.end()
   })
 
+  it("nominates only closed pending owner history intents from the dedicated database capability", proveOwnerHistoryNomination, 20_000)
+
   it("returns the exact as-of non-current order through a long prefix and proves both B-tree seeks", async () => {
     const client = await pool!.connect()
     try {
@@ -473,3 +482,180 @@ describePg("root task eligible history window on disposable PostgreSQL", () => {
     } finally { client.release() }
   })
 })
+
+const nominationSql = readFileSync(new URL("../../../../web/prisma/rls/owner-history-relay.sql", import.meta.url), "utf8")
+const nominationRole = "applymate_owner_history_build_nominator"
+const nominationRoutine = "public.nominate_agent_owner_history_builds(timestamptz,text,integer)"
+const nominate = 'SELECT * FROM public.nominate_agent_owner_history_builds($1::timestamptz, $2::text, $3::integer)'
+const outboxTopic = ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC
+const outboxPrefix = "agent-outbox-"
+
+type Nomination = { user_id: string; job_id: string; created_at: Date; row_id: string }
+type NominationFixture = Readonly<{
+  id: string; jobId: string; userId: string; sessionId: string; topic: string
+  idempotencyKey: string; payload: unknown; createdAt: Date; publishedAt: Date | null
+}>
+function nominatedFixture(owner: string, session: string, version: number, when: Date, sourceGeneration?: string): NominationFixture {
+  const { id, data } = bindRootTaskHistoryEligibleOwnerBuildJob({ userId: owner }, sourceGeneration
+    ? { kind: "advance", expectedConsentVersion: version, expectedSourceGeneration: sourceGeneration }
+    : { kind: "bootstrap", expectedConsentVersion: version })
+  const digest = createHash("sha256").update(JSON.stringify([id, session])).digest("hex")
+  return {
+    id: outboxPrefix + id, jobId: id, userId: owner, sessionId: session, idempotencyKey: outboxTopic + ":" + digest,
+    topic: outboxTopic, payload: data, createdAt: when, publishedAt: null,
+  }
+}
+
+async function underSqlRole<T>(client: PoolClient, role: string, work: () => Promise<T>): Promise<T> {
+  if (!/^[a-z][a-z0-9_]{0,62}$/.test(role)) throw new Error("Nomination role fixture identifier is invalid")
+  await client.query("SAVEPOINT owner_history_nomination_role")
+  try {
+    await client.query('SET LOCAL ROLE "' + role + '"')
+    const result = await work()
+    await client.query("SET LOCAL ROLE NONE")
+    await client.query("RELEASE SAVEPOINT owner_history_nomination_role")
+    return result
+  } catch (error: unknown) {
+    await client.query("ROLLBACK TO SAVEPOINT owner_history_nomination_role")
+    await client.query("RELEASE SAVEPOINT owner_history_nomination_role")
+    throw error
+  }
+}
+
+async function seedNominationFixtures(client: PoolClient) {
+  const escapedOwner = 'nomination-' + suffix + '-"\\é'
+  const escapedAnchor = 'nomination-' + suffix + '-"\\é-session'
+  const retiredAnchor = "nomination-" + suffix + "-retired"
+  await client.query('INSERT INTO public."User" ("id","email","updatedAt") VALUES ($1,$2,CURRENT_TIMESTAMP)',
+    [escapedOwner, "nomination-" + suffix + "@example.invalid"])
+  await client.query('INSERT INTO public.agent_sessions ("id","userId","goal","source","status","updatedAt")'
+    + ' VALUES ($1,$2,$3,\'user\',\'running\',CURRENT_TIMESTAMP),($4,$5,$3,\'user\',\'archived\',CURRENT_TIMESTAMP)',
+  [escapedAnchor, escapedOwner, "Nomination fixture", retiredAnchor, userId])
+  const first = new Date("2001-02-03T04:05:06.123Z"), second = new Date("2001-02-03T04:05:06.124Z")
+  const valid = Array.from({ length: 64 }, (_, offset) => nominatedFixture(
+    offset % 2 === 0 ? userId : foreignUserId, offset % 2 === 0 ? sessionIds.left : sessionIds.foreign,
+    offset, offset < 50 ? first : second, offset % 2 === 0 ? undefined : "9007199254740993",
+  ))
+  valid.push(nominatedFixture(escapedOwner, escapedAnchor, 2_147_483_647, second, "9223372036854775807"))
+  const base = (version: number, generation?: string) => nominatedFixture(userId, sessionIds.left, version, first, generation)
+  const decoys: NominationFixture[] = [
+    { ...base(100), topic: "agent.turn.dispatch" },
+    { ...base(101), publishedAt: first },
+    nominatedFixture(userId, sessionIds.foreign, 102, first),
+    nominatedFixture(userId, retiredAnchor, 103, first),
+    nominatedFixture(userId, "nomination-missing-" + suffix, 104, first),
+    { ...base(105), payload: ["not an object"] },
+    { ...base(106), payload: "not an object" },
+    { ...base(107), payload: { ...(base(107).payload as object), extra: true } },
+    { ...base(108), payload: { ...(base(108).payload as object), expectedConsentVersion: 2_147_483_648 } },
+    { ...base(109), payload: { ...(base(109).payload as object), expectedConsentVersion: 1.5 } },
+    { ...base(110, "1"), payload: { ...(base(110, "1").payload as object), expectedSourceGeneration: "9223372036854775808" } },
+    { ...base(111, "1"), payload: { ...(base(111, "1").payload as object), expectedSourceGeneration: 1 } },
+    { ...base(112), payload: { ...(base(112).payload as object), semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION + 1 } },
+    { ...base(113), id: outboxPrefix + "root-task-history-eligible-owner-build-" + "0".repeat(64) },
+    { ...base(114), idempotencyKey: outboxTopic + ":" + "f".repeat(64) },
+    { ...base(115), sessionId: sessionIds.right }, // Same owner, different original Session.
+  ]
+  const all = [...valid, ...decoys]
+  for (const row of all) {
+    await client.query('INSERT INTO public.agent_outbox ("id","topic","aggregateId","idempotencyKey","payload","createdAt","publishedAt")'
+      + ' VALUES ($1,$2,$3,$4,$5::jsonb,$6::timestamptz AT TIME ZONE \'UTC\',$7::timestamptz AT TIME ZONE \'UTC\')',
+    [row.id, row.topic, row.sessionId, row.idempotencyKey, JSON.stringify(row.payload), row.createdAt, row.publishedAt])
+  }
+  const expected = valid.sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime() || compareBytes(left.id, right.id))
+    .map(row => ({ user_id: row.userId, job_id: row.jobId, created_at: row.createdAt, row_id: row.id }))
+  return { expected, storedIds: all.map(row => row.id) }
+}
+
+async function proveOwnerHistoryNomination() {
+  const client = await pool!.connect()
+  let rolledBack = false
+  try {
+    await client.query("BEGIN")
+    await client.query("SET LOCAL statement_timeout = '10s'")
+    const unrelated = "nomination_other_" + suffix.replaceAll("-", "")
+    const privateProbe = "public.owner_history_nomination_unrelated_fixture()"
+    await client.query('CREATE ROLE "' + unrelated + '" NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS')
+    await client.query('GRANT USAGE ON SCHEMA public TO "' + unrelated + '"')
+    await client.query("CREATE FUNCTION " + privateProbe + " RETURNS boolean LANGUAGE sql AS 'SELECT true'")
+    await client.query("REVOKE ALL ON FUNCTION " + privateProbe + " FROM PUBLIC")
+    await client.query("GRANT EXECUTE ON FUNCTION " + privateProbe + ' TO "' + unrelated + '"')
+
+    // A broad default routine ACL must roll back the entire explicit installation.
+    await client.query("SAVEPOINT insecure_nomination_install")
+    await client.query('ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO "' + unrelated + '"')
+    await expect(client.query(nominationSql)).rejects.toMatchObject({ code: "42501" })
+    await client.query("ROLLBACK TO SAVEPOINT insecure_nomination_install")
+    await client.query("RELEASE SAVEPOINT insecure_nomination_install")
+    await client.query(nominationSql)
+
+    await client.query("ALTER TABLE public.agent_outbox ENABLE ROW LEVEL SECURITY")
+    await client.query("ALTER TABLE public.agent_sessions ENABLE ROW LEVEL SECURITY")
+    const { expected, storedIds } = await seedNominationFixtures(client)
+    const rawRows = () => client.query('SELECT * FROM public.agent_outbox WHERE "id"=ANY($1::text[]) ORDER BY "id" COLLATE "C"', [storedIds])
+    const before = await rawRows()
+
+    const acl = await client.query<{ closed: boolean }>(
+      'SELECT NOT (role.rolcanlogin OR role.rolinherit OR role.rolsuper OR role.rolcreatedb OR role.rolcreaterole'
+      + ' OR role.rolreplication OR role.rolbypassrls) AND routine.prosecdef AND routine.provolatile=\'s\''
+      + ' AND routine.proowner=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=CURRENT_USER)'
+      + ' AND routine.proconfig @> ARRAY[\'search_path=pg_catalog, pg_temp\',\'row_security=off\']'
+      + ' AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members membership WHERE role.oid IN (membership.roleid, membership.member))'
+      + ' AND NOT pg_catalog.has_schema_privilege(role.oid,\'public\',\'CREATE\')'
+      + ' AND NOT pg_catalog.has_table_privilege(role.oid,\'public.agent_outbox\',\'SELECT,INSERT,UPDATE,DELETE\')'
+      + ' AND NOT pg_catalog.has_table_privilege(role.oid,\'public.agent_sessions\',\'SELECT,INSERT,UPDATE,DELETE\')'
+      + ' AS closed FROM pg_catalog.pg_roles role, pg_catalog.pg_proc routine'
+      + ' WHERE role.rolname=$1 AND routine.oid=$2::regprocedure', [nominationRole, nominationRoutine],
+    )
+    expect(acl.rows).toEqual([{ closed: true }])
+
+    for (const role of ["applymate_candidate", unrelated]) {
+      await expect(underSqlRole(client, role, () => client.query(nominate, [null, null, 1])))
+        .rejects.toMatchObject({ code: "42501" })
+    }
+    await expect(underSqlRole(client, nominationRole, () => client.query('SELECT "id" FROM public.agent_outbox LIMIT 1')))
+      .rejects.toMatchObject({ code: "42501" })
+    await expect(underSqlRole(client, nominationRole, () => client.query("SELECT " + privateProbe)))
+      .rejects.toMatchObject({ code: "42501" })
+    await expect(underSqlRole(client, unrelated, () => client.query("SELECT " + privateProbe + " AS allowed")))
+      .resolves.toMatchObject({ rows: [{ allowed: true }] })
+
+    // Result timestamps retain the UTC instant and the C-collation cursor across caller settings.
+    await client.query("CREATE TEMP TABLE agent_outbox (untrusted integer)")
+    await client.query("CREATE TEMP TABLE agent_sessions (untrusted integer)")
+    await client.query("SET LOCAL search_path = pg_temp, public")
+    await client.query("SET LOCAL TIME ZONE 'Pacific/Auckland'")
+    const page = (date: Date | string | null, id: string | null, size: number | null) =>
+      underSqlRole(client, nominationRole, () => client.query<Nomination>(nominate, [date, id, size]))
+    const full = await page(null, null, 64)
+    expect(full.fields.map(field => field.name)).toEqual(["user_id", "job_id", "created_at", "row_id"])
+    expect(full.rows).toEqual(expected.slice(0, 64))
+    const tied = await page(null, null, 2)
+    expect(tied.rows).toEqual(expected.slice(0, 2))
+    const continued = await page(tied.rows[1]!.created_at, tied.rows[1]!.row_id, 64)
+    expect(continued.rows).toEqual(expected.slice(2))
+    const last = continued.rows.at(-1)!
+    expect((await page(last.created_at, last.row_id, 64)).rows).toEqual([])
+
+    const wrongInputs: ReadonlyArray<readonly [Date | string | null, string | null, number | null]> = [
+      [null, null, null], [null, null, 0], [null, null, 65], [null, null, 2_147_483_647],
+      [last.created_at, null, 1], [null, last.row_id, 1], [last.created_at, "wrong-row", 1],
+      ["infinity", last.row_id, 1], ["2001-02-03T04:05:06.123001Z", last.row_id, 1],
+    ]
+    for (const [date, id, size] of wrongInputs) {
+      await expect(page(date, id, size)).rejects.toMatchObject({ code: "22023" })
+    }
+    expect((await rawRows()).rows).toEqual(before.rows)
+
+    expect((await client.query("ROLLBACK")).command).toBe("ROLLBACK")
+    rolledBack = true
+    const leftovers = await client.query<{ cleared: boolean }>(
+      'SELECT pg_catalog.to_regrole($1) IS NULL AND pg_catalog.to_regprocedure($2) IS NULL'
+      + ' AND pg_catalog.to_regrole($3) IS NULL AS cleared', [nominationRole, nominationRoutine, unrelated],
+    )
+    expect(leftovers.rows).toEqual([{ cleared: true }])
+  } finally {
+    if (!rolledBack) await client.query("ROLLBACK").catch(() => undefined)
+    client.release(!rolledBack)
+  }
+}
