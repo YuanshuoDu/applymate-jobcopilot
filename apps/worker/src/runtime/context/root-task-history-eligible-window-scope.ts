@@ -1,8 +1,7 @@
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
 import type { ScheduledAutomationCriteria } from "../subagents/scheduled-automation-snapshot.js"
-import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
-import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, parseRootTaskHistoryOrigin } from "./root-task-history-origin.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, rootTaskHistoryCoverageSemanticsForOrigin } from "./root-task-history-origin.js"
 import { parseRootTaskHistoryChronologyXid8 } from "./root-task-history-chronology-witness.js"
 import {
   isRootTaskHistoryEligibleCursor, isRootTaskHistoryEligibleSourceGeneration,
@@ -54,10 +53,9 @@ function normalizedCriteria(value: ScheduledAutomationCriteria | null): readonly
 }
 /** Hashes the ordinary complete Objective digest, origin and normalized role/location/minScore criteria. */
 export function rootTaskHistoryEligibleScopeKey(scope: RootTaskHistoryEligibleScope): string {
-  const origin = text(scope.canonicalOrigin) ? parseRootTaskHistoryOrigin(scope.canonicalOrigin) : undefined
-  const explicit = origin?.kind === "objective_task_graph_execution"
-  const version = explicit ? EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION : OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
-  if (!origin || scope.semanticsVersion !== version || !scopeKeyShape(scope.objectiveDigest)
+  const version = text(scope.canonicalOrigin) ? rootTaskHistoryCoverageSemanticsForOrigin(scope.canonicalOrigin) : undefined
+  const explicit = version === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+  if (version === undefined || scope.semanticsVersion !== version || !scopeKeyShape(scope.objectiveDigest)
     || (explicit && scope.scheduledCriteria !== null)) throw safeError()
   const criteria = normalizedCriteria(scope.scheduledCriteria)
   return createHash("sha256").update(JSON.stringify([explicit ? OBJECTIVE_SCOPE_SCHEMA : SCOPE_SCHEMA, version,

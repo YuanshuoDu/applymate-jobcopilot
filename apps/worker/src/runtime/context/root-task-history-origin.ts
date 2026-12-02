@@ -1,12 +1,36 @@
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "@jobcopilot/shared"
 
 const DISCOVERY = "interactive_discovery_shortlist"
 const OBJECTIVE = OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind
 export const EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION = 3
+export type RootTaskHistoryCoverageSemanticsVersion = typeof OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
+  | typeof EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+
+export function isRootTaskHistoryCoverageSemanticsVersion(value: unknown): value is RootTaskHistoryCoverageSemanticsVersion {
+  return value === OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION || value === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+}
 export const EXPLICIT_OBJECTIVE_HISTORY_ORIGIN = JSON.stringify(["user", OBJECTIVE, 1])
 export const EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS = Object.freeze([
   "selectedJobPreparation", "verifiedShortlistSelection", "selectedJobId", "jobId", "automationRunMode", "scheduledAutomationSnapshot",
 ])
+
+export const EXPLICIT_OBJECTIVE_TURN_FILTER_VALUES = Object.freeze([
+  JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS,
+])
+
+/** Selects the same persisted explicit Objective in the bounded Turn scan and exact terminal proof. */
+export function rootTaskHistoryExplicitObjectiveTurnPredicate(intent: `$${number}`, incompatibleKeys: `$${number}`): string {
+  const input = 'turn."input"', nested = `(${input}->'input')`
+  return `turn."source" = 'user' AND turn."executionMode" = 'canonical_task_graph'
+    AND jsonb_typeof(${input}) = 'object'
+    AND (NOT (${input} ? 'input') OR jsonb_typeof(${nested}) = 'object')
+    AND (${input} ? 'intent' OR COALESCE(${nested} ? 'intent', FALSE))
+    AND (NOT (${input} ? 'intent') OR ${input}->'intent' = ${intent}::jsonb)
+    AND (NOT COALESCE(${nested} ? 'intent', FALSE) OR ${nested}->'intent' = ${intent}::jsonb)
+    AND NOT (${input} ?| ${incompatibleKeys}::text[]) AND NOT COALESCE(${nested} ?| ${incompatibleKeys}::text[], FALSE)
+    AND NOT COALESCE(${nested} ? 'input', FALSE)`
+}
 
 type Fields = Record<string, unknown>
 type IntentKind = typeof DISCOVERY | typeof OBJECTIVE
@@ -64,6 +88,12 @@ export function rootTaskHistoryOrigin(source: unknown, turnInput: unknown, execu
     || (nested && (typeof nestedField?.value !== "object" || Object.hasOwn(nested, "input")))
     || envelopes.some(value => EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS.some(key => Object.hasOwn(value, key)))) return undefined
   return EXPLICIT_OBJECTIVE_HISTORY_ORIGIN
+}
+
+export function rootTaskHistoryCoverageSemanticsForOrigin(value: unknown): RootTaskHistoryCoverageSemanticsVersion | undefined {
+  const origin = parseRootTaskHistoryOrigin(value)
+  if (!origin) return undefined
+  return origin.kind === OBJECTIVE ? EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION : OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
 }
 
 /** Shared codec for persisted scope and snapshot identities. */

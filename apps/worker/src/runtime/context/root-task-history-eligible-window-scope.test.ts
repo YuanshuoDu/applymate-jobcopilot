@@ -6,7 +6,7 @@ import {
   rootTaskHistoryEligibleScopeKey, snapshotCertifiedWindowFacts, validateInput,
   type RootTaskHistoryEligibleCertifiedWindowInput,
 } from "./root-task-history-eligible-window-scope.js"
-import { readRootTaskHistoryEligibleCertifiedWindow } from "./root-task-history-eligible-window.js"
+import { readRootTaskHistoryEligibleCertifiedWindow, readRootTaskHistoryEligiblePage } from "./root-task-history-eligible-window.js"
 
 const { readCertificate } = vi.hoisted(() => ({ readCertificate: vi.fn() }))
 vi.mock("./root-task-history-eligible-coverage-certificate.js", () => ({
@@ -38,22 +38,26 @@ describe("eligible certified-window scope", () => {
     expect(() => rootTaskHistoryEligibleScopeKey({ ...explicit, scheduledCriteria: facts().scheduledCriteria })).toThrow()
   })
 
-  it("rejects a genuine-shaped v2 certificate for the explicit cold window before any candidate seek", async () => {
-    const explicit = { canonicalOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN, objectiveDigest, scheduledCriteria: null }
-    const scopeKey = rootTaskHistoryEligibleScopeKey({ ...explicit, semanticsVersion: EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION })
-    const userId = "owner"
-    readCertificate.mockResolvedValueOnce({ status: "exact", certificate: { userId, semanticsVersion,
-      sourceGeneration: "7", producerRevision: "4", verifierRevision: "5" } })
-    const query = vi.fn(async (sql: string) => ({
-      command: sql.startsWith("SAVEPOINT ") ? "SAVEPOINT" : sql.startsWith("ROLLBACK TO ") ? "ROLLBACK" : "RELEASE",
-    }))
-    const client = { query } as unknown as pg.PoolClient
-    const lock = { userId } as Parameters<typeof readRootTaskHistoryEligibleCertifiedWindow>[2]
-    await expect(readRootTaskHistoryEligibleCertifiedWindow(client, { ...explicit, scopeKey, userId,
-      currentSessionId: "current", currentStartXid8: "12" }, lock)).resolves.toEqual({ status: "unavailable" })
-    expect(readCertificate).toHaveBeenLastCalledWith(client, expect.objectContaining({ userId }), lock)
-    expect(query.mock.calls.every(([sql]) => !sql.includes('"agent_root_history_eligible_candidates"'))).toBe(true)
-  })
+  it.each([semanticsVersion, EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION])(
+    "keeps the explicit cold window dormant even with a coverage-%s certificate", async certificateVersion => {
+      readCertificate.mockReset()
+      const version = EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+      const explicit = { canonicalOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN, objectiveDigest, scheduledCriteria: null }
+      const scopeKey = rootTaskHistoryEligibleScopeKey({ ...explicit, semanticsVersion: version })
+      const userId = "owner"
+      readCertificate.mockResolvedValueOnce({ status: "exact", certificate: { userId, semanticsVersion: certificateVersion,
+        sourceGeneration: "7", producerRevision: "4", verifierRevision: "5" } })
+      const query = vi.fn()
+      const client = { query } as unknown as pg.PoolClient
+      const lock = { userId } as Parameters<typeof readRootTaskHistoryEligibleCertifiedWindow>[2]
+      const input = { ...explicit, scopeKey, userId, currentSessionId: "current", currentStartXid8: "12" }
+      await expect(readRootTaskHistoryEligibleCertifiedWindow(client, input, lock)).resolves.toEqual({ status: "unavailable" })
+      await expect(readRootTaskHistoryEligiblePage(client, { ...input, semanticsVersion: version, sourceGeneration: "7" }))
+        .rejects.toThrow("root_task_history_eligible_window_invalid")
+      expect(readCertificate).not.toHaveBeenCalled()
+      expect(query).not.toHaveBeenCalled()
+    },
+  )
 
   it("captures the normalized criteria and exact cursor while preserving the original scope key", () => {
     const input = facts()

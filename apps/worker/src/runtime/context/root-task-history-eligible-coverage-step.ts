@@ -1,6 +1,7 @@
 import type pg from "pg"
 import { TurnEngineError } from "../turns/turn-engine-output.js"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { isRootTaskHistoryCoverageSemanticsVersion } from "./root-task-history-origin.js"
 import { assertRootTaskHistoryChronologyTransaction, type RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import { beginOrResumeRootTaskHistoryEligibleCoverageCheckpoint, compareAndSetRootTaskHistoryEligibleCoverageCheckpoint,
   type RootTaskHistoryEligibleCoverageCheckpoint, type RootTaskHistoryEligibleCoverageProgress } from "./root-task-history-eligible-coverage-checkpoint.js"
@@ -49,11 +50,12 @@ function nextProgress(checkpoint: RootTaskHistoryEligibleCoverageCheckpoint, ses
 
 /** Commits one bounded owner Session/page unit only inside the caller's locked tenant transaction. */
 export async function runRootTaskHistoryEligibleCoverageStep(client: Queryable, userId: string,
-  lock: RootTaskHistoryChronologyLock): Promise<StepResult> {
+  lock: RootTaskHistoryChronologyLock, semanticsVersion: number = OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION): Promise<StepResult> {
+  if (!isRootTaskHistoryCoverageSemanticsVersion(semanticsVersion)) throw conflict()
   await assertRootTaskHistoryChronologyTransaction(client, userId, lock)
   await client.query(`SAVEPOINT ${SAVEPOINT}`)
   try {
-    const owner = { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }
+    const owner = { userId, semanticsVersion }
     const started = await beginOrResumeRootTaskHistoryEligibleCoverageCheckpoint(client, owner, lock)
     const checkpoint = started.checkpoint
     if (checkpoint.userId !== userId || checkpoint.semanticsVersion !== owner.semanticsVersion) throw conflict()
@@ -84,8 +86,8 @@ export async function runRootTaskHistoryEligibleCoverageStep(client: Queryable, 
       ...active.lastTurnKey }) : undefined
     const pageInput = Object.freeze({ userId, sessionId: active.sessionId, limit: TURN_PAGE_SIZE,
       sourceGeneration: checkpoint.sourceGeneration, ...(after ? { after } : {}) })
-    const prefix = await readOwnedRootTaskHistoryChronologyTurnPage(client, pageInput)
-    const page = await backfillRootTaskHistoryEligibleWindowPage(client, pageInput, lock)
+    const prefix = await readOwnedRootTaskHistoryChronologyTurnPage(client, pageInput, semanticsVersion)
+    const page = await backfillRootTaskHistoryEligibleWindowPage(client, pageInput, lock, semanticsVersion)
     const scanned = prefix.rows.length
     const cursor = page.nextCursor as Cursor | null
     if (scanned > TURN_PAGE_SIZE || !candidateCounts(page, scanned) || !sameCursor(prefix.nextCursor, cursor)) throw conflict()

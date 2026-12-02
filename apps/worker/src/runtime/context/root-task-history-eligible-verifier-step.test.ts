@@ -100,7 +100,7 @@ describe("one-page durable history verifier coordinator", () => {
     })
     expect(mocks.sessions).not.toHaveBeenCalled()
     expect(mocks.raw).toHaveBeenCalledWith(client, { userId, sessionId: "session-a", sourceGeneration, limit: 64,
-      after: { userId, sessionId: "session-a", createdAt: turnCreatedAt, turnId: "turn-63" } }, lock)
+      after: { userId, sessionId: "session-a", createdAt: turnCreatedAt, turnId: "turn-63" } }, lock, semanticsVersion)
     expect(state.rawCursor).toEqual({ lastSessionId: null, activeSessionId: "session-a",
       activeTurnCreatedAt: "2026-12-01T10:00:00.002Z", activeTurnId: "turn-64" })
   })

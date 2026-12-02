@@ -1,4 +1,3 @@
-import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import type pg from "pg"
 import { TurnEngineError } from "../turns/turn-engine-output.js"
 import {
@@ -16,7 +15,7 @@ import { rootTaskHistoryEligibleScopeKey } from "./root-task-history-eligible-wi
 import { rootTaskHistoryObjectiveDigest, rootTaskHistoryOrigin } from "./root-task-history-fence.js"
 import {
   EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, EXPLICIT_OBJECTIVE_HISTORY_ORIGIN,
-  EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS,
+  EXPLICIT_OBJECTIVE_TURN_FILTER_VALUES, rootTaskHistoryExplicitObjectiveTurnPredicate,
 } from "./root-task-history-origin.js"
 import { ROOT_TASK_HISTORY_EXACT_GRAPH_EXISTS_SQL } from "./root-task-history-source-window.js"
 
@@ -59,14 +58,12 @@ function ordinaryIntentMatches(input: string): string {
 
 const TURN_INPUT = 'turn."input"'
 const NESTED_INPUT = `(${TURN_INPUT}->'input')`
-const LEGACY_ORIGIN_FILTER = `turn."source" <> '' AND turn."source" !~ '^[[:space:]]|[[:space:]]$'
+const LEGACY_ORIGIN_FILTER = `jsonb_typeof(turn."input") = 'object'
+    AND NOT (turn."input" ? 'selectedJobPreparation')
+    AND (NOT (turn."input" ? 'input') OR (jsonb_typeof(turn."input"->'input') = 'object'
+      AND NOT ((turn."input"->'input') ? 'selectedJobPreparation')))
+    AND turn."source" <> '' AND turn."source" !~ '^[[:space:]]|[[:space:]]$'
     AND (${ordinaryIntentMatches(TURN_INPUT)}) AND (${ordinaryIntentMatches(NESTED_INPUT)})`
-const EXPLICIT_OBJECTIVE_ORIGIN_FILTER = `turn."source" = 'user' AND turn."executionMode" = 'canonical_task_graph'
-    AND (${TURN_INPUT} ? 'intent' OR COALESCE(${NESTED_INPUT} ? 'intent', FALSE))
-    AND (NOT (${TURN_INPUT} ? 'intent') OR ${TURN_INPUT}->'intent' = $8::jsonb)
-    AND (NOT COALESCE(${NESTED_INPUT} ? 'intent', FALSE) OR ${NESTED_INPUT}->'intent' = $8::jsonb)
-    AND NOT (${TURN_INPUT} ?| $9::text[]) AND NOT COALESCE(${NESTED_INPUT} ?| $9::text[], FALSE)
-    AND NOT COALESCE(${NESTED_INPUT} ? 'input', FALSE)`
 
 // Count the raw positions independently of the locator and post-page receipt.
 function rawCandidates(originFilter: string): string {
@@ -90,16 +87,12 @@ function rawCandidates(originFilter: string): string {
   WHERE turn."sessionId" = $1 AND turn."userId" = $2 AND turn."id" = $3 AND turn."rootTaskId" = $4
     AND turn."objectiveIndexSemanticsVersion" = $6 AND turn."objectiveDigest" = $7
     AND ${ROOT_TASK_HISTORY_EXACT_GRAPH_EXISTS_SQL}
-    AND jsonb_typeof(turn."input") = 'object'
-    AND NOT (turn."input" ? 'selectedJobPreparation')
-    AND (NOT (turn."input" ? 'input') OR (jsonb_typeof(turn."input"->'input') = 'object'
-      AND NOT ((turn."input"->'input') ? 'selectedJobPreparation')))
     AND ${originFilter}
     AND ${scheduledAutomationHistoryCompatibilitySql("$5")}
   LIMIT 2`
 }
 const LEGACY_RAW_CANDIDATES = rawCandidates(LEGACY_ORIGIN_FILTER)
-const EXPLICIT_OBJECTIVE_RAW_CANDIDATES = rawCandidates(EXPLICIT_OBJECTIVE_ORIGIN_FILTER)
+const EXPLICIT_OBJECTIVE_RAW_CANDIDATES = rawCandidates(rootTaskHistoryExplicitObjectiveTurnPredicate("$8", "$9"))
 
 async function lockTerminalSource(client: Queryable, scope: RootTaskHistoryChronologyOwner): Promise<Row | undefined> {
   const session = await client.query<Row>(`SELECT "id", "userId", "status" FROM "agent_sessions"
@@ -158,7 +151,7 @@ export async function readRootTaskHistoryEligibleSource(
   const locator = await lockRootTerminalChronologyLocator(client, scope)
   const raw = await client.query<Row>(explicit ? EXPLICIT_OBJECTIVE_RAW_CANDIDATES : LEGACY_RAW_CANDIDATES,
     [sessionId, userId, turnId, rootTaskId, scheduledCriteria ? JSON.stringify(scheduledCriteria) : null, projectionVersion, objectiveDigest,
-      ...(explicit ? [JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS] : [])])
+      ...(explicit ? EXPLICIT_OBJECTIVE_TURN_FILTER_VALUES : [])])
   if (raw.rows.length === 0) return { status: "ineligible" }
   if (raw.rows.length !== 1) return { status: "incompatible", reason: "ambiguous_raw_candidates" }
 

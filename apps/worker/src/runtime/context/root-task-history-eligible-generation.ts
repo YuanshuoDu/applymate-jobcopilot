@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer"
 import type pg from "pg"
 import { TurnEngineError } from "../turns/turn-engine-output.js"
-import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { isRootTaskHistoryCoverageSemanticsVersion } from "./root-task-history-origin.js"
 import {
   assertRootTaskHistoryChronologyTransaction, parseRootTaskHistoryChronologyXid8, type RootTaskHistoryChronologyLock,
 } from "./root-task-history-chronology-witness.js"
@@ -23,7 +23,7 @@ function conflict(): TurnEngineError {
 function scopeValues(scope: Scope): ScopeValues {
   const userId = scope?.userId, semanticsVersion = scope?.semanticsVersion
   if (!isEligibleHistoryIdentifier(userId) || Buffer.from(userId, "utf8").toString("utf8") !== userId
-    || semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION) throw conflict()
+    || !isRootTaskHistoryCoverageSemanticsVersion(semanticsVersion)) throw conflict()
   return [userId, semanticsVersion]
 }
 function exactGeneration(row: Row, [userId, semanticsVersion]: ScopeValues): ExactGeneration {
