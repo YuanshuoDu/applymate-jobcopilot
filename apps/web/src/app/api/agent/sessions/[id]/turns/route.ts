@@ -73,6 +73,17 @@ function currentRootWaitTarget(row: ActiveTurnQueryRow | null) {
   return { turn: turnDto(row), rootTaskId }
 }
 
+function currentRunningRootTarget(row: ActiveTurnQueryRow | null) {
+  const rootTaskId = row?.rootTaskId
+  if (row?.status !== "in_progress" || row.source !== "user" || row.executionMode !== "canonical_task_graph"
+    || typeof rootTaskId !== "string" || rootTaskId.length < 1 || rootTaskId.length > MAX_ROOT_TASK_ID_LENGTH
+    || rootTaskId.trim() !== rootTaskId || /[\u0000-\u001f\u007f]/.test(rootTaskId) || row.completedAt !== null
+    || !hasObjectiveTaskGraphIntent(row.input)) return undefined
+  const input = row.input && typeof row.input === "object" && !Array.isArray(row.input) ? row.input as Record<string, unknown> : null
+  if (typeof input?.goal !== "string" || !input.goal.trim()) return undefined
+  return { turn: turnDto(row), rootTaskId }
+}
+
 export async function GET(request: NextRequest, context: RouteContext) {
   const auth = await requireAuth(request)
   if (isErrorResponse(auth)) return auth
@@ -110,6 +121,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
   const result = pageResult(rows as TurnQueryRow[], page, "turns", sessionId)
   const activeProjection = activeTurnProjection(activeState.activeRow, activeState.locationScope)
   const currentRootWait = currentRootWaitTarget(activeState.activeRow)
+  const currentRunningRoot = currentRunningRootTarget(activeState.activeRow)
   return ok({
     schemaVersion,
     turns: result.rows.map(turnDto),
@@ -118,6 +130,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
       activeTurnId: activeProjection?.id ?? null,
       activeTurn: activeProjection,
       ...(currentRootWait ? { currentRootWaitTarget: currentRootWait } : {}),
+      ...(currentRunningRoot ? { currentRunningRootTarget: currentRunningRoot } : {}),
       queuedInputCount,
     },
   })
