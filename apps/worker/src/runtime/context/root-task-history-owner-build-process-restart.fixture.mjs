@@ -1,6 +1,6 @@
 import { Pool } from "pg"
 import {
-  isNativeV3Witness, observeOwnerBuildQueries, ownerBuildFixtureControls, ownerBuildFixtureInput, restrictedOwnerBuildNominationPool,
+  isNativeV3Witness, observeNativeV3ProbeModel, observeOwnerBuildQueries, ownerBuildFixtureControls, ownerBuildFixtureInput, restrictedOwnerBuildNominationPool,
 } from "./root-task-history-owner-build-v3-restart-mode.fixture.mjs"
 
 const pgUrl = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
@@ -120,6 +120,7 @@ function historySourceChild(input, task) {
 }
 
 function modelFactory(input, control, reads) {
+  const observeProbe = observeNativeV3ProbeModel(input, marker)
   let original
   return ({ state }) => ({ adapter: {
     id: "owner-build-restart-fixture", profile,
@@ -140,6 +141,7 @@ function modelFactory(input, control, reads) {
       }
       const probe = own && state.goal === input.probeGoal
         && (input.mode === "b" || (input.mode === "native-v3-b" && sessionId === input.probeSessionId))
+      observeProbe(control.phase(), state, request.metadata, probe)
       if (probe && original === undefined) {
         try {
           if (control.phase() !== "capture" || !reads.coverage || !reads.source) throw new Error("certified_read_missing")
