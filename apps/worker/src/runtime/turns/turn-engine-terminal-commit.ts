@@ -6,6 +6,7 @@ import type { ExecutionOwnerFence, TurnExecutionOwnerFence } from "../execution-
 import { assertSessionTerminalAdmission, revokeSessionTerminalAdmissionsForClient, type SessionTerminalAdmission } from "../session-gate.js"
 import { matchesAgentOutboxIdentity, type AgentOutboxIdentity } from "../outbox-identity.js"
 import { toRepositoryJson, type AtomicTurnCompletionInput, type AtomicTurnCompletionResult, type TurnEngineEvent, type TurnEngineEventInput } from "./turn-engine-types.js"
+import { terminalEvents, terminalObjectiveShortlistEvent } from "./turn-engine-terminal-events.js"
 import type { TurnEngineCompletionGateResult } from "./turn-execution-types.js"
 import { steeringReconciliationRecoveryError, TASK_GRAPH_VERIFICATION_BLOCKER } from "./turn-execution-completion-gate.js"
 import { tagTaskGraphRepairRecovery, TASK_GRAPH_RECOVERY_REVISION } from "./completion-recovery-context.js"
@@ -127,21 +128,6 @@ async function appendEvent(client: Client, input: TurnEngineEventInput): Promise
   return event
 }
 
-function events(input: TerminalInput, startedBy: string): TurnEngineEventInput[] {
-  const prefix = `turn:${input.owner.turnId}:event:`
-  const finalCompletedKey = `final-completed:${input.finalItemId}:1`
-  const completedPayload: RepositoryJsonValue = { itemId: input.finalItemId, status: "completed", content: input.finalContent }
-  const entries = [
-    { suffix: `item-started:${input.finalItemId}`, type: "item.started", itemId: input.finalItemId, correlationId: input.stepId, causationId: startedBy, payload: { itemId: input.finalItemId, type: "agent_message", phase: "final_answer" } },
-    { suffix: finalCompletedKey, type: "item.completed", itemId: input.finalItemId, correlationId: input.finalItemId, causationId: null, payload: completedPayload },
-    { suffix: "turn-completed", type: "turn.completed", itemId: input.finalItemId, correlationId: input.stepId, causationId: null, payload: { turnId: input.owner.turnId, taskId: input.owner.taskId, finalItemId: input.finalItemId, usage: input.usage } },
-  ]
-  return entries.map((entry, index) => ({
-    owner: input.owner, id: `${prefix}${entry.suffix}`, itemId: entry.itemId, type: entry.type,
-    correlationId: entry.correlationId, causationId: index === 0 ? entry.causationId : null,
-    idempotencyKey: `${prefix}${entry.suffix}`, payload: toRepositoryJson(entry.payload),
-  }))
-}
 export async function commitTurnTerminal(pool: Pool, input: TerminalInput, finalizationGuard?: TurnEngineTerminalGuard): Promise<AtomicTurnCompletionResult> {
   if (input.owner.kind !== "turn") throw conflict(`child final response ${input.owner.taskId}`)
   const owner = input.owner
@@ -222,9 +208,9 @@ export async function commitTurnTerminal(pool: Pool, input: TerminalInput, final
       if (!row || row.sessionId !== owner.sessionId || row.turnId !== owner.turnId || row.stepId !== input.stepId || row.taskId !== owner.taskId
         || row.type !== "agent_message" || row.status !== "completed" || row.phase !== "final_answer" || Number(row.revision) !== 1 || !sameJson(row.content, content)) throw conflict(`final item ${input.finalItemId} identity`)
     }
-    const terminalEvents = events(input, String(prior.rows[0].id)); let previous: string | null = null
+    const eventsToSave = terminalEvents(input, String(prior.rows[0].id)); let previous: string | null = null
     const saved: TurnEngineEvent[] = []
-    for (const entry of terminalEvents) {
+    for (const entry of eventsToSave) {
       const event = await appendEvent(client, { ...entry, causationId: previous ?? entry.causationId })
       previous = event.id; saved.push(event)
     }
@@ -251,7 +237,11 @@ export async function commitTurnTerminal(pool: Pool, input: TerminalInput, final
     const chronologyInput = { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId,
       rootTaskId: owner.rootTaskId, boundary: "root_terminal" as const, boundaryEventId: terminalEvent.id }
     if (committed) await readRootTaskHistoryChronologyWitness(client, chronologyInput)
-    else await appendRootTaskHistoryChronologyWitness(client, chronologyInput, chronologyLock)
+    else {
+      await appendRootTaskHistoryChronologyWitness(client, chronologyInput, chronologyLock)
+      const shortlist = finalizationGuard && await terminalObjectiveShortlistEvent(client, input, turnRow, terminalEvent.id)
+      if (shortlist && (await appendEvent(client, shortlist)).id !== shortlist.id) throw conflict("Objective shortlist event identity")
+    }
     return { status: "completed", finalItemId: input.finalItemId, events: saved }
   }, Boolean(finalizationGuard))
 }
