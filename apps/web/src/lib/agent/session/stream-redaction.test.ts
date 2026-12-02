@@ -1,7 +1,11 @@
+import { createHash } from "node:crypto"
 import { describe, expect, it } from "vitest"
-import { TASK_GRAPH_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
+import { AGENT_STREAM_SCHEMA_VERSION, TASK_GRAPH_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
+import { buildTaskGraphTaskLookupUrl, selectedTaskGraphIdentity } from "@/components/agent-workspace/v2/task-graph-plan-query"
+import { createTimelineState, selectTimelineItems, timelineReducer } from "@/components/agent-workspace/v2/timeline-reducer"
 import { projectFinalAnswerContent } from "./final-answer-evidence-projection"
 import { canonicalTaskGraphSourceKey } from "./final-task-graph-source-detail"
+import { projectPublicEventEnvelope } from "./public-tool-identity"
 import { TASK_GRAPH_SOURCES_SCHEMA_VERSION, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4 } from "./final-task-graph-source-manifest"
 
 import { isPrivateNativeVerificationEventType, redactStreamEventPayload, redactStreamString, redactStreamValue } from "./stream-redaction"
@@ -34,6 +38,17 @@ function node(key: string, taskId: string, dependsOn: string[] = [], overrides: 
 
 function content(nodes: unknown[], schemaVersion = graphVersion, extra: Record<string, unknown> = {}) {
   return { schemaVersion, nodes, ...extra }
+}
+
+function replacementProposal(itemOverrides: Record<string, unknown> = {}) {
+  const revision = 6
+  const snapshot = content([node("replacement", secondChildTaskId, [], { goal: "Inspect the new scope 123-456-7890" })])
+  return {
+    kind: "proposal", fingerprint: "a".repeat(64),
+    receipt: { status: "accepted", revision, nodes: [{ key: "replacement", taskId: secondChildTaskId }], readyTaskIds: [secondChildTaskId] },
+    revision, item: item(snapshot, { revision, stepId: "step-replacement", ...itemOverrides }), content: snapshot,
+    operationKey: `agent.plan.reconciliation:sha256:${"b".repeat(64)}`, observedRevision: 4,
+  }
 }
 
 describe("agent stream redaction", () => {
@@ -476,6 +491,75 @@ describe("agent stream redaction", () => {
 
     const childResult = redactStreamEventPayload("item.delta", proposal, childIdentity) as { item: { content: unknown } }
     expect(childResult.item.content).toBe("[REDACTED]")
+  })
+
+  it("keeps the original plan visible through the live cancellation and replacement deltas", () => {
+    const liveSessionId = "session-live-steering"
+    const liveTurnId = "turn-live-steering"
+    const liveRootTaskId = `root-${liveTurnId}`
+    const digest = createHash("sha256").update(liveRootTaskId).digest("hex")
+    const liveItemId = `task-graph-${digest}`
+    const source = { id: liveItemId, sessionId: liveSessionId, turnId: liveTurnId, taskId: liveRootTaskId }
+    const original = item(content([node("original", childTaskId)]), { ...source, revision: 4, stepId: "step-original" })
+    const cancelled = { kind: "lifecycle", event: { type: "task.cancelled", nodeKey: "original" },
+      revision: 5, item: { ...original, revision: 5 } }
+    const replacement = replacementProposal(source)
+
+    const projectDelta = (sequence: string, taskId: string, payload: unknown) => {
+      const envelope = projectPublicEventEnvelope({
+        schemaVersion: AGENT_STREAM_SCHEMA_VERSION, id: `delta-${sequence}`, sessionId: liveSessionId, turnId: liveTurnId,
+        itemId: liveItemId, taskId, type: "item.delta", actor: "orchestrator",
+        correlationId: liveTurnId, causationId: null, idempotencyKey: null, sequence, payload,
+      })
+      return { ...envelope, payload: redactStreamEventPayload(envelope.type, envelope.payload, envelope) }
+    }
+    const hydrated = timelineReducer(createTimelineState(liveSessionId), { type: "hydrate", items: [original] })
+    const afterCancellation = timelineReducer(hydrated, { type: "event", event: projectDelta("51", childTaskId, cancelled) })
+    expect(selectedTaskGraphIdentity(selectTimelineItems(afterCancellation), liveSessionId, liveTurnId)?.revision).toBe(5)
+
+    const delta = projectDelta("52", liveRootTaskId, replacement)
+    expect(delta.payload).not.toHaveProperty("operationKey")
+    expect(delta.payload).not.toHaveProperty("observedRevision")
+    expect(delta.payload).toHaveProperty("item.content.nodes.0.goal", "Inspect the new scope [REDACTED_PHONE]")
+    const afterReplacement = timelineReducer(afterCancellation, { type: "event", event: delta })
+    const items = selectTimelineItems(afterReplacement)
+    expect(items).toHaveLength(1)
+    expect(items[0]).toMatchObject({ ...source, revision: 6, stepId: "step-replacement" })
+    expect(selectedTaskGraphIdentity(items, liveSessionId, liveTurnId)).toEqual({
+      sessionId: liveSessionId, turnId: liveTurnId, rootTaskId: liveRootTaskId, graphItemId: liveItemId, revision: 6,
+    })
+    const lookup = buildTaskGraphTaskLookupUrl(liveSessionId, items, liveTurnId)
+    expect(lookup).toBeTruthy()
+    const params = new URL(lookup!, "http://fixture.local").searchParams
+    expect(params.getAll("taskId")).toEqual([liveRootTaskId, secondChildTaskId])
+    expect(params.get("graphRevision")).toBe("6")
+  })
+
+  const replacement = replacementProposal()
+  const { operationKey, observedRevision, ...ordinaryProposal } = replacement
+  it.each([
+    ["missing operation key", "item.delta", { ...ordinaryProposal, observedRevision }, identity],
+    ["missing observed revision", "item.delta", { ...ordinaryProposal, operationKey }, identity],
+    ["extra payload key", "item.delta", { ...replacement, extra: true }, identity],
+    ["wrong event type", "item.started", replacement, identity],
+    ["wrong payload kind", "item.delta", { ...replacement, kind: "lifecycle" }, identity],
+    ["invalid operation key", "item.delta", { ...replacement, operationKey: "agent.plan.reconciliation:sha256:invalid" }, identity],
+    ["nonpositive observed revision", "item.delta", { ...replacement, observedRevision: 0,
+      revision: 2, item: { ...replacement.item, revision: 2 } }, identity],
+    ["wrong observed revision", "item.delta", { ...replacement, observedRevision: 5 }, identity],
+    ["unsafe resulting revision", "item.delta", { ...replacement, observedRevision: Number.MAX_SAFE_INTEGER - 1,
+      revision: Number.MAX_SAFE_INTEGER + 1, item: { ...replacement.item, revision: Number.MAX_SAFE_INTEGER + 1 } }, identity],
+    ["wrong item revision", "item.delta", { ...replacement, item: { ...replacement.item, revision: 5 } }, identity],
+    ["invalid graph snapshot", "item.delta", { ...replacement, item: { ...replacement.item, content: {} } }, identity],
+    ["foreign Session", "item.delta", replacement, { ...identity, sessionId: "foreign-session" }],
+    ["wrong Turn", "item.delta", replacement, { ...identity, turnId: "different-turn" }],
+    ["wrong graph item", "item.delta", replacement, { ...identity, itemId: "different-item" }],
+    ["wrong Root", "item.delta", replacement, childIdentity],
+  ] as const)("redacts a replacement with %s and omits the private fields", (_case, eventType, payload, eventIdentity) => {
+    const result = redactStreamEventPayload(eventType, payload, eventIdentity)
+    expect(result).toHaveProperty("item.content", "[REDACTED]")
+    expect(result).not.toHaveProperty("operationKey")
+    expect(result).not.toHaveProperty("observedRevision")
   })
 
   it("preserves a generated subagent root ID when the graph owner was created without a parent", () => {
