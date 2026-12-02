@@ -59,6 +59,35 @@ describe("private Workbench submit handoff transport", () => {
     expect(() => createWorkbenchSubmitEnqueueHandoffTarget({ endpointUrl: invalidUrl, secret })).toThrow()
   })
 
+  it.each([
+    "http://127.0.0.1:8080/internal/workbench-submit-enqueue",
+    "http://[::1]:8080/internal/workbench-submit-enqueue",
+  ])("allows the literal loopback HTTP target %s", async loopbackUrl => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ status: "enqueued" }))
+    const send = requireWorkbenchSubmitEnqueueHandoffTransport(
+      createWorkbenchSubmitEnqueueHandoffTarget({ endpointUrl: loopbackUrl, secret, fetch: fetcher }),
+    )
+    await expect(send(ownerId, handoffId, new AbortController().signal)).resolves.toBe("enqueued")
+    expect(fetcher).toHaveBeenCalledExactlyOnceWith(loopbackUrl, expect.objectContaining({
+      headers: { "content-type": "application/json", "x-agent-worker-secret": secret },
+      redirect: "error",
+    }))
+  })
+
+  it.each([
+    "http://web.example/recovery", "http://localhost/recovery", "http://127.0.0.2/recovery",
+    "http://127.0.0.1.example/recovery", "http://127.0.0.1@web.example/recovery",
+    "http://127.1/recovery", "http://2130706433/recovery", "http://0x7f000001/recovery",
+    "http://0177.0.0.1/recovery", "http://%31%32%37.0.0.1/recovery",
+    "http://[0:0:0:0:0:0:0:1]/recovery", "http://[::ffff:127.0.0.1]/recovery",
+    "http:///127.0.0.1/recovery", "http:\\127.0.0.1\\recovery",
+  ])("requires HTTPS for the configured target %s", invalidUrl => {
+    const fetcher = vi.fn<typeof fetch>()
+    expect(() => createWorkbenchSubmitEnqueueHandoffTarget({ endpointUrl: invalidUrl, secret, fetch: fetcher }))
+      .toThrow("transport is unavailable")
+    expect(fetcher).not.toHaveBeenCalled()
+  })
+
   it("makes no request for an invalid identity, a malformed secret or a closed publisher", async () => {
     const fetcher = vi.fn<typeof fetch>()
     const send = transport(fetcher)

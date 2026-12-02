@@ -47,8 +47,12 @@ function parseTargetUrl(input: string): string | null {
   if (typeof input !== "string" || /[\u0000-\u0020\u007f]/.test(input)) return null
   let url: URL
   try { url = new URL(input) } catch { return null }
-  return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password && !url.search && !url.hash
-    ? url.href : null
+  if (url.username || url.password || url.search || url.hash) return null
+  if (url.protocol === "https:") return url.href
+
+  // URL normalizes alternate IP spellings, so check the literal HTTP authority.
+  const literalLoopback = /^http:\/\/(?:127\.0\.0\.1|\[::1\])(?::[0-9]+)?(?:\/|$)/i.test(input)
+  return url.protocol === "http:" && literalLoopback ? url.href : null
 }
 
 type Destination = { url: string; secret: string; fetcher: typeof fetch; timeoutMs: number }
