@@ -95,6 +95,7 @@ const ANALYST_WAIT_DIAGNOSTIC_QUERY_TIMEOUT_MS = 750
 const PLAN_CALL_ID = "p3-resume-plan"
 const WAIT_CALL_ID = "p3-resume-wait"
 const DISCOVERY_RESTART_WAIT_CALL_ID = "p3-process-restart-discovery-wait-call"
+const DISCOVERY_RESTART_RECOVERY_WAIT_CALL_ID = "p3-process-restart-discovery-recovery-wait-call"
 const DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID = "p3-process-restart-discovery-analyst-plan"
 const DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID = "p3-process-restart-discovery-analyst-wait"
 const ARCHIVED_WAIT_CALL_ID = "p3-process-archived-wait-call"
@@ -103,7 +104,8 @@ const ARCHIVED_WAIT_FRESH_LIST_CALL_ID = "p3-process-archived-wait-fresh-list"
 const ARCHIVED_WAIT_IDEMPOTENCY_KEY = "p3-process-archived-wait"
 const OBJECTIVE_TAILOR_DIAGNOSTIC_CALL_PREFIX = "p3-1327-objective-tailor:"
 const DISCOVERY_RESTART_DIAGNOSTIC_CALL_IDS = new Set([
-  DISCOVERY_RESTART_WAIT_CALL_ID, DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID,
+  DISCOVERY_RESTART_WAIT_CALL_ID, DISCOVERY_RESTART_RECOVERY_WAIT_CALL_ID,
+  DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID,
 ])
 const FOLLOW_UP_PLAN_CALL_ID = "p3-resume-follow-up-plan"
 const FOLLOW_UP_WAIT_CALL_ID = "p3-resume-follow-up-wait"
@@ -2595,7 +2597,8 @@ const scoutRestartWaitObservations = [
 ]
 const scoutRestartWorkerCheckpoints = new Set([
   "expired_scout_attempt_recovered", "scout_attempt_two_claimed", "scout_attempt_two_completed", "root_model_entered",
-  "root_scout_projection_completed", "root_analyst_replan_requested", "root_current_analyst_dependency", "root_analyst_wait_requested",
+  "root_scout_projection_completed", "root_scout_recovery_wait_requested", "root_scout_recovery_wait_inline_ready",
+  "root_scout_recovery_wait_archive_ready", "root_analyst_replan_requested", "root_current_analyst_dependency", "root_analyst_wait_requested",
   ...scoutRestartWaitObservations.flatMap(stage => ["scout_wait_" + stage, "analyst_wait_" + stage]),
   ...["scout_projection_incomplete", "completed_wait_projection_missing", "replan_tool_missing", "analyst_plan_receipt_missing",
     "analyst_plan_target_missing", "analyst_plan_target_mismatch", "analyst_wait_tool_missing", "analyst_task_missing",
@@ -16624,7 +16627,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       checkpoints.fixture("waiting_for_root_completion")
       try {
         await waitForTurnStatus(pool!, value.turnId, "completed", 90_000,
-          DISCOVERY_RESTART_WAIT_CALL_ID, [DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID])
+          DISCOVERY_RESTART_WAIT_CALL_ID, [DISCOVERY_RESTART_RECOVERY_WAIT_CALL_ID,
+            DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID])
       } catch (error) {
         const failure = waitForTurnStatusFailureDiagnostic(error)
         const checkpoint = await scoutHistoryResumeFailureCheckpoint(
@@ -16634,11 +16638,111 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         let progress = JSON.stringify({ available: false })
         try {
           const rawProgress = await turnProgressDiagnostics(pool!, value.turnId,
-            DISCOVERY_RESTART_WAIT_CALL_ID, [DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID])
+            DISCOVERY_RESTART_WAIT_CALL_ID, [DISCOVERY_RESTART_RECOVERY_WAIT_CALL_ID,
+              DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID])
           rootFailureWitness = compactScoutHistoryRootFailureDiagnostics(rawProgress, workerThree!.output)
           progress = compactTurnProgressDiagnostics(rawProgress, 900)
         } catch { /* Keep the original bounded turn status failure if readback is unavailable. */ }
         throw new Error(`Scout history root completion failed; status=${JSON.stringify(failure)}; safe checkpoint=${JSON.stringify(checkpoint)}; rootFailureWitness=${rootFailureWitness}; progress=${progress}`)
+      }
+
+      const recoveryCheckpoints = [workerTwo!, workerThree!].flatMap(worker => worker.output)
+        .filter(line => line.startsWith("P3_SCOUT_RESTART_CHECKPOINT root_scout_recovery_wait_"))
+      const rootWaits = await pool!.query<{
+        id: string; stepId: string; idempotencyKey: string; status: string; targetTaskIds: unknown
+        matchedTaskIds: unknown; result: unknown; consumedAt: Date | null
+      }>(`SELECT "id", "stepId", "idempotencyKey", "status", "targetTaskIds", "matchedTaskIds", "result", "consumedAt"
+          FROM "agent_wait_conditions" WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3
+            AND "parentTaskId" = $4 AND "idempotencyKey" = ANY($5::text[]) ORDER BY "idempotencyKey"`,
+      [value.userId, value.sessionId, value.turnId, rootTaskIdForCleanup!, [
+        `p3-process-restart-discovery-wait:${value.turnId}`,
+        `p3-process-restart-discovery-recovery-wait:${value.turnId}`,
+        `p3-process-restart-discovery-analyst-wait:${value.turnId}`,
+      ]])
+      const waitByKey = new Map(rootWaits.rows.map(wait => [wait.idempotencyKey, wait]))
+      const originalWait = waitByKey.get(`p3-process-restart-discovery-wait:${value.turnId}`)!
+      const recoveryWait = waitByKey.get(`p3-process-restart-discovery-recovery-wait:${value.turnId}`)
+      const analystWait = waitByKey.get(`p3-process-restart-discovery-analyst-wait:${value.turnId}`)!
+      const originalOutcome = record(record(originalWait.result)?.outcome)
+      expect(originalOutcome).toMatchObject({ waitId: originalWait.id, targetTaskIds: [scoutTaskIdForCleanup!] })
+      expect(["ready", "timed_out"]).toContain(originalOutcome?.status)
+      expect(originalWait.status).toBe(originalOutcome?.status)
+      expect(originalOutcome?.matchedTaskIds).toEqual(originalOutcome?.status === "ready" ? [scoutTaskIdForCleanup!] : [])
+      expect(analystWait.status).toBe("ready")
+      if (originalOutcome?.status === "timed_out") {
+        expect(rootWaits.rows).toHaveLength(3)
+        expect(recoveryWait).toBeDefined()
+        expect(recoveryCheckpoints.filter(line => line.endsWith("root_scout_recovery_wait_requested"))).toHaveLength(1)
+        expect(recoveryCheckpoints.filter(line => line.endsWith("root_scout_recovery_wait_inline_ready")
+          || line.endsWith("root_scout_recovery_wait_archive_ready"))).toHaveLength(1)
+        expect(recoveryWait).toMatchObject({
+          status: "ready", targetTaskIds: [scoutTaskIdForCleanup!], matchedTaskIds: [scoutTaskIdForCleanup!],
+          consumedAt: expect.any(Date),
+        })
+        expect(recoveryWait!.id).not.toBe(originalWait.id)
+        expect(recoveryWait!.stepId).not.toBe(originalWait.stepId)
+        const recoveryOutcome = record(record(recoveryWait!.result)?.outcome)
+        expect(recoveryOutcome).toMatchObject({
+          waitId: recoveryWait!.id, status: "ready", targetTaskIds: [scoutTaskIdForCleanup!],
+          matchedTaskIds: [scoutTaskIdForCleanup!],
+        })
+        const recoveryTasks = Array.isArray(recoveryOutcome?.tasks) ? recoveryOutcome.tasks.map(record) : []
+        expect(recoveryTasks).toHaveLength(1)
+        expect(recoveryTasks[0]).toMatchObject({ taskId: scoutTaskIdForCleanup, role: "scout", status: "completed" })
+      } else {
+        expect(rootWaits.rows).toHaveLength(2)
+        expect(recoveryWait).toBeUndefined()
+        expect(recoveryCheckpoints).toHaveLength(0)
+      }
+      const restartWaitItems = await pool!.query<{
+        type: string; stepId: string; toolCallId: string; content: unknown; count: number
+      }>(`SELECT "type", "stepId", "content"->>'toolCallId' AS "toolCallId",
+                 MIN("content"::text)::jsonb AS "content", COUNT(*)::int AS "count"
+          FROM "agent_items" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
+            AND "type" IN ('tool_call', 'tool_result') AND "content"->>'toolCallId' = ANY($4::text[])
+          GROUP BY "type", "stepId", "content"->>'toolCallId' ORDER BY "toolCallId", "type"`,
+      [value.sessionId, value.turnId, rootTaskIdForCleanup!, [
+        DISCOVERY_RESTART_WAIT_CALL_ID, DISCOVERY_RESTART_RECOVERY_WAIT_CALL_ID,
+        DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID,
+        "p3-process-restart-discovery-plan",
+      ]])
+      expect(restartWaitItems.rows).toHaveLength(originalOutcome?.status === "timed_out" ? 10 : 8)
+      expect(restartWaitItems.rows.every(item => item.count === 1)).toBe(true)
+      const restartWaitItem = (callId: string, type: string) =>
+        restartWaitItems.rows.find(item => item.toolCallId === callId && item.type === type)
+      const originalWaitCall = restartWaitItem(DISCOVERY_RESTART_WAIT_CALL_ID, "tool_call")
+      const originalWaitResult = restartWaitItem(DISCOVERY_RESTART_WAIT_CALL_ID, "tool_result")
+      const recoveryWaitCall = restartWaitItem(DISCOVERY_RESTART_RECOVERY_WAIT_CALL_ID, "tool_call")
+      const recoveryWaitResult = restartWaitItem(DISCOVERY_RESTART_RECOVERY_WAIT_CALL_ID, "tool_result")
+      const originalWaitInput = record(record(originalWaitCall?.content)?.input)
+      const originalWaitResultOutput = record(record(originalWaitResult?.content)?.output)
+      expect(originalWaitInput).toMatchObject({
+        idempotencyKey: `p3-process-restart-discovery-wait:${value.turnId}`,
+        taskIds: [scoutTaskIdForCleanup!], mode: "all", timeoutMs: 30_000,
+      })
+      expect(originalWaitResultOutput).toMatchObject({ waitId: originalWait.id, taskIds: [scoutTaskIdForCleanup!] })
+      expect(["ready", "waiting"]).toContain(originalWaitResultOutput?.status)
+      expect(originalWaitResultOutput?.matchedTaskIds).toEqual(originalWaitResultOutput?.status === "ready"
+        ? [scoutTaskIdForCleanup!] : [])
+      if (originalOutcome?.status === "timed_out") {
+        expect(recoveryWaitCall).toBeDefined()
+        expect(recoveryWaitResult).toBeDefined()
+        const recoveryWaitInput = record(record(recoveryWaitCall?.content)?.input)
+        expect(recoveryWaitCall?.toolCallId).not.toBe(originalWaitCall?.toolCallId)
+        expect(recoveryWaitCall?.stepId).not.toBe(originalWaitCall?.stepId)
+        expect(recoveryWaitResult?.stepId).toBe(recoveryWaitCall?.stepId)
+        expect(recoveryWaitInput).toEqual({
+          idempotencyKey: `p3-process-restart-discovery-recovery-wait:${value.turnId}`,
+          taskIds: [scoutTaskIdForCleanup!], mode: "all", timeoutMs: 30_000,
+        })
+        const recoveryResultOutput = record(record(recoveryWaitResult?.content)?.output)
+        expect(recoveryResultOutput).toMatchObject({ waitId: recoveryWait!.id, taskIds: [scoutTaskIdForCleanup!] })
+        expect(["ready", "waiting"]).toContain(recoveryResultOutput?.status)
+        expect(recoveryResultOutput?.matchedTaskIds).toEqual(recoveryResultOutput?.status === "ready"
+          ? [scoutTaskIdForCleanup!] : [])
+      } else {
+        expect(recoveryWaitCall).toBeUndefined()
+        expect(recoveryWaitResult).toBeUndefined()
       }
 
       const recoveredDispatch = await waitForRecoveredScoutDispatchCompletion(
