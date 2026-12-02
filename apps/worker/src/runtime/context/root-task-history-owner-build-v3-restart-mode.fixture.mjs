@@ -40,7 +40,7 @@ export function ownerBuildFixtureInput(input) {
   }
   const expected = ["mode", "ownerId", "probeGoal", "sourceSessionId"]
   if (input.mode === "native-v3-a") expected.push("historyJobId")
-  if (input.mode === "native-v3-b") expected.push("probeSessionId", "coldSessionId")
+  if (input.mode === "native-v3-b") expected.push("probeSessionId", "probeJobId", "coldSessionId")
   if (Object.keys(input).sort().join(",") !== expected.sort().join(",")
     || !expected.every(key => {
       const value = input[key]
@@ -48,7 +48,8 @@ export function ownerBuildFixtureInput(input) {
     })
     || (input.mode === "native-v3-a" && !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(input.historyJobId))
     || (input.mode === "native-v3-b"
-      && new Set([input.sourceSessionId, input.probeSessionId, input.coldSessionId]).size !== 3)) {
+      && (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(input.probeJobId)
+        || new Set([input.sourceSessionId, input.probeSessionId, input.coldSessionId]).size !== 3))) {
     throw new Error("owner_build_fixture_input_invalid")
   }
   return input

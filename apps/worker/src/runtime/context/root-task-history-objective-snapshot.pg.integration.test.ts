@@ -1188,7 +1188,7 @@ const bootstrapLinkTopic = "agent.root-task-history.owner-build.bootstrap-contin
 const ownerBuildMarkers = new Set([
   "OWNER_BUILD_READY", "OWNER_BUILD_PROBE_ARMED", "OWNER_BUILD_CAPTURED", "OWNER_BUILD_PLAN_ACCEPTED", "OWNER_BUILD_REPLAYED", "OWNER_BUILD_CLOSED",
   "OWNER_BUILD_NOMINATOR_ATTESTED", "OWNER_BUILD_NOMINATION_HELD", "OWNER_BUILD_COLD_ARMED", "OWNER_BUILD_COLD_HISTORY_UNAVAILABLE",
-  "OWNER_BUILD_PROBE_MODEL_SELECTED", "OWNER_BUILD_PROBE_MODEL_NOT_SELECTED", "OWNER_BUILD_CAPTURE_FAILED",
+  "OWNER_BUILD_PROBE_MODEL_SELECTED", "OWNER_BUILD_PROBE_MODEL_NOT_SELECTED", "OWNER_BUILD_CAPTURE_FAILED", "OWNER_BUILD_CHILD_RESULT_VERIFIED",
 ])
 type BuildWitnessWorker = { process: ChildProcess; markers: Set<string>; failed: boolean; joined: boolean }
 type BuildWitnessQueue = Queue<RootTaskHistoryEligibleOwnerBuildJobData>
@@ -1197,7 +1197,7 @@ type BuildWitnessStarted = BuildWitnessAnchor & { rootTaskId: string; startEvent
 type BuildWitnessTerminal = BuildWitnessAnchor & { rootTaskId: string; witnessId: string; xid8: string }
 type BuildWitnessRead = Extract<Awaited<ReturnType<typeof readRootTaskHistoryEligibleOwnerBuildIntent>>, { status: "exact" }>
 type BuildWitnessProcessMode = "a" | "b" | "dispatch" | { mode: "native-v3-a"; historyJobId: string }
-  | { mode: "native-v3-b"; probeSessionId: string; coldSessionId: string }
+  | { mode: "native-v3-b"; probeSessionId: string; probeJobId: string; coldSessionId: string }
 type ExitFence = { status: string; source: string }
 type ExitTx = {
   $queryRaw<T>(strings: TemplateStringsArray, ...values: unknown[]): Promise<T>
@@ -1936,6 +1936,109 @@ async function readOwnerBuildPlannerPlan(observer: Pool, anchor: BuildWitnessAnc
   })
 }
 
+async function waitOwnerBuildFreshChildWait(observer: Pool, anchor: BuildWitnessAnchor, rootTaskId: string, taskId: string,
+  worker: BuildWitnessWorker) {
+  return waitForOwnerBuild("probe_child_wait_parked", async () => {
+    const waits = await observer.query<{ id: string; stepId: string; status: string; mode: string; targetTaskIds: string[];
+      matchedTaskIds: string[]; consumedAt: Date | null; turnStatus: string; rootStatus: string }>(
+      'SELECT wait."id",wait."stepId",wait."status",wait."mode",wait."targetTaskIds",wait."matchedTaskIds",wait."consumedAt",'
+      + ' turn."status" AS "turnStatus",root."status" AS "rootStatus" FROM "agent_wait_conditions" AS wait'
+      + ' JOIN "agent_turns" AS turn ON turn."id"=wait."turnId" AND turn."sessionId"=wait."sessionId" AND turn."userId"=wait."userId"'
+      + ' JOIN "sub_agent_tasks" AS root ON root."id"=wait."parentTaskId" AND root."sessionId"=wait."sessionId"'
+      + ' WHERE wait."userId"=$1 AND wait."sessionId"=$2 AND wait."turnId"=$3 AND wait."parentTaskId"=$4 LIMIT 3',
+      [anchor.userId, anchor.sessionId, anchor.turnId, rootTaskId],
+    )
+    ownerBuildCheck(waits.rows.length < 3, "probe_wait_ambiguous")
+    if (waits.rows.length === 0) return undefined
+    const wait = waits.rows[0]!
+    ownerBuildCheck(waits.rows.length === 1 && wait.status === "waiting" && wait.mode === "all"
+      && wait.targetTaskIds.length === 1 && wait.targetTaskIds[0] === taskId && wait.matchedTaskIds.length === 0
+      && wait.consumedAt === null && wait.turnStatus === "waiting_for_dependency" && wait.rootStatus === "waiting",
+    "probe_wait_scope_changed")
+    const items = await observer.query<{ type: string; status: string; content: unknown }>(
+      'SELECT "type","status","content" FROM "agent_items" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3'
+      + ' AND "type" IN ($4,$5) AND "content"->>\'toolCallId\'=$6 LIMIT 3',
+      [anchor.sessionId, anchor.turnId, rootTaskId, "tool_call", "tool_result", "owner-build-child-wait"],
+    )
+    const call = ownerBuildRecord(items.rows.find(row => row.type === "tool_call")?.content)
+    const result = ownerBuildRecord(items.rows.find(row => row.type === "tool_result")?.content)
+    const input = ownerBuildRecord(call?.input), output = ownerBuildRecord(result?.output)
+    ownerBuildCheck(items.rows.length === 2 && call?.toolName === "agent.wait" && call.toolVersion === "1"
+      && call.status === "completed" && input?.idempotencyKey === "owner-build-child-wait:" + anchor.turnId
+      && input.mode === "all" && input.timeoutMs === 120_000 && Array.isArray(input.taskIds)
+      && input.taskIds.length === 1 && input.taskIds[0] === taskId && result?.status === "completed"
+      && output?.waitId === wait.id && output.status === "waiting", "probe_wait_receipt_unproved")
+    return { id: wait.id, stepId: wait.stepId }
+  }, worker)
+}
+
+async function readOwnerBuildFreshChildCompletion(observer: Pool, anchor: BuildWitnessAnchor, taskId: string, probeJobId: string) {
+  return buildWitnessTransaction(observer, anchor.userId, async client => {
+    await acquireRootTaskHistoryChronologyLock(client, anchor.userId)
+    const turns = await client.query<{ status: string; rootTaskId: string | null }>(
+      'SELECT turn."status",turn."rootTaskId" FROM "agent_turns" AS turn JOIN "agent_sessions" AS session'
+      + ' ON session."id"=turn."sessionId" AND session."userId"=turn."userId"'
+      + ' WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3', [anchor.turnId, anchor.sessionId, anchor.userId],
+    )
+    const rootTaskId = turns.rows[0]?.rootTaskId
+    ownerBuildCheck(turns.rows.length === 1 && turns.rows[0]?.status === "completed" && rootTaskId,
+      "probe_turn_not_completed")
+    const loaded = await loadTaskGraph(client, { userId: anchor.userId, sessionId: anchor.sessionId,
+      turnId: anchor.turnId, rootTaskId, parentTaskId: rootTaskId }, false)
+    const graph = loaded.item && loaded.state && loaded.snapshot ? currentTaskGraph(loaded) : undefined
+    const node = graph?.nodes.find(value => value.taskId === taskId)
+    const child = loaded.tasks.get(taskId), envelope = ownerBuildRecord(child?.result)
+    const result = ownerBuildRecord(envelope?.structuredResult)
+    const finding = ownerBuildRecord(Array.isArray(result?.findings) ? result.findings[0] : undefined)
+    const evidence = ownerBuildRecord(Array.isArray(result?.evidence) ? result.evidence[0] : undefined)
+    const identity = await client.query<{ id: string; userId: string; sessionId: string; turnId: string;
+      rootTaskId: string; parentTaskId: string; role: string; taskType: string; status: string }>(
+      'SELECT task."id",session."userId",task."sessionId",task."turnId",task."rootTaskId",task."parentTaskId",task."role",task."taskType",task."status"'
+      + ' FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id"=task."sessionId"'
+      + ' JOIN "agent_turns" AS turn ON turn."id"=task."turnId" AND turn."sessionId"=task."sessionId" AND turn."userId"=session."userId"'
+      + ' WHERE task."id"=$1 AND task."sessionId"=$2 AND task."turnId"=$3 AND task."rootTaskId"=$4'
+      + ' AND task."parentTaskId"=$4 AND session."userId"=$5 LIMIT 2',
+      [taskId, anchor.sessionId, anchor.turnId, rootTaskId, anchor.userId],
+    )
+    ownerBuildCheck(graph?.revision === 1 && graph.nodes.length === 1 && node?.key === "history-guided-analyst"
+      && node.status === "completed" && node.verificationReport?.status === "passed"
+      && child?.status === "completed" && child.role === "analyst" && child.taskType === "job_analysis"
+      && identity.rows.length === 1 && identity.rows[0]?.id === taskId && identity.rows[0]?.userId === anchor.userId
+      && identity.rows[0]?.sessionId === anchor.sessionId && identity.rows[0]?.turnId === anchor.turnId
+      && identity.rows[0]?.rootTaskId === rootTaskId && identity.rows[0]?.parentTaskId === rootTaskId
+      && identity.rows[0]?.role === "analyst" && identity.rows[0]?.taskType === "job_analysis"
+      && identity.rows[0]?.status === "completed"
+      && result?.schemaVersion === "agent-harness.v2.subagent.result" && result.role === "analyst" && result.status === "completed"
+      && finding?.jobId === probeJobId && evidence?.ref === probeJobId && evidence.kind === "job"
+      && evidence.source === "greenhouse", "probe_child_verification_unproved")
+    const toolItems = await client.query<{ type: string; status: string; content: unknown }>(
+      'SELECT "type","status","content" FROM "agent_items" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3'
+      + ' AND "type" IN ($4,$5) AND "content"->>\'toolCallId\'=$6 LIMIT 3',
+      [anchor.sessionId, anchor.turnId, taskId, "tool_call", "tool_result", "owner-build-probe-job"],
+    )
+    const call = ownerBuildRecord(toolItems.rows.find(row => row.type === "tool_call")?.content)
+    const receipt = ownerBuildRecord(toolItems.rows.find(row => row.type === "tool_result")?.content)
+    const callInput = ownerBuildRecord(call?.input), receiptOutput = ownerBuildRecord(receipt?.output)
+    const job = ownerBuildRecord(receiptOutput?.job)
+    ownerBuildCheck(toolItems.rows.length === 2 && call?.toolName === "jobs.get" && call.toolVersion === "1"
+      && call.status === "completed" && callInput?.jobId === probeJobId && receipt?.status === "completed"
+      && job?.id === probeJobId && job.company === "Synthetic current probe" && job.role === "Platform Engineer"
+      && job.status === "saved" && job.source === "greenhouse", "probe_job_read_receipt_unproved")
+    const finals = await client.query<{ id: string; type: string; status: string; content: unknown; payload: unknown }>(
+      'SELECT item."id",item."type",item."status",item."content",event."payload" FROM "agent_events" AS event'
+      + ' JOIN "agent_items" AS item ON item."id"=event."itemId" AND item."sessionId"=event."sessionId" AND item."turnId"=event."turnId"'
+      + ' WHERE event."sessionId"=$1 AND event."turnId"=$2 AND event."taskId"=$3 AND event."type"=$4 LIMIT 2',
+      [anchor.sessionId, anchor.turnId, rootTaskId, "turn.completed"],
+    )
+    const final = ownerBuildRecord(finals.rows[0]?.content), finalData = ownerBuildRecord(finals.rows[0]?.payload)
+    const finalEnvelope = ownerBuildRecord(final?.final), response = finalEnvelope?.response
+    ownerBuildCheck(finals.rows.length === 1 && finals.rows[0]?.type === "agent_message" && finals.rows[0]?.status === "completed"
+      && finalData?.finalItemId === finals.rows[0]?.id && typeof response === "string" && response === result.summary
+      && final?.text === response, "probe_final_not_bound_to_child_result")
+    return { rootTaskId, taskId, summary: result.summary as string, finalItemId: finals.rows[0]!.id }
+  })
+}
+
 async function removeOwnerBuildJob(queue: Queue, redis: Redis, id: string) {
   const job = await queue.getJob(id)
   if (job) {
@@ -2164,11 +2267,15 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     web = await createOwnerBuildWeb(databaseUrl!)
     const ownerId = await addUser(), foreignId = await addUser()
     const scope = { userId: ownerId }, otherScope = { userId: foreignId }
-    const sourceSessionId = await addSession(ownerId), historyJobId = randomUUID()
+    const sourceSessionId = await addSession(ownerId), historyJobId = randomUUID(), probeJobId = randomUUID()
     ownedSource = { userId: ownerId, sessionId: sourceSessionId }
     await observer.query('INSERT INTO "Job" ("id","userId","company","role","location","status","url","description","source","updatedAt")'
       + " VALUES ($1,$2,'Synthetic employer','Backend Engineer','Dublin','saved',$3,'Synthetic owned role','greenhouse',CURRENT_TIMESTAMP)",
     [historyJobId, ownerId, "https://example.invalid/owner-build-history"],
+    )
+    await observer.query('INSERT INTO "Job" ("id","userId","company","role","location","status","url","description","source","updatedAt")'
+      + " VALUES ($1,$2,'Synthetic current probe','Platform Engineer','Dublin','saved',$3,'Synthetic current owner probe','greenhouse',CURRENT_TIMESTAMP)",
+    [probeJobId, ownerId, "https://example.invalid/owner-build-current-probe"],
     )
     await installOwnerBuildNominationSelector(observer, () => { nominationInstalled = true }, explicitNomination)
 
@@ -2239,7 +2346,7 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     stage = "resume_advance"
     const probeSessionId = await addSession(ownerId), coldSessionId = await addSession(ownerId)
     ownedProbeSessionId = probeSessionId
-    const normalB = { mode: "native-v3-b" as const, probeSessionId, coldSessionId }
+    const normalB = { mode: "native-v3-b" as const, probeSessionId, probeJobId, coldSessionId }
     const workerB = startOwnerBuildWitnessWorker(normalB, ownerId, source.sessionId)
     workers.push(workerB)
     await ownerBuildMarker(workerB, "OWNER_BUILD_NOMINATOR_ATTESTED")
@@ -2320,6 +2427,29 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     ownerBuildCheck(replay.id === original.id && replay.idempotencyKey === original.idempotencyKey
       && replay.taskId === parkedProbe.rootTaskId && replay.payload.acceptedInputRevision === original.payload.acceptedInputRevision
       && canonicalJson(replay.payload) === canonicalJson(original.payload), "native_snapshot_replaced")
+    await waitOwnerBuildFreshChildWait(observer, probe, plan.rootTaskId, plan.taskId, workerB)
+    const dispatch = probeDispatches[0]!
+    const childJobId = subagentDispatchJobId(plan.taskId, dispatch.attemptCount)
+    await waitForOwnerBuild("probe_child_delivery_held", async () => {
+      const childJob = await childQueue.getJob(childJobId)
+      if (!childJob) return undefined
+      ownerBuildCheck(childJob.id === childJobId && childJob.data.taskId === plan.taskId
+        && childJob.data.sessionId === probe.sessionId && childJob.data.rootTaskId === plan.rootTaskId
+        && ["paused", "waiting"].includes(await childJob.getState()) && childJob.attemptsStarted === 0,
+      "probe_child_delivery_not_held")
+      return childJob
+    }, workerB)
+    await childQueue.resume()
+    await ownerBuildMarker(workerB, "OWNER_BUILD_CHILD_RESULT_VERIFIED")
+    await waitBuildTurnParked(observer, probe, workerB, "completed")
+    const completedChild = await readOwnerBuildFreshChildCompletion(observer, probe, plan.taskId, probeJobId)
+    const completedDispatches = await readOwnerBuildChildDispatches(observer, ownerId, probeSessionId)
+    const completedJob = await childQueue.getJob(childJobId)
+    ownerBuildCheck(completedChild.rootTaskId === plan.rootTaskId && completedChild.taskId === plan.taskId
+      && completedChild.summary === "Current Platform Engineer role at Synthetic current probe was assessed."
+      && completedDispatches.length === 1 && completedDispatches[0]?.taskId === plan.taskId
+      && completedJob?.id === childJobId && completedJob.attemptsStarted === 1 && await completedJob.getState() === "completed",
+    "probe_child_final_delivery_unproved")
 
     stage = "cold_after_source_exit"
     buildWitnessCommand(workerB, "arm-cold")

@@ -3,6 +3,7 @@ import {
   isNativeV3Witness, observeNativeV3ProbeModel, observeOwnerBuildQueries, ownerBuildFixtureControls, ownerBuildFixtureInput,
   ownerBuildProbePlan, ownerBuildProbePlanAccepted, restrictedOwnerBuildNominationPool,
 } from "./root-task-history-owner-build-v3-restart-mode.fixture.mjs"
+import { createOwnerBuildChildAdapter, ownerBuildV3PlanChildWait } from "./root-task-history-owner-build-v3-plan-child.fixture.mjs"
 
 const pgUrl = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 const redisUrl = "redis://127.0.0.1:6379/15"
@@ -97,28 +98,11 @@ async function* historySourceRoot(request) {
   yield { type: "completed", finishReason: "stop" }
 }
 function historySourceChild(input, task) {
-  if (input.mode !== "native-v3-a" || task.userId !== input.ownerId || task.sessionId !== input.sourceSessionId
-    || task.role !== "analyst" || task.taskType !== "job_analysis") throw new Error("owner_build_unexpected_child_model")
-  return { id: "owner-build-source-analyst", profile, async *stream(request) {
-    const callId = "owner-build-source-job", jobId = input.historyJobId
-    const observed = toolOutput(request, callId)
-    yield usage
-    if (observed === undefined) {
-      yield { type: "tool_call_completed", callId, name: "jobs.get", arguments: { jobId } }
-      yield done
-      return
-    }
-    const job = observed?.job
-    if (job?.id !== jobId || job.source !== "greenhouse") throw new Error("owner_build_source_job_unbound")
-    const evidence = { id: "read:job:" + jobId, kind: "job", ref: jobId, source: job.source }
-    yield { type: "text_delta", text: JSON.stringify({ schemaVersion: "agent-harness.v2.subagent.result", role: "analyst",
-      status: "completed", findings: [{ jobId, score: 8, evidenceIds: [evidence.id] }], evidence: [evidence], summary: "Assessed one saved role." }) }
-    yield { type: "completed", finishReason: "stop" }
-  } }
+  return createOwnerBuildChildAdapter(input, task, profile, usage)
 }
 function modelFactory(input, control, reads) {
   const observeProbe = observeNativeV3ProbeModel(input, marker)
-  let original, probePlan
+  let original, probePlan, probeTaskId, planReplayed = false
   return ({ state }) => ({ adapter: {
     id: "owner-build-restart-fixture", profile,
     async *stream(request) {
@@ -150,17 +134,25 @@ function modelFactory(input, control, reads) {
         if (probePlan) yield { type: "tool_call_completed", callId: "owner-build-plan", name: "agent.plan", arguments: probePlan }
         else yield { type: "tool_call_completed", callId: "owner-build-list", name: "agent.list", arguments: {} }
       } else {
-        if (probe) {
+        if (probe && !planReplayed) {
           try {
             if (control.phase() !== "replay" || reads.replay || historyProjection(request) !== original) throw new Error("replay_changed")
             if (probePlan) {
-              if (!ownerBuildProbePlanAccepted(toolOutput(request, "owner-build-plan"))) throw new Error("plan_receipt_invalid")
+              const acceptedPlan = toolOutput(request, "owner-build-plan")
+              if (!ownerBuildProbePlanAccepted(acceptedPlan)) throw new Error("plan_receipt_invalid")
+              probeTaskId = acceptedPlan.nodes[0].taskId
               marker("OWNER_BUILD_PLAN_ACCEPTED")
               if (!await control.awaitPlanReplay()) throw new Error("owner_build_fixture_shutdown")
               if (control.phase() !== "replay" || reads.replay || historyProjection(request) !== original) throw new Error("replay_changed")
             }
           } catch { marker("OWNER_BUILD_REPLAY_FAILED"); throw new Error("owner_build_replay_failed") }
+          planReplayed = true
           marker("OWNER_BUILD_REPLAYED")
+        }
+        if (probePlan) {
+          if (typeof probeTaskId !== "string") throw new Error("owner_build_plan_task_missing")
+          yield* ownerBuildV3PlanChildWait(input, probeTaskId, request, usage, marker)
+          return
         }
         yield { type: "tool_call_completed", callId: "owner-build-park", name: "agent.ask_user", arguments: parkQuestion }
       }
