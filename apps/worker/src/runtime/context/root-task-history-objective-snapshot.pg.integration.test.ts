@@ -55,6 +55,9 @@ import { subagentDispatchJobId } from "../subagents/dispatch-identity.js"
 import { currentTaskGraph, loadTaskGraph } from "../subagents/task-graph-pg-state.js"
 import { parseTaskGraphSnapshot, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId } from "../subagents/task-graph-snapshot.js"
 import { parseTaskGraphResultPage, parseTaskGraphResultPageRequest } from "../subagents/task-graph-result-page-contract.js"
+import { buildGroundedTaskGraphFinalResponse } from "../subagents/task-graph-final-response.js"
+import { buildTaskGraphFinalSummaryBinding } from "../subagents/task-graph-final-summary-binding.js"
+import { buildTaskGraphFinalSourceManifest } from "../subagents/task-graph-final-source-manifest.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const REDIS_PATH = "/15"
@@ -1968,18 +1971,21 @@ async function waitOwnerBuildFreshChildWait(observer: Pool, anchor: BuildWitness
       && wait.targetTaskIds.length === 1 && wait.targetTaskIds[0] === taskId && wait.matchedTaskIds.length === 0
       && wait.consumedAt === null && wait.turnStatus === "waiting_for_dependency" && wait.rootStatus === "waiting",
     "probe_wait_scope_changed")
-    const items = await observer.query<{ type: string; status: string; content: unknown }>(
-      'SELECT "type","status","content" FROM "agent_items" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3'
+    const items = await observer.query<{ stepId: string; type: string; status: string; content: unknown }>(
+      'SELECT "stepId","type","status","content" FROM "agent_items" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3'
       + ' AND "type" IN ($4,$5) AND "content"->>\'toolCallId\'=$6 LIMIT 3',
       [anchor.sessionId, anchor.turnId, rootTaskId, "tool_call", "tool_result", "owner-build-child-wait"],
     )
-    const call = ownerBuildRecord(items.rows.find(row => row.type === "tool_call")?.content)
-    const result = ownerBuildRecord(items.rows.find(row => row.type === "tool_result")?.content)
+    const callRow = items.rows.find(row => row.type === "tool_call"), resultRow = items.rows.find(row => row.type === "tool_result")
+    const call = ownerBuildRecord(callRow?.content), result = ownerBuildRecord(resultRow?.content)
     const input = ownerBuildRecord(call?.input), output = ownerBuildRecord(result?.output)
-    ownerBuildCheck(items.rows.length === 2 && call?.toolName === "agent.wait" && call.toolVersion === "1"
-      && call.status === "completed" && input?.idempotencyKey === "owner-build-child-wait:" + anchor.turnId
+    ownerBuildCheck(items.rows.length === 2 && callRow?.status === "completed" && resultRow?.status === "completed"
+      && callRow.stepId === wait.stepId && resultRow.stepId === wait.stepId
+      && call?.toolCallId === "owner-build-child-wait" && call.toolName === "agent.wait" && call.toolVersion === "1"
+      && call.status === "completed" && call.errorCode === null && input?.idempotencyKey === "owner-build-child-wait:" + anchor.turnId
       && input.mode === "all" && input.timeoutMs === 30_000 && Array.isArray(input.taskIds)
-      && input.taskIds.length === 1 && input.taskIds[0] === taskId && result?.status === "completed"
+      && input.taskIds.length === 1 && input.taskIds[0] === taskId
+      && result?.toolCallId === call.toolCallId && result.errorCode === null
       && output?.waitId === wait.id && output.status === "waiting", "probe_wait_receipt_unproved")
     return { id: wait.id, stepId: wait.stepId }
   }, worker)
@@ -2013,7 +2019,7 @@ async function readOwnerBuildFreshChildCompletion(observer: Pool, anchor: BuildW
       + ' AND task."parentTaskId"=$4 AND session."userId"=$5 LIMIT 2',
       [taskId, anchor.sessionId, anchor.turnId, rootTaskId, anchor.userId],
     )
-    ownerBuildCheck(graph?.revision === 1 && graph.nodes.length === 1 && node?.key === "history-guided-analyst"
+    ownerBuildCheck(graph?.revision === 3 && graph.nodes.length === 1 && node?.key === "history-guided-analyst"
       && node.status === "completed" && node.verificationReport?.status === "passed"
       && child?.status === "completed" && child.role === "analyst" && child.taskType === "job_analysis"
       && identity.rows.length === 1 && identity.rows[0]?.id === taskId && identity.rows[0]?.userId === anchor.userId
@@ -2022,19 +2028,22 @@ async function readOwnerBuildFreshChildCompletion(observer: Pool, anchor: BuildW
       && identity.rows[0]?.role === "analyst" && identity.rows[0]?.taskType === "job_analysis"
       && identity.rows[0]?.status === "completed"
       && result?.schemaVersion === "agent-harness.v2.subagent.result" && result.role === "analyst" && result.status === "completed"
-      && finding?.jobId === probeJobId && evidence?.ref === probeJobId && evidence.kind === "job"
+      && finding?.jobId === probeJobId && finding.score === 8 && evidence?.ref === probeJobId && evidence.kind === "job"
       && evidence.source === "greenhouse", "probe_child_verification_unproved")
-    const toolItems = await client.query<{ type: string; status: string; content: unknown }>(
-      'SELECT "type","status","content" FROM "agent_items" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3'
+    const toolItems = await client.query<{ stepId: string; type: string; status: string; content: unknown }>(
+      'SELECT "stepId","type","status","content" FROM "agent_items" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3'
       + ' AND "type" IN ($4,$5) AND "content"->>\'toolCallId\'=$6 LIMIT 3',
       [anchor.sessionId, anchor.turnId, taskId, "tool_call", "tool_result", "owner-build-probe-job"],
     )
-    const call = ownerBuildRecord(toolItems.rows.find(row => row.type === "tool_call")?.content)
-    const receipt = ownerBuildRecord(toolItems.rows.find(row => row.type === "tool_result")?.content)
+    const callRow = toolItems.rows.find(row => row.type === "tool_call"), receiptRow = toolItems.rows.find(row => row.type === "tool_result")
+    const call = ownerBuildRecord(callRow?.content), receipt = ownerBuildRecord(receiptRow?.content)
     const callInput = ownerBuildRecord(call?.input), receiptOutput = ownerBuildRecord(receipt?.output)
     const job = ownerBuildRecord(receiptOutput?.job)
-    ownerBuildCheck(toolItems.rows.length === 2 && call?.toolName === "jobs.get" && call.toolVersion === "1"
-      && call.status === "completed" && callInput?.jobId === probeJobId && receipt?.status === "completed"
+    ownerBuildCheck(toolItems.rows.length === 2 && callRow?.status === "completed" && receiptRow?.status === "completed"
+      && callRow.stepId === receiptRow.stepId && call?.toolCallId === "owner-build-probe-job"
+      && call.toolName === "jobs.get" && call.toolVersion === "1"
+      && call.status === "completed" && call.errorCode === null && callInput?.jobId === probeJobId
+      && receipt?.toolCallId === call.toolCallId && receipt.errorCode === null
       && job?.id === probeJobId && job.company === "Synthetic current probe" && job.role === "Platform Engineer"
       && job.status === "saved" && job.source === "greenhouse", "probe_job_read_receipt_unproved")
     const pageItems = await client.query<{ id: string; stepId: string; type: string; status: string; content: unknown }>(
@@ -2059,7 +2068,8 @@ async function readOwnerBuildFreshChildCompletion(observer: Pool, anchor: BuildW
       && pageCall?.toolCallId === "owner-build-child-page"
       && pageCall.toolName === "agent.list" && pageCall.toolVersion === "1" && pageCall.status === "completed"
       && pageRequest?.nodeKey === node?.key && pageRequest.expectedRevision === graph?.revision && pageRequest.offset === 0
-      && pageResult?.toolCallId === pageCall.toolCallId && pageResult.status === "completed" && pageResult.errorCode === null
+      && pageCallRow?.status === "completed" && pageResultRow?.status === "completed"
+      && pageResult?.toolCallId === pageCall.toolCallId && pageResult.errorCode === null
       && pageEvents.rows.length === 1 && pageEvent?.itemId === pageCallRow?.id
       && pageEvent.correlationId === "owner-build-child-page" && pageEvent.taskId === rootTaskId
       && pageEventPayload?.toolCallId === "owner-build-child-page" && pageEventPayload.toolName === "agent.list"
@@ -2078,9 +2088,19 @@ async function readOwnerBuildFreshChildCompletion(observer: Pool, anchor: BuildW
     )
     const final = ownerBuildRecord(finals.rows[0]?.content), finalData = ownerBuildRecord(finals.rows[0]?.payload)
     const finalEnvelope = ownerBuildRecord(final?.final), response = finalEnvelope?.response
+    const binding = loaded.item && loaded.state && loaded.snapshot ? buildTaskGraphFinalSummaryBinding(loaded) : null
+    const analyzedJobs = binding?.summary.analyzedJobs, analyzedJob = analyzedJobs?.[0], analyzedFinding = analyzedJob?.findings[0]
+    const expectedResponse = binding ? buildGroundedTaskGraphFinalResponse(binding) : null
+    const expectedManifest = binding && finals.rows[0]?.id
+      ? buildTaskGraphFinalSourceManifest(binding, finals.rows[0].id) : null
     ownerBuildCheck(finals.rows.length === 1 && finals.rows[0]?.type === "agent_message" && finals.rows[0]?.status === "completed"
-      && finalData?.finalItemId === finals.rows[0]?.id && typeof response === "string" && response === result.summary
-      && final?.text === response, "probe_final_not_bound_to_child_result")
+      && finalData?.turnId === anchor.turnId && finalData?.taskId === rootTaskId
+      && finalData?.finalItemId === finals.rows[0]?.id
+      && analyzedJobs?.length === 1 && analyzedJob?.jobId === probeJobId && analyzedJob.findings.length === 1
+      && analyzedFinding?.taskId === taskId && analyzedFinding.score === finding?.score
+      && typeof expectedResponse === "string" && typeof response === "string" && response === expectedResponse
+      && final?.text === expectedResponse && expectedManifest !== null && final?.taskGraphSources !== undefined
+      && canonicalJson(final?.taskGraphSources) === canonicalJson(expectedManifest), "probe_final_not_bound_to_child_result")
     return { rootTaskId, taskId, summary: result.summary as string, finalItemId: finals.rows[0]!.id }
   })
 }
