@@ -1,4 +1,9 @@
 import type pg from "pg"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
+import {
+  EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, EXPLICIT_OBJECTIVE_HISTORY_ORIGIN,
+  EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS,
+} from "./root-task-history-origin.js"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
 import { ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_SCHEMA_VERSION } from "./root-task-history-chronology-witness.js"
@@ -38,14 +43,15 @@ const xid8 = "18446744073709551614"
 type Call = { sql: string; args: readonly unknown[] }
 type Options = {
   noSession?: boolean; sessionUser?: string; sessionStatus?: string; noTurn?: boolean; noRaw?: boolean; duplicateRaw?: boolean
-  source?: string; input?: unknown; digest?: string; encoding?: string; locator?: "missing" | "stale"
+  source?: string; input?: unknown; executionMode?: string; digest?: string; encoding?: string; locator?: "missing" | "stale"
   receiptValid?: boolean; receiptXid8?: string; receiptEventId?: string
 }
 
 function fixture(options: Options = {}) {
   const calls: Call[] = []
   const sourceRow = { ...objective, input: options.input ?? objective, source: options.source ?? "user", status: "failed",
-    objectiveDigest: options.digest ?? digest, objectiveIndexSemanticsVersion: version, serverEncoding: options.encoding ?? "UTF8" }
+    objectiveDigest: options.digest ?? digest, objectiveIndexSemanticsVersion: version, executionMode: options.executionMode,
+    serverEncoding: options.encoding ?? "UTF8" }
   const rawRow = { terminalEventId: terminalId, witnessEventId: witnessId, xid8 }
   const client = { query: vi.fn(async (sql: string, args: readonly unknown[] = []) => {
     calls.push({ sql, args })
@@ -124,6 +130,44 @@ describe("eligible history source proof", () => {
     expect(fake.calls.every(call => !/^\s*(INSERT|UPDATE|DELETE|CREATE|ALTER)\b/i.test(call.sql))).toBe(true)
     expect(fake.calls.some(call => call.sql.includes("agent_root_history_eligible"))).toBe(false)
     expect(mocks.readTerminalReceipt).toHaveBeenCalledWith(fake.client, { ...owner, status: "failed" }, terminalId)
+  })
+
+  it("proves an exact explicit Objective in its own closed raw domain without changing the projection schema", async () => {
+    const intent = OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, semanticsVersion = EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+    const fake = fixture({ input: { ...objective, intent, input: { ...objective, intent } }, executionMode: "canonical_task_graph" })
+    const key = rootTaskHistoryEligibleScopeKey({ semanticsVersion, objectiveDigest: digest,
+      canonicalOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN, scheduledCriteria: null })
+    await expect(readRootTaskHistoryEligibleSource(fake.client as unknown as pg.PoolClient, owner, lock, semanticsVersion))
+      .resolves.toEqual({ status: "proved", source: { ...owner, terminalEventId: terminalId, witnessEventId: witnessId,
+        xid8, semanticsVersion, scopeKey: key } })
+    expect(fake.calls[1]?.sql).toContain('turn."executionMode"')
+    const raw = fake.calls[2]!
+    expect(raw.args).toEqual([owner.sessionId, owner.userId, owner.turnId, owner.rootTaskId, null, version, digest,
+      JSON.stringify(intent), EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS])
+    expect(raw.sql).toContain('turn."executionMode" = \'canonical_task_graph\'')
+    expect(raw.sql).toContain('turn."input"->\'intent\' = $8::jsonb')
+    expect(raw.sql).toContain('(turn."input"->\'input\')->\'intent\' = $8::jsonb')
+    expect(raw.sql).toContain('NOT (turn."input" ?| $9::text[])')
+    expect(mocks.readTerminalReceipt).toHaveBeenCalledWith(fake.client, { ...owner, status: "failed" }, terminalId)
+  })
+
+  it.each<Options>([
+    {}, { executionMode: "legacy" }, { source: "automation", executionMode: "canonical_task_graph" },
+    { input: { ...objective, intent: { kind: "objective_task_graph_execution", version: 1, extra: true } }, executionMode: "canonical_task_graph" },
+    { input: { ...objective, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, jobId: "hidden" }, executionMode: "canonical_task_graph" },
+  ])("holds the explicit source proof closed even if SQL yields a tuple for %j", async options => {
+    const fake = fixture({ input: { ...objective, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, ...options })
+    await expect(readRootTaskHistoryEligibleSource(fake.client as unknown as pg.PoolClient, owner, lock,
+      EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION)).resolves.toEqual({ status: "incompatible", reason: "invalid_scope" })
+    expect(mocks.readTerminalReceipt).not.toHaveBeenCalled()
+  })
+
+  it("does not interpret an explicit Objective as covered by the old domain", async () => {
+    const fake = fixture({ input: { ...objective, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, executionMode: "canonical_task_graph", noRaw: true })
+    await expect(readRootTaskHistoryEligibleSource(fake.client as unknown as pg.PoolClient, owner, lock))
+      .resolves.toEqual({ status: "ineligible" })
+    expect(fake.calls[2]?.sql).not.toContain('turn."executionMode" = \'canonical_task_graph\'')
+    expect(fake.calls[2]?.args).toHaveLength(7)
   })
 
   it.each<Options>([{ noRaw: true }, { sessionStatus: "archived" }, { noTurn: true }])(

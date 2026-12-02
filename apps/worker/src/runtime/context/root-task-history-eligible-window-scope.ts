@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
 import type { ScheduledAutomationCriteria } from "../subagents/scheduled-automation-snapshot.js"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, parseRootTaskHistoryOrigin } from "./root-task-history-origin.js"
 import { parseRootTaskHistoryChronologyXid8 } from "./root-task-history-chronology-witness.js"
 import {
   isRootTaskHistoryEligibleCursor, isRootTaskHistoryEligibleSourceGeneration,
@@ -22,21 +23,13 @@ export type RootTaskHistoryEligibleInput = RootTaskHistoryEligibleScope & Readon
 export type RootTaskHistoryEligibleCertifiedWindowInput = Omit<RootTaskHistoryEligibleInput, "sourceGeneration" | "semanticsVersion">
 
 const SCOPE_SCHEMA = "agent-harness.v2.root-task-history-eligible-ordinary-scope.v1"
+const OBJECTIVE_SCOPE_SCHEMA = "agent-harness.v2.root-task-history-eligible-explicit-objective-scope.v1"
 export function safeError(): Error { return new Error("root_task_history_eligible_window_invalid") }
 export function text(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.trim() === value
     && !value.includes("\0") && Buffer.byteLength(value, "utf8") <= MAX_IDENTIFIER_BYTES
 }
 function scopeKeyShape(value: unknown): value is string { return typeof value === "string" && /^[0-9a-f]{64}$/.test(value) }
-function validOrigin(value: string): boolean {
-  try {
-    const parsed: unknown = JSON.parse(value)
-    if (!Array.isArray(parsed) || JSON.stringify(parsed) !== value) return false
-    return typeof parsed[0] === "string" && !!parsed[0].trim()
-      && (parsed.length === 2 && parsed[1] === "none"
-        || parsed.length === 3 && parsed[1] === "interactive_discovery_shortlist" && parsed[2] === 1)
-  } catch { return false }
-}
 function normalizedList(value: unknown, minimum: number): readonly string[] {
   if (!Array.isArray(value) || value.length < minimum || value.length > 8) throw safeError()
   const entries: readonly unknown[] = value
@@ -61,17 +54,19 @@ function normalizedCriteria(value: ScheduledAutomationCriteria | null): readonly
 }
 /** Hashes the ordinary complete Objective digest, origin and normalized role/location/minScore criteria. */
 export function rootTaskHistoryEligibleScopeKey(scope: RootTaskHistoryEligibleScope): string {
-  if (scope.semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
-    || !scopeKeyShape(scope.objectiveDigest) || !text(scope.canonicalOrigin) || !validOrigin(scope.canonicalOrigin)) throw safeError()
+  const origin = text(scope.canonicalOrigin) ? parseRootTaskHistoryOrigin(scope.canonicalOrigin) : undefined
+  const explicit = origin?.kind === "objective_task_graph_execution"
+  const version = explicit ? EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION : OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
+  if (!origin || scope.semanticsVersion !== version || !scopeKeyShape(scope.objectiveDigest)
+    || (explicit && scope.scheduledCriteria !== null)) throw safeError()
   const criteria = normalizedCriteria(scope.scheduledCriteria)
-  return createHash("sha256").update(JSON.stringify([SCOPE_SCHEMA, scope.semanticsVersion,
+  return createHash("sha256").update(JSON.stringify([explicit ? OBJECTIVE_SCOPE_SCHEMA : SCOPE_SCHEMA, version,
     scope.objectiveDigest, scope.canonicalOrigin, criteria])).digest("hex")
 }
 export function validateInput(input: RootTaskHistoryEligibleInput, limit: number): bigint {
   const start = parseRootTaskHistoryChronologyXid8(input.currentStartXid8)
   if (!text(input.userId) || !isRootTaskHistoryEligibleSourceGeneration(input.sourceGeneration)
     || !text(input.currentSessionId) || !scopeKeyShape(input.scopeKey) || !start
-    || input.semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
     || rootTaskHistoryEligibleScopeKey(input) !== input.scopeKey
     || !isRootTaskHistoryEligibleCursor(input.afterCursor, start, input.sourceGeneration)
     || !Number.isInteger(limit) || limit < 1 || limit > ROOT_TASK_HISTORY_ELIGIBLE_PAGE_SIZE) throw safeError()
