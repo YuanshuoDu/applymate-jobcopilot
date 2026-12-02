@@ -27,6 +27,12 @@ const intent: RootTaskHistoryEligibleOwnerBuildIntent = {
 }
 const binding = bindRootTaskHistoryEligibleOwnerBuildJob(user, intent)
 const topic = "agent.root-task-history.owner-build.intent.v1"
+const ADD_OPTIONS = {
+  attempts: 3,
+  backoff: { type: "exponential", delay: 60_000 },
+  removeOnComplete: false,
+  removeOnFail: false,
+}
 type Row = Record<string, unknown>
 type Client = { query: ReturnType<typeof vi.fn>; release: ReturnType<typeof vi.fn> }
 type State = { published: boolean; failCommitOnce: boolean; row: Row }
@@ -113,7 +119,7 @@ describe("nominated owner build intent relay", () => {
   it("publishes the exact deterministic job, reads it back, then acknowledges the exact row", async () => {
     const f = fixture()
     await expect(publish(f.pool as never, f.queue as never, user, binding.id)).resolves.toEqual({ status: "published", jobId: binding.id })
-    expect(f.queue.add).toHaveBeenCalledExactlyOnceWith(binding.name, binding.data, { jobId: binding.id })
+    expect(f.queue.add).toHaveBeenCalledExactlyOnceWith(binding.name, binding.data, { jobId: binding.id, ...ADD_OPTIONS })
     expect(f.queue.getJob.mock.calls.map(([id]) => id)).toEqual([binding.id, binding.id])
     expect(f.state.published).toBe(true)
     expect(f.sql.filter(call => call.text.includes('"agent_outbox"')).every(call => call.values.includes(topic))).toBe(true)
@@ -141,6 +147,15 @@ describe("nominated owner build intent relay", () => {
     expect(f.queue.getJob).not.toHaveBeenCalled()
     expect(f.queue.add).not.toHaveBeenCalled()
     expect(f.sql.some(call => call.text.includes("FOR UPDATE"))).toBe(false)
+  })
+
+  it("reuses an exact existing job without rewriting its prior retry or retention options", async () => {
+    const f = fixture()
+    f.jobs.set(binding.id, exactJob(binding.data, { opts: { attempts: 1, removeOnComplete: 100, removeOnFail: 200 } }))
+    await expect(publish(f.pool as never, f.queue as never, user, binding.id)).resolves.toEqual({ status: "published", jobId: binding.id })
+    expect(f.queue.getJob).toHaveBeenCalledOnce()
+    expect(f.queue.add).not.toHaveBeenCalled()
+    expect(f.state.published).toBe(true)
   })
 
   it.each([

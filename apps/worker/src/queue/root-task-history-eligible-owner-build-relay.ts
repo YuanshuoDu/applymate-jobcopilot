@@ -14,6 +14,12 @@ import type { RootTaskHistoryEligibleOwnerBuildJobBinding, RootTaskHistoryEligib
 
 const TOPIC = ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC
 const ROW_PREFIX = "agent-outbox-"
+const ADD_OPTIONS = {
+  attempts: 3,
+  backoff: { type: "exponential" as const, delay: 60_000 },
+  removeOnComplete: false,
+  removeOnFail: false,
+}
 type Binding = RootTaskHistoryEligibleOwnerBuildJobBinding
 type Row = Record<string, unknown>
 type OwnerQueue = Pick<Queue<RootTaskHistoryEligibleOwnerBuildJobData>, "add" | "getJob">
@@ -98,7 +104,7 @@ async function ensureQueueAcceptance(queue: OwnerQueue, binding: Binding): Promi
     if (!exactJob(existing, binding)) throw new Error("owner_build_relay_queue_identity_mismatch")
     return
   }
-  const added = await queue.add(binding.name, binding.data, { jobId: binding.id })
+  const added = await queue.add(binding.name, binding.data, { jobId: binding.id, ...ADD_OPTIONS })
   if (!added || added.id !== binding.id) throw new Error("owner_build_relay_queue_add_unconfirmed")
   const readback = await queue.getJob(binding.id)
   if (!exactJob(readback, binding)) throw new Error("owner_build_relay_queue_readback_mismatch")
