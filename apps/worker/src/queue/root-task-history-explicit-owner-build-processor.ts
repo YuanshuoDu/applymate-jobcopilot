@@ -53,9 +53,9 @@ export async function processRootTaskHistoryExplicitOwnerBuildJob(pool: Pick<pg.
     return true
   }, async (client, owner, lock, bootstrap) => {
     successorJobId = await continueRootTaskHistoryExplicitBootstrap(client, owner, lock, binding, bootstrap)
-    if (!successorJobId) return false
+    return successorJobId !== undefined
+  }, async () => {
     await confirmLease(job, binding, lease)
-    return true
   })
 
   if (result?.status === "unavailable" && closedRecord(result, ["status"])) return { status: "unavailable" }

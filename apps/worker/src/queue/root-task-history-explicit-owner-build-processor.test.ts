@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { setTimeout as leaseSleep } from "node:timers/promises"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import { ROOT_TASK_HISTORY_CHRONOLOGY_LOCK_NAMESPACE } from "@jobcopilot/shared"
 import { DelayedError, UnrecoverableError } from "bullmq"
@@ -14,6 +15,10 @@ const mocks = vi.hoisted(() => ({
   witness: vi.fn(), producerStart: vi.fn(), producerPage: vi.fn(), producerSaved: vi.fn(),
   verifierStart: vi.fn(), verifierPage: vi.fn(), verifierSaved: vi.fn(), issue: vi.fn(), readCertificate: vi.fn(),
 }))
+vi.mock("node:timers/promises", async original => {
+  const timers = await original<typeof import("node:timers/promises")>()
+  return { ...timers, setTimeout: vi.fn(timers.setTimeout) }
+})
 vi.mock("../runtime/context/root-task-history-chronology-witness.js", async original => ({
   ...await original<typeof import("../runtime/context/root-task-history-chronology-witness.js")>(),
   readRootTaskHistoryChronologyWitness: mocks.witness,
@@ -68,13 +73,15 @@ const nativeRow = { sessionId, userId, sessionStatus: "running", turnId, turnUse
 
 type Generation = typeof coverage & { generation: string; consentVersion: number }
 type Outbox = { id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: unknown; published: boolean; userId: string }
-type Store = { generation?: Generation; rows: Map<string, Outbox> }
+type BuildWrite = "producer" | "verifier" | "certificate"
+type Store = { generation?: Generation; rows: Map<string, Outbox>; buildWrites: string[] }
 type Fault = "successor_insert" | "link_insert" | "link_read" | "commit_lost" | "commit_rollback"
 const operationalFailure = new Error("synthetic acknowledgement lost")
+const STAGE_BUILD_WRITE = "fixture stage coverage change"
 
 function fixture(intent: RootTaskHistoryEligibleOwnerBuildIntent = bootstrap, previous?: { generation: string; consentVersion: number }) {
   const binding = bound(intent)
-  let committed: Store = { rows: new Map(), generation: previous && { ...coverage, ...previous } }
+  let committed: Store = { rows: new Map(), buildWrites: [], generation: previous && { ...coverage, ...previous } }
   const id = "agent-outbox-" + binding.id, linkId = id + "-continuation"
   committed.rows.set(id, { id, topic: INTENT, aggregateId: sessionId, userId, published: true,
     idempotencyKey: INTENT + ":" + createHash("sha256").update(JSON.stringify([binding.id, sessionId])).digest("hex"),
@@ -106,6 +113,12 @@ function fixture(intent: RootTaskHistoryEligibleOwnerBuildIntent = bootstrap, pr
         active = undefined
         if (state.fault === "commit_lost") throw operationalFailure
         return response(state.fault === "commit_rollback" ? "ROLLBACK" : "COMMIT")
+      }
+      if (sql === STAGE_BUILD_WRITE) {
+        const [phase] = values
+        active.buildWrites.push(String(phase))
+        trace.push("write." + phase)
+        return response("INSERT")
       }
       if (sql === "SELECT set_config($1, $2, true) AS owner") {
         expect(values).toEqual(["app.user_id", userId])
@@ -198,8 +211,39 @@ function fixture(intent: RootTaskHistoryEligibleOwnerBuildIntent = bootstrap, pr
   return { binding, process, connect, release, state, job, trace, id, linkId, written, durable: () => committed }
 }
 
+function arrangeBuildWrite(generation: string, phase: BuildWrite) {
+  const producer = { ...coverage, sourceGeneration: generation, revision: "5", phase: phase === "producer" ? "session_scan" : "raw_scan_exhausted" }
+  mocks.producerStart.mockResolvedValueOnce({ status: "exact", checkpoint: producer, replayed: true })
+  if (phase === "producer") {
+    mocks.producerPage.mockImplementationOnce(async (client: pg.PoolClient) => {
+      await client.query(STAGE_BUILD_WRITE, [phase])
+      return { status: "advanced", scanned: 1, inserted: 1, exact: 0, ineligible: 0 }
+    })
+    mocks.producerSaved.mockResolvedValueOnce({ status: "exact", checkpoint: { ...producer, revision: "6" } })
+    return
+  }
+  const verifier = { ...coverage, sourceGeneration: generation, revision: "7", producerRevision: "5",
+    phase: phase === "verifier" ? "raw_to_candidate" : "scans_exhausted" }
+  mocks.verifierStart.mockResolvedValueOnce({ status: "exact", checkpoint: verifier, replayed: true })
+  if (phase === "verifier") {
+    mocks.verifierPage.mockImplementationOnce(async (client: pg.PoolClient) => {
+      await client.query(STAGE_BUILD_WRITE, [phase])
+      return { status: "advanced", phase: "raw_to_candidate", verifiedCount: 1 }
+    })
+    mocks.verifierSaved.mockResolvedValueOnce({ status: "exact", checkpoint: { ...verifier, revision: "8" } })
+    return
+  }
+  const certificate = { ...coverage, sourceGeneration: generation, producerRevision: "5", verifierRevision: "7" }
+  mocks.issue.mockImplementationOnce(async (client: pg.PoolClient) => {
+    await client.query(STAGE_BUILD_WRITE, [phase])
+    return { status: "exact", certificate, replayed: false }
+  })
+  mocks.readCertificate.mockResolvedValueOnce({ status: "exact", certificate })
+}
+
 beforeEach(() => {
   for (const mock of Object.values(mocks)) mock.mockReset()
+  vi.mocked(leaseSleep).mockReset()
   vi.spyOn(Date, "now").mockReturnValue(10_000)
 })
 afterEach(() => vi.restoreAllMocks())
@@ -300,6 +344,7 @@ describe("private explicit v3 owner-history processor", () => {
     await expect(db.process()).rejects.toThrow("root_task_history_owner_build_lock_unconfirmed")
     expect(db.durable().generation).toBeUndefined()
     expect([...db.durable().rows.keys()]).toEqual([db.id])
+    expect(db.written).toHaveLength(confirmation === 3 ? 2 : 0)
     expect(db.job.moveToDelayed).not.toHaveBeenCalled()
   })
 
@@ -313,23 +358,53 @@ describe("private explicit v3 owner-history processor", () => {
 
   it.each(["producer", "verifier"] as const)("commits one %s page then delays the exact original advance", async phase => {
     const generation = "3", db = fixture(advance(generation), { generation, consentVersion: expectedConsentVersion })
-    const producer = { ...coverage, sourceGeneration: generation, revision: "5", phase: phase === "producer" ? "session_scan" : "raw_scan_exhausted" }
-    mocks.producerStart.mockResolvedValueOnce({ status: "exact", checkpoint: producer, replayed: true })
-    if (phase === "producer") {
-      mocks.producerPage.mockResolvedValueOnce({ status: "advanced", scanned: 1, inserted: 1, exact: 0, ineligible: 0 })
-      mocks.producerSaved.mockResolvedValueOnce({ status: "exact", checkpoint: { ...producer, revision: "6" } })
-    } else {
-      const verifier = { ...coverage, sourceGeneration: generation, revision: "7", producerRevision: "5", phase: "raw_to_candidate" }
-      mocks.verifierStart.mockResolvedValueOnce({ status: "exact", checkpoint: verifier, replayed: true })
-      mocks.verifierPage.mockResolvedValueOnce({ status: "advanced", phase: "raw_to_candidate", verifiedCount: 1 })
-      mocks.verifierSaved.mockResolvedValueOnce({ status: "exact", checkpoint: { ...verifier, revision: "8" } })
-    }
+    arrangeBuildWrite(generation, phase)
     await expect(db.process()).rejects.toBeInstanceOf(DelayedError)
-    expect(db.trace.slice(-3)).toEqual(["commit", "release", "park"])
+    expect(db.trace.slice(-4)).toEqual(["lease", "commit", "release", "park"])
+    expect(db.durable().buildWrites).toEqual([phase])
     expect(db.job.moveToDelayed).toHaveBeenCalledExactlyOnceWith(10_500, token)
-    expect(db.job.extendLock).toHaveBeenCalledTimes(2)
+    expect(db.job.extendLock).toHaveBeenCalledTimes(3)
     expect(db.written).toHaveLength(0)
     expect(mocks.issue).not.toHaveBeenCalled()
+  })
+
+  it.each(["producer", "verifier", "certificate"] as const)("rolls back a written %s when the final lease is lost", async phase => {
+    const generation = "3", db = fixture(advance(generation), { generation, consentVersion: expectedConsentVersion })
+    arrangeBuildWrite(generation, phase)
+    db.job.extendLock.mockResolvedValueOnce(1).mockResolvedValueOnce(1).mockImplementationOnce(async () => {
+      expect(db.trace).toContain("write." + phase)
+      db.trace.push("lease.lost")
+      return 0
+    })
+
+    await expect(db.process()).rejects.toThrow("root_task_history_owner_build_lock_unconfirmed")
+    expect(db.trace.slice(-3)).toEqual(["lease.lost", "rollback", "release"])
+    expect(db.trace).not.toContain("commit")
+    expect(db.durable().buildWrites).toEqual([])
+    expect(db.job.moveToDelayed).not.toHaveBeenCalled()
+    expect(db.release).toHaveBeenCalledExactlyOnceWith(false)
+  })
+
+  it("rolls back a written certificate when the last lease confirmation times out", async () => {
+    const generation = "3", db = fixture(advance(generation), { generation, consentVersion: expectedConsentVersion })
+    arrangeBuildWrite(generation, "certificate")
+    const realTimers = await vi.importActual<typeof import("node:timers/promises")>("node:timers/promises")
+    vi.mocked(leaseSleep).mockImplementationOnce(realTimers.setTimeout).mockImplementationOnce(realTimers.setTimeout).mockResolvedValueOnce(undefined)
+    let acknowledge!: (value: number) => void
+    const pending = new Promise<number>(resolve => { acknowledge = resolve })
+    db.job.extendLock.mockResolvedValueOnce(1).mockResolvedValueOnce(1).mockImplementationOnce(() => {
+      expect(db.trace).toContain("write.certificate")
+      return pending
+    })
+
+    await expect(db.process()).rejects.toThrow("root_task_history_owner_build_lock_unconfirmed")
+    expect(leaseSleep).toHaveBeenLastCalledWith(LOCK_MS / 2, undefined, { signal: expect.any(AbortSignal), ref: false })
+    acknowledge(1)
+    await pending
+    expect(db.trace.slice(-2)).toEqual(["rollback", "release"])
+    expect(db.trace).not.toContain("commit")
+    expect(db.durable().buildWrites).toEqual([])
+    expect(db.job.moveToDelayed).not.toHaveBeenCalled()
   })
 
   it("advances only the exact stamped generation and recognizes a re-read v3 certificate", async () => {
@@ -348,6 +423,7 @@ describe("private explicit v3 owner-history processor", () => {
     expect(db.trace.slice(-2)).toEqual(["rollback", "release"])
     mocks.readCertificate.mockResolvedValueOnce({ status: "exact", certificate })
     await expect(db.process()).resolves.toEqual({ status: "ready", replayed: false })
+    expect(db.trace.slice(-3)).toEqual(["lease", "commit", "release"])
     expect(db.job.moveToDelayed).not.toHaveBeenCalled()
   })
 })
