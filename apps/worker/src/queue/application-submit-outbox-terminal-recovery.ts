@@ -130,7 +130,7 @@ export async function resetExpiredSubmitAuthorization(client: PoolClient, intent
   [intent.applicationTaskId, intent.userId, intent.jobId, intent.sessionId, intent.fillTurnId, intent.receiptId, intent.workerTaskId])
 }
 type TerminalJobRead = { kind: "absent" | "mismatch" } | { kind: "observed"; observation: SubmitTerminalObservation }
-async function observedTerminalJob(queue: SubmitOutboxQueue, intent: SubmitOutboxIntent): Promise<TerminalJobRead> {
+export async function observedTerminalJob(queue: SubmitOutboxQueue, intent: SubmitOutboxIntent): Promise<TerminalJobRead> {
   const job = await queue.getJob(intent.workerTaskId)
   if (!job) return { kind: "absent" }
   if (job.id !== intent.workerTaskId || !matchesSubmitJobPayload(job.data, intent)) return { kind: "mismatch" }
