@@ -11,7 +11,7 @@ import type { PendingApprovalDecisionInput } from "./decision"
 import type { ScopedApprovalRecord } from "./legacy-receipt"
 import { validatePendingApprovalReceipt } from "./store"
 
-const TOPIC = "application.submit.enqueue-handoff.v1"
+export const WORKBENCH_SUBMIT_ENQUEUE_HANDOFF_TOPIC = "application.submit.enqueue-handoff.v1"
 const SCHEMA = "agent-harness.v2.workbench-submit-enqueue-handoff.v1"
 const CAPABILITY: unique symbol = Symbol()
 const ADMISSION: unique symbol = Symbol()
@@ -29,11 +29,11 @@ export type WorkbenchSubmitApprovalInput = {
   expectedRevision: number; decision: "approved" | "rejected"; nonce: string | null
 }
 
-type Handoff = Readonly<{
+export type WorkbenchSubmitEnqueueHandoff = Readonly<{
   schemaVersion: typeof SCHEMA; userId: string; sessionId: string; fillTurnId: string; applicationTaskId: string
   jobId: string; approvalId: string; decisionEventId: string; scopeHash: string; approvedTurnRevision: number
 }>
-type Verified = Omit<Handoff, "schemaVersion" | "decisionEventId"> & {
+type Verified = Omit<WorkbenchSubmitEnqueueHandoff, "schemaVersion" | "decisionEventId"> & {
   toolCallId: string; receiptRevision: number; expiresAt: Date; resourceHash: string; materialHash: string; answersHash: string
 }
 const offers = new WeakMap<WorkbenchSubmitEnqueueAdmission, { db: PrismaClient; scope: Verified }>()
@@ -64,12 +64,23 @@ function record(value: unknown, keys?: readonly string[]): Record<string, unknow
   } catch { return null }
 }
 
-export function parseWorkbenchSubmitEnqueueHandoff(value: unknown): Handoff | null {
+export function parseWorkbenchSubmitEnqueueHandoff(value: unknown): WorkbenchSubmitEnqueueHandoff | null {
   const row = record(value, HANDOFF_FIELDS)
   if (!row || row.schemaVersion !== SCHEMA || !ID_FIELDS.every(key => id(row[key])) || !isApprovalHash(row.scopeHash) || row.scopeHash.length !== 64
     || !Number.isSafeInteger(row.approvedTurnRevision) || Number(row.approvedTurnRevision) < 2
     || row.approvalId !== `application-fill:${row.applicationTaskId}:${row.fillTurnId}`) return null
-  return Object.freeze(row as Handoff)
+  return Object.freeze(row as WorkbenchSubmitEnqueueHandoff)
+}
+
+export function workbenchSubmitEnqueueHandoffIdentity(payload: WorkbenchSubmitEnqueueHandoff) {
+  const { userId, sessionId, fillTurnId, applicationTaskId, jobId, approvalId } = payload
+  const digest = createHash("sha256").update(JSON.stringify([userId, sessionId, fillTurnId, applicationTaskId, jobId, approvalId])).digest("hex")
+  return { id: "application-submit-enqueue-handoff-" + digest, idempotencyKey: WORKBENCH_SUBMIT_ENQUEUE_HANDOFF_TOPIC + ":" + digest,
+    topic: WORKBENCH_SUBMIT_ENQUEUE_HANDOFF_TOPIC, aggregateId: sessionId }
+}
+
+export function sameWorkbenchSubmitEnqueueHandoff(left: WorkbenchSubmitEnqueueHandoff, right: WorkbenchSubmitEnqueueHandoff): boolean {
+  return HANDOFF_FIELDS.every(key => left[key] === right[key])
 }
 
 /** The assembly is process-private and opt-in. The default HTTP adapter supplies no capability. */
@@ -130,23 +141,31 @@ export async function bindWorkbenchSubmitEnqueueHandoff(tx: Tx, db: PrismaClient
   return admission
 }
 
-function matchesWaitPayload(value: unknown, scope: Verified, itemId: string, answerAvailable: false | "[REDACTED]"): boolean {
+type DecisionScope = Pick<Verified, "sessionId" | "fillTurnId" | "approvalId" | "applicationTaskId" | "approvedTurnRevision" | "toolCallId">
+function matchesWaitPayload(value: unknown, scope: DecisionScope, itemId: string, answerAvailable: false | "[REDACTED]"): boolean {
   const row = record(value, WAIT_FIELDS)
   return !!row && row.waitKind === "approval" && row.waitId === scope.approvalId && row.itemId === itemId
     && row.turnId === scope.fillTurnId && row.toolCallId === scope.toolCallId && row.status === "approved"
     && row.nextTurnRevision === scope.approvedTurnRevision && row.answerAvailable === answerAvailable
 }
 
+export function matchesWorkbenchSubmitEnqueueDecision(decision: Pick<Fact["event"], "sessionId" | "turnId" | "itemId" | "actor" |
+  "sequence" | "payload" | "type" | "taskId" | "correlationId" | "causationId" | "idempotencyKey">, scope: DecisionScope): boolean {
+  const itemId = waitItemId("approval", scope.approvalId)
+  return decision.sessionId === scope.sessionId && decision.turnId === scope.fillTurnId && decision.itemId === itemId
+    && decision.actor === "user" && typeof decision.sequence === "bigint" && decision.sequence > BigInt(0)
+    && matchesWaitPayload(decision.payload, scope, itemId, false) && decision.type === "approval.resolved"
+    && decision.taskId === scope.applicationTaskId && decision.correlationId === scope.approvalId && decision.causationId === itemId
+    && decision.idempotencyKey === `agent-wait-command:${commandId(scope.approvalId)}`
+}
+
 function exactFacts(accepted: Fact, wake: Fact, scope: Verified, itemId: string): boolean {
   const decision = accepted.event, wakeup = wake.event, key = `agent-wait-command:${commandId(scope.approvalId)}`
   return !accepted.duplicate && !wake.duplicate && id(decision.id) && id(wakeup.id) && decision.id !== wakeup.id
-    && typeof decision.sequence === "bigint" && typeof wakeup.sequence === "bigint" && decision.sequence > BigInt(0) && wakeup.sequence > decision.sequence
-    && [decision, wakeup].every(event => event.sessionId === scope.sessionId && event.turnId === scope.fillTurnId
-      && event.itemId === itemId && event.actor === "user")
+    && matchesWorkbenchSubmitEnqueueDecision(decision, scope) && typeof wakeup.sequence === "bigint" && wakeup.sequence > decision.sequence
+    && wakeup.sessionId === scope.sessionId && wakeup.turnId === scope.fillTurnId && wakeup.itemId === itemId && wakeup.actor === "user"
     // The durable submit wake intentionally redacts this field, while the decision preserves false.
-    && matchesWaitPayload(decision.payload, scope, itemId, false) && matchesWaitPayload(wakeup.payload, scope, itemId, "[REDACTED]")
-    && decision.type === "approval.resolved" && decision.taskId === scope.applicationTaskId && decision.correlationId === scope.approvalId
-    && decision.causationId === itemId && decision.idempotencyKey === key && wakeup.type === "turn.wakeup" && wakeup.taskId === null
+    && matchesWaitPayload(wakeup.payload, scope, itemId, "[REDACTED]") && wakeup.type === "turn.wakeup" && wakeup.taskId === null
     && wakeup.correlationId === scope.fillTurnId && wakeup.causationId === decision.id && wakeup.idempotencyKey === key + ":wakeup"
 }
 
@@ -208,14 +227,13 @@ export async function stageWorkbenchSubmitEnqueueHandoff(tx: Tx, admission: Work
     const payload = parseWorkbenchSubmitEnqueueHandoff({ schemaVersion: SCHEMA, userId, sessionId, fillTurnId, applicationTaskId,
       jobId, approvalId, decisionEventId: accepted.event.id, scopeHash, approvedTurnRevision })
     if (!payload) throw unavailable()
-    const digest = createHash("sha256").update(JSON.stringify([userId, sessionId, fillTurnId, applicationTaskId, jobId, approvalId])).digest("hex")
-    const id = "application-submit-enqueue-handoff-" + digest, idempotencyKey = TOPIC + ":" + digest
-    const write = await tx.agentOutbox.createMany({ data: { id, idempotencyKey, topic: TOPIC, aggregateId: sessionId, payload }, skipDuplicates: true })
+    const identity = workbenchSubmitEnqueueHandoffIdentity(payload)
+    const write = await tx.agentOutbox.createMany({ data: { ...identity, payload }, skipDuplicates: true })
     if (write.count !== 0 && write.count !== 1) throw unavailable()
-    const row = await tx.agentOutbox.findUnique({ where: { idempotencyKey } })
+    const row = await tx.agentOutbox.findUnique({ where: { idempotencyKey: identity.idempotencyKey } })
     const persisted = parseWorkbenchSubmitEnqueueHandoff(row?.payload)
-    if (!row || row.id !== id || row.idempotencyKey !== idempotencyKey || row.topic !== TOPIC || row.aggregateId !== sessionId
+    if (!row || row.id !== identity.id || row.idempotencyKey !== identity.idempotencyKey || row.topic !== identity.topic || row.aggregateId !== identity.aggregateId
       || row.attemptCount !== 0 || row.publishedAt !== null || row.lastError !== null
-      || !persisted || HANDOFF_FIELDS.some(key => persisted[key] !== payload[key])) throw unavailable()
+      || !persisted || !sameWorkbenchSubmitEnqueueHandoff(persisted, payload)) throw unavailable()
   } catch { throw unavailable() }
 }

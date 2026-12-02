@@ -1,11 +1,19 @@
 import { db } from "@/lib/db";
-import { Prisma } from "@prisma/client";
-import { lockAndReadReviewedSubmitMaterial, replayReceiptScopeMatches } from "@/lib/agent/approval/reviewed-submit-material";
+import type { Prisma } from "@prisma/client";
+import { lockAndReadReviewedSubmitMaterial, lockReviewedSubmitHandoffScope, replayReceiptScopeMatches } from "@/lib/agent/approval/reviewed-submit-material";
+import {
+  acknowledgeWorkbenchSubmitEnqueueHandoff, lockWorkbenchSubmitEnqueueWitness, readWorkbenchSubmitDecision,
+  readWorkbenchSubmitEnqueueCandidate, SubmitEnqueueRecoveryError, type WorkbenchSubmitEnqueueRecoveryResult,
+} from "@/lib/agent/approval/workbench-submit-enqueue-recovery";
 import { createSubmitIntent, enqueueApplyTask, isReplayableSubmitState, resolveExistingSubmitIntent } from "@/lib/apply-queue-client";
 import { AgentCommandService } from '@/lib/agent/control-plane/commands/agent-command-service'
 import { claimUnmarkedLegacyApplicationFill } from "@/lib/agent/approval/reviewed-fill-admission"
 import { requireLegacyPolicy } from '@/lib/agent/policy/legacy'
-import { applicationFillTaskGraphEnabled, asRecord, assertActiveAccount, assertJobPreflight, assertUnattendedApplyEnabled, AutoApplyError, validateAutoApplyUrl } from "./auto-apply-guards";
+import { applicationFillTaskGraphEnabled, asRecord, assertActiveAccount, assertJobPreflight, assertUnattendedApplyEnabled,
+  AutoApplyError, readApplicationJobPreflight, validateAutoApplyUrl } from "./auto-apply-guards";
+import { exactSubmitTaskWhere, SUBMIT_EXPIRED, SUBMIT_NOT_READY, SUBMIT_SCOPE_CHANGED, SubmitIntentAdmissionError, writeAuthorizedSubmitIntent } from "./auto-apply-submit-transaction";
+import { withTenantContext } from "./db/tenant-context";
+import { runWithTenantContext, validateTenantUserId } from "./db/tenant-store";
 
 export { AutoApplyError, applicationFillTaskGraphEnabled, validateAutoApplyUrl } from "./auto-apply-guards";
 
@@ -70,9 +78,19 @@ export async function queueApplicationFill(input: {
 }
 
 const SUBMIT_SCOPE_REQUIRED = "A current, explicit approval is required before this application can be submitted.";
-const SUBMIT_SCOPE_CHANGED = "The approved submission receipt changed or its material proof is unavailable.";
-const SUBMIT_EXPIRED = "The approval expired before its submit intent was committed.";
-const SUBMIT_NOT_READY = "This application is no longer ready for the approved submission step.";
+
+function assertSubmitPolicy(scope: { userId: string; sessionId: string; fillTurnId: string; applicationTaskId: string }, toolCallId: string) {
+  const { userId, sessionId, fillTurnId, applicationTaskId } = scope;
+  try {
+    requireLegacyPolicy({
+      userId, sessionId, turnId: fillTurnId, stepId: `submit:${applicationTaskId}`, toolCallId, toolName: "application.submit",
+      domain: "application", risk: "external_write", capabilities: ["read", "write", "external_write"],
+      input: { requiresReceipt: true, receiptValidated: true, unknownSensitiveFacts: false },
+    });
+  } catch (error) {
+    throw new AutoApplyError(error instanceof Error ? error.message : "Submission policy denied this application.");
+  }
+}
 
 export async function queueAutonomousApplication(input: {
   userId: string;
@@ -113,7 +131,7 @@ export async function queueAutonomousApplication(input: {
       || !await replayReceiptScopeMatches(approval, { userId, receiptNonce })) throw new AutoApplyError(SUBMIT_SCOPE_REQUIRED);
 
     const scope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, receiptNonce };
-    const taskWhere = { id: applicationTaskId, userId, sessionId, jobId, fillTurnId, fillTurnSessionId: sessionId, fillTurnUserId: userId };
+    const taskWhere = exactSubmitTaskWhere(scope);
     const { expiresAt, toolCallId, scopeHash: constraintHash } = approval;
     const identity = { applicationTaskId, jobId, userId, sessionId, fillTurnId, receiptId: approvalId, constraintHash,
       personaId: "server-side", resumePath: "", operation: "submit" as const };
@@ -145,53 +163,51 @@ export async function queueAutonomousApplication(input: {
       if (expiresAt <= new Date()) throw new AutoApplyError(SUBMIT_EXPIRED);
       if (!proof || proof.mode === "unavailable" || proof.scopeHash !== constraintHash) throw new AutoApplyError(SUBMIT_SCOPE_CHANGED);
 
-      try {
-        requireLegacyPolicy({
-          userId, sessionId, turnId: fillTurnId, stepId: `submit:${applicationTaskId}`, toolCallId, toolName: "application.submit",
-          domain: "application", risk: "external_write", capabilities: ["read", "write", "external_write"],
-          input: { requiresReceipt: true, receiptValidated: true, unknownSensitiveFacts: false },
-        });
-      } catch (error) {
-        throw new AutoApplyError(error instanceof Error ? error.message : "Submission policy denied this application.");
-      }
-
-      const [outbox, event] = await Promise.all([
-        tx.agentOutbox.findUnique({ where: { idempotencyKey: intent.idempotencyKey }, select: { id: true } }),
-        tx.applicationTaskEvent.findFirst({ where: { taskId: applicationTaskId, type: "submission_queued", OR: [
-          { data: { path: ["fillTurnId"], equals: fillTurnId } }, { data: { path: ["receiptId"], equals: approvalId } },
-          { data: { path: ["workerTaskId"], equals: workerTaskId } },
-        ] }, select: { id: true } }),
-      ]);
-      if (outbox || event) throw new AutoApplyError(SUBMIT_NOT_READY);
-      if (expiresAt <= new Date()) throw new AutoApplyError(SUBMIT_EXPIRED);
-
-      const claim = await tx.applicationTask.updateMany({
-        where: { ...taskWhere, workerTaskId: current.workerTaskId, status: "waiting_for_authorization", checkpoint: current.checkpoint,
-          resumeId: current.resumeId, coverLetterId: current.coverLetterId,
-          confirmedAnswers: { equals: current.confirmedAnswers === null ? Prisma.DbNull : current.confirmedAnswers as Prisma.InputJsonValue },
-          question: { equals: Prisma.DbNull } },
-        data: { status: "filling", checkpoint: "submission_authorized", question: Prisma.DbNull, workerTaskId, startedAt: new Date() },
-      });
-      if (claim.count !== 1) throw new AutoApplyError(SUBMIT_NOT_READY);
-      const job = await tx.job.updateMany({
-        where: { id: jobId, userId, url: expectedJobUrl, status: "saved", workflowState: "ready_to_apply", appliedAt: null },
-        data: { workflowState: "queued", analysisNote: "[Approved submission] Applying in the background after explicit user authorization." },
-      });
-      if (job.count !== 1) throw new AutoApplyError(SUBMIT_NOT_READY);
-
-      await tx.applicationTaskEvent.create({ data: {
-        taskId: applicationTaskId, type: "submission_queued", actor: "user", body: "User approved this job for background submission.",
-        data: { applicationTaskId, userId, jobId, sessionId, fillTurnId, approvalId, receiptId: approvalId, constraintHash, workerTaskId },
-      } });
-      await tx.agentOutbox.create({ data: { ...intent, payload: intent.payload as unknown as Prisma.InputJsonObject } });
-      await tx.activity.create({ data: { userId, jobId, type: "agent_action",
-        text: "Agent queued this application after explicit per-job user authorization.", color: "#7C3AED" } });
-      return workerTaskId;
+      assertSubmitPolicy(scope, toolCallId);
+      return writeAuthorizedSubmitIntent(tx, { intent, proof, current, expectedJobUrl });
     });
     return { taskId };
   } catch (error) {
     if (error instanceof AutoApplyError) throw error;
     throw new AutoApplyError("Application submission is temporarily unavailable.");
+  }
+}
+
+/** Server-only recovery of one nominated, already committed Workbench handoff. */
+export async function recoverWorkbenchSubmitEnqueueHandoff(input: { userId: string; candidateId: string }): Promise<WorkbenchSubmitEnqueueRecoveryResult> {
+  const { userId, candidateId } = input;
+  try { validateTenantUserId(userId); }
+  catch { return { status: "unavailable" }; }
+  try {
+    const candidate = await withTenantContext(userId, async tx => {
+      const current = await readWorkbenchSubmitEnqueueCandidate(tx, userId, candidateId);
+      await readWorkbenchSubmitDecision(tx, current.handoff);
+      return current;
+    });
+    const job = await runWithTenantContext(userId, async () => {
+      await assertActiveAccount(userId);
+      await assertUnattendedApplyEnabled(userId, { preserveUnexpectedErrors: true });
+      return readApplicationJobPreflight({ userId, jobId: candidate.handoff.jobId });
+    });
+    if (!job.url) return { status: "ineligible" };
+    const expectedJobUrl = job.url;
+    return await withTenantContext(userId, async tx => {
+      const material = await lockReviewedSubmitHandoffScope(tx, candidate.handoff);
+      if (!material) return { status: "unavailable" };
+      const { phase, witness, intent, task } = await lockWorkbenchSubmitEnqueueWitness(tx, candidate, expectedJobUrl);
+      const proof = await material.read(witness);
+      if (proof.mode !== "reviewed" || proof.scopeHash !== candidate.handoff.scopeHash) return { status: "ineligible" };
+      if (phase === "initial") {
+        assertSubmitPolicy(candidate.handoff, `application-submit:${candidate.handoff.applicationTaskId}`);
+        await writeAuthorizedSubmitIntent(tx, { intent, proof, current: task, expectedJobUrl });
+      }
+      await acknowledgeWorkbenchSubmitEnqueueHandoff(tx, witness);
+      return { status: phase === "initial" ? "enqueued" : "acknowledged" };
+    });
+  } catch (error) {
+    if (error instanceof SubmitEnqueueRecoveryError) return { status: error.status };
+    if (error instanceof SubmitIntentAdmissionError) return { status: error.reason };
+    return { status: error instanceof AutoApplyError ? "ineligible" : "retryable" };
   }
 }
 
