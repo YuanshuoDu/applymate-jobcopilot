@@ -1,5 +1,11 @@
-import { describe, expect, it } from "vitest"
-import { matchesParkedSettledApplyJob, matchesParkedSettledScope } from "./application-task-full-loop.parked-settled-fill.fixture-support.mjs"
+import { describe, expect, it, vi } from "vitest"
+
+type FixtureSupport = {
+  matchesParkedSettledApplyJob(job: unknown, expected: unknown): boolean
+  matchesParkedSettledScope(scope: unknown, expected: unknown): boolean
+}
+
+const loadSupport = () => vi.importActual<FixtureSupport>("./application-task-full-loop.parked-settled-fill.fixture-support.mjs")
 
 const expected = {
   applicationTaskId: "application-task-a", userId: "full-loop-user-a", jobId: "job-a",
@@ -13,7 +19,8 @@ const expected = {
 }
 
 describe("parked settled Apply fixture scope", () => {
-  it("admits only the exact BullMQ job name, id, and durable payload", () => {
+  it("admits only the exact BullMQ job name, id, and durable payload", async () => {
+    const { matchesParkedSettledApplyJob } = await loadSupport()
     expect(matchesParkedSettledApplyJob({ id: expected.workerTaskId, name: "apply", data: expected.submitPayload }, expected)).toBe(true)
     expect(matchesParkedSettledApplyJob({ id: "other", name: "apply", data: expected.submitPayload }, expected)).toBe(false)
     expect(matchesParkedSettledApplyJob({ id: expected.workerTaskId, name: "fill", data: expected.submitPayload }, expected)).toBe(false)
@@ -25,7 +32,8 @@ describe("parked settled Apply fixture scope", () => {
       data: { ...expected.submitPayload, extra: true } }, expected)).toBe(false)
   })
 
-  it("requires the real Apply processor scope to retain every approved identity field", () => {
+  it("requires the real Apply processor scope to retain every approved identity field", async () => {
+    const { matchesParkedSettledScope } = await loadSupport()
     const scope = { applicationTaskId: expected.applicationTaskId, userId: expected.userId, jobId: expected.jobId,
       sessionId: expected.sessionId, fillTurnId: expected.fillTurnId, approvalId: expected.receiptId,
       constraintHash: expected.constraintHash, workerTaskId: expected.workerTaskId, turnId: expected.fillTurnId,
