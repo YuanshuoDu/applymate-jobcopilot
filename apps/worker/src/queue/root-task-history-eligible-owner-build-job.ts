@@ -8,7 +8,8 @@ import {
   isRootTaskHistoryEligibleSourceGeneration, ROOT_TASK_HISTORY_ELIGIBLE_INITIAL_GENERATION,
 } from "../runtime/context/root-task-history-eligible-directory-generation.js"
 import {
-  isTrustedRootTaskHistoryOwnerBuildStartAnchor, parseRootTaskHistoryOwnerBuildStartAnchorIdentity,
+  isTrustedRootTaskHistoryOwnerBuildStartAnchor, rootTaskHistoryOwnerBuildStartAnchorIdentityFromJob,
+  rootTaskHistoryOwnerBuildStartAnchorJobFields, ROOT_TASK_HISTORY_OWNER_BUILD_START_ANCHOR_JOB_FIELDS,
   type RootTaskHistoryOwnerBuildStartAnchor, type RootTaskHistoryOwnerBuildStartAnchorIdentity,
 } from "./root-task-history-owner-build-start-anchor.js"
 import {
@@ -34,7 +35,16 @@ export type RootTaskHistoryEligibleOwnerBuildJobDataV2 = Readonly<{
   schemaVersion: typeof ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2
   semanticsVersion: typeof SEMANTICS
   userId: string
-  sourceAnchor: RootTaskHistoryOwnerBuildStartAnchorIdentity
+  sourceSessionId: string
+  sourceTurnId: string
+  sourceRootTaskId: string
+  nativeStartEventId: string
+  nativeStartEventIdempotencyKey: string
+  nativeStartOutboxId: string
+  nativeStartOutboxTopic: "agent.events"
+  nativeStartOutboxIdempotencyKey: string
+  startWitnessEventId: string
+  startWitnessXid8: string
 }> & RootTaskHistoryEligibleOwnerBuildIntent
 export type RootTaskHistoryEligibleOwnerBuildJobData = V1Data | RootTaskHistoryEligibleOwnerBuildJobDataV2
 
@@ -82,21 +92,27 @@ export function parseRootTaskHistoryEligibleOwnerBuildJobData(value: unknown): R
     return data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA
       && data.semanticsVersion === SEMANTICS && canonicalUserId(data.userId) ? data : undefined
   }
-  if (!closedIntent(value, [...prefix, "sourceAnchor"])) return undefined
+  if (!closedIntent(value, [...prefix, ...ROOT_TASK_HISTORY_OWNER_BUILD_START_ANCHOR_JOB_FIELDS])) return undefined
   const data = value as RootTaskHistoryEligibleOwnerBuildJobDataV2
-  const sourceAnchor = parseRootTaskHistoryOwnerBuildStartAnchorIdentity(data.sourceAnchor)
   return data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2
-    && data.semanticsVersion === SEMANTICS && canonicalUserId(data.userId) && sourceAnchor ? data : undefined
+    && data.semanticsVersion === SEMANTICS && canonicalUserId(data.userId)
+    && rootTaskHistoryOwnerBuildStartAnchorIdentityFromJob(data) ? data : undefined
+}
+export function rootTaskHistoryEligibleOwnerBuildJobStartAnchor(
+  data: RootTaskHistoryEligibleOwnerBuildJobData,
+): RootTaskHistoryOwnerBuildStartAnchorIdentity | undefined {
+  return data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2
+    ? rootTaskHistoryOwnerBuildStartAnchorIdentityFromJob(data) : undefined
 }
 function jobId(data: RootTaskHistoryEligibleOwnerBuildJobData): string {
   const key = data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA
     ? [data.schemaVersion, data.semanticsVersion, data.userId, data.expectedConsentVersion, data.kind,
       data.kind === "advance" ? data.expectedSourceGeneration : null]
     : [data.schemaVersion, data.semanticsVersion, data.userId, data.expectedConsentVersion, data.kind,
-      data.kind === "advance" ? data.expectedSourceGeneration : null, data.sourceAnchor.sessionId, data.sourceAnchor.turnId,
-      data.sourceAnchor.rootTaskId, data.sourceAnchor.nativeStartEventId, data.sourceAnchor.nativeStartEventIdempotencyKey,
-      data.sourceAnchor.nativeStartOutboxId, data.sourceAnchor.nativeStartOutboxTopic,
-      data.sourceAnchor.nativeStartOutboxIdempotencyKey, data.sourceAnchor.startWitnessEventId, data.sourceAnchor.startWitnessXid8]
+      data.kind === "advance" ? data.expectedSourceGeneration : null, data.sourceSessionId, data.sourceTurnId,
+      data.sourceRootTaskId, data.nativeStartEventId, data.nativeStartEventIdempotencyKey,
+      data.nativeStartOutboxId, data.nativeStartOutboxTopic,
+      data.nativeStartOutboxIdempotencyKey, data.startWitnessEventId, data.startWitnessXid8]
   return ID_PREFIX + createHash("sha256").update(JSON.stringify(key)).digest("hex")
 }
 function issueBinding<Data extends RootTaskHistoryEligibleOwnerBuildJobData>(data: Data): BindingFor<Data> {
@@ -124,19 +140,17 @@ export function bindRootTaskHistoryEligibleOwnerBuildJob(scope: TenantScope,
   if (!isTrustedRootTaskHistoryOwnerBuildStartAnchor(anchor) || anchor.userId !== scope.userId) {
     throw new TypeError("root_task_history_owner_build_binding_invalid")
   }
-  const sourceAnchor = parseRootTaskHistoryOwnerBuildStartAnchorIdentity({
-    sessionId: anchor.sessionId, turnId: anchor.turnId, rootTaskId: anchor.rootTaskId,
-    nativeStartEventId: anchor.nativeStartEventId,
-    nativeStartEventIdempotencyKey: anchor.nativeStartEventIdempotencyKey,
-    nativeStartOutboxId: anchor.nativeStartOutboxId, nativeStartOutboxTopic: anchor.nativeStartOutboxTopic,
-    nativeStartOutboxIdempotencyKey: anchor.nativeStartOutboxIdempotencyKey,
-    startWitnessEventId: anchor.startWitnessEventId, startWitnessXid8: anchor.startWitnessXid8,
-  })
+  const sourceAnchor = rootTaskHistoryOwnerBuildStartAnchorJobFields(anchor)
   if (!sourceAnchor) throw new TypeError("root_task_history_owner_build_binding_invalid")
   const data: RootTaskHistoryEligibleOwnerBuildJobDataV2 = Object.freeze({ ...intent,
-    schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2,
-    semanticsVersion: SEMANTICS, userId: scope.userId, sourceAnchor })
+    schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2, semanticsVersion: SEMANTICS,
+    userId: scope.userId, ...sourceAnchor })
   return issueBinding(data)
+}
+export function restoreRootTaskHistoryEligibleOwnerBuildJobBinding(value: unknown): RootTaskHistoryEligibleOwnerBuildJobBinding | undefined {
+  const parsed = parseRootTaskHistoryEligibleOwnerBuildJobData(value)
+  return parsed?.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2
+    ? issueBinding(Object.freeze({ ...parsed })) : undefined
 }
 function exactDelivery(job: Delivery): { id: string; data: RootTaskHistoryEligibleOwnerBuildJobData } | undefined {
   const { id, name, queueName, repeatJobKey } = job

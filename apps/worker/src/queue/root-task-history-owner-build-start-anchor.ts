@@ -10,9 +10,9 @@ import { TurnEngineError } from "../runtime/turns/turn-engine-output.js"
 
 const START_INTENT = JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)
 const ANCHOR_BRAND: unique symbol = Symbol("rootTaskHistoryOwnerBuildStartAnchor")
-const trustedAnchors = new WeakSet<object>()
 type Client = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
+const trustedAnchors = new WeakMap<object, Readonly<{ client: Client; userId: string; xid8: string }>>()
 
 export type RootTaskHistoryOwnerBuildStartAnchorIdentity = Readonly<{
   sessionId: string
@@ -29,6 +29,21 @@ export type RootTaskHistoryOwnerBuildStartAnchorIdentity = Readonly<{
 export type RootTaskHistoryOwnerBuildStartAnchor = RootTaskHistoryOwnerBuildStartAnchorIdentity & Readonly<{
   userId: string
   readonly [ANCHOR_BRAND]: true
+}>
+export const ROOT_TASK_HISTORY_OWNER_BUILD_START_ANCHOR_JOB_FIELDS = ["sourceSessionId", "sourceTurnId",
+  "sourceRootTaskId", "nativeStartEventId", "nativeStartEventIdempotencyKey", "nativeStartOutboxId",
+  "nativeStartOutboxTopic", "nativeStartOutboxIdempotencyKey", "startWitnessEventId", "startWitnessXid8"] as const
+export type RootTaskHistoryOwnerBuildStartAnchorJobFields = Readonly<{
+  sourceSessionId: string
+  sourceTurnId: string
+  sourceRootTaskId: string
+  nativeStartEventId: string
+  nativeStartEventIdempotencyKey: string
+  nativeStartOutboxId: string
+  nativeStartOutboxTopic: "agent.events"
+  nativeStartOutboxIdempotencyKey: string
+  startWitnessEventId: string
+  startWitnessXid8: string
 }>
 type Source = Readonly<{ sessionId: string; turnId: string; rootTaskId: string; nativeStartEventId: string }>
 
@@ -84,10 +99,59 @@ export function parseRootTaskHistoryOwnerBuildStartAnchorIdentity(
     startWitnessEventId: value.startWitnessEventId as string, startWitnessXid8: value.startWitnessXid8 as string })
 }
 
+/** Convert an exact flat queue envelope into the shared native-start identity. */
+export function rootTaskHistoryOwnerBuildStartAnchorIdentityFromJob(value: unknown): RootTaskHistoryOwnerBuildStartAnchorIdentity | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return
+  const prototype = Object.getPrototypeOf(value)
+  if (prototype !== Object.prototype && prototype !== null) return
+  const fields: Record<string, unknown> = {}
+  for (const field of ROOT_TASK_HISTORY_OWNER_BUILD_START_ANCHOR_JOB_FIELDS) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, field)
+    if (descriptor?.enumerable !== true || !Object.hasOwn(descriptor, "value")) return
+    fields[field] = descriptor.value
+  }
+  return parseRootTaskHistoryOwnerBuildStartAnchorIdentity({
+    sessionId: fields.sourceSessionId, turnId: fields.sourceTurnId, rootTaskId: fields.sourceRootTaskId,
+    nativeStartEventId: fields.nativeStartEventId,
+    nativeStartEventIdempotencyKey: fields.nativeStartEventIdempotencyKey,
+    nativeStartOutboxId: fields.nativeStartOutboxId, nativeStartOutboxTopic: fields.nativeStartOutboxTopic,
+    nativeStartOutboxIdempotencyKey: fields.nativeStartOutboxIdempotencyKey,
+    startWitnessEventId: fields.startWitnessEventId, startWitnessXid8: fields.startWitnessXid8,
+  })
+}
+
+/** Flatten only the normalized anchor fields into the queue's closed v2 envelope. */
+export function rootTaskHistoryOwnerBuildStartAnchorJobFields(
+  value: RootTaskHistoryOwnerBuildStartAnchor,
+): RootTaskHistoryOwnerBuildStartAnchorJobFields | undefined {
+  const identity = parseRootTaskHistoryOwnerBuildStartAnchorIdentity({
+    sessionId: value.sessionId, turnId: value.turnId, rootTaskId: value.rootTaskId,
+    nativeStartEventId: value.nativeStartEventId,
+    nativeStartEventIdempotencyKey: value.nativeStartEventIdempotencyKey,
+    nativeStartOutboxId: value.nativeStartOutboxId, nativeStartOutboxTopic: value.nativeStartOutboxTopic,
+    nativeStartOutboxIdempotencyKey: value.nativeStartOutboxIdempotencyKey,
+    startWitnessEventId: value.startWitnessEventId, startWitnessXid8: value.startWitnessXid8,
+  })
+  if (!identity) return
+  return Object.freeze({ sourceSessionId: identity.sessionId, sourceTurnId: identity.turnId,
+    sourceRootTaskId: identity.rootTaskId, nativeStartEventId: identity.nativeStartEventId,
+    nativeStartEventIdempotencyKey: identity.nativeStartEventIdempotencyKey,
+    nativeStartOutboxId: identity.nativeStartOutboxId, nativeStartOutboxTopic: identity.nativeStartOutboxTopic,
+    nativeStartOutboxIdempotencyKey: identity.nativeStartOutboxIdempotencyKey,
+    startWitnessEventId: identity.startWitnessEventId, startWitnessXid8: identity.startWitnessXid8 })
+}
+
 export function isTrustedRootTaskHistoryOwnerBuildStartAnchor(
   value: unknown,
 ): value is RootTaskHistoryOwnerBuildStartAnchor {
   return !!value && typeof value === "object" && !Array.isArray(value) && trustedAnchors.has(value)
+}
+export function isTrustedRootTaskHistoryOwnerBuildStartAnchorFor(
+  client: Client, userId: string, value: unknown, lock: RootTaskHistoryChronologyLock,
+): value is RootTaskHistoryOwnerBuildStartAnchor {
+  if (!lock || !isTrustedRootTaskHistoryOwnerBuildStartAnchor(value)) return false
+  const proof = trustedAnchors.get(value)
+  return proof?.client === client && proof.userId === userId && proof.xid8 === lock.xid8 && lock.userId === userId
 }
 
 /** Lock and prove one exact user-sourced canonical Objective start and its durable broker receipt. */
@@ -131,6 +195,6 @@ export async function readRootTaskHistoryOwnerBuildStartAnchor(
     startWitnessEventId: witness.eventId, startWitnessXid8: witness.xid8 })
   if (!identity) throw conflict()
   const anchor = Object.freeze({ userId, ...identity, [ANCHOR_BRAND]: true as const })
-  trustedAnchors.add(anchor)
+  trustedAnchors.set(anchor, { client, userId, xid8: lock.xid8 })
   return anchor
 }

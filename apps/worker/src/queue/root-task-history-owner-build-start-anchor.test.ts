@@ -2,7 +2,8 @@ import type pg from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import {
-  isTrustedRootTaskHistoryOwnerBuildStartAnchor, parseRootTaskHistoryOwnerBuildStartAnchorIdentity,
+  isTrustedRootTaskHistoryOwnerBuildStartAnchor, isTrustedRootTaskHistoryOwnerBuildStartAnchorFor,
+  parseRootTaskHistoryOwnerBuildStartAnchorIdentity,
   readRootTaskHistoryOwnerBuildStartAnchor,
 } from "./root-task-history-owner-build-start-anchor.js"
 import type { RootTaskHistoryChronologyLock } from "../runtime/context/root-task-history-chronology-witness.js"
@@ -49,6 +50,10 @@ describe("owner build v2 native-start anchor", () => {
       nativeStartOutboxIdempotencyKey: `agent-event:${source.nativeStartEventId}`,
       startWitnessEventId: witness.eventId, startWitnessXid8: witness.xid8 })
     expect(isTrustedRootTaskHistoryOwnerBuildStartAnchor(anchor)).toBe(true)
+    expect(isTrustedRootTaskHistoryOwnerBuildStartAnchorFor(db.client, scope.userId, anchor, lock)).toBe(true)
+    expect(isTrustedRootTaskHistoryOwnerBuildStartAnchorFor(fixture().client, scope.userId, anchor, lock)).toBe(false)
+    expect(isTrustedRootTaskHistoryOwnerBuildStartAnchorFor(db.client, scope.userId, anchor,
+      { ...lock, xid8: "42" } as RootTaskHistoryChronologyLock)).toBe(false)
     expect(Object.isFrozen(anchor)).toBe(true)
     expect(db.query).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('FOR SHARE OF session,turn,root'), [
       source.sessionId, scope.userId, source.turnId, source.rootTaskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT),

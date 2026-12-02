@@ -2,7 +2,13 @@ import { createHash } from "node:crypto"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import { ROOT_TASK_HISTORY_CHRONOLOGY_LOCK_NAMESPACE } from "@jobcopilot/shared"
 import type pg from "pg"
+import type { Queue } from "bullmq"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { publishRootTaskHistoryEligibleOwnerBuildIntent } from "./root-task-history-eligible-owner-build-relay.js"
+import {
+  acquireRootTaskHistoryChronologyLock, ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE,
+  ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_SCHEMA_VERSION,
+} from "../runtime/context/root-task-history-chronology-witness.js"
 import type { RootTaskHistoryEligibleOwnerBuildIntent } from "../runtime/context/root-task-history-eligible-owner-build-step.js"
 import {
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC as TOPIC,
@@ -12,7 +18,10 @@ import {
 } from "./root-task-history-eligible-owner-build-intent.js"
 import {
   bindRootTaskHistoryEligibleOwnerBuildJob, createRootTaskHistoryEligibleOwnerBuildJobProcessor,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2,
+  type RootTaskHistoryEligibleOwnerBuildJobData,
 } from "./root-task-history-eligible-owner-build-job.js"
+import { readRootTaskHistoryOwnerBuildStartAnchor } from "./root-task-history-owner-build-start-anchor.js"
 
 const { runStep, makeQueue, makeWorker } = vi.hoisted(() => ({ runStep: vi.fn(), makeQueue: vi.fn(), makeWorker: vi.fn() }))
 vi.mock("../runtime/context/root-task-history-eligible-owner-build-step.js", () => ({
@@ -52,7 +61,8 @@ function openSession(changes: Partial<Session> = {}): Session {
 
 function database() {
   const sessions = new Map([[anchor, openSession()], [second, openSession()]])
-  const outbox = new Map<string, Row>()
+  const outbox = new Map<string, Row>(), events = new Map<string, Row>()
+  const sourceFacts = new Map<string, { turnId: string; rootTaskId: string; eventId: string }>()
   const stages: string[] = []
   const state = {
     tenant: owner.userId as string | null, isolation: "read committed", consentVersion: 4, enabled: true,
@@ -70,6 +80,13 @@ function database() {
     return state.alterResult?.(stage, result) ?? result
   }
   const query = vi.fn(async (sql: string, args: readonly unknown[] = []) => {
+    if (sql === "BEGIN ISOLATION LEVEL READ COMMITTED") return finish("relay-begin", packet([], "BEGIN"))
+    if (sql === "SELECT set_config($1, $2, true) AS owner") {
+      expect(args).toEqual(["app.user_id", owner.userId])
+      state.tenant = String(args[1])
+      return finish("relay-tenant", packet([{ owner: state.tenant }]))
+    }
+    if (sql === "COMMIT" || sql === "ROLLBACK") return finish("relay-" + sql.toLowerCase(), packet([], sql))
     if (sql.includes('AS isolation')) {
       expect(sql).toContain("current_setting('app.user_id', true)")
       return finish("tenant", packet([{ userId: state.tenant, isolation: state.isolation }]))
@@ -83,6 +100,15 @@ function database() {
       return finish("chronology-lock")
     }
     if (sql.includes("pg_current_xact_id()")) return finish("xid", packet([{ xid8: state.xid.shift() ?? "17" }]))
+    if (sql.includes('FOR SHARE OF session,turn,root')) {
+      const [sessionId, userId, turnId, rootTaskId] = args
+      const session = sessions.get(String(sessionId)), facts = sourceFacts.get(String(sessionId))
+      const exact = session && facts && session.userId === userId && facts.turnId === turnId && facts.rootTaskId === rootTaskId
+      return finish("anchor-source", packet(exact ? [{ sessionId, userId, sessionStatus: session.status,
+        turnId, turnUserId: userId, turnSource: session.source, executionMode: session.mode, intent: session.intent,
+        rootTaskId, rootSessionId: sessionId, rootTurnId: turnId, rootRootTaskId: rootTaskId,
+        parentTaskId: null, role: "orchestrator", taskType: "root" }] : []))
+    }
     if (sql.includes('FROM "User"')) {
       expect(sql).toContain('"id"=$1 AND "id"=NULLIF(current_setting')
       return finish("consent", packet(args[0] !== state.tenant ? [] : [{ id: state.tenant,
@@ -128,6 +154,21 @@ function database() {
       outbox.set(String(id), { id, topic, aggregateId, idempotencyKey, payload, published: false })
       return finish("insert", packet([{ id }], "INSERT"))
     }
+    if (sql.includes('UPDATE "agent_outbox" SET "publishedAt"')) {
+      const [id, topic, aggregateId, key, serialized] = args
+      const row = outbox.get(String(id)), payload = row?.payload
+      if (row && row.topic === topic && row.aggregateId === aggregateId && row.idempotencyKey === key
+        && JSON.stringify(payload) === serialized && row.published !== true) {
+        row.published = true
+        return finish("relay-ack", packet([{ id }], "UPDATE"))
+      }
+      return finish("relay-ack", packet([], "UPDATE"))
+    }
+    if (sql.includes('WHERE "id"=$1 AND "topic"=$2 AND "aggregateId"=$3 AND "idempotencyKey"=$4 FOR UPDATE')) {
+      const row = outbox.get(String(args[0]))
+      return finish("relay-outbox-lock", packet(row && row.topic === args[1] && row.aggregateId === args[2]
+        && row.idempotencyKey === args[3] ? [{ ...row, published: row.published === true }] : []))
+    }
     if (sql.startsWith("ROLLBACK TO SAVEPOINT")) {
       if (!snapshot) throw new Error("no savepoint")
       outbox.clear()
@@ -139,10 +180,51 @@ function database() {
       if (result.command === "RELEASE") snapshot = undefined
       return result
     }
+    if (sql.includes('FROM "agent_events"')) {
+      const event = [...events.values()].find(row => row.id === args[0] && row.sessionId === args[1]
+        && row.turnId === args[2] && row.taskId === args[3]
+        || row.idempotencyKey === args[0] || row.id === args[1] || row.idempotencyKey === args[1])
+      return finish("event-read", packet(event ? [event] : []))
+    }
+    if (sql.includes('FROM "agent_outbox"')) {
+      const row = [...outbox.values()].find(entry => entry.idempotencyKey === args[0] || entry.id === args[1])
+      return finish("event-outbox-read", packet(row ? [row] : []))
+    }
     throw new Error("unexpected query in isolated intent fixture")
   })
-  const client = { query: query as unknown as pg.PoolClient["query"] }
-  return { client, outbox, sessions, stages, state, query }
+  const client = { query: query as unknown as pg.PoolClient["query"], release: vi.fn() }
+  const seedStart = (sessionId: string, turnId: string, rootTaskId: string, eventId: string) => {
+    const startKey = `turn:${turnId}:event:turn-started`, startPayload = { goal: "Plan", taskId: rootTaskId, rootTaskId }
+    events.set(eventId, { id: eventId, sessionId, turnId, taskId: rootTaskId, sequence: "1", type: "turn.started",
+      actor: "orchestrator", itemId: null, correlationId: turnId, causationId: null, idempotencyKey: startKey, payload: startPayload })
+    outbox.set(`agent-outbox-${eventId}`, { id: `agent-outbox-${eventId}`, topic: "agent.events", aggregateId: sessionId,
+      idempotencyKey: `agent-event:${eventId}`, payload: { eventId, sessionId, turnId, taskId: rootTaskId,
+        itemId: null, sequence: "1", type: "turn.started", actor: "orchestrator", correlationId: turnId,
+        causationId: null, idempotencyKey: startKey, payload: startPayload } })
+    const witnessKey = `root-task-history-chronology-witness:turn_start:${eventId}:v1`
+    const witnessId = `agent-root-task-history-chronology-${createHash("sha256").update(witnessKey).digest("hex")}`
+    const witnessPayload = { schemaVersion: ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_SCHEMA_VERSION,
+      boundary: "turn_start", boundaryEventId: eventId, xid8: "17" }
+    events.set(witnessId, { id: witnessId, sessionId, turnId, taskId: rootTaskId, sequence: "2",
+      type: ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE, actor: "orchestrator", itemId: null,
+      correlationId: rootTaskId, causationId: eventId, idempotencyKey: witnessKey, payload: witnessPayload })
+    outbox.set(`agent-outbox-${witnessId}`, { id: `agent-outbox-${witnessId}`, topic: "agent.events", aggregateId: sessionId,
+      idempotencyKey: `agent-event:${witnessId}`, payload: { eventId: witnessId, sessionId, turnId, taskId: rootTaskId,
+        itemId: null, sequence: "2", type: ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE, actor: "orchestrator",
+        correlationId: rootTaskId, causationId: eventId, idempotencyKey: witnessKey, payload: witnessPayload } })
+    sourceFacts.set(sessionId, { turnId, rootTaskId, eventId })
+    return { sessionId, turnId, rootTaskId, nativeStartEventId: eventId }
+  }
+  return { client, outbox, events, sourceFacts, sessions, stages, state, query, seedStart }
+}
+
+async function trustedStartAnchor(db: ReturnType<typeof database>, sessionId: string, turnId: string,
+  rootTaskId: string, eventId: string) {
+  const source = db.seedStart(sessionId, turnId, rootTaskId, eventId)
+  const lock = await acquireRootTaskHistoryChronologyLock(db.client, owner.userId)
+  const anchor = await readRootTaskHistoryOwnerBuildStartAnchor(db.client, owner, source, lock)
+  if (!anchor) throw new Error("test_start_anchor_missing")
+  return anchor
 }
 
 describe("private Session-anchored owner build intent", () => {
@@ -248,6 +330,88 @@ describe("private Session-anchored owner build intent", () => {
     await persist(db.client, owner, anchor, bootstrap)
     await expect(read(db.client, owner, exactJob.id)).resolves.toMatchObject({ status: "exact", binding: exactJob })
     await expect(read(db.client, owner, job.id)).resolves.toEqual(unavailable)
+  })
+
+  it("keeps v1 compatible and gives a fresh Session its own v2 anchor after the original exits", async () => {
+    const db = database()
+    await expect(persist(db.client, owner, anchor, advance)).resolves.toMatchObject({ status: "exact", jobId: job.id })
+    const sourceA = await trustedStartAnchor(db, anchor, "turn-a", "root-a", "start-a")
+    const storedA = await persist(db.client, owner, anchor, advance, sourceA)
+    expect(storedA.status).toBe("exact")
+    if (storedA.status !== "exact") throw new Error("test_v2_a_missing")
+    expect(storedA.jobId).not.toBe(job.id)
+    db.outbox.get(id)!.published = true
+    db.outbox.get("agent-outbox-" + storedA.jobId)!.published = true
+    const a = await read(db.client, owner, storedA.jobId)
+    expect(a).toMatchObject({ status: "exact", sessionId: anchor, publication: "published",
+      binding: { data: { schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2 } } })
+    if (a.status !== "exact") throw new Error("test_v2_a_readback_missing")
+
+    db.sessions.set(anchor, openSession({ status: "aborted" }))
+    const freshSession = "fresh-planning-session"
+    db.sessions.set(freshSession, openSession())
+    const sourceB = await trustedStartAnchor(db, freshSession, "turn-b", "root-b", "start-b")
+    const storedB = await persist(db.client, owner, freshSession, advance, sourceB)
+    expect(storedB.status).toBe("exact")
+    if (storedB.status !== "exact") throw new Error("test_v2_b_missing")
+    expect(storedB.jobId).not.toBe(storedA.jobId)
+    const b = await read(db.client, owner, storedB.jobId)
+    expect(b).toMatchObject({ status: "exact", sessionId: freshSession,
+      binding: { data: { schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2, sourceSessionId: freshSession } } })
+    if (b.status !== "exact") throw new Error("test_v2_b_readback_missing")
+    expect(Object.hasOwn(b.binding.data, "sourceAnchor")).toBe(false)
+    const pool = { connect: vi.fn() }
+    expect(() => createRootTaskHistoryEligibleOwnerBuildJobProcessor(pool, b.binding))
+      .toThrow("root_task_history_owner_build_v2_anchor_required")
+    expect(createRootTaskHistoryEligibleOwnerBuildJobProcessor(pool, b.binding, async () => true)).toBeTypeOf("function")
+    await expect(verifyLocked(db.client, owner, b)).resolves.toBe(true)
+    await expect(verifyLocked(db.client, owner, a)).resolves.toBe(false)
+    await expect(verifyLocked(db.client, owner, { sessionId: freshSession, binding: a.binding })).resolves.toBe(false)
+    expect(db.outbox.get(id)?.payload).toEqual(job.data)
+    expect(db.outbox.get("agent-outbox-" + storedA.jobId)?.aggregateId).toBe(anchor)
+    expect(db.outbox.get("agent-outbox-" + storedB.jobId)?.aggregateId).toBe(freshSession)
+
+    db.sourceFacts.delete(freshSession)
+    await expect(verifyLocked(db.client, owner, b)).resolves.toBe(false)
+  })
+
+  it("does not persist an anchor proven on another client transaction", async () => {
+    const source = database(), target = database()
+    const trusted = await trustedStartAnchor(source, anchor, "turn-a", "root-a", "start-a")
+    await expect(persist(target.client, owner, anchor, advance, trusted)).resolves.toEqual(unavailable)
+    expect(target.stages).toEqual(["tenant", "chronology-lock", "xid", "xid"])
+    expect(target.outbox).toHaveProperty("size", 0)
+  })
+
+  it("publishes a v2 durable envelope through the existing relay after JSONB readback", async () => {
+    const db = database(), freshSession = "relay-planning-session"
+    db.sessions.set(freshSession, openSession())
+    const source = await trustedStartAnchor(db, freshSession, "relay-turn", "relay-root", "relay-start")
+    const staged = await persist(db.client, owner, freshSession, advance, source)
+    if (staged.status !== "exact") throw new Error("test_relay_v2_intent_missing")
+    const stored = db.outbox.get("agent-outbox-" + staged.jobId)!
+    expect(stored.payload).toEqual(JSON.parse(JSON.stringify(stored.payload)))
+    const jobs = new Map<string, { id: string; name: string; queueName: string; repeatJobKey?: string; data: RootTaskHistoryEligibleOwnerBuildJobData }>()
+    const queue = {
+      getJob: vi.fn(async (jobId: string) => jobs.get(jobId)),
+      add: vi.fn(async (name: string, data: RootTaskHistoryEligibleOwnerBuildJobData, options: { jobId: string }) => {
+        const job = { id: options.jobId, name, queueName: "root-task-history-eligible-owner-build",
+          repeatJobKey: undefined, data: structuredClone(data) }
+        jobs.set(job.id, job)
+        return job
+      }),
+    } as unknown as Pick<Queue<RootTaskHistoryEligibleOwnerBuildJobData>, "add" | "getJob">
+    const pool = { connect: vi.fn(async () => db.client) } as unknown as Pick<pg.Pool, "connect">
+
+    await expect(publishRootTaskHistoryEligibleOwnerBuildIntent(pool, queue, owner, staged.jobId)).resolves.toEqual({
+      status: "published", jobId: staged.jobId,
+    })
+    expect(queue.add).toHaveBeenCalledExactlyOnceWith(expect.any(String), stored.payload,
+      expect.objectContaining({ jobId: staged.jobId }))
+    expect(db.outbox.get("agent-outbox-" + staged.jobId)?.published).toBe(true)
+    expect(db.client.release).toHaveBeenCalledTimes(2)
+    expect(db.client.release).toHaveBeenNthCalledWith(1, false)
+    expect(db.client.release).toHaveBeenNthCalledWith(2, false)
   })
 
   it("fails closed for missing rows, a wrong requester, or a stale original Session", async () => {

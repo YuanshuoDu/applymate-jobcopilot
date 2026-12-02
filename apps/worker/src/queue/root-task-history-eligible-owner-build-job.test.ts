@@ -141,8 +141,12 @@ describe("private owner history build job", () => {
       startWitnessEventId: anchor.startWitnessEventId, startWitnessXid8: anchor.startWitnessXid8,
     }
     expect(binding.data.schemaVersion).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2)
-    expect(binding.data.sourceAnchor).toEqual(expectedAnchor)
-    expect(Object.isFrozen(binding.data.sourceAnchor)).toBe(true)
+    expect(binding.data).toMatchObject({ sourceSessionId: expectedAnchor.sessionId, sourceTurnId: expectedAnchor.turnId,
+      sourceRootTaskId: expectedAnchor.rootTaskId, nativeStartEventId: expectedAnchor.nativeStartEventId,
+      nativeStartEventIdempotencyKey: expectedAnchor.nativeStartEventIdempotencyKey,
+      nativeStartOutboxId: expectedAnchor.nativeStartOutboxId, nativeStartOutboxTopic: expectedAnchor.nativeStartOutboxTopic,
+      nativeStartOutboxIdempotencyKey: expectedAnchor.nativeStartOutboxIdempotencyKey,
+      startWitnessEventId: expectedAnchor.startWitnessEventId, startWitnessXid8: expectedAnchor.startWitnessXid8 })
     expect(parseRootTaskHistoryEligibleOwnerBuildJobData(JSON.parse(JSON.stringify(binding.data)))).toEqual(binding.data)
     const v1 = bindRootTaskHistoryEligibleOwnerBuildJob(owner, advance)
     expect(binding.id).not.toBe(v1.id)
@@ -164,12 +168,10 @@ describe("private owner history build job", () => {
   it("rejects unknown, hybrid, or mismatched v2 source identity fields", async () => {
     const binding = bindRootTaskHistoryEligibleOwnerBuildJob(owner, advance, await trustedAnchor())
     const data = JSON.parse(JSON.stringify(binding.data)) as Record<string, unknown>
-    const sourceAnchor = data.sourceAnchor as Record<string, unknown>
     expect(parseRootTaskHistoryEligibleOwnerBuildJobData({ ...data, unknown: true })).toBeUndefined()
-    expect(parseRootTaskHistoryEligibleOwnerBuildJobData({ ...data,
-      sourceAnchor: { ...sourceAnchor, nativeStartOutboxIdempotencyKey: "agent-event:forged" } })).toBeUndefined()
-    expect(parseRootTaskHistoryEligibleOwnerBuildJobData({ ...data,
-      sourceAnchor: { ...sourceAnchor, nativeStartOutboxTopic: "other" } })).toBeUndefined()
+    expect(parseRootTaskHistoryEligibleOwnerBuildJobData({ ...data, nativeStartOutboxIdempotencyKey: "agent-event:forged" }))
+      .toBeUndefined()
+    expect(parseRootTaskHistoryEligibleOwnerBuildJobData({ ...data, nativeStartOutboxTopic: "other" })).toBeUndefined()
     expect(parseRootTaskHistoryEligibleOwnerBuildJobData({ ...data,
       schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA })).toBeUndefined()
     expect(parseRootTaskHistoryEligibleOwnerBuildJobData({ ...data,
@@ -180,6 +182,13 @@ describe("private owner history build job", () => {
     const binding = bindRootTaskHistoryEligibleOwnerBuildJob(owner, advance, await trustedAnchor())
     expect(() => createRootTaskHistoryEligibleOwnerBuildJobProcessor({ connect: vi.fn() }, binding))
       .toThrow("root_task_history_owner_build_v2_anchor_required")
+    const pool = { connect: vi.fn() }, requireCurrentIntent = vi.fn(async () => true)
+    const process = createRootTaskHistoryEligibleOwnerBuildJobProcessor(pool, binding, requireCurrentIntent)
+    const job = jobFor(binding)
+    runStep.mockResolvedValueOnce({ status: "ready", certificate: exactCertificate, replayed: false })
+    await expect(process(job, token)).resolves.toEqual({ status: "ready", replayed: false })
+    expect(runStep).toHaveBeenCalledExactlyOnceWith(pool, owner, advance, requireCurrentIntent)
+    expect(pool.connect).not.toHaveBeenCalled()
   })
 
   it("exposes only the exact durable lookup selector from a current BullMQ delivery", () => {
