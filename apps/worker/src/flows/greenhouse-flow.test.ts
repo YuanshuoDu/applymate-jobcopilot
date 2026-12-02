@@ -341,7 +341,12 @@ describe("approved reviewed Greenhouse native form", () => {
       expect(fixture.submitter.click).not.toHaveBeenCalled();
       return true;
     });
-    const protection = guards(beforeSubmit);
+    const beforeNativeClick = vi.fn(() => {
+      expect(beforeSubmit).toHaveBeenCalledOnce();
+      expect(fixture.submitter.click).not.toHaveBeenCalled();
+      return true;
+    });
+    const protection = { ...guards(beforeSubmit), beforeNativeClick };
     const ordinaryGuard = vi.fn();
     const result = await runGreenhouseFlow(fixture.page, { ...reviewedTask, allowSubmit: true, beforeSubmit: ordinaryGuard }, {
       form: form!, content: exact, signal: new AbortController().signal, ...protection,
@@ -353,6 +358,8 @@ describe("approved reviewed Greenhouse native form", () => {
     expect(protection.beforeWrite).toHaveBeenCalledExactlyOnceWith({ url: action, method: "POST" });
     expect(protection.beforeWrite.mock.invocationCallOrder[0]).toBeLessThan(fixture.field.fill.mock.invocationCallOrder[0]!);
     expect(beforeSubmit).toHaveBeenCalledExactlyOnceWith({ url: action, method: "POST" }, { fieldName, encoding: "multipart/form-data" });
+    expect(beforeNativeClick).toHaveBeenCalledExactlyOnceWith({ url: action, method: "POST" });
+    expect(beforeNativeClick.mock.invocationCallOrder[0]).toBeLessThan(fixture.submitter.click.mock.invocationCallOrder[0]!);
     expect(fixture.submitter.click).toHaveBeenCalledOnce();
     expect(ordinaryGuard).not.toHaveBeenCalled();
     expect(fixture.page.fill).not.toHaveBeenCalled();
@@ -400,9 +407,20 @@ describe("approved reviewed Greenhouse native form", () => {
     const prepared = await prepareReviewedGreenhouseSubmitForm(fixture.page);
     expect(prepared).not.toBeNull();
     const beforeSubmit = vi.fn(async () => { change(fixture); return true; });
-    await expect(prepared!.submit(exact, new AbortController().signal, guards(beforeSubmit))).resolves.toMatchObject({ outcome: "blocked" });
+    const beforeNativeClick = vi.fn(() => true);
+    await expect(prepared!.submit(exact, new AbortController().signal, { ...guards(beforeSubmit), beforeNativeClick })).resolves.toMatchObject({ outcome: "blocked" });
     expect(fixture.field.fill).toHaveBeenCalledExactlyOnceWith(exact, { timeout: 1_000 });
     expect(beforeSubmit).toHaveBeenCalledOnce();
+    expect(beforeNativeClick).not.toHaveBeenCalled();
+    expect(fixture.submitter.click).not.toHaveBeenCalled();
+  });
+
+  it("blocks the native click if its exact route cannot be armed", async () => {
+    const fixture = nativePage();
+    const prepared = await prepareReviewedGreenhouseSubmitForm(fixture.page);
+    const beforeNativeClick = vi.fn(() => false);
+    await expect(prepared!.submit(exact, new AbortController().signal, { ...guards(), beforeNativeClick })).resolves.toMatchObject({ outcome: "blocked" });
+    expect(beforeNativeClick).toHaveBeenCalledOnce();
     expect(fixture.submitter.click).not.toHaveBeenCalled();
   });
 
