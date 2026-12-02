@@ -181,6 +181,39 @@ describe("private completed Fill Worker execution", () => {
     expect(test.dispose).toHaveBeenCalledOnce()
   })
 
+  it.each([
+    { candidate: false, arm: false, closed: true, expected: "no_matching_request" },
+    { candidate: true, arm: false, closed: true, expected: "request_seen_without_arm" },
+    { candidate: true, arm: true, closed: true, expected: "arm_attempted" },
+    { candidate: false, arm: true, closed: true, expected: null },
+    { candidate: false, arm: false, closed: false, expected: null },
+  ])("reports $expected only after joining route work and settling the attempt", async ({ candidate, arm, closed, expected }) => {
+    const observeMilestone = vi.fn(async () => { throw new Error("observer failure") })
+    const test = fixture({ target, prepareTransport: vi.fn(), observeMilestone })
+    const returnedBrowser = deferred<void>(), route = deferred<void>()
+    mocks.browser.mockImplementationOnce(async () => {
+      const { state } = test.context
+      state.submissionCandidateSeen = candidate
+      state.submissionExecutionStartAttempted = arm
+      state.submissionPageCloseConfirmed = closed
+      state.submissionRouteState.work = route.promise
+      returnedBrowser.resolve(undefined)
+      return UNVERIFIED_COMPLETED_FILL_BROWSER
+    })
+    mocks.settleOutcome.mockResolvedValueOnce(uncertainty)
+
+    const running = test.onReady()
+    await returnedBrowser.promise
+    expect(mocks.settleOutcome).not.toHaveBeenCalled()
+    expect(observeMilestone.mock.calls).toEqual([["browser_entered"]])
+
+    route.resolve(undefined)
+    await expect(running).resolves.toBeUndefined()
+    expect(observeMilestone.mock.calls).toEqual(expected ? [["browser_entered"], [expected]] : [["browser_entered"]])
+    expect(test.execution.readDisposition()).toEqual(uncertainty)
+    expect(test.dispose).toHaveBeenCalledOnce()
+  })
+
   it("settles only uncertainty for confirmed-claim setup failure and opens no browser", async () => {
     const observeMilestone = vi.fn()
     const test = fixture({ target, prepareTransport: vi.fn(), observeMilestone })

@@ -341,6 +341,11 @@ type CompletedFillStageMarker = typeof completedFillStageMarkers[number]
 const completedFillWorkerMilestonePrefix = "COMPLETED_FILL_WORKER_MILESTONE"
 const completedFillWorkerMilestones = ["claim_confirmed", "binding_and_queue_checked", "materials_loaded", "policy_allowed",
   "context_ready", "browser_entered", "transport_ready", "reservation_confirmed", "arm_committed"] as const
+const completedFillRequestObservationPrefix = "COMPLETED_FILL_REQUEST_OBSERVATION"
+const completedFillRequestObservations = ["no_matching_request", "request_seen_without_arm", "arm_attempted"] as const
+const completedFillAttachmentCapturePrefix = "REVIEWED_MULTIPART_CAPTURE"
+const completedFillAttachmentCaptures = ["bound", "attachment_unavailable", "headers_unavailable",
+  "attachment_mismatch", "first_name_mismatch", "length_mismatch"] as const
 const completedFillSettlementPrefix = "COMPLETED_FILL_STOP_SETTLED"
 const completedFillStopped = "COMPLETED_FILL_STOP_SETTLED stopped"
 const completedFillSubmitted = "COMPLETED_FILL_STOP_SETTLED submitted"
@@ -356,11 +361,13 @@ type CompletedFillMarkers = {
   ackBeforeArm: boolean
   workerMilestoneCount: number
   workerMilestoneInvalid: boolean
+  requestObservation: typeof completedFillRequestObservations[number] | "unknown" | null
+  attachmentCapture: typeof completedFillAttachmentCaptures[number] | "unknown" | null
 }
 
 function createCompletedFillMarkers(): CompletedFillMarkers {
   return { stages: {}, settlement: null, controllerAborted: false, runtimeError: false, ackBeforeArm: false,
-    workerMilestoneCount: 0, workerMilestoneInvalid: false }
+    workerMilestoneCount: 0, workerMilestoneInvalid: false, requestObservation: null, attachmentCapture: null }
 }
 
 function captureCompletedFillMarker(markers: CompletedFillMarkers, line: string, stdout: boolean): void {
@@ -373,6 +380,21 @@ function captureCompletedFillMarker(markers: CompletedFillMarkers, line: string,
     const next = completedFillWorkerMilestones[markers.workerMilestoneCount]
     if (markers.settlement || !next || line !== completedFillWorkerMilestonePrefix + " " + next) markers.workerMilestoneInvalid = true
     else markers.workerMilestoneCount += 1
+    return
+  }
+
+  if (line === completedFillRequestObservationPrefix || line.startsWith(completedFillRequestObservationPrefix + " ")) {
+    markers.requestObservation = markers.requestObservation === null && !markers.settlement
+      && lastCompletedFillWorkerMilestone(markers) === "reservation_confirmed"
+      ? completedFillRequestObservations.find(value => line === completedFillRequestObservationPrefix + " " + value) ?? "unknown"
+      : "unknown"
+    return
+  }
+  if (line === completedFillAttachmentCapturePrefix || line.startsWith(completedFillAttachmentCapturePrefix + " ")) {
+    markers.attachmentCapture = markers.attachmentCapture === null && !markers.settlement
+      && lastCompletedFillWorkerMilestone(markers) === "reservation_confirmed"
+      ? completedFillAttachmentCaptures.find(value => line === completedFillAttachmentCapturePrefix + " " + value) ?? "unknown"
+      : "unknown"
     return
   }
 
@@ -393,6 +415,17 @@ function captureCompletedFillMarker(markers: CompletedFillMarkers, line: string,
 
 function lastCompletedFillWorkerMilestone(markers: CompletedFillMarkers) {
   return markers.workerMilestoneInvalid ? "unknown" : completedFillWorkerMilestones[markers.workerMilestoneCount - 1] ?? "unknown"
+}
+
+function completedFillPreArmRequestDiagnostic(markers: CompletedFillMarkers, persisted: CompletedFillPreArmBoundary): string {
+  if (!persisted.startsWith("reserved_without_arm_attempt_") || lastCompletedFillWorkerMilestone(markers) !== "reservation_confirmed"
+    || markers.settlement?.state !== "submission_uncertain" || markers.settlement.count !== 1) {
+    return "_request_boundary_unknown_attachment_capture_unknown"
+  }
+  const observation = markers.requestObservation
+  // Only the exact DB read can distinguish an attempted arm from one that committed.
+  const request = observation === "arm_attempted" ? "arm_attempted_without_commit" : observation ?? "unknown"
+  return "_request_boundary_" + request + "_attachment_capture_" + (markers.attachmentCapture ?? "unknown")
 }
 
 function allowedCompletedFillPhases(expected: ExpectedCompletedFillMarker): readonly CompletedFillPhase[] {
@@ -654,6 +687,43 @@ describe("completed Fill fixture marker diagnostics", () => {
       expect(lastCompletedFillWorkerMilestone(observe(lines))).toBe("unknown")
     }
     expect(lastCompletedFillWorkerMilestone(observe([], [claim]))).toBe("unknown")
+  })
+
+  it.each([
+    ["no_matching_request", "no_matching_request"],
+    ["request_seen_without_arm", "request_seen_without_arm"],
+    ["arm_attempted", "arm_attempted_without_commit"],
+  ] as const)("combines the settled %s observation with exact missing-arm proof", (observation, expected) => {
+    const prefix = completedFillWorkerMilestones.slice(0, -1).map(stage => completedFillWorkerMilestonePrefix + " " + stage)
+    const settled = completedFillSettlementPrefix + " submission_uncertain"
+    const markers = observe([...prefix, completedFillAttachmentCapturePrefix + " attachment_unavailable",
+      completedFillRequestObservationPrefix + " " + observation, settled])
+    expect(lastCompletedFillWorkerMilestone(markers)).toBe("reservation_confirmed")
+    expect(completedFillPreArmRequestDiagnostic(markers, "reserved_without_arm_attempt_failed_browser_manual"))
+      .toBe("_request_boundary_" + expected + "_attachment_capture_attachment_unavailable")
+    for (const persisted of ["armed_without_marker", "claim_without_reservation", "unknown"] as const) {
+      expect(completedFillPreArmRequestDiagnostic(markers, persisted)).toBe("_request_boundary_unknown_attachment_capture_unknown")
+    }
+  })
+
+  it("fails closed on premature, duplicate, malformed and late request or attachment observations", () => {
+    const prefix = completedFillWorkerMilestones.slice(0, -1).map(stage => completedFillWorkerMilestonePrefix + " " + stage)
+    const settled = completedFillSettlementPrefix + " submission_uncertain"
+    const request = completedFillRequestObservationPrefix + " arm_attempted"
+    const capture = completedFillAttachmentCapturePrefix + " bound"
+    const unknown = "_request_boundary_unknown_attachment_capture_unknown"
+    const persisted = "reserved_without_arm_attempt_failed_browser_manual"
+    for (const lines of [
+      [request, capture, ...prefix, settled],
+      [...prefix, request, request, capture, capture, settled],
+      [...prefix, completedFillRequestObservationPrefix + " private", completedFillAttachmentCapturePrefix + " private", settled],
+      [...prefix, request, capture, settled, request, capture],
+      [...prefix, settled, request, capture],
+      [...prefix, request, capture, settled, settled],
+    ]) {
+      expect(completedFillPreArmRequestDiagnostic(observe(lines), persisted)).toBe(unknown)
+    }
+    expect(completedFillPreArmRequestDiagnostic(observe([...prefix, settled], [request, capture]), persisted)).toBe(unknown)
   })
 
   it.each(completedFillSettlements)("classifies the closed early %s disposition", state => {
@@ -3698,7 +3768,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (cleanupFailed) throw new Error(failure ? failure.message + "_cleanup_unconfirmed" : "completed_fill_integration_cleanup_unconfirmed")
     }
     if (failure && earlyPreArmWitness) {
-      failure.message += "_" + await readCompletedFillPreArmBoundary(observer, order, earlyPreArmWitness)
+      const persisted = await readCompletedFillPreArmBoundary(observer, order, earlyPreArmWitness)
+      failure.message += "_" + persisted + completedFillPreArmRequestDiagnostic(earlyPreArmWitness.workerMarkers, persisted)
     }
     if (failure) throw failure
   }

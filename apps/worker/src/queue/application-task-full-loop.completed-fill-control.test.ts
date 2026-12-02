@@ -215,6 +215,31 @@ describe("bounded one-shot controller commands on the parent pipe", () => {
       marker("claim_confirmed"), settledMarker("submission_uncertain")])
   })
 
+  it("relays at most two allowlisted request and attachment observations without granting release", async () => {
+    const test = await fixture()
+    test.parent.send(arm("stop-first"))
+    await test.ready.promise
+
+    test.observeMilestone("private data")
+    test.fromController("COMPLETED_FILL_REQUEST_OBSERVATION arm_attempted")
+    test.fromController("REVIEWED_MULTIPART_CAPTURE private data")
+    for (const stage of ["request_seen_without_arm", "arm_attempted", "no_matching_request"]) test.observeMilestone(stage)
+    for (const status of ["attachment_unavailable", "length_mismatch", "bound"]) {
+      test.fromController(`REVIEWED_MULTIPART_CAPTURE ${status}`)
+    }
+    test.parent.send(release(armedStop))
+    expect(test.controller.release).not.toHaveBeenCalled()
+    test.settlement.resolve({ state: "submission_uncertain", written: true })
+    await test.terminal.promise
+    test.observeMilestone("no_matching_request")
+    test.fromController("REVIEWED_MULTIPART_CAPTURE attachment_mismatch")
+    expect(test.report.mock.calls.flat()).toEqual([readyMarker,
+      "COMPLETED_FILL_REQUEST_OBSERVATION request_seen_without_arm", "COMPLETED_FILL_REQUEST_OBSERVATION arm_attempted",
+      "REVIEWED_MULTIPART_CAPTURE attachment_unavailable", "REVIEWED_MULTIPART_CAPTURE length_mismatch",
+      settledMarker("submission_uncertain")])
+    await expect(test.control.close()).resolves.toBe("closed")
+  })
+
   it("discards malformed, foreign, duplicated, extended and oversized commands before selecting the intent", async () => {
     const test = await fixture(), { parent } = test
     const send = (value: unknown) => parent.send("arm-completed-fill-stop " + JSON.stringify(value))

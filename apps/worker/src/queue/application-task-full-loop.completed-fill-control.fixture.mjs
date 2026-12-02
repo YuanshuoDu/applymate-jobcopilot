@@ -13,8 +13,12 @@ const ARM = "arm-completed-fill-stop "
 const RELEASE = "release-completed-fill-stop "
 const ABORTED = "COMPLETED_FILL_CONTROLLER_ABORTED"
 const COORDINATES = ["userId", "sessionId", "jobId", "applicationTaskId", "fillTurnId", "approvalId", "rootTaskId"]
-const TRANSPORT = new Set(["REVIEWED_MULTIPART_CAPTURE bound", "REVIEWED_MULTIPART_START_ACKNOWLEDGED",
+const ATTACHMENT_CAPTURES = new Set(["REVIEWED_MULTIPART_CAPTURE bound", "REVIEWED_MULTIPART_CAPTURE attachment_unavailable",
+  "REVIEWED_MULTIPART_CAPTURE headers_unavailable", "REVIEWED_MULTIPART_CAPTURE attachment_mismatch",
+  "REVIEWED_MULTIPART_CAPTURE first_name_mismatch", "REVIEWED_MULTIPART_CAPTURE length_mismatch"])
+const TRANSPORT = new Set(["REVIEWED_MULTIPART_START_ACKNOWLEDGED",
   "REVIEWED_MULTIPART_RECEIPT_OBSERVING", "REVIEWED_MULTIPART_RECEIPT_VERIFIED"])
+const REQUEST_OBSERVATIONS = new Set(["no_matching_request", "request_seen_without_arm", "arm_attempted"])
 const WORKER_MILESTONES = new Set(["claim_confirmed", "binding_and_queue_checked", "materials_loaded", "policy_allowed",
   "context_ready", "browser_entered", "transport_ready", "reservation_confirmed", "arm_committed"])
 const SETTLEMENTS = new Set(["stopped", "submitted", "submission_uncertain", "pre_claim_unavailable",
@@ -116,16 +120,25 @@ export async function createCompletedFillStopFixtureControl({ queue, environment
       if (stopping) return
       const phases = order === "stop-first" ? [COMPLETED_FILL_STOP_FIRST_ARMED]
         : [COMPLETED_FILL_GRANT_FIRST_ARMED, COMPLETED_FILL_GRANT_FIRST_ACK_HELD]
-      let nextPhase = 0, workerMilestones = 0
+      let nextPhase = 0, workerMilestones = 0, requestObservations = 0, attachmentCaptures = 0
       controller = createGuardedCompletedFillFixtureController({ queue, order, coordinates, ca, socketPath, observeMilestone(milestone) {
-        // Keep one extra known line so the receiver can detect a duplicate instead of trusting a truncated trace.
-        if (!ready || settled || aborted || stopping || !WORKER_MILESTONES.has(milestone)
-          || workerMilestones > WORKER_MILESTONES.size) return
+        if (!ready || settled || aborted || stopping) return
+        // Preserve one duplicate so the reader can reject ambiguous evidence.
+        if (REQUEST_OBSERVATIONS.has(milestone)) {
+          if (requestObservations >= 2) return
+          requestObservations += 1
+          return report(`COMPLETED_FILL_REQUEST_OBSERVATION ${milestone}`)
+        }
+        if (!WORKER_MILESTONES.has(milestone) || workerMilestones > WORKER_MILESTONES.size) return
         workerMilestones += 1
         return report(`COMPLETED_FILL_WORKER_MILESTONE ${milestone}`)
       }, report(marker) {
         if (!ready || settled || aborted || stopping) return
-        if (TRANSPORT.has(marker)) report(marker)
+        if (ATTACHMENT_CAPTURES.has(marker)) {
+          if (attachmentCaptures >= 2) return
+          attachmentCaptures += 1
+          report(marker)
+        } else if (TRANSPORT.has(marker)) report(marker)
         else if (!pendingPhase && nextPhase < phases.length && marker === phases[nextPhase]) {
           nextPhase += 1
           pendingPhase = marker

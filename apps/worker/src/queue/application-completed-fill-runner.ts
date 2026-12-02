@@ -18,10 +18,12 @@ import { evaluateUnattendedApplyControl } from "./unattended-apply-control.js"
 
 export type CompletedFillWorkerMilestone = "claim_confirmed" | "binding_and_queue_checked" | "materials_loaded" | "policy_allowed"
   | "context_ready" | "browser_entered" | "transport_ready" | "reservation_confirmed" | "arm_committed"
-export type CompletedFillMilestoneObserver = (milestone: CompletedFillWorkerMilestone) => void | PromiseLike<unknown>
+type CompletedFillRequestObservation = "no_matching_request" | "request_seen_without_arm" | "arm_attempted"
+type CompletedFillWorkerObservation = CompletedFillWorkerMilestone | CompletedFillRequestObservation
+export type CompletedFillMilestoneObserver = (milestone: CompletedFillWorkerObservation) => void | PromiseLike<unknown>
 
 export function observeCompletedFillMilestone(
-  observer: CompletedFillMilestoneObserver | undefined, milestone: CompletedFillWorkerMilestone,
+  observer: CompletedFillMilestoneObserver | undefined, milestone: CompletedFillWorkerObservation,
 ): void {
   if (typeof observer !== "function") return
   queueMicrotask(() => {

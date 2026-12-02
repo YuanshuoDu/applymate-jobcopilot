@@ -88,7 +88,18 @@ export function createCompletedFillExecution(options: ExecutionOptions) {
           prepareTransport: prepareExactTransport, afterArmed, ...(observeMilestone ? { observeMilestone } : {}) })
       }
       if (!currentReadyContext()) return staleScope
-      return await settle(claim, result)
+      const disposition = await settle(claim, result)
+      const { state } = context
+      if (disposition.state === "submission_uncertain" && result.state === "uncertain" && !cancelled()
+        && !result.dispatchAcknowledged && !result.receiptVerified
+        && (state.submissionPageCloseConfirmed || state.submissionContextCloseConfirmed)) {
+        if (state.submissionCandidateSeen) {
+          observeCompletedFillMilestone(observeMilestone, state.submissionExecutionStartAttempted ? "arm_attempted" : "request_seen_without_arm")
+        } else if (!state.submissionExecutionStartAttempted) {
+          observeCompletedFillMilestone(observeMilestone, "no_matching_request")
+        }
+      }
+      return disposition
     } finally {
       preparation.dispose()
     }
