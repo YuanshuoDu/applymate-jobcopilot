@@ -167,9 +167,12 @@ export async function exactQueuePhase(client: pg.PoolClient, identity: Applicati
   const eventData = { applicationTaskId: identity.applicationTaskId, userId: identity.userId, jobId: identity.jobId,
     sessionId: identity.sessionId, fillTurnId: identity.fillTurnId, approvalId: identity.approvalId, receiptId: identity.approvalId,
     constraintHash: identity.constraintHash, workerTaskId }
+  const outboxData = { applicationTaskId: identity.applicationTaskId, userId: identity.userId, jobId: identity.jobId,
+    sessionId: identity.sessionId, fillTurnId: identity.fillTurnId, receiptId: identity.approvalId,
+    constraintHash: identity.constraintHash, workerTaskId }
   if (event?.actor !== "user" || event.body !== QUEUED_BODY || !sameWakeRowRecord(data, eventData)
     || row.id !== outboxId || row.topic !== "application.submit.dispatch" || row.aggregateId !== identity.sessionId || row.idempotencyKey !== key
-    || !body || !sameWakeRowRecord(body, { ...eventData, submitPayload: body.submitPayload })) return false
+    || !body || !sameWakeRowRecord(body, { ...outboxData, submitPayload: body.submitPayload })) return false
   const submit = readWakeObject(body.submitPayload), applyUrl = typeof job.url === "string" ? job.url : ""
   const allowed = ["applicationTaskId", "jobId", "userId", "applyUrl", "personaId", "resumePath", "operation", "sessionId", "fillTurnId", "receiptId", "constraintHash"]
   return body.workerTaskId === workerTaskId && !!submit && matchesApplyTaskSubmitPayload(submit, {
