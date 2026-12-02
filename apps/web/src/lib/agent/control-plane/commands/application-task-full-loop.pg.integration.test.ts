@@ -417,6 +417,13 @@ function lastCompletedFillWorkerMilestone(markers: CompletedFillMarkers) {
   return markers.workerMilestoneInvalid ? "unknown" : completedFillWorkerMilestones[markers.workerMilestoneCount - 1] ?? "unknown"
 }
 
+function requireBoundCompletedFillAttachment(lines: readonly string[]): void {
+  const captures = lines.filter(line => line === completedFillAttachmentCapturePrefix || line.startsWith(completedFillAttachmentCapturePrefix + " "))
+  if (captures.length !== 1 || captures[0] !== completedFillAttachmentCapturePrefix + " bound") {
+    throw new Error("completed_fill_fixture_attachment_binding_unconfirmed")
+  }
+}
+
 function completedFillPreArmRequestDiagnostic(markers: CompletedFillMarkers, persisted: CompletedFillPreArmBoundary): string {
   if (!persisted.startsWith("reserved_without_arm_attempt_") || lastCompletedFillWorkerMilestone(markers) !== "reservation_confirmed"
     || markers.settlement?.state !== "submission_uncertain" || markers.settlement.count !== 1) {
@@ -724,6 +731,15 @@ describe("completed Fill fixture marker diagnostics", () => {
       expect(completedFillPreArmRequestDiagnostic(observe(lines), persisted)).toBe(unknown)
     }
     expect(completedFillPreArmRequestDiagnostic(observe([...prefix, settled], [request, capture]), persisted)).toBe(unknown)
+  })
+
+  it("requires exactly one bound attachment capture for the protected result", () => {
+    const bound = completedFillAttachmentCapturePrefix + " bound"
+    const unavailable = completedFillAttachmentCapturePrefix + " attachment_unavailable"
+    expect(() => requireBoundCompletedFillAttachment(["WORKER_READY", bound])).not.toThrow()
+    for (const lines of [[], [unavailable], [bound, bound], [bound, unavailable], [bound, completedFillAttachmentCapturePrefix]]) {
+      expect(() => requireBoundCompletedFillAttachment(lines)).toThrow("completed_fill_fixture_attachment_binding_unconfirmed")
+    }
   })
 
   it.each(completedFillSettlements)("classifies the closed early %s disposition", state => {
@@ -3737,6 +3753,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           return stats
         },
         async readWorker() {
+          requireBoundCompletedFillAttachment(stagedWorker.lines)
           return {
             localStartAcknowledgements: stagedWorker.lines.filter(line => line === "REVIEWED_MULTIPART_START_ACKNOWLEDGED").length,
             tokenMatchedReceipts: stagedWorker.lines.filter(line => line === "REVIEWED_MULTIPART_RECEIPT_VERIFIED").length,
