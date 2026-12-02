@@ -1,7 +1,9 @@
 import { Pool } from "pg"
 import {
-  isNativeV3Witness, observeNativeV3ProbeModel, observeOwnerBuildQueries, ownerBuildFixtureControls, ownerBuildFixtureInput, restrictedOwnerBuildNominationPool,
+  isNativeV3Witness, observeNativeV3ProbeModel, observeOwnerBuildQueries, ownerBuildFixtureControls, ownerBuildFixtureInput,
+  ownerBuildProbePlan, ownerBuildProbePlanAccepted, restrictedOwnerBuildNominationPool,
 } from "./root-task-history-owner-build-v3-restart-mode.fixture.mjs"
+import { createOwnerBuildChildAdapter, ownerBuildV3PlanChildWait } from "./root-task-history-owner-build-v3-plan-child.fixture.mjs"
 
 const pgUrl = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 const redisUrl = "redis://127.0.0.1:6379/15"
@@ -54,7 +56,6 @@ const profile = {
 const parkQuestion = { question: "Which test option should remain parked?", choices: [{ label: "Keep parked", value: "park" }] }
 const done = { type: "completed", finishReason: "tool_calls" }
 const usage = { type: "usage", inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0.001 }
-
 function toolOutput(request, callId) {
   const part = request.messages.flatMap(message => message.content).findLast(value =>
     value.type === "tool_result" && value.toolUseId === callId)
@@ -62,7 +63,6 @@ function toolOutput(request, callId) {
   if (part.isError || typeof part.content !== "string") throw new Error("owner_build_source_tool_result_invalid")
   return JSON.parse(part.content)
 }
-
 async function* historySourceRoot(request) {
   const planId = "owner-build-source-plan", waitId = "owner-build-source-wait"
   const plan = toolOutput(request, planId)
@@ -97,31 +97,12 @@ async function* historySourceRoot(request) {
   yield { type: "text_delta", text: JSON.stringify({ schemaVersion: "agent-harness.v2.final", response: "The saved role was assessed." }) }
   yield { type: "completed", finishReason: "stop" }
 }
-
 function historySourceChild(input, task) {
-  if (input.mode !== "native-v3-a" || task.userId !== input.ownerId || task.sessionId !== input.sourceSessionId
-    || task.role !== "analyst" || task.taskType !== "job_analysis") throw new Error("owner_build_unexpected_child_model")
-  return { id: "owner-build-source-analyst", profile, async *stream(request) {
-    const callId = "owner-build-source-job", jobId = input.historyJobId
-    const observed = toolOutput(request, callId)
-    yield usage
-    if (observed === undefined) {
-      yield { type: "tool_call_completed", callId, name: "jobs.get", arguments: { jobId } }
-      yield done
-      return
-    }
-    const job = observed?.job
-    if (job?.id !== jobId || job.source !== "greenhouse") throw new Error("owner_build_source_job_unbound")
-    const evidence = { id: "read:job:" + jobId, kind: "job", ref: jobId, source: job.source }
-    yield { type: "text_delta", text: JSON.stringify({ schemaVersion: "agent-harness.v2.subagent.result", role: "analyst",
-      status: "completed", findings: [{ jobId, score: 8, evidenceIds: [evidence.id] }], evidence: [evidence], summary: "Assessed one saved role." }) }
-    yield { type: "completed", finishReason: "stop" }
-  } }
+  return createOwnerBuildChildAdapter(input, task, profile, usage)
 }
-
 function modelFactory(input, control, reads) {
   const observeProbe = observeNativeV3ProbeModel(input, marker)
-  let original
+  let original, probePlan, probeTaskId, probeNodeKey, planReplayed = false
   return ({ state }) => ({ adapter: {
     id: "owner-build-restart-fixture", profile,
     async *stream(request) {
@@ -146,16 +127,33 @@ function modelFactory(input, control, reads) {
         try {
           if (control.phase() !== "capture" || !reads.coverage || !reads.source) throw new Error("certified_read_missing")
           original = historyProjection(request)
+          if (input.mode === "native-v3-b") probePlan = ownerBuildProbePlan(historyFrames(request)[0])
         } catch { marker("OWNER_BUILD_CAPTURE_FAILED"); throw new Error("owner_build_capture_failed") }
         marker("OWNER_BUILD_CAPTURED")
         if (!await control.proceed) throw new Error("owner_build_fixture_shutdown")
-        yield { type: "tool_call_completed", callId: "owner-build-list", name: "agent.list", arguments: {} }
+        if (probePlan) yield { type: "tool_call_completed", callId: "owner-build-plan", name: "agent.plan", arguments: probePlan }
+        else yield { type: "tool_call_completed", callId: "owner-build-list", name: "agent.list", arguments: {} }
       } else {
-        if (probe) {
+        if (probe && !planReplayed) {
           try {
             if (control.phase() !== "replay" || reads.replay || historyProjection(request) !== original) throw new Error("replay_changed")
+            if (probePlan) {
+              const acceptedPlan = toolOutput(request, "owner-build-plan")
+              if (!ownerBuildProbePlanAccepted(acceptedPlan)) throw new Error("plan_receipt_invalid")
+              probeTaskId = acceptedPlan.nodes[0].taskId
+              probeNodeKey = acceptedPlan.nodes[0].key
+              marker("OWNER_BUILD_PLAN_ACCEPTED")
+              if (!await control.awaitPlanReplay()) throw new Error("owner_build_fixture_shutdown")
+              if (control.phase() !== "replay" || reads.replay || historyProjection(request) !== original) throw new Error("replay_changed")
+            }
           } catch { marker("OWNER_BUILD_REPLAY_FAILED"); throw new Error("owner_build_replay_failed") }
+          planReplayed = true
           marker("OWNER_BUILD_REPLAYED")
+        }
+        if (probe && probePlan) {
+          if (typeof probeTaskId !== "string" || typeof probeNodeKey !== "string") throw new Error("owner_build_plan_task_missing")
+          yield* ownerBuildV3PlanChildWait(input, probeTaskId, probeNodeKey, request, usage, marker)
+          return
         }
         yield { type: "tool_call_completed", callId: "owner-build-park", name: "agent.ask_user", arguments: parkQuestion }
       }
@@ -164,7 +162,6 @@ function modelFactory(input, control, reads) {
     },
   }, registry: {}, candidates: [] })
 }
-
 async function startRuntime(pool, input, control, readStats, storeBootstrap) {
   const [bootstrap, startup, runtime, child, commands, templates, execution, session] = await Promise.all([
     import("../../queue/production-bootstrap.ts"), import("../../queue/production-worker-runtime.ts"),
@@ -213,11 +210,10 @@ async function startRuntime(pool, input, control, readStats, storeBootstrap) {
   }
   return nominationPool
 }
-
 async function run(input) {
   const pool = new Pool({ connectionString: pgUrl, application_name: "owner-build-witness-" + process.pid,
     max: 8, connectionTimeoutMillis: 5_000 })
-  const control = ownerBuildFixtureControls(marker, input.mode === "native-v3-a", input.mode === "native-v3-b")
+  const control = ownerBuildFixtureControls(marker, input.mode === "native-v3-a", input.mode === "native-v3-b", input.mode === "native-v3-b")
   const reads = observeOwnerBuildQueries(pool, input.sourceSessionId, control.phase, isNativeV3Witness(input))
   let bootstrap, nominationPool
   try {

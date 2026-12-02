@@ -5,13 +5,42 @@ export function isNativeV3Witness(input) {
   return input.mode === "native-v3-a" || input.mode === "native-v3-b"
 }
 
+export function ownerBuildProbePlan(history) {
+  const turns = history?.turns, nodes = turns?.[0]?.nodes
+  const analysts = Array.isArray(nodes) ? nodes.filter(node => node?.taskKind === "analyst" && node.status === "completed") : []
+  const lesson = analysts[0]?.lesson, passed = lesson?.passedCriteria
+  const criterion = Array.isArray(passed) && passed.length === 1 ? passed[0] : undefined
+  const check = criterion?.check
+  if (history?.kind !== "root_task_history" || history.historical !== true || history.informationalOnly !== true
+    || history.advisoryOnly !== true || history.notCurrentEvidence !== true || !Array.isArray(turns) || turns.length !== 1
+    || !Array.isArray(nodes) || nodes.length !== 1 || analysts.length !== 1
+    || lesson?.ordinalScope !== "source_graph_local" || lesson.advisoryOnly !== true || lesson.notCurrentEvidence !== true
+    || lesson.nodeOrdinal !== 1 || !Array.isArray(lesson.criterionFailures) || lesson.criterionFailures.length !== 0
+    || Object.keys(criterion ?? {}).sort().join(",") !== "check,criterionOrdinal,status"
+    || criterion.criterionOrdinal !== 1 || criterion.status !== "passed"
+    || Object.keys(check ?? {}).sort().join(",") !== "kind,minimum,role" || check.role !== "analyst"
+    || check.kind !== "finding_count_gte" || check.minimum !== 1) throw new Error("owner_build_advisory_missing")
+  return { expectedRevision: 0, nodes: [{
+    key: "history-guided-analyst", templateId: "analyst", goal: "Create a fresh current assessment.",
+    successCriteria: ["Produce a new finding from current task input."], dependsOn: [],
+    verification: { schemaVersion: "agent-harness.v2.task-graph-verification.v1", role: "analyst",
+      criteria: [{ id: "history-guided-fresh-finding-count", check: { kind: check.kind, minimum: check.minimum } }] },
+  }] }
+}
+
+export function ownerBuildProbePlanAccepted(value) {
+  const nodes = value?.nodes, node = Array.isArray(nodes) && nodes.length === 1 ? nodes[0] : undefined
+  return value?.status === "accepted" && value.revision === 1
+    && node?.key === "history-guided-analyst" && typeof node.taskId === "string" && node.taskId.length > 0
+}
+
 export function ownerBuildFixtureInput(input) {
   if (!input || !["a", "b", "dispatch", "native-v3-a", "native-v3-b"].includes(input.mode)) {
     throw new Error("owner_build_fixture_input_invalid")
   }
   const expected = ["mode", "ownerId", "probeGoal", "sourceSessionId"]
   if (input.mode === "native-v3-a") expected.push("historyJobId")
-  if (input.mode === "native-v3-b") expected.push("probeSessionId", "coldSessionId")
+  if (input.mode === "native-v3-b") expected.push("probeSessionId", "probeJobId", "coldSessionId")
   if (Object.keys(input).sort().join(",") !== expected.sort().join(",")
     || !expected.every(key => {
       const value = input[key]
@@ -19,7 +48,8 @@ export function ownerBuildFixtureInput(input) {
     })
     || (input.mode === "native-v3-a" && !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(input.historyJobId))
     || (input.mode === "native-v3-b"
-      && new Set([input.sourceSessionId, input.probeSessionId, input.coldSessionId]).size !== 3)) {
+      && (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(input.probeJobId)
+        || new Set([input.sourceSessionId, input.probeSessionId, input.coldSessionId]).size !== 3))) {
     throw new Error("owner_build_fixture_input_invalid")
   }
   return input
@@ -55,15 +85,17 @@ export function restrictedOwnerBuildNominationPool(pgUrl, marker, nativeV3 = fal
   }
 }
 
-export function ownerBuildFixtureControls(marker, holdNomination = false, allowCold = false) {
-  let phase = "idle", release, releaseNomination
+export function ownerBuildFixtureControls(marker, holdNomination = false, allowCold = false, holdPlanReplay = false) {
+  let phase = "idle", release, releaseNomination, releasePlanReplay, waitingPlanReplay = false
   let waiting = holdNomination
   const proceed = new Promise(resolve => { release = resolve })
   const nomination = new Promise(resolve => { releaseNomination = resolve })
+  const planReplay = new Promise(resolve => { releasePlanReplay = resolve })
   const commands = createInterface({ input: process.stdin, crlfDelay: Infinity })
   const stopped = new Promise(resolve => commands.once("close", () => {
     release(false)
     releaseNomination(false)
+    releasePlanReplay(false)
     resolve()
   }))
   commands.on("line", line => {
@@ -79,6 +111,9 @@ export function ownerBuildFixtureControls(marker, holdNomination = false, allowC
     } else if (line === "release-nomination" && waiting) {
       waiting = false
       releaseNomination(true)
+    } else if (line === "resume-plan-replay" && holdPlanReplay && phase === "replay" && waitingPlanReplay) {
+      waitingPlanReplay = false
+      releasePlanReplay(true)
     } else if (line === "shutdown") commands.close()
     else {
       process.exitCode = 1
@@ -89,7 +124,9 @@ export function ownerBuildFixtureControls(marker, holdNomination = false, allowC
     if (waiting) marker("OWNER_BUILD_NOMINATION_HELD")
     return nomination
   } : undefined
-  return { stopped, proceed, beforeScan, phase: () => phase, close: () => commands.close() }
+  return { stopped, proceed, beforeScan, phase: () => phase,
+    awaitPlanReplay: () => { waitingPlanReplay = holdPlanReplay; return holdPlanReplay ? planReplay : Promise.resolve(false) },
+    close: () => commands.close() }
 }
 
 export function observeNativeV3ProbeModel(input, marker) {
