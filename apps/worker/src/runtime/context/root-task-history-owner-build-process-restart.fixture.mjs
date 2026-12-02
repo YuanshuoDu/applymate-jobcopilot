@@ -154,6 +154,7 @@ function modelFactory(input, control, reads) {
         }
         yield { type: "tool_call_completed", callId: "owner-build-park", name: "agent.ask_user", arguments: parkQuestion }
       }
+      yield { type: "usage", inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0.001 }
       yield done
     },
   }, registry: {}, candidates: [] })
