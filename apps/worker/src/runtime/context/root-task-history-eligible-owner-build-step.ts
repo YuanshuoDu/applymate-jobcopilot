@@ -210,7 +210,7 @@ async function work(client: Client, request: Request, requireCurrentIntent?: Roo
 async function runOwnerBuildStep(pool: Pick<pg.Pool, "connect">, scope: TenantScope,
   intent: RootTaskHistoryEligibleOwnerBuildIntent, semanticsVersion: RootTaskHistoryCoverageSemanticsVersion,
   requireCurrentIntent?: RootTaskHistoryEligibleOwnerBuildAdmission,
-  continueBootstrap?: RootTaskHistoryExplicitBootstrapContinuation): Promise<Outcome> {
+  continueBootstrap?: RootTaskHistoryExplicitBootstrapContinuation, confirmBeforeCommit?: () => Promise<void>): Promise<Outcome> {
   const request = capture(scope, intent, semanticsVersion)
   const client = await pool.connect()
   let commitSent = false, closed = false, discard = false
@@ -220,6 +220,7 @@ async function runOwnerBuildStep(pool: Pick<pg.Pool, "connect">, scope: TenantSc
     const tenant = await client.query<{ owner: string }>("SELECT set_config($1, $2, true) AS owner", ["app.user_id", request.owner.userId])
     if (tenant.rowCount !== 1 || tenant.rows.length !== 1 || tenant.rows[0]?.owner !== request.owner.userId) throw conflict()
     const result = await work(client, request, requireCurrentIntent, continueBootstrap)
+    if (confirmBeforeCommit !== undefined && result.status !== "unavailable") await confirmBeforeCommit()
     commitSent = result.status !== "unavailable"
     const command = commitSent ? "COMMIT" : "ROLLBACK"
     if ((await client.query(command)).command !== command) throw conflict()
@@ -240,6 +241,7 @@ export async function runRootTaskHistoryEligibleOwnerBuildStep(pool: Pick<pg.Poo
 /** The explicit Objective caller must already have selected the private coverage-3 lane. */
 export async function runExplicitObjectiveRootTaskHistoryEligibleOwnerBuildStep(pool: Pick<pg.Pool, "connect">, scope: TenantScope,
   intent: RootTaskHistoryEligibleOwnerBuildIntent, requireCurrentIntent?: RootTaskHistoryEligibleOwnerBuildAdmission,
-  continueBootstrap?: RootTaskHistoryExplicitBootstrapContinuation): Promise<Outcome> {
-  return runOwnerBuildStep(pool, scope, intent, EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, requireCurrentIntent, continueBootstrap)
+  continueBootstrap?: RootTaskHistoryExplicitBootstrapContinuation, confirmBeforeCommit?: () => Promise<void>): Promise<Outcome> {
+  return runOwnerBuildStep(pool, scope, intent, EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION,
+    requireCurrentIntent, continueBootstrap, confirmBeforeCommit)
 }
