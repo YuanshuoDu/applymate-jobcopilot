@@ -40,6 +40,7 @@ import {
 } from "../../queue/root-task-history-eligible-owner-build-intent.js"
 import {
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2,
   type RootTaskHistoryEligibleOwnerBuildJobData,
 } from "../../queue/root-task-history-eligible-owner-build-job.js"
 import { parseTaskGraphSnapshot, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId } from "../subagents/task-graph-snapshot.js"
@@ -1194,6 +1195,13 @@ function ownerBuildCheck(condition: unknown, predicate: string): asserts conditi
   if (!condition) throw new OwnerBuildWitnessError(predicate)
 }
 
+function sameV2OwnerBuildIntent(left: BuildWitnessRead, right: BuildWitnessRead): boolean {
+  return left.sessionId === right.sessionId && left.binding.id === right.binding.id
+    && left.binding.data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2
+    && right.binding.data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2
+    && canonicalJson(left.binding.data) === canonicalJson(right.binding.data)
+}
+
 function startOwnerBuildWitnessWorker(mode: "a" | "b", ownerId: string, sourceSessionId: string): BuildWitnessWorker {
   const env = {
     PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, CI: "true", NODE_ENV: "test",
@@ -1333,7 +1341,9 @@ async function ownerBuildIntent(observer: Pool, anchor: Pick<BuildWitnessAnchor,
     ownerBuildCheck(rows.length === 1 && rows[0]?.id.startsWith("agent-outbox-"), "exact_staged_request_missing")
     const observed = await readRootTaskHistoryEligibleOwnerBuildIntent(client, { userId: anchor.userId }, rows[0].id.slice("agent-outbox-".length))
     ownerBuildCheck(observed.status === "exact" && observed.sessionId === anchor.sessionId
-      && observed.binding.data.userId === anchor.userId, "exact_staged_binding_missing")
+      && observed.binding.data.userId === anchor.userId
+      && observed.binding.data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2
+      && observed.binding.data.sourceSessionId === anchor.sessionId, "exact_staged_v2_binding_missing")
     return observed
   })
 }
@@ -1526,7 +1536,7 @@ async function verifyOwnerBuildPublication(observer: Pool, queue: BuildWitnessQu
   ownerBuildCheck(publication.status === "published" && publication.jobId === binding.id, "relay_exact_publication_missing")
   const row = await ownerBuildIntent(observer, { ...scope, sessionId })
   const job = await queue.getJob(binding.id)
-  ownerBuildCheck(row.publication === "published" && row.binding.id === binding.id
+  ownerBuildCheck(row.publication === "published" && sameV2OwnerBuildIntent(row, intent)
     && job?.id === binding.id && job.name === binding.name && job.queueName === binding.queueName
     && canonicalJson(job.data) === canonicalJson(binding.data), "relay_ack_or_readback_changed")
   const duplicate = await publishRootTaskHistoryEligibleOwnerBuildIntent(observer, queue, scope, binding.id)
@@ -1651,8 +1661,10 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     ownerBuildCheck(bootstrap.publication === "pending" && bootstrap.binding.data.kind === "bootstrap"
       && bootstrap.binding.data.expectedConsentVersion === consent, "bootstrap_intent_unproved")
     const foreign = await publishRootTaskHistoryEligibleOwnerBuildIntent(observer, queue, otherScope, bootstrap.binding.id)
+    const foreignReadback = await ownerBuildIntent(observer, boot)
     ownerBuildCheck(foreign.status === "unavailable" && await queue.getJob(bootstrap.binding.id) === undefined
-      && (await ownerBuildIntent(observer, boot)).publication === "pending", "foreign_publication_was_admitted")
+      && foreignReadback.publication === "pending" && sameV2OwnerBuildIntent(foreignReadback, bootstrap),
+    "foreign_publication_was_admitted")
     jobIds.add(bootstrap.binding.id)
     await verifyOwnerBuildPublication(observer, queue, scope, bootstrap)
     await waitOwnerBuildCompleted(queue, bootstrap, workerA, "bootstrapped")
@@ -1694,9 +1706,10 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     await queue.resume()
     const ready = await waitOwnerBuildCompleted(queue, advance, workerB, "ready")
     const certificate = await exactOwnerBuildCertificate(observer, ownerId)
+    const resumedIntent = await ownerBuildIntent(observer, anchor)
     ownerBuildCheck(ready.attemptsStarted > parked.attemptsStarted && ready.timestamp === parked.timestamp && certificate.sourceGeneration === checkpoint.generation
       && BigInt(certificate.producerRevision) > BigInt(checkpoint.producerRevision)
-      && (await ownerBuildIntent(observer, anchor)).binding.id === advance.binding.id, "resume_checkpoint_unproved")
+      && sameV2OwnerBuildIntent(resumedIntent, advance), "resume_checkpoint_unproved")
 
     stage = "native_snapshot"
     buildWitnessCommand(workerB, "arm-probe")
@@ -1735,7 +1748,10 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
       await queue.resume()
       await waitForBuildLock(observer, workerB, blocker, queue, fenced.binding.id, "retired_anchor_blocked")
     })
-    await waitOwnerBuildCompleted(queue, fenced, workerB, "unavailable")
+    const retired = await waitOwnerBuildCompleted(queue, fenced, workerB, "unavailable")
+    ownerBuildCheck(retired.id === fenced.binding.id && retired.name === fenced.binding.name
+      && retired.queueName === fenced.binding.queueName && canonicalJson(retired.data) === canonicalJson(fenced.binding.data),
+    "retired_anchor_job_identity_changed")
     const unauthorized = await ownerBuildCheckpoint(observer, foreignId)
     ownerBuildCheck(unauthorized.generation === null && unauthorized.producerRevision === null
       && unauthorized.verifierRevision === null && !unauthorized.issued, "retired_anchor_created_build_state")
