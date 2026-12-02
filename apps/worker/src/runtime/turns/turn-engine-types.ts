@@ -220,6 +220,7 @@ export type TurnResumeState = {
   readonly toolCallCount: number
   readonly finalEvidenceRecoveryUsed?: boolean
   readonly taskGraphDenialProgress?: TaskGraphDenialProgress
+  readonly taskGraphRepairRecovery?: import("./task-graph-recovery-resume.js").TaskGraphRecoveryResume
   readonly inputThroughSequence: bigint
   readonly consumedInputIds: readonly string[]
   /** Latest validated same-Turn agenda receipt; private recovery input, never model context. */

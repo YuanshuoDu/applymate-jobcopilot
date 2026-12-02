@@ -2,12 +2,13 @@ import { parseCognitiveAgendaReceipt, COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgen
 import { parseModelCompletedReceipt } from "./model-completed-receipt.js"
 import { TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA } from "./task-graph-terminal-assessment.js"
 import { taskGraphDenialProgressFor } from "./task-graph-denial-progress.js"
+import { createTaskGraphRecoveryResume, type TaskGraphRecoveryResume } from "./task-graph-recovery-resume.js"
 import type { TaskGraphDenialProgress } from "./turn-execution-types.js"
 
 type Row = Record<string, unknown>
 type Scope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>
 type ResumeInput = Readonly<{ steps: readonly Row[]; items: readonly Row[]; events: readonly Row[]; scope: Scope }>
-type QualifyingDenial = Omit<TaskGraphDenialProgress, "count"> & { firstSequence: bigint; closeSequence: bigint }
+type QualifyingDenial = Omit<TaskGraphDenialProgress, "count"> & { firstSequence: bigint; closeSequence: bigint; feedback: string }
 export const TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE = "agent.plan.denial_checkpoint"
 const CHECKPOINT_EVENT = TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE
 const FEEDBACK_PREFIX = "TaskGraph required evidence is missing, invalid, failed, or unresolved; node and criterion fields are 1-based ordinals in the current TaskGraph. Replan or repair affected criteria before completing."
@@ -181,7 +182,7 @@ function qualifyingStep(input: ResumeInput, step: Row): QualifyingDenial | null 
   if (started.causationId !== agendaEvent.id || completed.causationId !== started.id || usageEvent.causationId !== completed.id
     || rejected.causationId !== marker.id || closed.causationId !== rejected.id) return null
   return { taskId: input.scope.rootTaskId, graphRevision: markerInfo.graphRevision, verificationDigest: markerInfo.verificationDigest,
-    inputThroughSequence: stepSequence, consumedInputIds: [...fence.consumedInputIds], firstSequence: agendaSeq!, closeSequence: closeSeq! }
+    inputThroughSequence: stepSequence, consumedInputIds: [...fence.consumedInputIds], firstSequence: agendaSeq!, closeSequence: closeSeq!, feedback: rejection.feedback }
 }
 
 function ambiguousStepRows(steps: readonly Row[]): boolean {
@@ -202,12 +203,17 @@ function ambiguousStepRows(steps: readonly Row[]): boolean {
 
 
 /** Restores only the trailing strictly closed ordinary TaskGraph denial streak. */
-export function restoreTaskGraphDenialProgress(input: ResumeInput): TaskGraphDenialProgress | undefined {
-  if (ambiguousStepRows(input.steps)) return undefined
+export function restoreTaskGraphDenialState(input: ResumeInput, objectiveRecovery = false): Readonly<{
+  progress?: TaskGraphDenialProgress
+  recovery?: TaskGraphRecoveryResume
+}> {
+  if (ambiguousStepRows(input.steps)) return {}
   let progress: TaskGraphDenialProgress | undefined
   let previousCloseSequence: bigint | undefined
+  let latest: { ordinal: number; feedback: string } | undefined
   const orderedSteps = [...input.steps].sort((left, right) => Number(left.ordinal) - Number(right.ordinal) || Number(left.attempt) - Number(right.attempt))
   for (const step of orderedSteps) {
+    latest = undefined
     const stepId = typeof step.id === "string" ? step.id : ""
     if (!stepId) { progress = undefined; previousCloseSequence = undefined; continue }
     const hasMarker = input.events.some(event => event.type === CHECKPOINT_EVENT && event.correlationId === stepId)
@@ -215,11 +221,15 @@ export function restoreTaskGraphDenialProgress(input: ResumeInput): TaskGraphDen
     const denial = qualifyingStep(input, step)
     if (!denial) { progress = undefined; previousCloseSequence = undefined; continue }
     if (previousCloseSequence !== undefined && denial.firstSequence <= previousCloseSequence) progress = undefined
+    else if (objectiveRecovery && step.attempt === 1) latest = { ordinal: Number(step.ordinal), feedback: denial.feedback }
     progress = taskGraphDenialProgressFor({ schemaVersion: TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, taskId: denial.taskId,
       graphRevision: denial.graphRevision, verificationDigest: denial.verificationDigest }, {
       taskGraphRevision: denial.graphRevision, inputThroughSequence: denial.inputThroughSequence, consumedInputIds: denial.consumedInputIds,
     }, progress)
     previousCloseSequence = denial.closeSequence
   }
-  return progress
+  const recovery = progress?.count === 1 && latest
+    ? createTaskGraphRecoveryResume({ scope: input.scope, deniedOrdinal: latest.ordinal, progress, feedback: latest.feedback })
+    : undefined
+  return { progress, recovery }
 }
