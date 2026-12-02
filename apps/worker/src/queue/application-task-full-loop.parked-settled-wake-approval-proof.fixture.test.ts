@@ -9,6 +9,7 @@ type Module = { createWakeApprovalProofCapture(ownerId: string, hint: unknown, v
 
 const OWNER = "full-loop-user-a"
 const SESSION = "session-a"
+const OUTBOX = "wake-a"
 const TURN = "turn-a"
 const ROOT = "root-a"
 const APP = "application-a"
@@ -56,12 +57,13 @@ function makeCapture() {
 }
 
 const load = () => vi.importActual<Module>("./application-task-full-loop.parked-settled-wake-approval-proof.fixture.mjs")
+const nominee = { id: OUTBOX, sessionId: SESSION, envelope }
 
 describe("parked settled approval proof snapshot", () => {
   it("uses only exact owner-scoped returned rows for the canonical pure wait and scope proofs", async () => {
     const { createWakeApprovalProofCapture } = await load()
     const fixture = makeCapture()
-    const snapshot = createWakeApprovalProofCapture(OWNER, { aggregateId: SESSION, payload: envelope }, fixture.validators)
+    const snapshot = createWakeApprovalProofCapture(OWNER, nominee, fixture.validators)
     for (const [sql, values, rows] of queries) snapshot.capture(sql, [...values], { rows: [...rows] })
     const proof = await snapshot.summarize(new Date("2026-12-02T00:00:00.000Z")) as Record<string, unknown>
     expect(proof).toEqual({ capture: "complete", headers: "match", approval: "approved", item: "exact",
@@ -70,24 +72,26 @@ describe("parked settled approval proof snapshot", () => {
     expect(fixture.scopeMatches).toHaveBeenCalledOnce()
     expect(JSON.stringify(proof)).not.toContain("must never appear")
     expect(JSON.stringify(proof)).not.toContain(HASH)
+    const legacyShape = createWakeApprovalProofCapture(OWNER, { aggregateId: SESSION, payload: envelope }, fixture.validators)
+    expect(await legacyShape.summarize(new Date())).toMatchObject({ capture: "incomplete", headers: "incomplete" })
   })
 
   it("marks missing, repeated, misbound and oversized observations incomplete or ambiguous", async () => {
     const { createWakeApprovalProofCapture } = await load()
     const missingFixture = makeCapture()
-    const missing = createWakeApprovalProofCapture(OWNER, { aggregateId: SESSION, payload: envelope }, missingFixture.validators)
+    const missing = createWakeApprovalProofCapture(OWNER, nominee, missingFixture.validators)
     missing.capture(queries[0][0], ["foreign-session", OWNER], { rows: [...queries[0][2]] })
     expect(await missing.summarize(new Date())).toMatchObject({ capture: "incomplete", headers: "incomplete", wait: "incomplete", scope: "incomplete" })
     expect(missingFixture.exactApprovedFillWait).not.toHaveBeenCalled()
 
     const duplicateFixture = makeCapture()
-    const duplicate = createWakeApprovalProofCapture(OWNER, { aggregateId: SESSION, payload: envelope }, duplicateFixture.validators)
+    const duplicate = createWakeApprovalProofCapture(OWNER, nominee, duplicateFixture.validators)
     duplicate.capture(queries[7][0], [...queries[7][1]], { rows: [...queries[7][2]] })
     duplicate.capture(queries[7][0], [...queries[7][1]], { rows: [...queries[7][2]] })
     expect(await duplicate.summarize(new Date())).toMatchObject({ capture: "incomplete", approval: "ambiguous", wait: "incomplete" })
 
     const oversizedFixture = makeCapture()
-    const oversized = createWakeApprovalProofCapture(OWNER, { aggregateId: SESSION, payload: envelope }, oversizedFixture.validators)
+    const oversized = createWakeApprovalProofCapture(OWNER, nominee, oversizedFixture.validators)
     oversized.capture(queries[8][0], [...queries[8][1]], { rows: Array.from({ length: 6 }, (_, index) => ({ id: "e-" + index })) })
     expect(await oversized.summarize(new Date())).toMatchObject({ capture: "incomplete", events: "ambiguous" })
   })
@@ -96,7 +100,7 @@ describe("parked settled approval proof snapshot", () => {
     const { createWakeApprovalProofCapture } = await load()
     const fixture = makeCapture()
     fixture.exactApprovedFillWait.mockReturnValue(false)
-    const snapshot = createWakeApprovalProofCapture(OWNER, { aggregateId: SESSION, payload: envelope }, fixture.validators)
+    const snapshot = createWakeApprovalProofCapture(OWNER, nominee, fixture.validators)
     for (const [sql, values, rows] of queries) {
       let captured = [...rows]
       if (sql === queries[7][0]) captured = [{ ...(rows[0] as Record<string, unknown>), status: "consumed" }]

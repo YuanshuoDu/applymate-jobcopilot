@@ -31,6 +31,39 @@ const GENERIC_FALLBACK_SQL = `SELECT wake."id",wake."aggregateId",wake."payload"
   WHERE wake."id"=$1 AND wake."topic"=$2 AND wake."aggregateId"=$3 FOR UPDATE OF wake`
 const SET_CONFIG_SQL = "SELECT set_config($1,$2,true)"
 const SESSION_PROOF_SQL = 'SELECT "id","userId","status" FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2 FOR UPDATE'
+const TURN_PROOF_SQL = 'SELECT turn."id",turn."source",turn."executionMode",turn."input",turn."status",turn."revision" FROM "agent_turns" AS turn WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 FOR UPDATE'
+const ROOT_PROOF_SQL = 'SELECT root."id",root."status" FROM "sub_agent_tasks" AS root WHERE root."id"=$1 AND root."sessionId"=$2 AND root."turnId"=$3 AND turn."userId"=$4 FOR UPDATE OF root'
+const FILLER_PROOF_SQL = 'SELECT filler."id",filler."attemptCount" FROM "sub_agent_tasks" AS filler WHERE filler."sessionId"=$1 AND filler."turnId"=$2 AND turn."userId"=$4 LIMIT 2 FOR UPDATE OF filler'
+const APPLICATION_PROOF_SQL = 'SELECT "id","userId","jobId","sessionId","fillTurnId","fillTurnSessionId","fillTurnUserId" FROM "application_tasks" WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "fillTurnId"=$4 AND "fillTurnSessionId"=$3 AND "fillTurnUserId"=$2 FOR UPDATE'
+const JOB_PROOF_SQL = 'SELECT "id","userId","url","status","workflowState","appliedAt" FROM "Job" WHERE "id"=$1 AND "userId"=$2 FOR UPDATE'
+const ITEM_PROOF_SQL = 'SELECT "id","sessionId","turnId","taskId","stepId","type","status","revision","content" FROM "agent_items" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 FOR UPDATE'
+const APPROVAL_PROOF_SQL = 'SELECT "id","userId","sessionId","turnId","taskId","jobId","type","status","title","body","impact","payload","resourceHash","materialHash","answersHash","scopeHash","nonceHash","revision","expiresAt","decidedAt","consumedAt" FROM "agent_approvals" WHERE "id"=$1 FOR UPDATE'
+const EVENT_PROOF_SQL = `SELECT "id","sessionId","turnId","itemId","taskId","sequence"::text AS "sequence","type",
+  "actor","correlationId","causationId","idempotencyKey","payload" FROM "agent_events"
+  WHERE "sessionId"=$1 AND "turnId"=$2 AND ("type" IN ('approval.requested','approval.resolved','turn.wakeup','turn.resumed')
+    OR "id"=(SELECT "id" FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "type"='approval.receipt_rotated'
+      AND ("correlationId"=$3 OR "payload"->>'approvalId'=$3) ORDER BY "sequence" DESC LIMIT 1)) LIMIT 5 FOR SHARE`
+const ATTEMPT_READ_SQL = 'SELECT "id","userId","jobId","receiptId","constraintHash","artifactHash","state" FROM "submission_attempt" WHERE "receiptId"=$1 LIMIT 2 FOR SHARE'
+const PROOF_ROWS: Array<readonly [string, unknown[], unknown[]]> = [
+  [SESSION_PROOF_SQL, [SESSION, OWNER], [{ id: SESSION, userId: OWNER, status: "waiting_for_user" }]],
+  [TURN_PROOF_SQL, ["turn-a", SESSION, OWNER], [{ id: "turn-a", sessionId: SESSION, userId: OWNER, rootTaskId: "root-a" }]],
+  [ROOT_PROOF_SQL, ["root-a", SESSION, "turn-a", OWNER], [{ id: "root-a", sessionId: SESSION, turnId: "turn-a" }]],
+  [FILLER_PROOF_SQL, [SESSION, "turn-a", "root-a", OWNER], [{ id: "filler-a", sessionId: SESSION, turnId: "turn-a", rootTaskId: "root-a" }]],
+  [APPLICATION_PROOF_SQL, ["application-a", OWNER, SESSION, "turn-a"], [{ id: "application-a", userId: OWNER, jobId: "job-a",
+    sessionId: SESSION, fillTurnId: "turn-a", fillTurnSessionId: SESSION, fillTurnUserId: OWNER }]],
+  [JOB_PROOF_SQL, ["job-a", OWNER], [{ id: "job-a", userId: OWNER }]],
+  [ITEM_PROOF_SQL, ["agent-wait:approval:application-fill:application-a:turn-a", SESSION, "turn-a"], [{
+    id: "agent-wait:approval:application-fill:application-a:turn-a", sessionId: SESSION, turnId: "turn-a",
+    taskId: null, stepId: null, type: "approval_request", status: "completed", revision: 1 }]],
+  [APPROVAL_PROOF_SQL, ["application-fill:application-a:turn-a"], [{ id: "application-fill:application-a:turn-a",
+    userId: OWNER, sessionId: SESSION, turnId: "turn-a", taskId: "application-a", jobId: "job-a", type: "submit_application",
+    status: "approved", scopeHash: "a".repeat(64), resourceHash: "b".repeat(64), materialHash: "c".repeat(64),
+    answersHash: "d".repeat(64), nonceHash: "e".repeat(64), revision: 1 }]],
+  [EVENT_PROOF_SQL, [SESSION, "turn-a", "application-fill:application-a:turn-a"], [
+    { id: "event-requested", type: "approval.requested" }, { id: "event-resolved", type: "approval.resolved" },
+    { id: "event-wakeup", type: "turn.wakeup" }]],
+  [ATTEMPT_READ_SQL, ["application-fill:application-a:turn-a"], []],
+]
 
 function hintRow(overrides: Record<string, unknown> = {}) {
   const waitId = "application-fill:application-a:turn-a"
@@ -56,6 +89,7 @@ function createFixture() {
   const connectReceivers: unknown[] = []
   const connectArgs: unknown[][] = []
   const queryFailures = new Map<string, Error>()
+  const queryRows = new Map<string, unknown[]>()
   let hintRows: unknown[] = [hintRow()]
   let updateRows = 1
   let commitCommand: string | undefined
@@ -71,6 +105,10 @@ function createFixture() {
     const promise = Promise.resolve().then(() => {
       const failure = queryFailures.get(sql)
       if (failure) throw failure
+      if (queryRows.has(sql)) {
+        const rows = queryRows.get(sql) ?? []
+        return queryResult({ rows, rowCount: rows.length })
+      }
       if (sql.replace(/\s+/g, " ").toLowerCase().startsWith('select wake."id",wake."aggregateid",wake."payload"')) {
         return queryResult({ rows: hintRows, rowCount: hintRows.length })
       }
@@ -102,7 +140,8 @@ function createFixture() {
   pool.connect = baseConnect as PoolLike["connect"]
   return {
     pool, client, calls, releases, releaseReceivers, connectReceivers, connectArgs, baseQuery, baseConnect,
-    queryFailures, setHintRows(rows: unknown[]) { hintRows = rows }, setUpdateRows(count: number) { updateRows = count },
+    queryFailures, setQueryRows(sql: string, rows: unknown[]) { queryRows.set(sql, rows) },
+    setHintRows(rows: unknown[]) { hintRows = rows }, setUpdateRows(count: number) { updateRows = count },
     setCommitCommand(command: string) { commitCommand = command },
     get lastConnectPromise() { return lastConnectPromise }, get lastQueryPromise() { return lastQueryPromise },
     get lastQueryValue() { return lastQueryValue },
@@ -205,7 +244,7 @@ describe("parked settled wake diagnostic observer", () => {
     }
   })
 
-  it("emits the cached proof only after the exact fenced processing error commits", async () => {
+  it("emits the complete cached proof only after the exact fenced processing error commits", async () => {
     const { observeParkedSettledWakeFailures } = await loadDiagnostic()
     const fixture = createFixture(), output: string[] = []
     const validators = {
@@ -222,10 +261,10 @@ describe("parked settled wake diagnostic observer", () => {
     const observer = observeParkedSettledWakeFailures(fixture.pool, OWNER, line => output.push(line), validators)
     const client = await fixture.pool.connect()
     await observeHint(client)
+    for (const [sql, , rows] of PROOF_ROWS) fixture.setQueryRows(sql, rows)
     await client.query("BEGIN")
     await client.query(SET_CONFIG_SQL, ["app.user_id", OWNER])
-    await client.query(SESSION_PROOF_SQL, [SESSION, OWNER])
-    await client.query(EVENT_LINEAGE_SQL, [SESSION, "turn-a"])
+    for (const [sql, values] of PROOF_ROWS) await client.query(sql, values)
     await client.query("ROLLBACK")
     await client.query("BEGIN")
     await client.query(SET_CONFIG_SQL, ["app.user_id", OWNER])
@@ -235,11 +274,19 @@ describe("parked settled wake diagnostic observer", () => {
     await new Promise(resolve => setImmediate(resolve))
     expect(output).toHaveLength(1)
     const marker = output[0]!.slice("PARKED_SETTLED_WAKE_DIAGNOSTIC ".length)
-    const diagnostic = JSON.parse(marker) as { proof?: Record<string, unknown> }
-    expect(diagnostic.proof).toMatchObject({ capture: "incomplete", headers: "incomplete", wait: "incomplete", scope: "incomplete" })
-    expect(JSON.stringify(diagnostic)).not.toContain(SESSION)
-    expect(validators.exactApprovedFillWait).not.toHaveBeenCalled()
-    expect(validators.scopeMatches).not.toHaveBeenCalled()
+    const diagnostic = JSON.parse(marker) as { category?: string; family?: string; phase?: string; proof?: Record<string, unknown> }
+    expect(diagnostic).toMatchObject({ category: "non_query", family: "none", phase: "reservation_waits" })
+    expect(diagnostic.proof).toMatchObject({ capture: "complete", headers: "match", approval: "approved",
+      item: "exact", events: "none", eventCount: 0, attempt: "none", wait: "match", scope: "match" })
+    const serialized = JSON.stringify(diagnostic)
+    for (const privateValue of [OWNER, SESSION, OUTBOX, "turn-a", "root-a", "application-a", "job-a",
+      "application-fill:application-a:turn-a"]) expect(serialized).not.toContain(privateValue)
+    expect(validators.exactApprovedFillWait).toHaveBeenCalledOnce()
+    expect(validators.scopeMatches).toHaveBeenCalledOnce()
+    expect(fixture.calls.filter(call => PROOF_ROWS.some(([sql]) => sql === call.sql)).map(call => [call.sql, call.values]))
+      .toEqual(PROOF_ROWS.map(([sql, values]) => [sql, values]))
+    expect(fixture.calls.filter(call => call.sql === ATTEMPT_READ_SQL)).toHaveLength(1)
+    expect(fixture.calls.every(call => call.receiver === client)).toBe(true)
     observer.close()
   })
 

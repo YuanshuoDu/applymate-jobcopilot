@@ -177,9 +177,10 @@ function eventState(states, rows) {
 
 /** Captures only already-returned rows from the exact nominated Worker invocation. */
 export function createWakeApprovalProofCapture(ownerId, hint, validators) {
-  const parsed = parseCandidate({ sessionId: hint?.aggregateId, envelope: hint?.payload }, validators)
-  const candidateBytes = captureSize(hint?.payload)
-  const candidate = { ownerId, sessionId: hint?.aggregateId, envelope: candidateBytes <= MAX_CANDIDATE_BYTES ? hint?.payload : null,
+  const nominee = hint && typeof hint.id === "string" && hint.id ? hint : null
+  const parsed = parseCandidate({ sessionId: nominee?.sessionId, envelope: nominee?.envelope }, validators)
+  const candidateBytes = captureSize(nominee?.envelope)
+  const candidate = { ownerId, sessionId: nominee?.sessionId, envelope: candidateBytes <= MAX_CANDIDATE_BYTES ? nominee?.envelope : null,
     payload: parsed.payload && candidateBytes <= MAX_CANDIDATE_BYTES ? parsed.payload : null, taskId: parsed.taskId }
   const states = Object.create(null), rows = Object.create(null)
   let bytes = candidateBytes <= MAX_CANDIDATE_BYTES ? candidateBytes : 0
