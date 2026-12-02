@@ -21,14 +21,38 @@ const resolved = {
   resolution: { waitKind: "approval", waitId: payload.approvalId, itemId, turnId: "fill", toolCallId, status: "approved", nextTurnRevision: 5, answerAvailable: false },
 }
 const waitingResult = { status: "waiting_for_approval", stepCount: 2, toolCallCount: 1, finalItemId: null, waitId: payload.approvalId }
-function fixture(options: { noSession?: boolean; noRoot?: boolean; turn?: Record<string, unknown>; wait?: unknown; rootResult?: unknown; leaseCount?: number | null } = {}) {
+function event(type: string, id: string, sequence: string, actor: string, item: string | null, causation: string | null,
+  key: string, payload: unknown, explicitCorrelation?: string) {
+  const body = payload as Record<string, unknown>
+  const approvalId = body.approvalId ?? body.waitId
+  return { id, sessionId: "session", turnId: "fill", itemId: item, taskId: "application", sequence, type, actor,
+    correlationId: explicitCorrelation ?? approvalId, causationId: causation, idempotencyKey: key, payload }
+}
+function lineageWait(currentHash: string, initialHash = currentHash, rotationHash?: string) {
+  const approvalId = payload.approvalId
+  const issued = event("approval.requested", "event-issued", "1", "orchestrator", null, null,
+    "approval:" + approvalId + ":requested", { approvalId, action: "submit_application", scopeHash: initialHash, revision: 3 })
+  const rotation = rotationHash ? event("approval.receipt_rotated", "event-rotation", "2", "system", itemId, null,
+    "approval:" + approvalId + ":receipt-rotated:" + rotationHash,
+    { approvalId: "[REDACTED]", scopeHash: rotationHash, revision: 3 }, approvalId) : null
+  const resolutionPayload = { waitKind: "approval", waitId: approvalId, itemId, turnId: "fill", toolCallId,
+    status: "approved", nextTurnRevision: 5, answerAvailable: false }
+  const resolutionEvent = event("approval.resolved", "event-resolved", "3", "user", itemId, itemId,
+    "agent-wait-command:decision-a", resolutionPayload)
+  return { ...resolved, content: { ...resolved.content, scopeHash: currentHash },
+    resolution: resolutionPayload, lineageIssued: issued, lineageRotation: rotation, lineageResolved: resolutionEvent }
+}
+function fixture(options: { noSession?: boolean; noRoot?: boolean; turn?: Record<string, unknown>; wait?: unknown; rootResult?: unknown;
+  leaseCount?: number | null; currentHash?: string; initialHash?: string; rotationHash?: string } = {}) {
+  const currentPayload = { ...payload, constraintHash: options.currentHash ?? payload.constraintHash }
+  const currentWait = lineageWait(currentPayload.constraintHash, options.initialHash ?? currentPayload.constraintHash, options.rotationHash)
   const turn = { status: "waiting_for_approval", revision: 5, leaseVersion: 4, completedAt: null, finalResponse: null, ...options.turn }
   const query = vi.fn(async (sql: string, _params?: unknown[]) => {
     if (sql.includes('FROM "agent_sessions" AS session')) return { rows: options.noSession ? [] : [{ id: "session" }] }
     if (sql.startsWith('SELECT "status","revision"')) return { rows: [turn] }
     if (sql.includes('SELECT "id","result" FROM "sub_agent_tasks"')) return { rows: options.noRoot ? [] : [{ id: "root",
       result: options.rootResult === undefined ? waitingResult : options.rootResult }] }
-    if (sql.includes('FROM "agent_approvals"')) return { rows: options.wait === null ? [] : [options.wait ?? resolved] }
+    if (sql.includes('FROM "agent_approvals"')) return { rows: options.wait === null ? [] : [options.wait ?? currentWait] }
     if (sql.includes('SELECT "id","taskId","ordinal"')) return { rows: [
       { id: "step-a", taskId: "root", ordinal: 0, attempt: 1, status: "completed", completedAt: decidedAt,
         inputThroughSequence: "1", inputTokens: 7, outputTokens: 2, estimatedCostUsd: "0.00100000" },
@@ -43,10 +67,10 @@ function fixture(options: { noSession?: boolean; noRoot?: boolean; turn?: Record
     throw new Error("Unexpected parked scope query")
   })
   const client = { query } as unknown as PoolClient
-  const lock = () => lockSettledFillResumeScope(client, payload)
+  const lock = () => lockSettledFillResumeScope(client, currentPayload)
   return { query, lock, claim: async () => {
     const scope = await lock()
-    return scope && claimParkedSettledFillResume(client, scope, payload)
+    return scope && claimParkedSettledFillResume(client, scope, currentPayload)
   } }
 }
 
@@ -65,6 +89,36 @@ describe("parked settled Fill claim", () => {
     expect(calls[3]?.[0]).toContain('pending."consumedByStepId" IS NULL')
     expect(calls.at(-1)?.[0]).toContain('turn."leaseStartedAt" IS NULL')
   })
+
+  it("admits the current hash authenticated by a canonical rotation while retaining the original issuance", async () => {
+    const currentHash = "b".repeat(64), initialHash = "a".repeat(64)
+    const test = fixture({ currentHash, initialHash, rotationHash: currentHash })
+    expect(await test.claim()).toMatchObject({ lease: { turnId: "fill" } })
+    const read = test.query.mock.calls.find(([sql]) => sql.includes('FROM "agent_approvals"'))?.[0] ?? ""
+    expect(read).toContain("approval.receipt_rotated")
+    expect(read.includes("issued.\"payload\"->>'scopeHash'=$9")).toBe(false)
+  })
+
+  it("does not claim when the current receipt is not the latest authenticated rotation", async () => {
+    const test = fixture({ currentHash: "b".repeat(64), initialHash: "a".repeat(64), rotationHash: "c".repeat(64) })
+    expect(await test.claim()).toBeNull()
+    expect(test.query.mock.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
+  })
+
+  it.each(["missing rotation", "cross-approval rotation", "post-decision rotation", "unredacted rotation payload"] as const)(
+    "does not claim on %s lineage", async fault => {
+      const currentHash = "b".repeat(64), initialHash = "a".repeat(64)
+      const wait = lineageWait(currentHash, initialHash, currentHash)
+      const rotationRow = wait.lineageRotation
+      if (fault === "missing rotation") wait.lineageRotation = null
+      else if (rotationRow && fault === "cross-approval rotation") wait.lineageRotation = { ...rotationRow, correlationId: "other-approval" }
+      else if (rotationRow && fault === "post-decision rotation") wait.lineageRotation = { ...rotationRow, sequence: "4" }
+      else if (rotationRow && fault === "unredacted rotation payload") wait.lineageRotation = { ...rotationRow,
+        payload: { approvalId: payload.approvalId, scopeHash: currentHash, revision: 3 } }
+      const test = fixture({ currentHash, initialHash, wait })
+      expect(await test.claim()).toBeNull()
+      expect(test.query.mock.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
+    })
 
   it.each([
     { noSession: true },

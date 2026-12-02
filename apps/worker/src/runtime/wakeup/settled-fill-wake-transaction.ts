@@ -63,8 +63,7 @@ async function proveCurrentHold(client: Client, payload: AgentTurnWakeupPayload,
   if (!app) throw unavailable()
   const job = await lockJob(client, userId, String(app.jobId))
   if (!job) throw unavailable()
-  const approvalId = expectedReviewedFillWait(taskId, payload.turnId).approvalId
-  const itemId = expectedReviewedFillWait(taskId, payload.turnId).itemId
+  const { approvalId, itemId } = expectedReviewedFillWait(taskId, payload.turnId)
   const itemResult = await client.query<Row>(`SELECT "id","sessionId","turnId","taskId","stepId","type","status","revision","content"
     FROM "agent_items" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 FOR UPDATE`, [itemId, payload.sessionId, payload.turnId])
   const item = itemResult.rows[0]
@@ -72,12 +71,14 @@ async function proveCurrentHold(client: Client, payload: AgentTurnWakeupPayload,
       "impact","payload","resourceHash","materialHash","answersHash","scopeHash","nonceHash","revision","expiresAt","decidedAt","consumedAt"
     FROM "agent_approvals" WHERE "id"=$1 FOR UPDATE`, [approvalId])
   const approval = approvalResult.rows[0]
+  if (!approval || !item) throw unavailable()
+  // The fifth row leaves room to detect unexpected wake history alongside the latest rotation.
   const events = await client.query<Row>(`SELECT "id","sessionId","turnId","itemId","taskId","sequence"::text AS "sequence","type",
       "actor","correlationId","causationId","idempotencyKey","payload" FROM "agent_events"
-    WHERE "sessionId"=$1 AND "turnId"=$2
-      AND "type" IN ('approval.requested','approval.resolved','turn.wakeup','turn.resumed') LIMIT 4 FOR SHARE`,
-  [payload.sessionId, payload.turnId])
-  if (!approval || !item) throw unavailable()
+    WHERE "sessionId"=$1 AND "turnId"=$2 AND ("type" IN ('approval.requested','approval.resolved','turn.wakeup','turn.resumed')
+      OR "id"=(SELECT "id" FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "type"='approval.receipt_rotated'
+        AND ("correlationId"=$3 OR "payload"->>'approvalId'=$3) ORDER BY "sequence" DESC LIMIT 1)) LIMIT 5 FOR SHARE`,
+  [payload.sessionId, payload.turnId, approvalId])
   const exactWait = await waitAndMaterialAreExact(client, payload, userId, String(app.jobId), taskId,
     String(t.rootTaskId), marker.sourceTurnId, approval, item, events.rows, app, job)
   if (!exactWait) throw unavailable()
