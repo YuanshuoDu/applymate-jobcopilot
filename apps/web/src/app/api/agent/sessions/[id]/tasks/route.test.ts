@@ -10,9 +10,12 @@ import {
   TASK_GRAPH_FAILED_BRANCH_RECONCILIATION_SCHEMA_VERSION,
   TASK_GRAPH_FAILED_BRANCH_REPAIR_RELATION_SCHEMA_VERSION,
   taskGraphFailedBranchReconciliationOperationKey,
+  taskGraphItemId,
   taskGraphLifecycleKey,
   taskGraphProposalKey,
 } from "@jobcopilot/agent-protocol/task-graph-failed-branch-reconciliation"
+
+import { itemDto } from "../../query-dto"
 
 const mocks = vi.hoisted(() => {
   const tenantContext = { userId: null as string | null }
@@ -80,17 +83,33 @@ function locationPlanItem(verificationVersion: 1 | 2, revision: number) {
   }
 }
 
-function publicLocationPlanDelta(item: ReturnType<typeof locationPlanItem>, sequence: number) {
+function pinnedLocationReplan() {
+  const prior = locationPlanItem(1, 5)
+  const current = locationPlanItem(2, 6)
+  // Worker snapshot order after appending the confirmed-location Scout and its Analyst.
+  const nodes = [...prior.content.nodes, ...current.content.nodes.map(node => ({
+    ...node, key: "confirmed-" + node.key, dependsOn: node.dependsOn.map(key => "confirmed-" + key),
+  }))]
+  return { ...current, id: taskGraphItemId(current.taskId, receiptCodecs),
+    content: { ...current.content, nodes, rootSuccessCriteria: ["Private Root goal", "Private Root criterion"] } }
+}
+
+type LocationPlanReadItem = Omit<ReturnType<typeof locationPlanItem>, "content"> & {
+  readonly content: { readonly nodes: readonly { readonly key: string; readonly taskId: string }[] }
+}
+
+function publicLocationPlanDelta(item: LocationPlanReadItem, sequence: number, nodeIndex = 0) {
+  const node = item.content.nodes[nodeIndex]!
   const source = {
     schemaVersion: AGENT_STREAM_SCHEMA_VERSION, id: `event-${sequence}`, type: "item.delta", actor: "worker",
-    sessionId: item.sessionId, turnId: item.turnId, itemId: item.id, taskId: item.content.nodes[0]!.taskId,
+    sessionId: item.sessionId, turnId: item.turnId, itemId: item.id, taskId: node.taskId,
     revision: item.revision, sequence: String(sequence),
   }
-  const payload = { kind: "lifecycle", event: { type: "task.started", nodeKey: "scout" }, revision: item.revision, item }
+  const payload = { kind: "lifecycle", event: { type: "task.started", nodeKey: node.key }, revision: item.revision, item }
   return { ...source, payload: redactStreamEventPayload(source.type, payload, source) }
 }
 
-function refreshLocationPlanItem(item: ReturnType<typeof locationPlanItem>) {
+function refreshLocationPlanItem(item: LocationPlanReadItem) {
   return { ...item, content: redactTaskGraphTimelineContent(item.type, item.content, redactStreamValue) }
 }
 
@@ -325,6 +344,103 @@ describe("agent task query API", () => {
     const legacyResponse = await GET(request(`?${legacy}`) as never, params)
     expect(await legacyResponse.json()).toMatchObject({ tasks: [], planLedger: null })
     expect(mocks.taskFindMany).toHaveBeenCalledTimes(2)
+  })
+
+  it("restores the same pinned location replan and all its history over the stream and identified GET", async () => {
+    const current = pinnedLocationReplan()
+    const original = { ...locationPlanItem(1, 5), id: current.id }
+    const originalSnapshot = JSON.stringify(current.content)
+    const initial = createTimelineState(current.sessionId)
+    const prior = timelineReducer(initial, { type: "hydrate", items: [refreshLocationPlanItem(original)] })
+
+    const delta = publicLocationPlanDelta(current, 10, 2)
+    const proposal = { ...delta, taskId: current.taskId }
+    const proposalPayload = redactStreamEventPayload(proposal.type, {
+      kind: "proposal", fingerprint: "fixture-proposal", receipt: { status: "accepted" },
+      revision: current.revision, item: current, content: current.content,
+    }, proposal)
+    const restored = itemDto({
+      ...current, createdAt: new Date(current.createdAt), updatedAt: new Date(current.updatedAt), startedAt: new Date(current.startedAt),
+    })
+    expect(delta.payload).toHaveProperty("item.content", restored.content)
+    expect(proposalPayload).toHaveProperty("item.content", restored.content)
+    expect(parseTaskGraphSnapshot(current.content)).toBeNull()
+    expect(parseTaskGraphSnapshot(restored.content)?.nodes.map(node => node.key)).toEqual(["scout", "analyst", "confirmed-scout", "confirmed-analyst"])
+    expect(JSON.stringify([proposalPayload, delta.payload, restored])).not.toMatch(/Private Root|rootSuccessCriteria|candidate-location|locations|dublin|verification/)
+
+    const live = timelineReducer(prior, { type: "event", event: delta })
+    const afterStaleEvent = timelineReducer(live, { type: "event", event: publicLocationPlanDelta(original, 11) })
+    const refresh = timelineReducer(initial, { type: "hydrate", items: [restored] })
+    const identity = { sessionId: current.sessionId, turnId: current.turnId, rootTaskId: current.taskId, graphItemId: current.id, revision: 6 }
+    expect(selectedTaskGraphIdentity(selectTimelineItems(live), current.sessionId, current.turnId)).toEqual(identity)
+    const query = currentPlanLookup(refresh)
+    const liveProposal = timelineReducer(prior, { type: "event", event: { ...proposal, payload: proposalPayload } })
+    expect(currentPlanLookup(liveProposal)).toBe(query)
+    expect(currentPlanLookup(afterStaleEvent)).toBe(query)
+    const ids = [current.taskId, ...current.content.nodes.map(node => node.taskId)]
+    expect(new URLSearchParams(query).getAll("taskId")).toEqual(ids)
+
+    mocks.graphFindFirst.mockResolvedValue(current)
+    const { GET } = await import("./route")
+    for (const [field, value] of [["graphRevision", "5"], ["rootTaskId", "foreign-root"]] as const) {
+      const wrong = new URLSearchParams(query)
+      wrong.set(field, value)
+      expect(await (await GET(request(`?${wrong}`) as never, params)).json()).toMatchObject({ tasks: [], planLedger: null })
+    }
+    const incomplete = new URLSearchParams(query)
+    incomplete.delete("taskId", ids[1])
+    expect(await (await GET(request(`?${incomplete}`) as never, params)).json()).toMatchObject({ tasks: [], planLedger: null })
+    mocks.sessionFindFirst.mockResolvedValueOnce(null)
+    expect((await GET(request(query) as never, params)).status).toBe(404)
+    expect(mocks.taskFindMany).not.toHaveBeenCalled()
+
+    const scope = { sessionId: identity.sessionId, turnId: identity.turnId, rootTaskId: identity.rootTaskId }
+    const rows = current.content.nodes.map(node => {
+      const role = node.templateId === "scout" ? "scout" : "analyst"
+      return { ...scope, id: node.taskId, parentTaskId: identity.rootTaskId, path: "0", confidence: null,
+        goal: node.goal, role, taskType: role, status: "completed", failureReason: null, attemptCount: 1,
+        result: locationPlanResult(role, node.verification.criteria[0]!.id),
+        createdAt: new Date(locationPlanAt), updatedAt: new Date(locationPlanAt) }
+    })
+    mocks.taskFindMany.mockResolvedValueOnce([{
+      ...rows[0]!, id: identity.rootTaskId, parentTaskId: null, role: "orchestrator", taskType: "root",
+      goal: "Review verified candidates", result: null,
+    }, ...rows])
+    const body = await (await GET(request(query) as never, params)).json()
+    expect(mocks.taskFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: { ...scope, id: { in: ids } } }))
+    expect(body.tasks.map((task: { id: string }) => task.id)).toEqual(ids)
+    expect(body.planLedger).toMatchObject({ identity, projection: { revision: 6, nodes: [
+      { key: "scout", status: "completed" }, { key: "analyst", status: "completed", dependencies: [{ key: "scout" }] },
+      { key: "confirmed-scout", status: "completed" },
+      { key: "confirmed-analyst", status: "completed", dependencies: [{ key: "confirmed-scout" }] },
+    ] } })
+    expect(body.planLedger.verificationSummary).toMatchObject({ schemaVersion: 2, nodes: [
+      { status: "passed", checks: [{ kind: "candidate_count_gte" }] },
+      { status: "passed", checks: [{ kind: "finding_count_gte" }] },
+      { status: "passed", checks: [{ kind: "candidate_location_in", status: "passed" }] },
+      { status: "passed", checks: [{ kind: "finding_count_gte" }] },
+    ] })
+    expect(JSON.stringify(body)).not.toMatch(/Private Root|rootSuccessCriteria|candidate-location|locations|dublin|criterionId|taskGraphVerificationReport/)
+    expect(JSON.stringify(current.content)).toBe(originalSnapshot)
+  })
+
+  it("fails closed across Workbench reads when a pinned location replan is malformed or mismatched", async () => {
+    const current = pinnedLocationReplan()
+    const invalid = { ...current, content: { ...current.content, rootSuccessCriteria: [" Untrimmed Root goal"] } }
+    const mismatched = publicLocationPlanDelta(current, 10, 2)
+    // Keep the lifecycle node in the payload while breaking its exact child identity.
+    const emitter = { ...mismatched, taskId: current.content.nodes[0]!.taskId }
+    const raw = { kind: "lifecycle", event: { type: "task.started", nodeKey: "confirmed-scout" }, revision: current.revision, item: current }
+    expect(redactStreamEventPayload(emitter.type, raw, emitter)).toHaveProperty("item.content", "[REDACTED]")
+    expect(refreshLocationPlanItem(invalid).content).toBeNull()
+    expect(publicLocationPlanDelta(invalid, 10, 2).payload).toHaveProperty("item.content", "[REDACTED]")
+
+    const refresh = timelineReducer(createTimelineState(current.sessionId), { type: "hydrate", items: [refreshLocationPlanItem(current)] })
+    const query = currentPlanLookup(refresh)
+    mocks.graphFindFirst.mockResolvedValueOnce(invalid)
+    const { GET } = await import("./route")
+    expect(await (await GET(request(query) as never, params)).json()).toMatchObject({ tasks: [], planLedger: null })
+    expect(mocks.taskFindMany).not.toHaveBeenCalled()
   })
 
   it.each([
