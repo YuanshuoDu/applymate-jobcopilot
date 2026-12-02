@@ -1,4 +1,14 @@
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
 import { beforeEach, describe, expect, it, vi } from "vitest"
+
+import { AgentApprovalLedgerCard } from "@/components/agent-workspace/v2/AgentApprovalLedgerCard"
+import { projectApprovalLedgerRow } from "@/components/agent-workspace/v2/approval-ledger-parser"
+import { createTimelineState, timelineReducer, type TimelineState } from "@/components/agent-workspace/v2/timeline-reducer"
+import { I18nProvider } from "@/lib/i18n"
+
+import { waitItemId } from "../broker/item-ids"
+import { redactStreamValue } from "./stream-redaction"
 
 import { createV2EventStream, parseAfterSequence, type AgentStreamRedis } from "./v2-event-stream"
 import { publicAgentEventId, publicIdempotencyKey, publicToolCallId, publicToolItemId } from "./public-tool-identity"
@@ -956,5 +966,130 @@ describe("V2 agent event stream", () => {
   it("parses Last-Event-ID as the durable reconnect cursor", () => {
     const result = parseAfterSequence(new Request("http://localhost/events", { headers: { "Last-Event-ID": "42" } }))
     expect(result).toBe(BigInt(42))
+  })
+})
+
+describe("durable broker approval decisions", () => {
+  const resolvedId = "approval_original"
+  const pendingId = "approval_other"
+  const pendingTurnId = "turn_other"
+  const sessionId = "session_1"
+  const first = approvalRequest(BigInt(1), resolvedId, "turn_1")
+  const other = approvalRequest(BigInt(2), pendingId, pendingTurnId)
+
+  function approvalRequest(sequence: bigint, approvalId: string, turnId: string) {
+    return {
+      ...event(sequence), turnId, itemId: null, type: "approval.requested", correlationId: approvalId,
+      payload: { approvalId, action: "review_application", scopeHash: "a".repeat(64), revision: 3 },
+    }
+  }
+
+  function approvalDecision(status: "approved" | "rejected") {
+    const itemId = waitItemId("approval", resolvedId)
+    return {
+      ...event(BigInt(3)), itemId, type: "approval.resolved", actor: "user", correlationId: resolvedId, causationId: itemId,
+      payload: {
+        waitKind: "approval", waitId: resolvedId, itemId, turnId: "turn_1", toolCallId: "approval_tool",
+        status, nextTurnRevision: 4, answerAvailable: false,
+      },
+    }
+  }
+
+  async function readFrames(database: ReturnType<typeof db>, afterSequence: bigint, count: number): Promise<unknown[]> {
+    const controller = new AbortController()
+    const reader = createV2EventStream(database as never, {
+      sessionId, afterSequence, signal: controller.signal, dbPollMs: 1, heartbeatMs: 60_000,
+      redisFactory: () => null, eventRedisFactory: () => null,
+    }).getReader()
+    const frames: unknown[] = []
+    try {
+      for (let index = 0; index < count; index += 1) {
+        const { done, value } = await reader.read()
+        const data = done ? undefined : new TextDecoder().decode(value).match(/^data: (.+)$/m)?.[1]
+        if (!data) throw new Error("Missing durable SSE data")
+        frames.push(JSON.parse(data) as unknown)
+      }
+      return frames
+    } finally {
+      controller.abort()
+      await reader.cancel()
+    }
+  }
+
+  function approvalHistory(rows: readonly (ReturnType<typeof approvalRequest> | ReturnType<typeof approvalDecision>)[]) {
+    const tail = rows.map(row => {
+      const projected = projectApprovalLedgerRow(row, sessionId, redactStreamValue)
+      if (!projected) throw new Error("Expected a valid history receipt")
+      return projected
+    })
+    return timelineReducer(createTimelineState(sessionId), { type: "hydrate", items: [], tail })
+  }
+
+  function decisionButtons(state: TimelineState): string[] {
+    const turn = {
+      sessionId, source: "user", goal: "", revision: 5, activeStepId: null, finalItemId: null,
+      createdAt: "", updatedAt: "", completedAt: null,
+    }
+    const card = createElement(AgentApprovalLedgerCard, {
+      sessionId, ledger: state.approvalLedger.projection, onAccepted: () => undefined,
+      turns: [{ ...turn, id: first.turnId, status: "in_progress" }, { ...turn, id: pendingTurnId, status: "waiting_for_approval" }],
+    })
+    const html = renderToStaticMarkup(createElement(I18nProvider, null, card))
+    return Array.from(html.matchAll(/<button[^>]*>/g), match => match[0])
+  }
+
+  it.each(["approved", "rejected"] as const)("closes the %s approval on live delivery and reconnect", async (status) => {
+    const resolved = approvalDecision(status)
+    const database = db([first, other, resolved])
+    const liveFrames = await readFrames(database, BigInt(0), 3)
+    const [replayed] = await readFrames(database, BigInt(2), 1)
+    expect(database.agentEvent.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { sessionId, sequence: { gt: BigInt(2) } },
+    }))
+    expect(replayed).toEqual(liveFrames[2])
+    expect(replayed).toMatchObject({ payload: {
+      ...resolved.payload, toolCallId: publicToolCallId(sessionId, resolved.turnId, resolved.payload.toolCallId),
+    } })
+
+    const pending = approvalHistory([first, other])
+    const initialButtons = decisionButtons(pending)
+    expect(initialButtons).toHaveLength(4)
+    expect(initialButtons.every(button => !button.includes("disabled"))).toBe(true)
+    const live = liveFrames.reduce<TimelineState>((state, frame) => timelineReducer(state, { type: "event", event: frame }), createTimelineState(sessionId))
+    const reconnected = timelineReducer(pending, { type: "event", event: replayed })
+    const history = approvalHistory([first, other, resolved])
+    for (const final of [live, reconnected]) {
+      expect(final.approvalLedger.projection).toEqual(history.approvalLedger.projection)
+      expect(final.approvalLedger.projection.approvals.map(approval => approval.status)).toEqual([status, "pending"])
+      expect(final.approvalLedger.projection.pendingActions).toMatchObject([{ approvalId: pendingId, turnId: pendingTurnId }])
+      const remainingButtons = decisionButtons(final)
+      expect(remainingButtons).toHaveLength(2)
+      expect(remainingButtons.every(button => !button.includes("disabled"))).toBe(true)
+    }
+  })
+
+  const resolved = approvalDecision("approved")
+  const privateAnswer = "fixture answer that must stay private"
+  it.each([
+    ["foreign Session", { ...resolved, sessionId: "session_other" }],
+    ["different Turn", { ...resolved, payload: { ...resolved.payload, turnId: pendingTurnId } }],
+    ["different Item", { ...resolved, itemId: "other_item" }],
+    ["noncanonical Wait Item", {
+      ...resolved, itemId: "other_item", causationId: "other_item", payload: { ...resolved.payload, itemId: "other_item" },
+    }],
+    ["different approval correlation", { ...resolved, correlationId: pendingId }],
+    ["different Wait causation", { ...resolved, causationId: waitItemId("approval", pendingId) }],
+    ["wrong actor", { ...resolved, actor: "system" }],
+    ["true availability", { ...resolved, payload: { ...resolved.payload, answerAvailable: true } }],
+    ["string availability", { ...resolved, payload: { ...resolved.payload, answerAvailable: "false" } }],
+    ["invalid revision", { ...resolved, payload: { ...resolved.payload, nextTurnRevision: 0 } }],
+    ["invalid raw tool-call ID", { ...resolved, payload: { ...resolved.payload, toolCallId: " " } }],
+    ["extra answer", { ...resolved, payload: { ...resolved.payload, answer: privateAnswer } }],
+  ] as const)("keeps %s in the ordinary redaction path", async (_case, row) => {
+    const [frame] = await readFrames(db([row]), BigInt(2), 1)
+    expect(frame).toMatchObject({ payload: { answerAvailable: "[REDACTED]" } })
+    expect(JSON.stringify(frame)).not.toContain(privateAnswer)
+    const pending = approvalHistory([first, other])
+    expect(timelineReducer(pending, { type: "event", event: frame }).approvalLedger).toBe(pending.approvalLedger)
   })
 })
