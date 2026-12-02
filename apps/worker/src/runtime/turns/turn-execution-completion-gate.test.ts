@@ -1179,6 +1179,54 @@ describe("TaskGraph terminal verification gate", () => {
     expect(invalidReportDecision.feedback).not.toContain("worker_claim")
   })
 
+
+  it.each(["missing", "duplicate", "wrong-target"] as const)("separates remaining checks from passed and %s repair receipts", async kind => {
+    const first = contract.criteria[0]!
+    const repaired = { id: "more-candidates", check: { kind: "candidate_count_gte", minimum: 2 } }
+    const remaining = { id: "more-evidence", check: { kind: "evidence_count_gte", minimum: 2 } }
+    const target = { ...node("scout", "original-scout"),
+      verification: { ...contract, criteria: [first, repaired, remaining] } }
+    const relation = { graphRootTaskId: "root-1", nodeKey: target.key, taskId: target.taskId, criterionIds: [repaired.id] }
+    const failure = storedResult("failed")
+    const originalTask = {
+      id: target.taskId, role: "scout", status: "failed", failureReason: "task_graph_verification_failed",
+      result: { ...failure, taskGraphVerificationReport: { ...failure.taskGraphVerificationReport, criteria: [
+        { ...report("passed").criteria[0]! },
+        ...[repaired.id, remaining.id].map(criterionId => ({ criterionId, status: "failed", reasonCode: "criterion_not_met" })),
+      ] } },
+    }
+    const makeReceipt = (key: string) => {
+      const current = { ...node(key, key + "-task", relation), verification: { ...contract, criteria: [repaired] } }
+      const result = storedResult("passed")
+      const receipt = { schemaVersion: "agent-harness.v2.task-graph-repair-receipt.v1", graphRootTaskId: "root-1",
+        targetNodeKey: target.key, targetTaskId: kind === "wrong-target" ? "wrong-task" : target.taskId,
+        criterionIds: relation.criterionIds, repairNodeKey: current.key, repairTaskId: current.taskId,
+        verifierVersion: TASK_GRAPH_VERIFIER_VERSION, evidenceDigest: digest }
+      return { current, task: { id: current.taskId, role: "scout", status: "completed", failureReason: null, result: {
+        ...result, taskGraphRepairReceipt: receipt, taskGraphVerificationReport: {
+          ...result.taskGraphVerificationReport, criteria: [{ ...report("passed").criteria[0]!, criterionId: repaired.id }],
+        },
+      } } }
+    }
+    const repairs = [makeReceipt("score-repair"), ...(kind === "duplicate" ? [makeReceipt("second-repair")] : [])]
+    const decision = await checkTaskGraphTerminalVerification(
+      graphClient([target, ...repairs.map(repair => repair.current)], [originalTask, ...repairs.map(repair => repair.task)]),
+      graphLease, "root-1",
+    )
+    expect(decision.ok).toBe(false)
+    if (decision.ok) throw new Error("expected an unresolved check")
+    expect(decision.feedback).toContain("issue=repair_receipt")
+    expect(decision.feedback).not.toContain("nodeOrdinal=1 criterionOrdinal=1")
+    if (kind === "missing") {
+      expect(decision.feedback).toContain("nodeOrdinal=1 criterionOrdinal=3 status=failed reasonCode=criterion_not_met repair=missing")
+      expect(decision.feedback).not.toContain("criterionOrdinal=2")
+      expect(decision[TASK_GRAPH_DENIAL_CHECKPOINT]).toBeDefined()
+    } else {
+      expect(decision.feedback).toContain("repair=invalid_receipt")
+      expect(decision.feedback).not.toContain("repair=missing")
+    }
+  })
+
   it("lets a later valid repair resolve a previously rejected repair without mutating its failed row", async () => {
     const target = node("scout", "task-scout"), relation = { graphRootTaskId: "root-1", nodeKey: target.key, taskId: target.taskId, criterionIds: ["candidate-present"] }
     const rejected = node("repair-first", "task-repair-first", relation), repair = node("repair-second", "task-repair-second", relation)

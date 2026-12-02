@@ -1,17 +1,24 @@
 import { describe, expect, it, vi } from "vitest"
+import type { PoolClient } from "pg"
 
 import { loadCanonicalTurnState } from "./canonical-turn-state.js"
 import { taskGraphDenialCheckpointReader } from "./canonical-turn-runtime-turn-setup.js"
 import { mergeTaskGraphCurrentObservation } from "./canonical-turn-task-graph-context.js"
 import { executionOwnerFence } from "./execution-owner.js"
-import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "./planning/task-graph-verification.js"
-import { TASK_GRAPH_RESULT_PROJECTION_SCHEMA, type TaskGraphCurrentNode } from "./subagents/task-graph-command-port.js"
+import {
+  evaluateTaskGraphVerification, TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION,
+  type TaskGraphVerificationContract,
+} from "./planning/task-graph-verification.js"
+import { TASK_GRAPH_RESULT_PROJECTION_SCHEMA, type TaskGraphCurrentNode, type TaskGraphCurrentState } from "./subagents/task-graph-command-port.js"
 import { ROLE_RESULT_SCHEMA } from "./subagents/role-results.js"
-import type { GraphTaskRow } from "./subagents/task-graph-pg-state.js"
+import { currentTaskGraph, loadTaskGraph, type GraphTaskRow } from "./subagents/task-graph-pg-state.js"
+import { TASK_GRAPH_FINAL_SUMMARY_BINDING } from "./subagents/task-graph-final-summary-binding.js"
 import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "./subagents/task-graph-pg-verification.js"
 import { TASK_GRAPH_SNAPSHOT_VERSION, type StoredTaskGraphNode } from "./subagents/task-graph-snapshot.js"
 import { tagTaskGraphRepairRecovery } from "./turns/completion-recovery-context.js"
 import { createTaskGraphDenialProgressTracker } from "./turns/task-graph-denial-progress.js"
+import { assertCompletionAllowed, checkTaskGraphTerminalVerification } from "./turns/turn-execution-completion-gate.js"
+import type { TurnEngineStep } from "./turns/turn-engine-types.js"
 import { prepareTurnExecutionModelRequest } from "./turns/turn-execution-model-step.js"
 import { READ_TASK_GRAPH_DENIAL_CHECKPOINT, TASK_GRAPH_DENIAL_CHECKPOINT, type TurnEngineCompletionGate } from "./turns/turn-execution-types.js"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT } from "@jobcopilot/agent-protocol"
@@ -891,7 +898,8 @@ describe("loadCanonicalTurnState", () => {
   describe("closed TaskGraph denial recovery", () => {
     const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1" }
     const feedbackLead = "TaskGraph required evidence is missing, invalid, failed, or unresolved; node and criterion fields are 1-based ordinals in the current TaskGraph. Replan or repair affected criteria before completing."
-    const makeDenial = (stepId: string, ordinal: number, offset: number, consumedInputIds: readonly string[] = ["input-3"], feedback = feedbackLead) => {
+    const makeDenial = (stepId: string, ordinal: number, offset: number, consumedInputIds: readonly string[] = ["input-3"],
+      feedback = feedbackLead, proofDigest = digest) => {
       const agenda = buildCognitiveActionAgenda({ schemaVersion: "agent-harness.v2", sessionId: scope.sessionId,
         turnId: scope.turnId, stepId, inputThroughSequence: 3n, consumedInputIds, taskGraphRevision: 4, canonicalJson: "{}", blocks: [] })
       const receipt = buildCognitiveAgendaReceipt({ sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId, stepId, inputThroughSequence: 3n,
@@ -923,7 +931,7 @@ describe("loadCanonicalTurnState", () => {
       const checkpoint = event(`${stepId}-checkpoint`, TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE,
         `task-graph-denial-checkpoint:${stepId}`, 8,
         { schemaVersion: TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, taskId: scope.rootTaskId, stepId,
-          graphRevision: 4, verificationDigest: digest }, summaryCompleted.id)
+          graphRevision: 4, verificationDigest: proofDigest }, summaryCompleted.id)
       const rejected = event(`${stepId}-rejected`, "final.rejected", `final-rejected:${stepId}`, 9,
         { code: "business_precondition_failed", blocker: "task_graph_verification_unverified",
           feedback,
@@ -1033,12 +1041,19 @@ describe("loadCanonicalTurnState", () => {
       cursor?: bigint
       consumedIds?: readonly string[]
       recoveryOrdinal?: number
+      graph?: TaskGraphCurrentState
+      partial?: {
+        liveFeedback: string
+        checkpoint: TaskGraphDenialCheckpoint
+        readGate: () => ReturnType<typeof checkTaskGraphTerminalVerification>
+      }
     } = {}) {
       const { revision = 4, activeRepair = false, uninterrupted = false, cursor = 3n, consumedIds = [] } = params
       const uninterruptedSnapshot = uninterrupted ? createTaskGraphDenialProgressTracker().replan(state.snapshot, "step-1",
-        tagTaskGraphRepairRecovery(denialFeedback(), 4), checkpoint,
+        params.partial?.liveFeedback ?? tagTaskGraphRepairRecovery(denialFeedback(), 4), params.partial?.checkpoint ?? checkpoint,
         { taskGraphRevision: 4, inputThroughSequence: 3n, consumedInputIds: ["input-3"] }) : state.snapshot
-      const snapshot = mergeTaskGraphCurrentObservation(uninterruptedSnapshot, { revision, nodes: activeRepair ? [source, repair] : [source] })
+      const snapshot = mergeTaskGraphCurrentObservation(uninterruptedSnapshot,
+        params.graph ?? { revision, nodes: activeRepair ? [source, repair] : [source] })
       const claimStore: InputClaimStore = { scope, withTransaction: work => work({
         getCheckpoint: async () => ({ inputThroughSequence: cursor, consumedInputIds: consumedIds }),
         claimInputs: async () => ({ inputs: [], newlyClaimedInputIds: [] }),
@@ -1049,6 +1064,7 @@ describe("loadCanonicalTurnState", () => {
       const current = params.current === undefined ? currentCheckpoint(revision, activeRepair) : params.current
       const checkCompletion = vi.fn(async () => {
         if (params.readUnavailable) throw new Error("Fixture verification reader unavailable")
+        if (params.partial) return params.partial.readGate()
         return { ok: false as const, blocker: "task_graph_verification_unverified", feedback: denialFeedback(activeRepair),
           ...(current ? { [TASK_GRAPH_DENIAL_CHECKPOINT]: current } : {}) }
       })
@@ -1064,6 +1080,178 @@ describe("loadCanonicalTurnState", () => {
         && part.text.includes("The current owner-read TaskGraph denial is advisory feedback")))
       return { request, guidance, checkCompletion }
     }
+
+
+    function partialRepairFixture() {
+      const finding = { id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } } as const
+      const score = { id: "minimum-score", check: { kind: "reported_score_gte", minimumScore: 8, minimumFindings: 1, aggregation: "all" } } as const
+      const grounding = { id: "evidence-depth", check: { kind: "evidence_count_gte", minimum: 2 } } as const
+      function analyst(key: string, criteria: TaskGraphVerificationContract["criteria"], repairId?: string): StoredTaskGraphNode {
+        return {
+          key, taskId: `${key}-task`, templateId: "analyst", goal: "Analyze current evidence", successCriteria: ["Return verified findings"],
+          dependsOn: [], depth: 1, verificationDisposition: "typed",
+          verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst", criteria },
+          ...(repairId ? { repairOf: { graphRootTaskId: scope.rootTaskId, nodeKey: "original-analyst",
+            taskId: "original-analyst-task", criterionIds: [repairId] } } : {}),
+        }
+      }
+      const original = analyst("original-analyst", [finding, score, grounding])
+      const completedRepair = analyst("completed-repair", [score], score.id)
+      const remainingRepair = analyst("remaining-repair", [grounding], grounding.id)
+      const duplicateRepair = analyst("duplicate-repair", [score], score.id)
+      function verified(node: StoredTaskGraphNode, reportedScore: number, extraEvidence: boolean, evidenceDigest = "a".repeat(64)): GraphTaskRow {
+        if (!node.verification) throw new Error("expected an Analyst verification contract")
+        const jobId = `fixture-${node.key}`
+        const evidence = [{ id: `read:job:${jobId}`, ref: jobId, kind: "job", source: "fixture" },
+          ...(extraEvidence ? [{ id: `read:persona:evidence-${node.key}`, ref: `evidence-${node.key}`, kind: "persona", source: "fixture" }] : [])]
+        const evidenceIds = evidence.map(item => item.id)
+        const findings = [{ jobId, score: reportedScore, evidenceIds }]
+        const result = { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed", findings, evidence, summary: "Fixture finding" }
+        const checked = evaluateTaskGraphVerification(node.verification, {
+          schemaVersion: TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, role: "analyst", findings, evidenceIds,
+        })
+        const report = { verifierVersion: TASK_GRAPH_VERIFIER_VERSION, ...checked, evidenceDigest, resultDigest: taskGraphResultDigest(result) }
+        const receipt = node.repairOf && checked.status === "passed" ? {
+          schemaVersion: "agent-harness.v2.task-graph-repair-receipt.v1", graphRootTaskId: scope.rootTaskId, targetNodeKey: original.key,
+          targetTaskId: original.taskId, criterionIds: node.repairOf.criterionIds, repairNodeKey: node.key, repairTaskId: node.taskId,
+          verifierVersion: TASK_GRAPH_VERIFIER_VERSION, evidenceDigest,
+        } : undefined
+        return { id: node.taskId, role: "analyst", taskType: "job_analysis", attemptCount: 1,
+          status: checked.status === "passed" ? "completed" : "failed",
+          failureReason: checked.status === "passed" ? null : "task_graph_verification_" + checked.status,
+          result: { structuredResult: result, taskGraphVerificationReport: report, ...(receipt ? { taskGraphRepairReceipt: receipt } : {}) },
+        }
+      }
+      const failed = verified(original, 7, false)
+      const terminalRepair = verified(completedRepair, 9, true)
+      const proof = verified(remainingRepair, 7, true)
+      const nodes = [original, completedRepair], tasks = [failed, terminalRepair]
+      function graphClient(graphNodes: StoredTaskGraphNode[], graphTasks: GraphTaskRow[], revision = 4) {
+        return { query: vi.fn(async (sql: string) => {
+          if (sql.includes('FROM "agent_items" AS item')) return { rows: [{ id: "graph-item", revision, createdAt: stepNow,
+            content: { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: graphNodes },
+            turnSource: "user", turnExecutionMode: "canonical_task_graph" }], rowCount: 1 }
+          if (sql.includes('FROM "sub_agent_tasks" AS task')) return { rows: graphTasks, rowCount: graphTasks.length }
+          if (sql.includes('FROM "agent_events" AS event')) return { rows: [], rowCount: 0 }
+          throw new Error("unexpected graph query")
+        }) } as unknown as PoolClient
+      }
+      const partial = graphClient(nodes, tasks)
+      const duplicate = graphClient([...nodes, duplicateRepair], [...tasks, verified(duplicateRepair, 9, true)])
+      const readGate = (client = partial) => checkTaskGraphTerminalVerification(client, lease, scope.rootTaskId, false, true)
+      const readGraph = async (client = partial) => currentTaskGraph(await loadTaskGraph(client, { ...scope, parentTaskId: scope.rootTaskId }, true))
+      const readChanged = () => readGate(graphClient(nodes, [failed, verified(completedRepair, 9, true, "b".repeat(64))]))
+      const readActive = () => readGraph(graphClient([...nodes, remainingRepair],
+        [...tasks, { ...proof, status: "queued", result: null }]))
+      const readSettled = () => readGate(graphClient([...nodes, remainingRepair], [...tasks, proof], 5))
+      return { readGate, readGraph, readChanged, readActive, readSettled,
+        readDuplicateGate: () => readGate(duplicate), readDuplicateGraph: () => readGraph(duplicate) }
+    }
+
+    it("carries only the remaining verified failure through the actual gate, live request, and restarted request", async () => {
+      const fixture = partialRepairFixture()
+      const decision = await fixture.readGate()
+      if (decision.ok) throw new Error("an unresolved criterion must deny completion")
+      expect(decision.feedback).toContain("issue=repair_receipt nodeOrdinal=1 criterionOrdinal=3")
+      expect(decision.feedback).not.toContain("criterionOrdinal=1")
+      expect(decision.feedback).not.toContain("criterionOrdinal=2")
+      const actual = decision[TASK_GRAPH_DENIAL_CHECKPOINT]
+      if (!actual) throw new Error("expected a closed current denial")
+      const writerAppend = vi.fn(async () => "gate-event")
+      const rejected = await assertCompletionAllowed({
+        identity: executionOwnerFence({ kind: "turn", lease, taskId: scope.rootTaskId }),
+        scope, completionGate: () => fixture.readGate(),
+      }, { append: writerAppend }, { id: "step-1", ordinal: 0 } as TurnEngineStep,
+      new AbortController().signal, () => stepNow, "Early final", true)
+      if (!rejected || !("feedback" in rejected)) throw new Error("expected a gate rejection")
+      expect(writerAppend).toHaveBeenNthCalledWith(1, TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE, "step-1", null,
+        { ...actual, stepId: "step-1" }, "task-graph-denial-checkpoint:step-1")
+      expect(writerAppend).toHaveBeenNthCalledWith(2, "final.rejected", "step-1", null,
+        expect.objectContaining({ feedback: decision.feedback }), "final-rejected:step-1")
+      const state = await load([makeDenial("step-1", 0, 0, ["input-3"], decision.feedback, actual.verificationDigest)])
+      const graph = await fixture.readGraph()
+      expect(graph.nodes[1]?.repairReceipt).toMatchObject({ criterionIds: ["minimum-score"] })
+      const partial = { liveFeedback: rejected.feedback, checkpoint: actual, readGate: fixture.readGate }
+      const live = await prepare(state, { uninterrupted: true, graph, partial })
+      const resumed = await prepare(state, { graph, partial })
+      expect(resumed.guidance).toEqual(live.guidance)
+      expect(resumed.guidance).toHaveLength(1)
+      const rendered = JSON.stringify(resumed.guidance)
+      expect(rendered).toContain("node 1, criterion 3 failed")
+      expect(rendered).toContain("expectedRevision 4")
+      expect(rendered).not.toContain("criterion 1")
+      expect(rendered).not.toContain("criterion 2")
+      expect(JSON.stringify(resumed.request.messages)).not.toContain(actual.verificationDigest)
+      expect(resumed.checkCompletion).toHaveBeenCalledOnce()
+      expect((await prepare(state, { graph, partial })).guidance).toEqual([])
+      const settled = await fixture.readSettled()
+      expect(settled.ok).toBe(true)
+      if (settled.ok) expect(settled[TASK_GRAPH_FINAL_SUMMARY_BINDING]?.resolvedRepairTaskIds).toEqual(["original-analyst-task"])
+    })
+
+
+    it("keeps a mixed duplicate-and-missing receipt denial on inspection in the live request", async () => {
+      const fixture = partialRepairFixture()
+      const decision = await fixture.readDuplicateGate()
+      if (decision.ok || !decision[TASK_GRAPH_DENIAL_CHECKPOINT]) throw new Error("expected a closed duplicate-receipt denial")
+      const actual = decision[TASK_GRAPH_DENIAL_CHECKPOINT]
+      expect(decision.feedback).toContain("criterionOrdinal=2")
+      expect(decision.feedback).toContain("criterionOrdinal=3")
+      expect(decision.feedback).not.toContain("repair=missing")
+      const state = await load([makeDenial("step-1", 0, 0, ["input-3"], decision.feedback, actual.verificationDigest)])
+      const graph = await fixture.readDuplicateGraph()
+      const partial = { liveFeedback: tagTaskGraphRepairRecovery(decision.feedback, actual.graphRevision),
+        checkpoint: actual, readGate: fixture.readDuplicateGate }
+      const live = await prepare(state, { uninterrupted: true, graph, partial })
+      const rendered = JSON.stringify(live.guidance)
+      expect(rendered).toContain("ambiguous matching repair attempts")
+      expect(rendered).toContain("Inspect the current repair reports and receipts")
+      expect(rendered).not.toContain("agent.plan may evaluate")
+      expect((await prepare(state, { graph, partial })).guidance).toEqual([])
+    })
+
+    it("omits a legacy overbroad or resolved-only receipt even with the exact current proof", async () => {
+      const fixture = partialRepairFixture(), decision = await fixture.readGate()
+      if (decision.ok || !decision[TASK_GRAPH_DENIAL_CHECKPOINT]) throw new Error("expected verified remaining criterion")
+      const actual = decision[TASK_GRAPH_DENIAL_CHECKPOINT]
+      const graph = await fixture.readGraph()
+      const resolved = "nodeOrdinal=1 criterionOrdinal=2 status=failed reasonCode=reported_score_below_minimum repair=missing"
+      const overbroad = decision.feedback + " " + resolved
+      const resolvedOnly = feedbackLead + " issue=repair_receipt " + resolved
+      const partial = { liveFeedback: decision.feedback, checkpoint: actual, readGate: fixture.readGate }
+      for (const feedback of [overbroad, resolvedOnly]) {
+        const state = await load([makeDenial("step-1", 0, 0, ["input-3"], feedback, actual.verificationDigest)])
+        expect(state.resume?.taskGraphDenialProgress?.count).toBe(1)
+        const result = await prepare(state, { graph, partial })
+        expect(result.guidance).toEqual([])
+        expect(result.checkCompletion).not.toHaveBeenCalled()
+      }
+    })
+
+    it("honors the current proof and tools for the remaining check after restart", async () => {
+      const fixture = partialRepairFixture(), decision = await fixture.readGate()
+      if (decision.ok || !decision[TASK_GRAPH_DENIAL_CHECKPOINT]) throw new Error("expected verified remaining criterion")
+      const actual = decision[TASK_GRAPH_DENIAL_CHECKPOINT]
+      const loadFresh = () => load([makeDenial("step-1", 0, 0, ["input-3"], decision.feedback, actual.verificationDigest)])
+      const graph = await fixture.readGraph()
+      const partial = { liveFeedback: decision.feedback, checkpoint: actual, readGate: fixture.readGate }
+      const changed = await fixture.readChanged()
+      if (changed.ok || !changed[TASK_GRAPH_DENIAL_CHECKPOINT]) throw new Error("expected a changed verified checkpoint")
+      expect(changed[TASK_GRAPH_DENIAL_CHECKPOINT].verificationDigest).not.toBe(actual.verificationDigest)
+      const changedProof = await prepare(await loadFresh(), { graph, partial: { ...partial, readGate: fixture.readChanged } })
+      expect(changedProof.checkCompletion).toHaveBeenCalledOnce()
+      expect(changedProof.guidance).toEqual([])
+      for (const params of [{ cursor: 4n }, { graph: { ...graph, revision: 5 } }, { graph: await fixture.readActive() }]) {
+        const refused = await prepare(await loadFresh(), { graph, partial, ...params })
+        expect(refused.guidance).toEqual([])
+        expect(refused.checkCompletion).not.toHaveBeenCalled()
+      }
+      const changedInputs = await prepare(await loadFresh(), { graph, partial, consumedIds: ["later-input"] })
+      expect(changedInputs.guidance).toEqual([])
+      const withoutPlan = await prepare(await loadFresh(), { graph, partial, tools: [{ name: "agent.list" }] })
+      expect(JSON.stringify(withoutPlan.guidance)).toContain("No plan command is visible")
+      expect(JSON.stringify(withoutPlan.guidance)).not.toContain("may evaluate one typed repair")
+    })
 
     it("restores the same current failure advice once without projecting the private receipt or seed", async () => {
       const state = await load([makeDenial("step-1", 0, 0, ["input-3"], denialFeedback())])
