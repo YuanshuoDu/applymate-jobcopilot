@@ -32,6 +32,8 @@ function listen(server, ...args) {
 async function startSite() {
   if (!SOCKET) throw new Error("APPLICATION_TASK_FULL_LOOP_SOCKET_PATH_required")
   const reviewedBridgeSocket = required("APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH")
+  const submitRecoveryRelay = process.env.WORKBENCH_SUBMIT_RECOVERY_SOCKET === undefined ? undefined
+    : (await import("./application-task-full-loop.submit-recovery.fixture-support.mjs")).createWorkbenchSubmitRecoveryRelay(process.env)
   const reviewedReceiverSocket = `${SOCKET}.rs`
   if (reviewedReceiverSocket === reviewedBridgeSocket) throw new Error("reviewed_submit_socket_conflict")
   const reviewedHash = createHash("sha256").update(REVIEWED_COVER_LETTER).digest("hex")
@@ -180,6 +182,7 @@ async function startSite() {
       request.pipe(forwarded)
       return
     }
+    if (submitRecoveryRelay?.(request, response)) return
     blocked.push(safeBlockedTarget(request.url))
     response.writeHead(405).end("CONNECT required")
   })
@@ -431,6 +434,12 @@ if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()
 else if (mode === "reviewed-submit-worker") await startWorker({ reviewedSubmit: true })
 else if (mode === "reviewed-pre-intent-worker") await startWorker({ reviewedPreIntent: true })
+else if (mode === "workbench-submit-recovery-publisher") {
+  try {
+    const { runWorkbenchSubmitRecoveryPublisher } = await import("./application-task-full-loop.submit-recovery.fixture-support.mjs")
+    await runWorkbenchSubmitRecoveryPublisher({ env: process.env, input: process.stdin, report: say })
+  } catch { process.stderr.write("WORKBENCH_SUBMIT_RECOVERY_PUBLISHER_FAILED\n"); process.exitCode = 1 }
+}
 else if (mode === "reviewed-browser-probe") {
   try { await runUnroutedReviewedPostProbe() }
   catch { process.stderr.write("REVIEWED_BROWSER_CONTAINMENT_PROBE_FAILED\n"); process.exitCode = 1 }
