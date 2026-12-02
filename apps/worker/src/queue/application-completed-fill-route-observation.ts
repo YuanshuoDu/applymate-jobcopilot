@@ -58,10 +58,6 @@ export function createCompletedFillRouteObservation(state: object) {
   }
 }
 
-export function hasCompletedFillRouteObservation(state: object): boolean {
-  return observations.get(state)?.active === true
-}
-
 export function notifyCompletedFillRouteCandidate(state: object): boolean {
   const observation = observations.get(state)
   if (!observation?.active || observation.candidateAccepted) return false

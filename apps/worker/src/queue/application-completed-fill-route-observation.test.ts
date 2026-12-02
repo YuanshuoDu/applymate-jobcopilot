@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import {
-  createCompletedFillRouteObservation, hasCompletedFillRouteObservation, notifyCompletedFillRouteCandidate,
+  createCompletedFillRouteObservation, notifyCompletedFillRouteCandidate,
 } from "./application-completed-fill-route-observation.js"
 
 describe("completed Fill route observation", () => {
@@ -12,12 +12,10 @@ describe("completed Fill route observation", () => {
 
     observation.activate()
     const candidate = observation.waitForCandidate(controller.signal, true)!
-    expect(hasCompletedFillRouteObservation(state)).toBe(true)
     expect(notifyCompletedFillRouteCandidate(state)).toBe(true)
     await expect(candidate).resolves.toBe(true)
     expect(notifyCompletedFillRouteCandidate(state)).toBe(false)
     observation.close()
-    expect(hasCompletedFillRouteObservation(state)).toBe(false)
   })
 
   it("releases a pending observation on cancellation or close", async () => {

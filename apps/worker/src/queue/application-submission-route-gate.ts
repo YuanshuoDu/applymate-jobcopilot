@@ -9,7 +9,7 @@ import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { hasHeldSubmissionRouteBoundaryObserver, observeHeldSubmissionRouteBoundary, runHeldSubmissionRoute, type HeldSubmissionRouteProtection } from "./application-submission-held-route.js";
 import { abortObservedCompletedFillRoute, finishUnmatchedSubmissionRoute, handleStartedCompletedFillRoute, isCompletedFillNativeNavigation } from "./application-submission-route-candidate.js";
-import { hasCompletedFillRouteObservation, notifyCompletedFillRouteCandidate } from "./application-completed-fill-route-observation.js";
+import { notifyCompletedFillRouteCandidate } from "./application-completed-fill-route-observation.js";
 const ROUTE_CONTINUATION_ACK_TIMEOUT_MS = 8_000;
 /** Acknowledge only dispatch of this exact paused request through the protected single hop. */
 export type ReviewedSubmissionStartAck = Readonly<{ status: "started" | "not_started" | "uncertain"; attemptToken: string }>;
@@ -51,7 +51,7 @@ export function createApplicationSubmissionRouteHandler(
     const request = route.request();
     const armedIntent = state.armedSubmissionIntent;
     const observedNativeNavigation = protection.kind === "reviewed-held"
-      && (hasHeldSubmissionRouteBoundaryObserver(protection) || hasCompletedFillRouteObservation(state)) && !routeObservationConsumed
+      && hasHeldSubmissionRouteBoundaryObserver(protection) && !routeObservationConsumed
       && isCompletedFillNativeNavigation(request, requestIntent);
     const observeCandidate = (value: Parameters<typeof observeHeldSubmissionRouteBoundary>[1]) => observedNativeNavigation
       && observeHeldSubmissionRouteBoundary(protection as HeldSubmissionRouteProtection, value);
