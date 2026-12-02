@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import type { RootTaskHistoryEligibleOwnerBuildIntent } from "../runtime/context/root-task-history-eligible-owner-build-step.js"
 import {
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC as TOPIC,
+  authorizeRootTaskHistoryEligibleOwnerBuildPublication as authorizePublication,
   persistRootTaskHistoryEligibleOwnerBuildIntent as persist, readRootTaskHistoryEligibleOwnerBuildIntent as read,
   verifyLockedRootTaskHistoryEligibleOwnerBuildIntent as verifyLocked,
 } from "./root-task-history-eligible-owner-build-intent.js"
@@ -377,5 +378,39 @@ describe("locked revalidation of the original intent", () => {
       return result
     }
     await expect(verifyLocked(db.client, owner, { sessionId: anchor, binding: job })).rejects.toBe(failed)
+  })
+})
+
+describe("owner build publication authorization fence", () => {
+  it("locks chronology, consent, then the exact planning Session for a committed binding", async () => {
+    const db = database()
+    await persist(db.client, owner, anchor, advance)
+    const observed = await read(db.client, owner, job.id)
+    if (observed.status !== "exact") throw new Error("expected the committed intent")
+    db.stages.length = 0
+
+    await expect(authorizePublication(db.client, owner, { sessionId: observed.sessionId, binding: observed.binding })).resolves.toBe(true)
+    expect(db.stages.indexOf("chronology-lock")).toBeLessThan(db.stages.indexOf("consent-lock"))
+    expect(db.stages.indexOf("consent-lock")).toBeLessThan(db.stages.indexOf("consent"))
+    expect(db.stages.indexOf("consent")).toBeLessThan(db.stages.indexOf("session"))
+  })
+
+  it.each([{ enabled: false }, { consentVersion: 5 }])("refuses publication after consent changes: %j", async change => {
+    const db = database()
+    await persist(db.client, owner, anchor, advance)
+    const observed = await read(db.client, owner, job.id)
+    if (observed.status !== "exact") throw new Error("expected the committed intent")
+    Object.assign(db.state, change)
+    db.stages.length = 0
+
+    await expect(authorizePublication(db.client, owner, { sessionId: observed.sessionId, binding: observed.binding })).resolves.toBe(false)
+    expect(db.stages.at(-1)).toBe("consent")
+    expect(db.stages).not.toContain("session")
+  })
+
+  it("refuses a crossed tenant before any database read", async () => {
+    const db = database()
+    await expect(authorizePublication(db.client, other, { sessionId: anchor, binding: job })).resolves.toBe(false)
+    expect(db.query).not.toHaveBeenCalled()
   })
 })
