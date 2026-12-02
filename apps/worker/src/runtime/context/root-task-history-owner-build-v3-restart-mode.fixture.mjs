@@ -92,6 +92,18 @@ export function ownerBuildFixtureControls(marker, holdNomination = false, allowC
   return { stopped, proceed, beforeScan, phase: () => phase, close: () => commands.close() }
 }
 
+export function observeNativeV3ProbeModel(input, marker) {
+  let observed = false
+  return (phase, state, metadata, selected) => {
+    if (observed || input.mode !== "native-v3-b" || phase !== "capture" || typeof selected !== "boolean"
+      || state?.scope?.userId !== input.ownerId
+      || metadata?.userId !== input.ownerId || metadata?.sessionId !== input.probeSessionId
+      || ![metadata.turnId, metadata.taskId, metadata.stepId].every(id => typeof id === "string" && id.length > 0)) return
+    observed = true
+    marker(selected ? "OWNER_BUILD_PROBE_MODEL_SELECTED" : "OWNER_BUILD_PROBE_MODEL_NOT_SELECTED")
+  }
+}
+
 export function observeOwnerBuildQueries(pool, sourceSessionId, phase, nativeV3) {
   const calls = { coverage: false, source: false, replay: false, coldSource: false }
   const connect = pool.connect.bind(pool), wrapped = new WeakSet()
