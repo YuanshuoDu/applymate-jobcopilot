@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { hashApprovalScope } from "@jobcopilot/agent-protocol"
+import { redactAgentEvent } from "@jobcopilot/shared"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { protocolScope } from "../approval/types.js"
 
@@ -29,17 +30,37 @@ const TITLE = "Final submission authorization"
 const BODY = "The form was filled without submission. Review the current job, material alignment, required answers, and sensitive declarations before authorizing an external submission."
 const QUEUED_BODY = "User approved this job for background submission."
 
+type RotationEvent = ReturnType<typeof rotationEvent>
+function rotationEvent(scopeHash: string, revision: number, sequence: number) {
+  const body = { approvalId: APPROVAL, scopeHash, revision }
+  const routing = { sessionId: SESSION, turnId: TURN, itemId: ITEM, taskId: APP, actor: "system" as const,
+    correlationId: APPROVAL, causationId: null, outboxTopic: "agent.session.event" as const }
+  const type = "approval.receipt_rotated"
+  const { data } = redactAgentEvent({ type, body: "", data: body, routing })
+  expect(data).toEqual({ ...body, approvalId: "[REDACTED]" })
+  return { id: `rotation_event_${sequence}`, sessionId: SESSION, turnId: TURN, itemId: ITEM, taskId: APP,
+    sequence: String(sequence), type, actor: routing.actor as string, correlationId: APPROVAL, causationId: null,
+    idempotencyKey: `approval:${APPROVAL}:receipt-rotated:${scopeHash}`, payload: data as typeof body }
+}
+
 async function fixture(options: { phase?: "prequeue" | "queued"; stop?: boolean; pause?: boolean; otherWait?: boolean;
   ownerMismatch?: boolean; eventMismatch?: boolean; ackRows?: number; liveTurnLease?: boolean;
+  rotatedNonceHashes?: readonly string[]; rotationEvidence?: (events: RotationEvent[]) => RotationEvent[]; alreadyResumed?: boolean;
   queueFault?: "wrong-wrapper-receipt" | "extra-wrapper-approval" | "wrong-submit-receipt" | "extra-submit-approval" } = {}) {
   const expiresAt = new Date("2099-01-01T00:00:00.000Z"), decidedAt = new Date("2026-01-01T00:00:00.000Z"), revision = 5
   const scope = { userId: USER, sessionId: SESSION, turnId: TURN, jobId: JOB, toolCallId: TOOL,
     action: "submit_application" as const, resourceHash: RESOURCE, materialHash: MATERIAL, answersHash: ANSWERS, revision, expiresAt }
-  const scopeHash = await hashApprovalScope(protocolScope(scope, NONCE))
+  const originalScopeHash = await hashApprovalScope(protocolScope(scope, NONCE))
+  const rotatedNonceHashes = options.rotatedNonceHashes ?? []
+  const rotations = await Promise.all(rotatedNonceHashes.map(async (nonceHash, index) =>
+    rotationEvent(await hashApprovalScope(protocolScope(scope, nonceHash)), revision, index + 2)))
+  const scopeHash = rotations.at(-1)?.payload.scopeHash ?? originalScopeHash
+  const nonceHash = rotatedNonceHashes.at(-1) ?? NONCE
+  const decisionSequence = rotations.length + 3
   const wakePayload = { waitKind: "approval", waitId: APPROVAL, itemId: ITEM, turnId: TURN, toolCallId: TOOL,
     status: "approved", nextTurnRevision: 7, answerAvailable: "[REDACTED]" }
   const payload = { eventId: "wake_event", sessionId: SESSION, turnId: TURN, itemId: ITEM, taskId: null,
-    sequence: "4", type: "turn.wakeup", actor: "user", correlationId: TURN, causationId: "resolved_event",
+    sequence: String(decisionSequence + 1), type: "turn.wakeup", actor: "user", correlationId: TURN, causationId: "resolved_event",
     idempotencyKey: "agent-wait-command:decision_1:wakeup", payload: wakePayload }
   const turn = { id: TURN, source: "user", executionMode: "canonical_task_graph",
     input: { reviewedApplicationMaterialSource: { schemaVersion: "agent-harness.v2.selected-job-reviewed-fill-source.v1", sourceTurnId: SOURCE } },
@@ -54,7 +75,7 @@ async function fixture(options: { phase?: "prequeue" | "queued"; stop?: boolean;
   const approval = { id: APPROVAL, userId: USER, sessionId: SESSION, turnId: TURN, taskId: APP, jobId: JOB,
     type: "submit_application", status: "approved", title: TITLE, body: BODY,
     impact: { externalSubmission: true, jobId: JOB }, payload: { applicationTaskId: APP, coverLetterId: null, jobId: JOB, resumeId: "resume_1" },
-    resourceHash: RESOURCE, materialHash: MATERIAL, answersHash: ANSWERS, scopeHash, nonceHash: NONCE, revision,
+    resourceHash: RESOURCE, materialHash: MATERIAL, answersHash: ANSWERS, scopeHash, nonceHash, revision,
     expiresAt, decidedAt, consumedAt: null, toolCallId: TOOL }
   const item = { id: ITEM, sessionId: SESSION, turnId: TURN, taskId: null, stepId: null, type: "approval_request",
     status: "completed", revision: 1, content: { action: "submit_application", approvalId: APPROVAL, body: BODY,
@@ -63,13 +84,13 @@ async function fixture(options: { phase?: "prequeue" | "queued"; stop?: boolean;
       title: TITLE, toolCallId: TOOL, waitKind: "approval" } }
   const issued = { id: "issued_event", sessionId: SESSION, turnId: TURN, itemId: null, taskId: APP, sequence: "1",
     type: "approval.requested", actor: "orchestrator", correlationId: APPROVAL, causationId: null,
-    idempotencyKey: `approval:${APPROVAL}:requested`, payload: { action: "submit_application", approvalId: APPROVAL, revision, scopeHash } }
+    idempotencyKey: `approval:${APPROVAL}:requested`, payload: { action: "submit_application", approvalId: APPROVAL, revision, scopeHash: originalScopeHash } }
   const resolvedPayload = { waitKind: "approval", waitId: APPROVAL, itemId: ITEM, turnId: TURN, toolCallId: TOOL,
     status: "approved", nextTurnRevision: 7, answerAvailable: false }
-  const resolved = { id: "resolved_event", sessionId: SESSION, turnId: TURN, itemId: ITEM, taskId: APP, sequence: "3",
+  const resolved = { id: "resolved_event", sessionId: SESSION, turnId: TURN, itemId: ITEM, taskId: APP, sequence: String(decisionSequence),
     type: "approval.resolved", actor: options.eventMismatch ? "system" : "user", correlationId: APPROVAL, causationId: ITEM,
     idempotencyKey: "agent-wait-command:decision_1", payload: resolvedPayload }
-  const wake = { id: "wake_event", sessionId: SESSION, turnId: TURN, itemId: ITEM, taskId: null, sequence: "4",
+  const wake = { id: "wake_event", sessionId: SESSION, turnId: TURN, itemId: ITEM, taskId: null, sequence: payload.sequence,
     type: "turn.wakeup", actor: "user", correlationId: TURN, causationId: "resolved_event",
     idempotencyKey: "agent-wait-command:decision_1:wakeup", payload: wakePayload }
   const app = { id: APP, userId: USER, jobId: JOB, sessionId: SESSION, fillTurnId: TURN, fillTurnSessionId: SESSION,
@@ -92,7 +113,16 @@ async function fixture(options: { phase?: "prequeue" | "queued"; stop?: boolean;
     if (sql.includes('FROM "Job"')) return { rows: [job], rowCount: 1 }
     if (sql.includes('FROM "agent_items"') && sql.includes('WHERE "id"=$1')) return { rows: [item], rowCount: 1 }
     if (sql.includes('FROM "agent_approvals"') && sql.includes('WHERE "id"=$1')) return { rows: [approval], rowCount: 1 }
-    if (sql.includes('FROM "agent_events"') && sql.includes("approval.requested")) return { rows: [issued, resolved, wake], rowCount: 3 }
+    if (sql.includes('FROM "agent_events"') && sql.includes("approval.requested")) {
+      const rows = [issued, resolved, wake]
+      if (options.alreadyResumed) rows.push({ ...wake, id: "resumed_event", type: "turn.resumed",
+        sequence: String(decisionSequence + 2), idempotencyKey: "ordinary-resume" })
+      if (!sql.includes("'approval.receipt_rotated'")) return { rows, rowCount: rows.length }
+      const rotation = (options.rotationEvidence?.(rotations) ?? rotations)
+        .filter(event => event.correlationId === APPROVAL || event.payload.approvalId === APPROVAL)
+        .sort((left, right) => Number(right.sequence) - Number(left.sequence))[0]
+      return rotation ? { rows: [...rows, rotation], rowCount: rows.length + 1 } : { rows, rowCount: rows.length }
+    }
     if (sql.includes('FROM "submission_attempt"')) return { rows: [], rowCount: 0 }
     if (sql.includes('FROM "agent_items"') && sql.includes('"type" IN')) return options.otherWait ? { rows: [{ id: "other_wait" }], rowCount: 1 } : { rows: [], rowCount: 0 }
     if (sql.includes('FROM "agent_approvals"') && sql.includes('"status"=\'pending\'')) return { rows: [], rowCount: 0 }
@@ -140,6 +170,52 @@ describe("settled Fill wake transaction", () => {
   beforeEach(() => {
     proofState.selection = { kind: "selected", sourceTurnId: SOURCE }
     proofState.material = { artifactHash: RESOURCE, reviewedCoverLetter: "current" }
+  })
+
+  it.each([1, 6])("holds the exact approved wake after %i rotations at the same revision", async rotationCount => {
+    const phase = rotationCount === 1 ? "prequeue" : "queued"
+    const rotatedNonceHashes = [..."ef0123"].slice(0, rotationCount).map(character => character.repeat(64))
+    const state = await fixture({ phase, rotatedNonceHashes })
+    await expect(runSettledFillWakeHold(state.client, state.hint, USER)).resolves.toBe("acknowledged")
+    const rotationRead = state.calls.find(call => call.sql.includes("'approval.receipt_rotated'"))
+    expect(rotationRead?.params).toEqual([SESSION, TURN, APPROVAL])
+    expect(rotationRead?.sql).toContain('"correlationId"=$3 OR "payload"->>\'approvalId\'=$3')
+    expect(rotationRead?.sql).toContain('ORDER BY "sequence" DESC LIMIT 1')
+    expect(rotationRead?.sql).toContain("FOR SHARE")
+    expect(state.calls.filter(call => /^(UPDATE|INSERT) /.test(call.sql)).map(call => call.params?.[3]))
+      .toEqual(["settled_fill_approval_held"])
+  })
+
+  it.each([
+    { fault: "missing rotation", evidence: (_events: RotationEvent[]) => [] },
+    { fault: "stale rotation", evidence: (events: RotationEvent[]) => events.slice(0, -1) },
+    { fault: "cross-approval correlation", evidence: (events: RotationEvent[]) => {
+      const latest = events.at(-1)!
+      return [...events.slice(0, -1), { ...latest, correlationId: "another-approval", payload: { ...latest.payload, approvalId: APPROVAL } }]
+    } },
+    { fault: "cross-approval payload", evidence: (events: RotationEvent[]) => {
+      const latest = events.at(-1)!
+      return [...events.slice(0, -1), { ...latest, payload: { ...latest.payload, approvalId: "another-approval" } }]
+    } },
+    { fault: "wrong receipt revision", evidence: (events: RotationEvent[]) => {
+      const latest = events.at(-1)!
+      return [...events.slice(0, -1), { ...latest, payload: { ...latest.payload, revision: latest.payload.revision + 1 } }]
+    } },
+    { fault: "malformed latest rotation", evidence: (events: RotationEvent[]) => [...events, {
+      ...events.at(-1)!, id: "invalid_rotation_event", sequence: "4", actor: "user", idempotencyKey: "invalid_rotation",
+    }] },
+    { fault: "rotation after resolution", evidence: (events: RotationEvent[]) =>
+      [...events.slice(0, -1), { ...events.at(-1)!, sequence: "99" }] },
+  ])("leaves wake pending with $fault", async ({ evidence }) => {
+    const state = await fixture({ rotatedNonceHashes: ["e".repeat(64), "f".repeat(64)], rotationEvidence: evidence })
+    await expect(runSettledFillWakeHold(state.client, state.hint, USER)).rejects.toThrow("unavailable")
+    expect(state.calls.some(call => call.sql.startsWith('UPDATE "agent_outbox"'))).toBe(false)
+  })
+
+  it("rejects prior ordinary resumption even with an exact rotation", async () => {
+    const state = await fixture({ rotatedNonceHashes: ["e".repeat(64)], alreadyResumed: true })
+    await expect(runSettledFillWakeHold(state.client, state.hint, USER)).rejects.toThrow("unavailable")
+    expect(state.calls.some(call => call.sql.startsWith('UPDATE "agent_outbox"'))).toBe(false)
   })
 
   it.each(["prequeue", "queued"] as const)("holds the exact approved wake in the %s state without resuming the Turn", async phase => {
@@ -227,8 +303,9 @@ describe("settled Fill wake transaction", () => {
   })
 
   it("fails closed on owner or receipt mismatch and lost final ACK", async () => {
-    const foreign = await fixture({ ownerMismatch: true })
+    const foreign = await fixture({ ownerMismatch: true, rotatedNonceHashes: ["e".repeat(64)] })
     await expect(runSettledFillWakeHold(foreign.client, foreign.hint, USER)).rejects.toThrow("unavailable")
+    expect(foreign.calls.some(call => call.sql.includes("'approval.receipt_rotated'"))).toBe(false)
     expect(foreign.calls.some(call => call.sql.startsWith('UPDATE "agent_outbox"'))).toBe(false)
     const receipt = await fixture({ eventMismatch: true })
     await expect(runSettledFillWakeHold(receipt.client, receipt.hint, USER)).rejects.toThrow("unavailable")

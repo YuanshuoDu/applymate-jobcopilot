@@ -3,10 +3,11 @@ import { hashApprovalScope } from "@jobcopilot/agent-protocol"
 import { matchesApplyTaskSubmitPayload } from "@jobcopilot/shared"
 import { reviewedApplicationFillSelector } from "../reviewed-application-fill-binding.js"
 import { protocolScope } from "../approval/types.js"
+import { matchesApprovedFillReceiptLineage } from "../turns/approved-fill-receipt-lineage.js"
 import type { ApplicationSubmitIdentity } from "../../queue/application-submit-fence.js"
 import type pg from "pg"
 import { AGENT_TURN_WAKEUP_TOPIC, SETTLED_FILL_WAKE_HOLD_MODE, type AgentTurnWakeupPayload,
-  exactWakeKeys, isExactWakeEnvelope, matchesIssuedPayload, matchesWakePayload, parseWakeup, readWakeObject, readWakeRecord,
+  exactWakeKeys, isExactWakeEnvelope, matchesWakePayload, parseWakeup, readWakeObject, readWakeRecord,
   readWakeCursor, sameWakeRowRecord, sameWakeup, type SettledFillWakeOwners, type WakeCursor,
   type WakeIdentity as WakeIdentityType, type WakeupConsumerOptions, type WakeRow, date, validWakeEventId,
   validWakeId, wakeSequenceBefore } from "./types.js"
@@ -196,12 +197,13 @@ export function exactApprovedFillWait(input: Readonly<{
   const data = readWakeRecord(approval.payload), impact = readWakeRecord(approval.impact), content = readWakeRecord(item.content)
   const itemImpact = readWakeRecord(content.impact), expiry = date(approval.expiresAt), decided = date(approval.decidedAt)
   const consumed = approval.status === "consumed"
+  const latestRotationCandidates = events.filter(event => event.type === "approval.receipt_rotated")
   if (approval.id !== identity.approvalId || approval.userId !== identity.userId || approval.sessionId !== identity.sessionId
     || approval.turnId !== identity.turnId || approval.taskId !== identity.applicationTaskId || approval.jobId !== identity.jobId
     || approval.type !== "submit_application" || (approval.status !== "approved" && !consumed)
     || (consumed ? !input.consumedReservation || !date(approval.consumedAt) : approval.consumedAt !== null)
     || approval.title !== TITLE || approval.body !== BODY || approval.toolCallId !== identity.toolCallId
-    || !HEX.test(String(approval.scopeHash)) || !HEX.test(String(approval.resourceHash))
+    || approval.scopeHash !== identity.approvalScopeHash || !HEX.test(String(approval.scopeHash)) || !HEX.test(String(approval.resourceHash))
     || !HEX.test(String(approval.materialHash)) || !HEX.test(String(approval.answersHash)) || !HEX.test(String(approval.nonceHash))
     || !Number.isSafeInteger(approval.revision) || Number(approval.revision) < 0 || !expiry || !decided
     || decided > input.now || decided > expiry || (!consumed && !input.allowExpired && expiry <= input.now)
@@ -221,27 +223,23 @@ export function exactApprovedFillWait(input: Readonly<{
     || itemImpact.externalSubmission !== true || itemImpact.jobId !== identity.jobId
     || payload.waitKind !== "approval" || payload.status !== "approved" || payload.waitId !== identity.approvalId
     || payload.itemId !== identity.itemId || payload.turnId !== identity.turnId || payload.toolCallId !== identity.toolCallId
-    || payload.nextTurnRevision !== identity.turnRevision || events.length !== 3) return false
+    || payload.nextTurnRevision !== identity.turnRevision || events.length - latestRotationCandidates.length !== 3) return false
 
-  const issued = events.find(event => event.type === "approval.requested")
-  const resolved = events.find(event => event.type === "approval.resolved")
-  const wake = events.find(event => event.type === "turn.wakeup")
-  if (!issued || !resolved || !wake || events.some(event => !validWakeEventId(event.id))
-    || issued.sessionId !== identity.sessionId || issued.turnId !== identity.turnId || issued.taskId !== identity.applicationTaskId
-    || issued.actor !== "orchestrator" || issued.correlationId !== identity.approvalId
-    || issued.idempotencyKey !== "approval:" + identity.approvalId + ":requested"
-    || !matchesIssuedPayload(issued.payload, identity, Number(approval.revision))
-    || resolved.sessionId !== identity.sessionId || resolved.turnId !== identity.turnId || resolved.itemId !== identity.itemId
-    || resolved.taskId !== identity.applicationTaskId || resolved.actor !== "user" || resolved.correlationId !== identity.approvalId
-    || resolved.causationId !== identity.itemId || typeof resolved.idempotencyKey !== "string"
-    || !resolved.idempotencyKey.startsWith("agent-wait-command:")
-    || !matchesWakePayload(resolved.payload, identity, Number(approval.revision) + 2, false)
+  const initialCandidates = events.filter(event => event.type === "approval.requested")
+  const resolvedCandidates = events.filter(event => event.type === "approval.resolved")
+  const resolved = resolvedCandidates[0], wake = events.find(event => event.type === "turn.wakeup")
+  if (!resolved || !wake || typeof resolved.idempotencyKey !== "string" || events.some(event => !validWakeEventId(event.id))
+    || !matchesApprovedFillReceiptLineage({ initialCandidates, latestRotationCandidates, resolvedCandidates,
+      expected: { sessionId: identity.sessionId, turnId: identity.turnId, applicationTaskId: identity.applicationTaskId,
+        approvalId: identity.approvalId, waitItemId: identity.itemId, toolCallId: identity.toolCallId,
+        currentRevision: Number(approval.revision), currentScopeHash: identity.approvalScopeHash,
+        nextTurnRevision: Number(approval.revision) + 2 } })
     || wake.id !== payload.eventId || wake.sessionId !== identity.sessionId || wake.turnId !== identity.turnId
     || wake.itemId !== identity.itemId || wake.taskId !== null || wake.actor !== "user"
     || wake.correlationId !== identity.turnId || wake.causationId !== resolved.id
     || wake.idempotencyKey !== resolved.idempotencyKey + ":wakeup"
     || !matchesWakePayload(wake.payload, identity, identity.turnRevision, true)) return false
-  return wakeSequenceBefore(issued.sequence, resolved.sequence) && wakeSequenceBefore(resolved.sequence, wake.sequence)
+  return wakeSequenceBefore(resolved.sequence, wake.sequence)
 }
 export function unavailable(): Error { return new Error("settled_fill_wakeup_unavailable") }
 export function validHttps(value: unknown): boolean { try { return typeof value === "string" && new URL(value).protocol === "https:" } catch { return false } }

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import type { PoolClient } from "pg"
 import { buildCanonicalTurnResumeState } from "../runtime/canonical-turn-wait-resume-accounting.js"
+import { matchesApprovedFillReceiptLineage } from "../runtime/turns/approved-fill-receipt-lineage.js"
 import type { TurnLease } from "../runtime/turns/lease.js"
 import type { parseSettledApprovedFillResumeOutboxRow } from "./settled-approved-fill-resume-outbox.js"
 
@@ -48,22 +49,35 @@ async function hasExactResolvedWait(client: PoolClient, scope: Scope, payload: P
   if (approvalId !== `application-fill:${applicationTaskId}:${fillTurnId}`) return false
   const itemId = `agent-wait:approval:${approvalId}`, toolCallId = `application-submit:${applicationTaskId}`
   const { rows } = await client.query<Row>(`SELECT approval."title",approval."body",approval."revision",approval."expiresAt",
-      approval."decidedAt", item."content", resolved."payload" AS "resolution"
+      approval."decidedAt", item."content", resolved."payload" AS "resolution",
+      jsonb_build_object('id',issued."id",'sessionId',issued."sessionId",'turnId',issued."turnId",'itemId',issued."itemId",
+        'taskId',issued."taskId",'sequence',issued."sequence"::text,'type',issued."type",'actor',issued."actor",
+        'correlationId',issued."correlationId",'causationId',issued."causationId",'idempotencyKey',issued."idempotencyKey",
+        'payload',issued."payload") AS "lineageIssued",
+      rotation."event" AS "lineageRotation",
+      jsonb_build_object('id',resolved."id",'sessionId',resolved."sessionId",'turnId',resolved."turnId",'itemId',resolved."itemId",
+        'taskId',resolved."taskId",'sequence',resolved."sequence"::text,'type',resolved."type",'actor',resolved."actor",
+        'correlationId',resolved."correlationId",'causationId',resolved."causationId",'idempotencyKey',resolved."idempotencyKey",
+        'payload',resolved."payload") AS "lineageResolved"
     FROM "agent_approvals" approval JOIN "agent_items" item ON item."id"=$5 AND item."sessionId"=$2 AND item."turnId"=$3
-    JOIN "agent_events" resolved ON resolved."sessionId"=$2 AND resolved."turnId"=$3 AND resolved."itemId"=item."id"
-      AND resolved."type"='approval.resolved'
-    JOIN "agent_events" issued ON issued."sessionId"=$2 AND issued."turnId"=$3 AND issued."taskId"=$6
-      AND issued."type"='approval.requested' AND issued."actor"='orchestrator' AND issued."correlationId"=$4
-      AND issued."idempotencyKey"='approval:' || $4 || ':requested' AND issued."sequence"<resolved."sequence"
+    JOIN "agent_events" resolved ON resolved."sessionId"=$2 AND resolved."turnId"=$3 AND resolved."type"='approval.resolved'
+      AND (resolved."itemId"=item."id" OR resolved."correlationId"=$4 OR resolved."payload"->>'approvalId'=$4)
+    JOIN "agent_events" issued ON issued."sessionId"=$2 AND issued."turnId"=$3 AND issued."type"='approval.requested'
+      AND (issued."correlationId"=$4 OR issued."payload"->>'approvalId'=$4)
+    LEFT JOIN LATERAL (SELECT jsonb_build_object('id',rotated."id",'sessionId',rotated."sessionId",'turnId',rotated."turnId",
+        'itemId',rotated."itemId",'taskId',rotated."taskId",'sequence',rotated."sequence"::text,'type',rotated."type",
+        'actor',rotated."actor",'correlationId',rotated."correlationId",'causationId',rotated."causationId",
+        'idempotencyKey',rotated."idempotencyKey",'payload',rotated."payload") AS "event"
+      FROM "agent_events" rotated WHERE rotated."sessionId"=$2 AND rotated."turnId"=$3
+        AND rotated."type"='approval.receipt_rotated'
+        AND (rotated."correlationId"=$4 OR rotated."payload"->>'approvalId'=$4)
+      ORDER BY rotated."sequence" DESC LIMIT 1) rotation ON TRUE
     WHERE approval."id"=$4 AND approval."userId"=$1 AND approval."sessionId"=$2 AND approval."turnId"=$3
       AND approval."taskId"=$6 AND approval."jobId"=$7 AND approval."type"='submit_application' AND approval."status"='consumed'
       AND approval."toolCallId"=$8 AND approval."scopeHash"=$9 AND approval."decidedAt"<=approval."consumedAt"
       AND approval."consumedAt"<approval."expiresAt"
       AND item."type"='approval_request' AND item."phase"='commentary' AND item."status"='completed'
       AND item."taskId" IS NULL AND item."stepId" IS NULL AND item."revision"=1 AND item."completedAt" IS NOT NULL
-      AND resolved."actor"='user' AND resolved."taskId"=$6 AND resolved."correlationId"=$4 AND resolved."causationId"=item."id"
-      AND issued."payload"->>'approvalId'=$4 AND issued."payload"->>'action'='submit_application'
-      AND issued."payload"->>'scopeHash'=$9 AND issued."payload"->>'revision'=approval."revision"::text
       AND NOT EXISTS (SELECT 1 FROM "agent_events" newer WHERE newer."sessionId"=$2 AND newer."sequence">issued."sequence"
         AND (newer."type"='goal.revision' OR (newer."turnId"=$3 AND newer."type" IN ('turn.resumed','turn.completed','turn.failed'))))
       AND NOT EXISTS (SELECT 1 FROM "agent_outbox" pending WHERE pending."aggregateId"=$2 AND pending."publishedAt" IS NULL
@@ -81,7 +95,12 @@ async function hasExactResolvedWait(client: PoolClient, scope: Scope, payload: P
     || !(row.decidedAt instanceof Date) || !(row.expiresAt instanceof Date) || !Number.isFinite(row.decidedAt.getTime())
     || !Number.isFinite(row.expiresAt.getTime()) || row.decidedAt >= row.expiresAt
     || typeof row.title !== "string" || typeof row.body !== "string") return false
-  return isDeepStrictEqual(row.resolution, { waitKind: "approval", waitId: approvalId, itemId, turnId: fillTurnId,
+  const lineage = matchesApprovedFillReceiptLineage({ initialCandidates: [row.lineageIssued],
+    latestRotationCandidates: row.lineageRotation === null ? [] : [row.lineageRotation],
+    resolvedCandidates: [row.lineageResolved], expected: { sessionId, turnId: fillTurnId, applicationTaskId,
+      approvalId, waitItemId: itemId, toolCallId, currentRevision: receiptRevision,
+      currentScopeHash: constraintHash, nextTurnRevision: scope.revision } })
+  return lineage && isDeepStrictEqual(row.resolution, { waitKind: "approval", waitId: approvalId, itemId, turnId: fillTurnId,
     toolCallId, status: "approved", nextTurnRevision: scope.revision, answerAvailable: false })
     && isDeepStrictEqual(row.content, { waitKind: "approval", approvalId, toolCallId, action: "submit_application",
       title: row.title, body: row.body, impact: { externalSubmission: true, jobId }, scopeHash: constraintHash, receiptRevision,
