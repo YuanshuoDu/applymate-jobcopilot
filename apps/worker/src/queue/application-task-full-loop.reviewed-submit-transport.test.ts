@@ -72,7 +72,7 @@ describe("reviewed synthetic multipart capture diagnostics", () => {
     const body = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name=first_name\r\n\r\nFixture\r\n--${boundary}--\r\n`)
     await expect(observe(body)).resolves.toEqual([
       "REVIEWED_MULTIPART_CAPTURE attachment_unavailable",
-      "REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC multipart_attachment_rejected",
+      "REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC multipart_structure_rejected",
     ])
   })
 

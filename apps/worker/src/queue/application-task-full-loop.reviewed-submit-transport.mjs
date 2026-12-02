@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { createServer, request as httpsRequest } from "node:https"
 import { basename } from "node:path"
 import { prepareFixtureApprovedResume } from "./application-task-full-loop.completed-fill-native-resume.fixture.mjs"
+import { inspectNativeMultipartAttachment } from "./application-task-full-loop.reviewed-native-multipart.fixture-support.mjs"
 import { createStage8Transport } from "./application-task-full-loop.stage8-transport.fixture.mjs"
 import { REVIEWED_COVER_LETTER } from "./application-task-full-loop.fixture-support.mjs"
 
@@ -32,20 +33,6 @@ function selectedHeaders(entries, wanted) {
   }
   return values
 }
-async function nativeAttachment(body, contentType) {
-  try {
-    const form = await new Response(body, { headers: { "content-type": contentType } }).formData()
-    const letters = form.getAll("cover_letter"), files = form.getAll("resume"), firstNames = form.getAll("first_name")
-    if (letters.length !== 1 || letters[0] !== REVIEWED_COVER_LETTER || firstNames.length !== 1
-      || typeof firstNames[0] !== "string" || !firstNames[0] || [...form.keys()].length !== 3) return null
-    const file = files[0]
-    if (files.length !== 1 || !file || typeof file === "string" || file.type !== "application/pdf"
-      || !file.size || file.size > MAX_BODY_BYTES) return null
-    const bytes = Buffer.from(await file.arrayBuffer())
-    return bytes.subarray(0, 5).toString("ascii") === "%PDF-" ? { name: file.name, bytes, firstName: firstNames[0] } : null
-  } catch { return null }
-}
-
 async function readBounded(stream, limit) {
   const chunks = []
   let length = 0
@@ -80,8 +67,9 @@ export function createReviewedSubmitReceiver(certificates, report) {
     spent = true
     const body = await readBounded(incoming, MAX_BODY_BYTES)
     if (body?.length !== length) return deny(incoming, outgoing)
-    const attachment = await nativeAttachment(body, contentType)
-    if (!attachment || outgoing.destroyed) return deny(incoming, outgoing)
+    const parsed = await inspectNativeMultipartAttachment(body, contentType, REVIEWED_COVER_LETTER, MAX_BODY_BYTES)
+    if (parsed.kind !== "accepted" || outgoing.destroyed) return deny(incoming, outgoing)
+    const attachment = parsed.attachment
     const data = JSON.stringify({ attemptToken, bodySha256: hash(body), resumeSha256: hash(attachment.bytes) })
     pending = { outgoing, data }
     reviewedReceiverAcceptedCount += 1
@@ -133,8 +121,9 @@ async function captureMultipart(request, approvedAttachment, fileName, expectedF
   const headers = selectedHeaders(await request.headersArray(), NATIVE_HEADERS)
   const contentType = headers?.get("content-type")
   if (!headers || !multipartType(contentType) || !identityEncoding(headers.get("content-encoding"))) return { status: "headers_unavailable" }
-  const attachment = await nativeAttachment(body, contentType)
-  if (!attachment) return { status: "attachment_unavailable", diagnostic: "multipart_attachment_rejected" }
+  const parsed = await inspectNativeMultipartAttachment(body, contentType, REVIEWED_COVER_LETTER, MAX_BODY_BYTES)
+  if (parsed.kind !== "accepted") return { status: "attachment_unavailable", diagnostic: parsed.reason }
+  const attachment = parsed.attachment
   if (attachment.name !== fileName || !attachment.bytes.equals(approvedAttachment)) return { status: "attachment_mismatch" }
   if (attachment.firstName !== expectedFirstName) return { status: "first_name_mismatch" }
   // Chromium may omit the wire length while a request is paused. The complete bounded

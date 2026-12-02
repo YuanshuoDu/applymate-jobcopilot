@@ -356,7 +356,9 @@ const completedFillAttachmentCapturePrefix = "REVIEWED_MULTIPART_CAPTURE"
 const completedFillAttachmentCaptures = ["bound", "attachment_unavailable", "headers_unavailable",
   "attachment_mismatch", "first_name_mismatch", "length_mismatch"] as const
 const completedFillAttachmentDiagnosticPrefix = "REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC"
-const completedFillAttachmentDiagnostics = ["request_body_unavailable", "multipart_attachment_rejected", "capture_observation_failed"] as const
+const completedFillAttachmentDiagnostics = ["request_body_unavailable", "multipart_attachment_rejected", "capture_observation_failed",
+  "multipart_parse_rejected", "multipart_structure_rejected", "cover_letter_rejected", "first_name_rejected",
+  "resume_part_rejected", "resume_mime_rejected", "resume_size_rejected", "resume_read_rejected", "resume_signature_rejected"] as const
 const completedFillRouteBoundaryPrefix = "COMPLETED_FILL_ROUTE_BOUNDARY"
 const completedFillRouteBoundaries = ["route_install_registered", "route_install_unconfirmed", "route_arm_accepted", "route_arm_rejected",
   "route_entry_same_page_main_frame", "route_entry_other_page", "route_entry_other_frame", "route_entry_relation_unknown",
@@ -1591,6 +1593,14 @@ async function multipartTerminalProofDiagnostic(input: {
 }
 
 describe("multipart terminal proof diagnostic projection", () => {
+  it.each(completedFillAttachmentDiagnostics)("preserves the finite parser detail %s", detail => {
+    const projected = multipartTerminalProofDiagnosticProjection({
+      attachmentCapture: "attachment_unavailable", attachmentDetail: detail,
+      receiver: null, task: null, attempt: null, queue: null, proof: null, reconciliationFailed: false,
+    })
+    expect(projected.attachmentDetail).toBe(detail)
+  })
+
   it("keeps exact bounded state while dropping identities and payloads", () => {
     const attachmentDetail = completedFillAttachmentDiagnostic([
       completedFillAttachmentDiagnosticPrefix + " request_body_unavailable",
