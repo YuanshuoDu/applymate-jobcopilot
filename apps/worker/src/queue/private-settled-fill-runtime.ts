@@ -184,6 +184,16 @@ async function closeIntake(...handles: Array<Intake | undefined>): Promise<void>
   if (failure?.status === "rejected") throw failure.reason
 }
 
+async function closeRuntime(wake: Intake, ...publishers: Array<Intake | undefined>): Promise<void> {
+  try {
+    await wake.close()
+  } catch (error: unknown) {
+    await closeIntake(...publishers).catch(() => undefined)
+    throw error
+  }
+  await closeIntake(...publishers)
+}
+
 /** Starts one private runtime from a successfully prepared, single-use token. */
 export async function startPrivateSettledFillRuntime(
   prepared: PrivateSettledFillRuntimePreparation,
@@ -200,7 +210,7 @@ export async function startPrivateSettledFillRuntime(
     submit = startApplicationSubmitOutboxPublisher(workerPool, submitQueue, { ownerScope })
     const wake = startAgentWakeupConsumer(workerPool, wakeOptions)
     let closing: Promise<void> | undefined
-    return { close: () => closing ??= closeIntake(wake, submit, settled) }
+    return { close: () => closing ??= closeRuntime(wake, submit, settled) }
   } catch (error: unknown) {
     await closeIntake(submit, settled).catch(() => undefined)
     throw error

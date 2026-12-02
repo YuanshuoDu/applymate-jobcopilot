@@ -265,16 +265,26 @@ describe("private settled Fill runtime lifetime", () => {
     await expect(result).resolves.toBe(failure)
   })
 
-  it.each([false, true])("stops wake intake first and joins all handles once (wake close fails: %s)", async wakeFails => {
+  it.each([
+    { wakeFails: false, submitFails: false },
+    { wakeFails: true, submitFails: false },
+    { wakeFails: false, submitFails: true },
+    { wakeFails: true, submitFails: true },
+  ])("joins wake before either publisher (wake fails: $wakeFails, submit fails: $submitFails)", async ({ wakeFails, submitFails }) => {
     const { prepared, order, closeWake, closeSettled, closeSubmit } = startupFixture()
     const wakeFailure = new Error("wake close failed")
+    const submitFailure = new Error("submit close failed")
     const wake = gate(), submit = gate(), settled = gate()
     closeWake.mockImplementationOnce(async () => {
       order.push("close wake")
       await wake.promise
       if (wakeFails) throw wakeFailure
     })
-    closeSubmit.mockImplementationOnce(async () => { order.push("close submit"); await submit.promise })
+    closeSubmit.mockImplementationOnce(async () => {
+      order.push("close submit")
+      await submit.promise
+      if (submitFails) throw submitFailure
+    })
     closeSettled.mockImplementationOnce(async () => { order.push("close settled"); await settled.promise })
     const runtime = await startPrivateSettledFillRuntime(await prepared)
     const closing = runtime.close()
@@ -282,8 +292,11 @@ describe("private settled Fill runtime lifetime", () => {
     void closing.then(returned, returned)
     try {
       expect(runtime.close()).toBe(closing)
-      expect(order.slice(3)).toEqual(["close wake", "close submit", "close settled"])
+      expect(order.slice(3)).toEqual(["close wake"])
+      expect(closeSubmit).not.toHaveBeenCalled()
+      expect(closeSettled).not.toHaveBeenCalled()
       wake.release()
+      await vi.waitFor(() => expect(order.slice(3)).toEqual(["close wake", "close submit", "close settled"]))
       submit.release()
       await Promise.resolve()
       expect(returned).not.toHaveBeenCalled()
@@ -293,6 +306,7 @@ describe("private settled Fill runtime lifetime", () => {
       settled.release()
     }
     if (wakeFails) await expect(closing).rejects.toBe(wakeFailure)
+    else if (submitFails) await expect(closing).rejects.toBe(submitFailure)
     else await expect(closing).resolves.toBeUndefined()
     expect(closeWake).toHaveBeenCalledOnce()
     expect(closeSubmit).toHaveBeenCalledOnce()
