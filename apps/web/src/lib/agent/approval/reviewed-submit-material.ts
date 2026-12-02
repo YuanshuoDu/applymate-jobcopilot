@@ -11,7 +11,7 @@ import { hashArtifactContent } from "../artifacts/hash"
 import { AgentCommandError } from "../control-plane/commands/errors"
 import { lockOpenSession } from "../control-plane/commands/transaction"
 import { acquireSourceMaterialFence } from "../source-material-fence"
-import { currentReviewedSource } from "./reviewed-submit-material-source"
+import { currentReviewedSource, reviewedSubmitBaseArtifactSelect, type ReviewedSubmitBaseArtifact } from "./reviewed-submit-material-source"
 import { protocolScope } from "./types"
 import { currentReviewedReceipt, getLockedWorkbenchSubmitEnqueueWitness, type LockedWorkbenchSubmitEnqueueWitness } from "./workbench-submit-enqueue-recovery"
 
@@ -137,7 +137,7 @@ async function readSubmitMaterial(tx: Tx, input: SubmitScope, hint: ReviewedAppl
   const [starts, base] = await Promise.all([
     tx.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: STARTED,
       data: { path: ["fillTurnId"], equals: fillTurnId } }, take: 2, select: { taskId: true, type: true, actor: true, data: true } }),
-    tx.agentArtifact.findFirst({ where: { id: "application:" + applicationTaskId, userId } }),
+    tx.agentArtifact.findFirst({ where: { id: "application:" + applicationTaskId, userId }, select: reviewedSubmitBaseArtifactSelect }),
   ])
   const legacy = { applicationTaskId, jobId, resumeId: task.resumeId, coverLetterId: task.coverLetterId }
   if (!await ownedFormMaterials(tx, userId, legacy)) return UNAVAILABLE
@@ -220,7 +220,7 @@ async function ownedFormMaterials(tx: Tx, userId: string, material: LegacyApplic
   return coverLetterId === null || cover?.id === coverLetterId
 }
 
-function validBase(row: Prisma.AgentArtifactGetPayload<{}>, userId: string, material: LegacyApplicationSubmissionMaterial, expectedHash: string): boolean {
+function validBase(row: ReviewedSubmitBaseArtifact, userId: string, material: LegacyApplicationSubmissionMaterial, expectedHash: string): boolean {
   const { applicationTaskId, jobId } = material, ref = "application-task:" + applicationTaskId
   return row.id === "application:" + applicationTaskId && row.userId === userId && row.jobId === jobId && row.artifactType === "application" && row.lifecycle === "base"
     && row.baseId === row.id && row.baseHash === expectedHash && row.hash === expectedHash && row.version === 1 && row.previousHash === null
