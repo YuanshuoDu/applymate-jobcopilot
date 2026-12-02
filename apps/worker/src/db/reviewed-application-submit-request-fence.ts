@@ -34,7 +34,9 @@ type RequestProofResult = Readonly<{ kind: "current"; proof: SubmissionRequestPr
   | Readonly<{ kind: "reviewed_stop_unproven" }>
   | Readonly<{ kind: "stopped" | "inactive" | "superseded" }>
 export type ApplicationSubmitFenceRejection = "lineage_superseded" | "scope_mismatch" | "selection_mismatch"
-  | "task_state_mismatch" | "attempt_mismatch" | "approval_mismatch" | "start_marker_mismatch" | "material_proof_mismatch"
+  | "task_state_mismatch" | "attempt_mismatch" | "attempt_missing" | "attempt_ambiguous" | "attempt_identity_mismatch"
+  | "attempt_constraint_mismatch" | "attempt_state_mismatch" | "attempt_artifact_mismatch"
+  | "approval_mismatch" | "start_marker_mismatch" | "material_proof_mismatch"
   | "marker_cas_miss"
 type ApplicationSubmitFenceProofRejection = Exclude<ApplicationSubmitFenceRejection, "marker_cas_miss">
 export type ApplicationSubmitFenceDiagnostic =
@@ -156,10 +158,13 @@ async function readCurrentReviewedRequest(
     [scope.approvalId, scope.userId, scope.jobId],
   )
   const attempt = attempts.rows[0]
-  if (attempts.rows.length !== 1 || !attempt?.id || attempt.userId !== scope.userId || attempt.jobId !== scope.jobId
-    || attempt.receiptId !== scope.approvalId || attempt.constraintHash !== scope.constraintHash || attempt.state !== "reserved") {
-    return { kind: "inactive", rejection: "attempt_mismatch" }
+  if (attempts.rows.length === 0) return { kind: "inactive", rejection: "attempt_missing" }
+  if (attempts.rows.length !== 1) return { kind: "inactive", rejection: "attempt_ambiguous" }
+  if (!attempt?.id || attempt.userId !== scope.userId || attempt.jobId !== scope.jobId || attempt.receiptId !== scope.approvalId) {
+    return { kind: "inactive", rejection: "attempt_identity_mismatch" }
   }
+  if (attempt.constraintHash !== scope.constraintHash) return { kind: "inactive", rejection: "attempt_constraint_mismatch" }
+  if (attempt.state !== "reserved") return { kind: "inactive", rejection: "attempt_state_mismatch" }
 
   const approvals = createPgApprovalStore(pool, { userId: scope.userId })
   const approval = await approvals.inspectSubmissionInTransaction(client, scope.approvalId, scope)
@@ -167,7 +172,7 @@ async function readCurrentReviewedRequest(
     || !approval.consumedAt) {
     return { kind: "inactive", rejection: "approval_mismatch" }
   }
-  if (attempt.artifactHash !== approval.scope.resourceHash) return { kind: "inactive", rejection: "attempt_mismatch" }
+  if (attempt.artifactHash !== approval.scope.resourceHash) return { kind: "inactive", rejection: "attempt_artifact_mismatch" }
   const decidedAt = Date.parse(approval.decidedAt ?? "")
   const consumedAt = Date.parse(approval.consumedAt)
   const expiresAt = Date.parse(approval.scope.expiresAt)

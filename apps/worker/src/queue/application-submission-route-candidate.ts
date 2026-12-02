@@ -16,9 +16,13 @@ export const ACTIVE_REVIEWED_ROUTE_PHASES = ["route_entry", "candidate_admitted"
   "verification_accepted", "fence_stopped", "fence_inactive", "fence_uncertain", "fence_ready", "release_invoked",
   "fence_marker_lineage_superseded", "fence_marker_scope_mismatch", "fence_marker_selection_mismatch",
   "fence_marker_task_state_mismatch", "fence_marker_attempt_mismatch", "fence_marker_approval_mismatch",
+  "fence_marker_attempt_missing", "fence_marker_attempt_ambiguous", "fence_marker_attempt_identity_mismatch",
+  "fence_marker_attempt_constraint_mismatch", "fence_marker_attempt_state_mismatch", "fence_marker_attempt_artifact_mismatch",
   "fence_marker_start_marker_mismatch", "fence_marker_material_proof_mismatch", "fence_marker_cas_miss",
   "fence_boundary_lineage_superseded", "fence_boundary_scope_mismatch", "fence_boundary_selection_mismatch",
   "fence_boundary_task_state_mismatch", "fence_boundary_attempt_mismatch", "fence_boundary_approval_mismatch",
+  "fence_boundary_attempt_missing", "fence_boundary_attempt_ambiguous", "fence_boundary_attempt_identity_mismatch",
+  "fence_boundary_attempt_constraint_mismatch", "fence_boundary_attempt_state_mismatch", "fence_boundary_attempt_artifact_mismatch",
   "fence_boundary_start_marker_mismatch", "fence_boundary_material_proof_mismatch"] as const
 export type ActiveReviewedRoutePhase = typeof ACTIVE_REVIEWED_ROUTE_PHASES[number]
 export type ActiveReviewedRoutePhaseObserver = (value: ActiveReviewedRoutePhase) => void | PromiseLike<unknown>
@@ -104,6 +108,9 @@ function activeFenceDiagnosticPhase(diagnostic: ApplicationSubmitFenceDiagnostic
     lineage_superseded: "fence_marker_lineage_superseded", scope_mismatch: "fence_marker_scope_mismatch",
     selection_mismatch: "fence_marker_selection_mismatch", task_state_mismatch: "fence_marker_task_state_mismatch",
     attempt_mismatch: "fence_marker_attempt_mismatch", approval_mismatch: "fence_marker_approval_mismatch",
+    attempt_missing: "fence_marker_attempt_missing", attempt_ambiguous: "fence_marker_attempt_ambiguous",
+    attempt_identity_mismatch: "fence_marker_attempt_identity_mismatch", attempt_constraint_mismatch: "fence_marker_attempt_constraint_mismatch",
+    attempt_state_mismatch: "fence_marker_attempt_state_mismatch", attempt_artifact_mismatch: "fence_marker_attempt_artifact_mismatch",
     start_marker_mismatch: "fence_marker_start_marker_mismatch", material_proof_mismatch: "fence_marker_material_proof_mismatch",
     marker_cas_miss: "fence_marker_cas_miss",
   }
@@ -111,6 +118,9 @@ function activeFenceDiagnosticPhase(diagnostic: ApplicationSubmitFenceDiagnostic
     lineage_superseded: "fence_boundary_lineage_superseded", scope_mismatch: "fence_boundary_scope_mismatch",
     selection_mismatch: "fence_boundary_selection_mismatch", task_state_mismatch: "fence_boundary_task_state_mismatch",
     attempt_mismatch: "fence_boundary_attempt_mismatch", approval_mismatch: "fence_boundary_approval_mismatch",
+    attempt_missing: "fence_boundary_attempt_missing", attempt_ambiguous: "fence_boundary_attempt_ambiguous",
+    attempt_identity_mismatch: "fence_boundary_attempt_identity_mismatch", attempt_constraint_mismatch: "fence_boundary_attempt_constraint_mismatch",
+    attempt_state_mismatch: "fence_boundary_attempt_state_mismatch", attempt_artifact_mismatch: "fence_boundary_attempt_artifact_mismatch",
     start_marker_mismatch: "fence_boundary_start_marker_mismatch", material_proof_mismatch: "fence_boundary_material_proof_mismatch",
   }
   return diagnostic.phase === "marker" ? marker[diagnostic.rejection] : boundary[diagnostic.rejection]

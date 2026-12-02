@@ -75,7 +75,7 @@ describe("reviewed synthetic multipart capture diagnostics", () => {
   })
 
   it("distinguishes a rejected multipart attachment without exposing data", async () => {
-    const body = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name=first_name\r\n\r\nFixture\r\n--${boundary}--\r\n`)
+    const body = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="first_name"\r\n\r\nFixture\r\n--${boundary}--\r\n`)
     await expect(observe(body)).resolves.toEqual([
       "REVIEWED_MULTIPART_CONTENT_LENGTH_RELATION absent",
       "REVIEWED_MULTIPART_CAPTURE attachment_unavailable",

@@ -57,7 +57,7 @@ type Options = {
   stopped?: boolean
   superseded?: boolean
   wrongWorker?: boolean
-  attempt?: "wrong-receipt" | "wrong-hash" | "settled" | "missing" | "duplicate"
+  attempt?: "wrong-receipt" | "wrong-hash" | "wrong-constraint" | "missing-id" | "settled" | "missing" | "duplicate"
   foreignAttempt?: boolean
   approval?: "unconsumed" | "wrong-scope" | "wrong-tool" | "consumed-at-expiry"
     | "expired" | "wrong-payload"
@@ -109,7 +109,9 @@ async function fixture(options: Options = {}) {
     confirmedAnswers: { eligible: options.staleAnswers ? "no" : "yes" },
   }
   const attempt = {
-    id: "reserved-attempt", userId, jobId, constraintHash, receiptId: options.attempt === "wrong-receipt" ? "old-receipt" : approvalId,
+    id: options.attempt === "missing-id" ? "" : "reserved-attempt", userId, jobId,
+    constraintHash: options.attempt === "wrong-constraint" ? "f".repeat(64) : constraintHash,
+    receiptId: options.attempt === "wrong-receipt" ? "old-receipt" : approvalId,
     artifactHash: options.attempt === "wrong-hash" ? "f".repeat(64) : approvalScope.resourceHash,
     state: options.attempt === "settled" ? "submitted" : "reserved",
   }
@@ -162,13 +164,14 @@ async function fixture(options: Options = {}) {
     if (sql.includes('FROM "Job"')) return result([{ id: jobId, status: options.jobStatus ?? "saved",
       workflowState: options.jobWorkflowState ?? "submitting" }])
     if (sql.includes('FROM "submission_attempt"')) {
+      const currentAttempt = options.foreignAttempt ? { ...attempt, userId: "foreign-owner" } : attempt
       if (sql.startsWith('SELECT "id" FROM "submission_attempt"')) {
         expect(args).toEqual([approvalId])
-        return result(options.attempt === "missing" ? [] : [options.foreignAttempt ? { ...attempt, userId: "foreign-owner" } : attempt])
+        return result(options.attempt === "missing" ? [] : [currentAttempt])
       }
       expect(args).toEqual([approvalId, userId, jobId])
       if (options.attempt === "missing") return result([])
-      return result(options.attempt === "duplicate" ? [attempt, attempt] : [attempt])
+      return result(options.attempt === "duplicate" ? [currentAttempt, currentAttempt] : [currentAttempt])
     }
     if (sql.includes('AS "uniqueIntent"')) {
       const expected = JSON.parse(String(args[3])) as Record<string, unknown>
@@ -411,7 +414,14 @@ describe("reviewed application submit request proof", () => {
     { label: "scope", options: { scopeTurnId: "another-turn" }, rejection: "scope_mismatch" },
     { label: "selection", options: { lockedInput: changedInput }, rejection: "selection_mismatch" },
     { label: "task state", options: { checkpoint: "form_fill_complete" }, rejection: "task_state_mismatch" },
-    { label: "attempt", options: { attempt: "wrong-hash" }, rejection: "attempt_mismatch" },
+    { label: "missing reservation", options: { attempt: "missing" }, rejection: "attempt_missing" },
+    { label: "ambiguous reservations", options: { attempt: "duplicate" }, rejection: "attempt_ambiguous" },
+    { label: "reservation identity", options: { attempt: "wrong-receipt" }, rejection: "attempt_identity_mismatch" },
+    { label: "missing reservation id", options: { attempt: "missing-id" }, rejection: "attempt_identity_mismatch" },
+    { label: "foreign reservation owner", options: { foreignAttempt: true }, rejection: "attempt_identity_mismatch" },
+    { label: "reservation constraint", options: { attempt: "wrong-constraint" }, rejection: "attempt_constraint_mismatch" },
+    { label: "reservation state", options: { attempt: "settled" }, rejection: "attempt_state_mismatch" },
+    { label: "reservation artifact", options: { attempt: "wrong-hash" }, rejection: "attempt_artifact_mismatch" },
     { label: "approval time", options: { approval: "consumed-at-expiry" }, rejection: "approval_mismatch" },
     { label: "start marker", options: { marker: "exact" }, rejection: "start_marker_mismatch" },
     { label: "material proof", options: { sourceDrift: true }, rejection: "material_proof_mismatch" },
@@ -488,7 +498,9 @@ describe("reviewed application submit request proof", () => {
     ["consumption", { consumedAt: "2000-01-01T00:02:01.000Z" }],
   ] as const)("rejects a replacement %s after the marker", async (_label, previous) => {
     const request = await fixture({ checkpoint: "submission_request_started", marker: "exact" })
-    await expect(request.inspect({ ...request.expected, ...previous })).resolves.toEqual({ kind: "inactive" })
+    const diagnosticCapture: ApplicationSubmitFenceDiagnosticCapture = {}
+    await expect(request.inspect({ ...request.expected, ...previous }, diagnosticCapture)).resolves.toEqual({ kind: "inactive" })
+    expect(diagnosticCapture.value).toEqual({ phase: "boundary", rejection: "attempt_mismatch" })
   })
 
   it("keeps an unproven post-marker Stop conservative after rechecking current material", async () => {

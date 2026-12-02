@@ -367,9 +367,13 @@ const reviewedMultipartGatePhases = ["route_entry", "candidate_admitted", "candi
   "fence_stopped", "fence_inactive", "fence_uncertain", "fence_ready", "release_invoked",
   "fence_marker_lineage_superseded", "fence_marker_scope_mismatch", "fence_marker_selection_mismatch",
   "fence_marker_task_state_mismatch", "fence_marker_attempt_mismatch", "fence_marker_approval_mismatch",
+  "fence_marker_attempt_missing", "fence_marker_attempt_ambiguous", "fence_marker_attempt_identity_mismatch",
+  "fence_marker_attempt_constraint_mismatch", "fence_marker_attempt_state_mismatch", "fence_marker_attempt_artifact_mismatch",
   "fence_marker_start_marker_mismatch", "fence_marker_material_proof_mismatch", "fence_marker_cas_miss",
   "fence_boundary_lineage_superseded", "fence_boundary_scope_mismatch", "fence_boundary_selection_mismatch",
   "fence_boundary_task_state_mismatch", "fence_boundary_attempt_mismatch", "fence_boundary_approval_mismatch",
+  "fence_boundary_attempt_missing", "fence_boundary_attempt_ambiguous", "fence_boundary_attempt_identity_mismatch",
+  "fence_boundary_attempt_constraint_mismatch", "fence_boundary_attempt_state_mismatch", "fence_boundary_attempt_artifact_mismatch",
   "fence_boundary_start_marker_mismatch", "fence_boundary_material_proof_mismatch"] as const
 const completedFillRouteBoundaryPrefix = "COMPLETED_FILL_ROUTE_BOUNDARY"
 const completedFillRouteBoundaries = ["route_install_registered", "route_install_unconfirmed", "route_arm_accepted", "route_arm_rejected",
@@ -1653,15 +1657,18 @@ describe("multipart terminal proof diagnostic projection", () => {
   })
 
   it("projects only the finite active-route phase trace", () => {
+    const attemptPhases = ["missing", "ambiguous", "identity_mismatch", "constraint_mismatch", "state_mismatch", "artifact_mismatch"]
+      .flatMap(reason => [`fence_marker_attempt_${reason}`, `fence_boundary_attempt_${reason}`])
     expect(reviewedMultipartGatePhaseTrace([
       reviewedMultipartGatePhasePrefix + " route_entry",
       reviewedMultipartGatePhasePrefix + " candidate_admitted",
       reviewedMultipartGatePhasePrefix + " verification_rejected",
       reviewedMultipartGatePhasePrefix + " fence_marker_approval_mismatch",
       reviewedMultipartGatePhasePrefix + " fence_boundary_lineage_superseded",
+      ...attemptPhases.map(phase => reviewedMultipartGatePhasePrefix + " " + phase),
       reviewedMultipartGatePhasePrefix + " private_request_value",
     ])).toEqual(["route_entry", "candidate_admitted", "verification_rejected", "fence_marker_approval_mismatch",
-      "fence_boundary_lineage_superseded", "unknown"])
+      "fence_boundary_lineage_superseded", ...attemptPhases, "unknown"])
     expect(reviewedMultipartGatePhaseTrace([])).toEqual([])
   })
 
