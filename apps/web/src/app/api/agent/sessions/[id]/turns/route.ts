@@ -73,15 +73,62 @@ function currentRootWaitTarget(row: ActiveTurnQueryRow | null) {
   return { turn: turnDto(row), rootTaskId }
 }
 
-function currentRunningRootTarget(row: ActiveTurnQueryRow | null) {
+function currentObjectiveRootTarget(row: ActiveTurnQueryRow | null, status: "in_progress" | "queued") {
   const rootTaskId = row?.rootTaskId
-  if (row?.status !== "in_progress" || row.source !== "user" || row.executionMode !== "canonical_task_graph"
+  if (row?.status !== status || row.source !== "user" || row.executionMode !== "canonical_task_graph"
     || typeof rootTaskId !== "string" || rootTaskId.length < 1 || rootTaskId.length > MAX_ROOT_TASK_ID_LENGTH
     || rootTaskId.trim() !== rootTaskId || /[\u0000-\u001f\u007f]/.test(rootTaskId) || row.completedAt !== null
     || !hasObjectiveTaskGraphIntent(row.input)) return undefined
   const input = row.input && typeof row.input === "object" && !Array.isArray(row.input) ? row.input as Record<string, unknown> : null
   if (typeof input?.goal !== "string" || !input.goal.trim()) return undefined
   return { turn: turnDto(row), rootTaskId }
+}
+
+const SESSION_CONTROL_EVENTS = ["session.pause_requested", "session.pause_blocked", "session.paused",
+  "session.resume_requested", "session.resumed"]
+
+async function readPausedObjectiveRoot(
+  tx: Prisma.TransactionClient, userId: string, sessionId: string, row: ActiveTurnQueryRow | null,
+) {
+  const target = currentObjectiveRootTarget(row, "queued")
+  if (!target || target.turn.sessionId !== sessionId || !boundedControlId(sessionId) || !boundedControlId(target.turn.id)
+    || !Number.isSafeInteger(target.turn.revision) || target.turn.revision < 0
+    || !target.turn.goal.trim() || target.turn.goal !== target.turn.goal.trim() || target.turn.goal.length > 4096) return undefined
+
+  const session = await tx.agentSession.findFirst({
+    where: { id: sessionId, userId, status: "paused" },
+    select: {
+      events: {
+        where: { type: { in: SESSION_CONTROL_EVENTS } }, orderBy: { sequence: "desc" }, take: 1,
+        select: { type: true, turnId: true, taskId: true, actor: true, itemId: true, correlationId: true, causationId: true, payload: true },
+      },
+      tasks: {
+        where: { id: target.rootTaskId, rootTaskId: target.rootTaskId, sessionId, turnId: target.turn.id,
+          parentTaskId: null, role: "orchestrator", taskType: "root", status: "queued", completedAt: null, interruptRequestedAt: null },
+        take: 1, select: { id: true, updatedAt: true },
+      },
+    },
+  })
+  // The coordinator commits the exact settled event together with the Session's paused status.
+  if (session?.events.length !== 1 || session.tasks.length !== 1) return undefined
+  const pause = session.events[0], root = session.tasks[0]
+  if (!root || root.id !== target.rootTaskId) return undefined
+  if (pause?.type !== "session.paused" || pause.turnId !== target.turn.id || pause.taskId !== target.rootTaskId
+    || pause.actor !== "orchestrator" || pause.itemId !== null || pause.correlationId !== target.turn.id
+    || !boundedControlId(pause.causationId)) return undefined
+  const payload = pause.payload
+  if (!payload || typeof payload !== "object" || Array.isArray(payload) || Object.keys(payload).length !== 2
+    || payload.pauseRequestEventId !== pause.causationId || payload.turnId !== target.turn.id) return undefined
+
+  return {
+    sessionId, turnId: target.turn.id, rootTaskId: target.rootTaskId, turnRevision: target.turn.revision,
+    createdAt: target.turn.createdAt, updatedAt: target.turn.updatedAt, rootUpdatedAt: root.updatedAt.toISOString(),
+  }
+}
+
+function boundedControlId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 256
+    && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value)
 }
 
 export async function GET(request: NextRequest, context: RouteContext) {
@@ -114,14 +161,15 @@ export async function GET(request: NextRequest, context: RouteContext) {
       const locationScope = canProjectLocationScope ? await readActiveTurnLocationScope(tx, {
         userId: auth.userId, sessionId, turnId: activeRow.id, rootTaskId: activeRow.rootTaskId,
       }) : null
-      return { activeRow, locationScope }
+      const pausedRoot = await readPausedObjectiveRoot(tx, auth.userId, sessionId, activeRow)
+      return { activeRow, locationScope, pausedRoot }
     }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }),
     db.agentInput.count({ where: { sessionId, userId: auth.userId, status: "accepted", delivery: "follow_up" } }),
   ])
   const result = pageResult(rows as TurnQueryRow[], page, "turns", sessionId)
   const activeProjection = activeTurnProjection(activeState.activeRow, activeState.locationScope)
   const currentRootWait = currentRootWaitTarget(activeState.activeRow)
-  const currentRunningRoot = currentRunningRootTarget(activeState.activeRow)
+  const currentRunningRoot = currentObjectiveRootTarget(activeState.activeRow, "in_progress")
   return ok({
     schemaVersion,
     turns: result.rows.map(turnDto),
@@ -131,6 +179,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
       activeTurn: activeProjection,
       ...(currentRootWait ? { currentRootWaitTarget: currentRootWait } : {}),
       ...(currentRunningRoot ? { currentRunningRootTarget: currentRunningRoot } : {}),
+      ...(activeState.pausedRoot ? { currentPausedRootTarget: activeState.pausedRoot } : {}),
       queuedInputCount,
     },
   })
