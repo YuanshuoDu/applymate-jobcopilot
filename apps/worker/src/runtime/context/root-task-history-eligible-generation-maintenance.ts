@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer"
 import type pg from "pg"
 import { TurnEngineError } from "../turns/turn-engine-output.js"
-import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { isRootTaskHistoryCoverageSemanticsVersion } from "./root-task-history-origin.js"
 import {
   assertRootTaskHistoryChronologyTransaction, parseRootTaskHistoryChronologyXid8,
   type RootTaskHistoryChronologyLock,
@@ -40,7 +40,7 @@ function exactScope(value: unknown): Scope {
   if (keys.length !== 2 || !keys.includes("userId") || !keys.includes("semanticsVersion")) throw conflict()
   const scope = value as Scope
   if (!isEligibleHistoryIdentifier(scope.userId) || Buffer.from(scope.userId, "utf8").toString("utf8") !== scope.userId
-    || scope.semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION) throw conflict()
+    || !isRootTaskHistoryCoverageSemanticsVersion(scope.semanticsVersion)) throw conflict()
   return Object.freeze({ userId: scope.userId, semanticsVersion: scope.semanticsVersion })
 }
 function capture(scope: Scope, lock: RootTaskHistoryChronologyLock): ScopeSnapshot {
@@ -62,6 +62,7 @@ function exactStoredGeneration(row: Row, snapshot: ScopeSnapshot): string {
 export async function bootstrapRootTaskHistoryEligibleSourceGeneration(client: Client, scope: Scope,
   lock: RootTaskHistoryChronologyLock): Promise<Readonly<{ status: "initialized" | "existing"; generation: string }>> {
   const snapshot = capture(scope, lock)
+  if (snapshot.semanticsVersion === 3) throw conflict()
   const current = await readRootTaskHistoryEligibleSourceGenerationForUpdate(client, snapshot.scope, lock)
   assertCapture(snapshot)
   if (current.status === "exact") return { status: "existing", generation: current.generation }

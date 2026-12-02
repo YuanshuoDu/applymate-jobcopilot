@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
+import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, EXPLICIT_OBJECTIVE_HISTORY_ORIGIN,
+  EXPLICIT_OBJECTIVE_TURN_FILTER_VALUES } from "./root-task-history-origin.js"
+import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
+import { readRootTaskHistoryEligibleCoverageCertificateStrict } from "./root-task-history-eligible-coverage-certificate.js"
+import {
+  runExplicitObjectiveRootTaskHistoryEligibleOwnerBuildStep, type RootTaskHistoryEligibleOwnerBuildIntent,
+} from "./root-task-history-eligible-owner-build-step.js"
 import { taskGraphItemId } from "../subagents/task-graph-receipt-keys.js"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
 import {
@@ -22,6 +30,8 @@ const xid8 = "18446744073709551614"
 type Call = { sql: string; args: readonly unknown[] }
 type Overrides = {
   source?: string
+  executionMode?: string
+  coverageVersion?: number
   input?: unknown
   digest?: string
   sessionStatus?: string
@@ -60,7 +70,9 @@ function fixture(options: Overrides = {}) {
     if (sql.includes("pg_advisory_xact_lock")) return { rows: [] }
     if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: currentXid }] }
     if (sql.includes('FROM "agent_root_history_eligible_source_generations"')) return {
-      rows: options.generation === null ? [] : [{ userId: owner.userId, semanticsVersion: version, generation: options.generation ?? "7" }],
+      rows: options.generation === null ? [] : [{ userId: owner.userId, semanticsVersion: options.coverageVersion ?? version,
+        generation: options.generation ?? "7", ...(options.coverageVersion === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+          ? { consentVersion: 4 } : {}) }],
       rowCount: options.generation === null ? 0 : 1,
     }
     if (sql.startsWith('SELECT "id", "userId", "status"')) {
@@ -70,7 +82,8 @@ function fixture(options: Overrides = {}) {
     if (sql.startsWith('SELECT turn."input"')) {
       expect(args).toEqual([owner.sessionId, owner.userId, owner.turnId, owner.rootTaskId])
       return { rows: options.noTerminal ? [] : [{ ...objective, input: options.input ?? objective, status: "failed",
-        source: options.source ?? "user", objectiveDigest: options.digest ?? digest, objectiveIndexSemanticsVersion: version, serverEncoding: "UTF8" }] }
+        source: options.source ?? "user", objectiveDigest: options.digest ?? digest, objectiveIndexSemanticsVersion: version,
+        executionMode: options.executionMode, serverEncoding: "UTF8" }] }
     }
     if (sql.startsWith('SELECT turn."terminalEventId"')) {
       expect(args).toEqual([owner.turnId, owner.sessionId, owner.userId, owner.rootTaskId, "failed", taskGraphItemId(owner.rootTaskId)])
@@ -155,6 +168,28 @@ describe("ordinary eligible history insertion", () => {
     expect(fake.calls.some(call => call.sql.includes("readiness"))).toBe(false)
   })
 
+  it("projects the exact explicit source using the v3 candidate, run, and durable generation", async () => {
+    const coverageVersion = EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+    const input = { ...objective, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }
+    const fake = fixture({ coverageVersion, input, executionMode: "canonical_task_graph" })
+    const lock = await acquireRootTaskHistoryChronologyLock(fake.client, owner.userId)
+    await expect(insertRootTaskHistoryEligibleCandidate(fake.client, owner, lock, undefined, coverageVersion))
+      .resolves.toEqual({ status: "incompatible", reason: "generation_mismatch" })
+    await expect(insertRootTaskHistoryEligibleCandidate(fake.client, owner, lock, "7", coverageVersion))
+      .resolves.toEqual({ status: "inserted" })
+
+    const key = rootTaskHistoryEligibleScopeKey({ semanticsVersion: coverageVersion, objectiveDigest: digest,
+      canonicalOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN, scheduledCriteria: null })
+    const raw = fake.calls.find(call => call.sql.startsWith('SELECT event."id" AS "terminalEventId"'))
+    expect(raw?.args).toEqual([owner.sessionId, owner.userId, owner.turnId, owner.rootTaskId, null, version, digest,
+      ...EXPLICIT_OBJECTIVE_TURN_FILTER_VALUES])
+    expect(fake.calls.find(call => call.sql.includes('FROM "agent_root_history_eligible_source_generations"'))?.args)
+      .toEqual([owner.userId, coverageVersion])
+    expect(fake.calls.find(candidateWrite)?.args).toEqual([owner.userId, coverageVersion, "7", key, owner.sessionId,
+      owner.rootTaskId, xid8, owner.turnId, terminalId, witnessId])
+    expect(fake.calls.find(runWrite)?.args.slice(0, 4)).toEqual([owner.userId, coverageVersion, "7", key])
+  })
+
   it("uses the shared ordinary scope encoder with normalized, ordered scheduled criteria", async () => {
     const scheduledCriteria = { targetRoles: ["Engineer", "Analyst"], targetLocations: ["Dublin"], minScore: 70 }
     const input = { ...objective, automationRunMode: "scheduled", scheduledAutomationSnapshot: {
@@ -229,5 +264,193 @@ describe("ordinary eligible history insertion", () => {
     const scopedLock = await acquireRootTaskHistoryChronologyLock(wrongSession.client, owner.userId)
     await expect(insertRootTaskHistoryEligibleCandidate(wrongSession.client, owner, scopedLock)).rejects.toMatchObject({ code: "persistence_conflict" })
     expect(wrongSession.calls.some(call => call.sql.startsWith('SELECT turn."input"'))).toBe(false)
+  })
+})
+
+
+describe("explicit Objective coverage owner build", () => {
+  it("uses the same nonempty v3 source through C7 insertion, all C8 checks, and durable certification", async () => {
+    const semanticsVersion = EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+    const tenant = { userId: owner.userId }
+    const explicit = { ...tenant, semanticsVersion }
+    const sourceGeneration = "1"
+    const consent = { expectedConsentVersion: 4 }
+    const advance = { ...consent, kind: "advance", expectedSourceGeneration: sourceGeneration } as const
+    const source = fixture({ coverageVersion: semanticsVersion, executionMode: "canonical_task_graph",
+      input: { ...objective, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } })
+    const scopeKey = rootTaskHistoryEligibleScopeKey({ semanticsVersion, objectiveDigest: digest,
+      canonicalOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN, scheduledCriteria: null })
+    const scopeArgs = [owner.userId, semanticsVersion, sourceGeneration, scopeKey]
+    const position = [xid8, owner.turnId, terminalId, witnessId]
+    const producerColumns = ["phase", "lastExhaustedSessionId", "activeSessionId", "activeTurnCreatedAt", "activeTurnId"]
+    const verifierColumns = ["phase", "rawLastSessionId", "rawActiveSessionId", "rawActiveTurnCreatedAt", "rawActiveTurnId",
+      "candidateScopeKey", "candidateXid8", "candidateTurnId", "candidateTerminalEventId", "candidateWitnessEventId",
+      "runScopeKey", "runSessionId", "runNewestXid8", "runNewestTurnId", "runNewestTerminalEventId", "runNewestWitnessEventId"]
+    const runColumns = ["oldestXid8", "oldestTurnId", "oldestTerminalEventId", "oldestWitnessEventId",
+      "newestXid8", "newestTurnId", "newestTerminalEventId", "newestWitnessEventId", "oldestCandidateId", "newestCandidateId"]
+    const tableNames = {
+      generation: '"agent_root_history_eligible_source_generations"',
+      producer: '"agent_root_history_eligible_coverage_checkpoints"',
+      verifier: '"agent_root_history_eligible_verifier_checkpoints"',
+      certificate: '"agent_root_history_eligible_coverage_certificates"',
+    }
+    type Table = keyof typeof tableNames
+    type Row = Record<string, unknown>
+    const legacy = { ...tenant, semanticsVersion: version }
+    const old = { ...legacy, sourceGeneration: "10", producerRevision: "41", verifierRevision: "87" }
+    const columnValues = (columns: string[], values: readonly unknown[]) =>
+      Object.fromEntries(columns.map((name, i) => [name, values[i]]))
+    const legacyRows: Record<Table, Row> = {
+      generation: { ...legacy, generation: old.sourceGeneration },
+      producer: { ...legacy, sourceGeneration: old.sourceGeneration, revision: old.producerRevision,
+        ...columnValues(producerColumns, ["raw_scan_exhausted", null, null, null, null]) },
+      verifier: { ...legacy, sourceGeneration: old.sourceGeneration, producerRevision: old.producerRevision,
+        revision: old.verifierRevision, ...columnValues(verifierColumns, ["scans_exhausted", ...Array(16).fill(null)]) },
+      certificate: old,
+    }
+    type State = Partial<Record<Table | "candidate" | "run", Row>>
+    let durable: State = {}, pending: State | undefined, xid = 40, revokeAfterRebind = false, revocationReads = 0
+    const rows = (items: Row[] = [], command = "SELECT") => ({ rows: structuredClone(items), rowCount: items.length, command })
+    const query = vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+      if (sql === "BEGIN ISOLATION LEVEL READ COMMITTED") { pending = structuredClone(durable); xid++; return rows([], "BEGIN") }
+      if (sql === "COMMIT" && pending) { durable = pending; pending = undefined; return rows([], "COMMIT") }
+      if (sql === "ROLLBACK") { pending = undefined; return rows([], "ROLLBACK") }
+      if (!pending) throw new Error("Missing test transaction")
+      if (sql.includes("pg_advisory_xact_lock")) return rows([{}])
+      if (sql.includes("pg_current_xact_id()")) return rows([{ xid8: String(xid) }])
+      if (sql.includes("set_config")) return rows([{ owner: values[1] }])
+      if (sql.includes('FROM "User"')) return rows([{ id: tenant.userId, agentTaskHistoryMemoryEnabled: true,
+        agentTaskHistoryMemoryConsentVersion: revokeAfterRebind ? (revocationReads++ === 0 ? 5 : 6) : consent.expectedConsentVersion }])
+      const savepointCommand = /^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT) /.exec(sql)?.[1]?.split(" ")[0]
+      if (savepointCommand) return rows([], savepointCommand)
+
+      for (const [table, name] of Object.entries(tableNames) as [Table, string][]) {
+        if (sql.includes("FROM " + name)) {
+          expect(values[0]).toBe(tenant.userId)
+          expect([version, semanticsVersion]).toContain(values[1])
+          const row = values[1] === semanticsVersion ? pending[table] : legacyRows[table]
+          return rows(row ? [row] : [])
+        }
+        const insert = sql.startsWith("INSERT INTO " + name)
+        if (!insert && !sql.startsWith("UPDATE " + name)) continue
+        const offset = table === "producer" && !insert ? 5 : 0
+        expect(values.slice(offset, offset + 2)).toEqual([tenant.userId, semanticsVersion])
+        const current = pending[table]
+        expect(!!current).toBe(!insert)
+        const revision = table === "generation" || insert ? "1" : String(BigInt(String(current?.revision)) + 1n)
+        if (table === "generation") {
+          if (insert) {
+            expect(values).toEqual([tenant.userId, semanticsVersion, consent.expectedConsentVersion])
+            pending.generation = { ...explicit, generation: "1", consentVersion: values[2] }
+          } else {
+            expect(values).toEqual([tenant.userId, semanticsVersion, current?.generation, current?.consentVersion, consent.expectedConsentVersion])
+            pending.generation = { ...explicit, generation: String(BigInt(String(current?.generation)) + 1n), consentVersion: values[4] }
+          }
+        }
+        else if (table === "producer") pending.producer = { ...explicit, sourceGeneration: values[offset + 2], revision,
+          ...columnValues(producerColumns, insert ? values.slice(3) : values.slice(0, 5)) }
+        else if (table === "verifier") pending.verifier = { ...explicit, sourceGeneration: values[2], producerRevision: values[3],
+          revision, ...columnValues(verifierColumns, values.slice(insert ? 4 : 5)) }
+        else pending.certificate = { ...explicit, sourceGeneration: values[2], producerRevision: values[3], verifierRevision: values[4] }
+        return rows(table === "generation" ? [pending.generation!] : [{}], insert ? "INSERT" : "UPDATE")
+      }
+
+      if (sql.includes('FROM "agent_sessions" AS session')) {
+        expect(values).toEqual(values.length === 2 ? [tenant.userId, owner.sessionId] : [tenant.userId])
+        return rows(values.length === 2 ? [] : [{ id: owner.sessionId, userId: owner.userId, status: "completed" }])
+      }
+      if (sql.startsWith('SELECT "id" FROM "agent_sessions"')) {
+        expect(values).toEqual([owner.sessionId, owner.userId])
+        return rows([{ id: owner.sessionId }])
+      }
+      if (sql.startsWith('SELECT turn."id" AS "turnId"')) {
+        expect(values).toEqual([owner.sessionId, owner.userId, null, null, 64, ...EXPLICIT_OBJECTIVE_TURN_FILTER_VALUES])
+        expect(sql).toContain('turn."executionMode" = \'canonical_task_graph\'')
+        return rows([{ turnId: owner.turnId, rootTaskId: owner.rootTaskId, status: "failed", hasLocator: true,
+          createdAt: "2026-12-01T10:00:00.000Z" }])
+      }
+      if (sql.startsWith('INSERT INTO "agent_root_history_eligible_candidates"')) {
+        expect(values).toEqual([...scopeArgs, owner.sessionId, owner.rootTaskId, ...position])
+        expect(pending.candidate).toBeUndefined()
+        pending.candidate = { ...owner, semanticsVersion, sourceGeneration, scopeKey, xid8,
+          terminalEventId: terminalId, witnessEventId: witnessId, serverEncoding: "UTF8", candidateId: "123" }
+        return rows([{ candidateId: "123" }], "INSERT")
+      }
+      if (sql.startsWith('INSERT INTO "agent_root_history_session_runs"')) {
+        expect(values).toEqual([...scopeArgs, owner.sessionId, ...position, ...position, "123", "123"])
+        expect(pending.run).toBeUndefined()
+        pending.run = { ...explicit, sourceGeneration, scopeKey, sessionId: owner.sessionId,
+          serverEncoding: "UTF8", ...columnValues(runColumns, values.slice(5)) }
+        return { ...rows([], "INSERT"), rowCount: 1 }
+      }
+      if (sql.includes('FROM "agent_root_history_eligible_candidates" AS candidate')) {
+        expect(values.slice(0, 3)).toEqual(scopeArgs.slice(0, 3))
+        if (!pending.candidate) return rows([])
+        if (sql.endsWith("LIMIT 2 FOR SHARE")) {
+          expect(values).toEqual([...scopeArgs, owner.sessionId, ...position])
+          const { witnessEventId, serverEncoding: _encoding, ...candidate } = pending.candidate
+          return rows([{ ...candidate, terminalWitnessEventId: witnessEventId }])
+        }
+        return rows([pending.candidate])
+      }
+      if (sql.includes('FROM "agent_root_history_session_runs" AS run')) {
+        expect(values.slice(0, 3)).toEqual(scopeArgs.slice(0, 3))
+        return rows(pending.run ? [pending.run] : [])
+      }
+      return source.client.query(sql, [...values])
+    })
+    const client = { query, release: vi.fn() } as unknown as pg.PoolClient
+    const pool = { connect: async () => client }
+    const build = (intent: RootTaskHistoryEligibleOwnerBuildIntent = advance) =>
+      runExplicitObjectiveRootTaskHistoryEligibleOwnerBuildStep(pool, tenant, intent, async () => true)
+    const readProof = async (target: { userId: string; semanticsVersion: number }) => {
+      await query("BEGIN ISOLATION LEVEL READ COMMITTED")
+      try {
+        const lock = await acquireRootTaskHistoryChronologyLock(client, owner.userId)
+        return await readRootTaskHistoryEligibleCoverageCertificateStrict(client, target, lock)
+      } finally { await query("ROLLBACK") }
+    }
+
+    await expect(readProof(legacy)).resolves.toEqual({ status: "exact", certificate: old })
+    await expect(readProof(explicit)).resolves.toEqual({ status: "unavailable" })
+    await expect(build({ ...advance, expectedSourceGeneration: old.sourceGeneration })).resolves.toEqual({ status: "unavailable" })
+    expect(durable).toEqual({})
+    await expect(runExplicitObjectiveRootTaskHistoryEligibleOwnerBuildStep(pool, tenant,
+      { ...consent, kind: "bootstrap" })).resolves.toEqual({ status: "unavailable" })
+    expect(durable).toEqual({})
+    await expect(build({ ...consent, kind: "bootstrap" })).resolves.toEqual({ status: "bootstrapped", sourceGeneration, replayed: false })
+    expect(Object.keys(durable)).toEqual(["generation"])
+    expect(durable.generation).toMatchObject({ ...explicit, generation: sourceGeneration, consentVersion: consent.expectedConsentVersion })
+
+    await expect(build()).resolves.toEqual({ status: "advanced", phase: "producer", sourceGeneration })
+    expect(durable.producer).toMatchObject({ ...explicit, revision: "2", lastExhaustedSessionId: owner.sessionId })
+    expect(durable.candidate).toMatchObject({ ...explicit, scopeKey, terminalEventId: terminalId, witnessEventId: witnessId })
+    expect(durable.run).toMatchObject({ ...explicit, scopeKey, oldestCandidateId: "123", newestCandidateId: "123" })
+    await expect(build()).resolves.toEqual({ status: "advanced", phase: "producer", sourceGeneration })
+    expect(durable.producer).toMatchObject({ ...explicit, revision: "3", phase: "raw_scan_exhausted" })
+    expect(durable.verifier).toBeUndefined()
+
+    for (const phase of ["raw_to_candidate", "candidate_to_source", "run_integrity", "scans_exhausted"]) {
+      await expect(build()).resolves.toEqual({ status: "advanced", phase: "verifier", sourceGeneration })
+      expect(durable.verifier).toMatchObject({ ...explicit, phase, producerRevision: "3", rawLastSessionId: owner.sessionId })
+      expect(durable.certificate).toBeUndefined()
+    }
+    const certificate = { ...explicit, sourceGeneration, producerRevision: "3", verifierRevision: "5" }
+    await expect(build()).resolves.toEqual({ status: "ready", certificate, replayed: false })
+    await expect(build()).resolves.toEqual({ status: "ready", certificate, replayed: true })
+    expect(durable.certificate).toEqual(certificate)
+    expect(source.calls.filter(call => call.sql.startsWith('SELECT event."id" AS "terminalEventId"')).map(call => call.args))
+      .toEqual(Array.from({ length: 3 }, () => [owner.sessionId, owner.userId, owner.turnId, owner.rootTaskId, null, version, digest,
+        ...EXPLICIT_OBJECTIVE_TURN_FILTER_VALUES]))
+    expect(query.mock.calls.filter(([sql]) => sql.startsWith("INSERT INTO " + tableNames.certificate))).toHaveLength(1)
+    await expect(readProof(explicit)).resolves.toEqual({ status: "exact", certificate })
+    await expect(readProof(legacy)).resolves.toEqual({ status: "exact", certificate: old })
+
+    const beforeRevokedRebind = structuredClone(durable.generation)
+    consent.expectedConsentVersion = 5
+    revokeAfterRebind = true
+    await expect(build({ kind: "bootstrap", expectedConsentVersion: 5 })).resolves.toEqual({ status: "unavailable" })
+    expect(durable.generation).toEqual(beforeRevokedRebind)
+    expect(durable.certificate).toEqual(certificate)
   })
 })

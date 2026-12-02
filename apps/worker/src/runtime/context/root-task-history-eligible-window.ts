@@ -1,5 +1,6 @@
 import type pg from "pg"
-import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "@jobcopilot/shared"
+import { rootTaskHistoryCoverageSemanticsForOrigin } from "./root-task-history-origin.js"
 import { parseRootTaskHistoryChronologyXid8, type RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import {
   readRootTaskHistoryEligibleCoverageCertificate, type RootTaskHistoryEligibleCoverageCertificate as Certificate,
@@ -143,6 +144,7 @@ async function containingRun(client: Queryable, input: RootTaskHistoryEligibleIn
 
 async function readPage(client: Queryable, input: RootTaskHistoryEligibleInput, limit: number,
   coverage?: Certificate): Promise<RootTaskHistoryEligiblePage> {
+  if (input.semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION) throw safeError()
   const start = validateInput(input, limit), rows: RootTaskHistoryEligibleCandidate[] = []
   let cursor = input.afterCursor, candidateSeekCount = 0, runContainmentSeekCount = 0, skippedCurrentSessionRuns = 0
   while (rows.length < limit) {
@@ -220,10 +222,13 @@ export async function readRootTaskHistoryEligibleCertifiedWindow(client: Queryab
   try {
     activeCertifiedReads.add(client)
     const facts = snapshotCertifiedWindowFacts(input)
+    // Coverage 3 has no durable consent-epoch proof yet.
+    if (rootTaskHistoryCoverageSemanticsForOrigin(facts.canonicalOrigin) !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION) return UNAVAILABLE
     const scope = { userId: facts.userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }
     const before = await readRootTaskHistoryEligibleCoverageCertificate(client, scope, lock)
     if (before.status !== "exact") return UNAVAILABLE
     const { certificate } = before
+    if (certificate.userId !== scope.userId || certificate.semanticsVersion !== scope.semanticsVersion) return UNAVAILABLE
     const saved = await client.query(`SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)
     opened = true
     if (saved.command !== "SAVEPOINT") throw safeError()

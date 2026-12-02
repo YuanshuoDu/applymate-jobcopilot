@@ -11,6 +11,7 @@ import type { RootTaskHistoryNodeLesson } from "./root-task-history-lesson-schem
 import type { ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
 import type { TaskGraphCurrentState } from "../subagents/task-graph-command-port.js"
 import { parseRootTaskHistoryChronologyXid8 } from "./root-task-history-chronology-witness.js"
+import { parseRootTaskHistoryOrigin } from "./root-task-history-origin.js"
 
 const SCHEMA_VERSION = "agent-harness.v2.root-task-history-objective-snapshot.v2"
 const MAX_BYTES = 8 * 1024, MAX_CANDIDATES = 64, MAX_TURNS = 2, MAX_NODES = 8
@@ -60,22 +61,12 @@ function dense(value: unknown): value is unknown[] {
   try { return Array.isArray(value) && Reflect.ownKeys(value).length === value.length + 1
     && Array.from({ length: value.length }, (_, i) => { const item = Object.getOwnPropertyDescriptor(value, String(i)); return !!item && item.enumerable && "value" in item }).every(Boolean) } catch { return false }
 }
-function parseOrigin(value: unknown): { kind: string | null; version: number | null } | null {
-  if (!text(value, 512)) return null
-  try {
-    const parsed: unknown = JSON.parse(value)
-    if (!Array.isArray(parsed) || JSON.stringify(parsed) !== value || !text(parsed[0], 128)) return null
-    if (parsed.length === 2 && parsed[1] === "none") return { kind: null, version: null }
-    if (parsed.length === 3 && parsed[1] === "interactive_discovery_shortlist" && parsed[2] === 1) return { kind: parsed[1], version: 1 }
-    return null
-  } catch { return null }
-}
-
 export function createRootTaskHistoryObjectiveSnapshotIdentity(input: RootTaskHistoryObjectiveSnapshotIdentityInput): RootTaskHistoryObjectiveSnapshotIdentity | null {
-  const { authorization: auth, lease, fence } = input, intent = parseOrigin(fence.currentOrigin), revision = input.acceptedInputRevision
+  const { authorization: auth, lease, fence } = input, revision = input.acceptedInputRevision
+  const intent = text(fence.currentOrigin, 512) ? parseRootTaskHistoryOrigin(fence.currentOrigin) : undefined
   if (!text(lease.userId) || !text(lease.sessionId) || auth.userId !== lease.userId || auth.sessionId !== lease.sessionId
     || auth.consentEnabled !== true || !text(auth.eventId, 128) || !Number.isSafeInteger(auth.consentVersion) || auth.consentVersion < 0
-    || typeof auth.gateEnabledAtCapture !== "boolean" || !/^[0-9a-f]{64}$/.test(fence.objectiveDigest) || !intent
+    || typeof auth.gateEnabledAtCapture !== "boolean" || !/^[0-9a-f]{64}$/.test(fence.objectiveDigest) || !intent || !text(intent.source, 128)
     || typeof revision !== "bigint" || revision < 0n || revision.toString().length > 128 || input.steerEvidence.kind !== "no_accepted_steer"
     || !fence.currentStartWitness || !text(fence.currentStartWitness.eventId, 128)
     || parseRootTaskHistoryChronologyXid8(fence.currentStartWitness.xid8) === undefined) return null

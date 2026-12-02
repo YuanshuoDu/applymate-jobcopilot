@@ -125,8 +125,8 @@ describe("private Root history source generation", () => {
 
   it.each([
     { userId: "" }, { userId: " owner-1" }, { userId: "owner\0" }, { userId: "界".repeat(90) }, { userId: "\ud800" },
-    { semanticsVersion: scope.semanticsVersion + 1 }, { semanticsVersion: "2" },
-  ])("rejects malformed or non-current scope %j without touching storage", async change => {
+    { semanticsVersion: scope.semanticsVersion + 2 }, { semanticsVersion: "2" },
+  ])("rejects malformed or unsupported scope %j without touching storage", async change => {
     const fake = transactionClient()
     const lock = await acquireRootTaskHistoryChronologyLock(fake.client, scope.userId)
     fake.query.mockClear()
@@ -159,6 +159,33 @@ describe("private Root history source generation", () => {
     const fullLock = await acquireRootTaskHistoryChronologyLock(full.client, scope.userId)
     await expect(bumpRootTaskHistoryEligibleSourceGeneration(full.client, scope, fullLock)).rejects.toMatchObject({ code: "persistence_conflict" })
     await expect(readRootTaskHistoryEligibleSourceGeneration(full.client, scope)).resolves.toEqual({ status: "exact", generation: maxGeneration })
+  })
+
+  it("advances existing v3 generations with UPDATE only and preserves the consent stamp", async () => {
+    const v3 = { userId: scope.userId, semanticsVersion: 3 }
+    const query = vi.fn(async (sql: string) => {
+      if (sql.includes("pg_advisory_xact_lock")) return { rows: [{}], rowCount: 1 }
+      if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "100" }], rowCount: 1 }
+      if (sql.startsWith('UPDATE "agent_root_history_eligible_source_generations"')) {
+        expect(sql).toContain('SET "generation" = existing."generation" + 1::bigint')
+        expect(sql).toContain('"consentVersion" IS NOT NULL')
+        expect(sql).toContain('"consentVersion" >= 0')
+        expect(sql).not.toContain("INSERT")
+        return { rows: [{ ...v3, generation: "43", consentVersion: 9 }], rowCount: 1 }
+      }
+      throw new Error("Unexpected v3 generation SQL")
+    })
+    const client = { query } as unknown as Client
+    const chronology = await acquireRootTaskHistoryChronologyLock(client, v3.userId)
+    await expect(bumpRootTaskHistoryEligibleSourceGeneration(client, v3, chronology))
+      .resolves.toEqual({ status: "exact", generation: "43" })
+    expect(query.mock.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_root_history_eligible_source_generations"'))).toBe(false)
+  })
+
+  it.each([undefined, null, "9", -1])("rejects malformed v3 consent stamps %j", async consentVersion => {
+    const v3 = { userId: scope.userId, semanticsVersion: 3 }
+    const fake = returnedRows([{ ...v3, generation: "2", consentVersion }])
+    await expect(readRootTaskHistoryEligibleSourceGeneration(fake.client, v3)).rejects.toMatchObject({ code: "persistence_conflict" })
   })
 
   it("preserves PostgreSQL serialization failures for the caller to handle", async () => {

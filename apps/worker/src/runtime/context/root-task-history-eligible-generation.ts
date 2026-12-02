@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer"
 import type pg from "pg"
 import { TurnEngineError } from "../turns/turn-engine-output.js"
-import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, isRootTaskHistoryCoverageSemanticsVersion } from "./root-task-history-origin.js"
 import {
   assertRootTaskHistoryChronologyTransaction, parseRootTaskHistoryChronologyXid8, type RootTaskHistoryChronologyLock,
 } from "./root-task-history-chronology-witness.js"
@@ -23,13 +23,15 @@ function conflict(): TurnEngineError {
 function scopeValues(scope: Scope): ScopeValues {
   const userId = scope?.userId, semanticsVersion = scope?.semanticsVersion
   if (!isEligibleHistoryIdentifier(userId) || Buffer.from(userId, "utf8").toString("utf8") !== userId
-    || semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION) throw conflict()
+    || !isRootTaskHistoryCoverageSemanticsVersion(semanticsVersion)) throw conflict()
   return [userId, semanticsVersion]
 }
 function exactGeneration(row: Row, [userId, semanticsVersion]: ScopeValues): ExactGeneration {
   const generation = row.generation
   if (row.userId !== userId || row.semanticsVersion !== semanticsVersion
-    || !isRootTaskHistoryEligibleSourceGeneration(generation)) throw conflict()
+    || !isRootTaskHistoryEligibleSourceGeneration(generation)
+    || (semanticsVersion === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+      && (!Number.isInteger(row.consentVersion) || typeof row.consentVersion !== "number" || row.consentVersion < 0))) throw conflict()
   return { status: "exact", generation }
 }
 
@@ -53,7 +55,8 @@ export async function readRootTaskHistoryEligibleSourceGenerationForUpdate(clien
 
 async function readGeneration(client: Queryable, scope: Scope, forUpdate: boolean): Promise<GenerationRead> {
   const values = scopeValues(scope)
-  const result = await client.query<Row>(`SELECT "userId", "semanticsVersion", "generation"::text AS "generation"
+  const consentColumn = values[1] === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION ? ', "consentVersion"' : ""
+  const result = await client.query<Row>(`SELECT "userId", "semanticsVersion", "generation"::text AS "generation"${consentColumn}
     FROM "agent_root_history_eligible_source_generations" WHERE "userId" = $1 AND "semanticsVersion" = $2${forUpdate ? " FOR UPDATE" : ""}`, values)
   if (result.rowCount !== result.rows.length || result.rows.length > 1) throw conflict()
   const row = result.rows[0]
@@ -65,6 +68,17 @@ export async function bumpRootTaskHistoryEligibleSourceGeneration(client: Querya
   lock: RootTaskHistoryChronologyLock): Promise<ExactGeneration> {
   const values = scopeValues(scope)
   await assertRootTaskHistoryChronologyTransaction(client, values[0], lock)
+  if (values[1] === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION) {
+    const updated = await client.query<Row>(`UPDATE "agent_root_history_eligible_source_generations" AS existing
+      SET "generation" = existing."generation" + 1::bigint
+      WHERE existing."userId" = $1 AND existing."semanticsVersion" = $2 AND existing."generation" > 0
+        AND existing."generation" < ${MAX_GENERATION}::bigint AND existing."consentVersion" IS NOT NULL
+        AND existing."consentVersion" >= 0
+      RETURNING existing."userId", existing."semanticsVersion", existing."generation"::text AS "generation",
+        existing."consentVersion"`, values)
+    if (updated.rowCount !== 1 || updated.rows.length !== 1 || !updated.rows[0]) throw conflict()
+    return exactGeneration(updated.rows[0], values)
+  }
   const result = await client.query<Row>(`INSERT INTO "agent_root_history_eligible_source_generations" AS existing
       ("userId", "semanticsVersion", "generation") VALUES ($1, $2, 1::bigint)
     ON CONFLICT ("userId", "semanticsVersion") DO UPDATE SET "generation" = existing."generation" + 1::bigint

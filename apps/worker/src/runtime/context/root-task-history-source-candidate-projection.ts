@@ -15,7 +15,7 @@ export function rootTaskHistoryCandidateProjectionSql(mode: "same" | "indexed" |
       AND terminal."createdAt" = roots."indexedTerminalAt"` : ""
   return `roots AS (
       SELECT turn."id" AS "turnId", turn."sessionId", turn."userId", turn."rootTaskId", turn."status" AS "turnStatus", turn."input",
-        turn."source" AS "turnSource"${projectionColumns}, session."userId" AS "sourceSessionUserId", session."status" AS "sourceSessionStatus",
+        turn."source" AS "turnSource", turn."executionMode" AS "turnExecutionMode"${projectionColumns}, session."userId" AS "sourceSessionUserId", session."status" AS "sourceSessionStatus",
         terminal_event."terminalEventId" AS "windowTerminalEventId", terminal_event."terminalWitnessEventId",
         terminal_event."terminalWitnessXid8", terminal_event."terminalWitnessCount",
         task."id" AS "taskId", task."turnId" AS "taskTurnId", task."rootTaskId" AS "taskRootTaskId", task."parentTaskId",
