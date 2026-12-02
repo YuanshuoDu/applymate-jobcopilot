@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer"
 import type pg from "pg"
 import { TurnEngineError } from "../turns/turn-engine-output.js"
-import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { isRootTaskHistoryCoverageSemanticsVersion } from "./root-task-history-origin.js"
 import {
   assertRootTaskHistoryChronologyTransaction, type RootTaskHistoryChronologyLock,
 } from "./root-task-history-chronology-witness.js"
@@ -39,7 +39,7 @@ function parseScope(input: Scope): Scope | null {
   const userId: unknown = Object.getOwnPropertyDescriptor(input, "userId")?.value
   const semanticsVersion: unknown = Object.getOwnPropertyDescriptor(input, "semanticsVersion")?.value
   if (!isEligibleHistoryIdentifier(userId) || Buffer.from(userId, "utf8").toString("utf8") !== userId
-    || typeof semanticsVersion !== "number" || semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION) return null
+    || !isRootTaskHistoryCoverageSemanticsVersion(semanticsVersion)) return null
   return { userId, semanticsVersion }
 }
 
@@ -56,7 +56,8 @@ function sameCertificate(left: Certificate, right: Certificate): boolean {
 async function currentAuthority(client: Queryable, scope: Scope, lock: RootTaskHistoryChronologyLock): Promise<Certificate | null> {
   const verified = await readRootTaskHistoryEligibleVerifierCheckpoint(client, scope, lock)
   // The verifier read binds the current generation and exhausted producer revision before admitting its checkpoint.
-  if (verified.status !== "exact" || verified.checkpoint.phase !== "scans_exhausted") return null
+  if (verified.status !== "exact" || verified.checkpoint.phase !== "scans_exhausted"
+    || verified.checkpoint.userId !== scope.userId || verified.checkpoint.semanticsVersion !== scope.semanticsVersion) return null
   const { userId, semanticsVersion, sourceGeneration, producerRevision, revision } = verified.checkpoint
   return Object.freeze({ userId, semanticsVersion, sourceGeneration, producerRevision, verifierRevision: revision })
 }

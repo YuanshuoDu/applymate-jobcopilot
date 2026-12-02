@@ -252,7 +252,7 @@ describe("private owner history build", () => {
     expect(db.trace.indexOf("generation-lock")).toBeLessThan(db.trace.indexOf("producer-open"))
     const proof = mocks.startProducer.mock.calls[0]?.[2]
     expect(mocks.startProducer).toHaveBeenCalledExactlyOnceWith(db.client, owner, proof)
-    expect(mocks.runProducer).toHaveBeenCalledExactlyOnceWith(db.client, scope.userId, proof)
+    expect(mocks.runProducer).toHaveBeenCalledExactlyOnceWith(db.client, scope.userId, proof, owner.semanticsVersion)
     expect(mocks.readProducer).toHaveBeenCalledExactlyOnceWith(db.client, owner, proof)
 
     for (const phase of ["candidate_to_source", "run_integrity", "scans_exhausted"]) {

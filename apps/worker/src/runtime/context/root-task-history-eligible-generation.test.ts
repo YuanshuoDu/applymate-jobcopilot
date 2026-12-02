@@ -125,8 +125,8 @@ describe("private Root history source generation", () => {
 
   it.each([
     { userId: "" }, { userId: " owner-1" }, { userId: "owner\0" }, { userId: "界".repeat(90) }, { userId: "\ud800" },
-    { semanticsVersion: scope.semanticsVersion + 1 }, { semanticsVersion: "2" },
-  ])("rejects malformed or non-current scope %j without touching storage", async change => {
+    { semanticsVersion: scope.semanticsVersion + 2 }, { semanticsVersion: "2" },
+  ])("rejects malformed or unsupported scope %j without touching storage", async change => {
     const fake = transactionClient()
     const lock = await acquireRootTaskHistoryChronologyLock(fake.client, scope.userId)
     fake.query.mockClear()

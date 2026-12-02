@@ -2,7 +2,13 @@ import type pg from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { isValidRootObjectiveHistoryTerminalReceipt } from "./objective-history-projection.js"
 import { lockRootTerminalChronologyLocator, sealRootTerminalChronologyLocator } from "./root-task-history-chronology-locator.js"
-import { backfillRootTerminalChronologyLocatorPage } from "./root-task-history-chronology-locator-backfill.js"
+import {
+  backfillRootTerminalChronologyLocatorPage, readOwnedRootTaskHistoryChronologyTurnPage,
+} from "./root-task-history-chronology-locator-backfill.js"
+import {
+  EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, EXPLICIT_OBJECTIVE_TURN_FILTER_VALUES,
+  rootTaskHistoryExplicitObjectiveTurnPredicate,
+} from "./root-task-history-origin.js"
 import { assertRootTaskHistoryChronologyTransaction, readVerifiedRootTerminalChronologyReceipt,
   type RootTaskHistoryChronologyLock, type VerifiedRootTerminalChronologyReceipt } from "./root-task-history-chronology-witness.js"
 
@@ -50,6 +56,29 @@ describe("private Root terminal chronology locator backfill", () => {
     vi.mocked(readVerifiedRootTerminalChronologyReceipt).mockImplementation(async (_client, scope, terminalEventId) =>
       ({ ...scope, terminalEventId, witness: { eventId: `witness-${scope.turnId}`, xid8: oldXid8 } }) as VerifiedRootTerminalChronologyReceipt)
     vi.mocked(sealRootTerminalChronologyLocator).mockResolvedValue("written")
+  })
+
+  it("applies the same explicit Objective predicate before the immutable v3 keyset limit", async () => {
+    const db = database([[turn("a")], [turn("a")]])
+    const version = EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+    await expect(readOwnedRootTaskHistoryChronologyTurnPage(db.client, input, version))
+      .resolves.toEqual({ rows: [turn("a")], nextCursor: null })
+    const [session, query] = db.query.mock.calls
+    expect(session?.[0]).toContain("FOR UPDATE")
+    const predicate = rootTaskHistoryExplicitObjectiveTurnPredicate("$6", "$7")
+    expect(query?.[0]).toContain(predicate)
+    expect(query?.[0]).toContain(`((turn."input" ? 'intent') <> COALESCE((turn."input"->'input') ? 'intent', FALSE))`)
+    expect(query?.[0].indexOf(predicate)).toBeLessThan(query?.[0].indexOf("ORDER BY") ?? -1)
+    expect(query?.[0]).toContain('ORDER BY turn."createdAt" ASC, turn."id" COLLATE "C" ASC LIMIT $5 FOR UPDATE OF turn')
+    expect(query?.[1]).toEqual([owner.sessionId, owner.userId, null, null, 2, ...EXPLICIT_OBJECTIVE_TURN_FILTER_VALUES])
+
+    await readOwnedRootTaskHistoryChronologyTurnPage(db.client, input)
+    expect(db.query.mock.calls.at(-1)?.[0]).not.toContain('turn."executionMode"')
+    expect(db.query.mock.calls.at(-1)?.[1]).toEqual([owner.sessionId, owner.userId, null, null, 2])
+    db.query.mockClear()
+    await expect(readOwnedRootTaskHistoryChronologyTurnPage(db.client, input, version + 1))
+      .rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(db.query).not.toHaveBeenCalled()
   })
 
   it("keeps missing legacy witnesses unprojected while advancing the owned raw Turn page", async () => {

@@ -76,6 +76,21 @@ describe("root task history objective snapshot codec", () => {
     } })).toBeNull()
   })
 
+  it("round-trips an explicit Objective v2 snapshot under only its original identity", () => {
+    const explicit = createRootTaskHistoryObjectiveSnapshotIdentity({ ...identityInput, fence: { ...fence,
+      currentOrigin: '["user","objective_task_graph_execution",1]' } })!
+    expect(explicit).toMatchObject({ schemaVersion: "agent-harness.v2.root-task-history-objective-snapshot.v2",
+      intentKind: "objective_task_graph_execution", intentVersion: 1 })
+    const legacy = createRootTaskHistoryObjectiveSnapshotIdentity(identityInput)!
+    expect(rootTaskHistoryObjectiveSnapshotKey(explicit)).not.toBe(rootTaskHistoryObjectiveSnapshotKey(legacy))
+    const payload = createRootTaskHistoryObjectiveSnapshotPayload(explicit, [outcome("prior-turn", "prior-root", "19")])
+    expect(readRootTaskHistoryObjectiveSnapshotPayload(payload, explicit)).toMatchObject([{ sourceTurnId: "prior-turn", terminalXid8: "19" }])
+    expect(readRootTaskHistoryObjectiveSnapshotPayload(payload, legacy)).toBeNull()
+    expect(readRootTaskHistoryObjectiveSnapshotPayload(payload, { ...explicit, userId: "foreign" })).toBeNull()
+    expect(createRootTaskHistoryObjectiveSnapshotIdentity({ ...identityInput, fence: { ...fence,
+      currentOrigin: '["automation","objective_task_graph_execution",1]' } })).toBeNull()
+  })
+
   it("stores only ordered minimal prior-session projections and strips raw graph and Scout query data", () => {
     const identity = createRootTaskHistoryObjectiveSnapshotIdentity(identityInput)!
     const payload = createRootTaskHistoryObjectiveSnapshotPayload(identity, [

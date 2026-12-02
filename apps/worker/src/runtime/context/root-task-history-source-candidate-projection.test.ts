@@ -16,7 +16,7 @@ const bound = {
 const projected = {
   ...bound, candidatePresent: true, sessionId: source.sessionId, turnId: source.turnId, rootTaskId: source.rootTaskId,
   terminalEventId: source.terminalEventId, terminalWitnessEventId: source.witnessEventId, terminalWitnessXid8: source.xid8,
-  terminalSequence: "9007199254740993",
+  terminalSequence: "9007199254740993", turnExecutionMode: "canonical_task_graph",
 }
 
 function fixture(rows: readonly Record<string, unknown>[]) {
@@ -54,6 +54,7 @@ describe("root history lifecycle projection", () => {
     expect(sql).toContain('AND turn."userId" = $2 AND turn."rootTaskId" = event."taskId"')
     expect(sql).toContain('session."userId" = $2 AND session."status" NOT IN')
     expect(sql).toContain(rootTaskHistoryCandidateProjectionSql("cross"))
+    expect(sql).toContain('turn."executionMode" AS "turnExecutionMode"')
     expect(sql).not.toContain("page_meta")
     expect(sql).not.toContain('event."sessionId" <> $1')
     const exactTerminalFilter = sql.indexOf('WHERE terminal."id" = roots."windowTerminalEventId"')

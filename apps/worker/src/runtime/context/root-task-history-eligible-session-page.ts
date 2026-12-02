@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer"
 import type pg from "pg"
 import { TurnEngineError } from "../turns/turn-engine-output.js"
-import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { isRootTaskHistoryCoverageSemanticsVersion } from "./root-task-history-origin.js"
 import { assertRootTaskHistoryChronologyTransaction, type RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import { readRootTaskHistoryEligibleSourceGeneration } from "./root-task-history-eligible-generation.js"
 import { isEligibleHistoryIdentifier } from "./root-task-history-eligible-run-insert.js"
@@ -45,7 +45,7 @@ function validInput(input: Input): Scope {
   try {
     const hasAfter = Reflect.ownKeys(input).includes("after")
     if (!exactKeys(input, hasAfter ? ["userId", "semanticsVersion", "after"] : ["userId", "semanticsVersion"])
-      || !identifier(input.userId) || input.semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION) throw conflict()
+      || !identifier(input.userId) || !isRootTaskHistoryCoverageSemanticsVersion(input.semanticsVersion)) throw conflict()
     if (input.after !== undefined && (!exactKeys(input.after, ["userId", "semanticsVersion", "generation", "sessionId"])
       || input.after.userId !== input.userId || input.after.semanticsVersion !== input.semanticsVersion
       || !generationValue(input.after.generation) || !identifier(input.after.sessionId))) throw conflict()
