@@ -141,7 +141,7 @@ export type TurnEngineStore = {
     /** Private metadata, persisted only with the exact successful result-item CAS. */
     jobSourceProof?: JobSourceProofCompletion
   }): Promise<TurnEngineItem>
-  appendEvent(input: TurnEngineEventInput): Promise<{ id: string }>
+  appendEvent(input: TurnEngineEventInput, committedAgendaStep?: TurnResumeState["preAgendaStep"]): Promise<{ id: string }>
   appendEvents?(inputs: readonly TurnEngineEventInput[]): Promise<readonly { id: string }[]>
   recordFinalResponse(input: {
     owner: TurnExecutionOwnerFence

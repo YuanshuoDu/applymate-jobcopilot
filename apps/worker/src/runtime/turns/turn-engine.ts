@@ -17,7 +17,7 @@ export class TurnEngine {
       ...this.options,
       rootContextInputId: this.options.rootInputId,
       identity,
-      store: bindStore(this.options.store),
+      store: bindStore(this.options.store, this.options.resume?.preAgendaStep),
       contextBuilder: bindContextBuilder(this.options, identity),
       preflightDiscoveryPersonaMemory: this.options.preflightDiscoveryPersonaMemory ?? this.options.contextBuilder.preflightDiscoveryPersonaMemory,
       signalError: () => new TurnLeaseError("lease_lost", "Turn execution stopped after lease loss"),
@@ -26,7 +26,7 @@ export class TurnEngine {
   }
 }
 
-function bindStore(store: TurnEngineOptions["store"]): TurnExecutionStore {
+function bindStore(store: TurnEngineOptions["store"], proof: NonNullable<TurnEngineOptions["resume"]>["preAgendaStep"]): TurnExecutionStore {
   return {
     startStep: (input) => store.startStep({ ...withoutIdentity(input), owner: input.identity }),
     updateStep: (input) => store.updateStep({ ...withoutIdentity(input), owner: input.identity }),
@@ -54,7 +54,11 @@ function bindStore(store: TurnEngineOptions["store"]): TurnExecutionStore {
     } : undefined,
     createItem: (input) => store.createItem({ ...withoutIdentity(input), owner: input.identity }),
     updateItem: (input) => store.updateItem({ ...withoutIdentity(input), owner: input.identity }),
-    appendEvent: (input) => store.appendEvent({ ...withoutIdentity(input), owner: input.identity }),
+    appendEvent: (input) => {
+      const event = { ...withoutIdentity(input), owner: input.identity }
+      return proof?.committedAgenda && input.type === "model.started" && input.correlationId === proof.stepId
+        ? store.appendEvent(event, proof) : store.appendEvent(event)
+    },
     appendEvents: store.appendEvents ? (inputs) => store.appendEvents!(inputs.map(input => ({ ...withoutIdentity(input), owner: input.identity }))) : undefined,
     recordFinalResponse: store.recordFinalResponse ? (input) => {
       if (input.identity.kind !== "turn") throw new TurnLeaseError("lease_lost", "Child execution cannot persist a Turn final response")

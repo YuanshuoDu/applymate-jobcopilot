@@ -124,6 +124,20 @@ function interruptedStepFixture(input: {
 }
 
 describe("PostgreSQL TurnEngine store", () => {
+  it("rolls back a committed-agenda model start without an actual one-use reopen proof", async () => {
+    const fixture = turnStartBudgetFixture({ budgetSnapshot: {} })
+    const store = createPgTurnEngineStore(fixture.pool)
+    await expect(store.appendEvent({
+      owner, id: "new-model-event", type: "model.started", itemId: null, correlationId: "step-b", causationId: "agenda-b",
+      idempotencyKey: "turn:turn-1:event:model-started:step-b", payload: { taskId: owner.taskId, provider: "fixture", model: "fixture" },
+    }, {
+      stepId: "step-b", ordinal: 1, attempt: 1, inputThroughSequence: 4n, consumedInputIds: ["steer-1"],
+      priorConsumedInputIds: ["root-input"], startEventId: "start-b",
+      committedAgenda: { eventId: "agenda-b", startEventId: "start-b", sequence: 5n, receiptJson: "{}" },
+    })).rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(fixture.calls.map(call => call.sql)).toEqual(["BEGIN", "SELECT set_config($1, $2, true)", "ROLLBACK"])
+  })
+
   it("projects only the persisted root-owned terminal event and reuses its id on replay", async () => {
     const calls: Array<{ sql: string; values?: readonly unknown[] }> = []
     const events = new Map<string, Record<string, unknown>>()

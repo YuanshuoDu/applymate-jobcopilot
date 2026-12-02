@@ -93,6 +93,7 @@ import type { NativeVerificationEnsureResult, NativeVerificationPort } from "./s
 import type { NativeVerificationRuntime } from "./canonical-turn-native-verification-runtime.js"
 import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "./subagents/task-graph-pg-verification.js"
 import { projectRootTaskHistory, type ValidatedRootTaskHistoryOutcome } from "./context/root-task-history.js"
+import { rootTaskHistoryObjectiveDigest } from "./context/root-task-history-fence.js"
 import { projectLoadedRootTaskHistoryGraph } from "./context/root-task-history-lesson-projection.js"
 import { buildCognitiveActionAgenda } from "./turns/cognitive-action-agenda.js"
 import { buildCognitiveAgendaStepReceipt } from "./turns/cognitive-agenda-progress-delta.js"
@@ -2963,33 +2964,73 @@ describe("createCanonicalTurnRuntime", () => {
       effect?: "model" | "item" | "wait"
       missingSteer?: boolean
       childAt?: "between" | "later"
-      firstCut?: boolean
+      firstCut?: boolean | "after-agenda"
+      firstStep?: boolean
+      committedAgenda?: boolean
+      modelAlreadyStarted?: boolean
+      committedBlocker?: "ambiguous-admission" | "late-admission" | "model-usage" | "approval" | "wait"
+        | "agenda" | "causation" | "inputs" | "origin" | "newer-steer" | "late-steer"
       continueAfterB?: boolean
       duplicateRoot?: boolean
       rejectAdmission?: "lease" | "profile" | "missing" | "forged" | "predecessor" | "after-proof-effect" | "pending-tool" | "pending-wait" | "late-wait" | "pause"
     } = {}) {
-      let latest = { ...previous, id: accepted.consumedByStepId!, ordinal: options.childAt === "between" ? 2 : 1,
-        status: "streaming", finishReason: null, inputThroughSequence: "13", consumedInputIds: [accepted.id], inputTokens: 0, outputTokens: 0 }
+      const inputToConsume = options.firstStep ? original : accepted
+      const turnInput = { goal, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, content: original.content, clientMessageId: original.clientMessageId, ...options.domainBinding }
+      let latest = { ...previous, id: accepted.consumedByStepId!, ordinal: options.firstStep ? 0 : options.childAt === "between" ? 2 : 1,
+        status: "streaming", finishReason: null, inputThroughSequence: String(inputToConsume.acceptedSequence),
+        consumedInputIds: [inputToConsume.id], inputTokens: 0, outputTokens: 0 }
       const childStep = { ...latest, id: "independent-child-step", taskId: "scout-child",
         ordinal: options.childAt === "between" ? 1 : 7, consumedInputIds: [] }
-      const durableSteps = [previous, ...(options.firstCut ? [] : [latest]), ...(options.childAt ? [childStep] : []),
+      const durableSteps = [...(options.firstStep ? [] : [previous]), ...(options.firstCut ? [] : [latest]), ...(options.childAt ? [childStep] : []),
         ...(options.duplicateRoot ? [{ ...latest, id: "unproven-step-c", ordinal: latest.ordinal + 1 }] : [])]
-      const durableEvents: Record<string, unknown>[] = [...previousEvents]
+      const durableEvents: Record<string, unknown>[] = options.firstStep ? [previousEvents[0]!] : [...previousEvents]
       if (!options.firstCut) durableEvents.push({
         ...eventScope, id: "successor-start", type: "step.started", sequence: "12", correlationId: latest.id,
         idempotencyKey: prefix + "step-started:" + latest.id, payload: { stepId: latest.id, ordinal: latest.ordinal, taskId: rootTaskId },
       })
+      if (options.committedAgenda) {
+        const context = { ...fixtureAgendaContext, stepId: latest.id, inputThroughSequence: BigInt(latest.inputThroughSequence),
+          consumedInputIds: latest.consumedInputIds }
+        const receipt = buildCognitiveAgendaStepReceipt({ scope: { ...context, taskId: rootTaskId }, rootTaskId, context,
+          agenda: buildCognitiveActionAgenda(context), previousReceipt, inputThroughSequence: context.inputThroughSequence,
+          objectiveProgressGoalRevision: () => rootTaskHistoryObjectiveDigest(turnInput, { goal, successCriteria: [] }),
+          consumedInputIds: context.consumedInputIds })
+        if (!receipt) throw new Error("Unusable committed agenda fixture")
+        durableEvents.push({ ...eventScope, id: "successor-agenda", type: COGNITIVE_AGENDA_EVENT_TYPE, sequence: "14", correlationId: latest.id,
+          causationId: options.committedBlocker === "causation" ? "prior-close" : "successor-start",
+          idempotencyKey: prefix + cognitiveAgendaReceiptIdempotencyKey(latest.id), payload: receipt })
+        if (options.modelAlreadyStarted || options.committedBlocker === "ambiguous-admission") durableEvents.push({
+          ...eventScope, id: "original-model-start", type: "model.started", sequence: "15", correlationId: latest.id,
+          causationId: "successor-agenda", idempotencyKey: prefix + "model-started:" + latest.id,
+          payload: { provider: adapter.profile.provider, model: adapter.profile.model,
+            taskId: options.committedBlocker === "ambiguous-admission" ? "wrong-root" : rootTaskId },
+        })
+      }
       // The Web steer can arrive after step.started and before the input claim commits.
-      let durableSteer: StoredAgentInput = options.firstCut ? { ...accepted, status: "accepted", consumedByStepId: null, consumedAt: null } : accepted
+      let durableSteer: StoredAgentInput = options.firstCut ? { ...inputToConsume, status: "accepted", consumedByStepId: null, consumedAt: null }
+        : { ...inputToConsume, consumedByStepId: latest.id }
       let activeLease: TurnLease | null = restartLease
-      let sequence = options.firstCut ? 11n : 13n
+      let sequence = options.firstCut ? (options.firstStep ? 6n : 11n) : options.modelAlreadyStarted ? 15n : options.committedAgenda ? 14n : 13n
+      let cutAfterAgenda: (() => void) | undefined
       let startProofReads = 0
       let waitProofReads = 0
+      let newerSteer: StoredAgentInput | undefined
+      function acceptNewerSteer() {
+        newerSteer = { ...accepted, id: "newer-accepted-steer", clientMessageId: "newer-steer-command",
+          status: "accepted", consumedByStepId: null, consumedAt: null, acceptedSequence: ++sequence,
+          content: [{ type: "text", text: "Change the current Objective direction" }] }
+        durableEvents.push({ ...eventScope, id: "newer-steer-acceptance", itemId: "newer-steer-user-message", type: "input.accepted",
+          sequence: String(sequence), actor: "user", taskId: null, correlationId: lease.turnId, causationId: null,
+          idempotencyKey: "agent-command:" + newerSteer.clientMessageId,
+          payload: { inputId: newerSteer.id, clientMessageId: newerSteer.clientMessageId, delivery: "steer", source: "user", disposition: "steered" } })
+      }
+      if (options.committedBlocker === "newer-steer") acceptNewerSteer()
       const allocated: string[] = []
       const turn = { id: lease.turnId, userId: lease.userId, sessionId: lease.sessionId, rootTaskId,
         source: "user", executionMode: "canonical_task_graph", status: "in_progress", createdAt: restartLease.leaseStartedAt,
-        input: { goal, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, content: original.content, clientMessageId: original.clientMessageId, ...options.domainBinding },
-        contextSnapshotId: null, budgetSnapshot: { limits: { maxSteps: options.continueAfterB ? 3 : 2 } }, modelProfileSnapshot: {}, toolPolicySnapshot: {},
+        input: turnInput, contextSnapshotId: null,
+        budgetSnapshot: { limits: { maxSteps: options.firstStep ? 1 : options.continueAfterB || options.committedAgenda ? 3 : 2 } },
+        modelProfileSnapshot: {}, toolPolicySnapshot: {},
       }
       const storedItems = [
         { id: "completed-tool", stepId: previous.id, taskId: rootTaskId, type: "tool_call", status: "completed", revision: 1,
@@ -2999,6 +3040,14 @@ describe("createCanonicalTurnRuntime", () => {
       ]
       const outcome = (rows: readonly unknown[] = []) => ({ rows, rowCount: rows.length })
       const query = vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+        if (sql.includes('AS "pendingApproval"')) {
+          expect(values).toEqual([lease.userId, lease.sessionId, lease.turnId, rootTaskId])
+          return outcome([{ pendingApproval: options.committedBlocker === "approval", pendingWait: options.committedBlocker === "wait" }])
+        }
+        if (sql.includes('AND "acceptedSequence" > $4') && sql.includes("AND \"delivery\" = 'steer'")) {
+          expect(values).toEqual([lease.sessionId, lease.userId, lease.turnId, latest.inputThroughSequence])
+          return outcome(newerSteer && newerSteer.acceptedSequence > BigInt(String(values[3])) ? [{ id: newerSteer.id }] : [])
+        }
         if (sql.includes('SELECT wait."id" FROM "agent_wait_conditions"')) {
           expect(values).toEqual([lease.userId, lease.sessionId, lease.turnId, rootTaskId])
           waitProofReads += 1
@@ -3008,19 +3057,33 @@ describe("createCanonicalTurnRuntime", () => {
         if (sql.includes('AS started')) {
           startProofReads += 1
           const start = durableEvents.find(event => event.idempotencyKey === prefix + "step-started:" + latest.id)
-          expect(values.slice(0, 9)).toEqual([lease.sessionId, lease.turnId, rootTaskId, latest.id, latest.ordinal, "13",
-            '["latest-steer"]', "11", start?.idempotencyKey])
+          expect(values.slice(0, 9)).toEqual([lease.sessionId, lease.turnId, rootTaskId, latest.id, latest.ordinal, latest.inputThroughSequence,
+            JSON.stringify(latest.consumedInputIds), options.firstStep ? "0" : "11", start?.idempotencyKey])
           expect(sql).toContain('(other."taskId" IS NULL OR other."taskId" = $3)')
           expect(sql).toContain('later."correlationId" = $4')
           expect(sql).toContain('item."stepId" = $4')
           expect(sql).toContain('wait."stepId" = $4')
-          return outcome(!start || options.effect || (startProofReads > 1 && options.rejectAdmission === "after-proof-effect")
+          if (options.committedBlocker === "late-admission" && startProofReads === 2) {
+            durableEvents.push({ ...eventScope, id: "late-model-admission", type: "model.started", sequence: String(++sequence),
+              correlationId: latest.id, causationId: "successor-agenda", idempotencyKey: prefix + "model-started:" + latest.id,
+              payload: { provider: adapter.profile.provider, model: adapter.profile.model, taskId: rootTaskId } })
+          }
+          const recordedEffect = durableEvents.some(event => event.correlationId === latest.id
+            && (event.type === "model.started" || event.type === "model.usage"))
+          if (options.committedBlocker === "model-usage" && startProofReads === 1) {
+            durableEvents.push({ ...eventScope, id: "original-model-usage", type: "model.usage", sequence: String(++sequence),
+              correlationId: latest.id, idempotencyKey: prefix + "model-usage:" + latest.id, payload: { taskId: rootTaskId } })
+          }
+          return outcome(!start || options.effect || recordedEffect || options.committedBlocker === "model-usage"
+            || (startProofReads > 1 && options.rejectAdmission === "after-proof-effect")
             ? [] : [{ ...start, modelProfileSnapshot: latest.modelProfileSnapshot }])
         }
         if (sql.includes('AS "acceptedUserMessage"')) {
-          expect(values).toEqual([lease.sessionId, lease.turnId, lease.userId, latest.id, [accepted.id], 2])
+          expect(values).toEqual([lease.sessionId, lease.turnId, lease.userId, latest.id, latest.consumedInputIds, latest.consumedInputIds.length + 1])
           return outcome(options.missingSteer ? [] : [{ ...durableSteer, liveConsumption: true, acceptedUserMessage: true,
-            acceptedPayload: { inputId: accepted.id, clientMessageId: accepted.clientMessageId, source: "user", disposition: "steered", delivery: "steer" } }])
+            originalContentMatches: options.committedBlocker !== "origin",
+            acceptedPayload: { inputId: durableSteer.id, clientMessageId: options.committedBlocker === "inputs" ? "wrong-message" : durableSteer.clientMessageId,
+              source: "user", disposition: durableSteer.delivery === "follow_up" ? "started" : "steered", delivery: durableSteer.delivery } }])
         }
         if (sql.includes('FROM "agent_turns" WHERE "id" = $1') && sql.includes('"leaseOwnerId"')) {
           expect(values.slice(0, 5)).toEqual([lease.turnId, lease.sessionId, lease.userId, activeLease?.ownerId, activeLease?.leaseVersion])
@@ -3029,17 +3092,21 @@ describe("createCanonicalTurnRuntime", () => {
         }
         if (sql.includes('SELECT active_turn."createdAt" FROM "agent_turns"')) return outcome([{ createdAt: turn.createdAt }])
         if (sql.includes('MAX("ordinal")')) {
-          const maxOrdinal = Math.max(...durableSteps.map(step => step.ordinal))
-          return outcome([{ maxOrdinal, ordinal: maxOrdinal + 1 }])
+          const maxOrdinal = durableSteps.length ? Math.max(...durableSteps.map(step => step.ordinal)) : null
+          return outcome([{ maxOrdinal, ordinal: (maxOrdinal ?? -1) + 1 }])
         }
         if (sql.includes('FROM "agent_steps" WHERE "turnId"')) {
           return outcome(durableSteps.filter(step => step.taskId === rootTaskId).sort((a, b) => a.ordinal - b.ordinal))
         }
-        if (sql.includes('FROM "agent_items" WHERE "turnId"') && sql.includes("'tool_result'")) return outcome(storedItems)
+        if (sql.includes('FROM "agent_items" WHERE "turnId"') && sql.includes("'tool_result'")) return outcome(options.firstStep ? [] : storedItems)
         if (sql.includes('event_session."userId" AS "userId"')) return outcome(durableEvents)
         if (sql.includes('SELECT "id" FROM "agent_inputs" WHERE "targetTurnId"')) return outcome([{ id: original.id }])
         if (sql.includes('ORDER BY event."sequence" LIMIT 3')) {
           return outcome(options.rejectAdmission === "predecessor" ? [previousEvents[1]] : [previousEvents[1], previousEvents[3]])
+        }
+        if (sql.includes('ORDER BY event."sequence" LIMIT 2')) {
+          const agendas = durableEvents.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE && event.correlationId === values[4])
+          return outcome(options.committedBlocker === "agenda" ? [] : agendas)
         }
         if (sql.includes('FROM "agent_steps" WHERE "sessionId" = $1') && values[3] === previous.id) return outcome([previous])
         if (sql.includes("WITH wall_clock AS MATERIALIZED")) {
@@ -3067,6 +3134,12 @@ describe("createCanonicalTurnRuntime", () => {
           allocated.push(latest.id)
           return outcome([latest])
         }
+        if (sql.includes('UPDATE "agent_sessions" SET "eventSequence"')) return outcome([{ eventSequence: String(++sequence) }])
+        if (sql.includes('INSERT INTO "agent_events"')) {
+          durableEvents.push({ userId: lease.userId, id: values[0], sessionId: values[1], turnId: values[2], itemId: values[3],
+            taskId: values[4], sequence: values[5], type: values[6], actor: values[7], correlationId: values[8], causationId: values[9],
+            idempotencyKey: values[10], payload: JSON.parse(String(values[11])) })
+        }
         return outcome()
       })
       const rawPool = { connect: async () => ({ query, release: () => undefined }) as unknown as pg.PoolClient } as Pick<pg.Pool, "connect">
@@ -3074,8 +3147,9 @@ describe("createCanonicalTurnRuntime", () => {
       const realStore = createPgTurnEngineStore(rawPool)
       const lifecycle: RuntimeEvent[] = [], fakeStore = store(lifecycle)
       const started = vi.fn(realStore.startStep)
-      const appended = vi.fn(async (input: Parameters<TurnEngineStore["appendEvent"]>[0]) => {
+      const appended = vi.fn(async (input: Parameters<TurnEngineStore["appendEvent"]>[0], proof?: Parameters<TurnEngineStore["appendEvent"]>[1]) => {
         if (input.owner.kind !== "turn" || input.owner.ownerId !== activeLease?.ownerId) throw new TurnLeaseError("lease_lost", "Fixture lost its lease")
+        if (proof) return realStore.appendEvent(input, proof)
         const existing = durableEvents.find(event => event.idempotencyKey === input.idempotencyKey)
         if (existing) {
           expect(input.causationId).toBe(existing.causationId ?? null)
@@ -3083,6 +3157,7 @@ describe("createCanonicalTurnRuntime", () => {
         }
         durableEvents.push({ ...eventScope, id: input.id, itemId: input.itemId, type: input.type, correlationId: input.correlationId,
           causationId: input.causationId, sequence: String(++sequence), idempotencyKey: input.idempotencyKey, payload: input.payload })
+        if (input.type === COGNITIVE_AGENDA_EVENT_TYPE) cutAfterAgenda?.()
         return fakeStore.appendEvent(input)
       })
       const updateStep = vi.fn(async (input: Parameters<TurnEngineStore["updateStep"]>[0]) => {
@@ -3107,7 +3182,7 @@ describe("createCanonicalTurnRuntime", () => {
           },
         },
       }))
-      const hydrateSteering = vi.fn(async () => [durableSteer])
+      const hydrateSteering = vi.fn(async () => durableSteer.delivery === "steer" ? [durableSteer] : [])
       const claimModes: Array<{ stepId: string; mode: unknown }> = []
       const claimStore: InputClaimStore = { scope: tenant, withTransaction: work => work({
         getCheckpoint: async ({ stepId }) => {
@@ -3118,13 +3193,13 @@ describe("createCanonicalTurnRuntime", () => {
         claimInputs: async ({ stepId, mode }) => {
           claimModes.push({ stepId, mode })
           if (mode === "new" && durableSteer.status === "accepted") {
-            sequence = durableSteer.acceptedSequence
+            if (sequence < durableSteer.acceptedSequence) sequence = durableSteer.acceptedSequence
             durableSteer = { ...durableSteer, status: "consumed", consumedByStepId: stepId, consumedAt: restartNow }
             return { inputs: [durableSteer], newlyClaimedInputIds: [durableSteer.id] }
           }
           return { inputs: durableSteer.consumedByStepId === stepId ? [durableSteer] : [], newlyClaimedInputIds: [] }
         },
-        loadRootInputContext: async () => original,
+        loadRootInputContext: async () => options.firstStep ? durableSteer : original,
         loadUnresolvedSteeringInputs: hydrateSteering,
         persistCheckpoint: async ({ stepId, checkpoint }) => {
           const row = durableSteps.find(step => step.id === stepId)
@@ -3134,9 +3209,19 @@ describe("createCanonicalTurnRuntime", () => {
         },
       }) }
       const compaction = vi.fn(async () => ({ status: "skipped" }))
-      async function startProcess(processLease: TurnLease, cut: boolean) {
+      const authorizeUsage = vi.fn(async (input: { stepId: string; leaseOwnerId?: string; leaseVersion?: number }) => {
+        expect(durableEvents.some(event => event.type === "model.started" && event.correlationId === input.stepId)).toBe(true)
+        return { outputReservationRequired: false, maxOutputTokens: null,
+          settleUnknown: async () => undefined, settle: async () => undefined }
+      })
+      async function startProcess(processLease: TurnLease, cut: boolean | "after-agenda") {
         activeLease = processLease
         const failure = new AbortController()
+        const interrupt = () => {
+          activeLease = null
+          failure.abort(new TurnLeaseError("lease_lost", "Fixture process stopped before the model admission"))
+        }
+        cutAfterAgenda = cut === "after-agenda" ? interrupt : undefined
         const builder = new StepContextBuilder(claimStore, undefined, () => restartNow, {
           ...tenant, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId, parentTaskId: rootTaskId,
           turnLeaseOwner: processLease.ownerId, turnLeaseVersion: processLease.leaseVersion, parentLeaseOwner: processLease.ownerId,
@@ -3170,21 +3255,21 @@ describe("createCanonicalTurnRuntime", () => {
           turnEngineStoreFactory: () => ({ ...fakeStore, startStep: started, appendEvent: appended, updateStep, readPendingQuestion }),
           contextBuilderFactory: () => ({ async build(request) {
             const context = await builder.build(request)
-            if (cut) {
-              activeLease = null
-              failure.abort(new TurnLeaseError("lease_lost", "Fixture process stopped before the agenda commit"))
+            if (options.committedBlocker === "late-steer") acceptNewerSteer()
+            if (cut === true) {
+              interrupt()
               throw failure.signal.reason
             }
             return context
           } }),
           nativeVerificationFactory: () => nativeVerificationRuntime(),
-          modelRuntimeFactory, authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
-            settleUnknown: async () => undefined, settle: async () => undefined }),
+          modelRuntimeFactory, authorizeUsage,
         })
         return { runtime, execute: () => runtime.execute({ lease: processLease, signal: failure.signal }) }
       }
-      return { ...(await startProcess(restartLease, options.firstCut === true)), startProcess, query, lifecycle, requestSamples, runtimeTool,
-        modelRuntimeFactory, started, hydrateSteering, durableSteps, durableEvents, allocated, claimModes, readPendingQuestion, appended, compaction }
+      return { ...(await startProcess(restartLease, options.firstCut ?? false)), startProcess, query, lifecycle, requestSamples, runtimeTool,
+        readNewerSteer: () => newerSteer,
+        modelRuntimeFactory, started, hydrateSteering, durableSteps, durableEvents, allocated, claimModes, readPendingQuestion, appended, compaction, authorizeUsage }
     }
 
     it.each([{ childAt: "between", nextOrdinal: 3 }, { childAt: "later", nextOrdinal: 8 }] as const)(
@@ -3249,6 +3334,132 @@ describe("createCanonicalTurnRuntime", () => {
       expect(parts.filter(part => part.type === "tool_use")).toMatchObject([{ id: fingerprint.toolCallId, name: "agent.list" }])
       expect(parts.filter(part => part.type === "tool_result")).toMatchObject([{ toolUseId: fingerprint.toolCallId, content: canonicalJson(toolOutput) }])
       expect(parts.some(part => part.type === "text" && part.text.includes(steerText))).toBe(true)
+      expect(fixture.runtimeTool.execute).not.toHaveBeenCalled()
+    })
+
+    it("preserves the Step with an already committed agenda before its first model admission", async () => {
+      const fixture = await recoveryFixture({ committedAgenda: true })
+      try { await expect(fixture.execute()).resolves.toMatchObject({ status: "failed" }) }
+      finally { await fixture.runtime.close() }
+      expect(fixture.requestSamples[0]?.metadata.stepId).toBe(accepted.consumedByStepId)
+      expect(fixture.allocated).toEqual([])
+      expect(fixture.durableEvents.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE)).toHaveLength(2)
+    })
+
+    it.each([{ firstStep: true }, { firstStep: false }])("reuses the committed agenda through two cuts with firstStep=$firstStep", async ({ firstStep }) => {
+      const fixture = await recoveryFixture({ firstCut: "after-agenda", firstStep, ...(firstStep ? {} : { childAt: "between" }) })
+      const leaseAfter = (version: number) => ({ ...restartLease, ownerId: "agenda-worker-" + version, leaseVersion: restartLease.leaseVersion + version })
+      try { await expect(fixture.execute()).rejects.toMatchObject({ code: "lease_lost" }) }
+      finally { await fixture.runtime.close() }
+      const [stepId] = fixture.allocated
+      expect(stepId).toBeTruthy()
+      const start = fixture.durableEvents.find(event => event.type === "step.started" && event.correlationId === stepId)
+      const agenda = fixture.durableEvents.find(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE && event.correlationId === stepId)
+      const durableAgenda = structuredClone(agenda)
+      const input = firstStep ? original : accepted
+      expect(durableAgenda).toMatchObject({ causationId: start?.id,
+        payload: { resumeFence: { inputThroughSequence: String(input.acceptedSequence), consumedInputIds: [input.id] } } })
+      expect(fixture.authorizeUsage).not.toHaveBeenCalled()
+
+      const second = await fixture.startProcess(leaseAfter(1), true)
+      try { await expect(second.execute()).rejects.toMatchObject({ code: "lease_lost" }) }
+      finally { await second.runtime.close() }
+      expect(fixture.durableSteps.filter(step => step.taskId === rootTaskId)).toHaveLength(firstStep ? 1 : 2)
+      expect(fixture.durableEvents.some(event => event.type === "model.started")).toBe(false)
+      expect(fixture.authorizeUsage).not.toHaveBeenCalled()
+
+      const third = await fixture.startProcess(leaseAfter(2), false)
+      try { await expect(third.execute()).resolves.toMatchObject({ status: "failed" }) }
+      finally { await third.runtime.close() }
+      expect(fixture.allocated).toEqual([stepId])
+      expect(fixture.claimModes).toEqual([{ stepId, mode: "new" }, { stepId, mode: "retry" }, { stepId, mode: "retry" }])
+      expect(fixture.started.mock.calls.map(([value]) => [value.stepId, value.owner.ownerId])).toEqual([
+        [stepId, restartLease.ownerId], [stepId, leaseAfter(1).ownerId], [stepId, leaseAfter(2).ownerId],
+      ])
+      expect(fixture.durableEvents.filter(event => event.type === "step.started" && event.correlationId === stepId)).toEqual([start])
+      expect(fixture.durableEvents.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE && event.correlationId === stepId)).toEqual([durableAgenda])
+      expect(fixture.durableEvents.filter(event => event.type === "model.started")).toMatchObject([{ correlationId: stepId, causationId: agenda?.id }])
+      expect(fixture.authorizeUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        stepId, leaseOwnerId: leaseAfter(2).ownerId, leaseVersion: leaseAfter(2).leaseVersion,
+      }))
+      expect(fixture.compaction).toHaveBeenCalledOnce()
+      expect(fixture.requestSamples).toHaveLength(1)
+      const request = fixture.requestSamples[0]!
+      expect(request.metadata.stepId).toBe(stepId)
+      expect(request.continuation).toBeUndefined()
+      const parts = request.messages.flatMap(message => message.content)
+      expect(parts.some(part => part.type === "text" && part.text.includes(firstStep ? goal : steerText))).toBe(true)
+      if (!firstStep) {
+        expect(parts.filter(part => part.type === "tool_use")).toMatchObject([{ id: fingerprint.toolCallId, name: "agent.list" }])
+        expect(parts.filter(part => part.type === "tool_result")).toMatchObject([{ toolUseId: fingerprint.toolCallId, content: canonicalJson(toolOutput) }])
+      }
+      expect(fixture.runtimeTool.execute).not.toHaveBeenCalled()
+    })
+
+    it("leaves a genuine prior model admission on the ordinary next-Step path", async () => {
+      const fixture = await recoveryFixture({ committedAgenda: true, modelAlreadyStarted: true })
+      try { await expect(fixture.execute()).resolves.toMatchObject({ status: "failed" }) }
+      finally { await fixture.runtime.close() }
+      expect(fixture.allocated).toHaveLength(1)
+      expect(fixture.requestSamples[0]?.metadata.stepId).toBe(fixture.allocated[0])
+      expect(fixture.started.mock.calls[0]?.[0].preAgendaStep).toBeUndefined()
+      expect(fixture.query.mock.calls.some(([sql]) => sql.includes('AS "pendingApproval"'))).toBe(false)
+    })
+
+    it.each([
+      [{ committedBlocker: "ambiguous-admission" }, "committed_agenda_resume_fence_invalid"],
+      [{ committedBlocker: "model-usage" }, "committed_agenda_resume_fence_invalid"],
+      [{ committedBlocker: "approval" }, "committed_agenda_resume_fence_invalid"],
+      [{ committedBlocker: "wait" }, "committed_agenda_resume_fence_invalid"],
+      [{ committedBlocker: "inputs" }, "committed_agenda_resume_fence_invalid"],
+      [{ committedBlocker: "causation" }, "committed_agenda_resume_fence_invalid"],
+      [{ committedBlocker: "newer-steer" }, "committed_agenda_resume_fence_invalid"],
+      [{ committedBlocker: "origin", firstStep: true }, "committed_agenda_resume_fence_invalid"],
+      [{ effect: "item" }, "committed_agenda_resume_fence_invalid"],
+      [{ effect: "model" }, "committed_agenda_resume_fence_invalid"],
+      [{ effect: "wait" }, "committed_agenda_resume_fence_invalid"],
+      [{ duplicateRoot: true }, "cognitive_agenda_resume_fence_invalid"],
+      [{ committedBlocker: "late-admission" }, "pre-agenda Step proof"],
+      [{ committedBlocker: "agenda" }, "pre-agenda Step proof"],
+      [{ rejectAdmission: "lease" }, "task_graph_turn_fenced"],
+      [{ rejectAdmission: "profile" }, "pre-agenda Step proof"],
+    ] as const)("refuses incompatible committed-agenda evidence before any model or tool work", async (options, error) => {
+      const fixture = await recoveryFixture({ committedAgenda: true, ...options })
+      try { await expect(fixture.execute()).rejects.toThrow(error) }
+      finally { await fixture.runtime.close() }
+      expect(fixture.allocated).toEqual([])
+      expect(fixture.appended).not.toHaveBeenCalled()
+      expect(fixture.readPendingQuestion).not.toHaveBeenCalled()
+      expect(fixture.compaction).not.toHaveBeenCalled()
+      expect(fixture.authorizeUsage).not.toHaveBeenCalled()
+      expect(fixture.requestSamples).toEqual([])
+      expect(fixture.runtimeTool.execute).not.toHaveBeenCalled()
+    })
+
+    it("blocks model admission when a steer becomes durable after the reopened context was built", async () => {
+      const fixture = await recoveryFixture({ committedAgenda: true, committedBlocker: "late-steer" })
+      try { await expect(fixture.execute()).resolves.toMatchObject({ status: "failed", summary: "persistence_conflict" }) }
+      finally { await fixture.runtime.close() }
+      expect(fixture.allocated).toEqual([])
+      expect(fixture.started).toHaveBeenCalledOnce()
+      expect(fixture.claimModes).toEqual([{ stepId: accepted.consumedByStepId, mode: "retry" }])
+      expect(fixture.appended.mock.calls.filter(([event]) => event.type === "model.started")).toHaveLength(1)
+      const calls = fixture.query.mock.calls.map(([sql]) => sql)
+      const admission = calls.map(sql => sql.includes('AND "acceptedSequence" > $4')).lastIndexOf(true)
+      expect(admission).toBeGreaterThan(0)
+      const transaction = calls.slice(calls.lastIndexOf("BEGIN", admission), admission + 2)
+      const session = transaction.findIndex(sql => sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE"))
+      const turn = transaction.findIndex(sql => sql.includes('FROM "agent_turns"') && sql.includes("FOR UPDATE"))
+      const root = transaction.findIndex(sql => sql.includes('FROM "sub_agent_tasks"') && sql.includes("FOR UPDATE OF task"))
+      expect(session).toBeGreaterThan(0)
+      expect(turn).toBeGreaterThan(session)
+      expect(root).toBeGreaterThan(turn)
+      expect(transaction.at(-1)).toBe("ROLLBACK")
+      expect(fixture.durableEvents.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE)).toHaveLength(2)
+      expect(fixture.durableEvents.some(event => event.type === "model.started")).toBe(false)
+      expect(fixture.readNewerSteer()).toMatchObject({ targetTurnId: lease.turnId, status: "accepted", consumedAt: null, consumedByStepId: null })
+      expect(fixture.authorizeUsage).not.toHaveBeenCalled()
+      expect(fixture.requestSamples).toHaveLength(0)
       expect(fixture.runtimeTool.execute).not.toHaveBeenCalled()
     })
 

@@ -8,7 +8,7 @@ import { buildCognitiveAgendaStepReceipt } from "./turns/cognitive-agenda-progre
 import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./turns/cognitive-agenda-receipt.js"
 import type { TurnLease } from "./turns/lease.js"
 
-const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root", ownerId: "replacement", leaseVersion: 3 }
+const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root", ownerId: "replacement", leaseVersion: 3, clientMessageId: "start" }
 const lease: TurnLease = { ...scope, leaseStartedAt: new Date(0), leaseExpiresAt: new Date(60_000) }
 const prior = { id: "step-a", taskId: scope.rootTaskId, ordinal: 3, attempt: 1, status: "completed",
   errorCode: null, inputThroughSequence: "10", consumedInputIds: ["initial"] }
@@ -84,7 +84,7 @@ describe("canonical agenda resume fencing", () => {
     expect(stepProof?.[0]).toContain("IS NOT TRUE")
     expect(stepProof?.[1]).toEqual([scope.sessionId, scope.turnId, scope.rootTaskId, successor.id, 4, "14",
       '["steer-14"]', "12", started.idempotencyKey, 3, prior.id, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE,
-      OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, scope.userId])
+      OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, scope.userId, null])
     expect(inputProof?.[0]).toContain('accepted."idempotencyKey" = \'agent-command:\' || input."clientMessageId"')
     expect(inputProof?.[0]).toContain('message."content"->\'parts\' = input."content"')
     expect(inputProof?.[1]).toEqual([scope.sessionId, scope.turnId, scope.userId, successor.id, successor.consumedInputIds, 2])

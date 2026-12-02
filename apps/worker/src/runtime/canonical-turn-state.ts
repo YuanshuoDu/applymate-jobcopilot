@@ -140,7 +140,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       && Object.keys(persistedInput).every(key => ORDINARY_OBJECTIVE_INPUT_KEYS.has(key))
       && persistedIntent.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && validate(TurnIntentSchema, persistedIntent)
       ? { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: turn.rootTaskId,
-        ownerId: lease.ownerId, leaseVersion: lease.leaseVersion } : undefined
+        ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, clientMessageId: persistedInput.clientMessageId } : undefined
     const agendaScope = await validateCanonicalAgendaResumeFence({ client, receipt: restoredAgenda,
       steps: stepsResult.rows, events: eventsResult.rows, ordinaryObjective })
     // The consumer writes only Wait rows. Keep its writes out of the pre-agenda admission path.

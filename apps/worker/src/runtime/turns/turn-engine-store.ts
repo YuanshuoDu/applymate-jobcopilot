@@ -12,7 +12,7 @@ import { nativeSemanticSchemaConflict, readNativeSemanticRejectionsWithClient } 
 import { commitTurnNoProgress } from "./turn-engine-no-progress-terminalization.js"
 import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
 import { updateItemWithJobSourceProofWithClient } from "../tools/job-source-proof-repo.js"
-import { admitPreAgendaStep } from "../canonical-turn-agenda-resume.js"
+import { admitCommittedAgendaModelStart, admitPreAgendaStep } from "../canonical-turn-agenda-resume.js"
 function json(value: RepositoryJsonValue): string { return JSON.stringify(value) }
 function sameJson(left: unknown, right: unknown): boolean { return JSON.stringify(toRepositoryJson(left)) === JSON.stringify(toRepositoryJson(right)) }
 function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: number, sessionParameter: number, allowWaiting = false): { sql: string; values: unknown[] } {
@@ -47,10 +47,13 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
         await client.query("BEGIN")
         await client.query("SELECT set_config($1, $2, true)", ["app.user_id", input.owner.userId])
         const reuse = input.preAgendaStep
+        let reopened: (() => void) | undefined
         if (reuse) {
           if (input.stepId !== reuse.stepId || input.ordinal !== reuse.ordinal || input.attempt !== reuse.attempt
-            || input.inputThroughSequence !== reuse.inputThroughSequence || !sameJson(input.consumedInputIds, reuse.consumedInputIds)
-            || !await admitPreAgendaStep(client, reuse, input.owner, input.modelProfileSnapshot)) throw conflict("pre-agenda Step proof")
+            || input.inputThroughSequence !== reuse.inputThroughSequence || !sameJson(input.consumedInputIds, reuse.consumedInputIds)) throw conflict("pre-agenda Step proof")
+          const admission = await admitPreAgendaStep(client, reuse, input.owner, input.modelProfileSnapshot)
+          if (!admission) throw conflict("pre-agenda Step proof")
+          reopened = admission.afterCommit
         } else {
           if (!await lockOpenSession(client, input.owner) || !await lockOwnedTurn(client, input.owner)) throw conflict(`step ${input.stepId}`)
           await assertSessionWorkAdmission(client, input.owner)
@@ -63,6 +66,7 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
             || (reuse && Number(row.ordinal) !== reuse.ordinal)
             || !sameJson(row.consumedInputIds, input.consumedInputIds) || !sameJson(row.modelProfileSnapshot, input.modelProfileSnapshot)) throw conflict(`step ${input.stepId} identity`)
           await client.query("COMMIT"); committed = true
+          reopened?.()
           return { id: String(row.id), ordinal: Number(row.ordinal) }
         }
         if (reuse) throw conflict("pre-agenda Step missing")
@@ -192,7 +196,13 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
         return updateResultItem()
       })
     },
-    async appendEvent(input): Promise<{ id: string }> { return (await appendTurnEngineEventBatch(pool, [input]))[0]! },
+    async appendEvent(input, proof): Promise<{ id: string }> {
+      if (!proof) return (await appendTurnEngineEventBatch(pool, [input]))[0]!
+      return tenantTransaction(pool, input.owner.userId, async client => {
+        await admitCommittedAgendaModelStart(client, proof, input)
+        return (await appendTurnEngineEventBatch(pool, [input], client))[0]!
+      })
+    },
     async appendEvents(inputs): Promise<readonly { id: string }[]> { return appendTurnEngineEventBatch(pool, inputs) },
     async recordFinalResponse(input) {
       if (input.owner.kind !== "turn") throw conflict(`child final response ${input.owner.taskId}`)

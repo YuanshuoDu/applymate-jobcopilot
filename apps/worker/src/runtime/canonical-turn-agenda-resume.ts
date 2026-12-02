@@ -8,12 +8,15 @@ import {
 import type { TurnLease } from "./turns/lease.js"
 import type { ExecutionOwnerFence } from "./execution-owner.js"
 import { lockTaskGraphScope } from "./subagents/task-graph-pg-state.js"
-import { hasExactConsumedSteer, hasUnconsumedPreAgendaWait, ownedPreAgendaRootEvent, parsePreAgendaStep, preAgendaProfileKey, preAgendaSequence,
+import { hasExactConsumedStepInputs, hasUnconsumedPreAgendaWait, ownedPreAgendaRootEvent, parsePreAgendaStep, preAgendaProfileKey, preAgendaSequence,
   readPreAgendaSuccessor,
   type PreAgendaScope, type PreAgendaStep } from "./turns/turn-pre-agenda-resume.js"
+import { committedAgendaHasNoActiveWork, committedModelStart, hasNewerCommittedAgendaSteer, readCommittedAgenda, recheckCommittedAgenda,
+  type CommittedAgendaResume } from "./turns/turn-committed-agenda-resume.js"
+import { TurnEngineError, type TurnEngineEventInput } from "./turns/turn-engine-types.js"
 
 type Row = Record<string, unknown>
-type Scope = PreAgendaScope & Readonly<Pick<TurnLease, "ownerId" | "leaseVersion">>
+type Scope = PreAgendaScope & Readonly<Pick<TurnLease, "ownerId" | "leaseVersion"> & { clientMessageId: string }>
 type QueryClient = Pick<pg.PoolClient, "query">
 
 export type PreAgendaStepResume = Readonly<{
@@ -24,15 +27,19 @@ export type PreAgendaStepResume = Readonly<{
   consumedInputIds: readonly string[]
   priorConsumedInputIds: readonly string[]
   startEventId: string
+  committedAgenda?: CommittedAgendaResume
 }>
 
-const proofs = new WeakMap<PreAgendaStepResume, Readonly<{
+type Proof = Readonly<{
   scope: Scope
-  previous: PreAgendaStep
+  previous?: PreAgendaStep
   latest: PreAgendaStep
-  closure: NonNullable<ReturnType<typeof closedStepEvidence>>
+  closure?: NonNullable<ReturnType<typeof closedStepEvidence>>
   start: NonNullable<Awaited<ReturnType<typeof readPreAgendaSuccessor>>>
-}>>()
+  committedAgenda?: CommittedAgendaResume
+}>
+const proofs = new WeakMap<PreAgendaStepResume, Proof>()
+const reopenedCommittedSteps = new WeakMap<PreAgendaStepResume, Proof>()
 
 function object(value: unknown): Row {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Row : {}
@@ -88,6 +95,48 @@ function closedStepEvidence(events: readonly Row[], scope: PreAgendaScope, step:
   return { agendaId: agenda.id, closeId: close.id, agendaSequence, closedSequence, receipt: canonicalJson(eventPayload(agenda.payload)) }
 }
 
+function rememberProof(data: Proof): PreAgendaStepResume {
+  const { latest, previous, start, committedAgenda } = data
+  const proof = Object.freeze({ stepId: latest.id, ordinal: latest.ordinal, attempt: 1 as const, startEventId: start.eventId,
+    inputThroughSequence: latest.cursor, consumedInputIds: Object.freeze([...latest.inputIds]),
+    priorConsumedInputIds: Object.freeze([...(previous?.inputIds ?? [])]), ...(committedAgenda ? { committedAgenda } : {}) })
+  proofs.set(proof, { ...data, scope: { ...data.scope }, latest: { ...latest, inputIds: proof.consumedInputIds },
+    ...(previous ? { previous: { ...previous, inputIds: proof.priorConsumedInputIds } } : {}) })
+  return proof
+}
+
+async function proveCommittedStep(
+  client: QueryClient, scope: Scope, steps: readonly Row[], events: readonly Row[], receipt: CognitiveAgendaReceipt,
+): Promise<"current" | PreAgendaStepResume> {
+  const last = steps.at(-1), older = steps.at(-2)
+  if (last?.taskId !== scope.rootTaskId || last.status !== "streaming" || receipt.schemaVersion !== COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION) return "current"
+  const modelStart = committedModelStart(events, scope, receipt.stepId)
+  if (modelStart === "started") return "current"
+  // The canonical runner commits model.started before entering usage authorization or the provider.
+  if (modelStart === "conflict") throw new Error("committed_agenda_resume_fence_invalid")
+  const latest = parsePreAgendaStep(last, scope.rootTaskId)
+  if (!latest) throw new Error("committed_agenda_resume_fence_invalid")
+  if (steps.slice(0, -1).some(step => step.status === "streaming" || step.ordinal === latest.ordinal)) {
+    throw new Error("committed_agenda_resume_fence_invalid")
+  }
+  const previous = older && parsePreAgendaStep(older, scope.rootTaskId)
+  const closure = previous && older?.status === "completed" && older.errorCode === null
+    ? closedStepEvidence(events, scope, previous) : null
+  if (older && (!previous || !closure || previous.ordinal >= latest.ordinal)) throw new Error("committed_agenda_resume_fence_invalid")
+  const priorReceipt = previous && closure
+    ? parseCognitiveAgendaReceipt(JSON.parse(closure.receipt) as unknown, { ...scope, taskId: scope.rootTaskId, stepId: previous.id }) : undefined
+  if (older && (!priorReceipt?.resumeFence || !matchesFence(priorReceipt, older))) throw new Error("committed_agenda_resume_fence_invalid")
+  const committedAgenda = readCommittedAgenda(events, scope, latest)
+  const start = committedAgenda && committedAgenda.receiptJson === canonicalJson(receipt)
+    ? await readPreAgendaSuccessor(client, scope, previous ?? undefined, latest, closure?.closedSequence ?? 0n, committedAgenda.eventId) : null
+  if (!committedAgenda || !start || start.eventId !== committedAgenda.startEventId || start.sequence >= committedAgenda.sequence
+    || !await hasExactConsumedStepInputs(client, scope, previous ?? undefined, latest, scope.clientMessageId)
+    || !await committedAgendaHasNoActiveWork(client, scope)
+    || await hasNewerCommittedAgendaSteer(client, scope, latest.cursor)) throw new Error("committed_agenda_resume_fence_invalid")
+  return rememberProof({ scope, previous: previous ?? undefined, latest, closure: closure ?? undefined, start,
+    committedAgenda: Object.freeze({ ...committedAgenda, previousGoalRevision: priorReceipt?.goalRevision }) })
+}
+
 export async function validateCanonicalAgendaResumeFence(input: Readonly<{
   client: QueryClient
   receipt: CognitiveAgendaReceipt | undefined
@@ -96,7 +145,8 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
   ordinaryObjective: Scope | undefined
 }>): Promise<"current" | PreAgendaStepResume> {
   const { receipt, steps, events, ordinaryObjective: scope } = input
-  if (!receipt?.resumeFence || matchesFence(receipt, steps.at(-1))) return "current"
+  if (!receipt?.resumeFence) return "current"
+  if (matchesFence(receipt, steps.at(-1))) return scope ? proveCommittedStep(input.client, scope, steps, events, receipt) : "current"
 
   // Child Steps share the Turn's physical ordinal sequence. Only the scoped Root rows establish adjacency.
   const previous = steps.at(-2), latest = steps.at(-1)
@@ -109,13 +159,8 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
       const closure = closedStepEvidence(events, scope, priorStep)
       const start = closure && closure.receipt === canonicalJson(receipt)
         ? await readPreAgendaSuccessor(input.client, scope, priorStep, successor, closure.closedSequence) : null
-      if (closure && start && await hasExactConsumedSteer(input.client, scope, priorStep, successor)) {
-        const proof = Object.freeze({ stepId: successor.id, ordinal: successor.ordinal, attempt: 1 as const, startEventId: start.eventId,
-          inputThroughSequence: successor.cursor, consumedInputIds: Object.freeze([...successor.inputIds]),
-          priorConsumedInputIds: Object.freeze([...priorStep.inputIds]) })
-        proofs.set(proof, { scope: { ...scope }, previous: { ...priorStep, inputIds: proof.priorConsumedInputIds },
-          latest: { ...successor, inputIds: proof.consumedInputIds }, closure, start })
-        return proof
+      if (closure && start && await hasExactConsumedStepInputs(input.client, scope, priorStep, successor)) {
+        return rememberProof({ scope, previous: priorStep, latest: successor, closure, start })
       }
     }
   }
@@ -123,8 +168,9 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
 }
 
 
-async function recheckPredecessor(client: QueryClient, data: NonNullable<ReturnType<typeof proofs.get>>): Promise<boolean> {
+async function recheckPredecessor(client: QueryClient, data: Proof): Promise<boolean> {
   const { scope, previous, closure } = data
+  if (!previous || !closure) return previous === undefined && closure === undefined && data.committedAgenda !== undefined
   const coordinates = [scope.sessionId, scope.turnId, scope.rootTaskId, previous.id]
   const step = await client.query<Row>(`SELECT "id", "taskId", "ordinal", "attempt", "status", "errorCode", "inputThroughSequence", "consumedInputIds"
     FROM "agent_steps" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "id" = $4`, coordinates)
@@ -146,22 +192,48 @@ async function recheckPredecessor(client: QueryClient, data: NonNullable<ReturnT
     && exact.agendaSequence === closure.agendaSequence && exact.closedSequence === closure.closedSequence && exact.receipt === closure.receipt
 }
 
-/** Checks a one-use proof inside the existing Step store's tenant transaction. */
-export async function admitPreAgendaStep(
-  client: QueryClient, proof: PreAgendaStepResume, owner: ExecutionOwnerFence, modelProfileSnapshot: unknown,
-): Promise<boolean> {
-  const data = proofs.get(proof)
-  if (!data || owner.kind !== "turn") return false
-  const { scope, previous, latest, closure, start } = data
-  if (owner.userId !== scope.userId || owner.sessionId !== scope.sessionId || owner.turnId !== scope.turnId
-    || owner.taskId !== scope.rootTaskId || owner.rootTaskId !== scope.rootTaskId
-    || owner.ownerId !== scope.ownerId || owner.leaseVersion !== scope.leaseVersion
-    || preAgendaProfileKey(modelProfileSnapshot) !== start.profileKey) return false
-  proofs.delete(proof)
+function matchesOwner(scope: Scope, owner: ExecutionOwnerFence): boolean {
+  return owner.kind === "turn" && owner.userId === scope.userId && owner.sessionId === scope.sessionId && owner.turnId === scope.turnId
+    && owner.taskId === scope.rootTaskId && owner.rootTaskId === scope.rootTaskId
+    && owner.ownerId === scope.ownerId && owner.leaseVersion === scope.leaseVersion
+}
+
+async function lockAndRecheckStep(client: QueryClient, data: Proof): Promise<boolean> {
+  const { scope, previous, latest, closure, start, committedAgenda } = data
   await lockTaskGraphScope(client, { ...scope, parentTaskId: scope.rootTaskId, stepId: latest.id, parentAttemptCount: 1,
     turnLeaseOwner: scope.ownerId, turnLeaseVersion: scope.leaseVersion, parentLeaseOwner: scope.ownerId }, true)
-  if (!await recheckPredecessor(client, data) || await hasUnconsumedPreAgendaWait(client, scope)) return false
-  const current = await readPreAgendaSuccessor(client, scope, previous, latest, closure.closedSequence)
+  if (!await recheckPredecessor(client, data)) return false
+  if (committedAgenda) {
+    if (!await recheckCommittedAgenda(client, scope, latest, committedAgenda)
+      || !await committedAgendaHasNoActiveWork(client, scope)) return false
+  } else if (await hasUnconsumedPreAgendaWait(client, scope)) return false
+  const current = await readPreAgendaSuccessor(client, scope, previous, latest, closure?.closedSequence ?? 0n, committedAgenda?.eventId)
   return current?.eventId === start.eventId && current.sequence === start.sequence && current.profileKey === start.profileKey
-    && await hasExactConsumedSteer(client, scope, previous, latest)
+    && await hasExactConsumedStepInputs(client, scope, previous, latest, scope.clientMessageId)
+}
+
+/** Checks a one-use proof. The model-start proof is issued only after the Step reopen commits. */
+export async function admitPreAgendaStep(
+  client: QueryClient, proof: PreAgendaStepResume, owner: ExecutionOwnerFence, modelProfileSnapshot: unknown,
+): Promise<false | Readonly<{ afterCommit?: () => void }>> {
+  const data = proofs.get(proof)
+  if (!data || !matchesOwner(data.scope, owner) || preAgendaProfileKey(modelProfileSnapshot) !== data.start.profileKey) return false
+  proofs.delete(proof)
+  if (!await lockAndRecheckStep(client, data)) return false
+  return data.committedAgenda ? { afterCommit: () => { reopenedCommittedSteps.set(proof, data) } } : {}
+}
+
+/** Caller appends model.started in this transaction while the Web input admission locks remain held. */
+export async function admitCommittedAgendaModelStart(client: QueryClient, proof: PreAgendaStepResume, input: TurnEngineEventInput): Promise<void> {
+  const data = reopenedCommittedSteps.get(proof)
+  if (!data?.committedAgenda || !matchesOwner(data.scope, input.owner) || input.type !== "model.started" || input.itemId !== null
+    || input.actor !== undefined || input.correlationId !== data.latest.id || input.causationId !== data.committedAgenda.eventId
+    || input.idempotencyKey !== `turn:${data.scope.turnId}:event:model-started:${data.latest.id}`) {
+    throw new TurnEngineError("persistence_conflict", "Committed agenda model admission is inconsistent")
+  }
+  reopenedCommittedSteps.delete(proof)
+  if (!await lockAndRecheckStep(client, data)) throw new TurnEngineError("persistence_conflict", "Committed agenda changed before model admission")
+  if (await hasNewerCommittedAgendaSteer(client, data.scope, data.latest.cursor)) {
+    throw new TurnEngineError("persistence_conflict", "An accepted steer changed the context before model admission")
+  }
 }
