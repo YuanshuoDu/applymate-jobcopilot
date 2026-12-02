@@ -362,6 +362,9 @@ const completedFillAttachmentDiagnostics = ["request_body_unavailable", "multipa
 const reviewedMultipartReleaseEntryMarker = "REVIEWED_MULTIPART_RELEASE_ENTERED"
 const reviewedMultipartContentLengthPrefix = "REVIEWED_MULTIPART_CONTENT_LENGTH_RELATION"
 const reviewedMultipartContentLengthRelations = ["absent", "matches", "mismatch", "invalid", "unavailable"] as const
+const reviewedMultipartGatePhasePrefix = "REVIEWED_MULTIPART_GATE_PHASE"
+const reviewedMultipartGatePhases = ["route_entry", "candidate_admitted", "candidate_rejected", "verification_rejected", "verification_accepted",
+  "fence_stopped", "fence_inactive", "fence_uncertain", "fence_ready", "release_invoked"] as const
 const completedFillRouteBoundaryPrefix = "COMPLETED_FILL_ROUTE_BOUNDARY"
 const completedFillRouteBoundaries = ["route_install_registered", "route_install_unconfirmed", "route_arm_accepted", "route_arm_rejected",
   "route_entry_same_page_main_frame", "route_entry_other_page", "route_entry_other_frame", "route_entry_relation_unknown",
@@ -1511,9 +1514,15 @@ function reviewedMultipartContentLengthRelation(lines: readonly string[]) {
   return reviewedMultipartContentLengthRelations.find(value => candidates[0] === prefix + value) ?? "unknown"
 }
 
+function reviewedMultipartGatePhaseTrace(lines: readonly string[]) {
+  const values = lines.filter(line => line === reviewedMultipartGatePhasePrefix || line.startsWith(reviewedMultipartGatePhasePrefix + " "))
+  if (values.length > reviewedMultipartGatePhases.length) return ["unknown"]
+  return values.map(line => safeDiagnosticEnum(line.slice(reviewedMultipartGatePhasePrefix.length).trim(), reviewedMultipartGatePhases, "unknown"))
+}
+
 function multipartTerminalProofDiagnosticProjection(input: {
   attachmentCapture: unknown; attachmentDetail: unknown; releaseEntry: unknown; contentLengthRelation: unknown
-  receiver: unknown; task: unknown; attempt: unknown; queue: unknown; proof: unknown; reconciliationFailed: unknown
+  routePhases: unknown; receiver: unknown; task: unknown; attempt: unknown; queue: unknown; proof: unknown; reconciliationFailed: unknown
 }) {
   const receiver = jsonRecord(input.receiver), task = jsonRecord(input.task), attempt = jsonRecord(input.attempt)
   const queue = jsonRecord(input.queue), proof = jsonRecord(input.proof)
@@ -1523,6 +1532,8 @@ function multipartTerminalProofDiagnosticProjection(input: {
     attachmentDetail: safeDiagnosticEnum(input.attachmentDetail, MULTIPART_ATTACHMENT_DIAGNOSTIC_STATES),
     releaseEntry: safeDiagnosticEnum(input.releaseEntry, ["entered", "not_observed", "unknown"], "unknown"),
     contentLengthRelation: safeDiagnosticEnum(input.contentLengthRelation, [...reviewedMultipartContentLengthRelations, "not_observed", "unknown"], "unknown"),
+    routePhases: Array.isArray(input.routePhases) ? input.routePhases.slice(0, reviewedMultipartGatePhases.length)
+      .map(value => safeDiagnosticEnum(value, reviewedMultipartGatePhases, "unknown")) : ["unknown"],
     receiver: { requests: safeDiagnosticCount(receiver?.requests), accepted: safeDiagnosticCount(receiver?.accepted), receipts: safeDiagnosticCount(receiver?.receipts) },
     task: {
       identity: safeDiagnosticEnum(task?.identity, ["exact", "missing", "ambiguous", "unavailable"]),
@@ -1609,6 +1620,7 @@ async function multipartTerminalProofDiagnostic(input: {
     attachmentDetail: completedFillAttachmentDiagnostic(input.worker.lines),
     releaseEntry: reviewedMultipartReleaseEntry(input.worker.lines),
     contentLengthRelation: reviewedMultipartContentLengthRelation(input.worker.lines),
+    routePhases: reviewedMultipartGatePhaseTrace(input.worker.lines),
     receiver: stats && { requests: stats.reviewedReceiverRequestCount, accepted: stats.reviewedReceiverAcceptedCount, receipts: stats.reviewedReceiverReceiptCount },
     task, attempt, queue, proof, reconciliationFailed: input.worker.lines.includes("REVIEWED_MULTIPART_QUEUE_RECONCILE_FAILED"),
   })
@@ -1619,6 +1631,7 @@ describe("multipart terminal proof diagnostic projection", () => {
     const projected = multipartTerminalProofDiagnosticProjection({
       attachmentCapture: "attachment_unavailable", attachmentDetail: detail,
       releaseEntry: "not_observed", contentLengthRelation: "not_observed",
+      routePhases: [],
       receiver: null, task: null, attempt: null, queue: null, proof: null, reconciliationFailed: false,
     })
     expect(projected.attachmentDetail).toBe(detail)
@@ -1633,12 +1646,23 @@ describe("multipart terminal proof diagnostic projection", () => {
     expect(reviewedMultipartContentLengthRelation([])).toBe("not_observed")
   })
 
+  it("projects only the finite active-route phase trace", () => {
+    expect(reviewedMultipartGatePhaseTrace([
+      reviewedMultipartGatePhasePrefix + " route_entry",
+      reviewedMultipartGatePhasePrefix + " candidate_admitted",
+      reviewedMultipartGatePhasePrefix + " verification_rejected",
+      reviewedMultipartGatePhasePrefix + " private_request_value",
+    ])).toEqual(["route_entry", "candidate_admitted", "verification_rejected", "unknown"])
+    expect(reviewedMultipartGatePhaseTrace([])).toEqual([])
+  })
+
   it("keeps exact bounded state while dropping identities and payloads", () => {
     const attachmentDetail = completedFillAttachmentDiagnostic([
       completedFillAttachmentDiagnosticPrefix + " request_body_unavailable",
     ])
     const projected = multipartTerminalProofDiagnosticProjection({
       attachmentCapture: "bound", attachmentDetail, releaseEntry: "entered", contentLengthRelation: "mismatch",
+      routePhases: ["route_entry", "candidate_admitted", "verification_accepted", "fence_ready", "release_invoked"],
       receiver: { requests: 1, accepted: 1, receipts: 1, body: "private_body" },
       task: { identity: "exact", status: "submitted", checkpoint: "submission_verified", id: "private_task" },
       attempt: { identity: "exact", state: "submitted", responsePresent: true, constraintMatches: true, responseRef: "private_response" },
@@ -1649,6 +1673,7 @@ describe("multipart terminal proof diagnostic projection", () => {
     })
     expect(projected).toEqual({ attachmentCapture: "bound", attachmentDetail: "request_body_unavailable",
       releaseEntry: "entered", contentLengthRelation: "mismatch",
+      routePhases: ["route_entry", "candidate_admitted", "verification_accepted", "fence_ready", "release_invoked"],
       receiver: { requests: 1, accepted: 1, receipts: 1 },
       task: { identity: "exact", status: "submitted", checkpoint: "submission_verified" },
       attempt: { identity: "exact", state: "submitted", responsePresent: true, constraintMatches: true },
@@ -1671,6 +1696,7 @@ describe("multipart terminal proof diagnostic projection", () => {
     const projected = multipartTerminalProofDiagnosticProjection({
       attachmentCapture: "private_error", attachmentDetail: privateText,
       releaseEntry: privateText, contentLengthRelation: privateText,
+      routePhases: [privateText],
       receiver: { requests: -1, accepted: Number.MAX_SAFE_INTEGER, receipts: "private_count" },
       task: { identity: "private_id", status: "private_status", checkpoint: "private_checkpoint" },
       attempt: { identity: "private_id", state: "private_state", responsePresent: "private_ref", constraintMatches: 1 },
@@ -1680,6 +1706,7 @@ describe("multipart terminal proof diagnostic projection", () => {
     })
     expect(projected).toEqual({ attachmentCapture: "other", attachmentDetail: "other",
       releaseEntry: "unknown", contentLengthRelation: "unknown",
+      routePhases: ["unknown"],
       receiver: { requests: null, accepted: null, receipts: null },
       task: { identity: "other", status: "other", checkpoint: "other" },
       attempt: { identity: "other", state: "other", responsePresent: false, constraintMatches: false },

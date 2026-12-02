@@ -108,6 +108,14 @@ describe("reviewed synthetic multipart capture diagnostics", () => {
     expect(observed.reports.filter(marker => marker === "REVIEWED_MULTIPART_RELEASE_ENTERED")).toHaveLength(1)
   })
 
+  it("forwards only the active fixture's fixed route-phase callback", async () => {
+    const active = await observeResult(Buffer.from("not multipart"))
+    active.transport!.observePhase("fence_ready")
+    expect(active.reports.filter(marker => marker === "REVIEWED_MULTIPART_GATE_PHASE fence_ready")).toHaveLength(1)
+    const completed = await observeResult(Buffer.from("not multipart"), undefined, true)
+    expect(completed.transport).not.toHaveProperty("observePhase")
+  })
+
   it("leaves completed-fill transport reports unchanged", async () => {
     await expect(observe(Buffer.from("not multipart"), undefined, true)).resolves.toEqual([
       "REVIEWED_MULTIPART_CAPTURE attachment_unavailable",

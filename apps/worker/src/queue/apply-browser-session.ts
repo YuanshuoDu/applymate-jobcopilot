@@ -19,8 +19,9 @@ import {
   prepareCompletedFillReviewedBrowser, prepareReviewedRequestVerification, readProtectedReviewedForm, readReviewedSubmissionRequirement,
   UNVERIFIED_COMPLETED_FILL_BROWSER, validateCompletedFillBrowserOptions, type CompletedFillBrowserOptions, type CompletedFillBrowserResult,
 } from "./application-completed-fill-browser.js";
+import type { ActiveReviewedRoutePhaseObserver } from "./application-submission-route-candidate.js";
 export type ProtectReviewedSubmitTransport = (page: Page, intent: SubmissionRequestIntent, attemptToken: string) =>
-  Promise<Readonly<{ release: ReviewedSubmissionRelease; observeReceipt(signal: AbortSignal): Promise<ReviewedSubmissionReceipt> }> | null>;
+  Promise<Readonly<{ release: ReviewedSubmissionRelease; observeReceipt(signal: AbortSignal): Promise<ReviewedSubmissionReceipt>; observePhase?: ActiveReviewedRoutePhaseObserver }> | null>;
 
 export async function runApplyBrowserSession(context: ApplyJobRunContext, protectReviewedTransport?: ProtectReviewedSubmitTransport): Promise<void> {
   await runBrowserSession(context, protectReviewedTransport);
@@ -186,7 +187,7 @@ async function runBrowserSession(
               receiptPromise = waitForSubmissionAcknowledgement(observerSignal => prepared.observeReceipt(observerSignal), signal)
                 .then(value => isReviewedSubmissionReceipt(value, prepared.attemptToken) ? value : uncertain).catch(() => uncertain);
             };
-            const guards = prepareReviewedRequestProtection(reviewedCoverLetter, release, prepared.attemptToken, startReceiptObservation);
+            const guards = prepareReviewedRequestProtection(reviewedCoverLetter, release, prepared.attemptToken, startReceiptObservation, prepared.observePhase);
             const stillOriginal = (intent: SubmissionRequestIntent) => matchesSubmissionRequest(form.intent, {
               url: () => intent.url, method: () => intent.method,
             });
@@ -220,15 +221,15 @@ async function prepareProtectedReviewedForm(page: Page, protect: ProtectReviewed
       released = true;
       return transport.release(request, signal);
     };
-    return { form, attemptToken, release, observeReceipt: transport.observeReceipt.bind(transport) };
+    return { form, attemptToken, release, observeReceipt: transport.observeReceipt.bind(transport), observePhase: transport.observePhase };
   } catch { return null; }
 }
 
-export function prepareReviewedRequestProtection(text: string, release: ReviewedSubmissionRelease, attemptToken: string, afterFenceCommitted: () => void): {
+export function prepareReviewedRequestProtection(text: string, release: ReviewedSubmissionRelease, attemptToken: string, afterFenceCommitted: () => void, observePhase?: ActiveReviewedRoutePhaseObserver): {
   protection: SubmissionRequestProtection; bind(field: ReviewedGreenhouseSubmitField): boolean;
 } {
   const { bind, verify } = prepareReviewedRequestVerification(text);
-  return { bind, protection: { kind: "reviewed-required", release, attemptToken, afterFenceCommitted, verify } };
+  return { bind, protection: { kind: "reviewed-required", release, attemptToken, afterFenceCommitted, verify, observePhase } };
 }
 
 export function isAllowedAtsDestination(rawUrl: string, flow: FlowType | null, approvedUrl: string): boolean {

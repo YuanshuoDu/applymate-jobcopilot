@@ -14,7 +14,6 @@ const MAX_BODY_BYTES = 5 * 1024 * 1024 + 256 * 1024
 const MAX_RECEIPT_BYTES = 1024
 const NATIVE_HEADERS = new Set(["content-type", "content-length", "content-encoding"])
 const RECEIVER_HEADERS = new Set([...NATIVE_HEADERS, "host", ATTEMPT, "transfer-encoding"])
-
 const reviewedPostHeaders = (capture, attemptToken) => ({
   ...capture.headers, host: HOST, "content-length": String(capture.body.length), [ATTEMPT]: attemptToken,
 })
@@ -193,6 +192,7 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
     page.once("close", () => page.off("request", inspect))
     return {
       ...(placeApprovedResume ? { placeApprovedResume } : {}),
+      ...(nativeResume === "path-attested" ? { observePhase(phase) { report("REVIEWED_MULTIPART_GATE_PHASE " + phase) } } : {}),
       async release(request, signal) {
         if (nativeResume === "path-attested" && !releaseReported) { releaseReported = true; report("REVIEWED_MULTIPART_RELEASE_ENTERED") }
         if (used || signal.aborted) return { status: "not_started", attemptToken }
