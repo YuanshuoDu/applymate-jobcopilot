@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest"
 import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
 import { buildCognitiveAgendaStepReceipt } from "./cognitive-agenda-progress-delta.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
-import { committedAgendaHasNoActiveWork, committedAgendaReceipt, committedModelStart, hasNewerCommittedAgendaSteer,
+import { committedAgendaHasNoActiveWork, committedAgendaReceipt, committedModelStart,
   readCommittedAgenda, recheckCommittedAgenda } from "./turn-committed-agenda-resume.js"
 
 const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root" }
@@ -80,11 +80,4 @@ describe("private committed Root agenda evidence", () => {
     expect(query.mock.calls[0]?.[1]).toEqual([scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId])
   })
 
-  it("queries only live same-Turn steers above the exact input cursor", async () => {
-    const { client, query } = fakeRows([{ id: "newer-input" }])
-    await expect(hasNewerCommittedAgendaSteer(client, scope, step.cursor)).resolves.toBe(true)
-    expect(query.mock.calls[0]?.[0]).toContain(`"delivery" = 'steer' AND "status" IN ('accepted', 'queued')`)
-    expect(query.mock.calls[0]?.[0]).toContain(`"consumedByStepId" IS NULL AND "consumedAt" IS NULL AND "cancelledAt" IS NULL LIMIT 1`)
-    expect(query.mock.calls[0]?.[1]).toEqual([scope.sessionId, scope.userId, scope.turnId, "9"])
-  })
 })

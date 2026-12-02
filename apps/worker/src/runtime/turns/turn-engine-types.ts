@@ -16,17 +16,15 @@ import type { TurnEngineQueryClient } from "./turn-engine-owner-sql.js"
 import type { CognitiveAgendaReceipt } from "./cognitive-agenda-receipt.js"
 import type { TurnEngineToolExecutor } from "./turn-engine-tool-executor.js"
 export type { TurnEngineToolExecutor } from "./turn-engine-tool-executor.js"
-
 export type TurnEngineItemType = "agent_message" | "reasoning_summary" | "tool_call" | "tool_result" | "question" | "error"
 export type TurnEngineItemPhase = "commentary" | "final_answer" | null
 export type TurnEngineItemStatus = "started" | "streaming" | "completed" | "failed" | "interrupted"
-
 export type TurnEngineStep = {
   readonly id: string
   /** Stored order allocated while holding the Turn row lock. */
   readonly ordinal: number
+  readonly agendaSuccessor?: import("./turn-execution-agenda-supersession.js").AgendaSuccessorBinding
 }
-
 export type TurnEngineItem = {
   readonly id: string
   readonly revision: number
@@ -96,6 +94,7 @@ export type TurnEngineStore = {
     consumedInputIds: readonly string[]
     modelProfileSnapshot: RepositoryJsonValue
     now: Date
+    afterAgendaRetirement?: TurnResumeState["retiredAgenda"]
   } & Pick<TurnResumeState, "preAgendaStep">): Promise<TurnEngineStep>
   updateStep(input: {
     owner: ExecutionOwnerFence
@@ -141,7 +140,7 @@ export type TurnEngineStore = {
     /** Private metadata, persisted only with the exact successful result-item CAS. */
     jobSourceProof?: JobSourceProofCompletion
   }): Promise<TurnEngineItem>
-  appendEvent(input: TurnEngineEventInput, committedAgendaStep?: TurnResumeState["preAgendaStep"]): Promise<{ id: string }>
+  appendEvent(input: TurnEngineEventInput, proof?: TurnResumeState["preAgendaStep"] | TurnEngineStep["agendaSuccessor"]): Promise<{ id: string }>
   appendEvents?(inputs: readonly TurnEngineEventInput[]): Promise<readonly { id: string }[]>
   recordFinalResponse(input: {
     owner: TurnExecutionOwnerFence
@@ -225,6 +224,7 @@ export type TurnResumeState = {
   /** Latest validated same-Turn agenda receipt; private recovery input, never model context. */
   readonly cognitiveAgendaReceipt?: CognitiveAgendaReceipt
   readonly preAgendaStep?: import("../canonical-turn-agenda-resume.js").PreAgendaStepResume
+  readonly retiredAgenda?: import("./turn-committed-agenda-supersession.js").AgendaStepRetirement
   /** Root-only server receipt; retryPending survives until the correction model attempt starts. */
   readonly planSchemaRepair?: Readonly<{ sourceStepId: string; sourceStepOrdinal: number; retryPending: boolean }>
   readonly usage: {
