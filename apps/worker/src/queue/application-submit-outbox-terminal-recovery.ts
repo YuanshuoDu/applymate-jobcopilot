@@ -4,10 +4,16 @@ import { matchesApplyTaskSubmitPayload, type ApplyTaskPayload, type ApplyTaskSub
 import { reconcileClaimedSubmissionUncertain } from "../db/submission-guard.js"
 import {
   isValidApplicationSubmitTerminalObservation,
-  matchesExactApplicationSubmitTerminalProof,
   type ApplicationSubmitIdentity,
   type ApplicationSubmitTerminalObservation,
 } from "./application-submit-fence.js"
+import {
+  persistSubmitTerminalObservation,
+  persistSuccessfulSubmitTerminalObservation,
+  readExactSubmitTerminalObservation,
+  sameSubmitTerminalObservation,
+  terminalAttemptDisposition,
+} from "./application-submit-success-terminal-observation.js"
 
 const ADD_OPTIONS = { attempts: 3, backoff: { type: "exponential" as const, delay: 60_000 }, removeOnComplete: false, removeOnFail: false }
 const RETRY_OPTIONS = { resetAttemptsMade: true, resetAttemptsStarted: true }
@@ -66,7 +72,6 @@ export function matchesSubmitJobPayload(actual: unknown, intent: SubmitOutboxInt
   return Object.keys(row).sort().join(",") === Object.keys(intent.submitPayload).sort().join(",") &&
     Object.entries(intent.submitPayload).every(([key, value]) => row[key] === value)
 }
-
 export async function inspectSubmitDelivery(
   queue: SubmitOutboxQueue, intent: SubmitOutboxIntent, allowAbsent: boolean,
 ): Promise<SubmitDeliveryState> {
@@ -81,7 +86,6 @@ export async function inspectSubmitDelivery(
   if (state !== "failed" || job.attemptsMade < (job.opts.attempts ?? 1)) return "deferred"
   return "terminal"
 }
-
 export async function ensureSubmitQueueJob(
   queue: SubmitOutboxQueue, intent: SubmitOutboxIntent,
 ): Promise<"ready" | "deferred" | "mismatch"> {
@@ -107,7 +111,6 @@ export async function ensureSubmitQueueJob(
   }
   return RUNNABLE_STATES.has(state) ? "ready" : "deferred"
 }
-
 export async function resetExpiredSubmitAuthorization(client: PoolClient, intent: SubmitOutboxIntent): Promise<void> {
   const task = await client.query(`UPDATE application_tasks SET status = 'waiting_for_authorization', "checkpoint" = 'form_filled',
       error = 'Submission approval expired before dispatch. A fresh approval is required.', "completedAt" = NULL, "updatedAt" = NOW()
@@ -126,68 +129,38 @@ export async function resetExpiredSubmitAuthorization(client: PoolClient, intent
         'fillTurnId', $5::text, 'approvalId', $6::text, 'workerTaskId', $7::text), NOW())`,
   [intent.applicationTaskId, intent.userId, intent.jobId, intent.sessionId, intent.fillTurnId, intent.receiptId, intent.workerTaskId])
 }
-
-async function readTerminalProof(client: PoolClient, intent: SubmitOutboxIntent): Promise<{ present: boolean; valid: boolean }> {
-  const rows = await client.query<{ data: unknown }>(`SELECT "data" FROM "application_task_events"
-    WHERE "taskId" = $1 AND "type" = 'submission_terminal_observed' AND "actor" = 'worker'
-      AND "data"->>'fillTurnId' = $2 FOR SHARE`, [intent.applicationTaskId, intent.fillTurnId])
-  return { present: rows.rows.length > 0, valid: rows.rows.length === 1 && matchesExactApplicationSubmitTerminalProof(rows.rows[0]?.data, intent) }
-}
-
-async function persistTerminalProof(
-  client: PoolClient, intent: SubmitOutboxIntent, observation: SubmitTerminalObservation,
-): Promise<boolean> {
-  if (!isValidApplicationSubmitTerminalObservation(observation)) return false
-  const existing = await readTerminalProof(client, intent)
-  if (existing.present) return existing.valid
-  const data = {
-    applicationTaskId: intent.applicationTaskId, userId: intent.userId, jobId: intent.jobId,
-    sessionId: intent.sessionId, fillTurnId: intent.fillTurnId, workerTaskId: intent.workerTaskId,
-    approvalId: intent.receiptId, receiptId: intent.receiptId, constraintHash: intent.constraintHash,
-    terminalState: observation.terminalState, attemptsMade: observation.attemptsMade, attempts: observation.attempts,
-  }
-  const inserted = await client.query(`INSERT INTO "application_task_events" ("id", "taskId", "type", "actor", "body", "data", "createdAt")
-    VALUES ('evt_' || md5(random()::text || clock_timestamp()::text), $1, 'submission_terminal_observed', 'worker',
-      'Worker observed a final terminal submit delivery', $2::jsonb, NOW())`, [intent.applicationTaskId, JSON.stringify(data)])
-  return inserted.rowCount === 1
-}
-
-async function observedTerminalJob(queue: SubmitOutboxQueue, intent: SubmitOutboxIntent): Promise<SubmitTerminalObservation | null> {
+type TerminalJobRead = { kind: "absent" | "mismatch" } | { kind: "observed"; observation: SubmitTerminalObservation }
+async function observedTerminalJob(queue: SubmitOutboxQueue, intent: SubmitOutboxIntent): Promise<TerminalJobRead> {
   const job = await queue.getJob(intent.workerTaskId)
-  if (!job || job.id !== intent.workerTaskId || !matchesSubmitJobPayload(job.data, intent)) return null
+  if (!job) return { kind: "absent" }
+  if (job.id !== intent.workerTaskId || !matchesSubmitJobPayload(job.data, intent)) return { kind: "mismatch" }
   const attempts = job.opts.attempts ?? 1, attemptsMade = job.attemptsMade
   const state = await job.getState()
-  if (state !== "completed" && (state !== "failed" || attemptsMade < attempts)) return null
-  return { terminalState: state, attemptsMade, attempts }
+  if (state !== "completed" && (state !== "failed" || attemptsMade < attempts)) return { kind: "mismatch" }
+  const observation = { terminalState: state, attemptsMade, attempts }
+  return isValidApplicationSubmitTerminalObservation(observation) ? { kind: "observed", observation } : { kind: "mismatch" }
 }
 
 async function removeTerminalJobAfterProof(
-  queue: SubmitOutboxQueue, intent: SubmitOutboxIntent,
+  queue: SubmitOutboxQueue, intent: SubmitOutboxIntent, expected?: SubmitTerminalObservation,
 ): Promise<"removed" | "absent" | "deferred" | "mismatch"> {
   const job = await queue.getJob(intent.workerTaskId)
   if (!job) return "absent"
   if (job.id !== intent.workerTaskId || !matchesSubmitJobPayload(job.data, intent)) return "mismatch"
   const state = await job.getState()
-  if (state !== "completed" && (state !== "failed" || job.attemptsMade < (job.opts.attempts ?? 1))) return "deferred"
+  if (state !== "completed" && state !== "failed") return expected ? "mismatch" : "deferred"
+  const actual = { terminalState: state, attemptsMade: job.attemptsMade, attempts: job.opts.attempts ?? 1 }
+  if (!isValidApplicationSubmitTerminalObservation(actual)) return expected ? "mismatch" : "deferred"
+  if (expected && !sameSubmitTerminalObservation(expected, actual)) return "mismatch"
   if (await (await queue.client).get(queue.toKey(`${intent.workerTaskId}:lock`)) !== null) return "deferred"
   await job.remove()
   return "removed"
 }
 
-async function terminalAttemptDisposition(client: PoolClient, intent: SubmitOutboxIntent): Promise<"claimed" | "uncertain" | "final" | "stale"> {
-  const task = (await client.query<{ status: string; checkpoint: string | null }>(`SELECT "status", "checkpoint" FROM "application_tasks"
-    WHERE "id" = $1 AND "userId" = $2 AND "jobId" = $3 AND "sessionId" = $4 AND "fillTurnId" = $5 AND "workerTaskId" = $6 FOR UPDATE`,
-  [intent.applicationTaskId, intent.userId, intent.jobId, intent.sessionId, intent.fillTurnId, intent.workerTaskId])).rows[0]
-  if (!task) return "stale"
-  if (task.status === "filling" && ["browser_active", "submission_request_started"].includes(task.checkpoint ?? "")) return "claimed"
-  if (task.status === "waiting_for_user" && task.checkpoint === "submission_uncertain") return "uncertain"
-  if (["submitted", "failed"].includes(task.status) || task.status === "waiting_for_authorization" && task.checkpoint === "form_filled" ||
-    task.status === "waiting_for_user" && ["submission_blocked", "user_takeover"].includes(task.checkpoint ?? "") ||
-    task.status === "cancelled" && task.checkpoint === "turn_stopped_before_submit") return "final"
-  return "stale"
+export function reconcileClaimedTerminalSubmit(pool: Pool, queue: SubmitOutboxQueue, intent: SubmitOutboxIntent) {
+  return reconcileClaimedTerminalSubmitWithObservation(pool, queue, intent)
 }
-
-export async function reconcileClaimedTerminalSubmit(
+async function reconcileClaimedTerminalSubmitWithObservation(
   pool: Pool, queue: SubmitOutboxQueue, intent: SubmitOutboxIntent, observed?: SubmitTerminalObservation,
 ): Promise<SubmitDeliveryState | "reconciled" | "unchanged"> {
   // A missing queue record is not terminal evidence by itself; the attempt fence must find proof.
@@ -200,27 +173,49 @@ export async function reconcileClaimedTerminalSubmit(
   }
   let fencedDelivery: SubmitDeliveryState | undefined
   let terminalOutcomeDurable = false
+  let provedObservation: SubmitTerminalObservation | undefined
   const reconciled = await reconcileClaimedSubmissionUncertain(pool, identity, intent.workerTaskId, async client => {
     fencedDelivery = await inspectSubmitDelivery(queue, intent, true)
     if (fencedDelivery !== "terminal" && fencedDelivery !== "absent") return false
     const disposition = await terminalAttemptDisposition(client, intent)
+    if (disposition === "submitted") {
+      const currentRead = fencedDelivery === "terminal" ? await observedTerminalJob(queue, intent) : undefined
+      if (currentRead?.kind === "mismatch") return false
+      const current = currentRead?.kind === "observed" ? currentRead.observation : undefined
+      if (current && observed && !sameSubmitTerminalObservation(current, observed)) return false
+      const observation = current ?? observed
+      if (observation && observation.terminalState !== "completed") return false
+      terminalOutcomeDurable = await persistSuccessfulSubmitTerminalObservation(client, intent, observation)
+      provedObservation = observation ?? (terminalOutcomeDurable ? await readExactSubmitTerminalObservation(client, intent) ?? undefined : undefined)
+      return terminalOutcomeDurable
+    }
     if (disposition === "final") { terminalOutcomeDurable = true; return false }
     if (disposition === "stale") return false
     if (fencedDelivery === "absent") {
-      terminalOutcomeDurable = observed
-        ? await persistTerminalProof(client, intent, observed)
-        : (await readTerminalProof(client, intent)).valid
+      if (observed) {
+        terminalOutcomeDurable = await persistSubmitTerminalObservation(client, intent, observed)
+        provedObservation = observed
+      } else {
+        provedObservation = await readExactSubmitTerminalObservation(client, intent) ?? undefined
+        terminalOutcomeDurable = provedObservation !== undefined
+      }
       return terminalOutcomeDurable
     }
-    const terminal = await observedTerminalJob(queue, intent)
-    terminalOutcomeDurable = disposition === "uncertain" && !terminal && !observed
-      ? (await readTerminalProof(client, intent)).valid
-      : terminal ? await persistTerminalProof(client, intent, terminal)
-      : observed ? await persistTerminalProof(client, intent, observed) : false
+    const terminalRead = await observedTerminalJob(queue, intent)
+    const terminal = terminalRead.kind === "observed" ? terminalRead.observation : undefined
+    if (terminal && observed && !sameSubmitTerminalObservation(terminal, observed)) return false
+    const observation = terminal ?? observed
+    if (disposition === "uncertain" && !observation) {
+      provedObservation = await readExactSubmitTerminalObservation(client, intent) ?? undefined
+      terminalOutcomeDurable = provedObservation !== undefined
+    } else {
+      terminalOutcomeDurable = observation ? await persistSubmitTerminalObservation(client, intent, observation) : false
+      provedObservation = observation ?? undefined
+    }
     return terminalOutcomeDurable
   })
   if (terminalOutcomeDurable) {
-    const removal = await removeTerminalJobAfterProof(queue, intent)
+    const removal = await removeTerminalJobAfterProof(queue, intent, provedObservation)
     if (removal === "mismatch") return "mismatch"
     if (removal === "deferred") return "deferred"
     return "reconciled"
@@ -238,10 +233,11 @@ export async function reconcileTerminalSubmitJob(
   if (!job || typeof job.id !== "string" || !job.id || job.data.operation !== "submit") return
   const submitPayload = job.data
   if (!matchesApplyTaskSubmitPayload(submitPayload, submitPayload) || !/^[a-f0-9]{64}$/.test(submitPayload.constraintHash)) return
-  const attemptsMade = job.attemptsMade ?? 0, attempts = job.opts?.attempts ?? 1
-  if (terminalState === "failed" && attemptsMade < attempts) return
-  const observed = terminalState ? { terminalState, attemptsMade, attempts } : undefined
-  await reconcileClaimedTerminalSubmit(pool, queue, {
+  const attemptsMade = job.attemptsMade, attempts = job.opts?.attempts ?? 1
+  const candidate = terminalState ? { terminalState, attemptsMade, attempts } : undefined
+  const observed = candidate && isValidApplicationSubmitTerminalObservation(candidate) ? candidate : undefined
+  if (terminalState && !observed) return
+  await reconcileClaimedTerminalSubmitWithObservation(pool, queue, {
     ...submitPayload,
     workerTaskId: job.id,
     submitPayload,
