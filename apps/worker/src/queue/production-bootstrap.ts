@@ -14,6 +14,7 @@ import type {
 import type { startTurnRecoveryScanner, TurnDispatchQueue } from "../runtime/turns/recovery-scanner.js"
 import type { RootAbortControllerRegistry } from "../runtime/interrupt/registry.js"
 import type { TerminalLocatorOptIn } from "../runtime/turns/turn-engine-terminal-history.js"
+import type { RootTaskHistoryEligibleOwnerBuildDispatcherOptions } from "./root-task-history-eligible-owner-build-dispatcher.js"
 import { TurnShutdownController } from "../runtime/turns/shutdown.js"
 import { createPgDurableWaitPort } from "../runtime/subagents/durable-wait-store.js"
 import { startDurableWaitResolver, type DurableWaitResolverOptions } from "../runtime/subagents/durable-wait-resolver.js"
@@ -65,7 +66,7 @@ export interface ProductionBootstrapOptions {
   /** Optional dependency wait reconciliation; startup keeps this disabled by default. */
   readonly waitResolver?: DurableWaitResolverOptions
   /** Trusted process opt-in for the private owner-history queue. */
-  readonly rootTaskHistoryOwnerBuild?: true
+  readonly rootTaskHistoryOwnerBuild?: true | RootTaskHistoryEligibleOwnerBuildDispatcherOptions
   /** Child execution is intentionally opt-in until its production executor is bound. */
   readonly subagents?: {
     readonly execute: SubagentExecutor
@@ -221,9 +222,9 @@ export async function createProductionWorkerBootstrap(
       )
     }
 
-    if (options.rootTaskHistoryOwnerBuild === true) {
-      const { startRootTaskHistoryEligibleOwnerBuildWorker } = await import("./root-task-history-eligible-owner-build-worker.js")
-      ownerHistoryBuild = await startRootTaskHistoryEligibleOwnerBuildWorker(options.pool)
+    if (options.rootTaskHistoryOwnerBuild !== undefined) {
+      const { startRootTaskHistoryEligibleOwnerBuild } = await import("./root-task-history-eligible-owner-build-dispatcher.js")
+      ownerHistoryBuild = await startRootTaskHistoryEligibleOwnerBuild(options.pool, options.rootTaskHistoryOwnerBuild)
     }
 
     let closing: Promise<void> | undefined
