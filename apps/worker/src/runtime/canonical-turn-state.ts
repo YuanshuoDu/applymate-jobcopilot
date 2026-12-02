@@ -47,6 +47,8 @@ export type CanonicalTurnState = {
 
 export type CanonicalTurnIntent = TurnIntent
 export const INTERACTIVE_DISCOVERY_INTENT: Extract<TurnIntent, { kind: "interactive_discovery_shortlist" }> = Object.freeze({ kind: "interactive_discovery_shortlist", version: 1 })
+import { hasUnconsumedPreAgendaWait } from "./turns/turn-pre-agenda-resume.js"
+
 type Row = Record<string, unknown>
 // The flat server-owned ObjectiveStart envelope does not carry a preparation or automation binding.
 const ORDINARY_OBJECTIVE_INPUT_KEYS = new Set(["goal", "content", "clientMessageId", "intent", "verificationRequirements"])
@@ -111,7 +113,6 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       const intent = object(persistedInput.intent)
       if (!validate(TurnIntentSchema, intent) || intent.kind !== SELECTED_JOB_BATCH_PREPARATION_INTENT.kind || intent.version !== SELECTED_JOB_BATCH_PREPARATION_INTENT.version) throw new Error("turn_intent_invalid")
     }
-    const consumedWaits = options.consumeWaitOutcomes ? await consumeDurableWaitOutcomes({ client, lease, turn, now }) : []
     const stepsResult = await client.query<Row>(
       `SELECT "id", "taskId", "ordinal", "attempt", "status", "finishReason", "errorCode", "inputThroughSequence", "consumedInputIds", "inputTokens", "outputTokens", "estimatedCostUsd"
        FROM "agent_steps" WHERE "turnId" = $1 AND "sessionId" = $2 AND ("taskId" IS NULL OR "taskId" = $3)
@@ -130,6 +131,22 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
           AND event."type" IN ('model.started', 'model.completed', 'model.usage', 'tool_call.started', 'tool_call.completed', 'tool_call.failed', 'step.completed', 'final.rejected', 'item.started', 'item.delta', 'item.completed', '${STEERING_MARKER_EVENT_TYPE}', '${COGNITIVE_AGENDA_EVENT_TYPE}', '${TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE}')
        ORDER BY event."sequence" ASC`, [lease.turnId, lease.sessionId, turn.rootTaskId, lease.userId],
     )
+    const restoredAgenda = readCanonicalAgendaReceipt(eventsResult.rows, lease, turn.rootTaskId)
+    const persistedIntent = object(persistedInput.intent)
+    const ordinaryObjective = turn.source === "user" && turn.executionMode === "canonical_task_graph" && typeof turn.rootTaskId === "string" && turn.rootTaskId
+      && typeof persistedInput.goal === "string" && persistedInput.goal.trim()
+      && typeof persistedInput.clientMessageId === "string" && persistedInput.clientMessageId.trim()
+      && Array.isArray(persistedInput.content) && persistedInput.content.length > 0
+      && Object.keys(persistedInput).every(key => ORDINARY_OBJECTIVE_INPUT_KEYS.has(key))
+      && persistedIntent.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && validate(TurnIntentSchema, persistedIntent)
+      ? { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: turn.rootTaskId,
+        ownerId: lease.ownerId, leaseVersion: lease.leaseVersion } : undefined
+    const agendaScope = await validateCanonicalAgendaResumeFence({ client, receipt: restoredAgenda,
+      steps: stepsResult.rows, events: eventsResult.rows, ordinaryObjective })
+    // The consumer writes only Wait rows. Keep its writes out of the pre-agenda admission path.
+    if (agendaScope !== "current" && options.consumeWaitOutcomes && ordinaryObjective
+      && await hasUnconsumedPreAgendaWait(client, ordinaryObjective)) throw new Error("pre_agenda_wait_recovery_conflict")
+    const consumedWaits = options.consumeWaitOutcomes && agendaScope === "current" ? await consumeDurableWaitOutcomes({ client, lease, turn, now }) : []
     const priorInputs = await client.query<Row>(
       `SELECT "id", "targetTurnId", "content", "acceptedSequence", "delivery", "status", "consumedByStepId", "consumedAt", "cancelledAt", 'user' AS "historyRole", "acceptedSequence" AS "historySequence" FROM "agent_inputs"
        WHERE "sessionId" = $1 AND "userId" = $2 AND "targetTurnId" IS NOT NULL AND "targetTurnId" <> $3
@@ -162,7 +179,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     }
     const goal = turnGoal(turn.input), source = turnSource(turn.source), runMode = automationRunMode(object(turn.input).automationRunMode)
     const rootTaskId = typeof turn.rootTaskId === "string" ? turn.rootTaskId : null, steeringMarkers = restoreCanonicalSteeringMarkers(eventsResult.rows, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId })
-    const restoredAgenda = readCanonicalAgendaReceipt(eventsResult.rows, lease, turn.rootTaskId), restored = restoreToolCallState(itemsResult.rows, eventsResult.rows)
+    const restored = restoreToolCallState(itemsResult.rows, eventsResult.rows)
     const seen = new Set(snapshot.toolObservations.map(item => item.id)), restoredToolObservations = restored.observations.map(item => ({ id: item.id, content: json(item.content) }))
     const restoredIds = new Set<string>()
     const restoredNew = restoredToolObservations.filter(item => {
@@ -203,18 +220,9 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       persistedToolCallCount: itemsResult.rows.filter(item => item.type === "tool_call").length, items: itemsResult.rows, events: eventsResult.rows,
       scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: rootTaskId ?? "" }, recoveredWaitControl,
       taskGraphDenialProgress })
-    const resume = baseResume && restoredAgenda ? { ...baseResume, cognitiveAgendaReceipt: restoredAgenda } : baseResume
+    const resume = baseResume && restoredAgenda ? { ...baseResume, cognitiveAgendaReceipt: restoredAgenda,
+      ...(agendaScope === "current" ? {} : { preAgendaStep: agendaScope }) } : baseResume
     if (resume?.finalEvidenceRecoveryUsed) snapshot = applyCompletionRecovery(snapshot, "resume", FINAL_EVIDENCE_RECOVERY_FEEDBACK)
-    const persistedIntent = object(persistedInput.intent)
-    const ordinaryObjective = source === "user" && turn.executionMode === "canonical_task_graph" && rootTaskId
-      && typeof persistedInput.goal === "string" && persistedInput.goal.trim()
-      && typeof persistedInput.clientMessageId === "string" && persistedInput.clientMessageId.trim()
-      && Array.isArray(persistedInput.content) && persistedInput.content.length > 0
-      && Object.keys(persistedInput).every(key => ORDINARY_OBJECTIVE_INPUT_KEYS.has(key))
-      && persistedIntent.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && validate(TurnIntentSchema, persistedIntent)
-      ? { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId } : undefined
-    const agendaScope = await validateCanonicalAgendaResumeFence({ client, receipt: restoredAgenda,
-      steps: stepsResult.rows, events: eventsResult.rows, ordinaryObjective })
     const intent = turnIntent(turn.input), result = {
       scope, goal, turnInput: turn.input, ...(source ? { source } : {}), ...(runMode ? { automationRunMode: runMode } : {}), modelProfileSnapshot: json(turn.modelProfileSnapshot), toolPolicySnapshot: turn.toolPolicySnapshot ?? {}, budgetSnapshot: turn.budgetSnapshot ?? {},
       ...(intent ? { intent } : {}),

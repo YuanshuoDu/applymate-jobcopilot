@@ -9,6 +9,9 @@ import type { ModelStepResult } from "./turn-engine-model.js"
 import type { TurnEngineToolExecutor, TurnResumeState } from "./turn-engine-types.js"
 import { executionId, type TurnExecutionOptions, type TurnExecutionStore } from "./turn-execution-types.js"
 import type { TurnBudgetLimits, TurnUsage } from "../budget.js"
+import type { StepContext } from "../context/step-context-builder.js"
+import type { PreAgendaStepResume } from "../canonical-turn-agenda-resume.js"
+import { toRepositoryJson, TurnEngineError } from "./turn-engine-output.js"
 
 export function turnErrorCode(error: unknown): string {
   if (error && typeof error === "object" && "code" in error && typeof error.code === "string") return error.code
@@ -111,4 +114,46 @@ export function assertModelAllowance(snapshot: BudgetSnapshot): void {
 
 export function updateExecutionStep(options: TurnExecutionOptions, input: Omit<Parameters<TurnExecutionStore["updateStep"]>[0], "identity">): Promise<void> {
   return options.store.updateStep({ identity: options.identity, ...input })
+}
+
+export async function reopenPreAgendaStep(options: TurnExecutionOptions, signal: AbortSignal, now: () => Date) {
+  const { identity, resume } = options, proof = resume?.preAgendaStep
+  if (!resume || !proof) return undefined
+  if (identity.kind !== "turn" || identity.taskId !== identity.rootTaskId || options.scope.userId !== identity.userId
+    || options.toolCallRecovery?.length || options.recoveredWaitControl || options.recoveredFinalCandidate !== undefined
+    || resume.inputThroughSequence !== proof.inputThroughSequence || !sameInputIds(resume.consumedInputIds, proof.consumedInputIds)
+    || resume.nextOrdinal <= proof.ordinal) throw new TurnEngineError("persistence_conflict", "Pre-agenda Step recovery is inconsistent")
+  assertExecutionAlive(options, signal)
+  const step = await options.store.startStep({ identity, preAgendaStep: proof, stepId: proof.stepId, ordinal: proof.ordinal,
+    attempt: proof.attempt, inputThroughSequence: proof.inputThroughSequence, consumedInputIds: proof.consumedInputIds,
+    modelProfileSnapshot: toRepositoryJson(options.model.profile), now: now() })
+  if (step.id !== proof.stepId || step.ordinal !== proof.ordinal) throw new TurnEngineError("persistence_conflict", "Pre-agenda Step was replaced")
+  return { proof, step }
+}
+
+export function assertPreAgendaContext(context: StepContext, proof: PreAgendaStepResume, identity: TurnExecutionOptions["identity"]): void {
+  if (context.stepId !== proof.stepId || context.sessionId !== identity.sessionId || context.turnId !== identity.turnId
+    || context.inputThroughSequence !== proof.inputThroughSequence || !sameInputIds(context.consumedInputIds, proof.consumedInputIds)) {
+    throw new TurnEngineError("persistence_conflict", "Pre-agenda Step context changed")
+  }
+}
+
+function sameInputIds(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((id, index) => id === right[index])
+}
+
+export function discoveryReplayOverflowStepIds(error: unknown): readonly string[] {
+  if (!error || typeof error !== "object" || Array.isArray(error)) return []
+  const stepIds = (error as { discoveryReplayStepIds?: unknown }).discoveryReplayStepIds
+  return Array.isArray(stepIds) && stepIds.every(stepId => typeof stepId === "string" && stepId.length > 0) ? stepIds : []
+}
+
+export function hasAcceptedAgentPlan(output: ModelStepResult, snapshot: TurnExecutionOptions["snapshot"]): boolean {
+  return output.toolCalls.some(call => {
+    const value = snapshot.toolObservations.find(item => item.id === `tool-result:${call.id}`)?.content
+    if (call.name !== "agent.plan" || !value || typeof value !== "object" || Array.isArray(value)) return false
+    const result = value as Record<string, unknown>, plan = result.output
+    if (result.toolCallId !== call.id || result.toolName !== call.name || result.status !== "completed" || result.errorCode !== null || !plan || typeof plan !== "object" || Array.isArray(plan)) return false
+    const status = (plan as Record<string, unknown>).status; return status === "accepted" || status === "duplicate"
+  })
 }

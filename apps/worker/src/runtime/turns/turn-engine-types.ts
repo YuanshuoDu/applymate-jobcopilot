@@ -96,7 +96,7 @@ export type TurnEngineStore = {
     consumedInputIds: readonly string[]
     modelProfileSnapshot: RepositoryJsonValue
     now: Date
-  }): Promise<TurnEngineStep>
+  } & Pick<TurnResumeState, "preAgendaStep">): Promise<TurnEngineStep>
   updateStep(input: {
     owner: ExecutionOwnerFence
     stepId: string
@@ -224,6 +224,7 @@ export type TurnResumeState = {
   readonly consumedInputIds: readonly string[]
   /** Latest validated same-Turn agenda receipt; private recovery input, never model context. */
   readonly cognitiveAgendaReceipt?: CognitiveAgendaReceipt
+  readonly preAgendaStep?: import("../canonical-turn-agenda-resume.js").PreAgendaStepResume
   /** Root-only server receipt; retryPending survives until the correction model attempt starts. */
   readonly planSchemaRepair?: Readonly<{ sourceStepId: string; sourceStepOrdinal: number; retryPending: boolean }>
   readonly usage: {

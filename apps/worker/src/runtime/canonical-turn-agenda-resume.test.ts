@@ -8,8 +8,8 @@ import { buildCognitiveAgendaStepReceipt } from "./turns/cognitive-agenda-progre
 import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./turns/cognitive-agenda-receipt.js"
 import type { TurnLease } from "./turns/lease.js"
 
-const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root" }
-const lease: TurnLease = { ...scope, ownerId: "replacement", leaseVersion: 3, leaseStartedAt: new Date(0), leaseExpiresAt: new Date(60_000) }
+const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root", ownerId: "replacement", leaseVersion: 3 }
+const lease: TurnLease = { ...scope, leaseStartedAt: new Date(0), leaseExpiresAt: new Date(60_000) }
 const prior = { id: "step-a", taskId: scope.rootTaskId, ordinal: 3, attempt: 1, status: "completed",
   errorCode: null, inputThroughSequence: "10", consumedInputIds: ["initial"] }
 const successor = { ...prior, id: "step-b", ordinal: 4, status: "streaming", inputThroughSequence: "14", consumedInputIds: ["steer-14"] }
@@ -31,8 +31,9 @@ function agendaFor(step: typeof prior, sequence: string, fence = step.inputThrou
 const previousAgenda = agendaFor(prior, "11")
 const closed = proofEvent("step.completed", "step-completed:" + prior.id, prior.id, "12",
   { stepId: prior.id, status: "completed", toolCallCount: 1, taskId: scope.rootTaskId })
-const started = proofEvent("step.started", "step-started:" + successor.id, successor.id, "13",
-  { stepId: successor.id, ordinal: successor.ordinal, taskId: scope.rootTaskId })
+const started = { ...proofEvent("step.started", "step-started:" + successor.id, successor.id, "13",
+  { stepId: successor.id, ordinal: successor.ordinal, taskId: scope.rootTaskId }),
+  modelProfileSnapshot: { provider: "fixture", model: "fixture-model" } }
 const consumed = { id: "steer-14", userId: scope.userId, sessionId: scope.sessionId, targetTurnId: scope.turnId,
   delivery: "steer", status: "consumed", consumedByStepId: successor.id, acceptedSequence: "14", clientMessageId: "steer-message",
   liveConsumption: true, acceptedUserMessage: true, acceptedPayload: {
@@ -67,7 +68,10 @@ describe("canonical agenda resume fencing", () => {
 
   it("uses only the exact committed predecessor, owned unadmitted successor, and accepted steer", async () => {
     const exact = fixture()
-    await expect(exact.validate()).resolves.toBe("historical")
+    const proof = await exact.validate()
+    expect(proof).toMatchObject({ stepId: successor.id, ordinal: successor.ordinal, attempt: 1, startEventId: started.id,
+      inputThroughSequence: 14n, consumedInputIds: successor.consumedInputIds, priorConsumedInputIds: prior.consumedInputIds })
+    expect(proof !== "current" && Object.isFrozen(proof) && Object.isFrozen(proof.consumedInputIds)).toBe(true)
     expect(exact.queries).toHaveBeenCalledTimes(2)
     const [stepProof, inputProof] = exact.queries.mock.calls
     expect(stepProof?.[0]).toContain('(other."taskId" IS NULL OR other."taskId" = $3)')
@@ -111,6 +115,7 @@ describe("canonical agenda resume fencing", () => {
     { startedRows: [] },
     { startedRows: [started, { ...started, id: "duplicate" }] },
     { startedRows: [{ ...started, turnId: "foreign" }] },
+    { startedRows: [{ ...started, modelProfileSnapshot: {} }] },
     { startedRows: [{ ...started, payload: { stepId: successor.id, ordinal: 3, taskId: scope.rootTaskId } }] },
     { inputs: [] },
     { inputs: [{ ...consumed, userId: "foreign" }] },

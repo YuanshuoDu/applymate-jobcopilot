@@ -79,6 +79,7 @@ function bindContextBuilder(options: TurnEngineOptions, identity: TurnExecutionI
       rootInputId,
       rootContextInputId,
       taskId,
+      ...(stepId === options.resume?.preAgendaStep?.stepId ? { mode: "retry" as const } : {}),
       lease: { ownerId: options.lease.ownerId, leaseVersion: options.lease.leaseVersion, now },
       now,
       steeringMarkerContext,

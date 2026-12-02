@@ -83,7 +83,8 @@ import { ROOT_TASK_VERIFICATION_REQUIREMENTS_OBSERVATION_ID } from "./context/ro
 import { createPgRootTaskStore } from "./subagents/root-task-store.js"
 import { reclaimExpiredTurns } from "./turns/recovery-scanner.js"
 import { runTurnJob } from "./turns/turn-queue.js"
-import type { TurnLease } from "./turns/lease.js"
+import { TurnLeaseError, type TurnLease } from "./turns/lease.js"
+import { createPgTurnEngineStore } from "./turns/turn-engine-store.js"
 import { InterruptRequestedError } from "./interrupt/registry.js"
 import { resolveProductionAgentFlags, type ProductionAgentFlags } from "./production-agent-flags.js"
 import { nativeCoordinationReceipts } from "./canonical-turn-native-graph-context.js"
@@ -2921,23 +2922,21 @@ describe("createCanonicalTurnRuntime", () => {
     const restartNow = new Date("2026-09-07T00:00:05.000Z")
     const restartLease = { ...lease, ownerId: "replacement-worker", leaseVersion: lease.leaseVersion + 1,
       leaseStartedAt: new Date("2026-09-07T00:00:04.000Z"), leaseExpiresAt: new Date("2026-09-07T00:01:04.000Z") }
-    const rootTaskId = "root-1"
-    const tenant = { userId: restartLease.userId }
-    const goal = "Find verified jobs"
-    const steerText = "Prioritize the newly accepted Dublin direction"
+    const rootTaskId = "root-1", tenant = { userId: restartLease.userId }
+    const goal = "Find verified jobs", steerText = "Prioritize the newly accepted Dublin direction"
     const fingerprint = { toolCallId: "already-completed-list", toolName: "agent.list", toolVersion: "1", status: "completed", errorCode: null }
     const toolOutput = { tasks: [{ taskId: "already-listed-task", status: "completed" }] }
+    const adapter = model(() => [])
     const original: StoredAgentInput = {
       id: "original-input", sessionId: lease.sessionId, targetTurnId: lease.turnId, userId: lease.userId,
       clientMessageId: "objective-start", content: [{ type: "text", text: goal }], delivery: "follow_up", status: "consumed",
       acceptedSequence: 6n, consumedByStepId: "previous-step", consumedAt: restartNow, createdAt: restartNow,
     }
-    // The user's steer can arrive after step.started and before the input claim commits.
     const accepted: StoredAgentInput = { ...original, id: "latest-steer", clientMessageId: "steer-command", delivery: "steer",
       acceptedSequence: 13n, consumedByStepId: "unadmitted-step", content: [{ type: "text", text: steerText }] }
     const previous = { id: original.consumedByStepId!, taskId: rootTaskId, ordinal: 0, attempt: 1, status: "completed",
-      errorCode: null, finishReason: "tool_calls", inputThroughSequence: "6", consumedInputIds: [original.id],
-      inputTokens: 7, outputTokens: 3, estimatedCostUsd: "0" }
+      errorCode: null, finishReason: "tool_calls" as string | null, inputThroughSequence: "6", consumedInputIds: [original.id],
+      inputTokens: 7, outputTokens: 3, estimatedCostUsd: "0", modelProfileSnapshot: adapter.profile }
     const eventScope = { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, taskId: rootTaskId, actor: "orchestrator", itemId: null }
     const fixtureAgendaContext = { schemaVersion: "agent-harness.v2" as const, sessionId: lease.sessionId, turnId: lease.turnId,
       stepId: previous.id, consumedInputIds: previous.consumedInputIds, inputThroughSequence: 6n, blocks: [], canonicalJson: "{}", taskGraphRevision: 1 }
@@ -2949,6 +2948,8 @@ describe("createCanonicalTurnRuntime", () => {
     if (!previousReceipt) throw new Error("Unusable prior agenda in restart fixture")
     const prefix = "turn:" + lease.turnId + ":event:"
     const previousEvents = [
+      { ...eventScope, id: "turn-start", type: "turn.started", sequence: "2", correlationId: lease.turnId,
+        idempotencyKey: prefix + "turn-started", payload: { goal, taskId: rootTaskId, rootTaskId }, causationId: null },
       { ...eventScope, id: "prior-agenda", type: COGNITIVE_AGENDA_EVENT_TYPE, sequence: "7", correlationId: previous.id,
         idempotencyKey: prefix + cognitiveAgendaReceiptIdempotencyKey(previous.id), payload: previousReceipt },
       { ...eventScope, id: "prior-tool-result", type: "tool_call.completed", sequence: "10", correlationId: fingerprint.toolCallId,
@@ -2956,26 +2957,40 @@ describe("createCanonicalTurnRuntime", () => {
       { ...eventScope, id: "prior-close", type: "step.completed", sequence: "11", correlationId: previous.id,
         idempotencyKey: prefix + "step-completed:" + previous.id, payload: { stepId: previous.id, taskId: rootTaskId, status: "completed", toolCallCount: 1 } },
     ]
+
     async function recoveryFixture(options: {
       domainBinding?: Record<string, unknown>
       effect?: "model" | "item" | "wait"
       missingSteer?: boolean
       childAt?: "between" | "later"
+      firstCut?: boolean
+      continueAfterB?: boolean
+      duplicateRoot?: boolean
+      rejectAdmission?: "lease" | "profile" | "missing" | "forged" | "predecessor" | "after-proof-effect" | "pending-tool" | "pending-wait" | "late-wait" | "pause"
     } = {}) {
-      const latest = { ...previous, id: accepted.consumedByStepId!, ordinal: options.childAt === "between" ? 2 : 1,
+      let latest = { ...previous, id: accepted.consumedByStepId!, ordinal: options.childAt === "between" ? 2 : 1,
         status: "streaming", finishReason: null, inputThroughSequence: "13", consumedInputIds: [accepted.id], inputTokens: 0, outputTokens: 0 }
       const childStep = { ...latest, id: "independent-child-step", taskId: "scout-child",
         ordinal: options.childAt === "between" ? 1 : 7, consumedInputIds: [] }
-      const start = { ...eventScope, id: "successor-start", type: "step.started", sequence: "12", correlationId: latest.id,
-        idempotencyKey: prefix + "step-started:" + latest.id, payload: { stepId: latest.id, ordinal: latest.ordinal, taskId: rootTaskId } }
+      const durableSteps = [previous, ...(options.firstCut ? [] : [latest]), ...(options.childAt ? [childStep] : []),
+        ...(options.duplicateRoot ? [{ ...latest, id: "unproven-step-c", ordinal: latest.ordinal + 1 }] : [])]
+      const durableEvents: Record<string, unknown>[] = [...previousEvents]
+      if (!options.firstCut) durableEvents.push({
+        ...eventScope, id: "successor-start", type: "step.started", sequence: "12", correlationId: latest.id,
+        idempotencyKey: prefix + "step-started:" + latest.id, payload: { stepId: latest.id, ordinal: latest.ordinal, taskId: rootTaskId },
+      })
+      // The Web steer can arrive after step.started and before the input claim commits.
+      let durableSteer: StoredAgentInput = options.firstCut ? { ...accepted, status: "accepted", consumedByStepId: null, consumedAt: null } : accepted
+      let activeLease: TurnLease | null = restartLease
+      let sequence = options.firstCut ? 11n : 13n
+      let startProofReads = 0
+      let waitProofReads = 0
+      const allocated: string[] = []
       const turn = { id: lease.turnId, userId: lease.userId, sessionId: lease.sessionId, rootTaskId,
-        source: "user", executionMode: "canonical_task_graph", status: "in_progress", leaseOwnerId: restartLease.ownerId,
-        leaseVersion: restartLease.leaseVersion, leaseExpiresAt: restartLease.leaseExpiresAt, createdAt: restartLease.leaseStartedAt,
+        source: "user", executionMode: "canonical_task_graph", status: "in_progress", createdAt: restartLease.leaseStartedAt,
         input: { goal, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, content: original.content, clientMessageId: original.clientMessageId, ...options.domainBinding },
-        contextSnapshotId: null, budgetSnapshot: { limits: { maxSteps: 4 } }, modelProfileSnapshot: {}, toolPolicySnapshot: {},
+        contextSnapshotId: null, budgetSnapshot: { limits: { maxSteps: options.continueAfterB ? 3 : 2 } }, modelProfileSnapshot: {}, toolPolicySnapshot: {},
       }
-      const allSteps = options.childAt ? [previous, latest, childStep] : [previous, latest]
-      const expectedOrdinal = Math.max(...allSteps.map(step => step.ordinal)) + 1
       const storedItems = [
         { id: "completed-tool", stepId: previous.id, taskId: rootTaskId, type: "tool_call", status: "completed", revision: 1,
           content: { ...fingerprint, input: { includeTerminal: true } } },
@@ -2984,130 +2999,306 @@ describe("createCanonicalTurnRuntime", () => {
       ]
       const outcome = (rows: readonly unknown[] = []) => ({ rows, rowCount: rows.length })
       const query = vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+        if (sql.includes('SELECT wait."id" FROM "agent_wait_conditions"')) {
+          expect(values).toEqual([lease.userId, lease.sessionId, lease.turnId, rootTaskId])
+          waitProofReads += 1
+          const pending = options.rejectAdmission === "pending-wait" || (waitProofReads > 1 && options.rejectAdmission === "late-wait")
+          return outcome(pending ? [{ id: "resolved-wait" }] : [])
+        }
         if (sql.includes('AS started')) {
-          expect(values.slice(0, 9)).toEqual([lease.sessionId, lease.turnId, rootTaskId, latest.id, latest.ordinal, "13", '["latest-steer"]', "11", start.idempotencyKey])
+          startProofReads += 1
+          const start = durableEvents.find(event => event.idempotencyKey === prefix + "step-started:" + latest.id)
+          expect(values.slice(0, 9)).toEqual([lease.sessionId, lease.turnId, rootTaskId, latest.id, latest.ordinal, "13",
+            '["latest-steer"]', "11", start?.idempotencyKey])
           expect(sql).toContain('(other."taskId" IS NULL OR other."taskId" = $3)')
           expect(sql).toContain('later."correlationId" = $4')
           expect(sql).toContain('item."stepId" = $4')
           expect(sql).toContain('wait."stepId" = $4')
-          return outcome(options.effect ? [] : [start])
+          return outcome(!start || options.effect || (startProofReads > 1 && options.rejectAdmission === "after-proof-effect")
+            ? [] : [{ ...start, modelProfileSnapshot: latest.modelProfileSnapshot }])
         }
         if (sql.includes('AS "acceptedUserMessage"')) {
           expect(values).toEqual([lease.sessionId, lease.turnId, lease.userId, latest.id, [accepted.id], 2])
-          return outcome(options.missingSteer ? [] : [{ ...accepted, liveConsumption: true, acceptedUserMessage: true,
+          return outcome(options.missingSteer ? [] : [{ ...durableSteer, liveConsumption: true, acceptedUserMessage: true,
             acceptedPayload: { inputId: accepted.id, clientMessageId: accepted.clientMessageId, source: "user", disposition: "steered", delivery: "steer" } }])
         }
         if (sql.includes('FROM "agent_turns" WHERE "id" = $1') && sql.includes('"leaseOwnerId"')) {
-          expect(values.slice(0, 5)).toEqual([lease.turnId, lease.sessionId, lease.userId, restartLease.ownerId, restartLease.leaseVersion])
-          return outcome([turn])
+          expect(values.slice(0, 5)).toEqual([lease.turnId, lease.sessionId, lease.userId, activeLease?.ownerId, activeLease?.leaseVersion])
+          return activeLease ? outcome([{ ...turn, leaseOwnerId: activeLease.ownerId, leaseVersion: activeLease.leaseVersion,
+            leaseExpiresAt: activeLease.leaseExpiresAt }]) : outcome()
         }
-        if (sql.includes('SELECT active_turn."createdAt" FROM "agent_turns"')) {
-          expect(values).toEqual([lease.turnId, lease.userId, lease.sessionId])
-          return outcome([{ createdAt: turn.createdAt }])
+        if (sql.includes('SELECT active_turn."createdAt" FROM "agent_turns"')) return outcome([{ createdAt: turn.createdAt }])
+        if (sql.includes('MAX("ordinal")')) {
+          const maxOrdinal = Math.max(...durableSteps.map(step => step.ordinal))
+          return outcome([{ maxOrdinal, ordinal: maxOrdinal + 1 }])
         }
-        if (sql.includes('MAX("ordinal")')) return outcome([{ maxOrdinal: expectedOrdinal - 1 }])
-        if (sql.includes('FROM "agent_steps" WHERE "turnId"')) return outcome(allSteps.filter(step => step.taskId === rootTaskId))
+        if (sql.includes('FROM "agent_steps" WHERE "turnId"')) {
+          return outcome(durableSteps.filter(step => step.taskId === rootTaskId).sort((a, b) => a.ordinal - b.ordinal))
+        }
         if (sql.includes('FROM "agent_items" WHERE "turnId"') && sql.includes("'tool_result'")) return outcome(storedItems)
-        if (sql.includes('event_session."userId" AS "userId"')) return outcome(options.effect === "model"
-          ? [...previousEvents, { ...eventScope, id: "admitted-model", type: "model.started", sequence: "14", correlationId: latest.id,
-            idempotencyKey: prefix + "model-started:" + latest.id, payload: { taskId: rootTaskId, provider: "fixture", model: "fixture" } }]
-          : previousEvents)
+        if (sql.includes('event_session."userId" AS "userId"')) return outcome(durableEvents)
         if (sql.includes('SELECT "id" FROM "agent_inputs" WHERE "targetTurnId"')) return outcome([{ id: original.id }])
+        if (sql.includes('ORDER BY event."sequence" LIMIT 3')) {
+          return outcome(options.rejectAdmission === "predecessor" ? [previousEvents[1]] : [previousEvents[1], previousEvents[3]])
+        }
+        if (sql.includes('FROM "agent_steps" WHERE "sessionId" = $1') && values[3] === previous.id) return outcome([previous])
+        if (sql.includes("WITH wall_clock AS MATERIALIZED")) {
+          expect(values.slice(4, 6)).toEqual([activeLease?.ownerId, activeLease?.leaseVersion])
+          return outcome([{ turnLeaseValid: options.rejectAdmission !== "lease", parentLeaseValid: true }])
+        }
+        if (sql.includes('SELECT task.*, session."userId" AS "userId"')) return outcome([{ id: rootTaskId, status: "running" }])
+        if (sql.includes('SELECT "id", "ordinal", "taskId"')) {
+          return outcome(options.rejectAdmission === "missing" ? [] : durableSteps.filter(step => step.id === values[0]))
+        }
+        if (sql.includes('SELECT "id" FROM "agent_steps"') && sql.includes("FOR UPDATE")) {
+          return outcome(durableSteps.filter(step => step.id === values[0] && step.status === "streaming"))
+        }
+        if (sql.includes("session.pause_requested") && sql.includes('SELECT session."id"')) {
+          return outcome(options.rejectAdmission === "pause" ? [] : [{ id: lease.sessionId }])
+        }
+        if (sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")) return outcome([{ id: lease.sessionId }])
+        if (sql.includes('FROM "agent_turns"') && sql.includes("FOR UPDATE")) return outcome(activeLease ? [{ id: lease.turnId }] : [])
+        if (sql.includes('SELECT root_task."budgetSnapshot"')) return outcome([{ budgetSnapshot: turn.budgetSnapshot }])
+        if (sql.includes('COUNT(*)::bigint AS "used"')) return outcome([{ used: durableSteps.filter(step => step.taskId === rootTaskId).length }])
+        if (sql.includes('INSERT INTO "agent_steps"')) {
+          latest = { ...latest, id: String(values[0]), ordinal: Number(values[4]), inputThroughSequence: String(values[6]),
+            consumedInputIds: [], modelProfileSnapshot: values[8] === undefined ? adapter.profile : JSON.parse(String(values[8])) as ModelAdapter["profile"] }
+          durableSteps.push(latest)
+          allocated.push(latest.id)
+          return outcome([latest])
+        }
         return outcome()
       })
-      const pool = emptyPlanningLedgerPool({ connect: async () => ({ query, release: () => undefined }) as unknown as pg.PoolClient } as Pick<pg.Pool, "connect">)
-
-      // The claimed input stays on B. The next Step reads it as unresolved under the replacement lease.
-      const hydrateSteering = vi.fn(async () => [accepted])
+      const rawPool = { connect: async () => ({ query, release: () => undefined }) as unknown as pg.PoolClient } as Pick<pg.Pool, "connect">
+      const pool = emptyPlanningLedgerPool(rawPool)
+      const realStore = createPgTurnEngineStore(rawPool)
+      const lifecycle: RuntimeEvent[] = [], fakeStore = store(lifecycle)
+      const started = vi.fn(realStore.startStep)
+      const appended = vi.fn(async (input: Parameters<TurnEngineStore["appendEvent"]>[0]) => {
+        if (input.owner.kind !== "turn" || input.owner.ownerId !== activeLease?.ownerId) throw new TurnLeaseError("lease_lost", "Fixture lost its lease")
+        const existing = durableEvents.find(event => event.idempotencyKey === input.idempotencyKey)
+        if (existing) {
+          expect(input.causationId).toBe(existing.causationId ?? null)
+          return { id: String(existing.id) }
+        }
+        durableEvents.push({ ...eventScope, id: input.id, itemId: input.itemId, type: input.type, correlationId: input.correlationId,
+          causationId: input.causationId, sequence: String(++sequence), idempotencyKey: input.idempotencyKey, payload: input.payload })
+        return fakeStore.appendEvent(input)
+      })
+      const updateStep = vi.fn(async (input: Parameters<TurnEngineStore["updateStep"]>[0]) => {
+        if (input.owner.ownerId !== activeLease?.ownerId) throw new TurnLeaseError("lease_lost", "Fixture lost its lease")
+        const step = durableSteps.find(row => row.id === input.stepId)
+        if (step) step.status = input.status
+      })
+      const readPendingQuestion = vi.fn(async () => ({ status: "none" as const }))
+      const runtimeTool = tools(true)
+      const requestSamples: HarnessModelRequest[] = []
+      const modelRuntimeFactory = vi.fn(async (_input: Parameters<NonNullable<CanonicalTurnRuntimeOptions["modelRuntimeFactory"]>>[0]) => ({
+        registry: {} as never, candidates: [], adapter: { ...adapter,
+          profile: options.rejectAdmission === "profile" ? { ...adapter.profile, model: "changed-model" } : adapter.profile,
+          async *stream(request: HarnessModelRequest): AsyncIterable<ModelStreamEvent> {
+            requestSamples.push(request)
+            if (options.continueAfterB && requestSamples.length === 1) {
+              yield { type: "tool_call_completed", callId: "new-list-after-reopen", name: "agent.list", arguments: {} }
+              yield { type: "completed", finishReason: "tool_calls" }
+              return
+            }
+            throw new Error("Stop the fixture after the first canonical model request")
+          },
+        },
+      }))
+      const hydrateSteering = vi.fn(async () => [durableSteer])
+      const claimModes: Array<{ stepId: string; mode: unknown }> = []
       const claimStore: InputClaimStore = { scope: tenant, withTransaction: work => work({
-        getCheckpoint: async () => ({ inputThroughSequence: accepted.acceptedSequence, consumedInputIds: [] }),
-        claimInputs: async () => ({ inputs: [], newlyClaimedInputIds: [] }),
+        getCheckpoint: async ({ stepId }) => {
+          const row = durableSteps.find(step => step.id === stepId)
+          if (!row) throw new Error("Fixture checkpoint missing")
+          return { inputThroughSequence: BigInt(row.inputThroughSequence), consumedInputIds: row.consumedInputIds }
+        },
+        claimInputs: async ({ stepId, mode }) => {
+          claimModes.push({ stepId, mode })
+          if (mode === "new" && durableSteer.status === "accepted") {
+            sequence = durableSteer.acceptedSequence
+            durableSteer = { ...durableSteer, status: "consumed", consumedByStepId: stepId, consumedAt: restartNow }
+            return { inputs: [durableSteer], newlyClaimedInputIds: [durableSteer.id] }
+          }
+          return { inputs: durableSteer.consumedByStepId === stepId ? [durableSteer] : [], newlyClaimedInputIds: [] }
+        },
         loadRootInputContext: async () => original,
         loadUnresolvedSteeringInputs: hydrateSteering,
-        persistCheckpoint: async () => undefined,
+        persistCheckpoint: async ({ stepId, checkpoint }) => {
+          const row = durableSteps.find(step => step.id === stepId)
+          if (!row) throw new Error("Fixture checkpoint missing")
+          row.inputThroughSequence = String(checkpoint.inputThroughSequence)
+          row.consumedInputIds = [...checkpoint.consumedInputIds]
+        },
       }) }
-      const builder = new StepContextBuilder(claimStore, undefined, () => restartNow, {
-        ...tenant, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId, parentTaskId: rootTaskId,
-        turnLeaseOwner: restartLease.ownerId, turnLeaseVersion: restartLease.leaseVersion, parentLeaseOwner: restartLease.ownerId,
-        parentAttemptCount: 1, rootInputId: original.id,
-      })
-      const lifecycle: RuntimeEvent[] = [], turnStore = store(lifecycle), started = vi.spyOn(turnStore, "startStep")
-      const requestSamples: HarnessModelRequest[] = [], runtimeTool = tools(true)
-      const modelRuntimeFactory = vi.fn(async (_input: Parameters<NonNullable<CanonicalTurnRuntimeOptions["modelRuntimeFactory"]>>[0]) => ({ registry: {} as never, candidates: [], adapter: {
-        ...model(() => []),
-        async *stream(request: HarnessModelRequest): AsyncIterable<ModelStreamEvent> {
-          requestSamples.push(request)
-          throw new Error("Stop the fixture after the first canonical model request")
-        },
-      } }))
-      const runtime = await createCanonicalTurnRuntime(pool, {
-        workerId: restartLease.ownerId, now: () => restartNow,
-        productionFlags: resolveProductionAgentFlags({
-          ENABLE_AGENT_TASK_GRAPH_PLANNING: "1", ENABLE_AGENT_CHILD_EXECUTION: "1", ENABLE_AGENT_WAIT_RESOLVER: "1",
-        }),
-        rootTaskStore: { ...rootStore(), ensure: vi.fn(async () => ({ id: rootTaskId, attemptCount: 1, goal, successCriteria: [] } as never)) },
-        taskGraphCommandPort: {
-          appendAndSchedule: vi.fn(async () => ({ status: "accepted" as const, revision: 1, nodes: [], readyTaskIds: [] })),
-          readCurrent: vi.fn(async () => ({ revision: 1, nodes: [] })),
-        },
-        taskGraphTemplates: TASK_GRAPH_TEMPLATES,
-        toolRuntimeFactory: () => ({ ...runtimeTool, registry: { ...runtimeTool.registry, register: () => undefined } }) as never,
-        turnEngineStoreFactory: () => turnStore, contextBuilderFactory: () => ({ build: request => builder.build(request) }),
-        nativeVerificationFactory: () => nativeVerificationRuntime(),
-        modelRuntimeFactory, authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
-          settleUnknown: async () => undefined, settle: async () => undefined }),
-      })
-      return { runtime, query, lifecycle, requestSamples, runtimeTool, modelRuntimeFactory, started, expectedOrdinal, hydrateSteering }
+      const compaction = vi.fn(async () => ({ status: "skipped" }))
+      async function startProcess(processLease: TurnLease, cut: boolean) {
+        activeLease = processLease
+        const failure = new AbortController()
+        const builder = new StepContextBuilder(claimStore, undefined, () => restartNow, {
+          ...tenant, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId, parentTaskId: rootTaskId,
+          turnLeaseOwner: processLease.ownerId, turnLeaseVersion: processLease.leaseVersion, parentLeaseOwner: processLease.ownerId,
+          parentAttemptCount: 1, rootInputId: original.id,
+        })
+        const runtime = await createCanonicalTurnRuntime(pool, {
+          workerId: processLease.ownerId, now: () => restartNow,
+          productionFlags: resolveProductionAgentFlags({
+            ENABLE_AGENT_TASK_GRAPH_PLANNING: "1", ENABLE_AGENT_CHILD_EXECUTION: "1", ENABLE_AGENT_WAIT_RESOLVER: "1",
+            ENABLE_AGENT_TURN_BOUNDARY_COMPACTION: "1",
+          }),
+          turnBoundaryCompactionRunner: compaction,
+          ...(options.rejectAdmission === "forged" || options.rejectAdmission === "pending-tool" ? {
+            stateLoader: async (...args: Parameters<typeof loadCanonicalTurnState>) => {
+              const actual = await loadCanonicalTurnState(...args)
+              if (!actual.resume?.preAgendaStep) throw new Error("Fixture requires a proven Step")
+              if (options.rejectAdmission === "forged") return {
+                ...actual, resume: { ...actual.resume, preAgendaStep: { ...actual.resume.preAgendaStep } },
+              }
+              return { ...actual, pendingToolCalls: [{ call: { id: "unresolved", name: "jobs.search", arguments: {} },
+                toolVersion: "1", stepId: previous.id, callItem: { id: "unresolved-item", revision: 0 } }] }
+            },
+          } : {}),
+          rootTaskStore: { ...rootStore(), ensure: vi.fn(async () => ({ id: rootTaskId, attemptCount: 1, goal, successCriteria: [] } as never)) },
+          taskGraphCommandPort: {
+            appendAndSchedule: vi.fn(async () => ({ status: "accepted" as const, revision: 1, nodes: [], readyTaskIds: [] })),
+            readCurrent: vi.fn(async () => ({ revision: 1, nodes: [] })),
+          },
+          taskGraphTemplates: TASK_GRAPH_TEMPLATES,
+          toolRuntimeFactory: () => ({ ...runtimeTool, registry: { ...runtimeTool.registry, register: () => undefined } }) as never,
+          turnEngineStoreFactory: () => ({ ...fakeStore, startStep: started, appendEvent: appended, updateStep, readPendingQuestion }),
+          contextBuilderFactory: () => ({ async build(request) {
+            const context = await builder.build(request)
+            if (cut) {
+              activeLease = null
+              failure.abort(new TurnLeaseError("lease_lost", "Fixture process stopped before the agenda commit"))
+              throw failure.signal.reason
+            }
+            return context
+          } }),
+          nativeVerificationFactory: () => nativeVerificationRuntime(),
+          modelRuntimeFactory, authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
+            settleUnknown: async () => undefined, settle: async () => undefined }),
+        })
+        return { runtime, execute: () => runtime.execute({ lease: processLease, signal: failure.signal }) }
+      }
+      return { ...(await startProcess(restartLease, options.firstCut === true)), startProcess, query, lifecycle, requestSamples, runtimeTool,
+        modelRuntimeFactory, started, hydrateSteering, durableSteps, durableEvents, allocated, claimModes, readPendingQuestion, appended, compaction }
     }
 
-    it.each([
-      { childAt: "between", nextOrdinal: 3 },
-      { childAt: "later", nextOrdinal: 8 },
-    ] as const)("restores the steer and completed tool pair with a child Step $childAt the Root Steps", async ({ childAt, nextOrdinal }) => {
-      const fixture = await recoveryFixture({ childAt })
-      const { runtime, query, lifecycle, requestSamples, runtimeTool, modelRuntimeFactory, started, expectedOrdinal, hydrateSteering } = fixture
-      try {
-        await expect(runtime.execute({ lease: restartLease, signal: new AbortController().signal })).resolves.toMatchObject({ status: "failed" })
-        expect(expectedOrdinal).toBe(nextOrdinal)
-        expect(modelRuntimeFactory).toHaveBeenCalledOnce()
-        expect(modelRuntimeFactory).toHaveBeenCalledWith(expect.objectContaining({ state: expect.objectContaining({
-          resume: expect.objectContaining({ inputThroughSequence: 13n, consumedInputIds: [accepted.id], nextOrdinal: expectedOrdinal,
-            stepCount: 2, cognitiveAgendaReceipt: previousReceipt }),
-        }) }))
-        expect(modelRuntimeFactory.mock.calls[0]?.[0].state).not.toHaveProperty("cognitiveAgendaReceipt")
-        expect(started).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ordinal: expectedOrdinal, inputThroughSequence: 13n, consumedInputIds: [] }))
-        expect(hydrateSteering).toHaveBeenCalledWith(expect.objectContaining({ turnLeaseOwner: restartLease.ownerId, rootTaskId }))
-        expect(requestSamples).toHaveLength(1)
-        const request = requestSamples[0]!
-        const parts = request.messages.flatMap(message => message.content)
-        expect(parts.filter(part => part.type === "tool_use")).toMatchObject([{ id: fingerprint.toolCallId, name: "agent.list" }])
-        expect(parts.filter(part => part.type === "tool_result")).toMatchObject([{ toolUseId: fingerprint.toolCallId, content: canonicalJson(toolOutput) }])
-        expect(parts.some(part => part.type === "text" && part.text.includes(steerText))).toBe(true)
-        expect(request.continuation).toBeUndefined()
-        expect(runtimeTool.execute).not.toHaveBeenCalled()
-        const agendas = lifecycle.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE)
-        expect(agendas).toHaveLength(1)
-        expect(agendas[0]?.payload).toMatchObject({ stepId: request.metadata.stepId, resumeFence: { inputThroughSequence: "13", consumedInputIds: [] } })
-        expect(query.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true)
-      } finally { await runtime.close() }
+    it.each([{ childAt: "between", nextOrdinal: 3 }, { childAt: "later", nextOrdinal: 8 }] as const)(
+      "reuses B and preserves the next ordinal with child placement $childAt", async ({ childAt, nextOrdinal }) => {
+        const fixture = await recoveryFixture({ childAt })
+        try {
+          await expect(fixture.execute()).resolves.toMatchObject({ status: "failed" })
+          expect(fixture.modelRuntimeFactory).toHaveBeenCalledWith(expect.objectContaining({ state: expect.objectContaining({
+            resume: expect.objectContaining({ inputThroughSequence: 13n, consumedInputIds: [accepted.id], nextOrdinal, stepCount: 2,
+              cognitiveAgendaReceipt: previousReceipt }),
+          }) }))
+          expect(fixture.modelRuntimeFactory.mock.calls[0]?.[0].state).not.toHaveProperty("cognitiveAgendaReceipt")
+          expect(fixture.started).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ stepId: accepted.consumedByStepId,
+            ordinal: childAt === "between" ? 2 : 1, inputThroughSequence: 13n, consumedInputIds: [accepted.id] }))
+          expect(fixture.allocated).toEqual([])
+          expect(fixture.compaction).not.toHaveBeenCalled()
+          expect(fixture.requestSamples[0]?.metadata.stepId).toBe(accepted.consumedByStepId)
+        } finally { await fixture.runtime.close() }
+      },
+    )
+
+    it("reuses the one durable B after two pre-agenda interruptions with a fully used step budget", async () => {
+      const fixture = await recoveryFixture({ firstCut: true, childAt: "between" })
+      const replacement = (version: number) => ({ ...restartLease, ownerId: "worker-" + version, leaseVersion: restartLease.leaseVersion + version })
+      try { await expect(fixture.execute()).rejects.toMatchObject({ code: "lease_lost" }) }
+      finally { await fixture.runtime.close() }
+      const b = fixture.durableSteps.find(step => step.taskId === rootTaskId && step.id !== previous.id)!
+      const start = fixture.durableEvents.find(event => event.type === "step.started" && event.correlationId === b.id)!
+      expect(b).toMatchObject({ ordinal: 2, status: "streaming", inputThroughSequence: "13", consumedInputIds: [accepted.id] })
+      expect(fixture.allocated).toEqual([b.id])
+      const second = await fixture.startProcess(replacement(1), true)
+      try { await expect(second.execute()).rejects.toMatchObject({ code: "lease_lost" }) }
+      finally { await second.runtime.close() }
+      expect(fixture.requestSamples).toHaveLength(0)
+      expect(fixture.durableSteps.filter(step => step.taskId === rootTaskId).map(step => step.id)).toEqual([previous.id, b.id])
+      expect(fixture.durableEvents.filter(event => event.type === "step.started")).toEqual([start])
+      expect(fixture.durableEvents.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE)).toHaveLength(1)
+
+      const third = await fixture.startProcess(replacement(2), false)
+      try { await expect(third.execute()).resolves.toMatchObject({ status: "failed" }) }
+      finally { await third.runtime.close() }
+      expect(fixture.claimModes).toEqual([{ stepId: b.id, mode: "new" }, { stepId: b.id, mode: "retry" }, { stepId: b.id, mode: "retry" }])
+      expect(fixture.started.mock.calls.map(([input]) => [input.stepId, input.owner.ownerId])).toEqual([
+        [b.id, restartLease.ownerId], [b.id, replacement(1).ownerId], [b.id, replacement(2).ownerId],
+      ])
+      expect(fixture.allocated).toEqual([b.id])
+      expect(fixture.compaction).toHaveBeenCalledOnce()
+      const queries = fixture.query.mock.calls.map(([sql]) => sql)
+      const ordinaryWaitRead = queries.findIndex(sql => sql.includes('ORDER BY "resolvedAt" ASC NULLS LAST'))
+      expect(queries.filter(sql => sql.includes('ORDER BY "resolvedAt" ASC NULLS LAST'))).toHaveLength(1)
+      expect(queries.slice(0, ordinaryWaitRead).some(sql => sql.includes('FROM "agent_steps" WHERE "turnId"'))).toBe(true)
+      expect(queries.filter(sql => sql.includes('SELECT wait."id" FROM "agent_wait_conditions"'))).toHaveLength(4)
+      const agendas = fixture.durableEvents.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE)
+      expect(agendas).toHaveLength(2)
+      expect(agendas[1]).toMatchObject({ causationId: start.id, correlationId: b.id,
+        payload: { stepId: b.id, resumeFence: { inputThroughSequence: "13", consumedInputIds: [accepted.id] } } })
+      expect(fixture.requestSamples).toHaveLength(1)
+      const request = fixture.requestSamples[0]!
+      expect(request.metadata.stepId).toBe(b.id)
+      expect(request.continuation).toBeUndefined()
+      const parts = request.messages.flatMap(message => message.content)
+      expect(parts.filter(part => part.type === "tool_use")).toMatchObject([{ id: fingerprint.toolCallId, name: "agent.list" }])
+      expect(parts.filter(part => part.type === "tool_result")).toMatchObject([{ toolUseId: fingerprint.toolCallId, content: canonicalJson(toolOutput) }])
+      expect(parts.some(part => part.type === "text" && part.text.includes(steerText))).toBe(true)
+      expect(fixture.runtimeTool.execute).not.toHaveBeenCalled()
+    })
+
+    it("allocates the ordinary next Root Step after the reused B finishes", async () => {
+      const fixture = await recoveryFixture({ childAt: "later", continueAfterB: true })
+      try { await expect(fixture.execute()).resolves.toMatchObject({ status: "failed" }) }
+      finally { await fixture.runtime.close() }
+      const next = fixture.durableSteps.find(step => step.id === fixture.allocated[0])
+      expect(fixture.allocated).toHaveLength(1)
+      expect(next).toMatchObject({ ordinal: 8, taskId: rootTaskId })
+      expect(fixture.started.mock.calls.map(([input]) => [input.stepId, input.ordinal, Boolean(input.preAgendaStep)]))
+        .toEqual([[accepted.consumedByStepId, 1, true], [next?.id, 8, false]])
+      expect(fixture.requestSamples.map(request => request.metadata.stepId)).toEqual([accepted.consumedByStepId, next?.id])
+      expect(fixture.runtimeTool.execute).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.objectContaining({ id: "new-list-after-reopen" }))
     })
 
     it.each([
-      { effect: "model" },
-      { effect: "item" },
-      { effect: "wait" },
-      { missingSteer: true },
+      { effect: "model" }, { effect: "item" }, { effect: "wait" }, { missingSteer: true }, { duplicateRoot: true },
       { domainBinding: { selectedJobPreparation: { jobId: "legacy-specialized-job" } } },
       { domainBinding: { scheduledAutomationSnapshot: {} } },
       { domainBinding: { intent: { ...OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, version: 2 } } },
-    ] as const)("fails before model construction for successor effects, missing proof, or a specialized envelope", async options => {
-      const { runtime, modelRuntimeFactory, runtimeTool, query } = await recoveryFixture(options)
+    ] as const)("fails before model construction for effects, ambiguous ownership, missing proof or a specialized envelope", async options => {
+      const fixture = await recoveryFixture(options)
       try {
-        await expect(runtime.execute({ lease: restartLease, signal: new AbortController().signal })).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
-        expect(modelRuntimeFactory).not.toHaveBeenCalled()
-        expect(runtimeTool.execute).not.toHaveBeenCalled()
-        if ("domainBinding" in options) expect(query.mock.calls.some(([sql]) => sql.includes('AS started'))).toBe(false)
-      } finally { await runtime.close() }
+        await expect(fixture.execute()).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
+        expect(fixture.modelRuntimeFactory).not.toHaveBeenCalled()
+        expect(fixture.started).not.toHaveBeenCalled()
+        expect(fixture.runtimeTool.execute).not.toHaveBeenCalled()
+        if ("domainBinding" in options) expect(fixture.query.mock.calls.some(([sql]) => sql.includes('AS started'))).toBe(false)
+      } finally { await fixture.runtime.close() }
+    })
+
+    it.each([
+      ["lease", "task_graph_turn_fenced"], ["profile", "pre-agenda Step proof"], ["missing", "pre-agenda Step missing"],
+      ["forged", "pre-agenda Step proof"], ["predecessor", "pre-agenda Step proof"], ["after-proof-effect", "pre-agenda Step proof"],
+      ["pending-tool", "Pre-agenda Step recovery is inconsistent"], ["pending-wait", "pre_agenda_wait_recovery_conflict"],
+      ["late-wait", "pre-agenda Step proof"],
+      ["pause", "fenced by a durable pause request"],
+    ] as const)("refuses %s before any tool or native Wait recovery", async (rejectAdmission, message) => {
+      const fixture = await recoveryFixture({ rejectAdmission })
+      try {
+        await expect(fixture.execute()).rejects.toThrow(message)
+        expect(fixture.readPendingQuestion).not.toHaveBeenCalled()
+        expect(fixture.runtimeTool.execute).not.toHaveBeenCalled()
+        expect(fixture.appended).not.toHaveBeenCalled()
+        expect(fixture.requestSamples).toEqual([])
+        expect(fixture.allocated).toEqual([])
+        expect(fixture.compaction).not.toHaveBeenCalled()
+        expect(fixture.query.mock.calls.some(([sql]) => sql.includes('ORDER BY "resolvedAt" ASC NULLS LAST'))).toBe(false)
+      } finally { await fixture.runtime.close() }
     })
   })
 

@@ -12,6 +12,7 @@ import { nativeSemanticSchemaConflict, readNativeSemanticRejectionsWithClient } 
 import { commitTurnNoProgress } from "./turn-engine-no-progress-terminalization.js"
 import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
 import { updateItemWithJobSourceProofWithClient } from "../tools/job-source-proof-repo.js"
+import { admitPreAgendaStep } from "../canonical-turn-agenda-resume.js"
 function json(value: RepositoryJsonValue): string { return JSON.stringify(value) }
 function sameJson(left: unknown, right: unknown): boolean { return JSON.stringify(toRepositoryJson(left)) === JSON.stringify(toRepositoryJson(right)) }
 function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: number, sessionParameter: number, allowWaiting = false): { sql: string; values: unknown[] } {
@@ -45,22 +46,26 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
       try {
         await client.query("BEGIN")
         await client.query("SELECT set_config($1, $2, true)", ["app.user_id", input.owner.userId])
-        if (!await lockOpenSession(client, input.owner)) throw conflict(`step ${input.stepId}`)
-        const fence = ownerFenceSql(input.owner, 1)
-        const owned = input.owner.kind === "turn"
-          ? await client.query<Row>(`SELECT turn."id" FROM "agent_turns" AS turn ${fence.joins} WHERE turn."id" = $5 AND turn."sessionId" = $6 AND ${fence.where} FOR UPDATE`, [...fence.values, input.owner.turnId, input.owner.sessionId])
-          : await client.query<Row>(`SELECT turn."id" FROM "agent_turns" AS turn ${fence.joins} WHERE turn."id" = $3 AND turn."sessionId" = $2 AND ${fence.where} FOR UPDATE`, fence.values as unknown[])
-        if (!owned.rows[0]) throw conflict(`step ${input.stepId}`)
-        await assertSessionWorkAdmission(client, input.owner)
+        const reuse = input.preAgendaStep
+        if (reuse) {
+          if (input.stepId !== reuse.stepId || input.ordinal !== reuse.ordinal || input.attempt !== reuse.attempt
+            || input.inputThroughSequence !== reuse.inputThroughSequence || !sameJson(input.consumedInputIds, reuse.consumedInputIds)
+            || !await admitPreAgendaStep(client, reuse, input.owner, input.modelProfileSnapshot)) throw conflict("pre-agenda Step proof")
+        } else {
+          if (!await lockOpenSession(client, input.owner) || !await lockOwnedTurn(client, input.owner)) throw conflict(`step ${input.stepId}`)
+          await assertSessionWorkAdmission(client, input.owner)
+        }
         const existing = await client.query<Row>(`SELECT "id", "ordinal", "taskId", "attempt", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot"
           FROM "agent_steps" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 FOR UPDATE`, [input.stepId, input.owner.sessionId, input.owner.turnId])
         if (existing.rows[0]) {
           const row = existing.rows[0]
           if (row.taskId !== input.owner.taskId || Number(row.attempt) !== input.attempt || String(row.inputThroughSequence) !== input.inputThroughSequence.toString()
+            || (reuse && Number(row.ordinal) !== reuse.ordinal)
             || !sameJson(row.consumedInputIds, input.consumedInputIds) || !sameJson(row.modelProfileSnapshot, input.modelProfileSnapshot)) throw conflict(`step ${input.stepId} identity`)
           await client.query("COMMIT"); committed = true
           return { id: String(row.id), ordinal: Number(row.ordinal) }
         }
+        if (reuse) throw conflict("pre-agenda Step missing")
         await enforceRootStepAndUsageBudgets(client, input.owner)
         const ordinalResult = await client.query<{ ordinal: number | string }>(`SELECT COALESCE(MAX("ordinal"), -1) + 1 AS "ordinal" FROM "agent_steps" WHERE "turnId" = $1 AND "sessionId" = $2`, [input.owner.turnId, input.owner.sessionId])
         const ordinal = Number(ordinalResult.rows[0]?.ordinal ?? 0)

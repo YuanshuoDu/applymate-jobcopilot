@@ -167,7 +167,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     let acceptedDiscoveryShortlist: InteractiveDiscoveryShortlistProjection | undefined
     let discoveryFailureCode: "discovery_runtime_unavailable" | "discovery_runtime_failed" = "discovery_runtime_failed"
     const turnStore = turnStoreForInteractiveDiscovery(baseTurnStore, interactiveDiscoveryMode, () => acceptedDiscoveryShortlist)
-    const { owner, mode: nativeSemanticProgressMode } = await configureNativeSemanticProgress({ taskId: root.id, lease, store: turnStore, nativeVerification, featureEnabled: productionFlags?.nativeSemanticProgressMemoryEnabled === true, taskGraphPlanningEnabled, now: now() })
+    const { owner, mode: nativeSemanticProgressMode } = await configureNativeSemanticProgress({ taskId: root.id, lease, store: turnStore, nativeVerification, featureEnabled: productionFlags?.nativeSemanticProgressMemoryEnabled === true && !state.resume?.preAgendaStep, taskGraphPlanningEnabled, now: now() })
     const scheduledCandidateStore = scheduledPipeline.createCandidateStore(turnStore)
     const scheduledPipelineOwner = scheduledPipeline.owner({ taskGraphPlanningEnabled, state, lease, root })
     const recoveredScheduledCandidate = await scheduledPipeline.readCandidate({ store: scheduledCandidateStore, owner: scheduledPipelineOwner, executionOwner: owner })
@@ -186,7 +186,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
       ...(recoveredScheduledCandidate === undefined ? {} : { nativeRecovery: { ...nativeRootContext.nativeRecovery, candidateText: recoveredScheduledCandidate?.candidateText } }),
       refreshTaskGraph: turnCoordination.refresh,
       preflight: createTurnBoundaryMemoryPreflight({
-        enabled: productionFlags?.turnBoundaryCompactionEnabled === true && !state.recoveredWaitControl, signal,
+        enabled: productionFlags?.turnBoundaryCompactionEnabled === true && !state.recoveredWaitControl && !state.resume?.preAgendaStep, signal,
         pool, scope: state.scope, owner, lease, rootTaskId: root.id, rootAttemptCount: root.attemptCount,
         taskGraphCommandPort: options.taskGraphCommandPort, discoveryPersonaMemoryEnabled, model,
         runner: options.turnBoundaryCompactionRunner,
