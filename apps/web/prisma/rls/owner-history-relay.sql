@@ -7,6 +7,10 @@ DECLARE
   capability oid;
   nomination oid;
 BEGIN
+  IF pg_catalog.current_setting('server_version_num')::integer < 160000 THEN
+    RAISE EXCEPTION USING ERRCODE = '0A000', MESSAGE = 'owner_history_nomination_requires_postgresql_16';
+  END IF;
+
   SELECT role.oid, role.rolsuper OR role.rolbypassrls
     INTO STRICT provisioner, bypasses_rls
     FROM pg_catalog.pg_roles AS role WHERE role.rolname = CURRENT_USER;
@@ -37,7 +41,8 @@ BEGIN
   AS $nominate$
   DECLARE
     intent_topic CONSTANT text := 'agent.root-task-history.owner-build.intent.v1';
-    job_schema CONSTANT text := 'agent-harness.v2.root-task-history-eligible-owner-build-job.v1';
+    job_schema_v1 CONSTANT text := 'agent-harness.v2.root-task-history-eligible-owner-build-job.v1';
+    job_schema_v2 CONSTANT text := 'agent-harness.v2.root-task-history-eligible-owner-build-job.v2';
     semantics_version CONSTANT integer := 2;
     outbox_prefix CONSTANT text := 'agent-outbox-';
     row_prefix CONSTANT text := outbox_prefix || 'root-task-history-eligible-owner-build-';
@@ -62,10 +67,21 @@ BEGIN
       JOIN public.agent_sessions AS anchor ON anchor."id" = intent."aggregateId"
       CROSS JOIN LATERAL (
         SELECT pg_catalog.substr(intent."id", pg_catalog.length(outbox_prefix) + 1) AS job_id,
-          intent."payload"->>'kind' AS kind,
+          (intent."payload"->>'schemaVersion') COLLATE pg_catalog."C" AS schema_version,
+          (intent."payload"->>'kind') COLLATE pg_catalog."C" AS kind,
           intent."payload"->>'expectedConsentVersion' AS consent,
           intent."payload"->>'expectedSourceGeneration' AS generation
       ) AS wire
+      CROSS JOIN LATERAL (
+        SELECT intent."payload"->>'sourceTurnId' AS turn_id,
+          intent."payload"->>'sourceRootTaskId' AS root_task_id,
+          intent."payload"->>'nativeStartEventId' AS start_event_id,
+          'turn:' || (intent."payload"->>'sourceTurnId') || ':event:turn-started' AS start_event_key,
+          outbox_prefix || (intent."payload"->>'nativeStartEventId') AS start_outbox_id,
+          'agent-event:' || (intent."payload"->>'nativeStartEventId') AS start_outbox_key,
+          intent."payload"->>'startWitnessEventId' AS witness_event_id,
+          intent."payload"->>'startWitnessXid8' AS witness_xid8
+      ) AS source
       WHERE intent."topic" COLLATE pg_catalog."C" = intent_topic
         AND intent."publishedAt" IS NULL
         AND pg_catalog.isfinite(intent."createdAt")
@@ -85,24 +101,53 @@ BEGIN
         AND wire.consent COLLATE pg_catalog."C" ~ '^(0|[1-9][0-9]{0,9})$'
         AND (pg_catalog.length(wire.consent) < 10 OR wire.consent COLLATE pg_catalog."C" <= '2147483647')
         AND (
-          wire.kind COLLATE pg_catalog."C" = 'bootstrap'
-          OR (wire.kind COLLATE pg_catalog."C" = 'advance'
+          wire.kind = 'bootstrap'
+          OR (wire.kind = 'advance'
             AND pg_catalog.jsonb_typeof(intent."payload"->'expectedSourceGeneration') = 'string'
             AND wire.generation COLLATE pg_catalog."C" ~ '^[1-9][0-9]{0,18}$'
             AND (pg_catalog.length(wire.generation) < 19 OR wire.generation COLLATE pg_catalog."C" <= '9223372036854775807')
           )
         )
+        -- V2 seals the primitive start reference. The relay proves its persisted evidence.
+        AND (wire.schema_version = job_schema_v1 OR (wire.schema_version = job_schema_v2
+          AND NOT EXISTS (
+            SELECT 1
+            FROM (VALUES (source.turn_id), (source.root_task_id), (source.start_event_id),
+              (source.witness_event_id)) AS identifier(value)
+            WHERE identifier.value IS NULL
+              OR pg_catalog.octet_length(identifier.value) NOT BETWEEN 1 AND 256
+              OR pg_catalog.btrim(identifier.value, boundary_space) COLLATE pg_catalog."C"
+                <> identifier.value COLLATE pg_catalog."C"
+          )
+          AND source.witness_xid8 COLLATE pg_catalog."C" ~ '^[1-9][0-9]{0,19}$'
+          AND (pg_catalog.length(source.witness_xid8) < 20
+            OR source.witness_xid8 COLLATE pg_catalog."C" <= '18446744073709551615')
+        ))
         AND intent."payload" = (pg_catalog.jsonb_build_object(
-          'schemaVersion', job_schema, 'semanticsVersion', semantics_version, 'userId', anchor."userId",
+          'schemaVersion', wire.schema_version, 'semanticsVersion', semantics_version, 'userId', anchor."userId",
           'kind', wire.kind, 'expectedConsentVersion', intent."payload"->'expectedConsentVersion'
         ) || CASE WHEN wire.kind = 'advance' THEN
           pg_catalog.jsonb_build_object('expectedSourceGeneration', wire.generation)
+        ELSE '{}'::jsonb END || CASE WHEN wire.schema_version = job_schema_v2 THEN
+          pg_catalog.jsonb_build_object(
+            'sourceSessionId', anchor."id", 'sourceTurnId', source.turn_id, 'sourceRootTaskId', source.root_task_id,
+            'nativeStartEventId', source.start_event_id, 'nativeStartEventIdempotencyKey', source.start_event_key,
+            'nativeStartOutboxId', source.start_outbox_id, 'nativeStartOutboxTopic', 'agent.events',
+            'nativeStartOutboxIdempotencyKey', source.start_outbox_key,
+            'startWitnessEventId', source.witness_event_id, 'startWitnessXid8', source.witness_xid8
+          )
         ELSE '{}'::jsonb END)
-        -- These compact JSON arrays match the validated v1 job and Session-anchor digests.
+        -- Match the job codec's compact JSON arrays and the intent's Session-anchor digest.
         AND intent."id" COLLATE pg_catalog."C" = row_prefix || pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
-          '[' || pg_catalog.to_json(job_schema)::text || ',' || semantics_version::text || ','
+          '[' || pg_catalog.to_json(wire.schema_version)::text || ',' || semantics_version::text || ','
           || pg_catalog.to_json(anchor."userId")::text || ',' || wire.consent || ',' || pg_catalog.to_json(wire.kind)::text || ','
-          || CASE WHEN wire.kind = 'advance' THEN pg_catalog.to_json(wire.generation)::text ELSE 'null' END || ']', 'UTF8'
+          || CASE WHEN wire.kind = 'advance' THEN pg_catalog.to_json(wire.generation)::text ELSE 'null' END
+          || CASE WHEN wire.schema_version = job_schema_v2 THEN ',' || pg_catalog.substr(
+            pg_catalog.array_to_json(ARRAY[
+              anchor."id", source.turn_id, source.root_task_id, source.start_event_id, source.start_event_key,
+              source.start_outbox_id, 'agent.events', source.start_outbox_key, source.witness_event_id, source.witness_xid8
+            ])::text, 2)
+          ELSE ']' END, 'UTF8'
         )), 'hex')
         AND intent."idempotencyKey" COLLATE pg_catalog."C" = intent_topic || ':' || pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
           '[' || pg_catalog.to_json(wire.job_id)::text || ',' || pg_catalog.to_json(anchor."id")::text || ']', 'UTF8'

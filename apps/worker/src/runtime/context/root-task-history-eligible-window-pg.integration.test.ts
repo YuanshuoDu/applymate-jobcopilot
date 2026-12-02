@@ -18,6 +18,8 @@ import {
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC,
 } from "../../queue/root-task-history-eligible-owner-build-intent.js"
 import {
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME,
   bindRootTaskHistoryEligibleOwnerBuildJob,
 } from "../../queue/root-task-history-eligible-owner-build-job.js"
 
@@ -489,21 +491,62 @@ const nominationRoutine = "public.nominate_agent_owner_history_builds(timestampt
 const nominate = 'SELECT * FROM public.nominate_agent_owner_history_builds($1::timestamptz, $2::text, $3::integer)'
 const outboxTopic = ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC
 const outboxPrefix = "agent-outbox-"
+const buildJobPrefix = ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME + "-"
 
 type Nomination = { user_id: string; job_id: string; created_at: Date; row_id: string }
 type NominationFixture = Readonly<{
   id: string; jobId: string; userId: string; sessionId: string; topic: string
   idempotencyKey: string; payload: unknown; createdAt: Date; publishedAt: Date | null
 }>
+function nominationFixture<Payload>(
+  owner: string, session: string, when: Date, jobId: string, payload: Payload,
+): NominationFixture & { readonly payload: Payload } {
+  const digest = createHash("sha256").update(JSON.stringify([jobId, session])).digest("hex")
+  return {
+    id: outboxPrefix + jobId, jobId, userId: owner, sessionId: session, idempotencyKey: outboxTopic + ":" + digest,
+    topic: outboxTopic, payload, createdAt: when, publishedAt: null,
+  }
+}
 function nominatedFixture(owner: string, session: string, version: number, when: Date, sourceGeneration?: string): NominationFixture {
   const { id, data } = bindRootTaskHistoryEligibleOwnerBuildJob({ userId: owner }, sourceGeneration
     ? { kind: "advance", expectedConsentVersion: version, expectedSourceGeneration: sourceGeneration }
     : { kind: "bootstrap", expectedConsentVersion: version })
-  const digest = createHash("sha256").update(JSON.stringify([id, session])).digest("hex")
+  return nominationFixture(owner, session, when, id, data)
+}
+function nominationJobId(key: readonly (string | number | null)[]): string {
+  return buildJobPrefix + createHash("sha256").update(JSON.stringify(key)).digest("hex")
+}
+function nominationV2Source(sourceSessionId: string) {
+  const sourceTurnId = sourceSessionId + "-turn"
+  const nativeStartEventId = sourceTurnId + "-native-start"
   return {
-    id: outboxPrefix + id, jobId: id, userId: owner, sessionId: session, idempotencyKey: outboxTopic + ":" + digest,
-    topic: outboxTopic, payload: data, createdAt: when, publishedAt: null,
+    sourceSessionId, sourceTurnId, sourceRootTaskId: sourceTurnId + "-root", nativeStartEventId,
+    nativeStartEventIdempotencyKey: "turn:" + sourceTurnId + ":event:turn-started",
+    nativeStartOutboxId: outboxPrefix + nativeStartEventId,
+    nativeStartOutboxTopic: "agent.events",
+    nativeStartOutboxIdempotencyKey: "agent-event:" + nativeStartEventId,
+    startWitnessEventId: sourceTurnId + "-chronology", startWitnessXid8: "9007199254740993",
   }
+}
+function nominatedV2Fixture(
+  owner: string, session: string, version: number, when: Date, sourceGeneration?: string,
+  overrides?: Partial<ReturnType<typeof nominationV2Source>>,
+  semanticsVersion: number = OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION,
+) {
+  // Synthetic primitive envelope. No durable Turn, native start, or consent is seeded for nomination.
+  const source = { ...nominationV2Source(session), ...overrides }
+  const schemaVersion = "agent-harness.v2.root-task-history-eligible-owner-build-job.v2"
+  const kind = sourceGeneration === undefined ? "bootstrap" : "advance"
+  const jobId = nominationJobId([
+    schemaVersion, semanticsVersion, owner, version, kind, sourceGeneration ?? null,
+    source.sourceSessionId, source.sourceTurnId, source.sourceRootTaskId, source.nativeStartEventId,
+    source.nativeStartEventIdempotencyKey, source.nativeStartOutboxId, source.nativeStartOutboxTopic,
+    source.nativeStartOutboxIdempotencyKey, source.startWitnessEventId, source.startWitnessXid8,
+  ])
+  return nominationFixture(owner, session, when, jobId, {
+    schemaVersion, semanticsVersion, userId: owner, kind, expectedConsentVersion: version, ...source,
+    ...(sourceGeneration === undefined ? {} : { expectedSourceGeneration: sourceGeneration }),
+  })
 }
 
 async function underSqlRole<T>(client: PoolClient, role: string, work: () => Promise<T>): Promise<T> {
@@ -532,12 +575,30 @@ async function seedNominationFixtures(client: PoolClient) {
     + ' VALUES ($1,$2,$3,\'user\',\'running\',CURRENT_TIMESTAMP),($4,$5,$3,\'user\',\'archived\',CURRENT_TIMESTAMP)',
   [escapedAnchor, escapedOwner, "Nomination fixture", retiredAnchor, userId])
   const first = new Date("2001-02-03T04:05:06.123Z"), second = new Date("2001-02-03T04:05:06.124Z")
-  const valid = Array.from({ length: 64 }, (_, offset) => nominatedFixture(
+  const valid = Array.from({ length: 62 }, (_, offset) => nominatedFixture(
     offset % 2 === 0 ? userId : foreignUserId, offset % 2 === 0 ? sessionIds.left : sessionIds.foreign,
     offset, offset < 50 ? first : second, offset % 2 === 0 ? undefined : "9007199254740993",
   ))
-  valid.push(nominatedFixture(escapedOwner, escapedAnchor, 2_147_483_647, second, "9223372036854775807"))
+  valid.push(
+    nominatedFixture(escapedOwner, escapedAnchor, 2_147_483_647, second, "9223372036854775807"),
+    nominatedV2Fixture(userId, sessionIds.left, 62, first),
+    nominatedV2Fixture(escapedOwner, escapedAnchor, 63, second, "9223372036854775807", {
+      startWitnessXid8: "18446744073709551615",
+    }),
+  )
   const base = (version: number, generation?: string) => nominatedFixture(userId, sessionIds.left, version, first, generation)
+  const v2 = (version: number, overrides?: Partial<ReturnType<typeof nominationV2Source>>, semanticsVersion?: number) =>
+    nominatedV2Fixture(userId, sessionIds.left, version, first, undefined, overrides, semanticsVersion)
+  const nested = v2(208)
+  const {
+    sourceSessionId: sessionId, sourceTurnId: turnId, sourceRootTaskId: rootTaskId, nativeStartEventId,
+    nativeStartEventIdempotencyKey, nativeStartOutboxId, nativeStartOutboxTopic, nativeStartOutboxIdempotencyKey,
+    startWitnessEventId, startWitnessXid8, ...baseEnvelope
+  } = nested.payload
+  const unsupportedV1 = {
+    schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA, semanticsVersion: 3,
+    userId, kind: "bootstrap", expectedConsentVersion: 112,
+  }
   const decoys: NominationFixture[] = [
     { ...base(100), topic: "agent.turn.dispatch" },
     { ...base(101), publishedAt: first },
@@ -551,10 +612,32 @@ async function seedNominationFixtures(client: PoolClient) {
     { ...base(109), payload: { ...(base(109).payload as object), expectedConsentVersion: 1.5 } },
     { ...base(110, "1"), payload: { ...(base(110, "1").payload as object), expectedSourceGeneration: "9223372036854775808" } },
     { ...base(111, "1"), payload: { ...(base(111, "1").payload as object), expectedSourceGeneration: 1 } },
-    { ...base(112), payload: { ...(base(112).payload as object), semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION + 1 } },
-    { ...base(113), id: outboxPrefix + "root-task-history-eligible-owner-build-" + "0".repeat(64) },
+    nominationFixture(userId, sessionIds.left, first, nominationJobId([
+      unsupportedV1.schemaVersion, unsupportedV1.semanticsVersion, userId, unsupportedV1.expectedConsentVersion,
+      unsupportedV1.kind, null,
+    ]), unsupportedV1),
+    { ...base(113), id: outboxPrefix + buildJobPrefix + "0".repeat(64) },
     { ...base(114), idempotencyKey: outboxTopic + ":" + "f".repeat(64) },
     { ...base(115), sessionId: sessionIds.right }, // Same owner, different original Session.
+    { ...v2(200), topic: "agent.turn.dispatch" },
+    { ...v2(201), publishedAt: first },
+    v2(202, { sourceSessionId: sessionIds.right }), // Same owner with a rehashed reference to the wrong Session.
+    v2(203, { nativeStartEventIdempotencyKey: "different-start-key" }),
+    v2(204, { nativeStartOutboxTopic: outboxTopic }),
+    v2(205, { startWitnessXid8: "18446744073709551616" }),
+    v2(206, { startWitnessXid8: "01" }),
+    v2(207, { startWitnessEventId: "x".repeat(257) }),
+    { ...nested, payload: { ...baseEnvelope, sourceAnchor: {
+      sessionId, turnId, rootTaskId, nativeStartEventId, nativeStartEventIdempotencyKey, nativeStartOutboxId,
+      nativeStartOutboxTopic, nativeStartOutboxIdempotencyKey, startWitnessEventId, startWitnessXid8,
+    } } }, // Same digest as the draft nested envelope.
+    { ...v2(209), id: outboxPrefix + buildJobPrefix + "f".repeat(64) },
+    { ...base(210), payload: { ...(base(210).payload as object), ...nominationV2Source(sessionIds.left) } },
+    nominatedV2Fixture(userId, sessionIds.foreign, 211, first),
+    v2(212, { nativeStartOutboxId: "different-outbox-row" }),
+    v2(213, { nativeStartOutboxIdempotencyKey: "different-outbox-key" }),
+    v2(214, undefined, 3),
+    { ...v2(215), payload: { ...v2(215).payload, extraEvidence: true } },
   ]
   const all = [...valid, ...decoys]
   for (const row of all) {
@@ -587,6 +670,11 @@ async function proveOwnerHistoryNomination() {
     await expect(client.query(nominationSql)).rejects.toMatchObject({ code: "42501" })
     await client.query("ROLLBACK TO SAVEPOINT insecure_nomination_install")
     await client.query("RELEASE SAVEPOINT insecure_nomination_install")
+    const rejectedInstallation = await client.query<{ cleared: boolean }>(
+      'SELECT pg_catalog.to_regrole($1) IS NULL AND pg_catalog.to_regprocedure($2) IS NULL AS cleared',
+      [nominationRole, nominationRoutine],
+    )
+    expect(rejectedInstallation.rows).toEqual([{ cleared: true }])
     await client.query(nominationSql)
 
     await client.query("ALTER TABLE public.agent_outbox ENABLE ROW LEVEL SECURITY")
@@ -632,6 +720,7 @@ async function proveOwnerHistoryNomination() {
     expect(full.rows).toEqual(expected.slice(0, 64))
     const tied = await page(null, null, 2)
     expect(tied.rows).toEqual(expected.slice(0, 2))
+    await client.query("SET LOCAL TIME ZONE 'America/St_Johns'")
     const continued = await page(tied.rows[1]!.created_at, tied.rows[1]!.row_id, 64)
     expect(continued.rows).toEqual(expected.slice(2))
     const last = continued.rows.at(-1)!
