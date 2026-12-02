@@ -296,7 +296,7 @@ describe("private owner-history Worker", () => {
     vi.spyOn(Date, "now").mockReturnValue(10_000)
     try {
       await expect(registeredProcessor()(db.job, token)).rejects.toBeInstanceOf(DelayedError)
-      expect(producer.page).toHaveBeenCalledExactlyOnceWith(db.step.client, scope.userId, expect.any(Object))
+      expect(producer.page).toHaveBeenCalledExactlyOnceWith(db.step.client, scope.userId, expect.any(Object), owner.semanticsVersion)
       expect(db.trace.slice(-3)).toEqual(["step.commit", "step.release", "park"])
       expect(db.park).toHaveBeenCalledExactlyOnceWith(10_500, token)
       expect(db.extend).toHaveBeenCalledExactlyOnceWith(token, LOCK_MS)
