@@ -22,6 +22,12 @@ import {
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME,
   bindRootTaskHistoryEligibleOwnerBuildJob,
 } from "../../queue/root-task-history-eligible-owner-build-job.js"
+import {
+  parseRootTaskHistoryEligibleOwnerBuildJobDataV3, rootTaskHistoryEligibleOwnerBuildJobV3Id,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3, type RootTaskHistoryEligibleOwnerBuildJobDataV3,
+} from "../../queue/root-task-history-eligible-owner-build-job-wire.js"
+import { hasExplicitOwnerBuildNominationCapability } from "../../queue/root-task-history-explicit-owner-build-dispatch-mode.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION } from "./root-task-history-origin.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 function disposableUrl(): string | null {
@@ -280,6 +286,7 @@ describePg("root task eligible history window on disposable PostgreSQL", () => {
   })
 
   it("nominates only closed pending owner history intents from the dedicated database capability", proveOwnerHistoryNomination, 20_000)
+  it("isolates pending native v3 nominations and refuses incompatible selector capability", proveExplicitOwnerHistoryNomination, 20_000)
 
   it("returns the exact as-of non-current order through a long prefix and proves both B-tree seeks", async () => {
     const client = await pool!.connect()
@@ -640,14 +647,18 @@ async function seedNominationFixtures(client: PoolClient) {
     { ...v2(215), payload: { ...v2(215).payload, extraEvidence: true } },
   ]
   const all = [...valid, ...decoys]
-  for (const row of all) {
+  await insertNominationFixtures(client, all)
+  const expected = valid.sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime() || compareBytes(left.id, right.id))
+    .map(row => ({ user_id: row.userId, job_id: row.jobId, created_at: row.createdAt, row_id: row.id }))
+  return { expected, storedIds: all.map(row => row.id) }
+}
+
+async function insertNominationFixtures(client: PoolClient, fixtures: readonly NominationFixture[]) {
+  for (const row of fixtures) {
     await client.query('INSERT INTO public.agent_outbox ("id","topic","aggregateId","idempotencyKey","payload","createdAt","publishedAt")'
       + ' VALUES ($1,$2,$3,$4,$5::jsonb,$6::timestamptz AT TIME ZONE \'UTC\',$7::timestamptz AT TIME ZONE \'UTC\')',
     [row.id, row.topic, row.sessionId, row.idempotencyKey, JSON.stringify(row.payload), row.createdAt, row.publishedAt])
   }
-  const expected = valid.sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime() || compareBytes(left.id, right.id))
-    .map(row => ({ user_id: row.userId, job_id: row.jobId, created_at: row.createdAt, row_id: row.id }))
-  return { expected, storedIds: all.map(row => row.id) }
 }
 
 async function proveOwnerHistoryNomination() {
@@ -741,6 +752,124 @@ async function proveOwnerHistoryNomination() {
     const leftovers = await client.query<{ cleared: boolean }>(
       'SELECT pg_catalog.to_regrole($1) IS NULL AND pg_catalog.to_regprocedure($2) IS NULL'
       + ' AND pg_catalog.to_regrole($3) IS NULL AS cleared', [nominationRole, nominationRoutine, unrelated],
+    )
+    expect(leftovers.rows).toEqual([{ cleared: true }])
+  } finally {
+    if (!rolledBack) await client.query("ROLLBACK").catch(() => undefined)
+    client.release(!rolledBack)
+  }
+}
+
+const explicitNominationSql = readFileSync(new URL("../../../../web/prisma/rls/owner-history-relay-v3.sql", import.meta.url), "utf8")
+const explicitNominationRole = "applymate_owner_history_build_v3_nominator"
+const explicitNominationRoutine = "public.nominate_agent_owner_history_builds_v3(timestamptz,text,integer)"
+const nominateExplicit = 'SELECT * FROM public.nominate_agent_owner_history_builds_v3($1::timestamptz, $2::text, $3::integer)'
+
+function nominatedV3Fixture(owner: string, session: string, epoch: number, when: Date, generation?: string) {
+  const base = nominatedV2Fixture(owner, session, epoch, when, generation)
+  const data = parseRootTaskHistoryEligibleOwnerBuildJobDataV3({
+    ...base.payload, schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3,
+    semanticsVersion: EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION,
+  })
+  if (!data) throw new Error("expected valid v3 nomination fixture data")
+  return nominationFixture(owner, session, when, rootTaskHistoryEligibleOwnerBuildJobV3Id(data), data)
+}
+
+function asNomination(row: NominationFixture): Nomination {
+  return { user_id: row.userId, job_id: row.jobId, created_at: row.createdAt, row_id: row.id }
+}
+
+async function seedExplicitNominationFixtures(client: PoolClient) {
+  const first = new Date("2001-02-03T04:05:06.123Z"), second = new Date("2001-02-03T04:05:06.124Z")
+  const legacy = [
+    nominatedFixture(userId, sessionIds.left, 22, first),
+    nominatedV2Fixture(userId, sessionIds.right, 21, first, "9007199254740993"),
+  ]
+  const exact = [
+    nominatedV3Fixture(userId, sessionIds.left, 24, first),
+    nominatedV3Fixture(userId, sessionIds.right, 25, first, "9007199254740993"),
+    nominatedV3Fixture(foreignUserId, sessionIds.foreign, 2_147_483_647, second, "9223372036854775807"),
+  ]
+  const make = (version: number) => nominatedV3Fixture(userId, sessionIds.left, version, first)
+  const withWireBytes = (version: number, transform: (data: RootTaskHistoryEligibleOwnerBuildJobDataV3) => object) => {
+    const original = make(version), data = transform(original.payload)
+    // The deliberately incompatible wire still has its own correctly computed digest.
+    return nominationFixture(original.userId, original.sessionId, first,
+      rootTaskHistoryEligibleOwnerBuildJobV3Id(data as RootTaskHistoryEligibleOwnerBuildJobDataV3), data)
+  }
+  const decoys = [
+    { ...make(101), publishedAt: first },
+    { ...make(102), sessionId: sessionIds.foreign },
+    { ...make(103), id: outboxPrefix + buildJobPrefix + "f".repeat(64) },
+    { ...make(104), idempotencyKey: outboxTopic + ":" + "f".repeat(64) },
+    withWireBytes(105, data => ({ ...data, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION })),
+    withWireBytes(106, data => ({ ...data, sourceAnchor: { sourceSessionId: data.sourceSessionId } })),
+    withWireBytes(107, data => ({ ...data, nativeStartOutboxTopic: "agent.turn.dispatch" })),
+    withWireBytes(108, data => ({ ...data, startWitnessXid8: "018446744073709551615" })),
+    withWireBytes(109, data => ({ ...data, expectedSourceGeneration: "1" })),
+  ]
+  await insertNominationFixtures(client, [...legacy, ...exact, ...decoys])
+  const order = (left: NominationFixture, right: NominationFixture) =>
+    left.createdAt.getTime() - right.createdAt.getTime() || compareBytes(left.id, right.id)
+  return { legacy: legacy.sort(order).map(asNomination), exact: exact.sort(order).map(asNomination) }
+}
+
+async function proveExplicitOwnerHistoryNomination() {
+  const client = await pool!.connect()
+  let rolledBack = false
+  try {
+    await client.query("BEGIN")
+    await client.query("SET LOCAL statement_timeout = '10s'")
+    await client.query(nominationSql)
+    await client.query("SAVEPOINT open_legacy_selector")
+    await client.query("GRANT EXECUTE ON FUNCTION " + nominationRoutine + " TO PUBLIC")
+    await expect(client.query(explicitNominationSql)).rejects.toMatchObject({ code: "42501" })
+    await client.query("ROLLBACK TO SAVEPOINT open_legacy_selector")
+    await client.query("RELEASE SAVEPOINT open_legacy_selector")
+    await client.query(explicitNominationSql)
+
+    await client.query("ALTER TABLE public.agent_outbox ENABLE ROW LEVEL SECURITY")
+    await client.query("ALTER TABLE public.agent_sessions ENABLE ROW LEVEL SECURITY")
+    const expected = await seedExplicitNominationFixtures(client)
+    const page = (date: Date | null, id: string | null, size: number) =>
+      underSqlRole(client, explicitNominationRole, () => client.query<Nomination>(nominateExplicit, [date, id, size]))
+
+    await expect(underSqlRole(client, explicitNominationRole, () => hasExplicitOwnerBuildNominationCapability(client))).resolves.toBe(true)
+    await expect(underSqlRole(client, nominationRole, () => hasExplicitOwnerBuildNominationCapability(client))).resolves.toBe(false)
+    for (const role of [nominationRole, "applymate_candidate"]) {
+      await expect(underSqlRole(client, role, () => client.query(nominateExplicit, [null, null, 1])))
+        .rejects.toMatchObject({ code: "42501" })
+    }
+    await expect(underSqlRole(client, explicitNominationRole, () => client.query(nominate, [null, null, 1])))
+      .rejects.toMatchObject({ code: "42501" })
+    for (const sql of ['SELECT "id" FROM public.agent_outbox LIMIT 1', 'SELECT "id" FROM public.agent_sessions LIMIT 1',
+      'UPDATE public.agent_outbox SET "publishedAt"=NULL WHERE false']) {
+      await expect(underSqlRole(client, explicitNominationRole, () => client.query(sql))).rejects.toMatchObject({ code: "42501" })
+    }
+    await client.query("SAVEPOINT widened_v3_role")
+    await client.query('GRANT SELECT ("payload") ON public.agent_outbox TO ' + explicitNominationRole)
+    await expect(underSqlRole(client, explicitNominationRole, () => hasExplicitOwnerBuildNominationCapability(client))).resolves.toBe(false)
+    await client.query("ROLLBACK TO SAVEPOINT widened_v3_role")
+    await client.query("RELEASE SAVEPOINT widened_v3_role")
+
+    await client.query("SET LOCAL TIME ZONE 'Pacific/Auckland'")
+    const first = await page(null, null, 1)
+    expect(first.fields.map(field => field.name)).toEqual(["user_id", "job_id", "created_at", "row_id"])
+    expect(first.rows).toEqual(expected.exact.slice(0, 1))
+    await client.query("SET LOCAL TIME ZONE 'America/St_Johns'")
+    const cursor = first.rows[0]!
+    expect((await page(cursor.created_at, cursor.row_id, 64)).rows).toEqual(expected.exact.slice(1))
+    const last = expected.exact.at(-1)!
+    expect((await page(last.created_at, last.row_id, 64)).rows).toEqual([])
+    await expect(page(null, null, 65)).rejects.toMatchObject({ code: "22023" })
+    const older = await underSqlRole(client, nominationRole, () => client.query<Nomination>(nominate, [null, null, 64]))
+    expect(older.rows).toEqual(expected.legacy)
+
+    expect((await client.query("ROLLBACK")).command).toBe("ROLLBACK")
+    rolledBack = true
+    const leftovers = await client.query<{ cleared: boolean }>(
+      'SELECT pg_catalog.to_regrole($1) IS NULL AND pg_catalog.to_regprocedure($2) IS NULL AS cleared',
+      [explicitNominationRole, explicitNominationRoutine],
     )
     expect(leftovers.rows).toEqual([{ cleared: true }])
   } finally {

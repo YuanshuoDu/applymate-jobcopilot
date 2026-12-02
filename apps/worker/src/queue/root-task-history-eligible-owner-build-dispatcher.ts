@@ -5,20 +5,24 @@ import { isEligibleHistoryIdentifier } from "../runtime/context/root-task-histor
 import { redisConnection } from "../redis.js"
 import { publishRootTaskHistoryEligibleOwnerBuildIntent } from "./root-task-history-eligible-owner-build-relay.js"
 import {
-  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME,
+  ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE,
   type RootTaskHistoryEligibleOwnerBuildJobData,
 } from "./root-task-history-eligible-owner-build-job.js"
 import { startRootTaskHistoryEligibleOwnerBuildWorker } from "./root-task-history-eligible-owner-build-worker.js"
+import {
+  hasExplicitOwnerBuildNominationCapability, ownerBuildDispatchQueueName, ownerBuildNominationSql,
+  type NativeExplicitOwnerBuildMode,
+} from "./root-task-history-explicit-owner-build-dispatch-mode.js"
 
 type Pool = Pick<pg.Pool, "connect">
 type Candidate = Readonly<{ userId: string; jobId: string }>
 type Cursor = Readonly<{ createdAt: string; id: string }>
 type Row = Record<string, unknown>
-type OwnerQueue = Pick<Queue<RootTaskHistoryEligibleOwnerBuildJobData>, "add" | "getJob" | "waitUntilReady" | "close">
+type OwnerQueue = Pick<Queue<RootTaskHistoryEligibleOwnerBuildJobData>, "name" | "add" | "getJob" | "waitUntilReady" | "close">
 type Consumer = Awaited<ReturnType<typeof startRootTaskHistoryEligibleOwnerBuildWorker>>
 type Page = Readonly<{ candidates: readonly Candidate[]; cursor: Cursor | null; count: number }>
 type Dependencies = Readonly<{
-  queueFactory?: () => OwnerQueue
+  queueFactory?: (queueName: string) => OwnerQueue
   startConsumer?: typeof startRootTaskHistoryEligibleOwnerBuildWorker
   publish?: typeof publishRootTaskHistoryEligibleOwnerBuildIntent
   setInterval?: typeof setInterval
@@ -33,16 +37,10 @@ const PAGES_PER_POLL = 4
 const POLL_MS = 5_000
 const JOB_ID = /^root-task-history-eligible-owner-build-[0-9a-f]{64}$/
 const OUTBOX_ID = /^agent-outbox-(root-task-history-eligible-owner-build-[0-9a-f]{64})$/
-const SELECT_NOMINATIONS = `SELECT nomination.user_id AS "userId", nomination.job_id AS "jobId",
-  to_char(nomination.created_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS') || 'Z' AS "createdAt",
-  nomination.row_id AS "id"
-  FROM public.nominate_agent_owner_history_builds($1::timestamptz, $2::text, $3::integer) AS nomination
-  ORDER BY nomination.created_at ASC, nomination.row_id COLLATE "C" ASC`
-
 export type RootTaskHistoryEligibleOwnerBuildNominationPool = Pool
 export type RootTaskHistoryEligibleOwnerBuildDispatcherOptions = Readonly<{
   nominationPool: RootTaskHistoryEligibleOwnerBuildNominationPool
-}>
+}> & (Readonly<{ mode?: never }> | Readonly<{ mode: NativeExplicitOwnerBuildMode }>)
 
 function safeRecord(value: unknown): Row | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return
@@ -115,18 +113,19 @@ function validatePage(rows: readonly unknown[], previous: Cursor | null, limit: 
   return { candidates, cursor: unique.at(-1)?.cursor ?? null, count: rows.length }
 }
 
-function createQueue(): OwnerQueue {
-  return new Queue<RootTaskHistoryEligibleOwnerBuildJobData>(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME,
+function createQueue(queueName: string): OwnerQueue {
+  return new Queue<RootTaskHistoryEligibleOwnerBuildJobData>(queueName,
     { connection: redisConnection, skipVersionCheck: true })
 }
 
-async function nominate(pool: Pool, cursor: Cursor | null, limit: number): Promise<Page> {
+async function nominate(pool: Pool, cursor: Cursor | null, limit: number, mode: NativeExplicitOwnerBuildMode | undefined): Promise<Page> {
   const client = await pool.connect()
   let commitSent = false, committed = false, discard = false
   try {
     if ((await client.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY")).command !== "BEGIN") throw new Error()
     if ((await client.query("SET LOCAL TIME ZONE 'UTC'")).command !== "SET") throw new Error()
-    const result = await client.query<Row>(SELECT_NOMINATIONS, [cursor?.createdAt ?? null, cursor?.id ?? null, limit])
+    if (mode === ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE && !await hasExplicitOwnerBuildNominationCapability(client)) throw new Error()
+    const result = await client.query<Row>(ownerBuildNominationSql(mode), [cursor?.createdAt ?? null, cursor?.id ?? null, limit])
     if (result.command !== "SELECT" || result.rowCount !== result.rows.length) throw new Error()
     const page = validatePage(result.rows, cursor, limit)
     commitSent = true
@@ -140,21 +139,26 @@ async function nominate(pool: Pool, cursor: Cursor | null, limit: number): Promi
   } finally { client.release(discard || (commitSent && !committed)) }
 }
 
-function nominationPoolOf(options: unknown, tenantPool: Pool): Pool {
+function nominationScope(options: unknown, tenantPool: Pool): { nominationPool: Pool; mode: NativeExplicitOwnerBuildMode | undefined } {
   const row = safeRecord(options)
-  const nominationPool = row && Reflect.ownKeys(row).length === 1 ? readData(row, "nominationPool") : undefined
+  const mode = row && readData(row, "mode") === ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE
+    ? ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE : undefined
+  const nominationPool = row && Reflect.ownKeys(row).length === (mode === undefined ? 1 : 2)
+    ? readData(row, "nominationPool") : undefined
   if (!nominationPool || typeof nominationPool !== "object"
     || typeof (nominationPool as Pool).connect !== "function" || nominationPool === tenantPool) {
     throw new TypeError("owner_history_nomination_resource_invalid")
   }
-  return nominationPool as Pool
+  return { nominationPool: nominationPool as Pool, mode }
 }
 
 /** Owns the consumer, Queue, and bounded read-only nomination loop as one opt-in resource. */
 export async function startRootTaskHistoryEligibleOwnerBuildDispatcher(
   tenantPool: Pool, options: RootTaskHistoryEligibleOwnerBuildDispatcherOptions, dependencies: Dependencies = {},
 ): Promise<{ close(): Promise<void> }> {
-  const nominationPool = nominationPoolOf(options, tenantPool)
+  const { nominationPool, mode } = nominationScope(options, tenantPool)
+  const queueName = ownerBuildDispatchQueueName(mode)
+  if (!queueName) throw new TypeError("owner_history_nomination_resource_invalid")
   const pageSize = dependencies.pageSize ?? PAGE_SIZE, pagesPerPoll = dependencies.pagesPerPoll ?? PAGES_PER_POLL
   const pollMs = dependencies.pollMs ?? POLL_MS
   if (![pageSize, pagesPerPoll, pollMs].every(value => Number.isSafeInteger(value) && value > 0) || pageSize > 50 || pagesPerPoll > 8) {
@@ -166,21 +170,31 @@ export async function startRootTaskHistoryEligibleOwnerBuildDispatcher(
   const closeQueue = async () => { if (queue) await queue.close() }
   const closeConsumer = async () => { if (consumer) await consumer.close() }
   try {
-    queue = (dependencies.queueFactory ?? createQueue)()
+    if (mode !== undefined) {
+      const probe = await nominate(nominationPool, null, 1, mode)
+      if (probe.candidates.length !== probe.count) throw new Error()
+    }
+    queue = (dependencies.queueFactory ?? createQueue)(queueName)
+    if (queue.name !== queueName) throw new Error()
     await queue.waitUntilReady()
-    await nominate(nominationPool, null, 1)
-    consumer = await (dependencies.startConsumer ?? startRootTaskHistoryEligibleOwnerBuildWorker)(tenantPool)
+    if (mode === undefined) await nominate(nominationPool, null, 1, mode)
+    const startConsumer = dependencies.startConsumer ?? startRootTaskHistoryEligibleOwnerBuildWorker
+    consumer = mode === undefined ? await startConsumer(tenantPool) : await startConsumer(tenantPool, mode)
     const publish = dependencies.publish ?? publishRootTaskHistoryEligibleOwnerBuildIntent
     const scan = async () => {
       const seen = new Set<string>()
       for (let pageNumber = 0; pageNumber < pagesPerPoll; pageNumber++) {
-        const page = await nominate(nominationPool, cursor, pageSize)
+        const page = await nominate(nominationPool, cursor, pageSize, mode)
         if (page.count === 0) { cursor = null; return }
         for (const item of page.candidates) {
           const identity = `${item.userId}\0${item.jobId}`
           if (seen.has(identity)) continue
           seen.add(identity)
-          try { await publish(tenantPool, queue!, { userId: item.userId }, item.jobId) } catch { /* leave pending for the next sweep */ }
+          try {
+            const scope = { userId: item.userId }
+            if (mode === undefined) await publish(tenantPool, queue!, scope, item.jobId)
+            else await publish(tenantPool, queue!, scope, item.jobId, mode)
+          } catch { /* leave pending for the next sweep */ }
         }
         cursor = page.cursor
         if (page.count < pageSize) { cursor = null; return }

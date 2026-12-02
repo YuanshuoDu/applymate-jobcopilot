@@ -1,16 +1,28 @@
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
 import type { TenantScope } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "@jobcopilot/shared"
 import type { Job, Queue } from "bullmq"
 import type pg from "pg"
 import { isEligibleHistoryIdentifier } from "../runtime/context/root-task-history-eligible-run-insert.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION } from "../runtime/context/root-task-history-origin.js"
 import {
   authorizeRootTaskHistoryEligibleOwnerBuildPublication,
   readRootTaskHistoryEligibleOwnerBuildIntent,
   verifyLockedRootTaskHistoryEligibleOwnerBuildIntent,
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC,
 } from "./root-task-history-eligible-owner-build-intent.js"
-import type { RootTaskHistoryEligibleOwnerBuildJobBinding, RootTaskHistoryEligibleOwnerBuildJobData } from "./root-task-history-eligible-owner-build-job.js"
+import {
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME, ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE,
+  type RootTaskHistoryEligibleOwnerBuildJobBinding, type RootTaskHistoryEligibleOwnerBuildJobData,
+} from "./root-task-history-eligible-owner-build-job.js"
+import {
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3, sameRootTaskHistoryEligibleOwnerBuildJobPayload as samePayload,
+} from "./root-task-history-eligible-owner-build-job-wire.js"
+import {
+  ownerBuildDispatchQueueName, type NativeExplicitOwnerBuildMode,
+} from "./root-task-history-explicit-owner-build-dispatch-mode.js"
 
 const TOPIC = ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC
 const ROW_PREFIX = "agent-outbox-"
@@ -22,7 +34,7 @@ const ADD_OPTIONS = {
 }
 type Binding = RootTaskHistoryEligibleOwnerBuildJobBinding
 type Row = Record<string, unknown>
-type OwnerQueue = Pick<Queue<RootTaskHistoryEligibleOwnerBuildJobData>, "add" | "getJob">
+type OwnerQueue = Pick<Queue<RootTaskHistoryEligibleOwnerBuildJobData>, "add" | "getJob"> & Partial<Pick<Queue, "name">>
 type Ready = Readonly<{ status: "pending"; sessionId: string; binding: Binding }>
 type Preparation = Ready | Readonly<{ status: "already_published"; jobId: string }> | Readonly<{ status: "unavailable" }>
 type Publication = Readonly<{ status: "published" | "already_published"; jobId: string }> | Readonly<{ status: "unavailable" }>
@@ -56,14 +68,19 @@ async function transaction<T>(pool: Pick<pg.Pool, "connect">, userId: string,
   } finally { client.release(discard) }
 }
 
-function samePayload(actual: unknown, expected: Binding["data"]): boolean {
-  if (!actual || typeof actual !== "object" || Array.isArray(actual)) return false
-  const prototype = Object.getPrototypeOf(actual), fields = Object.entries(expected)
-  return (prototype === Object.prototype || prototype === null) && Reflect.ownKeys(actual).length === fields.length
-    && fields.every(([key, value]) => {
-      const field = Object.getOwnPropertyDescriptor(actual, key)
-      return field?.enumerable === true && Object.hasOwn(field, "value") && Object.is(field.value, value)
-    })
+function matchesLane(binding: Binding, queueName: string): boolean {
+  const { schemaVersion, semanticsVersion } = binding.data
+  if (binding.queueName !== queueName) return false
+  return queueName === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME
+    ? semanticsVersion === OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
+      && (schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA || schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2)
+    : schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3
+      && semanticsVersion === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+}
+
+function queueMatches(queue: OwnerQueue, queueName: string): boolean {
+  // Retain the original add/getJob port for legacy callers. V3 requires a named Queue.
+  return queue.name === queueName || (queue.name === undefined && queueName === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME)
 }
 
 function outboxId(jobId: string): string { return ROW_PREFIX + jobId }
@@ -75,11 +92,17 @@ function rowMatches(row: Row | undefined, sessionId: string, binding: Binding): 
     && row.idempotencyKey === key(binding.id, sessionId) && samePayload(row.payload, binding.data)
 }
 
-async function prepare(client: pg.PoolClient, scope: TenantScope, jobId: string): Promise<Preparation> {
+async function prepare(client: pg.PoolClient, scope: TenantScope, jobId: string, queueName: string,
+  enqueued?: Ready): Promise<Preparation> {
   const observed = await readRootTaskHistoryEligibleOwnerBuildIntent(client, scope, jobId)
   if (observed.status !== "exact") return UNAVAILABLE
   const { sessionId, binding } = observed
-  if (observed.publication === "published") return { status: "already_published", jobId: binding.id }
+  if (!matchesLane(binding, queueName)) return UNAVAILABLE
+  if (enqueued && (sessionId !== enqueued.sessionId || binding.id !== enqueued.binding.id
+    || binding.name !== enqueued.binding.name || !samePayload(binding.data, enqueued.binding.data))) return UNAVAILABLE
+  if (observed.publication === "published" && queueName === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME) {
+    return { status: "already_published", jobId: binding.id }
+  }
   const expected = { sessionId, binding }
   if (!await authorizeRootTaskHistoryEligibleOwnerBuildPublication(client, scope, expected)
     || !await verifyLockedRootTaskHistoryEligibleOwnerBuildIntent(client, scope, expected)) return UNAVAILABLE
@@ -99,7 +122,9 @@ function exactJob(job: Job<RootTaskHistoryEligibleOwnerBuildJobData> | undefined
 }
 
 async function ensureQueueAcceptance(queue: OwnerQueue, binding: Binding): Promise<void> {
+  if (!queueMatches(queue, binding.queueName)) throw new Error("owner_build_relay_queue_identity_mismatch")
   const existing = await queue.getJob(binding.id)
+  if (!queueMatches(queue, binding.queueName)) throw new Error("owner_build_relay_queue_identity_mismatch")
   if (existing !== undefined) {
     if (!exactJob(existing, binding)) throw new Error("owner_build_relay_queue_identity_mismatch")
     return
@@ -130,13 +155,18 @@ async function acknowledge(client: pg.PoolClient, ready: Ready): Promise<Publica
 
 /** Publish only the nominated tenant's exact committed intent; recovery discovery is a separate concern. */
 export async function publishRootTaskHistoryEligibleOwnerBuildIntent(
-  pool: Pick<pg.Pool, "connect">, queue: OwnerQueue, scope: TenantScope, jobId: string,
+  pool: Pick<pg.Pool, "connect">, queue: OwnerQueue, scope: TenantScope, jobId: string, mode?: NativeExplicitOwnerBuildMode,
 ): Promise<Publication> {
-  const userId = userIdOf(scope)
-  if (!userId) return UNAVAILABLE
-  const prepared = await transaction(pool, userId, client => prepare(client, scope, jobId))
+  const userId = userIdOf(scope), queueName = ownerBuildDispatchQueueName(mode)
+  if (!userId || !queueName || !queueMatches(queue, queueName)) return UNAVAILABLE
+  const prepared = await transaction(pool, userId, client => prepare(client, scope, jobId, queueName))
   if (prepared.status !== "pending") return prepared
   await ensureQueueAcceptance(queue, prepared.binding)
-  const status = await transaction(pool, userId, client => acknowledge(client, prepared))
+  const status = await transaction(pool, userId, async client => {
+    const current = mode === ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE
+      ? await prepare(client, scope, jobId, queueName, prepared) : prepared
+    if (!queueMatches(queue, queueName)) return "unavailable"
+    return current.status === "pending" ? acknowledge(client, current) : current.status
+  })
   return status === "unavailable" ? UNAVAILABLE : { status, jobId: prepared.binding.id }
 }
