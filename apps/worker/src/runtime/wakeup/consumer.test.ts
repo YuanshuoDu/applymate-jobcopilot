@@ -21,7 +21,7 @@ vi.mock("./settled-fill-wake-transaction.js", async () => {
   }
 })
 
-import { drainAgentWakeups, resumeAgentTurn } from "./consumer.js"
+import { drainAgentWakeups, resumeAgentTurn, startAgentWakeupConsumer } from "./consumer.js"
 import { createSettledFillWakeupOptions } from "./settled-fill-hold.js"
 import type { AgentTurnWakeupPayload } from "./types.js"
 
@@ -53,6 +53,7 @@ type FakeOptions = {
   failEventOnce?: boolean
   failExecutionUpdateOnce?: boolean
   failDispatchAfterWriteOnce?: boolean
+  beforeWakeAck?: (id: string) => Promise<void>
   turnUpdateRows?: number
   reviewedWait?: { status?: "approved" | "rejected"; rootLive?: boolean; rootSettled?: boolean; applicationTaskId?: string } | null
 }
@@ -244,6 +245,7 @@ function fakePool(options: FakeOptions = {}) {
       }
       if (sql.includes('UPDATE "agent_outbox"')) {
         const id = String(params?.[0])
+        await options.beforeWakeAck?.(id)
         const row = rows.get(id)
         if (row && sql.includes('SET "publishedAt"')) row.publishedAt = new Date(0)
         outboxUpdates.push({ id, lastError: sql.includes("AS wake") ? params?.[3] : params?.[2] })
@@ -665,6 +667,36 @@ describe("Agent wakeup consumer", () => {
     ])
     expect(fake.turn).toMatchObject({ status: "queued" })
     expect(fake.dispatchRows()).toHaveLength(1)
+  })
+
+  it("stops a private drain after its active wake transaction and leaves the next wake pending", async () => {
+    let finishAck!: () => void
+    const heldAck = new Promise<void>(resolve => { finishAck = resolve })
+    const beforeWakeAck = vi.fn(async () => heldAck)
+    const fake = fakePool({ beforeWakeAck, rows: [
+      { id: "settled_fill", aggregateId: "session_1", payload: settledSubmitEnvelope() },
+      { id: "subsequent_question", aggregateId: "session_1", payload: wakeupEnvelope() },
+    ] })
+    holdControl.holdIds = ["settled_fill"]
+    const consumer = startAgentWakeupConsumer(fake.pool, createSettledFillWakeupOptions(fake.pool, ["user_1"]))
+    try {
+      await vi.waitFor(() => expect(beforeWakeAck).toHaveBeenCalledExactlyOnceWith("settled_fill"))
+      const closing = consumer.close()
+      const joined = vi.fn()
+      void closing.then(joined)
+      await Promise.resolve()
+      expect(joined).not.toHaveBeenCalled()
+      finishAck()
+      await closing
+
+      expect(fake.outboxUpdates).toEqual([{ id: "settled_fill", lastError: "settled_fill_approval_held" }])
+      expect(fake.rows.get("subsequent_question")?.publishedAt).toBeNull()
+      expect(fake.dispatchRows()).toHaveLength(0)
+      expect(fake.calls.filter(([sql]) => sql.includes('AS "nominatedOwnerUserId"'))).toHaveLength(1)
+    } finally {
+      finishAck()
+      await consumer.close()
+    }
   })
 
   it("continues later rows after a protected hint has a transient proof failure", async () => {

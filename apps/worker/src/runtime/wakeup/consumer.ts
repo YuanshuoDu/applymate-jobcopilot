@@ -87,7 +87,6 @@ async function resumeInTransaction(client: Client, payload: AgentTurnWakeupPaylo
     }
     return { status: "deferred", sessionId: payload.sessionId, turnId: payload.turnId, itemId: payload.itemId, toolCallId: payload.toolCallId }
   }
-
   const updated = await client.query(
     `UPDATE "agent_turns" AS turn
      SET "status" = 'queued', "leaseOwnerId" = NULL, "leaseExpiresAt" = NULL,
@@ -211,7 +210,7 @@ async function processWakeupRow(pool: PoolLike, row: OutboxRow, options: WakeupC
     client.release()
   }
 }
-export async function drainAgentWakeups(pool: PoolLike, batchSize = DEFAULT_BATCH_SIZE, options: WakeupConsumerOptions = {}): Promise<number> {
+export async function drainAgentWakeups(pool: PoolLike, batchSize = DEFAULT_BATCH_SIZE, options: WakeupConsumerOptions = {}, stopRequested?: () => boolean): Promise<number> {
   if (!Number.isInteger(batchSize) || batchSize < 1) throw new RangeError("Wakeup batch size must be positive")
   let processed = 0
   for (;;) {
@@ -221,22 +220,23 @@ export async function drainAgentWakeups(pool: PoolLike, batchSize = DEFAULT_BATC
     if (rows.length === 0) return processed
     let retryPending = false
     for (const row of rows) {
+      if (stopRequested?.()) return processed
       const outcome = await processWakeupRow(pool, row, options)
       if (outcome === "published") processed += 1
       if (outcome === "deferred") return processed
       if (outcome === "retry") retryPending = true
     }
-    if (retryPending) return processed
+    if (retryPending || stopRequested?.()) return processed
   }
 }
-
 export function startAgentWakeupConsumer(pool: PoolLike = getPool(), options: WakeupConsumerOptions = {}) {
   const pollMs = Number(process.env.AGENT_WAKEUP_POLL_MS ?? DEFAULT_POLL_MS)
   let closed = false
   let inFlight: Promise<void> | null = null
   const run = () => {
     if (closed || inFlight) return
-    const current: Promise<void> = drainAgentWakeups(pool, DEFAULT_BATCH_SIZE, options).then(() => undefined).catch((error) => console.error("[agent-wakeup] drain failed:", error)).finally(() => {
+    const current: Promise<void> = drainAgentWakeups(pool, DEFAULT_BATCH_SIZE, options,
+      options.settledFillWakeHold === SETTLED_FILL_WAKE_HOLD_MODE ? () => closed : undefined).then(() => undefined).catch((error) => console.error("[agent-wakeup] drain failed:", error)).finally(() => {
       if (inFlight === current) inFlight = null
     })
     inFlight = current
