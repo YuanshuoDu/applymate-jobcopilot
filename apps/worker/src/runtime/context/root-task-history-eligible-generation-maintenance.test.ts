@@ -62,6 +62,14 @@ describe("private Root history generation maintenance", () => {
     expect(existing.query.mock.calls.some(([sql]) => sql.startsWith("INSERT"))).toBe(false)
   })
 
+  it("does not run the unstamped generic bootstrap for explicit Objective semantics", async () => {
+    const fake = fixture(), chronology = await lock(fake)
+    const calls = fake.query.mock.calls.length
+    await expect(bootstrapRootTaskHistoryEligibleSourceGeneration(fake.client,
+      { userId: scope.userId, semanticsVersion: 3 }, chronology)).rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(fake.query.mock.calls).toHaveLength(calls)
+  })
+
   it("keeps missing terminal admission dormant and does not initialize storage", async () => {
     const fake = fixture()
     const chronology = await lock(fake)

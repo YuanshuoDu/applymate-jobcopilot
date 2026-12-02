@@ -6,7 +6,7 @@ const mockState = vi.hoisted(() => ({
   pending: new Set<string>(),
   outcomes: new Map<string, { kind: string; reason?: string; objectiveDigest?: string; canonicalOriginDigest?: string | null; semanticsVersion?: number }>(),
   snapshots: [] as unknown[],
-  rekeyFenceCalls: [] as Array<{ client: unknown; ownerIds: readonly string[] }>,
+  rekeyFenceCalls: [] as Array<{ client: unknown; page: readonly Candidate[] }>,
   order: [] as string[],
   projectionError: null as Error | null,
   terminalSuccess: true,
@@ -30,8 +30,8 @@ vi.mock("./objective-history-projection.js", () => ({
     options?.terminalEventId ? mockState.terminalSuccess : true),
 }))
 vi.mock("./root-task-history-eligible-rekey-fence.js", () => ({
-  invalidateRootTaskHistoryEligibleRekeyFence: vi.fn(async (client: unknown, ownerIds: readonly string[]) => {
-    mockState.rekeyFenceCalls.push({ client, ownerIds: [...ownerIds] })
+  invalidateRootTaskHistoryEligibleRekeyFence: vi.fn(async (client: unknown, page: readonly Candidate[]) => {
+    mockState.rekeyFenceCalls.push({ client, page: [...page] })
     mockState.order.push("rekey-fence")
   }),
 }))
@@ -114,7 +114,7 @@ describe("objective history backfill bounds", () => {
     expect(candidateQuery).toContain('root."successCriteria"::text AS "successCriteriaJsonbText"')
   })
 
-  it("locks the exact page owners before projecting when the private rekey option is enabled", async () => {
+  it("passes the exact reprojection page before any private rekey mutation", async () => {
     const rows = [
       { ...candidate("a"), userId: "owner-z" },
       { ...candidate("b"), userId: "owner-a" },
@@ -125,7 +125,7 @@ describe("objective history backfill bounds", () => {
     const report = await backfillObjectiveHistoryProjection(h.pool, { privateEligibleRekeyFence: true })
 
     expect(report).toMatchObject({ evaluated: 3, ready: true })
-    expect(mockState.rekeyFenceCalls).toEqual([{ client: h.client, ownerIds: ["owner-z", "owner-a", "owner-z"] }])
+    expect(mockState.rekeyFenceCalls).toEqual([{ client: h.client, page: rows }])
     expect(mockState.order).toEqual(["rekey-fence", "projection:a", "projection:b", "projection:c"])
   })
 
@@ -135,6 +135,17 @@ describe("objective history backfill bounds", () => {
     await expect(backfillObjectiveHistoryProjection(h.pool, { privateEligibleRekeyFence: true })).resolves.toMatchObject({ ready: true })
 
     expect(invalidateRootTaskHistoryEligibleRekeyFence).not.toHaveBeenCalled()
+  })
+
+  it("rolls back before projection when an existing-domain rekey fails", async () => {
+    const h = harness([candidate("a")]), failure = new Error("fixture generation CAS failed")
+    vi.mocked(invalidateRootTaskHistoryEligibleRekeyFence).mockRejectedValueOnce(failure)
+
+    await expect(backfillObjectiveHistoryProjection(h.pool, { privateEligibleRekeyFence: true })).rejects.toBe(failure)
+
+    expect(mockState.snapshots).toEqual([])
+    expect(h.calls.filter(call => call.sql === "COMMIT")).toHaveLength(1)
+    expect(h.calls.filter(call => call.sql === "ROLLBACK")).toHaveLength(1)
   })
 
   it("rolls back the page transaction when projection fails after the rekey fence", async () => {

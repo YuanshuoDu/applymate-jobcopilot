@@ -59,7 +59,7 @@ async function fixture(pages: readonly (readonly unknown[])[], options: FixtureO
     if (sql.includes('FROM "agent_root_history_eligible_source_generations"')) {
       operations.push("generation")
       expect(values).toEqual([scope.userId, semanticsVersion])
-      return result(generations.shift() ?? [{ ...generationRow, semanticsVersion }])
+      return result(generations.shift() ?? [{ ...generationRow, semanticsVersion, ...(semanticsVersion === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION ? { consentVersion: 4 } : {}) }])
     }
     expect(sql).toMatch(/^SELECT /)
     expect(sql).not.toMatch(/"isCertified"|\b(?:UPDATE|INSERT|DELETE|OFFSET|SAVEPOINT)\b/i)

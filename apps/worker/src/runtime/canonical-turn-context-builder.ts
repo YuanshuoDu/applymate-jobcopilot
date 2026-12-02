@@ -62,7 +62,7 @@ type Input = Readonly<{
   /** Explicit adapter for callers that still supply compaction-captured records. Production uses the direct source reader. */
   selectedJobHistoryReader?: SelectedJobHistoryReader
   rootTaskHistoryDirectReader?: DirectRootTaskHistoryReader
-  certifiedObjectiveSnapshot?: boolean
+  certifiedObjectiveSnapshot?: boolean | "certified-explicit"
   crossSessionRootTaskHistoryEnabled?: boolean
   objectiveHistoryIndexEnabled?: boolean
   currentRootBudgetReader?: (owner: ExecutionOwnerFence) => Promise<CurrentRootBudgetObservation>
@@ -113,10 +113,14 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
   const directHistoryReader = input.selectedJobMode
     ? input.selectedJobDirectHistoryReader ?? (input.selectedJobHistoryReader ? undefined : createPgDirectSelectedJobHistoryStore(input.pool))
     : undefined
-  const certified = input.certifiedObjectiveSnapshot === true && input.crossSessionRootTaskHistoryEnabled === true && !input.baseBuilder
+  const mode = input.certifiedObjectiveSnapshot
+  const explicit = mode === "certified-explicit"
+  if (explicit && (input.baseBuilder || input.rootTaskHistoryDirectReader))
+    throw new TypeError("certified_history_requires_native_runtime_and_cross_session_history")
+  const certified = (mode === true || explicit) && input.crossSessionRootTaskHistoryEnabled === true && !input.baseBuilder
   const rootTaskHistoryReader = input.planningEnabled && !input.selectedJobMode
     ? input.rootTaskHistoryDirectReader ?? (certified
-      ? createPgDirectRootTaskHistoryStore(input.pool, { certifiedObjectiveSnapshot: true })
+      ? createPgDirectRootTaskHistoryStore(input.pool, { certifiedObjectiveSnapshot: mode })
       : createPgDirectRootTaskHistoryStore(input.pool))
     : undefined
   return {

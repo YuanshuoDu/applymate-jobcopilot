@@ -2,7 +2,7 @@ import type pg from "pg"
 import { currentTaskGraph, loadTaskGraph, type GraphIdentityScope } from "../subagents/task-graph-pg-state.js"
 import { projectLoadedRootTaskHistoryGraph, type LoadedRootTaskHistoryGraphProjection } from "./root-task-history-lesson-projection.js"
 import type { ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
-import { createRootTaskHistoryCertifiedObjectiveReader } from "./root-task-history-certified-candidates.js"
+import { createRootTaskHistoryCertifiedObjectiveReader, type RootTaskHistoryCertifiedSnapshotMode } from "./root-task-history-certified-candidates.js"
 import { projectRootTaskHistoryBranchReplacementEpisode } from "./root-task-history-branch-replacement-history.js"
 import { STEERING_RECONCILIATION_EVENT_TYPE, STEERING_RECONCILIATION_FAILED_BRANCH_REPAIR_SCHEMA_VERSION,
   parseSteeringReconciliationReceipt, steeringReconciliationDurableIdempotencyKey, steeringReconciliationId } from "../subagents/steering-reconciliation-contract.js"
@@ -173,16 +173,18 @@ async function hydrateHistoryCandidates(client: Client, input: DirectRootTaskHis
   return outcomes
 }
 
-export function createPgDirectRootTaskHistoryStore(pool: Pool, options?: Readonly<{ certifiedObjectiveSnapshot: true }>) {
+export function createPgDirectRootTaskHistoryStore(pool: Pool, options?: Readonly<{ certifiedObjectiveSnapshot: RootTaskHistoryCertifiedSnapshotMode }>) {
   async function readWithClient(client: Client, input: DirectRootTaskHistoryLoadInput): Promise<readonly ValidatedRootTaskHistoryOutcome[]> {
-    const fence = await readRootTaskHistoryFence(client, input)
+    const ordinary = { ...input, explicitObjectiveHistoryEnabled: undefined }
+    const fence = await readRootTaskHistoryFence(client, ordinary)
     if (!fence) return []
-    return await hydrateHistoryCandidates(client, input, await readRootTaskHistoryCandidates(client, input, fence)) ?? []
+    return await hydrateHistoryCandidates(client, ordinary, await readRootTaskHistoryCandidates(client, ordinary, fence)) ?? []
   }
 
+  const mode = options?.certifiedObjectiveSnapshot
   return {
-    ...(options?.certifiedObjectiveSnapshot === true
-      ? { certifiedObjective: createRootTaskHistoryCertifiedObjectiveReader(hydrateHistoryCandidates, assertTenantScope) } : {}),
+    ...(mode === true || mode === "certified-explicit"
+      ? { certifiedObjective: createRootTaskHistoryCertifiedObjectiveReader(hydrateHistoryCandidates, assertTenantScope, mode) } : {}),
     async loadWithClient(client: Client, input: DirectRootTaskHistoryLoadInput): Promise<readonly ValidatedRootTaskHistoryOutcome[]> {
       validateRootTaskHistoryFenceInput(input)
       await assertTenantScope(client, input.lease.userId)
