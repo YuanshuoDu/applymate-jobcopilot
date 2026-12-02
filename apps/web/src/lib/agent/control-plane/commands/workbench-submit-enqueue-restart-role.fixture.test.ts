@@ -41,6 +41,15 @@ describe("protected Workbench restart role bounds", () => {
     expect(publisher.some(grant => grant.table === "user_feature_overrides")).toBe(false)
   })
 
+  it("grants only the runtime feature lookup's projected and filtered columns to the Web role", () => {
+    const { web, publisher } = workbenchRestartRoleGrants(scope)
+    const flag = web.find(grant => grant.table === "PlatformFeatureFlag")
+    expect(flag?.select).toEqual(["id", "key", "environment", "enabled", "rolloutPercent", "targetPlans", "targetUserIds", "status", "rollbackAt"])
+    expect(flag?.insert).toBeUndefined()
+    expect(flag?.update).toBeUndefined()
+    expect(publisher.some(grant => grant.table === "PlatformFeatureFlag")).toBe(false)
+  })
+
   it("targets only physical columns from the migrated Prisma schema", () => {
     const { web, publisher } = workbenchRestartRoleGrants(scope)
     for (const grant of [...web, ...publisher]) {

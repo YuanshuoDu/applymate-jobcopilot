@@ -66,7 +66,8 @@ export function workbenchRestartRoleGrants(scope: Scope) {
     ownerTable("user_feature_overrides", ["id", "userId", "featureKey", "enabled", "limit", "expiresAt"]),
     ownerTable("ai_budgets", ["user_id", "month", "used", "limit"], "user_id"),
     { table: "plan_catalogue", select: true },
-    { table: "PlatformFeatureFlag", select: ["key", "environment", "enabled", "rolloutPercent", "targetPlans", "targetUserIds", "status", "rollbackAt"] },
+    // The Prisma runtime flag lookup also projects the model id.
+    { table: "PlatformFeatureFlag", select: ["id", "key", "environment", "enabled", "rolloutPercent", "targetPlans", "targetUserIds", "status", "rollbackAt"] },
     ...artifacts,
   ]
   const publisher: Grant[] = [
