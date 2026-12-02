@@ -2,9 +2,14 @@ import type { ApplyTaskSubmitPayload } from "@jobcopilot/shared"
 import type { Queue } from "bullmq"
 import type { Pool } from "pg"
 import { turnEngineTenantTransaction, type TurnEnginePool, type TurnEngineQueryClient } from "../runtime/turns/turn-engine-owner-sql.js"
-import { prepareApplicationSubmitOutboxOwnerScope, submitOutboxTransaction, type ApplicationSubmitOutboxOwnerScope } from "./application-submit-outbox-owner-scope.js"
+import { startAgentWakeupConsumer } from "../runtime/wakeup/consumer.js"
+import { createSettledFillWakeupOptions } from "../runtime/wakeup/settled-fill-hold.js"
+import { prepareApplicationSubmitOutboxOwnerScope, requireApplicationSubmitOutboxOwnerScope, submitOutboxTransaction,
+  type ApplicationSubmitOutboxOwnerScope } from "./application-submit-outbox-owner-scope.js"
 import type { SubmitOutboxQueue } from "./application-submit-outbox-terminal-recovery.js"
-import { createOwnerScopedSettledFillResumeNominationSource, type SettledFillResumeNominationSource } from "./settled-approved-fill-resume-publisher.js"
+import { startApplicationSubmitOutboxPublisher } from "./application-submit-outbox.js"
+import { createOwnerScopedSettledFillResumeNominationSource, startSettledApprovedFillResumePublisher,
+  type SettledFillResumeNominationSource } from "./settled-approved-fill-resume-publisher.js"
 import { SETTLED_APPROVED_FILL_RESUME_TOPIC } from "./settled-approved-fill-resume-outbox.js"
 
 type AuthorizedSubmitQueue = SubmitOutboxQueue & Pick<Queue<ApplyTaskSubmitPayload>, "waitUntilReady">
@@ -169,4 +174,35 @@ export function requirePrivateSettledFillRuntimePreparation(prepared: PrivateSet
   const resources = preparations.get(prepared)
   if (!resources) throw new Error("private_settled_fill_preparation_invalid")
   return resources
+}
+
+type Intake = { close(): Promise<void> }
+
+async function closeIntake(...handles: Array<Intake | undefined>): Promise<void> {
+  const results = await Promise.allSettled(handles.map(async handle => handle?.close()))
+  const failure = results.find(result => result.status === "rejected")
+  if (failure?.status === "rejected") throw failure.reason
+}
+
+/** Starts one private runtime from a successfully prepared, single-use token. */
+export async function startPrivateSettledFillRuntime(
+  prepared: PrivateSettledFillRuntimePreparation,
+): Promise<Intake> {
+  const { workerPool, submitQueue, ownerUserIds, ownerScope, nomination } = requirePrivateSettledFillRuntimePreparation(prepared)
+  preparations.delete(prepared)
+  requireApplicationSubmitOutboxOwnerScope(workerPool, ownerScope)
+  const wakeOptions = createSettledFillWakeupOptions(workerPool, ownerUserIds)
+
+  let settled: Intake | undefined
+  let submit: Intake | undefined
+  try {
+    settled = await startSettledApprovedFillResumePublisher(workerPool, nomination)
+    submit = startApplicationSubmitOutboxPublisher(workerPool, submitQueue, { ownerScope })
+    const wake = startAgentWakeupConsumer(workerPool, wakeOptions)
+    let closing: Promise<void> | undefined
+    return { close: () => closing ??= closeIntake(wake, submit, settled) }
+  } catch (error: unknown) {
+    await closeIntake(submit, settled).catch(() => undefined)
+    throw error
+  }
 }

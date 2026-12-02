@@ -1,10 +1,15 @@
 import { randomUUID } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import { Pool } from "pg"
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
+import * as wakeup from "../runtime/wakeup/consumer.js"
+import * as wakeScope from "../runtime/wakeup/settled-fill-hold.js"
 import { requireApplicationSubmitOutboxOwnerScope } from "./application-submit-outbox-owner-scope.js"
+import * as submitPublisher from "./application-submit-outbox.js"
+import * as settledPublisher from "./settled-approved-fill-resume-publisher.js"
 import {
-  preparePrivateSettledFillRuntime, requirePrivateSettledFillRuntimePreparation, type PrivateSettledFillRuntimePreparation,
+  preparePrivateSettledFillRuntime, requirePrivateSettledFillRuntimePreparation, startPrivateSettledFillRuntime,
+  type PrivateSettledFillRuntimePreparation,
 } from "./private-settled-fill-runtime.js"
 
 type PrepareInput = Parameters<typeof preparePrivateSettledFillRuntime>[0]
@@ -128,6 +133,170 @@ describe("private settled Fill runtime preparation", () => {
     })).rejects.toThrow("private_settled_fill_submit_queue_unavailable")
     expect(submit.connection.get).toHaveBeenCalledOnce()
     expect(submit.add).not.toHaveBeenCalled()
+  })
+})
+
+function gate() {
+  let release!: () => void
+  const promise = new Promise<void>(resolve => { release = resolve })
+  return { promise, release }
+}
+
+function startupFixture(owners = ["alpha", "beta"]) {
+  const worker = fakePool(), nominate = fakePool(), submitQueue = queueFixture()
+  const order: string[] = []
+  const closeWake = vi.fn(async () => { order.push("close wake") })
+  const closeSubmit = vi.fn(async () => { order.push("close submit") })
+  const closeSettled = vi.fn(async () => { order.push("close settled") })
+  const startSettled = vi.spyOn(settledPublisher, "startSettledApprovedFillResumePublisher").mockImplementation(async () => {
+    order.push("start settled")
+    return { close: closeSettled }
+  })
+  const startSubmit = vi.spyOn(submitPublisher, "startApplicationSubmitOutboxPublisher").mockImplementation(() => {
+    order.push("start submit")
+    return { close: closeSubmit }
+  })
+  const startWake = vi.spyOn(wakeup, "startAgentWakeupConsumer").mockImplementation(() => {
+    order.push("start wake")
+    return { close: closeWake }
+  })
+  const createWakeScope = vi.spyOn(wakeScope, "createSettledFillWakeupOptions")
+  const prepared = preparePrivateSettledFillRuntime({
+    workerPool: worker.pool, submitQueue: submitQueue.queue, nomination: { pool: nominate.pool, owners },
+  })
+
+  return { worker, nominate, submitQueue, prepared, createWakeScope, order, startSettled, startSubmit, startWake,
+    closeWake, closeSubmit, closeSettled }
+}
+
+describe("private settled Fill runtime lifetime", () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  it("uses both prepared publishers and the sealed same-pool wake option, with wake started last", async () => {
+    const { worker, submitQueue, prepared, createWakeScope, order, startSettled, startSubmit, startWake } = startupFixture()
+    const token = await prepared
+    const resources = requirePrivateSettledFillRuntimePreparation(token)
+    expect(order).toEqual([])
+
+    const runtime = await startPrivateSettledFillRuntime(token)
+    try {
+      expect(order).toEqual(["start settled", "start submit", "start wake"])
+      expect(startSettled).toHaveBeenCalledExactlyOnceWith(worker.pool, resources.nomination)
+      expect(startSubmit).toHaveBeenCalledExactlyOnceWith(worker.pool, submitQueue.queue, { ownerScope: resources.ownerScope })
+      expect(createWakeScope).toHaveBeenCalledExactlyOnceWith(worker.pool, resources.ownerUserIds)
+      expect(startWake).toHaveBeenCalledExactlyOnceWith(worker.pool, createWakeScope.mock.results[0]?.value)
+      expect(submitQueue.add).not.toHaveBeenCalled()
+    } finally { await runtime.close() }
+  })
+
+  it("rejects forged, copied and repeated tokens before they can begin intake", async () => {
+    const { prepared, startSettled, startSubmit, startWake, closeSettled } = startupFixture()
+    const token = await prepared
+    await expect(startPrivateSettledFillRuntime({} as PrivateSettledFillRuntimePreparation)).rejects.toThrow("preparation_invalid")
+    await expect(startPrivateSettledFillRuntime({ ...token })).rejects.toThrow("preparation_invalid")
+    expect(startSettled).not.toHaveBeenCalled()
+
+    const readiness = gate()
+    startSettled.mockImplementationOnce(async () => {
+      await readiness.promise
+      return { close: closeSettled }
+    })
+    const starting = startPrivateSettledFillRuntime(token)
+    try {
+      await expect(startPrivateSettledFillRuntime(token)).rejects.toThrow("preparation_invalid")
+      expect(startSubmit).not.toHaveBeenCalled()
+      expect(startWake).not.toHaveBeenCalled()
+    } finally {
+      readiness.release()
+      await (await starting).close()
+    }
+    await expect(startPrivateSettledFillRuntime(token)).rejects.toThrow("preparation_invalid")
+    expect(startSettled).toHaveBeenCalledOnce()
+  })
+
+  it("uses the real wake option validation before starting either publisher", async () => {
+    const { prepared, order } = startupFixture(Array.from({ length: 65 }, (_, i) => "owner-" + i))
+    await expect(startPrivateSettledFillRuntime(await prepared)).rejects.toThrow("settled_fill_wakeup_owner_scope_invalid")
+    expect(order).toEqual([])
+  })
+
+  it("leaves wake and submit dormant when the settled scanner refuses startup", async () => {
+    const { prepared, startSettled, startSubmit, startWake } = startupFixture()
+    const failure = new Error("settled scanner startup failed")
+    startSettled.mockRejectedValueOnce(failure)
+
+    await expect(startPrivateSettledFillRuntime(await prepared)).rejects.toBe(failure)
+    expect(startSubmit).not.toHaveBeenCalled()
+    expect(startWake).not.toHaveBeenCalled()
+  })
+
+  it("joins the first publisher before returning the submit startup failure", async () => {
+    const { prepared, startSubmit, startWake, closeSettled } = startupFixture()
+    const failure = new Error("submit startup failed")
+    startSubmit.mockImplementationOnce(() => { throw failure })
+    const drain = gate()
+    closeSettled.mockReturnValueOnce(drain.promise)
+    const result = startPrivateSettledFillRuntime(await prepared).catch(error => error)
+    const returned = vi.fn()
+    void result.then(returned)
+    try {
+      await vi.waitFor(() => expect(closeSettled).toHaveBeenCalledOnce())
+      expect(startWake).not.toHaveBeenCalled()
+      expect(returned).not.toHaveBeenCalled()
+    } finally { drain.release() }
+    await expect(result).resolves.toBe(failure)
+  })
+
+  it("joins both publishers if wake startup fails, even when one close rejects", async () => {
+    const { prepared, startWake, closeSubmit, closeSettled } = startupFixture()
+    const failure = new Error("wake startup failed")
+    startWake.mockImplementationOnce(() => { throw failure })
+    closeSubmit.mockRejectedValueOnce(new Error("submit close failed"))
+    const drain = gate()
+    closeSettled.mockReturnValueOnce(drain.promise)
+    const result = startPrivateSettledFillRuntime(await prepared).catch(error => error)
+    const returned = vi.fn()
+    void result.then(returned)
+    try {
+      await vi.waitFor(() => expect(closeSettled).toHaveBeenCalledOnce())
+      expect(closeSubmit).toHaveBeenCalledOnce()
+      expect(returned).not.toHaveBeenCalled()
+    } finally { drain.release() }
+    await expect(result).resolves.toBe(failure)
+  })
+
+  it.each([false, true])("stops wake intake first and joins all handles once (wake close fails: %s)", async wakeFails => {
+    const { prepared, order, closeWake, closeSettled, closeSubmit } = startupFixture()
+    const wakeFailure = new Error("wake close failed")
+    const wake = gate(), submit = gate(), settled = gate()
+    closeWake.mockImplementationOnce(async () => {
+      order.push("close wake")
+      await wake.promise
+      if (wakeFails) throw wakeFailure
+    })
+    closeSubmit.mockImplementationOnce(async () => { order.push("close submit"); await submit.promise })
+    closeSettled.mockImplementationOnce(async () => { order.push("close settled"); await settled.promise })
+    const runtime = await startPrivateSettledFillRuntime(await prepared)
+    const closing = runtime.close()
+    const returned = vi.fn()
+    void closing.then(returned, returned)
+    try {
+      expect(runtime.close()).toBe(closing)
+      expect(order.slice(3)).toEqual(["close wake", "close submit", "close settled"])
+      wake.release()
+      submit.release()
+      await Promise.resolve()
+      expect(returned).not.toHaveBeenCalled()
+    } finally {
+      wake.release()
+      submit.release()
+      settled.release()
+    }
+    if (wakeFails) await expect(closing).rejects.toBe(wakeFailure)
+    else await expect(closing).resolves.toBeUndefined()
+    expect(closeWake).toHaveBeenCalledOnce()
+    expect(closeSubmit).toHaveBeenCalledOnce()
+    expect(closeSettled).toHaveBeenCalledOnce()
   })
 })
 
