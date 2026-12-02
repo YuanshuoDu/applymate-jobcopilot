@@ -29,6 +29,18 @@ describe("protected Workbench restart role bounds", () => {
     expect(publisher[1]?.predicate).not.toContain("application.submit.dispatch")
   })
 
+  it("limits the Prisma entitlement lookup to its projected and filtered columns for the exact owner", () => {
+    const { web, publisher } = workbenchRestartRoleGrants(scope)
+    const overrides = web.find(grant => grant.table === "user_feature_overrides")
+    expect(overrides).toMatchObject({
+      select: ["id", "userId", "featureKey", "enabled", "limit", "expiresAt"],
+      predicate: `NULLIF(current_setting('app.user_id', true), '') = 'owner' AND ("userId" = 'owner')`,
+    })
+    expect(overrides?.insert).toBeUndefined()
+    expect(overrides?.update).toBeUndefined()
+    expect(publisher.some(grant => grant.table === "user_feature_overrides")).toBe(false)
+  })
+
   it("targets only physical columns from the migrated Prisma schema", () => {
     const { web, publisher } = workbenchRestartRoleGrants(scope)
     for (const grant of [...web, ...publisher]) {

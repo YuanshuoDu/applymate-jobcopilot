@@ -62,7 +62,8 @@ export function workbenchRestartRoleGrants(scope: Scope) {
     ownerTable("persona_facts", ["userId", "id", "key", "category", "value", "source", "source_ref", "confidence", "allowedUses", "status", "expires_at", "updated_at"]),
     ownerTable("User", ["id", "accountStatus", "plan"], "id"),
     ownerTable("user_plan_subscriptions", ["id", "user_id", "status", "trial_ends_at", "current_period_end"], "user_id"),
-    ownerTable("user_feature_overrides", ["userId", "featureKey", "enabled", "limit", "expiresAt"]),
+    // Prisma includes the model id in the entitlement query's SQL projection.
+    ownerTable("user_feature_overrides", ["id", "userId", "featureKey", "enabled", "limit", "expiresAt"]),
     ownerTable("ai_budgets", ["user_id", "month", "used", "limit"], "user_id"),
     { table: "plan_catalogue", select: true },
     { table: "PlatformFeatureFlag", select: ["key", "environment", "enabled", "rolloutPercent", "targetPlans", "targetUserIds", "status", "rollbackAt"] },
