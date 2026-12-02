@@ -21,6 +21,7 @@ const rootId = "root-1"
 const optIn = { persistTerminalLocator: true } as const
 const candidateOptIn = { ...optIn, persistEligibleCandidate: true } as const
 const maintenanceOptIn = { persistTerminalLocator: true, maintainEligibleDirectory: true } as const
+const explicitOptIn = { ...maintenanceOptIn, maintainExplicitObjectiveDirectory: true } as const
 type CandidateWrite = Awaited<ReturnType<typeof insertRootTaskHistoryEligibleCandidate>>
 function candidateWriter(result: CandidateWrite = { status: "ineligible" }) {
   const writer = vi.mocked(insertRootTaskHistoryEligibleCandidate)
@@ -300,6 +301,57 @@ describe("terminal Turn lease chronology", () => {
     expect(replay.calls.some(call => call.sql.includes('INSERT INTO "agent_events"')
       || call.sql.includes('INSERT INTO "agent_outbox"'))).toBe(false)
     expect(replay.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it.each(["failed", "interrupted"] as const)("settles the admitted v3 fence before a %s release commits without a fresh witness", async status => {
+    const fake = fixture({ rootRow: { ...root, status: "running" } })
+    const maintain = vi.fn()
+    const maintainWithoutFreshWitness = vi.fn(async () => {
+      expect(fake.calls.some(call => call.sql.includes('UPDATE "agent_turns"'))).toBe(true)
+      expect(fake.calls.some(call => call.sql === "COMMIT")).toBe(false)
+    })
+    prepareTerminalMock.mockResolvedValueOnce({ status: "prepared", maintain, maintainWithoutFreshWitness })
+    await expect(releaseTurnLease(fake.pool, lease, status, now, explicitOptIn)).resolves.toBe(true)
+    expect(maintainWithoutFreshWitness).toHaveBeenCalledExactlyOnceWith("unavailable")
+    expect(maintain).not.toHaveBeenCalled()
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("rebinds an existing witness to v3 without writing a second receipt", async () => {
+    const fake = fixture()
+    const client = await fake.pool.connect()
+    await client.query("BEGIN")
+    const lock = await acquireRootTaskHistoryChronologyLock(client, lease.userId)
+    const prior = await appendRootTaskHistoryChronologyWitness(client, { userId: lease.userId, sessionId: lease.sessionId,
+      turnId: lease.turnId, rootTaskId: rootId, boundary: "root_terminal", boundaryEventId: terminal.id }, lock)
+    await client.query("COMMIT")
+    client.release()
+    const previous = [...fake.events]
+    const maintain = vi.fn(), maintainWithoutFreshWitness = vi.fn()
+    prepareTerminalMock.mockResolvedValueOnce({ status: "prepared", maintain, maintainWithoutFreshWitness })
+
+    await expect(releaseTurnLease(fake.pool, lease, "failed", now, explicitOptIn)).resolves.toBe(true)
+    expect(maintainWithoutFreshWitness).toHaveBeenCalledExactlyOnceWith({ terminalEventId: terminal.id, ...prior })
+    expect(maintain).not.toHaveBeenCalled()
+    expect([...fake.events]).toEqual(previous)
+  })
+
+  it("does not acquire or run v3 maintenance on a release with a null Root or without an owned Turn", async () => {
+    const nullRoot = fixture({ preReadRootTaskId: null, returnedRootTaskId: null })
+    await expect(releaseTurnLease(nullRoot.pool, lease, "failed", now, explicitOptIn)).resolves.toBe(true)
+    const unowned = fixture({ turnUpdateRows: 0 })
+    await expect(releaseTurnLease(unowned.pool, lease, "interrupted", now, explicitOptIn)).resolves.toBe(false)
+    expect(prepareTerminalMock).not.toHaveBeenCalled()
+  })
+
+  it("rolls back a newly written terminal state when the admitted v3 invalidation fails", async () => {
+    const fake = fixture({ rootRow: { ...root, status: "running" } })
+    const failure = new Error("fixture v3 generation CAS failure")
+    const maintainWithoutFreshWitness = vi.fn(async () => { throw failure })
+    prepareTerminalMock.mockResolvedValueOnce({ status: "prepared", maintain: vi.fn(), maintainWithoutFreshWitness })
+    await expect(releaseTurnLease(fake.pool, lease, "failed", now, explicitOptIn)).rejects.toBe(failure)
+    expect(maintainWithoutFreshWitness).toHaveBeenCalledExactlyOnceWith("unavailable")
+    expect(fake.calls.at(-1)?.sql).toBe("ROLLBACK")
   })
 
   it("rolls back the release and new witness when the opted-in locator conflicts", async () => {
