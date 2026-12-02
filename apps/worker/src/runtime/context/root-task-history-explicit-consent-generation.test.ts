@@ -2,7 +2,8 @@ import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
 import { acquireRootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import {
-  readRootTaskHistoryExplicitConsentGeneration, runRootTaskHistoryExplicitConsentGenerationBuild,
+  classifyRootTaskHistoryExplicitConsentGenerationStamp, readRootTaskHistoryExplicitConsentGeneration,
+  runRootTaskHistoryExplicitConsentGenerationBuild,
   type RootTaskHistoryExplicitConsentBuildIntent,
 } from "./root-task-history-explicit-consent-generation.js"
 
@@ -69,6 +70,22 @@ const bootstrap: RootTaskHistoryExplicitConsentBuildIntent = { kind: "bootstrap"
 const authorize = async () => true
 
 describe("private explicit Objective consent generation", () => {
+  it("classifies absent, older, current, and future stamps without changing the generation", async () => {
+    const fake = fixture(), chronology = await lock(fake)
+    await expect(classifyRootTaskHistoryExplicitConsentGenerationStamp(fake.client, userId, 4, chronology))
+      .resolves.toEqual({ status: "absent" })
+    fake.setGeneration({ generation: "8", consentVersion: 3 })
+    await expect(classifyRootTaskHistoryExplicitConsentGenerationStamp(fake.client, userId, 4, chronology))
+      .resolves.toEqual({ status: "older", sourceGeneration: "8", consentVersion: 3 })
+    fake.setGeneration({ generation: "9", consentVersion: 4 })
+    await expect(classifyRootTaskHistoryExplicitConsentGenerationStamp(fake.client, userId, 4, chronology))
+      .resolves.toEqual({ status: "current", sourceGeneration: "9", consentVersion: 4 })
+    fake.setGeneration({ generation: "10", consentVersion: 5 })
+    await expect(classifyRootTaskHistoryExplicitConsentGenerationStamp(fake.client, userId, 4, chronology))
+      .resolves.toEqual({ status: "future", sourceGeneration: "10", consentVersion: 5 })
+    expect(fake.trace.filter(value => value === "generation-insert" || value === "generation-rebind")).toEqual([])
+  })
+
   it("stamps first bootstrap, replays the same epoch, and advances only with that exact stamp", async () => {
     const fake = fixture(), chronology = await lock(fake)
     const first = await runRootTaskHistoryExplicitConsentGenerationBuild(fake.client, userId, bootstrap, chronology,

@@ -206,7 +206,7 @@ export async function backfillObjectiveHistoryProjection(
       try {
         page = await transaction(client, async () => {
           const rows = await candidates(client, cursor, batchSize)
-          if (options.privateEligibleRekeyFence) await invalidateRootTaskHistoryEligibleRekeyFence(client, rows.map(row => row.userId))
+          if (options.privateEligibleRekeyFence) await invalidateRootTaskHistoryEligibleRekeyFence(client, rows)
           for (const row of rows) {
             const counts = await projectCandidate(client, row)
             pageCounts.evaluated += counts.evaluated; pageCounts.unindexable += counts.unindexable

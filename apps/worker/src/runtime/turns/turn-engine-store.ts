@@ -11,6 +11,7 @@ import { completeNativeSemanticRejectionStepWithClient } from "./native-semantic
 import { nativeSemanticSchemaConflict, readNativeSemanticRejectionsWithClient } from "./native-semantic-rejection-ledger.js"
 import { commitTurnNoProgress } from "./turn-engine-no-progress-terminalization.js"
 import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
+import type { ObjectiveHistoryBuildIntentMode } from "./objective-history-owner-build-intent.js"
 import { updateItemWithJobSourceProofWithClient } from "../tools/job-source-proof-repo.js"
 import type { TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 function json(value: RepositoryJsonValue): string { return JSON.stringify(value) }
@@ -25,11 +26,13 @@ function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: nu
 }
 export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: TurnEngineTerminalGuard,
   options: { readonly enableJobSourceProofWrites?: boolean; readonly terminalLocatorOptions?: Extract<TerminalLocatorOptIn, { readonly maintainEligibleDirectory: true }>;
-    readonly objectiveHistoryBuildIntent?: true } = {}): TurnEngineStore {
+    readonly objectiveHistoryBuildIntent?: ObjectiveHistoryBuildIntentMode } = {}): TurnEngineStore {
   const enableJobSourceProofWrites = options.enableJobSourceProofWrites ?? process.env.AGENT_SCOUT_JOB_SOURCE_PROOF_WRITES_ENABLED === "true"
-  const objectiveHistoryBuildIntent = options.objectiveHistoryBuildIntent === true
-    && options.terminalLocatorOptions?.persistTerminalLocator === true && options.terminalLocatorOptions.maintainEligibleDirectory === true
-    ? true : undefined
+  const buildIntent = options.objectiveHistoryBuildIntent, locator = options.terminalLocatorOptions
+  const objectiveHistoryBuildIntent = buildIntent === true && locator?.persistTerminalLocator === true
+    && locator.maintainEligibleDirectory === true && locator.maintainExplicitObjectiveDirectory !== true ? buildIntent
+    : buildIntent === "explicit-v3" && locator?.persistTerminalLocator === true
+      && locator.maintainEligibleDirectory === true && locator.maintainExplicitObjectiveDirectory === true ? buildIntent : undefined
   return attachTurnQuestionStore({
     async resolveNativeSemanticProgressMode(input) {
       try { return await tenantTransaction(pool, input.owner.userId, client => resolveNativeSemanticProgressModeWithClient(client, input)) }

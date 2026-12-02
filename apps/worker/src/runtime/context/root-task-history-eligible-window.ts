@@ -1,6 +1,8 @@
 import type pg from "pg"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "@jobcopilot/shared"
-import { rootTaskHistoryCoverageSemanticsForOrigin } from "./root-task-history-origin.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, rootTaskHistoryCoverageSemanticsForOrigin } from "./root-task-history-origin.js"
+import { readRootTaskHistoryExplicitConsentGeneration } from "./root-task-history-explicit-consent-generation.js"
+import { rootTaskHistoryEligibleSql } from "./root-task-history-eligible-window-sql.js"
 import { parseRootTaskHistoryChronologyXid8, type RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import {
   readRootTaskHistoryEligibleCoverageCertificate, type RootTaskHistoryEligibleCoverageCertificate as Certificate,
@@ -28,63 +30,7 @@ export type RootTaskHistoryEligiblePage = Readonly<{
   cursor: RootTaskHistoryEligibleCursor | null; work: RootTaskHistoryEligibleWork
 }>
 
-export type RootTaskHistoryEligibleSqlKind = "first" | "after" | "run"
-export function rootTaskHistoryEligibleSql(kind: RootTaskHistoryEligibleSqlKind): string {
-  if (kind === "run") return runSql()
-  const cursor = kind === "after" ? `AND (candidate."terminalWitnessXid8", candidate."turnId" COLLATE "C",
-      candidate."terminalEventId" COLLATE "C", candidate."terminalWitnessEventId" COLLATE "C")
-      < ($5::xid8, $6::text COLLATE "C", $7::text COLLATE "C", $8::text COLLATE "C")`
-    : 'AND candidate."terminalWitnessXid8" < $5::xid8'
-  return `SELECT candidate."userId", candidate."semanticsVersion", candidate."sourceGeneration"::text AS "sourceGeneration",
-      candidate."scopeKey", candidate."sessionId", candidate."turnId", candidate."rootTaskId",
-      candidate."terminalEventId", candidate."terminalWitnessEventId",
-      candidate."terminalWitnessXid8"::text AS "xid8", current_setting('server_encoding') AS "serverEncoding"
-    FROM "agent_root_history_eligible_candidates" AS candidate
-    WHERE candidate."userId" = $1 AND candidate."semanticsVersion" = $2
-      AND candidate."sourceGeneration" = $3::bigint AND candidate."scopeKey" = $4 ${cursor}
-    ORDER BY candidate."terminalWitnessXid8" DESC, candidate."turnId" COLLATE "C" DESC,
-      candidate."terminalEventId" COLLATE "C" DESC, candidate."terminalWitnessEventId" COLLATE "C" DESC
-    LIMIT 1`
-}
-function runSql(): string {
-  return `WITH nearest AS MATERIALIZED (
-      SELECT run.* FROM "agent_root_history_session_runs" AS run
-      WHERE run."userId" = $1 AND run."semanticsVersion" = $2 AND run."sourceGeneration" = $3::bigint
-        AND run."scopeKey" = $4 AND run."sessionId" = $5
-        AND (run."newestXid8", run."newestTurnId" COLLATE "C", run."newestTerminalEventId" COLLATE "C",
-          run."newestWitnessEventId" COLLATE "C") >= ($6::xid8, $7::text COLLATE "C", $8::text COLLATE "C", $9::text COLLATE "C")
-      ORDER BY run."newestXid8" ASC, run."newestTurnId" COLLATE "C" ASC,
-        run."newestTerminalEventId" COLLATE "C" ASC, run."newestWitnessEventId" COLLATE "C" ASC
-      LIMIT 1
-    )
-    SELECT run."userId", run."semanticsVersion", run."sourceGeneration"::text AS "sourceGeneration",
-      run."scopeKey", run."sessionId", run."isCertified",
-      run."newestXid8"::text AS "newestXid8", run."newestTurnId", run."newestTerminalEventId", run."newestWitnessEventId",
-      run."oldestXid8"::text AS "oldestXid8", run."oldestTurnId", run."oldestTerminalEventId", run."oldestWitnessEventId",
-      run."newestCandidateId"::text AS "newestCandidateId", newest_endpoint."candidateId"::text AS "newestEndpointCandidateId",
-      newest_endpoint."userId" AS "newestCandidateUserId", newest_endpoint."semanticsVersion" AS "newestCandidateSemanticsVersion",
-      newest_endpoint."sourceGeneration"::text AS "newestCandidateSourceGeneration",
-      newest_endpoint."scopeKey" AS "newestCandidateScopeKey", newest_endpoint."sessionId" AS "newestCandidateSessionId",
-      newest_endpoint."terminalWitnessXid8" AS "newestCandidateXid8", newest_endpoint."turnId" AS "newestCandidateTurnId",
-      newest_endpoint."terminalEventId" AS "newestCandidateTerminalEventId", newest_endpoint."terminalWitnessEventId" AS "newestCandidateWitnessEventId",
-      run."oldestCandidateId"::text AS "oldestCandidateId", oldest_endpoint."candidateId"::text AS "oldestEndpointCandidateId",
-      oldest_endpoint."userId" AS "oldestCandidateUserId", oldest_endpoint."semanticsVersion" AS "oldestCandidateSemanticsVersion",
-      oldest_endpoint."sourceGeneration"::text AS "oldestCandidateSourceGeneration",
-      oldest_endpoint."scopeKey" AS "oldestCandidateScopeKey", oldest_endpoint."sessionId" AS "oldestCandidateSessionId",
-      oldest_endpoint."terminalWitnessXid8" AS "oldestCandidateXid8", oldest_endpoint."turnId" AS "oldestCandidateTurnId",
-      oldest_endpoint."terminalEventId" AS "oldestCandidateTerminalEventId", oldest_endpoint."terminalWitnessEventId" AS "oldestCandidateWitnessEventId"
-    FROM nearest AS run
-    JOIN LATERAL (SELECT newest."candidateId"::text AS "candidateId", newest."userId", newest."semanticsVersion", newest."sourceGeneration",
-        newest."scopeKey", newest."sessionId", newest."terminalWitnessXid8"::text AS "terminalWitnessXid8",
-        newest."turnId", newest."terminalEventId", newest."terminalWitnessEventId"
-      FROM "agent_root_history_eligible_candidates" AS newest
-      WHERE newest."candidateId" = run."newestCandidateId" LIMIT 1) AS newest_endpoint ON TRUE
-    JOIN LATERAL (SELECT oldest."candidateId"::text AS "candidateId", oldest."userId", oldest."semanticsVersion", oldest."sourceGeneration",
-        oldest."scopeKey", oldest."sessionId", oldest."terminalWitnessXid8"::text AS "terminalWitnessXid8",
-        oldest."turnId", oldest."terminalEventId", oldest."terminalWitnessEventId"
-      FROM "agent_root_history_eligible_candidates" AS oldest
-      WHERE oldest."candidateId" = run."oldestCandidateId" LIMIT 1) AS oldest_endpoint ON TRUE`
-}
+export { rootTaskHistoryEligibleSql, type RootTaskHistoryEligibleSqlKind } from "./root-task-history-eligible-window-sql.js"
 
 function rowCursor(row: Row, xidKey: string, turnKey: string, eventKey: string, witnessKey: string): RootTaskHistoryEligibleCursor | undefined {
   const value = { sourceGeneration: row.sourceGeneration, xid8: row[xidKey], turnId: row[turnKey], terminalEventId: row[eventKey], witnessEventId: row[witnessKey] }
@@ -100,7 +46,8 @@ async function nextCandidate(client: Queryable, input: RootTaskHistoryEligibleIn
       cursor.xid8, cursor.turnId, cursor.terminalEventId, cursor.witnessEventId]
     : [input.userId, input.semanticsVersion, input.sourceGeneration, input.scopeKey, start.toString()]
   const result = await client.query<Row>(rootTaskHistoryEligibleSql(cursor ? "after" : "first"), values)
-  if (result.rows.length > 1) throw safeError()
+  if (result.rows.length > 1 || (input.semanticsVersion === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+    && result.rowCount !== result.rows.length)) throw safeError()
   const row = result.rows[0]
   if (!row) return undefined
   const order = rowCursor(row, "xid8", "turnId", "terminalEventId", "terminalWitnessEventId")
@@ -116,10 +63,11 @@ async function nextCandidate(client: Queryable, input: RootTaskHistoryEligibleIn
 async function containingRun(client: Queryable, input: RootTaskHistoryEligibleInput,
   candidate: RootTaskHistoryEligibleCandidate, coverage?: Certificate): Promise<Readonly<{ oldest: RootTaskHistoryEligibleCursor; newest: RootTaskHistoryEligibleCursor }>> {
   const tuple = rootTaskHistoryEligibleCursorOf(candidate)
-  const result = await client.query<Row>(runSql(), [input.userId, input.semanticsVersion, input.sourceGeneration,
+  const result = await client.query<Row>(rootTaskHistoryEligibleSql("run"), [input.userId, input.semanticsVersion, input.sourceGeneration,
     input.scopeKey, candidate.sessionId,
     tuple.xid8, tuple.turnId, tuple.terminalEventId, tuple.witnessEventId])
-  if (result.rows.length !== 1) throw safeError()
+  if (result.rows.length !== 1 || (input.semanticsVersion === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+    && result.rowCount !== 1)) throw safeError()
   const row = result.rows[0]!, oldest = rowCursor(row, "oldestXid8", "oldestTurnId", "oldestTerminalEventId", "oldestWitnessEventId")
   const newest = rowCursor(row, "newestXid8", "newestTurnId", "newestTerminalEventId", "newestWitnessEventId")
   const endpointMatches = (side: "oldest" | "newest", bound: RootTaskHistoryEligibleCursor | undefined) => {
@@ -144,7 +92,9 @@ async function containingRun(client: Queryable, input: RootTaskHistoryEligibleIn
 
 async function readPage(client: Queryable, input: RootTaskHistoryEligibleInput, limit: number,
   coverage?: Certificate): Promise<RootTaskHistoryEligiblePage> {
-  if (input.semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION) throw safeError()
+  if (input.semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION && (!coverage
+    || coverage.userId !== input.userId || coverage.semanticsVersion !== input.semanticsVersion
+    || coverage.sourceGeneration !== input.sourceGeneration)) throw safeError()
   const start = validateInput(input, limit), rows: RootTaskHistoryEligibleCandidate[] = []
   let cursor = input.afterCursor, candidateSeekCount = 0, runContainmentSeekCount = 0, skippedCurrentSessionRuns = 0
   while (rows.length < limit) {
@@ -208,35 +158,55 @@ type CertifiedWindow = typeof UNAVAILABLE | Readonly<{
   status: "exact"; certificate: Certificate; window: RootTaskHistoryEligiblePage
 }>
 
-function sameProof(left: Certificate, right: Certificate): boolean {
+export function sameRootTaskHistoryEligibleCoverageProof(left: Certificate, right: Certificate): boolean {
   return left.userId === right.userId && left.semanticsVersion === right.semanticsVersion
     && left.sourceGeneration === right.sourceGeneration && left.producerRevision === right.producerRevision
     && left.verifierRevision === right.verifierRevision
 }
 
-/** Dormant owner-bound candidate window. The caller must retain its admitted chronology transaction. */
+/** The epoch is supplied only by the canonical snapshot callback. The persisted stamp supplies the generation. */
+export async function readRootTaskHistoryBoundWindowCertificate(client: Queryable, scope: Readonly<{ userId: string; semanticsVersion: number }>,
+  lock: RootTaskHistoryChronologyLock, explicitConsentVersion?: number): Promise<Certificate | undefined> {
+  const explicit = scope.semanticsVersion === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+  if (explicit !== (explicitConsentVersion !== undefined)
+    || (!explicit && scope.semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION)) return
+  let stampedGeneration: string | undefined
+  if (explicitConsentVersion !== undefined) {
+    if (!Number.isInteger(explicitConsentVersion) || explicitConsentVersion < 0 || explicitConsentVersion > 2_147_483_647) return
+    const stamp = await readRootTaskHistoryExplicitConsentGeneration(client, scope.userId, explicitConsentVersion, lock)
+    if (stamp?.status !== "exact" || stamp.consentVersion !== explicitConsentVersion
+      || !isRootTaskHistoryEligibleSourceGeneration(stamp.sourceGeneration)) return
+    stampedGeneration = stamp.sourceGeneration
+  }
+  const proof = await readRootTaskHistoryEligibleCoverageCertificate(client, scope, lock)
+  if (proof.status === "exact" && proof.certificate.userId === scope.userId
+    && proof.certificate.semanticsVersion === scope.semanticsVersion
+    && (stampedGeneration === undefined || proof.certificate.sourceGeneration === stampedGeneration)) return proof.certificate
+}
+
+/** Owner-bound candidate window within the admitted chronology transaction. */
 export async function readRootTaskHistoryEligibleCertifiedWindow(client: Queryable,
-  input: RootTaskHistoryEligibleCertifiedWindowInput, lock: RootTaskHistoryChronologyLock): Promise<CertifiedWindow> {
+  input: RootTaskHistoryEligibleCertifiedWindowInput, lock: RootTaskHistoryChronologyLock, explicitConsentVersion?: number): Promise<CertifiedWindow> {
   if (activeCertifiedReads.has(client)) return UNAVAILABLE
   let opened = false
   try {
     activeCertifiedReads.add(client)
     const facts = snapshotCertifiedWindowFacts(input)
-    // Coverage 3 has no durable consent-epoch proof yet.
-    if (rootTaskHistoryCoverageSemanticsForOrigin(facts.canonicalOrigin) !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION) return UNAVAILABLE
-    const scope = { userId: facts.userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }
-    const before = await readRootTaskHistoryEligibleCoverageCertificate(client, scope, lock)
-    if (before.status !== "exact") return UNAVAILABLE
-    const { certificate } = before
-    if (certificate.userId !== scope.userId || certificate.semanticsVersion !== scope.semanticsVersion) return UNAVAILABLE
+    const semanticsVersion = rootTaskHistoryCoverageSemanticsForOrigin(facts.canonicalOrigin)
+    if (semanticsVersion === undefined) return UNAVAILABLE
+    const explicit = semanticsVersion === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+    if (explicit !== (explicitConsentVersion !== undefined)) return UNAVAILABLE
+    const scope = { userId: facts.userId, semanticsVersion }
+    let certificate = explicit ? undefined : await readRootTaskHistoryBoundWindowCertificate(client, scope, lock)
+    if (!explicit && !certificate) return UNAVAILABLE
     const saved = await client.query(`SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)
     opened = true
     if (saved.command !== "SAVEPOINT") throw safeError()
-    const window = await readWindow(client, { ...facts, semanticsVersion: certificate.semanticsVersion,
-      sourceGeneration: certificate.sourceGeneration }, certificate)
-    const after = await readRootTaskHistoryEligibleCoverageCertificate(client, scope, lock)
+    certificate ??= await readRootTaskHistoryBoundWindowCertificate(client, scope, lock, explicitConsentVersion)
+    const window = certificate && await readWindow(client, { ...facts, semanticsVersion, sourceGeneration: certificate.sourceGeneration }, certificate)
+    const after = window && await readRootTaskHistoryBoundWindowCertificate(client, scope, lock, explicitConsentVersion)
     if ((await client.query(`RELEASE SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)).command !== "RELEASE") throw safeError()
-    return after.status === "exact" && sameProof(certificate, after.certificate)
+    return certificate && window && after && sameRootTaskHistoryEligibleCoverageProof(certificate, after)
       ? { status: "exact", certificate, window } : UNAVAILABLE
   } catch {
     if (opened) {
