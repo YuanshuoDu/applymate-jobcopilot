@@ -24,6 +24,8 @@ import type { ApplicationPackage, PipelineCtx } from "@/lib/agent/types"
 import { createWorkbenchSubmitEnqueueRestartWitness, openWorkbenchSubmitEnqueueRestartSocket, postWorkbenchApprovalExpectingCut,
   WORKBENCH_SUBMIT_RECOVERY_READY, WORKBENCH_SUBMIT_RECOVERY_SCAN, WORKBENCH_SUBMIT_RECOVERY_SCAN_EMPTY } from "./workbench-submit-enqueue-restart.fixture"
 import { provisionWorkbenchRestartRoles } from "./workbench-submit-enqueue-restart-role.fixture"
+import { sanitizeParkedSettledFillTimeoutEvidence, type ParkedSettledFillTimeoutEvidence }
+  from "./application-task-full-loop.parked-settled-fill.fixture"
 
 vi.mock("@/lib/safe-auth", () => ({ safeAuth: async () => null }))
 
@@ -3332,6 +3334,99 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       ? { ...turn, rootTaskId } : null
   }
 
+  type ParkedEvidenceState = ParkedSettledFillTimeoutEvidence["turn"]
+  type ParkedTurnTimeoutRow = Readonly<{ rootTaskId: string | null; status: string; leaseOwnerId: string | null
+    leaseStartedAt: Date | null; leaseExpiresAt: Date | null; completedAt: Date | null; finalResponse: unknown; error: unknown }>
+  type ParkedTaskTimeoutRow = Readonly<{ id: string; rootTaskId: string | null; sessionId: string; turnId: string | null; parentTaskId: string | null
+    role: string; taskType: string; depth: number; attemptCount: number; status: string; leaseOwner: string | null
+    leaseExpiresAt: Date | null; interruptRequestedAt: Date | null; completedAt: Date | null; closedAt: Date | null
+    nextAttemptAt: Date | null; failureReason: string | null }>
+  type ParkedFillerTimeoutRow = Pick<ParkedTaskTimeoutRow, "id" | "attemptCount" | "taskType" | "status" | "completedAt"
+    | "leaseOwner" | "leaseExpiresAt" | "interruptRequestedAt" | "closedAt" | "nextAttemptAt" | "failureReason">
+  const parkedEvidenceStatus = (status: string): ParkedEvidenceState => {
+    switch (status) {
+      case "queued": case "running": case "in_progress": case "filling": case "filled_for_user_review": case "waiting":
+      case "waiting_for_user": case "waiting_for_dependency": case "waiting_for_approval": case "waiting_for_tool":
+      case "completed": case "failed": case "interrupted": case "cancelled": return status
+      default: return "other_status"
+    }
+  }
+  function classifyParkedTurnEvidence(turn: ParkedTurnTimeoutRow | null, expectedRootTaskId: string | null): ParkedEvidenceState {
+    if (!turn) return "missing"
+    if (turn.status === "failed" || turn.error !== null) return "failed"
+    if (turn.status === "cancelled") return "cancelled"
+    if (turn.status === "interrupted") return "interrupted"
+    if (turn.status === "completed") return "completed"
+    if (turn.leaseOwnerId !== null || turn.leaseStartedAt !== null || turn.leaseExpiresAt !== null) return "leased"
+    if (turn.completedAt !== null || turn.finalResponse !== null) return "terminal_projection"
+    if (turn.status !== "waiting_for_approval") return parkedEvidenceStatus(turn.status)
+    if (!turn.rootTaskId) return "missing_root"
+    return turn.rootTaskId === expectedRootTaskId ? "parked" : "wrong_shape"
+  }
+  function classifyParkedRootEvidence(root: ParkedTaskTimeoutRow | null, fill: ReviewedFillWitness,
+    expectedRootTaskId: string | null): ParkedEvidenceState {
+    if (expectedRootTaskId === null) return "not_checked"
+    if (!root) return "missing"
+    if (root.id !== expectedRootTaskId || root.rootTaskId !== expectedRootTaskId || root.sessionId !== fill.sessionId
+      || root.turnId !== fill.fillTurnId || root.parentTaskId !== null || root.role !== "orchestrator"
+      || root.taskType !== "root" || root.depth !== 0 || root.attemptCount !== 1) return "wrong_shape"
+    if (root.status === "failed" || root.failureReason !== null) return "failed"
+    if (root.status === "cancelled") return "cancelled"
+    if (root.status === "interrupted" || root.interruptRequestedAt !== null) return "interrupted"
+    if (root.status === "completed") return "completed"
+    if (root.leaseOwner !== null || root.leaseExpiresAt !== null) return "leased"
+    if (root.closedAt !== null) return "closed"
+    if (root.completedAt !== null) return "terminal_projection"
+    if (root.nextAttemptAt !== null) return "retry_scheduled"
+    return root.status === "waiting_for_user" ? "parked" : parkedEvidenceStatus(root.status)
+  }
+  function classifyParkedFillerEvidence(fillers: readonly ParkedFillerTimeoutRow[] | null, fill: ReviewedFillWitness): ParkedEvidenceState {
+    if (!fillers) return "not_checked"
+    if (fillers.length === 0) return "missing"
+    if (fillers.length !== 1) return "ambiguous"
+    const filler = fillers[0]!
+    if (filler.id !== fill.fillerTaskId) return "different_child"
+    if (filler.attemptCount !== fill.fillerAttemptCount) return "wrong_attempt"
+    if (filler.taskType !== "application_fill_for_review") return "wrong_type"
+    if (filler.status === "failed" || filler.failureReason !== null) return "failed"
+    if (filler.status === "cancelled") return "cancelled"
+    if (filler.status === "interrupted" || filler.interruptRequestedAt !== null) return "interrupted"
+    if (filler.leaseOwner !== null || filler.leaseExpiresAt !== null) return "leased"
+    if (filler.closedAt !== null) return "closed"
+    if (filler.nextAttemptAt !== null) return "retry_scheduled"
+    if (filler.status === "completed") return filler.completedAt instanceof Date ? "completed" : "incomplete"
+    if (filler.completedAt !== null) return "terminal_projection"
+    return parkedEvidenceStatus(filler.status)
+  }
+  function classifyParkedSettledFillTimeoutEvidence(turn: ParkedTurnTimeoutRow | null, root: ParkedTaskTimeoutRow | null,
+    fillers: readonly ParkedFillerTimeoutRow[] | null, fill: ReviewedFillWitness, expectedRootTaskId: string | null): ParkedSettledFillTimeoutEvidence {
+    return { turn: classifyParkedTurnEvidence(turn, expectedRootTaskId), root: classifyParkedRootEvidence(root, fill, expectedRootTaskId),
+      filler: classifyParkedFillerEvidence(fillers, fill) }
+  }
+
+  async function readParkedSettledFillTimeoutEvidence(fill: ReviewedFillWitness): Promise<ParkedSettledFillTimeoutEvidence> {
+    const { userId, sessionId, fillTurnId } = fill
+    const turn = await testDb.agentTurn.findFirst({ where: {
+      id: fillTurnId, userId, sessionId, source: "user", executionMode: "canonical_task_graph",
+    }, select: { rootTaskId: true, status: true, leaseOwnerId: true, leaseStartedAt: true, leaseExpiresAt: true,
+      completedAt: true, finalResponse: true, error: true } })
+    if (!turn) return classifyParkedSettledFillTimeoutEvidence(null, null, null, fill, null)
+    if (!turn.rootTaskId) return classifyParkedSettledFillTimeoutEvidence(turn, null, null, fill, null)
+    const rootTaskId = turn.rootTaskId
+    const [root, fillers] = await Promise.all([
+      testDb.subAgentTask.findFirst({ where: {
+        id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId, session: { userId }, parentTaskId: null,
+      }, select: { id: true, rootTaskId: true, sessionId: true, turnId: true, parentTaskId: true, role: true, taskType: true,
+        depth: true, attemptCount: true, status: true, leaseOwner: true, leaseExpiresAt: true, interruptRequestedAt: true,
+        completedAt: true, closedAt: true, nextAttemptAt: true, failureReason: true } }),
+      testDb.subAgentTask.findMany({ where: {
+        sessionId, turnId: fillTurnId, rootTaskId, parentTaskId: rootTaskId, role: "application_filler",
+      }, take: 2, select: { id: true, attemptCount: true, taskType: true, status: true, completedAt: true,
+        leaseOwner: true, leaseExpiresAt: true, interruptRequestedAt: true, closedAt: true, nextAttemptAt: true, failureReason: true } }),
+    ])
+    return classifyParkedSettledFillTimeoutEvidence(turn, root, fillers, fill, rootTaskId)
+  }
+
   async function approveParkedSettledFill(fill: ReviewedFillWitness, revision: number) {
     const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash } = fill
     const waitItemId = `agent-wait:approval:${approvalId}`, toolCallId = `application-submit:${applicationTaskId}`
@@ -3674,7 +3769,23 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       fill = await witnessReviewedFill("parked-settled")
       const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId } = fill
       const currentFill = fill
-      const parked = await pollReviewed("parked_settled_original_park_timeout", () => readParkedSettledFill(currentFill), 30_000)
+      let parked: ParkedSettledFill
+      try {
+        parked = await pollReviewed("parked_settled_original_park_timeout", () => readParkedSettledFill(currentFill), 30_000)
+      } catch (error: unknown) {
+        if (error instanceof Error && error.message === "parked_settled_original_park_timeout") {
+          let evidence: ParkedSettledFillTimeoutEvidence
+          try {
+            const observed = await Promise.race([
+              readParkedSettledFillTimeoutEvidence(currentFill), delay(2_000).then(() => null),
+            ])
+            evidence = sanitizeParkedSettledFillTimeoutEvidence(observed)
+          }
+          catch { evidence = sanitizeParkedSettledFillTimeoutEvidence(null) }
+          try { console.error("PARKED_SETTLED_ORIGINAL_TIMEOUT_EVIDENCE " + JSON.stringify(evidence)) } catch {}
+        }
+        throw error
+      }
       const before = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
 
       stage = "original_quiescence"

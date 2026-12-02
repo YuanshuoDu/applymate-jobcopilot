@@ -48,6 +48,24 @@ export function parkedSettledFillUpdatePolicy(grant: Readonly<{ predicate?: stri
   return { using: grant.predicate, check: grant.lockOnly ? "false" : grant.predicate }
 }
 
+type EvidenceState = "not_checked" | "missing" | "missing_root" | "wrong_shape" | "other_status" | "queued" | "running"
+  | "in_progress" | "filling" | "filled_for_user_review" | "waiting" | "waiting_for_user" | "waiting_for_dependency"
+  | "waiting_for_approval" | "waiting_for_tool" | "leased" | "interrupted" | "completed" | "failed" | "cancelled"
+  | "closed" | "retry_scheduled" | "terminal_projection" | "parked"
+  | "ambiguous" | "different_child" | "wrong_attempt" | "wrong_type" | "incomplete" | "unavailable"
+export type ParkedSettledFillTimeoutEvidence = Readonly<{ turn: EvidenceState; root: EvidenceState; filler: EvidenceState }>
+const EVIDENCE_STATES: readonly EvidenceState[] = ["not_checked", "missing", "missing_root", "wrong_shape", "other_status", "queued",
+  "running", "in_progress", "filling", "filled_for_user_review", "waiting", "waiting_for_user", "waiting_for_dependency",
+  "waiting_for_approval", "waiting_for_tool", "leased", "interrupted", "completed", "failed", "cancelled", "closed",
+  "retry_scheduled", "terminal_projection", "parked", "ambiguous", "different_child", "wrong_attempt", "wrong_type", "incomplete", "unavailable"]
+
+export function sanitizeParkedSettledFillTimeoutEvidence(value: unknown): ParkedSettledFillTimeoutEvidence {
+  const row = value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
+  const safe = (key: string): EvidenceState => typeof row[key] === "string" && EVIDENCE_STATES.includes(row[key] as EvidenceState)
+    ? row[key] as EvidenceState : "unavailable"
+  return { turn: safe("turn"), root: safe("root"), filler: safe("filler") }
+}
+
 function predicate(grant: Grant, userId: string): string | undefined {
   const owner = `NULLIF(current_setting('app.user_id', true), '') = '${userId}'`
   if (!grant.scope) return undefined

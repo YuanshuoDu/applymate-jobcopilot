@@ -1,7 +1,8 @@
 import { Prisma } from "@prisma/client"
 import { describe, expect, it } from "vitest"
 import { assertWorkbenchRestartRoleTarget } from "./workbench-submit-enqueue-restart-role.fixture"
-import { parkedSettledFillRoleGrants, parkedSettledFillUpdatePolicy } from "./application-task-full-loop.parked-settled-fill.fixture"
+import { parkedSettledFillRoleGrants, parkedSettledFillUpdatePolicy, sanitizeParkedSettledFillTimeoutEvidence }
+  from "./application-task-full-loop.parked-settled-fill.fixture"
 
 const target = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 const env = { CI: "true", DATABASE_URL: target, AGENT_RUNTIME_PG_TEST_URL: target,
@@ -9,6 +10,22 @@ const env = { CI: "true", DATABASE_URL: target, AGENT_RUNTIME_PG_TEST_URL: targe
   APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED: "true" }
 
 describe("parked settled Fill fixture roles", () => {
+  it("distinguishes rows not checked from rows absent in the scoped read", () => {
+    expect(sanitizeParkedSettledFillTimeoutEvidence({ turn: "not_checked", root: "missing", filler: "missing" }))
+      .toEqual({ turn: "not_checked", root: "missing", filler: "missing" })
+    expect(sanitizeParkedSettledFillTimeoutEvidence({ turn: "in_progress", root: "retry_scheduled", filler: "closed" }))
+      .toEqual({ turn: "in_progress", root: "retry_scheduled", filler: "closed" })
+    expect(sanitizeParkedSettledFillTimeoutEvidence({ turn: null, root: undefined, filler: "not_checked" }))
+      .toEqual({ turn: "unavailable", root: "unavailable", filler: "not_checked" })
+  })
+
+  it("normalizes unexpected values without returning private row content", () => {
+    const secret = "private-row-value-must-not-escape"
+    const evidence = sanitizeParkedSettledFillTimeoutEvidence({ turn: secret, root: "failed", filler: { status: secret, error: secret } })
+    expect(evidence).toEqual({ turn: "unavailable", root: "failed", filler: "unavailable" })
+    expect(JSON.stringify(evidence)).not.toContain(secret)
+  })
+
   it("reuses only the existing protected disposable Linux PostgreSQL target", () => {
     expect(() => assertWorkbenchRestartRoleTarget(target, env, "linux")).not.toThrow()
     expect(() => assertWorkbenchRestartRoleTarget(target, env, "win32")).toThrow()
