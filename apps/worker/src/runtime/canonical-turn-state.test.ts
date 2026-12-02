@@ -1,15 +1,24 @@
 import { describe, expect, it, vi } from "vitest"
 import type { PoolClient } from "pg"
+import { Value } from "@sinclair/typebox/value"
 
 import { loadCanonicalTurnState } from "./canonical-turn-state.js"
 import { taskGraphDenialCheckpointReader } from "./canonical-turn-runtime-turn-setup.js"
 import { mergeTaskGraphCurrentObservation } from "./canonical-turn-task-graph-context.js"
 import { executionOwnerFence } from "./execution-owner.js"
+import { appendTaskGraphProposal, TASK_GRAPH_LIMITS } from "./planning/task-graph.js"
+import { evaluateTaskGraphObjectiveCoverage } from "./planning/task-graph-objective-coverage.js"
+import { resolveRootTaskVerificationRequirements } from "./context/root-task-objective.js"
+import { hasOverlappingTaskGraphRepair } from "./subagents/task-graph-repair-conflicts.js"
+import { taskGraphCreateCapacityAllowed } from "./subagents/task-graph-pg-create-capacity.js"
+import { validateTaskGraphRepairTargets } from "./subagents/task-graph-pg-create-repair-validation.js"
+import { createTaskGraphPlanningTool, type TaskGraphProposalInput } from "./tools/planning-executors.js"
+import { withObjectiveLastSlotRepairContext } from "./turns/task-graph-last-slot-repair-guidance.js"
 import {
   evaluateTaskGraphVerification, TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION,
   type TaskGraphVerificationContract,
 } from "./planning/task-graph-verification.js"
-import { TASK_GRAPH_RESULT_PROJECTION_SCHEMA, type TaskGraphCurrentNode, type TaskGraphCurrentState } from "./subagents/task-graph-command-port.js"
+import { TASK_GRAPH_RESULT_PROJECTION_SCHEMA, type TaskGraphCurrentNode, type TaskGraphCurrentState, type TaskGraphScheduleReceipt } from "./subagents/task-graph-command-port.js"
 import { ROLE_RESULT_SCHEMA } from "./subagents/role-results.js"
 import { currentTaskGraph, loadTaskGraph, type GraphTaskRow } from "./subagents/task-graph-pg-state.js"
 import { TASK_GRAPH_FINAL_SUMMARY_BINDING } from "./subagents/task-graph-final-summary-binding.js"
@@ -1025,8 +1034,11 @@ describe("loadCanonicalTurnState", () => {
     const stepNow = new Date("2026-09-10T00:00:00Z")
     const denialFeedback = (pending = false) => feedbackLead + " " + failedCriterion + (pending ? " repair=pending" : " repair=missing")
 
+    const objectiveInput = { goal: "Find jobs", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+      verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v1",
+        requirements: [{ id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } }] } }
     async function load(denials: readonly ReturnType<typeof makeDenial>[], source = "user") {
-      const turn = { input: { goal: "Find jobs", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, source,
+      const turn = { input: objectiveInput, source,
         rootTaskId: scope.rootTaskId, contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} }
       return loadCanonicalTurnState(pool({ turn, steps: denials.map(denial => denial.step), events: denials.flatMap(denial => denial.events) }), lease, stepNow)
     }
@@ -1042,6 +1054,9 @@ describe("loadCanonicalTurnState", () => {
       consumedIds?: readonly string[]
       recoveryOrdinal?: number
       graph?: TaskGraphCurrentState
+      withoutCapacity?: boolean
+      freshSteering?: boolean
+      unresolvedSteer?: boolean
       partial?: {
         liveFeedback: string
         checkpoint: TaskGraphDenialCheckpoint
@@ -1052,15 +1067,23 @@ describe("loadCanonicalTurnState", () => {
       const uninterruptedSnapshot = uninterrupted ? createTaskGraphDenialProgressTracker().replan(state.snapshot, "step-1",
         params.partial?.liveFeedback ?? tagTaskGraphRepairRecovery(denialFeedback(), 4), params.partial?.checkpoint ?? checkpoint,
         { taskGraphRevision: 4, inputThroughSequence: 3n, consumedInputIds: ["input-3"] }) : state.snapshot
-      const snapshot = mergeTaskGraphCurrentObservation(uninterruptedSnapshot,
+      const refreshed = mergeTaskGraphCurrentObservation(uninterruptedSnapshot,
         params.graph ?? { revision, nodes: activeRepair ? [source, repair] : [source] })
+      const snapshot = !params.withoutCapacity ? refreshed : { ...refreshed, toolObservations: refreshed.toolObservations.map(observation => {
+        if (observation.id !== "task-graph-current") return observation
+        const { nodeCapacity: _removed, ...content } = observation.content as Record<string, unknown>
+        return { ...observation, content }
+      }) }
       const claimStore: InputClaimStore = { scope, withTransaction: work => work({
         getCheckpoint: async () => ({ inputThroughSequence: cursor, consumedInputIds: consumedIds }),
         claimInputs: async () => ({ inputs: [], newlyClaimedInputIds: [] }),
         persistCheckpoint: async () => undefined,
       }) }
       const stepId = "resumed-step"
-      const context = await new StepContextBuilder(claimStore).build({ scope, sessionId: scope.sessionId, turnId: scope.turnId, stepId, snapshot })
+      const builder = withObjectiveLastSlotRepairContext(new StepContextBuilder(claimStore),
+        state.source === "user" && state.intent?.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind ? scope.rootTaskId : undefined)
+      const built = await builder.build({ scope, sessionId: scope.sessionId, turnId: scope.turnId, stepId, snapshot, taskId: scope.rootTaskId })
+      const context = params.unresolvedSteer ? { ...built, hasUnresolvedConsumedSteer: true as const } : built
       const current = params.current === undefined ? currentCheckpoint(revision, activeRepair) : params.current
       const checkCompletion = vi.fn(async () => {
         if (params.readUnavailable) throw new Error("Fixture verification reader unavailable")
@@ -1074,38 +1097,46 @@ describe("loadCanonicalTurnState", () => {
       const options = { identity: executionOwnerFence({ kind: "turn", lease, taskId: scope.rootTaskId }), model,
         tools: params.tools ?? tools, resume: state.resume, completionGate }
       const { request } = await prepareTurnExecutionModelRequest({ options, context, snapshot, stepId, signal: new AbortController().signal,
-        freshSteering: false, cognitiveAgendaReceipt: state.cognitiveAgendaReceipt,
+        freshSteering: params.freshSteering ?? false, cognitiveAgendaReceipt: state.cognitiveAgendaReceipt,
         recoveryOrdinal: uninterrupted ? undefined : params.recoveryOrdinal ?? state.resume?.nextOrdinal })
       const guidance = request.messages.filter(message => message.content.some(part => part.type === "text"
         && part.text.includes("The current owner-read TaskGraph denial is advisory feedback")))
-      return { request, guidance, checkCompletion }
+      return { request, context, guidance, checkCompletion }
     }
 
 
-    function partialRepairFixture() {
+    function partialRepairFixture(grouped = false) {
       const finding = { id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } } as const
       const score = { id: "minimum-score", check: { kind: "reported_score_gte", minimumScore: 8, minimumFindings: 1, aggregation: "all" } } as const
       const grounding = { id: "evidence-depth", check: { kind: "evidence_count_gte", minimum: 2 } } as const
-      function analyst(key: string, criteria: TaskGraphVerificationContract["criteria"], repairId?: string): StoredTaskGraphNode {
+      const complete = { id: "complete-findings", check: { kind: "all_findings_have_evidence", minimumItems: 2 } } as const
+      function analyst(key: string, criteria: TaskGraphVerificationContract["criteria"], repairIds?: string[]): StoredTaskGraphNode {
         return {
           key, taskId: `${key}-task`, templateId: "analyst", goal: "Analyze current evidence", successCriteria: ["Return verified findings"],
           dependsOn: [], depth: 1, verificationDisposition: "typed",
           verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst", criteria },
-          ...(repairId ? { repairOf: { graphRootTaskId: scope.rootTaskId, nodeKey: "original-analyst",
-            taskId: "original-analyst-task", criterionIds: [repairId] } } : {}),
+          ...(repairIds ? { repairOf: { graphRootTaskId: scope.rootTaskId, nodeKey: "original-analyst",
+            taskId: "original-analyst-task", criterionIds: repairIds } } : {}),
         }
       }
-      const original = analyst("original-analyst", [finding, score, grounding])
-      const completedRepair = analyst("completed-repair", [score], score.id)
-      const remainingRepair = analyst("remaining-repair", [grounding], grounding.id)
-      const duplicateRepair = analyst("duplicate-repair", [score], score.id)
-      function verified(node: StoredTaskGraphNode, reportedScore: number, extraEvidence: boolean, evidenceDigest = "a".repeat(64)): GraphTaskRow {
+      const original = analyst("original-analyst", grouped ? [finding, score, grounding, complete] : [finding, score, grounding])
+      const completedRepair = analyst("completed-repair", [score], [score.id])
+      const remainingRepair = grouped ? analyst("remaining-repair", [grounding, complete], [grounding.id, complete.id])
+        : analyst("remaining-repair", [grounding], [grounding.id])
+      const duplicateRepair = analyst("duplicate-repair", [score], [score.id])
+      function verified(node: StoredTaskGraphNode, reportedScore: number, extraEvidence: boolean,
+        evidenceDigest = "a".repeat(64), findingCount = 1): GraphTaskRow {
         if (!node.verification) throw new Error("expected an Analyst verification contract")
-        const jobId = `fixture-${node.key}`
-        const evidence = [{ id: `read:job:${jobId}`, ref: jobId, kind: "job", source: "fixture" },
-          ...(extraEvidence ? [{ id: `read:persona:evidence-${node.key}`, ref: `evidence-${node.key}`, kind: "persona", source: "fixture" }] : [])]
-        const evidenceIds = evidence.map(item => item.id)
-        const findings = [{ jobId, score: reportedScore, evidenceIds }]
+        const findings = Array.from({ length: findingCount }, (_, index) => {
+          const jobId = `fixture-${node.key}-${index}`
+          return { jobId, score: reportedScore,
+            evidenceIds: [`read:job:${jobId}`, ...(extraEvidence ? [`read:persona:evidence-${node.key}`] : [])] }
+        })
+        const evidenceIds = [...new Set(findings.flatMap(item => item.evidenceIds))]
+        const evidence = evidenceIds.map(id => {
+          const [, kind, ref] = id.split(":")
+          return { id, kind, ref, source: "fixture" }
+        })
         const result = { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed", findings, evidence, summary: "Fixture finding" }
         const checked = evaluateTaskGraphVerification(node.verification, {
           schemaVersion: TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, role: "analyst", findings, evidenceIds,
@@ -1124,29 +1155,235 @@ describe("loadCanonicalTurnState", () => {
       }
       const failed = verified(original, 7, false)
       const terminalRepair = verified(completedRepair, 9, true)
-      const proof = verified(remainingRepair, 7, true)
-      const nodes = [original, completedRepair], tasks = [failed, terminalRepair]
+      const proof = verified(remainingRepair, 7, true, undefined, grouped ? 2 : 1)
+      const passedOriginals = grouped ? Array.from({ length: 5 }, (_, index) =>
+        analyst(`earlier-${index}`, [{ ...finding, id: `earlier-finding-${index}` }])) : []
+      const nodes = [original, completedRepair, ...passedOriginals], tasks = [failed, terminalRepair,
+        ...passedOriginals.map(node => verified(node, 9, false))]
+      const other = analyst("second-target", [{ id: "separate-finding", check: { kind: "finding_count_gte", minimum: 2 } }])
+      const otherFailure = verified(other, 9, false)
       function graphClient(graphNodes: StoredTaskGraphNode[], graphTasks: GraphTaskRow[], revision = 4) {
         return { query: vi.fn(async (sql: string) => {
           if (sql.includes('FROM "agent_items" AS item')) return { rows: [{ id: "graph-item", revision, createdAt: stepNow,
             content: { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: graphNodes },
-            turnSource: "user", turnExecutionMode: "canonical_task_graph" }], rowCount: 1 }
+            turnSource: "user", turnExecutionMode: "canonical_task_graph", turnInput: grouped ? objectiveInput : undefined }], rowCount: 1 }
           if (sql.includes('FROM "sub_agent_tasks" AS task')) return { rows: graphTasks, rowCount: graphTasks.length }
           if (sql.includes('FROM "agent_events" AS event')) return { rows: [], rowCount: 0 }
+          if (sql.includes('FROM "agent_turns" AS turn')) return { rows: [{ input: objectiveInput }], rowCount: 1 }
           throw new Error("unexpected graph query")
         }) } as unknown as PoolClient
       }
       const partial = graphClient(nodes, tasks)
-      const duplicate = graphClient([...nodes, duplicateRepair], [...tasks, verified(duplicateRepair, 9, true)])
+      const baseForDuplicate = grouped ? nodes.slice(0, -1) : nodes
+      const duplicate = graphClient([...baseForDuplicate, duplicateRepair],
+        [...tasks.slice(0, baseForDuplicate.length), verified(duplicateRepair, 9, true)])
+      const { taskGraphRepairReceipt: receipt, ...unproven } = proof.result as Record<string, unknown>
+      const withInvalidReceipt = { ...proof, result: { ...unproven, taskGraphRepairReceipt: {
+        ...receipt as Record<string, unknown>, targetTaskId: other.taskId,
+      } } }
       const readGate = (client = partial) => checkTaskGraphTerminalVerification(client, lease, scope.rootTaskId, false, true)
-      const readGraph = async (client = partial) => currentTaskGraph(await loadTaskGraph(client, { ...scope, parentTaskId: scope.rootTaskId }, true))
-      const readChanged = () => readGate(graphClient(nodes, [failed, verified(completedRepair, 9, true, "b".repeat(64))]))
-      const readActive = () => readGraph(graphClient([...nodes, remainingRepair],
-        [...tasks, { ...proof, status: "queued", result: null }]))
+      const readLoaded = (client = partial) => loadTaskGraph(client, { ...scope, parentTaskId: scope.rootTaskId }, true)
+      const readGraph = async (client = partial) => currentTaskGraph(await readLoaded(client))
+      const readChanged = () => readGate(graphClient(nodes, [failed, verified(completedRepair, 9, true, "b".repeat(64)), ...tasks.slice(2)]))
+      const readActive = (keepSlot = false) => {
+        const baseNodes = keepSlot ? nodes.slice(0, -1) : nodes
+        return readGraph(graphClient([...baseNodes, remainingRepair],
+          [...tasks.slice(0, baseNodes.length), { ...proof, status: "queued", result: null }]))
+      }
       const readSettled = () => readGate(graphClient([...nodes, remainingRepair], [...tasks, proof], 5))
-      return { readGate, readGraph, readChanged, readActive, readSettled,
+      const elsewhere = graphClient([...nodes.slice(0, -1), other], [...tasks.slice(0, -1), otherFailure])
+      return { readGate, readGraph, readLoaded, readChanged, readActive, readSettled, remainingRepair, original, failed, terminalRepair,
+        readPendingProof: () => readGate(graphClient([...nodes, remainingRepair], [...tasks, { ...proof, status: "queued", result: null }], 5)),
+        readUnboundProof: () => readGate(graphClient([...nodes, remainingRepair], [...tasks, withInvalidReceipt], 5)),
+        readOtherFailureGate: () => readGate(elsewhere), readOtherFailureGraph: () => readGraph(elsewhere),
+        readOtherFailureAfterRepair: () => readGate(graphClient([...nodes.slice(0, -1), other, remainingRepair], [...tasks.slice(0, -1), otherFailure, proof], 5)),
         readDuplicateGate: () => readGate(duplicate), readDuplicateGraph: () => readGraph(duplicate) }
     }
+
+
+    async function groupedRepairRun() {
+      const fixture = partialRepairFixture(true)
+      const decision = await fixture.readGate(), graph = await fixture.readGraph()
+      if (decision.ok || !decision[TASK_GRAPH_DENIAL_CHECKPOINT]) throw new Error("expected a closed grouped denial")
+      const actual = decision[TASK_GRAPH_DENIAL_CHECKPOINT]
+      const loadFresh = () => load([makeDenial("step-1", 0, 0, ["input-3"], decision.feedback, actual.verificationDigest)])
+      const partial = { liveFeedback: tagTaskGraphRepairRecovery(decision.feedback, actual.graphRevision),
+        checkpoint: actual, readGate: fixture.readGate }
+      const loaded = await fixture.readLoaded()
+      if (!loaded.state || !loaded.snapshot) throw new Error("expected a persisted graph for typed repair admission")
+      const { state: current, snapshot: stored } = loaded
+      const prior = new Map(stored.nodes.map(node => [node.key, node.taskId]))
+      const templates = { analyst: { role: "analyst", taskType: "job_analysis", allowedActions: ["jobs.read"] } } as const
+      const scopedQuery = vi.fn(async (sql: string, values: readonly unknown[]) => {
+        if (sql.includes("FOR UPDATE OF item")) {
+          expect(values.slice(1)).toEqual([scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId])
+          return { rows: [{ content: stored }] }
+        }
+        if (sql.includes("FOR UPDATE OF task")) {
+          expect(values).toEqual([fixture.original.taskId, scope.sessionId, scope.turnId, scope.rootTaskId, scope.rootTaskId, scope.userId])
+          return { rows: [{ ...fixture.failed, rootTaskId: scope.rootTaskId, parentTaskId: scope.rootTaskId, sessionId: scope.sessionId, turnId: scope.turnId }] }
+        }
+        if (sql.includes("= ANY(")) {
+          expect(values).toEqual([[fixture.terminalRepair.id], scope.sessionId, scope.turnId, scope.rootTaskId, scope.rootTaskId, scope.userId])
+          return { rows: [fixture.terminalRepair] }
+        }
+        throw new Error("unexpected scoped repair validation query")
+      })
+      const tool = createTaskGraphPlanningTool({ templates, verificationRequirements: resolveRootTaskVerificationRequirements(objectiveInput),
+        turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion, parentLeaseOwner: lease.ownerId,
+        parentAttemptCount: () => 1,
+        commandPort: {
+          readCurrent: () => fixture.readGraph(),
+          appendAndSchedule: async () => { throw new Error("expected the current Root reconciliation admission") },
+          async appendAndScheduleWithReconciliation(input): Promise<TaskGraphScheduleReceipt> {
+            expect(input.scope).toMatchObject(scope)
+            const plan = appendTaskGraphProposal(current, input.proposal, {
+              registeredTemplateIds: new Set(["analyst"]), maxNodes: TASK_GRAPH_LIMITS.maxNodes, maxDepth: TASK_GRAPH_LIMITS.maxDepth,
+            })
+            if (!plan.ok) throw Object.assign(new Error(plan.error.message), { code: plan.error.code })
+            expect(taskGraphCreateCapacityAllowed({ nodeCount: current.nodes.length, proposalCount: input.proposal.nodes.length,
+              hasTypedVerification: true, repairRecorded: true })).toBe(true)
+            expect(hasOverlappingTaskGraphRepair(current.nodes, plan.addedNodes)).toBe(false)
+            await validateTaskGraphRepairTargets({ query: scopedQuery } as unknown as PoolClient, input, current, prior)
+            if (!input.verificationRequirements) throw new Error("expected canonical Objective requirements")
+            expect(evaluateTaskGraphObjectiveCoverage(input.verificationRequirements, plan.state.nodes, templates, scope.rootTaskId).status).toBe("covered")
+            expect(plan.state.nodes).toHaveLength(8)
+            expect(plan.addedNodes).toEqual([expect.objectContaining({ repairOf: fixture.remainingRepair.repairOf })])
+            const nodes = plan.addedNodes.map(node => ({ key: node.key, taskId: fixture.remainingRepair.taskId, status: "queued" as const }))
+            return { status: "accepted", revision: plan.state.revision, nodes, readyTaskIds: nodes.map(node => node.taskId) }
+          },
+        },
+      })
+      const { key, templateId, goal, successCriteria, dependsOn, verification: repairVerification, repairOf } = fixture.remainingRepair
+      const input: TaskGraphProposalInput = { expectedRevision: actual.graphRevision, nodes: [{ key, templateId, goal,
+        successCriteria, dependsOn, verification: repairVerification, repairOf }] }
+      return { fixture, decision, actual, graph, loadFresh, partial, tools: [{ name: "agent.list" }, { name: "agent.wait" }, tool],
+        scopedQuery, tool, input }
+    }
+
+    it("uses the last slot for one typed grouped repair after live or durable denial and still requires independent proof", async () => {
+      const { fixture, decision, actual, graph, loadFresh, partial, tools, input, tool, scopedQuery } = await groupedRepairRun()
+      expect(decision.feedback.match(/criterionOrdinal=[34]/g)).toEqual(["criterionOrdinal=3", "criterionOrdinal=4"])
+      expect(graph.nodes).toHaveLength(7)
+      const writerAppend = vi.fn(async () => "gate-event")
+      const rejected = await assertCompletionAllowed({
+        identity: executionOwnerFence({ kind: "turn", lease, taskId: scope.rootTaskId }),
+        scope, completionGate: () => fixture.readGate(),
+      }, { append: writerAppend }, { id: "step-1", ordinal: 0 } as TurnEngineStep,
+      new AbortController().signal, () => stepNow, "Early final", true)
+      if (!rejected || !("feedback" in rejected)) throw new Error("expected actual gate rejection")
+      expect(rejected.feedback).toBe(partial.liveFeedback)
+      expect(writerAppend).toHaveBeenNthCalledWith(1, TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE, "step-1", null,
+        { ...actual, stepId: "step-1" }, "task-graph-denial-checkpoint:step-1")
+      expect(writerAppend).toHaveBeenNthCalledWith(2, "final.rejected", "step-1", null,
+        expect.objectContaining({ feedback: decision.feedback }), "final-rejected:step-1")
+
+      const state = await loadFresh()
+      const live = await prepare(state, { uninterrupted: true, graph, partial, tools })
+      const resumed = await prepare(state, { graph, partial, tools })
+      expect(live.context.blocks.find(block => block.id === "observation:task-graph-current")?.content)
+        .toMatchObject({ nodeCapacity: { remaining: 1, repairRecorded: true } })
+      expect(live.checkCompletion).not.toHaveBeenCalled()
+      expect(resumed.checkCompletion).toHaveBeenCalledOnce()
+      expect(resumed.guidance).toEqual(live.guidance)
+      expect(resumed.guidance).toHaveLength(1)
+      const guidance = JSON.stringify(resumed.guidance)
+      expect(guidance.match(/agent\.plan may evaluate one grouped typed repair/g)).toHaveLength(1)
+      expect(guidance).toContain("criteria 3 and 4")
+      expect(guidance).toContain("expectedRevision 4")
+      expect(guidance).not.toContain("may evaluate one typed repair")
+      expect(guidance).not.toContain(fixture.original.taskId)
+      expect(JSON.stringify(resumed.request.messages)).not.toContain(actual.verificationDigest)
+      expect((await prepare(state, { graph, partial, tools })).guidance).toEqual([])
+
+      expect(Value.Check(tool.inputSchema, input)).toBe(true)
+      const toolContext = { scope, sessionId: scope.sessionId, turnId: scope.turnId, stepId: "resumed-step", toolCallId: "exact-plan",
+        taskId: scope.rootTaskId, rootTaskId: scope.rootTaskId, signal: new AbortController().signal,
+        capabilities: ["canManageChildren"], reportProgress: async () => undefined }
+      await expect(tool.execute({ ...toolContext, remainingTurnSteps: 1 }, input))
+        .rejects.toMatchObject({ code: "task_graph_continuation_budget_required" })
+      expect(scopedQuery).not.toHaveBeenCalled()
+      await expect(tool.execute({ ...toolContext, remainingTurnSteps: 2 }, input)).resolves.toEqual({
+        status: "accepted", revision: 5, nodes: [{ key: fixture.remainingRepair.key, taskId: fixture.remainingRepair.taskId, status: "queued" }],
+        readyTaskIds: [fixture.remainingRepair.taskId],
+      })
+      expect(scopedQuery).toHaveBeenCalledTimes(3)
+      expect((await fixture.readPendingProof()).ok).toBe(false)
+      expect(await fixture.readUnboundProof()).toMatchObject({ ok: false, feedback: expect.stringContaining("repair=invalid_receipt") })
+      const settled = await fixture.readSettled()
+      expect(settled.ok).toBe(true)
+      if (settled.ok) expect(settled[TASK_GRAPH_FINAL_SUMMARY_BINDING]?.resolvedRepairTaskIds).toEqual([fixture.original.taskId])
+    })
+
+    it("does not spend the final slot when the identical denial conceals another failed original", async () => {
+      const { fixture, decision, actual, partial, tools } = await groupedRepairRun()
+      const elsewhere = await fixture.readOtherFailureGate()
+      if (elsewhere.ok || !elsewhere[TASK_GRAPH_DENIAL_CHECKPOINT]) throw new Error("expected the separate original failure")
+      const otherCheckpoint = elsewhere[TASK_GRAPH_DENIAL_CHECKPOINT]
+      expect(elsewhere.feedback).toBe(decision.feedback)
+      expect(otherCheckpoint.verificationDigest).not.toBe(actual.verificationDigest)
+      const graph = await fixture.readOtherFailureGraph()
+      const state = await load([makeDenial("step-1", 0, 0, ["input-3"], elsewhere.feedback, otherCheckpoint.verificationDigest)])
+      const input = { graph, tools, partial: { ...partial, checkpoint: otherCheckpoint, readGate: fixture.readOtherFailureGate } }
+      const live = JSON.stringify((await prepare(state, { ...input, uninterrupted: true })).guidance)
+      expect(live).toContain("Inspect the current verification and repair evidence")
+      expect(live).not.toContain("agent.plan may evaluate")
+      expect((await prepare(state, input)).guidance).toEqual([])
+      const remaining = await fixture.readOtherFailureAfterRepair()
+      expect(remaining).toMatchObject({ ok: false, feedback: expect.stringContaining("nodeOrdinal=7") })
+    })
+
+    it("withholds grouped replay on changed proof or input and keeps live inspection when capacity or the plan is unavailable", async () => {
+      const { fixture, graph, loadFresh, partial, tools } = await groupedRepairRun()
+      const fullWithActiveRepair = await fixture.readActive(), activeWithSlot = await fixture.readActive(true)
+      const noPlan = tools.slice(0, 2)
+      const base = { graph, partial, tools }
+      const changed = await prepare(await loadFresh(), { ...base, partial: { ...partial, readGate: fixture.readChanged } })
+      expect(changed.checkCompletion).toHaveBeenCalledOnce()
+      expect(changed.guidance).toEqual([])
+      for (const change of [{ cursor: 4n }, { consumedIds: ["new-accepted-input"] }, { freshSteering: true },
+        { graph: { ...graph, revision: 5 } }]) {
+        expect((await prepare(await loadFresh(), { ...base, ...change })).guidance).toEqual([])
+      }
+      for (const change of [{ withoutCapacity: true }, { graph: fullWithActiveRepair }, { graph: activeWithSlot }, { tools: noPlan },
+        { tools: [...noPlan, { name: "agent.plan" }] }, { tools: [...tools, tools[2]] }, { unresolvedSteer: true }]) {
+        const adjusted = { ...base, ...change }
+        const live = JSON.stringify((await prepare(await loadFresh(), { ...adjusted, uninterrupted: true })).guidance)
+        expect(live).toContain("Inspect the current verification and repair evidence")
+        expect(live).not.toContain("agent.plan may evaluate")
+        expect((await prepare(await loadFresh(), adjusted)).guidance).toEqual([])
+      }
+      expect(JSON.stringify((await prepare(await loadFresh(), {
+        ...base, graph: activeWithSlot, uninterrupted: true,
+      })).guidance)).toContain("Use the visible agent.wait for that current repair")
+      const withSpace = await prepare(await loadFresh(), { ...base, uninterrupted: true, graph: { ...graph, nodes: graph.nodes.slice(0, -1) } })
+      expect(JSON.stringify(withSpace.guidance).match(/may evaluate one typed repair/g)).toHaveLength(2)
+      expect(JSON.stringify(withSpace.guidance)).not.toContain("one grouped typed repair")
+    })
+
+    it("declines the last slot for ambiguous prior receipts or overbroad historical feedback", async () => {
+      const { fixture, decision, actual, graph, loadFresh, partial, tools } = await groupedRepairRun()
+      const duplicate = await fixture.readDuplicateGate()
+      if (duplicate.ok || !duplicate[TASK_GRAPH_DENIAL_CHECKPOINT]) throw new Error("expected a closed ambiguous denial")
+      const duplicateProof = duplicate[TASK_GRAPH_DENIAL_CHECKPOINT]
+      const duplicateGraph = await fixture.readDuplicateGraph()
+      const duplicateState = await load([makeDenial("step-1", 0, 0, ["input-3"], duplicate.feedback, duplicateProof.verificationDigest)])
+      const duplicateInput = { graph: duplicateGraph, tools, partial: { liveFeedback: tagTaskGraphRepairRecovery(duplicate.feedback, 4),
+        checkpoint: duplicateProof, readGate: fixture.readDuplicateGate } }
+      const live = JSON.stringify((await prepare(duplicateState, { ...duplicateInput, uninterrupted: true })).guidance)
+      expect(live).toContain("ambiguous matching repair attempts")
+      expect(live).not.toContain("agent.plan may evaluate")
+      expect((await prepare(duplicateState, duplicateInput)).guidance).toEqual([])
+
+      const old = decision.feedback.replace("criterionOrdinal=4 status=failed reasonCode=criterion_not_met",
+        "criterionOrdinal=2 status=failed reasonCode=reported_score_below_minimum")
+      expect(old).not.toBe(decision.feedback)
+      const state = await load([makeDenial("step-1", 0, 0, ["input-3"], old, actual.verificationDigest)])
+      const replay = await prepare(state, { graph, partial, tools })
+      expect(replay.guidance).toEqual([])
+      expect(replay.checkCompletion).not.toHaveBeenCalled()
+      expect((await prepare(await loadFresh(), { graph, partial, tools })).guidance).toHaveLength(1)
+    })
 
     it("carries only the remaining verified failure through the actual gate, live request, and restarted request", async () => {
       const fixture = partialRepairFixture()
