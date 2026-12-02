@@ -44,6 +44,10 @@ export function readHeldSubmissionRouteOutcome(protection: HeldSubmissionRoutePr
   return bindings.get(protection)?.outcome ?? null
 }
 
+export function hasHeldSubmissionRouteBoundaryObserver(protection: HeldSubmissionRouteProtection): boolean {
+  return typeof bindings.get(protection)?.options.observeBoundary === "function"
+}
+
 export function observeHeldSubmissionRouteBoundary(protection: HeldSubmissionRouteProtection, value: CompletedFillRouteBoundary): void {
   observeCompletedFillRouteBoundary(bindings.get(protection)?.options.observeBoundary, value)
 }

@@ -470,7 +470,7 @@ function completedFillRouteDiagnostic(markers: CompletedFillMarkers, persisted: 
     && markers.requestObservation === "no_matching_request" && markers.attachmentCapture === "bound"
   return exactNoRequest && installs[0] === "route_install_registered" && arms[0] === "route_arm_accepted"
     && routeBoundaries.indexOf(installs[0]) < routeBoundaries.indexOf(arms[0])
-    ? "route_not_entered" : "unknown"
+    ? "no_matching_route_entry" : "unknown"
 }
 
 function allowedCompletedFillPhases(expected: ExpectedCompletedFillMarker): readonly CompletedFillPhase[] {
@@ -771,13 +771,13 @@ describe("completed Fill fixture marker diagnostics", () => {
     expect(completedFillPreArmRequestDiagnostic(observe([...prefix, settled], [request, capture]), persisted)).toBe(unknown)
   })
 
-  it("classifies a missing native route only from exact install, arm, request, and attachment evidence", () => {
+  it("reports no matching route entry only from exact install, arm, request, and attachment evidence", () => {
     const prefix = completedFillWorkerMilestones.slice(0, -1).map(stage => completedFillWorkerMilestonePrefix + " " + stage)
     const route = (value: string) => completedFillRouteBoundaryPrefix + " " + value
     const markers = observe([...prefix, completedFillRequestObservationPrefix + " no_matching_request",
       completedFillAttachmentCapturePrefix + " bound", route("route_install_registered"), route("route_arm_accepted"),
       completedFillSettlementPrefix + " submission_uncertain"])
-    expect(completedFillRouteDiagnostic(markers, "reserved_without_arm_attempt_failed_browser_manual")).toBe("route_not_entered")
+    expect(completedFillRouteDiagnostic(markers, "reserved_without_arm_attempt_failed_browser_manual")).toBe("no_matching_route_entry")
     expect(completedFillRouteDiagnostic(markers, "unknown")).toBe("unknown")
     const reversed = observe([...prefix, completedFillRequestObservationPrefix + " no_matching_request",
       completedFillAttachmentCapturePrefix + " bound", route("route_arm_accepted"), route("route_install_registered"),

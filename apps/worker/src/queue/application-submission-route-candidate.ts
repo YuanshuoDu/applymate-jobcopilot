@@ -1,4 +1,4 @@
-import type { Request } from "playwright-core"
+import type { Request, Route } from "playwright-core"
 import type { SubmissionRequestIntent } from "../flows/submission-intent.js"
 
 export const COMPLETED_FILL_ROUTE_BOUNDARIES = [
@@ -9,6 +9,7 @@ export const COMPLETED_FILL_ROUTE_BOUNDARIES = [
 ] as const
 export type CompletedFillRouteBoundary = typeof COMPLETED_FILL_ROUTE_BOUNDARIES[number]
 export type CompletedFillRouteBoundaryObserver = (value: CompletedFillRouteBoundary) => void | PromiseLike<unknown>
+type RouteCandidateObserver = (value: CompletedFillRouteBoundary) => unknown
 
 export function observeCompletedFillRouteBoundary(
   observer: CompletedFillRouteBoundaryObserver | undefined, value: CompletedFillRouteBoundary,
@@ -22,4 +23,24 @@ export function isCompletedFillNativeNavigation(request: Request, intent: Submis
     return intent.method.toUpperCase() === "POST" && request.method().toUpperCase() === "POST"
       && request.url() === intent.url && request.isNavigationRequest() && request.redirectedFrom() === null
   } catch { return false }
+}
+
+export async function abortObservedCompletedFillRoute(
+  route: Route, observe: RouteCandidateObserver, boundary: CompletedFillRouteBoundary,
+): Promise<void> {
+  try { observe(boundary) } catch { /* Diagnostics cannot affect route handling. */ }
+  await route.abort("aborted").catch(() => undefined)
+}
+
+export async function handleStartedCompletedFillRoute(
+  route: Route, observe: RouteCandidateObserver, targetsIntent: boolean, safeRead: boolean,
+): Promise<void> {
+  try { observe("candidate_rejected_started") } catch { /* Diagnostics cannot affect route handling. */ }
+  if (targetsIntent || !safeRead) await route.abort("aborted").catch(() => undefined)
+  else await route.fallback().catch(() => undefined)
+}
+
+export async function finishUnmatchedSubmissionRoute(route: Route, abort: boolean): Promise<void> {
+  if (abort) await route.abort("aborted").catch(() => undefined)
+  else await route.fallback().catch(() => undefined)
 }

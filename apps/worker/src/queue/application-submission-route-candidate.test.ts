@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest"
-import type { Request } from "playwright-core"
-import { isCompletedFillNativeNavigation, observeCompletedFillRouteBoundary } from "./application-submission-route-candidate.js"
+import type { Request, Route } from "playwright-core"
+import {
+  abortObservedCompletedFillRoute, handleStartedCompletedFillRoute, isCompletedFillNativeNavigation,
+  observeCompletedFillRouteBoundary,
+} from "./application-submission-route-candidate.js"
 
 const intent = { url: "https://boards.greenhouse.io/example/apply", method: "POST" }
 function request(overrides: Partial<Record<"method" | "url" | "navigation" | "redirected", unknown>> = {}) {
@@ -24,5 +27,19 @@ describe("completed Fill route observation", () => {
     expect(() => observeCompletedFillRouteBoundary(undefined, "candidate_admitted")).not.toThrow()
     expect(() => observeCompletedFillRouteBoundary(callback, "candidate_admitted")).not.toThrow()
     await vi.waitFor(() => expect(callback).toHaveBeenCalledExactlyOnceWith("candidate_admitted"))
+  })
+
+  it("keeps route abort and started-route disposition independent of observer errors", async () => {
+    const abort = vi.fn().mockRejectedValue(new Error("synthetic route failure"))
+    const fallback = vi.fn().mockResolvedValue(undefined)
+    const route = { abort, fallback } as unknown as Route
+    await abortObservedCompletedFillRoute(route, () => { throw new Error("observer failure") }, "candidate_rejected_duplicate")
+    expect(abort).toHaveBeenCalledExactlyOnceWith("aborted")
+    const observe = vi.fn()
+    await handleStartedCompletedFillRoute(route, observe, false, true)
+    expect(observe).toHaveBeenCalledExactlyOnceWith("candidate_rejected_started")
+    expect(fallback).toHaveBeenCalledOnce()
+    await handleStartedCompletedFillRoute(route, observe, true, true)
+    expect(abort).toHaveBeenCalledTimes(2)
   })
 })

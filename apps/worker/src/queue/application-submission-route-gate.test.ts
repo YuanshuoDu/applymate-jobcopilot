@@ -315,6 +315,30 @@ describe("paused reviewed request before the database start fence", () => {
     expect(fixture.controls.abort).toHaveBeenCalledExactlyOnceWith("aborted")
   })
 
+  it("keeps the reviewed-held lifecycle fast abort when boundary observation is absent", async () => {
+    const protection = createHeldSubmissionRouteProtection({ scope, attemptToken: START_TOKEN, verify: () => true,
+      prepareHeld: () => null })
+    const fixture = paused(protection)
+    fixture.state.queueCatchStarted = true
+    const inspect = vi.spyOn(fixture.controls, "request")
+    await fixture.handle()
+    expect(inspect).not.toHaveBeenCalled()
+    expect(fixture.controls.abort).toHaveBeenCalledExactlyOnceWith("aborted")
+  })
+
+  it("observes the first lifecycle rejection only for an opted-in exact native route", async () => {
+    const observeBoundary = vi.fn()
+    const protection = createHeldSubmissionRouteProtection({ scope, attemptToken: START_TOKEN, verify: () => true,
+      prepareHeld: () => null, observeBoundary })
+    const fixture = paused(protection)
+    fixture.state.queueCatchStarted = true
+    await fixture.handle()
+    await vi.waitFor(() => expect(observeBoundary.mock.calls.map(([value]) => value)).toEqual([
+      "route_entry_same_page_main_frame", "candidate_rejected_lifecycle",
+    ]))
+    expect(fixture.controls.abort).toHaveBeenCalledExactlyOnceWith("aborted")
+  })
+
   describe("the fixture-held branch of the real paused route", () => {
     const boundGate = { arm: mocks.arm, grant: mocks.grant, holdGranted: vi.fn() };
 
