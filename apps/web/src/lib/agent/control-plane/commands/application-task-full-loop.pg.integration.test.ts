@@ -24,7 +24,7 @@ import type { ApplicationPackage, PipelineCtx } from "@/lib/agent/types"
 import { createWorkbenchSubmitEnqueueRestartWitness, openWorkbenchSubmitEnqueueRestartSocket, postWorkbenchApprovalExpectingCut,
   WORKBENCH_SUBMIT_RECOVERY_READY, WORKBENCH_SUBMIT_RECOVERY_SCAN, WORKBENCH_SUBMIT_RECOVERY_SCAN_EMPTY } from "./workbench-submit-enqueue-restart.fixture"
 import { provisionWorkbenchRestartRoles } from "./workbench-submit-enqueue-restart-role.fixture"
-import { sanitizeParkedSettledFillTimeoutEvidence, type ParkedSettledFillTimeoutEvidence }
+import { sanitizeParkedSettledFillTimeoutEvidence as sanitizeParkedSettledFillBase, type ParkedSettledFillTimeoutEvidence }
   from "./application-task-full-loop.parked-settled-fill.fixture"
 
 vi.mock("@/lib/safe-auth", () => ({ safeAuth: async () => null }))
@@ -464,6 +464,89 @@ const APPLICATION_FILL_STALE_GATES: readonly ApplicationFillCompletionStaleGate[
   "lease_input_invalid", "session_scope", "turn_row_unavailable", "turn_status_queued", "turn_status_interrupted",
   "turn_status_terminal", "turn_status_other", "child_lease_fence", "application_task_scope",
 ]
+
+type ParkedTimeoutEvidence = ParkedSettledFillTimeoutEvidence & Readonly<{
+  rootResult: "exact" | "mismatch" | "missing" | "unavailable"
+  waitStatus: "waiting" | "ready" | "timed_out" | "other" | "missing" | "ambiguous" | "unavailable"
+  waitDeadlineAtFill: "completed_before" | "completed_at_or_after" | "unavailable"
+  waitDeadlineNow: "live" | "expired" | "unavailable"
+  waitTargets: "exact" | "mismatch" | "missing" | "ambiguous" | "unavailable"
+  waitStep: "exact" | "missing" | "ambiguous" | "mismatch" | "unavailable"
+  waitTool: "exact" | "missing" | "ambiguous" | "mismatch" | "unavailable"
+  waitProof: "step_and_tool_events" | "incomplete" | "ambiguous" | "unavailable"
+  applicationCheckpoint: "form_filled_waiting_authorization" | "submission_authorized" | "other" | "missing" | "ambiguous" | "unavailable"
+  approval: "pending_live" | "pending_expired" | "approved_live" | "approved_expired" | "consumed" | "other" | "missing" | "ambiguous" | "unavailable"
+  browserStart: "exact" | "missing" | "ambiguous" | "mismatch" | "unavailable"
+  formFilled: "exact" | "missing" | "ambiguous" | "mismatch" | "unavailable"
+  graphTaskCompleted: "none" | "one" | "multiple" | "unavailable"
+  settlementReceipt: "none" | "exact_atomic" | "present_unverified" | "multiple" | "unavailable"
+}>
+
+const PARKED_TIMEOUT_CATEGORIES = {
+  rootResult: ["exact", "mismatch", "missing", "unavailable"],
+  waitStatus: ["waiting", "ready", "timed_out", "other", "missing", "ambiguous", "unavailable"],
+  waitDeadlineAtFill: ["completed_before", "completed_at_or_after", "unavailable"],
+  waitDeadlineNow: ["live", "expired", "unavailable"],
+  waitTargets: ["exact", "mismatch", "missing", "ambiguous", "unavailable"],
+  waitStep: ["exact", "missing", "ambiguous", "mismatch", "unavailable"],
+  waitTool: ["exact", "missing", "ambiguous", "mismatch", "unavailable"],
+  waitProof: ["step_and_tool_events", "incomplete", "ambiguous", "unavailable"],
+  applicationCheckpoint: ["form_filled_waiting_authorization", "submission_authorized", "other", "missing", "ambiguous", "unavailable"],
+  approval: ["pending_live", "pending_expired", "approved_live", "approved_expired", "consumed", "other", "missing", "ambiguous", "unavailable"],
+  browserStart: ["exact", "missing", "ambiguous", "mismatch", "unavailable"],
+  formFilled: ["exact", "missing", "ambiguous", "mismatch", "unavailable"],
+  graphTaskCompleted: ["none", "one", "multiple", "unavailable"],
+  settlementReceipt: ["none", "exact_atomic", "present_unverified", "multiple", "unavailable"],
+} as const
+
+function sanitizeParkedSettledFillTimeoutEvidence(value: unknown): ParkedTimeoutEvidence {
+  const row = jsonRecord(value) ?? {}
+  const safe = <T extends readonly string[]>(key: keyof typeof PARKED_TIMEOUT_CATEGORIES, values: T): T[number] | "unavailable" =>
+    typeof row[key] === "string" && values.includes(row[key] as T[number]) ? row[key] as T[number] : "unavailable"
+  return { ...sanitizeParkedSettledFillBase(row),
+    rootResult: safe("rootResult", PARKED_TIMEOUT_CATEGORIES.rootResult),
+    waitStatus: safe("waitStatus", PARKED_TIMEOUT_CATEGORIES.waitStatus),
+    waitDeadlineAtFill: safe("waitDeadlineAtFill", PARKED_TIMEOUT_CATEGORIES.waitDeadlineAtFill),
+    waitDeadlineNow: safe("waitDeadlineNow", PARKED_TIMEOUT_CATEGORIES.waitDeadlineNow),
+    waitTargets: safe("waitTargets", PARKED_TIMEOUT_CATEGORIES.waitTargets),
+    waitStep: safe("waitStep", PARKED_TIMEOUT_CATEGORIES.waitStep),
+    waitTool: safe("waitTool", PARKED_TIMEOUT_CATEGORIES.waitTool),
+    waitProof: safe("waitProof", PARKED_TIMEOUT_CATEGORIES.waitProof),
+    applicationCheckpoint: safe("applicationCheckpoint", PARKED_TIMEOUT_CATEGORIES.applicationCheckpoint),
+    approval: safe("approval", PARKED_TIMEOUT_CATEGORIES.approval),
+    browserStart: safe("browserStart", PARKED_TIMEOUT_CATEGORIES.browserStart),
+    formFilled: safe("formFilled", PARKED_TIMEOUT_CATEGORIES.formFilled),
+    graphTaskCompleted: safe("graphTaskCompleted", PARKED_TIMEOUT_CATEGORIES.graphTaskCompleted),
+    settlementReceipt: safe("settlementReceipt", PARKED_TIMEOUT_CATEGORIES.settlementReceipt),
+  }
+}
+
+describe("parked settled Fill timeout evidence projection", () => {
+  it("retains only the exact closed diagnostic categories", () => {
+    const secret = "private-id-hash-timestamp-and-error"
+    const result = sanitizeParkedSettledFillTimeoutEvidence({ turn: "parked", root: "waiting", filler: "completed",
+      rootResult: "exact", waitStatus: "waiting", waitDeadlineAtFill: "completed_at_or_after", waitDeadlineNow: "expired",
+      waitTargets: "exact", waitStep: "exact", waitTool: "exact", waitProof: "step_and_tool_events",
+      applicationCheckpoint: "form_filled_waiting_authorization", approval: "pending_expired", browserStart: "exact",
+      formFilled: "exact", graphTaskCompleted: "one", settlementReceipt: "none",
+      id: secret, hash: secret, timestamp: secret, error: secret, nested: { content: secret } })
+    expect(result).toEqual({ turn: "parked", root: "waiting", filler: "completed", rootResult: "exact", waitStatus: "waiting",
+      waitDeadlineAtFill: "completed_at_or_after", waitDeadlineNow: "expired", waitTargets: "exact", waitStep: "exact",
+      waitTool: "exact", waitProof: "step_and_tool_events", applicationCheckpoint: "form_filled_waiting_authorization", approval: "pending_expired",
+      browserStart: "exact", formFilled: "exact", graphTaskCompleted: "one", settlementReceipt: "none" })
+    expect(JSON.stringify(result)).not.toContain(secret)
+    expect(Object.keys(result).sort()).toEqual(["approval", "applicationCheckpoint", "browserStart", "formFilled", "filler",
+      "graphTaskCompleted", "root", "rootResult", "settlementReceipt", "turn", "waitDeadlineAtFill", "waitDeadlineNow",
+      "waitProof", "waitStatus", "waitStep", "waitTargets", "waitTool"].sort())
+  })
+
+  it("maps unknown enums and malformed values to unavailable", () => {
+    expect(sanitizeParkedSettledFillTimeoutEvidence({ turn: "raw-user-value", root: 4, filler: null,
+      waitStatus: "raw-status", waitDeadlineAtFill: "2030-01-01T00:00:00Z", approval: { message: "private" } }))
+      .toMatchObject({ turn: "unavailable", root: "unavailable", filler: "unavailable", waitStatus: "unavailable",
+        waitDeadlineAtFill: "unavailable", approval: "unavailable", settlementReceipt: "unavailable" })
+  })
+})
 
 describe("ApplicationTask full-loop stage trace parser", () => {
   it.each(APPLICATION_FILL_STALE_GATES)("accepts the sanitized %s category", staleGate => {
@@ -3389,7 +3472,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   type ParkedTaskTimeoutRow = Readonly<{ id: string; rootTaskId: string | null; sessionId: string; turnId: string | null; parentTaskId: string | null
     role: string; taskType: string; depth: number; attemptCount: number; status: string; leaseOwner: string | null
     leaseExpiresAt: Date | null; interruptRequestedAt: Date | null; completedAt: Date | null; closedAt: Date | null
-    nextAttemptAt: Date | null; failureReason: string | null }>
+    nextAttemptAt: Date | null; failureReason: string | null; result?: unknown }>
   type ParkedFillerTimeoutRow = Pick<ParkedTaskTimeoutRow, "id" | "attemptCount" | "taskType" | "status" | "completedAt"
     | "leaseOwner" | "leaseExpiresAt" | "interruptRequestedAt" | "closedAt" | "nextAttemptAt" | "failureReason">
   const parkedEvidenceStatus = (status: string): ParkedEvidenceState => {
@@ -3453,27 +3536,160 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       filler: classifyParkedFillerEvidence(fillers, fill) }
   }
 
-  async function readParkedSettledFillTimeoutEvidence(fill: ReviewedFillWitness): Promise<ParkedSettledFillTimeoutEvidence> {
+  function countCategory(count: number | null): "none" | "one" | "multiple" | "unavailable" {
+    return count === null || !Number.isSafeInteger(count) || count < 0 ? "unavailable" : count === 0 ? "none" : count === 1 ? "one" : "multiple"
+  }
+  function dateRelation(earlier: Date | null, later: Date | null): "completed_before" | "completed_at_or_after" | "unavailable" {
+    if (!(earlier instanceof Date) || !Number.isFinite(earlier.getTime()) || !(later instanceof Date) || !Number.isFinite(later.getTime())) return "unavailable"
+    return earlier < later ? "completed_before" : "completed_at_or_after"
+  }
+  async function inspectWaitCall(fill: ReviewedFillWitness, rootTaskId: string, wait: Record<string, unknown> | null) {
+    const stepId = typeof wait?.stepId === "string" ? wait.stepId : null
+    if (!wait || typeof wait.id !== "string" || !stepId) {
+      return { step: "missing" as const, tool: "missing" as const, proof: "incomplete" as const }
+    }
+    const { sessionId, fillTurnId, fillerTaskId } = fill
+    const steps = await testDb.agentStep.findMany({ where: { id: stepId, sessionId, turnId: fillTurnId }, take: 2,
+      select: { id: true, sessionId: true, turnId: true, taskId: true, attempt: true, status: true, completedAt: true } })
+    const step = steps[0]
+    const stepExact = steps.length === 1 && step?.id === stepId && step.sessionId === sessionId && step.turnId === fillTurnId
+      && (step.taskId === rootTaskId || step.taskId === null) && step.attempt === 1 && step.status === "waiting_for_tool"
+      && step.completedAt instanceof Date
+    if (!stepExact) return { step: steps.length > 1 ? "ambiguous" as const : steps.length === 0 ? "missing" as const : "mismatch" as const,
+      tool: "missing" as const, proof: "incomplete" as const }
+    const calls = await testDb.agentItem.findMany({ where: { sessionId, turnId: fillTurnId, stepId, type: "tool_call", status: "completed",
+      OR: [{ taskId: rootTaskId }, { taskId: null }] }, take: 8,
+      select: { id: true, taskId: true, content: true } })
+    const candidates = calls.filter(item => {
+      const call = jsonRecord(item.content), input = jsonRecord(call?.input)
+      return (call?.toolName === "agent.wait" || call?.toolName === "wait_subagents")
+        && input?.idempotencyKey === wait.idempotencyKey && typeof call.toolCallId === "string" && call.toolCallId.length > 0
+        && call.errorCode === null
+    })
+    if (candidates.length > 1) return { step: "exact" as const, tool: "ambiguous" as const, proof: "ambiguous" as const }
+    if (candidates.length === 0) return { step: "exact" as const, tool: calls.length > 0 ? "mismatch" as const : "missing" as const,
+      proof: "incomplete" as const }
+    const call = candidates[0]!, content = jsonRecord(call.content)!, callId = content.toolCallId as string
+    const results = await testDb.agentItem.findMany({ where: { sessionId, turnId: fillTurnId, stepId, type: "tool_result", status: "completed",
+        OR: [{ taskId: rootTaskId }, { taskId: null }] }, take: 8,
+        select: { id: true, stepId: true, taskId: true, type: true, status: true, content: true } })
+    const matchingResults = results.filter(result => jsonRecord(result.content)?.toolCallId === callId)
+    if (matchingResults.length > 1) return { step: "exact" as const, tool: "ambiguous" as const, proof: "ambiguous" as const }
+    if (matchingResults.length === 0) return { step: "exact" as const, tool: "missing" as const, proof: "incomplete" as const }
+    const observed = jsonRecord(matchingResults[0]?.content), output = jsonRecord(observed?.output)
+    if (output && Object.hasOwn(output, "$ref")) return { step: "exact" as const, tool: "unavailable" as const, proof: "unavailable" as const }
+    const waitOutputExact = observed?.errorCode === null && output?.waitId === wait.id && output.status === "waiting"
+      && isDeepStrictEqual(output.taskIds, [fillerTaskId]) && isDeepStrictEqual(output.matchedTaskIds, [])
+      && wait.deadlineAt instanceof Date && output.deadlineAt === wait.deadlineAt.toISOString()
+    const events = await testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId, taskId: rootTaskId,
+      type: { in: ["tool_call.completed", "step.completed"] }, correlationId: { in: [callId, step.id] } }, take: 8,
+      select: { id: true, itemId: true, taskId: true, sequence: true, type: true, actor: true, correlationId: true,
+        causationId: true, idempotencyKey: true, payload: true } })
+    const closed = events.filter(event => event.type === "step.completed" && event.correlationId === step.id)
+    const tool = events.filter(event => event.type === "tool_call.completed" && event.correlationId === callId && event.itemId === call.id)
+    if (closed.length > 1 || tool.length > 1) return { step: "exact" as const, tool: "ambiguous" as const, proof: "ambiguous" as const }
+    const close = closed[0], completed = tool[0]
+    const sequenceOrder = typeof close?.sequence === "bigint" && typeof completed?.sequence === "bigint" && completed.sequence < close.sequence
+    const proofPresent = waitOutputExact && !!close && !!completed && sequenceOrder
+      && close.actor === "orchestrator" && close.idempotencyKey === `turn:${fillTurnId}:event:step-completed:${step.id}`
+      && isDeepStrictEqual(close.payload, { stepId: step.id, status: "waiting_for_dependency", toolCallCount: 1, taskId: rootTaskId })
+      && completed.actor === "orchestrator"
+      && completed.idempotencyKey === `turn:${fillTurnId}:event:tool-finished:${callId}`
+    return { step: "exact" as const, tool: waitOutputExact ? "exact" as const : "mismatch" as const,
+      proof: proofPresent ? "step_and_tool_events" as const : "incomplete" as const }
+  }
+
+  async function readParkedSettledFillTimeoutEvidence(fill: ReviewedFillWitness): Promise<ParkedTimeoutEvidence> {
     const { userId, sessionId, fillTurnId } = fill
     const turn = await testDb.agentTurn.findFirst({ where: {
       id: fillTurnId, userId, sessionId, source: "user", executionMode: "canonical_task_graph",
-    }, select: { rootTaskId: true, status: true, leaseOwnerId: true, leaseStartedAt: true, leaseExpiresAt: true,
+    }, select: { rootTaskId: true, status: true, input: true, leaseOwnerId: true, leaseStartedAt: true, leaseExpiresAt: true,
       completedAt: true, finalResponse: true, error: true } })
-    if (!turn) return classifyParkedSettledFillTimeoutEvidence(null, null, null, fill, null)
-    if (!turn.rootTaskId) return classifyParkedSettledFillTimeoutEvidence(turn, null, null, fill, null)
+    if (!turn) return sanitizeParkedSettledFillTimeoutEvidence({ ...classifyParkedSettledFillTimeoutEvidence(null, null, null, fill, null) })
+    if (!turn.rootTaskId) return sanitizeParkedSettledFillTimeoutEvidence({ ...classifyParkedSettledFillTimeoutEvidence(turn, null, null, fill, null) })
     const rootTaskId = turn.rootTaskId
     const [root, fillers] = await Promise.all([
       testDb.subAgentTask.findFirst({ where: {
         id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId, session: { userId }, parentTaskId: null,
       }, select: { id: true, rootTaskId: true, sessionId: true, turnId: true, parentTaskId: true, role: true, taskType: true,
         depth: true, attemptCount: true, status: true, leaseOwner: true, leaseExpiresAt: true, interruptRequestedAt: true,
-        completedAt: true, closedAt: true, nextAttemptAt: true, failureReason: true } }),
+        completedAt: true, closedAt: true, nextAttemptAt: true, failureReason: true, result: true } }),
       testDb.subAgentTask.findMany({ where: {
         sessionId, turnId: fillTurnId, rootTaskId, parentTaskId: rootTaskId, role: "application_filler",
       }, take: 2, select: { id: true, attemptCount: true, taskType: true, status: true, completedAt: true,
         leaseOwner: true, leaseExpiresAt: true, interruptRequestedAt: true, closedAt: true, nextAttemptAt: true, failureReason: true } }),
     ])
-    return classifyParkedSettledFillTimeoutEvidence(turn, root, fillers, fill, rootTaskId)
+    const base = classifyParkedSettledFillTimeoutEvidence(turn, root, fillers, fill, rootTaskId)
+    if (!root || fillers.length !== 1) return sanitizeParkedSettledFillTimeoutEvidence({ ...base,
+      rootResult: root ? "mismatch" : "missing", waitStatus: fillers.length > 1 ? "ambiguous" : "missing",
+      waitTargets: "unavailable", waitStep: "unavailable", waitTool: "unavailable", waitProof: "unavailable",
+      applicationCheckpoint: "unavailable", approval: "unavailable", browserStart: "unavailable", formFilled: "unavailable",
+      graphTaskCompleted: "unavailable", settlementReceipt: "unavailable" })
+
+    const rootResult = jsonRecord(root.result), waitId = rootResult?.waitId
+    const rootResultExact = !!rootResult && Object.keys(rootResult).sort().join(",") === "finalItemId,status,stepCount,toolCallCount,waitId"
+      && rootResult.status === "waiting_for_dependency" && rootResult.finalItemId === null
+      && typeof waitId === "string" && waitId.length > 0 && Number.isSafeInteger(rootResult.stepCount) && Number(rootResult.stepCount) > 0
+      && Number.isSafeInteger(rootResult.toolCallCount) && Number(rootResult.toolCallCount) > 0
+    const [waits, apps, approvals, browserRows, filledRows, graphRows, receipts] = await Promise.all([
+      testDb.agentWaitCondition.findMany({ where: { userId, sessionId, turnId: fillTurnId, parentTaskId: rootTaskId }, take: 2,
+        select: { id: true, stepId: true, status: true, idempotencyKey: true, targetTaskIds: true, matchedTaskIds: true, result: true,
+          createdAt: true, deadlineAt: true, suspendedAt: true, resolvedAt: true, consumedAt: true } }),
+      testDb.applicationTask.findMany({ where: { id: fill.applicationTaskId, userId, sessionId, fillTurnId, jobId: fill.jobId }, take: 2,
+        select: { status: true, checkpoint: true } }),
+      testDb.agentApproval.findMany({ where: { id: fill.approvalId, userId, sessionId, turnId: fillTurnId,
+        taskId: fill.applicationTaskId, jobId: fill.jobId, type: "submit_application" }, take: 2,
+        select: { status: true, expiresAt: true, consumedAt: true } }),
+      testDb.applicationTaskEvent.findMany({ where: { taskId: fill.applicationTaskId, type: "reviewed_application_fill_browser_started" }, take: 2,
+        select: { actor: true, data: true } }),
+      testDb.applicationTaskEvent.findMany({ where: { taskId: fill.applicationTaskId, type: "form_filled" }, take: 2,
+        select: { actor: true, data: true } }),
+      testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId, taskId: fill.fillerTaskId, type: "task.completed" }, take: 2,
+        select: { id: true } }),
+      testDb.applicationTaskEvent.findMany({ where: { taskId: fill.applicationTaskId, type: "reviewed_fill_dependency_wait_consumed" }, take: 2,
+        select: { id: true } }),
+    ])
+    const wait = waits.length === 1 && waits[0]?.id === waitId ? waits[0] : null
+    const filler = fillers[0]!
+    const waitStatus = waits.length > 1 ? "ambiguous" : !wait ? waits.length === 0 ? "missing" : "other"
+      : wait.status === "waiting" ? "waiting" : wait.status === "ready" ? "ready" : wait.status === "timed_out" ? "timed_out" : "other"
+    const waitTargets = waits.length > 1 ? "ambiguous" : !wait ? waits.length === 0 ? "missing" : "unavailable"
+      : isDeepStrictEqual(wait.targetTaskIds, [fill.fillerTaskId])
+        && (wait.status === "waiting" ? isDeepStrictEqual(wait.matchedTaskIds, [])
+          : wait.status === "ready" && isDeepStrictEqual(wait.matchedTaskIds, [fill.fillerTaskId])) ? "exact" : "mismatch"
+    const waitDeadlineAtFill = dateRelation(filler.completedAt, wait?.deadlineAt ?? null)
+    const waitDeadlineNow = wait?.deadlineAt instanceof Date ? wait.deadlineAt.getTime() > Date.now() ? "live" : "expired" : "unavailable"
+    const invocation = await inspectWaitCall(fill, rootTaskId, wait)
+    const app = apps[0], approval = approvals[0]
+    const appCheckpoint = apps.length > 1 ? "ambiguous" : !app ? "missing"
+      : app.status === "waiting_for_authorization" && app.checkpoint === "form_filled" ? "form_filled_waiting_authorization"
+        : app.status === "filling" && app.checkpoint === "submission_authorized" ? "submission_authorized" : "other"
+    const approvalExpired = approval?.expiresAt instanceof Date && approval.expiresAt.getTime() <= Date.now()
+    const approvalState = approvals.length > 1 ? "ambiguous" : !approval ? "missing" : approval.consumedAt !== null ? "consumed"
+      : approval.status === "pending" ? approvalExpired ? "pending_expired" : "pending_live"
+        : approval.status === "approved" ? approvalExpired ? "approved_expired" : "approved_live" : "other"
+    const turnInput = jsonRecord(turn.input), sourceMarker = jsonRecord(turnInput?.reviewedApplicationMaterialSource)
+    const sourceTurnId = sourceMarker?.schemaVersion === REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA
+      && typeof sourceMarker.sourceTurnId === "string" && sourceMarker.sourceTurnId.trim() === sourceMarker.sourceTurnId
+      ? sourceMarker.sourceTurnId : null
+    const browser = browserRows[0], parsedBrowser = browserRows.length === 1 ? parseReviewedApplicationFillBrowserStartEvent(browser?.data) : null
+    const browserStart = browserRows.length > 1 ? "ambiguous" : !browser ? "missing" : browser.actor === "worker" && parsedBrowser
+      && parsedBrowser.userId === userId && parsedBrowser.sessionId === sessionId && parsedBrowser.fillTurnId === fillTurnId
+      && parsedBrowser.applicationTaskId === fill.applicationTaskId && parsedBrowser.jobId === fill.jobId
+      && parsedBrowser.fillerTaskId === fill.fillerTaskId && parsedBrowser.attemptCount === fill.fillerAttemptCount
+      && sourceTurnId !== null && parsedBrowser.proof.sourceTurnId === sourceTurnId ? "exact" : "mismatch"
+    const filled = filledRows[0]
+    const formFilled = filledRows.length > 1 ? "ambiguous" : !filled ? "missing" : filled.actor === "worker"
+      && isDeepStrictEqual(filled.data, { turnId: fillTurnId }) ? "exact" : "mismatch"
+    const settlementProof = rootResultExact && wait ? await readOriginalFillDependency(fill, rootTaskId, {
+      waitId: wait.id, stepCount: Number(rootResult.stepCount), toolCallCount: Number(rootResult.toolCallCount) }) : null
+    const settlementReceipt = receipts.length > 1 ? "multiple" : !receipts.length ? "none"
+      : settlementProof ? "exact_atomic" : "present_unverified"
+    return sanitizeParkedSettledFillTimeoutEvidence({ ...base,
+      rootResult: rootResultExact ? "exact" : "mismatch", waitStatus, waitDeadlineAtFill, waitDeadlineNow, waitTargets,
+      waitStep: invocation.step, waitTool: invocation.tool, waitProof: invocation.proof,
+      applicationCheckpoint: appCheckpoint, approval: approvalState, browserStart, formFilled,
+      graphTaskCompleted: countCategory(graphRows.length), settlementReceipt })
   }
 
   async function approveParkedSettledFill(fill: ReviewedFillWitness, revision: number) {
