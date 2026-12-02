@@ -227,6 +227,25 @@ function database(settings: Settings = {}) {
 }
 
 describe("first native Objective start build intent", () => {
+  it("keeps terminal refresh private to the enabled explicit-v3 native store", () => {
+    const options = objectiveHistoryRuntimeOptions({ privateTerminalHistoryMaintenance: "certified-explicit",
+      privateObjectiveHistoryBuildIntent: "explicit-v3", productionFlags: { crossSessionRootTaskHistoryEnabled: true },
+    } as unknown as Parameters<typeof objectiveHistoryRuntimeOptions>[0])
+    const ordinary = { persistTerminalLocator: true, maintainEligibleDirectory: true, maintainExplicitObjectiveDirectory: true }
+    expect(options.terminalLocatorOptions).toEqual(ordinary)
+    expect(options.turnStoreOptions(true)).toMatchObject({ objectiveHistoryBuildIntent: "explicit-v3",
+      terminalLocatorOptions: { ...ordinary, refreshExplicitObjectiveBuild: true } })
+    expect(Object.isFrozen(options.turnStoreOptions(true)?.terminalLocatorOptions)).toBe(true)
+    expect(options.turnStoreOptions(false)?.terminalLocatorOptions).toEqual(ordinary)
+
+    const readerOnly = objectiveHistoryRuntimeOptions({ privateTerminalHistoryMaintenance: "certified-explicit",
+      productionFlags: { crossSessionRootTaskHistoryEnabled: true },
+    } as unknown as Parameters<typeof objectiveHistoryRuntimeOptions>[0])
+    expect(readerOnly.terminalLocatorOptions).toEqual(ordinary)
+    expect(readerOnly.turnStoreOptions(true)?.terminalLocatorOptions).toEqual(ordinary)
+    expect(readerOnly.turnStoreOptions(true)?.objectiveHistoryBuildIntent).toBeUndefined()
+  })
+
   it("does not map an unsupported private mode to either builder", () => {
     const options = objectiveHistoryRuntimeOptions({ privateTerminalHistoryMaintenance: "certified-explicit",
       privateObjectiveHistoryBuildIntent: "unsupported", productionFlags: { crossSessionRootTaskHistoryEnabled: true },

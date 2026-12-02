@@ -10,12 +10,18 @@ import {
 } from "../context/root-task-history-chronology-witness.js"
 import { insertRootTaskHistoryEligibleCandidate } from "../context/root-task-history-eligible-window-insert.js"
 import { prepareRootTaskHistoryEligibleTerminalMaintenance } from "../context/root-task-history-eligible-terminal-maintenance.js"
+import {
+  prepareExplicitObjectiveTerminalBuildRefresh, stageExplicitObjectiveTerminalBuildRefresh,
+} from "./explicit-objective-terminal-build-refresh.js"
 import { prepareSuccessfulRootTerminalMaintenance, persistSuccessfulRootTerminalHistory, type TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 
 vi.mock("../context/objective-history-projection.js", () => ({ updateRootObjectiveHistoryProjection: vi.fn() }))
 vi.mock("../context/root-task-history-chronology-locator.js", () => ({ lockLinkedRootTerminalGraph: vi.fn() }))
 vi.mock("../context/root-task-history-eligible-window-insert.js", () => ({ insertRootTaskHistoryEligibleCandidate: vi.fn() }))
 vi.mock("../context/root-task-history-eligible-terminal-maintenance.js", () => ({ prepareRootTaskHistoryEligibleTerminalMaintenance: vi.fn() }))
+vi.mock("./explicit-objective-terminal-build-refresh.js", () => ({
+  prepareExplicitObjectiveTerminalBuildRefresh: vi.fn(), stageExplicitObjectiveTerminalBuildRefresh: vi.fn(),
+}))
 vi.mock("../context/root-task-history-chronology-witness.js", () => ({
   appendRootTaskHistoryChronologyWitness: vi.fn(),
   readRootTaskHistoryChronologyWitness: vi.fn(),
@@ -30,12 +36,15 @@ const optIn = { persistTerminalLocator: true } as const
 const dualWriteOptIn = { persistTerminalLocator: true, persistEligibleCandidate: true } as const
 const terminalMaintenanceOptIn = { persistTerminalLocator: true, maintainEligibleDirectory: true } as const
 const explicitOptIn = { ...terminalMaintenanceOptIn, maintainExplicitObjectiveDirectory: true } as const
+const explicitBuildOptIn = { ...explicitOptIn, refreshExplicitObjectiveBuild: true } as const
 const project = vi.mocked(updateRootObjectiveHistoryProjection)
 const lockGraph = vi.mocked(lockLinkedRootTerminalGraph)
 const readWitness = vi.mocked(readRootTaskHistoryChronologyWitness)
 const appendWitness = vi.mocked(appendRootTaskHistoryChronologyWitness)
 const insertCandidate = vi.mocked(insertRootTaskHistoryEligibleCandidate)
 const prepareMaintenance = vi.mocked(prepareRootTaskHistoryEligibleTerminalMaintenance)
+const prepareBuildRefresh = vi.mocked(prepareExplicitObjectiveTerminalBuildRefresh)
+const stageBuildRefresh = vi.mocked(stageExplicitObjectiveTerminalBuildRefresh)
 const maintainTerminal = vi.fn(async () => ({ status: "ineligible" as const }))
 const preparedTerminal = { status: "prepared" as const, maintain: maintainTerminal }
 
@@ -45,6 +54,8 @@ beforeEach(() => {
   insertCandidate.mockResolvedValue({ status: "inserted" })
   prepareMaintenance.mockResolvedValue(preparedTerminal)
   maintainTerminal.mockResolvedValue({ status: "ineligible" })
+  prepareBuildRefresh.mockResolvedValue({} as never)
+  stageBuildRefresh.mockResolvedValue(true)
 })
 
 describe("successful Root terminal history", () => {
@@ -93,6 +104,37 @@ describe("successful Root terminal history", () => {
     const invalid = { ...terminalMaintenanceOptIn, persistEligibleCandidate: true } as unknown as TerminalLocatorOptIn
     await expect(prepareSuccessfulRootTerminalMaintenance(client, scope, lock, invalid)).rejects.toMatchObject({ code: "persistence_conflict" })
     expect(prepareMaintenance).toHaveBeenCalledOnce()
+  })
+
+  it("refreshes only after a fresh successful terminal maintenance invalidates v3 coverage", async () => {
+    const refresh = Object.freeze({}) as never
+    const maintainV2 = vi.fn(async () => ({ status: "maintained" as const, projection: "exact" as const }))
+    const invalidV3 = { status: "invalidated", reason: "coverage_unavailable", generation: "12" } as const
+    const maintainV3 = vi.fn(async () => invalidV3)
+    prepareBuildRefresh.mockResolvedValueOnce(refresh)
+    prepareMaintenance.mockResolvedValueOnce({ status: "prepared", maintain: maintainV2 })
+      .mockResolvedValueOnce({ status: "prepared", maintain: maintainV3 })
+    const prepared = await prepareSuccessfulRootTerminalMaintenance(client, scope, lock, explicitBuildOptIn, true)
+    lockGraph.mockResolvedValue(true)
+    await expect(persistSuccessfulRootTerminalHistory(client, scope, completed, lock, false, explicitBuildOptIn, prepared)).resolves.toBe(true)
+
+    expect(prepareBuildRefresh).toHaveBeenCalledExactlyOnceWith(client, scope, lock)
+    expect(appendWitness.mock.invocationCallOrder[0]).toBeLessThan(maintainV2.mock.invocationCallOrder[0]!)
+    expect(maintainV2.mock.invocationCallOrder[0]).toBeLessThan(maintainV3.mock.invocationCallOrder[0]!)
+    expect(maintainV3.mock.invocationCallOrder[0]).toBeLessThan(stageBuildRefresh.mock.invocationCallOrder[0]!)
+    expect(stageBuildRefresh).toHaveBeenCalledExactlyOnceWith(client, scope, lock, refresh, invalidV3)
+  })
+
+  it("keeps reader-only and non-success maintenance out of the refresh path", async () => {
+    const prepared = await prepareSuccessfulRootTerminalMaintenance(client, scope, lock, explicitBuildOptIn)
+    if (prepared?.status !== "prepared") throw new Error("Missing explicit preparation")
+    await prepared.maintain()
+    await prepared.maintainWithoutFreshWitness?.("unavailable")
+    expect(prepareBuildRefresh).not.toHaveBeenCalled()
+    expect(stageBuildRefresh).not.toHaveBeenCalled()
+
+    await prepareSuccessfulRootTerminalMaintenance(client, scope, lock, explicitOptIn, true)
+    expect(prepareBuildRefresh).not.toHaveBeenCalled()
   })
 
   it("preadmits v2 then v3 and joins their writes only after the same-client witness", async () => {
@@ -162,8 +204,11 @@ describe("successful Root terminal history", () => {
     readWitness.mockResolvedValue(undefined)
     await expect(persistSuccessfulRootTerminalHistory(client, scope, completed, lock, true, terminalMaintenanceOptIn, preparedTerminal)).resolves.toBe(true)
     await expect(persistSuccessfulRootTerminalHistory(client, scope, undefined, lock, false, terminalMaintenanceOptIn, preparedTerminal)).resolves.toBe(false)
+    const explicit = await prepareSuccessfulRootTerminalMaintenance(client, scope, lock, explicitBuildOptIn, true)
+    await expect(persistSuccessfulRootTerminalHistory(client, scope, completed, lock, true, explicitBuildOptIn, explicit)).resolves.toBe(true)
     expect(maintainTerminal).not.toHaveBeenCalled()
     expect(appendWitness).not.toHaveBeenCalled()
+    expect(stageBuildRefresh).not.toHaveBeenCalled()
   })
 
   it("propagates maintenance failure so the canonical transaction rolls back", async () => {

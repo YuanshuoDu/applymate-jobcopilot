@@ -24,6 +24,20 @@ const { eligibleCandidateWriteMock } = vi.hoisted(() => ({ eligibleCandidateWrit
 const { terminalMaintenancePrepareMock, terminalMaintenanceRunMock } = vi.hoisted(() => ({
   terminalMaintenancePrepareMock: vi.fn(), terminalMaintenanceRunMock: vi.fn(),
 }))
+const { terminalHistoryPrepareCallMock, terminalBuildRefreshPrepareMock, terminalBuildRefreshStageMock } = vi.hoisted(() => ({
+  terminalHistoryPrepareCallMock: vi.fn(), terminalBuildRefreshPrepareMock: vi.fn(), terminalBuildRefreshStageMock: vi.fn(),
+}))
+vi.mock("./turn-engine-terminal-history.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("./turn-engine-terminal-history.js")>()
+  return { ...actual, prepareSuccessfulRootTerminalMaintenance: (...args: Parameters<typeof actual.prepareSuccessfulRootTerminalMaintenance>) => {
+    terminalHistoryPrepareCallMock(...args)
+    return actual.prepareSuccessfulRootTerminalMaintenance(...args)
+  } }
+})
+vi.mock("./explicit-objective-terminal-build-refresh.js", () => ({
+  prepareExplicitObjectiveTerminalBuildRefresh: (...args: unknown[]) => terminalBuildRefreshPrepareMock(...args),
+  stageExplicitObjectiveTerminalBuildRefresh: (...args: unknown[]) => terminalBuildRefreshStageMock(...args),
+}))
 vi.mock("../subagents/steering-reconciliation-read.js", async importOriginal => ({
   ...await importOriginal<typeof import("../subagents/steering-reconciliation-read.js")>(),
   readSteeringReconciliationStateForTerminal: (...args: unknown[]) => terminalSteeringReadMock(...args),
@@ -36,6 +50,9 @@ vi.mock("../context/root-task-history-eligible-terminal-maintenance.js", () => (
   prepareRootTaskHistoryEligibleTerminalMaintenance: (...args: unknown[]) => terminalMaintenancePrepareMock(...args),
 }))
 beforeEach(() => {
+  terminalHistoryPrepareCallMock.mockReset()
+  terminalBuildRefreshPrepareMock.mockReset().mockResolvedValue({})
+  terminalBuildRefreshStageMock.mockReset().mockResolvedValue(true)
   updateRootObjectiveHistoryProjectionMock.mockReset().mockResolvedValue(true)
   eligibleCandidateWriteMock.mockReset().mockResolvedValue({ status: "inserted" })
   terminalMaintenanceRunMock.mockReset().mockResolvedValue({ status: "invalidated", reason: "source_incompatible", generation: "2" })
@@ -60,6 +77,7 @@ type Call = { sql: string; values?: readonly unknown[] }
 const locatorOptIn = { persistTerminalLocator: true } as const
 const dualWriteOptIn = { persistTerminalLocator: true, persistEligibleCandidate: true } as const
 const terminalMaintenanceOptIn = { persistTerminalLocator: true, maintainEligibleDirectory: true } as const
+const explicitBuildOptIn = { ...terminalMaintenanceOptIn, maintainExplicitObjectiveDirectory: true, refreshExplicitObjectiveBuild: true } as const
 const terminalGraphId = taskGraphItemId(owner.rootTaskId)
 const terminalXid8 = "9007199254740993"
 const touchesTerminalLocator = ({ sql }: Call) => /SELECT graph\."id"|terminalWitnessXid8/.test(sql)
@@ -335,6 +353,32 @@ describe("atomic Turn terminal commit", () => {
     expect(terminalMaintenanceRunMock.mock.invocationCallOrder[0]).toBeGreaterThan(fake.client.query.mock.invocationCallOrder[locatorWrite]!)
     expect(eligibleCandidateWriteMock).not.toHaveBeenCalled()
     expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("enables the v3 build refresh only through the fresh successful terminal commit", async () => {
+    const fake = makePool([], undefined, { linkedGraph: true, locatorColumns: true })
+    terminalMaintenanceRunMock.mockReset().mockResolvedValueOnce({ status: "maintained", projection: "exact" })
+      .mockResolvedValueOnce({ status: "invalidated", reason: "coverage_unavailable", generation: "12" })
+    await expect(commitTurnTerminal(fake.pool, input, undefined, explicitBuildOptIn)).resolves.toMatchObject({ status: "completed" })
+    expect(terminalHistoryPrepareCallMock).toHaveBeenCalledOnce()
+    expect(terminalHistoryPrepareCallMock.mock.calls[0]?.[3]).toBe(explicitBuildOptIn)
+    expect(terminalHistoryPrepareCallMock.mock.calls[0]?.[4]).toBe(true)
+    expect(terminalBuildRefreshPrepareMock).toHaveBeenCalledOnce()
+    expect(terminalBuildRefreshPrepareMock.mock.calls[0]?.[0]).toBe(fake.client)
+    expect(terminalBuildRefreshStageMock).toHaveBeenCalledOnce()
+    expect(terminalBuildRefreshStageMock.mock.calls[0]?.[4]).toEqual({ status: "invalidated", reason: "coverage_unavailable", generation: "12" })
+    expect(terminalBuildRefreshStageMock.mock.invocationCallOrder[0]).toBeGreaterThan(terminalMaintenanceRunMock.mock.invocationCallOrder[1]!)
+  })
+
+  it("rolls back a fresh completion when the generation refresh intent cannot be confirmed", async () => {
+    const fake = makePool([], undefined, { linkedGraph: true, locatorColumns: true })
+    const failure = new Error("refresh intent readback failed")
+    terminalMaintenanceRunMock.mockReset().mockResolvedValueOnce({ status: "maintained", projection: "exact" })
+      .mockResolvedValueOnce({ status: "invalidated", reason: "coverage_unavailable", generation: "12" })
+    terminalBuildRefreshStageMock.mockRejectedValueOnce(failure)
+    await expect(commitTurnTerminal(fake.pool, input, undefined, explicitBuildOptIn)).rejects.toBe(failure)
+    expect(fake.calls.some(({ sql }) => sql === "ROLLBACK")).toBe(true)
+    expect(fake.calls.some(({ sql }) => sql === "COMMIT")).toBe(false)
   })
 
   it("maintains a new raw witness even when no linked graph locator was written", async () => {

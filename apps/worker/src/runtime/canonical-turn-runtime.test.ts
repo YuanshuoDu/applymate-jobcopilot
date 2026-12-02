@@ -925,7 +925,14 @@ describe("createCanonicalTurnRuntime", () => {
       expect(nativeStore).toHaveBeenCalledOnce()
       const options = nativeStore.mock.calls[0]?.[2]
       expect(options?.objectiveHistoryBuildIntent).toBe(expected)
-      expect(options?.terminalLocatorOptions).toBe(runtime.terminalLocatorOptions)
+      if (expected === "explicit-v3") {
+        expect(runtime.terminalLocatorOptions).toEqual({ persistTerminalLocator: true, maintainEligibleDirectory: true,
+          maintainExplicitObjectiveDirectory: true })
+        expect(options?.terminalLocatorOptions).toEqual({ ...runtime.terminalLocatorOptions, refreshExplicitObjectiveBuild: true })
+        expect(Object.isFrozen(options?.terminalLocatorOptions)).toBe(true)
+      } else {
+        expect(options?.terminalLocatorOptions).toBe(runtime.terminalLocatorOptions)
+      }
       expect(buildContext).toHaveBeenCalledWith(expect.objectContaining({
         certifiedObjectiveSnapshot: mode === "certified-explicit" ? mode : mode === "certified",
       }))
