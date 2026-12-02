@@ -113,12 +113,13 @@ describe("production Worker runtime composition", () => {
       turnBoundaryCompactionEnabled: false,
     }
     const fixture = dependencies()
+    const rootTaskHistoryOwnerBuild = { nominationPool: { connect: vi.fn() } }
     await startProductionWorkerRuntime({
       pool: fixture.pool, workerId: "worker_owner_build_fixture", productionFlags: flags,
-      startAgentRunWorker: vi.fn(), rootTaskHistoryOwnerBuild: true,
+      startAgentRunWorker: vi.fn(), rootTaskHistoryOwnerBuild,
     }, fixture.resolvedDependencies)
 
-    expect(fixture.registeredOptions).toEqual({ rootTaskHistoryOwnerBuild: true })
+    expect(fixture.registeredOptions).toEqual({ rootTaskHistoryOwnerBuild })
     expect(fixture.resolvedDependencies.createCanonicalTurnRuntime).toHaveBeenCalledWith(
       fixture.pool, expect.objectContaining({ productionFlags: flags }),
     )
