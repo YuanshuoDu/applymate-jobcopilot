@@ -5,6 +5,25 @@ import { canonicalJson, readAgentSelectedJobMaterial, type AgentSelectedJobQuery
 
 import { hashArtifactContent } from "../artifacts/hash"
 
+export const reviewedSubmitBaseArtifactSelect = {
+  id: true,
+  userId: true,
+  jobId: true,
+  artifactType: true,
+  lifecycle: true,
+  baseId: true,
+  baseHash: true,
+  hash: true,
+  version: true,
+  previousHash: true,
+  constraintHash: true,
+  provenanceRefs: true,
+  evidenceRefs: true,
+  content: true,
+} satisfies Prisma.AgentArtifactSelect
+
+export type ReviewedSubmitBaseArtifact = Prisma.AgentArtifactGetPayload<{ select: typeof reviewedSubmitBaseArtifactSelect }>
+
 /** Revalidates the immutable reviewed draft and its current owner-scoped selected-job source. */
 export async function currentReviewedSource(
   tx: Prisma.TransactionClient, userId: string, sessionId: string, proof: ReviewedApplicationMaterialProof,
