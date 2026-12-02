@@ -212,7 +212,8 @@ function parseStoredPayload(value: unknown, expected: RootTaskHistoryObjectiveSn
         if (rawLesson === null) { lessons.push(null); continue }
         const parsed = parseRootTaskHistoryNodeLesson(rawLesson, role(nodes[index]!.templateId), nodes[index]!.status)
         const safe = parsed && sanitizeRootTaskHistoryNodeLessonForCrossSession(parsed)
-        if (!safe || JSON.stringify(safe) !== JSON.stringify(rawLesson)) return null
+        // Use the encoder's canonical key order for both lesson values.
+        if (!safe || JSON.stringify(toRepositoryJson(safe)) !== JSON.stringify(toRepositoryJson(rawLesson))) return null
         lessons.push(safe)
       }
     }
