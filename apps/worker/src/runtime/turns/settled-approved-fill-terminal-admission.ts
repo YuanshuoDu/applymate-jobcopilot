@@ -19,8 +19,16 @@ type Row = Record<string, unknown>
 const descriptorBrand: unique symbol = Symbol("SettledApprovedFillTerminalAdmission")
 export type SettledApprovedFillTerminalAdmission = Readonly<{ [descriptorBrand]: true }>
 type ApprovalInspector = Readonly<{ inspectSubmissionInTransaction(client: PoolClient, id: string, expected: ApplicationSubmitIdentity, now?: Date): Promise<AgentApproval | null> }>
+const NOMINATED_PROOF_KEYS = ["applicationTaskId", "jobId", "fillerTaskId", "fillerAttemptCount", "sourceTurnId", "sourceGraphRevision",
+  "sourceRootTaskId", "writerTaskId", "reviewerTaskId", "reviewerToolCallId", "reviewHash", "reviewedArtifactId", "reviewedArtifactVersion",
+  "reviewedContentHash", "sourceDigest", "artifactHash", "approvalId", "approvalRevision", "approvalScopeHash", "approvalConsumedAt",
+  "materialHash", "answersHash", "workerTaskId", "outboxId", "outboxPublishedAt", "queuedEventId"] as const satisfies readonly (keyof ApprovedFillSettledTerminalProof)[]
+const NOMINATION_KEYS = ["schemaVersion", ...NOMINATED_PROOF_KEYS].sort()
+export type SettledApprovedFillTerminalNomination = Readonly<{
+  schemaVersion: "agent-harness.v2.approved-fill-terminal-nomination.v1"
+} & Pick<ApprovedFillSettledTerminalProof, typeof NOMINATED_PROOF_KEYS[number]>>
 type Input = Readonly<{
-  proof: ApprovedFillSettledTerminalProof; lease: TurnLease; rootTaskId: string; approvals: ApprovalInspector
+  nomination: SettledApprovedFillTerminalNomination; lease: TurnLease; rootTaskId: string; approvals: ApprovalInspector
   ordinal: number; inputThroughSequence: bigint; stepCount: number; toolCallCount: number; usage: TurnUsage
 }>
 type Data = Input & Readonly<{ stepId: string; finalItemId: string; response: string; terminal: AtomicTurnCompletionInput }>
@@ -28,21 +36,19 @@ const descriptors = new WeakMap<object, Data>()
 const RESPONSE = "The Worker recorded the application submission as completed."
 const GOAL = "Record the approved application submission outcome."
 const EVIDENCE = "approved-fill-settled-worker-outcome"
-const PROOF_KEYS = `schemaVersion userId sessionId fillTurnId rootTaskId applicationTaskId jobId turnOwnerId turnLeaseVersion turnLeaseStartedAt turnLeaseExpiresAt rootAttemptCount fillerTaskId fillerAttemptCount sourceTurnId sourceGraphRevision sourceRootTaskId writerTaskId reviewerTaskId reviewerToolCallId reviewHash reviewedArtifactId reviewedArtifactVersion reviewedContentHash sourceDigest artifactHash approvalId approvalRevision approvalScopeHash approvalConsumedAt materialHash answersHash workerTaskId outboxId submissionAttemptId outboxPublishedAt queuedEventId executionId startedEventId settledEventId terminalEventId terminalState attemptsMade attempts submittedResponsePresent`.split(" ").sort()
 
-/** Makes an opaque capability only from the exact trusted settled-proof snapshot and original lease. */
+/** Makes an opaque capability from trusted prior coordinates and the original exact lease. */
 export function createSettledApprovedFillTerminalAdmission(input: Input): SettledApprovedFillTerminalAdmission {
-  const { proof, lease } = input
-  if (!validProof(proof) || proof.userId !== lease.userId || proof.sessionId !== lease.sessionId || proof.fillTurnId !== lease.turnId
-    || proof.rootTaskId !== input.rootTaskId || proof.turnOwnerId !== lease.ownerId || proof.turnLeaseVersion !== lease.leaseVersion
-    || proof.turnLeaseStartedAt !== iso(lease.leaseStartedAt) || proof.turnLeaseExpiresAt !== iso(lease.leaseExpiresAt)
-    || !validId(input.rootTaskId) || !validDate(lease.leaseStartedAt) || !validDate(lease.leaseExpiresAt)
+  const { nomination, lease } = input
+  if (!validNomination(nomination) || !validId(input.rootTaskId) || !validDate(lease.leaseStartedAt) || !validDate(lease.leaseExpiresAt)
+    || lease.leaseExpiresAt <= lease.leaseStartedAt || ![lease.userId, lease.sessionId, lease.turnId, lease.ownerId].every(validId)
+    || !Number.isSafeInteger(lease.leaseVersion) || lease.leaseVersion < 1
     || !Number.isSafeInteger(input.ordinal) || input.ordinal < 1 || typeof input.inputThroughSequence !== "bigint" || input.inputThroughSequence < 0n
     || !Number.isSafeInteger(input.stepCount) || input.stepCount < 0 || !Number.isSafeInteger(input.toolCallCount) || input.toolCallCount < 0
     || !validUsage(input.usage) || typeof input.approvals?.inspectSubmissionInTransaction !== "function") throw conflict()
   const stepCount = input.stepCount + 1
   if (!Number.isSafeInteger(stepCount)) throw conflict()
-  const stepId = settledStepId(lease, proof, input.ordinal)
+  const stepId = settledStepId(lease, input.rootTaskId, nomination, input.ordinal)
   const finalItemId = `turn:${lease.turnId}:item:final:${stepId}`
   const verification = verifyCandidateFinal({ goal: GOAL, candidate: { text: RESPONSE, finishReason: "stop", evidenceRefs: [EVIDENCE] },
     evidence: [{ id: EVIDENCE, status: "verified" }] })
@@ -53,10 +59,10 @@ export function createSettledApprovedFillTerminalAdmission(input: Input): Settle
     usage: input.usage, finalContent: toRepositoryJson({ text: RESPONSE, final: toRepositoryJson(final) }) }
   deepFreeze(terminal.finalContent)
   const approvals = Object.freeze({ inspectSubmissionInTransaction: input.approvals.inspectSubmissionInTransaction.bind(input.approvals) })
-  const frozenLease = Object.freeze({ ...lease }), frozenProof = Object.freeze({ ...proof }), frozenUsage = Object.freeze({ ...input.usage })
+  const frozenLease = Object.freeze({ ...lease }), frozenNomination = Object.freeze({ ...nomination }), frozenUsage = Object.freeze({ ...input.usage })
   const frozenTerminal = Object.freeze({ ...terminal, usage: frozenUsage })
   const descriptor = Object.freeze({ [descriptorBrand]: true as const })
-  descriptors.set(descriptor, Object.freeze({ ...input, lease: frozenLease, approvals, proof: frozenProof, usage: frozenUsage,
+  descriptors.set(descriptor, Object.freeze({ ...input, lease: frozenLease, approvals, nomination: frozenNomination, usage: frozenUsage,
     stepId, finalItemId, response: serializeFinalResponse(final), terminal: frozenTerminal }))
   return descriptor
 }
@@ -78,8 +84,14 @@ export function settledApprovedFillTerminalInputMatches(value: unknown, terminal
     && sameJson(data.terminal, core)
 }
 
-export function sameApprovedFillSettledTerminalProof(left: ApprovedFillSettledTerminalProof, right: ApprovedFillSettledTerminalProof): boolean {
-  try { return validProof(left) && validProof(right) && canonicalJson(left) === canonicalJson(right) } catch { return false }
+export function matchesSettledApprovedFillTerminalNomination(
+  nomination: SettledApprovedFillTerminalNomination, proof: ApprovedFillSettledTerminalProof, lease: TurnLease, rootTaskId: string,
+): boolean {
+  return validNomination(nomination) && validProof(proof) && proof.userId === lease.userId && proof.sessionId === lease.sessionId
+    && proof.fillTurnId === lease.turnId && proof.rootTaskId === rootTaskId && proof.turnOwnerId === lease.ownerId
+    && proof.turnLeaseVersion === lease.leaseVersion && proof.turnLeaseStartedAt === iso(lease.leaseStartedAt)
+    && proof.turnLeaseExpiresAt === iso(lease.leaseExpiresAt)
+    && NOMINATED_PROOF_KEYS.every(key => nomination[key] === proof[key])
 }
 
 export async function writeSettledApprovedFillTerminalStep(input: Readonly<{
@@ -186,7 +198,7 @@ async function verifyEventOutbox(client: Client, event: TurnEngineEventInput, se
 }
 function validProof(value: unknown): value is ApprovedFillSettledTerminalProof {
   const row = object(value)
-  if (!row || Object.keys(row).sort().join(",") !== PROOF_KEYS.join(",")
+  if (!row || Object.keys(row).sort().join(",") !== proofKeys().join(",")
     || row.schemaVersion !== "agent-harness.v2.approved-fill-settled-terminal-proof.v1" || row.terminalState !== "completed"
     || row.submittedResponsePresent !== true || row.rootAttemptCount !== 1 || !Number.isSafeInteger(row.turnLeaseVersion) || Number(row.turnLeaseVersion) < 1
     || !["fillerAttemptCount","sourceGraphRevision","reviewedArtifactVersion","approvalRevision","attempts"].every(key => Number.isSafeInteger(row[key]) && Number(row[key]) >= 1)
@@ -195,18 +207,31 @@ function validProof(value: unknown): value is ApprovedFillSettledTerminalProof {
   return ["turnLeaseStartedAt","turnLeaseExpiresAt","approvalConsumedAt","outboxPublishedAt"].every(key => canonicalDate(row[key]))
     && new Date(row.turnLeaseStartedAt as string) < new Date(row.turnLeaseExpiresAt as string)
 }
+function validNomination(value: unknown): value is SettledApprovedFillTerminalNomination {
+  const row = object(value)
+  if (!row || Object.keys(row).sort().join(",") !== NOMINATION_KEYS.join(",")
+    || row.schemaVersion !== "agent-harness.v2.approved-fill-terminal-nomination.v1") return false
+  if (!NOMINATED_PROOF_KEYS.filter(key => ID_KEYS.includes(key as string)).every(key => validId(row[key]))
+    || !NOMINATED_PROOF_KEYS.filter(key => HASH_KEYS.includes(key as string)).every(key => typeof row[key] === "string" && /^[a-f0-9]{64}$/.test(row[key] as string))) return false
+  return ["fillerAttemptCount", "sourceGraphRevision", "reviewedArtifactVersion", "approvalRevision"].every(key => Number.isSafeInteger(row[key]) && Number(row[key]) >= 1)
+    && ["approvalConsumedAt", "outboxPublishedAt"].every(key => canonicalDate(row[key]))
+}
+function proofKeys(): string[] { return `schemaVersion userId sessionId fillTurnId rootTaskId applicationTaskId jobId turnOwnerId turnLeaseVersion turnLeaseStartedAt turnLeaseExpiresAt rootAttemptCount fillerTaskId fillerAttemptCount sourceTurnId sourceGraphRevision sourceRootTaskId writerTaskId reviewerTaskId reviewerToolCallId reviewHash reviewedArtifactId reviewedArtifactVersion reviewedContentHash sourceDigest artifactHash approvalId approvalRevision approvalScopeHash approvalConsumedAt materialHash answersHash workerTaskId outboxId submissionAttemptId outboxPublishedAt queuedEventId executionId startedEventId settledEventId terminalEventId terminalState attemptsMade attempts submittedResponsePresent`.split(" ").sort() }
 const ID_KEYS = ["userId","sessionId","fillTurnId","rootTaskId","applicationTaskId","jobId","turnOwnerId","fillerTaskId","sourceTurnId","sourceRootTaskId","writerTaskId","reviewerTaskId","reviewerToolCallId","reviewedArtifactId","approvalId","workerTaskId","outboxId","submissionAttemptId","queuedEventId","executionId","startedEventId","settledEventId","terminalEventId"]
 const HASH_KEYS = ["reviewHash","reviewedContentHash","sourceDigest","artifactHash","approvalScopeHash","materialHash","answersHash"]
-function settledStepId(lease: TurnLease, proof: ApprovedFillSettledTerminalProof, ordinal: number): string {
+function settledStepId(lease: TurnLease, rootTaskId: string, nomination: SettledApprovedFillTerminalNomination, ordinal: number): string {
   const turn = createHash("sha256").update(lease.turnId, "utf8").digest("hex")
-  const evidence = createHash("sha256").update(canonicalJson(proof), "utf8").digest("hex")
+  const identity = { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, ownerId: lease.ownerId,
+    leaseVersion: lease.leaseVersion, leaseStartedAt: iso(lease.leaseStartedAt), leaseExpiresAt: iso(lease.leaseExpiresAt), rootTaskId, nomination, ordinal }
+  const evidence = createHash("sha256").update(canonicalJson(identity), "utf8").digest("hex")
   return `settled-fill:${turn}:${lease.leaseVersion}:${evidence}:${ordinal}`
 }
 function deepFreeze(value: unknown): void {
   if (!value || typeof value !== "object" || Object.isFrozen(value)) return
   for (const child of Object.values(value)) deepFreeze(child)
   Object.freeze(value)
-}function validUsage(value: TurnUsage): boolean { return Number.isSafeInteger(value.inputTokens) && value.inputTokens >= 0
+}
+function validUsage(value: TurnUsage): boolean { return Number.isSafeInteger(value.inputTokens) && value.inputTokens >= 0
   && Number.isSafeInteger(value.outputTokens) && value.outputTokens >= 0 && Number.isFinite(value.estimatedCostUsd) && value.estimatedCostUsd >= 0 }
 function exactJson(value: unknown, expected: string): boolean { try { return canonicalJson(value) === expected } catch { return false } }
 function sameJson(left: unknown, right: unknown): boolean { try { return canonicalJson(left) === canonicalJson(right) } catch { return false } }

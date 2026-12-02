@@ -9,7 +9,8 @@ import type { CanonicalApprovedApplicationSubmitResumeProof } from "../canonical
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
 import { SessionPauseRequestedError, sessionTerminalAdmissionKindFor } from "../session-gate.js"
 import { approvedFillResumeTerminalStepData, createApprovedFillResumeTerminalStepDescriptor } from "./approved-fill-resume-terminal-step.js"
-import { createSettledApprovedFillTerminalAdmission, settledApprovedFillTerminalAdmissionData } from "./settled-approved-fill-terminal-admission.js"
+import { createSettledApprovedFillTerminalAdmission, settledApprovedFillTerminalAdmissionData,
+  type SettledApprovedFillTerminalNomination } from "./settled-approved-fill-terminal-admission.js"
 import type { ApprovedFillSettledTerminalProof } from "./approved-fill-settled-terminal-proof.js"
 import { appendTerminalEvent, withTurnTerminalTransaction } from "./turn-engine-terminal-transaction.js"
 import { applyCompletionRecovery, tagTaskGraphRepairRecovery, TASK_GRAPH_RECOVERY_REVISION } from "./completion-recovery-context.js"
@@ -359,18 +360,23 @@ const submittedIntentProof = { ...approvedProof, state: "submission_authorized" 
 const settledOwner = { ...owner, leaseExpiresAt: storedTurnExpiry }
 const settledLease = { turnId: owner.turnId, sessionId: owner.sessionId, userId: owner.userId, ownerId: owner.ownerId,
   leaseVersion: owner.leaseVersion, leaseStartedAt: now, leaseExpiresAt: storedTurnExpiry }
-const settledProof: ApprovedFillSettledTerminalProof = {
-  schemaVersion: "agent-harness.v2.approved-fill-settled-terminal-proof.v1", userId: owner.userId, sessionId: owner.sessionId,
-  fillTurnId: owner.turnId, rootTaskId: owner.rootTaskId, applicationTaskId: "application-1", jobId: "job-1",
-  turnOwnerId: owner.ownerId, turnLeaseVersion: owner.leaseVersion, turnLeaseStartedAt: now.toISOString(),
-  turnLeaseExpiresAt: storedTurnExpiry.toISOString(), rootAttemptCount: 1, fillerTaskId: "filler-1", fillerAttemptCount: 1,
+const settledNomination: SettledApprovedFillTerminalNomination = {
+  schemaVersion: "agent-harness.v2.approved-fill-terminal-nomination.v1", applicationTaskId: "application-1", jobId: "job-1",
+  fillerTaskId: "filler-1", fillerAttemptCount: 1,
   sourceTurnId: "source-turn-1", sourceGraphRevision: 3, sourceRootTaskId: "source-root-1", writerTaskId: "writer-1",
   reviewerTaskId: "reviewer-1", reviewerToolCallId: "review-call-1", reviewHash: "a".repeat(64),
   reviewedArtifactId: "artifact-1", reviewedArtifactVersion: 2, reviewedContentHash: "b".repeat(64),
   sourceDigest: "c".repeat(64), artifactHash: "d".repeat(64), approvalId: "approval-1", approvalRevision: 5,
   approvalScopeHash: "e".repeat(64), approvalConsumedAt: "2026-09-25T10:00:10.000Z", materialHash: "f".repeat(64),
-  answersHash: "0".repeat(64), workerTaskId: "worker-task-1", outboxId: "outbox-1", submissionAttemptId: "attempt-1",
-  outboxPublishedAt: "2026-09-25T10:00:11.000Z", queuedEventId: "queued-1", executionId: "execution-1",
+  answersHash: "0".repeat(64), workerTaskId: "worker-task-1", outboxId: "outbox-1",
+  outboxPublishedAt: "2026-09-25T10:00:11.000Z", queuedEventId: "queued-1",
+}
+const settledProof: ApprovedFillSettledTerminalProof = {
+  ...settledNomination, schemaVersion: "agent-harness.v2.approved-fill-settled-terminal-proof.v1",
+  userId: owner.userId, sessionId: owner.sessionId, fillTurnId: owner.turnId, rootTaskId: owner.rootTaskId,
+  turnOwnerId: owner.ownerId, turnLeaseVersion: owner.leaseVersion, turnLeaseStartedAt: now.toISOString(),
+  turnLeaseExpiresAt: storedTurnExpiry.toISOString(), rootAttemptCount: 1, submissionAttemptId: "attempt-1",
+  executionId: "execution-1",
   startedEventId: "started-1", settledEventId: "settled-1", terminalEventId: "terminal-1", terminalState: "completed",
   attemptsMade: 1, attempts: 2, submittedResponsePresent: true,
 }
@@ -386,7 +392,7 @@ async function prepareSettledCommit(overrides: { pause?: boolean; rootInterrupte
     return appendRootTaskHistoryChronologyWitness(client, { ...settledOwner, boundary: "turn_start", boundaryEventId: start.id }, lock)
   })
   fake.calls.length = 0
-  const descriptor = createSettledApprovedFillTerminalAdmission({ proof: settledProof, lease: settledLease, rootTaskId: settledOwner.rootTaskId,
+  const descriptor = createSettledApprovedFillTerminalAdmission({ nomination: settledNomination, lease: settledLease, rootTaskId: settledOwner.rootTaskId,
     approvals: { inspectSubmissionInTransaction: vi.fn() }, ordinal: 2, inputThroughSequence: 4n,
     stepCount: 1, toolCallCount: 0, usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 } })
   const data = settledApprovedFillTerminalAdmissionData(descriptor)!
@@ -1251,6 +1257,8 @@ describe("atomic Turn terminal commit", () => {
 describe("settled approved Fill terminal admission", () => {
   it("rebinds the exact idle Root, rereads settlement on the same client, and commits only fixed Worker outcome", async () => {
     const { fake, candidate, options, proof } = await prepareSettledCommit()
+    expect(readSettledProof).not.toHaveBeenCalled()
+    expect(settledApprovedFillTerminalAdmissionData(options.settledApprovedFillAdmission)?.nomination).toEqual(settledNomination)
     readSettledProof.mockImplementation(async (client: unknown, selector: unknown) => {
       expect(client).toBe(fake.client)
       expect(selector).toMatchObject({ lease: settledLease, rootTaskId: settledOwner.rootTaskId,
