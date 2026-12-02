@@ -128,10 +128,10 @@ export async function assertSessionTerminalAdmission(
 }
 
 const APPROVED_FILL_CLOCK = `WITH wall_clock AS MATERIALIZED (SELECT clock_timestamp() AS "at")`
-const IDLE_APPROVED_FILL_ROOT = `session."id"=$1 AND session."userId"=$2 AND turn."id"=$3 AND root."id"=$4
+const idleApprovedFillRoot = (settled: boolean) => `session."id"=$1 AND session."userId"=$2 AND turn."id"=$3 AND root."id"=$4
   AND turn."sessionId"=session."id" AND turn."userId"=session."userId" AND turn."rootTaskId"=root."id"
   AND root."sessionId"=session."id" AND root."turnId"=turn."id" AND root."rootTaskId"=root."id"
-  AND session."status" IN ('running','waiting_for_user') AND ${NO_UNRESOLVED_SESSION_PAUSE}
+  AND session."status" IN ('running','waiting_for_user'${settled ? ",'completed'" : ""}) AND ${NO_UNRESOLVED_SESSION_PAUSE}
   AND turn."source"='user' AND (turn."executionMode"='canonical_task_graph' OR turn."executionMode" IS NULL)
   AND turn."status"='in_progress' AND turn."leaseOwnerId"=$5 AND turn."leaseVersion"=$6 AND turn."leaseExpiresAt" > wall_clock."at"
   AND root."role"='orchestrator' AND root."taskType"='root' AND root."depth"=0 AND root."parentTaskId" IS NULL AND root."attemptCount"=1
@@ -164,7 +164,7 @@ export async function rebindApprovedFillRootForTerminalAdmission(
     `${APPROVED_FILL_CLOCK}
       SELECT root."id", wall_clock."at" AS "checkedAt", root."status", root."leaseOwner", root."leaseExpiresAt"
       FROM wall_clock, "agent_sessions" AS session, "agent_turns" AS turn, "sub_agent_tasks" AS root
-      WHERE ${IDLE_APPROVED_FILL_ROOT} LIMIT 2`, coordinates)
+      WHERE ${idleApprovedFillRoot(false)} LIMIT 2`, coordinates)
   const row = eligible.rows[0]
   if (eligible.rows.length !== 1 || row?.id !== owner.rootTaskId || !(row.checkedAt instanceof Date) || !Number.isFinite(row.checkedAt.getTime())) {
     throw new SessionPauseRequestedError()
@@ -177,7 +177,7 @@ export async function rebindApprovedFillRootForTerminalAdmission(
     UPDATE "sub_agent_tasks" AS root
     SET "status"='running', "leaseOwner"=turn."leaseOwnerId", "leaseExpiresAt"=turn."leaseExpiresAt", "updatedAt"=wall_clock."at"
     FROM wall_clock, "agent_sessions" AS session, "agent_turns" AS turn
-    WHERE ${IDLE_APPROVED_FILL_ROOT}
+    WHERE ${idleApprovedFillRoot(false)}
       AND root."status"=$9 AND root."leaseOwner" IS NOT DISTINCT FROM $10 AND root."leaseExpiresAt" IS NOT DISTINCT FROM $11
       AND turn."revision"=$12
     RETURNING root."id", root."leaseOwner", root."attemptCount"`,
@@ -205,7 +205,7 @@ export async function rebindSettledApprovedFillRootForTerminalAdmission(
   const eligible = await client.query<{ id: string; checkedAt: Date; status: string; leaseOwner: string | null; leaseExpiresAt: Date | null; revision: number }>(
     `${APPROVED_FILL_CLOCK} SELECT root."id",wall_clock."at" AS "checkedAt",root."status",root."leaseOwner",root."leaseExpiresAt",turn."revision"
      FROM wall_clock,"agent_sessions" AS session,"agent_turns" AS turn,"sub_agent_tasks" AS root
-     WHERE ${IDLE_APPROVED_FILL_ROOT} AND turn."leaseStartedAt"=$9 AND turn."leaseExpiresAt"=$10
+      WHERE ${idleApprovedFillRoot(true)} AND turn."leaseStartedAt"=$9 AND turn."leaseExpiresAt"=$10
        AND root."status" IN ('waiting','waiting_for_user') AND root."leaseOwner" IS NULL AND root."leaseExpiresAt" IS NULL LIMIT 2`, coordinates)
   const row = eligible.rows[0]
   if (eligible.rows.length !== 1 || row?.id !== data.rootTaskId || !(row.checkedAt instanceof Date)
@@ -213,7 +213,7 @@ export async function rebindSettledApprovedFillRootForTerminalAdmission(
     || row.leaseOwner !== null || row.leaseExpiresAt !== null) throw new SessionPauseRequestedError()
   const rebound = await client.query<{ id: string; leaseOwner: string; attemptCount: number }>(`${APPROVED_FILL_CLOCK}
     UPDATE "sub_agent_tasks" AS root SET "status"='running',"leaseOwner"=turn."leaseOwnerId","leaseExpiresAt"=turn."leaseExpiresAt","updatedAt"=wall_clock."at"
-    FROM wall_clock,"agent_sessions" AS session,"agent_turns" AS turn WHERE ${IDLE_APPROVED_FILL_ROOT}
+     FROM wall_clock,"agent_sessions" AS session,"agent_turns" AS turn WHERE ${idleApprovedFillRoot(true)}
       AND turn."leaseStartedAt"=$9 AND turn."leaseExpiresAt"=$10 AND root."status"=$11 AND root."leaseOwner" IS NULL
       AND root."leaseExpiresAt" IS NULL AND turn."revision"=$12 RETURNING root."id",root."leaseOwner",root."attemptCount"`,
   [...coordinates, row.status, row.revision])

@@ -364,21 +364,20 @@ const settledNomination: SettledApprovedFillTerminalNomination = {
   schemaVersion: "agent-harness.v2.approved-fill-terminal-nomination.v1", applicationTaskId: "application-1", jobId: "job-1",
   fillerTaskId: "filler-1", fillerAttemptCount: 1,
   sourceTurnId: "source-turn-1", sourceGraphRevision: 3, sourceRootTaskId: "source-root-1", writerTaskId: "writer-1",
-  reviewerTaskId: "reviewer-1", reviewerToolCallId: "review-call-1", reviewHash: "a".repeat(64),
-  reviewedArtifactId: "artifact-1", reviewedArtifactVersion: 2, reviewedContentHash: "b".repeat(64),
-  sourceDigest: "c".repeat(64), artifactHash: "d".repeat(64), approvalId: "approval-1", approvalRevision: 5,
+  reviewerTaskId: "reviewer-1", reviewerToolCallId: "review-call-1", reviewHash: `sha256:${"a".repeat(64)}`,
+  reviewedArtifactId: "artifact-1", reviewedArtifactVersion: 2, reviewedContentHash: `sha256:${"b".repeat(64)}`,
+  sourceDigest: `sha256:${"c".repeat(64)}`, artifactHash: "d".repeat(64), approvalId: "approval-1", approvalRevision: 5,
   approvalScopeHash: "e".repeat(64), approvalConsumedAt: "2026-09-25T10:00:10.000Z", materialHash: "f".repeat(64),
   answersHash: "0".repeat(64), workerTaskId: "worker-task-1", outboxId: "outbox-1",
   outboxPublishedAt: "2026-09-25T10:00:11.000Z", queuedEventId: "queued-1",
+  submissionAttemptId: "attempt-1", executionId: "execution-1", startedEventId: "started-1", settledEventId: "settled-1",
+  terminalEventId: "terminal-1", terminalState: "completed", attemptsMade: 1, attempts: 2,
 }
 const settledProof: ApprovedFillSettledTerminalProof = {
   ...settledNomination, schemaVersion: "agent-harness.v2.approved-fill-settled-terminal-proof.v1",
   userId: owner.userId, sessionId: owner.sessionId, fillTurnId: owner.turnId, rootTaskId: owner.rootTaskId,
   turnOwnerId: owner.ownerId, turnLeaseVersion: owner.leaseVersion, turnLeaseStartedAt: now.toISOString(),
-  turnLeaseExpiresAt: storedTurnExpiry.toISOString(), rootAttemptCount: 1, submissionAttemptId: "attempt-1",
-  executionId: "execution-1",
-  startedEventId: "started-1", settledEventId: "settled-1", terminalEventId: "terminal-1", terminalState: "completed",
-  attemptsMade: 1, attempts: 2, submittedResponsePresent: true,
+  turnLeaseExpiresAt: storedTurnExpiry.toISOString(), rootAttemptCount: 1, submittedResponsePresent: true,
 }
 
 async function prepareSettledCommit(overrides: { pause?: boolean; rootInterrupted?: boolean; approvedFill?: { stop?: boolean } } = {}) {
@@ -1272,6 +1271,7 @@ describe("settled approved Fill terminal admission", () => {
     const proofAt = fake.calls.findIndex(({ sql }) => sql === "SETTLED_PROOF_READ")
     const stepAt = fake.calls.findIndex(({ sql }) => sql.startsWith('INSERT INTO "agent_steps"'))
     expect(rebindAt).toBeGreaterThan(-1)
+    expect(fake.calls[rebindAt]?.sql).toContain(`session."status" IN ('running','waiting_for_user','completed')`)
     expect(rebindAt).toBeLessThan(proofAt)
     expect(proofAt).toBeLessThan(stepAt)
     expect(fake.state.turn.status).toBe("completed")

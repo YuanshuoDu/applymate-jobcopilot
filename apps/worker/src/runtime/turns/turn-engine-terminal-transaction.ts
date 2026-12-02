@@ -12,24 +12,36 @@ export function conflict(resource: string): Error { return Object.assign(new Err
 export async function withTurnTerminalTransaction<T>(
   pool: Pick<pg.Pool, "connect">,
   userId: string,
-  options: Readonly<{ guarded: boolean; reviewedFillSourceFence: boolean }>,
+  options: Readonly<{ guarded: boolean; reviewedFillSourceFence: boolean; requireCommitAcknowledgement?: true }>,
   work: (client: pg.PoolClient) => Promise<T>,
 ): Promise<T> {
   const client = await pool.connect()
+  let disposition: "rollback" | "release" | "discard" = "rollback"
   try {
     await client.query(options.guarded ? "BEGIN ISOLATION LEVEL READ COMMITTED" : "BEGIN")
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", userId])
     // Material writers take the source fence before entering Session scope.
     if (options.reviewedFillSourceFence) await acquireSourceMaterialFence(client, [userId])
     const value = await work(client)
-    await client.query("COMMIT")
+    if (options.requireCommitAcknowledgement) disposition = "discard"
+    const commit = await client.query("COMMIT")
+    if (options.requireCommitAcknowledgement) {
+      const command = commit?.command
+      if (command === "COMMIT" || command === "ROLLBACK") disposition = "release"
+      if (command !== "COMMIT") throw new Error("turn_terminal_commit_unconfirmed")
+    }
     return value
   } catch (error: unknown) {
-    await client.query("ROLLBACK").catch(() => undefined)
+    if (disposition === "rollback") {
+      if (options.requireCommitAcknowledgement) disposition = "discard"
+      const rollback = await client.query("ROLLBACK").catch(() => undefined)
+      if (options.requireCommitAcknowledgement && rollback?.command === "ROLLBACK") disposition = "release"
+    }
     throw error
   } finally {
     revokeSessionTerminalAdmissionsForClient(client)
-    client.release()
+    if (disposition === "discard") client.release(true)
+    else client.release()
   }
 }
 
