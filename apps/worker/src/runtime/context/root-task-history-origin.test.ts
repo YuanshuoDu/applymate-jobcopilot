@@ -10,8 +10,8 @@ const discovery = { kind: "interactive_discovery_shortlist", version: 1 }
 const mode = "canonical_task_graph"
 
 describe("explicit Objective history origin", () => {
-  it.each([{ intent }, { input: { intent } }, { intent, input: { intent } }])(
-    "recognizes only matching canonical native evidence", input => {
+  it.each([{ intent }, { input: { intent } }])(
+    "recognizes canonical native evidence with one intent", input => {
       expect(rootTaskHistoryOrigin("user", input, mode)).toBe('["user","objective_task_graph_execution",1]')
       expect(rootTaskHistoryOrigin("automation", input, mode)).toBeUndefined()
       expect(rootTaskHistoryOrigin("user", input, null)).toBeUndefined()
@@ -22,6 +22,7 @@ describe("explicit Objective history origin", () => {
 
   it.each([
     { intent: { ...intent, extra: true } }, { intent: { ...intent, version: "1" } }, { intent: SELECTED_JOB_BATCH_PREPARATION_INTENT },
+    { intent, input: { intent } }, { intent, input: { intent: null } }, { intent: null, input: { intent } },
     { intent, input: { intent: discovery } }, { intent: discovery, input: { intent } },
     { input: { intent, input: { intent: discovery } } }, { intent, input: null },
     { intent: JSON.stringify(intent) }, { input: JSON.stringify({ intent }) }, JSON.stringify({ intent }),

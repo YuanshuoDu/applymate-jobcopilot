@@ -67,6 +67,7 @@ describe("private Root terminal chronology locator backfill", () => {
     expect(session?.[0]).toContain("FOR UPDATE")
     const predicate = rootTaskHistoryExplicitObjectiveTurnPredicate("$6", "$7")
     expect(query?.[0]).toContain(predicate)
+    expect(query?.[0]).toContain(`((turn."input" ? 'intent') <> COALESCE((turn."input"->'input') ? 'intent', FALSE))`)
     expect(query?.[0].indexOf(predicate)).toBeLessThan(query?.[0].indexOf("ORDER BY") ?? -1)
     expect(query?.[0]).toContain('ORDER BY turn."createdAt" ASC, turn."id" COLLATE "C" ASC LIMIT $5 FOR UPDATE OF turn')
     expect(query?.[1]).toEqual([owner.sessionId, owner.userId, null, null, 2, ...EXPLICIT_OBJECTIVE_TURN_FILTER_VALUES])

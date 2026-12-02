@@ -132,9 +132,12 @@ describe("eligible history source proof", () => {
     expect(mocks.readTerminalReceipt).toHaveBeenCalledWith(fake.client, { ...owner, status: "failed" }, terminalId)
   })
 
-  it("proves an exact explicit Objective in its own closed raw domain without changing the projection schema", async () => {
-    const intent = OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, semanticsVersion = EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
-    const fake = fixture({ input: { ...objective, intent, input: { ...objective, intent } }, executionMode: "canonical_task_graph" })
+  it.each([
+    { ...objective, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT },
+    { input: { ...objective, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } },
+  ])("proves an exact Objective in its own raw domain with one persisted intent", async input => {
+    const semanticsVersion = EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+    const fake = fixture({ input, executionMode: "canonical_task_graph" })
     const key = rootTaskHistoryEligibleScopeKey({ semanticsVersion, objectiveDigest: digest,
       canonicalOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN, scheduledCriteria: null })
     await expect(readRootTaskHistoryEligibleSource(fake.client as unknown as pg.PoolClient, owner, lock, semanticsVersion))
@@ -143,7 +146,8 @@ describe("eligible history source proof", () => {
     expect(fake.calls[1]?.sql).toContain('turn."executionMode"')
     const raw = fake.calls[2]!
     expect(raw.args).toEqual([owner.sessionId, owner.userId, owner.turnId, owner.rootTaskId, null, version, digest,
-      JSON.stringify(intent), EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS])
+      JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS])
+    expect(raw.sql).toContain(`((turn."input" ? 'intent') <> COALESCE((turn."input"->'input') ? 'intent', FALSE))`)
     expect(raw.sql).toContain('turn."executionMode" = \'canonical_task_graph\'')
     expect(raw.sql).toContain('turn."input"->\'intent\' = $8::jsonb')
     expect(raw.sql).toContain('(turn."input"->\'input\')->\'intent\' = $8::jsonb')
@@ -155,6 +159,8 @@ describe("eligible history source proof", () => {
     {}, { executionMode: "legacy" }, { source: "automation", executionMode: "canonical_task_graph" },
     { input: { ...objective, intent: { kind: "objective_task_graph_execution", version: 1, extra: true } }, executionMode: "canonical_task_graph" },
     { input: { ...objective, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, jobId: "hidden" }, executionMode: "canonical_task_graph" },
+    { input: { ...objective, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+      input: { ...objective, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } }, executionMode: "canonical_task_graph" },
   ])("holds the explicit source proof closed even if SQL yields a tuple for %j", async options => {
     const fake = fixture({ input: { ...objective, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, ...options })
     await expect(readRootTaskHistoryEligibleSource(fake.client as unknown as pg.PoolClient, owner, lock,

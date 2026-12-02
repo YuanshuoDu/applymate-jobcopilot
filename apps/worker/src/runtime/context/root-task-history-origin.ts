@@ -25,7 +25,7 @@ export function rootTaskHistoryExplicitObjectiveTurnPredicate(intent: `$${number
   return `turn."source" = 'user' AND turn."executionMode" = 'canonical_task_graph'
     AND jsonb_typeof(${input}) = 'object'
     AND (NOT (${input} ? 'input') OR jsonb_typeof(${nested}) = 'object')
-    AND (${input} ? 'intent' OR COALESCE(${nested} ? 'intent', FALSE))
+    AND ((${input} ? 'intent') <> COALESCE(${nested} ? 'intent', FALSE))
     AND (NOT (${input} ? 'intent') OR ${input}->'intent' = ${intent}::jsonb)
     AND (NOT COALESCE(${nested} ? 'intent', FALSE) OR ${nested}->'intent' = ${intent}::jsonb)
     AND NOT (${input} ?| ${incompatibleKeys}::text[]) AND NOT COALESCE(${nested} ?| ${incompatibleKeys}::text[], FALSE)
@@ -84,7 +84,7 @@ export function rootTaskHistoryOrigin(source: unknown, turnInput: unknown, execu
   if (!kind || copies.some(copy => intentKind(copy) !== kind)) return undefined
   if (kind === DISCOVERY) return JSON.stringify([source, DISCOVERY, 1])
 
-  if (source !== "user" || executionMode !== "canonical_task_graph" || typeof turnInput !== "object"
+  if (copies.length !== 1 || source !== "user" || executionMode !== "canonical_task_graph" || typeof turnInput !== "object"
     || (nested && (typeof nestedField?.value !== "object" || Object.hasOwn(nested, "input")))
     || envelopes.some(value => EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS.some(key => Object.hasOwn(value, key)))) return undefined
   return EXPLICIT_OBJECTIVE_HISTORY_ORIGIN
