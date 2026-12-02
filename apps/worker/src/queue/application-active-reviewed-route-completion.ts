@@ -98,6 +98,28 @@ export function createActiveReviewedBrowserSubmission(
   };
 }
 
+export function createActiveReviewedRouteCleanup(page: Page, contextClosed: () => boolean, unroute: () => Promise<void>) {
+  let installationSettled = false;
+  let cleanupRequested = false;
+  let pageClosed = false;
+  let removal: Promise<void> | null = null;
+  const mayUnroute = () => {
+    try { return pageClosed || page.isClosed() || contextClosed(); } catch { return pageClosed; }
+  };
+  const removeIfClosed = () => {
+    if (!cleanupRequested || !installationSettled || removal || !mayUnroute()) return removal;
+    page.off("close", onPageClose);
+    removal = Promise.resolve().then(unroute);
+    return removal;
+  };
+  const onPageClose = () => { pageClosed = true; void removeIfClosed()?.catch(() => undefined); };
+  page.on("close", onPageClose);
+  return {
+    cleanup: async () => { cleanupRequested = true; const pending = removeIfClosed(); if (pending) await pending; },
+    installationSettled: () => { installationSettled = true; void removeIfClosed()?.catch(() => undefined); },
+  };
+}
+
 export function prepareReviewedRequestProtection(text: string, release: ReviewedSubmissionRelease, attemptToken: string, afterFenceCommitted: () => void, observePhase?: ActiveReviewedRoutePhaseObserver): {
   protection: SubmissionRequestProtection; bind(field: ReviewedGreenhouseSubmitField): boolean;
 } {

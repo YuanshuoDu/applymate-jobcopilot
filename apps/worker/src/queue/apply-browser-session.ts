@@ -19,7 +19,7 @@ import {
   UNVERIFIED_COMPLETED_FILL_BROWSER, validateCompletedFillBrowserOptions, type CompletedFillBrowserOptions, type CompletedFillBrowserResult,
 } from "./application-completed-fill-browser.js";
 import type { ActiveReviewedRoutePhaseObserver } from "./application-submission-route-candidate.js";
-import { createActiveReviewedBrowserSubmission } from "./application-active-reviewed-route-completion.js";
+import { createActiveReviewedBrowserSubmission, createActiveReviewedRouteCleanup } from "./application-active-reviewed-route-completion.js";
 export { prepareReviewedRequestProtection } from "./application-active-reviewed-route-completion.js";
 export type ProtectReviewedSubmitTransport = (page: Page, intent: SubmissionRequestIntent, attemptToken: string) =>
   Promise<Readonly<{ release: ReviewedSubmissionRelease; observeReceipt(signal: AbortSignal): Promise<ReviewedSubmissionReceipt>; observePhase?: ActiveReviewedRoutePhaseObserver }> | null>;
@@ -110,6 +110,7 @@ async function runBrowserSession(
     const canArm = () => !state.armedSubmissionIntent && !state.submissionCandidateSeen && !state.submissionRequestStarted;
     const installRoute = async (intent: SubmissionRequestIntent, protection: SubmissionRequestProtection): Promise<boolean> => {
       if (!canArm() || state.submissionRouteState.cleanup || submissionInterrupted()) return false;
+      let routeCleanup: ReturnType<typeof createActiveReviewedRouteCleanup> | null = null;
       try {
         if (await page.evaluate(() => Boolean(navigator.serviceWorker?.controller))) {
           state.submissionFenceUnavailable = true;
@@ -120,10 +121,16 @@ async function runBrowserSession(
         const routeHandler = createApplicationSubmissionRouteHandler(
           context, page, intent, page.mainFrame(), new Set(submissionContext.pages()), protection,
         );
+        const unroute = async () => { await submissionContext.unroute(routeMatcher, routeHandler); };
+        routeCleanup = protection.kind === "reviewed-required"
+          ? createActiveReviewedRouteCleanup(page, () => state.submissionContextCloseConfirmed === true, unroute) : null;
+        if (routeCleanup) state.submissionRouteState.cleanup = routeCleanup.cleanup;
         await submissionContext.route(routeMatcher, routeHandler);
-        state.submissionRouteState.cleanup = async () => { await submissionContext.unroute(routeMatcher, routeHandler); };
+        if (routeCleanup) routeCleanup.installationSettled();
+        else state.submissionRouteState.cleanup = unroute;
         return !submissionInterrupted();
       } catch {
+        routeCleanup?.installationSettled();
         state.submissionFenceUnavailable = true;
         console.warn("[apply-worker] Could not install exact submission request gate.");
         return false;

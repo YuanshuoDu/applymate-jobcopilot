@@ -12,7 +12,7 @@ import type { CompletedFillBrowserOptions } from "./application-completed-fill-b
 import { persistApplyJobOutcome } from "./apply-job-outcomes.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import type { ReviewedSubmissionRelease } from "./application-submission-route-gate.js";
-import { SUBMISSION_START_OBSERVATION_TIMEOUT_MS } from "./apply-job-finalization.js";
+import { BEST_EFFORT_PAGE_CLOSE_TIMEOUT_MS, createApplyJobFinalization, SUBMISSION_START_OBSERVATION_TIMEOUT_MS } from "./apply-job-finalization.js";
 import {
   isAllowedAtsDestination, prepareReviewedRequestProtection, runApplyBrowserSession, runCompletedFillBrowserSession, type ProtectReviewedSubmitTransport,
 } from "./apply-browser-session.js";
@@ -75,15 +75,20 @@ describe("reviewed private transport handoff", () => {
       isQueuePaused: vi.fn().mockResolvedValue(false),
     } as unknown as ApplyJobRunContext;
     const frame = { page: () => page } as unknown as Frame;
+    const closeListeners = new Set<() => void>();
+    let pageClosed = false;
     const browser = { route: vi.fn().mockResolvedValue(undefined), unroute: vi.fn(), close: vi.fn(), pages: () => [page] };
     const page = {
       url: () => applyUrl, goto: vi.fn(), context: () => browser, close: vi.fn(), evaluate: vi.fn().mockResolvedValue(false),
-      mainFrame: () => frame,
+      mainFrame: () => frame, isClosed: () => pageClosed,
+      on: vi.fn((event: string, listener: () => void) => { if (event === "close") closeListeners.add(listener); return page; }),
+      off: vi.fn((event: string, listener: () => void) => { if (event === "close") closeListeners.delete(listener); return page; }),
     } as unknown as Page;
+    const closePage = () => { pageClosed = true; for (const listener of [...closeListeners]) listener(); };
     const client = { query: vi.fn(), release: vi.fn() };
     vi.mocked(getPool).mockReturnValue({ connect: async () => client } as never);
     vi.mocked(withCloakContext).mockImplementation(async (_owner, work) => work(page));
-    return { context, page, browser, client, frame };
+    return { context, page, browser, client, frame, closePage };
   }
 
   beforeEach(() => {
@@ -369,8 +374,12 @@ describe("reviewed private transport handoff", () => {
   it.each(["Stop", "start timeout"] as const)("closes admission before returning after %s", async outcome => {
     vi.useFakeTimers();
     try {
-      const { context, browser, frame } = fixture();
+      const { context, browser, frame, closePage } = fixture();
       const { protect, release, observeReceipt, providerResult, token } = activeTransport();
+      const closeGate = deferred<void>();
+      context.state.activePageCloseRef.current = () => closeGate.promise;
+      const closePageBestEffort = vi.spyOn(context.lifecycle!, "closeActivePage")
+        .mockImplementation(createApplyJobFinalization(context).closeActivePage);
       const clickReturned = deferred<void>();
       vi.mocked(runGreenhouseFlow).mockImplementation(async (_page, _task, reviewed) => {
         if (!reviewed || !("form" in reviewed)) throw new Error("Missing dedicated reviewed path");
@@ -386,6 +395,7 @@ describe("reviewed private transport handoff", () => {
       expect(providerResult).not.toHaveBeenCalled();
       if (outcome === "Stop") {
         context.state.stopController.abort();
+        void context.lifecycle!.closeActivePage();
         expect(context.state.armedSubmissionIntent).toBeNull();
       } else {
         await vi.advanceTimersByTimeAsync(1);
@@ -393,8 +403,14 @@ describe("reviewed private transport handoff", () => {
         expect(context.lifecycle!.closeActivePage).toHaveBeenCalledOnce();
       }
       await running;
+      await vi.advanceTimersByTimeAsync(BEST_EFFORT_PAGE_CLOSE_TIMEOUT_MS);
+      expect(closePageBestEffort).toHaveBeenCalledOnce();
       expect(context.state.armedSubmissionIntent).toBeNull();
       expect(context.state.submissionFenceTimer).toBeNull();
+      const cleanup = context.state.submissionRouteState.cleanup;
+      if (!cleanup) throw new Error("Missing guarded active route cleanup");
+      await cleanup();
+      expect(browser.unroute).not.toHaveBeenCalled();
       const late = submitRoute(frame);
       const routeHandler = browser.route.mock.calls[0]?.[1] as (candidate: Route) => Promise<void>;
       await routeHandler(late as unknown as Route);
@@ -405,6 +421,10 @@ describe("reviewed private transport handoff", () => {
       expect(release).not.toHaveBeenCalled();
       expect(observeReceipt).not.toHaveBeenCalled();
       expect(providerResult).toHaveBeenCalledExactlyOnceWith({ result: manual, receipt: { status: "uncertain", attemptToken: token() } });
+      closeGate.resolve(undefined);
+      closePage();
+      await cleanup();
+      expect(browser.unroute).toHaveBeenCalledOnce();
     } finally {
       vi.useRealTimers();
     }
