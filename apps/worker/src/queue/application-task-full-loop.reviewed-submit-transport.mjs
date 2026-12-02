@@ -32,7 +32,6 @@ function selectedHeaders(entries, wanted) {
   }
   return values
 }
-
 async function nativeAttachment(body, contentType) {
   try {
     const form = await new Response(body, { headers: { "content-type": contentType } }).formData()
@@ -129,13 +128,13 @@ export async function createReviewedFixtureQueueWorker(queue, reviewedTransport)
 
 async function captureMultipart(request, approvedAttachment, fileName, expectedFirstName) {
   const raw = request.postDataBuffer()
-  if (!Buffer.isBuffer(raw) || !raw.length || raw.length > MAX_BODY_BYTES) return { status: "attachment_unavailable" }
+  if (!Buffer.isBuffer(raw) || !raw.length || raw.length > MAX_BODY_BYTES) return { status: "attachment_unavailable", diagnostic: "request_body_unavailable" }
   const body = Buffer.from(raw)
   const headers = selectedHeaders(await request.headersArray(), NATIVE_HEADERS)
   const contentType = headers?.get("content-type")
   if (!headers || !multipartType(contentType) || !identityEncoding(headers.get("content-encoding"))) return { status: "headers_unavailable" }
   const attachment = await nativeAttachment(body, contentType)
-  if (!attachment) return { status: "attachment_unavailable" }
+  if (!attachment) return { status: "attachment_unavailable", diagnostic: "multipart_attachment_rejected" }
   if (attachment.name !== fileName || !attachment.bytes.equals(approvedAttachment)) return { status: "attachment_mismatch" }
   if (attachment.firstName !== expectedFirstName) return { status: "first_name_mismatch" }
   // Chromium may omit the wire length while a request is paused. The complete bounded
@@ -145,7 +144,6 @@ async function captureMultipart(request, approvedAttachment, fileName, expectedF
   return { status: "bound", body, headers: Object.fromEntries(headers),
     bodySha256: hash(body), resumeSha256: hash(approvedAttachment) }
 }
-
 function startProtectedPost(socketPath, ca, capture, attemptToken, signal) {
   let resolveStarted, resolveResponse
   const started = new Promise(resolve => { resolveStarted = resolve })
@@ -171,7 +169,6 @@ function startProtectedPost(socketPath, ca, capture, attemptToken, signal) {
   request.end(capture.body)
   return { started, response, abort: () => request.destroy() }
 }
-
 export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, expectedFirstName, report, nativeResume }) {
   return async (page, intent, attemptToken) => {
     if (intent.method !== "POST" || intent.url !== REVIEWED_MULTIPART_URL || page.url() !== REVIEWED_MULTIPART_URL
@@ -185,13 +182,16 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
       if (observed || request.method() !== "POST" || request.url() !== intent.url || request.redirectedFrom() !== null
         || !request.isNavigationRequest() || request.frame() !== page.mainFrame()) return
       const proof = captureMultipart(request, approvedAttachment, basename(resumePath), expectedFirstName)
-        .catch(() => ({ status: "attachment_unavailable" }))
-        .then(capture => { report("REVIEWED_MULTIPART_CAPTURE " + capture.status); return capture })
+        .catch(() => ({ status: "attachment_unavailable", diagnostic: "capture_observation_failed" }))
+        .then(capture => {
+          report("REVIEWED_MULTIPART_CAPTURE " + capture.status)
+          if (capture.diagnostic) report("REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC " + capture.diagnostic)
+          return capture
+        })
       observed = { request, proof }
     }
     page.on("request", inspect)
     page.once("close", () => page.off("request", inspect))
-
     return {
       ...(placeApprovedResume ? { placeApprovedResume } : {}),
       async release(request, signal) {
