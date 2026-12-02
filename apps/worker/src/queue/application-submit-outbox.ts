@@ -56,11 +56,18 @@ function matchesOutboxRow(row: OutboxRow, intent: Intent): boolean {
   const keys = dispatchIds(intent)
   return row.id === keys.outboxId && row.aggregateId === intent.sessionId && row.idempotencyKey === keys.idempotencyKey
 }
-async function markTerminal(client: PoolClient, row: OutboxRow, reason: string, queue: SubmitQueue, jobId: string | undefined, published: boolean, owner?: SubmitOutboxOwner): Promise<boolean> {
-  if (await queue.isPaused()) return false
-  if (jobId) {
-    const [job, lock] = await Promise.all([queue.getJob(jobId), (async () => (await queue.client).get(queue.toKey(`${jobId}:lock`)))()])
-    if (lock !== null || (job?.id === jobId && await job.getState() === "active")) return false
+async function markTerminal(client: PoolClient, row: OutboxRow, reason: string, queue: SubmitQueue, candidate: string | Intent | undefined, published: boolean, owner?: SubmitOutboxOwner): Promise<boolean> {
+  if (owner) {
+    if (typeof candidate !== "object") return false
+    const delivery = await inspectSubmitDelivery(queue, candidate, true)
+    if (delivery !== "terminal" && delivery !== "absent") return false
+    if (await (await queue.client).get(queue.toKey(`${candidate.workerTaskId}:lock`)) !== null) return false
+  } else {
+    if (await queue.isPaused()) return false
+    if (typeof candidate === "string" && candidate) {
+      const [job, lock] = await Promise.all([queue.getJob(candidate), (async () => (await queue.client).get(queue.toKey(`${candidate}:lock`)))()])
+      if (lock !== null || (job?.id === candidate && await job.getState() === "active")) return false
+    }
   }
   return markSubmitOutboxFailure(client, row, `${TERMINAL_ERROR_PREFIX}${reason}`, published, owner)
 }
@@ -75,12 +82,16 @@ async function terminalizeClaimed(
   pool: Pool, queue: SubmitQueue, id: string, intent: Intent, reason: string, published: boolean, owner?: SubmitOutboxOwner,
 ): Promise<ProcessOutcome> {
   return submitOutboxTransaction(pool, async client => {
-    const row = await readSubmitOutbox(client, id, published, true, owner)
-    const current = row && parseIntent(row.payload)
-    if (!row || !current || current.workerTaskId !== intent.workerTaskId || current.receiptId !== intent.receiptId) return "skipped"
-    if (owner && (!matchesOutboxRow(row, current) || !isDeepStrictEqual(current, intent))) return "skipped"
-    const jobId = owner && reason === "queue_job_identity_mismatch" ? undefined : intent.workerTaskId
-    return await markTerminal(client, row, reason, queue, jobId, published, owner) ? "terminalized" : "skipped"
+    const finish = async (): Promise<ProcessOutcome> => {
+      const row = await readSubmitOutbox(client, id, published, true, owner)
+      const current = row && parseIntent(row.payload)
+      if (!row || !current || current.workerTaskId !== intent.workerTaskId || current.receiptId !== intent.receiptId) return "skipped"
+      if (owner && (!matchesOutboxRow(row, current) || !isDeepStrictEqual(current, intent))) return "skipped"
+      return await markTerminal(client, row, reason, queue, owner ? current : intent.workerTaskId, published, owner) ? "terminalized" : "skipped"
+    }
+    if (!owner) return finish()
+    const fenced = await withExactAttemptFence(client, asAttempt(intent), finish)
+    return fenced.kind === "current" ? fenced.value : "skipped"
   }, owner)
 }
 async function processRow(
@@ -119,23 +130,19 @@ async function processRow(
             const terminalized = await markTerminal(client, row, "outbox_identity_changed", queue, stableJobId(row.payload), published)
             return terminalized ? "terminalized" as const : "skipped" as const
           }
+          const queueMismatch = async (): Promise<ProcessOutcome> =>
+            !owner && await markTerminal(client, row, "queue_job_identity_mismatch", queue, currentIntent.workerTaskId, published) ? "terminalized" : "skipped"
           const reason = !matchesOutboxRow(row, currentIntent) ? "outbox_identity_mismatch"
             : await validateCurrentSubmit(client, currentIntent)
           if (reason === "claimed_delivery_recovery") {
             const delivery = await inspectSubmitDelivery(queue, currentIntent, true)
             if (delivery === "terminal" || delivery === "absent") { claimedRecovery = currentIntent; return "skipped" as const }
-            if (delivery === "mismatch") {
-              const terminalized = await markTerminal(client, row, "queue_job_identity_mismatch", queue, owner ? undefined : currentIntent.workerTaskId, published, owner)
-              return terminalized ? "terminalized" as const : "skipped" as const
-            }
+            if (delivery === "mismatch") return queueMismatch()
             return "skipped" as const
           }
           if (reason === "approval_expired") {
             const delivery = await inspectSubmitDelivery(queue, currentIntent, true)
-            if (delivery === "mismatch") {
-              const terminalized = await markTerminal(client, row, "queue_job_identity_mismatch", queue, owner ? undefined : currentIntent.workerTaskId, published, owner)
-              return terminalized ? "terminalized" as const : "skipped" as const
-            }
+            if (delivery === "mismatch") return queueMismatch()
             if (delivery !== "absent" && delivery !== "terminal") return "skipped" as const
             await resetExpiredSubmitAuthorization(client, currentIntent)
             terminalCleanup = currentIntent
@@ -148,14 +155,12 @@ async function processRow(
               terminalCleanupReason = reason
               return "skipped" as const
             }
-            const terminalized = await markTerminal(client, row, reason, queue, owner ? undefined : currentIntent.workerTaskId, published, owner)
+            if (owner && (reason === "worker_task_id_mismatch" || reason === "application_task_scope_mismatch")) return "skipped" as const
+            const terminalized = await markTerminal(client, row, reason, queue, owner ? currentIntent : currentIntent.workerTaskId, published, owner)
             return terminalized ? "terminalized" as const : "skipped" as const
           }
           const confirmation = await ensureSubmitQueueJob(queue, currentIntent)
-          if (confirmation === "mismatch") {
-            const terminalized = await markTerminal(client, row, "queue_job_identity_mismatch", queue, owner ? undefined : currentIntent.workerTaskId, published, owner)
-            return terminalized ? "terminalized" as const : "skipped" as const
-          }
+          if (confirmation === "mismatch") return queueMismatch()
           if (confirmation === "deferred") return "skipped" as const
           if (!published) await markSubmitOutboxPublished(client, row, owner)
           return published ? "recovered" as const : "published" as const
@@ -178,7 +183,8 @@ async function processRow(
     const terminalIntent = claimedRecovery ?? terminalCleanup
     if (!terminalIntent) return outcome
     const recovery = await reconcileClaimedTerminalSubmit(pool, queue, terminalIntent, attachment)
-    if (recovery === "mismatch") return terminalizeClaimed(pool, queue, id, terminalIntent, "queue_job_identity_mismatch", published, owner)
+    if (recovery === "mismatch") return owner ? "skipped"
+      : terminalizeClaimed(pool, queue, id, terminalIntent, "queue_job_identity_mismatch", published)
     if (recovery !== "reconciled") return "skipped"
     const reason = claimedRecovery ? "terminal_submit_reconciled" : terminalCleanupReason!
     return terminalizeClaimed(pool, queue, id, terminalIntent, reason, published, owner)

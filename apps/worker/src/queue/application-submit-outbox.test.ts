@@ -689,7 +689,7 @@ describe("owner-scoped submit outbox attachment", () => {
     expect(fixture.state.outbox).toMatchObject({ publishedAt: null, attemptCount: 0, lastError: null })
   })
 
-  it("marks the scoped mismatch without probing an unproved Worker task", async () => {
+  it("keeps a superseded Worker task eligible without probing its Redis ID", async () => {
     const fixture = makeFixture()
     fixture.state.task.workerTaskId = "current-other-task"
     const scope = await prepareApplicationSubmitOutboxOwnerScope(fixture.pool, [identity.userId])
@@ -697,7 +697,90 @@ describe("owner-scoped submit outbox attachment", () => {
     expect(fixture.queue.getJob).not.toHaveBeenCalled()
     expect(fixture.redis.get).not.toHaveBeenCalled()
     expect(fixture.queue.add).not.toHaveBeenCalled()
-    expect(fixture.state.outbox).toMatchObject({ publishedAt: null, lastError: "terminal:worker_task_id_mismatch" })
+    expect(fixture.state.outbox).toMatchObject({ publishedAt: null, attemptCount: 0, lastError: null })
+  })
+
+  it.each([
+    { name: "active", jobState: "active" },
+    { name: "locked", jobState: "completed", lock: "owned-lock" },
+    { name: "retryable failed", jobState: "failed", attemptsMade: 2 },
+    { name: "locked after the terminal read", jobState: "completed", lateLock: true },
+  ])("keeps an exact $name delivery eligible after an owned validation denial", async ({ lateLock, ...options }) => {
+    const fixture = makeFixture({ ...options, accountStatus: "inactive" })
+    const job = fixture.makeJob(workerTaskId, payload)
+    fixture.jobs.set(workerTaskId, job)
+    if (lateLock) fixture.redis.get.mockResolvedValueOnce(null).mockResolvedValueOnce("owned-lock")
+    const scope = await prepareApplicationSubmitOutboxOwnerScope(fixture.pool, [identity.userId])
+    await expect(drainApplicationSubmitOutbox(fixture.pool, fixture.queue as never, 25, scope)).resolves.toBe(0)
+    expect(fixture.state.outbox).toMatchObject({ publishedAt: null, attemptCount: 0, lastError: null })
+    expect(fixture.queue.add).not.toHaveBeenCalled()
+    expect(job.remove).not.toHaveBeenCalled()
+  })
+
+  it("keeps an uncertain Redis lookup retryable after an owned validation denial", async () => {
+    const fixture = makeFixture({ accountStatus: "inactive" })
+    fixture.redis.get.mockRejectedValueOnce(new Error("uncertain lock read"))
+    const scope = await prepareApplicationSubmitOutboxOwnerScope(fixture.pool, [identity.userId])
+    await expect(drainApplicationSubmitOutbox(fixture.pool, fixture.queue as never, 25, scope)).rejects.toThrow("uncertain lock read")
+    expect(fixture.state.outbox).toMatchObject({ publishedAt: null, attemptCount: 1, lastError: "queue_delivery_or_ack_failed" })
+    expect(fixture.queue.getJob).not.toHaveBeenCalled()
+  })
+
+  it.each(["exact terminal job", "absent job"])("marks a validation denial only after an owned %s is quiescent", async delivery => {
+    const fixture = makeFixture({ accountStatus: "inactive", jobState: "completed" })
+    if (delivery === "exact terminal job") fixture.jobs.set(workerTaskId, fixture.makeJob(workerTaskId, payload))
+    const scope = await prepareApplicationSubmitOutboxOwnerScope(fixture.pool, [identity.userId])
+    await expect(drainApplicationSubmitOutbox(fixture.pool, fixture.queue as never, 25, scope)).resolves.toBe(0)
+    expect(fixture.queue.getJob).toHaveBeenCalledExactlyOnceWith(workerTaskId)
+    expect(fixture.redis.get).toHaveBeenCalledTimes(2)
+    expect(fixture.state.outbox).toMatchObject({ publishedAt: null, attemptCount: 1, lastError: "terminal:application_account_inactive" })
+  })
+
+  it.each([
+    { name: "fresh dispatch", locks: 0, task: {} },
+    { name: "claimed delivery", locks: 1, task: { checkpoint: "browser_active", jobWorkflow: "submitting" } },
+    { name: "expired approval", locks: 1, task: { approvalExpired: true } },
+    { name: "ordinary validation denial", locks: 1, task: { accountStatus: "inactive" } },
+  ])("stops inspecting a mismatched Redis payload during $name", async ({ locks, task }) => {
+    const fixture = makeFixture(task)
+    const foreign = fixture.makeJob(workerTaskId, { ...payload, userId: "foreign-owner" })
+    fixture.jobs.set(workerTaskId, foreign)
+    const scope = await prepareApplicationSubmitOutboxOwnerScope(fixture.pool, [identity.userId])
+    await expect(drainApplicationSubmitOutbox(fixture.pool, fixture.queue as never, 25, scope)).resolves.toBe(0)
+    expect(fixture.queue.getJob).toHaveBeenCalledExactlyOnceWith(workerTaskId)
+    expect(fixture.redis.get).toHaveBeenCalledTimes(locks)
+    expect(foreign.getState).not.toHaveBeenCalled()
+    expect(foreign.retry).not.toHaveBeenCalled()
+    expect(foreign.remove).not.toHaveBeenCalled()
+    expect(fixture.queue.add).not.toHaveBeenCalled()
+    expect(fixture.state.outbox).toMatchObject({ publishedAt: null, attemptCount: 0, lastError: null })
+  })
+
+  it("keeps the published receipt eligible when the Redis payload changes after recovery proof", async () => {
+    const fixture = makeFixture({
+      taskStatus: "submitted", checkpoint: "submission_verified", jobStatus: "applied", jobWorkflow: "submitted",
+      terminalProof: completedProof, jobState: "completed",
+    })
+    fixture.state.outbox.publishedAt = new Date()
+    const exact = fixture.makeJob(workerTaskId, payload)
+    const changed = fixture.makeJob(workerTaskId, { ...payload, userId: "foreign-owner" })
+    fixture.jobs.set(workerTaskId, exact)
+    mockReconcileClaimedSubmissionUncertain.mockImplementation(async (
+      _pool: unknown, _scope: unknown, _worker: unknown, validate: (client: unknown) => Promise<boolean>,
+    ) => {
+      const confirmed = await validate(fixture.client)
+      fixture.jobs.set(workerTaskId, changed)
+      return confirmed
+    })
+    const scope = await prepareApplicationSubmitOutboxOwnerScope(fixture.pool, [identity.userId])
+    await expect(drainApplicationSubmitOutbox(fixture.pool, fixture.queue as never, 25, scope)).resolves.toBe(0)
+    expect(mockStage).toHaveBeenCalledExactlyOnceWith(fixture.client, intent, terminalEventId)
+    expect(fixture.queue.getJob).toHaveBeenCalledTimes(4)
+    expect(fixture.redis.get).toHaveBeenCalledTimes(2)
+    expect(changed.getState).not.toHaveBeenCalled()
+    expect(exact.remove).not.toHaveBeenCalled()
+    expect(changed.remove).not.toHaveBeenCalled()
+    expect(fixture.state.outbox).toMatchObject({ publishedAt: expect.any(Date), attemptCount: 0, lastError: null })
   })
 
   it("binds the owner and exact envelope again for retry and publish ACK after Redis acceptance", async () => {

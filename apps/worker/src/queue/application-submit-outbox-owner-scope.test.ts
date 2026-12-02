@@ -108,7 +108,8 @@ function makeIntent(ownerId: string, selection: string, sessionId = `session-${o
 describe.skipIf(!databaseUrl)("scoped submit outbox on disposable PostgreSQL", () => {
   const suffix = randomUUID().replaceAll("-", "")
   const schema = `submit_owner_${suffix}`, role = `submit_tenant_${suffix}`
-  const owned = makeIntent("alpha", "owned"), foreign = makeIntent("beta", "foreign"), poisoned = makeIntent("beta", "spoof", "session-alpha")
+  const [conflicting, owned] = [makeIntent("alpha", "owned"), makeIntent("alpha", "competing")].sort((a, b) => a.id.localeCompare(b.id))
+  const foreign = makeIntent("beta", "foreign"), poisoned = makeIntent("beta", "spoof", "session-alpha")
   let admin: Pool
   let tenant: Pool
   beforeAll(async () => {
@@ -141,21 +142,23 @@ describe.skipIf(!databaseUrl)("scoped submit outbox on disposable PostgreSQL", (
       GRANT UPDATE ("publishedAt", "attemptCount", "lastError") ON "agent_outbox" TO "${role}";
       GRANT INSERT ("id","topic","aggregateId","idempotencyKey","payload") ON "agent_outbox" TO "${role}";
     `)
-    const { userId, sessionId, fillTurnId, applicationTaskId, receiptId, jobId, constraintHash } = owned.identity
-    await admin.query(`INSERT INTO "agent_sessions" VALUES ($1,$2), ('session-beta','beta')`, [sessionId, userId])
-    await admin.query(`INSERT INTO "agent_turns" VALUES ($1,$2,$3)`, [fillTurnId, userId, sessionId])
-    await admin.query(`INSERT INTO "sub_agent_tasks" ("id","sessionId","turnId","role","taskType","status")
-      VALUES ('filler',$1,$2,'application_filler','application_fill_for_review','completed')`, [sessionId, fillTurnId])
-    await admin.query(`INSERT INTO "application_tasks" VALUES ($1,$2,$3,$4,$5,$4,$2,'filling','submission_authorized',$6)`,
-      [applicationTaskId, userId, jobId, sessionId, fillTurnId, owned.workerTaskId])
-    await admin.query(`INSERT INTO "Job" VALUES ($1,$2,'saved','queued')`, [jobId, userId])
-    await admin.query(`INSERT INTO "User" VALUES ($1,'active')`, [userId])
-    await admin.query(`INSERT INTO "agent_approvals" VALUES ($1,$2,$3,$4,$5,$6,'application-submit:' || $6,
-      'submit_application','approved',$7,CURRENT_TIMESTAMP + interval '1 hour',$8::jsonb)`,
-      [receiptId, userId, jobId, sessionId, fillTurnId, applicationTaskId, constraintHash, JSON.stringify({ applicationTaskId, jobId })])
-    await admin.query(`INSERT INTO "application_task_events" VALUES ('queued',$1,'submission_queued','user',$2::jsonb)`,
-      [applicationTaskId, JSON.stringify({ ...owned.identity, approvalId: receiptId, workerTaskId: owned.workerTaskId })])
-    for (const data of [owned, foreign, poisoned]) await admin.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")
+    await admin.query(`INSERT INTO "agent_sessions" VALUES ($1,$2), ('session-beta','beta')`, [owned.identity.sessionId, owned.identity.userId])
+    await admin.query(`INSERT INTO "User" VALUES ($1,'active')`, [owned.identity.userId])
+    for (const data of [owned, conflicting]) {
+      const { userId, sessionId, fillTurnId, applicationTaskId, receiptId, jobId, constraintHash } = data.identity
+      await admin.query(`INSERT INTO "agent_turns" VALUES ($1,$2,$3)`, [fillTurnId, userId, sessionId])
+      await admin.query(`INSERT INTO "sub_agent_tasks" ("id","sessionId","turnId","role","taskType","status")
+        VALUES ($3,$1,$2,'application_filler','application_fill_for_review','completed')`, [sessionId, fillTurnId, `filler-${fillTurnId}`])
+      await admin.query(`INSERT INTO "application_tasks" VALUES ($1,$2,$3,$4,$5,$4,$2,'filling','submission_authorized',$6)`,
+        [applicationTaskId, userId, jobId, sessionId, fillTurnId, data.workerTaskId])
+      await admin.query(`INSERT INTO "Job" VALUES ($1,$2,'saved','queued')`, [jobId, userId])
+      await admin.query(`INSERT INTO "agent_approvals" VALUES ($1,$2,$3,$4,$5,$6,'application-submit:' || $6,
+        'submit_application','approved',$7,CURRENT_TIMESTAMP + interval '1 hour',$8::jsonb)`,
+        [receiptId, userId, jobId, sessionId, fillTurnId, applicationTaskId, constraintHash, JSON.stringify({ applicationTaskId, jobId })])
+      await admin.query(`INSERT INTO "application_task_events" VALUES ($3,$1,'submission_queued','user',$2::jsonb)`,
+        [applicationTaskId, JSON.stringify({ ...data.identity, approvalId: receiptId, workerTaskId: data.workerTaskId }), `queued-${fillTurnId}`])
+    }
+    for (const data of [owned, conflicting, foreign, poisoned]) await admin.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")
       VALUES ($1,$2,$3,$4,$5::jsonb)`, [data.id, TOPIC, data.identity.sessionId, data.idempotencyKey,
         JSON.stringify({ ...data.identity, workerTaskId: data.workerTaskId, submitPayload: data.submitPayload })])
     tenant = new Pool({ connectionString: databaseUrl!, options: `-c search_path=${schema} -c role=${role}`, max: 1 })
@@ -168,15 +171,18 @@ describe.skipIf(!databaseUrl)("scoped submit outbox on disposable PostgreSQL", (
     }
   })
 
-  it("checks real RLS before registration and publishes and ACKs only the exact owned intent", async () => {
+  it("checks real RLS and ACKs a later owned intent despite an earlier queue mismatch", async () => {
     await expect(prepareApplicationSubmitOutboxOwnerScope(admin, ["alpha"])).rejects.toThrow("application_submit_outbox_rls_unavailable")
     const scope = await prepareApplicationSubmitOutboxOwnerScope(tenant, ["alpha"])
     expect((await tenant.query(`SELECT "id" FROM "agent_outbox"`)).rows).toEqual([])
     const owner = requireApplicationSubmitOutboxOwnerScope(tenant, scope)()
     const candidateIds = (await selectSubmitOutboxRows(tenant, 25, false, owner)).map(row => row.id)
-    expect(new Set(candidateIds)).toEqual(new Set([owned.id, poisoned.id]))
+    expect(new Set(candidateIds)).toEqual(new Set([owned.id, conflicting.id, poisoned.id]))
+    expect(candidateIds.indexOf(conflicting.id)).toBeLessThan(candidateIds.indexOf(owned.id))
 
     const jobs = new Map<string, { id: string; data: ApplyTaskSubmitPayload; getState(): Promise<string> }>()
+    const mismatchedState = vi.fn(async () => "active")
+    jobs.set(conflicting.workerTaskId, { id: conflicting.workerTaskId, data: { ...conflicting.submitPayload, userId: "beta" }, getState: mismatchedState })
     const add = vi.fn(async (_name: string, data: ApplyTaskSubmitPayload, input: { jobId: string }) => {
       const job = { id: input.jobId, data, getState: async () => "waiting" }
       jobs.set(job.id, job)
@@ -186,10 +192,12 @@ describe.skipIf(!databaseUrl)("scoped submit outbox on disposable PostgreSQL", (
     const queue = { isPaused: async () => false, add, getJob } as unknown as SubmitOutboxQueue
     await expect(drainApplicationSubmitOutbox(tenant, queue, 25, scope)).resolves.toBe(1)
     expect(add).toHaveBeenCalledExactlyOnceWith("apply", owned.submitPayload, expect.objectContaining({ jobId: owned.workerTaskId }))
-    expect(getJob.mock.calls.every(([id]) => id === owned.workerTaskId)).toBe(true)
+    expect(getJob.mock.calls.map(([id]) => id)).toEqual([conflicting.workerTaskId, owned.workerTaskId, owned.workerTaskId])
+    expect(mismatchedState).not.toHaveBeenCalled()
     const result = await admin.query(`SELECT "id","publishedAt","attemptCount","lastError" FROM "agent_outbox"`)
     expect(result.rows).toEqual(expect.arrayContaining([
       { id: owned.id, publishedAt: expect.any(Date), attemptCount: 1, lastError: null },
+      { id: conflicting.id, publishedAt: null, attemptCount: 0, lastError: null },
       { id: foreign.id, publishedAt: null, attemptCount: 0, lastError: null },
       { id: poisoned.id, publishedAt: null, attemptCount: 0, lastError: null },
     ]))
