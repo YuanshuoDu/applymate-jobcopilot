@@ -1628,6 +1628,7 @@ test('restores a paused Objective Root and rejects its late lookup after Resume'
     await page.reload()
     await showTaskDetails(page, isZh)
     await expect.poll(() => lookups.length).toBe(2)
+    await showConversation(page, isZh)
     const cancelledRoot = page.waitForEvent('requestfailed', { predicate: request => {
       const url = new URL(request.url())
       return url.pathname + url.search === rootLookup
