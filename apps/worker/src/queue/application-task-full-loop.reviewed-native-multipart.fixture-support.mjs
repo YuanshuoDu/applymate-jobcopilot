@@ -1,15 +1,3 @@
-export const NATIVE_MULTIPART_REJECTION_REASONS = Object.freeze([
-  "multipart_parse_rejected",
-  "multipart_structure_rejected",
-  "cover_letter_rejected",
-  "first_name_rejected",
-  "resume_part_rejected",
-  "resume_mime_rejected",
-  "resume_size_rejected",
-  "resume_read_rejected",
-  "resume_signature_rejected",
-])
-
 const rejected = reason => ({ kind: "rejected", reason })
 
 export async function inspectNativeMultipartAttachment(body, contentType, expectedLetter, maxBytes) {

@@ -27,6 +27,17 @@ function validParts(bytes = pdf, mime = "application/pdf") {
 }
 
 const contentType = `multipart/form-data; boundary=${boundary}`
+const rejectionCases: Array<[string, Buffer, string, number?]> = [
+  ["parser", Buffer.from("not a multipart body"), "multipart_parse_rejected"],
+  ["structure", body([...validParts(), part("extra", "private extra")]), "multipart_structure_rejected"],
+  ["letter", body([part("first_name", "Synthetic"), part("cover_letter", "different"), filePart(pdf)]), "cover_letter_rejected"],
+  ["first name", body([part("first_name", ""), part("cover_letter", letter), filePart(pdf)]), "first_name_rejected"],
+  ["file presence", body([part("first_name", "Synthetic"), part("cover_letter", letter), part("other", "missing file")]), "resume_part_rejected"],
+  ["file MIME", body(validParts(pdf, "text/plain")), "resume_mime_rejected"],
+  ["file size", body(validParts(Buffer.alloc(0))), "resume_size_rejected"],
+  ["file limit", body(validParts(pdf)), "resume_size_rejected", 4],
+  ["PDF signature", body(validParts(Buffer.from("not-pdf"))), "resume_signature_rejected"],
+]
 
 describe("reviewed native multipart fixture parser diagnostics", () => {
   it("accepts a complete synthetic PDF form without changing its parsed material", async () => {
@@ -52,17 +63,7 @@ describe("reviewed native multipart fixture parser diagnostics", () => {
     }
   })
 
-  it.each([
-    ["parser", Buffer.from("not a multipart body"), "multipart_parse_rejected"],
-    ["structure", body([...validParts(), part("extra", "private extra")]), "multipart_structure_rejected"],
-    ["letter", body([part("first_name", "Synthetic"), part("cover_letter", "different"), filePart(pdf)]), "cover_letter_rejected"],
-    ["first name", body([part("first_name", ""), part("cover_letter", letter), filePart(pdf)]), "first_name_rejected"],
-    ["file presence", body([part("first_name", "Synthetic"), part("cover_letter", letter), part("other", "missing file")]), "resume_part_rejected"],
-    ["file MIME", body(validParts(pdf, "text/plain")), "resume_mime_rejected"],
-    ["file size", body(validParts(Buffer.alloc(0))), "resume_size_rejected"],
-    ["file limit", body(validParts(pdf)), "resume_size_rejected", 4],
-    ["PDF signature", body(validParts(Buffer.from("not-pdf"))), "resume_signature_rejected"],
-  ] as const)("reports only the fixed %s reason", async (_label, payload, expected, limit = 1024) => {
+  it.each(rejectionCases)("reports only the fixed %s reason", async (_label, payload, expected, limit = 1024) => {
     const result = await inspectNativeMultipartAttachment(payload, contentType, letter, limit)
     expect(result).toEqual({ kind: "rejected", reason: expected })
   })
