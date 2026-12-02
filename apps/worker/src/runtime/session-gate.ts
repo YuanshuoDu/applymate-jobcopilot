@@ -3,6 +3,9 @@ import type { RootTaskHistoryChronologyLock } from "./context/root-task-history-
 import type { TurnExecutionOwnerFence } from "./execution-owner.js"
 import type { SteeringReconciliationScope } from "./subagents/steering-reconciliation-contract.js"
 import type { ApprovedFillResumeTerminalStepDescriptor } from "./turns/approved-fill-resume-terminal-step.js"
+import { readApprovedFillSettledTerminalProof } from "./turns/approved-fill-settled-terminal-proof.js"
+import { sameApprovedFillSettledTerminalProof, settledApprovedFillTerminalAdmissionData,
+  type SettledApprovedFillTerminalAdmission } from "./turns/settled-approved-fill-terminal-admission.js"
 
 const terminalAdmissionBrand: unique symbol = Symbol("SessionTerminalAdmission")
 type TerminalAdmissionInput = Readonly<{ sessionId: string; userId: string; turnId: string; rootTaskId: string }>
@@ -184,5 +187,40 @@ export async function rebindApprovedFillRootForTerminalAdmission(
   const root = rebound.rows[0]
   if (rebound.rowCount !== 1 || rebound.rows.length !== 1 || root?.id !== owner.rootTaskId
     || root.leaseOwner !== owner.ownerId || root.attemptCount !== 1) throw new SessionPauseRequestedError()
+  return terminalAdmission(client, owner, { kind: "approved_fill", xid8: chronologyLock.xid8, ownerId: owner.ownerId, leaseVersion: owner.leaseVersion })
+}
+
+/** Provisional idle-Root rebind; the same transaction must immediately prove settled submit evidence. */
+export async function rebindSettledApprovedFillRootForTerminalAdmission(
+  client: pg.PoolClient, owner: TurnExecutionOwnerFence, descriptor: SettledApprovedFillTerminalAdmission,
+  chronologyLock: RootTaskHistoryChronologyLock,
+): Promise<SessionTerminalAdmission> {
+  const data = settledApprovedFillTerminalAdmissionData(descriptor), proof = data?.proof, lease = data?.lease
+  if (!data || !proof || !lease || owner.kind !== "turn" || owner.taskId !== owner.rootTaskId || owner.rootTaskId !== data.rootTaskId
+    || owner.userId !== lease.userId || owner.sessionId !== lease.sessionId || owner.turnId !== lease.turnId
+    || owner.ownerId !== lease.ownerId || owner.leaseVersion !== lease.leaseVersion || owner.leaseExpiresAt.getTime() !== lease.leaseExpiresAt.getTime() || chronologyLock?.userId !== owner.userId) throw new SessionPauseRequestedError()
+  const coordinates = [lease.sessionId, lease.userId, lease.turnId, data.rootTaskId, lease.ownerId, lease.leaseVersion,
+    chronologyLock.xid8, `agent-task-graph-stop:${lease.sessionId}:${lease.turnId}`, lease.leaseStartedAt, lease.leaseExpiresAt]
+  const eligible = await client.query<{ id: string; checkedAt: Date; status: string; leaseOwner: string | null; leaseExpiresAt: Date | null; revision: number }>(
+    `${APPROVED_FILL_CLOCK} SELECT root."id",wall_clock."at" AS "checkedAt",root."status",root."leaseOwner",root."leaseExpiresAt",turn."revision"
+     FROM wall_clock,"agent_sessions" AS session,"agent_turns" AS turn,"sub_agent_tasks" AS root
+     WHERE ${IDLE_APPROVED_FILL_ROOT} AND turn."leaseStartedAt"=$9 AND turn."leaseExpiresAt"=$10
+       AND root."status" IN ('waiting','waiting_for_user') AND root."leaseOwner" IS NULL AND root."leaseExpiresAt" IS NULL LIMIT 2`, coordinates)
+  const row = eligible.rows[0]
+  if (eligible.rows.length !== 1 || row?.id !== data.rootTaskId || !(row.checkedAt instanceof Date)
+    || !Number.isSafeInteger(row.revision) || row.status !== "waiting" && row.status !== "waiting_for_user"
+    || row.leaseOwner !== null || row.leaseExpiresAt !== null) throw new SessionPauseRequestedError()
+  const rebound = await client.query<{ id: string; leaseOwner: string; attemptCount: number }>(`${APPROVED_FILL_CLOCK}
+    UPDATE "sub_agent_tasks" AS root SET "status"='running',"leaseOwner"=turn."leaseOwnerId","leaseExpiresAt"=turn."leaseExpiresAt","updatedAt"=wall_clock."at"
+    FROM wall_clock,"agent_sessions" AS session,"agent_turns" AS turn WHERE ${IDLE_APPROVED_FILL_ROOT}
+      AND turn."leaseStartedAt"=$9 AND turn."leaseExpiresAt"=$10 AND root."status"=$11 AND root."leaseOwner" IS NULL
+      AND root."leaseExpiresAt" IS NULL AND turn."revision"=$12 RETURNING root."id",root."leaseOwner",root."attemptCount"`,
+  [...coordinates, row.status, row.revision])
+  const current = rebound.rows[0]
+  if (rebound.rowCount !== 1 || rebound.rows.length !== 1 || current?.id !== data.rootTaskId
+    || current.leaseOwner !== lease.ownerId || current.attemptCount !== 1) throw new SessionPauseRequestedError()
+  const proofNow = await readApprovedFillSettledTerminalProof(client, { lease, rootTaskId: data.rootTaskId,
+    applicationTaskId: proof.applicationTaskId, approvalId: proof.approvalId, approvals: data.approvals })
+  if (!proofNow || !sameApprovedFillSettledTerminalProof(proof, proofNow)) throw new Error("settled_approved_fill_terminal_proof_invalid")
   return terminalAdmission(client, owner, { kind: "approved_fill", xid8: chronologyLock.xid8, ownerId: owner.ownerId, leaseVersion: owner.leaseVersion })
 }

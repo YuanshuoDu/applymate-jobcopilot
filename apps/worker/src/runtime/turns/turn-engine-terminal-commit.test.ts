@@ -9,6 +9,8 @@ import type { CanonicalApprovedApplicationSubmitResumeProof } from "../canonical
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
 import { SessionPauseRequestedError, sessionTerminalAdmissionKindFor } from "../session-gate.js"
 import { approvedFillResumeTerminalStepData, createApprovedFillResumeTerminalStepDescriptor } from "./approved-fill-resume-terminal-step.js"
+import { createSettledApprovedFillTerminalAdmission, settledApprovedFillTerminalAdmissionData } from "./settled-approved-fill-terminal-admission.js"
+import type { ApprovedFillSettledTerminalProof } from "./approved-fill-settled-terminal-proof.js"
 import { appendTerminalEvent, withTurnTerminalTransaction } from "./turn-engine-terminal-transaction.js"
 import { applyCompletionRecovery, tagTaskGraphRepairRecovery, TASK_GRAPH_RECOVERY_REVISION } from "./completion-recovery-context.js"
 import { completeTurnCandidate } from "./turn-execution-final-candidate.js"
@@ -23,7 +25,7 @@ import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state
 
 const { terminalSteeringReadMock } = vi.hoisted(() => ({ terminalSteeringReadMock: vi.fn() }))
 const { updateRootObjectiveHistoryProjectionMock } = vi.hoisted(() => ({ updateRootObjectiveHistoryProjectionMock: vi.fn(async () => true) }))
-const { readApprovedClaim, readApprovedProof } = vi.hoisted(() => ({ readApprovedClaim: vi.fn(), readApprovedProof: vi.fn() }))
+const { readApprovedClaim, readApprovedProof, readSettledProof } = vi.hoisted(() => ({ readApprovedClaim: vi.fn(), readApprovedProof: vi.fn(), readSettledProof: vi.fn() }))
 vi.mock("../subagents/steering-reconciliation-read.js", async importOriginal => ({
   ...await importOriginal<typeof import("../subagents/steering-reconciliation-read.js")>(),
   readSteeringReconciliationStateForTerminal: (...args: unknown[]) => terminalSteeringReadMock(...args),
@@ -36,11 +38,15 @@ vi.mock("../canonical-approved-application-submit-resume-proof.js", async import
   ...await importOriginal<typeof import("../canonical-approved-application-submit-resume-proof.js")>(),
   readCanonicalApprovedApplicationSubmitResumeProof: readApprovedProof,
 }))
+vi.mock("./approved-fill-settled-terminal-proof.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./approved-fill-settled-terminal-proof.js")>(), readApprovedFillSettledTerminalProof: readSettledProof,
+}))
 beforeEach(() => {
   updateRootObjectiveHistoryProjectionMock.mockReset().mockResolvedValue(true)
   terminalSteeringReadMock.mockReset().mockResolvedValue({ unresolvedInputs: [] })
   readApprovedClaim.mockReset()
   readApprovedProof.mockReset()
+  readSettledProof.mockReset()
 })
 afterEach(() => vi.unstubAllEnvs())
 
@@ -68,6 +74,7 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
   pause?: boolean; planningRoot?: boolean; rootInterrupted?: boolean; leaseActive?: boolean; sessionStatus?: string; applicationTaskRows?: number; applicationFillerRows?: number; source?: string; executionMode?: string | null
   approvedFill?: { root?: { status: string; leaseOwner: string | null; leaseExpiresAt: Date | null }; missingRoot?: boolean
     linkedRootId?: string | null; stop?: boolean; lateBlock?: "pause" | "stop" | "lease expiry" | "root tuple"; failTurnWrite?: boolean }
+  settledFill?: boolean
 } = {}) {
   const calls: Call[] = []
   const events = new Map<string, Row>()
@@ -84,7 +91,7 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
   let sequence = 10n
   let turn: Row = { id: owner.turnId, status: "in_progress", finalResponse: null, source: options.source ?? "user", executionMode: options.executionMode ?? null,
     rootTaskId: options.approvedFill?.linkedRootId === undefined ? owner.rootTaskId : options.approvedFill.linkedRootId,
-    revision: 7, leaseExpiresAt: storedTurnExpiry,
+    revision: 7, leaseStartedAt: now, leaseExpiresAt: storedTurnExpiry,
     ...(currentTurnInput === undefined ? {} : { input: currentTurnInput }) }
   let root: Row = { id: owner.taskId, ...(options.approvedFill ? options.approvedFill.root ?? idleRoot
     : { status: "running", leaseOwner: owner.ownerId, leaseExpiresAt: owner.leaseExpiresAt }),
@@ -97,7 +104,7 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
   const client = {
     query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
       calls.push({ sql, values })
-      if (options.approvedFill && sql.startsWith("BEGIN")) snapshot = { tables: structuredClone(tables), turn: { ...turn }, root: { ...root }, sequence }
+      if ((options.approvedFill || options.settledFill) && sql.startsWith("BEGIN")) snapshot = { tables: structuredClone(tables), turn: { ...turn }, root: { ...root }, sequence }
       if (sql === "ROLLBACK" && snapshot) {
         const saved = snapshot
         tables.forEach((table, index) => {
@@ -111,6 +118,23 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
       if (/^BEGIN(?: ISOLATION LEVEL READ COMMITTED)?$/.test(sql) || ["COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config")) return { rows: [], rowCount: 0 }
       if (sql.includes("AS transaction_id")) return { rows: [{ transaction_id: "100" }], rowCount: 1 }
       if (sql.includes("pg_advisory_xact_lock")) return { rows: [], rowCount: 1 }
+      if (options.settledFill && sql.includes('turn."leaseStartedAt"=$9') && sql.includes('SELECT root."id",wall_clock."at"')) {
+        expect(values?.[8]).toEqual(now)
+        expect(values?.[9]).toEqual(storedTurnExpiry)
+        expect(sql).toContain("turn.interrupted")
+        expect(sql).toContain("session.pause_requested")
+        const valid = !options.pause && !options.rootInterrupted && !options.approvedFill?.stop && turn.status === "in_progress" && root.id === owner.rootTaskId
+          && root.status === "waiting_for_user" && root.leaseOwner === null && root.leaseExpiresAt === null
+        return { rows: valid ? [{ ...root, checkedAt: now, revision: turn.revision }] : [], rowCount: valid ? 1 : 0 }
+      }
+      if (options.settledFill && sql.includes('UPDATE "sub_agent_tasks"') && sql.includes('"leaseOwner"=turn."leaseOwnerId"')) {
+        const exact = values?.[0] === owner.sessionId && values[1] === owner.userId && values[2] === owner.turnId
+          && values[3] === root.id && values[4] === owner.ownerId && values[5] === owner.leaseVersion
+          && values[8] === now && values[9] === storedTurnExpiry && values[10] === root.status && values[11] === turn.revision
+        if (!exact || options.pause || options.rootInterrupted || root.status !== "waiting_for_user" || root.leaseOwner !== null) return { rows: [], rowCount: 0 }
+        root = { ...root, status: "running", leaseOwner: owner.ownerId, leaseExpiresAt: turn.leaseExpiresAt }
+        return { rows: [{ id: root.id, leaseOwner: root.leaseOwner, attemptCount: root.attemptCount }], rowCount: 1 }
+      }
       if (options.approvedFill && sql.includes('AS "checkedAt"')) {
         const blocked = options.pause || options.rootInterrupted || options.approvedFill.stop || turn.status !== "in_progress"
         const beforeRebind = sql.includes('SELECT root."id", wall_clock."at"')
@@ -332,7 +356,43 @@ const approvedProof: CanonicalApprovedApplicationSubmitResumeProof = {
   state: "form_filled", workerTaskId: null, outboxId: null,
 }
 const submittedIntentProof = { ...approvedProof, state: "submission_authorized" as const, workerTaskId: "worker-task-1", outboxId: "submit-outbox-1" }
+const settledOwner = { ...owner, leaseExpiresAt: storedTurnExpiry }
+const settledLease = { turnId: owner.turnId, sessionId: owner.sessionId, userId: owner.userId, ownerId: owner.ownerId,
+  leaseVersion: owner.leaseVersion, leaseStartedAt: now, leaseExpiresAt: storedTurnExpiry }
+const settledProof: ApprovedFillSettledTerminalProof = {
+  schemaVersion: "agent-harness.v2.approved-fill-settled-terminal-proof.v1", userId: owner.userId, sessionId: owner.sessionId,
+  fillTurnId: owner.turnId, rootTaskId: owner.rootTaskId, applicationTaskId: "application-1", jobId: "job-1",
+  turnOwnerId: owner.ownerId, turnLeaseVersion: owner.leaseVersion, turnLeaseStartedAt: now.toISOString(),
+  turnLeaseExpiresAt: storedTurnExpiry.toISOString(), rootAttemptCount: 1, fillerTaskId: "filler-1", fillerAttemptCount: 1,
+  sourceTurnId: "source-turn-1", sourceGraphRevision: 3, sourceRootTaskId: "source-root-1", writerTaskId: "writer-1",
+  reviewerTaskId: "reviewer-1", reviewerToolCallId: "review-call-1", reviewHash: "a".repeat(64),
+  reviewedArtifactId: "artifact-1", reviewedArtifactVersion: 2, reviewedContentHash: "b".repeat(64),
+  sourceDigest: "c".repeat(64), artifactHash: "d".repeat(64), approvalId: "approval-1", approvalRevision: 5,
+  approvalScopeHash: "e".repeat(64), approvalConsumedAt: "2026-09-25T10:00:10.000Z", materialHash: "f".repeat(64),
+  answersHash: "0".repeat(64), workerTaskId: "worker-task-1", outboxId: "outbox-1", submissionAttemptId: "attempt-1",
+  outboxPublishedAt: "2026-09-25T10:00:11.000Z", queuedEventId: "queued-1", executionId: "execution-1",
+  startedEventId: "started-1", settledEventId: "settled-1", terminalEventId: "terminal-1", terminalState: "completed",
+  attemptsMade: 1, attempts: 2, submittedResponsePresent: true,
+}
 
+async function prepareSettledCommit(overrides: { pause?: boolean; rootInterrupted?: boolean; approvedFill?: { stop?: boolean } } = {}) {
+  const fake = makePool([], undefined, { sessionStatus: "waiting_for_user", approvedFill: { ...overrides.approvedFill }, settledFill: true, ...overrides })
+  const startKey = `turn:${settledOwner.turnId}:event:turn-started`
+  await withTurnTerminalTransaction(fake.pool, settledOwner.userId, { guarded: true, reviewedFillSourceFence: false }, async client => {
+    const lock = await acquireRootTaskHistoryChronologyLock(client, settledOwner.userId)
+    const start = await appendTerminalEvent(client, { owner: settledOwner, id: "turn-start-1", itemId: null, type: "turn.started",
+      correlationId: settledOwner.turnId, causationId: null, idempotencyKey: startKey,
+      payload: { goal: "Approved Fill", taskId: settledOwner.taskId, rootTaskId: settledOwner.rootTaskId } })
+    return appendRootTaskHistoryChronologyWitness(client, { ...settledOwner, boundary: "turn_start", boundaryEventId: start.id }, lock)
+  })
+  fake.calls.length = 0
+  const descriptor = createSettledApprovedFillTerminalAdmission({ proof: settledProof, lease: settledLease, rootTaskId: settledOwner.rootTaskId,
+    approvals: { inspectSubmissionInTransaction: vi.fn() }, ordinal: 2, inputThroughSequence: 4n,
+    stepCount: 1, toolCallCount: 0, usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 } })
+  const data = settledApprovedFillTerminalAdmissionData(descriptor)!
+  return { fake, descriptor, proof: settledProof, candidate: { ...data.terminal, owner: settledOwner, response: data.response, now },
+    options: { settledApprovedFillAdmission: descriptor } }
+}
 async function prepareApprovedCommit(
   options: NonNullable<Parameters<typeof makePool>[2]> = {}, proof = approvedProof,
 ) {
@@ -1186,5 +1246,64 @@ describe("atomic Turn terminal commit", () => {
     const wrongOwner = makePool()
     await expect(commitTurnTerminal(wrongOwner.pool, { ...input, owner: { ...owner, userId: "user-other" } })).rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
     expect(wrongOwner.calls.some(({ sql }) => /INSERT INTO "agent_(items|events|outbox)"|UPDATE "(sub_agent_tasks|agent_turns)"/.test(sql))).toBe(false)
+  })
+})
+describe("settled approved Fill terminal admission", () => {
+  it("rebinds the exact idle Root, rereads settlement on the same client, and commits only fixed Worker outcome", async () => {
+    const { fake, candidate, options, proof } = await prepareSettledCommit()
+    readSettledProof.mockImplementation(async (client: unknown, selector: unknown) => {
+      expect(client).toBe(fake.client)
+      expect(selector).toMatchObject({ lease: settledLease, rootTaskId: settledOwner.rootTaskId,
+        applicationTaskId: proof.applicationTaskId, approvalId: proof.approvalId })
+      expect(fake.state.root).toMatchObject({ status: "running", leaseOwner: settledOwner.ownerId, leaseExpiresAt: storedTurnExpiry })
+      fake.calls.push({ sql: "SETTLED_PROOF_READ" })
+      return proof
+    })
+    const completed = await commitTurnTerminal(fake.pool, candidate, undefined, options)
+    const rebindAt = fake.calls.findIndex(({ sql }) => sql.includes('UPDATE "sub_agent_tasks"') && sql.includes('"leaseOwner"=turn."leaseOwnerId"'))
+    const proofAt = fake.calls.findIndex(({ sql }) => sql === "SETTLED_PROOF_READ")
+    const stepAt = fake.calls.findIndex(({ sql }) => sql.startsWith('INSERT INTO "agent_steps"'))
+    expect(rebindAt).toBeGreaterThan(-1)
+    expect(rebindAt).toBeLessThan(proofAt)
+    expect(proofAt).toBeLessThan(stepAt)
+    expect(fake.state.turn.status).toBe("completed")
+    expect(fake.state.root.status).toBe("completed")
+    expect(completed.finalItemId).toBe(candidate.finalItemId)
+    expect(fake.items.get(candidate.finalItemId)?.content).toMatchObject({ text: "The Worker recorded the application submission as completed." })
+    expect(fake.events.size).toBeGreaterThan(3)
+    expect([...fake.events.values()].some(event => event.type === "turn.completed")).toBe(true)
+    expect(fake.successors.size).toBe(0)
+    expect(fake.calls.some(({ sql }) => sql.includes('FROM "agent_inputs"'))).toBe(false)
+    const proofReads = readSettledProof.mock.calls.length
+    const replay = await commitTurnTerminal(fake.pool, candidate, undefined, options)
+    expect(replay.finalItemId).toBe(completed.finalItemId)
+    expect(readSettledProof).toHaveBeenCalledTimes(proofReads)
+    expect(fake.steps.size).toBe(1)
+    expect(fake.items.size).toBe(1)
+  })
+
+  it("rolls back the provisional rebind and every terminal write when the exact reread differs", async () => {
+    const { fake, candidate, options, proof } = await prepareSettledCommit()
+    readSettledProof.mockImplementation(async (client: unknown) => {
+      expect(client).toBe(fake.client)
+      expect(fake.state.root).toMatchObject({ status: "running", leaseOwner: settledOwner.ownerId })
+      fake.calls.push({ sql: "SETTLED_PROOF_READ" })
+      return { ...proof, materialHash: "9".repeat(64) }
+    })
+    await expect(commitTurnTerminal(fake.pool, candidate, undefined, options)).rejects.toThrow("settled_approved_fill_terminal_proof_invalid")
+    expect(fake.state.root).toMatchObject(idleRoot)
+    expect(fake.steps.size).toBe(0)
+    expect(fake.items.size).toBe(0)
+    expect([...fake.events.values()].some(event => event.type === "turn.completed")).toBe(false)
+    expect(fake.calls.at(-1)?.sql).toBe("ROLLBACK")
+  })
+
+  it.each([{ pause: true }, { approvedFill: { stop: true } }])("keeps pause and Stop rejection ahead of proof and terminal writes", async gate => {
+    const { fake, candidate, options } = await prepareSettledCommit(gate)
+    await expect(commitTurnTerminal(fake.pool, candidate, undefined, options)).rejects.toThrow()
+    expect(readSettledProof).not.toHaveBeenCalled()
+    expect(fake.state.root).toMatchObject(idleRoot)
+    expect(fake.steps.size).toBe(0)
+    expect(fake.calls.at(-1)?.sql).toBe("ROLLBACK")
   })
 })

@@ -3,7 +3,7 @@ import type pg from "pg"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import { parseRootOutputTokenBudget, ROOT_OUTPUT_TOKEN_BUDGET_ENV } from "@jobcopilot/shared/root-output-token-budget"
 import type { ExecutionOwnerFence, TurnExecutionOwnerFence } from "../execution-owner.js"
-import { assertSessionTerminalAdmission, rebindApprovedFillRootForTerminalAdmission, type SessionTerminalAdmission } from "../session-gate.js"
+import { assertSessionTerminalAdmission, rebindApprovedFillRootForTerminalAdmission, rebindSettledApprovedFillRootForTerminalAdmission, type SessionTerminalAdmission } from "../session-gate.js"
 import { toRepositoryJson, type AtomicTurnCompletionInput, type AtomicTurnCompletionResult, type TurnEngineEvent, type TurnEngineEventInput } from "./turn-engine-types.js"
 import type { TurnEngineCompletionGateResult } from "./turn-execution-types.js"
 import { steeringReconciliationRecoveryError, TASK_GRAPH_VERIFICATION_BLOCKER } from "./turn-execution-completion-gate.js"
@@ -15,6 +15,7 @@ import { STEERING_MARKER_EVENT_TYPE, parseSteeringMarkerPayload, type SteeringMa
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
 import { appendTerminalEvent, conflict, sameTerminalJson as sameJson, withTurnTerminalTransaction } from "./turn-engine-terminal-transaction.js"
 import type { ApprovedFillResumeTerminalStepDescriptor } from "./approved-fill-resume-terminal-step.js"
+import { settledApprovedFillTerminalAdmissionData, settledApprovedFillTerminalInputMatches, writeSettledApprovedFillTerminalStep, type SettledApprovedFillTerminalAdmission } from "./settled-approved-fill-terminal-admission.js"
 
 export { conflict } from "./turn-engine-terminal-transaction.js"
 
@@ -94,20 +95,25 @@ function events(input: TerminalInput, startedBy: string): TurnEngineEventInput[]
 }
 export async function commitTurnTerminal(
   pool: Pool, input: TerminalInput, finalizationGuard?: TurnEngineTerminalGuard,
-  options?: Readonly<{ reviewedFillSourceFence?: true; approvedFillResumeStep?: ApprovedFillResumeTerminalStepDescriptor }>,
+  options?: Readonly<{ reviewedFillSourceFence?: true; approvedFillResumeStep?: ApprovedFillResumeTerminalStepDescriptor; settledApprovedFillAdmission?: SettledApprovedFillTerminalAdmission }>,
 ): Promise<AtomicTurnCompletionResult> {
   if (input.owner.kind !== "turn") throw conflict(`child final response ${input.owner.taskId}`)
   const owner = input.owner
   if (owner.taskId !== owner.rootTaskId) throw conflict(`root task ${owner.taskId}`)
-  const descriptor = options?.approvedFillResumeStep
-  const reviewedFillSourceFence = descriptor !== undefined || options?.reviewedFillSourceFence === true
-  if (reviewedFillSourceFence && !finalizationGuard) throw conflict("reviewed Fill finalization guard")
+  const descriptor = options?.approvedFillResumeStep, settled = options?.settledApprovedFillAdmission
+  if (descriptor && settled) throw conflict("multiple private Fill terminal descriptors")
+  const reviewedFillSourceFence = descriptor !== undefined || settled !== undefined || options?.reviewedFillSourceFence === true
+  if (reviewedFillSourceFence && !finalizationGuard && !settled) throw conflict("reviewed Fill finalization guard")
+  if (settled && (finalizationGuard || !settledApprovedFillTerminalInputMatches(settled, input, input.response))) throw conflict("settled Fill terminal descriptor")
   const approvedStep = descriptor === undefined ? undefined : await import("./approved-fill-resume-terminal-step.js")
+  const settledStep = settled === undefined ? undefined : settledApprovedFillTerminalAdmissionData(settled)
   if (descriptor !== undefined) {
     const step = approvedStep?.approvedFillResumeTerminalStepData(descriptor)
     if (!step || step.stepId !== input.stepId) throw conflict("approved Fill terminal Step")
   }
-  return withTurnTerminalTransaction(pool, owner.userId, { guarded: Boolean(finalizationGuard), reviewedFillSourceFence }, async client => {
+  if (settled !== undefined && (!settledStep || settledStep.stepId !== input.stepId)) throw conflict("settled Fill terminal Step")
+  const leaseGuard = Boolean(finalizationGuard || settled)
+  return withTurnTerminalTransaction(pool, owner.userId, { guarded: leaseGuard, reviewedFillSourceFence }, async client => {
     const chronologyLock = await acquireRootTaskHistoryChronologyLock(client, owner.userId)
     const session = await client.query<Row>(`SELECT "id" FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2 AND "status" NOT IN ('aborted', 'archived') FOR UPDATE`, [owner.sessionId, owner.userId])
     if (!session.rows[0]) throw conflict(`session ${owner.sessionId}`)
@@ -127,15 +133,15 @@ export async function commitTurnTerminal(
       ...(input.interactiveDiscoveryShortlist === undefined ? {} : { structuredResult: { interactiveDiscoveryShortlist: input.interactiveDiscoveryShortlist } }),
     }
     const committed = turnRow.status === "completed"
-    const privateReplay = committed && descriptor !== undefined
+    const privateReplay = committed && (descriptor !== undefined || settled !== undefined)
     if (committed && (turnRow.finalResponse !== input.response || task.status !== "completed" || task.leaseOwner !== null || Number(task.attemptCount) !== 1 || !sameJson(task.result, result))) throw conflict(`terminal receipt ${owner.turnId}`)
     if (!committed && (turnRow.status !== "in_progress" || Number(task.attemptCount) !== 1
-      || (descriptor === undefined && (task.status !== "running" || task.leaseOwner !== owner.ownerId)))) throw conflict(`root task ${owner.taskId} fence`)
+      || (descriptor === undefined && settled === undefined && (task.status !== "running" || task.leaseOwner !== owner.ownerId)))) throw conflict(`root task ${owner.taskId} fence`)
     let terminalAdmission: SessionTerminalAdmission | undefined
     if (!committed) {
-      terminalAdmission = descriptor === undefined
-        ? await assertSessionTerminalAdmission(client, { ...owner, source: typeof turnRow.source === "string" ? turnRow.source : null, executionMode: typeof turnRow.executionMode === "string" ? turnRow.executionMode : null })
-        : await rebindApprovedFillRootForTerminalAdmission(client, owner, descriptor, chronologyLock)
+      terminalAdmission = settled ? await rebindSettledApprovedFillRootForTerminalAdmission(client, owner, settled, chronologyLock)
+        : descriptor ? await rebindApprovedFillRootForTerminalAdmission(client, owner, descriptor, chronologyLock)
+          : await assertSessionTerminalAdmission(client, { ...owner, source: typeof turnRow.source === "string" ? turnRow.source : null, executionMode: typeof turnRow.executionMode === "string" ? turnRow.executionMode : null })
       if (task.interruptRequestedAt != null) throw conflict(`root task ${owner.taskId} interrupted`)
       try {
         await assertTerminalPlanningRootHasNoUnresolvedSteering(client, task.allowedActions, {
@@ -149,17 +155,17 @@ export async function commitTurnTerminal(
       }
     }
     let pendingFollowUp: Row | undefined
-    if (!committed) pendingFollowUp = (await client.query<Row>(`SELECT "id", "targetTurnId", "clientMessageId", "content" FROM "agent_inputs"
+    if (!committed && !settled) pendingFollowUp = (await client.query<Row>(`SELECT "id", "targetTurnId", "clientMessageId", "content" FROM "agent_inputs"
       WHERE "sessionId" = $1 AND "userId" = $2 AND "targetTurnId" IS NOT NULL AND "delivery" = 'follow_up'
         AND "status" IN ('accepted', 'queued') AND "consumedByStepId" IS NULL AND "consumedAt" IS NULL AND "cancelledAt" IS NULL
       ORDER BY "acceptedSequence" ASC, "id" ASC LIMIT 1 FOR UPDATE`, [owner.sessionId, owner.userId])).rows[0]
     const pendingFollowUpBudget = pendingFollowUp
       ? parseRootOutputTokenBudget(process.env[ROOT_OUTPUT_TOKEN_BUDGET_ENV])
       : undefined
-    const prior = descriptor === undefined ? await client.query<Row>(`SELECT "id" FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "idempotencyKey" = $3 FOR UPDATE`,
+    const prior = descriptor === undefined && settled === undefined ? await client.query<Row>(`SELECT "id" FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "idempotencyKey" = $3 FOR UPDATE`,
       [owner.sessionId, owner.turnId, `turn:${owner.turnId}:event:step-completed:${input.stepId}`]) : undefined
-    if (descriptor === undefined && !prior?.rows[0]) throw conflict(`completed step event ${input.stepId}`)
-    if (!committed && finalizationGuard) {
+    if (descriptor === undefined && settled === undefined && !prior?.rows[0]) throw conflict(`completed step event ${input.stepId}`)
+    if (!committed && finalizationGuard && !settled) {
       const decision = await finalizationGuard(client, input, terminalAdmission!)
       if (!decision || typeof decision !== "object" || decision.ok !== true) {
         if (decision && decision.blocker === TASK_GRAPH_VERIFICATION_BLOCKER && typeof decision.feedback === "string" && decision.feedback.length <= 512) {
@@ -175,9 +181,10 @@ export async function commitTurnTerminal(
         throw conflict(`selected-job finalization${decision && "blocker" in decision ? ` ${decision.blocker}` : ""}`)
       }
     }
-    const completedStepEventId = descriptor === undefined ? String(prior!.rows[0]!.id)
-      : await approvedStep!.writeApprovedFillResumeTerminalStep({ client, owner, terminal: input, descriptor, chronologyLock, now: input.now,
-        alreadyCommitted: committed, appendEvent: appendTerminalEvent })
+    const completedStepEventId = settled ? await writeSettledApprovedFillTerminalStep({ client, owner, terminal: input, response: input.response, descriptor: settled,
+      chronologyLock, now: input.now, alreadyCommitted: committed, appendEvent: appendTerminalEvent })
+      : descriptor ? await approvedStep!.writeApprovedFillResumeTerminalStep({ client, owner, terminal: input, descriptor, chronologyLock, now: input.now,
+        alreadyCommitted: committed, appendEvent: appendTerminalEvent }) : String(prior!.rows[0]!.id)
     const content = input.finalContent
     const insertedItem = privateReplay ? undefined : await client.query<{ id: string; revision: number }>(`INSERT INTO "agent_items"
       ("id", "sessionId", "turnId", "stepId", "taskId", "type", "status", "phase", "revision", "content", "startedAt", "completedAt", "updatedAt")
@@ -199,14 +206,14 @@ export async function commitTurnTerminal(
     if (!committed) {
       const updatedRoot = await client.query(`UPDATE "sub_agent_tasks" SET "status" = 'completed', "result" = $1::jsonb, "failureReason" = NULL,
         "leaseOwner" = NULL, "leaseExpiresAt" = NULL, "completedAt" = $2, "updatedAt" = $2
-        WHERE "id" = $3 AND "sessionId" = $4 AND "turnId" = $5 AND "rootTaskId" = $3 AND "status" = 'running' AND "leaseOwner" = $6 AND "attemptCount" = 1${finalizationGuard ? ` AND "leaseExpiresAt" > clock_timestamp() AND "interruptRequestedAt" IS NULL` : ""}`,
+        WHERE "id" = $3 AND "sessionId" = $4 AND "turnId" = $5 AND "rootTaskId" = $3 AND "status" = 'running' AND "leaseOwner" = $6 AND "attemptCount" = 1${leaseGuard ? ` AND "leaseExpiresAt" > clock_timestamp() AND "interruptRequestedAt" IS NULL` : ""}`,
       [json(result), input.now, owner.taskId, owner.sessionId, owner.turnId, owner.ownerId])
       if (updatedRoot.rowCount !== 1) throw conflict(`root task ${owner.taskId} completion`)
       const updatedTurn = await client.query(`UPDATE "agent_turns" SET "status" = 'completed', "finalResponse" = $1, "error" = NULL,
         "inputTokens" = $2, "outputTokens" = $3, "estimatedCostUsd" = $4, "durationMs" = CASE WHEN "startedAt" IS NULL THEN "durationMs" ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM ($5::timestamp(3) - "startedAt")) * 1000)::int) END,
         "leaseOwnerId" = NULL, "leaseExpiresAt" = NULL, "leaseStartedAt" = NULL, "completedAt" = $5, "revision" = "revision" + 1, "updatedAt" = $5
         WHERE "id" = $6 AND "sessionId" = $7 AND "userId" = $8 AND "rootTaskId" = $9 AND "status" = 'in_progress'
-          AND "leaseOwnerId" = $10 AND "leaseVersion" = $11 AND "leaseExpiresAt" > ${finalizationGuard ? "clock_timestamp()" : "$5"}`,
+          AND "leaseOwnerId" = $10 AND "leaseVersion" = $11 AND "leaseExpiresAt" > ${leaseGuard ? "clock_timestamp()" : "$5"}`,
       [input.response, input.usage.inputTokens, input.usage.outputTokens, input.usage.estimatedCostUsd, input.now, owner.turnId, owner.sessionId, owner.userId, owner.taskId, owner.ownerId, owner.leaseVersion])
       if (updatedTurn.rowCount !== 1) throw conflict(`turn ${owner.turnId} completion`)
       if (pendingFollowUp && pendingFollowUpBudget) {
