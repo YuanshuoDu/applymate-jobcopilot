@@ -2258,10 +2258,12 @@ async function collectExplicitOwnerBuildCleanup(observer: Pool, queue: BuildWitn
   }
 }
 
-type OwnerBuildChildDispatch = { taskId: string; rootTaskId: string; attemptCount: number }
+type OwnerBuildChildDispatch = { outboxId: string; taskId: string; rootTaskId: string; role: string; status: string;
+  attemptCount: number; publishedAt: Date | null; lastError: string | null }
 async function readOwnerBuildChildDispatches(observer: Pool, userId: string, sessionId: string) {
   const dispatches = await observer.query<OwnerBuildChildDispatch>(
-    'SELECT task."id" AS "taskId",task."rootTaskId", dispatch."attemptCount"'
+    'SELECT dispatch."id" AS "outboxId",task."id" AS "taskId",task."rootTaskId",task."role",task."status",'
+    + 'dispatch."attemptCount",dispatch."publishedAt",dispatch."lastError"'
     + ' FROM "agent_outbox" AS dispatch JOIN "sub_agent_tasks" AS task ON task."sessionId"=dispatch."aggregateId"'
     + ' AND task."id"=dispatch."payload"->>\'taskId\' JOIN "agent_sessions" AS session ON session."id"=task."sessionId"'
     + ' WHERE dispatch."topic"=\'agent.subagent.dispatch\' AND dispatch."aggregateId"=$1 AND session."userId"=$2 LIMIT 8',
@@ -2269,6 +2271,37 @@ async function readOwnerBuildChildDispatches(observer: Pool, userId: string, ses
   )
   ownerBuildCheck(dispatches.rows.length < 8, "child_cleanup_dispatch_overflow")
   return dispatches.rows
+}
+
+async function waitOwnerBuildChildDispatchPublished(observer: Pool, userId: string, sessionId: string,
+  admission: OwnerBuildChildDispatch, worker: BuildWitnessWorker) {
+  try {
+    return await waitForOwnerBuild("probe_child_dispatch_published", async () => {
+      const rows = await readOwnerBuildChildDispatches(observer, userId, sessionId), row = rows[0]
+      ownerBuildCheck(rows.length === 1 && row?.outboxId === admission.outboxId
+        && row.taskId === admission.taskId && row.rootTaskId === admission.rootTaskId,
+      "probe_child_dispatch_scope_changed")
+      if (row.publishedAt === null) return undefined
+      ownerBuildCheck(row.attemptCount === 1 && row.lastError === null,
+        "probe_child_dispatch_first_publish_unproved")
+      return row
+    }, worker)
+  } catch (error: unknown) {
+    if (error instanceof OwnerBuildWitnessError && error.message === "probe_child_dispatch_published_timeout") {
+      const rows = await readOwnerBuildChildDispatches(observer, userId, sessionId).catch(() => [])
+      const allowedRoles = new Set(["analyst", "prepare", "reviewer", "scout", "writer"])
+      const allowedStatuses = new Set(["queued", "running", "waiting", "completed", "failed", "interrupted", "cancelled"])
+      const candidates = rows.slice(0, 2).map(row => ({
+        role: allowedRoles.has(row.role) ? row.role : "other",
+        status: allowedStatuses.has(row.status) ? row.status : "other",
+        attemptCount: Number.isSafeInteger(row.attemptCount) && row.attemptCount >= 0 ? Math.min(row.attemptCount, 1000) : null,
+        published: row.publishedAt !== null,
+        hasError: typeof row.lastError === "string" && row.lastError.length > 0,
+      }))
+      console.error(JSON.stringify({ diagnostic: "probe_child_dispatch_unpublished", rowCount: rows.length, candidates }))
+    }
+    throw error
+  }
 }
 
 async function cleanOwnerBuildChildJobs(queue: Queue<{ taskId: string; sessionId: string; rootTaskId: string }>,
@@ -2486,6 +2519,7 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     probeDispatches = await readOwnerBuildChildDispatches(observer, ownerId, ownedProbeSessionId!)
     ownerBuildCheck(probeDispatches.length === 1 && probeDispatches[0]?.taskId === plan.taskId
       && probeDispatches[0]?.rootTaskId === plan.rootTaskId && await childQueue.isPaused(), "probe_child_dispatch_unproved")
+    const admittedDispatch = probeDispatches[0]!
     buildWitnessCommand(workerB, "resume-plan-replay")
     await ownerBuildMarker(workerB, "OWNER_BUILD_REPLAYED")
     const parkedProbe = await waitBuildTurnParked(observer, probe, workerB, "waiting_for_dependency")
@@ -2494,8 +2528,10 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
       && replay.taskId === parkedProbe.rootTaskId && replay.payload.acceptedInputRevision === original.payload.acceptedInputRevision
       && canonicalJson(replay.payload) === canonicalJson(original.payload), "native_snapshot_replaced")
     await waitOwnerBuildFreshChildWait(observer, probe, plan.rootTaskId, plan.taskId, workerB)
-    const dispatch = probeDispatches[0]!
-    const childJobId = subagentDispatchJobId(plan.taskId, dispatch.attemptCount)
+    const publishedDispatch = await waitOwnerBuildChildDispatchPublished(observer, ownerId, probeSessionId, admittedDispatch, workerB)
+    const childJobGeneration = publishedDispatch.attemptCount - 1
+    ownerBuildCheck(childJobGeneration === 0, "probe_child_dispatch_generation_unproved")
+    const childJobId = subagentDispatchJobId(plan.taskId, childJobGeneration)
     await waitForOwnerBuild("probe_child_delivery_held", async () => {
       const childJob = await childQueue.getJob(childJobId)
       if (!childJob) return undefined
@@ -2513,7 +2549,9 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     const completedJob = await childQueue.getJob(childJobId)
     ownerBuildCheck(completedChild.rootTaskId === plan.rootTaskId && completedChild.taskId === plan.taskId
       && completedChild.summary === "Current Platform Engineer role at Synthetic current probe was assessed."
-      && completedDispatches.length === 1 && completedDispatches[0]?.taskId === plan.taskId
+      && completedDispatches.length === 1 && completedDispatches[0]?.outboxId === publishedDispatch.outboxId
+      && completedDispatches[0]?.taskId === plan.taskId && completedDispatches[0]?.attemptCount === 1
+      && completedDispatches[0]?.publishedAt !== null && completedDispatches[0]?.lastError === null
       && completedJob?.id === childJobId && completedJob.attemptsStarted === 1 && await completedJob.getState() === "completed",
     "probe_child_final_delivery_unproved")
 
