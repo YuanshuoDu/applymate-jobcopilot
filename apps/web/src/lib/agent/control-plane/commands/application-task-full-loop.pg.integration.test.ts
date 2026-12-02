@@ -114,6 +114,15 @@ function diagnosticMachineErrorCode(value: unknown): string | null {
   return typeof value === "string" && SAFE_DIAGNOSTIC_ERROR_CODES.has(value) ? value : "present"
 }
 
+const SAFE_MODEL_FAILURE_CODES = new Set([
+  "application_fill_fixture_model_validation_failed", "application_fill_tool_transcript_invalid", "application_fill_tool_use_id_invalid",
+  "application_fill_plan_receipt_missing_ready_task", "application_fill_plan_receipt_invalid", "application_fill_wait_limit_exceeded",
+  "application_fill_wait_output_missing", "application_fill_wait_output_invalid", "application_fill_wait_scope_or_status_invalid",
+  "application_fill_wait_terminal_interrupted", "application_fill_wait_terminal_closed", "application_fill_child_terminal_status_invalid",
+  "model_execution_failed", "final_unverified", "step_limit", "model_incomplete", "persistence_conflict", "invalid_output",
+  "budget_exhausted", "no_progress", "evidence_missing", "evidence_conflict", "business_precondition_failed", "discovery_memory_overflow",
+])
+
 const SAFE_SUBMIT_OUTBOX_ERROR_CATEGORIES = [
   "queue_delivery_or_ack_failed",
   "terminal:invalid_intent_payload",
@@ -262,7 +271,7 @@ const testDb = new PrismaClient({ datasources: { db: { url: databaseUrl ?? DATAB
 const workerRequire = createRequire(new URL("../../../../../../worker/package.json", import.meta.url))
 const { Queue } = workerRequire("bullmq") as { Queue: new (name: string, options: { connection: { host: string; port: number; db: number } }) => {
   getJobs(states: readonly string[], start: number, end: number): Promise<Array<{ id?: string; data: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> }>>
-  getJob(id: string): Promise<{ id?: string; name: string; data: unknown; failedReason?: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> } | undefined>
+  getJob(id: string): Promise<{ id?: string; name: string; data: unknown; failedReason?: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; opts?: { attempts?: number }; getState(): Promise<string>; remove(): Promise<void> } | undefined>
   add(name: string, data: unknown, options: { jobId: string }): Promise<{ id?: string; getState(): Promise<string> }>
   pause(): Promise<void>
   resume(): Promise<void>
@@ -346,6 +355,26 @@ const completedFillRequestObservations = ["no_matching_request", "request_seen_w
 const completedFillAttachmentCapturePrefix = "REVIEWED_MULTIPART_CAPTURE"
 const completedFillAttachmentCaptures = ["bound", "attachment_unavailable", "headers_unavailable",
   "attachment_mismatch", "first_name_mismatch", "length_mismatch"] as const
+const completedFillAttachmentDiagnosticPrefix = "REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC"
+const completedFillAttachmentDiagnostics = ["request_body_unavailable", "multipart_attachment_rejected", "capture_observation_failed",
+  "multipart_parse_rejected", "multipart_structure_rejected", "cover_letter_rejected", "first_name_rejected",
+  "resume_part_rejected", "resume_mime_rejected", "resume_size_rejected", "resume_read_rejected", "resume_signature_rejected"] as const
+const reviewedMultipartReleaseEntryMarker = "REVIEWED_MULTIPART_RELEASE_ENTERED"
+const reviewedMultipartContentLengthPrefix = "REVIEWED_MULTIPART_CONTENT_LENGTH_RELATION"
+const reviewedMultipartContentLengthRelations = ["absent", "matches", "mismatch", "invalid", "unavailable"] as const
+const reviewedMultipartGatePhasePrefix = "REVIEWED_MULTIPART_GATE_PHASE"
+const reviewedMultipartGatePhases = ["route_entry", "candidate_admitted", "candidate_rejected", "verification_rejected", "verification_accepted",
+  "fence_stopped", "fence_inactive", "fence_uncertain", "fence_ready", "release_invoked",
+  "fence_marker_lineage_superseded", "fence_marker_scope_mismatch", "fence_marker_selection_mismatch",
+  "fence_marker_task_state_mismatch", "fence_marker_attempt_mismatch", "fence_marker_approval_mismatch",
+  "fence_marker_attempt_missing", "fence_marker_attempt_ambiguous", "fence_marker_attempt_identity_mismatch",
+  "fence_marker_attempt_constraint_mismatch", "fence_marker_attempt_state_mismatch", "fence_marker_attempt_artifact_mismatch",
+  "fence_marker_start_marker_mismatch", "fence_marker_material_proof_mismatch", "fence_marker_cas_miss",
+  "fence_boundary_lineage_superseded", "fence_boundary_scope_mismatch", "fence_boundary_selection_mismatch",
+  "fence_boundary_task_state_mismatch", "fence_boundary_attempt_mismatch", "fence_boundary_approval_mismatch",
+  "fence_boundary_attempt_missing", "fence_boundary_attempt_ambiguous", "fence_boundary_attempt_identity_mismatch",
+  "fence_boundary_attempt_constraint_mismatch", "fence_boundary_attempt_state_mismatch", "fence_boundary_attempt_artifact_mismatch",
+  "fence_boundary_start_marker_mismatch", "fence_boundary_material_proof_mismatch"] as const
 const completedFillRouteBoundaryPrefix = "COMPLETED_FILL_ROUTE_BOUNDARY"
 const completedFillRouteBoundaries = ["route_install_registered", "route_install_unconfirmed", "route_arm_accepted", "route_arm_rejected",
   "route_entry_same_page_main_frame", "route_entry_other_page", "route_entry_other_frame", "route_entry_relation_unknown",
@@ -1458,6 +1487,251 @@ async function waitForSubmissionTerminalProof(expected: {
   throw new Error(`Timed out waiting for one exact Worker submission terminal proof; count=${latestCount}`)
 }
 
+const MULTIPART_TERMINAL_TASK_STATUSES = ["queued", "filling", "waiting_for_authorization", "waiting_for_user", "submitted", "failed", "cancelled"] as const
+const MULTIPART_TERMINAL_CHECKPOINTS = ["form_filled", "submission_authorized", "browser_active", "submission_request_started",
+  "submission_verified", "submission_uncertain", "submission_blocked", "user_takeover", "turn_stopped_before_submit"] as const
+const MULTIPART_QUEUE_STATES = ["waiting", "wait", "active", "delayed", "completed", "failed", "paused", "waiting-children", "prioritized"] as const
+const MULTIPART_ATTEMPT_STATES = ["reserved", "submitted", "failed"] as const
+const MULTIPART_ATTACHMENT_DIAGNOSTIC_STATES = [...completedFillAttachmentDiagnostics, "not_observed", "unknown"] as const
+
+function safeDiagnosticEnum(value: unknown, allowed: readonly string[], fallback = "other"): string {
+  return typeof value === "string" && allowed.includes(value) ? value : fallback
+}
+
+function safeDiagnosticCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000 ? value : null
+}
+
+function completedFillAttachmentDiagnostic(lines: readonly string[]) {
+  const candidates = lines.filter(line => line === completedFillAttachmentDiagnosticPrefix || line.startsWith(completedFillAttachmentDiagnosticPrefix))
+  if (candidates.length === 0) return "not_observed"
+  if (candidates.length !== 1) return "unknown"
+  const line = candidates[0]!
+  return completedFillAttachmentDiagnostics.find(value => line === completedFillAttachmentDiagnosticPrefix + " " + value) ?? "unknown"
+}
+
+function reviewedMultipartReleaseEntry(lines: readonly string[]) {
+  const candidates = lines.filter(line => line === reviewedMultipartReleaseEntryMarker || line.startsWith(reviewedMultipartReleaseEntryMarker + " "))
+  if (candidates.length === 0) return "not_observed"
+  return candidates.length === 1 && candidates[0] === reviewedMultipartReleaseEntryMarker ? "entered" : "unknown"
+}
+
+function reviewedMultipartContentLengthRelation(lines: readonly string[]) {
+  const candidates = lines.filter(line => line === reviewedMultipartContentLengthPrefix || line.startsWith(reviewedMultipartContentLengthPrefix + " "))
+  if (candidates.length === 0) return "not_observed"
+  if (candidates.length !== 1) return "unknown"
+  const prefix = reviewedMultipartContentLengthPrefix + " "
+  return reviewedMultipartContentLengthRelations.find(value => candidates[0] === prefix + value) ?? "unknown"
+}
+
+function reviewedMultipartGatePhaseTrace(lines: readonly string[]) {
+  const values = lines.filter(line => line === reviewedMultipartGatePhasePrefix || line.startsWith(reviewedMultipartGatePhasePrefix + " "))
+  if (values.length > reviewedMultipartGatePhases.length) return ["unknown"]
+  return values.map(line => safeDiagnosticEnum(line.slice(reviewedMultipartGatePhasePrefix.length).trim(), reviewedMultipartGatePhases, "unknown"))
+}
+
+function multipartTerminalProofDiagnosticProjection(input: {
+  attachmentCapture: unknown; attachmentDetail: unknown; releaseEntry: unknown; contentLengthRelation: unknown
+  routePhases: unknown; receiver: unknown; task: unknown; attempt: unknown; queue: unknown; proof: unknown; reconciliationFailed: unknown
+}) {
+  const receiver = jsonRecord(input.receiver), task = jsonRecord(input.task), attempt = jsonRecord(input.attempt)
+  const queue = jsonRecord(input.queue), proof = jsonRecord(input.proof)
+  const captureLabels = [...completedFillAttachmentCaptures, "not_observed", "unknown"]
+  return {
+    attachmentCapture: safeDiagnosticEnum(input.attachmentCapture, captureLabels),
+    attachmentDetail: safeDiagnosticEnum(input.attachmentDetail, MULTIPART_ATTACHMENT_DIAGNOSTIC_STATES),
+    releaseEntry: safeDiagnosticEnum(input.releaseEntry, ["entered", "not_observed", "unknown"], "unknown"),
+    contentLengthRelation: safeDiagnosticEnum(input.contentLengthRelation, [...reviewedMultipartContentLengthRelations, "not_observed", "unknown"], "unknown"),
+    routePhases: Array.isArray(input.routePhases) ? input.routePhases.slice(0, reviewedMultipartGatePhases.length)
+      .map(value => safeDiagnosticEnum(value, reviewedMultipartGatePhases, "unknown")) : ["unknown"],
+    receiver: { requests: safeDiagnosticCount(receiver?.requests), accepted: safeDiagnosticCount(receiver?.accepted), receipts: safeDiagnosticCount(receiver?.receipts) },
+    task: {
+      identity: safeDiagnosticEnum(task?.identity, ["exact", "missing", "ambiguous", "unavailable"]),
+      status: safeDiagnosticEnum(task?.status, MULTIPART_TERMINAL_TASK_STATUSES),
+      checkpoint: safeDiagnosticEnum(task?.checkpoint, MULTIPART_TERMINAL_CHECKPOINTS),
+    },
+    attempt: {
+      identity: safeDiagnosticEnum(attempt?.identity, ["exact", "missing", "ambiguous", "mismatch", "unavailable"]),
+      state: safeDiagnosticEnum(attempt?.state, MULTIPART_ATTEMPT_STATES),
+      responsePresent: attempt?.responsePresent === true,
+      constraintMatches: attempt?.constraintMatches === true,
+    },
+    queue: {
+      identity: safeDiagnosticEnum(queue?.identity, ["exact", "missing", "mismatch", "unavailable"]),
+      state: safeDiagnosticEnum(queue?.state, MULTIPART_QUEUE_STATES, "not_checked"),
+      attemptsMade: safeDiagnosticCount(queue?.attemptsMade), attemptsStarted: safeDiagnosticCount(queue?.attemptsStarted),
+      stalledCounter: safeDiagnosticCount(queue?.stalledCounter), attempts: safeDiagnosticCount(queue?.attempts),
+    },
+    proof: {
+      rows: safeDiagnosticEnum(proof?.rows, ["none", "one", "multiple", "unavailable"]),
+      identity: safeDiagnosticEnum(proof?.identity, ["exact", "invalid", "missing", "ambiguous", "unavailable"]),
+      terminalState: safeDiagnosticEnum(proof?.terminalState, ["completed", "failed"]),
+      attemptsMade: safeDiagnosticCount(proof?.attemptsMade), attempts: safeDiagnosticCount(proof?.attempts),
+    },
+    reconciliationFailed: input.reconciliationFailed === true,
+  }
+}
+
+async function multipartTerminalProofDiagnostic(input: {
+  userId: string; jobId: string; sessionId: string; applicationTaskId: string; fillTurnId: string; workerTaskId: string
+  approvalId: string; constraintHash: string; attachmentCapture: unknown; worker: Child
+}) {
+  const [stats, taskRows, attemptRows, proofRows] = await Promise.all([
+    requestFixtureStats().catch(() => null),
+    testDb.applicationTask.findMany({ where: { id: input.applicationTaskId, userId: input.userId, jobId: input.jobId,
+      sessionId: input.sessionId, fillTurnId: input.fillTurnId, workerTaskId: input.workerTaskId },
+    select: { status: true, checkpoint: true }, take: 2 }).catch(() => null),
+    testDb.submissionAttempt.findMany({ where: { receiptId: input.approvalId, userId: input.userId, jobId: input.jobId },
+      select: { state: true, responseRef: true, constraintHash: true }, take: 2 }).catch(() => null),
+    testDb.applicationTaskEvent.findMany({ where: { taskId: input.applicationTaskId, type: "submission_terminal_observed", actor: "worker" },
+      select: { taskId: true, type: true, actor: true, data: true }, take: 2 }).catch(() => null),
+  ])
+  const task = taskRows === null ? { identity: "unavailable" }
+    : taskRows.length !== 1 ? { identity: taskRows.length === 0 ? "missing" : "ambiguous" }
+    : { identity: "exact", status: taskRows[0]?.status, checkpoint: taskRows[0]?.checkpoint }
+  const attempt = attemptRows === null ? { identity: "unavailable" }
+    : attemptRows.length !== 1 ? { identity: attemptRows.length === 0 ? "missing" : "ambiguous" }
+    : { identity: attemptRows[0]?.constraintHash === input.constraintHash ? "exact" : "mismatch",
+      state: attemptRows[0]?.state, responsePresent: Boolean(attemptRows[0]?.responseRef),
+      constraintMatches: attemptRows[0]?.constraintHash === input.constraintHash }
+  let queue: Record<string, unknown> = { identity: "unavailable" }
+  try {
+    const job = await applyQueue?.getJob(input.workerTaskId)
+    if (!job) queue = { identity: applyQueue ? "missing" : "unavailable" }
+    else {
+      const payload = jsonRecord(job.data)
+      const exact = job.id === input.workerTaskId && payload?.operation === "submit" && payload.userId === input.userId
+        && payload.jobId === input.jobId && payload.sessionId === input.sessionId && payload.fillTurnId === input.fillTurnId
+        && payload.applicationTaskId === input.applicationTaskId && payload.receiptId === input.approvalId
+        && payload.constraintHash === input.constraintHash
+      queue = exact ? { identity: "exact", state: await job.getState(), attemptsMade: job.attemptsMade,
+        attemptsStarted: job.attemptsStarted, stalledCounter: job.stalledCounter, attempts: job.opts?.attempts }
+        : { identity: "mismatch" }
+    }
+  } catch { queue = { identity: "unavailable" } }
+  const proofRowsState = proofRows === null ? "unavailable" : proofRows.length === 0 ? "none" : proofRows.length === 1 ? "one" : "multiple"
+  const proofRow = proofRows?.length === 1 ? proofRows[0] : undefined, proofData = jsonRecord(proofRow?.data)
+  const proofMade = proofData?.attemptsMade, proofAttempts = proofData?.attempts
+  const proofExact = proofRows?.length === 1 && proofRow?.taskId === input.applicationTaskId
+    && proofRow.type === "submission_terminal_observed" && proofRow.actor === "worker"
+    && proofData?.applicationTaskId === input.applicationTaskId && proofData.userId === input.userId
+    && proofData.jobId === input.jobId && proofData.sessionId === input.sessionId && proofData.fillTurnId === input.fillTurnId
+    && proofData.workerTaskId === input.workerTaskId && proofData.approvalId === input.approvalId
+    && proofData.receiptId === input.approvalId && proofData.constraintHash === input.constraintHash
+    && (proofData.terminalState === "completed" || proofData.terminalState === "failed")
+    && typeof proofMade === "number" && Number.isSafeInteger(proofMade) && proofMade >= 0
+    && typeof proofAttempts === "number" && Number.isSafeInteger(proofAttempts) && proofAttempts >= 1
+    && (proofData.terminalState !== "failed" || proofMade >= proofAttempts)
+  const proof = { rows: proofRowsState, identity: proofRows === null ? "unavailable"
+    : proofRows.length === 0 ? "missing" : proofRows.length > 1 ? "ambiguous" : proofExact ? "exact" : "invalid",
+    terminalState: proofData?.terminalState, attemptsMade: proofMade, attempts: proofAttempts }
+  return multipartTerminalProofDiagnosticProjection({
+    attachmentCapture: input.attachmentCapture,
+    attachmentDetail: completedFillAttachmentDiagnostic(input.worker.lines),
+    releaseEntry: reviewedMultipartReleaseEntry(input.worker.lines),
+    contentLengthRelation: reviewedMultipartContentLengthRelation(input.worker.lines),
+    routePhases: reviewedMultipartGatePhaseTrace(input.worker.lines),
+    receiver: stats && { requests: stats.reviewedReceiverRequestCount, accepted: stats.reviewedReceiverAcceptedCount, receipts: stats.reviewedReceiverReceiptCount },
+    task, attempt, queue, proof, reconciliationFailed: input.worker.lines.includes("REVIEWED_MULTIPART_QUEUE_RECONCILE_FAILED"),
+  })
+}
+
+describe("multipart terminal proof diagnostic projection", () => {
+  it.each(completedFillAttachmentDiagnostics)("preserves the finite parser detail %s", detail => {
+    const projected = multipartTerminalProofDiagnosticProjection({
+      attachmentCapture: "attachment_unavailable", attachmentDetail: detail,
+      releaseEntry: "not_observed", contentLengthRelation: "not_observed",
+      routePhases: [],
+      receiver: null, task: null, attempt: null, queue: null, proof: null, reconciliationFailed: false,
+    })
+    expect(projected.attachmentDetail).toBe(detail)
+  })
+
+  it("keeps one exact release entry and finite captured length relation", () => {
+    expect(reviewedMultipartReleaseEntry([reviewedMultipartReleaseEntryMarker])).toBe("entered")
+    expect(reviewedMultipartReleaseEntry([])).toBe("not_observed")
+    expect(reviewedMultipartReleaseEntry([reviewedMultipartReleaseEntryMarker, reviewedMultipartReleaseEntryMarker])).toBe("unknown")
+    expect(reviewedMultipartContentLengthRelation([reviewedMultipartContentLengthPrefix + " mismatch"])).toBe("mismatch")
+    expect(reviewedMultipartContentLengthRelation([reviewedMultipartContentLengthPrefix + " private-value"])).toBe("unknown")
+    expect(reviewedMultipartContentLengthRelation([])).toBe("not_observed")
+  })
+
+  it("projects only the finite active-route phase trace", () => {
+    const attemptPhases = ["missing", "ambiguous", "identity_mismatch", "constraint_mismatch", "state_mismatch", "artifact_mismatch"]
+      .flatMap(reason => [`fence_marker_attempt_${reason}`, `fence_boundary_attempt_${reason}`])
+    expect(reviewedMultipartGatePhaseTrace([
+      reviewedMultipartGatePhasePrefix + " route_entry",
+      reviewedMultipartGatePhasePrefix + " candidate_admitted",
+      reviewedMultipartGatePhasePrefix + " verification_rejected",
+      reviewedMultipartGatePhasePrefix + " fence_marker_approval_mismatch",
+      reviewedMultipartGatePhasePrefix + " fence_boundary_lineage_superseded",
+      ...attemptPhases.map(phase => reviewedMultipartGatePhasePrefix + " " + phase),
+      reviewedMultipartGatePhasePrefix + " private_request_value",
+    ])).toEqual(["route_entry", "candidate_admitted", "verification_rejected", "fence_marker_approval_mismatch",
+      "fence_boundary_lineage_superseded", ...attemptPhases, "unknown"])
+    expect(reviewedMultipartGatePhaseTrace([])).toEqual([])
+  })
+
+  it("keeps exact bounded state while dropping identities and payloads", () => {
+    const attachmentDetail = completedFillAttachmentDiagnostic([
+      completedFillAttachmentDiagnosticPrefix + " request_body_unavailable",
+    ])
+    const projected = multipartTerminalProofDiagnosticProjection({
+      attachmentCapture: "bound", attachmentDetail, releaseEntry: "entered", contentLengthRelation: "mismatch",
+      routePhases: ["route_entry", "candidate_admitted", "verification_accepted", "fence_ready", "release_invoked"],
+      receiver: { requests: 1, accepted: 1, receipts: 1, body: "private_body" },
+      task: { identity: "exact", status: "submitted", checkpoint: "submission_verified", id: "private_task" },
+      attempt: { identity: "exact", state: "submitted", responsePresent: true, constraintMatches: true, responseRef: "private_response" },
+      queue: { identity: "exact", state: "completed", attemptsMade: 1, attemptsStarted: 1, stalledCounter: 0, attempts: 3,
+        id: "private_job", payload: "private_payload" },
+      proof: { rows: "one", identity: "exact", terminalState: "completed", attemptsMade: 1, attempts: 3, data: "private_proof" },
+      reconciliationFailed: true,
+    })
+    expect(projected).toEqual({ attachmentCapture: "bound", attachmentDetail: "request_body_unavailable",
+      releaseEntry: "entered", contentLengthRelation: "mismatch",
+      routePhases: ["route_entry", "candidate_admitted", "verification_accepted", "fence_ready", "release_invoked"],
+      receiver: { requests: 1, accepted: 1, receipts: 1 },
+      task: { identity: "exact", status: "submitted", checkpoint: "submission_verified" },
+      attempt: { identity: "exact", state: "submitted", responsePresent: true, constraintMatches: true },
+      queue: { identity: "exact", state: "completed", attemptsMade: 1, attemptsStarted: 1, stalledCounter: 0, attempts: 3 },
+      proof: { rows: "one", identity: "exact", terminalState: "completed", attemptsMade: 1, attempts: 3 }, reconciliationFailed: true })
+    const serialized = JSON.stringify(projected)
+    for (const privateValue of ["private_body", "private_task", "private_response", "private_job", "private_payload", "private_proof"]) {
+      expect(serialized.includes(privateValue)).toBe(false)
+    }
+  })
+
+  it("maps unknown labels and unbounded counters to closed fallback values", () => {
+    const privateText = "private_multipart_error_material"
+    expect(completedFillAttachmentDiagnostic([])).toBe("not_observed")
+    expect(completedFillAttachmentDiagnostic([
+      completedFillAttachmentDiagnosticPrefix + " request_body_unavailable",
+      completedFillAttachmentDiagnosticPrefix + " multipart_attachment_rejected",
+    ])).toBe("unknown")
+    expect(completedFillAttachmentDiagnostic([completedFillAttachmentDiagnosticPrefix + " " + privateText])).toBe("unknown")
+    const projected = multipartTerminalProofDiagnosticProjection({
+      attachmentCapture: "private_error", attachmentDetail: privateText,
+      releaseEntry: privateText, contentLengthRelation: privateText,
+      routePhases: [privateText],
+      receiver: { requests: -1, accepted: Number.MAX_SAFE_INTEGER, receipts: "private_count" },
+      task: { identity: "private_id", status: "private_status", checkpoint: "private_checkpoint" },
+      attempt: { identity: "private_id", state: "private_state", responsePresent: "private_ref", constraintMatches: 1 },
+      queue: { identity: "private_id", state: "private_queue", attemptsMade: -1, attemptsStarted: "private_count", stalledCounter: 0, attempts: 4 },
+      proof: { rows: "private_rows", identity: "private_identity", terminalState: "private_state", attemptsMade: -1, attempts: 1 },
+      reconciliationFailed: "private_error",
+    })
+    expect(projected).toEqual({ attachmentCapture: "other", attachmentDetail: "other",
+      releaseEntry: "unknown", contentLengthRelation: "unknown",
+      routePhases: ["unknown"],
+      receiver: { requests: null, accepted: null, receipts: null },
+      task: { identity: "other", status: "other", checkpoint: "other" },
+      attempt: { identity: "other", state: "other", responsePresent: false, constraintMatches: false },
+      queue: { identity: "other", state: "not_checked", attemptsMade: null, attemptsStarted: null, stalledCounter: 0, attempts: 4 },
+      proof: { rows: "other", identity: "other", terminalState: "other", attemptsMade: null, attempts: 1 }, reconciliationFailed: false })
+    expect(JSON.stringify(projected)).not.toContain(privateText)
+  })
+})
+
 async function matchingQueueJobs(queue: InstanceType<typeof Queue> | undefined, field: "turnId" | "taskId", id: string) {
   if (!queue) return []
   const jobs = await queue.getJobs(["waiting", "active", "delayed", "completed", "failed", "paused", "waiting-children", "prioritized"], 0, -1)
@@ -2068,6 +2342,85 @@ describe("multipart root terminal diagnostic projection", () => {
   })
 })
 
+function exactMultipartModelEvent(value: unknown, input: { sessionId: string; turnId: string; rootTaskId: string; stepId: string },
+  type: "model.started" | "model.failed", afterSequence: bigint) {
+  const event = jsonRecord(value), payload = jsonRecord(event?.payload)
+  const payloadKeys = type === "model.started" ? "model,provider,taskId" : "errorCode,model,provider,taskId"
+  const codeValid = type === "model.started" || typeof payload?.errorCode === "string" && payload.errorCode.length > 0
+  return Boolean(event && payload && Object.keys(payload).sort().join(",") === payloadKeys && codeValid
+    && typeof event.id === "string" && event.id.length > 0 && event.sessionId === input.sessionId && event.turnId === input.turnId
+    && event.taskId === input.rootTaskId && event.itemId === null && event.type === type && event.actor === "orchestrator"
+    && event.correlationId === input.stepId && event.idempotencyKey === `turn:${input.turnId}:event:${type === "model.started" ? "model-started" : "model-failed"}:${input.stepId}`
+    && typeof event.sequence === "bigint" && event.sequence > afterSequence && payload.taskId === input.rootTaskId
+    && typeof payload.provider === "string" && payload.provider.length > 0 && typeof payload.model === "string" && payload.model.length > 0)
+}
+
+function multipartModelFailureProjection(input: {
+  sessionId: string; turnId: string; rootTaskId: string; stepId: string; resumedSequence: bigint
+  modelStartedEvents: readonly unknown[]; modelFailedEvents: readonly unknown[]; stepErrorCode?: unknown
+}) {
+  if (input.modelStartedEvents.length === 0) return { state: "missing" as const, errorCode: "none" }
+  if (input.modelStartedEvents.length > 1) return { state: "ambiguous" as const, errorCode: "none" }
+  const started = jsonRecord(input.modelStartedEvents[0])
+  const startedSequence = started?.sequence
+  if (typeof startedSequence !== "bigint" || !exactMultipartModelEvent(started, input, "model.started", input.resumedSequence)) {
+    return { state: "invalid" as const, errorCode: "none" }
+  }
+  if (input.modelFailedEvents.length === 0) {
+    const stepErrorCode = input.stepErrorCode
+    const errorCode = stepErrorCode == null ? "none"
+      : typeof stepErrorCode === "string" && SAFE_MODEL_FAILURE_CODES.has(stepErrorCode) ? stepErrorCode : "present"
+    return { state: "missing" as const, errorCode }
+  }
+  if (input.modelFailedEvents.length > 1) return { state: "ambiguous" as const, errorCode: "none" }
+  const failed = jsonRecord(input.modelFailedEvents[0]), payload = jsonRecord(failed?.payload)
+  if (!exactMultipartModelEvent(failed, input, "model.failed", startedSequence)) return { state: "invalid" as const, errorCode: "none" }
+  const code = payload?.errorCode
+  return { state: "exact" as const, errorCode: typeof code === "string" && SAFE_MODEL_FAILURE_CODES.has(code) ? code : "unknown" }
+}
+
+describe("multipart durable model failure projection", () => {
+  const identity = { sessionId: "private-session", turnId: "private-turn", rootTaskId: "private-root", stepId: "private-step" }
+  const started = { id: "private-start-event", ...identity, taskId: identity.rootTaskId, itemId: null, type: "model.started",
+    actor: "orchestrator", correlationId: identity.stepId, idempotencyKey: `turn:${identity.turnId}:event:model-started:${identity.stepId}`,
+    sequence: BigInt(11), payload: { taskId: identity.rootTaskId, provider: "fixture", model: "fixture-model" } }
+  const failed = { ...started, id: "private-failed-event", type: "model.failed", idempotencyKey: `turn:${identity.turnId}:event:model-failed:${identity.stepId}`,
+    sequence: BigInt(12), payload: { taskId: identity.rootTaskId, provider: "fixture", model: "fixture-model",
+      errorCode: "application_fill_tool_transcript_invalid" } }
+
+  it("projects the exact post-resume Step failure as a closed code only", () => {
+    const projected = multipartModelFailureProjection({ ...identity, resumedSequence: BigInt(10),
+      modelStartedEvents: [started], modelFailedEvents: [failed] })
+    expect(projected).toEqual({ state: "exact", errorCode: "application_fill_tool_transcript_invalid" })
+    expect(JSON.stringify(projected)).not.toContain("private")
+  })
+
+  it("rejects duplicate or mismatched Step evidence and redacts unknown codes", () => {
+    const base = { ...identity, resumedSequence: BigInt(10), modelStartedEvents: [started], modelFailedEvents: [failed] }
+    expect(multipartModelFailureProjection({ ...base, modelStartedEvents: [started, started] }).state).toBe("ambiguous")
+    expect(multipartModelFailureProjection({ ...base, modelFailedEvents: [failed, failed] }).state).toBe("ambiguous")
+    expect(multipartModelFailureProjection({ ...base, modelFailedEvents: [{ ...failed, idempotencyKey: "wrong-key" }] }).state).toBe("invalid")
+    expect(multipartModelFailureProjection({ ...base, modelFailedEvents: [{ ...failed, sequence: BigInt(11) }] }).state).toBe("invalid")
+    expect(multipartModelFailureProjection({ ...base, modelStartedEvents: [{ ...started, sequence: BigInt(10) }], modelFailedEvents: [] }).state).toBe("invalid")
+    const unknown = multipartModelFailureProjection({ ...base, modelFailedEvents: [{ ...failed,
+      payload: { taskId: identity.rootTaskId, provider: "fixture", model: "fixture-model", errorCode: "private-unlisted-code" } }] })
+    expect(unknown).toEqual({ state: "exact", errorCode: "unknown" })
+    expect(JSON.stringify(unknown)).not.toContain("private-unlisted-code")
+  })
+
+  it("uses only a post-resume latest-Step engine error as the missing-event fallback", () => {
+    const startedOnly = { ...identity, resumedSequence: BigInt(10), modelStartedEvents: [started], modelFailedEvents: [] }
+    expect(multipartModelFailureProjection({ ...startedOnly, stepErrorCode: "invalid_output" }))
+      .toEqual({ state: "missing", errorCode: "invalid_output" })
+    expect(multipartModelFailureProjection({ ...startedOnly, stepErrorCode: "private-error" }))
+      .toEqual({ state: "missing", errorCode: "present" })
+    expect(multipartModelFailureProjection({ ...startedOnly, stepErrorCode: null }))
+      .toEqual({ state: "missing", errorCode: "none" })
+    expect(multipartModelFailureProjection({ ...startedOnly, modelStartedEvents: [], stepErrorCode: "invalid_output" }))
+      .toEqual({ state: "missing", errorCode: "none" })
+  })
+})
+
 function multipartApprovalProjection(ack: Record<string, unknown>) {
   if (ack.projectionPending === true) return "pending"
   return ack.projectionPending === undefined && jsonRecord(ack.event) ? "completed" : "unknown"
@@ -2078,21 +2431,26 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
   const records = lines.filter(line => line.startsWith(MULTIPART_RUNTIME_OBSERVATION_PREFIX))
   if (records.length === 0) return { state: "missing" as const }
   if (records.length > 4) return { state: "ambiguous" as const }
-  const phases = ["state_loader", "fill_preparation_loader", "canonical_execute"], outcomes = ["threw", "returned_failure"]
+  const phases = ["state_loader", "fill_preparation_loader", "canonical_execute", "model_step"], outcomes = ["threw", "returned_failure", "tool_call"]
   const categories = ["unknown", "application_fill_binding_invalid", "application_fill_state_invalid",
     "application_fill_material_unavailable", "turn_not_owned", "turn_goal_missing", "turn_intent_invalid",
     "selected_job_preparation_invalid", "scheduled_automation_context_invalid", "cognitive_agenda_receipt_invalid",
     "cognitive_agenda_resume_fence_invalid", "lease_not_available", "lease_lost", "persistence_conflict",
     "database_foreign_key_conflict", "database_unique_conflict", "database_serialization_failure", "database_deadlock",
-    "database_lock_unavailable", "database_query_cancelled"]
+    "database_lock_unavailable", "database_query_cancelled", "plan_advertised", "plan_unadvertised",
+    "wait_advertised", "wait_unadvertised"]
   const observations: Array<{ phase: string; outcome: string; category: string }> = []
   for (const line of records) {
     try {
       const row = jsonRecord(JSON.parse(line.slice(MULTIPART_RUNTIME_OBSERVATION_PREFIX.length)))
+      const modelToolCategory = typeof row?.category === "string" && ["plan_advertised", "plan_unadvertised",
+        "wait_advertised", "wait_unadvertised"].includes(row.category)
       if (!row || Object.keys(row).sort().join(",") !== ["category", "outcome", "phase"].join(",")
         || typeof row.phase !== "string" || !phases.includes(row.phase)
         || typeof row.outcome !== "string" || !outcomes.includes(row.outcome)
-        || typeof row.category !== "string" || !categories.includes(row.category)) return { state: "invalid" as const }
+        || typeof row.category !== "string" || !categories.includes(row.category)
+        || (row.phase === "model_step") !== (row.outcome === "tool_call")
+        || (row.phase === "model_step") !== modelToolCategory) return { state: "invalid" as const }
       observations.push({ phase: row.phase, outcome: row.outcome, category: row.category })
     } catch { return { state: "invalid" as const } }
   }
@@ -2112,6 +2470,15 @@ describe("multipart runtime observation projection", () => {
       { phase: "fill_preparation_loader", outcome: "threw", category: "application_fill_state_invalid" },
     ] })
     expect(JSON.stringify(safe)).not.toContain(privateText)
+    const branch = multipartRuntimeObservationProjection([`REVIEWED_MULTIPART_RUNTIME_OBSERVATION ${JSON.stringify({
+      phase: "model_step", outcome: "tool_call", category: "wait_unadvertised",
+    })}`])
+    expect(branch).toEqual({ state: "observed", observations: [
+      { phase: "model_step", outcome: "tool_call", category: "wait_unadvertised" },
+    ] })
+    expect(multipartRuntimeObservationProjection([`REVIEWED_MULTIPART_RUNTIME_OBSERVATION ${JSON.stringify({
+      phase: "model_step", outcome: "tool_call", category: "agent.wait",
+    })}`])).toEqual({ state: "invalid" })
   })
 
   it("retains a matching diagnostic across later unrelated child output", () => {
@@ -2268,7 +2635,7 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
     testDb.agentEvent.findFirst({ where: { ...turnScope, type: { in: ["session.pause_requested", "session.resume_requested"] } },
       orderBy: { sequence: "desc" }, select: { type: true } }),
     testDb.agentStep.findFirst({ where: { ...turnScope, taskId: rootTaskId }, orderBy: { ordinal: "desc" },
-      select: { status: true, errorCode: true } }),
+      select: { id: true, status: true, errorCode: true } }),
   ])
   const wake = wakeEvents[0]
   const payload = jsonRecord(wake?.payload)
@@ -2282,17 +2649,25 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
       idempotencyKey: "agent-wakeup:" + wake.id + ":resumed", sequence: { gt: wake.sequence } },
     select: { sequence: true, createdAt: true },
   }) : null
-  const [checkpoint, modelStart] = await Promise.all([
+  const [checkpoint, modelStartedEvents] = await Promise.all([
     reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId),
-    resumed ? testDb.agentEvent.findFirst({ where: { ...turnScope, taskId: rootTaskId, type: "model.started",
-      actor: "orchestrator", sequence: { gt: resumed.sequence } }, select: { type: true } }) : null,
+    resumed && lastStep ? testDb.agentEvent.findMany({ where: { ...turnScope, taskId: rootTaskId, type: "model.started",
+      actor: "orchestrator", correlationId: lastStep.id, idempotencyKey: `turn:${fillTurnId}:event:model-started:${lastStep.id}`,
+      sequence: { gt: resumed.sequence } }, orderBy: { sequence: "asc" }, take: 2,
+    select: { id: true, sessionId: true, turnId: true, taskId: true, itemId: true, type: true, actor: true,
+      correlationId: true, idempotencyKey: true, sequence: true, payload: true } }) : [],
   ])
+  const modelStepId = typeof lastStep?.id === "string" ? lastStep.id : ""
+  const modelEventScope = { sessionId, turnId: fillTurnId, rootTaskId, stepId: modelStepId }
+  const modelStart = resumed && modelStartedEvents.length === 1
+    && exactMultipartModelEvent(modelStartedEvents[0], modelEventScope, "model.started", resumed.sequence)
+    ? modelStartedEvents[0] : null
   if (!checkpoint.turn || checkpoint.wakeup.eventCount !== wakeEvents.length) return MULTIPART_WAKE_UNAVAILABLE
   // The actual wake consumer binds its resumed delivery to this durable event's lease owner.
   const attempt = wake && resumed ? { ...turnScope, ownerId: `wakeup:${wake.id}` } : null
   const generation = checkpoint.dispatch?.published ? checkpoint.queue.generation : null
   const resumedJobId = attempt && generation !== null ? `agent-turn-${Buffer.from(fillTurnId, "utf8").toString("base64url")}-${generation}` : null
-  const [rootRows, failedEvents, dlqRows, resumedJob] = await Promise.all([
+  const [rootRows, failedEvents, dlqRows, resumedJob, modelFailedEvents] = await Promise.all([
     testDb.subAgentTask.findMany({ where: { id: rootTaskId, rootTaskId, parentTaskId: null, sessionId, turnId: fillTurnId,
       role: "orchestrator", taskType: "root", turn: { is: { id: fillTurnId, sessionId, userId } } }, take: 2,
     select: { id: true, rootTaskId: true, parentTaskId: true, sessionId: true, turnId: true, role: true, taskType: true, status: true, failureReason: true } }),
@@ -2304,7 +2679,14 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
     resumed ? testDb.agentOutbox.findMany({ where: { topic: "agent.turn.dlq", aggregateId: fillTurnId,
       createdAt: { gte: resumed.createdAt } }, take: 2, select: { topic: true, aggregateId: true, idempotencyKey: true, payload: true } }) : [],
     resumedJobId === null ? undefined : turnQueue?.getJob(resumedJobId),
+    modelStart ? testDb.agentEvent.findMany({ where: { ...turnScope, taskId: rootTaskId, type: "model.failed", actor: "orchestrator",
+      correlationId: modelStepId, idempotencyKey: `turn:${fillTurnId}:event:model-failed:${modelStepId}`,
+      sequence: { gt: modelStart.sequence } }, orderBy: { sequence: "asc" }, take: 2,
+    select: { id: true, sessionId: true, turnId: true, taskId: true, itemId: true, type: true, actor: true,
+      correlationId: true, idempotencyKey: true, sequence: true, payload: true } }) : [],
   ])
+  const modelFailure = multipartModelFailureProjection({ ...modelEventScope, resumedSequence: resumed?.sequence ?? BigInt(0),
+    modelStartedEvents, modelFailedEvents, stepErrorCode: lastStep?.errorCode })
   const rootFailure = multipartRootFailureProjection({ rootRows, failedEvents, userId, sessionId, turnId: fillTurnId,
     rootTaskId, turnStatus: turn.status, turnError: turn.error })
 
@@ -2341,6 +2723,7 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
       lastStep: multipartDiagnosticState(lastStep?.status, ["queued", "running", "streaming", "waiting_for_tool", "completed", "failed", "interrupted", "cancelled"]),
       errorCode: diagnosticMachineErrorCode(lastStep?.errorCode) ?? "none",
       modelStartedAfterWake: Boolean(modelStart),
+      modelFailure,
     },
     runtimeObservation: multipartRuntimeObservationProjection(runtimeWorker?.runtimeObservationLines),
   }
@@ -3476,6 +3859,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await witnessReviewedFill("multipart", onTestFinished)
     const fillScope = { id: fillTurnId, userId, sessionId }
     let nativeBound = false
+    let attachmentCapture: typeof completedFillAttachmentCaptures[number] | "not_observed" | "unknown" = "not_observed"
     let holdTimeoutDiagnostics: Promise<[MultipartWakeDiagnostic, MultipartWakeDiagnostic]> | undefined
     try {
       const pendingFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
@@ -3537,6 +3921,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       submitWorkerCommands.write("start-reviewed-multipart-apply\n")
 
       const capture = await waitLine(submitWorker, "REVIEWED_MULTIPART_CAPTURE", 60_000)
+      attachmentCapture = completedFillAttachmentCaptures.find(status => capture === `REVIEWED_MULTIPART_CAPTURE ${status}`) ?? "unknown"
       nativeBound = capture === "REVIEWED_MULTIPART_CAPTURE bound"
       if (nativeBound) {
         await Promise.all([waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
@@ -3557,7 +3942,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           .map(status => `REVIEWED_MULTIPART_CAPTURE ${status}`)).toContain(capture)
       }
 
-      await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
+      try {
+        await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
+      } catch (error: unknown) {
+        try {
+          const diagnostic = await multipartTerminalProofDiagnostic({ userId, jobId, sessionId, applicationTaskId, fillTurnId,
+            workerTaskId, approvalId, constraintHash, attachmentCapture, worker: submitWorker })
+          console.error("reviewed_multipart_terminal_proof_diagnostic " + JSON.stringify(diagnostic))
+        } catch { console.error("reviewed_multipart_terminal_proof_diagnostic_unavailable") }
+        throw error
+      }
       const [attempt, terminalTask, approvedReceipt] = await Promise.all([
         testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
         testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } }),

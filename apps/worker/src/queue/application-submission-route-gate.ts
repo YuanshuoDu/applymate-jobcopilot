@@ -8,7 +8,7 @@ import { acquireApplicationSubmissionStartFence } from "../runtime/interrupt/app
 import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { hasHeldSubmissionRouteBoundaryObserver, observeHeldSubmissionRouteBoundary, runHeldSubmissionRoute, type HeldSubmissionRouteProtection } from "./application-submission-held-route.js";
-import { abortObservedCompletedFillRoute, finishUnmatchedSubmissionRoute, handleStartedCompletedFillRoute, isCompletedFillNativeNavigation } from "./application-submission-route-candidate.js";
+import { abortActiveReviewedRouteBeforeInspection, abortObservedCompletedFillRoute, createActiveReviewedFenceObserver, createSubmissionRouteCandidateObserver, finishUnmatchedSubmissionRoute, handleStartedCompletedFillRoute, invokeActiveReviewedRelease, isCompletedFillNativeNavigation, observeActiveReviewedFence, observeActiveReviewedRouteEntry, observeActiveReviewedRoutePhase, type ActiveReviewedRoutePhaseObserver } from "./application-submission-route-candidate.js";
 import { notifyCompletedFillRouteCandidate } from "./application-completed-fill-route-observation.js";
 const ROUTE_CONTINUATION_ACK_TIMEOUT_MS = 8_000;
 /** Acknowledge only dispatch of this exact paused request through the protected single hop. */
@@ -16,7 +16,7 @@ export type ReviewedSubmissionStartAck = Readonly<{ status: "started" | "not_sta
 export type ReviewedSubmissionRelease = (request: Request, signal: AbortSignal) => Promise<ReviewedSubmissionStartAck>;
 export type SubmissionRequestProtection = HeldSubmissionRouteProtection
   | Readonly<{ kind: "ordinary" }>
-  | Readonly<{ kind: "reviewed-required"; release: ReviewedSubmissionRelease; verify: ((request: Request) => boolean | Promise<boolean>) | null; attemptToken: string; afterFenceCommitted?: () => void }>;
+  | Readonly<{ kind: "reviewed-required"; release: ReviewedSubmissionRelease; verify: ((request: Request) => boolean | Promise<boolean>) | null; attemptToken: string; afterFenceCommitted?: () => void; observePhase?: ActiveReviewedRoutePhaseObserver }>;
 export async function loadApprovedTurnScope(identity: ApplicationSubmitIdentity, executionId: string, workerTaskId: string): Promise<ApplicationSubmissionStartScope> {
   const approval = await createPgApprovalStore(getPool(), { userId: identity.userId }).inspectSubmission(identity.approvalId, identity);
   const payload = approval.payload;
@@ -47,14 +47,12 @@ export function createApplicationSubmissionRouteHandler(
     const { state, payload, lifecycle } = context;
     const { applicationTaskId } = payload;
     const abort = (code = "aborted") => route.abort(code).catch(() => undefined);
-    if (state.queueCatchStarted && (protection.kind !== "reviewed-held" || !hasHeldSubmissionRouteBoundaryObserver(protection))) return abort();
+    if (state.queueCatchStarted && (protection.kind !== "reviewed-held" || !hasHeldSubmissionRouteBoundaryObserver(protection))) return abortActiveReviewedRouteBeforeInspection(protection, route, requestIntent, page, submissionFrame, abort);
     const request = route.request();
     const armedIntent = state.armedSubmissionIntent;
-    const observedNativeNavigation = protection.kind === "reviewed-held"
-      && hasHeldSubmissionRouteBoundaryObserver(protection) && !routeObservationConsumed
-      && isCompletedFillNativeNavigation(request, requestIntent);
-    const observeCandidate = (value: Parameters<typeof observeHeldSubmissionRouteBoundary>[1]) => observedNativeNavigation
-      && observeHeldSubmissionRouteBoundary(protection as HeldSubmissionRouteProtection, value);
+    const observedNativeNavigation = protection.kind === "reviewed-held" && hasHeldSubmissionRouteBoundaryObserver(protection) && !routeObservationConsumed && isCompletedFillNativeNavigation(request, requestIntent);
+    const observeHeld = observedNativeNavigation ? observeHeldSubmissionRouteBoundary.bind(null, protection as HeldSubmissionRouteProtection) : undefined;
+    const observeCandidate = createSubmissionRouteCandidateObserver(protection, request, observeHeld);
     let requestFrame: Frame, requestPage: Page, requestMethod: string, isNavigationRequest: boolean;
     try {
       requestFrame = request.frame();
@@ -69,7 +67,7 @@ export function createApplicationSubmissionRouteHandler(
     if (observedNativeNavigation) {
       routeObservationConsumed = true;
       observeCandidate(requestPage !== page ? "route_entry_other_page" : requestFrame !== submissionFrame ? "route_entry_other_frame" : "route_entry_same_page_main_frame");
-    }
+    } else observeActiveReviewedRouteEntry(protection, request, requestIntent, page, submissionFrame);
     if (state.queueCatchStarted) return abortObservedCompletedFillRoute(route, observeCandidate, "candidate_rejected_lifecycle");
     const isSafeRead = requestMethod === "GET" || requestMethod === "HEAD" || requestMethod === "OPTIONS";
     let requestTargetsArmedAction: boolean;
@@ -128,6 +126,7 @@ export function createApplicationSubmissionRouteHandler(
           const verified = typeof reviewed.release === "function" && isNavigationRequest && await Promise.resolve()
             .then(() => request.redirectedFrom() === null && reviewed.verify?.(request))
             .catch(() => false);
+          observeActiveReviewedRoutePhase(reviewed.observePhase, verified === true ? "verification_accepted" : "verification_rejected");
           if (verified !== true) {
             state.submissionFenceUnavailable = true;
             await abort("failed");
@@ -140,7 +139,8 @@ export function createApplicationSubmissionRouteHandler(
           return;
         }
         state.submissionExecutionStartAttempted = true;
-        const fence = await acquireApplicationSubmissionStartFence(getPool(), state.approvedTurnScope!);
+        const fence = await acquireApplicationSubmissionStartFence(getPool(), state.approvedTurnScope!, createActiveReviewedFenceObserver(reviewed?.observePhase));
+        observeActiveReviewedFence(reviewed?.observePhase, fence.state);
         if (fence.state === "uncertain") {
           state.pendingSubmissionFence = fence;
           if (reviewed) state.submissionAcknowledgementUncertain = true;
@@ -170,7 +170,7 @@ export function createApplicationSubmissionRouteHandler(
         continuationAttempted = true;
         const stop = state.stopController.signal;
         if (reviewed) {
-          const outcome = await waitForSubmissionAcknowledgement(signal => reviewed.release(request, signal), stop);
+          const outcome = await waitForSubmissionAcknowledgement(signal => invokeActiveReviewedRelease(reviewed, request, signal), stop);
           if (!isStartAck(outcome, reviewed.attemptToken) || outcome.status !== "started") throw new Error("Reviewed request start was not acknowledged.");
           state.submissionRequestStarted = true;
         } else {

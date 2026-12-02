@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Frame, Page, Request, Route } from "playwright-core";
+import type { ApplicationSubmitFenceDiagnosticObserver } from "../db/reviewed-application-submit-request-fence.js";
 import { UNCONFIRMED_SUBMISSION_MESSAGE } from "../db/submission-guard.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { createHeldSubmissionRouteProtection, readHeldSubmissionRouteOutcome } from "./application-submission-held-route.js";
@@ -104,6 +105,7 @@ describe("paused reviewed request before the database start fence", () => {
     };
     const lifecycle = {
       closeActivePage: vi.fn().mockResolvedValue(undefined), closeActiveSubmissionContext: vi.fn().mockResolvedValue(undefined),
+      interruptStoppedTurn: vi.fn().mockResolvedValue(undefined),
       releaseSubmissionFence: vi.fn(async (_commit: boolean) => { state.pendingSubmissionFence = null; }),
       markSubmissionUncertain: vi.fn().mockResolvedValue("written"),
     };
@@ -146,6 +148,74 @@ describe("paused reviewed request before the database start fence", () => {
     expect(fixture.controls.continue).not.toHaveBeenCalled();
   });
 
+  it("traces the exact candidate and contains a rejected verifier and observer failure", async () => {
+    const phases: string[] = []
+    const observePhase = vi.fn((phase: string) => { phases.push(phase); return Promise.reject(new Error("private observer failure")) })
+    const verify = vi.fn().mockReturnValue(false)
+    const release = fakeRelease()
+    const fixture = paused({ kind: "reviewed-required", verify, release, observePhase })
+    await fixture.handle()
+    await Promise.resolve()
+    expect(phases).toEqual(["route_entry", "candidate_admitted", "verification_rejected"])
+    expect(verify).toHaveBeenCalledExactlyOnceWith(fixture.request)
+    expect(release).not.toHaveBeenCalled()
+    expect(mocks.acquire).not.toHaveBeenCalled()
+    expect(fixture.controls.abort).toHaveBeenCalledExactlyOnceWith("failed")
+  })
+
+  it.each(["stopped", "inactive", "uncertain", "ready"] as const)(
+    "traces the exact %s start-fence result without changing release behavior", async fenceState => {
+      const phases: string[] = []
+      const observePhase = vi.fn((phase: string) => { phases.push(phase) })
+      const release = fakeRelease()
+      const fixture = paused({ kind: "reviewed-required", verify: vi.fn().mockReturnValue(true), release, observePhase })
+      mocks.acquire.mockResolvedValueOnce({ state: fenceState, release: vi.fn() })
+      await fixture.handle()
+      expect(phases).toEqual(["route_entry", "candidate_admitted", "verification_accepted", `fence_${fenceState}`,
+        ...(fenceState === "ready" ? ["release_invoked"] : [])])
+      expect(release).toHaveBeenCalledTimes(fenceState === "ready" ? 1 : 0)
+      expect(fixture.controls.continue).not.toHaveBeenCalled()
+    },
+  )
+
+  it("forwards a locked fence rejection only through the active fixture observer", async () => {
+    const phases: string[] = []
+    const release = fakeRelease()
+    const fixture = paused({ kind: "reviewed-required", verify: vi.fn().mockReturnValue(true), release,
+      observePhase: phase => { phases.push(phase) } })
+    mocks.acquire.mockResolvedValueOnce({ state: "inactive", release: vi.fn() })
+    await fixture.handle()
+
+    const observer = mocks.acquire.mock.calls[0]?.[2] as ApplicationSubmitFenceDiagnosticObserver | undefined
+    expect(observer).toBeTypeOf("function")
+    observer?.({ phase: "marker", rejection: "approval_mismatch" })
+    expect(phases).toEqual(["route_entry", "candidate_admitted", "verification_accepted", "fence_inactive",
+      "fence_marker_approval_mismatch"])
+    expect(release).not.toHaveBeenCalled()
+    expect(fixture.controls.continue).not.toHaveBeenCalled()
+  })
+
+  it("keeps the release method receiver and suppresses duplicate or foreign route phases", async () => {
+    const phases: string[] = []
+    const release = vi.fn<ReviewedSubmissionRelease>(function (this: { attemptToken: string }) {
+      expect(this.attemptToken).toBe(START_TOKEN)
+      return Promise.resolve({ status: "started", attemptToken: START_TOKEN })
+    })
+    const protection = { kind: "reviewed-required" as const, verify: () => true, release, observePhase: (phase: string) => { phases.push(phase) } }
+    const fixture = paused(protection)
+    await fixture.handle()
+    await fixture.handle({ ...fixture.controls, request: () => ({ ...fixture.request, frame: () => ({ page: () => ({} as Page) } as unknown as Frame) }) })
+    expect(phases).toEqual(["route_entry", "candidate_admitted", "verification_accepted", "fence_ready", "release_invoked"])
+    expect(release).toHaveBeenCalledOnce()
+  })
+
+  it("does not report an unrelated method as the active reviewed route", async () => {
+    const observePhase = vi.fn()
+    const fixture = paused({ kind: "reviewed-required", verify: () => true, release: fakeRelease(), observePhase }, { method: "PUT" })
+    await fixture.handle()
+    expect(observePhase).not.toHaveBeenCalled()
+  })
+
   it("passes the exact still-paused request to the sole release while holding the fence, and requires its acknowledgement", async () => {
     const verify = vi.fn().mockResolvedValue(true);
     const afterFenceCommitted = vi.fn();
@@ -156,7 +226,7 @@ describe("paused reviewed request before the database start fence", () => {
     await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
     expect(verify).toHaveBeenCalledExactlyOnceWith(fixture.request);
     expect(release).toHaveBeenCalledExactlyOnceWith(fixture.request, expect.any(AbortSignal));
-    expect(mocks.acquire).toHaveBeenCalledExactlyOnceWith(expect.anything(), scope);
+    expect(mocks.acquire).toHaveBeenCalledExactlyOnceWith(expect.anything(), scope, undefined);
     expect(verify.mock.invocationCallOrder[0]).toBeLessThan(mocks.acquire.mock.invocationCallOrder[0]!);
     expect(mocks.acquire.mock.invocationCallOrder[0]).toBeLessThan(release.mock.invocationCallOrder[0]!);
     expect(fixture.state.pendingSubmissionFence).toMatchObject({ state: "ready" });

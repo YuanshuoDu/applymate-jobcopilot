@@ -1,8 +1,10 @@
 import type pg from "pg"
+import type { CanonicalTurnState } from "../canonical-turn-state.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import type { TaskGraphCommandPort, TaskGraphTaskTemplate } from "./task-graph-command-port.js"
 import { loadSelectedJobPreparation, type SelectedJobPreparation } from "../selected-job-preparation.js"
 import { loadApplicationFillPreparation, type ApplicationFillPreparation } from "../application-fill-preparation.js"
+import { APPLICATION_FILL_RESUME_ONLY } from "../application-fill-resume-admission.js"
 import type { TurnLease } from "../turns/lease.js"
 import { parseScheduledAutomationSnapshot, type ScheduledAutomationCriteria, type ScheduledAutomationSnapshot } from "./scheduled-automation-snapshot.js"
 import { scheduledPostGateTaskTemplates } from "./scheduled-post-gate-task-templates.js"
@@ -145,6 +147,17 @@ export function taskGraphTemplatesForApplicationFill(
   return preparation ? Object.freeze({ ...(base ?? {}), [APPLICATION_FILL_TEMPLATE_ID]: APPLICATION_FILL_TEMPLATE }) : base
 }
 
+export function addScheduledPrepareActions(
+  allowedActions: string[],
+  state: Pick<CanonicalTurnState, "source" | "automationRunMode">,
+  graphEnabled: boolean,
+): string[] {
+  if (state.source === "automation" && state.automationRunMode === "scheduled" && graphEnabled) {
+    allowedActions.push(...TASK_GRAPH_TEMPLATES.prepare.allowedActions.filter(action => !allowedActions.includes(action)))
+  }
+  return allowedActions
+}
+
 export async function taskGraphRuntimeForTurn(input: {
   enabled: boolean
   turnSource?: string
@@ -156,7 +169,7 @@ export async function taskGraphRuntimeForTurn(input: {
   selectedJobPreparationLoader?: (pool: Pick<pg.Pool, "connect">, lease: TurnLease, now: Date) => Promise<SelectedJobPreparation | undefined>
   applicationFillPreparationLoader?: (pool: Pick<pg.Pool, "connect">, lease: TurnLease, now: Date) => Promise<ApplicationFillPreparation | undefined>
   taskGraphTemplates?: Readonly<Record<string, TaskGraphTaskTemplate>>
-}): Promise<{ enabled: boolean; selectedJobMode: boolean; selectedJobPreparation: SelectedJobPreparation | undefined; scheduledDraftMode: boolean; templates: Readonly<Record<string, TaskGraphTaskTemplate>> | undefined }> {
+}): Promise<{ enabled: boolean; selectedJobMode: boolean; selectedJobPreparation: SelectedJobPreparation | undefined; scheduledDraftMode: boolean; applicationFillResumeOnly?: true; templates: Readonly<Record<string, TaskGraphTaskTemplate>> | undefined }> {
   const scheduledAutomationRun = input.turnSource === "automation" && input.automationRunMode === "scheduled"
   if (!input.enabled) return {
     enabled: false, selectedJobMode: false, selectedJobPreparation: undefined, scheduledDraftMode: false,
@@ -198,13 +211,15 @@ export async function taskGraphRuntimeForTurn(input: {
   if ((scheduledSnapshot || (manualSnapshot && !preparation)) && (!templates?.scout || !templates.analyst)) {
     return { enabled: false, selectedJobMode: false, selectedJobPreparation: undefined, scheduledDraftMode, templates: undefined }
   }
+  const applicationFillResumeOnly = applicationFill === APPLICATION_FILL_RESUME_ONLY
   return {
     enabled: true, selectedJobMode: Boolean(preparation), selectedJobPreparation: preparation, scheduledDraftMode,
+    ...(applicationFillResumeOnly ? { applicationFillResumeOnly: true as const } : {}),
     templates: taskGraphTemplatesForApplicationFill(
       input.turnSource === "user" && !scheduledSnapshot && !manualSnapshot && !preparation && !applicationFill
         && input.automationRunMode === undefined
         ? templatesForInteractiveScoutDelegation(templates, TASK_GRAPH_TEMPLATES) : templates,
-      scheduledAutomationRun ? undefined : applicationFill,
+      scheduledAutomationRun || applicationFillResumeOnly ? undefined : applicationFill,
     ),
   }
 }
