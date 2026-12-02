@@ -40,7 +40,7 @@ type Outbox = { id: string; topic: string; aggregateId: string; idempotencyKey: 
 const event = (id: string, type: string, body: string, createdAt: Date, data: Event["data"]): Event =>
   ({ id, type, body, actor: "worker", createdAt, data })
 
-function fixture() {
+function fixture(insertedCount: number | null = 1) {
   const state = {
     scopeRows: [{ ...original }],
     eventRows: [
@@ -58,7 +58,7 @@ function fixture() {
       const [id, topic, aggregateId, idempotencyKey, json] = values
       if (state.outbox.some(row => row.id === id || row.idempotencyKey === idempotencyKey)) return { rowCount: 0 }
       state.outbox.push({ id: id!, topic: topic!, aggregateId: aggregateId!, idempotencyKey: idempotencyKey!, payload: JSON.parse(json!) })
-      return { rowCount: 1 }
+      return { rowCount: insertedCount }
     }
     if (sql.includes('FROM "agent_outbox"')) {
       return { rows: state.outbox.filter(row => row.id === values[0] || row.idempotencyKey === values[1]) }
@@ -188,6 +188,12 @@ describe("settled approved Fill resume outbox", () => {
     state.outbox = [{ ...record, id: "other-id" }, { ...record, idempotencyKey: "other-key" }]
     expect(await stage()).toBe("unavailable")
     expect(state.outbox).toHaveLength(2)
+  })
+
+  it("treats a missing insert acknowledgement as retryable instead of a definitive conflict", async () => {
+    const { query, stage } = fixture(null)
+    await expect(stage()).rejects.toThrow("settled_fill_resume_outbox_write_unconfirmed")
+    expect(query.mock.calls).toHaveLength(3)
   })
 
   it("uses the observation transaction client and leaves rollback to its caller", async () => {

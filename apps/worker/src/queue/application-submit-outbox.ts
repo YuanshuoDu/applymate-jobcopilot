@@ -6,6 +6,7 @@ import {
   ensureSubmitQueueJob, inspectSubmitDelivery, reconcileClaimedTerminalSubmit,
   resetExpiredSubmitAuthorization, validateCurrentSubmit, type SubmitOutboxIntent as Intent, type SubmitOutboxQueue as SubmitQueue,
 } from "./application-submit-outbox-terminal-recovery.js"
+import type { SettledFillResumeAttachment } from "./application-submit-settled-resume-attachment.js"
 
 export const APPLICATION_SUBMIT_OUTBOX_TOPIC = "application.submit.dispatch"
 const DEFAULT_POLL_MS = 1_000
@@ -13,7 +14,11 @@ const MAX_BATCH_SIZE = 25
 const TERMINAL_ERROR_PREFIX = "terminal:"
 type OutboxRow = Readonly<{ id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: unknown }>
 type ProcessOutcome = "published" | "recovered" | "terminalized" | "skipped"
-type StartOptions = { pollMs?: number; drain?: (pool: Pool, queue: SubmitQueue) => Promise<number> }
+type StartOptions = {
+  pollMs?: number
+  drain?: (pool: Pool, queue: SubmitQueue) => Promise<number>
+  settledFillResumeAttachment?: SettledFillResumeAttachment
+}
 const pendingCursorByPool = new WeakMap<Pool, string>()
 const publishedCursorByPool = new WeakMap<Pool, string>()
 
@@ -105,7 +110,9 @@ async function terminalizeClaimed(pool: Pool, queue: SubmitQueue, id: string, in
     return await markTerminal(client, row, reason, queue, intent.workerTaskId, published) ? "terminalized" : "skipped"
   })
 }
-async function processRow(pool: Pool, queue: SubmitQueue, id: string, published = false): Promise<ProcessOutcome> {
+async function processRow(
+  pool: Pool, queue: SubmitQueue, id: string, published: boolean, attachment?: SettledFillResumeAttachment,
+): Promise<ProcessOutcome> {
   let scanned: OutboxRow | undefined
   let claimedRecovery: Intent | undefined
   let terminalCleanup: Intent | undefined
@@ -194,25 +201,21 @@ async function processRow(pool: Pool, queue: SubmitQueue, id: string, published 
       }
       return fenced.value
     })
-    if (claimedRecovery) {
-      const recovery = await reconcileClaimedTerminalSubmit(pool, queue, claimedRecovery)
-      if (recovery === "reconciled") return terminalizeClaimed(pool, queue, id, claimedRecovery, "terminal_submit_reconciled", published)
-      if (recovery === "mismatch") return terminalizeClaimed(pool, queue, id, claimedRecovery, "queue_job_identity_mismatch", published)
-      return "skipped"
-    }
-    if (terminalCleanup) {
-      const cleanup = await reconcileClaimedTerminalSubmit(pool, queue, terminalCleanup)
-      if (cleanup === "mismatch") return terminalizeClaimed(pool, queue, id, terminalCleanup, "queue_job_identity_mismatch", published)
-      if (cleanup !== "reconciled") return "skipped"
-      return terminalizeClaimed(pool, queue, id, terminalCleanup, terminalCleanupReason!, published)
-    }
-    return outcome
+    const terminalIntent = claimedRecovery ?? terminalCleanup
+    if (!terminalIntent) return outcome
+    const recovery = await reconcileClaimedTerminalSubmit(pool, queue, terminalIntent, attachment)
+    if (recovery === "mismatch") return terminalizeClaimed(pool, queue, id, terminalIntent, "queue_job_identity_mismatch", published)
+    if (recovery !== "reconciled") return "skipped"
+    const reason = claimedRecovery ? "terminal_submit_reconciled" : terminalCleanupReason!
+    return terminalizeClaimed(pool, queue, id, terminalIntent, reason, published)
   } catch (error: unknown) {
     if (scanned && !published) await markRetry(pool, scanned, "queue_delivery_or_ack_failed").catch(() => undefined)
     throw error
   }
 }
-export async function drainApplicationSubmitOutbox(pool: Pool, queue: SubmitQueue, limit = MAX_BATCH_SIZE): Promise<number> {
+export async function drainApplicationSubmitOutbox(
+  pool: Pool, queue: SubmitQueue, limit = MAX_BATCH_SIZE, attachment?: SettledFillResumeAttachment,
+): Promise<number> {
   if (!Number.isInteger(limit) || limit < 1) throw new RangeError("Application submit outbox batch size must be positive")
   if (await queue.isPaused()) return 0
   const bounded = Math.min(limit, MAX_BATCH_SIZE)
@@ -220,7 +223,7 @@ export async function drainApplicationSubmitOutbox(pool: Pool, queue: SubmitQueu
   let recoveredCount = 0
   let firstError: unknown
   for (const [batch, isPublished] of [[rows, false], [publishedRows, true]] as const) for (const row of batch) {
-    try { const outcome = await processRow(pool, queue, row.id, isPublished); if (outcome === "published" || outcome === "recovered") recoveredCount++ }
+    try { const outcome = await processRow(pool, queue, row.id, isPublished, attachment); if (outcome === "published" || outcome === "recovered") recoveredCount++ }
     catch (error: unknown) { firstError ??= error }
   }
   if (firstError) throw firstError
@@ -229,12 +232,13 @@ export async function drainApplicationSubmitOutbox(pool: Pool, queue: SubmitQueu
 export function startApplicationSubmitOutboxPublisher(pool: Pool, queue: SubmitQueue, options: StartOptions = {}) {
   const configured = Number(options.pollMs ?? process.env.APPLICATION_SUBMIT_OUTBOX_POLL_MS ?? DEFAULT_POLL_MS)
   const pollMs = Number.isInteger(configured) && configured >= 250 && configured <= 30_000 ? configured : DEFAULT_POLL_MS
-  const drain = options.drain ?? drainApplicationSubmitOutbox
+  const { drain, settledFillResumeAttachment } = options
   let closed = false
   let inFlight: Promise<void> | null = null
   const run = () => {
     if (closed || inFlight) return
-    const current = drain(pool, queue).catch(error => { console.error("[application-submit-outbox] drain failed:", error) })
+    const current = (drain ? drain(pool, queue) : drainApplicationSubmitOutbox(pool, queue, MAX_BATCH_SIZE, settledFillResumeAttachment))
+      .catch(error => { console.error("[application-submit-outbox] drain failed:", error) })
       .then(() => undefined).finally(() => { if (inFlight === current) inFlight = null })
     inFlight = current
   }

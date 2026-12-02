@@ -201,6 +201,7 @@ export async function stageSettledApprovedFillResumeInTransaction(
     VALUES ($1,$2,$3,$4,$5::jsonb) ON CONFLICT DO NOTHING`,
   [expected.id, expected.topic, expected.aggregateId, expected.idempotencyKey, JSON.stringify(receipt)])
   if (inserted.rowCount === 1) return "staged"
+  if (inserted.rowCount !== 0) throw new Error("settled_fill_resume_outbox_write_unconfirmed")
   const replay = await client.query(`SELECT "id","topic","aggregateId","idempotencyKey","payload" FROM "agent_outbox"
     WHERE "id"=$1 OR "idempotencyKey"=$2 LIMIT 2`, [expected.id, expected.idempotencyKey])
   const existing = replay.rows.length === 1 ? parseSettledApprovedFillResumeOutboxRow(replay.rows[0]) : null

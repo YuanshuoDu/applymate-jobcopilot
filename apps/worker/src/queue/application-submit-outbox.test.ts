@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { Pool } from "pg"
-import { drainApplicationSubmitOutbox, APPLICATION_SUBMIT_OUTBOX_TOPIC } from "./application-submit-outbox.js"
+import { drainApplicationSubmitOutbox, startApplicationSubmitOutboxPublisher, APPLICATION_SUBMIT_OUTBOX_TOPIC } from "./application-submit-outbox.js"
+import { settledFillResumeAttachment } from "./application-submit-settled-resume-attachment.js"
 import type { ApplyTaskSubmitPayload } from "@jobcopilot/shared"
 
 const mockReconcileClaimedSubmissionUncertain = vi.hoisted(() => vi.fn().mockResolvedValue(true))
+const mockStage = vi.hoisted(() => vi.fn())
 vi.mock("../db/submission-guard.js", () => ({ reconcileClaimedSubmissionUncertain: mockReconcileClaimedSubmissionUncertain }))
+vi.mock("./settled-approved-fill-resume-outbox.js", () => ({ stageSettledApprovedFillResumeInTransaction: mockStage }))
 
 const identity = {
   applicationTaskId: "application-1", userId: "user-1", jobId: "job-1", sessionId: "session-1",
@@ -18,24 +21,27 @@ const payload: ApplyTaskSubmitPayload = {
 }
 const intent = { ...identity, workerTaskId, submitPayload: payload }
 const topic = APPLICATION_SUBMIT_OUTBOX_TOPIC
+const terminalEventId = "terminal-observed-1"
+const completedProof = { ...identity, approvalId: identity.receiptId, workerTaskId, terminalState: "completed", attemptsMade: 3, attempts: 3 }
 const makeOutbox = () => ({
   id: `application-submit-outbox-${digest}`, topic, aggregateId: identity.sessionId,
   idempotencyKey: `application-submit:${digest}`, payload: intent,
   attemptCount: 0, publishedAt: null as Date | null, lastError: null as string | null,
 })
 type FixtureOptions = { turnId?: string; checkpoint?: string; taskStatus?: string; jobWorkflow?: string; failAckOnce?: boolean; failRemoveOnce?: boolean; removeDeletesJob?: boolean; jobState?: string; paused?: boolean; lock?: string | null; approvalExpired?: boolean; approvalProblem?: "missing" | "revoked" | "mismatched"; accountStatus?: string; terminalOnRollback?: boolean; attemptsMade?: number; attempts?: number }
+  & { jobStatus?: string; terminalProof?: unknown }
 
 function makeFixture(options: FixtureOptions = {}) {
   const state = {
     outbox: makeOutbox(),
     task: { status: options.taskStatus ?? "filling", checkpoint: options.checkpoint ?? "submission_authorized",
       workerTaskId, sessionId: identity.sessionId, fillTurnId: options.turnId ?? identity.fillTurnId },
-    job: { status: "saved", workflowState: options.jobWorkflow ?? "queued" },
+    job: { status: options.jobStatus ?? "saved", workflowState: options.jobWorkflow ?? "queued" },
   }
   let transactionSnapshot: typeof state | null = null
   let failAckOnce = options.failAckOnce ?? false
   let failRemoveOnce = options.failRemoveOnce ?? false
-  let terminalProof: unknown
+  let terminalProof: unknown = options.terminalProof
   let jobState = options.jobState ?? "waiting"
   const jobs = new Map<string, { id: string; data: ApplyTaskSubmitPayload; attemptsMade: number; opts: { attempts: number }; getState: () => Promise<string>; retry: (state: string, opts: unknown) => Promise<void>; remove: () => Promise<void> }>()
   const makeJob = (id: string, data: ApplyTaskSubmitPayload) => ({ id, data,
@@ -98,10 +104,20 @@ function makeFixture(options: FixtureOptions = {}) {
         return result(exact ? [{ ...state.task }] : [])
       }
       if (sql.includes('SELECT "status", "workflowState" FROM "Job"')) return result([{ ...state.job }])
+      if (sql.includes('SELECT "status", "workflowState", "appliedAt" FROM "Job"')) return result([{ ...state.job, appliedAt: new Date() }])
       if (sql.includes('SELECT "accountStatus" FROM "User"')) return result([{ accountStatus: options.accountStatus ?? "active" }])
+      if (sql.includes('FROM "submission_attempt"')) return result([{ id: "submitted-attempt", userId: identity.userId, jobId: identity.jobId,
+        receiptId: identity.receiptId, constraintHash: identity.constraintHash, artifactHash: "b".repeat(64), state: "submitted",
+        responseRef: `application:${identity.applicationTaskId}`, errorCode: null }])
+      if (sql.includes('FROM "agent_approvals"') && sql.includes('"resourceHash"')) return result([{
+        id: identity.receiptId, userId: identity.userId, sessionId: identity.sessionId, turnId: identity.fillTurnId, taskId: identity.applicationTaskId,
+        jobId: identity.jobId, type: "submit_application", toolCallId: `application-submit:${identity.applicationTaskId}`,
+        status: "consumed", scopeHash: identity.constraintHash, resourceHash: "b".repeat(64), consumedAt: new Date(),
+        payload: { applicationTaskId: identity.applicationTaskId, jobId: identity.jobId },
+      }])
       if (sql.includes('FROM "agent_approvals"')) return options.approvalProblem ? result([], 0) : result([{ expired: options.approvalExpired ?? false }], 1)
       if (sql.includes('FROM "application_task_events"') && sql.includes("submission_terminal_observed")) {
-        return result(terminalProof ? [{ data: terminalProof }] : [])
+        return result(terminalProof ? [{ id: terminalEventId, data: terminalProof }] : [])
       }
       if (sql.includes('FROM "application_task_events"')) return result([{ id: "queued-event" }])
       if (sql.startsWith("UPDATE application_tasks SET status = 'waiting_for_authorization'")) {
@@ -148,7 +164,58 @@ function makeFixture(options: FixtureOptions = {}) {
 function result<Row>(rows: unknown[], rowCount = rows.length) { return { rows: rows as Row[], rowCount } }
 
 describe("application submit outbox publisher", () => {
-  beforeEach(() => mockReconcileClaimedSubmissionUncertain.mockReset().mockResolvedValue(true))
+  beforeEach(() => {
+    mockReconcileClaimedSubmissionUncertain.mockReset().mockResolvedValue(true)
+    mockStage.mockReset().mockResolvedValue("staged")
+  })
+
+  it.each(["retained", "already pruned"])("passes the exact private attachment through startup with a %s completed delivery", async delivery => {
+    const fixture = makeFixture({
+      taskStatus: "submitted", checkpoint: "submission_verified", jobStatus: "applied", jobWorkflow: "submitted",
+      jobState: "completed", removeDeletesJob: true, terminalProof: delivery === "already pruned" ? completedProof : undefined,
+    })
+    fixture.state.outbox.publishedAt = new Date()
+    const job = fixture.makeJob(workerTaskId, payload)
+    if (delivery === "retained") fixture.jobs.set(workerTaskId, job)
+    mockReconcileClaimedSubmissionUncertain.mockImplementation(async (
+      _pool: unknown, _scope: unknown, _worker: unknown, validate: (client: unknown) => Promise<boolean>,
+    ) => validate(fixture.client))
+
+    const publisher = startApplicationSubmitOutboxPublisher(fixture.pool, fixture.queue as never, {
+      pollMs: 30_000, settledFillResumeAttachment,
+    })
+    await publisher.close()
+
+    expect(mockStage).toHaveBeenCalledExactlyOnceWith(fixture.client, intent, terminalEventId)
+    expect(fixture.getTerminalProof()).toEqual(completedProof)
+    expect(fixture.state.outbox.lastError).toBe("terminal:attempt_already_claimed_or_terminal")
+    expect(fixture.queue.add).not.toHaveBeenCalled()
+    expect(job.retry).not.toHaveBeenCalled()
+    expect(job.remove).toHaveBeenCalledTimes(delivery === "retained" ? 1 : 0)
+  })
+
+  it("keeps a published success recoverable when its private attachment throws", async () => {
+    const fixture = makeFixture({
+      taskStatus: "submitted", checkpoint: "submission_verified", jobStatus: "applied", jobWorkflow: "submitted",
+      jobState: "completed", removeDeletesJob: true, terminalProof: completedProof,
+    })
+    fixture.state.outbox.publishedAt = new Date()
+    const job = fixture.makeJob(workerTaskId, payload)
+    fixture.jobs.set(workerTaskId, job)
+    mockReconcileClaimedSubmissionUncertain.mockImplementation(async (
+      _pool: unknown, _scope: unknown, _worker: unknown, validate: (client: unknown) => Promise<boolean>,
+    ) => validate(fixture.client))
+    const failure = new Error("unconfirmed private insert")
+    mockStage.mockRejectedValueOnce(failure).mockResolvedValueOnce("duplicate")
+
+    await expect(drainApplicationSubmitOutbox(fixture.pool, fixture.queue as never, 25, settledFillResumeAttachment)).rejects.toBe(failure)
+    expect(fixture.state.outbox.lastError).toBeNull()
+    expect(job.remove).not.toHaveBeenCalled()
+    await expect(drainApplicationSubmitOutbox(fixture.pool, fixture.queue as never, 25, settledFillResumeAttachment)).resolves.toBe(0)
+    expect(mockStage).toHaveBeenCalledTimes(2)
+    expect(job.remove).toHaveBeenCalledOnce()
+    expect(fixture.queue.add).not.toHaveBeenCalled()
+  })
 
   it("types the initial null outbox cursor as text", async () => {
     const fixture = makeFixture()
