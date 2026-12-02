@@ -6,7 +6,7 @@ import {
   type TaskGraphVerificationDisplayNode,
   type TaskGraphVerificationSummary,
 } from '@jobcopilot/agent-protocol'
-import { normalizeAgentLocationAllowlist } from '@jobcopilot/shared'
+import { normalizeAgentLocationAllowlist } from '@jobcopilot/shared/agent-location-normalization'
 import { projectRepairTargetCheckIndexes } from './task-graph-repair-criteria'
 
 export const WORKBENCH_TASK_GRAPH_READ_OPTIONS = Object.freeze({ normalizeWorkbenchScoutLocations: normalizeAgentLocationAllowlist })
