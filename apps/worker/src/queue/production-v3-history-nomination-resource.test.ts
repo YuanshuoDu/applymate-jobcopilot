@@ -32,8 +32,8 @@ const flags: ProductionAgentFlags = {
   crossSessionRootTaskHistoryEnabled: true,
 }
 
-function input(mode?: string, dsn: string | null = nominationDsn, productionFlags = flags) {
-  return { env: { DATABASE_URL: tenantDsn, AGENT_PRIVATE_ROOT_HISTORY_BUILD_MODE: mode,
+function input(mode?: string, dsn: string | null = nominationDsn, productionFlags = flags, tenant = tenantDsn) {
+  return { env: { DATABASE_URL: tenant, AGENT_PRIVATE_ROOT_HISTORY_BUILD_MODE: mode,
     AGENT_PRIVATE_ROOT_HISTORY_NOMINATION_DSN: dsn ?? undefined }, productionFlags }
 }
 
@@ -74,9 +74,19 @@ describe("production v3 history nomination resource", () => {
     { name: "missing database", mode: "native-explicit-v3", dsn: "postgresql://nominator:secret@db.example/", flags },
     { name: "same login", mode: "native-explicit-v3", dsn: tenantDsn, flags },
     { name: "same effective login override", mode: "native-explicit-v3", dsn: `${nominationDsn}&user=tenant`, flags },
+    { name: "empty user override", mode: "native-explicit-v3", dsn: `${nominationDsn}&user=`, flags },
+    { name: "duplicate user override", mode: "native-explicit-v3", dsn: `${nominationDsn}&user=first&user=second`, flags },
     { name: "wrong effective host override", mode: "native-explicit-v3", dsn: `${nominationDsn}&host=other.example`, flags },
+    { name: "empty host override", mode: "native-explicit-v3", dsn: `${nominationDsn}&host=`, flags },
+    { name: "duplicate host override", mode: "native-explicit-v3", dsn: `${nominationDsn}&host=db.example&host=other.example`, flags },
     { name: "wrong effective port override", mode: "native-explicit-v3", dsn: `${nominationDsn}&port=6543`, flags },
+    { name: "empty port override", mode: "native-explicit-v3", dsn: `${nominationDsn}&port=`, flags },
+    { name: "duplicate port override", mode: "native-explicit-v3", dsn: `${nominationDsn}&port=5432&port=6543`, flags },
     { name: "wrong effective database", mode: "native-explicit-v3", dsn: "postgresql://nominator:secret@db.example/otherdb", flags },
+    { name: "ignored database alias without a path database", mode: "native-explicit-v3",
+      dsn: "postgresql://applymate:secret@db.example/?dbname=ignored", flags },
+    { name: "ignored database override without a path database", mode: "native-explicit-v3",
+      dsn: "postgresql://applymate:secret@db.example/?database=ignored", flags },
     { name: "planning disabled", mode: "native-explicit-v3", dsn: nominationDsn, flags: { ...flags, taskGraphPlanningEnabled: false } },
     { name: "cross-session disabled", mode: "native-explicit-v3", dsn: nominationDsn, flags: { ...flags, crossSessionRootTaskHistoryEnabled: false } },
   ])("rejects $name without constructing a pool", async ({ mode, dsn, flags: currentFlags }) => {
@@ -105,6 +115,28 @@ describe("production v3 history nomination resource", () => {
     await resource!.close()
     await resource!.close()
     expect(f.pool.end).toHaveBeenCalledTimes(1)
+  })
+
+  it("accepts one supported effective user, host and port override with canonical DNS case", async () => {
+    const f = poolFixture()
+    const tenant = "postgresql://base:secret@tenant.invalid/applymate?user=tenant&host=db.example&port=5432"
+    const nomination = "postgresql://base:secret@nomination.invalid/applymate?user=nominator&host=DB.EXAMPLE&port=5432"
+    const resource = await prepareProductionV3HistoryNominationResource(
+      input(ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE, nomination, flags, tenant),
+    )
+    expect(resource).toBeDefined()
+    expect(f.factory).toHaveBeenCalledWith(expect.objectContaining({ connectionString: nomination }))
+    await resource!.close()
+  })
+
+  it("keeps Unix socket paths case-sensitive when comparing effective hosts", async () => {
+    const f = poolFixture()
+    const tenant = `postgresql://tenant:secret@db.example/applymate?host=${encodeURIComponent("/tmp/DbSocket")}`
+    const nomination = `postgresql://nominator:secret@db.example/applymate?host=${encodeURIComponent("/tmp/dbsocket")}`
+    await expect(prepareProductionV3HistoryNominationResource(
+      input(ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE, nomination, flags, tenant),
+    )).rejects.toThrow("owner_history_nomination_resource_unavailable")
+    expect(f.factory).not.toHaveBeenCalled()
   })
 
   it.each([

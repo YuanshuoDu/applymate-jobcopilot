@@ -14,6 +14,8 @@ const MODE_ENV = "AGENT_PRIVATE_ROOT_HISTORY_BUILD_MODE"
 const NOMINATION_DSN_ENV = "AGENT_PRIVATE_ROOT_HISTORY_NOMINATION_DSN"
 const TENANT_DSN_ENV = "DATABASE_URL"
 const UNAVAILABLE = "owner_history_nomination_resource_unavailable"
+const IDENTITY_QUERY_KEYS = new Set(["user", "host", "port"])
+const UNSUPPORTED_DATABASE_QUERY_KEYS = new Set(["database", "dbname", "db"])
 
 type Input = Readonly<{
   env: Record<string, string | undefined>
@@ -29,19 +31,35 @@ function invalidConfiguration(): never {
   throw new Error(UNAVAILABLE)
 }
 
+function safeIdentityOverrides(url: URL): boolean {
+  const seen = new Set<string>()
+  for (const [rawKey, value] of url.searchParams) {
+    const key = rawKey.toLowerCase()
+    if (UNSUPPORTED_DATABASE_QUERY_KEYS.has(key)) return false
+    if (!IDENTITY_QUERY_KEYS.has(key)) continue
+    if (rawKey !== key || seen.has(key) || value.length === 0) return false
+    seen.add(key)
+  }
+  return true
+}
+
+function canonicalHost(host: string): string {
+  return host.startsWith("/") ? host : host.toLowerCase()
+}
+
 function databaseAddress(value: unknown): DatabaseAddress | undefined {
   if (typeof value !== "string" || value.length > 8192 || value.trim() !== value) return
   try {
     const url = new URL(value)
     if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") return
-    const databaseOverride = url.searchParams.get("database") || url.searchParams.get("dbname") || url.searchParams.get("db")
+    if (!safeIdentityOverrides(url)) return
     if ((!url.username && !url.searchParams.get("user"))
       || (!url.hostname && !url.searchParams.get("host"))
-      || ((!url.pathname || url.pathname === "/") && !databaseOverride)) return
+      || !url.pathname || url.pathname === "/") return
     const client = new Client({ connectionString: value })
     if (typeof client.user !== "string" || !client.user || typeof client.host !== "string" || !client.host
       || typeof client.database !== "string" || !client.database || !Number.isSafeInteger(Number(client.port))) return
-    return { hostname: client.host.toLowerCase(), port: String(client.port), database: client.database, login: client.user }
+    return { hostname: canonicalHost(client.host), port: String(client.port), database: client.database, login: client.user }
   } catch { return }
 }
 
