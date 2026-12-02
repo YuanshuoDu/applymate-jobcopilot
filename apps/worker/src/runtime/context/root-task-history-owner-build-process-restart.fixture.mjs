@@ -1,5 +1,7 @@
-import { createInterface } from "node:readline"
 import { Pool } from "pg"
+import {
+  isNativeV3Witness, observeOwnerBuildQueries, ownerBuildFixtureControls, ownerBuildFixtureInput, restrictedOwnerBuildNominationPool,
+} from "./root-task-history-owner-build-v3-restart-mode.fixture.mjs"
 
 const pgUrl = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 const redisUrl = "redis://127.0.0.1:6379/15"
@@ -12,93 +14,9 @@ function assertDisposableServices(env) {
     || env.REDIS_URL !== redisUrl) throw new Error("owner_build_disposable_services_required")
 }
 
-function inScope(input) {
-  if (!input || !["a", "b", "dispatch"].includes(input.mode) || Object.keys(input).sort().join(",") !== "mode,ownerId,probeGoal,sourceSessionId"
-    || ![input.ownerId, input.probeGoal, input.sourceSessionId].every(value =>
-      typeof value === "string" && value.length > 0 && value.length <= 160 && value.trim() === value)) {
-    throw new Error("owner_build_fixture_input_invalid")
-  }
-  return input
-}
-
 function marker(value) { process.stdout.write(value + "\n") }
 
-function restrictedNominationPool() {
-  const pool = new Pool({ connectionString: pgUrl, application_name: "owner-build-nominator-" + process.pid, max: 1 })
-  return {
-    async connect() {
-      const client = await pool.connect()
-      const release = client.release.bind(client)
-      try {
-        if ((await client.query('SET ROLE "applymate_owner_history_build_nominator"')).command !== "SET") throw new Error()
-        const role = await client.query("SELECT CURRENT_USER::text AS role")
-        if (role.rowCount !== 1 || role.rows[0]?.role !== "applymate_owner_history_build_nominator") throw new Error()
-        marker("OWNER_BUILD_NOMINATOR_ATTESTED")
-        client.release = error => {
-          if (error) return release(error)
-          void client.query("RESET ROLE").then(() => release(), () => release(true))
-        }
-        return client
-      } catch {
-        release(true)
-        throw new Error("owner_build_nomination_role_unavailable")
-      }
-    },
-    end: () => pool.end(),
-  }
-}
-
-function observeQueries(pool, sourceSessionId, phase) {
-  const calls = { coverage: false, source: false, replay: false }
-  const connect = pool.connect.bind(pool), wrapped = new WeakSet()
-  function instrument(client) {
-    if (wrapped.has(client)) return client
-    wrapped.add(client)
-    const query = client.query.bind(client)
-    client.query = (statement, ...args) => {
-      const sql = typeof statement === "string" ? statement : statement?.text
-      const values = Array.isArray(args[0]) ? args[0] : statement?.values
-      if (typeof sql === "string" && phase() !== "idle") {
-        const coverage = sql.includes('"agent_root_history_eligible_') || sql.includes('"agent_root_history_session_runs"')
-        const source = sql.includes('AS "boundTerminalEventId"') || sql.includes('event."sessionId" <> $1')
-          || Boolean(values?.includes(sourceSessionId))
-        if (phase() === "capture") {
-          calls.coverage ||= sql.includes('"agent_root_history_eligible_coverage_certificates"')
-          calls.source ||= source
-        } else if (coverage || source) calls.replay = true
-      }
-      return query(statement, ...args)
-    }
-    return client
-  }
-  pool.connect = callback => typeof callback === "function"
-    ? connect((error, client, release) => callback(error, client ? instrument(client) : client, release))
-    : connect().then(instrument)
-  return calls
-}
-
-function controls() {
-  let phase = "idle", release
-  const proceed = new Promise(resolve => { release = resolve })
-  const commands = createInterface({ input: process.stdin, crlfDelay: Infinity })
-  const stopped = new Promise(resolve => commands.once("close", () => { release(false); resolve() }))
-  commands.on("line", line => {
-    if (line === "arm-probe" && phase === "idle") {
-      phase = "capture"
-      marker("OWNER_BUILD_PROBE_ARMED")
-    } else if (line === "resume-probe" && phase === "capture") {
-      phase = "replay"
-      release(true)
-    } else if (line === "shutdown") commands.close()
-    else {
-      process.exitCode = 1
-      commands.close()
-    }
-  })
-  return { stopped, proceed, phase: () => phase, close: () => commands.close() }
-}
-
-function historyProjection(request) {
+function historyFrames(request) {
   const history = []
   for (const message of request.messages) {
     for (const part of message.content) {
@@ -112,6 +30,11 @@ function historyProjection(request) {
       }
     }
   }
+  return history
+}
+
+function historyProjection(request) {
+  const history = historyFrames(request)
   if (history.length !== 1 || history[0].turns.length !== 1
     || !history[0].turns[0].nodes.some(node => node.taskKind === "analyst" && node.status === "completed")
     || JSON.stringify(request.messages).includes("OWNER_BUILD_SOURCE_PRIVATE")) {
@@ -130,13 +53,93 @@ const profile = {
 }
 const parkQuestion = { question: "Which test option should remain parked?", choices: [{ label: "Keep parked", value: "park" }] }
 const done = { type: "completed", finishReason: "tool_calls" }
+const usage = { type: "usage", inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0.001 }
+
+function toolOutput(request, callId) {
+  const part = request.messages.flatMap(message => message.content).findLast(value =>
+    value.type === "tool_result" && value.toolUseId === callId)
+  if (!part) return undefined
+  if (part.isError || typeof part.content !== "string") throw new Error("owner_build_source_tool_result_invalid")
+  return JSON.parse(part.content)
+}
+
+async function* historySourceRoot(request) {
+  const planId = "owner-build-source-plan", waitId = "owner-build-source-wait"
+  const plan = toolOutput(request, planId)
+  yield usage
+  if (plan === undefined) {
+    yield { type: "tool_call_completed", callId: planId, name: "agent.plan", arguments: { expectedRevision: 0, nodes: [{
+      key: "analyst", templateId: "analyst", goal: "OWNER_BUILD_SOURCE_PRIVATE", successCriteria: ["Assess the saved synthetic role"],
+      dependsOn: [], verification: { schemaVersion: "agent-harness.v2.task-graph-verification.v1", role: "analyst",
+        criteria: [{ id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } }] },
+    }] } }
+    yield done
+    return
+  }
+  const node = plan?.nodes?.[0]
+  if (!["accepted", "duplicate"].includes(plan?.status) || !Array.isArray(plan?.nodes) || plan.nodes.length !== 1 || node?.key !== "analyst"
+    || typeof node.taskId !== "string") throw new Error("owner_build_source_plan_invalid")
+  const wait = toolOutput(request, waitId)
+  if (wait === undefined) {
+    yield { type: "tool_call_completed", callId: waitId, name: "agent.wait", arguments: {
+      idempotencyKey: waitId + ":" + request.metadata.turnId, taskIds: [node.taskId], mode: "all", timeoutMs: 20_000,
+    } }
+    yield done
+    return
+  }
+  const outcome = wait?.status === "waiting" ? toolOutput(request, "wait:" + wait.waitId) : wait
+  const analyst = outcome?.tasks?.[0]
+  if (outcome?.status !== "ready" || outcome.waitId !== wait?.waitId || !Array.isArray(outcome.tasks)
+    || outcome.tasks.length !== 1 || analyst?.taskId !== node.taskId
+    || analyst.role !== "analyst" || analyst.status !== "completed" || analyst.verificationReport?.status !== "passed") {
+    throw new Error("owner_build_source_analyst_incomplete")
+  }
+  yield { type: "text_delta", text: JSON.stringify({ schemaVersion: "agent-harness.v2.final", response: "The saved role was assessed." }) }
+  yield { type: "completed", finishReason: "stop" }
+}
+
+function historySourceChild(input, task) {
+  if (input.mode !== "native-v3-a" || task.userId !== input.ownerId || task.sessionId !== input.sourceSessionId
+    || task.role !== "analyst" || task.taskType !== "job_analysis") throw new Error("owner_build_unexpected_child_model")
+  return { id: "owner-build-source-analyst", profile, async *stream(request) {
+    const callId = "owner-build-source-job", jobId = input.historyJobId
+    const observed = toolOutput(request, callId)
+    yield usage
+    if (observed === undefined) {
+      yield { type: "tool_call_completed", callId, name: "jobs.get", arguments: { jobId } }
+      yield done
+      return
+    }
+    const job = observed?.job
+    if (job?.id !== jobId || job.source !== "greenhouse") throw new Error("owner_build_source_job_unbound")
+    const evidence = { id: "read:job:" + jobId, kind: "job", ref: jobId, source: job.source }
+    yield { type: "text_delta", text: JSON.stringify({ schemaVersion: "agent-harness.v2.subagent.result", role: "analyst",
+      status: "completed", findings: [{ jobId, score: 8, evidenceIds: [evidence.id] }], evidence: [evidence], summary: "Assessed one saved role." }) }
+    yield { type: "completed", finishReason: "stop" }
+  } }
+}
 
 function modelFactory(input, control, reads) {
   let original
   return ({ state }) => ({ adapter: {
     id: "owner-build-restart-fixture", profile,
     async *stream(request) {
-      const probe = input.mode === "b" && state.scope.userId === input.ownerId && state.goal === input.probeGoal
+      const own = state.scope.userId === input.ownerId
+      const sessionId = request.metadata.sessionId
+      if (own && input.mode === "native-v3-a" && sessionId === input.sourceSessionId) {
+        try { yield* historySourceRoot(request) }
+        catch { marker("OWNER_BUILD_SOURCE_FAILED"); throw new Error("owner_build_source_failed") }
+        return
+      }
+      if (own && input.mode === "native-v3-b" && sessionId === input.coldSessionId) {
+        if (control.phase() !== "cold" || reads.coldSource || historyFrames(request).length !== 0) {
+          marker("OWNER_BUILD_COLD_HISTORY_PRESENT")
+          throw new Error("owner_build_cold_history_unexpected")
+        }
+        marker("OWNER_BUILD_COLD_HISTORY_UNAVAILABLE")
+      }
+      const probe = own && state.goal === input.probeGoal
+        && (input.mode === "b" || (input.mode === "native-v3-b" && sessionId === input.probeSessionId))
       if (probe && original === undefined) {
         try {
           if (control.phase() !== "capture" || !reads.coverage || !reads.source) throw new Error("certified_read_missing")
@@ -154,7 +157,7 @@ function modelFactory(input, control, reads) {
         }
         yield { type: "tool_call_completed", callId: "owner-build-park", name: "agent.ask_user", arguments: parkQuestion }
       }
-      yield { type: "usage", inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0.001 }
+      yield usage
       yield done
     },
   }, registry: {}, candidates: [] })
@@ -169,10 +172,12 @@ async function startRuntime(pool, input, control, readStats, storeBootstrap) {
   ])
   const workerId = "owner-build-witness-" + process.pid
   // ObjectiveStart already persists canonical Turn dispatch for the bootstrap recovery scanner.
-  const nominationPool = input.mode === "dispatch" ? restrictedNominationPool() : undefined
+  const explicit = isNativeV3Witness(input)
+  const nominationPool = input.mode === "dispatch" || explicit
+    ? restrictedOwnerBuildNominationPool(pgUrl, marker, explicit, control.beforeScan) : undefined
   try {
     await startup.startProductionWorkerRuntime({ pool, workerId,
-      rootTaskHistoryOwnerBuild: nominationPool ? { nominationPool } : true,
+      rootTaskHistoryOwnerBuild: nominationPool ? (explicit ? { mode: "native-explicit-v3", nominationPool } : { nominationPool }) : true,
     productionFlags: {
       taskGraphPlanningEnabled: true, childExecutionEnabled: true, coordinationEnabled: true, consumeWaitOutcomes: true,
       canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false, crossSessionRootTaskHistoryEnabled: true,
@@ -180,21 +185,24 @@ async function startRuntime(pool, input, control, readStats, storeBootstrap) {
     onBootstrapReady: storeBootstrap, startAgentRunWorker() {},
     }, {
     createCanonicalTurnRuntime(runtimePool, options) {
-      return runtime.createCanonicalTurnRuntime(runtimePool, { ...options, privateTerminalHistoryMaintenance: "certified",
-        privateObjectiveHistoryBuildIntent: true, modelRuntimeFactory: modelFactory(input, control, readStats),
+      return runtime.createCanonicalTurnRuntime(runtimePool, { ...options,
+        privateTerminalHistoryMaintenance: explicit ? "certified-explicit" : "certified",
+        privateObjectiveHistoryBuildIntent: explicit ? "explicit-v3" : true, modelRuntimeFactory: modelFactory(input, control, readStats),
         ...templates.taskGraphRuntimeOptions(commands.createPgTaskGraphCommandPort(runtimePool)) })
     },
     createOptionalProductionChildExecutor(options) {
       return child.createOptionalProductionChildExecutor({ ...options, authorizeUsage,
-        modelRuntimeFactory() { throw new Error("owner_build_unexpected_child_model") } })
+        modelRuntimeFactory: ({ task }) => historySourceChild(input, task) })
     },
     createWorkerUsageAuthorizer: () => authorizeUsage,
     createCanonicalExecutionProjection: execution.createCanonicalExecutionProjection,
     createCanonicalSessionProjection: session.createCanonicalSessionProjection,
     startProductionAgentRuntime(options) {
-      return bootstrap.startProductionAgentRuntime({ ...options, bootstrapOptions: instance => ({
-        ...options.bootstrapOptions(instance), ownerId: workerId, turnRecoveryIntervalMs: 40,
-      }) })
+      return bootstrap.startProductionAgentRuntime({ ...options, bootstrapOptions(instance) {
+        const base = options.bootstrapOptions(instance)
+        return { ...base, ownerId: workerId, turnRecoveryIntervalMs: 40,
+          ...(explicit ? { waitResolver: { ...base.waitResolver, intervalMs: 40 }, subagents: { ...base.subagents, intervalMs: 40 } } : {}) }
+      } })
     },
     })
   } catch (error) {
@@ -207,8 +215,8 @@ async function startRuntime(pool, input, control, readStats, storeBootstrap) {
 async function run(input) {
   const pool = new Pool({ connectionString: pgUrl, application_name: "owner-build-witness-" + process.pid,
     max: 8, connectionTimeoutMillis: 5_000 })
-  const control = controls()
-  const reads = observeQueries(pool, input.sourceSessionId, control.phase)
+  const control = ownerBuildFixtureControls(marker, input.mode === "native-v3-a", input.mode === "native-v3-b")
+  const reads = observeOwnerBuildQueries(pool, input.sourceSessionId, control.phase, isNativeV3Witness(input))
   let bootstrap, nominationPool
   try {
     nominationPool = await startRuntime(pool, input, control, reads, value => { bootstrap = value })
@@ -230,7 +238,7 @@ async function run(input) {
 
 try {
   assertDisposableServices(process.env)
-  await run(inScope(JSON.parse(process.argv[2] ?? "null")))
+  await run(ownerBuildFixtureInput(JSON.parse(process.argv[2] ?? "null")))
 } catch {
   process.stderr.write("OWNER_BUILD_CHILD_FAILED\n")
   process.exitCode = 1
