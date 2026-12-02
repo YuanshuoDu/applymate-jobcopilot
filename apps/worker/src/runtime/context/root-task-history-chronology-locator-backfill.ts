@@ -1,7 +1,12 @@
 import { Buffer } from "node:buffer"
 import type pg from "pg"
 import { TurnEngineError } from "../turns/turn-engine-output.js"
+import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "@jobcopilot/shared"
 import { isValidRootObjectiveHistoryTerminalReceipt } from "./objective-history-projection.js"
+import {
+  EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, EXPLICIT_OBJECTIVE_TURN_FILTER_VALUES,
+  isRootTaskHistoryCoverageSemanticsVersion, rootTaskHistoryExplicitObjectiveTurnPredicate,
+} from "./root-task-history-origin.js"
 import { lockRootTerminalChronologyLocator, sealRootTerminalChronologyLocator } from "./root-task-history-chronology-locator.js"
 import { assertRootTaskHistoryChronologyTransaction, readVerifiedRootTerminalChronologyReceipt,
   type RootTaskHistoryChronologyLock, type RootTerminalChronologyScope } from "./root-task-history-chronology-witness.js"
@@ -9,6 +14,8 @@ import { assertRootTaskHistoryChronologyTransaction, readVerifiedRootTerminalChr
 const MAX_PAGE_SIZE = 64
 const MAX_IDENTIFIER_BYTES = 256
 const SAVEPOINT = "root_terminal_chronology_locator_page"
+const EXPLICIT_OBJECTIVE_FILTER = `AND ${rootTaskHistoryExplicitObjectiveTurnPredicate("$6", "$7")}
+    `
 type Queryable = Pick<pg.PoolClient, "query">
 export type RootTaskHistoryChronologyBackfillScope = Readonly<{ userId: string; sessionId: string }>
 type TurnKey = Readonly<{ createdAt: string; turnId: string }>
@@ -54,9 +61,12 @@ export function assertRootTaskHistoryChronologyBackfillPageInput(input: Input): 
 }
 
 /** Locks the exact owned Session and raw immutable Turn keyset shared by both private backfills. */
-export async function readOwnedRootTaskHistoryChronologyTurnPage(client: Queryable, input: Input): Promise<RootTaskHistoryChronologyBackfillTurnPage> {
+export async function readOwnedRootTaskHistoryChronologyTurnPage(client: Queryable, input: Input,
+  semanticsVersion: number = OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION): Promise<RootTaskHistoryChronologyBackfillTurnPage> {
+  if (!isRootTaskHistoryCoverageSemanticsVersion(semanticsVersion)) throw conflict()
   assertRootTaskHistoryChronologyBackfillPageInput(input)
   const { userId, sessionId, after, limit } = input
+  const explicit = semanticsVersion === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
   const session = await client.query<{ id: string }>(`SELECT "id" FROM "agent_sessions"
     WHERE "id" = $1 AND "userId" = $2 AND "status" NOT IN ('aborted', 'archived') FOR UPDATE`, [sessionId, userId])
   if (session.rows.length !== 1 || session.rows[0]?.id !== sessionId) throw conflict()
@@ -65,8 +75,8 @@ export async function readOwnedRootTaskHistoryChronologyTurnPage(client: Queryab
       num_nonnulls(turn."terminalEventId", turn."terminalWitnessEventId", turn."terminalWitnessXid8") > 0 AS "hasLocator"
     FROM "agent_turns" AS turn WHERE turn."sessionId" = $1 AND turn."userId" = $2
       AND ($3::timestamp IS NULL OR (turn."createdAt", turn."id" COLLATE "C") > ($3::timestamp, $4::text COLLATE "C"))
-    ORDER BY turn."createdAt" ASC, turn."id" COLLATE "C" ASC LIMIT $5 FOR UPDATE OF turn`,
-  [sessionId, userId, after?.createdAt ?? null, after?.turnId ?? null, limit])
+    ${explicit ? EXPLICIT_OBJECTIVE_FILTER : ""}ORDER BY turn."createdAt" ASC, turn."id" COLLATE "C" ASC LIMIT $5 FOR UPDATE OF turn`,
+  [sessionId, userId, after?.createdAt ?? null, after?.turnId ?? null, limit, ...(explicit ? EXPLICIT_OBJECTIVE_TURN_FILTER_VALUES : [])])
   if (!Array.isArray(page.rows) || page.rows.length > limit) throw conflict()
   let tail: TurnKey | undefined = after
   const seen = new Set(after ? [after.turnId] : [])

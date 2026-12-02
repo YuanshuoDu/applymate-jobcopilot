@@ -1,13 +1,16 @@
 import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION } from "./root-task-history-origin.js"
 import { acquireRootTaskHistoryChronologyLock, type RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import { verifyRootTaskHistoryEligibleCandidatePage } from "./root-task-history-eligible-verifier-candidate-page.js"
 import { readRootTaskHistoryEligibleSource, type RootTaskHistoryEligibleSourceTuple } from "./root-task-history-eligible-window-source.js"
 
 vi.mock("./root-task-history-eligible-window-source.js", () => ({ readRootTaskHistoryEligibleSource: vi.fn() }))
 
-const scope = { userId: "owner", semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, sourceGeneration: "9223372036854775807" }
+const scope: { userId: string; semanticsVersion: number; sourceGeneration: string } = {
+  userId: "owner", semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, sourceGeneration: "9223372036854775807",
+}
 const firstScope = "1".repeat(64), secondScope = "a".repeat(64)
 const xid8 = "18446744073709551614"
 const generationRow = { userId: scope.userId, semanticsVersion: scope.semanticsVersion, generation: scope.sourceGeneration }
@@ -24,7 +27,7 @@ function sourceOf({ candidateId: _id, sourceGeneration: _generation, serverEncod
   return { status: "proved" as const, source }
 }
 function run(oldest: Candidate, newest = oldest) {
-  return { ...scope, scopeKey: newest.scopeKey, sessionId: newest.sessionId, serverEncoding: "UTF8",
+  return { ...scope, semanticsVersion: newest.semanticsVersion, scopeKey: newest.scopeKey, sessionId: newest.sessionId, serverEncoding: "UTF8",
     oldestCandidateId: oldest.candidateId, oldestXid8: oldest.xid8, oldestTurnId: oldest.turnId,
     oldestTerminalEventId: oldest.terminalEventId, oldestWitnessEventId: oldest.witnessEventId,
     newestCandidateId: newest.candidateId, newestXid8: newest.xid8, newestTurnId: newest.turnId,
@@ -37,6 +40,7 @@ const candidates = [newest, oldest, otherSession, otherScope]
 const fullRun = run(oldest, newest)
 const errorReason = (reason: string) => ({ code: "persistence_conflict", message: "root_task_history_candidate_verification_" + reason })
 type FixtureOptions = {
+  coverageVersion?: number
   known?: readonly Candidate[]
   runs?: Readonly<Record<string, readonly unknown[]>>
   generations?: readonly (readonly unknown[])[]
@@ -46,6 +50,7 @@ type FixtureOptions = {
 async function fixture(pages: readonly (readonly unknown[])[], options: FixtureOptions = {}) {
   const pending = [...pages], generations = [...(options.generations ?? [])]
   const known = options.known ?? candidates
+  const semanticsVersion = options.coverageVersion ?? scope.semanticsVersion
   const operations: string[] = []
   const result = (rows: readonly unknown[]) => ({ rows, rowCount: rows.length })
   const query = vi.fn(async (sql: string, values: unknown[] = []) => {
@@ -53,12 +58,12 @@ async function fixture(pages: readonly (readonly unknown[])[], options: FixtureO
     if (sql.includes("pg_current_xact_id()")) { operations.push("transaction"); return result([{ xid8: "99" }]) }
     if (sql.includes('FROM "agent_root_history_eligible_source_generations"')) {
       operations.push("generation")
-      expect(values).toEqual([scope.userId, scope.semanticsVersion])
-      return result(generations.shift() ?? [generationRow])
+      expect(values).toEqual([scope.userId, semanticsVersion])
+      return result(generations.shift() ?? [{ ...generationRow, semanticsVersion }])
     }
     expect(sql).toMatch(/^SELECT /)
     expect(sql).not.toMatch(/"isCertified"|\b(?:UPDATE|INSERT|DELETE|OFFSET|SAVEPOINT)\b/i)
-    expect(values.slice(0, 3)).toEqual([scope.userId, scope.semanticsVersion, scope.sourceGeneration])
+    expect(values.slice(0, 3)).toEqual([scope.userId, semanticsVersion, scope.sourceGeneration])
     if (sql.includes('FROM "agent_root_history_session_runs"')) {
       operations.push("run")
       const row = known.find(entry => entry.scopeKey === values[3] && entry.sessionId === values[4]
@@ -119,6 +124,22 @@ describe("candidate-to-source and contiguous-run page proof", () => {
       userId: row.userId, sessionId: row.sessionId, turnId: row.turnId, rootTaskId: row.rootTaskId,
     })))
     expect(test.operations.slice(-2)).toEqual(["transaction", "generation"])
+  })
+
+  it("requests a v3 source proof for a v3 candidate and rejects an old proof at that position", async () => {
+    const coverageVersion = EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+    const explicit = { ...newest, semanticsVersion: coverageVersion }
+    const explicitScope = { ...scope, semanticsVersion: coverageVersion }
+    const test = await fixture([[explicit], [explicit]], { coverageVersion, known: [explicit] })
+
+    await expect(verifyRootTaskHistoryEligibleCandidatePage(test.client, explicitScope, test.lock))
+      .resolves.toEqual({ verifiedCount: 1, hasMore: false, nextCursor: null })
+    expect(readRootTaskHistoryEligibleSource).toHaveBeenLastCalledWith(test.client, {
+      userId: scope.userId, sessionId: explicit.sessionId, turnId: explicit.turnId, rootTaskId: explicit.rootTaskId,
+    }, test.lock, coverageVersion)
+    vi.mocked(readRootTaskHistoryEligibleSource).mockResolvedValueOnce(sourceOf(newest))
+    await expect(verifyRootTaskHistoryEligibleCandidatePage(test.client, explicitScope, test.lock))
+      .rejects.toMatchObject(errorReason("source_mismatch"))
   })
 
   it("re-proves the saved oldest endpoint on a genuinely empty follow-up", async () => {

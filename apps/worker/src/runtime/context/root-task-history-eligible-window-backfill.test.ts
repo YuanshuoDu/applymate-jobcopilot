@@ -1,4 +1,5 @@
 import type pg from "pg"
+import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "@jobcopilot/shared"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { insertRootTaskHistoryEligibleCandidate } from "./root-task-history-eligible-window-insert.js"
 import { backfillRootTaskHistoryEligibleWindowPage } from "./root-task-history-eligible-window-backfill.js"
@@ -54,9 +55,9 @@ describe("private eligible history window backfill", () => {
     const end = await backfillRootTaskHistoryEligibleWindowPage(db.client, { ...input, after: second.nextCursor! }, lock)
     expect(end).toEqual({ scanned: 0, inserted: 0, exact: 0, ineligible: 0, nextCursor: null })
     expect(insertRootTaskHistoryEligibleCandidate).toHaveBeenNthCalledWith(1, db.client,
-      { ...owner, turnId: "a", rootTaskId: "root-a" }, lock, sourceGeneration)
+      { ...owner, turnId: "a", rootTaskId: "root-a" }, lock, sourceGeneration, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION)
     expect(insertRootTaskHistoryEligibleCandidate).toHaveBeenNthCalledWith(2, db.client,
-      { ...owner, turnId: "c", rootTaskId: "root-c" }, lock, sourceGeneration)
+      { ...owner, turnId: "c", rootTaskId: "root-c" }, lock, sourceGeneration, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION)
     expect(assertRootTaskHistoryChronologyTransaction).toHaveBeenCalledTimes(3)
     expect(db.query.mock.calls.filter(([sql]) => sql.includes('FROM "agent_turns" AS turn')).map(([, values]) => values)).toEqual([
       [owner.sessionId, owner.userId, null, null, 2],
@@ -112,7 +113,7 @@ describe("private eligible history window backfill", () => {
     await expect(backfillRootTaskHistoryEligibleWindowPage(db.client, input, lock))
       .rejects.toMatchObject({ code: "persistence_conflict" })
     expect(insertRootTaskHistoryEligibleCandidate).toHaveBeenCalledWith(db.client,
-      { ...owner, turnId: "a", rootTaskId: "root-a" }, lock, sourceGeneration)
+      { ...owner, turnId: "a", rootTaskId: "root-a" }, lock, sourceGeneration, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION)
   })
 
   it("counts locator-backed rows as ineligible only after the writer proves no legacy position", async () => {

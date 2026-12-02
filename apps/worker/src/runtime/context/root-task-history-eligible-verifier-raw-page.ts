@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer"
 import type pg from "pg"
 import { TurnEngineError } from "../turns/turn-engine-output.js"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { isRootTaskHistoryCoverageSemanticsVersion } from "./root-task-history-origin.js"
 import {
   assertRootTaskHistoryChronologyTransaction, parseRootTaskHistoryChronologyXid8,
   type RootTaskHistoryChronologyLock,
@@ -122,11 +123,11 @@ function validRawPage(page: unknown, input: Input): page is Readonly<{
   } catch { return false }
 }
 function sourceMatches(source: RootTaskHistoryEligibleSourceTuple, input: Input,
-  row: RootTaskHistoryChronologyBackfillTurn): boolean {
+  row: RootTaskHistoryChronologyBackfillTurn, semanticsVersion: number): boolean {
   return exactKeys(source, ["userId", "sessionId", "turnId", "rootTaskId", "terminalEventId", "witnessEventId",
     "xid8", "semanticsVersion", "scopeKey"])
     && source.userId === input.userId && source.sessionId === input.sessionId && source.turnId === row.turnId
-    && source.rootTaskId === row.rootTaskId && source.semanticsVersion === OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
+    && source.rootTaskId === row.rootTaskId && source.semanticsVersion === semanticsVersion
     && identifier(source.terminalEventId) && identifier(source.witnessEventId)
     && parseRootTaskHistoryChronologyXid8(source.xid8) !== undefined
     && typeof source.scopeKey === "string" && /^[0-9a-f]{64}$/.test(source.scopeKey)
@@ -142,9 +143,9 @@ function candidateMatches(row: Row, source: RootTaskHistoryEligibleSourceTuple, 
     && row.terminalWitnessEventId === source.witnessEventId && row.xid8 === source.xid8
     && parseRootTaskHistoryChronologyXid8(row.xid8) !== undefined
 }
-async function currentGeneration(client: Queryable, userId: string): Promise<string | undefined> {
+async function currentGeneration(client: Queryable, userId: string, semanticsVersion: number): Promise<string | undefined> {
   const result = await readRootTaskHistoryEligibleSourceGeneration(client,
-    { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION })
+    { userId, semanticsVersion })
   if (!result || typeof result !== "object" || Array.isArray(result)) throw conflict()
   if (result.status === "absent") return undefined
   if (result.status !== "exact" || !isRootTaskHistoryEligibleSourceGeneration(result.generation)) throw conflict()
@@ -156,17 +157,17 @@ function incompatible(reason: RootTaskHistoryEligibleVerifierRawPageFailure): Ro
 
 /** Proves one immutable owned raw Turn page against exact current-generation source candidates. */
 export async function verifyRootTaskHistoryEligibleVerifierRawPage(client: Queryable, input: Input,
-  lock: RootTaskHistoryChronologyLock): Promise<RootTaskHistoryEligibleVerifierRawPageResult> {
+  lock: RootTaskHistoryChronologyLock, semanticsVersion: number = OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION): Promise<RootTaskHistoryEligibleVerifierRawPageResult> {
   const scope = snapshotInput(input)
-  if (!scope) throw conflict()
+  if (!scope || !isRootTaskHistoryCoverageSemanticsVersion(semanticsVersion)) throw conflict()
   await assertRootTaskHistoryChronologyTransaction(client, scope.userId, lock)
-  const generation = await currentGeneration(client, scope.userId)
+  const generation = await currentGeneration(client, scope.userId, semanticsVersion)
   if (!generation) return incompatible("generation_unavailable")
   if (generation !== scope.sourceGeneration) return incompatible("generation_mismatch")
 
   const pageInput = Object.freeze({ userId: scope.userId, sessionId: scope.sessionId, limit: scope.limit,
     ...(scope.after ? { after: scope.after } : {}) })
-  const page = await readOwnedRootTaskHistoryChronologyTurnPage(client, pageInput)
+  const page = await readOwnedRootTaskHistoryChronologyTurnPage(client, pageInput, semanticsVersion)
   if (!validRawPage(page, scope)) return incompatible("raw_page_invalid")
   const counts = { scanned: page.rows.length, matched: 0, ineligible: 0 }
   for (const row of page.rows) {
@@ -182,10 +183,10 @@ export async function verifyRootTaskHistoryEligibleVerifierRawPage(client: Query
       continue
     }
     const owner = Object.freeze({ userId: scope.userId, sessionId: scope.sessionId, turnId: row.turnId, rootTaskId: row.rootTaskId })
-    const proof = await readRootTaskHistoryEligibleSource(client, owner, lock)
+    const proof = await readRootTaskHistoryEligibleSource(client, owner, lock, semanticsVersion)
     if (proof.status === "ineligible") { counts.ineligible++; continue }
     if (proof.status === "incompatible") return incompatible(proof.reason)
-    if (!sourceMatches(proof.source, scope, row)) return incompatible("invalid_scope")
+    if (!sourceMatches(proof.source, scope, row, semanticsVersion)) return incompatible("invalid_scope")
     if (!row.hasLocator) return incompatible("locator_mismatch")
 
     const source = proof.source
@@ -199,6 +200,6 @@ export async function verifyRootTaskHistoryEligibleVerifierRawPage(client: Query
     if (!candidateMatches(candidate.rows[0]!, source, scope.sourceGeneration)) return incompatible("candidate_mismatch")
     counts.matched++
   }
-  if (await currentGeneration(client, scope.userId) !== generation) return incompatible("generation_mismatch")
+  if (await currentGeneration(client, scope.userId, semanticsVersion) !== generation) return incompatible("generation_mismatch")
   return { status: "verified", nextCursor: page.nextCursor, counts }
 }

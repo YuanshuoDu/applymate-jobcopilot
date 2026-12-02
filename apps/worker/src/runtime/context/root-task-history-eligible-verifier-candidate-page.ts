@@ -28,7 +28,7 @@ async function verifyCandidate(client: Queryable, candidate: Candidate,
   lock: RootTaskHistoryChronologyLock,
 ): Promise<VerifiedCandidate> {
   const { userId, sessionId, turnId, rootTaskId } = candidate
-  const proof = await readRootTaskHistoryEligibleSource(client, { userId, sessionId, turnId, rootTaskId }, lock)
+  const proof = await readRootTaskHistoryEligibleSource(client, { userId, sessionId, turnId, rootTaskId }, lock, candidate.semanticsVersion)
   if (proof.status === "ineligible") throw new RootTaskHistoryCandidateVerificationError("source_ineligible")
   if (proof.status === "incompatible") throw new RootTaskHistoryCandidateVerificationError("source_incompatible")
   if (SOURCE_IDENTITY.some(key => proof.source[key] !== candidate[key])) {

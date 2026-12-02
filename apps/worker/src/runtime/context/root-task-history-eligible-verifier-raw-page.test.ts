@@ -1,6 +1,7 @@
 import type pg from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION } from "./root-task-history-origin.js"
 import type { RootTaskHistoryChronologyBackfillCursor, RootTaskHistoryChronologyBackfillTurn } from "./root-task-history-chronology-locator-backfill.js"
 import type { RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import type { RootTaskHistoryEligibleSourceResult, RootTaskHistoryEligibleSourceTuple } from "./root-task-history-eligible-window-source.js"
@@ -37,6 +38,7 @@ type Options = {
   rows: RootTaskHistoryChronologyBackfillTurn[]; limit: number; after?: RootTaskHistoryChronologyBackfillCursor
   generations?: readonly (string | null)[]; sourceResults?: Record<string, RootTaskHistoryEligibleSourceResult>
   candidates?: Record<string, Readonly<{ rows: readonly Candidate[]; rowCount: number }>>
+  coverageVersion?: number
 }
 function turn(turnId: string, status = "failed", rootTaskId: string | null = `root-${turnId}`, hasLocator = true,
   time = createdAt): RootTaskHistoryChronologyBackfillTurn {
@@ -88,7 +90,7 @@ function fixture(options: Options) {
   const generations = [...(options.generations ?? [generation, generation])]
   mocks.readGeneration.mockImplementation(async (sameClient: unknown, scope: Record<string, unknown>) => {
     expect(sameClient).toBe(client)
-    expect(scope).toEqual({ userId, semanticsVersion })
+    expect(scope).toEqual({ userId, semanticsVersion: options.coverageVersion ?? semanticsVersion })
     steps.push("generation")
     const next = generations.length ? generations.shift()! : generation
     return next === null ? { status: "absent" } : { status: "exact", generation: next }
@@ -116,6 +118,25 @@ function fixture(options: Options) {
 beforeEach(() => vi.clearAllMocks())
 
 describe("raw eligible verifier page", () => {
+  it("uses the v3 generation and refuses a v2 source proof for the very same Turn", async () => {
+    const version = EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+    const row = turn("explicit-turn")
+    const input: Input = { userId, sessionId, sourceGeneration: generation, limit: 2 }
+
+    const old = fixture({ rows: [row], limit: 2, coverageVersion: version })
+    await expect(verifyRootTaskHistoryEligibleVerifierRawPage(old.client, input, lock, version))
+      .resolves.toEqual({ status: "incompatible", reason: "invalid_scope" })
+    expect(old.calls).toEqual([])
+
+    const current = fixture({ rows: [row], limit: 2, coverageVersion: version,
+      sourceResults: { [row.turnId]: proved(row, { semanticsVersion: version }) } })
+    await expect(verifyRootTaskHistoryEligibleVerifierRawPage(current.client, input, lock, version))
+      .resolves.toMatchObject({ status: "verified", counts: { scanned: 1, matched: 1, ineligible: 0 } })
+    expect(mocks.readSource).toHaveBeenLastCalledWith(current.client,
+      { userId, sessionId, turnId: row.turnId, rootTaskId: row.rootTaskId }, lock, version)
+    expect(current.calls[0]?.args.slice(0, 3)).toEqual([userId, version, generation])
+  })
+
   it("matches exact current-generation source tuples and returns the unchanged full-page cursor", async () => {
     const rows = [turn("turn-a"), turn("turn-b", "in_progress", null, false)]
     const fake = fixture({ rows, limit: 2 })
@@ -265,7 +286,7 @@ describe("raw eligible verifier page", () => {
     })
     expect(mocks.readGeneration).toHaveBeenCalledTimes(2)
     expect(mocks.readSource).toHaveBeenCalledWith(fake.client,
-      { userId, sessionId, turnId: row.turnId, rootTaskId: row.rootTaskId }, lock)
+      { userId, sessionId, turnId: row.turnId, rootTaskId: row.rootTaskId }, lock, semanticsVersion)
     expect(fake.calls[0]?.args).toEqual([userId, semanticsVersion, generation, "a".repeat(64), sessionId, largeXid8,
       row.turnId, `terminal-${row.turnId}`, `witness-${row.turnId}`])
     expect(fake.rawPage.nextCursor).toEqual({ userId, sessionId, createdAt: row.createdAt, turnId: row.turnId })

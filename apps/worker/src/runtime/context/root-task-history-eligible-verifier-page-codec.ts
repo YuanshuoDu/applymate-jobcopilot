@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer"
 import { TurnEngineError } from "../turns/turn-engine-output.js"
-import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { isRootTaskHistoryCoverageSemanticsVersion } from "./root-task-history-origin.js"
 import { parseRootTaskHistoryChronologyXid8 } from "./root-task-history-chronology-witness.js"
 import {
   compareRootTaskHistoryEligibleCursors, isRootTaskHistoryEligibleSourceGeneration,
@@ -78,7 +78,7 @@ export function decodeVerifierPageInput<Cursor>(input: unknown,
   decodeCursor: (value: unknown, scope: RootTaskHistoryEligibleVerifierScope) => Cursor,
 ): Readonly<{ scope: RootTaskHistoryEligibleVerifierScope; after: Cursor | undefined }> {
   const row = closedRecord(input, [...SCOPE_FIELDS, "after"]) ?? closedRecord(input, SCOPE_FIELDS)
-  if (!row || !identifier(row.userId) || row.semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
+  if (!row || !identifier(row.userId) || !isRootTaskHistoryCoverageSemanticsVersion(row.semanticsVersion)
     || !isRootTaskHistoryEligibleSourceGeneration(row.sourceGeneration)) throw verifierPageConflict()
   const scope = Object.freeze({ userId: row.userId, semanticsVersion: row.semanticsVersion, sourceGeneration: row.sourceGeneration })
   return { scope, after: row.after === undefined ? undefined : decodeCursor(row.after, scope) }
