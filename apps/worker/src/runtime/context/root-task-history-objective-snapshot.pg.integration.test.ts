@@ -1873,6 +1873,20 @@ async function removeOwnerBuildJob(queue: Queue, redis: Redis, id: string) {
   ownerBuildCheck(await queue.getJob(id) === undefined, "owned_job_cleanup_unconfirmed")
 }
 
+type FirstPageBinding = Pick<BuildWitnessRead["binding"], "id" | "name" | "queueName" | "data">
+
+async function pauseAndCheckFirstOwnerBuildDelivery(queue: Pick<BuildWitnessQueue, "pause" | "getJob">,
+  binding: FirstPageBinding, observed: { id?: string; timestamp: number }): Promise<void> {
+  ownerBuildCheck(observed.id === binding.id, "first_page_delivery_changed")
+  await queue.pause()
+  // The earlier Job hash can predate the active state even when the Worker is now blocked.
+  const active = await queue.getJob(binding.id)
+  ownerBuildCheck(active?.id === binding.id && active.timestamp === observed.timestamp
+    && active.name === binding.name && active.queueName === binding.queueName
+    && canonicalJson(active.data) === canonicalJson(binding.data) && await active.getState() === "active"
+    && active.attemptsStarted === 1 && active.attemptsMade === 0, "first_page_delivery_changed")
+}
+
 async function releaseFirstOwnerBuildPage(observer: Pool, queue: BuildWitnessQueue, worker: BuildWitnessWorker,
   request: BuildWitnessRead, userId: string): Promise<void> {
   await buildWitnessTransaction(observer, userId, async client => {
@@ -1881,11 +1895,55 @@ async function releaseFirstOwnerBuildPage(observer: Pool, queue: BuildWitnessQue
     const pid = result.rows[0]?.pid
     ownerBuildCheck(typeof pid === "number" && pid > 0, "page_blocker_unproved")
     await queue.resume()
-    const active = await waitForBuildLock(observer, worker, pid, queue, request.binding.id, "first_build_page_blocked")
-    ownerBuildCheck(active.attemptsStarted === 1 && active.attemptsMade === 0, "first_page_delivery_changed")
-    await queue.pause()
+    const observed = await waitForBuildLock(observer, worker, pid, queue, request.binding.id, "first_build_page_blocked")
+    await pauseAndCheckFirstOwnerBuildDelivery(queue, request.binding, observed)
   })
 }
+
+describe("first owner build delivery readback", () => {
+  const binding = {
+    id: "fixture-first-delivery", name: "owner-build-step", queueName: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME,
+    data: {
+      schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2, semanticsVersion: ownerBuildSemantics,
+      userId: "fixture-owner", kind: "advance", expectedConsentVersion: 1, expectedSourceGeneration: "1",
+      sourceSessionId: "fixture-session", sourceTurnId: "fixture-turn", sourceRootTaskId: "fixture-root",
+      nativeStartEventId: "fixture-start-event", nativeStartEventIdempotencyKey: "fixture-start-key",
+      nativeStartOutboxId: "fixture-start-outbox", nativeStartOutboxTopic: "agent.events",
+      nativeStartOutboxIdempotencyKey: "fixture-outbox-key", startWitnessEventId: "fixture-witness", startWitnessXid8: "2",
+    },
+  } as const satisfies FirstPageBinding
+  const observed = { id: binding.id, timestamp: 100, attemptsStarted: 0, attemptsMade: 0 }
+  const active = {
+    ...binding, timestamp: observed.timestamp, attemptsStarted: 1, attemptsMade: 0,
+    data: JSON.parse(canonicalJson(binding.data)) as unknown, getState: async () => "active",
+  }
+  const queueFor = (job: unknown) => {
+    let paused = false
+    const pause = vi.fn(async () => { await Promise.resolve(); paused = true })
+    const getJob = vi.fn(async (_id: string) => { expect(paused).toBe(true); return job })
+    return { pause, getJob }
+  }
+
+  it("uses the fresh count only after pause completes", async () => {
+    const queue = queueFor(active)
+    await pauseAndCheckFirstOwnerBuildDelivery(queue as unknown as Pick<BuildWitnessQueue, "pause" | "getJob">, binding, observed)
+    expect(queue.getJob.mock.calls).toEqual([[binding.id]])
+  })
+
+  it.each([
+    ["a missing job", undefined],
+    ["a second activation", { ...active, attemptsStarted: 2 }],
+    ["a finished attempt", { ...active, attemptsMade: 1 }],
+    ["an inactive job", { ...active, getState: async () => "waiting" }],
+    ["a replaced job", { ...active, timestamp: 101 }],
+    ["changed binding data", { ...active, data: { ...binding.data, expectedSourceGeneration: "2" } }],
+  ])("rejects %s without polling for a different delivery", async (_reason, job) => {
+    const queue = queueFor(job)
+    await expect(pauseAndCheckFirstOwnerBuildDelivery(queue as unknown as Pick<BuildWitnessQueue, "pause" | "getJob">, binding, observed))
+      .rejects.toThrow("first_page_delivery_changed")
+    expect(queue.getJob.mock.calls).toEqual([[binding.id]])
+  })
+})
 
 async function exactOwnerBuildCertificate(observer: Pool, userId: string, semantics: RootTaskHistoryCoverageSemanticsVersion = ownerBuildSemantics) {
   return buildWitnessTransaction(observer, userId, async client => {
