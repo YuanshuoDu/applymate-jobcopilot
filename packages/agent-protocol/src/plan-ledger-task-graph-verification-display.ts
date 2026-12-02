@@ -1,6 +1,7 @@
 import { parsePlanLedger, parseTaskGraphSnapshot, PLAN_LEDGER_MAX_PERSISTED_NODES, type PlanLedger } from "./plan-ledger.js"
 import { parsePersistedTaskGraphNode } from "./plan-ledger-task-graph-metadata.js"
 import { hasCurrentTaskGraphVerificationLineage } from "./plan-ledger-task-graph-verification-lineage.js"
+import type { WorkbenchTaskGraphReadOptions } from "./plan-ledger-workbench-location-check.js"
 
 export const TASK_GRAPH_VERIFICATION_DISPLAY_VERSION = 1 as const
 export const TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION = 2 as const
@@ -15,9 +16,9 @@ type DisplayReasonCheck = Readonly<{ displayReason?: TaskGraphVerificationDispla
 type CountCheck = Readonly<{ kind: "candidate_count_gte" | "finding_count_gte" | "evidence_count_gte"; minimum: number; status: CheckStatus }> & DisplayReasonCheck
 type EvidenceCheck = Readonly<{ kind: "all_candidates_have_evidence" | "all_findings_have_evidence"; minimumItems: number; status: CheckStatus }> & DisplayReasonCheck
 type ScoreCheck = Readonly<{ kind: "reported_score_gte"; minimumScore: number; minimumFindings: number; aggregation: "any" | "all"; status: CheckStatus }> & DisplayReasonCheck
-type DependencyCheck = Readonly<{ kind: "findings_from_scout_dependency"; status: CheckStatus }> & DisplayReasonCheck
+type StatusOnlyCheck = Readonly<{ kind: "findings_from_scout_dependency" | "candidate_location_in"; status: CheckStatus }> & DisplayReasonCheck
 type CoverageCheck = Readonly<{ kind: "findings_cover_scout_candidates_gte"; minimumPercent: number; status: CheckStatus }> & DisplayReasonCheck
-export type TaskGraphVerificationDisplayCheck = CountCheck | EvidenceCheck | ScoreCheck | DependencyCheck | CoverageCheck
+export type TaskGraphVerificationDisplayCheck = CountCheck | EvidenceCheck | ScoreCheck | StatusOnlyCheck | CoverageCheck
 export type TaskGraphVerificationDisplayNode = null | Readonly<{ status: "unavailable" }> | Readonly<{
   status: VerificationStatus
   checks: readonly TaskGraphVerificationDisplayCheck[]
@@ -37,7 +38,7 @@ type Scope = Readonly<{ sessionId: string; turnId: string; rootTaskId: string; r
 
 /** Projects current owner-scoped rows into a display-only, identifier-free positional summary. */
 export function projectTaskGraphVerificationSummary(input: Scope, projection: PlanLedger,
-  options: Readonly<{ displayVersion?: TaskGraphVerificationDisplayVersion }> = {}): TaskGraphVerificationSummary | null {
+  options: Readonly<{ displayVersion?: TaskGraphVerificationDisplayVersion; workbench?: WorkbenchTaskGraphReadOptions }> = {}): TaskGraphVerificationSummary | null {
   try {
     const displayVersion = options.displayVersion ?? TASK_GRAPH_VERIFICATION_DISPLAY_VERSION
     if (!id(input.sessionId) || !id(input.turnId) || !id(input.rootTaskId) || !Number.isSafeInteger(input.revision) || input.revision < 1) return null
@@ -45,7 +46,7 @@ export function projectTaskGraphVerificationSummary(input: Scope, projection: Pl
     const graph = record(parseJsonValue(input.graph))
     if (!plan || plan.sessionId !== input.sessionId || plan.revision !== input.revision || !graph || !exact(graph, "nodes,schemaVersion")
       || graph.schemaVersion !== "agent-harness.v2.task-graph" || !dense(graph.nodes, 1, PLAN_LEDGER_MAX_PERSISTED_NODES)) return null
-    const snapshot = parseTaskGraphSnapshot(graph)
+    const snapshot = parseTaskGraphSnapshot(graph, options.workbench)
     if (!snapshot || snapshot.nodes.length !== plan.nodes.length || snapshot.nodes.some((node, index) => node.key !== plan.nodes[index]?.key)) return null
     const rawNodes = graph.nodes.map(record)
     if (rawNodes.some(node => !node)) return null
@@ -54,10 +55,10 @@ export function projectTaskGraphVerificationSummary(input: Scope, projection: Pl
     if (!rawNodes.some(node => node && hasTypedContract(node))) return null
     const nodes = rawNodes.map(rawNode => {
       if (!rawNode || !hasTypedContract(rawNode)) return null
-      const node = parsePersistedTaskGraphNode(rawNode)
+      const node = parsePersistedTaskGraphNode(rawNode, options.workbench)
       const row = node ? rows.get(node.taskId) : undefined
       return node && row ? projectNode(rawNode, node, row, rawNodes, snapshot.nodes.map(item => item.taskId), rows, input.rootTaskId,
-        input.digestCanonicalJson, displayVersion) : { status: "unavailable" } as const
+        input.digestCanonicalJson, displayVersion, options.workbench) : { status: "unavailable" } as const
     })
     return parseTaskGraphVerificationSummary({ schemaVersion: displayVersion, nodes }, plan.nodes.length)
   } catch { return null }
@@ -100,7 +101,8 @@ export function parseTaskGraphVerificationSummary(value: unknown, expectedNodeCo
 
 function projectNode(raw: RawNode, node: NonNullable<ReturnType<typeof parsePersistedTaskGraphNode>>, row: RawNode,
   graphNodes: readonly (RawNode | null)[], taskIds: readonly string[], rows: Map<string, RawNode>, rootTaskId: string,
-  digestCanonicalJson: ((canonicalJson: string) => string | null) | undefined, displayVersion: DisplayVersion): TaskGraphVerificationDisplayNode {
+  digestCanonicalJson: ((canonicalJson: string) => string | null) | undefined, displayVersion: DisplayVersion,
+  workbench?: WorkbenchTaskGraphReadOptions): TaskGraphVerificationDisplayNode {
   const contract = record(raw.verification)
   if (!contract || row.role !== contract.role) return { status: "unavailable" }
   const result = parseJsonRecord(row.result)
@@ -108,12 +110,14 @@ function projectNode(raw: RawNode, node: NonNullable<ReturnType<typeof parsePers
   const report = record(result.taskGraphVerificationReport)
   const expected = criteriaRecords(contract.criteria), reportCriteria = report && criteriaRecords(report.criteria)
   if (!report || !expected || !reportCriteria || !hasCurrentTaskGraphVerificationLineage({ rawNode: raw, node, row, result, report, expected, actual: reportCriteria,
-    graphNodes, taskIds, rows, rootTaskId, digestCanonicalJson })) return { status: "unavailable" }
+    graphNodes, taskIds, rows, rootTaskId, digestCanonicalJson, workbench })) return { status: "unavailable" }
   const checks = expected.map((criterion, index) => {
     const reported = reportCriteria[index]
     const reason = displayVersion === TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION
       ? projectDisplayReason(reported?.status, reported?.reasonCode) : undefined
-    return displayCheck(record(criterion.check), reported?.status, reason)
+    const check = record(criterion.check)
+    if (check?.kind === "candidate_location_in" && displayVersion !== TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION) return null
+    return displayCheck(check, reported?.status, reason)
   })
   if (checks.some(check => !check)) return { status: "unavailable" }
   const normalized = checks as TaskGraphVerificationDisplayCheck[]
@@ -122,6 +126,8 @@ function projectNode(raw: RawNode, node: NonNullable<ReturnType<typeof parsePers
 
 function displayCheck(check: RawNode | null, status: unknown, reason?: TaskGraphVerificationDisplayReason): TaskGraphVerificationDisplayCheck | null {
   if (!check || !(status === "passed" || status === "failed" || status === "unverified") || typeof check.kind !== "string") return null
+  if (check.kind === "candidate_location_in")
+    return exact(check, "kind,locations") ? withDisplayReason({ kind: check.kind, status }, reason) : null
   if (["candidate_count_gte", "finding_count_gte", "evidence_count_gte"].includes(check.kind))
     return exact(check, "kind,minimum") && integer(check.minimum, 50, 1) ? withDisplayReason({ kind: check.kind as CountCheck["kind"], minimum: check.minimum as number, status }, reason) : null
   if (["all_candidates_have_evidence", "all_findings_have_evidence"].includes(check.kind))
@@ -147,7 +153,8 @@ function parseDisplayCheck(value: unknown, displayVersion: DisplayVersion): Task
   const { status, displayReason: rawReason, ...descriptor } = check
   if (!["passed", "failed", "unverified"].includes(status)) return null
   let parsed: TaskGraphVerificationDisplayCheck | null
-  if (descriptor.kind === "findings_from_scout_dependency") {
+  if (descriptor.kind === "findings_from_scout_dependency" || descriptor.kind === "candidate_location_in") {
+    if (descriptor.kind === "candidate_location_in" && displayVersion !== TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION) return null
     parsed = exact(descriptor, "kind") ? { kind: descriptor.kind, status: status as CheckStatus } : null
   } else if (descriptor.kind === "findings_cover_scout_candidates_gte") {
     parsed = exact(descriptor, "kind,minimumPercent") && integer(descriptor.minimumPercent, 100, 1)
