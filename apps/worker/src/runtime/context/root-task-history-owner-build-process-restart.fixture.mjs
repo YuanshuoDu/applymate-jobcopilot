@@ -184,9 +184,11 @@ async function startRuntime(pool, input, control, readStats, storeBootstrap) {
     onBootstrapReady: storeBootstrap, startAgentRunWorker() {},
     }, {
     createCanonicalTurnRuntime(runtimePool, options) {
+      if (explicit && (options.privateTerminalHistoryMaintenance !== "certified-explicit"
+        || options.privateObjectiveHistoryBuildIntent !== "explicit-v3")) throw new Error("owner_build_v3_runtime_composition_missing")
       return runtime.createCanonicalTurnRuntime(runtimePool, { ...options,
-        privateTerminalHistoryMaintenance: explicit ? "certified-explicit" : "certified",
-        privateObjectiveHistoryBuildIntent: explicit ? "explicit-v3" : true, modelRuntimeFactory: modelFactory(input, control, readStats),
+        ...(!explicit ? { privateTerminalHistoryMaintenance: "certified", privateObjectiveHistoryBuildIntent: true } : {}),
+        modelRuntimeFactory: modelFactory(input, control, readStats),
         ...templates.taskGraphRuntimeOptions(commands.createPgTaskGraphCommandPort(runtimePool)) })
     },
     createOptionalProductionChildExecutor(options) {
