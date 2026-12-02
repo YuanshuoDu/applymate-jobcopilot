@@ -30,6 +30,8 @@ const discoveryScoutGoal = "Find the owner-scoped fixture job"
 const discoveryAnalystGoal = "Score the restored owner-scoped fixture job"
 const discoveryPlanCallId = "p3-process-restart-discovery-plan"
 const discoveryWaitCallId = "p3-process-restart-discovery-wait-call"
+const discoveryRecoveryWaitCallId = "p3-process-restart-discovery-recovery-wait-call"
+const discoveryRecoveryWaitKey = "p3-process-restart-discovery-recovery-wait"
 const discoveryAnalystPlanCallId = "p3-process-restart-discovery-analyst-plan"
 const discoveryAnalystWaitCallId = "p3-process-restart-discovery-analyst-wait"
 const discoveryFinalMarker = "p3-process-restart-discovery-shortlist-ready"
@@ -225,6 +227,90 @@ function safeFailureCategory(error) {
   if (error instanceof Error && error.name === "AssertionError") return "task_graph_failure"
   return "other"
 }
+function hasScoutRestartScope() {
+  return ids.scoutHistoryWitness === true && ids.scoutTaskId !== ids.rootTaskId
+    && [ids.userId, ids.sessionId, ids.turnId, ids.rootTaskId, ids.scoutTaskId].every(value =>
+      typeof value === "string" && value.trim() === value && value.length > 0 && value.length <= 256)
+}
+function ownsScoutRestartRow(value) {
+  return hasScoutRestartScope() && value?.userId === ids.userId && value.sessionId === ids.sessionId
+    && value.turnId === ids.turnId && value.rootTaskId === ids.rootTaskId && value.parentTaskId === ids.rootTaskId
+    && value.id === ids.scoutTaskId && value.role === "scout"
+}
+function ownsScoutRestartRoot(request) {
+  const identity = request?.metadata
+  return hasScoutRestartScope() && identity?.userId === ids.userId && identity.sessionId === ids.sessionId
+    && identity.turnId === ids.turnId && identity.taskId === ids.rootTaskId
+}
+const scoutRestartStages = new Set()
+function scoutRestartCheckpoint(stage) {
+  if (scoutRestartStages.has(stage)) return
+  scoutRestartStages.add(stage)
+  try { say("P3_SCOUT_RESTART_CHECKPOINT " + stage) } catch { /* No effect on the fixture operation. */ }
+}
+const scoutRestartFailures = new Map([
+  ["p3_discovery_restored_scout_not_completed", "scout_projection_incomplete"],
+  ["p3_durable_wait_result_missing", "completed_wait_projection_missing"],
+  ["p3_discovery_replan_tool_missing", "replan_tool_missing"],
+  ["p3_plan_receipt_missing", "analyst_plan_receipt_missing"],
+  ["p3_plan_task_ids_missing", "analyst_plan_target_missing"],
+  ["p3_discovery_analyst_plan_task_mismatch", "analyst_plan_target_mismatch"],
+  ["p3_discovery_analyst_wait_tool_missing", "analyst_wait_tool_missing"],
+  ["p3_discovery_analyst_task_missing", "analyst_task_missing"],
+  ["p3_discovery_analyst_wait_receipt_invalid", "analyst_wait_receipt_invalid"],
+  ["p3_typed_verification_report_not_restored:finding-count", "analyst_verification_missing"],
+  ["p3_discovery_final_graph_incomplete", "final_graph_incomplete"],
+])
+function observeScoutRestartRootFailure(error, request) {
+  if (!ownsScoutRestartRoot(request)) return
+  const reason = error instanceof Error ? scoutRestartFailures.get(error.message) : undefined
+  scoutRestartCheckpoint("root_failure_" + (reason ?? "other"))
+}
+function scoutRestartWaitObservation(request, callId, taskId, role) {
+  const original = record(latestToolResult(request, callId))
+  if (!original) return "receipt_absent"
+  const exactTarget = values => Array.isArray(values) && values.length === 1 && values[0] === taskId
+  const waitId = original.waitId
+  if (typeof waitId !== "string" || !waitId || !exactTarget(original.taskIds)) return "scope_mismatch"
+  if (original.status === "ready" && exactTarget(original.matchedTaskIds)) return "inline_ready"
+  if (original.status !== "waiting" || !Array.isArray(original.matchedTaskIds) || original.matchedTaskIds.length !== 0) return "receipt_other"
+  const candidates = request.messages.flatMap(message => message?.content ?? []).filter(part =>
+    part?.type === "tool_result" && part.toolUseId === "wait:" + waitId)
+  if (candidates.length === 0) return "archive_absent"
+  if (candidates.length !== 1 || typeof candidates[0].content !== "string" || candidates[0].isError === true) return "scope_mismatch"
+  let outcome
+  try { outcome = record(JSON.parse(candidates[0].content)) } catch { return "scope_mismatch" }
+  if (outcome?.waitId !== waitId || !exactTarget(outcome.targetTaskIds)) return "scope_mismatch"
+  const task = Array.isArray(outcome.tasks) && outcome.tasks.length === 1 ? record(outcome.tasks[0]) : null
+  if (task?.taskId !== taskId || task.role !== role) return "scope_mismatch"
+  if (outcome.status === "timed_out") return "archive_timed_out"
+  if (outcome.status === "ready" && exactTarget(outcome.matchedTaskIds) && task.status === "completed") return "archive_ready"
+  return "archive_other"
+}
+let observedScoutClaimOwner
+function scoutRestartTaskStore() {
+  const store = new PgSubagentTaskStore(pool, 12_000)
+  if (!hasScoutRestartScope() || !record(ids.historyReference)) return store
+  const recover = store.recoverExpired.bind(store), finish = store.finish.bind(store)
+  store.recoverExpired = async input => {
+    const recovered = await recover(input)
+    if (recovered.some(task => ownsScoutRestartRow(task) && task.attemptCount === 1
+      && task.status === "queued" && task.leaseOwner === null && task.leaseExpiresAt === null)) {
+      scoutRestartCheckpoint("expired_scout_attempt_recovered")
+    }
+    return recovered
+  }
+  store.finish = async input => {
+    const status = await finish(input)
+    if (status === "completed" && input.taskId === ids.scoutTaskId && input.sessionId === ids.sessionId
+      && input.attemptCount === 2 && observedScoutClaimOwner && input.ownerId === observedScoutClaimOwner) {
+      scoutRestartCheckpoint("scout_attempt_two_completed")
+    }
+    return status
+  }
+  return store
+}
+
 function assertSafeFailureCategoryProjection() {
   const known = safeFailureCategory(new Error("p3_persisted_plan_ledger_projection_invalid"))
   const unknown = safeFailureCategory(new Error("p3_persisted_plan_ledger_projection_invalid:private-detail"))
@@ -240,7 +326,7 @@ function captureModelStreamFailure(model, onFailure) {
         try {
           for await (const event of model.stream(request)) yield event
         } catch (error) {
-          onFailure(error)
+          onFailure(error, request)
           throw error
         }
       })()
@@ -970,6 +1056,65 @@ function waitOutcomeFromRequest(request, predicate) {
   const outcome = waitOutcomesFromRequest(request).find(predicate ?? (() => true))
   if (!outcome) throw new Error("p3_durable_wait_result_missing"); return outcome
 }
+function exactToolPair(request, callId) {
+  const uses = [], results = []
+  let position = 0
+  for (const message of request?.messages ?? []) for (const part of message?.content ?? []) {
+    if (message?.role === "assistant" && part?.type === "tool_use" && part.id === callId) uses.push({ part, position })
+    if (part?.type === "tool_result" && part.toolUseId === callId) results.push({ part, position })
+    position++
+  }
+  if (uses.length === 0 && results.length === 0) return { status: "absent" }
+  if (uses.length !== 1 || results.length !== 1 || results[0].position <= uses[0].position
+    || results[0].part.isError === true || typeof results[0].part.content !== "string") return { status: "invalid" }
+  try {
+    return { status: "paired", name: uses[0].part.name, input: uses[0].part.input,
+      output: record(JSON.parse(results[0].part.content)) }
+  } catch { return { status: "invalid" } }
+}
+function scoutRestartGraphMatches(request, graph, nodes, scout, analyst) {
+  if (!ownsScoutRestartRoot(request) || !graph || graph.revision !== (analyst ? 2 : 1)
+    || nodes.length !== (analyst ? 2 : 1) || scout?.key !== "scout" || scout.templateId !== "scout"
+    || scout.goal !== discoveryScoutGoal || !isDeepStrictEqual(scout.successCriteria, ["Read one owner-scoped job"])
+    || !isDeepStrictEqual(scout.dependsOn, []) || scout.taskId !== ids.scoutTaskId
+    || !["queued", "running", "retrying", "completed"].includes(scout.status)) return false
+  try {
+    if (plannedTaskIds(request, discoveryPlanCallId, 1)[0] !== scout.taskId) return false
+    if (!analyst) return true
+    const planCall = exactToolPair(request, discoveryAnalystPlanCallId)
+    const plan = record(planCall.output), input = record(planCall.input)
+    const planned = Array.isArray(plan?.nodes) ? record(plan.nodes[0]) : null
+    return planCall.status === "paired" && planCall.name === "agent.plan" && input?.expectedRevision === 1
+      && plan?.status === "accepted" && plan.revision === 2 && plan.nodes.length === 1
+      && planned?.key === "analyst" && planned.taskId === analyst.taskId
+      && analyst.key === "analyst" && analyst.templateId === "analyst" && analyst.goal === discoveryAnalystGoal
+      && analyst.taskId === plannedTaskIds(request, discoveryAnalystPlanCallId, 1)[0]
+      && isDeepStrictEqual(analyst.dependsOn, ["scout"])
+  } catch { return false }
+}
+function scoutRestartRecoveryWaitObservation(request, taskId, oldWaitId) {
+  const pair = exactToolPair(request, discoveryRecoveryWaitCallId)
+  if (pair.status === "absent") return "receipt_absent"
+  if (pair.status !== "paired" || pair.name !== "agent.wait"
+    || !isDeepStrictEqual(pair.input, waitArgs(discoveryRecoveryWaitKey, [taskId]))) return "scope_mismatch"
+  const output = record(pair.output)
+  const exactTask = task => task?.taskId === taskId && task.role === "scout" && task.status === "completed"
+  const exactIds = values => Array.isArray(values) && values.length === 1 && values[0] === taskId
+  if (!output || typeof output.waitId !== "string" || !output.waitId || output.waitId === oldWaitId
+    || !exactIds(output.taskIds)) return "scope_mismatch"
+  if (output.status === "ready" && exactIds(output.matchedTaskIds)
+    && Array.isArray(output.tasks) && output.tasks.length === 1 && exactTask(record(output.tasks[0]))) return "inline_ready"
+  if (output.status !== "waiting" || !Array.isArray(output.matchedTaskIds) || output.matchedTaskIds.length !== 0) return "receipt_other"
+  const archived = request.messages.flatMap(message => message?.content ?? []).filter(part =>
+    part?.type === "tool_result" && part.toolUseId === "wait:" + output.waitId)
+  if (archived.length !== 1 || archived[0].isError === true || typeof archived[0].content !== "string") return "scope_mismatch"
+  let outcome
+  try { outcome = record(JSON.parse(archived[0].content)) } catch { return "scope_mismatch" }
+  const tasks = Array.isArray(outcome?.tasks) ? outcome.tasks.map(record) : []
+  if (outcome?.waitId !== output.waitId || !exactIds(outcome.targetTaskIds)
+    || !exactIds(outcome.matchedTaskIds) || tasks.length !== 1 || !exactTask(tasks[0])) return "archive_other"
+  return outcome.status === "ready" ? "archive_ready" : "archive_other"
+}
 function assertPassedVerificationReport(value, criterionId) {
   const report = record(value), criteria = Array.isArray(report?.criteria) ? report.criteria.map(record) : []
   const criterion = criteria.find(item => item?.criterionId === criterionId)
@@ -1607,7 +1752,7 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
     }
     : undefined
   const historyManager = ids.scoutHistoryWitness === true
-    ? new (await import("./manager.ts")).AgentTreeManager(new PgSubagentTaskStore(pool, 12_000), { heartbeatMs: 2_000 })
+    ? new AgentTreeManager(scoutRestartTaskStore(), { heartbeatMs: 2_000 })
     : undefined
   return createCanonicalTurnRuntime(pool, {
     workerId: workerOwnerId, productionFlags: flags(), taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
@@ -1635,24 +1780,66 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
           }
           if (!resume) throw new Error("p3_unexpected_discovery_first_worker_model_round")
 
+          const observe = ownsScoutRestartRoot(request)
+          if (observe) scoutRestartCheckpoint("root_model_entered")
           const scout = nodes.find(item => item?.key === "scout")
           const analyst = nodes.find(item => item?.key === "analyst")
-          if (!scout || scout.status !== "completed" || typeof scout.taskId !== "string") {
+          const observeScout = observe && scout?.taskId === ids.scoutTaskId
+          const initialWaitObservation = observeScout
+            ? scoutRestartWaitObservation(request, discoveryWaitCallId, scout.taskId, "scout") : null
+          if (observeScout && initialWaitObservation === "archive_timed_out") {
+            const originalWait = exactToolPair(request, discoveryWaitCallId)
+            const originalOutput = record(originalWait.output)
+            const originalInput = record(originalWait.input)
+            if (originalWait.status !== "paired" || originalWait.name !== "agent.wait"
+              || !isDeepStrictEqual(originalInput, waitArgs("p3-process-restart-discovery-wait", [scout.taskId]))
+              || originalOutput?.status !== "waiting" || typeof originalOutput.waitId !== "string"
+              || !scoutRestartGraphMatches(request, graph, nodes, scout, analyst)) {
+              throw new Error("p3_discovery_wait_recovery_scope_invalid")
+            }
+            const recoveryWait = scoutRestartRecoveryWaitObservation(request, scout.taskId, originalOutput.waitId)
+            if (recoveryWait === "receipt_absent") {
+              if (analyst || !request.tools.some(tool => record(tool)?.name === "agent.wait")) {
+                throw new Error("p3_discovery_wait_recovery_scope_invalid")
+              }
+              scoutRestartCheckpoint("root_scout_recovery_wait_requested")
+              yield toolCall(discoveryRecoveryWaitCallId, "agent.wait", waitArgs(discoveryRecoveryWaitKey, [scout.taskId]))
+              yield { type: "completed", finishReason: "tool_calls" }; return
+            }
+            if (!["inline_ready", "archive_ready"].includes(recoveryWait) || scout.status !== "completed") {
+              throw new Error("p3_discovery_wait_recovery_not_ready")
+            }
+            assertPassedVerificationReport(scout.verificationReport, "candidate-count")
+            scoutRestartCheckpoint("root_scout_recovery_wait_" + recoveryWait)
+          } else if (!scout || scout.status !== "completed" || typeof scout.taskId !== "string") {
             throw new Error("p3_discovery_restored_scout_not_completed")
           }
+          if (observeScout) scoutRestartCheckpoint("root_scout_projection_completed")
           if (!analyst) {
-            waitOutcomeFromRequest(request, outcome => outcome.status === "ready"
-              && outcome.tasks.some(task => record(task)?.taskId === scout.taskId && record(task)?.status === "completed"))
+            if (observeScout) scoutRestartCheckpoint("scout_wait_" + initialWaitObservation)
+            if (!(observeScout && initialWaitObservation === "archive_timed_out")) {
+              waitOutcomeFromRequest(request, outcome => outcome.status === "ready"
+                && outcome.tasks.some(task => record(task)?.taskId === scout.taskId && record(task)?.status === "completed"))
+            }
             if (!request.tools.some(tool => record(tool)?.name === "agent.plan")) throw new Error("p3_discovery_replan_tool_missing")
+            if (observeScout) scoutRestartCheckpoint("root_analyst_replan_requested")
             yield toolCall(discoveryAnalystPlanCallId, "agent.plan", { expectedRevision: graph.revision, nodes: [
               node("analyst", "analyst", discoveryAnalystGoal, ["Return an evidence-bound score"], ["scout"]),
             ] })
             yield { type: "completed", finishReason: "tool_calls" }; return
           }
+          if (observeScout && typeof analyst.taskId === "string") {
+            const plan = record(latestToolResult(request, discoveryAnalystPlanCallId))
+            if (plan?.status === "accepted" && Array.isArray(plan.nodes) && plan.nodes.length === 1
+              && record(plan.nodes[0])?.taskId === analyst.taskId && Array.isArray(analyst.dependsOn)
+              && analyst.dependsOn.length === 1 && analyst.dependsOn[0] === "scout") scoutRestartCheckpoint("root_current_analyst_dependency")
+            scoutRestartCheckpoint("analyst_wait_" + scoutRestartWaitObservation(request, discoveryAnalystWaitCallId, analyst.taskId, "analyst"))
+          }
           if (analyst.status !== "completed") {
             const taskIds = plannedTaskIds(request, discoveryAnalystPlanCallId, 1)
             if (analyst.taskId !== taskIds[0]) throw new Error("p3_discovery_analyst_plan_task_mismatch")
             if (!request.tools.some(tool => record(tool)?.name === "agent.wait")) throw new Error("p3_discovery_analyst_wait_tool_missing")
+            if (observeScout) scoutRestartCheckpoint("root_analyst_wait_requested")
             yield toolCall(discoveryAnalystWaitCallId, "agent.wait", waitArgs("p3-process-restart-discovery-analyst-wait", taskIds))
             yield { type: "completed", finishReason: "tool_calls" }; return
           }
@@ -1689,8 +1876,9 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
         },
       }
       return {
-        adapter: captureModelStreamFailure(adapter, error => {
+        adapter: captureModelStreamFailure(adapter, (error, request) => {
           if (resume) say("P3_DISCOVERY_PARENT_MODEL_FAILURE " + safeFailureCategory(error))
+          observeScoutRestartRootFailure(error, request)
         }),
         registry: {}, candidates: [],
       }
@@ -3002,6 +3190,10 @@ async function runDiscoverySecondWorker() {
   bootstrap = await createProductionWorkerBootstrap({ pool, runtime, ownerId, turnRecoveryIntervalMs: 10,
     waitResolver: { intervalMs: 10, ownerId: "p3-process-restart-discovery-wait-resolver-" + process.pid },
     subagents: { intervalMs: 10, async execute({ lease }) {
+      if (ownsScoutRestartRow(lease) && lease.attemptCount === 2 && record(ids.historyReference)) {
+        observedScoutClaimOwner = lease.ownerId
+        scoutRestartCheckpoint("scout_attempt_two_claimed")
+      }
       say("P3_DISCOVERY_CHILD_STARTED " + lease.id + " " + lease.role)
       const outcome = await executeChild({ lease })
       try { await processRestartVerifierDiagnostic(lease, outcome) }
