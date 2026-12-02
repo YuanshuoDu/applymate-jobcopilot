@@ -150,7 +150,7 @@ function modelFactory(input, control, reads) {
           planReplayed = true
           marker("OWNER_BUILD_REPLAYED")
         }
-        if (probePlan) {
+        if (probe && probePlan) {
           if (typeof probeTaskId !== "string" || typeof probeNodeKey !== "string") throw new Error("owner_build_plan_task_missing")
           yield* ownerBuildV3PlanChildWait(input, probeTaskId, probeNodeKey, request, usage, marker)
           return

@@ -1522,7 +1522,8 @@ async function waitBuildTurnParked(observer: Pool, anchor: BuildWitnessAnchor, w
     ownerBuildCheck(row.length <= 1, "ambiguous_native_start")
     if (!row[0]) return undefined
     if (row[0].status === "failed") {
-      const phase = worker.markers.has("OWNER_BUILD_CHILD_RESULT_PAGE_VERIFIED") ? "result_page_verified"
+      const phase = expected === "waiting_for_user" ? "waiting_for_user"
+        : worker.markers.has("OWNER_BUILD_CHILD_RESULT_PAGE_VERIFIED") ? "result_page_verified"
         : worker.markers.has("OWNER_BUILD_CHILD_RESULT_PAGE_REQUESTED") ? "result_page_requested"
         : worker.markers.has("OWNER_BUILD_CHILD_WAIT_RESUMED_RESULT_SEEN") ? "wait_resumed_result"
         : worker.markers.has("OWNER_BUILD_CHILD_WAIT_REPLY_SEEN") ? "wait_reply"
