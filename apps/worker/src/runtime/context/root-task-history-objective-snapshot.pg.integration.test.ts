@@ -1935,7 +1935,9 @@ async function runOwnerBuildAutomaticDiscoveryWitness(): Promise<void> {
     if (queueIsOurs && cleanupFailures.length === 0) {
       await cleanupStep("owned_work", () => cleanOwnerBuildWitnessWork(observer, queue, redis, jobIds, userIds, sessionIds))
     }
-    if (initialPause === false) await cleanupStep("queue_restore", () => queue.resume())
+    if (queueIsOurs && initialPause === false && cleanupFailures.length === 0) {
+      await cleanupStep("queue_restore", () => queue.resume())
+    }
     await cleanupStep("queue_close", () => queue.close())
     await cleanupStep("web_close", async () => { await web?.close() })
   }
