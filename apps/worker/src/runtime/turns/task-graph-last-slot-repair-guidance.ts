@@ -1,14 +1,31 @@
 import { TypeGuard } from "@sinclair/typebox"
 import { Value } from "@sinclair/typebox/value"
-import type { StepContext } from "../context/step-context-builder.js"
+import type { ContextBlock, StepContext } from "../context/step-context-builder.js"
 import type { TaskGraphNodeCapacity } from "../planning/task-graph-capacity.js"
 import { taskGraphVerificationReportMatchesStatus, type TaskGraphCurrentNode } from "../subagents/task-graph-command-port.js"
 import type { TaskGraphRecoveryDetail, TaskGraphRecoverySummary } from "./completion-recovery-context.js"
 import type { TurnEngineOptions } from "./turn-engine-types.js"
 
 type ContextBuilder = TurnEngineOptions["contextBuilder"]
-const ordinaryObjectiveRoot = Symbol("ordinaryObjectiveLastSlotRepair")
-type AdvisoryContext = StepContext & { readonly [ordinaryObjectiveRoot]?: string }
+type ObjectiveRepairScope = Readonly<{
+  rootTaskId: string
+  sessionId: string
+  turnId: string
+  stepId: string
+  revision: number
+}>
+const objectiveRepairScopes = new WeakMap<ContextBlock, ObjectiveRepairScope>()
+const CURRENT_GRAPH_BLOCK_ID = "observation:task-graph-current"
+
+function currentGraphBlock(context: StepContext): ContextBlock | undefined {
+  const matches = context.blocks.filter(block => block.id === CURRENT_GRAPH_BLOCK_ID)
+  const [block] = matches
+  if (matches.length !== 1 || block?.layer !== "tool_observation" || block.role !== "data"
+    || block.trust !== "external_untrusted" || block.source !== "tool_or_subagent") return undefined
+  const content = block.content
+  return content && typeof content === "object" && !Array.isArray(content) && content.kind === "task_graph_current"
+    && content.revision === context.taskGraphRevision ? block : undefined
+}
 
 export function withObjectiveLastSlotRepairContext(builder: ContextBuilder, rootTaskId: string | undefined): ContextBuilder {
   if (!rootTaskId) return builder
@@ -16,16 +33,24 @@ export function withObjectiveLastSlotRepairContext(builder: ContextBuilder, root
     ...builder,
     async build(request) {
       const context = await builder.build(request)
-      // The private symbol survives internal context copies and is outside canonicalJson and all model blocks.
-      const matches = request.taskId === rootTaskId && context.sessionId === request.sessionId
-        && context.turnId === request.turnId && context.stepId === request.stepId
-      return matches ? { ...context, [ordinaryObjectiveRoot]: rootTaskId } : context
+      const { sessionId, turnId, stepId, taskGraphRevision: revision } = context
+      if (request.taskId !== rootTaskId || sessionId !== request.sessionId || turnId !== request.turnId
+        || stepId !== request.stepId || revision === undefined || !Number.isSafeInteger(revision) || revision < 0) return context
+      const graph = currentGraphBlock(context)
+      if (!graph) return context
+      // Only this request's graph object is marked. Context copies can retain it without adding keys to either object.
+      const requestGraph: ContextBlock = Object.create(Object.getPrototypeOf(graph), Object.getOwnPropertyDescriptors(graph))
+      objectiveRepairScopes.set(requestGraph, { rootTaskId, sessionId, turnId, stepId, revision })
+      return { ...context, blocks: context.blocks.map(block => block === graph ? requestGraph : block) }
     },
   }
 }
 
-export function isObjectiveLastSlotRepairContext(context: AdvisoryContext, rootTaskId: string): boolean {
-  return context[ordinaryObjectiveRoot] === rootTaskId
+export function isObjectiveLastSlotRepairContext(context: StepContext, rootTaskId: string): boolean {
+  const graph = currentGraphBlock(context)
+  const scope = graph && objectiveRepairScopes.get(graph)
+  return !!scope && scope.rootTaskId === rootTaskId && scope.sessionId === context.sessionId && scope.turnId === context.turnId
+    && scope.stepId === context.stepId && scope.revision === context.taskGraphRevision
 }
 
 export type TaskGraphRecoveryCurrentGraph = Readonly<{

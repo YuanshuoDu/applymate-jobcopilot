@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { schemaVersion } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, schemaVersion } from "@jobcopilot/agent-protocol"
 import { Type } from "@sinclair/typebox"
 
 vi.mock("ioredis", () => ({ Redis: vi.fn().mockImplementation(() => ({ disconnect: vi.fn() })) }))
@@ -61,7 +61,10 @@ import type { ScheduledPipelineCandidateStore } from "./subagents/scheduled-pipe
 import type { TurnEngineEvent, TurnEngineStore } from "./turns/turn-engine-types.js"
 import { TurnStateRefreshRetryError } from "./turns/turn-execution-question.js"
 import { TASK_GRAPH_RECOVERY_REVISION } from "./turns/completion-recovery-context.js"
-import { isObjectiveLastSlotRepairContext } from "./turns/task-graph-last-slot-repair-guidance.js"
+import { isObjectiveLastSlotRepairContext, withObjectiveLastSlotRepairContext } from "./turns/task-graph-last-slot-repair-guidance.js"
+import { mergeTaskGraphCurrentObservation } from "./canonical-turn-task-graph-context.js"
+import { TASK_GRAPH_CHILD_DEADLINE_FAILURE_REASON } from "./subagents/task-graph-child-deadline.js"
+import { buildModelRequest } from "./turns/turn-engine-messages.js"
 import * as turnExecutionModelStepModule from "./turns/turn-execution-model-step.js"
 import { createCanonicalTurnRuntime as createCanonicalTurnRuntimeImpl, type CanonicalTurnRuntimeOptions } from "./canonical-turn-runtime.js"
 import { assertSessionTerminalAdmission } from "./session-gate.js"
@@ -4952,6 +4955,54 @@ describe("createCanonicalTurnRuntime", () => {
     expect(fixture.roots.checkCompletion).toHaveBeenCalledWith(expect.objectContaining({ rootTaskId: "root-1", lease }))
   })
 
+
+  it("preserves closed graph guidance and the verification agenda on a privately bound Objective request", async () => {
+    const rootTaskId = "root-1", scope = { userId: lease.userId }, stepId = "bound-root-step"
+    const claimStore: InputClaimStore = { scope, withTransaction: work => work({
+      getCheckpoint: async () => ({ inputThroughSequence: 0n, consumedInputIds: [] }),
+      claimInputs: async () => ({ inputs: [], newlyClaimedInputIds: [] }),
+      persistCheckpoint: async () => undefined,
+    }) }
+    const criterionId = "candidate-count"
+    const snapshot = mergeTaskGraphCurrentObservation(state().snapshot, { revision: 4, nodes: [{
+      key: "scout-deadline", taskId: "scout-deadline-task", templateId: "scout", goal: "Gather evidence",
+      successCriteria: ["Return source-backed results"], dependsOn: [], status: "failed", readiness: "terminal",
+      resultSummary: null, failureReason: TASK_GRAPH_CHILD_DEADLINE_FAILURE_REASON,
+      resultProjection: { schemaVersion: TASK_GRAPH_RESULT_PROJECTION_SCHEMA, trust: "untrusted", availability: "unavailable" },
+      verificationCriterionIds: [criterionId],
+      verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
+        criteria: [{ id: criterionId, check: { kind: "candidate_count_gte", minimum: 2 } }] },
+      verificationReport: { verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: "unverified", reasonCode: "result_invalid",
+        criteria: [{ criterionId, status: "unverified", reasonCode: "result_invalid" }], evidenceDigest: null, resultDigest: null },
+    }] })
+    const base = canonicalTurnContextBuilderModule.createCanonicalTurnContextBuilder({
+      pool: emptyPlanningLedgerPool(), store: claimStore, baseBuilder: new StepContextBuilder(claimStore), scope, lease,
+      rootTaskId, rootAttemptCount: 1, planningEnabled: true, selectedJobMode: false, objectiveTaskGraphMode: true,
+      taskGraphTemplateRoles: { scout: "scout", analyst: "analyst" },
+      turnInput: { goal: "Review current findings", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+        verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v1",
+          requirements: [{ id: "finding-count", check: { kind: "finding_count_gte", minimum: 2 } }] } },
+    })
+    const request = { scope, sessionId: lease.sessionId, turnId: lease.turnId, stepId, taskId: rootTaskId, snapshot, now: lease.leaseStartedAt }
+    const ordinary = await base.build(request)
+    const bound = await withObjectiveLastSlotRepairContext(base, rootTaskId).build(request)
+    expect(isObjectiveLastSlotRepairContext(ordinary, rootTaskId)).toBe(false)
+    expect(isObjectiveLastSlotRepairContext(bound, rootTaskId)).toBe(true)
+    expect(Reflect.ownKeys(bound)).toEqual(Reflect.ownKeys(ordinary))
+    expect(bound.canonicalJson).toBe(ordinary.canonicalJson)
+    expect(bound.blocks).toEqual(ordinary.blocks)
+
+    const agenda = buildCognitiveActionAgenda(ordinary)
+    expect(agenda.signals.completionVerification.count).toBe(1)
+    expect(buildCognitiveActionAgenda(bound)).toEqual(agenda)
+    const compile = (context: StepContext) => buildModelRequest({ context, model: model(() => []), tools: [{ name: "agent.plan" }],
+      sessionId: request.sessionId, turnId: request.turnId, stepId, userId: scope.userId, taskId: rootTaskId, rootTaskId,
+      signal: new AbortController().signal }).messages
+    const ordinaryMessages = compile(ordinary)
+    expect(JSON.stringify(ordinaryMessages)).toContain("For deadline cues, inspect the current blocker and evidence.")
+    expect(JSON.stringify(ordinaryMessages)).toContain("Current structured objective progress reports at least one missing requirement.")
+    expect(compile(bound)).toEqual(ordinaryMessages)
+  })
 
   it.each(["objective", "ordinary", "manual automation", "scheduled automation", "selected job"] as const)(
     "keeps last-slot advice private to the ordinary Objective Root after a graph refresh (%s)", async mode => {

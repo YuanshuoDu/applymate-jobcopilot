@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import type { StepContext } from "../context/step-context-builder.js"
+import type { ContextBlock, StepContext } from "../context/step-context-builder.js"
 import type { TaskGraphRecoverySummary } from "./completion-recovery-context.js"
 import { hasGroupedMissingRepairDetails, isObjectiveLastSlotRepairContext, withObjectiveLastSlotRepairContext } from "./task-graph-last-slot-repair-guidance.js"
 import type { TurnEngineOptions } from "./turn-engine-types.js"
@@ -7,9 +7,13 @@ import type { TurnEngineOptions } from "./turn-engine-types.js"
 const rootTaskId = "root"
 const request = { sessionId: "session", turnId: "turn", stepId: "step", taskId: rootTaskId,
   scope: { userId: "owner" }, snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] } }
+const graph: ContextBlock = {
+  id: "observation:task-graph-current", layer: "tool_observation", role: "data", trust: "external_untrusted", source: "tool_or_subagent",
+  content: { kind: "task_graph_current", revision: 4, nodes: [] },
+}
 const context: StepContext = {
   schemaVersion: "agent-harness.v2", sessionId: request.sessionId, turnId: request.turnId, stepId: request.stepId,
-  blocks: [], inputThroughSequence: 0n, consumedInputIds: [], canonicalJson: "{}",
+  blocks: [graph], inputThroughSequence: 0n, consumedInputIds: [], canonicalJson: "{}", taskGraphRevision: 4,
 }
 
 describe("last-slot Objective repair context", () => {
@@ -21,16 +25,34 @@ describe("last-slot Objective repair context", () => {
     expect(builder.preflightDiscoveryPersonaMemory).toBe(preflight)
     expect(builder.objectiveProgressGoalRevision).toBe(goalRevision)
     const marked = await builder.build(request)
-    expect(isObjectiveLastSlotRepairContext({ ...marked }, rootTaskId)).toBe(true)
-    expect(isObjectiveLastSlotRepairContext(marked, "another-root")).toBe(false)
-    expect(marked.blocks).toBe(context.blocks)
+    expect(isObjectiveLastSlotRepairContext({ ...marked, blocks: [...marked.blocks] }, rootTaskId)).toBe(true)
+    const requestGraph = marked.blocks[0]!
+    expect(requestGraph).not.toBe(graph)
+    expect(Object.getOwnPropertyDescriptors(requestGraph)).toEqual(Object.getOwnPropertyDescriptors(graph))
+    expect((await builder.build(request)).blocks[0]).not.toBe(requestGraph)
+    expect(marked.blocks).toEqual(context.blocks)
     expect(marked.canonicalJson).toBe(context.canonicalJson)
-    expect(Object.keys(marked)).toEqual(Object.keys(context))
+    expect(Reflect.ownKeys(marked)).toEqual(Reflect.ownKeys(context))
     expect(isObjectiveLastSlotRepairContext(context, rootTaskId)).toBe(false)
-    for (const mismatch of [{ taskId: "a-child" }, { turnId: "another-turn" }, { stepId: "another-step" }]) {
+    expect(isObjectiveLastSlotRepairContext(marked, "another-root")).toBe(false)
+    expect(isObjectiveLastSlotRepairContext({ ...marked, blocks: [{ ...requestGraph }] }, rootTaskId)).toBe(false)
+    for (const mismatch of [{ sessionId: "another-session" }, { turnId: "another-turn" }, { stepId: "another-step" }, { taskGraphRevision: 5 }]) {
+      expect(isObjectiveLastSlotRepairContext({ ...marked, ...mismatch }, rootTaskId)).toBe(false)
+    }
+    for (const mismatch of [{ taskId: "a-child" }, { sessionId: "another-session" }, { turnId: "another-turn" }, { stepId: "another-step" }]) {
       expect(isObjectiveLastSlotRepairContext(await builder.build({ ...request, ...mismatch }), rootTaskId)).toBe(false)
     }
     expect(withObjectiveLastSlotRepairContext(base, undefined)).toBe(base)
+  })
+
+  it("only binds a unique current graph with the existing observation role and trust", async () => {
+    for (const blocks of [[], [graph, { ...graph }], [{ ...graph, content: { kind: "task_graph_current", revision: 3 } }],
+      [{ ...graph, source: "user_input" }], [{ ...graph, trust: "system" }]] as const) {
+      const unmapped = { ...context, blocks }
+      const builder = withObjectiveLastSlotRepairContext({ build: async () => unmapped }, rootTaskId)
+      expect(await builder.build(request)).toBe(unmapped)
+      expect(isObjectiveLastSlotRepairContext(unmapped, rootTaskId)).toBe(false)
+    }
   })
 })
 
