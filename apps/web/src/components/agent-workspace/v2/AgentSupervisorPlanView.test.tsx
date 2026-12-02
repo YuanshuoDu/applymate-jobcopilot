@@ -14,12 +14,14 @@ vi.mock('@/lib/hooks', () => ({
   },
 }))
 
+vi.mock('next-auth/react', () => ({ useSession: () => ({ data: null, status: 'unauthenticated' }) }))
+
 import { AgentSupervisorPlanView, shouldRefetchSelectedPlan, supervisorPlanSelectionControls } from './AgentSupervisorPlanView'
 import type { TimelineItem } from './timeline-reducer'
 import type { SupervisorTaskSummary, SupervisorTurnSummary } from './task-tree-projection'
 import type { TaskTreeNode } from './types'
 import { TaskTreePanel } from './TaskTreePanel'
-import { buildTaskGraphTaskLookupUrl, selectedTaskGraphIdentity } from './task-graph-plan-query'
+import { buildTaskGraphTaskLookupUrl, readTaskGraphLookup, selectedTaskGraphIdentity } from './task-graph-plan-query'
 
 function graph(turnId: string, rootTaskId: string, childTaskId: string, graphItemId: string, revision: number): TimelineItem {
   const now = '2026-10-01T12:00:00.000Z'
@@ -71,6 +73,7 @@ function ledger(turnId: string, graphItemId: string, rootTaskId: string, revisio
 
 const oldGraph = graph('turn-old', 'root-old', 'scout-old', 'graph-old', 4)
 const currentGraph = graph('turn-current', 'root-current', 'scout-current', 'graph-current', 2)
+const currentPlan = { turnId: 'turn-current', lookup: readTaskGraphLookup(currentGraph)! }
 const items = [oldGraph, currentGraph]
 const turns = [turn('turn-old'), turn('turn-current')]
 const tasks = [task('scout-old', 'turn-old', 'root-old', 'failed', 'Old failure'), task('scout-current', 'turn-current', 'root-current', 'completed', 'Current result')]
@@ -81,12 +84,15 @@ const oldTurnNode: TaskTreeNode = { id: 'turn:turn-old', kind: 'turn', label: 'G
 function view(selectedNodeId?: string, selectedNode?: TaskTreeNode, visibleItems: TimelineItem[] = items,
   visibleTasks: SupervisorTaskSummary[] = tasks, visibleTurns: SupervisorTurnSummary[] = turns, activeTurnProjection?: unknown) {
   return <AgentSupervisorPlanView sessionId="session-1" items={visibleItems} turns={visibleTurns} tasks={visibleTasks} selectedNodeId={selectedNodeId}
-    selectedNode={selectedNode} currentGraphTasks={visibleTasks.filter(row => row.turnId === 'turn-current')} currentLedger={currentLedger}
-    currentPreparationTurnId="turn-current" activeTurnProjection={activeTurnProjection} lifecycleRevision={7} onReturnToCurrent={() => undefined} />
+    selectedNode={selectedNode} currentPlan={currentPlan} activeTurnProjection={activeTurnProjection} lifecycleRevision={7} onReturnToCurrent={() => undefined} />
 }
 
 describe('AgentSupervisorPlanView', () => {
-  beforeEach(() => { api.calls = []; api.responses.clear() })
+  beforeEach(() => {
+    api.calls = []
+    api.responses.clear()
+    api.responses.set(currentPlan.lookup.url, { data: { tasks: tasks.slice(1), planLedger: currentLedger }, loading: false, error: null, refetch: () => undefined })
+  })
 
   it('renders the exact historical failed plan and verification under a selected-Turn context', () => {
     const url = buildTaskGraphTaskLookupUrl('session-1', items, 'turn-old')!
@@ -102,6 +108,24 @@ describe('AgentSupervisorPlanView', () => {
     expect(html).toContain('Return to current plan')
     expect(html).not.toContain('CURRENT_PLAN_MARKER')
     expect(api.calls).toContainEqual({ url, enabled: true })
+  })
+
+  it('returns from an explicitly selected historical plan to the same current plan identity', () => {
+    const historicalUrl = buildTaskGraphTaskLookupUrl('session-1', items, 'turn-old')!
+    api.responses.set(historicalUrl, { data: { tasks: tasks.slice(0, 1), planLedger: oldLedger },
+      loading: false, error: null, refetch: () => undefined })
+    let selected: Parameters<typeof supervisorPlanSelectionControls>[0] = null
+    const navigation = () => supervisorPlanSelectionControls(selected, 'session-1', value => { selected = value })
+    navigation().onSelect(oldTurnNode.id)
+    const historical = renderToStaticMarkup(view(navigation().selectedId, oldTurnNode))
+    expect(historical).toContain('HISTORICAL_PLAN_MARKER')
+    expect(historical).not.toContain('CURRENT_PLAN_MARKER')
+
+    navigation().onReturnToCurrent()
+    const current = renderToStaticMarkup(view(navigation().selectedId))
+    expect(current).toContain('CURRENT_PLAN_MARKER')
+    expect(current).not.toContain('HISTORICAL_PLAN_MARKER')
+    expect(api.calls).toContainEqual({ url: currentPlan.lookup.url, enabled: true })
   })
 
   it('keeps the selected-plan query available for the maximum persisted graph', () => {
@@ -124,9 +148,10 @@ describe('AgentSupervisorPlanView', () => {
       { jobId: 'job-one', score: 9, evidenceIds: ['read:job:job-one'] },
       { jobId: 'job-two', score: 8, evidenceIds: ['read:job:job-two'] },
     ], failures: [] } }
+    api.responses.set(currentPlan.lookup.url, { data: { tasks: tasks.slice(1), planLedger: currentLedger, discoveryShortlist: shortlist },
+      loading: false, error: null, refetch: () => undefined })
     const html = renderToStaticMarkup(<AgentSupervisorPlanView sessionId="session-1" items={items} turns={turns} tasks={tasks}
-      currentGraphTasks={tasks.filter(row => row.turnId === 'turn-current')} currentLedger={currentLedger}
-      currentDiscoveryShortlist={shortlist} currentPreparationTurnId="turn-current" lifecycleRevision={7}
+      currentPlan={currentPlan} lifecycleRevision={7}
       onPrepareBatch={async () => ({ turnId: 'batch-turn-started', disposition: 'started' })} onReturnToCurrent={() => undefined} />)
 
     expect(html).toContain('data-verified-shortlist-controls="true"')
@@ -175,7 +200,8 @@ describe('AgentSupervisorPlanView', () => {
     expect(invalid).toContain('data-plan-inspection-state="unavailable"')
     expect(invalid).toContain('This selected plan is unavailable.')
     expect(invalid).not.toContain('CURRENT_PLAN_MARKER')
-    expect(api.calls.at(-1)).toMatchObject({ url: '', enabled: false })
+    expect(api.calls).toContainEqual({ url: '', enabled: false })
+    expect(api.calls.filter(call => call.enabled)).toEqual([{ url: buildTaskGraphTaskLookupUrl('session-1', items, 'turn-current'), enabled: true }])
 
     api.calls = []
     const current = renderToStaticMarkup(view())
