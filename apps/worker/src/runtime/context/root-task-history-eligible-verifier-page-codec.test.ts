@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION } from "./root-task-history-origin.js"
 import {
   decodeVerifierCandidateCursor, decodeVerifierCandidateRow, decodeVerifierPageInput, decodeVerifierRunCursor, decodeVerifierRunRow,
 } from "./root-task-history-eligible-verifier-page-codec.js"
@@ -38,6 +39,20 @@ describe("closed verifier page data", () => {
     expect(decodeVerifierPageInput({ ...scope, after: runCursor }, decodeVerifierRunCursor)).toEqual({ scope, after: runCursor })
     expect(() => decodeVerifierCandidateCursor(runCursor, scope)).toThrow(expect.objectContaining(conflict))
     expect(() => decodeVerifierRunCursor(candidateCursor, scope)).toThrow(expect.objectContaining(conflict))
+  })
+
+  it("binds v3 scopes, candidates, and cursors to their own closed version", () => {
+    const semanticsVersion = EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+    const explicit = { ...scope, semanticsVersion }
+    const after = { ...candidateCursor, semanticsVersion }
+    expect(decodeVerifierPageInput({ ...explicit, after }, decodeVerifierCandidateCursor)).toEqual({ scope: explicit, after })
+    expect(decodeVerifierCandidateRow({ ...candidate, semanticsVersion }, explicit))
+      .toMatchObject({ ...explicit, candidateId: candidate.candidateId })
+    expect(() => decodeVerifierCandidateRow(candidate, explicit)).toThrow(expect.objectContaining(conflict))
+    expect(() => decodeVerifierPageInput({ ...explicit, after: candidateCursor }, decodeVerifierCandidateCursor))
+      .toThrow(expect.objectContaining(conflict))
+    expect(() => decodeVerifierPageInput({ ...explicit, semanticsVersion: semanticsVersion + 1 }, decodeVerifierCandidateCursor))
+      .toThrow(expect.objectContaining(conflict))
   })
 
   it.each([

@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer"
 import type pg from "pg"
 import { TurnEngineError } from "../turns/turn-engine-output.js"
-import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { isRootTaskHistoryCoverageSemanticsVersion } from "./root-task-history-origin.js"
 import { assertRootTaskHistoryChronologyTransaction, type RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import { isEligibleHistoryIdentifier } from "./root-task-history-eligible-run-insert.js"
 
@@ -53,7 +53,7 @@ function timestamp(value: unknown): value is string {
 }
 function scope(input: Scope): Scope {
   if (!exactKeys(input, ["userId", "semanticsVersion"]) || !identifier(input.userId)
-    || input.semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION) throw conflict()
+    || !isRootTaskHistoryCoverageSemanticsVersion(input.semanticsVersion)) throw conflict()
   return { userId: input.userId, semanticsVersion: input.semanticsVersion }
 }
 function turnKey(value: unknown): RootTaskHistoryEligibleCoverageTurnKey | null {

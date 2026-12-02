@@ -1,4 +1,6 @@
 import type pg from "pg"
+import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "@jobcopilot/shared"
+import { isRootTaskHistoryCoverageSemanticsVersion } from "./root-task-history-origin.js"
 import {
   type RootTaskHistoryChronologyLock, type RootTaskHistoryChronologyOwner,
 } from "./root-task-history-chronology-witness.js"
@@ -15,14 +17,18 @@ type InsertResult =
   | { status: "inserted" | "exact" | "ineligible" }
   | { status: "incompatible"; reason: Incompatibility }
 
-/** Projects one ordinary historical position inside the caller's owner-chronology-locked transaction. */
+/** Projects one exact historical position inside the caller's owner-chronology-locked transaction. */
 export async function insertRootTaskHistoryEligibleCandidate(client: Queryable, owner: RootTaskHistoryChronologyOwner,
-  lock: RootTaskHistoryChronologyLock, expectedSourceGeneration?: string): Promise<InsertResult> {
-  if (expectedSourceGeneration !== undefined && !isRootTaskHistoryEligibleSourceGeneration(expectedSourceGeneration)) {
-    return { status: "incompatible", reason: "generation_mismatch" }
-  }
-  const proof = await readRootTaskHistoryEligibleSource(client, owner, lock)
+  lock: RootTaskHistoryChronologyLock, expectedSourceGeneration?: string,
+  semanticsVersion: number = OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION): Promise<InsertResult> {
+  if (!isRootTaskHistoryCoverageSemanticsVersion(semanticsVersion)) return { status: "incompatible", reason: "invalid_scope" }
+  if ((expectedSourceGeneration !== undefined || semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION)
+    && !isRootTaskHistoryEligibleSourceGeneration(expectedSourceGeneration)) return { status: "incompatible", reason: "generation_mismatch" }
+  const proof = await readRootTaskHistoryEligibleSource(client, owner, lock, semanticsVersion)
   if (proof.status !== "proved") return proof
+  if (proof.source.userId !== owner.userId || proof.source.semanticsVersion !== semanticsVersion) {
+    return { status: "incompatible", reason: "invalid_scope" }
+  }
 
   const generation = await readRootTaskHistoryEligibleSourceGeneration(client, { userId: proof.source.userId,
     semanticsVersion: proof.source.semanticsVersion })

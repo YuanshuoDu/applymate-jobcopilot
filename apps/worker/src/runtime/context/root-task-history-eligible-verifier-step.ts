@@ -8,6 +8,7 @@ import {
   type RootTaskHistoryEligibleVerifierCheckpoint,
 } from "./root-task-history-eligible-verifier-checkpoint.js"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { isRootTaskHistoryCoverageSemanticsVersion } from "./root-task-history-origin.js"
 import {
   advanceRootTaskHistoryEligibleVerifierCandidatePhase, advanceRootTaskHistoryEligibleVerifierRawPhase,
   advanceRootTaskHistoryEligibleVerifierRunPhase,
@@ -68,11 +69,12 @@ function runInput(scope: Scope, cursor: RootTaskHistoryEligibleVerifierCheckpoin
 }
 /** Commits at most one independently verified page in the caller's exact owner transaction. */
 export async function runRootTaskHistoryEligibleVerifierStep(client: Queryable, userId: string,
-  lock: RootTaskHistoryChronologyLock): Promise<Outcome> {
+  lock: RootTaskHistoryChronologyLock, semanticsVersion: number = OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION): Promise<Outcome> {
+  if (!isRootTaskHistoryCoverageSemanticsVersion(semanticsVersion)) throw conflict()
   await assertRootTaskHistoryChronologyTransaction(client, userId, lock)
   await client.query(`SAVEPOINT ${SAVEPOINT}`)
   try {
-    const owner = { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }
+    const owner = { userId, semanticsVersion }
     const started = await beginOrResumeRootTaskHistoryEligibleVerifierCheckpoint(client, owner, lock)
     if (started.status === "unavailable") {
       await client.query(`RELEASE SAVEPOINT ${SAVEPOINT}`)
@@ -112,7 +114,7 @@ export async function runRootTaskHistoryEligibleVerifierStep(client: Queryable, 
         userId, sessionId, createdAt: active.activeTurnCreatedAt, turnId: active.activeTurnId,
       } : undefined
       const page = await verifyRootTaskHistoryEligibleVerifierRawPage(client,
-        { userId, sessionId, sourceGeneration: scope.sourceGeneration, limit: RAW_LIMIT, ...(after ? { after } : {}) }, lock)
+        { userId, sessionId, sourceGeneration: scope.sourceGeneration, limit: RAW_LIMIT, ...(after ? { after } : {}) }, lock, semanticsVersion)
       if (page.status === "incompatible") throw new RawPageIncompatible(page.reason)
       next = advanceRootTaskHistoryEligibleVerifierRawPhase(current, scope, sessionId, page)
       verifiedCount = page.counts.scanned
