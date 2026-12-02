@@ -79,6 +79,37 @@ describe("TaskGraph completion applicability", () => {
     expect(result).toEqual({ kind: "replan" })
   })
 
+  const historicalAnalyst: NodeFixture = { key: "old-analyst", taskId: "old-analyst-task", role: "analyst",
+    checkpoint: 9n, relation: "predates_current_inputs" }
+  const currentScout: NodeFixture = { key: "current-scout", taskId: "current-scout-task", role: "scout",
+    checkpoint: 10n, relation: "covers_current_inputs" }
+  it("finds the one independently verified current Scout when only the Analyst role is missing", () => {
+    const historicalScout: NodeFixture = { ...currentScout, key: "old-scout", taskId: "old-scout-task", checkpoint: 8n }
+    const graph = loaded([historicalScout, { ...historicalAnalyst, dependsOn: [historicalScout.key] }, currentScout])
+    expect(taskGraphCompletionApplicability(graph, latest, 6, ids(historicalScout.taskId, historicalAnalyst.taskId, currentScout.taskId)))
+      .toEqual({ kind: "replan", scoutForMissingAnalyst: graph.snapshot!.nodes[2] })
+  })
+
+  it.each([
+    { ...currentScout, key: "another-scout", taskId: "another-task" },
+    { ...currentScout, key: "another-scout", taskId: "another-task", status: "running" },
+    { ...currentScout, key: "running-analyst", taskId: "analyst-task", role: "analyst", status: "running" },
+    { ...currentScout, key: "failed-analyst", taskId: "analyst-task", role: "analyst", status: "failed" },
+    { ...currentScout, key: "unknown-source", taskId: "unknown-task", checkpoint: null },
+  ] satisfies NodeFixture[])("keeps generic replanning when current work is already present or ambiguous", extra => {
+    const graph = loaded([historicalAnalyst, currentScout, extra])
+    expect(taskGraphCompletionApplicability(graph, latest, 6, ids(historicalAnalyst.taskId, currentScout.taskId, extra.taskId)))
+      .toEqual({ kind: "replan" })
+  })
+
+  it("requires a verified Scout under the current checkpoint with no historical dependency", () => {
+    expect(taskGraphCompletionApplicability(loaded([historicalAnalyst, currentScout]), latest, 6, ids(historicalAnalyst.taskId)))
+      .toEqual({ kind: "replan" })
+    const dependent = { ...currentScout, dependsOn: [historicalAnalyst.key] }
+    expect(taskGraphCompletionApplicability(loaded([historicalAnalyst, dependent]), latest, 6, ids(historicalAnalyst.taskId, dependent.taskId)))
+      .toEqual({ kind: "replan" })
+  })
+
   it("selects stale verified repair nodes for history instead of letting repairOf bypass selection", () => {
     const result = taskGraphCompletionApplicability(loaded([
       { key: "old-scout-repair", taskId: "old-repair-task", role: "scout", checkpoint: 9n, relation: "predates_current_inputs",
