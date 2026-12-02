@@ -62,6 +62,8 @@ import { SCHEDULED_TASKGRAPH_CONTINUATION_RECEIPT_SCHEMA, scheduledTaskGraphStab
 import type { ScheduledPipelineCandidateStore } from "./subagents/scheduled-pipeline-candidate-store.js"
 import type { TurnEngineEvent, TurnEngineStore } from "./turns/turn-engine-types.js"
 import { TurnStateRefreshRetryError } from "./turns/turn-execution-question.js"
+import type { TurnQuestionRecovery } from "./turns/turn-question-contract.js"
+import { APPLICATION_FILL_RESUME_ONLY } from "./application-fill-resume-admission.js"
 import { createCanonicalTurnRuntime as createCanonicalTurnRuntimeImpl, type CanonicalTurnRuntimeOptions } from "./canonical-turn-runtime.js"
 import { assertSessionTerminalAdmission } from "./session-gate.js"
 import { createChildExecutor, type ChildPublicDefinition } from "./subagents/child-executor.js"
@@ -6190,4 +6192,63 @@ describe("createCanonicalTurnRuntime", () => {
   })
 
 
+})
+
+describe("approved Fill resume-only native tool guard", () => {
+  function runtimeFixture(questionRecovery: TurnQuestionRecovery, requests: HarnessModelRequest[], modelRuntimeFactory: ReturnType<typeof vi.fn>) {
+    const questionStore = {
+      ...store(), stageQuestionUsage: vi.fn(async () => undefined), cancelPausedQuestion: vi.fn(async () => "cancelled" as const),
+      waitForQuestion: vi.fn(), readPendingQuestion: vi.fn(async () => questionRecovery),
+    }
+    const commandPort: TaskGraphCommandPort = {
+      appendAndSchedule: vi.fn(async () => ({ status: "accepted" as const, revision: 1, nodes: [], readyTaskIds: [] })),
+      readCurrent: vi.fn(async () => ({ revision: 1, nodes: [] })),
+    }
+    return { questionStore, runtime: createCanonicalTurnRuntime(emptyPlanningLedgerPool(), {
+      workerId: lease.ownerId, productionFlags: resolveProductionAgentFlags({
+        ENABLE_AGENT_TASK_GRAPH_PLANNING: "1", ENABLE_AGENT_CHILD_EXECUTION: "1", ENABLE_AGENT_WAIT_RESOLVER: "1",
+      }), nativeQuestionWaitEnabled: true, taskGraphCommandPort: commandPort,
+      taskGraphTemplates: { scout: { role: "scout", taskType: "job_discovery", allowedActions: ["jobs.search"] } },
+      stateLoader: async () => ({ ...state(), source: "user" }), selectedJobPreparationLoader: async () => undefined,
+      applicationFillPreparationLoader: async () => APPLICATION_FILL_RESUME_ONLY,
+      rootTaskStore: rootStore() as never, nativeVerificationFactory: () => nativeVerificationRuntime(),
+      turnEngineStoreFactory: () => questionStore, contextBuilderFactory: () => contextBuilder(), modelRuntimeFactory,
+      authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
+        settleUnknown: async () => undefined, settle: async () => undefined }),
+    }) }
+  }
+
+  it("rejects an unadvertised fresh native question before usage or wait staging on a non-Objective Fill", async () => {
+    const requests: HarnessModelRequest[] = []
+    const modelRuntimeFactory = vi.fn(async () => ({ adapter: {
+      ...model(() => []),
+      async *stream(request: HarnessModelRequest) {
+        requests.push(request)
+        yield { type: "tool_call_completed", callId: "fresh-question", name: "agent.ask_user",
+          arguments: { question: "Proceed?", choices: [{ label: "Yes", value: "yes" }] } }
+        yield { type: "usage", inputTokens: 2, outputTokens: 1, estimatedCostUsd: 0 }
+        yield { type: "completed", finishReason: "tool_calls" }
+      },
+    }, registry: {} as never, candidates: [] }))
+    const fixture = await runtimeFixture({ status: "none" }, requests, modelRuntimeFactory)
+    const runtime = await fixture.runtime
+
+    await runtime.execute({ lease, signal: new AbortController().signal }).catch(() => undefined)
+    const names = requests[0]?.tools.flatMap(tool => tool && typeof tool === "object" && "name" in tool && typeof tool.name === "string" ? [tool.name] : []) ?? []
+    expect(names).not.toContain("agent.ask_user")
+    expect(fixture.questionStore.stageQuestionUsage).not.toHaveBeenCalled()
+    expect(fixture.questionStore.waitForQuestion).not.toHaveBeenCalled()
+    await runtime.close()
+  })
+
+  it("does not invoke the mutation-capable native question recovery after resume admission", async () => {
+    const requests: HarnessModelRequest[] = [], modelRuntimeFactory = vi.fn(async () => ({ adapter: model(() => []), registry: {} as never, candidates: [] }))
+    const fixture = await runtimeFixture({ status: "prepared", stepId: "step-1", toolCallId: "question-1", waitId: "wait-1", itemId: "item-1" }, requests, modelRuntimeFactory)
+    const runtime = await fixture.runtime
+
+    await runtime.execute({ lease, signal: new AbortController().signal }).catch(() => undefined)
+    expect(fixture.questionStore.readPendingQuestion).not.toHaveBeenCalled()
+    expect(fixture.questionStore.waitForQuestion).not.toHaveBeenCalled()
+    await runtime.close()
+  })
 })

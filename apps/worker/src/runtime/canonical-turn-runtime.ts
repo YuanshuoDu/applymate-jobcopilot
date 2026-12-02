@@ -22,7 +22,7 @@ import { readSelectedJobSourceDigestWithClient } from "./subagents/selected-job-
 import { AgentTreeManager } from "./subagents/manager.js"
 import { PgSubagentTaskStore } from "./subagents/pg-store.js"
 import { createPgRootTaskStore, type RootTaskStore } from "./subagents/root-task-store.js"
-import type { ExecutionOwnerFence } from "./execution-owner.js"
+import { executionOwnerFence, type ExecutionOwnerFence } from "./execution-owner.js"
 import { noopCanonicalExecutionProjection, type CanonicalExecutionProjection } from "./canonical-execution-projection.js"
 import { noopCanonicalSessionProjection, type CanonicalSessionProjection } from "./canonical-session-projection.js"
 import type { ProductionAgentFlags } from "./production-agent-flags.js"
@@ -128,7 +128,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     const setup = await prepareCanonicalTurnWithReview({ pool, lease, signal, now, options, manager, rootTasks, executionProjection, sessionProjection, coordinationEnabled, childExecutionEnabled, consumeWaitOutcomes, batchCompletionGate: createCanonicalSelectedJobBatchRuntime },
       loadCanonicalTurnState, prepareCanonicalTurnSetup)
     if ("earlyResult" in setup) return setup.earlyResult
-    const { interactiveDiscoveryMode, objectiveTaskGraphMode, taskGraphPlanningEnabled, selectedJobMode, selectedJobBatch, scheduledDraftMode, selectedJobPreparation,
+    const { interactiveDiscoveryMode, objectiveTaskGraphMode, applicationFillResumeOnly, taskGraphPlanningEnabled, selectedJobMode, selectedJobBatch, scheduledDraftMode, selectedJobPreparation,
       turnCoordination, nativeQuestionWaitEnabled, toolCapabilities, lifecycle, toolRuntime, rootTools, root, durableWaitPort } = setup
     let { state, runtime: batchRuntime } = prepareCanonicalSelectedJobBatchRuntime({ pool, lease, root, state: setup.state, selectedJobBatch, commandPort: options.taskGraphCommandPort, rootTasks, now })
     const selectedJobRootMode = selectedJobMode || Boolean(selectedJobBatch)
@@ -169,8 +169,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     let discoveryFailureCode: "discovery_runtime_unavailable" | "discovery_runtime_failed" = "discovery_runtime_failed"
     const turnStore = turnStoreForInteractiveDiscovery(baseTurnStore, interactiveDiscoveryMode, () => acceptedDiscoveryShortlist)
     const { owner, mode: nativeSemanticProgressMode } = await configureNativeSemanticProgress({ taskId: root.id, lease, store: turnStore, nativeVerification, featureEnabled: productionFlags?.nativeSemanticProgressMemoryEnabled === true, taskGraphPlanningEnabled, now: now() })
-    const scheduledCandidateStore = scheduledPipeline.createCandidateStore(turnStore)
-    const scheduledPipelineOwner = scheduledPipeline.owner({ taskGraphPlanningEnabled, state, lease, root })
+    const scheduledCandidateStore = scheduledPipeline.createCandidateStore(turnStore), scheduledPipelineOwner = scheduledPipeline.owner({ taskGraphPlanningEnabled, state, lease, root })
     const recoveredScheduledCandidate = await scheduledPipeline.readCandidate({ store: scheduledCandidateStore, owner: scheduledPipelineOwner, executionOwner: owner })
     lifecycle.owner = { kind: "turn", taskId: root.id, lease }
     lifecycle.sink = options.lifecycleSinkFactory?.({ lease, store: turnStore, owner }) ?? durableLifecycleSink(turnStore, owner)
@@ -199,7 +198,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
       ? undefined : recoveredScheduledCandidate?.candidateText ?? nativeRecovery.candidateText
     const modelSnapshot = preparedContext.modelSnapshot
     const routeTool = createToolRouterExecutor(toolRuntime.router)
-    const rootToolGuards = createCanonicalRootToolGuards({ interactiveDiscoveryMode, selectedJobMode: selectedJobRootMode, objectiveTaskGraphMode: objectiveTaskGraphMode || Boolean(selectedJobBatch), objectiveRootTools: rootTools, routeTool, validateArguments: (name, args) => toolRuntime.registry.validateArguments(name, args, "1") })
+    const rootToolGuards = createCanonicalRootToolGuards({ interactiveDiscoveryMode, selectedJobMode: selectedJobRootMode, objectiveTaskGraphMode: objectiveTaskGraphMode || Boolean(selectedJobBatch) || applicationFillResumeOnly === true, objectiveRootTools: rootTools, routeTool, validateArguments: (name, args) => toolRuntime.registry.validateArguments(name, args, "1") })
     const inputStore = createPgInputClaimStore(pool, state.scope)
     const contextBuilder = createCanonicalTurnContextBuilder({
       pool, store: inputStore, baseBuilder: options.contextBuilderFactory?.({ pool, scope: state.scope }), scope: state.scope, lease,
@@ -228,7 +227,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     const engine = new TurnEngine({
       lease, scope: state.scope, goal: state.goal, snapshot: modelSnapshot, contextBuilder,
       ...(contextBuilder.preflightDiscoveryPersonaMemory ? { preflightDiscoveryPersonaMemory: contextBuilder.preflightDiscoveryPersonaMemory } : {}),
-      store: turnStore, model, tools: rootTools, ...rootToolGuards,
+      store: applicationFillResumeOnly ? { ...turnStore, readPendingQuestion: undefined } : turnStore, model, tools: rootTools, ...rootToolGuards,
       rootInputId: state.rootInputId, rootTaskId: root.id, taskId: root.id,
       actorRole, capabilities: toolCapabilities, signal,
       nativeSemanticProgressMode,
