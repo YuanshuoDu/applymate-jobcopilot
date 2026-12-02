@@ -434,7 +434,10 @@ function completedFillMarkerStatus(
 type PersistedCompletedFillIntent = Parameters<typeof requireCompletedFillStopSettlement>[0]["intent"]
 
 const completedFillEarlyUncertain = "completed_fill_fixture_early_settlement_submission_uncertain"
-type CompletedFillPreArmBoundary = "claim_without_reservation" | "reserved_without_arm" | "armed_without_marker" | "unknown"
+type CompletedFillPreArmAttemptErrorCode = SafeSubmissionAttemptErrorCode | "reviewed_submission_invalid" | "reviewed_submission_adapter_unavailable"
+type CompletedFillPreArmAttemptOutcome = "reserved" | "unknown" | `failed_${CompletedFillPreArmAttemptErrorCode}`
+type CompletedFillPreArmBoundary = "claim_without_reservation" | "armed_without_marker" | "unknown"
+  | `reserved_without_arm_attempt_${CompletedFillPreArmAttemptOutcome}`
 type CompletedFillOriginalReceipt = Parameters<typeof requireCompletedFillStopSettlement>[0]["originalFill"]
 type CompletedFillPreArmWitness = Readonly<{
   intent: PersistedCompletedFillIntent
@@ -550,7 +553,12 @@ async function classifyCompletedFillPreArm(
     || consumption.sequence <= originalFill.terminalEventSequence || !isDeepStrictEqual(consumption.payload, {
       approvalId: receiptId, action: "submit_application", scopeHash: constraintHash, revision,
     })) return "unknown"
-  if (missingArm) return "reserved_without_arm"
+  if (missingArm) {
+    if (attempt.state === "reserved") return "reserved_without_arm_attempt_reserved"
+    const code = attempt.errorCode === "reviewed_submission_invalid" || attempt.errorCode === "reviewed_submission_adapter_unavailable"
+      ? attempt.errorCode : diagnosticSubmissionAttemptErrorCode(attempt.errorCode)
+    return code && code !== "other" ? `reserved_without_arm_attempt_failed_${code}` : "reserved_without_arm_attempt_unknown"
+  }
 
   const arm = stages[0], start = starts[0], record = parseApplicationSubmissionStopRecord(arm?.data)
   if (starts.length !== 1 || stages.length !== 1 || !start || !arm || record?.stage !== "armed") return "unknown"
@@ -793,10 +801,24 @@ describe("completed Fill pre-arm boundary readback", () => {
   it("distinguishes the three exact persisted boundaries", async () => {
     const { witness, claimed, reserved, armed, attempt } = await fixture()
     await expect(classifyCompletedFillPreArm(witness, claimed)).resolves.toBe("claim_without_reservation")
-    await expect(classifyCompletedFillPreArm(witness, reserved)).resolves.toBe("reserved_without_arm")
+    await expect(classifyCompletedFillPreArm(witness, reserved)).resolves.toBe("reserved_without_arm_attempt_reserved")
     await expect(classifyCompletedFillPreArm(witness, { ...reserved, attempts: [{ ...attempt, state: "failed", errorCode: "denied" }] }))
-      .resolves.toBe("reserved_without_arm")
+      .resolves.toBe("reserved_without_arm_attempt_unknown")
     await expect(classifyCompletedFillPreArm(witness, armed)).resolves.toBe("armed_without_marker")
+  })
+
+  it("reports only exact allowlisted error codes from the owned pre-arm attempt", async () => {
+    const { witness, reserved, attempt } = await fixture()
+    const recognized = ["stale_artifact", "submission_guard_denied", "reviewed_submission_invalid",
+      "reviewed_submission_adapter_unavailable", "browser_manual", "browser_412"] as const
+    for (const code of recognized) {
+      await expect(classifyCompletedFillPreArm(witness, { ...reserved, attempts: [{ ...attempt, state: "failed", errorCode: code }] }))
+        .resolves.toBe(`reserved_without_arm_attempt_failed_${code}`)
+    }
+    for (const code of ["provider_409", "approval_private", "browser_manual ", "browser_manual\nprivate-provider-detail"]) {
+      await expect(classifyCompletedFillPreArm(witness, { ...reserved, attempts: [{ ...attempt, state: "failed", errorCode: code }] }))
+        .resolves.toBe("reserved_without_arm_attempt_unknown")
+    }
   })
 
   it("fails closed on missing, conflicting, duplicate or out-of-order evidence", async () => {
@@ -816,6 +838,8 @@ describe("completed Fill pre-arm boundary readback", () => {
       { ...reserved, attempts: [attempt, { ...attempt, receiptId: "other-receipt" }] },
       { ...reserved, attempts: [{ ...attempt, userId: "foreign-owner" }] },
       { ...reserved, attempts: [{ ...attempt, state: "submitted" }] },
+      { ...reserved, attempts: [{ ...attempt, state: "failed", errorCode: " " }] },
+      { ...reserved, attempts: [{ ...attempt, errorCode: "stale_artifact" }] },
       { ...reserved, attempts: [{ ...attempt, createdAt: new Date(0) }] },
       { ...reserved, attempts: [] },
       { ...reserved, consumptions: [consumption, consumption] },
