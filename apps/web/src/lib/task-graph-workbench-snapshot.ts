@@ -31,8 +31,8 @@ export function readWorkbenchTaskGraphSnapshot(value: unknown): WorkbenchTaskGra
 
     const content: WorkbenchTaskGraphSnapshot['content'] = { schemaVersion: TASK_GRAPH_SCHEMA_VERSION, nodes }
     if (hasPin) {
-      const pin = dataProperty(raw, 'rootSuccessCriteria')
-      if (!validPinnedCriteria(pin)
+      const pin = readWorkbenchPinnedRootCriteria(raw)
+      if (!pin
         || encoder.encode(JSON.stringify({ ...content, rootSuccessCriteria: pin })).byteLength > MAX_SNAPSHOT_BYTES) return null
     }
     const snapshot = parseTaskGraphSnapshot(content, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
@@ -42,18 +42,20 @@ export function readWorkbenchTaskGraphSnapshot(value: unknown): WorkbenchTaskGra
   }
 }
 
-function validPinnedCriteria(value: unknown): boolean {
+/** Reads the stored private pin with the same bounds as the Worker snapshot. */
+export function readWorkbenchPinnedRootCriteria(graph: object): readonly string[] | null {
+  const value = dataProperty(graph, 'rootSuccessCriteria')
   if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype
-    || value.length < 1 || value.length > MAX_PINNED_CRITERIA || Reflect.ownKeys(value).length !== value.length + 1) return false
+    || value.length < 1 || value.length > MAX_PINNED_CRITERIA || Reflect.ownKeys(value).length !== value.length + 1) return null
   const seen = new Set<string>()
   for (let index = 0; index < value.length; index += 1) {
     const item = dataProperty(value, String(index))
     const maxBytes = index === 0 ? MAX_ROOT_GOAL_BYTES : MAX_ADDITIONAL_CRITERION_BYTES
     if (typeof item !== 'string' || !item || item.trim() !== item || seen.has(item)
-      || encoder.encode(item).byteLength > maxBytes) return false
+      || encoder.encode(item).byteLength > maxBytes) return null
     seen.add(item)
   }
-  return true
+  return value
 }
 
 function dataProperty(object: object, key: string): unknown {
