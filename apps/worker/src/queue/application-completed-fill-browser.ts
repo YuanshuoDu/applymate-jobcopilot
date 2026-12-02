@@ -6,6 +6,7 @@ import type { ApplicationSubmissionStartScope } from "../db/application-task-sta
 import { readCompletedFillSubmitReservationScope, readReviewedApplicationSubmitSelection, type CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
 import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow } from "../flows/greenhouse-flow.js"
 import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js"
+import { createCompletedFillRouteObservation, observeCompletedFillNativeSubmit } from "./application-completed-fill-route-observation.js"
 import type { ApplyTask, HarnessResult } from "../harness/agent-harness.js"
 import { linkAbortSignals } from "../runtime/interrupt/bridge.js"
 import { createPgApplicationSubmitTool, type ApplicationSubmitOutput } from "../runtime/tools/application-submit-tool.js"
@@ -127,15 +128,14 @@ export async function prepareCompletedFillReviewedBrowser(
   const placeApprovedResume = transport.placeApprovedResume?.bind(transport)
   const { state } = context
   const prepareHeld = transport.prepareHeld.bind(transport), observeReceipt = transport.observeReceipt.bind(transport)
-  let sealed = false
-  let stopped = false
-  let dispatchAcknowledged = false
-  let receiptVerified = false
-  let transportClosed = false
+  const routeObservation = createCompletedFillRouteObservation(state)
+  let sealed = false, stopped = false, dispatchAcknowledged = false, receiptVerified = false, transportClosed = false, nativeSubmitReturned = false
   let providerWork: Promise<HarnessResult> | undefined, installation: Promise<boolean> | undefined
-  // Seal synchronously so only the request already registered in route work can settle.
-  const seal = () => {
+  // Keep the installed gate only for an already armed request within its existing fence.
+  const seal = (preserveArmedRoute = false) => {
     sealed = true
+    if (preserveArmedRoute) return
+    routeObservation.close()
     state.armedSubmissionIntent = null
     if (state.submissionFenceTimer) clearTimeout(state.submissionFenceTimer)
     state.submissionFenceTimer = null
@@ -183,7 +183,7 @@ export async function prepareCompletedFillReviewedBrowser(
     })
     try {
       await runGreenhouseFlow(page, placeApprovedResume ? { ...task, resumePath: "" } : task, {
-        form: form!, content: input.reviewedCoverLetter, signal,
+        form: observeCompletedFillNativeSubmit(form!, () => { nativeSubmitReturned = true }), content: input.reviewedCoverLetter, signal,
         beforeWrite: async intent => {
           if (!canKeepWorking() || !stillOriginal(intent) || !await guards.canSubmit() || !canKeepWorking() || installation) return false
           installation = Promise.resolve().then(async () => {
@@ -200,13 +200,14 @@ export async function prepareCompletedFillReviewedBrowser(
           if (!await input.beforeSubmit(intent)) { rejected(); return false }
           if (!canKeepWorking() || !await guards.canSubmit() || !canKeepWorking() || !verification.bind(field)) { rejected(); return false }
           const armed = guards.arm(intent)
+          if (armed) routeObservation.activate()
           observeCompletedFillRouteBoundary(options.observeRouteBoundary, armed ? "route_arm_accepted" : "route_arm_rejected")
           return armed
         },
       })
     } catch { /* The staged route can settle when the native click rejects. */ }
     finally {
-      seal()
+      await routeObservation.finishFlow(signal, form!.intent, state, seal, nativeSubmitReturned)
       await installation?.catch(() => false)
       await state.submissionRouteState.work?.catch(() => undefined)
     }

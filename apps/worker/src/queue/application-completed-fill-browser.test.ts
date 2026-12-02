@@ -2,7 +2,7 @@ import type { Frame, Page, Request, Route } from "playwright-core"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
 import { createCompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
-import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow } from "../flows/greenhouse-flow.js"
+import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow, type ReviewedGreenhouseSubmitForm } from "../flows/greenhouse-flow.js"
 import type { SubmissionRequestIntent } from "../flows/submission-intent.js"
 import {
   prepareCompletedFillReviewedBrowser, type CompletedFillBrowserOptions, type ReviewedSubmissionReceipt,
@@ -47,13 +47,13 @@ function nativeGuards(input: Parameters<typeof runGreenhouseFlow>[2]) {
 
 type FixtureTransport = NonNullable<Awaited<ReturnType<CompletedFillBrowserOptions["prepareTransport"]>>>
 type PlaceApprovedResume = NonNullable<FixtureTransport["placeApprovedResume"]>
-function fixture({ afterArmed, body = reviewed, placeApprovedResume, observeRouteBoundary }: {
+function fixture({ afterArmed, body = reviewed, placeApprovedResume, observeRouteBoundary, armTimeoutMs }: {
   afterArmed?: CompletedFillBrowserOptions["afterArmed"]; body?: string; placeApprovedResume?: PlaceApprovedResume;
-  observeRouteBoundary?: CompletedFillBrowserOptions["observeRouteBoundary"]
+  observeRouteBoundary?: CompletedFillBrowserOptions["observeRouteBoundary"]; armTimeoutMs?: number
 } = {}) {
   const state = {
     approvedTurnScope: scope, stopController: new AbortController(), armedSubmissionIntent: null as typeof intent | null,
-    submissionRouteState: { cleanup: null as null | (() => Promise<void>), work: null }, submissionFenceTimer: null,
+    submissionRouteState: { cleanup: null as null | (() => Promise<void>), work: null }, submissionFenceTimer: null as ReturnType<typeof setTimeout> | null,
     queueCatchStarted: false, turnStopped: false, submissionCandidateSeen: false, submissionFenceUnavailable: false,
     submissionRequestStarted: false, submissionAcknowledgementUncertain: false, submissionPageCloseConfirmed: false, submissionContextCloseConfirmed: false,
   }
@@ -81,6 +81,10 @@ function fixture({ afterArmed, body = reviewed, placeApprovedResume, observeRout
   })
   const arm = vi.fn((_action: SubmissionRequestIntent) => {
     state.armedSubmissionIntent = intent
+    if (armTimeoutMs !== undefined) state.submissionFenceTimer = setTimeout(() => {
+      state.submissionFenceUnavailable = true
+      state.stopController.abort()
+    }, armTimeoutMs)
     return true
   })
   let attemptToken = ""
@@ -96,7 +100,7 @@ function fixture({ afterArmed, body = reviewed, placeApprovedResume, observeRout
   })
   const completedFillBinding = createCompletedFillSubmitReservationBinding(scope)
   const task = { jobId: scope.jobId, applyUrl, persona: {}, jobTitle: "Engineer", jobCompany: "Example", resumePath: "/tmp/bound-resume.pdf", allowSubmit: true }
-  const form = { intent, submit: vi.fn() }
+  const form = { intent, submit: vi.fn<ReviewedGreenhouseSubmitForm["submit"]>() }
   vi.mocked(prepareReviewedGreenhouseSubmitForm).mockResolvedValue(form)
   const armClient = client(), grantClient = client(), holdClient = client()
   db.pool.connect.mockResolvedValueOnce(armClient).mockResolvedValueOnce(grantClient).mockResolvedValueOnce(holdClient)
@@ -113,18 +117,27 @@ function fixture({ afterArmed, body = reviewed, placeApprovedResume, observeRout
     prepare: () => prepareCompletedFillReviewedBrowser(
       context, page, task, { scope, completedFillBinding, prepareTransport, afterArmed, observeRouteBoundary }, { canSubmit: async () => true, installRoute, arm },
     ),
-    click({ reject = false, goThroughFence = true } = {}) {
+    click({ reject = false, goThroughFence = true, onFlowReturned }: { reject?: boolean; goThroughFence?: boolean; onFlowReturned?: () => void } = {}) {
+      vi.mocked(form.submit).mockImplementation(async (_content, _signal, guards) => {
+        if (!await guards.beforeWrite(intent) || !await guards.beforeSubmit(intent, field)) return { outcome: "blocked", reason: "guard_false", message: "fixture" }
+        if (goThroughFence) void handler(route)
+        return reject ? { outcome: "blocked", reason: "guard_false", message: "fixture" } : { outcome: "submitted" }
+      })
       vi.mocked(runGreenhouseFlow).mockImplementation(async (_page, _task, options) => {
         const guards = nativeGuards(options)
-        if (!await guards.beforeWrite(intent) || !await guards.beforeSubmit(intent, field)) return { ...manual, log: [] }
-        if (goThroughFence) void handler(route)
-        if (reject) throw new Error("Native click rejected")
+        await guards.form.submit(guards.content, guards.signal, guards)
+        onFlowReturned?.()
         return { ...manual, log: [] }
       })
     },
-    dispatchLate: () => {
+    dispatchLate({ url = intent.url, method = intent.method, page: requestPage, frame: requestFrame }: {
+      url?: string; method?: string; page?: Page; frame?: Frame
+    } = {}) {
       const abort = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
-      return { abort, work: handler({ ...route, abort } as Route) }
+      const actualPage = requestPage ?? page
+      const actualFrame = requestFrame ?? (actualPage === page ? frame : { page: () => actualPage } as Frame)
+      const lateRequest = { ...request, frame: () => actualFrame, url: () => url, method: () => method } as Request
+      return { abort, work: handler({ ...route, request: () => lateRequest, abort } as Route) }
     },
   }
 }
@@ -259,7 +272,11 @@ describe("staged browser settlement", () => {
 
     expect(test.input.beforeSubmit).toHaveBeenCalledExactlyOnceWith(intent)
     expect(vi.mocked(runGreenhouseFlow).mock.calls[0]?.[1].resumePath).toBe("/tmp/bound-resume.pdf")
-    expect(vi.mocked(runGreenhouseFlow).mock.calls[0]?.[2]).toMatchObject({ form: test.form, content: reviewed })
+    const submitted = vi.mocked(runGreenhouseFlow).mock.calls[0]?.[2]
+    if (!submitted || !("form" in submitted)) throw new Error("Missing protected submit form")
+    expect(submitted.form.intent).toEqual(intent)
+    expect(submitted.form.submit).not.toBe(test.form.submit)
+    expect(submitted.content).toBe(reviewed)
     expect(test.prepareHeld).toHaveBeenCalledExactlyOnceWith(test.request, test.token())
     expect(test.start).toHaveBeenCalledOnce()
     expect(test.observeReceipt).not.toHaveBeenCalled()
@@ -357,6 +374,86 @@ describe("staged browser settlement", () => {
     expect(test.state.submissionPageCloseConfirmed).toBe(true)
     expect(test.pageClose.mock.invocationCallOrder[0]).toBeLessThan(test.cleanup.mock.invocationCallOrder[0]!)
     expect(test.state.submissionRouteState.cleanup).toBe(test.cleanup)
+  })
+
+  it.each(["other page", "other frame", "stale URL"] as const)("keeps the successful arm through a rejected %s route", async mismatch => {
+    const returned = deferred<void>(), test = fixture()
+    test.click({ goThroughFence: false, onFlowReturned: () => returned.resolve(undefined) })
+    const stage = (await test.prepare())!, provider = stage.run(test.input)
+    await returned.promise
+    await new Promise(resolve => setTimeout(resolve, 0))
+    let completed = false
+    void provider.then(() => { completed = true })
+    expect(completed).toBe(false)
+    expect(test.state.armedSubmissionIntent).toEqual(intent)
+
+    const wrongPage = { url: () => applyUrl } as Page
+    const wrongFrame = { page: () => test.page } as Frame
+    const rejected = test.dispatchLate(mismatch === "other page" ? { page: wrongPage }
+      : mismatch === "other frame" ? { frame: wrongFrame } : { url: `${intent.url}/stale` })
+    await rejected.work
+    expect(rejected.abort).toHaveBeenCalledOnce()
+    expect(test.state.armedSubmissionIntent).toEqual(intent)
+    expect(test.state.submissionCandidateSeen).toBe(false)
+    expect(test.prepareHeld).not.toHaveBeenCalled()
+    expect(completed).toBe(false)
+
+    await test.dispatchLate().work
+    await expect(provider).resolves.toMatchObject({ status: "submitted" })
+    expect(test.state.armedSubmissionIntent).toBeNull()
+    expect(test.prepareHeld).toHaveBeenCalledOnce()
+    expect(test.start).toHaveBeenCalledOnce()
+    await test.dispatchLate().work
+    expect(test.start).toHaveBeenCalledOnce()
+    await expect(stage.settle(true)).resolves.toEqual({ state: "acknowledged_and_received" })
+  })
+
+  it("does not wait when the local arm was rejected", async () => {
+    const test = fixture()
+    test.arm.mockImplementationOnce(() => false)
+    test.click({ goThroughFence: false })
+    const stage = (await test.prepare())!
+    await expect(stage.run(test.input)).resolves.toMatchObject({ status: "manual" })
+    expect(test.arm).toHaveBeenCalledOnce()
+    expect(test.state.armedSubmissionIntent).toBeNull()
+    expect(test.prepareHeld).not.toHaveBeenCalled()
+  })
+
+  it("releases a successful armed wait on Stop without starting the route", async () => {
+    const returned = deferred<void>(), test = fixture()
+    test.click({ goThroughFence: false, onFlowReturned: () => returned.resolve(undefined) })
+    const stage = (await test.prepare())!, provider = stage.run(test.input)
+    await returned.promise
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(test.state.armedSubmissionIntent).toEqual(intent)
+    test.submitController.abort()
+    await expect(provider).resolves.toMatchObject({ status: "manual" })
+    expect(test.state.armedSubmissionIntent).toBeNull()
+    expect(test.prepareHeld).not.toHaveBeenCalled()
+    const late = test.dispatchLate()
+    await late.work
+    expect(late.abort).toHaveBeenCalledOnce()
+    expect(test.start).not.toHaveBeenCalled()
+    await expect(stage.settle(false)).resolves.toEqual({ state: "uncertain", dispatchAcknowledged: false, receiptVerified: false })
+  })
+
+  it("lets the existing finite arm fence end a successful action with no route", async () => {
+    vi.useFakeTimers()
+    try {
+      const returned = deferred<void>(), test = fixture({ armTimeoutMs: 100 })
+      test.click({ goThroughFence: false, onFlowReturned: () => returned.resolve(undefined) })
+      const stage = (await test.prepare())!, provider = stage.run(test.input)
+      await returned.promise
+      await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+      expect(test.state.armedSubmissionIntent).toEqual(intent)
+      await vi.advanceTimersByTimeAsync(100)
+      await expect(provider).resolves.toMatchObject({ status: "manual" })
+      expect(test.state.submissionFenceUnavailable).toBe(true)
+      expect(test.state.armedSubmissionIntent).toBeNull()
+      expect(test.prepareHeld).not.toHaveBeenCalled()
+      expect(test.start).not.toHaveBeenCalled()
+      await stage.settle(false)
+    } finally { vi.useRealTimers() }
   })
 
   it.each(["wrong-token", "uncertain-close", "page-close-rejected"] as const)("withholds success after a committed ACK on %s", async failure => {
