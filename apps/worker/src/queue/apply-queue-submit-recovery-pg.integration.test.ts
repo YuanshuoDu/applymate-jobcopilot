@@ -489,6 +489,10 @@ describeWithPostgres("application submit recovery fence commit orders on disposa
     let worker: Worker<ApplyTaskSubmitPayload, void> | undefined
     let callbackError: unknown
     let callbackAttemptsMade: number | undefined
+    let callbackJobId: string | undefined
+    let retainedJobId: string | undefined
+    let retainedAttemptsMade: number | undefined
+    let retainedState: string | undefined
     try {
       await testQueue.waitUntilReady()
       expect(await drainApplicationSubmitOutbox(pool, testQueue as unknown as SubmitOutboxQueue)).toBe(1)
@@ -498,18 +502,26 @@ describeWithPostgres("application submit recovery fence commit orders on disposa
         if (job.id !== identity.workerTaskId) throw new Error("terminal observation fixture received a foreign job")
       }, { connection: workerRedis, concurrency: 1 })
       worker.on("completed", job => {
+        callbackJobId = job.id
         callbackAttemptsMade = job.attemptsMade
-        void reconcileTerminalSubmitJob(pool, testQueue as unknown as SubmitOutboxQueue, job, "completed")
+        void (async () => {
+          const retained = await testQueue.getJob(identity.workerTaskId)
+          retainedJobId = retained?.id
+          retainedAttemptsMade = retained?.attemptsMade
+          retainedState = await retained?.getState()
+          await reconcileTerminalSubmitJob(pool, testQueue as unknown as SubmitOutboxQueue, job, "completed")
+        })()
           .then(() => callbackDone.resolve())
           .catch(error => { callbackError = error; callbackDone.resolve() })
       })
       await worker.waitUntilReady()
       await waitForSignal(callbackDone.promise, "Completed callback did not persist its terminal observation")
       if (callbackError) throw callbackError
-      const retained = await testQueue.getJob(identity.workerTaskId)
+      expect(callbackJobId).toBe(identity.workerTaskId)
+      expect(retainedJobId).toBe(identity.workerTaskId)
       expect(callbackAttemptsMade).toBe(1)
-      expect(retained?.attemptsMade).toBe(callbackAttemptsMade)
-      expect(await retained?.getState()).toBe("completed")
+      expect(retainedAttemptsMade).toBe(callbackAttemptsMade)
+      expect(retainedState).toBe("completed")
       const observed = await pool.query<{ data: Record<string, unknown> }>(`SELECT "data" FROM "${schema}"."application_task_events"
         WHERE "taskId" = $1 AND "type" = 'submission_terminal_observed'`, [identity.applicationTaskId])
       expect(observed.rows).toHaveLength(1)
