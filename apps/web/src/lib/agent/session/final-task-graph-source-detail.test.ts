@@ -47,6 +47,28 @@ describe('projectFinalTaskGraphSourceDetail', () => {
     }
   })
 
+  it('keeps the existing unversioned v1 detail bytes when a legacy report has a displayable reason', () => {
+    const base = input()
+    const verification = { schemaVersion: 'agent-harness.v2.task-graph-verification.v1', role: 'scout',
+      criteria: [{ id: 'candidate-count', check: { kind: 'candidate_count_gte', minimum: 1 } }] }
+    const source = { ...content.taskGraphSources.sources[0]!, taskStatus: 'failed' }
+    const failedResult = { status: 'failed', stepCount: 1, toolCallCount: 1, finalItemId: null, finalText: 'Private',
+      structuredResult: { role: 'scout', status: 'completed' }, taskGraphVerificationReport: {
+        verifierVersion: 'agent-harness.v2.task-graph-verifier.v1', status: 'failed', reasonCode: 'criterion_not_met',
+        criteria: [{ criterionId: 'candidate-count', status: 'failed', reasonCode: 'criterion_not_met' }],
+        evidenceDigest: 'a'.repeat(64), resultDigest: 'b'.repeat(64),
+      } }
+    const current = projectFinalTaskGraphSourceDetail({
+      ...base,
+      finalItem: { ...base.finalItem, content: { taskGraphSources: { ...content.taskGraphSources, sources: [source] } } },
+      graphRows: [{ ...base.graphRows[0], content: { ...graph, nodes: [{ ...graph.nodes[0], verificationDisposition: 'typed', verification }] } }],
+      taskRows: [base.taskRows[0], { ...base.taskRows[1], status: 'failed', goal: 'Find roles', result: failedResult }],
+    } as never)
+    expect(JSON.stringify(current)).toBe(JSON.stringify({ goal: 'Find roles', role: 'scout', taskStatus: 'failed', resultState: 'valid',
+      roleResultStatus: 'completed', verification: { status: 'failed', checks: [{ kind: 'candidate_count_gte', minimum: 1, status: 'failed' }],
+        totalCount: 1, passedCount: 0, failedCount: 1, unverifiedCount: 0 } }))
+  })
+
   it('fails closed when owner, turn, final item, revision, or graph membership differs', () => {
     const base = input()
     const badCases = [

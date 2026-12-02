@@ -6,6 +6,7 @@ import {
   SELECTED_JOB_BATCH_TEMPLATE_CATALOG,
   type FinalTaskGraphArtifactRef,
 } from '@jobcopilot/agent-protocol'
+import { WORKBENCH_TASK_GRAPH_READ_OPTIONS } from '@/lib/task-graph-repair-display'
 
 import type { FinalTaskGraphSource } from './final-task-graph-source-manifest'
 
@@ -126,7 +127,7 @@ function taskMap(value: readonly unknown[], sessionId: string, turnId: string, r
 
 function parseGraph(value: unknown): { revision: number; nodes: readonly { key: string; taskId: string; templateId: string; dependsOn: readonly string[] }[] } | null {
   const graph = record(value), content = graph && record(graph.content)
-  const snapshot = content && parseTaskGraphSnapshot(content)
+  const snapshot = content && parseTaskGraphSnapshot(content, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
   if (!graph || !Number.isSafeInteger(graph.revision) || !snapshot || snapshot.nodes.length < 1 || snapshot.nodes.length > 11) return null
   return { revision: Number(graph.revision), nodes: snapshot.nodes }
 }
