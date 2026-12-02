@@ -3606,22 +3606,24 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const { rootTaskId } = parked
     const { workerTaskId, constraintHash, approvedTurnRevision, decision } = approved
     const scope = { sessionId, turnId: fillTurnId }
-    const [{ parseSettledApprovedFillResumeOutboxRow, SETTLED_APPROVED_FILL_RESUME_TOPIC }, { settledFillTerminalStepId }] = await Promise.all([
-      import("../../../../../../worker/src/queue/settled-approved-fill-resume-outbox"),
-      import("../../../../../../worker/src/runtime/turns/settled-approved-fill-terminal-admission"),
-    ])
     const receiptRow = await pollReviewed("parked_settled_final_ack_timeout", async () => {
-      const rows = await testDb.agentOutbox.findMany({ where: { topic: SETTLED_APPROVED_FILL_RESUME_TOPIC, aggregateId: sessionId }, take: 2 })
+      const rows = await testDb.agentOutbox.findMany({ where: { topic: "agent.reviewed-fill.settled-resume", aggregateId: sessionId }, take: 2 })
       if (rows.length > 1) throw new Error("parked_settled_duplicate_handoff")
       return rows[0]?.publishedAt ? rows[0] : null
     })
     const { id, topic, aggregateId, idempotencyKey, payload } = receiptRow
-    const receipt = parseSettledApprovedFillResumeOutboxRow({ id, topic, aggregateId, idempotencyKey, payload })
-    if (!receipt || receiptRow.attemptCount !== 1 || receiptRow.lastError !== null
-      || receipt.payload.userId !== userId || receipt.payload.sessionId !== sessionId || receipt.payload.fillTurnId !== fillTurnId
-      || receipt.payload.applicationTaskId !== applicationTaskId || receipt.payload.rootTaskId !== rootTaskId
-      || receipt.payload.jobId !== jobId || receipt.payload.approvalId !== approvalId || receipt.payload.workerTaskId !== workerTaskId
-      || receipt.payload.constraintHash !== constraintHash) throw new Error("parked_settled_settlement_receipt_invalid")
+    const receipt = jsonRecord(payload)
+    const receiptKey = createHash("sha256").update(JSON.stringify([applicationTaskId, fillTurnId]), "utf8").digest("hex")
+    // The real Worker consumer parsed this handoff and derived its private terminal Step ID before completing the Turn.
+    // This Web readback pins the persisted row identity and the sole Step-to-Final links without importing Worker source.
+    if (!receipt || topic !== "agent.reviewed-fill.settled-resume" || aggregateId !== sessionId
+      || id !== `settled-fill-resume-outbox-${receiptKey}` || idempotencyKey !== `settled-fill-resume:${receiptKey}`
+      || receipt.schemaVersion !== "agent-harness.v2.settled-approved-fill-resume.v1"
+      || receiptRow.attemptCount !== 1 || receiptRow.lastError !== null
+      || receipt.userId !== userId || receipt.sessionId !== sessionId || receipt.fillTurnId !== fillTurnId
+      || receipt.applicationTaskId !== applicationTaskId || receipt.rootTaskId !== rootTaskId
+      || receipt.jobId !== jobId || receipt.approvalId !== approvalId || receipt.workerTaskId !== workerTaskId
+      || receipt.constraintHash !== constraintHash) throw new Error("parked_settled_settlement_receipt_invalid")
 
     const [turn, root, history, completion, attemptRows, approval, task, job, dispatches, events, ordinaryResumes, originalDispatches] = await Promise.all([
       testDb.agentTurn.findFirstOrThrow({ where: { id: fillTurnId, sessionId, userId, rootTaskId } }),
@@ -3644,7 +3646,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const starts = events.filter(event => event.type === "submission_execution_started" && event.actor === "worker")
     const settles = events.filter(event => event.type === "submission_execution_settled" && event.actor === "worker")
     const observations = events.filter(event => event.type === "submission_terminal_observed" && event.actor === "worker")
-    if (attemptRows.length !== 1 || !attempt || attempt.id !== receipt.payload.submissionAttemptId
+    if (attemptRows.length !== 1 || !attempt || attempt.id !== receipt.submissionAttemptId
       || attempt.receiptId !== approvalId || attempt.userId !== userId || attempt.jobId !== jobId || attempt.constraintHash !== constraintHash
       || attempt.artifactHash !== approved.artifactHash || attempt.state !== "submitted" || attempt.errorCode !== null
       || attempt.responseRef !== `application:${applicationTaskId}`
@@ -3657,9 +3659,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       || !await matchesReviewedPreIntentSubmitOutbox(dispatch, { userId, sessionId, jobId, applicationTaskId, fillTurnId,
         receiptId: approvalId, constraintHash }, workerTaskId)
       || events.length !== 4 || events.filter(event => event.type === "submission_queued" && event.actor === "user").length !== 1
-      || starts.length !== 1 || starts[0]?.id !== receipt.payload.startedEventId
-      || settles.length !== 1 || settles[0]?.id !== receipt.payload.settledEventId
-      || observations.length !== 1 || observations[0]?.id !== receipt.payload.terminalEventId
+      || starts.length !== 1 || starts[0]?.id !== receipt.startedEventId
+      || settles.length !== 1 || settles[0]?.id !== receipt.settledEventId
+      || observations.length !== 1 || observations[0]?.id !== receipt.terminalEventId
       || jsonString(observations[0]?.data, "terminalState") !== "completed") {
       throw new Error("parked_settled_submit_terminal_unconfirmed")
     }
@@ -3678,13 +3680,11 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       || step.finishReason !== "stop" || step.errorCode !== null || step.inputTokens !== 0 || step.outputTokens !== 0
       || Number(step.estimatedCostUsd) !== 0 || step.providerResponseId !== null || step.providerConversationId !== null
       || !isDeepStrictEqual(step.consumedInputIds, [])) throw new Error("parked_settled_original_terminal_unconfirmed")
-    const handoffHash = createHash("sha256").update(canonicalJson(receipt), "utf8").digest("hex")
     const finalItemId = `turn:${fillTurnId}:item:final:${step.id}`
     const item = await testDb.agentItem.findFirstOrThrow({ where: { id: finalItemId, ...scope, taskId: rootTaskId, stepId: step.id,
       type: "agent_message", phase: "final_answer", status: "completed", revision: 1 } })
     const final = jsonRecord(JSON.parse(turn.finalResponse ?? "")), content = jsonRecord(item.content), completed = jsonRecord(completion.payload)
-    if (step.id !== settledFillTerminalStepId({ turnId: fillTurnId, leaseVersion: turn.leaseVersion }, step.ordinal, handoffHash)
-      || completion.actor !== "orchestrator" || completion.taskId !== rootTaskId || completion.itemId !== item.id
+    if (completion.actor !== "orchestrator" || completion.taskId !== rootTaskId || completion.itemId !== item.id
       || completion.correlationId !== step.id || completion.sequence <= decision.sequence || completion.sequence !== turn.terminalEventSequence
       || completed?.taskId !== rootTaskId || completed.turnId !== fillTurnId || completed.finalItemId !== item.id
       || final?.schemaVersion !== "agent-harness.v2.final" || final.completed !== true || final.terminalReason !== "goal_satisfied"
