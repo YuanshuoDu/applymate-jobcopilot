@@ -84,7 +84,9 @@ export async function consumeSettledApprovedFillResume(pool: Pool, candidate: un
   const { payload } = receipt, { userId, rootTaskId, applicationTaskId, approvalId } = payload
   const handoffHash = createHash("sha256").update(canonicalJson(receipt), "utf8").digest("hex")
   try {
-    return await withTurnTerminalTransaction(pool, userId, { guarded: true, reviewedFillSourceFence: true }, async client => {
+    return await withTurnTerminalTransaction(pool, userId, {
+      guarded: true, reviewedFillSourceFence: true, requireCommitAcknowledgement: true,
+    }, async client => {
       const chronologyLock = await acquireRootTaskHistoryChronologyLock(client, userId)
       const scope = await lockSettledFillResumeScope(client, payload)
       if (!scope) return UNAVAILABLE

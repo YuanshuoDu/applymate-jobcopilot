@@ -44,20 +44,23 @@ const proof = {
 const accounting = { nextOrdinal: 3, inputThroughSequence: 4n, stepCount: 2, toolCallCount: 1, usage: { inputTokens: 7, outputTokens: 2, estimatedCostUsd: 0.003 } }
 type Terminal = AtomicTurnCompletionInput & { response: string; now: Date }
 
-function fixture(options: { ackFails?: boolean; commitUnknown?: boolean; stored?: unknown } = {}) {
+function fixture(options: { ackFails?: boolean; firstCommit?: "lost-ack" | "missing-tag" | "rollback"; stored?: unknown } = {}) {
   const calls: string[] = []
   let state = { provisional: false, ack: false, terminal: null as Terminal | null }
   let snapshot = { ...state }
-  let loseCommitAck = options.commitUnknown === true
+  let firstCommit = options.firstCommit
   const client = {
     query: vi.fn(async (sql: string, values?: unknown[]) => {
       if (sql.startsWith("BEGIN")) { calls.push("begin"); snapshot = { ...state }; return { rows: [] } }
-      if (sql === "ROLLBACK") { calls.push("rollback"); state = snapshot; return { rows: [] } }
+      if (sql === "ROLLBACK") { calls.push("rollback"); state = snapshot; return { command: "ROLLBACK", rows: [] } }
       if (sql === "COMMIT") {
         calls.push("commit")
+        const outcome = firstCommit
+        firstCommit = undefined
+        if (outcome === "rollback") { state = snapshot; return { command: "ROLLBACK", rows: [] } }
         snapshot = { ...state }
-        if (loseCommitAck) { loseCommitAck = false; throw new Error("commit acknowledgement lost") }
-        return { rows: [] }
+        if (outcome === "lost-ack") throw new Error("commit acknowledgement lost")
+        return { command: outcome === "missing-tag" ? undefined : "COMMIT", rows: [] }
       }
       if (sql.includes("set_config")) { calls.push("tenant"); return { rows: [] } }
       if (sql.includes(" AS transaction_id")) {
@@ -88,6 +91,8 @@ function fixture(options: { ackFails?: boolean; commitUnknown?: boolean; stored?
     }),
     release: vi.fn(),
   }
+  const replayClient = { ...client, release: vi.fn() }
+  const connect = vi.fn(async () => replayClient).mockResolvedValueOnce(client)
   mocks.lock.mockImplementation(async () => {
     calls.push("scope")
     return state.terminal ? { status: "completed", leaseVersion: 5, rootResult: { status: "completed",
@@ -98,15 +103,14 @@ function fixture(options: { ackFails?: boolean; commitUnknown?: boolean; stored?
   mocks.proof.mockImplementation(async () => { calls.push("proof"); return proof })
   mocks.writer.mockImplementation(async (transaction: unknown, input: Terminal) => {
     calls.push("writer")
-    expect(transaction).toMatchObject({ client, chronologyLock: { userId, xid8: "583" } })
+    expect(transaction).toMatchObject({ client: await connect.mock.results.at(-1)?.value, chronologyLock: { userId, xid8: "583" } })
     state.provisional = false
     state.terminal = input
     return { status: "completed", finalItemId: input.finalItemId, events: [] }
   })
   mocks.witness.mockResolvedValue({ eventId: "terminal-witness" })
-  const connect = vi.fn(async () => client)
   const pool = { connect } as unknown as Pool
-  return { calls, client, connect, state: () => state, consume: (receipt: unknown = handoff) => consumeSettledApprovedFillResume(pool, receipt) }
+  return { calls, client, replayClient, connect, state: () => state, consume: (receipt: unknown = handoff) => consumeSettledApprovedFillResume(pool, receipt) }
 }
 
 beforeEach(() => vi.resetAllMocks())
@@ -121,18 +125,39 @@ describe("private settled Fill resume consumer", () => {
       owner: { kind: "turn", rootTaskId, turnId, leaseVersion: lease.leaseVersion } })
     expect(test.state().terminal?.stepId).toMatch(/:3$/)
     expect(test.state()).toMatchObject({ ack: true, provisional: false })
+    expect(test.client.release.mock.calls).toEqual([[]])
   })
 
-  it("replays the exact committed prior result after a lost commit response without claiming again", async () => {
-    const test = fixture({ commitUnknown: true })
-    await expect(test.consume()).rejects.toThrow("commit acknowledgement lost")
+  it.each([
+    ["lost-ack", "commit acknowledgement lost"], ["missing-tag", "turn_terminal_commit_unconfirmed"],
+  ] as const)("replays only the exact committed prior result after %s", async (firstCommit, failure) => {
+    const test = fixture({ firstCommit })
+    await expect(test.consume()).rejects.toThrow(failure)
+    expect(test.client.release.mock.calls).toEqual([[true]])
+    expect(test.calls.at(-1)).toBe("commit")
     const finalItemId = test.state().terminal?.finalItemId
+    expect(finalItemId).toEqual(expect.any(String))
+    await expect(test.consume({ ...handoff, payload: { ...handoff.payload, terminalEventId: "another-observation" } }))
+      .resolves.toEqual({ kind: "unavailable" })
     await expect(test.consume()).resolves.toEqual({ kind: "already_completed", finalItemId })
     expect(mocks.claim).toHaveBeenCalledOnce()
     expect(mocks.writer).toHaveBeenCalledOnce()
     expect(test.calls.filter(call => call === "ack")).toHaveLength(1)
-    expect(mocks.witness).toHaveBeenCalledWith(test.client, { userId, sessionId, turnId, rootTaskId, boundary: "root_terminal",
+    expect(mocks.witness).toHaveBeenCalledExactlyOnceWith(test.replayClient, { userId, sessionId, turnId, rootTaskId, boundary: "root_terminal",
       boundaryEventId: "turn:fill:event:turn-completed" })
+  })
+
+  it("retries the exact pending handoff after a confirmed server rollback", async () => {
+    const test = fixture({ firstCommit: "rollback" })
+    await expect(test.consume()).rejects.toThrow("turn_terminal_commit_unconfirmed")
+    expect(test.state()).toEqual({ ack: false, provisional: false, terminal: null })
+    expect(test.client.release.mock.calls).toEqual([[]])
+    expect(test.calls.at(-1)).toBe("commit")
+    await expect(test.consume()).resolves.toMatchObject({ kind: "completed", finalItemId: expect.any(String) })
+    const finalItemId = test.state().terminal?.finalItemId
+    expect(test.state()).toMatchObject({ ack: true, provisional: false })
+    await expect(test.consume()).resolves.toEqual({ kind: "already_completed", finalItemId })
+    expect(mocks.writer).toHaveBeenCalledTimes(2)
   })
 
   it.each(["writer", "ack"] as const)("rolls back both effects on %s failure", async failure => {
