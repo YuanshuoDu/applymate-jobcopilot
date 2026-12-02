@@ -11,7 +11,6 @@ import { startAgentEventOutboxConsumer } from "./runtime/events/outbox-consumer.
 import { startTaskGraphStopOutboxConsumer } from "./runtime/subagents/task-graph-stop-outbox.js";
 import { startTaskInterruptOutboxConsumer } from "./runtime/subagents/task-interrupt-outbox.js";
 import { startAgentWakeupConsumer } from "./runtime/wakeup/consumer.js";
-import { prepareProductionV3HistoryNominationResource } from "./queue/production-v3-history-nomination-resource.js";
 import { resolveProductionAgentFlags } from "./runtime/production-agent-flags.js";
 import { createCanonicalExecutionProjection } from "./runtime/canonical-execution-projection.js";
 import { createCanonicalSessionProjection } from "./runtime/canonical-session-projection.js";
@@ -44,6 +43,7 @@ async function main() {
     postBootstrapStartupModule,
     taskGraphCommandPortModule,
     productionWorkerRuntimeModule,
+    productionV3HistoryNominationModule,
   ] = await Promise.all([
     import("./db/apply-results.js"),
     import("./queue/apply-queue.js"),
@@ -61,6 +61,7 @@ async function main() {
     import("./queue/post-bootstrap-startup.js"),
     import("./runtime/subagents/pg-task-graph-command-port.js"),
     import("./queue/production-worker-runtime.js"),
+    import("./queue/production-v3-history-nomination-resource.js"),
   ]);
   const { ensureApplyResultsTable, closePool, getPool } = applyResultsModule;
   const { applyWorker, applyQueue, connection } = applyQueueModule;
@@ -98,14 +99,13 @@ async function main() {
     console.error("[worker] Redis connection failed:", err);
     process.exit(1);
   }
-
   const productionFlags = resolveProductionAgentFlags();
   const pool = getPool();
   const taskGraphCommandPort = productionFlags.taskGraphPlanningEnabled
     ? taskGraphCommandPortModule.createPgTaskGraphCommandPort(pool)
     : undefined;
   let canonicalBootstrap: Awaited<ReturnType<typeof productionBootstrapModule.createProductionWorkerBootstrap>> | undefined;
-  let nominationResource: Awaited<ReturnType<typeof prepareProductionV3HistoryNominationResource>>;
+  let nominationResource: Awaited<ReturnType<typeof productionV3HistoryNominationModule.prepareProductionV3HistoryNominationResource>>;
   let agentWakeupConsumer: ReturnType<typeof startAgentWakeupConsumer> | undefined;
   let agentMailboxOutboxConsumer: ReturnType<typeof startSubagentMailboxOutboxConsumer> | undefined;
   let agentEventOutboxConsumer: ReturnType<typeof startAgentEventOutboxConsumer> | undefined;
@@ -134,7 +134,7 @@ async function main() {
     () => closeSharedRedisConnections(),
   ]);
   try {
-    nominationResource = await prepareProductionV3HistoryNominationResource({ env: process.env, productionFlags });
+    nominationResource = await productionV3HistoryNominationModule.prepareProductionV3HistoryNominationResource({ env: process.env, productionFlags });
     canonicalBootstrap = await productionWorkerRuntimeModule.startProductionWorkerRuntime({
       pool,
       workerId: process.env.WORKER_ID ?? `worker-${process.pid}`,
