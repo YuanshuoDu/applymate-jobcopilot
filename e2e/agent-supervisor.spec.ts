@@ -17,6 +17,8 @@ const UNLISTED_WAIT_TARGET_TASK = 'task-unlisted-wait-target'
 const OLDEST_HISTORY_TURN = 'fixture-oldest-history-turn'
 const OLDEST_HISTORY_ROOT_TASK = 'fixture-oldest-history-root'
 const APPROVAL_ID = 'fixture-approval-a'
+const SUBMIT_RECEIPT_NONCE = 'fixture-submit-receipt-nonce'
+const SUBMIT_QUEUE_TASK_ID = 'fixture-submit-queue-task'
 const SELECTED_JOB_TURN_A = 'fixture-preparation-turn'
 const SELECTED_JOB_TURN_B = 'fixture-preparation-turn-next'
 const ORDINARY_CHAT_TURN = 'fixture-ordinary-chat-turn'
@@ -137,6 +139,12 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
       approvalId: string
       body: Record<string, unknown>
       idempotencyKey: string | undefined
+    }>,
+    approvalNonceReads: [] as Array<{ sessionId: string; approvalId: string }>,
+    applicationActions: [] as Array<{
+      sessionId: string
+      body: Record<string, unknown>
+      acknowledgement: { queued: true; taskId: string; duplicate: false } | null
     }>,
     selectedJobStarted: selectedJobTurnGateRegression,
     selectedJobRequests: [] as Array<Record<string, unknown>>,
@@ -348,6 +356,29 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
           ] },
       })
     }
+    if (resource === 'approvals' && route.request().method() === 'GET') {
+      const approvalId = parts[5] ?? ''
+      fixture.approvalNonceReads.push({ sessionId, approvalId })
+      return json(route, {
+        approvalId,
+        receiptNonce: SUBMIT_RECEIPT_NONCE,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      })
+    }
+    if (resource === 'actions' && route.request().method() === 'POST') {
+      const body = route.request().postDataJSON() as Record<string, unknown>
+      const expectedBody = {
+        type: 'approval_response', approvalId: APPROVAL_ID, decision: 'approved',
+        expectedTurnId: TURN_A, expectedRevision: 1, receiptNonce: SUBMIT_RECEIPT_NONCE,
+      }
+      const exactBody = sessionId === SESSION_A && Object.keys(body).sort().join(',') === Object.keys(expectedBody).sort().join(',')
+        && Object.entries(expectedBody).every(([key, value]) => body[key] === value)
+      const acknowledgement = exactBody ? { queued: true as const, taskId: SUBMIT_QUEUE_TASK_ID, duplicate: false as const } : null
+      fixture.applicationActions.push({ sessionId, body, acknowledgement })
+      return acknowledgement
+        ? json(route, acknowledgement, 200)
+        : json(route, { error: 'Application action did not match the mounted fixture' }, 409)
+    }
     if (resource === 'approvals' && route.request().method() === 'POST') {
       fixture.approvalDecisions.push({
         sessionId,
@@ -355,7 +386,7 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
         body: route.request().postDataJSON() as Record<string, unknown>,
         idempotencyKey: route.request().headers()['idempotency-key'],
       })
-      return json(route, { disposition: 'resolved' }, 202)
+      return json(route, { error: 'Canonical submission approvals must use the application action route' }, 409)
     }
     if (resource === 'turns') {
       fixture.turnHistoryRequests.push(`${url.pathname}${url.search}`)
@@ -745,13 +776,20 @@ test('real page mounts the shared timeline, supervisor tree, and isolated sessio
   await expect(approveButton).toBeEnabled()
   await approveButton.click()
   await expect(approveButton).toBeDisabled()
-  await expect.poll(() => fixture.approvalDecisions.length).toBe(1)
-  expect(fixture.approvalDecisions[0]).toMatchObject({
+  await expect.poll(() => fixture.applicationActions.length).toBe(1)
+  expect(fixture.approvalNonceReads).toEqual([{ sessionId: SESSION_A, approvalId: APPROVAL_ID }])
+  expect(fixture.applicationActions[0]).toMatchObject({
     sessionId: SESSION_A,
-    approvalId: APPROVAL_ID,
-    body: { expectedTurnId: TURN_A, expectedRevision: 1, decision: 'approved' },
+    body: {
+      type: 'approval_response', approvalId: APPROVAL_ID, decision: 'approved',
+      expectedTurnId: TURN_A, expectedRevision: 1, receiptNonce: SUBMIT_RECEIPT_NONCE,
+    },
+    acknowledgement: { queued: true, taskId: SUBMIT_QUEUE_TASK_ID, duplicate: false },
   })
-  expect(fixture.approvalDecisions[0]?.idempotencyKey).toMatch(/^agent-approval-/)
+  expect(Object.keys(fixture.applicationActions[0]!.body).sort()).toEqual([
+    'approvalId', 'decision', 'expectedRevision', 'expectedTurnId', 'receiptNonce', 'type',
+  ])
+  expect(fixture.approvalDecisions).toEqual([])
 
   await page.evaluate(() => fetch('/__agent_fixture__/lifecycle', { method: 'POST' }))
 

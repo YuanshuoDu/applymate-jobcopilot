@@ -36,6 +36,7 @@ import { SCHEDULED_GATE_TASK_TYPE } from "./scheduled-gate-contract.js"
 import { createScheduledAuditChildExecutor, isScheduledAuditCandidate } from "./scheduled-audit-child-runtime.js"
 import { createScheduledPostGateChildExecutor, isScheduledPostGateCandidate } from "./scheduled-post-gate-child-runtime.js"
 import { createEmptyAnalystCandidateAuthorizer } from "./task-graph-empty-analyst-candidate.js"
+import { createObjectiveAnalystLocationModelContextLoader } from "./objective-analyst-location-model-context.js"
 import { nestedScoutProfileForTask } from "./nested-scout-profile.js"
 import { createNestedScoutTools } from "./nested-scout-tools.js"
 import { createNestedScoutFinalWait } from "./nested-scout-final-wait.js"
@@ -55,7 +56,6 @@ export type ProductionChildRuntimeOptions = {
   readonly jobDiscoveryClient?: JobDiscoveryClient
   readonly applicationFillStageObserver?: Parameters<typeof import("./application-fill-for-review.js").executeApplicationFillForReview>[0]["stageObserver"]
 }
-
 function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {} }
 type WriterReviewRevision = Readonly<{
   context: ArtifactToolRevisionContext
@@ -111,7 +111,6 @@ function withoutIdentity<T extends { identity: ExecutionOwnerFence }>(input: T):
   const { identity: _identity, ...rest } = input
   return rest
 }
-
 async function defaultTools(pool: pg.Pool, store: TurnEngineStore, task: SubagentTaskRecord, lease: SubagentLease, owner: ExecutionOwnerFence, discoveryClient?: JobDiscoveryClient, prepareOptions?: ScheduledPrepareRuntimeOptions, subagentManager?: ProductionChildRuntimeOptions["subagentManager"]): Promise<ChildToolRuntime> {
   const executionOwner: ExecutionOwner = { kind: "task", lease }
   const selectedJobRole = task.role === "scout" || task.role === "analyst" || task.role === "writer" || task.role === "reviewer"
@@ -231,6 +230,7 @@ export function createProductionChildExecutor(options: ProductionChildRuntimeOpt
       genericExecutor = createChildExecutor({
         store: bindStore(engineStore), treeBudget, authorizeUsage,
         authorizeEmptyAnalystCandidate: createEmptyAnalystCandidateAuthorizer(options.pool),
+        loadObjectiveAnalystLocationModelContext: createObjectiveAnalystLocationModelContextLoader(options.pool),
         modelRuntimeFactory: options.modelRuntimeFactory,
         toolRuntimeFactory: options.toolRuntimeFactory ?? (({ task, lease: childLease, owner }) => defaultTools(options.pool, engineStore, task, childLease, owner, options.jobDiscoveryClient, {
           authorizeUsage, treeBudget, modelRuntimeFactory: options.modelRuntimeFactory,

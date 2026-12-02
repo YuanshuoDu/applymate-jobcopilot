@@ -17,7 +17,7 @@ import { parseTaskGraphBranchRepairRelation, type TaskGraphBranchRepairRelation 
 import { parseTaskGraphFailedBranchRepairRelation, type TaskGraphFailedBranchRepairRelation } from "./task-graph-pg-failed-branch-relation.js"
 import { parseTaskGraphOperationalFailedBranchRelation, type TaskGraphOperationalFailedBranchRelation } from "./task-graph-pg-operational-failed-branch-relation.js"
 import { assertTaskGraphOperationalFailedBranchHistory } from "./steering-reconciliation-operational-failed-branch-history.js"
-import type { TaskGraphScheduleReceipt } from "./task-graph-command-port.js"
+import { TaskGraphCommandError, type TaskGraphScheduleReceipt } from "./task-graph-command-port.js"
 
 type Client = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
@@ -70,11 +70,17 @@ export async function prepareSteeringReconciliation(client: Client, operation: S
     }
     return prepared(operation, receipt, key)
   }
-  if (state.currentRevision !== expectedRevision) throw new Error("steering_reconciliation_revision_conflict")
+  const cursor = state.decisionInputThroughSequence
+  const unconsumed = cursor === null || state.unresolvedInputs.some(input =>
+    input.status !== "consumed" || !input.consumedByStepId || input.acceptedSequence > cursor)
+  if (state.currentRevision !== expectedRevision) {
+    if (decision === "revise" && state.currentRevision > expectedRevision && !unconsumed) throw new TaskGraphCommandError(
+      "revision_mismatch", "steering_reconciliation_revision_conflict", state.currentRevision)
+    throw new Error("steering_reconciliation_revision_conflict")
+  }
   if (state.unresolvedInputs.length === 0 && !operation.replaceBranch && !operation.replaceOperationalFailure) return null
-  if (state.decisionInputThroughSequence === null || state.unresolvedInputs.some(input => input.status !== "consumed" || !input.consumedByStepId
-    || input.acceptedSequence > state.decisionInputThroughSequence!)) throw new Error("steering_reconciliation_unconsumed_input")
-  const value = receiptFor(operation, state.unresolvedInputs.map(input => input.id), state.decisionInputThroughSequence)
+  if (unconsumed) throw new Error("steering_reconciliation_unconsumed_input")
+  const value = receiptFor(operation, state.unresolvedInputs.map(input => input.id), cursor)
   if (value.steerInputIds.length && !parseSteeringReconciliationReceipt(value, scope)) throw new Error("steering_reconciliation_receipt_invalid")
   return prepared(operation, value, key)
 }
