@@ -106,14 +106,18 @@ export function createReviewedSubmitReceiver(certificates, report) {
   }
 }
 
-export async function createReviewedFixtureQueueWorker(queue, reviewedTransport) {
+export async function createReviewedFixtureQueueWorker(queue, reviewedTransport, beforeProcess) {
   const [{ Worker }, { createApplyJobProcessor }, { reconcileTerminalSubmitJob }, { getPool }] = await Promise.all([
     import("bullmq"), import("./apply-job-runner.js"), import("./application-submit-outbox-terminal-recovery.js"), import("../db/apply-results.js"),
   ])
   const options = { ...queue.applyWorker.opts, connection: queue.connection, autorun: false }
   await queue.applyWorker.close()
-  const worker = new Worker(queue.QUEUE_NAME,
-    createApplyJobProcessor({ isQueuePaused: () => queue.applyQueue.isPaused() }, reviewedTransport), options)
+  const processor = createApplyJobProcessor({ isQueuePaused: () => queue.applyQueue.isPaused() }, reviewedTransport)
+  const guardedProcessor = beforeProcess ? async job => {
+    await beforeProcess(job)
+    return processor(job)
+  } : processor
+  const worker = new Worker(queue.QUEUE_NAME, guardedProcessor, options)
   const reconcile = (job, status) => reconcileTerminalSubmitJob(getPool(), queue.applyQueue, job, status)
     .catch(() => { process.stderr.write("REVIEWED_MULTIPART_QUEUE_RECONCILE_FAILED\n") })
   worker.on("completed", job => reconcile(job, "completed"))

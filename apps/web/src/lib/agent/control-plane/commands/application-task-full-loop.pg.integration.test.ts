@@ -53,6 +53,7 @@ const multipartCandidate = { userId: `${ids.user}-multipart`, resumeId: `${ids.r
 const preIntentCandidate = { userId: `${ids.user}-pre-intent`, resumeId: `${ids.resume}-pre-intent`, email: `p${candidateEmail}` }
 const postIntentCandidate = { userId: `${ids.user}-post-intent`, resumeId: `${ids.resume}-post-intent`, email: `q${candidateEmail}` }
 const submitRecoveryCandidate = { userId: `${ids.user}-submit-recovery`, resumeId: `${ids.resume}-submit-recovery`, email: `w${candidateEmail}` }
+const parkedSettledCandidate = { userId: `${ids.user}-parked-settled`, resumeId: `${ids.resume}-parked-settled`, email: `s${candidateEmail}` }
 const SAFE_DIAGNOSTIC_ERROR_CODES = new Set([
   "turn_execution_failed",
   "no_progress",
@@ -299,15 +300,28 @@ async function assertEgressBlocked(): Promise<void> {
   }
 }
 
-function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker" | "workbench-submit-recovery-publisher",
-  reviewedWitness: "pre-intent" | "post-intent" | "submit-recovery" = "pre-intent",
+const PARKED_SETTLED_WORKER_MARKERS = new Set([
+  "PARKED_SETTLED_FILL_READY", "PARKED_SETTLED_APPLY_ARMED", "REVIEWED_MULTIPART_CAPTURE bound",
+  "REVIEWED_MULTIPART_START_ACKNOWLEDGED", "REVIEWED_MULTIPART_RECEIPT_OBSERVING", "REVIEWED_MULTIPART_RECEIPT_VERIFIED",
+])
+
+function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker"
+  | "workbench-submit-recovery-publisher" | "parked-settled-fill-worker",
+  reviewedWitness: "pre-intent" | "post-intent" | "submit-recovery" | "parked-settled" = "pre-intent",
   recoveryPublisher?: { ownerId: string; pgUrl: string },
+  parkedRoles?: { workerPgUrl: string; nominationPgUrl: string },
 ): Child {
   if ((mode === "workbench-submit-recovery-publisher") !== Boolean(recoveryPublisher)) {
     throw new Error("workbench_submit_recovery_publisher_scope_missing")
   }
   if (reviewedWitness === "submit-recovery" && mode !== "reviewed-pre-intent-worker") {
     throw new Error("workbench_submit_recovery_fill_worker_mode_invalid")
+  }
+  if (reviewedWitness === "parked-settled" && mode !== "reviewed-pre-intent-worker") {
+    throw new Error("parked_settled_original_worker_mode_invalid")
+  }
+  if ((mode === "parked-settled-fill-worker") !== Boolean(parkedRoles)) {
+    throw new Error("parked_settled_worker_role_scope_missing")
   }
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode], {
     cwd: workerCwd,
@@ -322,10 +336,13 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       WORKBENCH_SUBMIT_RECOVERY_SOCKET: workbenchRecoverySocket,
       ...(recoveryPublisher ? { WORKBENCH_SUBMIT_RECOVERY_OWNER_ID: recoveryPublisher.ownerId,
         WORKBENCH_SUBMIT_RECOVERY_PUBLISHER_PG_URL: recoveryPublisher.pgUrl } : {}),
+      ...(parkedRoles ? { APPLICATION_TASK_FULL_LOOP_SETTLED_WORKER_PG_URL: parkedRoles.workerPgUrl,
+        APPLICATION_TASK_FULL_LOOP_SETTLED_NOMINATION_PG_URL: parkedRoles.nominationPgUrl } : {}),
       APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST: mode === "worker" ? "true" : "false",
       BULLMQ_STALLED_INTERVAL_MS: "30000",
       ...(mode !== "site" ? {
-        APPLICATION_TASK_FULL_LOOP_USER_ID: reviewedWitness === "submit-recovery" ? submitRecoveryCandidate.userId
+        APPLICATION_TASK_FULL_LOOP_USER_ID: reviewedWitness === "parked-settled" || mode === "parked-settled-fill-worker" ? parkedSettledCandidate.userId
+          : reviewedWitness === "submit-recovery" ? submitRecoveryCandidate.userId
           : mode === "reviewed-submit-worker" ? multipartCandidate.userId
           : mode === "reviewed-pre-intent-worker"
             ? (reviewedWitness === "post-intent" ? postIntentCandidate : preIntentCandidate).userId : ids.user,
@@ -343,7 +360,7 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       pending = parts.pop() ?? ""
       const lines = parts.map(line => line.trim()).filter(line => mode === "workbench-submit-recovery-publisher"
         ? line === WORKBENCH_SUBMIT_RECOVERY_READY || line === WORKBENCH_SUBMIT_RECOVERY_SCAN || line === WORKBENCH_SUBMIT_RECOVERY_SCAN_EMPTY
-        : Boolean(line))
+        : mode === "parked-settled-fill-worker" ? PARKED_SETTLED_WORKER_MARKERS.has(line) : Boolean(line))
       target.push(...lines)
       if (target === child.lines) {
         for (const line of lines) captureMultipartRuntimeObservationLine(child.runtimeObservationLines, line)
@@ -1629,15 +1646,18 @@ function captureMultipartWakeDiagnostic(scope: MultipartWakeScope, ack?: Respons
 
 type MultipartWakeDiagnostic = Awaited<ReturnType<typeof captureMultipartWakeDiagnostic>>
 
-async function startReviewedSource(label: "positive" | "denied" | "multipart" | "pre-intent" | "post-intent" | "submit-recovery"): Promise<ReviewedScenario> {
+type ReviewedFillLabel = "positive" | "multipart" | "pre-intent" | "post-intent" | "submit-recovery" | "parked-settled"
+
+async function startReviewedSource(label: ReviewedFillLabel | "denied"): Promise<ReviewedScenario> {
   const candidate = label === "multipart" ? multipartCandidate
     : label === "pre-intent" ? preIntentCandidate : label === "post-intent" ? postIntentCandidate
-      : label === "submit-recovery" ? submitRecoveryCandidate : undefined
+      : label === "submit-recovery" ? submitRecoveryCandidate : label === "parked-settled" ? parkedSettledCandidate : undefined
   const { userId, id: resumeId } = await seedCandidate(candidate)
   if (!worker || exited(worker)) {
     if (label === "pre-intent") throw new Error("reviewed_pre_intent_worker_inactive")
     if (label === "post-intent") throw new Error("reviewed_post_intent_worker_inactive")
     if (label === "submit-recovery") throw new Error("workbench_submit_recovery_fill_worker_missing")
+    if (label === "parked-settled") throw new Error("parked_settled_original_worker_missing")
     worker = spawnFixture("worker")
     await waitLine(worker, "WORKER_READY", 90_000)
   }
@@ -1645,7 +1665,7 @@ async function startReviewedSource(label: "positive" | "denied" | "multipart" | 
   reviewedScopes.push(scope)
   await testDb.job.create({ data: {
     id: scope.jobId, userId, company: "ApplyMate Synthetic Fixture Employer", role: "Software Engineer", location: "Dublin",
-    url: label === "multipart" ? reviewedMultipartDestination : reviewedDestination,
+    url: label === "multipart" || label === "parked-settled" ? reviewedMultipartDestination : reviewedDestination,
     description: "Synthetic selected-job description for isolated reviewed form-fill testing.",
     keywords: "TypeScript", score: 92, workflowState: "ready_to_apply", status: "saved",
   } })
@@ -2158,7 +2178,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     expect((await requestFixtureStats()).submitCount).toBe(1)
   }, 300_000)
 
-  async function witnessReviewedFill(label: "positive" | "multipart" | "pre-intent" | "post-intent" | "submit-recovery",
+  async function witnessReviewedFill(label: ReviewedFillLabel,
     cleanup?: (callback: () => Promise<void>) => void,
   ) {
     const bridgeOffset = reviewedBridgeAttempts.length
@@ -3283,6 +3303,508 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   }
 
   it("denies an unrouted native reviewed POST at the browser front door", witnessBrowserContainment, 90_000)
+
+  async function readParkedSettledFill(fill: ReviewedFillWitness) {
+    const { userId, sessionId, fillTurnId, fillerTaskId, fillerAttemptCount } = fill
+    const turn = await testDb.agentTurn.findFirst({ where: {
+      id: fillTurnId, userId, sessionId, source: "user", executionMode: "canonical_task_graph", status: "waiting_for_approval",
+      leaseOwnerId: null, leaseStartedAt: null, leaseExpiresAt: null, completedAt: null, finalResponse: null, error: null,
+    }, select: { rootTaskId: true, revision: true, leaseVersion: true } })
+    if (!turn?.rootTaskId) return null
+    const rootTaskId = turn.rootTaskId
+    const [root, fillers] = await Promise.all([
+      testDb.subAgentTask.findFirst({ where: {
+        id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId, session: { userId }, parentTaskId: null,
+        role: "orchestrator", taskType: "root", depth: 0, attemptCount: 1, status: "waiting_for_user",
+        leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null, completedAt: null,
+        closedAt: null, nextAttemptAt: null, failureReason: null,
+      }, select: { id: true } }),
+      testDb.subAgentTask.findMany({ where: {
+        sessionId, turnId: fillTurnId, rootTaskId, parentTaskId: rootTaskId, role: "application_filler",
+      }, take: 2, select: { id: true, attemptCount: true, taskType: true, status: true, completedAt: true,
+        leaseOwner: true, leaseExpiresAt: true, interruptRequestedAt: true, closedAt: true, nextAttemptAt: true, failureReason: true } }),
+    ])
+    const filler = fillers[0]
+    return root && fillers.length === 1 && filler?.id === fillerTaskId && filler.attemptCount === fillerAttemptCount
+      && filler.taskType === "application_fill_for_review" && filler.status === "completed" && filler.completedAt instanceof Date
+      && filler.leaseOwner === null && filler.leaseExpiresAt === null && filler.interruptRequestedAt === null
+      && filler.closedAt === null && filler.nextAttemptAt === null && filler.failureReason === null
+      ? { ...turn, rootTaskId } : null
+  }
+
+  async function approveParkedSettledFill(fill: ReviewedFillWitness, revision: number) {
+    const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash } = fill
+    const waitItemId = `agent-wait:approval:${approvalId}`, toolCallId = `application-submit:${applicationTaskId}`
+    const approvalWhere = { id: approvalId, userId, sessionId, turnId: fillTurnId, taskId: applicationTaskId,
+      jobId, toolCallId, type: "submit_application", status: "pending", decidedAt: null, consumedAt: null }
+    const approvalSelect = { scopeHash: true, revision: true, resourceHash: true, materialHash: true,
+      answersHash: true, expiresAt: true, nonceHash: true, payload: true } as const
+    const eventScope = { sessionId, turnId: fillTurnId }
+    const [original, issues, { GET }, { POST }] = await Promise.all([
+      testDb.agentApproval.findFirstOrThrow({ where: approvalWhere, select: approvalSelect }),
+      testDb.agentEvent.findMany({ where: { ...eventScope, type: "approval.requested", correlationId: approvalId }, take: 2 }),
+      import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route"),
+      import("@/app/api/agent/sessions/[id]/actions/route"),
+    ])
+    const issue = issues[0]
+    if (issues.length !== 1 || !issue || !isApprovalHash(original.scopeHash) || !isApprovalHash(original.resourceHash)
+      || artifactHash !== `sha256:${original.resourceHash}` || !original.expiresAt || original.revision + 1 !== revision
+      || issue.actor !== "orchestrator" || issue.taskId !== applicationTaskId || issue.itemId !== null || issue.causationId !== null
+      || issue.idempotencyKey !== `approval:${approvalId}:requested`
+      || !isDeepStrictEqual(issue.payload, { approvalId, action: "submit_application", scopeHash: original.scopeHash, revision: original.revision })) {
+      throw new Error("parked_settled_original_approval_unconfirmed")
+    }
+
+    const bearer = await signedBearer(userId)
+    const refreshed = await GET(apiRequest(`/api/agent/sessions/${sessionId}/approvals/${approvalId}`, bearer, "GET"), {
+      params: Promise.resolve({ id: sessionId, approvalId }),
+    })
+    const readback = refreshed.status === 200 ? await jsonResponse(refreshed) : null
+    const nonce = jsonString(readback, "receiptNonce"), constraintHash = jsonString(readback, "scopeHash")
+    if (!nonce || !isApprovalHash(constraintHash) || constraintHash === original.scopeHash) {
+      throw new Error("parked_settled_receipt_refresh_unconfirmed")
+    }
+    const [rotated, rotations, waiting] = await Promise.all([
+      testDb.agentApproval.findFirstOrThrow({ where: approvalWhere, select: approvalSelect }),
+      testDb.agentEvent.findMany({ where: { ...eventScope, type: "approval.receipt_rotated", correlationId: approvalId }, take: 2 }),
+      testDb.agentItem.findFirstOrThrow({ where: { ...eventScope, id: waitItemId }, select: { type: true, status: true, content: true } }),
+    ])
+    const rotation = rotations[0], waitingContent = jsonRecord(waiting.content)
+    const nonceHash = await hashApprovalNonce(nonce)
+    if (rotations.length !== 1 || !rotation || rotation.sequence <= issue.sequence || rotation.actor !== "system"
+      || rotation.taskId !== applicationTaskId || rotation.itemId !== waitItemId || rotation.causationId !== null
+      || rotation.idempotencyKey !== `approval:${approvalId}:receipt-rotated:${constraintHash}`
+      || !isDeepStrictEqual(rotation.payload, { approvalId: "[REDACTED]", revision: original.revision, scopeHash: constraintHash })
+      || nonceHash === original.nonceHash || !isDeepStrictEqual(rotated, { ...original, scopeHash: constraintHash, nonceHash })
+      || waiting.type !== "approval_request" || waiting.status !== "started" || waitingContent?.approvalId !== approvalId
+      || waitingContent.scopeHash !== constraintHash || waitingContent.receiptRevision !== original.revision) {
+      throw new Error("parked_settled_receipt_rotation_unconfirmed")
+    }
+    console.log("PARKED_SETTLED_ROTATION_VERIFIED")
+
+    const response = await POST(apiRequest(`/api/agent/sessions/${sessionId}/actions`, bearer, "POST", {
+      type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
+      expectedTurnId: fillTurnId, expectedRevision: revision,
+    }), { params: Promise.resolve({ id: sessionId }) })
+    const approved = response.status === 200 ? jsonRecord(await jsonResponse(response)) : null
+    const workerTaskId = jsonString(approved, "taskId")
+    if (approved?.queued !== true || approved.duplicate !== false || !workerTaskId) {
+      throw new Error("parked_settled_approval_queue_unconfirmed")
+    }
+    const decisions = await testDb.agentEvent.findMany({ where: { ...eventScope, type: { in: ["approval.resolved", "turn.wakeup"] },
+      sequence: { gt: issue.sequence } }, orderBy: { sequence: "asc" }, take: 3 })
+    const [decision, wake] = decisions
+    const waitOutcome = { waitKind: "approval", waitId: approvalId, itemId: waitItemId, turnId: fillTurnId, toolCallId,
+      status: "approved", nextTurnRevision: revision + 1 }
+    const wakePayload = jsonRecord(wake?.payload)
+    if (decisions.length !== 2 || !decision || !wake || decision.type !== "approval.resolved" || wake.type !== "turn.wakeup"
+      || decision.sequence <= rotation.sequence || wake.sequence <= decision.sequence
+      || decision.actor !== "user" || decision.taskId !== applicationTaskId || decision.itemId !== waitItemId
+      || decision.correlationId !== approvalId || decision.causationId !== waitItemId || !decision.idempotencyKey?.startsWith("agent-wait-command:")
+      || !isDeepStrictEqual(decision.payload, { ...waitOutcome, answerAvailable: false })
+      || wake.actor !== "user" || wake.taskId !== null || wake.itemId !== waitItemId || wake.correlationId !== fillTurnId
+      || wake.causationId !== decision.id || wake.idempotencyKey !== decision.idempotencyKey + ":wakeup"
+      || !isDeepStrictEqual(wakePayload, { ...waitOutcome, answerAvailable: wakePayload?.answerAvailable })
+      || (wakePayload?.answerAvailable !== false && wakePayload?.answerAvailable !== "[REDACTED]")) {
+      throw new Error("parked_settled_approval_wake_unconfirmed")
+    }
+    return { workerTaskId, constraintHash, approvalRevision: original.revision, artifactHash: original.resourceHash,
+      waitItemId, wake, decision, approvedTurnRevision: revision + 1 }
+  }
+
+  type ParkedSettledApproval = Awaited<ReturnType<typeof approveParkedSettledFill>>
+  type ParkedSettledFill = NonNullable<Awaited<ReturnType<typeof readParkedSettledFill>>>
+
+  async function assertParkedSettledRoleIsolation(
+    fill: ReviewedFillWitness, roles: { workerPgUrl: string; workerRole: string; nominationPgUrl: string; nominationRole: string },
+  ): Promise<void> {
+    const { userId, sessionId, fillTurnId } = fill
+    const foreignUserId = `${ids.foreignUser}-parked-settled`
+    await testDb.user.create({ data: { id: foreignUserId, email: `${foreignUserId}@example.test`, name: "Other Fixture Candidate" } })
+    createdUsers.push(foreignUserId)
+    const anchor = await testDb.agentOutbox.findFirstOrThrow({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch",
+      idempotencyKey: `turn-dispatch:${fillTurnId}` }, select: { id: true } })
+    for (const [pgUrl, role, readsPayload] of [
+      [roles.workerPgUrl, roles.workerRole, true], [roles.nominationPgUrl, roles.nominationRole, false],
+    ] as const) {
+      const client = new PrismaClient({ datasources: { db: { url: pgUrl } } })
+      try {
+        await client.$transaction(async tx => {
+          const read = (owner: string) => tx.$queryRaw<Array<{ scoped: boolean; seesSession: boolean; seesAnchor: boolean }>>`
+            SELECT (CURRENT_USER::text = ${role} AND current_setting('app.user_id', true) = ${owner}
+              AND NOT pg.rolsuper AND NOT pg.rolbypassrls AND row_security_active('agent_sessions'::regclass)
+              AND row_security_active('agent_outbox'::regclass)
+              AND has_column_privilege('agent_outbox', 'payload', 'SELECT') = ${readsPayload}) AS scoped,
+              EXISTS (SELECT 1 FROM "agent_sessions" WHERE "id" = ${sessionId} AND "userId" = ${userId}) AS "seesSession",
+              EXISTS (SELECT 1 FROM "agent_outbox" WHERE "id" = ${anchor.id} AND "aggregateId" = ${sessionId}) AS "seesAnchor"
+            FROM pg_catalog.pg_roles AS pg WHERE pg.rolname = CURRENT_USER`
+          const owned = await read(userId)
+          await tx.$queryRaw`SELECT set_config('app.user_id', ${foreignUserId}, true)`
+          const foreign = await read(foreignUserId)
+          if (!isDeepStrictEqual(owned, [{ scoped: true, seesSession: true, seesAnchor: true }])
+            || !isDeepStrictEqual(foreign, [{ scoped: true, seesSession: false, seesAnchor: false }])) {
+            throw new Error("parked_settled_role_visibility_unconfirmed")
+          }
+        })
+      } finally { await client.$disconnect() }
+    }
+  }
+
+  async function assertParkedSettledWakeHeld(
+    queue: InstanceType<typeof Queue>, fill: ReviewedFillWitness, parked: ParkedSettledFill,
+    approved: ParkedSettledApproval, before: FixtureStats,
+  ) {
+    const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId } = fill
+    const { workerTaskId, constraintHash, wake, waitItemId, approvedTurnRevision, decision } = approved
+    const wakeWhere = { aggregateId: sessionId, topic: "agent.turn.wakeup", idempotencyKey: "agent-event:" + wake.id }
+    const held = await pollReviewed("parked_settled_wake_hold_timeout", async () => {
+      const current = await testDb.agentOutbox.findFirst({ where: wakeWhere })
+      if (!current?.publishedAt) return null
+      if (current.lastError !== "settled_fill_approval_held") throw new Error("parked_settled_wake_not_held")
+      return current
+    })
+    const [turn, approval, wait, task, job, dispatches, events, typedAttempts, settlementReceipts, ordinaryResumes, stats] = await Promise.all([
+      readParkedSettledFill(fill),
+      testDb.agentApproval.findFirstOrThrow({ where: { id: approvalId, userId, sessionId, turnId: fillTurnId, taskId: applicationTaskId, jobId } }),
+      testDb.agentItem.findFirstOrThrow({ where: { id: waitItemId, sessionId, turnId: fillTurnId } }),
+      testDb.applicationTask.findFirstOrThrow({ where: { id: applicationTaskId, userId, sessionId, jobId, fillTurnId } }),
+      testDb.job.findFirstOrThrow({ where: { id: jobId, userId } }),
+      testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" }, take: 2 }),
+      testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
+        type: { in: ["submission_queued", "submission_execution_started", "submission_execution_settled"] } }, take: 2 }),
+      testDb.submissionAttempt.count({ where: { OR: [{ receiptId: approvalId }, { userId, jobId }] } }),
+      testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: "agent.reviewed-fill.settled-resume" } }),
+      testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.resumed", sequence: { gt: decision.sequence } } }),
+      requestFixtureStats(),
+    ])
+    const dispatch = dispatches[0], event = events[0], waitContent = jsonRecord(wait.content)
+    if (held.attemptCount !== 1 || jsonString(held.payload, "eventId") !== wake.id || jsonString(held.payload, "turnId") !== fillTurnId
+      || !isDeepStrictEqual(turn, { ...parked, revision: approvedTurnRevision }) || ordinaryResumes !== 0
+      || approval.status !== "approved" || approval.consumedAt !== null || !(approval.decidedAt instanceof Date)
+      || approval.revision !== approved.approvalRevision || approval.scopeHash !== constraintHash || approval.resourceHash !== approved.artifactHash
+      || wait.type !== "approval_request" || wait.status !== "completed" || wait.revision !== 1 || !wait.completedAt
+      || waitContent?.approvalId !== approvalId || waitContent.scopeHash !== constraintHash || waitContent.decision !== "approved"
+      || waitContent.receiptRevision !== approved.approvalRevision || waitContent.respondedAt !== approval.decidedAt.toISOString()
+      || task.status !== "filling" || task.checkpoint !== "submission_authorized" || task.workerTaskId !== workerTaskId || task.question !== null
+      || job.status !== "saved" || job.workflowState !== "queued" || job.url !== reviewedMultipartDestination || job.appliedAt !== null
+      || events.length !== 1 || event?.type !== "submission_queued" || event.actor !== "user"
+      || !isDeepStrictEqual(event.data, { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, receiptId: approvalId, constraintHash, workerTaskId })
+      || dispatches.length !== 1 || !dispatch || dispatch.publishedAt !== null || dispatch.attemptCount !== 0 || dispatch.lastError !== null
+      || jsonString(jsonRecord(dispatch.payload)?.submitPayload, "applyUrl") !== reviewedMultipartDestination
+      || !await matchesReviewedPreIntentSubmitOutbox(dispatch, { userId, sessionId, jobId, applicationTaskId, fillTurnId,
+        receiptId: approvalId, constraintHash }, workerTaskId)
+      || typedAttempts !== 0 || settlementReceipts !== 0 || !await queue.isPaused() || await queue.getJob(workerTaskId) !== undefined
+      || stats.reviewedReceiverRequestCount !== 0 || stats.reviewedReceiverAcceptedCount !== 0 || stats.reviewedReceiverReceiptCount !== 0
+      || stats.submitCount !== before.submitCount || stats.reviewedSubmitCount !== before.reviewedSubmitCount
+      || stats.deniedBrowserWriteCount !== before.deniedBrowserWriteCount || stats.blocked.length !== 0) {
+      throw new Error("parked_settled_paused_boundary_unconfirmed")
+    }
+    console.log("PARKED_SETTLED_WAKE_HELD")
+    return dispatch.id
+  }
+
+  async function assertParkedSettledFinal(
+    fill: ReviewedFillWitness, parked: ParkedSettledFill, approved: ParkedSettledApproval,
+    dispatchId: string, before: Awaited<ReturnType<typeof readReviewedFillHistory>>,
+  ): Promise<void> {
+    const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId } = fill
+    const { rootTaskId } = parked
+    const { workerTaskId, constraintHash, approvedTurnRevision, decision } = approved
+    const scope = { sessionId, turnId: fillTurnId }
+    const [{ parseSettledApprovedFillResumeOutboxRow, SETTLED_APPROVED_FILL_RESUME_TOPIC }, { settledFillTerminalStepId }] = await Promise.all([
+      import("../../../../../../worker/src/queue/settled-approved-fill-resume-outbox"),
+      import("../../../../../../worker/src/runtime/turns/settled-approved-fill-terminal-admission"),
+    ])
+    const receiptRow = await pollReviewed("parked_settled_final_ack_timeout", async () => {
+      const rows = await testDb.agentOutbox.findMany({ where: { topic: SETTLED_APPROVED_FILL_RESUME_TOPIC, aggregateId: sessionId }, take: 2 })
+      if (rows.length > 1) throw new Error("parked_settled_duplicate_handoff")
+      return rows[0]?.publishedAt ? rows[0] : null
+    })
+    const { id, topic, aggregateId, idempotencyKey, payload } = receiptRow
+    const receipt = parseSettledApprovedFillResumeOutboxRow({ id, topic, aggregateId, idempotencyKey, payload })
+    if (!receipt || receiptRow.attemptCount !== 1 || receiptRow.lastError !== null
+      || receipt.payload.userId !== userId || receipt.payload.sessionId !== sessionId || receipt.payload.fillTurnId !== fillTurnId
+      || receipt.payload.applicationTaskId !== applicationTaskId || receipt.payload.rootTaskId !== rootTaskId
+      || receipt.payload.jobId !== jobId || receipt.payload.approvalId !== approvalId || receipt.payload.workerTaskId !== workerTaskId
+      || receipt.payload.constraintHash !== constraintHash) throw new Error("parked_settled_settlement_receipt_invalid")
+
+    const [turn, root, history, completion, attemptRows, approval, task, job, dispatches, events, ordinaryResumes, originalDispatches] = await Promise.all([
+      testDb.agentTurn.findFirstOrThrow({ where: { id: fillTurnId, sessionId, userId, rootTaskId } }),
+      testDb.subAgentTask.findFirstOrThrow({ where: { ...scope, id: rootTaskId, rootTaskId, parentTaskId: null, session: { userId } } }),
+      readReviewedFillHistory(scope),
+      testDb.agentEvent.findFirstOrThrow({ where: { ...scope, type: "turn.completed", id: `turn:${fillTurnId}:event:turn-completed` } }),
+      testDb.submissionAttempt.findMany({ where: { OR: [{ receiptId: approvalId }, { userId, jobId }] }, take: 2 }),
+      testDb.agentApproval.findFirstOrThrow({ where: { id: approvalId, userId, ...scope, taskId: applicationTaskId, jobId } }),
+      testDb.applicationTask.findFirstOrThrow({ where: { id: applicationTaskId, userId, sessionId, jobId, fillTurnId } }),
+      testDb.job.findFirstOrThrow({ where: { id: jobId, userId } }),
+      testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" }, take: 2 }),
+      testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: { in: [
+        "submission_queued", "submission_execution_started", "submission_execution_settled", "submission_terminal_observed",
+      ] } }, take: 5 }),
+      testDb.agentEvent.count({ where: { ...scope, type: "turn.resumed", sequence: { gt: decision.sequence } } }),
+      testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch",
+        payload: { path: ["turnId"], equals: fillTurnId } }, take: 2, select: { idempotencyKey: true, publishedAt: true } }),
+    ])
+    const attempt = attemptRows[0], dispatch = dispatches[0]
+    const starts = events.filter(event => event.type === "submission_execution_started" && event.actor === "worker")
+    const settles = events.filter(event => event.type === "submission_execution_settled" && event.actor === "worker")
+    const observations = events.filter(event => event.type === "submission_terminal_observed" && event.actor === "worker")
+    if (attemptRows.length !== 1 || !attempt || attempt.id !== receipt.payload.submissionAttemptId
+      || attempt.receiptId !== approvalId || attempt.userId !== userId || attempt.jobId !== jobId || attempt.constraintHash !== constraintHash
+      || attempt.artifactHash !== approved.artifactHash || attempt.state !== "submitted" || attempt.errorCode !== null
+      || attempt.responseRef !== `application:${applicationTaskId}`
+      || approval.status !== "consumed" || approval.revision !== approved.approvalRevision || approval.scopeHash !== constraintHash
+      || approval.resourceHash !== approved.artifactHash || !(approval.consumedAt instanceof Date) || !approval.decidedAt
+      || approval.decidedAt > approval.consumedAt || !approval.expiresAt || approval.consumedAt >= approval.expiresAt
+      || task.status !== "submitted" || task.checkpoint !== "submission_verified" || task.workerTaskId !== workerTaskId || task.error !== null
+      || job.status !== "applied" || job.workflowState !== "submitted" || !job.appliedAt
+      || dispatches.length !== 1 || dispatch?.id !== dispatchId || !dispatch.publishedAt
+      || !await matchesReviewedPreIntentSubmitOutbox(dispatch, { userId, sessionId, jobId, applicationTaskId, fillTurnId,
+        receiptId: approvalId, constraintHash }, workerTaskId)
+      || events.length !== 4 || events.filter(event => event.type === "submission_queued" && event.actor === "user").length !== 1
+      || starts.length !== 1 || starts[0]?.id !== receipt.payload.startedEventId
+      || settles.length !== 1 || settles[0]?.id !== receipt.payload.settledEventId
+      || observations.length !== 1 || observations[0]?.id !== receipt.payload.terminalEventId
+      || jsonString(observations[0]?.data, "terminalState") !== "completed") {
+      throw new Error("parked_settled_submit_terminal_unconfirmed")
+    }
+
+    const newSteps = history.steps.filter(step => !before.steps.some(prior => step.id === prior.id))
+    const step = newSteps[0], rootResult = jsonRecord(root.result)
+    if (turn.status !== "completed" || !turn.completedAt || turn.leaseVersion !== parked.leaseVersion + 1
+      || turn.revision !== approvedTurnRevision + 2 || turn.leaseOwnerId !== null || turn.leaseStartedAt !== null || turn.leaseExpiresAt !== null
+      || root.status !== "completed" || root.attemptCount !== 1 || root.leaseOwner !== null || root.leaseExpiresAt !== null
+      || root.interruptRequestedAt !== null || root.failureReason !== null || !root.completedAt
+      || ordinaryResumes !== 0 || originalDispatches.length !== 1 || originalDispatches[0]?.idempotencyKey !== `turn-dispatch:${fillTurnId}`
+      || !originalDispatches[0].publishedAt || history.executionStarts !== before.executionStarts
+      || !isDeepStrictEqual(history.fillers, before.fillers)
+      || !before.steps.every(prior => isDeepStrictEqual(history.steps.find(candidate => candidate.id === prior.id), prior))
+      || newSteps.length !== 1 || !step || step.taskId !== rootTaskId || step.attempt !== 1 || step.status !== "completed"
+      || step.finishReason !== "stop" || step.errorCode !== null || step.inputTokens !== 0 || step.outputTokens !== 0
+      || Number(step.estimatedCostUsd) !== 0 || step.providerResponseId !== null || step.providerConversationId !== null
+      || !isDeepStrictEqual(step.consumedInputIds, [])) throw new Error("parked_settled_original_terminal_unconfirmed")
+    const handoffHash = createHash("sha256").update(canonicalJson(receipt), "utf8").digest("hex")
+    const finalItemId = `turn:${fillTurnId}:item:final:${step.id}`
+    const item = await testDb.agentItem.findFirstOrThrow({ where: { id: finalItemId, ...scope, taskId: rootTaskId, stepId: step.id,
+      type: "agent_message", phase: "final_answer", status: "completed", revision: 1 } })
+    const final = jsonRecord(JSON.parse(turn.finalResponse ?? "")), content = jsonRecord(item.content), completed = jsonRecord(completion.payload)
+    if (step.id !== settledFillTerminalStepId({ turnId: fillTurnId, leaseVersion: turn.leaseVersion }, step.ordinal, handoffHash)
+      || completion.actor !== "orchestrator" || completion.taskId !== rootTaskId || completion.itemId !== item.id
+      || completion.correlationId !== step.id || completion.sequence <= decision.sequence || completion.sequence !== turn.terminalEventSequence
+      || completed?.taskId !== rootTaskId || completed.turnId !== fillTurnId || completed.finalItemId !== item.id
+      || final?.schemaVersion !== "agent-harness.v2.final" || final.completed !== true || final.terminalReason !== "goal_satisfied"
+      || !isDeepStrictEqual(final.evidenceRefs, ["approved-fill-settled-worker-outcome"])
+      || !isDeepStrictEqual(content?.final, final) || content?.text !== final.response
+      || !isDeepStrictEqual(rootResult, { status: "completed", finalItemId: item.id, waitId: null,
+        stepCount: final.stepCount, toolCallCount: final.toolCallCount })) throw new Error("parked_settled_final_item_unconfirmed")
+
+    const transaction = await testDb.$queryRaw<Array<{ same: boolean }>>`
+      SELECT (turn.xmin = root.xmin AND root.xmin = step.xmin AND step.xmin = item.xmin
+        AND item.xmin = completion.xmin AND completion.xmin = handoff.xmin) AS same
+      FROM "agent_turns" AS turn
+      JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id"
+      JOIN "agent_steps" AS step ON step."id" = ${step.id} AND step."turnId" = turn."id" AND step."taskId" = root."id"
+      JOIN "agent_items" AS item ON item."id" = ${item.id} AND item."stepId" = step."id" AND item."turnId" = turn."id"
+      JOIN "agent_events" AS completion ON completion."id" = ${completion.id} AND completion."turnId" = turn."id" AND completion."itemId" = item."id"
+      JOIN "agent_outbox" AS handoff ON handoff."id" = ${receipt.id} AND handoff."aggregateId" = turn."sessionId"
+      WHERE turn."id" = ${fillTurnId} AND turn."sessionId" = ${sessionId} AND turn."userId" = ${userId} AND root."id" = ${rootTaskId}
+    `
+    if (transaction.length !== 1 || transaction[0]?.same !== true) throw new Error("parked_settled_final_ack_atomicity_unconfirmed")
+  }
+
+  async function clearParkedSettledWork(
+    queue: InstanceType<typeof Queue>, scope: (typeof reviewedScopes)[number], fill: ReviewedFillWitness | undefined,
+  ): Promise<void> {
+    const turns = turnQueue, subagents = subagentQueue
+    const deadline = Date.now() + 20_000
+    if (!turns || !subagents || !await queueOperationBeforeDeadline(queue, () => queue.isPaused(), deadline)
+      || await queueOperationBeforeDeadline(queue, () => queue.getWorkersCount(), deadline) !== 0) {
+      throw new Error("parked_settled_cleanup_queue_unconfirmed")
+    }
+    const { userId, sessionId, jobId } = scope
+    const [session, task, turnRows, childRows] = await Promise.all([
+      testDb.agentSession.findUnique({ where: { id: sessionId }, select: { userId: true, source: true } }),
+      testDb.applicationTask.findFirst({ where: scope, select: { id: true, fillTurnId: true } }),
+      testDb.agentTurn.findMany({ where: { userId, sessionId }, select: { id: true } }),
+      testDb.subAgentTask.findMany({ where: { sessionId, session: { userId } }, select: { id: true } }),
+    ])
+    if (userId !== parkedSettledCandidate.userId || (session && (session.userId !== userId || session.source !== "application_full_loop"))
+      || (!session && (task || turnRows.length || childRows.length))
+      || (fill && (task?.id !== fill.applicationTaskId || task.fillTurnId !== fill.fillTurnId))) {
+      throw new Error("parked_settled_cleanup_scope_unconfirmed")
+    }
+    if (!session) return
+    const ownedTurns = new Set(turnRows.map(row => row.id)), ownedChildren = new Set(childRows.map(row => row.id))
+    await Promise.all([
+      removeScopedQueueJobs(queue, job => Boolean(task) && jsonString(job.data, "userId") === userId
+        && jsonString(job.data, "sessionId") === sessionId && jsonString(job.data, "jobId") === jobId
+        && jsonString(job.data, "applicationTaskId") === task?.id, deadline),
+      removeScopedQueueJobs(turns, job => ownedTurns.has(jsonString(job.data, "turnId") ?? ""), deadline),
+      removeScopedQueueJobs(subagents, job => ownedChildren.has(jsonString(job.data, "taskId") ?? ""), deadline),
+    ])
+    await testDb.$transaction(async tx => {
+      if (fill) await tx.submissionAttempt.deleteMany({ where: { userId, jobId, receiptId: fill.approvalId } })
+      if (task) await tx.applicationTask.deleteMany({ where: { ...scope, id: task.id } })
+      await tx.agentOutbox.deleteMany({ where: { aggregateId: sessionId } })
+      const deleted = await tx.agentSession.deleteMany({ where: { id: sessionId, userId, source: "application_full_loop" } })
+      if (deleted.count !== 1) throw new Error("parked_settled_cleanup_session_changed")
+    })
+  }
+
+  it("holds, submits and atomically settles one original parked Workbench Fill", async () => {
+    const queue = applyQueue
+    if (!queue) throw new Error("parked_settled_apply_queue_unavailable")
+    checkTlsAndIsolation()
+    if (!reviewedBrowserContained) await witnessBrowserContainment()
+    const receiver = site, receiverCommands = receiver?.stdin
+    if (!receiver || !receiverCommands || exited(receiver)) throw new Error("parked_settled_receiver_unavailable")
+    const firstScope = reviewedScopes.length, applyWasPaused = await queue.isPaused()
+    const { provisionParkedSettledFillRoles } = await import("./application-task-full-loop.parked-settled-fill.fixture")
+    let roles: Awaited<ReturnType<typeof provisionParkedSettledFillRoles>> | undefined
+    let fill: ReviewedFillWitness | undefined
+    let receiverArming = false
+    let stage = "apply_pause", failure: Error | undefined
+    try {
+      await queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 10_000)
+      await stopFixture(worker)
+      stage = "original_fill"
+      const original = spawnFixture("reviewed-pre-intent-worker", "parked-settled")
+      worker = original
+      await waitLine(original, "WORKER_READY", 90_000)
+      fill = await witnessReviewedFill("parked-settled")
+      const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId } = fill
+      const currentFill = fill
+      const parked = await pollReviewed("parked_settled_original_park_timeout", () => readParkedSettledFill(currentFill), 30_000)
+      const before = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
+
+      stage = "original_quiescence"
+      const shutdown = await stopReviewedPreIntentFixture(original)
+      if (shutdown) throw new Error("parked_settled_original_" + shutdown)
+      worker = undefined
+      const isolationDeadline = Date.now() + 10_000
+      if (original.exitCode !== 0 || !isDeepStrictEqual(parked, await readParkedSettledFill(fill))
+        || !await queueOperationBeforeDeadline(queue, () => queue.isPaused(), isolationDeadline)
+        || await queueOperationBeforeDeadline(queue, () => queue.getWorkersCount(), isolationDeadline) !== 0) {
+        throw new Error("parked_settled_original_quiescence_unconfirmed")
+      }
+      const verifyRunnableQueueEmpty = async () => {
+        const jobs = await queueOperationBeforeDeadline(queue,
+          () => queue.getJobs(["waiting", "active", "delayed", "paused", "waiting-children", "prioritized"], 0, 0), Date.now() + 10_000)
+        if (jobs.length !== 0) throw new Error("parked_settled_queue_conflict")
+      }
+      await verifyRunnableQueueEmpty()
+      console.log("PARKED_SETTLED_ORIGINAL_QUIESCED")
+
+      stage = "role_provision"
+      roles = await provisionParkedSettledFillRoles(testDb, databaseUrl, { userId })
+      stage = "role_isolation"
+      await assertParkedSettledRoleIsolation(fill, roles)
+      stage = "private_runtime"
+      const settledWorker = spawnFixture("parked-settled-fill-worker", "pre-intent", undefined, roles)
+      worker = settledWorker
+      await waitLine(settledWorker, "PARKED_SETTLED_FILL_READY")
+
+      stage = "workbench"
+      const browserBefore = await requestFixtureStats()
+      if (!browserBefore.reviewedBrowserWritesSealed || browserBefore.reviewedSubmitCount !== 0 || browserBefore.blocked.length !== 0
+        || browserBefore.reviewedReceiverRequestCount !== 0 || browserBefore.reviewedReceiverAcceptedCount !== 0
+        || browserBefore.reviewedReceiverReceiptCount !== 0) throw new Error("parked_settled_receiver_not_pristine")
+      const approved = await approveParkedSettledFill(fill, parked.revision)
+      stage = "wake_hold"
+      const dispatchId = await assertParkedSettledWakeHeld(queue, fill, parked, approved, browserBefore)
+
+      stage = "protected_apply_arming"
+      await verifyRunnableQueueEmpty()
+      if (!settledWorker.stdin || exited(settledWorker)) throw new Error("parked_settled_worker_command_unavailable")
+      receiverArming = true
+      receiverCommands.write("arm-reviewed-multipart-receiver\n")
+      await waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ARMED")
+      settledWorker.stdin.write(`run-parked-settled-apply ${approved.workerTaskId}\n`)
+      await waitLine(settledWorker, "PARKED_SETTLED_APPLY_ARMED")
+      await verifyRunnableQueueEmpty()
+      await pollReviewed("parked_settled_apply_isolation_unconfirmed", async () => {
+        const [paused, workers] = await Promise.all([queue.isPaused(), queue.getWorkersCount()])
+        if (!paused || workers > 1) throw new Error("parked_settled_apply_isolation_unconfirmed")
+        return workers === 1 ? true : null
+      }, 10_000)
+
+      stage = "synthetic_request"
+      await queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 10_000)
+      await Promise.all([
+        waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED", 60_000),
+        waitLine(settledWorker, "REVIEWED_MULTIPART_CAPTURE bound", 60_000),
+        waitLine(settledWorker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED", 60_000),
+        waitLine(settledWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING", 60_000),
+      ])
+      const [pendingReceipt, started, attempts] = await Promise.all([
+        requestFixtureStats(),
+        testDb.applicationTask.count({ where: { id: applicationTaskId, userId, sessionId, fillTurnId, jobId,
+          workerTaskId: approved.workerTaskId, status: "filling", checkpoint: "submission_request_started" } }),
+        testDb.submissionAttempt.findMany({ where: { OR: [{ receiptId: approvalId }, { userId, jobId }] }, take: 2 }),
+      ])
+      if (pendingReceipt.reviewedReceiverRequestCount !== 1 || pendingReceipt.reviewedReceiverAcceptedCount !== 1
+        || pendingReceipt.reviewedReceiverReceiptCount !== 0 || started !== 1 || attempts.length !== 1
+        || attempts[0]?.receiptId !== approvalId || attempts[0].userId !== userId || attempts[0].jobId !== jobId
+        || attempts[0].constraintHash !== approved.constraintHash || attempts[0].artifactHash !== approved.artifactHash
+        || attempts[0].state !== "reserved") throw new Error("parked_settled_receiver_request_unconfirmed")
+      receiverCommands.write("release-reviewed-multipart-receipt\n")
+      await waitLine(settledWorker, "REVIEWED_MULTIPART_RECEIPT_VERIFIED")
+
+      stage = "settled_ack"
+      await assertParkedSettledFinal(fill, parked, approved, dispatchId, before)
+      const browserAfter = await requestFixtureStats()
+      if (browserAfter.reviewedReceiverRequestCount !== 1 || browserAfter.reviewedReceiverAcceptedCount !== 1
+        || browserAfter.reviewedReceiverReceiptCount !== 1 || browserAfter.reviewedSubmitCount !== browserBefore.reviewedSubmitCount
+        || browserAfter.submitCount !== browserBefore.submitCount || browserAfter.deniedBrowserWriteCount !== browserBefore.deniedBrowserWriteCount
+        || browserAfter.blocked.length !== 0 || !browserAfter.reviewedBrowserWritesSealed) {
+        throw new Error("parked_settled_synthetic_receipt_unconfirmed")
+      }
+      console.log("PARKED_SETTLED_FINAL_ACK_VERIFIED")
+    } catch (error: unknown) {
+      const detail = error instanceof Error && /^parked_settled_[a-z_]+$/.test(error.message) ? " " + error.message : ""
+      failure = new Error("parked_settled_fixture_failed " + stage + detail)
+    } finally {
+      let cleanupFailure: string | undefined
+      const cleanup = async (label: string, action: () => void | Promise<void>) => {
+        try { await action() } catch { cleanupFailure ??= label }
+      }
+      await cleanup("apply_pause", () => queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 10_000))
+      await cleanup("worker_join", async () => {
+        const child = worker
+        await stopFixture(child)
+        if (child) {
+          if (exited(child)) worker = undefined
+          if (child.exitCode !== 0) throw new Error("parked_settled_worker_join_unconfirmed")
+        }
+      })
+      await cleanup("roles", async () => {
+        if (worker && !exited(worker)) throw new Error("parked_settled_worker_still_running")
+        await roles?.close()
+      })
+      await cleanup("scope", async () => {
+        const scopes = reviewedScopes.slice(firstScope)
+        if (scopes.length > 1 || (worker && !exited(worker))) throw new Error("parked_settled_cleanup_scope_unconfirmed")
+        if (scopes[0]) await clearParkedSettledWork(queue, scopes[0], fill)
+      })
+      await cleanup("receiver", async () => {
+        if (!receiverArming) return
+        reviewedBrowserContained = false
+        await stopFixture(receiver)
+        if (receiver.exitCode !== 0) throw new Error("parked_settled_receiver_join_unconfirmed")
+        site = spawnFixture("site")
+        await waitLine(site, "FIXTURE_READY")
+      })
+      if (!cleanupFailure && !applyWasPaused) {
+        await cleanup("resume", () => queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 10_000))
+      }
+      if (cleanupFailure) {
+        const message = "parked_settled_cleanup_failed " + cleanupFailure
+        if (!failure) failure = new Error(message)
+        else console.error(message)
+      }
+    }
+    if (failure) throw failure
+  }, 300_000)
 
   it("requires the actual native multipart attachment before one protected submission and receipt", async ({ onTestFinished }) => {
     if (!reviewedBrowserContained) await witnessBrowserContainment()

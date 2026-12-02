@@ -1,0 +1,40 @@
+import { describe, expect, it } from "vitest"
+import { matchesParkedSettledApplyJob, matchesParkedSettledScope } from "./application-task-full-loop.parked-settled-fill.fixture-support.mjs"
+
+const expected = {
+  applicationTaskId: "application-task-a", userId: "full-loop-user-a", jobId: "job-a",
+  sessionId: "session-a", fillTurnId: "turn-a", receiptId: "approval-a",
+  constraintHash: "a".repeat(64), workerTaskId: "apply-submit-a",
+  submitPayload: {
+    operation: "submit", applicationTaskId: "application-task-a", userId: "full-loop-user-a", jobId: "job-a",
+    sessionId: "session-a", fillTurnId: "turn-a", receiptId: "approval-a", constraintHash: "a".repeat(64),
+    applyUrl: "https://boards.greenhouse.io/example-reviewed-native/jobs/1", personaId: "persona-a", resumePath: "/tmp/resume.pdf",
+  },
+}
+
+describe("parked settled Apply fixture scope", () => {
+  it("admits only the exact BullMQ job name, id, and durable payload", () => {
+    expect(matchesParkedSettledApplyJob({ id: expected.workerTaskId, name: "apply", data: expected.submitPayload }, expected)).toBe(true)
+    expect(matchesParkedSettledApplyJob({ id: "other", name: "apply", data: expected.submitPayload }, expected)).toBe(false)
+    expect(matchesParkedSettledApplyJob({ id: expected.workerTaskId, name: "fill", data: expected.submitPayload }, expected)).toBe(false)
+    for (const key of ["userId", "jobId", "applicationTaskId", "sessionId", "fillTurnId", "receiptId", "constraintHash"] as const) {
+      expect(matchesParkedSettledApplyJob({ id: expected.workerTaskId, name: "apply",
+        data: { ...expected.submitPayload, [key]: "foreign" } }, expected), key).toBe(false)
+    }
+    expect(matchesParkedSettledApplyJob({ id: expected.workerTaskId, name: "apply",
+      data: { ...expected.submitPayload, extra: true } }, expected)).toBe(false)
+  })
+
+  it("requires the real Apply processor scope to retain every approved identity field", () => {
+    const scope = { applicationTaskId: expected.applicationTaskId, userId: expected.userId, jobId: expected.jobId,
+      sessionId: expected.sessionId, fillTurnId: expected.fillTurnId, approvalId: expected.receiptId,
+      constraintHash: expected.constraintHash, workerTaskId: expected.workerTaskId, turnId: expected.fillTurnId,
+      executionId: "execution-a" }
+    expect(matchesParkedSettledScope(scope, expected)).toBe(true)
+    for (const key of ["applicationTaskId", "userId", "jobId", "sessionId", "fillTurnId", "approvalId", "constraintHash", "workerTaskId", "turnId"] as const) {
+      expect(matchesParkedSettledScope({ ...scope, [key]: "foreign" }, expected), key).toBe(false)
+    }
+    expect(matchesParkedSettledScope({ ...scope, executionId: "" }, expected)).toBe(false)
+    expect(matchesParkedSettledScope({ ...scope, unexpected: true }, expected)).toBe(false)
+  })
+})
