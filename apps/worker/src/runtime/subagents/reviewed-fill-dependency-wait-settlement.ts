@@ -6,7 +6,6 @@ import { readReviewedFillDependencyResult, reviewedFillDependencyWaitReceipt, ty
 import { matchesApprovedFillReceiptLineage } from "../turns/approved-fill-receipt-lineage.js"
 import { parseArchivedWaitReference } from "../turns/durable-wait-control.js"
 import { parseWaitRequest } from "../turns/turn-execution-wait.js"
-import { isDurableWaitId } from "../tools/redaction.js"
 import { protocolScope } from "../approval/types.js"
 import { buildDurableWaitOutcome } from "./durable-wait-consumer.js"
 import { readDurableWaitSnapshot, revalidateDurableWaitDependencies } from "./durable-wait-dependency-revalidation.js"
@@ -46,7 +45,7 @@ export async function lockReviewedFillDependencyPark(client: PoolClient, scope: 
       AND "interruptRequestedAt" IS NULL AND "completedAt" IS NULL AND "closedAt" IS NULL AND "failureReason" IS NULL
       AND "leaseOwner" IS NULL AND "leaseExpiresAt" IS NULL AND "nextAttemptAt" IS NULL FOR UPDATE`, [rootTaskId, sessionId, turnId])
   const result = root.rows[0], dependency = readReviewedFillDependencyResult(result?.result)
-  if (root.rows.length !== 1 || result?.id !== rootTaskId || !dependency || !isDurableWaitId(dependency.waitId)) return null
+  if (root.rows.length !== 1 || result?.id !== rootTaskId || !dependency) return null
   const park = { ...scope, dependency, sourceTurnId: selection.sourceTurnId, turnRevision: current.revision }
   return (finishedAt: Date) => settle(client, park, finishedAt)
 }

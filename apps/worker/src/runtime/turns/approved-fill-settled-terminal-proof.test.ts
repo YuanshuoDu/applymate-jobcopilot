@@ -106,7 +106,7 @@ function fixture(options: { events?: Record<string, unknown>[]; approval?: Retur
     if (sql.includes("FROM \"sub_agent_tasks\" AS root")) return { rows: [root] }
     const dependency = options.dependency
     if (sql.includes('FROM "agent_wait_conditions"')) return { rows: dependency?.consumed ? [
-      { id: "original-dependency", userId: lease.userId, sessionId: lease.sessionId, consumedAt: times.decided },
+      { id: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a", userId: lease.userId, sessionId: lease.sessionId, consumedAt: times.decided },
     ] : [] }
     if (sql.includes('FROM "sub_agent_tasks" AS filler')) return { rows: [{ id: ids.fillerTaskId, attemptCount: dependency?.fillerAttemptCount,
       taskType: "application_fill_for_review", status: "completed", completedAt: times.decided, leaseOwner: null, leaseExpiresAt: null,
@@ -115,7 +115,7 @@ function fixture(options: { events?: Record<string, unknown>[]; approval?: Retur
     if (sql.includes("FROM \"application_task_events\"")) {
       if (params?.[1] === "reviewed_fill_dependency_wait_consumed") return { rows: dependency ? [{
         ...reviewedFillDependencyWaitReceipt({ ...ids, userId: lease.userId, sessionId: lease.sessionId, fillTurnId: lease.turnId },
-          { waitId: "original-dependency", stepCount: 2, toolCallCount: 1, fillerTaskId: ids.fillerTaskId,
+          { waitId: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a", stepCount: 2, toolCallCount: 1, fillerTaskId: ids.fillerTaskId,
             fillerAttemptCount: dependency.fillerAttemptCount, waitStepId: "wait-step", waitToolCallId: "wait-call" }, times.decided),
         createdAt: times.decided,
       }] : [] }
@@ -154,7 +154,7 @@ describe("approved Fill settled terminal proof", () => {
 
   it("does not use a dependency Root and the submitted result as proof of the dependency closure", async () => {
     const root = { status: "waiting", leaseOwner: null, leaseExpiresAt: null, result: {
-      status: "waiting_for_dependency", stepCount: 2, toolCallCount: 1, finalItemId: null, waitId: "original-dependency",
+      status: "waiting_for_dependency", stepCount: 2, toolCallCount: 1, finalItemId: null, waitId: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a",
     } }
     const test = fixture({ root })
     await expect(test.read()).resolves.toBeNull()
@@ -162,7 +162,7 @@ describe("approved Fill settled terminal proof", () => {
   })
 
   it("proves the same dependency before and after the original Root rebind", async () => {
-    const result = { status: "waiting_for_dependency", stepCount: 2, toolCallCount: 1, finalItemId: null, waitId: "original-dependency" }
+    const result = { status: "waiting_for_dependency", stepCount: 2, toolCallCount: 1, finalItemId: null, waitId: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a" }
     const dependency = { consumed: true, fillerAttemptCount: 2 }
     const parked = fixture({ root: { status: "waiting", leaseOwner: null, leaseExpiresAt: null, result }, dependency })
     await expect(parked.read(parkedSettledFillProof)).resolves.toMatchObject({ fillerTaskId: ids.fillerTaskId, terminalEventId: "event-terminal" })

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import type { PoolClient } from "pg"
+import { isDurableWaitId } from "../runtime/tools/redaction.js"
 
 type Row = Record<string, unknown>
 type Client = Pick<PoolClient, "query">
@@ -27,7 +28,7 @@ function isId(value: unknown): value is string {
 export function readReviewedFillDependencyResult(value: unknown): ReviewedFillDependencyResult | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null
   const { waitId, stepCount, toolCallCount } = value as Row
-  if (!isId(waitId) || !isCount(stepCount) || !isCount(toolCallCount)
+  if (!isDurableWaitId(waitId) || !isCount(stepCount) || !isCount(toolCallCount)
     || !isDeepStrictEqual(value, { status: "waiting_for_dependency", waitId, stepCount, toolCallCount, finalItemId: null })) return null
   return { waitId, stepCount, toolCallCount }
 }

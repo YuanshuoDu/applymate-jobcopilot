@@ -4,7 +4,7 @@ import { readSettledApprovedFillDependencyPark, reviewedFillDependencyWaitReceip
 
 const identity = { userId: "owner", sessionId: "session", fillTurnId: "fill", rootTaskId: "root",
   applicationTaskId: "application", jobId: "job", approvalId: "application-fill:application:fill" }
-const dependency = { waitId: "wait-original", stepCount: 2, toolCallCount: 2 }
+const dependency = { waitId: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a", stepCount: 2, toolCallCount: 2 }
 const root = { ...dependency, status: "waiting_for_dependency", finalItemId: null }
 const proof = { ...dependency, fillerTaskId: "filler", fillerAttemptCount: 2, waitStepId: "step", waitToolCallId: "wait-call" }
 const usedAt = new Date("2026-12-01T10:00:00.001Z")
@@ -28,10 +28,10 @@ describe("private dependency-parked Fill evidence", () => {
     await expect(test.read()).resolves.toEqual(proof)
     const [[receiptSql, receiptValues], [waitSql, waitValues], [fillerSql, fillerValues]] = test.query.mock.calls
     expect(receiptSql).toContain("LIMIT 2")
-    expect(receiptValues).toEqual(["application", receipt.type, receipt.id, "fill", "wait-original"])
+    expect(receiptValues).toEqual(["application", receipt.type, receipt.id, "fill", dependency.waitId])
     expect(waitSql).toContain('SELECT "id","userId","sessionId","consumedAt"')
     expect(waitSql).not.toContain('"targetTaskIds"')
-    expect(waitValues).toEqual(["owner", "session", "wait-original"])
+    expect(waitValues).toEqual(["owner", "session", dependency.waitId])
     expect(fillerSql).toContain("'turn.interrupt.requested','turn.interrupted'")
     expect(fillerSql).toContain("':event:tool-finished:'")
     expect(fillerSql).toContain('child."status" NOT IN')
@@ -39,7 +39,7 @@ describe("private dependency-parked Fill evidence", () => {
     expect(receipt.data).toMatchObject({ reason: "submit_application_approval", targetTaskIds: ["filler"], matchedTaskIds: ["filler"] })
   })
 
-  it.each([{ ...root, waitId: "" }, { ...root, stepCount: "2" }, { ...root, finalItemId: "other" },
+  it.each([{ ...root, waitId: "" }, { ...root, waitId: "wait-original" }, { ...root, stepCount: "2" }, { ...root, finalItemId: "other" },
     { ...root, status: "waiting_for_approval" }, { ...root, extra: true }, null])("refuses a malformed Root result before querying", async result => {
     const test = fixture()
     await expect(test.read(result)).resolves.toBeNull()
@@ -53,7 +53,7 @@ describe("private dependency-parked Fill evidence", () => {
     { receipts: [{ ...receipt, data: { ...receipt.data, matchedTaskIds: ["filler", "other"] } }] },
     { receipts: [{ ...receipt, data: { ...receipt.data, consumedAt: new Date(0).toISOString() } }] },
     { waits: [] }, { waits: [{ ...wait, userId: "other" }] }, { waits: [{ ...wait, consumedAt: null }] },
-    { waits: [{ ...wait, consumedAt: new Date(0) }] }, { waits: [wait, { ...wait, id: "open-other", consumedAt: null }] },
+    { waits: [{ ...wait, consumedAt: new Date(0) }] }, { waits: [wait, { ...wait, id: "wait-12345678-1234-4234-8234-123456789abc", consumedAt: null }] },
     { fillers: [] }, { fillers: [filler, { ...filler, id: "other" }] }, { fillers: [{ ...filler, attemptCount: 3 }] },
     { fillers: [{ ...filler, status: "failed" }] }, { fillers: [{ ...filler, interruptRequestedAt: usedAt }] },
   ])("rejects incomplete or drifted evidence", async evidence => {

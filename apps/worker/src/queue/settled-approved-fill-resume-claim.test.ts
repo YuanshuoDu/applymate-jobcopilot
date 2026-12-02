@@ -68,10 +68,10 @@ function fixture(options: { noSession?: boolean; noRoot?: boolean; turn?: Record
     if (sql.includes('FROM "agent_items"')) return { rows: [{ id: "tool", stepId: "step-a", type: "tool_call", status: "completed" }] }
     const dependency = options.dependency
     if (sql.includes('FROM "application_task_events"')) return { rows: dependency ? [{ ...reviewedFillDependencyWaitReceipt(payload,
-      { ...dependency, waitId: "original-dependency", waitStepId: "step-b", waitToolCallId: "tool", fillerTaskId: "filler", fillerAttemptCount: 2 },
+      { ...dependency, waitId: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a", waitStepId: "step-b", waitToolCallId: "tool", fillerTaskId: "filler", fillerAttemptCount: 2 },
       decidedAt), createdAt: decidedAt }] : [] }
     if (sql.includes('FROM "agent_wait_conditions"')) return { rows: dependency ? [
-      { id: "original-dependency", sessionId: "session", userId: "owner", consumedAt: decidedAt },
+      { id: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a", sessionId: "session", userId: "owner", consumedAt: decidedAt },
     ] : [] }
     if (sql.includes('FROM "sub_agent_tasks" AS filler')) return { rows: dependency ? [{ id: "filler", attemptCount: 2,
       taskType: "application_fill_for_review", status: "completed", completedAt: decidedAt, leaseOwner: null, leaseExpiresAt: null,
@@ -123,13 +123,13 @@ describe("parked settled Fill claim", () => {
 
   it("does not lease a dependency Root from its result and the exact approval alone", async () => {
     const test = fixture({ rootStatus: "waiting", rootResult: { ...waitingResult,
-      status: "waiting_for_dependency", waitId: "original-dependency" } })
+      status: "waiting_for_dependency", waitId: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a" } })
     await expect(test.claim()).resolves.toBeNull()
     expect(test.query.mock.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
   })
 
   it("leases the original dependency-parked Root only once its exact consumed Wait matches recovered accounting", async () => {
-    const rootResult = { ...waitingResult, status: "waiting_for_dependency", waitId: "original-dependency" }
+    const rootResult = { ...waitingResult, status: "waiting_for_dependency", waitId: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a" }
     const test = fixture({ rootStatus: "waiting", rootResult, dependency: { stepCount: 2, toolCallCount: 1 } })
     await expect(test.claim()).resolves.toMatchObject({ lease: { turnId: "fill" }, accounting: { stepCount: 2, toolCallCount: 1 } })
     expect(test.query.mock.calls.at(-1)?.[0]).toContain('UPDATE "agent_turns" AS turn')
