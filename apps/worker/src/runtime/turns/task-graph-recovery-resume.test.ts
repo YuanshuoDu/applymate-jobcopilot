@@ -9,6 +9,26 @@ const lead = "TaskGraph required evidence is missing, invalid, failed, or unreso
 const detail = "nodeOrdinal=1 criterionOrdinal=1 status=failed reasonCode=criterion_not_met repair=missing"
 
 describe("TaskGraph recovery resume proof", () => {
+  it("accepts a single verified missing receipt in the private resume", () => {
+    expect(createTaskGraphRecoveryResume({ scope, progress, deniedOrdinal: 0,
+      feedback: lead + " issue=repair_receipt " + detail })).toBeTypeOf("function")
+  })
+
+  it.each([
+    detail + " " + detail.replace("criterionOrdinal=1", "criterionOrdinal=2"),
+    detail + " (1 feedback items omitted; inspect TaskGraph before retrying.)",
+    detail.replace("repair=missing", "repair=invalid_receipt"),
+    detail.replace("repair=missing", "repair=invalid_report"),
+    detail.replace("repair=missing", "repair=missing_receipt"),
+    detail.replace("repair=missing", "repair=pending"),
+    detail.replace("repair=missing", "repair=rejected"),
+    detail.replace(" status=failed", " status=unverified"),
+    detail.replace(" criterionOrdinal=1", ""),
+  ])("omits a nonqualifying or overbroad persisted receipt", facts => {
+    expect(createTaskGraphRecoveryResume({ scope, progress, deniedOrdinal: 0,
+      feedback: lead + " issue=repair_receipt " + facts })).toBeUndefined()
+  })
+
   it.each([
     lead,
     lead + " issue=verification_report",

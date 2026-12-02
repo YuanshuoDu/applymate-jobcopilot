@@ -154,7 +154,12 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
         }
       }
       const unresolved = [...original.unresolved].filter(id => counts.get(id) !== 1)
-      if (unresolved.length) return deny("repair_receipt", [...(repairDetails.length ? [] : reportFeedback(target, original, nodes, "missing")), ...repairDetails])
+      if (unresolved.length) {
+        if (repairDetails.length) return deny("repair_receipt", repairDetails)
+        const repairState = unresolved.some(id => counts.has(id)) ? "invalid_receipt" : "missing"
+        const remaining = { ...original, criteria: original.criteria.filter(item => unresolved.includes(item.criterionId)) }
+        return deny("repair_receipt", reportFeedback(target, remaining, nodes, repairState))
+      }
       if (original.unresolved.size) {
         resolvedRepairTaskIds.add(target.taskId)
         resolvedTargetCriteria.set(target.taskId, new Set(original.unresolved))

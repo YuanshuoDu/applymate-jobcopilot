@@ -38,7 +38,12 @@ export function createTaskGraphRecoveryResume(input: Readonly<{
   }, "resume", tagged)
   const summary = currentTaskGraphRepairRecovery(system, revision)
   const seed = system[0]
-  if (typeof seed?.content !== "string" || summary?.issue !== "verification_report" || summary.details.length === 0) return undefined
+  if (typeof seed?.content !== "string" || !summary?.details.length) return undefined
+  const [detail] = summary.details
+  // Older markers can list resolved criteria too. Restore only a single explicit missing receipt.
+  const missingReceipt = summary.issue === "repair_receipt" && !summary.omitted && summary.details.length === 1
+    && detail?.status === "failed" && detail.criterionOrdinal !== undefined && detail.repairState === "missing"
+  if (summary.issue !== "verification_report" && !missingReceipt) return undefined
 
   const marker: ContextBlock = {
     id: "system:" + seed.id, layer: "system", role: "instruction", trust: "system", source: "harness", content: seed.content,
@@ -55,7 +60,7 @@ export function createTaskGraphRecoveryResume(input: Readonly<{
       || context.inputThroughSequence !== expected.inputThroughSequence) return null
 
     // Only the rendered advice enters the request. The stored denial and its marker stay private.
-    const guidance = buildTaskGraphRecoveryInstruction({ ...context, blocks: [...context.blocks, marker] }, tools, scope.rootTaskId)
+    const guidance = buildTaskGraphRecoveryInstruction({ ...context, blocks: [...context.blocks, marker] }, tools, scope.rootTaskId, missingReceipt)
     if (!guidance) return null
 
     let current: TaskGraphDenialCheckpoint | null
