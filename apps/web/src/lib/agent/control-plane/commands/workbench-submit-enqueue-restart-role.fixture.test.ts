@@ -66,7 +66,11 @@ describe("protected Workbench restart role bounds", () => {
     const { web } = workbenchRestartRoleGrants(scope)
     expect(web.filter(grant => grant.lockOnly).map(grant => [grant.table, grant.update]))
       .toEqual([["agent_sessions", ["id"]], ["agent_turns", ["id"]], ["agent_approvals", ["id"]]])
-    expect(web.filter(grant => grant.insert).map(grant => grant.table)).toEqual(["application_task_events", "agent_outbox", "Activity"])
+    expect(web.filter(grant => grant.insert).map(grant => [grant.table, grant.insert])).toEqual([
+      ["application_task_events", ["id", "taskId", "type", "actor", "body", "data", "createdAt"]],
+      ["agent_outbox", ["id", "aggregateId", "idempotencyKey", "topic", "payload", "attemptCount", "createdAt"]],
+      ["Activity", ["id", "userId", "jobId", "type", "text", "color", "createdAt"]],
+    ])
     expect(web.find(grant => grant.table === "agent_outbox")).toMatchObject({ update: ["publishedAt"] })
     expect(() => workbenchRestartRoleGrants({ ...scope, approvalId: "invalid'scope" })).toThrow()
     expect(() => workbenchRestartRoleGrants({ ...scope, userId: "owner:wrong" })).toThrow()
