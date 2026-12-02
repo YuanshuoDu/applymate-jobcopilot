@@ -1,0 +1,53 @@
+import { Prisma } from "@prisma/client"
+import { describe, expect, it } from "vitest"
+
+import { artifactReadColumns } from "../../approval/workbench-submit-enqueue-role.fixture"
+import { assertWorkbenchRestartRoleTarget, workbenchRestartRoleGrants } from "./workbench-submit-enqueue-restart-role.fixture"
+
+const target = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+const env = { CI: "true", DATABASE_URL: target, AGENT_RUNTIME_PG_TEST_URL: target, AGENT_RUNTIME_PG_TEST_REQUIRED: "true",
+  AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true", APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED: "true" }
+const scope = { userId: "owner", sessionId: "session", jobId: "job", applicationTaskId: "task", approvalId: "approval:fill:turn" }
+
+describe("protected Workbench restart role bounds", () => {
+  it("requires the exact pre-existing disposable Linux runner", () => {
+    expect(() => assertWorkbenchRestartRoleTarget(target, env, "linux")).not.toThrow()
+    expect(() => assertWorkbenchRestartRoleTarget(target, env, "win32")).toThrow()
+    expect(() => assertWorkbenchRestartRoleTarget(target, { ...env, APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED: "false" }, "linux")).toThrow()
+    expect(() => assertWorkbenchRestartRoleTarget(target, { ...env, DATABASE_URL: target + "_other" }, "linux")).toThrow()
+  })
+
+  it("uses the material-only column grants and keeps the publisher read-only", () => {
+    const { web, publisher } = workbenchRestartRoleGrants(scope)
+    for (const [table, select] of Object.entries(artifactReadColumns)) {
+      expect(web.find(grant => grant.table === table)).toMatchObject({ select })
+      expect(web.find(grant => grant.table === table)?.predicate).toContain("'owner'")
+    }
+    expect(publisher.map(grant => grant.table)).toEqual(["agent_sessions", "agent_outbox"])
+    expect(publisher.every(grant => !grant.update && !grant.insert)).toBe(true)
+    expect(publisher[1]?.predicate).toContain("application.submit.enqueue-handoff.v1")
+    expect(publisher[1]?.predicate).not.toContain("application.submit.dispatch")
+  })
+
+  it("targets only physical columns from the migrated Prisma schema", () => {
+    const { web, publisher } = workbenchRestartRoleGrants(scope)
+    for (const grant of [...web, ...publisher]) {
+      const model = Prisma.dmmf.datamodel.models.find(model => (model.dbName ?? model.name) === grant.table)
+      expect(model, grant.table).toBeDefined()
+      const fields = model?.fields.filter(field => field.kind !== "object").map(field => field.dbName ?? field.name)
+      expect(fields, grant.table).toEqual(expect.arrayContaining([
+        ...(grant.select === true ? [] : grant.select), ...(grant.insert ?? []), ...(grant.update ?? []),
+      ]))
+    }
+  })
+
+  it("allows only scoped lock and mutation operations needed by the actual writer", () => {
+    const { web } = workbenchRestartRoleGrants(scope)
+    expect(web.filter(grant => grant.lockOnly).map(grant => [grant.table, grant.update]))
+      .toEqual([["agent_sessions", ["id"]], ["agent_turns", ["id"]], ["agent_approvals", ["id"]]])
+    expect(web.filter(grant => grant.insert).map(grant => grant.table)).toEqual(["application_task_events", "agent_outbox", "Activity"])
+    expect(web.find(grant => grant.table === "agent_outbox")).toMatchObject({ update: ["publishedAt"] })
+    expect(() => workbenchRestartRoleGrants({ ...scope, approvalId: "invalid'scope" })).toThrow()
+    expect(() => workbenchRestartRoleGrants({ ...scope, userId: "owner:wrong" })).toThrow()
+  })
+})
