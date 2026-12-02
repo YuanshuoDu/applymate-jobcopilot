@@ -79,8 +79,9 @@ export function ObjectiveTailorFinalOutcomes({ content, lang, sessionId, sourceT
   const status = requestState?.identity === identity ? requestState.status : null
   const v2Sidecar = sidecar.schemaVersion === OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA ? sidecar : undefined
   const sourceCounts = v2Sidecar?.sourceCounts
+  // The report reader validates persisted navigation IDs, including longer canonical final Item IDs.
   const journeyReport = manifest && (!v2Sidecar || v2Sidecar.graphRevision === manifest.graphRevision)
-    && safeId(sessionId) && safeId(finalItemId)
+    && typeof sessionId === 'string' && typeof finalItemId === 'string'
     ? <ObjectiveJourneyReport sessionId={sessionId} finalItemId={finalItemId} graphRevision={manifest.graphRevision}
       sourceCounts={sourceCounts} slots={sidecar.slots.map(slot => ({ ordinal: slot.ordinal, tailoringStatus: slot.status }))}
       lang={lang} enabled={expanded} />
