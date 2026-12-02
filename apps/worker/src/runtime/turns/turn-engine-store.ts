@@ -13,6 +13,9 @@ import { commitTurnNoProgress } from "./turn-engine-no-progress-terminalization.
 import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
 import { updateItemWithJobSourceProofWithClient } from "../tools/job-source-proof-repo.js"
 import { admitCommittedAgendaModelStart, admitPreAgendaStep } from "../canonical-turn-agenda-resume.js"
+import { committedAgendaRetirement, retireCommittedAgendaStep, type AgendaStepRetirement } from "./turn-committed-agenda-supersession.js"
+import { admitAgendaSuccessorModelStart, appendAgendaSuccessorStart, lockNextAgendaSuccessor } from "./turn-execution-agenda-supersession.js"
+import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
 function json(value: RepositoryJsonValue): string { return JSON.stringify(value) }
 function sameJson(left: unknown, right: unknown): boolean { return JSON.stringify(toRepositoryJson(left)) === JSON.stringify(toRepositoryJson(right)) }
 function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: number, sessionParameter: number, allowWaiting = false): { sql: string; values: unknown[] } {
@@ -42,32 +45,44 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
     async startStep(input): Promise<TurnEngineStep> {
       const actualAttempt = input.owner.kind === "task" ? input.owner.attemptCount : 1
       if (input.attempt !== actualAttempt) throw conflict(`step ${input.stepId} attempt`)
-      const client = await pool.connect(); let committed = false
+      const client = await pool.connect(); let committed = false, successorCommitPending = false
       try {
         await client.query("BEGIN")
         await client.query("SELECT set_config($1, $2, true)", ["app.user_id", input.owner.userId])
         const reuse = input.preAgendaStep
-        let reopened: (() => void) | undefined
+        let reopened: (() => void) | undefined, priorRetirement: AgendaStepRetirement | undefined
         if (reuse) {
           if (input.stepId !== reuse.stepId || input.ordinal !== reuse.ordinal || input.attempt !== reuse.attempt
             || input.inputThroughSequence !== reuse.inputThroughSequence || !sameJson(input.consumedInputIds, reuse.consumedInputIds)) throw conflict("pre-agenda Step proof")
           const admission = await admitPreAgendaStep(client, reuse, input.owner, input.modelProfileSnapshot)
           if (!admission) throw conflict("pre-agenda Step proof")
+          if (admission.supersede) {
+            const receipt = await retireCommittedAgendaStep(client, { ...admission.supersede, owner: input.owner,
+              append: async event => (await appendTurnEngineEventBatch(pool, [event], client))[0]! })
+            await client.query("COMMIT"); committed = true
+            throw committedAgendaRetirement(receipt)
+          }
           reopened = admission.afterCommit
+          priorRetirement = admission.priorRetirement
         } else {
-          if (!await lockOpenSession(client, input.owner) || !await lockOwnedTurn(client, input.owner)) throw conflict(`step ${input.stepId}`)
-          await assertSessionWorkAdmission(client, input.owner)
+          if (input.afterAgendaRetirement) await lockNextAgendaSuccessor(client, input.owner, input.afterAgendaRetirement, input.inputThroughSequence)
+          else {
+            if (!await lockOpenSession(client, input.owner) || !await lockOwnedTurn(client, input.owner)) throw conflict(`step ${input.stepId}`)
+            await assertSessionWorkAdmission(client, input.owner)
+          }
         }
         const existing = await client.query<Row>(`SELECT "id", "ordinal", "taskId", "attempt", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot"
           FROM "agent_steps" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 FOR UPDATE`, [input.stepId, input.owner.sessionId, input.owner.turnId])
         if (existing.rows[0]) {
+          if (input.afterAgendaRetirement) throw conflict("supersession successor already exists")
           const row = existing.rows[0]
           if (row.taskId !== input.owner.taskId || Number(row.attempt) !== input.attempt || String(row.inputThroughSequence) !== input.inputThroughSequence.toString()
             || (reuse && Number(row.ordinal) !== reuse.ordinal)
             || !sameJson(row.consumedInputIds, input.consumedInputIds) || !sameJson(row.modelProfileSnapshot, input.modelProfileSnapshot)) throw conflict(`step ${input.stepId} identity`)
           await client.query("COMMIT"); committed = true
           reopened?.()
-          return { id: String(row.id), ordinal: Number(row.ordinal) }
+          return { id: String(row.id), ordinal: Number(row.ordinal), ...(priorRetirement && reuse ? {
+            agendaSuccessor: { stepId: reuse.stepId, startEventId: reuse.startEventId, retirement: priorRetirement } } : {}) }
         }
         if (reuse) throw conflict("pre-agenda Step missing")
         await enforceRootStepAndUsageBudgets(client, input.owner)
@@ -77,9 +92,18 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
           ("id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot", "startedAt")
           VALUES ($1, $2, $3, $4, $5, $6, 'streaming', $7, $8::jsonb, $9::jsonb, $10) RETURNING "id"`, [input.stepId, input.owner.sessionId, input.owner.turnId, input.owner.taskId, ordinal, input.attempt, input.inputThroughSequence.toString(), json([...input.consumedInputIds]), json(input.modelProfileSnapshot), input.now])
         if (!result.rows[0]) throw conflict(`step ${input.stepId}`)
+        const agendaSuccessor = input.afterAgendaRetirement && await appendAgendaSuccessorStart({
+          owner: input.owner, stepId: result.rows[0].id, ordinal, retirement: input.afterAgendaRetirement,
+          append: async event => (await appendTurnEngineEventBatch(pool, [event], client))[0]!,
+        })
+        successorCommitPending = !!agendaSuccessor
         await client.query("COMMIT"); committed = true
-        return { id: result.rows[0].id, ordinal }
-      } catch (error: unknown) { if (!committed) await client.query("ROLLBACK").catch(() => undefined); throw error }
+        return { id: result.rows[0].id, ordinal, ...(agendaSuccessor ? { agendaSuccessor } : {}) }
+      } catch (error: unknown) {
+        if (!committed) await client.query("ROLLBACK").catch(() => undefined)
+        if (successorCommitPending && !committed) throw new TurnStateRefreshRetryError()
+        throw error
+      }
       finally { client.release() }
     },
     async updateStep(input): Promise<void> {
@@ -198,10 +222,16 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
     },
     async appendEvent(input, proof): Promise<{ id: string }> {
       if (!proof) return (await appendTurnEngineEventBatch(pool, [input]))[0]!
-      return tenantTransaction(pool, input.owner.userId, async client => {
-        await admitCommittedAgendaModelStart(client, proof, input)
-        return (await appendTurnEngineEventBatch(pool, [input], client))[0]!
-      })
+      let closingAgenda = false
+      const result = await tenantTransaction(pool, input.owner.userId, async client => {
+        const append = async (event: typeof input) => (await appendTurnEngineEventBatch(pool, [event], client))[0]!
+        const supersede = "retirement" in proof ? await admitAgendaSuccessorModelStart(client, proof, input)
+          : await admitCommittedAgendaModelStart(client, proof, input)
+        closingAgenda = supersede !== null
+        return supersede ? { retired: await retireCommittedAgendaStep(client, { ...supersede, owner: input.owner, append }) } : { admitted: await append(input) }
+      }).catch((error: unknown) => { throw closingAgenda ? new TurnStateRefreshRetryError() : error })
+      if (result.retired) throw committedAgendaRetirement(result.retired)
+      return result.admitted
     },
     async appendEvents(inputs): Promise<readonly { id: string }[]> { return appendTurnEngineEventBatch(pool, inputs) },
     async recordFinalResponse(input) {

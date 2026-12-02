@@ -2,7 +2,7 @@ import { TurnLeaseError, type TurnLease } from "./lease.js"
 import { executionOwnerFence } from "../execution-owner.js"
 import { runTurnExecutionLoop } from "./turn-execution-loop.js"
 import type { TurnExecutionIdentity, TurnExecutionOptions, TurnExecutionStore } from "./turn-execution-types.js"
-import type { TurnEngineOptions, TurnEngineResult } from "./turn-engine-types.js"
+import type { TurnEngineOptions, TurnEngineResult, TurnEngineStep } from "./turn-engine-types.js"
 
 /** Root compatibility wrapper. The shared loop is deliberately lease-free. */
 export class TurnEngine {
@@ -27,8 +27,13 @@ export class TurnEngine {
 }
 
 function bindStore(store: TurnEngineOptions["store"], proof: NonNullable<TurnEngineOptions["resume"]>["preAgendaStep"]): TurnExecutionStore {
+  let successor: TurnEngineStep["agendaSuccessor"]
   return {
-    startStep: (input) => store.startStep({ ...withoutIdentity(input), owner: input.identity }),
+    startStep: async (input) => {
+      const step = await store.startStep({ ...withoutIdentity(input), owner: input.identity })
+      successor = step.agendaSuccessor
+      return step
+    },
     updateStep: (input) => store.updateStep({ ...withoutIdentity(input), owner: input.identity }),
     completeNativeSemanticRejectionStep: store.completeNativeSemanticRejectionStep ? input => {
       const { executionIdentity, ...receipt } = input
@@ -56,8 +61,9 @@ function bindStore(store: TurnEngineOptions["store"], proof: NonNullable<TurnEng
     updateItem: (input) => store.updateItem({ ...withoutIdentity(input), owner: input.identity }),
     appendEvent: (input) => {
       const event = { ...withoutIdentity(input), owner: input.identity }
-      return proof?.committedAgenda && input.type === "model.started" && input.correlationId === proof.stepId
-        ? store.appendEvent(event, proof) : store.appendEvent(event)
+      if (input.type !== "model.started") return store.appendEvent(event)
+      if (successor && input.correlationId === successor.stepId) return store.appendEvent(event, successor)
+      return proof?.committedAgenda && input.correlationId === proof.stepId ? store.appendEvent(event, proof) : store.appendEvent(event)
     },
     appendEvents: store.appendEvents ? (inputs) => store.appendEvents!(inputs.map(input => ({ ...withoutIdentity(input), owner: input.identity }))) : undefined,
     recordFinalResponse: store.recordFinalResponse ? (input) => {
@@ -83,7 +89,7 @@ function bindContextBuilder(options: TurnEngineOptions, identity: TurnExecutionI
       rootInputId,
       rootContextInputId,
       taskId,
-      ...(stepId === options.resume?.preAgendaStep?.stepId ? { mode: "retry" as const } : {}),
+      ...(stepId === options.resume?.preAgendaStep?.stepId && !options.resume?.preAgendaStep?.pendingSuccessorSteer ? { mode: "retry" as const } : {}),
       lease: { ownerId: options.lease.ownerId, leaseVersion: options.lease.leaseVersion, now },
       now,
       steeringMarkerContext,

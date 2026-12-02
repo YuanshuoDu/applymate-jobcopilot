@@ -11,6 +11,7 @@ import { executionId, type TurnExecutionOptions, type TurnExecutionStore } from 
 import type { TurnBudgetLimits, TurnUsage } from "../budget.js"
 import type { StepContext } from "../context/step-context-builder.js"
 import type { PreAgendaStepResume } from "../canonical-turn-agenda-resume.js"
+import { readCommittedAgendaRetirement } from "./turn-committed-agenda-supersession.js"
 import { toRepositoryJson, TurnEngineError } from "./turn-engine-output.js"
 
 export function turnErrorCode(error: unknown): string {
@@ -118,22 +119,33 @@ export function updateExecutionStep(options: TurnExecutionOptions, input: Omit<P
 
 export async function reopenPreAgendaStep(options: TurnExecutionOptions, signal: AbortSignal, now: () => Date) {
   const { identity, resume } = options, proof = resume?.preAgendaStep
-  if (!resume || !proof) return undefined
+  if (!resume || (!proof && !resume.retiredAgenda)) return undefined
   if (identity.kind !== "turn" || identity.taskId !== identity.rootTaskId || options.scope.userId !== identity.userId
-    || options.toolCallRecovery?.length || options.recoveredWaitControl || options.recoveredFinalCandidate !== undefined
-    || resume.inputThroughSequence !== proof.inputThroughSequence || !sameInputIds(resume.consumedInputIds, proof.consumedInputIds)
-    || resume.nextOrdinal <= proof.ordinal) throw new TurnEngineError("persistence_conflict", "Pre-agenda Step recovery is inconsistent")
+    || options.toolCallRecovery?.length || options.recoveredWaitControl || options.recoveredFinalCandidate !== undefined) {
+    throw new TurnEngineError("persistence_conflict", "Pre-agenda Step recovery is inconsistent")
+  }
   assertExecutionAlive(options, signal)
-  const step = await options.store.startStep({ identity, preAgendaStep: proof, stepId: proof.stepId, ordinal: proof.ordinal,
-    attempt: proof.attempt, inputThroughSequence: proof.inputThroughSequence, consumedInputIds: proof.consumedInputIds,
-    modelProfileSnapshot: toRepositoryJson(options.model.profile), now: now() })
-  if (step.id !== proof.stepId || step.ordinal !== proof.ordinal) throw new TurnEngineError("persistence_conflict", "Pre-agenda Step was replaced")
-  return { proof, step }
+  if (!proof) return { retirement: resume.retiredAgenda! }
+  if (resume.inputThroughSequence !== proof.inputThroughSequence || !sameInputIds(resume.consumedInputIds, proof.consumedInputIds)
+    || resume.nextOrdinal <= proof.ordinal) throw new TurnEngineError("persistence_conflict", "Pre-agenda Step recovery is inconsistent")
+  try {
+    const step = await options.store.startStep({ identity, preAgendaStep: proof, stepId: proof.stepId, ordinal: proof.ordinal,
+      attempt: proof.attempt, inputThroughSequence: proof.inputThroughSequence, consumedInputIds: proof.consumedInputIds,
+      modelProfileSnapshot: toRepositoryJson(options.model.profile), now: now() })
+    if (step.id !== proof.stepId || step.ordinal !== proof.ordinal) throw new TurnEngineError("persistence_conflict", "Pre-agenda Step was replaced")
+    return { proof, step }
+  } catch (error: unknown) {
+    const retirement = readCommittedAgendaRetirement(error)
+    if (retirement?.stepId === proof.stepId && retirement.agendaEventId === proof.committedAgenda?.eventId) return { retirement }
+    throw error
+  }
 }
 
 export function assertPreAgendaContext(context: StepContext, proof: PreAgendaStepResume, identity: TurnExecutionOptions["identity"]): void {
-  if (context.stepId !== proof.stepId || context.sessionId !== identity.sessionId || context.turnId !== identity.turnId
-    || context.inputThroughSequence !== proof.inputThroughSequence || !sameInputIds(context.consumedInputIds, proof.consumedInputIds)) {
+  const pending = proof.pendingSuccessorSteer
+  const matchesInputs = pending ? context.inputThroughSequence >= pending.sequence && context.consumedInputIds.includes(pending.id)
+    : context.inputThroughSequence === proof.inputThroughSequence && sameInputIds(context.consumedInputIds, proof.consumedInputIds)
+  if (context.stepId !== proof.stepId || context.sessionId !== identity.sessionId || context.turnId !== identity.turnId || !matchesInputs) {
     throw new TurnEngineError("persistence_conflict", "Pre-agenda Step context changed")
   }
 }

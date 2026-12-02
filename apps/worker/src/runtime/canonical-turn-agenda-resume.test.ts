@@ -71,7 +71,7 @@ describe("canonical agenda resume fencing", () => {
     const proof = await exact.validate()
     expect(proof).toMatchObject({ stepId: successor.id, ordinal: successor.ordinal, attempt: 1, startEventId: started.id,
       inputThroughSequence: 14n, consumedInputIds: successor.consumedInputIds, priorConsumedInputIds: prior.consumedInputIds })
-    expect(proof !== "current" && Object.isFrozen(proof) && Object.isFrozen(proof.consumedInputIds)).toBe(true)
+    expect(proof !== "current" && "consumedInputIds" in proof && Object.isFrozen(proof) && Object.isFrozen(proof.consumedInputIds)).toBe(true)
     expect(exact.queries).toHaveBeenCalledTimes(2)
     const [stepProof, inputProof] = exact.queries.mock.calls
     expect(stepProof?.[0]).toContain('(other."taskId" IS NULL OR other."taskId" = $3)')
@@ -84,7 +84,7 @@ describe("canonical agenda resume fencing", () => {
     expect(stepProof?.[0]).toContain("IS NOT TRUE")
     expect(stepProof?.[1]).toEqual([scope.sessionId, scope.turnId, scope.rootTaskId, successor.id, 4, "14",
       '["steer-14"]', "12", started.idempotencyKey, 3, prior.id, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE,
-      OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, scope.userId, null])
+      OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, scope.userId, null, null, null, null])
     expect(inputProof?.[0]).toContain('accepted."idempotencyKey" = \'agent-command:\' || input."clientMessageId"')
     expect(inputProof?.[0]).toContain('message."content"->\'parts\' = input."content"')
     expect(inputProof?.[1]).toEqual([scope.sessionId, scope.turnId, scope.userId, successor.id, successor.consumedInputIds, 2])

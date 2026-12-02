@@ -2936,7 +2936,7 @@ describe("createCanonicalTurnRuntime", () => {
     const accepted: StoredAgentInput = { ...original, id: "latest-steer", clientMessageId: "steer-command", delivery: "steer",
       acceptedSequence: 13n, consumedByStepId: "unadmitted-step", content: [{ type: "text", text: steerText }] }
     const previous = { id: original.consumedByStepId!, taskId: rootTaskId, ordinal: 0, attempt: 1, status: "completed",
-      errorCode: null, finishReason: "tool_calls" as string | null, inputThroughSequence: "6", consumedInputIds: [original.id],
+      errorCode: null as string | null, finishReason: "tool_calls" as string | null, inputThroughSequence: "6", consumedInputIds: [original.id],
       inputTokens: 7, outputTokens: 3, estimatedCostUsd: "0", modelProfileSnapshot: adapter.profile }
     const eventScope = { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, taskId: rootTaskId, actor: "orchestrator", itemId: null }
     const fixtureAgendaContext = { schemaVersion: "agent-harness.v2" as const, sessionId: lease.sessionId, turnId: lease.turnId,
@@ -2959,12 +2959,20 @@ describe("createCanonicalTurnRuntime", () => {
         idempotencyKey: prefix + "step-completed:" + previous.id, payload: { stepId: previous.id, taskId: rootTaskId, status: "completed", toolCallCount: 1 } },
     ]
 
+    type RecoveryCut = boolean | "after-agenda" | "after-retirement" | "successor-before-claim" | "successor-after-claim"
     async function recoveryFixture(options: {
       domainBinding?: Record<string, unknown>
       effect?: "model" | "item" | "wait"
       missingSteer?: boolean
       childAt?: "between" | "later"
       firstCut?: boolean | "after-agenda"
+      recoveryCut?: RecoveryCut
+      maxSteps?: number
+      repeatSteer?: boolean
+      rejectSteer?: "foreign-event" | "foreign-owner" | "missing-item" | "consumed" | "follow-up" | "stopped" | "expire" | "drift"
+      retirementFailure?: "event" | "commit-ack"
+      loseSuccessorCommitAck?: boolean
+      tryUnverifiedCompletion?: boolean
       firstStep?: boolean
       committedAgenda?: boolean
       modelAlreadyStarted?: boolean
@@ -3011,25 +3019,40 @@ describe("createCanonicalTurnRuntime", () => {
         : { ...inputToConsume, consumedByStepId: latest.id }
       let activeLease: TurnLease | null = restartLease
       let sequence = options.firstCut ? (options.firstStep ? 6n : 11n) : options.modelAlreadyStarted ? 15n : options.committedAgenda ? 14n : 13n
-      let cutAfterAgenda: (() => void) | undefined
+      let cutAfterAgenda: (() => void) | undefined, cutAfterRetirement: (() => void) | undefined
       let startProofReads = 0
       let waitProofReads = 0
-      let newerSteer: StoredAgentInput | undefined
+      let liveRoot = true
+      const newerSteers: StoredAgentInput[] = []
       function acceptNewerSteer() {
-        newerSteer = { ...accepted, id: "newer-accepted-steer", clientMessageId: "newer-steer-command",
-          status: "accepted", consumedByStepId: null, consumedAt: null, acceptedSequence: ++sequence,
+        const suffix = newerSteers.length ? "-second" : ""
+        const newerSteer: StoredAgentInput = { ...accepted, id: "newer-accepted-steer" + suffix, clientMessageId: "newer-steer-command" + suffix,
+          status: options.rejectSteer === "consumed" ? "consumed" : "accepted",
+          consumedByStepId: options.rejectSteer === "consumed" ? previous.id : null,
+          consumedAt: options.rejectSteer === "consumed" ? restartNow : null, acceptedSequence: ++sequence,
+          delivery: options.rejectSteer === "follow-up" ? "follow_up" : "steer",
           content: [{ type: "text", text: "Change the current Objective direction" }] }
-        durableEvents.push({ ...eventScope, id: "newer-steer-acceptance", itemId: "newer-steer-user-message", type: "input.accepted",
+        newerSteers.push(newerSteer)
+        durableEvents.push({ ...eventScope, id: "newer-steer-acceptance" + suffix, itemId: "newer-steer-user-message" + suffix, type: "input.accepted",
           sequence: String(sequence), actor: "user", taskId: null, correlationId: lease.turnId, causationId: null,
           idempotencyKey: "agent-command:" + newerSteer.clientMessageId,
-          payload: { inputId: newerSteer.id, clientMessageId: newerSteer.clientMessageId, delivery: "steer", source: "user", disposition: "steered" } })
+          payload: { inputId: newerSteer.id, clientMessageId: newerSteer.clientMessageId, delivery: newerSteer.delivery, source: "user", disposition: "steered" } })
       }
       if (options.committedBlocker === "newer-steer") acceptNewerSteer()
+      function inputEvidence(input: StoredAgentInput) {
+        const event = durableEvents.find(row => row.type === "input.accepted" && row.sequence === String(input.acceptedSequence))
+        return { ...input, consumedAt: input.consumedAt ?? null, cancelledAt: null, liveConsumption: input.consumedAt != null,
+          acceptedUserMessage: input === durableSteer || !["foreign-event", "missing-item"].includes(options.rejectSteer ?? ""),
+          userId: input !== durableSteer && options.rejectSteer === "foreign-owner" ? "foreign-user" : input.userId,
+          originalContentMatches: options.committedBlocker !== "origin", acceptedEventId: event?.id, acceptedItemId: event?.itemId,
+          acceptedPayload: event?.payload ?? { inputId: input.id, clientMessageId: options.committedBlocker === "inputs" ? "wrong-message" : input.clientMessageId,
+            source: "user", disposition: input.delivery === "follow_up" ? "started" : "steered", delivery: input.delivery } }
+      }
       const allocated: string[] = []
       const turn = { id: lease.turnId, userId: lease.userId, sessionId: lease.sessionId, rootTaskId,
         source: "user", executionMode: "canonical_task_graph", status: "in_progress", createdAt: restartLease.leaseStartedAt,
         input: turnInput, contextSnapshotId: null,
-        budgetSnapshot: { limits: { maxSteps: options.firstStep ? 1 : options.continueAfterB || options.committedAgenda ? 3 : 2 } },
+        budgetSnapshot: { limits: { maxSteps: options.maxSteps ?? (options.firstStep ? 1 : options.continueAfterB || options.committedAgenda ? 3 : 2) } },
         modelProfileSnapshot: {}, toolPolicySnapshot: {},
       }
       const storedItems = [
@@ -3039,14 +3062,39 @@ describe("createCanonicalTurnRuntime", () => {
           content: { ...fingerprint, output: toolOutput } },
       ]
       const outcome = (rows: readonly unknown[] = []) => ({ rows, rowCount: rows.length })
+      let stagedEvents: Record<string, unknown>[] = []
+      let stagedRetirement: (typeof durableSteps)[number] | undefined
+      let stagedStep: typeof latest | undefined
+      let steerReads = 0
       const query = vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+        if (sql === "ROLLBACK") {
+          stagedEvents = []; stagedRetirement = undefined; stagedStep = undefined
+          return outcome()
+        }
+        if (sql === "COMMIT") {
+          durableEvents.push(...stagedEvents)
+          stagedEvents = []
+          if (stagedStep) {
+            durableSteps.push(stagedStep); allocated.push(stagedStep.id); stagedStep = undefined
+            if (options.loseSuccessorCommitAck) throw new Error("fixture successor commit acknowledgement missing")
+          }
+          if (stagedRetirement) {
+            stagedRetirement.status = "interrupted"; stagedRetirement.errorCode = "agenda_superseded_by_steer"
+            stagedRetirement = undefined
+            cutAfterRetirement?.()
+            if (options.retirementFailure === "commit-ack") throw new Error("fixture commit acknowledgement missing")
+          }
+          return outcome()
+        }
         if (sql.includes('AS "pendingApproval"')) {
           expect(values).toEqual([lease.userId, lease.sessionId, lease.turnId, rootTaskId])
           return outcome([{ pendingApproval: options.committedBlocker === "approval", pendingWait: options.committedBlocker === "wait" }])
         }
-        if (sql.includes('AND "acceptedSequence" > $4') && sql.includes("AND \"delivery\" = 'steer'")) {
-          expect(values).toEqual([lease.sessionId, lease.userId, lease.turnId, latest.inputThroughSequence])
-          return outcome(newerSteer && newerSteer.acceptedSequence > BigInt(String(values[3])) ? [{ id: newerSteer.id }] : [])
+        if (sql.includes('input."acceptedSequence" > $4')) {
+          expect(values.slice(0, 3)).toEqual([lease.sessionId, lease.turnId, lease.userId])
+          if (++steerReads > 1 && options.rejectSteer === "drift") return outcome()
+          return outcome(newerSteers.filter(item => item.delivery === "steer" && item.acceptedSequence > BigInt(String(values[3]))
+            && (!values[4] || inputEvidence(item).acceptedEventId === values[4])).map(inputEvidence))
         }
         if (sql.includes('SELECT wait."id" FROM "agent_wait_conditions"')) {
           expect(values).toEqual([lease.userId, lease.sessionId, lease.turnId, rootTaskId])
@@ -3056,9 +3104,12 @@ describe("createCanonicalTurnRuntime", () => {
         }
         if (sql.includes('AS started')) {
           startProofReads += 1
-          const start = durableEvents.find(event => event.idempotencyKey === prefix + "step-started:" + latest.id)
-          expect(values.slice(0, 9)).toEqual([lease.sessionId, lease.turnId, rootTaskId, latest.id, latest.ordinal, latest.inputThroughSequence,
-            JSON.stringify(latest.consumedInputIds), options.firstStep ? "0" : "11", start?.idempotencyKey])
+          const step = durableSteps.find(row => row.id === values[3])
+          const start = durableEvents.find(event => event.idempotencyKey === prefix + "step-started:" + values[3])
+          expect(values.slice(0, 3)).toEqual([lease.sessionId, lease.turnId, rootTaskId])
+          if (!step || !start || step.ordinal !== values[4] || step.inputThroughSequence !== values[5]
+            || JSON.stringify(step.consumedInputIds) !== values[6] || BigInt(String(start.sequence)) <= BigInt(String(values[7]))
+            || (values[17] && start.causationId !== values[17])) return outcome()
           expect(sql).toContain('(other."taskId" IS NULL OR other."taskId" = $3)')
           expect(sql).toContain('later."correlationId" = $4')
           expect(sql).toContain('item."stepId" = $4')
@@ -3068,22 +3119,21 @@ describe("createCanonicalTurnRuntime", () => {
               correlationId: latest.id, causationId: "successor-agenda", idempotencyKey: prefix + "model-started:" + latest.id,
               payload: { provider: adapter.profile.provider, model: adapter.profile.model, taskId: rootTaskId } })
           }
-          const recordedEffect = durableEvents.some(event => event.correlationId === latest.id
+          const recordedEffect = durableEvents.some(event => event.correlationId === step.id
             && (event.type === "model.started" || event.type === "model.usage"))
           if (options.committedBlocker === "model-usage" && startProofReads === 1) {
             durableEvents.push({ ...eventScope, id: "original-model-usage", type: "model.usage", sequence: String(++sequence),
               correlationId: latest.id, idempotencyKey: prefix + "model-usage:" + latest.id, payload: { taskId: rootTaskId } })
           }
-          return outcome(!start || options.effect || recordedEffect || options.committedBlocker === "model-usage"
+          return outcome((values[15] ? step.status !== "interrupted" : step.status !== "streaming")
+            || options.effect || recordedEffect || options.committedBlocker === "model-usage"
             || (startProofReads > 1 && options.rejectAdmission === "after-proof-effect")
-            ? [] : [{ ...start, modelProfileSnapshot: latest.modelProfileSnapshot }])
+            ? [] : [{ ...start, modelProfileSnapshot: step.modelProfileSnapshot }])
         }
         if (sql.includes('AS "acceptedUserMessage"')) {
-          expect(values).toEqual([lease.sessionId, lease.turnId, lease.userId, latest.id, latest.consumedInputIds, latest.consumedInputIds.length + 1])
-          return outcome(options.missingSteer ? [] : [{ ...durableSteer, liveConsumption: true, acceptedUserMessage: true,
-            originalContentMatches: options.committedBlocker !== "origin",
-            acceptedPayload: { inputId: durableSteer.id, clientMessageId: options.committedBlocker === "inputs" ? "wrong-message" : durableSteer.clientMessageId,
-              source: "user", disposition: durableSteer.delivery === "follow_up" ? "started" : "steered", delivery: durableSteer.delivery } }])
+          expect(values.slice(0, 3)).toEqual([lease.sessionId, lease.turnId, lease.userId])
+          return outcome(options.missingSteer ? [] : [durableSteer, ...newerSteers]
+            .filter(item => item.consumedByStepId === values[3] || (values[4] as readonly string[]).includes(item.id)).map(inputEvidence))
         }
         if (sql.includes('FROM "agent_turns" WHERE "id" = $1') && sql.includes('"leaseOwnerId"')) {
           expect(values.slice(0, 5)).toEqual([lease.turnId, lease.sessionId, lease.userId, activeLease?.ownerId, activeLease?.leaseVersion])
@@ -3102,18 +3152,23 @@ describe("createCanonicalTurnRuntime", () => {
         if (sql.includes('event_session."userId" AS "userId"')) return outcome(durableEvents)
         if (sql.includes('SELECT "id" FROM "agent_inputs" WHERE "targetTurnId"')) return outcome([{ id: original.id }])
         if (sql.includes('ORDER BY event."sequence" LIMIT 3')) {
-          return outcome(options.rejectAdmission === "predecessor" ? [previousEvents[1]] : [previousEvents[1], previousEvents[3]])
+          const rows = durableEvents.filter(event => event.correlationId === values[3]
+            && (event.type === "step.completed" || event.type === COGNITIVE_AGENDA_EVENT_TYPE))
+          return outcome(options.rejectAdmission === "predecessor" ? rows.slice(0, 1) : rows)
         }
         if (sql.includes('ORDER BY event."sequence" LIMIT 2')) {
           const agendas = durableEvents.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE && event.correlationId === values[4])
           return outcome(options.committedBlocker === "agenda" ? [] : agendas)
         }
-        if (sql.includes('FROM "agent_steps" WHERE "sessionId" = $1') && values[3] === previous.id) return outcome([previous])
+        if (sql.includes('ORDER BY "ordinal" DESC, "attempt" DESC LIMIT 2')) {
+          return outcome(durableSteps.filter(step => step.taskId === rootTaskId).sort((a, b) => b.ordinal - a.ordinal).slice(0, 2))
+        }
+        if (sql.includes('FROM "agent_steps" WHERE "sessionId" = $1')) return outcome(durableSteps.filter(step => step.id === values[3]))
         if (sql.includes("WITH wall_clock AS MATERIALIZED")) {
           expect(values.slice(4, 6)).toEqual([activeLease?.ownerId, activeLease?.leaseVersion])
-          return outcome([{ turnLeaseValid: options.rejectAdmission !== "lease", parentLeaseValid: true }])
+          return outcome([{ turnLeaseValid: options.rejectAdmission !== "lease" && options.rejectSteer !== "expire", parentLeaseValid: true }])
         }
-        if (sql.includes('SELECT task.*, session."userId" AS "userId"')) return outcome([{ id: rootTaskId, status: "running" }])
+        if (sql.includes('SELECT task.*, session."userId" AS "userId"')) return outcome(liveRoot ? [{ id: rootTaskId, status: "running" }] : [])
         if (sql.includes('SELECT "id", "ordinal", "taskId"')) {
           return outcome(options.rejectAdmission === "missing" ? [] : durableSteps.filter(step => step.id === values[0]))
         }
@@ -3129,14 +3184,19 @@ describe("createCanonicalTurnRuntime", () => {
         if (sql.includes('COUNT(*)::bigint AS "used"')) return outcome([{ used: durableSteps.filter(step => step.taskId === rootTaskId).length }])
         if (sql.includes('INSERT INTO "agent_steps"')) {
           latest = { ...latest, id: String(values[0]), ordinal: Number(values[4]), inputThroughSequence: String(values[6]),
-            consumedInputIds: [], modelProfileSnapshot: values[8] === undefined ? adapter.profile : JSON.parse(String(values[8])) as ModelAdapter["profile"] }
-          durableSteps.push(latest)
-          allocated.push(latest.id)
+            status: "streaming", errorCode: null, consumedInputIds: [], modelProfileSnapshot: values[8] === undefined ? adapter.profile : JSON.parse(String(values[8])) as ModelAdapter["profile"] }
+          stagedStep = latest
           return outcome([latest])
+        }
+        if (sql.includes("SET \"status\" = 'interrupted', \"errorCode\" = $8")) {
+          const step = durableSteps.find(row => row.id === values[0] && row.status === "streaming")
+          stagedRetirement = step
+          return outcome(step ? [{ id: step.id }] : [])
         }
         if (sql.includes('UPDATE "agent_sessions" SET "eventSequence"')) return outcome([{ eventSequence: String(++sequence) }])
         if (sql.includes('INSERT INTO "agent_events"')) {
-          durableEvents.push({ userId: lease.userId, id: values[0], sessionId: values[1], turnId: values[2], itemId: values[3],
+          if (options.retirementFailure === "event" && values[6] === "step.completed") throw new Error("fixture close event unavailable")
+          stagedEvents.push({ userId: lease.userId, id: values[0], sessionId: values[1], turnId: values[2], itemId: values[3],
             taskId: values[4], sequence: values[5], type: values[6], actor: values[7], correlationId: values[8], causationId: values[9],
             idempotencyKey: values[10], payload: JSON.parse(String(values[11])) })
         }
@@ -3173,6 +3233,11 @@ describe("createCanonicalTurnRuntime", () => {
           profile: options.rejectAdmission === "profile" ? { ...adapter.profile, model: "changed-model" } : adapter.profile,
           async *stream(request: HarnessModelRequest): AsyncIterable<ModelStreamEvent> {
             requestSamples.push(request)
+            if (options.tryUnverifiedCompletion) {
+              yield { type: "text_delta", text: "The updated Objective is complete using the verified results." }
+              yield { type: "completed", finishReason: "stop" }
+              return
+            }
             if (options.continueAfterB && requestSamples.length === 1) {
               yield { type: "tool_call_completed", callId: "new-list-after-reopen", name: "agent.list", arguments: {} }
               yield { type: "completed", finishReason: "tool_calls" }
@@ -3182,7 +3247,7 @@ describe("createCanonicalTurnRuntime", () => {
           },
         },
       }))
-      const hydrateSteering = vi.fn(async () => durableSteer.delivery === "steer" ? [durableSteer] : [])
+      const hydrateSteering = vi.fn(async () => [durableSteer, ...newerSteers].filter(item => item.delivery === "steer" && item.status === "consumed"))
       const claimModes: Array<{ stepId: string; mode: unknown }> = []
       const claimStore: InputClaimStore = { scope: tenant, withTransaction: work => work({
         getCheckpoint: async ({ stepId }) => {
@@ -3190,14 +3255,18 @@ describe("createCanonicalTurnRuntime", () => {
           if (!row) throw new Error("Fixture checkpoint missing")
           return { inputThroughSequence: BigInt(row.inputThroughSequence), consumedInputIds: row.consumedInputIds }
         },
-        claimInputs: async ({ stepId, mode }) => {
+        claimInputs: async ({ stepId, mode, checkpoint }) => {
           claimModes.push({ stepId, mode })
-          if (mode === "new" && durableSteer.status === "accepted") {
-            if (sequence < durableSteer.acceptedSequence) sequence = durableSteer.acceptedSequence
-            durableSteer = { ...durableSteer, status: "consumed", consumedByStepId: stepId, consumedAt: restartNow }
-            return { inputs: [durableSteer], newlyClaimedInputIds: [durableSteer.id] }
+          const newlyClaimedInputIds: string[] = []
+          const claim = (item: StoredAgentInput) => {
+            if (mode !== "new" || item.status !== "accepted" || (item.delivery === "steer" ? item.acceptedSequence <= checkpoint.inputThroughSequence : item !== durableSteer)) return item
+            newlyClaimedInputIds.push(item.id)
+            if (sequence < item.acceptedSequence) sequence = item.acceptedSequence
+            return { ...item, status: "consumed" as const, consumedByStepId: stepId, consumedAt: restartNow }
           }
-          return { inputs: durableSteer.consumedByStepId === stepId ? [durableSteer] : [], newlyClaimedInputIds: [] }
+          durableSteer = claim(durableSteer)
+          for (const [index, item] of newerSteers.entries()) newerSteers[index] = claim(item)
+          return { inputs: [durableSteer, ...newerSteers].filter(item => item.consumedByStepId === stepId), newlyClaimedInputIds }
         },
         loadRootInputContext: async () => options.firstStep ? durableSteer : original,
         loadUnresolvedSteeringInputs: hydrateSteering,
@@ -3209,19 +3278,22 @@ describe("createCanonicalTurnRuntime", () => {
         },
       }) }
       const compaction = vi.fn(async () => ({ status: "skipped" }))
+      const roots = { ...rootStore(), ensure: vi.fn(async () => ({ id: rootTaskId, attemptCount: 1, goal, successCriteria: [] } as never)) }
       const authorizeUsage = vi.fn(async (input: { stepId: string; leaseOwnerId?: string; leaseVersion?: number }) => {
         expect(durableEvents.some(event => event.type === "model.started" && event.correlationId === input.stepId)).toBe(true)
         return { outputReservationRequired: false, maxOutputTokens: null,
           settleUnknown: async () => undefined, settle: async () => undefined }
       })
-      async function startProcess(processLease: TurnLease, cut: boolean | "after-agenda") {
+      async function startProcess(processLease: TurnLease, cut: RecoveryCut) {
         activeLease = processLease
+        liveRoot = true
         const failure = new AbortController()
         const interrupt = () => {
           activeLease = null
           failure.abort(new TurnLeaseError("lease_lost", "Fixture process stopped before the model admission"))
         }
         cutAfterAgenda = cut === "after-agenda" ? interrupt : undefined
+        cutAfterRetirement = cut === "after-retirement" ? interrupt : undefined
         const builder = new StepContextBuilder(claimStore, undefined, () => restartNow, {
           ...tenant, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId, parentTaskId: rootTaskId,
           turnLeaseOwner: processLease.ownerId, turnLeaseVersion: processLease.leaseVersion, parentLeaseOwner: processLease.ownerId,
@@ -3245,7 +3317,7 @@ describe("createCanonicalTurnRuntime", () => {
                 toolVersion: "1", stepId: previous.id, callItem: { id: "unresolved-item", revision: 0 } }] }
             },
           } : {}),
-          rootTaskStore: { ...rootStore(), ensure: vi.fn(async () => ({ id: rootTaskId, attemptCount: 1, goal, successCriteria: [] } as never)) },
+          rootTaskStore: roots,
           taskGraphCommandPort: {
             appendAndSchedule: vi.fn(async () => ({ status: "accepted" as const, revision: 1, nodes: [], readyTaskIds: [] })),
             readCurrent: vi.fn(async () => ({ revision: 1, nodes: [] })),
@@ -3254,9 +3326,18 @@ describe("createCanonicalTurnRuntime", () => {
           toolRuntimeFactory: () => ({ ...runtimeTool, registry: { ...runtimeTool.registry, register: () => undefined } }) as never,
           turnEngineStoreFactory: () => ({ ...fakeStore, startStep: started, appendEvent: appended, updateStep, readPendingQuestion }),
           contextBuilderFactory: () => ({ async build(request) {
+            const isSuccessor = durableSteps.some(step => step.errorCode === "agenda_superseded_by_steer")
+            if (isSuccessor && cut === "successor-before-claim") {
+              interrupt()
+              throw failure.signal.reason
+            }
             const context = await builder.build(request)
-            if (options.committedBlocker === "late-steer") acceptNewerSteer()
-            if (cut === true) {
+            if ((options.committedBlocker === "late-steer" && newerSteers.length === 0)
+              || (isSuccessor && options.repeatSteer && newerSteers.length === 1)) {
+              acceptNewerSteer()
+              if (options.rejectSteer === "stopped") liveRoot = false
+            }
+            if (cut === true || isSuccessor && cut === "successor-after-claim") {
               interrupt()
               throw failure.signal.reason
             }
@@ -3267,8 +3348,8 @@ describe("createCanonicalTurnRuntime", () => {
         })
         return { runtime, execute: () => runtime.execute({ lease: processLease, signal: failure.signal }) }
       }
-      return { ...(await startProcess(restartLease, options.firstCut ?? false)), startProcess, query, lifecycle, requestSamples, runtimeTool,
-        readNewerSteer: () => newerSteer,
+      return { ...(await startProcess(restartLease, options.recoveryCut ?? options.firstCut ?? false)), startProcess, query, lifecycle, requestSamples, runtimeTool,
+        readNewerSteer: () => newerSteers[0], newerSteers, roots,
         modelRuntimeFactory, started, hydrateSteering, durableSteps, durableEvents, allocated, claimModes, readPendingQuestion, appended, compaction, authorizeUsage }
     }
 
@@ -3397,13 +3478,14 @@ describe("createCanonicalTurnRuntime", () => {
     })
 
     it("leaves a genuine prior model admission on the ordinary next-Step path", async () => {
-      const fixture = await recoveryFixture({ committedAgenda: true, modelAlreadyStarted: true })
+      const fixture = await recoveryFixture({ committedAgenda: true, modelAlreadyStarted: true, committedBlocker: "newer-steer" })
       try { await expect(fixture.execute()).resolves.toMatchObject({ status: "failed" }) }
       finally { await fixture.runtime.close() }
       expect(fixture.allocated).toHaveLength(1)
       expect(fixture.requestSamples[0]?.metadata.stepId).toBe(fixture.allocated[0])
       expect(fixture.started.mock.calls[0]?.[0].preAgendaStep).toBeUndefined()
       expect(fixture.query.mock.calls.some(([sql]) => sql.includes('AS "pendingApproval"'))).toBe(false)
+      expect(fixture.durableSteps.find(step => step.id === accepted.consumedByStepId)?.errorCode).toBeNull()
     })
 
     it.each([
@@ -3413,7 +3495,6 @@ describe("createCanonicalTurnRuntime", () => {
       [{ committedBlocker: "wait" }, "committed_agenda_resume_fence_invalid"],
       [{ committedBlocker: "inputs" }, "committed_agenda_resume_fence_invalid"],
       [{ committedBlocker: "causation" }, "committed_agenda_resume_fence_invalid"],
-      [{ committedBlocker: "newer-steer" }, "committed_agenda_resume_fence_invalid"],
       [{ committedBlocker: "origin", firstStep: true }, "committed_agenda_resume_fence_invalid"],
       [{ effect: "item" }, "committed_agenda_resume_fence_invalid"],
       [{ effect: "model" }, "committed_agenda_resume_fence_invalid"],
@@ -3436,31 +3517,193 @@ describe("createCanonicalTurnRuntime", () => {
       expect(fixture.runtimeTool.execute).not.toHaveBeenCalled()
     })
 
-    it("blocks model admission when a steer becomes durable after the reopened context was built", async () => {
-      const fixture = await recoveryFixture({ committedAgenda: true, committedBlocker: "late-steer" })
-      try { await expect(fixture.execute()).resolves.toMatchObject({ status: "failed", summary: "persistence_conflict" }) }
+    it.each(["newer-steer", "late-steer"] as const)("replans the same Turn when %s wins before model admission", async (committedBlocker) => {
+      const fixture = await recoveryFixture({ committedAgenda: true, committedBlocker, tryUnverifiedCompletion: true })
+      try { await expect(fixture.execute()).resolves.toEqual({ status: "failed", summary: "business_precondition_failed" }) }
       finally { await fixture.runtime.close() }
-      expect(fixture.allocated).toEqual([])
-      expect(fixture.started).toHaveBeenCalledOnce()
-      expect(fixture.claimModes).toEqual([{ stepId: accepted.consumedByStepId, mode: "retry" }])
-      expect(fixture.appended.mock.calls.filter(([event]) => event.type === "model.started")).toHaveLength(1)
+      expect(fixture.allocated).toHaveLength(1)
+      const [successor] = fixture.allocated
+      expect(fixture.requestSamples.map(request => request.metadata.stepId)).toEqual([successor])
+      const closes = fixture.durableEvents.filter(event => event.type === "step.completed" && event.correlationId === accepted.consumedByStepId)
+      expect(closes).toMatchObject([{ causationId: "newer-steer-acceptance", payload: { status: "interrupted", errorCode: "agenda_superseded_by_steer" } }])
+      const b = fixture.durableSteps.find(step => step.id === accepted.consumedByStepId)
+      expect(b).toMatchObject({ status: "interrupted", errorCode: "agenda_superseded_by_steer", consumedInputIds: [accepted.id], inputTokens: 0 })
+      expect(fixture.durableEvents.filter(event => event.type === "model.started")).toMatchObject([{ correlationId: successor }])
+      expect(fixture.durableEvents.filter(event => event.type === "step.started" && event.correlationId === successor))
+        .toMatchObject([{ causationId: closes[0]?.id }])
+      expect(fixture.readNewerSteer()).toMatchObject({ status: "consumed", consumedByStepId: successor })
+      expect(fixture.authorizeUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ stepId: successor }))
+      expect(fixture.durableEvents.filter(event => event.type === "final.rejected")).toMatchObject([
+        { correlationId: successor, payload: { code: "business_precondition_failed", taskId: rootTaskId } },
+      ])
+      const messages = fixture.requestSamples[0]!.messages.flatMap(message => message.content)
+      expect(messages.some(part => part.type === "text" && part.text.includes("Change the current Objective direction"))).toBe(true)
+      expect(messages.filter(part => part.type === "tool_result")).toMatchObject([{ toolUseId: fingerprint.toolCallId, content: canonicalJson(toolOutput) }])
+      expect(fixture.runtimeTool.execute).not.toHaveBeenCalled()
+      const retirement = fixture.query.mock.calls.findIndex(([sql]) => sql.includes("SET \"status\" = 'interrupted', \"errorCode\" = $8"))
       const calls = fixture.query.mock.calls.map(([sql]) => sql)
-      const admission = calls.map(sql => sql.includes('AND "acceptedSequence" > $4')).lastIndexOf(true)
-      expect(admission).toBeGreaterThan(0)
-      const transaction = calls.slice(calls.lastIndexOf("BEGIN", admission), admission + 2)
-      const session = transaction.findIndex(sql => sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE"))
-      const turn = transaction.findIndex(sql => sql.includes('FROM "agent_turns"') && sql.includes("FOR UPDATE"))
-      const root = transaction.findIndex(sql => sql.includes('FROM "sub_agent_tasks"') && sql.includes("FOR UPDATE OF task"))
+      const commit = calls.indexOf("COMMIT", retirement)
+      const transaction = fixture.query.mock.calls.slice(calls.lastIndexOf("BEGIN", retirement), commit + 1)
+      const session = transaction.findIndex(([sql]) => sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE"))
+      const turn = transaction.findIndex(([sql]) => sql.includes('FROM "agent_turns"') && sql.includes("FOR UPDATE"))
+      const root = transaction.findIndex(([sql]) => sql.includes('FROM "sub_agent_tasks"') && sql.includes("FOR UPDATE OF task"))
       expect(session).toBeGreaterThan(0)
       expect(turn).toBeGreaterThan(session)
       expect(root).toBeGreaterThan(turn)
-      expect(transaction.at(-1)).toBe("ROLLBACK")
-      expect(fixture.durableEvents.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE)).toHaveLength(2)
-      expect(fixture.durableEvents.some(event => event.type === "model.started")).toBe(false)
-      expect(fixture.readNewerSteer()).toMatchObject({ targetTurnId: lease.turnId, status: "accepted", consumedAt: null, consumedByStepId: null })
+      expect(transaction.some(([sql, values]) => sql.includes('INSERT INTO "agent_events"') && values?.[6] === "step.completed")).toBe(true)
+      expect(transaction.some(([sql]) => sql.includes('INSERT INTO "agent_outbox"'))).toBe(true)
+    })
+
+    it.each(["after-retirement", "successor-before-claim", "successor-after-claim"] as const)(
+      "recovers the exact post-retirement cut %s with a fresh lease", async recoveryCut => {
+        const fixture = await recoveryFixture({ committedAgenda: true, committedBlocker: "newer-steer", recoveryCut })
+        try { await expect(fixture.execute()).rejects.toMatchObject({ code: "lease_lost" }) }
+        finally { await fixture.runtime.close() }
+        const old = fixture.durableSteps.find(step => step.id === accepted.consumedByStepId)
+        const [allocatedBeforeRestart] = fixture.allocated
+        const retirement = fixture.durableEvents.find(event => event.type === "step.completed" && event.correlationId === old?.id)
+        expect(retirement).toBeDefined()
+        expect(old).toMatchObject({ status: "interrupted", errorCode: "agenda_superseded_by_steer", consumedInputIds: [accepted.id] })
+        expect(fixture.allocated).toHaveLength(recoveryCut === "after-retirement" ? 0 : 1)
+        expect(fixture.readNewerSteer()?.status).toBe(recoveryCut === "successor-after-claim" ? "consumed" : "accepted")
+        if (allocatedBeforeRestart) {
+          expect(fixture.durableEvents.filter(event => event.type === "step.started" && event.correlationId === allocatedBeforeRestart))
+            .toMatchObject([{ causationId: retirement?.id }])
+        }
+        expect(fixture.authorizeUsage).not.toHaveBeenCalled()
+
+        const restarted = await fixture.startProcess({ ...restartLease, ownerId: "successor-worker", leaseVersion: restartLease.leaseVersion + 1 }, false)
+        try { await expect(restarted.execute()).resolves.toMatchObject({ status: "failed" }) }
+        finally { await restarted.runtime.close() }
+        expect(fixture.allocated).toHaveLength(1)
+        const [successor] = fixture.allocated
+        if (allocatedBeforeRestart) expect(successor).toBe(allocatedBeforeRestart)
+        expect(fixture.durableEvents.filter(event => event.type === "step.completed" && event.correlationId === old?.id)).toEqual([retirement])
+        expect(fixture.durableEvents.filter(event => event.type === "step.started" && event.correlationId === successor)).toHaveLength(1)
+        expect(fixture.durableEvents.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE && event.correlationId === successor)).toHaveLength(1)
+        expect(fixture.durableEvents.filter(event => event.type === "model.started")).toMatchObject([{ correlationId: successor }])
+        expect(fixture.requestSamples.map(request => request.metadata.stepId)).toEqual([successor])
+        expect(fixture.readNewerSteer()).toMatchObject({ status: "consumed", consumedByStepId: successor })
+        const successfulClaims = fixture.claimModes.filter(call => call.stepId === successor)
+        expect(successfulClaims.map(call => call.mode)).toEqual(recoveryCut === "successor-after-claim" ? ["new", "retry"] : ["new"])
+      },
+    )
+
+    it("rechecks a restarted successor against another steer before sending any model request", async () => {
+      const fixture = await recoveryFixture({ committedAgenda: true, committedBlocker: "newer-steer", maxSteps: 4,
+        recoveryCut: "successor-after-claim", repeatSteer: true })
+      try { await expect(fixture.execute()).rejects.toMatchObject({ code: "lease_lost" }) }
+      finally { await fixture.runtime.close() }
+      expect(fixture.newerSteers.map(steer => steer.status)).toEqual(["consumed", "accepted"])
+      const restarted = await fixture.startProcess({ ...restartLease, ownerId: "successor-worker", leaseVersion: restartLease.leaseVersion + 1 }, false)
+      try { await expect(restarted.execute()).resolves.toMatchObject({ status: "failed" }) }
+      finally { await restarted.runtime.close() }
+      const [c, d] = fixture.allocated
+      expect(fixture.allocated).toHaveLength(2)
+      expect(fixture.newerSteers.map(steer => steer.consumedByStepId)).toEqual([c, d])
+      expect(fixture.durableEvents.filter(event => event.type === "step.completed" && event.correlationId === c))
+        .toMatchObject([{ causationId: "newer-steer-acceptance-second", payload: { errorCode: "agenda_superseded_by_steer" } }])
+      expect(fixture.requestSamples.map(request => request.metadata.stepId)).toEqual([d])
+      expect(fixture.authorizeUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ stepId: d }))
+    })
+
+    it("keeps the hard budget when the first Root Step's retirement exhausts it", async () => {
+      const fixture = await recoveryFixture({ committedAgenda: true, committedBlocker: "newer-steer", firstStep: true })
+      try { await expect(fixture.execute()).resolves.toMatchObject({ status: "failed", summary: "budget_exhausted" }) }
+      finally { await fixture.runtime.close() }
+      expect(fixture.allocated).toEqual([])
+      expect(fixture.durableSteps[0]).toMatchObject({ status: "interrupted", errorCode: "agenda_superseded_by_steer" })
+      expect(fixture.readNewerSteer()).toMatchObject({ status: "accepted", consumedByStepId: null })
+      expect(fixture.authorizeUsage).not.toHaveBeenCalled()
+    })
+
+    it.each(["foreign-event", "foreign-owner", "missing-item", "consumed", "expire", "drift"] as const)(
+      "declines unproven supersession with %s", async rejectSteer => {
+        const fixture = await recoveryFixture({ committedAgenda: true, committedBlocker: "newer-steer", rejectSteer })
+        try { await expect(fixture.execute()).rejects.toThrow() }
+        finally { await fixture.runtime.close() }
+        expect(fixture.allocated).toEqual([])
+        expect(fixture.durableSteps.find(step => step.id === accepted.consumedByStepId)?.status).toBe("streaming")
+        expect(fixture.authorizeUsage).not.toHaveBeenCalled()
+      },
+    )
+
+    it("keeps an unrelated queued follow-up outside the current model supersession", async () => {
+      const fixture = await recoveryFixture({ committedAgenda: true, committedBlocker: "newer-steer", rejectSteer: "follow-up" })
+      try { await expect(fixture.execute()).resolves.toMatchObject({ status: "failed" }) }
+      finally { await fixture.runtime.close() }
+      expect(fixture.allocated).toEqual([])
+      expect(fixture.readNewerSteer()).toMatchObject({ status: "accepted", consumedByStepId: null })
+      expect(fixture.requestSamples[0]?.metadata.stepId).toBe(accepted.consumedByStepId)
+    })
+
+    it("refuses a late supersession after Stop fences the Root", async () => {
+      const fixture = await recoveryFixture({ committedAgenda: true, committedBlocker: "late-steer", rejectSteer: "stopped" })
+      try { await expect(fixture.execute()).resolves.toMatchObject({ status: "failed" }) }
+      finally { await fixture.runtime.close() }
+      expect(fixture.allocated).toEqual([])
+      expect(fixture.query.mock.calls.some(([sql]) => sql.includes("SET \"status\" = 'interrupted', \"errorCode\" = $8"))).toBe(false)
+      expect(fixture.authorizeUsage).not.toHaveBeenCalled()
+      expect(fixture.readNewerSteer()).toMatchObject({ status: "accepted", consumedByStepId: null })
+    })
+
+    it.each([
+      { committedBlocker: "newer-steer", retirementFailure: "event" },
+      { committedBlocker: "newer-steer", retirementFailure: "commit-ack" },
+      { committedBlocker: "late-steer", retirementFailure: "event" },
+      { committedBlocker: "late-steer", retirementFailure: "commit-ack" },
+    ] as const)("advances only after a definite $committedBlocker retirement commit with $retirementFailure failure", async ({ committedBlocker, retirementFailure }) => {
+      const fixture = await recoveryFixture({ committedAgenda: true, committedBlocker, retirementFailure })
+      try {
+        if (committedBlocker === "late-steer") await expect(fixture.execute()).rejects.toMatchObject({ code: "turn_state_refresh_retry_required" })
+        else await expect(fixture.execute()).rejects.toThrow("fixture")
+      }
+      finally { await fixture.runtime.close() }
+      expect(fixture.allocated).toEqual([])
       expect(fixture.authorizeUsage).not.toHaveBeenCalled()
       expect(fixture.requestSamples).toHaveLength(0)
-      expect(fixture.runtimeTool.execute).not.toHaveBeenCalled()
+      expect(fixture.durableEvents.filter(event => event.type === "model.started")).toHaveLength(0)
+      expect(fixture.readNewerSteer()).toMatchObject({ status: "accepted", consumedByStepId: null })
+      const durableClose = fixture.durableEvents.filter(event => event.type === "step.completed" && event.correlationId === accepted.consumedByStepId)
+      expect(durableClose).toHaveLength(retirementFailure === "event" ? 0 : 1)
+      expect(fixture.durableSteps.find(step => step.id === accepted.consumedByStepId)?.status)
+        .toBe(retirementFailure === "event" ? "streaming" : "interrupted")
+      if (retirementFailure === "commit-ack") {
+        const restarted = await fixture.startProcess({ ...restartLease, ownerId: "successor-worker", leaseVersion: restartLease.leaseVersion + 1 }, false)
+        try { await expect(restarted.execute()).resolves.toMatchObject({ status: "failed" }) }
+        finally { await restarted.runtime.close() }
+        expect(fixture.allocated).toHaveLength(1)
+        const [successor] = fixture.allocated
+        expect(fixture.durableEvents.filter(event => event.type === "step.completed" && event.correlationId === accepted.consumedByStepId)).toEqual(durableClose)
+        expect(fixture.durableEvents.filter(event => event.type === "step.started" && event.correlationId === successor))
+          .toMatchObject([{ causationId: durableClose[0]?.id, turnId: lease.turnId, taskId: rootTaskId }])
+        expect(fixture.durableEvents.filter(event => event.type === "model.started"))
+          .toMatchObject([{ correlationId: successor, turnId: lease.turnId, taskId: rootTaskId }])
+        expect(fixture.requestSamples.map(request => request.metadata.stepId)).toEqual([successor])
+        expect(fixture.authorizeUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ stepId: successor }))
+        const steer = fixture.readNewerSteer()
+        expect(steer).toMatchObject({ targetTurnId: lease.turnId, userId: lease.userId, status: "consumed", consumedByStepId: successor })
+        expect(fixture.durableSteps.find(step => step.id === successor)).toMatchObject({ consumedInputIds: [steer?.id] })
+        expect(fixture.durableSteps.find(step => step.id === accepted.consumedByStepId)).toMatchObject({ consumedInputIds: [accepted.id] })
+      }
+    })
+
+    it("leaves an unacknowledged atomic successor to the exact restart proof", async () => {
+      const fixture = await recoveryFixture({ committedAgenda: true, committedBlocker: "newer-steer", loseSuccessorCommitAck: true })
+      try { await expect(fixture.execute()).rejects.toMatchObject({ code: "turn_state_refresh_retry_required" }) }
+      finally { await fixture.runtime.close() }
+      const [successor] = fixture.allocated
+      expect(fixture.allocated).toHaveLength(1)
+      const starts = fixture.durableEvents.filter(event => event.type === "step.started" && event.correlationId === successor)
+      expect(starts).toHaveLength(1)
+      expect(fixture.readNewerSteer()).toMatchObject({ status: "accepted", consumedByStepId: null })
+      expect(fixture.requestSamples).toHaveLength(0)
+      const restarted = await fixture.startProcess({ ...restartLease, ownerId: "successor-worker", leaseVersion: restartLease.leaseVersion + 1 }, false)
+      try { await expect(restarted.execute()).resolves.toMatchObject({ status: "failed" }) }
+      finally { await restarted.runtime.close() }
+      expect(fixture.allocated).toEqual([successor])
+      expect(fixture.durableEvents.filter(event => event.type === "step.started" && event.correlationId === successor)).toEqual(starts)
+      expect(fixture.requestSamples.map(request => request.metadata.stepId)).toEqual([successor])
     })
 
     it("allocates the ordinary next Root Step after the reused B finishes", async () => {

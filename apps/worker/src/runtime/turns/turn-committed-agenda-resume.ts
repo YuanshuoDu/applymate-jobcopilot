@@ -46,7 +46,7 @@ export function committedModelStart(events: readonly Row[], scope: PreAgendaScop
     ? "started" : "conflict"
 }
 
-export async function recheckCommittedAgenda(client: QueryClient, scope: PreAgendaScope, step: PreAgendaStep, expected: CommittedAgendaResume): Promise<boolean> {
+export async function readStoredCommittedAgenda(client: QueryClient, scope: PreAgendaScope, step: PreAgendaStep): Promise<CommittedAgendaResume | null> {
   const result = await client.query<Row>(`SELECT event."id", event."actor", event."sessionId", event."turnId", event."taskId", event."itemId",
     event."sequence", event."type", event."correlationId", event."causationId", event."idempotencyKey", event."payload", session."userId"
     FROM "agent_events" AS event JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $4
@@ -55,7 +55,11 @@ export async function recheckCommittedAgenda(client: QueryClient, scope: PreAgen
         OR COALESCE(event."payload"->'payload', event."payload")->>'stepId' = $5 OR event."idempotencyKey" = $6)
     ORDER BY event."sequence" LIMIT 2`, [scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId, step.id,
     "turn:" + scope.turnId + ":event:" + cognitiveAgendaReceiptIdempotencyKey(step.id)])
-  const current = readCommittedAgenda(result.rows, scope, step)
+  return readCommittedAgenda(result.rows, scope, step)
+}
+
+export async function recheckCommittedAgenda(client: QueryClient, scope: PreAgendaScope, step: PreAgendaStep, expected: CommittedAgendaResume): Promise<boolean> {
+  const current = await readStoredCommittedAgenda(client, scope, step)
   return current?.eventId === expected.eventId && current.startEventId === expected.startEventId
     && current.sequence === expected.sequence && current.receiptJson === expected.receiptJson
 }
@@ -73,16 +77,6 @@ export async function committedAgendaHasNoActiveWork(client: QueryClient, scope:
   [scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId])
   const row = result.rows[0]
   return result.rows.length === 1 && row?.pendingApproval === false && row.pendingWait === false
-}
-
-/** A queued follow-up belongs to a later Turn. Only an unrepresented steer supersedes this request. */
-export async function hasNewerCommittedAgendaSteer(client: QueryClient, scope: PreAgendaScope, cursor: bigint): Promise<boolean> {
-  const result = await client.query<Row>(`SELECT "id" FROM "agent_inputs"
-    WHERE "sessionId" = $1 AND "userId" = $2 AND "targetTurnId" = $3 AND "acceptedSequence" > $4
-      AND "delivery" = 'steer' AND "status" IN ('accepted', 'queued')
-      AND "consumedByStepId" IS NULL AND "consumedAt" IS NULL AND "cancelledAt" IS NULL LIMIT 1`,
-  [scope.sessionId, scope.userId, scope.turnId, cursor.toString()])
-  return result.rows.length !== 0
 }
 
 export function committedAgendaReceipt(
