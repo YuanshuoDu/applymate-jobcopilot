@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import { assertWorkbenchRestartRoleTarget } from "./workbench-submit-enqueue-restart-role.fixture"
 import { parkedSettledFillRoleGrants, parkedSettledFillUpdatePolicy, sanitizeParkedSettledFillTimeoutEvidence }
   from "./application-task-full-loop.parked-settled-fill.fixture"
+import { shouldEnableParkedSettledFillRls } from "./application-task-full-loop.parked-settled-fill.fixture"
 
 const target = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 const env = { CI: "true", DATABASE_URL: target, AGENT_RUNTIME_PG_TEST_URL: target,
@@ -74,5 +75,12 @@ describe("parked settled Fill fixture roles", () => {
     expect(attempt?.predicate).toContain("'owner'")
     expect(() => parkedSettledFillRoleGrants("owner' OR true --")).toThrow()
     expect(() => parkedSettledFillRoleGrants(" owner")).toThrow()
+  })
+
+  it("enables RLS only for fixed scoped relations when the catalog says it is disabled", () => {
+    expect(shouldEnableParkedSettledFillRls("agent_sessions", false)).toBe(true)
+    expect(shouldEnableParkedSettledFillRls("agent_sessions", true)).toBe(false)
+    expect(() => shouldEnableParkedSettledFillRls("agent_sessions", undefined)).toThrow()
+    expect(() => shouldEnableParkedSettledFillRls("other_table", false)).toThrow()
   })
 })

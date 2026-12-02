@@ -36,6 +36,12 @@ const NOMINATION: readonly Grant[] = [
   { table: "agent_sessions", scope: "owner", select: ["id", "userId"] },
   { table: "agent_outbox", scope: "outbox", select: ["id", "aggregateId", "topic", "publishedAt"] },
 ]
+const FIXTURE_RLS_TABLES = new Set([...WORKER, ...NOMINATION].filter(grant => grant.scope).map(grant => grant.table))
+
+export function shouldEnableParkedSettledFillRls(tableName: string, active: unknown): boolean {
+  if (!FIXTURE_RLS_TABLES.has(tableName) || (active !== true && active !== false)) throw new Error(INVALID)
+  return active === false
+}
 
 export function parkedSettledFillRoleGrants(userId: string) {
   if (!ID.test(userId) || userId.trim() !== userId) throw new Error(INVALID)
@@ -137,8 +143,7 @@ export async function provisionParkedSettledFillRoles(admin: PrismaClient, datab
             const rel = table(grant.table)
             const state = await tx.$queryRawUnsafe<{ active: boolean }[]>(`SELECT relrowsecurity AS active FROM pg_catalog.pg_class WHERE oid = $1::regclass`, rel)
             if (state.length !== 1) throw new Error(INVALID)
-            if (!state[0]?.active) {
-              if (grant.table !== "submission_attempt" && grant.table !== "agent_artifact") throw new Error(INVALID)
+            if (shouldEnableParkedSettledFillRls(grant.table, state[0]?.active)) {
               await tx.$executeRawUnsafe(`ALTER TABLE ${rel} ENABLE ROW LEVEL SECURITY`)
               enabled.push(rel)
             }
