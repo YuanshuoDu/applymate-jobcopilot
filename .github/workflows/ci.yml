@@ -626,6 +626,7 @@ jobs:
             src/lib/agent/control-plane/agent-usage-reconciliation.pg.integration.test.ts \
             src/lib/agent/control-plane/agent-root-usage-reservations.pg.integration.test.ts
       - name: Build Worker workspace before focused test
+        id: worker_integration_build
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: pnpm turbo build --filter=@jobcopilot/worker
@@ -747,6 +748,7 @@ jobs:
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
             src/runtime/context/root-task-history-session-memory.pg.integration.test.ts
       - name: Verify root task history objective snapshots on disposable PostgreSQL
+        if: ${{ !cancelled() && steps.worker_integration_build.outcome == 'success' }}
         env:
           CI: "true"
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
@@ -1201,6 +1203,7 @@ jobs:
           test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism src/runtime/context/objective-history-projection-pg.integration.test.ts
       - name: Verify eligible history window seeks on disposable PostgreSQL
+        if: ${{ !cancelled() && steps.worker_integration_build.outcome == 'success' }}
         env:
           CI: "true"
           AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
