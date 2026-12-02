@@ -3,7 +3,7 @@ import { OPEN_SESSION } from "../session-gate.js"
 import { lockLinkedRootTerminalGraph } from "../context/root-task-history-chronology-locator.js"
 import { insertRootTaskHistoryEligibleCandidate } from "../context/root-task-history-eligible-window-insert.js"
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
-import { prepareSuccessfulRootTerminalMaintenance, type TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
+import { prepareSuccessfulRootTerminalMaintenance, type RootTaskHistoryTerminalWitnessEvidence, type TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 import type { LeasePool, LeaseReleaseStatus, TurnLease } from "./lease.js"
 import { hasPersistedNoProgressTerminalReceipt, LeaseUnavailable, transaction, withOpenLease } from "./lease-transaction.js"
 import { TurnEngineError } from "./turn-engine-output.js"
@@ -42,13 +42,13 @@ async function preReadRootTaskId(client: Client, current: TurnLease, now: Date):
   return rootTaskId as string | null
 }
 async function appendTerminalWitness(client: Client, current: TurnLease, status: "failed" | "interrupted", rootTaskId: unknown,
-  lock: Awaited<ReturnType<typeof acquireRootTaskHistoryChronologyLock>>, options?: TerminalLocatorOptIn,
-  maintenance?: TerminalMaintenance): Promise<void> {
-  if (typeof rootTaskId !== "string" || !rootTaskId.trim()) return
+  lock: Awaited<ReturnType<typeof acquireRootTaskHistoryChronologyLock>>, options?: TerminalLocatorOptIn):
+  Promise<RootTaskHistoryTerminalWitnessEvidence | undefined> {
+  if (typeof rootTaskId !== "string" || !rootTaskId.trim()) return "unavailable"
   const rootResult = await client.query<Row>(`SELECT "id","rootTaskId","parentTaskId","role","taskType","status","leaseOwner","leaseExpiresAt",
     "attemptCount","completedAt","closedAt","nextAttemptAt" FROM "sub_agent_tasks"
     WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "rootTaskId"=$1 FOR UPDATE`, [rootTaskId, current.sessionId, current.turnId])
-  if (rootResult.rows.length !== 1 || !terminalRoot(rootResult.rows[0], rootTaskId, status)) return
+  if (rootResult.rows.length !== 1 || !terminalRoot(rootResult.rows[0], rootTaskId, status)) return "unavailable"
   const type = status === "failed" ? "turn.failed" : "turn.interrupted"
   const key = status === "failed" ? `turn:${current.turnId}:event:turn-failed:` : `turn:${current.turnId}:event:turn-interrupted`
   const events = await client.query<Row>(`SELECT "id" FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3
@@ -56,10 +56,11 @@ async function appendTerminalWitness(client: Client, current: TurnLease, status:
     AND (("type"='turn.failed' AND left("idempotencyKey",char_length($5))=$5) OR ("type"='turn.interrupted' AND "idempotencyKey"=$5))
     AND "payload"->>'turnId'=$2 AND "payload"->>'taskId'=$3 FOR SHARE`,
   [current.sessionId, current.turnId, rootTaskId, type, key])
-  if (events.rows.length !== 1 || typeof events.rows[0]?.id !== "string") return
+  if (events.rows.length !== 1 || typeof events.rows[0]?.id !== "string") return "unavailable"
   const input = { userId: current.userId, sessionId: current.sessionId, turnId: current.turnId, rootTaskId,
     boundary: "root_terminal" as const, boundaryEventId: events.rows[0].id }
-  if (await readRootTaskHistoryChronologyWitness(client, input)) return
+  const prior = await readRootTaskHistoryChronologyWitness(client, input)
+  if (prior) return { terminalEventId: input.boundaryEventId, ...prior }
   const locator = options?.persistTerminalLocator === true && await lockLinkedRootTerminalGraph(client, { ...input, status })
     ? options : undefined
   await appendRootTaskHistoryChronologyWitness(client, input, lock, locator)
@@ -76,8 +77,6 @@ async function appendTerminalWitness(client: Client, current: TurnLease, status:
       default:
         throw candidateConflict()
     }
-  } else if (maintenance?.status === "prepared") {
-    await maintenance.maintain()
   }
 }
 async function noProgressReplayWitness(client: Client, current: TurnLease): Promise<void> {
@@ -97,7 +96,7 @@ async function terminalRelease(pool: LeasePool, current: TurnLease, status: "fai
   return transaction(pool, current.userId, async client => {
     const chronologyLock = await acquireRootTaskHistoryChronologyLock(client, current.userId)
     const rootTaskIdSnapshot = options?.maintainEligibleDirectory === true ? await preReadRootTaskId(client, current, now) : undefined
-    const maintenance = typeof rootTaskIdSnapshot === "string" ? await prepareSuccessfulRootTerminalMaintenance(client,
+    const maintenance: TerminalMaintenance = typeof rootTaskIdSnapshot === "string" ? await prepareSuccessfulRootTerminalMaintenance(client,
       { userId: current.userId, sessionId: current.sessionId, turnId: current.turnId, rootTaskId: rootTaskIdSnapshot }, chronologyLock, options) : undefined
     await sessionLock(client, current)
     const result = await client.query<Row>(`UPDATE "agent_turns"
@@ -117,7 +116,11 @@ async function terminalRelease(pool: LeasePool, current: TurnLease, status: "fai
       WHERE "sessionId"=$1 AND "userId"=$2 AND "targetTurnId"=$3 AND "delivery"='follow_up'
         AND "status" IN ('accepted','queued','consumed') AND "cancelledAt" IS NULL`,
     [current.sessionId, current.userId, current.turnId, now])
-    await appendTerminalWitness(client, current, status, result.rows[0]?.rootTaskId, chronologyLock, options, maintenance)
+    const evidence = await appendTerminalWitness(client, current, status, result.rows[0]?.rootTaskId, chronologyLock, options)
+    if (maintenance?.status === "prepared") {
+      if (evidence === undefined) await maintenance.maintain()
+      else await maintenance.maintainWithoutFreshWitness?.(evidence)
+    }
     return true
   }).catch((error: unknown) => {
     if (error instanceof LeaseUnavailable) return false
