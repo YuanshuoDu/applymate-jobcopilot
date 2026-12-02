@@ -45,7 +45,11 @@ function nativeGuards(input: Parameters<typeof runGreenhouseFlow>[2]) {
   return input
 }
 
-function fixture({ afterArmed, body = reviewed }: { afterArmed?: CompletedFillBrowserOptions["afterArmed"]; body?: string } = {}) {
+type FixtureTransport = NonNullable<Awaited<ReturnType<CompletedFillBrowserOptions["prepareTransport"]>>>
+type PlaceApprovedResume = NonNullable<FixtureTransport["placeApprovedResume"]>
+function fixture({ afterArmed, body = reviewed, placeApprovedResume }: {
+  afterArmed?: CompletedFillBrowserOptions["afterArmed"]; body?: string; placeApprovedResume?: PlaceApprovedResume
+} = {}) {
   const state = {
     approvedTurnScope: scope, stopController: new AbortController(), armedSubmissionIntent: null as typeof intent | null,
     submissionRouteState: { cleanup: null as null | (() => Promise<void>), work: null }, submissionFenceTimer: null,
@@ -87,7 +91,7 @@ function fixture({ afterArmed, body = reviewed }: { afterArmed?: CompletedFillBr
   const prepareHeld = vi.fn((_captured: Request, token: string) => ({ continue: start, close, attemptToken: token }))
   const prepareTransport = vi.fn<CompletedFillBrowserOptions["prepareTransport"]>().mockImplementation(async (_page, _action, token) => {
     attemptToken = token
-    return { prepareHeld, observeReceipt }
+    return { prepareHeld, observeReceipt, ...(placeApprovedResume ? { placeApprovedResume } : {}) }
   })
   const completedFillBinding = createCompletedFillSubmitReservationBinding(scope)
   const task = { jobId: scope.jobId, applyUrl, persona: {}, jobTitle: "Engineer", jobCompany: "Example", resumePath: "/tmp/bound-resume.pdf", allowSubmit: true }
@@ -133,6 +137,71 @@ beforeEach(() => {
 })
 
 describe("staged browser settlement", () => {
+  it("uses the guarded browser upload after installing the route and before the native click", async () => {
+    const placeApprovedResume = vi.fn<PlaceApprovedResume>().mockResolvedValue(true)
+    const test = fixture({ placeApprovedResume })
+    test.click()
+    const stage = (await test.prepare())!
+    expect(placeApprovedResume).not.toHaveBeenCalled()
+
+    await expect(stage.run(test.input)).resolves.toMatchObject({ status: "submitted" })
+    expect(vi.mocked(runGreenhouseFlow).mock.calls[0]?.[1].resumePath).toBe("")
+    expect(placeApprovedResume).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal))
+    expect(test.installRoute.mock.invocationCallOrder[0]).toBeLessThan(placeApprovedResume.mock.invocationCallOrder[0]!)
+    expect(placeApprovedResume.mock.invocationCallOrder[0]).toBeLessThan(test.arm.mock.invocationCallOrder[0]!)
+    await expect(stage.settle(true)).resolves.toEqual({ state: "acknowledged_and_received" })
+  })
+
+  it.each(["denied", "cancelled", "route unavailable"] as const)(
+    "prevents the native click when guarded upload is %s",
+    async fault => {
+      const placeApprovedResume = vi.fn<PlaceApprovedResume>().mockResolvedValue(false)
+      const test = fixture({ placeApprovedResume })
+      if (fault === "cancelled") placeApprovedResume.mockImplementationOnce(async () => { test.submitController.abort(); return true })
+      if (fault === "route unavailable") test.installRoute.mockResolvedValueOnce(false)
+      test.click()
+      const stage = (await test.prepare())!
+
+      await expect(stage.run(test.input)).resolves.toMatchObject({ status: "manual" })
+      expect(vi.mocked(runGreenhouseFlow).mock.calls[0]?.[1].resumePath).toBe("")
+      expect(placeApprovedResume).toHaveBeenCalledTimes(fault === "route unavailable" ? 0 : 1)
+      expect(test.input.beforeSubmit).not.toHaveBeenCalled()
+      expect(test.arm).not.toHaveBeenCalled()
+      expect(test.prepareHeld).not.toHaveBeenCalled()
+      await expect(stage.settle(false)).resolves.toMatchObject({ state: "uncertain" })
+    },
+  )
+
+  it("joins a started fixture upload if the native form exits early", async () => {
+    const uploading = deferred<void>(), uploaded = deferred<boolean>()
+    const placeApprovedResume = vi.fn<PlaceApprovedResume>(async () => {
+      uploading.resolve(undefined)
+      return uploaded.promise
+    })
+    const test = fixture({ placeApprovedResume })
+    vi.mocked(runGreenhouseFlow).mockImplementation(async (_page, _task, options) => {
+      void nativeGuards(options).beforeWrite(intent)
+      await uploading.promise
+      throw new Error("Native form stopped during upload")
+    })
+    const stage = (await test.prepare())!
+    const provider = stage.run(test.input)
+    await uploading.promise
+    const settled = vi.fn()
+    const disposition = stage.settle(false)
+    void disposition.then(settled)
+    await Promise.resolve()
+    expect(settled).not.toHaveBeenCalled()
+    expect(test.pageClose).not.toHaveBeenCalled()
+
+    uploaded.resolve(true)
+    await expect(provider).resolves.toMatchObject({ status: "manual" })
+    await expect(disposition).resolves.toMatchObject({ state: "uncertain" })
+    expect(test.pageClose).toHaveBeenCalledOnce()
+    expect(test.arm).not.toHaveBeenCalled()
+    expect(test.start).not.toHaveBeenCalled()
+  })
+
   it.each([false, true])("joins the held commit and browser abort after native completion (reject=%s)", async reject => {
     const test = fixture()
     test.click({ reject })
@@ -160,6 +229,7 @@ describe("staged browser settlement", () => {
     await committing.promise
 
     expect(test.input.beforeSubmit).toHaveBeenCalledExactlyOnceWith(intent)
+    expect(vi.mocked(runGreenhouseFlow).mock.calls[0]?.[1].resumePath).toBe("/tmp/bound-resume.pdf")
     expect(vi.mocked(runGreenhouseFlow).mock.calls[0]?.[2]).toMatchObject({ form: test.form, content: reviewed })
     expect(test.prepareHeld).toHaveBeenCalledExactlyOnceWith(test.request, test.token())
     expect(test.start).toHaveBeenCalledOnce()

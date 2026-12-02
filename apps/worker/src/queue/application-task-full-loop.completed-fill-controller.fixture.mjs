@@ -104,14 +104,15 @@ export function createGuardedCompletedFillFixtureController(options) {
       || typeof facts.firstName !== "string" || !facts.firstName.trim()) return null
     transported = true
     const native = provisionReviewedSubmitTransport({
-      socketPath, ca: authority, resumePath: facts.resumeTempPath, expectedFirstName: facts.firstName,
+      socketPath, ca: authority, resumePath: facts.resumeTempPath, expectedFirstName: facts.firstName, nativeResume: true,
       report: marker => { if (!lifetime.signal.aborted && TRANSPORT_REPORTS.has(marker)) report(marker) },
     })
     barriers = createCompletedFillStopOrderBarriers({ order, prepareTransport: native,
       reportPhase: marker => reachPhase(marker, () => barriers.release(marker)),
     })
     const adapter = await barriers.prepareTransport(page, intent, attemptToken)
-    if (adapter) publishMilestone?.("transport_ready")
+    if (typeof adapter?.placeApprovedResume !== "function") return null
+    publishMilestone?.("transport_ready")
     return adapter
   }
 

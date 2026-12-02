@@ -127,7 +127,8 @@ function fixture(order: "stop-first" | "grant-first", overrides: Record<string, 
   const report = vi.fn(), handle = { attemptToken: token, continue: vi.fn(async () => ({ status: "started", attemptToken: token })),
     close: vi.fn(async (): Promise<"closed" | "uncertain"> => "closed") }
   const original = { prepareHeld: vi.fn(async () => handle),
-    observeReceipt: vi.fn(async () => ({ status: "received", attemptToken: token })), release: vi.fn() }
+    observeReceipt: vi.fn(async () => ({ status: "received", attemptToken: token })),
+    placeApprovedResume: vi.fn(async (_signal: AbortSignal) => true), release: vi.fn() }
   const originalPreparation = vi.fn(async () => original)
   mocks.provision.mockReturnValue(originalPreparation)
   const runSettlement = vi.fn(async (): Promise<void> => undefined), arm = new AbortController()
@@ -138,8 +139,9 @@ function fixture(order: "stop-first" | "grant-first", overrides: Record<string, 
       try {
         await expect(options.prepareTransport(page, { ...intent, method: "GET" }, token, facts)).resolves.toBeNull()
         const adapter = await options.prepareTransport(page, intent, token, facts)
-        expect(adapter).not.toBeNull()
         expect(await options.prepareTransport(page, intent, token, facts)).toBeNull()
+        expect(original.placeApprovedResume).not.toHaveBeenCalled()
+        await expect(adapter?.placeApprovedResume?.(options.signal!)).resolves.toBe(true)
         const held = await adapter!.prepareHeld(request, token)
         await options.afterArmed?.(AbortSignal.any([options.signal!, arm.signal]))
         if (order === "stop-first") {
@@ -225,8 +227,10 @@ describe("guarded completed Fill fixture controller", () => {
     await expect(controller.waitForPhase(phase)).resolves.toBe(phase)
     expect(observeMilestone.mock.calls).toEqual([["transport_ready"], ["arm_committed"]])
     expect(test.report.mock.calls).toEqual(order === "stop-first" ? [[phase]] : [[COMPLETED_FILL_GRANT_FIRST_ARMED], [phase]])
-    expect(mocks.provision).toHaveBeenCalledExactlyOnceWith({ socketPath, ca, resumePath: facts.resumeTempPath, expectedFirstName: facts.firstName, report: expect.any(Function) })
+    expect(mocks.provision).toHaveBeenCalledExactlyOnceWith({ socketPath, ca, resumePath: facts.resumeTempPath,
+      expectedFirstName: facts.firstName, nativeResume: true, report: expect.any(Function) })
     expect(test.originalPreparation).toHaveBeenCalledExactlyOnceWith(page, intent, token)
+    expect(test.original.placeApprovedResume).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal))
     expect(test.original.prepareHeld).toHaveBeenCalledExactlyOnceWith(request, token)
     expect(test.handle.continue).toHaveBeenCalledTimes(order === "grant-first" ? 1 : 0)
     expect(test.original.observeReceipt).not.toHaveBeenCalled()

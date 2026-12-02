@@ -4,7 +4,7 @@ import type { Page, Request } from "playwright-core"
 import { getPool } from "../db/apply-results.js"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
 import { readCompletedFillSubmitReservationScope, readReviewedApplicationSubmitSelection, type CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
-import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow, type ReviewedGreenhouseSubmitField } from "../flows/greenhouse-flow.js"
+import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow } from "../flows/greenhouse-flow.js"
 import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js"
 import type { ApplyTask, HarnessResult } from "../harness/agent-harness.js"
 import { linkAbortSignals } from "../runtime/interrupt/bridge.js"
@@ -16,7 +16,9 @@ import type { CompletedFillMilestoneObserver } from "./application-completed-fil
 import type { ApplicationSubmitIdentity } from "./application-submit-fence.js"
 import { APPLY_TIMEOUT_MS } from "./apply-job-finalization.js"
 import type { ApplyJobRunContext } from "./apply-job-runner.js"
-import { matchesReviewedGreenhouseSubmitRequest } from "./reviewed-greenhouse-submit-request.js"
+import { prepareReviewedRequestVerification } from "./application-completed-fill-request-verification.js"
+
+export { prepareReviewedRequestVerification }
 
 export type ReviewedSubmissionReceipt = Readonly<{ status: "received" | "unavailable" | "uncertain"; attemptToken: string }>
 type HeldHandle = Readonly<{
@@ -27,6 +29,7 @@ type HeldHandle = Readonly<{
 type HeldAdapter = Readonly<{
   prepareHeld(request: Request, attemptToken: string): HeldHandle | null | Promise<HeldHandle | null>
   observeReceipt(signal: AbortSignal): Promise<ReviewedSubmissionReceipt>
+  placeApprovedResume?(signal: AbortSignal): Promise<boolean>
 }>
 export type CompletedFillBrowserOptions = Readonly<{
   scope: Readonly<ApplicationSubmissionStartScope>
@@ -84,26 +87,6 @@ export async function readProtectedReviewedForm(page: Page) {
     && !await page.evaluate(() => Boolean(navigator.serviceWorker?.controller)) ? form : null
 }
 
-export function prepareReviewedRequestVerification(text: string) {
-  let bound: ReviewedGreenhouseSubmitField | null = null
-  return {
-    bind(field: ReviewedGreenhouseSubmitField) { if (bound) return false; bound = { ...field }; return true },
-    async verify(request: Request) {
-      if (!bound) return false
-      const headers = new Map<string, string>()
-      for (const { name, value } of await request.headersArray()) {
-        const key = name.toLowerCase()
-        if (key !== "content-type" && key !== "content-encoding" && key !== "content-length") continue
-        if (headers.has(key)) return false
-        headers.set(key, value)
-      }
-      const contentType = headers.get("content-type")
-      if (contentType?.split(";", 1)[0]?.trim().toLowerCase() !== bound.encoding) return false
-      return matchesReviewedGreenhouseSubmitRequest({ method: request.method(), contentType, contentEncoding: headers.get("content-encoding"), contentLength: headers.get("content-length"), body: request.postDataBuffer() }, { fieldName: bound.fieldName, text })
-    },
-  }
-}
-
 export function isReviewedSubmissionReceipt(value: unknown, attemptToken: string): value is ReviewedSubmissionReceipt {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
   const record = value as Record<string, unknown>
@@ -137,7 +120,9 @@ export async function prepareCompletedFillReviewedBrowser(
   if (!form || !await guards.canSubmit()) return null
   const attemptToken = randomUUID()
   const transport = await options.prepareTransport(page, form.intent, attemptToken)
-  if (typeof transport?.prepareHeld !== "function" || typeof transport.observeReceipt !== "function") return null
+  if (typeof transport?.prepareHeld !== "function" || typeof transport.observeReceipt !== "function"
+    || (transport.placeApprovedResume !== undefined && typeof transport.placeApprovedResume !== "function")) return null
+  const placeApprovedResume = transport.placeApprovedResume?.bind(transport)
   const { state } = context
   const prepareHeld = transport.prepareHeld.bind(transport), observeReceipt = transport.observeReceipt.bind(transport)
   let sealed = false
@@ -194,11 +179,14 @@ export async function prepareCompletedFillReviewedBrowser(
       url: () => intent.url, method: () => intent.method,
     })
     try {
-      await runGreenhouseFlow(page, task, {
+      await runGreenhouseFlow(page, placeApprovedResume ? { ...task, resumePath: "" } : task, {
         form: form!, content: input.reviewedCoverLetter, signal,
         beforeWrite: async intent => {
           if (!canKeepWorking() || !stillOriginal(intent) || !await guards.canSubmit() || !canKeepWorking() || installation) return false
-          installation = Promise.resolve().then(() => canKeepWorking() && guards.installRoute(intent, protection))
+          installation = Promise.resolve().then(async () => {
+            if (!canKeepWorking() || !await guards.installRoute(intent, protection) || !canKeepWorking()) return false
+            return !placeApprovedResume || await placeApprovedResume(signal) === true
+          })
           return await installation && canKeepWorking()
         },
         beforeSubmit: async (intent, field) => canKeepWorking() && stillOriginal(intent) && await input.beforeSubmit(intent)

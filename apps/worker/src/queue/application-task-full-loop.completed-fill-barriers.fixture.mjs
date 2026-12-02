@@ -142,7 +142,10 @@ export function createCompletedFillStopOrderBarriers({ order, prepareTransport, 
       try {
         const adapter = await prepareTransport(page, intent, attemptToken)
         if (closing || typeof adapter?.prepareHeld !== "function" || typeof adapter.observeReceipt !== "function") return null
+        const placeApprovedResume = adapter.placeApprovedResume
+        if (placeApprovedResume !== undefined && typeof placeApprovedResume !== "function") return null
         return Object.freeze({
+          ...(placeApprovedResume ? { placeApprovedResume: placeApprovedResume.bind(adapter) } : {}),
           async prepareHeld(request, token) {
             if (closing || binding || token !== attemptToken) return null
             binding = Promise.resolve().then(() => closing ? null : adapter.prepareHeld(request, token))

@@ -74,6 +74,21 @@ function fixture(order: Order, report?: Reporter) {
 }
 
 describe("completed Fill protected Stop barriers", () => {
+  it("forwards the fixture's native upload callback without running it or granting release", async () => {
+    const test = fixture("stop-first")
+    const placeApprovedResume = vi.fn(async function (this: Adapter, signal: AbortSignal) {
+      return this.prepareHeld === test.prepareHeld && signal === test.controller.signal
+    })
+    test.prepareTransport.mockResolvedValueOnce({ ...test.adapter, placeApprovedResume })
+    const prepared = await test.prepare()
+    expect(placeApprovedResume).not.toHaveBeenCalled()
+    await expect(prepared.placeApprovedResume?.(test.controller.signal)).resolves.toBe(true)
+    expect(placeApprovedResume).toHaveBeenCalledExactlyOnceWith(test.controller.signal)
+    expect(test.prepareHeld).not.toHaveBeenCalled()
+    expect(test.started).not.toHaveBeenCalled()
+    expect(test.barriers.release(COMPLETED_FILL_STOP_FIRST_ARMED)).toBe(false)
+  })
+
   it("allows only a matching, established, one-shot Stop-first release after the arm hook", async () => {
     const test = fixture("stop-first")
     expect(test.barriers.release(COMPLETED_FILL_STOP_FIRST_ARMED)).toBe(false)

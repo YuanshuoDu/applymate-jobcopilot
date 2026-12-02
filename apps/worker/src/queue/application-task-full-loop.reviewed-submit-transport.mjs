@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
-import { readFile, stat } from "node:fs/promises"
 import { createServer, request as httpsRequest } from "node:https"
 import { basename } from "node:path"
+import { prepareFixtureApprovedResume } from "./application-task-full-loop.completed-fill-native-resume.fixture.mjs"
 import { createStage8Transport } from "./application-task-full-loop.stage8-transport.fixture.mjs"
 import { REVIEWED_COVER_LETTER } from "./application-task-full-loop.fixture-support.mjs"
 
@@ -172,14 +172,14 @@ function startProtectedPost(socketPath, ca, capture, attemptToken, signal) {
   return { started, response, abort: () => request.destroy() }
 }
 
-export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, expectedFirstName, report }) {
+export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, expectedFirstName, report, nativeResume }) {
   return async (page, intent, attemptToken) => {
     if (intent.method !== "POST" || intent.url !== REVIEWED_MULTIPART_URL || page.url() !== REVIEWED_MULTIPART_URL
       || !exactToken(attemptToken) || !resumePath || !expectedFirstName) return null
-    const file = await stat(resumePath)
-    if (!file.isFile() || !file.size || file.size > MAX_BODY_BYTES) return null
-    const approvedAttachment = await readFile(resumePath)
-    if (approvedAttachment.length !== file.size) return null
+    const prepared = await prepareFixtureApprovedResume({ page, intent, expectedUrl: REVIEWED_MULTIPART_URL,
+      resumePath, maxBytes: MAX_BODY_BYTES, nativeResume })
+    if (!prepared) return null
+    const { approvedAttachment, placeApprovedResume } = prepared
     let observed, flight, used = false, started = false, observing = false
     const inspect = request => {
       if (observed || request.method() !== "POST" || request.url() !== intent.url || request.redirectedFrom() !== null
@@ -193,6 +193,7 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
     page.once("close", () => page.off("request", inspect))
 
     return {
+      ...(placeApprovedResume ? { placeApprovedResume } : {}),
       async release(request, signal) {
         if (used || signal.aborted) return { status: "not_started", attemptToken }
         used = true
