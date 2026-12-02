@@ -5,15 +5,32 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   bindRootTaskHistoryEligibleOwnerBuildJob, createRootTaskHistoryEligibleOwnerBuildJobProcessor,
   inspectRootTaskHistoryEligibleOwnerBuildDelivery,
+  parseRootTaskHistoryEligibleOwnerBuildJobData,
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2,
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_LOCK_MS,
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME, type RootTaskHistoryEligibleOwnerBuildJobBinding,
 } from "./root-task-history-eligible-owner-build-job.js"
 import type { RootTaskHistoryEligibleOwnerBuildIntent } from "../runtime/context/root-task-history-eligible-owner-build-step.js"
+import type pg from "pg"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
+import {
+  readRootTaskHistoryOwnerBuildStartAnchor,
+  type RootTaskHistoryOwnerBuildStartAnchor,
+} from "./root-task-history-owner-build-start-anchor.js"
+import type { RootTaskHistoryChronologyLock } from "../runtime/context/root-task-history-chronology-witness.js"
 
-const { runStep } = vi.hoisted(() => ({ runStep: vi.fn() }))
+const { runStep, assertChronology, readWitness } = vi.hoisted(() => ({
+  runStep: vi.fn(), assertChronology: vi.fn(), readWitness: vi.fn(),
+}))
 vi.mock("../runtime/context/root-task-history-eligible-owner-build-step.js", () => ({
   runRootTaskHistoryEligibleOwnerBuildStep: runStep,
+}))
+vi.mock("../runtime/context/root-task-history-chronology-witness.js", () => ({
+  assertRootTaskHistoryChronologyTransaction: assertChronology,
+  parseRootTaskHistoryChronologyXid8: (value: unknown) =>
+    typeof value === "string" && /^[1-9][0-9]{0,19}$/.test(value) && BigInt(value) <= (1n << 64n) - 1n ? BigInt(value) : undefined,
+  readRootTaskHistoryChronologyWitness: readWitness,
 }))
 
 const owner = { userId: "owner-a" }
@@ -26,6 +43,27 @@ const advanced = (phase: "producer" | "verifier" = "producer") =>
   ({ status: "advanced", phase, sourceGeneration: advance.expectedSourceGeneration })
 const exactCertificate = { userId: owner.userId, semanticsVersion: semantics,
   sourceGeneration: advance.expectedSourceGeneration, producerRevision: "3", verifierRevision: "7" }
+const startLock = { userId: owner.userId, xid8: "53" } as unknown as RootTaskHistoryChronologyLock
+
+function nativeStart(suffix: string, userId = owner.userId) {
+  const source = { sessionId: `session-start-${suffix}`, turnId: `turn-start-${suffix}`,
+    rootTaskId: `root-start-${suffix}`, nativeStartEventId: `start-event-${suffix}` }
+  const row = { sessionId: source.sessionId, userId, sessionStatus: "running",
+    turnId: source.turnId, turnUserId: userId, turnSource: "user", executionMode: "canonical_task_graph",
+    intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, rootTaskId: source.rootTaskId,
+    rootSessionId: source.sessionId, rootTurnId: source.turnId, rootRootTaskId: source.rootTaskId,
+    parentTaskId: null, role: "orchestrator", taskType: "root" }
+  return { source, row }
+}
+async function trustedAnchor(suffix = "a", userId = owner.userId): Promise<RootTaskHistoryOwnerBuildStartAnchor> {
+  const { source, row } = nativeStart(suffix, userId)
+  const rawClient = { query: vi.fn(async () => ({ command: "SELECT", rowCount: 1, rows: [row] })) }
+  const client = rawClient as unknown as Pick<pg.PoolClient, "query">
+  const anchor = await readRootTaskHistoryOwnerBuildStartAnchor(client, { userId }, source,
+    { ...startLock, userId } as RootTaskHistoryChronologyLock)
+  if (!anchor) throw new Error("test_native_start_anchor_missing")
+  return anchor
+}
 
 function jobFor(binding: RootTaskHistoryEligibleOwnerBuildJobBinding, activeToken = token) {
   return {
@@ -48,6 +86,10 @@ function deferred() {
 }
 beforeEach(() => {
   runStep.mockReset()
+  assertChronology.mockReset().mockResolvedValue(undefined)
+  readWitness.mockReset().mockImplementation(async (_client: unknown, input: { boundaryEventId: string }) => ({
+    eventId: `witness-${input.boundaryEventId}`, xid8: "53",
+  }))
   vi.spyOn(Date, "now").mockReturnValue(10_000)
 })
 afterEach(() => vi.restoreAllMocks())
@@ -59,6 +101,9 @@ describe("private owner history build job", () => {
     expect(binding.name).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME)
     expect(binding.data).toEqual({ schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA,
       semanticsVersion: semantics, userId: owner.userId, ...advance })
+    expect(JSON.stringify(binding.data)).toBe(`{"kind":"advance","expectedConsentVersion":4,` +
+      `"expectedSourceGeneration":"9007199254740993","schemaVersion":"${ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA}",` +
+      `"semanticsVersion":${semantics},"userId":"${owner.userId}"}`)
     const key = [ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA, semantics, owner.userId,
       advance.expectedConsentVersion, "advance", advance.expectedSourceGeneration]
     const digest = createHash("sha256").update(JSON.stringify(key)).digest("hex")
@@ -74,6 +119,76 @@ describe("private owner history build job", () => {
     expect(new Set([binding, ...different].map(candidate => candidate.id)).size).toBe(5)
     expect(Object.isFrozen(binding)).toBe(true)
     expect(Object.isFrozen(binding.data)).toBe(true)
+  })
+
+  it("preserves bootstrap v1 bytes and parses only the exact legacy envelope", () => {
+    const binding = bindRootTaskHistoryEligibleOwnerBuildJob(owner, bootstrap)
+    expect(JSON.stringify(binding.data)).toBe(`{"kind":"bootstrap","expectedConsentVersion":4,` +
+      `"schemaVersion":"${ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA}",` +
+      `"semanticsVersion":${semantics},"userId":"${owner.userId}"}`)
+    expect(parseRootTaskHistoryEligibleOwnerBuildJobData(JSON.parse(JSON.stringify(binding.data)))).toEqual(binding.data)
+    expect(parseRootTaskHistoryEligibleOwnerBuildJobData({ ...binding.data, sourceAnchor: {} })).toBeUndefined()
+  })
+
+  it("binds v2 to the exact trusted native-start and broker identity while keeping v1 separate", async () => {
+    const anchor = await trustedAnchor()
+    const binding = bindRootTaskHistoryEligibleOwnerBuildJob(owner, advance, anchor)
+    const expectedAnchor = {
+      sessionId: anchor.sessionId, turnId: anchor.turnId, rootTaskId: anchor.rootTaskId,
+      nativeStartEventId: anchor.nativeStartEventId, nativeStartEventIdempotencyKey: anchor.nativeStartEventIdempotencyKey,
+      nativeStartOutboxId: anchor.nativeStartOutboxId, nativeStartOutboxTopic: anchor.nativeStartOutboxTopic,
+      nativeStartOutboxIdempotencyKey: anchor.nativeStartOutboxIdempotencyKey,
+      startWitnessEventId: anchor.startWitnessEventId, startWitnessXid8: anchor.startWitnessXid8,
+    }
+    expect(binding.data.schemaVersion).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2)
+    expect(binding.data).toMatchObject({ sourceSessionId: expectedAnchor.sessionId, sourceTurnId: expectedAnchor.turnId,
+      sourceRootTaskId: expectedAnchor.rootTaskId, nativeStartEventId: expectedAnchor.nativeStartEventId,
+      nativeStartEventIdempotencyKey: expectedAnchor.nativeStartEventIdempotencyKey,
+      nativeStartOutboxId: expectedAnchor.nativeStartOutboxId, nativeStartOutboxTopic: expectedAnchor.nativeStartOutboxTopic,
+      nativeStartOutboxIdempotencyKey: expectedAnchor.nativeStartOutboxIdempotencyKey,
+      startWitnessEventId: expectedAnchor.startWitnessEventId, startWitnessXid8: expectedAnchor.startWitnessXid8 })
+    expect(parseRootTaskHistoryEligibleOwnerBuildJobData(JSON.parse(JSON.stringify(binding.data)))).toEqual(binding.data)
+    const v1 = bindRootTaskHistoryEligibleOwnerBuildJob(owner, advance)
+    expect(binding.id).not.toBe(v1.id)
+    const key = [ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2, semantics, owner.userId,
+      advance.expectedConsentVersion, "advance", advance.expectedSourceGeneration,
+      expectedAnchor.sessionId, expectedAnchor.turnId, expectedAnchor.rootTaskId, expectedAnchor.nativeStartEventId,
+      expectedAnchor.nativeStartEventIdempotencyKey, expectedAnchor.nativeStartOutboxId,
+      expectedAnchor.nativeStartOutboxTopic, expectedAnchor.nativeStartOutboxIdempotencyKey,
+      expectedAnchor.startWitnessEventId, expectedAnchor.startWitnessXid8]
+    expect(binding.id).toBe("root-task-history-eligible-owner-build-" +
+      createHash("sha256").update(JSON.stringify(key)).digest("hex"))
+    expect(bindRootTaskHistoryEligibleOwnerBuildJob(owner, advance, await trustedAnchor()).id).toBe(binding.id)
+    expect(bindRootTaskHistoryEligibleOwnerBuildJob(owner, advance, await trustedAnchor("b")).id).not.toBe(binding.id)
+    const foreign = await trustedAnchor("foreign", "owner-b")
+    expect(() => bindRootTaskHistoryEligibleOwnerBuildJob(owner, advance, foreign))
+      .toThrow("root_task_history_owner_build_binding_invalid")
+  })
+
+  it("rejects unknown, hybrid, or mismatched v2 source identity fields", async () => {
+    const binding = bindRootTaskHistoryEligibleOwnerBuildJob(owner, advance, await trustedAnchor())
+    const data = JSON.parse(JSON.stringify(binding.data)) as Record<string, unknown>
+    expect(parseRootTaskHistoryEligibleOwnerBuildJobData({ ...data, unknown: true })).toBeUndefined()
+    expect(parseRootTaskHistoryEligibleOwnerBuildJobData({ ...data, nativeStartOutboxIdempotencyKey: "agent-event:forged" }))
+      .toBeUndefined()
+    expect(parseRootTaskHistoryEligibleOwnerBuildJobData({ ...data, nativeStartOutboxTopic: "other" })).toBeUndefined()
+    expect(parseRootTaskHistoryEligibleOwnerBuildJobData({ ...data,
+      schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA })).toBeUndefined()
+    expect(parseRootTaskHistoryEligibleOwnerBuildJobData({ ...data,
+      semanticsVersion: semantics + 1 })).toBeUndefined()
+  })
+
+  it("requires exact current-intent revalidation for a private v2 processor", async () => {
+    const binding = bindRootTaskHistoryEligibleOwnerBuildJob(owner, advance, await trustedAnchor())
+    expect(() => createRootTaskHistoryEligibleOwnerBuildJobProcessor({ connect: vi.fn() }, binding))
+      .toThrow("root_task_history_owner_build_v2_anchor_required")
+    const pool = { connect: vi.fn() }, requireCurrentIntent = vi.fn(async () => true)
+    const process = createRootTaskHistoryEligibleOwnerBuildJobProcessor(pool, binding, requireCurrentIntent)
+    const job = jobFor(binding)
+    runStep.mockResolvedValueOnce({ status: "ready", certificate: exactCertificate, replayed: false })
+    await expect(process(job, token)).resolves.toEqual({ status: "ready", replayed: false })
+    expect(runStep).toHaveBeenCalledExactlyOnceWith(pool, owner, advance, requireCurrentIntent)
+    expect(pool.connect).not.toHaveBeenCalled()
   })
 
   it("exposes only the exact durable lookup selector from a current BullMQ delivery", () => {

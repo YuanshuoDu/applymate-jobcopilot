@@ -1,6 +1,7 @@
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "@jobcopilot/shared"
 import { persistRootTaskHistoryEligibleOwnerBuildIntent } from "../../queue/root-task-history-eligible-owner-build-intent.js"
+import { readRootTaskHistoryOwnerBuildStartAnchor } from "../../queue/root-task-history-owner-build-start-anchor.js"
 import {
   acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, assertRootTaskHistoryChronologyTransaction,
   readRootTaskHistoryChronologyWitness, type RootTaskHistoryChronologyLock,
@@ -86,7 +87,7 @@ async function currentObjectiveConsent(client: QueryClient, owner: TurnExecution
 }
 
 async function stageObjectiveHistoryIntent(client: QueryClient, owner: TurnExecutionOwnerFence,
-  lock: RootTaskHistoryChronologyLock): Promise<boolean> {
+  lock: RootTaskHistoryChronologyLock, nativeStartEventId: string): Promise<boolean> {
   await assertRootTaskHistoryChronologyTransaction(client, owner.userId, lock)
   const expectedConsentVersion = await currentObjectiveConsent(client, owner)
   if (expectedConsentVersion === undefined) return false
@@ -94,7 +95,10 @@ async function stageObjectiveHistoryIntent(client: QueryClient, owner: TurnExecu
   const generation = await readRootTaskHistoryEligibleSourceGeneration(client, { ...scope, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION })
   const intent = generation.status === "absent" ? { kind: "bootstrap", expectedConsentVersion } as const
     : { kind: "advance", expectedConsentVersion, expectedSourceGeneration: generation.generation } as const
-  const stored = await persistRootTaskHistoryEligibleOwnerBuildIntent(client, scope, owner.sessionId, intent)
+  const anchor = await readRootTaskHistoryOwnerBuildStartAnchor(client, scope, { sessionId: owner.sessionId,
+    turnId: owner.turnId, rootTaskId: owner.rootTaskId, nativeStartEventId }, lock)
+  if (!anchor) return false
+  const stored = await persistRootTaskHistoryEligibleOwnerBuildIntent(client, scope, owner.sessionId, intent, anchor)
   return stored.status === "exact"
 }
 
@@ -111,7 +115,7 @@ export async function prepareNativeRootStart(client: QueryClient, owner: TurnExe
       return
     }
     await appendRootTaskHistoryChronologyWitness(client, witness, chronology)
-    if (historyConsentLocked) await optionalEffect(client, () => stageObjectiveHistoryIntent(client, owner, chronology))
+    if (historyConsentLocked) await optionalEffect(client, () => stageObjectiveHistoryIntent(client, owner, chronology, eventId))
   }
 }
 
