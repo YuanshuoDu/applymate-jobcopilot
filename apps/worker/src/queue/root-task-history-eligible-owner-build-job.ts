@@ -9,7 +9,7 @@ import {
 import {
   isTrustedRootTaskHistoryOwnerBuildStartAnchor, rootTaskHistoryOwnerBuildStartAnchorIdentityFromJob,
   rootTaskHistoryOwnerBuildStartAnchorJobFields, ROOT_TASK_HISTORY_OWNER_BUILD_START_ANCHOR_JOB_FIELDS,
-  type RootTaskHistoryOwnerBuildStartAnchor, type RootTaskHistoryOwnerBuildStartAnchorIdentity,
+  type RootTaskHistoryOwnerBuildStartAnchor, type RootTaskHistoryOwnerBuildStartAnchorJobFields,
 } from "./root-task-history-owner-build-start-anchor.js"
 import {
   runRootTaskHistoryEligibleOwnerBuildStep, type RootTaskHistoryEligibleOwnerBuildAdmission, type RootTaskHistoryEligibleOwnerBuildIntent,
@@ -23,10 +23,12 @@ import {
 } from "./root-task-history-eligible-owner-build-job-wire.js"
 
 export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME = "root-task-history-eligible-owner-build"
+export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_V3_QUEUE_NAME = "root-task-history-eligible-owner-build-v3"
 export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME = "owner-build-step"
 export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA = "agent-harness.v2.root-task-history-eligible-owner-build-job.v1"
 export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2 = "agent-harness.v2.root-task-history-eligible-owner-build-job.v2"
 export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_LOCK_MS = 30_000
+export const ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE = "native-explicit-v3"
 const DELAY_MS = 500
 const ID_PREFIX = "root-task-history-eligible-owner-build-"
 const SEMANTICS = OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
@@ -40,17 +42,7 @@ export type RootTaskHistoryEligibleOwnerBuildJobDataV2 = Readonly<{
   schemaVersion: typeof ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2
   semanticsVersion: typeof SEMANTICS
   userId: string
-  sourceSessionId: string
-  sourceTurnId: string
-  sourceRootTaskId: string
-  nativeStartEventId: string
-  nativeStartEventIdempotencyKey: string
-  nativeStartOutboxId: string
-  nativeStartOutboxTopic: "agent.events"
-  nativeStartOutboxIdempotencyKey: string
-  startWitnessEventId: string
-  startWitnessXid8: string
-}> & RootTaskHistoryEligibleOwnerBuildIntent
+}> & RootTaskHistoryOwnerBuildStartAnchorJobFields & RootTaskHistoryEligibleOwnerBuildIntent
 export type RootTaskHistoryEligibleOwnerBuildJobData = V1Data | RootTaskHistoryEligibleOwnerBuildJobDataV2 | RootTaskHistoryEligibleOwnerBuildJobDataV3
 
 const BINDING: unique symbol = Symbol("rootTaskHistoryEligibleOwnerBuildJob")
@@ -58,16 +50,16 @@ type BindingFor<Data extends RootTaskHistoryEligibleOwnerBuildJobData> = Readonl
   readonly [BINDING]: true
   id: string
   name: typeof ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME
-  queueName: typeof ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME
+  queueName: Data extends RootTaskHistoryEligibleOwnerBuildJobDataV3 ? typeof ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_V3_QUEUE_NAME : typeof ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME
   data: Data
 }>
 export type RootTaskHistoryEligibleOwnerBuildJobBinding = BindingFor<V1Data> | BindingFor<RootTaskHistoryEligibleOwnerBuildJobDataV2> | BindingFor<RootTaskHistoryEligibleOwnerBuildJobDataV3>
 const trustedBindings = new WeakSet<RootTaskHistoryEligibleOwnerBuildJobBinding>()
 
-type Delivery = Pick<Job<unknown>, "queueName" | "name" | "id" | "data" | "token" | "attemptsStarted"
+export type RootTaskHistoryOwnerBuildDelivery = Pick<Job<unknown>, "queueName" | "name" | "id" | "data" | "token" | "attemptsStarted"
   | "repeatJobKey" | "extendLock" | "moveToDelayed">
 type Completion = Readonly<{ status: "unavailable" }> | Readonly<{ status: "bootstrapped" | "ready"; replayed: boolean }>
-type Processor = (job: Delivery, token?: string) => Promise<Completion>
+type Processor = (job: RootTaskHistoryOwnerBuildDelivery, token?: string) => Promise<Completion>
 
 export function parseRootTaskHistoryEligibleOwnerBuildJobData(value: unknown): RootTaskHistoryEligibleOwnerBuildJobData | undefined {
   const prefix = ["schemaVersion", "semanticsVersion", "userId"]
@@ -96,9 +88,13 @@ function jobId(data: RootTaskHistoryEligibleOwnerBuildJobData): string {
       data.nativeStartOutboxIdempotencyKey, data.startWitnessEventId, data.startWitnessXid8]
   return ID_PREFIX + createHash("sha256").update(JSON.stringify(key)).digest("hex")
 }
+function queueFor(data: RootTaskHistoryEligibleOwnerBuildJobData) {
+  return data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3
+    ? ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_V3_QUEUE_NAME : ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME
+}
 function issueBinding<Data extends RootTaskHistoryEligibleOwnerBuildJobData>(data: Data): BindingFor<Data> {
   const binding = Object.freeze({ [BINDING]: true as const, id: jobId(data),
-    name: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME, queueName: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME, data })
+    name: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME, queueName: queueFor(data) as BindingFor<Data>["queueName"], data })
   trustedBindings.add(binding as RootTaskHistoryEligibleOwnerBuildJobBinding)
   return binding
 }
@@ -136,12 +132,8 @@ export function bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob(scope:
 }
 export function restoreRootTaskHistoryEligibleOwnerBuildJobBinding(value: unknown): RootTaskHistoryEligibleOwnerBuildJobBinding | undefined {
   const parsed = parseRootTaskHistoryEligibleOwnerBuildJobData(value)
-  if (parsed?.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2) {
-    return issueBinding(Object.freeze({ ...parsed }))
-  }
-  if (parsed?.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3) {
-    return issueBinding(Object.freeze({ ...parsed }))
-  }
+  if (parsed?.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2) return issueBinding(Object.freeze({ ...parsed }))
+  if (parsed?.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3) return issueBinding(Object.freeze({ ...parsed }))
   return undefined
 }
 export function restoreRootTaskHistoryEligibleOwnerBuildIntentBinding(userId: string, id: string, payload: unknown): RootTaskHistoryEligibleOwnerBuildJobBinding | undefined {
@@ -160,40 +152,57 @@ export function restoreRootTaskHistoryEligibleOwnerBuildIntentBinding(userId: st
   const binding = intent && bindRootTaskHistoryEligibleOwnerBuildJob({ userId }, intent)
   return binding?.id === id && sameRootTaskHistoryEligibleOwnerBuildJobPayload(payload, binding.data) ? binding : undefined
 }
-function exactDelivery(job: Delivery): { id: string; data: RootTaskHistoryEligibleOwnerBuildJobData } | undefined {
+function exactDelivery(job: RootTaskHistoryOwnerBuildDelivery): { id: string; data: RootTaskHistoryEligibleOwnerBuildJobData } | undefined {
   const { id, name, queueName, repeatJobKey } = job
-  if (typeof id !== "string" || name !== ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME
-    || queueName !== ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME || repeatJobKey !== undefined) return undefined
+  if (typeof id !== "string" || name !== ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME || repeatJobKey !== undefined) return undefined
   const data = parseRootTaskHistoryEligibleOwnerBuildJobData(job.data)
-  return data && jobId(data) === id ? { id, data } : undefined
+  return data && queueFor(data) === queueName && jobId(data) === id ? { id, data } : undefined
 }
-function matchesDelivery(job: Delivery, binding: RootTaskHistoryEligibleOwnerBuildJobBinding): boolean {
-  return exactDelivery(job)?.id === binding.id
-}
-function assertStarted(job: Delivery): void {
+function assertStarted(job: RootTaskHistoryOwnerBuildDelivery): void {
   if (!Number.isSafeInteger(job.attemptsStarted) || job.attemptsStarted < 1) {
     throw new UnrecoverableError("root_task_history_owner_build_delivery_invalid")
   }
 }
-function currentToken(job: Delivery, token: unknown): token is string {
+function currentToken(job: RootTaskHistoryOwnerBuildDelivery, token: unknown): token is string {
   return typeof token === "string" && token !== "0" && token.length > 0 && token.length <= 512
     && token.trim() === token && !token.includes("\0") && job.token === token
 }
 /** Selects one durable intent. Redis data is never a trusted build binding. */
-export function inspectRootTaskHistoryEligibleOwnerBuildDelivery(job: Delivery, token?: string): Readonly<{ jobId: string; userId: string }> {
+export function inspectRootTaskHistoryEligibleOwnerBuildDelivery(job: RootTaskHistoryOwnerBuildDelivery, token?: string,
+  privateMode?: typeof ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE): Readonly<{ jobId: string; userId: string }> {
   const received = exactDelivery(job)
   if (!received) throw new UnrecoverableError("root_task_history_owner_build_identity_invalid")
   assertStarted(job)
   if (!currentToken(job, token)) throw new Error("root_task_history_owner_build_lock_unconfirmed")
+  const nativeV3 = received.data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3
+  if (nativeV3 !== (privateMode === ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE)) {
+    throw new UnrecoverableError(nativeV3 ? "root_task_history_owner_build_v3_requires_explicit_processor" : "root_task_history_owner_build_identity_invalid")
+  }
   return { jobId: received.id, userId: received.data.userId }
 }
-function confirmedCertificate(value: unknown, data: Extract<RootTaskHistoryEligibleOwnerBuildJobData, { kind: "advance" }>): boolean {
+export function confirmsRootTaskHistoryOwnerBuildCertificate(value: unknown, data: Extract<RootTaskHistoryEligibleOwnerBuildJobData, { kind: "advance" }>): boolean {
   return closedRecord(value, ["userId", "semanticsVersion", "sourceGeneration", "producerRevision", "verifierRevision"])
     && value.userId === data.userId && value.semanticsVersion === data.semanticsVersion
     && value.sourceGeneration === data.expectedSourceGeneration && isRootTaskHistoryEligibleSourceGeneration(value.producerRevision)
     && isRootTaskHistoryEligibleSourceGeneration(value.verifierRevision)
 }
 function resultInvalid(): Error { return new Error("root_task_history_owner_build_result_invalid") }
+
+export async function confirmRootTaskHistoryOwnerBuildLease(job: RootTaskHistoryOwnerBuildDelivery,
+  binding: RootTaskHistoryEligibleOwnerBuildJobBinding, token?: string): Promise<string> {
+  if (!trustedBindings.has(binding) || exactDelivery(job)?.id !== binding.id)
+    throw new UnrecoverableError("root_task_history_owner_build_identity_invalid")
+  assertStarted(job)
+  if (!currentToken(job, token) || await job.extendLock(token, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_LOCK_MS) !== 1
+    || exactDelivery(job)?.id !== binding.id || !currentToken(job, token)) throw new Error("root_task_history_owner_build_lock_unconfirmed")
+  return token
+}
+export async function delayRootTaskHistoryOwnerBuildDelivery(job: RootTaskHistoryOwnerBuildDelivery,
+  binding: RootTaskHistoryEligibleOwnerBuildJobBinding, token: string): Promise<never> {
+  if (exactDelivery(job)?.id !== binding.id || !currentToken(job, token)) throw new Error("root_task_history_owner_build_lock_unconfirmed")
+  await job.moveToDelayed(Date.now() + DELAY_MS, token)
+  throw new DelayedError()
+}
 
 /** Without an exact process-private binding there is no processor to register. */
 export function createRootTaskHistoryEligibleOwnerBuildJobProcessor(pool: Pick<pg.Pool, "connect">,
@@ -216,13 +225,7 @@ export function createRootTaskHistoryEligibleOwnerBuildJobProcessor(pool: Pick<p
     ? { kind: "bootstrap", expectedConsentVersion } : { kind: "advance", expectedConsentVersion, expectedSourceGeneration: data.expectedSourceGeneration })
 
   return async (job, token) => {
-    if (!matchesDelivery(job, binding)) throw new UnrecoverableError("root_task_history_owner_build_identity_invalid")
-    assertStarted(job)
-    if (!currentToken(job, token) || await job.extendLock(token, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_LOCK_MS) !== 1
-      || !matchesDelivery(job, binding) || !currentToken(job, token)) {
-      throw new Error("root_task_history_owner_build_lock_unconfirmed")
-    }
-
+    const confirmedToken = await confirmRootTaskHistoryOwnerBuildLease(job, binding, token)
     const result = await (requireCurrentIntent === undefined
       ? runRootTaskHistoryEligibleOwnerBuildStep(pool, scope, intent)
       : runRootTaskHistoryEligibleOwnerBuildStep(pool, scope, intent, requireCurrentIntent))
@@ -235,15 +238,13 @@ export function createRootTaskHistoryEligibleOwnerBuildJobProcessor(pool: Pick<p
       return { status: "bootstrapped", replayed: result.replayed }
     }
     if (result?.status === "ready" && closedRecord(result, ["status", "certificate", "replayed"])
-      && typeof result.replayed === "boolean" && confirmedCertificate(result.certificate, data)) {
+      && typeof result.replayed === "boolean" && confirmsRootTaskHistoryOwnerBuildCertificate(result.certificate, data)) {
       return { status: "ready", replayed: result.replayed }
     }
     if (result?.status !== "advanced" || !closedRecord(result, ["status", "phase", "sourceGeneration"])
       || (result.phase !== "producer" && result.phase !== "verifier") || result.sourceGeneration !== data.expectedSourceGeneration) {
       throw resultInvalid()
     }
-    if (!matchesDelivery(job, binding) || !currentToken(job, token)) throw new Error("root_task_history_owner_build_lock_unconfirmed")
-    await job.moveToDelayed(Date.now() + DELAY_MS, token)
-    throw new DelayedError()
+    return delayRootTaskHistoryOwnerBuildDelivery(job, binding, confirmedToken)
   }
 }
