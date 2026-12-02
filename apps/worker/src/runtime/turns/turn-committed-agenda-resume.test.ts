@@ -2,9 +2,9 @@ import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
 import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
 import { buildCognitiveAgendaStepReceipt } from "./cognitive-agenda-progress-delta.js"
-import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
+import { buildCognitiveAgendaReceipt, COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
 import { committedAgendaHasNoActiveWork, committedAgendaReceipt, committedModelStart,
-  readCommittedAgenda, recheckCommittedAgenda } from "./turn-committed-agenda-resume.js"
+  readCommittedAgenda, readInputBoundStepAgenda, readStoredInputBoundStepAgenda, recheckCommittedAgenda } from "./turn-committed-agenda-resume.js"
 
 const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root" }
 const step = { id: "step-b", ordinal: 1, cursor: 9n, inputIds: ["steer-1"] }
@@ -41,6 +41,24 @@ describe("private committed Root agenda evidence", () => {
     expect(query.mock.calls[0]?.[1]).toEqual([scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId, step.id, agenda.idempotencyKey])
     await expect(recheckCommittedAgenda(fakeRows([{ ...agenda, payload: receiptAt("cd".repeat(32)) }]).client, scope, step, saved)).resolves.toBe(false)
     await expect(recheckCommittedAgenda(fakeRows([{ ...agenda, causationId: "wrong-cause" }]).client, scope, step, saved)).resolves.toBe(false)
+  })
+
+  it("only lets the input-bound reader admit a v1 receipt with the exact Step cursor and input IDs", async () => {
+    const legacy = buildCognitiveAgendaReceipt({ ...context, agenda: buildCognitiveActionAgenda(context),
+      inputThroughSequence: step.cursor, consumedInputIds: step.inputIds })
+    expect(legacy?.schemaVersion).toBe("agent-harness.cognitive-agenda-receipt.v1")
+    const event = { ...agenda, payload: legacy }
+    const { client } = fakeRows([event])
+    expect(readCommittedAgenda([event], scope, step)).toBeNull()
+    const bound = await readStoredInputBoundStepAgenda(client, scope, step)
+    expect(bound).toMatchObject({ eventId: event.id, startEventId: event.causationId })
+    await expect(recheckCommittedAgenda(client, scope, step, bound!)).resolves.toBe(true)
+    const noFence = buildCognitiveAgendaReceipt({ sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId, stepId: step.id,
+      agenda: buildCognitiveActionAgenda(context) })
+    expect(readInputBoundStepAgenda([{ ...event, payload: noFence }], scope, step)).toBeNull()
+    expect(readInputBoundStepAgenda([event], scope, { ...step, cursor: 8n })).toBeNull()
+    expect(readInputBoundStepAgenda([event], scope, { ...step, inputIds: ["wrong"] })).toBeNull()
+    expect(readInputBoundStepAgenda([event, { ...event, id: "duplicate" }], scope, step)).toBeNull()
   })
 
   it.each([

@@ -2,8 +2,12 @@ import { randomUUID } from "node:crypto"
 import type pg from "pg"
 import type { ExecutionOwnerFence, TurnExecutionOwnerFence } from "../execution-owner.js"
 import { lockTaskGraphScope } from "../subagents/task-graph-pg-state.js"
-import { committedAgendaHasNoActiveWork, readStoredCommittedAgenda } from "./turn-committed-agenda-resume.js"
-import { readStoredAgendaPredecessor, type AgendaStepRetirement, type AgendaSupersession } from "./turn-committed-agenda-supersession.js"
+import { committedAgendaHasNoActiveWork, readStoredInputBoundStepAgenda } from "./turn-committed-agenda-resume.js"
+import { committedAgendaRetirement, readStoredAgendaPredecessor, retireCommittedAgendaStep,
+  type AgendaStepRetirement, type AgendaSupersession } from "./turn-committed-agenda-supersession.js"
+import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
+import { turnEngineTenantTransaction, type TurnEnginePool } from "./turn-engine-owner-sql.js"
+import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
 import { hasExactConsumedStepInputs, parsePreAgendaStep, readBoundAgendaSteer, readPreAgendaSuccessor, SUPERSEDED_AGENDA_STEP_REASON,
   type PreAgendaStep } from "./turn-pre-agenda-resume.js"
 import { TurnEngineError, type TurnEngineEventInput } from "./turn-engine-types.js"
@@ -15,14 +19,14 @@ export type AgendaSuccessorBinding = Readonly<{ stepId: string; startEventId: st
 
 function conflict(): never { throw new TurnEngineError("persistence_conflict", "Superseded agenda successor no longer matches") }
 
-async function lockRoot(client: Client, owner: ExecutionOwnerFence, stepId?: string): Promise<TurnExecutionOwnerFence> {
+export async function lockRootAgendaAdmission(client: Client, owner: ExecutionOwnerFence, stepId?: string): Promise<TurnExecutionOwnerFence> {
   if (owner.kind !== "turn" || owner.taskId !== owner.rootTaskId) return conflict()
   await lockTaskGraphScope(client, { ...owner, parentTaskId: owner.taskId, parentAttemptCount: 1, stepId,
     turnLeaseOwner: owner.ownerId, turnLeaseVersion: owner.leaseVersion, parentLeaseOwner: owner.ownerId }, true)
   return owner
 }
 
-async function readRootTail(client: Client, owner: TurnExecutionOwnerFence): Promise<readonly Row[]> {
+export async function readRootAgendaTail(client: Client, owner: TurnExecutionOwnerFence): Promise<readonly Row[]> {
   return (await client.query<Row>(`SELECT "id", "taskId", "ordinal", "attempt", "status", "errorCode", "inputThroughSequence", "consumedInputIds"
     FROM "agent_steps" WHERE "sessionId" = $1 AND "turnId" = $2 AND ("taskId" IS NULL OR "taskId" = $3)
     ORDER BY "ordinal" DESC, "attempt" DESC LIMIT 2`, [owner.sessionId, owner.turnId, owner.rootTaskId])).rows
@@ -36,7 +40,7 @@ async function exactRetirement(client: Client, owner: TurnExecutionOwnerFence, r
 
 /** Before ordinary allocation, fence the prior retirement and the still-live input in the same transaction. */
 export async function lockNextAgendaSuccessor(client: Client, owner: ExecutionOwnerFence, receipt: AgendaStepRetirement, cursor: bigint): Promise<void> {
-  const root = await lockRoot(client, owner), [last, older] = await readRootTail(client, root)
+  const root = await lockRootAgendaAdmission(client, owner), [last, older] = await readRootAgendaTail(client, root)
   if (last?.id !== receipt.stepId || last.errorCode !== SUPERSEDED_AGENDA_STEP_REASON || older?.ordinal === last.ordinal || older?.status === "streaming"
     || !await committedAgendaHasNoActiveWork(client, root)) return conflict()
   const retired = await exactRetirement(client, root, receipt)
@@ -60,13 +64,13 @@ export async function admitAgendaSuccessorModelStart(client: Client, binding: Ag
   const { stepId, retirement } = binding
   if (event.type !== "model.started" || event.actor !== undefined || event.itemId !== null || event.correlationId !== stepId
     || event.idempotencyKey !== `turn:${event.owner.turnId}:event:model-started:${stepId}`) return conflict()
-  const owner = await lockRoot(client, event.owner, stepId), [last, older] = await readRootTail(client, owner)
+  const owner = await lockRootAgendaAdmission(client, event.owner, stepId), [last, older] = await readRootAgendaTail(client, owner)
   const step = last && parsePreAgendaStep(last, owner.taskId)
   if (!step || step.id !== stepId || last?.status !== "streaming" || older?.id !== retirement.stepId
     || !await committedAgendaHasNoActiveWork(client, owner)) return conflict()
   const retired = await exactRetirement(client, owner, retirement, step)
   if (retired.step.ordinal >= step.ordinal || !step.inputIds.includes(retired.steer.id)) return conflict()
-  const agenda = await readStoredCommittedAgenda(client, owner, step)
+  const agenda = await readStoredInputBoundStepAgenda(client, owner, step)
   const start = agenda && await readPreAgendaSuccessor(client, owner, retired.step, step,
     retired.closure.closedSequence, agenda.eventId, undefined, retirement.eventId)
   if (!agenda || !start || start.eventId !== binding.startEventId || start.eventId !== agenda.startEventId
@@ -75,4 +79,19 @@ export async function admitAgendaSuccessorModelStart(client: Client, binding: Ag
   const steer = await readBoundAgendaSteer(client, owner, step.cursor)
   if (steer === "conflict") return conflict()
   return steer === "none" ? null : { step, agenda, steer }
+}
+
+/** Serialize model admission and exact supersession through the same tenant transaction. */
+export async function appendAfterAgendaAdmission(pool: TurnEnginePool, input: TurnEngineEventInput,
+  admit: (client: Client) => Promise<AgendaSupersession | null>): Promise<{ id: string }> {
+  let closingAgenda = false
+  const result = await turnEngineTenantTransaction(pool, input.owner.userId, async client => {
+    const append = async (event: TurnEngineEventInput) => (await appendTurnEngineEventBatch(pool, [event], client))[0]!
+    const supersede = await admit(client)
+    closingAgenda = supersede !== null
+    if (supersede) return { retired: await retireCommittedAgendaStep(client, { ...supersede, owner: input.owner, append }) }
+    return { admitted: await append(input) }
+  }).catch((error: unknown) => { throw closingAgenda ? new TurnStateRefreshRetryError() : error })
+  if (result.retired) throw committedAgendaRetirement(result.retired)
+  return result.admitted
 }

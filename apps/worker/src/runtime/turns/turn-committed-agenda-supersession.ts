@@ -4,7 +4,7 @@ import { canonicalJson } from "@jobcopilot/shared"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
 import type { TurnEngineEventInput } from "./turn-engine-types.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
-import { readCommittedAgenda, type CommittedAgendaResume } from "./turn-committed-agenda-resume.js"
+import { readInputBoundStepAgenda, type CommittedAgendaResume } from "./turn-committed-agenda-resume.js"
 import { SUPERSEDED_AGENDA_STEP_REASON, ownedPreAgendaRootEvent, parsePreAgendaStep, preAgendaSequence, readBoundAgendaSteer, readPreAgendaSuccessor,
   type BoundAgendaSteer, type PreAgendaScope, type PreAgendaStep } from "./turn-pre-agenda-resume.js"
 
@@ -106,7 +106,7 @@ async function readRetiredAgenda(
   const body = close.payload as Row | null, closedSequence = preAgendaSequence(close.sequence)
   if (!body || Object.keys(body).sort().join(",") !== "errorCode,status,stepId,taskId" || body.status !== "interrupted"
     || body.errorCode !== SUPERSEDED_AGENDA_STEP_REASON || body.stepId !== step.id || body.taskId !== scope.rootTaskId) return null
-  const agenda = readCommittedAgenda(events, scope, step)
+  const agenda = readInputBoundStepAgenda(events, scope, step)
   if (!agenda || closedSequence === null || closedSequence <= agenda.sequence) return null
   const start = await readPreAgendaSuccessor(client, scope, undefined, step, 0n, agenda.eventId, { eventId: close.id, sequence: closedSequence })
   if (!start || start.eventId !== agenda.startEventId || start.sequence >= agenda.sequence) return null

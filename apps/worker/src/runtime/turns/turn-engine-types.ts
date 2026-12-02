@@ -24,12 +24,12 @@ export type TurnEngineStep = {
   /** Stored order allocated while holding the Turn row lock. */
   readonly ordinal: number
   readonly agendaSuccessor?: import("./turn-execution-agenda-supersession.js").AgendaSuccessorBinding
+  readonly ordinaryAgenda?: import("./turn-ordinary-objective-agenda-admission.js").FreshObjectiveAgendaAdmission
 }
 export type TurnEngineItem = {
   readonly id: string
   readonly revision: number
 }
-
 /** Private Scout jobs.get proof carried only to the result-item database write. */
 export type JobSourceProofCompletion = Readonly<{
   readonly schemaVersion: "agent-harness.v2.scout-job-source-proof.v1"
@@ -140,7 +140,7 @@ export type TurnEngineStore = {
     /** Private metadata, persisted only with the exact successful result-item CAS. */
     jobSourceProof?: JobSourceProofCompletion
   }): Promise<TurnEngineItem>
-  appendEvent(input: TurnEngineEventInput, proof?: TurnResumeState["preAgendaStep"] | TurnEngineStep["agendaSuccessor"]): Promise<{ id: string }>
+  appendEvent(input: TurnEngineEventInput, proof?: TurnResumeState["preAgendaStep"] | TurnEngineStep["agendaSuccessor" | "ordinaryAgenda"]): Promise<{ id: string }>
   appendEvents?(inputs: readonly TurnEngineEventInput[]): Promise<readonly { id: string }[]>
   recordFinalResponse(input: {
     owner: TurnExecutionOwnerFence
