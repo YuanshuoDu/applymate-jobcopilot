@@ -1,5 +1,7 @@
-import { createInterface } from "node:readline"
 import { Pool } from "pg"
+import {
+  ownerBuildFixtureControls, ownerBuildFixtureInput, restrictedOwnerBuildNominationPool,
+} from "./root-task-history-owner-build-v3-restart-mode.fixture.mjs"
 
 const pgUrl = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 const redisUrl = "redis://127.0.0.1:6379/15"
@@ -12,41 +14,7 @@ function assertDisposableServices(env) {
     || env.REDIS_URL !== redisUrl) throw new Error("owner_build_disposable_services_required")
 }
 
-function inScope(input) {
-  if (!input || !["a", "b", "dispatch"].includes(input.mode) || Object.keys(input).sort().join(",") !== "mode,ownerId,probeGoal,sourceSessionId"
-    || ![input.ownerId, input.probeGoal, input.sourceSessionId].every(value =>
-      typeof value === "string" && value.length > 0 && value.length <= 160 && value.trim() === value)) {
-    throw new Error("owner_build_fixture_input_invalid")
-  }
-  return input
-}
-
 function marker(value) { process.stdout.write(value + "\n") }
-
-function restrictedNominationPool() {
-  const pool = new Pool({ connectionString: pgUrl, application_name: "owner-build-nominator-" + process.pid, max: 1 })
-  return {
-    async connect() {
-      const client = await pool.connect()
-      const release = client.release.bind(client)
-      try {
-        if ((await client.query('SET ROLE "applymate_owner_history_build_nominator"')).command !== "SET") throw new Error()
-        const role = await client.query("SELECT CURRENT_USER::text AS role")
-        if (role.rowCount !== 1 || role.rows[0]?.role !== "applymate_owner_history_build_nominator") throw new Error()
-        marker("OWNER_BUILD_NOMINATOR_ATTESTED")
-        client.release = error => {
-          if (error) return release(error)
-          void client.query("RESET ROLE").then(() => release(), () => release(true))
-        }
-        return client
-      } catch {
-        release(true)
-        throw new Error("owner_build_nomination_role_unavailable")
-      }
-    },
-    end: () => pool.end(),
-  }
-}
 
 function observeQueries(pool, sourceSessionId, phase) {
   const calls = { coverage: false, source: false, replay: false }
@@ -75,27 +43,6 @@ function observeQueries(pool, sourceSessionId, phase) {
     ? connect((error, client, release) => callback(error, client ? instrument(client) : client, release))
     : connect().then(instrument)
   return calls
-}
-
-function controls() {
-  let phase = "idle", release
-  const proceed = new Promise(resolve => { release = resolve })
-  const commands = createInterface({ input: process.stdin, crlfDelay: Infinity })
-  const stopped = new Promise(resolve => commands.once("close", () => { release(false); resolve() }))
-  commands.on("line", line => {
-    if (line === "arm-probe" && phase === "idle") {
-      phase = "capture"
-      marker("OWNER_BUILD_PROBE_ARMED")
-    } else if (line === "resume-probe" && phase === "capture") {
-      phase = "replay"
-      release(true)
-    } else if (line === "shutdown") commands.close()
-    else {
-      process.exitCode = 1
-      commands.close()
-    }
-  })
-  return { stopped, proceed, phase: () => phase, close: () => commands.close() }
 }
 
 function historyProjection(request) {
@@ -169,7 +116,7 @@ async function startRuntime(pool, input, control, readStats, storeBootstrap) {
   ])
   const workerId = "owner-build-witness-" + process.pid
   // ObjectiveStart already persists canonical Turn dispatch for the bootstrap recovery scanner.
-  const nominationPool = input.mode === "dispatch" ? restrictedNominationPool() : undefined
+  const nominationPool = input.mode === "dispatch" ? restrictedOwnerBuildNominationPool(pgUrl, marker) : undefined
   try {
     await startup.startProductionWorkerRuntime({ pool, workerId,
       rootTaskHistoryOwnerBuild: nominationPool ? { nominationPool } : true,
@@ -207,7 +154,7 @@ async function startRuntime(pool, input, control, readStats, storeBootstrap) {
 async function run(input) {
   const pool = new Pool({ connectionString: pgUrl, application_name: "owner-build-witness-" + process.pid,
     max: 8, connectionTimeoutMillis: 5_000 })
-  const control = controls()
+  const control = ownerBuildFixtureControls(marker)
   const reads = observeQueries(pool, input.sourceSessionId, control.phase)
   let bootstrap, nominationPool
   try {
@@ -230,7 +177,7 @@ async function run(input) {
 
 try {
   assertDisposableServices(process.env)
-  await run(inScope(JSON.parse(process.argv[2] ?? "null")))
+  await run(ownerBuildFixtureInput(JSON.parse(process.argv[2] ?? "null")))
 } catch {
   process.stderr.write("OWNER_BUILD_CHILD_FAILED\n")
   process.exitCode = 1
