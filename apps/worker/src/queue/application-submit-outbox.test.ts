@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { Pool } from "pg"
 import { drainApplicationSubmitOutbox, startApplicationSubmitOutboxPublisher, APPLICATION_SUBMIT_OUTBOX_TOPIC } from "./application-submit-outbox.js"
 import { settledFillResumeAttachment } from "./application-submit-settled-resume-attachment.js"
+import { prepareApplicationSubmitOutboxOwnerScope } from "./application-submit-outbox-owner-scope.js"
 import type { ApplyTaskSubmitPayload } from "@jobcopilot/shared"
 
 const mockReconcileClaimedSubmissionUncertain = vi.hoisted(() => vi.fn().mockResolvedValue(true))
@@ -29,16 +30,18 @@ const makeOutbox = () => ({
   attemptCount: 0, publishedAt: null as Date | null, lastError: null as string | null,
 })
 type FixtureOptions = { turnId?: string; checkpoint?: string; taskStatus?: string; jobWorkflow?: string; failAckOnce?: boolean; failRemoveOnce?: boolean; removeDeletesJob?: boolean; jobState?: string; paused?: boolean; lock?: string | null; approvalExpired?: boolean; approvalProblem?: "missing" | "revoked" | "mismatched"; accountStatus?: string; terminalOnRollback?: boolean; attemptsMade?: number; attempts?: number }
-  & { jobStatus?: string; terminalProof?: unknown }
+  & { jobStatus?: string; terminalProof?: unknown; data?: unknown; lockedData?: unknown; failPendingScanOnce?: boolean }
 
 function makeFixture(options: FixtureOptions = {}) {
   const state = {
-    outbox: makeOutbox(),
+    outbox: { ...makeOutbox(), payload: options.data ?? intent },
     task: { status: options.taskStatus ?? "filling", checkpoint: options.checkpoint ?? "submission_authorized",
       workerTaskId, sessionId: identity.sessionId, fillTurnId: options.turnId ?? identity.fillTurnId },
     job: { status: options.jobStatus ?? "saved", workflowState: options.jobWorkflow ?? "queued" },
   }
   let transactionSnapshot: typeof state | null = null
+  let tenant: unknown
+  let failPendingScanOnce = options.failPendingScanOnce ?? false
   let failAckOnce = options.failAckOnce ?? false
   let failRemoveOnce = options.failRemoveOnce ?? false
   let terminalProof: unknown = options.terminalProof
@@ -53,17 +56,32 @@ function makeFixture(options: FixtureOptions = {}) {
   const client = {
     query: vi.fn(async (rawSql: string, values: unknown[] = []) => {
       const sql = rawSql.replace(/\s+/g, " ").trim()
-      if (sql === "BEGIN") { transactionSnapshot = structuredClone(state); return result([]) }
-      if (sql === "COMMIT") { transactionSnapshot = null; return result([]) }
+      if (sql === "BEGIN") { tenant = undefined; transactionSnapshot = structuredClone(state); return result([]) }
+      if (sql === "COMMIT") { tenant = undefined; transactionSnapshot = null; return { ...result([]), command: "COMMIT" } }
       if (sql === "ROLLBACK") {
         if (transactionSnapshot) {
           Object.assign(state.outbox, transactionSnapshot.outbox); Object.assign(state.task, transactionSnapshot.task); Object.assign(state.job, transactionSnapshot.job)
         }
         transactionSnapshot = null
         if (options.terminalOnRollback) state.outbox.lastError = "terminal:concurrent_drain"
-        return result([])
+        tenant = undefined
+        return { ...result([]), command: "ROLLBACK" }
       }
-      if (sql.startsWith("SELECT set_config(")) return result([])
+      if (sql.startsWith("SELECT set_config(")) { tenant = values[1]; return result([]) }
+      if (sql.includes("row_security_active")) return result([{ scoped: true }])
+      if (sql.includes("has_column_privilege")) return result([{ writable: true }])
+      if (sql.includes('AS "ownerId"')) {
+        expect(tenant).toBe(values[3])
+        expect(sql.split('FROM')[0]).not.toContain("payload")
+        if (failPendingScanOnce && Number(values[1]) > 0 && !sql.includes('"publishedAt" IS NOT NULL')) {
+          failPendingScanOnce = false
+          throw new Error("Injected pending scan error with a private identity")
+        }
+        const matches = values[0] === topic && Number(values[1]) > 0 && values[3] === identity.userId
+          && (state.outbox.publishedAt !== null) === sql.includes('"publishedAt" IS NOT NULL')
+          && !state.outbox.lastError?.startsWith("terminal:") && (values[2] === null || state.outbox.id > String(values[2]))
+        return result(matches ? [{ id: state.outbox.id, ownerId: identity.userId }] : [])
+      }
       if (sql.includes('FROM "agent_outbox"') && sql.includes('WHERE "topic" = $1')) {
         const matches = values[0] === topic && (sql.includes('"publishedAt" IS NOT NULL')
           ? state.outbox.publishedAt !== null && !state.outbox.lastError?.startsWith("terminal:")
@@ -73,13 +91,15 @@ function makeFixture(options: FixtureOptions = {}) {
           idempotencyKey: state.outbox.idempotencyKey, payload: state.outbox.payload }] : [])
       }
       if (sql.includes('FROM "agent_outbox"') && sql.includes('WHERE "id" = $1')) {
-        const matches = values[0] === state.outbox.id && values[1] === topic && (sql.includes('"publishedAt" IS NOT NULL')
+        if (sql.includes("submit_session")) expect(tenant).toBe(values[2])
+        const matches = (values.length < 3 || values[2] === identity.userId) && values[0] === state.outbox.id && values[1] === topic && (sql.includes('"publishedAt" IS NOT NULL')
           ? state.outbox.publishedAt !== null
           : state.outbox.publishedAt === null && !state.outbox.lastError?.startsWith("terminal:"))
+        const data = sql.endsWith("FOR UPDATE") ? options.lockedData ?? state.outbox.payload : state.outbox.payload
         return result(matches ? [{ id: state.outbox.id, topic, aggregateId: state.outbox.aggregateId,
-          idempotencyKey: state.outbox.idempotencyKey, payload: state.outbox.payload }] : [])
+          idempotencyKey: state.outbox.idempotencyKey, payload: data }] : [])
       }
-      if (sql.includes('FROM "agent_sessions"')) return result([{ id: identity.sessionId }])
+      if (sql.startsWith("SELECT") && sql.includes('FROM "agent_sessions"')) return result([{ id: identity.sessionId }])
       if (sql.includes('FROM "agent_turns"')) return result([{ id: identity.fillTurnId }])
       if (sql.includes('FROM "sub_agent_tasks" AS filler')) return result([{ id: "filler-1" }])
       if (sql.includes('SELECT "sessionId", "fillTurnId", "fillTurnSessionId", "fillTurnUserId" FROM "application_tasks"')) {
@@ -130,6 +150,11 @@ function makeFixture(options: FixtureOptions = {}) {
       if (sql.startsWith('INSERT INTO "application_task_events"') && sql.includes("submission_terminal_observed")) {
         terminalProof = JSON.parse(String(values[1])) as unknown
         return result([], 1)
+      }
+      if (sql.startsWith('UPDATE "agent_outbox"') && sql.includes("submit_session")) {
+        expect(tenant).toBe(values[values.length - 3])
+        if (tenant !== identity.userId || values.at(-2) !== state.outbox.idempotencyKey ||
+          String(values.at(-1)) !== JSON.stringify(state.outbox.payload)) return result([], 0)
       }
       if (sql.startsWith('UPDATE "agent_outbox"') && sql.includes('"publishedAt" = CURRENT_TIMESTAMP')) {
         if (failAckOnce) { failAckOnce = false; throw new Error("injected acknowledgement failure") }
@@ -625,5 +650,124 @@ describe("application submit outbox publisher", () => {
     await expect(drainApplicationSubmitOutbox(fixture.pool, fixture.queue as never)).rejects.toThrow("injected queue failure")
 
     expect(fixture.state.outbox.lastError).toBe("terminal:concurrent_drain")
+  })
+})
+
+describe("owner-scoped submit outbox attachment", () => {
+  beforeEach(() => {
+    mockReconcileClaimedSubmissionUncertain.mockReset().mockResolvedValue(true)
+    mockStage.mockReset().mockResolvedValue("staged")
+  })
+
+  it("binds a prepared capability to the verifying pool and forbids a custom drain override", async () => {
+    const fixture = makeFixture(), other = makeFixture()
+    const ownerScope = await prepareApplicationSubmitOutboxOwnerScope(fixture.pool, [identity.userId])
+    const customDrain = vi.fn()
+    const badOptions = { ownerScope, drain: customDrain } as unknown as Parameters<typeof startApplicationSubmitOutboxPublisher>[2]
+    expect(() => startApplicationSubmitOutboxPublisher(fixture.pool, fixture.queue as never, badOptions))
+      .toThrow("application_submit_outbox_owner_scope_options_invalid")
+    expect(() => startApplicationSubmitOutboxPublisher(other.pool, other.queue as never, { ownerScope }))
+      .toThrow("application_submit_outbox_owner_scope_invalid")
+    expect(customDrain).not.toHaveBeenCalled()
+    expect(other.pool.connect).not.toHaveBeenCalled()
+    expect(other.queue.isPaused).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { name: "foreign envelope", data: { ...intent, userId: "foreign-owner", submitPayload: { ...payload, userId: "foreign-owner" } } },
+    { name: "malformed envelope", data: { workerTaskId: "foreign-worker-task" } },
+    { name: "changed locked envelope", lockedData: { ...intent, jobId: "other-job", submitPayload: { ...payload, jobId: "other-job" } } },
+  ])("quiesces a $name before observing Redis identity or acknowledging", async options => {
+    const fixture = makeFixture(options)
+    const scope = await prepareApplicationSubmitOutboxOwnerScope(fixture.pool, [identity.userId])
+    await expect(drainApplicationSubmitOutbox(fixture.pool, fixture.queue as never, 25, scope)).resolves.toBe(0)
+    expect(fixture.queue.getJob).not.toHaveBeenCalled()
+    expect(fixture.redis.get).not.toHaveBeenCalled()
+    expect(fixture.queue.add).not.toHaveBeenCalled()
+    expect(mockReconcileClaimedSubmissionUncertain).not.toHaveBeenCalled()
+    expect(mockStage).not.toHaveBeenCalled()
+    expect(fixture.state.outbox).toMatchObject({ publishedAt: null, attemptCount: 0, lastError: null })
+  })
+
+  it("marks the scoped mismatch without probing an unproved Worker task", async () => {
+    const fixture = makeFixture()
+    fixture.state.task.workerTaskId = "current-other-task"
+    const scope = await prepareApplicationSubmitOutboxOwnerScope(fixture.pool, [identity.userId])
+    await expect(drainApplicationSubmitOutbox(fixture.pool, fixture.queue as never, 25, scope)).resolves.toBe(0)
+    expect(fixture.queue.getJob).not.toHaveBeenCalled()
+    expect(fixture.redis.get).not.toHaveBeenCalled()
+    expect(fixture.queue.add).not.toHaveBeenCalled()
+    expect(fixture.state.outbox).toMatchObject({ publishedAt: null, lastError: "terminal:worker_task_id_mismatch" })
+  })
+
+  it("binds the owner and exact envelope again for retry and publish ACK after Redis acceptance", async () => {
+    const fixture = makeFixture({ failAckOnce: true })
+    const scope = await prepareApplicationSubmitOutboxOwnerScope(fixture.pool, [identity.userId])
+    const drain = () => drainApplicationSubmitOutbox(fixture.pool, fixture.queue as never, 25, scope)
+    await expect(drain()).rejects.toThrow("injected acknowledgement failure")
+    expect(fixture.state.outbox).toMatchObject({ publishedAt: null, attemptCount: 1, lastError: "queue_delivery_or_ack_failed" })
+    await expect(drain()).resolves.toBe(1)
+    expect(fixture.state.outbox).toMatchObject({ publishedAt: expect.any(Date), attemptCount: 2, lastError: null })
+    expect(fixture.queue.add).toHaveBeenCalledTimes(1)
+    const exactWrites = fixture.client.query.mock.calls.filter(([sql]) => sql.startsWith('UPDATE "agent_outbox"'))
+    expect(exactWrites).toHaveLength(3)
+    for (const [sql, parameters] of exactWrites) {
+      expect(sql).toContain("submit_session")
+      expect(parameters?.slice(-3)).toEqual([identity.userId, fixture.state.outbox.idempotencyKey, JSON.stringify(intent)])
+    }
+  })
+
+  it("continues a published recovery when the pending scan fails and reports a fixed diagnostic", async () => {
+    const fixture = makeFixture({
+      failPendingScanOnce: true, taskStatus: "submitted", checkpoint: "submission_verified",
+      jobStatus: "applied", jobWorkflow: "submitted", terminalProof: completedProof,
+    })
+    fixture.state.outbox.publishedAt = new Date()
+    mockReconcileClaimedSubmissionUncertain.mockImplementation(async (
+      _pool: unknown, _scope: unknown, _worker: unknown, validate: (client: unknown) => Promise<boolean>,
+    ) => validate(fixture.client))
+    const ownerScope = await prepareApplicationSubmitOutboxOwnerScope(fixture.pool, [identity.userId])
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined)
+    try {
+      const publisher = startApplicationSubmitOutboxPublisher(fixture.pool, fixture.queue as never, { ownerScope, pollMs: 30_000 })
+      await publisher.close()
+      expect(mockStage).toHaveBeenCalledExactlyOnceWith(fixture.client, intent, terminalEventId)
+      expect(fixture.state.outbox.lastError).toBe("terminal:attempt_already_claimed_or_terminal")
+      expect(log.mock.calls).toEqual([["[application-submit-outbox] owner-scoped drain failed"]])
+    } finally { log.mockRestore() }
+  })
+
+  it("joins the exact attached terminal recovery before its scoped terminal ACK", async () => {
+    const fixture = makeFixture({
+      taskStatus: "submitted", checkpoint: "submission_verified", jobStatus: "applied", jobWorkflow: "submitted",
+      terminalProof: completedProof,
+    })
+    fixture.state.outbox.publishedAt = new Date()
+    mockReconcileClaimedSubmissionUncertain.mockImplementation(async (
+      pool: unknown, scope: unknown, worker: unknown, validate: (client: unknown) => Promise<boolean>,
+    ) => {
+      expect(pool).toBe(fixture.pool)
+      expect(scope).toMatchObject({ userId: identity.userId, sessionId: identity.sessionId, approvalId: identity.receiptId })
+      expect(worker).toBe(workerTaskId)
+      return validate(fixture.client)
+    })
+    let startAttachment!: () => void, finishAttachment!: () => void
+    const entered = new Promise<void>(resolve => { startAttachment = resolve })
+    const allow = new Promise<void>(resolve => { finishAttachment = resolve })
+    mockStage.mockImplementation(async () => { startAttachment(); await allow; return "staged" })
+    const ownerScope = await prepareApplicationSubmitOutboxOwnerScope(fixture.pool, [identity.userId])
+    const publisher = startApplicationSubmitOutboxPublisher(fixture.pool, fixture.queue as never, { ownerScope, pollMs: 30_000 })
+    const closed = vi.fn()
+    const joined = publisher.close().then(closed)
+    try {
+      await Promise.race([entered, joined.then(() => { throw new Error("attachment failed to start") })])
+      expect(mockStage).toHaveBeenCalledExactlyOnceWith(fixture.client, intent, terminalEventId)
+      expect(closed).not.toHaveBeenCalled()
+      expect(fixture.state.outbox.lastError).toBeNull()
+    } finally { finishAttachment(); await joined }
+    expect(fixture.state.outbox.lastError).toBe("terminal:attempt_already_claimed_or_terminal")
+    const terminalWrite = fixture.client.query.mock.calls.find(([sql]) => sql.startsWith('UPDATE "agent_outbox"'))
+    expect(terminalWrite?.[0]).toContain("submit_session")
+    expect(terminalWrite?.[1]?.slice(-3)).toEqual([identity.userId, fixture.state.outbox.idempotencyKey, JSON.stringify(intent)])
   })
 })
