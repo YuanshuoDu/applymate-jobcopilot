@@ -8,6 +8,10 @@ import {
   isRootTaskHistoryEligibleSourceGeneration, ROOT_TASK_HISTORY_ELIGIBLE_INITIAL_GENERATION,
 } from "../runtime/context/root-task-history-eligible-directory-generation.js"
 import {
+  isTrustedRootTaskHistoryOwnerBuildStartAnchor, parseRootTaskHistoryOwnerBuildStartAnchorIdentity,
+  type RootTaskHistoryOwnerBuildStartAnchor, type RootTaskHistoryOwnerBuildStartAnchorIdentity,
+} from "./root-task-history-owner-build-start-anchor.js"
+import {
   runRootTaskHistoryEligibleOwnerBuildStep, type RootTaskHistoryEligibleOwnerBuildAdmission, type RootTaskHistoryEligibleOwnerBuildIntent,
 } from "../runtime/context/root-task-history-eligible-owner-build-step.js"
 import { isEligibleHistoryIdentifier } from "../runtime/context/root-task-history-eligible-run-insert.js"
@@ -15,25 +19,34 @@ import { isEligibleHistoryIdentifier } from "../runtime/context/root-task-histor
 export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME = "root-task-history-eligible-owner-build"
 export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME = "owner-build-step"
 export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA = "agent-harness.v2.root-task-history-eligible-owner-build-job.v1"
+export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2 = "agent-harness.v2.root-task-history-eligible-owner-build-job.v2"
 export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_LOCK_MS = 30_000
 const DELAY_MS = 500
 const ID_PREFIX = "root-task-history-eligible-owner-build-"
 const SEMANTICS = OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
 
-export type RootTaskHistoryEligibleOwnerBuildJobData = Readonly<{
+type V1Data = Readonly<{
   schemaVersion: typeof ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA
   semanticsVersion: typeof SEMANTICS
   userId: string
 }> & RootTaskHistoryEligibleOwnerBuildIntent
+export type RootTaskHistoryEligibleOwnerBuildJobDataV2 = Readonly<{
+  schemaVersion: typeof ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2
+  semanticsVersion: typeof SEMANTICS
+  userId: string
+  sourceAnchor: RootTaskHistoryOwnerBuildStartAnchorIdentity
+}> & RootTaskHistoryEligibleOwnerBuildIntent
+export type RootTaskHistoryEligibleOwnerBuildJobData = V1Data | RootTaskHistoryEligibleOwnerBuildJobDataV2
 
 const BINDING: unique symbol = Symbol("rootTaskHistoryEligibleOwnerBuildJob")
-export type RootTaskHistoryEligibleOwnerBuildJobBinding = Readonly<{
+type BindingFor<Data extends RootTaskHistoryEligibleOwnerBuildJobData> = Readonly<{
   readonly [BINDING]: true
   id: string
   name: typeof ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME
   queueName: typeof ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME
-  data: RootTaskHistoryEligibleOwnerBuildJobData
+  data: Data
 }>
+export type RootTaskHistoryEligibleOwnerBuildJobBinding = BindingFor<V1Data> | BindingFor<RootTaskHistoryEligibleOwnerBuildJobDataV2>
 const trustedBindings = new WeakSet<RootTaskHistoryEligibleOwnerBuildJobBinding>()
 
 type Delivery = Pick<Job<unknown>, "queueName" | "name" | "id" | "data" | "token" | "attemptsStarted"
@@ -62,37 +75,74 @@ function closedIntent(value: unknown, prefix: readonly string[] = []): value is 
   return closedRecord(value, [...fields, "expectedSourceGeneration"]) && value.kind === "advance"
     && consentVersion(value.expectedConsentVersion) && isRootTaskHistoryEligibleSourceGeneration(value.expectedSourceGeneration)
 }
-function parseData(value: unknown): RootTaskHistoryEligibleOwnerBuildJobData | undefined {
-  const fields = ["schemaVersion", "semanticsVersion", "userId"]
-  if (!closedIntent(value, fields)) return undefined
-  const data = value as RootTaskHistoryEligibleOwnerBuildJobData
-  return data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA
-    && data.semanticsVersion === SEMANTICS && canonicalUserId(data.userId) ? data : undefined
+export function parseRootTaskHistoryEligibleOwnerBuildJobData(value: unknown): RootTaskHistoryEligibleOwnerBuildJobData | undefined {
+  const prefix = ["schemaVersion", "semanticsVersion", "userId"]
+  if (closedIntent(value, prefix)) {
+    const data = value as V1Data
+    return data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA
+      && data.semanticsVersion === SEMANTICS && canonicalUserId(data.userId) ? data : undefined
+  }
+  if (!closedIntent(value, [...prefix, "sourceAnchor"])) return undefined
+  const data = value as RootTaskHistoryEligibleOwnerBuildJobDataV2
+  const sourceAnchor = parseRootTaskHistoryOwnerBuildStartAnchorIdentity(data.sourceAnchor)
+  return data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2
+    && data.semanticsVersion === SEMANTICS && canonicalUserId(data.userId) && sourceAnchor ? data : undefined
 }
 function jobId(data: RootTaskHistoryEligibleOwnerBuildJobData): string {
-  const key = [data.schemaVersion, data.semanticsVersion, data.userId, data.expectedConsentVersion, data.kind,
-    data.kind === "advance" ? data.expectedSourceGeneration : null]
+  const key = data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA
+    ? [data.schemaVersion, data.semanticsVersion, data.userId, data.expectedConsentVersion, data.kind,
+      data.kind === "advance" ? data.expectedSourceGeneration : null]
+    : [data.schemaVersion, data.semanticsVersion, data.userId, data.expectedConsentVersion, data.kind,
+      data.kind === "advance" ? data.expectedSourceGeneration : null, data.sourceAnchor.sessionId, data.sourceAnchor.turnId,
+      data.sourceAnchor.rootTaskId, data.sourceAnchor.nativeStartEventId, data.sourceAnchor.nativeStartEventIdempotencyKey,
+      data.sourceAnchor.nativeStartOutboxId, data.sourceAnchor.nativeStartOutboxTopic,
+      data.sourceAnchor.nativeStartOutboxIdempotencyKey, data.sourceAnchor.startWitnessEventId, data.sourceAnchor.startWitnessXid8]
   return ID_PREFIX + createHash("sha256").update(JSON.stringify(key)).digest("hex")
+}
+function issueBinding<Data extends RootTaskHistoryEligibleOwnerBuildJobData>(data: Data): BindingFor<Data> {
+  const binding = Object.freeze({ [BINDING]: true as const, id: jobId(data),
+    name: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME, queueName: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME, data })
+  trustedBindings.add(binding as RootTaskHistoryEligibleOwnerBuildJobBinding)
+  return binding
 }
 
 /** Issue a private binding from the trusted owner scope, never from a delivered job's data. */
 export function bindRootTaskHistoryEligibleOwnerBuildJob(scope: TenantScope,
-  intent: RootTaskHistoryEligibleOwnerBuildIntent): RootTaskHistoryEligibleOwnerBuildJobBinding {
+  intent: RootTaskHistoryEligibleOwnerBuildIntent): BindingFor<V1Data>
+export function bindRootTaskHistoryEligibleOwnerBuildJob(scope: TenantScope,
+  intent: RootTaskHistoryEligibleOwnerBuildIntent, anchor: RootTaskHistoryOwnerBuildStartAnchor): BindingFor<RootTaskHistoryEligibleOwnerBuildJobDataV2>
+export function bindRootTaskHistoryEligibleOwnerBuildJob(scope: TenantScope,
+  intent: RootTaskHistoryEligibleOwnerBuildIntent, anchor?: RootTaskHistoryOwnerBuildStartAnchor): RootTaskHistoryEligibleOwnerBuildJobBinding {
   if (!closedRecord(scope, ["userId"]) || !canonicalUserId(scope.userId) || !closedIntent(intent)) {
     throw new TypeError("root_task_history_owner_build_binding_invalid")
   }
-  const data = Object.freeze({ ...intent, schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA,
-    semanticsVersion: SEMANTICS, userId: scope.userId })
-  const binding = Object.freeze({ [BINDING]: true as const, id: jobId(data),
-    name: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME, queueName: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME, data })
-  trustedBindings.add(binding)
-  return binding
+  if (anchor === undefined) {
+    const data: V1Data = Object.freeze({ ...intent, schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA,
+      semanticsVersion: SEMANTICS, userId: scope.userId })
+    return issueBinding(data)
+  }
+  if (!isTrustedRootTaskHistoryOwnerBuildStartAnchor(anchor) || anchor.userId !== scope.userId) {
+    throw new TypeError("root_task_history_owner_build_binding_invalid")
+  }
+  const sourceAnchor = parseRootTaskHistoryOwnerBuildStartAnchorIdentity({
+    sessionId: anchor.sessionId, turnId: anchor.turnId, rootTaskId: anchor.rootTaskId,
+    nativeStartEventId: anchor.nativeStartEventId,
+    nativeStartEventIdempotencyKey: anchor.nativeStartEventIdempotencyKey,
+    nativeStartOutboxId: anchor.nativeStartOutboxId, nativeStartOutboxTopic: anchor.nativeStartOutboxTopic,
+    nativeStartOutboxIdempotencyKey: anchor.nativeStartOutboxIdempotencyKey,
+    startWitnessEventId: anchor.startWitnessEventId, startWitnessXid8: anchor.startWitnessXid8,
+  })
+  if (!sourceAnchor) throw new TypeError("root_task_history_owner_build_binding_invalid")
+  const data: RootTaskHistoryEligibleOwnerBuildJobDataV2 = Object.freeze({ ...intent,
+    schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2,
+    semanticsVersion: SEMANTICS, userId: scope.userId, sourceAnchor })
+  return issueBinding(data)
 }
 function exactDelivery(job: Delivery): { id: string; data: RootTaskHistoryEligibleOwnerBuildJobData } | undefined {
   const { id, name, queueName, repeatJobKey } = job
   if (typeof id !== "string" || name !== ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME
     || queueName !== ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME || repeatJobKey !== undefined) return undefined
-  const data = parseData(job.data)
+  const data = parseRootTaskHistoryEligibleOwnerBuildJobData(job.data)
   return data && jobId(data) === id ? { id, data } : undefined
 }
 function matchesDelivery(job: Delivery, binding: RootTaskHistoryEligibleOwnerBuildJobBinding): boolean {
@@ -132,6 +182,9 @@ export function createRootTaskHistoryEligibleOwnerBuildJobProcessor(pool: Pick<p
   binding?: RootTaskHistoryEligibleOwnerBuildJobBinding, requireCurrentIntent?: RootTaskHistoryEligibleOwnerBuildAdmission): Processor | undefined {
   if (binding === undefined) return undefined
   if (!trustedBindings.has(binding)) throw new TypeError("root_task_history_owner_build_binding_invalid")
+  if (binding.data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2 && requireCurrentIntent === undefined) {
+    throw new TypeError("root_task_history_owner_build_v2_anchor_required")
+  }
   const data = binding.data, scope = Object.freeze({ userId: data.userId })
   const { expectedConsentVersion } = data
   const intent: RootTaskHistoryEligibleOwnerBuildIntent = Object.freeze(data.kind === "bootstrap"
