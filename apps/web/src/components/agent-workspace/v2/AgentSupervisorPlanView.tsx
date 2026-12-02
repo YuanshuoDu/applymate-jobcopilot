@@ -12,7 +12,7 @@ import { latestWriterArtifact } from './draft-artifact-projection'
 import type { SelectedJobBatchCommandResult } from './selected-job-batch-command'
 import type { VerifiedShortlistPreparationRequest } from './VerifiedShortlistPreparation'
 import { resolveCurrentSelectedJobBatchTurn, SelectedJobBatchPlanProgress } from './SelectedJobBatchPlanProgress'
-import { buildTaskGraphTaskLookupUrl, planLedgerMatchesIdentity, resolveTaskGraphPlanInspectionSelection, selectedTaskGraphIdentity, type TaskGraphLookup } from './task-graph-plan-query'
+import { latestTaskGraphItem, planLedgerMatchesIdentity, readTaskGraphLookup, resolveTaskGraphPlanInspectionSelection, selectedTaskGraphIdentity, type TaskGraphLookup } from './task-graph-plan-query'
 import type { CurrentTaskGraphSelection } from './task-graph-current-plan-selection'
 import type { SupervisorTaskSummary, SupervisorTurnSummary } from './task-tree-projection'
 import type { TimelineItem } from './timeline-reducer'
@@ -55,11 +55,12 @@ export function AgentSupervisorPlanView({
   readonly onPrepareBatch?: (request: VerifiedShortlistPreparationRequest) => Promise<SelectedJobBatchCommandResult>
   readonly onReturnToCurrent: () => void
 }) {
-  const { lang, t } = useI18n()
+  const { lang } = useI18n()
   const selection = resolveTaskGraphPlanInspectionSelection({ sessionId, selectedNodeId, selectedNode, turns, tasks, items })
   const turnId = selection.kind === 'selected' ? selection.turnId : null
+  const historyLookup = useMemo(() => turnId ? readTaskGraphLookup(latestTaskGraphItem(items, sessionId, turnId)) : null, [items, sessionId, turnId])
   const currentBatch = resolveCurrentSelectedJobBatchTurn(turns, sessionId, activeTurnProjection)
-  const planIdentity = turnId ? selectedTaskGraphIdentity(items, sessionId, turnId) : currentPlan?.lookup?.identity
+  const planIdentity = turnId ? historyLookup?.identity : currentPlan?.lookup?.identity
   const selectionIdentity = JSON.stringify([sessionId, selection.kind, selectedNodeId ?? null, turnId ?? currentPlan?.turnId ?? null,
     planIdentity?.graphItemId ?? null, planIdentity?.rootTaskId ?? null, planIdentity?.revision ?? null])
   const selectionEpoch = useRef({ identity: selectionIdentity, value: 0 })
@@ -80,8 +81,7 @@ export function AgentSupervisorPlanView({
   )
   const batchGraph = batchTurnId ? selectedTaskGraphIdentity(items, sessionId, batchTurnId) : null
   const batchIsActive = Boolean(focusedBatchTurnId || batchTurnId && batchTurnId === currentBatch.activeTurnId)
-  const url = useMemo(() => turnId ? buildTaskGraphTaskLookupUrl(sessionId, items, turnId) : null, [items, sessionId, turnId])
-  const expected = useMemo(() => turnId ? selectedTaskGraphIdentity(items, sessionId, turnId) : null, [items, sessionId, turnId])
+  const url = historyLookup?.url ?? null
   const historyQuery = useApi<TaskResponse>(url ?? '', { enabled: selection.kind === 'selected' && Boolean(url) })
   const refreshKey = Number.isSafeInteger(lifecycleRevision) && lifecycleRevision >= 0 ? lifecycleRevision : 0
   const lastRefreshKey = useRef(refreshKey)
@@ -90,14 +90,14 @@ export function AgentSupervisorPlanView({
     lastRefreshKey.current = refreshKey
     if (shouldRefetchSelectedPlan(previous, refreshKey, selection.kind, url)) void historyQuery.refetch()
   }, [historyQuery.refetch, refreshKey, selection.kind, url])
-  const matchingLedger = expected && planLedgerMatchesIdentity(historyQuery.data?.planLedger, expected)
-  const unavailable = selection.kind === 'unavailable' || !turnId || !url || !expected
-    || Boolean(!historyQuery.loading && !matchingLedger)
+  const selectedHistory = historyLookup && planLedgerMatchesIdentity(historyQuery.data?.planLedger, historyLookup.identity) ? historyLookup : null
+  const historyTasks = selectedHistory ? tasksForGraph(selectedHistory, historyQuery.data?.tasks) : []
+  const unavailable = selection.kind === 'unavailable' || !historyLookup || (!historyQuery.loading && !selectedHistory)
 
   const batchProgress = batchTurnId && <SelectedJobBatchPlanProgress sessionId={sessionId} turnId={batchTurnId}
     expectedGraph={batchGraph} active={batchIsActive} lifecycleRevision={lifecycleRevision} />
   const inspectedPlan = selection.kind !== 'current' && <section aria-label={taskGraphPlanLabel(lang, 'agent.taskGraph.selectedPlan')}
-    data-agent-plan-inspection="true" data-plan-inspection-state={unavailable ? 'unavailable' : historyQuery.loading && !matchingLedger ? 'loading' : 'selected'}>
+    data-agent-plan-inspection="true" data-plan-inspection-state={unavailable ? 'unavailable' : historyQuery.loading && !selectedHistory ? 'loading' : 'selected'}>
     <div style={contextStyle}>
       <div>
         <strong>{taskGraphPlanLabel(lang, 'agent.taskGraph.selectedPlan')}</strong>
@@ -109,14 +109,17 @@ export function AgentSupervisorPlanView({
     </div>
     {unavailable
       ? <p role="status" style={messageStyle}>{taskGraphPlanLabel(lang, 'agent.taskGraph.planUnavailable')}</p>
-      : historyQuery.loading && !matchingLedger
-        ? <p role="status" style={messageStyle}>{taskGraphPlanLabel(lang, 'agent.taskGraph.loadingSelectedPlan')}</p>
-        : <TaskGraphPlanPanel
-          sessionId={sessionId} items={items} tasks={historyQuery.data?.tasks ?? []}
-          ledger={historyQuery.data?.planLedger} discoveryShortlist={historyQuery.data?.discoveryShortlist}
-          selectedPreparationTurnId={turnId} selectionKey={selectionKey} onPrepareBatch={onPrepareBatch}
-          onBatchStarted={focusBatch}
-        />}
+      : selectedHistory
+        ? <>
+          <TaskGraphPlanPanel
+            sessionId={sessionId} items={[selectedHistory.item]} tasks={historyTasks}
+            ledger={historyQuery.data?.planLedger} discoveryShortlist={historyQuery.data?.discoveryShortlist}
+            selectedPreparationTurnId={selectedHistory.identity.turnId} selectionKey={selectionKey} onPrepareBatch={onPrepareBatch}
+            onBatchStarted={focusBatch}
+          />
+          <SelectedJobDraftArtifact sessionId={sessionId} artifactRef={latestWriterArtifact(sessionId, historyTasks, selectedHistory.identity)} />
+        </>
+        : <p role="status" style={messageStyle}>{taskGraphPlanLabel(lang, 'agent.taskGraph.loadingSelectedPlan')}</p>}
     {batchProgress}
   </section>
   return <>
@@ -145,21 +148,26 @@ function CurrentGraphEvidence({ lookup, tasks, showPlan, selectionKey, refreshKe
     void refetch()
   }, [refetch, refreshKey])
 
+  if (!showPlan) return null
   const identity = lookup.identity
   const matchedLedger = planLedgerMatchesIdentity(data?.planLedger, identity)
-  const responseTasks = Array.isArray(data?.tasks) ? data.tasks : []
   const scopedTasks = matchedLedger || data && !Object.hasOwn(data, 'planLedger')
-    ? responseTasks.filter(task => task?.sessionId === identity.sessionId && task.turnId === identity.turnId
-      && task.rootTaskId === identity.rootTaskId && lookup.taskIds.includes(task.id)) : []
+    ? tasksForGraph(lookup, data?.tasks) : []
   const draft = latestWriterArtifact(identity.sessionId, scopedTasks, identity)
   return <>
-    {showPlan && loading && <p aria-live="polite" style={messageStyle}>{t('agent.loadingTasks')}</p>}
-    {showPlan && error && <p role="alert" style={messageStyle}>{t('agent.supervisorUnavailable')}</p>}
-    {showPlan && <TaskGraphPlanPanel sessionId={identity.sessionId} items={[lookup.item]} tasks={[...scopedTasks, ...tasks]}
+    {loading && <p aria-live="polite" style={messageStyle}>{t('agent.loadingTasks')}</p>}
+    {error && <p role="alert" style={messageStyle}>{t('agent.supervisorUnavailable')}</p>}
+    <TaskGraphPlanPanel sessionId={identity.sessionId} items={[lookup.item]} tasks={[...scopedTasks, ...tasks]}
       ledger={matchedLedger ? data?.planLedger : undefined} discoveryShortlist={matchedLedger ? data?.discoveryShortlist : undefined}
-      selectedPreparationTurnId={identity.turnId} selectionKey={selectionKey} onPrepareBatch={onPrepareBatch} onBatchStarted={onBatchStarted} />}
+      selectedPreparationTurnId={identity.turnId} selectionKey={selectionKey} onPrepareBatch={onPrepareBatch} onBatchStarted={onBatchStarted} />
     <SelectedJobDraftArtifact sessionId={identity.sessionId} artifactRef={draft} />
   </>
+}
+
+function tasksForGraph(lookup: TaskGraphLookup, tasks: TaskResponse['tasks']): SupervisorTaskSummary[] {
+  const { sessionId, turnId, rootTaskId } = lookup.identity
+  return Array.isArray(tasks) ? tasks.filter(task => task?.sessionId === sessionId && task.turnId === turnId
+    && task.rootTaskId === rootTaskId && lookup.taskIds.includes(task.id)) : []
 }
 
 export function shouldRefetchSelectedPlan(

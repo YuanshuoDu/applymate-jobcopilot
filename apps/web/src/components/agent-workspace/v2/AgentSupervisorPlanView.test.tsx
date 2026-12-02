@@ -23,13 +23,14 @@ import type { TaskTreeNode } from './types'
 import { TaskTreePanel } from './TaskTreePanel'
 import { buildTaskGraphTaskLookupUrl, readTaskGraphLookup, selectedTaskGraphIdentity } from './task-graph-plan-query'
 
-function graph(turnId: string, rootTaskId: string, childTaskId: string, graphItemId: string, revision: number): TimelineItem {
+function graph(turnId: string, rootTaskId: string, childTaskId: string, graphItemId: string, revision: number, template = 'scout'): TimelineItem {
   const now = '2026-10-01T12:00:00.000Z'
   return {
     schemaVersion: 'agent-harness.v2', id: graphItemId, sessionId: 'session-1', turnId, stepId: null, taskId: rootTaskId,
     type: 'task_graph', status: 'streaming', phase: 'commentary', revision,
     content: { schemaVersion: 'agent-harness.v2.task-graph', nodes: [
-      { key: 'scout', templateId: 'scout', goal: `Find ${turnId}`, successCriteria: ['Find candidates'], dependsOn: [], depth: 1, taskId: childTaskId },
+      { key: template, templateId: template, goal: template === 'writer' ? 'Prepare the cover letter' : `Find ${turnId}`,
+        successCriteria: [template === 'writer' ? 'Save the draft' : 'Find candidates'], dependsOn: [], depth: 1, taskId: childTaskId },
     ] }, startedAt: null, completedAt: null, createdAt: now, updatedAt: now, source: 'replay', sequence: null,
   }
 }
@@ -55,6 +56,11 @@ function turn(id: string): SupervisorTurnSummary {
 function task(id: string, turnId: string, rootTaskId: string, status: string, goal: string): SupervisorTaskSummary {
   return { id, sessionId: 'session-1', turnId, rootTaskId, role: id === rootTaskId ? 'orchestrator' : 'scout',
     taskType: id === rootTaskId ? 'root' : 'scout', status, goal, hasResult: status === 'completed' || status === 'failed' }
+}
+
+function writerTask(id: string, turnId: string, rootTaskId: string, version: number): SupervisorTaskSummary {
+  return { ...task(id, turnId, rootTaskId, 'completed', 'Saved draft'), role: 'writer', taskType: 'cover_letter_draft',
+    artifactRef: { artifactId: 'draft-' + id, version, contentHash: 'sha256:' + 'a'.repeat(64), sourceDigest: 'sha256:' + 'b'.repeat(64) } }
 }
 
 function ledger(turnId: string, graphItemId: string, rootTaskId: string, revision: number, goal: string, status: 'completed' | 'failed') {
@@ -110,21 +116,40 @@ describe('AgentSupervisorPlanView', () => {
     expect(api.calls).toContainEqual({ url, enabled: true })
   })
 
-  it('returns from an explicitly selected historical plan to the same current plan identity', () => {
-    const historicalUrl = buildTaskGraphTaskLookupUrl('session-1', items, 'turn-old')!
-    api.responses.set(historicalUrl, { data: { tasks: tasks.slice(0, 1), planLedger: oldLedger },
+  it('shows only the historical plan draft on explicit selection and clears it on return to the current Objective', () => {
+    const oldPreparation = graph('turn-old', 'root-old', 'writer-old', 'graph-old', 4, 'writer')
+    const snapshots = [oldPreparation, currentGraph]
+    const historyUrl = buildTaskGraphTaskLookupUrl('session-1', snapshots, 'turn-old')!
+    const draft = writerTask('writer-old', 'turn-old', 'root-old', 7)
+    const savedPlan = ledger('turn-old', 'graph-old', 'root-old', 4, 'HISTORICAL_PLAN_MARKER', 'completed')
+    const historicalLedger = { ...savedPlan, projection: { ...savedPlan.projection,
+      nodes: [{ ...savedPlan.projection.nodes[0], key: 'writer' }] } }
+    api.responses.set(historyUrl, { data: { tasks: [
+      draft,
+      writerTask('writer-old', 'turn-current', 'root-current', 11),
+      writerTask('unreferenced-writer', 'turn-old', 'root-old', 12),
+    ], planLedger: historicalLedger },
       loading: false, error: null, refetch: () => undefined })
+    const preparation = { ...turns[0]!, source: 'user', status: 'completed', selectedJobId: 'saved-job' }
+    const visibleTurns = [preparation, turns[1]!]
     let selected: Parameters<typeof supervisorPlanSelectionControls>[0] = null
     const navigation = () => supervisorPlanSelectionControls(selected, 'session-1', value => { selected = value })
+    const panel = () => renderToStaticMarkup(view(navigation().selectedId, selected ? oldTurnNode : undefined, snapshots, tasks, visibleTurns))
+    expect(panel()).not.toContain('data-selected-job-draft')
     navigation().onSelect(oldTurnNode.id)
-    const historical = renderToStaticMarkup(view(navigation().selectedId, oldTurnNode))
+    const historical = panel()
     expect(historical).toContain('HISTORICAL_PLAN_MARKER')
+    expect(historical).toContain('data-draft-version="7"')
+    expect(historical).not.toContain('data-draft-version="11"')
+    expect(historical).not.toContain('data-draft-version="12"')
     expect(historical).not.toContain('CURRENT_PLAN_MARKER')
 
     navigation().onReturnToCurrent()
-    const current = renderToStaticMarkup(view(navigation().selectedId))
+    const current = panel()
     expect(current).toContain('CURRENT_PLAN_MARKER')
     expect(current).not.toContain('HISTORICAL_PLAN_MARKER')
+    expect(current).not.toContain('data-selected-job-draft')
+    expect(api.calls).toContainEqual({ url: historyUrl, enabled: true })
     expect(api.calls).toContainEqual({ url: currentPlan.lookup.url, enabled: true })
   })
 
@@ -182,16 +207,19 @@ describe('AgentSupervisorPlanView', () => {
       { ...oldLedger, identity: { ...identity, sessionId: 'session-other' } },
       { ...oldLedger, identity: { ...identity, turnId: 'turn-current' } },
       { ...oldLedger, identity: { ...identity, graphItemId: 'graph-current' } },
+      { ...oldLedger, identity: { ...identity, rootTaskId: 'root-current' } },
       { ...oldLedger, identity: { ...identity, revision: 3 } },
     ]
     for (const planLedger of mismatches) {
       api.responses.clear()
-      api.responses.set(url, { data: { tasks: tasks.filter(row => row.turnId === 'turn-old'), planLedger }, loading: false, error: null, refetch: () => undefined })
+      api.responses.set(url, { data: { tasks: [writerTask('scout-old', 'turn-old', 'root-old', 7)], planLedger },
+        loading: false, error: null, refetch: () => undefined })
       const html = renderToStaticMarkup(view(oldTurnNode.id, oldTurnNode))
       expect(html).toContain('This selected plan is unavailable.')
       expect(html).not.toContain('HISTORICAL_PLAN_MARKER')
       expect(html).not.toContain('CURRENT_PLAN_MARKER')
       expect(html).not.toContain('data-agent-task-graph-verification=')
+      expect(html).not.toContain('data-selected-job-draft')
     }
   })
 
