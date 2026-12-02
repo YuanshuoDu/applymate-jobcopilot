@@ -271,7 +271,7 @@ const testDb = new PrismaClient({ datasources: { db: { url: databaseUrl ?? DATAB
 const workerRequire = createRequire(new URL("../../../../../../worker/package.json", import.meta.url))
 const { Queue } = workerRequire("bullmq") as { Queue: new (name: string, options: { connection: { host: string; port: number; db: number } }) => {
   getJobs(states: readonly string[], start: number, end: number): Promise<Array<{ id?: string; data: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> }>>
-  getJob(id: string): Promise<{ id?: string; name: string; data: unknown; failedReason?: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> } | undefined>
+  getJob(id: string): Promise<{ id?: string; name: string; data: unknown; failedReason?: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; opts?: { attempts?: number }; getState(): Promise<string>; remove(): Promise<void> } | undefined>
   add(name: string, data: unknown, options: { jobId: string }): Promise<{ id?: string; getState(): Promise<string> }>
   pause(): Promise<void>
   resume(): Promise<void>
@@ -1466,6 +1466,155 @@ async function waitForSubmissionTerminalProof(expected: {
   }
   throw new Error(`Timed out waiting for one exact Worker submission terminal proof; count=${latestCount}`)
 }
+
+const MULTIPART_TERMINAL_TASK_STATUSES = ["queued", "filling", "waiting_for_authorization", "waiting_for_user", "submitted", "failed", "cancelled"] as const
+const MULTIPART_TERMINAL_CHECKPOINTS = ["form_filled", "submission_authorized", "browser_active", "submission_request_started",
+  "submission_verified", "submission_uncertain", "submission_blocked", "user_takeover", "turn_stopped_before_submit"] as const
+const MULTIPART_QUEUE_STATES = ["waiting", "wait", "active", "delayed", "completed", "failed", "paused", "waiting-children", "prioritized"] as const
+const MULTIPART_ATTEMPT_STATES = ["reserved", "submitted", "failed"] as const
+
+function safeDiagnosticEnum(value: unknown, allowed: readonly string[], fallback = "other"): string {
+  return typeof value === "string" && allowed.includes(value) ? value : fallback
+}
+
+function safeDiagnosticCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000 ? value : null
+}
+
+function multipartTerminalProofDiagnosticProjection(input: {
+  attachmentCapture: unknown; receiver: unknown; task: unknown; attempt: unknown; queue: unknown; proof: unknown; reconciliationFailed: unknown
+}) {
+  const receiver = jsonRecord(input.receiver), task = jsonRecord(input.task), attempt = jsonRecord(input.attempt)
+  const queue = jsonRecord(input.queue), proof = jsonRecord(input.proof)
+  const captureLabels = [...completedFillAttachmentCaptures, "not_observed", "unknown"]
+  return {
+    attachmentCapture: safeDiagnosticEnum(input.attachmentCapture, captureLabels),
+    receiver: { requests: safeDiagnosticCount(receiver?.requests), accepted: safeDiagnosticCount(receiver?.accepted), receipts: safeDiagnosticCount(receiver?.receipts) },
+    task: {
+      identity: safeDiagnosticEnum(task?.identity, ["exact", "missing", "ambiguous", "unavailable"]),
+      status: safeDiagnosticEnum(task?.status, MULTIPART_TERMINAL_TASK_STATUSES),
+      checkpoint: safeDiagnosticEnum(task?.checkpoint, MULTIPART_TERMINAL_CHECKPOINTS),
+    },
+    attempt: {
+      identity: safeDiagnosticEnum(attempt?.identity, ["exact", "missing", "ambiguous", "mismatch", "unavailable"]),
+      state: safeDiagnosticEnum(attempt?.state, MULTIPART_ATTEMPT_STATES),
+      responsePresent: attempt?.responsePresent === true,
+      constraintMatches: attempt?.constraintMatches === true,
+    },
+    queue: {
+      identity: safeDiagnosticEnum(queue?.identity, ["exact", "missing", "mismatch", "unavailable"]),
+      state: safeDiagnosticEnum(queue?.state, MULTIPART_QUEUE_STATES, "not_checked"),
+      attemptsMade: safeDiagnosticCount(queue?.attemptsMade), attemptsStarted: safeDiagnosticCount(queue?.attemptsStarted),
+      stalledCounter: safeDiagnosticCount(queue?.stalledCounter), attempts: safeDiagnosticCount(queue?.attempts),
+    },
+    proof: {
+      rows: safeDiagnosticEnum(proof?.rows, ["none", "one", "multiple", "unavailable"]),
+      identity: safeDiagnosticEnum(proof?.identity, ["exact", "invalid", "missing", "ambiguous", "unavailable"]),
+      terminalState: safeDiagnosticEnum(proof?.terminalState, ["completed", "failed"]),
+      attemptsMade: safeDiagnosticCount(proof?.attemptsMade), attempts: safeDiagnosticCount(proof?.attempts),
+    },
+    reconciliationFailed: input.reconciliationFailed === true,
+  }
+}
+
+async function multipartTerminalProofDiagnostic(input: {
+  userId: string; jobId: string; sessionId: string; applicationTaskId: string; fillTurnId: string; workerTaskId: string
+  approvalId: string; constraintHash: string; attachmentCapture: unknown; worker: Child
+}) {
+  const [stats, taskRows, attemptRows, proofRows] = await Promise.all([
+    requestFixtureStats().catch(() => null),
+    testDb.applicationTask.findMany({ where: { id: input.applicationTaskId, userId: input.userId, jobId: input.jobId,
+      sessionId: input.sessionId, fillTurnId: input.fillTurnId, workerTaskId: input.workerTaskId },
+    select: { status: true, checkpoint: true }, take: 2 }).catch(() => null),
+    testDb.submissionAttempt.findMany({ where: { receiptId: input.approvalId, userId: input.userId, jobId: input.jobId },
+      select: { state: true, responseRef: true, constraintHash: true }, take: 2 }).catch(() => null),
+    testDb.applicationTaskEvent.findMany({ where: { taskId: input.applicationTaskId, type: "submission_terminal_observed", actor: "worker" },
+      select: { taskId: true, type: true, actor: true, data: true }, take: 2 }).catch(() => null),
+  ])
+  const task = taskRows === null ? { identity: "unavailable" }
+    : taskRows.length !== 1 ? { identity: taskRows.length === 0 ? "missing" : "ambiguous" }
+    : { identity: "exact", status: taskRows[0]?.status, checkpoint: taskRows[0]?.checkpoint }
+  const attempt = attemptRows === null ? { identity: "unavailable" }
+    : attemptRows.length !== 1 ? { identity: attemptRows.length === 0 ? "missing" : "ambiguous" }
+    : { identity: attemptRows[0]?.constraintHash === input.constraintHash ? "exact" : "mismatch",
+      state: attemptRows[0]?.state, responsePresent: Boolean(attemptRows[0]?.responseRef),
+      constraintMatches: attemptRows[0]?.constraintHash === input.constraintHash }
+  let queue: Record<string, unknown> = { identity: "unavailable" }
+  try {
+    const job = await applyQueue?.getJob(input.workerTaskId)
+    if (!job) queue = { identity: applyQueue ? "missing" : "unavailable" }
+    else {
+      const payload = jsonRecord(job.data)
+      const exact = job.id === input.workerTaskId && payload?.operation === "submit" && payload.userId === input.userId
+        && payload.jobId === input.jobId && payload.sessionId === input.sessionId && payload.fillTurnId === input.fillTurnId
+        && payload.applicationTaskId === input.applicationTaskId && payload.receiptId === input.approvalId
+        && payload.constraintHash === input.constraintHash
+      queue = exact ? { identity: "exact", state: await job.getState(), attemptsMade: job.attemptsMade,
+        attemptsStarted: job.attemptsStarted, stalledCounter: job.stalledCounter, attempts: job.opts?.attempts }
+        : { identity: "mismatch" }
+    }
+  } catch { queue = { identity: "unavailable" } }
+  const proofRowsState = proofRows === null ? "unavailable" : proofRows.length === 0 ? "none" : proofRows.length === 1 ? "one" : "multiple"
+  const proofRow = proofRows?.length === 1 ? proofRows[0] : undefined, proofData = jsonRecord(proofRow?.data)
+  const proofMade = proofData?.attemptsMade, proofAttempts = proofData?.attempts
+  const proofExact = proofRows?.length === 1 && proofRow?.taskId === input.applicationTaskId
+    && proofRow.type === "submission_terminal_observed" && proofRow.actor === "worker"
+    && proofData?.applicationTaskId === input.applicationTaskId && proofData.userId === input.userId
+    && proofData.jobId === input.jobId && proofData.sessionId === input.sessionId && proofData.fillTurnId === input.fillTurnId
+    && proofData.workerTaskId === input.workerTaskId && proofData.approvalId === input.approvalId
+    && proofData.receiptId === input.approvalId && proofData.constraintHash === input.constraintHash
+    && (proofData.terminalState === "completed" || proofData.terminalState === "failed")
+    && typeof proofMade === "number" && Number.isSafeInteger(proofMade) && proofMade >= 0
+    && typeof proofAttempts === "number" && Number.isSafeInteger(proofAttempts) && proofAttempts >= 1
+    && (proofData.terminalState !== "failed" || proofMade >= proofAttempts)
+  const proof = { rows: proofRowsState, identity: proofRows === null ? "unavailable"
+    : proofRows.length === 0 ? "missing" : proofRows.length > 1 ? "ambiguous" : proofExact ? "exact" : "invalid",
+    terminalState: proofData?.terminalState, attemptsMade: proofMade, attempts: proofAttempts }
+  return multipartTerminalProofDiagnosticProjection({
+    attachmentCapture: input.attachmentCapture,
+    receiver: stats && { requests: stats.reviewedReceiverRequestCount, accepted: stats.reviewedReceiverAcceptedCount, receipts: stats.reviewedReceiverReceiptCount },
+    task, attempt, queue, proof, reconciliationFailed: input.worker.lines.includes("REVIEWED_MULTIPART_QUEUE_RECONCILE_FAILED"),
+  })
+}
+
+describe("multipart terminal proof diagnostic projection", () => {
+  it("keeps exact bounded state while dropping identities and payloads", () => {
+    const projected = multipartTerminalProofDiagnosticProjection({
+      attachmentCapture: "bound", receiver: { requests: 1, accepted: 1, receipts: 1, body: "private_body" },
+      task: { identity: "exact", status: "submitted", checkpoint: "submission_verified", id: "private_task" },
+      attempt: { identity: "exact", state: "submitted", responsePresent: true, constraintMatches: true, responseRef: "private_response" },
+      queue: { identity: "exact", state: "completed", attemptsMade: 1, attemptsStarted: 1, stalledCounter: 0, attempts: 3,
+        id: "private_job", payload: "private_payload" },
+      proof: { rows: "one", identity: "exact", terminalState: "completed", attemptsMade: 1, attempts: 3, data: "private_proof" },
+      reconciliationFailed: true,
+    })
+    expect(projected).toEqual({ attachmentCapture: "bound", receiver: { requests: 1, accepted: 1, receipts: 1 },
+      task: { identity: "exact", status: "submitted", checkpoint: "submission_verified" },
+      attempt: { identity: "exact", state: "submitted", responsePresent: true, constraintMatches: true },
+      queue: { identity: "exact", state: "completed", attemptsMade: 1, attemptsStarted: 1, stalledCounter: 0, attempts: 3 },
+      proof: { rows: "one", identity: "exact", terminalState: "completed", attemptsMade: 1, attempts: 3 }, reconciliationFailed: true })
+    const serialized = JSON.stringify(projected)
+    for (const privateValue of ["private_body", "private_task", "private_response", "private_job", "private_payload", "private_proof"]) {
+      expect(serialized.includes(privateValue)).toBe(false)
+    }
+  })
+
+  it("maps unknown labels and unbounded counters to closed fallback values", () => {
+    const projected = multipartTerminalProofDiagnosticProjection({
+      attachmentCapture: "private_error", receiver: { requests: -1, accepted: Number.MAX_SAFE_INTEGER, receipts: "private_count" },
+      task: { identity: "private_id", status: "private_status", checkpoint: "private_checkpoint" },
+      attempt: { identity: "private_id", state: "private_state", responsePresent: "private_ref", constraintMatches: 1 },
+      queue: { identity: "private_id", state: "private_queue", attemptsMade: -1, attemptsStarted: "private_count", stalledCounter: 0, attempts: 4 },
+      proof: { rows: "private_rows", identity: "private_identity", terminalState: "private_state", attemptsMade: -1, attempts: 1 },
+      reconciliationFailed: "private_error",
+    })
+    expect(projected).toEqual({ attachmentCapture: "other", receiver: { requests: null, accepted: null, receipts: null },
+      task: { identity: "other", status: "other", checkpoint: "other" },
+      attempt: { identity: "other", state: "other", responsePresent: false, constraintMatches: false },
+      queue: { identity: "other", state: "not_checked", attemptsMade: null, attemptsStarted: null, stalledCounter: 0, attempts: 4 },
+      proof: { rows: "other", identity: "other", terminalState: "other", attemptsMade: null, attempts: 1 }, reconciliationFailed: false })
+  })
+})
 
 async function matchingQueueJobs(queue: InstanceType<typeof Queue> | undefined, field: "turnId" | "taskId", id: string) {
   if (!queue) return []
@@ -3594,6 +3743,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await witnessReviewedFill("multipart", onTestFinished)
     const fillScope = { id: fillTurnId, userId, sessionId }
     let nativeBound = false
+    let attachmentCapture: typeof completedFillAttachmentCaptures[number] | "not_observed" | "unknown" = "not_observed"
     let holdTimeoutDiagnostics: Promise<[MultipartWakeDiagnostic, MultipartWakeDiagnostic]> | undefined
     try {
       const pendingFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
@@ -3655,6 +3805,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       submitWorkerCommands.write("start-reviewed-multipart-apply\n")
 
       const capture = await waitLine(submitWorker, "REVIEWED_MULTIPART_CAPTURE", 60_000)
+      attachmentCapture = completedFillAttachmentCaptures.find(status => capture === `REVIEWED_MULTIPART_CAPTURE ${status}`) ?? "unknown"
       nativeBound = capture === "REVIEWED_MULTIPART_CAPTURE bound"
       if (nativeBound) {
         await Promise.all([waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
@@ -3675,7 +3826,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           .map(status => `REVIEWED_MULTIPART_CAPTURE ${status}`)).toContain(capture)
       }
 
-      await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
+      try {
+        await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
+      } catch (error: unknown) {
+        try {
+          const diagnostic = await multipartTerminalProofDiagnostic({ userId, jobId, sessionId, applicationTaskId, fillTurnId,
+            workerTaskId, approvalId, constraintHash, attachmentCapture, worker: submitWorker })
+          console.error("reviewed_multipart_terminal_proof_diagnostic " + JSON.stringify(diagnostic))
+        } catch { console.error("reviewed_multipart_terminal_proof_diagnostic_unavailable") }
+        throw error
+      }
       const [attempt, terminalTask, approvedReceipt] = await Promise.all([
         testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
         testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } }),
