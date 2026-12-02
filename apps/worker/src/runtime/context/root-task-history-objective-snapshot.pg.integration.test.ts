@@ -1254,7 +1254,7 @@ function buildWitnessExited({ process }: BuildWitnessWorker): boolean {
   return process.exitCode !== null || process.signalCode !== null
 }
 function buildWitnessCommand(worker: BuildWitnessWorker,
-  command: "arm-probe" | "resume-probe" | "arm-cold" | "release-nomination" | "shutdown"): void {
+  command: "arm-probe" | "resume-probe" | "resume-plan-replay" | "arm-cold" | "release-nomination" | "shutdown"): void {
   ownerBuildCheck(worker.process.stdin?.writable && !buildWitnessExited(worker), "worker_command_channel")
   worker.process.stdin!.write(command + "\n")
 }
@@ -1917,7 +1917,7 @@ async function readOwnerBuildPlannerPlan(observer: Pool, anchor: BuildWitnessAnc
       [anchor.sessionId, anchor.turnId, rootTaskId, "task_graph"],
     )
     const loaded = await loadTaskGraph(client, { userId: anchor.userId, sessionId: anchor.sessionId,
-      turnId: anchor.turnId, parentTaskId: rootTaskId }, false)
+      turnId: anchor.turnId, rootTaskId, parentTaskId: rootTaskId }, false)
     ownerBuildCheck(count.rows[0]?.count === 1 && loaded.item?.id === taskGraphItemId(rootTaskId)
       && loaded.item.revision === 1 && loaded.state?.revision === 1 && loaded.snapshot?.schemaVersion === TASK_GRAPH_SNAPSHOT_VERSION,
     "probe_task_graph_revision_unproved")
