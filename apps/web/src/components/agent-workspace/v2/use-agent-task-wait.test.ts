@@ -1,7 +1,39 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { AgentTaskWaitDto, AgentTaskWaitResponse } from '@/app/api/agent/sessions/[id]/tasks/[taskId]/waits/wait-projection'
-import { createAgentTaskWaitRefreshController, parseAgentTaskWaitResponse, type AgentTaskWaitEnvironment, type AgentTaskWaitState } from './use-agent-task-wait'
+import { createAgentTaskWaitRefreshController, parseAgentTaskWaitResponse, useAgentTaskWait, type AgentTaskWaitEnvironment, type AgentTaskWaitState } from './use-agent-task-wait'
+
+const hook = vi.hoisted(() => ({
+  next: 0,
+  slots: [] as unknown[],
+  effects: new Map<number, { dependencies: readonly unknown[]; cleanup: void | (() => void) }>(),
+  pending: [] as Array<() => void>,
+}))
+
+// Keep render and passive effects separate so a transient stale render fails the test.
+vi.mock('react', () => ({
+  useState(initial: unknown) {
+    const index = hook.next++
+    if (!(index in hook.slots)) hook.slots[index] = typeof initial === 'function' ? initial() : initial
+    return [hook.slots[index], (value: unknown) => { hook.slots[index] = value }]
+  },
+  useRef(initial: unknown) {
+    const index = hook.next++
+    if (!(index in hook.slots)) hook.slots[index] = { current: initial }
+    return hook.slots[index]
+  },
+  useCallback<T>(callback: T) { return callback },
+  useEffect(effect: () => void | (() => void), dependencies: readonly unknown[]) {
+    const index = hook.next++
+    const previous = hook.effects.get(index)
+    if (previous?.dependencies.length === dependencies.length
+      && dependencies.every((value, i) => Object.is(value, previous.dependencies[i]))) return
+    hook.pending.push(() => {
+      previous?.cleanup?.()
+      hook.effects.set(index, { dependencies, cleanup: effect() })
+    })
+  },
+}))
 
 const deadline = '2026-10-27T12:00:00.000Z'
 const waitingWait: AgentTaskWaitDto = {
@@ -98,6 +130,59 @@ function harness(fetcher: typeof fetch, initiallyVisible = true) {
   }
 }
 
+describe('Agent task wait lifecycle rendering', () => {
+  afterEach(() => {
+    for (const effect of hook.effects.values()) effect.cleanup?.()
+    hook.effects.clear()
+    hook.slots = []
+    hook.pending = []
+    vi.useRealTimers()
+  })
+
+  it('withdraws the old Scout on the first new-revision render and only shows the confirmed replacement', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date('2026-10-27T11:00:00.000Z'))
+    const original = { wait: { ...waitingWait, targets: [{ taskId: 'original-scout', label: 'scout', status: 'running', matched: false }] } }
+    const replacement = { wait: { ...waitingWait, targets: [{ taskId: 'replacement-scout', label: 'scout', status: 'queued', matched: false }] } }
+    const first = streamedResponse(original), old = streamedResponse(original), latest = streamedResponse(replacement)
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(first.response)
+      .mockResolvedValueOnce(old.response)
+      .mockResolvedValueOnce(latest.response)
+    const render = (lifecycleRevision: number) => {
+      hook.next = 0
+      hook.pending = []
+      return useAgentTaskWait({ sessionId: 'same-session', parentTaskId: 'same-root', lifecycleRevision, enabled: true, fetcher })
+    }
+    const commitEffects = () => hook.pending.splice(0).forEach(effect => effect())
+    render(0)
+    commitEffects()
+    await withTimeout(first.jsonStarted, 'original wait read')
+    first.release()
+    await withTimeout(first.jsonRead, 'original wait body')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(render(0).wait).toEqual(original.wait)
+
+    await vi.advanceTimersByTimeAsync(30_000)
+    await withTimeout(old.jsonStarted, 'older refresh body')
+    expect(render(0)).toMatchObject({ loading: true, wait: original.wait })
+    expect(render(1)).toMatchObject({ phase: 'checking', loading: true, wait: null, due: null })
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    commitEffects()
+
+    old.release()
+    await withTimeout(old.jsonRead, 'older refresh completion')
+    await vi.advanceTimersByTimeAsync(0)
+    await withTimeout(latest.jsonStarted, 'replacement wait read')
+    expect(render(1)).toMatchObject({ phase: 'checking', loading: true, wait: null, due: null })
+    expect(fetcher).toHaveBeenCalledTimes(3)
+
+    latest.release()
+    await withTimeout(latest.jsonRead, 'replacement wait body')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(render(1)).toMatchObject({ phase: 'available', loading: false, wait: replacement.wait })
+  })
+})
+
 describe('Agent task wait refresh controller', () => {
   afterEach(() => { vi.useRealTimers() })
 
@@ -184,6 +269,30 @@ describe('Agent task wait refresh controller', () => {
     expect(test.states.at(-1)?.wait?.targets[0]?.label).toBe('scout')
     expect(fetcher).toHaveBeenCalledTimes(2)
     test.controller.stop()
+  })
+
+  it.each([
+    ['empty', { wait: null }, 200],
+    ['unavailable', { wait: { ...waitingWait, targets: [] } }, 200],
+    ['error', { error: 'Unavailable' }, 503],
+    ['available', waiting, 200],
+  ] as const)('shows %s only after the current lifecycle response is read', async (phase, body, status) => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date('2026-10-27T11:00:00.000Z'))
+    let acceptRefresh!: (value: Response) => void
+    const refresh = new Promise<Response>(resolve => { acceptRefresh = resolve })
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(response(waiting)).mockReturnValueOnce(refresh)
+    const test = harness(fetcher)
+    test.controller.start()
+    try {
+      await test.waitForState(state => state.wait !== null)
+      const before = test.states.length
+      test.controller.updateLifecycle(1)
+      expect(test.controller.getSnapshot()).toMatchObject({ phase: 'checking', wait: null, due: null })
+      acceptRefresh(Response.json(body, { status }))
+      const current = await test.waitForState(state => state.phase === phase && !state.loading, before)
+      expect(current.wait).toEqual(phase === 'available' ? waitingWait : null)
+      expect(fetcher).toHaveBeenCalledTimes(2)
+    } finally { test.controller.stop() }
   })
 
   it('aborts and stops polling while hidden, refreshes on return, and cleans listeners on unmount', async () => {
