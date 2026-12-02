@@ -1,7 +1,8 @@
 import type { Prisma, PrismaClient } from "@prisma/client"
-import { hashApprovalNonce, type ApprovalType } from "@jobcopilot/agent-protocol"
+import type { ApprovalType } from "@jobcopilot/agent-protocol"
 import { hashAgentReceiptValue } from "@jobcopilot/shared"
 import { readLegacyApprovalCommand } from "./decision"
+import { verifyWorkbenchSubmitApproval, type WorkbenchSubmitApprovalInput, type WorkbenchSubmitEnqueueCapability } from "./workbench-submit-enqueue-handoff"
 
 import { consumeApprovalAndReserve, issueApprovalReceipt, validatePendingApprovalReceipt } from "./store"
 import { assertGateReplayTaskBinding, recoverGateReviewReplay, type ScheduledGateReplayOwnerFence } from "./gate-replay"
@@ -188,23 +189,15 @@ export async function resolveLegacyApproval(
   return { disposition: "canonical_wait", decision: input.decision, result }
 }
 
-type WorkbenchSubmitApproval = ScopedApprovalRecord & { scopeHash: string | null; nonceHash: string | null; resourceHash: string | null; materialHash: string | null; answersHash: string | null }
-export async function resolveWorkbenchApprovalAtRevision(db: PrismaClient, input: {
-  approval: WorkbenchSubmitApproval; userId: string; sessionId: string; expectedTurnId: string; expectedRevision: number; decision: "approved" | "rejected"; nonce: string | null
-}): Promise<LegacyApprovalResolution> {
+export async function resolveWorkbenchApprovalAtRevision(db: PrismaClient, input: WorkbenchSubmitApprovalInput,
+  capability?: WorkbenchSubmitEnqueueCapability): Promise<LegacyApprovalResolution> {
+  const enqueueHandoff = await verifyWorkbenchSubmitApproval(db, input, capability)
   const { approval } = input
-  if (approval.type !== "submit_application" || approval.turnId !== input.expectedTurnId || !approval.scopeHash || !approval.nonceHash) throw new Error("Submission receipt is missing its exact scope")
-  if (input.decision === "approved") {
-    if (!input.nonce || !approval.toolCallId || !approval.jobId || !approval.resourceHash || !approval.materialHash || !approval.answersHash || !approval.expiresAt) throw new Error("Submission receipt is missing its nonce scope")
-    await validatePendingApprovalReceipt(db, approval.id, { userId: input.userId, sessionId: input.sessionId, turnId: input.expectedTurnId, toolCallId: approval.toolCallId,
-      jobId: approval.jobId, action: "submit_application", resourceHash: approval.resourceHash, materialHash: approval.materialHash,
-      answersHash: approval.answersHash, revision: approval.revision, expiresAt: approval.expiresAt, nonce: input.nonce })
-    if (approval.nonceHash !== await hashApprovalNonce(input.nonce)) throw new Error("Submission receipt changed before its decision")
-  }
+  if (!approval.scopeHash || !approval.nonceHash) throw new Error("Submission receipt is missing its exact scope")
   const result = await decideApproval(db, { waitId: approval.id, sessionId: input.sessionId, userId: input.userId,
     clientMessageId: `legacy-approval:${approval.id}:${input.decision}`, expectedTurnId: input.expectedTurnId,
     expectedRevision: input.expectedRevision, decision: input.decision },
-  { receiptFence: { type: "submit_application", scopeHash: approval.scopeHash, nonceHash: approval.nonceHash } })
+  { receiptFence: { type: "submit_application", scopeHash: approval.scopeHash, nonceHash: approval.nonceHash }, ...(enqueueHandoff ? { enqueueHandoff } : {}) })
   return { disposition: "canonical_wait", decision: input.decision, result }
 }
 

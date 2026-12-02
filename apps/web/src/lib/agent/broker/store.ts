@@ -5,22 +5,20 @@ import { projectQuestionWaitInTransaction } from "./item-projector"
 import { waitItemId } from "./item-ids"
 import { approvalDecisionFenceError, resolvePendingApprovalInTransaction, type PendingApprovalDecisionInput } from "../approval/decision"
 import { hasExactReviewedFillReplayBinding, lockReviewedApprovalPrefix } from "../approval/reviewed-fill-source-binding"
+import { bindWorkbenchSubmitEnqueueHandoff, stageWorkbenchSubmitEnqueueHandoff, type WorkbenchSubmitEnqueueAdmission } from "../approval/workbench-submit-enqueue-handoff"
 import { ApprovalStoreError } from "../approval/types"
 import { AgentWaitError, invalidAnswer, invalidWaitCommand, waitExpired, waitNotFound, waitNotPending, waitRevisionMismatch, waitScopeMismatch } from "./errors"
 import type { ApprovalDecisionInput, QuestionAnswerInput, QuestionWaitInput, WaitCommandResult } from "./types"
 
 type Tx = Prisma.TransactionClient
 type JsonRecord = Record<string, unknown>
-type ApprovalDecisionOptions = { receiptFence?: NonNullable<PendingApprovalDecisionInput["receiptFence"]>; rejectSubmitApproval?: true }
+type ApprovalDecisionOptions = { receiptFence?: NonNullable<PendingApprovalDecisionInput["receiptFence"]>; rejectSubmitApproval?: true; enqueueHandoff?: WorkbenchSubmitEnqueueAdmission }
 type ExpectedDuplicate = { sessionId: string; userId: string; waitKind: "approval" | "question"; waitId: string; itemId: string;
   turnId: string; status: "approved" | "rejected" | "answered"; nextTurnRevision: number; requestedSourceTurnId?: unknown; approvalOptions?: ApprovalDecisionOptions }
 
 const WAITING_STATUSES = new Set(["waiting_for_approval", "waiting_for_user"])
-
 function json(value: unknown): Prisma.InputJsonValue { return value as Prisma.InputJsonValue }
-
 function record(value: unknown): JsonRecord { return value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : {} }
-
 function commandKey(clientMessageId: string): string { return `agent-wait-command:${clientMessageId}` }
 
 async function lockSession(tx: Tx, sessionId: string, userId: string): Promise<void> {
@@ -110,7 +108,7 @@ async function finishWait(
     toolCallId: string | null
     status: "approved" | "rejected" | "answered"
     itemContent: JsonRecord
-    clientMessageId: string
+    clientMessageId: string; enqueueHandoff?: WorkbenchSubmitEnqueueAdmission
   },
 ): Promise<WaitCommandResult> {
   const nextTurnRevision = input.turnRevision + 1
@@ -148,7 +146,7 @@ async function finishWait(
     payload: json(payload),
     outboxTopic: "agent.session.event",
   })
-  await appendAgentEventWithOutboxInTransaction(tx, {
+  const wake = await appendAgentEventWithOutboxInTransaction(tx, {
     sessionId: input.sessionId,
     turnId: input.turnId,
     itemId: input.itemId,
@@ -161,6 +159,7 @@ async function finishWait(
     payload: json(payload),
     outboxTopic: "agent.turn.wakeup",
   })
+  if (input.enqueueHandoff) await stageWorkbenchSubmitEnqueueHandoff(tx, input.enqueueHandoff, accepted, wake)
   return {
     waitKind: input.waitKind,
     waitId: input.waitId,
@@ -184,6 +183,7 @@ export async function createQuestionWait(db: PrismaClient, input: QuestionWaitIn
 
 export async function decideApproval(db: PrismaClient, input: ApprovalDecisionInput, options?: ApprovalDecisionOptions): Promise<WaitCommandResult> {
   return db.$transaction(async (tx) => {
+    const enqueueHandoff = options?.enqueueHandoff === undefined ? undefined : await bindWorkbenchSubmitEnqueueHandoff(tx, db, input, options)
     const sourceMaterialFenceAcquired = await lockReviewedApprovalPrefix(tx,
       { approvalId: input.waitId, userId: input.userId, sessionId: input.sessionId }, () => lockSession(tx, input.sessionId, input.userId))
     const itemId = waitItemId("approval", input.waitId)
@@ -216,7 +216,7 @@ export async function decideApproval(db: PrismaClient, input: ApprovalDecisionIn
       taskId: approval.taskId,
       itemRevision: item.revision, turnRevision: turn.revision, toolCallId: approval.toolCallId,
       status: input.decision, itemContent: { ...content, decision: input.decision, responseAvailable: true, respondedAt: now.toISOString() },
-      clientMessageId: input.clientMessageId,
+      clientMessageId: input.clientMessageId, enqueueHandoff,
     })
   })
 }
