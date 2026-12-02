@@ -3,7 +3,10 @@ import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, ROOT_TASK_HISTORY_CHRONOLOGY
 import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
 import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC as INTENT_TOPIC } from "../../queue/root-task-history-eligible-owner-build-intent.js"
-import { bindRootTaskHistoryEligibleOwnerBuildJob } from "../../queue/root-task-history-eligible-owner-build-job.js"
+import {
+  parseRootTaskHistoryEligibleOwnerBuildJobData, restoreRootTaskHistoryEligibleOwnerBuildJobBinding,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2,
+} from "../../queue/root-task-history-eligible-owner-build-job.js"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { SESSION_WORK_ADMISSION } from "../session-gate.js"
 import { createPgTurnEngineStore } from "./turn-engine-store.js"
@@ -44,6 +47,7 @@ function startEvent(fence = owner, id = "first-native-start"): TurnEngineEventIn
 
 function database(settings: Settings = {}) {
   const events = new Map<string, Row>(), outbox = new Map<string, Row>()
+  const sessionStatuses = new Map<string, string>([[owner.sessionId, settings.sessionStatus ?? "running"]])
   const trace: string[] = []
   let sequence = 0, currentOwner = owner, tenant = ""
   const snapshot = () => ({ events: new Map(events), outbox: new Map(outbox), sequence })
@@ -104,8 +108,19 @@ function database(settings: Settings = {}) {
       return record("chronology", packet("SELECT", [{}]))
     }
     if (sql.includes("pg_current_xact_id")) return record("xid", packet("SELECT", [{ xid8: "701" }]))
+    if (sql.includes('FOR SHARE OF session,turn,root')) {
+      expect(values).toEqual([currentOwner.sessionId, currentOwner.userId, currentOwner.turnId,
+        currentOwner.rootTaskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)])
+      return record("native-start-anchor", packet("SELECT", [{ sessionId: currentOwner.sessionId, userId: currentOwner.userId,
+        sessionStatus: sessionStatuses.get(currentOwner.sessionId) ?? "running", turnId: currentOwner.turnId, turnUserId: currentOwner.userId,
+        turnSource: settings.source ?? "user", executionMode: settings.executionMode ?? "canonical_task_graph",
+        intent: settings.planningIntent ?? OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, rootTaskId: currentOwner.rootTaskId,
+        rootSessionId: currentOwner.sessionId, rootTurnId: currentOwner.turnId, rootRootTaskId: currentOwner.rootTaskId,
+        parentTaskId: null, role: "orchestrator", taskType: "root" }]))
+    }
     if (sql.includes('FROM "agent_sessions" AS session') && sql.includes("FOR SHARE OF session"))
-      return record("intent-session-lock", packet("SELECT", [{ id: currentOwner.sessionId, userId: currentOwner.userId }]))
+      return record("intent-session-lock", packet("SELECT", ["aborted", "archived"].includes(sessionStatuses.get(currentOwner.sessionId) ?? "running")
+        ? [] : [{ id: currentOwner.sessionId, userId: currentOwner.userId }]))
     if (sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")) {
       expect(values).toEqual([currentOwner.sessionId, currentOwner.userId])
       return record("native-session-lock", packet("SELECT", [{ id: currentOwner.sessionId }]))
@@ -193,17 +208,22 @@ function database(settings: Settings = {}) {
     }).appendEvent(input)
   }
   const intents = () => [...outbox.values()].filter(row => row.topic === INTENT_TOPIC)
-  return { events, intents, trace, append }
+  return { events, intents, sessionStatuses, trace, append }
 }
 
 describe("first native Objective start build intent", () => {
   it("uses the same transaction and stages one bootstrap after the persisted start and witness", async () => {
     const db = database()
     await expect(db.append(true)).resolves.toEqual({ id: "first-native-start" })
-    const job = bindRootTaskHistoryEligibleOwnerBuildJob({ userId: owner.userId }, { kind: "bootstrap", expectedConsentVersion: 8 })
+    const data = parseRootTaskHistoryEligibleOwnerBuildJobData(db.intents()[0]?.payload)
+    expect(data?.schemaVersion).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2)
+    const job = data && restoreRootTaskHistoryEligibleOwnerBuildJobBinding(data)
+    expect(job).toBeDefined()
+    if (!job) throw new Error("test_v2_binding_missing")
     expect(db.intents()).toEqual([expect.objectContaining({ id: "agent-outbox-" + job.id, aggregateId: owner.sessionId, payload: job.data })])
     const order = ["begin", "tenant", "chronology", "consent-lock", "native-session-lock", "native-turn-lock",
-      "native-start", "native-witness", "objective-consent", "generation", "intent-session-lock", "intent-write", "intent-readback", "commit"]
+      "native-start", "native-witness", "objective-consent", "generation", "native-start-anchor", "intent-session-lock",
+      "intent-write", "intent-readback", "commit"]
     const observed = order.map(stage => db.trace.indexOf(stage))
     expect(observed.every((index, i) => index >= 0 && (i === 0 || index > observed[i - 1]!))).toBe(true)
   })
@@ -221,12 +241,43 @@ describe("first native Objective start build intent", () => {
     expect(db.trace).not.toContain("intent-write")
     expect(db.intents()).toHaveLength(1)
 
-    const later = { ...owner, turnId: "turn-2", taskId: "root-2", rootTaskId: "root-2" }
+    const later = { ...owner, sessionId: "session-2", turnId: "turn-2", taskId: "root-2", rootTaskId: "root-2" }
     await expect(db.append(true, startEvent(later, "later-native-start"))).resolves.toEqual({ id: "later-native-start" })
-    const job = bindRootTaskHistoryEligibleOwnerBuildJob({ userId: owner.userId },
-      { kind: "advance", expectedConsentVersion: 8, expectedSourceGeneration: highGeneration })
+    const data = parseRootTaskHistoryEligibleOwnerBuildJobData(db.intents()[1]?.payload)
+    expect(data?.schemaVersion).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2)
+    expect(data && "sourceSessionId" in data ? data.sourceSessionId : undefined).toBe(later.sessionId)
+    const job = data && restoreRootTaskHistoryEligibleOwnerBuildJobBinding(data)
+    expect(job).toBeDefined()
+    if (!job) throw new Error("test_v2_binding_missing")
     expect(db.intents()).toHaveLength(2)
-    expect(db.intents()[1]).toMatchObject({ id: "agent-outbox-" + job.id, aggregateId: owner.sessionId, payload: job.data })
+    expect(db.intents()[1]).toMatchObject({ id: "agent-outbox-" + job.id, aggregateId: later.sessionId, payload: job.data })
+  })
+
+  it("keeps an exited native start immutable and stages a distinct v2 request from the fresh Session", async () => {
+    const settings: Settings = {}
+    const db = database(settings)
+    await expect(db.append(true)).resolves.toEqual({ id: "first-native-start" })
+    const retired = parseRootTaskHistoryEligibleOwnerBuildJobData(db.intents()[0]?.payload)
+    expect(retired?.schemaVersion).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2)
+    if (!retired || retired.schemaVersion !== ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2)
+      throw new Error("test_retired_anchor_missing")
+
+    db.sessionStatuses.set(owner.sessionId, "aborted")
+    settings.generation = highGeneration
+    const fresh = { ...owner, sessionId: "session-fresh", turnId: "turn-fresh", taskId: "root-fresh", rootTaskId: "root-fresh" }
+    await expect(db.append(true, startEvent(fresh, "fresh-native-start"))).resolves.toEqual({ id: "fresh-native-start" })
+    const requests = db.intents()
+    expect(requests).toHaveLength(2)
+    const current = parseRootTaskHistoryEligibleOwnerBuildJobData(requests[1]?.payload)
+    expect(current).toMatchObject({ schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2,
+      sourceSessionId: fresh.sessionId, sourceTurnId: fresh.turnId, sourceRootTaskId: fresh.rootTaskId,
+      expectedSourceGeneration: highGeneration })
+    if (!current || current.schemaVersion !== ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2)
+      throw new Error("test_fresh_anchor_missing")
+    expect(current.sourceSessionId).not.toBe(retired.sourceSessionId)
+    expect(requests.map(row => row.aggregateId)).toEqual([owner.sessionId, fresh.sessionId])
+    expect(requests[0]?.payload).toEqual(retired)
+    expect(requests[1]?.id).not.toBe(requests[0]?.id)
   })
 
   it("preserves the native start and witness when the trigger is disabled or the key is ordinary", async () => {

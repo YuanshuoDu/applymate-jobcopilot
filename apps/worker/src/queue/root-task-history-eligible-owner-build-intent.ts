@@ -11,8 +11,14 @@ import { OPEN_SESSION } from "../runtime/session-gate.js"
 import { TurnEngineError } from "../runtime/turns/turn-engine-output.js"
 import {
   bindRootTaskHistoryEligibleOwnerBuildJob, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME,
-  type RootTaskHistoryEligibleOwnerBuildJobBinding,
+  restoreRootTaskHistoryEligibleOwnerBuildJobBinding, rootTaskHistoryEligibleOwnerBuildJobStartAnchor,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2, type RootTaskHistoryEligibleOwnerBuildJobBinding,
 } from "./root-task-history-eligible-owner-build-job.js"
+import {
+  isTrustedRootTaskHistoryOwnerBuildStartAnchorFor, parseRootTaskHistoryOwnerBuildStartAnchorIdentity,
+  readRootTaskHistoryOwnerBuildStartAnchor, type RootTaskHistoryOwnerBuildStartAnchor,
+  type RootTaskHistoryOwnerBuildStartAnchorIdentity,
+} from "./root-task-history-owner-build-start-anchor.js"
 
 export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC = "agent.root-task-history.owner-build.intent.v1"
 const TOPIC = ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC
@@ -57,9 +63,11 @@ function idempotencyKey(jobId: string, sessionId: string): string {
   return TOPIC + ":" + createHash("sha256").update(JSON.stringify([jobId, sessionId])).digest("hex")
 }
 
-function bind(scope: TenantScope, intent: RootTaskHistoryEligibleOwnerBuildIntent): BuildBinding | undefined {
+function bind(scope: TenantScope, intent: RootTaskHistoryEligibleOwnerBuildIntent,
+  anchor?: RootTaskHistoryOwnerBuildStartAnchor): BuildBinding | undefined {
   try {
-    return bindRootTaskHistoryEligibleOwnerBuildJob(scope, intent)
+    return anchor === undefined ? bindRootTaskHistoryEligibleOwnerBuildJob(scope, intent)
+      : bindRootTaskHistoryEligibleOwnerBuildJob(scope, intent, anchor)
   } catch (error) {
     if (error instanceof TypeError && error.message === "root_task_history_owner_build_binding_invalid") return undefined
     throw error
@@ -78,6 +86,10 @@ function samePayload(payload: unknown, data: BuildBinding["data"]): payload is R
 
 function fromPayload(userId: string, jobId: string, payload: unknown): BuildBinding | undefined {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined
+  if (Object.getOwnPropertyDescriptor(payload, "schemaVersion")?.value === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2) {
+    const binding = restoreRootTaskHistoryEligibleOwnerBuildJobBinding(payload)
+    return binding?.data.userId === userId && binding.id === jobId && samePayload(payload, binding.data) ? binding : undefined
+  }
   const kind: unknown = Object.getOwnPropertyDescriptor(payload, "kind")?.value
   const expectedConsentVersion: unknown = Object.getOwnPropertyDescriptor(payload, "expectedConsentVersion")?.value
   if (typeof expectedConsentVersion !== "number") return undefined
@@ -95,10 +107,12 @@ async function currentTenant(client: Queryable, userId: string): Promise<boolean
   return result.rowCount === 1 && result.rows.length === 1 && row?.userId === userId && row.isolation === "read committed"
 }
 
-async function approvedSession(client: Queryable, binding: BuildBinding, sessionId: string): Promise<boolean> {
+async function approvedSession(client: Queryable, binding: BuildBinding, sessionId: string,
+  anchor?: RootTaskHistoryOwnerBuildStartAnchor): Promise<boolean> {
   const { userId, expectedConsentVersion } = binding.data
   const lock = await acquireRootTaskHistoryChronologyLock(client, userId)
   await assertRootTaskHistoryChronologyTransaction(client, userId, lock)
+  if (anchor && (anchor.sessionId !== sessionId || !isTrustedRootTaskHistoryOwnerBuildStartAnchorFor(client, userId, anchor, lock))) return false
   await client.query("SELECT pg_advisory_xact_lock(hashtextextended('applymate:agent-task-history-memory:' || $1::text, 0))", [userId])
   const consent = await client.query<Row>(`SELECT "id","agentTaskHistoryMemoryEnabled","agentTaskHistoryMemoryConsentVersion"
     FROM "User" WHERE "id"=$1 AND "id"=${TENANT}`, [userId])
@@ -160,14 +174,15 @@ async function writeIntent(client: Queryable, binding: BuildBinding, sessionId: 
 
 /** Stage an intent in the caller's tenant transaction before taking any Session lock. The caller commits it. */
 export async function persistRootTaskHistoryEligibleOwnerBuildIntent(client: Queryable, scope: TenantScope,
-  sessionId: string, intent: RootTaskHistoryEligibleOwnerBuildIntent): Promise<IntentReceipt> {
-  if (!canonicalId(sessionId)) return UNAVAILABLE
-  const binding = bind(scope, intent)
+  sessionId: string, intent: RootTaskHistoryEligibleOwnerBuildIntent,
+  anchor?: RootTaskHistoryOwnerBuildStartAnchor): Promise<IntentReceipt> {
+  if (!canonicalId(sessionId) || (anchor !== undefined && anchor.sessionId !== sessionId)) return UNAVAILABLE
+  const binding = bind(scope, intent, anchor)
   if (!binding) return UNAVAILABLE
   if (activeWrites.has(client)) throw conflict()
   activeWrites.add(client)
   try {
-    if (!await currentTenant(client, binding.data.userId) || !await approvedSession(client, binding, sessionId)) return UNAVAILABLE
+    if (!await currentTenant(client, binding.data.userId) || !await approvedSession(client, binding, sessionId, anchor)) return UNAVAILABLE
     return await writeIntent(client, binding, sessionId)
   } finally { activeWrites.delete(client) }
 }
@@ -197,8 +212,29 @@ export async function verifyLockedRootTaskHistoryEligibleOwnerBuildIntent(client
   if (!expected || !canonicalId(expected.sessionId) || !expected.binding) return false
   const { sessionId, binding } = expected
   const current = await readIntent(client, scope, binding.id, sessionId)
-  return current.status === "exact" && current.binding.name === binding.name && current.binding.queueName === binding.queueName
-    && samePayload(binding.data, current.binding.data)
+  if (current.status !== "exact" || current.binding.name !== binding.name || current.binding.queueName !== binding.queueName
+    || !samePayload(binding.data, current.binding.data)) return false
+  if (binding.data.schemaVersion !== ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2) return true
+  const userId = binding.data.userId, expectedAnchor = rootTaskHistoryEligibleOwnerBuildJobStartAnchor(binding.data)
+  if (!expectedAnchor || expectedAnchor.sessionId !== sessionId) return false
+  const lock = await acquireRootTaskHistoryChronologyLock(client, userId)
+  const anchor = await readRootTaskHistoryOwnerBuildStartAnchor(client, scope, {
+    sessionId, turnId: expectedAnchor.turnId, rootTaskId: expectedAnchor.rootTaskId,
+    nativeStartEventId: expectedAnchor.nativeStartEventId,
+  }, lock)
+  const actual = anchor && parseRootTaskHistoryOwnerBuildStartAnchorIdentity({
+    sessionId: anchor.sessionId, turnId: anchor.turnId, rootTaskId: anchor.rootTaskId,
+    nativeStartEventId: anchor.nativeStartEventId, nativeStartEventIdempotencyKey: anchor.nativeStartEventIdempotencyKey,
+    nativeStartOutboxId: anchor.nativeStartOutboxId, nativeStartOutboxTopic: anchor.nativeStartOutboxTopic,
+    nativeStartOutboxIdempotencyKey: anchor.nativeStartOutboxIdempotencyKey,
+    startWitnessEventId: anchor.startWitnessEventId, startWitnessXid8: anchor.startWitnessXid8,
+  })
+  return !!actual && anchor?.userId === userId && sameAnchorIdentity(actual, expectedAnchor)
+}
+
+function sameAnchorIdentity(actual: RootTaskHistoryOwnerBuildStartAnchorIdentity,
+  expected: RootTaskHistoryOwnerBuildStartAnchorIdentity): boolean {
+  return Object.entries(expected).every(([key, value]) => actual[key as keyof RootTaskHistoryOwnerBuildStartAnchorIdentity] === value)
 }
 
 /** Hold the shared owner fences before a relay locks and rechecks its exact outbox row. */
