@@ -113,7 +113,7 @@ function makeTransaction(options: {
       }
       if (sql.includes('"agent_root_history_eligible_source_generations"')) {
         state.historyOrder.push("generation-lock")
-        return state.historyGeneration === null ? [] : [{ generation: state.historyGeneration }]
+        return state.historyGeneration === null ? [] : [{ userId: "user_1", semanticsVersion: 2, generation: state.historyGeneration }]
       }
       if (sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")) {
         state.historyOrder.push("session-lock")
