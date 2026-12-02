@@ -13,6 +13,7 @@ import { lockScheduledGateFinish } from "./pg-store-gate-finish.js"
 import { SCHEDULED_GATE_TASK_TYPE } from "./scheduled-gate-contract.js"
 import { hasActiveSubagentDescendants } from "./pg-store-descendant-completion.js"
 import { interruptMatchingInSession } from "./pg-store-subtree-interrupt.js"
+import { lockReviewedFillDependencyPark } from "./reviewed-fill-dependency-wait-settlement.js"
 
 export type FinishSubagentTaskInput = Readonly<{
   taskId: string
@@ -55,6 +56,11 @@ export async function finishSubagentTask(pool: PgSubagentPool, input: FinishSuba
       let status = interrupted ? "interrupted" : retry ? "queued" : input.status
       let result = input.result
       let failureReason = input.failureReason
+      const dependencyPark = status === "completed" && row.role === "application_filler" && row.taskType === "application_fill_for_review"
+        && typeof row.turnId === "string" && typeof row.rootTaskId === "string" && row.parentTaskId === row.rootTaskId
+        ? await lockReviewedFillDependencyPark(client, { userId: sessionRow.userId, sessionId: input.sessionId,
+          turnId: row.turnId, rootTaskId: row.rootTaskId, fillerTaskId: input.taskId, ownerId: input.ownerId, attemptCount: input.attemptCount })
+        : null
       const durableWaitFinish = input.status === "waiting" && row.parentTaskId !== null && row.parentTaskId !== undefined
       let finish: Awaited<ReturnType<typeof prepareTaskGraphFinish>> | undefined
       if (!durableWaitFinish) finish = await prepareTaskGraphFinish(client, {
@@ -129,6 +135,11 @@ export async function finishSubagentTask(pool: PgSubagentPool, input: FinishSuba
         await persistGraphTransition(client, graph, finishAt)
         if (terminal && finish.reconcileDependents !== false) await reconcileGraphDependents(client, graph.scope, finishAt)
       }
+      if (dependencyPark && status === "completed" && graph?.event.type === "task.completed" && !graph.duplicate
+        && graph.taskId === input.taskId && graph.scope.userId === sessionRow.userId && graph.scope.sessionId === input.sessionId
+        && graph.scope.turnId === row.turnId && graph.scope.rootTaskId === row.rootTaskId && graph.scope.parentTaskId === row.rootTaskId
+        && graph.state.nodes.some(node => node.key === graph.event.nodeKey && node.taskId === input.taskId && node.status === "completed"))
+        await dependencyPark(finishAt)
       if (interrupted) await client.query(`DELETE FROM "agent_outbox" WHERE "topic" = 'agent.subagent.dispatch' AND "aggregateId" = $1 AND "idempotencyKey" = $2 AND "publishedAt" IS NULL`,
         [input.sessionId, `subagent-dispatch:${input.taskId}`])
       if (retry) {

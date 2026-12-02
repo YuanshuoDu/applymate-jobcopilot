@@ -3306,6 +3306,50 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
 
   it("denies an unrouted native reviewed POST at the browser front door", witnessBrowserContainment, 90_000)
 
+  type OriginalFillDependency = Readonly<{ waitId: string; stepCount: number; toolCallCount: number }>
+  async function readOriginalFillDependency(fill: ReviewedFillWitness, rootTaskId: string, dependency: OriginalFillDependency) {
+    const { userId, sessionId, fillTurnId, fillerTaskId, fillerAttemptCount, applicationTaskId, jobId, approvalId } = fill
+    const { waitId, stepCount, toolCallCount } = dependency
+    const eventType = "reviewed_fill_dependency_wait_consumed"
+    const eventId = "reviewed-fill-wait-consumed-" + createHash("sha256")
+      .update(JSON.stringify([userId, sessionId, fillTurnId, rootTaskId, applicationTaskId, jobId, approvalId, waitId])).digest("hex")
+    const [waits, receipts] = await Promise.all([
+      testDb.agentWaitCondition.findMany({ where: { userId, sessionId, OR: [{ id: waitId }, { consumedAt: null }] }, take: 2 }),
+      testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: eventType }, take: 2 }),
+    ])
+    const wait = waits[0], receipt = receipts[0], data = jsonRecord(receipt?.data)
+    if (waits.length !== 1 || wait?.id !== waitId || wait.turnId !== fillTurnId || wait.parentTaskId !== rootTaskId
+      || wait.status !== "ready" || !wait.suspendedAt || !wait.resolvedAt || !wait.consumedAt
+      || wait.suspendedAt > wait.resolvedAt || wait.consumedAt >= wait.deadlineAt
+      || wait.resolvedAt.getTime() !== wait.consumedAt.getTime()
+      || !isDeepStrictEqual(wait.targetTaskIds, [fillerTaskId]) || !isDeepStrictEqual(wait.matchedTaskIds, [fillerTaskId])
+      || receipts.length !== 1 || receipt?.id !== eventId || receipt.actor !== "worker"
+      || receipt.createdAt.getTime() !== wait.consumedAt.getTime()
+      || typeof data?.waitToolCallId !== "string" || !data.waitToolCallId
+      || !isDeepStrictEqual(data, { schemaVersion: "agent-harness.v2.reviewed-fill-dependency-wait-consumed.v1",
+        userId, sessionId, fillTurnId, rootTaskId, applicationTaskId, jobId, approvalId, waitId, stepCount, toolCallCount,
+        waitStepId: wait.stepId, waitToolCallId: data.waitToolCallId, fillerTaskId, fillerAttemptCount,
+        status: "ready", reason: "submit_application_approval", targetTaskIds: [fillerTaskId], matchedTaskIds: [fillerTaskId],
+        consumedAt: wait.consumedAt.toISOString() })) return null
+    const outcome = jsonRecord(jsonRecord(wait.result)?.outcome), targets = outcome?.tasks
+    if (outcome?.waitId !== waitId || outcome.status !== "ready" || !isDeepStrictEqual(outcome.targetTaskIds, [fillerTaskId])
+      || !isDeepStrictEqual(outcome.matchedTaskIds, [fillerTaskId]) || !Array.isArray(targets) || targets.length !== 1) return null
+    const result = jsonRecord(targets[0])
+    if (result?.taskId !== fillerTaskId || result.status !== "completed" || result.role !== "application_filler" || result.failureReason !== null) return null
+    const rows = await testDb.$queryRaw<Array<{ same: boolean }>>`
+      SELECT (filler.xmin = dependency.xmin AND dependency.xmin = receipt.xmin) AS same
+      FROM "agent_wait_conditions" AS dependency
+      JOIN "sub_agent_tasks" AS filler ON filler."id" = ${fillerTaskId} AND filler."attemptCount" = ${fillerAttemptCount}::integer
+        AND filler."sessionId" = dependency."sessionId" AND filler."turnId" = dependency."turnId" AND filler."parentTaskId" = dependency."parentTaskId"
+        AND filler."completedAt" <= dependency."consumedAt"
+      JOIN "application_task_events" AS receipt ON receipt."id" = ${eventId} AND receipt."taskId" = ${applicationTaskId}
+      WHERE dependency."id" = ${waitId} AND dependency."userId" = ${userId} AND dependency."sessionId" = ${sessionId}
+        AND dependency."turnId" = ${fillTurnId} AND dependency."parentTaskId" = ${rootTaskId}
+    `
+    if (rows.length !== 1 || rows[0]?.same !== true) return null
+    return { ...dependency, waitStepId: wait.stepId, receiptId: eventId, consumedAt: wait.consumedAt }
+  }
+
   async function readParkedSettledFill(fill: ReviewedFillWitness) {
     const { userId, sessionId, fillTurnId, fillerTaskId, fillerAttemptCount } = fill
     const turn = await testDb.agentTurn.findFirst({ where: {
@@ -3317,21 +3361,26 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const [root, fillers] = await Promise.all([
       testDb.subAgentTask.findFirst({ where: {
         id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId, session: { userId }, parentTaskId: null,
-        role: "orchestrator", taskType: "root", depth: 0, attemptCount: 1, status: "waiting_for_user",
+        role: "orchestrator", taskType: "root", depth: 0, attemptCount: 1, status: "waiting",
         leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null, completedAt: null,
         closedAt: null, nextAttemptAt: null, failureReason: null,
-      }, select: { id: true } }),
+      }, select: { id: true, result: true } }),
       testDb.subAgentTask.findMany({ where: {
         sessionId, turnId: fillTurnId, rootTaskId, parentTaskId: rootTaskId, role: "application_filler",
       }, take: 2, select: { id: true, attemptCount: true, taskType: true, status: true, completedAt: true,
         leaseOwner: true, leaseExpiresAt: true, interruptRequestedAt: true, closedAt: true, nextAttemptAt: true, failureReason: true } }),
     ])
-    const filler = fillers[0]
-    return root && fillers.length === 1 && filler?.id === fillerTaskId && filler.attemptCount === fillerAttemptCount
-      && filler.taskType === "application_fill_for_review" && filler.status === "completed" && filler.completedAt instanceof Date
-      && filler.leaseOwner === null && filler.leaseExpiresAt === null && filler.interruptRequestedAt === null
-      && filler.closedAt === null && filler.nextAttemptAt === null && filler.failureReason === null
-      ? { ...turn, rootTaskId } : null
+    const filler = fillers[0], result = jsonRecord(root?.result)
+    if (!root || fillers.length !== 1 || filler?.id !== fillerTaskId || filler.attemptCount !== fillerAttemptCount
+      || filler.taskType !== "application_fill_for_review" || filler.status !== "completed" || !(filler.completedAt instanceof Date)
+      || filler.leaseOwner !== null || filler.leaseExpiresAt !== null || filler.interruptRequestedAt !== null
+      || filler.closedAt !== null || filler.nextAttemptAt !== null || filler.failureReason !== null || !result) return null
+    const { waitId, stepCount, toolCallCount } = result
+    if (typeof waitId !== "string" || !waitId || typeof stepCount !== "number" || !Number.isSafeInteger(stepCount) || stepCount < 1
+      || typeof toolCallCount !== "number" || !Number.isSafeInteger(toolCallCount) || toolCallCount < 1
+      || !isDeepStrictEqual(result, { status: "waiting_for_dependency", waitId, stepCount, toolCallCount, finalItemId: null })) return null
+    const dependency = await readOriginalFillDependency(fill, rootTaskId, { waitId, stepCount, toolCallCount })
+    return dependency ? { ...turn, rootTaskId, dependency } : null
   }
 
   type ParkedEvidenceState = ParkedSettledFillTimeoutEvidence["turn"]
@@ -3689,9 +3738,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       || completed?.taskId !== rootTaskId || completed.turnId !== fillTurnId || completed.finalItemId !== item.id
       || final?.schemaVersion !== "agent-harness.v2.final" || final.completed !== true || final.terminalReason !== "goal_satisfied"
       || !isDeepStrictEqual(final.evidenceRefs, ["approved-fill-settled-worker-outcome"])
+      || final.stepCount !== parked.dependency.stepCount + 1 || final.toolCallCount !== parked.dependency.toolCallCount
       || !isDeepStrictEqual(content?.final, final) || content?.text !== final.response
       || !isDeepStrictEqual(rootResult, { status: "completed", finalItemId: item.id, waitId: null,
         stepCount: final.stepCount, toolCallCount: final.toolCallCount })) throw new Error("parked_settled_final_item_unconfirmed")
+    const { waitId, stepCount, toolCallCount } = parked.dependency
+    if (!isDeepStrictEqual(await readOriginalFillDependency(fill, rootTaskId, { waitId, stepCount, toolCallCount }), parked.dependency))
+      throw new Error("parked_settled_original_dependency_changed")
 
     const transaction = await testDb.$queryRaw<Array<{ same: boolean }>>`
       SELECT (turn.xmin = root.xmin AND root.xmin = step.xmin AND step.xmin = item.xmin
@@ -3804,6 +3857,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         if (jobs.length !== 0) throw new Error("parked_settled_queue_conflict")
       }
       await verifyRunnableQueueEmpty()
+      console.log("PARKED_SETTLED_ORIGINAL_DEPENDENCY_CLOSED")
       console.log("PARKED_SETTLED_ORIGINAL_QUIESCED")
 
       stage = "role_provision"

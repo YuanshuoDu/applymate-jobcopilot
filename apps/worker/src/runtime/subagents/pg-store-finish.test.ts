@@ -10,6 +10,9 @@ const mocks = vi.hoisted(() => ({
   taskGraphDeadlineLive: vi.fn(),
   lockScheduledGateFinish: vi.fn(),
   durableWaitHandoff: vi.fn(),
+  lockDependencyPark: vi.fn(),
+  persistGraphTransition: vi.fn(),
+  reconcileGraphDependents: vi.fn(),
 }))
 
 vi.mock("./pg-store-lifecycle.js", () => ({ prepareTaskGraphFinish: mocks.prepareTaskGraphFinish }))
@@ -18,6 +21,12 @@ vi.mock("./pg-store-descendant-completion.js", () => ({ hasActiveSubagentDescend
 vi.mock("./pg-store-subtree-interrupt.js", () => ({ interruptMatchingInSession: mocks.interruptMatchingInSession }))
 vi.mock("./pg-store-claim.js", () => ({ taskGraphDeadlineLive: mocks.taskGraphDeadlineLive }))
 vi.mock("./pg-store-gate-finish.js", () => ({ lockScheduledGateFinish: mocks.lockScheduledGateFinish }))
+vi.mock("./reviewed-fill-dependency-wait-settlement.js", () => ({ lockReviewedFillDependencyPark: mocks.lockDependencyPark }))
+vi.mock("./task-graph-pg-lifecycle.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./task-graph-pg-lifecycle.js")>(),
+  persistGraphTransition: mocks.persistGraphTransition,
+  reconcileGraphDependents: mocks.reconcileGraphDependents,
+}))
 
 const now = new Date("2026-11-13T10:00:00.000Z")
 const liveTask = {
@@ -62,6 +71,61 @@ beforeEach(() => {
   mocks.taskGraphDeadlineLive.mockResolvedValue(true)
   mocks.lockScheduledGateFinish.mockResolvedValue(true)
   mocks.durableWaitHandoff.mockResolvedValue(undefined)
+  mocks.lockDependencyPark.mockResolvedValue(null)
+})
+
+describe("reviewed dependency-parked Fill finish", () => {
+  const reviewed = { ...liveTask, role: "application_filler", taskType: "application_fill_for_review" }
+  const graphScope = { userId: reviewed.userId, sessionId: reviewed.sessionId, turnId: reviewed.turnId,
+    rootTaskId: reviewed.rootTaskId, parentTaskId: reviewed.rootTaskId }
+  const graph = { scope: graphScope, taskId: reviewed.id, duplicate: false, event: { type: "task.completed", nodeKey: "fill" },
+    state: { nodes: [{ key: "fill", taskId: reviewed.id, status: "completed" }] } }
+
+  it("locks Turn and Root before graph or filler and settles only after the actual terminal writes", async () => {
+    const db = fakePool([reviewed])
+    const settle = vi.fn(async () => { await db.client.query("fixture observed dependency settlement") })
+    mocks.lockDependencyPark.mockImplementation(async (client: pg.PoolClient) => {
+      await client.query("fixture observed Turn and Root locks")
+      return settle
+    })
+    mocks.prepareTaskGraphFinish.mockImplementation(async (client: pg.PoolClient) => {
+      await client.query("fixture observed graph locks")
+      return { graph, status: "completed", result: { status: "filled_for_user_review" } }
+    })
+    mocks.persistGraphTransition.mockImplementation(async (client: pg.PoolClient) => { await client.query("fixture observed graph completion") })
+    mocks.reconcileGraphDependents.mockImplementation(async (client: pg.PoolClient) => { await client.query("fixture observed graph reconciliation") })
+    await expect(finishSubagentTask(db.pool, input())).resolves.toBe("completed")
+    expect(mocks.lockDependencyPark).toHaveBeenCalledWith(db.client, { userId: reviewed.userId, sessionId: reviewed.sessionId,
+      turnId: reviewed.turnId, rootTaskId: reviewed.rootTaskId, fillerTaskId: reviewed.id, ownerId: "worker-1", attemptCount: 1 })
+    expect(settle).toHaveBeenCalledExactlyOnceWith(now)
+    const sql = db.calls.map(([statement]) => statement)
+    const order = [sql.findIndex(s => s.includes('FROM "agent_sessions"') && s.includes("FOR UPDATE")),
+      sql.indexOf("fixture observed Turn and Root locks"), sql.indexOf("fixture observed graph locks"),
+      sql.findIndex(s => s.includes("FOR UPDATE OF task")), sql.findIndex(s => s.startsWith('UPDATE "sub_agent_tasks"')),
+      sql.indexOf("fixture observed graph completion"), sql.indexOf("fixture observed graph reconciliation"),
+      sql.indexOf("fixture observed dependency settlement"), sql.indexOf("COMMIT")]
+    expect(order[0]).toBeGreaterThan(-1)
+    expect(order.every((index, i) => i === 0 || index > order[i - 1]!)).toBe(true)
+  })
+
+  it.each([null, { ...graph, duplicate: true }, { ...graph, state: { nodes: [] } }])(
+    "keeps the dependency unsettled without a confirmed exact graph completion", async graphResult => {
+      const db = fakePool([reviewed]), settle = vi.fn()
+      mocks.lockDependencyPark.mockResolvedValue(settle)
+      mocks.prepareTaskGraphFinish.mockResolvedValue({ graph: graphResult, status: "completed", result: {} })
+      await expect(finishSubagentTask(db.pool, input())).resolves.toBe("completed")
+      expect(settle).not.toHaveBeenCalled()
+    },
+  )
+
+  it("rolls the child finish back if the Wait receipt write is unconfirmed", async () => {
+    const db = fakePool([reviewed])
+    mocks.lockDependencyPark.mockResolvedValue(vi.fn().mockRejectedValue(new Error("reviewed_fill_dependency_settlement_unconfirmed")))
+    mocks.prepareTaskGraphFinish.mockResolvedValue({ graph, status: "completed", result: {} })
+    await expect(finishSubagentTask(db.pool, input())).rejects.toThrow("reviewed_fill_dependency_settlement_unconfirmed")
+    expect(db.calls.some(([sql]) => sql === "COMMIT")).toBe(false)
+    expect(db.calls.at(-1)?.[0]).toBe("ROLLBACK")
+  })
 })
 
 describe("parent finish with descendants", () => {

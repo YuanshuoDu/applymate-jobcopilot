@@ -4,12 +4,13 @@ import type { PoolClient } from "pg"
 import { buildCanonicalTurnResumeState } from "../runtime/canonical-turn-wait-resume-accounting.js"
 import { matchesApprovedFillReceiptLineage } from "../runtime/turns/approved-fill-receipt-lineage.js"
 import type { TurnLease } from "../runtime/turns/lease.js"
+import { readSettledApprovedFillDependencyPark } from "./settled-approved-fill-dependency-park.js"
 import type { parseSettledApprovedFillResumeOutboxRow } from "./settled-approved-fill-resume-outbox.js"
 
 type Row = Record<string, unknown>
 export type SettledFillResumeReceipt = NonNullable<ReturnType<typeof parseSettledApprovedFillResumeOutboxRow>>
 type Payload = SettledFillResumeReceipt["payload"]
-type Scope = Readonly<{ status: "parked" | "completed"; revision: number; leaseVersion: number; rootResult: unknown }>
+type Scope = Readonly<{ status: "parked" | "completed"; revision: number; leaseVersion: number; rootStatus: "waiting_for_user" | "waiting" | "completed"; rootResult: unknown }>
 
 export async function lockSettledFillResumeScope(client: PoolClient, payload: Payload): Promise<Scope | null> {
   const { userId, sessionId, fillTurnId, rootTaskId } = payload
@@ -33,15 +34,18 @@ export async function lockSettledFillResumeScope(client: PoolClient, payload: Pa
   const status = current.status === "completed" && current.completedAt instanceof Date && typeof current.finalResponse === "string" ? "completed"
     : current.status === "waiting_for_approval" && current.completedAt === null && current.finalResponse === null ? "parked" : null
   if (!status) return null
-  const root = await client.query<Row>(`SELECT "id","result" FROM "sub_agent_tasks"
+  const root = await client.query<Row>(`SELECT "id","status","result" FROM "sub_agent_tasks"
     WHERE "id"=$1 AND "rootTaskId"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "parentTaskId" IS NULL
-      AND "role"='orchestrator' AND "taskType"='root' AND "depth"=0 AND "attemptCount"=1 AND "status"=$4
+      AND "role"='orchestrator' AND "taskType"='root' AND "depth"=0 AND "attemptCount"=1 AND "status"=ANY($4::text[])
       AND "leaseOwner" IS NULL AND "leaseExpiresAt" IS NULL AND "interruptRequestedAt" IS NULL
       AND "closedAt" IS NULL AND "nextAttemptAt" IS NULL AND "failureReason" IS NULL
-      AND (("status"='completed' AND "completedAt" IS NOT NULL) OR ("status"='waiting_for_user' AND "completedAt" IS NULL))
-    FOR UPDATE`, [rootTaskId, sessionId, fillTurnId, status === "parked" ? "waiting_for_user" : "completed"])
-  if (root.rows.length !== 1 || root.rows[0]?.id !== rootTaskId) return null
-  return { status, revision: current.revision, leaseVersion: current.leaseVersion, rootResult: root.rows[0].result }
+      AND (("status"='completed' AND "completedAt" IS NOT NULL) OR ("status" IN ('waiting_for_user','waiting') AND "completedAt" IS NULL))
+    FOR UPDATE`, [rootTaskId, sessionId, fillTurnId, status === "parked" ? ["waiting_for_user", "waiting"] : ["completed"]])
+  const row = root.rows[0], rootStatus = row?.status
+  if (root.rows.length !== 1 || row?.id !== rootTaskId
+    || rootStatus !== "completed" && rootStatus !== "waiting_for_user" && rootStatus !== "waiting") return null
+  if ((status === "completed") !== (rootStatus === "completed")) return null
+  return { status, revision: current.revision, leaseVersion: current.leaseVersion, rootStatus, rootResult: row.result }
 }
 
 async function hasExactResolvedWait(client: PoolClient, scope: Scope, payload: Payload): Promise<boolean> {
@@ -142,10 +146,14 @@ export async function claimParkedSettledFillResume(client: PoolClient, scope: Sc
   if (scope.status !== "parked" || scope.leaseVersion >= 2_147_483_647 || scope.revision > 2_147_483_645
     || !await hasExactResolvedWait(client, scope, payload)) return null
   const accounting = await readParkedAccounting(client, payload)
-  if (!accounting || (scope.rootResult !== null && !isDeepStrictEqual(scope.rootResult, {
+  if (!accounting) return null
+  if (scope.rootStatus === "waiting") {
+    const dependency = await readSettledApprovedFillDependencyPark(client, payload, scope.rootResult)
+    if (!dependency || dependency.stepCount !== accounting.stepCount || dependency.toolCallCount !== accounting.toolCallCount) return null
+  } else if (scope.rootResult !== null && !isDeepStrictEqual(scope.rootResult, {
     status: "waiting_for_approval", stepCount: accounting.stepCount, toolCallCount: accounting.toolCallCount,
     finalItemId: null, waitId: payload.approvalId,
-  }))) return null
+  })) return null
   const { userId, sessionId, fillTurnId: turnId, rootTaskId } = payload
   const ownerId = `settled-fill-resume:${randomUUID()}`
   const lease = await client.query<Pick<TurnLease, "leaseVersion" | "leaseStartedAt" | "leaseExpiresAt">>(`WITH stamp AS MATERIALIZED
