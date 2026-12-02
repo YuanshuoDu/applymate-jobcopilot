@@ -3,7 +3,8 @@ import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "@jobcopilot/shared"
 import { DelayedError, Job, QueueKeys, UnrecoverableError, Worker, type JobJsonRaw } from "bullmq"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
-  bindRootTaskHistoryEligibleOwnerBuildJob, createRootTaskHistoryEligibleOwnerBuildJobProcessor,
+  bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob, bindRootTaskHistoryEligibleOwnerBuildJob,
+  createRootTaskHistoryEligibleOwnerBuildJobProcessor,
   inspectRootTaskHistoryEligibleOwnerBuildDelivery,
   parseRootTaskHistoryEligibleOwnerBuildJobData,
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA,
@@ -19,6 +20,7 @@ import {
   type RootTaskHistoryOwnerBuildStartAnchor,
 } from "./root-task-history-owner-build-start-anchor.js"
 import type { RootTaskHistoryChronologyLock } from "../runtime/context/root-task-history-chronology-witness.js"
+import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3 } from "./root-task-history-eligible-owner-build-job-wire.js"
 
 const { runStep, assertChronology, readWitness } = vi.hoisted(() => ({
   runStep: vi.fn(), assertChronology: vi.fn(), readWitness: vi.fn(),
@@ -176,6 +178,62 @@ describe("private owner history build job", () => {
       schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA })).toBeUndefined()
     expect(parseRootTaskHistoryEligibleOwnerBuildJobData({ ...data,
       semanticsVersion: semantics + 1 })).toBeUndefined()
+  })
+
+  it("binds v3 to the branded native anchor and explicit coverage semantics without changing v2 IDs", async () => {
+    const anchor = await trustedAnchor()
+    const binding = bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob(owner, advance, anchor)
+    const expectedAnchor = {
+      sessionId: anchor.sessionId, turnId: anchor.turnId, rootTaskId: anchor.rootTaskId,
+      nativeStartEventId: anchor.nativeStartEventId, nativeStartEventIdempotencyKey: anchor.nativeStartEventIdempotencyKey,
+      nativeStartOutboxId: anchor.nativeStartOutboxId, nativeStartOutboxTopic: anchor.nativeStartOutboxTopic,
+      nativeStartOutboxIdempotencyKey: anchor.nativeStartOutboxIdempotencyKey,
+      startWitnessEventId: anchor.startWitnessEventId, startWitnessXid8: anchor.startWitnessXid8,
+    }
+    expect(binding.data.schemaVersion).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3)
+    expect(binding.data.semanticsVersion).toBe(3)
+    expect(binding.data).toMatchObject({ sourceSessionId: expectedAnchor.sessionId, sourceTurnId: expectedAnchor.turnId,
+      sourceRootTaskId: expectedAnchor.rootTaskId, nativeStartEventId: expectedAnchor.nativeStartEventId,
+      nativeStartEventIdempotencyKey: expectedAnchor.nativeStartEventIdempotencyKey,
+      nativeStartOutboxId: expectedAnchor.nativeStartOutboxId, nativeStartOutboxTopic: expectedAnchor.nativeStartOutboxTopic,
+      nativeStartOutboxIdempotencyKey: expectedAnchor.nativeStartOutboxIdempotencyKey,
+      startWitnessEventId: expectedAnchor.startWitnessEventId, startWitnessXid8: expectedAnchor.startWitnessXid8 })
+    expect(JSON.stringify(binding.data)).toBe(`{"kind":"advance","expectedConsentVersion":4,` +
+      `"expectedSourceGeneration":"9007199254740993","schemaVersion":"${ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3}",` +
+      `"semanticsVersion":3,"userId":"${owner.userId}","sourceSessionId":"${expectedAnchor.sessionId}",` +
+      `"sourceTurnId":"${expectedAnchor.turnId}","sourceRootTaskId":"${expectedAnchor.rootTaskId}",` +
+      `"nativeStartEventId":"${expectedAnchor.nativeStartEventId}",` +
+      `"nativeStartEventIdempotencyKey":"${expectedAnchor.nativeStartEventIdempotencyKey}",` +
+      `"nativeStartOutboxId":"${expectedAnchor.nativeStartOutboxId}","nativeStartOutboxTopic":"agent.events",` +
+      `"nativeStartOutboxIdempotencyKey":"${expectedAnchor.nativeStartOutboxIdempotencyKey}",` +
+      `"startWitnessEventId":"${expectedAnchor.startWitnessEventId}","startWitnessXid8":"${expectedAnchor.startWitnessXid8}"}`)
+    expect(parseRootTaskHistoryEligibleOwnerBuildJobData(JSON.parse(JSON.stringify(binding.data)))).toEqual(binding.data)
+    const v2 = bindRootTaskHistoryEligibleOwnerBuildJob(owner, advance, anchor)
+    expect(binding.id).not.toBe(v2.id)
+    const different = [
+      bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob(owner, { ...advance, expectedConsentVersion: 5 }, anchor),
+      bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob(owner, { ...advance, expectedSourceGeneration: "9007199254740994" }, anchor),
+      bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob(owner, bootstrap, anchor),
+      bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob(owner, advance, await trustedAnchor("b")),
+      bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob({ userId: "owner-b" }, advance, await trustedAnchor("foreign", "owner-b")),
+    ]
+    expect(new Set([binding, ...different].map(candidate => candidate.id)).size).toBe(6)
+    expect(Object.isFrozen(binding.data)).toBe(true)
+    expect(() => bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob(owner, advance,
+      { ...anchor } as RootTaskHistoryOwnerBuildStartAnchor)).toThrow("root_task_history_owner_build_binding_invalid")
+  })
+
+  it("refuses parsed v3 before the v2 processor extends a lock or executes a build step", async () => {
+    const binding = bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob(owner, advance, await trustedAnchor())
+    const pool = { connect: vi.fn() }, admission = vi.fn(async () => true)
+    const process = createRootTaskHistoryEligibleOwnerBuildJobProcessor(pool, binding, admission)
+    const job = jobFor(binding)
+    await expect(process(job, token)).rejects.toMatchObject({ name: "UnrecoverableError",
+      message: "root_task_history_owner_build_v3_requires_explicit_processor" })
+    expect(job.extendLock).not.toHaveBeenCalled()
+    expect(runStep).not.toHaveBeenCalled()
+    expect(admission).not.toHaveBeenCalled()
+    expect(pool.connect).not.toHaveBeenCalled()
   })
 
   it("requires exact current-intent revalidation for a private v2 processor", async () => {

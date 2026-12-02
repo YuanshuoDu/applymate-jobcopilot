@@ -13,14 +13,17 @@ import type { RootTaskHistoryEligibleOwnerBuildIntent } from "../runtime/context
 import {
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC as TOPIC,
   authorizeRootTaskHistoryEligibleOwnerBuildPublication as authorizePublication,
+  persistExplicitObjectiveRootTaskHistoryEligibleOwnerBuildIntent as persistV3,
   persistRootTaskHistoryEligibleOwnerBuildIntent as persist, readRootTaskHistoryEligibleOwnerBuildIntent as read,
   verifyLockedRootTaskHistoryEligibleOwnerBuildIntent as verifyLocked,
 } from "./root-task-history-eligible-owner-build-intent.js"
 import {
-  bindRootTaskHistoryEligibleOwnerBuildJob, createRootTaskHistoryEligibleOwnerBuildJobProcessor,
+  bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob, bindRootTaskHistoryEligibleOwnerBuildJob,
+  createRootTaskHistoryEligibleOwnerBuildJobProcessor,
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2,
   type RootTaskHistoryEligibleOwnerBuildJobData,
 } from "./root-task-history-eligible-owner-build-job.js"
+import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3 } from "./root-task-history-eligible-owner-build-job-wire.js"
 import { readRootTaskHistoryOwnerBuildStartAnchor } from "./root-task-history-owner-build-start-anchor.js"
 
 const { runStep, makeQueue, makeWorker } = vi.hoisted(() => ({ runStep: vi.fn(), makeQueue: vi.fn(), makeWorker: vi.fn() }))
@@ -374,6 +377,38 @@ describe("private Session-anchored owner build intent", () => {
     db.sourceFacts.delete(freshSession)
     await expect(verifyLocked(db.client, owner, b)).resolves.toBe(false)
   })
+
+  it.each([advance, bootstrap])("persists and restores the explicit v3 $kind snapshot on the authorized client", async intent => {
+    const db = database()
+    const native = await trustedStartAnchor(db, anchor, `v3-turn-${intent.kind}`, `v3-root-${intent.kind}`, `v3-start-${intent.kind}`)
+    const expected = bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob(owner, intent, native)
+    const staged = await persistV3(db.client, owner, anchor, intent, native)
+    expect(staged).toEqual({ status: "exact", sessionId: anchor, jobId: expected.id, publication: "pending", replayed: false })
+    expect(db.outbox.get("agent-outbox-" + expected.id)).toEqual({
+      id: "agent-outbox-" + expected.id, topic: TOPIC, aggregateId: anchor,
+      idempotencyKey: anchorKey(expected.id, anchor), payload: expected.data, published: false,
+    })
+
+    const restored = await read(db.client, owner, expected.id)
+    expect(restored).toMatchObject({ status: "exact", sessionId: anchor, publication: "pending",
+      binding: { id: expected.id, data: { schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3 } } })
+    if (restored.status !== "exact") throw new Error("test_v3_snapshot_readback_missing")
+    await expect(verifyLocked(db.client, owner, restored)).resolves.toBe(true)
+    await expect(persistV3(db.client, owner, anchor, intent, native)).resolves.toEqual({
+      status: "exact", sessionId: anchor, jobId: expected.id, publication: "pending", replayed: true,
+    })
+  })
+
+  it.each(["absent source", "ended source", "foreign owner"] as const)(
+    "does not persist a v3 intent without %s authority", async failure => {
+      const db = database()
+      const native = await trustedStartAnchor(db, anchor, "v3-authority-turn", "v3-authority-root", "v3-authority-start")
+      const scope = failure === "foreign owner" ? other : owner
+      if (failure === "absent source") db.sessions.delete(anchor)
+      if (failure === "ended source") db.sessions.set(anchor, openSession({ status: "archived" }))
+      await expect(persistV3(db.client, scope, anchor, advance, native)).resolves.toEqual(unavailable)
+      expect([...db.outbox.values()].filter(row => row.topic === TOPIC)).toHaveLength(0)
+    })
 
   it("does not persist an anchor proven on another client transaction", async () => {
     const source = database(), target = database()
