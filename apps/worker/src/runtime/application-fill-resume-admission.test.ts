@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import type { PersistedToolCallRecovery } from "./turns/turn-engine-types.js"
 import type { CanonicalApprovedApplicationSubmitResumeProof } from "./canonical-approved-application-submit-resume-proof.js"
 
@@ -9,7 +9,8 @@ vi.mock("./canonical-approved-application-submit-resume-proof.js", () => ({
 vi.mock("./turns/turn-question-store-recovery.js", () => ({ readPendingQuestion: readQuestion }))
 
 import {
-  APPLICATION_FILL_RESUME_ONLY, applicationFillResumeRuntime, readApplicationFillResumeAdmission,
+  APPLICATION_FILL_RESUME_ONLY, APPROVED_FILL_RESUME_MODEL_GUIDANCE, APPROVED_FILL_RESUME_MODEL_GUIDANCE_ID,
+  applicationFillResumeRuntime, projectApprovedFillResumeModelSnapshot, readApplicationFillResumeAdmission,
 } from "./application-fill-resume-admission.js"
 
 const now = new Date("2026-12-01T12:00:00.000Z")
@@ -39,12 +40,37 @@ function stopClient(rows: Array<{ stopped: boolean }> = [{ stopped: false }]) {
   return { client, pool, query }
 }
 
+beforeAll(async () => {
+  await Promise.all([
+    import("./turns/turn-question-store-guards.js"),
+    import("./turns/turn-question-store-recovery.js"),
+    import("./turns/turn-question-contract.js"),
+    import("./canonical-approved-application-submit-resume-proof.js"),
+  ])
+}, 30_000)
+
 beforeEach(() => {
   readProof.mockReset().mockResolvedValue(proof)
   readQuestion.mockReset().mockResolvedValue({ status: "none" })
 })
 
 describe("active approved Fill resume admission", () => {
+  it("exports fixed guidance for the model-visible resume context", () => {
+    expect(APPROVED_FILL_RESUME_MODEL_GUIDANCE).toBe(
+      "Original Fill completed for user review, and its exact matching submit approval was recorded. Do not create a new plan or issue a fresh wait. Claim that submission succeeded only when an independent delivered receipt confirms it.",
+    )
+  })
+
+  it("replaces only the private guidance seed and removes it when resume admission is absent", () => {
+    const snapshot = { system: [{ id: "ordinary", content: "Keep" },
+      { id: APPROVED_FILL_RESUME_MODEL_GUIDANCE_ID, content: "stale" }] }
+    expect(projectApprovedFillResumeModelSnapshot(snapshot, true).system).toEqual([
+      { id: "ordinary", content: "Keep" },
+      { id: APPROVED_FILL_RESUME_MODEL_GUIDANCE_ID, content: APPROVED_FILL_RESUME_MODEL_GUIDANCE },
+    ])
+    expect(projectApprovedFillResumeModelSnapshot(snapshot, false).system).toEqual([{ id: "ordinary", content: "Keep" }])
+  })
+
   it("admits the exact current owner only when its pure question read is empty", async () => {
     const test = stopClient()
     await expect(readApplicationFillResumeAdmission({ pool: test.pool, lease, rootTaskId, now }))

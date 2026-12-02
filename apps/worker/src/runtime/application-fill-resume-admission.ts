@@ -1,4 +1,5 @@
 import type { PoolClient } from "pg"
+import type { ContextSeedBlock } from "./context/step-context-builder.js"
 import type { PersistedToolCallRecovery } from "./turns/turn-engine-types.js"
 import { executionOwnerFence } from "./execution-owner.js"
 import type { TurnLease } from "./turns/lease.js"
@@ -8,9 +9,16 @@ import type { CanonicalApprovedApplicationSubmitResumeProof } from "./canonical-
 import type { ToolCallRequest, ToolExecutionResult, ToolIdempotency, ToolRouterContext } from "./tools/types.js"
 
 export const APPLICATION_FILL_RESUME_ONLY = Object.freeze({ resumeOnly: true as const })
+export const APPROVED_FILL_RESUME_MODEL_GUIDANCE = "Original Fill completed for user review, and its exact matching submit approval was recorded. Do not create a new plan or issue a fresh wait. Claim that submission succeeded only when an independent delivered receipt confirms it."
+export const APPROVED_FILL_RESUME_MODEL_GUIDANCE_ID = "approved-fill-resume-guidance"
 type Client = Pick<PoolClient, "query">
 type Router = { execute(context: ToolRouterContext, request: ToolCallRequest): Promise<ToolExecutionResult> }
 type ReplayPolicy = { counts: Map<string, number>; names: Map<string, string>; identities: Map<string, string>; identityCounts: Map<string, number> }
+
+export function projectApprovedFillResumeModelSnapshot<T extends { readonly system: readonly ContextSeedBlock[] }>(snapshot: T, enabled: boolean) {
+  const system = snapshot.system.filter(seed => seed.id !== APPROVED_FILL_RESUME_MODEL_GUIDANCE_ID)
+  return { ...snapshot, system: enabled ? [...system, { id: APPROVED_FILL_RESUME_MODEL_GUIDANCE_ID, content: APPROVED_FILL_RESUME_MODEL_GUIDANCE }] : system }
+}
 
 export async function readApplicationFillResumeAdmission(input: {
   pool: TurnQuestionPool; lease: TurnLease; rootTaskId: string; now: Date

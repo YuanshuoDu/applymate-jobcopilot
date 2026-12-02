@@ -44,6 +44,7 @@ import { createCanonicalTurnScheduledPipeline } from "./canonical-turn-scheduled
 import { prepareCanonicalTurnSetup, record, taskGraphDenialCheckpointReader, turnStoreForInteractiveDiscovery } from "./canonical-turn-runtime-turn-setup.js"
 import { createCanonicalSelectedJobBatchRuntime, prepareCanonicalSelectedJobBatchRuntime, scopeSelectedJobBatchRootState } from "./canonical-selected-job-batch-runtime.js"
 import { prepareCanonicalTurnWithReview } from "./canonical-reviewed-application-review-dispatch.js"
+import { projectApprovedFillResumeModelSnapshot } from "./application-fill-resume-admission.js"
 import { getApprovedFillTerminalClaim } from "./turns/approved-fill-terminal-claim.js"
 import type { TurnQuestionStore } from "./turns/turn-question-contract.js"
 export { durableLifecycleSink } from "./turns/canonical-runtime-tool-recovery.js"; export type { UsageAuthorization } from "./canonical-turn-runtime-model.js"
@@ -196,7 +197,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     state = preparedContext.state
     const nativeRecovery = preparedContext.nativeRecovery, recoveredFinalCandidate = recoveredScheduledCandidate === null
       ? undefined : recoveredScheduledCandidate?.candidateText ?? nativeRecovery.candidateText
-    const modelSnapshot = preparedContext.modelSnapshot
+    const modelSnapshot = projectApprovedFillResumeModelSnapshot(preparedContext.modelSnapshot, applicationFillResumeOnly === true)
     const routeTool = createToolRouterExecutor(toolRuntime.router)
     const rootToolGuards = createCanonicalRootToolGuards({ interactiveDiscoveryMode, selectedJobMode: selectedJobRootMode, objectiveTaskGraphMode: objectiveTaskGraphMode || Boolean(selectedJobBatch) || applicationFillResumeOnly === true, objectiveRootTools: rootTools, routeTool, validateArguments: (name, args) => toolRuntime.registry.validateArguments(name, args, "1") })
     const inputStore = createPgInputClaimStore(pool, state.scope)

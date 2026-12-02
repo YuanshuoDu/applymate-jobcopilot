@@ -63,7 +63,7 @@ import type { ScheduledPipelineCandidateStore } from "./subagents/scheduled-pipe
 import type { TurnEngineEvent, TurnEngineStore } from "./turns/turn-engine-types.js"
 import { TurnStateRefreshRetryError } from "./turns/turn-execution-question.js"
 import type { TurnQuestionRecovery } from "./turns/turn-question-contract.js"
-import { APPLICATION_FILL_RESUME_ONLY } from "./application-fill-resume-admission.js"
+import { APPLICATION_FILL_RESUME_ONLY, APPROVED_FILL_RESUME_MODEL_GUIDANCE } from "./application-fill-resume-admission.js"
 import { createCanonicalTurnRuntime as createCanonicalTurnRuntimeImpl, type CanonicalTurnRuntimeOptions } from "./canonical-turn-runtime.js"
 import { assertSessionTerminalAdmission } from "./session-gate.js"
 import { createChildExecutor, type ChildPublicDefinition } from "./subagents/child-executor.js"
@@ -6195,7 +6195,8 @@ describe("createCanonicalTurnRuntime", () => {
 })
 
 describe("approved Fill resume-only native tool guard", () => {
-  function runtimeFixture(questionRecovery: TurnQuestionRecovery, requests: HarnessModelRequest[], modelRuntimeFactory: ReturnType<typeof vi.fn>) {
+  function runtimeFixture(questionRecovery: TurnQuestionRecovery, requests: HarnessModelRequest[], modelRuntimeFactory: ReturnType<typeof vi.fn>,
+    fillPreparation: typeof APPLICATION_FILL_RESUME_ONLY | null = APPLICATION_FILL_RESUME_ONLY) {
     const questionStore = {
       ...store(), stageQuestionUsage: vi.fn(async () => undefined), cancelPausedQuestion: vi.fn(async () => "cancelled" as const),
       waitForQuestion: vi.fn(), readPendingQuestion: vi.fn(async () => questionRecovery),
@@ -6210,9 +6211,16 @@ describe("approved Fill resume-only native tool guard", () => {
       }), nativeQuestionWaitEnabled: true, taskGraphCommandPort: commandPort,
       taskGraphTemplates: { scout: { role: "scout", taskType: "job_discovery", allowedActions: ["jobs.search"] } },
       stateLoader: async () => ({ ...state(), source: "user" }), selectedJobPreparationLoader: async () => undefined,
-      applicationFillPreparationLoader: async () => APPLICATION_FILL_RESUME_ONLY,
+      applicationFillPreparationLoader: async () => fillPreparation ?? undefined,
       rootTaskStore: rootStore() as never, nativeVerificationFactory: () => nativeVerificationRuntime(),
-      turnEngineStoreFactory: () => questionStore, contextBuilderFactory: () => contextBuilder(), modelRuntimeFactory,
+      turnEngineStoreFactory: () => questionStore, contextBuilderFactory: () => ({
+        build: async request => {
+          const built = await contextBuilder().build(request)
+          const system = request.snapshot.system.map(seed => ({ id: `system:${seed.id}`, layer: "system" as const,
+            role: "instruction" as const, trust: "system" as const, source: "harness", content: seed.content as never }))
+          return { ...built, blocks: [...system, ...built.blocks] }
+        },
+      }), modelRuntimeFactory,
       authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
         settleUnknown: async () => undefined, settle: async () => undefined }),
     }) }
@@ -6235,9 +6243,31 @@ describe("approved Fill resume-only native tool guard", () => {
 
     await runtime.execute({ lease, signal: new AbortController().signal }).catch(() => undefined)
     const names = requests[0]?.tools.flatMap(tool => tool && typeof tool === "object" && "name" in tool && typeof tool.name === "string" ? [tool.name] : []) ?? []
+    const systemText = requests[0]?.messages.filter(message => message.role === "system")
+      .flatMap(message => message.content.flatMap(part => part.type === "text" ? [part.text] : [])).join("\n") ?? ""
+    expect(systemText).toContain(APPROVED_FILL_RESUME_MODEL_GUIDANCE)
     expect(names).not.toContain("agent.ask_user")
     expect(fixture.questionStore.stageQuestionUsage).not.toHaveBeenCalled()
     expect(fixture.questionStore.waitForQuestion).not.toHaveBeenCalled()
+    await runtime.close()
+  })
+
+  it("does not add approved Fill guidance without the resume-only admission marker", async () => {
+    const requests: HarnessModelRequest[] = [], modelRuntimeFactory = vi.fn(async () => ({ adapter: {
+      ...model(() => []),
+      async *stream(request: HarnessModelRequest) {
+        requests.push(request)
+        yield { type: "text_delta", text: "Done." }
+        yield { type: "completed", finishReason: "stop" }
+      },
+    }, registry: {} as never, candidates: [] }))
+    const fixture = await runtimeFixture({ status: "none" }, requests, modelRuntimeFactory, null)
+    const runtime = await fixture.runtime
+
+    await runtime.execute({ lease, signal: new AbortController().signal }).catch(() => undefined)
+    const systemText = requests[0]?.messages.filter(message => message.role === "system")
+      .flatMap(message => message.content.flatMap(part => part.type === "text" ? [part.text] : [])).join("\n") ?? ""
+    expect(systemText).not.toContain(APPROVED_FILL_RESUME_MODEL_GUIDANCE)
     await runtime.close()
   })
 
