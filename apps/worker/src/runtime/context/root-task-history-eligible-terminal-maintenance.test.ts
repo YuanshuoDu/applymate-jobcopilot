@@ -55,7 +55,9 @@ function fixture(options: { generation?: string; certificates?: unknown[]; sourc
       state.trace.push("generation-read")
       expect(values).toEqual([userId, version])
       return state.generation === undefined ? { rows: [], rowCount: 0, command: "SELECT" }
-        : { rows: [{ userId, semanticsVersion: version, generation: state.generation }], rowCount: 1, command: "SELECT" }
+        : { rows: [{ userId, semanticsVersion: version, generation: state.generation,
+          ...(version === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION ? { consentVersion: 4 } : {}) }],
+        rowCount: 1, command: "SELECT" }
     }
     if (sql.startsWith("UPDATE \"agent_root_history_eligible_source_generations\"")) {
       state.trace.push("generation-bump")
