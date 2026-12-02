@@ -8,9 +8,14 @@ import {
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC as TOPIC,
 } from "./root-task-history-eligible-owner-build-intent.js"
 import {
-  bindRootTaskHistoryEligibleOwnerBuildJob, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_LOCK_MS as LOCK_MS,
+  bindRootTaskHistoryEligibleOwnerBuildJob, restoreRootTaskHistoryEligibleOwnerBuildJobBinding,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_LOCK_MS as LOCK_MS,
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME as QUEUE,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_V3_QUEUE_NAME as V3_QUEUE,
+  ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE as V3_MODE,
+  type RootTaskHistoryEligibleOwnerBuildJobBinding,
 } from "./root-task-history-eligible-owner-build-job.js"
+import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3 } from "./root-task-history-eligible-owner-build-job-wire.js"
 import { startRootTaskHistoryEligibleOwnerBuildWorker } from "./root-task-history-eligible-owner-build-worker.js"
 
 const transport = vi.hoisted(() => ({
@@ -48,12 +53,13 @@ const bootstrap = { kind: "bootstrap", expectedConsentVersion: 4 } as const
 const advance = { ...bootstrap, kind: "advance", expectedSourceGeneration: "1" } as const
 const storageError = new Error("fixture database unavailable")
 
-function fixture(intent: typeof bootstrap | typeof advance = bootstrap) {
-  const binding = bindRootTaskHistoryEligibleOwnerBuildJob(scope, intent)
+function fixture(intent: typeof bootstrap | typeof advance = bootstrap,
+  binding: RootTaskHistoryEligibleOwnerBuildJobBinding = bindRootTaskHistoryEligibleOwnerBuildJob(scope, intent)) {
   const queueKeys = new QueueKeys("bull")
+  const queueName = binding.queueName
   const queue = {
-    name: QUEUE, qualifiedName: queueKeys.getQueueQualifiedName(QUEUE), keys: queueKeys.getKeys(QUEUE),
-    toKey: (part: string) => queueKeys.toKey(QUEUE, part),
+    name: queueName, qualifiedName: queueKeys.getQueueQualifiedName(queueName), keys: queueKeys.getKeys(queueName),
+    toKey: (part: string) => queueKeys.toKey(queueName, part),
   }
   const job = new Job<unknown, unknown>(queue as MinimalQueue, binding.name, structuredClone(binding.data), {}, binding.id)
   job.token = token
@@ -161,6 +167,20 @@ function registeredProcessor() {
   return first[1]
 }
 
+function exactV3Binding() {
+  const nativeStartEventId = "fixture-turn-started"
+  const binding = restoreRootTaskHistoryEligibleOwnerBuildJobBinding({
+    ...scope, ...bootstrap, schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3, semanticsVersion: 3,
+    sourceSessionId: sessionId, sourceTurnId: "fixture-turn", sourceRootTaskId: "fixture-root",
+    nativeStartEventId, nativeStartEventIdempotencyKey: "turn:fixture-turn:event:turn-started",
+    nativeStartOutboxId: "agent-outbox-" + nativeStartEventId, nativeStartOutboxTopic: "agent.events",
+    nativeStartOutboxIdempotencyKey: "agent-event:" + nativeStartEventId, startWitnessEventId: "fixture-witness", startWitnessXid8: "481516",
+  })
+  if (!binding) throw new Error("Missing v3 fixture binding")
+  expect(binding.queueName).toBe(V3_QUEUE)
+  return binding
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
   producer.begin.mockReset()
@@ -170,6 +190,50 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks())
 
 describe("private owner-history Worker", () => {
+  it("only starts for the existing default or the exact private explicit v3 mode", async () => {
+    const { pool } = fixture()
+    const foreign = true as unknown as typeof V3_MODE
+    await expect(startRootTaskHistoryEligibleOwnerBuildWorker(pool, foreign)).rejects.toThrow("root_task_history_owner_build_mode_invalid")
+    expect(transport.registered).not.toHaveBeenCalled()
+    expect(pool.connect).not.toHaveBeenCalled()
+  })
+
+  it.each([undefined, V3_MODE] as const)("rejects an exact cross-mode delivery before tenant reads (%s)", async mode => {
+    const db = mode ? fixture() : fixture(bootstrap, exactV3Binding())
+    const worker = await startRootTaskHistoryEligibleOwnerBuildWorker(db.pool, mode)
+    try {
+      await expect(registeredProcessor()(db.job, token)).rejects.toBeInstanceOf(UnrecoverableError)
+      expect(db.pool.connect).not.toHaveBeenCalled()
+      expect(db.extend).not.toHaveBeenCalled()
+    } finally { await worker.close() }
+  })
+
+  it.each([undefined, V3_MODE] as const)("rejects an exact envelope on the wrong queue before tenant reads (%s)", async mode => {
+    const db = mode ? fixture(bootstrap, exactV3Binding()) : fixture()
+    Object.defineProperty(db.job, "queueName", { value: mode ? QUEUE : V3_QUEUE })
+    const worker = await startRootTaskHistoryEligibleOwnerBuildWorker(db.pool, mode)
+    try {
+      await expect(registeredProcessor()(db.job, token)).rejects.toBeInstanceOf(UnrecoverableError)
+      expect(db.pool.connect).not.toHaveBeenCalled()
+      expect(db.extend).not.toHaveBeenCalled()
+    } finally { await worker.close() }
+  })
+
+  it("gives the exact privately selected v3 processor the committed intent and the original Job", async () => {
+    const db = fixture(bootstrap, exactV3Binding())
+    db.extend.mockResolvedValueOnce(0)
+    const worker = await startRootTaskHistoryEligibleOwnerBuildWorker(db.pool, V3_MODE)
+    try {
+      expect(transport.registered).toHaveBeenCalledExactlyOnceWith(V3_QUEUE, expect.any(Function), expect.objectContaining({
+        connection: transport.redis, autorun: false, concurrency: 1, lockDuration: LOCK_MS,
+      }))
+      await expect(registeredProcessor()(db.job, token)).rejects.toThrow("root_task_history_owner_build_lock_unconfirmed")
+      expect(db.trace).toEqual(["lookup.begin", "lookup.tenant", "intent", "lookup.commit", "lookup.release"])
+      expect(db.extend).toHaveBeenCalledExactlyOnceWith(token, LOCK_MS)
+      expect(db.pool.connect).toHaveBeenCalledOnce()
+    } finally { await worker.close() }
+  })
+
   it("uses the shared Redis and closes only its own single-concurrency Worker, once", async () => {
     const { pool } = fixture()
     const worker = await startRootTaskHistoryEligibleOwnerBuildWorker(pool)
@@ -296,7 +360,7 @@ describe("private owner-history Worker", () => {
     vi.spyOn(Date, "now").mockReturnValue(10_000)
     try {
       await expect(registeredProcessor()(db.job, token)).rejects.toBeInstanceOf(DelayedError)
-      expect(producer.page).toHaveBeenCalledExactlyOnceWith(db.step.client, scope.userId, expect.any(Object))
+      expect(producer.page).toHaveBeenCalledExactlyOnceWith(db.step.client, scope.userId, expect.any(Object), owner.semanticsVersion)
       expect(db.trace.slice(-3)).toEqual(["step.commit", "step.release", "park"])
       expect(db.park).toHaveBeenCalledExactlyOnceWith(10_500, token)
       expect(db.extend).toHaveBeenCalledExactlyOnceWith(token, LOCK_MS)
