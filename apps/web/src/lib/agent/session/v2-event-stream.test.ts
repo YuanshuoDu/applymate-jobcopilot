@@ -1034,7 +1034,7 @@ describe("durable broker approval decisions", () => {
       sessionId, ledger: state.approvalLedger.projection, onAccepted: () => undefined,
       turns: [{ ...turn, id: first.turnId, status: "in_progress" }, { ...turn, id: pendingTurnId, status: "waiting_for_approval" }],
     })
-    const html = renderToStaticMarkup(createElement(I18nProvider, { children: card }))
+    const html = renderToStaticMarkup(createElement(I18nProvider, null, card))
     return Array.from(html.matchAll(/<button[^>]*>/g), match => match[0])
   }
 
