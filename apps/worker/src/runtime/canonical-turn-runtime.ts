@@ -9,6 +9,7 @@ import { type ToolLifecycleSink, type ToolRouter } from "./tools/index.js"
 import type { TaskGraphCommandPort, TaskGraphTaskTemplate } from "./subagents/task-graph-command-port.js"
 import type { RuntimeToolDefinition, ToolIdempotency } from "./tools/types.js"
 import { createPgTurnEngineStore } from "./turns/turn-engine-store.js"
+import { objectiveHistoryRuntimeOptions } from "./turns/objective-history-owner-build-intent.js"
 import { createToolRouterExecutor } from "./turns/turn-engine-helpers.js"
 import { TurnEngine } from "./turns/turn-engine.js"
 import { limits } from "./canonical-turn-config.js"
@@ -71,6 +72,7 @@ export type CanonicalTurnRuntimeOptions = {
   readonly turnEngineStoreFactory?: (pool: pg.Pool, terminalGuard?: Parameters<typeof createPgTurnEngineStore>[1]) => TurnEngineStore
   /** Process-local opt-in. Certified reads require the native context and terminal paths. */
   readonly privateTerminalHistoryMaintenance?: true | "certified"
+  readonly privateObjectiveHistoryBuildIntent?: true
   readonly turnBoundaryCompactionRunner?: (input: Parameters<typeof runTurnBoundaryContextCompaction>[0]) => Promise<{ readonly status: string }>
   readonly contextBuilderFactory?: (input: { pool: pg.Pool; scope: { userId: string } }) => TurnEngineOptions["contextBuilder"]
   readonly lifecycleSinkFactory?: (input: { lease: TurnLease; store: TurnEngineStore; owner: ExecutionOwnerFence }) => ToolLifecycleSink
@@ -85,10 +87,7 @@ export type CanonicalTurnRuntimeOptions = {
 export async function createCanonicalTurnRuntime(pool: pg.Pool, options: CanonicalTurnRuntimeOptions) {
   if (!options.workerId.trim()) throw new TypeError("workerId must be non-empty")
   const { privateTerminalHistoryMaintenance: historyMode, productionFlags, turnEngineStoreFactory, contextBuilderFactory } = options
-  const crossSessionRootTaskHistoryEnabled = productionFlags?.crossSessionRootTaskHistoryEnabled === true
-  if (historyMode === "certified" && (!crossSessionRootTaskHistoryEnabled || turnEngineStoreFactory || contextBuilderFactory))
-    throw new TypeError("certified_history_requires_native_runtime_and_cross_session_history")
-  const terminalLocatorOptions = !turnEngineStoreFactory && (historyMode === true || historyMode === "certified") ? Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true } as const) : undefined
+  const { crossSessionRootTaskHistoryEnabled, terminalLocatorOptions, turnStoreOptions } = objectiveHistoryRuntimeOptions(options)
   const now = options.now ?? (() => new Date())
   const manager = options.manager ?? new AgentTreeManager(new PgSubagentTaskStore(pool), { now })
   const rootTasks = options.rootTaskStore ?? createPgRootTaskStore(pool)
@@ -157,7 +156,8 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
       }) : scheduledDraftRuntime ? client => scheduledDraftRuntime.finalize(client) : objectiveTailorRuntime ? client => objectiveTailorRuntime.finalize(client) : undefined,
     })
     let atomicNoProgressCommitted = false
-    const rawTurnStore = turnEngineStoreFactory?.call(options, pool, terminalGuard) ?? createPgTurnEngineStore(pool, terminalGuard, terminalLocatorOptions ? { terminalLocatorOptions } : undefined)
+    const rawTurnStore = turnEngineStoreFactory?.call(options, pool, terminalGuard) ?? createPgTurnEngineStore(pool, terminalGuard,
+      turnStoreOptions(objectiveTaskGraphMode && taskGraphPlanningEnabled && state.source === "user" && !selectedJobRootMode && !scheduledDraftMode))
     const baseTurnStore: TurnEngineStore = { ...rawTurnStore, recordFinalResponse: async input => {
       const result = await rawTurnStore.recordFinalResponse(input)
       if (input.noProgress && result?.status === "no_progress") atomicNoProgressCommitted = true

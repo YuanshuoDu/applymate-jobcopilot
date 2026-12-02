@@ -886,6 +886,47 @@ async function routeCanonicalRootMutation(toolName: "agent.spawn" | "spawn_subag
 }
 
 describe("createCanonicalTurnRuntime", () => {
+  it.each([
+    { name: "private canonical Objective", optIn: true, crossSession: true, objective: true, expected: true },
+    { name: "no process opt-in", optIn: undefined, crossSession: true, objective: true, expected: undefined },
+    { name: "cross-Session memory is off", optIn: true, crossSession: false, objective: true, expected: undefined },
+    { name: "ordinary planning", optIn: true, crossSession: true, objective: false, expected: undefined },
+  ] as const)("uses the native store's build request option only for $name", async ({ optIn, crossSession, objective, expected }) => {
+    const nativeModule = await import("./turns/turn-engine-store.js")
+    const nativeStore = vi.spyOn(nativeModule, "createPgTurnEngineStore").mockReturnValue(store())
+    const buildContext = vi.spyOn(canonicalTurnContextBuilderModule, "createCanonicalTurnContextBuilder").mockImplementation(contextBuilder)
+    const intent = { kind: "objective_task_graph_execution", version: 1 } as const
+    const tool = tools(true)
+    const productionFlags = resolveProductionAgentFlags({
+      ENABLE_AGENT_TASK_GRAPH_PLANNING: "1", ENABLE_AGENT_CHILD_EXECUTION: "1", ENABLE_AGENT_WAIT_RESOLVER: "1",
+      ...(crossSession ? { ENABLE_AGENT_CROSS_SESSION_ROOT_TASK_HISTORY: "1" } : {}),
+    })
+    let runtime: Awaited<ReturnType<typeof createCanonicalTurnRuntime>> | undefined
+    try {
+      runtime = await setup({
+        privateObjectiveHistoryBuildIntent: optIn, privateTerminalHistoryMaintenance: true, productionFlags,
+        coordinationEnabled: true, turnEngineStoreFactory: undefined, contextBuilderFactory: undefined,
+        taskGraphCommandPort: {
+          appendAndSchedule: async () => ({ status: "accepted", revision: 1, nodes: [], readyTaskIds: [] }),
+          readCurrent: async () => ({ revision: 0, nodes: [] }),
+        },
+        toolRuntimeFactory: () => ({ ...tool, registry: { ...tool.registry, register: vi.fn() } }),
+        taskGraphTemplates: { scout: { role: "scout", taskType: "job_discovery", allowedActions: ["jobs.search"] } },
+        stateLoader: async () => state({ source: "user", ...(objective ? { intent } : {}),
+          turnInput: { ...(objective ? { intent } : {}), privateObjectiveHistoryBuildIntent: true, generation: "12" } }),
+      }, emptyPlanningLedgerPool()).runtime
+      await runtime.execute({ lease, signal: new AbortController().signal })
+      expect(nativeStore).toHaveBeenCalledOnce()
+      const options = nativeStore.mock.calls[0]?.[2]
+      expect(options?.objectiveHistoryBuildIntent).toBe(expected)
+      expect(options?.terminalLocatorOptions).toBe(runtime.terminalLocatorOptions)
+    } finally {
+      nativeStore.mockRestore()
+      buildContext.mockRestore()
+      await runtime?.close()
+    }
+  })
+
   it("keeps private history maintenance off by default and gates custom stores", async () => {
     const pool = emptyPlanningLedgerPool()
     const defaultRuntime = await createCanonicalTurnRuntime(pool, { workerId: "worker-1" })
