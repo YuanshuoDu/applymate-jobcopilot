@@ -8,6 +8,7 @@ import { withRootTaskHistoryObjectiveSnapshot, withRootTaskHistorySearchFootprin
 import { readRootTaskHistorySteerEvidence } from "./context/root-task-history-steer-evidence.js"
 import { RETRY_SOURCE_STEERING_OBSERVATION_ID, readRetrySourceSteeringObservation } from "./context/retry-source-steering.js"
 import { readRootTaskHistoryFence, validateRootTaskHistoryFenceInput } from "./context/root-task-history-fence.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_ORIGIN } from "./context/root-task-history-origin.js"
 import { TurnEngineError } from "./turns/turn-engine-output.js"
 import { ROOT_TASK_HISTORY_CERTIFIED_READER_VERSION,
   type RootTaskHistoryCertifiedObjectiveReader } from "./context/root-task-history-certified-candidates.js"
@@ -74,7 +75,7 @@ async function replaceBuiltHistory(context: StepContext, snapshot: StepContextSn
 async function hasCurrentHistoryConsent(client: pg.PoolClient, userId: string, version: number): Promise<boolean> {
   const result = await client.query<{ id: string }>(`SELECT "id" FROM "User" WHERE "id"=$1
     AND "agentTaskHistoryMemoryEnabled"=TRUE AND "agentTaskHistoryMemoryConsentVersion"=$2`, [userId, version])
-  return result.rows.length === 1 && result.rows[0]?.id === userId
+  return result.rowCount === 1 && result.rows.length === 1 && result.rows[0]?.id === userId
 }
 
 function historyTransactionConflict(): TurnEngineError {
@@ -127,6 +128,7 @@ export async function buildCanonicalRootTaskHistoryContext(input: Readonly<{
       const searchFootprintsAllowed = searchFootprintReadAllowed === true
       if ((!historyReadAllowed && !searchFootprintsAllowed) || steerEvidence.kind !== "no_accepted_steer") return built
       const crossRequest: DirectRootTaskHistoryLoadInput = { ...historyRequest, crossSessionRootTaskHistoryEnabled: true,
+        ...(historyReadAllowed && certified?.explicitObjective === true ? { explicitObjectiveHistoryEnabled: true } : {}),
         ...(searchFootprintsAllowed ? { searchFootprintReadAllowed: true } : {}),
         ...(input.objectiveHistoryIndexEnabled === true ? { objectiveHistoryIndexEnabled: true } : {}) }
       const fence = await readRootTaskHistoryFence(transactionClient, crossRequest)
@@ -135,9 +137,13 @@ export async function buildCanonicalRootTaskHistoryContext(input: Readonly<{
         const memory = await withRootTaskHistoryObjectiveSnapshot({ client: transactionClient, lease: input.lease,
           rootTaskId: input.rootTaskId, authorization, fence, acceptedInputRevision: built.inputThroughSequence, steerEvidence,
           loadOutcomes: async (sameClient, identity) => {
-            if (certified) return prepared && chronology
-              && await hasCurrentHistoryConsent(transactionClient, identity.userId, identity.consentVersion)
-              ? prepared.load(sameClient, identity, fence, chronology) : undefined
+            if (certified) {
+              if (!prepared || !chronology || sameClient !== transactionClient
+                || !await hasCurrentHistoryConsent(transactionClient, identity.userId, identity.consentVersion)) return undefined
+              const loaded = await prepared.load(sameClient, identity, fence, chronology)
+              return loaded && (identity.canonicalOrigin !== EXPLICIT_OBJECTIVE_HISTORY_ORIGIN
+                || await hasCurrentHistoryConsent(transactionClient, identity.userId, identity.consentVersion)) ? loaded : undefined
+            }
             return (await input.reader.loadWithClient!(sameClient as pg.PoolClient, crossRequest))
               .filter(outcome => outcome.sourceSessionDiffers === true)
           } })
