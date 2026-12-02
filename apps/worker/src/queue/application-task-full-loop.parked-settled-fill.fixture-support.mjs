@@ -186,13 +186,13 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
   const { Pool } = await import("pg")
   const workerPool = new Pool({ connectionString: guard.worker.connectionString, max: 4, connectionTimeoutMillis: 5_000 })
   const nominationPool = new Pool({ connectionString: guard.nomination.connectionString, max: 1, connectionTimeoutMillis: 5_000 })
-  let queue, applyWorker, applyRun, privateRuntime, applyResultsPool, closeSlots, redis, runFailed = false
+  let queue, applyWorker, applyRun, privateRuntime, applyResultsPool, closeSlots, redis, wakeObserver, runFailed = false
   try {
     await Promise.all([assertRole(workerPool, guard.worker.login, false), assertRole(nominationPool, guard.nomination.login, true)])
-    const [queueModule, privateModule, transportModule, shared, cloak, redisModule, applyResults] = await Promise.all([
+    const [queueModule, privateModule, transportModule, shared, cloak, redisModule, applyResults, wakeDiagnostic] = await Promise.all([
       import("./apply-queue.js"), import("./private-settled-fill-runtime.js"), import("./application-task-full-loop.reviewed-submit-transport.mjs"),
-      import("@jobcopilot/shared"), import("../cloak/pool.js"), import("../redis.js"),
-      import("../db/apply-results.js"),
+      import("@jobcopilot/shared"), import("../cloak/pool.js"), import("../redis.js"), import("../db/apply-results.js"),
+      import("./application-task-full-loop.parked-settled-wake-diagnostic.fixture.mjs"),
     ])
     queue = queueModule
     await queue.applyWorker.close()
@@ -201,8 +201,8 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
     redis = redisModule
     const destination = transportModule.REVIEWED_MULTIPART_URL
     await assertRunnableQueue(queue, undefined, false)
-    const prepared = await privateModule.preparePrivateSettledFillRuntime({ workerPool, submitQueue: queue.applyQueue,
-      nomination: { pool: nominationPool, owners: [guard.userId] } })
+    const prepared = await privateModule.preparePrivateSettledFillRuntime({ workerPool, submitQueue: queue.applyQueue, nomination: { pool: nominationPool, owners: [guard.userId] } })
+    wakeObserver = wakeDiagnostic.observeParkedSettledWakeFailures(workerPool, guard.userId, report)
     privateRuntime = await privateModule.startPrivateSettledFillRuntime(prepared)
     report("PARKED_SETTLED_FILL_READY")
     const line = await readCommand(input)
@@ -238,7 +238,7 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
     throw new Error("parked_settled_worker_failed")
   } finally {
     try { await applyWorker?.close(); await applyRun } catch {}
-    try { await privateRuntime?.close() } catch {}
+    try { await privateRuntime?.close() } catch {} finally { wakeObserver?.close() }
     try { await queue?.applyWorker.close() } catch {}
     try { await queue?.applyQueue.close() } catch {}
     try { await closeSlots?.() } catch {}

@@ -306,6 +306,30 @@ const PARKED_SETTLED_WORKER_MARKERS = new Set([
   "PARKED_SETTLED_FILL_READY", "PARKED_SETTLED_APPLY_ARMED", "REVIEWED_MULTIPART_CAPTURE bound",
   "REVIEWED_MULTIPART_START_ACKNOWLEDGED", "REVIEWED_MULTIPART_RECEIPT_OBSERVING", "REVIEWED_MULTIPART_RECEIPT_VERIFIED",
 ])
+const PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX = "PARKED_SETTLED_WAKE_DIAGNOSTIC "
+const PARKED_SETTLED_WAKE_DIAGNOSTIC_CATEGORIES = new Set(["permission_denied", "transaction_aborted", "deadlock", "serialization",
+  "constraint", "connection", "postgres_other", "non_postgres_query_error", "non_query"])
+const PARKED_SETTLED_WAKE_DIAGNOSTIC_FAMILIES = new Set(["source_fence", "tenant_context", "session", "turn", "task_graph",
+  "application_task", "job", "wait_item", "approval", "event_lineage", "submission_attempt", "application_event", "artifact",
+  "outbox", "wait_condition", "other", "none"])
+
+function parseParkedSettledWakeDiagnostic(line: unknown): Readonly<{ category: string; family: string }> | null {
+  if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX)) return null
+  let value: unknown
+  try { value = JSON.parse(line.slice(PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX.length)) } catch { return null }
+  const row = jsonRecord(value)
+  return row && Object.keys(row).sort().join(",") === "category,family"
+    && typeof row.category === "string" && PARKED_SETTLED_WAKE_DIAGNOSTIC_CATEGORIES.has(row.category)
+    && typeof row.family === "string" && PARKED_SETTLED_WAKE_DIAGNOSTIC_FAMILIES.has(row.family)
+    ? { category: row.category, family: row.family } : null
+}
+
+function parkedSettledWakeProcessingDiagnostic(lines: readonly string[] | undefined): Readonly<{ category: string; family: string }> {
+  const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX))
+  if (!markers.length) return { category: "not_observed", family: "none" }
+  if (markers.length !== 1) return { category: "ambiguous", family: "none" }
+  return parseParkedSettledWakeDiagnostic(markers[0]) ?? { category: "invalid", family: "none" }
+}
 
 function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker"
   | "workbench-submit-recovery-publisher" | "parked-settled-fill-worker",
@@ -362,7 +386,8 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       pending = parts.pop() ?? ""
       const lines = parts.map(line => line.trim()).filter(line => mode === "workbench-submit-recovery-publisher"
         ? line === WORKBENCH_SUBMIT_RECOVERY_READY || line === WORKBENCH_SUBMIT_RECOVERY_SCAN || line === WORKBENCH_SUBMIT_RECOVERY_SCAN_EMPTY
-        : mode === "parked-settled-fill-worker" ? PARKED_SETTLED_WORKER_MARKERS.has(line) : Boolean(line))
+        : mode === "parked-settled-fill-worker" ? PARKED_SETTLED_WORKER_MARKERS.has(line)
+          || parseParkedSettledWakeDiagnostic(line) !== null : Boolean(line))
       target.push(...lines)
       if (target === child.lines) {
         for (const line of lines) captureMultipartRuntimeObservationLine(child.runtimeObservationLines, line)
@@ -1321,6 +1346,18 @@ describe("Parked settled wake timeout diagnostic", () => {
       .toEqual({ state: "unpublished", attempts: 16, attemptsCapped: true })
     expect(parkedSettledWakeTimeoutDiagnostic({ publishedAt: null, lastError: "processing_error", attemptCount: -1 }))
       .toEqual({ state: "processing_error", attempts: null, attemptsCapped: false })
+  })
+
+  it("accepts one exact closed Worker failure marker and rejects malformed or duplicate output", () => {
+    const marker = `${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}{"category":"permission_denied","family":"artifact"}`
+    expect(parseParkedSettledWakeDiagnostic(marker)).toEqual({ category: "permission_denied", family: "artifact" })
+    expect(parkedSettledWakeProcessingDiagnostic([marker])).toEqual({ category: "permission_denied", family: "artifact" })
+    expect(parkedSettledWakeProcessingDiagnostic([])).toEqual({ category: "not_observed", family: "none" })
+    expect(parkedSettledWakeProcessingDiagnostic([marker, marker])).toEqual({ category: "ambiguous", family: "none" })
+    expect(parkedSettledWakeProcessingDiagnostic([`${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}{"category":"permission_denied","family":"artifact","id":"private"}`]))
+      .toEqual({ category: "invalid", family: "none" })
+    expect(parseParkedSettledWakeDiagnostic(`${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}{"category":"secret","family":"artifact"}`)).toBeNull()
+    expect(parseParkedSettledWakeDiagnostic("private error text")).toBeNull()
   })
 })
 
@@ -3865,7 +3902,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           diagnostic = await testDb.agentOutbox.findFirst({ where: wakeWhere,
             select: { publishedAt: true, lastError: true, attemptCount: true } })
         } catch { /* Keep the fixed unavailable category. */ }
-        console.error("PARKED_SETTLED_WAKE_TIMEOUT " + JSON.stringify(parkedSettledWakeTimeoutDiagnostic(diagnostic)))
+        console.error("PARKED_SETTLED_WAKE_TIMEOUT " + JSON.stringify({ ...parkedSettledWakeTimeoutDiagnostic(diagnostic),
+          processing: parkedSettledWakeProcessingDiagnostic(worker?.lines) }))
       }
       throw error
     })
