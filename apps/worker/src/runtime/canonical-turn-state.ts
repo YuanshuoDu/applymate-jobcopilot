@@ -13,6 +13,7 @@ import { restoreCanonicalSteeringMarkers, priorConversation, type SteeringMarker
 import { STEERING_MARKER_EVENT_TYPE } from "./context/steering-marker.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, type CognitiveAgendaReceipt } from "./turns/cognitive-agenda-receipt.js"
 import { readCanonicalAgendaReceipt, validateCanonicalAgendaResumeFence } from "./canonical-turn-agenda-resume.js"
+import { ordinaryObjectiveScope } from "./turns/turn-ordinary-objective-agenda-admission.js"
 import { hydrateNativeVerificationHistoricalAdvisories } from "./subagents/native-verification-historical-advisory.js"
 import { recoverCanonicalTurnQuestionContext } from "./turns/turn-question-runtime-support.js"
 import { buildCanonicalTurnResumeState } from "./canonical-turn-wait-resume-accounting.js"
@@ -51,7 +52,6 @@ import { hasUnconsumedPreAgendaWait } from "./turns/turn-pre-agenda-resume.js"
 
 type Row = Record<string, unknown>
 // The flat server-owned ObjectiveStart envelope does not carry a preparation or automation binding.
-const ORDINARY_OBJECTIVE_INPUT_KEYS = new Set(["goal", "content", "clientMessageId", "intent", "verificationRequirements"])
 function turnSource(value: unknown): TurnSource | undefined { return value === "user" || value === "automation" || value === "system" ? value : undefined }
 function automationRunMode(value: unknown): "scheduled" | "manual" | undefined { return value === "scheduled" || value === "manual" ? value : undefined }
 function object(value: unknown): Row { return value && typeof value === "object" && !Array.isArray(value) ? value as Row : {} }
@@ -132,15 +132,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
        ORDER BY event."sequence" ASC`, [lease.turnId, lease.sessionId, turn.rootTaskId, lease.userId],
     )
     const restoredAgenda = readCanonicalAgendaReceipt(eventsResult.rows, lease, turn.rootTaskId)
-    const persistedIntent = object(persistedInput.intent)
-    const ordinaryObjective = turn.source === "user" && turn.executionMode === "canonical_task_graph" && typeof turn.rootTaskId === "string" && turn.rootTaskId
-      && typeof persistedInput.goal === "string" && persistedInput.goal.trim()
-      && typeof persistedInput.clientMessageId === "string" && persistedInput.clientMessageId.trim()
-      && Array.isArray(persistedInput.content) && persistedInput.content.length > 0
-      && Object.keys(persistedInput).every(key => ORDINARY_OBJECTIVE_INPUT_KEYS.has(key))
-      && persistedIntent.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && validate(TurnIntentSchema, persistedIntent)
-      ? { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: turn.rootTaskId,
-        ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, clientMessageId: persistedInput.clientMessageId } : undefined
+    const ordinaryObjective = ordinaryObjectiveScope(turn, lease)
     const agendaScope = await validateCanonicalAgendaResumeFence({ client, receipt: restoredAgenda,
       steps: stepsResult.rows, events: eventsResult.rows, ordinaryObjective })
     // The consumer writes only Wait rows. Keep its writes out of the pre-agenda admission path.

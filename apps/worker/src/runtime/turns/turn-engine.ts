@@ -27,11 +27,11 @@ export class TurnEngine {
 }
 
 function bindStore(store: TurnEngineOptions["store"], proof: NonNullable<TurnEngineOptions["resume"]>["preAgendaStep"]): TurnExecutionStore {
-  let successor: TurnEngineStep["agendaSuccessor"]
+  let agendaAdmission: TurnEngineStep["agendaSuccessor" | "ordinaryAgenda"]
   return {
     startStep: async (input) => {
       const step = await store.startStep({ ...withoutIdentity(input), owner: input.identity })
-      successor = step.agendaSuccessor
+      agendaAdmission = step.agendaSuccessor ?? step.ordinaryAgenda
       return step
     },
     updateStep: (input) => store.updateStep({ ...withoutIdentity(input), owner: input.identity }),
@@ -62,7 +62,7 @@ function bindStore(store: TurnEngineOptions["store"], proof: NonNullable<TurnEng
     appendEvent: (input) => {
       const event = { ...withoutIdentity(input), owner: input.identity }
       if (input.type !== "model.started") return store.appendEvent(event)
-      if (successor && input.correlationId === successor.stepId) return store.appendEvent(event, successor)
+      if (agendaAdmission && input.correlationId === agendaAdmission.stepId) return store.appendEvent(event, agendaAdmission)
       return proof?.committedAgenda && input.correlationId === proof.stepId ? store.appendEvent(event, proof) : store.appendEvent(event)
     },
     appendEvents: store.appendEvents ? (inputs) => store.appendEvents!(inputs.map(input => ({ ...withoutIdentity(input), owner: input.identity }))) : undefined,

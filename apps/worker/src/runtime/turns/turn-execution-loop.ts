@@ -15,6 +15,7 @@ import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } fro
 import { buildCognitiveAgendaStepReceipt } from "./cognitive-agenda-progress-delta.js"
 import { committedAgendaReceipt } from "./turn-committed-agenda-resume.js"
 import { readCommittedAgendaRetirement } from "./turn-committed-agenda-supersession.js"
+import { FreshObjectiveAgendaLeaseError } from "./turn-ordinary-objective-agenda-admission.js"
 import { hasFreshSteering, recoverPersistedToolCalls, rememberSteeringMarkers, withServerGeneratedFinalDependencyWait } from "./turn-execution-tools.js"
 import { stopForRepeatedTaskGraphDenial } from "./turn-execution-final-candidate.js"
 import { nativeQuestionCallId, recoverPendingNativeQuestion } from "./turn-execution-question.js"
@@ -103,8 +104,7 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         ...(afterAgendaRetirement ? { afterAgendaRetirement } : {}),
       })
       lastStep = step; afterAgendaRetirement = undefined
-      let stepOutput: ModelStepResult | null = null
-      let questionIntentCallId: string | null = null
+      let stepOutput: ModelStepResult | null = null, questionIntentCallId: string | null = null
       try {
         if (replayCandidate) {
           recoveredCandidate = undefined
@@ -237,9 +237,9 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         snapshot = applyVerifiedScheduledPostGateRecovery(denialProgress.replan(snapshot, step.id, outcome.feedback, outcome.taskGraphDenialCheckpoint, context), outcome.feedback, outcome[SCHEDULED_POST_GATE_PLAN_REQUIRED_RECOVERY]); continuation = undefined; continue
       } catch (error: unknown) {
         const retirement = readCommittedAgendaRetirement(error)
-        if (retirement?.stepId === step.id && (reuse?.proof.committedAgenda || step.agendaSuccessor)) {
+        if (retirement?.stepId === step.id && (reuse?.proof.committedAgenda || step.agendaSuccessor || step.ordinaryAgenda)) {
           closedSteps.add(step.id); afterAgendaRetirement = retirement; writer.seedCausationId(retirement.eventId); continue
-        }
+        } else if (error instanceof FreshObjectiveAgendaLeaseError) throw error
         await handleTurnExecutionStepError({ error, options, writer, step, stepOutput, questionIntentCallId, executionOptions, signal, now, closedSteps, receiptClosedSteps })
       }
     }

@@ -17,7 +17,7 @@ export type CommittedAgendaResume = Readonly<{
 function object(value: unknown): Row { return value && typeof value === "object" && !Array.isArray(value) ? value as Row : {} }
 function payload(row: Row): Row { const value = object(row.payload); return object(value.payload ?? value) }
 
-export function readCommittedAgenda(events: readonly Row[], scope: PreAgendaScope, step: PreAgendaStep): CommittedAgendaResume | null {
+function parseBoundStepAgenda(events: readonly Row[], scope: PreAgendaScope, step: PreAgendaStep) {
   const key = cognitiveAgendaReceiptIdempotencyKey(step.id)
   if (!key) return null
   const matching = events.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE && (event.correlationId === step.id
@@ -27,10 +27,20 @@ export function readCommittedAgenda(events: readonly Row[], scope: PreAgendaScop
     || typeof event.id !== "string" || typeof event.causationId !== "string" || !event.causationId.trim()) return null
   const sequence = preAgendaSequence(event.sequence)
   const receipt = parseCognitiveAgendaReceipt(payload(event), { ...scope, taskId: scope.rootTaskId, stepId: step.id })
-  if (sequence === null || !receipt || receipt.schemaVersion !== COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION
-    || receipt.resumeFence?.inputThroughSequence !== step.cursor.toString()
+  if (sequence === null || !receipt || receipt.resumeFence?.inputThroughSequence !== step.cursor.toString()
     || canonicalJson(receipt.resumeFence.consumedInputIds) !== canonicalJson(step.inputIds)) return null
-  return Object.freeze({ eventId: event.id, startEventId: event.causationId, sequence, receiptJson: canonicalJson(receipt) })
+  return { schemaVersion: receipt.schemaVersion,
+    bound: Object.freeze({ eventId: event.id, startEventId: event.causationId, sequence, receiptJson: canonicalJson(receipt) }) }
+}
+
+export function readCommittedAgenda(events: readonly Row[], scope: PreAgendaScope, step: PreAgendaStep): CommittedAgendaResume | null {
+  const parsed = parseBoundStepAgenda(events, scope, step)
+  return parsed?.schemaVersion === COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION ? parsed.bound : null
+}
+
+/** Fresh admission and exact supersession also recognize the writer's bounded v1 receipt. */
+export function readInputBoundStepAgenda(events: readonly Row[], scope: PreAgendaScope, step: PreAgendaStep): CommittedAgendaResume | null {
+  return parseBoundStepAgenda(events, scope, step)?.bound ?? null
 }
 
 export function committedModelStart(events: readonly Row[], scope: PreAgendaScope, stepId: string): "absent" | "started" | "conflict" {
@@ -46,7 +56,7 @@ export function committedModelStart(events: readonly Row[], scope: PreAgendaScop
     ? "started" : "conflict"
 }
 
-export async function readStoredCommittedAgenda(client: QueryClient, scope: PreAgendaScope, step: PreAgendaStep): Promise<CommittedAgendaResume | null> {
+export async function readStoredInputBoundStepAgenda(client: QueryClient, scope: PreAgendaScope, step: PreAgendaStep): Promise<CommittedAgendaResume | null> {
   const result = await client.query<Row>(`SELECT event."id", event."actor", event."sessionId", event."turnId", event."taskId", event."itemId",
     event."sequence", event."type", event."correlationId", event."causationId", event."idempotencyKey", event."payload", session."userId"
     FROM "agent_events" AS event JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $4
@@ -55,11 +65,11 @@ export async function readStoredCommittedAgenda(client: QueryClient, scope: PreA
         OR COALESCE(event."payload"->'payload', event."payload")->>'stepId' = $5 OR event."idempotencyKey" = $6)
     ORDER BY event."sequence" LIMIT 2`, [scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId, step.id,
     "turn:" + scope.turnId + ":event:" + cognitiveAgendaReceiptIdempotencyKey(step.id)])
-  return readCommittedAgenda(result.rows, scope, step)
+  return readInputBoundStepAgenda(result.rows, scope, step)
 }
 
 export async function recheckCommittedAgenda(client: QueryClient, scope: PreAgendaScope, step: PreAgendaStep, expected: CommittedAgendaResume): Promise<boolean> {
-  const current = await readStoredCommittedAgenda(client, scope, step)
+  const current = await readStoredInputBoundStepAgenda(client, scope, step)
   return current?.eventId === expected.eventId && current.startEventId === expected.startEventId
     && current.sequence === expected.sequence && current.receiptJson === expected.receiptJson
 }
