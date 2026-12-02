@@ -1605,6 +1605,15 @@ async function waitForExplicitPublication(observer: Pool, queue: BuildWitnessQue
   }, worker)
 }
 
+async function explicitOwnerBuildIntentHeld(queue: BuildWitnessQueue, request: BuildWitnessRead): Promise<boolean> {
+  const { id, name, queueName, data } = request.binding
+  const job = await queue.getJob(id)
+  if (!job) return request.publication === "pending"
+  if (job.id !== id || job.name !== name || job.queueName !== queueName || canonicalJson(job.data) !== canonicalJson(data)) return false
+  return (request.publication === "pending" || request.publication === "published")
+    && ["paused", "waiting"].includes(await job.getState()) && job.attemptsStarted === 0
+}
+
 const legacyNomination = {
   installer: readFileSync(new URL("../../../../web/prisma/rls/owner-history-relay.sql", import.meta.url), "utf8"),
   role: "applymate_owner_history_build_nominator", routine: "public.nominate_agent_owner_history_builds(timestamptz,text,integer)",
@@ -2556,6 +2565,19 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
       && completedJob?.id === childJobId && completedJob.attemptsStarted === 1 && await completedJob.getState() === "completed",
     "probe_child_final_delivery_unproved")
 
+    const warmedGeneration = String(BigInt(invalidatedGeneration) + 1n)
+    await buildWitnessTransaction(observer, ownerId, async client => {
+      const lock = await acquireRootTaskHistoryChronologyLock(client, ownerId)
+      const current = await readRootTaskHistoryExplicitConsentGeneration(client, ownerId, consent, lock)
+      const unavailable = await readRootTaskHistoryEligibleCoverageCertificateStrict(client,
+        { userId: ownerId, semanticsVersion: explicitBuildSemantics }, lock)
+      const checkpoint = await ownerBuildCheckpoint(client, ownerId, explicitBuildSemantics)
+      ownerBuildCheck(current.status === "exact" && current.sourceGeneration === warmedGeneration
+        && unavailable.status === "unavailable" && checkpoint.generation === warmedGeneration
+        && checkpoint.consentVersion === consent && checkpoint.producerRevision === certificate.producerRevision
+        && checkpoint.verifierRevision === certificate.verifierRevision, "warm_terminal_generation_unproved")
+    })
+
     stage = "cold_after_source_exit"
     buildWitnessCommand(workerB, "arm-cold")
     await ownerBuildMarker(workerB, "OWNER_BUILD_COLD_ARMED")
@@ -2564,13 +2586,34 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     const coldAnchor = await waitBuildTurnParked(observer, cold, workerB)
     const coldAdvance = await explicitOwnerBuildIntent(observer, coldAnchor, "advance", consent)
     jobIds.add(coldAdvance.binding.id)
-    ownerBuildCheck(coldAdvance.binding.data.kind === "advance" && coldAdvance.binding.data.expectedSourceGeneration === invalidatedGeneration,
+    const coldData = coldAdvance.binding.data
+    ownerBuildCheck(coldData.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3
+      && coldData.semanticsVersion === explicitBuildSemantics && coldData.kind === "advance"
+      && coldData.expectedConsentVersion === consent && coldData.expectedSourceGeneration === warmedGeneration
+      && await explicitOwnerBuildIntentHeld(queue, coldAdvance),
       "cold_request_did_not_bind_advanced_generation")
     await assertNoOwnedPlannerSnapshot(observer, cold)
-    const blocked = await ownerBuildCheckpoint(observer, ownerId, explicitBuildSemantics)
-    ownerBuildCheck(await queue.isPaused() && blocked.generation === invalidatedGeneration && blocked.consentVersion === consent
-      && blocked.producerRevision === certificate.producerRevision && blocked.verifierRevision === certificate.verifierRevision,
-    "cold_capture_advanced_unverified_generation")
+    await buildWitnessTransaction(observer, ownerId, async client => {
+      const lock = await acquireRootTaskHistoryChronologyLock(client, ownerId)
+      const current = await readRootTaskHistoryExplicitConsentGeneration(client, ownerId, consent, lock)
+      const unavailable = await readRootTaskHistoryEligibleCoverageCertificateStrict(client,
+        { userId: ownerId, semanticsVersion: explicitBuildSemantics }, lock)
+      const blocked = await ownerBuildCheckpoint(client, ownerId, explicitBuildSemantics)
+      ownerBuildCheck(current.status === "exact" && current.sourceGeneration === warmedGeneration
+        && unavailable.status === "unavailable" && blocked.generation === warmedGeneration
+        && blocked.consentVersion === consent && blocked.producerRevision === certificate.producerRevision
+        && blocked.verifierRevision === certificate.verifierRevision,
+      "cold_capture_advanced_unverified_generation")
+    })
+    ownerBuildCheck(await queue.isPaused(), "cold_queue_pause_lost")
+    const coldAfter = await explicitOwnerBuildIntent(observer, coldAnchor, "advance", consent)
+    const coldAfterData = coldAfter.binding.data
+    ownerBuildCheck(coldAfter.binding.id === coldAdvance.binding.id
+      && canonicalJson(coldAfterData) === canonicalJson(coldData)
+      && coldAfterData.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3
+      && coldAfterData.semanticsVersion === explicitBuildSemantics && coldAfterData.kind === "advance"
+      && coldAfterData.expectedConsentVersion === consent && coldAfterData.expectedSourceGeneration === warmedGeneration
+      && await explicitOwnerBuildIntentHeld(queue, coldAfter), "cold_request_published_or_replaced")
     await joinOwnerBuildWorker(workerB, true)
   } catch (error: unknown) {
     failure ??= stage + ":" + (error instanceof OwnerBuildWitnessError ? error.message : "operation_failed")
