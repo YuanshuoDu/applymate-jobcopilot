@@ -11,6 +11,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 
 import { EXTENSION_TOKEN_AUDIENCE, EXTENSION_TOKEN_ISSUER, getAuthJwtSecret } from "@/lib/auth-secret"
 import { canonicalTaskGraphItemId } from "@/lib/agent/session/final-task-graph-source-detail"
+import { parseFinalTaskGraphSourceManifest } from "@/lib/agent/session/final-task-graph-source-manifest"
 
 vi.mock("@/lib/safe-auth", () => ({ safeAuth: async () => null }))
 
@@ -710,10 +711,28 @@ describeWithServices("selected-job batch production full-loop", () => {
     if (typeof rootTaskId !== "string") throw new Error("Completed Objective has no canonical Root")
     const graph = await db.agentItem.findFirst({ where: { sessionId: objectiveSessionId, turnId: objectiveTurnId,
       taskId: rootTaskId, type: "task_graph" }, orderBy: { revision: "desc" },
-      select: { id: true, sessionId: true, turnId: true, taskId: true, status: true, revision: true, content: true } })
-    expect(graph).toMatchObject({ sessionId: objectiveSessionId, turnId: objectiveTurnId, taskId: rootTaskId, status: "completed" })
-    expect(graph?.id).toBe(canonicalTaskGraphItemId(rootTaskId))
-    const graphContent = plain(graph?.content)
+      select: { id: true, sessionId: true, turnId: true, taskId: true, status: true, completedAt: true, revision: true, content: true } })
+    if (!graph) throw new Error("Completed Objective has no canonical TaskGraph")
+    // The graph is a revisioned plan projection. The terminal transaction completes the Root, Turn and final answer.
+    expect(graph).toMatchObject({ id: canonicalTaskGraphItemId(rootTaskId), sessionId: objectiveSessionId,
+      turnId: objectiveTurnId, taskId: rootTaskId, status: "streaming", completedAt: null })
+    const root = await db.subAgentTask.findFirst({
+      where: { id: rootTaskId, sessionId: objectiveSessionId, turnId: objectiveTurnId, rootTaskId, parentTaskId: null },
+      select: { role: true, taskType: true, status: true, failureReason: true, leaseOwner: true, result: true },
+    })
+    expect(root).toMatchObject({ role: "orchestrator", taskType: "root", status: "completed", failureReason: null, leaseOwner: null })
+    const rootResult = plain(root?.result)
+    expect(rootResult?.status).toBe("completed")
+    const finalItemId = rootResult?.finalItemId
+    if (typeof finalItemId !== "string" || !finalItemId) throw new Error("Completed Objective Root did not bind a final item")
+    const finalItem = await db.agentItem.findFirst({
+      where: { id: finalItemId, sessionId: objectiveSessionId, turnId: objectiveTurnId, taskId: rootTaskId },
+      select: { type: true, phase: true, status: true, revision: true, content: true },
+    })
+    expect(finalItem).toMatchObject({ type: "agent_message", phase: "final_answer", status: "completed", revision: 1 })
+    const finalManifest = parseFinalTaskGraphSourceManifest(plain(finalItem?.content)?.taskGraphSources)
+    expect(finalManifest?.graphRevision).toBe(graph.revision)
+    const graphContent = plain(graph.content)
     const graphNodes = Array.isArray(graphContent?.nodes)
       ? graphContent.nodes.map(plain).filter((node): node is Record<string, unknown> => node !== null) : []
     expect(graphNodes).toHaveLength(4)
@@ -765,7 +784,13 @@ describeWithServices("selected-job batch production full-loop", () => {
       expect(plain(jobResult?.job)?.id).toBe(objectiveJobIds[index])
     }
 
-    const graphIdentity = { graphItemId: graph!.id, turnId: objectiveTurnId, rootTaskId, revision: graph!.revision }
+    const graphIdentity = { graphItemId: graph.id, turnId: objectiveTurnId, rootTaskId, revision: graph.revision }
+    const staleResponse = await getObjectiveShortlist(token, { ...graphIdentity, revision: graph.revision + 1 }, graphTaskIds)
+    expect(staleResponse.status).toBe(200)
+    const stalePayload = plain(await staleResponse.json())
+    expect(stalePayload).toMatchObject({ tasks: [], planLedger: null })
+    expect(stalePayload).not.toHaveProperty("discoveryShortlist")
+
     const shortlistResponse = await getObjectiveShortlist(token, graphIdentity, graphTaskIds)
     expect(shortlistResponse.status).toBe(200)
     const shortlistPayload = plain(await shortlistResponse.json())
