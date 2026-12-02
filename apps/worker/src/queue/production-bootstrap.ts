@@ -66,7 +66,7 @@ export interface ProductionBootstrapOptions {
   /** Optional dependency wait reconciliation; startup keeps this disabled by default. */
   readonly waitResolver?: DurableWaitResolverOptions
   /** Trusted process opt-in for the private owner-history queue. */
-  readonly rootTaskHistoryOwnerBuild?: RootTaskHistoryEligibleOwnerBuildDispatcherOptions
+  readonly rootTaskHistoryOwnerBuild?: true | RootTaskHistoryEligibleOwnerBuildDispatcherOptions
   /** Child execution is intentionally opt-in until its production executor is bound. */
   readonly subagents?: {
     readonly execute: SubagentExecutor
@@ -222,9 +222,9 @@ export async function createProductionWorkerBootstrap(
       )
     }
 
-    if (options.rootTaskHistoryOwnerBuild) {
-      const { startRootTaskHistoryEligibleOwnerBuildDispatcher } = await import("./root-task-history-eligible-owner-build-dispatcher.js")
-      ownerHistoryBuild = await startRootTaskHistoryEligibleOwnerBuildDispatcher(options.pool, options.rootTaskHistoryOwnerBuild)
+    if (options.rootTaskHistoryOwnerBuild !== undefined) {
+      const { startRootTaskHistoryEligibleOwnerBuild } = await import("./root-task-history-eligible-owner-build-dispatcher.js")
+      ownerHistoryBuild = await startRootTaskHistoryEligibleOwnerBuild(options.pool, options.rootTaskHistoryOwnerBuild)
     }
 
     let closing: Promise<void> | undefined

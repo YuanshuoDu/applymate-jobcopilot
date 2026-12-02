@@ -33,9 +33,11 @@ const PAGES_PER_POLL = 4
 const POLL_MS = 5_000
 const JOB_ID = /^root-task-history-eligible-owner-build-[0-9a-f]{64}$/
 const OUTBOX_ID = /^agent-outbox-(root-task-history-eligible-owner-build-[0-9a-f]{64})$/
-const SELECT_NOMINATIONS = `SELECT nomination."userId", nomination."jobId",
-  to_char(nomination."createdAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt", nomination."id"
-  FROM public.nominate_agent_owner_history_builds($1::timestamptz, $2::text, $3::integer) AS nomination`
+const SELECT_NOMINATIONS = `SELECT nomination.user_id AS "userId", nomination.job_id AS "jobId",
+  to_char(nomination.created_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS') || 'Z' AS "createdAt",
+  nomination.row_id AS "id"
+  FROM public.nominate_agent_owner_history_builds($1::timestamptz, $2::text, $3::integer) AS nomination
+  ORDER BY nomination.created_at ASC, nomination.row_id COLLATE "C" ASC`
 
 export type RootTaskHistoryEligibleOwnerBuildNominationPool = Pool
 export type RootTaskHistoryEligibleOwnerBuildDispatcherOptions = Readonly<{
@@ -57,11 +59,9 @@ function readData(row: Row, key: string): unknown {
 
 function normalizedTimestamp(value: unknown): string | undefined {
   if (typeof value !== "string") return
-  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.(\d{6})Z$/.exec(value)
-  if (!match) return
-  const millis = Date.parse(`${match[1]}Z`)
-  if (!Number.isFinite(millis) || new Date(millis).toISOString().slice(0, 19) !== match[1]) return
-  return value
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return
+  const millis = Date.parse(value)
+  return Number.isFinite(millis) && new Date(millis).toISOString() === value ? value : undefined
 }
 
 function compareCursor(left: Cursor, right: Cursor): number {
@@ -125,6 +125,7 @@ async function nominate(pool: Pool, cursor: Cursor | null, limit: number): Promi
   let commitSent = false, committed = false, discard = false
   try {
     if ((await client.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY")).command !== "BEGIN") throw new Error()
+    if ((await client.query("SET LOCAL TIME ZONE 'UTC'")).command !== "SET") throw new Error()
     const result = await client.query<Row>(SELECT_NOMINATIONS, [cursor?.createdAt ?? null, cursor?.id ?? null, limit])
     if (result.command !== "SELECT" || result.rowCount !== result.rows.length) throw new Error()
     const page = validatePage(result.rows, cursor, limit)
@@ -139,28 +140,36 @@ async function nominate(pool: Pool, cursor: Cursor | null, limit: number): Promi
   } finally { client.release(discard || (commitSent && !committed)) }
 }
 
+function nominationPoolOf(options: unknown, tenantPool: Pool): Pool {
+  const row = safeRecord(options)
+  const nominationPool = row && Reflect.ownKeys(row).length === 1 ? readData(row, "nominationPool") : undefined
+  if (!nominationPool || typeof nominationPool !== "object"
+    || typeof (nominationPool as Pool).connect !== "function" || nominationPool === tenantPool) {
+    throw new TypeError("owner_history_nomination_resource_invalid")
+  }
+  return nominationPool as Pool
+}
+
 /** Owns the consumer, Queue, and bounded read-only nomination loop as one opt-in resource. */
 export async function startRootTaskHistoryEligibleOwnerBuildDispatcher(
   tenantPool: Pool, options: RootTaskHistoryEligibleOwnerBuildDispatcherOptions, dependencies: Dependencies = {},
 ): Promise<{ close(): Promise<void> }> {
-  const nominationPool = options?.nominationPool
-  if (!nominationPool || typeof nominationPool.connect !== "function" || nominationPool === tenantPool) {
-    throw new TypeError("owner_history_nomination_resource_invalid")
-  }
+  const nominationPool = nominationPoolOf(options, tenantPool)
   const pageSize = dependencies.pageSize ?? PAGE_SIZE, pagesPerPoll = dependencies.pagesPerPoll ?? PAGES_PER_POLL
   const pollMs = dependencies.pollMs ?? POLL_MS
   if (![pageSize, pagesPerPoll, pollMs].every(value => Number.isSafeInteger(value) && value > 0) || pageSize > 50 || pagesPerPoll > 8) {
     throw new TypeError("owner_history_dispatch_limits_invalid")
   }
-  const consumer = await (dependencies.startConsumer ?? startRootTaskHistoryEligibleOwnerBuildWorker)(tenantPool)
+  let consumer: Consumer | undefined
   let queue: OwnerQueue | undefined, timer: ReturnType<typeof setInterval> | undefined
   let closed = false, cursor: Cursor | null = null, inFlight: Promise<void> | null = null, closing: Promise<void> | undefined
   const closeQueue = async () => { if (queue) await queue.close() }
-  const closeConsumer = async () => consumer.close()
+  const closeConsumer = async () => { if (consumer) await consumer.close() }
   try {
     queue = (dependencies.queueFactory ?? createQueue)()
     await queue.waitUntilReady()
     await nominate(nominationPool, null, 1)
+    consumer = await (dependencies.startConsumer ?? startRootTaskHistoryEligibleOwnerBuildWorker)(tenantPool)
     const publish = dependencies.publish ?? publishRootTaskHistoryEligibleOwnerBuildIntent
     const scan = async () => {
       const seen = new Set<string>()
@@ -204,4 +213,13 @@ export async function startRootTaskHistoryEligibleOwnerBuildDispatcher(
     await closeConsumer().catch(() => undefined)
     throw new Error("owner_history_dispatcher_startup_unavailable")
   }
+}
+
+/** Preserve the earlier private consumer-only opt-in alongside the nomination dispatcher. */
+export function startRootTaskHistoryEligibleOwnerBuild(
+  tenantPool: Pool, options: true | RootTaskHistoryEligibleOwnerBuildDispatcherOptions, dependencies: Dependencies = {},
+): Promise<{ close(): Promise<void> }> {
+  return options === true
+    ? (dependencies.startConsumer ?? startRootTaskHistoryEligibleOwnerBuildWorker)(tenantPool)
+    : startRootTaskHistoryEligibleOwnerBuildDispatcher(tenantPool, options, dependencies)
 }

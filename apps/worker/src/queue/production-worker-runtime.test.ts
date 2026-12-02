@@ -125,6 +125,23 @@ describe("production Worker runtime composition", () => {
     )
   })
 
+  it("forwards the existing consumer-only owner build opt-in unchanged", async () => {
+    const flags: ProductionAgentFlags = {
+      taskGraphPlanningEnabled: false,
+      childExecutionEnabled: false,
+      coordinationEnabled: false,
+      consumeWaitOutcomes: false,
+      canonicalAutomationEnabled: false,
+      turnBoundaryCompactionEnabled: false,
+    }
+    const fixture = dependencies()
+    await startProductionWorkerRuntime({
+      pool: fixture.pool, workerId: "worker_owner_build_consumer_fixture", productionFlags: flags,
+      startAgentRunWorker: vi.fn(), rootTaskHistoryOwnerBuild: true,
+    }, fixture.resolvedDependencies)
+    expect(fixture.registeredOptions).toEqual({ rootTaskHistoryOwnerBuild: true })
+  })
+
   it("omits disabled child and wait consumers while preserving the resolved flags", async () => {
     const flags: ProductionAgentFlags = {
       taskGraphPlanningEnabled: false,

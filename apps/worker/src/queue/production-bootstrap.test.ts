@@ -33,9 +33,9 @@ import type { InputClaimStore, InputClaimTransaction } from "../runtime/context/
 vi.mock("../../redis.js", () => ({ redisConnection: {}, redisCommandConnection: {}, closeSharedRedisConnections: async () => undefined }))
 vi.mock("ioredis", () => ({ Redis: class { disconnect(): void {} } }))
 
-const ownerBuildDispatcherStarter = vi.hoisted(() => vi.fn())
+const ownerBuildStarter = vi.hoisted(() => vi.fn())
 vi.mock("./root-task-history-eligible-owner-build-dispatcher.js", () => ({
-  startRootTaskHistoryEligibleOwnerBuildDispatcher: ownerBuildDispatcherStarter,
+  startRootTaskHistoryEligibleOwnerBuild: ownerBuildStarter,
 }))
 
 function runtime(events: string[]): CanonicalTurnRuntime {
@@ -495,7 +495,7 @@ function durableCompositionPool(input: {
 
 describe("private owner-history bootstrap registration", () => {
   function fixture(events: string[]) {
-    ownerBuildDispatcherStarter.mockReset()
+    ownerBuildStarter.mockReset()
     return {
       pool: { connect: vi.fn() },
       runtime: runtime(events),
@@ -511,7 +511,7 @@ describe("private owner-history bootstrap registration", () => {
     const options = fixture([])
     const bootstrap = await createProductionWorkerBootstrap(options)
     await bootstrap.close()
-    expect(ownerBuildDispatcherStarter).not.toHaveBeenCalled()
+    expect(ownerBuildStarter).not.toHaveBeenCalled()
     expect(options.pool.connect).not.toHaveBeenCalled()
   })
 
@@ -521,7 +521,7 @@ describe("private owner-history bootstrap registration", () => {
     let finishClose!: () => void
     const draining = new Promise<void>(resolve => { finishClose = resolve })
     const close = vi.fn(async () => { events.push("owner.close"); await draining })
-    ownerBuildDispatcherStarter.mockImplementation(async () => { events.push("owner.start"); return { close } })
+    ownerBuildStarter.mockImplementation(async () => { events.push("owner.start"); return { close } })
     const rootTaskHistoryOwnerBuild = { nominationPool: { connect: vi.fn() } }
     const bootstrap = await startProductionAgentRuntime({
       pool, createRuntime: async () => canonical,
@@ -530,7 +530,7 @@ describe("private owner-history bootstrap registration", () => {
       startAgentRunWorker: () => { events.push("router.start") },
     })
 
-    expect(ownerBuildDispatcherStarter).toHaveBeenCalledExactlyOnceWith(pool, rootTaskHistoryOwnerBuild)
+    expect(ownerBuildStarter).toHaveBeenCalledExactlyOnceWith(pool, rootTaskHistoryOwnerBuild)
     expect(events).toEqual(["owner.start", "bootstrap.ready", "router.start"])
     const closing = bootstrap.close()
     expect(bootstrap.close()).toBe(closing)
@@ -541,11 +541,27 @@ describe("private owner-history bootstrap registration", () => {
     expect(close).toHaveBeenCalledOnce()
   })
 
+  it("preserves the explicit consumer-only owner build opt-in", async () => {
+    const events: string[] = []
+    const { pool, runtime: canonical, ...factories } = fixture(events)
+    const close = vi.fn(async () => { events.push("owner.close") })
+    ownerBuildStarter.mockImplementation(async () => { events.push("owner.start"); return { close } })
+    const bootstrap = await startProductionAgentRuntime({
+      pool, createRuntime: async () => canonical,
+      bootstrapOptions: { ...factories, rootTaskHistoryOwnerBuild: true },
+      startAgentRunWorker: () => { events.push("router.start") },
+    })
+    expect(ownerBuildStarter).toHaveBeenCalledExactlyOnceWith(pool, true)
+    expect(events).toEqual(["owner.start", "router.start"])
+    await bootstrap.close()
+    expect(events[2]).toBe("owner.close")
+  })
+
   it("unwinds existing resources when the opted-in registration fails ahead of the router", async () => {
     const events: string[] = []
     const { pool, runtime: canonical, ...factories } = fixture(events)
     const startupError = new Error("owner dispatcher startup")
-    ownerBuildDispatcherStarter.mockRejectedValueOnce(startupError)
+    ownerBuildStarter.mockRejectedValueOnce(startupError)
     const startAgentRunWorker = vi.fn()
     const onBootstrapReady = vi.fn()
     const rootTaskHistoryOwnerBuild = { nominationPool: { connect: vi.fn() } }
@@ -564,7 +580,7 @@ describe("private owner-history bootstrap registration", () => {
     const events: string[] = []
     const { pool, runtime: canonical, ...factories } = fixture(events)
     const close = vi.fn(async () => { events.push("owner.close") })
-    ownerBuildDispatcherStarter.mockResolvedValueOnce({ close })
+    ownerBuildStarter.mockResolvedValueOnce({ close })
     const routerError = new Error("router startup")
     const rootTaskHistoryOwnerBuild = { nominationPool: { connect: vi.fn() } }
 
