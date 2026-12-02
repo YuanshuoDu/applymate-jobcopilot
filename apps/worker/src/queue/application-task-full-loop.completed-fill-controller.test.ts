@@ -184,6 +184,16 @@ afterEach(async () => {
 })
 
 describe("guarded completed Fill fixture controller", () => {
+  it("forwards only fixed route-boundary labels from its private execution observer", async () => {
+    const test = fixture("stop-first")
+    await test.controller.start()
+    const observer = mocks.execute.mock.calls[0]?.[0].observeRouteBoundary
+    expect(observer).toEqual(expect.any(Function))
+    observer?.("route_install_registered")
+    ;(observer as ((value: string) => void) | undefined)?.("untrusted route or request details")
+    expect(test.report.mock.calls).toEqual([["COMPLETED_FILL_ROUTE_BOUNDARY route_install_registered"]])
+  })
+
   it.each(["stop-first", "grant-first"] as const)("runs the exact paused intent through the %s barrier once", async order => {
     const observeMilestone = vi.fn()
     const test = fixture(order, { observeMilestone }), { controller } = test
@@ -201,7 +211,8 @@ describe("guarded completed Fill fixture controller", () => {
     expect(mocks.query.mock.calls.at(-1)).toEqual(["ROLLBACK"])
     expect(mocks.release.mock.invocationCallOrder[0]).toBeLessThan(test.worker.run.mock.invocationCallOrder[0]!)
     expect(mocks.execute).toHaveBeenCalledExactlyOnceWith({ target, signal: expect.any(AbortSignal),
-      prepareTransport: expect.any(Function), afterArmed: expect.any(Function), observeMilestone })
+      prepareTransport: expect.any(Function), afterArmed: expect.any(Function), observeMilestone,
+      observeRouteBoundary: expect.any(Function) })
     expect(observeMilestone).not.toHaveBeenCalled()
     expect(mocks.provision).not.toHaveBeenCalled()
     expect(test.queue.applyQueue.resume).not.toHaveBeenCalled()

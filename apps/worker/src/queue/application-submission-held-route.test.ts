@@ -4,7 +4,7 @@ import type { ApplicationSubmissionStartScope } from "../db/application-task-sta
 import type { ApplyJobRunContext } from "./apply-job-runner.js"
 import type { ReviewedSubmissionStartAck } from "./application-submission-route-gate.js"
 import {
-  createHeldSubmissionRouteProtection, readHeldSubmissionRouteOutcome, runHeldSubmissionRoute,
+  createHeldSubmissionRouteProtection, observeHeldSubmissionRouteBoundary, readHeldSubmissionRouteOutcome, runHeldSubmissionRoute,
 } from "./application-submission-held-route.js"
 
 const mocks = vi.hoisted(() => ({
@@ -271,6 +271,15 @@ describe("the staged route uses the real arm, grant and held acknowledgement coo
 })
 
 describe("exact staged protection bindings", () => {
+  it("routes only fixed observations through the exact private protection without awaiting them", async () => {
+    const observed = vi.fn(() => new Promise<void>(() => undefined))
+    const test = fixture({ observeBoundary: observed })
+    observeHeldSubmissionRouteBoundary(test.protection, "candidate_admitted")
+    await vi.waitFor(() => expect(observed).toHaveBeenCalledExactlyOnceWith("candidate_admitted"))
+    expect(test.outcome()).toBeNull()
+    expect(mocks.pool.connect).not.toHaveBeenCalled()
+  })
+
   it.each([
     { userId: "different-owner" }, { fillTurnId: "different-fill" }, { applicationTaskId: "different-task" },
     { approvalId: "different-approval" }, { workerTaskId: "different-job-id" }, { executionId: "different-execution" },

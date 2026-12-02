@@ -47,8 +47,9 @@ function nativeGuards(input: Parameters<typeof runGreenhouseFlow>[2]) {
 
 type FixtureTransport = NonNullable<Awaited<ReturnType<CompletedFillBrowserOptions["prepareTransport"]>>>
 type PlaceApprovedResume = NonNullable<FixtureTransport["placeApprovedResume"]>
-function fixture({ afterArmed, body = reviewed, placeApprovedResume }: {
-  afterArmed?: CompletedFillBrowserOptions["afterArmed"]; body?: string; placeApprovedResume?: PlaceApprovedResume
+function fixture({ afterArmed, body = reviewed, placeApprovedResume, observeRouteBoundary }: {
+  afterArmed?: CompletedFillBrowserOptions["afterArmed"]; body?: string; placeApprovedResume?: PlaceApprovedResume;
+  observeRouteBoundary?: CompletedFillBrowserOptions["observeRouteBoundary"]
 } = {}) {
   const state = {
     approvedTurnScope: scope, stopController: new AbortController(), armedSubmissionIntent: null as typeof intent | null,
@@ -110,7 +111,7 @@ function fixture({ afterArmed, body = reviewed, placeApprovedResume }: {
     prepareHeld, prepareTransport, start, close, observeReceipt, armClient, grantClient, holdClient,
     token: () => attemptToken,
     prepare: () => prepareCompletedFillReviewedBrowser(
-      context, page, task, { scope, completedFillBinding, prepareTransport, afterArmed }, { canSubmit: async () => true, installRoute, arm },
+      context, page, task, { scope, completedFillBinding, prepareTransport, afterArmed, observeRouteBoundary }, { canSubmit: async () => true, installRoute, arm },
     ),
     click({ reject = false, goThroughFence = true } = {}) {
       vi.mocked(runGreenhouseFlow).mockImplementation(async (_page, _task, options) => {
@@ -137,6 +138,34 @@ beforeEach(() => {
 })
 
 describe("staged browser settlement", () => {
+  it("reports fixed route installation, arm, entry, and candidate labels without awaiting the observer", async () => {
+    const observeRouteBoundary = vi.fn<NonNullable<CompletedFillBrowserOptions["observeRouteBoundary"]>>(
+      () => new Promise<void>(() => undefined),
+    )
+    const test = fixture({ observeRouteBoundary })
+    test.click()
+    const stage = (await test.prepare())!
+    await expect(stage.run(test.input)).resolves.toMatchObject({ status: "submitted" })
+    await expect(stage.settle(true)).resolves.toEqual({ state: "acknowledged_and_received" })
+    await vi.waitFor(() => expect(observeRouteBoundary.mock.calls.map(([value]) => value)).toEqual([
+      "route_install_registered", "route_arm_accepted", "route_entry_same_page_main_frame", "candidate_admitted",
+    ]))
+  })
+
+  it("reports a local arm guard rejection without installing a candidate", async () => {
+    const observeRouteBoundary = vi.fn<NonNullable<CompletedFillBrowserOptions["observeRouteBoundary"]>>()
+    const test = fixture({ observeRouteBoundary })
+    test.input.beforeSubmit.mockResolvedValueOnce(false)
+    test.click()
+    const stage = (await test.prepare())!
+    await expect(stage.run(test.input)).resolves.toMatchObject({ status: "manual" })
+    await expect(stage.settle(false)).resolves.toMatchObject({ state: "uncertain" })
+    await vi.waitFor(() => expect(observeRouteBoundary.mock.calls.map(([value]) => value)).toEqual([
+      "route_install_registered", "route_arm_rejected",
+    ]))
+    expect(test.arm).not.toHaveBeenCalled()
+  })
+
   it("uses the guarded browser upload after installing the route and before the native click", async () => {
     const placeApprovedResume = vi.fn<PlaceApprovedResume>().mockResolvedValue(true)
     const test = fixture({ placeApprovedResume })

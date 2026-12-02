@@ -18,6 +18,12 @@ const TRANSPORT_REPORTS = new Set([
   "REVIEWED_MULTIPART_CAPTURE length_mismatch", "REVIEWED_MULTIPART_CAPTURE bound",
   "REVIEWED_MULTIPART_START_ACKNOWLEDGED", "REVIEWED_MULTIPART_RECEIPT_OBSERVING", "REVIEWED_MULTIPART_RECEIPT_VERIFIED",
 ])
+const ROUTE_BOUNDARIES = new Set([
+  "route_install_registered", "route_install_unconfirmed", "route_arm_accepted", "route_arm_rejected",
+  "route_entry_same_page_main_frame", "route_entry_other_page", "route_entry_other_frame", "route_entry_relation_unknown",
+  "candidate_rejected_lifecycle", "candidate_rejected_started", "candidate_rejected_not_armed",
+  "candidate_rejected_armed_intent", "candidate_rejected_duplicate", "candidate_admitted",
+])
 
 function failure(action) { return new Error(`completed_fill_fixture_controller_${action}_unavailable`) }
 
@@ -77,6 +83,9 @@ export function createGuardedCompletedFillFixtureController(options) {
       publishMilestone = milestone => observeCompletedFillMilestone(observeMilestone, milestone)
       const execution = createCompletedFillExecution({
         target, signal: lifetime.signal, prepareTransport, afterArmed, observeMilestone,
+        observeRouteBoundary(value) {
+          if (!lifetime.signal.aborted && ROUTE_BOUNDARIES.has(value)) report(`COMPLETED_FILL_ROUTE_BOUNDARY ${value}`)
+        },
       })
       return { target, onReady(ready) {
         if (!started || active || lifetime.signal.aborted) return Promise.reject(failure("ready"))

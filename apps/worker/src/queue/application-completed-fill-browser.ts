@@ -17,6 +17,7 @@ import type { ApplicationSubmitIdentity } from "./application-submit-fence.js"
 import { APPLY_TIMEOUT_MS } from "./apply-job-finalization.js"
 import type { ApplyJobRunContext } from "./apply-job-runner.js"
 import { prepareReviewedRequestVerification } from "./application-completed-fill-request-verification.js"
+import { observeCompletedFillRouteBoundary, type CompletedFillRouteBoundaryObserver } from "./application-submission-route-candidate.js"
 
 export { prepareReviewedRequestVerification }
 
@@ -37,6 +38,7 @@ export type CompletedFillBrowserOptions = Readonly<{
   prepareTransport(page: Page, intent: SubmissionRequestIntent, attemptToken: string): Promise<HeldAdapter | null>
   afterArmed?(signal: AbortSignal): void | Promise<void>
   observeMilestone?: CompletedFillMilestoneObserver
+  observeRouteBoundary?: CompletedFillRouteBoundaryObserver
 }>
 export type CompletedFillBrowserResult = Readonly<{ state: "stopped" | "acknowledged_and_received" }>
   | Readonly<{ state: "uncertain"; dispatchAcknowledged: boolean; receiptVerified: boolean }>
@@ -167,6 +169,7 @@ export async function prepareCompletedFillReviewedBrowser(
     const flight: { close?: HeldHandle["close"] } = {}
     const protection = createHeldSubmissionRouteProtection({
       scope: options.scope, attemptToken, verify: verification.verify, afterArmed: options.afterArmed,
+      observeBoundary: options.observeRouteBoundary,
       async prepareHeld(request, token) {
         const handle = await prepareHeld(request, token)
         if (!handle || handle.attemptToken !== token || typeof handle.continue !== "function" || typeof handle.close !== "function") return null
@@ -184,13 +187,22 @@ export async function prepareCompletedFillReviewedBrowser(
         beforeWrite: async intent => {
           if (!canKeepWorking() || !stillOriginal(intent) || !await guards.canSubmit() || !canKeepWorking() || installation) return false
           installation = Promise.resolve().then(async () => {
-            if (!canKeepWorking() || !await guards.installRoute(intent, protection) || !canKeepWorking()) return false
+            const installed = canKeepWorking() && await guards.installRoute(intent, protection)
+            observeCompletedFillRouteBoundary(options.observeRouteBoundary, installed ? "route_install_registered" : "route_install_unconfirmed")
+            if (!installed || !canKeepWorking()) return false
             return !placeApprovedResume || await placeApprovedResume(signal) === true
           })
           return await installation && canKeepWorking()
         },
-        beforeSubmit: async (intent, field) => canKeepWorking() && stillOriginal(intent) && await input.beforeSubmit(intent)
-          && canKeepWorking() && await guards.canSubmit() && canKeepWorking() && verification.bind(field) && guards.arm(intent),
+        beforeSubmit: async (intent, field) => {
+          const rejected = () => observeCompletedFillRouteBoundary(options.observeRouteBoundary, "route_arm_rejected")
+          if (!canKeepWorking() || !stillOriginal(intent)) { rejected(); return false }
+          if (!await input.beforeSubmit(intent)) { rejected(); return false }
+          if (!canKeepWorking() || !await guards.canSubmit() || !canKeepWorking() || !verification.bind(field)) { rejected(); return false }
+          const armed = guards.arm(intent)
+          observeCompletedFillRouteBoundary(options.observeRouteBoundary, armed ? "route_arm_accepted" : "route_arm_rejected")
+          return armed
+        },
       })
     } catch { /* The staged route can settle when the native click rejects. */ }
     finally {

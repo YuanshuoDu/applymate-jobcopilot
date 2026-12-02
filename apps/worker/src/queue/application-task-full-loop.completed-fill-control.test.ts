@@ -112,6 +112,17 @@ afterEach(async () => {
 })
 
 describe("protected completed Fill Worker mode", () => {
+  it("forwards only allowlisted route-boundary markers from the Worker controller", async () => {
+    const test = await fixture()
+    test.parent.send(arm("stop-first"))
+    await test.ready.promise
+    test.fromController("COMPLETED_FILL_ROUTE_BOUNDARY route_arm_accepted")
+    test.fromController("COMPLETED_FILL_ROUTE_BOUNDARY untrusted route details")
+    expect(test.report.mock.calls).toEqual([
+      [readyMarker], ["COMPLETED_FILL_ROUTE_BOUNDARY route_arm_accepted"],
+    ])
+  })
+
   it("uses the protected parent CA and the existing synthetic receiver suffix", async () => {
     await expect(readEnvironment()).resolves.toEqual({ userId: owner, socketPath: `${socket}.rs`, ca })
     expect(mocks.readFile).toHaveBeenCalledExactlyOnceWith(caPath)

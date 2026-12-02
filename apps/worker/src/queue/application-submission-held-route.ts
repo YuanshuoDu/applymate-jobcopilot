@@ -7,6 +7,7 @@ import {
 } from "../runtime/interrupt/application-submission-held-acknowledgement.js"
 import { createApplicationSubmissionStartGate } from "../runtime/interrupt/application-submission-start-gate.js"
 import type { ApplyJobRunContext } from "./apply-job-runner.js"
+import { observeCompletedFillRouteBoundary, type CompletedFillRouteBoundary, type CompletedFillRouteBoundaryObserver } from "./application-submission-route-candidate.js"
 
 const heldProtectionBrand: unique symbol = Symbol("heldSubmissionRouteProtection")
 export type HeldSubmissionRouteProtection = Readonly<{
@@ -22,6 +23,7 @@ type HeldRouteOptions = Readonly<{
   verify(request: Request): boolean | Promise<boolean>
   prepareHeld(request: Request, attemptToken: string): BoundHeldTransport | null | Promise<BoundHeldTransport | null>
   afterArmed?(signal: AbortSignal): void | Promise<void>
+  observeBoundary?: CompletedFillRouteBoundaryObserver
 }>
 type Binding = { readonly options: HeldRouteOptions; claimed: boolean; outcome: HeldRouteOutcome | null }
 const bindings = new WeakMap<HeldSubmissionRouteProtection, Binding>()
@@ -40,6 +42,10 @@ export function createHeldSubmissionRouteProtection(options: HeldRouteOptions): 
 /** Read after joining route work. A dispatch ACK leaves receipt observation to the caller. */
 export function readHeldSubmissionRouteOutcome(protection: HeldSubmissionRouteProtection): HeldRouteOutcome | null {
   return bindings.get(protection)?.outcome ?? null
+}
+
+export function observeHeldSubmissionRouteBoundary(protection: HeldSubmissionRouteProtection, value: CompletedFillRouteBoundary): void {
+  observeCompletedFillRouteBoundary(bindings.get(protection)?.options.observeBoundary, value)
 }
 
 export async function runHeldSubmissionRoute(

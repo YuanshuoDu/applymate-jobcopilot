@@ -97,6 +97,7 @@ describe("paused reviewed request before the database start fence", () => {
     };
     const state = {
       approvedTurnScope: scope, armedSubmissionIntent: intent as typeof intent | null, stopController: new AbortController(),
+      queueCatchStarted: false,
       submissionCandidateSeen: false, submissionRequestStarted: false, submissionExecutionStartAttempted: false,
       submissionFenceUnavailable: false, submissionAcknowledgementUncertain: false,
       pendingSubmissionFence: null as object | null, submissionRouteState: { work: null as Promise<void> | null },
@@ -116,6 +117,20 @@ describe("paused reviewed request before the database start fence", () => {
   }
 
   beforeEach(() => mocks.acquire.mockReset().mockResolvedValue({ state: "ready", release: vi.fn() }));
+
+  it("reports only the exact native route entry and its first unarmed candidate result", async () => {
+    const observeBoundary = vi.fn()
+    const protection = createHeldSubmissionRouteProtection({ scope, attemptToken: START_TOKEN, verify: () => true,
+      prepareHeld: () => null, observeBoundary })
+    const fixture = paused(protection)
+    fixture.state.armedSubmissionIntent = null
+    await fixture.handle()
+    await vi.waitFor(() => expect(observeBoundary.mock.calls.map(([value]) => value)).toEqual([
+      "route_entry_same_page_main_frame", "candidate_rejected_not_armed",
+    ]))
+    expect(fixture.controls.abort).toHaveBeenCalledExactlyOnceWith("aborted")
+    expect(mocks.acquire).not.toHaveBeenCalled()
+  })
 
   it("aborts a write triggered during field filling while the reviewed request is still unarmed", async () => {
     const verify = vi.fn().mockReturnValue(true);
@@ -291,6 +306,15 @@ describe("paused reviewed request before the database start fence", () => {
     expect(fixture.controls.continue).toHaveBeenCalledOnce();
   });
 
+  it("keeps ordinary lifecycle abort ahead of request inspection", async () => {
+    const fixture = paused({ kind: "ordinary" })
+    fixture.state.queueCatchStarted = true
+    const frame = vi.spyOn(fixture.request, "frame")
+    await fixture.handle()
+    expect(frame).not.toHaveBeenCalled()
+    expect(fixture.controls.abort).toHaveBeenCalledExactlyOnceWith("aborted")
+  })
+
   describe("the fixture-held branch of the real paused route", () => {
     const boundGate = { arm: mocks.arm, grant: mocks.grant, holdGranted: vi.fn() };
 
@@ -303,13 +327,14 @@ describe("paused reviewed request before the database start fence", () => {
 
     function selected(pauseOptions?: Parameters<typeof paused>[1]) {
       const verify = vi.fn<(request: Request) => boolean | Promise<boolean>>().mockReturnValue(true);
+      const observeBoundary = vi.fn();
       const resume = vi.fn().mockResolvedValue({ status: "started", attemptToken: START_TOKEN });
       const close = vi.fn(async (): Promise<"closed"> => "closed");
       const prepareHeld = vi.fn((request: Request, attemptToken: string) => Object.freeze({
         request, attemptToken, continue: resume, close,
       }));
-      const protection = createHeldSubmissionRouteProtection({ scope, attemptToken: START_TOKEN, verify, prepareHeld });
-      return { ...paused(protection, pauseOptions), protection, verify, prepareHeld };
+      const protection = createHeldSubmissionRouteProtection({ scope, attemptToken: START_TOKEN, verify, prepareHeld, observeBoundary });
+      return { ...paused(protection, pauseOptions), protection, verify, prepareHeld, observeBoundary };
     }
 
     it.each([
@@ -320,6 +345,9 @@ describe("paused reviewed request before the database start fence", () => {
       const fixture = selected(options);
       await fixture.handle();
       expect(fixture.controls.abort).toHaveBeenCalledExactlyOnceWith("aborted");
+      if (_label === "another page" || _label === "an iframe") await vi.waitFor(() => expect(fixture.observeBoundary.mock.calls).toEqual([
+        [_label === "another page" ? "route_entry_other_page" : "route_entry_other_frame"],
+      ]));
       expect(fixture.controls.continue).not.toHaveBeenCalled();
       expect(fixture.controls.fallback).not.toHaveBeenCalled();
       expect(fixture.verify).not.toHaveBeenCalled();
@@ -378,6 +406,9 @@ describe("paused reviewed request before the database start fence", () => {
       expect(fixture.controls.fallback).not.toHaveBeenCalled();
       expect(fixture.state.submissionRouteState.work).toBeNull();
       expect(readHeldSubmissionRouteOutcome(fixture.protection)).toBe("dispatch_acknowledged");
+      await vi.waitFor(() => expect(fixture.observeBoundary.mock.calls.map(([value]) => value)).toEqual([
+        "route_entry_same_page_main_frame", "candidate_admitted",
+      ]));
     });
   });
 });

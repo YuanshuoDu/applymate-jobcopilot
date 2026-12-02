@@ -21,6 +21,12 @@ const TRANSPORT = new Set(["REVIEWED_MULTIPART_START_ACKNOWLEDGED",
 const REQUEST_OBSERVATIONS = new Set(["no_matching_request", "request_seen_without_arm", "arm_attempted"])
 const WORKER_MILESTONES = new Set(["claim_confirmed", "binding_and_queue_checked", "materials_loaded", "policy_allowed",
   "context_ready", "browser_entered", "transport_ready", "reservation_confirmed", "arm_committed"])
+const ROUTE_BOUNDARIES = new Set([
+  "route_install_registered", "route_install_unconfirmed", "route_arm_accepted", "route_arm_rejected",
+  "route_entry_same_page_main_frame", "route_entry_other_page", "route_entry_other_frame", "route_entry_relation_unknown",
+  "candidate_rejected_lifecycle", "candidate_rejected_started", "candidate_rejected_not_armed",
+  "candidate_rejected_armed_intent", "candidate_rejected_duplicate", "candidate_admitted",
+])
 const SETTLEMENTS = new Set(["stopped", "submitted", "submission_uncertain", "pre_claim_unavailable",
   "stale_scope", "commit_uncertain", "unchanged", "unavailable"])
 
@@ -138,7 +144,7 @@ export async function createCompletedFillStopFixtureControl({ queue, environment
           if (attachmentCaptures >= 2) return
           attachmentCaptures += 1
           report(marker)
-        } else if (TRANSPORT.has(marker)) report(marker)
+        } else if (TRANSPORT.has(marker) || [...ROUTE_BOUNDARIES].some(value => marker === `COMPLETED_FILL_ROUTE_BOUNDARY ${value}`)) report(marker)
         else if (!pendingPhase && nextPhase < phases.length && marker === phases[nextPhase]) {
           nextPhase += 1
           pendingPhase = marker

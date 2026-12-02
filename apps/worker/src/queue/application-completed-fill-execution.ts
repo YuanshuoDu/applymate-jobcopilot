@@ -17,6 +17,7 @@ type ExecutionOptions = Readonly<{
   target: SubmitOutboxIntent
   signal?: AbortSignal
   observeMilestone?: CompletedFillMilestoneObserver
+  observeRouteBoundary?: CompletedFillBrowserOptions["observeRouteBoundary"]
   prepareTransport(
     ...input: [...Parameters<BrowserPrepareTransport>, facts: Readonly<{ resumeTempPath: string; firstName: string }>]
   ): ReturnType<BrowserPrepareTransport>
@@ -31,7 +32,7 @@ const preClaimUnavailable = { state: "pre_claim_unavailable" } as const
 
 /** Bind a single private admission callback to the fixture's persisted submit intent. */
 export function createCompletedFillExecution(options: ExecutionOptions) {
-  const { target, signal, prepareTransport, afterArmed, observeMilestone } = options
+  const { target, signal, prepareTransport, afterArmed, observeMilestone, observeRouteBoundary } = options
   const boundTarget = Object.freeze({ ...target, submitPayload: Object.freeze({ ...target.submitPayload }) })
   const configured = matchesSubmitJobPayload(boundTarget.submitPayload, boundTarget) && boundTarget.submitPayload.dryRun !== true
     && typeof prepareTransport === "function" && (afterArmed === undefined || typeof afterArmed === "function")
@@ -85,7 +86,8 @@ export function createCompletedFillExecution(options: ExecutionOptions) {
       if (!cancelled() && !context.state.stopController.signal.aborted) {
         observeCompletedFillMilestone(observeMilestone, "browser_entered")
         result = await joinBrowserSession(context, { scope, completedFillBinding: claim.completedFillBinding,
-          prepareTransport: prepareExactTransport, afterArmed, ...(observeMilestone ? { observeMilestone } : {}) })
+          prepareTransport: prepareExactTransport, afterArmed, ...(observeMilestone ? { observeMilestone } : {}),
+          ...(observeRouteBoundary ? { observeRouteBoundary } : {}) })
       }
       if (!currentReadyContext()) return staleScope
       const disposition = await settle(claim, result)

@@ -346,6 +346,11 @@ const completedFillRequestObservations = ["no_matching_request", "request_seen_w
 const completedFillAttachmentCapturePrefix = "REVIEWED_MULTIPART_CAPTURE"
 const completedFillAttachmentCaptures = ["bound", "attachment_unavailable", "headers_unavailable",
   "attachment_mismatch", "first_name_mismatch", "length_mismatch"] as const
+const completedFillRouteBoundaryPrefix = "COMPLETED_FILL_ROUTE_BOUNDARY"
+const completedFillRouteBoundaries = ["route_install_registered", "route_install_unconfirmed", "route_arm_accepted", "route_arm_rejected",
+  "route_entry_same_page_main_frame", "route_entry_other_page", "route_entry_other_frame", "route_entry_relation_unknown",
+  "candidate_rejected_lifecycle", "candidate_rejected_started", "candidate_rejected_not_armed",
+  "candidate_rejected_armed_intent", "candidate_rejected_duplicate", "candidate_admitted"] as const
 const completedFillSettlementPrefix = "COMPLETED_FILL_STOP_SETTLED"
 const completedFillStopped = "COMPLETED_FILL_STOP_SETTLED stopped"
 const completedFillSubmitted = "COMPLETED_FILL_STOP_SETTLED submitted"
@@ -363,11 +368,14 @@ type CompletedFillMarkers = {
   workerMilestoneInvalid: boolean
   requestObservation: typeof completedFillRequestObservations[number] | "unknown" | null
   attachmentCapture: typeof completedFillAttachmentCaptures[number] | "unknown" | null
+  routeBoundaries: Array<typeof completedFillRouteBoundaries[number]>
+  routeBoundaryInvalid: boolean
 }
 
 function createCompletedFillMarkers(): CompletedFillMarkers {
   return { stages: {}, settlement: null, controllerAborted: false, runtimeError: false, ackBeforeArm: false,
-    workerMilestoneCount: 0, workerMilestoneInvalid: false, requestObservation: null, attachmentCapture: null }
+    workerMilestoneCount: 0, workerMilestoneInvalid: false, requestObservation: null, attachmentCapture: null,
+    routeBoundaries: [], routeBoundaryInvalid: false }
 }
 
 function captureCompletedFillMarker(markers: CompletedFillMarkers, line: string, stdout: boolean): void {
@@ -395,6 +403,14 @@ function captureCompletedFillMarker(markers: CompletedFillMarkers, line: string,
       && lastCompletedFillWorkerMilestone(markers) === "reservation_confirmed"
       ? completedFillAttachmentCaptures.find(value => line === completedFillAttachmentCapturePrefix + " " + value) ?? "unknown"
       : "unknown"
+    return
+  }
+  if (line === completedFillRouteBoundaryPrefix || line.startsWith(completedFillRouteBoundaryPrefix + " ")) {
+    const value = completedFillRouteBoundaries.find(label => line === completedFillRouteBoundaryPrefix + " " + label)
+    if (!value || markers.settlement || lastCompletedFillWorkerMilestone(markers) !== "reservation_confirmed"
+      || markers.routeBoundaries.length >= completedFillRouteBoundaries.length || markers.routeBoundaries.includes(value)) {
+      markers.routeBoundaryInvalid = true
+    } else markers.routeBoundaries.push(value)
     return
   }
 
@@ -433,6 +449,28 @@ function completedFillPreArmRequestDiagnostic(markers: CompletedFillMarkers, per
   // Only the exact DB read can distinguish an attempted arm from one that committed.
   const request = observation === "arm_attempted" ? "arm_attempted_without_commit" : observation ?? "unknown"
   return "_request_boundary_" + request + "_attachment_capture_" + (markers.attachmentCapture ?? "unknown")
+}
+
+function completedFillRouteDiagnostic(markers: CompletedFillMarkers, persisted: CompletedFillPreArmBoundary): string {
+  const { routeBoundaries } = markers
+  if (markers.routeBoundaryInvalid) return "unknown"
+  const candidate = routeBoundaries.filter(value => value.startsWith("candidate_"))
+  const entry = routeBoundaries.filter(value => value.startsWith("route_entry_"))
+  const installs = routeBoundaries.filter(value => value.startsWith("route_install_"))
+  const arms = routeBoundaries.filter(value => value.startsWith("route_arm_"))
+  if (candidate.length > 1 || entry.length > 1 || installs.length > 1 || arms.length > 1
+    || (candidate.length === 1 && (entry.length !== 1 || routeBoundaries.indexOf(entry[0]!) > routeBoundaries.indexOf(candidate[0]!)))) return "unknown"
+  if (candidate.length === 1) return candidate[0]!
+  if (entry.length === 1) return entry[0]!
+  if (routeBoundaries.includes("route_install_unconfirmed") && arms.length === 0) return "route_install_unconfirmed"
+  if (routeBoundaries.includes("route_arm_rejected") && installs.includes("route_install_registered")) return "route_arm_rejected"
+  const exactNoRequest = persisted === "reserved_without_arm_attempt_failed_browser_manual"
+    && lastCompletedFillWorkerMilestone(markers) === "reservation_confirmed"
+    && markers.settlement?.state === "submission_uncertain" && markers.settlement.count === 1
+    && markers.requestObservation === "no_matching_request" && markers.attachmentCapture === "bound"
+  return exactNoRequest && installs[0] === "route_install_registered" && arms[0] === "route_arm_accepted"
+    && routeBoundaries.indexOf(installs[0]) < routeBoundaries.indexOf(arms[0])
+    ? "route_not_entered" : "unknown"
 }
 
 function allowedCompletedFillPhases(expected: ExpectedCompletedFillMarker): readonly CompletedFillPhase[] {
@@ -731,6 +769,36 @@ describe("completed Fill fixture marker diagnostics", () => {
       expect(completedFillPreArmRequestDiagnostic(observe(lines), persisted)).toBe(unknown)
     }
     expect(completedFillPreArmRequestDiagnostic(observe([...prefix, settled], [request, capture]), persisted)).toBe(unknown)
+  })
+
+  it("classifies a missing native route only from exact install, arm, request, and attachment evidence", () => {
+    const prefix = completedFillWorkerMilestones.slice(0, -1).map(stage => completedFillWorkerMilestonePrefix + " " + stage)
+    const route = (value: string) => completedFillRouteBoundaryPrefix + " " + value
+    const markers = observe([...prefix, completedFillRequestObservationPrefix + " no_matching_request",
+      completedFillAttachmentCapturePrefix + " bound", route("route_install_registered"), route("route_arm_accepted"),
+      completedFillSettlementPrefix + " submission_uncertain"])
+    expect(completedFillRouteDiagnostic(markers, "reserved_without_arm_attempt_failed_browser_manual")).toBe("route_not_entered")
+    expect(completedFillRouteDiagnostic(markers, "unknown")).toBe("unknown")
+    const reversed = observe([...prefix, completedFillRequestObservationPrefix + " no_matching_request",
+      completedFillAttachmentCapturePrefix + " bound", route("route_arm_accepted"), route("route_install_registered"),
+      completedFillSettlementPrefix + " submission_uncertain"])
+    expect(completedFillRouteDiagnostic(reversed, "reserved_without_arm_attempt_failed_browser_manual")).toBe("unknown")
+  })
+
+  it("reports only the first closed route-entry or candidate result and rejects ambiguous traces", () => {
+    const prefix = completedFillWorkerMilestones.slice(0, -1).map(stage => completedFillWorkerMilestonePrefix + " " + stage)
+    const route = (value: string) => completedFillRouteBoundaryPrefix + " " + value
+    const persisted = "reserved_without_arm_attempt_failed_browser_manual"
+    const rejected = observe([...prefix, route("route_install_registered"), route("route_entry_same_page_main_frame"),
+      route("candidate_rejected_not_armed"), completedFillSettlementPrefix + " submission_uncertain"])
+    expect(completedFillRouteDiagnostic(rejected, persisted)).toBe("candidate_rejected_not_armed")
+    const otherPage = observe([...prefix, route("route_entry_other_page"), completedFillSettlementPrefix + " submission_uncertain"])
+    expect(completedFillRouteDiagnostic(otherPage, persisted)).toBe("route_entry_other_page")
+    for (const lines of [
+      [...prefix, route("untrusted request data"), completedFillSettlementPrefix + " submission_uncertain"],
+      [...prefix, route("route_entry_same_page_main_frame"), route("route_entry_same_page_main_frame"), completedFillSettlementPrefix + " submission_uncertain"],
+      [...prefix, completedFillSettlementPrefix + " submission_uncertain", route("route_entry_same_page_main_frame")],
+    ]) expect(completedFillRouteDiagnostic(observe(lines), persisted)).toBe("unknown")
   })
 
   it("requires exactly one bound attachment capture for the protected result", () => {
@@ -3787,6 +3855,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     if (failure && earlyPreArmWitness) {
       const persisted = await readCompletedFillPreArmBoundary(observer, order, earlyPreArmWitness)
       failure.message += "_" + persisted + completedFillPreArmRequestDiagnostic(earlyPreArmWitness.workerMarkers, persisted)
+      failure.message += "_route_boundary_" + completedFillRouteDiagnostic(earlyPreArmWitness.workerMarkers, persisted)
     }
     if (failure) throw failure
   }

@@ -181,6 +181,15 @@ describe("private completed Fill Worker execution", () => {
     expect(test.dispose).toHaveBeenCalledOnce()
   })
 
+  it("forwards the optional private route observer without changing execution settlement", async () => {
+    const observeRouteBoundary = vi.fn()
+    const test = fixture({ target, prepareTransport: vi.fn(), observeRouteBoundary })
+    await expect(test.onReady()).resolves.toBeUndefined()
+    expect(mocks.browser).toHaveBeenCalledExactlyOnceWith(test.context, expect.objectContaining({ observeRouteBoundary }))
+    expect(mocks.settleOutcome).toHaveBeenCalledExactlyOnceWith(mocks.pool, scope, test.completedFillBinding, acknowledged)
+    expect(test.execution.readDisposition()).toEqual(submitted)
+  })
+
   it.each([
     { candidate: false, arm: false, closed: true, expected: "no_matching_request" },
     { candidate: true, arm: false, closed: true, expected: "request_seen_without_arm" },
