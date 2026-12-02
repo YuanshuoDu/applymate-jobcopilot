@@ -38,7 +38,7 @@ async function readExpectedWaits(client: Queryable, scope: Scope) {
     WHERE item."sessionId" = $1 AND item."turnId" = $2 AND item."taskId" = $3 AND item."type" = 'tool_call'
       AND item."content"->>'toolName' = 'agent.ask_user' AND item."content"->'input'->>'purpose' = $8
     UNION
-    SELECT event."payload"->>'stepId', event."payload"->>'toolCallId" FROM "agent_events" AS event
+    SELECT event."payload"->>'stepId', event."payload"->>'toolCallId' FROM "agent_events" AS event
     WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."type" = $9
       AND (event."taskId" = $3 OR event."payload"->>'rootTaskId' = $3)
   )

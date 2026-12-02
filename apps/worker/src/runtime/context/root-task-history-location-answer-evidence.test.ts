@@ -103,6 +103,7 @@ describe("cross-session Task History location answer evidence", () => {
     expect(sql).toContain('turn."rootTaskId" = $3')
     expect(sql).toContain('turn."leaseOwnerId" = $6 AND turn."leaseVersion" = $7')
     expect(sql).toContain('item."content"->\'input\'->>\'purpose\' = $8')
+    expect(sql).toContain(`event."payload"->>'stepId', event."payload"->>'toolCallId'`)
     expect(sql).toContain('event."type" = $9')
     expect(values).toEqual([owner.sessionId, owner.turnId, owner.rootTaskId, owner.userId, scope.stepId,
       lease.ownerId, lease.leaseVersion, OBJECTIVE_ANALYST_LOCATION_PURPOSE, "agent.plan.objective_location_question", 9])
