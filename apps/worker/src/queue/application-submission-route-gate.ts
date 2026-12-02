@@ -7,19 +7,17 @@ import { UNCONFIRMED_SUBMISSION_MESSAGE } from "../db/submission-guard.js";
 import { acquireApplicationSubmissionStartFence } from "../runtime/interrupt/application-submission-probe.js";
 import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
+import { hasHeldSubmissionRouteBoundaryObserver, observeHeldSubmissionRouteBoundary, runHeldSubmissionRoute, type HeldSubmissionRouteProtection } from "./application-submission-held-route.js";
+import { abortObservedCompletedFillRoute, finishUnmatchedSubmissionRoute, handleStartedCompletedFillRoute, isCompletedFillNativeNavigation } from "./application-submission-route-candidate.js";
+import { notifyCompletedFillRouteCandidate } from "./application-completed-fill-route-observation.js";
 const ROUTE_CONTINUATION_ACK_TIMEOUT_MS = 8_000;
-
 /** Acknowledge only dispatch of this exact paused request through the protected single hop. */
 export type ReviewedSubmissionStartAck = Readonly<{ status: "started" | "not_started" | "uncertain"; attemptToken: string }>;
 export type ReviewedSubmissionRelease = (request: Request, signal: AbortSignal) => Promise<ReviewedSubmissionStartAck>;
-export type SubmissionRequestProtection =
+export type SubmissionRequestProtection = HeldSubmissionRouteProtection
   | Readonly<{ kind: "ordinary" }>
   | Readonly<{ kind: "reviewed-required"; release: ReviewedSubmissionRelease; verify: ((request: Request) => boolean | Promise<boolean>) | null; attemptToken: string; afterFenceCommitted?: () => void }>;
-export async function loadApprovedTurnScope(
-  identity: ApplicationSubmitIdentity,
-  executionId: string,
-  workerTaskId: string,
-): Promise<ApplicationSubmissionStartScope> {
+export async function loadApprovedTurnScope(identity: ApplicationSubmitIdentity, executionId: string, workerTaskId: string): Promise<ApplicationSubmissionStartScope> {
   const approval = await createPgApprovalStore(getPool(), { userId: identity.userId }).inspectSubmission(identity.approvalId, identity);
   const payload = approval.payload;
   if (
@@ -44,23 +42,35 @@ export function createApplicationSubmissionRouteHandler(
   pagesPresentWhenArmed: Set<Page>,
   protection: SubmissionRequestProtection,
 ): (route: Route) => Promise<void> {
+  let routeObservationConsumed = false;
   return async (route: Route): Promise<void> => {
     const { state, payload, lifecycle } = context;
     const { applicationTaskId } = payload;
     const abort = (code = "aborted") => route.abort(code).catch(() => undefined);
-    if (state.queueCatchStarted) return abort();
+    if (state.queueCatchStarted && (protection.kind !== "reviewed-held" || !hasHeldSubmissionRouteBoundaryObserver(protection))) return abort();
     const request = route.request();
     const armedIntent = state.armedSubmissionIntent;
-    let requestFrame: Frame;
-    let requestPage: Page;
-    let requestMethod: string;
-    let isNavigationRequest: boolean;
+    const observedNativeNavigation = protection.kind === "reviewed-held"
+      && hasHeldSubmissionRouteBoundaryObserver(protection) && !routeObservationConsumed
+      && isCompletedFillNativeNavigation(request, requestIntent);
+    const observeCandidate = (value: Parameters<typeof observeHeldSubmissionRouteBoundary>[1]) => observedNativeNavigation
+      && observeHeldSubmissionRouteBoundary(protection as HeldSubmissionRouteProtection, value);
+    let requestFrame: Frame, requestPage: Page, requestMethod: string, isNavigationRequest: boolean;
     try {
       requestFrame = request.frame();
       requestPage = requestFrame.page();
       requestMethod = request.method().toUpperCase();
       isNavigationRequest = request.isNavigationRequest();
-    } catch { return abort(); }
+    } catch {
+      if (observedNativeNavigation) routeObservationConsumed = true;
+      return observedNativeNavigation
+        ? abortObservedCompletedFillRoute(route, observeCandidate, "route_entry_relation_unknown") : abort();
+    }
+    if (observedNativeNavigation) {
+      routeObservationConsumed = true;
+      observeCandidate(requestPage !== page ? "route_entry_other_page" : requestFrame !== submissionFrame ? "route_entry_other_frame" : "route_entry_same_page_main_frame");
+    }
+    if (state.queueCatchStarted) return abortObservedCompletedFillRoute(route, observeCandidate, "candidate_rejected_lifecycle");
     const isSafeRead = requestMethod === "GET" || requestMethod === "HEAD" || requestMethod === "OPTIONS";
     let requestTargetsArmedAction: boolean;
     try {
@@ -71,51 +81,47 @@ export function createApplicationSubmissionRouteHandler(
     } catch { return abort(); }
     // A pre-existing tab is unrelated. Only the source page can start the approved write.
     if (requestPage !== page) {
-      if (pagesPresentWhenArmed.has(requestPage)) {
-        if (requestTargetsArmedAction) await route.abort("aborted").catch(() => undefined);
-        else await route.fallback().catch(() => undefined);
-      } else if (state.submissionRequestStarted && requestTargetsArmedAction) {
-        await route.abort("aborted").catch(() => undefined);
-      } else if (state.submissionRequestStarted && isSafeRead) {
-        await route.fallback().catch(() => undefined);
-      } else {
-        await route.abort("aborted").catch(() => undefined);
-      }
+      const observedBeforeArm = pagesPresentWhenArmed.has(requestPage);
+      const allowFallback = observedBeforeArm ? !requestTargetsArmedAction
+        : state.submissionRequestStarted && isSafeRead && !requestTargetsArmedAction;
+      await finishUnmatchedSubmissionRoute(route, !allowFallback);
       return;
     }
     // An iframe may not change the armed action or navigate while submit is armed.
     if (requestFrame !== submissionFrame) {
-      if (requestTargetsArmedAction || !isSafeRead || isNavigationRequest) {
-        await route.abort("aborted").catch(() => undefined);
-      } else {
-        await route.fallback().catch(() => undefined);
-      }
+      await finishUnmatchedSubmissionRoute(route, requestTargetsArmedAction || !isSafeRead || isNavigationRequest);
       return;
     }
     if (state.submissionRequestStarted) {
-      if (requestTargetsArmedAction || !isSafeRead) await route.abort("aborted").catch(() => undefined);
-      else await route.fallback().catch(() => undefined);
-      return;
+      return handleStartedCompletedFillRoute(route, observeCandidate, requestTargetsArmedAction, isSafeRead);
     }
     if (!requestTargetsArmedAction) {
-      if (isNavigationRequest || !isSafeRead) await route.abort("aborted").catch(() => undefined);
-      else await route.fallback().catch(() => undefined);
+      await finishUnmatchedSubmissionRoute(route, isNavigationRequest || !isSafeRead);
       return;
     }
     if (!armedIntent || !matchesSubmissionRequest(armedIntent, request)) {
-      await route.abort("aborted").catch(() => undefined);
-      return;
+      return abortObservedCompletedFillRoute(route, observeCandidate,
+        armedIntent ? "candidate_rejected_armed_intent" : "candidate_rejected_not_armed");
     }
     if (state.submissionCandidateSeen || state.submissionRequestStarted) {
-      await route.abort("aborted").catch(() => undefined);
-      return;
+      return abortObservedCompletedFillRoute(route, observeCandidate, "candidate_rejected_duplicate");
     }
     // Hold the exact Session -> Turn -> ApplicationTask fence while the named request is paused.
     const reviewed = protection.kind === "reviewed-required" ? { ...protection } : null;
-    state.submissionCandidateSeen = true;
+    state.submissionCandidateSeen = true; observeCandidate("candidate_admitted");
     if (state.submissionFenceTimer) clearTimeout(state.submissionFenceTimer);
     state.submissionFenceTimer = null;
-    const work = (async () => {
+    const work = protection.kind === "reviewed-held"
+      ? Promise.resolve().then(() => runHeldSubmissionRoute(context, request, isNavigationRequest, protection, () => route.abort("aborted")))
+      : runExistingFence();
+    state.submissionRouteState.work = work;
+    notifyCompletedFillRouteCandidate(state);
+    try {
+      await work;
+    } finally {
+      if (state.submissionRouteState.work === work) state.submissionRouteState.work = null;
+    }
+    async function runExistingFence(): Promise<void> {
       let continuationAttempted = false;
       try {
         if (reviewed) {
@@ -209,12 +215,6 @@ export function createApplicationSubmissionRouteHandler(
           });
         }
       }
-    })();
-    state.submissionRouteState.work = work;
-    try {
-      await work;
-    } finally {
-      if (state.submissionRouteState.work === work) state.submissionRouteState.work = null;
     }
   };
 }

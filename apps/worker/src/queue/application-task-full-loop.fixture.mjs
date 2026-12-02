@@ -1,5 +1,6 @@
 import { createServer as createHttpsServer } from "node:https"
 import { closeFullLoopFixtureWorker } from "./application-task-full-loop.pre-intent-shutdown.fixture.mjs"
+import { closeSiteFixtureResources, waitForSiteFixtureShutdown } from "./application-task-full-loop.site-shutdown.fixture.mjs"
 import { createServer as createHttpServer, request as createHttpRequest } from "node:http"
 import { connect as connectTcp } from "node:net"
 import { createHash } from "node:crypto"
@@ -209,40 +210,26 @@ async function startSite() {
   })
   await listen(proxy, 9443, "127.0.0.1")
   say("FIXTURE_READY")
-  process.stdin.setEncoding("utf8")
-  let buffer = ""
-  process.stdin.on("data", chunk => {
-    buffer += chunk
-    const lines = buffer.split("\n")
-    buffer = lines.pop() ?? ""
-    for (const line of lines.map(value => value.trim())) {
-      if (line === "seal-reviewed-browser-writes") {
-        reviewedBrowserWritesSealed = true
-        say("REVIEWED_BROWSER_WRITES_SEALED")
-      }
-      if (line === "arm-reviewed-multipart-receiver" && reviewedBrowserWritesSealed && reviewedReceiver.arm()) {
-        say("REVIEWED_MULTIPART_RECEIVER_ARMED")
-      }
-      if (line === "release-reviewed-multipart-receipt" && reviewedReceiver.deliverReceipt()) say("REVIEWED_MULTIPART_RECEIPT_RELEASED")
-      if (line === "stats") say(`FIXTURE_STATE ${JSON.stringify({ submitCount, reviewedGetCount, reviewedMaterialExactCount,
-        reviewedSubmitCount, reviewedBrowserWritesSealed, deniedBrowserWriteCount, ...reviewedReceiver.stats(),
-        blocked, requests, browserTrace, browserProgress })}`)
-      if (line === "shutdown") {
-        process.stdin.pause()
-        for (const response of held) response.destroy()
-        for (const socket of proxySockets) socket.destroy()
-        for (const socket of siteSockets) socket.destroy()
-        void Promise.all([
-          new Promise(resolve => proxy.close(() => resolve())),
-          new Promise(resolve => site.close(() => resolve())),
-          new Promise(resolve => reviewedReceiver.server.close(() => resolve())),
-        ]).then(() => Promise.all([SOCKET, reviewedReceiverSocket].map(path => unlink(path).catch(error => {
-          if (error?.code !== "ENOENT") throw error
-        })))).catch(error => {
-          process.stderr.write(`FIXTURE_SHUTDOWN_FAILED ${error instanceof Error ? error.message : String(error)}\n`)
-        })
-      }
+  await waitForSiteFixtureShutdown(process.stdin, line => {
+    if (line === "seal-reviewed-browser-writes") {
+      reviewedBrowserWritesSealed = true
+      say("REVIEWED_BROWSER_WRITES_SEALED")
     }
+    if (line === "arm-reviewed-multipart-receiver" && reviewedBrowserWritesSealed && reviewedReceiver.arm()) {
+      say("REVIEWED_MULTIPART_RECEIVER_ARMED")
+    }
+    if (line === "release-reviewed-multipart-receipt" && reviewedReceiver.deliverReceipt()) say("REVIEWED_MULTIPART_RECEIPT_RELEASED")
+    if (line === "stats") say("FIXTURE_STATE " + JSON.stringify({ submitCount, reviewedGetCount, reviewedMaterialExactCount,
+      reviewedSubmitCount, reviewedBrowserWritesSealed, deniedBrowserWriteCount, ...reviewedReceiver.stats(),
+      blocked, requests, browserTrace, browserProgress }))
+  }, () => closeSiteFixtureResources({
+    servers: [proxy, site, reviewedReceiver.server],
+    heldResponses: held,
+    socketSets: [proxySockets, siteSockets],
+    socketPaths: [SOCKET, reviewedReceiverSocket],
+  }), code => {
+    process.exitCode = 1
+    process.stderr.write("FIXTURE_SHUTDOWN_FAILED " + code + "\n")
   })
 }
 
@@ -275,7 +262,9 @@ async function runUnroutedReviewedPostProbe() {
   say("REVIEWED_BROWSER_NATIVE_POST_DENIED")
 }
 
-async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false } = {}) {
+async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, reviewedCompletedFill = false } = {}) {
+  const completedFill = reviewedCompletedFill ? await import("./application-task-full-loop.completed-fill-control.fixture.mjs") : undefined
+  const completedEnvironment = await completedFill?.readCompletedFillWorkerFixtureEnvironment()
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
   const databaseUrl = required("AGENT_RUNTIME_PG_TEST_URL")
@@ -301,7 +290,10 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
     import("./apply-queue.ts"), import("./application-submit-outbox.ts"), import("../cloak/pool.js"), import("../redis.ts"), import("./reviewed-fill-handoff-outbox.ts"),
   ])
   if (reviewedPreIntent && !await queue.applyQueue.isPaused()) throw new Error("reviewed_pre_intent_queue_not_paused")
-  const approvedFillTerminalAdmission = reviewedPreIntent
+  const completedControl = completedFill && await completedFill.createCompletedFillStopFixtureControl({
+    queue, environment: completedEnvironment, report: say,
+  })
+  const approvedFillTerminalAdmission = reviewedPreIntent || reviewedCompletedFill
     ? (await import("../runtime/turns/turn-queue-admission.ts")).protectedApprovedFillTerminalAdmission : undefined
   const flags = { ...resolveProductionAgentFlags(), taskGraphPlanningEnabled: true, childExecutionEnabled: true,
     coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false }
@@ -367,31 +359,39 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
           expectedFirstName: getPersonaValue(task.persona, "firstName"), report: say }) : undefined,
     )
   }
-  applyWorker.on("active", job => say(`APPLY_JOB_ACTIVE ${job?.id ?? "unknown"} attemptsMade=${job?.attemptsMade ?? -1} attemptsStarted=${job?.attemptsStarted ?? -1} stalledCounter=${job?.stalledCounter ?? -1}`))
-  applyWorker.on("stalled", (jobId, previousState) => say(`APPLY_JOB_STALLED ${jobId} previousState=${previousState}`))
-  applyWorker.on("failed", (job, error) => say(`APPLY_JOB_FAILED ${job?.id ?? "unknown"} ${error.message}`))
   const turns = bootstrap?.turns.worker
-  turns?.on("active", job => say(`TURN_JOB_ACTIVE ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"}`))
-  turns?.on("completed", (job, result) => say(`TURN_JOB_COMPLETED ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"} status=${result?.status ?? "unknown"}`))
-  turns?.on("failed", (job, error) => say(`TURN_JOB_FAILED ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"} ${error.message}`))
-  turns?.on("error", error => say(`TURN_WORKER_ERROR ${error.message}`))
-  turns?.on("stalled", jobId => say(`TURN_JOB_STALLED ${jobId}`))
   const subagents = bootstrap?.subagents?.queue.worker
-  subagents?.on("active", job => say(`SUBAGENT_JOB_ACTIVE ${job?.id ?? "unknown"} taskId=${job?.data?.taskId ?? "unknown"}`))
-  subagents?.on("completed", (job, result) => say(`SUBAGENT_JOB_COMPLETED ${job?.id ?? "unknown"} taskId=${job?.data?.taskId ?? "unknown"} status=${result?.status ?? "unknown"}`))
-  subagents?.on("failed", (job, error) => say(`SUBAGENT_JOB_FAILED ${job?.id ?? "unknown"} taskId=${job?.data?.taskId ?? "unknown"} ${error.message}`))
-  subagents?.on("error", error => say(`SUBAGENT_WORKER_ERROR ${error.message}`))
-  subagents?.on("stalled", jobId => say(`SUBAGENT_JOB_STALLED ${jobId}`))
+  if (reviewedCompletedFill) {
+    for (const worker of [applyWorker, turns, subagents]) worker?.on("error", () => say("COMPLETED_FILL_RUNTIME_ERROR"))
+  } else {
+    applyWorker.on("active", job => say(`APPLY_JOB_ACTIVE ${job?.id ?? "unknown"} attemptsMade=${job?.attemptsMade ?? -1} attemptsStarted=${job?.attemptsStarted ?? -1} stalledCounter=${job?.stalledCounter ?? -1}`))
+    applyWorker.on("stalled", (jobId, previousState) => say(`APPLY_JOB_STALLED ${jobId} previousState=${previousState}`))
+    applyWorker.on("failed", (job, error) => say(`APPLY_JOB_FAILED ${job?.id ?? "unknown"} ${error.message}`))
+    turns?.on("active", job => say(`TURN_JOB_ACTIVE ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"}`))
+    turns?.on("completed", (job, result) => say(`TURN_JOB_COMPLETED ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"} status=${result?.status ?? "unknown"}`))
+    turns?.on("failed", (job, error) => say(`TURN_JOB_FAILED ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"} ${error.message}`))
+    turns?.on("error", error => say(`TURN_WORKER_ERROR ${error.message}`))
+    turns?.on("stalled", jobId => say(`TURN_JOB_STALLED ${jobId}`))
+    subagents?.on("active", job => say(`SUBAGENT_JOB_ACTIVE ${job?.id ?? "unknown"} taskId=${job?.data?.taskId ?? "unknown"}`))
+    subagents?.on("completed", (job, result) => say(`SUBAGENT_JOB_COMPLETED ${job?.id ?? "unknown"} taskId=${job?.data?.taskId ?? "unknown"} status=${result?.status ?? "unknown"}`))
+    subagents?.on("failed", (job, error) => say(`SUBAGENT_JOB_FAILED ${job?.id ?? "unknown"} taskId=${job?.data?.taskId ?? "unknown"} ${error.message}`))
+    subagents?.on("error", error => say(`SUBAGENT_WORKER_ERROR ${error.message}`))
+    subagents?.on("stalled", jobId => say(`SUBAGENT_JOB_STALLED ${jobId}`))
+  }
   if (!turns || !subagents) throw new Error("canonical_turn_or_subagent_consumer_missing")
   const startApplyWorker = () => { void applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")) }
-  if (!multipartGate && !reviewedPreIntent) startApplyWorker()
+  if (!multipartGate && !reviewedPreIntent && !reviewedCompletedFill) startApplyWorker()
   say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
   say("WORKER_READY")
   process.stdin.setEncoding("utf8")
   let buffer = ""
   // The approval wakeup consumer belongs to the reviewed witness window.
   let reviewedWakeups, closedReviewedWakeups
-  const quiescenceRequested = await new Promise(resolve => process.stdin.on("data", function onWorkerCommand(chunk) {
+  let quiescenceRequested = false
+  if (completedControl) {
+    await completedControl.waitForParent(process.stdin, command => manageReviewedWakeups([command]))
+    if (await completedControl.close() !== "closed") process.exitCode = 1
+  } else quiescenceRequested = await new Promise(resolve => process.stdin.on("data", function onWorkerCommand(chunk) {
     buffer += chunk
     const lines = buffer.split("\n")
     buffer = lines.pop() ?? ""
@@ -406,6 +406,9 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
     if (commands.includes("shutdown")) { multipartGate?.release(); process.stdin.pause(); resolve(false); return }
     armMultipartFinalGate(commands, multipartGate)
     if (multipartGate?.holding && commands.includes("start-reviewed-multipart-apply") && !applyWorker.isRunning()) startApplyWorker()
+    manageReviewedWakeups(commands)
+  }))
+  function manageReviewedWakeups(commands) {
     if (!reviewedWakeups && commands.includes("start-reviewed-wakeups")) {
       reviewedWakeups = import("../runtime/wakeup/consumer.ts").then(({ startAgentWakeupConsumer }) => {
         const consumer = startAgentWakeupConsumer(pool)
@@ -419,7 +422,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
         say("REVIEWED_WAKEUP_CONSUMER_CLOSED")
       })
     }
-  }))
+  }
   await closeFullLoopFixtureWorker({
     quiescenceRequested, reviewedWakeups, closedReviewedWakeups, publisher, bootstrap,
     applyWorker, applyQueue: queue.applyQueue, closeAllSlots, pool, redis,
@@ -431,6 +434,13 @@ if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()
 else if (mode === "reviewed-submit-worker") await startWorker({ reviewedSubmit: true })
 else if (mode === "reviewed-pre-intent-worker") await startWorker({ reviewedPreIntent: true })
+else if (mode === "reviewed-completed-fill-worker") {
+  try { await startWorker({ reviewedCompletedFill: true }) }
+  catch {
+    await new Promise(resolve => process.stderr.write("COMPLETED_FILL_CONTROLLER_ABORTED\n", resolve))
+    process.exit(1)
+  }
+}
 else if (mode === "reviewed-browser-probe") {
   try { await runUnroutedReviewedPostProbe() }
   catch { process.stderr.write("REVIEWED_BROWSER_CONTAINMENT_PROBE_FAILED\n"); process.exitCode = 1 }
