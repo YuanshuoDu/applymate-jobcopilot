@@ -1290,6 +1290,40 @@ describe("ApplicationTask exact wakeup job diagnostic", () => {
   })
 })
 
+function parkedSettledWakeTimeoutDiagnostic(value: unknown): Readonly<{ state: string; attempts: number | null; attemptsCapped: boolean }> {
+  const row = jsonRecord(value)
+  if (row?.readFailure === true) return { state: "unavailable", attempts: null, attemptsCapped: false }
+  if (!row) return { state: "missing", attempts: null, attemptsCapped: false }
+  const published = row.publishedAt !== null && row.publishedAt !== undefined
+  const state = published
+    ? row.lastError === "settled_fill_approval_held" ? "held"
+      : row.lastError === "settled_fill_approval_blocked" ? "blocked" : "published_other"
+    : row.lastError === "processing_error" ? "processing_error" : "unpublished"
+  const attempts = boundedWakeAttemptCount(row.attemptCount)
+  return { state, ...attempts }
+}
+
+function boundedWakeAttemptCount(value: unknown): Readonly<{ attempts: number | null; attemptsCapped: boolean }> {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+    return { attempts: null, attemptsCapped: false }
+  return { attempts: Math.min(value, 16), attemptsCapped: value > 16 }
+}
+
+describe("Parked settled wake timeout diagnostic", () => {
+  it("projects only fixed outcomes and a bounded attempt count", () => {
+    expect(parkedSettledWakeTimeoutDiagnostic(null)).toEqual({ state: "missing", attempts: null, attemptsCapped: false })
+    expect(parkedSettledWakeTimeoutDiagnostic({ readFailure: true })).toEqual({ state: "unavailable", attempts: null, attemptsCapped: false })
+    expect(parkedSettledWakeTimeoutDiagnostic({ publishedAt: null, lastError: "processing_error", attemptCount: 19 }))
+      .toEqual({ state: "processing_error", attempts: 16, attemptsCapped: true })
+    expect(parkedSettledWakeTimeoutDiagnostic({ publishedAt: new Date(), lastError: "settled_fill_approval_held", attemptCount: 1 }))
+      .toEqual({ state: "held", attempts: 1, attemptsCapped: false })
+    expect(parkedSettledWakeTimeoutDiagnostic({ publishedAt: null, lastError: "sensitive detail", attemptCount: 1_000_000 }))
+      .toEqual({ state: "unpublished", attempts: 16, attemptsCapped: true })
+    expect(parkedSettledWakeTimeoutDiagnostic({ publishedAt: null, lastError: "processing_error", attemptCount: -1 }))
+      .toEqual({ state: "processing_error", attempts: null, attemptsCapped: false })
+  })
+})
+
 async function reviewedWakeupCheckpoint(userId: string, sessionId: string, turnId: string, waitItemId: string) {
   const outboxSelect = { payload: true, attemptCount: true, publishedAt: true, lastError: true } as const
   const [turn, wait, wakeEvents, dispatch] = await Promise.all([
@@ -3824,6 +3858,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (!current?.publishedAt) return null
       if (current.lastError !== "settled_fill_approval_held") throw new Error("parked_settled_wake_not_held")
       return current
+    }).catch(async (error: unknown) => {
+      if (error instanceof Error && error.message === "parked_settled_wake_hold_timeout") {
+        let diagnostic: unknown = { readFailure: true }
+        try {
+          diagnostic = await testDb.agentOutbox.findFirst({ where: wakeWhere,
+            select: { publishedAt: true, lastError: true, attemptCount: true } })
+        } catch { /* Keep the fixed unavailable category. */ }
+        console.error("PARKED_SETTLED_WAKE_TIMEOUT " + JSON.stringify(parkedSettledWakeTimeoutDiagnostic(diagnostic)))
+      }
+      throw error
     })
     const [turn, approval, wait, task, job, dispatches, events, typedAttempts, settlementReceipts, ordinaryResumes, stats] = await Promise.all([
       readParkedSettledFill(fill),

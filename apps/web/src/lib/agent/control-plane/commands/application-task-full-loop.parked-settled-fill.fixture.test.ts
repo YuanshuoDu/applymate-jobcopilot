@@ -67,7 +67,7 @@ describe("parked settled Fill fixture roles", () => {
     const lockOnly = parkedSettledFillRoleGrants("owner").worker.filter(grant => grant.lockOnly)
     const attempt = lockOnly.find(grant => grant.table === "submission_attempt")
     expect(lockOnly.map(grant => grant.table)).toEqual([
-      "agent_items", "agent_events", "agent_approvals", "application_task_events", "submission_attempt",
+      "agent_items", "agent_events", "agent_approvals", "application_task_events", "User", "submission_attempt", "Resume", "persona_facts",
     ])
     expect(lockOnly.every(grant => grant.update?.length === 1 && grant.update[0] === "id")).toBe(true)
     for (const grant of lockOnly) expect(parkedSettledFillUpdatePolicy(grant)).toEqual({ using: grant.predicate, check: "false" })

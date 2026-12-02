@@ -45,7 +45,7 @@ export async function readSelectedJobReviewedArtifactWithClient(
     const loaded = await loadTaskGraph(client, {
       userId: input.userId, sessionId: input.sessionId, turnId: input.sourceTurnId,
       rootTaskId: turn.rootTaskId, parentTaskId: turn.rootTaskId,
-    }, false)
+    }, false, { explicitTurnRouting: true })
     if (!loaded.item || !loaded.snapshot || !loaded.state) return null
     const lineage = latestPassedLineage(loaded.snapshot.nodes, currentTaskGraph(loaded))
     if (!lineage) return null

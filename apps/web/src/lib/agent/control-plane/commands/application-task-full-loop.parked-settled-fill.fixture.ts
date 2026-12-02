@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto"
 import type { Prisma, PrismaClient } from "@prisma/client"
 import { assertWorkbenchRestartRoleTarget } from "./workbench-submit-enqueue-restart-role.fixture"
+import { PARKED_SETTLED_SOURCE_GRANTS } from "./application-task-full-loop.parked-settled-source-grants.fixture"
 
 type Tx = Prisma.TransactionClient
 type Grant = Readonly<{
@@ -16,7 +17,7 @@ const RECORD_ID = /^[A-Za-z0-9_:-]{1,256}$/
 const WORKER: readonly Grant[] = [
   { table: "agent_sessions", scope: "owner", select: ["id", "userId", "status", "eventSequence"], update: ["eventSequence", "status", "completedAt", "updatedAt"] },
   { table: "agent_turns", scope: "owner", select: ["id", "sessionId", "userId", "rootTaskId", "source", "executionMode", "input", "status", "revision", "leaseOwnerId", "leaseVersion", "leaseStartedAt", "leaseExpiresAt", "error", "completedAt", "finalResponse", "startedAt", "durationMs"], update: ["status", "revision", "leaseOwnerId", "leaseVersion", "leaseStartedAt", "leaseExpiresAt", "updatedAt", "finalResponse", "error", "inputTokens", "outputTokens", "estimatedCostUsd", "durationMs", "completedAt", "terminalEventSequence", "terminalEventAt"] },
-  { table: "sub_agent_tasks", scope: "session", select: ["id", "rootTaskId", "sessionId", "turnId", "parentTaskId", "role", "taskType", "depth", "attemptCount", "status", "leaseOwner", "leaseExpiresAt", "interruptRequestedAt", "closedAt", "completedAt", "nextAttemptAt", "failureReason", "result", "allowedActions", "budgetSnapshot"], update: ["status", "leaseOwner", "leaseExpiresAt", "updatedAt", "result", "failureReason", "completedAt"] },
+  { table: "sub_agent_tasks", scope: "session", select: ["id", "rootTaskId", "sessionId", "turnId", "parentTaskId", "role", "taskType", "depth", "attemptCount", "status", "leaseOwner", "leaseExpiresAt", "interruptRequestedAt", "closedAt", "completedAt", "nextAttemptAt", "failureReason", "result", "allowedActions", "budgetSnapshot", "expectedOutputSchema", "context"], update: ["status", "leaseOwner", "leaseExpiresAt", "updatedAt", "result", "failureReason", "completedAt"] },
   { table: "agent_steps", scope: "session", select: ["id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "finishReason", "errorCode", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot", "inputTokens", "outputTokens", "estimatedCostUsd", "startedAt", "completedAt", "providerResponseId", "providerConversationId", "parentStepId", "inputSnapshotId"], insert: ["id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot", "startedAt"], update: ["status", "finishReason", "errorCode", "inputTokens", "outputTokens", "estimatedCostUsd", "completedAt"] },
   { table: "agent_items", scope: "session", select: ["id", "sessionId", "turnId", "stepId", "taskId", "type", "status", "phase", "revision", "content", "createdAt", "completedAt"], insert: ["id", "sessionId", "turnId", "stepId", "taskId", "type", "status", "phase", "revision", "content", "startedAt", "completedAt", "updatedAt"], update: ["id"], lockOnly: true },
   { table: "agent_events", scope: "session", select: ["id", "sessionId", "turnId", "itemId", "taskId", "sequence", "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload", "createdAt"], insert: ["id", "sessionId", "turnId", "itemId", "taskId", "sequence", "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload"], update: ["id"], lockOnly: true },
@@ -26,11 +27,12 @@ const WORKER: readonly Grant[] = [
   { table: "agent_wait_conditions", scope: "owner", select: ["id", "userId", "sessionId", "consumedAt"] },
   { table: "application_tasks", scope: "owner", select: ["id", "userId", "jobId", "sessionId", "fillTurnId", "fillTurnSessionId", "fillTurnUserId", "workerTaskId", "status", "checkpoint", "completedAt", "error", "question", "resumeId", "coverLetterId", "confirmedAnswers"], update: ["status", "checkpoint", "error", "completedAt", "updatedAt"] },
   { table: "application_task_events", scope: "task", select: ["id", "taskId", "type", "actor", "body", "data", "createdAt"], insert: ["id", "taskId", "type", "actor", "body", "data", "createdAt"], update: ["id"], lockOnly: true },
-  { table: "Job", scope: "owner", select: ["id", "userId", "status", "workflowState", "appliedAt", "url"], update: ["workflowState", "updatedAt"] },
-  { table: "User", scope: "owner", select: ["id", "accountStatus"] },
+  { table: "Job", scope: "owner", select: ["id", "userId", "company", "role", "location", "status", "score", "url", "source", "salary", "description", "keywords", "createdAt", "updatedAt", "workflowState", "appliedAt"], update: ["workflowState", "updatedAt"] },
+  { table: "User", scope: "owner", select: ["id", "accountStatus"], update: ["id"], lockOnly: true },
   // UPDATE(id) permits row locks; the restrictive UPDATE check rejects mutations.
   { table: "submission_attempt", scope: "owner", select: ["id", "userId", "jobId", "receiptId", "constraintHash", "artifactHash", "state", "responseRef", "errorCode", "createdAt", "updatedAt"], update: ["id"], lockOnly: true },
   { table: "agent_artifact", scope: "owner", select: ["id", "userId", "jobId", "artifactType", "lifecycle", "content", "hash", "baseId", "baseHash", "previousHash", "version", "constraintHash", "provenanceRefs", "evidenceRefs"] },
+  ...PARKED_SETTLED_SOURCE_GRANTS,
 ]
 const NOMINATION: readonly Grant[] = [
   { table: "agent_sessions", scope: "owner", select: ["id", "userId"] },
