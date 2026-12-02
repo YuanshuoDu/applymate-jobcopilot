@@ -21,6 +21,13 @@ const UPDATE_SQL = `UPDATE "agent_outbox" AS wake SET "attemptCount"=wake."attem
   WHERE wake."id"=$1 AND wake."topic"=$2 AND wake."aggregateId"=$3 AND wake."publishedAt" IS NULL
   AND EXISTS (SELECT 1 FROM "agent_sessions" AS session WHERE session."id"=wake."aggregateId" AND session."userId"=$5)`
 const UPDATE_VALUES = [OUTBOX, "agent.turn.wakeup", SESSION, "processing_error", OWNER]
+const EVENT_LINEAGE_SQL = `SELECT "id","sessionId","turnId","itemId","taskId","sequence"::text AS "sequence","type"
+  FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2`
+const SUBMISSION_ATTEMPT_SQL = `SELECT "id","userId","jobId","receiptId","constraintHash","artifactHash","state" FROM "submission_attempt"`
+const SOURCE_SELECTOR_SQL = `SELECT "input" FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`
+const REVIEWED_MATERIAL_SQL = `SELECT "id", "userId", "jobId" FROM "agent_artifact"`
+const GENERIC_FALLBACK_SQL = `SELECT wake."id",wake."aggregateId",wake."payload",wake."publishedAt" FROM "agent_outbox" AS wake
+  WHERE wake."id"=$1 AND wake."topic"=$2 AND wake."aggregateId"=$3 FOR UPDATE OF wake`
 
 function hintRow(overrides: Record<string, unknown> = {}) {
   const waitId = "application-fill:application-a:turn-a"
@@ -131,7 +138,7 @@ describe("parked settled wake diagnostic observer", () => {
     expect(fixture.calls.at(-1)?.values).toBe(UPDATE_VALUES)
     expect(output).toEqual([])
     await client.query("COMMIT")
-    expect(output).toEqual(['PARKED_SETTLED_WAKE_DIAGNOSTIC {"category":"permission_denied","family":"artifact"}'])
+    expect(output).toEqual(['PARKED_SETTLED_WAKE_DIAGNOSTIC {"category":"permission_denied","family":"artifact","handling":"processing_error_committed","phase":"reviewed_material"}'])
     expect(fixture.calls.every(call => call.receiver === client)).toBe(true)
     expect(fixture.baseQuery).toHaveBeenCalledTimes(fixture.calls.length)
     expect(client.release("done")).toBe(1)
@@ -152,7 +159,7 @@ describe("parked settled wake diagnostic observer", () => {
     await client.query(UPDATE_SQL, UPDATE_VALUES)
     expect(output).toEqual([])
     await client.query("COMMIT")
-    expect(output).toEqual(['PARKED_SETTLED_WAKE_DIAGNOSTIC {"category":"non_query","family":"none"}'])
+    expect(output).toEqual(['PARKED_SETTLED_WAKE_DIAGNOSTIC {"category":"non_query","family":"none","handling":"processing_error_committed","phase":"unclassified"}'])
     observer.close()
   })
 
@@ -167,6 +174,32 @@ describe("parked settled wake diagnostic observer", () => {
     await client.query("ROLLBACK")
     expect(output).toEqual([])
     observer.close()
+  })
+
+  it("reports only a fixed last-query phase for the exact committed processing error", async () => {
+    const { observeParkedSettledWakeFailures } = await loadDiagnostic()
+    const cases = [
+      { queries: [EVENT_LINEAGE_SQL], phase: "approval_lineage" },
+      { queries: [EVENT_LINEAGE_SQL, SUBMISSION_ATTEMPT_SQL], phase: "reservation_waits" },
+      { queries: [SOURCE_SELECTOR_SQL, REVIEWED_MATERIAL_SQL], phase: "reviewed_material" },
+      { queries: [GENERIC_FALLBACK_SQL], phase: "generic_fallback" },
+    ] as const
+    for (const sample of cases) {
+      const fixture = createFixture(), output: string[] = []
+      const observer = observeParkedSettledWakeFailures(fixture.pool, OWNER, line => output.push(line))
+      const client = await fixture.pool.connect()
+      await observeHint(client)
+      await client.query("BEGIN")
+      for (const sql of sample.queries) await client.query(sql)
+      await client.query("ROLLBACK")
+      await client.query("BEGIN")
+      await client.query(UPDATE_SQL, UPDATE_VALUES)
+      expect(output).toEqual([])
+      await client.query("COMMIT")
+      expect(output).toEqual([`PARKED_SETTLED_WAKE_DIAGNOSTIC ${JSON.stringify({ category: "non_query", family: "none",
+        handling: "processing_error_committed", phase: sample.phase })}`])
+      observer.close()
+    }
   })
 
   it("suppresses a pending marker when COMMIT fails", async () => {
@@ -212,7 +245,7 @@ describe("parked settled wake diagnostic observer", () => {
     await second.query("BEGIN")
     await second.query(UPDATE_SQL, UPDATE_VALUES)
     await second.query("COMMIT")
-    expect(output).toEqual(['PARKED_SETTLED_WAKE_DIAGNOSTIC {"category":"non_query","family":"none"}'])
+    expect(output).toEqual(['PARKED_SETTLED_WAKE_DIAGNOSTIC {"category":"non_query","family":"none","handling":"processing_error_committed","phase":"unclassified"}'])
     second.release("second")
     expect(fixture.releaseReceivers[1]).toBe(second)
     observer.close()

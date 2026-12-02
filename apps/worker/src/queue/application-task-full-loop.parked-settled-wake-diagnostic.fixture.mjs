@@ -22,25 +22,29 @@ function exactKeys(value, keys) {
   return value && Object.keys(value).sort().join(",") === keys
 }
 
-function queryFamily(sql) {
+function queryClassification(sql, previous) {
   const query = sql.replace(/\s+/g, " ").toLowerCase()
-  if (query.includes("pg_advisory_xact_lock")) return "source_fence"
-  if (query.includes("set_config(")) return "tenant_context"
-  if (query.includes('from "agent_sessions"')) return "session"
-  if (query.includes('from "agent_turns"')) return "turn"
-  if (query.includes('from "sub_agent_tasks"')) return "task_graph"
-  if (query.includes('from "application_tasks"')) return "application_task"
-  if (query.includes('from "job"')) return "job"
-  if (query.includes('from "agent_items"')) return "wait_item"
-  if (query.includes('from "agent_approvals"')) return "approval"
-  if (query.includes('from "agent_events"')) return "event_lineage"
-  if (query.includes('from "submission_attempt"')) return "submission_attempt"
-  if (query.includes('from "application_task_events"')) return "application_event"
-  if (query.includes('from "agent_artifacts"') || query.includes('from "agent_artifact_review')
-    || query.includes('from "agent_artifact_version')) return "artifact"
-  if (query.includes('from "agent_outbox"')) return "outbox"
-  if (query.includes('from "agent_wait_conditions"')) return "wait_condition"
-  return "other"
+  if (query.includes("pg_advisory_xact_lock")) return { family: "source_fence", phase: "source_fence" }
+  if (query.includes("set_config(")) return { family: "tenant_context", phase: null }
+  if (query.includes('from "agent_sessions"')) return { family: "session", phase: "current_scope" }
+  if (query.includes('from "agent_turns"')) return { family: "turn", phase: query.startsWith('select "input"') ? "source_selector"
+    : query.startsWith('select turn."id"') ? "current_scope" : query.startsWith('select "id" from') ? "competing_waits" : null }
+  if (query.includes('from "sub_agent_tasks"')) return { family: "task_graph",
+    phase: query.startsWith('select filler."id", filler."attemptcount"') ? "reviewed_material" : "task_graph" }
+  if (query.includes('from "application_tasks"')) return { family: "application_task", phase: query.includes("for update") ? "current_scope" : "reviewed_material" }
+  if (query.includes('from "job"')) return { family: "job", phase: "current_scope" }
+  if (query.includes('from "agent_items"')) return { family: "wait_item", phase: query.startsWith('select "id" from') ? "competing_waits" : "approval_lineage" }
+  if (query.includes('from "agent_approvals"')) return { family: "approval", phase: query.startsWith('select "id" from') ? "competing_waits" : "approval_lineage" }
+  if (query.includes('from "agent_events"')) return { family: "event_lineage", phase: "approval_lineage" }
+  if (query.includes('from "submission_attempt"')) return { family: "submission_attempt", phase: "reservation_waits" }
+  if (query.includes('from "application_task_events"')) return { family: "application_event",
+    phase: query.startsWith('select "actor", "data", "createdat"') ? "reviewed_material" : "submit_queue" }
+  if (query.includes('from "agent_artifact')) return { family: "artifact", phase: "reviewed_material" }
+  if (query.includes('from "agent_outbox"')) return { family: "outbox", phase: query.startsWith('select wake."id",wake."aggregateid",wake."payload",wake."publishedat"')
+    ? query.includes('wake."createdat"') ? null : previous === "submit_queue" ? "wake_ack" : "generic_fallback"
+    : query.startsWith('select "id","topic","aggregateid","idempotencykey","payload"') ? "submit_queue" : null }
+  if (query.includes('from "agent_wait_conditions"')) return { family: "wait_condition", phase: "competing_waits" }
+  return { family: "other", phase: null }
 }
 
 function postgresErrorClass(error) {
@@ -106,28 +110,41 @@ export function observeParkedSettledWakeFailures(pool, ownerId, report) {
     emitted = true
     const category = pending.failure?.category ?? "non_query"
     const family = pending.failure?.family ?? "none"
-    try { report(`${DIAGNOSTIC_PREFIX}${JSON.stringify({ category, family })}`) } catch { /* Diagnostics cannot affect runtime. */ }
+    try { report(`${DIAGNOSTIC_PREFIX}${JSON.stringify({ category, family, handling: "processing_error_committed", phase: pending.phase })}`) }
+    catch { /* Diagnostics cannot affect runtime. */ }
   }
 
   const observeSuccess = (state, sql, values, result) => {
     const command = sql.trim().split(/\s+/, 1)[0]?.toUpperCase()
+    const classification = queryClassification(sql, state.phase)
+    const update = processingErrorWrite(sql, values, ownerId)
     if (command === "BEGIN") {
       state.failure = state.carriedFailure
       state.carriedFailure = null
+      state.failurePhase = null
+      state.phase = state.carriedPhase
+      state.carriedPhase = null
       state.pending = null
       state.inTransaction = true
     } else if (command === "ROLLBACK") {
       state.pending = null
       state.carriedFailure = state.failure
+      state.carriedPhase = state.failurePhase ?? state.phase
       state.failure = null
+      state.failurePhase = null
+      state.phase = null
       state.inTransaction = false
     } else if (command === "COMMIT") {
       if (state.inTransaction && result?.command === "COMMIT" && state.pending) emit(state.pending)
       state.pending = null
       state.failure = null
       state.carriedFailure = null
+      state.failurePhase = null
+      state.carriedPhase = null
+      state.phase = null
       state.inTransaction = false
     }
+    if (state.inTransaction && !update) state.phase = classification.phase ?? state.phase
     if (wakeHintQuery(sql) && Array.isArray(result?.rows)) {
       for (const row of result.rows) {
         const candidate = reviewedWakeCandidate(row, ownerId)
@@ -137,10 +154,9 @@ export function observeParkedSettledWakeFailures(pool, ownerId, report) {
       }
       if (result.rows.length >= 10) candidateOverflow = true
     }
-    const update = processingErrorWrite(sql, values, ownerId)
     if (state.inTransaction && update && result?.rowCount === 1 && !candidateOverflow && candidates.size === 1
       && candidates.get(update.id) === update.sessionId) {
-      state.pending = { ...update, failure: state.failure }
+      state.pending = { ...update, failure: state.failure, phase: state.failurePhase ?? state.phase ?? "unclassified" }
     }
   }
 
@@ -149,22 +165,32 @@ export function observeParkedSettledWakeFailures(pool, ownerId, report) {
       state.pending = null
       state.failure = null
       state.carriedFailure = null
+      state.failurePhase = null
+      state.carriedPhase = null
+      state.phase = null
       state.inTransaction = false
       return
     }
-    if (state.failure === null) state.failure = { category: postgresErrorClass(error), family: queryFamily(sql) }
+    if (state.failure === null) {
+      const classification = queryClassification(sql, state.phase)
+      state.failure = { category: postgresErrorClass(error), family: classification.family }
+      state.failurePhase = classification.phase ?? state.phase ?? "unclassified"
+    }
   }
 
   const wrapClient = client => {
     if (closed || !client) return
     let state = clientStates.get(client)
     if (!state) {
-      state = { client, failure: null, carriedFailure: null, pending: null, inTransaction: false }
+      state = { client, failure: null, carriedFailure: null, failurePhase: null, carriedPhase: null, phase: null, pending: null, inTransaction: false }
       clientStates.set(client, state)
     } else {
       state.client = client
       state.failure = null
       state.carriedFailure = null
+      state.failurePhase = null
+      state.carriedPhase = null
+      state.phase = null
       state.pending = null
       state.inTransaction = false
     }
