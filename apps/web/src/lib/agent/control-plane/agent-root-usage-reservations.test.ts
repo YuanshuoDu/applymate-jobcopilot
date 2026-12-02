@@ -183,23 +183,14 @@ describe("Root output token reservations", () => {
         lockOrder.push("root")
         return [{ id: "root-1", budgetSnapshot: scope.budgetSnapshot, outputTokenReservationVersion: 1, status: "running", interruptRequestedAt: null, leaseOwner: "root-worker", leaseValid: true }]
       }
-      if (text.includes('FROM "sub_agent_tasks"')) {
-        lockOrder.push("task")
-        expect(text).toContain('"role", "taskType", "modelProfileSnapshot"')
-        return [{ id: "child-1", rootTaskId: "root-1", turnId: "turn-1", status: "running", interruptRequestedAt: null,
-          attemptCount: 2, leaseOwner: "child-worker", leaseValid: true, role: "prepare",
-          taskType: "scheduled_application_prepare", modelProfileSnapshot: { model: "exact-child-model" } }]
-      }
+      if (text.includes('FROM "sub_agent_tasks"')) { lockOrder.push("task"); return [{ id: "child-1", rootTaskId: "root-1", turnId: "turn-1", status: "running", interruptRequestedAt: null, attemptCount: 2, leaseOwner: "child-worker", leaseValid: true }] }
       if (text.includes('FROM "agent_steps"')) { lockOrder.push("step"); return [{ id: "step-1", taskId: "child-1", attempt: 2, status: "streaming" }] }
       return []
     })
 
     await expect(lockRootUsageAdmissionScope(tx, scope, {
       kind: "task", taskId: "child-1", rootTaskId: "root-1", ownerId: "child-worker", attemptCount: 2,
-    })).resolves.toMatchObject({
-      attempt: 2, outputTokenReservationVersion: 1,
-      modelRoute: { kind: "task", role: "prepare", taskType: "scheduled_application_prepare", snapshot: { model: "exact-child-model" } },
-    })
+    })).resolves.toMatchObject({ attempt: 2, outputTokenReservationVersion: 1 })
     expect(lockOrder).toEqual(["session", "turn", "root", "task", "step"])
   })
 

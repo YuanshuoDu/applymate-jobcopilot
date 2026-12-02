@@ -25,7 +25,7 @@ function sqlText(query: unknown): string {
 }
 
 type StoredAdmission = {
-  foreignSession?: boolean
+  foreignSession?: boolean; missingModelRow?: boolean
   turn?: { leaseVersion?: number; modelProfileSnapshot?: unknown }
   child?: { attemptCount?: number; role: string; taskType: string; modelProfileSnapshot: unknown }
 }
@@ -36,15 +36,27 @@ function database(
   stored: StoredAdmission = {},
 ) {
   const tx = { $queryRaw: vi.fn(query) }
+  const statements: string[] = []
   const owner = admission.executionOwner ?? { kind: "turn" as const, leaseOwnerId: admission.leaseOwnerId, leaseVersion: admission.leaseVersion }
   const rootTaskId = owner.kind === "task" ? owner.rootTaskId : "root-1"
   const typedTx: UsageBrokerQuery = {
     $queryRaw: async <T>(raw: Parameters<UsageBrokerQuery["$queryRaw"]>[0]): Promise<T> => {
       const text = sqlText(raw)
+      statements.push(text)
+      if (text.includes('"modelProfileSnapshot"')) {
+        // Old broker callers can run where only the original lock columns exist.
+        if (text.includes("FOR UPDATE") || (!stored.turn && !stored.child && !stored.missingModelRow)) {
+          throw new Error("unexpected model column in compatibility query")
+        }
+        if (stored.missingModelRow) return [] as T
+        return (text.includes('FROM "agent_turns"')
+          ? [{ modelProfileSnapshot: stored.turn?.modelProfileSnapshot }]
+          : [stored.child]) as T
+      }
       if (text.includes('FROM "agent_sessions"')) return (stored.foreignSession ? [] : [{ id: admission.sessionId, status: "running" }]) as T
       if (text.includes('FROM "agent_turns"')) return [{
         id: admission.turnId, rootTaskId, status: "in_progress", leaseOwnerId: input.leaseOwnerId,
-        leaseVersion: input.leaseVersion, leaseValid: true, ...stored.turn,
+        leaseVersion: stored.turn?.leaseVersion ?? input.leaseVersion, leaseValid: true,
       }] as T
       if (text.includes('FROM "sub_agent_tasks"') && text.includes('"budgetSnapshot"')) return [{
         id: rootTaskId, ...root, status: "running", interruptRequestedAt: null,
@@ -53,7 +65,7 @@ function database(
       if (text.includes('FROM "sub_agent_tasks"') && owner.kind === "task") {
         if (!childValid) { await tx.$queryRaw(raw); return [] as T }
         return [{ id: owner.taskId, rootTaskId, turnId: admission.turnId, status: "running", interruptRequestedAt: null,
-          attemptCount: owner.attemptCount, leaseOwner: owner.ownerId, leaseValid: true, ...stored.child }] as T
+          attemptCount: stored.child?.attemptCount ?? owner.attemptCount, leaseOwner: owner.ownerId, leaseValid: true }] as T
       }
       if (text.includes('FROM "agent_steps"')) {
         await tx.$queryRaw(raw)
@@ -76,7 +88,7 @@ function database(
       try { return await work(typedTx) } finally { unlock() }
     },
   }
-  return { tx, db, typedTx }
+  return { tx, db, typedTx, statements }
 }
 
 function startInput(admission: UsageAdmissionInput = input): UsageStartInput {
@@ -110,6 +122,7 @@ function startDatabase(start: UsageStartInput, required = false, fence: StartFen
   }
   const tx = { $queryRaw: vi.fn(async (raw: unknown): Promise<unknown> => {
     const text = sqlText(raw)
+    if (text.includes('"modelProfileSnapshot"')) throw new Error("unexpected model column in the provider start fence")
     if (text.includes("set_config('app.user_id'")) return []
     if (text.includes('FROM "agent_sessions"')) return [{ id: start.sessionId, status: fence.sessionStatus ?? "running" }]
     if (text.includes('FROM "agent_turns"')) return [{
@@ -504,6 +517,18 @@ describe("Worker route admission under the usage fence", () => {
   const storedChild = { role: "analyst", taskType: "objective_analyst", modelProfileSnapshot: { provider: "anthropic", model: childRequest.model } }
   const rootBudget = { budgetSnapshot: {}, outputTokenReservationVersion: null }
 
+  function expectSingleReservation(statements: readonly string[], relation: string) {
+    const locks = statements.filter(sql => sql.includes("FOR UPDATE"))
+    const stepLock = locks.find(sql => sql.includes('FROM "agent_steps"'))
+    const reads = statements.filter(sql => sql.includes('"modelProfileSnapshot"'))
+    expect(reads).toHaveLength(1)
+    expect(reads[0]).toContain(`FROM "${relation}"`)
+    expect(statements.indexOf(reads[0])).toBe(statements.indexOf(stepLock!) + 1)
+    for (const effect of ['INSERT INTO "agent_root_usage_reservations"', "INSERT INTO ai_usage_events", "UPDATE ai_budgets SET used"]) {
+      expect(statements.filter(sql => sql.includes(effect))).toHaveLength(1)
+    }
+  }
+
   beforeEach(() => {
     mocked.getEffectiveEntitlements.mockReset().mockResolvedValue({ limits: { ai_credits: 2 } })
     mocked.loadAgentRoute.mockReset().mockResolvedValue({ source: "agent", config: agentRoute })
@@ -513,13 +538,16 @@ describe("Worker route admission under the usage fence", () => {
   it.each([4, 5])("authorizes a Root with its persisted Turn snapshot at lease version %i", async leaseVersion => {
     const request = { ...turnRequest, leaseVersion }
     const turn = { leaseVersion, modelProfileSnapshot: { provider: "anthropic", model: request.model } }
-    const { db, tx } = database(async raw => {
+    const { db, tx, statements } = database(async raw => {
       const sql = sqlText(raw)
       if (sql.includes("INSERT INTO ai_usage_events")) return [{ id: "inserted" }]
       if (sql.includes("UPDATE ai_budgets SET used")) return [{ used: 1 }]
       return []
     }, false, request, true, rootBudget, { turn })
+    const transaction = vi.spyOn(db, "$transaction")
     await expect(admitWorkerAiUsage(db, request)).resolves.toMatchObject({ operationId: startInput(request).operationId })
+    expect(transaction).toHaveBeenCalledOnce()
+    expectSingleReservation(statements, "agent_turns")
     const insert = tx.$queryRaw.mock.calls.find(([raw]) => sqlText(raw).includes("INSERT INTO ai_usage_events"))?.[0]
     expect(insert).toMatchObject({ values: expect.arrayContaining(["user", request.model, "autoApply"]) })
     expect(mocked.loadAgentRoute).toHaveBeenCalledExactlyOnceWith(request.userId)
@@ -529,13 +557,16 @@ describe("Worker route admission under the usage fence", () => {
   it.each([1, 2])("authorizes a native Child with its own snapshot at attempt %i", async attemptCount => {
     const request = { ...childRequest, executionOwner: { ...childRequest.executionOwner, attemptCount } }
     const turn = { modelProfileSnapshot: { model: turnRequest.model } }
-    const { db, tx } = database(async raw => {
+    const { db, tx, statements } = database(async raw => {
       const sql = sqlText(raw)
       if (sql.includes("INSERT INTO ai_usage_events")) return [{ id: "inserted" }]
       if (sql.includes("UPDATE ai_budgets SET used")) return [{ used: 1 }]
       return []
     }, false, request, true, rootBudget, { turn, child: { ...storedChild, attemptCount } })
+    const transaction = vi.spyOn(db, "$transaction")
     await expect(admitWorkerAiUsage(db, request)).resolves.toMatchObject({ operationId: startInput(request).operationId })
+    expect(transaction).toHaveBeenCalledOnce()
+    expectSingleReservation(statements, "sub_agent_tasks")
     const insert = tx.$queryRaw.mock.calls.find(([raw]) => sqlText(raw).includes("INSERT INTO ai_usage_events"))?.[0]
     expect(insert).toMatchObject({ values: expect.arrayContaining(["user", request.model, "autoApply"]) })
     expect(mocked.loadAgentRoute).toHaveBeenCalledExactlyOnceWith(request.userId)
@@ -547,11 +578,20 @@ describe("Worker route admission under the usage fence", () => {
     { request: turnRequest, stored: { turn: { leaseVersion: 5 } } },
     { request: childRequest, stored: { child: { ...storedChild, attemptCount: 2 } } },
   ])("rejects a foreign or stale execution before loading model credentials", async ({ request, stored }) => {
-    const { db, tx } = database(async () => [], false, request, true, rootBudget, stored)
+    const { db, tx, statements } = database(async () => [], false, request, true, rootBudget, stored)
     await expect(admitWorkerAiUsage(db, request)).rejects.toMatchObject({ code: "usage_fence_rejected", status: 409 })
+    expect(statements.some(sql => sql.includes('"modelProfileSnapshot"'))).toBe(false)
     expect(mocked.loadAgentRoute).not.toHaveBeenCalled()
     expect(mocked.loadAutoApplyRoute).not.toHaveBeenCalled()
     expect(tx.$queryRaw.mock.calls.some(([raw]) => /INSERT|UPDATE/.test(sqlText(raw).replace("FOR UPDATE", "")))).toBe(false)
+  })
+
+  it("denies missing locked model metadata before loading configuration or reserving usage", async () => {
+    const { db, statements } = database(async () => [], false, turnRequest, true, rootBudget, { missingModelRow: true })
+    await expect(admitWorkerAiUsage(db, turnRequest)).rejects.toMatchObject({ code: "model_not_authorized", status: 403 })
+    expect(statements.filter(sql => sql.includes('"modelProfileSnapshot"'))).toHaveLength(1)
+    expect(statements.some(sql => /INSERT|UPDATE/.test(sql.replace("FOR UPDATE", "")))).toBe(false)
+    expect(mocked.loadAgentRoute).not.toHaveBeenCalled()
   })
 
   it.each([

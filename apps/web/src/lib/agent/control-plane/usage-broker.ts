@@ -8,7 +8,7 @@ import {
   reserveRootOutputTokens, RootUsageReservationError, settleRootOutputReservation, startRootOutputReservation, type RootUsageReservationRef,
 } from "./agent-root-usage-reservations"
 import type { RootOutputBudgetDisposition } from "./root-output-budget-classification"
-import { resolveWorkerUsageCredentialSource } from "./usage-model-admission"
+import type { resolveWorkerUsageCredentialSource } from "./usage-model-admission"
 
 export type UsageBrokerQuery = { $queryRaw<T>(query: Prisma.Sql): Promise<T> }
 export type UsageBrokerDatabase = { $transaction<T>(work: (tx: UsageBrokerQuery) => Promise<T>): Promise<T> }
@@ -76,7 +76,7 @@ export async function admitAiUsageInTransaction(
   try {
     await setUserScope(tx, input.userId)
     const scope = await lockRootUsageAdmissionScope(tx, input, owner)
-    const credentialSource = authorizeModel ? await authorizeModel(scope, input) : input.credentialSource ?? "platform"
+    const credentialSource = authorizeModel ? await authorizeModel(tx, scope, input) : input.credentialSource ?? "platform"
     if (credentialSource === null) throw new UsageBrokerError("model_not_authorized", 403)
     const startProtocolVersion = input.startProtocolVersion ?? 0
     await reconcileAbandonedAgentUsage(tx, { userId: input.userId, sessionId: input.sessionId, turnId: input.turnId, rootTaskId: scope.rootTaskId })
@@ -110,6 +110,7 @@ export async function admitAiUsage(db: UsageBrokerDatabase, input: UsageAdmissio
   return db.$transaction(tx => admitAiUsageInTransaction(tx, input, now))
 }
 export async function admitWorkerAiUsage(db: UsageBrokerDatabase, input: UsageAdmissionInput, now = new Date()): Promise<UsageAdmissionResult> {
+  const { resolveWorkerUsageCredentialSource } = await import("./usage-model-admission")
   return db.$transaction(tx => admitAiUsageInTransaction(tx, input, now, resolveWorkerUsageCredentialSource))
 }
 export async function startAiUsageInTransaction(tx: UsageBrokerQuery, input: UsageStartInput): Promise<UsageStartResult> {

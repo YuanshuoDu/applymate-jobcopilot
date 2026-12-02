@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { resolveWorkerUsageCredentialSource, type UsageModelRoute } from "./usage-model-admission"
+import type { RootUsageQuery, RootUsageScope } from "./agent-root-usage-reservations"
+import { resolveWorkerUsageCredentialSource } from "./usage-model-admission"
 
 const mocks = vi.hoisted(() => ({ loadAgent: vi.fn(), loadAutoApply: vi.fn() }))
 vi.mock("@jobcopilot/shared/llm", async importOriginal => ({
@@ -11,8 +12,29 @@ vi.mock("@jobcopilot/shared/llm", async importOriginal => ({
 const agent = { provider: "anthropic", model: "agent-configured", credentialSource: "user" }
 const autoApply = { provider: "minimax", model: "autoapply-configured", credentialSource: "platform" }
 
-function verify(modelRoute: UsageModelRoute, provider: string, model: string) {
-  return resolveWorkerUsageCredentialSource({ userId: "owner", modelRoute }, { provider, model })
+type ModelRow =
+  | { kind: "turn"; snapshot: unknown }
+  | { kind: "task"; role: unknown; taskType: unknown; snapshot: unknown }
+
+function verify(row: ModelRow, provider: string, model: string) {
+  const scope: RootUsageScope = {
+    userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root", stepId: "step",
+    taskId: row.kind === "task" ? "child" : "root", attempt: 2, budgetSnapshot: {}, outputTokenReservationVersion: null,
+    executionOwnerKind: row.kind, executionOwnerId: "worker", executionOwnerVersion: 2,
+  }
+  const tx: RootUsageQuery = {
+    $queryRaw: async <T>(query: Parameters<RootUsageQuery["$queryRaw"]>[0]): Promise<T> => {
+      if (row.kind === "turn") {
+        expect(query.text).toContain('SELECT "modelProfileSnapshot" FROM "agent_turns"')
+        expect(query.values).toEqual(["turn", "session", "owner", "root", "worker", 2])
+        return [{ modelProfileSnapshot: row.snapshot }] as T
+      }
+      expect(query.text).toContain('SELECT "role", "taskType", "modelProfileSnapshot" FROM "sub_agent_tasks"')
+      expect(query.values).toEqual(["child", "session", "turn", "root", "worker", 2])
+      return [{ role: row.role, taskType: row.taskType, modelProfileSnapshot: row.snapshot }] as T
+    },
+  }
+  return resolveWorkerUsageCredentialSource(tx, scope, { provider, model })
 }
 
 describe("Worker usage model admission", () => {
