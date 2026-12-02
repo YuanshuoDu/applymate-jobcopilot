@@ -12,6 +12,7 @@ import {
   persistSuccessfulSubmitTerminalObservation,
   readExactSubmitTerminalObservation,
   sameSubmitTerminalObservation,
+  terminalAttemptDisposition,
 } from "./application-submit-success-terminal-observation.js"
 
 const ADD_OPTIONS = { attempts: 3, backoff: { type: "exponential" as const, delay: 60_000 }, removeOnComplete: false, removeOnFail: false }
@@ -154,19 +155,6 @@ async function removeTerminalJobAfterProof(
   if (await (await queue.client).get(queue.toKey(`${intent.workerTaskId}:lock`)) !== null) return "deferred"
   await job.remove()
   return "removed"
-}
-async function terminalAttemptDisposition(client: PoolClient, intent: SubmitOutboxIntent): Promise<"claimed" | "uncertain" | "submitted" | "final" | "stale"> {
-  const task = (await client.query<{ status: string; checkpoint: string | null }>(`SELECT "status", "checkpoint" FROM "application_tasks"
-    WHERE "id" = $1 AND "userId" = $2 AND "jobId" = $3 AND "sessionId" = $4 AND "fillTurnId" = $5 AND "workerTaskId" = $6 FOR UPDATE`,
-  [intent.applicationTaskId, intent.userId, intent.jobId, intent.sessionId, intent.fillTurnId, intent.workerTaskId])).rows[0]
-  if (!task) return "stale"
-  if (task.status === "filling" && ["browser_active", "submission_request_started"].includes(task.checkpoint ?? "")) return "claimed"
-  if (task.status === "waiting_for_user" && task.checkpoint === "submission_uncertain") return "uncertain"
-  if (task.status === "submitted" && task.checkpoint === "submission_verified") return "submitted"
-  if (["failed"].includes(task.status) || task.status === "waiting_for_authorization" && task.checkpoint === "form_filled" ||
-    task.status === "waiting_for_user" && ["submission_blocked", "user_takeover"].includes(task.checkpoint ?? "") ||
-    task.status === "cancelled" && task.checkpoint === "turn_stopped_before_submit") return "final"
-  return "stale"
 }
 
 export function reconcileClaimedTerminalSubmit(pool: Pool, queue: SubmitOutboxQueue, intent: SubmitOutboxIntent) {
