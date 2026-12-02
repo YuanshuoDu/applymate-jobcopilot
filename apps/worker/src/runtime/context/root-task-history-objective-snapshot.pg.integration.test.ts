@@ -1505,7 +1505,7 @@ async function ownerBuildCheckpoint(observer: PoolClient | Pool, userId: string,
 }
 
 async function waitBuildTurnParked(observer: Pool, anchor: BuildWitnessAnchor, worker: BuildWitnessWorker,
-  expected: "waiting_for_user" | "completed" = "waiting_for_user"): Promise<BuildWitnessStarted> {
+  expected: "waiting_for_user" | "waiting_for_dependency" | "completed" = "waiting_for_user"): Promise<BuildWitnessStarted> {
   return waitForOwnerBuild(expected === "completed" ? "native_source_terminal" : "native_turn_park", async () => {
     const row = (await observer.query<{ status: string; executionMode: string; rootTaskId: string; startEventId: string }>(
       'SELECT turn."status", turn."executionMode", turn."rootTaskId", event."id" AS "startEventId" FROM "agent_turns" AS turn'
@@ -2431,7 +2431,7 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
       && probeDispatches[0]?.rootTaskId === plan.rootTaskId && await childQueue.isPaused(), "probe_child_dispatch_unproved")
     buildWitnessCommand(workerB, "resume-plan-replay")
     await ownerBuildMarker(workerB, "OWNER_BUILD_REPLAYED")
-    const parkedProbe = await waitBuildTurnParked(observer, probe, workerB)
+    const parkedProbe = await waitBuildTurnParked(observer, probe, workerB, "waiting_for_dependency")
     const replay = await readOwnerBuildPlannerSnapshot(observer, probe, source)
     ownerBuildCheck(replay.id === original.id && replay.idempotencyKey === original.idempotencyKey
       && replay.taskId === parkedProbe.rootTaskId && replay.payload.acceptedInputRevision === original.payload.acceptedInputRevision
