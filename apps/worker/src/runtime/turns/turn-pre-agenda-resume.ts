@@ -38,7 +38,8 @@ export function ownedPreAgendaRootEvent(event: Row, scope: PreAgendaScope, stepI
     && event.correlationId === stepId && event.idempotencyKey === "turn:" + scope.turnId + ":event:" + key
 }
 
-export async function readPreAgendaSuccessor(client: QueryClient, scope: PreAgendaScope, previous: PreAgendaStep, latest: PreAgendaStep, closed: bigint) {
+export async function readPreAgendaSuccessor(client: QueryClient, scope: PreAgendaScope, previous: PreAgendaStep | undefined,
+  latest: PreAgendaStep, closed: bigint, committedAgendaId?: string) {
   const startKey = "step-started:" + latest.id
   // Check the whole successor window, including effects whose correlation is a call or wait rather than the Step.
   const result = await client.query<Row>(`
@@ -56,15 +57,20 @@ export async function readPreAgendaSuccessor(client: QueryClient, scope: PreAgen
       AND started."sequence" > $8
       AND NOT EXISTS (SELECT 1 FROM "agent_steps" AS other
         WHERE other."sessionId" = $1 AND other."turnId" = $2 AND (other."taskId" IS NULL OR other."taskId" = $3)
-          AND other."ordinal" >= $10 AND other."id" NOT IN ($4, $11))
+          AND other."id" <> $4 AND other."id" IS DISTINCT FROM $11::text
+          AND (other."ordinal" >= $10 OR ($15::text IS NOT NULL AND other."status" = 'streaming')))
       AND NOT EXISTS (SELECT 1 FROM "agent_items" AS item
         WHERE item."sessionId" = $1 AND item."turnId" = $2 AND item."stepId" = $4)
       AND NOT EXISTS (SELECT 1 FROM "agent_wait_conditions" AS wait
         WHERE wait."sessionId" = $1 AND wait."turnId" = $2 AND wait."stepId" = $4)
       AND NOT EXISTS (SELECT 1 FROM "agent_events" AS later
-        WHERE later."sessionId" = $1 AND later."turnId" = $2 AND later."id" <> started."id"
+        WHERE later."sessionId" = $1 AND later."turnId" = $2 AND later."id" <> started."id" AND later."id" IS DISTINCT FROM $15::text
         AND (later."correlationId" = $4 OR later."payload"->>'stepId' = $4 OR
-          (later."sequence" > $8 AND (later."taskId" IS NULL OR later."taskId" = $3) AND
+          ($15::text IS NOT NULL AND (later."causationId" = started."id" OR later."causationId" = $15
+            OR (later."type" = 'model.started' AND later."idempotencyKey" = 'turn:' || $2 || ':event:model-started:' || $4)
+            OR later."payload"->'payload'->>'stepId' = $4)) OR
+          (later."sequence" > CASE WHEN $15::text IS NULL THEN $8 ELSE started."sequence" END
+            AND (later."taskId" IS NULL OR later."taskId" = $3) AND
             (later."actor" = 'user' AND later."correlationId" = $2 AND
               ((later."type" = 'input.accepted' AND later."taskId" IS NULL AND later."itemId" IS NOT NULL
                 AND later."causationId" IS NULL AND starts_with(later."idempotencyKey", 'agent-command:')) OR
@@ -88,7 +94,8 @@ export async function readPreAgendaSuccessor(client: QueryClient, scope: PreAgen
     LIMIT 2`, [
     scope.sessionId, scope.turnId, scope.rootTaskId, latest.id, latest.ordinal, latest.cursor.toString(),
     JSON.stringify(latest.inputIds), closed.toString(), "turn:" + scope.turnId + ":event:" + startKey,
-    previous.ordinal, previous.id, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, scope.userId,
+    previous?.ordinal ?? 0, previous?.id ?? null, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE,
+    OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, scope.userId, committedAgendaId ?? null,
   ])
   const start = result.rows[0]
   if (!start || result.rows.length !== 1 || !ownedPreAgendaRootEvent(start, scope, latest.id, startKey)) return null
@@ -101,11 +108,16 @@ export async function readPreAgendaSuccessor(client: QueryClient, scope: PreAgen
 
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
 
-export async function hasExactConsumedSteer(client: QueryClient, scope: PreAgendaScope, previous: PreAgendaStep, latest: PreAgendaStep): Promise<boolean> {
+export async function hasExactConsumedStepInputs(client: QueryClient, scope: PreAgendaScope, previous: PreAgendaStep | undefined,
+  latest: PreAgendaStep, firstClientMessageId?: string): Promise<boolean> {
   const result = await client.query<Row>(`
     SELECT input."id", input."userId", input."sessionId", input."targetTurnId", input."delivery", input."status",
            input."consumedByStepId", input."acceptedSequence", input."clientMessageId", accepted."payload" AS "acceptedPayload",
            (input."consumedAt" IS NOT NULL AND input."cancelledAt" IS NULL) AS "liveConsumption",
+           EXISTS (SELECT 1 FROM "agent_turns" AS origin WHERE origin."id" = input."targetTurnId"
+             AND origin."sessionId" = input."sessionId" AND origin."userId" = input."userId"
+             AND origin."input"->>'clientMessageId' = input."clientMessageId"
+             AND origin."input"->'content' = input."content") AS "originalContentMatches",
            (accepted."type" = 'input.accepted' AND accepted."actor" = 'user' AND accepted."taskId" IS NULL
              AND accepted."correlationId" = $2 AND accepted."causationId" IS NULL
              AND accepted."idempotencyKey" = 'agent-command:' || input."clientMessageId"
@@ -127,20 +139,23 @@ export async function hasExactConsumedSteer(client: QueryClient, scope: PreAgend
     scope.sessionId, scope.turnId, scope.userId, latest.id, latest.inputIds, latest.inputIds.length + 1,
   ])
   if (result.rows.length !== latest.inputIds.length) return false
-  let cursor = previous.cursor
+  let cursor = previous?.cursor ?? 0n, hasInitialInput = false
   for (const [index, input] of result.rows.entries()) {
     const accepted = preAgendaSequence(input.acceptedSequence), payload = object(input.acceptedPayload)
+    const initial = !previous && index === 0 && input.delivery === "follow_up" && input.clientMessageId === firstClientMessageId
     if (input.id !== latest.inputIds[index] || !identifier(input.id) || !identifier(input.clientMessageId)
       || input.sessionId !== scope.sessionId || input.targetTurnId !== scope.turnId || input.userId !== scope.userId
-      || input.delivery !== "steer" || input.status !== "consumed" || input.consumedByStepId !== latest.id
+      || (!initial && input.delivery !== "steer") || input.status !== "consumed" || input.consumedByStepId !== latest.id
       || input.liveConsumption !== true || input.acceptedUserMessage !== true || accepted === null || accepted <= cursor
       || Object.keys(payload).sort().join(",") !== "clientMessageId,delivery,disposition,inputId,source"
-      || payload.delivery !== "steer" || payload.source !== "user" || !identifier(payload.disposition)
+      || payload.delivery !== input.delivery || payload.source !== "user" || !identifier(payload.disposition)
+      || (initial && (payload.disposition !== "started" || input.originalContentMatches !== true))
       || payload.clientMessageId !== redactSensitiveText(input.clientMessageId)
       || (payload.inputId !== input.id && (!UUID.test(input.id) || payload.inputId !== redactSensitiveText(input.id)))) return false
     cursor = accepted
+    hasInitialInput ||= initial
   }
-  return cursor === latest.cursor
+  return cursor === latest.cursor && (previous !== undefined || hasInitialInput)
 }
 
 export async function hasUnconsumedPreAgendaWait(client: QueryClient, scope: PreAgendaScope): Promise<boolean> {
