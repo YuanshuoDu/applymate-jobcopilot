@@ -2,16 +2,20 @@ import { describe, expect, it, vi } from "vitest"
 
 const scope = { userId: "fixture-user", sessionId: "fixture-session", fillTurnId: "fixture-turn",
   applicationTaskId: "fixture-application", rootTaskId: "fixture-root", approvalId: "fixture-approval" }
-const lease = { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId }
+const lease = { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId, ownerId: "fixture-owner", leaseVersion: 7 }
 const sourceState = async (...args: unknown[]): Promise<unknown> => args
 type Loader = (pool: unknown, scopedLease: typeof lease, ...args: unknown[]) => Promise<unknown>
+type ModelEvent = { readonly type: string; readonly name?: string; readonly [key: string]: unknown }
+type ModelRuntime = { readonly adapter: { stream(request: { tools?: readonly unknown[] }): AsyncIterable<ModelEvent> } }
+type ModelFactory = (input: { userId: string; state: unknown }) => ModelRuntime | Promise<ModelRuntime>
+type RuntimeOptions = { stateLoader: Loader; applicationFillPreparationLoader: Loader; modelRuntimeFactory?: ModelFactory }
 type FixtureRuntime = { execute(input: { lease: typeof lease }): Promise<unknown> }
 type FixtureContract = {
   createMultipartRuntimeObservation(input: { expectedUserId: string; emit(line: string): void }): {
     arm(scope: unknown): boolean
     armFromCommands(commands: string[]): boolean
     wrapRuntimeFactory(
-      createRuntime: (pool: unknown, options: { stateLoader: Loader; applicationFillPreparationLoader: Loader }) => Promise<FixtureRuntime>,
+      createRuntime: (pool: unknown, options: RuntimeOptions) => Promise<FixtureRuntime>,
       loadState: Loader,
       loadFillPreparation: Loader,
     ): (pool: unknown, options: unknown) => Promise<FixtureRuntime>
@@ -79,5 +83,65 @@ describe("multipart runtime failure observation", () => {
     expect(observe.armFromCommands([`arm-reviewed-multipart-runtime-observation ${JSON.stringify(scope)}`])).toBe(true)
     expect(observe.armFromCommands(["arm-reviewed-multipart-runtime-observation {bad"])).toBe(false)
     expect(gate.arm).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["agent.plan", false, "plan_unadvertised"], ["agent.plan", true, "plan_advertised"],
+    ["agent.wait", false, "wait_unadvertised"], ["agent.wait", true, "wait_advertised"],
+  ] as const)("records the exact resumed %s advertisement state without changing the stream", async (name, advertised, category) => {
+    const emit = vi.fn(), observe = await createObservation(emit), failure = new Error("private model stream failure")
+    expect(observe.arm(scope)).toBe(true)
+    const call: ModelEvent = { type: "tool_call_completed", callId: "private-call", name, arguments: { secret: "private-arguments" } }
+    const seen: ModelEvent[] = []
+    const originalFactory = vi.fn<ModelFactory>(() => ({ adapter: { async *stream() { yield call; throw failure } } }))
+    const exactState = { scope: { userId: scope.userId }, rootTaskId: scope.rootTaskId }
+    const createRuntime = async (_pool: unknown, options: RuntimeOptions): Promise<FixtureRuntime> => ({
+      execute: async ({ lease: scopedLease }) => {
+        const state = await options.stateLoader("pool", scopedLease)
+        await options.applicationFillPreparationLoader("pool", scopedLease)
+        const model = await options.modelRuntimeFactory?.({ userId: scope.userId, state })
+        if (!model) throw new Error("model_factory_missing")
+        const tools = advertised ? [{ name }] : [{ name: "agent.list" }]
+        for await (const event of model.adapter.stream({ tools })) seen.push(event)
+      },
+    })
+    const runtime = await observe.wrapRuntimeFactory(createRuntime, async () => exactState,
+      async () => ({ resumeOnly: true }))(
+      "pool", { modelRuntimeFactory: originalFactory },
+    )
+
+    await expect(runtime.execute({ lease })).rejects.toBe(failure)
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toBe(call)
+    expect(originalFactory).toHaveBeenCalledOnce()
+    expect(emit).toHaveBeenCalledOnce()
+    expect(emit).toHaveBeenCalledWith(`REVIEWED_MULTIPART_RUNTIME_OBSERVATION ${JSON.stringify({
+      phase: "model_step", outcome: "tool_call", category,
+    })}`)
+    expect(JSON.stringify(emit.mock.calls)).not.toContain("private-call")
+    expect(JSON.stringify(emit.mock.calls)).not.toContain("private-arguments")
+  })
+
+  it("does not observe an unbound Root or a non-resume Fill preparation", async () => {
+    for (const [rootTaskId, preparation] of [["other-root", { resumeOnly: true }],
+      [scope.rootTaskId, { available: true }]] as const) {
+      const emit = vi.fn(), observe = await createObservation(emit)
+      expect(observe.arm(scope)).toBe(true)
+      const runtime = await observe.wrapRuntimeFactory(async (_pool, options) => ({
+        execute: async ({ lease: scopedLease }) => {
+          const state = await options.stateLoader("pool", scopedLease)
+          await options.applicationFillPreparationLoader("pool", scopedLease)
+          const model = await options.modelRuntimeFactory?.({ userId: scope.userId, state })
+          if (!model) throw new Error("model_factory_missing")
+          for await (const _event of model.adapter.stream({ tools: [] })) { /* Drain without observing a foreign target. */ }
+        },
+      }), async () => ({ scope: { userId: scope.userId }, rootTaskId }), async () => preparation)(
+        "pool", { modelRuntimeFactory: () => ({ adapter: { async *stream() {
+          yield { type: "tool_call_completed", name: "agent.wait" }
+        } } }) },
+      )
+      await runtime.execute({ lease })
+      expect(emit).not.toHaveBeenCalled()
+    }
   })
 })

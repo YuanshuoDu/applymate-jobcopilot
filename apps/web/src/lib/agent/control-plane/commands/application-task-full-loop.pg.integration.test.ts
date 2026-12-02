@@ -2166,21 +2166,26 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
   const records = lines.filter(line => line.startsWith(MULTIPART_RUNTIME_OBSERVATION_PREFIX))
   if (records.length === 0) return { state: "missing" as const }
   if (records.length > 4) return { state: "ambiguous" as const }
-  const phases = ["state_loader", "fill_preparation_loader", "canonical_execute"], outcomes = ["threw", "returned_failure"]
+  const phases = ["state_loader", "fill_preparation_loader", "canonical_execute", "model_step"], outcomes = ["threw", "returned_failure", "tool_call"]
   const categories = ["unknown", "application_fill_binding_invalid", "application_fill_state_invalid",
     "application_fill_material_unavailable", "turn_not_owned", "turn_goal_missing", "turn_intent_invalid",
     "selected_job_preparation_invalid", "scheduled_automation_context_invalid", "cognitive_agenda_receipt_invalid",
     "cognitive_agenda_resume_fence_invalid", "lease_not_available", "lease_lost", "persistence_conflict",
     "database_foreign_key_conflict", "database_unique_conflict", "database_serialization_failure", "database_deadlock",
-    "database_lock_unavailable", "database_query_cancelled"]
+    "database_lock_unavailable", "database_query_cancelled", "plan_advertised", "plan_unadvertised",
+    "wait_advertised", "wait_unadvertised"]
   const observations: Array<{ phase: string; outcome: string; category: string }> = []
   for (const line of records) {
     try {
       const row = jsonRecord(JSON.parse(line.slice(MULTIPART_RUNTIME_OBSERVATION_PREFIX.length)))
+      const modelToolCategory = typeof row?.category === "string" && ["plan_advertised", "plan_unadvertised",
+        "wait_advertised", "wait_unadvertised"].includes(row.category)
       if (!row || Object.keys(row).sort().join(",") !== ["category", "outcome", "phase"].join(",")
         || typeof row.phase !== "string" || !phases.includes(row.phase)
         || typeof row.outcome !== "string" || !outcomes.includes(row.outcome)
-        || typeof row.category !== "string" || !categories.includes(row.category)) return { state: "invalid" as const }
+        || typeof row.category !== "string" || !categories.includes(row.category)
+        || (row.phase === "model_step") !== (row.outcome === "tool_call")
+        || (row.phase === "model_step") !== modelToolCategory) return { state: "invalid" as const }
       observations.push({ phase: row.phase, outcome: row.outcome, category: row.category })
     } catch { return { state: "invalid" as const } }
   }
@@ -2200,6 +2205,15 @@ describe("multipart runtime observation projection", () => {
       { phase: "fill_preparation_loader", outcome: "threw", category: "application_fill_state_invalid" },
     ] })
     expect(JSON.stringify(safe)).not.toContain(privateText)
+    const branch = multipartRuntimeObservationProjection([`REVIEWED_MULTIPART_RUNTIME_OBSERVATION ${JSON.stringify({
+      phase: "model_step", outcome: "tool_call", category: "wait_unadvertised",
+    })}`])
+    expect(branch).toEqual({ state: "observed", observations: [
+      { phase: "model_step", outcome: "tool_call", category: "wait_unadvertised" },
+    ] })
+    expect(multipartRuntimeObservationProjection([`REVIEWED_MULTIPART_RUNTIME_OBSERVATION ${JSON.stringify({
+      phase: "model_step", outcome: "tool_call", category: "agent.wait",
+    })}`])).toEqual({ state: "invalid" })
   })
 
   it("retains a matching diagnostic across later unrelated child output", () => {
