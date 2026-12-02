@@ -1,4 +1,6 @@
 import type pg from "pg"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
+import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, EXPLICIT_OBJECTIVE_HISTORY_ORIGIN } from "./root-task-history-origin.js"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { buildCanonicalRootTaskHistoryContext } from "../canonical-turn-root-task-history.js"
 import { createPgInputClaimStore } from "./input-claim-store.js"
@@ -49,7 +51,12 @@ const semanticsVersion = OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
 const certificate: RootTaskHistoryEligibleCoverageCertificate = {
   userId, semanticsVersion, sourceGeneration: "4", producerRevision: "6", verifierRevision: "12",
 }
+const explicitInput = { ...objective, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }
+const explicitVersion = EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+const explicitCertificate = { ...certificate, semanticsVersion: explicitVersion }
 const scopeKey = rootTaskHistoryEligibleScopeKey({ semanticsVersion, canonicalOrigin: '["user","none"]',
+  objectiveDigest: rootTaskHistoryObjectiveDigest(objective, objective)!, scheduledCriteria: null })
+const explicitScopeKey = rootTaskHistoryEligibleScopeKey({ semanticsVersion: explicitVersion, canonicalOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN,
   objectiveDigest: rootTaskHistoryObjectiveDigest(objective, objective)!, scheduledCriteria: null })
 
 function tuple(index: number, overrides: Partial<Tuple> = {}): Tuple {
@@ -98,6 +105,11 @@ function sameSessionPage(local: Tuple | undefined): readonly Row[] {
 type GraphRead = "missing-item" | "missing-snapshot" | "missing-state" | "evidence-error" | "owner-error" | "unprojectable" | "empty"
 
 type Options = {
+  explicit?: boolean
+  currentInput?: unknown
+  executionMode?: string
+  stamp?: (read: number) => { sourceGeneration: string; consentVersion: number; userId?: string } | undefined
+  revokeDuringHydration?: boolean
   tuples?: readonly Tuple[]
   local?: Tuple
   currentWitnessMissing?: boolean
@@ -116,12 +128,14 @@ type Options = {
 function fixture(options: Options = {}) {
   const first = tuple(0)
   const tuples = options.tuples ?? [first]
+  const windowCertificate = options.explicit ? explicitCertificate : certificate
+  const windowScope = options.explicit ? explicitScopeKey : scopeKey
   const calls: { sql: string; args: readonly unknown[] }[] = []
   const trace: string[] = []
   const events: Row[] = [], outboxes: Row[] = []
   const consent = { id: userId, agentTaskHistoryMemoryEnabled: true, agentTaskHistoryMemoryConsentVersion: 4 }
   const release = vi.fn()
-  let certificateReads = 0, sequence = 70, checkpoint = 12n
+  let certificateReads = 0, stampReads = 0, sequence = 70, checkpoint = 12n
   let startingPosition: { events: number; outboxes: number; sequence: number; checkpoint: bigint } | undefined
   function rollback() {
     if (!startingPosition) return
@@ -132,7 +146,8 @@ function fixture(options: Options = {}) {
     startingPosition = undefined
   }
   const project = (tuple: Tuple, index: number) => {
-    const row = richRow(tuple, "9007199254740993")
+    const row = richRow(tuple, "9007199254740993", options.explicit
+      ? { input: explicitInput, turnExecutionMode: "canonical_task_graph" } : {})
     return options.projection ? options.projection(row, index) : [row]
   }
   const reply = (rows: readonly Row[], command = "SELECT") => ({ rows, rowCount: rows.length, command })
@@ -180,6 +195,13 @@ function fixture(options: Options = {}) {
       expect(args[0]).toBe(userId)
       return reply(consent.agentTaskHistoryMemoryEnabled && args[1] === consent.agentTaskHistoryMemoryConsentVersion ? [{ id: userId }] : [])
     }
+    if (sql.includes('FROM "agent_root_history_eligible_source_generations"') && sql.includes('"consentVersion"')) {
+      trace.push("epoch-stamp")
+      expect(args).toEqual([userId, explicitVersion])
+      const stamp = options.stamp ? options.stamp(++stampReads) : { sourceGeneration: explicitCertificate.sourceGeneration, consentVersion: 4 }
+      return reply(stamp ? [{ userId: stamp.userId ?? userId, semanticsVersion: explicitVersion,
+        generation: stamp.sourceGeneration, consentVersion: stamp.consentVersion }] : [])
+    }
     if (sql.includes('FROM "agent_events"') && sql.includes('WHERE "idempotencyKey"=$1 OR "id"=$2')) {
       return reply(events.filter(row => row.idempotencyKey === args[0] || row.id === args[1]))
     }
@@ -221,7 +243,8 @@ function fixture(options: Options = {}) {
     }
     if (sql.startsWith('SELECT "id", "sessionId", "userId", "rootTaskId", "status", "source", "input"')) {
       return reply([{ id: currentTurn, userId, rootTaskId: input.rootTaskId, sessionId: currentSession,
-        status: "in_progress", source: "user", input: objective }])
+        status: "in_progress", source: "user", input: options.currentInput ?? (options.explicit ? explicitInput : objective),
+        executionMode: options.executionMode ?? (options.explicit ? "canonical_task_graph" : undefined) }])
     }
     if (sql.includes('AS "startEventCount"') && sql.startsWith('SELECT event."id"')) {
       return reply([{ id: "current-start", userId, sessionId: currentSession, turnId: currentTurn,
@@ -233,8 +256,8 @@ function fixture(options: Options = {}) {
       trace.push("directory")
       const previous = args.length === 5 ? -1 : tuples.findIndex(value => value.terminalEventId === args[6])
       const row = tuples[previous + 1]
-      return reply(row ? [{ ...row, semanticsVersion, scopeKey, terminalWitnessEventId: row.witnessEventId,
-        serverEncoding: "UTF8" }] : [])
+      return reply(row ? [{ ...row, semanticsVersion: windowCertificate.semanticsVersion, scopeKey: windowScope,
+        terminalWitnessEventId: row.witnessEventId, serverEncoding: "UTF8" }] : [])
     }
     if (sql.includes('AS "boundTerminalEventId"')) {
       trace.push("projection")
@@ -254,7 +277,7 @@ function fixture(options: Options = {}) {
   const client = { query, release } as unknown as pg.PoolClient
   mocks.certificate.mockImplementation(async () => {
     trace.push("certificate")
-    const result = options.cert ? options.cert(++certificateReads) : certificate
+    const result = options.cert ? options.cert(++certificateReads) : windowCertificate
     return result ? { status: "exact", certificate: result } : { status: "unavailable" }
   })
   mocks.eligibleSource.mockImplementation(async (_client, owner: { turnId: string; rootTaskId: string }) => {
@@ -263,7 +286,8 @@ function fixture(options: Options = {}) {
     const matched = tuples[index]
     if (!matched) return { status: "ineligible" }
     const { userId, sessionId, turnId, rootTaskId, xid8, terminalEventId, witnessEventId } = matched
-    const source = { userId, sessionId, turnId, rootTaskId, xid8, terminalEventId, witnessEventId, scopeKey, semanticsVersion }
+    const source = { userId, sessionId, turnId, rootTaskId, xid8, terminalEventId, witnessEventId,
+      scopeKey: windowScope, semanticsVersion: windowCertificate.semanticsVersion }
     return options.proof ? options.proof(source, index) : { status: "proved", source }
   })
   mocks.witness.mockImplementation(async (_client, boundary: { boundary: string }) => {
@@ -273,6 +297,7 @@ function fixture(options: Options = {}) {
   mocks.graph.mockImplementation(async (_client, scope: { sessionId: string; turnId: string }) => {
     const cross = scope.sessionId !== currentSession
     trace.push(cross ? "cross-graph" : "local-graph")
+    if (cross && options.revokeDuringHydration) consent.agentTaskHistoryMemoryEnabled = false
     const graphRead = cross ? options.crossGraph : undefined
     if (graphRead === "evidence-error") throw new Error("task_graph_snapshot_invalid")
     if (graphRead === "owner-error") throw new Error("task_graph_task_scope_invalid")
@@ -301,8 +326,8 @@ function fixture(options: Options = {}) {
   return {
     client, calls, trace, lock, release, consent, events, outboxes,
     read: async () => readRootTaskHistoryCertifiedCandidates(client, input, await lock()),
-    build: (optIn = true, gate = true) => buildCanonicalRootTaskHistoryContext({
-      ...input, reader: createPgDirectRootTaskHistoryStore(pool, optIn ? { certifiedObjectiveSnapshot: true } : undefined),
+    build: (optIn: boolean | "certified-explicit" = true, gate = true) => buildCanonicalRootTaskHistoryContext({
+      ...input, reader: createPgDirectRootTaskHistoryStore(pool, optIn ? { certifiedObjectiveSnapshot: optIn } : undefined),
       base: new StepContextBuilder(createPgInputClaimStore(pool, scope)),
       pool, scope, request, snapshot, crossSessionRootTaskHistoryEnabled: gate,
     }),
@@ -325,7 +350,7 @@ describe("certified root history candidate materialization", () => {
       terminalSequence: index === 0 ? 30n : 9007199254740993n,
     })) })
     expect(mocks.eligibleSource).toHaveBeenCalledExactlyOnceWith(fixtureDb.client,
-      { userId, sessionId: prior.sessionId, turnId: prior.turnId, rootTaskId: prior.rootTaskId }, lock)
+      { userId, sessionId: prior.sessionId, turnId: prior.turnId, rootTaskId: prior.rootTaskId }, lock, semanticsVersion)
     expect(mocks.certificate.mock.calls).toEqual(Array.from({ length: 3 }, () => [fixtureDb.client, { userId, semanticsVersion }, lock]))
     expect(fixtureDb.trace).toEqual(["same-session", "certificate", "directory", "directory", "certificate",
       "source-proof", "projection", "certificate"])
@@ -472,6 +497,138 @@ function history(context: StepContext) {
 function objectiveEvents(db: ReturnType<typeof fixture>): Row[] {
   return db.events.filter(event => event.type === ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE)
 }
+
+describe("canonical context with a private explicit Objective reader", () => {
+  const mode = "certified-explicit"
+  const stamp = { sourceGeneration: explicitCertificate.sourceGeneration, consentVersion: 4 }
+
+  it("uses v3 from the real canonical snapshot callback and replays the immutable v2 event", async () => {
+    let current = true
+    const db = fixture({ explicit: true, local, stamp: () => current ? stamp : undefined,
+      cert: () => current ? explicitCertificate : undefined })
+    const cold = await db.build(mode)
+    expect(history(cold)?.turns.map(turn => turn.nodes[0]?.status)).toEqual(["completed", "failed"])
+    expect(cold.blocks.find(block => block.id === "observation:root-task-history")?.trust).toBe("external_untrusted")
+    const [captured] = objectiveEvents(db)
+    expect(captured?.payload).toMatchObject({ userId, sessionId: currentSession, consentVersion: 4,
+      canonicalOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN, intentKind: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind,
+      intentVersion: 1, startWitnessXid8: startXid8,
+      outcomes: [expect.objectContaining({ sourceTurnId: "turn-0", terminalXid8: "300" })] })
+    expect(captured?.idempotencyKey).toMatch(/:v2$/)
+    expect(captured?.payload).not.toHaveProperty("sourceGeneration")
+    expect(cold.canonicalJson).not.toContain("forged")
+    const firstSeek = db.calls.find(call => call.sql.includes('FROM "agent_root_history_eligible_candidates" AS candidate'))
+    expect(firstSeek?.args).toEqual([userId, explicitVersion, stamp.sourceGeneration, explicitScopeKey, startXid8])
+    expect(mocks.eligibleSource).toHaveBeenCalledExactlyOnceWith(db.client,
+      { userId, sessionId: "prior-session", turnId: "turn-0", rootTaskId: "root-0" }, expect.anything(), explicitVersion)
+    expect(db.trace.filter(label => ["live-consent", "epoch-stamp", "directory", "cross-graph"].includes(label))).toEqual([
+      "live-consent", "epoch-stamp", "directory", "directory", "epoch-stamp", "cross-graph", "epoch-stamp", "live-consent",
+    ])
+
+    current = false
+    db.consent.agentTaskHistoryMemoryEnabled = false
+    db.trace.length = 0
+    expect((await db.build(mode)).canonicalJson).toBe(cold.canonicalJson)
+    expect(db.trace).toEqual(["same-session", "local-graph"])
+    expect(objectiveEvents(db)).toEqual([captured])
+  })
+
+  it.each([
+    { name: "no stamp", options: { stamp: () => undefined } },
+    { name: "a different epoch", options: { stamp: () => ({ ...stamp, consentVersion: 3 }) } },
+    { name: "a foreign stamp owner", options: { stamp: () => ({ ...stamp, userId: "foreign" }) } },
+    { name: "a different generation", options: { stamp: () => ({ ...stamp, sourceGeneration: "3" }) } },
+    { name: "an older-domain certificate", options: { cert: () => certificate } },
+    { name: "a foreign certificate", options: { cert: () => ({ ...explicitCertificate, userId: "foreign" }) } },
+  ] satisfies Array<{ name: string; options: Options }>)("leaves cold history unavailable before any seek with $name", async ({ options }) => {
+    const db = fixture({ explicit: true, local, stamp: () => stamp, ...options })
+    expect(history(await db.build(mode))?.turns.map(turn => turn.nodes[0]?.status)).toEqual(["failed"])
+    expect(db.trace).not.toContain("directory")
+    expect(objectiveEvents(db)).toEqual([])
+  })
+
+  it.each([
+    { name: "a foreign indexed position", options: { tuples: [tuple(0, { userId: "foreign" })] } },
+    { name: "a position at the current start", options: { tuples: [tuple(0, { xid8: startXid8 })] } },
+    { name: "a missing rich candidate row", options: { projection: () => [] } },
+    { name: "a source with an incompatible execution mode", options: { projection: (row: Row) => [{ ...row, turnExecutionMode: "legacy" }] } },
+    { name: "a missing source graph", options: { crossGraph: "missing-state" } },
+    { name: "a changed stamp across hydration", options: { stamp: (n: number) => n < 3 ? stamp : undefined } },
+    { name: "a changed live User epoch across hydration", options: { revokeDuringHydration: true } },
+  ] satisfies Array<{ name: string; options: Options }>)("keeps local history when v3 sees $name", async ({ options }) => {
+    const db = fixture({ explicit: true, local, stamp: () => stamp, ...options })
+    expect(history(await db.build(mode))?.turns.map(turn => turn.nodes[0]?.status)).toEqual(["failed"])
+    expect(db.trace).toContain("directory")
+    expect(objectiveEvents(db)).toEqual([])
+  })
+
+  it("compares the live epoch with the Session pin before probing v3 coverage", async () => {
+    let available = false
+    const db = fixture({ explicit: true, stamp: () => available ? stamp : undefined })
+    await db.build(mode)
+    expect(objectiveEvents(db)).toEqual([])
+    db.consent.agentTaskHistoryMemoryConsentVersion = 5
+    available = true
+    db.trace.length = 0
+    await db.build(mode)
+    expect(db.trace).toContain("live-consent")
+    expect(db.trace).not.toContain("epoch-stamp")
+    expect(db.trace).not.toContain("directory")
+    expect(objectiveEvents(db)).toEqual([])
+  })
+
+  it("preserves the independent v3 raw, candidate and source graph limits", async () => {
+    const db = fixture({ explicit: true, tuples: Array.from({ length: 129 }, (_, index) => tuple(index)), stamp: () => stamp })
+    await db.build(mode)
+    expect(db.trace.filter(label => label === "directory")).toHaveLength(128)
+    expect(mocks.eligibleSource).toHaveBeenCalledTimes(64)
+    expect(db.trace.filter(label => label === "cross-graph")).toHaveLength(8)
+    expect(objectiveEvents(db)).toHaveLength(1)
+  })
+
+  it("captures a proved empty v3 window but keeps an unavailable window retryable", async () => {
+    let ready = false
+    const db = fixture({ tuples: [], explicit: true, stamp: () => ready ? stamp : undefined })
+    await db.build(mode)
+    expect(objectiveEvents(db)).toEqual([])
+    ready = true
+    await db.build(mode)
+    expect(objectiveEvents(db)).toHaveLength(1)
+    expect(objectiveEvents(db)[0]?.payload).toMatchObject({ canonicalOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN, outcomes: [] })
+  })
+
+  it.each([
+    { currentInput: { ...explicitInput, input: { intent: explicitInput.intent } } },
+    { currentInput: { ...explicitInput, selectedJobPreparation: { jobId: "excluded" } } },
+    { executionMode: "legacy" },
+    { currentWitnessMissing: true },
+  ] satisfies Options[])("rejects unsupported current provenance before cold lookup", async options => {
+    const db = fixture({ explicit: true, stamp: () => stamp, ...options })
+    await db.build(mode)
+    expect(db.trace).not.toContain("epoch-stamp")
+    expect(db.trace).not.toContain("legacy-directory")
+    expect(objectiveEvents(db)).toEqual([])
+  })
+
+  it("keeps an explicit Objective out of ordinary cold readers including the direct load path", async () => {
+    const db = fixture({ explicit: true, cert: () => certificate, stamp: () => stamp })
+    await db.build(false)
+    await db.build(true)
+    const reader = createPgDirectRootTaskHistoryStore({ connect: async () => db.client })
+    await reader.loadWithClient(db.client, { ...input, explicitObjectiveHistoryEnabled: true })
+    expect(db.trace).not.toContain("legacy-directory")
+    expect(db.trace).not.toContain("directory")
+    expect(mocks.certificate).not.toHaveBeenCalled()
+    expect(objectiveEvents(db)).toEqual([])
+  })
+
+  it("keeps ordinary origins in the v2 certified domain when the private explicit mode is enabled", async () => {
+    const db = fixture({ local })
+    expect(history(await db.build(mode))?.historical).toBe(true)
+    expect(db.trace).not.toContain("epoch-stamp")
+    expect(db.calls.find(call => call.sql.includes('FROM "agent_root_history_eligible_candidates" AS candidate'))?.args[1]).toBe(semanticsVersion)
+  })
+})
 
 describe("canonical context with a private certified Objective reader", () => {
   it("captures from exact owned evidence and replays the same v2 snapshot without cross-Session reads", async () => {
