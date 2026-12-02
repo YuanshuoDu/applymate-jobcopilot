@@ -248,7 +248,6 @@ async function startSite() {
     }
   })
 }
-
 async function runUnroutedReviewedPostProbe() {
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-") || process.platform !== "linux" || process.env.CI !== "true"
@@ -277,7 +276,6 @@ async function runUnroutedReviewedPostProbe() {
   } finally { await closeAllSlots() }
   say("REVIEWED_BROWSER_NATIVE_POST_DENIED")
 }
-
 async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false } = {}) {
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
@@ -429,7 +427,6 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
     loadApplyResultsPool: async () => (await import("../db/apply-results.ts")).getPool(),
   })
 }
-
 if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()
 else if (mode === "reviewed-submit-worker") await startWorker({ reviewedSubmit: true })
@@ -443,4 +440,7 @@ else if (mode === "workbench-submit-recovery-publisher") {
 else if (mode === "reviewed-browser-probe") {
   try { await runUnroutedReviewedPostProbe() }
   catch { process.stderr.write("REVIEWED_BROWSER_CONTAINMENT_PROBE_FAILED\n"); process.exitCode = 1 }
+} else if (mode === "parked-settled-fill-worker") {
+  const { runParkedSettledFillWorker } = await import("./application-task-full-loop.parked-settled-fill.fixture-support.mjs")
+  await runParkedSettledFillWorker({ env: process.env, input: process.stdin, report: say })
 } else throw new Error("fixture_mode_invalid")
