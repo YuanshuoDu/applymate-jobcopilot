@@ -25,6 +25,7 @@ const intent: SubmitOutboxIntent = {
 let terminalProofRows: Array<{ data: unknown }> = []
 let failTerminalProofInsert = false
 let taskState = { status: "filling", checkpoint: "browser_active" as string | null }
+let successState = false
 
 function makeJob(state: string, options: { id?: string; data?: unknown; attemptsMade?: number; attempts?: number } = {}) {
   return {
@@ -58,9 +59,18 @@ beforeEach(() => {
   terminalProofRows = []
   failTerminalProofInsert = false
   taskState = { status: "filling", checkpoint: "browser_active" }
+  successState = false
   mockProofQuery.mockReset().mockImplementation(async (sql: unknown, values?: unknown[]) => {
     const query = String(sql)
-    if (query.includes('FROM "application_tasks"')) return { rows: [{ id: intent.applicationTaskId, ...taskState }], rowCount: 1 }
+    if (query.includes('FROM "application_tasks"')) return { rows: [{ id: intent.applicationTaskId, workerTaskId: intent.workerTaskId, ...taskState }], rowCount: 1 }
+    if (query.includes('FROM "Job"')) return { rows: successState ? [{ status: "applied", workflowState: "submitted", appliedAt: new Date() }] : [], rowCount: successState ? 1 : 0 }
+    if (query.includes('FROM "submission_attempt"')) return { rows: successState ? [{ id: "attempt-a", userId: identity.userId, jobId: identity.jobId,
+      receiptId: identity.receiptId, constraintHash: identity.constraintHash, artifactHash: "a".repeat(64), state: "submitted",
+      responseRef: `application:${identity.applicationTaskId}`, errorCode: null }] : [], rowCount: successState ? 1 : 0 }
+    if (query.includes('FROM "agent_approvals"')) return { rows: successState ? [{ id: identity.receiptId, userId: identity.userId, sessionId: identity.sessionId,
+      turnId: identity.fillTurnId, taskId: identity.applicationTaskId, jobId: identity.jobId, type: "submit_application",
+      toolCallId: `application-submit:${identity.applicationTaskId}`, status: "consumed", scopeHash: identity.constraintHash,
+      resourceHash: "a".repeat(64), consumedAt: new Date(), payload: { applicationTaskId: identity.applicationTaskId, jobId: identity.jobId } }] : [], rowCount: successState ? 1 : 0 }
     if (query.includes('FROM "application_task_events"')) return { rows: terminalProofRows, rowCount: terminalProofRows.length }
     if (query.includes('INSERT INTO "application_task_events"') && query.includes("submission_terminal_observed")) {
       if (failTerminalProofInsert) { failTerminalProofInsert = false; throw new Error("injected terminal proof write failure") }
@@ -108,6 +118,14 @@ describe("claimed submit terminal recovery", () => {
     await reconcileTerminalSubmitJob({} as Pool, queue, job as never)
 
     expect(mockReconcile).not.toHaveBeenCalled()
+  })
+
+  it("does not manufacture callback evidence when terminal counters are missing", async () => {
+    const { queue } = makeQueue()
+    const callback = { id: intent.workerTaskId, data: intent.submitPayload, opts: { attempts: 3 } }
+    await reconcileTerminalSubmitJob({} as Pool, queue, callback as never, "completed")
+    expect(mockReconcile).not.toHaveBeenCalled()
+    expect(terminalProofRows).toHaveLength(0)
   })
 
   it("does not recover a missing job without persisted terminal proof", async () => {
@@ -168,16 +186,66 @@ describe("claimed submit terminal recovery", () => {
     expect(job.remove).toHaveBeenCalledOnce()
   })
 
-  it("cleans a matching terminal delivery after the exact task has a durable final outcome", async () => {
+  it("writes the exact successful observation before cleaning a submitted task", async () => {
     taskState = { status: "submitted", checkpoint: "submission_verified" }
+    successState = true
     const job = makeJob("completed")
     const { queue } = makeQueue({ job })
 
     await expect(reconcileTerminalSubmitJob({} as Pool, queue, job as never, "completed")).resolves.toBeUndefined()
 
     expect(job.remove).toHaveBeenCalledOnce()
-    expect(terminalProofRows).toHaveLength(0)
+    expect(terminalProofRows).toHaveLength(1)
+    expect(terminalProofRows[0]?.data).toMatchObject({ ...identity, workerTaskId: intent.workerTaskId,
+      terminalState: "completed", attemptsMade: 3, attempts: 3 })
     expect(queue.add).not.toHaveBeenCalled()
+  })
+
+  it("does not clean a completed job when the submitted outcome is not fully bound", async () => {
+    taskState = { status: "submitted", checkpoint: "submission_verified" }
+    const job = makeJob("completed")
+    const { queue } = makeQueue({ job })
+
+    await reconcileTerminalSubmitJob({} as Pool, queue, job as never, "completed")
+
+    expect(job.remove).not.toHaveBeenCalled()
+    expect(terminalProofRows).toHaveLength(0)
+  })
+
+  it("rejects a failed or counter-mismatched delivery for a submitted outcome", async () => {
+    taskState = { status: "submitted", checkpoint: "submission_verified" }
+    successState = true
+    const failed = makeJob("failed", { attemptsMade: 3, attempts: 3 })
+    const failedQueue = makeQueue({ job: failed })
+    await reconcileTerminalSubmitJob({} as Pool, failedQueue.queue, failed as never, "failed")
+    expect(failed.remove).not.toHaveBeenCalled()
+    expect(terminalProofRows).toHaveLength(0)
+
+    const wrongType = makeJob("failed", { attemptsMade: 3, attempts: 3 })
+    const wrongTypeQueue = makeQueue({ job: wrongType })
+    await reconcileTerminalSubmitJob({} as Pool, wrongTypeQueue.queue, wrongType as never, "completed")
+    expect(wrongType.remove).not.toHaveBeenCalled()
+    expect(terminalProofRows).toHaveLength(0)
+
+    const completed = makeJob("completed", { attemptsMade: 3, attempts: 3 })
+    const completedQueue = makeQueue({ job: completed })
+    await reconcileTerminalSubmitJob({} as Pool, completedQueue.queue,
+      { id: intent.workerTaskId, data: intent.submitPayload, attemptsMade: 2, opts: { attempts: 3 } } as never, "completed")
+    expect(completed.remove).not.toHaveBeenCalled()
+    expect(terminalProofRows).toHaveLength(0)
+  })
+
+  it("rejects callback fallback when a retained terminal delivery rereads as mismatched", async () => {
+    taskState = { status: "submitted", checkpoint: "submission_verified" }
+    successState = true
+    const job = makeJob("completed")
+    const replacement = makeJob("completed", { data: { ...intent.submitPayload, applyUrl: "https://other.example/apply" } })
+    const { queue } = makeQueue({ job })
+    vi.spyOn(queue, "getJob").mockResolvedValueOnce(job as never).mockResolvedValueOnce(job as never).mockResolvedValueOnce(replacement as never)
+
+    await expect(reconcileClaimedTerminalSubmit({} as Pool, queue, intent)).resolves.toBe("unchanged")
+    expect(terminalProofRows).toHaveLength(0)
+    expect(job.remove).not.toHaveBeenCalled()
   })
 
   it("persists only a final failed callback as terminal evidence", async () => {
