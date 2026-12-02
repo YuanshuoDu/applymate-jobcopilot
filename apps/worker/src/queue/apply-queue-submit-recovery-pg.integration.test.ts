@@ -3,13 +3,18 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { Pool as PgPool, type Pool, type PoolClient } from "pg"
 import { Queue, Worker } from "bullmq"
 import { Redis } from "ioredis"
-import type { ApplyTaskSubmitPayload } from "@jobcopilot/shared"
+import {
+  REVIEWED_APPLICATION_FILL_BROWSER_START_SCHEMA, REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, type ApplyTaskSubmitPayload,
+} from "@jobcopilot/shared"
 
 import { markSubmissionRequestStarted } from "../db/application-task-state.js"
 import { claimUnattendedSubmission, reconcileClaimedSubmissionUncertain } from "../db/submission-guard.js"
 import { APPLICATION_SUBMIT_OUTBOX_TOPIC, drainApplicationSubmitOutbox } from "./application-submit-outbox.js"
+import { prepareApplicationSubmitOutboxOwnerScope } from "./application-submit-outbox-owner-scope.js"
 import { reconcileClaimedTerminalSubmit, reconcileTerminalSubmitJob, type SubmitOutboxIntent, type SubmitOutboxQueue } from "./application-submit-outbox-terminal-recovery.js"
 import { recordSubmissionExecutionSettled, withExactAttemptFence, type ApplicationSubmitIdentity, type ExactAttemptFenceResult } from "./application-submit-fence.js"
+import { settledFillResumeAttachment } from "./application-submit-settled-resume-attachment.js"
+import { parseSettledApprovedFillResumeOutboxRow, SETTLED_APPROVED_FILL_RESUME_TOPIC } from "./settled-approved-fill-resume-outbox.js"
 
 function disposableTestUrl(): string | null {
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
@@ -213,15 +218,49 @@ async function prepareOutboxedSubmit(label: string) {
   return { identity, submitPayload, outboxId: outbox.id }
 }
 
-async function persistSuccessfulSubmitOutcome(identity: Scenario): Promise<void> {
-  await pool.query(`UPDATE "agent_approvals" SET "status" = 'consumed', "resourceHash" = $2, "consumedAt" = NOW()
+async function consumeFixtureApproval(identity: Scenario) {
+  return pool.query(`UPDATE "agent_approvals" SET "status" = 'consumed', "resourceHash" = $2, "consumedAt" = NOW()
     WHERE "id" = $1 AND "status" = 'approved'`, [identity.approvalId, "a".repeat(64)])
+}
+
+async function persistSuccessfulSubmitOutcome(identity: Scenario): Promise<void> {
+  await consumeFixtureApproval(identity)
   await pool.query(`UPDATE "submission_attempt" SET "state" = 'submitted', "responseRef" = $2, "errorCode" = NULL, "updatedAt" = NOW()
     WHERE "receiptId" = $1 AND "state" = 'reserved'`, [identity.approvalId, `application:${identity.applicationTaskId}`])
   await pool.query(`UPDATE "Job" SET "status" = 'applied', "workflowState" = 'submitted', "appliedAt" = NOW()
     WHERE "id" = $1 AND "userId" = $2`, [identity.jobId, identity.userId])
-  await pool.query(`UPDATE "application_tasks" SET "status" = 'submitted', "checkpoint" = 'submission_verified'
+  await pool.query(`UPDATE "application_tasks" SET "status" = 'submitted', "checkpoint" = 'submission_verified', "completedAt" = NOW()
     WHERE "id" = $1 AND "workerTaskId" = $2`, [identity.applicationTaskId, identity.workerTaskId])
+}
+
+async function prepareParkedReviewedSubmit(label: string) {
+  const prepared = await prepareOutboxedSubmit(label)
+  const { identity, submitPayload } = prepared
+  const rootTaskId = `root-${identity.executionId}`, sourceTurnId = `source-${identity.executionId}`
+  const turnInput = { reviewedApplicationMaterialSource: { schemaVersion: REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, sourceTurnId } }
+  const materialHash = `sha256:${"f".repeat(64)}`
+  const browserStart = {
+    schemaVersion: REVIEWED_APPLICATION_FILL_BROWSER_START_SCHEMA, applicationTaskId: identity.applicationTaskId,
+    userId: identity.userId, jobId: identity.jobId, sessionId: identity.sessionId, fillTurnId: identity.fillTurnId,
+    fillerTaskId: identity.childTaskId, attemptCount: 1, leaseOwner: "fixture-retired-filler",
+    leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(), sourceTurnId, rootTaskId: `source-root-${identity.executionId}`,
+    graphRevision: 1, writerTaskId: "fixture-writer", reviewerTaskId: "fixture-reviewer", reviewerToolCallId: "fixture-review",
+    artifactId: "fixture-artifact", version: 1, reviewHash: materialHash, contentHash: materialHash, sourceDigest: materialHash,
+  }
+  await inTransaction(`${appPrefix}_parked_submit_seed`, async client => {
+    await client.query(`UPDATE "agent_turns" SET "rootTaskId" = $2, "source" = 'user', "executionMode" = 'canonical_task_graph',
+      "status" = 'waiting_for_approval', "input" = $3::jsonb WHERE "id" = $1`, [identity.fillTurnId, rootTaskId, turnInput])
+    await client.query(`INSERT INTO "sub_agent_tasks" ("id","rootTaskId","sessionId","turnId","role","taskType","status","depth","attemptCount")
+      VALUES ($1,$1,$2,$3,'orchestrator','root','waiting',0,1)`, [rootTaskId, identity.sessionId, identity.fillTurnId])
+    await client.query(`UPDATE "sub_agent_tasks" SET "rootTaskId" = $2, "parentTaskId" = $2, "depth" = 1, "attemptCount" = 1,
+      "completedAt" = NOW() WHERE "id" = $1`, [identity.childTaskId, rootTaskId])
+    await client.query(`UPDATE "Job" SET "url" = $2 WHERE "id" = $1`, [identity.jobId, submitPayload.applyUrl])
+    await client.query(`UPDATE "agent_approvals" SET "decidedAt" = NOW() WHERE "id" = $1`, [identity.approvalId])
+    await client.query(`INSERT INTO "application_task_events" ("id","taskId","type","actor","body","data")
+      VALUES ($1,$2,'reviewed_application_fill_browser_started','worker','Reviewed application material bound to browser-start attempt.',$3::jsonb)`,
+    [`browser-start-${identity.executionId}`, identity.applicationTaskId, browserStart])
+  })
+  return { ...prepared, rootTaskId }
 }
 
 async function effectCount(identity: ApplicationSubmitIdentity): Promise<number> {
@@ -269,17 +308,21 @@ describeWithPostgres("application submit recovery fence commit orders on disposa
         "id" text PRIMARY KEY, "userId" text NOT NULL, "status" text NOT NULL DEFAULT 'running',
         "completedAt" timestamptz, "updatedAt" timestamptz
       )`)
-      await client.query(`CREATE TABLE "agent_turns" ("id" text PRIMARY KEY, "sessionId" text NOT NULL, "userId" text NOT NULL)`)
+      await client.query(`CREATE TABLE "agent_turns" ("id" text PRIMARY KEY, "sessionId" text NOT NULL, "userId" text NOT NULL,
+        "rootTaskId" text, "source" text, "executionMode" text, "status" text, "input" jsonb, "completedAt" timestamptz, "finalResponse" text
+      )`)
       await client.query(`CREATE TABLE "sub_agent_tasks" (
         "id" text PRIMARY KEY, "sessionId" text NOT NULL, "turnId" text NOT NULL, "role" text NOT NULL,
         "taskType" text NOT NULL, "status" text NOT NULL, "leaseOwner" text, "leaseExpiresAt" timestamptz,
-        "interruptRequestedAt" timestamptz, "absoluteDeadlineAt" TIMESTAMP(3), "leaseSegmentStartedAt" TIMESTAMP(3)
+        "interruptRequestedAt" timestamptz, "absoluteDeadlineAt" TIMESTAMP(3), "leaseSegmentStartedAt" TIMESTAMP(3),
+        "rootTaskId" text, "parentTaskId" text, "depth" integer, "attemptCount" integer,
+        "completedAt" timestamptz, "closedAt" timestamptz, "nextAttemptAt" timestamptz, "failureReason" text
       )`)
       await client.query(`CREATE TABLE "application_tasks" (
         "id" text PRIMARY KEY, "userId" text NOT NULL, "jobId" text NOT NULL, "sessionId" text NOT NULL,
         "fillTurnId" text, "fillTurnSessionId" text, "fillTurnUserId" text,
         "status" text NOT NULL DEFAULT 'filling', "checkpoint" text NOT NULL DEFAULT 'submission_request_started', "workerTaskId" text, "error" text,
-        "updatedAt" TIMESTAMP(3) NOT NULL
+        "updatedAt" TIMESTAMP(3) NOT NULL, "completedAt" timestamptz, "question" jsonb
       )`)
       await client.query(`CREATE TABLE "application_task_events" (
         "id" text PRIMARY KEY, "taskId" text NOT NULL, "type" text NOT NULL, "actor" text NOT NULL,
@@ -288,14 +331,14 @@ describeWithPostgres("application submit recovery fence commit orders on disposa
       await client.query(`CREATE TABLE "Job" (
         "id" text PRIMARY KEY, "userId" text NOT NULL, "status" text NOT NULL DEFAULT 'saved',
         "workflowState" text NOT NULL DEFAULT 'ready_to_apply', "appliedAt" timestamptz,
-        "updatedAt" timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
+        "updatedAt" timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP, "url" text
       )`)
       await client.query(`CREATE TABLE "User" ("id" text PRIMARY KEY, "accountStatus" text NOT NULL)`)
       await client.query(`CREATE TABLE "agent_approvals" (
         "id" text PRIMARY KEY, "userId" text NOT NULL, "sessionId" text NOT NULL, "turnId" text NOT NULL,
         "taskId" text NOT NULL, "jobId" text NOT NULL, "type" text NOT NULL, "toolCallId" text NOT NULL,
         "status" text NOT NULL, "scopeHash" text NOT NULL, "resourceHash" text, "consumedAt" timestamptz,
-        "expiresAt" timestamptz NOT NULL, "payload" jsonb NOT NULL
+        "expiresAt" timestamptz NOT NULL, "payload" jsonb NOT NULL, "decidedAt" timestamptz
       )`)
       await client.query(`CREATE FUNCTION "${schema}"."pause_submit_claim"() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN PERFORM pg_advisory_xact_lock(845, 84510); RETURN NEW; END $$`)
@@ -312,8 +355,10 @@ describeWithPostgres("application submit recovery fence commit orders on disposa
       )`)
       await client.query(`CREATE TABLE "agent_outbox" (
         "id" text PRIMARY KEY, "topic" text NOT NULL, "aggregateId" text NOT NULL, "idempotencyKey" text NOT NULL UNIQUE,
-        "payload" jsonb NOT NULL, "attemptCount" integer NOT NULL DEFAULT 0, "publishedAt" timestamptz, "lastError" text
+        "payload" jsonb NOT NULL, "attemptCount" integer NOT NULL DEFAULT 0, "publishedAt" timestamptz, "lastError" text,
+        "createdAt" timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
       )`)
+      await client.query(`CREATE TABLE "agent_events" ("sessionId" text NOT NULL, "turnId" text NOT NULL, "type" text NOT NULL)`)
     } finally { client.release() }
   })
 
@@ -703,6 +748,166 @@ describeWithPostgres("application submit recovery fence commit orders on disposa
       }
     }
   }, 30_000)
+
+  describe.skipIf(!redisUrl)("private parked Fill acknowledgement recovery", () => {
+    const role = `${schema}_publisher`, publisherNames = [`${appPrefix}_settled_ack_a`, `${appPrefix}_settled_ack_b`]
+    let roleCreated = false
+    let publishers: Pool[] = []
+
+    beforeAll(async () => {
+      await pool.query(`CREATE ROLE "${role}" NOLOGIN NOSUPERUSER NOINHERIT NOBYPASSRLS`)
+      roleCreated = true
+      await pool.query(`
+        GRANT USAGE ON SCHEMA "${schema}" TO "${role}";
+        ALTER TABLE "agent_sessions" ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE "agent_outbox" ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY fixture_session_owner ON "agent_sessions" TO "${role}"
+          USING ("userId" = current_setting('app.user_id', true));
+        CREATE POLICY fixture_outbox_owner ON "agent_outbox" TO "${role}" USING (EXISTS
+          (SELECT 1 FROM "agent_sessions" AS session WHERE session."id" = "agent_outbox"."aggregateId"));
+        GRANT SELECT, UPDATE ON "agent_sessions", "agent_turns", "sub_agent_tasks", "application_tasks",
+          "Job", "agent_approvals", "submission_attempt" TO "${role}";
+        GRANT SELECT ON "agent_events", "User" TO "${role}";
+        GRANT SELECT, INSERT, UPDATE ON "application_task_events" TO "${role}";
+        GRANT SELECT, INSERT ON "agent_outbox" TO "${role}";
+        GRANT UPDATE ("publishedAt", "lastError", "attemptCount") ON "agent_outbox" TO "${role}";
+      `)
+      publishers = publisherNames.map(application_name => new PgPool({
+        connectionString: databaseUrl!, options: `-c search_path=${schema} -c role=${role}`,
+        application_name, max: 1, statement_timeout: 8_000,
+      }))
+    })
+
+    afterAll(async () => {
+      await Promise.all(publishers.map(publisher => publisher.end()))
+      if (roleCreated) await pool.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`)
+    })
+
+    it.each(["retained", "pruned"] as const)("repairs the original pending dispatch after the exact %s job completes", async delivery => {
+      const { identity, submitPayload, outboxId, rootTaskId } = await prepareParkedReviewedSubmit(`settled-ack-${delivery}`)
+      const scopes = await Promise.all(publishers.map(publisher => prepareApplicationSubmitOutboxOwnerScope(publisher, [identity.userId])))
+      const queueName = `parked-submit-${appPrefix}-${delivery}`
+      const queueRedis = testRedis!.duplicate(), workerRedis = testRedis!.duplicate()
+      const queue = new Queue<ApplyTaskSubmitPayload>(queueName, { connection: queueRedis })
+      const publisherQueue = queue as unknown as SubmitOutboxQueue
+      const drain = (index = 0) => drainApplicationSubmitOutbox(publishers[index]!, publisherQueue, 25, scopes[index])
+      const readDispatch = async () => (await pool.query(`SELECT "publishedAt", "attemptCount", "lastError"
+        FROM "agent_outbox" WHERE "id" = $1`, [outboxId])).rows[0]
+      const readResume = () => pool.query(`SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload" FROM "agent_outbox"
+        WHERE "topic" = $1 AND "aggregateId" = $2`, [SETTLED_APPROVED_FILL_RESUME_TOPIC, identity.sessionId])
+      const readObservations = async () => (await submitRecoverySnapshot(identity)).events
+        .filter(event => event.type === "submission_terminal_observed")
+      let worker: Worker<ApplyTaskSubmitPayload, void> | undefined
+      try {
+        await queue.waitUntilReady()
+        await pool.query(`CREATE FUNCTION "fail_parked_ack"() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN RAISE EXCEPTION 'injected parked dispatch acknowledgement failure'; END; $$;
+          CREATE TRIGGER "fail_parked_ack" BEFORE UPDATE OF "publishedAt" ON "agent_outbox" FOR EACH ROW
+          WHEN (OLD."id" = '${outboxId}' AND OLD."publishedAt" IS NULL AND NEW."publishedAt" IS NOT NULL)
+          EXECUTE FUNCTION "fail_parked_ack"()`)
+        try {
+          await expect(drain()).rejects.toThrow("injected parked dispatch acknowledgement failure")
+        } finally {
+          await pool.query(`DROP TRIGGER "fail_parked_ack" ON "agent_outbox"; DROP FUNCTION "fail_parked_ack"()`)
+        }
+        const unacknowledged = await readDispatch()
+        expect(unacknowledged).toEqual({ publishedAt: null, attemptCount: 1, lastError: "queue_delivery_or_ack_failed" })
+        expect(await (await queue.getJob(identity.workerTaskId))?.getState()).toBe("waiting")
+
+        const complete = deferred()
+        let workerFailed = false
+        worker = new Worker<ApplyTaskSubmitPayload, void>(queueName, async job => {
+          expect(job.id).toBe(identity.workerTaskId)
+          expect(job.data).toEqual(submitPayload)
+          await expect(claimUnattendedSubmission(pool, identity, identity.workerTaskId)).resolves.toBe("claimed")
+          expect((await consumeFixtureApproval(identity)).rowCount).toBe(1)
+          const started = await inTransaction(`${appPrefix}_parked_submit_start`, client => withExactAttemptFence(client, identity, () =>
+            markSubmissionRequestStarted(client, { ...identity, turnId: identity.fillTurnId })))
+          expect(started).toEqual({ kind: "current", value: "started" })
+          await persistSuccessfulSubmitOutcome(identity)
+          await expect(recordSubmissionExecutionSettled(pool, identity)).resolves.toBe(true)
+        }, { connection: workerRedis, concurrency: 1 })
+        worker.on("completed", () => complete.resolve())
+        worker.on("failed", () => { workerFailed = true; complete.resolve() })
+        await worker.waitUntilReady()
+        await waitForSignal(complete.promise, "Parked submit fixture did not reach a terminal delivery")
+        expect(workerFailed).toBe(false)
+        await worker.close()
+        worker = undefined
+        const completed = await queue.getJob(identity.workerTaskId)
+        expect(await completed?.getState()).toBe("completed")
+        expect(completed?.attemptsMade).toBe(1)
+        expect(await (await queue.client).get(queue.toKey(`${identity.workerTaskId}:lock`))).toBeNull()
+
+        if (delivery === "pruned") {
+          await reconcileTerminalSubmitJob(publishers[0]!, publisherQueue, completed, "completed", settledFillResumeAttachment)
+          expect(await queue.getJob(identity.workerTaskId)).toBeUndefined()
+          expect(await readObservations()).toHaveLength(1)
+        }
+        expect(await readDispatch()).toEqual(unacknowledged)
+        expect((await readResume()).rows).toEqual([])
+
+        const add = vi.spyOn(queue, "add")
+        try {
+          if (delivery === "retained") {
+            const resumeDigest = createHash("sha256").update(JSON.stringify([identity.applicationTaskId, identity.fillTurnId])).digest("hex")
+            const resumeId = `settled-fill-resume-outbox-${resumeDigest}`
+            await pool.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")
+              VALUES ($1,$2,$3,$4,'{}'::jsonb)`, [resumeId, SETTLED_APPROVED_FILL_RESUME_TOPIC, identity.sessionId, `settled-fill-resume:${resumeDigest}`])
+            await expect(drain()).rejects.toThrow("settled_fill_dispatch_ack_handoff_unconfirmed")
+            expect(await readDispatch()).toEqual(unacknowledged)
+            expect(await readObservations()).toEqual([])
+            expect(await (await queue.getJob(identity.workerTaskId))?.getState()).toBe("completed")
+            expect((await readResume()).rows).toEqual([expect.objectContaining({ id: resumeId, payload: {} })])
+            expect((await pool.query(`DELETE FROM "agent_outbox" WHERE "id" = $1 AND "aggregateId" = $2`,
+              [resumeId, identity.sessionId])).rowCount).toBe(1)
+
+            let competing: Promise<PromiseSettledResult<number>[]> | undefined
+            try {
+              await inTransaction(`${appPrefix}_parked_ack_fence`, client => withExactAttemptFence(client, identity, async () => {
+                competing = Promise.allSettled([drain(), drain(1)])
+                await Promise.all(publisherNames.map(waitUntilLockBlocked))
+              }))
+            } finally { await competing }
+            expect(await competing).toEqual(expect.arrayContaining([
+              { status: "fulfilled", value: 1 }, { status: "fulfilled", value: 0 },
+            ]))
+            const stillCompleted = await queue.getJob(identity.workerTaskId)
+            expect(await stillCompleted?.getState()).toBe("completed")
+            expect(stillCompleted?.attemptsMade).toBe(1)
+          } else {
+            await expect(drain()).resolves.toBe(1)
+            expect(await queue.getJob(identity.workerTaskId)).toBeUndefined()
+          }
+
+          expect(await readDispatch()).toEqual({ publishedAt: expect.any(Date), attemptCount: 2, lastError: null })
+          const observations = await readObservations()
+          expect(observations).toHaveLength(1)
+          const receipt = (await readResume()).rows
+          expect(receipt).toHaveLength(1)
+          expect(parseSettledApprovedFillResumeOutboxRow(receipt[0])?.payload).toMatchObject({
+            userId: identity.userId, sessionId: identity.sessionId, fillTurnId: identity.fillTurnId, rootTaskId,
+            applicationTaskId: identity.applicationTaskId, jobId: identity.jobId, workerTaskId: identity.workerTaskId,
+            approvalId: identity.approvalId, constraintHash: identity.constraintHash, executionId: identity.executionId,
+            terminalEventId: observations[0]?.id,
+          })
+          await expect(drain()).resolves.toBe(0)
+          expect(await queue.getJob(identity.workerTaskId)).toBeUndefined()
+          expect((await readResume()).rows).toEqual(receipt)
+          expect(await readObservations()).toEqual(observations)
+          expect(add).not.toHaveBeenCalled()
+          expect(await effectCount(identity)).toBe(0)
+        } finally { add.mockRestore() }
+      } finally {
+        if (worker) await worker.close().catch(() => undefined)
+        await queue.obliterate({ force: true }).catch(() => undefined)
+        await queue.close().catch(() => undefined)
+        await Promise.all([workerRedis, queueRedis].map(async connection => {
+          if (connection.status !== "end") await connection.quit().catch(() => connection.disconnect())
+        }))
+      }
+    }, 20_000)
+  })
 
   it.skipIf(!redisUrl)("keeps a pruned claimed job blocked without Worker terminal evidence", async () => {
     const { identity } = await prepareOutboxedSubmit("claimed-terminal-job-pruned-without-proof")

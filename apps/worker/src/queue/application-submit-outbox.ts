@@ -8,6 +8,7 @@ import {
   resetExpiredSubmitAuthorization, validateCurrentSubmit, type SubmitOutboxIntent as Intent, type SubmitOutboxQueue as SubmitQueue,
 } from "./application-submit-outbox-terminal-recovery.js"
 import { settledFillResumeAttachment, type SettledFillResumeAttachment } from "./application-submit-settled-resume-attachment.js"
+import { recoverSettledSubmitDispatchAck } from "./application-submit-settled-dispatch-ack.js"
 import {
   markSubmitOutboxFailure, markSubmitOutboxPublished, readSubmitOutbox, requireApplicationSubmitOutboxOwnerScope, selectSubmitOutboxRows,
   submitOutboxTransaction, type ApplicationSubmitOutboxOwnerScope, type SubmitOutboxOwner, type SubmitOutboxRow as OutboxRow,
@@ -98,9 +99,8 @@ async function processRow(
   pool: Pool, queue: SubmitQueue, id: string, published: boolean, attachment?: SettledFillResumeAttachment, owner?: SubmitOutboxOwner,
 ): Promise<ProcessOutcome> {
   let scanned: OutboxRow | undefined
-  let claimedRecovery: Intent | undefined
-  let terminalCleanup: Intent | undefined
-  let terminalCleanupReason: string | undefined
+  let terminalCleanup: { intent: Intent; reason: string } | undefined
+  let recoveringSettledAck = false
   try {
     const outcome = await submitOutboxTransaction(pool, async client => {
       const row = await readSubmitOutbox(client, id, published, false, owner)
@@ -136,7 +136,7 @@ async function processRow(
             : await validateCurrentSubmit(client, currentIntent)
           if (reason === "claimed_delivery_recovery") {
             const delivery = await inspectSubmitDelivery(queue, currentIntent, true)
-            if (delivery === "terminal" || delivery === "absent") { claimedRecovery = currentIntent; return "skipped" as const }
+            if (delivery === "terminal" || delivery === "absent") terminalCleanup = { intent: currentIntent, reason: "terminal_submit_reconciled" }
             if (delivery === "mismatch") return queueMismatch()
             return "skipped" as const
           }
@@ -145,14 +145,16 @@ async function processRow(
             if (delivery === "mismatch") return queueMismatch()
             if (delivery !== "absent" && delivery !== "terminal") return "skipped" as const
             await resetExpiredSubmitAuthorization(client, currentIntent)
-            terminalCleanup = currentIntent
-            terminalCleanupReason = reason
+            terminalCleanup = { intent: currentIntent, reason }
             return "skipped" as const
           }
           if (reason) {
             if (reason === "attempt_already_claimed_or_terminal") {
-              terminalCleanup = currentIntent
-              terminalCleanupReason = reason
+              if (owner && !published) {
+                recoveringSettledAck = true
+                return await recoverSettledSubmitDispatchAck(client, queue, row, currentIntent, owner) ? "recovered" as const : "skipped" as const
+              }
+              terminalCleanup = { intent: currentIntent, reason }
               return "skipped" as const
             }
             if (owner && (reason === "worker_task_id_mismatch" || reason === "application_task_scope_mismatch")) return "skipped" as const
@@ -180,16 +182,15 @@ async function processRow(
       }
       return fenced.value
     }, owner)
-    const terminalIntent = claimedRecovery ?? terminalCleanup
-    if (!terminalIntent) return outcome
+    if (!terminalCleanup) return outcome
+    const { intent: terminalIntent, reason } = terminalCleanup
     const recovery = await reconcileClaimedTerminalSubmit(pool, queue, terminalIntent, attachment)
     if (recovery === "mismatch") return owner ? "skipped"
       : terminalizeClaimed(pool, queue, id, terminalIntent, "queue_job_identity_mismatch", published)
     if (recovery !== "reconciled") return "skipped"
-    const reason = claimedRecovery ? "terminal_submit_reconciled" : terminalCleanupReason!
     return terminalizeClaimed(pool, queue, id, terminalIntent, reason, published, owner)
   } catch (error: unknown) {
-    if (scanned && !published) await submitOutboxTransaction(pool, client =>
+    if (scanned && !published && !recoveringSettledAck) await submitOutboxTransaction(pool, client =>
       markSubmitOutboxFailure(client, scanned!, "queue_delivery_or_ack_failed", false, owner, true), owner).catch(() => undefined)
     throw error
   }
