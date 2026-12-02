@@ -5,7 +5,7 @@ const taskGraphPlanLabelKeys = Object.keys(TASK_GRAPH_PLAN_LABELS.en) as TaskGra
 
 describe('TaskGraph plan labels', () => {
   it('keeps the English and Chinese label sets aligned', () => {
-    expect(taskGraphPlanLabelKeys).toHaveLength(71)
+    expect(taskGraphPlanLabelKeys).toHaveLength(73)
     expect(Object.keys(TASK_GRAPH_PLAN_LABELS.zh)).toEqual(taskGraphPlanLabelKeys)
   })
 
@@ -24,6 +24,13 @@ describe('TaskGraph plan labels', () => {
         expect(taskGraphPlanLabel(lang, key), `${lang}: ${key}`).toBe(TASK_GRAPH_PLAN_LABELS.en[key])
       }
     }
+  })
+
+  it('labels repair waiting and unavailable evidence in English and Chinese', () => {
+    expect(taskGraphPlanLabel('en', 'agent.taskGraph.readiness.waitingForRepair')).toBe('Waiting for repair')
+    expect(taskGraphPlanLabel('zh', 'agent.taskGraph.readiness.waitingForRepair')).toBe('等待修复')
+    expect(taskGraphPlanLabel('en', 'agent.taskGraph.readiness.repairEvidenceUnavailable')).toBe('Repair verification evidence unavailable')
+    expect(taskGraphPlanLabel('zh', 'agent.taskGraph.readiness.repairEvidenceUnavailable')).toBe('修复核验证据不可用')
   })
 
   it('labels repair lineage without implying a verdict', () => {
