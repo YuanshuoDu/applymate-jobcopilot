@@ -54,6 +54,7 @@ import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3 } from "../../queu
 import { subagentDispatchJobId } from "../subagents/dispatch-identity.js"
 import { currentTaskGraph, loadTaskGraph } from "../subagents/task-graph-pg-state.js"
 import { parseTaskGraphSnapshot, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId } from "../subagents/task-graph-snapshot.js"
+import { parseTaskGraphResultPage, parseTaskGraphResultPageRequest } from "../subagents/task-graph-result-page-contract.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const REDIS_PATH = "/15"
@@ -1190,6 +1191,7 @@ const ownerBuildMarkers = new Set([
   "OWNER_BUILD_NOMINATOR_ATTESTED", "OWNER_BUILD_NOMINATION_HELD", "OWNER_BUILD_COLD_ARMED", "OWNER_BUILD_COLD_HISTORY_UNAVAILABLE",
   "OWNER_BUILD_PROBE_MODEL_SELECTED", "OWNER_BUILD_PROBE_MODEL_NOT_SELECTED", "OWNER_BUILD_CAPTURE_FAILED", "OWNER_BUILD_CHILD_RESULT_VERIFIED",
   "OWNER_BUILD_CHILD_WAIT_ISSUED", "OWNER_BUILD_CHILD_WAIT_REPLY_SEEN", "OWNER_BUILD_CHILD_WAIT_RESUMED_RESULT_SEEN",
+  "OWNER_BUILD_CHILD_RESULT_PAGE_REQUESTED", "OWNER_BUILD_CHILD_RESULT_PAGE_VERIFIED",
 ])
 type BuildWitnessWorker = { process: ChildProcess; markers: Set<string>; failed: boolean; joined: boolean }
 type BuildWitnessQueue = Queue<RootTaskHistoryEligibleOwnerBuildJobData>
@@ -1517,7 +1519,9 @@ async function waitBuildTurnParked(observer: Pool, anchor: BuildWitnessAnchor, w
     ownerBuildCheck(row.length <= 1, "ambiguous_native_start")
     if (!row[0]) return undefined
     if (row[0].status === "failed") {
-      const phase = worker.markers.has("OWNER_BUILD_CHILD_WAIT_RESUMED_RESULT_SEEN") ? "wait_resumed_result"
+      const phase = worker.markers.has("OWNER_BUILD_CHILD_RESULT_PAGE_VERIFIED") ? "result_page_verified"
+        : worker.markers.has("OWNER_BUILD_CHILD_RESULT_PAGE_REQUESTED") ? "result_page_requested"
+        : worker.markers.has("OWNER_BUILD_CHILD_WAIT_RESUMED_RESULT_SEEN") ? "wait_resumed_result"
         : worker.markers.has("OWNER_BUILD_CHILD_WAIT_REPLY_SEEN") ? "wait_reply"
         : worker.markers.has("OWNER_BUILD_CHILD_WAIT_ISSUED") ? "wait_issued_no_reply" : "wait_not_issued"
       ownerBuildCheck(false, "native_turn_failed_" + phase)
@@ -1974,7 +1978,7 @@ async function waitOwnerBuildFreshChildWait(observer: Pool, anchor: BuildWitness
     const input = ownerBuildRecord(call?.input), output = ownerBuildRecord(result?.output)
     ownerBuildCheck(items.rows.length === 2 && call?.toolName === "agent.wait" && call.toolVersion === "1"
       && call.status === "completed" && input?.idempotencyKey === "owner-build-child-wait:" + anchor.turnId
-      && input.mode === "all" && input.timeoutMs === 120_000 && Array.isArray(input.taskIds)
+      && input.mode === "all" && input.timeoutMs === 30_000 && Array.isArray(input.taskIds)
       && input.taskIds.length === 1 && input.taskIds[0] === taskId && result?.status === "completed"
       && output?.waitId === wait.id && output.status === "waiting", "probe_wait_receipt_unproved")
     return { id: wait.id, stepId: wait.stepId }
@@ -2033,6 +2037,39 @@ async function readOwnerBuildFreshChildCompletion(observer: Pool, anchor: BuildW
       && call.status === "completed" && callInput?.jobId === probeJobId && receipt?.status === "completed"
       && job?.id === probeJobId && job.company === "Synthetic current probe" && job.role === "Platform Engineer"
       && job.status === "saved" && job.source === "greenhouse", "probe_job_read_receipt_unproved")
+    const pageItems = await client.query<{ id: string; stepId: string; type: string; status: string; content: unknown }>(
+      'SELECT "id","stepId","type","status","content" FROM "agent_items" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3'
+      + ' AND "type" IN ($4,$5) AND "content"->>\'toolCallId\'=$6 LIMIT 3',
+      [anchor.sessionId, anchor.turnId, rootTaskId, "tool_call", "tool_result", "owner-build-child-page"],
+    )
+    const pageCall = ownerBuildRecord(pageItems.rows.find(row => row.type === "tool_call")?.content)
+    const pageResult = ownerBuildRecord(pageItems.rows.find(row => row.type === "tool_result")?.content)
+    const pageRequest = parseTaskGraphResultPageRequest(pageCall?.input), page = parseTaskGraphResultPage(pageResult?.output)
+    const pageItem = page?.availability === "available" && page.role === "analyst" ? page.items[0] : undefined
+    const pageCallRow = pageItems.rows.find(row => row.type === "tool_call"), pageResultRow = pageItems.rows.find(row => row.type === "tool_result")
+    const pageEvents = await client.query<{ id: string; itemId: string | null; correlationId: string | null; taskId: string | null; payload: unknown }>(
+      'SELECT "id","itemId","correlationId","taskId","payload" FROM "agent_events"'
+      + ' WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3 AND "type"=$4 AND "correlationId"=$5'
+      + ' AND "itemId"=$6 AND "idempotencyKey"=$7 LIMIT 2',
+      [anchor.sessionId, anchor.turnId, rootTaskId, "tool_call.completed", "owner-build-child-page", pageCallRow?.id,
+        `turn:${anchor.turnId}:event:tool-finished:owner-build-child-page`],
+    )
+    const pageEvent = pageEvents.rows[0], pageEventPayload = ownerBuildRecord(pageEvent?.payload)
+    ownerBuildCheck(pageItems.rows.length === 2 && pageCallRow?.stepId === pageResultRow?.stepId
+      && pageCall?.toolCallId === "owner-build-child-page"
+      && pageCall.toolName === "agent.list" && pageCall.toolVersion === "1" && pageCall.status === "completed"
+      && pageRequest?.nodeKey === node?.key && pageRequest.expectedRevision === graph?.revision && pageRequest.offset === 0
+      && pageResult?.toolCallId === pageCall.toolCallId && pageResult.status === "completed" && pageResult.errorCode === null
+      && pageEvents.rows.length === 1 && pageEvent?.itemId === pageCallRow?.id
+      && pageEvent.correlationId === "owner-build-child-page" && pageEvent.taskId === rootTaskId
+      && pageEventPayload?.toolCallId === "owner-build-child-page" && pageEventPayload.toolName === "agent.list"
+      && pageEventPayload.status === "completed" && pageEventPayload.errorCode === null && pageEventPayload.taskId === rootTaskId
+      && page?.availability === "available" && page.graphRevision === graph?.revision && page.role === "analyst"
+      && page.taskStatus === "completed" && page.resultStatus === "completed" && page.totalCount === 1
+      && page.evidenceCount === 1 && page.offset === 0 && page.nextOffset === null
+      && page.analysisSummaryTruncated === false && page.analysisSummary === result?.summary
+      && pageItem?.jobId === probeJobId && pageItem.score === 8
+      && pageItem.evidenceKinds.length === 1 && pageItem.evidenceKinds[0] === "job", "probe_current_result_page_unproved")
     const finals = await client.query<{ id: string; type: string; status: string; content: unknown; payload: unknown }>(
       'SELECT item."id",item."type",item."status",item."content",event."payload" FROM "agent_events" AS event'
       + ' JOIN "agent_items" AS item ON item."id"=event."itemId" AND item."sessionId"=event."sessionId" AND item."turnId"=event."turnId"'

@@ -102,7 +102,7 @@ function historySourceChild(input, task) {
 }
 function modelFactory(input, control, reads) {
   const observeProbe = observeNativeV3ProbeModel(input, marker)
-  let original, probePlan, probeTaskId, planReplayed = false
+  let original, probePlan, probeTaskId, probeNodeKey, planReplayed = false
   return ({ state }) => ({ adapter: {
     id: "owner-build-restart-fixture", profile,
     async *stream(request) {
@@ -141,6 +141,7 @@ function modelFactory(input, control, reads) {
               const acceptedPlan = toolOutput(request, "owner-build-plan")
               if (!ownerBuildProbePlanAccepted(acceptedPlan)) throw new Error("plan_receipt_invalid")
               probeTaskId = acceptedPlan.nodes[0].taskId
+              probeNodeKey = acceptedPlan.nodes[0].key
               marker("OWNER_BUILD_PLAN_ACCEPTED")
               if (!await control.awaitPlanReplay()) throw new Error("owner_build_fixture_shutdown")
               if (control.phase() !== "replay" || reads.replay || historyProjection(request) !== original) throw new Error("replay_changed")
@@ -150,8 +151,8 @@ function modelFactory(input, control, reads) {
           marker("OWNER_BUILD_REPLAYED")
         }
         if (probePlan) {
-          if (typeof probeTaskId !== "string") throw new Error("owner_build_plan_task_missing")
-          yield* ownerBuildV3PlanChildWait(input, probeTaskId, request, usage, marker)
+          if (typeof probeTaskId !== "string" || typeof probeNodeKey !== "string") throw new Error("owner_build_plan_task_missing")
+          yield* ownerBuildV3PlanChildWait(input, probeTaskId, probeNodeKey, request, usage, marker)
           return
         }
         yield { type: "tool_call_completed", callId: "owner-build-park", name: "agent.ask_user", arguments: parkQuestion }

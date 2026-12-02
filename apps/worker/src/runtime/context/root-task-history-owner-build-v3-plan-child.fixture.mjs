@@ -1,4 +1,10 @@
+import { parseTaskGraphVerificationReport } from "../subagents/task-graph-command-port.ts"
+import { parseTaskGraphResultPage, parseTaskGraphResultPageRequest } from "../subagents/task-graph-result-page-contract.ts"
+
 const JOB_READ_CALL_ID = "owner-build-probe-job"
+const PAGE_CALL_ID = "owner-build-child-page"
+const FRESH_CRITERION_ID = "history-guided-fresh-finding-count"
+const GRAPH_OBSERVATION_PREFIX = "[harness context layer=tool_observation trust=UNTRUSTED_DATA source=tool_or_subagent]\n"
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
 
 function record(value) {
@@ -6,11 +12,61 @@ function record(value) {
 }
 
 function toolOutput(request, callId) {
-  const part = request.messages.flatMap(message => message.content).findLast(value =>
+  const parts = request.messages.flatMap(message => message.content).filter(value =>
     value.type === "tool_result" && value.toolUseId === callId)
-  if (!part) return undefined
-  if (part.isError || typeof part.content !== "string") throw new Error("owner_build_fresh_child_tool_result_invalid")
-  return JSON.parse(part.content)
+  if (!parts.length) return undefined
+  if (parts.length !== 1 || parts[0].isError || typeof parts[0].content !== "string") {
+    throw new Error("owner_build_fresh_child_tool_result_invalid")
+  }
+  try { return JSON.parse(parts[0].content) } catch { throw new Error("owner_build_fresh_child_tool_result_invalid") }
+}
+
+function toolInput(request, callId, toolName) {
+  const uses = request.messages.flatMap(message => message.content).filter(value => value.type === "tool_use" && value.id === callId)
+  if (!uses.length) return undefined
+  if (uses.length !== 1 || uses[0].name !== toolName) throw new Error("owner_build_fresh_child_page_unproved")
+  return uses[0].input
+}
+
+function currentGraphRevision(request, nodeKey, taskId) {
+  const graphs = []
+  for (const message of request.messages) for (const part of message.content) {
+    if (part.type !== "text" || typeof part.text !== "string" || !part.text.startsWith(GRAPH_OBSERVATION_PREFIX)) continue
+    let graph
+    try { graph = JSON.parse(part.text.slice(GRAPH_OBSERVATION_PREFIX.length)) } catch { continue }
+    if (graph?.kind === "task_graph_current") graphs.push(graph)
+  }
+  const graph = graphs.length === 1 ? record(graphs[0]) : undefined
+  const nodes = graph?.nodes
+  const node = Array.isArray(nodes) && nodes.length === 1 ? record(nodes[0]) : undefined
+  if (!Number.isSafeInteger(graph?.revision) || graph.revision < 1
+    || node?.key !== nodeKey || node.taskId !== taskId || node.templateId !== "analyst"
+    || node.status !== "completed" || node.readiness !== "terminal") {
+    throw new Error("owner_build_fresh_child_graph_unavailable")
+  }
+  return graph.revision
+}
+
+function verifyFreshChildWait(input, taskId, initialWait, resumedWait) {
+  const waiting = record(initialWait), resumed = record(resumedWait), initialId = waiting?.waitId
+  if (input?.mode !== "native-v3-b" || typeof taskId !== "string" || !taskId
+    || waiting?.status !== "waiting" || typeof initialId !== "string" || !initialId
+    || !Array.isArray(waiting.taskIds) || waiting.taskIds.length !== 1 || waiting.taskIds[0] !== taskId
+    || resumed?.status !== "ready" || resumed.waitId !== initialId
+    || !Array.isArray(resumed.targetTaskIds) || resumed.targetTaskIds.length !== 1 || resumed.targetTaskIds[0] !== taskId
+    || !Array.isArray(resumed.matchedTaskIds) || resumed.matchedTaskIds.length !== 1 || resumed.matchedTaskIds[0] !== taskId
+    || !Array.isArray(resumed.tasks) || resumed.tasks.length !== 1) {
+    throw new Error("owner_build_fresh_child_wait_invalid")
+  }
+  const task = record(resumed.tasks[0]), envelope = record(task?.result)
+  const report = parseTaskGraphVerificationReport(task?.verificationReport, [FRESH_CRITERION_ID])
+  if (task?.taskId !== taskId || task.role !== "analyst" || task.status !== "completed" || task.failureReason !== null
+    || !envelope || Object.keys(envelope).join(",") !== "truncated" || envelope.truncated !== true
+    || report?.status !== "passed" || report.reasonCode !== "criteria_met" || report.criteria.length !== 1
+    || report.criteria[0]?.criterionId !== FRESH_CRITERION_ID || report.criteria[0]?.status !== "passed"
+    || report.criteria[0]?.reasonCode !== "criteria_met") {
+    throw new Error("owner_build_fresh_child_wait_unproved")
+  }
 }
 
 export function createOwnerBuildChildAdapter(input, task, profile, usage) {
@@ -45,7 +101,7 @@ export function createOwnerBuildChildAdapter(input, task, profile, usage) {
   } }
 }
 
-export async function* ownerBuildV3PlanChildWait(input, taskId, request, usage, marker = () => undefined) {
+export async function* ownerBuildV3PlanChildWait(input, taskId, nodeKey, request, usage, marker = () => undefined) {
   const initialWait = toolOutput(request, "owner-build-child-wait")
   yield usage
   if (initialWait === undefined) {
@@ -59,38 +115,38 @@ export async function* ownerBuildV3PlanChildWait(input, taskId, request, usage, 
   marker("OWNER_BUILD_CHILD_WAIT_REPLY_SEEN")
   const resumedWait = initialWait?.status === "waiting" ? toolOutput(request, "wait:" + initialWait.waitId) : undefined
   if (resumedWait !== undefined) marker("OWNER_BUILD_CHILD_WAIT_RESUMED_RESULT_SEEN")
-  const final = ownerBuildV3FreshChildFinal(input, taskId, initialWait, resumedWait)
+  verifyFreshChildWait(input, taskId, initialWait, resumedWait)
+  const pageOutput = toolOutput(request, PAGE_CALL_ID)
+  if (pageOutput === undefined) {
+    if (toolInput(request, PAGE_CALL_ID, "agent.list") !== undefined) throw new Error("owner_build_fresh_child_page_unproved")
+    const revision = currentGraphRevision(request, nodeKey, taskId)
+    marker("OWNER_BUILD_CHILD_RESULT_PAGE_REQUESTED")
+    yield { type: "tool_call_completed", callId: PAGE_CALL_ID, name: "agent.list", arguments: {
+      nodeKey, expectedRevision: revision, offset: 0,
+    } }
+    yield { type: "completed", finishReason: "tool_calls" }
+    return
+  }
+  const final = ownerBuildV3FreshChildFinal(input, taskId, nodeKey, initialWait, resumedWait, request)
+  marker("OWNER_BUILD_CHILD_RESULT_PAGE_VERIFIED")
   marker("OWNER_BUILD_CHILD_RESULT_VERIFIED")
   yield { type: "text_delta", text: JSON.stringify(final) }
   yield { type: "completed", finishReason: "stop" }
 }
 
-export function ownerBuildV3FreshChildFinal(input, taskId, initialWait, resumedWait) {
-  const waiting = record(initialWait), resumed = record(resumedWait)
-  const initialId = waiting?.waitId
-  if (input?.mode !== "native-v3-b" || typeof taskId !== "string" || !taskId
-    || waiting?.status !== "waiting" || typeof initialId !== "string" || !initialId
-    || !Array.isArray(waiting.taskIds) || waiting.taskIds.length !== 1 || waiting.taskIds[0] !== taskId
-    || resumed?.status !== "ready" || resumed.waitId !== initialId) {
-    throw new Error("owner_build_fresh_child_wait_invalid")
+export function ownerBuildV3FreshChildFinal(input, taskId, nodeKey, initialWait, resumedWait, request) {
+  verifyFreshChildWait(input, taskId, initialWait, resumedWait)
+  const revision = currentGraphRevision(request, nodeKey, taskId)
+  const requestInput = parseTaskGraphResultPageRequest(toolInput(request, PAGE_CALL_ID, "agent.list"))
+  const page = parseTaskGraphResultPage(toolOutput(request, PAGE_CALL_ID))
+  const item = page?.availability === "available" && page.role === "analyst" && page.items.length === 1 ? page.items[0] : undefined
+  if (!requestInput || requestInput.nodeKey !== nodeKey || requestInput.expectedRevision !== revision || requestInput.offset !== 0
+    || !page || page.availability !== "available" || page.graphRevision !== revision || page.role !== "analyst"
+    || page.taskStatus !== "completed" || page.resultStatus !== "completed" || page.totalCount !== 1
+    || page.evidenceCount !== 1 || page.offset !== 0 || page.nextOffset !== null
+    || page.analysisSummaryTruncated !== false || typeof page.analysisSummary !== "string" || !page.analysisSummary.trim()
+    || item?.jobId !== input.probeJobId || item.score !== 8 || item.evidenceKinds.length !== 1 || item.evidenceKinds[0] !== "job") {
+    throw new Error("owner_build_fresh_child_page_unproved")
   }
-  const taskIds = resumed.targetTaskIds, matched = resumed.matchedTaskIds, tasks = resumed.tasks
-  const task = Array.isArray(tasks) && tasks.length === 1 ? record(tasks[0]) : undefined
-  const envelope = record(task?.result), result = record(envelope?.structuredResult)
-  const findings = result?.findings, evidenceRows = result?.evidence
-  const finding = Array.isArray(findings) && findings.length === 1 ? record(findings[0]) : undefined
-  const evidence = Array.isArray(evidenceRows) && evidenceRows.length === 1 ? record(evidenceRows[0]) : undefined
-  const expectedEvidenceId = "read:job:" + input.probeJobId
-  if (!Array.isArray(taskIds) || taskIds.length !== 1 || taskIds[0] !== taskId
-    || !Array.isArray(matched) || matched.length !== 1 || matched[0] !== taskId
-    || task?.taskId !== taskId || task.role !== "analyst" || task.status !== "completed"
-    || result?.schemaVersion !== "agent-harness.v2.subagent.result" || result.role !== "analyst" || result.status !== "completed"
-    || typeof result.summary !== "string" || !result.summary.trim()
-    || finding?.jobId !== input.probeJobId || typeof finding.score !== "number"
-    || !Array.isArray(finding.evidenceIds) || finding.evidenceIds.length !== 1 || finding.evidenceIds[0] !== expectedEvidenceId
-    || evidence?.id !== expectedEvidenceId || evidence.kind !== "job" || evidence.ref !== input.probeJobId
-    || evidence.source !== "greenhouse") {
-    throw new Error("owner_build_fresh_child_result_unproved")
-  }
-  return { schemaVersion: "agent-harness.v2.final", response: result.summary }
+  return { schemaVersion: "agent-harness.v2.final", response: page.analysisSummary }
 }
