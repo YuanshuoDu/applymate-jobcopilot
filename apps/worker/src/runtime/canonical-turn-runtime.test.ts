@@ -98,7 +98,8 @@ import { rootTaskHistoryObjectiveDigest } from "./context/root-task-history-fenc
 import { projectLoadedRootTaskHistoryGraph } from "./context/root-task-history-lesson-projection.js"
 import { buildCognitiveActionAgenda } from "./turns/cognitive-action-agenda.js"
 import { buildCognitiveAgendaStepReceipt } from "./turns/cognitive-agenda-progress-delta.js"
-import { buildCognitiveAgendaReceipt, COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGENDA_RECEIPT_SCHEMA_VERSION, cognitiveAgendaReceiptIdempotencyKey } from "./turns/cognitive-agenda-receipt.js"
+import { buildCognitiveAgendaReceipt, COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGENDA_RECEIPT_SCHEMA_VERSION, COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION,
+  cognitiveAgendaReceiptIdempotencyKey } from "./turns/cognitive-agenda-receipt.js"
 import type { SteeringReconciliationOperation } from "./subagents/steering-reconciliation-contract.js"
 import { buildTaskGraphPlanningFacts } from "./subagents/task-graph-planning-facts.js"
 import { buildTaskGraphFinalSummaryBinding, TASK_GRAPH_FINAL_SUMMARY_BINDING } from "./subagents/task-graph-final-summary-binding.js"
@@ -2960,13 +2961,14 @@ describe("createCanonicalTurnRuntime", () => {
         idempotencyKey: prefix + "step-completed:" + previous.id, payload: { stepId: previous.id, taskId: rootTaskId, status: "completed", toolCallCount: 1 } },
     ]
 
-    type RecoveryCut = boolean | "after-agenda" | "after-retirement" | "successor-before-claim" | "successor-after-claim" | "successor-after-agenda"
+    type ModelBoundaryCut = "after-agenda" | "after-model-start"
+    type RecoveryCut = boolean | ModelBoundaryCut | "after-retirement" | "successor-before-claim" | "successor-after-claim" | "successor-after-agenda"
     async function recoveryFixture(options: {
       domainBinding?: Record<string, unknown>
       effect?: "model" | "item" | "wait"
       missingSteer?: boolean
       childAt?: "between" | "later"
-      firstCut?: boolean | "after-agenda"
+      firstCut?: boolean | ModelBoundaryCut
       recoveryCut?: RecoveryCut
       maxSteps?: number
       repeatSteer?: boolean
@@ -2978,6 +2980,9 @@ describe("createCanonicalTurnRuntime", () => {
       freshModelFirst?: boolean
       freshStop?: "root" | "expired-lease"
       freshBoundedV1?: boolean
+      changePlanOnRestart?: boolean
+      steerOnRebuild?: boolean
+      nonObjective?: boolean
       firstStep?: boolean
       committedAgenda?: boolean
       modelAlreadyStarted?: boolean
@@ -2985,10 +2990,11 @@ describe("createCanonicalTurnRuntime", () => {
         | "agenda" | "causation" | "inputs" | "origin" | "newer-steer" | "late-steer"
       continueAfterB?: boolean
       duplicateRoot?: boolean
-      rejectAdmission?: "lease" | "profile" | "missing" | "forged" | "predecessor" | "after-proof-effect" | "pending-tool" | "pending-wait" | "late-wait" | "pause"
+      rejectAdmission?: "lease" | "stop" | "profile" | "missing" | "forged" | "predecessor" | "after-proof-effect" | "pending-tool" | "pending-wait" | "late-wait" | "pause"
     } = {}) {
       const inputToConsume = options.firstStep ? original : accepted
-      const turnInput = { goal, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, content: original.content, clientMessageId: original.clientMessageId, ...options.domainBinding }
+      const turnInput = { goal, content: original.content, clientMessageId: original.clientMessageId,
+        ...(options.nonObjective ? {} : { intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }), ...options.domainBinding }
       let latest = { ...previous, id: accepted.consumedByStepId!, ordinal: options.firstStep ? 0 : options.childAt === "between" ? 2 : 1,
         status: "streaming", finishReason: null, inputThroughSequence: String(inputToConsume.acceptedSequence),
         consumedInputIds: [inputToConsume.id], inputTokens: 0, outputTokens: 0 }
@@ -3025,7 +3031,8 @@ describe("createCanonicalTurnRuntime", () => {
         : { ...inputToConsume, consumedByStepId: latest.id }
       let activeLease: TurnLease | null = restartLease
       let sequence = newStep ? (options.firstStep ? 6n : 11n) : options.modelAlreadyStarted ? 15n : options.committedAgenda ? 14n : 13n
-      let cutAfterAgenda: (() => void) | undefined, cutAfterRetirement: (() => void) | undefined, cutAfterSuccessorAgenda: (() => void) | undefined
+      let cutAfterAgenda: (() => void) | undefined, cutAfterModelStart: (() => never) | undefined
+      let cutAfterRetirement: (() => void) | undefined, cutAfterSuccessorAgenda: (() => void) | undefined
       let startProofReads = 0
       let waitProofReads = 0
       let liveRoot = true, liveLease = true
@@ -3178,7 +3185,9 @@ describe("createCanonicalTurnRuntime", () => {
           expect(values.slice(4, 6)).toEqual([activeLease?.ownerId, activeLease?.leaseVersion])
           return outcome([{ turnLeaseValid: liveLease && options.rejectAdmission !== "lease" && options.rejectSteer !== "expire", parentLeaseValid: true }])
         }
-        if (sql.includes('SELECT task.*, session."userId" AS "userId"')) return outcome(liveRoot ? [{ id: rootTaskId, status: "running" }] : [])
+        if (sql.includes('SELECT task.*, session."userId" AS "userId"')) {
+          return outcome(liveRoot && options.rejectAdmission !== "stop" ? [{ id: rootTaskId, status: "running" }] : [])
+        }
         if (sql.includes('SELECT "id", "ordinal", "taskId"')) {
           return outcome(options.rejectAdmission === "missing" ? [] : durableSteps.filter(step => step.id === values[0]))
         }
@@ -3217,9 +3226,10 @@ describe("createCanonicalTurnRuntime", () => {
       const realStore = createPgTurnEngineStore(rawPool)
       const lifecycle: RuntimeEvent[] = [], fakeStore = store(lifecycle)
       const started = vi.fn(realStore.startStep)
+      const persistModelBoundary = typeof options.firstCut === "string" || options.freshAgendaRace !== undefined
       const appended = vi.fn(async (input: Parameters<TurnEngineStore["appendEvent"]>[0], proof?: Parameters<TurnEngineStore["appendEvent"]>[1]) => {
         if (input.owner.kind !== "turn" || input.owner.ownerId !== activeLease?.ownerId) throw new TurnLeaseError("lease_lost", "Fixture lost its lease")
-        if (proof || options.freshAgendaRace && ["step.started", COGNITIVE_AGENDA_EVENT_TYPE, "model.started"].includes(input.type)) {
+        if (proof || persistModelBoundary && ["step.started", COGNITIVE_AGENDA_EVENT_TYPE, "model.started"].includes(input.type)) {
           const event = await realStore.appendEvent(input, proof)
           const raceStep = allocated[options.freshAgendaRace === "later" ? 1 : 0]
           const cutEvent = options.freshModelFirst ? "model.started" : COGNITIVE_AGENDA_EVENT_TYPE
@@ -3229,7 +3239,11 @@ describe("createCanonicalTurnRuntime", () => {
             if (options.freshStop === "root") liveRoot = false
             if (options.freshStop === "expired-lease") liveLease = false
           }
-          if (input.type === COGNITIVE_AGENDA_EVENT_TYPE && input.correlationId !== raceStep) cutAfterSuccessorAgenda?.()
+          if (input.type === COGNITIVE_AGENDA_EVENT_TYPE) {
+            cutAfterAgenda?.()
+            if (input.correlationId !== raceStep) cutAfterSuccessorAgenda?.()
+          }
+          if (input.type === "model.started") cutAfterModelStart?.()
           return event
         }
         const existing = durableEvents.find(event => event.idempotencyKey === input.idempotencyKey)
@@ -3315,6 +3329,7 @@ describe("createCanonicalTurnRuntime", () => {
           failure.abort(new TurnLeaseError("lease_lost", "Fixture process stopped before the model admission"))
         }
         cutAfterAgenda = cut === "after-agenda" ? interrupt : undefined
+        cutAfterModelStart = cut === "after-model-start" ? () => { interrupt(); throw failure.signal.reason } : undefined
         cutAfterRetirement = cut === "after-retirement" ? interrupt : undefined
         cutAfterSuccessorAgenda = cut === "successor-after-agenda" ? interrupt : undefined
         const builder = new StepContextBuilder(claimStore, undefined, () => restartNow, {
@@ -3355,7 +3370,8 @@ describe("createCanonicalTurnRuntime", () => {
               throw failure.signal.reason
             }
             const context = await builder.build(request)
-            if ((options.committedBlocker === "late-steer" && newerSteers.length === 0)
+            const steerOnRebuild = options.steerOnRebuild && processLease.leaseVersion > restartLease.leaseVersion
+            if (((options.committedBlocker === "late-steer" || steerOnRebuild) && newerSteers.length === 0)
               || (isSuccessor && options.repeatSteer && newerSteers.length === 1)) {
               acceptNewerSteer()
               if (options.rejectSteer === "stopped") liveRoot = false
@@ -3365,17 +3381,18 @@ describe("createCanonicalTurnRuntime", () => {
               throw failure.signal.reason
             }
             if (!options.freshBoundedV1) return context
+            const revision = options.changePlanOnRestart && processLease.leaseVersion > restartLease.leaseVersion ? 8 : 7
             const progress: ContextBlock = {
               id: TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID, layer: "tool_observation", role: "data",
               source: "tool_or_subagent", trust: "external_untrusted",
-              content: { schemaVersion: TASK_GRAPH_OBJECTIVE_PROGRESS_SCHEMA_VERSION, advisory: true, revision: 7,
+              content: { schemaVersion: TASK_GRAPH_OBJECTIVE_PROGRESS_SCHEMA_VERSION, advisory: true, revision,
                 requirements: Array.from({ length: 8 }, (_, index) => ({
                   id: "location-" + index + "-" + "x".repeat(24), kind: "candidate_location_in",
                   locations: Array.from({ length: 8 }, (_, location) => "city-" + index + "-" + location + "-" + "x".repeat(32)),
                   status: "reported_passed",
                 })) },
             }
-            return { ...context, taskGraphRevision: 7, blocks: [...context.blocks.filter(block => block.id !== progress.id), progress] }
+            return { ...context, taskGraphRevision: revision, blocks: [...context.blocks.filter(block => block.id !== progress.id), progress] }
           } }),
           nativeVerificationFactory: () => nativeVerificationRuntime(),
           modelRuntimeFactory, authorizeUsage,
@@ -3383,7 +3400,7 @@ describe("createCanonicalTurnRuntime", () => {
         return { runtime, execute: () => runtime.execute({ lease: processLease, signal: failure.signal }) }
       }
       return { ...(await startProcess(restartLease, options.recoveryCut ?? options.firstCut ?? false)), startProcess, query, lifecycle, requestSamples, runtimeTool,
-        readNewerSteer: () => newerSteers[0], newerSteers, roots,
+        acceptNewerSteer, readNewerSteer: () => newerSteers[0], newerSteers, roots,
         modelRuntimeFactory, started, hydrateSteering, durableSteps, durableEvents, allocated, claimModes, readPendingQuestion, appended, compaction, authorizeUsage }
     }
 
@@ -3461,8 +3478,12 @@ describe("createCanonicalTurnRuntime", () => {
       expect(fixture.durableEvents.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE)).toHaveLength(2)
     })
 
-    it.each([{ firstStep: true }, { firstStep: false }])("reuses the committed agenda through two cuts with firstStep=$firstStep", async ({ firstStep }) => {
-      const fixture = await recoveryFixture({ firstCut: "after-agenda", firstStep, ...(firstStep ? {} : { childAt: "between" }) })
+    it.each([
+      { firstStep: true, freshBoundedV1: true }, { firstStep: false, freshBoundedV1: true },
+      { firstStep: true, freshBoundedV1: false }, { firstStep: false, freshBoundedV1: false },
+    ])("reuses the committed agenda through two cuts with firstStep=$firstStep and boundedV1=$freshBoundedV1", async ({ firstStep, freshBoundedV1 }) => {
+      const fixture = await recoveryFixture({ firstCut: "after-agenda", firstStep, freshBoundedV1, maxSteps: firstStep ? 1 : 2,
+        ...(firstStep ? {} : { childAt: "between" }) })
       const leaseAfter = (version: number) => ({ ...restartLease, ownerId: "agenda-worker-" + version, leaseVersion: restartLease.leaseVersion + version })
       try { await expect(fixture.execute()).rejects.toMatchObject({ code: "lease_lost" }) }
       finally { await fixture.runtime.close() }
@@ -3473,7 +3494,9 @@ describe("createCanonicalTurnRuntime", () => {
       const durableAgenda = structuredClone(agenda)
       const input = firstStep ? original : accepted
       expect(durableAgenda).toMatchObject({ causationId: start?.id,
-        payload: { resumeFence: { inputThroughSequence: String(input.acceptedSequence), consumedInputIds: [input.id] } } })
+        payload: { schemaVersion: freshBoundedV1 ? COGNITIVE_AGENDA_RECEIPT_SCHEMA_VERSION : COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION,
+          resumeFence: { inputThroughSequence: String(input.acceptedSequence), consumedInputIds: [input.id] } } })
+      expect(fixture.durableEvents.filter(event => event.type === "model.started")).toEqual([])
       expect(fixture.authorizeUsage).not.toHaveBeenCalled()
 
       const second = await fixture.startProcess(leaseAfter(1), true)
@@ -3520,6 +3543,127 @@ describe("createCanonicalTurnRuntime", () => {
       expect(fixture.started.mock.calls[0]?.[0].preAgendaStep).toBeUndefined()
       expect(fixture.query.mock.calls.some(([sql]) => sql.includes('AS "pendingApproval"'))).toBe(false)
       expect(fixture.durableSteps.find(step => step.id === accepted.consumedByStepId)?.errorCode).toBeNull()
+    })
+
+    async function cutCommittedBoundedAgenda(overrides: Parameters<typeof recoveryFixture>[0] = {}) {
+      const fixture = await recoveryFixture({ firstCut: "after-agenda", firstStep: true, freshBoundedV1: true, maxSteps: 2, ...overrides })
+      try { await expect(fixture.execute()).rejects.toMatchObject({ code: "lease_lost" }) }
+      finally { await fixture.runtime.close() }
+      expect(fixture.allocated).toHaveLength(1)
+      const stepId = fixture.allocated[0]!
+      const agenda = fixture.durableEvents.find(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE && event.correlationId === stepId)
+      const input = overrides?.firstStep === false ? accepted : original
+      expect(agenda?.payload).toMatchObject({ schemaVersion: COGNITIVE_AGENDA_RECEIPT_SCHEMA_VERSION,
+        resumeFence: { inputThroughSequence: String(input.acceptedSequence), consumedInputIds: [input.id] } })
+      expect(fixture.authorizeUsage).not.toHaveBeenCalled()
+      expect(fixture.requestSamples).toEqual([])
+      const restart = () => fixture.startProcess({ ...restartLease, ownerId: "bounded-agenda-replacement", leaseVersion: restartLease.leaseVersion + 1 }, false)
+      return { ...fixture, stepId, agenda: agenda!, restart }
+    }
+
+    it.each(["model already started", "legacy receipt without a fence", "non-Objective Turn"] as const)(
+      "keeps the normal next Step for bounded v1 with %s", async reason => {
+        const fixture = await cutCommittedBoundedAgenda({
+          ...(reason === "model already started" ? { firstCut: "after-model-start" } : {}),
+          ...(reason === "non-Objective Turn" ? { nonObjective: true } : {}),
+        })
+        if (reason === "legacy receipt without a fence") {
+          const { resumeFence: _fence, ...legacyReceipt } = fixture.agenda.payload as Record<string, unknown>
+          fixture.agenda.payload = legacyReceipt
+        }
+        const initialStarts = fixture.durableEvents.filter(event => event.type === "model.started")
+        expect(initialStarts).toHaveLength(reason === "model already started" ? 1 : 0)
+        const next = await fixture.restart()
+        try { await expect(next.execute()).resolves.toMatchObject({ status: "failed" }) }
+        finally { await next.runtime.close() }
+        expect(fixture.allocated).toHaveLength(2)
+        const successor = fixture.allocated[1]
+        expect(fixture.started.mock.calls[1]?.[0]).toMatchObject({ stepId: successor, ordinal: 1 })
+        expect(fixture.started.mock.calls[1]?.[0]).not.toHaveProperty("preAgendaStep")
+        expect(fixture.durableEvents.filter(event => event.type === "model.started")).toEqual([
+          ...initialStarts, expect.objectContaining({ correlationId: successor }),
+        ])
+        expect(fixture.requestSamples.map(request => request.metadata.stepId)).toEqual([successor])
+        expect(fixture.authorizeUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ stepId: successor }))
+      },
+    )
+
+    it.each([
+      { evidence: "malformed fence", error: "cognitive_agenda_receipt_invalid" },
+      { evidence: "different cursor", error: "cognitive_agenda_resume_fence_invalid" },
+      { evidence: "duplicate agenda", error: "committed_agenda_resume_fence_invalid" },
+    ] as const)("rejects an unretired bounded v1 with $evidence", async ({ evidence, error }) => {
+      const fixture = await cutCommittedBoundedAgenda()
+      const payload = fixture.agenda.payload as Record<string, unknown>
+      if (evidence === "duplicate agenda") fixture.durableEvents.push({
+        ...fixture.agenda, id: "duplicate-bounded-agenda", idempotencyKey: "competing-bounded-agenda",
+        sequence: String(BigInt(String(fixture.agenda.sequence)) + 1n),
+      })
+      else fixture.agenda.payload = { ...payload, resumeFence: evidence === "malformed fence"
+        ? { inputThroughSequence: "6" } : { inputThroughSequence: "7", consumedInputIds: [original.id] } }
+      const next = await fixture.restart()
+      try { await expect(next.execute()).rejects.toThrow(error) }
+      finally { await next.runtime.close() }
+      expect(fixture.started).toHaveBeenCalledTimes(1)
+      expect(fixture.durableEvents.filter(event => event.type === "model.started")).toEqual([])
+      expect(fixture.authorizeUsage).not.toHaveBeenCalled()
+      expect(fixture.requestSamples).toEqual([])
+    })
+
+    it("rechecks the plan revision when rebuilding the bounded v1 context", async () => {
+      const fixture = await cutCommittedBoundedAgenda({ changePlanOnRestart: true, maxSteps: 1 })
+      const next = await fixture.restart()
+      try { await expect(next.execute()).resolves.toMatchObject({ status: "failed", summary: "persistence_conflict" }) }
+      finally { await next.runtime.close() }
+      expect(fixture.started.mock.calls[1]?.[0]).toMatchObject({ stepId: fixture.stepId, preAgendaStep: { stepId: fixture.stepId } })
+      expect(fixture.allocated).toEqual([fixture.stepId])
+      expect(fixture.durableEvents.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE)).toEqual([fixture.agenda])
+      expect(fixture.durableEvents.filter(event => event.type === "model.started")).toEqual([])
+      expect(fixture.authorizeUsage).not.toHaveBeenCalled()
+      expect(fixture.requestSamples).toEqual([])
+    })
+
+    it.each([
+      { rejectAdmission: "stop", firstStep: true, error: "task_graph_parent_fenced" },
+      { rejectAdmission: "lease", firstStep: true, error: "task_graph_turn_fenced" },
+      { rejectAdmission: "predecessor", firstStep: false, error: "pre-agenda Step proof" },
+    ] as const)("applies the existing $rejectAdmission fence when reopening a bounded v1 Step", async ({ rejectAdmission, firstStep, error }) => {
+      const fixture = await cutCommittedBoundedAgenda({ rejectAdmission, firstStep, maxSteps: firstStep ? 1 : 2 })
+      const pendingQuestionReads = fixture.readPendingQuestion.mock.calls.length
+      const next = await fixture.restart()
+      try { await expect(next.execute()).rejects.toThrow(error) }
+      finally { await next.runtime.close() }
+      expect(fixture.started.mock.calls[1]?.[0]).toMatchObject({ stepId: fixture.stepId, preAgendaStep: { stepId: fixture.stepId } })
+      expect(fixture.allocated).toEqual([fixture.stepId])
+      expect(fixture.durableEvents.filter(event => event.type === "model.started")).toEqual([])
+      expect(fixture.readPendingQuestion).toHaveBeenCalledTimes(pendingQuestionReads)
+      expect(fixture.authorizeUsage).not.toHaveBeenCalled()
+      expect(fixture.requestSamples).toEqual([])
+    })
+
+    it.each([
+      { steerOrder: "while the Worker was down", steerOnRebuild: false },
+      { steerOrder: "during the rebuilt context", steerOnRebuild: true },
+    ])("retires the exact bounded v1 Step when a newer steer won $steerOrder", async ({ steerOnRebuild }) => {
+      const fixture = await cutCommittedBoundedAgenda({ steerOnRebuild })
+      if (!steerOnRebuild) fixture.acceptNewerSteer()
+      const next = await fixture.restart()
+      try { await expect(next.execute()).resolves.toMatchObject({ status: "failed" }) }
+      finally { await next.runtime.close() }
+      expect(fixture.allocated).toHaveLength(2)
+      const successor = fixture.allocated[1]
+      const closures = fixture.durableEvents.filter(event => event.type === "step.completed" && event.correlationId === fixture.stepId)
+      expect(closures).toMatchObject([{ causationId: "newer-steer-acceptance", payload: { errorCode: "agenda_superseded_by_steer" } }])
+      expect(fixture.durableEvents.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE && event.correlationId === fixture.stepId)).toEqual([fixture.agenda])
+      expect(fixture.durableEvents.filter(event => event.type === "step.started" && event.correlationId === successor))
+        .toMatchObject([{ causationId: closures[0]?.id }])
+      expect(fixture.appended.mock.calls.filter(([event]) => event.type === "model.started" && event.correlationId === fixture.stepId
+        && event.owner.kind === "turn" && event.owner.leaseVersion === restartLease.leaseVersion + 1))
+        .toHaveLength(steerOnRebuild ? 1 : 0)
+      expect(fixture.durableEvents.filter(event => event.type === "model.started")).toMatchObject([{ correlationId: successor }])
+      expect(fixture.readNewerSteer()).toMatchObject({ status: "consumed", consumedByStepId: successor })
+      expect(fixture.requestSamples.map(request => request.metadata.stepId)).toEqual([successor])
+      expect(fixture.authorizeUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ stepId: successor }))
     })
 
     it.each([
