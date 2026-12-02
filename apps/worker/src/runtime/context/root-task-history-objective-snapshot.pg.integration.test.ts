@@ -16,6 +16,7 @@ import { createCanonicalTurnContextBuilder } from "../canonical-turn-context-bui
 import type { DirectRootTaskHistoryReader } from "../canonical-turn-root-task-history.js"
 import { TurnEngine } from "../turns/turn-engine.js"
 import type { TurnEngineOptions, TurnEngineStore } from "../turns/turn-engine-types.js"
+import { COGNITIVE_AGENDA_EVENT_TYPE } from "../turns/cognitive-agenda-receipt.js"
 import type { TurnLease } from "../turns/lease.js"
 import {
   acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness,
@@ -1280,6 +1281,16 @@ const probeRootStatuses = new Set(["queued", "running", "retrying", "waiting", "
   "failed", "interrupted", "cancelled", "closed"])
 const probeStepStatuses = new Set(["streaming", "waiting_for_tool", "waiting_for_approval", "waiting_for_user",
   "completed", "failed", "interrupted", "cancelled"])
+// The Step store can persist an arbitrary error.code. Keep only the known pre-model failure codes.
+const probeStepErrorCodes = new Set([
+  "turn_execution_failed", "persistence_conflict", "invalid_output", "budget_exhausted",
+  "lease_lost", "lease_not_available", "checkpoint_conflict", "owner_conflict", "store_conflict",
+  "reference_owner_mismatch", "reference_owner_unknown", "attachment_owner_unknown",
+  "context_estimate_exceeded", "invalid_request",
+  // PostgreSQL invalid data, constraints, transaction, permissions, schema and cancellation.
+  "22023", "22P02", "23503", "23505", "23514", "25P02", "40001", "40P01",
+  "42501", "42703", "42883", "42P01", "55P03", "57014",
+])
 
 function probeStatus(value: unknown, statuses: ReadonlySet<string>) {
   if (value === null || value === undefined) return "absent"
@@ -1302,6 +1313,17 @@ async function nativeProbeCaptureCheckpoint(observer: Pick<Pool, "query">, ancho
         root."status" AS "rootStatus",
         COALESCE(root."leaseOwner" IS NOT NULL AND root."leaseExpiresAt" > CURRENT_TIMESTAMP, false) AS "rootLease",
         step."status" AS "stepStatus", step."errorCode" IS NOT NULL AS "stepError",
+        CASE WHEN step."errorCode" = ANY($7::text[]) THEN step."errorCode" END AS "knownStepErrorCode",
+        COALESCE(step."ordinal" = 0, false) AS "firstStep",
+        EXISTS (SELECT 1 FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId"
+          AND event."turnId" = turn."id" AND event."taskId" = root."id" AND event."type" = 'step.started'
+          AND event."correlationId" = step."id") AS "stepStarted",
+        COALESCE(accepted."status" = 'consumed' AND accepted."consumedByStepId" = step."id"
+          AND accepted."consumedAt" IS NOT NULL AND step."inputThroughSequence" >= accepted."acceptedSequence"
+          AND step."consumedInputIds" @> jsonb_build_array(accepted."id"), false) AS "inputCheckpoint",
+        EXISTS (SELECT 1 FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId"
+          AND event."turnId" = turn."id" AND event."taskId" = root."id" AND event."type" = $6
+          AND event."correlationId" = step."id") AS "agendaPersisted",
         EXISTS (SELECT 1 FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId"
           AND event."turnId" = turn."id" AND event."taskId" = root."id" AND event."type" = 'model.started'
           AND event."correlationId" = step."id") AS "modelStarted",
@@ -1315,12 +1337,14 @@ async function nativeProbeCaptureCheckpoint(observer: Pick<Pool, "query">, ancho
           AND root."turnId" = turn."id" AND root."rootTaskId" = root."id" AND root."parentTaskId" IS NULL
           AND root."role" = 'orchestrator'
         LEFT JOIN LATERAL (
-          SELECT "id", "status", "errorCode" FROM "agent_steps" WHERE "sessionId" = turn."sessionId"
+          SELECT "id", "status", "errorCode", "ordinal", "inputThroughSequence", "consumedInputIds"
+            FROM "agent_steps" WHERE "sessionId" = turn."sessionId"
             AND "turnId" = turn."id" AND "taskId" = root."id"
           ORDER BY "ordinal" DESC, "attempt" DESC, "id" DESC LIMIT 1
         ) AS step ON true
         WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3`,
-      values: [anchor.turnId, anchor.sessionId, anchor.userId, anchor.inputId, ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE],
+      values: [anchor.turnId, anchor.sessionId, anchor.userId, anchor.inputId, ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE,
+        COGNITIVE_AGENDA_EVENT_TYPE, [...probeStepErrorCodes]],
       query_timeout: 1_000,
     }
     const result = await observer.query<Record<string, unknown>>(query)
@@ -1331,6 +1355,9 @@ async function nativeProbeCaptureCheckpoint(observer: Pick<Pool, "query">, ancho
       turnLease: row.turnLease === true, turnError: row.turnError === true,
       root: probeStatus(row.rootStatus, probeRootStatuses), rootLease: row.rootLease === true,
       step: probeStatus(row.stepStatus, probeStepStatuses), stepError: row.stepError === true,
+      stepErrorCode: row.stepError === true ? probeStatus(row.knownStepErrorCode ?? "other", probeStepErrorCodes) : "absent",
+      firstStep: row.firstStep === true, stepStarted: row.stepStarted === true,
+      inputCheckpoint: row.inputCheckpoint === true, agendaPersisted: row.agendaPersisted === true,
       modelStarted: row.modelStarted === true, snapshotPresent: row.snapshotPresent === true,
     } }
   } catch {
@@ -1360,20 +1387,38 @@ describe("native v3 probe failure checkpoint", () => {
     const query = vi.fn(async () => ({ rows: [{
       turnStatus: "in_progress", turnLease: true, turnError: false, rootStatus: "running",
       rootLease: true, stepStatus: "streaming", stepError: false, modelStarted: true, snapshotPresent: false,
+      firstStep: true, stepStarted: true, inputCheckpoint: true, agendaPersisted: true,
     }] }))
     const observed = await nativeProbeCaptureCheckpoint({ query } as unknown as Pick<Pool, "query">, anchor,
       worker(["OWNER_BUILD_PROBE_MODEL_NOT_SELECTED"], false))
     expect(query).toHaveBeenCalledOnce()
     expect(query).toHaveBeenCalledWith(expect.objectContaining({
-      values: [anchor.turnId, anchor.sessionId, anchor.userId, anchor.inputId, ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE],
+      values: [anchor.turnId, anchor.sessionId, anchor.userId, anchor.inputId, ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE,
+        COGNITIVE_AGENDA_EVENT_TYPE, [...probeStepErrorCodes]],
       query_timeout: 1_000,
     }))
     expect(observed).toEqual({
       process: { exited: false, watcherFailed: false, selected: false, notSelected: true, captureFailed: false },
       durable: { available: true, turn: "in_progress", turnLease: true, turnError: false, root: "running",
-        rootLease: true, step: "streaming", stepError: false, modelStarted: true, snapshotPresent: false },
+        rootLease: true, step: "streaming", stepError: false, stepErrorCode: "absent", firstStep: true, stepStarted: true,
+        inputCheckpoint: true, agendaPersisted: true, modelStarted: true, snapshotPresent: false },
     })
   })
+
+  it.each(["checkpoint_conflict", "persistence_conflict", "42501", "turn_execution_failed"])(
+    "reports known Step code %s with only the committed pre-model phases",
+    async knownStepErrorCode => {
+      const query = vi.fn(async () => ({ rows: [{
+        turnStatus: "failed", rootStatus: "failed", stepStatus: "failed", stepError: true, knownStepErrorCode,
+        firstStep: true, stepStarted: true, inputCheckpoint: false, agendaPersisted: false, modelStarted: false,
+      }] }))
+      const observed = await nativeProbeCaptureCheckpoint({ query } as unknown as Pick<Pool, "query">, anchor, worker())
+      expect(observed.durable).toMatchObject({
+        available: true, turn: "failed", root: "failed", step: "failed", stepError: true, stepErrorCode: knownStepErrorCode,
+        firstStep: true, stepStarted: true, inputCheckpoint: false, agendaPersisted: false, modelStarted: false,
+      })
+    },
+  )
 
   it("withholds unbound durable rows and excludes raw process, error and status text", async () => {
     const rows = vi.fn(async () => ({ rows: [] }))
@@ -1384,10 +1429,13 @@ describe("native v3 probe failure checkpoint", () => {
       durable: { available: false },
     })
     const probe = { query: vi.fn(async () => ({ rows: [{
-      turnStatus: "private-status", rootStatus: null, stepStatus: null, turnLease: "private-lease", turnError: true,
+      turnStatus: "private-status", rootStatus: null, stepStatus: "failed", turnLease: "private-lease", turnError: true,
+      stepError: true, knownStepErrorCode: "private-error", stepStarted: "private-step", inputCheckpoint: "private-input",
+      agendaPersisted: "private-agenda",
     }] })) } as unknown as Pick<Pool, "query">
     const closed = await nativeProbeCaptureCheckpoint(probe, anchor, worker())
-    expect(closed.durable).toMatchObject({ available: true, turn: "other", turnLease: false, turnError: true, root: "absent", step: "absent" })
+    expect(closed.durable).toMatchObject({ available: true, turn: "other", turnLease: false, turnError: true, root: "absent",
+      step: "failed", stepError: true, stepErrorCode: "other", stepStarted: false, inputCheckpoint: false, agendaPersisted: false })
     expect(JSON.stringify(closed)).not.toContain("private")
   })
 })
