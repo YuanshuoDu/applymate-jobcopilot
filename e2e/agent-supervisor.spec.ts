@@ -89,7 +89,7 @@ function turn(sessionId: string, turnId: string, status: string, activeStepId: s
 
 function rootWaitTask(sessionId: string) {
   return { id: ROOT_WAIT_TASK, sessionId, turnId: TURN_A, rootTaskId: ROOT_WAIT_TASK, parentTaskId: null,
-    role: 'orchestrator', taskType: 'root', status: 'waiting', goal: 'Find current roles', hasResult: false, updatedAt: times.updated }
+    role: 'orchestrator', taskType: 'root', status: 'waiting', goal: 'Find current roles', hasResult: true, updatedAt: times.updated }
 }
 
 function runningRootTurn(sessionId = SESSION_A) {
@@ -100,7 +100,7 @@ function runningRootTurn(sessionId = SESSION_A) {
 
 function runningRootTask(sessionId = SESSION_A) {
   return { id: RUNNING_ROOT_TASK, sessionId, turnId: RUNNING_ROOT_TURN, rootTaskId: RUNNING_ROOT_TASK, parentTaskId: null,
-    role: 'orchestrator', taskType: 'root', status: 'running', goal: RUNNING_ROOT_GOAL, hasResult: false,
+    role: 'orchestrator', taskType: 'root', status: 'running', goal: RUNNING_ROOT_GOAL, hasResult: true,
     attemptCount: 2, failureReason: null, createdAt: '2026-10-27T11:58:01.000Z', updatedAt: RUNNING_ROOT_TASK_UPDATED_AT }
 }
 

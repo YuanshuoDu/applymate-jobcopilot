@@ -55,7 +55,7 @@ function currentRootWaitSelectionId(input: {
   const root = roots[0]
   if (!root || !safeId(root.id) || root.id !== root.rootTaskId || root.parentTaskId !== null
     || root.sessionId !== sessionId || root.turnId !== rootTurn.id || root.role !== 'orchestrator'
-    || root.taskType !== 'root' || root.hasResult !== false || !observeRootTask(root, watermark) || root.status !== 'waiting') return null
+    || root.taskType !== 'root' || typeof root.hasResult !== 'boolean' || !observeRootTask(root, watermark) || root.status !== 'waiting') return null
   const nodeId = `task:${root.id}`
   return flattenTaskTree(tree).some(node => node.kind === 'task' && node.id === nodeId) ? nodeId : null
 }
