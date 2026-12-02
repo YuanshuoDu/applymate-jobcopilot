@@ -22,7 +22,7 @@ import { protocolScope, type ApprovalScopeInput } from "@/lib/agent/approval/typ
 import type { ApplicationPackage, PipelineCtx } from "@/lib/agent/types"
 
 import { createWorkbenchSubmitEnqueueRestartWitness, openWorkbenchSubmitEnqueueRestartSocket, postWorkbenchApprovalExpectingCut,
-  WORKBENCH_SUBMIT_RECOVERY_READY, WORKBENCH_SUBMIT_RECOVERY_SCAN } from "./workbench-submit-enqueue-restart.fixture"
+  WORKBENCH_SUBMIT_RECOVERY_READY, WORKBENCH_SUBMIT_RECOVERY_SCAN, WORKBENCH_SUBMIT_RECOVERY_SCAN_EMPTY } from "./workbench-submit-enqueue-restart.fixture"
 import { provisionWorkbenchRestartRoles } from "./workbench-submit-enqueue-restart-role.fixture"
 
 vi.mock("@/lib/safe-auth", () => ({ safeAuth: async () => null }))
@@ -338,7 +338,8 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       const parts = pending.split("\n")
       pending = parts.pop() ?? ""
       const lines = parts.map(line => line.trim()).filter(line => mode === "workbench-submit-recovery-publisher"
-        ? line === WORKBENCH_SUBMIT_RECOVERY_READY || line === WORKBENCH_SUBMIT_RECOVERY_SCAN : Boolean(line))
+        ? line === WORKBENCH_SUBMIT_RECOVERY_READY || line === WORKBENCH_SUBMIT_RECOVERY_SCAN || line === WORKBENCH_SUBMIT_RECOVERY_SCAN_EMPTY
+        : Boolean(line))
       target.push(...lines)
       if (target === child.lines) {
         for (const line of lines) captureMultipartRuntimeObservationLine(child.runtimeObservationLines, line)
@@ -3195,8 +3196,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       stage = "restart_ready"
       publisher = spawnFixture("workbench-submit-recovery-publisher", "pre-intent", publisherScope)
       await waitLine(publisher, WORKBENCH_SUBMIT_RECOVERY_READY)
-      stage = "restart_owner_scan"
-      await waitLine(publisher, WORKBENCH_SUBMIT_RECOVERY_SCAN)
+      stage = "restart_owner_scan_empty"
+      await waitLine(publisher, WORKBENCH_SUBMIT_RECOVERY_SCAN_EMPTY)
       await stopFixture(publisher)
       if (publisher.exitCode !== 0) throw new Error("workbench_submit_recovery_publisher_restart_stop_unconfirmed")
       await transport.join()

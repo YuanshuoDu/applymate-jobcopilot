@@ -6,6 +6,7 @@ import { Readable } from "node:stream"
 export const WORKBENCH_SUBMIT_RECOVERY_PATH = "/__applymate_internal/workbench-submit-enqueue-recovery"
 export const WORKBENCH_SUBMIT_RECOVERY_READY = "WORKBENCH_SUBMIT_RECOVERY_PUBLISHER_READY"
 export const WORKBENCH_SUBMIT_RECOVERY_SCAN = "WORKBENCH_SUBMIT_RECOVERY_OWNER_SCAN_COMMITTED"
+export const WORKBENCH_SUBMIT_RECOVERY_SCAN_EMPTY = "WORKBENCH_SUBMIT_RECOVERY_OWNER_SCAN_EMPTY"
 
 type Phase = "approval" | "recovery"
 type Hooks = {

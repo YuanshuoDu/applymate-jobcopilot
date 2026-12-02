@@ -23,6 +23,7 @@ const { createWorkbenchSubmitRecoveryRelay, runWorkbenchSubmitRecoveryPublisher 
 const path = "/__applymate_internal/workbench-submit-enqueue-recovery"
 const ready = "WORKBENCH_SUBMIT_RECOVERY_PUBLISHER_READY"
 const scanCommitted = "WORKBENCH_SUBMIT_RECOVERY_OWNER_SCAN_COMMITTED"
+const scanEmpty = "WORKBENCH_SUBMIT_RECOVERY_OWNER_SCAN_EMPTY"
 const topic = "application.submit.enqueue-handoff.v1"
 const ownerId = "full-loop-user-synthetic"
 const handoffId = "application-submit-enqueue-handoff-" + "0".repeat(64)
@@ -139,7 +140,7 @@ describe("one Workbench recovery fixture relay", () => {
 
 type Sql = { text: string; values: unknown[] }
 function fixturePool(options: {
-  pending?: boolean; restricted?: boolean; scoped?: boolean; gateCommit?: Promise<void>; scanTag?: string
+  pending?: boolean; emptyPage?: boolean; restricted?: boolean; scoped?: boolean; gateCommit?: Promise<void>; scanTag?: string
 } = {}) {
   const statements: Array<Sql & { transaction: number }> = []
   const commitSubmitted = vi.fn()
@@ -158,7 +159,9 @@ function fixturePool(options: {
       if (text.startsWith("SELECT set_config")) return { command: "SELECT", rows: [{ set_config: values[1] }] }
       if (text.includes("row_security_active")) return { command: "SELECT", rows: [{ active: transaction === 1 || options.scoped !== false }] }
       if (text.includes('FROM "agent_outbox"')) {
-        return { command: "SELECT", rows: values[4] && options.pending ? [{ ownerId, handoffId }] : [] }
+        const pending = values[4] && options.pending && (values[3] === null || !options.emptyPage)
+        const rows = pending ? [{ ownerId, handoffId }] : []
+        return { command: "SELECT", rows, rowCount: rows.length }
       }
       if (text === "COMMIT" && transaction > 1) {
         commitSubmitted()
@@ -209,7 +212,7 @@ describe("Workbench recovery publisher-only child", () => {
     expect(child.report).not.toHaveBeenCalled()
   })
 
-  it("emits the scan marker after the committed zero-row pass, never from readiness alone", async () => {
+  it("emits both scan markers after the empty upper-key transaction commits", async () => {
     let finishCommit!: () => void
     const gateCommit = new Promise<void>(resolveCommit => { finishCommit = resolveCommit })
     const { statements, commitSubmitted } = fixturePool({ gateCommit })
@@ -219,16 +222,33 @@ describe("Workbench recovery publisher-only child", () => {
     try {
       await vi.waitFor(() => expect(commitSubmitted).toHaveBeenCalledOnce())
       expect(child.report.mock.calls).toEqual([[ready]])
-      expect(statements.filter(statement => statement.text.includes('FROM "agent_outbox"')).map(read => read.values[4]))
-        .toEqual([0, 1])
+      expect(statements.filter(statement => statement.text.includes('FROM "agent_outbox"')).map(read => read.values.slice(2)))
+        .toEqual([[null, null, 0], [null, null, 1]])
       finishCommit()
-      await vi.waitFor(() => expect(child.report.mock.calls).toEqual([[ready], [scanCommitted]]))
+      await vi.waitFor(() => expect(child.report.mock.calls).toEqual([[ready], [scanCommitted], [scanEmpty]]))
       expect(fetcher).not.toHaveBeenCalled()
     } finally {
       finishCommit()
       child.input.end()
       await child.running
     }
+  })
+
+  it("reports only a committed scan when its upper-key read is nonempty and its bounded page is empty", async () => {
+    const { statements } = fixturePool({ pending: true, emptyPage: true })
+    const fetcher = vi.fn<typeof fetch>()
+    vi.stubGlobal("fetch", fetcher)
+    const child = startChild()
+    try {
+      await vi.waitFor(() => expect(child.report).toHaveBeenCalledWith(scanCommitted))
+      const firstScan = statements.filter(statement => statement.transaction === 2 && statement.text.includes('FROM "agent_outbox"'))
+      expect(firstScan.map(read => read.values.slice(2))).toEqual([[null, null, 1], [null, handoffId, 25]])
+      expect(fetcher).not.toHaveBeenCalled()
+    } finally {
+      child.input.end()
+      await child.running
+    }
+    expect(child.report.mock.calls).toEqual([[ready], [scanCommitted]])
   })
 
   it("does not claim a scan commit when PostgreSQL returns a rollback tag", async () => {

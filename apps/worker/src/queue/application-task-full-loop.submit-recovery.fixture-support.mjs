@@ -17,6 +17,7 @@ const TOPIC = "application.submit.enqueue-handoff.v1"
 const REDIS = "redis://127.0.0.1:6379/15"
 const READY = "WORKBENCH_SUBMIT_RECOVERY_PUBLISHER_READY"
 const SCAN_COMMITTED = "WORKBENCH_SUBMIT_RECOVERY_OWNER_SCAN_COMMITTED"
+const SCAN_EMPTY = "WORKBENCH_SUBMIT_RECOVERY_OWNER_SCAN_EMPTY"
 const FORWARDED_HEADERS = ["content-type", "content-length", "content-encoding", "x-agent-worker-secret"]
 
 function unavailable() {
@@ -112,7 +113,7 @@ function observeOwnerScans(pool, ownerId, report) {
   return {
     async connect() {
       const client = await pool.connect()
-      let begun = false, tenantSet = false, scoped = false, scanned = false
+      let begun = false, tenantSet = false, scoped = false, scanned = false, emptyUpperKey = false
       return {
         release: () => client.release(),
         async query(input, parameters = []) {
@@ -125,10 +126,19 @@ function observeOwnerScans(pool, ownerId, report) {
           if (text.includes("pg_catalog.row_security_active")) {
             scoped = tenantSet && values[0] === ownerId && result.rows.length === 1 && result.rows[0]?.active === true
           }
-          if (scoped && isOwnerNomination(text, values, ownerId, result)) scanned = true
+          if (scoped && isOwnerNomination(text, values, ownerId, result)) {
+            // The first limit-one DESC read with no cursor is the scan's upper-key lookup.
+            emptyUpperKey = !scanned && values[2] === null && values[3] === null && values[4] === 1
+              && /ORDER BY receipt\."id" DESC\s+LIMIT \$5\s*$/.test(text)
+              && result.rows.length === 0 && result.rowCount === 0
+            scanned = true
+          }
           if (!reported && scanned && text === "COMMIT" && result.command === "COMMIT") {
             reported = true
-            try { report(SCAN_COMMITTED) } catch { /* The parent requires the marker for its witness. */ }
+            try {
+              report(SCAN_COMMITTED)
+              if (emptyUpperKey) report(SCAN_EMPTY)
+            } catch { /* The parent requires the marker for its witness. */ }
           }
           return result
         },
