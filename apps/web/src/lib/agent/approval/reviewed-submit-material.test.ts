@@ -142,7 +142,10 @@ async function fixture(kind: "reviewed" | "legacy" | "objective" = "reviewed") {
       starts.filter(row => matches(row, where)).slice(0, take)) },
     job: { findFirst: findFirst([job]) },
     agentApproval: { findFirst: findFirst([approval]) },
-    agentArtifact: { findFirst: findFirst(artifacts) },
+    agentArtifact: { findFirst: vi.fn(async ({ where, select }: Query & { select?: Where }) => {
+      const row = artifacts.find(candidate => matches(candidate, where)) ?? null
+      return row && select ? Object.fromEntries(Object.entries(row).filter(([field]) => select[field] === true)) : row
+    }) },
     subAgentTask: { findFirst: findFirst([sourceRoot]),
       findMany: vi.fn(async ({ where, take }: Query & { take: number }) => fillers.filter(row => matches(row, where)).slice(0, take)) },
     agentItem: { findFirst: findFirst([graph]) },
@@ -294,6 +297,9 @@ describe("reviewed submit material", () => {
     ["missing immutable manifest", s => { s.artifacts.shift() }],
     ["bad manifest resource hash", s => { s.base.hash = hashArtifactContent("changed") }],
     ["bad manifest identity", s => { s.base.evidenceRefs = [] }],
+    ["foreign base manifest", s => { s.base.userId = "foreign" }],
+    ["non-base manifest lineage", s => { s.base.version = 2 }],
+    ["extra fields in the closed manifest", s => { s.base.content = { ...(s.base.content as object), unrelated: true } }],
     ["unknown manifest version", s => { s.base.content = { ...(s.base.content as object), schemaVersion: "unknown" } }],
     ["answers drift", s => { s.task.confirmedAnswers.rightToWork = "changed" }],
     ["unowned form CV", s => { s.resume.userId = "foreign" }],
@@ -386,6 +392,14 @@ describe("reviewed submit proof at the Web queue boundary", () => {
   it("writes one intent under the owner fence and the actual v2 proof, with identity only in durable data", async () => {
     const state = await fixture(), mounted = await mountQueue(state)
     const result = await mounted.submit()
+    expect(state.tx.agentArtifact.findFirst).toHaveBeenNthCalledWith(1, {
+      where: { id: `application:${applicationTaskId}`, userId },
+      select: {
+        id: true, userId: true, jobId: true, artifactType: true, lifecycle: true,
+        baseId: true, baseHash: true, hash: true, version: true, previousHash: true, constraintHash: true,
+        provenanceRefs: true, evidenceRefs: true, content: true,
+      },
+    })
     expect(state.trace).toEqual(["transaction", "hint", "source-fence", "verify-fence", "session", "turn", "task", "job",
       "approval", "source-read", "source-read", "source-read", "task-cas", "job-cas", "event-write", "outbox-write", "activity-write", "commit"])
     expect(state.task.workerTaskId).toBe(result.taskId)

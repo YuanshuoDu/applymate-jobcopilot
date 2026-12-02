@@ -21,6 +21,10 @@ import { EXTENSION_TOKEN_AUDIENCE, EXTENSION_TOKEN_ISSUER, getAuthJwtSecret } fr
 import { protocolScope, type ApprovalScopeInput } from "@/lib/agent/approval/types"
 import type { ApplicationPackage, PipelineCtx } from "@/lib/agent/types"
 
+import { createWorkbenchSubmitEnqueueRestartWitness, openWorkbenchSubmitEnqueueRestartSocket, postWorkbenchApprovalExpectingCut,
+  WORKBENCH_SUBMIT_RECOVERY_READY, WORKBENCH_SUBMIT_RECOVERY_SCAN, WORKBENCH_SUBMIT_RECOVERY_SCAN_EMPTY } from "./workbench-submit-enqueue-restart.fixture"
+import { provisionWorkbenchRestartRoles } from "./workbench-submit-enqueue-restart-role.fixture"
+
 vi.mock("@/lib/safe-auth", () => ({ safeAuth: async () => null }))
 
 const DATABASE_URL = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
@@ -34,6 +38,7 @@ const reviewedDestination = "https://boards.greenhouse.io/example-reviewed/jobs/
 const reviewedMultipartDestination = "https://boards.greenhouse.io/example-reviewed-native/jobs/1"
 const reviewedBridgeSecret = `full-loop-reviewed-bridge-${runId}`
 const reviewedBridgeSocket = join(tmpdir(), `am-${runId.slice(0, 16)}-rf.sock`)
+const workbenchRecoverySocket = join(tmpdir(), `am-${runId.slice(0, 16)}-sr.sock`)
 const ids = {
   user: `full-loop-user-${runId}`,
   foreignUser: `full-loop-foreign-${runId}`,
@@ -47,6 +52,7 @@ const ids = {
 const multipartCandidate = { userId: `${ids.user}-multipart`, resumeId: `${ids.resume}-multipart`, email: `m${candidateEmail}` }
 const preIntentCandidate = { userId: `${ids.user}-pre-intent`, resumeId: `${ids.resume}-pre-intent`, email: `p${candidateEmail}` }
 const postIntentCandidate = { userId: `${ids.user}-post-intent`, resumeId: `${ids.resume}-post-intent`, email: `q${candidateEmail}` }
+const submitRecoveryCandidate = { userId: `${ids.user}-submit-recovery`, resumeId: `${ids.resume}-submit-recovery`, email: `w${candidateEmail}` }
 const SAFE_DIAGNOSTIC_ERROR_CODES = new Set([
   "turn_execution_failed",
   "no_progress",
@@ -293,9 +299,16 @@ async function assertEgressBlocked(): Promise<void> {
   }
 }
 
-function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker",
-  terminalWitness: "pre-intent" | "post-intent" = "pre-intent",
+function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker" | "workbench-submit-recovery-publisher",
+  reviewedWitness: "pre-intent" | "post-intent" | "submit-recovery" = "pre-intent",
+  recoveryPublisher?: { ownerId: string; pgUrl: string },
 ): Child {
+  if ((mode === "workbench-submit-recovery-publisher") !== Boolean(recoveryPublisher)) {
+    throw new Error("workbench_submit_recovery_publisher_scope_missing")
+  }
+  if (reviewedWitness === "submit-recovery" && mode !== "reviewed-pre-intent-worker") {
+    throw new Error("workbench_submit_recovery_fill_worker_mode_invalid")
+  }
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode], {
     cwd: workerCwd,
     env: {
@@ -306,12 +319,16 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       AGENT_TURN_REDIS_TEST_DISPOSABLE: "true", RUN_AGENT_TURN_REDIS_INTEGRATION: "1",
       CLOAK_PROXY_URL: "http://127.0.0.1:9443", APPLICATION_TASK_FULL_LOOP_SOCKET_PATH: socketPath,
       APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH: reviewedBridgeSocket,
+      WORKBENCH_SUBMIT_RECOVERY_SOCKET: workbenchRecoverySocket,
+      ...(recoveryPublisher ? { WORKBENCH_SUBMIT_RECOVERY_OWNER_ID: recoveryPublisher.ownerId,
+        WORKBENCH_SUBMIT_RECOVERY_PUBLISHER_PG_URL: recoveryPublisher.pgUrl } : {}),
       APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST: mode === "worker" ? "true" : "false",
       BULLMQ_STALLED_INTERVAL_MS: "30000",
       ...(mode !== "site" ? {
-        APPLICATION_TASK_FULL_LOOP_USER_ID: mode === "reviewed-submit-worker" ? multipartCandidate.userId
+        APPLICATION_TASK_FULL_LOOP_USER_ID: reviewedWitness === "submit-recovery" ? submitRecoveryCandidate.userId
+          : mode === "reviewed-submit-worker" ? multipartCandidate.userId
           : mode === "reviewed-pre-intent-worker"
-            ? (terminalWitness === "post-intent" ? postIntentCandidate : preIntentCandidate).userId : ids.user,
+            ? (reviewedWitness === "post-intent" ? postIntentCandidate : preIntentCandidate).userId : ids.user,
       } : {}),
     },
     stdio: ["pipe", "pipe", "pipe"],
@@ -324,7 +341,9 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       pending += String(chunk)
       const parts = pending.split("\n")
       pending = parts.pop() ?? ""
-      const lines = parts.map(line => line.trim()).filter(Boolean)
+      const lines = parts.map(line => line.trim()).filter(line => mode === "workbench-submit-recovery-publisher"
+        ? line === WORKBENCH_SUBMIT_RECOVERY_READY || line === WORKBENCH_SUBMIT_RECOVERY_SCAN || line === WORKBENCH_SUBMIT_RECOVERY_SCAN_EMPTY
+        : Boolean(line))
       target.push(...lines)
       if (target === child.lines) {
         for (const line of lines) captureMultipartRuntimeObservationLine(child.runtimeObservationLines, line)
@@ -1610,13 +1629,15 @@ function captureMultipartWakeDiagnostic(scope: MultipartWakeScope, ack?: Respons
 
 type MultipartWakeDiagnostic = Awaited<ReturnType<typeof captureMultipartWakeDiagnostic>>
 
-async function startReviewedSource(label: "positive" | "denied" | "multipart" | "pre-intent" | "post-intent"): Promise<ReviewedScenario> {
+async function startReviewedSource(label: "positive" | "denied" | "multipart" | "pre-intent" | "post-intent" | "submit-recovery"): Promise<ReviewedScenario> {
   const candidate = label === "multipart" ? multipartCandidate
-    : label === "pre-intent" ? preIntentCandidate : label === "post-intent" ? postIntentCandidate : undefined
+    : label === "pre-intent" ? preIntentCandidate : label === "post-intent" ? postIntentCandidate
+      : label === "submit-recovery" ? submitRecoveryCandidate : undefined
   const { userId, id: resumeId } = await seedCandidate(candidate)
   if (!worker || exited(worker)) {
     if (label === "pre-intent") throw new Error("reviewed_pre_intent_worker_inactive")
     if (label === "post-intent") throw new Error("reviewed_post_intent_worker_inactive")
+    if (label === "submit-recovery") throw new Error("workbench_submit_recovery_fill_worker_missing")
     worker = spawnFixture("worker")
     await waitLine(worker, "WORKER_READY", 90_000)
   }
@@ -2137,7 +2158,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     expect((await requestFixtureStats()).submitCount).toBe(1)
   }, 300_000)
 
-  async function witnessReviewedFill(label: "positive" | "multipart" | "pre-intent" | "post-intent",
+  async function witnessReviewedFill(label: "positive" | "multipart" | "pre-intent" | "post-intent" | "submit-recovery",
     cleanup?: (callback: () => Promise<void>) => void,
   ) {
     const bridgeOffset = reviewedBridgeAttempts.length
@@ -2921,6 +2942,324 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
     }
     if (failure) throw new Error(failure)
+  }, 300_000)
+
+
+  it("recovers one Workbench enqueue across an original approval cut and a restarted publisher with a lost ACK", async () => {
+    if (!applyQueue) throw new Error("workbench_submit_recovery_apply_queue_unavailable")
+    const queue = applyQueue
+    checkTlsAndIsolation()
+    const firstScope = reviewedScopes.length, applyWasPaused = await queue.isPaused()
+    let approvedFill: ReviewedFillWitness | undefined
+    let publisher: Child | undefined
+    let transport: Awaited<ReturnType<typeof openWorkbenchSubmitEnqueueRestartSocket>> | undefined
+    let roles: Awaited<ReturnType<typeof provisionWorkbenchRestartRoles>> | undefined
+    let recoveryDb: PrismaClient | undefined
+    let restoreRecovery: (() => void) | undefined
+    let stage = "apply_queue_setup"
+    let failure: Error | undefined
+    try {
+      await queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 10_000)
+      stage = "reviewed_fill_worker"
+      await stopFixture(worker)
+      const originalWorker = spawnFixture("reviewed-pre-intent-worker", "submit-recovery")
+      worker = originalWorker
+      await waitLine(originalWorker, "WORKER_READY", 90_000)
+
+      stage = "reviewed_fill"
+      const fill = approvedFill = await witnessReviewedFill("submit-recovery")
+      const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId } = fill
+      const turnWhere = { id: fillTurnId, userId, sessionId }
+      const waitId = "agent-wait:approval:" + approvalId
+      const toolCallId = "application-submit:" + applicationTaskId
+      const actionsPath = "/api/agent/sessions/" + sessionId + "/actions"
+      stage = "reviewed_fill_quiescence"
+      if (worker !== originalWorker || exited(originalWorker)) throw new Error("workbench_submit_recovery_fill_worker_missing")
+      const isolationError = "workbench_submit_recovery_apply_isolation_unconfirmed"
+      const shutdownFailure = await stopReviewedPreIntentFixture(originalWorker)
+      if (shutdownFailure) {
+        stage = "reviewed_fill_quiescence_" + shutdownFailure
+        throw new Error(isolationError)
+      }
+      stage = "apply_worker_exit"
+      if (originalWorker.exitCode !== 0) throw new Error(isolationError)
+      worker = undefined
+
+      const isolationDeadline = Date.now() + 10_000
+      stage = "apply_queue_pause"
+      if (!await queueOperationBeforeDeadline(queue, () => queue.isPaused(), isolationDeadline)) throw new Error(isolationError)
+      stage = "apply_worker_count"
+      if (await queueOperationBeforeDeadline(queue, () => queue.getWorkersCount(), isolationDeadline) !== 0) throw new Error(isolationError)
+
+      stage = "receipt"
+      const [legacy, autoApply, handoffs, { GET }, { POST }] = await Promise.all([
+        import("@/lib/agent/approval/legacy-receipt"), import("@/lib/auto-apply"),
+        import("@/lib/agent/approval/workbench-submit-enqueue-handoff"),
+        import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route"),
+        import("@/app/api/agent/sessions/[id]/actions/route"),
+      ])
+      const pending = await testDb.agentTurn.findUniqueOrThrow({ where: turnWhere,
+        select: { revision: true, rootTaskId: true, status: true, leaseOwnerId: true, input: true } })
+      if (pending.status !== "waiting_for_approval" || !pending.rootTaskId || pending.leaseOwnerId !== null) {
+        throw new Error("workbench_submit_recovery_wait_unavailable")
+      }
+      const token = await signedBearer(userId)
+      const issued = await GET(apiRequest("/api/agent/sessions/" + sessionId + "/approvals/" + approvalId, token, "GET"), {
+        params: Promise.resolve({ id: sessionId, approvalId }),
+      })
+      const nonce = issued.status === 200 ? jsonString(await jsonResponse(issued), "receiptNonce") : undefined
+      if (!nonce) throw new Error("workbench_submit_recovery_receipt_unavailable")
+
+      const browserBefore = await requestFixtureStats()
+      const browserFingerprint = (stats: FixtureStats) => [
+        stats.submitCount, stats.reviewedSubmitCount, stats.deniedBrowserWriteCount, stats.reviewedReceiverRequestCount,
+        stats.reviewedReceiverAcceptedCount, stats.reviewedReceiverReceiptCount, stats.reviewedGetCount,
+        stats.reviewedMaterialExactCount, stats.blocked.length,
+        stats.requests.filter(request => request.startsWith("POST /example")).length,
+      ]
+      let approvedFingerprint: string | undefined, enqueuedFingerprint: string | undefined
+      let roleChecks = 0, foregroundCalls = 0
+      let receive: ((request: Request) => Promise<Response>) | undefined
+
+      async function readCommit(phase: "approval" | "recovery") {
+        const [turn, approval, wait, decisions, receipts, task, job, events, outboxes, typedAttempts, reservations, lockedQueue, scopedJobs, stats] =
+          await Promise.all([
+            testDb.agentTurn.findUniqueOrThrow({ where: turnWhere, select: { status: true, rootTaskId: true, revision: true, input: true } }),
+            testDb.agentApproval.findFirstOrThrow({ where: { id: approvalId, userId, sessionId, jobId, turnId: fillTurnId,
+              taskId: applicationTaskId, type: "submit_application" }, select: { status: true, consumedAt: true, scopeHash: true,
+              decidedAt: true, revision: true, toolCallId: true } }),
+            testDb.agentItem.findFirstOrThrow({ where: { id: waitId, sessionId, turnId: fillTurnId, type: "approval_request" },
+              select: { status: true, revision: true, completedAt: true, content: true } }),
+            testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId, type: "approval.resolved" }, take: 2 }),
+            testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: handoffs.WORKBENCH_SUBMIT_ENQUEUE_HANDOFF_TOPIC }, take: 2 }),
+            testDb.applicationTask.findFirstOrThrow({ where: { id: applicationTaskId, userId, sessionId, jobId, fillTurnId,
+              fillTurnSessionId: sessionId, fillTurnUserId: userId }, select: { status: true, checkpoint: true, workerTaskId: true, question: true } }),
+            testDb.job.findFirstOrThrow({ where: { id: jobId, userId }, select: { status: true, workflowState: true, appliedAt: true } }),
+            testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: { in: [
+              "submission_queued", "submission_execution_started", "submission_execution_settled", "submission_evidence_recorded",
+            ] } }, take: 2, select: { id: true, type: true, actor: true, data: true } }),
+            testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" }, take: 2 }),
+            testDb.submissionAttempt.count({ where: { OR: [{ receiptId: approvalId }, { userId, jobId }] } }),
+            testDb.agentActionReservation.count({ where: { OR: [{ approvalId }, { userId, sessionId, turnId: fillTurnId }] } }),
+            queue.isPaused(), submitQueueJobs(), requestFixtureStats(),
+          ])
+        const receipt = receipts[0], decision = decisions[0], approvedTurnRevision = pending.revision + 1
+        const handoff = handoffs.parseWorkbenchSubmitEnqueueHandoff(receipt?.payload)
+        const waitContent = jsonRecord(wait.content)
+        if (!handoff || receipts.length !== 1 || !decision || decisions.length !== 1 || !approval.scopeHash
+          || !approval.decidedAt || approval.status !== "approved" || approval.consumedAt !== null || approval.toolCallId !== toolCallId
+          || approval.revision + 2 !== approvedTurnRevision || turn.status !== "waiting_for_approval" || turn.revision !== approvedTurnRevision
+          || turn.rootTaskId !== pending.rootTaskId || !isDeepStrictEqual(turn.input, pending.input)
+          || handoff.userId !== userId || handoff.sessionId !== sessionId || handoff.fillTurnId !== fillTurnId
+          || handoff.applicationTaskId !== applicationTaskId || handoff.jobId !== jobId || handoff.approvalId !== approvalId
+          || handoff.decisionEventId !== decision.id || handoff.scopeHash !== approval.scopeHash || handoff.approvedTurnRevision !== approvedTurnRevision
+          || wait.status !== "completed" || wait.revision !== 1 || !wait.completedAt || waitContent?.approvalId !== approvalId
+          || waitContent.decision !== "approved" || waitContent.toolCallId !== toolCallId || waitContent.responseAvailable !== true
+          || waitContent.action !== "submit_application" || waitContent.receiptRevision !== approval.revision
+          || waitContent.scopeHash !== approval.scopeHash || waitContent.respondedAt !== approval.decidedAt.toISOString()
+          || !handoffs.matchesWorkbenchSubmitEnqueueDecision(decision, { ...handoff, toolCallId })) {
+          throw new Error("workbench_submit_recovery_decision_unconfirmed")
+        }
+        const identity = handoffs.workbenchSubmitEnqueueHandoffIdentity(handoff)
+        if (!receipt || receipt.id !== identity.id || receipt.idempotencyKey !== identity.idempotencyKey
+          || receipt.topic !== identity.topic || receipt.aggregateId !== identity.aggregateId || receipt.attemptCount !== 0 || receipt.lastError !== null
+          || !lockedQueue || await queue.getWorkersCount() !== 0 || typedAttempts !== 0 || reservations !== 0 || foregroundCalls !== 0
+          || scopedJobs.some(entry => jsonString(entry.data, "applicationTaskId") === applicationTaskId)
+          || !isDeepStrictEqual(browserFingerprint(stats), browserFingerprint(browserBefore))) {
+          throw new Error("workbench_submit_recovery_external_execution_or_identity_unconfirmed")
+        }
+        const approvalProof = createHash("sha256").update(JSON.stringify([approval, wait, receipt.id, receipt.createdAt, handoff, decision.id, decision.sequence.toString()])).digest("hex")
+        if (phase === "approval") {
+          if (receipt.publishedAt !== null || task.status !== "waiting_for_authorization" || task.checkpoint !== "form_filled"
+            || task.workerTaskId !== null || task.question !== null || job.status !== "saved" || job.workflowState !== "ready_to_apply"
+            || job.appliedAt !== null || events.length !== 0 || outboxes.length !== 0) {
+            throw new Error("workbench_submit_recovery_pre_enqueue_unconfirmed")
+          }
+          const committed = await testDb.$queryRaw<Array<{ same: boolean }>>(Prisma.sql`
+            SELECT (approval.xmin = wait.xmin AND wait.xmin = decision.xmin AND decision.xmin = handoff.xmin) AS same
+            FROM "agent_approvals" AS approval
+            JOIN "agent_items" AS wait ON wait."id" = ${waitId}
+            JOIN "agent_events" AS decision ON decision."id" = ${decision.id}
+            JOIN "agent_outbox" AS handoff ON handoff."id" = ${receipt.id}
+            WHERE approval."id" = ${approvalId}
+          `)
+          if (committed.length !== 1 || committed[0]?.same !== true) throw new Error("workbench_submit_recovery_approval_atomicity_unconfirmed")
+          approvedFingerprint = approvalProof
+          return
+        }
+        const event = events[0], dispatch = outboxes[0], workerTaskId = task.workerTaskId
+        if (!receipt.publishedAt || approvedFingerprint !== approvalProof || !workerTaskId || !dispatch || outboxes.length !== 1
+          || dispatch.publishedAt !== null || dispatch.attemptCount !== 0 || dispatch.lastError !== null
+          || task.status !== "filling" || task.checkpoint !== "submission_authorized" || task.question !== null
+          || job.status !== "saved" || job.workflowState !== "queued" || job.appliedAt !== null
+          || !event || events.length !== 1 || event.type !== "submission_queued" || event.actor !== "user"
+          || !isDeepStrictEqual(event.data, { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId,
+            receiptId: approvalId, constraintHash: approval.scopeHash, workerTaskId })
+          || !await matchesReviewedPreIntentSubmitOutbox(dispatch, { userId, sessionId, jobId, applicationTaskId, fillTurnId,
+            receiptId: approvalId, constraintHash: approval.scopeHash }, workerTaskId)
+          || await queue.getJob(workerTaskId) !== undefined || roleChecks !== 2) {
+          throw new Error("workbench_submit_recovery_enqueue_commit_unconfirmed")
+        }
+        const committed = await testDb.$queryRaw<Array<{ same: boolean }>>(Prisma.sql`
+          SELECT (task.xmin = job.xmin AND job.xmin = event.xmin AND event.xmin = dispatch.xmin
+            AND dispatch.xmin = handoff.xmin) AS same
+          FROM "application_tasks" AS task
+          JOIN "Job" AS job ON job."id" = ${jobId}
+          JOIN "application_task_events" AS event ON event."id" = ${event.id}
+          JOIN "agent_outbox" AS dispatch ON dispatch."id" = ${dispatch.id}
+          JOIN "agent_outbox" AS handoff ON handoff."id" = ${receipt.id}
+          WHERE task."id" = ${applicationTaskId}
+        `)
+        if (committed.length !== 1 || committed[0]?.same !== true) throw new Error("workbench_submit_recovery_enqueue_atomicity_unconfirmed")
+        const fingerprint = createHash("sha256").update(JSON.stringify([receipt.publishedAt, task, job, event.id, dispatch.id, dispatch.createdAt])).digest("hex")
+        if (enqueuedFingerprint && enqueuedFingerprint !== fingerprint) throw new Error("workbench_submit_recovery_enqueue_identity_changed")
+        enqueuedFingerprint = fingerprint
+      }
+      const witness = createWorkbenchSubmitEnqueueRestartWitness({
+        actionPath: actionsPath,
+        approve: request => POST(new NextRequest(request), { params: Promise.resolve({ id: sessionId }) }),
+        receive: request => {
+          if (!receive) throw new Error("workbench_submit_recovery_receiver_unavailable")
+          return receive(request)
+        },
+        observeCommit: readCommit,
+      })
+      stage = "approval_commit_cut"
+      transport = await openWorkbenchSubmitEnqueueRestartSocket(workbenchRecoverySocket, witness)
+      const capability = handoffs.createWorkbenchSubmitEnqueueCapability()
+      const resolveApproval = legacy.resolveWorkbenchApprovalAtRevision
+      const approved = vi.spyOn(legacy, "resolveWorkbenchApprovalAtRevision").mockImplementation(async (db, input, signal) => {
+        if (!witness.activeApproval()) return resolveApproval(db, input, signal)
+        if (input.userId !== userId || input.sessionId !== sessionId || input.approval.id !== approvalId || input.approval.jobId !== jobId
+          || input.expectedTurnId !== fillTurnId || input.expectedRevision !== pending.revision || input.decision !== "approved" || signal !== undefined) {
+          throw new Error("workbench_submit_recovery_approval_scope_conflict")
+        }
+        const resolved = await resolveApproval(db, input, capability)
+        if (resolved.disposition !== "canonical_wait" || resolved.result.disposition !== "resolved") {
+          throw new Error("workbench_submit_recovery_approval_commit_unavailable")
+        }
+        return witness.approvalCommitted()
+      })
+      const ordinaryQueue = autoApply.queueAutonomousApplication
+      const foreground = vi.spyOn(autoApply, "queueAutonomousApplication").mockImplementation(async input => {
+        if (input.applicationTaskId !== applicationTaskId || input.userId !== userId || input.sessionId !== sessionId) return ordinaryQueue(input)
+        foregroundCalls += 1
+        throw new Error("workbench_submit_recovery_foreground_enqueue_reached")
+      })
+      try {
+        await postWorkbenchApprovalExpectingCut({ socketPath: workbenchRecoverySocket, path: actionsPath, bearer: token, body: {
+          type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
+          expectedTurnId: fillTurnId, expectedRevision: pending.revision,
+        } })
+        await transport.join()
+        expect(witness.snapshot()).toEqual({ approvals: 1, deliveries: 0, browserAckDropped: true, publisherAckDropped: false })
+        console.log("WORKBENCH_SUBMIT_RECOVERY_APPROVAL_COMMITTED_AND_CUT")
+      } finally {
+        approved.mockRestore()
+        foreground.mockRestore()
+      }
+
+      stage = "restricted_receiver"
+      roles = await provisionWorkbenchRestartRoles(testDb, databaseUrl, fill)
+      recoveryDb = new PrismaClient({ datasources: { db: { url: roles.webPgUrl } } })
+      const prisma = globalThis as typeof globalThis & { prisma?: PrismaClient }
+      const priorPrisma = prisma.prisma
+      const runtimeMode = process.env.RLS_RUNTIME_MODE, candidateRole = process.env.RLS_CANDIDATE_ROLE
+      const restoreVariable = (name: string, value: string | undefined) => {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+      const restricted = roles
+      let restoreProbe: (() => void) | undefined
+      restoreRecovery = () => {
+        restoreProbe?.()
+        if (priorPrisma === undefined) delete prisma.prisma
+        else prisma.prisma = priorPrisma
+        restoreVariable("RLS_RUNTIME_MODE", runtimeMode)
+        restoreVariable("RLS_CANDIDATE_ROLE", candidateRole)
+        vi.resetModules()
+      }
+      // Evaluate the real Web receiver and its runtime client under a separate limited LOGIN.
+      vi.resetModules()
+      prisma.prisma = recoveryDb
+      process.env.RLS_RUNTIME_MODE = "on"
+      process.env.RLS_CANDIDATE_ROLE = restricted.webRole
+      const tenant = await import("@/lib/db/tenant-context")
+      const withTenant = tenant.withTenantContext
+      const transactionProbe = vi.spyOn(tenant, "withTenantContext").mockImplementation((owner, callback) => withTenant(owner, async tx => {
+        if (owner !== userId) throw new Error("workbench_submit_recovery_web_owner_conflict")
+        await restricted.assertWebTransaction(tx)
+        roleChecks += 1
+        return callback(tx)
+      }))
+      restoreProbe = () => transactionProbe.mockRestore()
+      const secret = process.env.AGENT_WORKER_SECRET
+      if (!secret) throw new Error("workbench_submit_recovery_secret_unavailable")
+      const { createWorkbenchSubmitEnqueueReceiver } = await import("@/lib/agent/approval/workbench-submit-enqueue-receiver")
+      receive = createWorkbenchSubmitEnqueueReceiver({ secret })
+
+      stage = "publisher_ready"
+      const publisherScope = { ownerId: userId, pgUrl: restricted.publisherPgUrl }
+      publisher = spawnFixture("workbench-submit-recovery-publisher", "pre-intent", publisherScope)
+      await waitLine(publisher, WORKBENCH_SUBMIT_RECOVERY_READY)
+      stage = "publisher_scan"
+      await waitLine(publisher, WORKBENCH_SUBMIT_RECOVERY_SCAN)
+      stage = "publisher_commit_cut"
+      await pollReviewed("workbench_submit_recovery_publisher_cut_missing", async () => {
+        transport!.check()
+        if (!publisher || exited(publisher)) throw new Error("workbench_submit_recovery_publisher_inactive")
+        return witness.snapshot().publisherAckDropped ? true : null
+      }, 30_000)
+      await transport.join()
+      await stopFixture(publisher)
+      if (publisher.exitCode !== 0) throw new Error("workbench_submit_recovery_publisher_stop_unconfirmed")
+      console.log("WORKBENCH_SUBMIT_RECOVERY_RESTRICTED_ENQUEUE_COMMITTED_AND_CUT")
+
+      stage = "restart_ready"
+      publisher = spawnFixture("workbench-submit-recovery-publisher", "pre-intent", publisherScope)
+      await waitLine(publisher, WORKBENCH_SUBMIT_RECOVERY_READY)
+      stage = "restart_owner_scan_empty"
+      await waitLine(publisher, WORKBENCH_SUBMIT_RECOVERY_SCAN_EMPTY)
+      await stopFixture(publisher)
+      if (publisher.exitCode !== 0) throw new Error("workbench_submit_recovery_publisher_restart_stop_unconfirmed")
+      await transport.join()
+      expect(witness.snapshot()).toEqual({ approvals: 1, deliveries: 1, browserAckDropped: true, publisherAckDropped: true })
+      await readCommit("recovery")
+      console.log("WORKBENCH_SUBMIT_RECOVERY_RESTART_VERIFIED")
+    } catch (error) {
+      const detail = error instanceof Error && /^workbench_submit_recovery_[a-z_]+$/.test(error.message) ? " " + error.message : ""
+      failure = new Error("workbench_submit_recovery_fixture_failed " + stage + detail)
+    } finally {
+      let cleanupFailure: string | undefined
+      const cleanup = async (label: string, action: () => void | Promise<void>) => {
+        try { await action() }
+        catch { cleanupFailure ??= label }
+      }
+      await cleanup("publisher", () => stopFixture(publisher))
+      await cleanup("socket", () => transport?.close())
+      await cleanup("receiver", async () => {
+        restoreRecovery?.()
+        await recoveryDb?.$disconnect()
+      })
+      await cleanup("roles", () => roles?.close())
+      await cleanup("scope", async () => {
+        await queue.pause()
+        await stopFixture(worker)
+        worker = undefined
+        const scopes = reviewedScopes.slice(firstScope), scope = scopes[0]
+        if (scopes.length > 1 || (scope && scope.userId !== submitRecoveryCandidate.userId)) {
+          throw new Error("workbench_submit_recovery_cleanup_scope_unconfirmed")
+        }
+        if (scope) await clearReviewedPreIntentWork(queue, scope, approvedFill)
+        if (!applyWasPaused) await queue.resume()
+      })
+      if (cleanupFailure) {
+        const message = "workbench_submit_recovery_cleanup_failed " + cleanupFailure
+        if (!failure) failure = new Error(message)
+        else console.error(message)
+      }
+    }
+    if (failure) throw failure
   }, 300_000)
 
   let reviewedBrowserContained = false

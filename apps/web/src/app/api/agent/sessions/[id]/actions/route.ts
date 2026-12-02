@@ -2,7 +2,8 @@ import { NextRequest } from "next/server"
 import { db } from "@/lib/db"
 import { err, isErrorResponse, ok, requireAuth } from "@/lib/api-helpers"
 import { applicationFillTaskGraphEnabled, queueApplicationFill, queueAutonomousApplication } from "@/lib/auto-apply"
-import { resolveLegacyApproval } from "@/lib/agent/approval/legacy-receipt"
+import { resolveLegacyApproval, resolveWorkbenchApprovalAtRevision } from "@/lib/agent/approval/legacy-receipt"
+import { readWorkbenchApprovalFence, verifyWorkbenchSubmitReplay } from "@/lib/agent/approval/decision"
 import { updateAgentSession } from "@/lib/agent/session/repository"
 import { resumeLegacyApprovalTurnInTransaction } from "@/lib/agent/approval/legacy-approval-fence"
 import { captureSubmitQueueRetryAttempt, markSubmitQueueRetry } from "@/lib/agent/session-actions/submit-queue-retry"
@@ -22,38 +23,43 @@ type RouteCtx = { params: Promise<{ id: string }> }
 export async function POST(req: NextRequest, ctx: RouteCtx) {
   const auth = await requireAuth(req)
   if (isErrorResponse(auth)) return auth
-
   const { id } = await ctx.params
   const session = await db.agentSession.findFirst({ where: { id, userId: auth.userId }, select: { id: true } })
   if (!session) return err("Session not found", 404)
-
-  const action = readBody(await req.json().catch(() => null))
+  const requestBody = await req.json().catch(() => null)
+  const workbenchFence = readWorkbenchApprovalFence(requestBody)
+  if (workbenchFence === false) return err("Workbench approval scope is invalid", 422)
+  const action = readBody(requestBody)
   if (!action) return err("Unsupported action type", 400)
-  if (action.type === "approval_response" && action.reviewedSourceTurnId && !action.approvalId) {
+  if (action.type === "approval_response" && action.reviewedSourceTurnId && !action.approvalId)
     return err("A reviewed source selector requires an approval", 400)
-  }
+  if (workbenchFence && (action.type !== "approval_response" || !action.approvalId || action.reviewedSourceTurnId))
+    return err("Workbench approval scope requires a submission receipt", 422)
   if (action.type === "create_automation") return handleCreateAutomationAction(id, auth.userId, action)
   if (action.type === "retry_application_fill") return handleRetryApplicationFillAction(id, auth.userId, action)
   if (action.type === "confirm_submission_not_received") return handleConfirmSubmissionNotReceivedAction(id, auth.userId, action)
-
-  let approval: (ScopedApproval & { taskId: string | null }) | null = null
+  let approval: (ScopedApproval & { taskId: string | null; scopeHash: string | null; nonceHash: string | null }) | null = null
   let canonicalSubmissionApproved = false
   if (action.approvalId) {
     approval = await db.agentApproval.findFirst({
       where: { id: action.approvalId, sessionId: id, userId: auth.userId, status: "pending" },
       select: {
         id: true, type: true, payload: true, taskId: true, turnId: true, toolCallId: true, jobId: true,
-        revision: true, expiresAt: true, resourceHash: true, materialHash: true, answersHash: true,
+        revision: true, expiresAt: true, resourceHash: true, materialHash: true, answersHash: true, scopeHash: true, nonceHash: true,
       },
     })
     if (!approval) {
       if (action.decision === "approved" && action.receiptNonce) {
-        const replay = await replayConsumedSubmitApproval({
+        const replayProof = workbenchFence ? await verifyWorkbenchSubmitReplay(db, {
+          sessionId: id, userId: auth.userId, approvalId: action.approvalId, nonce: action.receiptNonce,
+          turnId: workbenchFence.expectedTurnId, expectedRevision: workbenchFence.expectedRevision,
+        }).catch(() => false) : true
+        const replay = replayProof ? await replayConsumedSubmitApproval({
           sessionId: id, userId: auth.userId, approvalId: action.approvalId, receiptNonce: action.receiptNonce,
-        })
+        }) : null
         if (replay) return replay
       }
-      if (action.decision === "approved" && applicationFillTaskGraphEnabled()) {
+      if (!workbenchFence && action.decision === "approved" && applicationFillTaskGraphEnabled()) {
         const prior = await db.agentApproval.findFirst({
           where: { id: action.approvalId, sessionId: id, userId: auth.userId, status: "approved", type: "review_application" },
           select: { payload: true },
@@ -86,6 +92,8 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
       return err("A reviewed source selector is only valid for an approved review application", 400)
     }
 
+    if (workbenchFence && (approval.type !== "submit_application" || (action.decision !== "approved" && action.decision !== "rejected")
+      || approval.turnId !== workbenchFence.expectedTurnId)) return err("Workbench submission receipt no longer matches the selected action", 409)
     const policyError = approvalActionPolicyError(approval, action.decision, Boolean(action.receiptNonce), auth.userId, id)
     if (policyError) return policyError
     if (action.decision === "approved" && !action.receiptNonce) return err("A scoped receipt is required to approve this action", 428)
@@ -96,23 +104,16 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
       if (aiAccess === "exhausted") return err("Monthly AI credits exhausted", 429)
     }
     try {
-      const resolutionOptions = {
-        beforeResolve: action.decision === "approved"
-          ? () => validateReceiptForApproval(approval!, action.receiptNonce!, auth.userId, id)
-          : undefined,
-        ...(approval.type === "review_application" && action.decision === "approved"
-          ? {
-              ...(action.receiptNonce ? { receiptNonce: action.receiptNonce } : {}),
-              ...(action.reviewedSourceTurnId ? { requestedSourceTurnId: action.reviewedSourceTurnId } : {}),
-            }
-          : {}),
-      }
-      const resolution = await resolveLegacyApproval(db, {
-        approval,
-        userId: auth.userId,
-        sessionId: id,
-        decision: action.decision === "approved" ? "approved" : "rejected",
-      }, resolutionOptions)
+      const decision = action.decision === "approved" ? "approved" : "rejected"
+      const reviewed = approval.type === "review_application" && decision === "approved"
+      const scope = { approval, userId: auth.userId, sessionId: id, decision } as const
+      const resolution = workbenchFence
+        ? await resolveWorkbenchApprovalAtRevision(db, { ...scope, ...workbenchFence, nonce: action.receiptNonce })
+        : await resolveLegacyApproval(db, {
+            ...scope, ...(reviewed ? { receiptNonce: action.receiptNonce, requestedSourceTurnId: action.reviewedSourceTurnId } : {}),
+          }, {
+            beforeResolve: decision === "approved" ? () => validateReceiptForApproval(approval!, action.receiptNonce!, auth.userId, id) : undefined,
+          })
       if (resolution?.disposition === "canonical_wait") {
         const canonicalSubmissionDeclined = approval.type === "submit_application"
           && (action.decision === "rejected" || action.decision === "cancelled")
@@ -161,9 +162,8 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
       return legacyApprovalErrorResponse(error, "Approval could not be resolved")
     }
   }
-  if (action.decision === "approved" && approval?.type === "tailor_resume") {
+  if (action.decision === "approved" && approval?.type === "tailor_resume")
     return handleApprovedResumeTailoring(id, auth.userId, action, approval)
-  }
   if (action.decision === "approved" && approval?.type === "confirm_tailored_resume") {
     return handleConfirmedTailoredResume(id, auth.userId, approval)
   }
@@ -203,10 +203,10 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
         },
       })
       projectedEvent = serializeEvent(event)
-      await updateAgentSession(db, { sessionId: id, status: "running", completedAt: null })
-      return ok({ event: projectedEvent })
+      await db.agentSession.updateMany({ where: { id, userId: auth.userId, status: { notIn: ["aborted", "archived"] } }, data: { status: "running", completedAt: null } })
+      return ok({ event: projectedEvent, queued: true, taskId: queued.taskId, duplicate: false })
     } catch {
-      return ok({ event: projectedEvent, queued: true, taskId: queued.taskId, projectionPending: true })
+      return ok({ event: projectedEvent, queued: true, taskId: queued.taskId, duplicate: false, projectionPending: true })
     }
   }
 
