@@ -889,6 +889,9 @@ describe("createCanonicalTurnRuntime", () => {
   it.each([
     { name: "private certified Objective", mode: "certified", optIn: true, crossSession: true, objective: true, expected: true },
     { name: "private explicit reader with no v2 queue publication", mode: "certified-explicit", optIn: true, crossSession: true, objective: true, expected: undefined },
+    { name: "private explicit-v3 native source trigger", mode: "certified-explicit", optIn: "explicit-v3", crossSession: true, objective: true, expected: "explicit-v3" },
+    { name: "explicit-v3 request without explicit reader", mode: "certified", optIn: "explicit-v3", crossSession: true, objective: true, expected: undefined },
+    { name: "v2 request with explicit reader", mode: "certified-explicit", optIn: true, crossSession: true, objective: true, expected: undefined },
     { name: "no process opt-in", mode: "certified", optIn: undefined, crossSession: true, objective: true, expected: undefined },
     { name: "cross-Session memory is off", mode: undefined, optIn: true, crossSession: false, objective: true, expected: undefined },
     { name: "ordinary planning", mode: "certified", optIn: true, crossSession: true, objective: false, expected: undefined },

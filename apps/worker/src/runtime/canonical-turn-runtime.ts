@@ -72,7 +72,7 @@ export type CanonicalTurnRuntimeOptions = {
   readonly turnEngineStoreFactory?: (pool: pg.Pool, terminalGuard?: Parameters<typeof createPgTurnEngineStore>[1]) => TurnEngineStore
   /** Process-local opt-in. Certified reads require the native context and terminal paths. */
   readonly privateTerminalHistoryMaintenance?: true | "certified" | "certified-explicit"
-  readonly privateObjectiveHistoryBuildIntent?: true
+  readonly privateObjectiveHistoryBuildIntent?: true | "explicit-v3"
   readonly turnBoundaryCompactionRunner?: (input: Parameters<typeof runTurnBoundaryContextCompaction>[0]) => Promise<{ readonly status: string }>
   readonly contextBuilderFactory?: (input: { pool: pg.Pool; scope: { userId: string } }) => TurnEngineOptions["contextBuilder"]
   readonly lifecycleSinkFactory?: (input: { lease: TurnLease; store: TurnEngineStore; owner: ExecutionOwnerFence }) => ToolLifecycleSink
