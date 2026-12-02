@@ -2,6 +2,7 @@ import type pg from "pg"
 
 import type { CanonicalTurnRuntimeOptions } from "../runtime/canonical-turn-runtime.js"
 import type { ProductionAgentFlags } from "../runtime/production-agent-flags.js"
+import type { RootTaskHistoryEligibleOwnerBuildDispatcherOptions } from "./root-task-history-eligible-owner-build-dispatcher.js"
 import type { ProductionChildRuntimeOptions } from "../runtime/subagents/production-child-runtime.js"
 import type { SubagentExecutor } from "./subagent-queue.js"
 import type {
@@ -33,7 +34,7 @@ export type ProductionWorkerRuntimeInput = {
   readonly pool: pg.Pool
   readonly workerId: string
   readonly productionFlags: ProductionAgentFlags
-  readonly rootTaskHistoryOwnerBuild?: true
+  readonly rootTaskHistoryOwnerBuild?: true | RootTaskHistoryEligibleOwnerBuildDispatcherOptions
   readonly onBootstrapReady?: ProductionAgentRuntimeStartupOptions["onBootstrapReady"]
   readonly startAgentRunWorker: ProductionAgentRuntimeStartupOptions["startAgentRunWorker"]
 }
@@ -67,7 +68,7 @@ export async function startProductionWorkerRuntime(
     bootstrapOptions: () => ({
       ...(childExecutor ? { subagents: { execute: childExecutor } } : {}),
       ...(waitResolver ? { waitResolver } : {}),
-      ...(input.rootTaskHistoryOwnerBuild === true ? { rootTaskHistoryOwnerBuild: true } : {}),
+      ...(input.rootTaskHistoryOwnerBuild !== undefined ? { rootTaskHistoryOwnerBuild: input.rootTaskHistoryOwnerBuild } : {}),
     }),
     onBootstrapReady: input.onBootstrapReady,
     startAgentRunWorker: input.startAgentRunWorker,

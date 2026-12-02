@@ -34,8 +34,8 @@ vi.mock("../../redis.js", () => ({ redisConnection: {}, redisCommandConnection: 
 vi.mock("ioredis", () => ({ Redis: class { disconnect(): void {} } }))
 
 const ownerBuildStarter = vi.hoisted(() => vi.fn())
-vi.mock("./root-task-history-eligible-owner-build-worker.js", () => ({
-  startRootTaskHistoryEligibleOwnerBuildWorker: ownerBuildStarter,
+vi.mock("./root-task-history-eligible-owner-build-dispatcher.js", () => ({
+  startRootTaskHistoryEligibleOwnerBuild: ownerBuildStarter,
 }))
 
 function runtime(events: string[]): CanonicalTurnRuntime {
@@ -522,14 +522,15 @@ describe("private owner-history bootstrap registration", () => {
     const draining = new Promise<void>(resolve => { finishClose = resolve })
     const close = vi.fn(async () => { events.push("owner.close"); await draining })
     ownerBuildStarter.mockImplementation(async () => { events.push("owner.start"); return { close } })
+    const rootTaskHistoryOwnerBuild = { nominationPool: { connect: vi.fn() } }
     const bootstrap = await startProductionAgentRuntime({
       pool, createRuntime: async () => canonical,
-      bootstrapOptions: { ...factories, rootTaskHistoryOwnerBuild: true },
+      bootstrapOptions: { ...factories, rootTaskHistoryOwnerBuild },
       onBootstrapReady: () => { events.push("bootstrap.ready") },
       startAgentRunWorker: () => { events.push("router.start") },
     })
 
-    expect(ownerBuildStarter).toHaveBeenCalledExactlyOnceWith(pool)
+    expect(ownerBuildStarter).toHaveBeenCalledExactlyOnceWith(pool, rootTaskHistoryOwnerBuild)
     expect(events).toEqual(["owner.start", "bootstrap.ready", "router.start"])
     const closing = bootstrap.close()
     expect(bootstrap.close()).toBe(closing)
@@ -540,17 +541,34 @@ describe("private owner-history bootstrap registration", () => {
     expect(close).toHaveBeenCalledOnce()
   })
 
+  it("preserves the explicit consumer-only owner build opt-in", async () => {
+    const events: string[] = []
+    const { pool, runtime: canonical, ...factories } = fixture(events)
+    const close = vi.fn(async () => { events.push("owner.close") })
+    ownerBuildStarter.mockImplementation(async () => { events.push("owner.start"); return { close } })
+    const bootstrap = await startProductionAgentRuntime({
+      pool, createRuntime: async () => canonical,
+      bootstrapOptions: { ...factories, rootTaskHistoryOwnerBuild: true },
+      startAgentRunWorker: () => { events.push("router.start") },
+    })
+    expect(ownerBuildStarter).toHaveBeenCalledExactlyOnceWith(pool, true)
+    expect(events).toEqual(["owner.start", "router.start"])
+    await bootstrap.close()
+    expect(events[2]).toBe("owner.close")
+  })
+
   it("unwinds existing resources when the opted-in registration fails ahead of the router", async () => {
     const events: string[] = []
     const { pool, runtime: canonical, ...factories } = fixture(events)
-    const startupError = new Error("owner worker startup")
+    const startupError = new Error("owner dispatcher startup")
     ownerBuildStarter.mockRejectedValueOnce(startupError)
     const startAgentRunWorker = vi.fn()
     const onBootstrapReady = vi.fn()
+    const rootTaskHistoryOwnerBuild = { nominationPool: { connect: vi.fn() } }
 
     await expect(startProductionAgentRuntime({
       pool, createRuntime: async () => canonical,
-      bootstrapOptions: { ...factories, rootTaskHistoryOwnerBuild: true }, onBootstrapReady, startAgentRunWorker,
+      bootstrapOptions: { ...factories, rootTaskHistoryOwnerBuild }, onBootstrapReady, startAgentRunWorker,
     })).rejects.toBe(startupError)
 
     expect(onBootstrapReady).not.toHaveBeenCalled()
@@ -564,10 +582,11 @@ describe("private owner-history bootstrap registration", () => {
     const close = vi.fn(async () => { events.push("owner.close") })
     ownerBuildStarter.mockResolvedValueOnce({ close })
     const routerError = new Error("router startup")
+    const rootTaskHistoryOwnerBuild = { nominationPool: { connect: vi.fn() } }
 
     await expect(startProductionAgentRuntime({
       pool, createRuntime: async () => canonical,
-      bootstrapOptions: { ...factories, rootTaskHistoryOwnerBuild: true },
+      bootstrapOptions: { ...factories, rootTaskHistoryOwnerBuild },
       startAgentRunWorker: () => { throw routerError },
     })).rejects.toBe(routerError)
 
