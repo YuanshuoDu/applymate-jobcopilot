@@ -14,8 +14,10 @@ import {
 
 type PrepareInput = Parameters<typeof preparePrivateSettledFillRuntime>[0]
 type Flags = { relations: boolean; rls: boolean; acl: boolean; functions: boolean }
+type MissingColumn = Readonly<{ relation: string; column: string }>
 
-function fakePool(options: { catalog?: Partial<Flags>; visible?: boolean; isolated?: boolean; nomineeId?: string; scoped?: boolean } = {}) {
+function fakePool(options: { catalog?: Partial<Flags>; visible?: boolean; isolated?: boolean; nomineeId?: string; scoped?: boolean;
+  missingColumn?: MissingColumn; missingRls?: string } = {}) {
   const anchors = vi.fn<(owner: string) => void>()
   let tenant = ""
   const query = vi.fn(async (sql: string, values: readonly unknown[] = []) => {
@@ -24,7 +26,11 @@ function fakePool(options: { catalog?: Partial<Flags>; visible?: boolean; isolat
     if (sql.includes("set_config")) { tenant = String(values[1]); return { rows: [] } }
     if (sql.includes("WITH required AS")) {
       expect(tenant).not.toBe("")
-      return { rows: [{ relations: true, rls: true, acl: true, functions: true, ...options.catalog }] }
+      const required = JSON.parse(String(values[0])) as Array<{ name: string; select: string; rls?: boolean }>
+      const missingColumn = options.missingColumn && required.some(relation => relation.name === options.missingColumn?.relation
+        && relation.select.split(" ").includes(options.missingColumn.column))
+      const missingRls = options.missingRls && required.some(relation => relation.name === options.missingRls && relation.rls === true)
+      return { rows: [{ relations: true, rls: !missingRls, acl: !missingColumn, functions: true, ...options.catalog }] }
     }
     if (sql.includes("row_security_active")) return { rows: [{ scoped: options.scoped ?? true }] }
     if (sql.includes("has_column_privilege")) return { rows: [{ writable: true }] }
@@ -80,6 +86,12 @@ describe("private settled Fill runtime preparation", () => {
       ["alpha", "session-alpha", "outbox-alpha"], ["beta", "session-beta", "outbox-beta"],
     ])
     expect(sentinelReads.every(([sql]) => sql.includes('AND session."id" = $2 AND receipt."id" = $3'))).toBe(true)
+    const requiredSql = worker.query.mock.calls.find(([sql]) => sql.includes("WITH required AS"))
+    const required = JSON.parse(String(requiredSql?.[1]?.[0])) as Array<{ name: string; select: string; rls?: boolean; lock?: true }>
+    expect(required.find(relation => relation.name === "agent_approvals")?.select.split(" ")).toContain("impact")
+    expect(required.find(relation => relation.name === "agent_wait_conditions")).toEqual({
+      name: "agent_wait_conditions", rls: true, select: "id userId sessionId consumedAt",
+    })
     expect(worker.query.mock.calls.filter(([sql]) => sql.includes('FROM "submission_attempt" WHERE FALSE FOR UPDATE'))).toHaveLength(2)
     expect(nominate.query.mock.calls.every(([sql]) => !sql.includes('"payload"'))).toBe(true)
     expect(submit.connection.get).toHaveBeenCalledExactlyOnceWith("isolated:apply-tasks:private-settled-fill-readiness:lock")
@@ -102,6 +114,20 @@ describe("private settled Fill runtime preparation", () => {
     expect(submit.waitUntilReady).not.toHaveBeenCalled()
     expect(nominate.connect).not.toHaveBeenCalled()
     expect(worker.release).toHaveBeenCalledTimes(worker.connect.mock.calls.length)
+  })
+
+  it.each([
+    [{ missingColumn: { relation: "agent_approvals", column: "impact" } }, "private_settled_fill_worker_acl_unavailable"],
+    [{ missingColumn: { relation: "agent_wait_conditions", column: "consumedAt" } }, "private_settled_fill_worker_acl_unavailable"],
+    [{ missingRls: "agent_wait_conditions" }, "private_settled_fill_worker_rls_unavailable"],
+  ] as const)("fails preflight when a required wake read is unavailable: %j", async (options, reason) => {
+    const worker = fakePool(options), nominate = fakePool(), submit = queueFixture()
+    await expect(preparePrivateSettledFillRuntime({
+      workerPool: worker.pool, submitQueue: submit.queue, nomination: { pool: nominate.pool, owners: ["alpha"] },
+    })).rejects.toThrow(reason)
+    expect(submit.waitUntilReady).not.toHaveBeenCalled()
+    expect(submit.add).not.toHaveBeenCalled()
+    expect(worker.query.mock.calls.some(([sql]) => sql.includes('FROM "submission_attempt" WHERE FALSE FOR UPDATE'))).toBe(false)
   })
 
   it.each([
@@ -335,7 +361,8 @@ const fixtureColumns = {
   agent_events: "id sessionId turnId itemId taskId sequence type actor correlationId causationId idempotencyKey payload createdAt",
   agent_inputs: "id sessionId targetTurnId userId clientMessageId content delivery status acceptedSequence consumedByStepId consumedAt cancelledAt",
   agent_outbox: "id topic aggregateId idempotencyKey payload createdAt publishedAt attemptCount lastError",
-  agent_approvals: "id sessionId taskId userId turnId toolCallId jobId type status title body payload resourceHash materialHash answersHash scopeHash nonceHash revision expiresAt decidedAt consumedAt createdAt",
+  agent_approvals: "id sessionId taskId userId turnId toolCallId jobId type status title body impact payload resourceHash materialHash answersHash scopeHash nonceHash revision expiresAt decidedAt consumedAt createdAt",
+  agent_wait_conditions: "id userId sessionId consumedAt",
   application_tasks: "id userId jobId sessionId fillTurnId fillTurnSessionId fillTurnUserId workerTaskId status checkpoint completedAt error question resumeId coverLetterId confirmedAnswers updatedAt",
   application_task_events: "id taskId type actor body data createdAt",
   Job: "id userId status workflowState appliedAt url updatedAt",
@@ -389,9 +416,11 @@ describe.skipIf(!databaseUrl)("private settled Fill preparation under restricted
       await admin.query(`CREATE TABLE "${table}" (${defs})`)
     }
     const policies = await readFile(new URL("../../../web/prisma/rls/enable.sql", import.meta.url), "utf8")
+    const waitMigration = await readFile(new URL("../../../web/prisma/migrations/20260908030000_add_agent_tool_result_references/migration.sql", import.meta.url), "utf8")
     const scoped = Object.keys(fixtureColumns).filter(table => !["submission_attempt", "agent_artifact"].includes(table))
     for (const table of scoped) {
-      const policy = policies.match(new RegExp(`CREATE POLICY [^;]*? ON "${table}"[^;]*;`, "g"))
+      const policySource = table === "agent_wait_conditions" ? waitMigration : policies
+      const policy = policySource.match(new RegExp(`CREATE POLICY [^;]*? ON "${table}"[^;]*;`, "g"))
       if (policy?.length !== 1) throw new Error("Missing exact fixture RLS policy")
       await admin.query(`ALTER TABLE "${table}" ENABLE ROW LEVEL SECURITY; ${policy[0]}`)
     }
@@ -399,6 +428,8 @@ describe.skipIf(!databaseUrl)("private settled Fill preparation under restricted
       GRANT SELECT ("id","userId") ON "agent_sessions" TO "${nominateRole}";
       GRANT SELECT ("id","topic","aggregateId","publishedAt") ON "agent_outbox" TO "${nominateRole}";
       INSERT INTO "agent_sessions" ("id","userId") VALUES ('session-alpha','alpha'), ('session-beta','beta');
+      INSERT INTO "agent_wait_conditions" ("id","userId","sessionId","consumedAt") VALUES
+        ('wait-alpha','alpha','session-alpha',NULL), ('wait-beta','beta','session-beta',NULL);
       INSERT INTO "agent_outbox" ("id","aggregateId","topic","payload") VALUES
         ('outbox-alpha','session-alpha','agent.events','private-alpha'),
         ('outbox-beta','session-beta','agent.events','private-beta');`)
@@ -425,6 +456,15 @@ describe.skipIf(!databaseUrl)("private settled Fill preparation under restricted
     return preparePrivateSettledFillRuntime({ workerPool: worker, submitQueue: submit.queue, nomination: { pool: nomination, owners } })
   }
 
+  async function withSelectColumns(table: "agent_approvals" | "agent_wait_conditions", columns: string[], check: () => Promise<void>) {
+    const granted = sqlColumns(columns.join(" "))
+    await admin.query(`REVOKE SELECT ON "${table}" FROM "${workerRole}"; GRANT SELECT (${granted}) ON "${table}" TO "${workerRole}"`)
+    try { await check() }
+    finally {
+      await admin.query(`REVOKE SELECT (${granted}) ON "${table}" FROM "${workerRole}"; GRANT SELECT ON "${table}" TO "${workerRole}"`)
+    }
+  }
+
   it("uses the effective column grants and real tenant visibility on both connections", async () => {
     await expect(nomination.query(`SELECT "payload" FROM "agent_outbox" LIMIT 0`)).rejects.toMatchObject({ code: "42501" })
     const prepared = await run()
@@ -433,7 +473,44 @@ describe.skipIf(!databaseUrl)("private settled Fill preparation under restricted
     expect((await admin.query(`SELECT "id", "publishedAt" FROM "agent_outbox" ORDER BY "id"`)).rows).toEqual([
       { id: "outbox-alpha", publishedAt: null }, { id: "outbox-beta", publishedAt: null },
     ])
+    const waitClient = await worker.connect()
+    try {
+      await waitClient.query("BEGIN")
+      await waitClient.query("SELECT set_config($1,$2,true)", ["app.user_id", "alpha"])
+      expect((await waitClient.query(`SELECT "id" FROM "agent_wait_conditions"
+        WHERE "userId"=$1 AND "sessionId"=$2 AND "consumedAt" IS NULL LIMIT 1`, ["alpha", "session-alpha"])).rows)
+        .toEqual([{ id: "wait-alpha" }])
+      await waitClient.query("ROLLBACK")
+    } finally { waitClient.release() }
     await expect(run(["missing-owner"])).rejects.toThrow("private_settled_fill_owner_visibility_unavailable")
+  })
+
+  it("fails preflight when the approval wake impact column is not granted", async () => {
+    const columns = fixtureColumns.agent_approvals.split(" ").filter(column => column !== "impact")
+    await withSelectColumns("agent_approvals", columns, async () => {
+      const submit = queueFixture()
+      await expect(preparePrivateSettledFillRuntime({
+        workerPool: worker, submitQueue: submit.queue, nomination: { pool: nomination, owners: ["alpha"] },
+      })).rejects.toThrow("private_settled_fill_worker_acl_unavailable")
+      expect(submit.waitUntilReady).not.toHaveBeenCalled()
+    })
+  })
+
+  it("fails preflight when an exact wake-condition predicate column is not granted", async () => {
+    const columns = fixtureColumns.agent_wait_conditions.split(" ").filter(column => column !== "consumedAt")
+    await withSelectColumns("agent_wait_conditions", columns, async () => {
+      const submit = queueFixture()
+      await expect(preparePrivateSettledFillRuntime({
+        workerPool: worker, submitQueue: submit.queue, nomination: { pool: nomination, owners: ["alpha"] },
+      })).rejects.toThrow("private_settled_fill_worker_acl_unavailable")
+      expect(submit.waitUntilReady).not.toHaveBeenCalled()
+    })
+  })
+
+  it("fails preflight when the wait-condition tenant policy is disabled", async () => {
+    await admin.query(`ALTER TABLE "agent_wait_conditions" DISABLE ROW LEVEL SECURITY`)
+    try { await expect(run()).rejects.toThrow("private_settled_fill_worker_rls_unavailable") }
+    finally { await admin.query(`ALTER TABLE "agent_wait_conditions" ENABLE ROW LEVEL SECURITY`) }
   })
 
   it("rechecks the exact owned sentinel when an earlier outbox row appears between connections", async () => {
