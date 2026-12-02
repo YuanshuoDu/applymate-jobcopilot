@@ -1,21 +1,14 @@
 import { createHash, randomUUID } from "node:crypto"
 import { Prisma } from "@prisma/client"
-
 import { getEffectiveEntitlements } from "@/lib/entitlements"
 import { normalizeUsageOwner, UsageOwnerFenceError, type UsageAdmissionOwnerInput, type UsageExecutionOwner } from "./usage-owner-fence"
 import { reconcileAbandonedAgentUsage } from "./agent-usage-reconciliation"
 import {
-  findRootOutputReservation,
-  lockRootUsageAdmissionScope,
-  lockRootUsageReservationScope,
-  releaseRootOutputReservation,
-  reserveRootOutputTokens,
-  RootUsageReservationError,
-  settleRootOutputReservation,
-  startRootOutputReservation,
-  type RootUsageReservationRef,
+  findRootOutputReservation, lockRootUsageAdmissionScope, lockRootUsageReservationScope, releaseRootOutputReservation,
+  reserveRootOutputTokens, RootUsageReservationError, settleRootOutputReservation, startRootOutputReservation, type RootUsageReservationRef,
 } from "./agent-root-usage-reservations"
 import type { RootOutputBudgetDisposition } from "./root-output-budget-classification"
+import { resolveWorkerUsageCredentialSource } from "./usage-model-admission"
 
 export type UsageBrokerQuery = { $queryRaw<T>(query: Prisma.Sql): Promise<T> }
 export type UsageBrokerDatabase = { $transaction<T>(work: (tx: UsageBrokerQuery) => Promise<T>): Promise<T> }
@@ -23,7 +16,7 @@ export type UsageBrokerDatabase = { $transaction<T>(work: (tx: UsageBrokerQuery)
 type UsageAdmissionCommon = {
   userId: string; sessionId: string; turnId: string; stepId: string; featureKey: string
   provider: string; model: string; attemptId?: string; requestedOutputTokens?: number; startProtocolVersion?: 0 | 1
-  /** Resolved by the trusted route from the server-side AI configuration. */
+  /** Server-side transport attribution for internal callers such as gate quality. */
   credentialSource?: "platform" | "user"
 }
 export type UsageAdmissionInput = UsageAdmissionCommon & { outputBudgetClassificationVersion?: 1 } & UsageAdmissionOwnerInput
@@ -38,7 +31,6 @@ export type UsageAdmissionResult = { operationId: string; startProtocolVersion: 
 export class UsageBrokerError extends Error {
   constructor(readonly code: string, readonly status: number, message = code, readonly outputBudgetDisposition?: RootOutputBudgetDisposition) { super(message); this.name = "UsageBrokerError" }
 }
-
 function month(now: Date): string { return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}` }
 function operationId(input: UsageAdmissionInput, owner: UsageExecutionOwner): string {
   const ownerIdentity = owner.kind === "task" ? [owner.kind, owner.taskId, owner.rootTaskId, owner.ownerId, owner.attemptCount] : [owner.kind, owner.leaseOwnerId, owner.leaseVersion]
@@ -57,7 +49,6 @@ function rejectExisting(row: { id: string; status: string; userId: string | null
   if (row.status !== "reserved") throw new UsageBrokerError("usage_attempt_settled", 409)
   throw new UsageBrokerError("usage_attempt_in_flight", 409)
 }
-
 async function setUserScope(tx: UsageBrokerQuery, userId: string): Promise<void> {
   // RLS policies read this transaction-local setting. It must be set on the
   // same Prisma transaction that performs the fence and ledger mutations.
@@ -74,8 +65,9 @@ async function reserveCredit(tx: UsageBrokerQuery, input: UsageAdmissionInput, l
     RETURNING used`)
   if (!updated[0]) throw new UsageBrokerError("ai_credits_exhausted", 429)
 }
-
-export async function admitAiUsageInTransaction(tx: UsageBrokerQuery, input: UsageAdmissionInput, now = new Date()): Promise<UsageAdmissionResult> {
+export async function admitAiUsageInTransaction(
+  tx: UsageBrokerQuery, input: UsageAdmissionInput, now = new Date(), authorizeModel?: typeof resolveWorkerUsageCredentialSource,
+): Promise<UsageAdmissionResult> {
   const owner = ownerFor(input)
   const entitlements = await getEffectiveEntitlements(input.userId)
   if (!Object.prototype.hasOwnProperty.call(entitlements.limits, "ai_credits")) throw new UsageBrokerError("ai_credits_disabled", 403)
@@ -84,6 +76,8 @@ export async function admitAiUsageInTransaction(tx: UsageBrokerQuery, input: Usa
   try {
     await setUserScope(tx, input.userId)
     const scope = await lockRootUsageAdmissionScope(tx, input, owner)
+    const credentialSource = authorizeModel ? await authorizeModel(scope, input) : input.credentialSource ?? "platform"
+    if (credentialSource === null) throw new UsageBrokerError("model_not_authorized", 403)
     const startProtocolVersion = input.startProtocolVersion ?? 0
     await reconcileAbandonedAgentUsage(tx, { userId: input.userId, sessionId: input.sessionId, turnId: input.turnId, rootTaskId: scope.rootTaskId })
     const previous = await findRootOutputReservation(tx, id, input.userId)
@@ -100,7 +94,7 @@ export async function admitAiUsageInTransaction(tx: UsageBrokerQuery, input: Usa
         (id, user_id, feature_key, provider, model, input_tokens, output_tokens, estimated_cost_usd, output_reservation_required,
          latency_ms, status, error_code, credential_source, runtime, created_at, usage_start_protocol_version)
       VALUES (${id}, ${input.userId}, ${input.featureKey}, ${input.provider}, ${input.model}, 0, 0, 0, ${output.required},
-          0, 'reserved', ${creditMonth ? `credit_reserved_${creditMonth}` : null}, ${input.credentialSource ?? "platform"}, 'worker', CURRENT_TIMESTAMP AT TIME ZONE 'UTC', ${startProtocolVersion})
+          0, 'reserved', ${creditMonth ? `credit_reserved_${creditMonth}` : null}, ${credentialSource}, 'worker', CURRENT_TIMESTAMP AT TIME ZONE 'UTC', ${startProtocolVersion})
       ON CONFLICT (id) DO NOTHING RETURNING id`)
     if (!inserted[0]) {
       const raced = await tx.$queryRaw<Array<{ id: string; status: string; userId: string | null; provider: string; model: string }>>(Prisma.sql`
@@ -114,6 +108,9 @@ export async function admitAiUsageInTransaction(tx: UsageBrokerQuery, input: Usa
 }
 export async function admitAiUsage(db: UsageBrokerDatabase, input: UsageAdmissionInput, now = new Date()): Promise<UsageAdmissionResult> {
   return db.$transaction(tx => admitAiUsageInTransaction(tx, input, now))
+}
+export async function admitWorkerAiUsage(db: UsageBrokerDatabase, input: UsageAdmissionInput, now = new Date()): Promise<UsageAdmissionResult> {
+  return db.$transaction(tx => admitAiUsageInTransaction(tx, input, now, resolveWorkerUsageCredentialSource))
 }
 export async function startAiUsageInTransaction(tx: UsageBrokerQuery, input: UsageStartInput): Promise<UsageStartResult> {
   const owner = ownerFor(input)

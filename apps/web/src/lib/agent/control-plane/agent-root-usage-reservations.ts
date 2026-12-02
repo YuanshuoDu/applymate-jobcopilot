@@ -1,4 +1,5 @@
 import { Prisma } from "@prisma/client"
+import type { UsageModelRoute } from "./usage-model-admission"
 import { classifyRootOutputBudget, readLegacyRootOutputBudgetRemaining, type RootOutputBudgetDisposition } from "./root-output-budget-classification"
 
 export type RootUsageOwner =
@@ -22,7 +23,6 @@ export type RootOutputAdmission = { required: false; maxOutputTokens: null } | {
 export class RootUsageReservationError extends Error {
   constructor(readonly code: string, readonly status = 409, readonly outputBudgetDisposition?: RootOutputBudgetDisposition) { super(code); this.name = "RootUsageReservationError" }
 }
-
 const ACTIVE_TURN = ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user"]
 const ACTIVE_ROOT = ["queued", "running", "retrying", "waiting", "waiting_for_user"]
 const SUPPORTED_OUTPUT_ROUTES = new Set(["anthropic", "minimax"])
@@ -32,7 +32,6 @@ function rowObject(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new RootUsageReservationError("root_usage_limit_invalid")
   return value as Record<string, unknown>
 }
-
 function safeCount(value: unknown): number {
   try {
     const n = typeof value === "bigint" ? value : typeof value === "string" && /^\d+$/.test(value) ? BigInt(value) : value
@@ -47,7 +46,6 @@ function limits(snapshot: unknown): Record<string, unknown> {
   if (!Object.prototype.hasOwnProperty.call(value, "limits") || value.limits === null) return value
   return rowObject(value.limits)
 }
-
 function outputLimit(snapshot: unknown): number | null {
   const value = limits(snapshot)
   for (const key of ["maxInputTokens", "maxCostUsd"] as const) {
@@ -64,16 +62,15 @@ async function lockSession(tx: RootUsageQuery, input: RootUsageScopeInput, activ
     SELECT "id", "status" FROM "agent_sessions" WHERE "id" = ${input.sessionId} AND "userId" = ${input.userId} FOR UPDATE`)
   if (!rows[0] || (active && (rows[0].status === "aborted" || rows[0].status === "archived"))) throw new RootUsageReservationError("usage_fence_rejected")
 }
-
 export async function lockRootUsageAdmissionScope(
   tx: RootUsageQuery,
   input: RootUsageScopeInput,
   owner: RootUsageOwner,
   reservation?: RootUsageReservationRef,
-): Promise<RootUsageScope> {
+): Promise<RootUsageScope & { modelRoute: UsageModelRoute }> {
   await lockSession(tx, input, true)
   const turns = await tx.$queryRaw<Array<Record<string, unknown>>>(Prisma.sql`
-    SELECT "id", "rootTaskId", "status", "leaseOwnerId", "leaseVersion", "leaseExpiresAt",
+    SELECT "id", "rootTaskId", "status", "leaseOwnerId", "leaseVersion", "leaseExpiresAt", "modelProfileSnapshot",
       ("leaseExpiresAt" > CURRENT_TIMESTAMP) AS "leaseValid"
     FROM "agent_turns" WHERE "id" = ${input.turnId} AND "sessionId" = ${input.sessionId} AND "userId" = ${input.userId} FOR UPDATE`)
   const turn = turns[0]
@@ -89,12 +86,14 @@ export async function lockRootUsageAdmissionScope(
   if (!root || !ACTIVE_ROOT.includes(String(root.status)) || root.interruptRequestedAt) throw new RootUsageReservationError("usage_fence_rejected")
   let taskId = rootTaskId
   let attempt = 1
+  let modelRoute: UsageModelRoute = { kind: "turn", snapshot: turn.modelProfileSnapshot }
   if (owner.kind === "turn") {
     if (turn.status !== "in_progress" || turn.leaseOwnerId !== owner.leaseOwnerId || Number(turn.leaseVersion) !== owner.leaseVersion || turn.leaseValid !== true ||
         root.status !== "running" || root.leaseOwner !== owner.leaseOwnerId || root.leaseValid !== true) throw new RootUsageReservationError("usage_fence_rejected")
   } else {
     const tasks = await tx.$queryRaw<Array<Record<string, unknown>>>(Prisma.sql`
       SELECT "id", "rootTaskId", "turnId", "status", "interruptRequestedAt", "attemptCount", "leaseOwner", "leaseExpiresAt",
+        "role", "taskType", "modelProfileSnapshot",
         ("leaseExpiresAt" > CURRENT_TIMESTAMP) AS "leaseValid"
       FROM "sub_agent_tasks" WHERE "id" = ${owner.taskId} AND "sessionId" = ${input.sessionId} AND "turnId" = ${input.turnId} FOR UPDATE`)
     const task = tasks[0]
@@ -104,6 +103,7 @@ export async function lockRootUsageAdmissionScope(
     }
     taskId = owner.taskId
     attempt = owner.attemptCount
+    modelRoute = { kind: "task", role: task.role, taskType: task.taskType, snapshot: task.modelProfileSnapshot }
   }
   const steps = await tx.$queryRaw<Array<{ id: string; taskId: string | null; attempt: number; status: string }>>(Prisma.sql`
     SELECT "id", "taskId", "attempt", "status" FROM "agent_steps"
@@ -122,7 +122,7 @@ export async function lockRootUsageAdmissionScope(
       reservation.executionOwnerKind !== owner.kind || reservation.executionOwnerId !== executionOwnerId || reservation.executionOwnerVersion !== executionOwnerVersion)) {
     throw new RootUsageReservationError("usage_fence_rejected")
   }
-  return scope
+  return { ...scope, modelRoute }
 }
 
 export async function lockRootUsageReservationScope(tx: RootUsageQuery, row: RootUsageReservationRef): Promise<void> {

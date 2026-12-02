@@ -34,7 +34,7 @@ const usageRouteMocks = vi.hoisted(() => ({
   database: null as unknown,
   resolveAiAccess: vi.fn(),
   getEffectiveEntitlements: vi.fn(),
-  loadWorkerAiConfig: vi.fn(),
+  loadWorkerAgentAiRoute: vi.fn(),
 }))
 
 vi.mock("@/lib/db", () => ({ db: usageRouteMocks.database }))
@@ -42,7 +42,10 @@ vi.mock("@/lib/entitlements", () => ({
   resolveAiAccess: usageRouteMocks.resolveAiAccess,
   getEffectiveEntitlements: usageRouteMocks.getEffectiveEntitlements,
 }))
-vi.mock("@jobcopilot/shared/llm", () => ({ loadWorkerAiConfig: usageRouteMocks.loadWorkerAiConfig }))
+vi.mock("@jobcopilot/shared/llm", async importOriginal => ({
+  ...await importOriginal<typeof import("@jobcopilot/shared/llm")>(),
+  loadWorkerAgentAiRoute: usageRouteMocks.loadWorkerAgentAiRoute,
+}))
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const RUNTIME_ROLE = "agent_runtime_p1_test"
@@ -934,8 +937,8 @@ describeWithPostgres("PostgreSQL subagent claim and attempt fencing (P1 acceptan
     usageRouteMocks.database = createPgUsageDatabase(executionPool)
     usageRouteMocks.resolveAiAccess.mockResolvedValue("allowed")
     usageRouteMocks.getEffectiveEntitlements.mockResolvedValue({ limits: { ai_credits: 10 } })
-    usageRouteMocks.loadWorkerAiConfig.mockResolvedValue({
-      provider: "fixture", model: "fixture-model", apiKey: "server-only-fixture-key",
+    usageRouteMocks.loadWorkerAgentAiRoute.mockResolvedValue({
+      source: "agent", config: { provider: "fixture", model: "fixture-model", credentialSource: "user" },
     })
     vi.stubEnv("AGENT_WORKER_SECRET", "fixture-worker-secret")
     // @ts-expect-error The Worker Vitest alias resolves this allowlisted Web route at runtime.
