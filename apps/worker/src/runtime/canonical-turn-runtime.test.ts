@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { schemaVersion } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, schemaVersion } from "@jobcopilot/agent-protocol"
 import { Type } from "@sinclair/typebox"
 
 vi.mock("ioredis", () => ({ Redis: vi.fn().mockImplementation(() => ({ disconnect: vi.fn() })) }))
@@ -60,6 +60,12 @@ import { SCHEDULED_TASKGRAPH_CONTINUATION_RECEIPT_SCHEMA, scheduledTaskGraphStab
 import type { ScheduledPipelineCandidateStore } from "./subagents/scheduled-pipeline-candidate-store.js"
 import type { TurnEngineEvent, TurnEngineStore } from "./turns/turn-engine-types.js"
 import { TurnStateRefreshRetryError } from "./turns/turn-execution-question.js"
+import { TASK_GRAPH_RECOVERY_REVISION } from "./turns/completion-recovery-context.js"
+import { isObjectiveLastSlotRepairContext, withObjectiveLastSlotRepairContext } from "./turns/task-graph-last-slot-repair-guidance.js"
+import { mergeTaskGraphCurrentObservation } from "./canonical-turn-task-graph-context.js"
+import { TASK_GRAPH_CHILD_DEADLINE_FAILURE_REASON } from "./subagents/task-graph-child-deadline.js"
+import { buildModelRequest } from "./turns/turn-engine-messages.js"
+import * as turnExecutionModelStepModule from "./turns/turn-execution-model-step.js"
 import { createCanonicalTurnRuntime as createCanonicalTurnRuntimeImpl, type CanonicalTurnRuntimeOptions } from "./canonical-turn-runtime.js"
 import { assertSessionTerminalAdmission } from "./session-gate.js"
 import * as objectiveTailorRuntimeModule from "./objective-tailor-runtime.js"
@@ -4948,6 +4954,163 @@ describe("createCanonicalTurnRuntime", () => {
       .resolves.toMatchObject({ status: "completed" })
     expect(fixture.roots.checkCompletion).toHaveBeenCalledWith(expect.objectContaining({ rootTaskId: "root-1", lease }))
   })
+
+
+  it("preserves closed graph guidance and the verification agenda on a privately bound Objective request", async () => {
+    const rootTaskId = "root-1", scope = { userId: lease.userId }, stepId = "bound-root-step"
+    const claimStore: InputClaimStore = { scope, withTransaction: work => work({
+      getCheckpoint: async () => ({ inputThroughSequence: 0n, consumedInputIds: [] }),
+      claimInputs: async () => ({ inputs: [], newlyClaimedInputIds: [] }),
+      persistCheckpoint: async () => undefined,
+    }) }
+    const criterionId = "candidate-count"
+    const snapshot = mergeTaskGraphCurrentObservation(state().snapshot, { revision: 4, nodes: [{
+      key: "scout-deadline", taskId: "scout-deadline-task", templateId: "scout", goal: "Gather evidence",
+      successCriteria: ["Return source-backed results"], dependsOn: [], status: "failed", readiness: "terminal",
+      resultSummary: null, failureReason: TASK_GRAPH_CHILD_DEADLINE_FAILURE_REASON,
+      resultProjection: { schemaVersion: TASK_GRAPH_RESULT_PROJECTION_SCHEMA, trust: "untrusted", availability: "unavailable" },
+      verificationCriterionIds: [criterionId],
+      verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
+        criteria: [{ id: criterionId, check: { kind: "candidate_count_gte", minimum: 2 } }] },
+      verificationReport: { verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: "unverified", reasonCode: "result_invalid",
+        criteria: [{ criterionId, status: "unverified", reasonCode: "result_invalid" }], evidenceDigest: null, resultDigest: null },
+    }] })
+    const base = canonicalTurnContextBuilderModule.createCanonicalTurnContextBuilder({
+      pool: emptyPlanningLedgerPool(), store: claimStore, baseBuilder: new StepContextBuilder(claimStore), scope, lease,
+      rootTaskId, rootAttemptCount: 1, planningEnabled: true, selectedJobMode: false, objectiveTaskGraphMode: true,
+      taskGraphTemplateRoles: { scout: "scout", analyst: "analyst" },
+      turnInput: { goal: "Review current findings", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+        verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v1",
+          requirements: [{ id: "finding-count", check: { kind: "finding_count_gte", minimum: 2 } }] } },
+    })
+    const request = { scope, sessionId: lease.sessionId, turnId: lease.turnId, stepId, taskId: rootTaskId, snapshot, now: lease.leaseStartedAt }
+    const ordinary = await base.build(request)
+    const bound = await withObjectiveLastSlotRepairContext(base, rootTaskId).build(request)
+    expect(isObjectiveLastSlotRepairContext(ordinary, rootTaskId)).toBe(false)
+    expect(isObjectiveLastSlotRepairContext(bound, rootTaskId)).toBe(true)
+    expect(Reflect.ownKeys(bound)).toEqual(Reflect.ownKeys(ordinary))
+    expect(bound.canonicalJson).toBe(ordinary.canonicalJson)
+    expect(bound.blocks).toEqual(ordinary.blocks)
+
+    const agenda = buildCognitiveActionAgenda(ordinary)
+    expect(agenda.signals.completionVerification.count).toBe(1)
+    expect(buildCognitiveActionAgenda(bound)).toEqual(agenda)
+    const compile = (context: StepContext) => buildModelRequest({ context, model: model(() => []), tools: [{ name: "agent.plan" }],
+      sessionId: request.sessionId, turnId: request.turnId, stepId, userId: scope.userId, taskId: rootTaskId, rootTaskId,
+      signal: new AbortController().signal }).messages
+    const ordinaryMessages = compile(ordinary)
+    expect(JSON.stringify(ordinaryMessages)).toContain("For deadline cues, inspect the current blocker and evidence.")
+    expect(JSON.stringify(ordinaryMessages)).toContain("Current structured objective progress reports at least one missing requirement.")
+    expect(compile(bound)).toEqual(ordinaryMessages)
+  })
+
+  it.each(["objective", "ordinary", "manual automation", "scheduled automation", "selected job"] as const)(
+    "keeps last-slot advice private to the ordinary Objective Root after a graph refresh (%s)", async mode => {
+      const intent = { kind: "objective_task_graph_execution", version: 1 } as const
+      const rootTaskId = "root-1"
+      const checks = [
+        { id: "previous-score", check: { kind: "reported_score_gte", minimumScore: 8, minimumFindings: 1, aggregation: "all" } },
+        { id: "evidence-depth", check: { kind: "evidence_count_gte", minimum: 2 } },
+        { id: "complete-findings", check: { kind: "all_findings_have_evidence", minimumItems: 2 } },
+      ] as const
+      function analyst(key: string, criteria: typeof checks[number][], failed = false): TaskGraphCurrentState["nodes"][number] {
+        return { key, taskId: key + "-task", templateId: "analyst", goal: "Review evidence", successCriteria: ["Verify current findings"],
+          dependsOn: [], status: failed ? "failed" : "completed", readiness: "terminal", resultSummary: null, failureReason: null,
+          resultProjection: { schemaVersion: TASK_GRAPH_RESULT_PROJECTION_SCHEMA, trust: "untrusted", availability: "unavailable" },
+          verificationCriterionIds: criteria.map(criterion => criterion.id),
+          verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst", criteria },
+          verificationReport: { verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: failed ? "failed" : "passed",
+            reasonCode: failed ? "criterion_not_met" : "criteria_met", evidenceDigest: "a".repeat(64), resultDigest: "b".repeat(64),
+            criteria: criteria.map(({ id }) => ({ criterionId: id, status: failed ? "failed" : "passed",
+              reasonCode: failed ? "criterion_not_met" : "criteria_met" })) },
+        }
+      }
+      const target = analyst("analyst-target", [...checks], true), prior = analyst("previous-repair", [checks[0]])
+      const graph: TaskGraphCurrentState = { revision: 4, nodes: [target, { ...prior,
+        repairOf: { graphRootTaskId: rootTaskId, nodeKey: target.key, taskId: target.taskId, criterionIds: [checks[0].id] },
+        repairReceipt: { schemaVersion: "agent-harness.v2.task-graph-repair-receipt.v1", graphRootTaskId: rootTaskId,
+          targetNodeKey: target.key, targetTaskId: target.taskId, criterionIds: [checks[0].id], repairNodeKey: prior.key,
+          repairTaskId: prior.taskId, verifierVersion: TASK_GRAPH_VERIFIER_VERSION, evidenceDigest: "a".repeat(64) },
+      }, ...Array.from({ length: 5 }, (_, index) => analyst(`done-${index}`, [checks[0]]))] }
+      const feedback = "TaskGraph required evidence is missing, invalid, failed, or unresolved; node and criterion fields are 1-based ordinals in the current TaskGraph. Replan or repair affected criteria before completing."
+        + " issue=repair_receipt nodeOrdinal=1 criterionOrdinal=2 status=failed reasonCode=criterion_not_met repair=missing"
+        + " nodeOrdinal=1 criterionOrdinal=3 status=failed reasonCode=criterion_not_met repair=missing"
+      const checkCompletion = vi.fn(async () => ({
+        ok: false as const, blocker: "task_graph_verification_unverified", feedback, [TASK_GRAPH_RECOVERY_REVISION]: graph.revision,
+      }))
+      const readCurrent = vi.fn(async () => graph)
+      const schedule = vi.fn(async () => ({ status: "accepted" as const, revision: 5, nodes: [], readyTaskIds: [] }))
+      const base = tools(true)
+      const definitions: unknown[] = [...base.registry.list()]
+      const requests: HarnessModelRequest[] = [], events: RuntimeEvent[] = []
+      const compile = vi.spyOn(turnExecutionModelStepModule, "prepareTurnExecutionModelRequest")
+      const scope = { userId: lease.userId }
+      const claimStore: InputClaimStore = { scope, withTransaction: work => work({
+        getCheckpoint: async () => ({ inputThroughSequence: 0n, consumedInputIds: [] }),
+        claimInputs: async () => ({ inputs: [], newlyClaimedInputIds: [] }),
+        persistCheckpoint: async () => undefined,
+      }) }
+      const runMode = mode === "scheduled automation" ? "scheduled" : mode === "manual automation" ? "manual" : undefined
+      const turnInput = { goal: "Find jobs", ...(mode === "ordinary" ? {} : { intent }),
+        ...(runMode ? { automationRunMode: runMode } : {}),
+        ...(runMode === "scheduled" ? { scheduledAutomationSnapshot: {
+          schemaVersion: SCHEDULED_AUTOMATION_SNAPSHOT_SCHEMA_VERSION, targetRoles: ["Software Engineer"], targetLocations: ["Dublin"],
+          minScore: 70, dailyCap: 10, requireApproval: false, autoApply: false,
+        } } : {}) }
+      const runtime = await createCanonicalTurnRuntime(emptyPlanningLedgerPool(), {
+        workerId: lease.ownerId,
+        productionFlags: resolveProductionAgentFlags({ ENABLE_AGENT_TASK_GRAPH_PLANNING: "1",
+          ENABLE_AGENT_CHILD_EXECUTION: "1", ENABLE_AGENT_WAIT_RESOLVER: "1" }),
+        stateLoader: async () => state({ source: runMode ? "automation" : "user", automationRunMode: runMode,
+          ...(mode === "ordinary" ? {} : { intent }), turnInput,
+          snapshot: { ...state().snapshot, businessRefs: [{ id: "job-1", kind: "job", ownerId: lease.userId }] } }),
+        ...(mode === "selected job" ? { selectedJobPreparationLoader: async () => ({ jobId: "job-1" }) } : {}),
+        ...(runMode === "scheduled" ? {
+          scheduledPipelineCandidateStoreFactory: () => ({ stage: async () => undefined, read: async () => undefined }),
+        } : {}),
+        taskGraphCommandPort: { readCurrent, appendAndSchedule: schedule },
+        taskGraphTemplates: TASK_GRAPH_TEMPLATES,
+        rootTaskStore: { ...rootStore(), checkCompletion },
+        contextBuilderFactory: () => new StepContextBuilder(claimStore, {
+          assertReferenceOwned: async (reference, owner) => {
+            expect(reference).toMatchObject({ id: "job-1", ownerId: owner.userId })
+          },
+          assertAttachmentOwned: async () => { throw new Error("this fixture has no attachments") },
+        }), turnEngineStoreFactory: () => store(events),
+        toolRuntimeFactory: () => ({
+          registry: { ...base.registry, list: () => definitions,
+            register: ({ execute: _execute, ...definition }: RuntimeToolDefinition) => { definitions.push(definition) } },
+          router: base.router,
+        }) as never,
+        modelRuntimeFactory: async () => ({ adapter: { ...model(() => []), async *stream(request) {
+          requests.push(request)
+          yield { type: "text_delta", text: "The repairs remain open." }
+          yield { type: "completed", finishReason: "stop" }
+        } }, registry: {} as never, candidates: [] }),
+        authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
+          settleUnknown: async () => undefined, settle: async () => undefined }),
+      })
+      try {
+        const result = await runtime.execute({ lease, signal: new AbortController().signal })
+        expect(readCurrent).toHaveBeenCalledWith(expect.objectContaining({ rootTaskId, sessionId: lease.sessionId, userId: lease.userId }))
+        expect(requests.length, result.summary).toBeGreaterThanOrEqual(2)
+        const prepared = compile.mock.calls[1]?.[0].context
+        if (!prepared) throw new Error("expected the request compiled after the denied Root answer")
+        expect(prepared.blocks).toContainEqual(expect.objectContaining({ id: "observation:task-graph-current",
+          content: expect.objectContaining({ revision: 4, nodeCapacity: expect.objectContaining({ remaining: 1 }) }) }))
+        expect(isObjectiveLastSlotRepairContext(prepared, rootTaskId)).toBe(mode === "objective")
+        expect(prepared.canonicalJson).not.toContain("ordinaryObjectiveLastSlotRepair")
+        const messages = JSON.stringify(requests[1]?.messages)
+        expect(messages.includes("one grouped typed repair")).toBe(mode === "objective")
+        expect(messages).not.toContain("ordinaryObjectiveLastSlotRepair")
+        expect(JSON.stringify(events)).not.toContain("ordinaryObjectiveLastSlotRepair")
+        expect(JSON.stringify(events)).not.toContain("one grouped typed repair")
+        expect(schedule).not.toHaveBeenCalled()
+      } finally {
+        await runtime.close()
+      }
+    },
+  )
 
   it("uses a fresh root TaskGraph check before stopping unchanged terminal denials", async () => {
     const checkpoint = { schemaVersion: "agent-harness.v2.task-graph-denial-checkpoint.v1", taskId: "root-1", graphRevision: 4, verificationDigest: "a".repeat(64) }

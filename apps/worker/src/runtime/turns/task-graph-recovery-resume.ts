@@ -3,6 +3,7 @@ import type { ContextBlock, StepContext } from "../context/step-context-builder.
 
 import { applyCompletionRecovery, currentTaskGraphRepairRecovery, tagTaskGraphRepairRecovery } from "./completion-recovery-context.js"
 import { taskGraphDenialProgressFor } from "./task-graph-denial-progress.js"
+import { hasGroupedMissingRepairDetails } from "./task-graph-last-slot-repair-guidance.js"
 import { buildTaskGraphRecoveryInstruction } from "./task-graph-recovery-guidance.js"
 import type { TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
 import type { TaskGraphDenialProgress, TurnExecutionIdentity } from "./turn-execution-types.js"
@@ -40,10 +41,11 @@ export function createTaskGraphRecoveryResume(input: Readonly<{
   const seed = system[0]
   if (typeof seed?.content !== "string" || !summary?.details.length) return undefined
   const [detail] = summary.details
-  // Older markers can list resolved criteria too. Restore only a single explicit missing receipt.
+  // Older markers can list resolved criteria. The current graph must reprove either missing-receipt shape.
   const missingReceipt = summary.issue === "repair_receipt" && !summary.omitted && summary.details.length === 1
     && detail?.status === "failed" && detail.criterionOrdinal !== undefined && detail.repairState === "missing"
-  if (summary.issue !== "verification_report" && !missingReceipt) return undefined
+  const mode = missingReceipt ? "single_missing" : hasGroupedMissingRepairDetails(summary) ? "grouped_missing" : undefined
+  if (summary.issue !== "verification_report" && !mode) return undefined
 
   const marker: ContextBlock = {
     id: "system:" + seed.id, layer: "system", role: "instruction", trust: "system", source: "harness", content: seed.content,
@@ -60,7 +62,7 @@ export function createTaskGraphRecoveryResume(input: Readonly<{
       || context.inputThroughSequence !== expected.inputThroughSequence) return null
 
     // Only the rendered advice enters the request. The stored denial and its marker stay private.
-    const guidance = buildTaskGraphRecoveryInstruction({ ...context, blocks: [...context.blocks, marker] }, tools, scope.rootTaskId, missingReceipt)
+    const guidance = buildTaskGraphRecoveryInstruction({ ...context, blocks: [...context.blocks, marker] }, tools, scope.rootTaskId, mode)
     if (!guidance) return null
 
     let current: TaskGraphDenialCheckpoint | null
