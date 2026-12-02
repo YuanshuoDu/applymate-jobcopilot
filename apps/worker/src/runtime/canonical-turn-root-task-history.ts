@@ -6,6 +6,7 @@ import type { TurnLease } from "./turns/lease.js"
 import { withRootTaskHistorySessionAuthorization } from "./context/root-task-history-session-memory.js"
 import { withRootTaskHistoryObjectiveSnapshot, withRootTaskHistorySearchFootprintSnapshot } from "./context/root-task-history-objective-snapshot.js"
 import { readRootTaskHistorySteerEvidence } from "./context/root-task-history-steer-evidence.js"
+import { readRootTaskHistoryLocationAnswerEvidence } from "./context/root-task-history-location-answer-evidence.js"
 import { RETRY_SOURCE_STEERING_OBSERVATION_ID, readRetrySourceSteeringObservation } from "./context/retry-source-steering.js"
 import { readRootTaskHistoryFence, validateRootTaskHistoryFenceInput } from "./context/root-task-history-fence.js"
 import { EXPLICIT_OBJECTIVE_HISTORY_ORIGIN } from "./context/root-task-history-origin.js"
@@ -133,7 +134,8 @@ export async function buildCanonicalRootTaskHistoryContext(input: Readonly<{
         ...(input.objectiveHistoryIndexEnabled === true ? { objectiveHistoryIndexEnabled: true } : {}) }
       const fence = await readRootTaskHistoryFence(transactionClient, crossRequest)
       if (!fence) return built
-      if (historyReadAllowed && fence.currentOrigin) {
+      if (historyReadAllowed && fence.currentOrigin && (fence.currentOrigin !== EXPLICIT_OBJECTIVE_HISTORY_ORIGIN
+        || await readRootTaskHistoryLocationAnswerEvidence(transactionClient, historyRequest) === "no_location_answer")) {
         const memory = await withRootTaskHistoryObjectiveSnapshot({ client: transactionClient, lease: input.lease,
           rootTaskId: input.rootTaskId, authorization, fence, acceptedInputRevision: built.inputThroughSequence, steerEvidence,
           loadOutcomes: async (sameClient, identity) => {
