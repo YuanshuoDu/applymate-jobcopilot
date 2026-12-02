@@ -210,7 +210,7 @@ export async function prepareCanonicalTurnSetup(input: {
       : addScheduledPrepareActions(rootTaskAllowedActions(availableRootTools, turnTaskGraphTemplates, graph.enabled), state, graph.enabled)
   const activeToolRuntime = resumeRuntime ? { ...toolRuntime, router: resumeRuntime.router } : toolRuntime
   const root = await rootTasks.ensure({ lease, goal: state.goal, modelProfileSnapshot: state.modelProfileSnapshot,
-    toolPolicySnapshot: state.toolPolicySnapshot, budgetSnapshot: state.budgetSnapshot, allowedActions, now: now() })
+    toolPolicySnapshot: state.toolPolicySnapshot, budgetSnapshot: state.budgetSnapshot, allowedActions, now: now(), ...(graph.applicationFillResumeOnly === true ? { preserveExistingPlanningClassification: true as const } : {}) })
   lifecycle.taskGraphParentAttemptCount = root.attemptCount
   turnCoordination.bindRoot(root)
   return {

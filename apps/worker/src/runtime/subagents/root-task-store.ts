@@ -15,7 +15,7 @@ import type { SessionTerminalAdmission } from "../session-gate.js"
 export type RootTaskReconciliation = RootTaskTerminalReconciliation
 export type RootTaskFinishMetadata = Readonly<{ interactiveDiscoveryShortlist: InteractiveDiscoveryShortlistProjection }>
 export type RootTaskStore = {
-  ensure(input: { lease: TurnLease; goal: string; modelProfileSnapshot?: unknown; toolPolicySnapshot?: unknown; budgetSnapshot?: unknown; allowedActions?: readonly string[]; now?: Date }): Promise<SubagentTaskRecord>
+  ensure(input: { lease: TurnLease; goal: string; modelProfileSnapshot?: unknown; toolPolicySnapshot?: unknown; budgetSnapshot?: unknown; allowedActions?: readonly string[]; preserveExistingPlanningClassification?: true; now?: Date }): Promise<SubagentTaskRecord>
   reconcileTerminal?(input: { lease: TurnLease; now?: Date }): Promise<RootTaskReconciliation | null>
   checkCompletion?(input: { lease: TurnLease; rootTaskId: string; now?: Date; taskGraphVerification?: boolean; /** Server-only result from the independent native verifier; never tool/model supplied. */ nativeVerificationPassed?: boolean; client?: pg.PoolClient; requireTaskGraph?: boolean; terminalAdmission?: SessionTerminalAdmission }): Promise<TurnEngineCompletionGateResult>
   finish(input: { lease: TurnLease; rootTaskId: string; result: TurnEngineResult; metadata?: RootTaskFinishMetadata; now?: Date }): Promise<void>
@@ -34,15 +34,14 @@ function containsSecret(value: unknown): boolean {
   if (!value || typeof value !== "object") return false
   return Object.entries(value).some(([key, child]) => /api.?key|secret|password|(?:access|refresh).?token|authorization/i.test(key) || containsSecret(child))
 }
-function record(value: unknown): Record<string, unknown> {
-  let parsed = value
-  if (typeof parsed === "string") { try { parsed = JSON.parse(parsed) as unknown } catch { return {} } }
-  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {}
-}
 function date(value: unknown): Date | null {
   if (!value) return null
   const result = value instanceof Date ? new Date(value) : new Date(String(value))
   return Number.isNaN(result.getTime()) ? null : result
+}
+function resumeAllowedActions(requested: readonly string[] | undefined, previous: unknown): string {
+  if (!Array.isArray(previous) || previous.some((action: unknown) => typeof action !== "string")) throw new Error("root_allowed_actions_invalid")
+  return json([...(requested ?? []).filter(action => action !== "agent.plan"), ...((previous as readonly string[]).includes("agent.plan") ? ["agent.plan"] : [])], [], "allowed_actions")
 }
 function task(row: Row): SubagentTaskRecord {
   return {
@@ -107,6 +106,7 @@ export function createPgRootTaskStore(pool: PgSubagentPool): RootTaskStore {
         const liveLeaseExpiresAt = date(turn.rows[0].leaseExpiresAt)
         if (!liveLeaseExpiresAt || liveLeaseExpiresAt <= now) throw new Error("root_turn_not_owned")
         const existingId = turn.rows[0].rootTaskId
+        if (input.preserveExistingPlanningClassification === true && !existingId) throw new Error("root_task_missing")
         if (existingId) {
           const existing = await client.query<Row>(`${SELECT_ROOT} FOR UPDATE`, [existingId, lease.sessionId, lease.turnId])
           if (!existing.rows[0]) throw new Error("root_task_missing")
@@ -116,7 +116,8 @@ export function createPgRootTaskStore(pool: PgSubagentPool): RootTaskStore {
                "allowedActions" = $4::jsonb
              WHERE "id" = $5 AND "sessionId" = $6 AND "turnId" = $7 AND "rootTaskId" = $5
                AND "status" IN ('queued', 'retrying', 'waiting', 'waiting_for_user', 'running')`,
-            [lease.ownerId, liveLeaseExpiresAt, now, json(input.allowedActions, [], "allowed_actions"), existingId, lease.sessionId, lease.turnId],
+            [lease.ownerId, liveLeaseExpiresAt, now, input.preserveExistingPlanningClassification === true
+              ? resumeAllowedActions(input.allowedActions, existing.rows[0].allowedActions) : json(input.allowedActions, [], "allowed_actions"), existingId, lease.sessionId, lease.turnId],
           )
           if (rebound.rowCount !== 1) throw new Error("root_task_terminal")
           const current = await client.query<Row>(SELECT_ROOT, [existingId, lease.sessionId, lease.turnId])

@@ -255,6 +255,7 @@ describe("canonical batch production setup", () => {
     expect(setup.rootTools.map(tool => (tool as { name: string }).name)).toEqual(["agent.wait", "jobs.search"])
     expect(setup.taskGraphTemplateRoles).toEqual({})
     expect(setupMocks.ensure.mock.calls.at(-1)?.[0].allowedActions).toEqual(["agent.wait", "jobs.search"])
+    expect(setupMocks.ensure.mock.calls.at(-1)?.[0].preserveExistingPlanningClassification).toBe(true)
     const context = (stepId: string) => ({ scope: { userId: owner.userId }, sessionId: owner.sessionId, turnId: owner.turnId, stepId })
     await expect(setup.toolRuntime.router.execute(context("prior-read") as never, {
       id: "read-call", toolName: "jobs.search", toolVersion: "1", input: { query: "engineer" },
