@@ -3,9 +3,7 @@ import type { RootTaskHistoryChronologyLock } from "./context/root-task-history-
 import type { TurnExecutionOwnerFence } from "./execution-owner.js"
 import type { SteeringReconciliationScope } from "./subagents/steering-reconciliation-contract.js"
 import type { ApprovedFillResumeTerminalStepDescriptor } from "./turns/approved-fill-resume-terminal-step.js"
-import { readApprovedFillSettledTerminalProof } from "./turns/approved-fill-settled-terminal-proof.js"
-import { matchesSettledApprovedFillTerminalNomination, settledApprovedFillTerminalAdmissionData,
-  type SettledApprovedFillTerminalAdmission } from "./turns/settled-approved-fill-terminal-admission.js"
+import type { SettledApprovedFillTerminalAdmission } from "./turns/settled-approved-fill-terminal-admission.js"
 
 const terminalAdmissionBrand: unique symbol = Symbol("SessionTerminalAdmission")
 type TerminalAdmissionInput = Readonly<{ sessionId: string; userId: string; turnId: string; rootTaskId: string }>
@@ -195,6 +193,9 @@ export async function rebindSettledApprovedFillRootForTerminalAdmission(
   client: pg.PoolClient, owner: TurnExecutionOwnerFence, descriptor: SettledApprovedFillTerminalAdmission,
   chronologyLock: RootTaskHistoryChronologyLock,
 ): Promise<SessionTerminalAdmission> {
+  // The settled Fill graph uses artifact readers that depend on the session gate.
+  const { matchesSettledApprovedFillTerminalNomination, settledApprovedFillTerminalAdmissionData } =
+    await import("./turns/settled-approved-fill-terminal-admission.js")
   const data = settledApprovedFillTerminalAdmissionData(descriptor), nomination = data?.nomination, lease = data?.lease
   if (!data || !nomination || !lease || owner.kind !== "turn" || owner.taskId !== owner.rootTaskId || owner.rootTaskId !== data.rootTaskId
     || owner.userId !== lease.userId || owner.sessionId !== lease.sessionId || owner.turnId !== lease.turnId
@@ -219,6 +220,7 @@ export async function rebindSettledApprovedFillRootForTerminalAdmission(
   const current = rebound.rows[0]
   if (rebound.rowCount !== 1 || rebound.rows.length !== 1 || current?.id !== data.rootTaskId
     || current.leaseOwner !== lease.ownerId || current.attemptCount !== 1) throw new SessionPauseRequestedError()
+  const { readApprovedFillSettledTerminalProof } = await import("./turns/approved-fill-settled-terminal-proof.js")
   const proofNow = await readApprovedFillSettledTerminalProof(client, { lease, rootTaskId: data.rootTaskId,
     applicationTaskId: nomination.applicationTaskId, approvalId: nomination.approvalId, approvals: data.approvals })
   if (!proofNow || !matchesSettledApprovedFillTerminalNomination(nomination, proofNow, lease, data.rootTaskId)) throw new Error("settled_approved_fill_terminal_proof_invalid")

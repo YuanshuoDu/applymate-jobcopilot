@@ -15,7 +15,7 @@ import { STEERING_MARKER_EVENT_TYPE, parseSteeringMarkerPayload, type SteeringMa
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
 import { appendTerminalEvent, conflict, sameTerminalJson as sameJson, withTurnTerminalTransaction } from "./turn-engine-terminal-transaction.js"
 import type { ApprovedFillResumeTerminalStepDescriptor } from "./approved-fill-resume-terminal-step.js"
-import { settledApprovedFillTerminalAdmissionData, settledApprovedFillTerminalInputMatches, writeSettledApprovedFillTerminalStep, type SettledApprovedFillTerminalAdmission } from "./settled-approved-fill-terminal-admission.js"
+import type { SettledApprovedFillTerminalAdmission } from "./settled-approved-fill-terminal-admission.js"
 
 export { conflict } from "./turn-engine-terminal-transaction.js"
 
@@ -104,9 +104,10 @@ export async function commitTurnTerminal(
   if (descriptor && settled) throw conflict("multiple private Fill terminal descriptors")
   const reviewedFillSourceFence = descriptor !== undefined || settled !== undefined || options?.reviewedFillSourceFence === true
   if (reviewedFillSourceFence && !finalizationGuard && !settled) throw conflict("reviewed Fill finalization guard")
-  if (settled && (finalizationGuard || !settledApprovedFillTerminalInputMatches(settled, input, input.response))) throw conflict("settled Fill terminal descriptor")
+  const settledAdmission = settled === undefined ? undefined : await import("./settled-approved-fill-terminal-admission.js")
+  if (settled && (finalizationGuard || !settledAdmission!.settledApprovedFillTerminalInputMatches(settled, input, input.response))) throw conflict("settled Fill terminal descriptor")
   const approvedStep = descriptor === undefined ? undefined : await import("./approved-fill-resume-terminal-step.js")
-  const settledStep = settled === undefined ? undefined : settledApprovedFillTerminalAdmissionData(settled)
+  const settledStep = settled === undefined ? undefined : settledAdmission!.settledApprovedFillTerminalAdmissionData(settled)
   if (descriptor !== undefined) {
     const step = approvedStep?.approvedFillResumeTerminalStepData(descriptor)
     if (!step || step.stepId !== input.stepId) throw conflict("approved Fill terminal Step")
@@ -181,7 +182,7 @@ export async function commitTurnTerminal(
         throw conflict(`selected-job finalization${decision && "blocker" in decision ? ` ${decision.blocker}` : ""}`)
       }
     }
-    const completedStepEventId = settled ? await writeSettledApprovedFillTerminalStep({ client, owner, terminal: input, response: input.response, descriptor: settled,
+    const completedStepEventId = settled ? await settledAdmission!.writeSettledApprovedFillTerminalStep({ client, owner, terminal: input, response: input.response, descriptor: settled,
       chronologyLock, now: input.now, alreadyCommitted: committed, appendEvent: appendTerminalEvent })
       : descriptor ? await approvedStep!.writeApprovedFillResumeTerminalStep({ client, owner, terminal: input, descriptor, chronologyLock, now: input.now,
         alreadyCommitted: committed, appendEvent: appendTerminalEvent }) : String(prior!.rows[0]!.id)
