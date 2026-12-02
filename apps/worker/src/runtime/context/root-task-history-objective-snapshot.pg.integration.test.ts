@@ -1166,6 +1166,7 @@ describePg("root task history objective snapshot PostgreSQL durability", () => {
   })
 
   describeWorkerRestart("certified owner memory across a Worker process restart", () => {
+    it("automatically discovers a committed native v2 owner build intent", runOwnerBuildAutomaticDiscoveryWitness, 120_000)
     it("resumes one durable owner build and reuses certified history on a native Objective", runOwnerBuildRestartWitness, 150_000)
   })
 })
@@ -1390,6 +1391,7 @@ async function removeOwnerBuildNominationSelector(observer: Pool): Promise<void>
     ownerBuildCheck(installed.rowCount === 1 && installed.rows[0]?.rolePresent === true
       && installed.rows[0]?.functionPresent === true, "nomination_fixture_cleanup_unowned")
     await client.query("DROP FUNCTION " + nominationRoutine)
+    await client.query('REVOKE USAGE ON SCHEMA public FROM "' + nominationRole + '"')
     await client.query('DROP ROLE "' + nominationRole + '"')
     ownerBuildCheck((await client.query("COMMIT")).command === "COMMIT", "nomination_fixture_cleanup_unconfirmed")
     committed = true
@@ -1667,7 +1669,6 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
   const jobIds = new Set<string>(), delayed = new Set<string>()
   const workers: BuildWitnessWorker[] = [], sessionIds: string[] = [], userIds: string[] = []
   let web: Awaited<ReturnType<typeof createOwnerBuildWeb>> | undefined
-  let nominationInstalled = false
   let wasPaused: boolean | undefined, failure: string | undefined, stage = "setup"
   let eventLoop: Promise<void> | undefined
   const cleanupFailures: string[] = []
@@ -1817,69 +1818,11 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
       "unexpected_queue_identity")
     await joinOwnerBuildWorker(workerB, true)
 
-    stage = "native_auto_discovery"
-    const automaticOwner = await addUser(), automaticConsent = await web.enable(automaticOwner)
-    const automaticSource = await web.start(automaticOwner, await addSession(automaticOwner), OBJECTIVE)
-    await commitOwnerBuildHistoricalRoot(observer, automaticSource)
-    await queue.pause()
-    ownerBuildCheck(await queue.isPaused(), "automatic_queue_not_held")
-    const discoveryA = startOwnerBuildWitnessWorker("a", automaticOwner, automaticSource.sessionId)
-    workers.push(discoveryA)
-    await ownerBuildMarker(discoveryA, "OWNER_BUILD_READY")
-    const automaticTurn = await web.start(automaticOwner, await addSession(automaticOwner), "Discover pending owner history")
-    await waitBuildTurnParked(observer, automaticTurn, discoveryA)
-    const pending = await ownerBuildIntent(observer, automaticTurn)
-    ownerBuildCheck(pending.publication === "pending" && pending.binding.data.kind === "bootstrap"
-      && pending.binding.data.expectedConsentVersion === automaticConsent
-      && pending.binding.data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2
-      && pending.binding.data.sourceSessionId === automaticSource.sessionId
-      && await queue.getJob(pending.binding.id) === undefined, "native_unpublished_intent_unproved")
-    jobIds.add(pending.binding.id)
-    await joinOwnerBuildWorker(discoveryA, true)
-    const afterA = await ownerBuildIntent(observer, automaticTurn)
-    ownerBuildCheck(afterA.publication === "pending" && sameV2OwnerBuildIntent(afterA, pending)
-      && await queue.getJob(pending.binding.id) === undefined, "consumer_only_worker_published_intent")
-
-    await installOwnerBuildNominationSelector(observer, () => { nominationInstalled = true })
-    const discoveryB = startOwnerBuildWitnessWorker("dispatch", automaticOwner, automaticSource.sessionId)
-    workers.push(discoveryB)
-    await ownerBuildMarker(discoveryB, "OWNER_BUILD_NOMINATOR_ATTESTED")
-    await ownerBuildMarker(discoveryB, "OWNER_BUILD_READY")
-    ownerBuildCheck(discoveryA.process.pid !== undefined && discoveryB.process.pid !== undefined
-      && discoveryA.process.pid !== discoveryB.process.pid && await queue.isPaused(), "automatic_dispatcher_scope_unproved")
-    const dispatched = await waitForOwnerBuild("native_auto_publication", async () => {
-      const current = await ownerBuildIntent(observer, automaticTurn)
-      if (current.publication !== "published") return undefined
-      const job = await queue.getJob(pending.binding.id)
-      ownerBuildCheck(job && job.id === pending.binding.id && job.name === pending.binding.name
-        && job.queueName === pending.binding.queueName && canonicalJson(job.data) === canonicalJson(pending.binding.data),
-      "automatic_dispatch_job_identity_mismatch")
-      ownerBuildCheck(["paused", "waiting"].includes(await job.getState()), "automatic_job_escaped_queue_hold")
-      return { current, job }
-    }, discoveryB)
-    ownerBuildCheck(sameV2OwnerBuildIntent(dispatched.current, pending), "automatic_published_payload_changed")
-    await queue.resume()
-    const automaticJob = await waitOwnerBuildCompleted(queue, dispatched.current, discoveryB, "bootstrapped")
-    ownerBuildCheck(automaticJob.id === pending.binding.id && automaticJob.name === pending.binding.name
-      && automaticJob.queueName === pending.binding.queueName && canonicalJson(automaticJob.data) === canonicalJson(pending.binding.data),
-    "automatic_processed_job_identity_changed")
-    const automaticCheckpoint = await ownerBuildCheckpoint(observer, automaticOwner)
-    ownerBuildCheck(automaticCheckpoint.generation === "1" && automaticCheckpoint.producerRevision === null
-      && !automaticCheckpoint.issued, "automatic_bootstrap_unproved")
-    await joinOwnerBuildWorker(discoveryB, true)
-    await removeOwnerBuildNominationSelector(observer)
-    nominationInstalled = false
   } catch (error: unknown) {
     failure ??= stage + ":" + (error instanceof OwnerBuildWitnessError ? error.message : "operation_failed")
   } finally {
     if (wasPaused !== undefined) await cleanupStep("pause", () => queue.pause())
     for (const worker of workers) await cleanupStep("worker_join", () => joinOwnerBuildWorker(worker))
-    if (nominationInstalled && workers.every(worker => worker.joined)) {
-      await cleanupStep("nomination_cleanup", async () => {
-        await removeOwnerBuildNominationSelector(observer)
-        nominationInstalled = false
-      })
-    }
     if (wasPaused !== undefined && cleanupFailures.length === 0) {
       await cleanupStep("owned_work", () => cleanOwnerBuildWitnessWork(observer, queue, redis, jobIds, userIds, sessionIds))
     }
@@ -1890,5 +1833,113 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
   }
   if (failure || cleanupFailures.length) throw new Error(
     "owner_build_restart_witness " + [failure, ...cleanupFailures].filter(Boolean).join(" "),
+  )
+}
+
+async function runOwnerBuildAutomaticDiscoveryWitness(): Promise<void> {
+  const observer = pool!, redis = workerRedis!
+  const queue = new Queue<RootTaskHistoryEligibleOwnerBuildJobData>(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME,
+    { connection: redis, skipVersionCheck: true })
+  const jobIds = new Set<string>(), workers: BuildWitnessWorker[] = [], sessionIds: string[] = [], userIds: string[] = []
+  let web: Awaited<ReturnType<typeof createOwnerBuildWeb>> | undefined, initialPause: boolean | undefined
+  let nominationInstalled = false, queueIsOurs = false, failure: string | undefined, stage = "setup"
+  const cleanupFailures: string[] = []
+  const cleanupStep = async (label: string, operation: () => Promise<unknown>) => {
+    try { await operation() } catch { cleanupFailures.push(label) }
+  }
+  const addSession = async (userId: string) => {
+    const id = "build-session-" + randomUUID()
+    sessionIds.push(id)
+    await observer.query('INSERT INTO "agent_sessions" ("id","userId","goal","status","source","eventSequence","updatedAt")'
+      + ' VALUES ($1,$2,$3,\'running\',\'user\',0,CURRENT_TIMESTAMP)', [id, userId, OBJECTIVE])
+    return id
+  }
+  const addUser = async () => {
+    const id = "build-user-" + randomUUID()
+    userIds.push(id)
+    await observer.query('INSERT INTO "User" ("id","email","updatedAt") VALUES ($1,$2,CURRENT_TIMESTAMP)', [id, id + "@example.invalid"])
+    return id
+  }
+  try {
+    await queue.waitUntilReady()
+    initialPause = await queue.isPaused()
+    ownerBuildCheck(Object.values(await buildWitnessJobCounts(queue)).every(count => count === 0), "fixture_queue_not_empty")
+    queueIsOurs = true
+    await queue.resume()
+    web = await createOwnerBuildWeb(databaseUrl!)
+    const ownerId = await addUser(), consent = await web.enable(ownerId)
+    const historical = await web.start(ownerId, await addSession(ownerId), OBJECTIVE)
+    await commitOwnerBuildHistoricalRoot(observer, historical)
+
+    stage = "native_unpublished"
+    await queue.pause()
+    ownerBuildCheck(await queue.isPaused(), "automatic_queue_not_held")
+    const workerA = startOwnerBuildWitnessWorker("a", ownerId, historical.sessionId)
+    workers.push(workerA)
+    await ownerBuildMarker(workerA, "OWNER_BUILD_READY")
+    const automaticTurn = await web.start(ownerId, await addSession(ownerId), "Discover pending owner history")
+    await waitBuildTurnParked(observer, automaticTurn, workerA)
+    const pending = await ownerBuildIntent(observer, automaticTurn)
+    ownerBuildCheck(pending.publication === "pending" && pending.binding.data.kind === "bootstrap"
+      && pending.binding.data.expectedConsentVersion === consent
+      && pending.binding.data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2
+      && pending.binding.data.sourceSessionId === automaticTurn.sessionId
+      && await queue.getJob(pending.binding.id) === undefined, "native_unpublished_intent_unproved")
+    jobIds.add(pending.binding.id)
+    await joinOwnerBuildWorker(workerA, true)
+    const afterA = await ownerBuildIntent(observer, automaticTurn)
+    ownerBuildCheck(afterA.publication === "pending" && sameV2OwnerBuildIntent(afterA, pending)
+      && await queue.getJob(pending.binding.id) === undefined, "consumer_only_worker_published_intent")
+
+    stage = "native_auto_dispatch"
+    await installOwnerBuildNominationSelector(observer, () => { nominationInstalled = true })
+    const workerB = startOwnerBuildWitnessWorker("dispatch", ownerId, historical.sessionId)
+    workers.push(workerB)
+    await ownerBuildMarker(workerB, "OWNER_BUILD_NOMINATOR_ATTESTED")
+    await ownerBuildMarker(workerB, "OWNER_BUILD_READY")
+    ownerBuildCheck(workerA.process.pid !== undefined && workerB.process.pid !== undefined
+      && workerA.process.pid !== workerB.process.pid && await queue.isPaused(), "automatic_dispatcher_scope_unproved")
+    const dispatched = await waitForOwnerBuild("native_auto_publication", async () => {
+      const current = await ownerBuildIntent(observer, automaticTurn)
+      if (current.publication !== "published") return undefined
+      const job = await queue.getJob(pending.binding.id)
+      ownerBuildCheck(job && job.id === pending.binding.id && job.name === pending.binding.name
+        && job.queueName === pending.binding.queueName && canonicalJson(job.data) === canonicalJson(pending.binding.data),
+      "automatic_dispatch_job_identity_mismatch")
+      ownerBuildCheck(["paused", "waiting"].includes(await job.getState()), "automatic_job_escaped_queue_hold")
+      return { current, job }
+    }, workerB)
+    ownerBuildCheck(sameV2OwnerBuildIntent(dispatched.current, pending), "automatic_published_payload_changed")
+    await queue.resume()
+    const completed = await waitOwnerBuildCompleted(queue, dispatched.current, workerB, "bootstrapped")
+    ownerBuildCheck(completed.id === pending.binding.id && completed.name === pending.binding.name
+      && completed.queueName === pending.binding.queueName && canonicalJson(completed.data) === canonicalJson(pending.binding.data),
+    "automatic_processed_job_identity_changed")
+    const checkpoint = await ownerBuildCheckpoint(observer, ownerId)
+    ownerBuildCheck(checkpoint.generation === "1" && checkpoint.producerRevision === null && !checkpoint.issued,
+      "automatic_bootstrap_unproved")
+    await joinOwnerBuildWorker(workerB, true)
+    await removeOwnerBuildNominationSelector(observer)
+    nominationInstalled = false
+  } catch (error: unknown) {
+    failure ??= stage + ":" + (error instanceof OwnerBuildWitnessError ? error.message : "operation_failed")
+  } finally {
+    if (queueIsOurs) await cleanupStep("pause", () => queue.pause())
+    for (const worker of workers) await cleanupStep("worker_join", () => joinOwnerBuildWorker(worker))
+    if (nominationInstalled && workers.every(worker => worker.joined)) {
+      await cleanupStep("nomination_cleanup", async () => {
+        await removeOwnerBuildNominationSelector(observer)
+        nominationInstalled = false
+      })
+    }
+    if (queueIsOurs && cleanupFailures.length === 0) {
+      await cleanupStep("owned_work", () => cleanOwnerBuildWitnessWork(observer, queue, redis, jobIds, userIds, sessionIds))
+    }
+    if (initialPause === false) await cleanupStep("queue_restore", () => queue.resume())
+    await cleanupStep("queue_close", () => queue.close())
+    await cleanupStep("web_close", async () => { await web?.close() })
+  }
+  if (failure || cleanupFailures.length) throw new Error(
+    "owner_build_automatic_discovery " + [failure, ...cleanupFailures].filter(Boolean).join(" "),
   )
 }
