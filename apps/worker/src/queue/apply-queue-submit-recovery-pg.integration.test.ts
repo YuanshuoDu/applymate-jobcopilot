@@ -525,6 +525,7 @@ describeWithPostgres("application submit recovery fence commit orders on disposa
       const observed = await pool.query<{ data: Record<string, unknown> }>(`SELECT "data" FROM "${schema}"."application_task_events"
         WHERE "taskId" = $1 AND "type" = 'submission_terminal_observed'`, [identity.applicationTaskId])
       expect(observed.rows).toHaveLength(1)
+      expect(await testQueue.getJob(identity.workerTaskId)).toBeUndefined()
       expect(observed.rows[0]?.data).toEqual({ applicationTaskId: identity.applicationTaskId, userId: identity.userId,
         jobId: identity.jobId, sessionId: identity.sessionId, fillTurnId: identity.fillTurnId,
         workerTaskId: identity.workerTaskId, approvalId: identity.approvalId, receiptId: identity.approvalId,
