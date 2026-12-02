@@ -3,7 +3,7 @@ import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import { canonicalJson } from "@jobcopilot/shared"
 import type { ExecutionOwnerFence, TaskExecutionOwnerFence } from "../execution-owner.js"
 import { STEERING_MARKER_EVENT_TYPE } from "../context/steering-marker.js"
-import { findNativeRootStart, prepareNativeRootStart } from "./objective-history-owner-build-intent.js"
+import { findNativeRootStart, prepareNativeRootStart, type ObjectiveHistoryBuildIntentMode } from "./objective-history-owner-build-intent.js"
 import { matchesAgentOutboxIdentity, type AgentOutboxIdentity, type AgentOutboxPayload } from "../outbox-identity.js"
 import { assertSessionWorkAdmission } from "../session-gate.js"
 import { conflict, projectRootTerminalEvent, sameEventPayload } from "./turn-engine-terminal-commit.js"
@@ -28,8 +28,9 @@ async function repairOutbox(client: QueryClient, expected: AgentOutboxIdentity):
   if (!matchesAgentOutboxIdentity(existing.rows[0], expected)) throw conflict(`event outbox ${expected.idempotencyKey} identity`)
 }
 export async function appendTurnEngineEventBatch(pool: TurnEnginePool, inputs: readonly TurnEngineEventInput[],
-  transactionClient?: QueryClient, objectiveHistoryBuildIntent?: true): Promise<readonly { id: string }[]> {
-  return appendEventBatch(pool, inputs, transactionClient, undefined, objectiveHistoryBuildIntent === true && transactionClient === undefined && inputs.length === 1)
+  transactionClient?: QueryClient, objectiveHistoryBuildIntent?: ObjectiveHistoryBuildIntentMode): Promise<readonly { id: string }[]> {
+  return appendEventBatch(pool, inputs, transactionClient, undefined, objectiveHistoryBuildIntent && transactionClient === undefined && inputs.length === 1
+    ? objectiveHistoryBuildIntent : undefined)
 }
 
 export type ChildWaitSourceLifecycleEventBatch = Readonly<{
@@ -51,7 +52,7 @@ export async function appendChildWaitSourceLifecycleEventBatch(pool: TurnEngineP
 }
 
 async function appendEventBatch(pool: TurnEnginePool, inputs: readonly TurnEngineEventInput[], transactionClient?: QueryClient,
-  historical?: ChildWaitSourceLifecycleEventBatch, objectiveHistoryBuildIntent = false): Promise<readonly { id: string }[]> {
+  historical?: ChildWaitSourceLifecycleEventBatch, objectiveHistoryBuildIntent?: ObjectiveHistoryBuildIntentMode): Promise<readonly { id: string }[]> {
   if (inputs.length === 0) return []
   const owner = inputs[0]!.owner
   if (inputs.some(input => input.owner.kind !== owner.kind || input.owner.userId !== owner.userId || input.owner.sessionId !== owner.sessionId

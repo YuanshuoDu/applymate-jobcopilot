@@ -7,9 +7,11 @@ import {
   parseRootTaskHistoryEligibleOwnerBuildJobData, restoreRootTaskHistoryEligibleOwnerBuildJobBinding,
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2,
 } from "../../queue/root-task-history-eligible-owner-build-job.js"
+import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3 } from "../../queue/root-task-history-eligible-owner-build-job-wire.js"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { SESSION_WORK_ADMISSION } from "../session-gate.js"
 import { createPgTurnEngineStore } from "./turn-engine-store.js"
+import { objectiveHistoryRuntimeOptions } from "./objective-history-owner-build-intent.js"
 import type { TurnEngineEventInput } from "./turn-engine-types.js"
 
 const owner: TurnExecutionOwnerFence = { kind: "turn", userId: "user-1", sessionId: "session-1", turnId: "turn-1",
@@ -35,10 +37,14 @@ type Settings = {
   generation?: unknown
   generationFailure?: Error
   generationAmbiguous?: boolean
+  explicitGeneration?: { generation?: unknown; consentVersion?: unknown } | null
+  explicitGenerationFailure?: Error
+  explicitGenerationAmbiguous?: boolean
   writeFailure?: Error
   rollbackUnconfirmed?: boolean
   rollbackReleaseUnconfirmed?: boolean
   consentLockFailure?: Error
+  missingNativeAnchor?: boolean
 }
 function startEvent(fence = owner, id = "first-native-start"): TurnEngineEventInput {
   return { owner: fence, id, type: "turn.started", itemId: null, correlationId: fence.turnId, causationId: null,
@@ -111,7 +117,7 @@ function database(settings: Settings = {}) {
     if (sql.includes('FOR SHARE OF session,turn,root')) {
       expect(values).toEqual([currentOwner.sessionId, currentOwner.userId, currentOwner.turnId,
         currentOwner.rootTaskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)])
-      return record("native-start-anchor", packet("SELECT", [{ sessionId: currentOwner.sessionId, userId: currentOwner.userId,
+      return record("native-start-anchor", packet("SELECT", settings.missingNativeAnchor ? [] : [{ sessionId: currentOwner.sessionId, userId: currentOwner.userId,
         sessionStatus: sessionStatuses.get(currentOwner.sessionId) ?? "running", turnId: currentOwner.turnId, turnUserId: currentOwner.userId,
         turnSource: settings.source ?? "user", executionMode: settings.executionMode ?? "canonical_task_graph",
         intent: settings.planningIntent ?? OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, rootTaskId: currentOwner.rootTaskId,
@@ -148,6 +154,14 @@ function database(settings: Settings = {}) {
       return record("objective-consent", packet("SELECT", admitted ? [exactConsent()] : []))
     }
     if (sql.includes('FROM "agent_root_history_eligible_source_generations"')) {
+      if (values[1] === 3) {
+        if (settings.explicitGenerationFailure) throw settings.explicitGenerationFailure
+        const row = settings.explicitGeneration === undefined ? undefined : {
+          userId: currentOwner.userId, semanticsVersion: 3, generation: settings.explicitGeneration?.generation,
+          consentVersion: settings.explicitGeneration?.consentVersion,
+        }
+        return record("explicit-generation", packet("SELECT", row ? [row] : [], settings.explicitGenerationAmbiguous ? 2 : undefined))
+      }
       expect(values).toEqual([currentOwner.userId, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION])
       if (settings.generationFailure) throw settings.generationFailure
       return record("generation", packet("SELECT", settings.generation === undefined ? [] : [{
@@ -199,12 +213,13 @@ function database(settings: Settings = {}) {
   })
   const client = { query, release: vi.fn() } as unknown as pg.PoolClient
   const pool = { connect: vi.fn(async () => client) } as Pick<pg.Pool, "connect">
-  const append = (enabled?: true, input = startEvent(), nativeWriter = enabled === true) => {
+  const append = (enabled?: true | "explicit-v3", input = startEvent(), nativeWriter = enabled !== undefined) => {
     if (input.owner.kind !== "turn") throw new Error("expected a root turn fixture")
     currentOwner = input.owner
     return createPgTurnEngineStore(pool, undefined, {
       objectiveHistoryBuildIntent: enabled,
-      ...(nativeWriter ? { terminalLocatorOptions: { persistTerminalLocator: true, maintainEligibleDirectory: true } } : {}),
+      ...(nativeWriter ? { terminalLocatorOptions: { persistTerminalLocator: true, maintainEligibleDirectory: true,
+        ...(enabled === "explicit-v3" ? { maintainExplicitObjectiveDirectory: true } : {}) } } : {}),
     }).appendEvent(input)
   }
   const intents = () => [...outbox.values()].filter(row => row.topic === INTENT_TOPIC)
@@ -212,6 +227,78 @@ function database(settings: Settings = {}) {
 }
 
 describe("first native Objective start build intent", () => {
+  it("does not map an unsupported private mode to either builder", () => {
+    const options = objectiveHistoryRuntimeOptions({ privateTerminalHistoryMaintenance: "certified-explicit",
+      privateObjectiveHistoryBuildIntent: "unsupported", productionFlags: { crossSessionRootTaskHistoryEnabled: true },
+    } as unknown as Parameters<typeof objectiveHistoryRuntimeOptions>[0])
+    expect(options.terminalLocatorOptions).toBeDefined()
+    expect(options.turnStoreOptions(true)?.objectiveHistoryBuildIntent).toBeUndefined()
+  })
+
+  it("stages exactly one v3 bootstrap with the branded native start anchor", async () => {
+    const db = database()
+    await expect(db.append("explicit-v3")).resolves.toEqual({ id: "first-native-start" })
+    const data = parseRootTaskHistoryEligibleOwnerBuildJobData(db.intents()[0]?.payload)
+    expect(data?.schemaVersion).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3)
+    expect(data).toMatchObject({ kind: "bootstrap", expectedConsentVersion: 8, userId: owner.userId,
+      sourceSessionId: owner.sessionId, sourceTurnId: owner.turnId, sourceRootTaskId: owner.rootTaskId,
+      nativeStartEventId: "first-native-start", nativeStartEventIdempotencyKey: `turn:${owner.turnId}:event:turn-started`,
+      nativeStartOutboxId: "agent-outbox-first-native-start", nativeStartOutboxTopic: "agent.events",
+      nativeStartOutboxIdempotencyKey: "agent-event:first-native-start" })
+    const binding = data && restoreRootTaskHistoryEligibleOwnerBuildJobBinding(data)
+    expect(binding).toBeDefined()
+    expect(db.intents()).toEqual([expect.objectContaining({ id: `agent-outbox-${binding?.id}`,
+      aggregateId: owner.sessionId, payload: data })])
+    const order = ["begin", "tenant", "chronology", "consent-lock", "native-session-lock", "native-turn-lock",
+      "native-start", "native-witness", "objective-consent", "explicit-generation", "native-start-anchor", "intent-write", "intent-readback", "commit"]
+    const observed = order.map(stage => db.trace.indexOf(stage))
+    expect(observed.every((index, i) => index >= 0 && (i === 0 || index > observed[i - 1]!))).toBe(true)
+  })
+
+  it.each([
+    { name: "older stamp", stamp: { generation: "8", consentVersion: 7 }, kind: "bootstrap" },
+    { name: "current stamp", stamp: { generation: highGeneration, consentVersion: 8 }, kind: "advance" },
+    { name: "future stamp", stamp: { generation: "10", consentVersion: 9 } },
+    { name: "malformed generation", stamp: { generation: "01", consentVersion: 8 } },
+    { name: "missing stamp fields", stamp: { generation: "8" } },
+    { name: "null stamp fields", stamp: { generation: null, consentVersion: null } },
+    { name: "duplicate stamp", stamp: { generation: "8", consentVersion: 8 }, duplicate: true },
+  ])("uses only the exact v3 stamp class for $name", async ({ stamp, kind, duplicate }) => {
+    const db = database({ explicitGeneration: stamp, explicitGenerationAmbiguous: duplicate })
+    await expect(db.append("explicit-v3")).resolves.toEqual({ id: "first-native-start" })
+    if (kind) {
+      const data = parseRootTaskHistoryEligibleOwnerBuildJobData(db.intents()[0]?.payload)
+      expect(data?.schemaVersion).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3)
+      expect(data?.kind).toBe(kind)
+      if (kind === "advance") expect(data).toMatchObject({ expectedSourceGeneration: highGeneration })
+    } else {
+      expect(db.intents()).toEqual([])
+      expect(db.trace).toContain("undo:" + savepoint)
+    }
+  })
+
+  it("does not stage twice after a duplicate explicit-v3 native start", async () => {
+    const db = database()
+    await db.append("explicit-v3")
+    db.trace.length = 0
+    await expect(db.append("explicit-v3", startEvent(owner, "duplicate-v3-start"))).resolves.toEqual({ id: "first-native-start" })
+    expect(db.trace).not.toContain("explicit-generation")
+    expect(db.trace).not.toContain("intent-write")
+    expect(db.intents()).toHaveLength(1)
+  })
+
+  it.each<Settings>([
+    { consentEnabled: false }, { consentEpoch: "8" }, { consentEpoch: -1 }, { missingNativeAnchor: true },
+    { explicitGenerationFailure: new Error("generation read failed") },
+  ])("fails closed for v3 staging when its consent, stamp read, or native anchor is unavailable (%j)", async settings => {
+    const db = database(settings)
+    await expect(db.append("explicit-v3")).resolves.toEqual({ id: "first-native-start" })
+    expect(db.intents()).toEqual([])
+    expect(db.trace).toContain("undo:" + savepoint)
+    expect(db.events.size).toBe(2)
+    expect(db.trace.at(-1)).toBe("commit")
+  })
+
   it("uses the same transaction and stages one bootstrap after the persisted start and witness", async () => {
     const db = database()
     await expect(db.append(true)).resolves.toEqual({ id: "first-native-start" })

@@ -23,6 +23,8 @@ export type RootTaskHistoryExplicitConsentBuildResult<T> = Readonly<{ status: "u
   | Readonly<{ status: "advanced"; sourceGeneration: string; value: T }>
 export type RootTaskHistoryExplicitConsentGenerationRead = Readonly<{ status: "unavailable" }>
   | Readonly<{ status: "exact"; sourceGeneration: string; consentVersion: number }>
+export type RootTaskHistoryExplicitConsentGenerationStamp = Readonly<{ status: "unavailable" | "absent" }>
+  | Readonly<{ status: "older" | "current" | "future"; sourceGeneration: string; consentVersion: number }>
 
 const UNAVAILABLE = Object.freeze({ status: "unavailable" as const })
 const MAX_GENERATION = 9223372036854775807n
@@ -130,6 +132,18 @@ export async function readRootTaskHistoryExplicitConsentGeneration(client: Clien
   const stored = await readStored(client, value, false)
   return stored.status === "exact" && stored.consentVersion === value.epoch
     ? { status: "exact", sourceGeneration: stored.sourceGeneration, consentVersion: stored.consentVersion } : UNAVAILABLE
+}
+
+/** Classifies the read-only v3 stamp while the caller holds chronology and current consent locks. */
+export async function classifyRootTaskHistoryExplicitConsentGenerationStamp(client: Client, userId: string,
+  expectedConsentVersion: number, lock: RootTaskHistoryChronologyLock): Promise<RootTaskHistoryExplicitConsentGenerationStamp> {
+  const value = capture(userId, { kind: "bootstrap", expectedConsentVersion }, lock)
+  const stored = await readStored(client, value, false)
+  if (stored.status === "absent") return { status: "absent" }
+  if (stored.status !== "exact") return UNAVAILABLE
+  const status = stored.consentVersion < value.epoch ? "older"
+    : stored.consentVersion === value.epoch ? "current" : "future"
+  return { status, sourceGeneration: stored.sourceGeneration, consentVersion: stored.consentVersion }
 }
 
 /** Mutates v3 generation only after consent, exact generation admission and the native anchor all pass. */
