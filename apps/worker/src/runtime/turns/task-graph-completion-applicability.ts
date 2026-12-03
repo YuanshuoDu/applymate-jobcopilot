@@ -16,6 +16,7 @@ export function taskGraphCompletionApplicability(
   verifiedCompletedTaskIds: ReadonlySet<string>,
   compatibleRetainedScoutKeys: ReadonlySet<string> = new Set(),
   retiredScoutKeys: ReadonlySet<string> = new Set(),
+  verifiedFreshPlanHistoricalIndices: ReadonlySet<number> = new Set(),
 ): TaskGraphCompletionApplicability {
   if (!latestUserRevision) return retiredScoutKeys instanceof Set && retiredScoutKeys.size === 0
     ? { kind: "applicable", historicalNodeIndices: new Set() } : { kind: "replan" }
@@ -26,6 +27,8 @@ export function taskGraphCompletionApplicability(
   const replacement = taskGraphTerminalAnalystReplacement(loaded)
   if (replacement && (replacement.inputThroughSequence !== latestUserRevision.inputThroughSequence.toString()
     || !verifiedCompletedTaskIds.has(replacement.replacement.taskId))) return { kind: "replan" }
+  if (!(verifiedFreshPlanHistoricalIndices instanceof Set) || verifiedFreshPlanHistoricalIndices.size > loaded.snapshot.nodes.length
+    || [...verifiedFreshPlanHistoricalIndices].some(index => !Number.isSafeInteger(index) || index < 0 || index >= loaded.snapshot!.nodes.length)) return { kind: "replan" }
   const historicalNodeIndices = new Set<number>(), historicalKeys = new Set<string>(), currentRoles = new Set<string>()
   for (const [nodeIndex, node] of loaded.snapshot.nodes.entries()) {
     if (retiredScoutKeys.has(node.key)) continue
@@ -34,6 +37,11 @@ export function taskGraphCompletionApplicability(
     const source = loaded.sourceInputCheckpointByNodeKey.get(node.key)
     if (!source) return { kind: "replan" }
     if (source.inputThroughSequence < latestUserRevision.inputThroughSequence) {
+      if (verifiedFreshPlanHistoricalIndices.has(nodeIndex)) {
+        historicalNodeIndices.add(nodeIndex)
+        historicalKeys.add(node.key)
+        continue
+      }
       if (role === "scout" && compatibleRetainedScoutKeys.has(node.key) && task?.status === "completed"
         && task.failureReason === null && verifiedCompletedTaskIds.has(task.id)) {
         currentRoles.add(role)
@@ -48,6 +56,8 @@ export function taskGraphCompletionApplicability(
     }
     if (task?.status === "completed" && task.failureReason === null && verifiedCompletedTaskIds.has(task.id)) currentRoles.add(role)
   }
+
+  if ([...verifiedFreshPlanHistoricalIndices].some(index => !historicalNodeIndices.has(index))) return { kind: "replan" }
 
   for (const nodeIndex of historicalNodeIndices) {
     const node = loaded.snapshot.nodes[nodeIndex]!

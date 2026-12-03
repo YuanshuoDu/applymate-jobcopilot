@@ -3,7 +3,7 @@ import { Buffer } from "node:buffer"
 import { redactSensitiveText } from "@jobcopilot/shared"
 import { hashArtifactContent } from "./artifact-adapters.js"
 import { canonicalNativeVerificationJson, digestNativeVerificationValue, type NativeVerificationEvidence, type NativeVerificationPacket, type NativeVerificationPacketTarget } from "./native-verification-contract.js"
-import { nativeVerificationFrontier, type NativeVerificationOwnedState, type NativeVerificationTarget } from "./native-verification-pg-bindings.js"
+import { nativeVerificationFrontier, nativeVerificationHistoricalGraphIndices, type NativeVerificationOwnedState, type NativeVerificationTarget } from "./native-verification-pg-bindings.js"
 import { parseTaskGraphVerificationCriterionIds, parseTaskGraphVerificationReport } from "./task-graph-command-port.js"
 
 type Queryable = Pick<pg.PoolClient, "query">; type Row = Record<string, unknown>
@@ -31,7 +31,6 @@ export type NativeVerificationHistoryTarget = Readonly<{
   candidateDigest?: string
   childBindingSetDigest?: string
 }>
-
 const MAX_TOOL_FACTS = 20, MAX_ARTIFACT_FACTS = 8, MAX_EVIDENCE = 32, MAX_SUMMARY_BYTES = 8 * 1024, SECRET_KEY = /api.?key|secret|password|(?:access|refresh).?token|authorization/i
 function record(value: unknown): Row | null {
   const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return null } })() : value
@@ -59,7 +58,6 @@ export function nativeVerificationRootPacketHistory(
     && (identityByTask.get(item.controlTaskId)?.candidateDigest !== candidateDigest
       || identityByTask.get(item.controlTaskId)?.childBindingSetDigest !== childBindingSetDigest))
 }
-
 /** Builds a packet from the exact current persisted result and server-owned read receipts. */
 export async function buildNativeChildPacketContent(
   client: Queryable, state: NativeVerificationOwnedState, target: NativeVerificationTarget,
@@ -93,8 +91,10 @@ export function buildNativeRootPacketContent(input: Readonly<{
   const nodes = state.snapshot?.nodes ?? []
   const graphLeaves = new Set(nodes.filter(node => !nodes.some(candidate => candidate.dependsOn.includes(node.key))).map(node => node.key))
   const activeNative = new Set(nativeVerificationFrontier(state).map(node => node.key))
-  for (const node of nodes.filter(({ taskId }) => taskId !== state.terminalAnalystReplacement?.original.taskId
-    && taskId !== state.terminalAnalystReplacement?.repair.taskId)) {
+  const historicalFresh = nativeVerificationHistoricalGraphIndices(state)
+  for (const [index, node] of nodes.entries()) {
+    if (historicalFresh.has(index) || node.taskId === state.terminalAnalystReplacement?.original.taskId
+      || node.taskId === state.terminalAnalystReplacement?.repair.taskId) continue
     const task = state.tasks.get(node.taskId)
     if (!task) return null
     if (task.result !== null && containsSecretField(task.result)) return null

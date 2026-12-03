@@ -6,7 +6,7 @@ import { lockTaskGraphScope, loadTaskGraph } from "./task-graph-pg-state.js"
 import { buildNativeChildPacketContent, buildNativeRootPacketContent, nativeVerificationRootPacketHistory } from "./native-verification-pg-evidence.js"
 import {
   loadNativeVerificationOwnedState, nativeVerificationBindingDigest, nativeVerificationFrontier, nativeVerificationGraphLeavesReadiness,
-  nativeVerificationTarget, type NativeVerificationOwnedState,
+  nativeVerificationTarget, readNativeVerificationTaskGraphHistory, type NativeVerificationOwnedState,
 } from "./native-verification-pg-bindings.js"
 import { ensureNativeVerificationControl, nativeVerificationControlContentMatches, type NativeVerificationControlTask } from "./native-verification-pg-request.js"
 import {
@@ -23,7 +23,6 @@ import { appendNativeUserSelfAttestations } from "./native-verification-user-evi
 import type { TaskGraphExecutionScope, TaskGraphReadScope } from "./task-graph-command-port.js"
 import type { LoadedGraph } from "./task-graph-pg-state.js"
 import type { PgSubagentPool } from "./types.js"
-import { readNativeTaskGraphTerminalAnalystReplacement } from "./task-graph-terminal-analyst-replacement.js"
 
 type Client = Pick<pg.PoolClient, "query">
 type LockedState = Readonly<{ parent: Record<string, unknown>; graph: LoadedGraph; state: NativeVerificationOwnedState }>
@@ -126,7 +125,7 @@ async function lockAndLoad(client: Client, scope: TaskGraphExecutionScope | Task
   if (scope.parentTaskId !== scope.rootTaskId) throw new Error("native_verification_root_scope_required")
   const parent = await lockTaskGraphScope(client, scope, requireAdmission)
   const loaded = await loadTaskGraph(client, scope, true)
-  const graph = readTerminalReplacement ? await readNativeTaskGraphTerminalAnalystReplacement(client, scope, loaded) : loaded
+  const graph = readTerminalReplacement ? await readNativeVerificationTaskGraphHistory(client, scope, loaded) : loaded
   if (!graph) throw new Error("native_verification_terminal_replacement_unavailable")
   const state = await loadNativeVerificationOwnedState(client, scope, graph.snapshot, true, graph)
   return { parent, graph, state }
