@@ -1,8 +1,17 @@
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import type { ContextHistoryEntry } from "./context/step-context-builder.js"
 import type { RecoveryInput } from "./question-answer-recovery-lineage.js"
+import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, TurnQuestionStoreError } from "./turns/turn-question-contract.js"
+import type { ReadLocationRenewalLink } from "./turns/turn-question-objective-location-renewal.js"
+import { questionId, questionItemId } from "./turns/turn-question-store-guards.js"
 import { recoverPriorRootQuestionHistory } from "./question-answer-prior-history.js"
+
+const proofReads = vi.hoisted(() => ({ link: vi.fn(), renewal: vi.fn(), planning: vi.fn() }))
+vi.mock("./turns/turn-question-objective-location-renewal.js", () => ({ readObjectiveLocationRenewalLink: proofReads.link }))
+vi.mock("./turns/turn-question-planning-history.js", () => ({
+  readAnsweredObjectiveLocationRenewal: proofReads.renewal, readTurnQuestionPlanningHistory: proofReads.planning,
+}))
 
 type Row = Record<string, unknown>
 type Source = {
@@ -37,6 +46,34 @@ function makeSource(index: number, questionCount = 1, answer = "Résumé — Dub
     )
   }
   return { id, rootTaskId, createdAt, status: "completed", userId, sessionId, selfRoot: true, questions, calls, steps, events }
+}
+
+function makeNativeSource(index: number, kinds: readonly ("location" | "generic")[], answer?: string): Source {
+  const source = makeSource(index, kinds.length, answer), eventByOldItem = new Map<string, Row[]>()
+  for (const event of source.events) {
+    const itemId = String(event.itemId), matching = eventByOldItem.get(itemId) ?? []
+    matching.push(event); eventByOldItem.set(itemId, matching)
+  }
+  for (const [offset, kind] of kinds.entries()) {
+    const item = source.questions[offset]!, call = source.calls[offset]!, oldItemId = String(item.id)
+    const content = record(item.content), stepId = String(item.stepId), toolCallId = String(content.toolCallId)
+    const waitId = questionId({ sessionId, turnId: source.id }, stepId, toolCallId), itemId = questionItemId(waitId)
+    item.id = itemId; content.questionId = waitId
+    const callContent = record(call.content)
+    if (kind === "location") callContent.input = { purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE }
+    for (const event of eventByOldItem.get(oldItemId) ?? []) {
+      const payload = record(event.payload)
+      event.itemId = itemId
+      if (event.type === "item.started") {
+        event.correlationId = itemId; event.causationId = waitId
+        event.payload = { ...payload, itemId }
+      } else {
+        event.correlationId = waitId; event.causationId = itemId
+        event.payload = { ...payload, waitId, itemId }
+      }
+    }
+  }
+  return source
 }
 
 function input(existingHistory: readonly ContextHistoryEntry[] = []): RecoveryInput {
@@ -114,7 +151,78 @@ function pairIds(source: Source): string[] {
   return source.questions.flatMap(question => [`agent-question:${question.id}:question`, `agent-question:${question.id}:answer`])
 }
 
+function renewalLink(source: Source, sourceOffset: number, targetOffset: number): ReadLocationRenewalLink {
+  const oldQuestion = source.questions[sourceOffset]!, oldCall = source.calls[sourceOffset]!
+  const nextQuestion = source.questions[targetOffset]!, nextCall = source.calls[targetOffset]!
+  const oldWaitId = questionId({ sessionId, turnId: source.id }, String(oldQuestion.stepId), String(record(oldCall.content).toolCallId))
+  return { source: { sourceQuestionItemId: oldQuestion.id, sourceStepId: oldQuestion.stepId,
+    sourceCallId: record(oldCall.content).toolCallId, sourceWaitId: oldWaitId },
+  stepId: nextQuestion.stepId, toolCallId: record(nextCall.content).toolCallId } as unknown as ReadLocationRenewalLink
+}
+
+beforeEach(() => {
+  proofReads.link.mockReset().mockResolvedValue(undefined)
+  proofReads.renewal.mockReset().mockResolvedValue({})
+  proofReads.planning.mockReset().mockResolvedValue([{}])
+})
+
 describe("recoverPriorRootQuestionHistory", () => {
+  it("retires the exact old location answer while admitting its verified replacement and ordinary Q/A", async () => {
+    const source = makeNativeSource(7, ["location", "location", "generic"])
+    const link = renewalLink(source, 0, 1)
+    proofReads.link.mockResolvedValue(link)
+
+    const history = await recoverPriorRootQuestionHistory(fakeClient([source]).client, input())
+
+    expect(history.map(entry => entry.id)).toEqual(pairIds(source).slice(2))
+    expect(history.map(entry => record(entry.content).questionId).filter(Boolean)).toEqual([
+      questionId({ sessionId, turnId: source.id }, String(source.questions[1]?.stepId), String(record(source.calls[1]?.content).toolCallId)),
+      questionId({ sessionId, turnId: source.id }, String(source.questions[2]?.stepId), String(record(source.calls[2]?.content).toolCallId)),
+    ])
+    expect(proofReads.renewal).toHaveBeenCalledTimes(1)
+    expect(proofReads.renewal.mock.calls[0]?.[2]).toBe(link)
+    expect(proofReads.planning).not.toHaveBeenCalled()
+  })
+
+  it("keeps generic history but hides native location answers with absent, malformed, or stale proof", async () => {
+    const source = makeNativeSource(8, ["location", "location", "generic"])
+    proofReads.link.mockResolvedValue(null)
+    const malformed = await recoverPriorRootQuestionHistory(fakeClient([source]).client, input())
+    expect(malformed.map(entry => entry.id)).toEqual(pairIds(source).slice(4))
+
+    proofReads.link.mockResolvedValue(undefined)
+    proofReads.planning.mockResolvedValue([])
+    const absent = await recoverPriorRootQuestionHistory(fakeClient([source]).client, input())
+    expect(absent.map(entry => entry.id)).toEqual(pairIds(source).slice(4))
+
+    proofReads.link.mockResolvedValue(renewalLink(source, 0, 0))
+    const stale = await recoverPriorRootQuestionHistory(fakeClient([source]).client, input())
+    expect(stale.map(entry => entry.id)).toEqual(pairIds(source).slice(4))
+    expect(proofReads.renewal).not.toHaveBeenCalled()
+
+    proofReads.link.mockResolvedValue(renewalLink(source, 0, 1))
+    proofReads.renewal.mockRejectedValue(new TurnQuestionStoreError("question_conflict", "stale replacement"))
+    const invalidReplacement = await recoverPriorRootQuestionHistory(fakeClient([source]).client, input())
+    expect(invalidReplacement.map(entry => entry.id)).toEqual(pairIds(source).slice(4))
+  })
+
+  it("retains a location answer only with strict ordinary issuance and propagates proof storage errors", async () => {
+    const source = makeNativeSource(9, ["location", "generic"])
+    proofReads.planning.mockResolvedValue([{}])
+    const history = await recoverPriorRootQuestionHistory(fakeClient([source]).client, input())
+    expect(history.map(entry => entry.id)).toEqual(pairIds(source))
+    expect(proofReads.planning).toHaveBeenCalledTimes(1)
+
+    const conflict = new TurnQuestionStoreError("question_conflict", "invalid proof")
+    proofReads.planning.mockRejectedValue(conflict)
+    const safe = await recoverPriorRootQuestionHistory(fakeClient([source]).client, input())
+    expect(safe.map(entry => entry.id)).toEqual(pairIds(source).slice(2))
+
+    const storage = new Error("database unavailable")
+    proofReads.planning.mockRejectedValue(storage)
+    await expect(recoverPriorRootQuestionHistory(fakeClient([source]).client, input())).rejects.toBe(storage)
+  })
+
   it("reuses strict root lineage and returns complete pairs deterministically after compacted history", async () => {
     const older = makeSource(1), newer = makeSource(2)
     const compacted: ContextHistoryEntry = { id: "compacted-summary", content: { role: "user", text: "Earlier conversation summary" } }
