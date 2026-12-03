@@ -1588,6 +1588,7 @@ type MultipartWakeScope = Readonly<{
 }>
 
 const MULTIPART_WAKE_UNAVAILABLE = "unavailable" as const
+const MULTIPART_WAKE_DIAGNOSTIC_MS = 2_000
 
 function multipartDiagnosticState(value: unknown, allowed: readonly string[]): string {
   if (value == null) return "missing"
@@ -1848,6 +1849,74 @@ describe("multipart resumed Turn queue diagnostic", () => {
   })
 })
 
+function multipartApprovalRootResult(value: unknown, approvalId: string) {
+  if (value === null) return "empty"
+  const result = jsonRecord(value)
+  if (!result || Object.keys(result).sort().join(",") !== "finalItemId,status,stepCount,toolCallCount,waitId"
+    || result.finalItemId !== null || !Number.isSafeInteger(result.stepCount) || Number(result.stepCount) < 0
+    || !Number.isSafeInteger(result.toolCallCount) || Number(result.toolCallCount) < 0) return "other"
+  if (result.status === "waiting_for_approval" && result.waitId === approvalId) return "waiting_for_approval"
+  if (result.status === "waiting_for_dependency" && typeof result.waitId === "string"
+    && /^wait-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(result.waitId)) return "waiting_for_dependency"
+  return "other"
+}
+
+describe("multipart original approval wake lane", () => {
+  const identity = "private-approval", waitId = "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a"
+  const ordinary = { status: "waiting_for_approval", waitId: identity, stepCount: 2, toolCallCount: 2, finalItemId: null }
+  const dependency = { ...ordinary, status: "waiting_for_dependency", waitId }
+
+  it.each([
+    [ordinary, "waiting_for_approval"],
+    [dependency, "waiting_for_dependency"],
+    [null, "empty"],
+    [{ ...ordinary, waitId: "private-other-approval" }, "other"],
+    [{ ...dependency, waitId: "private-wait-id" }, "other"],
+    [{ ...dependency, detail: "private-result-content" }, "other"],
+    [{ ...dependency, status: "private-result-status" }, "other"],
+  ])("returns only a closed Root result category for case %#", (value, expected) => {
+    expect(multipartApprovalRootResult(value, identity)).toBe(expected)
+  })
+})
+
+function captureMultipartOriginalWakeLane(scope: MultipartWakeScope) {
+  const { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion } = scope
+  return beforeDeadline(() => testDb.$transaction(async tx => {
+    const root = await tx.subAgentTask.findFirst({ where: {
+      id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId, parentTaskId: null, depth: 0, attemptCount: 1,
+      role: "orchestrator", taskType: "root", session: { userId, source: "application_full_loop" },
+      turn: { is: { id: fillTurnId, sessionId, userId, rootTaskId, source: "user", executionMode: "canonical_task_graph",
+        status: "waiting_for_approval", leaseVersion: priorLeaseVersion } },
+    }, select: { status: true, result: true } })
+    if (!root) return MULTIPART_WAKE_UNAVAILABLE
+    const rootResult = multipartApprovalRootResult(root.result, approvalId)
+    const resultWaitId = rootResult === "waiting_for_dependency" ? jsonString(root.result, "waitId") : undefined
+    const waits = await tx.agentWaitCondition.findMany({
+      where: { userId, sessionId, turnId: fillTurnId, parentTaskId: rootTaskId, ...(resultWaitId ? { id: resultWaitId } : {}) },
+      take: 2, select: { id: true, status: true, consumedAt: true },
+    })
+    const wait = waits.length === 1 ? waits[0] : undefined
+    const waitId = resultWaitId ?? wait?.id
+    const expectedReceiptId = waitId ? "reviewed-fill-wait-consumed-" + createHash("sha256")
+      .update(JSON.stringify([userId, sessionId, fillTurnId, rootTaskId, applicationTaskId, jobId, approvalId, waitId])).digest("hex") : null
+    const receipt = expectedReceiptId && waitId ? await tx.applicationTaskEvent.findFirst({ where: {
+      id: expectedReceiptId, taskId: applicationTaskId, type: "reviewed_fill_dependency_wait_consumed", actor: "worker",
+      task: { userId, sessionId, jobId, fillTurnId, fillTurnSessionId: sessionId, fillTurnUserId: userId },
+      AND: [{ data: { path: ["schemaVersion"], equals: "agent-harness.v2.reviewed-fill-dependency-wait-consumed.v1" } },
+        { data: { path: ["waitId"], equals: waitId } }, { data: { path: ["rootTaskId"], equals: rootTaskId } }],
+    }, select: { id: true } }) : undefined
+    return {
+      rootStatus: multipartDiagnosticState(root.status, ["running", "waiting", "waiting_for_user"]),
+      rootResult,
+      dependencyWait: waits.length > 1 ? "ambiguous" : !wait ? "missing" : resultWaitId ? "matching" : "owner_bound",
+      waitStatus: multipartDiagnosticState(wait?.status, ["waiting", "ready", "timed_out"]),
+      waitConsumed: wait ? wait.consumedAt !== null : null,
+      settlementReceipt: receipt === undefined ? "unavailable" : receipt ? "present" : "missing",
+    }
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }), Date.now() + MULTIPART_WAKE_DIAGNOSTIC_MS)
+    .catch(() => MULTIPART_WAKE_UNAVAILABLE)
+}
+
 async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWorker?: Child) {
   const { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion } = scope
   const turnScope = { sessionId, turnId: fillTurnId }
@@ -1954,7 +2023,7 @@ function captureMultipartWakeDiagnostic(scope: MultipartWakeScope, ack?: Respons
     ])
     if (sample === MULTIPART_WAKE_UNAVAILABLE) return sample
     return { ...sample, ...(projection === undefined ? {} : { approvalProjection: projection }) }
-  }, Date.now() + 2_000).catch(() => MULTIPART_WAKE_UNAVAILABLE)
+  }, Date.now() + MULTIPART_WAKE_DIAGNOSTIC_MS).catch(() => MULTIPART_WAKE_UNAVAILABLE)
 }
 
 type MultipartWakeDiagnostic = Awaited<ReturnType<typeof captureMultipartWakeDiagnostic>>
@@ -4515,12 +4584,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
       }), { params: Promise.resolve({ id: sessionId }) })
       const observationScope = JSON.stringify({ userId, sessionId, fillTurnId, applicationTaskId, rootTaskId, approvalId })
+      const wakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion: pendingFill.leaseVersion }
       submitWorkerCommands.write(`arm-reviewed-multipart-runtime-observation ${observationScope}\narm-reviewed-multipart-final ${fillTurnId}\n`)
+      const beforeApproval = captureMultipartOriginalWakeLane(wakeScope)
       await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_ARMED")
       expect(submitWorker.lines.includes("REVIEWED_MULTIPART_RUNTIME_OBSERVATION_ARMED")).toBe(true)
+      console.info("REVIEWED_MULTIPART_APPROVAL_LANE " + JSON.stringify(await beforeApproval))
       const approvalResponse = await approve()
       expect(approvalResponse.status).toBe(200)
-      const wakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion: pendingFill.leaseVersion }
       const atApprovalAck = captureMultipartWakeDiagnostic(wakeScope, approvalResponse, submitWorker)
       const dispatches = await testDb.agentOutbox.findMany({ where: { topic: "application.submit.dispatch", aggregateId: sessionId } })
       expect(dispatches).toHaveLength(1)
