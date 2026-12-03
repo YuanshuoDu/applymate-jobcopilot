@@ -2297,6 +2297,175 @@ async function reviewedWakeupCheckpoint(userId: string, sessionId: string, turnI
   }
 }
 
+type PostIntentParkedScope = Readonly<{ userId: string; sessionId: string; fillTurnId: string; rootTaskId: string
+  applicationTaskId: string; jobId: string; approvalId: string; priorLeaseVersion: number }>
+type PostIntentWakePayload = Readonly<{ eventId: string; sessionId: string; turnId: string; itemId: string; waitKind: string
+  waitId: string; toolCallId: string | null; status: string; nextTurnRevision: number }>
+type PostIntentPgClient = Readonly<{ query: (sql: string, values?: readonly unknown[]) => Promise<{ rows: Record<string, unknown>[] }>; release: () => void }>
+type PostIntentWakeModules = Readonly<{
+  parseWakeup: (value: unknown) => PostIntentWakePayload | null
+  isExactWakeEnvelope: (value: unknown, payload: PostIntentWakePayload) => boolean
+  assertWakeupEvent: (client: PostIntentPgClient, payload: PostIntentWakePayload) => Promise<void>
+  readReviewedFillWakeDisposition: (client: PostIntentPgClient, identity: Record<string, string>, payload: PostIntentWakePayload) => Promise<string>
+  deferProtectedReviewedSubmitWake: (client: PostIntentPgClient, payload: PostIntentWakePayload, userId: string, rootTaskId: string) => Promise<{ status: string } | null>
+}>
+
+async function provePostIntentParkedWake(client: PostIntentPgClient, scope: PostIntentParkedScope,
+  modules: PostIntentWakeModules): Promise<"parked" | "ordinary" | "blocked" | "handoff_pending" | "unknown"> {
+  try {
+    await client.query("BEGIN")
+    await client.query("SET LOCAL statement_timeout = '2000ms'")
+    await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
+    const sessions = await client.query(`SELECT "id" FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2 AND "status"='running' FOR UPDATE`,
+      [scope.sessionId, scope.userId])
+    const turns = await client.query(`SELECT "status","revision","rootTaskId","leaseVersion","leaseOwnerId","leaseExpiresAt"
+      FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 FOR UPDATE`,
+    [scope.fillTurnId, scope.sessionId, scope.userId])
+    const turn = turns.rows[0], itemId = "agent-wait:approval:" + scope.approvalId, toolCallId = "application-submit:" + scope.applicationTaskId
+    if (sessions.rows.length !== 1 || turns.rows.length !== 1 || turn?.status !== "waiting_for_approval"
+      || turn.rootTaskId !== scope.rootTaskId || turn.leaseVersion !== scope.priorLeaseVersion
+      || turn.leaseOwnerId !== null || turn.leaseExpiresAt !== null) return "blocked"
+    const wakes = await client.query(`SELECT event."id" AS "eventId", wake."payload", wake."publishedAt", wake."attemptCount", wake."lastError"
+      FROM "agent_events" AS event JOIN "agent_outbox" AS wake ON wake."aggregateId"=event."sessionId"
+        AND wake."topic"='agent.turn.wakeup' AND wake."idempotencyKey"='agent-event:' || event."id"
+        AND wake."payload"->>'eventId'=event."id" AND wake."payload"->>'causationId'=event."causationId"
+        AND wake."payload"->>'idempotencyKey'=event."idempotencyKey"
+      JOIN "agent_events" AS decision ON decision."id"=event."causationId" AND decision."sessionId"=event."sessionId"
+        AND decision."turnId"=event."turnId" AND decision."itemId"=event."itemId" AND decision."taskId"=$5
+        AND decision."type"='approval.resolved' AND decision."actor"='user' AND decision."correlationId"=$4
+        AND decision."causationId"=event."itemId" AND decision."payload"->>'waitKind'='approval'
+        AND decision."payload"->>'waitId'=$4 AND decision."payload"->>'itemId'=$3 AND decision."payload"->>'turnId'=$2
+        AND decision."payload"->>'toolCallId'=$6 AND decision."payload"->>'status'='approved'
+        AND decision."payload"->>'nextTurnRevision'=event."payload"->>'nextTurnRevision'
+      WHERE event."sessionId"=$1 AND event."turnId"=$2 AND event."itemId"=$3
+        AND event."type"='turn.wakeup' AND event."actor"='user' LIMIT 2`,
+    [scope.sessionId, scope.fillTurnId, itemId, scope.approvalId, scope.applicationTaskId, toolCallId])
+    const approvals = await client.query(`SELECT item."status" AS "itemStatus", item."revision" AS "itemRevision",
+        (item."content"->>'approvalId'=$4 AND item."content"->>'toolCallId'=$6 AND item."content"->>'waitKind'='approval'
+          AND item."content"->>'action'='submit_application' AND item."content"->>'decision'='approved') AS "itemMatches",
+        approval."status" AS "approvalStatus", approval."consumedAt"
+      FROM "agent_items" AS item JOIN "agent_approvals" AS approval ON approval."id"=$4 AND approval."userId"=$1
+        AND approval."sessionId"=$2 AND approval."turnId"=$3 AND approval."taskId"=$5 AND approval."jobId"=$7
+        AND approval."type"='submit_application'
+      WHERE item."id"=$8 AND item."sessionId"=$2 AND item."turnId"=$3 AND item."type"='approval_request' LIMIT 2`,
+    [scope.userId, scope.sessionId, scope.fillTurnId, scope.approvalId, scope.applicationTaskId, toolCallId, scope.jobId, itemId])
+    const wake = wakes.rows[0], approval = approvals.rows[0], payload = modules.parseWakeup(wake?.payload)
+    if (wakes.rows.length !== 1 || !wake || wake.publishedAt !== null || wake.attemptCount !== 0 || wake.lastError !== null
+      || approvals.rows.length !== 1 || approval?.itemStatus !== "completed" || approval.itemRevision !== 1
+      || approval.itemMatches !== true || approval.approvalStatus !== "approved" || approval.consumedAt !== null || !payload
+      || payload.eventId !== wake.eventId || payload.sessionId !== scope.sessionId || payload.turnId !== scope.fillTurnId
+      || payload.itemId !== itemId || payload.waitKind !== "approval" || payload.waitId !== scope.approvalId
+      || payload.toolCallId !== toolCallId || payload.status !== "approved" || payload.nextTurnRevision !== turn.revision
+      || !modules.isExactWakeEnvelope(wake.payload, payload)) return "blocked"
+    await modules.assertWakeupEvent(client, payload)
+    const identity = { userId: scope.userId, sessionId: scope.sessionId, fillTurnId: scope.fillTurnId,
+      rootTaskId: scope.rootTaskId, applicationTaskId: scope.applicationTaskId, approvalId: scope.approvalId, itemId, toolCallId }
+    const disposition = await modules.readReviewedFillWakeDisposition(client, identity, payload)
+    if (disposition !== "parked") return disposition === "ordinary" || disposition === "blocked" || disposition === "handoff_pending"
+      ? disposition : "unknown"
+    const deferred = await modules.deferProtectedReviewedSubmitWake(client, payload, scope.userId, scope.rootTaskId)
+    return deferred?.status === "deferred" ? "parked" : "blocked"
+  } catch { return "unknown" }
+  finally { await client.query("ROLLBACK").catch(() => undefined) }
+}
+
+async function readPostIntentParkedWake(scope: PostIntentParkedScope): Promise<Awaited<ReturnType<typeof provePostIntentParkedWake>>> {
+  if (!databaseUrl) return "unknown"
+  const Pool = (workerRequire("pg") as { Pool: new (options: { connectionString: string; max: number; connectionTimeoutMillis: number }) => {
+    connect(): Promise<PostIntentPgClient>; end(): Promise<void>
+  } }).Pool
+  const pool = new Pool({ connectionString: databaseUrl, max: 1, connectionTimeoutMillis: 2_000 })
+  let client: PostIntentPgClient | undefined
+  try {
+    const wake = await vi.importActual<Pick<PostIntentWakeModules, "parseWakeup" | "isExactWakeEnvelope">>(
+      resolve(workerCwd, "src/runtime/wakeup/types.ts"))
+    const settlement = await vi.importActual<Pick<PostIntentWakeModules, "assertWakeupEvent">>(
+      resolve(workerCwd, "src/runtime/wait-settlement.ts"))
+    const disposition = await vi.importActual<Pick<PostIntentWakeModules, "readReviewedFillWakeDisposition" | "deferProtectedReviewedSubmitWake">>(
+      resolve(workerCwd, "src/runtime/wakeup/reviewed-fill-wake-disposition.ts"))
+    client = await pool.connect()
+    return await provePostIntentParkedWake(client, scope, { ...wake, ...settlement, ...disposition })
+  } catch { return "unknown" }
+  finally { client?.release(); await pool.end().catch(() => undefined) }
+}
+
+describe("post-intent parked wake proof", () => {
+  const scope: PostIntentParkedScope = { userId: "user", sessionId: "session", fillTurnId: "turn", rootTaskId: "root",
+    applicationTaskId: "task", jobId: "job", approvalId: "application-fill:task:turn", priorLeaseVersion: 1 }
+  const payload: PostIntentWakePayload = { eventId: "event", sessionId: scope.sessionId, turnId: scope.fillTurnId,
+    itemId: "agent-wait:approval:" + scope.approvalId, waitKind: "approval", waitId: scope.approvalId,
+    toolCallId: "application-submit:task", status: "approved", nextTurnRevision: 4 }
+  function fixture(disposition = "parked", wakeOverride: Record<string, unknown> = {}, duplicateWake = false) {
+    const query = vi.fn(async (sql: string, _values?: readonly unknown[]) => {
+      if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: scope.sessionId }] }
+      if (sql.includes('FROM "agent_turns"')) return { rows: [{ status: "waiting_for_approval", revision: 4,
+        rootTaskId: scope.rootTaskId, leaseVersion: 1, leaseOwnerId: null, leaseExpiresAt: null }] }
+      if (sql.includes('FROM "agent_events"')) return { rows: Array.from({ length: duplicateWake ? 2 : 1 }, () => ({
+        eventId: payload.eventId, payload: {}, publishedAt: null, attemptCount: 0, lastError: null, ...wakeOverride })) }
+      if (sql.includes('FROM "agent_items"')) return { rows: [{ itemStatus: "completed", itemRevision: 1,
+        itemMatches: true, approvalStatus: "approved", consumedAt: null }] }
+      return { rows: [] }
+    })
+    const client: PostIntentPgClient = { query, release: () => undefined }
+    const modules: PostIntentWakeModules = { parseWakeup: vi.fn(() => payload), isExactWakeEnvelope: vi.fn(() => true),
+      assertWakeupEvent: vi.fn(async () => undefined), readReviewedFillWakeDisposition: vi.fn(async () => disposition),
+      deferProtectedReviewedSubmitWake: vi.fn(async () => ({ status: "deferred" })) }
+    return { client, modules, query }
+  }
+  it("loads the real Worker wake parser and disposition without opening a service", async () => {
+    const wake = await vi.importActual<Pick<PostIntentWakeModules, "parseWakeup" | "isExactWakeEnvelope">>(
+      resolve(workerCwd, "src/runtime/wakeup/types.ts"))
+    const settlement = await vi.importActual<Pick<PostIntentWakeModules, "assertWakeupEvent">>(
+      resolve(workerCwd, "src/runtime/wait-settlement.ts"))
+    const disposition = await vi.importActual<Pick<PostIntentWakeModules, "readReviewedFillWakeDisposition" | "deferProtectedReviewedSubmitWake">>(
+      resolve(workerCwd, "src/runtime/wakeup/reviewed-fill-wake-disposition.ts"))
+    expect([wake.parseWakeup, wake.isExactWakeEnvelope, settlement.assertWakeupEvent,
+      disposition.readReviewedFillWakeDisposition, disposition.deferProtectedReviewedSubmitWake].every(value => typeof value === "function")).toBe(true)
+  })
+  it("requires exact parked proof and the real deferral branch before rollback", async () => {
+    const { client, modules, query } = fixture()
+    expect(await provePostIntentParkedWake(client, scope, modules)).toBe("parked")
+    expect(modules.deferProtectedReviewedSubmitWake).toHaveBeenCalledOnce()
+    expect(query.mock.calls.at(-1)?.[0]).toBe("ROLLBACK")
+    const statements = query.mock.calls.map(([sql]) => sql)
+    expect(statements.findIndex(sql => sql.includes('FROM "agent_sessions"')))
+      .toBeLessThan(statements.findIndex(sql => sql.includes('FROM "agent_turns"')))
+    const wakeRead = query.mock.calls.find(([sql]) => sql.includes('FROM "agent_events"'))
+    expect(wakeRead?.[0]).toContain('decision."id"=event."causationId"')
+    expect(wakeRead?.[1]).toEqual([scope.sessionId, scope.fillTurnId, payload.itemId, scope.approvalId,
+      scope.applicationTaskId, payload.toolCallId])
+  })
+  it.each(["ordinary", "blocked", "handoff_pending", "unexpected"])("does not treat %s as parked", async status => {
+    const { client, modules } = fixture(status)
+    expect(await provePostIntentParkedWake(client, scope, modules)).toBe(status === "unexpected" ? "unknown" : status)
+    expect(modules.deferProtectedReviewedSubmitWake).not.toHaveBeenCalled()
+  })
+  it("rejects an already acknowledged wake and an unavailable deferral", async () => {
+    const acknowledged = fixture("parked", { publishedAt: new Date() })
+    expect(await provePostIntentParkedWake(acknowledged.client, scope, acknowledged.modules)).toBe("blocked")
+    expect(acknowledged.modules.readReviewedFillWakeDisposition).not.toHaveBeenCalled()
+    const other = fixture()
+    vi.mocked(other.modules.deferProtectedReviewedSubmitWake).mockResolvedValue(null)
+    expect(await provePostIntentParkedWake(other.client, scope, other.modules)).toBe("blocked")
+  })
+  it("fails closed on a foreign wake, an invalid envelope, or an event proof error", async () => {
+    const foreign = fixture()
+    vi.mocked(foreign.modules.parseWakeup).mockReturnValue({ ...payload, turnId: "other-turn" })
+    expect(await provePostIntentParkedWake(foreign.client, scope, foreign.modules)).toBe("blocked")
+    expect(foreign.modules.readReviewedFillWakeDisposition).not.toHaveBeenCalled()
+    const malformed = fixture()
+    vi.mocked(malformed.modules.isExactWakeEnvelope).mockReturnValue(false)
+    expect(await provePostIntentParkedWake(malformed.client, scope, malformed.modules)).toBe("blocked")
+    const unavailable = fixture()
+    vi.mocked(unavailable.modules.assertWakeupEvent).mockRejectedValue(new Error("private proof error"))
+    expect(await provePostIntentParkedWake(unavailable.client, scope, unavailable.modules)).toBe("unknown")
+    expect(unavailable.query.mock.calls.at(-1)?.[0]).toBe("ROLLBACK")
+    const duplicate = fixture("parked", {}, true)
+    expect(await provePostIntentParkedWake(duplicate.client, scope, duplicate.modules)).toBe("blocked")
+    expect(duplicate.modules.readReviewedFillWakeDisposition).not.toHaveBeenCalled()
+  })
+})
+
 type MultipartWakeScope = Readonly<{
   userId: string; sessionId: string; jobId: string; applicationTaskId: string
   fillTurnId: string; rootTaskId: string; approvalId: string; priorLeaseVersion: number
@@ -4464,7 +4633,42 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     }
   }
 
-  it("completes the original reviewed Fill after its approved submit intent is parked in a running Session", async () => {
+  async function readPostIntentParkedSnapshot(fill: ReviewedFillWitness, rootTaskId: string) {
+    const { userId, sessionId, fillTurnId, fillerTaskId, fillerAttemptCount, applicationTaskId } = fill
+    const [turn, roots, fillers, receipts, dispatches, history, terminalEvents] = await Promise.all([
+      testDb.agentTurn.findFirst({ where: { id: fillTurnId, sessionId, userId }, select: { status: true, rootTaskId: true,
+        revision: true, leaseVersion: true, leaseOwnerId: true, leaseStartedAt: true, leaseExpiresAt: true, completedAt: true } }),
+      testDb.subAgentTask.findMany({ where: { id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId, parentTaskId: null,
+        session: { userId }, role: "orchestrator", taskType: "root" }, take: 2, select: { id: true, status: true,
+        attemptCount: true, leaseOwner: true, leaseExpiresAt: true, result: true, completedAt: true } }),
+      testDb.subAgentTask.findMany({ where: { sessionId, turnId: fillTurnId, rootTaskId, parentTaskId: rootTaskId,
+        role: "application_filler" }, take: 2, select: { id: true, status: true, attemptCount: true, result: true,
+        leaseOwner: true, leaseExpiresAt: true, completedAt: true } }),
+      testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: "reviewed_fill_dependency_wait_consumed" }, take: 2 }),
+      testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch",
+        idempotencyKey: `turn-dispatch:${fillTurnId}` }, take: 2 }),
+      readReviewedFillHistory({ sessionId, turnId: fillTurnId }),
+      testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: { in: ["turn.resumed", "turn.completed", "turn.failed"] } } }),
+    ])
+    const root = roots[0], filler = fillers[0], rootResult = jsonRecord(root?.result), waitId = rootResult?.waitId
+    if (!turn || turn.status !== "waiting_for_approval" || turn.rootTaskId !== rootTaskId || turn.leaseOwnerId !== null
+      || turn.leaseStartedAt !== null || turn.leaseExpiresAt !== null || turn.completedAt !== null
+      || roots.length !== 1 || root?.status !== "waiting" || root.attemptCount !== 1 || root.leaseOwner !== null
+      || root.leaseExpiresAt !== null || root.completedAt !== null || rootResult?.status !== "waiting_for_dependency"
+      || typeof waitId !== "string" || fillers.length !== 1 || filler?.id !== fillerTaskId
+      || filler.status !== "completed" || filler.attemptCount !== fillerAttemptCount || filler.leaseOwner !== null
+      || filler.leaseExpiresAt !== null || receipts.length !== 1 || dispatches.length !== 1) {
+      throw new Error("reviewed_post_intent_parked_snapshot_invalid")
+    }
+    const wait = await testDb.agentWaitCondition.findFirst({ where: { id: waitId, userId, sessionId, turnId: fillTurnId,
+      parentTaskId: rootTaskId }, select: { id: true, status: true, targetTaskIds: true, matchedTaskIds: true,
+      consumedAt: true, result: true } })
+    if (!wait || wait.status !== "ready" || !wait.consumedAt || !isDeepStrictEqual(wait.targetTaskIds, [fillerTaskId])
+      || !isDeepStrictEqual(wait.matchedTaskIds, [fillerTaskId])) throw new Error("reviewed_post_intent_dependency_invalid")
+    return { turn, root, filler, wait, receipt: receipts[0], dispatch: dispatches[0], history, terminalEvents }
+  }
+
+  it("keeps the original reviewed Fill parked while its approved submit intent is held", async () => {
     const queue = applyQueue, turns = turnQueue
     if (!queue || !turns) throw new Error("reviewed_post_intent_queues_unavailable")
     const setupDeadline = Date.now() + 10_000
@@ -4479,6 +4683,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     let postIntentWorker: Child | undefined
     let baseline: FixtureStats | undefined
     let failure: string | undefined
+    let parkedDisposition: Awaited<ReturnType<typeof readPostIntentParkedWake>> | "not_checked" = "not_checked"
     let stage = "worker_start"
     try {
       await queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 10_000)
@@ -4564,15 +4769,34 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       } finally { await queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 10_000) }
 
       stage = "parked"
-      await pollReviewed("reviewed_post_intent_wake_not_parked", async () => {
-        const { turn, wakeup, dispatch, queue: turnJob } = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
-        const nextRevision = wakeup?.nextRevision
-        return turn?.status === "queued" && turn.leaseVersion === pending.leaseVersion && !turn.leased
-          && wakeup?.eventCount === 1 && typeof nextRevision === "number" && turn.revision === nextRevision + 1
-          && wakeup.outbox?.published && wakeup.outbox.lastError === null && dispatch?.published && dispatch.lastError === null
-          && turnJob?.paused && turnJob.exactJob && (turnJob.state === "waiting" || turnJob.state === "paused")
-          && turnJob.attemptsStarted === 0 && turnJob.attemptsMade === 0 ? true : null
-      }, 30_000)
+      if (exited(postIntentWorker) || !postIntentWorker.lines.includes("REVIEWED_WAKEUP_CONSUMER_READY")) {
+        throw new Error("reviewed_post_intent_consumer_unavailable")
+      }
+      parkedDisposition = await readPostIntentParkedWake(originalWakeScope)
+      if (parkedDisposition !== "parked") throw new Error("reviewed_post_intent_disposition_not_parked")
+      const checkpointBefore = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
+      const { turn: heldTurn, wakeup: heldWake, dispatch: heldDispatch, queue: heldTurnJob } = checkpointBefore
+      if (heldTurn?.status !== "waiting_for_approval" || heldTurn.leaseVersion !== pending.leaseVersion || heldTurn.leased
+        || heldWake?.eventCount !== 1 || heldWake.nextRevision !== heldTurn.revision
+        || heldWake.outbox?.published !== false || heldWake.outbox.attemptCount !== 0 || heldWake.outbox.lastError !== null
+        || heldDispatch?.published !== true || heldDispatch.lastError !== null || heldTurnJob?.paused !== true
+        || heldTurnJob.exactJob !== true || heldTurnJob.state !== "completed") {
+        throw new Error("reviewed_post_intent_wake_not_held")
+      }
+      const heldSnapshot = await readPostIntentParkedSnapshot(fill, rootTaskId)
+      if (!isDeepStrictEqual(heldSnapshot.history, before)) throw new Error("reviewed_post_intent_history_changed")
+      const observationEndsAt = Date.now() + 30_000
+      while (Date.now() < observationEndsAt) {
+        await delay(Math.min(1_000, observationEndsAt - Date.now()))
+        if (exited(postIntentWorker)) throw new Error("reviewed_post_intent_consumer_exited")
+        const checkpoint = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
+        if (!isDeepStrictEqual(checkpoint, checkpointBefore)) throw new Error("reviewed_post_intent_wake_changed")
+      }
+      parkedDisposition = await readPostIntentParkedWake(originalWakeScope)
+      if (parkedDisposition !== "parked") throw new Error("reviewed_post_intent_disposition_changed")
+      if (!isDeepStrictEqual(await readPostIntentParkedSnapshot(fill, rootTaskId), heldSnapshot)) {
+        throw new Error("reviewed_post_intent_parked_snapshot_changed")
+      }
       const parkDeadline = Date.now() + 10_000
       const [parked, session, delivery, applyParked, turnParked] = await Promise.all([
         readReviewedPostIntentAuthorization(fill),
@@ -4590,10 +4814,6 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
       await assertReviewedPostIntentNoSubmission(baseline)
 
-      stage = "terminal"
-      await queueOperationBeforeDeadline(turns, () => turns.resume(), Date.now() + 10_000)
-      await assertReviewedApprovedFillTerminal(fill, rootTaskId, pending.leaseVersion, before, "post_intent")
-
       stage = "parked_unchanged"
       const after = await readReviewedPostIntentAuthorization(fill)
       if (!isDeepStrictEqual(after, parked)
@@ -4604,6 +4824,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await assertReviewedPostIntentNoSubmission(baseline)
     } catch {
       failure = "reviewed_post_intent_" + stage + "_failed"
+      if (stage === "parked") failure += "; disposition=" + parkedDisposition
       if (originalWakeScope && (stage === "parked" || stage === "terminal")) {
         const { userId, sessionId, fillTurnId, approvalId } = originalWakeScope
         const [safeCheckpoint, originalWakeLane] = await Promise.all([
