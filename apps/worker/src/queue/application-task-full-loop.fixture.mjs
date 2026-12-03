@@ -413,6 +413,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     || !await turnDispatchQueue.isPaused() || !await queue.applyQueue.isPaused() || applyWorker.isRunning())) {
     throw new Error("reviewed_terminal_only_restart_containment_failed")
   }
+  if (terminalOnlyClaimRestart) await applyWorker.close()
   if (!multipartGate && !reviewedPreIntent && !terminalOnlyClaimRestart) startApplyWorker()
   say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
   say("WORKER_READY")
