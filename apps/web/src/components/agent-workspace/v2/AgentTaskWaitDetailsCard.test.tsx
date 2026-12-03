@@ -29,10 +29,10 @@ const state = (phase: AgentTaskWaitState['phase'], value: AgentTaskWaitState['wa
 })
 
 describe('AgentTaskWaitDetailsContent', () => {
-  it('renders mode, deadline, status, match state, and only selects targets already in the tree', () => {
+  it('renders mode, deadline, status, match state, and an action for each wait target', () => {
     const html = renderToStaticMarkup(<AgentTaskWaitDetailsContent
       state={{ ...state('available', wait), due: 'wait' }} selectedTaskId="child-b"
-      taskNodeIds={new Set(['child-a'])} onSelectTarget={vi.fn()}
+      onSelectTarget={vi.fn()}
     />)
     expect(html).toContain('Any child')
     expect(html).toContain('Wait deadline reached')
@@ -44,7 +44,7 @@ describe('AgentTaskWaitDetailsContent', () => {
     expect(html).toContain('Not matched')
     expect(html).toContain('Child')
     expect(html).toContain('aria-label="Select Researcher"')
-    expect(html).not.toContain('aria-label="Select Child"')
+    expect(html).toContain('aria-label="Select Child"')
     expect(html).toContain('data-wait-target-matched="true"')
     expect(html).toContain('data-wait-target-matched="false"')
   })
@@ -52,18 +52,27 @@ describe('AgentTaskWaitDetailsContent', () => {
   it('renders all-mode and neutral empty, unavailable, and error states', () => {
     language.value = 'zh'
     const all = renderToStaticMarkup(<AgentTaskWaitDetailsContent
-      state={{ ...state('available', { ...wait, mode: 'all' }) }} taskNodeIds={new Set()} onSelectTarget={vi.fn()}
+      state={{ ...state('available', { ...wait, mode: 'all' }) }} onSelectTarget={vi.fn()}
     />)
     expect(all).toContain('所有子任务')
     expect(all).toContain('子任务')
-    expect(all).not.toContain('<button')
-    expect(renderToStaticMarkup(<AgentTaskWaitDetailsContent state={state('empty')} taskNodeIds={new Set()} onSelectTarget={vi.fn()} />)).toContain('当前没有等待中的子任务。')
-    expect(renderToStaticMarkup(<AgentTaskWaitDetailsContent state={state('unavailable')} taskNodeIds={new Set()} onSelectTarget={vi.fn()} />)).toContain('等待详情不可用。')
-    expect(renderToStaticMarkup(<AgentTaskWaitDetailsContent state={state('error')} taskNodeIds={new Set()} onSelectTarget={vi.fn()} />)).toContain('无法加载等待详情。')
+    expect((all.match(/<button/g) ?? []).length).toBe(2)
+    expect(renderToStaticMarkup(<AgentTaskWaitDetailsContent state={state('empty')} onSelectTarget={vi.fn()} />)).toContain('当前没有等待中的子任务。')
+    expect(renderToStaticMarkup(<AgentTaskWaitDetailsContent state={state('unavailable')} onSelectTarget={vi.fn()} />)).toContain('等待详情不可用。')
+    expect(renderToStaticMarkup(<AgentTaskWaitDetailsContent state={state('error')} onSelectTarget={vi.fn()} />)).toContain('无法加载等待详情。')
     expect(renderToStaticMarkup(<AgentTaskWaitDetailsContent
-      state={state('available', { ...wait, parentDeadlineAt: null })} taskNodeIds={new Set()} onSelectTarget={vi.fn()}
+      state={state('available', { ...wait, parentDeadlineAt: null })} onSelectTarget={vi.fn()}
     />)).toContain('未记录任务总截止时间')
     language.value = 'en'
+  })
+
+  it('announces an unavailable target while leaving its retry action available', () => {
+    const html = renderToStaticMarkup(<AgentTaskWaitDetailsContent
+      state={state('available', wait)} targetUnavailable onSelectTarget={vi.fn()}
+    />)
+    expect(html).toContain('role="status"')
+    expect(html).toContain('Wait details are unavailable.')
+    expect(html).toContain('aria-label="Select Researcher"')
   })
 })
 
@@ -77,13 +86,13 @@ describe('AgentTaskWaitDetailsCard', () => {
     waitHook.state = { ...state('available', wait), refresh: vi.fn() }
     const html = renderToStaticMarkup(<AgentTaskWaitDetailsCard
       sessionId="session-1" parent={root} lifecycleRevision={4} selectedTaskId="root-1"
-      taskNodeIds={new Set(['child-a'])} onSelectTarget={vi.fn()}
+      onSelectTarget={vi.fn()} onWaitScopeChange={vi.fn()}
     />)
     expect(waitHook.input).toMatchObject({ sessionId: 'session-1', parentTaskId: 'root-1', lifecycleRevision: 4, enabled: true })
     expect(html).toContain('Any child')
     expect(html).toContain('Researcher')
     expect(html).toContain('aria-label="Select Researcher"')
-    expect(html).not.toContain('aria-label="Select Child"')
+    expect(html).toContain('aria-label="Select Child"')
   })
 
   it('admits a canonical Root only while waiting and preserves child eligibility', () => {
@@ -102,7 +111,7 @@ describe('AgentTaskWaitDetailsCard', () => {
   it('shows the existing empty state without inventing Root wait details', () => {
     waitHook.state = { ...state('empty'), refresh: vi.fn() }
     const html = renderToStaticMarkup(<AgentTaskWaitDetailsCard
-      sessionId="session-1" parent={root} lifecycleRevision={5} taskNodeIds={new Set()} onSelectTarget={vi.fn()}
+      sessionId="session-1" parent={root} lifecycleRevision={5} onSelectTarget={vi.fn()} onWaitScopeChange={vi.fn()}
     />)
     expect(waitHook.input).toMatchObject({ enabled: true, parentTaskId: 'root-1' })
     expect(html).toContain('No current child wait.')

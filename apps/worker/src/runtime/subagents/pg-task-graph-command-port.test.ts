@@ -94,6 +94,14 @@ type CancellationEventFixture = Readonly<{
 }>
 
 const empty: QueryResult = { rows: [], rowCount: 0 }
+const PLAN_REPLAY_QUERY = `SELECT event."id", event."sequence", event."causationId", event."type", event."actor", event."taskId",
+    event."correlationId", event."payload" FROM "agent_events" AS event
+    JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
+    JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
+    WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."itemId" = $3
+      AND event."idempotencyKey" = $4 AND session."userId" = $5 AND turn."userId" = $5`
+
+function normalizedSql(sql: string): string { return sql.replace(/\s+/g, " ").trim() }
 
 function scheduleInput(expectedRevision = 1): TaskGraphScheduleInput {
   return {
@@ -214,6 +222,14 @@ function fakePool(input: TaskGraphScheduleInput, options: FakePoolOptions = {}) 
     fingerprint: taskGraphFingerprint(input.proposal),
     receipt: { revision: 2, nodes: [{ key: "planned", taskId: "child-1", status: "queued" }], readyTaskIds: ["child-1"] },
   }
+  const replayKey = input.replaceUnstarted
+    ? taskGraphSupersessionProposalKey(input.scope.parentTaskId, input.proposal.expectedRevision)
+    : taskGraphProposalKey(input.scope.parentTaskId, input.proposal.expectedRevision)
+  const replayEvent = {
+    id: "plan-replay-event", sequence: "12", causationId: input.scope.stepId,
+    type: "item.delta", actor: "orchestrator", taskId: input.scope.rootTaskId,
+    correlationId: input.scope.turnId, payload: replayPayload,
+  }
   const client = {
     query: vi.fn(async (sql: string, values: readonly unknown[] = []): Promise<QueryResult> => {
       calls.push({ sql, values })
@@ -261,8 +277,13 @@ function fakePool(input: TaskGraphScheduleInput, options: FakePoolOptions = {}) 
         const rows = sql.includes('AS "deadlineObservedAtUtc"') ? taskRows : taskRows.map(({ absoluteDeadlineAtUtc: _deadline, deadlineObservedAtUtc: _observed, ...row }) => row)
         return { rows, rowCount: rows.length }
       }
+      if (normalizedSql(sql) === normalizedSql(PLAN_REPLAY_QUERY)) {
+        const replayScopeMatches = values.length === 5 && values[0] === input.scope.sessionId && values[1] === input.scope.turnId
+          && values[2] === itemId && values[3] === replayKey && values[4] === input.scope.userId
+        if (replayScopeMatches && options.includeReplay !== false) return { rows: [replayEvent], rowCount: 1 }
+        return empty
+      }
       if (sql.startsWith('SELECT event."payload"')) {
-        if (values.length === 5 && options.includeReplay !== false) return { rows: [{ payload: replayPayload }], rowCount: 1 }
         if (values.length === 13 && options.sourceCancellationEvent && cancellationSourceProofMatches(options.sourceCancellationEvent, values)) {
           return { rows: [{ content: options.sourceCancellationEvent.payload.item.content,
             hasOutbox: options.sourceCancellationEvent.outboxIdempotencyKeys.includes(`agent-event:${options.sourceCancellationEvent.id}`) }], rowCount: 1 }
@@ -418,7 +439,7 @@ describe("createPgTaskGraphCommandPort", () => {
 
     const turnLock = fake.calls.findIndex(call => call.sql.startsWith('SELECT "id" FROM "agent_turns"'))
     const parentLock = fake.calls.findIndex(call => call.sql.startsWith('SELECT task.*, session."userId"'))
-    const replay = fake.calls.findIndex(call => call.sql.startsWith('SELECT event."payload"'))
+    const replay = fake.calls.findIndex(call => normalizedSql(call.sql) === normalizedSql(PLAN_REPLAY_QUERY))
     const budget = fake.calls.findIndex(call => call.sql.startsWith('SELECT root_task."budgetSnapshot"'))
     const used = fake.calls.findIndex(call => call.sql.startsWith('SELECT COUNT(*)::bigint AS "used"') && call.sql.includes('FROM "agent_steps"'))
     expect(turnLock).toBeGreaterThanOrEqual(0)

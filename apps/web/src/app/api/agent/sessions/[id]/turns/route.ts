@@ -21,6 +21,7 @@ interface RouteContext {
 }
 
 const ACTIVE_STATUSES = ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user"] as const
+const MAX_ROOT_TASK_ID_LENGTH = 128
 
 const TURN_SELECT = {
   id: true, sessionId: true, source: true, executionMode: true, status: true, revision: true, input: true,
@@ -65,6 +66,13 @@ function activeTurnProjection(row: ActiveTurnQueryRow | null, locationScope: Act
   }
 }
 
+function currentRootWaitTarget(row: ActiveTurnQueryRow | null) {
+  const rootTaskId = row?.rootTaskId
+  if (row?.status !== "waiting_for_dependency" || typeof rootTaskId !== "string"
+    || rootTaskId.length < 1 || rootTaskId.length > MAX_ROOT_TASK_ID_LENGTH || rootTaskId.trim() !== rootTaskId) return undefined
+  return { turn: turnDto(row), rootTaskId }
+}
+
 export async function GET(request: NextRequest, context: RouteContext) {
   const auth = await requireAuth(request)
   if (isErrorResponse(auth)) return auth
@@ -101,6 +109,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
   ])
   const result = pageResult(rows as TurnQueryRow[], page, "turns", sessionId)
   const activeProjection = activeTurnProjection(activeState.activeRow, activeState.locationScope)
+  const currentRootWait = currentRootWaitTarget(activeState.activeRow)
   return ok({
     schemaVersion,
     turns: result.rows.map(turnDto),
@@ -108,6 +117,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
     projection: {
       activeTurnId: activeProjection?.id ?? null,
       activeTurn: activeProjection,
+      ...(currentRootWait ? { currentRootWaitTarget: currentRootWait } : {}),
       queuedInputCount,
     },
   })

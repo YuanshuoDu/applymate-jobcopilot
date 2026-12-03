@@ -93,6 +93,46 @@ describe("agent turns query API", () => {
     }
   })
 
+  it("projects the owner-scoped active Root wait independently of the chronological page", async () => {
+    const active = {
+      ...turn("current_turn", 2, "waiting_for_dependency", "Find current roles"),
+      executionMode: "canonical_task_graph", rootTaskId: "root_current",
+    }
+    mocks.turnFindMany.mockResolvedValueOnce([turn("old_turn", 1)])
+    mocks.turnFindFirst.mockResolvedValueOnce(active)
+
+    const response = await GET(request("?limit=1") as never, params)
+    const body = await response.json()
+
+    expect(body.turns).toMatchObject([{ id: "old_turn" }])
+    expect(body.projection.currentRootWaitTarget).toEqual({
+      turn: expect.objectContaining({
+        id: "current_turn", sessionId: "session_1", status: "waiting_for_dependency", revision: 2,
+        createdAt: active.createdAt.toISOString(),
+      }),
+      rootTaskId: "root_current",
+    })
+    expect(mocks.turnFindFirst).toHaveBeenCalledTimes(1)
+    expect(mocks.dbTurnFindFirst).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { status: "in_progress", rootTaskId: "root_current" },
+    { status: "waiting_for_approval", rootTaskId: "root_current" },
+    { status: "waiting_for_dependency", rootTaskId: null },
+    { status: "waiting_for_dependency", rootTaskId: " " },
+    { status: "waiting_for_dependency", rootTaskId: "x".repeat(129) },
+  ])("omits the current Root wait target for invalid or non-waiting rows: %j", async ({ status, rootTaskId }) => {
+    mocks.turnFindFirst.mockResolvedValueOnce({ ...turn("turn_current", 2, status), rootTaskId })
+
+    const response = await GET(request() as never, params)
+    const body = await response.json()
+
+    expect(body.projection).not.toHaveProperty("currentRootWaitTarget")
+    expect(mocks.turnFindFirst).toHaveBeenCalledTimes(1)
+    expect(mocks.dbTurnFindFirst).not.toHaveBeenCalled()
+  })
+
   it("exposes location steering only for an enabled canonical user TaskGraph Turn", async () => {
     const eligible = {
       ...turn("turn_2", 2, "in_progress"), executionMode: "canonical_task_graph", rootTaskId: "root_2",

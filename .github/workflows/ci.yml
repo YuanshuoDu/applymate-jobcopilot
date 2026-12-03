@@ -629,6 +629,55 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: pnpm turbo build --filter=@jobcopilot/worker
+      - name: Verify digest-verified Scout history after a real child Worker restart
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+          AGENT_TURN_REDIS_TEST_URL: redis://127.0.0.1:6379/15
+          AGENT_TURN_REDIS_TEST_DISPOSABLE: "true"
+          REDIS_URL: redis://127.0.0.1:6379/15
+          RESULT_PATH: ${{ runner.temp }}/scout-history-restart-vitest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          readonly EXPECTED_PG_URL=postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          readonly EXPECTED_REDIS_URL=redis://127.0.0.1:6379/15
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "$EXPECTED_PG_URL"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$EXPECTED_PG_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          test "$AGENT_TURN_REDIS_TEST_URL" = "$EXPECTED_REDIS_URL"
+          test "$AGENT_TURN_REDIS_TEST_DISPOSABLE" = "true"
+          test "$REDIS_URL" = "$EXPECTED_REDIS_URL"
+          TEST_PATTERN='restores digest-verified Scout discovery history after the real child Worker restarts'
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/subagents/task-graph-resume-pg.integration.test.ts \
+            --testNamePattern="$TEST_PATTERN" --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
+          node - "$RESULT_PATH" <<'NODE'
+          const { readFileSync } = require("node:fs")
+          const path = require("node:path")
+          const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+          const expected = {
+            file: "task-graph-resume-pg.integration.test.ts",
+            title: "restores digest-verified Scout discovery history after the real child Worker restarts",
+          }
+          const results = (report.testResults ?? []).flatMap(suite => (suite.assertionResults ?? []).map(test => ({
+            file: path.basename(suite.name ?? ""), title: test.title, status: test.status,
+          })))
+          const selected = results.filter(test => test.file === expected.file && test.title === expected.title)
+          if (selected.length !== 1 || selected[0].status !== "passed"
+            || report.numPassedTests !== 1 || report.numFailedTests !== 0) {
+            console.error("Scout history restart acceptance did not execute and pass exactly the named case.")
+            console.error(JSON.stringify({ passed: report.numPassedTests, failed: report.numFailedTests,
+              selected: selected.map(test => test.status) }))
+            process.exit(1)
+          }
+          console.log("Verified the exact Scout history restart case passed.")
+          NODE
       - name: Verify selected-job batch full loop on disposable PostgreSQL and Redis
         env:
           CI: "true"
@@ -1126,6 +1175,20 @@ jobs:
           test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
             src/runtime/context/root-task-history-direct-pg.integration.test.ts
+      - name: Verify cross-session Root history plan on disposable PostgreSQL
+        env:
+          CI: "true"
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+        run: |
+          test "$CI" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/context/root-task-history-cross-session-window.fixture.test.ts \
+            src/runtime/context/root-task-history-cross-session-window-pg.integration.test.ts
       - name: Verify historical discovery result pages on disposable PostgreSQL
         env:
           CI: "true"
@@ -1293,7 +1356,7 @@ jobs:
           REDIS_URL: redis://127.0.0.1:6379/15
           AGENT_PLAN_LEDGER_TRACE_ARTIFACT_PATH: ${{ runner.temp }}/task-graph-plan-ledger.json
           AGENT_INTERACTIVE_DISCOVERY_TRACE_ARTIFACT_PATH: ${{ runner.temp }}/interactive-discovery-trace.json
-        run: pnpm --filter @jobcopilot/worker exec vitest run src/runtime/subagents/task-graph-resume-pg.integration.test.ts
+        run: pnpm --filter @jobcopilot/worker exec vitest run --testNamePattern '^(?!.*restores digest-verified Scout discovery history after the real child Worker restarts).*$' src/runtime/subagents/task-graph-resume-pg.integration.test.ts
       - name: Install Chromium for the persisted Plan Ledger browser fixture
         run: pnpm exec playwright install --with-deps chromium
       - name: Verify the Workbench consumes the persisted Worker Plan Ledger trace
