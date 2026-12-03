@@ -34,6 +34,10 @@ if (
   || process.env.REDIS_URL !== redisUrl
 ) throw new Error("worker_sse_fixture_accepts_only_disposable_CI_PostgreSQL_and_Redis_DB_15")
 
+const fixtureSessionId = process.env.AGENT_WORKER_SSE_FIXTURE_SESSION_ID
+const fixtureTurnId = process.env.AGENT_WORKER_SSE_FIXTURE_TURN_ID
+if (!fixtureSessionId?.trim() || !fixtureTurnId?.trim()) throw new Error("worker_sse_fixture_requires_exact_turn_scope")
+
 const pool = new Pool({ connectionString: databaseUrl, max: 5 })
 const noOpProjection = { start: async () => undefined, finish: async () => undefined }
 let bootstrap
@@ -83,7 +87,7 @@ try {
   }, {
     createOptionalProductionChildExecutor() { return undefined },
     createCanonicalTurnRuntime(runtimePool, productionOptions) {
-      return createCanonicalTurnRuntime(runtimePool, {
+      const runtime = createCanonicalTurnRuntime(runtimePool, {
         ...productionOptions,
         modelRuntimeFactory() {
           let modelCalls = 0
@@ -113,6 +117,13 @@ try {
           }
         },
       })
+      return {
+        ...runtime,
+        execute(input) {
+          if (input.lease.sessionId === fixtureSessionId && input.lease.turnId === fixtureTurnId) say("FIXTURE_TURN_EXECUTE")
+          return runtime.execute(input)
+        },
+      }
     },
     createWorkerUsageAuthorizer() { return async () => ({
       outputReservationRequired: false,
