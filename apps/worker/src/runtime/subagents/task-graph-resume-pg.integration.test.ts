@@ -1413,9 +1413,11 @@ function instrumentPrivateWaitReader(pool: Pool, currentExecution: () => number)
   }
 }
 
-function processFixtureFailureCategory(output: readonly string[], prefix: string): string {
+function processFixtureFailureCategory(
+  output: readonly string[], prefix: string, allowed: ReadonlySet<string> = PROCESS_FIXTURE_FAILURE_CATEGORIES,
+): string {
   const marker = output.find(line => line.startsWith(prefix))
-  return diagnosticEnum(marker?.slice(prefix.length), PROCESS_FIXTURE_FAILURE_CATEGORIES) ?? "none"
+  return diagnosticEnum(marker?.slice(prefix.length), allowed) ?? "none"
 }
 
 function latestProcessFixtureStage(
@@ -2594,6 +2596,12 @@ function compactTurnProgressDiagnostics(progress: string, maxCharacters = 1_600)
 const SCOUT_HISTORY_ROOT_FAILURE_STAGES = new Set([
   "not_started", "second_worker_ready", "history_resumed", "parent_model_failed", "restored_final_graph",
 ])
+const SCOUT_HISTORY_ROOT_MODEL_FAILURE_CATEGORIES = new Set([
+  ...PROCESS_FIXTURE_FAILURE_CATEGORIES,
+  "restored_scout_incomplete", "archived_scout_wait_missing", "analyst_plan_tool_missing", "analyst_plan_receipt_invalid",
+  "analyst_wait_tool_missing", "analyst_wait_receipt_invalid", "archived_analyst_wait_missing",
+  "analyst_verification_invalid", "final_graph_incomplete",
+])
 
 function compactScoutHistoryRootFailureDiagnostics(
   progress: string,
@@ -2625,7 +2633,9 @@ function compactScoutHistoryRootFailureDiagnostics(
   }
   return boundedDiagnostic(JSON.stringify({
     workerStage,
-    parentModelFailure: processFixtureFailureCategory(workerOutput, "P3_DISCOVERY_PARENT_MODEL_FAILURE "),
+    parentModelFailure: processFixtureFailureCategory(
+      workerOutput, "P3_DISCOVERY_PARENT_MODEL_FAILURE ", SCOUT_HISTORY_ROOT_MODEL_FAILURE_CATEGORIES,
+    ),
     rootStepFailure: failedStep ? {
       ordinal: diagnosticBoundedCount(failedStep.ordinal),
       status: diagnosticEnum(failedStep.status, STEP_DIAGNOSTIC_STATUSES),
@@ -8406,6 +8416,22 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     expect(JSON.stringify(witness)).not.toContain(privateText)
     expect(JSON.stringify(witness)).not.toContain("P3_DISCOVERY")
     expect(JSON.stringify(witness).length).toBeLessThanOrEqual(900)
+  })
+
+  it("keeps resumed Scout model guard categories scoped and rejects extended markers", () => {
+    const prefix = "P3_DISCOVERY_PARENT_MODEL_FAILURE "
+    for (const category of ["restored_scout_incomplete", "archived_scout_wait_missing", "analyst_plan_tool_missing",
+      "analyst_plan_receipt_invalid", "analyst_wait_tool_missing", "analyst_wait_receipt_invalid",
+      "archived_analyst_wait_missing", "analyst_verification_invalid", "final_graph_incomplete"]) {
+      const marker = [`${prefix}${category}`]
+      expect(JSON.parse(compactScoutHistoryRootFailureDiagnostics("{}", marker))).toMatchObject({
+        workerStage: "parent_model_failed", parentModelFailure: category,
+      })
+      expect(processFixtureFailureCategory(marker, prefix)).toBe("none")
+    }
+    const witness = compactScoutHistoryRootFailureDiagnostics("{}", [`${prefix}archived_scout_wait_missing:private-detail`])
+    expect(JSON.parse(witness)).toMatchObject({ parentModelFailure: "none" })
+    expect(witness).not.toContain("private-detail")
   })
 
   it("retains allowlisted counts from preprojected root tool diagnostics", () => {
