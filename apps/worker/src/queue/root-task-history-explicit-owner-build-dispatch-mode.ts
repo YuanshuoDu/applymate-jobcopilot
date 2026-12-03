@@ -7,7 +7,7 @@ import {
 
 export type NativeExplicitOwnerBuildMode = typeof ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE
 
-const ROLE = "applymate_owner_history_build_v3_nominator"
+export const ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_NOMINATION_ROLE = "applymate_owner_history_build_v3_nominator"
 const SELECTOR = "public.nominate_agent_owner_history_builds_v3"
 const LEGACY_ROLE = "applymate_owner_history_build_nominator"
 const LEGACY_SELECTOR = "public.nominate_agent_owner_history_builds"
@@ -59,6 +59,6 @@ WHERE role.rolname = CURRENT_USER AND role.rolname = $1`
 /** Attest the effective role on the connection that will execute the v3 selector. */
 export async function hasExplicitOwnerBuildNominationCapability(client: Pick<pg.PoolClient, "query">): Promise<boolean> {
   const result = await client.query<{ allowed: boolean }>(VERIFY_CAPABILITY,
-    [ROLE, SELECTOR + SIGNATURE, LEGACY_SELECTOR + SIGNATURE, LEGACY_ROLE])
+    [ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_NOMINATION_ROLE, SELECTOR + SIGNATURE, LEGACY_SELECTOR + SIGNATURE, LEGACY_ROLE])
   return result.command === "SELECT" && result.rowCount === 1 && result.rows.length === 1 && result.rows[0]?.allowed === true
 }
