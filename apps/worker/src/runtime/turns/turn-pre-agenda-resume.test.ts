@@ -1,6 +1,6 @@
 import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
-import { hasExactConsumedStepInputs, preAgendaProfileKey, readPreAgendaSuccessor } from "./turn-pre-agenda-resume.js"
+import { hasExactConsumedStepInputs, preAgendaProfileKey, readPreAgendaSuccessor, rootTaskHistorySessionAuthorizationEventId } from "./turn-pre-agenda-resume.js"
 
 const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root" }
 const previous = { id: "step-a", ordinal: 4, cursor: 9n, inputIds: ["original"] }
@@ -42,6 +42,37 @@ describe("private pre-agenda successor proof", () => {
     expect(query.mock.calls[0]?.[0]).toContain('step."modelProfileSnapshot"')
     expect(query.mock.calls[0]?.[0]).toContain('AND (other."taskId" IS NULL OR other."taskId" = $3)')
     expect(query.mock.calls[0]?.[1]?.slice(0, 7)).toEqual(["session", "turn", "root", latest.id, 6, "13", '["steer"]'])
+  })
+
+  it("admits only the producer-shaped Session authorization receipt before the exact committed agenda", async () => {
+    const query = vi.fn(async (_sql: string, _values?: readonly unknown[]) => ({ rows: [start] }))
+    const client = { query } as unknown as Pick<pg.PoolClient, "query">
+    await expect(readPreAgendaSuccessor(client, scope, previous, latest, 11n, "agenda-event")).resolves.toMatchObject({ eventId: start.id })
+    const [sql, values] = query.mock.calls[0]!
+    expect(values?.[18]).toBe(rootTaskHistorySessionAuthorizationEventId(scope.sessionId))
+    expect(sql).toContain('later."id"=$19 AND later."idempotencyKey"=\'root-task-history-session-authorization:\'||$1||\':v1\'')
+    expect(sql).toContain("agent-harness.v2.root-task-history-session-authorization.v1")
+    expect(sql).toContain("later.\"payload\"-ARRAY['consentEnabled','consentVersion','gateEnabledAtCapture','schemaVersion','sessionId','userId']='{}'::jsonb")
+    expect(sql).toContain('agenda."id"=$15')
+    expect(sql).toContain('agenda."sequence">later."sequence"')
+    expect(sql).toContain('later."sequence">started."sequence"')
+    const exception = sql.slice(sql.indexOf('AND (later."id"=$19'), sql.indexOf('IS NOT TRUE)))', sql.indexOf('AND (later."id"=$19')))
+    expect(exception).not.toContain("model.started")
+  })
+
+  it("keeps forged authorization and model-start events outside the receipt exception", async () => {
+    const query = vi.fn(async (_sql: string, _values?: readonly unknown[]) => ({ rows: [] }))
+    const client = { query } as unknown as Pick<pg.PoolClient, "query">
+    await expect(readPreAgendaSuccessor(client, scope, previous, latest, 11n, "agenda-event")).resolves.toBeNull()
+    const sql = query.mock.calls[0]?.[0] ?? ""
+    const exceptionStart = sql.indexOf('AND (later."id"=$19')
+    const exceptionEnd = sql.indexOf('IS NOT TRUE)))', exceptionStart)
+    const exception = sql.slice(exceptionStart, exceptionEnd)
+    expect(exception).toContain("agent.plan.root_task_history_session_authorization")
+    expect(exception).toContain("consentVersion")
+    expect(exception).not.toContain("model.started")
+    expect(sql).toContain('later."type" = \'model.started\' AND later."idempotencyKey" = \'turn:\' || $2')
+    expect(sql).toContain('later."idempotencyKey"=\'root-task-history-session-authorization:\'||$1||\':v1\'')
   })
 
   it.each([{ ...start, sequence: "11" }, { ...start, actor: "user" }, { ...start, modelProfileSnapshot: null }])(

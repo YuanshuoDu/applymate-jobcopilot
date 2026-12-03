@@ -1,7 +1,7 @@
 import type pg from "pg"
 import { OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
-import type { PreAgendaStep } from "./turn-pre-agenda-resume.js"
+import { rootTaskHistorySessionAuthorizationEventId, type PreAgendaStep } from "./turn-pre-agenda-resume.js"
 
 export const PRE_AGENDA_START_DIAGNOSTICS = [
   "step_start_diag_scope_unavailable", "step_start_diag_step_missing", "step_start_diag_step_state",
@@ -9,7 +9,8 @@ export const PRE_AGENDA_START_DIAGNOSTICS = [
   "step_start_diag_start_absent", "step_start_diag_start_wrong_type", "step_start_diag_start_ambiguous",
   "step_start_diag_start_identity", "step_start_diag_start_boundary", "step_start_diag_start_payload",
   "step_start_diag_start_profile", "step_start_diag_direct_effect", "step_start_diag_causal_effect",
-  "step_start_diag_post_boundary_event", "step_start_diag_unclassified", "step_start_diag_unavailable",
+  "step_start_diag_post_boundary_event", "step_start_diag_post_boundary_session_authorization_present",
+  "step_start_diag_unclassified", "step_start_diag_unavailable",
   "step_start_diag_agenda_linkage", "step_start_diag_agenda_order",
 ] as const
 export type PreAgendaStartDiagnostic = typeof PRE_AGENDA_START_DIAGNOSTICS[number]
@@ -116,8 +117,31 @@ SELECT
               AND later."payload"->>'acceptedInputSequence'=accepted."sequence"::text
               AND later."sequence">accepted."sequence"
               AND starts_with(later."idempotencyKey",'agent-objective-locations:'||steer."clientMessageId"||':')
-              AND substring(later."idempotencyKey",char_length('agent-objective-locations:'||steer."clientMessageId"||':')+1)
-                ~ '^(0|[1-9][0-9]{0,9})$')))) IS NOT TRUE) AS "post_boundary_event"`
+               AND substring(later."idempotencyKey",char_length('agent-objective-locations:'||steer."clientMessageId"||':')+1)
+                 ~ '^(0|[1-9][0-9]{0,9})$')))) IS NOT TRUE
+      AND (later."id"=$21 AND later."idempotencyKey"='root-task-history-session-authorization:'||$1||':v1'
+        AND later."type"='agent.plan.root_task_history_session_authorization' AND later."actor"='orchestrator'
+        AND later."taskId"=$4 AND later."itemId" IS NULL AND later."correlationId"=$4 AND later."causationId" IS NULL
+        AND later."sequence">started."sequence" AND CASE WHEN jsonb_typeof(later."payload")='object' THEN
+          later."payload"-ARRAY['consentEnabled','consentVersion','gateEnabledAtCapture','schemaVersion','sessionId','userId']='{}'::jsonb
+          AND later."payload"->>'schemaVersion'='agent-harness.v2.root-task-history-session-authorization.v1'
+          AND later."payload"->>'sessionId'=$1 AND later."payload"->>'userId'=$3
+          AND jsonb_typeof(later."payload"->'consentEnabled')='boolean'
+          AND jsonb_typeof(later."payload"->'gateEnabledAtCapture')='boolean'
+          AND CASE WHEN jsonb_typeof(later."payload"->'consentVersion')='number' THEN
+            (later."payload"->>'consentVersion')::numeric BETWEEN 0 AND 9007199254740991
+            AND trunc((later."payload"->>'consentVersion')::numeric)=(later."payload"->>'consentVersion')::numeric
+            ELSE FALSE END
+        ELSE FALSE END AND ($15::text IS NULL OR EXISTS (SELECT 1 FROM "agent_events" AS agenda
+          WHERE agenda."id"=$15 AND agenda."sessionId"=$1 AND agenda."turnId"=$2 AND agenda."taskId"=$4
+            AND agenda."type"='cognitive.agenda' AND agenda."actor"='orchestrator' AND agenda."itemId" IS NULL
+            AND agenda."correlationId"=$7 AND agenda."causationId"=started."id" AND agenda."sequence">later."sequence"))) IS NOT TRUE) AS "post_boundary_event",
+  EXISTS (SELECT 1 FROM one_start AS started JOIN "agent_events" AS later
+    ON later."sessionId"=$1 AND later."turnId"=$2
+    WHERE later."id"<>started."id" AND later."id" IS DISTINCT FROM $15::text AND later."id" IS DISTINCT FROM $16::text
+      AND later."sequence">CASE WHEN $15::text IS NULL THEN $11::bigint ELSE started."sequence" END
+      AND ($17::bigint IS NULL OR later."sequence"<$17::bigint) AND (later."taskId" IS NULL OR later."taskId"=$4)
+      AND later."type"='agent.plan.root_task_history_session_authorization') AS "post_boundary_session_authorization"`
 
 function yes(row: DiagnosticRow, key: string): boolean { return row[key] === true }
 function classify(row: DiagnosticRow): PreAgendaStartDiagnostic[] {
@@ -139,6 +163,7 @@ function classify(row: DiagnosticRow): PreAgendaStartDiagnostic[] {
   if (yes(row, "direct_effect")) codes.push("step_start_diag_direct_effect")
   if (yes(row, "causal_effect")) codes.push("step_start_diag_causal_effect")
   if (yes(row, "post_boundary_event")) codes.push("step_start_diag_post_boundary_event")
+  if (yes(row, "post_boundary_session_authorization")) codes.push("step_start_diag_post_boundary_session_authorization_present")
   return codes.length ? codes : ["step_start_diag_unclassified"]
 }
 
@@ -148,6 +173,7 @@ export async function diagnosePreAgendaStartFailure(input: DiagnosticInput): Pro
     owner.ownerId, owner.leaseVersion, latest.id, latest.ordinal, latest.cursor.toString(), JSON.stringify(latest.inputIds),
     input.closed.toString(), `turn:${owner.turnId}:event:step-started:${latest.id}`, previous?.ordinal ?? 0, previous?.id ?? null,
     input.committedAgendaId ?? null, input.retirement?.eventId ?? null, input.retirement?.sequence.toString() ?? null,
-    input.startCause ?? null, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION])
+    input.startCause ?? null, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION,
+    rootTaskHistorySessionAuthorizationEventId(owner.sessionId)])
   return result.rows.length === 1 ? classify(result.rows[0]!) : ["step_start_diag_unavailable"]
 }
