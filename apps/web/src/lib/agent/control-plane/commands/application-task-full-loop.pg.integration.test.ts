@@ -376,7 +376,7 @@ function parkedSettledWakeProcessingDiagnostic(lines: readonly string[] | undefi
 }
 
 function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker"
-  | "workbench-submit-recovery-publisher" | "parked-settled-fill-worker",
+  | "workbench-submit-recovery-publisher" | "parked-settled-fill-worker" | "reviewed-multipart-original-worker",
   reviewedWitness: "pre-intent" | "post-intent" | "submit-recovery" | "parked-settled" = "pre-intent",
   recoveryPublisher?: { ownerId: string; pgUrl: string },
   parkedRoles?: { workerPgUrl: string; nominationPgUrl: string },
@@ -413,7 +413,7 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       ...(mode !== "site" ? {
         APPLICATION_TASK_FULL_LOOP_USER_ID: reviewedWitness === "parked-settled" || mode === "parked-settled-fill-worker" ? parkedSettledCandidate.userId
           : reviewedWitness === "submit-recovery" ? submitRecoveryCandidate.userId
-          : mode === "reviewed-submit-worker" ? multipartCandidate.userId
+          : mode === "reviewed-submit-worker" || mode === "reviewed-multipart-original-worker" ? multipartCandidate.userId
           : mode === "reviewed-pre-intent-worker"
             ? (reviewedWitness === "post-intent" ? postIntentCandidate : preIntentCandidate).userId : ids.user,
       } : {}),
@@ -1917,6 +1917,36 @@ function captureMultipartOriginalWakeLane(scope: MultipartWakeScope) {
     .catch(() => MULTIPART_WAKE_UNAVAILABLE)
 }
 
+async function readOriginalMultipartLease(scope: MultipartWakeScope) {
+  const { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, priorLeaseVersion } = scope
+  const rows = await beforeDeadline(() => testDb.$queryRaw<Array<{ ownerId: string; expired: boolean }>>`
+    SELECT root."leaseOwner" AS "ownerId",
+      GREATEST(root."leaseExpiresAt", turn."leaseExpiresAt") <= clock_timestamp() AS "expired"
+    FROM "agent_turns" AS turn
+    JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+    JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."rootTaskId" = root."id"
+      AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id"
+    JOIN "application_tasks" AS app ON app."fillTurnId" = turn."id"
+      AND app."sessionId" = session."id" AND app."userId" = session."userId"
+      AND app."fillTurnSessionId" = session."id" AND app."fillTurnUserId" = session."userId"
+    WHERE session."id" = ${sessionId} AND session."userId" = ${userId} AND session."source" = 'application_full_loop'
+      AND app."id" = ${applicationTaskId} AND app."jobId" = ${jobId}
+      AND app."status" = 'waiting_for_authorization' AND app."checkpoint" = 'form_filled'
+      AND turn."id" = ${fillTurnId} AND turn."status" = 'waiting_for_approval' AND turn."source" = 'user'
+      AND turn."executionMode" = 'canonical_task_graph' AND turn."leaseVersion" = ${priorLeaseVersion}
+      AND turn."leaseOwnerId" = root."leaseOwner" AND turn."leaseExpiresAt" IS NOT NULL
+      AND root."id" = ${rootTaskId} AND root."parentTaskId" IS NULL AND root."depth" = 0 AND root."attemptCount" = 1
+      AND root."role" = 'orchestrator' AND root."taskType" = 'root' AND root."status" = 'running' AND root."result" IS NULL
+      AND root."leaseOwner" IS NOT NULL AND root."leaseExpiresAt" IS NOT NULL AND root."interruptRequestedAt" IS NULL
+      AND NOT EXISTS (SELECT 1 FROM "agent_wait_conditions" AS wait
+        WHERE wait."userId" = session."userId" AND wait."sessionId" = session."id" AND wait."turnId" = turn."id"
+          AND wait."parentTaskId" = root."id")
+      AND NOT EXISTS (SELECT 1 FROM "application_task_events" AS receipt
+        WHERE receipt."taskId" = app."id" AND receipt."type" = 'reviewed_fill_dependency_wait_consumed')
+    `, Date.now() + MULTIPART_WAKE_DIAGNOSTIC_MS)
+  return rows.length === 1 ? rows[0]! : null
+}
+
 async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWorker?: Child) {
   const { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion } = scope
   const turnScope = { sessionId, turnId: fillTurnId }
@@ -2036,6 +2066,7 @@ async function startReviewedSource(label: ReviewedFillLabel | "denied"): Promise
       : label === "submit-recovery" ? submitRecoveryCandidate : label === "parked-settled" ? parkedSettledCandidate : undefined
   const { userId, id: resumeId } = await seedCandidate(candidate)
   if (!worker || exited(worker)) {
+    if (label === "multipart") throw new Error("reviewed_multipart_original_worker_missing")
     if (label === "pre-intent") throw new Error("reviewed_pre_intent_worker_inactive")
     if (label === "post-intent") throw new Error("reviewed_post_intent_worker_inactive")
     if (label === "submit-recovery") throw new Error("workbench_submit_recovery_fill_worker_missing")
@@ -2578,6 +2609,11 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     if (!turnQueue) throw new Error("reviewed_turn_queue_unavailable")
     const reviewedWorker = worker, reviewedStdin = reviewedWorker?.stdin
     if (!reviewedWorker || !reviewedStdin) throw new Error("reviewed_worker_command_unavailable")
+    if (label === "multipart") {
+      const originalScope = JSON.stringify({ userId, sessionId, approvalId, sourceTurnId })
+      reviewedStdin.write(`arm-reviewed-multipart-original-plan ${originalScope}\n`)
+      await waitLine(reviewedWorker, "REVIEWED_MULTIPART_ORIGINAL_PLAN_ARMED")
+    }
     cleanup?.(async () => {
       if (exited(reviewedWorker)) return
       reviewedStdin.write("stop-reviewed-wakeups\n")
@@ -4532,7 +4568,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     if (failure) throw failure
   }, 300_000)
 
-  it("requires the actual native multipart attachment before one protected submission and receipt", async ({ onTestFinished }) => {
+  it("requires the actual native multipart attachment before one protected submission and receipt", async () => {
     if (parkedApplyQueueHandoff === "cleanup_unconfirmed" || parkedApplyQueueHandoff === "initially_paused") {
       throw new Error(`reviewed_multipart_apply_queue_${parkedApplyQueueHandoff}`)
     }
@@ -4544,14 +4580,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     await stopFixture(worker)
     const queueState = await syntheticApplyQueueState(queue, false, Date.now() + 10_000)
     if (queueState !== "idle") throw new Error(`reviewed_multipart_apply_queue_${queueState}`)
-    const submitWorker = spawnFixture("reviewed-submit-worker")
-    worker = submitWorker
-    const submitWorkerCommands = submitWorker.stdin
-    if (!submitWorkerCommands) throw new Error("reviewed_multipart_worker_command_unavailable")
-    await waitLine(submitWorker, "WORKER_READY", 90_000)
+    const originalWorker = spawnFixture("reviewed-multipart-original-worker")
+    worker = originalWorker
+    await waitLine(originalWorker, "WORKER_READY", 90_000)
     const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash, fillerTaskId, fillerAttemptCount } =
-      await witnessReviewedFill("multipart", onTestFinished)
+      await witnessReviewedFill("multipart")
+    await waitLine(originalWorker, "REVIEWED_MULTIPART_ORIGINAL_PLAN_HELD")
     const fillScope = { id: fillTurnId, userId, sessionId }
+    let submitWorker: Child | undefined
     let nativeBound = false
     let holdTimeoutDiagnostics: Promise<[MultipartWakeDiagnostic, MultipartWakeDiagnostic]> | undefined
     try {
@@ -4570,6 +4606,34 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(await testDb.submissionAttempt.count({ where: { receiptId: approvalId, userId, jobId } })).toBe(0)
       expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: 0, reviewedReceiverAcceptedCount: 0, reviewedReceiverReceiptCount: 0 })
 
+      const wakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion: pendingFill.leaseVersion }
+      const beforeApproval = await captureMultipartOriginalWakeLane(wakeScope)
+      console.info("REVIEWED_MULTIPART_APPROVAL_LANE " + JSON.stringify(beforeApproval))
+      expect(beforeApproval).toMatchObject({ rootStatus: "running", rootResult: "empty", dependencyWait: "missing" })
+      const originalLease = await readOriginalMultipartLease(wakeScope)
+      if (!originalLease) throw new Error("reviewed_multipart_original_active_scope_unproven")
+      const shutdown = await stopReviewedPreIntentFixture(originalWorker)
+      if (shutdown || !originalWorker.lines.includes("REVIEWED_MULTIPART_ORIGINAL_PLAN_STOPPED")) {
+        throw new Error("reviewed_multipart_original_shutdown_" + (shutdown ?? "plan_stop_unconfirmed"))
+      }
+      console.info("REVIEWED_MULTIPART_ORIGINAL_WORKER_JOINED")
+      const replacementQueue = await syntheticApplyQueueState(queue, false, Date.now() + 10_000)
+      if (replacementQueue !== "idle") throw new Error("reviewed_multipart_replacement_apply_queue_" + replacementQueue)
+
+      const resumedWorker = submitWorker = spawnFixture("reviewed-submit-worker")
+      worker = resumedWorker
+      const submitWorkerCommands = resumedWorker.stdin
+      if (!submitWorkerCommands) throw new Error("reviewed_multipart_worker_command_unavailable")
+      await Promise.all([
+        waitLine(resumedWorker, "WORKER_READY", 90_000),
+        pollReviewed("reviewed_multipart_original_lease_expiry_unconfirmed", async () => {
+          const lease = await readOriginalMultipartLease(wakeScope)
+          if (lease?.ownerId !== originalLease.ownerId) throw new Error("reviewed_multipart_original_lease_changed")
+          return lease.expired ? true : null
+        }),
+      ])
+      console.info("REVIEWED_MULTIPART_ORIGINAL_LEASE_EXPIRED")
+
       const [{ GET }, { POST }] = await Promise.all([
         import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route"), import("@/app/api/agent/sessions/[id]/actions/route"),
       ])
@@ -4584,25 +4648,24 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
       }), { params: Promise.resolve({ id: sessionId }) })
       const observationScope = JSON.stringify({ userId, sessionId, fillTurnId, applicationTaskId, rootTaskId, approvalId })
-      const wakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion: pendingFill.leaseVersion }
       submitWorkerCommands.write(`arm-reviewed-multipart-runtime-observation ${observationScope}\narm-reviewed-multipart-final ${fillTurnId}\n`)
-      const beforeApproval = captureMultipartOriginalWakeLane(wakeScope)
-      await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_ARMED")
-      expect(submitWorker.lines.includes("REVIEWED_MULTIPART_RUNTIME_OBSERVATION_ARMED")).toBe(true)
-      console.info("REVIEWED_MULTIPART_APPROVAL_LANE " + JSON.stringify(await beforeApproval))
+      await waitLine(resumedWorker, "REVIEWED_MULTIPART_FINAL_ARMED")
+      expect(resumedWorker.lines.includes("REVIEWED_MULTIPART_RUNTIME_OBSERVATION_ARMED")).toBe(true)
       const approvalResponse = await approve()
       expect(approvalResponse.status).toBe(200)
-      const atApprovalAck = captureMultipartWakeDiagnostic(wakeScope, approvalResponse, submitWorker)
+      const atApprovalAck = captureMultipartWakeDiagnostic(wakeScope, approvalResponse, resumedWorker)
       const dispatches = await testDb.agentOutbox.findMany({ where: { topic: "application.submit.dispatch", aggregateId: sessionId } })
       expect(dispatches).toHaveLength(1)
       const dispatch = dispatches[0]!, workerTaskId = jsonString(dispatch.payload, "workerTaskId"), constraintHash = jsonString(dispatch.payload, "constraintHash")
       if (!workerTaskId || !constraintHash) throw new Error("reviewed_multipart_submit_dispatch_scope_invalid")
       expect(dispatch.payload).toMatchObject({ userId, sessionId, jobId, applicationTaskId, fillTurnId, receiptId: approvalId })
 
-      // The persisted approval pauses the Fill Turn. The real decision wakes its Root.
-      await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_HELD").catch((error: unknown) => {
+      // Let the real wake consumer run only after both Web approval transactions commit.
+      submitWorkerCommands.write("start-reviewed-wakeups\n")
+      await waitLine(resumedWorker, "REVIEWED_WAKEUP_CONSUMER_READY")
+      await waitLine(resumedWorker, "REVIEWED_MULTIPART_FINAL_HELD").catch((error: unknown) => {
         if (error instanceof Error && error.message.startsWith("Fixture line REVIEWED_MULTIPART_FINAL_HELD missing;")) {
-          holdTimeoutDiagnostics = Promise.all([atApprovalAck, captureMultipartWakeDiagnostic(wakeScope, undefined, submitWorker)])
+          holdTimeoutDiagnostics = Promise.all([atApprovalAck, captureMultipartWakeDiagnostic(wakeScope, undefined, resumedWorker)])
         }
         throw error
       })
@@ -4611,15 +4674,24 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(activeFill).toMatchObject({ status: "in_progress", executionMode: "canonical_task_graph", rootTaskId, leaseOwnerId: expect.any(String) })
       expect(activeFill.leaseVersion).toBeGreaterThan(pendingFill.leaseVersion)
       expect(Boolean(activeFill.leaseExpiresAt && activeFill.leaseExpiresAt > new Date())).toBe(true)
+      expect(activeFill.leaseOwnerId !== originalLease.ownerId).toBe(true)
+      expect(await testDb.subAgentTask.count({ where: { id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId,
+        parentTaskId: null, role: "orchestrator", taskType: "root", attemptCount: 1, status: "running",
+        leaseOwner: activeFill.leaseOwnerId, leaseExpiresAt: { gt: new Date() } } })).toBe(1)
+      expect(await captureMultipartWakeDiagnostic(wakeScope, undefined, resumedWorker)).toMatchObject({
+        wake: { recorded: true, outbox: "published", errorCode: "none" },
+        requeuedByApproval: true, dispatch: "published",
+        root: { modelStartedAfterWake: true },
+      })
       receiverCommands.write("arm-reviewed-multipart-receiver\n")
       await waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ARMED")
       submitWorkerCommands.write("start-reviewed-multipart-apply\n")
 
-      const capture = await waitLine(submitWorker, "REVIEWED_MULTIPART_CAPTURE", 60_000)
+      const capture = await waitLine(resumedWorker, "REVIEWED_MULTIPART_CAPTURE", 60_000)
       nativeBound = capture === "REVIEWED_MULTIPART_CAPTURE bound"
       if (nativeBound) {
         await Promise.all([waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
-          waitLine(submitWorker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"), waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")])
+          waitLine(resumedWorker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"), waitLine(resumedWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")])
         expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: 1, reviewedReceiverAcceptedCount: 1, reviewedReceiverReceiptCount: 0 })
         const locked = await testDb.$queryRaw<Array<{ checkpoint: string }>>`
           SELECT task."checkpoint" FROM "application_tasks" AS task
@@ -4630,7 +4702,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           FOR UPDATE OF session, turn, task NOWAIT`
         expect(locked).toEqual([{ checkpoint: "submission_request_started" }])
         receiverCommands.write("release-reviewed-multipart-receipt\n")
-        await waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_VERIFIED")
+        await waitLine(resumedWorker, "REVIEWED_MULTIPART_RECEIPT_VERIFIED")
       } else {
         expect(["attachment_unavailable", "attachment_mismatch", "headers_unavailable", "length_mismatch", "first_name_mismatch"]
           .map(status => `REVIEWED_MULTIPART_CAPTURE ${status}`)).toContain(capture)
@@ -4658,8 +4730,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       } else {
         expect(attempt.state).not.toBe("submitted")
         expect(attempt.responseRef).toBeNull()
-        expect(submitWorker.lines).not.toContain("REVIEWED_MULTIPART_START_ACKNOWLEDGED")
-        expect(submitWorker.lines).not.toContain("REVIEWED_MULTIPART_RECEIPT_VERIFIED")
+        expect(resumedWorker.lines).not.toContain("REVIEWED_MULTIPART_START_ACKNOWLEDGED")
+        expect(resumedWorker.lines).not.toContain("REVIEWED_MULTIPART_RECEIPT_VERIFIED")
       }
       const { isReplayableSubmitState } = await import("@/lib/apply-queue-client")
       const replay = await approve()
@@ -4670,7 +4742,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(await requestFixtureStats()).toMatchObject({ reviewedSubmitCount: 0, blocked: [], reviewedReceiverRequestCount: delivered,
         reviewedReceiverAcceptedCount: delivered, reviewedReceiverReceiptCount: delivered })
     } finally {
-      if (!exited(submitWorker)) submitWorkerCommands.write("release-reviewed-multipart-final\n")
+      if (submitWorker && !exited(submitWorker)) submitWorker.stdin?.write("release-reviewed-multipart-final\n")
       if (holdTimeoutDiagnostics) {
         try {
           const [approvalAck, holdTimeout] = await holdTimeoutDiagnostics
@@ -4682,6 +4754,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     process.stdout.write(nativeBound
       ? "REVIEWED_MULTIPART_HOST_DELIVERED_EXACT_ATTACHMENT_AND_RECEIPT\n"
       : "REVIEWED_MULTIPART_HOST_FAIL_CLOSED_ZERO_PRIVATE_REQUESTS\n")
+    if (!nativeBound) throw new Error("reviewed_multipart_native_attachment_and_receipt_unproven")
   }, 300_000)
 })
 

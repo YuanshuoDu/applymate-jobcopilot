@@ -5,7 +5,7 @@ import { connect as connectTcp } from "node:net"
 import { createHash } from "node:crypto"
 import { chmod, readFile, unlink } from "node:fs/promises"
 import { HOST, REVIEWED_COVER_LETTER, REVIEWED_FILL_BRIDGE_PATH, REVIEWED_SOURCE_GOAL,
-  fixtureModel, required, reviewedChildModel, reviewedMultipartFinalGate, reviewedPlanModel, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
+  fixtureModel, required, reviewedChildModel, reviewedMultipartFinalGate, reviewedMultipartOriginalPlanGate, reviewedPlanModel, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
 import { applicationFillStageTrace, traceApplicationFillExecutor } from "./application-task-full-loop.trace-support.mjs"
 import { createReviewedFixtureQueueWorker, createReviewedSubmitReceiver, provisionReviewedSubmitTransport,
   REVIEWED_MULTIPART_PATH, REVIEWED_MULTIPART_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
@@ -276,7 +276,7 @@ async function runUnroutedReviewedPostProbe() {
   } finally { await closeAllSlots() }
   say("REVIEWED_BROWSER_NATIVE_POST_DENIED")
 }
-async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false } = {}) {
+async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, reviewedMultipartOriginal = false } = {}) {
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
   const databaseUrl = required("AGENT_RUNTIME_PG_TEST_URL")
@@ -315,9 +315,12 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
     settleUnknown: async () => undefined,
   })
   let bootstrap
-  const multipartGate = reviewedSubmit ? reviewedMultipartFinalGate(userId, say) : undefined,
-    observer = createMultipartRuntimeObserver(reviewedSubmit, userId, say, createCanonicalTurnRuntime,
-      loadCanonicalTurnState, loadApplicationFillPreparation)
+  const multipartGate = reviewedSubmit ? reviewedMultipartFinalGate(userId, say) : undefined
+  const originalPlanGate = reviewedMultipartOriginal ? reviewedMultipartOriginalPlanGate(userId, say) : undefined
+  const createRuntime = originalPlanGate ? originalPlanGate.wrapRuntimeFactory(createCanonicalTurnRuntime,
+    (await import("../runtime/turns/turn-engine-store.ts")).createPgTurnEngineStore) : createCanonicalTurnRuntime
+  const observer = createMultipartRuntimeObserver(reviewedSubmit, userId, say, createRuntime,
+    loadCanonicalTurnState, loadApplicationFillPreparation)
   await withCloakContext(userId, async page => {
     const response = await page.goto("https://boards.greenhouse.io/example/jobs/1")
     if (response?.status() !== 200) throw new Error("application_task_full_loop_browser_warmup_http_status_unexpected")
@@ -325,9 +328,12 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
   })
   await startProductionWorkerRuntime({ pool, workerId: `application-full-loop-${process.pid}`, productionFlags: flags,
     onBootstrapReady: value => { bootstrap = value }, startAgentRunWorker() {} }, {
-    createOptionalProductionChildExecutor: options => traceApplicationFillExecutor(options.enabled
-      ? createOptionalProductionChildExecutor({ ...options, authorizeUsage, modelRuntimeFactory: ({ task }) => reviewedChildModel(task, pool, userId),
-        ...(stageObserver ? { applicationFillStageObserver: stageObserver } : {}) }) : undefined),
+    createOptionalProductionChildExecutor: options => {
+      const execute = traceApplicationFillExecutor(options.enabled
+        ? createOptionalProductionChildExecutor({ ...options, authorizeUsage, modelRuntimeFactory: ({ task }) => reviewedChildModel(task, pool, userId),
+          ...(stageObserver ? { applicationFillStageObserver: stageObserver } : {}) }) : undefined)
+      return originalPlanGate ? originalPlanGate.wrapFiller(execute) : execute
+    },
     createCanonicalTurnRuntime: (runtimePool, productionOptions) => observer.factory(runtimePool, {
       ...productionOptions, ...taskGraphTemplatesModule.taskGraphRuntimeOptions(taskGraphCommandPort),
       modelRuntimeFactory: ({ state }) => state.goal === REVIEWED_SOURCE_GOAL ? reviewedPlanModel() : fixtureModel({ beforeFinalResponse: multipartGate?.beforeFinalResponse }), authorizeUsage,
@@ -397,11 +403,12 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
     const lines = buffer.split("\n")
     buffer = lines.pop() ?? ""
     const commands = lines.map(line => line.trim())
-    if (reviewedPreIntent && commands.includes("quiesce-reviewed-pre-intent")) {
+    if ((reviewedPreIntent || originalPlanGate) && commands.includes("quiesce-reviewed-pre-intent")) {
       process.stdin.off("data", onWorkerCommand)
       resolve(true)
       return
     }
+    originalPlanGate?.armFromCommands(commands)
     armMultipartRuntimeObservation(commands, observer.observation, say)
     if (commands.includes("release-reviewed-multipart-final")) multipartGate?.release()
     if (commands.includes("shutdown")) { multipartGate?.release(); process.stdin.pause(); resolve(false); return }
@@ -430,6 +437,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
 if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()
 else if (mode === "reviewed-submit-worker") await startWorker({ reviewedSubmit: true })
+else if (mode === "reviewed-multipart-original-worker") await startWorker({ reviewedSubmit: true, reviewedMultipartOriginal: true })
 else if (mode === "reviewed-pre-intent-worker") await startWorker({ reviewedPreIntent: true })
 else if (mode === "workbench-submit-recovery-publisher") {
   try {
