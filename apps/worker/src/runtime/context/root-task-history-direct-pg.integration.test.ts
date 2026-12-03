@@ -20,6 +20,7 @@ import type { TurnLease } from "../turns/lease.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const SOURCE_SEQUENCE_STRIDE = 6
+const ROOT_HISTORY_FIXTURE_SEED_BATCH_SIZE = 2
 const CURRENT_START_SEQUENCE = 10_000
 const FIXTURE_EVENT_SEQUENCE = 20_000
 const SCHEDULED_FIXTURE_EVENT_SEQUENCE = 30_000
@@ -844,6 +845,16 @@ async function insertSource(source: Source): Promise<void> {
     startCreatedAt, terminalCreatedAt })
 }
 
+async function insertSourcesInBoundedBatches(sources: readonly Source[]): Promise<void> {
+  for (let offset = 0; offset < sources.length; offset += ROOT_HISTORY_FIXTURE_SEED_BATCH_SIZE) {
+    const batch = sources.slice(offset, offset + ROOT_HISTORY_FIXTURE_SEED_BATCH_SIZE)
+    const settled = await Promise.allSettled(batch.map(insertSource))
+    for (const result of settled) {
+      if (result.status === "rejected") throw result.reason
+    }
+  }
+}
+
 async function projectSources(sources: readonly Source[]): Promise<void> {
   const client = await pool!.connect()
   try {
@@ -1595,9 +1606,10 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
     const sources = [exactOld, ...changed, exactRecent]
     const originalInput = { goal: objective, successCriteria: criteria }
 
+    expect(sources).toHaveLength(67)
     await updateCurrentTurn("user", currentInput)
     try {
-      for (const source of sources) await insertSource(source)
+      await insertSourcesInBoundedBatches(sources)
       await projectSources(sources)
       const input: DirectRootTaskHistoryLoadInput = { lease, rootTaskId: currentRootTaskId,
         rootAttemptCount: 2, stepId: currentStepId, now: new Date(), objectiveHistoryIndexEnabled: true }
@@ -1752,9 +1764,10 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
     const mismatchedCriteria = [...mismatchedRoles, ...mismatchedLocations, ...mismatchedMinScores]
     const sources = [...malformedSameSession, ...mismatchedCriteria, hugeExponentMalformed,
       matchingSameSession, numericBoundaryMatch, matchingCrossSession]
+    expect(sources).toHaveLength(264)
     await insertSession(scheduledSessionId, userId, SCHEDULED_FIXTURE_EVENT_SEQUENCE)
     await pool!.query(`UPDATE "agent_sessions" SET "eventSequence" = $2 WHERE "id" = $1`, [otherSessionId, SCHEDULED_FIXTURE_EVENT_SEQUENCE])
-    for (const source of sources) await insertSource(source)
+    await insertSourcesInBoundedBatches(sources)
     const hugeExponentInput = JSON.stringify(hugeExponentMalformed.input).replace('"minScore":70', '"minScore":1e10000')
     const preciseBoundaryInput = JSON.stringify(numericBoundaryMatch.input)
       .replace('"minScore":100', '"minScore":100.00000000000000000000000001')
