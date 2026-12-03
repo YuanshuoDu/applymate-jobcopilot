@@ -536,7 +536,7 @@ async function readOwnedTaskGraphRootId(pool: Pool, owner: Fixture, requestTaskI
 }
 
 async function answerDisposableNativeQuestion(
-  owner: Fixture, wait: NativeQuestionFixture, answer: string,
+  owner: Fixture, wait: NativeQuestionFixture, answer: string, clientMessageId?: string,
 ): Promise<{ disposition: string; status: string; waitId: string; turnId: string; nextTurnRevision: number }> {
   if (!databaseUrl) throw new Error("Native clarification broker requires the validated disposable PostgreSQL URL")
   const loaded: unknown = webRequire("@prisma/client")
@@ -555,7 +555,7 @@ async function answerDisposableNativeQuestion(
     }): Promise<{ disposition: string; status: string; waitId: string; turnId: string; nextTurnRevision: number }> }
     return await broker.answerQuestion(webDatabase, {
       sessionId: owner.sessionId, userId: owner.userId, waitId: wait.waitId,
-      clientMessageId: `p3-discovery-clarification-answer:${owner.suffix}`, expectedTurnId: owner.turnId,
+      clientMessageId: clientMessageId ?? `p3-discovery-clarification-answer:${owner.suffix}`, expectedTurnId: owner.turnId,
       expectedRevision: wait.turnRevision, answer, now: new Date(),
     })
   } finally {
@@ -10660,6 +10660,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   const objectiveTailorAcceptanceOwner = fixture()
   const objectiveTailorDenialOwner = fixture()
   const objectiveLocationOwners = [fixture(), fixture()] as const
+  const objectiveLocationRenewalOwner = fixture()
   const objectiveFindingPartitionOwner = fixture()
   const objectiveEmptySearchOwner = fixture()
   const emptyAnalystOwner = fixture()
@@ -10771,7 +10772,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       coverageRepairOwner, scoutUnionOwner, emptyAnalystOwner, emptyAnalystOrphanOwner, emptyAnalystCurrentReceiptOwner,
       emptyAnalystMutationOwner, rootRecoveryScanOwner, archivedWaitOwner, objectiveScoutAuthorityOwner,
       objectiveAnalystAuthorityOwner, objectiveTailorAcceptanceOwner, objectiveTailorDenialOwner,
-      objectiveFindingPartitionOwner, objectiveEmptySearchOwner, ...objectiveLocationOwners]
+      objectiveFindingPartitionOwner, objectiveEmptySearchOwner, ...objectiveLocationOwners, objectiveLocationRenewalOwner]
     const allFixtureWorkersExited = [...fixtureProcessChildren].every(processFixtureExited)
     if (!allFixtureWorkersExited) cleanupFailures.push("fixture process Workers are not proven exited; queue cleanup was refused")
     let ownerRowsMayBeDeleted = false
@@ -21894,7 +21895,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   }, 90_000)
 
 
-  async function runStructuredObjectiveLocationWitness(value: Fixture, findingCity: "Dublin" | "Amsterdam") {
+  async function runStructuredObjectiveLocationWitness(value: Fixture, findingCity: "Dublin" | "Amsterdam", renewMissingIssuance = false) {
     const database = pool!
     const [workerQueue, canonical, subagentQueue, childRuntime, turns] = await Promise.all([
       import("../../queue/production-bootstrap.js"),
@@ -21965,6 +21966,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const scoutPlanCall = "objective-location-scout-plan"
     const analystPlanCall = "objective-location-analyst-plan"
     const questionCall = "objective-location-question"
+    const renewalQuestionCall = "objective-location-replacement-question"
     const scoutWaitKey = "objective-location-scout-wait:" + value.turnId
     const analystWaitKey = "objective-location-analyst-wait:" + value.turnId
     const rootFinal = "The search and analysis for this Objective are complete."
@@ -21973,6 +21975,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let analystTaskId = ""
     let graphRevisionAtAsk = 0
     let choiceValue = ""
+    let originalChoiceValue = ""
+    let replacementChoiceValue = ""
+    let replacementQuestionStepId: string | null = null
+    let renewalAskCount = 0
     let rootStage = 0
     let rootCheck = "not_started"
     let analystCheck = "not_started"
@@ -21994,7 +22000,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
                 || request.metadata.turnId !== value.turnId) throw new Error("Objective witness Root scope mismatch")
               yield { type: "usage", inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0 }
               const stage = rootStage++
-              rootCheck = ["initial_plan", "scout_wait", "scout_graph", "resumed_root", "analyst_plan_receipt"][stage] ?? "final"
+              rootCheck = renewMissingIssuance
+                ? ["initial_plan", "scout_wait", "scout_graph", "renewal_question", "renewed_root", "analyst_wait", "final"][stage] ?? "final"
+                : ["initial_plan", "scout_wait", "scout_graph", "resumed_root", "analyst_plan_receipt"][stage] ?? "final"
               if (stage === 0) {
                 rootTaskId = await readOwnedTaskGraphRootId(database, value, request.metadata.taskId)
                 yield { type: "tool_call_completed", callId: scoutPlanCall, name: "agent.plan", arguments: {
@@ -22021,10 +22029,38 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
                 yield { type: "tool_call_completed", callId: questionCall, name: "agent.ask_user", arguments: {
                   purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE,
                 } }
-              } else if (stage === 3) {
+              } else if (stage === 3 && renewMissingIssuance) {
+                expect(request.metadata.taskId).toBe(rootTaskId)
+                rootCheck = "renewal_question_only"
+                const askOnly = request.tools.length === 1 && record(request.tools[0])?.name === "agent.ask_user"
+                expect(askOnly).toBe(true)
+                const oldChoiceText = request.messages.some(message => message.content.some(part => part.type === "text"
+                  && part.text.includes(originalChoiceValue)))
+                expect(oldChoiceText).toBe(false)
+                const internalMarker = "[harness context layer=steer_history trust=internal_record source=native_question_recovery]\n"
+                const trustedOldChoice = request.messages.some(message => message.role === "user"
+                  && message.content.some(part => part.type === "text" && part.text.startsWith(internalMarker)
+                    && part.text.includes(choiceValue)))
+                expect(trustedOldChoice).toBe(false)
+                const graph = currentGraphFromRequest(request)
+                expect(graph?.revision).toBe(graphRevisionAtAsk)
+                const nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
+                expect(nodes.map(node => node?.key)).toEqual(["scout"])
+                expect(nodes[0]).toMatchObject({ taskId: scoutTaskId, status: "completed" })
+                renewalAskCount += 1
+                yield { type: "tool_call_completed", callId: renewalQuestionCall, name: "agent.ask_user", arguments: {
+                  purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE,
+                } }
+              } else if (stage === 3 || renewMissingIssuance && stage === 4) {
                 expect(request.metadata.taskId).toBe(rootTaskId)
                 rootCheck = "recovered_question_observation"
-                expectAdmittedNativeClarificationObservation(request, OBJECTIVE_ANALYST_LOCATION_QUESTION, choiceValue, graphRevisionAtAsk)
+                if (renewMissingIssuance) {
+                  const oldChoiceText = request.messages.some(message => message.content.some(part => part.type === "text"
+                    && part.text.includes(originalChoiceValue)))
+                  expect(oldChoiceText).toBe(false)
+                }
+                expectAdmittedNativeClarificationObservation(request, OBJECTIVE_ANALYST_LOCATION_QUESTION,
+                  renewMissingIssuance ? replacementChoiceValue : choiceValue, graphRevisionAtAsk)
                 rootCheck = "recovered_scout_graph"
                 const graph = currentGraphFromRequest(request)
                 expect(graph?.revision).toBe(graphRevisionAtAsk)
@@ -22036,7 +22072,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
                   nodes: [{ key: "analyst", templateId: "analyst", goal: analystGoal, dependsOn: ["scout"],
                     successCriteria: ["Return one evidence-bound finding"], verification: DISCOVERY_ANALYST_VERIFICATION }],
                 } }
-              } else if (stage === 4) {
+              } else if (stage === 4 || renewMissingIssuance && stage === 5) {
                 const taskIds = planTaskIds(request, analystPlanCall, 1)
                 analystTaskId = taskIds[0]!
                 yield { type: "tool_call_completed", callId: "objective-location-wait-analyst", name: "agent.wait", arguments: {
@@ -22166,7 +22202,24 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       return result.rows[0]!
     }
 
-    const phaseFailure = async (phase: "question_wait" | "analyst_read"): Promise<Error> => {
+    const questionStepId = async (item: NativeQuestionFixture, callId: string): Promise<string> => {
+      const result = await database.query<{ stepId: string; taskId: string; toolCallId: string }>(`
+        SELECT item."stepId", item."taskId", item."content"->>'toolCallId' AS "toolCallId"
+        FROM "agent_items" AS item
+        JOIN "agent_sessions" AS session ON session."id" = item."sessionId" AND session."userId" = $4
+        JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = session."id"
+          AND turn."userId" = $4 AND turn."rootTaskId" = $5
+        JOIN "sub_agent_tasks" AS root ON root."id" = $5 AND root."sessionId" = session."id"
+          AND root."turnId" = turn."id" AND root."rootTaskId" = root."id" AND root."parentTaskId" IS NULL
+        WHERE item."id" = $1 AND item."sessionId" = $2 AND item."turnId" = $3
+          AND item."taskId" = root."id" AND item."type" = 'question'`,
+      [item.itemId, value.sessionId, value.turnId, value.userId, rootTaskId])
+      if (result.rows.length !== 1 || result.rows[0]?.taskId !== rootTaskId || result.rows[0]?.toolCallId !== callId
+        || typeof result.rows[0]?.stepId !== "string") throw new Error("Question Step did not match the exact owned Root wait")
+      return result.rows[0].stepId
+    }
+
+    const phaseFailure = async (phase: "question_wait" | "renewal_question_wait" | "analyst_read"): Promise<Error> => {
       const tasks = await database.query<{ role: string; status: string; failureReason: string | null }>(`
         SELECT task.role, task.status, task."failureReason" FROM "sub_agent_tasks" AS task
         JOIN "agent_sessions" AS session ON session.id=task."sessionId" AND session."userId"=$3
@@ -22193,9 +22246,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const optionValues = options.map(option => option?.value)
     expect(optionValues.every(option => typeof option === "string" && /^objective-location:v1_[a-f0-9]{64}$/.test(option))).toBe(true)
     expect(new Set(optionValues).size).toBe(2)
-    const choice = options.find(option => option?.label === "dublin")
-    if (typeof choice?.value !== "string") throw new Error("Missing server-derived Dublin choice")
+    const initialCity = renewMissingIssuance ? "amsterdam" : "dublin"
+    const choice = options.find(option => option?.label === initialCity)
+    if (typeof choice?.value !== "string") throw new Error("Missing server-derived Objective location choice")
     choiceValue = choice.value
+    originalChoiceValue = choiceValue
+    const originalQuestion = question
+    const originalQuestionStepId = renewMissingIssuance ? await questionStepId(question, questionCall) : null
     const originalScout = await scoutRow()
     expect(originalScout).toMatchObject({ id: scoutTaskId, status: "completed", attemptCount: 1 })
     const scoutResult = record(originalScout.result)
@@ -22214,10 +22271,108 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       disposition: "resolved", status: "answered", waitId: question.waitId, turnId: value.turnId,
       nextTurnRevision: question.turnRevision + 1,
     })
-    bootstrap = await startWorker(value.ownerId + "-recovered")
-    const { drainAgentWakeups } = await import("../wakeup/consumer.js")
-    await drainAgentWakeups(database)
-    await waitForTurnStatus(database, value.turnId, expectedTurnStatus, 50_000, analystPlanCall, [questionCall, scoutPlanCall])
+
+    if (renewMissingIssuance) {
+      if (!originalQuestionStepId) throw new Error("Missing exact original question Step identity")
+      const issuanceType = "agent.plan.objective_location_question"
+      const issuanceSchema = "agent-harness.v2.objective-location-question.v1"
+      const issuanceKey = `turn:${value.turnId}:event:objective-location-question:${question.waitId}`
+      const originalRows = await database.query<{ id: string }>(`
+        SELECT event."id" FROM "agent_events" AS event
+        JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
+        JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = session."id"
+          AND turn."userId" = $3 AND turn."rootTaskId" = $4
+        JOIN "sub_agent_tasks" AS root ON root."id" = $4 AND root."sessionId" = session."id"
+          AND root."turnId" = turn."id" AND root."rootTaskId" = root."id" AND root."parentTaskId" IS NULL
+        WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = root."id"
+          AND event."type" = $5 AND event."actor" = 'orchestrator' AND event."itemId" IS NULL
+          AND event."correlationId" = turn."id" AND event."causationId" IS NULL AND event."idempotencyKey" = $6
+          AND event."payload"->>'schemaVersion' = $7 AND event."payload"->>'waitId' = $8
+          AND event."payload"->>'questionItemId' = $9 AND event."payload"->>'stepId' = $10
+          AND event."payload"->>'toolCallId' = $11 LIMIT 2`,
+      [value.sessionId, value.turnId, value.userId, rootTaskId, issuanceType, issuanceKey, issuanceSchema,
+        originalQuestion.waitId, originalQuestion.itemId, originalQuestionStepId, questionCall])
+      expect(originalRows.rows).toHaveLength(1)
+      const removed = await database.query(`DELETE FROM "agent_events" AS event
+        USING "agent_sessions" AS session, "agent_turns" AS turn, "sub_agent_tasks" AS root
+        WHERE event."id" = $1 AND event."sessionId" = session."id" AND session."id" = $2 AND session."userId" = $4
+          AND event."turnId" = turn."id" AND turn."id" = $3 AND turn."sessionId" = session."id"
+          AND turn."userId" = $4 AND turn."rootTaskId" = root."id" AND root."id" = $5
+          AND root."sessionId" = session."id" AND root."turnId" = turn."id"
+          AND root."rootTaskId" = root."id" AND root."parentTaskId" IS NULL
+          AND event."taskId" = root."id" AND event."type" = $6 AND event."actor" = 'orchestrator'
+          AND event."itemId" IS NULL AND event."correlationId" = turn."id" AND event."causationId" IS NULL
+          AND event."idempotencyKey" = $7 AND event."payload"->>'schemaVersion' = $8
+          AND event."payload"->>'waitId' = $9 AND event."payload"->>'questionItemId' = $10
+          AND event."payload"->>'stepId' = $11 AND event."payload"->>'toolCallId' = $12
+        RETURNING event."id"`,
+      [originalRows.rows[0]!.id, value.sessionId, value.turnId, value.userId, rootTaskId, issuanceType, issuanceKey,
+        issuanceSchema, originalQuestion.waitId, originalQuestion.itemId, originalQuestionStepId, questionCall])
+      expect(removed.rows).toHaveLength(1)
+      const retained = await database.query<{ status: string; content: unknown; answeredEvents: number; wakeups: number }>(`
+        SELECT item."status", item."content",
+          (SELECT COUNT(*)::int FROM "agent_events" AS answered WHERE answered."sessionId" = item."sessionId"
+            AND answered."turnId" = item."turnId" AND answered."itemId" = item."id" AND answered."type" = 'question.answered') AS "answeredEvents",
+          (SELECT COUNT(*)::int FROM "agent_outbox" AS wake WHERE wake."topic" = 'agent.turn.wakeup'
+            AND wake."aggregateId" = item."sessionId" AND wake."payload"->'payload'->>'waitId' = $6) AS "wakeups"
+        FROM "agent_items" AS item JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
+          AND session."userId" = $4 JOIN "agent_turns" AS turn ON turn."id" = item."turnId"
+          AND turn."sessionId" = session."id" AND turn."userId" = $4 AND turn."rootTaskId" = $5
+        JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = session."id"
+          AND root."turnId" = turn."id" AND root."rootTaskId" = root."id" AND root."parentTaskId" IS NULL
+        WHERE item."id" = $1 AND item."sessionId" = $2 AND item."turnId" = $3
+          AND item."taskId" = root."id" AND item."type" = 'question'
+          AND item."content"->>'questionId' = $6 AND item."content"->>'toolCallId' = $7`,
+      [originalQuestion.itemId, value.sessionId, value.turnId, value.userId, rootTaskId, originalQuestion.waitId, questionCall])
+      const retainedContent = record(retained.rows[0]?.content)
+      expect(retained.rows.length === 1 && retained.rows[0]?.status === "completed"
+        && retainedContent?.answerAvailable === true && retainedContent.answer === originalChoiceValue
+        && retained.rows[0]?.answeredEvents === 1 && retained.rows[0]?.wakeups === 1).toBe(true)
+
+      bootstrap = await startWorker(value.ownerId + "-recovered")
+      const { drainAgentWakeups } = await import("../wakeup/consumer.js")
+      await drainAgentWakeups(database)
+      try { question = await waitForPersistedNativeQuestion(database, value, renewalQuestionCall) }
+      catch { throw await phaseFailure("renewal_question_wait") }
+      expect(question.content.question).toBe(OBJECTIVE_ANALYST_LOCATION_QUESTION)
+      const replacementOptions = Array.isArray(question.content.options) ? question.content.options.map(record) : []
+      expect(replacementOptions.map(option => option?.label).sort()).toEqual(["amsterdam", "dublin"])
+      const replacementChoice = replacementOptions.find(option => option?.label === "dublin")
+      if (typeof replacementChoice?.value !== "string") throw new Error("Missing server-derived replacement Dublin choice")
+      replacementChoiceValue = replacementChoice.value
+      replacementQuestionStepId = await questionStepId(question, renewalQuestionCall)
+      expect(question.waitId !== originalQuestion.waitId && question.itemId !== originalQuestion.itemId
+        && replacementChoiceValue !== originalChoiceValue && renewalAskCount === 1).toBe(true)
+      const restoredBeforeRestart = question
+      const counts = await database.query<{ questionCount: number; renewalCallCount: number }>(`
+        SELECT (SELECT COUNT(*)::int FROM "agent_items" WHERE "sessionId" = $1 AND "turnId" = $2
+          AND "taskId" = $3 AND "type" = 'question' AND "content"->>'toolCallId' = ANY($4::text[])) AS "questionCount",
+          (SELECT COUNT(*)::int FROM "agent_items" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
+            AND "type" = 'tool_call' AND "content"->>'toolCallId' = $5) AS "renewalCallCount"`,
+      [value.sessionId, value.turnId, rootTaskId, [questionCall, renewalQuestionCall], renewalQuestionCall])
+      expect(counts.rows[0]).toMatchObject({ questionCount: 2, renewalCallCount: 1 })
+      expect(isDeepStrictEqual(await scoutRow(), originalScout)).toBe(true)
+
+      const rootStageBeforeWaitRestart = rootStage
+      await bootstrap.close()
+      bootstrap = await startWorker(value.ownerId + "-renewed-wait-recovered")
+      const restored = await waitForPersistedNativeQuestion(database, value, renewalQuestionCall)
+      expect(restored.waitId === restoredBeforeRestart.waitId && restored.itemId === restoredBeforeRestart.itemId
+        && renewalAskCount === 1 && rootStage === rootStageBeforeWaitRestart).toBe(true)
+      const replacementAnswer = await answerDisposableNativeQuestion(value, restored, replacementChoiceValue,
+        `p3-discovery-clarification-renewal-answer:${value.suffix}`)
+      expect(replacementAnswer).toMatchObject({ disposition: "resolved", status: "answered",
+        waitId: restored.waitId, turnId: value.turnId, nextTurnRevision: restored.turnRevision + 1 })
+      await drainAgentWakeups(database)
+      question = restored
+      choiceValue = replacementChoiceValue
+    } else {
+      bootstrap = await startWorker(value.ownerId + "-recovered")
+      const { drainAgentWakeups } = await import("../wakeup/consumer.js")
+      await drainAgentWakeups(database)
+    }
+    const requiredCalls = renewMissingIssuance ? [questionCall, renewalQuestionCall, scoutPlanCall] : [questionCall, scoutPlanCall]
+    await waitForTurnStatus(database, value.turnId, expectedTurnStatus, 50_000, analystPlanCall, requiredCalls)
     await bootstrap.close()
     bootstrap = undefined
     if (!findingRead) throw await phaseFailure("analyst_read")
@@ -22245,6 +22400,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         expect(binding.answer.selectedLocation).toBe("dublin")
         expect(binding.answer.rootAttemptCount).toBe(1)
         expect(binding.answer.waitId === question.waitId && binding.answer.questionItemId === question.itemId).toBe(true)
+        expect(binding.answer.askCallId === (renewMissingIssuance ? renewalQuestionCall : questionCall)).toBe(true)
         expect(binding.plan.expectedRevision).toBe(graphRevisionAtAsk)
         const admittedRevision = graphRevisionAtAsk + 1
         expect(binding.plan.resultingRevision).toBe(admittedRevision)
@@ -22283,11 +22439,38 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           expect(final?.summary).toContain("analyzed jobs: 1")
         }
 
+        const questions = await client.query<{ id: string; stepId: string; taskId: string; status: string; content: unknown }>(`
+          SELECT item."id", item."stepId", item."taskId", item."status", item."content"
+          FROM "agent_items" AS item JOIN "agent_sessions" AS session
+            ON session."id" = item."sessionId" AND session."userId" = $3
+          JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = session."id"
+            AND turn."userId" = $3 AND turn."rootTaskId" = $4
+          JOIN "sub_agent_tasks" AS root ON root."id" = $4 AND root."sessionId" = session."id"
+            AND root."turnId" = turn."id" AND root."rootTaskId" = root."id" AND root."parentTaskId" IS NULL
+          WHERE item."sessionId" = $1 AND item."turnId" = $2 AND item."taskId" = root."id"
+            AND item."type" = 'question' AND item."content"->>'toolCallId' = ANY($5::text[])
+          ORDER BY item."createdAt", item."id"`,
+        [value.sessionId, value.turnId, value.userId, rootTaskId,
+          renewMissingIssuance ? [questionCall, renewalQuestionCall] : [questionCall]])
+        const originalStored = questions.rows.find(item => item.id === originalQuestion.itemId)
+        const currentStored = questions.rows.find(item => item.id === question.itemId)
+        const originalStoredContent = record(originalStored?.content), currentStoredContent = record(currentStored?.content)
+        const retainedQuestionState = renewMissingIssuance
+          ? questions.rows.length === 2 && originalStored?.stepId === originalQuestionStepId && originalStored?.taskId === rootTaskId
+            && originalStored.status === "completed" && originalStoredContent?.answer === originalChoiceValue
+            && currentStored?.stepId === replacementQuestionStepId && currentStored?.taskId === rootTaskId
+            && currentStored.status === "completed" && currentStoredContent?.answer === replacementChoiceValue
+          : questions.rows.length === 1 && currentStored?.stepId === originalStored?.stepId
+            && currentStored?.status === "completed" && currentStoredContent?.answer === originalChoiceValue
+        expect(retainedQuestionState).toBe(true)
+
         const events = await client.query<{
           id: string; type: string; itemId: string | null; taskId: string | null
-          sequence: string; payload: unknown; published: boolean
+          sequence: string; payload: unknown; published: boolean; actor: string; correlationId: string | null
+          causationId: string | null; idempotencyKey: string
         }>(`
-          SELECT event."id", event."type", event."itemId", event."taskId", event."sequence"::text AS "sequence", event."payload", EXISTS (
+          SELECT event."id", event."type", event."itemId", event."taskId", event."sequence"::text AS "sequence", event."payload",
+            event."actor", event."correlationId", event."causationId", event."idempotencyKey", EXISTS (
             SELECT 1 FROM "agent_outbox" AS outbox WHERE outbox."aggregateId" = event."sessionId"
               AND (outbox."idempotencyKey" = 'agent-event:' || event."id" OR outbox."payload"->>'eventId' = event."id")
           ) AS "published"
@@ -22312,13 +22495,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               nodeKey: "analyst", expectedRevision: admittedRevision + 1 } } },
         ])
         expect(current.revision).toBeGreaterThanOrEqual(admittedRevision + 2)
-        const questionEvents = events.rows.filter(event => event.itemId === question.itemId
+        const questionLineages = renewMissingIssuance ? [originalQuestion, question] : [question]
+        const questionEvents = events.rows.filter(event => questionLineages.some(item => event.itemId === item.itemId)
           && (event.type === "question.answered" || event.type === "turn.resumed"))
-        expect(questionEvents.map(event => event.type)).toEqual(["question.answered", "turn.resumed"])
-        const wakeups = await client.query(`SELECT "id" FROM "agent_outbox"
+        expect(questionEvents.map(event => event.type)).toEqual(questionLineages.flatMap(() => ["question.answered", "turn.resumed"]))
+        const wakeWaitIds = questionLineages.map(item => item.waitId)
+        const wakeups = await client.query<{ waitId: string }>(`SELECT "payload"->'payload'->>'waitId' AS "waitId" FROM "agent_outbox"
           WHERE "topic" = 'agent.turn.wakeup' AND "aggregateId" = $1 AND "publishedAt" IS NOT NULL
-            AND "payload"->'payload'->>'waitId' = $2`, [value.sessionId, question.waitId])
-        expect(wakeups.rows).toHaveLength(1)
+            AND "payload"->'payload'->>'waitId' = ANY($2::text[]) ORDER BY "waitId"`, [value.sessionId, wakeWaitIds])
+        expect(wakeups.rows.map(row => row.waitId)).toEqual([...wakeWaitIds].sort())
         expect(events.rows.filter(event => event.type === "turn.completed")).toHaveLength(findingCity === "Dublin" ? 1 : 0)
         if (findingCity === "Amsterdam") {
           expect(events.rows.some(event => event.type === "final.rejected"
@@ -22326,10 +22511,43 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         }
         const privateEvents = events.rows.filter(event => event.type === "agent.plan.objective_location_question"
           || event.type === OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT)
-        expect(privateEvents.map(event => [event.type, event.published])).toEqual([
-          ["agent.plan.objective_location_question", false], [OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT, false],
-        ])
-        expect(privateEvents[0]?.id === binding.answer.issuanceEventId).toBe(true)
+        const issuanceEvents = privateEvents.filter(event => record(event.payload)?.schemaVersion === "agent-harness.v2.objective-location-question.v1")
+        const renewalEvents = privateEvents.filter(event => record(event.payload)?.schemaVersion === "agent-harness.v2.objective-location-question-renewal.v1")
+        const bindingEvents = privateEvents.filter(event => event.type === OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT)
+        expect(issuanceEvents.length === 1 && renewalEvents.length === (renewMissingIssuance ? 1 : 0)
+          && bindingEvents.length === 1 && privateEvents.every(event => event.published === false)).toBe(true)
+        expect(issuanceEvents[0]?.id === binding.answer.issuanceEventId).toBe(true)
+        if (renewMissingIssuance) {
+          if (!originalQuestionStepId || !replacementQuestionStepId) throw new Error("Missing exact renewal question Step identity")
+          const issuePayload = record(issuanceEvents[0]?.payload), linkPayload = record(renewalEvents[0]?.payload)
+          const linkedSource = record(linkPayload?.source), linkedScout = record(linkedSource?.scout)
+          const linkedScoutDigests = ["nodeDigest", "resultDigest", "evidenceDigest", "reportDigest"]
+          const sourceScoutMatches = linkedScout?.taskId === scoutTaskId && linkedScout.attemptCount === 1
+            && linkedScoutDigests.every(key => linkedScout[key] === binding.scout[key as keyof typeof binding.scout])
+          const sourceEventsRetained = [linkedSource?.answerEventId, linkedSource?.wakeupEventId, linkedSource?.resumeEventId]
+            .every(id => typeof id === "string" && events.rows.some(event => event.id === id))
+          const exactRenewal = issuanceEvents[0]?.taskId === rootTaskId && issuanceEvents[0]?.itemId === null
+            && issuanceEvents[0]?.idempotencyKey === `turn:${value.turnId}:event:objective-location-question:${question.waitId}`
+            && issuePayload?.stepId === replacementQuestionStepId && issuePayload?.toolCallId === renewalQuestionCall
+            && issuePayload?.waitId === question.waitId && issuePayload?.questionItemId === question.itemId
+            && renewalEvents[0]?.type === "agent.plan.objective_location_question" && renewalEvents[0]?.actor === "orchestrator"
+            && renewalEvents[0]?.taskId === rootTaskId && renewalEvents[0]?.itemId === null
+            && renewalEvents[0]?.published === false
+            && renewalEvents[0]?.correlationId === value.turnId && renewalEvents[0]?.causationId === issuanceEvents[0]?.id
+            && renewalEvents[0]?.idempotencyKey === `turn:${value.turnId}:event:objective-location-question-renewal:${rootTaskId}`
+            && linkPayload?.schemaVersion === "agent-harness.v2.objective-location-question-renewal.v1"
+            && linkPayload.userId === value.userId && linkPayload.sessionId === value.sessionId && linkPayload.turnId === value.turnId
+            && linkPayload.rootTaskId === rootTaskId && linkPayload.stepId === replacementQuestionStepId
+            && linkPayload.toolCallId === renewalQuestionCall && linkPayload.issuanceEventId === issuanceEvents[0]?.id
+            && linkedSource?.sourceQuestionItemId === originalQuestion.itemId
+            && linkedSource?.sourceStepId === originalQuestionStepId && linkedSource?.sourceCallId === questionCall
+            && linkedSource?.sourceWaitId === originalQuestion.waitId && linkedSource?.rootAttemptCount === 1
+            && linkedSource?.graphRevision === graphRevisionAtAsk && linkedSource?.objectiveScopeDigest === binding.answer.objectiveScopeDigest
+            && linkedSource?.criterionId === binding.answer.criterionId && sourceScoutMatches && sourceEventsRetained
+            && binding.answer.askStepId === replacementQuestionStepId && binding.answer.askCallId === renewalQuestionCall
+            && binding.answer.waitId === question.waitId && binding.answer.issuanceEventId === issuanceEvents[0]?.id
+          expect(exactRenewal).toBe(true)
+        }
 
         const privacyModule = "@/lib/agent/session/v2-private-event-filter"
         const privacy = await import(privacyModule) as { isPrivateV2EventType(type: string): boolean }
@@ -22358,7 +22576,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         if (findingCity === "Dublin") {
           // A persisted pass is insufficient after its private required binding disappears. Keep this probe rolled back.
           const removed = await client.query(`DELETE FROM "agent_events" WHERE "id" = $1 AND "sessionId" = $2
-            AND "turnId" = $3 AND "type" = $4`, [privateEvents[1]!.id, value.sessionId, value.turnId, OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT])
+            AND "turnId" = $3 AND "type" = $4`, [bindingEvents[0]!.id, value.sessionId, value.turnId, OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT])
           expect(removed.rowCount).toBe(1)
           await expect(loadTaskGraph(client, scope, false)).rejects.toThrow("task_graph_verification_report_invalid")
         }
@@ -22375,6 +22593,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
 
   it("refuses a verified Scout member in the other city after a durable Objective clarification", async () => {
     await runStructuredObjectiveLocationWitness(objectiveLocationOwners[1], "Amsterdam")
+  }, 90_000)
+
+  it("renews only the missing native location issuance before binding the replacement answer", async () => {
+    await runStructuredObjectiveLocationWitness(objectiveLocationRenewalOwner, "Dublin", true)
   }, 90_000)
 
   it("fails an interactive shortlist when its Scout prerequisite fails and cancels dependent work", async () => {
