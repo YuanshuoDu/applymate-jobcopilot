@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   appendAgentEventWithOutboxInTransaction: vi.fn(),
   rootItemFindFirst: vi.fn(),
   rootTurnFindFirst: vi.fn(),
+  rootEventFindFirst: vi.fn(),
   txItemFindFirst: vi.fn(),
   txItemFindMany: vi.fn(),
   txApprovalFindMany: vi.fn(),
@@ -72,6 +73,7 @@ function fakeDb() {
     $transaction: vi.fn(async (callback: (value: typeof tx) => Promise<unknown>) => callback(tx)),
     agentTurn: { findFirst: mocks.rootTurnFindFirst },
     agentItem: { findFirst: mocks.rootItemFindFirst },
+    agentEvent: { findFirst: mocks.rootEventFindFirst },
   } as never
 }
 
@@ -120,6 +122,18 @@ describe("resolveLegacyApproval same-Turn fence", () => {
       waitId: "approval_1", sessionId: "session_1", userId: "user_1", clientMessageId: "legacy-approval:approval_1:approved",
       expectedTurnId: "turn_1", expectedRevision: 7, decision: "approved",
     }, { receiptFence: { type: "submit_application", scopeHash: "scope_hash", nonceHash: approval.nonceHash } })
+  })
+
+  it("passes the reviewed nonce and original decision revision when retrying the canonical wait", async () => {
+    mocks.rootItemFindFirst.mockResolvedValue({ id: "agent-wait:approval:reviewed-application-review:turn_1", revision: 1 })
+    mocks.rootTurnFindFirst.mockResolvedValue({ id: "turn_1", status: "waiting_for_approval", revision: 8 })
+    mocks.rootEventFindFirst.mockResolvedValue({ payload: { nextTurnRevision: 6 } })
+    const { resolveLegacyApproval } = await import("./legacy-receipt")
+    const approval = approvalRecord({ id: "reviewed-application-review:turn_1", type: "review_application", toolCallId: "review_application:turn_1" })
+    await resolveLegacyApproval(fakeDb(), { approval, userId: "user_1", sessionId: "session_1", decision: "approved",
+      receiptNonce: "synthetic-nonce", requestedSourceTurnId: "source_turn_1" })
+    expect(mocks.decideApproval).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ expectedRevision: 5,
+      receiptNonce: "synthetic-nonce", requestedSourceTurnId: "source_turn_1" }))
   })
 
   it("fails closed for another active approval Item in the same Turn", async () => {

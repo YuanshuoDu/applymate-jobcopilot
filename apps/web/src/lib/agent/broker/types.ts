@@ -40,6 +40,8 @@ export interface WaitCommandInput {
 
 export interface ApprovalDecisionInput extends WaitCommandInput {
   decision: WaitDecision
+  receiptNonce?: unknown
+  requestedSourceTurnId?: unknown
 }
 
 export interface QuestionAnswerInput extends WaitCommandInput {
