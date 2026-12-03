@@ -107,6 +107,12 @@ const OBJECTIVE_TAILOR_DIAGNOSTIC_CALL_PREFIX = "p3-1327-objective-tailor:"
 const DISCOVERY_RESTART_DIAGNOSTIC_CALL_IDS = new Set([
   DISCOVERY_RESTART_WAIT_CALL_ID, DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID,
 ])
+// 565s to the latest failing phase: 45s parent suspend + 20s dispatch poll + 10s Worker 1 join,
+// 45s Worker 2 readiness + 120s first history + 10s Worker 2 join, 45s Worker 3 readiness,
+// 180s resumed history, and 90s Root completion. Cleanup can add 210s: 45s recovery Worker
+// readiness + 150s owner-scoped drain + 15s Worker 3 graceful/forced shutdown. Reserve 125s for
+// setup, classified failure readback, and the post-completion dispatch/final-proof reads.
+const SCOUT_HISTORY_RESTART_TEST_TIMEOUT_MS = 565_000 + 210_000 + 125_000
 const FOLLOW_UP_PLAN_CALL_ID = "p3-resume-follow-up-plan"
 const FOLLOW_UP_WAIT_CALL_ID = "p3-resume-follow-up-wait"
 const RESTART_FOLLOW_UP_GOAL = "Verify the restored TaskGraph summary after restart"
@@ -16754,8 +16760,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       cleanupFailure = cleanupProblems.length ? cleanupProblems.join("; ") : undefined
     }
     if (cleanupFailure) throw new Error("Scout discovery history fixture cleanup failed: " + cleanupFailure)
-  // The serial 120s history, 45s recovery-worker, 180s resume, and 90s Root waits plus startup need more than the default envelope.
-  }, 600_000)
+  }, SCOUT_HISTORY_RESTART_TEST_TIMEOUT_MS)
 
   it("keeps pre-steer Scout evidence out of the current final summary after a real replan", async () => {
     const value = replanApplicabilityOwner
