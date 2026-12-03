@@ -30,6 +30,8 @@ export type AnalystCoverageCandidate = Readonly<{
 
 const CURRENT_GRAPH = "task-graph-current"
 const OBSERVATION_ID = "task-graph-analyst-coverage-shortfall"
+const COVERAGE_LOCK_TIMEOUT_MS = 100
+const COVERAGE_EXECUTION_BUDGET_MS = 750
 const coverageCandidates = new WeakMap<object, AnalystCoverageCandidate>()
 const confirmedClaims = new WeakMap<ClaimedInputs, Readonly<{ candidate: AnalystCoverageCandidate; groups: readonly CoverageGroup[] }>>()
 const SHA256 = /^[a-f0-9]{64}$/
@@ -43,16 +45,56 @@ export function carryAnalystCoverageCandidate(source: object, observation: objec
   if (candidate) attachAnalystCoverageCandidate(observation, candidate)
 }
 
-export async function readOptionalAnalystCoverage<T>(client: Queryable, read: () => Promise<T | undefined>): Promise<T | undefined> {
+function timeoutLimitMs(value: unknown, maximum: number): number | undefined {
+  const parsed = typeof value === "number" ? value
+    : typeof value === "string" && /^(?:0|[1-9][0-9]*)$/.test(value) ? Number(value) : NaN
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? Math.min(parsed || maximum, maximum) : undefined
+}
+
+function budgetedCoverageClient(client: Queryable, deadline: number, statementLimitMs: number): Queryable {
+  return new Proxy(client, { get(target, property, receiver) {
+    if (property !== "query") return Reflect.get(target, property, receiver)
+    return async (queryText: unknown, values?: unknown[]) => {
+      if (typeof queryText !== "string") throw new Error("Coverage advisory query must be bounded SQL")
+      const remainingMs = Math.floor(deadline - performance.now())
+      if (remainingMs < 1) throw new Error("Coverage advisory budget expired")
+      await target.query(`SELECT set_config('statement_timeout', LEAST($1::int, $2::int)::text || 'ms', true)`,
+        [remainingMs, statementLimitMs])
+      if (performance.now() >= deadline) throw new Error("Coverage advisory budget expired")
+      return target.query(queryText, values as never)
+    }
+  } }) as Queryable
+}
+
+export async function readOptionalAnalystCoverage<T>(client: Queryable, read: (client: Queryable) => Promise<T | undefined>): Promise<T | undefined> {
   const savepoint = "task_graph_analyst_coverage_advisory"
   await client.query(`SAVEPOINT ${savepoint}`)
-  let result: T | undefined
-  try { result = await read() }
-  catch { /* Treat an optional read failure as absent evidence. */ }
-  // The verifier can also translate a failed SQL statement into an unavailable result.
-  if (result === undefined) await client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`)
+  const deadline = performance.now() + COVERAGE_EXECUTION_BUDGET_MS
+  try {
+    const result = await client.query(`SELECT current_setting('lock_timeout') AS "outerLockTimeout",
+        current_setting('statement_timeout') AS "outerStatementTimeout",
+        MAX(setting::int) FILTER (WHERE name = 'lock_timeout') AS "lockTimeoutMs",
+        MAX(setting::int) FILTER (WHERE name = 'statement_timeout') AS "statementTimeoutMs"
+      FROM pg_settings WHERE name IN ('lock_timeout', 'statement_timeout') AND unit = 'ms'`)
+    const settings = result.rows[0] as Record<string, unknown> | undefined
+    const lockLimitMs = timeoutLimitMs(settings?.lockTimeoutMs, COVERAGE_LOCK_TIMEOUT_MS)
+    const statementLimitMs = timeoutLimitMs(settings?.statementTimeoutMs, COVERAGE_EXECUTION_BUDGET_MS)
+    if (typeof settings?.outerLockTimeout !== "string" || typeof settings.outerStatementTimeout !== "string"
+      || lockLimitMs === undefined || statementLimitMs === undefined || performance.now() >= deadline) throw new Error("Coverage advisory settings unavailable")
+    await client.query(`SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, true)`,
+      [`${lockLimitMs}ms`, `${statementLimitMs}ms`])
+    const advisoryClient = budgetedCoverageClient(client, deadline, statementLimitMs)
+    const value = await read(advisoryClient)
+    if (value === undefined || performance.now() >= deadline) throw new Error("Coverage advisory evidence unavailable")
+    await client.query(`SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, true)`,
+      [settings.outerLockTimeout, settings.outerStatementTimeout])
+    await client.query(`RELEASE SAVEPOINT ${savepoint}`)
+    return value
+  } catch { /* Restore the exact enclosing GUCs and discard advisory locks. */
+    await client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`)
+  }
   await client.query(`RELEASE SAVEPOINT ${savepoint}`)
-  return result
+  return undefined
 }
 
 export async function readAnalystCoverageBasis(client: Queryable, binding: AnalystCoverageBinding, lockGraph = false): Promise<AnalystCoverageReadback | undefined> {
@@ -120,14 +162,14 @@ export async function confirmAnalystCoverage(
 ): Promise<readonly CoverageGroup[] | undefined> {
   const { binding, observed } = candidate
   if (binding.scope.userId !== userId) return undefined
-  return readOptionalAnalystCoverage(client, async () => {
+  return readOptionalAnalystCoverage(client, async advisoryClient => {
     const { lockTaskGraphScope } = await import("../subagents/task-graph-pg-state.js")
-    await lockTaskGraphScope(client, { ...binding.scope, stepId: observed.stepId })
-    const confirmed = await readAnalystCoverageBasis(client, binding, true)
+    await lockTaskGraphScope(advisoryClient, { ...binding.scope, stepId: observed.stepId })
+    const confirmed = await readAnalystCoverageBasis(advisoryClient, binding, true)
     if (!confirmed || confirmed.stepId !== observed.stepId || confirmed.graphDigest !== observed.graphDigest
       || !sameCheckpoint(confirmed.checkpoint, observed.checkpoint)
       || JSON.stringify(confirmed.taskEvidence) !== JSON.stringify(observed.taskEvidence)) return undefined
-    const groups = await candidate.verifyWithClient(client)
+    const groups = await candidate.verifyWithClient(advisoryClient)
     return groups?.length ? groups : undefined
   })
 }
