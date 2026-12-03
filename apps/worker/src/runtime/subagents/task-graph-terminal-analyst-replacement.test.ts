@@ -1,7 +1,8 @@
 import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
-import { AGENT_STREAM_SCHEMA_VERSION, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
-  TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA } from "@jobcopilot/agent-protocol"
+import { AGENT_STREAM_SCHEMA_VERSION, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE,
+  OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA,
+  formatObjectiveLocationSteerMessage } from "@jobcopilot/agent-protocol"
 import { appendTaskGraphProposal, TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import { taskGraphFinalSummaryCopiesMatch } from "../finalizer.js"
@@ -27,8 +28,8 @@ import { nativeVerificationTypedCriteriaReady } from "./native-verification-pg-r
 import { loadNativeVerificationOwnedState, nativeVerificationBindingDigest, nativeVerificationGraphLeavesReadiness } from "./native-verification-pg-bindings.js"
 import { buildNativeRootPacketContent } from "./native-verification-pg-evidence.js"
 
-const confirmed = vi.hoisted(() => ({ kind: "confirmed", acceptedInputId: "accepted-steer", acceptedInputSequence: 10n, locations: ["dublin"] }))
-vi.mock("./task-graph-confirmed-location-steer.js", () => ({ readTaskGraphConfirmedLocationSteer: async () => confirmed }))
+const confirmed = { acceptedInputId: "accepted-steer", acceptedInputSequence: 10n, locations: ["dublin"] } as const
+const acceptedSteerEventId = "steer-accepted-event"
 const planStep = "owned-steer-plan-step"
 const readScope = { ...scopeIds(), turnLeaseOwner: "worker", turnLeaseVersion: 3, parentLeaseOwner: "worker", parentAttemptCount: 1 }
 function scopeIds() { return { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root", parentTaskId: "root" } }
@@ -120,8 +121,43 @@ async function makeFixture() {
     originalPlanIdentity: "plan-event-1", priorConsumedIds: [] as string[], repairConsumedIds: [] as string[] }
   const rows = (items: Row[]) => ({ rows: items, rowCount: items.length })
   const empty = rows([])
-  let planOptions: { wrongCause?: boolean; unconsumed?: boolean; duplicate?: boolean; driftedPlan?: boolean } = {}
+  let planOptions: { wrongCause?: boolean; unconsumed?: boolean; duplicate?: boolean; driftedPlan?: boolean; foreignLocation?: boolean } = {}
+  const { userId, sessionId, turnId, rootTaskId } = scope
+  const { acceptedInputId, acceptedInputSequence, locations } = confirmed
+  const locationParts = [{ type: "text", text: formatObjectiveLocationSteerMessage(locations) }]
+  const locationOwnership = { turnRootTaskId: rootTaskId, turnUserId: userId, sessionUserId: userId }
   const client = { query: vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+    if (values[2] === OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE && sql.includes('ORDER BY event."sequence" DESC LIMIT 1')) {
+      expect(values).toEqual([sessionId, turnId, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, userId])
+      return rows([{ id: "locations-confirmed-event", sessionId, turnId, taskId: rootTaskId, sequence: 11n,
+        type: OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, actor: "user", correlationId: turnId,
+        causationId: acceptedSteerEventId, itemId: null, ...locationOwnership,
+        turnUserId: planOptions.foreignLocation ? "other-owner" : userId,
+        turnSource: "user", turnExecutionMode: "canonical_task_graph",
+        payload: { schemaVersion: OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, acceptedInputSequence: Number(acceptedInputSequence), locations },
+      }])
+    }
+    if (sql.includes('FROM "agent_events" AS accepted_event')) {
+      expect(values).toEqual([acceptedSteerEventId, userId, sessionId, turnId])
+      const clientMessageId = "location-steer", source = "user", disposition = "steered", delivery = "steer"
+      const acceptedItemId = "steer-item"
+      return rows([{ inputId: acceptedInputId, inputSessionId: sessionId, inputTurnId: turnId, inputUserId: userId,
+        clientMessageId, delivery, status: "consumed", inputContent: locationParts, acceptedSequence: acceptedInputSequence,
+        consumedByStepId: planStep, consumedAt: new Date(0), cancelledAt: null, acceptedEventId: acceptedSteerEventId,
+        acceptedSessionId: sessionId, acceptedTurnId: turnId, acceptedEventSequence: acceptedInputSequence,
+        acceptedType: "input.accepted", acceptedActor: source, acceptedTaskId: null, acceptedCorrelationId: turnId, acceptedCausationId: null,
+        acceptedPayload: { clientMessageId, delivery, disposition, inputId: acceptedInputId, source },
+        acceptedItemId, acceptedItemJoinedId: acceptedItemId, acceptedItemSessionId: sessionId, acceptedItemTurnId: turnId,
+        acceptedItemType: "user_message", acceptedItemTaskId: null, acceptedItemStepId: null,
+        acceptedItemStatus: "completed", acceptedItemPhase: "commentary", acceptedItemRevision: 0,
+        acceptedItemContent: { clientMessageId, disposition, parts: locationParts, source },
+      }])
+    }
+    if (sql.startsWith('SELECT step."id" AS "stepId", step."sessionId"')) {
+      expect(values).toEqual([planStep, sessionId, turnId, rootTaskId, userId])
+      return rows([{ stepId: planStep, sessionId, turnId, taskId: rootTaskId, ordinal: 3, attempt: 1, status: "completed",
+        inputThroughSequence: acceptedInputSequence, consumedInputIds: [acceptedInputId], ...locationOwnership }])
+    }
     if (sql.includes('AS "consumed"')) {
       if (values[0] !== scope.userId || values[1] !== scope.sessionId || values[2] !== scope.turnId
         || values[3] !== scope.rootTaskId || values[4] !== graphItemId || values[5] !== JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)
@@ -313,6 +349,8 @@ describe("terminal replacement of a verified historical coverage repair", () => 
     const { client, loaded, reconciliation, archived } = fixture
     const result = await readTaskGraphTerminalAnalystReplacement(client, { scope: readScope, loaded, reconciliation })
     expect(result.kind).toBe("verified")
+    expect(client.query).toHaveBeenCalledWith(expect.stringContaining('FROM "agent_events" AS accepted_event'),
+      [acceptedSteerEventId, scope.userId, scope.sessionId, scope.turnId])
     const repeat = await readTaskGraphTerminalAnalystReplacement(client, { scope: readScope, loaded, reconciliation })
     expect(repeat).toEqual(result)
     const ids = new Set(["scout-a-task", "scout-b-task", "fresh-task"])
@@ -355,7 +393,7 @@ describe("terminal replacement of a verified historical coverage repair", () => 
 
   it.each([
     { missingGroup: true }, { weak: true }, { changedScoutKeys: true }, { noFreshReceipts: true }, { receiptDrift: true },
-    { duplicate: true }, { wrongCause: true }, { unconsumed: true }, { driftedPlan: true },
+    { duplicate: true }, { wrongCause: true }, { unconsumed: true }, { driftedPlan: true }, { foreignLocation: true },
   ])("rejects a replacement when %j", async options => {
     const { client, loaded, reconciliation } = await (await makeFixture()).freshPlan(options)
     expect(await readTaskGraphTerminalAnalystReplacement(client, { scope: readScope, loaded, reconciliation })).toEqual({ kind: "unavailable" })
