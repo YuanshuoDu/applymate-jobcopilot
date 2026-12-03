@@ -17,6 +17,10 @@ export const repairContinuationScoutCriterionIds = { "scout-a": candidateCount.i
 export const repairContinuationRequirements = {
   schemaVersion: "agent-harness.v2.objective-requirements.v1", requirements: [candidateCount, findingCount],
 } as const
+export const repairContinuationCandidateCountDenial = {
+  code: "task_graph_objective_coverage_incomplete",
+  requirements: [{ id: candidateCount.id, role: "scout", ...candidateCount.check }],
+} as const
 const coverage = { id: repairContinuationCriterionId, check: { kind: "findings_cover_each_scout_candidates_gte",
   dependencyNodeKeys: repairContinuationScoutKeys, minimumPercent: 25 } } as const
 const analystVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst",

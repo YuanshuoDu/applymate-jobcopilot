@@ -1,13 +1,18 @@
 import { MODEL_SCHEMA_VERSION, type HarnessModelRequest, type ModelStreamEvent } from "@jobcopilot/agent-model"
+import type { PoolClient } from "pg"
 import { describe, expect, it, vi } from "vitest"
 import { resolveRootTaskVerificationRequirements } from "../context/root-task-objective.js"
-import { appendTaskGraphProposal, TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
+import { appendTaskGraphProposal, createInitialTaskGraphState, TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
 import { evaluateTaskGraphObjectiveCoverage } from "../planning/task-graph-objective-coverage.js"
+import { createTaskGraphPlanningTool } from "../tools/planning-executors.js"
+import type { TaskGraphCommandPort } from "./task-graph-command-port.js"
+import { createGraphTasks } from "./task-graph-pg-create.js"
 import { taskGraphSnapshot } from "./task-graph-snapshot.js"
 import { TASK_GRAPH_TEMPLATES } from "./task-graph-templates.js"
 import {
   createRepairContinuationChildAdapter, deltaRepairContinuationNode, freshRepairContinuationNode, initialRepairContinuationNodes,
-  obsoleteRepairContinuationNode, rebuiltScoutContinuation, repairContinuationJobIds, repairContinuationRequirements, repairContinuationScoutKeys,
+  obsoleteRepairContinuationNode, rebuiltScoutContinuation, repairContinuationCandidateCountDenial, repairContinuationJobIds,
+  repairContinuationRequirements, repairContinuationScoutKeys,
   type RepairContinuationGroups,
 } from "./task-graph-analyst-repair-continuation.fixture.js"
 
@@ -67,6 +72,7 @@ describe("protected Analyst continuation inputs", () => {
 describe("protected fresh Scout continuation inputs", () => {
   const cohorts: RepairContinuationGroups = [["new-a1", "new-a2", "new-a3", "new-a4"], ["new-b1", "new-b2", "new-b3", "new-b4"]]
   const { initialNodes, plan, newAnalyst, scoutKeys } = rebuiltScoutContinuation
+  const options = { registeredTemplateIds: new Set(Object.keys(TASK_GRAPH_TEMPLATES)), maxDepth: TASK_GRAPH_LIMITS.maxDepth, maxNodes: TASK_GRAPH_LIMITS.maxNodes }
 
   it("preserves each distinct Scout contract and remaps only the Analyst selectors in order", () => {
     expect(plan.map(node => node.key)).toEqual([...scoutKeys, "fresh-analysis"])
@@ -85,18 +91,13 @@ describe("protected fresh Scout continuation inputs", () => {
       { id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } },
     ] } })
     expect(newAnalyst).not.toHaveProperty("repairOf")
-    const options = { registeredTemplateIds: new Set(["scout", "analyst"]), maxDepth: TASK_GRAPH_LIMITS.maxDepth, maxNodes: TASK_GRAPH_LIMITS.maxNodes }
-    const initial = appendTaskGraphProposal({ revision: 0, nodes: [], appliedEvents: [] },
-      { expectedRevision: 0, nodes: initialNodes }, options)
+    const initial = appendTaskGraphProposal(createInitialTaskGraphState(), { expectedRevision: 0, nodes: initialNodes }, options)
     if (!initial.ok) throw new Error(initial.error.code)
     const current = appendTaskGraphProposal(initial.state, { expectedRevision: 1, nodes: plan }, options)
     if (!current.ok) throw new Error(current.error.code)
     const requirements = resolveRootTaskVerificationRequirements({ verificationRequirements: rebuiltScoutContinuation.requirements })
     expect(evaluateTaskGraphObjectiveCoverage(requirements, initial.state.nodes, TASK_GRAPH_TEMPLATES, "fixture-root")).toEqual({ status: "covered" })
     expect(evaluateTaskGraphObjectiveCoverage(requirements, current.state.nodes, TASK_GRAPH_TEMPLATES, "fixture-root")).toEqual({ status: "covered" })
-    const singletonCount = resolveRootTaskVerificationRequirements({ verificationRequirements: repairContinuationRequirements })
-    expect(evaluateTaskGraphObjectiveCoverage(singletonCount, current.state.nodes, TASK_GRAPH_TEMPLATES, "fixture-root"))
-      .toEqual({ status: "incomplete", requirements: [{ id: "candidate-count", role: "scout", ...fourCandidates }] })
     const taskIds = new Map(current.state.nodes.map(node => [node.key, "task-" + node.key]))
     expect(taskGraphSnapshot(current.state, taskIds).nodes.at(-1)).toMatchObject({
       verificationDisposition: "typed", verification: newAnalyst.verification,
@@ -107,6 +108,45 @@ describe("protected fresh Scout continuation inputs", () => {
     expect(() => taskGraphSnapshot(wrongPlan.state, taskIds)).toThrow("task_graph_snapshot_verification_dependency_invalid")
     expect(appendTaskGraphProposal(initial.state, { expectedRevision: 0, nodes: plan }, options))
       .toMatchObject({ ok: false, error: { code: "revision_mismatch" } })
+  })
+
+  it("reproduces the ordinary plan denial for the unchanged Objective candidate count on a resumed Step", async () => {
+    const initial = appendTaskGraphProposal(createInitialTaskGraphState(), { expectedRevision: 0, nodes: initialNodes }, options)
+    if (!initial.ok) throw new Error(initial.error.code)
+    const rootTaskId = "fixture-root", userId = "fixture-owner", sessionId = "fixture-session", turnId = "fixture-turn"
+    const requirements = resolveRootTaskVerificationRequirements({ verificationRequirements: repairContinuationRequirements })
+    expect(evaluateTaskGraphObjectiveCoverage(requirements, initial.state.nodes, TASK_GRAPH_TEMPLATES, rootTaskId)).toEqual({ status: "covered" })
+    const previous = { ...initial.state, nodes: initial.state.nodes.map(node => ({
+      ...node, status: node.templateId === "scout" ? "completed" as const : "failed" as const,
+    })) }
+    const taskIds = new Map(previous.nodes.map(node => [node.key, "task-" + node.key]))
+    const parent = { budgetSnapshot: { subagentPolicy: { maxConcurrency: 2, maxDepth: 4, maxFanOut: 4, maxAttempts: 2 } } }
+    const provenance = { currentInputCheckpoint: { inputThroughSequence: 4n },
+      sourceInputCheckpointByNodeKey: new Map(previous.nodes.map(node => [node.key, { inputThroughSequence: 1n }])) }
+    const query = vi.fn(async () => ({ rows: [] }))
+    const client = { query } as unknown as Pick<PoolClient, "query">
+    const append = vi.fn<NonNullable<TaskGraphCommandPort["appendAndScheduleWithReconciliation"]>>(async input => {
+      const { state, created, readyTaskIds } = await createGraphTasks(client, input, parent, previous, taskIds, provenance)
+      return { status: "accepted", revision: state.revision, nodes: created, readyTaskIds }
+    })
+    const unexpectedCommand = () => Promise.reject(new Error("Expected the reconciliation planning entry"))
+    const tool = createTaskGraphPlanningTool({
+      commandPort: { appendAndSchedule: unexpectedCommand, readCurrent: unexpectedCommand, appendAndScheduleWithReconciliation: append },
+      templates: TASK_GRAPH_TEMPLATES, verificationRequirements: requirements, turnLeaseOwner: "resumed-worker", turnLeaseVersion: 2,
+      parentLeaseOwner: "resumed-worker", parentAttemptCount: () => 1,
+    })
+    const stepId = "steer-consuming-step", toolCallId = "fresh-plan"
+    await expect(tool.execute({
+      scope: { userId }, sessionId, turnId, stepId, toolCallId, rootTaskId, taskId: rootTaskId,
+      capabilities: ["canManageChildren"], remainingTurnSteps: 2, reportProgress: async () => undefined, signal: new AbortController().signal,
+    }, { expectedRevision: previous.revision, nodes: plan })).rejects.toMatchObject({
+      code: repairContinuationCandidateCountDenial.code, safeOutput: repairContinuationCandidateCountDenial,
+    })
+    expect(append).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ verificationRequirements: requirements }),
+      expect.objectContaining({ decision: "revise", expectedRevision: previous.revision, callId: toolCallId,
+        scope: expect.objectContaining({ userId, sessionId, turnId, rootTaskId, stepId }) }))
+    expect(query).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('FROM "agent_events"'),
+      [sessionId, turnId, "agent.objective.locations_accepted", userId])
   })
 
   it("searches the new role and selects only fresh group evidence", async () => {

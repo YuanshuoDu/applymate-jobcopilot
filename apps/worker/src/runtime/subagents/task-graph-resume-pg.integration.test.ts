@@ -67,8 +67,8 @@ import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest, verifyCompletedTask
 import { verifyCompletedScoutDependencies } from "./task-graph-pg-completed-dependency-verification.js"
 import {
   createRepairContinuationChildAdapter, deltaRepairContinuationNode, freshRepairContinuationNode, initialRepairContinuationNodes,
-  obsoleteRepairContinuationNode, readRepairContinuationFinalFacts, rebuiltScoutContinuation, repairContinuationCriterionId, repairContinuationJobIds,
-  repairContinuationLocations, repairContinuationObjective,
+  obsoleteRepairContinuationNode, readRepairContinuationFinalFacts, rebuiltScoutContinuation, repairContinuationCandidateCountDenial,
+  repairContinuationCriterionId, repairContinuationJobIds, repairContinuationLocations, repairContinuationObjective,
   repairContinuationProfile, repairContinuationRequirements, repairContinuationScoutCriterionIds, repairContinuationScoutKeys, repairContinuationSteer,
   type RepairContinuationChildKey, type RepairContinuationGroups,
 } from "./task-graph-analyst-repair-continuation.fixture.js"
@@ -24267,10 +24267,11 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     expectPassedVerificationReport(record(downstream?.result)?.taskGraphVerificationReport, "finding-count")
   }, 120_000)
 
-  async function runAnalystRepairContinuation(scoutMode: "retain" | "rebuild") {
+  async function runAnalystRepairContinuation(scoutMode: "retain" | "rebuild" | "rebuild-with-objective-count") {
     const database = pool!, value = fixture()
     coverageContinuationOwners.push(value)
-    const rebuildScouts = scoutMode === "rebuild"
+    const rebuildScouts = scoutMode !== "retain"
+    const rebuildWithObjectiveCount = scoutMode === "rebuild-with-objective-count"
     const initialNodes = rebuildScouts ? rebuiltScoutContinuation.initialNodes : initialRepairContinuationNodes
     const currentScoutKeys = rebuildScouts ? rebuiltScoutContinuation.scoutKeys : repairContinuationScoutKeys
     const currentAnalyst = rebuildScouts ? rebuiltScoutContinuation.newAnalyst : freshRepairContinuationNode
@@ -24292,7 +24293,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         return await start.commands.start({ sessionId: value.sessionId, userId: value.userId, source: "user",
           clientMessageId: "coverage-continuation-start:" + value.suffix, objective: repairContinuationObjective,
           content: [{ type: "text", text: repairContinuationObjective }],
-          verificationRequirements: rebuildScouts ? rebuiltScoutContinuation.requirements : repairContinuationRequirements })
+          verificationRequirements: scoutMode === "rebuild" ? rebuiltScoutContinuation.requirements : repairContinuationRequirements })
       } finally { await start.prisma.$disconnect() }
     })()
     expect(started.disposition).toBe("started")
@@ -24318,10 +24319,24 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const commandPort = createPgTaskGraphCommandPort(database)
     const append = commandPort.appendAndScheduleWithReconciliation
     if (!append) throw new Error("Coverage continuation requires the canonical reconciliation plan port")
+    let rejectedCandidateCountStepId: string | undefined
     const observePlan: NonNullable<TaskGraphCommandPort["appendAndScheduleWithReconciliation"]> = async (input, operation) => {
       const current = input.proposal.nodes.find(node => node.key === "fresh-analysis")
       if (current?.key === "fresh-analysis" && input.scope.rootTaskId === rootId
         && input.scope.userId === value.userId && input.scope.sessionId === value.sessionId && input.scope.turnId === value.turnId) {
+        if (rebuildWithObjectiveCount && operation.callId === callId("fresh-plan")) {
+          expect(input.verificationRequirements).toEqual(resolveRootTaskVerificationRequirements({
+            verificationRequirements: repairContinuationRequirements,
+          }))
+          try { return await append(input, operation) } catch (error) {
+            const failure = record(error)
+            if (failure?.code === repairContinuationCandidateCountDenial.code
+              && isDeepStrictEqual(failure.requirements, repairContinuationCandidateCountDenial.requirements)) {
+              rejectedCandidateCountStepId = input.scope.stepId
+            }
+            throw error
+          }
+        }
         if (rebuildScouts) {
           // A proposal cannot use the committed Step's operation to authorize a different graph revision.
           const differentGraph = { ...input.proposal, expectedRevision: input.proposal.expectedRevision + 1 }
@@ -24453,12 +24468,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           return runtime.execute(input)
         },
       })
-    const runToSuspendedWait = async (runtime: Awaited<ReturnType<typeof makeRuntime>>, ownerId: string) => {
-      const result = await runOwnedTurn(runtime, ownerId)
+    const suspendedWaitId = (result: Awaited<ReturnType<typeof runOwnedTurn>>) => {
       expect(result).toMatchObject({ status: "waiting_for_dependency", waitId: expect.any(String) })
       if (!("waitId" in result) || !result.waitId) throw new Error("Coverage witness Root did not durably suspend")
       return result.waitId
     }
+    const runToSuspendedWait = async (runtime: Awaited<ReturnType<typeof makeRuntime>>, ownerId: string) =>
+      suspendedWaitId(await runOwnedTurn(runtime, ownerId))
     const childExecutor = createProductionChildExecutor({ pool: database, authorizeUsage: authorizeUnreservedUsage,
       modelRuntimeFactory: ({ task }) => {
         const entry = [...taskIds].find(([, id]) => id === task.id)
@@ -24635,16 +24651,16 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const nextWorkerId = value.ownerId + "-resumed"
     const afterSteer = await makeRuntime(nextWorkerId)
     try {
-      freshWaitId = await runToSuspendedWait(afterSteer, nextWorkerId)
-      const freshAdmission = await readPlanInput("fresh-analysis")
-      expect(freshAdmission).toMatchObject({ cursor: accepted.sequence, inputIds: [accepted.inputId] })
+      const resumed = await runOwnedTurn(afterSteer, nextWorkerId)
+      if (!rejectedCandidateCountStepId) freshWaitId = suspendedWaitId(resumed)
       const { rows: consumedSteer } = await database.query<{ status: string; cursor: string; inputIds: unknown }>(
         `SELECT input."status", step."inputThroughSequence"::text AS "cursor", step."consumedInputIds" AS "inputIds" FROM "agent_inputs" AS input
          JOIN "agent_steps" AS step ON step."id" = input."consumedByStepId" AND step."sessionId" = input."sessionId"
            AND step."turnId" = input."targetTurnId" AND step."taskId" = $5 AND step."attempt" = 1
-         WHERE input."id" = $1 AND input."sessionId" = $2 AND input."targetTurnId" = $3 AND input."userId" = $4 AND input."delivery" = 'steer'`,
-        [accepted.inputId, value.sessionId, value.turnId, value.userId, rootId])
-      expect(consumedSteer).toEqual([{ status: "consumed", cursor: accepted.sequence, inputIds: [accepted.inputId] }])
+         WHERE input."id" = $1 AND input."sessionId" = $2 AND input."targetTurnId" = $3 AND input."userId" = $4 AND input."delivery" = 'steer'
+           AND ($6::text IS NULL OR step."id" = $6::text)`,
+        [accepted.inputId, value.sessionId, value.turnId, value.userId, rootId, rejectedCandidateCountStepId ?? null])
+      const expectedConsumedSteer = [{ status: "consumed", cursor: accepted.sequence, inputIds: [accepted.inputId] }]
       if (rebuildScouts) {
         const { rows } = await database.query<{ locationsAccepted: boolean }>(
           `SELECT EXISTS (SELECT 1 FROM "agent_events" AS event JOIN "agent_turns" AS turn
@@ -24653,6 +24669,17 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
                AND turn."rootTaskId" = $3 AND turn."userId" = $4 AND event."type" = 'agent.objective.locations_accepted') AS "locationsAccepted"`,
           [value.sessionId, value.turnId, rootId, value.userId])
         expect(rows).toEqual([{ locationsAccepted: false }])
+      }
+      if (rejectedCandidateCountStepId) {
+        if (!isDeepStrictEqual(consumedSteer, expectedConsumedSteer)) {
+          throw new Error("Candidate-count denial could not be tied to the Step that consumed the steer")
+        }
+        throw new Error("task_graph_objective_coverage_incomplete: candidate-count after the same Step consumed a non-location steer")
+      }
+      expect(consumedSteer).toEqual(expectedConsumedSteer)
+      const freshAdmission = await readPlanInput("fresh-analysis")
+      expect(freshAdmission).toMatchObject({ cursor: accepted.sequence, inputIds: [accepted.inputId] })
+      if (rebuildScouts) {
         for (const key of currentScoutKeys) {
           expect(await readPlanInput(key)).toEqual(freshAdmission)
           expect(await finish(key)).toBe("completed")
@@ -24747,6 +24774,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
 
   it("rebuilds both Scout groups and completes the same repaired Objective after a non-location steer",
     () => runAnalystRepairContinuation("rebuild"), 120_000)
+
+  it("rebuilds both Scout groups after a non-location steer while keeping the Objective candidate count",
+    () => runAnalystRepairContinuation("rebuild-with-objective-count"), 120_000)
 
   it.each(["verified union", "empty Analyst proof", "prior-attempt callId orphan event",
     "current-attempt receipt", "post-precheck source and graph mutation"] as const)("revalidates multi-Scout proofs through a durable Analyst wait (%s)", async scenario => {
