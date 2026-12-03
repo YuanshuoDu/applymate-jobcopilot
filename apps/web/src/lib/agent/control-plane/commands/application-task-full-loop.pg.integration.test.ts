@@ -376,7 +376,8 @@ function parkedSettledWakeProcessingDiagnostic(lines: readonly string[] | undefi
 }
 
 function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker"
-  | "workbench-submit-recovery-publisher" | "parked-settled-fill-worker" | "reviewed-multipart-original-worker",
+  | "workbench-submit-recovery-publisher" | "parked-settled-fill-worker" | "reviewed-multipart-original-worker"
+  | "reviewed-terminal-only-pre-intent-worker",
   reviewedWitness: "pre-intent" | "post-intent" | "submit-recovery" | "parked-settled" = "pre-intent",
   recoveryPublisher?: { ownerId: string; pgUrl: string },
   parkedRoles?: { workerPgUrl: string; nominationPgUrl: string },
@@ -414,6 +415,7 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
         APPLICATION_TASK_FULL_LOOP_USER_ID: reviewedWitness === "parked-settled" || mode === "parked-settled-fill-worker" ? parkedSettledCandidate.userId
           : reviewedWitness === "submit-recovery" ? submitRecoveryCandidate.userId
           : mode === "reviewed-submit-worker" || mode === "reviewed-multipart-original-worker" ? multipartCandidate.userId
+          : mode === "reviewed-terminal-only-pre-intent-worker" ? preIntentCandidate.userId
           : mode === "reviewed-pre-intent-worker"
             ? (reviewedWitness === "post-intent" ? postIntentCandidate : preIntentCandidate).userId : ids.user,
       } : {}),
@@ -2787,7 +2789,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       testDb.agentSession.findFirstOrThrow({ where: { id: sessionId, userId }, select: { status: true } }),
       testDb.applicationTask.findFirstOrThrow({ where: { id: applicationTaskId, userId, sessionId, jobId,
         fillTurnId, fillTurnSessionId: sessionId, fillTurnUserId: userId }, select: { status: true, checkpoint: true, workerTaskId: true, question: true } }),
-      testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" } }),
+      testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: { in: ["application.submit.dispatch", "application.submit.enqueue-handoff.v1"] } } }),
       testDb.applicationTaskEvent.count({ where: { taskId: applicationTaskId, type: "submission_queued" } }),
       testDb.submissionAttempt.count({ where: { OR: [{ receiptId: approvalId }, { userId, jobId }] } }),
       submitQueueJobs(),
@@ -2843,7 +2845,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     })
     expect(turn.status === "completed", "original Fill terminal status").toBe(true)
     expect(turn.rootTaskId === rootTaskId, "original Fill Root").toBe(true)
-    expect(turn.leaseVersion).toBeGreaterThan(pendingLeaseVersion)
+    if (order === "pre_intent") expect(turn.leaseVersion).toBe(pendingLeaseVersion + 1)
+    else expect(turn.leaseVersion).toBeGreaterThan(pendingLeaseVersion)
     expect({ leased: turn.leaseOwnerId !== null || turn.leaseExpiresAt !== null, error: diagnosticMachineErrorCode(turn.error) })
       .toEqual({ leased: false, error: null })
 
@@ -2904,6 +2907,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const wakeOutbox = await testDb.agentOutbox.findFirstOrThrow({ where: { aggregateId: sessionId, topic: "agent.turn.wakeup",
       idempotencyKey: "agent-event:" + wake!.id }, select: { publishedAt: true, lastError: true } })
     expect(wakeOutbox).toEqual({ publishedAt: expect.any(Date), lastError: null })
+    if (order === "pre_intent") {
+      const dispatch = await testDb.agentOutbox.findFirstOrThrow({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch",
+        idempotencyKey: "turn-dispatch:" + fillTurnId }, select: { payload: true, publishedAt: true, lastError: true } })
+      expect(dispatch.publishedAt).toBeInstanceOf(Date)
+      expect(dispatch.lastError).toBeNull()
+      expect(isDeepStrictEqual(dispatch.payload, { sessionId, turnId: fillTurnId, ownerId: "wakeup:" + wake!.id }),
+        "original Turn dispatch binds the same approval wake").toBe(true)
+    }
 
     const events = await testDb.agentEvent.findMany({ where: { ...scope, OR: [
       { correlationId: step.id, type: { in: ["step.started", "step.completed"] } },
@@ -3009,7 +3020,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const submitGate = new Promise<void>(resolve => { release = resolve })
     try {
       submissionBaseline = await requestFixtureStats()
-      const reviewedWorker = spawnFixture("reviewed-pre-intent-worker")
+      const reviewedWorker = spawnFixture("reviewed-terminal-only-pre-intent-worker")
       preIntentWorker = reviewedWorker
       worker = reviewedWorker
       await waitLine(reviewedWorker, "WORKER_READY", 90_000)
@@ -3034,6 +3045,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       "original filler completed and released its lease").toBe(true)
       expect(before.steps.length).toBeGreaterThan(0)
       const browserBefore = await requestFixtureStats()
+      const wakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, rootTaskId, fillerTaskId,
+        fillerAttemptCount, priorLeaseVersion: pending.leaseVersion }
+      const commands = reviewedWorker.stdin
+      if (!commands) throw new Error("reviewed_pre_intent_worker_command_unavailable")
+      commands.write(`arm-reviewed-pre-intent-wake ${JSON.stringify({ ...wakeScope, userId: postIntentCandidate.userId })}\n`)
+      await waitLine(reviewedWorker, "REVIEWED_PRE_INTENT_WAKE_REJECTED")
+      commands.write(`arm-reviewed-pre-intent-wake ${JSON.stringify(wakeScope)}\n`)
+      await waitLine(reviewedWorker, "REVIEWED_PRE_INTENT_WAKE_ARMED")
 
       const [autoApply, { GET }, { POST }] = await Promise.all([
         import("@/lib/auto-apply"),
