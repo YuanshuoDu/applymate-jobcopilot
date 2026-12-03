@@ -9,6 +9,7 @@ import { protocolScope } from "../approval/types.js"
 import type { CanonicalApprovedApplicationSubmitResumeProof } from "../canonical-approved-application-submit-resume-proof.js"
 import { hashArtifactContent } from "../subagents/artifact-adapters.js"
 import { APPLICATION_FILLER_TEMPLATE_ID } from "../subagents/role-policy.js"
+import { parseWakeup, type ApplicationFillTerminalOnlyDispatch } from "../wakeup/types.js"
 import { claimApprovedFillTerminalLease, getApprovedFillTerminalClaim } from "./approved-fill-terminal-claim.js"
 import type { LeasePool, TurnJobPayload, TurnLease } from "./lease.js"
 
@@ -42,6 +43,14 @@ const wake = { ...route, id: "event-wake", taskId: null, sequence: "11", type: "
   correlationId: payload.turnId, causationId: resolved.id, idempotencyKey: `${resolved.idempotencyKey}:wakeup`, payload: approved }
 const resumed = { ...route, id: "event-resumed", taskId: null, sequence: "12", type: "turn.resumed", actor: "system",
   correlationId: payload.turnId, causationId: wake.id, idempotencyKey: `agent-wakeup:${wake.id}:resumed`, payload: { ...wait, resumedFromEventId: wake.id } }
+const { id: wakeId, ...wakeFields } = wake
+const wakeEnvelope = { eventId: wakeId, ...wakeFields }
+const terminalOnly: ApplicationFillTerminalOnlyDispatch = {
+  scope: { userId: proof.userId, sessionId: proof.sessionId, fillTurnId: proof.turnId, rootTaskId: proof.rootTaskId,
+    applicationTaskId: proof.applicationTaskId, jobId: proof.jobId, approvalId: proof.approvalId, fillerTaskId: proof.fillerTaskId,
+    fillerAttemptCount: proof.fillerAttemptCount, priorLeaseVersion: 3 },
+  payload: parseWakeup(wakeEnvelope)!, outboxId: "wake-outbox", constraintHash: proof.approvalScopeHash, generation: 6,
+}
 
 type Row = Record<string, unknown>
 const stopKey = `agent-task-graph-stop:${payload.sessionId}:${payload.turnId}`
@@ -56,6 +65,9 @@ function fixture(options: {
   events?: readonly Row[]
   dispatch?: Row
   dispatchAckFenced?: boolean
+  terminalOnlyWakeRows?: readonly Row[]
+  terminalOnlyAttempt?: boolean
+  terminalOnlyHandoff?: boolean
   proofRows?: ReadonlyArray<readonly [string, readonly Row[]]>
   stopIntent?: boolean
   verificationXid?: string
@@ -89,6 +101,10 @@ function fixture(options: {
     if (storedProof) return { rows: storedProof[1] }
     if (sql.includes('FROM "sub_agent_tasks"')) return { rows: options.scopeDenied === "root" ? [] : [{ id: proof.rootTaskId }] }
     if (sql.includes('FROM "agent_events"')) return { rows: options.events ?? [resolved, wake, resumed] }
+    if (sql.startsWith('SELECT "payload" FROM "agent_outbox"')) return { rows: options.terminalOnlyWakeRows ?? [{ payload: wakeEnvelope }] }
+    if (sql.startsWith('SELECT "id" FROM "agent_outbox"') && String(args?.[1]).startsWith("application.submit.enqueue-handoff.v1:"))
+      return { rows: options.terminalOnlyHandoff ? [{ id: args?.[0] }] : [] }
+    if (sql.includes('FROM "submission_attempt"')) return { rows: options.terminalOnlyAttempt ? [{ id: "attempt" }] : [] }
     if (sql.includes('FROM "agent_outbox" AS dispatch')) return { rows: options.scopeDenied === "dispatch" ? [] : [options.dispatch ?? dispatch] }
     if (sql.startsWith('UPDATE "agent_outbox"')) return options.dispatchAckFenced
       ? { rows: [], rowCount: 0 } : { rows: [{ id: (options.dispatch ?? dispatch).id }], rowCount: 1 }
@@ -189,6 +205,43 @@ describe("approved Fill terminal claim", () => {
     readProof.mockReset().mockResolvedValue(proof)
     loadGraph.mockReset()
     readReviewedArtifact.mockReset()
+  })
+
+  it("rechecks the exact acknowledged private wake, generation and original pre-intent scope before granting completion", async () => {
+    const test = fixture()
+    const lease = await claimApprovedFillTerminalLease({ ...test.input, terminalOnly })
+    expect(lease).toMatchObject({ turnId: payload.turnId, leaseVersion: 4, ownerId: payload.ownerId })
+    expect(getApprovedFillTerminalClaim(lease!)).toMatchObject({ approvalId: proof.approvalId, state: "form_filled" })
+    expect(test.query.mock.calls).toContainEqual([expect.stringContaining('"publishedAt" IS NOT NULL AND "lastError" IS NULL'),
+      [terminalOnly.outboxId, "agent.turn.wakeup", payload.sessionId, `agent-event:${wake.id}`]])
+    expect(test.query.mock.calls.at(-1)).toEqual(["COMMIT"])
+  })
+
+  it.each([
+    { terminalOnlyWakeRows: [] }, { terminalOnlyWakeRows: [{ payload: { ...wakeEnvelope, eventId: "different-wake" } }] },
+    { terminalOnlyAttempt: true }, { terminalOnlyHandoff: true },
+  ])("rolls back when the private ACK or absence of reservation can no longer be proved %#", async options => {
+    const test = fixture(options)
+    await expect(claimApprovedFillTerminalLease({ ...test.input, terminalOnly })).resolves.toBeNull()
+    expectRollback(test)
+    expect(test.query.mock.calls.some(([sql]) => sql.startsWith('UPDATE "agent_outbox"'))).toBe(false)
+  })
+
+  it("declines a different dispatch generation or owner before checking the approved phase and nominated lease", async () => {
+    const test = fixture()
+    await expect(claimApprovedFillTerminalLease({ ...test.input, terminalOnly: { ...terminalOnly, generation: 7 } })).resolves.toBeNull()
+    await expect(claimApprovedFillTerminalLease({ ...test.input, payload: { ...payload, ownerId: "recovery:another-dispatch" },
+      terminalOnly })).resolves.toBeNull()
+    expect(test.connect).not.toHaveBeenCalled()
+    readProof.mockResolvedValueOnce({ ...proof, state: "submission_authorized", workerTaskId: "submission", outboxId: "submit-outbox" })
+    const advanced = fixture()
+    await expect(claimApprovedFillTerminalLease({ ...advanced.input, terminalOnly })).resolves.toBeNull()
+    expectRollback(advanced)
+    const differentLease = fixture()
+    await expect(claimApprovedFillTerminalLease({ ...differentLease.input, terminalOnly: {
+      ...terminalOnly, scope: { ...terminalOnly.scope, priorLeaseVersion: 2 },
+    } })).resolves.toBeNull()
+    expectRollback(differentLease)
   })
 
   it.each([{ label: "unacknowledged", row: dispatch }, { label: "acknowledged", row: { ...dispatch, publishedAt: now, attemptCount: 7 } }])

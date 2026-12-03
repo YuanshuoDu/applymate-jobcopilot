@@ -4,9 +4,19 @@ export const AGENT_TURN_WAKEUP_TOPIC = "agent.turn.wakeup"
 export const SETTLED_FILL_WAKE_HOLD_MODE: unique symbol = Symbol("settled-fill-wakeup-hold")
 declare const settledFillWakeOwnersBrand: unique symbol
 export type SettledFillWakeOwners = Readonly<{ [settledFillWakeOwnersBrand]: true }>
+declare const applicationFillTerminalOnlyWakeBrand: unique symbol
+export type ApplicationFillTerminalOnlyWake = Readonly<{ [applicationFillTerminalOnlyWakeBrand]: true }>
+export type ApplicationFillTerminalOnlyScope = Readonly<{
+  userId: string; sessionId: string; fillTurnId: string; rootTaskId: string; applicationTaskId: string
+  jobId: string; approvalId: string; fillerTaskId: string; fillerAttemptCount: number; priorLeaseVersion: number
+}>
+export type ApplicationFillTerminalOnlyDispatch = Readonly<{
+  scope: ApplicationFillTerminalOnlyScope; payload: AgentTurnWakeupPayload; outboxId: string; constraintHash: string; generation: number
+}>
 export type WakeupConsumerOptions = Readonly<{
   settledFillWakeHold?: typeof SETTLED_FILL_WAKE_HOLD_MODE
   settledFillWakeOwners?: SettledFillWakeOwners
+  applicationFillTerminalOnlyWake?: ApplicationFillTerminalOnlyWake
 }>
 
 export type WaitKind = "approval" | "question"

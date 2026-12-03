@@ -3,6 +3,11 @@ import type pg from "pg"
 
 const holdControl = vi.hoisted(() => ({ holdIds: [] as string[], errorIds: [] as string[] }))
 const wakeDisposition = vi.hoisted(() => ({ protectedEventIds: [] as string[], defer: vi.fn() }))
+const runTerminalOnlyWake = vi.hoisted(() => vi.fn())
+vi.mock("./application-fill-terminal-only-wake.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./application-fill-terminal-only-wake.js")>(),
+  runApplicationFillTerminalOnlyWake: runTerminalOnlyWake,
+}))
 vi.mock("./settled-fill-wake-transaction.js", async () => {
   const actual = await vi.importActual<typeof import("./settled-fill-wake-transaction.js")>("./settled-fill-wake-transaction.js")
   return {
@@ -72,6 +77,7 @@ vi.mock("./reviewed-fill-wake-disposition.js", async () => {
 })
 
 import { drainAgentWakeups, resumeAgentTurn, startAgentWakeupConsumer } from "./consumer.js"
+import { prepareApplicationFillTerminalOnlyWake } from "./application-fill-terminal-only-wake.js"
 import { reviewedFillDependencyWaitReceipt } from "../../queue/settled-approved-fill-dependency-park.js"
 import { rootTaskStatusFromTurnResult } from "../subagents/root-task-status.js"
 import { createSettledFillWakeupOptions } from "./settled-fill-hold.js"
@@ -206,7 +212,7 @@ function fakePool(options: FakeOptions = {}) {
       }
       if (sql === "COMMIT") {
         transactionSnapshot = null
-        return { rows: [], rowCount: 0 }
+        return { command: "COMMIT", rows: [], rowCount: 0 }
       }
       if (sql === "ROLLBACK") {
         if (transactionSnapshot) {
@@ -961,5 +967,32 @@ describe("Agent wakeup consumer", () => {
     expect(fake.outboxUpdates).toEqual([{ id: "rejected_submit", lastError: null }])
     expect(fake.turn).toMatchObject({ status: "queued" })
     expect(fake.dispatchRows()).toHaveLength(1)
+  })
+})
+
+describe("private pre-intent Fill wake intake", () => {
+  it("rolls back a failed private wake before ordinary dispatch or acknowledgement", async () => {
+    const wake = settledSubmitEnvelope()
+    const payload: AgentTurnWakeupPayload = { eventId: wake.eventId, sessionId: wake.sessionId, turnId: wake.turnId,
+      itemId: wake.itemId, waitKind: "approval", status: "approved", waitId: wake.payload.waitId,
+      toolCallId: wake.payload.toolCallId, nextTurnRevision: wake.payload.nextTurnRevision }
+    const fake = fakePool({ payload, rows: [{ id: "private_wake", aggregateId: wake.sessionId, payload: wake }] })
+    const prepared = prepareApplicationFillTerminalOnlyWake(fake.pool, "user_1")
+    expect(prepared.nominate({ userId: "user_1", sessionId: wake.sessionId, fillTurnId: wake.turnId, rootTaskId: "root_1",
+      applicationTaskId: "application_1", jobId: "job_1", approvalId: payload.waitId, fillerTaskId: "filler",
+      fillerAttemptCount: 1, priorLeaseVersion: 1 })).toBe(true)
+    runTerminalOnlyWake.mockImplementationOnce(async (client: pg.PoolClient) => {
+      await client.query(`UPDATE "agent_turns" SET "status" = 'queued'`)
+      throw new Error("private wake lost its dispatch proof")
+    })
+    await expect(drainAgentWakeups(fake.pool, 1, { applicationFillTerminalOnlyWake: prepared.capability })).resolves.toBe(0)
+    expect(runTerminalOnlyWake).toHaveBeenCalledWith(fake.client, fake.pool, prepared.capability,
+      expect.objectContaining({ id: "private_wake" }))
+    expect(fake.turn?.status).toBe("waiting_for_approval")
+    expect(fake.dispatchRows()).toEqual([])
+    expect(fake.rows.get("private_wake")?.publishedAt).toBeNull()
+    expect(fake.outboxUpdates).toEqual([{ id: "private_wake", lastError: "processing_error" }])
+    expect(fake.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true)
+    expect(fake.calls.some(([sql]) => sql.includes('WHERE "id" = $1 AND "topic" = $2 FOR UPDATE'))).toBe(false)
   })
 })
