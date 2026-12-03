@@ -8,6 +8,7 @@ import type { AgendaSupersession } from "./turn-committed-agenda-supersession.js
 import { lockRootAgendaAdmission, readRootAgendaTail } from "./turn-execution-agenda-supersession.js"
 import { hasExactConsumedStepInputs, parsePreAgendaStep, preAgendaProfileKey, readBoundAgendaSteer, readPreAgendaSuccessor,
   type PreAgendaScope } from "./turn-pre-agenda-resume.js"
+import { diagnosePreAgendaStartFailure, PRE_AGENDA_START_DIAGNOSTICS } from "./turn-pre-agenda-start-diagnostic.js"
 import { TurnEngineError, type TurnEngineEventInput } from "./turn-engine-types.js"
 import { TurnLeaseError } from "./lease.js"
 
@@ -38,6 +39,7 @@ export const FRESH_OBJECTIVE_ADMISSION_OBSERVATIONS = [
   "agenda_causation_mismatch", "step_start_read_failed", "step_start_receipt_mismatch", "model_start_profile_mismatch",
   "consumed_input_read_failed", "consumed_input_binding_mismatch", "steer_read_failed", "steer_conflict",
   "active_work_read_failed", "active_work_conflict", "admitted_first_step", "admitted_later_step", "steer_supersession",
+  ...PRE_AGENDA_START_DIAGNOSTICS,
 ] as const
 export type FreshObjectiveAdmissionObservation = typeof FRESH_OBJECTIVE_ADMISSION_OBSERVATIONS[number]
 export type FreshObjectiveAdmissionObserver = (observation: FreshObjectiveAdmissionObservation) => void
@@ -125,7 +127,23 @@ export async function admitFreshObjectiveAgendaModelStart(client: Client, proof:
   let start: Awaited<ReturnType<typeof readPreAgendaSuccessor>>
   try { start = await readPreAgendaSuccessor(client, owner, prior ?? undefined, step, 0n, agenda.eventId) }
   catch (error: unknown) { observe(observer, "step_start_read_failed"); throw error }
-  if (!start || start.eventId !== agenda.startEventId || start.sequence >= agenda.sequence) return reject(observer, "step_start_receipt_mismatch")
+  if (!start) {
+    if (observer) {
+      try {
+        for (const diagnostic of await diagnosePreAgendaStartFailure({ client, owner, previous: prior ?? undefined,
+          latest: step, closed: 0n, committedAgendaId: agenda.eventId })) observe(observer, diagnostic)
+      } catch { observe(observer, "step_start_diag_unavailable") }
+    }
+    return reject(observer, "step_start_receipt_mismatch")
+  }
+  if (start.eventId !== agenda.startEventId) {
+    observe(observer, "step_start_diag_agenda_linkage")
+    return reject(observer, "step_start_receipt_mismatch")
+  }
+  if (start.sequence >= agenda.sequence) {
+    observe(observer, "step_start_diag_agenda_order")
+    return reject(observer, "step_start_receipt_mismatch")
+  }
   const model = object(event.payload)
   if (start.profileKey !== data.profileKey || Object.keys(model).sort().join(",") !== "model,provider,taskId" || model.taskId !== owner.rootTaskId
     || model.provider !== data.provider || model.model !== data.model) return reject(observer, "model_start_profile_mismatch")
