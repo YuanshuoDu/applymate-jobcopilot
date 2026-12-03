@@ -2,6 +2,7 @@ import { TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
 import { parseArtifactReference, type ArtifactVersionReference } from "./role-results.js"
 import type { TaskGraphFinalSummaryBinding, TaskGraphFinalSummaryMember } from "./task-graph-final-summary-binding.js"
 import type { TaskGraphFinalSummary } from "./task-graph-final-summary.js"
+import { validTaskGraphTerminalAnalystHistory } from "./task-graph-terminal-analyst-replacement.js"
 
 const MAX_NODES = TASK_GRAPH_LIMITS.maxPersistedNodes
 const MAX_ROWS = MAX_NODES * 102
@@ -27,14 +28,17 @@ export function validateTaskGraphFollowUpBinding(value: unknown): TaskGraphFollo
     let hasHistorical = false, hasBusiness = false
     for (let index = 0; index < members.length; index++) {
       const member = record(members[index])
-      const memberKeys = member?.kind === "retired"
+      const historicalRepair = member && Object.hasOwn(member, "historicalRepair")
+      const memberKeys = historicalRepair ? "historicalRepair,kind,nodeIndex,nodeKey,role,taskId,taskStatus,taskType,templateId" : member?.kind === "retired"
         ? "kind,nodeIndex,nodeKey,retirement,role,taskId,taskStatus,taskType,templateId"
         : "kind,nodeIndex,nodeKey,role,taskId,taskStatus,taskType,templateId"
       if (!member || !exact(member, memberKeys) || member.nodeIndex !== index
         || !boundedText(member.nodeKey, TASK_GRAPH_LIMITS.maxKeyLength) || !boundedText(member.templateId, TASK_GRAPH_LIMITS.maxTemplateIdLength)
         || !id(member.taskId, 80) || !text(member.role, 64) || !text(member.taskType, 128)
         || !TASK_STATES.includes(member.taskStatus as typeof TASK_STATES[number])
-        || !validMemberKind(member)
+        || !(historicalRepair ? validTaskGraphTerminalAnalystHistory({
+          rootTaskId: binding.rootTaskId, graphItemId: binding.graphItemId, graphRevision: binding.graphRevision, members,
+        }, member) : validMemberKind(member))
         || byId.has(member.taskId) || nodeKeys.has(member.nodeKey)) return null
       byId.set(member.taskId as string, member as unknown as TaskGraphFinalSummaryMember)
       nodeKeys.add(member.nodeKey as string)

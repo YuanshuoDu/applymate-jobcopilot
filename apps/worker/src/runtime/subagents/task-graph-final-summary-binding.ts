@@ -10,6 +10,7 @@ import { hasSelectedJobBatchMembers, readBoundSelectedJobBatchFinalOutcome } fro
 import type { SelectedJobBatchFinalOutcome } from "./selected-job-batch-final-outcome.js"
 import { buildFinalExecutionFailureOutcomes, readFinalExecutionFailureOutcomes } from "./task-graph-final-failure-outcomes.js"
 import type { TaskGraphExecutionFailureCategory } from "./task-graph-failure-category.js"
+import { taskGraphTerminalAnalystReplacement, type TaskGraphTerminalAnalystReplacement } from "./task-graph-terminal-analyst-replacement.js"
 
 export const TASK_GRAPH_FINAL_SUMMARY_BINDING: unique symbol = Symbol("task_graph_final_summary_binding")
 
@@ -32,6 +33,7 @@ export type TaskGraphRetiredScoutProof = Readonly<{
 }>
 export type TaskGraphFinalSummaryMember = TaskGraphFinalSummaryMemberBase & (
   | Readonly<{ kind: "business" | "internal_control" | "historical" }>
+  | Readonly<{ kind: "historical"; historicalRepair: TaskGraphTerminalAnalystReplacement }>
   | Readonly<{ kind: "retired"; retirement: Omit<TaskGraphRetiredScoutProof, "nodeKey" | "taskId"> }>
 )
 type CurrentTaskGraphFinalSummaryMember = TaskGraphFinalSummaryMemberBase & Readonly<{ kind: "business" | "internal_control" }>
@@ -59,6 +61,9 @@ export function buildTaskGraphFinalSummaryBinding(
   const resolvedRepairTaskIds = thirdArgumentIsRetirementMap ? undefined : resolvedRepairTaskIdsOrRetiredScouts as ReadonlySet<string> | undefined
   const retirementSelection = thirdArgumentIsRetirementMap ? resolvedRepairTaskIdsOrRetiredScouts : retiredScouts
   const selectedHistory = selectedIndices(historicalNodeIndices)
+  const replacement = taskGraphTerminalAnalystReplacement(loaded)
+  if (replacement && (!selectedHistory.includes(replacement.original.nodeIndex) || !selectedHistory.includes(replacement.repair.nodeIndex)
+    || selectedHistory.includes(replacement.replacement.nodeIndex))) throw new Error("task_graph_final_summary_historical_selection_invalid")
   const selectedRetirements = selectedRetiredScouts(retirementSelection)
   if (!loaded.item) {
     if (selectedHistory.length > 0) throw new Error("task_graph_final_summary_historical_selection_invalid")
@@ -99,14 +104,16 @@ export function buildTaskGraphFinalSummaryBinding(
   for (const nodeIndex of selectedHistory) {
     const member = members[nodeIndex]
     const task = member && loaded.tasks.get(member.taskId)
-    if (!member || !task || !isHistoricalScoutAnalyst(member, task)) {
+    if (!member || !task || nodeIndex !== replacement?.original.nodeIndex && !isHistoricalScoutAnalyst(member, task)) {
       throw new Error("task_graph_final_summary_historical_selection_invalid")
     }
   }
   if (selectedRetirements.some(proof => selectedHistory.includes(members.find(member => member.nodeKey === proof.nodeKey)?.nodeIndex ?? -1))) {
     throw new Error("task_graph_final_summary_retired_selection_invalid")
   }
-  const boundMembers = members.map(member => selectedHistory.includes(member.nodeIndex) ? { ...member, kind: "historical" as const } : member)
+  const boundMembers = members.map(member => member.nodeIndex === replacement?.original.nodeIndex
+    ? { ...member, kind: "historical" as const, historicalRepair: replacement }
+    : selectedHistory.includes(member.nodeIndex) ? { ...member, kind: "historical" as const } : member)
   if (selectedHistory.length > 0 && !boundMembers.some(member => member.kind === "business")) {
     throw new Error("task_graph_final_summary_historical_selection_invalid")
   }

@@ -3,11 +3,14 @@ import {
   parseTaskGraphSnapshot,
   projectPlanLedger,
   projectTaskGraphVerificationSummary,
+  taskGraphFinalAnalystReplacementFactsInput,
+  taskGraphFinalAnalystReplacementProofInput,
   type TaskGraphVerificationDisplayNode,
 } from '@jobcopilot/agent-protocol'
 
 import {
   parseFinalTaskGraphSourceManifest,
+  parseFinalTaskGraphAnalystReplacementProof,
   TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2,
   TASK_GRAPH_SOURCES_SCHEMA_VERSION_V3, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4,
   TASK_GRAPH_SOURCE_ROLES,
@@ -105,12 +108,22 @@ export function projectFinalTaskGraphSourceDetail(input: {
   }
 
   if (!isCanonicalTaskGraphSourceManifest(input.finalItemId, manifest)) return null
+  const replacement = parseFinalTaskGraphAnalystReplacementProof(content?.taskGraphSources)
+  if (replacement) {
+    const { proof, ...positions } = replacement
+    const facts = taskGraphFinalAnalystReplacementFactsInput(finalItem.taskId, graph.content, rows, positions)
+    const preimage = facts && taskGraphFinalAnalystReplacementProofInput({ finalItemId: input.finalItemId, graphRevision: manifest.graphRevision,
+      rootTaskId: finalItem.taskId, userId: input.userId, sessionId: input.sessionId, turnId: finalItem.turnId,
+      positions, factsDigest: createHash('sha256').update(facts).digest('hex') })
+    if (!preimage || createHash('sha256').update(preimage).digest('hex') !== proof) return null
+  }
   const historicalNodeIndices = manifest.schemaVersion === TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2
     || manifest.schemaVersion === TASK_GRAPH_SOURCES_SCHEMA_VERSION_V3 || manifest.schemaVersion === TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4
     ? new Set(manifest.historicalNodeIndices) : new Set<number>()
   for (const nodeIndex of historicalNodeIndices) {
     const historicalNode = snapshot.nodes[nodeIndex]
     const historicalTask = historicalNode && taskById.get(historicalNode.taskId)
+    if (nodeIndex === replacement?.originalNodeIndex && historicalTask?.status === 'failed') continue
     if (!historicalNode || !historicalTask || historicalTask.status !== 'completed'
       || (historicalTask.role !== 'scout' && historicalTask.role !== 'analyst')
       || historicalNode.templateId !== historicalTask.role) return null

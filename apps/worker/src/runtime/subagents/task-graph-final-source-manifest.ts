@@ -2,12 +2,14 @@ import { createHash } from "node:crypto"
 import {
   finalTaskGraphArtifactProofInput, isFinalTaskGraphArtifactVersionProof, parseFinalTaskGraphArtifactRef,
   SELECTED_JOB_BATCH_TEMPLATE_CATALOG, TASK_GRAPH_FINAL_ARTIFACT_MANIFEST_SCHEMA,
+  TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA, taskGraphFinalAnalystReplacementProofInput,
 } from "@jobcopilot/agent-protocol"
-import type { FinalTaskGraphArtifactRef } from "@jobcopilot/agent-protocol"
+import type { FinalTaskGraphArtifactRef, TaskGraphFinalAnalystReplacementPositions } from "@jobcopilot/agent-protocol"
 import { taskGraphItemId } from "./task-graph-snapshot.js"
 import type { TaskGraphFinalSummaryBinding, TaskGraphFinalSummaryMember } from "./task-graph-final-summary-binding.js"
 import { readBoundSelectedJobBatchFinalOutcome } from "./selected-job-batch-final-outcome.js"
 import type { SubagentTaskStatus } from "./types.js"
+import { validTaskGraphTerminalAnalystHistory } from "./task-graph-terminal-analyst-replacement.js"
 
 export const TASK_GRAPH_FINAL_SOURCE_MANIFEST_SCHEMA = "agent-harness.v2.task-graph-sources.v1" as const
 export const TASK_GRAPH_FINAL_SOURCE_MANIFEST_HISTORY_SCHEMA = "agent-harness.v2.task-graph-sources.v2" as const
@@ -48,6 +50,13 @@ export type TaskGraphFinalSourceManifest = Readonly<{
   sources: readonly TaskGraphFinalSourceWithArtifactProof[]
   historicalNodeIndices: readonly number[]
   retiredNodeIndices: readonly number[]
+}> | Readonly<{
+  schemaVersion: typeof TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA
+  graphRevision: number
+  sources: readonly TaskGraphFinalSourceWithArtifactProof[]
+  historicalNodeIndices: readonly number[]
+  retiredNodeIndices: readonly number[]
+  analystReplacement: TaskGraphFinalAnalystReplacementPositions & Readonly<{ proof: string }>
 }>
 
 /** Emits only opaque selectors and bounded outcome facts; all graph identities stay private. */
@@ -81,6 +90,18 @@ export function buildTaskGraphFinalSourceManifest(binding: TaskGraphFinalSummary
   }
   if (!retiredNodeIndices.length && !sources.length) return null
   if (!sources.length) throw new Error("task_graph_final_source_retirement_without_current_source")
+  const historical = members.find(member => Object.hasOwn(member, "historicalRepair"))
+  if (historical && "historicalRepair" in historical) {
+    const authorization = historical.historicalRepair
+    const positions = { originalNodeIndex: authorization.original.nodeIndex, repairNodeIndex: authorization.repair.nodeIndex,
+      replacementNodeIndex: authorization.replacement.nodeIndex }
+    const preimage = taskGraphFinalAnalystReplacementProofInput({ finalItemId, graphRevision: binding.graphRevision,
+      rootTaskId: authorization.rootTaskId, userId: authorization.userId, sessionId: authorization.sessionId,
+      turnId: authorization.turnId, positions, factsDigest: authorization.factsDigest })
+    if (!preimage) throw new Error("task_graph_final_source_binding_invalid")
+    return { schemaVersion: TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA, graphRevision: binding.graphRevision,
+      sources, historicalNodeIndices, retiredNodeIndices, analystReplacement: { ...positions, proof: createHash("sha256").update(preimage).digest("hex") } }
+  }
   if (sources.some(source => Object.hasOwn(source, "artifactVersionProof"))) {
     return { schemaVersion: TASK_GRAPH_FINAL_ARTIFACT_MANIFEST_SCHEMA, graphRevision: binding.graphRevision,
       sources, historicalNodeIndices, retiredNodeIndices }
@@ -154,8 +175,9 @@ function validPrivateBinding(binding: TaskGraphFinalSummaryBinding): boolean {
     || !Array.isArray(binding.summary.taskOutcomes) || binding.members.length > MAX_SOURCES) return false
   const taskIds = new Set<string>(), nodeKeys = new Set<string>()
   let hasHistorical = false, hasBusiness = false
+  const identity = { rootTaskId: binding.rootTaskId, graphItemId: binding.graphItemId, graphRevision: binding.graphRevision, members: binding.members }
   for (const [nodeIndex, member] of binding.members.entries()) {
-    if (!validMember(member, nodeIndex) || taskIds.has(member.taskId) || nodeKeys.has(member.nodeKey)) return false
+    if (!validMember(member, nodeIndex, identity) || taskIds.has(member.taskId) || nodeKeys.has(member.nodeKey)) return false
     taskIds.add(member.taskId)
     nodeKeys.add(member.nodeKey)
     hasHistorical ||= member.kind === "historical"
@@ -169,9 +191,11 @@ function validPrivateBinding(binding: TaskGraphFinalSummaryBinding): boolean {
         ? RESULT_STATUSES.has(outcome.roleResultStatus ?? "") : !Object.hasOwn(outcome, "roleResultStatus")))
 }
 
-function validMember(value: TaskGraphFinalSummaryMember, nodeIndex: number): boolean {
+function validMember(value: TaskGraphFinalSummaryMember, nodeIndex: number, binding: Parameters<typeof validTaskGraphTerminalAnalystHistory>[0]): boolean {
   if (!value || typeof value !== "object") return false
   const keys = Object.keys(value).sort().join(",")
+  if (keys === "historicalRepair,kind,nodeIndex,nodeKey,role,taskId,taskStatus,taskType,templateId")
+    return value.nodeIndex === nodeIndex && validTaskGraphTerminalAnalystHistory(binding, value)
   if (keys === "kind,nodeIndex,nodeKey,role,taskId,taskStatus,taskType,templateId") return value.nodeIndex === nodeIndex
     && safeText(value.nodeKey) && safeText(value.templateId) && safeText(value.taskId)
     && safeText(value.role) && safeText(value.taskType) && TASK_STATUSES.has(value.taskStatus)

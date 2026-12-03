@@ -43,11 +43,14 @@ function currentBindings(reportValue: RawNode, expected: readonly (RawNode | nul
   digestCanonicalJson?: (canonicalJson: string) => string | null): boolean {
   const keys = expected.flatMap(item => {
     const check = item && record(item.check)
+    if (check?.kind === "findings_cover_each_scout_candidates_gte" && Array.isArray(check.dependencyNodeKeys)) return check.dependencyNodeKeys
     return (check?.kind === "findings_from_scout_dependency" || check?.kind === "findings_cover_scout_candidates_gte")
       && typeof check.dependencyNodeKey === "string" ? [check.dependencyNodeKey] : []
   })
   const unique = [...new Set(keys)].sort()
-  const requiresCurrentScout = expected.some(item => record(item?.check)?.kind === "findings_cover_scout_candidates_gte")
+  const grouped = expected.some(item => record(item?.check)?.kind === "findings_cover_each_scout_candidates_gte")
+  const requiresCurrentScout = grouped || expected.some(item => record(item?.check)?.kind === "findings_cover_scout_candidates_gte")
+  if (grouped && reportValue.status !== "passed") return false
   if (unique.some(key => !node.dependsOn.includes(key))) return false
   const bindings = reportValue.dependencyBindings
   if (bindings === undefined) return !requiresCurrentScout && (reportValue.status !== "passed" || unique.length === 0)
