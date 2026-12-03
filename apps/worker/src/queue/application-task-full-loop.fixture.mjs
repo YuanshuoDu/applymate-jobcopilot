@@ -276,7 +276,8 @@ async function runUnroutedReviewedPostProbe() {
   } finally { await closeAllSlots() }
   say("REVIEWED_BROWSER_NATIVE_POST_DENIED")
 }
-async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, reviewedMultipartOriginal = false, terminalOnlyPreIntent = false } = {}) {
+async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, reviewedMultipartOriginal = false,
+  terminalOnlyPreIntent = false, terminalOnlyClaimRestart = false } = {}) {
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
   const databaseUrl = required("AGENT_RUNTIME_PG_TEST_URL")
@@ -323,7 +324,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     (await import("../runtime/turns/turn-engine-store.ts")).createPgTurnEngineStore) : createCanonicalTurnRuntime
   const observer = createMultipartRuntimeObserver(reviewedSubmit, userId, say, createRuntime,
     loadCanonicalTurnState, loadApplicationFillPreparation)
-  await withCloakContext(userId, async page => {
+  if (!terminalOnlyClaimRestart) await withCloakContext(userId, async page => {
     const response = await page.goto("https://boards.greenhouse.io/example/jobs/1")
     if (response?.status() !== 200) throw new Error("application_task_full_loop_browser_warmup_http_status_unexpected")
     if (await page.title() !== "Fixture Application") throw new Error("application_task_full_loop_browser_warmup_title_unexpected")
@@ -393,9 +394,15 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
   subagents?.on("stalled", jobId => say(`SUBAGENT_JOB_STALLED ${jobId}`))
   if (!turns || !subagents) throw new Error("canonical_turn_or_subagent_consumer_missing")
   const startApplyWorker = () => { void applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")) }
-  if (!multipartGate && !reviewedPreIntent) startApplyWorker()
+  const turnDispatchQueue = bootstrap?.turns.queue
+  if (terminalOnlyClaimRestart && (approvedFillTerminalAdmission || !turnDispatchQueue
+    || !await turnDispatchQueue.isPaused() || !await queue.applyQueue.isPaused() || applyWorker.isRunning())) {
+    throw new Error("reviewed_terminal_only_restart_containment_failed")
+  }
+  if (!multipartGate && !reviewedPreIntent && !terminalOnlyClaimRestart) startApplyWorker()
   say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
   say("WORKER_READY")
+  if (terminalOnlyClaimRestart) say("REVIEWED_TERMINAL_ONLY_CLAIM_WORKER_READY")
   process.stdin.setEncoding("utf8")
   let buffer = ""
   // The approval wakeup consumer belongs to the reviewed witness window.
@@ -405,7 +412,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     const lines = buffer.split("\n")
     buffer = lines.pop() ?? ""
     const commands = lines.map(line => line.trim())
-    if ((reviewedPreIntent || originalPlanGate) && commands.includes("quiesce-reviewed-pre-intent")) {
+    if ((reviewedPreIntent || originalPlanGate || terminalOnlyClaimRestart) && commands.includes("quiesce-reviewed-pre-intent")) {
       process.stdin.off("data", onWorkerCommand)
       resolve(true)
       return
@@ -451,6 +458,7 @@ else if (mode === "reviewed-submit-worker") await startWorker({ reviewedSubmit: 
 else if (mode === "reviewed-multipart-original-worker") await startWorker({ reviewedSubmit: true, reviewedMultipartOriginal: true })
 else if (mode === "reviewed-pre-intent-worker") await startWorker({ reviewedPreIntent: true })
 else if (mode === "reviewed-terminal-only-pre-intent-worker") await startWorker({ reviewedPreIntent: true, terminalOnlyPreIntent: true })
+else if (mode === "reviewed-terminal-only-claim-worker") await startWorker({ terminalOnlyClaimRestart: true })
 else if (mode === "workbench-submit-recovery-publisher") {
   try {
     const { runWorkbenchSubmitRecoveryPublisher } = await import("./application-task-full-loop.submit-recovery.fixture-support.mjs")

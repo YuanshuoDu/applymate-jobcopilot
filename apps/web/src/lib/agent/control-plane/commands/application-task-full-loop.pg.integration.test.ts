@@ -11,8 +11,10 @@ import { isDeepStrictEqual } from "node:util"
 
 import { Prisma, PrismaClient } from "@prisma/client"
 import { hashApprovalNonce, hashApprovalScope, isApprovalHash } from "@jobcopilot/agent-protocol"
-import { bindReviewedApplicationSubmissionMaterial, canonicalJson, hashApplicationSubmissionMaterial, hashReviewedApplicationMaterialProof, isApplicationSubmissionManifest,
-  matchesApplyTaskSubmitPayload, parseReviewedApplicationFillBrowserStartEvent, REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, type ApplyTaskSubmitIdentity } from "@jobcopilot/shared"
+import { APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_TOPIC, applicationFillTerminalOnlyReceiptIdentity,
+  bindReviewedApplicationSubmissionMaterial, canonicalJson, hashApplicationSubmissionMaterial, hashReviewedApplicationMaterialProof, isApplicationSubmissionManifest,
+  matchesApplyTaskSubmitPayload, parseApplicationFillTerminalOnlyReceiptRow, parseReviewedApplicationFillBrowserStartEvent,
+  REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, type ApplyTaskSubmitIdentity } from "@jobcopilot/shared"
 import { SignJWT } from "jose"
 import { NextRequest } from "next/server"
 import { afterAll, beforeAll, describe, expect, it, onTestFailed, vi } from "vitest"
@@ -53,6 +55,7 @@ const ids = {
 // Earlier full-loop cases can exhaust the primary applicant's Greenhouse rate limit.
 const multipartCandidate = { userId: `${ids.user}-multipart`, resumeId: `${ids.resume}-multipart`, email: `m${candidateEmail}` }
 const preIntentCandidate = { userId: `${ids.user}-pre-intent`, resumeId: `${ids.resume}-pre-intent`, email: `p${candidateEmail}` }
+const preIntentRestartCandidate = { userId: `${ids.user}-pre-intent-restart`, resumeId: `${ids.resume}-pre-intent-restart`, email: `z${candidateEmail}` }
 const postIntentCandidate = { userId: `${ids.user}-post-intent`, resumeId: `${ids.resume}-post-intent`, email: `q${candidateEmail}` }
 const submitRecoveryCandidate = { userId: `${ids.user}-submit-recovery`, resumeId: `${ids.resume}-submit-recovery`, email: `w${candidateEmail}` }
 const parkedSettledCandidate = { userId: `${ids.user}-parked-settled`, resumeId: `${ids.resume}-parked-settled`, email: `s${candidateEmail}` }
@@ -435,8 +438,8 @@ function parkedSettledWakeProcessingDiagnostic(lines: readonly string[] | undefi
 
 function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker"
   | "workbench-submit-recovery-publisher" | "parked-settled-fill-worker" | "reviewed-multipart-original-worker"
-  | "reviewed-terminal-only-pre-intent-worker",
-  reviewedWitness: "pre-intent" | "post-intent" | "submit-recovery" | "parked-settled" = "pre-intent",
+  | "reviewed-terminal-only-pre-intent-worker" | "reviewed-terminal-only-claim-worker",
+  reviewedWitness: "pre-intent" | "pre-intent-restart" | "post-intent" | "submit-recovery" | "parked-settled" = "pre-intent",
   recoveryPublisher?: { ownerId: string; pgUrl: string },
   parkedRoles?: { workerPgUrl: string; nominationPgUrl: string },
 ): Child {
@@ -473,9 +476,11 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
         APPLICATION_TASK_FULL_LOOP_USER_ID: reviewedWitness === "parked-settled" || mode === "parked-settled-fill-worker" ? parkedSettledCandidate.userId
           : reviewedWitness === "submit-recovery" ? submitRecoveryCandidate.userId
           : mode === "reviewed-submit-worker" || mode === "reviewed-multipart-original-worker" ? multipartCandidate.userId
-          : mode === "reviewed-terminal-only-pre-intent-worker" ? preIntentCandidate.userId
+          : mode === "reviewed-terminal-only-pre-intent-worker" || mode === "reviewed-terminal-only-claim-worker"
+            ? (reviewedWitness === "pre-intent-restart" ? preIntentRestartCandidate.userId : preIntentCandidate.userId)
           : mode === "reviewed-pre-intent-worker"
-            ? (reviewedWitness === "post-intent" ? postIntentCandidate : preIntentCandidate).userId : ids.user,
+            ? (reviewedWitness === "post-intent" ? postIntentCandidate : reviewedWitness === "pre-intent-restart"
+              ? preIntentRestartCandidate : preIntentCandidate).userId : ids.user,
       } : {}),
     },
     stdio: ["pipe", "pipe", "pipe"],
@@ -2695,16 +2700,18 @@ function captureMultipartWakeDiagnostic(scope: MultipartWakeScope, ack?: Respons
 
 type MultipartWakeDiagnostic = Awaited<ReturnType<typeof captureMultipartWakeDiagnostic>>
 
-type ReviewedFillLabel = "positive" | "multipart" | "pre-intent" | "post-intent" | "submit-recovery" | "parked-settled"
+type ReviewedFillLabel = "positive" | "multipart" | "pre-intent" | "pre-intent-restart" | "post-intent" | "submit-recovery" | "parked-settled"
 
 async function startReviewedSource(label: ReviewedFillLabel | "denied"): Promise<ReviewedScenario> {
   const candidate = label === "multipart" ? multipartCandidate
-    : label === "pre-intent" ? preIntentCandidate : label === "post-intent" ? postIntentCandidate
+    : label === "pre-intent" ? preIntentCandidate : label === "pre-intent-restart" ? preIntentRestartCandidate
+      : label === "post-intent" ? postIntentCandidate
       : label === "submit-recovery" ? submitRecoveryCandidate : label === "parked-settled" ? parkedSettledCandidate : undefined
   const { userId, id: resumeId } = await seedCandidate(candidate)
   if (!worker || exited(worker)) {
     if (label === "multipart") throw new Error("reviewed_multipart_original_worker_missing")
     if (label === "pre-intent") throw new Error("reviewed_pre_intent_worker_inactive")
+    if (label === "pre-intent-restart") throw new Error("reviewed_pre_intent_restart_worker_inactive")
     if (label === "post-intent") throw new Error("reviewed_post_intent_worker_inactive")
     if (label === "submit-recovery") throw new Error("workbench_submit_recovery_fill_worker_missing")
     if (label === "parked-settled") throw new Error("parked_settled_original_worker_missing")
@@ -3570,6 +3577,21 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     "Turn completion receipt binds the resumed Fill to its terminal Step and final Item").toBe(true)
   }
 
+  async function readReviewedTerminalOnlyReceipt(fill: ReviewedFillWitness) {
+    const identity = applicationFillTerminalOnlyReceiptIdentity({ sessionId: fill.sessionId, fillTurnId: fill.fillTurnId })
+    const rows = await testDb.agentOutbox.findMany({ where: { ...identity }, take: 2, select: {
+      id: true, topic: true, aggregateId: true, idempotencyKey: true, payload: true,
+      attemptCount: true, publishedAt: true, lastError: true,
+    } })
+    if (rows.length > 1) throw new Error("reviewed_terminal_only_receipt_ambiguous")
+    const row = rows[0]
+    if (!row) return null
+    const receipt = parseApplicationFillTerminalOnlyReceiptRow({ id: row.id, topic: row.topic, aggregateId: row.aggregateId,
+      idempotencyKey: row.idempotencyKey, payload: row.payload })
+    if (!receipt) throw new Error("reviewed_terminal_only_receipt_invalid")
+    return { row, receipt }
+  }
+
 
   async function clearReviewedPreIntentWork(
     queue: InstanceType<typeof Queue>, scope: (typeof reviewedScopes)[number], fill: ReviewedFillWitness | undefined,
@@ -3779,6 +3801,285 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         if (!wasPaused) await queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 20_000)
       } catch {
         cleanupFailure = "reviewed_pre_intent_cleanup_" + (shutdownFailure ?? cleanupStage) + "_failed"
+      }
+      if (cleanupFailure) {
+        if (!witnessFailed) throw new Error(cleanupFailure)
+        console.error(cleanupFailure)
+      }
+    }
+  }, 300_000)
+
+  it("reconstructs the exact completion-only Fill after a real Worker restart", async () => {
+    const queue = applyQueue, turns = turnQueue
+    if (!queue || !turns) throw new Error("reviewed_terminal_only_restart_queue_unavailable")
+    await stopFixture(worker)
+    const wasApplyPaused = await queue.isPaused()
+    const wasTurnPaused = await turns.isPaused()
+
+    const firstScope = reviewedScopes.length
+    let fill: ReviewedFillWitness | undefined
+    let approvalRequest: Promise<number | "route_error"> | undefined
+    let firstWorker: Child | undefined
+    let restartedWorker: Child | undefined
+    let submissionBaseline: FixtureStats | undefined
+    let release = () => {}
+    let restoreSpy = () => {}
+    let witnessFailed = false
+    let allowAuthorizedHandoff = false
+    let syntheticAbortReached = false
+    let parkedCalls = 0
+    const submitGate = new Promise<void>(resolve => { release = resolve })
+    try {
+      await queue.pause()
+      if (wasTurnPaused) throw new Error("reviewed_terminal_only_restart_turn_queue_initially_paused")
+      submissionBaseline = await requestFixtureStats()
+      const originalWorker = spawnFixture("reviewed-terminal-only-pre-intent-worker", "pre-intent-restart")
+      const originalProcessId = originalWorker.pid
+      firstWorker = worker = originalWorker
+      await waitLine(originalWorker, "WORKER_READY", 90_000)
+      fill = await witnessReviewedFill("pre-intent-restart")
+      const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, fillerTaskId, fillerAttemptCount } = fill
+      const waitItemId = "agent-wait:approval:" + approvalId
+      const pending = await pollReviewed("reviewed_terminal_only_restart_wait_missing", () => testDb.agentTurn.findFirst({
+        where: { id: fillTurnId, userId, sessionId, status: "waiting_for_approval", leaseOwnerId: null, leaseExpiresAt: null,
+          finalResponse: null }, select: { rootTaskId: true, leaseVersion: true },
+      }), 30_000)
+      const { rootTaskId } = pending
+      if (!rootTaskId) throw new Error("reviewed_terminal_only_restart_root_missing")
+      const before = await pollReviewed("reviewed_terminal_only_restart_filler_missing", async () => {
+        const history = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
+        const filler = history.fillers[0]
+        if (history.fillers.length !== 1 || !filler || filler.id !== fillerTaskId || filler.rootTaskId !== rootTaskId
+          || filler.parentTaskId !== rootTaskId || filler.taskType !== "application_fill_for_review") {
+          throw new Error("reviewed_terminal_only_restart_filler_unbound")
+        }
+        return filler.status === "completed" && filler.completedAt && filler.leaseOwner === null && filler.leaseExpiresAt === null
+          && filler.interruptRequestedAt === null && filler.attemptCount === fillerAttemptCount
+          && jsonRecord(filler.result)?.status === "filled_for_user_review" && history.steps.length > 0 ? history : null
+      }, 30_000)
+      const browserBefore = await requestFixtureStats()
+      const terminalIdentity = applicationFillTerminalOnlyReceiptIdentity({ sessionId, fillTurnId })
+      expect(await testDb.agentOutbox.count({ where: terminalIdentity })).toBe(0)
+      await turns.pause()
+      if (!await turns.isPaused() || !await queue.isPaused()) throw new Error("reviewed_terminal_only_restart_queues_not_held")
+
+      const wakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, rootTaskId, fillerTaskId,
+        fillerAttemptCount, priorLeaseVersion: pending.leaseVersion }
+      const commands = firstWorker.stdin
+      if (!commands) throw new Error("reviewed_terminal_only_restart_worker_command_unavailable")
+      commands.write(`arm-reviewed-pre-intent-wake ${JSON.stringify(wakeScope)}\n`)
+      await waitLine(firstWorker, "REVIEWED_PRE_INTENT_WAKE_ARMED")
+
+      const [autoApply, { GET }, { POST }] = await Promise.all([
+        import("@/lib/auto-apply"),
+        import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route"),
+        import("@/app/api/agent/sessions/[id]/actions/route"),
+      ])
+      const token = await signedBearer(userId), prefix = "/api/agent/sessions/" + sessionId
+      const nonceResponse = await GET(apiRequest(prefix + "/approvals/" + approvalId, token, "GET"), {
+        params: Promise.resolve({ id: sessionId, approvalId }),
+      })
+      if (nonceResponse.status !== 200) throw new Error("reviewed_terminal_only_restart_nonce_unavailable")
+      const nonce = jsonString(await jsonResponse(nonceResponse), "receiptNonce")
+      if (!nonce) throw new Error("reviewed_terminal_only_restart_nonce_invalid")
+
+      const queueApplication = autoApply.queueAutonomousApplication
+      const spy = vi.spyOn(autoApply, "queueAutonomousApplication").mockImplementation(async input => {
+        if (input.applicationTaskId === applicationTaskId && input.userId === userId && input.sessionId === sessionId
+          && input.jobId === jobId && input.approvalId === approvalId && !input.replayOnly) {
+          parkedCalls += 1
+          await submitGate
+          if (!exited(originalWorker)) throw new Error("reviewed_terminal_only_restart_first_worker_active")
+          if (!allowAuthorizedHandoff) {
+            syntheticAbortReached = true
+            throw new Error("reviewed_terminal_only_restart_fixture_abort")
+          }
+        }
+        return queueApplication(input)
+      })
+      restoreSpy = () => { spy.mockRestore() }
+      let approvalStatus: number | "route_error" | undefined
+      approvalRequest = POST(apiRequest(prefix + "/actions", token, "POST", {
+        type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
+      }), { params: Promise.resolve({ id: sessionId }) }).then(response => response.status, () => "route_error" as const)
+        .then(status => { approvalStatus = status; return status })
+
+      await pollReviewed("reviewed_terminal_only_restart_real_handoff_not_held", async () => {
+        if (approvalStatus !== undefined) throw new Error("reviewed_terminal_only_restart_handoff_returned_early")
+        return parkedCalls === 1 ? true : null
+      }, 30_000)
+      const markerBefore = await pollReviewed("reviewed_terminal_only_restart_receipt_missing", async () => {
+        const current = await readReviewedTerminalOnlyReceipt(fill!)
+        if (!current) return null
+        if (current.row.publishedAt !== null || current.row.attemptCount !== 0 || current.row.lastError !== null) {
+          throw new Error("reviewed_terminal_only_restart_receipt_not_pending")
+        }
+        return current
+      }, 30_000)
+      const checkpointBefore = await pollReviewed("reviewed_terminal_only_restart_dispatch_not_parked", async () => {
+        const current = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
+        return current.turn?.status === "queued" && current.turn.leaseVersion === pending.leaseVersion && !current.turn.leased
+          && current.wakeup?.eventCount === 1 && current.wakeup.outbox?.published && current.wakeup.outbox.lastError === null
+          && current.dispatch?.published && current.dispatch.lastError === null && current.queue.paused
+          && current.queue.exactJob && (current.queue.state === "waiting" || current.queue.state === "paused")
+          && current.queue.attemptsStarted === 0 && current.queue.attemptsMade === 0 ? current : null
+      }, 30_000)
+      const [approval, decisions, wakeEvents, dispatches] = await Promise.all([
+        testDb.agentApproval.findFirstOrThrow({ where: { id: approvalId, userId, sessionId, jobId, taskId: applicationTaskId,
+          turnId: fillTurnId, type: "submit_application" }, select: { status: true, consumedAt: true, scopeHash: true, toolCallId: true } }),
+        testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId, itemId: waitItemId, taskId: applicationTaskId,
+          type: "approval.resolved", actor: "user" }, take: 2, select: { id: true, sequence: true, causationId: true, payload: true } }),
+        testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId, itemId: waitItemId,
+          type: "turn.wakeup", actor: "user" }, take: 2, select: { id: true, sequence: true, causationId: true, payload: true } }),
+        testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch",
+          idempotencyKey: `turn-dispatch:${fillTurnId}` }, take: 2,
+          select: { id: true, idempotencyKey: true, payload: true, attemptCount: true, publishedAt: true, lastError: true } }),
+      ])
+      const decision = decisions[0], wake = wakeEvents[0], dispatch = dispatches[0]
+      const wakeOutboxes = wake ? await testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.turn.wakeup",
+        idempotencyKey: `agent-event:${wake.id}` }, take: 2,
+        select: { id: true, idempotencyKey: true, publishedAt: true, lastError: true } }) : []
+      const wakeOutbox = wakeOutboxes[0]
+      const wakePayload = jsonRecord(wake?.payload), dispatchPayload = jsonRecord(dispatch?.payload)
+      const resumedEvents = wake ? await testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId, itemId: waitItemId,
+        type: "turn.resumed", actor: "system", causationId: wake.id, idempotencyKey: `agent-wakeup:${wake.id}:resumed` },
+        take: 2, select: { payload: true, sequence: true } }) : []
+      const exactDecisionAndWake = decisions.length === 1 && Boolean(decision) && decision!.causationId === waitItemId
+        && jsonRecord(decision!.payload)?.status === "approved" && wakeEvents.length === 1 && Boolean(wake)
+        && wake!.causationId === decision!.id && decision!.sequence < wake!.sequence
+        && wakePayload?.waitKind === "approval" && wakePayload.waitId === approvalId && wakePayload.itemId === waitItemId
+        && wakePayload.toolCallId === approval.toolCallId && wakePayload.status === "approved"
+        && resumedEvents.length === 1 && jsonRecord(resumedEvents[0]!.payload)?.resumedFromEventId === wake!.id
+      const exactAcknowledgedOutboxes = wakeOutboxes.length === 1 && Boolean(wakeOutbox)
+        && wakeOutbox!.idempotencyKey === `agent-event:${wake!.id}` && wakeOutbox!.publishedAt instanceof Date && wakeOutbox!.lastError === null
+        && dispatches.length === 1 && Boolean(dispatch) && dispatch!.publishedAt instanceof Date && dispatch!.lastError === null
+        && dispatchPayload?.sessionId === sessionId && dispatchPayload.turnId === fillTurnId
+        && dispatchPayload.ownerId === `wakeup:${wake!.id}`
+      expect(approval.status === "approved" && approval.consumedAt === null && Boolean(approval.scopeHash)
+        && exactDecisionAndWake && exactAcknowledgedOutboxes, "real approval, wake ACK, and original dispatch").toBe(true)
+      expect(markerBefore.receipt.userId === userId && markerBefore.receipt.sessionId === sessionId
+        && markerBefore.receipt.fillTurnId === fillTurnId && markerBefore.receipt.rootTaskId === rootTaskId
+        && markerBefore.receipt.applicationTaskId === applicationTaskId && markerBefore.receipt.jobId === jobId
+        && markerBefore.receipt.approvalId === approvalId && markerBefore.receipt.fillerTaskId === fillerTaskId
+        && markerBefore.receipt.fillerAttemptCount === fillerAttemptCount && markerBefore.receipt.priorLeaseVersion === pending.leaseVersion
+        && markerBefore.receipt.constraintHash === approval.scopeHash && markerBefore.receipt.decisionEventId === decision?.id
+        && markerBefore.receipt.wakeEventId === wake?.id && markerBefore.receipt.wakeOutboxId === wakeOutbox?.id
+        && markerBefore.receipt.dispatchId === dispatch?.id && markerBefore.receipt.approvedTurnRevision === wakePayload?.nextTurnRevision
+        && markerBefore.receipt.dispatchGeneration === checkpointBefore.queue.generation,
+      "pending private receipt binds the original approval, Fill, wake and dispatch").toBe(true)
+      await assertReviewedPreIntent(fill, browserBefore)
+
+      const actionReservationsBefore = await testDb.agentActionReservation.count({ where: { approvalId, userId, sessionId, turnId: fillTurnId } })
+      const shutdownFailure = await stopReviewedPreIntentFixture(firstWorker)
+      if (shutdownFailure || !exited(firstWorker) || await turns.getWorkersCount() !== 0) {
+        throw new Error("reviewed_terminal_only_restart_first_worker_not_joined")
+      }
+      firstWorker = undefined
+      const stoppedCheckpoint = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
+      const stoppedMarker = await readReviewedTerminalOnlyReceipt(fill)
+      expect(stoppedCheckpoint.turn?.leaseVersion === pending.leaseVersion && !stoppedCheckpoint.turn.leased
+        && stoppedCheckpoint.queue !== undefined && stoppedCheckpoint.queue.paused && stoppedCheckpoint.queue.exactJob
+        && stoppedCheckpoint.queue.attemptsStarted === 0
+        && stoppedMarker?.row.publishedAt === null && stoppedMarker.row.attemptCount === 0,
+      "A exited with the original dispatch parked and no lease").toBe(true)
+
+      restartedWorker = worker = spawnFixture("reviewed-terminal-only-claim-worker", "pre-intent-restart")
+      expect(typeof originalProcessId === "number" && typeof restartedWorker.pid === "number"
+        && originalProcessId !== restartedWorker.pid, "B is a new process after A exited").toBe(true)
+      await waitLine(restartedWorker, "WORKER_READY", 90_000)
+      await waitLine(restartedWorker, "REVIEWED_TERMINAL_ONLY_CLAIM_WORKER_READY")
+      const restartStats = await requestFixtureStats()
+      expect(restartStats.requests).toEqual(browserBefore.requests)
+      expect(await queue.isPaused()).toBe(true)
+      expect(await queue.getWorkersCount()).toBe(0)
+      expect(restartedWorker.lines.some(line => line.startsWith("REVIEWED_PRE_INTENT_WAKE_ARMED")
+        || line.startsWith("REVIEWED_WAKEUP_CONSUMER_READY")), "B has no in-memory capability or ARM").toBe(false)
+      const restartCheckpoint = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
+      expect(restartCheckpoint.turn?.leaseVersion === pending.leaseVersion && !restartCheckpoint.turn.leased
+        && restartCheckpoint.queue !== undefined && restartCheckpoint.queue.paused && restartCheckpoint.queue.attemptsStarted === 0,
+      "ordinary B is ready while the exact dispatch remains parked").toBe(true)
+
+      await turns.resume()
+      await assertReviewedApprovedFillTerminal(fill, rootTaskId, pending.leaseVersion, before)
+      const completedCheckpoint = await pollReviewed("reviewed_terminal_only_restart_queue_completion_missing", async () => {
+        const current = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
+        return current.queue?.state === "completed" && current.queue.attemptsStarted === 1 ? current : null
+      }, 30_000)
+      const [markerAfter, actionReservationsAfter, completionStats] = await Promise.all([
+        readReviewedTerminalOnlyReceipt(fill),
+        testDb.agentActionReservation.count({ where: { approvalId, userId, sessionId, turnId: fillTurnId } }),
+        requestFixtureStats(),
+      ])
+      expect(completedCheckpoint.turn?.status === "completed" && completedCheckpoint.turn.leaseVersion === pending.leaseVersion + 1
+        && !completedCheckpoint.turn.leased && completedCheckpoint.queue !== undefined && completedCheckpoint.queue.exactJob
+        && completedCheckpoint.queue.state === "completed"
+        && completedCheckpoint.queue.attemptsStarted === 1, "one ordinary post-restart claim completes the original Turn").toBe(true)
+      expect(Boolean(markerAfter) && markerAfter!.row.id === markerBefore.row.id && markerAfter!.row.publishedAt instanceof Date
+        && markerAfter!.row.attemptCount === 1 && markerAfter!.row.lastError === null
+        && canonicalJson(markerAfter!.row.payload) === canonicalJson(markerBefore.row.payload)
+        && isDeepStrictEqual(markerAfter!.receipt, markerBefore.receipt),
+      "B consumes the same private receipt without changing its payload").toBe(true)
+      expect(actionReservationsAfter === actionReservationsBefore, "completion creates no new approval reservation").toBe(true)
+      await assertReviewedPreIntent(fill, browserBefore)
+      expect(completionStats.requests).toEqual(browserBefore.requests)
+      expect({ submitCount: completionStats.submitCount, reviewedSubmitCount: completionStats.reviewedSubmitCount,
+        receiverRequests: completionStats.reviewedReceiverRequestCount, blockedRequests: completionStats.blocked.length })
+        .toEqual({ submitCount: browserBefore.submitCount, reviewedSubmitCount: 0, receiverRequests: 0, blockedRequests: 0 })
+      expect(await queue.isPaused() && await queue.getWorkersCount() === 0, "Apply stays paused and dormant").toBe(true)
+      expect(parkedCalls).toBe(1)
+      expect(approvalStatus).toBeUndefined()
+      const restartShutdownFailure = await stopReviewedPreIntentFixture(restartedWorker)
+      if (restartShutdownFailure || !exited(restartedWorker) || await turns.getWorkersCount() !== 0) {
+        throw new Error("reviewed_terminal_only_restart_second_worker_not_joined")
+      }
+      restartedWorker = undefined
+      allowAuthorizedHandoff = true
+    } catch (error) {
+      witnessFailed = true
+      throw error
+    } finally {
+      let cleanupStage = "queue_pause"
+      let cleanupFailure: string | undefined
+      let status: number | "route_error" | undefined
+      try {
+        if (!await queue.isPaused()) await queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 10_000)
+        if (!await turns.isPaused()) await queueOperationBeforeDeadline(turns, () => turns.pause(), Date.now() + 10_000)
+        cleanupStage = "worker_exit"
+        if (restartedWorker) {
+          const shutdownFailure = await stopReviewedPreIntentFixture(restartedWorker)
+          if (shutdownFailure) throw new Error("reviewed_terminal_only_restart_second_worker_quiescence_unconfirmed")
+        }
+        if (firstWorker) {
+          const shutdownFailure = await stopReviewedPreIntentFixture(firstWorker)
+          if (shutdownFailure) throw new Error("reviewed_terminal_only_restart_first_worker_quiescence_unconfirmed")
+        }
+        release()
+        try { if (approvalRequest) status = await beforeDeadline(() => approvalRequest!, Date.now() + 20_000) }
+        catch { cleanupStage = "approval_release"; throw new Error("reviewed_terminal_only_restart_approval_release_failed") }
+        finally { restoreSpy() }
+        cleanupStage = "scoped_work"
+        const scopes = reviewedScopes.slice(firstScope), scope = scopes[0]
+        if (scopes.length > 1 || (scope && scope.userId !== preIntentRestartCandidate.userId)
+          || (fill && (!scope || scope.userId !== fill.userId || scope.sessionId !== fill.sessionId || scope.jobId !== fill.jobId))) {
+          throw new Error("reviewed_terminal_only_restart_cleanup_scope_invalid")
+        }
+        if (scope) await clearReviewedPreIntentWork(queue, scope, fill)
+        const stats = await requestFixtureStats()
+        if (!submissionBaseline || stats.submitCount !== submissionBaseline.submitCount || stats.reviewedSubmitCount !== 0
+          || stats.reviewedReceiverRequestCount !== 0 || stats.blocked.length !== 0) {
+          throw new Error("reviewed_terminal_only_restart_submit_request_unverified")
+        }
+        if (allowAuthorizedHandoff && status !== 200) throw new Error("reviewed_terminal_only_restart_approval_release_unconfirmed")
+        if (!allowAuthorizedHandoff && parkedCalls > 0 && (!syntheticAbortReached || status === 200)) {
+          throw new Error("reviewed_terminal_only_restart_fixture_abort_unconfirmed")
+        }
+        if (!wasTurnPaused && await turns.isPaused()) {
+          cleanupStage = "turn_queue_restore"
+          await queueOperationBeforeDeadline(turns, () => turns.resume(), Date.now() + 20_000)
+        }
+        if (!wasApplyPaused) await queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 20_000)
+      } catch {
+        cleanupFailure = "reviewed_terminal_only_restart_cleanup_" + cleanupStage + "_failed"
       }
       if (cleanupFailure) {
         if (!witnessFailed) throw new Error(cleanupFailure)
