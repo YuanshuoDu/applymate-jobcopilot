@@ -228,6 +228,7 @@ describe('TaskGraphPlanPanel', () => {
     expect(html).toContain('Verification: Failed')
     expect(html).toContain('At least this many evidence items: 1')
     expect(html).not.toContain('data-task-graph-repair-attention')
+    expect(html).not.toContain('data-task-graph-verification-readback="unavailable"')
     expect(downstreamReadiness(html)).toBe('Blocked by a dependency')
   })
 
@@ -261,6 +262,36 @@ describe('TaskGraphPlanPanel', () => {
       expect(html).toContain('Find candidate jobs — Failed')
       expect(downstreamReadiness(html)).toBe('Blocked by a dependency · Repair verification evidence unavailable')
     }
+  })
+
+  it('shows neutral verification when the only owner response has a stale revision', () => {
+    const current = repairReadinessFixture({ repairStatus: 'running' })
+    const previous = repairReadinessFixture({ repairStatus: 'completed', receipt: 'exact' }).ledger
+    expect(previous.verificationSummary?.nodes[2]).toMatchObject({ status: 'passed' })
+    const revision = current.ledger.identity.revision - 1
+    const stale = { ...previous, identity: { ...previous.identity, revision }, projection: { ...previous.projection, revision } }
+    const html = renderRepairReadiness(current, stale)
+    expect(html).toContain('data-task-graph-verification-readback="unavailable"')
+    expect(html).toContain('Verification · Unavailable')
+    expect(html).toContain('Find candidate jobs — Failed')
+    expect(html).not.toContain('data-task-graph-repair-attention')
+    expect(html).not.toContain('Verification: Passed')
+    expect(downstreamReadiness(html)).toBe('Blocked by a dependency')
+  })
+
+  it('keeps verification unavailable for a previous Turn’s passing repair at the same revision', () => {
+    const previous = repairReadinessFixture({ repairStatus: 'completed', receipt: 'exact' })
+    expect(previous.ledger.verificationSummary?.nodes[2]).toMatchObject({ status: 'passed' })
+    const current = item({ schemaVersion: TASK_GRAPH_SCHEMA_VERSION, nodes: [
+      { key: 'current-scout', templateId: 'scout', goal: 'Find fresh Objective candidates', successCriteria: ['Return current evidence'],
+        dependsOn: [], depth: 1, taskId: 'current-scout-task' },
+    ] }, '2026-10-02T12:00:00.000Z', previous.ledger.identity.revision, 'current-root', 'current-graph', 'current-turn')
+    const html = renderToStaticMarkup(<TaskGraphPlanPanel sessionId="session-1" items={[...previous.graphItems, current]}
+      tasks={previous.ownedTasks} selectedPreparationTurnId="current-turn" ledger={previous.ledger} />)
+    expect(html).toContain('Find fresh Objective candidates')
+    expect(html).toContain('data-task-graph-verification-readback="unavailable"')
+    expect(html).not.toContain('Repeat the Scout check')
+    expect(html).not.toContain('Verification: Passed')
   })
 
   it('ignores a prior revision’s passing repair and shows attention from the current owner read', () => {
