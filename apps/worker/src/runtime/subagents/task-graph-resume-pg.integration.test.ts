@@ -72,6 +72,7 @@ import {
   repairContinuationProfile, repairContinuationRequirements, repairContinuationScoutCriterionIds, repairContinuationScoutKeys, repairContinuationSteer,
   type RepairContinuationChildKey, type RepairContinuationGroups,
 } from "./task-graph-analyst-repair-continuation.fixture.js"
+import { openReviewedFinalWorkbench, requireReviewedFinalWorkbench } from "./task-graph-reviewed-final-workbench.fixture.js"
 import { projectValidatedRoleResult } from "./task-graph-result-projection.js"
 import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.js"
 import { scheduleTaskGraph } from "./pg-task-graph-command-port-schedule.js"
@@ -350,6 +351,7 @@ const databaseUrl = dedicatedDatabaseUrl()
 const redisUrl = dedicatedRedisUrl()
 assertLocalDisposablePair(databaseUrl, redisUrl)
 assertRequiredIntegrationServices(process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true", databaseUrl, redisUrl)
+const reviewedFinalWorkbenchResults = requireReviewedFinalWorkbench(databaseUrl, redisUrl) ? new Set<string>() : undefined
 const describeWithServices = databaseUrl && redisUrl ? describe : describe.skip
 
 type DisposableWebPrismaClient = { $disconnect(): Promise<void> }
@@ -11007,7 +11009,11 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     else process.env.BULLMQ_STALLED_INTERVAL_MS = priorStalledIntervalMs
     vi.doUnmock("../../redis.js")
     mark("finish")
+    if (reviewedFinalWorkbenchResults && reviewedFinalWorkbenchResults.size !== 2) {
+      cleanupFailures.push("reviewed_final_workbench_required_v5_v6_readback_missing")
+    }
     if (cleanupFailures.length > 0) throw new Error("TaskGraph integration cleanup failed:\n" + cleanupFailures.join("\n"))
+    if (reviewedFinalWorkbenchResults) console.info("REVIEWED_FINAL_WORKBENCH_V5_V6_VERIFIED")
   }), TASK_GRAPH_CLEANUP_TIMEOUT_MS)
 
   it("persists exact typed resume failures through TaskGraph lifecycle and Root context projection", async () => {
@@ -24834,6 +24840,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     phase = "fresh"
     const nextWorkerId = value.ownerId + "-resumed"
     const afterSteer = await makeRuntime(nextWorkerId)
+    let workbench: Awaited<ReturnType<typeof openReviewedFinalWorkbench>> | undefined
     try {
       const resumed = await runOwnedTurn(afterSteer, nextWorkerId)
       if (!rejectedCandidateCountStepId) freshWaitId = suspendedWaitId(resumed)
@@ -24896,6 +24903,11 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const failedFinal = async (outcome: string, errorCode?: unknown) => new Error("Coverage witness did not commit a final item. "
         + JSON.stringify({ outcome, scoutMode, error: diagnosticErrorCode(errorCode) ?? "none", model: finalModel, operations: finalOperations,
           durable: await readCoverageContinuationFinalProgress(database, { ...value, rootTaskId: rootId, waitId: freshWaitId }) }))
+      if (reviewedFinalWorkbenchResults && scoutMode !== "rebuild-findings-only") {
+        workbench = await openReviewedFinalWorkbench(database, {
+          userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId: rootId,
+        })
+      }
       const terminal = await runOwnedTurn(afterSteer, nextWorkerId).catch(async (error: unknown) => {
         throw await failedFinal("threw", record(error)?.code)
       })
@@ -24945,7 +24957,37 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(await readTask("analysis-repair")).toEqual(delta)
       expect(await readWait(initialWaitId)).toEqual(originalWait)
       expect(await readWait(repairWaitId)).toEqual(storedRepairWait)
-    } finally { await afterSteer.close() }
+      if (workbench) {
+        const detailModuleName = "@/lib/agent/session/final-task-graph-source-detail"
+        const { canonicalTaskGraphSourceKey } = await import(detailModuleName) as {
+          canonicalTaskGraphSourceKey(finalItemId: string, graphRevision: number, nodeIndex: number): string
+        }
+        const graphRevision = terminalProof.manifest.graphRevision
+        const text = record(record(record(JSON.parse(terminalProof.publicText))?.stream)?.content)?.text
+        if (typeof graphRevision !== "number" || typeof text !== "string") throw new Error("reviewed_final_workbench_durable_projection")
+        const { finalItemId } = terminalProof
+        const positions = rebuildScouts ? [4, 5, 6] : [0, 1, 4]
+        const scoutNodes = rebuildScouts ? rebuiltScoutContinuation.plan.slice(0, 2) : initialRepairContinuationNodes.slice(0, 2)
+        const proof = record(terminalProof.manifest.analystReplacement)
+        await workbench.verify({
+          finalItemId, text, graphRevision, historicalIndices,
+          historicalKeys: historicalIndices.map(index => canonicalTaskGraphSourceKey(finalItemId, graphRevision, index)),
+          privateValues: [...taskIds.values(), ...ids, ...rebuiltIds,
+            ...[proof?.proof, proof?.admissionDigest].filter((value): value is string => typeof value === "string")],
+          sources: [...scoutNodes, currentAnalyst].map((node, index) => {
+            const role = index === 2 ? "analyst" : "scout"
+            if (node.templateId !== role) throw new Error("reviewed_final_workbench_plan_role")
+            return { nodeIndex: positions[index]!, role, goal: node.goal,
+              checks: node.verification.criteria.map(({ check }) => check.kind === "findings_cover_each_scout_candidates_gte"
+                ? { kind: "findings_cover_scout_candidates_gte", minimumPercent: check.minimumPercent } : check),
+            }
+          }),
+        })
+      }
+    } finally {
+      try { await workbench?.close() } finally { await afterSteer.close() }
+    }
+    if (workbench) reviewedFinalWorkbenchResults!.add(scoutMode)
   }
 
   it("restarts a two-Scout delta repair and adopts a fresh verified Analyst on the same Root",
