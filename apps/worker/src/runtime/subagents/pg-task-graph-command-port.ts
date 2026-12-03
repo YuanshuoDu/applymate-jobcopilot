@@ -181,8 +181,8 @@ async function readAnalystCoverageCandidate(
   const taskIds = [node.taskId, ...snapshot.nodes.filter(source => keys.includes(source.key)).map(source => source.taskId)]
   if (taskIds.length !== keys.length + 1) return undefined
   const binding = { scope, graphItemId: item.id, revision: item.revision, taskIds }
-  return readOptionalAnalystCoverage(client, async () => {
-    const observed = await readAnalystCoverageBasis(client, binding)
+  return readOptionalAnalystCoverage(client, async advisoryClient => {
+    const observed = await readAnalystCoverageBasis(advisoryClient, binding)
     if (!observed || observed.checkpoint.inputThroughSequence !== currentInputCheckpoint.inputThroughSequence
       || observed.taskEvidence.some(([id, attempt, role, status, failure]) => {
         const task = tasks.get(id)
