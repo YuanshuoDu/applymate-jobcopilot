@@ -14,6 +14,22 @@ export interface CurrentTaskGraphSelection {
 type AcceptedPreparation = SelectedJobPreparationIntent & { readonly sessionId: string }
 type AcceptedOrder = { readonly turnId: string; readonly sequence: bigint }
 
+/** Repeated pages can carry the same owned Turn. Keep distinct versions for the ambiguity checks. */
+export function coalesceExactPlanTurnRows(turns: readonly SupervisorTurnSummary[], sessionId: string): SupervisorTurnSummary[] {
+  const firstById = new Map<string, SupervisorTurnSummary>()
+  return turns.filter(turn => {
+    if (turn.sessionId !== sessionId || !validId(turn.id)) return false
+    const first = firstById.get(turn.id)
+    if (!first) {
+      firstById.set(turn.id, turn)
+      return true
+    }
+    const entries = Object.entries(first)
+    return entries.length !== Object.keys(turn).length
+      || entries.some(([key, value]) => !Object.hasOwn(turn, key) || !Object.is(Reflect.get(turn, key), value))
+  })
+}
+
 export function selectCurrentTaskGraph(input: {
   readonly sessionId: string
   readonly turns: readonly SupervisorTurnSummary[]
@@ -24,7 +40,7 @@ export function selectCurrentTaskGraph(input: {
   const { sessionId, acceptedPreparation } = input
   if (!validId(sessionId)) return null
   const items = input.items.filter(item => item.sessionId === sessionId)
-  const turns = input.turns.filter(turn => turn.sessionId === sessionId && validId(turn.id))
+  const turns = coalesceExactPlanTurnRows(input.turns, sessionId)
   const graphs = items.filter(item => item.type === 'task_graph' && validId(item.turnId))
   const candidates = new Set(graphs.map(item => item.turnId))
   for (const turn of turns) {

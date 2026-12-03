@@ -13,7 +13,7 @@ import type { SelectedJobBatchCommandResult } from './selected-job-batch-command
 import type { VerifiedShortlistPreparationRequest } from './VerifiedShortlistPreparation'
 import { resolveCurrentSelectedJobBatchTurn, SelectedJobBatchPlanProgress } from './SelectedJobBatchPlanProgress'
 import { latestTaskGraphItem, planLedgerMatchesIdentity, readTaskGraphLookup, resolveTaskGraphPlanInspectionSelection, selectedTaskGraphIdentity, type TaskGraphLookup } from './task-graph-plan-query'
-import type { CurrentTaskGraphSelection } from './task-graph-current-plan-selection'
+import { coalesceExactPlanTurnRows, type CurrentTaskGraphSelection } from './task-graph-current-plan-selection'
 import type { SupervisorTaskSummary, SupervisorTurnSummary } from './task-tree-projection'
 import type { TimelineItem } from './timeline-reducer'
 import type { TaskTreeNode } from './types'
@@ -56,7 +56,8 @@ export function AgentSupervisorPlanView({
   readonly onReturnToCurrent: () => void
 }) {
   const { lang } = useI18n()
-  const selection = resolveTaskGraphPlanInspectionSelection({ sessionId, selectedNodeId, selectedNode, turns, tasks, items })
+  const inspectionTurns = useMemo(() => coalesceExactPlanTurnRows(turns, sessionId), [turns, sessionId])
+  const selection = resolveTaskGraphPlanInspectionSelection({ sessionId, selectedNodeId, selectedNode, turns: inspectionTurns, tasks, items })
   const turnId = selection.kind === 'selected' ? selection.turnId : null
   const historyLookup = useMemo(() => turnId ? readTaskGraphLookup(latestTaskGraphItem(items, sessionId, turnId)) : null, [items, sessionId, turnId])
   const currentBatch = resolveCurrentSelectedJobBatchTurn(turns, sessionId, activeTurnProjection)
@@ -75,7 +76,7 @@ export function AgentSupervisorPlanView({
     if (currentSelectionKey.current === selectionKey) setBatchFocus({ turnId: newTurnId, selectionKey })
   }
   const focusedBatchTurnId = batchFocus?.selectionKey === selectionKey ? batchFocus.turnId : null
-  const selectedTurn = turnId ? turns.find(candidate => candidate.sessionId === sessionId && candidate.id === turnId) : null
+  const selectedTurn = turnId ? inspectionTurns.find(candidate => candidate.id === turnId) : null
   const batchTurnId = focusedBatchTurnId ?? (selection.kind === 'current' ? currentBatch.turnId
     : selection.kind === 'selected' && selectedTurn?.selectedJobBatchPreparation === true ? turnId : null
   )

@@ -131,7 +131,7 @@ describe('AgentSupervisorPlanView', () => {
     ], planLedger: historicalLedger },
       loading: false, error: null, refetch: () => undefined })
     const preparation = { ...turns[0]!, source: 'user', status: 'completed', selectedJobId: 'saved-job' }
-    const visibleTurns = [preparation, turns[1]!]
+    const visibleTurns = [preparation, turns[1]!, { ...preparation }]
     let selected: Parameters<typeof supervisorPlanSelectionControls>[0] = null
     const navigation = () => supervisorPlanSelectionControls(selected, 'session-1', value => { selected = value })
     const panel = () => renderToStaticMarkup(view(navigation().selectedId, selected ? oldTurnNode : undefined, snapshots, tasks, visibleTurns))

@@ -165,16 +165,19 @@ function taskRows(scope: typeof objectiveScope, snapshot: FixtureSnapshot, at: D
       goal: scope.turnId === prepScope.turnId ? 'Earlier cover-letter preparation' : 'Current location Objective', result: null },
     ...snapshot.nodes.map(node => {
       const role = node.templateId === 'cover_letter_writer' ? 'writer' : node.templateId
-      const result = verifiedTaskResult(node, node.key.startsWith('dublin') ? 'dublin' : 'berlin')
+      const result = role === 'writer' ? { status: 'completed', structuredResult: {
+        schemaVersion: 'agent-harness.v2.subagent.result', role: 'writer', status: 'completed',
+        artifactRef: { artifactId: 'earlier-draft', version: 7, contentHash: 'sha256:' + 'a'.repeat(64), sourceDigest: 'sha256:' + 'b'.repeat(64) },
+      } } : verifiedTaskResult(node, node.key.startsWith('dublin') ? 'dublin' : 'berlin')
       return { ...base, id: node.taskId, parentTaskId: scope.rootTaskId, path: 'fixture-child', role,
         taskType: role === 'scout' ? 'job_discovery' : role === 'analyst' ? 'job_analysis' : 'cover_letter_draft', goal: node.goal, result }
     }),
   ]
 }
 
-async function restoredLocationFixture() {
+async function restoredLocationFixture(preparationRevision = 15) {
   const initial = graphBuilder.createInitialTaskGraphState()
-  const preparation = appendGraph({ ...initial, revision: 14 }, [constructNode('earlier-writer', 'cover_letter_writer', 'Draft the earlier cover letter', [])])
+  const preparation = appendGraph({ ...initial, revision: preparationRevision - 1 }, [constructNode('earlier-writer', 'cover_letter_writer', 'Draft the earlier cover letter', [])])
   const prior = appendGraph(initial, [constructNode('berlin-scout', 'scout', 'Preserve the previous Scout', [], locationContract('berlin'))])
   const pin = ['Current location Objective', 'Use the confirmed location']
   const priorSnapshot = snapshotBuilder.taskGraphSnapshot(prior.state, idMap(prior.state), pin)
@@ -507,6 +510,30 @@ describe('AgentSupervisorPanel selected evidence', () => {
     expect(html).not.toContain('data-task-graph-verification="passed"')
     expect(html).not.toContain('Draft the earlier cover letter')
     expect(html).not.toContain('data-selected-job-draft')
+  })
+
+  it('keeps the replayed owner plan when both Turns share a revision and a previous draft read arrives late', async () => {
+    const { current, old, turns, items, url, oldUrl } = await restoredLocationFixture(6)
+    expect(old.planLedger.identity).toMatchObject({ turnId: prepScope.turnId, revision: current.planLedger.identity.revision })
+    expect(old.tasks).toContainEqual(expect.objectContaining({ turnId: prepScope.turnId, artifactRef: expect.objectContaining({ version: 7 }) }))
+    supervisorApi.responses.set('/api/agent/sessions/session-1/turns?limit=100', {
+      data: { turns: [...turns, ...turns.map(turn => ({ ...turn }))] }, loading: false,
+    })
+    supervisorApi.responses.set(url, { data: old, loading: false })
+    const render = () => renderToStaticMarkup(<AgentSupervisorPanel sessionId="session-1" timeline={{ ...pendingApprovalTimeline(), items }} />)
+    const waiting = render()
+    expect(supervisorApi.calls).toContain(url)
+    expect(supervisorApi.calls).not.toContain(oldUrl)
+    expect(waiting).toContain('Find the newly confirmed Dublin jobs')
+    expect(waiting).not.toContain('Earlier cover-letter preparation')
+    expect(waiting).not.toContain('data-selected-job-draft')
+
+    supervisorApi.responses.set(url, { data: current, loading: false })
+    const verified = render()
+    expect(verified).toContain('Verify only the new Dublin Scout roles')
+    expect(verified).toContain('Candidates match the requested locations')
+    expect(verified).not.toContain('Draft the earlier cover letter')
+    expect(verified).not.toContain('data-selected-job-draft')
   })
 
   it('projects bounded audit metadata and renders only safe references', () => {

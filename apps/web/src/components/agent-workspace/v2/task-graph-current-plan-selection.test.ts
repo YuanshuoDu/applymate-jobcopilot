@@ -56,6 +56,16 @@ describe('current plan from the owned Turn order', () => {
     } })).toBeNull()
   })
 
+  it('keeps the newer Objective when the same owned Turn page is replayed', () => {
+    const sameRevision = { ...currentGraph, revision: priorGraph.revision }
+    const repeated = { ...input, items: [priorGraph, sameRevision],
+      turns: [ownPrior, objective, { ...ownPrior }, { ...objective }] }
+    expect(selectCurrentTaskGraph(repeated)?.lookup?.identity).toMatchObject({
+      turnId: objectiveId, graphItemId: sameRevision.id, revision: priorGraph.revision,
+    })
+    expect(selectCurrentTaskGraph({ ...repeated, turns: [...repeated.turns, { ...ownPrior, createdAt: objectiveTime }] })).toBeNull()
+  })
+
   it('uses the exact started input after replay when a retained older ACK is off-page', () => {
     const hydrated = timelineReducer(createTimelineState(sessionId), { type: 'hydrate', items: input.items })
     const resumed = timelineReducer(hydrated, { type: 'event', event: accept(objectiveId, '40') })
