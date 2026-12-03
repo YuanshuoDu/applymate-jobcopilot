@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
+import { TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA } from '@jobcopilot/agent-protocol'
 
 import { isCanonicalTaskGraphSourceManifestWeb, parseFinalTaskGraphSourceManifest, TASK_GRAPH_SOURCES_SCHEMA_VERSION,
   TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V3, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4 } from './final-task-graph-source-manifest'
@@ -15,6 +16,19 @@ const valid = {
 }
 
 describe('parseFinalTaskGraphSourceManifest', () => {
+  it('projects a closed private replacement as the existing v2 public source list', () => {
+    const publicManifest = { schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2, graphRevision: 4, historicalNodeIndices: [1, 2],
+      sources: [valid.sources[0], { ...valid.sources[0], sourceKey: key('C'), role: 'analyst', nodeIndex: 3 }] }
+    const proof = { originalNodeIndex: 1, repairNodeIndex: 2, replacementNodeIndex: 3, proof: '2'.repeat(64) }
+    const stored = { ...publicManifest, retiredNodeIndices: [], schemaVersion: TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA,
+      analystReplacement: proof }
+    expect(parseFinalTaskGraphSourceManifest(stored)).toEqual(publicManifest)
+    expect(parseFinalTaskGraphSourceManifest({ ...stored, historicalNodeIndices: [1] })).toBeNull()
+    expect(parseFinalTaskGraphSourceManifest({ ...stored, analystReplacement: { ...proof, taskId: 'private' } })).toBeNull()
+    expect(parseFinalTaskGraphSourceManifest({ ...stored, analystReplacement: { ...proof, replacementNodeIndex: 2 } })).toBeNull()
+    expect(parseFinalTaskGraphSourceManifest({ ...stored, schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2 })).toBeNull()
+  })
+
   it('projects only fixed, bounded positional fields and preserves valid outcome enums', () => {
     expect(valid.schemaVersion).toBe('agent-harness.v2.task-graph-sources.v1')
     expect(parseFinalTaskGraphSourceManifest(valid)).toEqual(valid)

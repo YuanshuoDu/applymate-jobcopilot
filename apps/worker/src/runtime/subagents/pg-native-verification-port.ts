@@ -5,7 +5,7 @@ import { transaction } from "./pg-store-persistence.js"
 import { lockTaskGraphScope, loadTaskGraph } from "./task-graph-pg-state.js"
 import { buildNativeChildPacketContent, buildNativeRootPacketContent, nativeVerificationRootPacketHistory } from "./native-verification-pg-evidence.js"
 import {
-  loadNativeVerificationOwnedState, nativeVerificationBindingDigest, nativeVerificationFrontier,
+  loadNativeVerificationOwnedState, nativeVerificationBindingDigest, nativeVerificationFrontier, nativeVerificationGraphLeavesReadiness,
   nativeVerificationTarget, type NativeVerificationOwnedState,
 } from "./native-verification-pg-bindings.js"
 import { ensureNativeVerificationControl, nativeVerificationControlContentMatches, type NativeVerificationControlTask } from "./native-verification-pg-request.js"
@@ -23,6 +23,7 @@ import { appendNativeUserSelfAttestations } from "./native-verification-user-evi
 import type { TaskGraphExecutionScope, TaskGraphReadScope } from "./task-graph-command-port.js"
 import type { LoadedGraph } from "./task-graph-pg-state.js"
 import type { PgSubagentPool } from "./types.js"
+import { readNativeTaskGraphTerminalAnalystReplacement } from "./task-graph-terminal-analyst-replacement.js"
 
 type Client = Pick<pg.PoolClient, "query">
 type LockedState = Readonly<{ parent: Record<string, unknown>; graph: LoadedGraph; state: NativeVerificationOwnedState }>
@@ -44,11 +45,11 @@ export function createPgNativeVerificationPort(pool: PgSubagentPool): NativeVeri
     async ensureRootGoal(input) {
       try { return await transaction(pool, async client => {
         await client.query(`SELECT set_config('app.user_id', $1, true)`, [input.scope.userId])
-        const locked = await lockAndLoad(client, input.scope, true)
+        const locked = await lockAndLoad(client, input.scope, true, true)
         if (!validCandidate(input.candidateText) || !rootStateReady(locked.state)) return emptyResult("unavailable")
         const children = await ensureChildrenInClient(client, input.scope, locked)
         if (children.status !== "passed") return children
-        const graphReadiness = graphLeavesReadiness(locked.graph, locked.state)
+        const graphReadiness = nativeVerificationGraphLeavesReadiness(locked.graph, locked.state)
         if (graphReadiness.pendingTaskIds.length) return combine(children, "pending", graphReadiness.pendingTaskIds)
         if (!graphReadiness.ready || !nativeVerificationTypedCriteriaReady(locked.graph)) return combine(children, "failed", [])
 
@@ -74,9 +75,9 @@ export function createPgNativeVerificationPort(pool: PgSubagentPool): NativeVeri
     async readRecoverableGoal(scope) {
       try { return await transaction(pool, async client => {
         await client.query(`SELECT set_config('app.user_id', $1, true)`, [scope.userId])
-        const locked = await lockAndLoad(client, scope, false)
+        const locked = await lockAndLoad(client, scope, false, true)
         if (!rootStateReady(locked.state) || !nativeVerificationTypedCriteriaReady(locked.graph)) return null
-        const graphReadiness = graphLeavesReadiness(locked.graph, locked.state)
+        const graphReadiness = nativeVerificationGraphLeavesReadiness(locked.graph, locked.state)
         if (!graphReadiness.ready) return null
         const proofs = await readNativeVerificationControlProofs(client, scope)
         const history = nativeVerificationHistory(proofs)
@@ -106,22 +107,28 @@ export function createPgNativeVerificationPort(pool: PgSubagentPool): NativeVeri
       }) } catch (error) { if (isDataUnavailable(error)) return null; throw error }
     },
     async readFailedRootSemanticRejection(input) {
-      return transaction(pool, async client => {
+      try { return await transaction(pool, async client => {
         await client.query(`SELECT set_config('app.user_id', $1, true)`, [input.scope.userId])
-        const locked = await lockAndLoad(client, input.scope, true)
+        const locked = await lockAndLoad(client, input.scope, true, true)
         return readNativeVerificationFailedRootRejectionWithClient(client, {
           ...input, stepId: input.scope.stepId, graph: locked.graph, state: locked.state,
         })
-      })
+      }) } catch (error) {
+        if (error instanceof Error && error.message === "native_verification_terminal_replacement_unavailable") return null
+        throw error
+      }
     },
   }
 }
 
-async function lockAndLoad(client: Client, scope: TaskGraphExecutionScope | TaskGraphReadScope, requireAdmission: boolean): Promise<LockedState> {
+async function lockAndLoad(client: Client, scope: TaskGraphExecutionScope | TaskGraphReadScope,
+  requireAdmission: boolean, readTerminalReplacement = false): Promise<LockedState> {
   if (scope.parentTaskId !== scope.rootTaskId) throw new Error("native_verification_root_scope_required")
   const parent = await lockTaskGraphScope(client, scope, requireAdmission)
-  const graph = await loadTaskGraph(client, scope, true)
-  const state = await loadNativeVerificationOwnedState(client, scope, graph.snapshot, true)
+  const loaded = await loadTaskGraph(client, scope, true)
+  const graph = readTerminalReplacement ? await readNativeTaskGraphTerminalAnalystReplacement(client, scope, loaded) : loaded
+  if (!graph) throw new Error("native_verification_terminal_replacement_unavailable")
+  const state = await loadNativeVerificationOwnedState(client, scope, graph.snapshot, true, graph)
   return { parent, graph, state }
 }
 
@@ -212,25 +219,6 @@ function nativeVerificationControlPacketMatches(task: NativeVerificationControlT
 
 function rootStateReady(state: NativeVerificationOwnedState): boolean {
   return state.criteriaValid && !state.turnGoalConflict && Boolean(state.goal) && state.nativeSourcesValid
-}
-
-function graphLeavesReadiness(graph: LoadedGraph, state: NativeVerificationOwnedState): Readonly<{ ready: boolean; pendingTaskIds: readonly string[] }> {
-  const nodes = state.snapshot?.nodes ?? []
-  const nativeKeys = new Set(nodes.filter(node => node.nativeDelegation).map(node => node.key))
-  const frontier = nativeVerificationFrontier(state), activeNative = new Set(frontier.map(node => node.key))
-  const superseded = new Set([...nativeKeys].filter(key => !activeNative.has(key)))
-  const leaves = nodes.filter(node => !nodes.some(child => child.dependsOn.includes(node.key)) || activeNative.has(node.key))
-  const repaired = new Set(graph.state?.repairSatisfiedNodeKeys ?? []), pending = new Set<string>()
-  let ready = true
-  for (const node of leaves) {
-    if (superseded.has(node.key) || repaired.has(node.key)) continue
-    const task = state.tasks.get(node.taskId)
-    if (!task || task.status !== "completed" || task.failureReason !== null || task.result === null) {
-      if (task && ACTIVE.has(task.status)) pending.add(task.id)
-      else ready = false
-    }
-  }
-  return { ready, pendingTaskIds: [...pending] }
 }
 
 function validCandidate(value: string): boolean {

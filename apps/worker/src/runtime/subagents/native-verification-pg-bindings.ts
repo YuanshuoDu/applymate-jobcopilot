@@ -5,6 +5,8 @@ import { digestNativeVerificationValue, canonicalNativeVerificationJson } from "
 import { parseTaskGraphSnapshot, type StoredTaskGraphNode, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import type { TaskGraphNativeSourceProvenance, TaskGraphReadScope } from "./task-graph-command-port.js"
 import { loadNativeVerificationSourceTasks, nativeVerificationSourceIsCurrent } from "./native-verification-pg-sources.js"
+import { taskGraphTerminalAnalystReplacement, type TaskGraphTerminalAnalystReplacement } from "./task-graph-terminal-analyst-replacement.js"
+import type { LoadedGraph } from "./task-graph-pg-state.js"
 
 export type NativeVerificationTask = Readonly<{
   id: string; parentTaskId: string | null; rootTaskId: string; turnId: string | null
@@ -22,6 +24,7 @@ export type NativeVerificationOwnedState = Readonly<{
   nativeSourcesValid: boolean
   turnGoalConflict: boolean
   turnInputDigest: string | null
+  terminalAnalystReplacement?: TaskGraphTerminalAnalystReplacement
   scope: TaskGraphReadScope
 }>
 export type NativeVerificationTarget = Readonly<{
@@ -46,7 +49,7 @@ function record(value: unknown): Row | null {
 }
 /** Loads only graph-owned tasks under the caller's locked root and Turn. */
 export async function loadNativeVerificationOwnedState(
-  client: Queryable, scope: TaskGraphReadScope, snapshotValue: unknown, lockTargets = true,
+  client: Queryable, scope: TaskGraphReadScope, snapshotValue: unknown, lockTargets = true, graph?: LoadedGraph,
 ): Promise<NativeVerificationOwnedState> {
   const snapshot = snapshotValue === null ? null : parseTaskGraphSnapshot(snapshotValue)
   const rootTurn = await client.query(`SELECT root."goal", root."successCriteria", turn."input"
@@ -105,10 +108,9 @@ export async function loadNativeVerificationOwnedState(
     }
   }
   const nativeSourcesValid = sources.every(source => nativeVerificationSourceIsCurrent(snapshot, source, sourceTasks.get(source.taskId), scope))
-  return { snapshot, tasks, sourceTasks, goal, criteria,
-    criteriaValid,
-    nativeSourcesValid,
-    turnGoalConflict, turnInputDigest, scope }
+  const replacement = graph && taskGraphTerminalAnalystReplacement(graph)
+  return { snapshot, tasks, sourceTasks, goal, criteria, criteriaValid, nativeSourcesValid, turnGoalConflict, turnInputDigest, scope,
+    ...(replacement ? { terminalAnalystReplacement: replacement } : {}) }
 }
 
 export type NativeVerificationObjective = Readonly<{ goal: string; criteria: readonly string[] }>
@@ -195,7 +197,27 @@ export function nativeVerificationBindingDigest(state: NativeVerificationOwnedSt
     const item = record(value)
     return item?.targetKind === "child"
   })
-  return digestNativeVerificationValue({ bindings, childReports: [...childReports].sort(compareCanonical) })
+  return digestNativeVerificationValue({ bindings, childReports: [...childReports].sort(compareCanonical),
+    ...(state.terminalAnalystReplacement ? { terminalAnalystReplacement: state.terminalAnalystReplacement.digest } : {}) })
+}
+
+export function nativeVerificationGraphLeavesReadiness(graph: LoadedGraph, state: NativeVerificationOwnedState): Readonly<{ ready: boolean; pendingTaskIds: readonly string[] }> {
+  const nodes = state.snapshot?.nodes ?? []
+  const activeNative = new Set(nativeVerificationFrontier(state).map(node => node.key))
+  const leaves = nodes.filter(node => !nodes.some(child => child.dependsOn.includes(node.key)) || activeNative.has(node.key))
+  const repaired = new Set(graph.state?.repairSatisfiedNodeKeys ?? []), pending = new Set<string>()
+  const historical = state.terminalAnalystReplacement
+  let ready = true
+  for (const node of leaves) {
+    if (node.nativeDelegation && !activeNative.has(node.key) || repaired.has(node.key)
+      || node.key === historical?.original.nodeKey || node.key === historical?.repair.nodeKey) continue
+    const task = state.tasks.get(node.taskId)
+    if (!task || task.status !== "completed" || task.failureReason !== null || task.result === null) {
+      if (task && ["queued", "waiting", "running", "retrying", "waiting_for_user"].includes(task.status)) pending.add(task.id)
+      else ready = false
+    }
+  }
+  return { ready, pendingTaskIds: [...pending] }
 }
 
 function typedReportDigest(value: unknown): string | null {
