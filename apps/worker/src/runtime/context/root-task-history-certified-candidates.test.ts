@@ -9,6 +9,7 @@ import { createPgDirectRootTaskHistoryStore } from "./root-task-history-direct-s
 import { ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE } from "./root-task-history-objective-snapshot.js"
 import { ROOT_TASK_HISTORY_SESSION_AUTHORIZATION_EVENT_TYPE } from "./root-task-history-session-memory.js"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { OBJECTIVE_ANALYST_LOCATION_PURPOSE } from "../turns/turn-question-contract.js"
 import { readRootTaskHistoryCertifiedCandidates } from "./root-task-history-certified-candidates.js"
 import { acquireRootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import type { RootTaskHistoryEligibleCoverageCertificate } from "./root-task-history-eligible-coverage-certificate.js"
@@ -271,6 +272,14 @@ function fixture(options: Options = {}) {
     if (sql.includes("page_meta") && sql.includes('event."sessionId" <> $1')) {
       trace.push("legacy-directory")
       return reply(sameSessionPage(undefined))
+    }
+    if (sql.startsWith("WITH current_step AS (") && sql.includes('AS "askOrdinal"')) {
+      expect(args.slice(0, 9)).toEqual([currentSession, currentTurn, input.rootTaskId, userId, input.stepId, ownerId,
+        input.lease.leaseVersion, OBJECTIVE_ANALYST_LOCATION_PURPOSE, "agent.plan.objective_location_question"])
+      expect(args).toHaveLength(10)
+      expect(args[9]).toBeGreaterThan(0)
+      return reply([{ currentOrdinal: 8, turnRevision: 4, stepId: null, toolCallId: null, askOrdinal: null,
+        askStatus: null, askAttempt: null, expected: null }])
     }
     throw new Error("Unexpected query in certified history fixture")
   })
