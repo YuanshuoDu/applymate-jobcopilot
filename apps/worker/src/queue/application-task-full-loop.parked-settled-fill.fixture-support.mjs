@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { isAbsolute, resolve } from "node:path"
+import { parkedSettledApplyPhaseMarker, readParkedSettledCommand, waitForParkedSettledWorker }
+  from "./application-task-full-loop.parked-settled-apply-observation.fixture.mjs"
 
 const DATABASE = "applymate_agent_brain_ci"
 const DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:5432/${DATABASE}`
@@ -149,41 +151,12 @@ async function assertRunnableQueue(queue, expected, allowTarget) {
   }
 }
 
-async function waitForWorker(queue) {
-  const deadline = Date.now() + 9_000
-  while (Date.now() < deadline) {
-    if (await queue.applyQueue.getWorkersCount() === 1) return
-    await new Promise(resolveWait => setTimeout(resolveWait, 50))
-  }
-  throw new Error("parked_settled_apply_worker_registration_timeout")
-}
-
-function readCommand(input) {
-  input.setEncoding("utf8")
-  return new Promise((resolveCommand, rejectCommand) => {
-    let buffer = ""
-    const cleanup = () => { input.off("data", onData); input.off("end", onEnd); input.off("error", onError) }
-    const onEnd = () => { cleanup(); rejectCommand(new Error("parked_settled_worker_input_closed")) }
-    const onError = () => { cleanup(); rejectCommand(new Error("parked_settled_worker_input_failed")) }
-    const onData = chunk => {
-      buffer += String(chunk)
-      if (buffer.length > 512) return onError()
-      const lines = buffer.split("\n")
-      buffer = lines.pop() ?? ""
-      if (!lines.length) return
-      cleanup()
-      resolveCommand(lines[0].trim())
-    }
-    input.on("data", onData); input.once("end", onEnd); input.once("error", onError)
-  })
-}
-
 export async function runParkedSettledFillWorker({ env, input, report, platform = process.platform }) {
   const guard = requireProtectedFixture(env, platform)
   const { Pool } = await import("pg")
   const workerPool = new Pool({ connectionString: guard.worker.connectionString, max: 4, connectionTimeoutMillis: 5_000 })
   const nominationPool = new Pool({ connectionString: guard.nomination.connectionString, max: 1, connectionTimeoutMillis: 5_000 })
-  let queue, applyWorker, applyRun, privateRuntime, applyResultsPool, closeSlots, redis, wakeObserver, runFailed = false
+  let queue, applyWorker, applyRun, privateRuntime, applyResultsPool, closeSlots, redis, wakeObserver, runFailed = false, phase = "worker_start_command"
   try {
     await Promise.all([assertRole(workerPool, guard.worker.login, false), assertRole(nominationPool, guard.nomination.login, true)])
     const [queueModule, privateModule, transportModule, shared, cloak, redisModule, applyResults, wakeDiagnostic, holdValidators, wakeTypes] = await Promise.all([
@@ -205,11 +178,14 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
       { exactApprovedFillWait: holdValidators.exactApprovedFillWait, scopeMatches: holdValidators.scopeMatches, parseWakeup: wakeTypes.parseWakeup })
     privateRuntime = await privateModule.startPrivateSettledFillRuntime(prepared)
     report("PARKED_SETTLED_FILL_READY")
-    const line = await readCommand(input)
+    const line = await readParkedSettledCommand(input)
     const match = /^run-parked-settled-apply (apply-submit-[a-f0-9]{64})$/.exec(line)
     if (!match) throw new Error("parked_settled_apply_command_invalid")
+    phase = "worker_exact_intent"
     const expected = await resolveExactIntent(workerPool, guard.userId, match[1], destination, shared.matchesApplyTaskSubmitPayload)
+    phase = "worker_queue_preflight"
     await assertRunnableQueue(queue, expected, true)
+    phase = "worker_guarded_setup"
     const ca = await (await import("node:fs/promises")).readFile(env.AGENT_TEST_TLS_CA_PATH)
     const socketPath = guard.socket + ".rs"
     if (socketPath === env.APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH) throw new Error("parked_settled_socket_conflict")
@@ -223,18 +199,22 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
     }
     applyWorker = await transportModule.createReviewedFixtureQueueWorker(queue, transport,
       job => { if (!matchesParkedSettledApplyJob(job, expected)) throw new Error("parked_settled_apply_job_scope_mismatch") })
+    phase = "worker_registration"
     applyRun = applyWorker.run().catch(() => { runFailed = true })
     await applyWorker.waitUntilReady()
-    await waitForWorker(queue)
+    await waitForParkedSettledWorker(queue)
+    phase = "worker_last_readiness"
     if (runFailed || await queue.applyQueue.isPaused() !== true) throw new Error("parked_settled_apply_queue_unpaused_early")
+    phase = "worker_armed_marker"
     report("PARKED_SETTLED_APPLY_ARMED")
-    const shutdown = await readCommand(input)
+    const shutdown = await readParkedSettledCommand(input)
     if (shutdown !== "shutdown") throw new Error("parked_settled_worker_shutdown_invalid")
     await applyWorker.close()
     await applyRun
     applyWorker = undefined
     applyRun = undefined
   } catch {
+    report(parkedSettledApplyPhaseMarker(phase))
     throw new Error("parked_settled_worker_failed")
   } finally {
     try { await applyWorker?.close(); await applyRun } catch {}

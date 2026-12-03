@@ -306,6 +306,25 @@ const PARKED_SETTLED_WORKER_MARKERS = new Set([
   "PARKED_SETTLED_FILL_READY", "PARKED_SETTLED_APPLY_ARMED", "REVIEWED_MULTIPART_CAPTURE bound",
   "REVIEWED_MULTIPART_START_ACKNOWLEDGED", "REVIEWED_MULTIPART_RECEIPT_OBSERVING", "REVIEWED_MULTIPART_RECEIPT_VERIFIED",
 ])
+const PARKED_SETTLED_APPLY_PHASE_PREFIX = "PARKED_SETTLED_APPLY_PHASE "
+const PARKED_SETTLED_APPLY_WEB_PHASES = new Set(["queue_preflight", "receiver_arm_command", "receiver_arm_wait",
+  "worker_start_command", "worker_armed_wait", "post_arm_queue_preflight", "worker_count_check", "complete"])
+const PARKED_SETTLED_APPLY_WORKER_PHASES = new Set(["worker_start_command", "worker_exact_intent", "worker_queue_preflight",
+  "worker_guarded_setup", "worker_registration", "worker_last_readiness", "worker_armed_marker"])
+function parseParkedSettledApplyWorkerPhase(line: unknown): string | null {
+  if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX)) return null
+  const phase = line.slice(PARKED_SETTLED_APPLY_PHASE_PREFIX.length)
+  return PARKED_SETTLED_APPLY_WORKER_PHASES.has(phase) ? phase : null
+}
+function parkedSettledApplyArmingDiagnostic(webPhase: unknown, lines: readonly string[] | undefined) {
+  const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX))
+  const workerPhase = markers.length === 0 ? "not_observed" : markers.length > 1 ? "ambiguous"
+    : parseParkedSettledApplyWorkerPhase(markers[0]) ?? "invalid"
+  return {
+    webPhase: typeof webPhase === "string" && PARKED_SETTLED_APPLY_WEB_PHASES.has(webPhase) ? webPhase : "unclassified",
+    workerPhase,
+  }
+}
 const PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX = "PARKED_SETTLED_WAKE_DIAGNOSTIC "
 const PARKED_SETTLED_WAKE_DIAGNOSTIC_CATEGORIES = new Set(["permission_denied", "transaction_aborted", "deadlock", "serialization",
   "constraint", "connection", "postgres_other", "non_postgres_query_error", "non_query"])
@@ -430,6 +449,7 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       const lines = parts.map(line => line.trim()).filter(line => mode === "workbench-submit-recovery-publisher"
         ? line === WORKBENCH_SUBMIT_RECOVERY_READY || line === WORKBENCH_SUBMIT_RECOVERY_SCAN || line === WORKBENCH_SUBMIT_RECOVERY_SCAN_EMPTY
         : mode === "parked-settled-fill-worker" ? PARKED_SETTLED_WORKER_MARKERS.has(line)
+          || line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX)
           || parseParkedSettledWakeDiagnostic(line) !== null : Boolean(line))
       target.push(...lines)
       if (target === child.lines) {
@@ -1422,6 +1442,24 @@ describe("Parked settled wake timeout diagnostic", () => {
       proof: { ...proof, headerGap: { family: "turn.input", reason: "size_limit" } } })}`)).toBeNull()
     expect(parseParkedSettledWakeDiagnostic(`${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}${JSON.stringify({ ...base,
       proof: { ...proof, headerGap: { family: "turn", reason: "raw_error" } } })}`)).toBeNull()
+  })
+})
+
+describe("Parked settled Apply arming diagnostic", () => {
+  it("projects only the fixed Web and Worker phase enums", () => {
+    expect(parkedSettledApplyArmingDiagnostic("receiver_arm_wait", [
+      `${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_exact_intent`,
+    ])).toEqual({ webPhase: "receiver_arm_wait", workerPhase: "worker_exact_intent" })
+    expect(parkedSettledApplyArmingDiagnostic("private detail", [])).toEqual({
+      webPhase: "unclassified", workerPhase: "not_observed",
+    })
+    expect(parkedSettledApplyArmingDiagnostic("worker_start_command", [
+      `${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_registration private detail`,
+    ])).toEqual({ webPhase: "worker_start_command", workerPhase: "invalid" })
+    expect(parkedSettledApplyArmingDiagnostic("worker_start_command", [
+      `${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_registration`,
+      `${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_last_readiness`,
+    ])).toEqual({ webPhase: "worker_start_command", workerPhase: "ambiguous" })
   })
 })
 
@@ -4176,6 +4214,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     let fill: ReviewedFillWitness | undefined
     let receiverArming = false
     let stage = "apply_pause", failure: Error | undefined
+    let applyArmingPhase = "queue_preflight"
     try {
       await queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 10_000)
       await stopFixture(worker)
@@ -4245,17 +4284,24 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       stage = "protected_apply_arming"
       await verifyRunnableQueueEmpty()
       if (!settledWorker.stdin || exited(settledWorker)) throw new Error("parked_settled_worker_command_unavailable")
+      applyArmingPhase = "receiver_arm_command"
       receiverArming = true
       receiverCommands.write("arm-reviewed-multipart-receiver\n")
+      applyArmingPhase = "receiver_arm_wait"
       await waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ARMED")
+      applyArmingPhase = "worker_start_command"
       settledWorker.stdin.write(`run-parked-settled-apply ${approved.workerTaskId}\n`)
+      applyArmingPhase = "worker_armed_wait"
       await waitLine(settledWorker, "PARKED_SETTLED_APPLY_ARMED")
+      applyArmingPhase = "post_arm_queue_preflight"
       await verifyRunnableQueueEmpty()
+      applyArmingPhase = "worker_count_check"
       await pollReviewed("parked_settled_apply_isolation_unconfirmed", async () => {
         const [paused, workers] = await Promise.all([queue.isPaused(), queue.getWorkersCount()])
         if (!paused || workers > 1) throw new Error("parked_settled_apply_isolation_unconfirmed")
         return workers === 1 ? true : null
       }, 10_000)
+      applyArmingPhase = "complete"
 
       stage = "synthetic_request"
       await queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 10_000)
@@ -4290,6 +4336,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
       console.log("PARKED_SETTLED_FINAL_ACK_VERIFIED")
     } catch (error: unknown) {
+      if (stage === "protected_apply_arming") {
+        try {
+          console.error("PARKED_SETTLED_APPLY_ARMING_DIAGNOSTIC "
+            + JSON.stringify(parkedSettledApplyArmingDiagnostic(applyArmingPhase, worker?.lines)))
+        } catch {}
+      }
       const detail = error instanceof Error && /^parked_settled_[a-z_]+$/.test(error.message) ? " " + error.message : ""
       failure = new Error("parked_settled_fixture_failed " + stage + detail)
     } finally {
