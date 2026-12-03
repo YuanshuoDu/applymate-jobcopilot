@@ -12,7 +12,7 @@ import { AgentPlaygroundWorkspace } from './AgentPlaygroundWorkspace'
 import { useAgentPlaygroundActions } from './useAgentPlaygroundActions'
 import { useAgentPlaygroundRun } from './useAgentPlaygroundRun'
 import { AgentSupervisorPanel } from '@/components/agent-workspace/v2/AgentSupervisorPanel'
-import { AgentSessionPauseResumeControl, parseAgentSessionControlStatus, postAgentSessionControl, useAgentSessionControlRefresh, type AgentSessionControlAction, type AgentSessionControlCommand } from '@/components/agent-workspace/v2/AgentSessionPauseResumeControl'
+import { AgentSessionPauseResumeControl, parseAgentSessionControlStatus, postAgentSessionControl, useAgentSessionControlRefresh, type AgentSessionControlAction, type AgentSessionControlCommand, type AgentSessionControlStatus } from '@/components/agent-workspace/v2/AgentSessionPauseResumeControl'
 import { sessionHeaderSubtitle, type AgentSessionsResponse } from '@/components/agent-workspace/session-view-model'
 import type { LogEntry, QuestionOption } from '@/components/agent-workspace/live-run-types'
 import type { SubmissionPolicySettings } from '@/components/agent-workspace/automation-policy'
@@ -25,8 +25,13 @@ import { AgentWorkspacePanels } from './AgentWorkspacePanels'
 
 // ── Main Page ─────────────────────────────────────────────────────────────────
 
-export function isDurableTurnRunning(status: ActiveTurnStatus | undefined): boolean {
-  return status === 'queued' || status === 'in_progress'
+export function isAgentHeaderRunning(
+  turnStatus: ActiveTurnStatus | undefined,
+  controlStatus: AgentSessionControlStatus | null,
+  legacyRunning: boolean,
+): boolean {
+  if (controlStatus === 'paused' || controlStatus === 'resuming') return false
+  return turnStatus === 'queued' || turnStatus === 'in_progress' || legacyRunning
 }
 
 const previewApplicationReviewJob: ApplyReadyJob = {
@@ -156,7 +161,7 @@ export function AgentPlaygroundPage({ seedApplicationReviewQueue = false }: { se
 
   // Waiting gates remain in activeTurn for Stop/Steer/approval controls, but
   // the header should reserve Running for work that is actively progressing.
-  const isRunning = isDurableTurnRunning(activeTurn?.status) || !!currentRole || (runLog.length > 0 && !runDone)
+  const isRunning = isAgentHeaderRunning(activeTurn?.status, controlStatus, !!currentRole || (runLog.length > 0 && !runDone))
   const visibleWaitingQuestion = waitingQuestion && runLog.some(entry =>
     entry.type === 'orchestrator_question'
       && entry.questionId === waitingQuestion.id
