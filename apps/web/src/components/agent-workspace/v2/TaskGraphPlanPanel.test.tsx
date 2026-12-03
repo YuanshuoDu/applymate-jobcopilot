@@ -33,12 +33,13 @@ type RepairReadinessFixtureOptions = {
   repairStatus?: 'queued' | 'running' | 'completed'
   downstreamStatus?: 'waiting' | 'queued' | 'completed'
   receipt?: 'exact' | 'foreign'
+  omitTargetVerification?: boolean
   extra?: 'blocker' | 'transitive_blocker' | 'unknown' | 'pending' | 'duplicate_repair'
   graphKind?: 'typed' | 'legacy' | 'foreign_repair' | 'partial_repair' | 'multi_check_repair' | 'location'
 }
 
 function repairReadinessFixture({
-  repairStatus = 'queued', downstreamStatus = 'waiting', receipt, extra, graphKind = 'typed',
+  repairStatus = 'queued', downstreamStatus = 'waiting', receipt, omitTargetVerification = false, extra, graphKind = 'typed',
 }: RepairReadinessFixtureOptions = {}) {
   const location = graphKind === 'location'
   const extraCriterion = { id: 'evidence-count', check: { kind: 'evidence_count_gte', minimum: 1 } }
@@ -93,7 +94,7 @@ function repairReadinessFixture({
   const scopedRows = ownedTasks.map(task => ({
     ...task, attemptCount: 1,
     failureReason: task.id === scout.taskId ? 'task_graph_verification_failed' : null,
-    result: task.id === scout.taskId ? result('failed', targetCriteria) : task.id === repair.taskId && repairStatus === 'completed' ? {
+    result: task.id === scout.taskId && !omitTargetVerification ? result('failed', targetCriteria) : task.id === repair.taskId && repairStatus === 'completed' ? {
       ...result('passed', criteria),
       ...(receipt ? { taskGraphRepairReceipt: {
         schemaVersion: 'agent-harness.v2.task-graph-repair-receipt.v1', graphRootTaskId: 'root-task',
@@ -244,6 +245,20 @@ describe('TaskGraphPlanPanel', () => {
         nodes: summary.nodes.map((node, index) => index === 2 ? candidate : node) } }
       const html = renderRepairReadiness(fixture, ledger)
       expect(html).toContain('data-task-graph-repair-attention="true"')
+      expect(downstreamReadiness(html)).toBe('Blocked by a dependency · Repair verification evidence unavailable')
+    }
+  })
+
+  it('keeps the matched repair visible for attention when the owner read loses its target proof', () => {
+    const fixture = repairReadinessFixture({ repairStatus: 'completed', receipt: 'exact', omitTargetVerification: true })
+    const { verificationSummary, ...ledgerWithoutSummary } = fixture.ledger
+    expect(verificationSummary?.nodes[0]).toEqual({ status: 'unavailable' })
+    expect(fixture.ledger.projection.nodes[2]).toMatchObject({ repairTargetNodeIndex: 0, repairTargetCheckIndexes: [0] })
+    for (const ledger of [fixture.ledger, ledgerWithoutSummary]) {
+      const html = renderRepairReadiness(fixture, JSON.parse(JSON.stringify(ledger)))
+      const repairCard = html.slice(html.indexOf('Repeat the Scout check'))
+      expect(repairCard).toContain('data-task-graph-repair-attention="true"')
+      expect(html).toContain('Find candidate jobs — Failed')
       expect(downstreamReadiness(html)).toBe('Blocked by a dependency · Repair verification evidence unavailable')
     }
   })

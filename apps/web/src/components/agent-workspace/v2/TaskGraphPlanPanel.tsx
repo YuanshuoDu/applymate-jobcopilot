@@ -161,9 +161,10 @@ function TaskGraphPlanSection({ plan, successCriteria, verificationSummary, fail
 }) {
   const repairAttention = projectRepairAttentionSummaries(plan, verificationSummary)
   const readinessLabels = projectTaskGraphReadinessLabels(plan, verificationSummary, repairAttention)
-  const visibleRepairAttention = repairAttention.map((attention, index) => {
-    const completed = plan.nodes[index]?.status === 'completed'
-    return completed && repairSummaryProvesChecks(verificationSummary?.nodes[index], attention) ? null : attention
+  const showRepairAttention = repairAttention.map((attention, index) => {
+    const node = plan.nodes[index]!, target = verificationSummary?.nodes[node.repairTargetNodeIndex ?? -1]
+    if (attention) return node.status !== 'completed' || !repairSummaryProvesChecks(verificationSummary?.nodes[index], attention)
+    return node.repairTargetCheckIndexes?.some(check => !target || target.status === 'unavailable' || !target.checks[check]) ?? false
   })
   const replacementNodeIndexes = new Set(failedBranchReplacement?.successorNodeIndexes ?? [])
   return (
@@ -187,9 +188,9 @@ function TaskGraphPlanSection({ plan, successCriteria, verificationSummary, fail
               {taskGraphPlanLabel(lang, 'agent.taskGraph.failedBranchReplacement.successor')}
             </span>}
             {node.repairTargetGoal && <div data-task-graph-repair-target="true">{taskGraphPlanLabel(lang, 'agent.taskGraph.repairAttemptFor')} {node.repairTargetGoal}</div>}
-            {visibleRepairAttention[index] && <div data-task-graph-repair-attention="true">
+            {showRepairAttention[index] && <div data-task-graph-repair-attention="true">
               <strong>{taskGraphPlanLabel(lang, 'agent.taskGraph.repairChecksNeedingAttention')}</strong>
-              <TaskGraphVerificationSummary node={visibleRepairAttention[index]} lang={lang} />
+              <TaskGraphVerificationSummary node={repairAttention[index]} lang={lang} />
             </div>}
             {verificationSummary && <TaskGraphVerificationSummary node={verificationSummary.nodes[index]} lang={lang} />}
             <div>{t('agent.status')}: {node.status ? taskGraphPlanLabel(lang, STATUS_LABELS[node.status]) : taskGraphPlanLabel(lang, 'agent.taskGraph.statusUnavailable')}</div>
