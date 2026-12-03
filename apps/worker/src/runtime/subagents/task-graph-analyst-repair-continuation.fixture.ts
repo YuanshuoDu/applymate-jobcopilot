@@ -5,6 +5,7 @@ import { canonicalJson } from "@jobcopilot/shared"
 import { remapTaskGraphVerificationCheckDependencies, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import { parseTaskGraphSnapshot, taskGraphItemId } from "./task-graph-snapshot.js"
+import { readRepairContinuationFinalReceipt, type RepairContinuationFinalReceiptScope } from "./task-graph-analyst-repair-continuation-final-receipt.fixture.js"
 
 export const repairContinuationObjective = "Analyze at least 25 percent of both independently discovered cohorts."
 export const repairContinuationLocations = ["dublin"] as const
@@ -143,7 +144,7 @@ export function createRepairContinuationChildAdapter(
   }
 }
 
-type FinalScope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string; finalItemId: string }>
+type FinalScope = RepairContinuationFinalReceiptScope
 type Row = Record<string, unknown>
 
 function sourcePositions(manifest: Row | undefined): unknown[] {
@@ -154,20 +155,12 @@ function sourcePositions(manifest: Row | undefined): unknown[] {
 export async function readRepairContinuationFinalFacts(database: Pick<Pool, "connect">, scope: FinalScope,
   selection: { analystIndex: number; historicalIndices: readonly number[] } = { analystIndex: 4, historicalIndices: [2, 3] },
 ) {
-  const { userId, sessionId, turnId, rootTaskId, finalItemId } = scope
+  const { userId, sessionId, turnId, rootTaskId } = scope
   const client = await database.connect()
   try {
     await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
     await client.query("SELECT set_config('app.user_id', $1, true)", [userId])
-    const { rows: parents } = await client.query<Row>(
-      `SELECT session."userId", turn."id", turn."sessionId", turn."rootTaskId", turn."status", turn."finalResponse"
-       FROM "agent_sessions" AS session JOIN "agent_turns" AS turn ON turn."sessionId" = session."id" AND turn."userId" = session."userId"
-       WHERE session."id" = $1 AND session."userId" = $2 AND turn."id" = $3 AND turn."rootTaskId" = $4`,
-      [sessionId, userId, turnId, rootTaskId])
-    const turn = parents[0]
-    if (parents.length !== 1 || turn?.status !== "completed" || typeof turn.finalResponse !== "string") {
-      throw new Error("Coverage witness has no completed owned Turn")
-    }
+    const { turn, finalResponse, finalItemId } = await readRepairContinuationFinalReceipt(client, scope)
 
     const { rows: items } = await client.query<Row>(
       `SELECT "id", "sessionId", "turnId", "taskId", "type", "status", "phase", "revision", "content" FROM "agent_items"
@@ -177,7 +170,7 @@ export async function readRepairContinuationFinalFacts(database: Pick<Pool, "con
       && row.status === "completed" && row.phase === "final_answer")
     const graph = items.find(row => row.id === taskGraphItemId(rootTaskId) && row.type === "task_graph")
     const content = object(finalItem?.content), manifest = object(content?.taskGraphSources)
-    const final = object(JSON.parse(turn.finalResponse) as unknown)
+    const final = object(JSON.parse(finalResponse) as unknown)
     if (items.length !== 2 || !finalItem || !graph || typeof graph.revision !== "number" || !manifest
       || manifest.graphRevision !== graph.revision || !final || typeof final.response !== "string"
       || final.response !== content?.text || canonicalJson(final) !== canonicalJson(content.final)) {
@@ -222,7 +215,7 @@ export async function readRepairContinuationFinalFacts(database: Pick<Pool, "con
     const stream = object(redact("item.completed", itemCompleted, { sessionId, turnId, itemId: finalItemId, taskId: rootTaskId }))
     const publicManifest = object(object(stream?.content)?.taskGraphSources)
     return {
-      final, manifest, detail, positions: sourcePositions(manifest), publicPositions: sourcePositions(publicManifest),
+      finalItemId, final, manifest, detail, positions: sourcePositions(manifest), publicPositions: sourcePositions(publicManifest),
       historicalDetails: selection.historicalIndices.map(index => sourceDetail(index)),
       foreignDetail: sourceDetail(selection.analystIndex, userId + "-foreign"),
       publicText: JSON.stringify({ detail, stream }),
