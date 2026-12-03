@@ -34,7 +34,7 @@ function node(key: string, role: "writer" | "reviewer", slot: number, ref: typeo
 function context(_role: "writer" | "reviewer", jobId: string, dependency?: { key: string; taskId: string; role: "writer" | "reviewer"; ref: typeof ref1 }) {
   return { selectedJobPreparation: { jobId }, ...(dependency ? { taskGraphDependencyResults: {
     schemaVersion: "agent-harness.v2.task-graph.dependency-evidence", items: [{ dependencyKey: dependency.key,
-      dependencyTaskId: dependency.taskId, role: dependency.role, taskStatus: "completed",
+      ...(dependency.role === "reviewer" ? { dependencyTaskId: dependency.taskId } : {}), role: dependency.role, taskStatus: "completed",
       result: projection(dependency.role, dependency.ref, dependency.role === "reviewer" ? "needs_revision" : "passed") }],
   } } : {}) }
 }
@@ -56,7 +56,7 @@ function fixture(corrected = false) {
       intent: { kind: "selected_job_batch_preparation", version: 1 }, verifiedShortlistSelection: selection } }
   const versions = [ { ...ref1, artifactType: "cover_letter", taskId: "writer-1", content: content1, previousHash: null, toolCallId: "write-call-1" },
     { ...ref2, artifactType: "cover_letter", taskId: "writer-1b", content: content2, previousHash: ref1.contentHash, toolCallId: "write-call-2" } ]
-  mocks.graph.mockResolvedValue({ item: { id: scope.graphItemId, revision: scope.graphRevision }, snapshot: {}, state: {} })
+  mocks.graph.mockResolvedValue({ item: { id: scope.graphItemId, revision: scope.graphRevision, status: "streaming" }, snapshot: {}, state: {} })
   mocks.current.mockReturnValue({ revision: scope.graphRevision, nodes })
   mocks.digest.mockResolvedValue(sourceDigest)
   mocks.head.mockResolvedValue(currentRef)
@@ -91,11 +91,21 @@ describe("readSelectedJobBatchReviewedArtifactWithClient", () => {
     expect(await readSelectedJobBatchReviewedArtifactWithClient(state.client, { ...scope, slotId: "slot-4" })).toBeNull()
   })
 
-  it.each(["wrong job", "wrong writer dependency", "source drift", "head drift", "missing tool receipt", "changed version", "changed prior reviewer"])(
+  it("accepts the full command-side client message ID range and rejects overlong values", async () => {
+    const state = fixture()
+    state.row.input.clientMessageId = `batch / ${"x".repeat(248)}`
+    expect(await readSelectedJobBatchReviewedArtifactWithClient(state.client, scope)).not.toBeNull()
+    state.row.input.clientMessageId += "x"
+    expect(await readSelectedJobBatchReviewedArtifactWithClient(state.client, scope)).toBeNull()
+  })
+
+  it.each(["wrong job", "wrong writer key", "wrong writer reference", "extra dependency", "source drift", "head drift", "missing tool receipt", "changed version", "changed prior reviewer"])(
     "denies %s evidence", async reason => {
       const state = fixture(true)
       if (reason === "wrong job") (state.contexts[0]!.context as { selectedJobPreparation: { jobId: string } }).selectedJobPreparation.jobId = "job-2"
-      if (reason === "wrong writer dependency") (state.contexts[1]!.context as { taskGraphDependencyResults: { items: Array<{ dependencyTaskId: string }> } }).taskGraphDependencyResults.items[0]!.dependencyTaskId = "other"
+      if (reason === "wrong writer key") (state.contexts[1]!.context as { taskGraphDependencyResults: { items: Array<{ dependencyKey: string }> } }).taskGraphDependencyResults.items[0]!.dependencyKey = "other"
+      if (reason === "wrong writer reference") (state.contexts[1]!.context as { taskGraphDependencyResults: { items: Array<{ result: { artifactRef: typeof ref1 } }> } }).taskGraphDependencyResults.items[0]!.result.artifactRef = { ...ref1, artifactId: "other" }
+      if (reason === "extra dependency") (state.contexts[1]!.context as { taskGraphDependencyResults: { items: unknown[] } }).taskGraphDependencyResults.items.push({ role: "analyst" })
       if (reason === "source drift") mocks.digest.mockResolvedValue(`sha256:${"c".repeat(64)}`)
       if (reason === "head drift") mocks.head.mockResolvedValue(ref1)
       if (reason === "missing tool receipt") mocks.receipt.mockResolvedValue(false)

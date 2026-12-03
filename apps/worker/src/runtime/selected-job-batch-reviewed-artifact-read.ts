@@ -1,9 +1,10 @@
 import type { PoolClient } from "pg"
 import {
-  parseSelectedJobBatchGraph, parseSelectedJobBatchReviewedProof, parseVerifiedShortlistSelectionBinding,
-  SELECTED_JOB_BATCH_PREPARATION_INTENT, SELECTED_JOB_BATCH_REVIEWED_PROOF_SCHEMA, SELECTED_JOB_BATCH_SLOT_IDS,
-  type SelectedJobBatchReviewedProof, type SelectedJobBatchSlotId,
+  parseSelectedJobBatchGraph, parseVerifiedShortlistSelectionBinding,
+  SELECTED_JOB_BATCH_PREPARATION_INTENT, SELECTED_JOB_BATCH_SLOT_IDS, type SelectedJobBatchSlotId,
 } from "@jobcopilot/agent-protocol"
+import { parseSelectedJobBatchReviewedProof, SELECTED_JOB_BATCH_REVIEWED_PROOF_SCHEMA,
+  type SelectedJobBatchReviewedProof } from "@jobcopilot/shared"
 import { findCurrentDraftHeadWithClient, findReviewReceiptWithClient } from "../db/agent-artifact-repo.js"
 import { isSelectedJobBatchCorrectionSuccessor, readSelectedJobBatchCorrectionPriorEvidence,
   type SelectedJobBatchArtifactVersion, type SelectedJobBatchArtifactVersionScope } from "./multi-selected-job-correction-evidence.js"
@@ -24,7 +25,7 @@ export type SelectedJobBatchReviewedArtifactScope = Readonly<{
 type Version = SelectedJobBatchArtifactVersion & Readonly<{ toolCallId: string }>
 type Context = Readonly<{ taskId: string; role: string; taskType: string; status: string; context: unknown }>
 const SHA = /^sha256:[a-f0-9]{64}$/
-const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
+const ID = /^[^\s\u0000-\u001f\u007f]{1,256}$/
 const GOAL = "Prepare draft materials for the selected Jobs from the verified shortlist. Do not submit applications."
 
 /** Caller holds the tenant transaction and the selected Job's source-material fence. */
@@ -77,7 +78,7 @@ export async function readSelectedJobBatchReviewedArtifactWithClient(
       const correctionContext = record(contexts.get(writer.taskId)?.context)
       const dependency = record(correctionContext?.taskGraphDependencyResults), items = dependency?.items
       const priorReviewers = Array.isArray(items) ? items.map(record).filter(item => item?.role === "reviewer") : []
-      if (priorReviewers.length !== 1 || priorReviewers[0]?.dependencyKey !== chain.initial.reviewer.key
+      if (!Array.isArray(items) || items.length !== 1 || priorReviewers.length !== 1 || priorReviewers[0]?.dependencyKey !== chain.initial.reviewer.key
         || priorReviewers[0]?.dependencyTaskId !== chain.initial.reviewer.taskId) return null
       const prior = await readSelectedJobBatchCorrectionPriorEvidence({ userId: scope.userId, sessionId: scope.sessionId, jobId,
         writer: chain.initial.writer, reviewer: chain.initial.reviewer,
@@ -115,7 +116,7 @@ async function readBatchBinding(client: Client, scope: SelectedJobBatchReviewedA
   const row = rows.rows[0], input = record(row.input), intent = record(input?.intent)
   const content = input?.content, part = Array.isArray(content) && content.length === 1 ? record(content[0]) : null
   if (row.id !== scope.sourceTurnId || row.sessionId !== scope.sessionId || row.userId !== scope.userId || row.rootTaskId !== scope.rootTaskId
-    || !input || !keys(input, "clientMessageId,content,goal,intent,verifiedShortlistSelection") || !id(input.clientMessageId)
+    || !input || !keys(input, "clientMessageId,content,goal,intent,verifiedShortlistSelection") || !boundedMessageId(input.clientMessageId)
     || input.goal !== GOAL || !part || !keys(part, "text,type") || part.type !== "text" || part.text !== GOAL
     || !intent || !keys(intent, "kind,version") || intent.kind !== SELECTED_JOB_BATCH_PREPARATION_INTENT.kind
     || intent.version !== SELECTED_JOB_BATCH_PREPARATION_INTENT.version) return null
@@ -148,7 +149,8 @@ function validContexts(writer: TaskGraphCurrentNode, reviewer: TaskGraphCurrentN
     || !correction && Object.hasOwn(wc, "taskGraphDependencyResults")) return false
   const dependency = record(rc.taskGraphDependencyResults), items = dependency?.items
   const writerItems = Array.isArray(items) ? items.map(record).filter(item => item?.role === "writer") : []
-  if (writerItems.length !== 1 || writerItems[0]?.dependencyTaskId !== writer.taskId || writerItems[0]?.dependencyKey !== writer.key) return false
+  if (!Array.isArray(items) || items.length !== 1 || writerItems.length !== 1 || writerItems[0]?.dependencyKey !== writer.key
+    || Object.hasOwn(writerItems[0]!, "dependencyTaskId")) return false
   const projection = writer.resultProjection
   return !!projection && projection.availability === "available" && projection.role === "writer"
     && sameRef(writerArtifactReferenceFromTaskContext(rc, jobId), projection.artifactRef)
@@ -186,6 +188,7 @@ function validScope(value: unknown): value is SelectedJobBatchReviewedArtifactSc
     && SELECTED_JOB_BATCH_SLOT_IDS.some(slot => slot === row.slotId)
 }
 function id(value: unknown): value is string { return typeof value === "string" && ID.test(value) }
+function boundedMessageId(value: unknown): value is string { return typeof value === "string" && value.length > 0 && value.length <= 256 }
 function toolId(value: unknown): value is string { return typeof value === "string" && value.length <= 256 && value.trim().length > 0 }
 function keys(row: Record<string, unknown>, expected: string): boolean { return Object.keys(row).sort().join(",") === expected }
 function record(value: unknown): Record<string, unknown> | null {
