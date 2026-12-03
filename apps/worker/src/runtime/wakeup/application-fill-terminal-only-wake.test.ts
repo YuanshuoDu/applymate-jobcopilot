@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import type { LeasePool } from "../turns/lease.js"
-import { prepareApplicationFillTerminalOnlyWake, readApplicationFillTerminalOnlyWake,
+import { prepareApplicationFillTerminalOnlyWake, readApplicationFillTerminalOnlyWakeScope,
   selectApplicationFillTerminalOnlyWake } from "./application-fill-terminal-only-wake.js"
 import type { ApplicationFillTerminalOnlyWake } from "./types.js"
 
@@ -19,9 +19,9 @@ describe("private pre-intent Fill wake nomination", () => {
     expect(prepared.nominate(input)).toBe(true)
     input.rootTaskId = "another-root"
     expect(prepared.nominate(input)).toBe(false)
-    expect(readApplicationFillTerminalOnlyWake(pool, prepared.capability)).toEqual({ scope, dispatch: undefined })
-    expect(() => readApplicationFillTerminalOnlyWake({ connect: vi.fn() }, prepared.capability)).toThrow("capability_unavailable")
-    expect(() => readApplicationFillTerminalOnlyWake(pool, {} as ApplicationFillTerminalOnlyWake)).toThrow("capability_unavailable")
+    expect(readApplicationFillTerminalOnlyWakeScope(pool, prepared.capability)).toEqual(scope)
+    expect(() => readApplicationFillTerminalOnlyWakeScope({ connect: vi.fn() }, prepared.capability)).toThrow("capability_unavailable")
+    expect(() => readApplicationFillTerminalOnlyWakeScope(pool, {} as ApplicationFillTerminalOnlyWake)).toThrow("capability_unavailable")
   })
 
   it.each([{ userId: "other-owner" }, { approvalId: "other-approval" }, { fillerAttemptCount: 0 },

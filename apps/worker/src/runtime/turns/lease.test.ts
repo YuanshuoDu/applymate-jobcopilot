@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
+import { applicationFillTerminalOnlyReceiptKey } from "@jobcopilot/shared"
 
 import {
   claimTurnLease,
@@ -8,6 +9,7 @@ import {
   renewTurnLease,
   TurnLeaseError,
   TURN_MAX_LEASE_MS,
+  TurnPrivateCompletionPendingError,
   type LeasePool,
   type TurnLease,
 } from "./lease.js"
@@ -19,12 +21,15 @@ const row = {
 }
 function normalizedSql(sql: string): string { return sql.replace(/\s+/g, " ").trim() }
 
-function fakePool(rows: unknown[] = [row], sessionStatus = "running", sessionUserId = "user_1", rootRows?: unknown[]) {
+function fakePool(rows: unknown[] = [row], sessionStatus = "running", sessionUserId = "user_1", rootRows?: unknown[], privateReceipt = false) {
   const calls: Array<[string, unknown[]?]> = []
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push([sql, params])
       if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "42" }], rowCount: 1 }
+      if (sql.startsWith('SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" = $1 LIMIT 1')) {
+        return privateReceipt ? { rows: [{ privateCompletion: true }], rowCount: 1 } : { rows: [], rowCount: 0 }
+      }
       if (sql.includes('SELECT session."userId"')) {
         return ["missing", "aborted", "archived"].includes(sessionStatus) ? { rows: [], rowCount: 0 } : { rows: [{ userId: sessionUserId }], rowCount: 1 }
       }
@@ -104,13 +109,32 @@ describe("database Turn lease", () => {
     const result = await claimTurnLease(fake.pool, payload, now)
     expect(result).toMatchObject({ ...payload, userId: "user_1", leaseVersion: 8 })
     expect(fake.calls.filter(([sql]) => sql.includes('UPDATE "agent_turns"')).length).toBe(1)
-    expect(fake.calls.find(([sql]) => sql.includes('UPDATE "agent_turns"'))?.[0]).toContain("status\" = 'queued'")
+    const claimUpdate = fake.calls.find(([sql]) => sql.includes('UPDATE "agent_turns"'))
+    expect(claimUpdate?.[0]).toContain("status\" = 'queued'")
+    expect(normalizedSql(claimUpdate?.[0] ?? "")).toContain(
+      'AND NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" = $6)',
+    )
+    expect(claimUpdate?.[1]?.[5]).toBe(applicationFillTerminalOnlyReceiptKey(payload.turnId))
     expect(fake.calls.find(([sql]) => sql.includes('SELECT session."userId"'))?.[0]).toContain("status\" NOT IN ('aborted', 'archived')")
     expect(fake.calls.find(([sql]) => sql.includes('SELECT session."userId"'))?.[0]).not.toContain('controlGate')
     expect(fake.calls.find(([sql]) => sql.includes('SELECT session."userId"'))?.[0]).toContain("FOR UPDATE")
     expect(fake.calls.find(([sql]) => sql.includes('UPDATE "agent_turns"'))?.[0]).toContain('session."status" NOT IN (\'aborted\', \'archived\')')
     expect(fake.calls[0][0]).toBe("BEGIN")
     expect(fake.calls.findIndex(([sql]) => sql.includes('SELECT session."userId"'))).toBeLessThan(fake.calls.findIndex(([sql]) => sql.includes('UPDATE "agent_turns"')))
+  })
+
+  it("defers a private completion receipt after owner scoping and before ordinary claim", async () => {
+    const fake = fakePool([row], "running", "user_1", undefined, true)
+    await expect(claimTurnLease(fake.pool, payload, now)).rejects.toBeInstanceOf(TurnPrivateCompletionPendingError)
+    const ownerFence = fake.calls.findIndex(([sql]) => sql.includes('SELECT session."userId"'))
+    const tenant = fake.calls.findIndex(([sql]) => sql.includes("set_config('app.user_id'"))
+    const marker = fake.calls.findIndex(([sql]) => sql.startsWith('SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" = $1 LIMIT 1'))
+    expect(fake.calls[marker]?.[1]).toEqual([applicationFillTerminalOnlyReceiptKey(payload.turnId)])
+    expect(ownerFence).toBeGreaterThan(-1)
+    expect(tenant).toBeGreaterThan(ownerFence)
+    expect(marker).toBeGreaterThan(tenant)
+    expect(fake.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
+    expect(fake.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true)
   })
 
   it.each(["missing", "aborted", "archived"])("does not claim a Turn whose session is %s", async (sessionStatus) => {

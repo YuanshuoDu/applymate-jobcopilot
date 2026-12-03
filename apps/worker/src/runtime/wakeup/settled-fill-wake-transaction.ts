@@ -89,7 +89,7 @@ export async function readLockedReviewedSubmitWake(client: Client, payload: Agen
   if (!idleRoot(root) && !rootTerminal(root) && root.interruptRequestedAt === null) throw unavailable()
   if (!completedFiller(filler) && !fillerTerminal(filler) && filler.interruptRequestedAt === null) throw unavailable()
   const disposition: HoldDisposition = parked && idleRoot(root) && completedFiller(filler) ? exactWait.disposition : BLOCKED
-  return { disposition, identity: exactWait.identity, root, filler, app, sourceTurnId: marker.sourceTurnId }
+  return { disposition, identity: exactWait.identity, root, filler, app, sourceTurnId: marker.sourceTurnId, wakeEvent: events.rows.find(row => row.type === "turn.wakeup") }
 }
 
 async function lockRoot(client: Client, payload: AgentTurnWakeupPayload, rootTaskId: string, userId: string): Promise<Row | null> {

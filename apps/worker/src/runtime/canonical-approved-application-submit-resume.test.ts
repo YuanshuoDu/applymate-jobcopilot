@@ -1,20 +1,28 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { Pool } from "pg"
-import { buildAgentSourceMaterialFenceKey } from "@jobcopilot/shared"
+import { APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_SCHEMA, buildAgentSourceMaterialFenceKey } from "@jobcopilot/shared"
 import type { CanonicalApprovedApplicationSubmitResumeProof } from "./canonical-approved-application-submit-resume-proof.js"
 import { prepareApprovedApplicationFillTerminal } from "./canonical-approved-application-submit-resume.js"
 import type { CanonicalTurnState } from "./canonical-turn-state.js"
+import * as gates from "./session-gate.js"
 import { TASK_GRAPH_FINAL_SUMMARY_BINDING, type TaskGraphFinalSummaryBinding } from "./subagents/task-graph-final-summary-binding.js"
 import { reduceTaskGraphFinalSummary } from "./subagents/task-graph-final-summary.js"
 import { taskGraphItemId } from "./subagents/task-graph-snapshot.js"
 import type { TurnLease } from "./turns/lease.js"
 
-const { readProof, readClaim } = vi.hoisted(() => ({ readProof: vi.fn(), readClaim: vi.fn() }))
+const { readProof, readClaim, readTerminalOnly, revalidateReceipt, ackReceipt } = vi.hoisted(() => ({
+  readProof: vi.fn(), readClaim: vi.fn(), readTerminalOnly: vi.fn(), revalidateReceipt: vi.fn(), ackReceipt: vi.fn(),
+}))
 vi.mock("./canonical-approved-application-submit-resume-proof.js", async importOriginal => ({
   ...await importOriginal<typeof import("./canonical-approved-application-submit-resume-proof.js")>(),
   readCanonicalApprovedApplicationSubmitResumeProof: readProof,
 }))
-vi.mock("./turns/approved-fill-terminal-claim.js", () => ({ getApprovedFillTerminalClaim: readClaim }))
+vi.mock("./turns/approved-fill-terminal-claim.js", () => ({
+  getApprovedFillTerminalClaim: readClaim, getApplicationFillTerminalOnlyClaim: readTerminalOnly,
+}))
+vi.mock("./wakeup/application-fill-terminal-only-receipt.js", () => ({
+  revalidateApplicationFillTerminalOnlyClaim: revalidateReceipt, acknowledgeApplicationFillTerminalOnlyReceipt: ackReceipt,
+}))
 
 const rootTaskId = "root-fill"
 const lease: TurnLease = {
@@ -30,6 +38,15 @@ const proof: CanonicalApprovedApplicationSubmitResumeProof = {
   materialHash: "c".repeat(64), answersHash: "d".repeat(64), approvalScopeHash: "e".repeat(64),
   state: "form_filled", workerTaskId: null, outboxId: null,
 }
+const privateProof = { ...proof, approvalId: `application-fill:${proof.applicationTaskId}:${proof.turnId}`,
+  waitItemId: `agent-wait:approval:application-fill:${proof.applicationTaskId}:${proof.turnId}` }
+const terminalOnly = { dispatchGeneration: 2, receipt: {
+  schemaVersion: APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_SCHEMA, userId: proof.userId, sessionId: proof.sessionId, fillTurnId: proof.turnId,
+  rootTaskId, applicationTaskId: proof.applicationTaskId, jobId: proof.jobId, approvalId: privateProof.approvalId,
+  fillerTaskId: proof.fillerTaskId, fillerAttemptCount: 1, priorLeaseVersion: 2, constraintHash: proof.approvalScopeHash,
+  approvedTurnRevision: 5, decisionEventId: "decision", wakeEventId: "wake", wakeOutboxId: "wake-outbox",
+  dispatchId: "dispatch", dispatchGeneration: 2,
+} }
 const state: CanonicalTurnState = {
   scope: { userId: lease.userId }, source: "user", goal: "Fill the approved application form", rootTaskId,
   modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {},
@@ -48,6 +65,7 @@ const completedGraph = { ok: true as const, [TASK_GRAPH_FINAL_SUMMARY_BINDING]: 
 
 function harness(options: {
   waitingSession?: boolean; derivedAdmissionAtCommit?: boolean; reviewed?: boolean; missingStepEvent?: boolean; mismatchedStep?: boolean
+  durableClaim?: boolean
 } = {}) {
   const statements: Array<{ sql: string; args: readonly unknown[] }> = []
   const insertFailure = new Error("offline final Item write interrupted")
@@ -57,7 +75,7 @@ function harness(options: {
   const readClient = {
     query: vi.fn(async (sql: string, args: readonly unknown[] = []) => {
       if (sql.includes('SELECT turn."input"')) {
-        expect(sql).toContain(`session."status"='running'`)
+        expect(sql).toContain(options.durableClaim ? `session."status" IN ('running','waiting_for_user')` : `session."status"='running'`)
         expect(args).toEqual([lease.turnId, lease.sessionId, lease.userId, rootTaskId, lease.ownerId, lease.leaseVersion, now()])
         return { rows: options.waitingSession ? [] : [{ input: inputMarker }] }
       }
@@ -70,6 +88,7 @@ function harness(options: {
     query: vi.fn(async (sql: string, args: readonly unknown[] = []) => {
       statements.push({ sql, args })
       if (sql.includes("AS transaction_id")) return { rows: [{ transaction_id: "177" }] }
+      if (options.durableClaim && sql.includes(`current_setting('app.user_id', true) AS "userId"`)) throw insertFailure
       if (sql.includes("AS \"xid8\"")) return { rows: [{ xid8: "177" }] }
       if (sql.includes("pg_advisory_xact_lock") || sql.includes("set_config") || sql.startsWith("BEGIN") || sql === "ROLLBACK") return { rows: [] }
       if (options.derivedAdmissionAtCommit && sql.includes(`session."status" = 'running'`)) return { rows: [] }
@@ -91,16 +110,57 @@ function harness(options: {
   const connect = vi.fn().mockResolvedValueOnce(readClient).mockResolvedValue(terminalClient)
   const rootTasks = { checkCompletion: vi.fn(async () => completedGraph) }
   const controller = new AbortController()
-  const input = { pool: { connect } as unknown as Pick<Pool, "connect">, lease, state, proof, rootTasks, signal: controller.signal, now }
+  const input = { pool: { connect } as unknown as Pick<Pool, "connect">, lease, state,
+    proof: options.durableClaim ? privateProof : proof, rootTasks, signal: controller.signal, now }
   return { input, controller, rootTasks, connect, terminalClient, readClient, statements, insertFailure }
 }
 
 beforeEach(() => {
   readProof.mockReset().mockResolvedValue(proof)
   readClaim.mockReset()
+  readTerminalOnly.mockReset()
+  revalidateReceipt.mockReset().mockResolvedValue(true)
+  ackReceipt.mockReset().mockResolvedValue(true)
 })
+afterEach(() => vi.restoreAllMocks())
 
 describe("private approved application Fill terminal continuation", () => {
+  function durableHarness() {
+    readProof.mockResolvedValue(privateProof)
+    readClaim.mockReturnValue(privateProof)
+    readTerminalOnly.mockReturnValue(terminalOnly)
+    vi.spyOn(gates, "rebindApprovedFillRootForTerminalAdmission").mockResolvedValue({} as gates.SessionTerminalAdmission)
+    vi.spyOn(gates, "sessionTerminalAdmissionKindFor").mockResolvedValue("approved_fill")
+    return harness({ reviewed: true, durableClaim: true })
+  }
+
+  it("rejects a durable pre-intent claim that has advanced at preparation", async () => {
+    const test = durableHarness()
+    readProof.mockResolvedValueOnce({ ...privateProof, state: "submission_authorized", workerTaskId: "worker", outboxId: "submit-outbox" })
+    await expect(prepareApprovedApplicationFillTerminal(test.input)).rejects.toThrow("approved_application_fill_resume_not_admitted")
+    expect(ackReceipt).not.toHaveBeenCalled()
+    expect(test.rootTasks.checkCompletion).not.toHaveBeenCalled()
+  })
+
+  it("reruns the durable no-intent and dispatch proof on the terminal transaction", async () => {
+    const test = durableHarness()
+    const terminal = await prepareApprovedApplicationFillTerminal(test.input)
+    revalidateReceipt.mockResolvedValueOnce(false)
+    await expect(terminal.commit()).rejects.toThrow("approved_application_fill_resume_unverified")
+    expect(revalidateReceipt).toHaveBeenCalledWith(test.terminalClient, lease, terminalOnly, privateProof)
+    expect(ackReceipt).not.toHaveBeenCalled()
+    expect(test.statements.at(-1)?.sql).toBe("ROLLBACK")
+  })
+
+  it("rolls back the private acknowledgement if the canonical terminal write fails", async () => {
+    const test = durableHarness()
+    const terminal = await prepareApprovedApplicationFillTerminal(test.input)
+    await expect(terminal.commit()).rejects.toBe(test.insertFailure)
+    expect(ackReceipt).toHaveBeenCalledExactlyOnceWith(test.terminalClient, terminalOnly.receipt)
+    expect(test.statements.at(-1)?.sql).toBe("ROLLBACK")
+    expect(test.statements.some(({ sql }) => sql === "COMMIT")).toBe(false)
+  })
+
   it("prepares exact stable Step coordinates without writing or starting a model", async () => {
     const first = harness(), second = harness()
     const terminal = await prepareApprovedApplicationFillTerminal(first.input)

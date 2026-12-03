@@ -1,22 +1,21 @@
-import { createHash } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
 import type pg from "pg"
-import { parseReviewedApplicationFillBrowserStartEvent } from "@jobcopilot/shared"
+import { APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_SCHEMA, parseReviewedApplicationFillBrowserStartEvent } from "@jobcopilot/shared"
 import { readSettledApprovedFillDependencyPark } from "../../queue/settled-approved-fill-dependency-park.js"
-import type { CanonicalApprovedApplicationSubmitResumeProof } from "../canonical-approved-application-submit-resume-proof.js"
 import { appendWakeupResumeEvent, TerminalWakeupError } from "../wait-settlement.js"
 import type { LeasePool } from "../turns/lease.js"
 import { persistWakeupTurnDispatchInTransaction } from "../turns/recovery-scanner.js"
-import { payloadJson, TURN_DISPATCH_TOPIC, turnDispatchKey } from "../turns/recovery-scanner-common.js"
+import { hasNoApplicationFillSubmissionWork, readOriginalApplicationFillDispatch,
+  stageApplicationFillTerminalOnlyReceipt } from "./application-fill-terminal-only-receipt.js"
 import type { SettledFillWakeHint } from "./settled-fill-hold.js"
 import { markWakeupPublished, readLockedReviewedSubmitWake } from "./settled-fill-wake-transaction.js"
 import { AGENT_TURN_WAKEUP_TOPIC, exactWakeKeys, isExactWakeEnvelope, parseWakeup, readWakeObject, sameWakeup, validWakeId,
-  type AgentTurnWakeupPayload, type ApplicationFillTerminalOnlyDispatch, type ApplicationFillTerminalOnlyScope,
+  type AgentTurnWakeupPayload, type ApplicationFillTerminalOnlyScope,
   type ApplicationFillTerminalOnlyWake, type WakeRow, type WakeupResult } from "./types.js"
 
-type Preparation = { readonly pool: LeasePool; scope?: ApplicationFillTerminalOnlyScope; dispatch?: ApplicationFillTerminalOnlyDispatch }
+type Preparation = { readonly pool: LeasePool; scope?: ApplicationFillTerminalOnlyScope }
 const preparations = new WeakMap<ApplicationFillTerminalOnlyWake, Preparation>()
 const scopeIds = ["userId", "sessionId", "fillTurnId", "rootTaskId", "applicationTaskId", "jobId", "approvalId", "fillerTaskId"] as const
-const ENQUEUE_HANDOFF_TOPIC = "application.submit.enqueue-handoff.v1"
 
 function preparation(pool: LeasePool, capability: ApplicationFillTerminalOnlyWake): Preparation {
   const saved = preparations.get(capability)
@@ -44,9 +43,8 @@ export function prepareApplicationFillTerminalOnlyWake(pool: LeasePool, userId: 
   } }
 }
 
-export function readApplicationFillTerminalOnlyWake(pool: LeasePool, capability: ApplicationFillTerminalOnlyWake) {
-  const { scope, dispatch } = preparation(pool, capability)
-  return { scope, dispatch }
+export function readApplicationFillTerminalOnlyWakeScope(pool: LeasePool, capability: ApplicationFillTerminalOnlyWake) {
+  return preparation(pool, capability).scope
 }
 
 export function selectApplicationFillTerminalOnlyWake(
@@ -62,79 +60,39 @@ export function selectApplicationFillTerminalOnlyWake(
 export async function runApplicationFillTerminalOnlyWake(client: pg.PoolClient, pool: LeasePool,
   capability: ApplicationFillTerminalOnlyWake, hint: SettledFillWakeHint,
 ): Promise<"published" | "skipped"> {
-  const saved = preparation(pool, capability), scope = saved.scope
+  const { scope } = preparation(pool, capability)
   const payload = parseWakeup(hint.payload)
   if (!scope || !payload || hint.aggregateId !== scope.sessionId || payload.sessionId !== scope.sessionId
     || payload.turnId !== scope.fillTurnId || payload.waitId !== scope.approvalId || payload.status !== "approved"
     || payload.waitKind !== "approval" || payload.itemId !== `agent-wait:approval:${scope.approvalId}`
     || payload.toolCallId !== `application-submit:${scope.applicationTaskId}` || !validWakeId(hint.id)
     || !isExactWakeEnvelope(hint.payload, payload)) throw unavailable()
-  const { disposition, identity, root, filler, app, sourceTurnId } = await readLockedReviewedSubmitWake(client, payload, scope.userId)
+  const { disposition, identity, root, filler, app, sourceTurnId, wakeEvent } = await readLockedReviewedSubmitWake(client, payload, scope.userId)
   if (disposition !== "settled_fill_approval_held" || root.id !== scope.rootTaskId || filler.id !== scope.fillerTaskId
     || filler.attemptCount !== scope.fillerAttemptCount || identity.applicationTaskId !== scope.applicationTaskId
     || identity.approvalId !== scope.approvalId || identity.jobId !== scope.jobId
     || app.status !== "waiting_for_authorization" || app.checkpoint !== "form_filled" || app.workerTaskId !== null
     || !await originalFillMatches(client, scope, root.status, sourceTurnId)
-    || !await hasNoSubmissionWork(client, scope)) throw unavailable()
+    || !await hasNoApplicationFillSubmissionWork(client, scope) || !wakeEvent || !validWakeId(wakeEvent.causationId)) throw unavailable()
 
-  if (saved.dispatch && (saved.dispatch.outboxId !== hint.id || saved.dispatch.constraintHash !== identity.constraintHash
-    || !sameWakeup(saved.dispatch.payload, payload))) throw unavailable()
   const wake = await client.query<SettledFillWakeHint>(`SELECT "id","aggregateId","payload","publishedAt" FROM "agent_outbox"
     WHERE "id"=$1 AND "topic"=$2 AND "aggregateId"=$3 AND "idempotencyKey"=$4 FOR UPDATE`,
   [hint.id, AGENT_TURN_WAKEUP_TOPIC, scope.sessionId, `agent-event:${payload.eventId}`])
   const current = wake.rows[0]
   if (!current || wake.rows.length !== 1 || current.publishedAt !== null) return "skipped"
   const currentPayload = parseWakeup(current.payload)
+  const { id: eventId, ...wakeFields } = wakeEvent
   if (current.id !== hint.id || current.aggregateId !== scope.sessionId || !currentPayload || !sameWakeup(currentPayload, payload)
-    || !isExactWakeEnvelope(current.payload, payload)) throw unavailable()
+    || !isExactWakeEnvelope(current.payload, payload) || !isDeepStrictEqual(current.payload, { eventId, ...wakeFields })) throw unavailable()
   if ((await resumeWaitingTurn(client, payload, scope.userId)).status !== "resumed") throw unavailable()
-  const generation = await readDispatchGeneration(client, payload)
-  if (saved.dispatch && saved.dispatch.generation !== generation) throw unavailable()
+  const dispatch = await readOriginalApplicationFillDispatch(client, payload)
+  if (!dispatch || !await stageApplicationFillTerminalOnlyReceipt(client, {
+    ...scope, schemaVersion: APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_SCHEMA, constraintHash: identity.constraintHash,
+    approvedTurnRevision: payload.nextTurnRevision, decisionEventId: wakeEvent.causationId, wakeEventId: payload.eventId,
+    wakeOutboxId: current.id, dispatchId: dispatch.id, dispatchGeneration: dispatch.attemptCount,
+  })) throw unavailable()
   await markWakeupPublished(client, current, hint, true, scope.userId, null)
-  // Dispatch may become visible before the commit reply. The claim still rechecks the durable ACK.
-  saved.dispatch = Object.freeze({ scope, payload: Object.freeze(payload), outboxId: hint.id, constraintHash: identity.constraintHash, generation })
   return "published"
-}
-
-async function readDispatchGeneration(client: pg.PoolClient, payload: AgentTurnWakeupPayload): Promise<number> {
-  const { sessionId, turnId, eventId } = payload
-  const result = await client.query<{ attemptCount: number }>(`SELECT "attemptCount" FROM "agent_outbox"
-    WHERE "topic"=$1 AND "aggregateId"=$2 AND "idempotencyKey"=$3 AND "payload"=$4::jsonb
-      AND "publishedAt" IS NULL AND "lastError" IS NULL LIMIT 2`,
-  [TURN_DISPATCH_TOPIC, sessionId, turnDispatchKey(turnId), payloadJson({ sessionId, turnId, ownerId: `wakeup:${eventId}` })])
-  const attempt = result.rows[0]?.attemptCount
-  if (result.rows.length !== 1 || typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 0) throw unavailable()
-  return attempt
-}
-
-/** Rechecks the committed wake and absence of an attempt under the claim's existing source fence. */
-export async function matchesApplicationFillTerminalOnlyClaim(client: pg.PoolClient, dispatch: ApplicationFillTerminalOnlyDispatch,
-  proof: CanonicalApprovedApplicationSubmitResumeProof,
-): Promise<boolean> {
-  const { scope, payload } = dispatch
-  if (proof.state !== "form_filled" || proof.userId !== scope.userId || proof.sessionId !== scope.sessionId
-    || proof.turnId !== scope.fillTurnId || proof.rootTaskId !== scope.rootTaskId || proof.applicationTaskId !== scope.applicationTaskId
-    || proof.jobId !== scope.jobId || proof.approvalId !== scope.approvalId || proof.fillerTaskId !== scope.fillerTaskId
-    || proof.fillerAttemptCount !== scope.fillerAttemptCount || proof.approvalScopeHash !== dispatch.constraintHash
-    || proof.waitItemId !== payload.itemId || proof.approvalRevision + 2 !== payload.nextTurnRevision
-    || proof.turnRevision !== payload.nextTurnRevision + 2 || proof.turnLeaseVersion !== scope.priorLeaseVersion + 1) return false
-  const wake = await client.query<{ payload: unknown }>(`SELECT "payload" FROM "agent_outbox"
-    WHERE "id"=$1 AND "topic"=$2 AND "aggregateId"=$3 AND "idempotencyKey"=$4 AND "publishedAt" IS NOT NULL AND "lastError" IS NULL
-    LIMIT 2 FOR SHARE`, [dispatch.outboxId, AGENT_TURN_WAKEUP_TOPIC, scope.sessionId, `agent-event:${payload.eventId}`])
-  const current = parseWakeup(wake.rows[0]?.payload)
-  if (wake.rows.length !== 1 || !current || !sameWakeup(current, payload) || !isExactWakeEnvelope(wake.rows[0]?.payload, payload)) return false
-  return hasNoSubmissionWork(client, scope)
-}
-
-async function hasNoSubmissionWork(client: pg.PoolClient, scope: ApplicationFillTerminalOnlyScope): Promise<boolean> {
-  const { userId, sessionId, fillTurnId, applicationTaskId, jobId, approvalId } = scope
-  const digest = createHash("sha256").update(JSON.stringify([userId, sessionId, fillTurnId, applicationTaskId, jobId, approvalId])).digest("hex")
-  const handoff = await client.query(`SELECT "id" FROM "agent_outbox"
-    WHERE "id"=$1 OR "idempotencyKey"=$2 LIMIT 1`, [`application-submit-enqueue-handoff-${digest}`, `${ENQUEUE_HANDOFF_TOPIC}:${digest}`])
-  if (handoff.rows.length !== 0) return false
-  const attempts = await client.query(`SELECT "id" FROM "submission_attempt"
-    WHERE "receiptId"=$1 OR ("userId"=$2 AND "jobId"=$3) LIMIT 1 FOR SHARE`, [approvalId, userId, jobId])
-  return attempts.rows.length === 0
 }
 
 async function originalFillMatches(client: pg.PoolClient, scope: ApplicationFillTerminalOnlyScope, status: unknown,
