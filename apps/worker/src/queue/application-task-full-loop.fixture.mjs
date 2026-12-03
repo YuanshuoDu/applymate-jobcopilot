@@ -276,7 +276,7 @@ async function runUnroutedReviewedPostProbe() {
   } finally { await closeAllSlots() }
   say("REVIEWED_BROWSER_NATIVE_POST_DENIED")
 }
-async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, reviewedMultipartOriginal = false } = {}) {
+async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, reviewedMultipartOriginal = false, terminalOnlyPreIntent = false } = {}) {
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
   const databaseUrl = required("AGENT_RUNTIME_PG_TEST_URL")
@@ -302,8 +302,10 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     import("./apply-queue.ts"), import("./application-submit-outbox.ts"), import("../cloak/pool.js"), import("../redis.ts"), import("./reviewed-fill-handoff-outbox.ts"),
   ])
   if (reviewedPreIntent && !await queue.applyQueue.isPaused()) throw new Error("reviewed_pre_intent_queue_not_paused")
-  const approvedFillTerminalAdmission = reviewedPreIntent
-    ? (await import("../runtime/turns/turn-queue-admission.ts")).protectedApprovedFillTerminalAdmission : undefined
+  const terminalOnly = terminalOnlyPreIntent
+    ? (await import("../runtime/wakeup/application-fill-terminal-only-wake.ts")).prepareApplicationFillTerminalOnlyWake(pool, userId) : undefined
+  const approvedFillTerminalAdmission = terminalOnly?.capability ?? (reviewedPreIntent
+    ? (await import("../runtime/turns/turn-queue-admission.ts")).protectedApprovedFillTerminalAdmission : undefined)
   const flags = { ...resolveProductionAgentFlags(), taskGraphPlanningEnabled: true, childExecutionEnabled: true,
     coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false }
   const taskGraphCommandPort = flags.taskGraphPlanningEnabled
@@ -408,6 +410,15 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
       resolve(true)
       return
     }
+    if (terminalOnly) {
+      const prefix = "arm-reviewed-pre-intent-wake "
+      const command = commands.find(value => value.startsWith(prefix))
+      if (command) {
+        let scope
+        try { if (command.length <= 4096) scope = JSON.parse(command.slice(prefix.length)) } catch {}
+        say(terminalOnly.nominate(scope) ? "REVIEWED_PRE_INTENT_WAKE_ARMED" : "REVIEWED_PRE_INTENT_WAKE_REJECTED")
+      }
+    }
     originalPlanGate?.armFromCommands(commands)
     armMultipartRuntimeObservation(commands, observer.observation, say)
     if (commands.includes("release-reviewed-multipart-final")) multipartGate?.release()
@@ -416,7 +427,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     if (multipartGate?.holding && commands.includes("start-reviewed-multipart-apply") && !applyWorker.isRunning()) startApplyWorker()
     if (!reviewedWakeups && commands.includes("start-reviewed-wakeups")) {
       reviewedWakeups = import("../runtime/wakeup/consumer.ts").then(({ startAgentWakeupConsumer }) => {
-        const consumer = startAgentWakeupConsumer(pool)
+        const consumer = startAgentWakeupConsumer(pool, terminalOnly ? { applicationFillTerminalOnlyWake: terminalOnly.capability } : undefined)
         say("REVIEWED_WAKEUP_CONSUMER_READY")
         return consumer
       }).catch(() => { say("REVIEWED_WAKEUP_CONSUMER_START_FAILED") })
@@ -439,6 +450,7 @@ else if (mode === "worker") await startWorker()
 else if (mode === "reviewed-submit-worker") await startWorker({ reviewedSubmit: true })
 else if (mode === "reviewed-multipart-original-worker") await startWorker({ reviewedSubmit: true, reviewedMultipartOriginal: true })
 else if (mode === "reviewed-pre-intent-worker") await startWorker({ reviewedPreIntent: true })
+else if (mode === "reviewed-terminal-only-pre-intent-worker") await startWorker({ reviewedPreIntent: true, terminalOnlyPreIntent: true })
 else if (mode === "workbench-submit-recovery-publisher") {
   try {
     const { runWorkbenchSubmitRecoveryPublisher } = await import("./application-task-full-loop.submit-recovery.fixture-support.mjs")

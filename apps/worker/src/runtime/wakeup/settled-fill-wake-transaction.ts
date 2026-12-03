@@ -24,15 +24,15 @@ function expectedReviewedFillWait(applicationTaskId: string, turnId: string) {
 export async function runSettledFillWakeHold(client: Client, hint: SettledFillWakeHint, userId: string): Promise<SettledFillHoldResult> {
   const payload = parseWakeup(hint.payload)
   if (!payload || !isReviewedSubmitWakeCandidate(payload)) return "not_candidate"
-  if (!validWakeId(userId)) throw unavailable()
-  await client.query("SELECT set_config($1,$2,true)", ["app.user_id", userId])
-  await acquireSourceMaterialFence(client, [userId])
-  const disposition = await proveCurrentHold(client, payload, userId)
+  const { disposition } = await readLockedReviewedSubmitWake(client, payload, userId)
   const outcome = await lockAndAcknowledge(client, hint.id, hint.aggregateId, payload, disposition, userId)
   return outcome ? "acknowledged" : "skipped"
 }
 
-async function proveCurrentHold(client: Client, payload: AgentTurnWakeupPayload, userId: string): Promise<HoldDisposition> {
+export async function readLockedReviewedSubmitWake(client: Client, payload: AgentTurnWakeupPayload, userId: string) {
+  if (!validWakeId(userId)) throw unavailable()
+  await client.query("SELECT set_config($1,$2,true)", ["app.user_id", userId])
+  await acquireSourceMaterialFence(client, [userId])
   const session = await client.query<Row>(`SELECT "id","userId","status" FROM "agent_sessions"
     WHERE "id"=$1 AND "userId"=$2 FOR UPDATE`, [payload.sessionId, userId])
   const sessionRow = session.rows[0]
@@ -88,8 +88,8 @@ async function proveCurrentHold(client: Client, payload: AgentTurnWakeupPayload,
     throw unavailable()
   if (!idleRoot(root) && !rootTerminal(root) && root.interruptRequestedAt === null) throw unavailable()
   if (!completedFiller(filler) && !fillerTerminal(filler) && filler.interruptRequestedAt === null) throw unavailable()
-  return !parked || !idleRoot(root) || !completedFiller(filler)
-    ? BLOCKED : exactWait.disposition
+  const disposition: HoldDisposition = parked && idleRoot(root) && completedFiller(filler) ? exactWait.disposition : BLOCKED
+  return { disposition, identity: exactWait.identity, root, filler, app, sourceTurnId: marker.sourceTurnId }
 }
 
 async function lockRoot(client: Client, payload: AgentTurnWakeupPayload, rootTaskId: string, userId: string): Promise<Row | null> {

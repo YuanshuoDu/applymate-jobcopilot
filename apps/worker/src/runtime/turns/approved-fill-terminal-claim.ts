@@ -5,6 +5,7 @@ import {
   readCanonicalApprovedApplicationSubmitResumeProof,
   type CanonicalApprovedApplicationSubmitResumeProof,
 } from "../canonical-approved-application-submit-resume-proof.js"
+import type { ApplicationFillTerminalOnlyDispatch } from "../wakeup/types.js"
 import { LeaseUnavailable, transaction } from "./lease-transaction.js"
 import { parseTurnJobPayload, TURN_MAX_LEASE_MS, type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { payloadJson, TURN_DISPATCH_TOPIC, turnDispatchKey } from "./recovery-scanner-common.js"
@@ -22,12 +23,15 @@ export function getApprovedFillTerminalClaim(lease: TurnLease): CanonicalApprove
 /** Claims a queued Fill in a running or derived waiting Session only after proving its approved wake. */
 export async function claimApprovedFillTerminalLease(input: Readonly<{
   pool: LeasePool; payload: TurnJobPayload; now: Date; leaseMs: number; dispatchGeneration?: number
+  terminalOnly?: ApplicationFillTerminalOnlyDispatch
 }>): Promise<TurnLease | null> {
-  const { pool, now, leaseMs, dispatchGeneration } = input
+  const { pool, now, leaseMs, dispatchGeneration, terminalOnly } = input
   const payload = parseTurnJobPayload(input.payload)
   if (!payload || !Object.values(payload).every(validId) || !validDate(now)
     || !Number.isInteger(leaseMs) || leaseMs < 1 || leaseMs > TURN_MAX_LEASE_MS
     || dispatchGeneration === undefined || !Number.isSafeInteger(dispatchGeneration) || dispatchGeneration < 0) return null
+  if (terminalOnly && (terminalOnly.scope.fillTurnId !== payload.turnId || terminalOnly.scope.sessionId !== payload.sessionId
+    || terminalOnly.generation !== dispatchGeneration || payload.ownerId !== `wakeup:${terminalOnly.payload.eventId}`)) return null
 
   let claimed: Claimed
   try {
@@ -41,6 +45,7 @@ export async function claimApprovedFillTerminalLease(input: Readonly<{
           AND (turn."executionMode"='canonical_task_graph' OR turn."executionMode" IS NULL) LIMIT 2`, [payload.sessionId, payload.turnId])
       const { userId, rootTaskId } = owner.rows[0] ?? {}
       if (owner.rows.length !== 1 || !validId(userId) || !validId(rootTaskId)) throw new LeaseUnavailable()
+      if (terminalOnly && (userId !== terminalOnly.scope.userId || rootTaskId !== terminalOnly.scope.rootTaskId)) throw new LeaseUnavailable()
       await client.query("SELECT set_config($1, $2, true)", ["app.user_id", userId])
       if (!await hasApprovedFillWaitShape(client, payload, userId)) throw new LeaseUnavailable()
 
@@ -82,8 +87,12 @@ export async function claimApprovedFillTerminalLease(input: Readonly<{
       if (!proof || !hasPhaseIntentProof(proof)
         || proof.userId !== userId || proof.sessionId !== lease.sessionId || proof.turnId !== lease.turnId || proof.rootTaskId !== rootTaskId
         || proof.turnOwnerId !== lease.ownerId || proof.turnLeaseVersion !== lease.leaseVersion || proof.turnRevision !== row.revision
-        || !await hasExactApprovedWake(client, lease, proof)
-        || !await acknowledgeCurrentDispatch(client, lease, proof, payload, dispatchGeneration)) throw new LeaseUnavailable()
+        || !await hasExactApprovedWake(client, lease, proof, terminalOnly?.payload.eventId)) throw new LeaseUnavailable()
+      if (terminalOnly) {
+        const { matchesApplicationFillTerminalOnlyClaim } = await import("../wakeup/application-fill-terminal-only-wake.js")
+        if (!await matchesApplicationFillTerminalOnlyClaim(client, terminalOnly, proof)) throw new LeaseUnavailable()
+      }
+      if (!await acknowledgeCurrentDispatch(client, lease, proof, payload, dispatchGeneration)) throw new LeaseUnavailable()
       return { lease, proof }
     })
   } catch (error: unknown) {
@@ -141,7 +150,9 @@ async function lockIdleRoot(client: Client, lease: TurnLease, rootTaskId: string
   return result.rows.length === 1 && result.rows[0]?.id === rootTaskId
 }
 
-async function hasExactApprovedWake(client: Client, lease: TurnLease, proof: CanonicalApprovedApplicationSubmitResumeProof): Promise<boolean> {
+async function hasExactApprovedWake(client: Client, lease: TurnLease, proof: CanonicalApprovedApplicationSubmitResumeProof,
+  nominatedEventId?: string,
+): Promise<boolean> {
   const { applicationTaskId, approvalId, waitItemId } = proof
   const events = await client.query<Row>(`SELECT "id", "sessionId", "turnId", "itemId", "taskId", "sequence"::text AS "sequence",
       "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload"
@@ -153,7 +164,7 @@ async function hasExactApprovedWake(client: Client, lease: TurnLease, proof: Can
   const resolved = events.rows.find(row => row.type === "approval.resolved")
   const wake = events.rows.find(row => row.type === "turn.wakeup")
   const resumed = events.rows.find(row => row.type === "turn.resumed")
-  if (!resolved || !wake || !resumed || !validId(resolved.idempotencyKey)
+  if (!resolved || !wake || !resumed || (nominatedEventId !== undefined && wake.id !== nominatedEventId) || !validId(resolved.idempotencyKey)
     || !resolved.idempotencyKey.startsWith("agent-wait-command:") || resolved.idempotencyKey === "agent-wait-command:") return false
 
   const wait = { waitKind: "approval", waitId: approvalId, itemId: waitItemId, turnId: lease.turnId,

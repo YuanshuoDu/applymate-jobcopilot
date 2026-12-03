@@ -1,11 +1,11 @@
 import type pg from "pg"
 import { getPool } from "../../db/apply-results.js"
-import { persistWakeupTurnDispatchInTransaction } from "../turns/recovery-scanner.js"
 import { AGENT_TURN_WAKEUP_TOPIC, isPotentialReviewedSubmitWake, parseWakeup, SETTLED_FILL_WAKE_HOLD_MODE,
   type AgentTurnWakeupPayload, type WakeupConsumerOptions, type WakeupResult } from "./types.js"
 import { markWakeupPublished, recordWakeupFailure, runSettledFillWakeHold } from "./settled-fill-wake-transaction.js"
 import { selectSettledFillWakeHints, type SettledFillWakeHint } from "./settled-fill-hold.js"
-import { appendWakeupResumeEvent, assertWakeupEvent, isScheduledContinuationQuestion, lockReviewedRootLease, reviewedWaitReference, TerminalWakeupError, validateWakeupPayload, verifyReviewedWait } from "../wait-settlement.js"
+import { assertWakeupEvent, isScheduledContinuationQuestion, lockReviewedRootLease, reviewedWaitReference, TerminalWakeupError, validateWakeupPayload, verifyReviewedWait } from "../wait-settlement.js"
+import { resumeWaitingTurn, runApplicationFillTerminalOnlyWake, selectApplicationFillTerminalOnlyWake } from "./application-fill-terminal-only-wake.js"
 import { createGenericWakeupPager, deferProtectedReviewedSubmitWake, observeProtectedReviewedSubmitWake, isExactReviewedSubmitWakeCandidate, DEFAULT_WAKEUP_BATCH_SIZE, DEFAULT_WAKEUP_POLL_MS, type WakeupRowOutcome } from "./reviewed-fill-wake-disposition.js"
 const CLOSED_SESSION_STATUSES = new Set(["aborted", "archived"])
 async function resumeInTransaction(client: pg.PoolClient, payload: AgentTurnWakeupPayload, onProtectedDefer?: () => void, sessionNowait = false): Promise<WakeupResult> {
@@ -86,30 +86,7 @@ async function resumeInTransaction(client: pg.PoolClient, payload: AgentTurnWake
   }
   const parked = await deferProtectedReviewedSubmitWake(client, payload, session.userId, turn.rootTaskId)
   if (parked) { onProtectedDefer?.(); return parked }
-  const updated = await client.query(
-    `UPDATE "agent_turns" AS turn
-     SET "status" = 'queued', "leaseOwnerId" = NULL, "leaseExpiresAt" = NULL,
-         "leaseStartedAt" = NULL, "revision" = "revision" + 1,
-         "completedAt" = NULL, "updatedAt" = CURRENT_TIMESTAMP
-     WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
-       AND turn."status" IN ('waiting_for_approval', 'waiting_for_user') AND turn."revision" = $4
-       AND EXISTS (
-         SELECT 1 FROM "agent_sessions" AS session
-         WHERE session."id" = turn."sessionId" AND session."userId" = turn."userId"
-           AND session."status" NOT IN ('aborted', 'archived')
-       )`,
-    [payload.turnId, payload.sessionId, session.userId, payload.nextTurnRevision],
-  )
-  if (updated.rowCount !== 1) return { status: "already_resumed", sessionId: payload.sessionId, turnId: payload.turnId, itemId: payload.itemId, toolCallId: payload.toolCallId }
-  await client.query(
-    `UPDATE "agent_executions"
-     SET "status" = 'queued', "error" = NULL, "completedAt" = NULL
-     WHERE "userId" = $1 AND "sessionId" = $2 AND "status" = 'waiting_for_user'`,
-    [session.userId, payload.sessionId],
-  )
-  await appendWakeupResumeEvent(client, payload, session.userId)
-  if (!await persistWakeupTurnDispatchInTransaction(client, payload.turnId, payload.sessionId, payload.eventId)) throw new TerminalWakeupError("outbox_scope_mismatch", "Turn dispatch lineage does not match wakeup scope")
-  return { status: "resumed", sessionId: payload.sessionId, turnId: payload.turnId, itemId: payload.itemId, toolCallId: payload.toolCallId }
+  return resumeWaitingTurn(client, payload, session.userId)
 }
 export async function resumeAgentTurn(pool: Pick<pg.Pool, "connect">, payload: AgentTurnWakeupPayload): Promise<WakeupResult> {
   const client = await pool.connect()
@@ -126,13 +103,21 @@ export async function resumeAgentTurn(pool: Pick<pg.Pool, "connect">, payload: A
   }
 }
 async function processWakeupRow(pool: Pick<pg.Pool, "connect">, row: SettledFillWakeHint, options: WakeupConsumerOptions): Promise<WakeupRowOutcome> {
+  const terminalOnly = options.applicationFillTerminalOnlyWake
+  const terminalScope = selectApplicationFillTerminalOnlyWake(pool, terminalOnly, row)
   const client = await pool.connect()
   const privateMode = options.settledFillWakeHold === SETTLED_FILL_WAKE_HOLD_MODE
-  const nominatedOwner = privateMode ? row.nominatedOwnerUserId : undefined
+  const nominatedOwner = privateMode ? row.nominatedOwnerUserId : terminalScope?.userId
   let transactionOpen = false
   try {
     await client.query("BEGIN")
     transactionOpen = true
+    if (terminalOnly && terminalScope) {
+      const outcome = await runApplicationFillTerminalOnlyWake(client, pool, terminalOnly, row)
+      const committed = await client.query("COMMIT")
+      transactionOpen = false
+      return committed.command === "COMMIT" ? outcome : "retry"
+    }
     if (privateMode) {
       if (!nominatedOwner) throw new Error("settled_fill_wakeup_owner_scope_missing")
       await client.query("SELECT set_config($1,$2,true)", ["app.user_id", nominatedOwner])
@@ -203,7 +188,7 @@ async function processWakeupRow(pool: Pick<pg.Pool, "connect">, row: SettledFill
     }
   } catch (error) {
     if (transactionOpen) await client.query("ROLLBACK").catch(() => undefined)
-    await recordWakeupFailure(client, row, privateMode, nominatedOwner)
+    await recordWakeupFailure(client, row, privateMode || terminalScope !== undefined, nominatedOwner)
     return "retry"
   } finally {
     client.release()
@@ -211,6 +196,7 @@ async function processWakeupRow(pool: Pick<pg.Pool, "connect">, row: SettledFill
 }
 export async function drainAgentWakeups(pool: Pick<pg.Pool, "connect">, batchSize = DEFAULT_WAKEUP_BATCH_SIZE, options: WakeupConsumerOptions = {}, stopRequested?: () => boolean): Promise<number> {
   if (!Number.isInteger(batchSize) || batchSize < 1) throw new RangeError("Wakeup batch size must be positive")
+  if (options.settledFillWakeHold === SETTLED_FILL_WAKE_HOLD_MODE && options.applicationFillTerminalOnlyWake) throw new Error("conflicting_private_wake_modes")
   const pager = options.settledFillWakeHold === SETTLED_FILL_WAKE_HOLD_MODE ? null : createGenericWakeupPager(pool, batchSize)
   let processed = 0
   for (;;) {

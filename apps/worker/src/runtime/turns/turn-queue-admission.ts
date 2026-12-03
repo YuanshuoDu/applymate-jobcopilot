@@ -1,6 +1,7 @@
 import { linkAbortSignals } from "../interrupt/bridge.js"
 import { RootAbortController } from "../interrupt/registry.js"
 import { isSessionPauseRequestedError } from "../session-gate.js"
+import type { ApplicationFillTerminalOnlyWake } from "../wakeup/types.js"
 import { claimApprovedFillTerminalLease, getApprovedFillTerminalClaim } from "./approved-fill-terminal-claim.js"
 import { claimTurnLease, expireTurnLease, releaseTurnLease, TurnLeaseError, type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { turnJobId } from "./recovery-scanner-common.js"
@@ -9,7 +10,7 @@ import type { RunTurnJobOptions, TurnExecutionResult } from "./turn-queue.js"
 
 /** Process-local opt-in supplied by the guarded constructor. Queue data cannot carry it. */
 export const protectedApprovedFillTerminalAdmission = Symbol("protectedApprovedFillTerminalAdmission")
-export type ApprovedFillTerminalAdmission = typeof protectedApprovedFillTerminalAdmission
+export type ApprovedFillTerminalAdmission = typeof protectedApprovedFillTerminalAdmission | ApplicationFillTerminalOnlyWake
 
 /** Use the existing job identity to recover a generation for the durable dispatch check. */
 function dispatchGeneration(turnId: string, jobId: string | undefined): number | undefined {
@@ -28,11 +29,20 @@ export async function claimCanonicalTurnQueueLease(input: Readonly<{
   approvedFillTerminalAdmission?: ApprovedFillTerminalAdmission
 }>): Promise<TurnLease | null> {
   const { pool, payload, jobId, now, leaseMs } = input
-  if (input.approvedFillTerminalAdmission === protectedApprovedFillTerminalAdmission) {
+  const admission = input.approvedFillTerminalAdmission
+  if (admission === protectedApprovedFillTerminalAdmission) {
     const generation = dispatchGeneration(payload.turnId, jobId)
     if (generation !== undefined) {
       const lease = await claimApprovedFillTerminalLease({ pool, payload, now: now(), leaseMs, dispatchGeneration: generation })
       if (lease) return lease
+    }
+  } else if (admission && typeof admission === "object") {
+    const { readApplicationFillTerminalOnlyWake } = await import("../wakeup/application-fill-terminal-only-wake.js")
+    const { scope, dispatch } = readApplicationFillTerminalOnlyWake(pool, admission)
+    if (scope?.fillTurnId === payload.turnId) {
+      const generation = dispatchGeneration(payload.turnId, jobId)
+      if (payload.sessionId !== scope.sessionId || !dispatch || generation !== dispatch.generation) return null
+      return claimApprovedFillTerminalLease({ pool, payload, now: now(), leaseMs, dispatchGeneration: generation, terminalOnly: dispatch })
     }
   }
   try {
