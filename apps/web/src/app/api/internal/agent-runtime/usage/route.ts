@@ -72,6 +72,9 @@ function parseInput(value: unknown): RequestBody | null {
   const hasBudgetClassificationVersion = Object.prototype.hasOwnProperty.call(input, "outputBudgetClassificationVersion")
   if (hasBudgetClassificationVersion && (row.operation !== "authorize" ||
       input.outputBudgetClassificationVersion !== OUTPUT_BUDGET_CLASSIFICATION_VERSION)) return null
+  const modelSettingsVersion = input.modelSettingsVersion
+  if (Object.hasOwn(input, "modelSettingsVersion") && (row.operation !== "authorize" ||
+      typeof modelSettingsVersion !== "string" || !/^[1-9][0-9]{0,9}$/.test(modelSettingsVersion))) return null
   if (row.operation === "start") {
     const owner = parseOwner(input)
     if (!text(input.operationId) || input.startProtocolVersion !== 1 || !text(input.sessionId) || !text(input.turnId) || !text(input.stepId) || !text(input.featureKey) || !owner ||
@@ -100,6 +103,7 @@ function parseInput(value: unknown): RequestBody | null {
     }
     if (row.operation === "authorize") return { operation: "authorize", input: {
       ...commonInput, ...owner,
+      ...(typeof modelSettingsVersion === "string" ? { modelSettingsVersion } : {}),
       ...(input.outputBudgetClassificationVersion === OUTPUT_BUDGET_CLASSIFICATION_VERSION
         ? { outputBudgetClassificationVersion: OUTPUT_BUDGET_CLASSIFICATION_VERSION } : {}),
     } }

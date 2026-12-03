@@ -8,7 +8,8 @@ import {
   type ModelStreamEvent,
 } from "@jobcopilot/agent-model"
 import { estimateSharedAiCost } from "@jobcopilot/shared"
-import type { WorkerUsageSettlementInput } from "../queue/ai-usage-bridge.js"
+import { createWorkerUsageAuthorizer, type WorkerUsageSettlementInput } from "../queue/ai-usage-bridge.js"
+import { bindModelUsageSettingsVersion } from "./model-usage-settings-version.js"
 import type { HarnessModelRuntime } from "./harness-model.js"
 import { defaultAuthorization, modelWithUsage as createModelWithUsage, type UsageAuthorization, type UsageAuthorizer } from "./canonical-turn-runtime-model.js"
 import { createHarnessModelRuntime, type HarnessFetch } from "./harness-model.js"
@@ -153,6 +154,27 @@ function expectedCost(provider: string, model: string, inputTokens: number, outp
 }
 
 describe("canonical turn runtime usage model", () => {
+  it("keeps a versioned Root out of the provider when an old broker grants without an echo", async () => {
+    const providerFetch = vi.fn<HarnessFetch>()
+    const runtime = harnessRuntime(providerFetch, [100_000])
+    bindModelUsageSettingsVersion(runtime.adapter, {
+      settingsVersion: "739",
+    })
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({
+      status: "authorized", operationId: "old-broker-reservation", startProtocolVersion: 1,
+      outputReservationRequired: false, maxOutputTokens: null,
+    })).mockResolvedValueOnce(Response.json({ status: "released" }))
+    const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://applymate.example/usage", secret: "fixture", fetch })
+    const wrapped = modelWithUsage(runtime, lease, authorize)
+
+    await expect(collect(wrapped.stream(request()))).rejects.toMatchObject({ code: "usage_model_settings_unconfirmed" })
+    expect(providerFetch).not.toHaveBeenCalled()
+    const bodies = fetch.mock.calls.map(([, options]) => JSON.parse(String(options.body)))
+    expect(bodies.map(body => body.operation)).toEqual(["authorize", "release"])
+    expect(bodies[0].input.modelSettingsVersion).toBe("739")
+    expect(bodies[1].input).not.toHaveProperty("modelSettingsVersion")
+  })
+
   it("authorizes against the lease identity, autoApply feature, adapter route, and request step", async () => {
     const order: string[] = []
     const events = [{ type: "completed", finishReason: "stop" } satisfies ModelStreamEvent]

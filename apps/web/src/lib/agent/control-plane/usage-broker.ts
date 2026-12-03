@@ -9,17 +9,15 @@ import {
 } from "./agent-root-usage-reservations"
 import type { RootOutputBudgetDisposition } from "./root-output-budget-classification"
 import type { resolveWorkerUsageCredentialSource } from "./usage-model-admission"
-
 export type UsageBrokerQuery = { $queryRaw<T>(query: Prisma.Sql): Promise<T> }
 export type UsageBrokerDatabase = { $transaction<T>(work: (tx: UsageBrokerQuery) => Promise<T>): Promise<T> }
-
 type UsageAdmissionCommon = {
   userId: string; sessionId: string; turnId: string; stepId: string; featureKey: string
   provider: string; model: string; attemptId?: string; requestedOutputTokens?: number; startProtocolVersion?: 0 | 1
   /** Server-side transport attribution for internal callers such as gate quality. */
   credentialSource?: "platform" | "user"
 }
-export type UsageAdmissionInput = UsageAdmissionCommon & { outputBudgetClassificationVersion?: 1 } & UsageAdmissionOwnerInput
+export type UsageAdmissionInput = UsageAdmissionCommon & { outputBudgetClassificationVersion?: 1; modelSettingsVersion?: string } & UsageAdmissionOwnerInput
 export type UsageReleaseInput = UsageAdmissionCommon & UsageAdmissionOwnerInput & { status: "released" }
 export type UsageSettlementInput = UsageReleaseInput | {
   operationId: string; userId: string; provider: string; model: string; status: "success" | "error"
@@ -27,7 +25,7 @@ export type UsageSettlementInput = UsageReleaseInput | {
 }
 export type UsageStartInput = UsageAdmissionCommon & UsageAdmissionOwnerInput & { operationId: string; startProtocolVersion: 1 }
 export type UsageStartResult = { startProtocolVersion: 1; outputReservationRequired: boolean; maxOutputTokens: number | null }
-export type UsageAdmissionResult = { operationId: string; startProtocolVersion: 0 | 1; outputReservationRequired: boolean; maxOutputTokens: number | null }
+export type UsageAdmissionResult = { operationId: string; startProtocolVersion: 0 | 1; outputReservationRequired: boolean; maxOutputTokens: number | null; modelSettingsVersion?: string }
 export class UsageBrokerError extends Error {
   constructor(readonly code: string, readonly status: number, message = code, readonly outputBudgetDisposition?: RootOutputBudgetDisposition) { super(message); this.name = "UsageBrokerError" }
 }
@@ -76,8 +74,10 @@ export async function admitAiUsageInTransaction(
   try {
     await setUserScope(tx, input.userId)
     const scope = await lockRootUsageAdmissionScope(tx, input, owner)
-    const credentialSource = authorizeModel ? await authorizeModel(tx, scope, input) : input.credentialSource ?? "platform"
-    if (credentialSource === null) throw new UsageBrokerError("model_not_authorized", 403)
+    const route = authorizeModel ? await authorizeModel(tx, scope, input) : { credentialSource: input.credentialSource ?? "platform" }
+    if (route === null) throw new UsageBrokerError("model_not_authorized", 403)
+    if ("settingsVersionConflict" in route) throw new UsageBrokerError("model_settings_version_conflict", 409)
+    const { credentialSource, modelSettingsVersion } = route
     const startProtocolVersion = input.startProtocolVersion ?? 0
     await reconcileAbandonedAgentUsage(tx, { userId: input.userId, sessionId: input.sessionId, turnId: input.turnId, rootTaskId: scope.rootTaskId })
     const previous = await findRootOutputReservation(tx, id, input.userId)
@@ -103,7 +103,8 @@ export async function admitAiUsageInTransaction(
       throw new UsageBrokerError("usage_attempt_conflict", 409)
     }
     if (limit !== null && limit !== undefined) await reserveCredit(tx, input, limit, month(now))
-    return { operationId: id, startProtocolVersion, outputReservationRequired: output.required, maxOutputTokens: output.maxOutputTokens }
+    return { operationId: id, startProtocolVersion, outputReservationRequired: output.required, maxOutputTokens: output.maxOutputTokens,
+      ...(modelSettingsVersion === undefined ? {} : { modelSettingsVersion }) }
   } catch (error: unknown) { rootError(error) }
 }
 export async function admitAiUsage(db: UsageBrokerDatabase, input: UsageAdmissionInput, now = new Date()): Promise<UsageAdmissionResult> {
@@ -149,7 +150,6 @@ export async function startAiUsageInTransaction(tx: UsageBrokerQuery, input: Usa
 export async function startAiUsage(db: UsageBrokerDatabase, input: UsageStartInput): Promise<UsageStartResult> {
   return db.$transaction(tx => startAiUsageInTransaction(tx, input))
 }
-
 async function releaseAiUsage(db: UsageBrokerDatabase, input: UsageReleaseInput): Promise<void> {
   const owner = ownerFor(input), id = operationId(input, owner)
   await db.$transaction(async tx => {
