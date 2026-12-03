@@ -146,6 +146,10 @@ export { parseTaskGraphVerificationSummary, projectTaskGraphVerificationSummary,
 export type { TaskGraphVerificationDisplayCheck, TaskGraphVerificationDisplayNode, TaskGraphVerificationDisplayReason, TaskGraphVerificationDisplayVersion, TaskGraphVerificationSummary } from './plan-ledger-task-graph-verification-display.js'
 export { TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA, taskGraphFinalAnalystReplacementFactsInput,
   taskGraphFinalAnalystReplacementProofInput, type TaskGraphFinalAnalystReplacementPositions } from './task-graph-final-analyst-replacement-proof.js'
+export { TASK_GRAPH_FINAL_ANALYST_FRESH_PLAN_STORAGE_SCHEMA, parseTaskGraphFinalAnalystFreshPlanProofPositions,
+  taskGraphFinalAnalystFreshPlanFactsInput, taskGraphFinalAnalystFreshPlanProofInput,
+  type TaskGraphFinalAnalystScoutRemap, type TaskGraphFinalAnalystFreshPlanProofPositions } from './task-graph-final-analyst-fresh-plan-proof.js'
+export { remapTaskGraphVerificationCheckSelectors } from './task-graph-verification-selector-remap.js'
 export type {
   ModelCapabilities,
   ModelContentPart,
