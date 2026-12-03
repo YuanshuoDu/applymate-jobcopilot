@@ -113,8 +113,23 @@ export function createRepairContinuationChildAdapter(
   }
 }
 
-type FinalScope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string; finalItemId: string }>
+type FinalScope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string; finalItemId?: string }>
 type Row = Record<string, unknown>
+
+export function resolveRepairContinuationFinalItemId(
+  rootResult: unknown, receipts: readonly Row[], scope: FinalScope, terminalEventId: unknown,
+): string {
+  const result = object(rootResult), receipt = receipts[0], payload = object(receipt?.payload)
+  const finalItemId = result?.finalItemId
+  if (result?.status !== "completed" || typeof finalItemId !== "string" || !finalItemId.trim()
+    || typeof terminalEventId !== "string" || !terminalEventId.trim() || receipts.length !== 1
+    || receipt?.id !== terminalEventId || receipt.type !== "turn.completed" || receipt.itemId !== finalItemId
+    || receipt.actor !== "orchestrator" || payload?.turnId !== scope.turnId || payload.taskId !== scope.rootTaskId
+    || payload.finalItemId !== finalItemId || (scope.finalItemId !== undefined && scope.finalItemId !== finalItemId)) {
+    throw new Error("Coverage witness lost the exact durable final item receipt")
+  }
+  return finalItemId
+}
 
 function sourcePositions(manifest: Row | undefined): unknown[] {
   return Array.isArray(manifest?.sources) ? manifest.sources.map(source => object(source)?.nodeIndex) : []
@@ -122,20 +137,32 @@ function sourcePositions(manifest: Row | undefined): unknown[] {
 
 /** Uses the Web projections on the actual owner-scoped rows and terminal event from the disposable run. */
 export async function readRepairContinuationFinalFacts(database: Pick<Pool, "connect">, scope: FinalScope) {
-  const { userId, sessionId, turnId, rootTaskId, finalItemId } = scope
+  const { userId, sessionId, turnId, rootTaskId } = scope
   const client = await database.connect()
   try {
     await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
     await client.query("SELECT set_config('app.user_id', $1, true)", [userId])
     const { rows: parents } = await client.query<Row>(
-      `SELECT session."userId", turn."id", turn."sessionId", turn."rootTaskId", turn."status", turn."finalResponse"
+      `SELECT session."userId", turn."id", turn."sessionId", turn."rootTaskId", turn."status", turn."finalResponse", turn."terminalEventId",
+         root."status" AS "rootStatus", root."role" AS "rootRole", root."taskType" AS "rootTaskType", root."result" AS "rootResult"
        FROM "agent_sessions" AS session JOIN "agent_turns" AS turn ON turn."sessionId" = session."id" AND turn."userId" = session."userId"
+       JOIN "sub_agent_tasks" AS root ON root."id" = $4 AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id"
+         AND root."rootTaskId" = root."id" AND root."parentTaskId" IS NULL
        WHERE session."id" = $1 AND session."userId" = $2 AND turn."id" = $3 AND turn."rootTaskId" = $4`,
       [sessionId, userId, turnId, rootTaskId])
     const turn = parents[0]
     if (parents.length !== 1 || turn?.status !== "completed" || typeof turn.finalResponse !== "string") {
       throw new Error("Coverage witness has no completed owned Turn")
     }
+    if (turn.rootStatus !== "completed" || turn.rootRole !== "orchestrator" || turn.rootTaskType !== "root") {
+      throw new Error("Coverage witness has no completed owned Root")
+    }
+    const rootResult = object(turn.rootResult)
+    const { rows: receipts } = await client.query<Row>(
+      `SELECT "id", "type", "itemId", "actor", "payload" FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2
+         AND "taskId" = $3 AND "type" = 'turn.completed' ORDER BY "sequence" LIMIT 2`,
+      [sessionId, turnId, rootTaskId])
+    const finalItemId = resolveRepairContinuationFinalItemId(rootResult, receipts, scope, turn.terminalEventId)
 
     const { rows: items } = await client.query<Row>(
       `SELECT "id", "sessionId", "turnId", "taskId", "type", "status", "phase", "revision", "content" FROM "agent_items"
@@ -190,7 +217,7 @@ export async function readRepairContinuationFinalFacts(database: Pick<Pool, "con
     const stream = object(redact("item.completed", itemCompleted, { sessionId, turnId, itemId: finalItemId, taskId: rootTaskId }))
     const publicManifest = object(object(stream?.content)?.taskGraphSources)
     return {
-      final, manifest, detail, positions: sourcePositions(manifest), publicPositions: sourcePositions(publicManifest),
+      finalItemId, final, manifest, detail, positions: sourcePositions(manifest), publicPositions: sourcePositions(publicManifest),
       historicalDetails: [sourceDetail(2), sourceDetail(3)], foreignDetail: sourceDetail(4, userId + "-foreign"),
       publicText: JSON.stringify({ detail, stream }),
     }

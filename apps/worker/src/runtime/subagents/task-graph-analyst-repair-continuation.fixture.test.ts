@@ -7,6 +7,7 @@ import { TASK_GRAPH_TEMPLATES } from "./task-graph-templates.js"
 import {
   createRepairContinuationChildAdapter, deltaRepairContinuationNode, freshRepairContinuationNode, initialRepairContinuationNodes,
   obsoleteRepairContinuationNode, repairContinuationJobIds, repairContinuationRequirements, repairContinuationScoutKeys,
+  resolveRepairContinuationFinalItemId,
 } from "./task-graph-analyst-repair-continuation.fixture.js"
 
 async function collect(events: AsyncIterable<ModelStreamEvent>): Promise<ModelStreamEvent[]> {
@@ -17,6 +18,22 @@ async function collect(events: AsyncIterable<ModelStreamEvent>): Promise<ModelSt
 
 describe("protected Analyst continuation inputs", () => {
   const groups = [["a1", "a2", "a3", "a4"], ["b1", "b2", "b3", "b4"]] as const
+
+  it("derives the final item only from the completed Root result and its unique exact Turn receipt", () => {
+    const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root" }
+    const rootResult = { status: "completed", finalItemId: "final-item" }
+    const receipt = { id: "terminal-event", type: "turn.completed", itemId: "final-item", actor: "orchestrator",
+      payload: { turnId: "turn", taskId: "root", finalItemId: "final-item" } }
+    expect(resolveRepairContinuationFinalItemId(rootResult, [receipt], scope, "terminal-event")).toBe("final-item")
+    expect(resolveRepairContinuationFinalItemId(rootResult, [receipt], { ...scope, finalItemId: "final-item" }, "terminal-event")).toBe("final-item")
+    expect(() => resolveRepairContinuationFinalItemId(rootResult, [receipt, receipt], scope, "terminal-event")).toThrow()
+    expect(() => resolveRepairContinuationFinalItemId({ ...rootResult, finalItemId: "other-item" }, [receipt], scope, "terminal-event")).toThrow()
+    expect(() => resolveRepairContinuationFinalItemId({ ...rootResult, status: "failed" }, [receipt], scope, "terminal-event")).toThrow()
+    expect(() => resolveRepairContinuationFinalItemId(rootResult, [{ ...receipt, actor: "user" }], scope, "terminal-event")).toThrow()
+    expect(() => resolveRepairContinuationFinalItemId(rootResult, [{ ...receipt, payload: { ...receipt.payload, taskId: "foreign-root" } }], scope, "terminal-event")).toThrow()
+    expect(() => resolveRepairContinuationFinalItemId(rootResult, [receipt], scope, "other-event")).toThrow()
+    expect(() => resolveRepairContinuationFinalItemId(rootResult, [receipt], { ...scope, finalItemId: "other-item" }, "terminal-event")).toThrow()
+  })
 
   it("assigns the Web Objective's candidate count to one Scout lineage and keeps both four-job checks", () => {
     const coverage = (nodes: readonly unknown[]) => {
