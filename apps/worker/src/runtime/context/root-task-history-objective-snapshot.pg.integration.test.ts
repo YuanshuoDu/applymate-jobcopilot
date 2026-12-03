@@ -512,7 +512,8 @@ async function readSnapshotEnvelope(pool: Pool, sessionId: string) {
   const result = await pool.query(`SELECT event."id",event."sequence",event."idempotencyKey",event."payload",
       outbox."id" AS "outboxId",outbox."topic",outbox."aggregateId",outbox."idempotencyKey" AS "outboxKey",outbox."payload" AS "outboxPayload"
     FROM "agent_events" event JOIN "agent_outbox" outbox ON outbox."id"='agent-outbox-'||event."id"
-    WHERE event."sessionId"=$1 AND event."type"=$2 ORDER BY event."sequence"`,
+    WHERE event."sessionId"=$1 AND event."type"=$2
+      AND substring(event."idempotencyKey" from '^root-task-history-objective-snapshot:(.*):[0-9a-f]{64}:v2$')=$1 ORDER BY event."sequence"`,
   [sessionId, ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE])
   return result.rows
 }
@@ -1864,10 +1865,12 @@ async function readOwnerBuildPlannerSnapshot(observer: Pool, anchor: BuildWitnes
     outbox: unknown; outboxCount: number; rootTaskId: string
   }>('SELECT event.*, event."sequence"::text AS "sequence", turn."rootTaskId", to_jsonb(lookup) AS outbox'
     + ', (SELECT count(*)::int FROM "agent_outbox" WHERE "topic"=$5 AND "aggregateId"=$1'
-    + ' AND "payload"->>\'turnId\'=$2 AND "payload"->>\'type\'=$4) AS "outboxCount"'
+    + ' AND "payload"->>\'turnId\'=$2 AND "payload"->>\'type\'=$4'
+    + ' AND "payload"->>\'idempotencyKey\'=event."idempotencyKey") AS "outboxCount"'
     + ' FROM "agent_events" AS event JOIN "agent_turns" AS turn ON turn."id"=event."turnId" AND turn."sessionId"=event."sessionId"'
     + ' LEFT JOIN "agent_outbox" AS lookup ON lookup."id"=\'agent-outbox-\' || event."id"'
-    + ' WHERE event."sessionId"=$1 AND event."turnId"=$2 AND turn."userId"=$3 AND event."type"=$4',
+    + ' WHERE event."sessionId"=$1 AND event."turnId"=$2 AND turn."userId"=$3 AND event."type"=$4'
+    + ' AND substring(event."idempotencyKey" from \'^root-task-history-objective-snapshot:(.*):[0-9a-f]{64}:v2$\')=$1',
   [anchor.sessionId, anchor.turnId, anchor.userId, ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE, "agent.events"])
   const event = result.rows[0], outcome = event?.payload?.outcomes?.[0]
   const { kind, version } = OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT

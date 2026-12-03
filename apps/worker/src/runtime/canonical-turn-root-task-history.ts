@@ -139,6 +139,8 @@ export async function buildCanonicalRootTaskHistoryContext(input: Readonly<{
         || await readRootTaskHistoryLocationAnswerEvidence(transactionClient, historyRequest) === "no_location_answer")) {
         const memory = await withRootTaskHistoryObjectiveSnapshot({ client: transactionClient, lease: input.lease,
           rootTaskId: input.rootTaskId, authorization, fence, acceptedInputRevision: built.inputThroughSequence, steerEvidence,
+          ...(certified?.explicitObjective === true && chronology && fence.currentOrigin === EXPLICIT_OBJECTIVE_HISTORY_ORIGIN
+            ? { includeCertifiedReportedCounts: true as const } : {}),
           loadOutcomes: async (sameClient, identity) => {
             if (certified) {
               if (!prepared || !chronology || sameClient !== transactionClient
