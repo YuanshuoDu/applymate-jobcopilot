@@ -306,6 +306,12 @@ const PARKED_SETTLED_WORKER_MARKERS = new Set([
   "PARKED_SETTLED_FILL_READY", "PARKED_SETTLED_APPLY_ARMED", "REVIEWED_MULTIPART_CAPTURE bound",
   "REVIEWED_MULTIPART_START_ACKNOWLEDGED", "REVIEWED_MULTIPART_RECEIPT_OBSERVING", "REVIEWED_MULTIPART_RECEIPT_VERIFIED",
 ])
+const PARKED_SETTLED_CAPTURE_PREFIX = "REVIEWED_MULTIPART_CAPTURE "
+const PARKED_SETTLED_CAPTURE_STATES = new Set(["bound", "attachment_unavailable", "headers_unavailable", "attachment_mismatch",
+  "first_name_mismatch", "length_mismatch"])
+const PARKED_SETTLED_RELEASE_PREFIX = "REVIEWED_MULTIPART_RELEASE "
+const PARKED_SETTLED_RELEASE_STATES = new Set(["already_used", "signal_aborted", "request_not_observed", "request_mismatch",
+  "capture_rejected", "signal_aborted_after_capture", "start_uncertain", "start_acknowledged"])
 const PARKED_SETTLED_APPLY_PHASE_PREFIX = "PARKED_SETTLED_APPLY_PHASE "
 const PARKED_SETTLED_APPLY_WEB_PHASES = new Set(["queue_preflight", "receiver_arm_command", "receiver_arm_wait",
   "worker_start_command", "worker_armed_wait", "post_arm_queue_preflight", "worker_count_check", "complete"])
@@ -317,8 +323,25 @@ function parseParkedSettledApplyWorkerPhase(line: unknown): string | null {
   return PARKED_SETTLED_APPLY_WORKER_PHASES.has(phase) ? phase : null
 }
 function sanitizeParkedSettledApplyWorkerLine(line: string): string {
-  return line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX) && parseParkedSettledApplyWorkerPhase(line) === null
-    ? `${PARKED_SETTLED_APPLY_PHASE_PREFIX}invalid` : line
+  if (line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX) && parseParkedSettledApplyWorkerPhase(line) === null) {
+    return `${PARKED_SETTLED_APPLY_PHASE_PREFIX}invalid`
+  }
+  if (line.startsWith(PARKED_SETTLED_CAPTURE_PREFIX)
+    && !PARKED_SETTLED_CAPTURE_STATES.has(line.slice(PARKED_SETTLED_CAPTURE_PREFIX.length))) {
+    return `${PARKED_SETTLED_CAPTURE_PREFIX}invalid`
+  }
+  if (line.startsWith(PARKED_SETTLED_RELEASE_PREFIX)
+    && !PARKED_SETTLED_RELEASE_STATES.has(line.slice(PARKED_SETTLED_RELEASE_PREFIX.length))) {
+    return `${PARKED_SETTLED_RELEASE_PREFIX}invalid`
+  }
+  return line
+}
+function isParkedSettledWorkerMarker(line: string): boolean {
+  return PARKED_SETTLED_WORKER_MARKERS.has(line)
+    || line.startsWith(PARKED_SETTLED_CAPTURE_PREFIX)
+    && (PARKED_SETTLED_CAPTURE_STATES.has(line.slice(PARKED_SETTLED_CAPTURE_PREFIX.length)) || line === `${PARKED_SETTLED_CAPTURE_PREFIX}invalid`)
+    || line.startsWith(PARKED_SETTLED_RELEASE_PREFIX)
+    && (PARKED_SETTLED_RELEASE_STATES.has(line.slice(PARKED_SETTLED_RELEASE_PREFIX.length)) || line === `${PARKED_SETTLED_RELEASE_PREFIX}invalid`)
 }
 function parkedSettledApplyArmingDiagnostic(webPhase: unknown, lines: readonly string[] | undefined) {
   const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX))
@@ -454,7 +477,7 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
         .map(line => mode === "parked-settled-fill-worker" ? sanitizeParkedSettledApplyWorkerLine(line) : line)
         .filter(line => mode === "workbench-submit-recovery-publisher"
         ? line === WORKBENCH_SUBMIT_RECOVERY_READY || line === WORKBENCH_SUBMIT_RECOVERY_SCAN || line === WORKBENCH_SUBMIT_RECOVERY_SCAN_EMPTY
-        : mode === "parked-settled-fill-worker" ? PARKED_SETTLED_WORKER_MARKERS.has(line)
+        : mode === "parked-settled-fill-worker" ? isParkedSettledWorkerMarker(line)
           || line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX)
           || parseParkedSettledWakeDiagnostic(line) !== null : Boolean(line))
       target.push(...lines)
@@ -1467,6 +1490,19 @@ describe("Parked settled Apply arming diagnostic", () => {
       `${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_last_readiness`,
     ])).toEqual({ webPhase: "worker_start_command", workerPhase: "ambiguous" })
   })
+
+  it("collects only known capture and release outcomes and replaces arbitrary marker text", () => {
+    expect(sanitizeParkedSettledApplyWorkerLine(`${PARKED_SETTLED_CAPTURE_PREFIX}headers_unavailable`))
+      .toBe(`${PARKED_SETTLED_CAPTURE_PREFIX}headers_unavailable`)
+    expect(sanitizeParkedSettledApplyWorkerLine(`${PARKED_SETTLED_CAPTURE_PREFIX}private detail`))
+      .toBe(`${PARKED_SETTLED_CAPTURE_PREFIX}invalid`)
+    expect(sanitizeParkedSettledApplyWorkerLine(`${PARKED_SETTLED_RELEASE_PREFIX}request_not_observed`))
+      .toBe(`${PARKED_SETTLED_RELEASE_PREFIX}request_not_observed`)
+    expect(sanitizeParkedSettledApplyWorkerLine(`${PARKED_SETTLED_RELEASE_PREFIX}private detail`))
+      .toBe(`${PARKED_SETTLED_RELEASE_PREFIX}invalid`)
+    expect(isParkedSettledWorkerMarker(`${PARKED_SETTLED_CAPTURE_PREFIX}invalid`)).toBe(true)
+    expect(isParkedSettledWorkerMarker("private detail")).toBe(false)
+  })
 })
 
 const PARKED_SETTLED_SYNTHETIC_DIAGNOSTIC_PREFIX = "PARKED_SETTLED_SYNTHETIC_REQUEST_DIAGNOSTIC "
@@ -1505,7 +1541,7 @@ type ParkedSettledSyntheticReadback = Readonly<{
 type ParkedSettledSyntheticDiagnostic = Readonly<{
   queueResumeReturned: boolean
   markers: Readonly<{ receiverArmed: boolean; workerArmed: boolean; receiverAccepted: boolean; captureBound: boolean;
-    startAcknowledged: boolean; receiptObserving: boolean }>
+    captureStatus: string; releaseOutcome: string; startAcknowledged: boolean; receiptObserving: boolean }>
   dispatch: Readonly<{ publication: string; attempts: string; error: string }>
   queueJob: string
   lifecycle: Readonly<{
@@ -1693,6 +1729,13 @@ function projectParkedSettledSyntheticDiagnostic(input: Readonly<{
   readback: ParkedSettledSyntheticReadback | null
 }>): ParkedSettledSyntheticDiagnostic {
   const has = (lines: readonly string[] | undefined, marker: string) => lines?.includes(marker) === true
+  const markerState = (lines: readonly string[] | undefined, prefix: string, allowed: ReadonlySet<string>) => {
+    const matches = (lines ?? []).filter(line => line.startsWith(prefix))
+    if (matches.length === 0) return "not_observed"
+    if (matches.length !== 1) return "ambiguous"
+    const state = matches[0]!.slice(prefix.length)
+    return allowed.has(state) ? state : "invalid"
+  }
   let publication = "unavailable", attempts = "unavailable", error = "unavailable", queueJob = "unavailable"
   const readback = input.readback
   if (readback) {
@@ -1727,6 +1770,8 @@ function projectParkedSettledSyntheticDiagnostic(input: Readonly<{
       workerArmed: has(input.workerLines, "PARKED_SETTLED_APPLY_ARMED"),
       receiverAccepted: has(input.receiverLines, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
       captureBound: has(input.workerLines, "REVIEWED_MULTIPART_CAPTURE bound"),
+      captureStatus: markerState(input.workerLines, PARKED_SETTLED_CAPTURE_PREFIX, PARKED_SETTLED_CAPTURE_STATES),
+      releaseOutcome: markerState(input.workerLines, PARKED_SETTLED_RELEASE_PREFIX, PARKED_SETTLED_RELEASE_STATES),
       startAcknowledged: has(input.workerLines, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"),
       receiptObserving: has(input.workerLines, "REVIEWED_MULTIPART_RECEIPT_OBSERVING"),
     },
@@ -1871,10 +1916,12 @@ describe("Parked settled synthetic request diagnostic", () => {
     const projected = projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: true,
       receiverLines: ["REVIEWED_MULTIPART_RECEIVER_ARMED", "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"],
       workerLines: ["PARKED_SETTLED_APPLY_ARMED", "REVIEWED_MULTIPART_CAPTURE bound",
-        "REVIEWED_MULTIPART_START_ACKNOWLEDGED", "REVIEWED_MULTIPART_RECEIPT_OBSERVING"],
+        "REVIEWED_MULTIPART_START_ACKNOWLEDGED", "REVIEWED_MULTIPART_RELEASE start_acknowledged",
+        "REVIEWED_MULTIPART_RECEIPT_OBSERVING"],
       readback: readback(database, "active") })
     expect(projected).toEqual({ queueResumeReturned: true, markers: { receiverArmed: true, workerArmed: true,
-      receiverAccepted: true, captureBound: true, startAcknowledged: true, receiptObserving: true },
+      receiverAccepted: true, captureBound: true, captureStatus: "bound", releaseOutcome: "start_acknowledged",
+      startAcknowledged: true, receiptObserving: true },
       dispatch: { publication: "published", attempts: "positive", error: "terminal:attempt_already_claimed_or_terminal" },
       queueJob: "active", lifecycle: {
         applicationTask: { status: "submitted", checkpoint: "submission_verified", workerTaskIdMatches: true },
@@ -1935,8 +1982,10 @@ describe("Parked settled synthetic request diagnostic", () => {
 
   it("maps unavailable reads and arbitrary marker output to fixed categories", () => {
     const projected = projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: false,
-      receiverLines: ["REVIEWED_MULTIPART_RECEIVER_ACCEPTED private detail"], workerLines: ["private error text"], readback: null })
-    expect(projected).toMatchObject({ queueResumeReturned: false, markers: { receiverAccepted: false, captureBound: false },
+      receiverLines: ["REVIEWED_MULTIPART_RECEIVER_ACCEPTED private detail"], workerLines: ["private error text",
+        `${PARKED_SETTLED_CAPTURE_PREFIX}private detail`, `${PARKED_SETTLED_RELEASE_PREFIX}private detail`], readback: null })
+    expect(projected).toMatchObject({ queueResumeReturned: false, markers: { receiverAccepted: false, captureBound: false,
+      captureStatus: "invalid", releaseOutcome: "invalid" },
       dispatch: { publication: "unavailable", attempts: "unavailable", error: "unavailable" }, queueJob: "unavailable",
       lifecycle: { applicationTask: { status: "unavailable", checkpoint: "unavailable", workerTaskIdMatches: null },
         job: { status: "unavailable", workflowState: "unavailable" }, approval: { status: "unavailable", consumed: null, identityMatches: null },
@@ -1944,6 +1993,17 @@ describe("Parked settled synthetic request diagnostic", () => {
         events: { queued: "unavailable", started: "unavailable", settled: "unavailable", observed: "unavailable", executionPair: "unavailable" },
         settledResume: "unavailable" } })
     expect(JSON.stringify(projected)).not.toContain("private")
+  })
+
+  it("retains only fixed capture and release outcomes and marks duplicate observations ambiguous", () => {
+    const project = (workerLines: string[]) => projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: false,
+      receiverLines: [], workerLines, readback: null }).markers
+    expect(project([`${PARKED_SETTLED_CAPTURE_PREFIX}attachment_mismatch`, `${PARKED_SETTLED_RELEASE_PREFIX}capture_rejected`]))
+      .toMatchObject({ captureStatus: "attachment_mismatch", releaseOutcome: "capture_rejected" })
+    expect(project([`${PARKED_SETTLED_RELEASE_PREFIX}request_not_observed`]))
+      .toMatchObject({ captureStatus: "not_observed", releaseOutcome: "request_not_observed" })
+    expect(project([`${PARKED_SETTLED_RELEASE_PREFIX}start_uncertain`, `${PARKED_SETTLED_RELEASE_PREFIX}start_acknowledged`]))
+      .toMatchObject({ releaseOutcome: "ambiguous" })
   })
 
   it("retains independently completed DB or queue evidence under the existing read deadline", async () => {
@@ -4834,6 +4894,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED", 60_000),
         waitLine(settledWorker, "REVIEWED_MULTIPART_CAPTURE bound", 60_000),
         waitLine(settledWorker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED", 60_000),
+        waitLine(settledWorker, "REVIEWED_MULTIPART_RELEASE start_acknowledged", 60_000),
         waitLine(settledWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING", 60_000),
       ])
       const [pendingReceipt, started, attempts] = await Promise.all([

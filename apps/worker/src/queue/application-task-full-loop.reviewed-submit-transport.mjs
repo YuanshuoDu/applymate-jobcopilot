@@ -186,7 +186,10 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
         || !request.isNavigationRequest() || request.frame() !== page.mainFrame()) return
       const proof = captureMultipart(request, approvedAttachment, basename(resumePath), expectedFirstName)
         .catch(() => ({ status: "attachment_unavailable" }))
-        .then(capture => { report("REVIEWED_MULTIPART_CAPTURE " + capture.status); return capture })
+        .then(capture => {
+          try { report("REVIEWED_MULTIPART_CAPTURE " + capture.status) } catch { /* Diagnostics do not affect the guarded request. */ }
+          return capture
+        })
       observed = { request, proof }
     }
     page.on("request", inspect)
@@ -194,17 +197,26 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
 
     return {
       async release(request, signal) {
-        if (used || signal.aborted) return { status: "not_started", attemptToken }
+        const result = (status, outcome) => {
+          try { report("REVIEWED_MULTIPART_RELEASE " + outcome) } catch { /* Diagnostics do not affect the guarded request. */ }
+          return { status, attemptToken }
+        }
+        if (used) return result("not_started", "already_used")
+        if (signal.aborted) return result("not_started", "signal_aborted")
         used = true
         page.off("request", inspect)
-        if (!observed || observed.request !== request) return { status: "not_started", attemptToken }
+        if (!observed) return result("not_started", "request_not_observed")
+        if (observed.request !== request) return result("not_started", "request_mismatch")
         const capture = await observed.proof
-        if (capture.status !== "bound" || signal.aborted) return { status: "not_started", attemptToken }
+        if (capture.status !== "bound") return result("not_started", "capture_rejected")
+        if (signal.aborted) return result("not_started", "signal_aborted_after_capture")
         flight = { ...startProtectedPost(socketPath, ca, capture, attemptToken, signal), capture }
         const status = await flight.started
         started = status === "started"
-        if (started) report("REVIEWED_MULTIPART_START_ACKNOWLEDGED")
-        return { status, attemptToken }
+        if (started) {
+          try { report("REVIEWED_MULTIPART_START_ACKNOWLEDGED") } catch { /* Diagnostics do not affect the guarded request. */ }
+        }
+        return result(status, started ? "start_acknowledged" : "start_uncertain")
       },
       async observeReceipt(signal) {
         const sent = flight
