@@ -1469,6 +1469,148 @@ describe("Parked settled Apply arming diagnostic", () => {
   })
 })
 
+const PARKED_SETTLED_SYNTHETIC_DIAGNOSTIC_PREFIX = "PARKED_SETTLED_SYNTHETIC_REQUEST_DIAGNOSTIC "
+const PARKED_SETTLED_SYNTHETIC_READBACK_MS = 2_000
+const PARKED_SETTLED_QUEUE_STATES = new Map([
+  ["wait", "waiting"], ["waiting", "waiting"], ["active", "active"], ["delayed", "delayed"],
+  ["paused", "paused"], ["waiting-children", "waiting_children"], ["completed", "completed"], ["failed", "failed"],
+])
+type ParkedSettledSyntheticReadback = Readonly<{ dispatchRows: readonly unknown[]; queueJobState: unknown }>
+type ParkedSettledSyntheticDiagnostic = Readonly<{
+  queueResumeReturned: boolean
+  markers: Readonly<{ receiverArmed: boolean; workerArmed: boolean; receiverAccepted: boolean; captureBound: boolean;
+    startAcknowledged: boolean; receiptObserving: boolean }>
+  dispatch: Readonly<{ publication: string; attempts: string; error: string }>
+  queueJob: string
+}>
+
+function projectParkedSettledSyntheticDiagnostic(input: Readonly<{
+  queueResumeReturned: boolean
+  receiverLines: readonly string[] | undefined
+  workerLines: readonly string[] | undefined
+  dispatchId: string
+  sessionId: string
+  readback: ParkedSettledSyntheticReadback | null
+}>): ParkedSettledSyntheticDiagnostic {
+  const has = (lines: readonly string[] | undefined, marker: string) => lines?.includes(marker) === true
+  let publication = "unavailable", attempts = "unavailable", error = "unavailable", queueJob = "unavailable"
+  const readback = input.readback
+  if (readback) {
+    const rows = readback.dispatchRows
+    if (!Array.isArray(rows)) publication = "invalid"
+    else if (rows.length === 0) publication = "missing"
+    else if (rows.length !== 1) publication = "ambiguous"
+    else {
+      const row = jsonRecord(rows[0])
+      if (!row || row.id !== input.dispatchId || row.aggregateId !== input.sessionId || row.topic !== "application.submit.dispatch") {
+        publication = "mismatch"
+      } else {
+        publication = row.publishedAt === null ? "unpublished"
+          : row.publishedAt instanceof Date && Number.isFinite(row.publishedAt.getTime()) ? "published" : "invalid"
+        attempts = typeof row.attemptCount === "number" && Number.isSafeInteger(row.attemptCount) && row.attemptCount >= 0
+          ? row.attemptCount === 0 ? "zero" : "positive" : "invalid"
+        error = row.lastError === null ? "none"
+          : typeof row.lastError === "string" && row.lastError.length > 0 ? "present" : "invalid"
+      }
+    }
+    queueJob = readback.queueJobState === null ? "absent"
+      : typeof readback.queueJobState === "string"
+        ? PARKED_SETTLED_QUEUE_STATES.get(readback.queueJobState) ?? "other" : "invalid"
+  }
+  return {
+    queueResumeReturned: input.queueResumeReturned === true,
+    markers: {
+      receiverArmed: has(input.receiverLines, "REVIEWED_MULTIPART_RECEIVER_ARMED"),
+      workerArmed: has(input.workerLines, "PARKED_SETTLED_APPLY_ARMED"),
+      receiverAccepted: has(input.receiverLines, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
+      captureBound: has(input.workerLines, "REVIEWED_MULTIPART_CAPTURE bound"),
+      startAcknowledged: has(input.workerLines, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"),
+      receiptObserving: has(input.workerLines, "REVIEWED_MULTIPART_RECEIPT_OBSERVING"),
+    },
+    dispatch: { publication, attempts, error }, queueJob,
+  }
+}
+
+async function readParkedSettledSyntheticDiagnostic(input: Readonly<{
+  queue: InstanceType<typeof Queue>
+  userId: string
+  sessionId: string
+  dispatchId: string
+  workerTaskId: string
+  queueResumeReturned: boolean
+  receiverLines: readonly string[] | undefined
+  workerLines: readonly string[] | undefined
+}>): Promise<ParkedSettledSyntheticDiagnostic> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const readback = await Promise.race([
+      Promise.all([
+        testDb.$queryRaw<Array<{ id: string; aggregateId: string; topic: string; publishedAt: Date | null;
+          attemptCount: number; lastError: string | null }>>`
+          SELECT outbox."id", outbox."aggregateId", outbox."topic", outbox."publishedAt", outbox."attemptCount", outbox."lastError"
+          FROM "agent_outbox" AS outbox
+          JOIN "agent_sessions" AS session ON session."id" = outbox."aggregateId" AND session."userId" = ${input.userId}
+          WHERE outbox."id" = ${input.dispatchId} AND outbox."aggregateId" = ${input.sessionId}
+            AND outbox."topic" = 'application.submit.dispatch' AND session."id" = ${input.sessionId}
+          LIMIT 2`,
+        (async () => {
+          const job = await input.queue.getJob(input.workerTaskId)
+          return job ? await job.getState() : null
+        })(),
+      ]).then(([dispatchRows, queueJobState]) => ({ dispatchRows, queueJobState })),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), PARKED_SETTLED_SYNTHETIC_READBACK_MS) }),
+    ])
+    return projectParkedSettledSyntheticDiagnostic({ ...input, readback })
+  } catch {
+    return projectParkedSettledSyntheticDiagnostic({ ...input, readback: null })
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+describe("Parked settled synthetic request diagnostic", () => {
+  const scope = { dispatchId: "private-dispatch-id", sessionId: "private-session-id" }
+
+  it("projects only exact markers and coarse owned queue state", () => {
+    const projected = projectParkedSettledSyntheticDiagnostic({
+      ...scope, queueResumeReturned: true,
+      receiverLines: ["REVIEWED_MULTIPART_RECEIVER_ARMED", "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"],
+      workerLines: ["PARKED_SETTLED_APPLY_ARMED", "REVIEWED_MULTIPART_CAPTURE bound",
+        "REVIEWED_MULTIPART_START_ACKNOWLEDGED", "REVIEWED_MULTIPART_RECEIPT_OBSERVING"],
+      readback: { dispatchRows: [{ id: scope.dispatchId, aggregateId: scope.sessionId,
+        topic: "application.submit.dispatch", publishedAt: new Date(),
+        attemptCount: 1, lastError: "private error text", body: "private payload" }], queueJobState: "active" },
+    })
+    expect(projected).toEqual({ queueResumeReturned: true, markers: { receiverArmed: true, workerArmed: true,
+      receiverAccepted: true, captureBound: true, startAcknowledged: true, receiptObserving: true },
+      dispatch: { publication: "published", attempts: "positive", error: "present" }, queueJob: "active" })
+    expect(JSON.stringify(projected)).not.toContain("private")
+    expect(JSON.stringify(projected)).not.toContain(scope.dispatchId)
+    expect(JSON.stringify(projected)).not.toContain(scope.sessionId)
+  })
+
+  it("fails closed on a mismatched or ambiguous dispatch and unknown job state", () => {
+    const base = { ...scope, queueResumeReturned: false, receiverLines: [], workerLines: [] }
+    expect(projectParkedSettledSyntheticDiagnostic({ ...base,
+      readback: { dispatchRows: [{ id: "wrong", aggregateId: scope.sessionId, topic: "application.submit.dispatch",
+        publishedAt: null, attemptCount: 0, lastError: null }], queueJobState: "secret-state" },
+    })).toMatchObject({ dispatch: { publication: "mismatch" }, queueJob: "other" })
+    expect(projectParkedSettledSyntheticDiagnostic({ ...base,
+      readback: { dispatchRows: [{}, {}], queueJobState: null },
+    })).toMatchObject({ dispatch: { publication: "ambiguous" }, queueJob: "absent" })
+  })
+
+  it("marks timed-out readback unavailable and ignores arbitrary marker output", () => {
+    const projected = projectParkedSettledSyntheticDiagnostic({
+      ...scope, queueResumeReturned: false,
+      receiverLines: ["REVIEWED_MULTIPART_RECEIVER_ACCEPTED private detail"], workerLines: ["private error text"], readback: null,
+    })
+    expect(projected).toEqual({ queueResumeReturned: false, markers: { receiverArmed: false, workerArmed: false,
+      receiverAccepted: false, captureBound: false, startAcknowledged: false, receiptObserving: false },
+      dispatch: { publication: "unavailable", attempts: "unavailable", error: "unavailable" }, queueJob: "unavailable" })
+  })
+})
+
 async function reviewedWakeupCheckpoint(userId: string, sessionId: string, turnId: string, waitItemId: string) {
   const outboxSelect = { payload: true, attemptCount: true, publishedAt: true, lastError: true } as const
   const [turn, wait, wakeEvents, dispatch] = await Promise.all([
@@ -4218,6 +4360,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const { provisionParkedSettledFillRoles } = await import("./application-task-full-loop.parked-settled-fill.fixture")
     let roles: Awaited<ReturnType<typeof provisionParkedSettledFillRoles>> | undefined
     let fill: ReviewedFillWitness | undefined
+    let syntheticDispatchScope: { userId: string; sessionId: string; dispatchId: string; workerTaskId: string } | undefined
+    let queueResumeReturned = false
     let receiverArming = false
     let stage = "apply_pause", failure: Error | undefined
     let applyArmingPhase = "queue_preflight"
@@ -4286,6 +4430,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const approved = await approveParkedSettledFill(fill, parked.revision)
       stage = "wake_hold"
       const dispatchId = await assertParkedSettledWakeHeld(queue, fill, parked, approved, browserBefore)
+      syntheticDispatchScope = { userId, sessionId, dispatchId, workerTaskId: approved.workerTaskId }
 
       stage = "protected_apply_arming"
       await verifyRunnableQueueEmpty()
@@ -4311,6 +4456,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
 
       stage = "synthetic_request"
       await queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 10_000)
+      queueResumeReturned = true
       await Promise.all([
         waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED", 60_000),
         waitLine(settledWorker, "REVIEWED_MULTIPART_CAPTURE bound", 60_000),
@@ -4347,6 +4493,22 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           console.error("PARKED_SETTLED_APPLY_ARMING_DIAGNOSTIC "
             + JSON.stringify(parkedSettledApplyArmingDiagnostic(applyArmingPhase, worker?.lines)))
         } catch {}
+      }
+      if (stage === "synthetic_request" && syntheticDispatchScope) {
+        const scope = syntheticDispatchScope
+        try {
+          const diagnostic = await readParkedSettledSyntheticDiagnostic({
+            queue, ...scope, queueResumeReturned, receiverLines: receiver.lines, workerLines: worker?.lines,
+          })
+          console.error(PARKED_SETTLED_SYNTHETIC_DIAGNOSTIC_PREFIX + JSON.stringify(diagnostic))
+        } catch {
+          try {
+            const diagnostic = projectParkedSettledSyntheticDiagnostic({
+              ...scope, queueResumeReturned, receiverLines: receiver.lines, workerLines: worker?.lines, readback: null,
+            })
+            console.error(PARKED_SETTLED_SYNTHETIC_DIAGNOSTIC_PREFIX + JSON.stringify(diagnostic))
+          } catch {}
+        }
       }
       const detail = error instanceof Error && /^parked_settled_[a-z_]+$/.test(error.message) ? " " + error.message : ""
       failure = new Error("parked_settled_fixture_failed " + stage + detail)
