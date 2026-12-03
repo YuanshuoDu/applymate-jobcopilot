@@ -14,6 +14,8 @@ import type { SteeringReconciliationState } from "./steering-reconciliation-cont
 import type { PreparedSteeringReconciliation } from "./steering-reconciliation-contract.js"
 import { classifyPendingSupersededScouts } from "./task-graph-pending-scout-scope.js"
 import { readTaskGraphRetiredScouts } from "../turns/task-graph-retirement-completion.js"
+import { evaluateTaskGraphFreshPlanObjectiveCoverage } from "./task-graph-fresh-plan-objective-coverage.js"
+import type { TaskGraphSnapshot } from "./task-graph-snapshot.js"
 
 type Client = Pick<pg.PoolClient, "query">
 export type TaskGraphAvailableLocationEvidence = Extract<TaskGraphCurrentLocationEvidenceResult, { status: "available" }>
@@ -23,6 +25,7 @@ type CoverageInput = Readonly<{
   nodes: readonly TaskGraphObjectiveLineageNode[]
   provenance?: Pick<LoadedGraph, "sourceInputCheckpointByNodeKey" | "currentInputCheckpoint">
   prepared?: PreparedSteeringReconciliation
+  snapshot?: TaskGraphSnapshot
 }>
 
 /** Applies confirmed current-location authority before evaluating a proposed plan's objective coverage. */
@@ -38,7 +41,11 @@ export async function evaluateTaskGraphPlanObjectiveCoverage(input: CoverageInpu
   }
   const probe = await readTaskGraphConfirmedLocationSteer(input.client, steerScope,
     input.provenance.currentInputCheckpoint?.inputThroughSequence ?? 0n)
-  if (probe.kind === "absent") return defaultCoverage()
+  if (probe.kind === "absent") {
+    const ordinary = defaultCoverage()
+    if (ordinary.status !== "incomplete") return ordinary
+    return await evaluateTaskGraphFreshPlanObjectiveCoverage(input) ?? ordinary
+  }
   if (probe.kind === "unavailable") return unavailable("task_graph_current_location_steer_unavailable")
   const reconciliation = await readSteeringReconciliationState(input.client, input.input.scope)
   const cutoff = reconciliation.decisionInputThroughSequence
