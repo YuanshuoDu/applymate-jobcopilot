@@ -27334,6 +27334,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
 
   async function runObjectiveTailorAcceptance(value: Fixture, checkDenials = false) {
     const analystResultBytes = 8_098
+    const admissionObservations: string[] = []
+    const admissionSummary = () => admissionObservations.join(",") || "none"
     const [workerQueue, canonical, subagentQueue, commandPortModule] = await Promise.all([
       import("../../queue/production-bootstrap.js"), import("../canonical-turn-runtime.js"),
       import("../../queue/subagent-queue.js"), import("./pg-task-graph-command-port.js"),
@@ -27472,6 +27474,11 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const runtime = await canonical.createCanonicalTurnRuntime(pool!, {
       workerId: value.ownerId, productionFlags: flags, authorizeUsage: authorizeUnreservedUsage,
       taskGraphTemplates: TASK_GRAPH_TEMPLATES, taskGraphCommandPort: observedTaskGraphCommandPort,
+      turnEngineStoreFactory: (storePool, terminalGuard) => createPgTurnEngineStore(storePool, terminalGuard, {
+        freshObjectiveAgendaAdmissionObserver: observation => {
+          if (admissionObservations.length < 24) admissionObservations.push(observation)
+        },
+      }),
       modelRuntimeFactory: async ({ userId: factoryUserId, state }) => {
         const stateRootTaskId = typeof state.rootTaskId === "string" && state.rootTaskId.length > 0
           ? state.rootTaskId : null
@@ -27941,17 +27948,19 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         names = await withinIntegrationDeadline(rootToolNames.promise, "ObjectiveStart Root did not request its tools", 30_000)
       } catch {
         const progress = await turnProgressDiagnostics(pool!, value.turnId, planCallId, [])
-        throw new Error(`ObjectiveStart Analyst root tools first failure: ${compactTurnProgressDiagnostics(progress, 3_000)}`)
+        throw new Error(`ObjectiveStart Analyst root tools first failure; admission=${admissionSummary()}: ${compactTurnProgressDiagnostics(progress, 3_000)}`)
       }
       expect(names).toEqual(expectedRootControls)
+      expect(admissionObservations).toContain("admitted_first_step")
       let plan: RecordValue
       try {
         plan = await withinIntegrationDeadline(planReceipt.promise, "ObjectiveStart Root did not return the Analyst plan result", 30_000)
       } catch {
         const progress = await turnProgressDiagnostics(pool!, value.turnId, planCallId, [])
-        throw new Error(`ObjectiveStart Analyst first failure: ${compactTurnProgressDiagnostics(progress, 3_000)}`)
+        throw new Error(`ObjectiveStart Analyst first failure; admission=${admissionSummary()}: ${compactTurnProgressDiagnostics(progress, 3_000)}`)
       }
       expect(plan).toMatchObject({ status: "accepted", revision: 1 })
+      expect(admissionObservations).toContain("admitted_later_step")
       const receiptNodes = Array.isArray(plan.nodes) ? plan.nodes.map(record) : []
       expect(receiptNodes).toHaveLength(2)
       expect(receiptNodes[0]).toMatchObject({ key: "scout", status: "queued" })
