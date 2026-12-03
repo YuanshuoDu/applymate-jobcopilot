@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { describe, expect, it } from "vitest"
 import { parseTaskGraphFinalAnalystFreshPlanProofPositions, taskGraphFinalAnalystFreshPlanFactsInput,
-  taskGraphFinalAnalystFreshPlanProofInput } from "./task-graph-final-analyst-fresh-plan-proof.js"
+  sameTaskGraphFinalAnalystFreshPlanContracts, taskGraphFinalAnalystFreshPlanProofInput } from "./task-graph-final-analyst-fresh-plan-proof.js"
 
 const root = "root-1"
 const digest = (value: string) => createHash("sha256").update(value).digest("hex")
@@ -72,6 +72,19 @@ function envelope(report: Record<string, unknown>, receipt?: Record<string, unkn
 }
 
 describe("private fresh-plan Analyst proof", () => {
+  it("shares the complete authored-order contract remap with pre-execution admission", () => {
+    const { graph } = fixture(), [oldZ, oldA, original, , freshZ, freshA, replacement] = graph.nodes
+    expect(sameTaskGraphFinalAnalystFreshPlanContracts(original, replacement, [oldZ, oldA], [freshZ, freshA])).toBe(true)
+    expect(sameTaskGraphFinalAnalystFreshPlanContracts(original, replacement, [oldA, oldZ], [freshA, freshZ])).toBe(false)
+    const weakened = structuredClone(replacement)
+    ;(weakened.verification as { criteria: Array<{ check: { minimumPercent: number } }> }).criteria[0]!.check.minimumPercent = 25
+    expect(sameTaskGraphFinalAnalystFreshPlanContracts(original, weakened, [oldZ, oldA], [freshZ, freshA])).toBe(false)
+    const mismatchedScout = structuredClone(freshA)
+    ;(mismatchedScout.verification as { criteria: Array<{ check: { minimum: number } }> }).criteria[0]!.check.minimum = 3
+    expect(sameTaskGraphFinalAnalystFreshPlanContracts(original, replacement, [oldZ, oldA], [freshZ, mismatchedScout])).toBe(false)
+    expect(sameTaskGraphFinalAnalystFreshPlanContracts(original, replacement, [oldZ], [freshZ])).toBe(false)
+  })
+
   it("revalidates authored remap order and lexically ordered bindings against current Scout facts", () => {
     const { graph, tasks } = fixture()
     const facts = taskGraphFinalAnalystFreshPlanFactsInput(root, graph, tasks, order, digest)
