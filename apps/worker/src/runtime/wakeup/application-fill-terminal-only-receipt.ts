@@ -10,6 +10,8 @@ import {
 import type { CanonicalApprovedApplicationSubmitResumeProof } from "../canonical-approved-application-submit-resume-proof.js"
 import type { TurnLease } from "../turns/lease.js"
 import { payloadJson, TURN_DISPATCH_TOPIC, turnDispatchKey } from "../turns/recovery-scanner-common.js"
+import { consumeApplicationFillTerminalOnlyRecovery, readApplicationFillTerminalOnlyRecovery,
+  revalidateApplicationFillTerminalOnlyRecovery } from "./application-fill-terminal-only-recovery.js"
 import { AGENT_TURN_WAKEUP_TOPIC, isExactWakeEnvelope, parseWakeup, readWakeObject, validWakeId,
   type AgentTurnWakeupPayload, type ApplicationFillTerminalOnlyScope } from "./types.js"
 
@@ -92,15 +94,17 @@ function before(left: unknown, right: unknown): boolean {
 
 /** Reprove the exact acknowledged wake while the caller owns the source and Turn fences. */
 export async function matchesApplicationFillTerminalOnlyProof(client: Client, receipt: ApplicationFillTerminalOnlyReceipt,
-  proof: CanonicalApprovedApplicationSubmitResumeProof,
+  proof: CanonicalApprovedApplicationSubmitResumeProof, expected?: { turnLeaseVersion: number; turnRevision: number },
 ): Promise<boolean> {
+  const expectedLeaseVersion = expected?.turnLeaseVersion ?? receipt.priorLeaseVersion + 1
+  const expectedTurnRevision = expected?.turnRevision ?? receipt.approvedTurnRevision + 2
   if (proof.state !== "form_filled" || proof.workerTaskId !== null || proof.outboxId !== null
     || proof.userId !== receipt.userId || proof.sessionId !== receipt.sessionId || proof.turnId !== receipt.fillTurnId
     || proof.rootTaskId !== receipt.rootTaskId || proof.applicationTaskId !== receipt.applicationTaskId
     || proof.jobId !== receipt.jobId || proof.approvalId !== receipt.approvalId || proof.fillerTaskId !== receipt.fillerTaskId
     || proof.fillerAttemptCount !== receipt.fillerAttemptCount || proof.approvalScopeHash !== receipt.constraintHash
-    || proof.approvalRevision + 2 !== receipt.approvedTurnRevision || proof.turnRevision !== receipt.approvedTurnRevision + 2
-    || proof.turnLeaseVersion !== receipt.priorLeaseVersion + 1) return false
+    || proof.approvalRevision + 2 !== receipt.approvedTurnRevision || proof.turnRevision !== expectedTurnRevision
+    || proof.turnLeaseVersion !== expectedLeaseVersion) return false
   const wake = await client.query<{ payload: unknown }>(`SELECT "payload" FROM "agent_outbox"
     WHERE "id"=$1 AND "topic"=$2 AND "aggregateId"=$3 AND "idempotencyKey"=$4 AND "publishedAt" IS NOT NULL AND "lastError" IS NULL
     LIMIT 2 FOR SHARE`, [receipt.wakeOutboxId, AGENT_TURN_WAKEUP_TOPIC, receipt.sessionId, `agent-event:${receipt.wakeEventId}`])
@@ -118,9 +122,17 @@ export async function revalidateApplicationFillTerminalOnlyClaim(client: Client,
   claim: ApplicationFillTerminalOnlyClaim, proof: CanonicalApprovedApplicationSubmitResumeProof,
 ): Promise<boolean> {
   const { receipt, dispatchGeneration } = claim
+  const recovery = await readApplicationFillTerminalOnlyRecovery(client, lease.turnId)
+  const currentClaimValid = recovery === undefined
+    ? lease.ownerId === `wakeup:${receipt.wakeEventId}` && lease.leaseVersion === receipt.priorLeaseVersion + 1
+      && proof.turnRevision === receipt.approvedTurnRevision + 2
+      && dispatchGeneration === receipt.dispatchGeneration
+    : recovery !== null && await revalidateApplicationFillTerminalOnlyRecovery(client, receipt, lease, dispatchGeneration, proof.turnRevision)
   if (!isDeepStrictEqual(await readApplicationFillTerminalOnlyReceipt(client, lease.turnId), receipt)
+    || !currentClaimValid
     || !await hasExactApprovedFillWake(client, lease, proof, receipt)
-    || !await matchesApplicationFillTerminalOnlyProof(client, receipt, proof)) return false
+    || !await matchesApplicationFillTerminalOnlyProof(client, receipt, proof,
+      recovery ? { turnLeaseVersion: recovery.turnLeaseVersion, turnRevision: recovery.turnRevision } : undefined)) return false
   const { rows } = await client.query(`SELECT "id" FROM "agent_outbox" WHERE "id"=$1 AND "topic"=$2 AND "aggregateId"=$3
     AND "idempotencyKey"=$4 AND "payload"=$5::jsonb AND "attemptCount"=$6 AND "publishedAt" IS NOT NULL AND "lastError" IS NULL LIMIT 2`,
   [receipt.dispatchId, TURN_DISPATCH_TOPIC, lease.sessionId, turnDispatchKey(lease.turnId),
@@ -129,7 +141,13 @@ export async function revalidateApplicationFillTerminalOnlyClaim(client: Client,
 }
 
 /** The terminal writer and this acknowledgement commit or roll back together. */
-export async function acknowledgeApplicationFillTerminalOnlyReceipt(client: Client, receipt: ApplicationFillTerminalOnlyReceipt): Promise<boolean> {
+export async function acknowledgeApplicationFillTerminalOnlyReceipt(client: Client, receipt: ApplicationFillTerminalOnlyReceipt,
+  lease?: TurnLease, dispatchGeneration = receipt.dispatchGeneration, turnRevision = receipt.approvedTurnRevision + 2): Promise<boolean> {
+  const recovery = await readApplicationFillTerminalOnlyRecovery(client, receipt.fillTurnId)
+  if (recovery === null || (recovery !== undefined && (!lease
+    || !await consumeApplicationFillTerminalOnlyRecovery(client, receipt, lease, dispatchGeneration, turnRevision)))) return false
+  if (recovery === undefined && lease && (lease.ownerId !== `wakeup:${receipt.wakeEventId}` || lease.leaseVersion !== receipt.priorLeaseVersion + 1
+    || dispatchGeneration !== receipt.dispatchGeneration || turnRevision !== receipt.approvedTurnRevision + 2)) return false
   const { id, topic, aggregateId, idempotencyKey } = applicationFillTerminalOnlyReceiptIdentity(receipt)
   const { rows, rowCount } = await client.query<{ id: string }>(`UPDATE "agent_outbox" SET "publishedAt"=clock_timestamp(),"attemptCount"=1
     WHERE "id"=$1 AND "topic"=$2 AND "aggregateId"=$3 AND "idempotencyKey"=$4 AND "payload"=$5::jsonb

@@ -1,5 +1,6 @@
 import type pg from "pg"
 import { applicationFillTerminalOnlyReceiptKey } from "@jobcopilot/shared"
+import { applicationFillTerminalOnlyRecoveryKey } from "../wakeup/application-fill-terminal-only-recovery-schema.js"
 
 import { RUNNABLE_SESSION, assertSessionWorkAdmission, isSessionPauseRequestedError } from "../session-gate.js"
 import { ClaimSessionUnavailable, lockClaimSession } from "./lease-claim-session.js"
@@ -69,10 +70,11 @@ export async function claimTurnLease(
     return await transaction(pool, null, async (client) => {
       const userId = await lockClaimSession(client, payload)
       const completionKey = applicationFillTerminalOnlyReceiptKey(payload.turnId)
+      const recoveryKey = applicationFillTerminalOnlyRecoveryKey(payload.turnId)
       if (userId) {
         await client.query("SELECT set_config('app.user_id', $1, true)", [userId])
         const receipt = await client.query<{ privateCompletion: true }>(
-          `SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" = $1 LIMIT 1`, [completionKey])
+          `SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1`, [completionKey, recoveryKey])
         if (receipt.rows[0]?.privateCompletion === true) throw new TurnPrivateCompletionPendingError()
         await assertSessionWorkAdmission(client, { userId, sessionId: payload.sessionId, turnId: payload.turnId })
       }
@@ -88,7 +90,7 @@ export async function claimTurnLease(
            "updatedAt" = $4
        WHERE "id" = $1 AND "sessionId" = $2 AND "status" = 'queued'
          AND ("leaseOwnerId" IS NULL OR "leaseExpiresAt" <= $4)
-         AND NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" = $6)
+         AND NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($6, $7))
          AND EXISTS (
            SELECT 1 FROM "agent_sessions" AS session
            WHERE session."id" = "agent_turns"."sessionId"
@@ -98,7 +100,7 @@ export async function claimTurnLease(
          )
          RETURNING "id", "sessionId", "userId", "leaseOwnerId", "leaseVersion",
                  "leaseStartedAt", "leaseExpiresAt"`,
-        [payload.turnId, payload.sessionId, payload.ownerId, now, leaseMs, completionKey],
+        [payload.turnId, payload.sessionId, payload.ownerId, now, leaseMs, completionKey, recoveryKey],
       )
       const row = result.rows[0]
       if (!row) throw new TurnLeaseError("lease_not_available", "Turn is no longer available for execution")

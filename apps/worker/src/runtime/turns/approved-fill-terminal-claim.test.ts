@@ -12,6 +12,7 @@ import type { CanonicalApprovedApplicationSubmitResumeProof } from "../canonical
 import { hashArtifactContent } from "../subagents/artifact-adapters.js"
 import { APPLICATION_FILLER_TEMPLATE_ID } from "../subagents/role-policy.js"
 import { AGENT_TURN_WAKEUP_TOPIC } from "../wakeup/types.js"
+import { applicationFillTerminalOnlyRecoveryKey, APPLICATION_FILL_TERMINAL_ONLY_RECOVERY_TOPIC } from "../wakeup/application-fill-terminal-only-recovery.js"
 import { claimApprovedFillTerminalLease, getApplicationFillTerminalOnlyClaim, getApprovedFillTerminalClaim } from "./approved-fill-terminal-claim.js"
 import type { LeasePool, TurnJobPayload, TurnLease } from "./lease.js"
 
@@ -83,8 +84,11 @@ function fixture(options: {
   verificationXid?: string
   commitError?: Error
   dispatchGeneration?: number
+  recoveryPayload?: unknown
 } = {}) {
   const request = options.request ?? payload
+  let recoveryPayload = options.recoveryPayload
+  const recoveryKey = applicationFillTerminalOnlyRecoveryKey(payload.turnId)
   const query = vi.fn(async (sql: string, args?: readonly unknown[]) => {
     if (sql === "COMMIT" && options.commitError) throw options.commitError
     if (["BEGIN", "COMMIT", "ROLLBACK", "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"].includes(sql)
@@ -111,6 +115,19 @@ function fixture(options: {
     if (sql.includes('"publishedAt","attemptCount","lastError"') && String(args?.[0]) === `reviewed-fill-terminal-only:${payload.turnId}`) {
       const rows = options.receiptRows ?? []
       return { rows: rows.map(row => ({ ...pendingTerminalReceiptRow(), ...row, ...options.receiptMetadata })) }
+    }
+    if (sql.includes('FROM "agent_outbox"') && String(args?.[0]) === recoveryKey) return { rows: recoveryPayload === undefined ? [] : [{
+      id: `agent-${recoveryKey}`, topic: APPLICATION_FILL_TERMINAL_ONLY_RECOVERY_TOPIC, aggregateId: payload.sessionId,
+      idempotencyKey: recoveryKey, payload: recoveryPayload, publishedAt: null, attemptCount: 0, lastError: null,
+    }] }
+    if (sql.startsWith('INSERT INTO "agent_outbox"') && args?.[3] === recoveryKey) {
+      recoveryPayload = JSON.parse(String(args[4]))
+      return { rows: [], rowCount: 1 }
+    }
+    if (sql.startsWith('UPDATE "agent_outbox"') && args?.[4] === recoveryKey) {
+      if (JSON.stringify(recoveryPayload) !== JSON.stringify(JSON.parse(String(args[5])))) return { rows: [], rowCount: 0 }
+      recoveryPayload = JSON.parse(String(args[0]))
+      return { rows: [{ id: `agent-${recoveryKey}` }], rowCount: 1 }
     }
     const storedProof = options.proofRows?.find(([queryFragment]) => sql.includes(queryFragment))
     if (storedProof) return { rows: storedProof[1] }
@@ -228,7 +245,8 @@ describe("approved Fill terminal claim", () => {
     expect(lease).toMatchObject({ turnId: payload.turnId, leaseVersion: 4, ownerId: payload.ownerId })
     expect(getApprovedFillTerminalClaim(lease!)).toMatchObject({ approvalId: proof.approvalId, state: "form_filled" })
     expect(getApplicationFillTerminalOnlyClaim(lease!)).toMatchObject({ receipt: terminalReceipt, dispatchGeneration: 6 })
-    const receiptReads = test.query.mock.calls.filter(([sql]) => sql.includes('"publishedAt","attemptCount","lastError"'))
+    const receiptReads = test.query.mock.calls.filter(([sql, args]) => sql.includes('"publishedAt","attemptCount","lastError"')
+      && args?.[0] === `reviewed-fill-terminal-only:${payload.turnId}`)
     expect(receiptReads).toHaveLength(2)
     expect(receiptReads[0]?.[1]).toEqual([`reviewed-fill-terminal-only:${payload.turnId}`])
     const sessionLock = test.query.mock.calls.findIndex(([sql]) => sql.includes('SELECT "id", "userId", "status" FROM "agent_sessions"'))
@@ -274,19 +292,16 @@ describe("approved Fill terminal claim", () => {
     expectRollback(staleOwner)
   })
 
-  it("allows a repaired delivery generation only on the same persisted dispatch row", async () => {
+  it("rejects a later generation unless its exact armed companion exists", async () => {
     const request = { ...payload, ownerId: "recovery-worker" }
     readProof.mockResolvedValueOnce({ ...proof, turnOwnerId: request.ownerId })
     const repaired = fixture({ receiptRows: [pendingTerminalReceiptRow()], request, dispatchGeneration: 7,
       dispatch: { ...dispatch, payload: request, attemptCount: 7 } })
-    const lease = await claimApprovedFillTerminalLease({ ...repaired.input, requireReceipt: true })
-    expect(lease?.ownerId).toBe(request.ownerId)
-    expect(getApplicationFillTerminalOnlyClaim(lease!)?.dispatchGeneration).toBe(7)
-    expect(repaired.query.mock.calls).toContainEqual([expect.stringContaining('AND "attemptCount"=$6 AND "publishedAt" IS NULL'),
-      [dispatch.id, dispatch.topic, dispatch.aggregateId, dispatch.idempotencyKey, JSON.stringify(request), 7]])
+    await expect(claimApprovedFillTerminalLease({ ...repaired.input, requireReceipt: true })).resolves.toBeNull()
+    expectRollback(repaired)
 
-    const wrongPhysicalRow = fixture({ receiptRows: [pendingTerminalReceiptRow()], request, dispatchGeneration: 7,
-      dispatch: { ...dispatch, id: "another-physical-row", payload: request, attemptCount: 7 } })
+    const wrongPhysicalRow = fixture({ receiptRows: [pendingTerminalReceiptRow()],
+      dispatch: { ...dispatch, id: "another-physical-row" } })
     await expect(claimApprovedFillTerminalLease({ ...wrongPhysicalRow.input, requireReceipt: true })).resolves.toBeNull()
     expect(wrongPhysicalRow.query.mock.calls.some(([sql]) => sql.startsWith('UPDATE "agent_outbox"'))).toBe(false)
     expectRollback(wrongPhysicalRow)

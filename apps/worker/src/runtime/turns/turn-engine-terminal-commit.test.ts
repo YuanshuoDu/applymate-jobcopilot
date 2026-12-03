@@ -102,21 +102,30 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
     || (root.status === "running" && typeof root.leaseOwner === "string" && root.leaseExpiresAt instanceof Date && root.leaseExpiresAt <= now)
   const tables = [events, outboxes, items, steps]
   let snapshot: { tables: Map<string, Row>[]; turn: Row; root: Row; sequence: bigint } | undefined
+  let terminalCommitCommand: string | undefined = "COMMIT"
+  const restoreSnapshot = () => {
+    if (!snapshot) return
+    const saved = snapshot
+    tables.forEach((table, index) => {
+      table.clear()
+      for (const [key, row] of saved.tables[index]!) table.set(key, row)
+    })
+    turn = saved.turn
+    root = saved.root
+    sequence = saved.sequence
+    snapshot = undefined
+  }
+  const release = vi.fn((destroy?: boolean) => { if (destroy) restoreSnapshot() })
   const client = {
     query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
       calls.push({ sql, values })
       if ((options.approvedFill || options.settledFill) && sql.startsWith("BEGIN")) snapshot = { tables: structuredClone(tables), turn: { ...turn }, root: { ...root }, sequence }
-      if (sql === "ROLLBACK" && snapshot) {
-        const saved = snapshot
-        tables.forEach((table, index) => {
-          table.clear()
-          for (const [key, row] of saved.tables[index]!) table.set(key, row)
-        })
-        turn = saved.turn
-        root = saved.root
-        sequence = saved.sequence
+      if (sql === "ROLLBACK") restoreSnapshot()
+      if (sql === "COMMIT" && options.approvedFill) {
+        if (terminalCommitCommand === "ROLLBACK") restoreSnapshot()
+        return { rows: [], rowCount: 0, ...(terminalCommitCommand === undefined ? {} : { command: terminalCommitCommand }) }
       }
-      if (/^BEGIN(?: ISOLATION LEVEL READ COMMITTED)?$/.test(sql) || ["COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config")) return { rows: [], rowCount: 0 }
+      if (/^BEGIN(?: ISOLATION LEVEL READ COMMITTED)?$/.test(sql) || sql === "COMMIT" || sql === "ROLLBACK" || sql.includes("set_config")) return { rows: [], rowCount: 0 }
       if (sql.includes("AS transaction_id")) return { rows: [{ transaction_id: "100" }], rowCount: 1 }
       if (sql.includes("pg_advisory_xact_lock")) return { rows: [], rowCount: 1 }
       if (options.settledFill && sql.includes('turn."leaseStartedAt"=$9') && sql.includes('SELECT root."id",wall_clock."at"')) {
@@ -337,12 +346,13 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
       }
       throw new Error(`Unexpected query in terminal commit fixture: ${sql}`)
     }),
-    release: vi.fn(),
+    release,
   }
   return {
     pool: { connect: vi.fn(async () => client) } as unknown as Pick<pg.Pool, "connect">,
     calls, events, outboxes, items, steps, successors, followUps, client,
     get state() { return { turn: { ...turn }, root: { ...root } } },
+    setTerminalCommitCommand(command: string | undefined) { terminalCommitCommand = command },
   }
 }
 
@@ -661,6 +671,26 @@ describe("completion-only approved Fill transaction", () => {
     await expect(commitTurnTerminal(fake.pool, candidate, async () => ({ ok: true }), { approvedFillResumeStep: {} as never }))
       .rejects.toThrow("approved Fill terminal Step")
     expect(fake.calls).toEqual([])
+  })
+
+  it.each([
+    { label: "a server rollback", command: "ROLLBACK", release: [] },
+    { label: "a lost COMMIT tag", command: undefined, release: [true] },
+  ])("does not report approved terminal-only completion after $label", async ({ command, release }) => {
+    const { fake, candidate, options } = await prepareApprovedCommit()
+    const before = structuredClone({ state: fake.state, events: fake.events, outboxes: fake.outboxes, items: fake.items, steps: fake.steps })
+    fake.setTerminalCommitCommand(command)
+
+    await expect(commitTurnTerminal(fake.pool, candidate, async () => ({ ok: true }), options))
+      .rejects.toThrow("turn_terminal_commit_unconfirmed")
+
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+    expect(fake.client.release.mock.calls.at(-1)).toEqual(release)
+    expect(fake.state).toEqual(before.state)
+    expect(fake.events).toEqual(before.events)
+    expect(fake.outboxes).toEqual(before.outboxes)
+    expect(fake.items).toEqual(before.items)
+    expect(fake.steps).toEqual(before.steps)
   })
 })
 
