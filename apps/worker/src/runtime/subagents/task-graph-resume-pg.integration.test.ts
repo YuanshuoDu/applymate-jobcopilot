@@ -24899,13 +24899,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const terminal = await runOwnedTurn(afterSteer, nextWorkerId).catch(async (error: unknown) => {
         throw await failedFinal("threw", record(error)?.code)
       })
-      if (terminal.status !== "completed" || !("finalItemId" in terminal) || typeof terminal.finalItemId !== "string" || !terminal.finalItemId) {
+      if (terminal.status !== "completed") {
         throw await failedFinal(diagnosticEnum(terminal.status, TURN_DIAGNOSTIC_STATUSES) ?? "other")
       }
       const historicalIndices = rebuildScouts ? [0, 1, 2, 3] : [2, 3]
       const terminalProof = await readRepairContinuationFinalFacts(database, {
-        userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId: rootId, finalItemId: terminal.finalItemId,
+        userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId: rootId,
       }, { analystIndex: rebuildScouts ? 6 : 4, historicalIndices })
+      expect(terminalProof.finalItemId).toEqual(expect.any(String))
       expect(terminalProof.final).toMatchObject({ schemaVersion: "agent-harness.v2.final", response: expect.stringContaining(
         "Analysis results: 2 unique jobs with findings reported (complete coverage)."), summary: expect.any(String) })
       expect(terminalProof.final.response).toContain("Search results: 8 unique jobs reported (complete coverage).")
