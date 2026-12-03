@@ -5629,7 +5629,8 @@ async function removeExactFixtureQueueJob(
   redisConnection: FixtureRedisConnection,
   proof: Readonly<{ allWorkersExited: boolean; exactSigkillOwner: boolean;
     sigkillChildren?: readonly ProcessFixtureChild[]; lockWait?: FixtureLockWait;
-    strictHistoricalSubagentOwner?: Readonly<{ sessionId: string; turnId: string }> }>,
+    strictHistoricalSubagentOwner?: Readonly<{ sessionId: string; turnId: string }>;
+    onHistoricalProofFailure?: (identity: FixtureQueueJobIdentity, state: string, jobData: unknown) => void }>,
 ): Promise<"absent" | "removed"> {
   const identity = parseFixtureQueueJobIdentity(rawIdentity)
   if (!identity || queue.name !== identity.queueName) throw new Error("Fixture queue job identity is unrecognized")
@@ -5655,6 +5656,7 @@ async function removeExactFixtureQueueJob(
   const requiresExactHistoricalSubagentProof = historicalSubagent
     && (recordedHistoricalSubagentKill || strictHistoricalSubagentOwner || exactHistoricalSubagentProof)
   if (requiresExactHistoricalSubagentProof && !exactHistoricalSubagentProof) {
+    try { proof.onHistoricalProofFailure?.(identity, state, job.data) } catch { /* Diagnostics never replace the cleanup error. */ }
     throw new Error(state === "active"
       ? "Active fixture subagent job lacks exact historical SIGKILL proof"
       : "Historical fixture subagent job lacks exact SIGKILL proof")
@@ -5663,6 +5665,7 @@ async function removeExactFixtureQueueJob(
     if (identity.kind === "turn") {
       if (!proof.exactSigkillOwner) throw new Error("Active fixture job has no exact exited SIGKILL owner proof")
     } else if (identity.currentGeneration || !exactHistoricalSubagentProof) {
+      try { proof.onHistoricalProofFailure?.(identity, state, job.data) } catch { /* Diagnostics never replace the cleanup error. */ }
       throw new Error("Active fixture subagent job lacks exact historical SIGKILL proof")
     }
   }
@@ -5759,6 +5762,88 @@ function fixtureProcessScopeMatchesIdentity(scope: FixtureProcessScope, identity
   if (scope.sessionId !== identity.sessionId || scope.turnId !== identity.turnId) return false
   return identity.kind === "turn"
     || scope.selectedQueueName === identity.queueName && scope.selectedTaskIds?.includes(identity.taskId) === true
+}
+
+function historicalProofFailureDiagnostic(
+  identity: FixtureQueueJobIdentity, state: string, jobData: unknown,
+  owners: { old: Fixture; byok: Fixture }, children: readonly ProcessFixtureChild[],
+  strictOwner?: Readonly<{ sessionId: string; turnId: string }>, allWorkersExited = false,
+): RecordValue {
+  const allowedStates = new Set(["active", "completed", "failed", "waiting", "delayed", "paused", "waiting-children", "prioritized"])
+  const scope = (owner: Fixture) => owner.sessionId === identity.sessionId && owner.turnId === identity.turnId
+  const payload = parseSubagentJobPayload(jobData)
+  const scoped = children.filter(child => child.fixtureScopes?.some(item =>
+    item.sessionId === identity.sessionId && item.turnId === identity.turnId))
+  const candidates: RecordValue[] = []
+  let truncated = false
+  for (const child of scoped) {
+    const proofs = child.sigkillSubagentProofs?.length ? child.sigkillSubagentProofs : [null]
+    for (const item of proofs) {
+      if (candidates.length === 4) { truncated = true; break }
+      candidates.push({
+      exitedSigkill: processFixtureExited(child) && child.signalCode === "SIGKILL" && child.terminationSignal === "SIGKILL",
+      eligible: child.historicalSubagentCleanupEligible === true,
+      taskScopeMatches: child.fixtureScopes?.some(value => fixtureProcessScopeMatchesIdentity(value, identity)) === true,
+      recordedKey: child.staleBullJobKeys?.has(fixtureJobIdentityKey(identity.queueName, identity.jobId)) === true,
+      proofKeyMatches: item !== null && item.queueName === identity.queueName && item.jobId === identity.jobId,
+      proofUserMatches: identity.kind === "subagent" && item !== null && item.userId === identity.userId,
+      proofSessionMatches: item !== null && item.sessionId === identity.sessionId,
+      proofTurnMatches: item !== null && item.turnId === identity.turnId,
+      proofTaskMatches: identity.kind === "subagent" && item !== null && item.taskId === identity.taskId,
+      proofRootMatches: identity.kind === "subagent" && item !== null && item.rootTaskId === identity.rootTaskId,
+      proofGenerationMatches: item !== null && item.generation === identity.generation,
+      attemptMatches: item !== null && item.attemptCount === item.generation + 1,
+      payloadLineageMatches: item !== null && payload !== null && payload.taskId === item.taskId
+        && payload.sessionId === item.sessionId && payload.rootTaskId === item.rootTaskId,
+      payloadOwnerMatches: item !== null && payload !== null && payload.ownerId === item.ownerId,
+      })
+    }
+    if (truncated) break
+  }
+  return { scope: scope(owners.old) ? "old" : scope(owners.byok) ? "byok" : "other",
+    state: allowedStates.has(state) ? state : "other", generationClass: identity.currentGeneration ? "current" : "historical", allWorkersExited,
+    strictScope: strictOwner?.sessionId === identity.sessionId && strictOwner.turnId === identity.turnId,
+    recordedKeyAnywhere: children.some(child => child.staleBullJobKeys?.has(fixtureJobIdentityKey(identity.queueName, identity.jobId)) === true),
+    candidateCount: candidates.length, truncated, candidates }
+}
+
+type ByokCheckpoint = "setup" | "a_root_marker" | "a_child_boundary" | "a_usage_cut_verified" | "waiting_a_exit" | "a_exited" | "waiting_lease_expiry"
+  | "leases_expired" | "b_spawned" | "b_context_marker" | "b_lease_verified" | "b_plan" | "b_child_boundary" | "b_refresh"
+  | "b_interrupt" | "b_final" | "checking_ledger" | "ledger_verified"
+type ByokOperation = "authorize" | "start" | "settle"
+type ByokOwnerKind = "turn" | "task" | "unknown"
+function createByokRecoveryDiagnostic() {
+  let checkpoint: ByokCheckpoint = "setup"
+  let worker: ProcessFixtureChild | undefined
+  let bSpawned = false
+  const handlerFailed = { a: false, b: false }
+  const operations: Record<string, { received: boolean; routeOk: boolean; routeRejected: boolean; routeFailed: boolean;
+    routeAcceptedSuccess: boolean; routeAcceptedError: boolean }> = {}
+  const keys = ["turn_authorize", "turn_start", "turn_settle", "task_authorize", "task_start", "task_settle",
+    "unknown_authorize", "unknown_start", "unknown_settle"] as const
+  for (const cohort of ["a", "b"]) for (const key of keys) operations[`${cohort}_${key}`] = { received: false,
+    routeOk: false, routeRejected: false, routeFailed: false, routeAcceptedSuccess: false, routeAcceptedError: false }
+  return {
+    mark(next: ByokCheckpoint, child?: ProcessFixtureChild) {
+      checkpoint = next
+      if (next === "b_spawned") { bSpawned = true; worker = child }
+    },
+    noteHandlerFailure() { handlerFailed[bSpawned ? "b" : "a"] = true },
+    note(kind: ByokOwnerKind, operation: ByokOperation, status: "received" | "routeOk" | "routeRejected" | "routeFailed" | "routeAcceptedSuccess" | "routeAcceptedError") {
+      const key = `${bSpawned ? "b" : "a"}_${kind}_${operation}`
+      if (Object.hasOwn(operations, key)) operations[key]![status] = true
+    },
+    snapshot() {
+      const workerState = !bSpawned ? "not_spawned" : !worker || worker.pid === undefined ? "unavailable"
+        : worker.exitCode === null && worker.signalCode === null ? "exit_not_observed" : "exited"
+      const observed = (marker: string) => worker?.output?.includes(marker) === true
+      return { checkpoint, worker: workerState, handlerFailed, operations,
+        dublin: { reclaimed: observed("P3_BYOK_DUBLIN_RECLAIMED"),
+          expectedAttempt: observed("P3_BYOK_DUBLIN_EXPECTED_ATTEMPT"),
+          historyMatched: observed("P3_BYOK_DUBLIN_HISTORY_MATCHED"),
+          recheckRequested: observed("P3_BYOK_DUBLIN_RECHECK_REQUESTED") } }
+    },
+  }
 }
 
 function fixtureQueueCleanupOwnershipDiagnostic(input: {
@@ -9831,6 +9916,67 @@ describe("TaskGraph exact fixture queue cleanup", () => {
     return child
   }
 
+  it("projects bounded historical proof fields without exposing fixture identities", () => {
+    const child = killedSubagentChild(historicalSubagentIdentity)
+    child.historicalSubagentCleanupEligible = false
+    const data = { taskId: historicalSubagentIdentity.taskId, sessionId: historicalSubagentIdentity.sessionId,
+      rootTaskId: historicalSubagentIdentity.rootTaskId, ownerId: "crash-child-owner" }
+    const old = { ...fixture(), sessionId: historicalSubagentIdentity.sessionId, turnId: historicalSubagentIdentity.turnId }
+    const diagnostic = historicalProofFailureDiagnostic(historicalSubagentIdentity, "waiting", data,
+      { old, byok: fixture() }, [child, child, child, child, child])
+    expect(diagnostic).toMatchObject({ scope: "old", state: "waiting", candidateCount: 4, truncated: true })
+    expect(diagnostic.candidates).toEqual(Array(4).fill(expect.objectContaining({ exitedSigkill: true, eligible: false,
+      proofKeyMatches: true, proofUserMatches: true, proofSessionMatches: true, proofTurnMatches: true,
+      proofTaskMatches: true, proofRootMatches: true, proofGenerationMatches: true,
+      attemptMatches: true, payloadLineageMatches: true, payloadOwnerMatches: true })))
+    const encoded = JSON.stringify(diagnostic)
+    for (const raw of [historicalSubagentIdentity.userId, historicalSubagentIdentity.sessionId,
+      historicalSubagentIdentity.taskId, "crash-child-owner"]) expect(encoded.includes(raw)).toBe(false)
+    expect(historicalProofFailureDiagnostic(historicalSubagentIdentity, "private-state", data,
+      { old: fixture(), byok: old }, []).state).toBe("other")
+  })
+
+  it("does not replace the strict proof failure when diagnostics fail", async () => {
+    const job: FixtureCleanupJob = { id: historicalSubagentIdentity.jobId, name: "subagent",
+      data: { taskId: historicalSubagentIdentity.taskId, sessionId: historicalSubagentIdentity.sessionId,
+        rootTaskId: historicalSubagentIdentity.rootTaskId, ownerId: "crash-child-owner" },
+      getState: vi.fn(async () => "waiting"), remove: vi.fn(async () => undefined) }
+    const { queue, redis } = subagentCleanupFixture(job)
+    await expect(removeExactFixtureQueueJob(historicalSubagentIdentity, queue, redis, {
+      allWorkersExited: true, exactSigkillOwner: false,
+      strictHistoricalSubagentOwner: { sessionId: historicalSubagentIdentity.sessionId, turnId: historicalSubagentIdentity.turnId },
+      onHistoricalProofFailure: () => { throw new Error("private-diagnostic-error") },
+    })).rejects.toThrow("Historical fixture subagent job lacks exact SIGKILL proof")
+    expect(job.remove).not.toHaveBeenCalled()
+    expect(redis.del).not.toHaveBeenCalled()
+  })
+
+  it("keeps independent proof candidates separate and rejects malformed payloads in the projection", () => {
+    const childWithoutExit = killedSubagentChild(historicalSubagentIdentity, "crash-child-owner", null)
+    const childWithoutEligibility = killedSubagentChild(historicalSubagentIdentity)
+    childWithoutEligibility.historicalSubagentCleanupEligible = false
+    const byok = { ...fixture(), sessionId: historicalSubagentIdentity.sessionId, turnId: historicalSubagentIdentity.turnId }
+    const diagnostic = historicalProofFailureDiagnostic(historicalSubagentIdentity, "completed", { ownerId: "private-value" },
+      { old: fixture(), byok }, [childWithoutExit, childWithoutEligibility], byok, true)
+    expect(diagnostic).toMatchObject({ scope: "byok", state: "completed", allWorkersExited: true,
+      strictScope: true, recordedKeyAnywhere: true, candidateCount: 2, truncated: false })
+    expect(diagnostic.candidates).toEqual([
+      expect.objectContaining({ exitedSigkill: false, eligible: true, payloadLineageMatches: false, payloadOwnerMatches: false }),
+      expect.objectContaining({ exitedSigkill: true, eligible: false, payloadLineageMatches: false, payloadOwnerMatches: false }),
+    ])
+    expect(JSON.stringify(diagnostic)).not.toContain("private-value")
+  })
+
+  it("reports a proof's own valid attempt separately from a foreign generation", () => {
+    const child = killedSubagentChild(historicalSubagentIdentity)
+    child.sigkillSubagentProofs = child.sigkillSubagentProofs!.map(item => ({
+      ...item, generation: item.generation + 1, attemptCount: item.attemptCount + 1,
+    }))
+    const diagnostic = historicalProofFailureDiagnostic(historicalSubagentIdentity, "waiting", {},
+      { old: fixture(), byok: fixture() }, [child])
+    expect(diagnostic.candidates).toEqual([expect.objectContaining({ proofGenerationMatches: false, attemptMatches: true })])
+  })
+
   it("removes only an exact owned active job after its SIGKILL worker exited", async () => {
     const calls: string[] = []
     const job: FixtureCleanupJob = {
@@ -10384,6 +10530,29 @@ describe("TaskGraph exact fixture queue cleanup", () => {
   })
 })
 
+describe("BYOK recovery diagnostic projection", () => {
+  it("reports only B-stage booleans and fixed process state", () => {
+    const diagnostic = createByokRecoveryDiagnostic()
+    diagnostic.note("turn", "authorize", "routeOk")
+    diagnostic.mark("a_usage_cut_verified")
+    expect(diagnostic.snapshot()).toMatchObject({ checkpoint: "a_usage_cut_verified", worker: "not_spawned",
+      operations: { a_turn_authorize: { routeOk: true }, b_turn_authorize: { routeOk: false } } })
+    diagnostic.mark("b_spawned", { pid: 123, exitCode: null, signalCode: null,
+      output: ["P3_BYOK_DUBLIN_RECLAIMED", "private-fixture-data"] } as ProcessFixtureChild)
+    diagnostic.note("turn", "authorize", "received")
+    diagnostic.note("turn", "authorize", "routeOk")
+    diagnostic.note("unknown", "authorize", "received")
+    diagnostic.note("unknown", "start", "routeRejected")
+    diagnostic.note("unknown", "settle", "routeFailed")
+    expect(diagnostic.snapshot()).toMatchObject({ checkpoint: "b_spawned", worker: "exit_not_observed",
+      operations: { b_turn_authorize: { received: true, routeOk: true }, b_unknown_authorize: { received: true },
+        b_unknown_start: { routeRejected: true }, b_unknown_settle: { routeFailed: true } },
+      dublin: { reclaimed: true, expectedAttempt: false, historyMatched: false, recheckRequested: false } })
+    expect(JSON.stringify(diagnostic.snapshot())).not.toContain("123")
+    expect(JSON.stringify(diagnostic.snapshot())).not.toContain("private-fixture-data")
+  })
+})
+
 describe("TaskGraph restart fixture service boundary", () => {
   it("fails rather than skipping when required disposable PostgreSQL or Redis is missing", () => {
     const error = "TaskGraph resume integration requires disposable PostgreSQL and Redis when services are required"
@@ -10648,6 +10817,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   const supersededReadOnlyScoutOwner = fixture()
   const successiveReplanOwner = fixture()
   const successiveReplanProcessOwner = fixture()
+  const byokReplanProcessOwner = fixture()
   const locationRepairOwner = fixture()
   const locationMismatchOwner = fixture()
   const locationConflictOwner = fixture()
@@ -10767,7 +10937,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const fixtureOwners = [owner, resumeFailureOwner, failureOwner, operationalFailureOwner, operationalDeadlineOwner, operationalAppendOwner, stopOwner, restartOwner, artifactOwner, correctionOwner, cancelledOwner, discoveryOwner,
       discoveryFailureOwner, discoveryRestartOwner, scoutHistoryRestartOwner, verificationRepairOwner, lateRepairOwner,
       locationRepairOwner, locationMismatchOwner, locationConflictOwner, locationForeignOwner, replanApplicabilityOwner, supersededReadOnlyScoutOwner,
-      successiveReplanOwner, successiveReplanProcessOwner, leaseRecoveryOwner,
+      successiveReplanOwner, successiveReplanProcessOwner, byokReplanProcessOwner, leaseRecoveryOwner,
       coverageRepairOwner, scoutUnionOwner, emptyAnalystOwner, emptyAnalystOrphanOwner, emptyAnalystCurrentReceiptOwner,
       emptyAnalystMutationOwner, rootRecoveryScanOwner, archivedWaitOwner, objectiveScoutAuthorityOwner,
       objectiveAnalystAuthorityOwner, objectiveTailorAcceptanceOwner, objectiveTailorDenialOwner,
@@ -10820,6 +10990,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           if (!queue || !readyQueues.has(identity.queueName)) throw new Error("Exact fixture queue is unavailable")
           const staleLockWorkerExited = [...fixtureProcessChildren].some(child =>
             processFixtureProvesExactSigkill(child, identity))
+          const strictOwner = identity.sessionId === byokReplanProcessOwner.sessionId
+            ? { sessionId: byokReplanProcessOwner.sessionId, turnId: byokReplanProcessOwner.turnId }
+            : { sessionId: successiveReplanProcessOwner.sessionId, turnId: successiveReplanProcessOwner.turnId }
           try {
             await removeExactFixtureQueueJob(identity, {
               name: queue.name,
@@ -10828,11 +11001,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             }, redis!, {
               allWorkersExited: allFixtureWorkersExited,
               exactSigkillOwner: identity.kind === "turn" && staleLockWorkerExited,
-              strictHistoricalSubagentOwner: {
-                sessionId: successiveReplanProcessOwner.sessionId,
-                turnId: successiveReplanProcessOwner.turnId,
-              },
+              strictHistoricalSubagentOwner: strictOwner,
               sigkillChildren: [...fixtureProcessChildren],
+              onHistoricalProofFailure: (failedIdentity, state, data) => {
+                try {
+                  const diagnostic = historicalProofFailureDiagnostic(failedIdentity, state, data,
+                    { old: successiveReplanProcessOwner, byok: byokReplanProcessOwner }, [...fixtureProcessChildren], strictOwner, allFixtureWorkersExited)
+                  cleanupFailures.push("fixture historical proof diagnostic " + JSON.stringify(diagnostic))
+                } catch { cleanupFailures.push("fixture historical proof diagnostic unavailable") }
+              },
             })
           } catch (error: unknown) {
           if (error instanceof Error && error.message === "Active fixture job has no exact exited SIGKILL owner proof") {
@@ -10876,6 +11053,12 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     }
     mark("delete_owner_rows")
     if (pool && ownerRowsMayBeDeleted) for (const current of fixtureOwners) {
+      if (current === byokReplanProcessOwner) {
+        try {
+          await pool!.query("DELETE FROM ai_usage_events WHERE user_id = $1", [current.userId])
+          await pool!.query("DELETE FROM ai_budgets WHERE user_id = $1", [current.userId])
+        } catch { cleanupFailures.push("fixture usage cleanup failed") }
+      }
       mark("delete_owner_outbox")
       await attempt("delete outbox for fixture owner", () => pool!.query(
         "DELETE FROM \"agent_outbox\" WHERE \"aggregateId\" = $1", [current.sessionId],
@@ -19887,8 +20070,17 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   }, 120_000)
 
 
-  it("resumes successive confirmed replans after a Root Worker process crash", async () => {
-    const value = successiveReplanProcessOwner
+  async function runSuccessiveReplanProcess(value: Fixture, byok?: {
+    endpointUrl: string; secret: string
+    checkpoint(name: ByokCheckpoint, worker?: ProcessFixtureChild): void
+    beforeCleanup(): void
+    cleanupFailure(): void
+    atCut(input: { rootTaskId: string; childTaskId: string; childAttempt: number; rootLeaseVersion: number }): Promise<void>
+    afterRecovery(input: { rootTaskId: string; childTaskId: string; childAttempt: number; rootLeaseVersion: number }): Promise<void>
+  }) {
+    const markByok = (name: ByokCheckpoint, worker?: ProcessFixtureChild) => {
+      try { byok?.checkpoint(name, worker) } catch { /* Diagnostics do not change the witness. */ }
+    }
     const [{ TURN_QUEUE_NAME }, subagentQueue, turnDispatch] = await Promise.all([
       import("../turns/turn-queue.js"), import("../../queue/subagent-queue.js"), import("../turns/recovery-scanner.js"),
     ])
@@ -19928,8 +20120,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     [seattleJobId, value.userId, `https://jobs.example.invalid/${seattleJobId}`,
       dublinJobId, `https://jobs.example.invalid/${dublinJobId}`, berlinJobId, `https://jobs.example.invalid/${berlinJobId}`])
 
-    const workerEnv = { DATABASE_URL: databaseUrl!, BULLMQ_STALLED_INTERVAL_MS: "30000" }
-    const fixtureInput = { ...value, seattleJobId, dublinJobId, berlinJobId }
+    const workerEnv = { DATABASE_URL: databaseUrl!, BULLMQ_STALLED_INTERVAL_MS: "30000",
+      ...(byok ? { P3_BYOK_USAGE_ENDPOINT: byok.endpointUrl, P3_BYOK_USAGE_SECRET: byok.secret } : {}) }
+    const fixtureInput = { ...value, seattleJobId, dublinJobId, berlinJobId, ...(byok ? { byokUsageRestart: true } : {}) }
     let firstWorker: ProcessFixtureChild | undefined
     let resumeWorker: ProcessFixtureChild | undefined
     let rootTaskId = ""
@@ -19944,6 +20137,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let acceptedBerlin: AcceptedLocationSteer | undefined
     let dublinAttemptBeforeRestart = 0
     let killedDublinDispatch: FixtureQueueJobIdentity | undefined
+    let witnessExecutionFailed = false
     const assertMarker = (line: string, prefix: string, fields: RecordValue) => {
       let parsed: RecordValue | null = null
       try { parsed = record(JSON.parse(line.slice(prefix.length)) as unknown) } catch { /* marker remains invalid */ }
@@ -20572,13 +20766,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       await reconcileDurableWaits(pool!, { ownerId: `p3-1248-wake-berlin-${value.suffix}` })
       let crashCut: string
       try {
-        crashCut = await waitForProcessLine(firstWorker, "P3_SUCCESSIVE_REPLAN_CRASH_CUT ", 60_000)
+        crashCut = await waitForProcessLine(firstWorker, byok ? "P3_BYOK_ROOT_SETTLED_BOUNDARY" : "P3_SUCCESSIVE_REPLAN_CRASH_CUT ", 60_000)
       } catch {
         throw new Error("Berlin crash-cut boundary=" + JSON.stringify(await readSteerFailureBoundary("berlin", acceptedBerlin)))
       }
-      assertMarker(crashCut, "P3_SUCCESSIVE_REPLAN_CRASH_CUT ", { inspectResultValid: true, steerConsumed: true,
+      if (!byok) assertMarker(crashCut, "P3_SUCCESSIVE_REPLAN_CRASH_CUT ", { inspectResultValid: true, steerConsumed: true,
         unresolvedSteeringCuePresent: true, berlinScopePresent: true, priorRetirementPresent: true, acceptedBerlinPlanCount: 0,
         rootLeaseMatchesProcess: true })
+      else markByok("a_root_marker")
       const dublinClaimedBeforeModel = await waitForProcessLine(firstWorker,
         "P3_SUCCESSIVE_REPLAN_CHILD_CLAIMED_BEFORE_MODEL ", 60_000)
       assertMarker(dublinClaimedBeforeModel, "P3_SUCCESSIVE_REPLAN_CHILD_CLAIMED_BEFORE_MODEL ", {
@@ -20615,6 +20810,26 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       if (dublinStartedOperations.rows.length !== 1 || dublinStartedOperations.rows[0]?.count !== 0) {
         throw new Error("Dublin claimed-before-model attempt already had a started model or tool operation")
       }
+      if (byok) {
+        firstWorker.stdin?.write("release-dublin-before-model\n")
+        await waitForProcessLine(firstWorker, "P3_BYOK_CHILD_SETTLED_BOUNDARY", 60_000)
+        const settled = await pool!.query<{ root: number; child: number }>(`
+          SELECT COUNT(*) FILTER (WHERE r."taskId" = $4 AND r."executionOwnerKind" = 'turn')::int AS root,
+                 COUNT(*) FILTER (WHERE r."taskId" = $5 AND r."executionOwnerKind" = 'task' AND r."executionOwnerVersion" = $6)::int AS child
+          FROM "agent_root_usage_reservations" r
+          JOIN ai_usage_events e ON e.id = r."id" AND e.user_id = r."userId"
+          JOIN "agent_steps" s ON s."id" = r."stepId" AND s."taskId" = r."taskId"
+            AND s."sessionId" = r."sessionId" AND s."turnId" = r."turnId"
+          WHERE r."userId" = $1 AND r."sessionId" = $2 AND r."turnId" = $3 AND r."rootTaskId" = $4
+            AND r."status" = 'settled' AND r."outcomeStatus" = 'success' AND e.status = 'success'
+            AND e.credential_source = 'user' AND e.runtime = 'worker' AND e.provider_started_at IS NOT NULL
+            AND s."status" = 'completed'`,
+        [value.userId, value.sessionId, value.turnId, rootTaskId, dublinTaskId, dublinAtCrash.attemptCount])
+        if (settled.rows.length !== 1 || settled.rows[0]!.root < 1 || settled.rows[0]!.child < 1) {
+          throw new Error("byok_settled_owned_steps_unproved")
+        }
+        markByok("a_child_boundary")
+      }
       const dublinDispatchRows = await readDublinDispatch()
       const dublinDispatch = dublinDispatchRows.rows[0]
       const dublinPayload = parseSubagentJobPayload(dublinDispatch?.payload)
@@ -20650,6 +20865,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         || !(turnAtCut.leaseExpiresAt instanceof Date) || turnAtCut.leaseExpiresAt.getTime() <= Date.now()) {
         throw new Error("Crash cut was not held by the exact live first Root Worker lease")
       }
+      await byok?.atCut({ rootTaskId, childTaskId: dublinTaskId, childAttempt: dublinAtCrash.attemptCount,
+        rootLeaseVersion: turnAtCut.leaseVersion })
+      markByok("a_usage_cut_verified")
       const berlinInput = await pool!.query<{ status: string; acceptedSequence: string; consumedByStepId: string | null;
         stepStatus: string | null; stepTaskId: string | null; inputThroughSequence: string | bigint | null }>(
         `SELECT input."status", input."acceptedSequence", input."consumedByStepId", step."status" AS "stepStatus",
@@ -20688,6 +20906,23 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         || berlinPlanCallsBeforeCrash.length !== 0) {
         throw new Error("Berlin input was not consumed by the completed Root inspection Step before any plan")
       }
+      if (byok) {
+        const inspectionUsage = await pool!.query<{ valid: boolean }>(`SELECT EXISTS (
+          SELECT 1 FROM "agent_root_usage_reservations" r
+          JOIN ai_usage_events e ON e.id = r."id" AND e.user_id = r."userId"
+          WHERE r."userId" = $1 AND r."sessionId" = $2 AND r."turnId" = $3 AND r."rootTaskId" = $4
+            AND r."taskId" = $4 AND r."stepId" = $5 AND r."executionOwnerKind" = 'turn'
+            AND r."executionOwnerId" = $6 AND r."executionOwnerVersion" = $7
+            AND r."status" = 'settled' AND r."outcomeStatus" = 'success' AND e.status = 'success'
+            AND r."outputReservationRequired" = FALSE AND r."reservedOutputTokens" = 0
+            AND e.output_reservation_required = FALSE
+            AND e.provider_started_at IS NOT NULL AND e.credential_source = 'user'
+            AND e.provider = 'fixture' AND e.model = 'fixture-model') AS valid`,
+        [value.userId, value.sessionId, value.turnId, rootTaskId, consumedStepId, turnAtCut.leaseOwnerId, turnAtCut.leaseVersion])
+        if (inspectionUsage.rows.length !== 1 || inspectionUsage.rows[0]!.valid !== true) {
+          throw new Error("byok_root_inspection_settlement_unproved")
+        }
+      }
       nodes = await graphNodes()
       if (nodes.some(node => node.key === "scout-berlin-final")) {
         throw new Error("Berlin node appeared before the crash-cut recovery")
@@ -20704,8 +20939,34 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         selectedQueueName: dublinDispatchIdentity.queueName, selectedTaskIds: [dublinTaskId] }]
       noteFixtureSigkillSubagentJob(firstWorker, dublinDispatchIdentity, value.userId, dublinAtCrash.attemptCount)
       noteFixtureSigkillTurnJob(firstWorker, turnQueueName!, turnDispatch.turnJobId(value.turnId, generation))
+      markByok("waiting_a_exit")
       await killProcessFixture(firstWorker)
       if (firstWorker.signalCode !== "SIGKILL") throw new Error("First Root Worker process was not killed at the exact crash cut")
+      markByok("a_exited")
+      if (byok) {
+        markByok("waiting_lease_expiry")
+        const deadline = Date.now() + 85_000
+        let naturallyExpired = false
+        while (Date.now() < deadline) {
+          const expiry = await pool!.query<{ rootExpired: boolean; childExpired: boolean }>(`
+            SELECT turn."leaseExpiresAt" <= clock_timestamp() AS "rootExpired",
+                   task."leaseExpiresAt" <= clock_timestamp() AS "childExpired"
+            FROM "agent_turns" turn
+            JOIN "agent_sessions" session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+            JOIN "sub_agent_tasks" task ON task."sessionId" = turn."sessionId" AND task."turnId" = turn."id"
+              AND task."rootTaskId" = turn."rootTaskId" AND task."parentTaskId" = turn."rootTaskId"
+            WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = $4
+              AND turn."leaseOwnerId" = $5 AND turn."leaseVersion" = $6 AND turn."status" = 'in_progress'
+              AND task."id" = $7 AND task."leaseOwner" = $8 AND task."attemptCount" = $9 AND task."status" = 'running'`,
+          [value.turnId, value.sessionId, value.userId, rootTaskId, turnAtCut.leaseOwnerId, turnAtCut.leaseVersion,
+            dublinTaskId, dublinBeforeRestart.leaseOwner, dublinBeforeRestart.attemptCount])
+          if (expiry.rows.length !== 1) throw new Error("byok_old_lease_scope_changed")
+          if (expiry.rows[0]!.rootExpired && expiry.rows[0]!.childExpired) { naturallyExpired = true; break }
+          await new Promise(resolve => setTimeout(resolve, 100))
+        }
+        if (!naturallyExpired) throw new Error("byok_old_lease_expiry_timeout")
+        markByok("leases_expired")
+      } else {
       const expiredRootLease = await pool!.query(
         `UPDATE "agent_turns" SET "leaseExpiresAt" = clock_timestamp() - INTERVAL '1 second', "updatedAt" = CURRENT_TIMESTAMP
          WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "rootTaskId" = $4
@@ -20723,14 +20984,18 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         [dublinTaskId, value.sessionId, value.turnId, rootTaskId, dublinBeforeRestart.attemptCount,
           dublinBeforeRestart.leaseOwner, value.userId])
       if (expiredDublinLease.rowCount !== 1) throw new Error("Exact killed Dublin lease was not expired for normal reclaim")
+      }
 
-      resumeWorker = startTaskGraphRestartWorker("resume-successive-replan", { ...fixtureInput, dublinAttemptBeforeRestart }, {
+      resumeWorker = startTaskGraphRestartWorker("resume-successive-replan", { ...fixtureInput, dublinAttemptBeforeRestart,
+        ...(byok ? { byokExpectedDublinTaskId: dublinTaskId } : {}) }, {
         ...workerEnv, NODE_ENV: "test", AGENT_RUNTIME_PG_TEST_RECOVERY_TRACE_TASK_ID: dublinTaskId,
       })
+      markByok("b_spawned", resumeWorker)
       const context = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_CONTEXT ", 90_000)
       assertMarker(context, "P3_SUCCESSIVE_REPLAN_CONTEXT ",
         { unresolvedSteeringCuePresent: true, berlinScopePresent: true, priorRetirementPresent: true, planToolAvailable: true,
           rootLeaseMatchesProcess: true })
+      markByok("b_context_marker")
       const resumedTurn = await currentTurn()
       if (resumeWorker.pid === firstWorker.pid || resumedTurn.status !== "in_progress"
         || !resumedTurn.leaseOwnerId || !(resumedTurn.leaseExpiresAt instanceof Date)
@@ -20738,6 +21003,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         || resumedTurn.leaseVersion <= turnAtCut.leaseVersion) {
         throw new Error("Replacement Root Worker did not acquire a distinct newer lease")
       }
+      markByok("b_lease_verified")
       const planAccepted = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_PLAN_ACCEPTED ", 90_000)
       assertMarker(planAccepted, "P3_SUCCESSIVE_REPLAN_PLAN_ACCEPTED ",
         { accepted: true, berlinNodePresent: true, acceptedPlanCount: 1, rootLeaseMatchesProcess: true })
@@ -20745,6 +21011,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       if (berlinPlanCalls.length !== 1 || !await readPlanResultStatus(berlinPlanCalls[0]!.toolCallId)) {
         throw new Error("Replacement Worker did not persist exactly one accepted Berlin plan")
       }
+      markByok("b_plan")
+      if (byok) { await waitForProcessLine(resumeWorker, "P3_BYOK_CHILD_RECLAIM_SETTLED", 90_000); markByok("b_child_boundary") }
       berlinTaskId = (await graphNodes()).find(node => node.key === "scout-berlin-final")?.taskId ?? ""
       if (!berlinTaskId) throw new Error("Replacement Worker omitted its Berlin Scout task identity")
       const berlinRefresh = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_BERLIN_REFRESHED ", 90_000)
@@ -20752,6 +21020,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         listResultPresent: true, dublinSearchHeld: true, dublinRunning: true, berlinVerified: true,
         graphRevisionMatches: true, graphRevisionAdvanced: true,
       })
+      markByok("b_refresh")
       let dublinInterrupt: string
       try {
         dublinInterrupt = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_DUBLIN_INTERRUPT_REQUESTED ", 90_000)
@@ -20771,6 +21040,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       assertMarker(dublinInterrupt, dublinInterruptPrefix, {
         interruptRequestAccepted: true, liveLeaseBound, workerAcknowledged, rootLeaseMatchesProcess: true,
       })
+      markByok("b_interrupt")
       if (workerAcknowledged) {
         expect(await readRetirement(dublinTaskId, "scout-dublin-replacement")).toBe(true)
       }
@@ -20778,6 +21048,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const finalMarker = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_FINAL ", 90_000)
       assertMarker(finalMarker, "P3_SUCCESSIVE_REPLAN_FINAL ",
         { turnCompleted: true })
+      markByok("b_final")
       const finalWaitResult = await pool!.query<{ callStatus: string; resultStatus: string | null; output: unknown }>(
         `SELECT call."status" AS "callStatus", result."status" AS "resultStatus", result."content"->'output' AS "output"
            FROM "agent_items" AS call
@@ -20889,9 +21160,41 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         throw new Error("Final Berlin Scout result was not the exact synthetic fixture Job")
       }
       const sourceCounts = await Promise.all([seattleTaskId, dublinTaskId, berlinTaskId].map(readSearchCount))
-      if (sourceCounts.length !== 3 || sourceCounts.some((row, index) => !row || row.calls !== 1 || row.results !== 1
+      if (sourceCounts.length !== 3 || sourceCounts.some((row, index) => !row || row.calls !== (byok && index === 1 ? 2 : 1)
+        || row.results !== (byok && index === 1 ? 2 : 1)
         || row.attemptCount < 1 || row.status !== (index === 2 ? "completed" : "interrupted"))) {
         throw new Error("A fixture Scout search call/result was duplicated or missing across process restart")
+      }
+      if (byok) {
+        const searches = await pool!.query<{ original: number; resumed: number }>(`
+          SELECT COUNT(*) FILTER (WHERE step."attempt" = $5 AND call."content"->'input'->>'limit' = '10')::int AS original,
+                 COUNT(*) FILTER (WHERE step."attempt" > $5 AND call."content"->'input'->>'limit' = '9')::int AS resumed
+          FROM "agent_items" call
+          JOIN "agent_steps" step ON step."id" = call."stepId" AND step."sessionId" = call."sessionId"
+            AND step."turnId" = call."turnId" AND step."taskId" = call."taskId"
+          JOIN "agent_root_usage_reservations" usage ON usage."userId" = $1 AND usage."sessionId" = step."sessionId"
+            AND usage."turnId" = step."turnId" AND usage."rootTaskId" = $4 AND usage."taskId" = step."taskId"
+            AND usage."stepId" = step."id" AND usage."executionOwnerKind" = 'task'
+            AND usage."executionOwnerVersion" = step."attempt" AND usage."status" = 'settled' AND usage."outcomeStatus" = 'success'
+            AND usage."outputReservationRequired" = FALSE AND usage."reservedOutputTokens" = 0
+          JOIN ai_usage_events usage_event ON usage_event.id = usage."id" AND usage_event.user_id = usage."userId"
+            AND usage_event.status = 'success' AND usage_event.credential_source = 'user'
+            AND usage_event.output_reservation_required = FALSE
+            AND usage_event.provider = 'fixture' AND usage_event.model = 'fixture-model' AND usage_event.provider_started_at IS NOT NULL
+          JOIN "agent_items" result ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId"
+            AND result."taskId" = call."taskId" AND result."stepId" = call."stepId" AND result."type" = 'tool_result'
+            AND result."content"->>'toolCallId' = call."content"->>'toolCallId' AND result."status" = 'completed'
+          JOIN "agent_sessions" session ON session."id" = call."sessionId" AND session."userId" = $1
+          JOIN "agent_turns" turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId"
+            AND turn."userId" = $1 AND turn."rootTaskId" = $4
+          WHERE call."sessionId" = $2 AND call."turnId" = $3 AND call."taskId" = $6
+            AND call."type" = 'tool_call' AND call."status" = 'completed'
+            AND call."content"->>'toolName' = 'jobs.search'
+            AND call."content"->'input'->>'location' = 'Dublin'`,
+        [value.userId, value.sessionId, value.turnId, rootTaskId, dublinAttemptBeforeRestart, dublinTaskId])
+        if (searches.rows.length !== 1 || searches.rows[0]!.original !== 1 || searches.rows[0]!.resumed !== 1) {
+          throw new Error("byok_scoped_search_receipts_unproved")
+        }
       }
       const finalItem = await pool!.query<{ content: unknown }>(
         `SELECT item."content" FROM "agent_items" AS item
@@ -20943,22 +21246,369 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         throw new Error("Final Root history duplicated a plan/retirement or admitted a non-orchestration tool")
       }
       firstWorker.historicalSubagentCleanupEligible = true
+      markByok("checking_ledger")
+      await byok?.afterRecovery({ rootTaskId, childTaskId: dublinTaskId, childAttempt: dublinAttemptBeforeRestart,
+        rootLeaseVersion: turnAtCut.leaseVersion })
+      markByok("ledger_verified")
+    } catch (error) {
+      witnessExecutionFailed = true
+      throw error
     } finally {
+      try { byok?.beforeCleanup() } catch { /* Diagnostics do not change cleanup. */ }
       if (firstWorker) await killProcessFixture(firstWorker).catch(() => undefined)
       if (resumeWorker) await stopProcessFixture(resumeWorker).catch(() => undefined)
       const historicalDublinForCleanup = killedDublinDispatch
-      if (historicalDublinForCleanup && redis) {
-        const relatedWorkers = [...fixtureProcessChildren].filter(child => child.fixtureScopes?.some(scope =>
-          scope.sessionId === historicalDublinForCleanup.sessionId && scope.turnId === historicalDublinForCleanup.turnId))
-        if (relatedWorkers.length === 0 || relatedWorkers.some(child => !processFixtureExited(child))) {
-          throw new Error("Restart fixture workers were not proven exited before exact child lock release")
+      try {
+        if (historicalDublinForCleanup && redis) {
+          const relatedWorkers = [...fixtureProcessChildren].filter(child => child.fixtureScopes?.some(scope =>
+            scope.sessionId === historicalDublinForCleanup.sessionId && scope.turnId === historicalDublinForCleanup.turnId))
+          if (relatedWorkers.length === 0 || relatedWorkers.some(child => !processFixtureExited(child))) {
+            throw new Error("Restart fixture workers were not proven exited before exact child lock release")
+          }
+          await waitForFixtureQueueLockRelease(redis,
+            "bull:" + historicalDublinForCleanup.queueName + ":" + historicalDublinForCleanup.jobId + ":lock",
+            undefined, "historical subagent")
         }
-        await waitForFixtureQueueLockRelease(redis,
-          "bull:" + historicalDublinForCleanup.queueName + ":" + historicalDublinForCleanup.jobId + ":lock",
-          undefined, "historical subagent")
+      } catch (error) {
+        try { byok?.cleanupFailure() } catch { /* Diagnostics do not change cleanup. */ }
+        if (!byok || !witnessExecutionFailed) throw error
+        try { console.error("BYOK_EXACT_CHILD_CLEANUP_FAILED") } catch { /* Keep the original failure. */ }
       }
     }
+  }
+
+  it("resumes successive confirmed replans after a Root Worker process crash", async () => {
+    await runSuccessiveReplanProcess(successiveReplanProcessOwner)
   }, 180_000)
+
+  it("preserves ordinary Objective BYOK usage across Root and Child Worker recovery", async () => {
+    const value = byokReplanProcessOwner
+    const { createPgByokUsageDatabase, startByokUsageFixtureServer } = await import("./task-graph-byok-usage-restart.fixture.js")
+    const oldSecret = process.env.AGENT_WORKER_SECRET
+    const secret = `fixture-${randomUUID()}`
+    const originalShared = await import("@jobcopilot/shared/llm")
+    vi.doMock("@/lib/db", () => ({ db: createPgByokUsageDatabase(pool!) }))
+    vi.doMock("@/lib/entitlements", () => ({
+      resolveAiAccess: async () => "allowed", getEffectiveEntitlements: async () => ({ limits: { ai_credits: 100 } }),
+    }))
+    vi.doMock("@jobcopilot/shared/llm", () => ({ ...originalShared,
+      loadWorkerAgentAiRoute: async (userId: string) => {
+        if (userId !== value.userId) throw new Error("byok_model_owner_mismatch")
+        return { source: "agent", config: {
+          provider: "fixture", model: "fixture-model", credentialSource: "user", apiKey: "fixture-byok-server-only",
+        } }
+      },
+    }))
+    process.env.AGENT_WORKER_SECRET = secret
+    let server: Awaited<ReturnType<typeof startByokUsageFixtureServer>> | undefined
+    const settledAtCut = new Set<string>()
+    const settledProjectionAtCut = new Map<string, unknown>()
+    let creditAtCut: { events: { id: string; status: string; month: string }[]; budgets: { month: string; used: number }[] } | undefined
+    let negativeChecking = false
+    const negativeChecked = new Set<"turn" | "task">()
+    const staleChecked = new Set<"turn" | "task">()
+    const admittedInputs = new Map<string, RecordValue>()
+    const staleInputs = new Map<"turn" | "task", { input: RecordValue; owner: RecordValue; rootTaskId: string }>()
+    let routeQueue: Promise<void> = Promise.resolve()
+    let snapshotsAtCut: { root: unknown; child: unknown } | undefined
+    const successfulSettlements: Record<string, unknown>[] = []
+    const authorizedUnreserved = new Set<string>()
+    const startedUnreserved = new Set<string>()
+    const recoveryDiagnostic = createByokRecoveryDiagnostic()
+    let beforeCleanupDiagnostic: ReturnType<typeof recoveryDiagnostic.snapshot> | undefined
+    let exactChildCleanupFailed = false
+    const operationOwners = new Map<string, ByokOwnerKind>()
+    const noteOperation = (kind: ByokOwnerKind, operation: ByokOperation,
+      status: "received" | "routeOk" | "routeRejected" | "routeFailed" | "routeAcceptedSuccess" | "routeAcceptedError") => {
+      try { recoveryDiagnostic.note(kind, operation, status) } catch { /* Diagnostics do not change HTTP handling. */ }
+    }
+    let stage: "setup" | "before_crash" | "after_crash" | "completed" = "setup"
+    let witnessFailed = false
+    try {
+      const routeName = "@/app/api/internal/agent-runtime/usage/route"
+      const route = await import(routeName) as { POST(request: never): Promise<Response> }
+      const readUsageState = async () => {
+        const ids = [value.userId, `${value.userId}-foreign`]
+        const [events, budgets, reservations] = await Promise.all([
+          pool!.query("SELECT * FROM ai_usage_events WHERE user_id = ANY($1::text[]) ORDER BY id", [ids]),
+          pool!.query("SELECT * FROM ai_budgets WHERE user_id = ANY($1::text[]) ORDER BY id", [ids]),
+          pool!.query('SELECT * FROM "agent_root_usage_reservations" WHERE "userId" = ANY($1::text[]) ORDER BY "id"', [ids]),
+        ])
+        return { events: events.rows, budgets: budgets.rows, reservations: reservations.rows }
+      }
+      server = await startByokUsageFixtureServer(async request => {
+        if (request.headers.get("x-byok-fixture-probe") === secret) return route.POST(request as never)
+        const previous = routeQueue
+        let releaseRoute!: () => void
+        routeQueue = new Promise<void>(resolve => { releaseRoute = resolve })
+        await previous
+        try {
+        const body = record(await request.clone().json())
+        const input = record(body?.input)
+        if (body?.operation === "authorize" || body?.operation === "start") {
+          const parts = [body, input, record(input?.executionOwner)]
+          if (parts.some(part => part && (Object.hasOwn(part, "apiKey") || Object.hasOwn(part, "credentialSource")))) {
+            throw new Error("byok_request_credential_field_rejected")
+          }
+        }
+        const owner = record(input?.executionOwner) ?? (typeof input?.leaseOwnerId === "string"
+          ? { kind: "turn", leaseOwnerId: input.leaseOwnerId, leaseVersion: input.leaseVersion } : null)
+        const kind = owner?.kind === "turn" || owner?.kind === "task" ? owner.kind : null
+        const operation: ByokOperation | null = body?.operation === "authorize" || body?.operation === "start" || body?.operation === "settle"
+          ? body.operation : null
+        const operationKind: ByokOwnerKind = kind ?? (typeof input?.operationId === "string"
+          ? operationOwners.get(input.operationId) ?? "unknown" : "unknown")
+        if (operation) noteOperation(operationKind, operation, "received")
+        let isExpectedTask = kind !== "task"
+        if (kind === "task" && typeof owner?.taskId === "string" && typeof owner.rootTaskId === "string") {
+          const task = await pool!.query<{ isExpected: boolean }>(`SELECT (task."goal" LIKE '%Dublin%') AS "isExpected"
+            FROM "sub_agent_tasks" task
+            JOIN "agent_sessions" session ON session."id" = task."sessionId" AND session."userId" = $2
+            JOIN "agent_turns" turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+              AND turn."userId" = $2 AND turn."rootTaskId" = task."rootTaskId"
+            WHERE task."id" = $1 AND task."sessionId" = $3 AND task."turnId" = $4
+              AND task."rootTaskId" = $5 AND task."parentTaskId" = $5`,
+          [owner.taskId, value.userId, value.sessionId, value.turnId, owner.rootTaskId])
+          isExpectedTask = task.rows.length === 1 && task.rows[0]!.isExpected
+        }
+        if (kind && isExpectedTask && !negativeChecked.has(kind) && !negativeChecking && body?.operation === "authorize" && input && owner && server) {
+          negativeChecking = true
+          try {
+            const before = await readUsageState()
+            const send = async (changed: RecordValue) => fetch(server!.endpointUrl, {
+              method: "POST", headers: { "content-type": "application/json", "x-agent-worker-secret": secret,
+                "x-byok-fixture-probe": secret },
+              body: JSON.stringify({ operation: "authorize", input: changed }),
+            })
+            const wrongModel = await send({ ...input, model: "wrong-fixture-model" })
+            const foreignOwner = await send({ ...input, userId: `${value.userId}-foreign` })
+            const wrongOwner = await send(kind === "turn" && !input.executionOwner
+              ? { ...input, leaseOwnerId: `${String(owner.leaseOwnerId)}-foreign` }
+              : { ...input, executionOwner: kind === "turn"
+                ? { ...owner, leaseOwnerId: `${String(owner.leaseOwnerId)}-foreign` }
+                : { ...owner, ownerId: `${String(owner.ownerId)}-foreign` } })
+            const wrongVersion = await send(kind === "turn" && !input.executionOwner
+              ? { ...input, leaseVersion: Number(owner.leaseVersion) + 1 }
+              : { ...input, executionOwner: kind === "turn"
+                ? { ...owner, leaseVersion: Number(owner.leaseVersion) + 1 }
+                : { ...owner, attemptCount: Number(owner.attemptCount) + 1 } })
+            const after = await readUsageState()
+            if (wrongModel.status !== 403 || foreignOwner.status !== 409 || wrongOwner.status !== 409
+              || wrongVersion.status !== 409 || !isDeepStrictEqual(before, after)) {
+              throw new Error("byok_negative_admission_failed")
+            }
+            negativeChecked.add(kind)
+          } finally { negativeChecking = false }
+        }
+        if (stage === "after_crash" && kind && input && owner && body?.operation === "authorize"
+          && !staleChecked.has(kind) && server) {
+          const previousInput = staleInputs.get(kind)
+          const currentVersion = kind === "turn" ? owner.leaseVersion : owner.attemptCount
+          const previousVersion = kind === "turn" ? previousInput?.owner.leaseVersion : previousInput?.owner.attemptCount
+          const currentOwner = kind === "turn" ? owner.leaseOwnerId : owner.ownerId
+          const previousOwner = kind === "turn" ? previousInput?.owner.leaseOwnerId : previousInput?.owner.ownerId
+          const sameTask = kind === "turn" || (owner.taskId === previousInput?.owner.taskId
+            && owner.rootTaskId === previousInput?.rootTaskId)
+          if (previousInput && sameTask && typeof currentVersion === "number" && typeof previousVersion === "number"
+            && currentVersion > previousVersion && typeof currentOwner === "string" && typeof previousOwner === "string") {
+            const lease = await pool!.query<{ valid: boolean }>(`SELECT EXISTS (
+              SELECT 1 FROM "agent_turns" turn
+              JOIN "agent_sessions" session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+              JOIN "sub_agent_tasks" root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
+                AND root."turnId" = turn."id" AND root."rootTaskId" = turn."rootTaskId"
+              LEFT JOIN "sub_agent_tasks" task ON task."id" = $5 AND task."sessionId" = turn."sessionId"
+                AND task."turnId" = turn."id" AND task."rootTaskId" = turn."rootTaskId"
+                AND task."parentTaskId" = turn."rootTaskId"
+              WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
+                AND turn."rootTaskId" = $4 AND (($6 = 'turn' AND turn."status" = 'in_progress'
+                  AND turn."leaseOwnerId" = $7 AND turn."leaseVersion" = $8 AND turn."leaseExpiresAt" > clock_timestamp()
+                  AND root."leaseOwner" = $7 AND root."leaseExpiresAt" > clock_timestamp())
+                OR ($6 = 'task' AND task."status" = 'running' AND task."leaseOwner" = $7
+                  AND task."attemptCount" = $8 AND task."leaseExpiresAt" > clock_timestamp()))
+            ) AS valid`, [value.turnId, value.sessionId, value.userId, previousInput.rootTaskId,
+              kind === "task" ? owner.taskId : null, kind, currentOwner, currentVersion])
+            if (lease.rows.length !== 1 || lease.rows[0]!.valid !== true) throw new Error("byok_new_owner_unproved")
+            const before = await readUsageState()
+            const staleResponse = await fetch(server.endpointUrl, { method: "POST",
+              headers: { "content-type": "application/json", "x-agent-worker-secret": secret, "x-byok-fixture-probe": secret },
+              body: JSON.stringify({ operation: "authorize", input: previousInput.input }) })
+            const failure = record(await staleResponse.json())
+            const after = await readUsageState()
+            if (staleResponse.status !== 409 || failure?.code !== "usage_fence_rejected"
+              || !isDeepStrictEqual(before, after)) throw new Error("byok_stale_admission_failed")
+            staleChecked.add(kind)
+          }
+        }
+        let response: Response
+        try { response = await route.POST(request as never) }
+        catch (error) { if (operation) noteOperation(operationKind, operation, "routeFailed"); throw error }
+        if (operation) noteOperation(operationKind, operation, response.ok ? "routeOk" : response.status >= 500 ? "routeFailed" : "routeRejected")
+        if (operation === "settle" && response.ok && (input?.status === "success" || input?.status === "error")) {
+          noteOperation(operationKind, operation, input.status === "success" ? "routeAcceptedSuccess" : "routeAcceptedError")
+        }
+        if (response.ok && (body?.operation === "authorize" || body?.operation === "start")) {
+          const output = record(await response.clone().json())
+          const operationId = body.operation === "authorize" ? output?.operationId : input?.operationId
+          if (!output || output.outputReservationRequired !== false || output.maxOutputTokens !== null
+            || typeof operationId !== "string") throw new Error("byok_unreserved_response_invalid")
+          if (body.operation === "authorize") {
+            authorizedUnreserved.add(operationId)
+            if (input) admittedInputs.set(operationId, structuredClone(input))
+            try { operationOwners.set(operationId, operationKind) } catch { /* Diagnostic association is optional. */ }
+          }
+          else startedUnreserved.add(operationId)
+        }
+        if (body?.operation === "settle" && response.ok && input?.status === "success") successfulSettlements.push(input)
+        return response
+        } catch (error) {
+          try { recoveryDiagnostic.noteHandlerFailure() } catch { /* Keep the original route error. */ }
+          throw error
+        } finally { releaseRoute() }
+      })
+      stage = "before_crash"
+      const readSettled = async (rootTaskId: string) => pool!.query<{
+        id: string; taskId: string; ownerKind: string; ownerVersion: number; stepStatus: string; projection: unknown
+      }>(`SELECT r."id", r."taskId", r."executionOwnerKind" AS "ownerKind",
+            r."executionOwnerVersion" AS "ownerVersion", s."status" AS "stepStatus",
+            jsonb_build_object(
+              'identity', jsonb_build_array(r."id", r."userId", r."sessionId", r."turnId", r."rootTaskId", r."taskId", r."stepId"),
+              'owner', jsonb_build_array(r."executionOwnerKind", r."executionOwnerId", r."executionOwnerVersion", r."attempt", r."attemptId"),
+              'step', jsonb_build_array(s."ordinal", s."attempt", s."status"),
+              'reservation', jsonb_build_array(r."status", r."outcomeStatus", r."errorCode", r."outputReservationRequired", r."reservedOutputTokens", r."actualOutputTokens", r."startedAt", r."settledAt"),
+              'usage', jsonb_build_array(e.user_id, e.feature_key, e.provider, e.model, e.credential_source, e.runtime,
+                e.status, e.error_code, e.input_tokens, e.output_tokens, e.estimated_cost_usd, e.output_reservation_required,
+                e.provider_started_at, e.usage_start_protocol_version)
+            ) AS projection
+          FROM "agent_root_usage_reservations" r
+          JOIN ai_usage_events e ON e.id = r."id" AND e.user_id = r."userId"
+          JOIN "agent_steps" s ON s."id" = r."stepId" AND s."taskId" = r."taskId"
+            AND s."sessionId" = r."sessionId" AND s."turnId" = r."turnId"
+          WHERE r."userId" = $1 AND r."sessionId" = $2 AND r."turnId" = $3 AND r."rootTaskId" = $4
+            AND r."status" = 'settled' AND r."outcomeStatus" = 'success' AND e.status = 'success'
+            AND r."outputReservationRequired" = FALSE AND r."reservedOutputTokens" = 0
+            AND e.output_reservation_required = FALSE
+            AND e.provider = 'fixture' AND e.model = 'fixture-model' AND e.credential_source = 'user'
+            AND e.runtime = 'worker' AND e.provider_started_at IS NOT NULL ORDER BY r."id"`,
+      [value.userId, value.sessionId, value.turnId, rootTaskId])
+      const readCreditState = async () => {
+        const [events, budgets] = await Promise.all([
+          pool!.query<{ id: string; status: string; month: string }>(
+            "SELECT id, status, to_char(created_at, 'YYYY-MM') AS month FROM ai_usage_events WHERE user_id = $1 ORDER BY id", [value.userId]),
+          pool!.query<{ month: string; used: number }>(
+            "SELECT month, used FROM ai_budgets WHERE user_id = $1 ORDER BY month", [value.userId]),
+        ])
+        return { events: events.rows, budgets: budgets.rows }
+      }
+      const readSnapshots = async (rootTaskId: string, childTaskId: string) => {
+        const snapshots = await pool!.query<{ root: unknown; child: unknown }>(`
+          SELECT turn."modelProfileSnapshot" AS root, task."modelProfileSnapshot" AS child
+          FROM "agent_turns" turn
+          JOIN "agent_sessions" session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+          JOIN "sub_agent_tasks" task ON task."sessionId" = turn."sessionId" AND task."turnId" = turn."id"
+            AND task."rootTaskId" = turn."rootTaskId" AND task."parentTaskId" = turn."rootTaskId"
+          WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
+            AND turn."rootTaskId" = $4 AND task."id" = $5`,
+        [value.turnId, value.sessionId, value.userId, rootTaskId, childTaskId])
+        if (snapshots.rows.length !== 1) throw new Error("byok_snapshots_missing")
+        return snapshots.rows[0]!
+      }
+      await runSuccessiveReplanProcess(value, { endpointUrl: server.endpointUrl, secret,
+        checkpoint(name, worker) { recoveryDiagnostic.mark(name, worker) },
+        beforeCleanup() { beforeCleanupDiagnostic = structuredClone(recoveryDiagnostic.snapshot()) },
+        cleanupFailure() { exactChildCleanupFailed = true },
+        async atCut({ rootTaskId, childTaskId, childAttempt, rootLeaseVersion }) {
+          snapshotsAtCut = await readSnapshots(rootTaskId, childTaskId)
+          const result = await readSettled(rootTaskId)
+          const root = result.rows.filter(row => row.taskId === rootTaskId && row.ownerKind === "turn"
+            && row.ownerVersion === rootLeaseVersion && row.stepStatus === "completed")
+          const child = result.rows.filter(row => row.taskId === childTaskId && row.ownerKind === "task"
+            && row.ownerVersion === childAttempt && row.stepStatus === "completed")
+          if (!root.length || !child.length || [...root, ...child].some(row =>
+            !authorizedUnreserved.has(row.id) || !startedUnreserved.has(row.id))) throw new Error("byok_cut_usage_unproved")
+          for (const row of [...root, ...child]) {
+            settledAtCut.add(row.id)
+            settledProjectionAtCut.set(row.id, row.projection)
+          }
+          for (const [kind, rows] of [["turn", root], ["task", child]] as const) {
+            const input = rows.map(row => admittedInputs.get(row.id)).find(value => value !== undefined)
+            const owner = record(input?.executionOwner) ?? (typeof input?.leaseOwnerId === "string"
+              ? { kind: "turn", leaseOwnerId: input.leaseOwnerId, leaseVersion: input.leaseVersion } : null)
+            if (!input || !owner || owner.kind !== kind) throw new Error("byok_stale_input_missing")
+            staleInputs.set(kind, { input, owner, rootTaskId })
+          }
+          const priorSettlement = successfulSettlements.find(item => typeof item.operationId === "string" && settledAtCut.has(item.operationId))
+          if (!negativeChecked.has("turn") || !negativeChecked.has("task") || !priorSettlement) throw new Error("byok_replay_input_missing")
+          const beforeReplay = await readSettled(rootTaskId)
+          const budgetBefore = await pool!.query<{ used: number }>("SELECT used FROM ai_budgets WHERE user_id = $1", [value.userId])
+          const replay = await fetch(server!.endpointUrl, {
+            method: "POST", headers: { "content-type": "application/json", "x-agent-worker-secret": secret },
+            body: JSON.stringify({ operation: "settle", input: priorSettlement }),
+          })
+          const afterReplay = await readSettled(rootTaskId)
+          const budgetAfter = await pool!.query<{ used: number }>("SELECT used FROM ai_budgets WHERE user_id = $1", [value.userId])
+          if (!replay.ok || !isDeepStrictEqual(beforeReplay.rows, afterReplay.rows)
+            || !isDeepStrictEqual(budgetBefore.rows, budgetAfter.rows)) throw new Error("byok_settlement_replay_failed")
+          creditAtCut = await readCreditState()
+          stage = "after_crash"
+        },
+        async afterRecovery({ rootTaskId, childTaskId, childAttempt, rootLeaseVersion }) {
+          const result = await readSettled(rootTaskId)
+          const ids = new Set(result.rows.map(row => row.id))
+          const currentProjection = new Map(result.rows.map(row => [row.id, row.projection]))
+          const creditAfter = await readCreditState()
+          if (!creditAtCut) throw new Error("byok_cut_credit_missing")
+          const previousEvents = new Map(creditAtCut.events.map(event => [event.id, event]))
+          const currentEvents = new Map(creditAfter.events.map(event => [event.id, event]))
+          const validStatuses = new Set(["reserved", "success", "error", "released"])
+          if (previousEvents.size !== creditAtCut.events.length || currentEvents.size !== creditAfter.events.length
+            || [...creditAtCut.events, ...creditAfter.events].some(event => !validStatuses.has(event.status))
+            || creditAtCut.events.some(event => {
+              const next = currentEvents.get(event.id)
+              return !next || next.month !== event.month || (event.status === "released" && next.status !== "released")
+            })) throw new Error("byok_credit_history_invalid")
+          const used = (state: typeof creditAfter, month: string) => state.budgets.find(budget => budget.month === month)?.used ?? 0
+          const months = new Set([...creditAtCut.events.map(event => event.month), ...creditAfter.events.map(event => event.month),
+            ...creditAtCut.budgets.map(budget => budget.month), ...creditAfter.budgets.map(budget => budget.month)])
+          if ([...months].some(month => {
+            const addedCharges = creditAfter.events.filter(event => event.month === month
+              && event.status !== "released" && !previousEvents.has(event.id)).length
+            const refunds = creditAtCut!.events.filter(event => event.month === month && event.status !== "released"
+              && currentEvents.get(event.id)?.status === "released").length
+            return used(creditAfter, month) - used(creditAtCut!, month) !== addedCharges - refunds
+          })) throw new Error("byok_credit_delta_mismatch")
+          if (!staleChecked.has("turn") || !staleChecked.has("task")
+            || !isDeepStrictEqual(snapshotsAtCut, await readSnapshots(rootTaskId, childTaskId))
+            || [...settledAtCut].some(id => !ids.has(id)) || ids.size !== result.rows.length
+            || [...settledProjectionAtCut].some(([id, projection]) => !isDeepStrictEqual(projection, currentProjection.get(id)))
+            || result.rows.some(row => !authorizedUnreserved.has(row.id) || !startedUnreserved.has(row.id))
+            || !result.rows.some(row => row.taskId === rootTaskId && row.ownerKind === "turn" && row.ownerVersion > rootLeaseVersion)
+            || !result.rows.some(row => row.taskId === childTaskId && row.ownerKind === "task" && row.ownerVersion > childAttempt)) {
+            throw new Error("byok_recovered_usage_unproved")
+          }
+        },
+      })
+      stage = "completed"
+    } catch {
+      witnessFailed = true
+      try { console.error("BYOK_RECOVERY_DIAGNOSTIC " + JSON.stringify({
+        timing: beforeCleanupDiagnostic ? "before_cleanup" : "setup_or_cleanup", state: beforeCleanupDiagnostic ?? recoveryDiagnostic.snapshot(),
+        exactChildCleanupFailed,
+      })) }
+      catch { try { console.error("BYOK_RECOVERY_DIAGNOSTIC_UNAVAILABLE") } catch { /* Keep the original failure. */ } }
+      throw new Error(`byok_restart_witness_${stage}_failed`)
+    } finally {
+      try { await server?.close() } catch {
+        if (!witnessFailed) throw new Error("byok_usage_server_close_failed")
+        try { console.error("BYOK_USAGE_SERVER_CLOSE_FAILED") } catch { /* Keep the original failure. */ }
+      } finally {
+        if (oldSecret === undefined) delete process.env.AGENT_WORKER_SECRET
+        else process.env.AGENT_WORKER_SECRET = oldSecret
+        vi.doUnmock("@/lib/db")
+        vi.doUnmock("@/lib/entitlements")
+        vi.doUnmock("@jobcopilot/shared/llm")
+      }
+    }
+  }, 300_000)
 
   it("replans a canonical discovery Turn from durable child evidence and persists the owner-scoped shortlist", async () => {
     const [workerQueue, canonical, commandPortModule, subagentQueue] = await Promise.all([

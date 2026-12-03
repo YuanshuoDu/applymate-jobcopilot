@@ -4,6 +4,8 @@ import { isDeepStrictEqual } from "node:util"
 import { Queue, Worker } from "bullmq"
 import { Pool } from "pg"
 import { createCanonicalTurnRuntime } from "../canonical-turn-runtime.ts"
+import { createCanonicalAgentModelRouting } from "../canonical-agent-model-routing.ts"
+import { createWorkerUsageAuthorizer } from "../../queue/ai-usage-bridge.ts"
 import { loadCanonicalTurnState } from "../canonical-turn-state.ts"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.ts"
 import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.ts"
@@ -21,7 +23,9 @@ import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_
 import { TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-pg-verification.ts"
 import { taskGraphItemId, taskGraphLifecycleKey } from "./task-graph-snapshot.ts"
 import { parseTaskGraphSupersededScoutRetirementReceipt, TASK_GRAPH_SUPERSEDED_SCOUT_RETIREMENT_EVENT_TYPE } from "./task-graph-scout-retirement-contract.ts"
+import { isByokRecoveredTarget, readRestoredByokSearch } from "./task-graph-byok-usage-restart.fixture.ts"
 import { parsePlanLedger, projectPlanLedger } from "@jobcopilot/agent-protocol"
+import { redactSensitiveText } from "@jobcopilot/shared"
 
 const [, , mode, rawIds] = process.argv, ids = JSON.parse(rawIds)
 const sourceGoal = "Read the durable TaskGraph source", dependentGoal = "Summarize the restored TaskGraph source"
@@ -107,7 +111,48 @@ function onStdinData(chunk) {
     if (resolve) { if (!waiters.length) commandWaiters.delete(command); resolve() } else queuedCommands.push(command) }
 }
 process.stdin.on("data", onStdinData)
-function say(value) { process.stdout.write(value + "\n") }
+const byokMarkerShapes = {
+  P3_SUCCESSIVE_REPLAN_SEATTLE_WAITING: { planAccepted: true, waitSuspended: true, seattleLive: true },
+  P3_SUCCESSIVE_REPLAN_SEATTLE_INTERRUPT_REQUESTED: { replacementAccepted: true, interruptRequested: true,
+    dublinStartedObserved: true, dublinGraphRefreshVerified: true, rootLeaseMatchesProcess: true },
+  P3_SUCCESSIVE_REPLAN_CHILD_HELD: { role: "scout", location: ["seattle", "dublin"], searchResultPresent: true },
+  P3_SUCCESSIVE_REPLAN_FIRST_RETIREMENT: { receiptValid: true, sameAttemptAck: true, dublinLeaseLive: true, waitPending: true },
+  P3_SUCCESSIVE_REPLAN_CHILD_CLAIMED_BEFORE_MODEL: { role: "scout", location: "dublin", claimObserved: true,
+    startLifecycleObserved: true, modelStarted: false, toolStarted: false },
+  P3_SUCCESSIVE_REPLAN_CRASH_CUT: { inspectResultValid: true, steerConsumed: true, unresolvedSteeringCuePresent: true,
+    berlinScopePresent: true, priorRetirementPresent: true, acceptedBerlinPlanCount: 0, rootLeaseMatchesProcess: true },
+  P3_SUCCESSIVE_REPLAN_CONTEXT: { unresolvedSteeringCuePresent: true, berlinScopePresent: true,
+    priorRetirementPresent: true, planToolAvailable: true, rootLeaseMatchesProcess: true },
+  P3_SUCCESSIVE_REPLAN_PLAN_ACCEPTED: { accepted: true, berlinNodePresent: true, acceptedPlanCount: 1, rootLeaseMatchesProcess: true },
+  P3_SUCCESSIVE_REPLAN_BERLIN_REFRESHED: { listResultPresent: true, dublinSearchHeld: true, dublinRunning: true,
+    berlinVerified: true, graphRevisionMatches: true, graphRevisionAdvanced: true },
+  P3_SUCCESSIVE_REPLAN_DUBLIN_INTERRUPT_REQUESTED: { interruptRequestAccepted: true, liveLeaseBound: [true, false],
+    workerAcknowledged: [true, false], rootLeaseMatchesProcess: true },
+  P3_SUCCESSIVE_REPLAN_FINAL: { turnCompleted: true },
+}
+const byokBareMarkers = new Set(["P3_BYOK_ROOT_SETTLED_BOUNDARY", "P3_BYOK_CHILD_SETTLED_BOUNDARY", "P3_BYOK_CHILD_RECLAIM_SETTLED", "P3_BYOK_DUBLIN_RECLAIMED", "P3_BYOK_DUBLIN_EXPECTED_ATTEMPT", "P3_BYOK_DUBLIN_HISTORY_MATCHED", "P3_BYOK_DUBLIN_RECHECK_REQUESTED", "P3_BYOK_WORKER_FAILED", "P3_BYOK_WORKER_CLEANUP_FAILED"])
+const writeFixtureStdout = process.stdout.write.bind(process.stdout)
+if (ids.byokUsageRestart === true) {
+  // Suppress library output and exception text; only fixed fixture markers are emitted below.
+  process.stdout.write = () => true
+  process.stderr.write = () => true
+}
+function say(value) {
+  if (ids.byokUsageRestart !== true) { process.stdout.write(value + "\n"); return }
+  const marker = value.split(" ", 1)[0], shape = byokMarkerShapes[marker]
+  if (byokBareMarkers.has(marker) && value === marker) { writeFixtureStdout(marker + "\n"); return }
+  if (!shape) return
+  let payload
+  try { payload = JSON.parse(value.slice(marker.length + 1)) } catch { throw new Error("p3_byok_marker_invalid") }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)
+    || !isDeepStrictEqual(Object.keys(payload).sort(), Object.keys(shape).sort())
+    || Object.entries(shape).some(([key, allowed]) => Array.isArray(allowed)
+      ? !allowed.includes(payload[key]) : payload[key] !== allowed)
+    || marker === "P3_SUCCESSIVE_REPLAN_DUBLIN_INTERRUPT_REQUESTED" && payload.liveLeaseBound === payload.workerAcknowledged) {
+    throw new Error("p3_byok_marker_invalid")
+  }
+  writeFixtureStdout(marker + " " + JSON.stringify(payload) + "\n")
+}
 const SUCCESSIVE_RECOVERY_TRACE_PREFIX = "WORKER_B_RECOVERY_PREDICATE_TRACE "
 const SUCCESSIVE_RECOVERY_STAGES = new Set(["candidate_not_seen", "candidate_seen", "session_lock_mismatch", "turn_lock_mismatch",
   "expiry_preview_rejected", "root_turn_not_recoverable", "task_lock_parity_mismatch", "recovery_clock_missing",
@@ -1776,6 +1821,14 @@ async function executeSuccessiveChild({ lease }, childExecutor) {
     rootTaskId: lease.rootTaskId, parentTaskId: lease.parentTaskId,
     ownerId: lease.ownerId, leaseOwner: lease.leaseOwner, attemptCount: lease.attemptCount,
   })
+  if (ids.byokUsageRestart === true && typeof lease.goal === "string" && lease.goal.includes("Dublin")) {
+    byokDublinTaskId = lease.id
+    if (isByokRecoveredTarget({ enabled: ids.byokUsageRestart, mode, taskId: lease.id,
+      expectedTaskId: ids.byokExpectedDublinTaskId, attempt: lease.attemptCount, previousAttempt: ids.dublinAttemptBeforeRestart })) {
+      say("P3_BYOK_DUBLIN_RECLAIMED")
+      if (lease.attemptCount === ids.dublinAttemptBeforeRestart + 1) say("P3_BYOK_DUBLIN_EXPECTED_ATTEMPT")
+    }
+  }
   if (mode === "park-successive-replan" && typeof lease.goal === "string" && lease.goal.includes("Dublin")) {
     await waitForSuccessiveTaskStarted(lease.rootTaskId, lease.id, successiveDublinKey)
     successiveClaimedBeforeModel.add(lease.id)
@@ -2062,18 +2115,42 @@ async function successiveChildModel({ task }) {
   if (typeof expectedJobId !== "string") throw new Error("p3_successive_replan_fixture_job_missing")
   const input = { target: "Software Engineer", location, limit: 10 }
   const callId = "p3-1248-search:" + task.id
+  let byokReclaimCheckIssued = false
   return { id: "p3-successive-replan-" + location.toLowerCase() + "-child-model", profile: modelProfile(),
     async *stream(request) {
-      const receipt = latestToolResultForExactToolInput(request, "jobs.search", input)
+      const isByokReclaim = ids.byokUsageRestart === true && task.attemptCount > 1 && location === "Dublin"
+      const receipt = isByokReclaim
+        ? readRestoredByokSearch(request, input) : latestToolResultForExactToolInput(request, "jobs.search", input)
       if (!receipt) {
+        if (isByokReclaim) throw new Error("p3_byok_restored_search_evidence_missing")
         if (!request.tools.some(tool => record(tool)?.name === "jobs.search")) throw new Error("p3_successive_replan_search_tool_missing")
         yield toolCall(callId, "jobs.search", input)
         yield { type: "completed", finishReason: "tool_calls" }
         return
       }
       const search = record(receipt.result), jobs = Array.isArray(search?.jobs) ? search.jobs.map(record) : []
-      const job = jobs.find(item => item?.id === expectedJobId)
-      if (!job) throw new Error("p3_successive_replan_search_evidence_missing")
+      const expectedReadId = isByokReclaim ? redactSensitiveText(expectedJobId) : expectedJobId
+      const matches = jobs.filter(item => item?.id === expectedReadId)
+      if (matches.length !== 1) throw new Error("p3_successive_replan_search_evidence_missing")
+      const targetReclaim = isByokRecoveredTarget({ enabled: ids.byokUsageRestart, mode, taskId: task.id,
+        expectedTaskId: ids.byokExpectedDublinTaskId, attempt: task.attemptCount, previousAttempt: ids.dublinAttemptBeforeRestart })
+      if (targetReclaim) say("P3_BYOK_DUBLIN_HISTORY_MATCHED")
+      let job = matches[0]
+      if (isByokReclaim) {
+        const checkInput = { ...input, limit: 9 }
+        if (!byokReclaimCheckIssued) {
+          if (!request.tools.some(tool => record(tool)?.name === "jobs.search")) throw new Error("p3_byok_reclaim_search_missing")
+          byokReclaimCheckIssued = true
+          if (targetReclaim) say("P3_BYOK_DUBLIN_RECHECK_REQUESTED")
+          yield toolCall("p3-byok-reclaim-check:" + task.id, "jobs.search", checkInput)
+          yield { type: "completed", finishReason: "tool_calls" }; return
+        }
+        const check = latestToolResultForExactToolInput(request, "jobs.search", checkInput)
+        const current = record(check?.result), currentJobs = Array.isArray(current?.jobs) ? current.jobs.map(record) : []
+        const currentMatches = currentJobs.filter(item => item?.id === expectedJobId && item.source === job.source)
+        if (currentMatches.length !== 1) throw new Error("p3_byok_reclaim_search_result_missing")
+        job = currentMatches[0]
+      }
       if (location === "Seattle" || location === "Dublin") {
         successiveHeldChildren.add(task.id)
         if (location === "Seattle") successiveSeattleSearchHeld = true
@@ -2090,17 +2167,84 @@ async function successiveChildModel({ task }) {
     },
   }
 }
+let byokDublinTaskId
+function byokSuccessiveAuthorizer() {
+  if (ids.byokUsageRestart !== true) return async () => noReservationUsageAuthorization()
+  const endpointUrl = process.env.P3_BYOK_USAGE_ENDPOINT, secret = process.env.P3_BYOK_USAGE_SECRET
+  let endpoint
+  try { endpoint = new URL(endpointUrl) } catch { throw new Error("p3_byok_usage_endpoint_invalid") }
+  if (endpoint.protocol !== "http:" || endpoint.hostname !== "127.0.0.1" || !endpoint.port
+    || endpoint.pathname !== "/api/internal/agent-runtime/usage" || endpoint.search || endpoint.hash
+    || endpoint.username || endpoint.password || !secret) throw new Error("p3_byok_usage_config_invalid")
+  return createWorkerUsageAuthorizer({ endpointUrl, secret })
+}
+function byokSuccessiveRouting(adapter) {
+  const config = { provider: "fixture", model: "fixture-model", credentialSource: "user", apiKey: "fixture-byok-server-only" }
+  return createCanonicalAgentModelRouting({
+    async loadAgentRoute(userId) {
+      if (userId !== ids.userId) throw new Error("p3_byok_owner_mismatch")
+      return { source: "agent", config }
+    },
+    async loadAutoApplyRoute() { throw new Error("p3_byok_scheduled_route_forbidden") },
+    createRuntime({ primary, fallbacks, allowEnvironmentFallbacks }) {
+      if (primary.provider !== config.provider || primary.model !== config.model || primary.credentialSource !== "user"
+        || primary.apiKey !== config.apiKey || fallbacks.length !== 0 || allowEnvironmentFallbacks !== false) throw new Error("p3_byok_bound_route_mismatch")
+      return { adapter: { ...adapter, async *stream(request) {
+        for await (const event of adapter.stream(request)) {
+          if (event.type === "completed") yield { type: "usage", inputTokens: 10, outputTokens: 5, estimatedCostUsd: 0.001 }
+          yield event
+        }
+      } }, registry: {}, candidates: [] }
+    },
+  })
+}
 function startSuccessiveReplanRuntime(ownerId, resume, calls) {
   let initialWaitIssued = false, dublinPlanIssued = false, seattleRetirementIssued = false
   let dublinStartedObserved = false, dublinRefreshIssued = false, dublinGraphRefreshVerified = false
   let firstRetirementWaitIssued = false, berlinInspectionIssued = false, berlinPlanIssued = false
   let berlinRefreshIssued = false, dublinRetirementIssued = false, finalWaitIssued = false, finalListIssued = false
-  let dublinReclaimAttempt
+  let dublinReclaimAttempt, rootBoundaryReached = false
   return createCanonicalTurnRuntime(pool, {
     workerId: ownerId, productionFlags: flags(), taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
-    taskGraphTemplates: TASK_GRAPH_TEMPLATES, authorizeUsage: async () => noReservationUsageAuthorization(),
-    modelRuntimeFactory() {
-      return { adapter: {
+    ...(ids.byokUsageRestart === true && !resume ? { turnEngineStoreFactory(runtimePool, terminalGuard) {
+      const store = createPgTurnEngineStore(runtimePool, terminalGuard)
+      return { ...store, async startStep(input) {
+        if (!rootBoundaryReached && input.owner.kind === "turn" && input.owner.turnId === ids.turnId) {
+          const rootTaskId = await waitForSuccessiveRootId()
+          const proof = await pool.query(`SELECT call."id" FROM "agent_items" call
+            JOIN "agent_items" result ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId"
+              AND result."taskId" = call."taskId" AND result."stepId" = call."stepId"
+              AND result."type" = 'tool_result' AND result."status" = 'completed'
+              AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+            JOIN "agent_steps" step ON step."id" = call."stepId" AND step."sessionId" = call."sessionId"
+              AND step."turnId" = call."turnId" AND step."taskId" = call."taskId" AND step."status" = 'completed'
+            JOIN "agent_turns" turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId"
+            JOIN "agent_sessions" session ON session."id" = turn."sessionId"
+            WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $3
+              AND call."type" = 'tool_call' AND call."status" = 'completed'
+              AND call."content"->>'toolName' = 'agent.list' AND call."content"->>'toolCallId' = $4
+              AND turn."userId" = $5 AND session."userId" = $5 AND turn."rootTaskId" = $3 LIMIT 2`,
+          [ids.sessionId, ids.turnId, rootTaskId, calls.berlinInspect, ids.userId])
+          if (proof.rows.length > 1) throw new Error("p3_byok_root_boundary_ambiguous")
+          if (proof.rows.length === 1) {
+            await requireSuccessiveRootLeaseMatchesProcess(rootTaskId)
+            rootBoundaryReached = true
+            say("P3_BYOK_ROOT_SETTLED_BOUNDARY")
+            let timeout
+            try {
+              await Promise.race([waitForCommand("continue-byok-root"), new Promise((_, reject) => {
+                timeout = setTimeout(() => reject(new Error("p3_byok_root_boundary_timeout")), 60_000)
+                timeout.unref()
+              })])
+            } finally { clearTimeout(timeout) }
+          }
+        }
+        return store.startStep(input)
+      } }
+    } } : {}),
+    taskGraphTemplates: TASK_GRAPH_TEMPLATES, authorizeUsage: byokSuccessiveAuthorizer(),
+    modelRuntimeFactory(input) {
+      const synthetic = { adapter: {
         id: resume ? "p3-1248-successive-resume-model" : "p3-1248-successive-first-model", profile: modelProfile(),
         async *stream(request) {
           const facts = successiveRequestFacts(request), graph = facts.graph, nodes = facts.nodes
@@ -2358,6 +2502,9 @@ function startSuccessiveReplanRuntime(ownerId, resume, calls) {
           throw new Error("p3_successive_replan_resume_state_invalid")
         },
       }, registry: {}, candidates: [] }
+      return ids.byokUsageRestart === true
+        ? byokSuccessiveRouting(synthetic.adapter).createRootRuntime({ userId: input.userId, state: input.state })
+        : synthetic
     },
   })
 }
@@ -2404,9 +2551,31 @@ async function runSuccessiveReplanWorker(resume) {
     }
     return executeTurn(input)
   }
+  const byokStore = ids.byokUsageRestart === true ? createPgTurnEngineStore(pool) : undefined
+  let byokDublinSteps = 0
   const childExecutor = createProductionChildExecutor({
-    pool, authorizeUsage: async () => noReservationUsageAuthorization(),
-    modelRuntimeFactory: successiveChildModel,
+    pool, authorizeUsage: byokSuccessiveAuthorizer(),
+    ...(byokStore ? { turnStore: { ...byokStore, async startStep(input) {
+      if (input.owner.kind === "task" && input.owner.taskId === byokDublinTaskId
+        && input.attempt === (resume ? ids.dublinAttemptBeforeRestart + 1 : 1) && ++byokDublinSteps === 2) {
+        if (resume) say("P3_BYOK_CHILD_RECLAIM_SETTLED")
+        else {
+          say("P3_BYOK_CHILD_SETTLED_BOUNDARY")
+          let timeout
+          try {
+            await Promise.race([waitForCommand("continue-byok-child"), new Promise((_, reject) => {
+              timeout = setTimeout(() => reject(new Error("p3_byok_child_boundary_timeout")), 60_000)
+              timeout.unref()
+            })])
+          } finally { clearTimeout(timeout) }
+        }
+      }
+      return byokStore.startStep(input)
+    } } } : {}),
+    modelRuntimeFactory: async input => {
+      const adapter = await successiveChildModel(input)
+      return ids.byokUsageRestart === true ? byokSuccessiveRouting(adapter).createChildAdapter(input) : adapter
+    },
   })
   const { createProductionWorkerBootstrap } = await import("../../queue/production-bootstrap.ts")
   bootstrap = await createProductionWorkerBootstrap({
@@ -3112,12 +3281,14 @@ try {
   }
   else throw new Error("p3_unknown_process_restart_mode")
 } catch (error) {
-  process.stderr.write((error instanceof Error ? error.stack ?? error.message : String(error)) + "\n"); process.exitCode = 1
+  if (ids.byokUsageRestart === true) say("P3_BYOK_WORKER_FAILED")
+  else process.stderr.write((error instanceof Error ? error.stack ?? error.message : String(error)) + "\n")
+  process.exitCode = 1
   process.stdin.off("data", onStdinData); process.stdin.pause(); process.stdin.destroy()
 } finally {
-  try { if (selectedJobWorker) await selectedJobWorker.close() } catch (error) { process.stderr.write("p3_selected_job_worker_close_failed:" + String(error) + "\n"); process.exitCode = 1 }
-  try { if (bootstrap) await bootstrap.close() } catch (error) { process.stderr.write("p3_bootstrap_close_failed:" + String(error) + "\n"); process.exitCode = 1 }
-  try { await pool.end() } catch (error) { process.stderr.write("p3_pool_end_failed:" + String(error) + "\n"); process.exitCode = 1 }
+  try { if (selectedJobWorker) await selectedJobWorker.close() } catch (error) { if (ids.byokUsageRestart === true) say("P3_BYOK_WORKER_CLEANUP_FAILED"); else process.stderr.write("p3_selected_job_worker_close_failed:" + String(error) + "\n"); process.exitCode = 1 }
+  try { if (bootstrap) await bootstrap.close() } catch (error) { if (ids.byokUsageRestart === true) say("P3_BYOK_WORKER_CLEANUP_FAILED"); else process.stderr.write("p3_bootstrap_close_failed:" + String(error) + "\n"); process.exitCode = 1 }
+  try { await pool.end() } catch (error) { if (ids.byokUsageRestart === true) say("P3_BYOK_WORKER_CLEANUP_FAILED"); else process.stderr.write("p3_pool_end_failed:" + String(error) + "\n"); process.exitCode = 1 }
   try { if (sharedRedisModule) await sharedRedisModule.closeSharedRedisConnections() }
-  catch (error) { process.stderr.write("p3_redis_close_failed:" + String(error) + "\n"); process.exitCode = 1 }
+  catch (error) { if (ids.byokUsageRestart === true) say("P3_BYOK_WORKER_CLEANUP_FAILED"); else process.stderr.write("p3_redis_close_failed:" + String(error) + "\n"); process.exitCode = 1 }
 }
