@@ -24811,13 +24811,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           })
       },
     })
+    const diagnoseFirstRepair = scoutMode === "retain" || scoutMode === "rebuild-findings-only"
     let firstRepairExecution: RecordValue | null = null
     const finish = async (key: RepairContinuationChildKey) => {
       const taskId = requiredTaskId(key), ownerId = value.ownerId + "-" + key
       const leased = await store.claim({ taskId, sessionId: value.sessionId, ownerId, policy: defaultSubagentPolicy(), now: new Date() })
       if (!leased?.leaseExpiresAt) throw new Error("Coverage witness child did not acquire its scoped lease")
       const result = await childExecutor({ lease: { ...leased, ownerId, leaseExpiresAt: leased.leaseExpiresAt, signal: new AbortController().signal } })
-      if (scoutMode === "rebuild-findings-only" && key === "analysis-repair") {
+      if (diagnoseFirstRepair && key === "analysis-repair") {
         const { ordinal: _ordinal, ...diagnostic } = repairChildOutcomeDiagnostic("analyst", result, 0)
         firstRepairExecution = diagnostic
       }
@@ -24927,7 +24928,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(deltaAdmission).toMatchObject({ cursor: started.sequence, inputIds: [] })
       expect(deltaAdmission.ordinal).toBeGreaterThan(initialAdmission.ordinal)
       const firstRepairStatus = await finish("analysis-repair")
-      if (scoutMode === "rebuild-findings-only" && firstRepairStatus !== "completed") {
+      if (diagnoseFirstRepair && firstRepairStatus !== "completed") {
         try {
           const durable = await withinIntegrationDeadline(readFirstCoverageRepairFailure(database, {
             ...value, rootTaskId: rootId, taskId: requiredTaskId("analysis-repair"), targetTaskId: requiredTaskId("analysis"),
