@@ -5629,7 +5629,8 @@ async function removeExactFixtureQueueJob(
   redisConnection: FixtureRedisConnection,
   proof: Readonly<{ allWorkersExited: boolean; exactSigkillOwner: boolean;
     sigkillChildren?: readonly ProcessFixtureChild[]; lockWait?: FixtureLockWait;
-    strictHistoricalSubagentOwner?: Readonly<{ sessionId: string; turnId: string }> }>,
+    strictHistoricalSubagentOwner?: Readonly<{ sessionId: string; turnId: string }>;
+    onHistoricalProofFailure?: (identity: FixtureQueueJobIdentity, state: string, jobData: unknown) => void }>,
 ): Promise<"absent" | "removed"> {
   const identity = parseFixtureQueueJobIdentity(rawIdentity)
   if (!identity || queue.name !== identity.queueName) throw new Error("Fixture queue job identity is unrecognized")
@@ -5655,6 +5656,7 @@ async function removeExactFixtureQueueJob(
   const requiresExactHistoricalSubagentProof = historicalSubagent
     && (recordedHistoricalSubagentKill || strictHistoricalSubagentOwner || exactHistoricalSubagentProof)
   if (requiresExactHistoricalSubagentProof && !exactHistoricalSubagentProof) {
+    try { proof.onHistoricalProofFailure?.(identity, state, job.data) } catch { /* Diagnostics never replace the cleanup error. */ }
     throw new Error(state === "active"
       ? "Active fixture subagent job lacks exact historical SIGKILL proof"
       : "Historical fixture subagent job lacks exact SIGKILL proof")
@@ -5663,6 +5665,7 @@ async function removeExactFixtureQueueJob(
     if (identity.kind === "turn") {
       if (!proof.exactSigkillOwner) throw new Error("Active fixture job has no exact exited SIGKILL owner proof")
     } else if (identity.currentGeneration || !exactHistoricalSubagentProof) {
+      try { proof.onHistoricalProofFailure?.(identity, state, job.data) } catch { /* Diagnostics never replace the cleanup error. */ }
       throw new Error("Active fixture subagent job lacks exact historical SIGKILL proof")
     }
   }
@@ -5759,6 +5762,83 @@ function fixtureProcessScopeMatchesIdentity(scope: FixtureProcessScope, identity
   if (scope.sessionId !== identity.sessionId || scope.turnId !== identity.turnId) return false
   return identity.kind === "turn"
     || scope.selectedQueueName === identity.queueName && scope.selectedTaskIds?.includes(identity.taskId) === true
+}
+
+function historicalProofFailureDiagnostic(
+  identity: FixtureQueueJobIdentity, state: string, jobData: unknown,
+  owners: { old: Fixture; byok: Fixture }, children: readonly ProcessFixtureChild[],
+  strictOwner?: Readonly<{ sessionId: string; turnId: string }>, allWorkersExited = false,
+): RecordValue {
+  const allowedStates = new Set(["active", "completed", "failed", "waiting", "delayed", "paused", "waiting-children", "prioritized"])
+  const scope = (owner: Fixture) => owner.sessionId === identity.sessionId && owner.turnId === identity.turnId
+  const payload = parseSubagentJobPayload(jobData)
+  const scoped = children.filter(child => child.fixtureScopes?.some(item =>
+    item.sessionId === identity.sessionId && item.turnId === identity.turnId))
+  const candidates: RecordValue[] = []
+  let truncated = false
+  for (const child of scoped) {
+    const proofs = child.sigkillSubagentProofs?.length ? child.sigkillSubagentProofs : [null]
+    for (const item of proofs) {
+      if (candidates.length === 4) { truncated = true; break }
+      candidates.push({
+      exitedSigkill: processFixtureExited(child) && child.signalCode === "SIGKILL" && child.terminationSignal === "SIGKILL",
+      eligible: child.historicalSubagentCleanupEligible === true,
+      taskScopeMatches: child.fixtureScopes?.some(value => fixtureProcessScopeMatchesIdentity(value, identity)) === true,
+      recordedKey: child.staleBullJobKeys?.has(fixtureJobIdentityKey(identity.queueName, identity.jobId)) === true,
+      proofKeyMatches: item !== null && item.queueName === identity.queueName && item.jobId === identity.jobId,
+      proofUserMatches: identity.kind === "subagent" && item !== null && item.userId === identity.userId,
+      proofSessionMatches: item !== null && item.sessionId === identity.sessionId,
+      proofTurnMatches: item !== null && item.turnId === identity.turnId,
+      proofTaskMatches: identity.kind === "subagent" && item !== null && item.taskId === identity.taskId,
+      proofRootMatches: identity.kind === "subagent" && item !== null && item.rootTaskId === identity.rootTaskId,
+      proofGenerationMatches: item !== null && item.generation === identity.generation,
+      attemptMatches: item !== null && item.attemptCount === item.generation + 1,
+      payloadLineageMatches: item !== null && payload !== null && payload.taskId === item.taskId
+        && payload.sessionId === item.sessionId && payload.rootTaskId === item.rootTaskId,
+      payloadOwnerMatches: item !== null && payload !== null && payload.ownerId === item.ownerId,
+      })
+    }
+    if (truncated) break
+  }
+  return { scope: scope(owners.old) ? "old" : scope(owners.byok) ? "byok" : "other",
+    state: allowedStates.has(state) ? state : "other", generationClass: identity.currentGeneration ? "current" : "historical", allWorkersExited,
+    strictScope: strictOwner?.sessionId === identity.sessionId && strictOwner.turnId === identity.turnId,
+    recordedKeyAnywhere: children.some(child => child.staleBullJobKeys?.has(fixtureJobIdentityKey(identity.queueName, identity.jobId)) === true),
+    candidateCount: candidates.length, truncated, candidates }
+}
+
+type ByokCheckpoint = "setup" | "a_root_marker" | "a_child_boundary" | "a_usage_cut_verified" | "waiting_a_exit" | "a_exited" | "waiting_lease_expiry"
+  | "leases_expired" | "b_spawned" | "b_context_marker" | "b_lease_verified" | "b_plan" | "b_child_boundary" | "b_refresh"
+  | "b_interrupt" | "b_final" | "checking_ledger" | "ledger_verified"
+type ByokOperation = "authorize" | "start" | "settle"
+type ByokOwnerKind = "turn" | "task" | "unknown"
+function createByokRecoveryDiagnostic() {
+  let checkpoint: ByokCheckpoint = "setup"
+  let worker: ProcessFixtureChild | undefined
+  let bSpawned = false
+  const handlerFailed = { a: false, b: false }
+  const operations: Record<string, { received: boolean; routeOk: boolean; routeRejected: boolean; routeFailed: boolean;
+    routeAcceptedSuccess: boolean; routeAcceptedError: boolean }> = {}
+  const keys = ["turn_authorize", "turn_start", "turn_settle", "task_authorize", "task_start", "task_settle",
+    "unknown_authorize", "unknown_start", "unknown_settle"] as const
+  for (const cohort of ["a", "b"]) for (const key of keys) operations[`${cohort}_${key}`] = { received: false,
+    routeOk: false, routeRejected: false, routeFailed: false, routeAcceptedSuccess: false, routeAcceptedError: false }
+  return {
+    mark(next: ByokCheckpoint, child?: ProcessFixtureChild) {
+      checkpoint = next
+      if (next === "b_spawned") { bSpawned = true; worker = child }
+    },
+    noteHandlerFailure() { handlerFailed[bSpawned ? "b" : "a"] = true },
+    note(kind: ByokOwnerKind, operation: ByokOperation, status: "received" | "routeOk" | "routeRejected" | "routeFailed" | "routeAcceptedSuccess" | "routeAcceptedError") {
+      const key = `${bSpawned ? "b" : "a"}_${kind}_${operation}`
+      if (Object.hasOwn(operations, key)) operations[key]![status] = true
+    },
+    snapshot() {
+      const workerState = !bSpawned ? "not_spawned" : !worker || worker.pid === undefined ? "unavailable"
+        : worker.exitCode === null && worker.signalCode === null ? "exit_not_observed" : "exited"
+      return { checkpoint, worker: workerState, handlerFailed, operations }
+    },
+  }
 }
 
 function fixtureQueueCleanupOwnershipDiagnostic(input: {
@@ -9831,6 +9911,67 @@ describe("TaskGraph exact fixture queue cleanup", () => {
     return child
   }
 
+  it("projects bounded historical proof fields without exposing fixture identities", () => {
+    const child = killedSubagentChild(historicalSubagentIdentity)
+    child.historicalSubagentCleanupEligible = false
+    const data = { taskId: historicalSubagentIdentity.taskId, sessionId: historicalSubagentIdentity.sessionId,
+      rootTaskId: historicalSubagentIdentity.rootTaskId, ownerId: "crash-child-owner" }
+    const old = { ...fixture(), sessionId: historicalSubagentIdentity.sessionId, turnId: historicalSubagentIdentity.turnId }
+    const diagnostic = historicalProofFailureDiagnostic(historicalSubagentIdentity, "waiting", data,
+      { old, byok: fixture() }, [child, child, child, child, child])
+    expect(diagnostic).toMatchObject({ scope: "old", state: "waiting", candidateCount: 4, truncated: true })
+    expect(diagnostic.candidates).toEqual(Array(4).fill(expect.objectContaining({ exitedSigkill: true, eligible: false,
+      proofKeyMatches: true, proofUserMatches: true, proofSessionMatches: true, proofTurnMatches: true,
+      proofTaskMatches: true, proofRootMatches: true, proofGenerationMatches: true,
+      attemptMatches: true, payloadLineageMatches: true, payloadOwnerMatches: true })))
+    const encoded = JSON.stringify(diagnostic)
+    for (const raw of [historicalSubagentIdentity.userId, historicalSubagentIdentity.sessionId,
+      historicalSubagentIdentity.taskId, "crash-child-owner"]) expect(encoded.includes(raw)).toBe(false)
+    expect(historicalProofFailureDiagnostic(historicalSubagentIdentity, "private-state", data,
+      { old: fixture(), byok: old }, []).state).toBe("other")
+  })
+
+  it("does not replace the strict proof failure when diagnostics fail", async () => {
+    const job: FixtureCleanupJob = { id: historicalSubagentIdentity.jobId, name: "subagent",
+      data: { taskId: historicalSubagentIdentity.taskId, sessionId: historicalSubagentIdentity.sessionId,
+        rootTaskId: historicalSubagentIdentity.rootTaskId, ownerId: "crash-child-owner" },
+      getState: vi.fn(async () => "waiting"), remove: vi.fn(async () => undefined) }
+    const { queue, redis } = subagentCleanupFixture(job)
+    await expect(removeExactFixtureQueueJob(historicalSubagentIdentity, queue, redis, {
+      allWorkersExited: true, exactSigkillOwner: false,
+      strictHistoricalSubagentOwner: { sessionId: historicalSubagentIdentity.sessionId, turnId: historicalSubagentIdentity.turnId },
+      onHistoricalProofFailure: () => { throw new Error("private-diagnostic-error") },
+    })).rejects.toThrow("Historical fixture subagent job lacks exact SIGKILL proof")
+    expect(job.remove).not.toHaveBeenCalled()
+    expect(redis.del).not.toHaveBeenCalled()
+  })
+
+  it("keeps independent proof candidates separate and rejects malformed payloads in the projection", () => {
+    const childWithoutExit = killedSubagentChild(historicalSubagentIdentity, "crash-child-owner", null)
+    const childWithoutEligibility = killedSubagentChild(historicalSubagentIdentity)
+    childWithoutEligibility.historicalSubagentCleanupEligible = false
+    const byok = { ...fixture(), sessionId: historicalSubagentIdentity.sessionId, turnId: historicalSubagentIdentity.turnId }
+    const diagnostic = historicalProofFailureDiagnostic(historicalSubagentIdentity, "completed", { ownerId: "private-value" },
+      { old: fixture(), byok }, [childWithoutExit, childWithoutEligibility], byok, true)
+    expect(diagnostic).toMatchObject({ scope: "byok", state: "completed", allWorkersExited: true,
+      strictScope: true, recordedKeyAnywhere: true, candidateCount: 2, truncated: false })
+    expect(diagnostic.candidates).toEqual([
+      expect.objectContaining({ exitedSigkill: false, eligible: true, payloadLineageMatches: false, payloadOwnerMatches: false }),
+      expect.objectContaining({ exitedSigkill: true, eligible: false, payloadLineageMatches: false, payloadOwnerMatches: false }),
+    ])
+    expect(JSON.stringify(diagnostic)).not.toContain("private-value")
+  })
+
+  it("reports a proof's own valid attempt separately from a foreign generation", () => {
+    const child = killedSubagentChild(historicalSubagentIdentity)
+    child.sigkillSubagentProofs = child.sigkillSubagentProofs!.map(item => ({
+      ...item, generation: item.generation + 1, attemptCount: item.attemptCount + 1,
+    }))
+    const diagnostic = historicalProofFailureDiagnostic(historicalSubagentIdentity, "waiting", {},
+      { old: fixture(), byok: fixture() }, [child])
+    expect(diagnostic.candidates).toEqual([expect.objectContaining({ proofGenerationMatches: false, attemptMatches: true })])
+  })
+
   it("removes only an exact owned active job after its SIGKILL worker exited", async () => {
     const calls: string[] = []
     const job: FixtureCleanupJob = {
@@ -10384,6 +10525,26 @@ describe("TaskGraph exact fixture queue cleanup", () => {
   })
 })
 
+describe("BYOK recovery diagnostic projection", () => {
+  it("reports only B-stage booleans and fixed process state", () => {
+    const diagnostic = createByokRecoveryDiagnostic()
+    diagnostic.note("turn", "authorize", "routeOk")
+    diagnostic.mark("a_usage_cut_verified")
+    expect(diagnostic.snapshot()).toMatchObject({ checkpoint: "a_usage_cut_verified", worker: "not_spawned",
+      operations: { a_turn_authorize: { routeOk: true }, b_turn_authorize: { routeOk: false } } })
+    diagnostic.mark("b_spawned", { pid: 123, exitCode: null, signalCode: null } as ProcessFixtureChild)
+    diagnostic.note("turn", "authorize", "received")
+    diagnostic.note("turn", "authorize", "routeOk")
+    diagnostic.note("unknown", "authorize", "received")
+    diagnostic.note("unknown", "start", "routeRejected")
+    diagnostic.note("unknown", "settle", "routeFailed")
+    expect(diagnostic.snapshot()).toMatchObject({ checkpoint: "b_spawned", worker: "exit_not_observed",
+      operations: { b_turn_authorize: { received: true, routeOk: true }, b_unknown_authorize: { received: true },
+        b_unknown_start: { routeRejected: true }, b_unknown_settle: { routeFailed: true } } })
+    expect(JSON.stringify(diagnostic.snapshot())).not.toContain("123")
+  })
+})
+
 describe("TaskGraph restart fixture service boundary", () => {
   it("fails rather than skipping when required disposable PostgreSQL or Redis is missing", () => {
     const error = "TaskGraph resume integration requires disposable PostgreSQL and Redis when services are required"
@@ -10821,6 +10982,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           if (!queue || !readyQueues.has(identity.queueName)) throw new Error("Exact fixture queue is unavailable")
           const staleLockWorkerExited = [...fixtureProcessChildren].some(child =>
             processFixtureProvesExactSigkill(child, identity))
+          const strictOwner = identity.sessionId === byokReplanProcessOwner.sessionId
+            ? { sessionId: byokReplanProcessOwner.sessionId, turnId: byokReplanProcessOwner.turnId }
+            : { sessionId: successiveReplanProcessOwner.sessionId, turnId: successiveReplanProcessOwner.turnId }
           try {
             await removeExactFixtureQueueJob(identity, {
               name: queue.name,
@@ -10829,10 +10993,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             }, redis!, {
               allWorkersExited: allFixtureWorkersExited,
               exactSigkillOwner: identity.kind === "turn" && staleLockWorkerExited,
-              strictHistoricalSubagentOwner: identity.sessionId === byokReplanProcessOwner.sessionId
-                ? { sessionId: byokReplanProcessOwner.sessionId, turnId: byokReplanProcessOwner.turnId }
-                : { sessionId: successiveReplanProcessOwner.sessionId, turnId: successiveReplanProcessOwner.turnId },
+              strictHistoricalSubagentOwner: strictOwner,
               sigkillChildren: [...fixtureProcessChildren],
+              onHistoricalProofFailure: (failedIdentity, state, data) => {
+                try {
+                  const diagnostic = historicalProofFailureDiagnostic(failedIdentity, state, data,
+                    { old: successiveReplanProcessOwner, byok: byokReplanProcessOwner }, [...fixtureProcessChildren], strictOwner, allFixtureWorkersExited)
+                  cleanupFailures.push("fixture historical proof diagnostic " + JSON.stringify(diagnostic))
+                } catch { cleanupFailures.push("fixture historical proof diagnostic unavailable") }
+              },
             })
           } catch (error: unknown) {
           if (error instanceof Error && error.message === "Active fixture job has no exact exited SIGKILL owner proof") {
@@ -19895,9 +20064,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
 
   async function runSuccessiveReplanProcess(value: Fixture, byok?: {
     endpointUrl: string; secret: string
+    checkpoint(name: ByokCheckpoint, worker?: ProcessFixtureChild): void
+    beforeCleanup(): void
+    cleanupFailure(): void
     atCut(input: { rootTaskId: string; childTaskId: string; childAttempt: number; rootLeaseVersion: number }): Promise<void>
     afterRecovery(input: { rootTaskId: string; childTaskId: string; childAttempt: number; rootLeaseVersion: number }): Promise<void>
   }) {
+    const markByok = (name: ByokCheckpoint, worker?: ProcessFixtureChild) => {
+      try { byok?.checkpoint(name, worker) } catch { /* Diagnostics do not change the witness. */ }
+    }
     const [{ TURN_QUEUE_NAME }, subagentQueue, turnDispatch] = await Promise.all([
       import("../turns/turn-queue.js"), import("../../queue/subagent-queue.js"), import("../turns/recovery-scanner.js"),
     ])
@@ -19954,6 +20129,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let acceptedBerlin: AcceptedLocationSteer | undefined
     let dublinAttemptBeforeRestart = 0
     let killedDublinDispatch: FixtureQueueJobIdentity | undefined
+    let witnessExecutionFailed = false
     const assertMarker = (line: string, prefix: string, fields: RecordValue) => {
       let parsed: RecordValue | null = null
       try { parsed = record(JSON.parse(line.slice(prefix.length)) as unknown) } catch { /* marker remains invalid */ }
@@ -20589,6 +20765,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       if (!byok) assertMarker(crashCut, "P3_SUCCESSIVE_REPLAN_CRASH_CUT ", { inspectResultValid: true, steerConsumed: true,
         unresolvedSteeringCuePresent: true, berlinScopePresent: true, priorRetirementPresent: true, acceptedBerlinPlanCount: 0,
         rootLeaseMatchesProcess: true })
+      else markByok("a_root_marker")
       const dublinClaimedBeforeModel = await waitForProcessLine(firstWorker,
         "P3_SUCCESSIVE_REPLAN_CHILD_CLAIMED_BEFORE_MODEL ", 60_000)
       assertMarker(dublinClaimedBeforeModel, "P3_SUCCESSIVE_REPLAN_CHILD_CLAIMED_BEFORE_MODEL ", {
@@ -20643,6 +20820,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         if (settled.rows.length !== 1 || settled.rows[0]!.root < 1 || settled.rows[0]!.child < 1) {
           throw new Error("byok_settled_owned_steps_unproved")
         }
+        markByok("a_child_boundary")
       }
       const dublinDispatchRows = await readDublinDispatch()
       const dublinDispatch = dublinDispatchRows.rows[0]
@@ -20681,6 +20859,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       }
       await byok?.atCut({ rootTaskId, childTaskId: dublinTaskId, childAttempt: dublinAtCrash.attemptCount,
         rootLeaseVersion: turnAtCut.leaseVersion })
+      markByok("a_usage_cut_verified")
       const berlinInput = await pool!.query<{ status: string; acceptedSequence: string; consumedByStepId: string | null;
         stepStatus: string | null; stepTaskId: string | null; inputThroughSequence: string | bigint | null }>(
         `SELECT input."status", input."acceptedSequence", input."consumedByStepId", step."status" AS "stepStatus",
@@ -20752,9 +20931,12 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         selectedQueueName: dublinDispatchIdentity.queueName, selectedTaskIds: [dublinTaskId] }]
       noteFixtureSigkillSubagentJob(firstWorker, dublinDispatchIdentity, value.userId, dublinAtCrash.attemptCount)
       noteFixtureSigkillTurnJob(firstWorker, turnQueueName!, turnDispatch.turnJobId(value.turnId, generation))
+      markByok("waiting_a_exit")
       await killProcessFixture(firstWorker)
       if (firstWorker.signalCode !== "SIGKILL") throw new Error("First Root Worker process was not killed at the exact crash cut")
+      markByok("a_exited")
       if (byok) {
+        markByok("waiting_lease_expiry")
         const deadline = Date.now() + 85_000
         let naturallyExpired = false
         while (Date.now() < deadline) {
@@ -20775,6 +20957,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           await new Promise(resolve => setTimeout(resolve, 100))
         }
         if (!naturallyExpired) throw new Error("byok_old_lease_expiry_timeout")
+        markByok("leases_expired")
       } else {
       const expiredRootLease = await pool!.query(
         `UPDATE "agent_turns" SET "leaseExpiresAt" = clock_timestamp() - INTERVAL '1 second', "updatedAt" = CURRENT_TIMESTAMP
@@ -20798,10 +20981,12 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       resumeWorker = startTaskGraphRestartWorker("resume-successive-replan", { ...fixtureInput, dublinAttemptBeforeRestart }, {
         ...workerEnv, NODE_ENV: "test", AGENT_RUNTIME_PG_TEST_RECOVERY_TRACE_TASK_ID: dublinTaskId,
       })
+      markByok("b_spawned", resumeWorker)
       const context = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_CONTEXT ", 90_000)
       assertMarker(context, "P3_SUCCESSIVE_REPLAN_CONTEXT ",
         { unresolvedSteeringCuePresent: true, berlinScopePresent: true, priorRetirementPresent: true, planToolAvailable: true,
           rootLeaseMatchesProcess: true })
+      markByok("b_context_marker")
       const resumedTurn = await currentTurn()
       if (resumeWorker.pid === firstWorker.pid || resumedTurn.status !== "in_progress"
         || !resumedTurn.leaseOwnerId || !(resumedTurn.leaseExpiresAt instanceof Date)
@@ -20809,6 +20994,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         || resumedTurn.leaseVersion <= turnAtCut.leaseVersion) {
         throw new Error("Replacement Root Worker did not acquire a distinct newer lease")
       }
+      markByok("b_lease_verified")
       const planAccepted = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_PLAN_ACCEPTED ", 90_000)
       assertMarker(planAccepted, "P3_SUCCESSIVE_REPLAN_PLAN_ACCEPTED ",
         { accepted: true, berlinNodePresent: true, acceptedPlanCount: 1, rootLeaseMatchesProcess: true })
@@ -20816,7 +21002,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       if (berlinPlanCalls.length !== 1 || !await readPlanResultStatus(berlinPlanCalls[0]!.toolCallId)) {
         throw new Error("Replacement Worker did not persist exactly one accepted Berlin plan")
       }
-      if (byok) await waitForProcessLine(resumeWorker, "P3_BYOK_CHILD_RECLAIM_SETTLED", 90_000)
+      markByok("b_plan")
+      if (byok) { await waitForProcessLine(resumeWorker, "P3_BYOK_CHILD_RECLAIM_SETTLED", 90_000); markByok("b_child_boundary") }
       berlinTaskId = (await graphNodes()).find(node => node.key === "scout-berlin-final")?.taskId ?? ""
       if (!berlinTaskId) throw new Error("Replacement Worker omitted its Berlin Scout task identity")
       const berlinRefresh = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_BERLIN_REFRESHED ", 90_000)
@@ -20824,6 +21011,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         listResultPresent: true, dublinSearchHeld: true, dublinRunning: true, berlinVerified: true,
         graphRevisionMatches: true, graphRevisionAdvanced: true,
       })
+      markByok("b_refresh")
       let dublinInterrupt: string
       try {
         dublinInterrupt = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_DUBLIN_INTERRUPT_REQUESTED ", 90_000)
@@ -20843,6 +21031,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       assertMarker(dublinInterrupt, dublinInterruptPrefix, {
         interruptRequestAccepted: true, liveLeaseBound, workerAcknowledged, rootLeaseMatchesProcess: true,
       })
+      markByok("b_interrupt")
       if (workerAcknowledged) {
         expect(await readRetirement(dublinTaskId, "scout-dublin-replacement")).toBe(true)
       }
@@ -20850,6 +21039,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const finalMarker = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_FINAL ", 90_000)
       assertMarker(finalMarker, "P3_SUCCESSIVE_REPLAN_FINAL ",
         { turnCompleted: true })
+      markByok("b_final")
       const finalWaitResult = await pool!.query<{ callStatus: string; resultStatus: string | null; output: unknown }>(
         `SELECT call."status" AS "callStatus", result."status" AS "resultStatus", result."content"->'output' AS "output"
            FROM "agent_items" AS call
@@ -21047,21 +21237,33 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         throw new Error("Final Root history duplicated a plan/retirement or admitted a non-orchestration tool")
       }
       firstWorker.historicalSubagentCleanupEligible = true
+      markByok("checking_ledger")
       await byok?.afterRecovery({ rootTaskId, childTaskId: dublinTaskId, childAttempt: dublinAttemptBeforeRestart,
         rootLeaseVersion: turnAtCut.leaseVersion })
+      markByok("ledger_verified")
+    } catch (error) {
+      witnessExecutionFailed = true
+      throw error
     } finally {
+      try { byok?.beforeCleanup() } catch { /* Diagnostics do not change cleanup. */ }
       if (firstWorker) await killProcessFixture(firstWorker).catch(() => undefined)
       if (resumeWorker) await stopProcessFixture(resumeWorker).catch(() => undefined)
       const historicalDublinForCleanup = killedDublinDispatch
-      if (historicalDublinForCleanup && redis) {
-        const relatedWorkers = [...fixtureProcessChildren].filter(child => child.fixtureScopes?.some(scope =>
-          scope.sessionId === historicalDublinForCleanup.sessionId && scope.turnId === historicalDublinForCleanup.turnId))
-        if (relatedWorkers.length === 0 || relatedWorkers.some(child => !processFixtureExited(child))) {
-          throw new Error("Restart fixture workers were not proven exited before exact child lock release")
+      try {
+        if (historicalDublinForCleanup && redis) {
+          const relatedWorkers = [...fixtureProcessChildren].filter(child => child.fixtureScopes?.some(scope =>
+            scope.sessionId === historicalDublinForCleanup.sessionId && scope.turnId === historicalDublinForCleanup.turnId))
+          if (relatedWorkers.length === 0 || relatedWorkers.some(child => !processFixtureExited(child))) {
+            throw new Error("Restart fixture workers were not proven exited before exact child lock release")
+          }
+          await waitForFixtureQueueLockRelease(redis,
+            "bull:" + historicalDublinForCleanup.queueName + ":" + historicalDublinForCleanup.jobId + ":lock",
+            undefined, "historical subagent")
         }
-        await waitForFixtureQueueLockRelease(redis,
-          "bull:" + historicalDublinForCleanup.queueName + ":" + historicalDublinForCleanup.jobId + ":lock",
-          undefined, "historical subagent")
+      } catch (error) {
+        try { byok?.cleanupFailure() } catch { /* Diagnostics do not change cleanup. */ }
+        if (!byok || !witnessExecutionFailed) throw error
+        try { console.error("BYOK_EXACT_CHILD_CLEANUP_FAILED") } catch { /* Keep the original failure. */ }
       }
     }
   }
@@ -21103,7 +21305,16 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const successfulSettlements: Record<string, unknown>[] = []
     const authorizedUnreserved = new Set<string>()
     const startedUnreserved = new Set<string>()
+    const recoveryDiagnostic = createByokRecoveryDiagnostic()
+    let beforeCleanupDiagnostic: ReturnType<typeof recoveryDiagnostic.snapshot> | undefined
+    let exactChildCleanupFailed = false
+    const operationOwners = new Map<string, ByokOwnerKind>()
+    const noteOperation = (kind: ByokOwnerKind, operation: ByokOperation,
+      status: "received" | "routeOk" | "routeRejected" | "routeFailed" | "routeAcceptedSuccess" | "routeAcceptedError") => {
+      try { recoveryDiagnostic.note(kind, operation, status) } catch { /* Diagnostics do not change HTTP handling. */ }
+    }
     let stage: "setup" | "before_crash" | "after_crash" | "completed" = "setup"
+    let witnessFailed = false
     try {
       const routeName = "@/app/api/internal/agent-runtime/usage/route"
       const route = await import(routeName) as { POST(request: never): Promise<Response> }
@@ -21134,6 +21345,11 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         const owner = record(input?.executionOwner) ?? (typeof input?.leaseOwnerId === "string"
           ? { kind: "turn", leaseOwnerId: input.leaseOwnerId, leaseVersion: input.leaseVersion } : null)
         const kind = owner?.kind === "turn" || owner?.kind === "task" ? owner.kind : null
+        const operation: ByokOperation | null = body?.operation === "authorize" || body?.operation === "start" || body?.operation === "settle"
+          ? body.operation : null
+        const operationKind: ByokOwnerKind = kind ?? (typeof input?.operationId === "string"
+          ? operationOwners.get(input.operationId) ?? "unknown" : "unknown")
+        if (operation) noteOperation(operationKind, operation, "received")
         let isExpectedTask = kind !== "task"
         if (kind === "task" && typeof owner?.taskId === "string" && typeof owner.rootTaskId === "string") {
           const task = await pool!.query<{ isExpected: boolean }>(`SELECT (task."goal" LIKE '%Dublin%') AS "isExpected"
@@ -21214,7 +21430,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             staleChecked.add(kind)
           }
         }
-        const response = await route.POST(request as never)
+        let response: Response
+        try { response = await route.POST(request as never) }
+        catch (error) { if (operation) noteOperation(operationKind, operation, "routeFailed"); throw error }
+        if (operation) noteOperation(operationKind, operation, response.ok ? "routeOk" : response.status >= 500 ? "routeFailed" : "routeRejected")
+        if (operation === "settle" && response.ok && (input?.status === "success" || input?.status === "error")) {
+          noteOperation(operationKind, operation, input.status === "success" ? "routeAcceptedSuccess" : "routeAcceptedError")
+        }
         if (response.ok && (body?.operation === "authorize" || body?.operation === "start")) {
           const output = record(await response.clone().json())
           const operationId = body.operation === "authorize" ? output?.operationId : input?.operationId
@@ -21223,11 +21445,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           if (body.operation === "authorize") {
             authorizedUnreserved.add(operationId)
             if (input) admittedInputs.set(operationId, structuredClone(input))
+            try { operationOwners.set(operationId, operationKind) } catch { /* Diagnostic association is optional. */ }
           }
           else startedUnreserved.add(operationId)
         }
         if (body?.operation === "settle" && response.ok && input?.status === "success") successfulSettlements.push(input)
         return response
+        } catch (error) {
+          try { recoveryDiagnostic.noteHandlerFailure() } catch { /* Keep the original route error. */ }
+          throw error
         } finally { releaseRoute() }
       })
       stage = "before_crash"
@@ -21278,6 +21504,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         return snapshots.rows[0]!
       }
       await runSuccessiveReplanProcess(value, { endpointUrl: server.endpointUrl, secret,
+        checkpoint(name, worker) { recoveryDiagnostic.mark(name, worker) },
+        beforeCleanup() { beforeCleanupDiagnostic = structuredClone(recoveryDiagnostic.snapshot()) },
+        cleanupFailure() { exactChildCleanupFailed = true },
         async atCut({ rootTaskId, childTaskId, childAttempt, rootLeaseVersion }) {
           snapshotsAtCut = await readSnapshots(rootTaskId, childTaskId)
           const result = await readSettled(rootTaskId)
@@ -21351,9 +21580,18 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       })
       stage = "completed"
     } catch {
+      witnessFailed = true
+      try { console.error("BYOK_RECOVERY_DIAGNOSTIC " + JSON.stringify({
+        timing: beforeCleanupDiagnostic ? "before_cleanup" : "setup_or_cleanup", state: beforeCleanupDiagnostic ?? recoveryDiagnostic.snapshot(),
+        exactChildCleanupFailed,
+      })) }
+      catch { try { console.error("BYOK_RECOVERY_DIAGNOSTIC_UNAVAILABLE") } catch { /* Keep the original failure. */ } }
       throw new Error(`byok_restart_witness_${stage}_failed`)
     } finally {
-      try { await server?.close() } finally {
+      try { await server?.close() } catch {
+        if (!witnessFailed) throw new Error("byok_usage_server_close_failed")
+        try { console.error("BYOK_USAGE_SERVER_CLOSE_FAILED") } catch { /* Keep the original failure. */ }
+      } finally {
         if (oldSecret === undefined) delete process.env.AGENT_WORKER_SECRET
         else process.env.AGENT_WORKER_SECRET = oldSecret
         vi.doUnmock("@/lib/db")
