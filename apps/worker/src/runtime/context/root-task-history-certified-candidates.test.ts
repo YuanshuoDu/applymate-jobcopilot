@@ -307,6 +307,13 @@ function fixture(options: Options = {}) {
       return reply(row ? [{ ...row, semanticsVersion: windowCertificate.semanticsVersion, scopeKey: windowScope,
         terminalWitnessEventId: row.witnessEventId, serverEncoding: "UTF8" }] : [])
     }
+    if (sql.includes('AS "retainedSourceSessionId"')) {
+      trace.push("replay-source")
+      const source = tuples.find(value => value.turnId === args[0])
+      if (!source) return reply([])
+      expect(args).toEqual([source.turnId, source.rootTaskId, source.userId, currentSession, source.witnessEventId, source.xid8])
+      return reply([{ retainedSourceSessionId: source.sessionId, retainedTerminalEventId: source.terminalEventId }])
+    }
     if (sql.includes('AS "boundTerminalEventId"')) {
       trace.push("projection")
       const index = tuples.findIndex(value => value.terminalEventId === args[5])
@@ -570,6 +577,11 @@ function objectiveEvents(db: ReturnType<typeof fixture>): Row[] {
   return db.events.filter(event => event.type === ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE)
 }
 
+function expectOnlySavedSourceLookups(db: ReturnType<typeof fixture>, savedTurnIds: readonly string[]) {
+  expect(db.calls.filter(call => call.sql.includes('AS "retainedSourceSessionId"')).map(call => call.args[0])).toEqual(savedTurnIds)
+  expect(db.trace.filter(label => ["directory", "certificate", "epoch-stamp", "cross-graph"].includes(label))).toEqual([])
+}
+
 describe("canonical context with a private explicit Objective reader", () => {
   const mode = "certified-explicit"
   const stamp = { sourceGeneration: explicitCertificate.sourceGeneration, consentVersion: 4 }
@@ -598,10 +610,18 @@ describe("canonical context with a private explicit Objective reader", () => {
     ])
 
     current = false
-    db.consent.agentTaskHistoryMemoryEnabled = false
     db.trace.length = 0
     expect((await db.build(mode)).canonicalJson).toBe(cold.canonicalJson)
-    expect(db.trace).toEqual(["same-session", "local-graph"])
+    expectOnlySavedSourceLookups(db, ["turn-0"])
+    expect(objectiveEvents(db)).toEqual([captured])
+
+    db.consent.agentTaskHistoryMemoryEnabled = false
+    db.trace.length = 0
+    const revoked = await db.build(mode)
+    expect(history(revoked)?.historical).toBeUndefined()
+    expect(history(revoked)?.turns.map(turn => turn.nodes[0]?.status)).toEqual(["failed"])
+    expect(db.trace).toEqual(["same-session", "local-graph", "live-consent"])
+    expectOnlySavedSourceLookups(db, ["turn-0"])
     expect(objectiveEvents(db)).toEqual([captured])
   })
 
@@ -1171,14 +1191,14 @@ describe("certified memory in the final explicit Objective request", () => {
     const savedEvents = structuredClone(db.events), savedOutboxes = structuredClone(db.outboxes)
     db.trace.length = 0
     expect((await db.build(mode)).canonicalJson).toBe(cold.canonicalJson)
-    expect(db.trace).toEqual(["same-session", "local-graph"])
+    expectOnlySavedSourceLookups(db, ["turn-0", "turn-2"])
     expect(db.events).toEqual(savedEvents)
     expect(db.outboxes).toEqual(savedOutboxes)
 
     const reopened = reopenedHistory(db)
     const replay = await reopened.build(mode)
     expect(replay.canonicalJson).toBe(cold.canonicalJson)
-    expect(reopened.trace).toEqual(["same-session", "local-graph"])
+    expectOnlySavedSourceLookups(reopened, ["turn-0", "turn-2"])
     expect(reopened.events).toEqual(db.events)
     expect(reopened.outboxes).toEqual(db.outboxes)
 
@@ -1338,7 +1358,7 @@ it("keeps a completed Dublin answer out of a new broad Objective and its accepte
 
   const reopened = reopenedHistory(db, opts)
   expect((await reopened.build("certified-explicit")).canonicalJson).toBe(cold.canonicalJson)
-  expect(reopened.trace).toEqual(["same-session", "local-graph"])
+  expectOnlySavedSourceLookups(reopened, peers.map(peer => peer.turnId))
 })
 
 it("continues within the certified raw window when the first 64 sources do not prove their original scope", async () => {
@@ -1355,21 +1375,31 @@ it("continues within the certified raw window when the first 64 sources do not p
   expect((await planFromRealBuilder(cold, true)).plannedContract.criteria).toEqual([currentFinding, historicalEvidenceCount])
 })
 
-it("retains the old scope when the issued Question closed unanswered and replays its existing snapshot", async () => {
-  const source = answeredSourceTuple()
-  const peers = [tuple(0, { sessionId: "prior-latest" }), tuple(1, { sessionId: "prior-next" })]
-  const opts = { explicitSourceInput: wideObjectiveInput, tuples: [...peers, source] }
+it.each(["answered", "deleted"] as const)("replays only the remaining matching source after an initially eligible source is %s", async change => {
+  const source = answeredSourceTuple(), match = tuple(3, { sessionId: "prior-matching-scope" })
+  const matchedCriterion = { ...historicalEvidenceCount, check: { ...historicalEvidenceCount.check, minimum: 3 } }
+  const opts = { explicitSourceInput: wideObjectiveInput, tuples: [source, match],
+    graphProjection: (turnId: string) => turnId === mixedLocal.turnId
+      ? historyGraph([{ templateId: "cover_letter_writer", status: "failed" }])
+      : verifiedPriorGraph(false, turnId === match.turnId ? matchedCriterion.check.minimum : historicalEvidenceCount.check.minimum) }
   const db = mixedHistory({ ...opts, sourceLocation: await nativeSourceLocation(source, false) })
   const cold = await db.build("certified-explicit")
   expect(objectiveEvents(db)[0]?.payload).toMatchObject({
-    outcomes: [{ sourceTurnId: peers[0]!.turnId }, { sourceTurnId: source.turnId }],
+    outcomes: [{ sourceTurnId: source.turnId }, { sourceTurnId: match.turnId }],
   })
   expect((await planFromRealBuilder(cold, true)).plannedContract.criteria).toEqual([currentFinding, historicalEvidenceCount])
 
-  // An immutable snapshot has no per-source effective-location proof to recheck on replay.
-  const reopened = reopenedHistory(db, { ...opts, sourceLocation: await nativeSourceLocation(source) })
-  expect((await reopened.build("certified-explicit")).canonicalJson).toBe(cold.canonicalJson)
-  expect(reopened.trace).toEqual(["same-session", "local-graph"])
+  const reopened = reopenedHistory(db, change === "answered" ? { ...opts, sourceLocation: await nativeSourceLocation(source) }
+    : { ...opts, tuples: [match] })
+  const replay = await reopened.build("certified-explicit")
+  expectOnlySavedSourceLookups(reopened, [source.turnId, match.turnId])
+  if (change === "answered") expect(reopened.trace).toContain("source-location-issuance")
+  expect(history(replay)?.turns[0]?.nodes).toEqual([{ taskKind: "writer", status: "failed" }])
+  const { plannedContract } = await planFromRealBuilder(replay, true)
+  expect(plannedContract.criteria).toEqual([currentFinding, matchedCriterion])
+  expect(evaluateTaskGraphVerification(plannedContract, analystEvidence("current", true)).status).toBe("failed")
+  expect(reopened.events).toEqual(db.events)
+  expect(reopened.outboxes).toEqual(db.outboxes)
 })
 
 it.each([true, false])("retains another independently proved broad source when the narrowed source proof is available=%s", async available => {
@@ -1394,7 +1424,9 @@ it.each([true, false])("retains another independently proved broad source when t
   const { plannedContract } = await planFromRealBuilder(cold, true)
   expect(plannedContract.criteria).toEqual([currentFinding, matchedCriterion])
   expect(evaluateTaskGraphVerification(plannedContract, analystEvidence("current", true)).status).toBe("failed")
-  expect((await reopenedHistory(db, opts).build("certified-explicit")).canonicalJson).toBe(cold.canonicalJson)
+  const reopened = reopenedHistory(db, opts)
+  expect((await reopened.build("certified-explicit")).canonicalJson).toBe(cold.canonicalJson)
+  expectOnlySavedSourceLookups(reopened, [peers[0]!.turnId, matched.turnId])
 
   const disabled = mixedHistory(opts)
   const localOnly = await disabled.build("certified-explicit", false)
