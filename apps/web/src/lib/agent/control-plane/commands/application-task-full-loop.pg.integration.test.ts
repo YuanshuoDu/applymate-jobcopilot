@@ -316,6 +316,10 @@ function parseParkedSettledApplyWorkerPhase(line: unknown): string | null {
   const phase = line.slice(PARKED_SETTLED_APPLY_PHASE_PREFIX.length)
   return PARKED_SETTLED_APPLY_WORKER_PHASES.has(phase) ? phase : null
 }
+function sanitizeParkedSettledApplyWorkerLine(line: string): string {
+  return line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX) && parseParkedSettledApplyWorkerPhase(line) === null
+    ? `${PARKED_SETTLED_APPLY_PHASE_PREFIX}invalid` : line
+}
 function parkedSettledApplyArmingDiagnostic(webPhase: unknown, lines: readonly string[] | undefined) {
   const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX))
   const workerPhase = markers.length === 0 ? "not_observed" : markers.length > 1 ? "ambiguous"
@@ -446,7 +450,9 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       pending += String(chunk)
       const parts = pending.split("\n")
       pending = parts.pop() ?? ""
-      const lines = parts.map(line => line.trim()).filter(line => mode === "workbench-submit-recovery-publisher"
+      const lines = parts.map(line => line.trim())
+        .map(line => mode === "parked-settled-fill-worker" ? sanitizeParkedSettledApplyWorkerLine(line) : line)
+        .filter(line => mode === "workbench-submit-recovery-publisher"
         ? line === WORKBENCH_SUBMIT_RECOVERY_READY || line === WORKBENCH_SUBMIT_RECOVERY_SCAN || line === WORKBENCH_SUBMIT_RECOVERY_SCAN_EMPTY
         : mode === "parked-settled-fill-worker" ? PARKED_SETTLED_WORKER_MARKERS.has(line)
           || line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX)

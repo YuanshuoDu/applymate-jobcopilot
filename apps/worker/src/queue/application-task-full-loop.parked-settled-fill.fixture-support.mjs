@@ -214,7 +214,7 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
     applyWorker = undefined
     applyRun = undefined
   } catch {
-    report(parkedSettledApplyPhaseMarker(phase))
+    try { report(parkedSettledApplyPhaseMarker(phase)) } catch {}
     throw new Error("parked_settled_worker_failed")
   } finally {
     try { await applyWorker?.close(); await applyRun } catch {}
