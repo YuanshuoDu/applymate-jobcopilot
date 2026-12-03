@@ -274,6 +274,35 @@ describe("durable wait outcome consumer", () => {
     expect(JSON.stringify(output)).not.toContain("dependencyBindings")
   })
 
+  it.each([false, true])("omits a superseded repair's current evidence with previously consumed=%s", async consumed => {
+    const graph = dependencySnapshot(), original = { ...graph.nodes[1]!, taskId: "original-task" }
+    const repairOf = { graphRootTaskId: "root-1", nodeKey: original.key, taskId: original.taskId, criterionIds: ["source-match"] }
+    const repair = { ...original, key: "coverage-repair", taskId: "child-1", repairOf }
+    const snapshot = { ...graph, nodes: [graph.nodes[0]!, original, repair] }
+    const receipt = { schemaVersion: TASK_GRAPH_REPAIR_RECEIPT_SCHEMA_VERSION, graphRootTaskId: "root-1", targetNodeKey: original.key,
+      targetTaskId: original.taskId, criterionIds: ["source-match"], repairNodeKey: repair.key, repairTaskId: repair.taskId,
+      verifierVersion: dependencyReport.verifierVersion, evidenceDigest: dependencyReport.evidenceDigest }
+    const result = { taskGraphVerificationReport: boundDependencyReport, taskGraphRepairReceipt: receipt, details: "old finding" }
+    const ready = dependencyLoadedGraph(snapshot, result)
+    const fake = fixture({ snapshot, targetCount: 2, targetRole: "analyst", targetResults: [result, { summary: "other result" }] })
+    if (consumed) {
+      loadGraph.mockResolvedValueOnce(ready)
+      const observed = await consumeDurableWaitOutcomes({ client: fake.client as never, lease, turn, now })
+      expect(outputOf(observed[0]!.content).tasks[0]).toMatchObject({ repairReceipt: receipt, verificationReport: dependencyReport })
+    }
+
+    loadGraph.mockResolvedValue({ ...ready, state: { unavailableResultNodeKeys: new Set([original.key, repair.key]) } })
+    const priorBytes = JSON.stringify(fake.state.result)
+    const current = await consumeDurableWaitOutcomes({ client: fake.client as never, lease, turn, now })
+    const output = outputOf(current[0]!.content)
+    expect(output.matchedTaskIds).toEqual(["child-1", "child-2"])
+    expect(output.tasks[0]).toEqual({ taskId: "child-1", role: "analyst", status: "completed", result: null, failureReason: null })
+    expect(output.tasks[1]).toMatchObject({ taskId: "child-2", status: "completed", result: { summary: "other result" } })
+    expect(fake.state.updates).toBe(1)
+    expect(JSON.stringify(fake.state.result)).toContain(receipt.evidenceDigest)
+    if (consumed) expect(JSON.stringify(fake.state.result)).toBe(priorBytes)
+  })
+
   it("replays the exact safe empty Analyst v2 report from its current private proof", async () => {
     const snapshot = emptyAnalystDependencySnapshot(), result = {
       structuredResult: { schemaVersion: "agent-harness.v2.role-result.v1", role: "analyst", status: "completed", findings: [], evidence: [], summary: "Empty" },

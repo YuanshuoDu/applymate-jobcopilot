@@ -17,7 +17,8 @@ export async function withVerifiedDependencyContext(
   const node = source?.provenance.origin === "task_graph" && source.provenance.status === "completed"
     ? loaded.snapshot?.nodes.find(candidate => candidate.key === source.provenance.graphNodeKey) : undefined
   if (!node || node.verificationDisposition !== "typed") return { context }
-  const dependencies = await loadTaskGraphDependencyResults(client, input.scope, [node.key], loaded.snapshot!.nodes)
+  const dependencies = await loadTaskGraphDependencyResults(client, input.scope, [node.key], loaded.snapshot!.nodes,
+    loaded.state?.unavailableResultNodeKeys)
   try {
     return { context: materializeTaskGraphDependencyContext(context, input.scope, [node.key], dependencies), verifiedNodeKey: node.key }
   } catch (error) {

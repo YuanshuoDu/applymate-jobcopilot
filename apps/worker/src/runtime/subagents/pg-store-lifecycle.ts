@@ -150,9 +150,9 @@ export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { tas
     : { verified: false, report: unverifiedFailureReport(node) }
   const baseline = "evaluation" in ordinary ? refineTaskGraphAnalystLocationFinish(ordinary, { node, authority, dependencies: dependencyProof }) : ordinary
   const combined = repairGraph && dependencyProof && authority.status === "not_required" && "evaluation" in baseline
-    ? await proveAnalystCoverageRepair(client, { scope: graph.scope, graph: repairGraph, node, attemptCount: input.attemptCount,
+    ? await proveAnalystCoverageRepair(client, { phase: "finish", scope: graph.scope, graph: repairGraph, node, attemptCount: input.attemptCount,
       delta: baseline, scouts: dependencyProof }) : undefined
-  const evidence = combined ?? baseline
+  const evidence = combined?.current ? combined.evidence : baseline
   const typedPass = node.verificationDisposition === "typed" && evidence.verified && evidence.report.status === "passed"
   const repairReceipt = typedPass && node.repairOf ? await validateRepairTarget(client, graph, node, input.taskId, evidence.report) : null
   const repairRejected = typedPass && Boolean(node.repairOf) && !repairReceipt

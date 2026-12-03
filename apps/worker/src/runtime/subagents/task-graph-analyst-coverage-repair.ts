@@ -15,6 +15,7 @@ import { validateRoleResult } from "./role-results.js"
 
 type Row = Record<string, unknown>
 type RepairInput = Readonly<{
+  phase: "finish" | "readback"
   scope: GraphIdentityScope
   graph: LoadedGraph
   node: StoredTaskGraphNode
@@ -22,6 +23,7 @@ type RepairInput = Readonly<{
   delta: TaskGraphPgVerificationResult
   scouts: TaskGraphCompletedDependencyProof
 }>
+type CoverageRepairProof = Readonly<{ current: boolean; inputThroughSequence: bigint; evidence: TaskGraphPgVerificationResult }>
 
 const PROOF_DOMAIN = "agent-harness.v2.analyst-coverage-repair-evidence.v1"
 const MAX_PLAN_RECEIPTS = 32
@@ -113,7 +115,7 @@ async function repairAdmission(
   const causes = taskGraphProposalCausationByNodeKey(rows, item, snapshot, scope)
   const matching = rows.filter(row => row.causationId === causes.get(node.key) && admits(record(row.payload), node))
   const repairPlan = matching[0], payload = record(repairPlan?.payload), receipt = record(payload?.receipt)
-  if (matching.length !== 1 || !repairPlan || repairPlan.newerInput !== false
+  if (matching.length !== 1 || !repairPlan || typeof repairPlan.newerInput !== "boolean"
     || typeof repairPlan.turnInputDigest !== "string" || !DIGEST.test(repairPlan.turnInputDigest)
     || payload?.kind !== "proposal" || repairPlan.type !== "item.delta" || Object.hasOwn(payload, "observedRevision")
     || receipt?.status !== "accepted") return undefined
@@ -135,11 +137,12 @@ async function repairAdmission(
   const captured = sources[0]
   if (!captured || sources.some(source => !source || source.inputThroughSequence !== captured.inputThroughSequence
     || source.consumedInputIdsDigest !== captured.consumedInputIdsDigest)) return undefined
-  return { graphItemId: item.id, admittedSnapshotDigest, sources, turnInputDigest: repairPlan.turnInputDigest }
+  return { current: !repairPlan.newerInput, inputThroughSequence,
+    binding: { graphItemId: item.id, admittedSnapshotDigest, sources, turnInputDigest: repairPlan.turnInputDigest } }
 }
 
-/** Rebuild the same proof at child finish and at current-graph readback. The returned body stays the child's delta. */
-export async function proveAnalystCoverageRepair(client: Queryable, input: RepairInput): Promise<TaskGraphPgVerificationResult | undefined> {
+/** Rebuild the admission-time proof without including its current applicability in the persisted digest. */
+export async function proveAnalystCoverageRepair(client: Queryable, input: RepairInput): Promise<CoverageRepairProof | undefined> {
   const { graph, node, delta, scouts, attemptCount } = input
   const { userId, sessionId, turnId, rootTaskId, parentTaskId } = input.scope
   const scope = { userId, sessionId, turnId, rootTaskId, parentTaskId }
@@ -155,12 +158,9 @@ export async function proveAnalystCoverageRepair(client: Queryable, input: Repai
     || delta.projection?.role !== "analyst" || !delta.projection.findings.length
     || !delta.report.evidenceDigest || !delta.report.resultDigest
     || !Number.isSafeInteger(attemptCount) || attemptCount < 1) return undefined
-  const candidates = snapshot.nodes.flatMap(source => {
-    const candidate = failedCoverageTarget(graph, source)
-    return candidate ? [candidate] : []
-  })
-  const target = candidates[0]
-  if (candidates.length !== 1 || !target || target.node.key !== relation.nodeKey || target.node.taskId !== relation.taskId
+  const targetNode = snapshot.nodes.find(source => source.key === relation.nodeKey && source.taskId === relation.taskId)
+  const target = targetNode && failedCoverageTarget(graph, targetNode)
+  if (!target
     || relation.criterionIds[0] !== target.criterionId || !isValidTaskGraphRepairRelation(node, target.node)
     || !sameKeys(node.dependsOn, target.node.dependsOn)
     || !sameKeys(scouts.bindings.map(source => source.nodeKey), target.keys)
@@ -168,6 +168,10 @@ export async function proveAnalystCoverageRepair(client: Queryable, input: Repai
       && source.repairOf.criterionIds.includes(target.criterionId)).length !== 1) return undefined
   const admission = await repairAdmission(client, scope, graph, node, [target.node.key, ...target.keys])
   if (!admission) return undefined
+  if (input.phase === "finish" && (!admission.current || snapshot.nodes.some(source =>
+    source !== targetNode && !graph.state?.unavailableResultNodeKeys?.has(source.key) && failedCoverageTarget(graph, source)))) {
+    return undefined
+  }
   const original = await reverifyFailedTaskGraphNodeEvidence(client, {
     scope: { ...scope, taskId: target.node.taskId, attemptCount: target.attemptCount },
     snapshot, node: target.node, structuredResult: target.structuredResult, dependencies: scouts.projections,
@@ -201,12 +205,13 @@ export async function proveAnalystCoverageRepair(client: Queryable, input: Repai
     if (checked.status !== "passed" || criterion?.status !== "passed") return undefined
     const evaluation = { status: "passed", reasonCode: "criteria_met", criteria: [criterion] } as const
     const evidenceDigest = digest({
-      domain: PROOF_DOMAIN, scope, admission, criterionId: target.criterionId, scoutBindings: scouts.bindings,
+      domain: PROOF_DOMAIN, scope, admission: admission.binding, criterionId: target.criterionId, scoutBindings: scouts.bindings,
       original: { taskId: target.node.taskId, nodeKey: target.node.key, attemptCount: target.attemptCount, report: original.report },
       repair: { taskId: node.taskId, nodeKey: node.key, attemptCount, report: delta.report },
       combinedResultDigest: taskGraphResultDigest(combined),
     })
-    return { ...delta, verified: true, evaluation, report: { ...delta.report, ...evaluation, evidenceDigest } }
+    return { current: admission.current, inputThroughSequence: admission.inputThroughSequence,
+      evidence: { ...delta, verified: true, evaluation, report: { ...delta.report, ...evaluation, evidenceDigest } } }
   } catch { return undefined }
 }
 

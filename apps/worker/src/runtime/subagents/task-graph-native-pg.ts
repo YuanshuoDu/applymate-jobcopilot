@@ -142,6 +142,8 @@ export async function appendNativeGraphCommand(
 }
 
 async function followupSource(client: Queryable, input: TaskGraphNativeCommandInput, taskId: string, loaded: LoadedGraph): Promise<TaskGraphNativeSource> {
+  const graphNode = loaded.snapshot?.nodes.find(node => node.taskId === taskId)
+  if (graphNode && loaded.state?.unavailableResultNodeKeys?.has(graphNode.key)) throw commandError("native_source_superseded")
   const result = await client.query(`SELECT task."id", task."rootTaskId", task."parentTaskId", task."turnId", task."role", task."taskType",
       task."status", task."attemptCount", task."result", task."context", task."expectedOutputSchema", task."allowedActions", task."budgetSnapshot"
     FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
@@ -156,7 +158,6 @@ async function followupSource(client: Queryable, input: TaskGraphNativeCommandIn
     throw commandError("native_source_unavailable")
   }
   taskGraphNativeResultReceipt(row.role, row.status as SubagentTaskStatus, row.result ?? null, row.expectedOutputSchema)
-  const graphNode = loaded.snapshot?.nodes.find(node => node.taskId === taskId)
   await assertNotSupersededSource(client, input, taskId, !graphNode)
   const currentNode = loaded.state?.nodes.find(node => node.taskId === taskId)
   if (graphNode && (!currentNode || currentNode.status !== row.status || loaded.tasks.get(taskId)?.id !== taskId)) {

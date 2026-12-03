@@ -18,11 +18,13 @@ type RepairComposition = { result: unknown; report: TaskGraphVerificationReport;
 /** Read a waiting task and its predecessors, composing only receipt-backed repairs. */
 export async function loadScopedTaskGraphDependencyContext(
   client: Queryable, scope: GraphIdentityScope, childTaskId: string, dependencyKeys: readonly string[], graphNodes: readonly Node[],
+  unavailableResultNodeKeys?: ReadonlySet<string>,
 ): Promise<{ childContext: unknown; dependencies: ScopedDependencyResult[] }> {
+  const availableKeys = dependencyKeys.filter(key => !unavailableResultNodeKeys?.has(key))
   const nodeByKey = new Map(graphNodes.map(node => [node.key, node] as const))
-  const repairs = graphNodes.filter(node => node.repairOf && dependencyKeys.includes(node.repairOf.nodeKey)
+  const repairs = graphNodes.filter(node => node.repairOf && availableKeys.includes(node.repairOf.nodeKey) && !unavailableResultNodeKeys?.has(node.key)
     && node.repairOf.graphRootTaskId === scope.rootTaskId)
-  const ids = [...new Set([childTaskId, ...dependencyKeys.map(key => nodeByKey.get(key)?.taskId), ...repairs.map(node => node.taskId)])]
+  const ids = [...new Set([childTaskId, ...availableKeys.map(key => nodeByKey.get(key)?.taskId), ...repairs.map(node => node.taskId)])]
     .filter((id): id is string => typeof id === "string")
   const result = await client.query(`SELECT task."id", task."status", task."role", task."failureReason", task."attemptCount", task."taskType", task."allowedActions", task."expectedOutputSchema", task."result", task."context",
       task."sessionId", task."turnId", task."rootTaskId", task."parentTaskId", session."userId" AS "userId"
@@ -35,7 +37,7 @@ export async function loadScopedTaskGraphDependencyContext(
   const child = byId.get(childTaskId)
   if (!child || child.status !== "waiting") throw new Error("task_graph_dependency_child_scope_invalid")
   const dependencies: ScopedDependencyResult[] = []
-  for (const key of dependencyKeys) {
+  for (const key of availableKeys) {
     const node = nodeByKey.get(key), row = node && byId.get(node.taskId)
     if (!node || !row) continue
     const related = repairs.filter(repair => repair.repairOf?.nodeKey === key && repair.repairOf.taskId === node.taskId)
@@ -51,9 +53,15 @@ export async function loadScopedTaskGraphDependencyContext(
 
 
 /** Load only exact-scope dependency rows; repair-satisfied failures stay failed in storage. */
-export async function loadTaskGraphDependencyResults(client: Queryable, scope: GraphIdentityScope, dependencyKeys: readonly string[], graphNodes: readonly Node[]): Promise<ScopedDependencyResult[]> {
-  const byKey = new Map(graphNodes.map(node => [node.key, node] as const)), repairs = graphNodes.filter(node => node.repairOf && dependencyKeys.includes(node.repairOf.nodeKey) && node.repairOf.graphRootTaskId === scope.rootTaskId)
-  const ids = [...new Set([...dependencyKeys.map(key => byKey.get(key)?.taskId), ...repairs.map(node => node.taskId)])].filter((id): id is string => typeof id === "string")
+export async function loadTaskGraphDependencyResults(
+  client: Queryable, scope: GraphIdentityScope, dependencyKeys: readonly string[], graphNodes: readonly Node[],
+  unavailableResultNodeKeys?: ReadonlySet<string>,
+): Promise<ScopedDependencyResult[]> {
+  const availableKeys = dependencyKeys.filter(key => !unavailableResultNodeKeys?.has(key))
+  const byKey = new Map(graphNodes.map(node => [node.key, node] as const))
+  const repairs = graphNodes.filter(node => node.repairOf && availableKeys.includes(node.repairOf.nodeKey)
+    && node.repairOf.graphRootTaskId === scope.rootTaskId && !unavailableResultNodeKeys?.has(node.key))
+  const ids = [...new Set([...availableKeys.map(key => byKey.get(key)?.taskId), ...repairs.map(node => node.taskId)])].filter((id): id is string => typeof id === "string")
   if (!ids.length) return []
   const result = await client.query(`SELECT task."id", task."status", task."role", task."failureReason", task."attemptCount", task."taskType", task."allowedActions", task."expectedOutputSchema", task."result", task."context",
       task."sessionId", task."turnId", task."rootTaskId", task."parentTaskId", session."userId" AS "userId"
@@ -63,7 +71,7 @@ export async function loadTaskGraphDependencyResults(client: Queryable, scope: G
       AND task."rootTaskId" = $4 AND task."parentTaskId" = $5 AND session."userId" = $6 AND turn."userId" = $6`,
   [ids, scope.sessionId, scope.turnId, scope.rootTaskId, scope.parentTaskId, scope.userId])
   const rows = new Map(result.rows.map(raw => { const row = raw as Row; return [String(row.id), row] as const }))
-  return (await Promise.all(dependencyKeys.map(async key => {
+  return (await Promise.all(availableKeys.map(async key => {
     const node = byKey.get(key), row = node && rows.get(node.taskId)
     if (!node || !row) return []
     const task = scoped(row, key, node, scope)

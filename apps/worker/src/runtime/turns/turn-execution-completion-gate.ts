@@ -113,6 +113,7 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
       && (!loaded.item || reconciliationState?.currentRevision !== loaded.item.revision)) return deny("result_applicability")
     if (requireTaskGraph && loaded.snapshot.nodes.length === 0) return deny()
     graphRevision = loaded.item && Number.isSafeInteger(loaded.item.revision) && loaded.item.revision >= 1 ? loaded.item.revision : null
+    if (loaded.state?.unavailableResultNodeKeys?.size) return deny("result_applicability")
     denialCheckpoint = buildTaskGraphDenialCheckpoint(loaded, rootTaskId)
     const { nodes } = loaded.snapshot, reports = new Map<string, GateReport>(), resolvedRepairTaskIds = new Set<string>()
     const resolvedTargetCriteria = new Map<string, ReadonlySet<string>>()

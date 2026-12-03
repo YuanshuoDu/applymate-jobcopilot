@@ -1,16 +1,23 @@
 import type pg from "pg"
+import type { ModelAdapter } from "@jobcopilot/agent-model"
 import { describe, expect, it, vi } from "vitest"
 import { AGENT_STREAM_SCHEMA_VERSION, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
-import { appendTaskGraphProposal, TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
+import { appendTaskGraphProposal, deriveTaskGraphReadModel, TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import { checkTaskGraphTerminalVerification } from "../turns/turn-execution-completion-gate.js"
+import { createCanonicalTurnCoordination } from "../canonical-turn-coordination.js"
+import { StepContextBuilder } from "../context/step-context-builder.js"
+import type { InputClaimStore, StoredAgentInput } from "../context/input-claim-store.js"
+import { buildModelRequest } from "../turns/turn-engine-messages.js"
 import type { TurnLease } from "../turns/lease.js"
 import { prepareTaskGraphFinish } from "./pg-store-lifecycle.js"
+import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
+import { createGraphTasks } from "./task-graph-pg-create.js"
 import { loadTaskGraphDependencyResults } from "./task-graph-pg-dependency-context-loader.js"
 import { TASK_GRAPH_FINAL_SUMMARY_BINDING } from "./task-graph-final-summary-binding.js"
 import { verifyCompletedScoutDependencies } from "./task-graph-pg-completed-dependency-verification.js"
-import { loadTaskGraph } from "./task-graph-pg-state.js"
+import { currentTaskGraph, loadTaskGraph } from "./task-graph-pg-state.js"
 import { verifyTaskGraphNodeEvidence } from "./task-graph-pg-verification.js"
 import { parseTaskGraphSnapshot, taskGraphItemId, taskGraphProposalKey, taskGraphSnapshot, TASK_GRAPH_SNAPSHOT_VERSION, type StoredTaskGraphNode, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import { TASK_GRAPH_TEMPLATES } from "./task-graph-templates.js"
@@ -22,6 +29,8 @@ type Finished = Awaited<ReturnType<typeof prepareTaskGraphFinish>>
 
 const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root", parentTaskId: "root" }
 const lease: TurnLease = { ...scope, ownerId: "worker", leaseVersion: 3, leaseStartedAt: new Date(0), leaseExpiresAt: new Date(2e12) }
+const readScope = { ...scope, turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
+  parentLeaseOwner: lease.ownerId, parentAttemptCount: 1 }
 const graphItemId = taskGraphItemId(scope.rootTaskId)
 const a = "ca00000000000000000000001", b = "cb00000000000000000000001", shared = "cc00000000000000000000001"
 const basePlanStep = "initial-plan-step", repairPlanStep = "repair-plan-step"
@@ -80,7 +89,7 @@ async function makeFixture(overlap = false) {
     finding("cb00000000000000000000003"), finding("cb00000000000000000000004")]
   const originalFindings = overlap ? [finding(a), { ...finding(shared), description: "Original witnessed job description" }] : [finding(a)]
   const scoutContract = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
-    criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 4 } }] }
+    criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 4 } }] } as const
   const coverage = { id: "each-scout", check: { kind: "findings_cover_each_scout_candidates_gte",
     dependencyNodeKeys: ["scout-a", "scout-b"], minimumPercent: overlap ? 50 : 25 } }
   const analystContract = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst", criteria: [coverage,
@@ -97,11 +106,53 @@ async function makeFixture(overlap = false) {
   const plans = [makePlan(initial, 1, basePlanStep, initial.nodes), makePlan(snapshot, revision, repairPlanStep, snapshot.nodes.slice(-1))]
   const lifecycle: Row[] = []
   const tasks = new Map<string, Row>(), receipts = new Map<string, ReceiptRows>()
-  const changes = { newerInput: false, priorCursor: "3", ownerMismatch: false, intentPresent: true, turnInputDigest: "b".repeat(64),
+  const dispatchedTaskIds: string[] = []
+  const parent = { ...scope, id: scope.rootTaskId, parentTaskId: null, path: "/root", depth: 0, status: "running",
+    goal: "Verified planning fixture", successCriteria: [], allowedActions: TASK_GRAPH_TEMPLATES.scout.allowedActions,
+    modelProfileSnapshot: {}, toolPolicySnapshot: {},
+    budgetSnapshot: { subagentPolicy: { maxAttempts: 2, maxConcurrency: 4, maxDepth: 4, maxFanOut: 2 } } }
+  const changes = { laterInput: undefined as { status: "accepted" | "consumed"; sequence: bigint } | undefined,
+    priorCursor: "3", ownerMismatch: false, intentPresent: true, turnInputDigest: "b".repeat(64),
     originalPlanIdentity: "plan-event-1", priorConsumedIds: [] as string[], repairConsumedIds: [] as string[] }
   const rows = (items: Row[]) => ({ rows: items, rowCount: items.length })
   const empty = rows([])
-  const client = { query: vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+  const client = { release: vi.fn(), query: vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+    if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) || sql.startsWith("SELECT set_config")) return empty
+    if (sql.startsWith('SELECT "id" FROM "agent_sessions"') || sql.startsWith('SELECT session."id" FROM "agent_sessions"')) {
+      expect(values.slice(0, 2)).toEqual([scope.sessionId, scope.userId])
+      return rows([{ id: scope.sessionId }])
+    }
+    if (sql.startsWith('SELECT "id" FROM "agent_turns"') || sql.startsWith('SELECT turn."id" FROM "agent_turns"')) {
+      expect(values.slice(0, 2)).toEqual([scope.turnId, scope.sessionId])
+      return rows([{ id: scope.turnId }])
+    }
+    if (sql.startsWith('SELECT task.*, session."userId"')) {
+      const task = values[0] === parent.id ? parent : tasks.get(String(values[0]))
+      return task ? rows([task]) : empty
+    }
+    if (sql.startsWith("WITH wall_clock AS MATERIALIZED")) return rows([{ turnLeaseValid: true, parentLeaseValid: true }])
+    if (sql.startsWith('SELECT root."id", root."turnId", root."status"')) {
+      expect(values).toEqual([scope.rootTaskId, scope.sessionId])
+      return rows([parent])
+    }
+    if (sql.startsWith('SELECT "id", "rootTaskId", "parentTaskId", "path"') || sql.startsWith('SELECT "rootTaskId", "turnId" FROM "sub_agent_tasks"')) return rows([parent])
+    if (sql.startsWith('SELECT COUNT(*)::int AS "count"')) return rows([{ count: 0 }])
+    if (sql.startsWith('INSERT INTO "sub_agent_tasks"')) {
+      const [id, sessionId, turnId, rootTaskId, parentTaskId, path, depth, role, taskType, goal, constraints, successCriteria,
+        allowedActions, context, expectedOutputSchema, modelProfileSnapshot, toolPolicySnapshot, budgetSnapshot, maxAttempts] = values
+      expect({ sessionId, turnId, rootTaskId, parentTaskId }).toEqual({ sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId, parentTaskId: scope.rootTaskId })
+      const json = (value: unknown) => JSON.parse(String(value)) as unknown
+      tasks.set(String(id), { ...scope, id, path, depth, role, taskType, goal, status: "queued", result: null, failureReason: null, attemptCount: 0, maxAttempts,
+        constraints: json(constraints), successCriteria: json(successCriteria), allowedActions: json(allowedActions), context: json(context),
+        expectedOutputSchema: json(expectedOutputSchema), modelProfileSnapshot: json(modelProfileSnapshot),
+        toolPolicySnapshot: json(toolPolicySnapshot), budgetSnapshot: json(budgetSnapshot) })
+      return rows([{ id }])
+    }
+    if (sql.startsWith('INSERT INTO "agent_outbox"') && sql.includes("'agent.subagent.dispatch'")) {
+      const { taskId } = JSON.parse(String(values[3])) as { taskId: string }
+      dispatchedTaskIds.push(taskId)
+      return { rows: [], rowCount: 1 }
+    }
     if (sql.includes('AS "turnInputDigest"')) {
       expect(values.slice(0, 7)).toEqual([scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, graphItemId,
         revision, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)])
@@ -112,7 +163,9 @@ async function makeFixture(overlap = false) {
         id: plan.causationId === basePlanStep ? changes.originalPlanIdentity : plan.id,
         inputCursor: plan.causationId === basePlanStep ? changes.priorCursor : "3",
         consumedInputIds: plan.causationId === basePlanStep ? changes.priorConsumedIds : changes.repairConsumedIds,
-        newerInput: changes.newerInput, turnInputDigest: changes.turnInputDigest })))
+        newerInput: changes.laterInput !== undefined && (changes.laterInput.status === "accepted"
+          || changes.laterInput.sequence > BigInt(plan.causationId === basePlanStep ? changes.priorCursor : "3")),
+        turnInputDigest: changes.turnInputDigest })))
     }
     if (sql.startsWith("WITH current_candidates AS MATERIALIZED")) {
       const current = new Set(values[0] as string[])
@@ -153,7 +206,10 @@ async function makeFixture(overlap = false) {
       const ids = new Set(values[3])
       return rows([...receipts.values()].flatMap(source => source.events.filter(event => ids.has(event.itemId))))
     }
-    throw new Error("Unexpected coverage repair fixture query")
+    if (sql.includes('FROM "agent_turns"') && sql.includes('session."status"')) {
+      return rows([{ id: scope.turnId, status: "in_progress", sessionStatus: "running", turnStatus: "in_progress", userId: scope.userId }])
+    }
+    throw new Error("Unexpected coverage repair fixture query: " + sql.slice(0, 100))
   }) } as unknown as pg.PoolClient
   const fixtureNode = (key: string) => snapshot.nodes.find(node => node.key === key)!
   function setTask(node: StoredTaskGraphNode, status: string, observed: readonly Finding[]) {
@@ -224,9 +280,20 @@ async function makeFixture(overlap = false) {
     const node = fixtureNode("next-analysis")
     setTask(node, "queued", [])
     plans.push(makePlan(snapshot, revision, "unrelated-append-step", [node]))
-    return loadTaskGraphDependencyResults(client, scope, ["analysis"], snapshot.nodes)
+    return loadTaskGraphDependencyResults(client, scope, ["analysis"], snapshot.nodes, loaded.state.unavailableResultNodeKeys)
+  }
+  async function planNext(dependencies: string[]) {
+    const graph = await loadTaskGraph(client, scope)
+    if (!graph.state || !graph.snapshot) throw new Error("Fixture graph unavailable")
+    return createGraphTasks(client, { scope: { ...readScope, stepId: "fresh-plan-step" },
+      templates: { scout: TASK_GRAPH_TEMPLATES.scout, analyst: TASK_GRAPH_TEMPLATES.analyst },
+      proposal: { expectedRevision: graph.state.revision, nodes: [{ key: "fresh-scout", templateId: "scout", goal: "Search the updated scope",
+        successCriteria: ["Verify four candidates"], dependsOn: dependencies, verification: scoutContract }] },
+    }, parent, graph.state, new Map(graph.snapshot.nodes.map(node => [node.key, node.taskId])))
   }
   return { client, changes, tasks, receipts, finish, persist, dropCompletion, replacePlan, appendDownstream, repairId, originalId,
+    planNext, dispatchedTaskIds,
+    port: createPgTaskGraphCommandPort({ connect: async () => client } as unknown as Pick<pg.Pool, "connect">),
     gate: () => checkTaskGraphTerminalVerification(client, lease, scope.rootTaskId, false, true) }
 }
 
@@ -294,13 +361,122 @@ describe("canonical Analyst coverage repair finish and readback", () => {
     expect(reopened.snapshot?.nodes.map(node => node.key)).toContain("next-analysis")
   })
 
+  it.each(["accepted", "consumed"] as const)("keeps the graph readable after later %s input without making its repair usable", async status => {
+    const fixture = await makeFixture()
+    const outcome = await fixture.finish([finding(b)])
+    expect(outcome.status).toBe("completed")
+    fixture.persist(outcome)
+    await fixture.appendDownstream()
+    const recorded = structuredClone([...fixture.tasks])
+    fixture.changes.laterInput = { status, sequence: 10n }
+    const graph = await loadTaskGraph(fixture.client, scope)
+    const { current } = await fixture.port.readCurrentForPlanning!(readScope)
+    expect(current.revision).toBe(graph.item?.revision)
+    expect(current.nodes.find(node => node.key === "repair")).toMatchObject({ status: "completed", resultSummary: null })
+    expect(current.nodes.find(node => node.key === "repair")?.verificationReport).toBeUndefined()
+    expect(current.nodes.find(node => node.key === "repair")?.repairReceipt).toBeUndefined()
+    expect(current.planningFacts).toBeUndefined()
+    expect(graph.state?.repairSatisfiedNodeKeys).toEqual([])
+    expect(graph.state?.unavailableResultNodeKeys).toEqual(new Set(["analysis", "repair", "next-analysis"]))
+    expect(deriveTaskGraphReadModel(graph.state!).find(node => node.key === "next-analysis")?.readiness).toBe("blocked_dependency")
+    const dependencies = await loadTaskGraphDependencyResults(fixture.client, scope, ["analysis", "repair", "scout-a"],
+      graph.snapshot!.nodes, graph.state?.unavailableResultNodeKeys)
+    expect(dependencies.map(dependency => dependency.key)).toEqual(["scout-a"])
+    expect(await fixture.gate()).toMatchObject({ ok: false, feedback: expect.stringContaining("issue=result_applicability") })
+    expect([...fixture.tasks]).toEqual(recorded)
+    expect(currentTaskGraph(graph).nodes.find(node => node.key === "analysis")?.status).toBe("failed")
+
+    fixture.dropCompletion(fixture.repairId)
+    await expect(loadTaskGraph(fixture.client, scope)).rejects.toThrow("task_graph_verification_report_invalid")
+  })
+
+  it("schedules independent work on the same Root and rejects plans that use either historical result", async () => {
+    const fixture = await makeFixture()
+    const outcome = await fixture.finish([finding(b)])
+    fixture.persist(outcome)
+    fixture.changes.laterInput = { status: "consumed", sequence: 10n }
+    for (const key of ["analysis", "repair"]) {
+      await expect(fixture.planNext([key])).rejects.toThrow("task_graph_dependency_blocked")
+    }
+    expect(fixture.dispatchedTaskIds).toEqual([])
+    const planned = await fixture.planNext([])
+    expect(planned.created).toMatchObject([{ key: "fresh-scout", status: "queued" }])
+    expect(fixture.dispatchedTaskIds).toEqual(planned.readyTaskIds)
+    expect(fixture.tasks.get(planned.readyTaskIds[0]!)).toMatchObject({ rootTaskId: scope.rootTaskId, turnId: scope.turnId, context: {} })
+  })
+
+  it("removes historical Wait evidence from the actual current Root graph refresh", async () => {
+    const fixture = await makeFixture()
+    fixture.persist(await fixture.finish([finding(b)]))
+    fixture.changes.laterInput = { status: "accepted", sequence: 10n }
+    const coordination = createCanonicalTurnCoordination({ enabled: true, commandPort: fixture.port, lease })
+    coordination.bindRoot({ id: scope.rootTaskId, attemptCount: 1 })
+    const repair = { taskId: fixture.repairId, status: "completed", result: "old-result", repairReceipt: "old-receipt" }
+    const scout = { taskId: "scout-a-task", status: "completed", result: "available-scout-result" }
+    const input = { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [{ id: "tool-result:prior-wait",
+      content: { toolName: "agent.wait", status: "completed", output: { status: "ready", tasks: [repair, scout], aggregate: "old-aggregate" } } }] }
+    const refreshed = await coordination.refresh(input)
+    expect(refreshed.toolObservations[0]).toMatchObject({ content: { output: { status: "ready",
+      tasks: [{ taskId: repair.taskId, status: "completed", result: null }, scout] } } })
+    const context = JSON.stringify(refreshed)
+    expect(context).not.toContain("old-receipt")
+    expect(context).not.toContain("old-result")
+    expect(context).not.toContain("old-aggregate")
+    expect(JSON.stringify(input)).toContain("old-result")
+  })
+
+  it("omits a still-current repair and its Wait when later steering is claimed after the graph refresh", async () => {
+    const fixture = await makeFixture()
+    const outcome = await fixture.finish([finding(b)])
+    fixture.persist(outcome)
+    const digest = storedResult(outcome.result).taskGraphVerificationReport.evidenceDigest
+    const coordination = createCanonicalTurnCoordination({ enabled: true, commandPort: fixture.port, lease })
+    coordination.bindRoot({ id: scope.rootTaskId, attemptCount: 1 })
+    const snapshot = await coordination.refresh({ system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [{
+      id: "tool-result:prior-wait", content: { toolName: "agent.wait", status: "completed", output: { status: "ready", tasks: [
+        { taskId: fixture.repairId, status: "completed", result: "OLD_REPAIR_WAIT", verificationReport: { evidenceDigest: digest } },
+        { taskId: "scout-a-task", status: "completed", result: "UNAFFECTED_SCOUT_WAIT" },
+      ] } },
+    }] })
+    expect(JSON.stringify(snapshot)).toContain(digest)
+    expect(JSON.stringify(snapshot)).not.toContain("inputThroughSequenceByTaskId")
+    const stepId = "next-model-step", now = new Date(1)
+    const model = { profile: { provider: "fixture", model: "fixture", nativeTools: false } } as unknown as ModelAdapter
+    const input: StoredAgentInput = { ...scope, id: "late-steer", targetTurnId: scope.turnId, clientMessageId: "late-steer",
+      acceptedSequence: 10n, delivery: "steer", status: "accepted", consumedByStepId: null, consumedAt: null, createdAt: now,
+      content: [{ type: "text", text: "NEW_USER_STEER" }] }
+    async function modelContext(inputs: readonly StoredAgentInput[]) {
+      const store: InputClaimStore = { scope, async withTransaction(work) { return work({
+        getCheckpoint: async () => ({ inputThroughSequence: 0n, consumedInputIds: [] }),
+        claimInputs: async () => ({
+          inputs: inputs.map(item => ({ ...item, status: "consumed", consumedByStepId: stepId, consumedAt: now })),
+          newlyClaimedInputIds: inputs.map(item => item.id),
+        }),
+        persistCheckpoint: async () => undefined,
+      }) } }
+      const context = await new StepContextBuilder(store).build({ scope, sessionId: scope.sessionId, turnId: scope.turnId,
+        taskId: scope.rootTaskId, stepId, now, snapshot })
+      const request = buildModelRequest({ context, model, tools: [], ...scope, taskId: scope.rootTaskId, stepId, signal: new AbortController().signal })
+      return { context, request: JSON.stringify(request.messages) }
+    }
+
+    expect((await modelContext([{ ...input, acceptedSequence: 3n }])).request).toContain(digest)
+    const claimed = await modelContext([input])
+    expect(claimed.context).toMatchObject({ inputThroughSequence: 10n, consumedInputIds: ["late-steer"] })
+    expect(claimed.request).toContain("NEW_USER_STEER")
+    expect(claimed.request).toContain("UNAFFECTED_SCOUT_WAIT")
+    expect(claimed.request).not.toContain(digest)
+    expect(claimed.request).not.toContain("OLD_REPAIR_WAIT")
+    expect(claimed.context.canonicalJson).not.toContain("inputThroughSequenceByTaskId")
+  })
+
   it.each(["original receipt", "scout receipt", "repair receipt", "copied finding", "changed input", "stale source step", "wrong owner",
     "different consumed inputs at the same cursor", "ordinary intent missing", "replacement plan"] as const)(
     "leaves the repair unresolved after %s at finish", async failure => {
       const fixture = await makeFixture()
       if (failure === "original receipt") fixture.dropCompletion(fixture.originalId)
       if (failure === "scout receipt") fixture.dropCompletion("scout-a-task")
-      if (failure === "changed input") fixture.changes.newerInput = true
+      if (failure === "changed input") fixture.changes.laterInput = { status: "accepted", sequence: 10n }
       if (failure === "stale source step") fixture.changes.priorCursor = "2"
       if (failure === "different consumed inputs at the same cursor") fixture.changes.priorConsumedIds = ["another-input"]
       if (failure === "wrong owner") fixture.changes.ownerMismatch = true
@@ -314,7 +490,7 @@ describe("canonical Analyst coverage repair finish and readback", () => {
     },
   )
 
-  it.each(["original receipt", "scout receipt", "repair receipt", "same-shaped false digest", "new input", "changed intent value",
+  it.each(["original receipt", "scout receipt", "repair receipt", "same-shaped false digest", "changed intent value",
     "different consumed inputs at the same cursor", "replacement plan", "original plan identity", "attempt drift"] as const)(
     "denies final readback after %s", async failure => {
       const fixture = await makeFixture()
@@ -325,7 +501,6 @@ describe("canonical Analyst coverage repair finish and readback", () => {
       if (failure === "original receipt") fixture.dropCompletion(fixture.originalId)
       if (failure === "scout receipt") fixture.dropCompletion("scout-a-task")
       if (failure === "repair receipt") fixture.dropCompletion(fixture.repairId)
-      if (failure === "new input") fixture.changes.newerInput = true
       if (failure === "changed intent value") fixture.changes.turnInputDigest = "d".repeat(64)
       if (failure === "different consumed inputs at the same cursor") fixture.changes.priorConsumedIds = ["another-input"]
       if (failure === "replacement plan") fixture.replacePlan()

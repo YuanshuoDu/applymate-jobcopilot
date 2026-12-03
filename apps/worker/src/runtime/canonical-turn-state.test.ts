@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest"
 
 import { loadCanonicalTurnState } from "./canonical-turn-state.js"
+import * as durableWaitConsumer from "./subagents/durable-wait-consumer.js"
+import { projectDurableWaitOutcome } from "./subagents/durable-wait-dependency-revalidation.js"
 import { SELECTED_JOB_BATCH_PREPARATION_INTENT } from "@jobcopilot/agent-protocol"
 import { sha256Hex } from "./context/context-compaction-canonical.js"
 import { snapshotChecksum } from "./context/context-snapshot-canonical.js"
@@ -205,6 +207,30 @@ describe("loadCanonicalTurnState", () => {
         expect(turnQuery).toContain("FOR UPDATE")
       }
     }
+  })
+
+  it("uses the current revalidated Wait projection over the same ID in a pinned snapshot", async () => {
+    const raw = { waitId: "wait-1", status: "ready", matchedTaskIds: ["repair-task"], targetTaskIds: ["repair-task"],
+      tasks: [{ taskId: "repair-task", status: "completed", result: "old finding", failureReason: null,
+        verificationReport: { status: "passed" }, repairReceipt: { evidenceDigest: "old-proven-digest" } }] }
+    const prepared = { value: raw, taskIds: raw.targetTaskIds, mode: "all" as const }
+    const cached = projectDurableWaitOutcome(raw.waitId, prepared)
+    const nowApplicable = projectDurableWaitOutcome(raw.waitId, prepared, new Set(["repair-task"]))
+    const unrelated = { id: "other-observation", content: "still present" }
+    const content = {
+      schemaVersion: CONTEXT_SNAPSHOT_SCHEMA_VERSION, ownerId: "user-1", sessionId: "session-1", throughSequence: "4", goal: "Continue",
+      userConstraints: [], confirmedDecisions: [], completedWork: [], openWork: [], pendingApprovals: [], artifacts: [], facts: [], failedAttempts: [],
+      references: [], consumedInputIds: [], tokenAccounting: { profiles: [], totalInputTokens: 0, totalOutputTokens: 0, totalCostUsd: 0 },
+      context: { system: [], profile: [], steerHistory: [], toolObservations: [unrelated, cached] },
+    }
+    const fake = pool({ turn: { input: { goal: "Continue" }, rootTaskId: "root-1", contextSnapshotId: "snapshot-wait",
+      modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} }, snapshots: [persistedSnapshotRow("snapshot-wait", content)] })
+    const consume = vi.spyOn(durableWaitConsumer, "consumeDurableWaitOutcomes").mockResolvedValueOnce([nowApplicable])
+    try {
+      const restored = await loadCanonicalTurnState(fake, lease, new Date("2026-09-09T01:00:00Z"), { consumeWaitOutcomes: true })
+      expect(restored.snapshot.toolObservations).toEqual([unrelated, nowApplicable])
+      expect(JSON.stringify(content)).toContain("old-proven-digest")
+    } finally { consume.mockRestore() }
   })
 
   it("restores complete pinned and latest legacy v1 rows without compaction metadata", async () => {

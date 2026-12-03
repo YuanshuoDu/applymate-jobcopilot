@@ -4,6 +4,8 @@ import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport, taskGrap
   type TaskGraphCurrentNode, type TaskGraphCurrentState } from "./task-graph-command-port.js"
 import { classifyTaskGraphStructuredOutputFailure } from "./task-graph-structured-failure-category.js"
 import { taskGraphNativeCurrentView } from "./task-graph-native-result.js"
+import { taskGraphNativeNodeView } from "./task-graph-native-state.js"
+import { attachTaskGraphResultApplicability } from "./task-graph-repair-applicability.js"
 import { projectTaskGraphResult, taskGraphResultProjectionBytes, taskGraphResultProjectionItemCount,
   TASK_GRAPH_RESULT_PROJECTION_ITEMS_TOTAL, TASK_GRAPH_RESULT_PROJECTION_TOTAL_BYTE_LIMIT } from "./task-graph-result-projection.js"
 import type { LoadedGraph } from "./task-graph-pg-state.js"
@@ -25,6 +27,7 @@ export function currentTaskGraph(loaded: LoadedGraph): TaskGraphCurrentState {
   const nodes: TaskGraphCurrentNode[] = read.map(node => {
     const task = taskByKey.get(node.key)!
     const stored = loaded.snapshot!.nodes.find(candidate => candidate.key === node.key)!
+    const unavailable = loaded.state?.unavailableResultNodeKeys?.has(node.key)
     const verification = stored.verificationDisposition === "typed" ? stored.verification : undefined,
       verificationCriterionIds = verification?.criteria.map(criterion => criterion.id), taskResult = parseObject(task.result)
     const hasReport = Boolean(taskResult && Object.hasOwn(taskResult, "taskGraphVerificationReport")), verificationReport = verificationCriterionIds
@@ -47,11 +50,13 @@ export function currentTaskGraph(loaded: LoadedGraph): TaskGraphCurrentState {
       || stored.verificationDisposition === "typed" && (task.status === "completed" || task.status === "failed") && !verificationReport
       || hasReceipt && !repairReceipt
       || stored.repairOf && task.status === "completed" && verificationReport?.status === "passed" && !repairReceipt) throw new Error("task_graph_verification_report_invalid")
-    const structuredOutputFailureCategory = classifyTaskGraphStructuredOutputFailure({ snapshotNode: stored, task, verificationReport, hasRepairReceipt: Boolean(repairReceipt) }), discoveryAttemptHealth = projectTaskGraphDiscoveryAttemptHealth(stored, task, taskResult)
+    const structuredOutputFailureCategory = classifyTaskGraphStructuredOutputFailure({ snapshotNode: stored, task, verificationReport, hasRepairReceipt: Boolean(repairReceipt) }), discoveryAttemptHealth = unavailable ? undefined : projectTaskGraphDiscoveryAttemptHealth(stored, task, taskResult)
     let discoveryQueryFootprint: DiscoveryQueryFootprint | undefined
-    try { discoveryQueryFootprint = projectTaskGraphDiscoveryAttemptQueryFootprint(stored, task, task.result, turn) } catch { discoveryQueryFootprint = undefined }
+    if (!unavailable) {
+      try { discoveryQueryFootprint = projectTaskGraphDiscoveryAttemptQueryFootprint(stored, task, task.result, turn) } catch { discoveryQueryFootprint = undefined }
+    }
     if (discoveryQueryFootprint) hasOrdinaryQueryFootprint = true
-    const projectionSource = taskGraphProjectionSource(task.result, taskResult, Boolean(verificationReport), Boolean(repairReceipt))
+    const projectionSource = unavailable ? null : taskGraphProjectionSource(task.result, taskResult, Boolean(verificationReport), Boolean(repairReceipt))
     const proposedProjection = projectTaskGraphResult(task.role, task.status, projectionSource)
     const bytes = taskGraphResultProjectionBytes(proposedProjection)
     const items = taskGraphResultProjectionItemCount(proposedProjection)
@@ -65,16 +70,19 @@ export function currentTaskGraph(loaded: LoadedGraph): TaskGraphCurrentState {
     return {
       key: node.key, templateId: node.templateId, goal: node.goal, successCriteria: node.successCriteria,
       dependsOn: node.dependsOn, taskId: stored.taskId,
-      status: task.status, readiness: node.readiness, resultSummary: resultSummary(task.result),
+      status: task.status, readiness: node.readiness, resultSummary: unavailable ? null : resultSummary(task.result),
       resultProjection, ...(discoveryAttemptHealth ? { discoveryAttemptHealth } : {}),
       ...(discoveryQueryFootprint ? { discoveryQueryFootprint } : {}),
       ...(verification ? { verification } : {}), ...(verificationCriterionIds ? { verificationCriterionIds } : {}),
-      ...(verificationReport ? { verificationReport } : {}),
-      ...(repairOf ? { repairOf } : {}), ...(repairReceipt ? { repairReceipt } : {}),
-      ...(stored.nativeDelegation ? taskGraphNativeCurrentView(stored.nativeDelegation, task) : {}),
-      failureReason: safeText(task.failureReason, 500), ...(structuredOutputFailureCategory ? { structuredOutputFailureCategory } : {}),
+      ...(!unavailable && verificationReport ? { verificationReport } : {}),
+      ...(repairOf ? { repairOf } : {}), ...(!unavailable && repairReceipt ? { repairReceipt } : {}),
+      ...(stored.nativeDelegation ? unavailable ? { native: taskGraphNativeNodeView(stored.nativeDelegation) }
+        : taskGraphNativeCurrentView(stored.nativeDelegation, task) : {}),
+      failureReason: unavailable ? null : safeText(task.failureReason, 500),
+      ...(!unavailable && structuredOutputFailureCategory ? { structuredOutputFailureCategory } : {}),
     }
   })
+  attachTaskGraphResultApplicability(nodes, loaded)
   const activeChildDeadlines = currentActiveChildDeadlines(loaded)
   return { revision: loaded.state.revision, nodes, ...(activeChildDeadlines ? { activeChildDeadlines } : {}), ...(hasOrdinaryQueryFootprint ? { discoveryTurnEligibility: "ordinary" } : {}) }
 }

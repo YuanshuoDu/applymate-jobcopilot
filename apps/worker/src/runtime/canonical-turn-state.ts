@@ -8,6 +8,7 @@ import type { TurnLease } from "./turns/lease.js"
 import type { TurnResumeState, PersistedToolCallRecovery } from "./turns/turn-engine-types.js"
 import { restoreToolCallState } from "./turns/persisted-tool-call-state.js"
 import { consumeDurableWaitOutcomes } from "./subagents/durable-wait-consumer.js"
+import { mergeRevalidatedWaitProjections } from "./subagents/task-graph-repair-applicability.js"
 import { recoverCanonicalArchivedWaitControlForRoot } from "./canonical-turn-durable-wait-control.js"
 import { restoreCanonicalSteeringMarkers, priorConversation, type SteeringMarkerState } from "./canonical-steering-markers.js"
 import { STEERING_MARKER_EVENT_TYPE } from "./context/steering-marker.js"
@@ -196,7 +197,6 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       restoredIds.add(item.id)
       return true
     })
-    const seenWithRestored = new Set([...seen, ...restoredNew.map(item => item.id)])
     const history = [...priorConversation(priorInputs.rows, lease.turnId, snapshotThroughSequence), ...priorConversation(priorItems.rows, lease.turnId, snapshotThroughSequence)]
       .sort((left, right) => {
         if (left.sequence === null && right.sequence === null) return left.id.localeCompare(right.id)
@@ -210,7 +210,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       ...snapshot,
       goal: { id: `turn-goal:${lease.turnId}`, content: goal },
       steerHistory: await hydrateNativeVerificationHistoricalAdvisories(client, { lease, currentTurnCreatedAt: turn.createdAt as Date, currentInput: turn.input, currentRootTaskId: rootTaskId, existingHistory: snapshot.steerHistory, additionalHistory: history }),
-      toolObservations: [...snapshot.toolObservations, ...restoredNew, ...consumedWaits.filter(item => !seenWithRestored.has(item.id))],
+      toolObservations: mergeRevalidatedWaitProjections(snapshot.toolObservations, restoredNew, consumedWaits, seen),
     }
     const recoveredWaitControl = rootTaskId ? await recoverCanonicalArchivedWaitControlForRoot({
       lease, rootTaskId, steps: stepsResult.rows, items: itemsResult.rows, events: eventsResult.rows, observations: snapshot.toolObservations, snapshot,

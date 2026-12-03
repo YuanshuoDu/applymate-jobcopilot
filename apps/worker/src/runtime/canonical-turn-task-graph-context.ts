@@ -6,6 +6,7 @@ import { parseTaskGraphCurrentVerificationMetadata, taskGraphCurrentVerification
 import type { TurnLease } from "./turns/lease.js"
 import type { SubagentTaskRecord } from "./subagents/types.js"
 import { readRootPlanCriteriaObservation } from "./subagents/root-plan-criteria.js"
+import { carryTaskGraphRepairInputBoundary, projectCurrentTaskGraphWaitObservations } from "./subagents/task-graph-repair-applicability.js"
 import { nativeGraphNodeFields } from "./canonical-turn-native-graph-context.js"
 import { retireStaleTaskGraphRepair } from "./turns/completion-recovery-context.js"
 import { withTaskGraphCurrentPlanningObservation } from "./canonical-turn-task-graph-capacity.js"
@@ -159,8 +160,10 @@ export function mergeTaskGraphCurrentObservation(snapshot: StepContextSnapshot, 
   const content = withTaskGraphRootSourceIntent(baseContent, sourceIntent, MAX_TEXT)
   if (JSON.stringify(content).length > MAX_TEXT) throw new Error("task_graph_current_state_too_large")
   carryAnalystCoverageCandidate(value, content)
+  carryTaskGraphRepairInputBoundary(value.nodes, content)
   const current = retireStaleTaskGraphRepair({ ...snapshot, taskGraphRevision: value.revision,
-    toolObservations: [...snapshot.toolObservations.filter(observation => observation.id !== OBSERVATION_ID), { id: OBSERVATION_ID, content }] }, value.revision)
+    toolObservations: [...projectCurrentTaskGraphWaitObservations(snapshot.toolObservations, value.nodes)
+      .filter(observation => observation.id !== OBSERVATION_ID), { id: OBSERVATION_ID, content }] }, value.revision)
   return replaceTaskGraphChildDeadlineObservation(current, {
     revision: Number(state.revision), nodes, packet: ownEnumerableDataValue(state, "activeChildDeadlines"),
   })

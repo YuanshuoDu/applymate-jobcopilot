@@ -121,7 +121,7 @@ export async function createGraphTasks(
   const dependencies = new Map([...current.nodes, ...input.proposal.nodes].map(node => [node.key, node] as const))
   const preflightStatuses = new Map(statuses)
   input.proposal.nodes.forEach((node, index) => {
-    const status = node.dependsOn.every(key => isPreflightDependency(key, logicalStatuses, dispositions, current.repairSatisfiedNodeKeys)) ? "queued" : "waiting"
+    const status = node.dependsOn.every(key => !current.unavailableResultNodeKeys?.has(key) && isPreflightDependency(key, logicalStatuses, dispositions, current.repairSatisfiedNodeKeys)) ? "queued" : "waiting"
     preflightStatuses.set(node.key, status); logicalStatuses.set(node.key, status)
   })
   await validateTaskGraphRepairTargets(client, input, current, priorTaskIds)
@@ -133,7 +133,7 @@ export async function createGraphTasks(
     code: "task_graph_objective_coverage_incomplete", requirements: coverage.requirements,
   })
   const readyDependencyKeys = [...new Set(input.proposal.nodes.flatMap(node => preflightStatuses.get(node.key) === "queued" ? node.dependsOn : []))]
-  const dependencyResults = await loadTaskGraphDependencyResults(client, input.scope, readyDependencyKeys, snapshot.nodes)
+  const dependencyResults = await loadTaskGraphDependencyResults(client, input.scope, readyDependencyKeys, snapshot.nodes, current.unavailableResultNodeKeys)
   const sourceNodes = new Map(current.nodes.map(node => [node.key, node] as const))
   const completedDependencies = new Map(dependencyResults.map(item => {
     const sourceNode = sourceNodes.get(item.key)
@@ -165,7 +165,8 @@ export async function createGraphTasks(
   for (const [key, status] of statuses) logicalStatuses.set(key, status)
   for (const key of satisfiedDependencies) logicalStatuses.set(key, "completed")
   for (const node of input.proposal.nodes) {
-    if (node.dependsOn.some(key => hasFailedAncestor(key, dependencies, logicalStatuses, new Set()))) throw new Error("task_graph_dependency_blocked")
+    if (node.repairOf && current.unavailableResultNodeKeys?.has(node.repairOf.nodeKey)
+      || node.dependsOn.some(key => hasFailedAncestor(key, dependencies, logicalStatuses, new Set(), current.unavailableResultNodeKeys))) throw new Error("task_graph_dependency_blocked")
     const template = input.templates[node.templateId]!
     const dependenciesDone = node.dependsOn.every(key => satisfiedDependencies.has(key))
     const status = dependenciesDone ? "queued" : "waiting"
@@ -225,13 +226,13 @@ function isPreflightDependency(
     || statuses.get(key) === "completed" && dispositions.get(key) !== "legacy_unverified"
 }
 
-function hasFailedAncestor(key: string, dependencies: ReadonlyMap<string, { readonly dependsOn: readonly string[] }>, statuses: ReadonlyMap<string, string>, visited: Set<string>): boolean {
+function hasFailedAncestor(key: string, dependencies: ReadonlyMap<string, { readonly dependsOn: readonly string[] }>, statuses: ReadonlyMap<string, string>, visited: Set<string>, unavailable?: ReadonlySet<string>): boolean {
   if (visited.has(key)) return false
   visited.add(key)
   const status = statuses.get(key)
-  if (status === "failed" || status === "interrupted" || status === "cancelled" || status === "closed") return true
+  if (unavailable?.has(key) || status === "failed" || status === "interrupted" || status === "cancelled" || status === "closed") return true
   const node = dependencies.get(key)
-  return Boolean(node?.dependsOn.some(dependency => hasFailedAncestor(dependency, dependencies, statuses, visited)))
+  return Boolean(node?.dependsOn.some(dependency => hasFailedAncestor(dependency, dependencies, statuses, visited, unavailable)))
 }
 
 export async function enqueueGraphTask(client: Queryable, sessionId: string, task: SubagentTaskRecord): Promise<void> {
