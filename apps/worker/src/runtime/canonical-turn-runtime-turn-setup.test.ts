@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from "vitest"
 
 const setupMocks = vi.hoisted(() => ({
   prepareBatch: vi.fn(), failBatch: vi.fn(), graph: vi.fn(), registerPlanning: vi.fn(), ensure: vi.fn(),
+  route: vi.fn(async (_context: unknown, request: { id: string; toolName: string; toolVersion: string }) => ({
+    id: request.id, toolName: request.toolName, toolVersion: request.toolVersion, status: "completed" as const, errorCode: null,
+  })),
 }))
 vi.mock("./canonical-selected-job-batch-setup.js", () => ({
   canonicalSelectedJobBatchRuntimeAvailable: () => true,
@@ -155,13 +158,15 @@ function setupInput(state = setupState(), batchGate?: () => unknown) {
   const root = { id: "root-1", attemptCount: 1 }
   setupMocks.ensure.mockResolvedValue(root)
   setupMocks.registerPlanning.mockClear()
+  setupMocks.route.mockClear()
   const rootTasks = { ensure: setupMocks.ensure, checkCompletion: vi.fn() }
   return {
     pool: {} as never, lease: owner as never, signal: new AbortController().signal, now: () => new Date(),
     options: {
       stateLoader: vi.fn(async () => state), productionFlags: { taskGraphPlanningEnabled: true } as never,
       taskGraphCommandPort: {} as never, toolRuntimeFactory: () => ({
-        registry: { list: () => tools, resolve: () => ({ idempotency: "pure" }), validateArguments: () => true }, router: {},
+        registry: { list: () => tools, resolve: (name: string) => ({ idempotency: name === "jobs.search" ? "read_only" : name === "agent.wait" ? "idempotent" : "requires_key" }), validateArguments: () => true },
+        router: { execute: setupMocks.route },
       } as never),
     } as never,
     manager: {} as never, rootTasks: rootTasks as never, executionProjection: {} as never, sessionProjection: {} as never,
@@ -224,5 +229,49 @@ describe("canonical batch production setup", () => {
     expect(setup.selectedJobBatch).toBeUndefined()
     expect(setupMocks.graph).toHaveBeenCalledOnce()
     expect(setupMocks.registerPlanning.mock.calls.at(-1)?.[2]).not.toHaveProperty("selectedJobBatchSlots")
+  })
+
+  it("restricts Root actions and live tools to exact pending read/wait replay", async () => {
+    setupMocks.prepareBatch.mockResolvedValue({ status: "not_batch" })
+    setupMocks.graph.mockResolvedValue({
+      enabled: true, selectedJobMode: false, selectedJobPreparation: undefined, scheduledDraftMode: false,
+      applicationFillResumeOnly: true, templates: {},
+    })
+    const pending = [
+      { call: { id: "read-call", name: "jobs.search", arguments: { query: "engineer" } }, stepId: "prior-read",
+        toolVersion: "1", callItem: { id: "read-item", revision: 1 } },
+      { call: { id: "wait-call", name: "agent.wait", arguments: { taskIds: ["filler-1"] } }, stepId: "prior-wait",
+        toolVersion: "1", callItem: { id: "wait-item", revision: 1 } },
+      { call: { id: "plan-call", name: "agent.plan", arguments: { nodes: [] } }, stepId: "prior-plan",
+        toolVersion: "1", callItem: { id: "plan-item", revision: 1 } },
+    ]
+    const state = Object.assign({}, setupState({ kind: "ordinary", version: 1 }), { pendingToolCalls: pending }) as never
+    const setup = await prepareCanonicalTurnSetup(setupInput(state) as never)
+
+    expect("earlyResult" in setup).toBe(false)
+    if ("earlyResult" in setup) return
+    expect(setup.applicationFillResumeOnly).toBe(true)
+    expect(setup.nativeQuestionWaitEnabled).toBe(false)
+    expect(setup.rootTools.map(tool => (tool as { name: string }).name)).toEqual(["agent.wait", "jobs.search"])
+    expect(setup.taskGraphTemplateRoles).toEqual({})
+    expect(setupMocks.ensure.mock.calls.at(-1)?.[0].allowedActions).toEqual(["agent.wait", "jobs.search"])
+    expect(setupMocks.ensure.mock.calls.at(-1)?.[0].preserveExistingPlanningClassification).toBe(true)
+    const context = (stepId: string) => ({ scope: { userId: owner.userId }, sessionId: owner.sessionId, turnId: owner.turnId, stepId })
+    await expect(setup.toolRuntime.router.execute(context("prior-read") as never, {
+      id: "read-call", toolName: "jobs.search", toolVersion: "1", input: { query: "engineer" },
+    })).resolves.toMatchObject({ status: "completed" })
+    await expect(setup.toolRuntime.router.execute(context("prior-wait") as never, {
+      id: "wait-call", toolName: "agent.wait", toolVersion: "1", input: { taskIds: ["filler-1"] },
+    })).resolves.toMatchObject({ status: "completed" })
+    await expect(setup.toolRuntime.router.execute(context("new-step") as never, {
+      id: "fresh-plan", toolName: "agent.plan", toolVersion: "1", input: { nodes: [] },
+    })).resolves.toMatchObject({ status: "failed", errorCode: "application_fill_resume_only" })
+    await expect(setup.toolRuntime.router.execute(context("new-step") as never, {
+      id: "fresh-question", toolName: "agent.ask_user", toolVersion: "1", input: { question: "Proceed?" },
+    })).resolves.toMatchObject({ status: "failed", errorCode: "application_fill_resume_only" })
+    await expect(setup.toolRuntime.router.execute(context("new-step") as never, {
+      id: "fresh-submit", toolName: "application.submit", toolVersion: "1", input: { jobId: "job-1" },
+    })).resolves.toMatchObject({ status: "failed", errorCode: "application_fill_resume_only" })
+    expect(setupMocks.route).toHaveBeenCalledTimes(2)
   })
 })

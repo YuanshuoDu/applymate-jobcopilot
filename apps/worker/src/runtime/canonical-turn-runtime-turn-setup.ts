@@ -15,7 +15,8 @@ import { resolveRootTaskVerificationRequirements } from "./context/root-task-obj
 import { failSelectedJobPreparationUnavailable } from "./selected-job-preparation-gate.js"
 import { canonicalSelectedJobBatchRuntimeAvailable, failCanonicalSelectedJobBatchUnavailable, prepareCanonicalSelectedJobBatchForTurn, type CanonicalSelectedJobBatchReady } from "./canonical-selected-job-batch-setup.js"
 import { loadSelectedJobPreparation } from "./selected-job-preparation.js"
-import { TASK_GRAPH_TEMPLATES, taskGraphRuntimeForTurn } from "./subagents/task-graph-templates.js"
+import { applicationFillResumeRuntime } from "./application-fill-resume-admission.js"
+import { addScheduledPrepareActions, TASK_GRAPH_TEMPLATES, taskGraphRuntimeForTurn } from "./subagents/task-graph-templates.js"
 import type { TaskGraphTaskTemplate } from "./subagents/task-graph-command-port.js"
 import { AgentTreeManager } from "./subagents/manager.js"
 import { PgCoordinationStore } from "./mailbox/store.js"
@@ -25,7 +26,7 @@ import { createWorkerToolRuntime } from "./tools/index.js"
 import { registerTaskGraphPlanningTool } from "./tools/planning-executors.js"
 import { registerTaskGraphSupersededScoutRetirementTool } from "./tools/task-graph-retire-superseded-scout.js"
 import { assertCanonicalCoordinationSurface, assertCanonicalQuestionSurface, isNativeQuestionWaitEnabled } from "./turns/canonical-runtime-tool-recovery.js"
-import { failInteractiveDiscoveryUnavailable, failObjectiveTaskGraphUnavailable, objectiveTaskGraphRootToolAllowed } from "./interactive-discovery-runtime.js"
+import { failInteractiveDiscoveryUnavailable, failObjectiveTaskGraphUnavailable, objectiveTaskGraphRootToolAllowed, withInteractiveDiscoveryFinalResponse } from "./interactive-discovery-runtime.js"
 import { INTERACTIVE_DISCOVERY_TEMPLATES, rootTaskAllowedActions, rootToolSurface } from "./interactive-discovery-contract.js"
 import { isSelectedJobRootTool } from "./canonical-turn-task-graph-context.js"
 import { toolSafeDurableWaitPort } from "./tools/coordination-executor-support.js"
@@ -35,8 +36,8 @@ import type { SubagentTaskRecord } from "./subagents/types.js"
 import { taskGraphDenialCheckpointFromDecision } from "./turns/task-graph-terminal-assessment.js"
 import type { TurnEngineQueryClient } from "./turns/turn-engine-owner-sql.js"
 import type { DiscoveryShortlistResult } from "./subagents/discovery-shortlist.js"
-import { withInteractiveDiscoveryFinalResponse } from "./interactive-discovery-runtime.js"
 
+export { addScheduledPrepareActions }
 type TaskGraphRuntimeResult = Awaited<ReturnType<typeof taskGraphRuntimeForTurn>>
 type RuntimeTool = ReturnType<NonNullable<CanonicalTurnRuntimeOptions["toolRuntimeFactory"]>>
 type RootTask = Awaited<ReturnType<RootTaskStore["ensure"]>>
@@ -48,6 +49,7 @@ export type CanonicalTurnSetup = {
   readonly taskGraphPlanningEnabled: boolean
   readonly selectedJobMode: boolean
   readonly selectedJobBatch?: CanonicalSelectedJobBatchReady
+  readonly applicationFillResumeOnly?: true
   readonly scheduledDraftMode: boolean
   readonly selectedJobPreparation: TaskGraphRuntimeResult["selectedJobPreparation"]
   readonly taskGraphTemplateRoles: Readonly<Record<string, string>> | undefined
@@ -60,7 +62,6 @@ export type CanonicalTurnSetup = {
   readonly rootTools: readonly unknown[]
   readonly root: RootTask
 }
-
 export type CanonicalTurnSetupResult = { readonly earlyResult: TurnExecutionResult } | CanonicalTurnSetup
 
 /** Keeps only server-owned active template roles for advisory current-context checks. */
@@ -108,8 +109,7 @@ export async function prepareCanonicalTurnSetup(input: {
   const durableWaitPort = createPgDurableWaitPort(pool)
   const state = await (options.stateLoader?.(pool, lease, now(), { consumeWaitOutcomes: input.consumeWaitOutcomes, durableWaitControlReader: durableWaitPort })
     ?? loadCanonicalTurnState(pool, lease, now(), { consumeWaitOutcomes: input.consumeWaitOutcomes, durableWaitControlReader: durableWaitPort }))
-  const objectiveTaskGraphMode = state.intent?.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind
-    && state.intent.version === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.version
+  const objectiveTaskGraphMode = state.intent?.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && state.intent.version === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.version
   const batchSetup = await prepareCanonicalSelectedJobBatchForTurn({
     pool, lease, state, currentRootTaskId: state.rootTaskId ?? null, signal, completionGate: input.batchCompletionGate,
     runtimeAvailable: canonicalSelectedJobBatchRuntimeAvailable({ enabled: options.productionFlags?.taskGraphPlanningEnabled === true,
@@ -118,7 +118,7 @@ export async function prepareCanonicalTurnSetup(input: {
   })
   if (batchSetup.status === "unavailable") return { earlyResult: await failCanonicalSelectedJobBatchUnavailable({ lease, state, rootTasks, executionProjection, sessionProjection, now }) }
   const selectedJobBatch = batchSetup.status === "ready" ? batchSetup : undefined
-  const graph: TaskGraphRuntimeResult = selectedJobBatch ? {
+  const graph: Awaited<ReturnType<typeof taskGraphRuntimeForTurn>> = selectedJobBatch ? {
     enabled: true, selectedJobMode: false, selectedJobPreparation: undefined, scheduledDraftMode: false, templates: selectedJobBatch.templates,
   } : await taskGraphRuntimeForTurn({
     enabled: options.productionFlags?.taskGraphPlanningEnabled === true && input.coordinationEnabled,
@@ -128,9 +128,8 @@ export async function prepareCanonicalTurnSetup(input: {
     taskGraphTemplates: options.taskGraphTemplates,
   })
   if (objectiveTaskGraphMode && (!graph.enabled || !input.childExecutionEnabled || !input.coordinationEnabled || !input.consumeWaitOutcomes
-    || !options.taskGraphCommandPort || !graph.templates || Object.keys(graph.templates).length === 0 || !rootTasks.checkCompletion) && !signal.aborted) {
+    || !options.taskGraphCommandPort || !graph.templates || !Object.keys(graph.templates).length || !rootTasks.checkCompletion) && !signal.aborted)
     return { earlyResult: await failObjectiveTaskGraphUnavailable({ lease, state, rootTasks, executionProjection, sessionProjection, now }) }
-  }
   if (state.source === "automation" && state.automationRunMode === "scheduled"
     && (!graph.enabled || !input.childExecutionEnabled || !input.coordinationEnabled || !input.consumeWaitOutcomes) && !signal.aborted) {
     const result = { status: "failed" as const, errorCode: "scheduled_task_graph_unavailable", stepCount: 0, toolCallCount: 0 }
@@ -154,7 +153,7 @@ export async function prepareCanonicalTurnSetup(input: {
     return { earlyResult: await failInteractiveDiscoveryUnavailable({ lease, state, rootTasks, executionProjection, sessionProjection, now }) }
   }
   const turnCoordination = createCanonicalTurnCoordination({ enabled: graph.enabled, commandPort: options.taskGraphCommandPort, lease })
-  const nativeQuestionWaitEnabled = isNativeQuestionWaitEnabled({
+  const nativeQuestionWaitEnabled = !graph.applicationFillResumeOnly && isNativeQuestionWaitEnabled({
     coordination: input.coordinationEnabled, nativeRoot: turnCoordination.nativeOptions.enabled,
     requested: options.nativeQuestionWaitEnabled, customAdapters: !!options.turnEngineStoreFactory || !!options.toolRuntimeFactory,
   })
@@ -197,23 +196,31 @@ export async function prepareCanonicalTurnSetup(input: {
   })
   if (input.coordinationEnabled) assertCanonicalCoordinationSurface(toolRuntime.registry, toolCapabilities)
   if (nativeQuestionWaitEnabled) assertCanonicalQuestionSurface(toolRuntime.registry, toolCapabilities)
-  const rootTools = rootToolSurface(toolRuntime.registry.list(toolCapabilities), graph.selectedJobMode, interactiveDiscoveryMode, isSelectedJobRootTool)
+  const availableRootTools = rootToolSurface(toolRuntime.registry.list(toolCapabilities), graph.selectedJobMode, interactiveDiscoveryMode, isSelectedJobRootTool)
     .filter(value => (!objectiveTaskGraphMode && !selectedJobBatch) || objectiveTaskGraphRootToolAllowed(value))
     .filter(value => verificationRequirements.status !== "valid" || !["agent.spawn", "spawn_subagent", "agent.followup"].includes(String(record(value).name ?? "")))
-  const allowedActions = objectiveTaskGraphMode ? rootTaskAllowedActions(rootTools, undefined, false)
-    : selectedJobBatch ? rootTaskAllowedActions(rootTools, turnTaskGraphTemplates, true)
-      : addScheduledPrepareActions(rootTaskAllowedActions(rootTools, turnTaskGraphTemplates, graph.enabled), state, graph.enabled)
+  const resumeRuntime = graph.applicationFillResumeOnly ? applicationFillResumeRuntime({
+    definitions: availableRootTools, router: toolRuntime.router, pending: state.pendingToolCalls,
+    resolve: (name, version) => toolRuntime.registry.resolve(name, version),
+  }) : undefined
+  const rootTools = resumeRuntime?.rootTools ?? availableRootTools
+  const allowedActions = graph.applicationFillResumeOnly === true ? rootTaskAllowedActions(rootTools, undefined, false)
+    : objectiveTaskGraphMode ? rootTaskAllowedActions(availableRootTools, undefined, false)
+    : selectedJobBatch ? rootTaskAllowedActions(availableRootTools, turnTaskGraphTemplates, true)
+      : addScheduledPrepareActions(rootTaskAllowedActions(availableRootTools, turnTaskGraphTemplates, graph.enabled), state, graph.enabled)
+  const activeToolRuntime = resumeRuntime ? { ...toolRuntime, router: resumeRuntime.router } : toolRuntime
   const root = await rootTasks.ensure({ lease, goal: state.goal, modelProfileSnapshot: state.modelProfileSnapshot,
-    toolPolicySnapshot: state.toolPolicySnapshot, budgetSnapshot: state.budgetSnapshot, allowedActions, now: now() })
+    toolPolicySnapshot: state.toolPolicySnapshot, budgetSnapshot: state.budgetSnapshot, allowedActions, now: now(), ...(graph.applicationFillResumeOnly === true ? { preserveExistingPlanningClassification: true as const } : {}) })
   lifecycle.taskGraphParentAttemptCount = root.attemptCount
   turnCoordination.bindRoot(root)
   return {
-    state, interactiveDiscoveryMode, objectiveTaskGraphMode, taskGraphPlanningEnabled: graph.enabled, selectedJobMode: graph.selectedJobMode, ...(selectedJobBatch ? { selectedJobBatch } : {}), scheduledDraftMode: graph.scheduledDraftMode,
-    selectedJobPreparation: graph.selectedJobPreparation, taskGraphTemplateRoles, turnCoordination, nativeQuestionWaitEnabled, toolCapabilities,
-    durableWaitPort, lifecycle, toolRuntime, rootTools, root,
+    state, interactiveDiscoveryMode, objectiveTaskGraphMode, taskGraphPlanningEnabled: graph.enabled, selectedJobMode: graph.selectedJobMode,
+    ...(selectedJobBatch ? { selectedJobBatch } : {}), scheduledDraftMode: graph.scheduledDraftMode,
+    ...(graph.applicationFillResumeOnly === true ? { applicationFillResumeOnly: true as const } : {}),
+    selectedJobPreparation: graph.selectedJobPreparation, taskGraphTemplateRoles, turnCoordination, nativeQuestionWaitEnabled, toolCapabilities, durableWaitPort, lifecycle, toolRuntime: activeToolRuntime, rootTools, root,
   }
-}
 
+}
 export function turnStoreForInteractiveDiscovery(
   baseStore: TurnEngineStore,
   enabled: boolean,
@@ -228,18 +235,6 @@ export function turnStoreForInteractiveDiscovery(
       : guardedStore.recordFinalResponse(input),
   }
 }
-
-export function addScheduledPrepareActions(
-  allowedActions: string[],
-  state: Pick<CanonicalTurnState, "source" | "automationRunMode">,
-  graphEnabled: boolean,
-): string[] {
-  if (state.source === "automation" && state.automationRunMode === "scheduled" && graphEnabled) {
-    allowedActions.push(...TASK_GRAPH_TEMPLATES.prepare.allowedActions.filter(action => !allowedActions.includes(action)))
-  }
-  return allowedActions
-}
-
 export function taskGraphDenialCheckpointReader(input: {
   readonly enabled: boolean; readonly rootTasks: RootTaskStore; readonly lease: TurnLease; readonly rootTaskId: string; readonly now: () => Date
 }) {
@@ -250,7 +245,6 @@ export function taskGraphDenialCheckpointReader(input: {
     return taskGraphDenialCheckpointFromDecision(current, input.rootTaskId)
   }
 }
-
 export function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
