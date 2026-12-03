@@ -27473,6 +27473,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     }
     const runtime = await canonical.createCanonicalTurnRuntime(pool!, {
       workerId: value.ownerId, productionFlags: flags, authorizeUsage: authorizeUnreservedUsage,
+      nativeQuestionWaitEnabled: true,
       taskGraphTemplates: TASK_GRAPH_TEMPLATES, taskGraphCommandPort: observedTaskGraphCommandPort,
       turnEngineStoreFactory: (storePool, terminalGuard) => createPgTurnEngineStore(storePool, terminalGuard, {
         freshObjectiveAgendaAdmissionObserver: observation => {
