@@ -608,6 +608,8 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
         run: pnpm --filter @jobcopilot/web exec prisma generate --schema prisma/schema.prisma
+      - name: Build Agent Protocol for protected root usage tests
+        run: pnpm --filter @jobcopilot/agent-protocol build
       - name: Verify root usage migration grants and tenant RLS on disposable PostgreSQL
         env:
           CI: "true"
