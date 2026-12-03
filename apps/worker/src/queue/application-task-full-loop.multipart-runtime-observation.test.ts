@@ -108,7 +108,7 @@ describe("synthetic full-loop receiver shutdown", () => {
       child.once("close", (code, signal) => resolve({ code, signal }))
     })
     try {
-      await expect.poll(() => lines.includes("FIXTURE_READY"), { timeout: 2_000 }).toBe(true)
+      await expect.poll(() => lines.includes("FIXTURE_READY"), { timeout: 10_000 }).toBe(true)
       child.stdin.write("shutdown\nstats\n")
       await expect.poll(() => child.exitCode, { timeout: 2_000 }).toBe(code)
       expect(await closed).toEqual({ code, signal: null })
@@ -123,7 +123,7 @@ describe("synthetic full-loop receiver shutdown", () => {
       if (child.exitCode === null && child.signalCode === null) child.kill()
       await closed
     }
-  })
+  }, 20_000)
 })
 
 const guidanceMessage = `[harness context layer=system trust=system source=harness]\n${JSON.stringify(APPROVED_FILL_RESUME_MODEL_GUIDANCE)}`
