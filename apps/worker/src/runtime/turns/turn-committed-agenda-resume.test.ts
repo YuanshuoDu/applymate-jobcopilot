@@ -2,7 +2,10 @@ import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
 import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
 import { buildCognitiveAgendaStepReceipt } from "./cognitive-agenda-progress-delta.js"
-import { buildCognitiveAgendaReceipt, COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
+import { buildCognitiveAgendaReceipt, COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGENDA_RECEIPT_SCHEMA_VERSION, COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION,
+  cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
+import type { ContextBlock, StepContext } from "../context/step-context-builder.js"
+import { TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID, TASK_GRAPH_OBJECTIVE_PROGRESS_SCHEMA_VERSION } from "../context/task-graph-objective-progress.js"
 import { committedAgendaHasNoActiveWork, committedAgendaReceipt, committedModelStart,
   readCommittedAgenda, readInputBoundStepAgenda, readStoredInputBoundStepAgenda, recheckCommittedAgenda } from "./turn-committed-agenda-resume.js"
 
@@ -11,13 +14,26 @@ const step = { id: "step-b", ordinal: 1, cursor: 9n, inputIds: ["steer-1"] }
 const goalDigest = "ab".repeat(32)
 const context = { schemaVersion: "agent-harness.v2" as const, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId,
   stepId: step.id, inputThroughSequence: step.cursor, consumedInputIds: step.inputIds, blocks: [], canonicalJson: "{}", taskGraphRevision: 4 }
-function receiptAt(goal = goalDigest, planRevision = context.taskGraphRevision) {
-  const view = { ...context, taskGraphRevision: planRevision }
-  const receipt = buildCognitiveAgendaStepReceipt({ scope: context, rootTaskId: scope.rootTaskId, context: view,
+function receiptInputAt(goal = goalDigest, planRevision = context.taskGraphRevision, blocks: StepContext["blocks"] = []) {
+  const view = { ...context, taskGraphRevision: planRevision, blocks }
+  return { scope: context, rootTaskId: scope.rootTaskId, context: view,
     agenda: buildCognitiveActionAgenda(view), objectiveProgressGoalRevision: () => goal,
-    inputThroughSequence: step.cursor, consumedInputIds: step.inputIds })
+    inputThroughSequence: step.cursor, consumedInputIds: step.inputIds }
+}
+function receiptAt(goal = goalDigest) {
+  const receipt = buildCognitiveAgendaStepReceipt(receiptInputAt(goal))
   if (!receipt) throw new Error("Committed agenda test receipt unavailable")
   return receipt
+}
+function progressBlock(requirementCount: number, status: "active" | "failed" = "active"): ContextBlock {
+  return { id: `observation:${TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID}`, layer: "tool_observation",
+    role: "data", trust: "external_untrusted", source: "tool_or_subagent", content: {
+      schemaVersion: TASK_GRAPH_OBJECTIVE_PROGRESS_SCHEMA_VERSION, advisory: true, revision: 4,
+      requirements: Array.from({ length: requirementCount }, (_, index) => ({
+        id: `location-${index}`, kind: "candidate_location_in", status,
+        locations: Array.from({ length: 8 }, (_, location) => `city-${index}-${location}-${"x".repeat(35)}`),
+      })),
+    } }
 }
 const receipt = receiptAt()
 const agenda = { ...scope, id: "agenda-b", type: COGNITIVE_AGENDA_EVENT_TYPE, taskId: scope.rootTaskId,
@@ -63,6 +79,7 @@ describe("private committed Root agenda evidence", () => {
 
   it.each([
     [{ ...agenda, actor: "user" }],
+    [{ ...agenda, userId: "foreign-owner" }],
     [{ ...agenda, causationId: null }],
     [{ ...agenda, payload: { ...receipt, resumeFence: { inputThroughSequence: "8", consumedInputIds: step.inputIds } } }],
     [{ ...agenda, taskId: "another-root" }],
@@ -81,9 +98,79 @@ describe("private committed Root agenda evidence", () => {
 
   it("returns the stored receipt only while the rebuilt context matches the goal and plan", () => {
     const saved = readCommittedAgenda([agenda], scope, step)!
-    expect(committedAgendaReceipt(saved, receipt, context)).toEqual(receipt)
-    expect(committedAgendaReceipt(saved, receiptAt("cd".repeat(32)), context)).toBeNull()
-    expect(committedAgendaReceipt(saved, receiptAt(goalDigest, 5), context)).toBeNull()
+    expect(committedAgendaReceipt(saved, receiptInputAt())).toEqual(receipt)
+    expect(committedAgendaReceipt(saved, receiptInputAt("cd".repeat(32)))).toBeNull()
+    expect(committedAgendaReceipt(saved, receiptInputAt(goalDigest, 5))).toBeNull()
+  })
+
+  it.each([1, 8])("recovers the exact historical v2 receipt when the current packet has %s requirements", requirementCount => {
+    const saved = readCommittedAgenda([agenda], scope, step)!
+    const input = receiptInputAt(goalDigest, 4, [progressBlock(requirementCount)])
+    expect(buildCognitiveAgendaStepReceipt(input)?.schemaVersion).toBe(requirementCount === 1
+      ? COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION : COGNITIVE_AGENDA_RECEIPT_SCHEMA_VERSION)
+    expect(committedAgendaReceipt(saved, input)).toEqual(receipt)
+  })
+
+  it("preserves an exact historical first Step with no plan and unknown progress", () => {
+    const { taskGraphRevision: _revision, ...withoutPlan } = context
+    const input = {
+      ...receiptInputAt(),
+      context: { ...withoutPlan, blocks: [{ ...progressBlock(1), content: {
+        schemaVersion: TASK_GRAPH_OBJECTIVE_PROGRESS_SCHEMA_VERSION, advisory: true, revision: null,
+        requirements: [{ id: "location-0", kind: "candidate_location_in", locations: ["berlin"], status: "unknown" }],
+      } }] },
+      agenda: buildCognitiveActionAgenda(withoutPlan),
+    }
+    const historical = buildCognitiveAgendaStepReceipt({ ...input, context: withoutPlan })
+    expect(historical).toMatchObject({ schemaVersion: COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION,
+      planRevision: null, objectiveProgressSnapshot: null })
+    const saved = readCommittedAgenda([{ ...agenda, payload: historical }], scope, step)!
+    expect(committedAgendaReceipt(saved, input)).toEqual(historical)
+  })
+
+  it.each(["malformed", "duplicate", "foreign source", "rewound checkpoint", "changed context inputs", "unavailable graph"] as const)(
+    "rejects a historical v2 receipt when current evidence is %s", condition => {
+      const saved = readCommittedAgenda([agenda], scope, step)!
+      const block = progressBlock(1)
+      const blocks = condition === "malformed" ? [{ ...block, content: { invalid: true } }]
+        : condition === "duplicate" ? [block, block]
+          : condition === "foreign source" ? [{ ...block, source: "user_input" }]
+            : condition === "unavailable graph" ? [{ ...block, content: {
+              schemaVersion: TASK_GRAPH_OBJECTIVE_PROGRESS_SCHEMA_VERSION, advisory: true, revision: null,
+              requirements: [{ id: "location-0", kind: "candidate_location_in", locations: ["berlin"], status: "unknown" }],
+            } }] : [block]
+      const original = receiptInputAt(goalDigest, 4, blocks)
+      const input = condition === "rewound checkpoint" ? {
+        ...original, context: { ...original.context, inputThroughSequence: 8n },
+      } : condition === "changed context inputs" ? {
+        ...original, context: { ...original.context, consumedInputIds: ["other-input"] },
+      } : original
+      expect(committedAgendaReceipt(saved, input)).toBeNull()
+    },
+  )
+
+  it("rejects a changed historical Goal, input checkpoint, base agenda, or current progress evidence", () => {
+    const saved = readCommittedAgenda([agenda], scope, step)!
+    const input = receiptInputAt(goalDigest, 4, [progressBlock(1)])
+    expect(committedAgendaReceipt(saved, { ...input, objectiveProgressGoalRevision: () => "cd".repeat(32) })).toBeNull()
+    expect(committedAgendaReceipt(saved, { ...input, inputThroughSequence: 10n })).toBeNull()
+    expect(committedAgendaReceipt(saved, { ...input, consumedInputIds: ["other-input"] })).toBeNull()
+    const changedAgenda = { ...input.agenda, signals: { ...input.agenda.signals, unresolved: { count: 1, ids: ["other-task"] } } }
+    expect(committedAgendaReceipt(saved, { ...input, agenda: changedAgenda })).toBeNull()
+    const stale = receiptInputAt(goalDigest, 3, input.context.blocks)
+    expect(buildCognitiveAgendaStepReceipt(stale)).toBeNull()
+    expect(committedAgendaReceipt(saved, stale)).toBeNull()
+  })
+
+  it("matches an exact current progress receipt and rejects changed or missing private progress", () => {
+    const input = receiptInputAt(goalDigest, 4, [progressBlock(1)])
+    const current = buildCognitiveAgendaStepReceipt(input)
+    expect(current).toMatchObject({ schemaVersion: COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION,
+      objectiveProgressSnapshot: { requirements: [{ status: "active" }] } })
+    const saved = readCommittedAgenda([{ ...agenda, payload: current }], scope, step)!
+    expect(committedAgendaReceipt(saved, input)).toEqual(current)
+    expect(committedAgendaReceipt(saved, receiptInputAt(goalDigest, 4, [progressBlock(1, "failed")]))).toBeNull()
+    expect(committedAgendaReceipt(saved, receiptInputAt())).toBeNull()
   })
 
   it.each([
