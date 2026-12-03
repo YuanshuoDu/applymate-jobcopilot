@@ -3,8 +3,11 @@ import {
   parseTaskGraphSnapshot,
   projectPlanLedger,
   projectTaskGraphVerificationSummary,
+  taskGraphFinalAnalystFreshPlanFactsInput,
+  taskGraphFinalAnalystFreshPlanProofInput,
   taskGraphFinalAnalystReplacementFactsInput,
   taskGraphFinalAnalystReplacementProofInput,
+  type TaskGraphFinalAnalystFreshPlanProofPositions,
   type TaskGraphVerificationDisplayNode,
 } from '@jobcopilot/agent-protocol'
 
@@ -22,6 +25,7 @@ import {
   type TaskGraphSourceRoleResultStatus,
   type TaskGraphSourceTaskStatus,
 } from './final-task-graph-source-manifest'
+import { parseFinalTaskGraphFreshPlanProof } from './final-task-graph-fresh-plan-manifest'
 
 const MAX_TASK_GRAPH_NODES = 11
 
@@ -109,6 +113,8 @@ export function projectFinalTaskGraphSourceDetail(input: {
 
   if (!isCanonicalTaskGraphSourceManifest(input.finalItemId, manifest)) return null
   const replacement = parseFinalTaskGraphAnalystReplacementProof(content?.taskGraphSources)
+  const freshPlanReplacement = parseFinalTaskGraphFreshPlanProof(content?.taskGraphSources)
+  if (replacement && freshPlanReplacement) return null
   if (replacement) {
     const { proof, ...positions } = replacement
     const facts = taskGraphFinalAnalystReplacementFactsInput(finalItem.taskId, graph.content, rows, positions)
@@ -117,13 +123,15 @@ export function projectFinalTaskGraphSourceDetail(input: {
       positions, factsDigest: createHash('sha256').update(facts).digest('hex') })
     if (!preimage || createHash('sha256').update(preimage).digest('hex') !== proof) return null
   }
+  if (freshPlanReplacement && !validFreshPlanReplacement(input, finalItem, graph, rows, manifest.graphRevision, freshPlanReplacement)) return null
+  const failedHistoricalIndex = replacement?.originalNodeIndex ?? freshPlanReplacement?.originalNodeIndex
   const historicalNodeIndices = manifest.schemaVersion === TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2
     || manifest.schemaVersion === TASK_GRAPH_SOURCES_SCHEMA_VERSION_V3 || manifest.schemaVersion === TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4
     ? new Set(manifest.historicalNodeIndices) : new Set<number>()
   for (const nodeIndex of historicalNodeIndices) {
     const historicalNode = snapshot.nodes[nodeIndex]
     const historicalTask = historicalNode && taskById.get(historicalNode.taskId)
-    if (nodeIndex === replacement?.originalNodeIndex && historicalTask?.status === 'failed') continue
+    if (nodeIndex === failedHistoricalIndex && historicalTask?.status === 'failed') continue
     if (!historicalNode || !historicalTask || historicalTask.status !== 'completed'
       || (historicalTask.role !== 'scout' && historicalTask.role !== 'analyst')
       || historicalNode.templateId !== historicalTask.role) return null
@@ -177,6 +185,18 @@ export function projectFinalTaskGraphSourceDetail(input: {
     ...(selectedSource.roleResultStatus ? { roleResultStatus: selectedSource.roleResultStatus } : {}),
     verification: verification ?? { status: 'unavailable' },
   }
+}
+
+function validFreshPlanReplacement(input: { finalItemId: string; userId: string; sessionId: string }, finalItem: Record<string, unknown>,
+  graph: Record<string, unknown>, rows: readonly unknown[], graphRevision: number,
+  privateProof: TaskGraphFinalAnalystFreshPlanProofPositions & { proof: string }): boolean {
+  const { proof, ...positions } = privateProof
+  const digestCanonicalJson = (canonicalJson: string) => createHash('sha256').update(canonicalJson, 'utf8').digest('hex')
+  const facts = taskGraphFinalAnalystFreshPlanFactsInput(finalItem.taskId as string, graph.content, rows, positions, digestCanonicalJson)
+  const preimage = facts && taskGraphFinalAnalystFreshPlanProofInput({ finalItemId: input.finalItemId, graphRevision,
+    rootTaskId: finalItem.taskId as string, userId: input.userId, sessionId: input.sessionId, turnId: finalItem.turnId as string,
+    positions, factsDigest: digestCanonicalJson(facts) })
+  return !!preimage && digestCanonicalJson(preimage) === proof
 }
 
 export function parseTaskGraphSourcesFromFinalContent(value: unknown): FinalTaskGraphSourceManifest | null {
