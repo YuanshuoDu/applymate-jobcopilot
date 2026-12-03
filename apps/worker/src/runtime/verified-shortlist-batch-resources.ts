@@ -1,5 +1,6 @@
 import type pg from "pg"
 import {
+  OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
   parseVerifiedShortlistSelectionBinding,
   SELECTED_JOB_BATCH_PREPARATION_INTENT,
   VERIFIED_SHORTLIST_SELECTION_SCHEMA,
@@ -85,15 +86,26 @@ export async function loadVerifiedShortlistBatchResources(input: Readonly<{
      WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND session."userId" = $3
        AND turn."source" = 'user' AND turn."status" = 'completed' AND turn."rootTaskId" = $4
        AND (turn."executionMode" IS NULL OR turn."executionMode" = 'canonical_task_graph')
-       AND turn."input"->'intent' = jsonb_build_object('kind', 'interactive_discovery_shortlist', 'version', 1)`,
+       AND (turn."input"->'intent' = jsonb_build_object('kind', 'interactive_discovery_shortlist', 'version', 1)
+         OR (turn."executionMode" = 'canonical_task_graph'
+           AND turn."input"->'intent' = jsonb_build_object('kind', 'objective_task_graph_execution', 'version', 1)))`,
     [source.sourceTurnId, lease.sessionId, lease.userId, source.rootTaskId],
   )
   const sourceTurn = sourceResult.rows[0]
   if (!sourceTurn || sourceTurn.id !== source.sourceTurnId || sourceTurn.sessionId !== lease.sessionId
     || sourceTurn.userId !== lease.userId || sourceTurn.source !== "user" || sourceTurn.status !== "completed"
     || sourceTurn.rootTaskId !== source.rootTaskId
-    || (sourceTurn.executionMode !== null && sourceTurn.executionMode !== "canonical_task_graph")
-    || !exactIntent(sourceTurn.input, DISCOVERY_INTENT)) return null
+    || (sourceTurn.executionMode !== null && sourceTurn.executionMode !== "canonical_task_graph")) return null
+
+  if (sourceTurn.executionMode === "canonical_task_graph"
+    && exactIntent(sourceTurn.input, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind)) {
+    const { lockCurrentObjectiveShortlistJobMaterial, readCompletedObjectiveShortlist } = await import("./subagents/objective-verified-shortlist-proof.js")
+    const receipt = await readCompletedObjectiveShortlist(client, lease.userId, source)
+    const selected = receipt && selectBoundCandidates(binding, receipt.candidates)
+    if (!selected || !await lockCurrentObjectiveShortlistJobMaterial(client, lease.userId, selected)) return null
+    return slotsForJobs(selected.map(({ jobId }) => jobId))
+  }
+  if (!exactIntent(sourceTurn.input, DISCOVERY_INTENT)) return null
 
   const rootResult = await client.query<RootRow>(
     `SELECT task."id", task."sessionId", task."turnId", task."rootTaskId", task."parentTaskId",
@@ -123,19 +135,35 @@ export async function loadVerifiedShortlistBatchResources(input: Readonly<{
   if (graph.rootTaskId !== source.rootTaskId || !graph.item || graph.item.id !== source.graphItemId
     || graph.item.revision !== source.graphRevision || !graph.snapshot || graph.snapshot.nodes.length === 0) return null
 
-  const selectedSet = new Set(binding.selectedJobIds)
-  const orderedJobIds = shortlist.items.map(item => item.jobId).filter(jobId => selectedSet.has(jobId))
-  if (orderedJobIds.length !== binding.selectedJobIds.length
-    || orderedJobIds.some((jobId, index) => jobId !== binding.selectedJobIds[index])) return null
+  return selectOwnedSlots(client, lease.userId, binding, shortlist.items)
+}
+
+async function selectOwnedSlots(client: QueryClient, userId: string, binding: VerifiedShortlistSelectionBinding,
+  candidates: readonly { readonly jobId: string }[]): Promise<readonly SelectedJobBatchSlot[] | null> {
+  const selected = selectBoundCandidates(binding, candidates)
+  if (!selected) return null
+  const orderedJobIds = selected.map(({ jobId }) => jobId)
 
   const jobs = await client.query<{ id: string }>(
     `SELECT "id" FROM "Job" WHERE "userId" = $1 AND "id" = ANY($2::text[]) FOR KEY SHARE`,
-    [lease.userId, orderedJobIds],
+    [userId, orderedJobIds],
   )
   const ownedJobIds = new Set(jobs.rows.map(row => row.id))
   if (jobs.rows.length !== orderedJobIds.length || ownedJobIds.size !== orderedJobIds.length
     || orderedJobIds.some(id => !ownedJobIds.has(id))) return null
 
+  return slotsForJobs(orderedJobIds)
+}
+
+function selectBoundCandidates<T extends { readonly jobId: string }>(
+  binding: VerifiedShortlistSelectionBinding, candidates: readonly T[],
+): T[] | null {
+  const selected = candidates.filter(({ jobId }) => binding.selectedJobIds.includes(jobId))
+  return selected.length === binding.selectedJobIds.length
+    && selected.every(({ jobId }, index) => jobId === binding.selectedJobIds[index]) ? selected : null
+}
+
+function slotsForJobs(orderedJobIds: readonly string[]): readonly SelectedJobBatchSlot[] {
   return Object.freeze(orderedJobIds.map((jobId, index) => Object.freeze({
     slotId: SELECTED_JOB_BATCH_SLOT_IDS[index]!, jobId,
   })))
