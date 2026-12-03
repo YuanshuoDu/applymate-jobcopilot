@@ -1,5 +1,6 @@
 import { validTaskGraphResultEnvelopeKeys } from './plan-ledger-task-graph-metadata.js'
 import { parsePlanLedgerTaskGraphSnapshotNodes, PLAN_LEDGER_MAX_PERSISTED_NODES, PLAN_LEDGER_MAX_SNAPSHOT_BYTES } from './plan-ledger-package-refs.js'
+import { validTaskGraphPinnedRootCriteria } from './plan-ledger-pinned-root-criteria.js'
 
 export { PLAN_LEDGER_MAX_PERSISTED_NODES }
 
@@ -170,8 +171,13 @@ function safePreview(value: unknown): value is PlanLedgerEvidencePreview | null 
 export function parseTaskGraphSnapshot(value: unknown): TaskGraphSnapshot | null {
   try {
     const content = typeof value === 'string' ? JSON.parse(value) as unknown : value
-    if (!record(content) || !exact(content, ['schemaVersion', 'nodes']) || content.schemaVersion !== TASK_GRAPH_SCHEMA_VERSION
-      || bytes(content) > PLAN_LEDGER_MAX_SNAPSHOT_BYTES) return null
+    if (!record(content)) return null
+    const pinned = Object.hasOwn(content, 'rootSuccessCriteria')
+    const keys = pinned ? ['schemaVersion', 'nodes', 'rootSuccessCriteria'] : ['schemaVersion', 'nodes']
+    if (!exact(content, keys) || !Object.values(Object.getOwnPropertyDescriptors(content))
+      .every(descriptor => descriptor.enumerable && Object.hasOwn(descriptor, 'value'))) return null
+    if (pinned && (!RuntimeTextEncoder || !validTaskGraphPinnedRootCriteria(content.rootSuccessCriteria, new RuntimeTextEncoder()))) return null
+    if (content.schemaVersion !== TASK_GRAPH_SCHEMA_VERSION || bytes(content) > PLAN_LEDGER_MAX_SNAPSHOT_BYTES) return null
     const nodes = parsePlanLedgerTaskGraphSnapshotNodes(content.nodes)
     return nodes ? { nodes } : null
   } catch { return null }
