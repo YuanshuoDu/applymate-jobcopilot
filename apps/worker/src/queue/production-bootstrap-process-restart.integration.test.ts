@@ -15,6 +15,65 @@ const RESULT_MARKER = "durable-child-result-after-process-restart"
 const FINAL_MARKER = "parent-resumed-from-durable-child-result"
 const DUPLICATE_REDELIVERY_JOB_ID = "00000000-0000-4000-8000-000000000547"
 
+type RestartSetupPhase =
+  | "recovery_scanner_import"
+  | "turn_queue_import"
+  | "subagent_queue_import"
+  | "redis_ping"
+  | "turn_queue_ready"
+  | "child_queue_ready"
+  | "user_seed"
+  | "session_seed"
+
+type RestartSetupOutcome = "started" | "completed" | "failed"
+type RestartSetupReporter = (phase: RestartSetupPhase, outcome: RestartSetupOutcome) => void
+
+function reportRestartSetupPhase(phase: RestartSetupPhase, outcome: RestartSetupOutcome): void {
+  process.stdout.write(`PROCESS_RESTART_SETUP phase=${phase} outcome=${outcome}\n`)
+}
+
+async function runRestartSetupPhase<T>(
+  phase: RestartSetupPhase,
+  operation: () => Promise<T>,
+  report: RestartSetupReporter = reportRestartSetupPhase,
+): Promise<T> {
+  const mark = (outcome: RestartSetupOutcome) => {
+    try { report(phase, outcome) } catch { /* Diagnostics do not change fixture behavior. */ }
+  }
+  mark("started")
+  try {
+    const result = await operation()
+    mark("completed")
+    return result
+  } catch (error: unknown) {
+    mark("failed")
+    throw error
+  }
+}
+
+describe("parent restart setup diagnostics", () => {
+  it("reports only a fixed phase and completed outcome for successful setup", async () => {
+    const markers: Array<[RestartSetupPhase, RestartSetupOutcome]> = []
+    await expect(runRestartSetupPhase("redis_ping", async () => "ready", (phase, outcome) => {
+      markers.push([phase, outcome])
+    })).resolves.toBe("ready")
+    expect(markers).toEqual([["redis_ping", "started"], ["redis_ping", "completed"]])
+  })
+
+  it("reports a failed phase and preserves the original setup error", async () => {
+    const markers: Array<[RestartSetupPhase, RestartSetupOutcome]> = []
+    const original = new Error("private setup detail")
+    const report: RestartSetupReporter = (phase, outcome) => {
+      markers.push([phase, outcome])
+      throw new Error("diagnostic writer failed")
+    }
+    await expect(runRestartSetupPhase("session_seed", async () => {
+      throw original
+    }, report)).rejects.toBe(original)
+    expect(markers).toEqual([["session_seed", "started"], ["session_seed", "failed"]])
+  })
+})
+
 function dedicatedDatabaseUrl(): string | null {
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
   if (!value) return null
@@ -1540,18 +1599,21 @@ describeWithServices("production bootstrap recovery across a Worker process rest
     process.env.REDIS_URL = redisUrl!
     process.env.DATABASE_URL = databaseUrl!
     const [turnModule, turnQueueModule, childModule] = await Promise.all([
-      import("../runtime/turns/recovery-scanner.js"),
-      import("../runtime/turns/turn-queue.js"),
-      import("./subagent-queue.js"),
+      runRestartSetupPhase("recovery_scanner_import", () => import("../runtime/turns/recovery-scanner.js")),
+      runRestartSetupPhase("turn_queue_import", () => import("../runtime/turns/turn-queue.js")),
+      runRestartSetupPhase("subagent_queue_import", () => import("./subagent-queue.js")),
     ])
     turnJobKey = turnModule.turnJobId
     childJobKey = childModule.subagentJobId
     pool = new Pool({ connectionString: databaseUrl!, max: 5 })
     redis = new Redis(redisUrl!, { maxRetriesPerRequest: null, connectTimeout: 2_000, retryStrategy: attempt => attempt > 3 ? null : 100 })
-    await redis.ping()
+    await runRestartSetupPhase("redis_ping", () => redis!.ping())
     turnQueue = new Queue(turnQueueModule.TURN_QUEUE_NAME, { connection: redis, skipVersionCheck: true })
     childQueue = new Queue(childModule.SUBAGENT_QUEUE_NAME, { connection: redis, skipVersionCheck: true })
-    await Promise.all([turnQueue.waitUntilReady(), childQueue.waitUntilReady()])
+    await Promise.all([
+      runRestartSetupPhase("turn_queue_ready", () => turnQueue!.waitUntilReady()),
+      runRestartSetupPhase("child_queue_ready", () => childQueue!.waitUntilReady()),
+    ])
 
     const suffix = randomUUID()
     ids = {
@@ -1562,9 +1624,15 @@ describeWithServices("production bootstrap recovery across a Worker process rest
     }
     turnFixtureIds.add(ids.turnId)
     fixtureSessionIds.add(ids.sessionId)
-    await pool.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`, [ids.userId, `${ids.userId}@example.invalid`])
-    await pool.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
-      VALUES ($1, $2, 'Resume a parent Turn after its child completes', 'running', 'test', CURRENT_TIMESTAMP)`, [ids.sessionId, ids.userId])
+    await runRestartSetupPhase("user_seed", () => pool!.query(
+      `INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+      [ids.userId, `${ids.userId}@example.invalid`],
+    ))
+    await runRestartSetupPhase("session_seed", () => pool!.query(
+      `INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+       VALUES ($1, $2, 'Resume a parent Turn after its child completes', 'running', 'test', CURRENT_TIMESTAMP)`,
+      [ids.sessionId, ids.userId],
+    ))
   }, 20_000)
 
   afterAll(async () => {
