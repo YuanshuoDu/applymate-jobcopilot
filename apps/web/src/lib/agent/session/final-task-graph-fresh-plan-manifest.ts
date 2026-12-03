@@ -13,9 +13,10 @@ const PROOF_KEYS = ['admissionDigest', 'originalNodeIndex', 'repairNodeIndex', '
 export type FinalTaskGraphFreshPlanProof = TaskGraphFinalAnalystFreshPlanProofPositions & Readonly<{ proof: string }>
 
 export function parseFinalTaskGraphFreshPlanProof(value: unknown): FinalTaskGraphFreshPlanProof | null {
-  const row = record(value), proofRow = record(row?.analystReplacement)
-  if (!row || !exactKeys(row, MANIFEST_KEYS) || row.schemaVersion !== TASK_GRAPH_FINAL_ANALYST_FRESH_PLAN_STORAGE_SCHEMA
-    || !proofRow || !exactKeys(proofRow, PROOF_KEYS)) return null
+  const row = record(value)
+  if (!row || !exactKeys(row, MANIFEST_KEYS) || row.schemaVersion !== TASK_GRAPH_FINAL_ANALYST_FRESH_PLAN_STORAGE_SCHEMA) return null
+  const proofRow = record(row.analystReplacement)
+  if (!proofRow || !exactKeys(proofRow, PROOF_KEYS)) return null
   const { proof, ...candidate } = proofRow
   const positions = parseTaskGraphFinalAnalystFreshPlanProofPositions(candidate)
   return positions && typeof proof === 'string' && /^[a-f0-9]{64}$/.test(proof) ? { ...positions, proof } : null
@@ -51,7 +52,10 @@ function record(value: unknown): Record<string, unknown> | null {
 function exactKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
   try {
     const keys = Reflect.ownKeys(value)
-    return keys.length === expected.length && keys.every(key => typeof key === 'string' && expected.includes(key)
-      && Object.hasOwn(Object.getOwnPropertyDescriptor(value, key) ?? {}, 'value'))
+    return keys.length === expected.length && keys.every(key => {
+      if (typeof key !== 'string' || !expected.includes(key)) return false
+      const descriptor = Object.getOwnPropertyDescriptor(value, key)
+      return !!descriptor && Object.hasOwn(descriptor, 'value') && descriptor.enumerable === true
+    })
   } catch { return false }
 }

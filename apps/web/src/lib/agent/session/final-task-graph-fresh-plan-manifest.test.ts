@@ -38,6 +38,23 @@ describe('V6 fresh-plan final source sidecar', () => {
     ]) expect(parseFinalTaskGraphFreshPlanProof(value)).toBeNull()
   })
 
+  it('rejects accessors and non-enumerable entries without invoking getters', () => {
+    let invoked = false
+    const getterEnvelope = { ...v6 }
+    Object.defineProperty(getterEnvelope, 'analystReplacement', { enumerable: true, get: () => { invoked = true; throw Error('private') } })
+    expect(parseFinalTaskGraphFreshPlanProof(getterEnvelope)).toBeNull()
+    const getterProof = { ...v6.analystReplacement }
+    Object.defineProperty(getterProof, 'proof', { enumerable: true, get: () => { invoked = true; throw Error('private') } })
+    expect(parseFinalTaskGraphFreshPlanProof({ ...v6, analystReplacement: getterProof })).toBeNull()
+    const hiddenEnvelope = { ...v6 }
+    Object.defineProperty(hiddenEnvelope, 'schemaVersion', { value: v6.schemaVersion, enumerable: false })
+    expect(parseFinalTaskGraphFreshPlanProof(hiddenEnvelope)).toBeNull()
+    const hiddenProof = { ...v6.analystReplacement }
+    Object.defineProperty(hiddenProof, 'proof', { value: v6.analystReplacement.proof, enumerable: false })
+    expect(parseFinalTaskGraphFreshPlanProof({ ...v6, analystReplacement: hiddenProof })).toBeNull()
+    expect(invoked).toBe(false)
+  })
+
   it('requires every old mapped Scout to be omitted as history and every fresh Scout to remain current', () => {
     const proof = parseFinalTaskGraphFreshPlanProof(v6)!
     expect(freshPlanSourceProjectionMatches(publicManifest, proof)).toBe(true)
