@@ -14,7 +14,8 @@ import {
   type NativeExplicitOwnerBuildMode,
 } from "./root-task-history-explicit-owner-build-dispatch-mode.js"
 
-type Pool = Pick<pg.Pool, "connect">
+export type RootTaskHistoryEligibleOwnerBuildNominationPool = Pick<pg.Pool, "connect">
+type Pool = RootTaskHistoryEligibleOwnerBuildNominationPool
 type Candidate = Readonly<{ userId: string; jobId: string }>
 type Cursor = Readonly<{ createdAt: string; id: string }>
 type Row = Record<string, unknown>
@@ -37,7 +38,6 @@ const PAGES_PER_POLL = 4
 const POLL_MS = 5_000
 const JOB_ID = /^root-task-history-eligible-owner-build-[0-9a-f]{64}$/
 const OUTBOX_ID = /^agent-outbox-(root-task-history-eligible-owner-build-[0-9a-f]{64})$/
-export type RootTaskHistoryEligibleOwnerBuildNominationPool = Pool
 export type RootTaskHistoryEligibleOwnerBuildDispatcherOptions = Readonly<{
   nominationPool: RootTaskHistoryEligibleOwnerBuildNominationPool
 }> & (Readonly<{ mode?: never }> | Readonly<{ mode: NativeExplicitOwnerBuildMode }>)

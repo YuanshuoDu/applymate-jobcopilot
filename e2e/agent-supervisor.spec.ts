@@ -17,6 +17,8 @@ const UNLISTED_WAIT_TARGET_TASK = 'task-unlisted-wait-target'
 const OLDEST_HISTORY_TURN = 'fixture-oldest-history-turn'
 const OLDEST_HISTORY_ROOT_TASK = 'fixture-oldest-history-root'
 const APPROVAL_ID = 'fixture-approval-a'
+const SUBMIT_RECEIPT_NONCE = 'fixture-submit-receipt-nonce'
+const SUBMIT_QUEUE_TASK_ID = 'fixture-submit-queue-task'
 const SELECTED_JOB_TURN_A = 'fixture-preparation-turn'
 const SELECTED_JOB_TURN_B = 'fixture-preparation-turn-next'
 const ORDINARY_CHAT_TURN = 'fixture-ordinary-chat-turn'
@@ -117,6 +119,7 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
     turnHistoryRequests: [] as string[],
     taskHistoryRequests: [] as string[],
     rootTaskLookupRequests: [] as string[],
+    waitTargetLookupRequests: [] as string[],
     rootWaitGraphTaskLookups: [] as Array<{
       method: string; queryKeys: string[]; taskIds: string[]; graphItemId: string | null; graphTurnId: string | null
       rootTaskId: string | null; graphRevision: string | null; verificationSummaryVersion: string | null
@@ -137,6 +140,12 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
       approvalId: string
       body: Record<string, unknown>
       idempotencyKey: string | undefined
+    }>,
+    approvalNonceReads: [] as Array<{ sessionId: string; approvalId: string }>,
+    applicationActions: [] as Array<{
+      sessionId: string
+      body: Record<string, unknown>
+      acknowledgement: { queued: true; taskId: string; duplicate: false } | null
     }>,
     selectedJobStarted: selectedJobTurnGateRegression,
     selectedJobRequests: [] as Array<Record<string, unknown>>,
@@ -348,6 +357,29 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
           ] },
       })
     }
+    if (resource === 'approvals' && route.request().method() === 'GET') {
+      const approvalId = parts[5] ?? ''
+      fixture.approvalNonceReads.push({ sessionId, approvalId })
+      return json(route, {
+        approvalId,
+        receiptNonce: SUBMIT_RECEIPT_NONCE,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      })
+    }
+    if (resource === 'actions' && route.request().method() === 'POST') {
+      const body = route.request().postDataJSON() as Record<string, unknown>
+      const expectedBody = {
+        type: 'approval_response', approvalId: APPROVAL_ID, decision: 'approved',
+        expectedTurnId: TURN_A, expectedRevision: 1, receiptNonce: SUBMIT_RECEIPT_NONCE,
+      }
+      const exactBody = sessionId === SESSION_A && Object.keys(body).sort().join(',') === Object.keys(expectedBody).sort().join(',')
+        && Object.entries(expectedBody).every(([key, value]) => body[key] === value)
+      const acknowledgement = exactBody ? { queued: true as const, taskId: SUBMIT_QUEUE_TASK_ID, duplicate: false as const } : null
+      fixture.applicationActions.push({ sessionId, body, acknowledgement })
+      return acknowledgement
+        ? json(route, acknowledgement, 200)
+        : json(route, { error: 'Application action did not match the mounted fixture' }, 409)
+    }
     if (resource === 'approvals' && route.request().method() === 'POST') {
       fixture.approvalDecisions.push({
         sessionId,
@@ -355,7 +387,7 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
         body: route.request().postDataJSON() as Record<string, unknown>,
         idempotencyKey: route.request().headers()['idempotency-key'],
       })
-      return json(route, { disposition: 'resolved' }, 202)
+      return json(route, { error: 'Canonical submission approvals must use the application action route' }, 409)
     }
     if (resource === 'turns') {
       fixture.turnHistoryRequests.push(`${url.pathname}${url.search}`)
@@ -426,18 +458,31 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
     if (resource === 'tasks') {
       const taskIds = url.searchParams.getAll('taskId')
       if (rootWaitTargetProjectionOnly && taskIds.length > 0) {
+        const method = route.request().method()
+        const queryKeys = [...url.searchParams.keys()]
         if (sessionId === SESSION_A && url.searchParams.has('graphItemId')) {
-          fixture.rootWaitGraphTaskLookups.push({ method: route.request().method(), queryKeys: [...url.searchParams.keys()], taskIds,
+          fixture.rootWaitGraphTaskLookups.push({ method, queryKeys, taskIds,
             graphItemId: url.searchParams.get('graphItemId'), graphTurnId: url.searchParams.get('graphTurnId'),
             rootTaskId: url.searchParams.get('rootTaskId'), graphRevision: url.searchParams.get('graphRevision'),
             verificationSummaryVersion: url.searchParams.get('verificationSummaryVersion') })
           return json(route, { tasks: [], page: { hasMore: false, nextCursor: null } })
         }
-        fixture.rootTaskLookupRequests.push(`${route.request().method()} ${url.pathname}${url.search}`)
-        const exactRootWaitLookup = sessionId === SESSION_A && route.request().method() === 'GET' && taskIds.length === 1
-          && taskIds[0] === ROOT_WAIT_TASK && [...url.searchParams.keys()].join(',') === 'taskId'
-        return json(route, { tasks: exactRootWaitLookup ? [rootWaitTask(sessionId)] : [],
-          page: { hasMore: false, nextCursor: null } })
+        const request = `${method} ${url.pathname}${url.search}`
+        const exactRootLookup = sessionId === SESSION_A && method === 'GET' && taskIds.length === 1 && taskIds[0] === ROOT_WAIT_TASK
+          && queryKeys.join(',') === 'taskId'
+        if (exactRootLookup) {
+          fixture.rootTaskLookupRequests.push(request)
+          return json(route, { tasks: [rootWaitTask(sessionId)], page: { hasMore: false, nextCursor: null } })
+        }
+        fixture.waitTargetLookupRequests.push(request)
+        const exactTargetLookup = sessionId === SESSION_A && method === 'GET' && taskIds.length === 1 && taskIds[0] === WAIT_TARGET_TASK
+          && queryKeys.join(',') === 'taskId'
+        const target = exactTargetLookup ? [{
+          id: WAIT_TARGET_TASK, sessionId, turnId: TURN_A, rootTaskId: ROOT_WAIT_TASK, parentTaskId: ROOT_WAIT_TASK,
+          role: 'analyst', taskType: 'research', status: 'queued', goal: 'Inspect the awaited child', hasResult: false,
+          attemptCount: 1, failureReason: null, createdAt: times.created, updatedAt: times.updated,
+        }] : []
+        return json(route, { tasks: target, page: { hasMore: false, nextCursor: null } })
       }
       fixture.taskHistoryRequests.push(`${url.pathname}${url.search}`)
       fixture.tasksQueryCount += 1
@@ -745,13 +790,20 @@ test('real page mounts the shared timeline, supervisor tree, and isolated sessio
   await expect(approveButton).toBeEnabled()
   await approveButton.click()
   await expect(approveButton).toBeDisabled()
-  await expect.poll(() => fixture.approvalDecisions.length).toBe(1)
-  expect(fixture.approvalDecisions[0]).toMatchObject({
+  await expect.poll(() => fixture.applicationActions.length).toBe(1)
+  expect(fixture.approvalNonceReads).toEqual([{ sessionId: SESSION_A, approvalId: APPROVAL_ID }])
+  expect(fixture.applicationActions[0]).toMatchObject({
     sessionId: SESSION_A,
-    approvalId: APPROVAL_ID,
-    body: { expectedTurnId: TURN_A, expectedRevision: 1, decision: 'approved' },
+    body: {
+      type: 'approval_response', approvalId: APPROVAL_ID, decision: 'approved',
+      expectedTurnId: TURN_A, expectedRevision: 1, receiptNonce: SUBMIT_RECEIPT_NONCE,
+    },
+    acknowledgement: { queued: true, taskId: SUBMIT_QUEUE_TASK_ID, duplicate: false },
   })
-  expect(fixture.approvalDecisions[0]?.idempotencyKey).toMatch(/^agent-approval-/)
+  expect(Object.keys(fixture.applicationActions[0]!.body).sort()).toEqual([
+    'approvalId', 'decision', 'expectedRevision', 'expectedTurnId', 'receiptNonce', 'type',
+  ])
+  expect(fixture.approvalDecisions).toEqual([])
 
   await page.evaluate(() => fetch('/__agent_fixture__/lifecycle', { method: 'POST' }))
 
@@ -1329,11 +1381,12 @@ test('restores a current Root wait omitted from both history pages through its s
   const listedTarget = waitCard.locator(`[data-agent-wait-target="${WAIT_TARGET_TASK}"]`)
   const unlistedTarget = waitCard.locator(`[data-agent-wait-target="${UNLISTED_WAIT_TARGET_TASK}"]`)
   await expect(listedTarget).toBeVisible()
-  await expect(listedTarget.getByRole('button')).toHaveCount(0)
+  await expect(listedTarget.getByRole('button')).toBeVisible()
   await expect(unlistedTarget).toBeVisible()
-  await expect(unlistedTarget.getByRole('button')).toHaveCount(0)
+  await expect(unlistedTarget.getByRole('button')).toBeVisible()
   await expect.poll(() => fixture.rootTaskLookupRequests.length).toBeGreaterThan(0)
   expect(fixture.rootTaskLookupRequests.every(request => request === expectedLookup)).toBe(true)
+  expect(fixture.waitTargetLookupRequests).toEqual([])
   expect(graphLookupValid()).toBe(true)
   expect(fixture.rootWaitPagedTurnIds).toContain(OLDEST_HISTORY_TURN)
   expect(fixture.rootWaitPagedTurnIds).not.toContain(TURN_A)
@@ -1359,9 +1412,17 @@ test('restores a current Root wait omitted from both history pages through its s
   expect(fixture.rootTaskLookupRequests.every(request => request === expectedLookup)).toBe(true)
   expect(graphLookupValid()).toBe(true)
   await expect(waitCard.locator(`[data-agent-wait-target="${WAIT_TARGET_TASK}"]`)).toBeVisible()
-  await expect(waitCard.locator(`[data-agent-wait-target="${WAIT_TARGET_TASK}"]`).getByRole('button')).toHaveCount(0)
+  expect(fixture.waitTargetLookupRequests).toEqual([])
+  expect(fixture.waitParentIds.every(taskId => taskId === ROOT_WAIT_TASK)).toBe(true)
+  const expectedTargetLookup = `GET /api/agent/sessions/${encodeURIComponent(SESSION_A)}/tasks?taskId=${encodeURIComponent(WAIT_TARGET_TASK)}`
+  await waitCard.locator(`[data-agent-wait-target="${WAIT_TARGET_TASK}"]`).getByRole('button').click()
+  const targetNode = page.locator(`[data-task-node-id="task:${WAIT_TARGET_TASK}"]`)
+  await expect(targetNode).toBeVisible()
+  await expect(targetNode).toHaveAttribute('aria-current', 'true')
+  await expect.poll(() => fixture.waitTargetLookupRequests).toEqual([expectedTargetLookup])
+  expect(graphLookupValid()).toBe(true)
   expect(fixture.turnHistoryRequests.every(request => !hasCursor(request))).toBe(true)
   expect(fixture.taskHistoryRequests.every(request => !hasCursor(request))).toBe(true)
-  expect(fixture.waitParentIds.every(taskId => taskId === ROOT_WAIT_TASK)).toBe(true)
+  await expect.poll(() => fixture.waitParentIds.at(-1)).toBe(WAIT_TARGET_TASK)
   expect(fixture.waitParentIds).not.toContain(UNLISTED_WAIT_TARGET_TASK)
 })
