@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto"
 
 import { Prisma } from "@prisma/client"
-import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, type InputContentPart, type TurnSource, type VerifiedShortlistSelectionBinding } from "@jobcopilot/agent-protocol"
+import type { InputContentPart, TurnSource, VerifiedShortlistSelectionBinding } from "@jobcopilot/agent-protocol"
 
 import { appendAgentEventWithOutboxInTransaction } from "../../session/fact-store"
 import { readRootOutputTokenBudgetSnapshot } from "../root-output-token-budget"
 import { activeTurnChanged, sessionNotFound } from "./errors"
+import { rootTurnExecutionData } from "./root-turn-execution-mode"
 import type { CommandDisposition, CommandIdentity, InterruptDisposition, ObjectiveVerificationRequirements, SelectedJobPreparationScope, ServerAgentTurnIntent } from "./types"
 
 export { fallbackDisposition, findExistingCommand } from "./existing-command"
@@ -100,26 +101,18 @@ export async function createRootTurn(
   options: RootTurnCreationOptions = {},
 ): Promise<ActiveTurn> {
   const goal = explicitGoal ?? (content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim() || "Process the provided content")
-  const selectedJobBatch = command.source === "user" && intent?.kind === SELECTED_JOB_BATCH_PREPARATION_INTENT.kind && intent.version === SELECTED_JOB_BATCH_PREPARATION_INTENT.version && verifiedShortlistSelection !== undefined && selectedJobPreparation === undefined && verificationRequirements === undefined
-  if ((intent?.kind === SELECTED_JOB_BATCH_PREPARATION_INTENT.kind || verifiedShortlistSelection !== undefined) && !selectedJobBatch) throw new Error("selected_job_batch_turn_binding_invalid")
+  const { input, ...mode } = rootTurnExecutionData(command, {
+    goal, content, selectedJobPreparation, intent, verificationRequirements, verifiedShortlistSelection,
+  })
   const turn = await tx.agentTurn.create({
     data: {
       id: randomUUID(),
       sessionId: command.sessionId,
       userId: command.userId,
-      ...(command.source === "user" && (selectedJobBatch || (intent?.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind
-        && intent.version === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.version)) ? { executionMode: "canonical_task_graph" as const } : {}),
+      ...mode,
       status: "queued",
       source: command.source,
-      input: json({
-        goal,
-        content,
-        clientMessageId: command.clientMessageId,
-        ...(selectedJobPreparation ? { selectedJobPreparation } : {}),
-        ...(intent ? { intent } : {}),
-        ...(selectedJobBatch ? { verifiedShortlistSelection } : {}),
-        ...(verificationRequirements !== undefined ? { verificationRequirements } : {}),
-      }),
+      input: json(input),
       modelProfileSnapshot: json({}),
       toolPolicySnapshot: json({}),
       budgetSnapshot: json(options.budgetSnapshot ?? readRootOutputTokenBudgetSnapshot()),

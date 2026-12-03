@@ -616,6 +616,9 @@ describe("AgentCommandService", () => {
     })
 
     expect(result.disposition).toBe("started")
+    expect(fake.tx.agentTurn.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({
+      source: "user", executionMode: "canonical_task_graph",
+    }) }))
     expect(fake.state.active?.input).toMatchObject({ selectedJobPreparation: { jobId: "job_1" } })
     expect(JSON.stringify(fake.state.items[0]?.content)).not.toContain("job_1")
   })
@@ -1293,6 +1296,18 @@ describe("AgentCommandService", () => {
     expect(fake.state.active).toBeNull()
     expect(fake.state.inputs).toHaveLength(0)
     expect(fake.state.items).toHaveLength(0)
+    expect(fake.state.events).toHaveLength(0)
+    expect(fake.state.outbox).toHaveLength(0)
+  })
+
+  it("does not replay a private reviewed-application request as an ordinary retry", async () => {
+    const input = { goal: "Review the selected job", content: [...content],
+      intent: { kind: "reviewed_application_review", version: 1, sourceTurnId: "source_turn", jobId: "job_1" } }
+    const fake = makeDb({ retryTarget: retryTarget("failed", input) })
+    await expect(new AgentCommandService(fake.db).retry(retryCommand("retry_reviewed")))
+      .rejects.toMatchObject({ code: "retry_input_invalid", status: 409 })
+    expect(fake.tx.agentTurn.create).not.toHaveBeenCalled()
+    expect(fake.state.inputs).toHaveLength(0)
     expect(fake.state.events).toHaveLength(0)
     expect(fake.state.outbox).toHaveLength(0)
   })
