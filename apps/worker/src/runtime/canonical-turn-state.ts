@@ -205,7 +205,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
         return left.sequence < right.sequence ? -1 : left.sequence > right.sequence ? 1 : left.id.localeCompare(right.id)
       })
     snapshot = await recoverCanonicalTurnQuestionContext({ client, lease, rootTaskId, steps: stepsResult.rows,
-      toolItems: itemsResult.rows, snapshot, priorHistory: history })
+      toolItems: itemsResult.rows, snapshot, snapshotThroughSequence, priorHistory: history, locationRenewalLease: lease, renewalScope: scope })
     snapshot = {
       ...snapshot,
       goal: { id: `turn-goal:${lease.turnId}`, content: goal },

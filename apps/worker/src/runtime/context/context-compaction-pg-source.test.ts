@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
+import type pg from "pg"
+import * as questionRecovery from "../question-answer-recovery.js"
+import { recoverCanonicalTurnQuestionContext } from "../turns/turn-question-runtime-support.js"
 
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import type { CompactionPgClient, CompactionPgPool } from "./context-compaction-pg-store.js"
@@ -30,7 +33,7 @@ const priorContent = {
   },
 }
 
-function fakePool(options: { readonly contextSnapshotId?: string | null; readonly selectedJobPreparation?: { readonly jobId: string } } = {}) {
+function fakePool(options: { readonly contextSnapshotId?: string | null; readonly selectedJobPreparation?: { readonly jobId: string }; readonly withQuestions?: boolean } = {}) {
   const calls: Array<{ sql: string; values: unknown[] }> = []
   const query = vi.fn(async (sql: string, values: unknown[] = []) => {
     calls.push({ sql, values })
@@ -53,7 +56,12 @@ function fakePool(options: { readonly contextSnapshotId?: string | null; readonl
         { id: "item-new", sessionId: owner.sessionId, turnId: owner.turnId, taskId: owner.taskId, type: "agent_message", status: "completed", content: { text: "tail item" }, sequence: "9" },
         { id: "child-item", sessionId: owner.sessionId, turnId: owner.turnId, taskId: "child-task", type: "agent_message", status: "completed", content: { text: "child output" }, sequence: "10" },
       ]
-      const rows = candidates.filter(row => (row.taskId === null || row.taskId === values[2]) && BigInt(row.sequence) > BigInt(String(values[1])))
+      if (options.withQuestions) candidates.push(...["old-native-question", "ordinary-question"].map((id, index) => ({
+        id, sessionId: owner.sessionId, turnId: owner.turnId, taskId: owner.taskId, type: "question", status: "completed",
+        content: { answer: index ? "ordinary answer" : "old location token" }, sequence: String(12 + index),
+      })))
+      const rows = candidates.filter(row => (row.taskId === null || row.taskId === values[2]) && BigInt(row.sequence) > BigInt(String(values[1]))
+        && !(row.id === values[3] && row.turnId === values[4] && row.taskId === values[2] && row.type === "question"))
       return { rows, rowCount: rows.length }
     }
     return { rows: [], rowCount: 0 }
@@ -63,7 +71,43 @@ function fakePool(options: { readonly contextSnapshotId?: string | null; readonl
   return { pool, calls, query, client }
 }
 
+async function quarantinedScope(sequence: string) {
+  const scope = { userId: owner.userId }
+  const toolObservations = [{ id: "compaction:item", content: { summary: "may contain old location token" } },
+    { id: "snapshot-working-state:session-a:7", content: { answers: ["may contain old location token"] } },
+    { id: "verified-scout", content: { result: "verified" } }]
+  const read = vi.spyOn(questionRecovery, "recoverAnsweredQuestionContext").mockResolvedValueOnce({
+    history: [], planningClarifications: [], unverifiedLocationQuestionItemId: "old-native-question", unverifiedLocationAnswerSequence: sequence,
+  })
+  try {
+    const snapshot = await recoverCanonicalTurnQuestionContext({ client: {} as pg.PoolClient, lease: owner,
+      rootTaskId: owner.rootTaskId, steps: [], toolItems: [], snapshotThroughSequence: 7n,
+      snapshot: { system: [], profile: [], businessRefs: [], toolObservations, steerHistory: [] }, priorHistory: [],
+      locationRenewalLease: owner, renewalScope: scope })
+    return { scope, snapshot }
+  } finally { read.mockRestore() }
+}
+
 describe("PostgreSQL context compaction source", () => {
+  it("omits only the private renewal source Question from the fence-owned narrative tail", async () => {
+    const fake = fakePool({ withQuestions: true }), { scope, snapshot } = await quarantinedScope("10")
+    const source = await createPgCompactionSource(fake.pool).load({ scope, owner })
+    expect(source?.items.map(item => item.id)).toContain("ordinary-question")
+    expect(source?.items.map(item => item.id)).not.toContain("old-native-question")
+    expect(snapshot.toolObservations).toHaveLength(3)
+    const query = fake.calls.find(call => call.sql.includes('FROM "agent_items"'))
+    expect(query?.values).toEqual([owner.sessionId, "7", owner.rootTaskId, "old-native-question", owner.turnId])
+    const separateOwner = await createPgCompactionSource(fake.pool).load({ scope, owner: { ...owner, leaseVersion: owner.leaseVersion + 1 } })
+    expect(separateOwner?.items.map(item => item.id)).toContain("old-native-question")
+  })
+
+  it("skips an overlapping opaque checkpoint and retains non-compaction observations in the main snapshot", async () => {
+    const fake = fakePool({ withQuestions: true }), { scope, snapshot } = await quarantinedScope("6")
+    await expect(createPgCompactionSource(fake.pool).load({ scope, owner })).resolves.toBeNull()
+    expect(snapshot.toolObservations.map(observation => observation.id)).toEqual(["verified-scout"])
+    expect(fake.calls.some(call => call.sql.includes('FROM "agent_items"'))).toBe(false)
+  })
+
   it("loads preserved state and only the narrative tail after the latest snapshot cursor", async () => {
     const fake = fakePool()
     const source = await createPgCompactionSource(fake.pool).load({ scope: { userId: owner.userId }, owner })

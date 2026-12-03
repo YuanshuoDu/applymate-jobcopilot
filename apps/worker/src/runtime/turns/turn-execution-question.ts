@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto"
+import type { HarnessModelRequest } from "@jobcopilot/agent-model"
+import { objectiveLocationRenewalControl, quarantinedObjectiveLocationQuestion } from "./turn-question-runtime-support.js"
 import { signalWasInterrupted } from "../interrupt/registry.js"
 import { isSessionPauseRequestedError } from "../session-gate.js"
-import { TurnQuestionStoreError, TurnQuestionSteeringRefreshCommittedError, parseTurnQuestionArguments, parseTurnQuestionIntentEnvelope, type TurnQuestionRecovery } from "./turn-question-contract.js"
+import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, TurnQuestionStoreError, TurnQuestionSteeringRefreshCommittedError, parseTurnQuestionArguments, parseTurnQuestionIntentEnvelope, type TurnQuestionRecovery } from "./turn-question-contract.js"
 import { toRepositoryJson, TurnEngineError, type ToolCallRecovery, type TurnEngineResult, type TurnEngineStep, type TurnEngineToolCall, type TurnEngineToolResult } from "./turn-engine-types.js"
 import type { ModelStepResult } from "./turn-engine-model.js"
 import { executionId, type TurnExecutionIdentity, type TurnExecutionOptions } from "./turn-execution-types.js"
@@ -27,10 +29,44 @@ export class TurnStateRefreshRetryError extends Error {
 export function isCommittedQuestionSteeringRefreshRetryError(error: unknown): error is TurnQuestionSteeringRefreshCommittedError {
   return error instanceof TurnQuestionSteeringRefreshCommittedError
 }
-
 export function isTurnStateRefreshRetryError(error: unknown): error is TurnStateRefreshRetryError | TurnQuestionSteeringRefreshCommittedError {
   return error instanceof TurnStateRefreshRetryError || isCommittedQuestionSteeringRefreshRetryError(error)
 }
+export const readTurnLocationRenewal = (options: TurnExecutionOptions) => objectiveLocationRenewalControl(options.scope, options.identity)
+export function assertTurnLocationRenewalSteering(options: TurnExecutionOptions, freshSteering: boolean): void {
+  if (freshSteering && quarantinedObjectiveLocationQuestion(options.scope, options.identity)) throw new TurnStateRefreshRetryError()
+}
+function isLocationRenewalCall(call: TurnEngineToolCall): boolean {
+  return call.name === "agent.ask_user" && parseTurnQuestionArguments(call.arguments)?.purpose === OBJECTIVE_ANALYST_LOCATION_PURPOSE
+}
+
+export function scopeLocationRenewalReplay(options: TurnExecutionOptions, recovery: readonly ToolCallRecovery[]): readonly ToolCallRecovery[] {
+  const renewal = readTurnLocationRenewal(options)
+  if (renewal && (options.childWaitClaimRecovery || options.childWaitOrphanRecovery || recovery.length > 1
+    || recovery.some(item => item.stepId !== renewal.stepId || item.call.id !== renewal.toolCallId || !isLocationRenewalCall(item.call)))) {
+    throw new TurnEngineError("persistence_conflict", "Objective location renewal has unrelated tool recovery")
+  }
+  return recovery
+}
+
+export function locationRenewalModelRequest(required: boolean, request: HarnessModelRequest): HarnessModelRequest {
+  if (!required) return request
+  const tools = request.tools.filter(tool => tool !== null && typeof tool === "object" && "name" in tool && tool.name === "agent.ask_user")
+  if (tools.length !== 1) throw new TurnEngineError("invalid_output", "Objective location confirmation tool is unavailable")
+  return { ...request, continuation: undefined, outputSchema: undefined, tools, toolChoice: { name: "agent.ask_user" },
+    messages: [...request.messages, { role: "system", content: [{ type: "text",
+      text: 'Ask the user to confirm the location again with agent.ask_user and {"purpose":"objective_analyst_location"}. Wait for the new selection.' }] }] }
+}
+
+export function enforceLocationRenewalOutput(required: boolean, output: ModelStepResult, identity: TurnExecutionIdentity): ModelStepResult {
+  if (!required) return output
+  const [call] = output.toolCalls
+  if (!call || !isLocationRenewalCall(call) || !nativeQuestionCallId(output, identity)) {
+    throw new TurnEngineError("invalid_output", "Objective location renewal requires the structured question")
+  }
+  return { ...output, text: "", reasoningSummary: "" }
+}
+
 export function nativeQuestionCallId(output: ModelStepResult, identity: TurnExecutionIdentity): string | null {
   const asks = output.toolCalls.filter(call => call.name === "agent.ask_user")
   if (asks.length === 0) return null
@@ -186,6 +222,15 @@ export async function recoverPendingNativeQuestion(
   recovered?: TurnQuestionRecovery | null,
 ): Promise<TurnEngineResult | null> {
   const pending = recovered === undefined ? await readPendingNativeQuestion(options, now) : recovered
+  const renewal = readTurnLocationRenewal(options)
+  if (pending?.status === "renewal_required") {
+    if (!renewal) throw new TurnEngineError("persistence_conflict", "Objective location renewal has no matching context")
+    return null
+  }
+  if (renewal && (!pending || !("toolCallId" in pending) || pending.status === "answered"
+    || pending.stepId !== renewal.stepId || pending.toolCallId !== renewal.toolCallId)) {
+    throw new TurnEngineError("persistence_conflict", "Objective location renewal no longer matches the durable question")
+  }
   if (!pending) return null
   if (pending.status === "replayable") throw new TurnStateRefreshRetryError()
   if (pending.status === "none" || pending.status === "answered") return null

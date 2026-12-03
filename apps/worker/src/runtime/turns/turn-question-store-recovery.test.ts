@@ -3,11 +3,11 @@ import { describe, expect, it, vi } from "vitest"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { issueNativeQuestionControlReceipt } from "./native-question-attestation.js"
 import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, OBJECTIVE_ANALYST_LOCATION_QUESTION, parseTurnQuestionArguments } from "./turn-question-contract.js"
-import { readTurnQuestionPlanningWait } from "./turn-question-planning-history.js"
+import { readTurnQuestionPlanningRenewal, readTurnQuestionPlanningWait } from "./turn-question-planning-history.js"
 import { questionId, questionItemId, type TurnQuestionQueryClient } from "./turn-question-store-guards.js"
 import { readPendingQuestion, recoverIncompleteQuestionCall } from "./turn-question-store-recovery.js"
 
-vi.mock("./turn-question-planning-history.js", () => ({ readTurnQuestionPlanningWait: vi.fn() }))
+vi.mock("./turn-question-planning-history.js", () => ({ readTurnQuestionPlanningRenewal: vi.fn(), readTurnQuestionPlanningWait: vi.fn() }))
 
 const owner: TurnExecutionOwnerFence = {
   kind: "turn", userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "root-1", rootTaskId: "root-1",
@@ -81,14 +81,16 @@ describe("native question store recovery", () => {
     const reclaimed = { ...owner, ownerId: "lease-2", leaseVersion: 3 }
     const client = { query } as unknown as TurnQuestionQueryClient
     const recover = () => readPendingQuestion(client, reclaimed, "in_progress", new Date("2026-09-01T00:00:12Z"))
-    vi.mocked(readTurnQuestionPlanningWait).mockResolvedValueOnce({
+    vi.mocked(readTurnQuestionPlanningRenewal).mockResolvedValueOnce({ summary: {
       observedPlanRevision: 2, graphRevisionAtAsk: 2, pendingSteerCount: 0, unconsumedSteerCount: 0, inputThroughSequence: "3",
-    }).mockResolvedValueOnce(null)
+    } }).mockResolvedValueOnce({ summary: null })
     await expect(recover()).resolves.toEqual({ status: "answered", stepId, toolCallId, waitId, itemId, turnId: owner.turnId })
-    expect(readTurnQuestionPlanningWait).toHaveBeenLastCalledWith(client,
-      { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId },
+    expect(readTurnQuestionPlanningRenewal).toHaveBeenLastCalledWith(client,
+      { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId,
+        ownerId: reclaimed.ownerId, leaseVersion: reclaimed.leaseVersion },
       { stepId, toolCallId, waitId, questionItemId: itemId })
     await expect(recover()).rejects.toMatchObject({ code: "question_conflict" })
+    expect(readTurnQuestionPlanningWait).not.toHaveBeenCalled()
   })
 
   it("recovers a started redacted result only with its exact private server attestation", async () => {

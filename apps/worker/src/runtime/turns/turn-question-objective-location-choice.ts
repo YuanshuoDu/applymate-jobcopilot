@@ -157,7 +157,7 @@ export async function readMissingObjectiveLocationIssuance(client: TurnQuestionQ
   if (matching.rows.length !== 0) return null
   const authority = await readAuthority(client, owner, plan, call)
   if (!authority) return null
-  const steer = await readTaskGraphConfirmedLocationSteer(client, owner, authority.inputThroughSequence)
+  const steer = await readTaskGraphConfirmedLocationSteer(client, scope(owner), authority.inputThroughSequence)
   const expected = buildReceipt(owner, plan, call, authority, steer)
   return expected && exactProjection(content, options(expected))
     ? { rootAttemptCount: expected.rootAttemptCount, objectiveScopeDigest: expected.objectiveScopeDigest,

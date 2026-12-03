@@ -95,7 +95,8 @@ describe("Objective location question provenance", () => {
     f.events[0]!.payload = {}
     await expect(readMissingObjectiveLocationIssuance(f.client, owner, plan, call, exactAnswer)).resolves.toBeNull()
     f.events.length = 0
-    const source = await readMissingObjectiveLocationIssuance(f.client, owner, plan, call, exactAnswer)
+    const source = await readMissingObjectiveLocationIssuance(f.client, lease, plan, call, exactAnswer)
+    expect(readTaskGraphConfirmedLocationSteer).toHaveBeenLastCalledWith(f.client, owner, 8n)
     expect(source).toMatchObject({ rootAttemptCount: 1, graphRevision: 3, criterionId: "where" })
     expect(source).not.toHaveProperty("selectedLocation")
     await expect(readMissingObjectiveLocationIssuance(f.client, owner, plan, call, answer(projection, "dublin"))).resolves.toBeNull()

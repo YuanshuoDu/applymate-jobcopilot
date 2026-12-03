@@ -51,6 +51,9 @@ import { steeringReconciliationRecoveryError } from "./turn-execution-completion
 import { applyCompletionRecovery, FINAL_EVIDENCE_RECOVERY_FEEDBACK, tagTaskGraphRepairRecovery, TASK_GRAPH_RECOVERY_REVISION } from "./completion-recovery-context.js"
 import { TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, type TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
 import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
+import { OBJECTIVE_ANALYST_LOCATION_PURPOSE } from "./turn-question-contract.js"
+import { recoverCanonicalTurnQuestionContext } from "./turn-question-runtime-support.js"
+import * as questionRecovery from "../question-answer-recovery.js"
 import { TURN_SCHEDULED_GATE_CHOICE_SCHEMA, turnScheduledGateChoiceWaitId } from "./turn-question-gate-choice-contract.js"
 import { SCHEDULED_PIPELINE_RECOVERY_STEP_PROFILE_KEY, scheduledPipelineRecoveryStepMarker,
   withScheduledPipelineRecoveryStepProfile } from "../subagents/scheduled-pipeline-recovery-step.js"
@@ -304,7 +307,8 @@ function repeatedSearchModel(root: Fixture): ModelAdapter {
   }
 }
 
-function nativeQuestionFixture(recovery: unknown = { status: "none" }, callId = "ask-1") {
+function nativeQuestionFixture(recovery: unknown = { status: "none" }, callId = "ask-1",
+  callArgs: Record<string, unknown> = { question: "Which city?" }) {
   const root = fixture(identity("turn", "root-1")), timeline: string[] = []
   const baseStore = root.options.store
   const usage = { inputTokens: 10, outputTokens: 4, estimatedCostUsd: 0.02 }
@@ -321,7 +325,7 @@ function nativeQuestionFixture(recovery: unknown = { status: "none" }, callId = 
   const questionRouter = new ToolRouter(new ToolRegistry([createAskUserTool() as RuntimeToolDefinition]), new ToolLifecycle({ sink: new InMemoryToolLifecycleSink() }), questionPolicy)
   const model: ModelAdapter = { id: "fixture-model", profile, async *stream(request: HarnessModelRequest) {
     root.requests.push(request)
-    yield { type: "tool_call_completed", callId, name: "agent.ask_user", arguments: { question: "Which city?" } }
+    yield { type: "tool_call_completed", callId, name: "agent.ask_user", arguments: callArgs }
     yield { type: "usage", ...usage }
     yield { type: "completed", finishReason: "tool_calls" }
   } }
@@ -339,6 +343,24 @@ function nativeQuestionFixture(recovery: unknown = { status: "none" }, callId = 
     executeTool: createToolRouterExecutor(questionRouter),
   }
   return { ...root, timeline, usage, waitForQuestion, stageQuestionUsage, cancelPausedQuestion, readPendingQuestion }
+}
+
+async function installLocationRenewalContext(root: Fixture, pending: questionRecovery.PendingLocationRenewal = { nextOrdinal: 1 }) {
+  const identity = root.options.identity
+  if (identity.kind !== "turn") throw new Error("Expected a Root Turn fixture")
+  const oldQuestion = { id: "agent-question:item-old:question", content: { role: "assistant", type: "question", question: "Original question", options: [] } }
+  const oldAnswer = { id: "agent-question:item-old:answer", content: { role: "user", type: "answer", questionId: "old-wait", text: "unverified-location-token" } }
+  const recovered = vi.spyOn(questionRecovery, "recoverAnsweredQuestionContext").mockResolvedValueOnce({
+    history: [oldQuestion, oldAnswer], planningClarifications: [], unverifiedLocationQuestionItemId: "item-old",
+    unverifiedLocationAnswerSequence: "40", awaitingLocationRenewal: pending,
+  })
+  try {
+    const snapshot = await recoverCanonicalTurnQuestionContext({ client: {} as pg.PoolClient, lease: identity,
+      rootTaskId: identity.rootTaskId, steps: [], toolItems: [], snapshot: { ...root.options.snapshot, steerHistory: [oldQuestion, oldAnswer] },
+      priorHistory: [], locationRenewalLease: identity, renewalScope: root.options.scope })
+    root.options = { ...root.options, snapshot, resume: { nextOrdinal: 1, stepCount: 1, toolCallCount: 1,
+      inputThroughSequence: 0n, consumedInputIds: [], usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 } } }
+  } finally { recovered.mockRestore() }
 }
 
 function replaceHarnessRoute(
@@ -560,6 +582,66 @@ describe("owner-agnostic turn execution loop", () => {
     expect(root.stepStatuses).toEqual([])
     expect(root.events.some(event => event.type === "step.completed" || event.type === "turn.completed")).toBe(false)
     expect(root.finalResponses).toHaveLength(0)
+  })
+
+  it("uses only the structured ask tool on the first renewal request and never sends the old answer", async () => {
+    const root = nativeQuestionFixture({ status: "renewal_required" }, "replacement-call", { purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE })
+    root.options = { ...root.options, tools: [...root.options.tools, { name: "jobs.search", version: "1" }, { name: "agent.plan", version: "1" }] }
+    await installLocationRenewalContext(root)
+    await expect(runTurnExecutionLoop(root.options)).resolves.toMatchObject({ status: "waiting_for_user", waitId: "question-1" })
+    expect(root.requests).toHaveLength(1)
+    expect(root.requests[0]?.tools).toEqual([expect.objectContaining({ name: "agent.ask_user" })])
+    expect(root.requests[0]?.toolChoice).toEqual({ name: "agent.ask_user" })
+    expect(root.requests[0]?.continuation).toBeUndefined()
+    expect(JSON.stringify(root.requests[0]?.messages)).not.toContain("unverified-location-token")
+    expect(root.waitForQuestion).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ toolCallId: "replacement-call" }))
+    expect(root.events.some(event => event.type === "turn.completed")).toBe(false)
+  })
+
+  it("refuses a model final without the one structured renewal tool", async () => {
+    const root = nativeQuestionFixture({ status: "renewal_required" })
+    root.options = { ...root.options, model: { id: "fixture-model", profile, async *stream(request) {
+      root.requests.push(request)
+      yield { type: "text_delta", text: "This must not become a final answer" }
+      yield { type: "completed", finishReason: "stop" }
+    } } }
+    await installLocationRenewalContext(root)
+    await expect(runTurnExecutionLoop(root.options)).resolves.toMatchObject({ status: "failed", errorCode: "invalid_output" })
+    expect(root.requests).toHaveLength(1)
+    expect(root.waitForQuestion).not.toHaveBeenCalled()
+    expect(root.events.some(event => event.type === "turn.completed")).toBe(false)
+    expect(JSON.stringify(root.finalResponses)).not.toContain("This must not become a final answer")
+  })
+
+  it("does not execute an unrelated persisted tool before enforcing the renewal request", async () => {
+    const root = nativeQuestionFixture({ status: "renewal_required" })
+    const executeTool = vi.fn(root.options.executeTool)
+    root.options = { ...root.options, executeTool,
+      toolCallRecovery: [{ action: "replay", call: { id: "search-old", name: "jobs.search", arguments: {} }, toolVersion: "1",
+        stepId: "old-step", callItem: { id: "search-item", revision: 1 } }] }
+    await installLocationRenewalContext(root)
+    await expect(runTurnExecutionLoop(root.options)).resolves.toMatchObject({ status: "failed", errorCode: "persistence_conflict" })
+    expect(executeTool).not.toHaveBeenCalled()
+    expect(root.requests).toHaveLength(0)
+    expect(root.waitForQuestion).not.toHaveBeenCalled()
+  })
+
+  it("rechecks a fresh steer claimed after canonical renewal recovery before making a model request", async () => {
+    const root = nativeQuestionFixture({ status: "renewal_required" }, "replacement-call", { purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE })
+    await installLocationRenewalContext(root)
+    addSteeringInput(root)
+    await expect(runTurnExecutionLoop(root.options)).rejects.toMatchObject({ code: "turn_state_refresh_retry_required" })
+    expect(root.requests).toHaveLength(0)
+    expect(root.waitForQuestion).not.toHaveBeenCalled()
+  })
+
+  it("restores a registered replacement as the same waiting item without another model or wait write", async () => {
+    const root = nativeQuestionFixture({ status: "waiting", stepId: "registered-step", toolCallId: "registered-call",
+      waitId: "registered-wait", itemId: "registered-item", turnId: "turn-1" })
+    await installLocationRenewalContext(root, { nextOrdinal: null, stepId: "registered-step", toolCallId: "registered-call" })
+    await expect(runTurnExecutionLoop(root.options)).resolves.toMatchObject({ status: "waiting_for_user", waitId: "registered-wait" })
+    expect(root.requests).toHaveLength(0)
+    expect(root.waitForQuestion).not.toHaveBeenCalled()
   })
 
   it.each(["+353 87 123 4567", "alex@example.com", "sk_live_sensitive_token_abc"])(

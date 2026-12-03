@@ -1,7 +1,8 @@
 import type pg from "pg"
 import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, parseTurnQuestionIntentEnvelope, TURN_QUESTION_INTENT_SCHEMA } from "./turn-question-contract.js"
 import { readObjectiveLocationQuestionProof } from "./turn-question-objective-location-choice.js"
-import { readObjectiveLocationRenewalSource, type LocationRenewalOwner, type LocationRenewalSource } from "./turn-question-objective-location-renewal.js"
+import { readObjectiveLocationRenewalSource, readRetainedLocationScout, verifyObjectiveLocationRenewalAnswer,
+  type LocationRenewalOwner, type LocationRenewalSource, type ReadLocationRenewalLink } from "./turn-question-objective-location-renewal.js"
 import { completedQuestionResult, questionConflict, questionId, questionItemId, type TurnQuestionQueryClient } from "./turn-question-store-guards.js"
 import {
   parseTurnQuestionPlanningReceipt, summarizeTurnQuestionPlanningReceipt, turnQuestionPlanningEventKey,
@@ -10,13 +11,17 @@ import {
   type TurnQuestionPlanningWaitRef,
 } from "./turn-question-planning-contract.js"
 import { steeringReconciliationId, steeringReconciliationSequence } from "../subagents/steering-reconciliation-contract.js"
+import { SESSION_WORK_ADMISSION } from "../session-gate.js"
+import { loadTaskGraph } from "../subagents/task-graph-pg-state.js"
+import { readTaskGraphConfirmedLocationSteer } from "../subagents/task-graph-confirmed-location-steer.js"
+import { canonicalTaskGraphJson } from "../subagents/task-graph-snapshot.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
 type EventRow = Row & { id: string; idempotencyKey: string; payload: unknown }
-type RenewalProbe = {
-  owner: LocationRenewalOwner; nextStepId?: string; source?: LocationRenewalSource
-}
+type RenewalProbe = { owner: LocationRenewalOwner; nextStepId?: string; source?: LocationRenewalSource }
+type RenewalLease = Pick<LocationRenewalOwner, "ownerId" | "leaseVersion">
+type Issuance = NonNullable<Awaited<ReturnType<typeof readObjectiveLocationQuestionProof>>>
 const QUESTION_ITEM_KEYS = ["answer", "answerAvailable", "options", "question", "questionId", "stage", "toolCallId", "waitKind"].sort().join(",")
 const ANSWERED_QUESTION_ITEM_KEYS = [...QUESTION_ITEM_KEYS.split(","), "answeredAt"].sort().join(",")
 function object(value: unknown): Row | null {
@@ -76,6 +81,7 @@ async function eventRows(client: Queryable, owner: TurnQuestionPlanningReadOwner
 async function validateQuestionLineage(client: TurnQuestionQueryClient, owner: TurnQuestionPlanningReadOwner,
   wait: TurnQuestionPlanningWaitRef, answeredOnly: boolean,
   onMissing?: (call: Awaited<ReturnType<typeof completedQuestionResult>>, content: Row, revision: unknown) => Promise<LocationRenewalSource | null>,
+  onIssuance?: (issuance: NonNullable<Awaited<ReturnType<typeof readObjectiveLocationQuestionProof>>>) => Promise<boolean>,
 ): Promise<LocationRenewalSource | undefined> {
   const ownerIdentity = { sessionId: owner.sessionId, turnId: owner.turnId, taskId: owner.rootTaskId }
   const call = await completedQuestionResult(client, ownerIdentity, wait.stepId, wait.toolCallId)
@@ -92,11 +98,13 @@ async function validateQuestionLineage(client: TurnQuestionQueryClient, owner: T
   }
   let renewal: LocationRenewalSource | undefined
   if (call.intent.purpose === OBJECTIVE_ANALYST_LOCATION_PURPOSE) {
-    if (!await readObjectiveLocationQuestionProof(client, owner, wait, call, content)) {
+    const issuance = await readObjectiveLocationQuestionProof(client, owner, wait, call, content)
+    if (!issuance) {
       renewal = item.status === "completed" ? await onMissing?.(call, content, item.revision) ?? undefined : undefined
       if (!renewal) throw questionConflict(`planning clarification intent ${wait.waitId}`)
-    }
+    } else if (onIssuance && !await onIssuance(issuance)) throw questionConflict("planning clarification renewal resume")
   } else {
+    if (onIssuance) throw questionConflict("planning clarification renewal intent")
     const waitIntent = parseTurnQuestionIntentEnvelope({ schemaVersion: TURN_QUESTION_INTENT_SCHEMA, kind: "user_question", stage: "user_input",
       question: content.question, options: content.options })
     if (!waitIntent || JSON.stringify(waitIntent) !== JSON.stringify(call.intent)) throw questionConflict(`planning clarification intent ${wait.waitId}`)
@@ -122,7 +130,8 @@ async function validateQuestionLineage(client: TurnQuestionQueryClient, owner: T
 }
 
 async function readOne(client: Queryable, owner: TurnQuestionPlanningReadOwner, wait: TurnQuestionPlanningWaitRef,
-  rows: readonly EventRow[], answeredOnly: boolean, probe?: RenewalProbe): Promise<TurnQuestionPlanningSummary | null> {
+  rows: readonly EventRow[], answeredOnly: boolean, probe?: RenewalProbe, link?: ReadLocationRenewalLink,
+  lease?: RenewalLease): Promise<TurnQuestionPlanningSummary | null> {
   const expectedKey = turnQuestionPlanningEventKey(owner.turnId, wait.waitId)
   const matching = rows.filter(row => {
     const payload = object(row.payload)
@@ -139,7 +148,8 @@ async function readOne(client: Queryable, owner: TurnQuestionPlanningReadOwner, 
   const renewal = await validateQuestionLineage(client, owner, wait, answeredOnly, probe
     ? (call, questionContent, questionRevision) => readObjectiveLocationRenewalSource(client, {
       owner: probe.owner, plan: receipt, call, questionContent, questionRevision, stepPlanningSequence: event.sequence, nextStepId: probe.nextStepId,
-    }) : undefined)
+    }) : undefined, link ? async issue => await verifyObjectiveLocationRenewalAnswer(client, owner, receipt, issue, link, event.sequence)
+      && (!lease || await currentRenewalAnswer(client, owner, lease, link, issue)) : undefined)
   const outbox = await client.query(`SELECT "id" FROM "agent_outbox" WHERE "idempotencyKey" = $1`, [`agent-event:${event.id}`])
   if (outbox.rows.length !== 0) throw questionConflict(`private planning clarification outbox ${wait.waitId}`)
   if (probe && renewal) {
@@ -158,6 +168,46 @@ export async function readTurnQuestionPlanningRenewal(client: Queryable, owner: 
   const probe: RenewalProbe = { owner, nextStepId }
   const summary = await readOne(client, owner, wait, await eventRows(client, owner, [wait]), true, probe)
   return { summary, ...(probe.source ? { source: probe.source } : {}) }
+}
+
+async function currentRenewalAnswer(client: Queryable, owner: TurnQuestionPlanningReadOwner, lease: RenewalLease,
+  link: ReadLocationRenewalLink, issue: Issuance): Promise<boolean> {
+  const { sessionId, userId, turnId, rootTaskId } = owner, { receipt } = issue
+  const { rows } = await client.query<Row>(`SELECT session."eventSequence" AS "currentSequence" FROM "agent_sessions" AS session
+    JOIN "agent_turns" AS turn ON turn."id" = $3 AND turn."sessionId" = session."id" AND turn."userId" = $2 AND turn."rootTaskId" = $4
+    JOIN "sub_agent_tasks" AS root ON root."id" = $4 AND root."sessionId" = session."id" AND root."turnId" = turn."id"
+      AND root."interruptRequestedAt" IS NULL AND root."closedAt" IS NULL AND root."attemptCount" = $7
+      AND root."rootTaskId" = root."id" AND root."parentTaskId" IS NULL AND root."status" IN ('running', 'waiting_for_user')
+    WHERE session."id" = $1 AND session."userId" = $2 AND ${SESSION_WORK_ADMISSION}
+      AND turn."status" = 'in_progress' AND turn."leaseOwnerId" = $5 AND turn."leaseVersion" = $6 AND turn."leaseExpiresAt" > clock_timestamp()
+      AND NOT EXISTS (SELECT 1 FROM "agent_inputs" AS steer WHERE steer."sessionId" = $1 AND steer."userId" = $2
+        AND steer."targetTurnId" = $3 AND steer."delivery" = 'steer' AND steer."cancelledAt" IS NULL AND steer."acceptedSequence" > $8)`,
+  [sessionId, userId, turnId, rootTaskId, lease.ownerId, lease.leaseVersion, receipt.rootAttemptCount, receipt.inputThroughSequence])
+  const currentSequence = steeringReconciliationSequence(rows[0]?.currentSequence)
+  if (rows.length !== 1 || currentSequence === null || currentSequence <= link.linkedAt) return false
+  const steer = await readTaskGraphConfirmedLocationSteer(client, { sessionId, userId, turnId, rootTaskId }, currentSequence)
+  if (receipt.confirmedLocationSteerSequence === null ? steer.kind !== "absent"
+    : steer.kind !== "confirmed" || steer.acceptedInputSequence.toString() !== receipt.confirmedLocationSteerSequence) return false
+  const scope = { ...owner, parentTaskId: rootTaskId }, graph = await loadTaskGraph(client, scope, false)
+  const revision = graph.state?.revision, scout = await readRetainedLocationScout(client, owner, graph)
+  if (!scout || canonicalTaskGraphJson(scout) !== canonicalTaskGraphJson(link.source.scout) || revision === undefined
+    || revision < link.source.graphRevision) return false
+  if (revision === link.source.graphRevision) return true
+  const matching = graph.snapshot?.nodes.filter(node => node.templateId === "analyst" && node.dependsOn.includes(scout.nodeKey))
+  const analyst = matching?.length === 1 ? matching[0] : undefined
+  if (!analyst) return false
+  const { readObjectiveAnalystLocationPlanBinding } = await import("../subagents/task-graph-analyst-location-binding.js")
+  const binding = await readObjectiveAnalystLocationPlanBinding(client, scope, graph, analyst)
+  return binding.kind === "bound" && binding.binding.answer.issuanceEventId === issue.eventId
+}
+
+export async function readAnsweredObjectiveLocationRenewal(client: Queryable, owner: TurnQuestionPlanningReadOwner,
+  link: ReadLocationRenewalLink, activeLease?: RenewalLease): Promise<TurnQuestionPlanningSummary> {
+  const waitId = questionId(owner, link.stepId, link.toolCallId)
+  const wait = { waitId, questionItemId: questionItemId(waitId), stepId: link.stepId, toolCallId: link.toolCallId }
+  const summary = await readOne(client, owner, wait, await eventRows(client, owner, [wait]), true, undefined, link, activeLease)
+  if (!summary) throw questionConflict("planning clarification renewal receipt")
+  return summary
 }
 
 export async function readTurnQuestionPlanningWait(client: Queryable, owner: TurnQuestionPlanningReadOwner,

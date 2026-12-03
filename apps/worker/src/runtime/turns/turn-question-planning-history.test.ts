@@ -1,11 +1,15 @@
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
-import { hashContent } from "@jobcopilot/shared"
+import { hashContent, redactAgentEvent } from "@jobcopilot/shared"
+import * as taskGraph from "../subagents/task-graph-pg-state.js"
+import * as steerProof from "../subagents/task-graph-confirmed-location-steer.js"
+import * as locationBinding from "../subagents/task-graph-analyst-location-binding.js"
+import * as renewalSource from "./turn-question-objective-location-renewal.js"
 import { describe, expect, it, vi } from "vitest"
 import { questionId, questionItemId, type TurnQuestionQueryClient } from "./turn-question-store-guards.js"
 import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, OBJECTIVE_ANALYST_LOCATION_QUESTION, parseTurnQuestionArguments, TURN_QUESTION_INTENT_SCHEMA } from "./turn-question-contract.js"
 import { issueNativeQuestionControlReceipt } from "./native-question-attestation.js"
 import {
-  readTurnQuestionPlanningHistory, readTurnQuestionPlanningWait,
+  readAnsweredObjectiveLocationRenewal, readTurnQuestionPlanningHistory, readTurnQuestionPlanningWait,
 } from "./turn-question-planning-history.js"
 import { turnQuestionPlanningEventKey, TURN_QUESTION_PLANNING_EVENT_TYPE, TURN_QUESTION_PLANNING_SCHEMA_VERSION } from "./turn-question-planning-contract.js"
 
@@ -27,7 +31,8 @@ function event(wait: typeof first, overrides: Record<string, unknown> = {}): Rec
       inputCheckpoint: { throughSequence: "8", consumedInputIds: ["original"] } }, ...overrides }
 }
 
-type StructuredFixture = { input: unknown; result: unknown; issuance: readonly Record<string, unknown>[] }
+type StructuredFixture = { input: unknown; result: unknown; issuance: readonly Record<string, unknown>[];
+  resumeEvents?: readonly Record<string, unknown>[]; currentLease?: readonly Record<string, unknown>[] }
 const objectiveGoal = "Discover roles"
 const objectiveInput = { goal: objectiveGoal, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
   verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v2",
@@ -43,6 +48,8 @@ function client(events: readonly Record<string, unknown>[], answered = true, que
       attemptCount: 1, inputThroughSequence: "8" }] }
     if (sql.includes('FROM "agent_turns"')) return { rows: [{ id: owner.turnId }], rowCount: 1 }
     if (sql.includes('AS "planningSequence"')) return { rows: structured?.issuance ?? [] }
+    if (sql.includes('AS "currentSequence"')) return { rows: structured?.currentLease ?? [] }
+    if (sql.includes('ORDER BY "sequence" LIMIT 5')) return { rows: structured?.resumeEvents ?? [] }
     if (sql.includes('FROM "agent_events"')) {
       const keys = values?.[1] as readonly string[] | undefined, waitIds = values?.[3] as readonly string[] | undefined
       const questionItemIds = values?.[8] as readonly string[] | undefined
@@ -108,6 +115,81 @@ describe("turn question planning clarification history", () => {
     }])
     const missing = client([plan], true, content, { input, result, issuance: [] })
     await expect(readTurnQuestionPlanningHistory(missing, owner, [first])).rejects.toMatchObject({ code: "question_conflict" })
+  })
+
+  it("rechecks the resumed replacement under the active lease and preserves the strict historical read after a valid Analyst bind", async () => {
+    const input = { purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE }, lease = { ownerId: "new-worker", leaseVersion: 4 }
+    const scope = { ...owner, parentTaskId: owner.rootTaskId }
+    const locations = ["berlin", "dublin"], issuanceEventId = "new-location-issue"
+    const objectiveScopeDigest = hashContent({ goal: objectiveGoal, criteria: [objectiveGoal],
+      requirements: [{ id: "where", kind: "candidate_location_in", locations }] })
+    const attestation = issueNativeQuestionControlReceipt({
+      identity: { ...owner, stepId: second.stepId, taskId: owner.rootTaskId }, toolCallId: second.toolCallId,
+      toolName: "agent.ask_user", toolVersion: "1", actorRole: "orchestrator", capabilities: ["canManageChildren"],
+      requestInput: input, effectiveInput: input, toolOutput: parseTurnQuestionArguments(input),
+    })!.attestation
+    const result = { toolCallId: second.toolCallId, errorCode: null,
+      output: { question: "[REDACTED]", choices: [] }, nativeQuestionAttestation: attestation }
+    const plan = event(second, { sequence: "24" })
+    const issuance = { ...plan, id: issuanceEventId, type: "agent.plan.objective_location_question", sequence: "21",
+      idempotencyKey: `turn:${owner.turnId}:event:objective-location-question:${second.waitId}`, planning: plan.payload, planningSequence: "24",
+      published: false, payload: { ...owner, ...second, schemaVersion: "agent-harness.v2.objective-location-question.v1", rootAttemptCount: 1,
+        callItemId: "call-item", resultItemId: "result-item", graphRevisionAtAsk: 3, inputThroughSequence: "8",
+        criterionId: "where", confirmedLocationSteerSequence: null, locations, objectiveScopeDigest } }
+    const options = locations.map(label => ({ label, value: `objective-location:v1_${hashContent([second.waitId, label]).slice(7)}` }))
+    const content = { question: OBJECTIVE_ANALYST_LOCATION_QUESTION, options, answer: options[1]!.value,
+      answeredAt: "2026-10-21T10:00:00.000Z" }
+    const { turnId, sessionId, rootTaskId } = owner, { waitId, questionItemId: itemId, toolCallId } = second
+    const identity = { waitKind: "question", waitId, itemId, turnId, toolCallId, status: "answered" },
+      payload = { ...identity, nextTurnRevision: 7, answerAvailable: true }
+    const route = { sessionId, turnId, itemId, actor: "user" as const, taskId: null,
+      correlationId: turnId, causationId: "answer-new", outboxTopic: "agent.turn.wakeup" }
+    const resumeEvents = [
+      { sessionId, turnId, id: "question-started", sequence: "23", type: "item.started", actor: "orchestrator", taskId: rootTaskId,
+        itemId, correlationId: itemId, causationId: waitId, idempotencyKey: `agent-wait:${itemId}:started`,
+        payload: { itemId, waitKind: "question", questionId: waitId, toolCallId } },
+      { sessionId, turnId, id: "answer-new", sequence: "26", type: "question.answered", actor: "user", taskId: null,
+        itemId, correlationId: waitId, causationId: itemId, idempotencyKey: "agent-wait-command:answer-new", payload },
+      { ...route, id: "wake-new", sequence: "27", type: "turn.wakeup", idempotencyKey: "agent-wait-command:answer-new:wakeup",
+        payload: redactAgentEvent({ type: "turn.wakeup", body: "", data: payload, routing: route }).data },
+      { sessionId, turnId, id: "resume-new", sequence: "28", type: "turn.resumed", actor: "system", taskId: null,
+        itemId, correlationId: turnId, causationId: "wake-new", idempotencyKey: "agent-wakeup:wake-new:resumed",
+        payload: { ...identity, resumedFromEventId: "wake-new" } },
+    ]
+    const scout = { nodeKey: "scout", taskId: "scout-task", attemptCount: 1, nodeDigest: "a".repeat(64), resultDigest: "b".repeat(64),
+      evidenceDigest: "c".repeat(64), reportDigest: "d".repeat(64) }
+    const link: renewalSource.ReadLocationRenewalLink = { ...owner, schemaVersion: "agent-harness.v2.objective-location-question-renewal.v1",
+      stepId: second.stepId, toolCallId, issuanceEventId, linkedAt: 25n,
+      source: { sourceStepId: first.stepId, sourceStepOrdinal: 1, sourceCallId: first.toolCallId, sourceWaitId: first.waitId,
+        sourceQuestionItemId: first.questionItemId, rootAttemptCount: 1, graphRevision: 3, objectiveScopeDigest, criterionId: "where",
+        answerEventId: "old-answer", sourceAnswerSequence: "13", wakeupEventId: "old-wake", resumeEventId: "old-resume", scout } }
+    const state = { input, result, issuance: [issuance], resumeEvents, currentLease: [{ currentSequence: "30" }] }
+    const db = client([plan], true, content, state)
+    const matchingGraph = { state: { revision: 3 }, snapshot: { nodes: [] } }
+    const graph = vi.spyOn(taskGraph, "loadTaskGraph").mockResolvedValue(matchingGraph as never)
+    const retained = vi.spyOn(renewalSource, "readRetainedLocationScout").mockResolvedValue(scout)
+    const steer = vi.spyOn(steerProof, "readTaskGraphConfirmedLocationSteer").mockResolvedValue({ kind: "absent" })
+    const binding = vi.spyOn(locationBinding, "readObjectiveAnalystLocationPlanBinding").mockResolvedValue({ kind: "bound",
+      binding: { answer: { issuanceEventId } } } as never)
+    const renewedSummary = { observedPlanRevision: 2, graphRevisionAtAsk: 3, pendingSteerCount: 1, unconsumedSteerCount: 1, inputThroughSequence: "8" }
+    try {
+      await expect(readAnsweredObjectiveLocationRenewal(db, owner, link, lease)).resolves.toEqual(renewedSummary)
+      expect(db.parameters).toContainEqual([sessionId, owner.userId, turnId, rootTaskId, lease.ownerId, lease.leaseVersion, 1, "8"])
+      const graphWithDrift = { ...matchingGraph, state: { revision: 4 } }
+      graph.mockResolvedValueOnce(graphWithDrift as never)
+      await expect(readAnsweredObjectiveLocationRenewal(db, owner, link, lease)).rejects.toMatchObject({ code: "question_conflict" })
+      steer.mockResolvedValueOnce({ kind: "confirmed", acceptedInputSequence: 29n, acceptedInputId: "other-steer", locations: ["berlin"] })
+      await expect(readAnsweredObjectiveLocationRenewal(db, owner, link, lease)).rejects.toMatchObject({ code: "question_conflict" })
+      const analyst = { templateId: "analyst", dependsOn: [scout.nodeKey] }
+      graph.mockResolvedValueOnce({ ...graphWithDrift, snapshot: { nodes: [analyst] } } as never)
+      await expect(readAnsweredObjectiveLocationRenewal(db, owner, link, lease)).resolves.toEqual(renewedSummary)
+      expect(binding).toHaveBeenCalledWith(db, scope, expect.anything(), analyst)
+      const historical = client([plan], true, content, { ...state, currentLease: [] })
+      await expect(readAnsweredObjectiveLocationRenewal(historical, owner, link)).resolves.toEqual(renewedSummary)
+      expect(historical.queries.some(sql => sql.includes('AS "currentSequence"'))).toBe(false)
+      const noResume = client([plan], true, content, { ...state, resumeEvents: resumeEvents.slice(0, -1) })
+      await expect(readAnsweredObjectiveLocationRenewal(noResume, owner, link)).rejects.toMatchObject({ code: "question_conflict" })
+    } finally { graph.mockRestore(); retained.mockRestore(); steer.mockRestore(); binding.mockRestore() }
   })
 
   it("returns only the safe summary from the validated receipt and owned Step linkage", async () => {

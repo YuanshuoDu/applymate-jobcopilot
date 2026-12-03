@@ -1,15 +1,38 @@
 import { isDeepStrictEqual } from "node:util"
 import type pg from "pg"
+import type { TenantScope } from "@jobcopilot/agent-protocol"
+import type { ExecutionOwnerFence } from "../execution-owner.js"
 
 import { mergeCanonicalTurnQuestionContext } from "../canonical-turn-question-context.js"
 import type { PriorHistoryEntry } from "../canonical-steering-markers.js"
-import { recoverAnsweredQuestionContext } from "../question-answer-recovery.js"
+import { recoverAnsweredQuestionContext, type PendingLocationRenewal } from "../question-answer-recovery.js"
 import type { ContextHistoryEntry, StepContextSnapshot } from "../context/step-context-builder.js"
 import type { TurnLease } from "./lease.js"
+import { steeringReconciliationSequence } from "../subagents/steering-reconciliation-contract.js"
 
 type RecoveryClient = Pick<pg.PoolClient, "query">
 type EntryContent = Record<string, unknown>
 const QUESTION_HISTORY_PREFIX = "agent-question:"
+type QuarantinedQuestion = Readonly<{ questionItemId: string; answerSequence: bigint }>
+type RenewalContext = Pick<TurnLease, "sessionId" | "turnId" | "ownerId" | "leaseVersion"> & {
+  rootTaskId: string; question: QuarantinedQuestion; pending?: PendingLocationRenewal
+}
+const renewals = new WeakMap<TenantScope, RenewalContext>()
+
+function currentRenewal(scope: TenantScope, owner: ExecutionOwnerFence): RenewalContext | undefined {
+  const renewal = renewals.get(scope)
+  if (renewal && owner.kind === "turn" && owner.taskId === owner.rootTaskId && owner.userId === scope.userId
+    && owner.sessionId === renewal.sessionId && owner.turnId === renewal.turnId && owner.rootTaskId === renewal.rootTaskId
+    && owner.ownerId === renewal.ownerId && owner.leaseVersion === renewal.leaseVersion) return renewal
+}
+
+export function objectiveLocationRenewalControl(scope: TenantScope, owner: ExecutionOwnerFence): PendingLocationRenewal | undefined {
+  return currentRenewal(scope, owner)?.pending
+}
+
+export function quarantinedObjectiveLocationQuestion(scope: TenantScope, owner: ExecutionOwnerFence): QuarantinedQuestion | undefined {
+  return currentRenewal(scope, owner)?.question
+}
 
 function content(entry: ContextHistoryEntry): EntryContent | null {
   return entry.content && typeof entry.content === "object" && !Array.isArray(entry.content)
@@ -72,6 +95,8 @@ export async function recoverCanonicalTurnQuestionContext(input: {
   snapshot: StepContextSnapshot
   priorHistory: readonly PriorHistoryEntry[]
   locationRenewalLease?: Pick<TurnLease, "ownerId" | "leaseVersion">
+  renewalScope?: TenantScope
+  snapshotThroughSequence?: bigint | null
 }): Promise<StepContextSnapshot> {
   const recovered = await recoverAnsweredQuestionContext(input.client, {
     lease: input.lease, rootTaskId: input.rootTaskId, steps: input.steps, toolItems: input.toolItems,
@@ -79,11 +104,21 @@ export async function recoverCanonicalTurnQuestionContext(input: {
     locationRenewalLease: input.locationRenewalLease,
   })
   const reconciled = reconcileRecoveredQuestionHistory(input.snapshot.steerHistory, recovered.history)
+  const { rootTaskId, lease, renewalScope, locationRenewalLease, snapshotThroughSequence } = input
   const unverified = recovered.unverifiedLocationQuestionItemId
+  const answerSequence = steeringReconciliationSequence(recovered.unverifiedLocationAnswerSequence)
+  if (renewalScope) renewals.delete(renewalScope)
+  if (unverified && answerSequence !== null && renewalScope && locationRenewalLease && rootTaskId && renewalScope.userId === lease.userId) {
+    renewals.set(renewalScope, { ...locationRenewalLease, sessionId: lease.sessionId, turnId: lease.turnId,
+      rootTaskId, question: { questionItemId: unverified, answerSequence }, pending: recovered.awaitingLocationRenewal })
+  }
   const acceptableHistory = unverified ? reconciled.historyToAppend.filter(entry => entry.id !== `agent-question:${unverified}:question`
     && entry.id !== `agent-question:${unverified}:answer`) : reconciled.historyToAppend
+  const overlappingSnapshot = answerSequence !== null && snapshotThroughSequence != null && snapshotThroughSequence >= answerSequence
+  const toolObservations = overlappingSnapshot ? input.snapshot.toolObservations.filter(observation =>
+    !observation.id.startsWith("compaction:") && !observation.id.startsWith("snapshot-working-state:")) : input.snapshot.toolObservations
   return mergeCanonicalTurnQuestionContext({
-    snapshot: { ...input.snapshot, steerHistory: reconciled.snapshotHistory }, priorHistory: input.priorHistory,
+    snapshot: { ...input.snapshot, steerHistory: reconciled.snapshotHistory, toolObservations }, priorHistory: input.priorHistory,
     recovered: { ...recovered, history: acceptableHistory },
   })
 }
