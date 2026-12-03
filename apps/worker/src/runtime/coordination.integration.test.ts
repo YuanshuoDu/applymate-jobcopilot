@@ -1,13 +1,16 @@
 import { randomUUID } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { Pool as PgPool, type PoolClient } from "pg"
 import type pg from "pg"
+import { applicationFillTerminalOnlyReceiptKey } from "@jobcopilot/shared"
 
 vi.mock("ioredis", () => ({ Redis: vi.fn().mockImplementation(() => ({ disconnect: vi.fn() })) }))
 
 import { enqueueSubagentTask } from "../queue/subagent-queue.js"
 import { dispatchPendingTurnOutbox } from "./turns/recovery-scanner.js"
-import { claimTurnLease, type TurnJobPayload, type TurnLease } from "./turns/lease.js"
+import { claimTurnLease, TurnPrivateCompletionPendingError, type TurnJobPayload, type TurnLease } from "./turns/lease.js"
+import { applicationFillTerminalOnlyRecoveryKey } from "./wakeup/application-fill-terminal-only-recovery-schema.js"
 import { runTurnJob } from "./turns/turn-queue.js"
 import { executeSpawn, executeWaitSubagents } from "./tools/coordination-executors.js"
 import type { CoordinationRuntimeOptions, CoordinationStore, CoordinationTaskView, DurableWaitPort } from "./tools/coordination-types.js"
@@ -146,7 +149,8 @@ type QueryResponse = { rows: Array<Record<string, unknown>>; rowCount: number }
 
 class IntegrationPg {
   readonly calls: string[] = []
-  readonly outbox: Array<{ id: string; aggregateId: string; topic: string; payload: Record<string, unknown>; attemptCount: number; publishedAt: Date | null }> = []
+  readonly outbox: Array<{ id: string; aggregateId: string; topic: string; idempotencyKey: string; payload: Record<string, unknown>; attemptCount: number; publishedAt: Date | null }> = []
+  afterPrivateCompletionRead?: () => void
   readonly state: { sessionStatus: string; turn: TurnState; wait: WaitState; stepStatus: string; consumeWrites: number; eventSequence: bigint }
   readonly events: EventState[] = []
   readonly client: { query: (sql: string, values?: readonly unknown[]) => Promise<QueryResponse>; release: () => void }
@@ -166,6 +170,9 @@ class IntegrationPg {
   turnRow(): Record<string, unknown> { return { ...this.state.turn } }
 
   private sessionRow(): QueryResponse { return this.state.sessionStatus === "running" ? { rows: [{ id: SESSION_ID, userId: USER_ID, status: "running" }], rowCount: 1 } : { rows: [], rowCount: 0 } }
+  private hasVisibleOutboxKey(keys: readonly unknown[]): boolean {
+    return this.outbox.some(row => row.aggregateId === SESSION_ID && keys.includes(row.idempotencyKey))
+  }
   private taskRow(task: SubagentTaskRecord): Record<string, unknown> { return { ...task, userId: task.userId, sessionId: task.sessionId, turnId: task.turnId, rootTaskId: task.rootTaskId, status: task.status } }
   private waitRow(): Record<string, unknown> { return { ...this.state.wait, targetTaskIds: [...this.state.wait.targetTaskIds], matchedTaskIds: [...this.state.wait.matchedTaskIds], result: this.state.wait.result, createdAt: NOW, deadlineAt: new Date(NOW.getTime() + 60_000) } }
 
@@ -173,6 +180,11 @@ class IntegrationPg {
     this.calls.push(sql)
     const trimmed = sql.trim()
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(trimmed) || sql.includes("set_config")) return { rows: [], rowCount: 0 }
+    if (trimmed === 'SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1') {
+      const found = this.hasVisibleOutboxKey(values)
+      this.afterPrivateCompletionRead?.()
+      return found ? { rows: [{ privateCompletion: true }], rowCount: 1 } : { rows: [], rowCount: 0 }
+    }
     if (sql.includes('SELECT clock_timestamp() AS "checkedAt"')) return { rows: [{ checkedAt: NOW }], rowCount: 1 }
     if (sql.includes('MIN(COALESCE(wait."nextReconcileAt", wait."suspendedAt"))')) {
       // This end-to-end fixture contains only the root task's wait; nested child waits are exercised separately.
@@ -207,7 +219,7 @@ class IntegrationPg {
       return eligible ? { rows: [{ ...this.turnRow(), sessionStatus: this.state.sessionStatus }], rowCount: 1 } : { rows: [], rowCount: 0 }
     }
     if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount"') && sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes('JOIN "agent_sessions" AS session') && sql.includes('session."id" = dispatch."aggregateId"')) {
-      const rows = this.state.sessionStatus === "running" ? this.outbox.filter(row => row.aggregateId === SESSION_ID && row.topic === "agent.turn.dispatch" && row.publishedAt === null).map(row => ({ id: row.id, aggregateId: SESSION_ID, payload: row.payload, attemptCount: row.attemptCount })) : []
+      const rows = this.state.sessionStatus === "running" ? this.outbox.filter(row => row.aggregateId === SESSION_ID && row.topic === "agent.turn.dispatch" && row.publishedAt === null).map(row => ({ id: row.id, aggregateId: SESSION_ID, idempotencyKey: row.idempotencyKey, payload: row.payload, attemptCount: row.attemptCount })) : []
       return { rows, rowCount: rows.length }
     }
     if (sql.includes('SELECT "id", "payload", "attemptCount"') && sql.includes('FROM "agent_outbox"')) {
@@ -215,7 +227,7 @@ class IntegrationPg {
       return { rows, rowCount: rows.length }
     }
     if (sql.includes('SELECT dispatch."id" FROM "agent_outbox" AS dispatch') && sql.includes('dispatch."aggregateId" = $2') && sql.includes('dispatch."topic" = $3') && sql.includes('dispatch."publishedAt" IS NULL') && sql.includes("FOR UPDATE")) {
-      const row = this.outbox.find(candidate => candidate.id === String(values[0]) && candidate.aggregateId === String(values[1]) && candidate.topic === String(values[2]) && candidate.publishedAt === null)
+      const row = this.outbox.find(candidate => candidate.id === String(values[0]) && candidate.aggregateId === String(values[1]) && candidate.topic === String(values[2]) && candidate.idempotencyKey === values[3] && candidate.attemptCount === values[4] && isDeepStrictEqual(candidate.payload, JSON.parse(String(values[5]))) && candidate.publishedAt === null)
       return row ? { rows: [{ id: row.id }], rowCount: 1 } : { rows: [], rowCount: 0 }
     }
     if (sql.includes('SELECT task."id", task."status", task."sessionId"') && sql.includes('task."id" <> $3')) {
@@ -250,7 +262,7 @@ class IntegrationPg {
     if (sql.includes('UPDATE "agent_wait_conditions" SET "suspendedAt"')) { this.state.wait.suspendedAt = new Date(String(values[1])); return { rows: [], rowCount: 1 } }
     if (sql.includes('UPDATE "agent_wait_conditions" SET "status" = $1')) { this.state.wait.status = String(values[0]) as WaitState["status"]; this.state.wait.matchedTaskIds = JSON.parse(String(values[1])) as string[]; return { rows: [{ id: this.state.wait.id }], rowCount: 1 } }
     if (sql.includes('SET "status" = \'in_progress\'')) {
-      if (this.state.turn.status !== "queued") return { rows: [], rowCount: 0 }
+      if (this.state.turn.status !== "queued" || this.hasVisibleOutboxKey(values.slice(5, 7))) return { rows: [], rowCount: 0 }
       this.state.turn.status = "in_progress"; this.state.turn.leaseOwnerId = String(values[2]); this.state.turn.leaseStartedAt = new Date(String(values[3])); this.state.turn.leaseExpiresAt = new Date(this.state.turn.leaseStartedAt.getTime() + Number(values[4])); this.state.turn.leaseVersion += 1; this.state.turn.revision += 1
       return { rows: [this.turnRow()], rowCount: 1 }
     }
@@ -280,14 +292,17 @@ class IntegrationPg {
       const payload = JSON.parse(String(values[3])) as Record<string, unknown>
       const event = this.events.find(candidate => candidate.id === String(payload.eventId))
       if (!event || payload.sessionId !== SESSION_ID || payload.turnId !== TURN_ID || payload.type !== event.type || payload.idempotencyKey !== event.idempotencyKey || JSON.stringify(payload.payload) !== JSON.stringify(event.payload)) throw new Error("event outbox fixture mismatch")
-      this.outbox.push({ id: String(values[0]), aggregateId: String(values[1]), topic: "agent.session.event", payload, attemptCount: 0, publishedAt: null })
+      this.outbox.push({ id: String(values[0]), aggregateId: String(values[1]), topic: "agent.session.event", idempotencyKey: String(values[2]), payload, attemptCount: 0, publishedAt: null })
       return { rows: [], rowCount: 1 }
     }
-    if (sql.startsWith('INSERT INTO "agent_outbox"')) { this.outbox.push({ id: String(values[0]), aggregateId: String(values[2]), topic: String(values[1]), payload: JSON.parse(String(values[4])) as Record<string, unknown>, attemptCount: 0, publishedAt: null }); return { rows: [], rowCount: 1 } }
+    if (sql.startsWith('INSERT INTO "agent_outbox"')) { this.outbox.push({ id: String(values[0]), aggregateId: String(values[2]), topic: String(values[1]), idempotencyKey: String(values[3]), payload: JSON.parse(String(values[4])) as Record<string, unknown>, attemptCount: 0, publishedAt: null }); return { rows: [], rowCount: 1 } }
     if (sql.startsWith('UPDATE "agent_outbox"')) {
-      const row = this.outbox.find(candidate => candidate.id === String(values[0]))
-      if (row) row.publishedAt = NOW
-      return { rows: [], rowCount: 1 }
+      const row = this.outbox.find(candidate => candidate.id === String(values[0]) && candidate.aggregateId === values[1]
+        && candidate.topic === values[2] && candidate.idempotencyKey === values[3] && candidate.attemptCount === values[4]
+        && isDeepStrictEqual(candidate.payload, JSON.parse(String(values[5]))) && candidate.publishedAt === null)
+      if (!row) return { rows: [], rowCount: 0 }
+      row.publishedAt = NOW; row.attemptCount += 1
+      return { rows: [{ id: row.id }], rowCount: 1 }
     }
     throw new Error(`Unexpected integration query: ${trimmed.slice(0, 180)}`)
   }
@@ -305,6 +320,36 @@ function context(taskId: string, rootTaskId: string, stepId = "step-1"): ToolExe
 function policy(): SubagentPolicy { return normalizeSubagentPolicy({ maxAttempts: 2, maxConcurrency: 2, maxFanOut: 2 }) }
 
 describe("canonical child wait resume composition", () => {
+  it.each([applicationFillTerminalOnlyReceiptKey, applicationFillTerminalOnlyRecoveryKey])(
+    "does not claim an ordinary Turn with an owned private completion key, including a published row", async key => {
+      const db = new IntegrationPg(new HarnessStore(), "root-1")
+      db.outbox.push({ id: "private-row", aggregateId: SESSION_ID, topic: "private", idempotencyKey: key(TURN_ID),
+        payload: {}, attemptCount: 1, publishedAt: NOW })
+      await expect(claimTurnLease(db.pool, { turnId: TURN_ID, sessionId: SESSION_ID, ownerId: ROOT_OWNER }, NOW))
+        .rejects.toBeInstanceOf(TurnPrivateCompletionPendingError)
+      expect(db.state.turn).toMatchObject({ status: "queued", leaseVersion: 0, leaseOwnerId: null })
+    },
+  )
+
+  it("ignores unrelated Turn keys and keys outside the owned fixture Session", async () => {
+    const db = new IntegrationPg(new HarnessStore(), "root-1")
+    db.outbox.push({ id: "other-turn", aggregateId: SESSION_ID, topic: "private",
+      idempotencyKey: applicationFillTerminalOnlyReceiptKey("other-turn"), payload: {}, attemptCount: 0, publishedAt: null })
+    db.outbox.push({ id: "other-session", aggregateId: "foreign-session", topic: "private",
+      idempotencyKey: applicationFillTerminalOnlyRecoveryKey(TURN_ID), payload: {}, attemptCount: 0, publishedAt: null })
+    await expect(claimTurnLease(db.pool, { turnId: TURN_ID, sessionId: SESSION_ID, ownerId: ROOT_OWNER }, NOW))
+      .resolves.toMatchObject({ turnId: TURN_ID, sessionId: SESSION_ID, ownerId: ROOT_OWNER, leaseVersion: 1 })
+  })
+
+  it("rechecks the private key in the conditional claim after the initial read", async () => {
+    const db = new IntegrationPg(new HarnessStore(), "root-1")
+    db.afterPrivateCompletionRead = () => db.outbox.push({ id: "racing-private-row", aggregateId: SESSION_ID,
+      topic: "private", idempotencyKey: applicationFillTerminalOnlyRecoveryKey(TURN_ID), payload: {}, attemptCount: 0, publishedAt: null })
+    await expect(claimTurnLease(db.pool, { turnId: TURN_ID, sessionId: SESSION_ID, ownerId: ROOT_OWNER }, NOW))
+      .rejects.toMatchObject({ code: "lease_not_available" })
+    expect(db.state.turn).toMatchObject({ status: "queued", leaseVersion: 0, leaseOwnerId: null })
+  })
+
   it("drives spawn, retry/wait, child completion, durable wake, parent re-claim and once-only outcome consumption", async () => {
     const store = new HarnessStore()
     const manager = new AgentTreeManager(store, { clock: new NoopClock(), now: () => NOW })
