@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { isDurableTurnRunning } from './AgentPlaygroundPage'
+import { selectedSessionControlStatusValue } from '@/components/agent-workspace/agent-session-state'
+import { parseAgentSessionControlStatus } from '@/components/agent-workspace/v2/AgentSessionPauseResumeControl'
+import { isAgentHeaderRunning } from './AgentPlaygroundPage'
 
 const source = readFileSync(new URL('./AgentPlaygroundPage.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
 const streamSource = readFileSync(new URL('../agent-workspace/AgentUnifiedStream.tsx', import.meta.url), 'utf8')
@@ -78,22 +80,32 @@ describe('Agent workspace responsive layout', () => {
   it('keeps canonical active Turn controls and running status in sync with lifecycle events', () => {
     expect(source).toMatch(/if \(!selectedSessionId \|\| timeline\.lifecycleRevision === 0\) return/)
     expect(source).toMatch(/refetchTurnState\(\)\n\s*\}, \[refetchTurnState, selectedSessionId, timeline\.lifecycleRevision\]\)/)
-    expect(source).toMatch(/function isDurableTurnRunning\(status: ActiveTurnStatus \| undefined\): boolean \{\n\s*return status === 'queued' \|\| status === 'in_progress'/)
-    expect(source).toContain('const isRunning = isDurableTurnRunning(activeTurn?.status) ||')
-    expect(source).toContain('(runLog.length > 0 && !runDone)')
-    const runningProjection = source.slice(source.indexOf('const isRunning ='), source.indexOf('const visibleWaitingQuestion'))
-    expect(runningProjection).not.toContain('waiting_for_approval')
-    expect(runningProjection).not.toContain('waiting_for_user')
-    expect(runningProjection).not.toContain('waiting_for_dependency')
+    expect(source).toContain('isAgentHeaderRunning(activeTurn?.status, controlStatus, !!currentRole || (runLog.length > 0 && !runDone))')
+    expect(source).toContain('running={isRunning}')
   })
 
-  it('marks only queued and in-progress durable Turns as running', () => {
-    expect(isDurableTurnRunning('queued')).toBe(true)
-    expect(isDurableTurnRunning('in_progress')).toBe(true)
-    expect(isDurableTurnRunning('waiting_for_dependency')).toBe(false)
-    expect(isDurableTurnRunning('waiting_for_approval')).toBe(false)
-    expect(isDurableTurnRunning('waiting_for_user')).toBe(false)
-    expect(isDurableTurnRunning(undefined)).toBe(false)
+  it.each(['queued', 'in_progress'] as const)('hides Running for a paused Session even with a %s Turn and stale legacy activity', turnStatus => {
+    expect(isAgentHeaderRunning(turnStatus, 'paused', false)).toBe(false)
+    expect(isAgentHeaderRunning(turnStatus, 'paused', true)).toBe(false)
+    expect(isAgentHeaderRunning(turnStatus, 'resuming', true)).toBe(false)
+    expect(isAgentHeaderRunning(turnStatus, 'running', false)).toBe(true)
+    expect(isAgentHeaderRunning(turnStatus, 'pausing', false)).toBe(true)
+    expect(isAgentHeaderRunning(turnStatus, null, false)).toBe(true)
+  })
+
+  it('keeps waiting Turns out of the running header and retains ordinary legacy activity', () => {
+    expect(isAgentHeaderRunning('waiting_for_dependency', 'running', false)).toBe(false)
+    expect(isAgentHeaderRunning('waiting_for_approval', 'running', false)).toBe(false)
+    expect(isAgentHeaderRunning('waiting_for_user', 'running', false)).toBe(false)
+    expect(isAgentHeaderRunning(undefined, null, false)).toBe(false)
+    expect(isAgentHeaderRunning(undefined, null, true)).toBe(true)
+    expect(isAgentHeaderRunning(undefined, 'paused', true)).toBe(false)
+  })
+
+  it('uses the pause status only when the Session read matches the selected owner-scoped Session', () => {
+    const from = (id: string) => parseAgentSessionControlStatus(selectedSessionControlStatusValue('active-session', { id, status: 'paused' }))
+    expect(isAgentHeaderRunning('queued', from('different-session'), false)).toBe(true)
+    expect(isAgentHeaderRunning('queued', from('active-session'), false)).toBe(false)
   })
 
   it('keeps one execution stream and delegates session rendering to the V2 timeline client', () => {
