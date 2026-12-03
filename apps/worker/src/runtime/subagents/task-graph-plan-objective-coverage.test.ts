@@ -96,6 +96,16 @@ describe("TaskGraph plan objective coverage", () => {
     expect(loadTaskGraph).not.toHaveBeenCalled()
   })
 
+  it("keeps the original incomplete denial without a server-prepared reconciliation", async () => {
+    const incomplete = { status: "incomplete" as const, requirements: [{ id: "candidate-count", kind: "candidate_count_gte" as const,
+      role: "scout" as const, minimum: 4 }] }
+    evaluateCoverage.mockReturnValue(incomplete)
+    await expect(evaluateTaskGraphPlanObjectiveCoverage({ client, input: input(), nodes: [analyst("new")], provenance,
+      snapshot: {} as never })).resolves.toEqual(incomplete)
+    expect(readSteeringReconciliationState).not.toHaveBeenCalled()
+    expect(loadTaskGraph).not.toHaveBeenCalled()
+  })
+
   it("keeps direct in-memory callers on the existing coverage path", async () => {
     const nodes = [scout("old-scout")]
     await expect(evaluateTaskGraphPlanObjectiveCoverage({ client, input: input(), nodes })).resolves.toEqual({ status: "covered" })
