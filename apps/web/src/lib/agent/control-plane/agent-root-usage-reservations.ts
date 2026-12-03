@@ -1,5 +1,10 @@
 import { Prisma } from "@prisma/client"
-import { classifyRootOutputBudget, readLegacyRootOutputBudgetRemaining, type RootOutputBudgetDisposition } from "./root-output-budget-classification"
+import { classifyRootOutputBudget, readLegacyRootOutputBudgetRemaining } from "./root-output-budget-classification"
+import {
+  FITTED_OUTPUT_START_PROTOCOL_VERSION, fittedOutputReservationKey, fittedOutputStartPredicate, readRootOutputLimit,
+  requireFittedRootOutputScope, RootUsageReservationError, validOutputCeiling,
+} from "./fitted-root-output-reservation"
+export { RootUsageReservationError } from "./fitted-root-output-reservation"
 
 export type RootUsageOwner =
   | { kind: "turn"; leaseOwnerId: string; leaseVersion: number }
@@ -19,19 +24,9 @@ export type RootUsageReservationRef = {
 }
 export type RootOutputAdmission = { required: false; maxOutputTokens: null } | { required: true; maxOutputTokens: number }
 
-export class RootUsageReservationError extends Error {
-  constructor(readonly code: string, readonly status = 409, readonly outputBudgetDisposition?: RootOutputBudgetDisposition) { super(code); this.name = "RootUsageReservationError" }
-}
-
 const ACTIVE_TURN = ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user"]
 const ACTIVE_ROOT = ["queued", "running", "retrying", "waiting", "waiting_for_user"]
 const SUPPORTED_OUTPUT_ROUTES = new Set(["anthropic", "minimax"])
-
-function rowObject(value: unknown): Record<string, unknown> {
-  if (typeof value === "string") { try { value = JSON.parse(value) as unknown } catch { throw new RootUsageReservationError("root_usage_limit_invalid") } }
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new RootUsageReservationError("root_usage_limit_invalid")
-  return value as Record<string, unknown>
-}
 
 function safeCount(value: unknown): number {
   try {
@@ -40,23 +35,6 @@ function safeCount(value: unknown): number {
     if (typeof n === "bigint" && n >= BigInt(0) && n <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(n)
   } catch { /* invalid aggregate */ }
   throw new RootUsageReservationError("root_usage_invalid", 503)
-}
-
-function limits(snapshot: unknown): Record<string, unknown> {
-  const value = rowObject(snapshot)
-  if (!Object.prototype.hasOwnProperty.call(value, "limits") || value.limits === null) return value
-  return rowObject(value.limits)
-}
-
-function outputLimit(snapshot: unknown): number | null {
-  const value = limits(snapshot)
-  for (const key of ["maxInputTokens", "maxCostUsd"] as const) {
-    if (Object.prototype.hasOwnProperty.call(value, key) && value[key] !== null) throw new RootUsageReservationError("root_usage_budget_unsupported", 403)
-  }
-  if (!Object.prototype.hasOwnProperty.call(value, "maxOutputTokens")) return null
-  const cap = value.maxOutputTokens
-  if (typeof cap !== "number" || !Number.isSafeInteger(cap) || cap < 0) throw new RootUsageReservationError("root_usage_limit_invalid", 409)
-  return cap
 }
 
 async function lockSession(tx: RootUsageQuery, input: RootUsageScopeInput, active: boolean): Promise<void> {
@@ -149,38 +127,44 @@ export async function lockRootUsageReservationScope(tx: RootUsageQuery, row: Roo
 export async function reserveRootOutputTokens(
   tx: RootUsageQuery,
   scope: RootUsageScope,
-  input: { operationId: string; attemptId: string; provider: string; model: string; requestedOutputTokens?: number; startProtocolVersion: 0 | 1; outputBudgetClassificationVersion?: 1 },
+  input: { operationId: string; attemptId: string; provider: string; model: string; requestedOutputTokens?: number; startProtocolVersion: 0 | 1 | 2; outputBudgetClassificationVersion?: 1 },
 ): Promise<RootOutputAdmission> {
-  const limit = outputLimit(scope.budgetSnapshot)
+  const limit = readRootOutputLimit(scope.budgetSnapshot)
   const strict = limit !== null
-  if (strict && scope.outputTokenReservationVersion !== 1) throw new RootUsageReservationError("root_usage_unmarked", 409)
-  if (input.startProtocolVersion !== 1) {
+  const fitted = input.startProtocolVersion === FITTED_OUTPUT_START_PROTOCOL_VERSION
+  if ((strict || fitted) && scope.outputTokenReservationVersion !== 1) throw new RootUsageReservationError("root_usage_unmarked", 409)
+  if (input.startProtocolVersion !== 1 && !fitted) {
     if (strict) throw new RootUsageReservationError("usage_start_protocol_required", 409)
     return { required: false, maxOutputTokens: null }
   }
-  let required = false, maxOutputTokens = 0
-  if (strict) {
+  let maxOutputTokens = 0, idempotencyKey = input.operationId
+  if (strict || fitted) {
     if (!SUPPORTED_OUTPUT_ROUTES.has(input.provider)) throw new RootUsageReservationError("output_route_unsupported", 403)
     const requested = input.requestedOutputTokens
-    if (typeof requested !== "number" || !Number.isSafeInteger(requested) || requested < 1 || requested > 2_147_483_647) throw new RootUsageReservationError("output_reservation_unknown", 403)
-    if (input.outputBudgetClassificationVersion === 1) {
-      const classification = await classifyRootOutputBudget(tx, scope, limit!, safeCount)
+    if (!validOutputCeiling(requested)) throw new RootUsageReservationError("output_reservation_unknown", 403)
+    if (fitted) {
+      await requireFittedRootOutputScope(tx, scope, input)
+      idempotencyKey = fittedOutputReservationKey(input.operationId, requested)
+    }
+    if (limit === null) maxOutputTokens = requested
+    else if (input.outputBudgetClassificationVersion === 1) {
+      const classification = await classifyRootOutputBudget(tx, scope, limit, safeCount)
       if (classification.disposition) throw new RootUsageReservationError("output_budget_exhausted", 429, classification.disposition)
       maxOutputTokens = Math.min(requested, classification.remaining)
     } else {
-      const remaining = await readLegacyRootOutputBudgetRemaining(tx, scope, limit!, safeCount)
+      const remaining = await readLegacyRootOutputBudgetRemaining(tx, scope, limit, safeCount)
       if (remaining <= 0) throw new RootUsageReservationError("output_budget_exhausted", 429)
       maxOutputTokens = Math.min(requested, remaining)
     }
-    required = true
   }
+  const required = maxOutputTokens > 0
   await tx.$queryRaw(Prisma.sql`
     INSERT INTO "agent_root_usage_reservations"
       ("id", "userId", "sessionId", "turnId", "rootTaskId", "taskId", "stepId", "executionOwnerKind", "executionOwnerId", "executionOwnerVersion",
        "attempt", "attemptId", "provider", "model", "outputReservationRequired", "reservedOutputTokens", "actualOutputTokens", "status", "idempotencyKey", "createdAt", "updatedAt")
     VALUES (${input.operationId}, ${scope.userId}, ${scope.sessionId}, ${scope.turnId}, ${scope.rootTaskId}, ${scope.taskId}, ${scope.stepId},
       ${scope.executionOwnerKind}, ${scope.executionOwnerId}, ${scope.executionOwnerVersion}, ${scope.attempt}, ${input.attemptId}, ${input.provider},
-      ${input.model}, ${required}, ${maxOutputTokens}, NULL, 'reserved', ${input.operationId}, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`)
+      ${input.model}, ${required}, ${maxOutputTokens}, NULL, 'reserved', ${idempotencyKey}, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`)
   return required ? { required: true, maxOutputTokens } : { required: false, maxOutputTokens: null }
 }
 
@@ -201,12 +185,13 @@ export async function lockRootUsageReservation(tx: RootUsageQuery, row: RootUsag
   return rows[0]
 }
 
-export async function startRootOutputReservation(tx: RootUsageQuery, identity: RootUsageReservationRef): Promise<number> {
+export async function startRootOutputReservation(tx: RootUsageQuery, identity: RootUsageReservationRef, fittedCeiling?: number): Promise<number> {
   const row = await lockRootUsageReservation(tx, identity)
   if (row.status !== "reserved") throw new RootUsageReservationError("usage_start_replayed")
   const result = await tx.$queryRaw<Array<{ reservedOutputTokens: number }>>(Prisma.sql`
     UPDATE "agent_root_usage_reservations" SET "status" = 'started', "startedAt" = CURRENT_TIMESTAMP, "updatedAt" = CURRENT_TIMESTAMP
-    WHERE "id" = ${row.id} AND "status" = 'reserved' RETURNING "reservedOutputTokens"`)
+    WHERE "id" = ${row.id} AND "status" = 'reserved' ${fittedOutputStartPredicate(row.id, fittedCeiling)}
+    RETURNING "reservedOutputTokens"`)
   if (!result[0]) throw new RootUsageReservationError("usage_start_replayed")
   return Number(result[0].reservedOutputTokens)
 }

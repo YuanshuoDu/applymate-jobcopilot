@@ -8,12 +8,76 @@ const input = {
 }
 const protocolInput = { ...input, startProtocolVersion: 1 as const }
 const classifiedProtocolInput = { ...protocolInput, outputBudgetClassificationVersion: 1 as const }
+const fittedInput = { ...input, featureKey: "autoApply", attemptId: "route-1", requestedOutputTokens: 1407,
+  startProtocolVersion: 2 as const, modelSettingsVersion: "739" }
+const fittedGrant = { status: "authorized", operationId: "agent-usage-fitted", outputReservationRequired: true, maxOutputTokens: 704,
+  startProtocolVersion: 2, modelSettingsVersion: "739" }
 
 function response(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } })
 }
 
 describe("Worker AI usage bridge", () => {
+  it("uses the fitted wire on authorize and start with the same ceiling and settles by operation ID", async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(response(fittedGrant))
+      .mockResolvedValueOnce(response({ status: "started", outputReservationRequired: true, maxOutputTokens: 704, startProtocolVersion: 2 }))
+      .mockResolvedValueOnce(response({ status: "settled" }))
+    const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://fixture.invalid/usage", secret: "fixture", fetch })
+    const grant = await authorize(fittedInput)
+    await expect(grant.start()).resolves.toBe(704)
+    await expect(grant.start()).rejects.toMatchObject({ code: "usage_start_replayed" })
+    await grant.settle({ status: "success", inputTokens: 50, outputTokens: 40, estimatedCostUsd: 0 })
+    const { modelSettingsVersion: _version, ...identity } = fittedInput
+    expect(fetch.mock.calls.map(([, options]) => JSON.parse(String(options.body)))).toEqual([
+      { operation: "authorize", input: fittedInput },
+      { operation: "start", input: { ...identity, operationId: fittedGrant.operationId } },
+      { operation: "settle", input: { operationId: fittedGrant.operationId, userId: input.userId, provider: input.provider, model: input.model,
+        status: "success", inputTokens: 50, outputTokens: 40, estimatedCostUsd: 0 } },
+    ])
+  })
+
+  it.each(["authorize", "start"] as const)("never downgrades a fitted %s rejected by older Web", async phase => {
+    const fetch = vi.fn()
+    if (phase === "start") fetch.mockResolvedValueOnce(response(fittedGrant))
+    fetch.mockResolvedValueOnce(response({ error: "Invalid usage request" }, 400))
+    const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://fixture.invalid/usage", secret: "fixture", fetch })
+    if (phase === "authorize") await expect(authorize(fittedInput)).rejects.toMatchObject({ code: "usage_denied" })
+    else {
+      const grant = await authorize(fittedInput)
+      await expect(grant.start()).rejects.toMatchObject({ code: "usage_denied" })
+      await expect(grant.start()).rejects.toMatchObject({ code: "usage_start_replayed" })
+    }
+    const bodies = fetch.mock.calls.map(([, options]) => JSON.parse(String(options.body)))
+    expect(bodies.map(body => body.operation)).toEqual(phase === "authorize" ? ["authorize"] : ["authorize", "start"])
+    expect(bodies.every(body => body.input.startProtocolVersion === 2)).toBe(true)
+  })
+
+  it.each([
+    { startProtocolVersion: 1 },
+    { outputReservationRequired: false, maxOutputTokens: null },
+    { maxOutputTokens: 1408 },
+  ])("releases a fitted authorization with an incompatible receipt %o", async override => {
+    const fetch = vi.fn().mockResolvedValueOnce(response({ ...fittedGrant, ...override })).mockResolvedValueOnce(response({ status: "released" }))
+    const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://fixture.invalid/usage", secret: "fixture", fetch })
+    await expect(authorize(fittedInput)).rejects.toBeInstanceOf(UsageBridgeError)
+    const { modelSettingsVersion: _version, ...identity } = fittedInput
+    expect(fetch.mock.calls.map(([, options]) => JSON.parse(String(options.body)))).toEqual([
+      { operation: "authorize", input: fittedInput },
+      { operation: "release", input: { ...identity, startProtocolVersion: 1 } },
+    ])
+  })
+
+  it.each([{ startProtocolVersion: 1 }, { maxOutputTokens: 703 }, { maxOutputTokens: 705 }])
+    ("rejects an inconsistent fitted start acknowledgment %o", async override => {
+    const fetch = vi.fn().mockResolvedValueOnce(response(fittedGrant)).mockResolvedValueOnce(response({
+      status: "started", startProtocolVersion: 2, outputReservationRequired: true, maxOutputTokens: 704, ...override,
+    }))
+    const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://fixture.invalid/usage", secret: "fixture", fetch })
+    const grant = await authorize(fittedInput)
+    await expect(grant.start()).rejects.toMatchObject({ code: "usage_start_conflict" })
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
   it("fails closed before any request when the endpoint or fence context is unavailable", async () => {
     const fetcher = vi.fn()
     const authorizer = createWorkerUsageAuthorizer({ secret: "secret", fetch: fetcher })

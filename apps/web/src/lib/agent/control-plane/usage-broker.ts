@@ -1,8 +1,9 @@
-import { createHash, randomUUID } from "node:crypto"
+import { randomUUID } from "node:crypto"
 import { Prisma } from "@prisma/client"
 import { getEffectiveEntitlements } from "@/lib/entitlements"
 import { normalizeUsageOwner, UsageOwnerFenceError, type UsageAdmissionOwnerInput, type UsageExecutionOwner } from "./usage-owner-fence"
 import { reconcileAbandonedAgentUsage } from "./agent-usage-reconciliation"
+import { FITTED_OUTPUT_START_PROTOCOL_VERSION, requireFittedOutputCeiling, requireFittedRootOutputScope, usageOperationId } from "./fitted-root-output-reservation"
 import {
   findRootOutputReservation, lockRootUsageAdmissionScope, lockRootUsageReservationScope, releaseRootOutputReservation,
   reserveRootOutputTokens, RootUsageReservationError, settleRootOutputReservation, startRootOutputReservation, type RootUsageReservationRef,
@@ -13,28 +14,23 @@ export type UsageBrokerQuery = { $queryRaw<T>(query: Prisma.Sql): Promise<T> }
 export type UsageBrokerDatabase = { $transaction<T>(work: (tx: UsageBrokerQuery) => Promise<T>): Promise<T> }
 type UsageAdmissionCommon = {
   userId: string; sessionId: string; turnId: string; stepId: string; featureKey: string
-  provider: string; model: string; attemptId?: string; requestedOutputTokens?: number; startProtocolVersion?: 0 | 1
+  provider: string; model: string; attemptId?: string; requestedOutputTokens?: number
   /** Server-side transport attribution for internal callers such as gate quality. */
   credentialSource?: "platform" | "user"
 }
-export type UsageAdmissionInput = UsageAdmissionCommon & { outputBudgetClassificationVersion?: 1; modelSettingsVersion?: string } & UsageAdmissionOwnerInput
-export type UsageReleaseInput = UsageAdmissionCommon & UsageAdmissionOwnerInput & { status: "released" }
+export type UsageAdmissionInput = UsageAdmissionCommon & { startProtocolVersion?: 0 | 1; fittedOutput?: true; outputBudgetClassificationVersion?: 1; modelSettingsVersion?: string } & UsageAdmissionOwnerInput
+export type UsageReleaseInput = UsageAdmissionCommon & UsageAdmissionOwnerInput & { status: "released"; startProtocolVersion?: 0 | 1 }
 export type UsageSettlementInput = UsageReleaseInput | {
   operationId: string; userId: string; provider: string; model: string; status: "success" | "error"
   inputTokens: number | null; outputTokens: number | null; estimatedCostUsd: number | null; errorCode?: string
 }
-export type UsageStartInput = UsageAdmissionCommon & UsageAdmissionOwnerInput & { operationId: string; startProtocolVersion: 1 }
-export type UsageStartResult = { startProtocolVersion: 1; outputReservationRequired: boolean; maxOutputTokens: number | null }
-export type UsageAdmissionResult = { operationId: string; startProtocolVersion: 0 | 1; outputReservationRequired: boolean; maxOutputTokens: number | null; modelSettingsVersion?: string }
+export type UsageStartInput = UsageAdmissionCommon & UsageAdmissionOwnerInput & { operationId: string; startProtocolVersion: 1; fittedOutput?: true }
+export type UsageStartResult = { startProtocolVersion: 1 | 2; outputReservationRequired: boolean; maxOutputTokens: number | null }
+export type UsageAdmissionResult = { operationId: string; startProtocolVersion: 0 | 1 | 2; outputReservationRequired: boolean; maxOutputTokens: number | null; modelSettingsVersion?: string }
 export class UsageBrokerError extends Error {
   constructor(readonly code: string, readonly status: number, message = code, readonly outputBudgetDisposition?: RootOutputBudgetDisposition) { super(message); this.name = "UsageBrokerError" }
 }
 function month(now: Date): string { return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}` }
-function operationId(input: UsageAdmissionInput, owner: UsageExecutionOwner): string {
-  const ownerIdentity = owner.kind === "task" ? [owner.kind, owner.taskId, owner.rootTaskId, owner.ownerId, owner.attemptCount] : [owner.kind, owner.leaseOwnerId, owner.leaseVersion]
-  const identity = [input.userId, input.sessionId, input.turnId, input.stepId, ...ownerIdentity, input.attemptId ?? "1", input.featureKey, input.provider, input.model, input.startProtocolVersion ?? 0].join("\u001f")
-  return `agent-usage-${createHash("sha256").update(identity).digest("hex")}`
-}
 function stableErrorCode(value: string | undefined): string | null { return !value ? null : /^[a-z0-9_.-]{1,64}$/i.test(value) ? value : "provider_error" }
 function ownerFor(input: UsageAdmissionInput): UsageExecutionOwner {
   try { return normalizeUsageOwner(input) }
@@ -48,8 +44,7 @@ function rejectExisting(row: { id: string; status: string; userId: string | null
   throw new UsageBrokerError("usage_attempt_in_flight", 409)
 }
 async function setUserScope(tx: UsageBrokerQuery, userId: string): Promise<void> {
-  // RLS policies read this transaction-local setting. It must be set on the
-  // same Prisma transaction that performs the fence and ledger mutations.
+  // RLS uses this transaction-local scope for the fence and ledger mutations.
   await tx.$queryRaw(Prisma.sql`SELECT set_config('app.user_id', ${userId}, true)`)
 }
 async function reserveCredit(tx: UsageBrokerQuery, input: UsageAdmissionInput, limit: number, currentMonth: string): Promise<void> {
@@ -67,23 +62,26 @@ export async function admitAiUsageInTransaction(
   tx: UsageBrokerQuery, input: UsageAdmissionInput, now = new Date(), authorizeModel?: typeof resolveWorkerUsageCredentialSource,
 ): Promise<UsageAdmissionResult> {
   const owner = ownerFor(input)
+  const startProtocolVersion = input.startProtocolVersion ?? 0, fitted = input.fittedOutput === true
   const entitlements = await getEffectiveEntitlements(input.userId)
   if (!Object.prototype.hasOwnProperty.call(entitlements.limits, "ai_credits")) throw new UsageBrokerError("ai_credits_disabled", 403)
   const limit = entitlements.limits.ai_credits
-  const id = operationId(input, owner)
+  const id = usageOperationId(input, owner)
   try {
+    if (fitted && (startProtocolVersion !== 1 || !authorizeModel || !input.modelSettingsVersion)) throw new UsageBrokerError("usage_fence_rejected", 409)
+    if (fitted) requireFittedOutputCeiling(input)
     await setUserScope(tx, input.userId)
     const scope = await lockRootUsageAdmissionScope(tx, input, owner)
     const route = authorizeModel ? await authorizeModel(tx, scope, input) : { credentialSource: input.credentialSource ?? "platform" }
     if (route === null) throw new UsageBrokerError("model_not_authorized", 403)
     if ("settingsVersionConflict" in route) throw new UsageBrokerError("model_settings_version_conflict", 409)
     const { credentialSource, modelSettingsVersion } = route
-    const startProtocolVersion = input.startProtocolVersion ?? 0
+    if (fitted && modelSettingsVersion !== input.modelSettingsVersion) throw new UsageBrokerError("model_settings_version_conflict", 409)
     await reconcileAbandonedAgentUsage(tx, { userId: input.userId, sessionId: input.sessionId, turnId: input.turnId, rootTaskId: scope.rootTaskId })
     const previous = await findRootOutputReservation(tx, id, input.userId)
     if (previous) rejectExisting({ id, status: previous.status, userId: previous.userId, provider: previous.provider, model: previous.model }, input)
     const output = await reserveRootOutputTokens(tx, scope, { operationId: id, attemptId: input.attemptId ?? "1",
-      provider: input.provider, model: input.model, requestedOutputTokens: input.requestedOutputTokens, startProtocolVersion,
+      provider: input.provider, model: input.model, requestedOutputTokens: input.requestedOutputTokens, startProtocolVersion: fitted ? FITTED_OUTPUT_START_PROTOCOL_VERSION : startProtocolVersion,
       ...(input.outputBudgetClassificationVersion === 1 ? { outputBudgetClassificationVersion: 1 as const } : {}) })
     const existing = await tx.$queryRaw<Array<{ id: string; status: string; userId: string | null; provider: string; model: string }>>(Prisma.sql`
       SELECT id, user_id AS "userId", provider, model, status FROM ai_usage_events WHERE id = ${id} FOR UPDATE`)
@@ -103,7 +101,7 @@ export async function admitAiUsageInTransaction(
       throw new UsageBrokerError("usage_attempt_conflict", 409)
     }
     if (limit !== null && limit !== undefined) await reserveCredit(tx, input, limit, month(now))
-    return { operationId: id, startProtocolVersion, outputReservationRequired: output.required, maxOutputTokens: output.maxOutputTokens,
+    return { operationId: id, startProtocolVersion: fitted ? FITTED_OUTPUT_START_PROTOCOL_VERSION : startProtocolVersion, outputReservationRequired: output.required, maxOutputTokens: output.maxOutputTokens,
       ...(modelSettingsVersion === undefined ? {} : { modelSettingsVersion }) }
   } catch (error: unknown) { rootError(error) }
 }
@@ -115,10 +113,11 @@ export async function admitWorkerAiUsage(db: UsageBrokerDatabase, input: UsageAd
   return db.$transaction(tx => admitAiUsageInTransaction(tx, input, now, resolveWorkerUsageCredentialSource))
 }
 export async function startAiUsageInTransaction(tx: UsageBrokerQuery, input: UsageStartInput): Promise<UsageStartResult> {
-  const owner = ownerFor(input)
+  const owner = ownerFor(input), fitted = input.fittedOutput === true
   if (input.startProtocolVersion !== 1) throw new UsageBrokerError("usage_start_protocol_required", 409)
-  if (operationId(input, owner) !== input.operationId) throw new UsageBrokerError("usage_attempt_conflict", 409)
+  if (usageOperationId(input, owner) !== input.operationId) throw new UsageBrokerError("usage_attempt_conflict", 409)
   try {
+    const fittedCeiling = fitted ? requireFittedOutputCeiling(input) : undefined
     await setUserScope(tx, input.userId)
     const row = await findRootOutputReservation(tx, input.operationId, input.userId)
     if (row && (row.provider !== input.provider || row.model !== input.model)) throw new UsageBrokerError("usage_attempt_conflict", 409)
@@ -134,8 +133,9 @@ export async function startAiUsageInTransaction(tx: UsageBrokerQuery, input: Usa
       throw new UsageBrokerError("usage_attempt_conflict", 409)
     }
     if (event.status !== "reserved" || event.providerStartedAt !== null || row.status !== "reserved") throw new UsageBrokerError("usage_start_replayed", 409)
-    await lockRootUsageAdmissionScope(tx, input, owner, row ?? undefined)
-    const reservedOutputTokens = await startRootOutputReservation(tx, row)
+    const scope = await lockRootUsageAdmissionScope(tx, input, owner, row)
+    if (fitted) await requireFittedRootOutputScope(tx, scope, input)
+    const reservedOutputTokens = await startRootOutputReservation(tx, row, fittedCeiling)
     const maxOutputTokens = row.outputReservationRequired ? reservedOutputTokens : null
     const started = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
       UPDATE ai_usage_events SET provider_started_at = CURRENT_TIMESTAMP
@@ -144,14 +144,14 @@ export async function startAiUsageInTransaction(tx: UsageBrokerQuery, input: Usa
         AND output_reservation_required = ${required} AND credential_source = ${authorizedCredentialSource}
       RETURNING id`)
     if (!started[0]) throw new UsageBrokerError("usage_start_replayed", 409)
-    return { startProtocolVersion: 1, outputReservationRequired: required, maxOutputTokens }
+    return { startProtocolVersion: fitted ? FITTED_OUTPUT_START_PROTOCOL_VERSION : 1, outputReservationRequired: required, maxOutputTokens }
   } catch (error: unknown) { rootError(error) }
 }
 export async function startAiUsage(db: UsageBrokerDatabase, input: UsageStartInput): Promise<UsageStartResult> {
   return db.$transaction(tx => startAiUsageInTransaction(tx, input))
 }
 async function releaseAiUsage(db: UsageBrokerDatabase, input: UsageReleaseInput): Promise<void> {
-  const owner = ownerFor(input), id = operationId(input, owner)
+  const owner = ownerFor(input), id = usageOperationId(input, owner)
   await db.$transaction(async tx => {
     try {
       await setUserScope(tx, input.userId)
