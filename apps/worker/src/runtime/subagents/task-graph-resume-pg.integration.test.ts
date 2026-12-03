@@ -1507,6 +1507,69 @@ function diagnosticRootFailureCode(value: unknown): string {
   return code && code !== "other" ? code : diagnosticEnum(value, ROOT_FAILURE_SQLSTATE_CODES) ?? "other"
 }
 
+function coverageContinuationGateIssue(feedback: unknown): string {
+  if (typeof feedback !== "string") return "none"
+  if (feedback === "TaskGraph final summary is stale or unavailable. Re-read the current graph before completing.") return "summary_copies"
+  return /(?:^| )issue=(result_applicability|verification_report|repair_receipt|repair_criterion|legacy_unverified|finding_count_shortfall)(?= |$)/
+    .exec(feedback)?.[1] ?? "other"
+}
+
+async function readCoverageContinuationFinalProgress(pool: Pick<Pool, "query">,
+  scope: Pick<Fixture, "userId" | "sessionId" | "turnId"> & { rootTaskId: string; waitId: string }): Promise<RecordValue> {
+  try {
+    const config: QueryConfig<unknown[]> & { query_timeout: number } = {
+      text: `SELECT turn."status" AS "turnStatus", root."status" AS "rootStatus", root."failureReason" AS "rootError",
+         step."status" AS "stepStatus", step."finishReason", step."errorCode" AS "stepError",
+         wait."consumedAt" IS NOT NULL AS "waitConsumed", jsonb_typeof(wait."result"->'outcome') = 'object' AS "waitOutcomePresent",
+         EXISTS (SELECT 1 FROM "agent_items" AS item WHERE item."sessionId" = turn."sessionId" AND item."turnId" = turn."id"
+           AND item."taskId" = root."id" AND item."type" = 'agent_message' AND item."phase" = 'final_answer'
+           AND item."status" = 'completed' AND jsonb_typeof(item."content"->'final') = 'object') AS "finalItemReceiptPresent",
+         EXISTS (SELECT 1 FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId" AND event."turnId" = turn."id"
+           AND event."taskId" = root."id" AND event."type" = 'turn.completed') AS "terminalEventPresent",
+         rejection."phase" AS "rejectionPhase", rejection."code" AS "rejectionCode"
+       FROM "agent_turns" AS turn JOIN "agent_sessions" AS session
+         ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+       JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."rootTaskId" = root."id"
+         AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id" AND root."parentTaskId" IS NULL
+       LEFT JOIN "agent_wait_conditions" AS wait ON wait."id" = $5 AND wait."sessionId" = turn."sessionId"
+         AND wait."turnId" = turn."id" AND wait."userId" = turn."userId" AND wait."parentTaskId" = root."id"
+       LEFT JOIN LATERAL (
+         SELECT "status", "finishReason", "errorCode" FROM "agent_steps"
+         WHERE "sessionId" = turn."sessionId" AND "turnId" = turn."id" AND "taskId" = root."id"
+         ORDER BY "ordinal" DESC, "attempt" DESC LIMIT 1
+       ) AS step ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT CASE WHEN event."idempotencyKey" LIKE '%:task-graph-race' OR event."idempotencyKey" LIKE '%:steering-reconciliation-race'
+           THEN 'terminal' ELSE 'candidate' END AS "phase", event."payload"->>'code' AS "code"
+         FROM "agent_events" AS wake JOIN "agent_events" AS event
+           ON event."sessionId" = wake."sessionId" AND event."turnId" = wake."turnId" AND event."sequence" > wake."sequence"
+         WHERE wake."sessionId" = turn."sessionId" AND wake."turnId" = turn."id" AND wake."causationId" = wait."id"
+           AND wake."idempotencyKey" = 'agent-wait:' || wait."id" || ':resumed' AND wake."type" = 'turn.resumed'
+           AND event."taskId" = root."id" AND event."type" = 'final.rejected'
+         ORDER BY event."sequence" LIMIT 1
+       ) AS rejection ON TRUE
+       WHERE turn."sessionId" = $1 AND turn."id" = $2 AND turn."userId" = $3 AND root."id" = $4`,
+      values: [scope.sessionId, scope.turnId, scope.userId, scope.rootTaskId, scope.waitId],
+      query_timeout: ANALYST_WAIT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+    }
+    const { rows } = await pool.query<RecordValue>(config)
+    if (rows.length !== 1) return { available: false }
+    const row = rows[0]!
+    return {
+      available: true, turn: diagnosticEnum(row.turnStatus, TURN_DIAGNOSTIC_STATUSES) ?? "other",
+      root: diagnosticEnum(row.rootStatus, TASK_DIAGNOSTIC_STATUSES) ?? "other",
+      rootError: row.rootError == null ? "none" : diagnosticRootFailureCode(row.rootError),
+      step: diagnosticEnum(row.stepStatus, STEP_DIAGNOSTIC_STATUSES) ?? "other",
+      finishReason: diagnosticEnum(row.finishReason, new Set(["stop", "tool_calls", "length", "content_filter", "error"])) ?? "other",
+      stepError: row.stepError == null ? "none" : diagnosticRootFailureCode(row.stepError),
+      waitConsumed: row.waitConsumed === true, waitOutcomePresent: row.waitOutcomePresent === true,
+      finalItemReceiptPresent: row.finalItemReceiptPresent === true, terminalEventPresent: row.terminalEventPresent === true,
+      rejectionPhase: diagnosticEnum(row.rejectionPhase, new Set(["candidate", "terminal"])) ?? "none",
+      rejectionCode: diagnosticErrorCode(row.rejectionCode) ?? "none",
+    }
+  } catch { return { available: false } }
+}
+
 async function rootFailureDiagnostic(pool: Pool, turnId: string): Promise<RecordValue> {
   try {
     const config: QueryConfig<unknown[]> & { query_timeout: number } = {
@@ -9506,6 +9569,38 @@ describe("compact TaskGraph wait failure diagnostics", () => {
       },
       after: null,
     })
+  })
+})
+
+describe("coverage continuation final failure diagnostics", () => {
+  const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root", waitId: "wait" }
+
+  it("binds the diagnostic read to the owned Root and returns only statuses, codes, and receipt flags", async () => {
+    const secret = "private-fixture-canary"
+    const query = vi.fn().mockResolvedValue({ rows: [{
+      turnStatus: "failed", rootStatus: "failed", rootError: "turn_execution_failed",
+      stepStatus: "failed", finishReason: secret, stepError: secret, waitConsumed: true, waitOutcomePresent: true,
+      finalItemReceiptPresent: false, terminalEventPresent: false, rejectionPhase: "terminal",
+      rejectionCode: "business_precondition_failed", id: secret, payload: { text: secret },
+    }] })
+    const projected = await readCoverageContinuationFinalProgress({ query }, scope)
+    expect(projected).toMatchObject({
+      available: true, turn: "failed", root: "failed", rootError: "turn_execution_failed",
+      step: "failed", finishReason: "other", stepError: "other", waitConsumed: true, waitOutcomePresent: true,
+      rejectionPhase: "terminal", rejectionCode: "business_precondition_failed",
+    })
+    expect(JSON.stringify(projected)).not.toContain(secret)
+    expect(query).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      values: [scope.sessionId, scope.turnId, scope.userId, scope.rootTaskId, scope.waitId],
+      query_timeout: ANALYST_WAIT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+    }))
+    expect(coverageContinuationGateIssue("TaskGraph denied. issue=result_applicability")).toBe("result_applicability")
+    expect(coverageContinuationGateIssue("TaskGraph denied. issue=" + secret)).toBe("other")
+  })
+
+  it("reports an unavailable diagnostic when the read fails", async () => {
+    const query = vi.fn().mockRejectedValue(new Error("private diagnostic failure"))
+    await expect(readCoverageContinuationFinalProgress({ query }, scope)).resolves.toEqual({ available: false })
   })
 })
 
@@ -24273,6 +24368,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       import("../canonical-turn-runtime.js"), import("../turns/turn-queue.js"),
       import("../../queue/subagent-queue.js"), import("./production-child-runtime.js"),
     ])
+    const { createPgRootTaskStore } = await import("./root-task-store.js")
     turnQueueName ??= turnQueue.TURN_QUEUE_NAME
     childQueueName ??= SUBAGENT_QUEUE_NAME
     await database.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
@@ -24322,6 +24418,26 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const finalModelText = "Fixture requests a grounded current Objective answer"
     let rootId = "", initialWaitId = "", repairWaitId = "", freshWaitId = "", acceptedSteerId = "", oldLeaseVersion = 0
     let phase: "initial" | "repair" | "fresh" | "final" = "initial"
+    const finalModel = { round: "none", wait: "not_read", candidateEmitted: false }
+    type FinalOperation = "candidateGraphGate" | "terminalGraphGate" | "terminalWrite"
+    const finalOperations: Partial<Record<FinalOperation, RecordValue>> = {}
+    const observeFinalOperation = async <T>(stage: FinalOperation, operation: () => Promise<T>): Promise<T> => {
+      if (finalOperations[stage]) return operation()
+      finalOperations[stage] = { outcome: "entered" }
+      try {
+        const result = await operation()
+        const value = record(result)
+        finalOperations[stage] = stage === "terminalWrite" ? { outcome: value?.status === "completed" ? "committed" : "other" }
+          : value?.ok === true ? { outcome: "passed" } : { outcome: "denied",
+            blocker: diagnosticErrorCode(value?.blocker) ?? "other", issue: coverageContinuationGateIssue(value?.feedback) }
+        return result
+      } catch (error) {
+        finalOperations[stage] = { outcome: "threw", code: diagnosticRootFailureCode(record(error)?.code) }
+        throw error
+      }
+    }
+    const rootStore = createPgRootTaskStore(database)
+    const checkCompletion = rootStore.checkCompletion!
     const requiredTaskId = (key: string) => {
       const id = taskIds.get(key)
       if (!id) throw new Error("Coverage witness is missing its exact planned task")
@@ -24344,11 +24460,26 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const makeRuntime = (workerId: string) => canonical.createCanonicalTurnRuntime(database, {
       workerId, productionFlags: flags, taskGraphTemplates: TASK_GRAPH_TEMPLATES, authorizeUsage: authorizeUnreservedUsage,
       taskGraphCommandPort: { ...commandPort, appendAndScheduleWithReconciliation: observePlan },
+      rootTaskStore: { ...rootStore, checkCompletion: input => {
+        const check = () => checkCompletion.call(rootStore, input)
+        if (phase !== "final") return check()
+        if (input.terminalAdmission) return observeFinalOperation("terminalGraphGate", check)
+        return !input.client && input.requireTaskGraph !== undefined ? observeFinalOperation("candidateGraphGate", check) : check()
+      } },
+      turnEngineStoreFactory: (runtimePool, guard) => {
+        const actual = createPgTurnEngineStore(runtimePool, guard)
+        const write = actual.recordFinalResponse
+        if (!write) return actual
+        return { ...actual, recordFinalResponse: input => phase === "final" && input.terminal
+          ? observeFinalOperation("terminalWrite", () => write.call(actual, input))
+          : write.call(actual, input) }
+      },
       modelRuntimeFactory: () => {
         let round = 0
         const adapter: ModelAdapter = {
           id: "coverage-continuation-root", profile: repairContinuationProfile,
           async *stream(request) {
+            if (phase === "final") finalModel.round = round === 0 ? "first" : "later"
             const { userId, sessionId, turnId, taskId } = request.metadata
             expect({ userId, sessionId, turnId }).toEqual({ userId: value.userId, sessionId: value.sessionId, turnId: value.turnId })
             const ownedRoot = await readOwnedTaskGraphRootId(database, value, taskId)
@@ -24406,9 +24537,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               takePlan("fresh-plan", ["fresh-analysis"])
               yield waitFor("fresh-wait", "fresh-analysis")
             } else if (phase === "final" && round === 1) {
+              finalModel.wait = "lookup"
               const verified = observedWait(request, freshWaitId, "fresh-analysis")
+              finalModel.wait = "status_check"
               expect(verified).toMatchObject({ status: "completed" })
+              finalModel.wait = "report_check"
               expectPassedVerificationReport(verified.verificationReport, repairContinuationCriterionId, "finding-count")
+              finalModel.wait = "passed"
+              finalModel.candidateEmitted = true
               yield { type: "text_delta", text: JSON.stringify({ schemaVersion: "agent-harness.v2.final", response: finalModelText }) }
               yield { type: "completed", finishReason: "stop" }
               return
@@ -24603,10 +24739,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(await readWait(freshWaitId)).toMatchObject({ status: "waiting", consumedAt: null })
       await resolveWait(freshWaitId)
       phase = "final"
-      const terminal = await runOwnedTurn(afterSteer, nextWorkerId)
-      expect(terminal).toMatchObject({ status: "completed", finalItemId: expect.any(String) })
-      if (!("finalItemId" in terminal) || typeof terminal.finalItemId !== "string" || !terminal.finalItemId) {
-        throw new Error("Coverage witness did not commit a final item")
+      const failedFinal = async (outcome: string, errorCode?: unknown) => new Error("Coverage witness did not commit a final item. "
+        + JSON.stringify({ outcome, error: diagnosticErrorCode(errorCode) ?? "none", model: finalModel, operations: finalOperations,
+          durable: await readCoverageContinuationFinalProgress(database, { ...value, rootTaskId: rootId, waitId: freshWaitId }) }))
+      const terminal = await runOwnedTurn(afterSteer, nextWorkerId).catch(async (error: unknown) => {
+        throw await failedFinal("threw", record(error)?.code)
+      })
+      if (terminal.status !== "completed" || !("finalItemId" in terminal) || typeof terminal.finalItemId !== "string" || !terminal.finalItemId) {
+        throw await failedFinal(diagnosticEnum(terminal.status, TURN_DIAGNOSTIC_STATUSES) ?? "other")
       }
       const terminalProof = await readRepairContinuationFinalFacts(database, {
         userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId: rootId, finalItemId: terminal.finalItemId,
