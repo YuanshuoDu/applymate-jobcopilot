@@ -3,7 +3,8 @@ import { isTrustedWorkerBudgetDenial } from "../../queue/ai-usage-bridge.js"
 import { verifyTaskGraphNodeEvidence } from "./task-graph-pg-verification.js"
 import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport, taskGraphVerificationReportMatchesStatus } from "./task-graph-command-port.js"
 import type { TaskGraphVerificationReport } from "./task-graph-verification-report.js"
-import { currentTaskGraph, loadTaskGraph } from "./task-graph-pg-state.js"
+import { currentTaskGraph, loadTaskGraph, type LoadedGraph } from "./task-graph-pg-state.js"
+import { proveAnalystCoverageRepair } from "./task-graph-analyst-coverage-repair.js"
 import { verifyScheduledPrepareTaskGraphEvidence } from "./scheduled-prepare-task-graph-verification.js"
 import { taskGraphVerificationDependencyNodeKeys } from "../planning/task-graph-verification.js"
 import { readTaskGraphAnalystLocationAuthority, refineTaskGraphAnalystLocationFinish, verifyTaskGraphAnalystLocationDependencies,
@@ -130,6 +131,7 @@ export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { tas
   const typedAnalyst = node.templateId === "analyst" && node.verificationDisposition === "typed"
   let authority: TaskGraphAnalystLocationAuthority = { status: typedAnalyst ? "invalid_required" : "not_required" }
   let dependencyProof: Awaited<ReturnType<typeof verifyTaskGraphAnalystLocationDependencies>> = null
+  let repairGraph: LoadedGraph | undefined
   if (typedAnalyst || dependencyKeys.length) {
     const loaded = await loadTaskGraph(client, graph.scope, true)
     if (loaded.item?.id === graph.itemId && loaded.item.revision === graph.expectedRevision
@@ -137,6 +139,7 @@ export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { tas
       && canonicalTaskGraphJson(loaded.snapshot) === canonicalTaskGraphJson(graph.snapshot)) {
       if (typedAnalyst) authority = await readTaskGraphAnalystLocationAuthority(client, graph.scope, loaded, node)
       if (dependencyKeys.length) dependencyProof = await verifyTaskGraphAnalystLocationDependencies(client, graph.scope, loaded.snapshot, node, authority)
+      if (typedAnalyst && node.repairOf) repairGraph = loaded
     }
   }
   const ordinary = node.verificationDisposition === "typed" && node.verification
@@ -145,7 +148,11 @@ export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { tas
       ...(dependencyKeys.length && dependencyProof ? { scoutJobDescriptionWitnesses: dependencyProof.jobDescriptionWitnesses } : {}),
       graphRevision: graph.expectedRevision })
     : { verified: false, report: unverifiedFailureReport(node) }
-  const evidence = "evaluation" in ordinary ? refineTaskGraphAnalystLocationFinish(ordinary, { node, authority, dependencies: dependencyProof }) : ordinary
+  const baseline = "evaluation" in ordinary ? refineTaskGraphAnalystLocationFinish(ordinary, { node, authority, dependencies: dependencyProof }) : ordinary
+  const combined = repairGraph && dependencyProof && authority.status === "not_required" && "evaluation" in baseline
+    ? await proveAnalystCoverageRepair(client, { scope: graph.scope, graph: repairGraph, node, attemptCount: input.attemptCount,
+      delta: baseline, scouts: dependencyProof }) : undefined
+  const evidence = combined ?? baseline
   const typedPass = node.verificationDisposition === "typed" && evidence.verified && evidence.report.status === "passed"
   const repairReceipt = typedPass && node.repairOf ? await validateRepairTarget(client, graph, node, input.taskId, evidence.report) : null
   const repairRejected = typedPass && Boolean(node.repairOf) && !repairReceipt

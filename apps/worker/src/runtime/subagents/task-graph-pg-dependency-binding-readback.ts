@@ -15,7 +15,9 @@ import { readTaskGraphAnalystLocationAuthority, verifyCompletedTaskGraphAnalystL
 import { loadTaskGraphVerificationReceipts } from "./task-graph-pg-verification-receipts.js"
 import { loadTaskGraphDependencyResults } from "./task-graph-pg-dependency-context-loader.js"
 import { validateRoleResult } from "./role-results.js"
-import { taskGraphResultDigest, type TaskGraphVerificationScope } from "./task-graph-pg-verification.js"
+import { taskGraphResultDigest, verifyCompletedTaskGraphNodeEvidence, type TaskGraphVerificationScope } from "./task-graph-pg-verification.js"
+import { proveAnalystCoverageRepair } from "./task-graph-analyst-coverage-repair.js"
+import { parseTaskGraphRepairReceipt } from "./task-graph-command-port.js"
 import { taskGraphHasScoutJobDescriptionWitness, taskGraphJobDescriptionConflict, taskGraphJobDescriptionDependencyNodeKeys,
   taskGraphJobDescriptionWitnesses, type TaskGraphJobDescriptionWitnesses } from "./task-graph-job-description-proof.js"
 
@@ -74,7 +76,17 @@ export async function revalidateTaskGraphDependencyBindings(client: Queryable, s
           throw new Error("task_graph_verification_report_invalid")
         }
       }
-      validateCurrentAnalyst(task, result, node, report, proof.projections)
+      if (currentAnalystMatchesReport(task, result, node, report, proof.projections)) continue
+      if (!parseTaskGraphRepairReceipt(result.taskGraphRepairReceipt, { repairOf: node.repairOf, repairNodeKey: node.key,
+        repairTaskId: node.taskId, report }) || !task.attemptCount || !Number.isSafeInteger(task.attemptCount) || task.attemptCount < 1) {
+        throw new Error("task_graph_verification_report_invalid")
+      }
+      const delta = await verifyCompletedTaskGraphNodeEvidence(client, { scope: { ...scope, taskId: node.taskId, attemptCount: task.attemptCount },
+        snapshot, node, structuredResult: result.structuredResult, dependencies: proof.projections, scoutJobDescriptionWitnesses: proof.jobDescriptionWitnesses })
+      const combined = await proveAnalystCoverageRepair(client, { scope, graph: loaded, node, attemptCount: task.attemptCount, delta, scouts: proof })
+      if (!combined || canonicalTaskGraphJson({ ...combined.report, dependencyBindings: proof.bindings }) !== canonicalTaskGraphJson(report)) {
+        throw new Error("task_graph_verification_report_invalid")
+      }
     }
   }
   for (const key of loaded.state?.repairSatisfiedNodeKeys ?? []) {
@@ -145,13 +157,13 @@ async function validateFailedEmptyAnalyst(
   if (!digest || digest !== report.evidenceDigest) throw new Error("task_graph_verification_report_invalid")
 }
 
-function validateCurrentAnalyst(
+function currentAnalystMatchesReport(
   task: NonNullable<ReturnType<LoadedGraph["tasks"]["get"]>>,
   result: Row,
   node: NonNullable<LoadedGraph["snapshot"]>["nodes"][number],
   report: NonNullable<ReturnType<typeof parseStoredTaskGraphVerificationReport>>,
   dependencies: ReadonlyMap<string, TaskGraphVerificationEvidenceProjection>,
-): void {
+): boolean {
   if (!node.verification || task.status !== "completed" || task.failureReason !== null || task.role !== "analyst") {
     throw new Error("task_graph_verification_report_invalid")
   }
@@ -166,10 +178,8 @@ function validateCurrentAnalyst(
     evidenceIds: analyst.evidence.map(item => item.id),
   }
   const evaluation = evaluateTaskGraphVerification(node.verification, projection, dependencies)
-  if (evaluation.status !== "passed" || canonicalTaskGraphJson({ status: evaluation.status, reasonCode: evaluation.reasonCode, criteria: evaluation.criteria })
-    !== canonicalTaskGraphJson({ status: report.status, reasonCode: report.reasonCode, criteria: report.criteria })) {
-    throw new Error("task_graph_verification_report_invalid")
-  }
+  return evaluation.status === "passed" && canonicalTaskGraphJson(evaluation)
+    === canonicalTaskGraphJson({ status: report.status, reasonCode: report.reasonCode, criteria: report.criteria })
 }
 
 function parseObject(value: unknown): Row | null {
