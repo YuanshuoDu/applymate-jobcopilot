@@ -1,10 +1,13 @@
 import { MODEL_SCHEMA_VERSION, type HarnessModelRequest, type ModelStreamEvent } from "@jobcopilot/agent-model"
 import { describe, expect, it, vi } from "vitest"
+import { resolveRootTaskVerificationRequirements } from "../context/root-task-objective.js"
 import { appendTaskGraphProposal, TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
+import { evaluateTaskGraphObjectiveCoverage } from "../planning/task-graph-objective-coverage.js"
 import { taskGraphSnapshot } from "./task-graph-snapshot.js"
+import { TASK_GRAPH_TEMPLATES } from "./task-graph-templates.js"
 import {
   createRepairContinuationChildAdapter, deltaRepairContinuationNode, freshRepairContinuationNode, initialRepairContinuationNodes,
-  obsoleteRepairContinuationNode, rebuiltScoutContinuation, repairContinuationJobIds, repairContinuationScoutKeys,
+  obsoleteRepairContinuationNode, rebuiltScoutContinuation, repairContinuationJobIds, repairContinuationRequirements, repairContinuationScoutKeys,
   type RepairContinuationGroups,
 } from "./task-graph-analyst-repair-continuation.fixture.js"
 
@@ -67,9 +70,14 @@ describe("protected fresh Scout continuation inputs", () => {
 
   it("preserves each distinct Scout contract and remaps only the Analyst selectors in order", () => {
     expect(plan.map(node => node.key)).toEqual([...scoutKeys, "fresh-analysis"])
+    const fourCandidates = { kind: "candidate_count_gte", minimum: 4 }
+    expect(initialNodes[0]?.verification.criteria).toEqual([{ id: "candidate-count", check: fourCandidates }])
+    expect(initialNodes[1]?.verification.criteria).toEqual([
+      { id: "second-cohort-count", check: fourCandidates },
+      { id: "candidate-evidence", check: { kind: "all_candidates_have_evidence", minimumItems: 4 } },
+    ])
     expect(plan[0]?.verification).toEqual(initialNodes[0]?.verification)
     expect(plan[1]?.verification).toEqual(initialNodes[1]?.verification)
-    expect(plan[0]?.verification).not.toEqual(plan[1]?.verification)
     expect(newAnalyst).toMatchObject({ dependsOn: scoutKeys, verification: { criteria: [
       { id: "each-scout", check: {
         kind: "findings_cover_each_scout_candidates_gte", dependencyNodeKeys: scoutKeys, minimumPercent: 25,
@@ -83,6 +91,12 @@ describe("protected fresh Scout continuation inputs", () => {
     if (!initial.ok) throw new Error(initial.error.code)
     const current = appendTaskGraphProposal(initial.state, { expectedRevision: 1, nodes: plan }, options)
     if (!current.ok) throw new Error(current.error.code)
+    const requirements = resolveRootTaskVerificationRequirements({ verificationRequirements: rebuiltScoutContinuation.requirements })
+    expect(evaluateTaskGraphObjectiveCoverage(requirements, initial.state.nodes, TASK_GRAPH_TEMPLATES, "fixture-root")).toEqual({ status: "covered" })
+    expect(evaluateTaskGraphObjectiveCoverage(requirements, current.state.nodes, TASK_GRAPH_TEMPLATES, "fixture-root")).toEqual({ status: "covered" })
+    const singletonCount = resolveRootTaskVerificationRequirements({ verificationRequirements: repairContinuationRequirements })
+    expect(evaluateTaskGraphObjectiveCoverage(singletonCount, current.state.nodes, TASK_GRAPH_TEMPLATES, "fixture-root"))
+      .toEqual({ status: "incomplete", requirements: [{ id: "candidate-count", role: "scout", ...fourCandidates }] })
     const taskIds = new Map(current.state.nodes.map(node => [node.key, "task-" + node.key]))
     expect(taskGraphSnapshot(current.state, taskIds).nodes.at(-1)).toMatchObject({
       verificationDisposition: "typed", verification: newAnalyst.verification,

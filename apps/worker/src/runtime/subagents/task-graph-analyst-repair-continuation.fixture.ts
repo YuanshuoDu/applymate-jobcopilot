@@ -13,6 +13,7 @@ export const repairContinuationScoutKeys = ["scout-a", "scout-b"] as const
 export const repairContinuationCriterionId = "each-scout"
 const findingCount = { id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } } as const
 const candidateCount = { id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 4 } } as const
+export const repairContinuationScoutCriterionIds = { "scout-a": candidateCount.id, "scout-b": "second-cohort-count" } as const
 export const repairContinuationRequirements = {
   schemaVersion: "agent-harness.v2.objective-requirements.v1", requirements: [candidateCount, findingCount],
 } as const
@@ -20,20 +21,21 @@ const coverage = { id: repairContinuationCriterionId, check: { kind: "findings_c
   dependencyNodeKeys: repairContinuationScoutKeys, minimumPercent: 25 } } as const
 const analystVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst",
   criteria: [coverage, findingCount] } as const
-const scoutVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
-  criteria: [candidateCount] } as const
 const analysis = { key: "analysis", templateId: "analyst", goal: repairContinuationObjective,
   successCriteria: ["Verify one finding from each group"], dependsOn: repairContinuationScoutKeys, verification: analystVerification } as const
 
 const initialScouts = repairContinuationScoutKeys.map((key, index) => ({ key, templateId: "scout", goal: "Discover fixture group " + (index + 1),
-  successCriteria: ["Return four evidence-bound candidates"], dependsOn: [], verification: scoutVerification }))
+  successCriteria: ["Return four evidence-bound candidates"], dependsOn: [], verification: {
+    schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout" as const,
+    criteria: [{ ...candidateCount, id: repairContinuationScoutCriterionIds[key] }],
+  } }))
 export const initialRepairContinuationNodes = [...initialScouts, analysis]
 export const freshRepairContinuationNode = { ...analysis, key: "fresh-analysis", goal: "Verify findings for both confirmed Dublin Scout cohorts" } as const
 
 const rebuiltScoutKeys = ["fresh-scout-a", "fresh-scout-b"] as const
 const scoutSuccessor = new Map<string, string>(repairContinuationScoutKeys.map((key, index) => [key, rebuiltScoutKeys[index]!]))
 const originalScoutsForRebuild = initialScouts.map(scout => scout.key === "scout-b" ? { ...scout, verification: {
-  ...scout.verification, criteria: [candidateCount, { id: "candidate-evidence", check: {
+  ...scout.verification, criteria: [...scout.verification.criteria, { id: "candidate-evidence", check: {
     kind: "all_candidates_have_evidence", minimumItems: 4,
   } }] as const,
 } } : scout)
@@ -45,6 +47,8 @@ const rebuiltAnalyst = { ...freshRepairContinuationNode, goal: "Verify findings 
 export const rebuiltScoutContinuation = {
   target: "Security Consultant",
   steer: "Prioritize security consulting roles. Keep the two Scout groups and the per-group evidence threshold.",
+  // An ordinary append checks both Scout generations for a singleton Objective count, so keep counts node-local here.
+  requirements: { ...repairContinuationRequirements, requirements: [findingCount] },
   scoutKeys: rebuiltScoutKeys,
   initialNodes: [...originalScoutsForRebuild, analysis],
   newAnalyst: rebuiltAnalyst,

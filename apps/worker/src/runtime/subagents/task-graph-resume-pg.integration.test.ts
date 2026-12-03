@@ -69,7 +69,7 @@ import {
   createRepairContinuationChildAdapter, deltaRepairContinuationNode, freshRepairContinuationNode, initialRepairContinuationNodes,
   obsoleteRepairContinuationNode, readRepairContinuationFinalFacts, rebuiltScoutContinuation, repairContinuationCriterionId, repairContinuationJobIds,
   repairContinuationLocations, repairContinuationObjective,
-  repairContinuationProfile, repairContinuationRequirements, repairContinuationScoutKeys, repairContinuationSteer,
+  repairContinuationProfile, repairContinuationRequirements, repairContinuationScoutCriterionIds, repairContinuationScoutKeys, repairContinuationSteer,
   type RepairContinuationChildKey, type RepairContinuationGroups,
 } from "./task-graph-analyst-repair-continuation.fixture.js"
 import { projectValidatedRoleResult } from "./task-graph-result-projection.js"
@@ -24291,7 +24291,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       try {
         return await start.commands.start({ sessionId: value.sessionId, userId: value.userId, source: "user",
           clientMessageId: "coverage-continuation-start:" + value.suffix, objective: repairContinuationObjective,
-          content: [{ type: "text", text: repairContinuationObjective }], verificationRequirements: repairContinuationRequirements })
+          content: [{ type: "text", text: repairContinuationObjective }],
+          verificationRequirements: rebuildScouts ? rebuiltScoutContinuation.requirements : repairContinuationRequirements })
       } finally { await start.prisma.$disconnect() }
     })()
     expect(started.disposition).toBe("started")
@@ -24423,7 +24424,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
                 expect(node(key)).not.toHaveProperty("verificationReport")
               }
               if (!rebuildScouts) for (const key of repairContinuationScoutKeys) {
-                expectPassedVerificationReport(node(key)?.verificationReport, "candidate-count")
+                expectPassedVerificationReport(node(key)?.verificationReport, repairContinuationScoutCriterionIds[key])
               }
               yield plan("fresh-plan", currentPlan)
             } else if (phase === "fresh" && round === 2) {
