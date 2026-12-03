@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from "vitest"
 
 import type { HarnessModelRequest } from "@jobcopilot/agent-model"
 import { createHarnessModelRuntime, type HarnessFetch } from "./harness-model.js"
-import { ContextEstimateExceededError } from "./turns/model-request-admission.js"
+import { armRefreshedRootOutputFit, bindRefreshedRootOutputFit } from "./harness-model-admission.js"
+import { ContextEstimateExceededError, estimateModelRequestAdmission } from "./turns/model-request-admission.js"
 
 function request(): HarnessModelRequest {
   return {
@@ -163,6 +164,30 @@ describe("Harness model runtime", () => {
     })
     await expect((async () => { for await (const _event of runtime.adapter.stream(request())) undefined })()).rejects.toMatchObject({ code: "provider_error" })
     expect(fetcher).toHaveBeenCalledTimes(1)
+  })
+
+  it("does not transfer the first refreshed route's output fit to a fallback candidate", async () => {
+    const fetch = vi.fn<HarnessFetch>(), onRequestAdmission = vi.fn()
+    const runtime = createHarnessModelRuntime({
+      primary: { provider: "minimax", model: "MiniMax-M3", apiKey: "fixture" },
+      fallbacks: [{ provider: "anthropic", model: "claude-sonnet-5", apiKey: "fixture" }],
+      allowEnvironmentFallbacks: false, fetch, onRequestAdmission,
+    })
+    const full = requestWithText("x".repeat(36_000))
+    full.metadata.userId = "fixture-user"
+    const estimate = estimateModelRequestAdmission(full, runtime.adapter.profile)
+    if (estimate.status !== "known") throw new Error("fixture estimate must be known")
+    setRouteContextWindow(runtime, "minimax", "MiniMax-M3", estimate.estimatedInputTokens)
+    setRouteContextWindow(runtime, "anthropic", "claude-sonnet-5", estimate.estimatedInputTokens + 1)
+    armRefreshedRootOutputFit(runtime.adapter, { ...full.metadata, userId: "fixture-user", rejectedStepId: "old-step" })
+    bindRefreshedRootOutputFit(runtime.adapter, full)
+
+    await expect(runtime.adapter.stream(full)[Symbol.asyncIterator]().next())
+      .rejects.toMatchObject({ code: "context_estimate_exceeded", provider: "anthropic", guaranteedNoProviderAttempt: true })
+    expect(onRequestAdmission.mock.calls.map(([result]) => [result.provider, result.withinWindow]))
+      .toEqual([["minimax", false], ["anthropic", false]])
+    expect(fetch).not.toHaveBeenCalled()
+    expect(full.maxOutputTokens).toBeUndefined()
   })
 
   it("skips an oversized primary and captures the unchanged final request on a larger fitting fallback", async () => {

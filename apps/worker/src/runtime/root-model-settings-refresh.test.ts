@@ -7,9 +7,16 @@ import type { AiConfig, WorkerAgentAiRoute } from "@jobcopilot/shared/llm"
 import { createWorkerUsageAuthorizer, UsageBridgeError, type WorkerUsageAuthorizationInput } from "../queue/ai-usage-bridge.js"
 import { createCanonicalAgentModelRouting } from "./canonical-agent-model-routing.js"
 import { markHarnessRoutedAdapter, runHarnessPreProviderHooks } from "./canonical-turn-runtime-model.js"
+import { priorConversation } from "./canonical-steering-markers.js"
+import { createCanonicalTurnContextBuilder } from "./canonical-turn-context-builder.js"
+import type { InputClaimStore } from "./context/input-claim-store.js"
+import { StepContextBuilder } from "./context/step-context-builder.js"
+import { createHarnessModelRuntime } from "./harness-model.js"
+import type { HarnessRequestAdmissionDiagnostic } from "./harness-model-admission.js"
 import { canRefreshRootSettings, createCanonicalRootModel } from "./root-model-settings-refresh.js"
 import { SessionPauseRequestedError } from "./session-gate.js"
 import type { CanonicalTurnState } from "./canonical-turn-state.js"
+import { estimateModelRequestAdmission } from "./turns/model-request-admission.js"
 import { runTurnExecutionLoop } from "./turns/turn-execution-loop.js"
 import { PLAN_SCHEMA_REPAIR_ERROR_CODE, PLAN_SCHEMA_REPAIR_INSTRUCTION } from "./turns/turn-execution-plan-repair.js"
 import { TurnLeaseError } from "./turns/lease.js"
@@ -262,5 +269,186 @@ describe("same-lease settings refresh", () => {
   ])("leaves non-ordinary or mixed Turns unselected", async state => {
     const run = await fixture({ state })
     expect(canRefreshRootSettings(run.options.model)).toBe(false)
+  })
+})
+
+function minimaxCompletion(): Response {
+  return new Response([
+    'data: {"choices":[{"delta":{"content":"Results retained."},"finish_reason":"stop"}]}',
+    'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8}}',
+    "data: [DONE]", "",
+  ].join("\n\n"), { headers: { "content-type": "text/event-stream" } })
+}
+
+async function runRefreshedWindow(historyTextLength: number) {
+  const scope = { userId: "fixture-user" }
+  const sessionId = "fixture-session", turnId = "fixture-turn", rootTaskId = "fixture-root"
+  const now = new Date("2026-12-03T08:00:00Z")
+  const lease = { ...scope, sessionId, turnId, ownerId: "fixture-worker", leaseVersion: 3,
+    leaseStartedAt: now, leaseExpiresAt: new Date("2026-12-03T08:01:00Z") }
+  const identity = { kind: "turn" as const, ...lease, taskId: rootTaskId, rootTaskId }
+  const goal = "Continue the verified role search"
+  const turnInput = { goal, content: [{ type: "text", text: goal }], clientMessageId: "fixture-objective-start", intent: exactIntent,
+    verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v1",
+      requirements: [{ id: "candidate-total", check: { kind: "candidate_count_gte", minimum: 2 } }] } }
+  const resume = { nextOrdinal: 1, stepCount: 1, toolCallCount: 1, inputThroughSequence: 900n, consumedInputIds: ["fixture-root-input"],
+    usage: { inputTokens: 20, outputTokens: 64, estimatedCostUsd: 0 } }
+  const budget = { maxSteps: 4, maxOutputTokens: 768 }
+  const remaining = budget.maxOutputTokens - resume.usage.outputTokens
+  const checkpoint = { inputThroughSequence: resume.inputThroughSequence, consumedInputIds: resume.consumedInputIds }
+  const inputStore: InputClaimStore = { scope, withTransaction: async work => work({
+    getCheckpoint: async () => checkpoint,
+    claimInputs: async () => ({ inputs: [], newlyClaimedInputIds: [] }),
+    persistCheckpoint: async () => undefined,
+  }) }
+  const builder = createCanonicalTurnContextBuilder({
+    pool: { connect: () => { throw new Error("unexpected_database_call") } }, store: inputStore,
+    baseBuilder: new StepContextBuilder(inputStore), scope, lease, rootTaskId, rootAttemptCount: 1,
+    turnInput, rootTaskObjective: { goal, successCriteria: [goal] }, planningEnabled: true, selectedJobMode: false, objectiveTaskGraphMode: true,
+    rootTaskHistoryDirectReader: { load: async () => [] },
+    currentRootBudgetReader: async () => ({ kind: "turn_budget_current", status: "available", advisoryOnly: true,
+      pointInTime: true, notPermission: true, notReservation: true, notCompletionEvidence: true,
+      budgets: {
+        steps: { limit: budget.maxSteps, used: resume.stepCount, remaining: budget.maxSteps - resume.stepCount },
+        inputTokens: { limit: null, used: resume.usage.inputTokens, remaining: null },
+        outputTokens: { limit: budget.maxOutputTokens, used: resume.usage.outputTokens, remaining },
+        toolCalls: { limit: null, used: resume.toolCallCount, remaining: null },
+        costUsd: { limit: null, used: resume.usage.estimatedCostUsd, remaining: null },
+      } }),
+  })
+  const snapshot = {
+    system: [{ id: "canonical-runtime", content: "Use scoped evidence for the original Objective." }],
+    profile: [], businessRefs: [], goal: { id: "goal-original", content: goal },
+    steerHistory: priorConversation(Array.from({ length: 256 }, (_, index) => ({
+      id: "prior-" + index, targetTurnId: "older-turn-" + index, historyRole: "user", delivery: "follow_up", status: "consumed",
+      consumedByStepId: "old-step-" + index, consumedAt: now, cancelledAt: null, acceptedSequence: String(index + 1),
+      content: [{ type: "text", text: "Older accepted scope and analysis " + index + " " + "a".repeat(historyTextLength)
+        + (index === 0 ? " (confirmed by owner)" : "") }],
+    })), turnId, null),
+    toolObservations: [{ id: "tool-result:known-read", content: { toolCallId: "known-read", toolName: "agent.list", input: {},
+      status: "completed", output: { status: "completed", tag: "verified-known-tool-result" }, errorCode: null } }],
+  }
+  const oldRoute: WorkerAgentAiRoute = { source: "agent", config: {
+    provider: "anthropic", model: "claude-sonnet-5", apiKey: "fixture-only", credentialSource: "user",
+  }, settingsVersion: "739" }
+  const newRoute: WorkerAgentAiRoute = { source: "agent", config: {
+    provider: "minimax", model: "MiniMax-M3", apiKey: "fixture-only", credentialSource: "platform",
+  }, settingsVersion: "740" }
+  const requests: Array<{ request: HarnessModelRequest; profile: ModelAdapter["profile"] }> = []
+  const diagnostics: HarnessRequestAdmissionDiagnostic[] = []
+  const operations: Array<{ operation: string; input: Record<string, unknown> }> = []
+  const providerBodies: Record<string, unknown>[] = []
+  const timeline: string[] = []
+  const updates: Array<Parameters<TurnExecutionStore["updateStep"]>[0]> = []
+  const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://fixture.invalid/usage", secret: "fixture", fetch: async (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as typeof operations[number]
+    operations.push(body)
+    if (body.operation === "authorize" && body.input.modelSettingsVersion === oldRoute.settingsVersion) {
+      timeline.push("denied:409")
+      return Response.json({ error: code, code }, { status: 409 })
+    }
+    timeline.push(body.operation)
+    if (body.operation === "authorize") return Response.json({
+      operationId: "fixture-confirmed-cap", modelSettingsVersion: body.input.modelSettingsVersion,
+      outputReservationRequired: true, maxOutputTokens: remaining, startProtocolVersion: 1,
+    })
+    if (body.operation === "start") return Response.json({ status: "started", outputReservationRequired: true, maxOutputTokens: remaining, startProtocolVersion: 1 })
+    if (body.operation === "settle") return Response.json({ status: "settled" })
+    throw new Error("unexpected_usage_operation")
+  } })
+  const routing = createCanonicalAgentModelRouting({
+    loadAgentRoute: vi.fn(async () => newRoute).mockResolvedValueOnce(oldRoute),
+    loadAutoApplyRoute: async () => { throw new Error("unexpected_fallback") },
+    createRuntime: options => {
+      const runtime = createHarnessModelRuntime({ ...options, onRequestAdmission: value => { diagnostics.push(value) },
+        fetch: async (url, init) => {
+          expect(url).toContain("minimax")
+          timeline.push("provider")
+          providerBodies.push(JSON.parse(init.body))
+          return minimaxCompletion()
+        },
+      })
+      const stream = runtime.adapter.stream.bind(runtime.adapter)
+      runtime.adapter.stream = request => {
+        requests.push({ request, profile: runtime.adapter.profile })
+        return stream(request)
+      }
+      return runtime
+    },
+  })
+  const state: CanonicalTurnState = { scope, source: "user", goal, turnInput, intent: exactIntent, snapshot,
+    modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: { limits: budget }, resume }
+  const model = await createCanonicalRootModel({ lease, state, rootTaskId, factory: routing.createRootRuntime, authorize, ordinaryObjective: true })
+  const executeTool = vi.fn<TurnExecutionOptions["executeTool"]>(async () => { throw new Error("prior_tool_replayed") })
+  const result = await runTurnExecutionLoop({
+    identity, scope, goal, snapshot, model, tools: [{ name: "agent.list", version: "1",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false } }],
+    contextBuilder: { build: input => builder.build({ ...input, sessionId, turnId, lease: { ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, now } }) },
+    budget, resume, signal: new AbortController().signal, idFactory: value => value, now: () => now,
+    validateToolArguments: () => true, executeTool,
+    store: {
+      startStep: async ({ stepId, ordinal }) => ({ id: stepId, ordinal }),
+      updateStep: async update => { updates.push(update) },
+      appendEvent: async event => ({ id: event.id }),
+      appendEvents: async events => events.map(event => ({ id: event.id })),
+      createItem: async ({ itemId }) => ({ id: itemId, revision: 0 }),
+      updateItem: async ({ itemId, expectedRevision }) => ({ id: itemId, revision: expectedRevision + 1 }),
+      recordFinalResponse: async ({ terminal }) => terminal ? { status: "completed", finalItemId: terminal.finalItemId, events: [] } : undefined,
+    },
+  })
+  return { result, requests, operations, providerBodies, diagnostics, timeline, updates, executeTool, newRoute, history: snapshot.steerHistory }
+}
+
+describe("first refreshed Root request context window", () => {
+  it("uses the full retained context and carries the 1,407 cap through authorize and start before sending the 704 grant", async () => {
+    // This history size and the typed budget projection reproduce the 510,593-token estimate.
+    const run = await runRefreshedWindow(5741)
+    expect(run.result).toMatchObject({ status: "completed", stepCount: 3, toolCallCount: 1 })
+    expect(run.history).toHaveLength(256)
+    expect(run.executeTool).not.toHaveBeenCalled()
+    expect(run.requests.map(({ profile }) => profile.provider)).toEqual(["anthropic", "minimax"])
+    const { request, profile } = run.requests[1]!
+    expect(request.maxOutputTokens).toBeUndefined()
+    expect(request.continuation).toBeUndefined()
+    expect(estimateModelRequestAdmission(request, profile)).toMatchObject({
+      status: "known", estimatedInputTokens: 510_593, outputReserveTokens: 4096, contextWindowTokens: 512_000, withinWindow: false,
+    })
+    expect(run.diagnostics[1]).toMatchObject({
+      status: "known", estimatedInputTokens: 510_593, outputReserveTokens: 1407, contextWindowTokens: 512_000, withinWindow: true,
+    })
+    const [denied, authorized, started, settled] = run.operations
+    expect(run.timeline).toEqual(["denied:409", "authorize", "start", "provider", "settle"])
+    expect(denied?.input).toMatchObject({ modelSettingsVersion: "739", provider: "anthropic" })
+    expect(run.updates.find(update => update.stepId === denied?.input.stepId)).toMatchObject({ status: "failed", errorCode: code, outputTokens: 0 })
+    expect(authorized?.input).toMatchObject({ modelSettingsVersion: "740", provider: "minimax", requestedOutputTokens: 1407 })
+    expect(started?.input).toMatchObject({ stepId: authorized?.input.stepId, provider: "minimax",
+      requestedOutputTokens: 1407, operationId: "fixture-confirmed-cap" })
+    expect(settled?.input).toMatchObject({ operationId: "fixture-confirmed-cap", provider: "minimax", status: "success",
+      inputTokens: 12, outputTokens: 8 })
+    expect(run.providerBodies).toHaveLength(1)
+    expect(run.providerBodies[0]).toMatchObject({ max_completion_tokens: 704, model: "MiniMax-M3" })
+    expect(JSON.stringify(run.providerBodies[0]?.messages)).toContain("verified-known-tool-result")
+    expect(JSON.stringify(run.providerBodies[0]?.messages)).toContain("canonical_objective_verification_requirements")
+    expect(JSON.stringify(run.providerBodies[0]?.messages)).toContain("candidate-total")
+
+    // Serialize the original full request independently with the final cap and compare the entire provider body.
+    const expectedBodies: Record<string, unknown>[] = []
+    const control = createHarnessModelRuntime({ primary: run.newRoute.config, allowEnvironmentFallbacks: false, fetch: async (_url, init) => {
+      expectedBodies.push(JSON.parse(init.body))
+      return minimaxCompletion()
+    } })
+    const direct = control.registry.resolve({ provider: "minimax", model: profile.model })
+    for await (const _event of direct.stream({ ...request, maxOutputTokens: 704 })) { /* Drain the synthetic response. */ }
+    expect(run.providerBodies).toEqual(expectedBodies)
+  })
+
+  it("rejects known input-only overflow on the refreshed Root before any new authorization or provider attempt", async () => {
+    const run = await runRefreshedWindow(5760)
+    expect(run.result).toMatchObject({ status: "failed", errorCode: "context_estimate_exceeded", stepCount: 3, toolCallCount: 1 })
+    expect(run.diagnostics[1]).toMatchObject({ status: "known", withinWindow: false, outputReserveTokens: 4096 })
+    expect(run.diagnostics[1]!.estimatedInputTokens).toBeGreaterThan(512_000)
+    expect(run.timeline).toEqual(["denied:409"])
+    expect(run.providerBodies).toEqual([])
+    expect(run.executeTool).not.toHaveBeenCalled()
   })
 })
