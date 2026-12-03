@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest"
 type FixtureSupport = {
   matchesParkedSettledApplyJob(job: unknown, expected: unknown): boolean
   matchesParkedSettledScope(scope: unknown, expected: unknown): boolean
+  hasCanonicalParkedSettledSubmitMaterial(submit: unknown): boolean
 }
 
 const loadSupport = () => vi.importActual<FixtureSupport>("./application-task-full-loop.parked-settled-fill.fixture-support.mjs")
@@ -14,7 +15,7 @@ const expected = {
   submitPayload: {
     operation: "submit", applicationTaskId: "application-task-a", userId: "full-loop-user-a", jobId: "job-a",
     sessionId: "session-a", fillTurnId: "turn-a", receiptId: "approval-a", constraintHash: "a".repeat(64),
-    applyUrl: "https://boards.greenhouse.io/example-reviewed-native/jobs/1", personaId: "persona-a", resumePath: "/tmp/resume.pdf",
+    applyUrl: "https://boards.greenhouse.io/example-reviewed-native/jobs/1", personaId: "server-side", resumePath: "",
   },
 }
 
@@ -44,5 +45,12 @@ describe("parked settled Apply fixture scope", () => {
     }
     expect(matchesParkedSettledScope({ ...scope, executionId: "" }, expected)).toBe(false)
     expect(matchesParkedSettledScope({ ...scope, unexpected: true }, expected)).toBe(false)
+  })
+
+  it("accepts only the Web enqueue material sentinels", async () => {
+    const { hasCanonicalParkedSettledSubmitMaterial } = await loadSupport()
+    expect(hasCanonicalParkedSettledSubmitMaterial(expected.submitPayload)).toBe(true)
+    expect(hasCanonicalParkedSettledSubmitMaterial({ ...expected.submitPayload, resumePath: "/tmp/resume.pdf" })).toBe(false)
+    expect(hasCanonicalParkedSettledSubmitMaterial({ ...expected.submitPayload, personaId: "persona-a" })).toBe(false)
   })
 })

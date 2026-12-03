@@ -28,6 +28,9 @@ export function matchesParkedSettledScope(scope, expected) {
     && scope.approvalId === expected.receiptId && scope.constraintHash === expected.constraintHash
     && scope.workerTaskId === expected.workerTaskId && scope.turnId === expected.fillTurnId && nonEmpty(scope.executionId)
 }
+export function hasCanonicalParkedSettledSubmitMaterial(submit) {
+  return record(submit)?.personaId === "server-side" && submit.resumePath === ""
+}
 
 function requireProtectedFixture(env, platform) {
   if (platform !== "linux" || env.CI !== "true" || env.APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED !== "true"
@@ -99,7 +102,7 @@ async function resolveExactIntent(pool, userId, workerTaskId, destination, match
       || row.aggregateId !== intent.sessionId || row.idempotencyKey !== expectedKey || row.publishedAt !== null
       || row.attemptCount !== 0 || row.lastError !== null || !keysAre(submit, submitKeys)
       || submit.operation !== "submit" || submit.applyUrl !== destination || submit.dryRun === true
-      || !nonEmpty(submit.personaId) || !nonEmpty(submit.resumePath) || !matcher(submit, intent)) {
+      || !hasCanonicalParkedSettledSubmitMaterial(submit) || !matcher(submit, intent)) {
       throw new Error("parked_settled_submit_intent_mismatch")
     }
     const task = await client.query(`SELECT "userId", "jobId", "sessionId", "fillTurnId", "workerTaskId", "status", "checkpoint", "question"
