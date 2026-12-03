@@ -6,13 +6,12 @@ import { evaluateTaskGraphObjectiveCoverage } from "../planning/task-graph-objec
 import { taskGraphVerificationDependencyNodeKeys } from "../planning/task-graph-verification.js"
 import type { SteeringReconciliationState } from "./steering-reconciliation-contract.js"
 import { steeringReconciliationSequence } from "./steering-reconciliation-contract.js"
-import { readSteeringReconciliationState } from "./steering-reconciliation-read.js"
 import { parseTaskGraphRepairReceipt, type TaskGraphReadScope } from "./task-graph-command-port.js"
 import { readTaskGraphConfirmedLocationSteer } from "./task-graph-confirmed-location-steer.js"
 import { resolveTaskGraphCurrentLocationEvidence } from "./task-graph-current-location-evidence.js"
 import { buildTaskGraphLocationCoverageNodes, canRetainCompatiblePriorScouts } from "./task-graph-plan-objective-coverage.js"
 import { verifyCompletedScoutDependencies } from "./task-graph-pg-completed-dependency-verification.js"
-import { loadTaskGraph, type GraphTaskRow, type LoadedGraph } from "./task-graph-pg-state.js"
+import { type GraphTaskRow, type LoadedGraph } from "./task-graph-pg-state.js"
 import { taskGraphProposalCausationByNodeKey } from "./task-graph-pg-source-provenance.js"
 import { verifyCompletedTaskGraphNodeEvidence } from "./task-graph-pg-verification.js"
 import { canonicalTaskGraphJson, parseTaskGraphSnapshot, taskGraphFingerprint, taskGraphItemId, type StoredTaskGraphNode } from "./task-graph-snapshot.js"
@@ -42,18 +41,6 @@ const unavailable: TaskGraphTerminalAnalystReplacementRead = { kind: "unavailabl
 
 export function hasUnavailableTaskGraphTerminalResults(loaded: TerminalAnalystReplacementGraph): boolean {
   return Boolean(loaded.state?.unavailableResultNodeKeys?.size)
-}
-
-/** Rebuild the same proof at native request, recovery and terminal readback. */
-export async function readNativeTaskGraphTerminalAnalystReplacement(
-  client: Queryable, scope: TaskGraphReadScope, graph: LoadedGraph,
-): Promise<LoadedGraph | null> {
-  if (!hasUnavailableTaskGraphTerminalResults(graph)) return graph
-  const reconciliation = await readSteeringReconciliationState(client, { ...scope, stepId: undefined })
-  const loaded = await loadTaskGraph(client, scope, true, { includeSourceProvenance: true })
-  if (loaded.item?.id !== graph.item?.id || loaded.item?.revision !== graph.item?.revision) return null
-  const result = await readTaskGraphTerminalAnalystReplacement(client, { scope, loaded, reconciliation })
-  return result.kind === "verified" ? loaded : null
 }
 
 /** Revalidates, under the caller's owned graph/Turn locks, one fully replaced historical pair. */

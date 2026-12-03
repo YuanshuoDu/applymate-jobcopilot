@@ -89,6 +89,37 @@ describe("TaskGraph completion applicability", () => {
     expect(result).toEqual({ kind: "applicable", historicalNodeIndices: new Set([0]) })
   })
 
+  it("excludes only the exact verified failed pair and its old Scouts for a fresh plan", () => {
+    const graphValue = loaded([
+      { key: "old-scout", taskId: "old-scout-task", role: "scout", checkpoint: 9n, relation: "predates_current_inputs" },
+      { key: "old-analysis", taskId: "old-analysis-task", role: "analyst", checkpoint: 9n, relation: "predates_current_inputs",
+        status: "failed", failureReason: "task_graph_verification_failed" },
+      { key: "old-repair", taskId: "old-repair-task", role: "analyst", checkpoint: 9n, relation: "predates_current_inputs",
+        dependsOn: ["old-scout"], repairOf: { graphRootTaskId: "root", nodeKey: "old-analysis", taskId: "old-analysis-task", criterionIds: ["coverage"] } },
+      { key: "fresh-scout", taskId: "fresh-scout-task", role: "scout", checkpoint: 10n, relation: "covers_current_inputs" },
+      { key: "fresh-analysis", taskId: "fresh-analysis-task", role: "analyst", checkpoint: 10n, relation: "covers_current_inputs", dependsOn: ["fresh-scout"] },
+    ])
+    const result = taskGraphCompletionApplicability(graphValue, latest, 6,
+      ids("fresh-scout-task", "fresh-analysis-task"), new Set(), new Set(), new Set([0, 1, 2]))
+    expect(result).toEqual({ kind: "applicable", historicalNodeIndices: new Set([0, 1, 2]) })
+  })
+
+  it("rejects fresh-plan history when a marked source is current or retained by a current dependency", () => {
+    const currentSource = loaded([
+      { key: "old-scout", taskId: "old-scout-task", role: "scout", checkpoint: 10n, relation: "covers_current_inputs" },
+      { key: "analysis", taskId: "analysis-task", role: "analyst", checkpoint: 10n, relation: "covers_current_inputs" },
+    ])
+    expect(taskGraphCompletionApplicability(currentSource, latest, 6, ids("analysis-task"), new Set(), new Set(), new Set([0])))
+      .toEqual({ kind: "replan" })
+    const referenced = loaded([
+      { key: "old-scout", taskId: "old-scout-task", role: "scout", checkpoint: 9n, relation: "predates_current_inputs" },
+      { key: "fresh-scout", taskId: "fresh-scout-task", role: "scout", checkpoint: 10n, relation: "covers_current_inputs" },
+      { key: "analysis", taskId: "analysis-task", role: "analyst", checkpoint: 10n, relation: "covers_current_inputs", dependsOn: ["old-scout"] },
+    ])
+    expect(taskGraphCompletionApplicability(referenced, latest, 6,
+      ids("fresh-scout-task", "analysis-task"), new Set(), new Set(), new Set([0]))).toEqual({ kind: "replan" })
+  })
+
   it("replans instead of reducing a stale role result that cannot meet the historical binding", () => {
     const result = taskGraphCompletionApplicability(loaded([
       { key: "old-scout", taskId: "old-scout-task", role: "scout", checkpoint: 9n, relation: "predates_current_inputs",

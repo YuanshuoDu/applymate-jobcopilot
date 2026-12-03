@@ -104,6 +104,17 @@ describe("private fresh-plan Analyst proof", () => {
     expect(taskGraphFinalAnalystFreshPlanFactsInput(root, graph, stale, order, digest)).toBeNull()
   })
 
+  it("accepts the exact failed original without optional bindings but rejects malformed bindings when present", () => {
+    const { graph, tasks } = fixture()
+    const original = tasks.find(task => task.id === "old-analyst-task")!
+    delete (original.result.taskGraphVerificationReport as Record<string, unknown>).dependencyBindings
+    expect(taskGraphFinalAnalystFreshPlanFactsInput(root, graph, tasks, order, digest)).toMatch(/^taskGraphFinalAnalystFreshPlanFacts:v1\0/)
+    const malformed = structuredClone(tasks)
+    const changed = malformed.find(task => task.id === "old-analyst-task")!
+    ;(changed.result.taskGraphVerificationReport as Record<string, unknown>).dependencyBindings = []
+    expect(taskGraphFinalAnalystFreshPlanFactsInput(root, graph, malformed, order, digest)).toBeNull()
+  })
+
   it("rejects weakened or wrongly mapped contracts and unknown sidecar shapes", () => {
     const { graph, tasks } = fixture()
     const weak = structuredClone(graph)

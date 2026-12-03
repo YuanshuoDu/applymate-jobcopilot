@@ -111,7 +111,8 @@ function taskFacts(node: Row, index: number, original: Row, repair: Row, replace
   const deps = index === 0 ? original.dependsOn as unknown[] : index === 1 ? repair.dependsOn as unknown[]
     : index === 2 ? replacement.dependsOn as unknown[] : []
   if (failed ? !failedReport(report, original.verification, relation) : !passedReport(report, node.verification)) return null
-  if (!bindings(report, deps, nodes, tasks, digest)) return null
+  if (!(index === 0 && failed && report.status === "failed" && report.dependencyBindings === undefined)
+    && !bindings(report, deps, nodes, tasks, digest)) return null
   if (index === 1 ? !repairReceipt(result.taskGraphRepairReceipt, relation, repair, report)
     : Object.hasOwn(result, "taskGraphRepairReceipt")) return null
   return { id: task.id, attemptCount: task.attemptCount, status: task.status, failureReason: task.failureReason, result }

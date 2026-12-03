@@ -3,6 +3,7 @@ import { parseArtifactReference, type ArtifactVersionReference } from "./role-re
 import type { TaskGraphFinalSummaryBinding, TaskGraphFinalSummaryMember } from "./task-graph-final-summary-binding.js"
 import type { TaskGraphFinalSummary } from "./task-graph-final-summary.js"
 import { validTaskGraphTerminalAnalystHistory } from "./task-graph-terminal-analyst-replacement.js"
+import { validTaskGraphTerminalAnalystFreshPlanHistory } from "./task-graph-terminal-analyst-fresh-plan.js"
 
 const MAX_NODES = TASK_GRAPH_LIMITS.maxPersistedNodes
 const MAX_ROWS = MAX_NODES * 102
@@ -29,7 +30,9 @@ export function validateTaskGraphFollowUpBinding(value: unknown): TaskGraphFollo
     for (let index = 0; index < members.length; index++) {
       const member = record(members[index])
       const historicalRepair = member && Object.hasOwn(member, "historicalRepair")
-      const memberKeys = historicalRepair ? "historicalRepair,kind,nodeIndex,nodeKey,role,taskId,taskStatus,taskType,templateId" : member?.kind === "retired"
+      const historicalFreshPlan = member && Object.hasOwn(member, "historicalFreshPlan")
+      const memberKeys = historicalRepair ? "historicalRepair,kind,nodeIndex,nodeKey,role,taskId,taskStatus,taskType,templateId"
+        : historicalFreshPlan ? "historicalFreshPlan,kind,nodeIndex,nodeKey,role,taskId,taskStatus,taskType,templateId" : member?.kind === "retired"
         ? "kind,nodeIndex,nodeKey,retirement,role,taskId,taskStatus,taskType,templateId"
         : "kind,nodeIndex,nodeKey,role,taskId,taskStatus,taskType,templateId"
       if (!member || !exact(member, memberKeys) || member.nodeIndex !== index
@@ -37,6 +40,8 @@ export function validateTaskGraphFollowUpBinding(value: unknown): TaskGraphFollo
         || !id(member.taskId, 80) || !text(member.role, 64) || !text(member.taskType, 128)
         || !TASK_STATES.includes(member.taskStatus as typeof TASK_STATES[number])
         || !(historicalRepair ? validTaskGraphTerminalAnalystHistory({
+          rootTaskId: binding.rootTaskId, graphItemId: binding.graphItemId, graphRevision: binding.graphRevision, members,
+        }, member) : historicalFreshPlan ? validTaskGraphTerminalAnalystFreshPlanHistory({
           rootTaskId: binding.rootTaskId, graphItemId: binding.graphItemId, graphRevision: binding.graphRevision, members,
         }, member) : validMemberKind(member))
         || byId.has(member.taskId) || nodeKeys.has(member.nodeKey)) return null

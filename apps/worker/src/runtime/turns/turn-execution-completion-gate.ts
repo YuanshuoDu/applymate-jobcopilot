@@ -17,6 +17,7 @@ import { readTaskGraphConfirmedLocationSteer } from "../subagents/task-graph-con
 import { resolveTaskGraphConfirmedLocationCompletion } from "./task-graph-confirmed-location-completion.js"
 import { taskGraphCompletionApplicability } from "./task-graph-completion-applicability.js"
 import { readTaskGraphTerminalAnalystReplacement } from "../subagents/task-graph-terminal-analyst-replacement.js"
+import { readTaskGraphTerminalAnalystFreshPlan } from "../subagents/task-graph-terminal-analyst-fresh-plan.js"
 import { readTaskGraphRetiredScouts } from "./task-graph-retirement-completion.js"
 import { assertCompletionAllowed, TASK_GRAPH_VERIFICATION_BLOCKER } from "./turn-execution-terminal-decision.js"
 import { taskGraphGateFeedbackText, verifyTaskGraphObjectiveFindingAggregation,
@@ -118,12 +119,17 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
     const readback = needsReplacement && reconciliationState && confirmedLocation?.kind === "confirmed"
       ? await readTaskGraphTerminalAnalystReplacement(client, { scope: reconciliationScope, loaded, reconciliation: reconciliationState })
       : undefined
-    if (needsReplacement && readback?.kind !== "verified") return deny("result_applicability")
+    const freshPlanRead = needsReplacement && reconciliationState && latestUserRevision && !hasLocationHint
+      ? await readTaskGraphTerminalAnalystFreshPlan(client, { scope: reconciliationScope, loaded, reconciliation: reconciliationState }) : undefined
+    if (needsReplacement && readback?.kind !== "verified" && freshPlanRead?.kind !== "verified") return deny("result_applicability")
     const replacement = readback?.kind === "verified" ? readback.proof : undefined
+    const freshPlan = freshPlanRead?.kind === "verified" ? freshPlanRead : undefined
+    const freshHistory = freshPlan?.historicalNodeIndices ?? new Set<number>()
     denialCheckpoint = buildTaskGraphDenialCheckpoint(loaded, rootTaskId)
     const { nodes } = loaded.snapshot, reports = new Map<string, GateReport>(), resolvedRepairTaskIds = new Set<string>()
     const activeNodes = replacement ? nodes.filter((_node, index) =>
-      index !== replacement.original.nodeIndex && index !== replacement.repair.nodeIndex) : nodes
+      index !== replacement.original.nodeIndex && index !== replacement.repair.nodeIndex)
+      : freshPlan ? nodes.filter((_node, index) => !freshHistory.has(index)) : nodes
     const resolvedTargetCriteria = new Map<string, ReadonlySet<string>>()
     const retiredScouts = latestUserRevision ? await readTaskGraphRetiredScouts(client, scope, loaded, reconciliationState!) : new Map()
     const retiredNodeKeys = new Set(retiredScouts.keys())
@@ -184,7 +190,7 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
       }
     }
     const verifiedCompletedTaskIds = projectVerifiedCompletedTaskIds(reports, loaded.tasks)
-    let historicalNodeIndices: ReadonlySet<number> = new Set()
+    let historicalNodeIndices: ReadonlySet<number> = freshHistory
     if (confirmedLocation?.kind === "confirmed") {
       const persisted = await readPersistedTurnInput(client, lease, rootTaskId)
       if (!persisted.found) return deny("result_applicability")
@@ -198,7 +204,7 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
     }
     if (latestUserRevision && confirmedLocation?.kind !== "confirmed") {
       const applicability = taskGraphCompletionApplicability(loaded, latestUserRevision, reconciliationState!.currentRevision,
-        verifiedCompletedTaskIds, undefined, retiredNodeKeys)
+        verifiedCompletedTaskIds, undefined, retiredNodeKeys, freshHistory)
       if (applicability.kind === "replan") return deny("result_applicability")
       historicalNodeIndices = applicability.historicalNodeIndices
     }
@@ -212,6 +218,9 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
     const historicalOriginal = replacement && binding?.members?.[replacement.original.nodeIndex]
     if (replacement && (!historicalOriginal || !("historicalRepair" in historicalOriginal)
       || historicalOriginal.historicalRepair !== replacement)) return deny("result_applicability")
+    const freshOriginal = freshPlan && binding?.members?.[freshPlan.proof.original.nodeIndex]
+    if (freshPlan && (!freshOriginal || !("historicalFreshPlan" in freshOriginal)
+      || freshOriginal.historicalFreshPlan !== freshPlan.proof)) return deny("result_applicability")
     if (!binding && retiredScouts.size > 0) return deny("result_applicability")
     return binding ? { ok: true, [TASK_GRAPH_FINAL_SUMMARY_BINDING]: binding } : { ok: true }
   } catch { graphRevision = null; denialCheckpoint = null; return deny() }
