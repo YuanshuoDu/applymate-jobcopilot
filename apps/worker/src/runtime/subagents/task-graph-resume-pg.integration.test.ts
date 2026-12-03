@@ -45,8 +45,9 @@ import { turnJobId } from "../turns/recovery-scanner.js"
 import { loadCanonicalTurnState } from "../canonical-turn-state.js"
 import { resolveRootTaskVerificationRequirements } from "../context/root-task-objective.js"
 import { loadTaskGraphCurrentObservation, mergeTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
-import { createPgInputClaimStore } from "../context/input-claim-store.js"
+import { createPgInputClaimStore, createPgInputClaimTransaction } from "../context/input-claim-store.js"
 import { createPgContextOwnerFence, StepContextBuilder } from "../context/step-context-builder.js"
+import { attachAnalystCoverageCandidate, readAnalystCoverageBasis, type AnalystCoverageCandidate } from "../context/task-graph-analyst-coverage-context.js"
 import { checkTaskGraphTerminalVerification, TASK_GRAPH_VERIFICATION_BLOCKER } from "../turns/turn-execution-completion-gate.js"
 import { executionOwnerFence } from "../execution-owner.js"
 import { PgCoordinationStore } from "../mailbox/store.js"
@@ -10654,6 +10655,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   const locationForeignOwner = fixture()
   const leaseRecoveryOwner = fixture()
   const coverageRepairOwner = fixture()
+  const coverageAdvisoryOwner = fixture()
   const scoutUnionOwner = fixture()
   const objectiveScoutAuthorityOwner = fixture()
   const objectiveAnalystAuthorityOwner = fixture()
@@ -10731,6 +10733,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     await seed(pool, locationForeignOwner, "waiting_for_user")
     await seed(pool, leaseRecoveryOwner, "waiting_for_user", DISCOVERY_FIXTURE_TURN_LIMITS)
     await seed(pool, coverageRepairOwner, "waiting_for_user", { ...TASK_GRAPH_FIXTURE_TURN_LIMITS, maxSteps: 13 })
+    await seed(pool, coverageAdvisoryOwner, "waiting_for_user", TASK_GRAPH_FIXTURE_TURN_LIMITS)
     await seed(pool, scoutUnionOwner, "waiting_for_user", TASK_GRAPH_FIXTURE_TURN_LIMITS)
     await seed(pool, emptyAnalystOwner, "waiting_for_user", TASK_GRAPH_FIXTURE_TURN_LIMITS)
     await seed(pool, emptyAnalystOrphanOwner, "waiting_for_user", TASK_GRAPH_FIXTURE_TURN_LIMITS)
@@ -10768,7 +10771,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       discoveryFailureOwner, discoveryRestartOwner, scoutHistoryRestartOwner, verificationRepairOwner, lateRepairOwner,
       locationRepairOwner, locationMismatchOwner, locationConflictOwner, locationForeignOwner, replanApplicabilityOwner, supersededReadOnlyScoutOwner,
       successiveReplanOwner, successiveReplanProcessOwner, leaseRecoveryOwner,
-      coverageRepairOwner, scoutUnionOwner, emptyAnalystOwner, emptyAnalystOrphanOwner, emptyAnalystCurrentReceiptOwner,
+      coverageRepairOwner, coverageAdvisoryOwner, scoutUnionOwner, emptyAnalystOwner, emptyAnalystOrphanOwner, emptyAnalystCurrentReceiptOwner,
       emptyAnalystMutationOwner, rootRecoveryScanOwner, archivedWaitOwner, objectiveScoutAuthorityOwner,
       objectiveAnalystAuthorityOwner, objectiveTailorAcceptanceOwner, objectiveTailorDenialOwner,
       objectiveFindingPartitionOwner, objectiveEmptySearchOwner, ...objectiveLocationOwners]
@@ -23739,6 +23742,166 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     expect(binding?.summary.graphRevision).toBe(persistedRevision)
     expect(JSON.stringify(terminalDecision)).toBe('{"ok":true}')
   }, 120_000)
+
+  it("keeps the ordinary input checkpoint claim prompt when its optional coverage row is locked", async () => {
+    const value = coverageAdvisoryOwner
+    const taskStore = new PgSubagentTaskStore(pool!, 300_000)
+    const root = await taskStore.create({
+      userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, role: "orchestrator", taskType: "root",
+      goal: "Keep the ordinary checkpoint claim available", allowedActions: ["agent.plan", "agent.wait"],
+      expectedOutputSchema: {}, toolPolicySnapshot: {}, budgetSnapshot: { limits: { maxSteps: 8, maxToolCalls: 8 } },
+      policy: defaultSubagentPolicy(),
+    })
+    const linked = await pool!.query(`UPDATE "agent_turns" SET "rootTaskId" = $2, "input" = $3::jsonb,
+        "executionMode" = 'canonical_task_graph', "updatedAt" = CURRENT_TIMESTAMP
+      WHERE "id" = $1 AND "sessionId" = $4 AND "userId" = $5 AND "status" = 'waiting_for_user' AND "rootTaskId" IS NULL`, [
+      value.turnId, root.id, JSON.stringify({ goal: "Keep the ordinary checkpoint claim available", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }),
+      value.sessionId, value.userId,
+    ])
+    if (linked.rowCount !== 1) throw new Error("Coverage advisory fixture root could not be linked")
+    await activateFixtureTurn(pool!, value)
+    const turnLease = await claimTurnLease(pool!, { turnId: value.turnId, sessionId: value.sessionId, ownerId: value.ownerId })
+    const rootLease = await taskStore.claim({ taskId: root.id, sessionId: value.sessionId, ownerId: value.ownerId,
+      policy: defaultSubagentPolicy(), now: new Date() })
+    if (!rootLease?.leaseOwner) throw new Error("Coverage advisory fixture root did not acquire its lease")
+    const stepId = `p3-coverage-advisory-step-${value.suffix}`
+    const inputId = `p3-coverage-advisory-checkpoint-${value.suffix}`
+    await pool!.query(`INSERT INTO "agent_steps"
+      ("id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot")
+      VALUES ($1, $2, $3, $4, 0, 1, 'streaming', 1, $5::jsonb, '{}'::jsonb)`,
+    [stepId, value.sessionId, value.turnId, root.id, JSON.stringify([inputId])])
+    const seedClient = await pool!.connect()
+    try {
+      await seedClient.query("BEGIN")
+      await seedClient.query("SELECT set_config('app.user_id', $1, true)", [value.userId])
+      const next = await seedClient.query<{ eventSequence: string | bigint }>(`UPDATE "agent_sessions"
+        SET "eventSequence" = "eventSequence" + 1 WHERE "id" = $1 AND "userId" = $2 RETURNING "eventSequence"`,
+      [value.sessionId, value.userId])
+      if (String(next.rows[0]?.eventSequence) !== "1") throw new Error("Coverage advisory fixture sequence changed")
+      await seedClient.query(`INSERT INTO "agent_inputs"
+        ("id", "sessionId", "targetTurnId", "userId", "clientMessageId", "delivery", "status", "content",
+         "acceptedSequence", "consumedByStepId", "consumedAt")
+        VALUES ($1, $2, $3, $4, $5, 'steer', 'consumed', $6::jsonb, 1, $7, CURRENT_TIMESTAMP)`,
+      [inputId, value.sessionId, value.turnId, value.userId, `p3-coverage-advisory:${value.suffix}`,
+        JSON.stringify([{ type: "text", text: "Already checkpointed fixture input" }]), stepId])
+      await seedClient.query("COMMIT")
+    } catch (error: unknown) {
+      await seedClient.query("ROLLBACK").catch(() => undefined)
+      throw error
+    } finally { seedClient.release() }
+
+    const scope = {
+      userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId: root.id, parentTaskId: root.id,
+      stepId, turnLeaseOwner: turnLease.ownerId, turnLeaseVersion: turnLease.leaseVersion,
+      parentLeaseOwner: value.ownerId, parentAttemptCount: rootLease.attemptCount,
+    }
+    const proposal = { expectedRevision: 0, nodes: [
+      { key: "scout-a", templateId: "scout", goal: "Find the first group", successCriteria: ["Find candidates"], dependsOn: [] },
+      { key: "scout-b", templateId: "scout", goal: "Find the second group", successCriteria: ["Find candidates"], dependsOn: [] },
+      { key: "analysis", templateId: "analyst", goal: "Analyze both groups", successCriteria: ["Return findings"], dependsOn: ["scout-a", "scout-b"] },
+    ] } as const
+    const plan = await createPgTaskGraphCommandPort(pool!).appendAndSchedule({ scope, proposal, templates: TASK_GRAPH_TEMPLATES })
+    const taskId = (key: string) => plan.nodes.find(node => node.key === key)?.taskId
+    const taskIds = [taskId("analysis"), taskId("scout-a"), taskId("scout-b")]
+    if (taskIds.some(id => !id)) throw new Error("Coverage advisory fixture graph omitted a required task")
+    const fixtureResult = JSON.stringify({ status: "completed", structuredResult: { status: "completed" } })
+    const completed = await pool!.query(`UPDATE "sub_agent_tasks" SET "attemptCount" = 1, "status" = 'completed',
+        "result" = $1::jsonb, "startedAt" = CURRENT_TIMESTAMP, "completedAt" = CURRENT_TIMESTAMP, "closedAt" = CURRENT_TIMESTAMP
+      WHERE "id" = ANY($2::text[]) AND "sessionId" = $3 AND "turnId" = $4 AND "rootTaskId" = $5`,
+    [fixtureResult, taskIds, value.sessionId, value.turnId, root.id])
+    if (completed.rowCount !== taskIds.length) throw new Error("Coverage advisory fixture task evidence was incomplete")
+
+    const binding = { scope, graphItemId: taskGraphItemId(root.id), revision: plan.revision, taskIds: taskIds as string[] }
+    const setupClient = await pool!.connect()
+    let observed: Awaited<ReturnType<typeof readAnalystCoverageBasis>>
+    let graphContent: unknown
+    try {
+      await setupClient.query("BEGIN")
+      await setupClient.query("SELECT set_config('app.user_id', $1, true)", [value.userId])
+      observed = await readAnalystCoverageBasis(setupClient, binding)
+      const graph = await setupClient.query<{ content: unknown }>(`SELECT "content" FROM "agent_items"
+        WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "revision" = $5`,
+      [binding.graphItemId, value.sessionId, value.turnId, root.id, plan.revision])
+      graphContent = graph.rows[0]?.content
+      await setupClient.query("COMMIT")
+    } catch (error: unknown) {
+      await setupClient.query("ROLLBACK").catch(() => undefined)
+      throw error
+    } finally { setupClient.release() }
+    if (!observed || !graphContent || typeof graphContent !== "object") throw new Error("Coverage advisory source read was incomplete")
+    const candidate: AnalystCoverageCandidate = { binding, observed,
+      verifyWithClient: async () => [{ scoutNodePosition: 1, actualCount: 0, requiredCount: 1 }] }
+    attachAnalystCoverageCandidate(graphContent, candidate)
+    const snapshot = { system: [], profile: [], steerHistory: [], businessRefs: [], taskGraphRevision: plan.revision,
+      toolObservations: [{ id: "task-graph-current", content: graphContent }] }
+    const tenant = { userId: value.userId }
+    const builder = new StepContextBuilder(createPgInputClaimStore(pool!, tenant), createPgContextOwnerFence(pool!))
+    const claimRequest = {
+      scope: tenant, sessionId: value.sessionId, turnId: value.turnId, taskId: root.id, stepId, snapshot,
+      lease: { ownerId: turnLease.ownerId, leaseVersion: turnLease.leaseVersion, now: new Date() },
+    }
+    const performClaim = async (client: PoolClient) => {
+      await client.query("BEGIN")
+      try {
+        await client.query(`SELECT set_config('app.user_id', $1, true), set_config('lock_timeout', '2s', true),
+          set_config('statement_timeout', '9s', true)`, [value.userId])
+        const context = await builder.buildInTransaction(createPgInputClaimTransaction(client, tenant), claimRequest)
+        const settings = await client.query<{ lockTimeout: string; statementTimeout: string }>(`SELECT
+          current_setting('lock_timeout') AS "lockTimeout", current_setting('statement_timeout') AS "statementTimeout"`)
+        const later = await client.query<{ ok: number }>("SELECT 1 AS ok")
+        const checkpoint = await client.query<{ inputThroughSequence: string; consumedInputIds: unknown }>(`SELECT
+          "inputThroughSequence"::text AS "inputThroughSequence", "consumedInputIds" FROM "agent_steps"
+          WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3`, [stepId, value.sessionId, value.turnId])
+        await client.query("COMMIT")
+        return { context, settings: settings.rows[0], later: later.rows[0], checkpoint: checkpoint.rows[0] }
+      } catch (error: unknown) {
+        await client.query("ROLLBACK").catch(() => undefined)
+        throw error
+      }
+    }
+    const baselineClient = await pool!.connect()
+    try {
+      const baseline = await performClaim(baselineClient)
+      expect(baseline.context.blocks.some(block => block.id === "observation:task-graph-analyst-coverage-shortfall")).toBe(true)
+      expect(baseline.settings).toEqual({ lockTimeout: "2s", statementTimeout: "9s" })
+      expect(baseline.later?.ok).toBe(1)
+    } finally { baselineClient.release() }
+
+    const blocker = await pool!.connect()
+    let claimant: PoolClient | undefined
+    let blockerOpen = false
+    try {
+      claimant = await pool!.connect()
+      await blocker.query("BEGIN")
+      blockerOpen = true
+      await blocker.query("SELECT set_config('app.user_id', $1, true)", [value.userId])
+      const held = await blocker.query(`SELECT "id" FROM "agent_items"
+        WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 FOR UPDATE`,
+      [binding.graphItemId, value.sessionId, value.turnId, root.id])
+      if (held.rowCount !== 1) throw new Error("Coverage advisory fixture row lock was unavailable")
+
+      const started = performance.now()
+      const contested = await performClaim(claimant)
+      const elapsedMs = performance.now() - started
+      expect(elapsedMs < 2_500).toBe(true)
+      expect(contested.context.consumedInputIds.length === 1 && contested.context.consumedInputIds[0] === inputId).toBe(true)
+      expect(contested.context.inputThroughSequence === 1n
+        && !contested.context.blocks.some(block => block.id === "observation:task-graph-analyst-coverage-shortfall")).toBe(true)
+      expect(contested.settings).toEqual({ lockTimeout: "2s", statementTimeout: "9s" })
+      expect(contested.later?.ok).toBe(1)
+      expect(contested.checkpoint?.inputThroughSequence === "1"
+        && JSON.stringify(contested.checkpoint.consumedInputIds) === JSON.stringify([inputId])).toBe(true)
+      await blocker.query("ROLLBACK")
+      blockerOpen = false
+      const recovered = await performClaim(claimant)
+      expect(recovered.context.blocks.some(block => block.id === "observation:task-graph-analyst-coverage-shortfall")).toBe(true)
+      expect(recovered.settings).toEqual({ lockTimeout: "2s", statementTimeout: "9s" })
+    } finally {
+      if (blockerOpen) await blocker.query("ROLLBACK").catch(() => undefined)
+      claimant?.release()
+      blocker.release()
+    }
+  }, 15_000)
 
   it("repairs an explicit 75-percent Analyst cohort after two of four findings, then completes its dependent", async () => {
     const [workerQueue, canonical, commandPortModule, turnQueueModule] = await Promise.all([

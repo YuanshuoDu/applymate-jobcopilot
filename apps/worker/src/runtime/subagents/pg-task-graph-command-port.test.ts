@@ -247,6 +247,9 @@ function fakePool(input: TaskGraphScheduleInput, options: FakePoolOptions = {}) 
       const coverage = await options.coverageQuery?.(sql, values)
       if (coverage) return coverage
       if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return empty
+      if (sql.startsWith("SAVEPOINT ") || sql.startsWith("ROLLBACK TO SAVEPOINT ") || sql.startsWith("RELEASE SAVEPOINT ")) return empty
+      if (sql.includes("current_setting('lock_timeout')")) return { rows: [{ outerLockTimeout: "0", outerStatementTimeout: "0",
+        lockTimeoutMs: 0, statementTimeoutMs: 0 }], rowCount: 1 }
       if (sql.startsWith("SELECT set_config")) return empty
       if (sql.startsWith('SELECT "id" FROM "agent_sessions"')) {
         return options.failFence === "session" ? empty : { rows: [{ id: input.scope.sessionId }], rowCount: 1 }
