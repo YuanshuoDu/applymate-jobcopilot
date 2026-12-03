@@ -82,7 +82,7 @@ const workerCwd = resolve(process.cwd(), "../worker")
 const workerFixturePath = resolve(workerCwd, "src/queue/worker-event-sse-reconnect.fixture.mjs")
 let testDb: typeof import("@/lib/db").db | undefined
 
-function startWorker(sessionId: string, turnId: string): FixtureChild {
+function startWorker(userId: string, sessionId: string, turnId: string): FixtureChild {
   const child = spawn(process.execPath, ["--import", "tsx", workerFixturePath], {
     cwd: workerCwd,
     env: {
@@ -94,6 +94,7 @@ function startWorker(sessionId: string, turnId: string): FixtureChild {
       AGENT_RUNTIME_PG_TEST_REQUIRED: "true",
       AGENT_TURN_REDIS_TEST_URL: redisUrl!,
       AGENT_TURN_REDIS_TEST_DISPOSABLE: "true",
+      AGENT_WORKER_SSE_FIXTURE_USER_ID: userId,
       AGENT_WORKER_SSE_FIXTURE_SESSION_ID: sessionId,
       AGENT_WORKER_SSE_FIXTURE_TURN_ID: turnId,
     },
@@ -462,7 +463,7 @@ describeWithServices("agent events route replays a disconnected Worker event", (
     await disconnectedReader?.cancel()
     disconnectController.abort()
 
-    worker = startWorker(sessionId, turnId)
+    worker = startWorker(ownerId, sessionId, turnId)
     await waitForWorkerLine(worker, "WORKER_READY")
     const completionDeadline = Date.now() + 25_000
     let turnStatus = ""
@@ -517,7 +518,7 @@ describeWithServices("agent events route replays a disconnected Worker event", (
     const timeoutEvidence = turnStatus !== "completed"
       ? await completionTimeoutEvidence(testDatabase, { userId: ownerId, sessionId, turnId }, worker) : undefined
     expect(turnStatus, timeoutEvidence ? "Worker completion deadline: " + JSON.stringify(timeoutEvidence) : undefined).toBe("completed")
-    expect(worker.output).toContain(OWNED_TURN_EXECUTE_MARKER)
+    expect(worker.output.includes(OWNED_TURN_EXECUTE_MARKER), "worker_sse_fixture_execute_unobserved").toBe(true)
     expect(worker.output).toContain("FIXTURE_MODEL_USED")
     await stopWorker(worker)
 
