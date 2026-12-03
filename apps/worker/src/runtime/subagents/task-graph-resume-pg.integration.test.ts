@@ -29095,7 +29095,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const workerValue = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, ownerId: value.ownerId,
         expectedGoal: objective, expectedInputIds, expectedInputThroughSequence }
       const [{ TURN_QUEUE_NAME }, { SUBAGENT_QUEUE_NAME }] = await Promise.all([
-        import("../turns/recovery-scanner.js"), import("../../queue/subagent-queue.js"),
+        import("../turns/turn-queue.js"), import("../../queue/subagent-queue.js"),
       ])
       turnQueueName = TURN_QUEUE_NAME
       childQueueName = SUBAGENT_QUEUE_NAME
