@@ -56,7 +56,7 @@ function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: s
   )
   const tasksQuery = useApi<TasksResponse>(
     sessionId ? `/api/agent/sessions/${encodedSessionId}/tasks?limit=100` : '',
-    { enabled: Boolean(sessionId), cache: false },
+    { enabled: Boolean(sessionId), cache: false, latestOnly: true },
   )
   const selectedPreparationTurnId = useMemo(() => sessionId ? selectedJobPreparationTurnId(timeline.items, sessionId, acceptedPreparation?.sessionId === sessionId ? acceptedPreparation : null) : null, [acceptedPreparation, sessionId, timeline.items])
   const graphTasksUrl = useMemo(() => buildTaskGraphTaskLookupUrl(sessionId, timeline.items, selectedPreparationTurnId), [sessionId, selectedPreparationTurnId, timeline.items])
