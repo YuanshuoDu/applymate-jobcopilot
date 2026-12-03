@@ -518,6 +518,54 @@ describe("V2 agent event stream", () => {
     expect(pubsub.connection.removeErrorListener).toHaveBeenCalledTimes(1)
   })
 
+
+  it.each(["live wakeup", "reconnect"] as const)("hides Objective count companions and delivers the next public event on %s", async mode => {
+    const controller = new AbortController()
+    const pubsub = eventRedis()
+    const database = db([])
+    const cursors: bigint[] = []
+    const anchor = { sessionId: "session_1", turnId: "turn_1", taskId: "root-1",
+      actor: "orchestrator", correlationId: "root-1", causationId: null }
+    const companion = { ...anchor, id: "count-companion-event", itemId: null, sequence: BigInt(10),
+      type: "agent.plan.root_task_history_memory_snapshot",
+      idempotencyKey: "root-task-history-objective-reported-counts:" + "1".repeat(64) + ":v1",
+      payload: { schemaVersion: "agent-harness.v2.root-task-history-objective-reported-counts.v1",
+        snapshotEventId: "private-base-snapshot", snapshotDigest: "2".repeat(64),
+        entries: [{ outcomePosition: 1, nodeOrdinal: 1, role: "scout", count: 0, resultStatus: "completed" }] },
+    }
+    const published = { ...anchor, id: "next-public-event", itemId: "ordinary-item", sequence: BigInt(11),
+      type: "item.completed", idempotencyKey: "public-idempotency", payload: { text: "Next public event" },
+    }
+    let rows = mode === "reconnect" ? [companion, published] : [companion]
+    database.agentEvent.findMany.mockImplementation(async (args: { where: { sequence: { gt: bigint } } }) => {
+      cursors.push(args.where.sequence.gt)
+      return rows.filter(row => row.sequence > args.where.sequence.gt)
+    })
+    const reader = createV2EventStream(database as never, {
+      sessionId: anchor.sessionId, afterSequence: BigInt(9), signal: controller.signal,
+      redisFactory: () => null, eventRedisFactory: () => pubsub.connection,
+      dbPollMs: 60_000, heartbeatMs: 60_000,
+    }).getReader()
+    try {
+      if (mode === "live wakeup") {
+        await waitFor(() => cursors.length === 1 && pubsub.connection.subscribe.mock.calls.length === 1)
+        rows = [companion, published]
+        pubsub.emit("agent:session:session_1:events", JSON.stringify(companion.payload))
+      }
+      const text = new TextDecoder().decode((await reader.read()).value)
+      expect(text).toContain("event: item.completed")
+      expect(text).toContain("Next public event")
+      for (const hidden of [companion.type, companion.id, companion.idempotencyKey, "private-base-snapshot", "snapshotDigest", "nodeOrdinal"]) {
+        expect(text).not.toContain(hidden)
+      }
+      expect(cursors).toEqual(mode === "live wakeup" ? [BigInt(9), BigInt(10)] : [BigInt(9)])
+    } finally {
+      controller.abort()
+      await reader.cancel()
+      await waitFor(() => pubsub.connection.disconnect.mock.calls.length === 1)
+    }
+  })
+
   it("skips private transient namespaces while advancing the Redis cursor", async () => {
     const controller = new AbortController()
     const marker = "native-private-delta-marker"
