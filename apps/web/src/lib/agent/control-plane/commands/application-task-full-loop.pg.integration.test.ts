@@ -2803,6 +2803,8 @@ describe("active reviewed multipart capture observation", () => {
     expect(activeMultipartMarkerProjection([
       "APPLY_JOB_ACTIVE private-job-id attemptsMade=0",
       "REVIEWED_MULTIPART_TRANSPORT_SELECTION selected",
+      "REVIEWED_MULTIPART_TRANSPORT_CALLBACK_ENTERED",
+      "REVIEWED_MULTIPART_PREFLIGHT_FAILURE token",
       "REVIEWED_MULTIPART_TRANSPORT_READY",
       "REVIEWED_MULTIPART_NATIVE_REQUEST_OBSERVED",
       "REVIEWED_MULTIPART_RELEASE_ENTERED",
@@ -2810,17 +2812,25 @@ describe("active reviewed multipart capture observation", () => {
       "REVIEWED_MULTIPART_CAPTURE_DETAIL attachment_part_missing",
     ], ["REVIEWED_MULTIPART_RECEIVER_ARMED"])).toEqual({
       applyJobActive: "one", transportSelection: "selected", transportReady: "one",
+      transportCallbackEntered: "one", preflightFailure: "token",
       nativeRequestObserved: "one", releaseEntered: "one", capture: "attachment_unavailable",
       captureDetail: "attachment_part_missing", receiverArmed: "one", receiverAccepted: "zero",
     })
     expect(activeMultipartMarkerProjection([
       "REVIEWED_MULTIPART_TRANSPORT_SELECTION private-scope-data",
       "REVIEWED_MULTIPART_TRANSPORT_SELECTION selected",
+      "REVIEWED_MULTIPART_TRANSPORT_CALLBACK_ENTERED private-marker",
+      "REVIEWED_MULTIPART_TRANSPORT_CALLBACK_ENTERED",
+      "REVIEWED_MULTIPART_PREFLIGHT_FAILURE private-scope-data",
     ], [])).toEqual({
       applyJobActive: "zero", transportSelection: "ambiguous", transportReady: "zero",
+      transportCallbackEntered: "multiple", preflightFailure: "invalid",
       nativeRequestObserved: "zero", releaseEntered: "zero", capture: "missing",
       captureDetail: "missing", receiverArmed: "zero", receiverAccepted: "zero",
     })
+    expect(JSON.stringify(activeMultipartMarkerProjection([
+      "REVIEWED_MULTIPART_PREFLIGHT_FAILURE private-scope-data",
+    ], []))).not.toContain("private-scope-data")
   })
 })
 
@@ -3010,6 +3020,7 @@ const ACTIVE_MULTIPART_CAPTURE_DETAILS = new Set(["wire_body_missing", "wire_bod
   "multipart_structure_rejected", "attachment_part_missing", "attachment_part_ambiguous", "attachment_part_invalid",
   "attachment_binding_mismatch", "first_name_mismatch", "request_headers_rejected", "declared_length_mismatch",
   "capture_exception", "bound"])
+const ACTIVE_MULTIPART_PREFLIGHT_FAILURES = new Set(["method", "origin", "page", "token", "file_metadata", "file_read"])
 
 function exactMarkerState(lines: readonly string[], prefix: string, allowed: ReadonlySet<string>): string {
   const found = lines.filter(line => line.startsWith(prefix)).map(line => line.slice(prefix.length))
@@ -3026,6 +3037,8 @@ function activeMultipartMarkerProjection(workerLines: readonly string[], receive
   return {
     applyJobActive: count(workerLines, "APPLY_JOB_ACTIVE "),
     transportSelection: exactMarkerState(workerLines, "REVIEWED_MULTIPART_TRANSPORT_SELECTION ", ACTIVE_MULTIPART_SELECTIONS),
+    transportCallbackEntered: count(workerLines, "REVIEWED_MULTIPART_TRANSPORT_CALLBACK_ENTERED"),
+    preflightFailure: exactMarkerState(workerLines, "REVIEWED_MULTIPART_PREFLIGHT_FAILURE ", ACTIVE_MULTIPART_PREFLIGHT_FAILURES),
     transportReady: count(workerLines, "REVIEWED_MULTIPART_TRANSPORT_READY"),
     nativeRequestObserved: count(workerLines, "REVIEWED_MULTIPART_NATIVE_REQUEST_OBSERVED"),
     releaseEntered: count(workerLines, "REVIEWED_MULTIPART_RELEASE_ENTERED"),
