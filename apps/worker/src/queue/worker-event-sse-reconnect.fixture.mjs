@@ -87,8 +87,8 @@ try {
     startAgentRunWorker() {},
   }, {
     createOptionalProductionChildExecutor() { return undefined },
-    createCanonicalTurnRuntime(runtimePool, productionOptions) {
-      const runtime = createCanonicalTurnRuntime(runtimePool, {
+      async createCanonicalTurnRuntime(runtimePool, productionOptions) {
+        const runtime = await createCanonicalTurnRuntime(runtimePool, {
         ...productionOptions,
         modelRuntimeFactory() {
           let modelCalls = 0
