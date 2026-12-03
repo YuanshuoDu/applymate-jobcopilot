@@ -309,6 +309,11 @@ const PARKED_SETTLED_WORKER_MARKERS = new Set([
 const PARKED_SETTLED_CAPTURE_PREFIX = "REVIEWED_MULTIPART_CAPTURE "
 const PARKED_SETTLED_CAPTURE_STATES = new Set(["bound", "attachment_unavailable", "headers_unavailable", "attachment_mismatch",
   "first_name_mismatch", "length_mismatch"])
+const PARKED_SETTLED_CAPTURE_DETAIL_PREFIX = "REVIEWED_MULTIPART_CAPTURE_DETAIL "
+const PARKED_SETTLED_CAPTURE_DETAIL_STATES = new Set(["wire_body_missing", "wire_body_empty", "wire_body_oversized",
+  "multipart_structure_rejected", "attachment_part_missing", "attachment_part_ambiguous", "attachment_part_invalid",
+  "attachment_binding_mismatch", "first_name_mismatch", "request_headers_rejected", "declared_length_mismatch",
+  "capture_exception", "bound"])
 const PARKED_SETTLED_RELEASE_PREFIX = "REVIEWED_MULTIPART_RELEASE "
 const PARKED_SETTLED_RELEASE_STATES = new Set(["already_used", "signal_aborted", "request_not_observed", "request_mismatch",
   "capture_rejected", "signal_aborted_after_capture", "start_uncertain", "start_acknowledged"])
@@ -330,6 +335,10 @@ function sanitizeParkedSettledApplyWorkerLine(line: string): string {
     && !PARKED_SETTLED_CAPTURE_STATES.has(line.slice(PARKED_SETTLED_CAPTURE_PREFIX.length))) {
     return `${PARKED_SETTLED_CAPTURE_PREFIX}invalid`
   }
+  if (line.startsWith(PARKED_SETTLED_CAPTURE_DETAIL_PREFIX)
+    && !PARKED_SETTLED_CAPTURE_DETAIL_STATES.has(line.slice(PARKED_SETTLED_CAPTURE_DETAIL_PREFIX.length))) {
+    return `${PARKED_SETTLED_CAPTURE_DETAIL_PREFIX}invalid`
+  }
   if (line.startsWith(PARKED_SETTLED_RELEASE_PREFIX)
     && !PARKED_SETTLED_RELEASE_STATES.has(line.slice(PARKED_SETTLED_RELEASE_PREFIX.length))) {
     return `${PARKED_SETTLED_RELEASE_PREFIX}invalid`
@@ -340,6 +349,9 @@ function isParkedSettledWorkerMarker(line: string): boolean {
   return PARKED_SETTLED_WORKER_MARKERS.has(line)
     || line.startsWith(PARKED_SETTLED_CAPTURE_PREFIX)
     && (PARKED_SETTLED_CAPTURE_STATES.has(line.slice(PARKED_SETTLED_CAPTURE_PREFIX.length)) || line === `${PARKED_SETTLED_CAPTURE_PREFIX}invalid`)
+    || line.startsWith(PARKED_SETTLED_CAPTURE_DETAIL_PREFIX)
+    && (PARKED_SETTLED_CAPTURE_DETAIL_STATES.has(line.slice(PARKED_SETTLED_CAPTURE_DETAIL_PREFIX.length))
+      || line === `${PARKED_SETTLED_CAPTURE_DETAIL_PREFIX}invalid`)
     || line.startsWith(PARKED_SETTLED_RELEASE_PREFIX)
     && (PARKED_SETTLED_RELEASE_STATES.has(line.slice(PARKED_SETTLED_RELEASE_PREFIX.length)) || line === `${PARKED_SETTLED_RELEASE_PREFIX}invalid`)
 }
@@ -1541,7 +1553,7 @@ type ParkedSettledSyntheticReadback = Readonly<{
 type ParkedSettledSyntheticDiagnostic = Readonly<{
   queueResumeReturned: boolean
   markers: Readonly<{ receiverArmed: boolean; workerArmed: boolean; receiverAccepted: boolean; captureBound: boolean;
-    captureStatus: string; releaseOutcome: string; startAcknowledged: boolean; receiptObserving: boolean }>
+    captureStatus: string; captureDetail: string; releaseOutcome: string; startAcknowledged: boolean; receiptObserving: boolean }>
   dispatch: Readonly<{ publication: string; attempts: string; error: string }>
   queueJob: string
   lifecycle: Readonly<{
@@ -1771,6 +1783,7 @@ function projectParkedSettledSyntheticDiagnostic(input: Readonly<{
       receiverAccepted: has(input.receiverLines, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
       captureBound: has(input.workerLines, "REVIEWED_MULTIPART_CAPTURE bound"),
       captureStatus: markerState(input.workerLines, PARKED_SETTLED_CAPTURE_PREFIX, PARKED_SETTLED_CAPTURE_STATES),
+      captureDetail: markerState(input.workerLines, PARKED_SETTLED_CAPTURE_DETAIL_PREFIX, PARKED_SETTLED_CAPTURE_DETAIL_STATES),
       releaseOutcome: markerState(input.workerLines, PARKED_SETTLED_RELEASE_PREFIX, PARKED_SETTLED_RELEASE_STATES),
       startAcknowledged: has(input.workerLines, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"),
       receiptObserving: has(input.workerLines, "REVIEWED_MULTIPART_RECEIPT_OBSERVING"),
@@ -1916,12 +1929,13 @@ describe("Parked settled synthetic request diagnostic", () => {
     const projected = projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: true,
       receiverLines: ["REVIEWED_MULTIPART_RECEIVER_ARMED", "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"],
       workerLines: ["PARKED_SETTLED_APPLY_ARMED", "REVIEWED_MULTIPART_CAPTURE bound",
+        "REVIEWED_MULTIPART_CAPTURE_DETAIL bound",
         "REVIEWED_MULTIPART_START_ACKNOWLEDGED", "REVIEWED_MULTIPART_RELEASE start_acknowledged",
         "REVIEWED_MULTIPART_RECEIPT_OBSERVING"],
       readback: readback(database, "active") })
     expect(projected).toEqual({ queueResumeReturned: true, markers: { receiverArmed: true, workerArmed: true,
       receiverAccepted: true, captureBound: true, captureStatus: "bound", releaseOutcome: "start_acknowledged",
-      startAcknowledged: true, receiptObserving: true },
+      captureDetail: "bound", startAcknowledged: true, receiptObserving: true },
       dispatch: { publication: "published", attempts: "positive", error: "terminal:attempt_already_claimed_or_terminal" },
       queueJob: "active", lifecycle: {
         applicationTask: { status: "submitted", checkpoint: "submission_verified", workerTaskIdMatches: true },
@@ -1983,9 +1997,10 @@ describe("Parked settled synthetic request diagnostic", () => {
   it("maps unavailable reads and arbitrary marker output to fixed categories", () => {
     const projected = projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: false,
       receiverLines: ["REVIEWED_MULTIPART_RECEIVER_ACCEPTED private detail"], workerLines: ["private error text",
-        `${PARKED_SETTLED_CAPTURE_PREFIX}private detail`, `${PARKED_SETTLED_RELEASE_PREFIX}private detail`], readback: null })
+        `${PARKED_SETTLED_CAPTURE_PREFIX}private detail`, `${PARKED_SETTLED_CAPTURE_DETAIL_PREFIX}private detail`,
+        `${PARKED_SETTLED_RELEASE_PREFIX}private detail`], readback: null })
     expect(projected).toMatchObject({ queueResumeReturned: false, markers: { receiverAccepted: false, captureBound: false,
-      captureStatus: "invalid", releaseOutcome: "invalid" },
+      captureStatus: "invalid", captureDetail: "invalid", releaseOutcome: "invalid" },
       dispatch: { publication: "unavailable", attempts: "unavailable", error: "unavailable" }, queueJob: "unavailable",
       lifecycle: { applicationTask: { status: "unavailable", checkpoint: "unavailable", workerTaskIdMatches: null },
         job: { status: "unavailable", workflowState: "unavailable" }, approval: { status: "unavailable", consumed: null, identityMatches: null },
@@ -1998,10 +2013,13 @@ describe("Parked settled synthetic request diagnostic", () => {
   it("retains only fixed capture and release outcomes and marks duplicate observations ambiguous", () => {
     const project = (workerLines: string[]) => projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: false,
       receiverLines: [], workerLines, readback: null }).markers
-    expect(project([`${PARKED_SETTLED_CAPTURE_PREFIX}attachment_mismatch`, `${PARKED_SETTLED_RELEASE_PREFIX}capture_rejected`]))
-      .toMatchObject({ captureStatus: "attachment_mismatch", releaseOutcome: "capture_rejected" })
+    expect(project([`${PARKED_SETTLED_CAPTURE_PREFIX}attachment_unavailable`,
+      `${PARKED_SETTLED_CAPTURE_DETAIL_PREFIX}attachment_part_missing`, `${PARKED_SETTLED_RELEASE_PREFIX}capture_rejected`]))
+      .toMatchObject({ captureStatus: "attachment_unavailable", captureDetail: "attachment_part_missing", releaseOutcome: "capture_rejected" })
+    expect(project([`${PARKED_SETTLED_CAPTURE_DETAIL_PREFIX}wire_body_empty`, `${PARKED_SETTLED_CAPTURE_DETAIL_PREFIX}wire_body_oversized`]))
+      .toMatchObject({ captureDetail: "ambiguous" })
     expect(project([`${PARKED_SETTLED_RELEASE_PREFIX}request_not_observed`]))
-      .toMatchObject({ captureStatus: "not_observed", releaseOutcome: "request_not_observed" })
+      .toMatchObject({ captureStatus: "not_observed", captureDetail: "not_observed", releaseOutcome: "request_not_observed" })
     expect(project([`${PARKED_SETTLED_RELEASE_PREFIX}start_uncertain`, `${PARKED_SETTLED_RELEASE_PREFIX}start_acknowledged`]))
       .toMatchObject({ releaseOutcome: "ambiguous" })
   })
