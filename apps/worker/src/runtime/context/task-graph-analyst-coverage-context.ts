@@ -22,25 +22,25 @@ export type AnalystCoverageReadback = Readonly<{
   checkpoint: StepCheckpoint
   taskEvidence: readonly TaskEvidence[]
 }>
-export type AnalystCoverageProof = Readonly<{
+export type AnalystCoverageCandidate = Readonly<{
   binding: AnalystCoverageBinding
   observed: AnalystCoverageReadback
-  groups: readonly CoverageGroup[]
+  verifyWithClient: (client: Queryable) => Promise<readonly CoverageGroup[] | undefined>
 }>
 
 const CURRENT_GRAPH = "task-graph-current"
 const OBSERVATION_ID = "task-graph-analyst-coverage-shortfall"
-const coverageProofs = new WeakMap<object, AnalystCoverageProof>()
-const confirmedClaims = new WeakMap<ClaimedInputs, AnalystCoverageProof>()
+const coverageCandidates = new WeakMap<object, AnalystCoverageCandidate>()
+const confirmedClaims = new WeakMap<ClaimedInputs, Readonly<{ candidate: AnalystCoverageCandidate; groups: readonly CoverageGroup[] }>>()
 const SHA256 = /^[a-f0-9]{64}$/
 
-export function attachAnalystCoverageProof(value: object, proof: AnalystCoverageProof): void {
-  coverageProofs.set(value, proof)
+export function attachAnalystCoverageCandidate(value: object, candidate: AnalystCoverageCandidate): void {
+  coverageCandidates.set(value, candidate)
 }
 
-export function carryAnalystCoverageProof(source: object, observation: object): void {
-  const proof = coverageProofs.get(source)
-  if (proof) attachAnalystCoverageProof(observation, proof)
+export function carryAnalystCoverageCandidate(source: object, observation: object): void {
+  const candidate = coverageCandidates.get(source)
+  if (candidate) attachAnalystCoverageCandidate(observation, candidate)
 }
 
 export async function readOptionalAnalystCoverage<T>(client: Queryable, read: () => Promise<T | undefined>): Promise<T | undefined> {
@@ -48,7 +48,9 @@ export async function readOptionalAnalystCoverage<T>(client: Queryable, read: ()
   await client.query(`SAVEPOINT ${savepoint}`)
   let result: T | undefined
   try { result = await read() }
-  catch { await client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`) }
+  catch { /* Treat an optional read failure as absent evidence. */ }
+  // The verifier can also translate a failed SQL statement into an unavailable result.
+  if (result === undefined) await client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`)
   await client.query(`RELEASE SAVEPOINT ${savepoint}`)
   return result
 }
@@ -114,34 +116,37 @@ function sameCheckpoint(left: StepCheckpoint, right: StepCheckpoint): boolean {
 }
 
 export async function confirmAnalystCoverage(
-  client: Queryable, userId: string, proof: AnalystCoverageProof,
-): Promise<boolean> {
-  if (proof.binding.scope.userId !== userId) return false
-  const confirmed = await readOptionalAnalystCoverage(client, async () => {
+  client: Queryable, userId: string, candidate: AnalystCoverageCandidate,
+): Promise<readonly CoverageGroup[] | undefined> {
+  const { binding, observed } = candidate
+  if (binding.scope.userId !== userId) return undefined
+  return readOptionalAnalystCoverage(client, async () => {
     const { lockTaskGraphScope } = await import("../subagents/task-graph-pg-state.js")
-    await lockTaskGraphScope(client, { ...proof.binding.scope, stepId: proof.observed.stepId })
-    return readAnalystCoverageBasis(client, proof.binding, true)
+    await lockTaskGraphScope(client, { ...binding.scope, stepId: observed.stepId })
+    const confirmed = await readAnalystCoverageBasis(client, binding, true)
+    if (!confirmed || confirmed.stepId !== observed.stepId || confirmed.graphDigest !== observed.graphDigest
+      || !sameCheckpoint(confirmed.checkpoint, observed.checkpoint)
+      || JSON.stringify(confirmed.taskEvidence) !== JSON.stringify(observed.taskEvidence)) return undefined
+    const groups = await candidate.verifyWithClient(client)
+    return groups?.length ? groups : undefined
   })
-  return Boolean(confirmed && confirmed.stepId === proof.observed.stepId && confirmed.graphDigest === proof.observed.graphDigest
-    && sameCheckpoint(confirmed.checkpoint, proof.observed.checkpoint)
-    && JSON.stringify(confirmed.taskEvidence) === JSON.stringify(proof.observed.taskEvidence))
 }
 
-export function analystCoverageForClaim(request: StepContextRequest, persisted: StepCheckpoint): AnalystCoverageProof | undefined {
+export function analystCoverageForClaim(request: StepContextRequest, persisted: StepCheckpoint): AnalystCoverageCandidate | undefined {
   const graphs = request.snapshot.toolObservations.filter(observation => observation.id === CURRENT_GRAPH)
   const content = graphs.length === 1 ? graphs[0]?.content : undefined
-  const proof = content && typeof content === "object" ? coverageProofs.get(content) : undefined
-  if (!proof) return undefined
-  const { binding, observed } = proof
+  const candidate = content && typeof content === "object" ? coverageCandidates.get(content) : undefined
+  if (!candidate) return undefined
+  const { binding, observed } = candidate
   const scope = binding.scope
   if (scope.userId !== request.scope.userId || scope.sessionId !== request.sessionId || scope.turnId !== request.turnId
     || scope.rootTaskId !== request.taskId || observed.stepId !== request.stepId || binding.revision !== request.snapshot.taskGraphRevision
     || !sameCheckpoint(observed.checkpoint, persisted)) return undefined
-  return proof
+  return candidate
 }
 
-export function recordConfirmedAnalystCoverage(claimed: ClaimedInputs, proof: AnalystCoverageProof): void {
-  confirmedClaims.set(claimed, proof)
+export function recordConfirmedAnalystCoverage(claimed: ClaimedInputs, candidate: AnalystCoverageCandidate, groups: readonly CoverageGroup[]): void {
+  confirmedClaims.set(claimed, { candidate, groups })
 }
 
 export function withAnalystCoverageObservation(
@@ -150,9 +155,9 @@ export function withAnalystCoverageObservation(
   const snapshot = request.snapshot.toolObservations
   const observations = snapshot.some(observation => observation.id === OBSERVATION_ID)
     ? snapshot.filter(observation => observation.id !== OBSERVATION_ID) : snapshot
-  const proof = confirmedClaims.get(claimed)
-  if (hasUnresolvedSteer || !proof || proof !== analystCoverageForClaim(request, checkpoint)) return observations
-  return [...observations, { id: OBSERVATION_ID, content: { kind: "task_graph_analyst_coverage_shortfall", groups: proof.groups } }]
+  const confirmed = confirmedClaims.get(claimed)
+  if (hasUnresolvedSteer || !confirmed || confirmed.candidate !== analystCoverageForClaim(request, checkpoint)) return observations
+  return [...observations, { id: OBSERVATION_ID, content: { kind: "task_graph_analyst_coverage_shortfall", groups: confirmed.groups } }]
 }
 
 export function projectAnalystCoverageShortfalls(

@@ -7,7 +7,7 @@ import type { TaskGraphCommandPort } from "./subagents/task-graph-command-port.j
 import type { TaskGraphCurrentNode, TaskGraphCurrentState, TaskGraphVerificationReport } from "./subagents/task-graph-command-port.js"
 import { TASK_GRAPH_RESULT_PROJECTION_SCHEMA } from "./subagents/task-graph-command-port.js"
 import { taskGraphResultProjectionBytes, taskGraphResultProjectionItems } from "./canonical-turn-task-graph-node-projection.js"
-import { attachAnalystCoverageProof, recordConfirmedAnalystCoverage } from "./context/task-graph-analyst-coverage-context.js"
+import { attachAnalystCoverageCandidate, recordConfirmedAnalystCoverage } from "./context/task-graph-analyst-coverage-context.js"
 import { StepContextBuilder, type StepContextSnapshot } from "./context/step-context-builder.js"
 import type { InputClaimStore, InputClaimTransaction } from "./context/input-claim-store.js"
 import { buildModelRequest } from "./turns/turn-engine-messages.js"
@@ -1246,24 +1246,25 @@ describe("TaskGraph turn observation", () => {
 })
 
 describe("current graph private Analyst coverage proof", () => {
-  it("carries proof only from the actual fresh graph and keeps their document identity out of context", async () => {
+  it("carries the candidate only from the actual current graph and keeps its document identity out of context", async () => {
     const scope = {
       userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1",
       turnLeaseOwner: "lease-1", turnLeaseVersion: 1, parentLeaseOwner: "lease-1", parentAttemptCount: 1,
     }
     const current = { ...state }
-    attachAnalystCoverageProof(current, {
+    const groups = [{ scoutNodePosition: 1, actualCount: 0, requiredCount: 1 }]
+    attachAnalystCoverageCandidate(current, {
       binding: { scope, graphItemId: "private-current-graph", revision: current.revision, taskIds: ["a", "analyst", "b"] },
       observed: { stepId: "step-1", graphDigest: "f".repeat(64), checkpoint: { inputThroughSequence: 0n, consumedInputIds: [] }, taskEvidence: [] },
-      groups: [{ scoutNodePosition: 1, actualCount: 0, requiredCount: 1 }],
+      verifyWithClient: async () => groups,
     })
     const hint = "task-graph-analyst-coverage-shortfall"
     const store = emptyInputStore()
     const builder = new StepContextBuilder({
       ...store, withTransaction: work => store.withTransaction(transaction => work({
-        ...transaction, claimInputs: async (input, proof) => {
+        ...transaction, claimInputs: async (input, candidate) => {
           const claimed = await transaction.claimInputs(input)
-          if (proof) recordConfirmedAnalystCoverage(claimed, proof)
+          if (candidate) recordConfirmedAnalystCoverage(claimed, candidate, groups)
           return claimed
         },
       })),

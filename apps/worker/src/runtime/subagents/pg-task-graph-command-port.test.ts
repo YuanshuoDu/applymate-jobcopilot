@@ -1602,7 +1602,10 @@ describe("explicit Objective Analyst coverage planning read", () => {
   const planningStep = "next-root-step"
   const jobId = (n: number) => "c" + String(n).padStart(24, "0")
 
-  async function coverageFixture(mode: "missing-a" | "missing-b" | "balanced" | "repair" | "scheduled" | "wrong-intent" | "changed-report" | "graph-drift") {
+  type CoverageMode = "missing-a" | "missing-b" | "balanced" | "repair" | "scheduled" | "wrong-intent" | "changed-report"
+    | "graph-drift" | "missing-analyst-receipt" | "missing-scout-receipt" | "receipt-query-error"
+
+  async function coverageFixture(mode: CoverageMode) {
     const scout = {
       schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
       criteria: [{ id: "count", check: { kind: "candidate_count_gte", minimum: 1 } }],
@@ -1645,7 +1648,14 @@ describe("explicit Objective Analyst coverage planning read", () => {
           status: node.templateId === "scout" ? "queued" : "waiting" })), readyTaskIds: visibleScouts.map(key => key + "-task") },
         item: { schemaVersion: "agent-harness.v2", id: graphItemId, sessionId: owner.sessionId, turnId: owner.turnId,
           taskId: owner.rootTaskId, stepId: planStepId, type: "task_graph", revision: 1, content: graph } } }]
+    let claimBasisRead = false
+    let transactionAborted = false
     const queryRows = async (sql: string, values: readonly unknown[]): Promise<QueryResult | undefined> => {
+      if (transactionAborted) {
+        if (!sql.startsWith("ROLLBACK TO SAVEPOINT")) throw new Error("fixture transaction is aborted")
+        transactionAborted = false
+        return emptyResult
+      }
       if (normalizedSql(sql).startsWith('SELECT "id" FROM "agent_sessions"') && values[0] === owner.sessionId && values[1] === owner.userId) {
         return { rows: [{ id: owner.sessionId }], rowCount: 1 }
       }
@@ -1660,10 +1670,11 @@ describe("explicit Objective Analyst coverage planning read", () => {
       if (sql.includes('AS "eligible", plan.*')) return { rows: [{ eligible: true, ...graphEvents[0] }], rowCount: 1 }
       if (sql.startsWith("WITH marks AS") || sql.includes('AS "published"')) return emptyResult
       if (sql.includes('AS "graphDigest"')) {
+        claimBasisRead = sql.includes("FOR SHARE OF graph")
         expect(values.slice(0, 10)).toEqual([owner.userId, owner.sessionId, owner.turnId, owner.rootTaskId, owner.turnLeaseOwner,
           owner.turnLeaseVersion, owner.parentLeaseOwner, owner.parentAttemptCount, graphItemId, 1])
         expect(values[10]).toEqual(["analyst-task", "scout-b-task", "scout-a-task"])
-        if (mode === "wrong-intent" || mode === "graph-drift" && sql.includes("FOR SHARE OF graph")) return emptyResult
+        if (mode === "wrong-intent" || mode === "graph-drift" && claimBasisRead) return emptyResult
         const evidenceIds = new Set(values[10] as string[])
         const stamps = taskRows.filter(row => evidenceIds.has(String(row.id))).sort((a, b) => String(a.id).localeCompare(String(b.id)))
           .map(row => [row.id, row.attemptCount, row.role, row.status, row.failureReason, "a".repeat(64)])
@@ -1683,7 +1694,15 @@ describe("explicit Objective Analyst coverage planning read", () => {
       }
       if (sql.startsWith('SELECT event."id"') && Array.isArray(values[3])) {
         const ids = new Set(values[3] as unknown[])
-        const rows = [...proofInputs.values()].flatMap(fixture => fixture.events.filter(event => ids.has(event.itemId)))
+        const analystCallId = "analyst-task-call-0-item"
+        if (claimBasisRead && mode === "receipt-query-error" && ids.has(analystCallId)) {
+          transactionAborted = true
+          throw new Error("fixture tool-event read failed")
+        }
+        const droppedCallId = claimBasisRead && mode === "missing-analyst-receipt" ? analystCallId
+          : claimBasisRead && mode === "missing-scout-receipt" ? "scout-b-task-call-0-item" : undefined
+        const rows = [...proofInputs.values()].flatMap(fixture => fixture.events.filter(event =>
+          ids.has(event.itemId) && !(event.itemId === droppedCallId && event.type === "tool_call.completed")))
         return { rows, rowCount: rows.length }
       }
       return undefined
@@ -1751,11 +1770,15 @@ describe("explicit Objective Analyst coverage planning read", () => {
   it.each([
     ["missing-a", 3], ["missing-b", 2], ["balanced", null], ["repair", null],
     ["scheduled", null], ["wrong-intent", null], ["changed-report", null], ["graph-drift", null],
+    ["missing-analyst-receipt", null], ["missing-scout-receipt", null], ["receipt-query-error", null],
   ] as const)("assembles the bounded current Root request for %s", async (mode, expected) => {
     const fake = await coverageFixture(mode)
     const port = createPgTaskGraphCommandPort(fake.pool)
     if (!port.readCurrentForPlanning) throw new Error("Missing production planning read")
     const planning = await port.readCurrentForPlanning(owner)
+    const planningCallCount = fake.calls.length
+    const toolReceiptRead = (call: (typeof fake.calls)[number]) => call.sql.startsWith('SELECT item."id", item."sessionId"')
+    if (mode !== "balanced") expect(fake.calls.some(toolReceiptRead)).toBe(false)
     const graph = mergeTaskGraphCurrentObservation({ system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] }, planning.current)
     expect(JSON.stringify(graph)).not.toContain(hint)
     const tenant = { userId: owner.userId }
@@ -1785,6 +1808,26 @@ describe("explicit Objective Analyst coverage planning read", () => {
     }
     if (["balanced", "repair", "scheduled"].includes(mode)) expect(fake.calls.some(call => call.sql.includes('AS "graphDigest"'))).toBe(false)
     if (mode === "graph-drift") expect(fake.calls.filter(call => call.sql.includes('AS "graphDigest"'))).toHaveLength(2)
+    const claimCalls = fake.calls.slice(planningCallCount)
+    const toolReceiptReads = claimCalls.filter(toolReceiptRead)
+    const scouts = ["scout-a-task", "scout-b-task"]
+    const rechecksAll = expected !== null || mode === "changed-report" || mode === "missing-analyst-receipt" || mode === "receipt-query-error"
+    expect(toolReceiptReads.map(call => call.values[0])).toEqual(rechecksAll ? [...scouts, "analyst-task"]
+      : mode === "missing-scout-receipt" ? scouts : [])
+    const inputLock = claimCalls.findIndex(call => call.sql.includes('FROM "agent_inputs"') && call.sql.includes("FOR UPDATE"))
+    if (toolReceiptReads.length) {
+      const graphLock = claimCalls.findIndex(call => call.sql.includes("FOR SHARE OF graph"))
+      const release = claimCalls.findIndex(call => call.sql.startsWith("RELEASE SAVEPOINT"))
+      expect(claimCalls.indexOf(toolReceiptReads[0]!)).toBeGreaterThan(graphLock)
+      expect(release).toBeGreaterThan(claimCalls.indexOf(toolReceiptReads.at(-1)!))
+      expect(inputLock).toBeGreaterThan(release)
+    }
+    if (mode === "missing-analyst-receipt" || mode === "missing-scout-receipt" || mode === "receipt-query-error") {
+      expect(claimCalls.filter(call => call.sql.startsWith("ROLLBACK TO SAVEPOINT"))).toHaveLength(1)
+      expect(fake.calls.filter(call => call.sql.includes('AS "graphDigest"'))).toHaveLength(2)
+    }
+    expect(claimCalls.filter(call => call.sql.startsWith("WITH candidates AS"))).toHaveLength(1)
+    expect(claimCalls.at(-1)?.sql).toBe("COMMIT")
     expect(fake.calls.filter(call => /^\s*(INSERT|UPDATE|DELETE)\b/i.test(call.sql)).map(call => call.sql)).toEqual([
       expect.stringContaining('UPDATE "agent_steps"'),
     ])

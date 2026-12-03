@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest"
 import { TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, type TaskGraphVerificationEvidenceProjection } from "../planning/task-graph-verification.js"
 import { TASK_GRAPH_SNAPSHOT_VERSION, type TaskGraphSnapshot } from "../subagents/task-graph-snapshot.js"
 import {
-  analystCoverageForClaim, attachAnalystCoverageProof, projectAnalystCoverageShortfalls, recordConfirmedAnalystCoverage, withAnalystCoverageObservation,
-  type AnalystCoverageProof,
+  analystCoverageForClaim, attachAnalystCoverageCandidate, projectAnalystCoverageShortfalls, recordConfirmedAnalystCoverage, withAnalystCoverageObservation,
+  type AnalystCoverageCandidate,
 } from "./task-graph-analyst-coverage-context.js"
 import type { StepContextRequest } from "./step-context-builder.js"
 
@@ -58,14 +58,15 @@ describe("private coverage proof", () => {
     }
     const graph = { kind: "task_graph_current", revision: 3, nodes: [] }
     const checkpoint = { inputThroughSequence: 4n, consumedInputIds: ["private-input"] }
-    const proof: AnalystCoverageProof = {
+    const groups = [{ scoutNodePosition: 2, actualCount: 0, requiredCount: 1 }]
+    const candidate: AnalystCoverageCandidate = {
       binding: { scope, graphItemId: "private-document", revision: 3, taskIds: ["private-task-1", "private-task-2", "private-task-3"] },
       observed: { stepId: "private-step", graphDigest: "f".repeat(64), checkpoint, taskEvidence: [] },
-      groups: [{ scoutNodePosition: 2, actualCount: 0, requiredCount: 1 }],
+      verifyWithClient: async () => groups,
     }
     const hintId = "task-graph-analyst-coverage-shortfall"
     const request: StepContextRequest = {
-      scope, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId, stepId: proof.observed.stepId,
+      scope, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId, stepId: candidate.observed.stepId,
       snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], taskGraphRevision: 3,
         toolObservations: [{ id: "task-graph-current", content: graph }, { id: hintId, content: "supplied hint" }] },
     }
@@ -74,13 +75,13 @@ describe("private coverage proof", () => {
     const sanitized = [{ id: "task-graph-current", content: graph }]
     expect(read()).toEqual(sanitized)
     expect(analystCoverageForClaim(request, checkpoint)).toBeUndefined()
-    attachAnalystCoverageProof(graph, proof)
-    expect(analystCoverageForClaim(request, checkpoint)).toBe(proof)
+    attachAnalystCoverageCandidate(graph, candidate)
+    expect(analystCoverageForClaim(request, checkpoint)).toBe(candidate)
     expect(read()).toEqual(sanitized)
-    recordConfirmedAnalystCoverage(claimed, proof)
+    recordConfirmedAnalystCoverage(claimed, candidate, groups)
     expect(read({ ...request, taskId: "other-root" })).toEqual(sanitized)
     expect(read({ ...request, stepId: "other-step" })).toEqual(sanitized)
     expect(read({ ...request, snapshot: { ...request.snapshot, taskGraphRevision: 4 } })).toEqual(sanitized)
-    expect(read()).toEqual([...sanitized, { id: hintId, content: { kind: "task_graph_analyst_coverage_shortfall", groups: proof.groups } }])
+    expect(read()).toEqual([...sanitized, { id: hintId, content: { kind: "task_graph_analyst_coverage_shortfall", groups } }])
   })
 })

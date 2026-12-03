@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 
 import { createPgInputClaimStore, createPgInputClaimTransaction, type InputClaimTransaction } from "./input-claim-store.js"
-import { attachAnalystCoverageProof, withAnalystCoverageObservation, type AnalystCoverageProof } from "./task-graph-analyst-coverage-context.js"
+import { attachAnalystCoverageCandidate, withAnalystCoverageObservation, type AnalystCoverageCandidate } from "./task-graph-analyst-coverage-context.js"
 import { buildObservedSteeringMarker } from "./steering-marker-store.js"
 
 const scope = { userId: "user-a" }
@@ -318,7 +318,7 @@ describe("PostgreSQL AgentInput claim store", () => {
 })
 
 describe("Analyst coverage readback inside the input claim", () => {
-  const snapshotProof: AnalystCoverageProof = {
+  const baseline: Omit<AnalystCoverageCandidate, "verifyWithClient"> = {
     binding: {
       scope: { userId: scope.userId, sessionId: "session-a", turnId: "turn-a", rootTaskId: "task-a", parentTaskId: "task-a",
         turnLeaseOwner: "worker", turnLeaseVersion: 3, parentLeaseOwner: "worker", parentAttemptCount: 1 },
@@ -328,25 +328,26 @@ describe("Analyst coverage readback inside the input claim", () => {
       taskEvidence: [["a", 1, "scout", "completed", null, "a".repeat(64)],
         ["analyst", 1, "analyst", "failed", "task_graph_verification_failed", "c".repeat(64)],
         ["b", 1, "scout", "completed", null, "b".repeat(64)]] },
-    groups: [{ scoutNodePosition: 2, actualCount: 0, requiredCount: 1 }],
   }
 
   it.each(["exact", "graph version changed", "step changed", "result changed", "read failed"] as const)(
     "commits one normal claim with an optional %s lookup", async mode => {
-      const row = { stepId: "step-a", graphDigest: snapshotProof.observed.graphDigest, throughSequence: "0", consumedInputIds: [],
-        taskEvidence: structuredClone(snapshotProof.observed.taskEvidence) }
+      const verifyWithClient = vi.fn(async () => [{ scoutNodePosition: 2, actualCount: 0, requiredCount: 1 }])
+      const candidate = { ...baseline, verifyWithClient }
+      const row = { stepId: "step-a", graphDigest: baseline.observed.graphDigest, throughSequence: "0", consumedInputIds: [],
+        taskEvidence: structuredClone(baseline.observed.taskEvidence) }
       if (mode === "step changed") row.stepId = "other-step"
-      if (mode === "result changed") row.taskEvidence = snapshotProof.observed.taskEvidence.map(task =>
+      if (mode === "result changed") row.taskEvidence = baseline.observed.taskEvidence.map(task =>
         task[0] === "analyst" ? [task[0], task[1], task[2], task[3], task[4], "e".repeat(64)] as const : task)
       const fake = makeClient({ noNewInputs: true, coverageRows: mode === "graph version changed" ? [] : [row], failOn: mode === "read failed" ? 'AS "graphDigest"' : undefined })
       const store = createPgInputClaimStore(fake.pool, scope)
       await store.withTransaction(async tx => {
         const owner = { sessionId: "session-a", turnId: "turn-a", stepId: "step-a" }
         const checkpoint = await tx.getCheckpoint(owner)
-        const claimed = await tx.claimInputs({ ...owner, checkpoint, now: createdAt }, snapshotProof)
+        const claimed = await tx.claimInputs({ ...owner, checkpoint, now: createdAt }, candidate)
         await tx.persistCheckpoint({ ...owner, checkpoint })
         const graph = { kind: "task_graph_current", revision: 3 }
-        attachAnalystCoverageProof(graph, snapshotProof)
+        attachAnalystCoverageCandidate(graph, candidate)
         const observations = withAnalystCoverageObservation({ ...owner, scope, taskId: "task-a", snapshot: {
           system: [], profile: [], steerHistory: [], businessRefs: [], taskGraphRevision: 3,
           toolObservations: [{ id: "task-graph-current", content: graph }],
@@ -366,7 +367,9 @@ describe("Analyst coverage readback inside the input claim", () => {
         "task-graph-fixture",3,["a","analyst","b"]])
       expect(fake.calls[checked]?.text).toContain("FOR SHARE OF graph")
       expect(commands.filter(sql => sql.includes("WITH candidates"))).toHaveLength(1)
-      expect(commands.filter(sql => sql.startsWith("ROLLBACK TO SAVEPOINT"))).toHaveLength(mode === "read failed" ? 1 : 0)
+      expect(commands.filter(sql => sql.startsWith("ROLLBACK TO SAVEPOINT"))).toHaveLength(mode === "exact" ? 0 : 1)
+      if (mode === "exact") expect(verifyWithClient).toHaveBeenCalledExactlyOnceWith(fake.client)
+      else expect(verifyWithClient).not.toHaveBeenCalled()
       expect(commands.at(-1)).toBe("COMMIT")
       expect(fake.pool.connect).toHaveBeenCalledOnce()
     },

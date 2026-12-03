@@ -5,9 +5,9 @@ import { transaction, type Queryable } from "./pg-store-persistence.js"
 import { lockTaskGraphScope, loadTaskGraph, currentTaskGraph, type LoadedGraph, type TaskGraphSourceOptions } from "./task-graph-pg-state.js"
 import { buildTaskGraphPlanningFacts } from "./task-graph-planning-facts.js"
 import { canonicalTaskGraphJson, taskGraphItemId } from "./task-graph-snapshot.js"
-import { attachAnalystCoverageProof, projectAnalystCoverageShortfalls, readAnalystCoverageBasis, readOptionalAnalystCoverage, type AnalystCoverageProof } from "../context/task-graph-analyst-coverage-context.js"
+import { attachAnalystCoverageCandidate, projectAnalystCoverageShortfalls, readAnalystCoverageBasis, readOptionalAnalystCoverage, type AnalystCoverageCandidate } from "../context/task-graph-analyst-coverage-context.js"
 import { taskGraphVerificationDependencyNodeKeys } from "../planning/task-graph-verification.js"
-import { parseStoredTaskGraphVerificationReport, publicTaskGraphVerificationReport } from "./task-graph-verification-report.js"
+import { parseStoredTaskGraphVerificationReport, publicTaskGraphVerificationReport, TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-verification-report.js"
 import { verifyCompletedScoutDependencies } from "./task-graph-pg-completed-dependency-verification.js"
 import { reverifyFailedTaskGraphNodeEvidence } from "./task-graph-pg-verification.js"
 import { normalizeNativeCommand } from "./task-graph-native-request.js"
@@ -147,13 +147,13 @@ async function readCurrentForPlanningWithClient(
   const sourceIntent = current.nodes.map(node => ({ nodeKey: node.key, goal: node.goal, successCriteria: node.successCriteria,
     inputRelation: loaded.sourceInputRelationByNodeKey?.get(node.key) ?? "unknown" as const }))
   const planning = { ...current, ...(loaded.rootSuccessCriteria ? { rootSuccessCriteria: loaded.rootSuccessCriteria } : {}), ...(planningFacts ? { planningFacts } : {}), sourceIntent }
-  const coverage = await readAnalystCoverageAdvisory(client, scope, loaded)
-  if (coverage) attachAnalystCoverageProof(planning, coverage)
+  const coverage = await readAnalystCoverageCandidate(client, scope, loaded)
+  if (coverage) attachAnalystCoverageCandidate(planning, coverage)
   return { current: planning, currentInputCheckpoint: loaded.currentInputCheckpoint ?? null }
 }
-async function readAnalystCoverageAdvisory(
+async function readAnalystCoverageCandidate(
   client: Queryable, scope: TaskGraphReadScope, loaded: LoadedGraph,
-): Promise<AnalystCoverageProof | undefined> {
+): Promise<AnalystCoverageCandidate | undefined> {
   const { snapshot, item, tasks, sourceInputRelationByNodeKey, currentInputCheckpoint } = loaded
   if (loaded.discoveryTurnEligibility !== "ordinary" || !snapshot || !item || !currentInputCheckpoint) return undefined
   const candidates = snapshot.nodes.flatMap(node => {
@@ -167,7 +167,8 @@ async function readAnalystCoverageAdvisory(
     const keys = taskGraphVerificationDependencyNodeKeys(contract)
     const report = parseStoredTaskGraphVerificationReport(result.taskGraphVerificationReport, contract.criteria.map(criterion => criterion.id), keys)
     const failed = report?.criteria.filter(criterion => criterion.status !== "passed")
-    if (report?.status !== "failed" || failed?.length !== 1 || failed[0]?.reasonCode !== "criterion_not_met") return []
+    if (report?.verifierVersion !== TASK_GRAPH_VERIFIER_VERSION || report.status !== "failed" || report.dependencyBindings
+      || failed?.length !== 1 || failed[0]?.reasonCode !== "criterion_not_met") return []
     const criterion = contract.criteria.find(item => item.id === failed[0]?.criterionId)
     if (criterion?.check.kind !== "findings_cover_each_scout_candidates_gte") return []
     return [{ node, criterion, check: criterion.check, keys, report, result, attemptCount: task.attemptCount }]
@@ -187,15 +188,19 @@ async function readAnalystCoverageAdvisory(
         const task = tasks.get(id)
         return task?.attemptCount !== attempt || task.role !== role || task.status !== status || task.failureReason !== failure
       })) return undefined
-    const sources = await verifyCompletedScoutDependencies(client, scope, snapshot, node)
-    if (!sources || report.dependencyBindings && canonicalTaskGraphJson(report.dependencyBindings) !== canonicalTaskGraphJson(sources.bindings)) return undefined
-    const verified = await reverifyFailedTaskGraphNodeEvidence(client, {
-      scope: { ...scope, taskId: node.taskId, attemptCount }, snapshot, node, structuredResult: result.structuredResult,
-      dependencies: sources.projections, scoutJobDescriptionWitnesses: sources.jobDescriptionWitnesses,
-    })
-    if (!verified.projection || canonicalTaskGraphJson(verified.report) !== canonicalTaskGraphJson(publicTaskGraphVerificationReport(report))) return undefined
-    const groups = projectAnalystCoverageShortfalls(snapshot, check.dependencyNodeKeys, check.minimumPercent, verified.projection, sources.projections)
-    return groups ? { binding, observed, groups } : undefined
+    return {
+      binding, observed,
+      async verifyWithClient(claimClient) {
+        const sources = await verifyCompletedScoutDependencies(claimClient, scope, snapshot, node)
+        if (!sources) return undefined
+        const verified = await reverifyFailedTaskGraphNodeEvidence(claimClient, {
+          scope: { ...scope, taskId: node.taskId, attemptCount }, snapshot, node, structuredResult: result.structuredResult,
+          dependencies: sources.projections, scoutJobDescriptionWitnesses: sources.jobDescriptionWitnesses,
+        })
+        if (!verified.projection || canonicalTaskGraphJson(verified.report) !== canonicalTaskGraphJson(publicTaskGraphVerificationReport(report))) return undefined
+        return projectAnalystCoverageShortfalls(snapshot, check.dependencyNodeKeys, check.minimumPercent, verified.projection, sources.projections)
+      },
+    }
   })
 }
 

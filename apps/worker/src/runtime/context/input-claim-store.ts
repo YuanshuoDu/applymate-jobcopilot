@@ -1,13 +1,13 @@
 import type pg from "pg"
 import type { TenantScope } from "@jobcopilot/agent-protocol"
-import { confirmAnalystCoverage, recordConfirmedAnalystCoverage, type AnalystCoverageProof } from "./task-graph-analyst-coverage-context.js"
+import { confirmAnalystCoverage, recordConfirmedAnalystCoverage, type AnalystCoverageCandidate } from "./task-graph-analyst-coverage-context.js"
 import { persistObservedSteeringMarker, type SteeringMarkerWrite } from "./steering-marker-store.js"
 import { readRootInputContext, type RootInputContextRow } from "./root-input-context-reader.js"
 import type { ClaimInputsRequest, ClaimedInputs, StepCheckpoint, StoredAgentInput, TurnExecutionFence } from "./input-claim-types.js"
 import { createStoredAgentInputMapper, loadUnresolvedSteeringContext, type HydrationScope } from "./steering-reconciliation-context.js"
 export type { ClaimInputsRequest, ClaimedInputs, StepCheckpoint, StoredAgentInput, TurnExecutionFence } from "./input-claim-types.js"
 export interface InputClaimTransaction {
-  getCheckpoint(input: { sessionId: string; turnId: string; stepId: string; lease?: TurnExecutionFence }): Promise<StepCheckpoint>; claimInputs(input: ClaimInputsRequest & { readonly rootInputId?: string }, coverage?: AnalystCoverageProof): Promise<ClaimedInputs>
+  getCheckpoint(input: { sessionId: string; turnId: string; stepId: string; lease?: TurnExecutionFence }): Promise<StepCheckpoint>; claimInputs(input: ClaimInputsRequest & { readonly rootInputId?: string }, coverage?: AnalystCoverageCandidate): Promise<ClaimedInputs>
   loadActiveSteeringInputs?(input: { sessionId: string; turnId: string; inputIds: readonly string[]; lease?: TurnExecutionFence }): Promise<readonly StoredAgentInput[]>; persistCheckpoint(input: { sessionId: string; turnId: string; stepId: string; checkpoint: StepCheckpoint; lease?: TurnExecutionFence }): Promise<void>
   loadUnresolvedSteeringInputs?(input: HydrationScope & { lease?: TurnExecutionFence }): Promise<readonly StoredAgentInput[]>
   loadRootInputContext?(input: { sessionId: string; turnId: string; inputId: string; lease?: TurnExecutionFence }): Promise<StoredAgentInput | null>
@@ -94,10 +94,10 @@ function createTransaction(client: QueryClient, scope: TenantScope): InputClaimT
       await assertInputClaimOwnerFence(client, scope, input, input.lease)
       // Reconfirm before any AgentInput row lock, in the existing Session -> Turn transaction.
       const graphScope = coverage?.binding.scope
-      const proof = coverage && graphScope?.sessionId === input.sessionId && graphScope.turnId === input.turnId
-        && coverage.observed.stepId === input.stepId && await confirmAnalystCoverage(client, scope.userId, coverage) ? coverage : undefined
+      const groups = coverage && graphScope?.sessionId === input.sessionId && graphScope.turnId === input.turnId
+        && coverage.observed.stepId === input.stepId ? await confirmAnalystCoverage(client, scope.userId, coverage) : undefined
       const finish = (claimed: ClaimedInputs): ClaimedInputs => {
-        if (proof) recordConfirmedAnalystCoverage(claimed, proof)
+        if (coverage && groups) recordConfirmedAnalystCoverage(claimed, coverage, groups)
         return claimed
       }
       const existing = await client.query<InputRow>(inputSql(), [input.sessionId, input.turnId, scope.userId, input.stepId, [...input.checkpoint.consumedInputIds]])
