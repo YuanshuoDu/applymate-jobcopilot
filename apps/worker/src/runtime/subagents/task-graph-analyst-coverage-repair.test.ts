@@ -7,7 +7,7 @@ import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-v
 import { checkTaskGraphTerminalVerification } from "../turns/turn-execution-completion-gate.js"
 import { createCanonicalTurnCoordination } from "../canonical-turn-coordination.js"
 import { StepContextBuilder } from "../context/step-context-builder.js"
-import type { InputClaimStore, StoredAgentInput } from "../context/input-claim-store.js"
+import { createPgInputClaimStore, type InputClaimStore, type StepCheckpoint, type StoredAgentInput } from "../context/input-claim-store.js"
 import { buildModelRequest } from "../turns/turn-engine-messages.js"
 import type { TurnLease } from "../turns/lease.js"
 import { prepareTaskGraphFinish } from "./pg-store-lifecycle.js"
@@ -34,6 +34,7 @@ const readScope = { ...scope, turnLeaseOwner: lease.ownerId, turnLeaseVersion: l
 const graphItemId = taskGraphItemId(scope.rootTaskId)
 const a = "ca00000000000000000000001", b = "cb00000000000000000000001", shared = "cc00000000000000000000001"
 const basePlanStep = "initial-plan-step", repairPlanStep = "repair-plan-step"
+const objectiveStartInputId = "objective-start-follow-up"
 const finding = (jobId: string, score = 8): Finding => ({ jobId, score })
 
 function storedNode(key: string, templateId: "scout" | "analyst", verification: unknown, dependsOn: string[], repairOf?: Row) {
@@ -113,7 +114,8 @@ async function makeFixture(overlap = false) {
     budgetSnapshot: { subagentPolicy: { maxAttempts: 2, maxConcurrency: 4, maxDepth: 4, maxFanOut: 2 } } }
   const changes = { laterInput: undefined as { status: "accepted" | "consumed"; sequence: bigint } | undefined,
     priorCursor: "3", ownerMismatch: false, intentPresent: true, turnInputDigest: "b".repeat(64),
-    originalPlanIdentity: "plan-event-1", priorConsumedIds: [] as string[], repairConsumedIds: [] as string[] }
+    originalPlanIdentity: "plan-event-1", priorConsumedIds: [] as string[], repairConsumedIds: [] as string[],
+    objectiveInput: undefined as StoredAgentInput | undefined, objectiveAcceptance: "objective-start-accepted-event" }
   const rows = (items: Row[]) => ({ rows: items, rowCount: items.length })
   const empty = rows([])
   const client = { release: vi.fn(), query: vi.fn(async (sql: string, values: readonly unknown[] = []) => {
@@ -162,10 +164,22 @@ async function makeFixture(overlap = false) {
         selected.some(selector => selector.key === node.key && selector.taskId === node.taskId))).map(plan => ({ ...plan,
         id: plan.causationId === basePlanStep ? changes.originalPlanIdentity : plan.id,
         inputCursor: plan.causationId === basePlanStep ? changes.priorCursor : "3",
+        stepOrdinal: plan.causationId === basePlanStep ? 0 : 1,
         consumedInputIds: plan.causationId === basePlanStep ? changes.priorConsumedIds : changes.repairConsumedIds,
         newerInput: changes.laterInput !== undefined && (changes.laterInput.status === "accepted"
           || changes.laterInput.sequence > BigInt(plan.causationId === basePlanStep ? changes.priorCursor : "3")),
         turnInputDigest: changes.turnInputDigest })))
+    }
+    if (sql.includes('AS "rootInputId"')) {
+      expect(values.slice(1, 7)).toEqual([scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, "3",
+        JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)])
+      const input = changes.objectiveInput
+      if (!input || input.id !== values[0] || input.userId !== scope.userId || input.targetTurnId !== scope.turnId
+        || input.sessionId !== scope.sessionId || input.delivery !== "follow_up" || input.status !== "consumed"
+        || !input.consumedAt || input.consumedByStepId !== basePlanStep
+        || input.acceptedSequence < 1n || input.acceptedSequence > BigInt(String(values[5])) || !changes.objectiveAcceptance) return empty
+      return rows([{ rootInputId: input.id, originStepId: input.consumedByStepId, acceptedSequence: input.acceptedSequence.toString(),
+        acceptedEventId: changes.objectiveAcceptance, clientMessageId: input.clientMessageId, acceptedClientMessageId: input.clientMessageId }])
     }
     if (sql.startsWith("WITH current_candidates AS MATERIALIZED")) {
       const current = new Set(values[0] as string[])
@@ -302,7 +316,78 @@ function storedResult(result: unknown) {
     taskGraphRepairReceipt?: { evidenceDigest: string; criterionIds: string[] } }
 }
 
+async function objectiveStartPlanCheckpoints(): Promise<readonly [StepCheckpoint, StepCheckpoint, StoredAgentInput]> {
+  const now = new Date(1)
+  let input: StoredAgentInput = { ...scope, id: objectiveStartInputId, targetTurnId: scope.turnId, clientMessageId: "objective-start",
+    delivery: "follow_up", status: "accepted", content: [{ type: "text", text: "Verify both Scout groups" }],
+    acceptedSequence: 3n, consumedByStepId: null, consumedAt: null, createdAt: now }
+  const checkpoints = new Map<string, StepCheckpoint>([[basePlanStep, { inputThroughSequence: 0n, consumedInputIds: [] }]])
+  const client = { release: () => undefined, async query(sql: string, values: readonly unknown[] = []) {
+    const rows = (items: readonly unknown[]) => ({ rows: items, rowCount: items.length })
+    if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) || sql.startsWith("SELECT set_config")) return rows([])
+    if (sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")) return rows([{ id: scope.sessionId }])
+    if (sql.startsWith('SELECT turn."id"') && sql.includes("FOR UPDATE")) return rows([{ id: scope.turnId }])
+    if (sql.startsWith('SELECT "inputThroughSequence", "consumedInputIds"')) return rows([checkpoints.get(String(values[0]))])
+    if (sql.startsWith("WITH candidates AS")) {
+      if (values[6] !== input.id || input.status !== "accepted") return rows([])
+      input = { ...input, status: "consumed", consumedByStepId: String(values[4]), consumedAt: now }
+      return rows([input])
+    }
+    if (sql.startsWith('UPDATE "agent_steps"')) {
+      checkpoints.set(String(values[2]), { inputThroughSequence: BigInt(String(values[0])), consumedInputIds: JSON.parse(String(values[1])) as string[] })
+      return { rows: [], rowCount: 1 }
+    }
+    if (sql.includes('FROM "agent_inputs"') && sql.includes('FOR SHARE')) return rows(values[3] === input.id ? [input] : [])
+    if (sql.includes('FROM "agent_inputs"') && sql.includes('FOR UPDATE')) return rows([])
+    throw new Error("Unexpected Objective start checkpoint query")
+  } }
+  const store = createPgInputClaimStore({ connect: async () => client } as unknown as Pick<pg.Pool, "connect">, scope)
+  const builder = new StepContextBuilder(store)
+  const request = { ...scope, scope, taskId: scope.rootTaskId, now,
+    snapshot: { system: [], profile: [], toolObservations: [], businessRefs: [], steerHistory: [] } }
+  await builder.build({ ...request, stepId: basePlanStep, rootInputId: input.id })
+  const initial = checkpoints.get(basePlanStep)!
+  // A new Root Step carries the cursor from the previous Step while recording its own consumed input IDs.
+  checkpoints.set(repairPlanStep, { inputThroughSequence: initial.inputThroughSequence, consumedInputIds: [] })
+  await builder.build({ ...request, stepId: repairPlanStep })
+  return [initial, checkpoints.get(repairPlanStep)!, input]
+}
+
 describe("canonical Analyst coverage repair finish and readback", () => {
+  it("uses the same owned Objective-start follow-up across the first plan and later repair Step", async () => {
+    const [initial, repair, objectiveInput] = await objectiveStartPlanCheckpoints()
+    expect(initial).toEqual({ inputThroughSequence: 3n, consumedInputIds: [objectiveStartInputId] })
+    expect(repair).toEqual({ inputThroughSequence: 3n, consumedInputIds: [] })
+    const fixture = await makeFixture()
+    fixture.changes.objectiveInput = objectiveInput
+    fixture.changes.priorConsumedIds = [...initial.consumedInputIds]
+    fixture.changes.repairConsumedIds = [...repair.consumedInputIds]
+    const outcome = await fixture.finish([finding(b)])
+    expect(outcome.status).toBe("completed")
+    fixture.persist(outcome)
+    expect((await fixture.gate()).ok).toBe(true)
+    fixture.changes.laterInput = { status: "consumed", sequence: 10n }
+    const historical = await loadTaskGraph(fixture.client, scope)
+    expect(historical.state?.unavailableResultNodeKeys).toEqual(new Set(["analysis", "repair"]))
+    fixture.changes.objectiveAcceptance = "unmatched-accepted-event"
+    expect((await fixture.gate()).ok).toBe(false)
+  })
+
+  it.each(["wrong input at the same cursor", "missing acceptance", "wrong Step", "later steer"] as const)(
+    "does not grant inherited follow-up authority with %s", async defect => {
+      const [initial, repair, objectiveInput] = await objectiveStartPlanCheckpoints()
+      const { changes, finish } = await makeFixture()
+      changes.objectiveInput = defect === "wrong Step" ? { ...objectiveInput, consumedByStepId: "another-step" } : objectiveInput
+      changes.priorConsumedIds = defect === "wrong input at the same cursor" ? ["another-input"] : [...initial.consumedInputIds]
+      changes.repairConsumedIds = [...repair.consumedInputIds]
+      if (defect === "missing acceptance") changes.objectiveAcceptance = ""
+      if (defect === "later steer") changes.laterInput = { status: "accepted", sequence: 10n }
+      const outcome = await finish([finding(b)])
+      expect(outcome.status).toBe("failed")
+      expect(storedResult(outcome.result).taskGraphRepairReceipt).toBeUndefined()
+    },
+  )
+
   it("uses only the repair's B receipts, then independently binds the original A and the delta at final readback", async () => {
     const fixture = await makeFixture()
     const originalBefore = structuredClone(fixture.tasks.get(fixture.originalId))
