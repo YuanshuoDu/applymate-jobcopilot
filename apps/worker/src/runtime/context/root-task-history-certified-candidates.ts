@@ -93,7 +93,7 @@ async function readCrossSession(client: pg.PoolClient, input: RootTaskHistoryFen
     accepted.add(key)
     if (explicitConsentVersion === undefined
       || await terminalHistorySourcePreservesLocationScope(client, source, candidate.terminalSequence, row.input)) candidates.push(candidate)
-    if (accepted.size === ACCEPTED_LIMIT) break
+    if (candidates.length === ACCEPTED_LIMIT) break
   }
   const cross = { certificate, candidates }
   if (explicitConsentVersion !== undefined) return window.cursor && accepted.size < ACCEPTED_LIMIT ? undefined : cross

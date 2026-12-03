@@ -143,6 +143,7 @@ type SourceLocation = {
 
 type Options = {
   sourceLocation?: SourceLocation
+  unprovedSourceTurns?: ReadonlySet<string>
   explicit?: boolean
   explicitSourceInput?: typeof explicitInput
   graphProjection?: (turnId: string) => LoadedRootTaskHistoryGraphProjection
@@ -316,10 +317,11 @@ function fixture(options: Options = {}) {
       const source = tuples.find(value => value.turnId === args[2])!
       expect(args.slice(0, 8)).toEqual([source.sessionId, source.userId, source.turnId, source.rootTaskId,
         source.terminalEventId, source.witnessEventId, source.xid8, "9007199254740993"])
+      if (options.unprovedSourceTurns?.has(source.turnId)) return reply([])
       const location = options.sourceLocation
-      if (location?.tuple.turnId === source.turnId) return reply(location.omitOwnedTerminal ? [] : [location.mark])
-      return reply([{ userId: source.userId, sessionId: source.sessionId, turnId: source.turnId, rootTaskId: source.rootTaskId,
-        expected: null, stepId: null, toolCallId: null }])
+      const mark = location?.tuple.turnId === source.turnId ? location.mark : { userId: source.userId, sessionId: source.sessionId,
+        turnId: source.turnId, rootTaskId: source.rootTaskId, expected: null, stepId: null, toolCallId: null }
+      return reply(location?.tuple.turnId === source.turnId && location.omitOwnedTerminal ? [] : [{ ...mark, locationSteers: [] }])
     }
     if (sql.includes('AS "planningSequence"')) trace.push("source-location-issuance")
     const sourceLocationRows = options.sourceLocation?.read(sql, args)
@@ -1337,6 +1339,20 @@ it("keeps a completed Dublin answer out of a new broad Objective and its accepte
   const reopened = reopenedHistory(db, opts)
   expect((await reopened.build("certified-explicit")).canonicalJson).toBe(cold.canonicalJson)
   expect(reopened.trace).toEqual(["same-session", "local-graph"])
+})
+
+it("continues within the certified raw window when the first 64 sources do not prove their original scope", async () => {
+  const tuples = Array.from({ length: 129 }, (_, index) => tuple(index, { sessionId: `older-${index}` }))
+  const match = tuples[64]!, beyondWindow = tuples[128]!
+  const unprovedSourceTurns = new Set(tuples.filter(value => value !== match && value !== beyondWindow).map(value => value.turnId))
+  const db = mixedHistory({ explicitSourceInput: wideObjectiveInput, tuples, unprovedSourceTurns,
+    graphProjection: turnId => turnId === match.turnId ? verifiedPriorGraph(false) : historyGraph([{ templateId: "scout", status: "failed" }]),
+  })
+  const cold = await db.build("certified-explicit")
+  expect(objectiveEvents(db)[0]?.payload).toMatchObject({ outcomes: [{ sourceTurnId: match.turnId }] })
+  expect(db.trace.filter(entry => entry === "terminal-location-proof")).toHaveLength(128)
+  expect(mocks.graph.mock.calls.filter(([, scope]) => scope.sessionId !== currentSession).map(([, scope]) => scope.turnId)).toEqual([match.turnId])
+  expect((await planFromRealBuilder(cold, true)).plannedContract.criteria).toEqual([currentFinding, historicalEvidenceCount])
 })
 
 it("retains the old scope when the issued Question closed unanswered and replays its existing snapshot", async () => {

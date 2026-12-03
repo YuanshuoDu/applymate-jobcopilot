@@ -1,7 +1,9 @@
-import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
+import { formatObjectiveLocationSteerMessage, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE,
+  OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import { describe, expect, it, vi } from "vitest"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT } from "../subagents/task-graph-analyst-location-binding.js"
+import { readTaskGraphConfirmedLocationSteerAtSequence } from "../subagents/task-graph-confirmed-location-steer.js"
 import { OBJECTIVE_ANALYST_LOCATION_PURPOSE } from "../turns/turn-question-contract.js"
 import { appendQuestionPauseEvents } from "../turns/turn-question-store-events.js"
 import { questionId, questionItemId, type TurnQuestionQueryClient } from "../turns/turn-question-store-guards.js"
@@ -23,15 +25,51 @@ const openMark = { ...owner, attemptCount: 1, expected: true, stepId: oldAskStep
 const noMark = { ...owner, expected: null, stepId: null, toolCallId: null }
 type Row = Record<string, unknown>
 
+function acceptedSteer(locations: string[], inputSequence = 10, eventSequence = 20) {
+  const inputId = `input-${inputSequence}`, acceptedEventId = `accepted-${inputSequence}`, stepId = `step-${inputSequence}`
+  const parts = [{ type: "text", text: formatObjectiveLocationSteerMessage(locations) }]
+  const event: Row = { id: `scope-${inputSequence}`, ...owner, taskId: owner.rootTaskId, sequence: String(eventSequence),
+    type: OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, actor: "user", correlationId: owner.turnId, causationId: acceptedEventId,
+    itemId: null, payload: { schemaVersion: OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, acceptedInputSequence: inputSequence, locations },
+    turnRootTaskId: owner.rootTaskId, turnUserId: owner.userId, sessionUserId: owner.userId,
+    turnSource: "user", turnExecutionMode: "canonical_task_graph" }
+  const input: Row = { inputId, inputSessionId: owner.sessionId, inputTurnId: owner.turnId, inputUserId: owner.userId, clientMessageId: "client",
+    delivery: "steer", status: "consumed", inputContent: parts, acceptedSequence: String(inputSequence), consumedByStepId: stepId,
+    consumedAt: new Date(20), cancelledAt: null, acceptedEventId, acceptedSessionId: owner.sessionId, acceptedTurnId: owner.turnId,
+    acceptedEventSequence: String(inputSequence),
+    acceptedType: "input.accepted", acceptedActor: "user", acceptedTaskId: null, acceptedCorrelationId: owner.turnId, acceptedCausationId: null,
+    acceptedItemId: "item", acceptedPayload: { clientMessageId: "client", delivery: "steer", disposition: "steered", inputId, source: "user" },
+    acceptedItemJoinedId: "item", acceptedItemSessionId: owner.sessionId, acceptedItemTurnId: owner.turnId, acceptedItemType: "user_message",
+    acceptedItemTaskId: null, acceptedItemStepId: null, acceptedItemStatus: "completed", acceptedItemPhase: "commentary", acceptedItemRevision: 0,
+    acceptedItemContent: { clientMessageId: "client", disposition: "steered", parts, source: "user" } }
+  const step = { stepId, ...owner, taskId: owner.rootTaskId, ordinal: 3, attempt: 1, status: "completed", inputThroughSequence: String(inputSequence),
+    consumedInputIds: [inputId], turnRootTaskId: owner.rootTaskId, turnUserId: owner.userId, sessionUserId: owner.userId }
+  const marker = { sequence: String(eventSequence), inputSequence: String(inputSequence) }
+  return { event, input, step, marker }
+}
+
 function fixture() {
-  const state = { marks: [noMark] as Row[], items: [] as Row[], pauseEvents: [] as Row[], waitEvents: [] as Row[] }
+  const state = { marks: [noMark] as Row[], items: [] as Row[], pauseEvents: [] as Row[], waitEvents: [] as Row[],
+    steers: [] as ReturnType<typeof acceptedSteer>[], cutoff: "24" as string | null }
   let sequence = 10
   const query = vi.fn(async (sql: string, values: readonly unknown[]) => {
     if (sql.startsWith("WITH owned_terminal AS")) {
-      expect(values).toEqual([owner.sessionId, owner.userId, owner.turnId, owner.rootTaskId, source.terminalEventId,
+      expect(values.slice(0, 12)).toEqual([owner.sessionId, owner.userId, owner.turnId, owner.rootTaskId, source.terminalEventId,
         source.witnessEventId, source.xid8, terminalSequence.toString(), OBJECTIVE_ANALYST_LOCATION_PURPOSE,
         "agent.plan.objective_location_question", OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT, 9])
-      return { rows: state.marks }
+      return { rows: state.marks.map(mark => ({ ...mark, terminalInputThroughSequence: state.cutoff,
+        locationSteers: state.steers.map(steer => steer.marker) })) }
+    }
+    if (sql.includes('AS "turnSource"')) {
+      expect(values.slice(0, 4)).toEqual([owner.sessionId, owner.turnId, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, owner.userId])
+      return { rows: state.steers.filter(steer => steer.marker.inputSequence === values[4]).map(steer => steer.event) }
+    }
+    if (sql.includes('event."causationId" = $4')) return { rows: [] }
+    if (sql.includes('FROM "agent_events" AS accepted_event')) {
+      return { rows: state.steers.filter(steer => steer.event.causationId === values[0]).map(steer => steer.input) }
+    }
+    if (sql.includes('FROM "agent_steps" AS step')) {
+      return { rows: state.steers.filter(steer => steer.step.stepId === values[0]).map(steer => steer.step) }
     }
     if (sql.startsWith('SELECT "id", "stepId", "taskId"')) {
       expect(values.slice(0, 7)).toEqual([owner.sessionId, owner.turnId, itemId, oldAskStep, toolCallId, waitId, owner.rootTaskId])
@@ -90,13 +128,56 @@ describe("terminal Objective source location evidence", () => {
     expect(f.query).toHaveBeenCalledOnce()
   })
 
-  it("avoids a new source query when the starter has no native multiple-choice location", async () => {
+  it("accepts scope without location steers even if the starter has zero or one location", async () => {
     const f = fixture()
     await expect(f.read({ goal })).resolves.toBe(true)
     await expect(f.read({ ...turnInput, verificationRequirements: requirements(["Dublin"]) })).resolves.toBe(true)
     await expect(f.read({ ...turnInput, verificationRequirements: { schemaVersion: "invalid" } })).resolves.toBe(false)
-    expect(f.query).not.toHaveBeenCalled()
   })
+
+  it("excludes a genuine consumed Dublin steer with no native Question or binding", async () => {
+    const f = fixture()
+    f.state.steers = [acceptedSteer(["dublin"])]
+    await expect(readTaskGraphConfirmedLocationSteerAtSequence(f.client, owner, 24n, 10n))
+      .resolves.toMatchObject({ kind: "confirmed", locations: ["dublin"] })
+    await expect(f.read()).resolves.toBe(false)
+  })
+
+  it("retains a provably identical accepted steer without borrowing authority from a native Question", async () => {
+    const f = fixture()
+    f.state.steers = [acceptedSteer(["berlin", "dublin"])]
+    await expect(f.read()).resolves.toBe(true)
+    expect(f.query.mock.calls[0]?.[1].at(-1)).toBe(OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE)
+    expect(f.query).toHaveBeenCalledTimes(5)
+  })
+
+  it("excludes a new location restriction if the starter never carried location criteria", async () => {
+    const f = fixture()
+    f.state.steers = [acceptedSteer(["dublin"])]
+    await expect(f.read({ goal })).resolves.toBe(false)
+  })
+
+  it("excludes the source even if the most recent steer restores the original locations", async () => {
+    const f = fixture()
+    f.state.steers = [acceptedSteer(["dublin"]), acceptedSteer(["berlin", "dublin"], 21, 22)]
+    await expect(f.read()).resolves.toBe(false)
+  })
+
+  it.each(["late steer", "missing terminal Step", "past terminal checkpoint", "foreign input", "pending steer", "ambiguous receipt", "too many steers"])(
+    "excludes an insufficiently proved source with %s", async damage => {
+      const f = fixture()
+      const a = acceptedSteer(["berlin", "dublin"])
+      f.state.steers = [a]
+      if (damage === "late steer") a.marker.sequence = terminalSequence.toString()
+      if (damage === "missing terminal Step") f.state.cutoff = null
+      if (damage === "past terminal checkpoint") f.state.cutoff = "8"
+      if (damage === "foreign input") a.input.inputUserId = "other-owner"
+      if (damage === "pending steer") a.input.status = "queued"
+      if (damage === "ambiguous receipt") f.state.steers.push(a)
+      if (damage === "too many steers") f.state.steers = Array.from({ length: 9 }, (_, i) => acceptedSteer(["berlin", "dublin"], i + 1, i + 13))
+      await expect(f.read()).resolves.toBe(false)
+    },
+  )
 
   it.each([
     ["no exact terminal", []],

@@ -1,6 +1,8 @@
 import type pg from "pg"
 import { isDeepStrictEqual } from "node:util"
+import { OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE } from "@jobcopilot/agent-protocol"
 import { OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT } from "../subagents/task-graph-analyst-location-binding.js"
+import { readTaskGraphConfirmedLocationSteerAtSequence } from "../subagents/task-graph-confirmed-location-steer.js"
 import { steeringReconciliationId, steeringReconciliationSequence } from "../subagents/steering-reconciliation-contract.js"
 import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, TurnQuestionStoreError } from "../turns/turn-question-contract.js"
 import { readObjectiveLocationQuestionProof } from "../turns/turn-question-objective-location-choice.js"
@@ -10,7 +12,7 @@ import type { RootTaskHistoryEligibleSourceTuple } from "./root-task-history-eli
 import { resolveRootTaskVerificationRequirements } from "./root-task-objective.js"
 
 const LOCATION_ISSUANCE = "agent.plan.objective_location_question"
-const MAX_NATIVE_WAITS = 8
+const MAX_SCOPE_MARKS = 8
 const ANSWER_EVENTS = ["question.answered", "turn.wakeup", "turn.resumed"]
 type Client = Pick<pg.PoolClient, "query">
 type Source = RootTaskHistoryEligibleSourceTuple
@@ -19,7 +21,13 @@ type Row = Record<string, unknown>
 
 async function readTerminalMarks(client: Client, source: Source, terminalSequence: bigint): Promise<readonly Row[]> {
   const result = await client.query<Row>(`WITH owned_terminal AS (
-    SELECT turn."userId", turn."sessionId", turn."id" AS "turnId", root."id" AS "rootTaskId", root."attemptCount"
+    SELECT turn."userId", turn."sessionId", turn."id" AS "turnId", root."id" AS "rootTaskId", root."attemptCount",
+      terminal_step."inputThroughSequence" AS "terminalInputThroughSequence",
+      to_jsonb(ARRAY(
+        SELECT jsonb_build_object('sequence', event."sequence"::text, 'inputSequence', event."payload"->>'acceptedInputSequence')
+        FROM "agent_events" AS event WHERE event."sessionId" = $1 AND event."turnId" = $3 AND event."type" = $13
+        ORDER BY event."sequence" LIMIT $12
+      )) AS "locationSteers"
     FROM "agent_turns" AS turn
     JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = $2
       AND session."status" NOT IN ('aborted', 'archived')
@@ -29,6 +37,9 @@ async function readTerminalMarks(client: Client, source: Source, terminalSequenc
     JOIN "agent_events" AS receipt ON receipt."id" = turn."terminalEventId" AND receipt."taskId" = root."id"
       AND receipt."sessionId" = turn."sessionId" AND receipt."turnId" = turn."id"
       AND receipt."type" = 'turn.' || turn."status" AND receipt."actor" = 'orchestrator'
+    LEFT JOIN "agent_steps" AS terminal_step ON receipt."type" = 'turn.completed' AND terminal_step."id" = receipt."correlationId"
+      AND terminal_step."sessionId" = $1 AND terminal_step."turnId" = $3 AND terminal_step."taskId" = $4
+      AND terminal_step."status" = 'completed' AND terminal_step."attempt" = root."attemptCount"
     WHERE turn."sessionId" = $1 AND turn."userId" = $2 AND turn."id" = $3 AND root."id" = $4
       AND turn."status" IN ('completed', 'failed', 'interrupted') AND receipt."id" = $5
       AND turn."terminalWitnessEventId" = $6 AND turn."terminalWitnessXid8" = $7::xid8 AND receipt."sequence" = $8::bigint
@@ -61,7 +72,7 @@ async function readTerminalMarks(client: Client, source: Source, terminalSequenc
   ) AS candidate ON TRUE`, [
     source.sessionId, source.userId, source.turnId, source.rootTaskId, source.terminalEventId, source.witnessEventId,
     source.xid8, terminalSequence.toString(), OBJECTIVE_ANALYST_LOCATION_PURPOSE, LOCATION_ISSUANCE,
-    OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT, MAX_NATIVE_WAITS + 1,
+    OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT, MAX_SCOPE_MARKS + 1, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE,
   ])
   return result.rows
 }
@@ -145,21 +156,49 @@ async function issuedWithoutAnswer(client: Client, source: Source, wait: Wait, a
   const call = await completedQuestionResult(client, { ...source, taskId: source.rootTaskId }, wait.stepId, wait.toolCallId)
   const receipt = await readObjectiveLocationQuestionProof(client, source, wait, call, projection)
   return receipt?.receipt.rootAttemptCount === attempt && closed && receipt.selectedLocation === null
-    && receipt.receipt.confirmedLocationSteerSequence === null && !await hasWaitEvents(client, source, wait, ANSWER_EVENTS)
+    && !await hasWaitEvents(client, source, wait, ANSWER_EVENTS)
+}
+
+async function steersPreserveStarterScope(client: Client, source: Source, terminal: Row, terminalSequence: bigint,
+  starterLocations: readonly string[] | undefined): Promise<boolean> {
+  const marks = terminal.locationSteers
+  if (!Array.isArray(marks) || marks.length > MAX_SCOPE_MARKS) return false
+  if (!marks.length) return true
+  const cutoff = steeringReconciliationSequence(terminal.terminalInputThroughSequence)
+  if (!starterLocations || cutoff === null || cutoff >= terminalSequence) return false
+
+  const { userId, sessionId, turnId, rootTaskId } = source
+  const owner = { userId, sessionId, turnId, rootTaskId }
+  const seen = new Set<bigint>()
+  let previous = 0n
+  for (const mark of marks) {
+    if (!mark || typeof mark !== "object" || Array.isArray(mark)) return false
+    const eventSequence = steeringReconciliationSequence(mark.sequence)
+    const inputSequence = steeringReconciliationSequence(mark.inputSequence)
+    if (eventSequence === null || eventSequence <= previous || eventSequence >= terminalSequence
+      || inputSequence === null || inputSequence >= eventSequence || inputSequence > cutoff || seen.has(inputSequence)) return false
+    previous = eventSequence
+    seen.add(inputSequence)
+    const steer = await readTaskGraphConfirmedLocationSteerAtSequence(client, owner, cutoff, inputSequence)
+    if (steer.kind !== "confirmed" || !isDeepStrictEqual(steer.locations, starterLocations)) return false
+  }
+  return true
 }
 
 /** The certified key describes the starter scope. Admit only sources proved to have kept it. */
 export async function terminalHistorySourcePreservesLocationScope(client: Client, source: Source, terminalSequence: bigint,
   turnInput: unknown): Promise<boolean> {
   const requirements = resolveRootTaskVerificationRequirements(turnInput)
-  if (requirements.status !== "valid") return requirements.status === "absent"
-  // The native issuance requires a typed location criterion with at least two allowed choices.
-  if (!requirements.requirements.some(item => item.kind === "candidate_location_in" && item.locations.length >= 2)) return true
+  if (requirements.status === "invalid") return false
+  const locations = requirements.status === "valid" ? requirements.requirements.filter(item => item.kind === "candidate_location_in") : []
   const rows = await readTerminalMarks(client, source, terminalSequence)
-  if (!rows.length || rows.length > MAX_NATIVE_WAITS || new Set(rows.map(row => row.stepId)).size !== rows.length
+  const [terminal] = rows
+  if (!terminal || rows.length > MAX_SCOPE_MARKS || new Set(rows.map(row => row.stepId)).size !== rows.length
     || rows.some(row => row.userId !== source.userId || row.sessionId !== source.sessionId || row.turnId !== source.turnId
       || row.rootTaskId !== source.rootTaskId)) return false
-  if (rows.length === 1 && rows[0]?.expected === null) return rows[0].stepId === null && rows[0].toolCallId === null
+  if (!await steersPreserveStarterScope(client, source, terminal, terminalSequence,
+    locations.length === 1 ? locations[0]?.locations : undefined)) return false
+  if (rows.length === 1 && terminal.expected === null) return terminal.stepId === null && terminal.toolCallId === null
   for (const mark of rows) {
     const { stepId, toolCallId, attemptCount } = mark
     if (mark.expected !== true || mark.late !== false || !steeringReconciliationId(stepId) || !steeringReconciliationId(toolCallId)
