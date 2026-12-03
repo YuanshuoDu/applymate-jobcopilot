@@ -5,11 +5,12 @@ import { dispatchPendingTurnOutbox } from "./recovery-scanner-delivery.js"
 import { ensureQueuedTurnDispatches } from "./recovery-scanner-queue-repair.js"
 import { attachTurnDispatchStateProbe, turnJobId, type TurnDispatchQueue } from "./recovery-scanner-common.js"
 
-type DispatchState = { id: string; attemptCount: number; publishedAt: string | null; payload: unknown }
+type DispatchState = { id: string; idempotencyKey: string; aggregateId: string; attemptCount: number; publishedAt: string | null; payload: unknown }
 type ReservedPrivateRow = { idempotencyKey: string; topic: string }
 
 function fixture(initial: DispatchState | null = {
-  id: "dispatch_1", attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00", payload: {},
+  id: "dispatch_1", idempotencyKey: "turn-dispatch:turn_1", aggregateId: "session_1",
+  attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00", payload: {},
 }, turn: { source?: string; executionMode?: string | null } = {}, privateRows: ReservedPrivateRow[] = []) {
   const state: { dispatch: DispatchState | null; privateRows: ReservedPrivateRow[] } = { dispatch: initial, privateRows }
   const client = {
@@ -17,7 +18,7 @@ function fixture(initial: DispatchState | null = {
       if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"') && sql.includes('FROM "agent_outbox" AS dispatch')) {
         const dispatch = state.dispatch
         return dispatch && dispatch.publishedAt === null
-          ? { rows: [{ ...dispatch, aggregateId: "session_1" }], rowCount: 1 }
+          ? { rows: [{ ...dispatch }], rowCount: 1 }
           : { rows: [], rowCount: 0 }
       }
       if (sql.includes('SELECT dispatch."id" FROM "agent_outbox" AS dispatch')) {
@@ -47,7 +48,8 @@ function fixture(initial: DispatchState | null = {
         const reserved = ["reviewed-fill-terminal-only:turn_1", "reviewed-fill-terminal-only-recovery:turn_1"]
         if (state.privateRows.some(row => reserved.includes(row.idempotencyKey))) return { rows: [], rowCount: 0 }
         if (!state.dispatch) {
-          state.dispatch = { id: String(params?.[0]), attemptCount: 0, publishedAt: null, payload: params?.[4] }
+          state.dispatch = { id: String(params?.[0]), idempotencyKey: String(params?.[3]), aggregateId: "session_1",
+            attemptCount: 0, publishedAt: null, payload: params?.[4] }
           return { rows: [], rowCount: 1 }
         }
         return { rows: [], rowCount: 0 }
@@ -68,11 +70,14 @@ function fixture(initial: DispatchState | null = {
         }
         return { rows: [], rowCount: 0 }
       }
-      if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP') && sql.includes('WHERE "id" = $1 AND "publishedAt" IS NULL')) {
+      if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP') && sql.includes('RETURNING "id"')) {
         const dispatch = state.dispatch
-        if (dispatch && dispatch.id === params?.[0] && dispatch.publishedAt === null) {
+        const matches = dispatch && dispatch.id === params?.[0] && dispatch.aggregateId === params?.[1]
+          && dispatch.idempotencyKey === params?.[3] && dispatch.attemptCount === params?.[4]
+          && JSON.stringify(dispatch.payload) === params?.[5] && dispatch.publishedAt === null
+        if (matches && dispatch) {
           state.dispatch = { ...dispatch, attemptCount: dispatch.attemptCount + 1, publishedAt: "2026-09-24 01:01:00.000000+00" }
-          return { rows: [], rowCount: 1 }
+          return { rows: [{ id: dispatch.id }], rowCount: 1 }
         }
         return { rows: [], rowCount: 0 }
       }
