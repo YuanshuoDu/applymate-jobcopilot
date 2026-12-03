@@ -92,18 +92,31 @@ function readHistoryPage<Row extends HistoryRow>(value: unknown, scope: HistoryS
   const entries = value[scope.collection]
   const cursor = readNextCursor(value.page, scope)
   if (!Array.isArray(entries) || entries.length > PAGE_LIMIT || cursor === undefined) return null
-  if (cursor && (cursor.time < requested.time || seenCursorIds.has(cursor.id))) return null
+  if (cursor && (compareHistoryPosition(cursor, requested) <= 0 || seenCursorIds.has(cursor.id))) return null
 
   const byId = new Map<string, HistoryRow>()
+  const orderedRows: HistoryRow[] = []
   for (const row of entries) {
     if (!isHistoryRow(row, scope)) return null
+    orderedRows.push(row)
     const duplicate = byId.get(row.id)
     if (duplicate && JSON.stringify(duplicate) !== JSON.stringify(row)) return null
     byId.set(row.id, row)
   }
+  if (cursor === null && orderedRows.length > 0 && !orderedRows.some(row => followsHistoryPosition(row, requested))) return null
   const tail = entries.at(-1)
   if (cursor && (!isHistoryRow(tail, scope) || cursor.id !== tail.id || cursor.createdAt !== tail.createdAt)) return null
   return { rows: [...byId.values()] as Row[], cursor }
+}
+
+function compareHistoryPosition(left: Pick<Cursor, 'time' | 'id'>, right: Pick<Cursor, 'time' | 'id'>): number {
+  if (left.time !== right.time) return left.time < right.time ? -1 : 1
+  return left.id < right.id ? -1 : left.id > right.id ? 1 : 0
+}
+
+function followsHistoryPosition(row: HistoryRow, position: Cursor): boolean {
+  const time = isoTime(row.createdAt)
+  return time !== null && compareHistoryPosition({ id: row.id, time }, position) > 0
 }
 
 function isHistoryRow(value: unknown, scope: HistoryScope): value is HistoryRow {

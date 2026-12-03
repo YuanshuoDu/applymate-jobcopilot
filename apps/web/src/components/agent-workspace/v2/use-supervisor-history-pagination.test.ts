@@ -12,20 +12,27 @@ function turn(id: string) {
     activeStepId: null, finalItemId: null, updatedAt: createdAt, completedAt: createdAt }
 }
 
-type Turn = ReturnType<typeof turn>
-type FirstPage = { hasMore: boolean; nextCursor: string | null }
-type ObservedHistory = ReturnType<typeof useSupervisorHistoryPagination<Turn>>
+function task(id: string) {
+  return { id, sessionId, createdAt, role: 'writer', taskType: 'cover_letter_draft', hasResult: true, status: 'completed', goal: id }
+}
 
-function cursor(row: Turn, owner = row.sessionId) {
-  return Buffer.from(JSON.stringify({ collection: 'turns', sessionId: owner, id: row.id, createdAt: row.createdAt })).toString('base64url')
+type Turn = ReturnType<typeof turn>
+type Task = ReturnType<typeof task>
+type HistoryCollection = 'turns' | 'tasks'
+type HistoryRow = Turn | Task
+type FirstPage = { hasMore: boolean; nextCursor: string | null }
+type ObservedHistory = ReturnType<typeof useSupervisorHistoryPagination<HistoryRow>>
+
+function cursor(row: HistoryRow, owner = row.sessionId, collection: HistoryCollection = 'turns') {
+  return Buffer.from(JSON.stringify({ collection, sessionId: owner, id: row.id, createdAt: row.createdAt })).toString('base64url')
 }
 
 let root: Root | undefined
 
-function mountHistory() {
+function mountHistory(collection: HistoryCollection, firstRow: HistoryRow) {
   let observed: ObservedHistory | undefined
-  function Probe({ row, page }: { row: Turn; page: FirstPage }) {
-    observed = useSupervisorHistoryPagination(sessionId, 'turns', [row], page)
+  function Probe({ row, page }: { row: HistoryRow; page: FirstPage }) {
+    observed = useSupervisorHistoryPagination(sessionId, collection, [row], page)
     return null
   }
   // The actual React root owns state and layout effects. The probe renders no DOM nodes.
@@ -37,7 +44,7 @@ function mountHistory() {
   const mountedRoot = createRoot(container as unknown as HTMLElement)
   root = mountedRoot
   return {
-    render: async (row: Turn, nextCursor = cursor(row)) => {
+    render: async (row: HistoryRow = firstRow, nextCursor = cursor(row, row.sessionId, collection)) => {
       await act(async () => { mountedRoot.render(createElement(Probe, { row, page: { hasMore: true, nextCursor } })) })
     },
     current: () => {
@@ -47,8 +54,8 @@ function mountHistory() {
   }
 }
 
-function returnedPage(turns: readonly Turn[], nextCursor: string | null) {
-  return Response.json({ turns, page: { hasMore: nextCursor !== null, nextCursor } })
+function returnedPage(collection: HistoryCollection, rows: readonly HistoryRow[], nextCursor: string | null) {
+  return Response.json({ [collection]: rows, page: { hasMore: nextCursor !== null, nextCursor } })
 }
 
 function requestedCursors(calls: ReadonlyArray<Parameters<typeof fetch>>) {
@@ -68,11 +75,11 @@ describe('useSupervisorHistoryPagination', () => {
   it('keeps the previous cursor after a loop and only advances on a valid retry', async () => {
     const first = turn('turn-1'), second = turn('turn-2'), third = turn('turn-3')
     const get = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(returnedPage([second], cursor(second)))
-      .mockResolvedValueOnce(returnedPage([third, first], cursor(first)))
-      .mockResolvedValueOnce(returnedPage([first, second, third], null))
+      .mockResolvedValueOnce(returnedPage('turns', [second], cursor(second)))
+      .mockResolvedValueOnce(returnedPage('turns', [third, first], cursor(first)))
+      .mockResolvedValueOnce(returnedPage('turns', [first, second, third], null))
     vi.stubGlobal('fetch', get)
-    const history = mountHistory()
+    const history = mountHistory('turns', first)
     await history.render(first)
     await act(async () => { await history.current().loadMore() })
     expect(history.current().rows).toEqual([first, second])
@@ -85,14 +92,64 @@ describe('useSupervisorHistoryPagination', () => {
     expect(requestedCursors(get.mock.calls)).toEqual([cursor(first), cursor(second), cursor(second)])
   })
 
+  it.each(['turns', 'tasks'] as const)('rejects replay-only terminal pages and retries with same-time rows for %s', async collection => {
+    const makeRow = (id: string) => collection === 'turns' ? turn(id) : task(id)
+    const boundary = makeRow(`${collection}-m`), replay = makeRow(`${collection}-a`), fresh = makeRow(`${collection}-z`)
+    const staleBoundary = { ...boundary, goal: 'stale duplicate' }
+    const get = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(returnedPage(collection, [replay], null))
+      .mockResolvedValueOnce(returnedPage(collection, [staleBoundary, fresh], null))
+    vi.stubGlobal('fetch', get)
+    const history = mountHistory(collection, boundary)
+    await history.render()
+
+    await act(async () => { await history.current().loadMore() })
+    expect(history.current()).toMatchObject({ rows: [boundary], hasMore: true, failed: true })
+    await act(async () => { await history.current().loadMore() })
+    expect(history.current()).toMatchObject({ rows: [boundary, fresh], hasMore: false, failed: false })
+    expect(requestedCursors(get.mock.calls)).toEqual([
+      cursor(boundary, sessionId, collection), cursor(boundary, sessionId, collection),
+    ])
+  })
+
+  it.each(['turns', 'tasks'] as const)('keeps an empty terminal page valid for %s', async collection => {
+    const first = collection === 'turns' ? turn(`${collection}-m`) : task(`${collection}-m`)
+    const get = vi.fn<typeof fetch>().mockResolvedValueOnce(returnedPage(collection, [], null))
+    vi.stubGlobal('fetch', get)
+    const history = mountHistory(collection, first)
+    await history.render()
+    await act(async () => { await history.current().loadMore() })
+
+    expect(history.current()).toMatchObject({ rows: [first], hasMore: false, failed: false })
+  })
+
+  it.each(['turns', 'tasks'] as const)('requires strict same-time cursor progress for %s', async collection => {
+    const makeRow = (id: string) => collection === 'turns' ? turn(id) : task(id)
+    const boundary = makeRow(`${collection}-m`), behind = makeRow(`${collection}-a`), ahead = makeRow(`${collection}-z`)
+    const get = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(returnedPage(collection, [behind], cursor(behind, sessionId, collection)))
+      .mockResolvedValueOnce(returnedPage(collection, [ahead], cursor(ahead, sessionId, collection)))
+    vi.stubGlobal('fetch', get)
+    const history = mountHistory(collection, boundary)
+    await history.render()
+
+    await act(async () => { await history.current().loadMore() })
+    expect(history.current()).toMatchObject({ rows: [boundary], hasMore: true, failed: true })
+    await act(async () => { await history.current().loadMore() })
+    expect(history.current()).toMatchObject({ rows: [boundary, ahead], hasMore: true, failed: false })
+    expect(requestedCursors(get.mock.calls)).toEqual([
+      cursor(boundary, sessionId, collection), cursor(boundary, sessionId, collection),
+    ])
+  })
+
   it('classifies invalid scopes and conflicting rows as failed pages without replacing trusted rows', async () => {
     const first = turn('turn-1'), second = turn('turn-2'), conflict = { ...second, goal: 'conflicting goal' }
     const get = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(returnedPage([second], cursor(second, 'different-session')))
-      .mockResolvedValueOnce(returnedPage([second, conflict], null))
-      .mockResolvedValueOnce(returnedPage([{ ...first, goal: 'replayed stale goal' }, second, { ...second }], null))
+      .mockResolvedValueOnce(returnedPage('turns', [second], cursor(second, 'different-session')))
+      .mockResolvedValueOnce(returnedPage('turns', [second, conflict], null))
+      .mockResolvedValueOnce(returnedPage('turns', [{ ...first, goal: 'replayed stale goal' }, second, { ...second }], null))
     vi.stubGlobal('fetch', get)
-    const history = mountHistory()
+    const history = mountHistory('turns', first)
     await history.render(first, cursor(first, 'different-session'))
     await act(async () => { await history.current().loadMore() })
     expect(get).not.toHaveBeenCalled()
@@ -111,9 +168,9 @@ describe('useSupervisorHistoryPagination', () => {
     const first = turn('turn-1'), replacement = turn('turn-2'), late = turn('late-turn')
     let finish!: (response: Response) => void
     const get = vi.fn<typeof fetch>().mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-      .mockResolvedValueOnce(returnedPage([replacement], null))
+      .mockResolvedValueOnce(returnedPage('turns', [replacement], null))
     vi.stubGlobal('fetch', get)
-    const history = mountHistory()
+    const history = mountHistory('turns', first)
     await history.render(first)
     let request: Promise<void> | undefined
     await act(async () => {
@@ -128,7 +185,7 @@ describe('useSupervisorHistoryPagination', () => {
     expect(signal?.aborted).toBe(true)
     await history.render(first)
     await act(async () => {
-      finish(returnedPage([late], null))
+      finish(returnedPage('turns', [late], null))
       await request
     })
     expect(history.current()).toMatchObject({ rows: [first], hasMore: true, failed: false, loading: false })
