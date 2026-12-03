@@ -91,11 +91,13 @@ describe("readSelectedJobBatchReviewedArtifactWithClient", () => {
     expect(await readSelectedJobBatchReviewedArtifactWithClient(state.client, { ...scope, slotId: "slot-4" })).toBeNull()
   })
 
-  it("accepts the full command-side client message ID range and rejects overlong values", async () => {
+  it("accepts the public batch command ID boundary and rejects spaces or overlong values", async () => {
     const state = fixture()
-    state.row.input.clientMessageId = `batch / ${"x".repeat(248)}`
+    state.row.input.clientMessageId = `batch/${"x".repeat(122)}`
     expect(await readSelectedJobBatchReviewedArtifactWithClient(state.client, scope)).not.toBeNull()
     state.row.input.clientMessageId += "x"
+    expect(await readSelectedJobBatchReviewedArtifactWithClient(state.client, scope)).toBeNull()
+    state.row.input.clientMessageId = "batch / 1"
     expect(await readSelectedJobBatchReviewedArtifactWithClient(state.client, scope)).toBeNull()
   })
 

@@ -28,7 +28,7 @@ const SHA = /^sha256:[a-f0-9]{64}$/
 const ID = /^[^\s\u0000-\u001f\u007f]{1,256}$/
 const GOAL = "Prepare draft materials for the selected Jobs from the verified shortlist. Do not submit applications."
 
-/** Caller holds the tenant transaction and the selected Job's source-material fence. */
+/** Read only: callers hold the tenant transaction, user source-material fence, and exact owner Session/Turn locks. */
 export async function readSelectedJobBatchReviewedArtifactWithClient(
   client: Client, scope: SelectedJobBatchReviewedArtifactScope,
 ): Promise<SelectedJobBatchReviewedProof | null> {
@@ -188,7 +188,7 @@ function validScope(value: unknown): value is SelectedJobBatchReviewedArtifactSc
     && SELECTED_JOB_BATCH_SLOT_IDS.some(slot => slot === row.slotId)
 }
 function id(value: unknown): value is string { return typeof value === "string" && ID.test(value) }
-function boundedMessageId(value: unknown): value is string { return typeof value === "string" && value.length > 0 && value.length <= 256 }
+function boundedMessageId(value: unknown): value is string { return typeof value === "string" && /^[!-~]{1,128}$/.test(value) }
 function toolId(value: unknown): value is string { return typeof value === "string" && value.length <= 256 && value.trim().length > 0 }
 function keys(row: Record<string, unknown>, expected: string): boolean { return Object.keys(row).sort().join(",") === expected }
 function record(value: unknown): Record<string, unknown> | null {
