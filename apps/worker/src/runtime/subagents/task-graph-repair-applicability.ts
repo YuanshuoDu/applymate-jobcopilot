@@ -7,10 +7,15 @@ import type { TaskGraphCurrentNode, TaskGraphCurrentState } from "./task-graph-c
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
 import type { TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import type { TaskGraphRootSourceIntent } from "./task-graph-source-intent-context.js"
+import {
+  parseTaskGraphResultPage, parseTaskGraphResultPageRequest, parseTaskGraphResultPageV1,
+  TASK_GRAPH_RESULT_PAGE_SCHEMA,
+} from "./task-graph-result-page-contract.js"
 
-type RepairInputBoundary = Readonly<{ scope: GraphIdentityScope; revision: number; inputThroughSequenceByTaskId: ReadonlyMap<string, bigint> }>
+type RepairInputBoundary = Readonly<{ scope: GraphIdentityScope; revision: number; inputThroughSequenceByTaskId: ReadonlyMap<string, bigint>; nodeKeyByTaskId: ReadonlyMap<string, string> }>
 type GraphObservation = Readonly<Record<string, unknown> & { nodes: readonly TaskGraphCurrentNode[]; sourceIntent?: readonly TaskGraphRootSourceIntent[] }>
-const unavailableByCurrentNodes = new WeakMap<TaskGraphCurrentState["nodes"], ReadonlySet<string>>()
+type ResultApplicability = Readonly<{ taskIds: ReadonlySet<string>; nodeKeys: ReadonlySet<string> }>
+const unavailableByCurrentNodes = new WeakMap<TaskGraphCurrentState["nodes"], ResultApplicability>()
 const repairInputBoundaries = new WeakMap<object, RepairInputBoundary>()
 const refreshedWaitProjections = new WeakSet<ContextSeedBlock>()
 
@@ -36,14 +41,17 @@ export function unavailableTaskGraphResultIds(graph: LoadedGraph): ReadonlySet<s
 /** Carries transaction-derived exclusions alongside the display projection without adding model fields. */
 export function attachTaskGraphResultApplicability(nodes: TaskGraphCurrentState["nodes"], graph: LoadedGraph): void {
   const unavailable = unavailableTaskGraphResultIds(graph)
-  if (unavailable?.size) unavailableByCurrentNodes.set(nodes, unavailable)
+  const unavailableNodeKeys = new Set(graph.snapshot?.nodes.filter(node => graph.state?.unavailableResultNodeKeys?.has(node.key)
+    && nodes.some(current => current.key === node.key && current.taskId === node.taskId)).map(node => node.key) ?? [])
+  if (unavailable?.size || unavailableNodeKeys.size) unavailableByCurrentNodes.set(nodes, { taskIds: unavailable ?? new Set(), nodeKeys: unavailableNodeKeys })
   const active = graph.currentAnalystRepairInputs
   if (!graph.item || !active) return
   const inputThroughSequenceByTaskId = new Map(nodes.flatMap(({ key, taskId }) => {
     const sequence = active.inputThroughSequenceByNodeKey.get(key)
     return sequence === undefined ? [] : [[taskId, sequence] as const]
   }))
-  if (inputThroughSequenceByTaskId.size) repairInputBoundaries.set(nodes, { scope: active.scope, revision: graph.item.revision, inputThroughSequenceByTaskId })
+  const nodeKeyByTaskId = new Map(nodes.flatMap(({ key, taskId }) => inputThroughSequenceByTaskId.has(taskId) ? [[taskId, key] as const] : []))
+  if (inputThroughSequenceByTaskId.size) repairInputBoundaries.set(nodes, { scope: active.scope, revision: graph.item.revision, inputThroughSequenceByTaskId, nodeKeyByTaskId })
 }
 
 export function carryTaskGraphRepairInputBoundary(nodes: TaskGraphCurrentState["nodes"], content: GraphObservation): void {
@@ -73,12 +81,15 @@ export function omitUnavailableTaskGraphWaitResults(output: RepositoryJsonValue,
   return { ...publicOutcome, tasks }
 }
 
-export function projectCurrentTaskGraphWaitObservations(
+export function projectCurrentTaskGraphObservations(
   observations: readonly ContextSeedBlock[], nodes: TaskGraphCurrentState["nodes"],
 ): readonly ContextSeedBlock[] {
   const unavailable = unavailableByCurrentNodes.get(nodes)
-  if (!unavailable?.size) return observations
-  return observations.map(item => projectWaitObservation(item, unavailable))
+  if (!unavailable || (!unavailable.taskIds.size && !unavailable.nodeKeys.size)) return observations
+  return observations.flatMap(item => {
+    const projected = projectTaskGraphResultPageObservation(projectWaitObservation(item, unavailable.taskIds), unavailable.nodeKeys)
+    return projected ? [projected] : []
+  })
 }
 
 function projectWaitObservation(item: ContextSeedBlock, unavailable: ReadonlySet<string>): ContextSeedBlock {
@@ -86,6 +97,22 @@ function projectWaitObservation(item: ContextSeedBlock, unavailable: ReadonlySet
   if (content?.toolName !== "agent.wait" || content.status !== "completed" || !content.output) return item
   const output = omitUnavailableTaskGraphWaitResults(content.output, unavailable)
   return output === content.output ? item : { ...item, content: { ...content, output } }
+}
+
+function projectTaskGraphResultPageObservation(item: ContextSeedBlock, unavailableNodeKeys: ReadonlySet<string>): ContextSeedBlock | null {
+  if (!unavailableNodeKeys.size) return item
+  const content = jsonObject(item.content as RepositoryJsonValue)
+  if (content?.toolName !== "agent.list") return item
+  const request = parseTaskGraphResultPageRequest(content.input)
+  if (!request || !unavailableNodeKeys.has(request.nodeKey) || !Object.hasOwn(content, "output") || content.output === null) return item
+  const page = parseTaskGraphResultPage(content.output)
+  if (page?.graphRevision === request.expectedRevision) {
+    if (page.availability === "unavailable") return item
+    return { ...item, content: { ...content, output: { schemaVersion: TASK_GRAPH_RESULT_PAGE_SCHEMA,
+      trust: "untrusted", availability: "unavailable", graphRevision: page.graphRevision, reason: "result_unavailable" } } }
+  }
+  const legacyPage = parseTaskGraphResultPageV1(content.output)
+  return legacyPage?.availability === "unavailable" && legacyPage.graphRevision === request.expectedRevision ? item : null
 }
 
 /** Recheck the refresh's proof cutoff using inputs returned by this Step's existing claim transaction. */
@@ -106,8 +133,15 @@ export function projectClaimedTaskGraphRepairObservations(
     && input.acceptedSequence > latest ? input.acceptedSequence : latest, 0n)
   const unavailable = new Set([...boundary.inputThroughSequenceByTaskId].filter(([, sequence]) => lastClaimedSequence > sequence).map(([id]) => id))
   if (!unavailable.size) return observations
-  return observations.map(item => item === block ? { ...item, content: omitGraphObservationResults(content, unavailable) }
-    : projectWaitObservation(item, unavailable))
+  const unavailableNodeKeys = new Set([...unavailable].flatMap(taskId => {
+    const key = boundary.nodeKeyByTaskId.get(taskId)
+    return key ? [key] : []
+  }))
+  return observations.flatMap(item => {
+    const projected = item === block ? { ...item, content: omitGraphObservationResults(content, unavailable) }
+      : projectTaskGraphResultPageObservation(projectWaitObservation(item, unavailable), unavailableNodeKeys)
+    return projected ? [projected] : []
+  })
 }
 
 function omitGraphObservationResults(content: GraphObservation, unavailable: ReadonlySet<string>): GraphObservation {
