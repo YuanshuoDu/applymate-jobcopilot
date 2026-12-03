@@ -142,6 +142,29 @@ function exactProjection(content: Row, expected: ReturnType<typeof options>): bo
   } catch { return false }
 }
 
+/** Corroborates a lost issuance without creating an accepted location or a replacement receipt. */
+export async function readMissingObjectiveLocationIssuance(client: TurnQuestionQueryClient, owner: TurnQuestionPlanningReadOwner,
+  plan: TurnQuestionPlanningReceipt, call: CompletedQuestionResult, content: Row) {
+  if (!exactWait(owner, plan, call) || plan.sessionId !== owner.sessionId || plan.turnId !== owner.turnId
+    || plan.rootTaskId !== owner.rootTaskId || content.waitKind !== "question" || content.questionId !== plan.waitId
+    || content.toolCallId !== plan.toolCallId || content.stage !== "user_input" || content.answerAvailable !== true) return null
+  const matching = await client.query(`SELECT "id" FROM "agent_events" WHERE "sessionId" = $1 AND (
+    "idempotencyKey" = $3 OR ("turnId" = $2 AND ("type" = $4 OR "payload"->>'schemaVersion' = $5)
+      AND ("payload"->>'waitId' = $6 OR "payload"->>'questionItemId' = $7
+        OR "payload"->>'stepId' = $8 OR "payload"->>'toolCallId' = $9))) LIMIT 1`,
+  [owner.sessionId, owner.turnId, eventKey(owner.turnId, plan.waitId), EVENT_TYPE, SCHEMA_VERSION,
+    plan.waitId, plan.questionItemId, plan.stepId, plan.toolCallId])
+  if (matching.rows.length !== 0) return null
+  const authority = await readAuthority(client, owner, plan, call)
+  if (!authority) return null
+  const steer = await readTaskGraphConfirmedLocationSteer(client, owner, authority.inputThroughSequence)
+  const expected = buildReceipt(owner, plan, call, authority, steer)
+  return expected && exactProjection(content, options(expected))
+    ? { rootAttemptCount: expected.rootAttemptCount, objectiveScopeDigest: expected.objectiveScopeDigest,
+      criterionId: expected.criterionId, graphRevision: plan.graphRevisionAtAsk }
+    : null
+}
+
 /** Verify issuance against the caller's exact durable call/result and Question item. Answer consumption is a separate proof. */
 export async function readObjectiveLocationQuestionProof(client: TurnQuestionQueryClient, owner: TurnQuestionPlanningReadOwner,
   wait: TurnQuestionPlanningWaitRef, call: CompletedQuestionResult, content: Row) {

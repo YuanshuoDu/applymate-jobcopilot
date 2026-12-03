@@ -71,14 +71,19 @@ export async function recoverCanonicalTurnQuestionContext(input: {
   toolItems: readonly Record<string, unknown>[]
   snapshot: StepContextSnapshot
   priorHistory: readonly PriorHistoryEntry[]
+  locationRenewalLease?: Pick<TurnLease, "ownerId" | "leaseVersion">
 }): Promise<StepContextSnapshot> {
   const recovered = await recoverAnsweredQuestionContext(input.client, {
     lease: input.lease, rootTaskId: input.rootTaskId, steps: input.steps, toolItems: input.toolItems,
     existingHistory: historyForQuestionRecovery(input.snapshot.steerHistory), maxQuestions: 64,
+    locationRenewalLease: input.locationRenewalLease,
   })
   const reconciled = reconcileRecoveredQuestionHistory(input.snapshot.steerHistory, recovered.history)
+  const unverified = recovered.unverifiedLocationQuestionItemId
+  const acceptableHistory = unverified ? reconciled.historyToAppend.filter(entry => entry.id !== `agent-question:${unverified}:question`
+    && entry.id !== `agent-question:${unverified}:answer`) : reconciled.historyToAppend
   return mergeCanonicalTurnQuestionContext({
     snapshot: { ...input.snapshot, steerHistory: reconciled.snapshotHistory }, priorHistory: input.priorHistory,
-    recovered: { ...recovered, history: reconciled.historyToAppend },
+    recovered: { ...recovered, history: acceptableHistory },
   })
 }
