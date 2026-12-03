@@ -13,9 +13,13 @@ export function resolveRepairContinuationFinalItemId(rootResult: unknown, receip
   terminalEventId: unknown): string {
   const result = object(rootResult), receipt = receipts[0], payload = object(receipt?.payload)
   const finalItemId = result?.finalItemId
+  const receiptId = receipt?.id
+  const locatorMatches = terminalEventId === null || terminalEventId === undefined
+    || (typeof terminalEventId === "string" && !!terminalEventId.trim() && terminalEventId === receiptId)
   if (result?.status !== "completed" || typeof finalItemId !== "string" || !finalItemId.trim()
-    || typeof terminalEventId !== "string" || !terminalEventId.trim() || receipts.length !== 1
-    || receipt?.id !== terminalEventId || receipt.type !== "turn.completed" || receipt.itemId !== finalItemId
+    || typeof receiptId !== "string" || !receiptId.trim() || !locatorMatches || receipts.length !== 1
+    || receipt?.sessionId !== scope.sessionId || receipt?.turnId !== scope.turnId || receipt?.taskId !== scope.rootTaskId
+    || receipt.type !== "turn.completed" || receipt.itemId !== finalItemId
     || receipt.actor !== "orchestrator" || payload?.turnId !== scope.turnId || payload.taskId !== scope.rootTaskId
     || payload.finalItemId !== finalItemId || (scope.finalItemId !== undefined && scope.finalItemId !== finalItemId)) {
     throw new Error("Coverage witness lost the exact durable final item receipt")
@@ -44,7 +48,7 @@ export async function readRepairContinuationFinalReceipt(client: Pick<PoolClient
     throw new Error("Coverage witness has no completed owned Root")
   }
   const { rows: receipts } = await client.query<Row>(
-    `SELECT "id", "type", "itemId", "actor", "payload" FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2
+    `SELECT "id", "sessionId", "turnId", "taskId", "type", "itemId", "actor", "payload" FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2
        AND "taskId" = $3 AND "type" = 'turn.completed' ORDER BY "sequence" LIMIT 2`,
     [sessionId, turnId, rootTaskId])
   const finalItemId = resolveRepairContinuationFinalItemId(turn.rootResult, receipts, scope, turn.terminalEventId)
