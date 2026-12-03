@@ -34,17 +34,18 @@ type RepairReadinessFixtureOptions = {
   downstreamStatus?: 'waiting' | 'queued' | 'completed'
   receipt?: 'exact' | 'foreign'
   extra?: 'blocker' | 'transitive_blocker' | 'unknown' | 'pending' | 'duplicate_repair'
-  graphKind?: 'typed' | 'legacy' | 'foreign_repair' | 'partial_repair' | 'location'
+  graphKind?: 'typed' | 'legacy' | 'foreign_repair' | 'partial_repair' | 'multi_check_repair' | 'location'
 }
 
 function repairReadinessFixture({
   repairStatus = 'queued', downstreamStatus = 'waiting', receipt, extra, graphKind = 'typed',
 }: RepairReadinessFixtureOptions = {}) {
   const location = graphKind === 'location'
+  const extraCriterion = { id: 'evidence-count', check: { kind: 'evidence_count_gte', minimum: 1 } }
   const criteria = location
     ? [{ id: 'candidate-location', check: { kind: 'candidate_location_in', locations: ['dublin'] } }]
-    : [{ id: 'candidate-count', check: { kind: 'candidate_count_gte', minimum: 2 } }]
-  const extraCriterion = { id: 'evidence-count', check: { kind: 'evidence_count_gte', minimum: 1 } }
+    : [{ id: 'candidate-count', check: { kind: 'candidate_count_gte', minimum: 2 } },
+      ...(graphKind === 'multi_check_repair' ? [extraCriterion] : [])]
   const verification = { schemaVersion: location ? 'agent-harness.v2.task-graph-verification.v2' : 'agent-harness.v2.task-graph-verification.v1',
     role: 'scout', criteria }
   const scout = {
@@ -142,6 +143,7 @@ describe('TaskGraphPlanPanel', () => {
     expect(downstreamReadiness(beforeReadback)).toBe('Blocked by a dependency')
     expect(downstreamReadiness(replay)).toBe('Waiting for repair')
     for (const html of [fresh, replay]) {
+      expect(html).toContain('data-task-graph-repair-attention="true"')
       expect(html).toContain('Verification: Failed')
       expect(html).toContain('Find candidate jobs — Failed')
       expect(html).not.toMatch(/PRIVATE_REPAIR_FIXTURE_RESULT|candidate-count|failed-scout-task|taskGraphRepairReceipt/)
@@ -188,6 +190,7 @@ describe('TaskGraphPlanPanel', () => {
     expect(fixture.ledger.verificationSummary?.nodes[2]).toEqual({ status: 'unavailable' })
     const html = renderRepairReadiness(fixture)
     expect(downstreamReadiness(html)).toBe('Blocked by a dependency · Repair verification evidence unavailable')
+    expect(html).toContain('data-task-graph-repair-attention="true"')
     expect(html).toContain('Find candidate jobs — Failed')
   })
 
@@ -209,6 +212,53 @@ describe('TaskGraphPlanPanel', () => {
     expect(downstreamReadiness(renderRepairReadiness(blocked))).toBe('Blocked by a dependency')
     const completed = repairReadinessFixture({ ...scenario, downstreamStatus: 'completed' })
     expect(downstreamReadiness(renderRepairReadiness(completed))).toBe('Finished')
+  })
+
+  it('clears only the completed repair hint when restoring the owner ledger', () => {
+    const fixture = repairReadinessFixture({
+      repairStatus: 'completed', receipt: 'exact', downstreamStatus: 'queued', graphKind: 'partial_repair',
+    })
+    expect(fixture.ledger.verificationSummary?.nodes[0]).toMatchObject({ status: 'failed', failedCount: 2 })
+    expect(fixture.ledger.verificationSummary?.nodes[2]).toMatchObject({ status: 'passed', passedCount: 1 })
+
+    const html = renderRepairReadiness(fixture, JSON.parse(JSON.stringify(fixture.ledger)))
+    expect(html).toContain('Repair attempt for Find candidate jobs')
+    expect(html).toContain('Verification: Passed')
+    expect(html).toContain('Verification: Failed')
+    expect(html).toContain('At least this many evidence items: 1')
+    expect(html).not.toContain('data-task-graph-repair-attention')
+    expect(downstreamReadiness(html)).toBe('Blocked by a dependency')
+  })
+
+  it('keeps restored attention for a partial or mismatched summary for the selected repair', () => {
+    const fixture = repairReadinessFixture({ repairStatus: 'completed', receipt: 'exact', graphKind: 'multi_check_repair' })
+    const summary = fixture.ledger.verificationSummary
+    const proof = summary?.nodes[2]
+    if (!summary || proof?.status !== 'passed') throw new Error('Expected the owner projection to verify the repair')
+    expect(proof.checks).toHaveLength(2)
+
+    const partial = { ...proof, checks: proof.checks.slice(0, 1), totalCount: 1, passedCount: 1 }
+    const mismatched = { ...proof, checks: [{ kind: 'candidate_count_gte', minimum: 3, status: 'passed' }, ...proof.checks.slice(1)] }
+    for (const candidate of [partial, mismatched]) {
+      const ledger = { ...fixture.ledger, verificationSummary: { ...summary,
+        nodes: summary.nodes.map((node, index) => index === 2 ? candidate : node) } }
+      const html = renderRepairReadiness(fixture, ledger)
+      expect(html).toContain('data-task-graph-repair-attention="true"')
+      expect(downstreamReadiness(html)).toBe('Blocked by a dependency · Repair verification evidence unavailable')
+    }
+  })
+
+  it('ignores a prior revision’s passing repair and shows attention from the current owner read', () => {
+    const current = repairReadinessFixture({ repairStatus: 'running' })
+    const previous = repairReadinessFixture({ repairStatus: 'completed', receipt: 'exact' }).ledger
+    const revision = current.ledger.identity.revision - 1
+    const stale = { ...previous, identity: { ...previous.identity, revision }, projection: { ...previous.projection, revision } }
+    const fallback = renderRepairReadiness(current, stale)
+    expect(fallback).not.toContain('Verification: Passed')
+    expect(downstreamReadiness(fallback)).toBe('Blocked by a dependency')
+    const html = renderRepairReadiness(current)
+    expect(html).toContain('data-task-graph-repair-attention="true"')
+    expect(downstreamReadiness(html)).toBe('Waiting for repair')
   })
 
   it('enables preparation only for the exact current verified shortlist and a supplied command', () => {

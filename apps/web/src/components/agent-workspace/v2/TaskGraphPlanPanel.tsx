@@ -5,7 +5,7 @@ import React, { useMemo, useRef } from 'react'
 import { parseTaskGraphVerificationSummary, type TaskGraphVerificationSummary as TaskGraphVerificationSummaryDto } from '@jobcopilot/agent-protocol'
 import { useI18n, type Lang } from '@/lib/i18n'
 import { projectTaskGraphReadinessLabels, taskGraphPlanLabel, type TaskGraphPlanLabelKey } from '@/lib/task-graph-plan-labels'
-import { parsePlanLedgerWithRepairTargets, projectRepairAttentionSummaries, type PlanLedgerWithRepairTargetGoals } from '@/lib/task-graph-repair-display'
+import { parsePlanLedgerWithRepairTargets, projectRepairAttentionSummaries, repairSummaryProvesChecks, type PlanLedgerWithRepairTargetGoals } from '@/lib/task-graph-repair-display'
 
 import { projectCurrentTaskGraph, projectTaskGraphSuccessCriteria, type TaskGraphEvidencePreview, type TaskGraphPlanStatus } from './task-graph-plan'
 import { selectedTaskGraphIdentity, type TaskGraphIdentity } from './task-graph-plan-query'
@@ -161,6 +161,10 @@ function TaskGraphPlanSection({ plan, successCriteria, verificationSummary, fail
 }) {
   const repairAttention = projectRepairAttentionSummaries(plan, verificationSummary)
   const readinessLabels = projectTaskGraphReadinessLabels(plan, verificationSummary, repairAttention)
+  const visibleRepairAttention = repairAttention.map((attention, index) => {
+    const completed = plan.nodes[index]?.status === 'completed'
+    return completed && repairSummaryProvesChecks(verificationSummary?.nodes[index], attention) ? null : attention
+  })
   const replacementNodeIndexes = new Set(failedBranchReplacement?.successorNodeIndexes ?? [])
   return (
     <section
@@ -183,7 +187,10 @@ function TaskGraphPlanSection({ plan, successCriteria, verificationSummary, fail
               {taskGraphPlanLabel(lang, 'agent.taskGraph.failedBranchReplacement.successor')}
             </span>}
             {node.repairTargetGoal && <div data-task-graph-repair-target="true">{taskGraphPlanLabel(lang, 'agent.taskGraph.repairAttemptFor')} {node.repairTargetGoal}</div>}
-            {repairAttention[index] && <div data-task-graph-repair-attention="true"><strong>{taskGraphPlanLabel(lang, 'agent.taskGraph.repairChecksNeedingAttention')}</strong><TaskGraphVerificationSummary node={repairAttention[index]} lang={lang} /></div>}
+            {visibleRepairAttention[index] && <div data-task-graph-repair-attention="true">
+              <strong>{taskGraphPlanLabel(lang, 'agent.taskGraph.repairChecksNeedingAttention')}</strong>
+              <TaskGraphVerificationSummary node={visibleRepairAttention[index]} lang={lang} />
+            </div>}
             {verificationSummary && <TaskGraphVerificationSummary node={verificationSummary.nodes[index]} lang={lang} />}
             <div>{t('agent.status')}: {node.status ? taskGraphPlanLabel(lang, STATUS_LABELS[node.status]) : taskGraphPlanLabel(lang, 'agent.taskGraph.statusUnavailable')}</div>
             {node.evidencePreview
