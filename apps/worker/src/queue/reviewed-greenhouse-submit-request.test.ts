@@ -111,6 +111,26 @@ describe("reviewed Greenhouse submit request", () => {
     expect(body).toEqual(bytes);
   });
 
+  it("requires the exact approved PDF name, field and bytes in a reviewed multipart request", () => {
+    const bytes = Buffer.from("%PDF-approved\0");
+    const attachment = { fieldName: "job_application[resume]", filename: "resume.pdf" as const, mimeType: "application/pdf" as const, bytes };
+    const reviewed = { ...short, attachment };
+    const exact = multipart(filePart(attachment.fieldName, bytes, attachment.filename), textPart(short.fieldName, short.text));
+    expect(matchesReviewedGreenhouseSubmitRequest(exact, reviewed)).toBe(true);
+    for (const capture of [
+      multipart(textPart(short.fieldName, short.text)),
+      multipart(filePart("other", bytes), textPart(short.fieldName, short.text)),
+      multipart(filePart(attachment.fieldName, bytes, "other.pdf"), textPart(short.fieldName, short.text)),
+      multipart(filePart(attachment.fieldName, Buffer.from("%PDF-changed"), attachment.filename), textPart(short.fieldName, short.text)),
+      multipart(filePart(attachment.fieldName, bytes, attachment.filename), filePart("other", Buffer.from("%PDF-extra")), textPart(short.fieldName, short.text)),
+      multipart(filePart(attachment.fieldName, bytes, attachment.filename), filePart(attachment.fieldName, bytes, attachment.filename), textPart(short.fieldName, short.text)),
+      multipart(part(`Content-Disposition: form-data; name="${attachment.fieldName}"; filename="${attachment.filename}"\r\nContent-Type: text/plain`, bytes), textPart(short.fieldName, short.text)),
+      multipart(filePart(attachment.fieldName, bytes, attachment.filename), textPart(attachment.fieldName, "text"), textPart(short.fieldName, short.text)),
+      urlCapture(new URLSearchParams({ [short.fieldName]: short.text }).toString()),
+    ]) expect(matchesReviewedGreenhouseSubmitRequest(capture, reviewed)).toBe(false);
+    expect(matchesReviewedGreenhouseSubmitRequest(exact, { ...reviewed, attachment: { ...attachment, bytes: Buffer.from("not pdf") } })).toBe(false);
+  });
+
   it("accepts a well-formed quoted boundary and an optional final CRLF", () => {
     const all = multipart(textPart(short.fieldName, short.text));
     const body = all.body!.subarray(0, -2);

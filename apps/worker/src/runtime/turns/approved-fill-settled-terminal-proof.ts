@@ -6,6 +6,7 @@ import { acquireSourceMaterialFence } from "../../db/source-material-fence.js"
 import { readReviewedApplicationSubmitMaterial, readReviewedApplicationSubmitSelection } from "../../db/reviewed-application-submit-material.js"
 import { ApplicationSubmitFenceError, lockApplicationSubmitFence,
   matchesExactApplicationSubmitTerminalProof, type ApplicationSubmitIdentity } from "../../queue/application-submit-fence.js"
+import { readCompletedReviewedFillFiller, readSettledApprovedFillDependencyPark } from "../../queue/settled-approved-fill-dependency-park.js"
 import { ApprovalStoreError } from "../approval/types.js"
 import type { TurnLease } from "./lease.js"
 type Row = Record<string, unknown>
@@ -125,7 +126,7 @@ async function readLockedScope(client: PoolClient, input: Input, identity: Appli
     || turn.leaseOwnerId !== lease.ownerId || Number(turn.leaseVersion) !== lease.leaseVersion || turn.notStopped !== true || turn.notPaused !== true
     || !sameDate(turn.leaseStartedAt, lease.leaseStartedAt) || !sameDate(turn.leaseExpiresAt, lease.leaseExpiresAt)
     || !future(turn.leaseExpiresAt, checkedAt)) return null
-  const roots = await client.query<Row>(`SELECT root."id", root."status", root."leaseOwner", root."attemptCount", root."leaseExpiresAt",
+  const roots = await client.query<Row>(`SELECT root."id", root."status", root."leaseOwner", root."attemptCount", root."leaseExpiresAt", root."result",
       root."interruptRequestedAt", root."completedAt", root."closedAt", root."nextAttemptAt", root."failureReason"
     FROM "sub_agent_tasks" AS root JOIN "agent_turns" AS turn ON turn."id"=root."turnId" AND turn."sessionId"=root."sessionId"
     WHERE root."id"=$1 AND root."sessionId"=$2 AND root."turnId"=$3 AND root."rootTaskId"=$1 AND root."parentTaskId" IS NULL
@@ -134,16 +135,15 @@ async function readLockedScope(client: PoolClient, input: Input, identity: Appli
   const root = roots.rows[0]
   if (roots.rows.length !== 1 || !root || root.id !== rootTaskId || Number(root.attemptCount) !== 1
     || root.interruptRequestedAt != null || root.completedAt != null || root.closedAt != null || root.nextAttemptAt != null || root.failureReason != null) return null
-  if (parked ? root.status !== "waiting_for_user" || root.leaseOwner !== null || root.leaseExpiresAt !== null
+  if (parked ? !["waiting_for_user", "waiting"].includes(String(root.status)) || root.leaseOwner !== null || root.leaseExpiresAt !== null
     : root.status !== "running" || root.leaseOwner !== lease.ownerId || !sameDate(root.leaseExpiresAt, lease.leaseExpiresAt)) return null
-  const fillers = await client.query<Row>(`SELECT "id", "attemptCount" FROM "sub_agent_tasks"
-    WHERE "sessionId"=$1 AND "turnId"=$2 AND "rootTaskId"=$3 AND "parentTaskId"=$3 AND "role"='application_filler'
-      AND "taskType"='application_fill_for_review' AND "status"='completed' AND "leaseOwner" IS NULL
-      AND "leaseExpiresAt" IS NULL AND "interruptRequestedAt" IS NULL AND "completedAt" IS NOT NULL
-      AND "closedAt" IS NULL AND "nextAttemptAt" IS NULL AND "failureReason" IS NULL LIMIT 2`,
-  [lease.sessionId, lease.turnId, rootTaskId])
-  const filler = fillers.rows[0]
-  if (fillers.rows.length !== 1 || !filler || !validId(filler.id) || !Number.isSafeInteger(filler.attemptCount) || Number(filler.attemptCount) < 1) return null
+  const filler = await readCompletedReviewedFillFiller(client, lease.sessionId, lease.turnId, rootTaskId)
+  if (!filler) return null
+  // The terminal rebind preserves the original Root result, so the running read proves the same dependency again.
+  if (root.status === "waiting" || !parked && object(root.result)?.status === "waiting_for_dependency") {
+    const dependency = await readSettledApprovedFillDependencyPark(client, { ...identity, rootTaskId }, root.result)
+    if (!dependency || dependency.fillerTaskId !== filler.id || dependency.fillerAttemptCount !== filler.attemptCount) return null
+  }
   const rows = await client.query<Row>(`SELECT app."id", app."userId", app."jobId", app."sessionId", app."fillTurnId", app."fillTurnSessionId", app."fillTurnUserId",
       app."workerTaskId", app."status", app."checkpoint", app."completedAt", app."error", app."question",
       job."status" AS "jobStatus", job."workflowState", job."appliedAt", job."url"

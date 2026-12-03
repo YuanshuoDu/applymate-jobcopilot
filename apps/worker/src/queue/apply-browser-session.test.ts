@@ -3,15 +3,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { withCloakContext } from "../cloak/pool.js";
 import { getPool } from "../db/apply-results.js";
 import { readReviewedApplicationSubmitSelection } from "../db/reviewed-application-submit-material.js";
-import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow } from "../flows/greenhouse-flow.js";
+import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow, type ReviewedGreenhouseSubmitForm } from "../flows/greenhouse-flow.js";
+import { readReviewedGreenhouseResume } from "../flows/reviewed-greenhouse-resume.js";
 import { acquireApplicationSubmissionStartFence } from "../runtime/interrupt/application-submission-probe.js";
 import { runApplySubmitStrategy } from "./apply-browser-strategy.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import type { ReviewedSubmissionRelease } from "./application-submission-route-gate.js";
 import type { ReviewedSubmissionReceipt } from "./apply-browser-strategy.js";
 import {
-  isAllowedAtsDestination, prepareReviewedRequestProtection, runApplyBrowserSession, type ProtectReviewedSubmitTransport,
+  isAllowedAtsDestination, runApplyBrowserSession, type ProtectReviewedSubmitTransport,
 } from "./apply-browser-session.js";
+import { prepareReviewedRequestProtection } from "./reviewed-greenhouse-submit-request.js";
 
 vi.mock("../cloak/pool.js", () => ({ withCloakContext: vi.fn() }));
 vi.mock("../cloak/captcha.js", () => ({ detectCaptcha: vi.fn().mockResolvedValue(false) }));
@@ -22,6 +24,7 @@ vi.mock("../runtime/interrupt/application-submission-probe.js", () => ({
   acquireApplicationSubmissionStartFence: vi.fn(), isApplicationSubmissionStopped: vi.fn().mockResolvedValue(false),
 }));
 vi.mock("../flows/greenhouse-flow.js", () => ({ prepareReviewedGreenhouseSubmitForm: vi.fn(), runGreenhouseFlow: vi.fn() }));
+vi.mock("../flows/reviewed-greenhouse-resume.js", () => ({ readReviewedGreenhouseResume: vi.fn() }));
 vi.mock("./unattended-apply-control.js", () => ({ evaluateUnattendedApplyControl: vi.fn().mockResolvedValue({ allowed: true }) }));
 vi.mock("./apply-browser-strategy.js", () => ({ runApplySubmitStrategy: vi.fn(), runApplyBrowserStrategy: vi.fn() }));
 vi.mock("./apply-job-outcomes.js", () => ({ persistApplyJobOutcome: vi.fn().mockResolvedValue(undefined) }));
@@ -42,7 +45,10 @@ describe("application destination guard", () => {
 describe("reviewed private transport handoff", () => {
   const applyUrl = "https://boards.greenhouse.io/acme/jobs/123";
   const form = {
-    intent: { url: "https://boards.greenhouse.io/acme/apply", method: "POST" }, submit: vi.fn(),
+    intent: { url: "https://boards.greenhouse.io/acme/apply", method: "POST" } as const,
+    stageResume: vi.fn<ReviewedGreenhouseSubmitForm["stageResume"]>(),
+    resumeIsCurrent: vi.fn<NonNullable<ReviewedGreenhouseSubmitForm["resumeIsCurrent"]>>(),
+    submit: vi.fn<ReviewedGreenhouseSubmitForm["submit"]>(),
   };
   const field = { fieldName: "job_application[cover_letter_text]", encoding: "application/x-www-form-urlencoded" } as const;
   const text = "Bonjour résumé team.\nThank you. 📝";
@@ -56,8 +62,8 @@ describe("reviewed private transport handoff", () => {
     };
     const context = {
       submissionIdentity: identity,
-      payload: { ...identity, applyUrl, operation: "submit" },
-      taskContext: { applyUrl, persona: {}, jobTitle: "Engineer", jobCompany: "Example" },
+      payload: { ...identity, applyUrl, operation: "submit", resumePath: "unapproved-queued-resume.pdf" },
+      taskContext: { applyUrl, resumeTempPath: "server-generated-approved-resume.pdf", persona: {}, jobTitle: "Engineer", jobCompany: "Example" },
       state: {
         flow: "greenhouse", approvedTurnScope: identity, armedSubmissionIntent: null,
         stopController: new AbortController(), submissionRouteState: { cleanup: null, work: null }, activePageCloseRef: { current: null },
@@ -84,6 +90,9 @@ describe("reviewed private transport handoff", () => {
     vi.mocked(acquireApplicationSubmissionStartFence).mockReset().mockResolvedValue({ state: "ready", release: vi.fn() } as never);
     vi.mocked(readReviewedApplicationSubmitSelection).mockReset().mockResolvedValue({ kind: "selected", sourceTurnId: "source" });
     vi.mocked(prepareReviewedGreenhouseSubmitForm).mockReset().mockResolvedValue(form);
+    vi.mocked(readReviewedGreenhouseResume).mockReset().mockResolvedValue({ filename: "resume.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-approved") });
+    vi.mocked(form.stageResume).mockReset().mockResolvedValue({ fieldName: "job_application[resume]", filename: "resume.pdf", mimeType: "application/pdf", size: 13 });
+    vi.mocked(form.resumeIsCurrent).mockReset().mockResolvedValue(true);
     vi.mocked(runApplySubmitStrategy).mockReset().mockResolvedValue(manual);
     vi.mocked(runGreenhouseFlow).mockReset();
   });
@@ -133,12 +142,18 @@ describe("reviewed private transport handoff", () => {
     const approve = vi.fn().mockResolvedValue(true);
     vi.mocked(runGreenhouseFlow).mockImplementation(async (_page, task, reviewed) => {
       expect(task.persona.coverLetter).not.toBe(text);
+      expect(task.resumePath).toBe("db:reviewed");
       if (!reviewed || !("form" in reviewed)) throw new Error("Missing dedicated reviewed path");
       expect(reviewed.content).toBe(text);
       expect(await reviewed.beforeWrite(form.intent)).toBe(true);
       expect(browser.route).toHaveBeenCalledOnce();
+      expect(form.stageResume).toHaveBeenCalledOnce();
+      expect(browser.route.mock.invocationCallOrder[0]).toBeLessThan(form.stageResume.mock.invocationCallOrder[0]!);
       expect(context.state.armedSubmissionIntent).toBeNull();
-      expect(await reviewed.beforeSubmit(form.intent, field)).toBe(true);
+      expect(await reviewed.beforeSubmit(form.intent, field)).toBe(false);
+      expect(approve).not.toHaveBeenCalled();
+      expect(context.state.armedSubmissionIntent).toBeNull();
+      expect(await reviewed.beforeSubmit(form.intent, { ...field, encoding: "multipart/form-data" })).toBe(true);
       expect(approve).toHaveBeenCalledExactlyOnceWith(form.intent);
       expect(context.state.armedSubmissionIntent).toEqual(form.intent);
       expect(release).not.toHaveBeenCalled();
@@ -155,6 +170,7 @@ describe("reviewed private transport handoff", () => {
       if (context.state.submissionFenceTimer) clearTimeout(context.state.submissionFenceTimer);
     }
     expect(client.query).toHaveBeenCalledWith("BEGIN READ ONLY");
+    expect(readReviewedGreenhouseResume).toHaveBeenCalledExactlyOnceWith("server-generated-approved-resume.pdf");
     expect(client.query).toHaveBeenCalledWith("SELECT set_config($1, $2, true)", ["app.user_id", "owner"]);
     expect(client.query).toHaveBeenLastCalledWith("ROLLBACK");
     expect(client.release).toHaveBeenCalledOnce();
@@ -186,13 +202,18 @@ describe("reviewed private transport handoff", () => {
       if (!reviewed || !("form" in reviewed)) throw new Error("Missing dedicated reviewed path");
       expect(task.persona.coverLetter).not.toBe(text);
       expect(await reviewed.beforeWrite(form.intent)).toBe(true);
-      expect(await reviewed.beforeSubmit(form.intent, field)).toBe(true);
+      const multipartField = { ...field, encoding: "multipart/form-data" as const };
+      expect(await reviewed.beforeSubmit(form.intent, multipartField)).toBe(true);
       expect(approve).toHaveBeenCalledOnce();
-      const requestBody = Buffer.from(new URLSearchParams({ [field.fieldName]: text.replace(/\n/g, "\r\n") }).toString());
+      const boundary = "ReviewedResumeBoundary";
+      const requestBody = Buffer.concat([
+        Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="job_application[resume]"; filename="resume.pdf"\r\nContent-Type: application/pdf\r\n\r\n`),
+        Buffer.from("%PDF-approved"), Buffer.from(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="${field.fieldName}"\r\n\r\n${text.replace(/\n/g, "\r\n")}\r\n--${boundary}--\r\n`),
+      ]);
       const request = {
         frame: () => frame, method: () => "POST", url: () => form.intent.url, isNavigationRequest: () => true,
         redirectedFrom: () => null, headersArray: async () => [
-          { name: "Content-Type", value: field.encoding }, { name: "Content-Length", value: String(requestBody.length) },
+          { name: "Content-Type", value: `multipart/form-data; boundary=${boundary}` }, { name: "Content-Length", value: String(requestBody.length) },
         ], postDataBuffer: () => requestBody,
       } as unknown as Request;
       const route = { request: () => request, abort: vi.fn().mockResolvedValue(undefined), continue: vi.fn(), fallback: vi.fn() } as unknown as Route;

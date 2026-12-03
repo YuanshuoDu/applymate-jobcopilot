@@ -12,6 +12,7 @@ vi.mock("../../db/reviewed-application-submit-material.js", () => ({
 }))
 
 import { ApprovalStoreError } from "../approval/types.js"
+import { reviewedFillDependencyWaitReceipt } from "../../queue/settled-approved-fill-dependency-park.js"
 import { parkedSettledFillProof, readApprovedFillSettledTerminalProof } from "./approved-fill-settled-terminal-proof.js"
 
 const checkedAt = new Date("2026-12-01T12:00:00.000Z")
@@ -72,7 +73,8 @@ const outboxPayload = () => ({ applicationTaskId: ids.applicationTaskId, userId:
 const outbox = () => ({ id: ids.outboxId, topic: "application.submit.dispatch", aggregateId: lease.sessionId,
   idempotencyKey: `application-submit:${dispatchDigest}`, payload: outboxPayload(), publishedAt: times.published, createdAt: times.outbox, attemptCount: 1 })
 
-function fixture(options: { events?: Record<string, unknown>[]; approval?: ReturnType<typeof approval> | null; attempt?: Record<string, unknown>; outbox?: Record<string, unknown>; turn?: Record<string, unknown>; task?: Record<string, unknown>; root?: Record<string, unknown>; failAt?: string } = {}) {
+function fixture(options: { events?: Record<string, unknown>[]; approval?: ReturnType<typeof approval> | null; attempt?: Record<string, unknown>; outbox?: Record<string, unknown>; turn?: Record<string, unknown>; task?: Record<string, unknown>; root?: Record<string, unknown>; failAt?: string;
+  dependency?: { consumed: boolean; fillerAttemptCount: number } } = {}) {
   const calls: string[] = [], order: string[] = [], eventQueries: Array<{ sql: string; params: unknown[] }> = []
   const taskHint = { id: ids.applicationTaskId, userId: lease.userId, jobId: ids.jobId, sessionId: lease.sessionId,
     fillTurnId: lease.turnId, fillTurnSessionId: lease.sessionId, fillTurnUserId: lease.userId }
@@ -102,8 +104,21 @@ function fixture(options: { events?: Record<string, unknown>[]; approval?: Retur
       jobId: ids.jobId, constraintHash: hashes.constraint }] }
     if (sql.includes("WITH wall_clock AS MATERIALIZED")) return { rows: [turn] }
     if (sql.includes("FROM \"sub_agent_tasks\" AS root")) return { rows: [root] }
+    const dependency = options.dependency
+    if (sql.includes('FROM "agent_wait_conditions"')) return { rows: dependency?.consumed ? [
+      { id: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a", userId: lease.userId, sessionId: lease.sessionId, consumedAt: times.decided },
+    ] : [] }
+    if (sql.includes('FROM "sub_agent_tasks" AS filler')) return { rows: [{ id: ids.fillerTaskId, attemptCount: dependency?.fillerAttemptCount,
+      taskType: "application_fill_for_review", status: "completed", completedAt: times.decided, leaseOwner: null, leaseExpiresAt: null,
+      interruptRequestedAt: null, closedAt: null, nextAttemptAt: null, failureReason: null }] }
     if (sql.includes("FROM \"sub_agent_tasks\"")) return { rows: [{ id: ids.fillerTaskId, attemptCount: 2 }] }
     if (sql.includes("FROM \"application_task_events\"")) {
+      if (params?.[1] === "reviewed_fill_dependency_wait_consumed") return { rows: dependency ? [{
+        ...reviewedFillDependencyWaitReceipt({ ...ids, userId: lease.userId, sessionId: lease.sessionId, fillTurnId: lease.turnId },
+          { waitId: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a", stepCount: 2, toolCallCount: 1, fillerTaskId: ids.fillerTaskId,
+            fillerAttemptCount: dependency.fillerAttemptCount, waitStepId: "wait-step", waitToolCallId: "wait-call" }, times.decided),
+        createdAt: times.decided,
+      }] : [] }
       eventQueries.push({ sql, params: params ?? [] })
       const currentEvents = options.events ?? events()
       return { rows: currentEvents.filter(row => {
@@ -135,6 +150,26 @@ describe("approved Fill settled terminal proof", () => {
     await expect(test.read(parkedSettledFillProof)).resolves.toMatchObject({ rootTaskId, terminalEventId: "event-terminal" })
     await expect(fixture().read(parkedSettledFillProof)).resolves.toBeNull()
     await expect(fixture({ root: { ...root, leaseExpiresAt: new Date(1) } }).read(parkedSettledFillProof)).resolves.toBeNull()
+  })
+
+  it("does not use a dependency Root and the submitted result as proof of the dependency closure", async () => {
+    const root = { status: "waiting", leaseOwner: null, leaseExpiresAt: null, result: {
+      status: "waiting_for_dependency", stepCount: 2, toolCallCount: 1, finalItemId: null, waitId: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a",
+    } }
+    const test = fixture({ root })
+    await expect(test.read()).resolves.toBeNull()
+    await expect(test.read(parkedSettledFillProof)).resolves.toBeNull()
+  })
+
+  it("proves the same dependency before and after the original Root rebind", async () => {
+    const result = { status: "waiting_for_dependency", stepCount: 2, toolCallCount: 1, finalItemId: null, waitId: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a" }
+    const dependency = { consumed: true, fillerAttemptCount: 2 }
+    const parked = fixture({ root: { status: "waiting", leaseOwner: null, leaseExpiresAt: null, result }, dependency })
+    await expect(parked.read(parkedSettledFillProof)).resolves.toMatchObject({ fillerTaskId: ids.fillerTaskId, terminalEventId: "event-terminal" })
+    const rebound = fixture({ root: { result }, dependency })
+    await expect(rebound.read()).resolves.toMatchObject({ fillerTaskId: ids.fillerTaskId, terminalEventId: "event-terminal" })
+    await expect(fixture({ root: { result }, dependency: { ...dependency, consumed: false } }).read()).resolves.toBeNull()
+    await expect(fixture({ root: { result }, dependency: { ...dependency, fillerAttemptCount: 1 } }).read()).resolves.toBeNull()
   })
 
   it("returns a frozen exact proof only after queue, consumed scope, material, and local success agree", async () => {

@@ -2,7 +2,7 @@ import type { ElementHandle, JSHandle, Locator, Page } from "playwright-core";
 import type { ApplyTask, HarnessResult } from "../harness/agent-harness.js";
 import { assertSubmissionAuthorized, clickSubmit, fillCustomQuestions, getPersonaValue, tryFill, uploadResume, type SubmitAttempt } from "./helpers.js";
 import { matchesSubmissionRequest, type SubmissionRequestIntent } from "./submission-intent.js";
-
+import { findReviewedGreenhouseResumeInput, reviewedGreenhouseResumeIsCurrent, stageReviewedGreenhouseResume, type ReviewedGreenhouseResumeBinding, type ReviewedGreenhouseResumeFile } from "./reviewed-greenhouse-resume.js";
 /** Field map: try each selector in order, fill from persona if found */
 const PERSONAL_FIELDS = [
   { selectors: ["#first_name", '[name*="first_name"]', '[name*="first"][type="text"]'], key: "firstName" },
@@ -12,32 +12,26 @@ const PERSONAL_FIELDS = [
   { selectors: ['[name*="location"]', '[id*="location"]', '[placeholder*="ity"]'],        key: "location"  },
   { selectors: ['[name*="linkedin"]', '[id*="linkedin"]', '[placeholder*="inkedIn"]'],    key: "linkedinUrl" },
 ];
-
 const RESUME_SELECTORS = [
   "#resume",
   "input[name*='resume' i][type='file']",
   "input[type='file']",
 ];
-
 const COVER_LETTER_SELECTORS = [
   "textarea[name*='cover' i]",
   "textarea[id*='cover' i]",
   "textarea[placeholder*='cover' i]",
 ];
-
 const COVER_LETTER_SELECTOR = COVER_LETTER_SELECTORS.join(", ");
 const COVER_LETTER_LIMIT = 2_000;
 const REVIEWED_FIELD_TIMEOUT = 1_000;
 const SUBMIT_SELECTORS = ['input[type="submit"]', 'button[type="submit"]', ".submit-button", "#submit-app"];
-
 export type ReviewedGreenhouseField = Readonly<{ selector: string; locator: Locator }>;
-
 export type ReviewedGreenhouseCoverLetter = Readonly<{
   content: string;
   signal: AbortSignal;
   onFilled: (field: ReviewedGreenhouseField) => void;
 }>;
-
 export type ReviewedGreenhouseSubmitField = Readonly<{
   fieldName: string;
   encoding: "application/x-www-form-urlencoded" | "multipart/form-data";
@@ -48,10 +42,11 @@ type ReviewedSubmitGuards = Readonly<{
 }>;
 export type ReviewedGreenhouseSubmitForm = Readonly<{
   intent: SubmissionRequestIntent;
+  stageResume(file: ReviewedGreenhouseResumeFile): Promise<ReviewedGreenhouseResumeBinding | null>;
+  resumeIsCurrent(binding?: ReviewedGreenhouseResumeBinding): Promise<boolean>;
   submit(content: string, signal: AbortSignal, guards: ReviewedSubmitGuards): Promise<SubmitAttempt>;
 }>;
 type ApprovedReviewedGreenhouseSubmit = Readonly<{ form: ReviewedGreenhouseSubmitForm; content: string; signal: AbortSignal }> & ReviewedSubmitGuards;
-
 export async function runGreenhouseFlow(
   page: Page,
   task: ApplyTask,
@@ -62,7 +57,6 @@ export async function runGreenhouseFlow(
     console.log("[greenhouse-flow] Dry-run: skipping all fills and submit");
     return { status: "dry-run", turns: 1, durationMs: Date.now() - startedAt, log: [] };
   }
-
   const log: Array<{ field?: string; selector?: string; action: string }> = [];
   const approved = reviewed && "form" in reviewed ? reviewed : undefined;
   if (approved && (task.allowSubmit !== true || approved.signal.aborted)) {
@@ -79,7 +73,6 @@ export async function runGreenhouseFlow(
     reviewed.onFilled(field);
     log.push({ field: "coverLetter", selector: field.selector, action: "fill" });
   }
-
   // Fill personal info fields
   for (const field of PERSONAL_FIELDS) {
     const value = getPersonaValue(task.persona, field.key);
@@ -92,7 +85,6 @@ export async function runGreenhouseFlow(
         if (!(await el.count())) continue;
         const visible = await el.isVisible().catch(() => false);
         if (!visible) continue;
-
         await page.fill(sel, "");
         for (const ch of value) {
           await page.type(sel, ch, { delay: 40 + Math.random() * 60 });
@@ -104,11 +96,9 @@ export async function runGreenhouseFlow(
       }
     }
   }
-
   if (task.resumePath && !task.resumePath.startsWith("db:")) {
     await uploadResume(page, RESUME_SELECTORS, task.resumePath, log);
   }
-
   if (!reviewed && task.persona.coverLetter) {
     await tryFill(page, COVER_LETTER_SELECTORS, task.persona.coverLetter.slice(0, COVER_LETTER_LIMIT), "coverLetter", log);
   }
@@ -165,7 +155,8 @@ export async function prepareReviewedGreenhouseSubmitForm(page: Page): Promise<R
     const submitter = await button.elementHandle(actionOptions);
     const form = await textarea.evaluateHandle(element => element.tagName === "TEXTAREA" ? (element as HTMLTextAreaElement).form : null);
     const initial = await readNativeReviewedField(submitter, textarea, form, "");
-    if (!initial) return null;
+    const resumeInput = await findReviewedGreenhouseResumeInput(form);
+    if (!initial || !resumeInput) return null;
     const url = new URL(initial.url);
     url.hash = "";
     if (url.protocol !== "https:" || url.username || url.password || initial.method.toUpperCase() !== "POST") return null;
@@ -177,8 +168,18 @@ export async function prepareReviewedGreenhouseSubmitForm(page: Page): Promise<R
       return !!current && current.fieldName === fieldName && current.encoding === encoding
         && matchesSubmissionRequest(intent, { url: () => current.url, method: () => current.method });
     };
+    let stagedResumeBinding: ReviewedGreenhouseResumeBinding | null = null;
+    const stageResume = async (file: ReviewedGreenhouseResumeFile) => {
+      stagedResumeBinding = await stageReviewedGreenhouseResume(resumeInput, form, file);
+      return stagedResumeBinding;
+    };
+    const resumeIsCurrent = (binding = stagedResumeBinding) => binding
+      ? reviewedGreenhouseResumeIsCurrent(resumeInput, form, binding) : Promise.resolve(false);
     let used = false;
-    return { intent, submit: async (content, signal, { beforeWrite, beforeSubmit }) => {
+    return { intent,
+      stageResume,
+      resumeIsCurrent,
+      submit: async (content, signal, { beforeWrite, beforeSubmit }) => {
       const blocked = { outcome: "blocked", reason: "guard_false", message: "Reviewed submission could not be verified." } as const;
       if (used) return blocked;
       used = true;
@@ -191,7 +192,7 @@ export async function prepareReviewedGreenhouseSubmitForm(page: Page): Promise<R
         await textarea.fill(content, actionOptions);
         if (!await stillBound(value) || signal.aborted) return blocked;
         const authorization = await assertSubmissionAuthorized(() => beforeSubmit(intent, { fieldName, encoding }), intent);
-        if (!authorization.authorized || !await stillBound(value) || signal.aborted) return blocked;
+        if (!authorization.authorized || !await stillBound(value) || signal.aborted || !stagedResumeBinding || !await resumeIsCurrent(stagedResumeBinding)) return blocked;
         await submitter.click(actionOptions);
         await page.waitForLoadState("networkidle", { timeout: 20_000 }).catch(() => undefined);
         return { outcome: "submitted" };

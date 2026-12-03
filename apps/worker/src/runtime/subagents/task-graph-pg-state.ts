@@ -33,6 +33,7 @@ export type LoadedGraph = Readonly<{
 }>
 export type TaskGraphSourceOptions = TaskGraphSourceLoadOptions & Readonly<{
   includeSourceProvenance?: boolean; includeActiveChildDeadlines?: boolean
+  explicitTurnRouting?: boolean
 }>
 export { currentTaskGraph } from "./task-graph-pg-current-node.js"
 type Queryable = Pick<pg.PoolClient, "query">
@@ -97,8 +98,11 @@ export async function lockTaskGraphScope(client: Queryable, scope: GraphScope, r
   return parent.rows[0] as GraphParent
 }
 export async function loadTaskGraph(client: Queryable, scope: GraphIdentityScope, forUpdate = true, options: TaskGraphSourceOptions = {}): Promise<LoadedGraph> {
+  const turnRoutingProjection = options.explicitTurnRouting
+    ? `turn."source" AS "turnSource", turn."executionMode" AS "turnExecutionMode"`
+    : `to_jsonb(turn)->>'source' AS "turnSource", to_jsonb(turn)->>'executionMode' AS "turnExecutionMode"`
   const item = await client.query(`SELECT item."id", item."revision", item."content", item."createdAt",
-      to_jsonb(turn)->>'source' AS "turnSource", to_jsonb(turn)->>'executionMode' AS "turnExecutionMode"
+      ${turnRoutingProjection}
     FROM "agent_items" AS item JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = item."sessionId"
     JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
     WHERE item."id" = $1 AND item."sessionId" = $2 AND item."turnId" = $3 AND item."taskId" = $4

@@ -1,4 +1,7 @@
 import { URLSearchParams } from "node:url";
+import type { Request } from "playwright-core";
+import type { ReviewedGreenhouseSubmitField } from "../flows/greenhouse-flow.js";
+import type { ReviewedSubmissionRelease, SubmissionRequestProtection } from "./application-submission-route-gate.js";
 
 // Keep the verified letter and applicant attachment limits used by the source reader and resume intake.
 const MAX_REVIEWED_TEXT_LENGTH = 20_000;
@@ -23,10 +26,36 @@ type PausedRequest = Readonly<{
   contentLength?: string | null;
   body: Uint8Array | null | undefined;
 }>;
-type ApprovedField = Readonly<{ fieldName: string; text: string }>;
+export type ReviewedGreenhouseSubmitAttachment = Readonly<{
+  fieldName: string; filename: "resume.pdf"; mimeType: "application/pdf"; bytes: Uint8Array;
+}>;
+export type ReviewedGreenhouseSubmitMaterial = Readonly<{ fieldName: string; text: string; attachment?: ReviewedGreenhouseSubmitAttachment }>;
+type BoundReviewedSubmit = ReviewedGreenhouseSubmitField & Readonly<{ text: string; attachment?: ReviewedGreenhouseSubmitAttachment }>;
+
+export function prepareReviewedRequestProtection(
+  text: string, release: ReviewedSubmissionRelease, attemptToken: string, afterFenceCommitted: () => void,
+): { protection: SubmissionRequestProtection; bind(field: ReviewedGreenhouseSubmitField, attachment?: ReviewedGreenhouseSubmitAttachment): boolean } {
+  let bound: BoundReviewedSubmit | null = null;
+  return {
+    bind(field, attachment) { if (bound) return false; bound = { ...field, text, ...(attachment ? { attachment } : {}) }; return true; },
+    protection: { kind: "reviewed-required", release, attemptToken, afterFenceCommitted, verify: async (request: Request) => {
+      if (!bound) return false;
+      const headers = new Map<string, string>();
+      for (const { name, value } of await request.headersArray()) {
+        const key = name.toLowerCase();
+        if (key !== "content-type" && key !== "content-encoding" && key !== "content-length") continue;
+        if (headers.has(key)) return false;
+        headers.set(key, value);
+      }
+      const contentType = headers.get("content-type");
+      if (contentType?.split(";", 1)[0]?.trim().toLowerCase() !== bound.encoding) return false;
+      return matchesReviewedGreenhouseSubmitRequest({ method: request.method(), contentType, contentEncoding: headers.get("content-encoding"), contentLength: headers.get("content-length"), body: request.postDataBuffer() }, bound);
+    } },
+  };
+}
 
 /** Checks the captured bytes before forwarding a native form. The body and proof stay in the caller's memory. */
-export function matchesReviewedGreenhouseSubmitRequest(request: PausedRequest, approved: ApprovedField): boolean {
+export function matchesReviewedGreenhouseSubmitRequest(request: PausedRequest, approved: ReviewedGreenhouseSubmitMaterial): boolean {
   const { method, contentType, contentEncoding, contentLength, body } = request;
   if (method !== "POST" || !(body instanceof Uint8Array) || !body.byteLength || body.byteLength > MAX_FORM_BYTES + MAX_ATTACHMENT_BYTES ||
     typeof contentType !== "string" || contentType.length > MAX_CONTENT_TYPE_LENGTH || /[^\t\x20-\x7e]/.test(contentType) ||
@@ -34,11 +63,13 @@ export function matchesReviewedGreenhouseSubmitRequest(request: PausedRequest, a
     (contentLength != null && (typeof contentLength !== "string" || contentLength.length > 23 ||
       contentLength.replace(/^[ \t]+|[ \t]+$/g, "") !== String(body.byteLength))) ||
     !validName(approved.fieldName) || typeof approved.text !== "string" ||
-    approved.text.length > MAX_REVIEWED_TEXT_LENGTH || !approved.text.trim()) return false;
+    approved.text.length > MAX_REVIEWED_TEXT_LENGTH || !approved.text.trim() ||
+    (approved.attachment !== undefined && (!validAttachment(approved.attachment) ||
+      approved.attachment.fieldName === approved.fieldName || approved.attachment.fieldName === "_charset_"))) return false;
 
   const type = contentType.trim();
   try {
-    if (URL_ENCODED.test(type)) return matchesUrlEncoded(body, approved);
+    if (URL_ENCODED.test(type)) return !approved.attachment && matchesUrlEncoded(body, approved);
     const boundary = MULTIPART_BOUNDARY.exec(type);
     const delimiter = boundary?.[1] ?? boundary?.[2];
     if (!delimiter || delimiter.endsWith(" ")) return false;
@@ -48,7 +79,7 @@ export function matchesReviewedGreenhouseSubmitRequest(request: PausedRequest, a
   }
 }
 
-function matchesUrlEncoded(body: Uint8Array, approved: ApprovedField): boolean {
+function matchesUrlEncoded(body: Uint8Array, approved: ReviewedGreenhouseSubmitMaterial): boolean {
   if (body.byteLength > MAX_FORM_BYTES) return false;
   const encoded = utf8.decode(body);
   if (encoded.split("&").some(pair => !URL_ENCODED_PAIR.test(pair))) return false;
@@ -60,13 +91,14 @@ function matchesUrlEncoded(body: Uint8Array, approved: ApprovedField): boolean {
   return values.length === 1 && matchesText(values[0], approved.text);
 }
 
-function matchesMultipart(body: Buffer, boundary: string, approved: ApprovedField): boolean {
+function matchesMultipart(body: Buffer, boundary: string, approved: ReviewedGreenhouseSubmitMaterial): boolean {
   const start = Buffer.from("--" + boundary);
   const delimiter = Buffer.from("\r\n--" + boundary);
   if (!at(body, start, 0)) return false;
   let cursor = start.length;
   let attachmentBytes = 0;
   let found = false;
+  let foundAttachment = false;
   // Native HTML emits a quoted disposition, CRLF framing and no transfer encoding or epilogue.
   while (at(body, crlf, cursor)) {
     const headersStart = cursor + crlf.length;
@@ -85,11 +117,18 @@ function matchesMultipart(body: Buffer, boundary: string, approved: ApprovedFiel
     const size = valueEnd - valueStart;
     if (isFile) {
       attachmentBytes += size;
-      if (name === approved.fieldName || name === "_charset_" || attachmentBytes > MAX_ATTACHMENT_BYTES) return false;
+      if (approved.attachment) {
+        const attachment = approved.attachment;
+        if (foundAttachment || name !== attachment.fieldName || filename !== attachment.filename ||
+          headers.length !== 2 || headers[1]!.toLowerCase() !== "content-type: " + attachment.mimeType ||
+          size !== attachment.bytes.byteLength || !body.subarray(valueStart, valueEnd).equals(Buffer.from(attachment.bytes))) return false;
+        foundAttachment = true;
+      } else if (name === approved.fieldName || name === "_charset_" || attachmentBytes > MAX_ATTACHMENT_BYTES) return false;
     } else {
       if (size > MAX_FORM_BYTES) return false;
       const value = utf8.decode(body.subarray(valueStart, valueEnd));
       if (!validCharsetField(name, value)) return false;
+      if (approved.attachment && name === approved.attachment.fieldName) return false;
       if (name === approved.fieldName) {
         if (found || !matchesText(value, approved.text)) return false;
         found = true;
@@ -98,13 +137,19 @@ function matchesMultipart(body: Buffer, boundary: string, approved: ApprovedFiel
     cursor = valueEnd + delimiter.length;
     if (cursor - attachmentBytes > MAX_FORM_BYTES) return false;
   }
-  if (!found || !at(body, finalMarker, cursor) || body.byteLength - attachmentBytes > MAX_FORM_BYTES) return false;
+  if (!found || (approved.attachment && !foundAttachment) || !at(body, finalMarker, cursor) || body.byteLength - attachmentBytes > MAX_FORM_BYTES) return false;
   const end = cursor + finalMarker.length;
   return end === body.length || (end + crlf.length === body.length && at(body, crlf, end));
 }
 
 function validName(name: string): boolean {
   return typeof name === "string" && name.length > 0 && name.length <= MAX_FORM_BYTES && !/[\u0000-\u001f\u007f]/.test(name);
+}
+
+function validAttachment(attachment: ReviewedGreenhouseSubmitAttachment): boolean {
+  return validName(attachment.fieldName) && attachment.filename === "resume.pdf" && attachment.mimeType === "application/pdf" &&
+    attachment.bytes instanceof Uint8Array && attachment.bytes.byteLength >= 5 && attachment.bytes.byteLength <= MAX_ATTACHMENT_BYTES &&
+    Buffer.from(attachment.bytes.buffer, attachment.bytes.byteOffset, 5).equals(Buffer.from("%PDF-"));
 }
 
 function validCharsetField(name: string, value: string): boolean {

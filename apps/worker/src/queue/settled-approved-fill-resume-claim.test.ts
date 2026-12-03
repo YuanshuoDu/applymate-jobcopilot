@@ -1,5 +1,6 @@
 import type { PoolClient } from "pg"
 import { describe, expect, it, vi } from "vitest"
+import { reviewedFillDependencyWaitReceipt } from "./settled-approved-fill-dependency-park.js"
 import { claimParkedSettledFillResume, lockSettledFillResumeScope, type SettledFillResumeReceipt } from "./settled-approved-fill-resume-claim.js"
 
 const payload: SettledFillResumeReceipt["payload"] = {
@@ -43,15 +44,20 @@ function lineageWait(currentHash: string, initialHash = currentHash, rotationHas
     resolution: resolutionPayload, lineageIssued: issued, lineageRotation: rotation, lineageResolved: resolutionEvent }
 }
 function fixture(options: { noSession?: boolean; noRoot?: boolean; turn?: Record<string, unknown>; wait?: unknown; rootResult?: unknown;
-  leaseCount?: number | null; currentHash?: string; initialHash?: string; rotationHash?: string } = {}) {
+  rootStatus?: "waiting_for_user" | "waiting"; leaseCount?: number | null; currentHash?: string; initialHash?: string; rotationHash?: string;
+  dependency?: { stepCount: number; toolCallCount: number } } = {}) {
   const currentPayload = { ...payload, constraintHash: options.currentHash ?? payload.constraintHash }
   const currentWait = lineageWait(currentPayload.constraintHash, options.initialHash ?? currentPayload.constraintHash, options.rotationHash)
   const turn = { status: "waiting_for_approval", revision: 5, leaseVersion: 4, completedAt: null, finalResponse: null, ...options.turn }
-  const query = vi.fn(async (sql: string, _params?: unknown[]) => {
+  const query = vi.fn(async (sql: string, params?: unknown[]) => {
     if (sql.includes('FROM "agent_sessions" AS session')) return { rows: options.noSession ? [] : [{ id: "session" }] }
     if (sql.startsWith('SELECT "status","revision"')) return { rows: [turn] }
-    if (sql.includes('SELECT "id","result" FROM "sub_agent_tasks"')) return { rows: options.noRoot ? [] : [{ id: "root",
-      result: options.rootResult === undefined ? waitingResult : options.rootResult }] }
+    if (sql.includes('FROM "sub_agent_tasks"') && sql.includes('"role"=\'orchestrator\'')) {
+      const status = options.rootStatus ?? "waiting_for_user", allowed = params?.[3]
+      const visible = Array.isArray(allowed) ? allowed.includes(status) : allowed === status
+      return { rows: options.noRoot || !visible ? [] : [{ id: "root", status,
+        result: options.rootResult === undefined ? waitingResult : options.rootResult }] }
+    }
     if (sql.includes('FROM "agent_approvals"')) return { rows: options.wait === null ? [] : [options.wait ?? currentWait] }
     if (sql.includes('SELECT "id","taskId","ordinal"')) return { rows: [
       { id: "step-a", taskId: "root", ordinal: 0, attempt: 1, status: "completed", completedAt: decidedAt,
@@ -60,6 +66,16 @@ function fixture(options: { noSession?: boolean; noRoot?: boolean; turn?: Record
         inputThroughSequence: "9007199254740993", inputTokens: 3, outputTokens: 5, estimatedCostUsd: "0.00200000" },
     ] }
     if (sql.includes('FROM "agent_items"')) return { rows: [{ id: "tool", stepId: "step-a", type: "tool_call", status: "completed" }] }
+    const dependency = options.dependency
+    if (sql.includes('FROM "application_task_events"')) return { rows: dependency ? [{ ...reviewedFillDependencyWaitReceipt(payload,
+      { ...dependency, waitId: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a", waitStepId: "step-b", waitToolCallId: "tool", fillerTaskId: "filler", fillerAttemptCount: 2 },
+      decidedAt), createdAt: decidedAt }] : [] }
+    if (sql.includes('FROM "agent_wait_conditions"')) return { rows: dependency ? [
+      { id: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a", sessionId: "session", userId: "owner", consumedAt: decidedAt },
+    ] : [] }
+    if (sql.includes('FROM "sub_agent_tasks" AS filler')) return { rows: dependency ? [{ id: "filler", attemptCount: 2,
+      taskType: "application_fill_for_review", status: "completed", completedAt: decidedAt, leaseOwner: null, leaseExpiresAt: null,
+      interruptRequestedAt: null, closedAt: null, nextAttemptAt: null, failureReason: null }] : [] }
     if (sql.includes('FROM "agent_events"')) return { rows: [] }
     if (sql.includes('SELECT MAX("ordinal")')) return { rows: [{ maxOrdinal: 3 }] }
     if (sql.includes('UPDATE "agent_turns" AS turn')) return { rowCount: options.leaseCount === undefined ? 1 : options.leaseCount,
@@ -103,6 +119,24 @@ describe("parked settled Fill claim", () => {
     const test = fixture({ currentHash: "b".repeat(64), initialHash: "a".repeat(64), rotationHash: "c".repeat(64) })
     expect(await test.claim()).toBeNull()
     expect(test.query.mock.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
+  })
+
+  it("does not lease a dependency Root from its result and the exact approval alone", async () => {
+    const test = fixture({ rootStatus: "waiting", rootResult: { ...waitingResult,
+      status: "waiting_for_dependency", waitId: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a" } })
+    await expect(test.claim()).resolves.toBeNull()
+    expect(test.query.mock.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
+  })
+
+  it("leases the original dependency-parked Root only once its exact consumed Wait matches recovered accounting", async () => {
+    const rootResult = { ...waitingResult, status: "waiting_for_dependency", waitId: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a" }
+    const test = fixture({ rootStatus: "waiting", rootResult, dependency: { stepCount: 2, toolCallCount: 1 } })
+    await expect(test.claim()).resolves.toMatchObject({ lease: { turnId: "fill" }, accounting: { stepCount: 2, toolCallCount: 1 } })
+    expect(test.query.mock.calls.at(-1)?.[0]).toContain('UPDATE "agent_turns" AS turn')
+    const changed = fixture({ rootStatus: "waiting", rootResult: { ...rootResult, stepCount: 3 },
+      dependency: { stepCount: 3, toolCallCount: 1 } })
+    await expect(changed.claim()).resolves.toBeNull()
+    expect(changed.query.mock.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
   })
 
   it.each(["missing rotation", "cross-approval rotation", "post-decision rotation", "unredacted rotation payload"] as const)(
