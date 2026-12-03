@@ -4,6 +4,7 @@ import { projectAnalystCoverageShortfalls } from "../context/task-graph-analyst-
 import { isValidTaskGraphRepairRelation } from "../planning/task-graph-repair-relation.js"
 import { evaluateTaskGraphVerification, TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, taskGraphVerificationDependencyNodeKeys } from "../planning/task-graph-verification.js"
 import type { Queryable } from "./pg-store-persistence.js"
+import { proveInheritedCoverageRepairRootInput } from "./task-graph-analyst-coverage-root-input.js"
 import type { TaskGraphCompletedDependencyProof } from "./task-graph-pg-completed-dependency-verification.js"
 import { reverifyFailedTaskGraphNodeEvidence, taskGraphResultDigest, type TaskGraphPgVerificationResult } from "./task-graph-pg-verification.js"
 import { loadTaskGraphSourceProvenance, parseTaskGraphSourceCheckpoint, taskGraphProposalCausationByNodeKey } from "./task-graph-pg-source-provenance.js"
@@ -57,9 +58,11 @@ function sourceAdmission(rows: readonly Row[], node: StoredTaskGraphNode, stepId
     const approved = parseTaskGraphSnapshot(record(payload.item)?.content).nodes.find(value => value.key === node.key)
     if (!approved || canonicalTaskGraphJson(approved) !== canonicalTaskGraphJson(node)) return undefined
   } catch { return undefined }
-  return { nodeKey: node.key, taskId: node.taskId, planEventId: row.id, eventSequence: row.eventSequence,
-    admittedRevision: payload.revision, planFingerprint: payload.fingerprint, stepId,
-    inputThroughSequence: checkpoint.inputThroughSequence.toString(), consumedInputIdsDigest: digest([...row.consumedInputIds].sort()) }
+  const consumedInputIds = row.consumedInputIds as readonly string[]
+  return { checkpoint: { stepId, ordinal: row.stepOrdinal, consumedInputIds },
+    binding: { nodeKey: node.key, taskId: node.taskId, planEventId: row.id, eventSequence: row.eventSequence,
+      admittedRevision: payload.revision, planFingerprint: payload.fingerprint, stepId,
+      inputThroughSequence: checkpoint.inputThroughSequence.toString(), consumedInputIdsDigest: digest([...consumedInputIds].sort()) } }
 }
 
 function failedCoverageTarget(graph: LoadedGraph, node: StoredTaskGraphNode) {
@@ -91,7 +94,7 @@ async function repairAdmission(
   const selectors = selected.map(({ key, taskId }) => ({ key, taskId }))
   const { rows } = await client.query<Row>(`SELECT event."id", event."type", event."itemId", event."taskId", event."actor",
       event."correlationId", event."causationId", event."idempotencyKey", event."sequence"::text AS "eventSequence", event."payload",
-      step."inputThroughSequence"::text AS "inputCursor", step."consumedInputIds",
+      step."inputThroughSequence"::text AS "inputCursor", step."consumedInputIds", step."ordinal" AS "stepOrdinal",
       encode(sha256(convert_to(turn."input"::text, 'UTF8')), 'hex') AS "turnInputDigest",
       EXISTS (SELECT 1 FROM "agent_inputs" AS input WHERE input."sessionId" = event."sessionId"
         AND input."targetTurnId" = event."turnId" AND input."userId" = $1 AND input."delivery" IN ('steer', 'follow_up')
@@ -132,13 +135,21 @@ async function repairAdmission(
   } catch { return undefined }
   const provenance = await loadTaskGraphSourceProvenance(client, scope, item, snapshot, rows)
   const inputThroughSequence = checkpoint.inputThroughSequence
-  const sources = selected.map(source => provenance.sourceInputCheckpointByNodeKey.get(source.key)?.inputThroughSequence === inputThroughSequence
-    ? sourceAdmission(rows, source, causes.get(source.key)) : undefined)
+  const sources = selected.flatMap(source => {
+    if (provenance.sourceInputCheckpointByNodeKey.get(source.key)?.inputThroughSequence !== inputThroughSequence) return []
+    const admission = sourceAdmission(rows, source, causes.get(source.key))
+    return admission ? [admission] : []
+  })
   const captured = sources[0]
-  if (!captured || sources.some(source => !source || source.inputThroughSequence !== captured.inputThroughSequence
-    || source.consumedInputIdsDigest !== captured.consumedInputIdsDigest)) return undefined
+  if (!captured || sources.length !== selected.length
+    || sources.some(({ binding }) => binding.inputThroughSequence !== inputThroughSequence.toString())) return undefined
+  const sameLocalInputs = sources.every(({ binding }) => binding.consumedInputIdsDigest === captured.binding.consumedInputIdsDigest)
+  const inheritedRootInput = sameLocalInputs ? undefined
+    : await proveInheritedCoverageRepairRootInput(client, scope, inputThroughSequence, sources.map(source => source.checkpoint))
+  if (!sameLocalInputs && !inheritedRootInput) return undefined
   return { current: !repairPlan.newerInput, inputThroughSequence,
-    binding: { graphItemId: item.id, admittedSnapshotDigest, sources, turnInputDigest: repairPlan.turnInputDigest } }
+    binding: { graphItemId: item.id, admittedSnapshotDigest, sources: sources.map(source => source.binding),
+      turnInputDigest: repairPlan.turnInputDigest, ...(inheritedRootInput && { inheritedRootInput }) } }
 }
 
 /** Rebuild the admission-time proof without including its current applicability in the persisted digest. */
