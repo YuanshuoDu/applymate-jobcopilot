@@ -8,6 +8,8 @@ import {
 } from "../canonical-approved-application-submit-resume-proof.js"
 import { hasExactApprovedFillWake, matchesApplicationFillTerminalOnlyProof, readApplicationFillTerminalOnlyReceipt,
   type ApplicationFillTerminalOnlyClaim } from "../wakeup/application-fill-terminal-only-receipt.js"
+import { claimApplicationFillTerminalOnlyRecovery, isApplicationFillTerminalOnlyRecoveryForReceipt,
+  readApplicationFillTerminalOnlyRecovery } from "../wakeup/application-fill-terminal-only-recovery.js"
 import { LeaseUnavailable, transaction } from "./lease-transaction.js"
 import { parseTurnJobPayload, TURN_MAX_LEASE_MS, type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { payloadJson, TURN_DISPATCH_TOPIC, turnDispatchKey } from "./recovery-scanner-common.js"
@@ -61,9 +63,12 @@ export async function claimApprovedFillTerminalLease(input: Readonly<{
       if (session.rows.length !== 1 || locked?.id !== payload.sessionId || locked.userId !== userId
         || (locked.status !== "running" && locked.status !== "waiting_for_user")) throw new LeaseUnavailable()
       const receipt = await readApplicationFillTerminalOnlyReceipt(client, payload.turnId)
-      if (receipt === null || (requireReceipt && !receipt) || (receipt && (receipt.userId !== userId || receipt.rootTaskId !== rootTaskId
-        || receipt.sessionId !== payload.sessionId || dispatchGeneration < receipt.dispatchGeneration
-        || (dispatchGeneration === receipt.dispatchGeneration && payload.ownerId !== `wakeup:${receipt.wakeEventId}`)))) throw new LeaseUnavailable()
+      const recovery = receipt ? await readApplicationFillTerminalOnlyRecovery(client, payload.turnId) : undefined
+      if (receipt === null || recovery === null || (requireReceipt && !receipt) || (receipt && (receipt.userId !== userId || receipt.rootTaskId !== rootTaskId
+        || receipt.sessionId !== payload.sessionId || (recovery === undefined
+          ? dispatchGeneration !== receipt.dispatchGeneration || payload.ownerId !== `wakeup:${receipt.wakeEventId}`
+          : !isApplicationFillTerminalOnlyRecoveryForReceipt(recovery, receipt) || recovery.state !== "armed"
+            || dispatchGeneration !== recovery.dispatchGeneration || payload.ownerId !== recovery.dispatchOwnerId)))) throw new LeaseUnavailable()
 
       const updated = await client.query<Row>(`UPDATE "agent_turns" AS turn
         SET "status"='in_progress', "leaseOwnerId"=$4, "leaseStartedAt"=$5,
@@ -92,12 +97,19 @@ export async function claimApprovedFillTerminalLease(input: Readonly<{
       if (!lease || !await lockIdleRoot(client, lease, rootTaskId)) throw new LeaseUnavailable()
 
       const proof = await readCanonicalApprovedApplicationSubmitResumeProof(client, { lease, rootTaskId, now })
+      const turnRevision = row.revision
+      const expectedRevision = Number.isSafeInteger(turnRevision) ? Number(turnRevision) : -1
+      const currentProofMatches = !receipt || (proof !== null && await matchesApplicationFillTerminalOnlyProof(client, receipt, proof,
+        recovery ? { turnLeaseVersion: lease.leaseVersion, turnRevision: expectedRevision } : undefined))
       if (!proof || !hasPhaseIntentProof(proof)
         || proof.userId !== userId || proof.sessionId !== lease.sessionId || proof.turnId !== lease.turnId || proof.rootTaskId !== rootTaskId
         || proof.turnOwnerId !== lease.ownerId || proof.turnLeaseVersion !== lease.leaseVersion || proof.turnRevision !== row.revision
         || !await hasExactApprovedFillWake(client, lease, proof, receipt)
-        || (receipt && !await matchesApplicationFillTerminalOnlyProof(client, receipt, proof))
+        || !currentProofMatches
         || !await acknowledgeCurrentDispatch(client, lease, proof, payload, dispatchGeneration, receipt)) throw new LeaseUnavailable()
+      if (receipt && !await claimApplicationFillTerminalOnlyRecovery(client, receipt, payload, lease, dispatchGeneration,
+        expectedRevision, recovery === undefined && lease.leaseVersion === receipt.priorLeaseVersion + 1
+          && expectedRevision === receipt.approvedTurnRevision + 2)) throw new LeaseUnavailable()
       return { lease, proof, ...(receipt ? { terminalOnly: Object.freeze({ receipt, dispatchGeneration }) } : {}) }
     })
   } catch (error: unknown) {

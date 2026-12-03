@@ -6,11 +6,12 @@ import { ensureQueuedTurnDispatches } from "./recovery-scanner-queue-repair.js"
 import { attachTurnDispatchStateProbe, turnJobId, type TurnDispatchQueue } from "./recovery-scanner-common.js"
 
 type DispatchState = { id: string; attemptCount: number; publishedAt: string | null; payload: unknown }
+type ReservedPrivateRow = { idempotencyKey: string; topic: string }
 
 function fixture(initial: DispatchState | null = {
   id: "dispatch_1", attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00", payload: {},
-}, turn: { source?: string; executionMode?: string | null } = {}) {
-  const state: { dispatch: DispatchState | null } = { dispatch: initial }
+}, turn: { source?: string; executionMode?: string | null } = {}, privateRows: ReservedPrivateRow[] = []) {
+  const state: { dispatch: DispatchState | null; privateRows: ReservedPrivateRow[] } = { dispatch: initial, privateRows }
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"') && sql.includes('FROM "agent_outbox" AS dispatch')) {
@@ -43,6 +44,8 @@ function fixture(initial: DispatchState | null = {
         return { rows: [{ id: "turn_1" }], rowCount: 1 }
       }
       if (sql.includes('INSERT INTO "agent_outbox"')) {
+        const reserved = ["reviewed-fill-terminal-only:turn_1", "reviewed-fill-terminal-only-recovery:turn_1"]
+        if (state.privateRows.some(row => reserved.includes(row.idempotencyKey))) return { rows: [], rowCount: 0 }
         if (!state.dispatch) {
           state.dispatch = { id: String(params?.[0]), attemptCount: 0, publishedAt: null, payload: params?.[4] }
           return { rows: [], rowCount: 1 }
@@ -236,6 +239,21 @@ describe("queued Turn dispatch repair", () => {
     await expect(ensureQueuedTurnDispatches(fake.pool, queue, "recovery_automation", 10)).resolves.toBe(1)
 
     expect(fake.client.query.mock.calls.some(([sql]) => String(sql).includes('(turn."source" <> \'automation\' OR turn."executionMode" = \'canonical_task_graph\')'))).toBe(true)
+  })
+
+  it.each([
+    { label: "an exact private receipt", row: { idempotencyKey: "reviewed-fill-terminal-only:turn_1", topic: "agent.reviewed-fill.terminal-only-resume.v1" } },
+    { label: "a malformed private companion topic", row: { idempotencyKey: "reviewed-fill-terminal-only-recovery:turn_1", topic: "agent.reviewed-fill.invalid.v1" } },
+  ])("does not synthesize a replacement dispatch for $label", async ({ row }) => {
+    const fake = fixture(null, {}, [row])
+    const queue: TurnDispatchQueue = { add: vi.fn() }
+
+    await expect(ensureQueuedTurnDispatches(fake.pool, queue, "recovery_private", 10)).resolves.toBe(0)
+
+    const insert = fake.client.query.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "agent_outbox"'))
+    expect(insert?.[0]).toContain('private_receipt."idempotencyKey" IN')
+    expect(insert?.[0]).not.toContain('private_receipt."topic"')
+    expect(fake.state.dispatch).toBeNull()
   })
 
   it("re-arms only a canonical-pinned automation dispatch", async () => {

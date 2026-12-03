@@ -156,7 +156,7 @@ describe("private approved application Fill terminal continuation", () => {
     const test = durableHarness()
     const terminal = await prepareApprovedApplicationFillTerminal(test.input)
     await expect(terminal.commit()).rejects.toBe(test.insertFailure)
-    expect(ackReceipt).toHaveBeenCalledExactlyOnceWith(test.terminalClient, terminalOnly.receipt)
+    expect(ackReceipt).toHaveBeenCalledExactlyOnceWith(test.terminalClient, terminalOnly.receipt, lease, 2, 7)
     expect(test.statements.at(-1)?.sql).toBe("ROLLBACK")
     expect(test.statements.some(({ sql }) => sql === "COMMIT")).toBe(false)
   })

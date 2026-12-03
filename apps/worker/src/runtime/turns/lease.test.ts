@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { applicationFillTerminalOnlyReceiptKey } from "@jobcopilot/shared"
+import { applicationFillTerminalOnlyRecoveryKey } from "../wakeup/application-fill-terminal-only-recovery-schema.js"
 
 import {
   claimTurnLease,
@@ -21,14 +22,16 @@ const row = {
 }
 function normalizedSql(sql: string): string { return sql.replace(/\s+/g, " ").trim() }
 
-function fakePool(rows: unknown[] = [row], sessionStatus = "running", sessionUserId = "user_1", rootRows?: unknown[], privateReceipt = false) {
+function fakePool(rows: unknown[] = [row], sessionStatus = "running", sessionUserId = "user_1", rootRows?: unknown[],
+  privateReceipt = false, privateKey?: string) {
   const calls: Array<[string, unknown[]?]> = []
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push([sql, params])
       if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "42" }], rowCount: 1 }
-      if (sql.startsWith('SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" = $1 LIMIT 1')) {
-        return privateReceipt ? { rows: [{ privateCompletion: true }], rowCount: 1 } : { rows: [], rowCount: 0 }
+      if (sql.startsWith('SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1')) {
+        const present = privateReceipt && (!privateKey || params?.includes(privateKey))
+        return present ? { rows: [{ privateCompletion: true }], rowCount: 1 } : { rows: [], rowCount: 0 }
       }
       if (sql.includes('SELECT session."userId"')) {
         return ["missing", "aborted", "archived"].includes(sessionStatus) ? { rows: [], rowCount: 0 } : { rows: [{ userId: sessionUserId }], rowCount: 1 }
@@ -112,9 +115,10 @@ describe("database Turn lease", () => {
     const claimUpdate = fake.calls.find(([sql]) => sql.includes('UPDATE "agent_turns"'))
     expect(claimUpdate?.[0]).toContain("status\" = 'queued'")
     expect(normalizedSql(claimUpdate?.[0] ?? "")).toContain(
-      'AND NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" = $6)',
+      'AND NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($6, $7))',
     )
     expect(claimUpdate?.[1]?.[5]).toBe(applicationFillTerminalOnlyReceiptKey(payload.turnId))
+    expect(claimUpdate?.[1]?.[6]).toBe(applicationFillTerminalOnlyRecoveryKey(payload.turnId))
     expect(fake.calls.find(([sql]) => sql.includes('SELECT session."userId"'))?.[0]).toContain("status\" NOT IN ('aborted', 'archived')")
     expect(fake.calls.find(([sql]) => sql.includes('SELECT session."userId"'))?.[0]).not.toContain('controlGate')
     expect(fake.calls.find(([sql]) => sql.includes('SELECT session."userId"'))?.[0]).toContain("FOR UPDATE")
@@ -128,11 +132,21 @@ describe("database Turn lease", () => {
     await expect(claimTurnLease(fake.pool, payload, now)).rejects.toBeInstanceOf(TurnPrivateCompletionPendingError)
     const ownerFence = fake.calls.findIndex(([sql]) => sql.includes('SELECT session."userId"'))
     const tenant = fake.calls.findIndex(([sql]) => sql.includes("set_config('app.user_id'"))
-    const marker = fake.calls.findIndex(([sql]) => sql.startsWith('SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" = $1 LIMIT 1'))
-    expect(fake.calls[marker]?.[1]).toEqual([applicationFillTerminalOnlyReceiptKey(payload.turnId)])
+    const marker = fake.calls.findIndex(([sql]) => sql.startsWith('SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1'))
+    expect(fake.calls[marker]?.[1]).toEqual([applicationFillTerminalOnlyReceiptKey(payload.turnId), applicationFillTerminalOnlyRecoveryKey(payload.turnId)])
     expect(ownerFence).toBeGreaterThan(-1)
     expect(tenant).toBeGreaterThan(ownerFence)
     expect(marker).toBeGreaterThan(tenant)
+    expect(fake.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
+    expect(fake.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true)
+  })
+
+  it("blocks an ordinary claim when only the reserved private companion row exists", async () => {
+    const companionKey = applicationFillTerminalOnlyRecoveryKey(payload.turnId)
+    const fake = fakePool([row], "running", "user_1", undefined, true, companionKey)
+    await expect(claimTurnLease(fake.pool, payload, now)).rejects.toBeInstanceOf(TurnPrivateCompletionPendingError)
+    const marker = fake.calls.findIndex(([sql]) => sql.startsWith('SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1'))
+    expect(fake.calls[marker]?.[1]).toEqual([applicationFillTerminalOnlyReceiptKey(payload.turnId), companionKey])
     expect(fake.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
     expect(fake.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true)
   })

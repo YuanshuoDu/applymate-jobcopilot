@@ -25,6 +25,8 @@ vi.mock("../../db/reviewed-application-submit-material.js", () => ({
 import { runSettledFillWakeHold } from "./settled-fill-wake-transaction.js"
 import { prepareApplicationFillTerminalOnlyWake, runApplicationFillTerminalOnlyWake } from "./application-fill-terminal-only-wake.js"
 import { readApplicationFillTerminalOnlyReceipt } from "./application-fill-terminal-only-receipt.js"
+import { APPLICATION_FILL_TERMINAL_ONLY_RECOVERY_TOPIC, applicationFillTerminalOnlyRecoveryKey } from "./application-fill-terminal-only-recovery.js"
+import { TURN_DISPATCH_TOPIC, turnDispatchKey } from "../turns/recovery-scanner-common.js"
 import type pg from "pg"
 
 const USER = "user_1", SESSION = "session_1", TURN = "turn_1", APP = "application_1", JOB = "job_1"
@@ -125,8 +127,18 @@ async function fixture(options: { phase?: "prequeue" | "queued"; stop?: boolean;
   if (queueRows.job) Object.assign(job, queueRows.job)
   const calls: Array<{ sql: string; params?: unknown[] }> = []
   let receipt: unknown
+  let recovery: unknown
+  const recoveryKey = applicationFillTerminalOnlyRecoveryKey(TURN)
   const query = vi.fn(async (sql: string, params?: unknown[]) => {
     calls.push({ sql, params })
+    if (sql.includes('dispatch."id" AS "dispatchId"')) {
+      const stagedReceipt = (receipt as { payload: ApplicationFillTerminalOnlyReceipt } | undefined)?.payload
+      return stagedReceipt ? { rows: [{ status: "queued", leaseOwnerId: null, leaseVersion: stagedReceipt.priorLeaseVersion,
+        revision: stagedReceipt.approvedTurnRevision + 1, dispatchId: stagedReceipt.dispatchId, topic: TURN_DISPATCH_TOPIC,
+        aggregateId: SESSION, idempotencyKey: turnDispatchKey(TURN),
+        payload: { turnId: TURN, sessionId: SESSION, ownerId: `wakeup:${stagedReceipt.wakeEventId}` },
+        publishedAt: null, attemptCount: stagedReceipt.dispatchGeneration, lastError: null }], rowCount: 1 } : { rows: [], rowCount: 0 }
+    }
     if (sql.includes('SELECT "id","userId","status" FROM "agent_sessions"') && sql.includes("FOR UPDATE"))
       return { rows: [{ id: SESSION, userId: options.ownerMismatch ? "foreign_user" : USER, status: "running" }], rowCount: 1 }
     if (sql.includes("FROM \"agent_turns\" AS turn")) return { rows: [turn], rowCount: 1 }
@@ -181,6 +193,13 @@ async function fixture(options: { phase?: "prequeue" | "queued"; stop?: boolean;
         publishedAt: null, attemptCount: 0, lastError: null }
       return { rowCount: options.receiptConflict ? 0 : 1 }
     }
+    if (sql.startsWith('INSERT INTO "agent_outbox"') && params?.[1] === APPLICATION_FILL_TERMINAL_ONLY_RECOVERY_TOPIC) {
+      const body = JSON.parse(String(params[4])) as Record<string, unknown>
+      recovery = { id: `agent-${recoveryKey}`, topic: APPLICATION_FILL_TERMINAL_ONLY_RECOVERY_TOPIC, aggregateId: SESSION,
+        idempotencyKey: recoveryKey, payload: body, publishedAt: null, attemptCount: 0, lastError: null }
+      return { rowCount: 1 }
+    }
+    if (sql.includes('"idempotencyKey"=$1 LIMIT 2') && params?.[0] === recoveryKey) return { rows: recovery ? [recovery] : [] }
     if (sql.includes('"idempotencyKey"=$1 LIMIT 2')) return { rows: receipt ? [receipt] : [] }
     if (sql.startsWith('UPDATE "agent_turns"') || sql.startsWith('INSERT INTO "agent_outbox"')) return { rowCount: 1 }
     if (sql.includes('RETURNING "eventSequence"')) return { rows: [{ eventSequence: "99" }] }
@@ -409,9 +428,12 @@ describe("private pre-intent Fill wake transaction", () => {
       approvedTurnRevision: 7, decisionEventId: "resolved_event", wakeEventId: test.payload.eventId, wakeOutboxId: "wake_outbox",
       dispatchId: "dispatch_outbox", dispatchGeneration: 7, constraintHash: test.scopeHash })
     const receiptWrite = calls.findIndex(call => call.params?.[1] === APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_TOPIC)
+    const recoveryWrite = calls.findIndex(call => call.params?.[1] === APPLICATION_FILL_TERMINAL_ONLY_RECOVERY_TOPIC)
     const ack = calls.findIndex(call => call.sql.startsWith('UPDATE "agent_outbox"'))
     expect(turnWrite).toBeLessThan(receiptWrite)
-    expect(receiptWrite).toBeLessThan(ack)
+    expect(receiptWrite).toBeLessThan(recoveryWrite)
+    expect(recoveryWrite).toBeLessThan(ack)
+    expect(JSON.parse(String(calls[recoveryWrite]?.params?.[4]))).toMatchObject({ state: "armed", dispatchGeneration: 7 })
   })
 
   it.each([

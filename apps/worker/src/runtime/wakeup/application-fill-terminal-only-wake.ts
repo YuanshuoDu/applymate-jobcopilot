@@ -1,12 +1,14 @@
 import { isDeepStrictEqual } from "node:util"
 import type pg from "pg"
-import { APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_SCHEMA, parseReviewedApplicationFillBrowserStartEvent } from "@jobcopilot/shared"
+import { APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_SCHEMA, parseReviewedApplicationFillBrowserStartEvent,
+  type ApplicationFillTerminalOnlyReceipt } from "@jobcopilot/shared"
 import { readSettledApprovedFillDependencyPark } from "../../queue/settled-approved-fill-dependency-park.js"
 import { appendWakeupResumeEvent, TerminalWakeupError } from "../wait-settlement.js"
 import type { LeasePool } from "../turns/lease.js"
 import { persistWakeupTurnDispatchInTransaction } from "../turns/recovery-scanner.js"
 import { hasNoApplicationFillSubmissionWork, readOriginalApplicationFillDispatch,
   stageApplicationFillTerminalOnlyReceipt } from "./application-fill-terminal-only-receipt.js"
+import { stageApplicationFillTerminalOnlyRecovery } from "./application-fill-terminal-only-recovery.js"
 import type { SettledFillWakeHint } from "./settled-fill-hold.js"
 import { markWakeupPublished, readLockedReviewedSubmitWake } from "./settled-fill-wake-transaction.js"
 import { AGENT_TURN_WAKEUP_TOPIC, exactWakeKeys, isExactWakeEnvelope, parseWakeup, readWakeObject, sameWakeup, validWakeId,
@@ -86,11 +88,13 @@ export async function runApplicationFillTerminalOnlyWake(client: pg.PoolClient, 
     || !isExactWakeEnvelope(current.payload, payload) || !isDeepStrictEqual(current.payload, { eventId, ...wakeFields })) throw unavailable()
   if ((await resumeWaitingTurn(client, payload, scope.userId)).status !== "resumed") throw unavailable()
   const dispatch = await readOriginalApplicationFillDispatch(client, payload)
-  if (!dispatch || !await stageApplicationFillTerminalOnlyReceipt(client, {
+  const receipt: ApplicationFillTerminalOnlyReceipt | undefined = dispatch && {
     ...scope, schemaVersion: APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_SCHEMA, constraintHash: identity.constraintHash,
     approvedTurnRevision: payload.nextTurnRevision, decisionEventId: wakeEvent.causationId, wakeEventId: payload.eventId,
     wakeOutboxId: current.id, dispatchId: dispatch.id, dispatchGeneration: dispatch.attemptCount,
-  })) throw unavailable()
+  }
+  if (!dispatch || !receipt || !await stageApplicationFillTerminalOnlyReceipt(client, receipt)
+    || !await stageApplicationFillTerminalOnlyRecovery(client, receipt)) throw unavailable()
   await markWakeupPublished(client, current, hint, true, scope.userId, null)
   return "published"
 }

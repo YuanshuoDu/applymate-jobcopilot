@@ -122,7 +122,8 @@ export async function prepareApprovedApplicationFillTerminal(input: Input): Prom
     if (signal.aborted || !latestBinding || !matchesFillGraph(latestBinding, latest)
       || !taskGraphFinalSummaryCopiesMatch(candidate[TASK_GRAPH_FINAL_SUMMARY_BINDING], latestBinding,
         candidate.finalContent, candidate.response, candidate.finalItemId)) return DENIED
-    return !terminalOnly || await acknowledgeApplicationFillTerminalOnlyReceipt(client, terminalOnly.receipt) ? { ok: true } : DENIED
+    return !terminalOnly || await acknowledgeApplicationFillTerminalOnlyReceipt(client, terminalOnly.receipt, lease,
+      terminalOnly.dispatchGeneration, latest.turnRevision) ? { ok: true } : DENIED
   }
   return Object.freeze({
     step,
