@@ -24585,7 +24585,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(consumedSteer).toEqual([{ status: "consumed", cursor: accepted.sequence, inputIds: [accepted.inputId] }])
       expect(await finish("fresh-analysis")).toBe("completed")
       const fresh = await readTask("fresh-analysis"), freshBody = taskBody(fresh)
-      expectPassedVerificationReport(freshBody?.taskGraphVerificationReport, repairContinuationCriterionId)
+      expectPassedVerificationReport(freshBody?.taskGraphVerificationReport, repairContinuationCriterionId, "finding-count")
       expect(freshBody).not.toHaveProperty("taskGraphRepairReceipt")
       expect(record(freshBody?.structuredResult)?.findings).toMatchObject(repairContinuationJobIds("fresh-analysis", groups).map(jobId => ({ jobId })))
       const freshReport = record(freshBody?.taskGraphVerificationReport)
