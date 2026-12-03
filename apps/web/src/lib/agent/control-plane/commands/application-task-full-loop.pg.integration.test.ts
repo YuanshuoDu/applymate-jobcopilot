@@ -1661,6 +1661,12 @@ const PARKED_SETTLED_TASK_STATUSES = new Set(["discovered", "analyzing", "genera
 const PARKED_SETTLED_TASK_CHECKPOINTS = new Set(["form_filled", "submission_authorized", "browser_active", "submission_request_started",
   "submission_uncertain", "submission_verified", "submission_blocked", "user_takeover", "turn_stopped_before_submit",
   "execution_failed", "worker_failed"])
+const PARKED_SETTLED_SUBMIT_ERROR_CODES = new Set(["invalid_input", "submission_scope_mismatch", "target_not_found",
+  "submission_attempt_fenced", "submission_in_flight", "idempotency_conflict", "idempotency_replay", "invalid_state", "not_found",
+  "approval_integrity_error", "approval_not_found", "approval_revision_mismatch", "approval_already_consumed",
+  "approval_not_approved", "approval_expired", "approval_nonce_mismatch", "approval_scope_mismatch", "approval_reservation_conflict",
+  "stale_artifact", "submission_guard_denied", "reviewed_submission_invalid", "reviewed_submission_adapter_unavailable",
+  "provider_invalid_response", "browser_failed", "submission_failed", "provider_error"])
 const PARKED_SETTLED_JOB_STATUSES = new Set(["saved", "applied", "interview", "offer", "rejected"])
 const PARKED_SETTLED_JOB_STATES = new Set(["draft", "ready_to_apply", "queued", "submitting", "submitted"])
 const PARKED_SETTLED_APPROVAL_STATES = new Set(["pending", "approved", "consumed", "rejected", "expired"])
@@ -1691,7 +1697,7 @@ type ParkedSettledSyntheticDiagnostic = Readonly<{
   dispatch: Readonly<{ publication: string; attempts: string; error: string }>
   queueJob: string
   lifecycle: Readonly<{
-    applicationTask: Readonly<{ status: string; checkpoint: string; workerTaskIdMatches: boolean | null }>
+    applicationTask: Readonly<{ status: string; checkpoint: string; workerTaskIdMatches: boolean | null; errorCode: string }>
     job: Readonly<{ status: string; workflowState: string }>
     approval: Readonly<{ status: string; consumed: boolean | null; identityMatches: boolean | null }>
     attempt: Readonly<{ count: string; state: string; identityMatches: boolean | null }>
@@ -1772,7 +1778,12 @@ function projectParkedSettledLifecycle(
     id: scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId, sessionId: scope.sessionId,
     fillTurnId: scope.fillTurnId, fillTurnSessionId: scope.sessionId, fillTurnUserId: scope.userId,
   }) : null
-  const task = { status: taskIdentity === true ? diagnosticState(taskRows.row?.status, PARKED_SETTLED_TASK_STATUSES, "missing")
+  const exactWorker = taskIdentity === true && taskRows.row?.workerTaskId === scope.workerTaskId
+  const errorCode = taskIdentity === false || (taskIdentity === true && !exactWorker) ? "mismatch"
+    : taskIdentity !== true ? taskRows.state
+      : taskRows.row?.status !== "failed" || taskRows.row?.checkpoint !== "execution_failed" ? "not_applicable"
+        : diagnosticState(taskRows.row?.error, PARKED_SETTLED_SUBMIT_ERROR_CODES, "none")
+  const task = { errorCode, status: taskIdentity === true ? diagnosticState(taskRows.row?.status, PARKED_SETTLED_TASK_STATUSES, "missing")
       : taskIdentity === false ? "mismatch" : taskRows.state,
     checkpoint: taskIdentity === true ? diagnosticState(taskRows.row?.checkpoint, PARKED_SETTLED_TASK_CHECKPOINTS, "none")
       : taskIdentity === false ? "mismatch" : taskRows.state,
@@ -1971,7 +1982,7 @@ async function readParkedSettledSyntheticDiagnostic(input: Readonly<{
         safeDiagnosticRead(() => testDb.applicationTask.findMany({ where: { id: input.scope.applicationTaskId,
           userId: input.scope.userId, sessionId: input.scope.sessionId, jobId: input.scope.jobId, fillTurnId: input.scope.fillTurnId }, take: 2,
           select: { id: true, userId: true, jobId: true, sessionId: true, fillTurnId: true, fillTurnSessionId: true,
-            fillTurnUserId: true, workerTaskId: true, status: true, checkpoint: true } })),
+            fillTurnUserId: true, workerTaskId: true, status: true, checkpoint: true, error: true } })),
         safeDiagnosticRead(() => testDb.job.findMany({ where: { id: input.scope.jobId, userId: input.scope.userId }, take: 2,
           select: { id: true, userId: true, status: true, workflowState: true } })),
         safeDiagnosticRead(() => testDb.agentApproval.findMany({ where: { id: input.scope.approvalId, userId: input.scope.userId,
@@ -2076,7 +2087,7 @@ describe("Parked settled synthetic request diagnostic", () => {
       captureDetail: "bound", startAcknowledged: true, receiptObserving: true },
       dispatch: { publication: "published", attempts: "positive", error: "terminal:attempt_already_claimed_or_terminal" },
       queueJob: "active", lifecycle: {
-        applicationTask: { status: "submitted", checkpoint: "submission_verified", workerTaskIdMatches: true },
+        applicationTask: { status: "submitted", checkpoint: "submission_verified", workerTaskIdMatches: true, errorCode: "not_applicable" },
         job: { status: "applied", workflowState: "submitted" },
         approval: { status: "consumed", consumed: true, identityMatches: true },
         attempt: { count: "one", state: "submitted", identityMatches: true },
@@ -2160,6 +2171,30 @@ describe("Parked settled synthetic request diagnostic", () => {
     const unknown = projectCheckpoint("private provider detail")
     expect(unknown.lifecycle.applicationTask.checkpoint).toBe("other")
     expect(JSON.stringify(unknown)).not.toContain("private provider detail")
+  })
+
+  it("classifies only a uniquely owned failed submit for the exact Worker", () => {
+    const task = { id: scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId, sessionId: scope.sessionId,
+      fillTurnId: scope.fillTurnId, fillTurnSessionId: scope.sessionId, fillTurnUserId: scope.userId,
+      workerTaskId: scope.workerTaskId, status: "failed", checkpoint: "execution_failed", error: "submission_attempt_fenced" }
+    const project = (rows: unknown) => projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: true,
+      receiverLines: [], workerLines: [], readback: readback(emptyDatabase({ applicationTask: available(rows) }), null),
+    }).lifecycle.applicationTask.errorCode
+    for (const code of PARKED_SETTLED_SUBMIT_ERROR_CODES) expect(project([{ ...task, error: code }])).toBe(code)
+    expect(project([{ ...task, error: null }])).toBe("none")
+    expect(project([{ ...task, error: "private error text" }])).toBe("other")
+    const hidden = projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: true, receiverLines: [], workerLines: [],
+      readback: readback(emptyDatabase({ applicationTask: available([{ ...task, error: "private error text" }]) }), null) })
+    expect(JSON.stringify(hidden)).not.toContain("private error text")
+    expect(projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: true, receiverLines: [], workerLines: [],
+      readback: readback(emptyDatabase({ applicationTask: { available: false } }), null) }).lifecycle.applicationTask.errorCode).toBe("unavailable")
+    for (const field of ["id", "userId", "jobId", "sessionId", "fillTurnId", "fillTurnSessionId", "fillTurnUserId", "workerTaskId"] as const) {
+      expect(project([{ ...task, [field]: "different" }])).toBe("mismatch")
+    }
+    expect(project([task, task])).toBe("ambiguous")
+    expect(project([])).toBe("missing")
+    expect(project([{ ...task, checkpoint: "worker_failed" }])).toBe("not_applicable")
+    expect(project([{ ...task, status: "filling" }])).toBe("not_applicable")
   })
 
   it("reports only bounded transport markers without inferring their scope", () => {
