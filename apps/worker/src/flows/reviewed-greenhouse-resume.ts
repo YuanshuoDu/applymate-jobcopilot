@@ -41,12 +41,13 @@ export async function findReviewedGreenhouseResumeInput(
   try {
     const handle = await form.evaluateHandle(owner => {
       if (!owner) return null;
-      const validName = (name: string) => typeof name === "string" && !!name.trim() && !/["\\\u0000-\u001f\u007f]/.test(name) && !/%(?:0a|0d|22)/i.test(name);
       const files = Array.from(owner.elements).filter((control): control is HTMLInputElement =>
         control instanceof HTMLInputElement && control.type === "file");
       if (files.length !== 1) return null;
       const input = files[0]!;
-      if (input.form !== owner || !input.isConnected || input.disabled || input.matches(":disabled") || !validName(input.name) ||
+      const inputName = input.name;
+      if (input.form !== owner || !input.isConnected || input.disabled || input.matches(":disabled") ||
+        !(typeof inputName === "string" && !!inputName.trim() && !/["\\\u0000-\u001f\u007f]/.test(inputName) && !/%(?:0a|0d|22)/i.test(inputName)) ||
         owner.elements.namedItem(input.name) !== input || input.files?.length !== 0) return null;
       return input;
     });
@@ -82,12 +83,12 @@ async function currentResumeFieldName(
 ): Promise<string | null> {
   return form.evaluate((owner, { element, expectedFile }) => {
     if (!(owner instanceof HTMLFormElement) || !(element instanceof HTMLInputElement)) return null;
-    const validName = (name: string) => typeof name === "string" && !!name.trim() && !/["\\\u0000-\u001f\u007f]/.test(name) && !/%(?:0a|0d|22)/i.test(name);
     const inputs = Array.from(owner.elements).filter((control): control is HTMLInputElement =>
       control instanceof HTMLInputElement && control.type === "file");
     const name = element.name;
     if (inputs.length !== 1 || inputs[0] !== element || element.form !== owner || !element.isConnected || element.disabled || element.matches(":disabled") ||
-      !validName(name) || owner.elements.namedItem(name) !== element) return null;
+      !(typeof name === "string" && !!name.trim() && !/["\\\u0000-\u001f\u007f]/.test(name) && !/%(?:0a|0d|22)/i.test(name)) ||
+      owner.elements.namedItem(name) !== element) return null;
     const files = element.files;
     if (!expectedFile) return files?.length === 0 ? name : null;
     if (files?.length !== 1) return null;
