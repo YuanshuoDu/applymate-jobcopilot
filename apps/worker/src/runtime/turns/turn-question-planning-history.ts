@@ -1,6 +1,6 @@
 import type pg from "pg"
 import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, parseTurnQuestionIntentEnvelope, TURN_QUESTION_INTENT_SCHEMA } from "./turn-question-contract.js"
-import { readObjectiveLocationQuestionProof } from "./turn-question-objective-location-choice.js"
+import { readObjectiveLocationQuestionProof, readRenewedLocationWaitReport } from "./turn-question-objective-location-choice.js"
 import { readObjectiveLocationRenewalSource, readRetainedLocationScout, verifyObjectiveLocationRenewalAnswer,
   type LocationRenewalOwner, type LocationRenewalSource, type ReadLocationRenewalLink } from "./turn-question-objective-location-renewal.js"
 import { completedQuestionResult, questionConflict, questionId, questionItemId, type TurnQuestionQueryClient } from "./turn-question-store-guards.js"
@@ -15,6 +15,7 @@ import { SESSION_WORK_ADMISSION } from "../session-gate.js"
 import { loadTaskGraph } from "../subagents/task-graph-pg-state.js"
 import { readTaskGraphConfirmedLocationSteer } from "../subagents/task-graph-confirmed-location-steer.js"
 import { canonicalTaskGraphJson } from "../subagents/task-graph-snapshot.js"
+import { durableWaitReportMatchesCurrent } from "../subagents/durable-wait-dependency-revalidation.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
@@ -173,18 +174,24 @@ export async function readTurnQuestionPlanningRenewal(client: Queryable, owner: 
 async function currentRenewalAnswer(client: Queryable, owner: TurnQuestionPlanningReadOwner, lease: RenewalLease,
   link: ReadLocationRenewalLink, issue: Issuance): Promise<boolean> {
   const { sessionId, userId, turnId, rootTaskId } = owner, { receipt } = issue
-  const { rows } = await client.query<Row>(`SELECT session."eventSequence" AS "currentSequence" FROM "agent_sessions" AS session
+  const { rows } = await client.query<Row>(`SELECT session."eventSequence" AS "currentSequence",
+    CASE WHEN root."status" = 'waiting' THEN root."result"->>'waitId' END AS "dependencyWaitId" FROM "agent_sessions" AS session
     JOIN "agent_turns" AS turn ON turn."id" = $3 AND turn."sessionId" = session."id" AND turn."userId" = $2 AND turn."rootTaskId" = $4
     JOIN "sub_agent_tasks" AS root ON root."id" = $4 AND root."sessionId" = session."id" AND root."turnId" = turn."id"
       AND root."interruptRequestedAt" IS NULL AND root."closedAt" IS NULL AND root."attemptCount" = $7
-      AND root."rootTaskId" = root."id" AND root."parentTaskId" IS NULL AND root."status" IN ('running', 'waiting_for_user')
+      AND root."rootTaskId" = root."id" AND root."parentTaskId" IS NULL AND (root."status" IN ('running', 'waiting_for_user') OR (root."status" = 'waiting'
+        AND root."role" = 'orchestrator' AND root."taskType" = 'root' AND root."leaseOwner" IS NULL AND root."leaseExpiresAt" IS NULL
+        AND root."completedAt" IS NULL AND root."failureReason" IS NULL AND root."result" @> '{"status":"waiting_for_dependency","finalItemId":null}'::jsonb
+        AND jsonb_typeof(root."result"->'waitId') = 'string'))
     WHERE session."id" = $1 AND session."userId" = $2 AND ${SESSION_WORK_ADMISSION}
       AND turn."status" = 'in_progress' AND turn."leaseOwnerId" = $5 AND turn."leaseVersion" = $6 AND turn."leaseExpiresAt" > clock_timestamp()
       AND NOT EXISTS (SELECT 1 FROM "agent_inputs" AS steer WHERE steer."sessionId" = $1 AND steer."userId" = $2
         AND steer."targetTurnId" = $3 AND steer."delivery" = 'steer' AND steer."cancelledAt" IS NULL AND steer."acceptedSequence" > $8)`,
   [sessionId, userId, turnId, rootTaskId, lease.ownerId, lease.leaseVersion, receipt.rootAttemptCount, receipt.inputThroughSequence])
   const currentSequence = steeringReconciliationSequence(rows[0]?.currentSequence)
-  if (rows.length !== 1 || currentSequence === null || currentSequence <= link.linkedAt) return false
+  const waitId = rows[0]?.dependencyWaitId
+  if (rows.length !== 1 || currentSequence === null || currentSequence <= link.linkedAt
+    || waitId !== null && !steeringReconciliationId(waitId)) return false
   const steer = await readTaskGraphConfirmedLocationSteer(client, { sessionId, userId, turnId, rootTaskId }, currentSequence)
   if (receipt.confirmedLocationSteerSequence === null ? steer.kind !== "absent"
     : steer.kind !== "confirmed" || steer.acceptedInputSequence.toString() !== receipt.confirmedLocationSteerSequence) return false
@@ -192,13 +199,17 @@ async function currentRenewalAnswer(client: Queryable, owner: TurnQuestionPlanni
   const revision = graph.state?.revision, scout = await readRetainedLocationScout(client, owner, graph)
   if (!scout || canonicalTaskGraphJson(scout) !== canonicalTaskGraphJson(link.source.scout) || revision === undefined
     || revision < link.source.graphRevision) return false
-  if (revision === link.source.graphRevision) return true
+  if (revision === link.source.graphRevision) return waitId === null
   const matching = graph.snapshot?.nodes.filter(node => node.templateId === "analyst" && node.dependsOn.includes(scout.nodeKey))
   const analyst = matching?.length === 1 ? matching[0] : undefined
   if (!analyst) return false
   const { readObjectiveAnalystLocationPlanBinding } = await import("../subagents/task-graph-analyst-location-binding.js")
   const binding = await readObjectiveAnalystLocationPlanBinding(client, scope, graph, analyst)
-  return binding.kind === "bound" && binding.binding.answer.issuanceEventId === issue.eventId
+  if (binding.kind !== "bound" || binding.binding.answer.issuanceEventId !== issue.eventId) return false
+  if (waitId === null) return true
+  const task = graph.tasks.get(analyst.taskId)
+  return task?.status === "completed" && task.role === "analyst" && durableWaitReportMatchesCurrent(graph.snapshot, analyst.taskId,
+    await readRenewedLocationWaitReport(client, owner, waitId, analyst.taskId, binding.binding.plan.receiptSequence), task.result)
 }
 
 export async function readAnsweredObjectiveLocationRenewal(client: Queryable, owner: TurnQuestionPlanningReadOwner,

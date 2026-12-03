@@ -210,3 +210,35 @@ export async function readObjectiveLocationQuestionProof(client: TurnQuestionQue
   return { eventId: event.id, receipt, options: choices,
     selectedLocation: choices.find(option => option.value === content.answer)?.label ?? null }
 }
+
+/** Rebinds the consumed dependency wait to the parked Root, its latest Step, and the adopted Analyst. */
+export async function readRenewedLocationWaitReport(client: TurnQuestionQueryClient, owner: TurnQuestionPlanningReadOwner,
+  waitId: string, analystTaskId: string, planSequence: string,
+): Promise<unknown> {
+  const { rows } = await client.query<Row>(`SELECT wait."result"#>'{outcome,tasks,0,verificationReport}' AS "verificationReport"
+    FROM "agent_wait_conditions" AS wait
+    JOIN "agent_steps" AS step ON step."id" = wait."stepId" AND step."sessionId" = wait."sessionId" AND step."turnId" = wait."turnId"
+      AND step."taskId" = $4 AND step."attempt" = 1 AND step."status" = 'waiting_for_tool'
+    JOIN "agent_events" AS closed ON closed."sessionId" = step."sessionId" AND closed."turnId" = step."turnId"
+      AND closed."taskId" = $4 AND closed."itemId" IS NULL AND closed."actor" = 'orchestrator' AND closed."type" = 'step.completed'
+      AND closed."correlationId" = step."id" AND closed."idempotencyKey" = 'turn:' || $3 || ':event:step-completed:' || step."id"
+      AND closed."payload" - 'toolCallCount' = jsonb_build_object('stepId', step."id", 'status', 'waiting_for_dependency', 'taskId', $4::text)
+      AND closed."sequence" > $7::bigint
+    JOIN "agent_events" AS resumed ON resumed."sessionId" = wait."sessionId" AND resumed."turnId" = wait."turnId"
+      AND resumed."taskId" IS NULL AND resumed."itemId" IS NULL AND resumed."type" = 'turn.resumed' AND resumed."actor" = 'system'
+      AND resumed."correlationId" = $3 AND resumed."causationId" = wait."id"
+      AND resumed."idempotencyKey" = 'agent-wait:' || wait."id" || ':resumed' AND resumed."sequence" > closed."sequence"
+      AND resumed."payload" = jsonb_build_object('waitId', wait."id", 'turnId', $3::text, 'status', 'ready', 'matchedTaskIds', jsonb_build_array($6::text))
+    WHERE wait."sessionId" = $1 AND wait."userId" = $2 AND wait."turnId" = $3 AND wait."parentTaskId" = $4 AND wait."id" = $5
+      AND wait."status" = 'ready' AND wait."mode" IN ('all', 'any') AND wait."suspendedAt" IS NOT NULL AND wait."resolvedAt" IS NOT NULL AND wait."consumedAt" IS NOT NULL
+      AND wait."targetTaskIds" = jsonb_build_array($6::text) AND wait."matchedTaskIds" = wait."targetTaskIds"
+      AND wait."result"->'outcome' @> jsonb_build_object('waitId', wait."id", 'status', 'ready')
+      AND wait."result"#>'{outcome,targetTaskIds}' = wait."targetTaskIds" AND wait."result"#>'{outcome,matchedTaskIds}' = wait."matchedTaskIds"
+      AND jsonb_typeof(wait."result"#>'{outcome,tasks}') = 'array' AND wait."result"#>'{outcome,tasks,1}' IS NULL
+      AND wait."result"#>'{outcome,tasks,0}' @> jsonb_build_object('taskId', $6::text, 'role', 'analyst', 'status', 'completed')
+      AND NOT EXISTS (SELECT 1 FROM "agent_steps" AS later WHERE later."sessionId" = step."sessionId" AND later."turnId" = step."turnId"
+        AND (later."taskId" = $4 OR later."taskId" IS NULL) AND later."ordinal" >= step."ordinal" AND later."id" <> step."id")
+    LIMIT 2`,
+  [owner.sessionId, owner.userId, owner.turnId, owner.rootTaskId, waitId, analystTaskId, planSequence])
+  return rows.length === 1 ? rows[0]?.verificationReport : undefined
+}
