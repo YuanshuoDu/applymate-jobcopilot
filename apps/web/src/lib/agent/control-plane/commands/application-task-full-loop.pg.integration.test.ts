@@ -1124,6 +1124,98 @@ async function queueOperationBeforeDeadline<T>(
   }
 }
 
+const RUNNABLE_SYNTHETIC_APPLY_STATES = ["waiting", "active", "delayed", "paused", "waiting-children", "prioritized"] as const
+
+type SyntheticApplyQueueState = "idle" | "paused" | "not_paused" | "workers_present" | "runnable_work" | "unavailable"
+
+async function syntheticApplyQueueState(
+  queue: InstanceType<typeof Queue>, expectedPaused: boolean, deadlineAt: number,
+): Promise<SyntheticApplyQueueState> {
+  try {
+    return await queueOperationBeforeDeadline(queue, async () => {
+      if (await queue.isPaused() !== expectedPaused) return expectedPaused ? "not_paused" : "paused"
+      if (await queue.getWorkersCount() !== 0) return "workers_present"
+      const jobs = await queue.getJobs([...RUNNABLE_SYNTHETIC_APPLY_STATES], 0, 0)
+      return jobs.length ? "runnable_work" : "idle"
+    }, deadlineAt)
+  } catch {
+    return "unavailable"
+  }
+}
+
+type ParkedApplyQueueHandoff = "not_run" | "cleanup_unconfirmed" | "initially_paused" | "restored"
+type ParkedApplyCleanupProof = Readonly<{
+  wasPaused: boolean; pauseCompleted: boolean; workerEnded: boolean; rolesClosed: boolean
+  scopeCleared: boolean; receiverReady: boolean
+}>
+
+async function restoreParkedSyntheticApplyQueue(
+  queue: InstanceType<typeof Queue>, proof: ParkedApplyCleanupProof, deadlineAt: number,
+): Promise<Exclude<ParkedApplyQueueHandoff, "not_run">> {
+  if (!proof.pauseCompleted || !proof.workerEnded || !proof.rolesClosed || !proof.scopeCleared || !proof.receiverReady) {
+    return "cleanup_unconfirmed"
+  }
+  if (proof.wasPaused) return "initially_paused"
+  const state = await syntheticApplyQueueState(queue, true, deadlineAt)
+  if (state !== "idle") throw new Error(`parked_settled_apply_queue_restore_${state}`)
+  await queueOperationBeforeDeadline(queue, () => queue.resume(), deadlineAt)
+  return "restored"
+}
+
+describe("parked Fill synthetic apply queue handoff", () => {
+  const clean: ParkedApplyCleanupProof = {
+    wasPaused: false, pauseCompleted: true, workerEnded: true, rolesClosed: true, scopeCleared: true, receiverReady: true,
+  }
+  function queueFixture({ paused = true, workers = 0, runnable = false } = {}) {
+    const queue = {
+      isPaused: vi.fn(async () => paused),
+      getWorkersCount: vi.fn(async () => workers),
+      getJobs: vi.fn(async () => runnable ? [{}] : []),
+      resume: vi.fn(async () => { paused = false }),
+    }
+    return { queue, port: queue as unknown as InstanceType<typeof Queue> }
+  }
+
+  it("restores an originally open queue after the shutdown and cleanup proofs", async () => {
+    const { queue, port } = queueFixture()
+    expect(await restoreParkedSyntheticApplyQueue(port, clean, Date.now() + 1_000)).toBe("restored")
+    expect(queue.getJobs).toHaveBeenCalledWith([...RUNNABLE_SYNTHETIC_APPLY_STATES], 0, 0)
+    expect(queue.resume).toHaveBeenCalledTimes(1)
+    expect(await syntheticApplyQueueState(port, false, Date.now() + 1_000)).toBe("idle")
+  })
+
+  it("keeps the active case blocked when cleanup or idle queue evidence is unconfirmed", async () => {
+    const { queue, port } = queueFixture()
+    for (const gap of [{ pauseCompleted: false }, { workerEnded: false }, { rolesClosed: false },
+      { scopeCleared: false }, { receiverReady: false }]) {
+      expect(await restoreParkedSyntheticApplyQueue(port, { ...clean, ...gap }, Date.now() + 1_000)).toBe("cleanup_unconfirmed")
+    }
+    expect(queue.resume).not.toHaveBeenCalled()
+    expect(queue.isPaused).not.toHaveBeenCalled()
+    expect(await syntheticApplyQueueState(port, false, Date.now() + 1_000)).toBe("paused")
+
+    for (const [options, state] of [[{ paused: false }, "not_paused"], [{ workers: 1 }, "workers_present"],
+      [{ runnable: true }, "runnable_work"]] as const) {
+      const fixture = queueFixture(options)
+      await expect(restoreParkedSyntheticApplyQueue(fixture.port, clean, Date.now() + 1_000))
+        .rejects.toThrow(`parked_settled_apply_queue_restore_${state}`)
+      expect(fixture.queue.resume).not.toHaveBeenCalled()
+    }
+    const unreadable = queueFixture()
+    unreadable.queue.isPaused.mockRejectedValueOnce(new Error("synthetic read failure"))
+    await expect(restoreParkedSyntheticApplyQueue(unreadable.port, clean, Date.now() + 1_000))
+      .rejects.toThrow("parked_settled_apply_queue_restore_unavailable")
+    expect(unreadable.queue.resume).not.toHaveBeenCalled()
+  })
+
+  it("leaves an initially paused queue paused after clean teardown", async () => {
+    const { queue, port } = queueFixture()
+    expect(await restoreParkedSyntheticApplyQueue(port, { ...clean, wasPaused: true }, Date.now() + 1_000)).toBe("initially_paused")
+    expect(queue.resume).not.toHaveBeenCalled()
+    expect(await syntheticApplyQueueState(port, false, Date.now() + 1_000)).toBe("paused")
+  })
+})
+
 async function closeQueueWithinDeadline(
   queue: InstanceType<typeof Queue> | undefined,
   deadlineAt: number,
@@ -1985,6 +2077,8 @@ async function assertNoReviewedSubmit(sessionId: string, applicationTaskId: stri
 }
 
 describeWithServices("ApplicationTask production full-loop PostgreSQL integration", () => {
+  let parkedApplyQueueHandoff: ParkedApplyQueueHandoff = "not_run"
+
   beforeAll(async () => {
     // This fixture creates a TaskGraph-bound fill; exercise the matching production PATCH route.
     priorApplicationFillTaskGraph = process.env.ENABLE_APPLICATION_FILL_TASKGRAPH
@@ -4169,6 +4263,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   }
 
   it("holds, submits and atomically settles one original parked Workbench Fill", async () => {
+    parkedApplyQueueHandoff = "cleanup_unconfirmed"
     const queue = applyQueue
     if (!queue) throw new Error("parked_settled_apply_queue_unavailable")
     checkTlsAndIsolation()
@@ -4178,6 +4273,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const firstScope = reviewedScopes.length, applyWasPaused = await queue.isPaused()
     const { provisionParkedSettledFillRoles } = await import("./application-task-full-loop.parked-settled-fill.fixture")
     let roles: Awaited<ReturnType<typeof provisionParkedSettledFillRoles>> | undefined
+    let roleProvisionStarted = false
     let fill: ReviewedFillWitness | undefined
     let receiverArming = false
     let stage = "apply_pause", failure: Error | undefined
@@ -4222,7 +4318,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
       const verifyRunnableQueueEmpty = async () => {
         const jobs = await queueOperationBeforeDeadline(queue,
-          () => queue.getJobs(["waiting", "active", "delayed", "paused", "waiting-children", "prioritized"], 0, 0), Date.now() + 10_000)
+          () => queue.getJobs([...RUNNABLE_SYNTHETIC_APPLY_STATES], 0, 0), Date.now() + 10_000)
         if (jobs.length !== 0) throw new Error("parked_settled_queue_conflict")
       }
       await verifyRunnableQueueEmpty()
@@ -4230,6 +4326,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       console.log("PARKED_SETTLED_ORIGINAL_QUIESCED")
 
       stage = "role_provision"
+      roleProvisionStarted = true
       roles = await provisionParkedSettledFillRoles(testDb, databaseUrl, { userId })
       stage = "role_isolation"
       await assertParkedSettledRoleIsolation(fill, roles)
@@ -4300,27 +4397,35 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     } finally {
       let cleanupFailure: string | undefined
       const cleanup = async (label: string, action: () => void | Promise<void>) => {
-        try { await action() } catch { cleanupFailure ??= label }
-      }
-      await cleanup("apply_pause", () => queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 10_000))
-      await cleanup("worker_join", async () => {
-        const child = worker
-        await stopFixture(child)
-        if (child) {
-          if (exited(child)) worker = undefined
-          if (child.exitCode !== 0) throw new Error("parked_settled_worker_join_unconfirmed")
+        try {
+          await action()
+          return true
+        } catch {
+          cleanupFailure ??= label
+          return false
         }
+      }
+      const pauseCompleted = await cleanup("apply_pause",
+        () => queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 10_000))
+      const previousWorker = worker
+      await cleanup("worker_join", async () => {
+        await stopFixture(previousWorker)
+        if (previousWorker && previousWorker.exitCode !== 0) throw new Error("parked_settled_worker_join_unconfirmed")
       })
-      await cleanup("roles", async () => {
-        if (worker && !exited(worker)) throw new Error("parked_settled_worker_still_running")
+      // A reported exit failure remains evidence even when the process has terminated.
+      const workerEnded = !previousWorker || exited(previousWorker)
+      if (workerEnded) worker = undefined
+      const rolesClosed = await cleanup("roles", async () => {
+        if (!workerEnded) throw new Error("parked_settled_worker_still_running")
+        if (roleProvisionStarted && !roles) throw new Error("parked_settled_roles_cleanup_unconfirmed")
         await roles?.close()
       })
-      await cleanup("scope", async () => {
+      const scopeCleared = await cleanup("scope", async () => {
         const scopes = reviewedScopes.slice(firstScope)
-        if (scopes.length > 1 || (worker && !exited(worker))) throw new Error("parked_settled_cleanup_scope_unconfirmed")
+        if (scopes.length > 1 || (!scopes[0] && fill) || !workerEnded) throw new Error("parked_settled_cleanup_scope_unconfirmed")
         if (scopes[0]) await clearParkedSettledWork(queue, scopes[0], fill)
       })
-      await cleanup("receiver", async () => {
+      const receiverCleanup = await cleanup("receiver", async () => {
         if (!receiverArming) return
         reviewedBrowserContained = false
         siteReady = false
@@ -4343,9 +4448,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           throw error
         }
       })
-      if (!cleanupFailure && !applyWasPaused) {
-        await cleanup("resume", () => queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 10_000))
-      }
+      await cleanup("resume", async () => {
+        parkedApplyQueueHandoff = await restoreParkedSyntheticApplyQueue(queue, {
+          wasPaused: applyWasPaused, pauseCompleted, workerEnded, rolesClosed, scopeCleared,
+          receiverReady: receiverCleanup && (!receiverArming || siteReady),
+        }, Date.now() + 10_000)
+      })
       if (cleanupFailure) {
         const message = "parked_settled_cleanup_failed " + cleanupFailure
         if (!failure) failure = new Error(message)
@@ -4356,10 +4464,17 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   }, 300_000)
 
   it("requires the actual native multipart attachment before one protected submission and receipt", async ({ onTestFinished }) => {
+    if (parkedApplyQueueHandoff === "cleanup_unconfirmed" || parkedApplyQueueHandoff === "initially_paused") {
+      throw new Error(`reviewed_multipart_apply_queue_${parkedApplyQueueHandoff}`)
+    }
+    const queue = applyQueue
+    if (!queue) throw new Error("reviewed_multipart_apply_queue_unavailable")
     if (!reviewedBrowserContained) await witnessBrowserContainment()
     const receiver = site, receiverCommands = receiver?.stdin
     if (!receiver || !receiverCommands || !siteReady || exited(receiver)) throw new Error("reviewed_multipart_receiver_unavailable")
     await stopFixture(worker)
+    const queueState = await syntheticApplyQueueState(queue, false, Date.now() + 10_000)
+    if (queueState !== "idle") throw new Error(`reviewed_multipart_apply_queue_${queueState}`)
     const submitWorker = spawnFixture("reviewed-submit-worker")
     worker = submitWorker
     const submitWorkerCommands = submitWorker.stdin
