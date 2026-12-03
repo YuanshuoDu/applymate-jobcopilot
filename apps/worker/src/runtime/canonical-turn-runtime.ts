@@ -1,8 +1,8 @@
 import type pg from "pg"
 import type { PolicyRole } from "@jobcopilot/agent-protocol"
 import type { PolicyEngine } from "@jobcopilot/agent-policy"
-import { loadWorkerAiConfig, type AiConfig } from "@jobcopilot/shared/llm"
-import { createHarnessModelRuntime, type HarnessModelRuntime } from "./harness-model.js"
+import type { AiConfig } from "@jobcopilot/shared/llm"
+import type { HarnessModelRuntime } from "./harness-model.js"
 import { createPgInputClaimStore } from "./context/input-claim-store.js"
 import { createCanonicalTurnContextBuilder } from "./canonical-turn-context-builder.js"
 import { type ToolLifecycleSink, type ToolRouter } from "./tools/index.js"
@@ -27,7 +27,8 @@ import { noopCanonicalExecutionProjection, type CanonicalExecutionProjection } f
 import { noopCanonicalSessionProjection, type CanonicalSessionProjection } from "./canonical-session-projection.js"
 import type { ProductionAgentFlags } from "./production-agent-flags.js"
 import { assertCanonicalCoordinationSurface, assertCanonicalQuestionStore, assertCanonicalQuestionSurface, classifyToolCallRecovery, durableLifecycleSink, durablePolicyDecisionRecorder, isNativeQuestionWaitEnabled, isResumableRootResult } from "./turns/canonical-runtime-tool-recovery.js"
-import { defaultAuthorization, modelWithUsage, type UsageAuthorizer } from "./canonical-turn-runtime-model.js"
+import type { UsageAuthorizer } from "./canonical-turn-runtime-model.js"
+import { createCanonicalRootModel } from "./root-model-settings-refresh.js"
 import { selectedJobArtifactCompletionGateWithWitness } from "./selected-job-completion-gate.js"
 import { selectedJobArtifactFinalizationGuard } from "./selected-job-finalization-guard.js"
 import { createAgentArtifactRepository, findCurrentDraftHeadWithClient, findReviewReceiptWithClient, type AgentArtifactDraftHead, type AgentArtifactDraftHeadScope } from "../db/agent-artifact-repo.js"
@@ -174,11 +175,8 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     lifecycle.owner = { kind: "turn", taskId: root.id, lease }
     lifecycle.sink = options.lifecycleSinkFactory?.({ lease, store: turnStore, owner }) ?? durableLifecycleSink(turnStore, owner)
     lifecycle.policyDecisionRecorder = durablePolicyDecisionRecorder(turnStore, owner, root.attemptCount)
-    const config = options.modelRuntimeFactory ? undefined : await loadWorkerAiConfig(lease.userId)
-    const { turnInput: internalTurnInput, ...modelState } = state; void internalTurnInput
-    const modelRuntime = await (options.modelRuntimeFactory?.({ userId: lease.userId, config, state: modelState }) ?? createHarnessModelRuntime({ primary: config, fallbacks: [], allowEnvironmentFallbacks: false }))
-    const authorize = options.authorizeUsage ?? defaultAuthorization
-    const model = modelWithUsage(modelRuntime, lease, authorize)
+    const model = await createCanonicalRootModel({ lease, state, rootTaskId: root.id, factory: options.modelRuntimeFactory, authorize: options.authorizeUsage,
+      ordinaryObjective: objectiveTaskGraphMode && !selectedJobRootMode && !scheduledDraftMode && !interactiveDiscoveryMode })
     const discoveryPersonaMemoryEnabled = state.source === "user" && state.automationRunMode !== "scheduled"
       && interactiveDiscoveryMode && taskGraphPlanningEnabled && !selectedJobRootMode
     const preparedContext = await prepareNativeVerificationRootContext({

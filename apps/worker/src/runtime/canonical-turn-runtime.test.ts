@@ -46,6 +46,9 @@ import { redactSensitiveValue } from "@jobcopilot/shared"
 import * as canonicalTurnContextBuilderModule from "./canonical-turn-context-builder.js"
 import type { HarnessModelRequest, ModelAdapter, ModelStreamEvent } from "@jobcopilot/agent-model"
 import { createHarnessModelRuntime, type HarnessFetch } from "./harness-model.js"
+import { createCanonicalAgentModelRouting } from "./canonical-agent-model-routing.js"
+import type { WorkerAgentAiRoute } from "@jobcopilot/shared/llm"
+import { createWorkerUsageAuthorizer } from "../queue/ai-usage-bridge.js"
 import type pg from "pg"
 import { StepContextBuilder, type ContextBlock, type ContextOwnerFence, type StepContext } from "./context/step-context-builder.js"
 import type { InputClaimStore, InputClaimTransaction, StoredAgentInput } from "./context/input-claim-store.js"
@@ -695,6 +698,9 @@ async function taskGraphRootSurface(
     runner?: NonNullable<CanonicalTurnRuntimeOptions["turnBoundaryCompactionRunner"]>
     stateLoader?: NonNullable<CanonicalTurnRuntimeOptions["stateLoader"]>
     modelRuntimeFactory?: NonNullable<CanonicalTurnRuntimeOptions["modelRuntimeFactory"]>
+    authorizeUsage?: NonNullable<CanonicalTurnRuntimeOptions["authorizeUsage"]>
+    providerToolSchemas?: true
+    pool?: pg.Pool
   }>,
   requestCapture?: HarnessModelRequest[],
   objectiveTaskGraphMode = false,
@@ -719,8 +725,9 @@ async function taskGraphRootSurface(
   }
   const names = [...CANONICAL_COORDINATION_TOOL_NAMES,
     "spawn_subagent", "send_message", "wait_subagents", "list_subagents", "interrupt_subagent", "close_subagent"]
-  const definitions = ["jobs.search", "jobs.get", "persona.retrieve", "resume.get_base", ...names,
-    ...(objectiveTaskGraphMode ? ["tool_results.read"] : [])].map(name => ({ name, version: "1" }))
+  const definitions: Array<{ name: string; version: string; inputSchema?: unknown }> = ["jobs.search", "jobs.get", "persona.retrieve", "resume.get_base", ...names,
+    ...(objectiveTaskGraphMode ? ["tool_results.read"] : [])].map(name => ({ name, version: "1",
+      ...(boundaryOptions.providerToolSchemas ? { inputSchema: { type: "object", properties: {}, additionalProperties: false } } : {}) }))
   const route = vi.fn(async (_context: unknown, call: { id: string; toolName: string; toolVersion: string }) => ({
     id: call.id, toolName: call.toolName, toolVersion: call.toolVersion, status: "completed" as const,
     output: { ok: true, privateSource: "PRIVATE_SOURCE_SENTINEL" }, errorCode: null,
@@ -738,7 +745,7 @@ async function taskGraphRootSurface(
     },
     ...(interactiveDiscovery ? { intent: { kind: "interactive_discovery_shortlist", version: 1 } } : {}),
   } : turnInput ?? (interactiveDiscovery ? { goal: "Find jobs", intent: { kind: "interactive_discovery_shortlist", version: 1 } } : undefined)
-  const runtimePool = scheduledAutomation ? emptyPlanningLedgerPool() : { connect: vi.fn() } as never
+  const runtimePool = boundaryOptions.pool ?? (scheduledAutomation ? emptyPlanningLedgerPool() : { connect: vi.fn() } as never)
   const baseProductionFlags = resolveProductionAgentFlags({
     ...(taskGraphPlanningEnabled ? { ENABLE_AGENT_TASK_GRAPH_PLANNING: "1" } : {}),
     ...(boundaryOptions.enabled ? { ENABLE_AGENT_TURN_BOUNDARY_COMPACTION: "1" } : {}),
@@ -811,7 +818,7 @@ async function taskGraphRootSurface(
       },
     }, registry: {} as never, candidates: [] }),
     ...(boundaryOptions.modelRuntimeFactory ? { modelRuntimeFactory: boundaryOptions.modelRuntimeFactory } : {}),
-    authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null, settleUnknown: async () => undefined, settle: async () => undefined }),
+    authorizeUsage: boundaryOptions.authorizeUsage ?? (async () => ({ outputReservationRequired: false, maxOutputTokens: null, settleUnknown: async () => undefined, settle: async () => undefined })),
   })
   const result = await runtime.execute({ lease, signal: new AbortController().signal })
   const toolNames = requests[0]?.tools.flatMap(tool => {
@@ -820,6 +827,68 @@ async function taskGraphRootSurface(
   }) ?? []
   return { toolNames, allowedActions, route, events, roots, requests, registeredTools, taskGraphCommandPort, contexts, result, terminalGuard }
 }
+
+
+
+describe("canonical Objective settings refresh", () => {
+  it("uses the current owned Agent route after the first settings denial on a native Web Objective", async () => {
+    vi.spyOn(objectiveTailorRuntimeModule, "createCanonicalObjectiveTailorRuntime").mockReturnValue({
+      complete: async () => ({ ok: true }), finalize: async () => ({ ok: true }), clear: () => undefined,
+    })
+    const intent = { kind: "objective_task_graph_execution", version: 1 } as const
+    const turnInput = { goal: "Summarize the task", clientMessageId: "objective-start-1", content: [{ type: "text", text: "Summarize the task" }], intent, verificationRequirements: null }
+    const selected = { provider: "minimax", model: "MiniMax-M3", apiKey: "fixture-old-personal-key", credentialSource: "user" } as const
+    const loadAgentRoute = vi.fn(async (): Promise<WorkerAgentAiRoute> => ({
+      source: "agent", config: { ...selected, apiKey: "fixture-current-key", credentialSource: "platform" }, settingsVersion: "740",
+    })).mockResolvedValueOnce({ source: "agent", config: selected, settingsVersion: "739" })
+    const fetchProvider = vi.fn<HarnessFetch>(async () => new Response([
+      'data: {"choices":[{"index":0,"delta":{"content":"The task is complete."},"finish_reason":null}]}',
+      'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}',
+      "data: [DONE]", "",
+    ].join("\n\n"), { headers: { "content-type": "text/event-stream" } }))
+    const routing = createCanonicalAgentModelRouting({
+      loadAgentRoute,
+      loadAutoApplyRoute: async () => { throw new Error("unexpected_legacy_settings_load") },
+      createRuntime: options => createHarnessModelRuntime({ ...options, fetch: fetchProvider }),
+    })
+    const usageSteps: Array<{ stepId: string; version: unknown }> = []
+    const authorizeUsage = createWorkerUsageAuthorizer({ endpointUrl: "https://fixture.invalid/usage", secret: "fixture-bridge",
+      fetch: async (_url, init) => {
+        const { operation, input } = JSON.parse(String(init?.body)) as { operation: string; input: { stepId: string; modelSettingsVersion?: string } }
+        if (operation === "authorize") {
+          usageSteps.push({ stepId: input.stepId, version: input.modelSettingsVersion })
+          if (usageSteps.length === 1) {
+            const code = "model_settings_version_conflict"
+            return Response.json({ error: code, code }, { status: 409 })
+          }
+          return Response.json({ operationId: "fixture-current-reservation", modelSettingsVersion: input.modelSettingsVersion,
+            startProtocolVersion: 1, outputReservationRequired: false, maxOutputTokens: null })
+        }
+        if (operation === "start") return Response.json({ status: "started", startProtocolVersion: 1, outputReservationRequired: false, maxOutputTokens: null })
+        return Response.json({ status: "settled" })
+      },
+    })
+    const scenario = await taskGraphRootSurface(false, false, "agent.list", "agent.interrupt", false, turnInput, true, false, false, {
+      stateLoader: async () => state({ source: "user", goal: turnInput.goal, intent, turnInput, modelProfileSnapshot: {},
+        snapshot: { ...state().snapshot, businessRefs: [{ id: "verified-source", kind: "job", ownerId: lease.userId }] } }),
+      modelRuntimeFactory: routing.createRootRuntime, authorizeUsage, providerToolSchemas: true, pool: emptyPlanningLedgerPool(),
+    }, undefined, true)
+
+    expect(loadAgentRoute.mock.calls).toEqual([[lease.userId], [lease.userId]])
+    expect(usageSteps.map(step => step.version)).toEqual(["739", "740"])
+    expect(new Set(usageSteps.map(step => step.stepId)).size).toBe(2)
+    expect(fetchProvider).toHaveBeenCalledOnce()
+    const deniedStep = usageSteps[0]?.stepId
+    expect(scenario.events).toContainEqual(expect.objectContaining({ type: "step.completed", correlationId: deniedStep,
+      payload: expect.objectContaining({ status: "failed", errorCode: "model_settings_version_conflict" }) }))
+    const failure = scenario.events.find(event => event.type === "turn.failed")?.payload as { final?: { blocker?: string } } | undefined
+    expect(scenario.result.status, failure?.final?.blocker ?? scenario.result.summary).toBe("completed")
+    expect(scenario.roots.ensure).toHaveBeenCalledOnce()
+    expect(scenario.roots.finish).toHaveBeenCalledWith(expect.objectContaining({ lease, rootTaskId: "root-1",
+      result: expect.objectContaining({ status: "completed", stepCount: 2, toolCallCount: 0 }) }))
+    expect(scenario.events.some(event => event.type === "turn.failed")).toBe(false)
+  })
+})
 
 async function routeCanonicalRootMutation(toolName: "agent.spawn" | "spawn_subagent" | "agent.followup", planningEnabled: boolean) {
   const events: RuntimeEvent[] = []
