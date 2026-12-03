@@ -24267,9 +24267,53 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     expectPassedVerificationReport(record(downstream?.result)?.taskGraphVerificationReport, "finding-count")
   }, 120_000)
 
-  async function runAnalystRepairContinuation(scoutMode: "retain" | "rebuild" | "rebuild-with-objective-count") {
+  type AnalystRepairContinuationMode = "retain" | "rebuild-findings-only" | "rebuild-with-objective-count"
+
+  async function closeAnalystRepairContinuationFixture(database: Pool, value: Fixture) {
+    // Fence the closed fixture before touching its deliveries. The next test's resolver scans every open Session.
+    const session = await database.query(`UPDATE "agent_sessions" SET "status" = 'aborted', "updatedAt" = CURRENT_TIMESTAMP
+      WHERE "id" = $1 AND "userId" = $2 AND "source" = 'test'`, [value.sessionId, value.userId])
+    if (session.rowCount === 0) {
+      const ownedSession = await database.query('SELECT 1 FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2',
+        [value.sessionId, value.userId])
+      if (ownedSession.rowCount === 0) return
+    }
+    if (session.rowCount !== 1 || !turnQueueName || !childQueueName || !redis) {
+      throw new Error("Coverage continuation cleanup lacks the exact Session and queues")
+    }
+    const allWorkersExited = !bootstrap && [...fixtureProcessChildren].every(processFixtureExited)
+    const identities = await readExactFixtureQueueJobs(database, [value], turnQueueName, childQueueName,
+      selectedJobQueueName, artifactOwner.sessionId, correctionWriterQueueName, correctionOwner.sessionId)
+    for (const name of new Set(identities.map(identity => identity.queueName))) {
+      const queue = new Queue(name, { connection: redis, skipVersionCheck: true })
+      try {
+        await queue.waitUntilReady()
+        for (const identity of identities.filter(candidate => candidate.queueName === name)) {
+          await removeExactFixtureQueueJob(identity, {
+            name: queue.name,
+            toKey: jobId => queue.toKey(jobId),
+            getJob: async jobId => await queue.getJob(jobId) as unknown as FixtureCleanupJob | undefined,
+          }, redis, { allWorkersExited, exactSigkillOwner: false })
+        }
+      } finally { await queue.close() }
+    }
+  }
+
+  async function runAnalystRepairContinuation(scoutMode: AnalystRepairContinuationMode) {
     const database = pool!, value = fixture()
     coverageContinuationOwners.push(value)
+    try { await exerciseAnalystRepairContinuation(database, value, scoutMode) }
+    catch (error) {
+      try { await closeAnalystRepairContinuationFixture(database, value) }
+      catch (cleanupError) {
+        throw new AggregateError([error, cleanupError], "Coverage continuation and its fixture cleanup failed")
+      }
+      throw error
+    }
+    await closeAnalystRepairContinuationFixture(database, value)
+  }
+
+  async function exerciseAnalystRepairContinuation(database: Pool, value: Fixture, scoutMode: AnalystRepairContinuationMode) {
     const rebuildScouts = scoutMode !== "retain"
     const rebuildWithObjectiveCount = scoutMode === "rebuild-with-objective-count"
     const initialNodes = rebuildScouts ? rebuiltScoutContinuation.initialNodes : initialRepairContinuationNodes
@@ -24293,7 +24337,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         return await start.commands.start({ sessionId: value.sessionId, userId: value.userId, source: "user",
           clientMessageId: "coverage-continuation-start:" + value.suffix, objective: repairContinuationObjective,
           content: [{ type: "text", text: repairContinuationObjective }],
-          verificationRequirements: scoutMode === "rebuild" ? rebuiltScoutContinuation.requirements : repairContinuationRequirements })
+          verificationRequirements: scoutMode === "rebuild-findings-only" ? rebuiltScoutContinuation.requirements : repairContinuationRequirements })
       } finally { await start.prisma.$disconnect() }
     })()
     expect(started.disposition).toBe("started")
@@ -24680,14 +24724,18 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const freshAdmission = await readPlanInput("fresh-analysis")
       expect(freshAdmission).toMatchObject({ cursor: accepted.sequence, inputIds: [accepted.inputId] })
       if (rebuildScouts) {
-        for (const key of currentScoutKeys) {
+        for (const [index, key] of currentScoutKeys.entries()) {
           expect(await readPlanInput(key)).toEqual(freshAdmission)
           expect(await finish(key)).toBe("completed")
+          const scout = taskBody(await readTask(key)), plannedScout = rebuiltScoutContinuation.plan[index]
+          if (!plannedScout || plannedScout.key !== key) throw new Error("Missing the exact planned Scout verification")
+          expectPassedVerificationReport(scout?.taskGraphVerificationReport, ...plannedScout.verification.criteria.map(criterion => criterion.id))
+          expect(record(scout?.structuredResult)?.candidates).toMatchObject(currentGroups[index]!.map(jobId => ({ jobId })))
         }
       }
       expect(await finish("fresh-analysis")).toBe("completed")
       const fresh = await readTask("fresh-analysis"), freshBody = taskBody(fresh)
-      expectPassedVerificationReport(freshBody?.taskGraphVerificationReport, repairContinuationCriterionId)
+      expectPassedVerificationReport(freshBody?.taskGraphVerificationReport, repairContinuationCriterionId, "finding-count")
       expect(freshBody).not.toHaveProperty("taskGraphRepairReceipt")
       expect(record(freshBody?.structuredResult)?.findings).toMatchObject(repairContinuationJobIds("fresh-analysis", currentGroups).map(jobId => ({ jobId })))
       const freshReport = record(freshBody?.taskGraphVerificationReport)
@@ -24748,6 +24796,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         goal: currentAnalyst.goal, role: "analyst", taskStatus: "completed", resultState: "valid", roleResultStatus: "completed",
         verification: { status: "passed", checks: expect.arrayContaining([
           expect.objectContaining({ kind: "findings_cover_scout_candidates_gte", minimumPercent: 25, status: "passed" }),
+          expect.objectContaining({ kind: "finding_count_gte", minimum: 1, status: "passed" }),
         ]) },
       })
       expect(terminalProof.historicalDetails).toEqual(historicalIndices.map(() => null))
@@ -24772,8 +24821,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   it("restarts a two-Scout delta repair and adopts a fresh verified Analyst on the same Root",
     () => runAnalystRepairContinuation("retain"), 120_000)
 
-  it("rebuilds both Scout groups and completes the same repaired Objective after a non-location steer",
-    () => runAnalystRepairContinuation("rebuild"), 120_000)
+  it("rebuilds both Scout groups for a findings-only Objective after a non-location steer",
+    () => runAnalystRepairContinuation("rebuild-findings-only"), 120_000)
 
   it("rebuilds both Scout groups after a non-location steer while keeping the Objective candidate count",
     () => runAnalystRepairContinuation("rebuild-with-objective-count"), 120_000)
