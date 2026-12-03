@@ -1,5 +1,5 @@
 import type { DiscoveryShortlistFailureCode, DiscoveryShortlistResult } from "./subagents/discovery-shortlist.js"
-import { TASK_GRAPH_TEMPLATES } from "./subagents/task-graph-templates.js"
+import { TASK_GRAPH_TEMPLATES } from "./subagents/task-graph-template-definitions.js"
 
 export type InteractiveDiscoveryShortlistProjection = Readonly<{
   schemaVersion: 1
