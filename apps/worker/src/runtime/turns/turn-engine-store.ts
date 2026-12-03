@@ -15,7 +15,7 @@ import { updateItemWithJobSourceProofWithClient } from "../tools/job-source-proo
 import { admitCommittedAgendaModelStart, admitPreAgendaStep } from "../canonical-turn-agenda-resume.js"
 import { committedAgendaRetirement, retireCommittedAgendaStep, type AgendaStepRetirement } from "./turn-committed-agenda-supersession.js"
 import { admitAgendaSuccessorModelStart, appendAfterAgendaAdmission, appendAgendaSuccessorStart, lockNextAgendaSuccessor } from "./turn-execution-agenda-supersession.js"
-import { admitFreshObjectiveAgendaModelStart, prepareFreshObjectiveAgendaAdmission } from "./turn-ordinary-objective-agenda-admission.js"
+import { admitFreshObjectiveAgendaModelStart, prepareFreshObjectiveAgendaAdmission, type FreshObjectiveAdmissionObserver } from "./turn-ordinary-objective-agenda-admission.js"
 import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
 function json(value: RepositoryJsonValue): string { return JSON.stringify(value) }
 function sameJson(left: unknown, right: unknown): boolean { return JSON.stringify(toRepositoryJson(left)) === JSON.stringify(toRepositoryJson(right)) }
@@ -28,7 +28,7 @@ function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: nu
   }
 }
 export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: TurnEngineTerminalGuard,
-  options: { readonly enableJobSourceProofWrites?: boolean } = {}): TurnEngineStore {
+  options: { readonly enableJobSourceProofWrites?: boolean; readonly freshObjectiveAgendaAdmissionObserver?: FreshObjectiveAdmissionObserver } = {}): TurnEngineStore {
   const enableJobSourceProofWrites = options.enableJobSourceProofWrites ?? process.env.AGENT_SCOUT_JOB_SOURCE_PROOF_WRITES_ENABLED === "true"
   return attachTurnQuestionStore({
     async resolveNativeSemanticProgressMode(input) {
@@ -99,7 +99,8 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
         })
         successorCommitPending = !!agendaSuccessor
         const prepareAdmission = !agendaSuccessor && await prepareFreshObjectiveAgendaAdmission(client, input.owner,
-          { stepId: result.rows[0].id, ordinal, initialCursor: input.inputThroughSequence, profile: input.modelProfileSnapshot })
+          { stepId: result.rows[0].id, ordinal, initialCursor: input.inputThroughSequence, profile: input.modelProfileSnapshot },
+          options.freshObjectiveAgendaAdmissionObserver)
         await client.query("COMMIT"); committed = true
         const ordinaryAgenda = prepareAdmission ? prepareAdmission() : undefined
         return { id: result.rows[0].id, ordinal, ...(agendaSuccessor ? { agendaSuccessor } : {}), ...(ordinaryAgenda ? { ordinaryAgenda } : {}) }
@@ -228,7 +229,7 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
       if (!proof) return (await appendTurnEngineEventBatch(pool, [input]))[0]!
       return appendAfterAgendaAdmission(pool, input, client => {
         if ("retirement" in proof) return admitAgendaSuccessorModelStart(client, proof, input)
-        if ("kind" in proof) return admitFreshObjectiveAgendaModelStart(client, proof, input)
+        if ("kind" in proof) return admitFreshObjectiveAgendaModelStart(client, proof, input, options.freshObjectiveAgendaAdmissionObserver)
         return admitCommittedAgendaModelStart(client, proof, input)
       })
     },
