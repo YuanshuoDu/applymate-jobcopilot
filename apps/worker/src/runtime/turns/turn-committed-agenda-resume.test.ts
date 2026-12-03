@@ -79,6 +79,7 @@ describe("private committed Root agenda evidence", () => {
 
   it.each([
     [{ ...agenda, actor: "user" }],
+    [{ ...agenda, userId: "foreign-owner" }],
     [{ ...agenda, causationId: null }],
     [{ ...agenda, payload: { ...receipt, resumeFence: { inputThroughSequence: "8", consumedInputIds: step.inputIds } } }],
     [{ ...agenda, taskId: "another-root" }],
@@ -109,6 +110,44 @@ describe("private committed Root agenda evidence", () => {
       ? COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION : COGNITIVE_AGENDA_RECEIPT_SCHEMA_VERSION)
     expect(committedAgendaReceipt(saved, input)).toEqual(receipt)
   })
+
+  it("preserves an exact historical first Step with no plan and unknown progress", () => {
+    const { taskGraphRevision: _revision, ...withoutPlan } = context
+    const input = {
+      ...receiptInputAt(),
+      context: { ...withoutPlan, blocks: [{ ...progressBlock(1), content: {
+        schemaVersion: TASK_GRAPH_OBJECTIVE_PROGRESS_SCHEMA_VERSION, advisory: true, revision: null,
+        requirements: [{ id: "location-0", kind: "candidate_location_in", locations: ["berlin"], status: "unknown" }],
+      } }] },
+      agenda: buildCognitiveActionAgenda(withoutPlan),
+    }
+    const historical = buildCognitiveAgendaStepReceipt({ ...input, context: withoutPlan })
+    expect(historical).toMatchObject({ schemaVersion: COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION,
+      planRevision: null, objectiveProgressSnapshot: null })
+    const saved = readCommittedAgenda([{ ...agenda, payload: historical }], scope, step)!
+    expect(committedAgendaReceipt(saved, input)).toEqual(historical)
+  })
+
+  it.each(["malformed", "duplicate", "foreign source", "rewound checkpoint", "changed context inputs", "unavailable graph"] as const)(
+    "rejects a historical v2 receipt when current evidence is %s", condition => {
+      const saved = readCommittedAgenda([agenda], scope, step)!
+      const block = progressBlock(1)
+      const blocks = condition === "malformed" ? [{ ...block, content: { invalid: true } }]
+        : condition === "duplicate" ? [block, block]
+          : condition === "foreign source" ? [{ ...block, source: "user_input" }]
+            : condition === "unavailable graph" ? [{ ...block, content: {
+              schemaVersion: TASK_GRAPH_OBJECTIVE_PROGRESS_SCHEMA_VERSION, advisory: true, revision: null,
+              requirements: [{ id: "location-0", kind: "candidate_location_in", locations: ["berlin"], status: "unknown" }],
+            } }] : [block]
+      const original = receiptInputAt(goalDigest, 4, blocks)
+      const input = condition === "rewound checkpoint" ? {
+        ...original, context: { ...original.context, inputThroughSequence: 8n },
+      } : condition === "changed context inputs" ? {
+        ...original, context: { ...original.context, consumedInputIds: ["other-input"] },
+      } : original
+      expect(committedAgendaReceipt(saved, input)).toBeNull()
+    },
+  )
 
   it("rejects a changed historical Goal, input checkpoint, base agenda, or current progress evidence", () => {
     const saved = readCommittedAgenda([agenda], scope, step)!

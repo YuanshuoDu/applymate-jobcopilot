@@ -1,6 +1,7 @@
 import type pg from "pg"
 import { canonicalJson } from "@jobcopilot/shared"
 import { objectiveProgressSnapshotFromContext } from "../context/task-graph-objective-progress-delta.js"
+import { TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID } from "../context/task-graph-objective-progress.js"
 import { buildCognitiveAgendaStepReceipt, rebuildUnprojectedAgendaForResume } from "./cognitive-agenda-progress-delta.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION, cognitiveAgendaReceiptIdempotencyKey,
   parseCognitiveAgendaReceipt, type CognitiveAgendaReceipt } from "./cognitive-agenda-receipt.js"
@@ -96,17 +97,21 @@ export function committedAgendaReceipt(
 ): CognitiveAgendaReceipt | null {
   const { scope, context } = input
   if (input.rootTaskId !== scope.taskId || context.sessionId !== scope.sessionId || context.turnId !== scope.turnId
-    || context.stepId !== scope.stepId) return null
+    || context.stepId !== scope.stepId || context.inputThroughSequence !== input.inputThroughSequence
+    || canonicalJson(context.consumedInputIds) !== canonicalJson(input.consumedInputIds)) return null
   const stored = parseCognitiveAgendaReceipt(JSON.parse(expected.receiptJson) as unknown, scope)
   if (!stored?.resumeFence || stored.resumeFence.inputThroughSequence !== input.inputThroughSequence.toString()
     || canonicalJson(stored.resumeFence.consumedInputIds) !== canonicalJson(input.consumedInputIds)) return null
   const current = buildCognitiveAgendaStepReceipt(input)
   if (!current) return null
 
+  const progress = objectiveProgressSnapshotFromContext(context)
   if (stored.schemaVersion === COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION && stored.objectiveProgressSnapshot === null
-    && objectiveProgressSnapshotFromContext(context) !== null) {
+    && progress === null && context.blocks.some(block => block.id === `observation:${TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID}`)) return null
+  if (stored.schemaVersion === COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION && stored.objectiveProgressSnapshot === null
+    && progress !== null) {
     // Only the previously committed unprojected shape can use the old projection.
-    if (stored.goalRevision === null) return null
+    if (stored.goalRevision === null || (progress.revision === null && input.agenda.planRevision !== null)) return null
     const prior = rebuildUnprojectedAgendaForResume(input)
     return prior && canonicalJson(prior) === expected.receiptJson ? stored : null
   }
