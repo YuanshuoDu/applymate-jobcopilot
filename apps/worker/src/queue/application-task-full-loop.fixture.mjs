@@ -231,19 +231,19 @@ async function startSite() {
         reviewedSubmitCount, reviewedBrowserWritesSealed, deniedBrowserWriteCount, ...reviewedReceiver.stats(),
         blocked, requests, browserTrace, browserProgress })}`)
       if (line === "shutdown") {
-        process.stdin.pause()
-        for (const response of held) response.destroy()
-        for (const socket of proxySockets) socket.destroy()
-        for (const socket of siteSockets) socket.destroy()
-        void Promise.all([
-          new Promise(resolve => proxy.close(() => resolve())),
-          new Promise(resolve => site.close(() => resolve())),
-          new Promise(resolve => reviewedReceiver.server.close(() => resolve())),
-        ]).then(() => Promise.all([SOCKET, reviewedReceiverSocket].map(path => unlink(path).catch(error => {
-          if (error?.code !== "ENOENT") throw error
-        })))).catch(error => {
-          process.stderr.write(`FIXTURE_SHUTDOWN_FAILED ${error instanceof Error ? error.message : String(error)}\n`)
+        process.stdin.destroy()
+        for (const resource of [...held, ...proxySockets, ...siteSockets]) resource.destroy()
+        void Promise.allSettled([proxy, site, reviewedReceiver.server].map(server => new Promise((resolve, reject) =>
+          server.close(error => error ? reject(error) : resolve())
+        ))).then(async closed => {
+          const removed = await Promise.allSettled([SOCKET, reviewedReceiverSocket].map(path => unlink(path).catch(error => {
+            if (error?.code !== "ENOENT") throw error
+          })))
+          if (closed.concat(removed).every(result => result.status === "fulfilled")) return
+          process.exitCode = 1
+          process.stderr.write("FIXTURE_SHUTDOWN_FAILED\n")
         })
+        return
       }
     }
   })

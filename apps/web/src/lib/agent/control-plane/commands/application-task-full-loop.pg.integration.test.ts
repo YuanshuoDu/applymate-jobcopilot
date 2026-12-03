@@ -265,6 +265,7 @@ const { Queue } = workerRequire("bullmq") as { Queue: new (name: string, options
   disconnect(): Promise<void>
 } }
 let site: Child | undefined
+let siteReady = false
 let worker: Child | undefined
 let applyQueue: InstanceType<typeof Queue> | undefined
 let turnQueue: InstanceType<typeof Queue> | undefined
@@ -2002,6 +2003,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     await startReviewedBridge()
     site = spawnFixture("site")
     await waitLine(site, "FIXTURE_READY")
+    siteReady = true
     worker = spawnFixture("worker")
     await waitLine(worker, "WORKER_READY", 90_000)
   }, 120_000)
@@ -2009,7 +2011,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   afterAll(async () => {
     let cleanupError: unknown
     try { await stopFixture(worker) } catch (error) { cleanupError = error }
-    try { await stopFixture(site) } catch (error) { cleanupError ??= error }
+    try {
+      await stopFixture(site)
+      if (site && site.exitCode !== 0) throw new Error("Fixture site did not exit cleanly")
+    } catch (error) { cleanupError ??= error }
     try { await stopReviewedBridge() } catch (error) { cleanupError ??= error }
     try { await cleanRunArtifacts() } catch (error) { cleanupError ??= error }
     const queueCloseDeadline = Date.now() + 4_000
@@ -4318,10 +4323,25 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await cleanup("receiver", async () => {
         if (!receiverArming) return
         reviewedBrowserContained = false
-        await stopFixture(receiver)
-        if (receiver.exitCode !== 0) throw new Error("parked_settled_receiver_join_unconfirmed")
-        site = spawnFixture("site")
-        await waitLine(site, "FIXTURE_READY")
+        siteReady = false
+        let joinFailed = false
+        try { await stopFixture(receiver) } catch { joinFailed = true }
+        const stopped = exited(receiver)
+        if (joinFailed || !stopped || receiver.exitCode !== 0) {
+          cleanupFailure ??= "receiver"
+          const outcome = !stopped ? "unconfirmed" : receiver.signalCode ? "signaled" : "failed"
+          console.error("PARKED_SETTLED_RECEIVER_SHUTDOWN " + outcome)
+        }
+        if (!stopped) return
+        try {
+          site = spawnFixture("site")
+          await waitLine(site, "FIXTURE_READY")
+          if (exited(site)) throw new Error("parked_settled_receiver_replacement_exited")
+          siteReady = true
+        } catch (error) {
+          console.error("PARKED_SETTLED_RECEIVER_REPLACEMENT_FAILED")
+          throw error
+        }
       })
       if (!cleanupFailure && !applyWasPaused) {
         await cleanup("resume", () => queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 10_000))
@@ -4338,7 +4358,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   it("requires the actual native multipart attachment before one protected submission and receipt", async ({ onTestFinished }) => {
     if (!reviewedBrowserContained) await witnessBrowserContainment()
     const receiver = site, receiverCommands = receiver?.stdin
-    if (!receiver || !receiverCommands) throw new Error("reviewed_multipart_receiver_unavailable")
+    if (!receiver || !receiverCommands || !siteReady || exited(receiver)) throw new Error("reviewed_multipart_receiver_unavailable")
     await stopFixture(worker)
     const submitWorker = spawnFixture("reviewed-submit-worker")
     worker = submitWorker
@@ -4480,12 +4500,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
 })
 
 async function requestFixtureStats(): Promise<FixtureStats> {
-  if (!site?.stdin) throw new Error("Fixture site is unavailable")
-  const previous = site.lines.filter(line => line.startsWith("FIXTURE_STATE ")).length
-  site.stdin.write("stats\n")
+  const receiver = site
+  if (!receiver?.stdin || !siteReady || exited(receiver)) throw new Error("Fixture site is unavailable")
+  const previous = receiver.lines.filter(line => line.startsWith("FIXTURE_STATE ")).length
+  receiver.stdin.write("stats\n")
   const until = Date.now() + 5_000
   while (Date.now() < until) {
-    const lines = site.lines.filter(line => line.startsWith("FIXTURE_STATE "))
+    const lines = receiver.lines.filter(line => line.startsWith("FIXTURE_STATE "))
     if (lines.length > previous) return JSON.parse(lines[lines.length - 1]!.slice("FIXTURE_STATE ".length)) as FixtureStats
     await delay(20)
   }

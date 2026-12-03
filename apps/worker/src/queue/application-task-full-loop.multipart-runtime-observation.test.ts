@@ -1,3 +1,6 @@
+import { spawn } from "node:child_process"
+import { createInterface } from "node:readline"
+
 import { describe, expect, it, vi } from "vitest"
 import { APPROVED_FILL_RESUME_MODEL_GUIDANCE } from "../runtime/application-fill-resume-admission.js"
 
@@ -30,6 +33,98 @@ const createObservation = async (emit: (line: string) => void) =>
 
 const createFixtureModel = async (input?: Parameters<FixtureModelSupport["fixtureModel"]>[0]) =>
   (await vi.importActual<FixtureModelSupport>("./application-task-full-loop.fixture-support.mjs")).fixtureModel(input)
+
+const siteFixture = new URL("./application-task-full-loop.fixture.mjs", import.meta.url)
+const siteShutdownProbe = String.raw`
+  import { EventEmitter } from "node:events"
+  import { writeSync } from "node:fs"
+  import { createRequire, syncBuiltinESMExports } from "node:module"
+  const [fixture, failure] = process.argv.slice(1)
+  const require = createRequire(import.meta.url)
+  const [http, https, fs] = ["node:http", "node:https", "node:fs/promises"].map(name => require(name))
+  const report = line => writeSync(1, line + "\n")
+  const server = (name, handler) => Object.assign(new EventEmitter(), {
+    listen(...args) {
+      const socket = new EventEmitter()
+      socket.destroy = () => { report("SOCKET_CLOSED " + name); socket.emit("close") }
+      this.emit("connection", socket)
+      if (name === "site") {
+        const held = new EventEmitter()
+        held.destroy = () => { report("HELD_RESPONSE_CLOSED"); held.emit("close") }
+        handler({ method: "POST", url: "/example/jobs/1", resume() {} }, held)
+      }
+      args.at(-1)()
+    },
+    close(callback) {
+      setImmediate(() => {
+        report("LISTENER_CLOSED " + name)
+        callback(failure === "close" && name === "receiver" ? new Error("synthetic close error") : undefined)
+      })
+    },
+  })
+  let frontDoor = true
+  https.createServer = (_tls, handler) => {
+    const name = frontDoor ? "site" : "receiver"
+    frontDoor = false
+    return server(name, handler)
+  }
+  http.createServer = handler => server("proxy", handler)
+
+  const socketPath = "fixture-site", receiverPath = socketPath + ".rs", tlsPath = "fixture-tls"
+  const { readFile, chmod, unlink } = fs
+  fs.readFile = async (path, ...args) => path === tlsPath ? Buffer.from("fixture") : readFile(path, ...args)
+  fs.chmod = async (path, mode) => path === receiverPath ? undefined : chmod(path, mode)
+  let startup = true
+  fs.unlink = async path => {
+    if (path !== socketPath && path !== receiverPath) return unlink(path)
+    if (startup && path === socketPath) { startup = false; return }
+    report(path === socketPath ? "FILE_UNLINKED site" : "FILE_UNLINKED receiver")
+    if (failure === "unlink" && path === socketPath) throw new Error("synthetic unlink error")
+  }
+  syncBuiltinESMExports()
+  Object.assign(process.env, {
+    APPLICATION_TASK_FULL_LOOP_SOCKET_PATH: socketPath,
+    APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH: "fixture-bridge",
+    AGENT_TEST_TLS_CERT_PATH: tlsPath,
+    AGENT_TEST_TLS_KEY_PATH: tlsPath,
+    AGENT_TEST_TLS_CA_PATH: tlsPath,
+  })
+  delete process.env.WORKBENCH_SUBMIT_RECOVERY_SOCKET
+  process.argv = [process.execPath, "fixture", "site"]
+  await import(fixture)
+`
+
+describe("synthetic full-loop receiver shutdown", () => {
+  it.each([["none", 0], ["close", 1], ["unlink", 1]])("exits with its parent pipe still open (%s)", async (failure, code) => {
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", siteShutdownProbe, siteFixture.href, failure], {
+      cwd: new URL("../../", import.meta.url), stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+    })
+    const lines: string[] = [], errors: string[] = []
+    createInterface({ input: child.stdout }).on("line", line => lines.push(line))
+    createInterface({ input: child.stderr }).on("line", line => errors.push(line))
+    child.stdin.on("error", () => { errors.push("FIXTURE_TEST_STDIN_FAILED") })
+    const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+      child.once("error", reject)
+      child.once("close", (code, signal) => resolve({ code, signal }))
+    })
+    try {
+      await expect.poll(() => lines.includes("FIXTURE_READY"), { timeout: 2_000 }).toBe(true)
+      child.stdin.write("shutdown\nstats\n")
+      await expect.poll(() => child.exitCode, { timeout: 2_000 }).toBe(code)
+      expect(await closed).toEqual({ code, signal: null })
+      expect(child.stdin.writableEnded).toBe(false)
+      expect(lines.slice(lines.indexOf("FIXTURE_READY") + 1)).toEqual([
+        "HELD_RESPONSE_CLOSED", "SOCKET_CLOSED proxy", "SOCKET_CLOSED site", "SOCKET_CLOSED receiver",
+        "LISTENER_CLOSED proxy", "LISTENER_CLOSED site", "LISTENER_CLOSED receiver",
+        "FILE_UNLINKED site", "FILE_UNLINKED receiver",
+      ])
+      expect(errors).toEqual(code === 0 ? [] : ["FIXTURE_SHUTDOWN_FAILED"])
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill()
+      await closed
+    }
+  })
+})
 
 const guidanceMessage = `[harness context layer=system trust=system source=harness]\n${JSON.stringify(APPROVED_FILL_RESUME_MODEL_GUIDANCE)}`
 type FixtureMessage = { role: string; content: unknown[] }
