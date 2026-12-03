@@ -307,6 +307,64 @@ const PARKED_SETTLED_WORKER_MARKERS = new Set([
   "PARKED_SETTLED_FILL_READY", "PARKED_SETTLED_APPLY_ARMED", "REVIEWED_MULTIPART_CAPTURE bound",
   "REVIEWED_MULTIPART_START_ACKNOWLEDGED", "REVIEWED_MULTIPART_RECEIPT_OBSERVING", "REVIEWED_MULTIPART_RECEIPT_VERIFIED",
 ])
+const PARKED_SETTLED_CAPTURE_PREFIX = "REVIEWED_MULTIPART_CAPTURE "
+const PARKED_SETTLED_CAPTURE_STATES = new Set(["bound", "attachment_unavailable", "headers_unavailable", "attachment_mismatch",
+  "first_name_mismatch", "length_mismatch"])
+const PARKED_SETTLED_CAPTURE_DETAIL_PREFIX = "REVIEWED_MULTIPART_CAPTURE_DETAIL "
+const PARKED_SETTLED_CAPTURE_DETAIL_STATES = new Set(["wire_body_missing", "wire_body_empty", "wire_body_oversized",
+  "multipart_structure_rejected", "attachment_part_missing", "attachment_part_ambiguous", "attachment_part_invalid",
+  "attachment_binding_mismatch", "first_name_mismatch", "request_headers_rejected", "declared_length_mismatch",
+  "capture_exception", "bound"])
+const PARKED_SETTLED_RELEASE_PREFIX = "REVIEWED_MULTIPART_RELEASE "
+const PARKED_SETTLED_RELEASE_STATES = new Set(["already_used", "signal_aborted", "request_not_observed", "request_mismatch",
+  "capture_rejected", "signal_aborted_after_capture", "start_uncertain", "start_acknowledged"])
+const PARKED_SETTLED_APPLY_PHASE_PREFIX = "PARKED_SETTLED_APPLY_PHASE "
+const PARKED_SETTLED_APPLY_WEB_PHASES = new Set(["queue_preflight", "receiver_arm_command", "receiver_arm_wait",
+  "worker_start_command", "worker_armed_wait", "post_arm_queue_preflight", "worker_count_check", "complete"])
+const PARKED_SETTLED_APPLY_WORKER_PHASES = new Set(["worker_start_command", "worker_exact_intent", "worker_queue_preflight",
+  "worker_guarded_setup", "worker_registration", "worker_last_readiness", "worker_armed_marker"])
+function parseParkedSettledApplyWorkerPhase(line: unknown): string | null {
+  if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX)) return null
+  const phase = line.slice(PARKED_SETTLED_APPLY_PHASE_PREFIX.length)
+  return PARKED_SETTLED_APPLY_WORKER_PHASES.has(phase) ? phase : null
+}
+function sanitizeParkedSettledApplyWorkerLine(line: string): string {
+  if (line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX) && parseParkedSettledApplyWorkerPhase(line) === null) {
+    return `${PARKED_SETTLED_APPLY_PHASE_PREFIX}invalid`
+  }
+  if (line.startsWith(PARKED_SETTLED_CAPTURE_PREFIX)
+    && !PARKED_SETTLED_CAPTURE_STATES.has(line.slice(PARKED_SETTLED_CAPTURE_PREFIX.length))) {
+    return `${PARKED_SETTLED_CAPTURE_PREFIX}invalid`
+  }
+  if (line.startsWith(PARKED_SETTLED_CAPTURE_DETAIL_PREFIX)
+    && !PARKED_SETTLED_CAPTURE_DETAIL_STATES.has(line.slice(PARKED_SETTLED_CAPTURE_DETAIL_PREFIX.length))) {
+    return `${PARKED_SETTLED_CAPTURE_DETAIL_PREFIX}invalid`
+  }
+  if (line.startsWith(PARKED_SETTLED_RELEASE_PREFIX)
+    && !PARKED_SETTLED_RELEASE_STATES.has(line.slice(PARKED_SETTLED_RELEASE_PREFIX.length))) {
+    return `${PARKED_SETTLED_RELEASE_PREFIX}invalid`
+  }
+  return line
+}
+function isParkedSettledWorkerMarker(line: string): boolean {
+  return PARKED_SETTLED_WORKER_MARKERS.has(line)
+    || line.startsWith(PARKED_SETTLED_CAPTURE_PREFIX)
+    && (PARKED_SETTLED_CAPTURE_STATES.has(line.slice(PARKED_SETTLED_CAPTURE_PREFIX.length)) || line === `${PARKED_SETTLED_CAPTURE_PREFIX}invalid`)
+    || line.startsWith(PARKED_SETTLED_CAPTURE_DETAIL_PREFIX)
+    && (PARKED_SETTLED_CAPTURE_DETAIL_STATES.has(line.slice(PARKED_SETTLED_CAPTURE_DETAIL_PREFIX.length))
+      || line === `${PARKED_SETTLED_CAPTURE_DETAIL_PREFIX}invalid`)
+    || line.startsWith(PARKED_SETTLED_RELEASE_PREFIX)
+    && (PARKED_SETTLED_RELEASE_STATES.has(line.slice(PARKED_SETTLED_RELEASE_PREFIX.length)) || line === `${PARKED_SETTLED_RELEASE_PREFIX}invalid`)
+}
+function parkedSettledApplyArmingDiagnostic(webPhase: unknown, lines: readonly string[] | undefined) {
+  const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX))
+  const workerPhase = markers.length === 0 ? "not_observed" : markers.length > 1 ? "ambiguous"
+    : parseParkedSettledApplyWorkerPhase(markers[0]) ?? "invalid"
+  return {
+    webPhase: typeof webPhase === "string" && PARKED_SETTLED_APPLY_WEB_PHASES.has(webPhase) ? webPhase : "unclassified",
+    workerPhase,
+  }
+}
 const PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX = "PARKED_SETTLED_WAKE_DIAGNOSTIC "
 const PARKED_SETTLED_WAKE_DIAGNOSTIC_CATEGORIES = new Set(["permission_denied", "transaction_aborted", "deadlock", "serialization",
   "constraint", "connection", "postgres_other", "non_postgres_query_error", "non_query"])
@@ -428,9 +486,12 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       pending += String(chunk)
       const parts = pending.split("\n")
       pending = parts.pop() ?? ""
-      const lines = parts.map(line => line.trim()).filter(line => mode === "workbench-submit-recovery-publisher"
+      const lines = parts.map(line => line.trim())
+        .map(line => mode === "parked-settled-fill-worker" ? sanitizeParkedSettledApplyWorkerLine(line) : line)
+        .filter(line => mode === "workbench-submit-recovery-publisher"
         ? line === WORKBENCH_SUBMIT_RECOVERY_READY || line === WORKBENCH_SUBMIT_RECOVERY_SCAN || line === WORKBENCH_SUBMIT_RECOVERY_SCAN_EMPTY
-        : mode === "parked-settled-fill-worker" ? PARKED_SETTLED_WORKER_MARKERS.has(line)
+        : mode === "parked-settled-fill-worker" ? isParkedSettledWorkerMarker(line)
+          || line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX)
           || parseParkedSettledWakeDiagnostic(line) !== null : Boolean(line))
       target.push(...lines)
       if (target === child.lines) {
@@ -1515,6 +1576,580 @@ describe("Parked settled wake timeout diagnostic", () => {
       proof: { ...proof, headerGap: { family: "turn.input", reason: "size_limit" } } })}`)).toBeNull()
     expect(parseParkedSettledWakeDiagnostic(`${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}${JSON.stringify({ ...base,
       proof: { ...proof, headerGap: { family: "turn", reason: "raw_error" } } })}`)).toBeNull()
+  })
+})
+
+describe("Parked settled Apply arming diagnostic", () => {
+  it("projects only the fixed Web and Worker phase enums", () => {
+    expect(parkedSettledApplyArmingDiagnostic("receiver_arm_wait", [
+      `${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_exact_intent`,
+    ])).toEqual({ webPhase: "receiver_arm_wait", workerPhase: "worker_exact_intent" })
+    expect(parkedSettledApplyArmingDiagnostic("private detail", [])).toEqual({
+      webPhase: "unclassified", workerPhase: "not_observed",
+    })
+    expect(parkedSettledApplyArmingDiagnostic("worker_start_command", [
+      `${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_registration private detail`,
+    ])).toEqual({ webPhase: "worker_start_command", workerPhase: "invalid" })
+    expect(parkedSettledApplyArmingDiagnostic("worker_start_command", [
+      `${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_registration`,
+      `${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_last_readiness`,
+    ])).toEqual({ webPhase: "worker_start_command", workerPhase: "ambiguous" })
+  })
+
+  it("collects only known capture and release outcomes and replaces arbitrary marker text", () => {
+    expect(sanitizeParkedSettledApplyWorkerLine(`${PARKED_SETTLED_CAPTURE_PREFIX}headers_unavailable`))
+      .toBe(`${PARKED_SETTLED_CAPTURE_PREFIX}headers_unavailable`)
+    expect(sanitizeParkedSettledApplyWorkerLine(`${PARKED_SETTLED_CAPTURE_PREFIX}private detail`))
+      .toBe(`${PARKED_SETTLED_CAPTURE_PREFIX}invalid`)
+    expect(sanitizeParkedSettledApplyWorkerLine(`${PARKED_SETTLED_RELEASE_PREFIX}request_not_observed`))
+      .toBe(`${PARKED_SETTLED_RELEASE_PREFIX}request_not_observed`)
+    expect(sanitizeParkedSettledApplyWorkerLine(`${PARKED_SETTLED_RELEASE_PREFIX}private detail`))
+      .toBe(`${PARKED_SETTLED_RELEASE_PREFIX}invalid`)
+    expect(isParkedSettledWorkerMarker(`${PARKED_SETTLED_CAPTURE_PREFIX}invalid`)).toBe(true)
+    expect(isParkedSettledWorkerMarker("private detail")).toBe(false)
+  })
+})
+
+const PARKED_SETTLED_SYNTHETIC_DIAGNOSTIC_PREFIX = "PARKED_SETTLED_SYNTHETIC_REQUEST_DIAGNOSTIC "
+const PARKED_SETTLED_SYNTHETIC_READBACK_MS = 2_000
+const PARKED_SETTLED_SYNTHETIC_EVENT_LIMIT = 12
+const PARKED_SETTLED_QUEUE_STATES = new Map([
+  ["wait", "waiting"], ["waiting", "waiting"], ["active", "active"], ["delayed", "delayed"],
+  ["paused", "paused"], ["waiting-children", "waiting_children"], ["completed", "completed"], ["failed", "failed"],
+])
+const PARKED_SETTLED_TASK_STATUSES = new Set(["discovered", "analyzing", "generating_materials", "queued", "filling", "waiting_for_user",
+  "waiting_for_authorization", "submitted", "skipped", "failed", "cancelled"])
+const PARKED_SETTLED_TASK_CHECKPOINTS = new Set(["form_filled", "submission_authorized", "browser_active", "submission_request_started",
+  "submission_uncertain", "submission_verified", "submission_blocked", "user_takeover", "turn_stopped_before_submit"])
+const PARKED_SETTLED_JOB_STATUSES = new Set(["saved", "applied", "interview", "offer", "rejected"])
+const PARKED_SETTLED_JOB_STATES = new Set(["draft", "ready_to_apply", "queued", "submitting", "submitted"])
+const PARKED_SETTLED_APPROVAL_STATES = new Set(["pending", "approved", "consumed", "rejected", "expired"])
+const PARKED_SETTLED_ATTEMPT_STATES = new Set(["reserved", "submitted", "failed"])
+const PARKED_SETTLED_EVENT_TYPES = ["submission_queued", "submission_execution_started", "submission_execution_settled",
+  "submission_terminal_observed"] as const
+type ParkedSettledSyntheticScope = Readonly<{ userId: string; sessionId: string; jobId: string; applicationTaskId: string
+  fillTurnId: string; workerTaskId: string; approvalId: string; constraintHash: string; artifactHash: string; rootTaskId: string; dispatchId: string }>
+type ParkedSettledSyntheticReadResult<T> = Readonly<{ available: true; value: T }> | Readonly<{ available: false }>
+type ParkedSettledSyntheticDatabase = Readonly<{
+  dispatch: ParkedSettledSyntheticReadResult<unknown>
+  applicationTask: ParkedSettledSyntheticReadResult<unknown>
+  job: ParkedSettledSyntheticReadResult<unknown>
+  approval: ParkedSettledSyntheticReadResult<unknown>
+  attempts: ParkedSettledSyntheticReadResult<unknown>
+  events: ParkedSettledSyntheticReadResult<unknown>
+  settledResume: ParkedSettledSyntheticReadResult<unknown>
+}>
+type ParkedSettledSyntheticReadback = Readonly<{
+  database: ParkedSettledSyntheticReadResult<ParkedSettledSyntheticDatabase>
+  queue: ParkedSettledSyntheticReadResult<unknown>
+}>
+type ParkedSettledSyntheticDiagnostic = Readonly<{
+  queueResumeReturned: boolean
+  markers: Readonly<{ receiverArmed: boolean; workerArmed: boolean; receiverAccepted: boolean; captureBound: boolean;
+    captureStatus: string; captureDetail: string; releaseOutcome: string; startAcknowledged: boolean; receiptObserving: boolean }>
+  dispatch: Readonly<{ publication: string; attempts: string; error: string }>
+  queueJob: string
+  lifecycle: Readonly<{
+    applicationTask: Readonly<{ status: string; checkpoint: string; workerTaskIdMatches: boolean | null }>
+    job: Readonly<{ status: string; workflowState: string }>
+    approval: Readonly<{ status: string; consumed: boolean | null; identityMatches: boolean | null }>
+    attempt: Readonly<{ count: string; state: string; identityMatches: boolean | null }>
+    events: Readonly<{ queued: string; started: string; settled: string; observed: string; executionPair: string }>
+    settledResume: string
+  }>
+}>
+
+function safeDiagnosticRead<T>(read: () => Promise<T>): Promise<ParkedSettledSyntheticReadResult<T>> {
+  return read().then(value => ({ available: true as const, value }), () => ({ available: false as const }))
+}
+
+function diagnosticRow(value: unknown): { row?: Record<string, unknown>; state: "one" | "missing" | "ambiguous" | "invalid" | "unavailable" } {
+  if (!Array.isArray(value)) return { state: "invalid" }
+  if (value.length === 0) return { state: "missing" }
+  if (value.length !== 1) return { state: "ambiguous" }
+  const row = jsonRecord(value[0])
+  return row ? { row, state: "one" } : { state: "invalid" }
+}
+
+function diagnosticState(value: unknown, allowed: ReadonlySet<string>, missing: string): string {
+  if (value === null || value === undefined) return missing
+  return typeof value === "string" && allowed.has(value) ? value : "other"
+}
+
+function diagnosticIdentityMatches(row: Record<string, unknown> | undefined, expected: Record<string, unknown>): boolean | null {
+  return row ? Object.entries(expected).every(([key, value]) => row[key] === value) : null
+}
+
+function diagnosticCount(count: number): "none" | "one" | "multiple" {
+  return count === 0 ? "none" : count === 1 ? "one" : "multiple"
+}
+
+function exactSyntheticEvent(event: Record<string, unknown>, scope: ParkedSettledSyntheticScope, type: string): boolean {
+  const data = jsonRecord(event.data)
+  if (!data || event.type !== type) return false
+  const identity = { applicationTaskId: scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId,
+    sessionId: scope.sessionId, fillTurnId: scope.fillTurnId, workerTaskId: scope.workerTaskId,
+    approvalId: scope.approvalId, constraintHash: scope.constraintHash }
+  if (!Object.entries(identity).every(([key, value]) => data[key] === value)) return false
+  if (type === "submission_queued") return event.actor === "user"
+    && isDeepStrictEqual(data, { ...identity, receiptId: scope.approvalId })
+  if (event.actor !== "worker") return false
+  if (type === "submission_execution_started" || type === "submission_execution_settled") {
+    return typeof data.executionId === "string" && data.executionId.length > 0
+      && Object.keys(data).sort().join(",") === ["applicationTaskId", "approvalId", "constraintHash", "executionId", "fillTurnId",
+        "jobId", "sessionId", "userId", "workerTaskId"].sort().join(",")
+  }
+  const terminalKeys = ["applicationTaskId", "userId", "jobId", "sessionId", "fillTurnId", "workerTaskId", "approvalId",
+    "receiptId", "constraintHash", "terminalState", "attemptsMade", "attempts"].sort()
+  return type === "submission_terminal_observed" && Object.keys(data).sort().join(",") === terminalKeys.join(",")
+    && data.receiptId === scope.approvalId && (data.terminalState === "completed" || data.terminalState === "failed")
+    && Number.isSafeInteger(data.attemptsMade) && Number.isSafeInteger(data.attempts) && Number(data.attemptsMade) >= 0
+    && Number(data.attempts) >= 1 && (data.terminalState !== "failed" || Number(data.attemptsMade) >= Number(data.attempts))
+}
+
+function diagnosticEventCategory(
+  events: readonly Record<string, unknown>[] | null, type: typeof PARKED_SETTLED_EVENT_TYPES[number],
+  scope: ParkedSettledSyntheticScope,
+): { category: string; exact: Record<string, unknown>[] } {
+  if (!events) return { category: "unavailable", exact: [] }
+  if (events.length >= PARKED_SETTLED_SYNTHETIC_EVENT_LIMIT) return { category: "ambiguous", exact: [] }
+  const typed = events.filter(event => event.type === type)
+  const exact = typed.filter(event => exactSyntheticEvent(event, scope, type))
+  if (typed.length !== exact.length) return { category: "mismatch", exact: [] }
+  return { category: diagnosticCount(exact.length), exact }
+}
+
+function projectParkedSettledLifecycle(
+  database: ParkedSettledSyntheticDatabase | null, scope: ParkedSettledSyntheticScope,
+) {
+  const unavailable = { available: false } as const
+  const taskRead = database?.applicationTask ?? unavailable, jobRead = database?.job ?? unavailable
+  const approvalRead = database?.approval ?? unavailable, attemptRead = database?.attempts ?? unavailable
+  const eventsRead = database?.events ?? unavailable, resumeRead = database?.settledResume ?? unavailable
+  const taskRows = taskRead.available ? diagnosticRow(taskRead.value) : { state: "unavailable" as const }
+  const taskIdentity = taskRows.state === "one" ? diagnosticIdentityMatches(taskRows.row, {
+    id: scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId, sessionId: scope.sessionId,
+    fillTurnId: scope.fillTurnId, fillTurnSessionId: scope.sessionId, fillTurnUserId: scope.userId,
+  }) : null
+  const task = { status: taskIdentity === true ? diagnosticState(taskRows.row?.status, PARKED_SETTLED_TASK_STATUSES, "missing")
+      : taskIdentity === false ? "mismatch" : taskRows.state,
+    checkpoint: taskIdentity === true ? diagnosticState(taskRows.row?.checkpoint, PARKED_SETTLED_TASK_CHECKPOINTS, "none")
+      : taskIdentity === false ? "mismatch" : taskRows.state,
+    workerTaskIdMatches: taskIdentity === true
+      ? typeof taskRows.row?.workerTaskId === "string" ? taskRows.row.workerTaskId === scope.workerTaskId
+        : taskRows.row?.workerTaskId === null ? false : null
+      : null }
+
+  const jobRows = jobRead.available ? diagnosticRow(jobRead.value) : { state: "unavailable" as const }
+  const jobIdentity = jobRows.state === "one" ? diagnosticIdentityMatches(jobRows.row, { id: scope.jobId, userId: scope.userId }) : null
+  const job = { status: jobIdentity === true ? diagnosticState(jobRows.row?.status, PARKED_SETTLED_JOB_STATUSES, "missing")
+      : jobIdentity === false ? "mismatch" : jobRows.state,
+    workflowState: jobIdentity === true ? diagnosticState(jobRows.row?.workflowState, PARKED_SETTLED_JOB_STATES, "missing")
+      : jobIdentity === false ? "mismatch" : jobRows.state }
+
+  const approvalRows = approvalRead.available ? diagnosticRow(approvalRead.value) : { state: "unavailable" as const }
+  const approvalIdentity = approvalRows.state === "one" ? diagnosticIdentityMatches(approvalRows.row, {
+    id: scope.approvalId, userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId,
+    taskId: scope.applicationTaskId, jobId: scope.jobId, toolCallId: `application-submit:${scope.applicationTaskId}`,
+    type: "submit_application", scopeHash: scope.constraintHash, resourceHash: scope.artifactHash,
+  }) : null
+  const approval = { status: approvalIdentity === true
+    ? diagnosticState(approvalRows.row?.status, PARKED_SETTLED_APPROVAL_STATES, "missing")
+    : approvalIdentity === false ? "mismatch" : approvalRows.state,
+    consumed: approvalIdentity === true ? approvalRows.row?.consumedAt instanceof Date ? true
+      : approvalRows.row?.consumedAt === null ? false : null
+      : approvalIdentity === false ? null : approvalIdentity,
+    identityMatches: approvalIdentity }
+
+  const attemptRows = attemptRead.available ? diagnosticRow(attemptRead.value) : { state: "unavailable" as const }
+  const attemptIdentity = attemptRows.state === "one" ? typeof attemptRows.row?.id === "string" && attemptRows.row.id.length > 0
+    && diagnosticIdentityMatches(attemptRows.row, {
+    userId: scope.userId, jobId: scope.jobId, receiptId: scope.approvalId,
+    constraintHash: scope.constraintHash, artifactHash: scope.artifactHash,
+  }) : null
+  const attempt = { count: attemptRows.state === "one" ? "one" : attemptRows.state === "missing" ? "none"
+    : attemptRows.state === "ambiguous" ? "multiple" : attemptRows.state,
+    state: attemptIdentity === true ? diagnosticState(attemptRows.row?.state, PARKED_SETTLED_ATTEMPT_STATES, "missing")
+      : attemptIdentity === false ? "mismatch" : attemptRows.state,
+    identityMatches: attemptIdentity }
+
+  const rawEvents = eventsRead.available ? eventsRead.value : null
+  const parsedEvents = Array.isArray(rawEvents) ? rawEvents.map(jsonRecord).filter((row): row is Record<string, unknown> => row !== null) : null
+  const events = Array.isArray(rawEvents) && parsedEvents?.length === rawEvents.length ? parsedEvents : null
+  const eventCategories = PARKED_SETTLED_EVENT_TYPES.map(type => diagnosticEventCategory(events, type, scope))
+  const [queued, started, settled, observed] = eventCategories
+  const executionPair = !events ? "unavailable" : events.length >= PARKED_SETTLED_SYNTHETIC_EVENT_LIMIT ? "ambiguous"
+    : started!.category === "mismatch" || settled!.category === "mismatch" ? "mismatch"
+      : started!.exact.length > 1 || settled!.exact.length > 1 ? "multiple"
+        : started!.exact.length === 0 && settled!.exact.length === 0 ? "none"
+          : started!.exact.length === 1 && settled!.exact.length === 1
+            ? jsonRecord(started!.exact[0]?.data)?.executionId === jsonRecord(settled!.exact[0]?.data)?.executionId
+              ? "exact_pair" : "mismatch"
+            : started!.exact.length === 1 ? "started_only" : "settled_only"
+
+  let settledResume = "unavailable"
+  if (resumeRead.available) {
+    const rawResumes = resumeRead.value
+    const parsedResumes = Array.isArray(rawResumes) ? rawResumes.map(jsonRecord).filter((row): row is Record<string, unknown> => row !== null) : null
+    const resumes = Array.isArray(rawResumes) && parsedResumes?.length === rawResumes.length ? parsedResumes : null
+    if (!resumes) settledResume = "invalid"
+    else if (resumes.length === 0) settledResume = "none"
+    else if (resumes.length !== 1) settledResume = "ambiguous"
+    else {
+      const row = resumes[0]!, payload = jsonRecord(row.payload)
+      const expectedKeys = ["schemaVersion", "constraintHash", "applicationTaskId", "userId", "jobId", "sessionId", "fillTurnId",
+        "workerTaskId", "rootTaskId", "approvalId", "submissionAttemptId", "executionId", "startedEventId", "settledEventId", "terminalEventId"].sort()
+      const expectedDigest = createHash("sha256").update(JSON.stringify([scope.applicationTaskId, scope.fillTurnId]), "utf8").digest("hex")
+      const attemptRow = attemptIdentity === true ? attemptRows.row : undefined
+      const startEventId = started!.exact[0]?.id, settledEventId = settled!.exact[0]?.id, observedEventId = observed!.exact[0]?.id
+      const executionId = jsonRecord(started!.exact[0]?.data)?.executionId
+      const eventsExact = executionPair === "exact_pair" && observed!.exact.length === 1
+        && typeof executionId === "string" && startEventId === `evt_${executionId}`
+        && new Set([startEventId, settledEventId, observedEventId]).size === 3
+      const payloadMatches = payload && Object.keys(payload).sort().join(",") === expectedKeys.join(",")
+        && payload.schemaVersion === "agent-harness.v2.settled-approved-fill-resume.v1"
+        && payload.constraintHash === scope.constraintHash && payload.applicationTaskId === scope.applicationTaskId
+        && payload.userId === scope.userId && payload.jobId === scope.jobId && payload.sessionId === scope.sessionId
+        && payload.fillTurnId === scope.fillTurnId && payload.workerTaskId === scope.workerTaskId
+        && payload.rootTaskId === scope.rootTaskId && payload.approvalId === scope.approvalId
+        && attemptRow && payload.submissionAttemptId === attemptRow.id
+        && eventsExact && payload.executionId === executionId
+        && payload.startedEventId === startEventId && payload.settledEventId === settledEventId
+        && payload.terminalEventId === observedEventId
+      const rowMatches = row.topic === "agent.reviewed-fill.settled-resume" && row.aggregateId === scope.sessionId
+        && row.id === `settled-fill-resume-outbox-${expectedDigest}` && row.idempotencyKey === `settled-fill-resume:${expectedDigest}`
+      settledResume = !payload || !rowMatches ? "mismatch" : payloadMatches ? "exact" : "present_unverified"
+    }
+  }
+  return { applicationTask: task, job, approval, attempt,
+    events: { queued: queued!.category, started: started!.category, settled: settled!.category,
+      observed: observed!.category, executionPair }, settledResume }
+}
+
+function projectParkedSettledSyntheticDiagnostic(input: Readonly<{
+  queueResumeReturned: boolean
+  receiverLines: readonly string[] | undefined
+  workerLines: readonly string[] | undefined
+  scope: ParkedSettledSyntheticScope
+  readback: ParkedSettledSyntheticReadback | null
+}>): ParkedSettledSyntheticDiagnostic {
+  const has = (lines: readonly string[] | undefined, marker: string) => lines?.includes(marker) === true
+  const markerState = (lines: readonly string[] | undefined, prefix: string, allowed: ReadonlySet<string>) => {
+    const matches = (lines ?? []).filter(line => line.startsWith(prefix))
+    if (matches.length === 0) return "not_observed"
+    if (matches.length !== 1) return "ambiguous"
+    const state = matches[0]!.slice(prefix.length)
+    return allowed.has(state) ? state : "invalid"
+  }
+  let publication = "unavailable", attempts = "unavailable", error = "unavailable", queueJob = "unavailable"
+  const readback = input.readback
+  if (readback) {
+    if (readback.database.available && readback.database.value.dispatch.available) {
+      const rows = readback.database.value.dispatch.value
+      if (!Array.isArray(rows)) publication = "invalid"
+      else if (rows.length === 0) publication = "missing"
+      else if (rows.length !== 1) publication = "ambiguous"
+      else {
+        const row = jsonRecord(rows[0])
+        if (!row || row.id !== input.scope.dispatchId || row.aggregateId !== input.scope.sessionId || row.topic !== "application.submit.dispatch") {
+          publication = "mismatch"
+        } else {
+          publication = row.publishedAt === null ? "unpublished"
+            : row.publishedAt instanceof Date && Number.isFinite(row.publishedAt.getTime()) ? "published" : "invalid"
+          attempts = typeof row.attemptCount === "number" && Number.isSafeInteger(row.attemptCount) && row.attemptCount >= 0
+            ? row.attemptCount === 0 ? "zero" : "positive" : "invalid"
+          error = diagnosticSubmitOutboxErrorCategory(row.lastError)
+        }
+      }
+    }
+    if (readback.queue.available) {
+      queueJob = readback.queue.value === null ? "absent"
+        : typeof readback.queue.value === "string"
+          ? PARKED_SETTLED_QUEUE_STATES.get(readback.queue.value) ?? "other" : "invalid"
+    }
+  }
+  return {
+    queueResumeReturned: input.queueResumeReturned === true,
+    markers: {
+      receiverArmed: has(input.receiverLines, "REVIEWED_MULTIPART_RECEIVER_ARMED"),
+      workerArmed: has(input.workerLines, "PARKED_SETTLED_APPLY_ARMED"),
+      receiverAccepted: has(input.receiverLines, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
+      captureBound: has(input.workerLines, "REVIEWED_MULTIPART_CAPTURE bound"),
+      captureStatus: markerState(input.workerLines, PARKED_SETTLED_CAPTURE_PREFIX, PARKED_SETTLED_CAPTURE_STATES),
+      captureDetail: markerState(input.workerLines, PARKED_SETTLED_CAPTURE_DETAIL_PREFIX, PARKED_SETTLED_CAPTURE_DETAIL_STATES),
+      releaseOutcome: markerState(input.workerLines, PARKED_SETTLED_RELEASE_PREFIX, PARKED_SETTLED_RELEASE_STATES),
+      startAcknowledged: has(input.workerLines, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"),
+      receiptObserving: has(input.workerLines, "REVIEWED_MULTIPART_RECEIPT_OBSERVING"),
+    },
+    dispatch: { publication, attempts, error }, queueJob,
+    lifecycle: projectParkedSettledLifecycle(readback?.database.available ? readback.database.value : null, input.scope),
+  }
+}
+
+async function settleParkedSettledSyntheticReadbacks<T, U>(
+  dispatchRead: Promise<T>, queueRead: Promise<U>,
+): Promise<readonly [ParkedSettledSyntheticReadResult<T>, ParkedSettledSyntheticReadResult<U>]> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<"deadline">(resolve => {
+    timer = setTimeout(() => resolve("deadline"), PARKED_SETTLED_SYNTHETIC_READBACK_MS)
+  })
+  const withinDeadline = <V>(read: Promise<V>): Promise<ParkedSettledSyntheticReadResult<V>> => Promise.race([
+    read.then(value => ({ available: true as const, value }), () => ({ available: false as const })),
+    deadline.then(() => ({ available: false as const })),
+  ])
+  try {
+    return await Promise.all([withinDeadline(dispatchRead), withinDeadline(queueRead)])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+async function readParkedSettledSyntheticDiagnostic(input: Readonly<{
+  queue: InstanceType<typeof Queue>
+  scope: ParkedSettledSyntheticScope
+  queueResumeReturned: boolean
+  receiverLines: readonly string[] | undefined
+  workerLines: readonly string[] | undefined
+}>): Promise<ParkedSettledSyntheticDiagnostic> {
+  try {
+    const databasePromise = Promise.resolve().then(async (): Promise<ParkedSettledSyntheticDatabase> => {
+      const resumeDigest = createHash("sha256")
+        .update(JSON.stringify([input.scope.applicationTaskId, input.scope.fillTurnId]), "utf8").digest("hex")
+      const [dispatch, applicationTask, job, approval, attempts, events, settledResume] = await Promise.all([
+        safeDiagnosticRead(() => testDb.$queryRaw<Array<{ id: string; aggregateId: string; topic: string; publishedAt: Date | null;
+          attemptCount: number; lastError: string | null }>>`
+          SELECT outbox."id", outbox."aggregateId", outbox."topic", outbox."publishedAt", outbox."attemptCount", outbox."lastError"
+          FROM "agent_outbox" AS outbox
+          JOIN "agent_sessions" AS session ON session."id" = outbox."aggregateId" AND session."userId" = ${input.scope.userId}
+          WHERE outbox."id" = ${input.scope.dispatchId} AND outbox."aggregateId" = ${input.scope.sessionId}
+            AND outbox."topic" = 'application.submit.dispatch' AND session."id" = ${input.scope.sessionId}
+          LIMIT 2`),
+        safeDiagnosticRead(() => testDb.applicationTask.findMany({ where: { id: input.scope.applicationTaskId,
+          userId: input.scope.userId, sessionId: input.scope.sessionId, jobId: input.scope.jobId, fillTurnId: input.scope.fillTurnId }, take: 2,
+          select: { id: true, userId: true, jobId: true, sessionId: true, fillTurnId: true, fillTurnSessionId: true,
+            fillTurnUserId: true, workerTaskId: true, status: true, checkpoint: true } })),
+        safeDiagnosticRead(() => testDb.job.findMany({ where: { id: input.scope.jobId, userId: input.scope.userId }, take: 2,
+          select: { id: true, userId: true, status: true, workflowState: true } })),
+        safeDiagnosticRead(() => testDb.agentApproval.findMany({ where: { id: input.scope.approvalId, userId: input.scope.userId,
+          sessionId: input.scope.sessionId }, take: 2, select: { id: true, userId: true, sessionId: true, turnId: true, taskId: true,
+            toolCallId: true, jobId: true, type: true, status: true, consumedAt: true, scopeHash: true, resourceHash: true } })),
+        safeDiagnosticRead(() => testDb.submissionAttempt.findMany({ where: { receiptId: input.scope.approvalId,
+          userId: input.scope.userId, jobId: input.scope.jobId }, take: 2, select: { id: true, userId: true, jobId: true,
+            receiptId: true, constraintHash: true, artifactHash: true, state: true } })),
+        safeDiagnosticRead(() => testDb.applicationTaskEvent.findMany({ where: { taskId: input.scope.applicationTaskId,
+          type: { in: [...PARKED_SETTLED_EVENT_TYPES] } }, take: PARKED_SETTLED_SYNTHETIC_EVENT_LIMIT,
+          select: { id: true, type: true, actor: true, data: true } })),
+        safeDiagnosticRead(() => testDb.$queryRaw<Array<{ id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: unknown }>>`
+          SELECT outbox."id", outbox."topic", outbox."aggregateId", outbox."idempotencyKey", outbox."payload"
+          FROM "agent_outbox" AS outbox
+          JOIN "agent_sessions" AS session ON session."id" = outbox."aggregateId" AND session."userId" = ${input.scope.userId}
+          WHERE outbox."aggregateId" = ${input.scope.sessionId}
+            AND outbox."topic" = 'agent.reviewed-fill.settled-resume'
+            AND (outbox."payload"->>'fillTurnId' = ${input.scope.fillTurnId}
+              OR outbox."id" = ${`settled-fill-resume-outbox-${resumeDigest}`}
+              OR outbox."idempotencyKey" = ${`settled-fill-resume:${resumeDigest}`})
+          LIMIT 2`),
+      ])
+      return { dispatch, applicationTask, job, approval, attempts, events, settledResume }
+    })
+    const [databaseResult, queueRead] = await settleParkedSettledSyntheticReadbacks(
+      databasePromise,
+      Promise.resolve().then(async () => {
+        const job = await input.queue.getJob(input.scope.workerTaskId)
+        return job ? await job.getState() : null
+      }),
+    )
+    const readback: ParkedSettledSyntheticReadback = {
+      database: databaseResult.available ? databaseResult : { available: false },
+      queue: queueRead.available ? queueRead : { available: false },
+    }
+    return projectParkedSettledSyntheticDiagnostic({ ...input, readback })
+  } catch {
+    return projectParkedSettledSyntheticDiagnostic({ ...input, readback: null })
+  }
+}
+
+describe("Parked settled synthetic request diagnostic", () => {
+  const scope: ParkedSettledSyntheticScope = { userId: "private-user", sessionId: "private-session", jobId: "private-job",
+    applicationTaskId: "private-application-task", fillTurnId: "private-fill-turn", workerTaskId: "private-worker-task",
+    approvalId: "private-approval", constraintHash: "private-constraint-hash", artifactHash: "private-artifact-hash",
+    rootTaskId: "private-root", dispatchId: "private-dispatch" }
+  const available = <T>(value: T): ParkedSettledSyntheticReadResult<T> => ({ available: true, value })
+  const emptyDatabase = (overrides: Partial<ParkedSettledSyntheticDatabase> = {}): ParkedSettledSyntheticDatabase => ({
+    dispatch: available([]), applicationTask: available([]), job: available([]), approval: available([]), attempts: available([]),
+    events: available([]), settledResume: available([]), ...overrides,
+  })
+  const readback = (database: ParkedSettledSyntheticDatabase, queue: unknown): ParkedSettledSyntheticReadback => ({
+    database: available(database), queue: available(queue),
+  })
+
+  it("projects exact owner and attempt outcome with no raw identity or evidence", () => {
+    const executionId = "private-execution", attemptId = "private-attempt"
+    const common = { applicationTaskId: scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId,
+      sessionId: scope.sessionId, fillTurnId: scope.fillTurnId, workerTaskId: scope.workerTaskId,
+      approvalId: scope.approvalId, constraintHash: scope.constraintHash }
+    const started = { id: `evt_${executionId}`, type: "submission_execution_started", actor: "worker",
+      data: { ...common, executionId } }
+    const settled = { id: "private-settled-event", type: "submission_execution_settled", actor: "worker",
+      data: { ...common, executionId } }
+    const observed = { id: "private-observed-event", type: "submission_terminal_observed", actor: "worker",
+      data: { ...common, receiptId: scope.approvalId, terminalState: "completed", attemptsMade: 1, attempts: 1 } }
+    const queued = { id: "private-queued-event", type: "submission_queued", actor: "user",
+      data: { ...common, receiptId: scope.approvalId } }
+    const digest = createHash("sha256").update(JSON.stringify([scope.applicationTaskId, scope.fillTurnId]), "utf8").digest("hex")
+    const receipt = { schemaVersion: "agent-harness.v2.settled-approved-fill-resume.v1", constraintHash: scope.constraintHash,
+      applicationTaskId: scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId, sessionId: scope.sessionId,
+      fillTurnId: scope.fillTurnId, workerTaskId: scope.workerTaskId, rootTaskId: scope.rootTaskId,
+      approvalId: scope.approvalId, submissionAttemptId: attemptId, executionId,
+      startedEventId: started.id, settledEventId: settled.id, terminalEventId: observed.id }
+    const database = emptyDatabase({
+      dispatch: available([{ id: scope.dispatchId, aggregateId: scope.sessionId, topic: "application.submit.dispatch",
+        publishedAt: new Date(), attemptCount: 2, lastError: "terminal:attempt_already_claimed_or_terminal", payload: "private" }]),
+      applicationTask: available([{ id: scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId, sessionId: scope.sessionId,
+        fillTurnId: scope.fillTurnId, fillTurnSessionId: scope.sessionId, fillTurnUserId: scope.userId,
+        workerTaskId: scope.workerTaskId, status: "submitted", checkpoint: "submission_verified" }]),
+      job: available([{ id: scope.jobId, userId: scope.userId, status: "applied", workflowState: "submitted" }]),
+      approval: available([{ id: scope.approvalId, userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId,
+        taskId: scope.applicationTaskId, toolCallId: `application-submit:${scope.applicationTaskId}`, jobId: scope.jobId,
+        type: "submit_application", status: "consumed", consumedAt: new Date(), scopeHash: scope.constraintHash,
+        resourceHash: scope.artifactHash, payload: "private" }]),
+      attempts: available([{ id: attemptId, userId: scope.userId, jobId: scope.jobId, receiptId: scope.approvalId,
+        constraintHash: scope.constraintHash, artifactHash: scope.artifactHash, state: "submitted", errorCode: "private" }]),
+      events: available([queued, started, settled, observed]),
+      settledResume: available([{ id: `settled-fill-resume-outbox-${digest}`, topic: "agent.reviewed-fill.settled-resume",
+        aggregateId: scope.sessionId, idempotencyKey: `settled-fill-resume:${digest}`, payload: receipt }]),
+    })
+    const projected = projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: true,
+      receiverLines: ["REVIEWED_MULTIPART_RECEIVER_ARMED", "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"],
+      workerLines: ["PARKED_SETTLED_APPLY_ARMED", "REVIEWED_MULTIPART_CAPTURE bound",
+        "REVIEWED_MULTIPART_CAPTURE_DETAIL bound",
+        "REVIEWED_MULTIPART_START_ACKNOWLEDGED", "REVIEWED_MULTIPART_RELEASE start_acknowledged",
+        "REVIEWED_MULTIPART_RECEIPT_OBSERVING"],
+      readback: readback(database, "active") })
+    expect(projected).toEqual({ queueResumeReturned: true, markers: { receiverArmed: true, workerArmed: true,
+      receiverAccepted: true, captureBound: true, captureStatus: "bound", releaseOutcome: "start_acknowledged",
+      captureDetail: "bound", startAcknowledged: true, receiptObserving: true },
+      dispatch: { publication: "published", attempts: "positive", error: "terminal:attempt_already_claimed_or_terminal" },
+      queueJob: "active", lifecycle: {
+        applicationTask: { status: "submitted", checkpoint: "submission_verified", workerTaskIdMatches: true },
+        job: { status: "applied", workflowState: "submitted" },
+        approval: { status: "consumed", consumed: true, identityMatches: true },
+        attempt: { count: "one", state: "submitted", identityMatches: true },
+        events: { queued: "one", started: "one", settled: "one", observed: "one", executionPair: "exact_pair" },
+        settledResume: "exact",
+      } })
+    for (const secret of ["private-user", "private-session", "private-job", "private-application-task", "private-fill-turn",
+      "private-worker-task", "private-approval", "private-constraint-hash", "private-artifact-hash", "private-attempt",
+      "private-execution", "private-settled-event", "private-observed-event", "private-queued-event", "private-root", digest]) {
+      expect(JSON.stringify(projected)).not.toContain(secret)
+    }
+    expect(JSON.stringify(projected)).not.toContain("private")
+  })
+
+  it("reports exact mismatches and fails closed on duplicate or untrusted rows", () => {
+    const expectedTask = { id: scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId, sessionId: scope.sessionId,
+      fillTurnId: scope.fillTurnId, fillTurnSessionId: scope.sessionId, fillTurnUserId: scope.userId,
+      workerTaskId: "other-worker", status: "filling", checkpoint: "submission_authorized" }
+    const wrongApproval = { id: scope.approvalId, userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId,
+      taskId: scope.applicationTaskId, toolCallId: `application-submit:${scope.applicationTaskId}`, jobId: scope.jobId,
+      type: "submit_application", status: "consumed", consumedAt: new Date(), scopeHash: "other-hash", resourceHash: scope.artifactHash }
+    const wrongAttempt = { id: "private-attempt", userId: scope.userId, jobId: scope.jobId, receiptId: scope.approvalId,
+      constraintHash: scope.constraintHash, artifactHash: "other-hash", state: "failed" }
+    const badQueued = { type: "submission_queued", actor: "user", data: { applicationTaskId: scope.applicationTaskId,
+      userId: scope.userId, jobId: scope.jobId, sessionId: scope.sessionId, fillTurnId: scope.fillTurnId,
+      workerTaskId: "other-worker", approvalId: scope.approvalId, receiptId: scope.approvalId, constraintHash: scope.constraintHash } }
+    const database = emptyDatabase({ applicationTask: available([expectedTask]), approval: available([wrongApproval]),
+      attempts: available([wrongAttempt]), events: available([badQueued]), settledResume: available([]) })
+    const digest = createHash("sha256").update(JSON.stringify([scope.applicationTaskId, scope.fillTurnId]), "utf8").digest("hex")
+    const mismatched = projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: false, receiverLines: [], workerLines: [],
+      readback: readback(database, "unexpected-state") })
+    expect(mismatched).toMatchObject({ queueJob: "other", lifecycle: {
+      applicationTask: { status: "filling", checkpoint: "submission_authorized", workerTaskIdMatches: false },
+      approval: { status: "mismatch", consumed: null, identityMatches: false },
+      attempt: { count: "one", state: "mismatch", identityMatches: false },
+      events: { queued: "mismatch" }, settledResume: "none",
+    } })
+    expect(JSON.stringify(mismatched)).not.toContain("other-hash")
+    expect(JSON.stringify(mismatched)).not.toContain("private-attempt")
+
+    const unverifiedResume = projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: false, receiverLines: [], workerLines: [],
+      readback: readback(emptyDatabase({ settledResume: available([{ id: `settled-fill-resume-outbox-${digest}`,
+        topic: "agent.reviewed-fill.settled-resume", aggregateId: scope.sessionId,
+        idempotencyKey: `settled-fill-resume:${digest}`, payload: { fillTurnId: "private-other-turn" } }]) }), null) })
+    expect(unverifiedResume.lifecycle.settledResume).toBe("present_unverified")
+    expect(JSON.stringify(unverifiedResume)).not.toContain("private-other-turn")
+
+    const ambiguous = projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: false, receiverLines: [], workerLines: [],
+      readback: readback(emptyDatabase({ applicationTask: available([expectedTask, expectedTask]),
+        attempts: available([wrongAttempt, wrongAttempt]), events: available(Array.from({ length: PARKED_SETTLED_SYNTHETIC_EVENT_LIMIT }, () => badQueued)) }), null) })
+    expect(ambiguous.lifecycle.applicationTask).toMatchObject({ status: "ambiguous", checkpoint: "ambiguous", workerTaskIdMatches: null })
+    expect(ambiguous.lifecycle.attempt).toMatchObject({ count: "multiple", state: "ambiguous", identityMatches: null })
+    expect(ambiguous.lifecycle.events).toMatchObject({ queued: "ambiguous", executionPair: "ambiguous" })
+  })
+
+  it("maps unavailable reads and arbitrary marker output to fixed categories", () => {
+    const projected = projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: false,
+      receiverLines: ["REVIEWED_MULTIPART_RECEIVER_ACCEPTED private detail"], workerLines: ["private error text",
+        `${PARKED_SETTLED_CAPTURE_PREFIX}private detail`, `${PARKED_SETTLED_CAPTURE_DETAIL_PREFIX}private detail`,
+        `${PARKED_SETTLED_RELEASE_PREFIX}private detail`], readback: null })
+    expect(projected).toMatchObject({ queueResumeReturned: false, markers: { receiverAccepted: false, captureBound: false,
+      captureStatus: "invalid", captureDetail: "invalid", releaseOutcome: "invalid" },
+      dispatch: { publication: "unavailable", attempts: "unavailable", error: "unavailable" }, queueJob: "unavailable",
+      lifecycle: { applicationTask: { status: "unavailable", checkpoint: "unavailable", workerTaskIdMatches: null },
+        job: { status: "unavailable", workflowState: "unavailable" }, approval: { status: "unavailable", consumed: null, identityMatches: null },
+        attempt: { count: "unavailable", state: "unavailable", identityMatches: null },
+        events: { queued: "unavailable", started: "unavailable", settled: "unavailable", observed: "unavailable", executionPair: "unavailable" },
+        settledResume: "unavailable" } })
+    expect(JSON.stringify(projected)).not.toContain("private")
+  })
+
+  it("retains only fixed capture and release outcomes and marks duplicate observations ambiguous", () => {
+    const project = (workerLines: string[]) => projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: false,
+      receiverLines: [], workerLines, readback: null }).markers
+    expect(project([`${PARKED_SETTLED_CAPTURE_PREFIX}attachment_unavailable`,
+      `${PARKED_SETTLED_CAPTURE_DETAIL_PREFIX}attachment_part_missing`, `${PARKED_SETTLED_RELEASE_PREFIX}capture_rejected`]))
+      .toMatchObject({ captureStatus: "attachment_unavailable", captureDetail: "attachment_part_missing", releaseOutcome: "capture_rejected" })
+    expect(project([`${PARKED_SETTLED_CAPTURE_DETAIL_PREFIX}wire_body_empty`, `${PARKED_SETTLED_CAPTURE_DETAIL_PREFIX}wire_body_oversized`]))
+      .toMatchObject({ captureDetail: "ambiguous" })
+    expect(project([`${PARKED_SETTLED_RELEASE_PREFIX}request_not_observed`]))
+      .toMatchObject({ captureStatus: "not_observed", captureDetail: "not_observed", releaseOutcome: "request_not_observed" })
+    expect(project([`${PARKED_SETTLED_RELEASE_PREFIX}start_uncertain`, `${PARKED_SETTLED_RELEASE_PREFIX}start_acknowledged`]))
+      .toMatchObject({ releaseOutcome: "ambiguous" })
+  })
+
+  it("retains independently completed DB or queue evidence under the existing read deadline", async () => {
+    const dispatchRows = [{ id: scope.dispatchId, aggregateId: scope.sessionId, topic: "application.submit.dispatch",
+      publishedAt: new Date(), attemptCount: 1, lastError: "terminal:submission_scope_mismatch" }]
+    const database = emptyDatabase({ dispatch: available(dispatchRows) })
+    const [databaseOnly, queueUnavailable] = await settleParkedSettledSyntheticReadbacks(
+      Promise.resolve(database), Promise.reject(new Error("private Redis error")),
+    )
+    const postgresOnly = projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: true,
+      receiverLines: [], workerLines: [], readback: { database: databaseOnly, queue: queueUnavailable } })
+    expect(postgresOnly).toMatchObject({ dispatch: { publication: "published", error: "terminal:submission_scope_mismatch" },
+      queueJob: "unavailable", lifecycle: { applicationTask: { status: "missing" } } })
+    expect(JSON.stringify(postgresOnly)).not.toContain("private Redis error")
+
+    const [databaseUnavailable, queueOnly] = await settleParkedSettledSyntheticReadbacks(
+      Promise.reject(new Error("private database error")), Promise.resolve("active"),
+    )
+    const redisOnly = projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: true,
+      receiverLines: [], workerLines: [], readback: { database: databaseUnavailable, queue: queueOnly } })
+    expect(redisOnly).toMatchObject({ dispatch: { publication: "unavailable", attempts: "unavailable", error: "unavailable" },
+      queueJob: "active", lifecycle: { applicationTask: { status: "unavailable" } } })
+    expect(JSON.stringify(redisOnly)).not.toContain("private database error")
+
+    vi.useFakeTimers()
+    try {
+      const readbackPromise = settleParkedSettledSyntheticReadbacks(
+        Promise.resolve(database), new Promise<string>(() => {}),
+      )
+      await vi.advanceTimersByTimeAsync(PARKED_SETTLED_SYNTHETIC_READBACK_MS)
+      const [databaseBeforeTimeout, queueTimedOut] = await readbackPromise
+      const timedOutSnapshot = projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: true,
+        receiverLines: [], workerLines: [], readback: { database: databaseBeforeTimeout, queue: queueTimedOut } })
+      expect(timedOutSnapshot).toMatchObject({ dispatch: { publication: "published" }, queueJob: "unavailable" })
+    } finally { vi.useRealTimers() }
   })
 })
 
@@ -4387,8 +5022,11 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     let roles: Awaited<ReturnType<typeof provisionParkedSettledFillRoles>> | undefined
     let roleProvisionStarted = false
     let fill: ReviewedFillWitness | undefined
+    let syntheticDispatchScope: ParkedSettledSyntheticScope | undefined
+    let queueResumeReturned = false
     let receiverArming = false
     let stage = "apply_pause", failure: Error | undefined
+    let applyArmingPhase = "queue_preflight"
     try {
       await queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 10_000)
       await stopFixture(worker)
@@ -4455,28 +5093,40 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const approved = await approveParkedSettledFill(fill, parked.revision)
       stage = "wake_hold"
       const dispatchId = await assertParkedSettledWakeHeld(queue, fill, parked, approved, browserBefore)
+      syntheticDispatchScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, dispatchId,
+        workerTaskId: approved.workerTaskId, approvalId, constraintHash: approved.constraintHash,
+        artifactHash: approved.artifactHash, rootTaskId: parked.rootTaskId }
 
       stage = "protected_apply_arming"
       await verifyRunnableQueueEmpty()
       if (!settledWorker.stdin || exited(settledWorker)) throw new Error("parked_settled_worker_command_unavailable")
+      applyArmingPhase = "receiver_arm_command"
       receiverArming = true
       receiverCommands.write("arm-reviewed-multipart-receiver\n")
+      applyArmingPhase = "receiver_arm_wait"
       await waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ARMED")
+      applyArmingPhase = "worker_start_command"
       settledWorker.stdin.write(`run-parked-settled-apply ${approved.workerTaskId}\n`)
+      applyArmingPhase = "worker_armed_wait"
       await waitLine(settledWorker, "PARKED_SETTLED_APPLY_ARMED")
+      applyArmingPhase = "post_arm_queue_preflight"
       await verifyRunnableQueueEmpty()
+      applyArmingPhase = "worker_count_check"
       await pollReviewed("parked_settled_apply_isolation_unconfirmed", async () => {
         const [paused, workers] = await Promise.all([queue.isPaused(), queue.getWorkersCount()])
         if (!paused || workers > 1) throw new Error("parked_settled_apply_isolation_unconfirmed")
         return workers === 1 ? true : null
       }, 10_000)
+      applyArmingPhase = "complete"
 
       stage = "synthetic_request"
       await queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 10_000)
+      queueResumeReturned = true
       await Promise.all([
         waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED", 60_000),
         waitLine(settledWorker, "REVIEWED_MULTIPART_CAPTURE bound", 60_000),
         waitLine(settledWorker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED", 60_000),
+        waitLine(settledWorker, "REVIEWED_MULTIPART_RELEASE start_acknowledged", 60_000),
         waitLine(settledWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING", 60_000),
       ])
       const [pendingReceipt, started, attempts] = await Promise.all([
@@ -4504,6 +5154,28 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
       console.log("PARKED_SETTLED_FINAL_ACK_VERIFIED")
     } catch (error: unknown) {
+      if (stage === "protected_apply_arming") {
+        try {
+          console.error("PARKED_SETTLED_APPLY_ARMING_DIAGNOSTIC "
+            + JSON.stringify(parkedSettledApplyArmingDiagnostic(applyArmingPhase, worker?.lines)))
+        } catch {}
+      }
+      if (stage === "synthetic_request" && syntheticDispatchScope) {
+        const scope = syntheticDispatchScope
+        try {
+          const diagnostic = await readParkedSettledSyntheticDiagnostic({
+            queue, scope, queueResumeReturned, receiverLines: receiver.lines, workerLines: worker?.lines,
+          })
+          console.error(PARKED_SETTLED_SYNTHETIC_DIAGNOSTIC_PREFIX + JSON.stringify(diagnostic))
+        } catch {
+          try {
+            const diagnostic = projectParkedSettledSyntheticDiagnostic({
+              scope, queueResumeReturned, receiverLines: receiver.lines, workerLines: worker?.lines, readback: null,
+            })
+            console.error(PARKED_SETTLED_SYNTHETIC_DIAGNOSTIC_PREFIX + JSON.stringify(diagnostic))
+          } catch {}
+        }
+      }
       const detail = error instanceof Error && /^parked_settled_[a-z_]+$/.test(error.message) ? " " + error.message : ""
       failure = new Error("parked_settled_fixture_failed " + stage + detail)
     } finally {
