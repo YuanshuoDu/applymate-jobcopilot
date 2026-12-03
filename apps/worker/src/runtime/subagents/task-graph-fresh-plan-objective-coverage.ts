@@ -10,6 +10,7 @@ import { parseSteeringReconciliationReceipt, steeringReconciliationIdempotencyKe
   type PreparedSteeringReconciliation } from "./steering-reconciliation-contract.js"
 import { readSteeringReconciliationState } from "./steering-reconciliation-read.js"
 import { loadTaskGraph, type GraphIdentityScope, type LoadedGraph } from "./task-graph-pg-state.js"
+import { proveAnalystCoverageRepair } from "./task-graph-analyst-coverage-repair.js"
 import { verifyCompletedScoutDependencies } from "./task-graph-pg-completed-dependency-verification.js"
 import { reverifyFailedTaskGraphNodeEvidence, verifyCompletedTaskGraphNodeEvidence } from "./task-graph-pg-verification.js"
 import { canonicalTaskGraphJson, parseTaskGraphSnapshot, type StoredTaskGraphNode, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
@@ -191,8 +192,12 @@ async function verifiedHistoricalPair(client: Client, scope: GraphIdentityScope,
     structuredResult: repairResult.structuredResult, dependencies: scouts.projections, dependencyBindings: scouts.bindings,
     scoutJobDescriptionWitnesses: scouts.jobDescriptionWitnesses,
   })
-  return !originalProof.verified && originalProof.report.status === "failed" && repairProof.verified
-    && samePublicReport(originalProof.report, originalStored) && samePublicReport(repairProof.report, repairStored)
+  if (originalProof.verified || originalProof.report.status !== "failed" || !samePublicReport(originalProof.report, originalStored)) return false
+  if (repairProof.verified) return samePublicReport(repairProof.report, repairStored)
+  const combined = await proveAnalystCoverageRepair(client, { phase: "readback", scope, graph: loaded, node: pair.repair,
+    attemptCount: repairTask.attemptCount!, delta: repairProof, scouts })
+  return combined?.current === false && combined.inputThroughSequence === checkpoints.get(pair.repair.key)?.inputThroughSequence
+    && combined.evidence.verified && samePublicReport(combined.evidence.report, repairStored)
 }
 
 function samePublicReport(left: TaskGraphVerificationReport, right: TaskGraphStoredVerificationReport): boolean {

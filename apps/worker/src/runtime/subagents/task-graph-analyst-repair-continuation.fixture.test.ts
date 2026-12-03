@@ -7,6 +7,8 @@ import { evaluateTaskGraphObjectiveCoverage } from "../planning/task-graph-objec
 import { createTaskGraphPlanningTool } from "../tools/planning-executors.js"
 import type { TaskGraphCommandPort } from "./task-graph-command-port.js"
 import { createGraphTasks } from "./task-graph-pg-create.js"
+import { validateRoleResult } from "./role-results.js"
+import { projectValidatedRoleResult } from "./task-graph-result-projection.js"
 import { taskGraphSnapshot } from "./task-graph-snapshot.js"
 import { TASK_GRAPH_TEMPLATES } from "./task-graph-templates.js"
 import {
@@ -190,6 +192,12 @@ describe("protected fresh Scout continuation inputs", () => {
       { type: "completed", finishReason: "tool_calls" },
     ])
     const result = (await collect(scout.stream(request))).find(event => event.type === "text_delta")
-    expect(result && JSON.parse(result.text)).toMatchObject({ candidates: cohorts[0].map(jobId => ({ jobId })) })
+    if (!result) throw new Error("Missing fresh Scout evidence")
+    const stored = validateRoleResult(JSON.parse(result.text), "scout")
+    expect(stored).toMatchObject({ candidates: cohorts[0].map(jobId => ({ jobId })) })
+    expect(projectValidatedRoleResult(stored)).toMatchObject({
+      candidateCount: 4, evidenceCount: 4,
+      candidates: ["new-a1", "new-a2", "new-a3"].map(jobId => ({ jobId, source: "greenhouse", evidenceKinds: ["job"] })),
+    })
   })
 })

@@ -73,7 +73,7 @@ import {
   type RepairContinuationChildKey, type RepairContinuationGroups,
 } from "./task-graph-analyst-repair-continuation.fixture.js"
 import { openReviewedFinalWorkbench, requireReviewedFinalWorkbench } from "./task-graph-reviewed-final-workbench.fixture.js"
-import { projectValidatedRoleResult } from "./task-graph-result-projection.js"
+import { projectValidatedRoleResult, TASK_GRAPH_RESULT_PROJECTION_ITEMS_PER_NODE } from "./task-graph-result-projection.js"
 import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.js"
 import { scheduleTaskGraph } from "./pg-task-graph-command-port-schedule.js"
 import { appendObjectiveTailorWithClient, readObjectiveTailorCatalogWithClient } from "./pg-task-graph-objective-tailor.js"
@@ -24680,9 +24680,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             const items = Array.isArray(context.items) ? context.items.map(record) : []
             expect(items.map(item => item?.dependencyKey)).toEqual([...currentScoutKeys])
             for (const [index, item] of items.entries()) {
-              const candidates = record(item?.result)?.candidates
-              expect(Array.isArray(candidates) ? candidates.map(candidate => record(candidate)?.jobId).sort() : null)
-                .toEqual([...currentGroups[index]!].sort())
+              const cohort = currentGroups[index]!
+              expect(item?.result).toMatchObject({
+                role: "scout", status: "completed", candidateCount: cohort.length, evidenceCount: cohort.length,
+                candidates: cohort.slice(0, TASK_GRAPH_RESULT_PROJECTION_ITEMS_PER_NODE).map(jobId => ({
+                  jobId, source: "greenhouse", evidenceKinds: ["job"],
+                })),
+              })
             }
             for (const id of ids) expect(JSON.stringify(request.messages)).not.toContain(id)
           })

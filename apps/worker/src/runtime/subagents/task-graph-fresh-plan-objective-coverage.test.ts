@@ -9,6 +9,7 @@ import type { LoadedGraph } from "./task-graph-pg-state.js"
 
 const mocks = vi.hoisted(() => ({
   readState: vi.fn(), assertCall: vi.fn(), loadGraph: vi.fn(), verifyScouts: vi.fn(), reverifyFailure: vi.fn(), verifyRepair: vi.fn(),
+  proveRepair: vi.fn(),
 }))
 vi.mock("./steering-reconciliation-read.js", () => ({ readSteeringReconciliationState: mocks.readState }))
 vi.mock("./steering-reconciliation-history.js", () => ({ assertSteeringReconciliationCall: mocks.assertCall }))
@@ -17,6 +18,7 @@ vi.mock("./task-graph-pg-completed-dependency-verification.js", () => ({ verifyC
 vi.mock("./task-graph-pg-verification.js", () => ({
   reverifyFailedTaskGraphNodeEvidence: mocks.reverifyFailure, verifyCompletedTaskGraphNodeEvidence: mocks.verifyRepair,
 }))
+vi.mock("./task-graph-analyst-coverage-repair.js", () => ({ proveAnalystCoverageRepair: mocks.proveRepair }))
 
 type Row = Record<string, unknown>
 const scope = {
@@ -96,6 +98,11 @@ const scoutBindings = oldKeys.map((key, index) => ({ nodeKey: key, taskId: `${ke
 function storedReport(status: "failed" | "passed") {
   return { ...publicReport(status), ...(status === "passed" ? { dependencyBindings: scoutBindings } : {}) }
 }
+function bOnlyDelta() {
+  const report = publicReport("failed")
+  return { verified: false, report: { ...report, criteria: report.criteria.slice(0, 1),
+    resultDigest: publicReport("passed").resultDigest } }
+}
 function loadedGraph(old: TaskGraphSnapshot, extraRetained: boolean): LoadedGraph {
   const tasks = new Map<string, LoadedGraph["tasks"] extends ReadonlyMap<string, infer T> ? T : never>()
   for (const scoutKey of oldKeys) tasks.set(`${scoutKey}-task`, { id: `${scoutKey}-task`, status: "completed", role: "scout",
@@ -148,7 +155,10 @@ function fixture(options: { extraRetained?: boolean; extraProposal?: boolean; we
   return { input, nodes, prepared, preview, loaded, reconciliation }
 }
 
-beforeEach(() => vi.clearAllMocks())
+beforeEach(() => {
+  vi.clearAllMocks()
+  mocks.proveRepair.mockReset()
+})
 
 describe("fresh plan objective coverage after an exact consumed steer", () => {
   it("keeps all requirements using one fully rebound fresh Scout→Analyst group", async () => {
@@ -160,6 +170,36 @@ describe("fresh plan objective coverage after an exact consumed steer", () => {
     expect(mocks.verifyScouts).toHaveBeenCalledOnce()
     expect(mocks.reverifyFailure).toHaveBeenCalledOnce()
     expect(mocks.verifyRepair).toHaveBeenCalledOnce()
+    expect(mocks.proveRepair).not.toHaveBeenCalled()
+  })
+
+  it("keeps candidate count when the independently verified historical repair covered only the missing group", async () => {
+    const value = fixture(), delta = bOnlyDelta(), client = {} as never
+    mocks.verifyRepair.mockResolvedValue(delta)
+    mocks.proveRepair.mockResolvedValue({ current: false, inputThroughSequence: 4n,
+      evidence: { verified: true, report: publicReport("passed") } })
+    await expect(evaluateTaskGraphFreshPlanObjectiveCoverage({ client, input: value.input, nodes: value.nodes,
+      provenance: { currentInputCheckpoint: { inputThroughSequence: 10n } }, prepared: value.prepared, snapshot: value.preview }))
+      .resolves.toEqual({ status: "covered" })
+    expect(mocks.proveRepair).toHaveBeenCalledExactlyOnceWith(client, {
+      phase: "readback", scope, graph: value.loaded, node: value.loaded.snapshot!.nodes[3], attemptCount: 1, delta,
+      scouts: { projections: new Map(), bindings: scoutBindings, jobDescriptionWitnesses: new Map() },
+    })
+  })
+
+  it.each([
+    ["unavailable", undefined],
+    ["still current", { current: true, inputThroughSequence: 4n, evidence: { verified: true, report: publicReport("passed") } }],
+    ["wrong prior input", { current: false, inputThroughSequence: 5n, evidence: { verified: true, report: publicReport("passed") } }],
+    ["changed proof", { current: false, inputThroughSequence: 4n,
+      evidence: { verified: true, report: { ...publicReport("passed"), evidenceDigest: "a".repeat(64) } } }],
+  ])("rejects a historical delta with %s recomputation", async (_case, proof) => {
+    const value = fixture()
+    mocks.verifyRepair.mockResolvedValue(bOnlyDelta())
+    mocks.proveRepair.mockResolvedValue(proof)
+    await expect(evaluateTaskGraphFreshPlanObjectiveCoverage({ client: {} as never, input: value.input, nodes: value.nodes,
+      provenance: { currentInputCheckpoint: { inputThroughSequence: 10n } }, prepared: value.prepared, snapshot: value.preview }))
+      .rejects.toMatchObject({ code: "task_graph_fresh_plan_objective_coverage_unavailable" })
   })
 
   it("does not run historical proof reads without a server-prepared reconciliation", async () => {
