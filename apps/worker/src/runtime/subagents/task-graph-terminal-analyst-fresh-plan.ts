@@ -2,8 +2,7 @@ import { createHash } from "node:crypto"
 import type pg from "pg"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, taskGraphFinalAnalystFreshPlanFactsInput,
   type TaskGraphFinalAnalystFreshPlanProofPositions } from "@jobcopilot/agent-protocol"
-import type { SteeringReconciliationState } from "./steering-reconciliation-contract.js"
-import { steeringReconciliationSequence } from "./steering-reconciliation-contract.js"
+import { steeringReconciliationRevision, steeringReconciliationSequence, type SteeringReconciliationState } from "./steering-reconciliation-contract.js"
 import { parseTaskGraphRepairReceipt, type TaskGraphReadScope } from "./task-graph-command-port.js"
 import { taskGraphVerificationDependencyNodeKeys } from "../planning/task-graph-verification.js"
 import { verifyCompletedScoutDependencies } from "./task-graph-pg-completed-dependency-verification.js"
@@ -45,7 +44,8 @@ export async function readTaskGraphTerminalAnalystFreshPlan(client: Queryable, i
       || scope.parentTaskId !== scope.rootTaskId || loaded.rootTaskId !== scope.rootTaskId || item.id !== taskGraphItemId(scope.rootTaskId)
       || item.revision !== loaded.state.revision || item.revision !== reconciliation.currentRevision
       || reconciliation.lastReconciledInputThroughSequence !== latest.inputThroughSequence || !loaded.sourceInputCheckpointByNodeKey
-      || latest.resultingRevision !== item.revision || latest.soleSteerSequence !== latest.inputThroughSequence
+      || !steeringReconciliationRevision(latest.resultingRevision) || latest.resultingRevision > item.revision
+      || latest.soleSteerSequence !== latest.inputThroughSequence
       || !Array.isArray(latest.acceptedSteerInputs) || latest.acceptedSteerInputs.length !== 1) return unavailable
     const pair = historicalPair(loaded, keys)
     if (!pair || ![pair.original, pair.repair].every(node => checkpoint(loaded, node.key) !== null
@@ -166,7 +166,7 @@ function analystTask(graph: LoadedGraph, node: StoredTaskGraphNode, status: "fai
 
 async function readAcceptedFreshPlan(client: Queryable, scope: TaskGraphReadScope, graph: FreshGraph,
   reconciliation: SteeringReconciliationState, nodes: readonly StoredTaskGraphNode[]): Promise<Readonly<{ admissionDigest: string }> | null> {
-  const latest = reconciliation.latestUserRevision!, input = latest.acceptedSteerInputs![0]!, item = graph.item
+  const latest = reconciliation.latestUserRevision!, input = latest.acceptedSteerInputs![0]!, item = graph.item, admissionRevision = latest.resultingRevision
   const { rows } = await client.query(`SELECT event."id", event."type", event."actor", event."itemId", event."taskId", event."causationId",
       event."correlationId", event."idempotencyKey", event."payload", event."sequence"::text AS "sequence",
       step."inputThroughSequence"::text AS "cursor", EXISTS (
@@ -191,13 +191,13 @@ async function readAcceptedFreshPlan(client: Queryable, scope: TaskGraphReadScop
           AND newer."delivery" IN ('steer', 'follow_up') AND (newer."status" IN ('accepted', 'queued')
             OR newer."status" = 'consumed' AND newer."acceptedSequence" > $11::bigint)) ORDER BY event."sequence" LIMIT 2`,
   [scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, item.id, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT),
-    latest.stepId, scope.turnLeaseOwner, scope.turnLeaseVersion, input.id, latest.inputThroughSequence.toString(), String(item.revision)])
+    latest.stepId, scope.turnLeaseOwner, scope.turnLeaseVersion, input.id, latest.inputThroughSequence.toString(), String(admissionRevision)])
   const event = rows[0], payload = record(event?.payload), receipt = record(payload?.receipt)
   if (rows.length !== 1 || event.type !== "item.delta" || event.actor !== "orchestrator" || event.taskId !== scope.rootTaskId
     || event.correlationId !== scope.turnId || event.causationId !== latest.stepId || event.consumed !== true
     || steeringReconciliationSequence(event.cursor) !== latest.inputThroughSequence
     || (steeringReconciliationSequence(event.sequence) ?? 0n) <= latest.inputThroughSequence
-    || payload?.revision !== item.revision || Object.hasOwn(payload, "observedRevision") || typeof payload.fingerprint !== "string"
+    || payload?.revision !== admissionRevision || Object.hasOwn(payload, "observedRevision") || typeof payload.fingerprint !== "string"
     || !Array.isArray(receipt?.nodes) || receipt.nodes.length !== nodes.length || receipt.status !== "accepted"
     || !receiptMatches(receipt.nodes, nodes)) return null
   const causes = taskGraphProposalCausationByNodeKey(rows, item, graph.snapshot, scope)
@@ -205,9 +205,9 @@ async function readAcceptedFreshPlan(client: Queryable, scope: TaskGraphReadScop
   if (caused.length !== nodes.length || new Set(caused).size !== nodes.length
     || nodes.some(node => !caused.includes(node.key))) return null
   const accepted = record(payload.item)
-  if (!accepted || accepted.stepId !== latest.stepId || accepted.revision !== item.revision || !same(accepted.content, graph.snapshot)) return null
+  if (!accepted || accepted.stepId !== latest.stepId || accepted.revision !== admissionRevision || !same(accepted.content, graph.snapshot)) return null
   return { admissionDigest: digestText(canonicalTaskGraphJson({ eventId: event.id, sequence: event.sequence, stepId: latest.stepId,
-    inputId: input.id, inputSequence: latest.inputThroughSequence.toString(), revision: item.revision, fingerprint: payload.fingerprint,
+    inputId: input.id, inputSequence: latest.inputThroughSequence.toString(), revision: admissionRevision, fingerprint: payload.fingerprint,
     nodes: receipt.nodes })) }
 }
 

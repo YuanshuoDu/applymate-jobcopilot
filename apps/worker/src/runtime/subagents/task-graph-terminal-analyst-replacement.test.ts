@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest"
 import { AGENT_STREAM_SCHEMA_VERSION, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE,
   OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA,
   TASK_GRAPH_FINAL_ANALYST_FRESH_PLAN_STORAGE_SCHEMA, formatObjectiveLocationSteerMessage } from "@jobcopilot/agent-protocol"
-import { appendTaskGraphProposal, TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
+import { appendTaskGraphProposal, reduceTaskGraphEvent, TASK_GRAPH_LIMITS, type TaskGraphEvent } from "../planning/task-graph.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import { taskGraphFinalSummaryCopiesMatch } from "../finalizer.js"
 import { checkTaskGraphTerminalVerification } from "../turns/turn-execution-completion-gate.js"
@@ -13,7 +13,8 @@ import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import { buildTaskGraphFinalSummaryBinding, sameTaskGraphFinalSummaryBinding, TASK_GRAPH_FINAL_SUMMARY_BINDING } from "./task-graph-final-summary-binding.js"
 import { verifyCompletedScoutDependencies } from "./task-graph-pg-completed-dependency-verification.js"
 import { verifyTaskGraphNodeEvidence } from "./task-graph-pg-verification.js"
-import { parseTaskGraphSnapshot, taskGraphItemId, taskGraphProposalKey, taskGraphSnapshot, TASK_GRAPH_SNAPSHOT_VERSION, type StoredTaskGraphNode, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
+import { writeTaskLifecycleReceipt } from "./task-graph-pg-events.js"
+import { parseTaskGraphSnapshot, taskGraphItemId, taskGraphLifecycleKey, taskGraphProposalKey, taskGraphSnapshot, TASK_GRAPH_SNAPSHOT_VERSION, type StoredTaskGraphNode, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import { TASK_GRAPH_TEMPLATES } from "./task-graph-templates.js"
 
 import { taskGraphState } from "./task-graph-snapshot.js"
@@ -95,7 +96,7 @@ function makePlan(snapshot: TaskGraphSnapshot, revision: number, stepId: string,
         taskId: scope.rootTaskId, stepId, type: "task_graph", revision, content: snapshot } } }
 }
 
-async function makeFixture(options: { includeIndependentScout?: boolean } = {}) {
+async function makeFixture(options: { includeIndependentScout?: boolean; pinObjective?: boolean } = {}) {
   const cohortA = [finding(a), finding("ca00000000000000000000002"),
     finding("ca00000000000000000000003"), finding("ca00000000000000000000004")]
   const cohortB = [finding(b), finding("cb00000000000000000000002"),
@@ -110,7 +111,8 @@ async function makeFixture(options: { includeIndependentScout?: boolean } = {}) 
   const analystContract = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst", criteria: [coverage,
     { id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } }] }
   const sources = ["scout-a", "scout-b"]
-  const initial = parseTaskGraphSnapshot({ schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [
+  const initial = parseTaskGraphSnapshot({ schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION,
+    ...(options.pinObjective ? { rootSuccessCriteria: ["Preserve four candidates and 25 percent coverage in each Scout group"] } : {}), nodes: [
     ...sources.map(key => storedNode(key, "scout", scoutContract, [])),
     ...(options.includeIndependentScout ? [storedNode("independent-scout", "scout", scoutContract, [])] : []),
     storedNode("analysis", "analyst", analystContract, sources),
@@ -121,6 +123,7 @@ async function makeFixture(options: { includeIndependentScout?: boolean } = {}) 
   let revision = 5
   const plans = [makePlan(initial, 1, basePlanStep, initial.nodes), makePlan(snapshot, revision, repairPlanStep, snapshot.nodes.slice(-1))]
   const lifecycle: Row[] = []
+  let eventSequence = 100
   const tasks = new Map<string, Row>(), receipts = new Map<string, ReceiptRows>()
   const changes = { newerInput: false, priorCursor: "3", ownerMismatch: false, intentPresent: true, turnInputDigest: "b".repeat(64),
     originalPlanIdentity: "plan-event-1", priorConsumedIds: [] as string[], repairConsumedIds: [] as string[] }
@@ -174,13 +177,28 @@ async function makeFixture(options: { includeIndependentScout?: boolean } = {}) 
         if (values[11] !== "10") return empty
         expect(JSON.parse(String(values[6]))).toEqual(plan.payload.receipt.nodes.map(({ key, taskId }) => ({ key, taskId })))
       } else {
-        if (values[6] !== planStep || values[11] !== String(revision)) return empty
+        if (values[6] !== planStep || values[11] !== String(plan.payload.revision)) return empty
         expect(plan.causationId).toBe(values[6])
       }
       const row = { ...plan, sequence: plan.eventSequence, cursor: "10", consumed: !planOptions.unconsumed, input: turnInput,
         ...(planOptions.wrongCause ? { causationId: "another-step" } : {}),
         ...(planOptions.driftedPlan ? { payload: { ...plan.payload, fingerprint: "malformed" } } : {}) }
       return rows(planOptions.duplicate ? [row, { ...row, id: "another-plan" }] : [row])
+    }
+    if (sql.startsWith('UPDATE "agent_items" AS item SET "revision"')) {
+      expect(values.slice(0, 6)).toEqual([graphItemId, sessionId, turnId, rootTaskId, "task_graph", revision + 1])
+      expect(values.slice(7)).toEqual([revision, userId])
+      revision++
+      const time = new Date(0)
+      return rows([{ stepId: planStep, status: "streaming", phase: null, startedAt: time, completedAt: null, createdAt: time }])
+    }
+    if (sql.startsWith('UPDATE "agent_sessions"')) return rows([{ eventSequence: String(++eventSequence) }])
+    if (sql.startsWith('INSERT INTO "agent_events"')) {
+      expect(values.slice(1, 4)).toEqual([sessionId, turnId, graphItemId])
+      const payload = JSON.parse(String(values[10])) as Row
+      expect(payload).toMatchObject({ kind: "lifecycle", revision })
+      lifecycle.push({ id: values[0], type: values[6], itemId: values[3], taskId: values[4], payload })
+      return rows([])
     }
     if (sql.startsWith('SELECT root."goal", root."successCriteria", turn."input"')) {
       return rows([{ goal: turnInput.goal, successCriteria: [turnInput.goal], input: turnInput }])
@@ -289,7 +307,7 @@ async function makeFixture(options: { includeIndependentScout?: boolean } = {}) 
   async function freshPlan(options: {
     weak?: boolean; missingGroup?: boolean; changedScoutKeys?: boolean; freshScoutGroup?: boolean
     weakerScoutContract?: boolean; staleFreshScout?: boolean; missingScoutReceipts?: boolean
-    noFreshReceipts?: boolean; receiptDrift?: boolean; freshReportDrift?: boolean
+    noFreshReceipts?: boolean; receiptDrift?: boolean; freshReportDrift?: boolean; advanceFreshLifecycle?: boolean
   } & typeof planOptions = {}) {
     const outcome = await finish([finding(b)])
     expect(outcome.status).toBe("completed")
@@ -319,7 +337,8 @@ async function makeFixture(options: { includeIndependentScout?: boolean } = {}) 
     snapshot = taskGraphSnapshot(appended.state, new Map([...snapshot.nodes.map(item => [item.key, item.taskId] as const),
       ["fresh", "fresh-task"], ["alternate-scout", "alternate-scout-task"],
       ["fresh-scout-a", "fresh-scout-a-task"], ["fresh-scout-b", "fresh-scout-b-task"]]))
-    revision = appended.state.revision
+    const admittedRevision = appended.state.revision
+    revision = admittedRevision
     const node = fixtureNode("fresh"), findings = [finding(a), ...(options.missingGroup ? [] : [finding(b)])]
     const plannedScouts = options.freshScoutGroup ? freshScoutKeys.map(fixtureNode)
       : options.changedScoutKeys ? [fixtureNode("alternate-scout")] : []
@@ -355,13 +374,30 @@ async function makeFixture(options: { includeIndependentScout?: boolean } = {}) 
       const result = row.result as { taskGraphRepairReceipt: Row }
       row.result = { ...result, taskGraphRepairReceipt: { ...result.taskGraphRepairReceipt, evidenceDigest: "2".repeat(64) } }
     }
+    let lifecycleState = appended.state
+    if (options.advanceFreshLifecycle) {
+      for (const member of [...plannedScouts, node]) {
+        const status = lifecycleState.nodes.find(candidate => candidate.key === member.key)?.status
+        const events = [...(status === "waiting" ? ["task.queued" as const] : []), "task.started", "task.completed"] as const
+        for (const type of events) {
+          const event: TaskGraphEvent = { type, nodeKey: member.key, expectedRevision: lifecycleState.revision,
+            idempotencyKey: taskGraphLifecycleKey(rootTaskId, member.key, 1, type) }
+          const next = reduceTaskGraphEvent(lifecycleState, event)
+          if (!next.ok) throw new Error(next.error.code)
+          const persisted = await writeTaskLifecycleReceipt(client, scope, graphItemId, member.taskId, event,
+            lifecycleState.revision, snapshot, new Date(0), { stream: false })
+          expect(persisted).toBe(next.state.revision)
+          lifecycleState = next.state
+        }
+      }
+    }
     planOptions = options
     const loaded = {
       ...current, item: { ...current.item!, revision, content: snapshot }, snapshot,
       tasks: new Map([...tasks].map(([id, row]) => [id, row as unknown as (typeof current.tasks extends ReadonlyMap<string, infer T> ? T : never)])),
       state: { ...taskGraphState(snapshot, revision, new Map([...tasks].map(([id, row]) => [id, {
         status: row.status as "completed" | "failed", failureReason: row.failureReason as string | null,
-      }])), []), unavailableResultNodeKeys: new Set(["analysis", "repair"]) },
+      }])), lifecycleState.appliedEvents), unavailableResultNodeKeys: new Set(["analysis", "repair"]) },
       sourceInputCheckpointByNodeKey: new Map(snapshot.nodes.map(node => [node.key,
         { inputThroughSequence: options.staleFreshScout && node.key === "fresh-scout-b" ? 9n
          : node.key === "fresh" || node.key === "alternate-scout" || node.key === "independent-scout"
@@ -370,7 +406,7 @@ async function makeFixture(options: { includeIndependentScout?: boolean } = {}) 
     const reconciliation = { originalInputId: "objective-input", currentRevision: revision, decisionStepId: null,
       decisionStepOrdinal: null, decisionStepAttempt: null, decisionInputThroughSequence: null, agendaPlanRevision: null,
       lastReconciledInputThroughSequence: 10n, unresolvedInputs: [],
-      latestUserRevision: { resultingRevision: revision, stepId: planStep, inputThroughSequence: 10n, soleSteerSequence: 10n,
+      latestUserRevision: { resultingRevision: admittedRevision, stepId: planStep, inputThroughSequence: 10n, soleSteerSequence: 10n,
         acceptedSteerInputs: [{ id: confirmed.acceptedInputId, acceptedSequence: 10n }] },
     }
     return { client, loaded, reconciliation, archived }
@@ -504,6 +540,30 @@ describe("terminal replacement of a verified historical coverage repair", () => 
       return typeof summary.taskId === "string" ? [summary.taskId] : []
     })
     expect(graphTaskIds).toEqual(["independent-scout-task", "fresh-scout-a-task", "fresh-scout-b-task", "fresh-task"])
+  })
+
+  it("revalidates the original admission after owned fresh children advance the graph lifecycle", async () => {
+    const { client, loaded, reconciliation, archived } = await (await makeFixture({ pinObjective: true }))
+      .freshPlan({ freshScoutGroup: true, advanceFreshLifecycle: true })
+    expect(loaded.item.revision).toBeGreaterThan(reconciliation.latestUserRevision.resultingRevision)
+    const read = await readTaskGraphTerminalAnalystFreshPlan(client, { scope: readScope, loaded, reconciliation })
+    expect(read.kind).toBe("verified")
+    if (read.kind !== "verified") throw new Error("Missing verified fresh plan after lifecycle advancement")
+    expect(read.proof.graphRevision).toBe(loaded.item.revision)
+    const currentTaskIds = new Set(["fresh-scout-a-task", "fresh-scout-b-task", "fresh-task"])
+    const applicability = taskGraphCompletionApplicability(loaded, reconciliation.latestUserRevision, reconciliation.currentRevision,
+      currentTaskIds, new Set(), new Set(), read.historicalNodeIndices)
+    expect(applicability).toEqual({ kind: "applicable", historicalNodeIndices: new Set([0, 1, 2, 3]) })
+    const binding = buildTaskGraphFinalSummaryBinding(loaded, read.historicalNodeIndices)!
+    const manifest = buildTaskGraphFinalSourceManifest(binding, "owned-final")
+    expect(manifest?.schemaVersion).toBe(TASK_GRAPH_FINAL_ANALYST_FRESH_PLAN_STORAGE_SCHEMA)
+    expect(manifest?.sources.map(source => source.nodeIndex)).toEqual([4, 5, 6])
+    for (const [id, row] of archived) expect(loaded.tasks.get(id)).toEqual(row)
+
+    const changed = parseTaskGraphSnapshot({ ...loaded.snapshot, rootSuccessCriteria: ["A different Objective requirement"] })
+    const drifted = { ...loaded, snapshot: changed, item: { ...loaded.item, content: changed } }
+    await expect(readTaskGraphTerminalAnalystFreshPlan(client, { scope: readScope, loaded: drifted, reconciliation }))
+      .resolves.toEqual({ kind: "unavailable" })
   })
 
   it.each([
