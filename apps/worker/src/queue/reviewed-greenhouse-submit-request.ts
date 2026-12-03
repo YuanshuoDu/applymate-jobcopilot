@@ -1,7 +1,4 @@
 import { URLSearchParams } from "node:url";
-import type { Request } from "playwright-core";
-import type { ReviewedGreenhouseSubmitField } from "../flows/greenhouse-flow.js";
-import type { ReviewedSubmissionRelease, SubmissionRequestProtection } from "./application-submission-route-gate.js";
 
 // Keep the verified letter and applicant attachment limits used by the source reader and resume intake.
 const MAX_REVIEWED_TEXT_LENGTH = 20_000;
@@ -30,29 +27,6 @@ export type ReviewedGreenhouseSubmitAttachment = Readonly<{
   fieldName: string; filename: "resume.pdf"; mimeType: "application/pdf"; bytes: Uint8Array;
 }>;
 export type ReviewedGreenhouseSubmitMaterial = Readonly<{ fieldName: string; text: string; attachment?: ReviewedGreenhouseSubmitAttachment }>;
-type BoundReviewedSubmit = ReviewedGreenhouseSubmitField & Readonly<{ text: string; attachment?: ReviewedGreenhouseSubmitAttachment }>;
-
-export function prepareReviewedRequestProtection(
-  text: string, release: ReviewedSubmissionRelease, attemptToken: string, afterFenceCommitted: () => void,
-): { protection: SubmissionRequestProtection; bind(field: ReviewedGreenhouseSubmitField, attachment?: ReviewedGreenhouseSubmitAttachment): boolean } {
-  let bound: BoundReviewedSubmit | null = null;
-  return {
-    bind(field, attachment) { if (bound) return false; bound = { ...field, text, ...(attachment ? { attachment } : {}) }; return true; },
-    protection: { kind: "reviewed-required", release, attemptToken, afterFenceCommitted, verify: async (request: Request) => {
-      if (!bound) return false;
-      const headers = new Map<string, string>();
-      for (const { name, value } of await request.headersArray()) {
-        const key = name.toLowerCase();
-        if (key !== "content-type" && key !== "content-encoding" && key !== "content-length") continue;
-        if (headers.has(key)) return false;
-        headers.set(key, value);
-      }
-      const contentType = headers.get("content-type");
-      if (contentType?.split(";", 1)[0]?.trim().toLowerCase() !== bound.encoding) return false;
-      return matchesReviewedGreenhouseSubmitRequest({ method: request.method(), contentType, contentEncoding: headers.get("content-encoding"), contentLength: headers.get("content-length"), body: request.postDataBuffer() }, bound);
-    } },
-  };
-}
 
 /** Checks the captured bytes before forwarding a native form. The body and proof stay in the caller's memory. */
 export function matchesReviewedGreenhouseSubmitRequest(request: PausedRequest, approved: ReviewedGreenhouseSubmitMaterial): boolean {
