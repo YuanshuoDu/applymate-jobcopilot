@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { readTaskGraphConfirmedLocationSteer, readTaskGraphConfirmedLocationSteerAtSequence } from "../subagents/task-graph-confirmed-location-steer.js"
 import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, OBJECTIVE_ANALYST_LOCATION_QUESTION, parseTurnQuestionArguments } from "./turn-question-contract.js"
-import { issueObjectiveLocationQuestion, readObjectiveLocationQuestionProof } from "./turn-question-objective-location-choice.js"
+import { issueObjectiveLocationQuestion, readMissingObjectiveLocationIssuance, readObjectiveLocationQuestionProof } from "./turn-question-objective-location-choice.js"
 import { TURN_QUESTION_PLANNING_SCHEMA_VERSION, type TurnQuestionPlanningReceipt } from "./turn-question-planning-contract.js"
 import { questionId, questionItemId, type TurnQuestionQueryClient } from "./turn-question-store-guards.js"
 
@@ -44,7 +44,7 @@ function fixture() {
         causationId, idempotencyKey, payload: JSON.parse(String(payload)), planning: plan, planningSequence: "13", published: false })
       return { rows: [] }
     }
-    if (sql.includes('FROM "agent_events" AS event')) return { rows: state.events }
+    if (sql.includes('FROM "agent_events" AS event') || sql.includes('SELECT "id" FROM "agent_events"')) return { rows: state.events }
     throw new Error(`unexpected fixture query: ${sql}`)
   })
   return { ...state, state, query, client: { query } as unknown as TurnQuestionQueryClient }
@@ -85,6 +85,21 @@ describe("Objective location question provenance", () => {
     expect(values).toEqual([owner.sessionId, owner.userId, owner.turnId, owner.rootTaskId, stepId, call.resultItemId,
       JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), lease.ownerId, lease.leaseVersion])
     expect(f.query.mock.calls.some(([sql]) => sql.includes('INSERT INTO "agent_outbox"'))).toBe(false)
+  })
+
+  it("only corroborates a closed answered Question when the issuance is wholly absent", async () => {
+    const f = fixture()
+    const projection = await issueObjectiveLocationQuestion(f.client, lease, plan, call)
+    const exactAnswer = answer(projection)
+    await expect(readMissingObjectiveLocationIssuance(f.client, owner, plan, call, exactAnswer)).resolves.toBeNull()
+    f.events[0]!.payload = {}
+    await expect(readMissingObjectiveLocationIssuance(f.client, owner, plan, call, exactAnswer)).resolves.toBeNull()
+    f.events.length = 0
+    const source = await readMissingObjectiveLocationIssuance(f.client, lease, plan, call, exactAnswer)
+    expect(readTaskGraphConfirmedLocationSteer).toHaveBeenLastCalledWith(f.client, owner, 8n)
+    expect(source).toMatchObject({ rootAttemptCount: 1, graphRevision: 3, criterionId: "where" })
+    expect(source).not.toHaveProperty("selectedLocation")
+    await expect(readMissingObjectiveLocationIssuance(f.client, owner, plan, call, answer(projection, "dublin"))).resolves.toBeNull()
   })
 
   it("retains one exact answered option across a new worker lease and rejects labels and tokens from other waits", async () => {

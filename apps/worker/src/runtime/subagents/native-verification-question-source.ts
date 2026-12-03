@@ -4,6 +4,8 @@ import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { recoverAnsweredQuestionLineage, type QuestionAnswerLineage } from "../question-answer-recovery-lineage.js"
 import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, TurnQuestionStoreError } from "../turns/turn-question-contract.js"
 import { readObjectiveLocationQuestionProof } from "../turns/turn-question-objective-location-choice.js"
+import { readObjectiveLocationRenewalLink } from "../turns/turn-question-objective-location-renewal.js"
+import { readAnsweredObjectiveLocationRenewal } from "../turns/turn-question-planning-history.js"
 import { completedQuestionResult, persistedUsage, questionId, questionItemId,
   type CompletedQuestionResult, type TurnQuestionReadIdentity, type TurnQuestionStepRow } from "../turns/turn-question-store-guards.js"
 import { NATIVE_VERIFICATION_PACKET_V2_MAX_BYTES, NATIVE_VERIFICATION_USER_SELF_ATTESTATION_KIND,
@@ -176,11 +178,27 @@ export async function readNativeVerificationQuestionSource(
   const lineages = await answeredLineage(client, identity, maxQuestions)
   if (!lineages) return null
   const evidence: NativeVerificationEvidence[] = []
+  let renewal: ReturnType<typeof readObjectiveLocationRenewalLink> | undefined, renewalVerified = false
   for (const lineage of lineages) {
     if (!validEvents(lineage, identity)) return null
     const source = await sourceRows(client, identity, lineage)
     if (!source || !validQuestion(lineage, identity, source.receipt.intent)) return null
     const objectiveLocation = source.receipt.intent.purpose === OBJECTIVE_ANALYST_LOCATION_PURPOSE
+    if (objectiveLocation) {
+      renewal ??= readObjectiveLocationRenewalLink(client, identity)
+      const link = await renewal
+      if (link === null) return null
+      if (link && !renewalVerified) {
+        const old = lineages.find(item => item.item.id === link.source.sourceQuestionItemId)
+        if (!old || link.source.sourceStepId !== old.stepId || link.source.sourceCallId !== old.toolCallId || link.source.sourceWaitId !== old.questionId
+          || link.source.answerEventId !== old.answeredEvent.id || link.source.sourceAnswerSequence !== String(old.answeredEvent.sequence)
+          || !lineages.some(item => item.stepId === link.stepId && item.toolCallId === link.toolCallId)) return null
+        try { await readAnsweredObjectiveLocationRenewal(client, identity, link) }
+        catch (error) { if (error instanceof TurnQuestionStoreError) return null; throw error }
+        renewalVerified = true
+      }
+      if (link && link.source.sourceQuestionItemId === lineage.item.id) continue
+    }
     const proof = objectiveLocation ? await readObjectiveLocationQuestionProof(client, identity, {
       stepId: lineage.stepId, toolCallId: lineage.toolCallId, waitId: lineage.questionId, questionItemId: questionItemId(lineage.questionId),
     }, source.receipt, lineage.content) : null

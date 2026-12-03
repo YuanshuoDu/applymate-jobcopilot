@@ -1,10 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { recoverAnsweredQuestionContext, recoverAnsweredQuestionHistory } from "./question-answer-recovery.js"
-import { readTurnQuestionPlanningHistory } from "./turns/turn-question-planning-history.js"
+import { readAnsweredObjectiveLocationRenewal, readTurnQuestionPlanningHistory, readTurnQuestionPlanningRenewal } from "./turns/turn-question-planning-history.js"
+import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, OBJECTIVE_ANALYST_LOCATION_QUESTION } from "./turns/turn-question-contract.js"
+import { recoverCanonicalTurnQuestionContext } from "./turns/turn-question-runtime-support.js"
 import { questionId, questionItemId } from "./turns/turn-question-store-guards.js"
 
-vi.mock("./turns/turn-question-planning-history.js", () => ({ readTurnQuestionPlanningHistory: vi.fn() }))
+vi.mock("./turns/turn-question-planning-history.js", () => ({
+  readTurnQuestionPlanningHistory: vi.fn(), readAnsweredObjectiveLocationRenewal: vi.fn(), readTurnQuestionPlanningRenewal: vi.fn(),
+}))
 
 const lease = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", ownerId: "worker-2", leaseVersion: 2,
   leaseStartedAt: new Date("2026-10-02T00:00:00.000Z"), leaseExpiresAt: new Date("2026-10-02T00:01:00.000Z") }
@@ -35,11 +39,13 @@ function questionEvents(itemId: string, waitId: string, callId: string, startSeq
       payload: { waitKind: "question", waitId, itemId, turnId: "turn-1", toolCallId: callId, status: "answered" } },
   ]
 }
-function client(itemRows: Record<string, unknown>[] = [item()], eventRows: Record<string, unknown>[] = events(), queryLog: string[] = []) {
+function client(itemRows: Record<string, unknown>[] = [item()], eventRows: Record<string, unknown>[] = events(),
+  queryLog: string[] = [], renewalRows: Record<string, unknown>[] = []) {
   const value = { query: async (sql: string) => {
     queryLog.push(sql)
     if (sql.includes('SELECT active_turn."createdAt"')) return { rows: [{ createdAt: new Date("2026-10-07T00:00:00.000Z") }] }
     if (sql.includes('SELECT prior."id"')) return { rows: [] }
+    if (sql.includes('AS "issuedAt"')) return { rows: renewalRows }
     return { rows: sql.includes('FROM "agent_items"') ? itemRows : eventRows }
   } }
   return value as never
@@ -305,6 +311,68 @@ describe("recoverAnsweredQuestionHistory", () => {
     expect(readTurnQuestionPlanningHistory).toHaveBeenCalledWith(expect.anything(), {
       userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1",
     }, [{ stepId: "step-2", toolCallId: "call-2", waitId: wait2, questionItemId: questionItemId(wait2) }])
+  })
+
+  it("denies active native recovery when neither a verified issuance nor an eligible renewal source exists", async () => {
+    const wait = questionId(lease, "step-1", "call-1"), itemId = questionItemId(wait)
+    const native = item({ id: itemId, stepId: "step-1", taskId: "root-1",
+      content: { ...item().content as object, questionId: wait, question: OBJECTIVE_ANALYST_LOCATION_QUESTION } })
+    const events = questionEvents(itemId, wait, "call-1", "10", "12")
+      .map(event => ({ ...event, taskId: event.type === "item.started" ? "root-1" : null }))
+    vi.mocked(readTurnQuestionPlanningRenewal).mockResolvedValueOnce({ summary: null })
+    await expect(recoverAnsweredQuestionContext(client([native], events), input({ locationRenewalLease: lease,
+      toolItems: [{ id: "call-item", stepId: "step-1", taskId: "root-1", type: "tool_call",
+        content: { toolCallId: "call-1", toolName: "agent.ask_user", input: { purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE } } }],
+    }))).rejects.toMatchObject({ code: "question_conflict" })
+  })
+
+  it.each([false, true])("restores a registered native replacement and quarantines the old answer (answered %s)", async answered => {
+    const owner = { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: "root-1" }
+    const oldStep = "old-step", stepId = "new-step", oldCall = "old-call", toolCallId = "new-call"
+    const oldWait = questionId(owner, oldStep, oldCall), newWait = questionId(owner, stepId, toolCallId)
+    const oldItem = questionItemId(oldWait), newItem = questionItemId(newWait)
+    const option = (value: string) => ({ label: "Dublin", value })
+    const row = (id: string, stepId: string, callId: string, waitId: string, value: string) => item({
+      id, stepId, taskId: owner.rootTaskId, content: { waitKind: "question", questionId: waitId, toolCallId: callId,
+        question: OBJECTIVE_ANALYST_LOCATION_QUESTION, options: [option(value)], answer: value, answerAvailable: true },
+    })
+    const rootEvents = (...args: Parameters<typeof questionEvents>) => questionEvents(...args)
+      .map(event => ({ ...event, taskId: event.type === "item.started" ? owner.rootTaskId : null }))
+    const oldRow = row(oldItem, oldStep, oldCall, oldWait, "old-option")
+    const newRow = row(newItem, stepId, toolCallId, newWait, "new-option")
+    const issuanceEventId = "replacement-issue"
+    const source = { sourceStepId: oldStep, sourceStepOrdinal: 1, sourceCallId: oldCall, sourceWaitId: oldWait, sourceQuestionItemId: oldItem,
+      rootAttemptCount: 1, graphRevision: 3, objectiveScopeDigest: "sha256:" + "a".repeat(64), criterionId: "candidate-location",
+      answerEventId: `answered-${oldItem}`, sourceAnswerSequence: "12", wakeupEventId: "old-wake", resumeEventId: "old-resume",
+      scout: { nodeKey: "scout", taskId: "scout-task", attemptCount: 1, nodeDigest: "b".repeat(64),
+        resultDigest: "c".repeat(64), evidenceDigest: "d".repeat(64), reportDigest: "e".repeat(64) } }
+    const linkRow = { type: "agent.plan.objective_location_question", actor: "orchestrator", taskId: owner.rootTaskId, turnId: owner.turnId,
+      itemId: null, causationId: issuanceEventId, correlationId: owner.turnId, sequence: "20", issuedAt: "17", published: false,
+      idempotencyKey: "turn:turn-1:event:objective-location-question-renewal:root-1",
+      payload: { ...owner, schemaVersion: "agent-harness.v2.objective-location-question-renewal.v1", stepId, toolCallId, issuanceEventId, source } }
+    const summary = { observedPlanRevision: 3, graphRevisionAtAsk: 3, pendingSteerCount: 0, unconsumedSteerCount: 0, inputThroughSequence: "16" }
+    vi.mocked(readAnsweredObjectiveLocationRenewal).mockReset().mockResolvedValue(summary)
+    const steps = [{ id: oldStep, taskId: owner.rootTaskId }, { id: stepId, taskId: owner.rootTaskId }]
+    const toolItems = [[oldStep, oldCall], [stepId, toolCallId]].map(([id, call]) => ({
+      id: `call-item:${call}`, stepId: id, taskId: owner.rootTaskId, type: "tool_call",
+      content: { toolCallId: call, toolName: "agent.ask_user", input: { purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE } },
+    }))
+    const scenarioClient = client(answered ? [oldRow, newRow] : [oldRow], [...rootEvents(oldItem, oldWait, oldCall, "10", "12"),
+      ...(answered ? rootEvents(newItem, newWait, toolCallId, "18", "22") : [])], [], [linkRow])
+    const result = await recoverCanonicalTurnQuestionContext({ client: scenarioClient, lease, rootTaskId: owner.rootTaskId,
+      steps, toolItems, locationRenewalLease: lease, renewalScope: { userId: owner.userId }, priorHistory: [],
+      snapshot: { system: [], profile: [], businessRefs: [], toolObservations: [], steerHistory: [
+        { id: `agent-question:${oldItem}:question`, content: { role: "assistant", type: "question",
+          question: OBJECTIVE_ANALYST_LOCATION_QUESTION, options: [option("old-option")] } },
+        { id: `agent-question:${oldItem}:answer`, content: { role: "user", type: "answer", questionId: oldWait, text: "old-option" } },
+      ] } })
+    expect(result.steerHistory.map(entry => entry.id)).toEqual(answered
+      ? [`agent-question:${newItem}:question`, `agent-question:${newItem}:answer`] : [])
+    expect(JSON.stringify(result)).not.toContain("old-option")
+    expect(result.planningClarifications).toEqual(answered ? [summary] : [])
+    if (answered) expect(readAnsweredObjectiveLocationRenewal).toHaveBeenCalledExactlyOnceWith(scenarioClient, owner,
+      { ...linkRow.payload, linkedAt: 20n }, lease)
+    else expect(readAnsweredObjectiveLocationRenewal).not.toHaveBeenCalled()
   })
 
   it("does not fall back to an older receipt when the latest answered question is legacy", async () => {

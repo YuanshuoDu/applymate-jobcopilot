@@ -12,7 +12,7 @@ import type { SteeringMarkerPayload } from "../context/steering-marker.js"
 import { dependencyWaitReceipt } from "./turn-execution-dependency-wait.js"
 import { nativeReceiptFromToolCall } from "../tools/task-graph-coordination-bridge.js"
 import { isSessionPauseRequestedError } from "../session-gate.js"
-import { executeNativeQuestionTool, nativeQuestionResultCall, PreparedQuestionRetryError, questionWaitResult, recoverableNativeQuestionCalls, rejectQuestionReplay } from "./turn-execution-question.js"
+import { executeNativeQuestionTool, nativeQuestionResultCall, PreparedQuestionRetryError, questionWaitResult, recoverableNativeQuestionCalls, rejectQuestionReplay, scopeLocationRenewalReplay } from "./turn-execution-question.js"
 import { hasResolvedWaitOutcome } from "./turn-execution-wait.js"
 import { lookupArchivedWaitControl, parseArchivedWaitReference } from "./durable-wait-control.js"
 import { recoverChildWaitClaim, recoverChildWaitOrphan } from "./turn-execution-child-wait-recovery.js"
@@ -190,7 +190,7 @@ export async function executeTools(
   return { wait: null, snapshot, steeringMarkerState: markerState, receipts }
 }
 export async function recoverPersistedToolCalls(options: TurnExecutionOptions, writer: TurnExecutionEventWriter, now: () => Date): Promise<readonly { id: string; content: ReturnType<typeof toRepositoryJson> }[]> {
-  const recovery = await recoverableNativeQuestionCalls(options, options.toolCallRecovery ?? [], now)
+  const recovery = scopeLocationRenewalReplay(options, await recoverableNativeQuestionCalls(options, options.toolCallRecovery ?? [], now))
   const childObservations: Array<{ id: string; content: ReturnType<typeof toRepositoryJson> }> = []
   if (options.childWaitClaimRecovery && options.childWaitOrphanRecovery) throw new Error("child_wait_claim_recovery_conflict")
   const childCall = options.childWaitClaimRecovery?.call ?? options.childWaitOrphanRecovery?.call
