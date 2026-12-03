@@ -13,7 +13,7 @@ vi.mock("../../queue/settled-approved-fill-dependency-park.js", async () => {
   }) }
 })
 
-import { createGenericWakeupPager, observeProtectedReviewedSubmitWake, readReviewedFillWakeDisposition } from "./reviewed-fill-wake-disposition.js"
+import { createGenericWakeupPager, deferProtectedReviewedSubmitWake, observeProtectedReviewedSubmitWake, readReviewedFillWakeDisposition } from "./reviewed-fill-wake-disposition.js"
 
 const identity = { userId: "owner", sessionId: "session", fillTurnId: "fill", rootTaskId: "root",
   applicationTaskId: "application", approvalId: "application-fill:application:fill",
@@ -28,6 +28,9 @@ const root: Record<string, unknown> = { id: "root", sessionId: "session", turnId
 const task: Record<string, unknown> = { id: "application", userId: "owner", jobId: "job", sessionId: "session", fillTurnId: "fill",
   fillTurnSessionId: "session", fillTurnUserId: "owner", status: "filling", checkpoint: "submission_authorized",
   workerTaskId: "submit-worker" }
+const originalRunningRoot = {
+  status: "running", result: null, leaseOwner: "original-worker", leaseExpiresAt: new Date("2026-01-01T00:00:00Z"),
+}
 
 function ownedClient(rootRow: Record<string, unknown> = root, taskRow: Record<string, unknown> = task) {
   const query = vi.fn(async (sql: string) => {
@@ -39,13 +42,13 @@ function ownedClient(rootRow: Record<string, unknown> = root, taskRow: Record<st
   return { query, client: { query } as unknown as PoolClient }
 }
 
-function handoffClient() {
+function handoffClient(rootOverrides: Record<string, unknown> = {}, hasHandoff = true) {
   const approvalId = identity.approvalId, scopeHash = "a".repeat(64), jobId = "job"
   const wake = { eventId: "wake_event", sessionId: "session", turnId: "fill", itemId: identity.itemId,
     waitKind: "approval" as const, waitId: approvalId, toolCallId: identity.toolCallId, status: "approved" as const, nextTurnRevision: 9 }
   const rootRow = { ...root, result: { status: "waiting_for_approval", waitId: approvalId,
     finalItemId: null, stepCount: 2, toolCallCount: 2 }, turnInput: { reviewedApplicationMaterialSource: {
-      schemaVersion: "agent-harness.v2.selected-job-reviewed-fill-source.v1", sourceTurnId: "source" } } }
+      schemaVersion: "agent-harness.v2.selected-job-reviewed-fill-source.v1", sourceTurnId: "source" } }, ...rootOverrides }
   const taskRow: Record<string, unknown> = { ...task, status: "waiting_for_authorization", checkpoint: "form_filled", workerTaskId: null,
     resumeId: "resume", coverLetterId: null, question: null }
   const digest = createHash("sha256").update(JSON.stringify([identity.userId, identity.sessionId, identity.fillTurnId,
@@ -76,7 +79,9 @@ function handoffClient() {
     if (sql.includes("set_config")) return { rows: [{ set_config: identity.userId }], rowCount: 1 }
     if (sql.includes('FROM "sub_agent_tasks" AS root')) return { rows: [rootRow], rowCount: 1 }
     if (sql.includes('FROM "application_tasks"') && !sql.includes('JOIN "Job"')) return { rows: [taskRow], rowCount: 1 }
-    if (sql.includes('FROM "agent_outbox"') && sql.includes('"idempotencyKey"=$4')) return { rows: [outbox], rowCount: 1 }
+    if (sql.includes('FROM "agent_outbox"') && sql.includes('"idempotencyKey"=$4')) {
+      return hasHandoff ? { rows: [outbox], rowCount: 1 } : { rows: [], rowCount: 0 }
+    }
     if (sql.includes('FROM "agent_approvals" approval')) return { rows: [scope], rowCount: 1 }
     if (sql.includes('FROM "agent_events"')) return { rows: [decision, wakeEvent], rowCount: 2 }
     throw new Error("unexpected handoff query")
@@ -145,6 +150,23 @@ describe("reviewed Fill wake disposition", () => {
     fixture.taskRow.checkpoint = "submission_authorized"
     fixture.taskRow.workerTaskId = "submit_worker"
     await expect(readReviewedFillWakeDisposition(fixture.client, identity, fixture.wake)).resolves.toBe("ordinary")
+  })
+
+  it("defers a handoff for the original running Root after its lease expires", async () => {
+    const fixture = handoffClient(originalRunningRoot)
+    const classifyWake = () => deferProtectedReviewedSubmitWake(fixture.client, fixture.wake, identity.userId, identity.rootTaskId)
+    await expect(classifyWake()).resolves.toMatchObject({ status: "deferred", turnId: identity.fillTurnId })
+    expect(control.calls).toEqual([])
+
+    fixture.taskRow.status = "filling"
+    fixture.taskRow.checkpoint = "submission_authorized"
+    fixture.taskRow.workerTaskId = "submit_worker"
+    await expect(classifyWake()).resolves.toBeNull()
+  })
+
+  it("blocks an original running Root with no exact pending handoff", async () => {
+    const fixture = handoffClient(originalRunningRoot, false)
+    await expect(readReviewedFillWakeDisposition(fixture.client, identity, fixture.wake)).resolves.toBe("blocked")
   })
 
   it.each(["scope hash", "published row", "decision identity", "stale revision"] as const)(

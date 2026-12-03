@@ -172,9 +172,10 @@ async function exactPendingHandoff(client: Client, identity: ReviewedFillWakeIde
   const marker = readReviewedFillMarker(root.turnInput)
   if (!wake || wake.status !== "approved" || wake.waitKind !== "approval" || root.turnStatus !== "waiting_for_approval"
     || root.turnSource !== "user" || root.turnExecutionMode !== "canonical_task_graph" || root.turnRevision !== wake.nextTurnRevision
-    || !ordinaryApprovalResult(root.result, identity.approvalId) || marker.kind !== "selected" || marker.sourceTurnId === identity.fillTurnId
+    || !(ordinaryApprovalResult(root.result, identity.approvalId) || (root.status === "running" && root.result === null))
+    || marker.kind !== "selected" || marker.sourceTurnId === identity.fillTurnId || task.question !== null
     || task.status !== "waiting_for_authorization" || task.checkpoint !== "form_filled" || task.workerTaskId !== null
-    || task.question !== null || !validWakeId(task.resumeId) || (task.coverLetterId !== null && !validWakeId(task.coverLetterId))) return false
+    || !validWakeId(task.resumeId) || (task.coverLetterId !== null && !validWakeId(task.coverLetterId))) return false
   const jobId = String(task.jobId), digest = createHash("sha256")
     .update(JSON.stringify([identity.userId, identity.sessionId, identity.fillTurnId, identity.applicationTaskId, jobId, identity.approvalId])).digest("hex")
   const id = `application-submit-enqueue-handoff-${digest}`, key = `${HANDOFF_TOPIC}:${digest}`
@@ -240,7 +241,6 @@ function readDate(value: unknown): Date | null {
   const parsed = value instanceof Date ? value : typeof value === "string" ? new Date(value) : null
   return parsed instanceof Date && Number.isFinite(parsed.getTime()) ? parsed : null
 }
-
 function ordinaryApprovalResult(value: unknown, approvalId: string): boolean {
   const row = readWakeRecord(value)
   return Object.keys(row).sort().join(",") === "finalItemId,status,stepCount,toolCallCount,waitId"
