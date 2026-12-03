@@ -1,9 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type pg from "pg"
+import type { ModelAdapter } from "@jobcopilot/agent-model"
+import { mergeTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
+import { createPgInputClaimStore } from "../context/input-claim-store.js"
+import { StepContextBuilder } from "../context/step-context-builder.js"
+import { buildModelRequest } from "../turns/turn-engine-messages.js"
+import { TASK_GRAPH_TEMPLATES } from "./task-graph-templates.js"
+import { verifyTaskGraphNodeEvidence } from "./task-graph-pg-verification.js"
+import { verifyCompletedScoutDependencies } from "./task-graph-pg-completed-dependency-verification.js"
 
 import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.js"
 import type { TaskGraphNativeCommandInput, TaskGraphScheduleInput, TaskGraphScheduledPrepareInput, TaskGraphScheduledPrepareReceipt } from "./task-graph-command-port.js"
-import { taskGraphFingerprint, taskGraphItemId, taskGraphLifecycleKey, taskGraphProposalKey, TASK_GRAPH_SNAPSHOT_VERSION } from "./task-graph-snapshot.js"
+import { parseTaskGraphSnapshot, taskGraphFingerprint, taskGraphItemId, taskGraphLifecycleKey, taskGraphProposalKey, TASK_GRAPH_SNAPSHOT_VERSION } from "./task-graph-snapshot.js"
 import { taskGraphSupersessionFingerprint, taskGraphSupersessionProposalKey } from "./task-graph-pg-supersession.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
@@ -64,6 +72,9 @@ type FakePoolOptions = {
   rootCriteria?: readonly string[]
   turnInput?: unknown
   sourceStepRows?: Array<Record<string, unknown>>
+  graphEvents?: Array<Record<string, unknown>>
+  turnSource?: "user" | "automation"
+  coverageQuery?: (sql: string, values: readonly unknown[]) => Promise<QueryResult | undefined>
   replayPayload?: unknown
   sourceEvidence?: Record<string, unknown>
   sourceCancellationEvent?: CancellationEventFixture
@@ -233,6 +244,8 @@ function fakePool(input: TaskGraphScheduleInput, options: FakePoolOptions = {}) 
   const client = {
     query: vi.fn(async (sql: string, values: readonly unknown[] = []): Promise<QueryResult> => {
       calls.push({ sql, values })
+      const coverage = await options.coverageQuery?.(sql, values)
+      if (coverage) return coverage
       if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return empty
       if (sql.startsWith("SELECT set_config")) return empty
       if (sql.startsWith('SELECT "id" FROM "agent_sessions"')) {
@@ -271,11 +284,15 @@ function fakePool(input: TaskGraphScheduleInput, options: FakePoolOptions = {}) 
       }
       if (sql.startsWith('SELECT item."id"')) return options.missingGraph
         ? empty
-        : { rows: [{ id: itemId, revision: graphRevision, content: graphContent, createdAt: new Date("2026-09-20T12:00:00.000Z") }], rowCount: 1 }
+        : { rows: [{ id: itemId, revision: graphRevision, content: graphContent, createdAt: new Date("2026-09-20T12:00:00.000Z"),
+          ...(options.turnSource ? { turnSource: options.turnSource, turnExecutionMode: "canonical_task_graph" } : {}) }], rowCount: 1 }
       if (sql.includes('AS "hasExecutionEvidence"')) return options.sourceEvidence ? { rows: [options.sourceEvidence], rowCount: 1 } : empty
       if (sql.startsWith('SELECT task."id", task."status"')) {
         const rows = sql.includes('AS "deadlineObservedAtUtc"') ? taskRows : taskRows.map(({ absoluteDeadlineAtUtc: _deadline, deadlineObservedAtUtc: _observed, ...row }) => row)
         return { rows, rowCount: rows.length }
+      }
+      if (options.graphEvents && sql.startsWith('SELECT event."type", event."itemId"')) {
+        return { rows: options.graphEvents, rowCount: options.graphEvents.length }
       }
       if (normalizedSql(sql) === normalizedSql(PLAN_REPLAY_QUERY)) {
         const replayScopeMatches = values.length === 5 && values[0] === input.scope.sessionId && values[1] === input.scope.turnId
@@ -1574,5 +1591,203 @@ describe("createPgTaskGraphCommandPort", () => {
     expect(fencedCall?.values).toEqual(values)
     expect(fake.calls.some(call => call.sql.startsWith('SELECT item."id"'))).toBe(false)
     expect(fake.calls.some(call => call.sql.startsWith('INSERT INTO "sub_agent_tasks"'))).toBe(false)
+  })
+})
+
+describe("explicit Objective Analyst coverage planning read", () => {
+  const hint = "task-graph-analyst-coverage-shortfall"
+  const schedule = scheduleInput(1)
+  const { stepId: _sourceStepId, ...owner } = schedule.scope
+  const graphItemId = taskGraphItemId(owner.rootTaskId)
+  const planningStep = "next-root-step"
+  const jobId = (n: number) => "c" + String(n).padStart(24, "0")
+
+  async function coverageFixture(mode: "missing-a" | "missing-b" | "balanced" | "repair" | "scheduled" | "wrong-intent" | "changed-report" | "graph-drift") {
+    const scout = {
+      schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
+      criteria: [{ id: "count", check: { kind: "candidate_count_gte", minimum: 1 } }],
+    }
+    const coverageCheck = { id: "scope-coverage", check: {
+      kind: "findings_cover_each_scout_candidates_gte", dependencyNodeKeys: ["scout-a", "scout-b"], minimumPercent: 25,
+    } }
+    const analyst = {
+      schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst",
+      criteria: [coverageCheck, { id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } }],
+    }
+    const selected = mode === "missing-a" ? 0 : 1
+    const cohorts = [
+      [jobId(1), jobId(2), jobId(3), jobId(selected === 0 ? 9 : 8)],
+      [jobId(4), jobId(5), jobId(6), jobId(selected === 1 ? 9 : 8)],
+    ]
+    const found = mode === "balanced" ? [jobId(8), jobId(9)] : [jobId(9)]
+    const sources = ["scout-b", "scout-a"]
+    const visibleScouts = ["scout-x", ...sources]
+    const graph = parseTaskGraphSnapshot({ schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [
+      ...visibleScouts.map(key => ({ key, taskId: key + "-task", templateId: "scout", goal: "Discover a cohort",
+        successCriteria: ["Find jobs"], dependsOn: [], depth: 1, verificationDisposition: "typed", verification: scout })),
+      { key: "analyst", taskId: "analyst-task", templateId: "analyst", goal: "Analyze both cohorts", successCriteria: ["Cover each cohort"],
+        dependsOn: sources, depth: 2, verificationDisposition: "typed", verification: analyst },
+      ...(mode === "repair" ? [{ key: "repair", taskId: "repair-task", templateId: "analyst", goal: "Repair missing coverage",
+        successCriteria: ["Cover each cohort"], dependsOn: sources, depth: 2, verificationDisposition: "typed",
+        verification: { ...analyst, criteria: [coverageCheck] }, repairOf: { graphRootTaskId: owner.rootTaskId,
+          nodeKey: "analyst", taskId: "analyst-task", criterionIds: [coverageCheck.id] } }] : []),
+    ] })
+    const taskRows: Record<string, unknown>[] = []
+    const proofInputs = new Map<string, { task: Record<string, unknown>; items: Record<string, unknown>[]; events: Record<string, unknown>[] }>()
+    const rowScope = { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId, parentTaskId: owner.parentTaskId }
+    const emptyResult = { rows: [] as Record<string, unknown>[], rowCount: 0 }
+    const planStepId = "original-plan-step"
+    const graphEvents = [{ id: "original-plan-event", sequence: "2", type: "item.started", itemId: graphItemId,
+      taskId: owner.rootTaskId, actor: "orchestrator", correlationId: owner.turnId, causationId: planStepId,
+      idempotencyKey: taskGraphProposalKey(owner.rootTaskId, 0),
+      payload: { kind: "proposal", fingerprint: "a".repeat(64), revision: 1,
+        receipt: { status: "accepted", revision: 1, nodes: graph.nodes.map(node => ({ key: node.key, taskId: node.taskId,
+          status: node.templateId === "scout" ? "queued" : "waiting" })), readyTaskIds: visibleScouts.map(key => key + "-task") },
+        item: { schemaVersion: "agent-harness.v2", id: graphItemId, sessionId: owner.sessionId, turnId: owner.turnId,
+          taskId: owner.rootTaskId, stepId: planStepId, type: "task_graph", revision: 1, content: graph } } }]
+    const queryRows = async (sql: string, values: readonly unknown[]): Promise<QueryResult | undefined> => {
+      if (normalizedSql(sql).startsWith('SELECT "id" FROM "agent_sessions"') && values[0] === owner.sessionId && values[1] === owner.userId) {
+        return { rows: [{ id: owner.sessionId }], rowCount: 1 }
+      }
+      if (normalizedSql(sql).startsWith('SELECT turn."id" FROM "agent_turns"') && values[0] === owner.turnId
+        && values[1] === owner.sessionId && values[2] === owner.userId) {
+        return { rows: [{ id: owner.turnId }], rowCount: 1 }
+      }
+      if (sql.startsWith('SELECT "inputThroughSequence", "consumedInputIds"')) {
+        return { rows: [{ inputThroughSequence: "3", consumedInputIds: [] }], rowCount: 1 }
+      }
+      if (sql.startsWith('UPDATE "agent_steps"')) return { rows: [], rowCount: 1 }
+      if (sql.includes('AS "eligible", plan.*')) return { rows: [{ eligible: true, ...graphEvents[0] }], rowCount: 1 }
+      if (sql.startsWith("WITH marks AS") || sql.includes('AS "published"')) return emptyResult
+      if (sql.includes('AS "graphDigest"')) {
+        expect(values.slice(0, 10)).toEqual([owner.userId, owner.sessionId, owner.turnId, owner.rootTaskId, owner.turnLeaseOwner,
+          owner.turnLeaseVersion, owner.parentLeaseOwner, owner.parentAttemptCount, graphItemId, 1])
+        expect(values[10]).toEqual(["analyst-task", "scout-b-task", "scout-a-task"])
+        if (mode === "wrong-intent" || mode === "graph-drift" && sql.includes("FOR SHARE OF graph")) return emptyResult
+        const evidenceIds = new Set(values[10] as string[])
+        const stamps = taskRows.filter(row => evidenceIds.has(String(row.id))).sort((a, b) => String(a.id).localeCompare(String(b.id)))
+          .map(row => [row.id, row.attemptCount, row.role, row.status, row.failureReason, "a".repeat(64)])
+        return { rows: [{ stepId: planningStep, graphDigest: "b".repeat(64), throughSequence: "3", consumedInputIds: [], taskEvidence: stamps }], rowCount: 1 }
+      }
+      if (sql.startsWith('SELECT task."id", task."sessionId"')) {
+        const fixture = proofInputs.get(String(values[0]))
+        if (!fixture) return undefined
+        expect(values.slice(0, 6)).toEqual([fixture.task.id, owner.sessionId, owner.turnId, owner.rootTaskId, owner.parentTaskId, owner.userId])
+        return { rows: [fixture.task], rowCount: 1 }
+      }
+      if (sql.includes('COUNT(item."id")') || sql.includes('WITH task_attempt_steps AS') || sql.includes('LEFT JOIN "agent_steps" AS step')) return emptyResult
+      if (sql.startsWith('SELECT item."id", item."sessionId"')) {
+        const fixture = proofInputs.get(String(values[0]))
+        const rows = fixture?.items ?? []
+        return { rows, rowCount: rows.length }
+      }
+      if (sql.startsWith('SELECT event."id"') && Array.isArray(values[3])) {
+        const ids = new Set(values[3] as unknown[])
+        const rows = [...proofInputs.values()].flatMap(fixture => fixture.events.filter(event => ids.has(event.itemId)))
+        return { rows, rowCount: rows.length }
+      }
+      return undefined
+    }
+    for (const node of graph.nodes) {
+      const role = node.templateId === "scout" ? "scout" : "analyst"
+      if (node.key === "repair" || node.key === "scout-x") {
+        taskRows.push({ id: node.taskId, status: "queued", role, taskType: TASK_GRAPH_TEMPLATES[role].taskType, attemptCount: 0, failureReason: null, result: null })
+        continue
+      }
+      const ids = role === "scout" ? cohorts[sources.indexOf(node.key)]! : found
+      const task = { ...rowScope, id: node.taskId, turnRootTaskId: owner.rootTaskId, role, taskType: TASK_GRAPH_TEMPLATES[role].taskType,
+        allowedActions: TASK_GRAPH_TEMPLATES[role].allowedActions, expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role },
+        attemptCount: 1, status: "running", failureReason: null as string | null, result: null as unknown }
+      const evidence = ids.map(id => ({ id: "model-" + id, kind: "job", ref: id, source: "greenhouse" }))
+      const structuredResult = { schemaVersion: ROLE_RESULT_SCHEMA, role, status: "completed", evidence, summary: "Synthetic evidence",
+        ...(role === "scout" ? { candidates: ids.map(id => ({ jobId: id, source: "greenhouse", url: null, evidenceIds: ["model-" + id] })) }
+          : { findings: ids.map(id => ({ jobId: id, score: 8, evidenceIds: ["model-" + id] })) }) }
+      const items: Record<string, unknown>[] = [], events: Record<string, unknown>[] = []
+      for (const [ordinal, id] of ids.entries()) {
+        const toolCallId = node.taskId + "-call-" + ordinal, itemId = toolCallId + "-item", stepId = toolCallId + "-step"
+        const common = { sessionId: owner.sessionId, turnId: owner.turnId, taskId: node.taskId, rootTaskId: owner.rootTaskId,
+          turnRootTaskId: owner.rootTaskId, status: "completed", stepStatus: "completed", ordinal, attempt: 1, stepId, joinedStepId: stepId }
+        const toolName = "jobs.get"
+        items.push({ ...common, id: itemId, type: "tool_call", revision: 2,
+          content: { toolCallId, toolName, toolVersion: "1", status: "completed", input: { jobId: id }, errorCode: null } },
+        { ...common, id: itemId + "-result", type: "tool_result", revision: 1,
+          content: { toolCallId, output: { job: { id, source: "greenhouse" } }, errorCode: null } })
+        const event = { taskId: node.taskId, itemId, correlationId: toolCallId, payload: { taskId: node.taskId, toolCallId, toolName } }
+        events.push({ ...event, id: itemId + "-start", sequence: 2 * ordinal + 1, type: "tool_call.started" },
+          { ...event, id: itemId + "-finish", sequence: 2 * ordinal + 2, type: "tool_call.completed",
+            payload: { ...event.payload, status: "completed", errorCode: null } })
+      }
+      proofInputs.set(task.id, { task, items, events })
+      const query = vi.fn(async (sql: string, values: readonly unknown[]) => await queryRows(sql, values) ?? emptyResult)
+      const fixtureClient = { query } as unknown as pg.PoolClient
+      const dependencies = role === "analyst" ? await verifyCompletedScoutDependencies(fixtureClient, rowScope, graph, node) : undefined
+      if (role === "analyst" && !dependencies) throw new Error("Missing verified synthetic Scout sources")
+      const verified = await verifyTaskGraphNodeEvidence(fixtureClient, {
+        scope: { ...rowScope, taskId: task.id, attemptCount: 1 }, snapshot: graph, node, structuredResult,
+        ...(dependencies ? { dependencies: dependencies.projections, dependencyBindings: dependencies.bindings,
+          scoutJobDescriptionWitnesses: dependencies.jobDescriptionWitnesses } : {}),
+      })
+      const passed = role === "scout" || mode === "balanced"
+      expect(verified.report.status).toBe(passed ? "passed" : "failed")
+      if (!verified.projection) throw new Error("Missing verified synthetic source")
+      const report = mode === "changed-report" && role === "analyst" ? { ...verified.report, evidenceDigest: "e".repeat(64) }
+        : passed && dependencies ? { ...verified.report, dependencyBindings: dependencies.bindings } : verified.report
+      task.status = passed ? "completed" : "failed"
+      task.failureReason = passed ? null : "task_graph_verification_failed"
+      task.result = { status: "completed", finalItemId: null, finalText: "", stepCount: 1, toolCallCount: ids.length,
+        structuredResult: verified.structuredResult, taskGraphVerificationReport: report }
+      taskRows.push(task)
+    }
+    const step = { ...rowScope, taskId: owner.rootTaskId, turnUserId: owner.userId,
+      inputThroughSequence: "3", consumedInputIds: [], sessionEventSequence: "3", checkpointInputsValid: true, attempt: 1,
+      hasPendingAcceptedInputs: false, isDiscoveredCurrent: false, isExplicitCurrent: false, activeCount: 1 }
+    return fakePool(schedule, {
+      graphContent: graph, graphRevision: 1, taskRows, graphEvents, coverageQuery: queryRows,
+      turnSource: mode === "scheduled" ? "automation" : "user",
+      sourceStepRows: [{ ...step, id: planStepId, status: "completed" }, { ...step, id: planningStep, status: "streaming", isDiscoveredCurrent: true }],
+    })
+  }
+
+  it.each([
+    ["missing-a", 3], ["missing-b", 2], ["balanced", null], ["repair", null],
+    ["scheduled", null], ["wrong-intent", null], ["changed-report", null], ["graph-drift", null],
+  ] as const)("assembles the bounded current Root request for %s", async (mode, expected) => {
+    const fake = await coverageFixture(mode)
+    const port = createPgTaskGraphCommandPort(fake.pool)
+    if (!port.readCurrentForPlanning) throw new Error("Missing production planning read")
+    const planning = await port.readCurrentForPlanning(owner)
+    const graph = mergeTaskGraphCurrentObservation({ system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] }, planning.current)
+    expect(JSON.stringify(graph)).not.toContain(hint)
+    const tenant = { userId: owner.userId }
+    const store = createPgInputClaimStore(fake.pool as unknown as pg.Pool, tenant)
+    const context = await new StepContextBuilder(store).build({
+      scope: tenant, sessionId: owner.sessionId, turnId: owner.turnId, stepId: planningStep, taskId: owner.rootTaskId, snapshot: graph,
+    })
+    const compiled = buildModelRequest({
+      context, model: { profile: { provider: "fixture", model: "fixture", nativeTools: true } } as ModelAdapter,
+      tools: [{ name: "agent.plan" }], sessionId: owner.sessionId, turnId: owner.turnId, userId: owner.userId,
+      stepId: planningStep, taskId: owner.rootTaskId, rootTaskId: owner.rootTaskId, signal: new AbortController().signal,
+    })
+    const observation = context.blocks.find(block => block.id === "observation:" + hint)
+    if (expected !== null) {
+      expect(observation?.content).toEqual({ kind: "task_graph_analyst_coverage_shortfall", groups: [
+        { scoutNodePosition: expected, actualCount: 0, requiredCount: 1 },
+      ] })
+      const modelText = compiled.messages.flatMap(message => message.content).flatMap(part => part.type === "text" ? [part.text] : [])
+      expect(modelText.some(text => text.includes("task_graph_analyst_coverage_shortfall")
+        && text.includes(`"scoutNodePosition":${expected}`))).toBe(true)
+      expect(JSON.stringify(observation)).not.toContain("analyst-task")
+      expect(JSON.stringify(observation)).not.toContain(jobId(9))
+      expect(fake.calls.filter(call => call.sql.includes('AS "graphDigest"'))).toHaveLength(2)
+    } else {
+      expect(observation).toBeUndefined()
+      expect(JSON.stringify(compiled.messages)).not.toContain("task_graph_analyst_coverage_shortfall")
+    }
+    if (["balanced", "repair", "scheduled"].includes(mode)) expect(fake.calls.some(call => call.sql.includes('AS "graphDigest"'))).toBe(false)
+    if (mode === "graph-drift") expect(fake.calls.filter(call => call.sql.includes('AS "graphDigest"'))).toHaveLength(2)
+    expect(fake.calls.filter(call => /^\s*(INSERT|UPDATE|DELETE)\b/i.test(call.sql)).map(call => call.sql)).toEqual([
+      expect.stringContaining('UPDATE "agent_steps"'),
+    ])
+    expect(fake.pool.connect).toHaveBeenCalledTimes(2)
   })
 })

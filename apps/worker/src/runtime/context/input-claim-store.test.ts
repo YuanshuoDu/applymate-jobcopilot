@@ -4,12 +4,13 @@ import { describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 
 import { createPgInputClaimStore, createPgInputClaimTransaction, type InputClaimTransaction } from "./input-claim-store.js"
+import { attachAnalystCoverageProof, withAnalystCoverageObservation, type AnalystCoverageProof } from "./task-graph-analyst-coverage-context.js"
 import { buildObservedSteeringMarker } from "./steering-marker-store.js"
 
 const scope = { userId: "user-a" }
 const createdAt = new Date("2026-09-01T16:00:00.000Z")
 
-type FakeOptions = { sessionStatus?: string; sessionVisible?: boolean; sessionUserId?: string; turnVisible?: boolean; leaseValid?: boolean; failOn?: string; activeRow?: Record<string, unknown> | null; candidateDelivery?: "steer" | "follow_up"; followUpRows?: Record<string, unknown>[]; existingRows?: Record<string, unknown>[] }
+type FakeOptions = { noNewInputs?: boolean; coverageRows?: Record<string, unknown>[]; sessionStatus?: string; sessionVisible?: boolean; sessionUserId?: string; turnVisible?: boolean; leaseValid?: boolean; failOn?: string; activeRow?: Record<string, unknown> | null; candidateDelivery?: "steer" | "follow_up"; followUpRows?: Record<string, unknown>[]; existingRows?: Record<string, unknown>[] }
 
 function row(overrides: Record<string, unknown> = {}) {
   return {
@@ -29,7 +30,11 @@ function makeClient(options: FakeOptions = {}) {
     query: vi.fn(async (sql: unknown, values: readonly unknown[] = []) => {
       const text = String(sql); calls.push({ text, values })
       if (options.failOn && text.includes(options.failOn)) throw new Error("fixture query failure")
-      if (["BEGIN", "COMMIT", "ROLLBACK"].includes(text) || text.includes("set_config")) return { rows: [] }
+      if (["BEGIN", "COMMIT", "ROLLBACK"].includes(text) || text.includes("set_config") || text.includes("SAVEPOINT")) return { rows: [] }
+      if (text.includes('AS "graphDigest"')) return { rows: options.coverageRows ?? [] }
+      if (options.coverageRows && text.startsWith('SELECT task.*, session.')) return { rows: [{ id: "task-a" }] }
+      if (options.coverageRows && text.startsWith('SELECT "id" FROM "agent_steps"')) return { rows: [{ id: "step-a" }] }
+      if (options.coverageRows && text.startsWith("WITH wall_clock AS MATERIALIZED")) return { rows: [{ turnLeaseValid: true, parentLeaseValid: true }] }
       if (text.includes('FROM "agent_sessions"') && text.includes('"status" NOT IN') && text.includes("FOR UPDATE")) {
         const matched = sessionVisible && values[0] === "session-a" && values[1] === sessionUserId && !["aborted", "archived"].includes(sessionStatus)
         return { rows: matched ? [{ id: "session-a" }] : [] }
@@ -39,7 +44,7 @@ function makeClient(options: FakeOptions = {}) {
       }
       if (text.includes('FROM "sub_agent_tasks"')) return { rows: values[0] === "task-a" ? [{ id: "task-a" }] : [] }
       if (text.startsWith('SELECT "id", "turnId", "taskId", "type", "actor", "correlationId", "payload", "sequence" FROM "agent_events"')) return { rows: [] }
-      if (text.includes("WITH candidates")) return { rows: (options.candidateDelivery !== "follow_up" || values[6] === "input-2") ? [row({ id: "input-2", delivery: options.candidateDelivery ?? "steer", acceptedSequence: "5" })] : [] }
+      if (text.includes("WITH candidates")) return { rows: !options.noNewInputs && (options.candidateDelivery !== "follow_up" || values[6] === "input-2") ? [row({ id: "input-2", delivery: options.candidateDelivery ?? "steer", acceptedSequence: "5" })] : [] }
       if (text.includes('FROM "agent_inputs"') && text.includes('"delivery" = \'follow_up\'')) return { rows: (options.followUpRows ?? []).filter(input => input.id === values[3]) }
       if (text.includes('FROM "agent_inputs"') && text.includes("FOR SHARE")) return { rows: options.activeRow === null ? [] : [row(options.activeRow ?? {})] }
       if (text.startsWith("UPDATE \"agent_sessions\"")) return { rows: [{ eventSequence: "9" }] }
@@ -310,4 +315,60 @@ describe("PostgreSQL AgentInput claim store", () => {
     expect(source.split(/\r?\n/).filter((line) => line.length > 0).length).toBeLessThanOrEqual(250)
     expect(source).not.toMatch(/query\s*\(\s*`[^`]*\$\{/s)
   })
+})
+
+describe("Analyst coverage readback inside the input claim", () => {
+  const snapshotProof: AnalystCoverageProof = {
+    binding: {
+      scope: { userId: scope.userId, sessionId: "session-a", turnId: "turn-a", rootTaskId: "task-a", parentTaskId: "task-a",
+        turnLeaseOwner: "worker", turnLeaseVersion: 3, parentLeaseOwner: "worker", parentAttemptCount: 1 },
+      graphItemId: "task-graph-fixture", revision: 3, taskIds: ["a", "analyst", "b"],
+    },
+    observed: { stepId: "step-a", graphDigest: "d".repeat(64), checkpoint: { inputThroughSequence: 0n, consumedInputIds: [] },
+      taskEvidence: [["a", 1, "scout", "completed", null, "a".repeat(64)],
+        ["analyst", 1, "analyst", "failed", "task_graph_verification_failed", "c".repeat(64)],
+        ["b", 1, "scout", "completed", null, "b".repeat(64)]] },
+    groups: [{ scoutNodePosition: 2, actualCount: 0, requiredCount: 1 }],
+  }
+
+  it.each(["exact", "graph version changed", "step changed", "result changed", "read failed"] as const)(
+    "commits one normal claim with an optional %s lookup", async mode => {
+      const row = { stepId: "step-a", graphDigest: snapshotProof.observed.graphDigest, throughSequence: "0", consumedInputIds: [],
+        taskEvidence: structuredClone(snapshotProof.observed.taskEvidence) }
+      if (mode === "step changed") row.stepId = "other-step"
+      if (mode === "result changed") row.taskEvidence = snapshotProof.observed.taskEvidence.map(task =>
+        task[0] === "analyst" ? [task[0], task[1], task[2], task[3], task[4], "e".repeat(64)] as const : task)
+      const fake = makeClient({ noNewInputs: true, coverageRows: mode === "graph version changed" ? [] : [row], failOn: mode === "read failed" ? 'AS "graphDigest"' : undefined })
+      const store = createPgInputClaimStore(fake.pool, scope)
+      await store.withTransaction(async tx => {
+        const owner = { sessionId: "session-a", turnId: "turn-a", stepId: "step-a" }
+        const checkpoint = await tx.getCheckpoint(owner)
+        const claimed = await tx.claimInputs({ ...owner, checkpoint, now: createdAt }, snapshotProof)
+        await tx.persistCheckpoint({ ...owner, checkpoint })
+        const graph = { kind: "task_graph_current", revision: 3 }
+        attachAnalystCoverageProof(graph, snapshotProof)
+        const observations = withAnalystCoverageObservation({ ...owner, scope, taskId: "task-a", snapshot: {
+          system: [], profile: [], steerHistory: [], businessRefs: [], taskGraphRevision: 3,
+          toolObservations: [{ id: "task-graph-current", content: graph }],
+        } }, claimed, checkpoint, false)
+        expect(observations.some(observation => observation.id === "task-graph-analyst-coverage-shortfall")).toBe(mode === "exact")
+      })
+      const commands = fake.calls.map(call => call.text)
+      const checked = fake.calls.findIndex(call => call.text.includes('AS "graphDigest"'))
+      const rootLocked = commands.findIndex(sql => sql.startsWith('SELECT task.*, session.'))
+      const stepLocked = commands.findIndex(sql => sql.startsWith('SELECT "id" FROM "agent_steps"'))
+      const inputsLocked = commands.findIndex(sql => sql.includes('FROM "agent_inputs"') && sql.includes("FOR UPDATE"))
+      expect(rootLocked).toBeGreaterThan(commands.findIndex(sql => sql.startsWith('SELECT "id" FROM "agent_turns"')))
+      expect(stepLocked).toBeGreaterThan(rootLocked)
+      expect(checked).toBeGreaterThan(stepLocked)
+      expect(checked).toBeLessThan(inputsLocked)
+      expect(fake.calls[checked]?.values.slice(0, 11)).toEqual(["user-a","session-a","turn-a","task-a","worker",3,"worker",1,
+        "task-graph-fixture",3,["a","analyst","b"]])
+      expect(fake.calls[checked]?.text).toContain("FOR SHARE OF graph")
+      expect(commands.filter(sql => sql.includes("WITH candidates"))).toHaveLength(1)
+      expect(commands.filter(sql => sql.startsWith("ROLLBACK TO SAVEPOINT"))).toHaveLength(mode === "read failed" ? 1 : 0)
+      expect(commands.at(-1)).toBe("COMMIT")
+      expect(fake.pool.connect).toHaveBeenCalledOnce()
+    },
+  )
 })
