@@ -72,6 +72,8 @@ vi.mock("./reviewed-fill-wake-disposition.js", async () => {
 })
 
 import { drainAgentWakeups, resumeAgentTurn, startAgentWakeupConsumer } from "./consumer.js"
+import { reviewedFillDependencyWaitReceipt } from "../../queue/settled-approved-fill-dependency-park.js"
+import { rootTaskStatusFromTurnResult } from "../subagents/root-task-status.js"
 import { createSettledFillWakeupOptions } from "./settled-fill-hold.js"
 import type { AgentTurnWakeupPayload } from "./types.js"
 
@@ -106,6 +108,7 @@ type FakeOptions = {
   beforeWakeAck?: (id: string) => Promise<void>
   turnUpdateRows?: number
   reviewedWait?: { status?: "approved" | "rejected"; rootLive?: boolean; rootSettled?: boolean; applicationTaskId?: string } | null
+  readReviewedFillRows?: (sql: string, params?: unknown[]) => Record<string, unknown>[] | undefined
   queuedTurnId?: string
   sessionLockUnavailable?: boolean
 }
@@ -195,6 +198,8 @@ function fakePool(options: FakeOptions = {}) {
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push([sql, params])
+      const reviewedRows = options.readReviewedFillRows?.(sql, params)
+      if (reviewedRows) return { rows: reviewedRows, rowCount: reviewedRows.length }
       if (sql === "BEGIN") {
         transactionSnapshot = { turn: turn ? { ...turn } : turn, execution: execution ? { ...execution } : execution, dispatchRows: dispatchRows.map(row => ({ ...row })) }
         return { rows: [], rowCount: 0 }
@@ -353,6 +358,73 @@ describe("Agent wakeup consumer", () => {
         status: "deferred", sessionId: payload.sessionId, turnId: payload.turnId,
         itemId: payload.itemId, toolCallId: payload.toolCallId,
       } : null)
+  })
+
+  it.each([
+    { lane: "ordinary approval", active: true, authorized: true, consumed: false, outcome: "resumed" },
+    { lane: "settled dependency", active: false, authorized: true, consumed: true, outcome: "deferred" },
+    { lane: "unproven dependency", active: false, authorized: true, consumed: false, outcome: "blocked" },
+    { lane: "dependency before submit intent", active: false, authorized: false, consumed: true, outcome: "blocked" },
+  ])("separates the same approved submit wake at the original Root for $lane", async ({ active, authorized, consumed, outcome }) => {
+    const { deferProtectedReviewedSubmitWake } = await vi.importActual<typeof import("./reviewed-fill-wake-disposition.js")>(
+      "./reviewed-fill-wake-disposition.js",
+    )
+    wakeDisposition.defer.mockImplementation(deferProtectedReviewedSubmitWake)
+    const { eventId, sessionId, turnId, itemId, payload: wake } = settledSubmitEnvelope()
+    const payload: AgentTurnWakeupPayload = { eventId, sessionId, turnId, itemId, waitKind: "approval",
+      waitId: wake.waitId, toolCallId: wake.toolCallId, status: "approved", nextTurnRevision: wake.nextTurnRevision }
+    const identity = { userId: "user_1", sessionId, fillTurnId: turnId, rootTaskId: "root_1",
+      applicationTaskId: "application_1", jobId: "job_1", approvalId: wake.waitId }
+    const waitId = "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a", stepCount = 2, toolCallCount = 2
+    const engineResult = { status: active ? "waiting_for_approval" as const : "waiting_for_dependency" as const,
+      waitId: active ? wake.waitId : waitId, stepCount, toolCallCount }
+    const dependency = { waitId, stepCount, toolCallCount, fillerTaskId: "filler", fillerAttemptCount: 1,
+      waitStepId: "wait-step", waitToolCallId: "wait-call" }
+    const stamp = new Date("2026-12-01T10:00:00Z")
+    const receipt = reviewedFillDependencyWaitReceipt(identity, dependency, stamp)
+    const cleared = { leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null, closedAt: null,
+      nextAttemptAt: null, failureReason: null }
+    const turn = { userId: identity.userId, status: "waiting_for_approval", revision: wake.nextTurnRevision,
+      rootTaskId: identity.rootTaskId, source: "user", executionMode: "canonical_task_graph", hasLiveLease: false }
+    const fake = fakePool({ payload, turn, item: { status: "completed", content: {
+      waitKind: "approval", approvalId: wake.waitId, toolCallId: wake.toolCallId,
+    } }, readReviewedFillRows(sql, params) {
+      if (sql.includes('FROM "sub_agent_tasks" AS root')) {
+        expect(params).toEqual([identity.rootTaskId, sessionId, turnId, identity.userId])
+        return [{ ...cleared, id: identity.rootTaskId, sessionId, turnId, rootTaskId: identity.rootTaskId, parentTaskId: null,
+          role: "orchestrator", taskType: "root", attemptCount: 1, depth: 0, completedAt: null,
+          status: rootTaskStatusFromTurnResult(engineResult), result: { ...engineResult, finalItemId: null } }]
+      }
+      if (sql.includes('FROM "application_tasks"')) {
+        expect(params).toEqual([identity.applicationTaskId, identity.userId, sessionId, turnId])
+        return [{ id: identity.applicationTaskId, userId: identity.userId, sessionId, jobId: identity.jobId, fillTurnId: turnId,
+          fillTurnSessionId: sessionId, fillTurnUserId: identity.userId,
+          status: authorized ? "filling" : "waiting_for_authorization", checkpoint: authorized ? "submission_authorized" : "form_filled",
+          workerTaskId: authorized ? "submission_1" : null }]
+      }
+      if (sql.includes('FROM "application_task_events"')) {
+        expect(params).toEqual([identity.applicationTaskId, receipt.type, receipt.id, turnId, waitId])
+        return [{ ...receipt, createdAt: stamp }]
+      }
+      if (sql.includes('FROM "agent_wait_conditions"')) {
+        expect(params).toEqual([identity.userId, sessionId, waitId])
+        return [{ id: waitId, userId: identity.userId, sessionId, consumedAt: consumed ? stamp : null }]
+      }
+      if (sql.includes('FROM "sub_agent_tasks" AS filler')) {
+        expect(params).toEqual([identity.userId, sessionId, turnId, identity.rootTaskId, dependency.waitStepId, dependency.waitToolCallId])
+        return [{ ...cleared, id: dependency.fillerTaskId, attemptCount: dependency.fillerAttemptCount,
+          status: "completed", taskType: "application_fill_for_review", completedAt: stamp }]
+      }
+    } })
+    const resumed = outcome === "resumed"
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(outcome === "deferred" ? 0 : 1)
+    expect(fake.turn).toMatchObject({ status: resumed ? "queued" : "waiting_for_approval" })
+    expect(fake.dispatchRows()).toHaveLength(Number(resumed))
+    expect(hasWrite(fake.calls)).toBe(resumed)
+    expect(fake.outboxUpdates).toEqual(outcome === "deferred" ? [] : [
+      { id: "outbox_1", lastError: resumed ? null : "wait_scope_mismatch" },
+    ])
+    if (outcome === "deferred") expect(fake.rows.get("outbox_1")?.publishedAt).toBeNull()
   })
 
   it("defers an exact parked submit without writing and paginates to an ordinary later wake", async () => {
