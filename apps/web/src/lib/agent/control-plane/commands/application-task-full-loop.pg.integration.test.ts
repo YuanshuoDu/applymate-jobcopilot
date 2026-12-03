@@ -55,7 +55,15 @@ const ids = {
 // Earlier full-loop cases can exhaust the primary applicant's Greenhouse rate limit.
 const multipartCandidate = { userId: `${ids.user}-multipart`, resumeId: `${ids.resume}-multipart`, email: `m${candidateEmail}` }
 const preIntentCandidate = { userId: `${ids.user}-pre-intent`, resumeId: `${ids.resume}-pre-intent`, email: `p${candidateEmail}` }
-const preIntentRestartCandidate = { userId: `${ids.user}-pre-intent-restart`, resumeId: `${ids.resume}-pre-intent-restart`, email: `z${candidateEmail}` }
+const preIntentRestartCandidates = {
+  "pre-intent-restart": { userId: `${ids.user}-pre-intent-restart`, resumeId: `${ids.resume}-pre-intent-restart`, email: `z${candidateEmail}` },
+  "pre-intent-claim-crash": { userId: `${ids.user}-pre-intent-claim-crash`, resumeId: `${ids.resume}-pre-intent-claim-crash`, email: `c${candidateEmail}` },
+} as const
+type PreIntentRestartWitness = keyof typeof preIntentRestartCandidates
+
+function reviewedRestartCandidate(witness: string) {
+  return witness === "pre-intent-restart" || witness === "pre-intent-claim-crash" ? preIntentRestartCandidates[witness] : undefined
+}
 const postIntentCandidate = { userId: `${ids.user}-post-intent`, resumeId: `${ids.resume}-post-intent`, email: `q${candidateEmail}` }
 const submitRecoveryCandidate = { userId: `${ids.user}-submit-recovery`, resumeId: `${ids.resume}-submit-recovery`, email: `w${candidateEmail}` }
 const parkedSettledCandidate = { userId: `${ids.user}-parked-settled`, resumeId: `${ids.resume}-parked-settled`, email: `s${candidateEmail}` }
@@ -438,8 +446,8 @@ function parkedSettledWakeProcessingDiagnostic(lines: readonly string[] | undefi
 
 function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker"
   | "workbench-submit-recovery-publisher" | "parked-settled-fill-worker" | "reviewed-multipart-original-worker"
-  | "reviewed-terminal-only-pre-intent-worker" | "reviewed-terminal-only-claim-worker",
-  reviewedWitness: "pre-intent" | "pre-intent-restart" | "post-intent" | "submit-recovery" | "parked-settled" = "pre-intent",
+  | "reviewed-terminal-only-pre-intent-worker" | "reviewed-terminal-only-claim-worker" | "reviewed-terminal-only-claim-crash-worker",
+  reviewedWitness: "pre-intent" | PreIntentRestartWitness | "post-intent" | "submit-recovery" | "parked-settled" = "pre-intent",
   recoveryPublisher?: { ownerId: string; pgUrl: string },
   parkedRoles?: { workerPgUrl: string; nominationPgUrl: string },
 ): Child {
@@ -455,6 +463,12 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
   if ((mode === "parked-settled-fill-worker") !== Boolean(parkedRoles)) {
     throw new Error("parked_settled_worker_role_scope_missing")
   }
+  if (mode === "reviewed-terminal-only-claim-crash-worker" && reviewedWitness !== "pre-intent-claim-crash") {
+    throw new Error("reviewed_terminal_only_claim_crash_fixture_scope_invalid")
+  }
+  const restartCandidate = reviewedRestartCandidate(reviewedWitness)
+  const terminalOnlyWorker = mode === "reviewed-terminal-only-pre-intent-worker" || mode === "reviewed-terminal-only-claim-worker"
+    || mode === "reviewed-terminal-only-claim-crash-worker"
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode], {
     cwd: workerCwd,
     env: {
@@ -476,11 +490,9 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
         APPLICATION_TASK_FULL_LOOP_USER_ID: reviewedWitness === "parked-settled" || mode === "parked-settled-fill-worker" ? parkedSettledCandidate.userId
           : reviewedWitness === "submit-recovery" ? submitRecoveryCandidate.userId
           : mode === "reviewed-submit-worker" || mode === "reviewed-multipart-original-worker" ? multipartCandidate.userId
-          : mode === "reviewed-terminal-only-pre-intent-worker" || mode === "reviewed-terminal-only-claim-worker"
-            ? (reviewedWitness === "pre-intent-restart" ? preIntentRestartCandidate.userId : preIntentCandidate.userId)
+          : terminalOnlyWorker ? (restartCandidate ?? preIntentCandidate).userId
           : mode === "reviewed-pre-intent-worker"
-            ? (reviewedWitness === "post-intent" ? postIntentCandidate : reviewedWitness === "pre-intent-restart"
-              ? preIntentRestartCandidate : preIntentCandidate).userId : ids.user,
+            ? (reviewedWitness === "post-intent" ? postIntentCandidate : restartCandidate ?? preIntentCandidate).userId : ids.user,
       } : {}),
     },
     stdio: ["pipe", "pipe", "pipe"],
@@ -2808,18 +2820,18 @@ async function captureActiveMultipartApplyDiagnostic(input: {
   }
 }
 
-type ReviewedFillLabel = "positive" | "multipart" | "pre-intent" | "pre-intent-restart" | "post-intent" | "submit-recovery" | "parked-settled"
+type ReviewedFillLabel = "positive" | "multipart" | "pre-intent" | PreIntentRestartWitness | "post-intent" | "submit-recovery" | "parked-settled"
 
 async function startReviewedSource(label: ReviewedFillLabel | "denied"): Promise<ReviewedScenario> {
-  const candidate = label === "multipart" ? multipartCandidate
-    : label === "pre-intent" ? preIntentCandidate : label === "pre-intent-restart" ? preIntentRestartCandidate
-      : label === "post-intent" ? postIntentCandidate
-      : label === "submit-recovery" ? submitRecoveryCandidate : label === "parked-settled" ? parkedSettledCandidate : undefined
+  const restartCandidate = reviewedRestartCandidate(label)
+  const candidate = restartCandidate ?? (label === "multipart" ? multipartCandidate
+    : label === "pre-intent" ? preIntentCandidate : label === "post-intent" ? postIntentCandidate
+      : label === "submit-recovery" ? submitRecoveryCandidate : label === "parked-settled" ? parkedSettledCandidate : undefined)
   const { userId, id: resumeId } = await seedCandidate(candidate)
   if (!worker || exited(worker)) {
     if (label === "multipart") throw new Error("reviewed_multipart_original_worker_missing")
     if (label === "pre-intent") throw new Error("reviewed_pre_intent_worker_inactive")
-    if (label === "pre-intent-restart") throw new Error("reviewed_pre_intent_restart_worker_inactive")
+    if (restartCandidate) throw new Error("reviewed_pre_intent_restart_worker_inactive")
     if (label === "post-intent") throw new Error("reviewed_post_intent_worker_inactive")
     if (label === "submit-recovery") throw new Error("workbench_submit_recovery_fill_worker_missing")
     if (label === "parked-settled") throw new Error("parked_settled_original_worker_missing")
@@ -3582,8 +3594,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     return { steps, fillers, executionStarts }
   }
 
+  type ReviewedRecoveredFillClaim = Readonly<{
+    dispatchId: string; ownerId: string; generation: number; leaseVersion: number; terminalRevision: number
+  }>
+
   async function assertReviewedApprovedFillTerminal(fill: ReviewedFillWitness, rootTaskId: string, pendingLeaseVersion: number,
     before: Awaited<ReturnType<typeof readReviewedFillHistory>>, order: "pre_intent" | "post_intent" = "pre_intent",
+    recovered?: ReviewedRecoveredFillClaim,
   ) {
     const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash } = fill
     const scope = { sessionId, turnId: fillTurnId }, waitItemId = "agent-wait:approval:" + approvalId
@@ -3595,8 +3612,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     })
     expect(turn.status === "completed", "original Fill terminal status").toBe(true)
     expect(turn.rootTaskId === rootTaskId, "original Fill Root").toBe(true)
-    if (order === "pre_intent") expect(turn.leaseVersion).toBe(pendingLeaseVersion + 1)
+    if (order === "pre_intent") expect(turn.leaseVersion).toBe(recovered?.leaseVersion ?? pendingLeaseVersion + 1)
     else expect(turn.leaseVersion).toBeGreaterThan(pendingLeaseVersion)
+    if (recovered) expect(turn.revision).toBe(recovered.terminalRevision)
     expect({ leased: turn.leaseOwnerId !== null || turn.leaseExpiresAt !== null, error: diagnosticMachineErrorCode(turn.error) })
       .toEqual({ leased: false, error: null })
 
@@ -3659,11 +3677,15 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     expect(wakeOutbox).toEqual({ publishedAt: expect.any(Date), lastError: null })
     if (order === "pre_intent") {
       const dispatch = await testDb.agentOutbox.findFirstOrThrow({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch",
-        idempotencyKey: "turn-dispatch:" + fillTurnId }, select: { payload: true, publishedAt: true, lastError: true } })
+        idempotencyKey: "turn-dispatch:" + fillTurnId }, select: { id: true, payload: true, publishedAt: true, lastError: true, attemptCount: true } })
       expect(dispatch.publishedAt).toBeInstanceOf(Date)
       expect(dispatch.lastError).toBeNull()
-      expect(isDeepStrictEqual(dispatch.payload, { sessionId, turnId: fillTurnId, ownerId: "wakeup:" + wake!.id }),
-        "original Turn dispatch binds the same approval wake").toBe(true)
+      expect(isDeepStrictEqual(dispatch.payload, { sessionId, turnId: fillTurnId, ownerId: recovered?.ownerId ?? "wakeup:" + wake!.id }),
+        "terminal Turn uses its exact published dispatch").toBe(true)
+      if (recovered) {
+        expect(dispatch.id === recovered.dispatchId && dispatch.attemptCount === recovered.generation + 1,
+          "recovered claim uses the originally published dispatch row").toBe(true)
+      }
     }
 
     const events = await testDb.agentEvent.findMany({ where: { ...scope, OR: [
@@ -3917,7 +3939,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     }
   }, 300_000)
 
-  it("reconstructs the exact completion-only Fill after a real Worker restart", async () => {
+  it.each([
+    { name: "reconstructs the exact completion-only Fill after a real Worker restart", witness: "pre-intent-restart", crashAfterClaim: false },
+    { name: "completes the original Fill after a committed claim and abrupt Worker loss", witness: "pre-intent-claim-crash", crashAfterClaim: true },
+  ] as const)("$name", async ({ witness, crashAfterClaim }) => {
     const queue = applyQueue, turns = turnQueue
     if (!queue || !turns) throw new Error("reviewed_terminal_only_restart_queue_unavailable")
     await stopFixture(worker)
@@ -3930,22 +3955,24 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     let firstWorker: Child | undefined
     let restartedWorker: Child | undefined
     let submissionBaseline: FixtureStats | undefined
+    let fillBaseline: FixtureStats | undefined
     let release = () => {}
     let restoreSpy = () => {}
     let witnessFailed = false
     let allowAuthorizedHandoff = false
     let syntheticAbortReached = false
+    let submitGateReleased = false
     let parkedCalls = 0
     const submitGate = new Promise<void>(resolve => { release = resolve })
     try {
       await queue.pause()
       if (wasTurnPaused) throw new Error("reviewed_terminal_only_restart_turn_queue_initially_paused")
       submissionBaseline = await requestFixtureStats()
-      const originalWorker = spawnFixture("reviewed-terminal-only-pre-intent-worker", "pre-intent-restart")
+      const originalWorker = spawnFixture("reviewed-terminal-only-pre-intent-worker", witness)
       const originalProcessId = originalWorker.pid
       firstWorker = worker = originalWorker
       await waitLine(originalWorker, "WORKER_READY", 90_000)
-      fill = await witnessReviewedFill("pre-intent-restart")
+      fill = await witnessReviewedFill(witness)
       const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, fillerTaskId, fillerAttemptCount } = fill
       const waitItemId = "agent-wait:approval:" + approvalId
       const pending = await pollReviewed("reviewed_terminal_only_restart_wait_missing", () => testDb.agentTurn.findFirst({
@@ -3965,7 +3992,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           && filler.interruptRequestedAt === null && filler.attemptCount === fillerAttemptCount
           && jsonRecord(filler.result)?.status === "filled_for_user_review" && history.steps.length > 0 ? history : null
       }, 30_000)
-      const browserBefore = await requestFixtureStats()
+      const browserBefore = fillBaseline = await requestFixtureStats()
       const terminalIdentity = applicationFillTerminalOnlyReceiptIdentity({ sessionId, fillTurnId })
       expect(await testDb.agentOutbox.count({ where: terminalIdentity })).toBe(0)
       await turns.pause()
@@ -3997,11 +4024,11 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           && input.jobId === jobId && input.approvalId === approvalId && !input.replayOnly) {
           parkedCalls += 1
           await submitGate
-          if (!exited(originalWorker)) throw new Error("reviewed_terminal_only_restart_first_worker_active")
           if (!allowAuthorizedHandoff) {
             syntheticAbortReached = true
             throw new Error("reviewed_terminal_only_restart_fixture_abort")
           }
+          if (!exited(originalWorker)) throw new Error("reviewed_terminal_only_restart_first_worker_active")
         }
         return queueApplication(input)
       })
@@ -4091,34 +4118,131 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         && stoppedMarker?.row.publishedAt === null && stoppedMarker.row.attemptCount === 0,
       "A exited with the original dispatch parked and no lease").toBe(true)
 
-      restartedWorker = worker = spawnFixture("reviewed-terminal-only-claim-worker", "pre-intent-restart")
+      const assertOrdinaryWorkerReady = async (child: Child) => {
+        await waitLine(child, "WORKER_READY", 90_000)
+        await waitLine(child, "REVIEWED_TERMINAL_ONLY_CLAIM_WORKER_READY")
+        const stats = await requestFixtureStats()
+        expect(stats.requests).toEqual(browserBefore.requests)
+        expect(await queue.isPaused() && await queue.getWorkersCount() === 0).toBe(true)
+        expect(child.lines.some(line => line.startsWith("REVIEWED_PRE_INTENT_WAKE_ARMED")
+          || line.startsWith("REVIEWED_WAKEUP_CONSUMER_READY")), "ordinary Worker has no wake capability or ARM").toBe(false)
+      }
+      restartedWorker = worker = spawnFixture(
+        crashAfterClaim ? "reviewed-terminal-only-claim-crash-worker" : "reviewed-terminal-only-claim-worker", witness)
       expect(typeof originalProcessId === "number" && typeof restartedWorker.pid === "number"
         && originalProcessId !== restartedWorker.pid, "B is a new process after A exited").toBe(true)
-      await waitLine(restartedWorker, "WORKER_READY", 90_000)
-      await waitLine(restartedWorker, "REVIEWED_TERMINAL_ONLY_CLAIM_WORKER_READY")
-      const restartStats = await requestFixtureStats()
-      expect(restartStats.requests).toEqual(browserBefore.requests)
-      expect(await queue.isPaused()).toBe(true)
-      expect(await queue.getWorkersCount()).toBe(0)
-      expect(restartedWorker.lines.some(line => line.startsWith("REVIEWED_PRE_INTENT_WAKE_ARMED")
-        || line.startsWith("REVIEWED_WAKEUP_CONSUMER_READY")), "B has no in-memory capability or ARM").toBe(false)
+      await assertOrdinaryWorkerReady(restartedWorker)
       const restartCheckpoint = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
       expect(restartCheckpoint.turn?.leaseVersion === pending.leaseVersion && !restartCheckpoint.turn.leased
         && restartCheckpoint.queue !== undefined && restartCheckpoint.queue.paused && restartCheckpoint.queue.attemptsStarted === 0,
       "ordinary B is ready while the exact dispatch remains parked").toBe(true)
 
+      let recovered: ReviewedRecoveredFillClaim | undefined
+      if (crashAfterClaim) {
+        const b = restartedWorker
+        const turnScope = { userId, sessionId, id: fillTurnId, rootTaskId }
+        const readIdleRoot = () => testDb.subAgentTask.findFirst({ where: { id: rootTaskId, rootTaskId, sessionId,
+          turnId: fillTurnId, parentTaskId: null, role: "orchestrator", taskType: "root", session: { userId } }, select: {
+          status: true, result: true, attemptCount: true, leaseOwner: true, leaseExpiresAt: true, interruptRequestedAt: true, completedAt: true,
+        } })
+        const readClaimedTurn = () => testDb.agentTurn.findFirst({ where: { ...turnScope, status: "in_progress",
+          finalResponse: null, completedAt: null, terminalEventSequence: null }, select: {
+          revision: true, leaseVersion: true, leaseOwnerId: true, leaseStartedAt: true, leaseExpiresAt: true,
+        } })
+        const beforeRoot = await readIdleRoot()
+        if (!beforeRoot || !["waiting", "waiting_for_user"].includes(beforeRoot.status) || beforeRoot.attemptCount !== 1
+          || beforeRoot.leaseOwner !== null || beforeRoot.leaseExpiresAt !== null
+          || beforeRoot.interruptRequestedAt !== null || beforeRoot.completedAt !== null) {
+          throw new Error("reviewed_terminal_only_claim_crash_original_root_not_idle")
+        }
+
+        await turns.resume()
+        await waitLine(b, "REVIEWED_TERMINAL_ONLY_CLAIM_HELD")
+        await queueOperationBeforeDeadline(turns, () => turns.pause(), Date.now() + 10_000)
+        const [held, heldRoot, heldMarker, heldCheckpoint] = await Promise.all([
+          readClaimedTurn(), readIdleRoot(), readReviewedTerminalOnlyReceipt(fill),
+          reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId),
+        ])
+        if (!held || !held.leaseStartedAt || !held.leaseExpiresAt) throw new Error("reviewed_terminal_only_claim_crash_lease_missing")
+        expect(held.leaseOwnerId === `wakeup:${wake!.id}` && held.leaseVersion === pending.leaseVersion + 1
+          && held.revision === markerBefore.receipt.approvedTurnRevision + 2 && heldCheckpoint.turn?.leaseLive
+          && heldCheckpoint.turn.leaseVersion === held.leaseVersion && heldCheckpoint.queue?.paused && heldCheckpoint.queue.exactJob
+          && heldCheckpoint.queue.generation === markerBefore.receipt.dispatchGeneration && heldCheckpoint.queue.state === "active"
+          && heldCheckpoint.queue.attemptsStarted === 1 && heldCheckpoint.queue.attemptsMade === 0
+          && isDeepStrictEqual(heldRoot, beforeRoot) && isDeepStrictEqual(heldMarker, markerBefore),
+        "B committed the original claim with the Root and private receipt still pending").toBe(true)
+
+        if (exited(b) || !b.kill("SIGKILL") || !await waitExit(b, 10_000) || b.signalCode !== "SIGKILL") {
+          throw new Error("reviewed_terminal_only_claim_crash_exit_unconfirmed")
+        }
+        restartedWorker = worker = undefined
+        expect(isDeepStrictEqual(await readClaimedTurn(), held), "B's committed lease survives its process exit").toBe(true)
+        expect(isDeepStrictEqual(await readReviewedFillHistory({ sessionId, turnId: fillTurnId }), before),
+          "B staged no Step, model call, tool call or filler retry").toBe(true)
+        await assertReviewedPreIntent(fill, browserBefore)
+        expect(await testDb.agentActionReservation.count({ where: { approvalId, userId, sessionId, turnId: fillTurnId } }))
+          .toBe(actionReservationsBefore)
+        await pollReviewed("reviewed_terminal_only_claim_crash_worker_still_registered",
+          async () => await turns.getWorkersCount() === 0 ? true : null, 10_000)
+
+        const c = restartedWorker = worker = spawnFixture("reviewed-terminal-only-claim-worker", witness)
+        expect(typeof c.pid === "number" && c.pid !== b.pid && c.pid !== originalProcessId, "C is a fresh ordinary Worker").toBe(true)
+        await assertOrdinaryWorkerReady(c)
+        const generation = markerBefore.receipt.dispatchGeneration + 2
+        await pollReviewed("reviewed_terminal_only_claim_crash_dispatch_not_recovered", async () => {
+          const current = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
+          return current.turn?.status === "queued" && current.turn.revision === held.revision + 1
+            && current.turn.leaseVersion === held.leaseVersion + 1 && !current.turn.leased
+            && current.dispatch?.published && current.dispatch.lastError === null && current.queue.paused && current.queue.exactJob
+            && current.queue.generation === generation && (current.queue.state === "waiting" || current.queue.state === "paused")
+            && current.queue.attemptsStarted === 0 && current.queue.attemptsMade === 0 ? current : null
+        })
+        const redispatch = await testDb.agentOutbox.findUnique({ where: { idempotencyKey: "turn-dispatch:" + fillTurnId },
+          select: { id: true, topic: true, aggregateId: true, publishedAt: true, attemptCount: true, payload: true } })
+        const redispatchPayload = jsonRecord(redispatch?.payload)
+        const recoveredOwner = jsonString(redispatchPayload, "ownerId")
+        if (!redispatch || !recoveredOwner || recoveredOwner === held.leaseOwnerId || redispatch.id !== markerBefore.receipt.dispatchId
+          || redispatch.topic !== "agent.turn.dispatch" || redispatch.aggregateId !== sessionId || redispatch.attemptCount !== generation + 1
+          || !redispatch.publishedAt || redispatch.publishedAt < held.leaseExpiresAt
+          || !isDeepStrictEqual(redispatchPayload, { turnId: fillTurnId, sessionId, ownerId: recoveredOwner })
+          || !isDeepStrictEqual(await readReviewedTerminalOnlyReceipt(fill), markerBefore)) {
+          throw new Error("reviewed_terminal_only_claim_crash_dispatch_lineage_invalid")
+        }
+        recovered = { dispatchId: redispatch.id, ownerId: recoveredOwner, generation,
+          leaseVersion: held.leaseVersion + 2, terminalRevision: held.revision + 3 }
+      }
+
       await turns.resume()
-      await assertReviewedApprovedFillTerminal(fill, rootTaskId, pending.leaseVersion, before)
+      if (!recovered) await assertReviewedApprovedFillTerminal(fill, rootTaskId, pending.leaseVersion, before)
+      const expectedGeneration = recovered?.generation ?? markerBefore.receipt.dispatchGeneration
       const completedCheckpoint = await pollReviewed("reviewed_terminal_only_restart_queue_completion_missing", async () => {
         const current = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
-        return current.queue?.state === "completed" && current.queue.attemptsStarted === 1 ? current : null
+        if (!current.queue?.exactJob || current.queue.generation !== expectedGeneration
+          || current.queue.state !== "completed" || current.queue.attemptsStarted !== 1) return null
+        if (recovered) {
+          const jobId = `agent-turn-${Buffer.from(fillTurnId, "utf8").toString("base64url")}-${expectedGeneration}`
+          const readback = multipartTurnJobProjection(await turns.getJob(jobId), jobId, {
+            turnId: fillTurnId, sessionId, ownerId: recovered.ownerId,
+          })
+          const result = readback.state === "exact" ? readback.result : undefined
+          if (result?.state === "exact" && result.status === "skipped" && result.reasonCode === "lease_not_available") {
+            throw new Error("reviewed_terminal_only_recovered_claim_lease_not_available")
+          }
+          if (result?.state !== "exact" || result.status !== "completed") {
+            throw new Error("reviewed_terminal_only_recovered_claim_not_completed")
+          }
+        }
+        return current
       }, 30_000)
-      const [markerAfter, actionReservationsAfter, completionStats] = await Promise.all([
+      if (recovered) await assertReviewedApprovedFillTerminal(fill, rootTaskId, pending.leaseVersion, before, "pre_intent", recovered)
+      const [markerAfter, actionReservationsAfter, completionStats, applicationCount] = await Promise.all([
         readReviewedTerminalOnlyReceipt(fill),
         testDb.agentActionReservation.count({ where: { approvalId, userId, sessionId, turnId: fillTurnId } }),
         requestFixtureStats(),
+        testDb.applicationTask.count({ where: { userId, sessionId, jobId } }),
       ])
-      expect(completedCheckpoint.turn?.status === "completed" && completedCheckpoint.turn.leaseVersion === pending.leaseVersion + 1
+      expect(completedCheckpoint.turn?.status === "completed"
+        && completedCheckpoint.turn.leaseVersion === (recovered?.leaseVersion ?? pending.leaseVersion + 1)
         && !completedCheckpoint.turn.leased && completedCheckpoint.queue !== undefined && completedCheckpoint.queue.exactJob
         && completedCheckpoint.queue.state === "completed"
         && completedCheckpoint.queue.attemptsStarted === 1, "one ordinary post-restart claim completes the original Turn").toBe(true)
@@ -4126,7 +4250,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         && markerAfter!.row.attemptCount === 1 && markerAfter!.row.lastError === null
         && canonicalJson(markerAfter!.row.payload) === canonicalJson(markerBefore.row.payload)
         && isDeepStrictEqual(markerAfter!.receipt, markerBefore.receipt),
-      "B consumes the same private receipt without changing its payload").toBe(true)
+      "completion acknowledges the original private receipt without changing its payload").toBe(true)
+      expect(applicationCount).toBe(1)
       expect(actionReservationsAfter === actionReservationsBefore, "completion creates no new approval reservation").toBe(true)
       await assertReviewedPreIntent(fill, browserBefore)
       expect(completionStats.requests).toEqual(browserBefore.requests)
@@ -4141,7 +4266,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         throw new Error("reviewed_terminal_only_restart_second_worker_not_joined")
       }
       restartedWorker = undefined
-      allowAuthorizedHandoff = true
+      allowAuthorizedHandoff = !crashAfterClaim
     } catch (error) {
       witnessFailed = true
       throw error
@@ -4161,15 +4286,22 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           const shutdownFailure = await stopReviewedPreIntentFixture(firstWorker)
           if (shutdownFailure) throw new Error("reviewed_terminal_only_restart_first_worker_quiescence_unconfirmed")
         }
+        submitGateReleased = true
         release()
         try { if (approvalRequest) status = await beforeDeadline(() => approvalRequest!, Date.now() + 20_000) }
         catch { cleanupStage = "approval_release"; throw new Error("reviewed_terminal_only_restart_approval_release_failed") }
         finally { restoreSpy() }
         cleanupStage = "scoped_work"
         const scopes = reviewedScopes.slice(firstScope), scope = scopes[0]
-        if (scopes.length > 1 || (scope && scope.userId !== preIntentRestartCandidate.userId)
+        if (scopes.length > 1 || (scope && scope.userId !== preIntentRestartCandidates[witness].userId)
           || (fill && (!scope || scope.userId !== fill.userId || scope.sessionId !== fill.sessionId || scope.jobId !== fill.jobId))) {
           throw new Error("reviewed_terminal_only_restart_cleanup_scope_invalid")
+        }
+        if (crashAfterClaim && !witnessFailed) {
+          if (!fill || !fillBaseline || status !== 409 || !syntheticAbortReached) {
+            throw new Error("reviewed_terminal_only_claim_crash_approval_not_safely_aborted")
+          }
+          await assertReviewedPreIntent(fill, fillBaseline)
         }
         if (scope) await clearReviewedPreIntentWork(queue, scope, fill)
         const stats = await requestFixtureStats()
@@ -4188,6 +4320,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         if (!wasApplyPaused) await queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 20_000)
       } catch {
         cleanupFailure = "reviewed_terminal_only_restart_cleanup_" + cleanupStage + "_failed"
+      } finally {
+        if (!submitGateReleased) {
+          allowAuthorizedHandoff = false
+          release()
+          try { if (approvalRequest) await beforeDeadline(() => approvalRequest!, Date.now() + 20_000) }
+          catch {}
+          finally { restoreSpy() }
+        }
       }
       if (cleanupFailure) {
         if (!witnessFailed) throw new Error(cleanupFailure)

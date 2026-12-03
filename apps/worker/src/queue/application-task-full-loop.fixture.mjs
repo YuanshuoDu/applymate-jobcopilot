@@ -277,7 +277,7 @@ async function runUnroutedReviewedPostProbe() {
   say("REVIEWED_BROWSER_NATIVE_POST_DENIED")
 }
 async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, reviewedMultipartOriginal = false,
-  terminalOnlyPreIntent = false, terminalOnlyClaimRestart = false } = {}) {
+  terminalOnlyPreIntent = false, terminalOnlyClaimRestart = false, terminalOnlyClaimCrash = false } = {}) {
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
   const databaseUrl = required("AGENT_RUNTIME_PG_TEST_URL")
@@ -307,6 +307,15 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     ? (await import("../runtime/wakeup/application-fill-terminal-only-wake.ts")).prepareApplicationFillTerminalOnlyWake(pool, userId) : undefined
   const approvedFillTerminalAdmission = terminalOnly?.capability ?? (reviewedPreIntent
     ? (await import("../runtime/turns/turn-queue-admission.ts")).protectedApprovedFillTerminalAdmission : undefined)
+  let crashTurnQueueFactory
+  if (terminalOnlyClaimCrash) {
+    const { createReviewedTerminalOnlyClaimGate, REVIEWED_TERMINAL_ONLY_CRASH_LEASE_MS } =
+      await import("./application-task-full-loop.terminal-only-claim-gate.fixture.mjs")
+    const { getApplicationFillTerminalOnlyClaim } = await import("../runtime/turns/approved-fill-terminal-claim.ts")
+    const { createTurnQueue } = await import("../runtime/turns/turn-queue.ts")
+    const execute = createReviewedTerminalOnlyClaimGate(userId, getApplicationFillTerminalOnlyClaim, say)
+    crashTurnQueueFactory = options => createTurnQueue({ ...options, execute, leaseMs: REVIEWED_TERMINAL_ONLY_CRASH_LEASE_MS })
+  }
   const flags = { ...resolveProductionAgentFlags(), taskGraphPlanningEnabled: true, childExecutionEnabled: true,
     coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false }
   const taskGraphCommandPort = flags.taskGraphPlanningEnabled
@@ -357,6 +366,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
         return {
           ...bootstrapOptions,
           ...(approvedFillTerminalAdmission ? { approvedFillTerminalAdmission } : {}),
+          ...(crashTurnQueueFactory ? { turnQueueFactory: crashTurnQueueFactory } : {}),
           // Source admission and dependency resume both pass through the real Turn dispatch scan.
           turnRecoveryIntervalMs: 250,
           ...(subagents ? { subagents: { ...subagents, intervalMs: 250 } } : {}),
@@ -463,6 +473,7 @@ else if (mode === "reviewed-multipart-original-worker") await startWorker({ revi
 else if (mode === "reviewed-pre-intent-worker") await startWorker({ reviewedPreIntent: true })
 else if (mode === "reviewed-terminal-only-pre-intent-worker") await startWorker({ reviewedPreIntent: true, terminalOnlyPreIntent: true })
 else if (mode === "reviewed-terminal-only-claim-worker") await startWorker({ terminalOnlyClaimRestart: true })
+else if (mode === "reviewed-terminal-only-claim-crash-worker") await startWorker({ terminalOnlyClaimRestart: true, terminalOnlyClaimCrash: true })
 else if (mode === "workbench-submit-recovery-publisher") {
   try {
     const { runWorkbenchSubmitRecoveryPublisher } = await import("./application-task-full-loop.submit-recovery.fixture-support.mjs")
