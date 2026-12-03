@@ -24364,10 +24364,11 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
 
   it("restarts a two-Scout delta repair and adopts a fresh verified Analyst on the same Root", async () => {
     const database = pool!, value = coverageContinuationOwner = fixture()
-    const [canonical, turnQueue, { SUBAGENT_QUEUE_NAME }, { createProductionChildExecutor }, { createPgRootTaskStore }] = await Promise.all([
+    const [canonical, turnQueue, { SUBAGENT_QUEUE_NAME }, { createProductionChildExecutor }] = await Promise.all([
       import("../canonical-turn-runtime.js"), import("../turns/turn-queue.js"),
-      import("../../queue/subagent-queue.js"), import("./production-child-runtime.js"), import("./root-task-store.js"),
+      import("../../queue/subagent-queue.js"), import("./production-child-runtime.js"),
     ])
+    const { createPgRootTaskStore } = await import("./root-task-store.js")
     turnQueueName ??= turnQueue.TURN_QUEUE_NAME
     childQueueName ??= SUBAGENT_QUEUE_NAME
     await database.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
