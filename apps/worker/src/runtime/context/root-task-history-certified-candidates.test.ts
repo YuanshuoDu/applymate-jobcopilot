@@ -1,11 +1,12 @@
 import type pg from "pg"
 import { Buffer } from "node:buffer"
+import { createHash } from "node:crypto"
 import type { HarnessModelRequest, ModelAdapter } from "@jobcopilot/agent-model"
 import { evaluateTaskGraphObjectiveCoverage } from "../planning/task-graph-objective-coverage.js"
 import { appendTaskGraphProposal, createInitialTaskGraphState } from "../planning/task-graph.js"
 import {
   evaluateTaskGraphVerification, TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION,
-  validateTaskGraphVerificationContract, type TaskGraphVerificationContract,
+  TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2, validateTaskGraphVerificationContract, type TaskGraphVerificationContract,
 } from "../planning/task-graph-verification.js"
 import type { TaskGraphCommandPort, TaskGraphCurrentNode } from "../subagents/task-graph-command-port.js"
 import { ROLE_RESULT_SCHEMA, validateRoleResult } from "../subagents/role-results.js"
@@ -30,7 +31,11 @@ import { createPgDirectRootTaskHistoryStore } from "./root-task-history-direct-s
 import { ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE } from "./root-task-history-objective-snapshot.js"
 import { ROOT_TASK_HISTORY_SESSION_AUTHORIZATION_EVENT_TYPE } from "./root-task-history-session-memory.js"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
-import { OBJECTIVE_ANALYST_LOCATION_PURPOSE } from "../turns/turn-question-contract.js"
+import { issueNativeQuestionControlReceipt } from "../turns/native-question-attestation.js"
+import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, parseTurnQuestionArguments } from "../turns/turn-question-contract.js"
+import { issueObjectiveLocationQuestion, readObjectiveLocationQuestionProof } from "../turns/turn-question-objective-location-choice.js"
+import { TURN_QUESTION_PLANNING_SCHEMA_VERSION, type TurnQuestionPlanningReceipt } from "../turns/turn-question-planning-contract.js"
+import { questionId, questionItemId, type TurnQuestionQueryClient } from "../turns/turn-question-store-guards.js"
 import { readRootTaskHistoryCertifiedCandidates } from "./root-task-history-certified-candidates.js"
 import { acquireRootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import type { RootTaskHistoryEligibleCoverageCertificate } from "./root-task-history-eligible-coverage-certificate.js"
@@ -129,7 +134,15 @@ function sameSessionPage(local: Tuple | undefined, turnInput?: typeof explicitIn
 
 type GraphRead = "missing-item" | "missing-snapshot" | "missing-state" | "evidence-error" | "owner-error" | "unprojectable" | "empty"
 
+type SourceLocation = {
+  tuple: Tuple
+  mark: Row
+  omitOwnedTerminal?: boolean
+  read(sql: string, args: readonly unknown[]): readonly Row[] | undefined
+}
+
 type Options = {
+  sourceLocation?: SourceLocation
   explicit?: boolean
   explicitSourceInput?: typeof explicitInput
   graphProjection?: (turnId: string) => LoadedRootTaskHistoryGraphProjection
@@ -298,6 +311,19 @@ function fixture(options: Options = {}) {
       const index = tuples.findIndex(value => value.terminalEventId === args[5])
       return reply(index !== -1 ? project(tuples[index]!, index) : [])
     }
+    if (sql.startsWith("WITH owned_terminal AS")) {
+      trace.push("terminal-location-proof")
+      const source = tuples.find(value => value.turnId === args[2])!
+      expect(args.slice(0, 8)).toEqual([source.sessionId, source.userId, source.turnId, source.rootTaskId,
+        source.terminalEventId, source.witnessEventId, source.xid8, "9007199254740993"])
+      const location = options.sourceLocation
+      if (location?.tuple.turnId === source.turnId) return reply(location.omitOwnedTerminal ? [] : [location.mark])
+      return reply([{ userId: source.userId, sessionId: source.sessionId, turnId: source.turnId, rootTaskId: source.rootTaskId,
+        expected: null, stepId: null, toolCallId: null }])
+    }
+    if (sql.includes('AS "planningSequence"')) trace.push("source-location-issuance")
+    const sourceLocationRows = options.sourceLocation?.read(sql, args)
+    if (sourceLocationRows) return reply(sourceLocationRows)
     if (sql.includes("page_meta") && !sql.includes('event."sessionId" <> $1')) {
       trace.push("same-session")
       return reply(sameSessionPage(options.local, options.explicitSourceInput))
@@ -925,11 +951,21 @@ function evidenceCheckFromRequest(request: HarnessModelRequest) {
   return undefined
 }
 
-async function planFromRealBuilder(context: StepContext) {
+const wideLocationCheck = { id: "where", check: { kind: "candidate_location_in", locations: ["berlin", "dublin"] } } as const
+const wideObjectiveInput = { ...explicitInput, verificationRequirements: {
+  schemaVersion: "agent-harness.v2.objective-requirements.v2",
+  requirements: [{ ...wideLocationCheck, check: { ...wideLocationCheck.check, locations: ["Dublin", "Berlin"] } }],
+} }
+
+async function planFromRealBuilder(context: StepContext, wideLocation = false) {
   const { sessionId, turnId, userId } = input.lease, { stepId, rootTaskId } = input
   const scope = { userId }
-  const templates = { analyst: { role: "analyst", taskType: "job_analysis", allowedActions: ["jobs.read"] } } as const
-  const requirements = resolveRootTaskVerificationRequirements(verifiedObjectiveInput())
+  const templates = {
+    analyst: { role: "analyst", taskType: "job_analysis", allowedActions: ["jobs.read"] },
+    ...(wideLocation ? { scout: { role: "scout", taskType: "job_discovery", allowedActions: ["jobs.discover"] } } : {}),
+  } as const
+  const readyTaskId = wideLocation ? "fresh-current-scout" : "fresh-current-analyst"
+  const requirements = resolveRootTaskVerificationRequirements(wideLocation ? wideObjectiveInput : verifiedObjectiveInput())
   expect(requirements.status).toBe("valid")
   let plannedContract: TaskGraphVerificationContract | undefined
   const port: TaskGraphCommandPort = {
@@ -942,10 +978,10 @@ async function planFromRealBuilder(context: StepContext) {
       })
       if (!planned.ok) throw new Error(planned.error.message)
       expect(evaluateTaskGraphObjectiveCoverage(requirements, planned.addedNodes, templates, rootTaskId).status).toBe("covered")
-      const node = planned.addedNodes[0]!
-      plannedContract = node.verification
-      const taskId = "fresh-current-analyst"
-      return { status: "accepted", revision: planned.state.revision, nodes: [{ key: node.key, taskId, status: "queued" }], readyTaskIds: [taskId] }
+      plannedContract = planned.addedNodes.find(node => node.templateId === "analyst")?.verification
+      return { status: "accepted", revision: planned.state.revision, nodes: planned.addedNodes.map(node => ({
+        key: node.key, taskId: `fresh-current-${node.templateId}`, status: "queued",
+      })), readyTaskIds: [readyTaskId] }
     },
   }
   const tool = createTaskGraphPlanningTool({
@@ -963,9 +999,13 @@ async function planFromRealBuilder(context: StepContext) {
     async *stream(request) {
       const historicalCheck = evidenceCheckFromRequest(request)
       const criteria = historicalCheck ? [currentFinding, { id: historicalEvidenceCount.id, check: historicalCheck }] : [currentFinding]
-      yield { type: "tool_call_completed", name: tool.name, callId: "fixture-plan-call", arguments: { expectedRevision: 0, nodes: [{
+      const scout = wideLocation ? [{ key: "fresh-scout", templateId: "scout", goal: objective.goal,
+        successCriteria: objective.successCriteria, dependsOn: [], verification: {
+          schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2, role: "scout", criteria: [wideLocationCheck],
+        } }] : []
+      yield { type: "tool_call_completed", name: tool.name, callId: "fixture-plan-call", arguments: { expectedRevision: 0, nodes: [...scout, {
         key: "fresh-analyst", templateId: "analyst", goal: objective.goal, successCriteria: objective.successCriteria,
-        dependsOn: [], verification: analystContract(criteria),
+        dependsOn: wideLocation ? ["fresh-scout"] : [], verification: analystContract(criteria),
       }] } }
     },
   }
@@ -977,7 +1017,7 @@ async function planFromRealBuilder(context: StepContext) {
     if (event.type !== "tool_call_completed" || event.name !== "agent.plan") throw new Error("expected an Analyst proposal")
     const scheduled = await tool.execute({ scope, sessionId, turnId, stepId, toolCallId: event.callId, taskId: rootTaskId, rootTaskId,
       signal, remainingTurnSteps: 3, capabilities: ["canManageChildren"], reportProgress: async () => {} }, event.arguments)
-    expect(scheduled).toMatchObject({ status: "accepted", readyTaskIds: ["fresh-current-analyst"] })
+    expect(scheduled).toMatchObject({ status: "accepted", readyTaskIds: [readyTaskId] })
   }
   if (!plannedContract) throw new Error("no verified plan")
   return { plannedContract, request }
@@ -1006,12 +1046,13 @@ function scoutProjection(count: number, dependencyCandidates?: readonly { jobId:
   }, "scout"))
 }
 
-function verifiedPriorGraph(withScoutDependency: boolean) {
+function verifiedPriorGraph(withScoutDependency: boolean, minimum: number = historicalEvidenceCount.check.minimum) {
   const findings = Array.from({ length: 6 }, (_, index) => ({ jobId: `old-private-source-${index}`, score: 7,
     evidenceIds: [`read:job:old-private-source-${index}`] }))
   const evidenceIds = findings.flatMap(finding => finding.evidenceIds)
   const dependency = { id: "in-scout", check: { kind: "findings_from_scout_dependency", dependencyNodeKey: "node-0" } } as const
-  const criterion = withScoutDependency ? dependency : historicalEvidenceCount
+  const independent = { ...historicalEvidenceCount, check: { ...historicalEvidenceCount.check, minimum } }
+  const criterion = withScoutDependency ? dependency : independent
   const candidates = findings.map(({ jobId, evidenceIds }) => ({ jobId, evidenceIds }))
   const dependencies = withScoutDependency ? new Map([["node-0", {
     schemaVersion: TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, role: "scout" as const, candidates, evidenceIds,
@@ -1031,7 +1072,7 @@ function verifiedPriorGraph(withScoutDependency: boolean) {
     isRepair: false, isNative: false, criterionIds: [criterion.id], currentReport: report, persistedReport: report,
     structuredResult, checkDescriptors: [withScoutDependency
       ? { role: "analyst", kind: dependency.check.kind, dependencyNodeOrdinal: 1 } as const
-      : { role: "analyst", ...historicalEvidenceCount.check } as const] }
+      : { role: "analyst", ...independent.check } as const] }
   const passedCriteria = deriveRootTaskHistoryPassedCriteria(proofInput)
   expect(passedCriteria).toHaveLength(1)
   expect(deriveRootTaskHistoryPassedCriteria({ ...proofInput, persistedReport: { ...report, resultDigest: "f".repeat(64) } })).toBeUndefined()
@@ -1063,7 +1104,7 @@ function mixedHistory(options: MixedHistoryOptions = {}) {
       if (turnId === mixedLocal.turnId) {
         return historyGraph(Array.from({ length: localNodes }, () => ({ templateId: "cover_letter_writer", status: "failed" })))
       }
-      if (turnId === "turn-2" && verified) return verifiedPriorGraph(withScoutDependency)
+      if (turnId === (fixtureOptions.tuples?.[2]?.turnId ?? "turn-2") && verified) return verifiedPriorGraph(withScoutDependency)
       if (turnId !== "turn-0") return historyGraph([{ templateId: "analyst", status: "failed" }])
       if (older) {
         const failed: RootTaskHistoryNodeLesson = { ...priorLessonEnvelope, nodeOrdinal: 1,
@@ -1213,4 +1254,135 @@ describe("certified memory in the final explicit Objective request", () => {
     expect(narrowed.events).toEqual(original.events)
     expect(narrowed.outboxes).toEqual(original.outboxes)
   })
+})
+
+function answeredSourceTuple(): Tuple {
+  const terminalEventId = "source-turn-completed"
+  const witnessKey = `root-task-history-chronology-witness:root_terminal:${terminalEventId}:v1`
+  return tuple(2, { sessionId: "session", turnId: "turn", rootTaskId: "root", terminalEventId,
+    witnessEventId: `agent-root-task-history-chronology-${createHash("sha256").update(witnessKey).digest("hex")}` })
+}
+
+async function nativeSourceLocation(source: Tuple, answered = true): Promise<SourceLocation> {
+  const { userId, sessionId, turnId, rootTaskId } = source
+  const owner = { userId, sessionId, turnId, rootTaskId }
+  const stepId = "ask-step", toolCallId = "ask-call", waitId = questionId(owner, stepId, toolCallId)
+  const wait = { waitId, questionItemId: questionItemId(waitId), stepId, toolCallId }
+  const plan: TurnQuestionPlanningReceipt = { ...wait, schemaVersion: TURN_QUESTION_PLANNING_SCHEMA_VERSION, sessionId, turnId, rootTaskId,
+    observedPlanRevision: 2, graphRevisionAtAsk: 3, pendingSteers: [], inputCheckpoint: { throughSequence: "8", consumedInputIds: [] } }
+  const request = { purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE }, intent = parseTurnQuestionArguments(request)!
+  const attestation = issueNativeQuestionControlReceipt({ identity: { ...owner, taskId: rootTaskId, stepId },
+    actorRole: "orchestrator", capabilities: ["canManageChildren"], toolName: "agent.ask_user", toolVersion: "1",
+    toolCallId, requestInput: request, effectiveInput: request, toolOutput: intent })!.attestation
+  const pair = { callItemId: "call-item", resultItemId: "result-item", intent }
+  let issuance: Row | undefined
+  function read(sql: string, args: readonly unknown[]): readonly Row[] | undefined {
+    if (sql.includes('AS "planningSequence"')) return issuance ? [issuance] : []
+    if (sql.startsWith('SELECT turn."input"')) return [{ input: wideObjectiveInput, ...objective, attemptCount: 1, inputThroughSequence: "8" }]
+    if (sql.startsWith('UPDATE "agent_sessions" AS session')) return [{ eventSequence: "10" }]
+    if (sql.startsWith('INSERT INTO "agent_events"')) {
+      const [id, sessionId, turnId, itemId, taskId, sequence, type, actor, causationId, idempotencyKey, payload] = args
+      issuance = { id, sessionId, turnId, itemId, taskId, sequence, type, actor, correlationId: turnId,
+        causationId, idempotencyKey, payload: JSON.parse(String(payload)), planning: plan, planningSequence: "11", published: false }
+      return []
+    }
+    if (sql.includes('AS "turnSource"') && args[0] === sessionId && args[1] === turnId) return []
+    if (sql.includes(`AND "type" = 'tool_call'`)) return [{ id: pair.callItemId, userId, status: "completed",
+      content: { toolCallId, toolName: "agent.ask_user", toolVersion: "1", status: "completed", errorCode: null, input: request } }]
+    if (sql.includes(`AND "type" = 'tool_result'`)) return [{ id: pair.resultItemId, status: "completed",
+      content: { toolCallId, output: { question: "[REDACTED]", choices: [] }, errorCode: null, nativeQuestionAttestation: attestation } }]
+    return undefined
+  }
+  const issuer = { query: async (sql: string, args: readonly unknown[]) => ({ rows: read(sql, args) ?? [] }) } as TurnQuestionQueryClient
+  const lease = { ...input.lease, ...owner, kind: "turn" as const, taskId: rootTaskId }
+  const question = await issueObjectiveLocationQuestion(issuer, lease, plan, pair)
+  const selected = question.options.find(option => option.label === "dublin")
+  expect(selected).toBeDefined()
+  const content = { ...question, questionId: waitId, toolCallId, waitKind: "question", stage: "user_input",
+    answer: answered ? selected!.value : null, answerAvailable: answered,
+    ...(answered ? { answeredAt: input.now.toISOString() } : {}) }
+  expect(await readObjectiveLocationQuestionProof(issuer, owner, wait, pair, content))
+    .toMatchObject({ selectedLocation: answered ? "dublin" : null })
+  return {
+    tuple: source, mark: { ...owner, stepId, toolCallId, expected: true, issued: true, late: false,
+      attemptCount: 1, askAttempt: 1, askStatus: "waiting_for_user" },
+    read(sql, args) {
+      if (sql.startsWith('SELECT "id", "stepId", "taskId"')) {
+        expect(args.slice(0, 7)).toEqual([sessionId, turnId, wait.questionItemId, stepId, toolCallId, waitId, rootTaskId])
+        return [{ id: wait.questionItemId, stepId, taskId: rootTaskId, type: "question",
+          status: answered ? "completed" : "interrupted", revision: 1, content }]
+      }
+      if (sql.startsWith('SELECT "id" FROM "agent_events"') && sql.includes('"type" = ANY($6::text[])')) {
+        expect(args).toEqual([sessionId, turnId, wait.questionItemId, waitId, toolCallId, ["question.answered", "turn.wakeup", "turn.resumed"]])
+        return []
+      }
+      return read(sql, args)
+    },
+  }
+}
+
+it("keeps a completed Dublin answer out of a new broad Objective and its accepted plan", async () => {
+  const source = answeredSourceTuple()
+  const peers = [tuple(0, { sessionId: "prior-latest" }), tuple(1, { sessionId: "prior-next" })]
+  const opts = { explicitSourceInput: wideObjectiveInput, tuples: [...peers, source], sourceLocation: await nativeSourceLocation(source) }
+  const db = mixedHistory(opts)
+  const cold = await db.build("certified-explicit")
+  expect(objectiveEvents(db)[0]?.payload).toMatchObject({ outcomes: peers.map(peer => ({ sourceTurnId: peer.turnId })) })
+  expect(db.trace).toContain("source-location-issuance")
+  expect(mocks.graph.mock.calls.some(([, scope]) => scope.turnId === source.turnId)).toBe(false)
+  const { plannedContract } = await planFromRealBuilder(cold, true)
+  expect(plannedContract.criteria).toEqual([currentFinding])
+  expect(evaluateTaskGraphVerification(plannedContract, analystEvidence("current", false)).status).toBe("passed")
+
+  const reopened = reopenedHistory(db, opts)
+  expect((await reopened.build("certified-explicit")).canonicalJson).toBe(cold.canonicalJson)
+  expect(reopened.trace).toEqual(["same-session", "local-graph"])
+})
+
+it("retains the old scope when the issued Question closed unanswered and replays its existing snapshot", async () => {
+  const source = answeredSourceTuple()
+  const peers = [tuple(0, { sessionId: "prior-latest" }), tuple(1, { sessionId: "prior-next" })]
+  const opts = { explicitSourceInput: wideObjectiveInput, tuples: [...peers, source] }
+  const db = mixedHistory({ ...opts, sourceLocation: await nativeSourceLocation(source, false) })
+  const cold = await db.build("certified-explicit")
+  expect(objectiveEvents(db)[0]?.payload).toMatchObject({
+    outcomes: [{ sourceTurnId: peers[0]!.turnId }, { sourceTurnId: source.turnId }],
+  })
+  expect((await planFromRealBuilder(cold, true)).plannedContract.criteria).toEqual([currentFinding, historicalEvidenceCount])
+
+  // An immutable snapshot has no per-source effective-location proof to recheck on replay.
+  const reopened = reopenedHistory(db, { ...opts, sourceLocation: await nativeSourceLocation(source) })
+  expect((await reopened.build("certified-explicit")).canonicalJson).toBe(cold.canonicalJson)
+  expect(reopened.trace).toEqual(["same-session", "local-graph"])
+})
+
+it.each([true, false])("retains another independently proved broad source when the narrowed source proof is available=%s", async available => {
+  const narrowed = answeredSourceTuple()
+  const matched = tuple(3, { sessionId: "prior-matching-scope" })
+  const peers = [tuple(0, { sessionId: "prior-latest" }), tuple(1, { sessionId: "prior-next" })]
+  const matchedCriterion = { ...historicalEvidenceCount, check: { ...historicalEvidenceCount.check, minimum: 3 } }
+  const graphProjection = (turnId: string): LoadedRootTaskHistoryGraphProjection => {
+    if (turnId === narrowed.turnId) return verifiedPriorGraph(false)
+    if (turnId === matched.turnId) return verifiedPriorGraph(false, matchedCriterion.check.minimum)
+    if (turnId === mixedLocal.turnId) return historyGraph([{ templateId: "cover_letter_writer", status: "failed" }])
+    return historyGraph([{ templateId: "scout", status: "interrupted" }])
+  }
+
+  const opts = { explicitSourceInput: wideObjectiveInput, graphProjection, tuples: [...peers, narrowed, matched],
+    sourceLocation: { ...await nativeSourceLocation(narrowed), omitOwnedTerminal: !available } }
+  const db = mixedHistory(opts)
+  const cold = await db.build("certified-explicit")
+  expect(objectiveEvents(db)[0]?.payload).toMatchObject({
+    outcomes: [{ sourceTurnId: peers[0]!.turnId }, { sourceTurnId: matched.turnId }],
+  })
+  const { plannedContract } = await planFromRealBuilder(cold, true)
+  expect(plannedContract.criteria).toEqual([currentFinding, matchedCriterion])
+  expect(evaluateTaskGraphVerification(plannedContract, analystEvidence("current", true)).status).toBe("failed")
+  expect((await reopenedHistory(db, opts).build("certified-explicit")).canonicalJson).toBe(cold.canonicalJson)
+
+  const disabled = mixedHistory(opts)
+  const localOnly = await disabled.build("certified-explicit", false)
+  expect(history(localOnly)?.historical).toBeUndefined()
+  expect(objectiveEvents(disabled)).toEqual([])
+  expect(disabled.trace).not.toContain("terminal-location-proof")
 })
