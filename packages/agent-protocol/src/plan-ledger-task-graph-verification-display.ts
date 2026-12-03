@@ -43,10 +43,10 @@ export function projectTaskGraphVerificationSummary(input: Scope, projection: Pl
     if (!id(input.sessionId) || !id(input.turnId) || !id(input.rootTaskId) || !Number.isSafeInteger(input.revision) || input.revision < 1) return null
     const plan = parsePlanLedger(projection)
     const graph = record(parseJsonValue(input.graph))
-    if (!plan || plan.sessionId !== input.sessionId || plan.revision !== input.revision || !graph || !exact(graph, "nodes,schemaVersion")
-      || graph.schemaVersion !== "agent-harness.v2.task-graph" || !dense(graph.nodes, 1, PLAN_LEDGER_MAX_PERSISTED_NODES)) return null
+    if (!plan || plan.sessionId !== input.sessionId || plan.revision !== input.revision || !graph) return null
     const snapshot = parseTaskGraphSnapshot(graph)
-    if (!snapshot || snapshot.nodes.length !== plan.nodes.length || snapshot.nodes.some((node, index) => node.key !== plan.nodes[index]?.key)) return null
+    if (!snapshot || !dense(graph.nodes, 1, PLAN_LEDGER_MAX_PERSISTED_NODES)
+      || snapshot.nodes.length !== plan.nodes.length || snapshot.nodes.some((node, index) => node.key !== plan.nodes[index]?.key)) return null
     const rawNodes = graph.nodes.map(record)
     if (rawNodes.some(node => !node)) return null
     const rows = taskRows(input.tasks, input, snapshot.nodes.map(node => node.taskId))

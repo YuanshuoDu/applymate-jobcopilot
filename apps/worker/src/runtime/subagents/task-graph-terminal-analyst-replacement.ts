@@ -70,8 +70,8 @@ export async function readTaskGraphTerminalAnalystReplacement(client: Queryable,
   const result = record(task?.result)
   if (current.length !== 1 || !replacement || !task || result?.status !== "completed" || Object.hasOwn(result, "taskGraphRepairReceipt")
     || snapshot.nodes.some(node => !unavailableKeys.has(node.key) && referencesHistory(node, unavailableKeys, pair))) return unavailable
-
-  const confirmed = await readTaskGraphConfirmedLocationSteer(client, scope, latest.inputThroughSequence)
+  const { userId, sessionId, turnId, rootTaskId } = scope
+  const confirmed = await readTaskGraphConfirmedLocationSteer(client, { userId, sessionId, turnId, rootTaskId }, latest.inputThroughSequence)
   if (confirmed.kind !== "confirmed" || !canRetainCompatiblePriorScouts(reconciliation, confirmed.acceptedInputSequence)) return unavailable
   const plan = await readReplacementPlan(client, scope, graph, latest, confirmed, replacement)
   if (!plan) return unavailable
@@ -99,8 +99,8 @@ export async function readTaskGraphTerminalAnalystReplacement(client: Queryable,
     || !same(report, { ...verified.report, dependencyBindings: scouts.bindings })) return unavailable
 
   const identity = {
-    userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId,
-    rootTaskId: scope.rootTaskId, graphItemId: item.id, graphRevision: item.revision, inputThroughSequence: latest.inputThroughSequence.toString(),
+    userId, sessionId, turnId, rootTaskId,
+    graphItemId: item.id, graphRevision: item.revision, inputThroughSequence: latest.inputThroughSequence.toString(),
     original: member(graph, pair.original), repair: member(graph, pair.repair), replacement: member(graph, replacement),
   }
   const rows = taskGraphTerminalReplacementFacts(graph, identity)

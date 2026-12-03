@@ -83,7 +83,10 @@ function scoutResult(candidateCount = 4) {
 }
 
 describe("TaskGraph verification display projection", () => {
-  it("shows grouped coverage only when both current Scout bindings match", () => {
+  it.each([
+    { shape: "legacy", pin: {} },
+    { shape: "pinned", pin: { rootSuccessCriteria: ["PRIVATE_PINNED_OBJECTIVE", "PRIVATE_PINNED_CRITERION"] } },
+  ])("shows grouped coverage only when both current Scout bindings match for a $shape graph", ({ pin }) => {
     const scouts = ["a", "b"].map(key => typedNode(key, "task-" + key, "scout", scoutCriteria))
     const criteria = [{ id: "grouped", check: {
       kind: "findings_cover_each_scout_candidates_gte", dependencyNodeKeys: ["a", "b"], minimumPercent: 25,
@@ -94,14 +97,20 @@ describe("TaskGraph verification display projection", () => {
       resultDigest: scoutReport.resultDigest, evidenceDigest: scoutReport.evidenceDigest, reportDigest: workerDigest(publicReport(scoutReport)) }))
     const peers = [row(rootTaskId, "orchestrator", "completed"), ...scouts.map(node =>
       row(node.taskId, "scout", "completed", passedResult(scoutCriteria, { structuredResult: scoutResult() })))]
-    const display = (dependencyBindings: unknown) => summary([...scouts, analyst], [...peers, row(analyst.taskId, "analyst", "completed",
-      passedResult(criteria, { taskGraphVerificationReport: { ...report(criteria), dependencyBindings } }))])?.nodes[2]
+    const nodes = [...scouts, analyst]
+    const display = (dependencyBindings: unknown) => {
+      const tasks = [...peers, row(analyst.taskId, "analyst", "completed",
+        passedResult(criteria, { taskGraphVerificationReport: { ...report(criteria), dependencyBindings } }))]
+      return projectTaskGraphVerificationSummary({ sessionId, turnId, rootTaskId, revision: 3, graph: { ...graph(nodes), ...pin }, tasks,
+        digestCanonicalJson: canonicalJson => createHash("sha256").update(canonicalJson).digest("hex"),
+      }, projection(nodes, tasks))?.nodes[2]
+    }
     expect(display(bindings)).toMatchObject({ status: "passed", totalCount: 1, checks: [{
       kind: "findings_cover_scout_candidates_gte", minimumPercent: 25, status: "passed",
     }] })
     expect(display(bindings.slice(0, 1))).toEqual({ status: "unavailable" })
     expect(display([bindings[0], { ...bindings[1], attemptCount: 2 }])).toEqual({ status: "unavailable" })
-    expect(JSON.stringify(display(bindings))).not.toContain("task-")
+    expect(JSON.stringify(display(bindings))).not.toMatch(/task-|PRIVATE_PINNED_/)
   })
 
   it("projects the closed check kinds in snapshot order and omits private identities and evidence", () => {

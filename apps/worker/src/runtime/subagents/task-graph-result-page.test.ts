@@ -165,6 +165,14 @@ describe("TaskGraph current result pages", () => {
       { nodeKey: "scout-1", expectedRevision: 7, offset: 0 })).toMatchObject({ availability: "unavailable", reason: "node_unavailable" })
   })
 
+  it("does not expose a terminal result marked unavailable by current-source validation", () => {
+    const graph = loaded([registered("analyst", "analyst-1")])
+    const unavailableGraph = { ...graph, state: { ...graph.state!, unavailableResultNodeKeys: new Set(["analyst-1"]) } } as unknown as LoadedGraph
+    expect(projectTaskGraphResultPage(unavailableGraph, { nodeKey: "analyst-1", expectedRevision: 7, offset: 0 }))
+      .toEqual({ schemaVersion: "agent-harness.v2.task-graph.result-page.v2", trust: "untrusted",
+        availability: "unavailable", graphRevision: 7, reason: "result_unavailable" })
+  })
+
   it("does not page a result node absent from current graph membership", () => {
     const graph = loaded([registered("scout", "scout-1")])
     const withoutCurrentNode: LoadedGraph = { ...graph, state: { ...graph.state!, nodes: [] } }

@@ -1,7 +1,8 @@
 import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
-import { AGENT_STREAM_SCHEMA_VERSION, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
-  TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA, TASK_GRAPH_FINAL_ANALYST_FRESH_PLAN_STORAGE_SCHEMA } from "@jobcopilot/agent-protocol"
+import { AGENT_STREAM_SCHEMA_VERSION, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE,
+  OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA,
+  TASK_GRAPH_FINAL_ANALYST_FRESH_PLAN_STORAGE_SCHEMA, formatObjectiveLocationSteerMessage } from "@jobcopilot/agent-protocol"
 import { appendTaskGraphProposal, TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import { taskGraphFinalSummaryCopiesMatch } from "../finalizer.js"
@@ -29,8 +30,8 @@ import { loadNativeVerificationOwnedState, nativeVerificationBindingDigest, nati
 import { loadTaskGraph } from "./task-graph-pg-state.js"
 import { buildNativeRootPacketContent } from "./native-verification-pg-evidence.js"
 
-const confirmed = vi.hoisted(() => ({ kind: "confirmed", acceptedInputId: "accepted-steer", acceptedInputSequence: 10n, locations: ["dublin"] }))
-vi.mock("./task-graph-confirmed-location-steer.js", () => ({ readTaskGraphConfirmedLocationSteer: async () => confirmed }))
+const confirmed = { acceptedInputId: "accepted-steer", acceptedInputSequence: 10n, locations: ["dublin"] } as const
+const acceptedSteerEventId = "steer-accepted-event"
 const planStep = "owned-steer-plan-step"
 const readScope = { ...scopeIds(), turnLeaseOwner: "worker", turnLeaseVersion: 3, parentLeaseOwner: "worker", parentAttemptCount: 1 }
 function scopeIds() { return { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root", parentTaskId: "root" } }
@@ -94,7 +95,7 @@ function makePlan(snapshot: TaskGraphSnapshot, revision: number, stepId: string,
         taskId: scope.rootTaskId, stepId, type: "task_graph", revision, content: snapshot } } }
 }
 
-async function makeFixture() {
+async function makeFixture(options: { includeIndependentScout?: boolean } = {}) {
   const cohortA = [finding(a), finding("ca00000000000000000000002"),
     finding("ca00000000000000000000003"), finding("ca00000000000000000000004")]
   const cohortB = [finding(b), finding("cb00000000000000000000002"),
@@ -111,7 +112,7 @@ async function makeFixture() {
   const sources = ["scout-a", "scout-b"]
   const initial = parseTaskGraphSnapshot({ schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [
     ...sources.map(key => storedNode(key, "scout", scoutContract, [])),
-    storedNode("independent-scout", "scout", scoutContract, []),
+    ...(options.includeIndependentScout ? [storedNode("independent-scout", "scout", scoutContract, [])] : []),
     storedNode("analysis", "analyst", analystContract, sources),
   ] })
   const repair = storedNode("repair", "analyst", { ...analystContract, criteria: [coverage] }, sources,
@@ -125,16 +126,57 @@ async function makeFixture() {
     originalPlanIdentity: "plan-event-1", priorConsumedIds: [] as string[], repairConsumedIds: [] as string[] }
   const rows = (items: Row[]) => ({ rows: items, rowCount: items.length })
   const empty = rows([])
-  let planOptions: { wrongCause?: boolean; unconsumed?: boolean; duplicate?: boolean; driftedPlan?: boolean } = {}
+  let planOptions: { wrongCause?: boolean; unconsumed?: boolean; duplicate?: boolean; driftedPlan?: boolean; foreignLocation?: boolean } = {}
+  const { userId, sessionId, turnId, rootTaskId } = scope
+  const { acceptedInputId, acceptedInputSequence, locations } = confirmed
+  const locationParts = [{ type: "text", text: formatObjectiveLocationSteerMessage(locations) }]
+  const locationOwnership = { turnRootTaskId: rootTaskId, turnUserId: userId, sessionUserId: userId }
   const client = { query: vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+    if (values[2] === OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE && sql.includes('ORDER BY event."sequence" DESC LIMIT 1')) {
+      expect(values).toEqual([sessionId, turnId, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, userId])
+      return rows([{ id: "locations-confirmed-event", sessionId, turnId, taskId: rootTaskId, sequence: 11n,
+        type: OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, actor: "user", correlationId: turnId,
+        causationId: acceptedSteerEventId, itemId: null, ...locationOwnership,
+        turnUserId: planOptions.foreignLocation ? "other-owner" : userId,
+        turnSource: "user", turnExecutionMode: "canonical_task_graph",
+        payload: { schemaVersion: OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, acceptedInputSequence: Number(acceptedInputSequence), locations },
+      }])
+    }
+    if (sql.includes('FROM "agent_events" AS accepted_event')) {
+      expect(values).toEqual([acceptedSteerEventId, userId, sessionId, turnId])
+      const clientMessageId = "location-steer", source = "user", disposition = "steered", delivery = "steer"
+      const acceptedItemId = "steer-item"
+      return rows([{ inputId: acceptedInputId, inputSessionId: sessionId, inputTurnId: turnId, inputUserId: userId,
+        clientMessageId, delivery, status: "consumed", inputContent: locationParts, acceptedSequence: acceptedInputSequence,
+        consumedByStepId: planStep, consumedAt: new Date(0), cancelledAt: null, acceptedEventId: acceptedSteerEventId,
+        acceptedSessionId: sessionId, acceptedTurnId: turnId, acceptedEventSequence: acceptedInputSequence,
+        acceptedType: "input.accepted", acceptedActor: source, acceptedTaskId: null, acceptedCorrelationId: turnId, acceptedCausationId: null,
+        acceptedPayload: { clientMessageId, delivery, disposition, inputId: acceptedInputId, source },
+        acceptedItemId, acceptedItemJoinedId: acceptedItemId, acceptedItemSessionId: sessionId, acceptedItemTurnId: turnId,
+        acceptedItemType: "user_message", acceptedItemTaskId: null, acceptedItemStepId: null,
+        acceptedItemStatus: "completed", acceptedItemPhase: "commentary", acceptedItemRevision: 0,
+        acceptedItemContent: { clientMessageId, disposition, parts: locationParts, source },
+      }])
+    }
+    if (sql.startsWith('SELECT step."id" AS "stepId", step."sessionId"')) {
+      expect(values).toEqual([planStep, sessionId, turnId, rootTaskId, userId])
+      return rows([{ stepId: planStep, sessionId, turnId, taskId: rootTaskId, ordinal: 3, attempt: 1, status: "completed",
+        inputThroughSequence: acceptedInputSequence, consumedInputIds: [acceptedInputId], ...locationOwnership }])
+    }
     if (sql.includes('AS "consumed"')) {
       if (values[0] !== scope.userId || values[1] !== scope.sessionId || values[2] !== scope.turnId
         || values[3] !== scope.rootTaskId || values[4] !== graphItemId || values[5] !== JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)
-        || values[7] !== readScope.turnLeaseOwner || values[8] !== readScope.turnLeaseVersion || values[9] !== confirmed.acceptedInputId
-        || values[6] !== planStep || values[10] !== "10" || values[11] !== String(revision)) return empty
+        || values[7] !== readScope.turnLeaseOwner || values[8] !== readScope.turnLeaseVersion
+        || values[9] !== confirmed.acceptedInputId || values[10] !== "10") return empty
       if (planOptions.driftedPlan) return empty
       const plan = plans.at(-1)!
-      expect(plan.causationId).toBe(values[6])
+      if (sql.includes(`event."payload"->'receipt'->'nodes' @> $7::jsonb`)) {
+        if (values[11] !== "10") return empty
+        expect(JSON.parse(String(values[6]))).toEqual(plan.payload.receipt.nodes.map(({ key, taskId }) => ({ key, taskId })))
+      } else {
+        if (values[6] !== planStep || values[11] !== String(revision)) return empty
+        expect(plan.causationId).toBe(values[6])
+      }
       const row = { ...plan, sequence: plan.eventSequence, cursor: "10", consumed: !planOptions.unconsumed, input: turnInput,
         ...(planOptions.wrongCause ? { causationId: "another-step" } : {}),
         ...(planOptions.driftedPlan ? { payload: { ...plan.payload, fingerprint: "malformed" } } : {}) }
@@ -209,8 +251,9 @@ async function makeFixture() {
     tasks.set(node.taskId, row)
     return row
   }
+  const initialFindings = [cohortA, cohortB, ...(options.includeIndependentScout ? [cohortC] : []), originalFindings]
   for (const [index, node] of initial.nodes.entries()) {
-    const findings = [cohortA, cohortB, cohortC, originalFindings][index]!
+    const findings = initialFindings[index]!
     const task = setTask(node, "running", findings)
     const role = node.templateId === "scout" ? "scout" : "analyst"
     const proof = role === "analyst" ? await verifyCompletedScoutDependencies(client, scope, snapshot, node) : undefined
@@ -341,25 +384,26 @@ describe("terminal replacement of a verified historical coverage repair", () => 
     const { client, loaded, reconciliation, archived } = fixture
     const result = await readTaskGraphTerminalAnalystReplacement(client, { scope: readScope, loaded, reconciliation })
     expect(result.kind).toBe("verified")
+    expect(client.query).toHaveBeenCalledWith(expect.stringContaining('FROM "agent_events" AS accepted_event'),
+      [acceptedSteerEventId, scope.userId, scope.sessionId, scope.turnId])
     const repeat = await readTaskGraphTerminalAnalystReplacement(client, { scope: readScope, loaded, reconciliation })
     expect(repeat).toEqual(result)
-    const ids = new Set(["scout-a-task", "scout-b-task", "independent-scout-task", "fresh-task"])
+    const ids = new Set(["scout-a-task", "scout-b-task", "fresh-task"])
     const applicability = taskGraphCompletionApplicability(loaded, reconciliation.latestUserRevision, reconciliation.currentRevision,
       ids, new Set(["scout-a", "scout-b"]))
-    expect(applicability).toEqual({ kind: "applicable", historicalNodeIndices: new Set([3, 4]) })
+    expect(applicability).toEqual({ kind: "applicable", historicalNodeIndices: new Set([2, 3]) })
     if (applicability.kind !== "applicable") throw new Error("Missing current binding")
     const binding = buildTaskGraphFinalSummaryBinding(loaded, applicability.historicalNodeIndices)!
     expect(binding.members?.map(member => [member.kind, member.taskStatus])).toEqual([
-      ["business", "completed"], ["business", "completed"], ["business", "completed"], ["historical", "failed"],
-      ["historical", "completed"], ["business", "completed"],
+      ["business", "completed"], ["business", "completed"], ["historical", "failed"], ["historical", "completed"], ["business", "completed"],
     ])
     expect(binding.summary.analyzedJobs.flatMap(item => item.findings.map(finding => finding.taskId))).toEqual(["fresh-task", "fresh-task"])
     expect(validateTaskGraphFollowUpBinding(binding)?.outcomes.has("analysis-task")).toBe(false)
     expect(sameTaskGraphFinalSummaryBinding(binding, buildTaskGraphFinalSummaryBinding(loaded, applicability.historicalNodeIndices))).toBe(true)
     const manifest = buildTaskGraphFinalSourceManifest(binding, "owned-final")
     expect(manifest).toMatchObject({ schemaVersion: TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA,
-      analystReplacement: { originalNodeIndex: 3, repairNodeIndex: 4, replacementNodeIndex: 5, proof: expect.stringMatching(/^[a-f0-9]{64}$/) } })
-    expect(manifest?.sources.map(source => source.nodeIndex)).toEqual([0, 1, 2, 5])
+      analystReplacement: { originalNodeIndex: 2, repairNodeIndex: 3, replacementNodeIndex: 4, proof: expect.stringMatching(/^[a-f0-9]{64}$/) } })
+    expect(manifest?.sources.map(source => source.nodeIndex)).toEqual([0, 1, 4])
     expect(JSON.stringify(manifest)).not.toContain("historicalRepair")
     const final = { response: buildGroundedTaskGraphFinalResponse(binding), summary: formatTaskGraphFinalSummary(binding.summary) }
     const finalContent = { text: final.response, final, taskGraphSources: manifest }
@@ -367,7 +411,7 @@ describe("terminal replacement of a verified historical coverage repair", () => 
     expect(taskGraphFinalSummaryCopiesMatch(binding, recomputed, finalContent, JSON.stringify(final), "owned-final")).toBe(true)
     expect(taskGraphFinalSummaryCopiesMatch(binding, recomputed, finalContent, JSON.stringify(final), "another-final")).toBe(false)
     for (const [id, row] of archived) expect(loaded.tasks.get(id)).toEqual(row)
-    expect(() => buildTaskGraphFinalSummaryBinding({ ...loaded }, new Set([3, 4]))).toThrow("task_graph_final_summary_historical_selection_invalid")
+    expect(() => buildTaskGraphFinalSummaryBinding({ ...loaded }, new Set([2, 3]))).toThrow("task_graph_final_summary_historical_selection_invalid")
 
     const state = await loadNativeVerificationOwnedState(client, readScope, loaded.snapshot, true, loaded)
     expect(nativeVerificationTypedCriteriaReady(loaded)).toBe(true)
@@ -384,7 +428,7 @@ describe("terminal replacement of a verified historical coverage repair", () => 
 
   it.each([
     { missingGroup: true }, { weak: true }, { changedScoutKeys: true }, { noFreshReceipts: true }, { receiptDrift: true },
-    { duplicate: true }, { wrongCause: true }, { unconsumed: true }, { driftedPlan: true },
+    { duplicate: true }, { wrongCause: true }, { unconsumed: true }, { driftedPlan: true }, { foreignLocation: true },
   ])("rejects a replacement when %j", async options => {
     const { client, loaded, reconciliation } = await (await makeFixture()).freshPlan(options)
     expect(await readTaskGraphTerminalAnalystReplacement(client, { scope: readScope, loaded, reconciliation })).toEqual({ kind: "unavailable" })
@@ -412,7 +456,8 @@ describe("terminal replacement of a verified historical coverage repair", () => 
   })
 
   it("binds a non-location steer to a fresh, same-contract Scout group and V6 final source", async () => {
-    const { client, loaded, reconciliation } = await (await makeFixture()).freshPlan({ freshScoutGroup: true })
+    const { client, loaded, reconciliation } = await (await makeFixture({ includeIndependentScout: true }))
+      .freshPlan({ freshScoutGroup: true })
     const result = await readTaskGraphTerminalAnalystFreshPlan(client, { scope: readScope, loaded, reconciliation })
     expect(result.kind).toBe("verified")
     if (result.kind !== "verified") throw new Error("Missing verified fresh plan")
@@ -470,7 +515,7 @@ describe("terminal replacement of a verified historical coverage repair", () => 
     { freshScoutGroup: true, wrongCause: true }, { freshScoutGroup: true, unconsumed: true },
     { freshScoutGroup: true, driftedPlan: true },
   ])("rejects V6 when the exact current proof is unavailable (%j)", async options => {
-    const { client, loaded, reconciliation } = await (await makeFixture()).freshPlan(options)
+    const { client, loaded, reconciliation } = await (await makeFixture({ includeIndependentScout: true })).freshPlan(options)
     expect(await readTaskGraphTerminalAnalystFreshPlan(client, { scope: readScope, loaded, reconciliation }))
       .toEqual({ kind: "unavailable" })
     expect(nativeVerificationTypedCriteriaReady(loaded)).toBe(false)

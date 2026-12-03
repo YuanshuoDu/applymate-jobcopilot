@@ -3,7 +3,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA } from '@jobcopilot/agent-protocol'
 
 import { isCanonicalTaskGraphSourceManifestWeb, parseFinalTaskGraphSourceManifest, TASK_GRAPH_SOURCES_SCHEMA_VERSION,
-  TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V3, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4 } from './final-task-graph-source-manifest'
+  TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V3, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4,
+  TASK_GRAPH_SOURCES_SCHEMA_VERSION_V6 } from './final-task-graph-source-manifest'
 
 const key = (letter: string) => `src_${letter.repeat(43)}`
 const valid = {
@@ -27,6 +28,30 @@ describe('parseFinalTaskGraphSourceManifest', () => {
     expect(parseFinalTaskGraphSourceManifest({ ...stored, analystReplacement: { ...proof, taskId: 'private' } })).toBeNull()
     expect(parseFinalTaskGraphSourceManifest({ ...stored, analystReplacement: { ...proof, replacementNodeIndex: 2 } })).toBeNull()
     expect(parseFinalTaskGraphSourceManifest({ ...stored, schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2 })).toBeNull()
+  })
+
+  it('projects a closed V6 fresh-plan proof without exposing its remap or digests', () => {
+    const publicManifest = { schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2, graphRevision: 4, historicalNodeIndices: [0, 1, 2, 3],
+      sources: [{ ...valid.sources[0]!, nodeIndex: 4, sourceKey: key('C') }, { ...valid.sources[0]!, nodeIndex: 5, sourceKey: key('D') },
+        { ...valid.sources[0]!, nodeIndex: 6, sourceKey: key('E'), role: 'analyst' }] }
+    const analystReplacement = { originalNodeIndex: 2, repairNodeIndex: 3, replacementNodeIndex: 6,
+      scoutRemap: [{ originalNodeIndex: 0, freshNodeIndex: 4 }, { originalNodeIndex: 1, freshNodeIndex: 5 }],
+      admissionDigest: 'a'.repeat(64), proof: 'b'.repeat(64) }
+    const stored = { ...publicManifest, retiredNodeIndices: [], schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION_V6, analystReplacement }
+    expect(parseFinalTaskGraphSourceManifest(stored)).toEqual(publicManifest)
+    expect(JSON.stringify(parseFinalTaskGraphSourceManifest(stored))).not.toMatch(/analystReplacement|scoutRemap|admissionDigest|proof|originalNodeIndex|freshNodeIndex/)
+    for (const proof of [
+      { ...analystReplacement, extra: true },
+      { ...analystReplacement, scoutRemap: [{ originalNodeIndex: 0, freshNodeIndex: 4 }, { originalNodeIndex: 0, freshNodeIndex: 5 }] },
+      { ...analystReplacement, scoutRemap: [{ originalNodeIndex: 0, freshNodeIndex: 4, taskId: 'private' }] },
+      { ...analystReplacement, admissionDigest: 'bad' },
+      { ...analystReplacement, replacementNodeIndex: 3 },
+    ]) expect(parseFinalTaskGraphSourceManifest({ ...stored, analystReplacement: proof })).toBeNull()
+    expect(parseFinalTaskGraphSourceManifest({ ...stored, historicalNodeIndices: [1, 2, 3] })).toBeNull()
+    expect(parseFinalTaskGraphSourceManifest({ ...stored, sources: publicManifest.sources.filter(source => source.nodeIndex !== 4) })).toBeNull()
+    expect(parseFinalTaskGraphSourceManifest({ ...stored, sources: publicManifest.sources.map(source =>
+      source.nodeIndex === 4 ? { ...source, role: 'analyst' } : source) })).toBeNull()
+    expect(parseFinalTaskGraphSourceManifest({ ...stored, schemaVersion: 'agent-harness.v2.task-graph-sources.v7' })).toBeNull()
   })
 
   it('projects only fixed, bounded positional fields and preserves valid outcome enums', () => {

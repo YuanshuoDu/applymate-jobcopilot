@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import { projectDurableWaitOutcome } from "./durable-wait-dependency-revalidation.js"
-import { mergeRevalidatedWaitProjections, omitUnavailableTaskGraphWaitResults } from "./task-graph-repair-applicability.js"
+import type { LoadedGraph } from "./task-graph-pg-state.js"
+import type { TaskGraphCurrentNode } from "./task-graph-command-port.js"
+import type { ContextSeedBlock, StepContextRequest } from "../context/step-context-builder.js"
+import { TASK_GRAPH_RESULT_PAGE_SCHEMA, TASK_GRAPH_RESULT_PAGE_V1_SCHEMA } from "./task-graph-result-page-contract.js"
+import {
+  attachTaskGraphResultApplicability, carryTaskGraphRepairInputBoundary, mergeRevalidatedWaitProjections,
+  omitUnavailableTaskGraphWaitResults, projectClaimedTaskGraphRepairObservations, projectCurrentTaskGraphObservations,
+} from "./task-graph-repair-applicability.js"
+import type { StoredAgentInput } from "../context/input-claim-types.js"
 
 const output = {
   waitId: "wait-1", status: "ready", matchedTaskIds: ["repair-task", "other-task"], targetTaskIds: ["repair-task", "other-task"],
@@ -35,5 +43,87 @@ describe("current applicability of historical TaskGraph Wait results", () => {
       new Set([archived.id, ordinary.id]))).toEqual([cachedOrdinary, refreshed])
     expect(mergeRevalidatedWaitProjections([], [archived], [refreshed], new Set())).toEqual([refreshed])
     expect(mergeRevalidatedWaitProjections([archived], [], [{ ...refreshed }], new Set([archived.id]))).toEqual([archived])
+  })
+})
+
+const currentNode: TaskGraphCurrentNode = {
+  key: "analyst-1", templateId: "analyst", goal: "Analyze current candidates", successCriteria: ["Use current inputs"],
+  dependsOn: [], taskId: "analyst-task", status: "completed", readiness: "terminal", resultSummary: "old summary", failureReason: null,
+}
+const otherNode: TaskGraphCurrentNode = { ...currentNode, key: "scout-1", taskId: "scout-task", templateId: "scout" }
+const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root", parentTaskId: "root" }
+const JOB_ID = `c${"0".repeat(23)}1`
+
+function unavailableGraph(revision: number, withInputBoundary = false): LoadedGraph {
+  return {
+    rootTaskId: "root", item: { id: "graph", revision, content: {}, createdAt: new Date(0) },
+    snapshot: { nodes: [currentNode, otherNode].map(({ key, taskId }) => ({ key, taskId })) },
+    state: { unavailableResultNodeKeys: new Set([currentNode.key]) }, tasks: new Map(),
+    ...(withInputBoundary ? { currentAnalystRepairInputs: { scope, inputThroughSequenceByNodeKey: new Map([[currentNode.key, 4n]]) } } : {}),
+  } as unknown as LoadedGraph
+}
+
+function pageObservation(nodeKey: string, revision: number, outputRevision = revision, id = `${nodeKey}-${revision}`): ContextSeedBlock {
+  return { id, content: { toolCallId: id, toolName: "agent.list", input: { nodeKey, expectedRevision: revision, offset: 0 }, status: "completed",
+    output: { schemaVersion: TASK_GRAPH_RESULT_PAGE_SCHEMA, trust: "untrusted", availability: "available", graphRevision: outputRevision,
+      role: "scout", taskStatus: "completed", resultStatus: "completed", totalCount: 1, evidenceCount: 1, offset: 0, nextOffset: null,
+      items: [{ jobId: JOB_ID, source: "other", evidenceKinds: ["job"] }] } } }
+}
+
+describe("TaskGraph result-page applicability", () => {
+  it("replaces only exact stale pages for the current unavailable key across retained old revisions", () => {
+    const nodes = [currentNode, otherNode]
+    attachTaskGraphResultApplicability(nodes, unavailableGraph(9))
+    const current = pageObservation(currentNode.key, 9)
+    const archived = pageObservation(currentNode.key, 7)
+    const unrelated = pageObservation(otherNode.key, 9)
+    const legacyMode: ContextSeedBlock = { id: "historical", content: { toolCallId: "historical", toolName: "agent.list",
+      input: { mode: "historical_discovery", offset: 0 }, status: "completed", output: { candidates: ["kept"] } } }
+    const projected = projectCurrentTaskGraphObservations([current, archived, unrelated, legacyMode], nodes)
+    expect(projected[0]?.content).toMatchObject({ output: { availability: "unavailable", graphRevision: 9, reason: "result_unavailable" } })
+    expect(projected[1]?.content).toMatchObject({ output: { availability: "unavailable", graphRevision: 7, reason: "result_unavailable" } })
+    expect(projected[2]).toBe(unrelated)
+    expect(projected[3]).toBe(legacyMode)
+  })
+
+  it("removes malformed, mismatched, and legacy available result pages only for the exact unavailable node", () => {
+    const nodes = [currentNode, otherNode]
+    attachTaskGraphResultApplicability(nodes, unavailableGraph(9))
+    const raw = pageObservation(currentNode.key, 9)
+    const rawContent = raw.content as Record<string, unknown>
+    const malformed = { ...raw, id: "malformed", content: {
+      ...rawContent, output: { privateFindings: ["stale"] },
+    } }
+    const mismatched = pageObservation(currentNode.key, 9, 8, "mismatch")
+    const legacy = { ...raw, id: "legacy", content: {
+      ...rawContent, output: {
+        schemaVersion: TASK_GRAPH_RESULT_PAGE_V1_SCHEMA, trust: "untrusted", availability: "available", graphRevision: 9,
+        role: "scout", taskStatus: "completed", resultStatus: "completed", totalCount: 1, evidenceCount: 1, offset: 0, nextOffset: null,
+        items: [{ jobId: JOB_ID, source: "other", evidenceKinds: ["job"] }],
+      },
+    } }
+    const unrelated = pageObservation(otherNode.key, 9)
+    const projected = projectCurrentTaskGraphObservations([malformed, mismatched, legacy, unrelated], nodes)
+    expect(projected).toEqual([unrelated])
+  })
+
+  it("redacts current and archived page observations after a newer exact steer is claimed", () => {
+    const nodes = [currentNode, otherNode]
+    const graph = unavailableGraph(9, true)
+    attachTaskGraphResultApplicability(nodes, graph)
+    const graphContent = { kind: "task_graph_current", revision: 9, nodes }
+    carryTaskGraphRepairInputBoundary(nodes, graphContent)
+    const graphBlock: ContextSeedBlock = { id: "current-graph", content: graphContent }
+    const current = pageObservation(currentNode.key, 9)
+    const archived = pageObservation(currentNode.key, 7)
+    const unrelated = pageObservation(otherNode.key, 9)
+    const request = { scope: { userId: "owner" }, sessionId: "session", turnId: "turn", stepId: "fresh-step", taskId: "root",
+      snapshot: { taskGraphRevision: 9 } } as unknown as StepContextRequest
+    const input = { status: "consumed", userId: "owner", sessionId: "session", targetTurnId: "turn", delivery: "steer",
+      consumedByStepId: "fresh-step", acceptedSequence: 5n } as unknown as StoredAgentInput
+    const projected = projectClaimedTaskGraphRepairObservations([graphBlock, current, archived, unrelated], request, [input])
+    expect(projected[1]?.content).toMatchObject({ output: { availability: "unavailable", graphRevision: 9 } })
+    expect(projected[2]?.content).toMatchObject({ output: { availability: "unavailable", graphRevision: 7 } })
+    expect(projected[3]).toBe(unrelated)
   })
 })

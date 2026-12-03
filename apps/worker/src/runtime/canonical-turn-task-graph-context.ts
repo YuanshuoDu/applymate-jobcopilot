@@ -6,7 +6,7 @@ import { parseTaskGraphCurrentVerificationMetadata, taskGraphCurrentVerification
 import type { TurnLease } from "./turns/lease.js"
 import type { SubagentTaskRecord } from "./subagents/types.js"
 import { readRootPlanCriteriaObservation } from "./subagents/root-plan-criteria.js"
-import { carryTaskGraphRepairInputBoundary, projectCurrentTaskGraphWaitObservations } from "./subagents/task-graph-repair-applicability.js"
+import { carryTaskGraphRepairInputBoundary, projectCurrentTaskGraphObservations } from "./subagents/task-graph-repair-applicability.js"
 import { nativeGraphNodeFields } from "./canonical-turn-native-graph-context.js"
 import { retireStaleTaskGraphRepair } from "./turns/completion-recovery-context.js"
 import { withTaskGraphCurrentPlanningObservation } from "./canonical-turn-task-graph-capacity.js"
@@ -162,7 +162,7 @@ export function mergeTaskGraphCurrentObservation(snapshot: StepContextSnapshot, 
   carryAnalystCoverageCandidate(value, content)
   carryTaskGraphRepairInputBoundary(value.nodes, content)
   const current = retireStaleTaskGraphRepair({ ...snapshot, taskGraphRevision: value.revision,
-    toolObservations: [...projectCurrentTaskGraphWaitObservations(snapshot.toolObservations, value.nodes)
+    toolObservations: [...projectCurrentTaskGraphObservations(snapshot.toolObservations, value.nodes)
       .filter(observation => observation.id !== OBSERVATION_ID), { id: OBSERVATION_ID, content }] }, value.revision)
   return replaceTaskGraphChildDeadlineObservation(current, {
     revision: Number(state.revision), nodes, packet: ownEnumerableDataValue(state, "activeChildDeadlines"),
