@@ -6,6 +6,7 @@ import type { TurnLease } from "./turns/lease.js"
 import type { TurnQuestionPool } from "./turns/turn-question-store-guards.js"
 import { stableJson } from "./turns/turn-engine-replay.js"
 import type { CanonicalApprovedApplicationSubmitResumeProof } from "./canonical-approved-application-submit-resume-proof.js"
+import { readReviewedFillWakeDisposition } from "./wakeup/reviewed-fill-wake-disposition.js"
 import type { ToolCallRequest, ToolExecutionResult, ToolIdempotency, ToolRouterContext } from "./tools/types.js"
 
 export const APPLICATION_FILL_RESUME_ONLY = Object.freeze({ resumeOnly: true as const })
@@ -50,6 +51,10 @@ export async function readApplicationFillResumeAdmission(input: {
     if (!exactAuthorizedProof(proof, lease, rootTaskId)) return null
     const question = await recovery.readPendingQuestion(client, owner, turn.status, now)
     if (question.status !== "none") throw new contract.TurnQuestionStoreError("question_not_current", "application_fill_resume_question_conflict")
+    const wake = await readReviewedFillWakeDisposition(client, { userId: proof.userId, sessionId: proof.sessionId,
+      fillTurnId: proof.turnId, rootTaskId: proof.rootTaskId, applicationTaskId: proof.applicationTaskId,
+      approvalId: proof.approvalId, itemId: proof.waitItemId, toolCallId: "application-submit:" + proof.applicationTaskId })
+    if (wake !== "ordinary") return null
     return APPLICATION_FILL_RESUME_ONLY
   })
 }

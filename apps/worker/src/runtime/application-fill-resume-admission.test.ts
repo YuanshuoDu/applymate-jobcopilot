@@ -2,11 +2,14 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import type { PersistedToolCallRecovery } from "./turns/turn-engine-types.js"
 import type { CanonicalApprovedApplicationSubmitResumeProof } from "./canonical-approved-application-submit-resume-proof.js"
 
-const { readProof, readQuestion } = vi.hoisted(() => ({ readProof: vi.fn(), readQuestion: vi.fn() }))
+const { readProof, readQuestion, readDisposition } = vi.hoisted(() => ({
+  readProof: vi.fn(), readQuestion: vi.fn(), readDisposition: vi.fn(),
+}))
 vi.mock("./canonical-approved-application-submit-resume-proof.js", () => ({
   readCanonicalApprovedApplicationSubmitResumeProof: readProof,
 }))
 vi.mock("./turns/turn-question-store-recovery.js", () => ({ readPendingQuestion: readQuestion }))
+vi.mock("./wakeup/reviewed-fill-wake-disposition.js", () => ({ readReviewedFillWakeDisposition: readDisposition }))
 
 import {
   APPLICATION_FILL_RESUME_ONLY, APPROVED_FILL_RESUME_MODEL_GUIDANCE, APPROVED_FILL_RESUME_MODEL_GUIDANCE_ID,
@@ -52,6 +55,7 @@ beforeAll(async () => {
 beforeEach(() => {
   readProof.mockReset().mockResolvedValue(proof)
   readQuestion.mockReset().mockResolvedValue({ status: "none" })
+  readDisposition.mockReset().mockResolvedValue("ordinary")
 })
 
 describe("active approved Fill resume admission", () => {
@@ -83,7 +87,21 @@ describe("active approved Fill resume admission", () => {
       kind: "turn", userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId,
       taskId: rootTaskId, rootTaskId, ownerId: lease.ownerId, leaseVersion: lease.leaseVersion,
     }), "in_progress", now)
+    expect(readDisposition).toHaveBeenCalledWith(test.client, {
+      userId: proof.userId, sessionId: proof.sessionId, fillTurnId: proof.turnId, rootTaskId: proof.rootTaskId,
+      applicationTaskId: proof.applicationTaskId, approvalId: proof.approvalId, itemId: proof.waitItemId,
+      toolCallId: "application-submit:application-1",
+    })
     expect(test.client.release).toHaveBeenCalledOnce()
+  })
+
+  it.each(["parked", "handoff_pending", "blocked"] as const)("refuses a %s Fill Root before model admission", async disposition => {
+    readDisposition.mockResolvedValue(disposition)
+    const test = stopClient()
+    await expect(readApplicationFillResumeAdmission({ pool: test.pool, lease, rootTaskId, now })).resolves.toBeNull()
+    expect(readDisposition).toHaveBeenCalledOnce()
+    expect(test.query.mock.calls.map(([sql]) => sql)).toContain("COMMIT")
+    expect(test.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE ") || sql.startsWith("INSERT "))).toBe(false)
   })
 
   it.each([
