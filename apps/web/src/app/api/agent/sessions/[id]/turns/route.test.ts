@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { SELECTED_JOB_BATCH_PREPARATION_INTENT, VERIFIED_SHORTLIST_SELECTION_SCHEMA } from "@jobcopilot/agent-protocol"
+import {
+  OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION,
+  SELECTED_JOB_BATCH_PREPARATION_INTENT, VERIFIED_SHORTLIST_SELECTION_SCHEMA, formatObjectiveLocationSteerMessage,
+} from "@jobcopilot/agent-protocol"
 import { GET } from "./route"
 
 const mocks = vi.hoisted(() => ({
   requireAuth: vi.fn(), sessionFindFirst: vi.fn(), turnFindMany: vi.fn(), turnFindFirst: vi.fn(), dbTurnFindFirst: vi.fn(), inputCount: vi.fn(),
-  transaction: vi.fn(), queryRaw: vi.fn(), locationScope: vi.fn(),
+  transaction: vi.fn(), queryRaw: vi.fn(), locationScope: vi.fn(), realLocationScope: vi.fn(),
 }))
 
 vi.mock("@/lib/api-helpers", () => ({
@@ -13,7 +16,11 @@ vi.mock("@/lib/api-helpers", () => ({
   ok: (data: unknown, status = 200) => Response.json(data, { status }),
 }))
 
-vi.mock("@/lib/agent/session/active-turn-location-scope", () => ({ readActiveTurnLocationScope: mocks.locationScope }))
+vi.mock("@/lib/agent/session/active-turn-location-scope", async importOriginal => {
+  const original = await importOriginal<typeof import("@/lib/agent/session/active-turn-location-scope")>()
+  mocks.realLocationScope.mockImplementation(original.readActiveTurnLocationScope)
+  return { ...original, readActiveTurnLocationScope: mocks.locationScope }
+})
 
 vi.mock("@/lib/db", () => ({ db: { agentSession: { findFirst: mocks.sessionFindFirst }, agentTurn: { findMany: mocks.turnFindMany, findFirst: mocks.dbTurnFindFirst }, agentInput: { count: mocks.inputCount }, $transaction: mocks.transaction } }))
 
@@ -28,6 +35,39 @@ function turn(id: string, index: number, status = "completed", goal = `Goal ${in
     id, sessionId: "session_1", source: "user", status, revision: index, input: { goal, content: [{ type: "text", text: "PRIVATE_CONTEXT" }] },
     createdAt: new Date(`2026-08-31T01:${String(index).padStart(2, "0")}:00.000Z`), updatedAt: new Date(`2026-08-31T01:${String(index).padStart(2, "0")}:01.000Z`), completedAt: new Date(`2026-08-31T01:${String(index).padStart(2, "0")}:01.000Z`),
     steps: [], items: [],
+  }
+}
+
+function sqlText(value: unknown): string {
+  if (!value || typeof value !== "object" || !("sql" in value)) return ""
+  const sql = (value as { sql?: unknown }).sql
+  return typeof sql === "string" ? sql : ""
+}
+
+function locationAcceptanceRows() {
+  const inputId = "11111111-1111-4111-8111-111111111111"
+  const clientMessageId = "location-route-1"
+  const parts = [{ type: "text", text: formatObjectiveLocationSteerMessage(["dublin"]) }]
+  return {
+    event: {
+      id: "event-location-1", sessionId: "session_1", turnId: "turn_2", taskId: "root_2",
+      type: OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, actor: "user", correlationId: "turn_2",
+      causationId: "event-accepted-1", idempotencyKey: `agent-objective-locations:${clientMessageId}:4`,
+      sequence: BigInt(6), itemId: null,
+      payload: { schemaVersion: OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, acceptedInputSequence: 4, locations: ["dublin"] },
+    },
+    facts: {
+      id: inputId, inputSessionId: "session_1", inputTargetTurnId: "turn_2", inputUserId: "user_1", clientMessageId,
+      delivery: "steer", status: "queued", inputContent: parts, acceptedSequence: BigInt(4), consumedByStepId: null,
+      consumedAt: null, cancelledAt: null,
+      acceptedEventId: "event-accepted-1", acceptedEventSessionId: "session_1", acceptedEventTurnId: "turn_2",
+      acceptedEventSequence: BigInt(4), acceptedType: "input.accepted", acceptedActor: "user", acceptedEventTaskId: null,
+      acceptedEventCorrelationId: "turn_2", acceptedEventCausationId: null, acceptedItemId: "item-accepted-1",
+      acceptedPayload: { clientMessageId, delivery: "steer", disposition: "steered", inputId, source: "user" },
+      acceptedItemRowId: "item-accepted-1", acceptedItemSessionId: "session_1", acceptedItemTurnId: "turn_2",
+      acceptedItemStepId: null, acceptedItemType: "user_message", acceptedItemTaskId: null, acceptedItemStatus: "completed",
+      acceptedItemContent: { clientMessageId, disposition: "steered", parts, source: "user" },
+    },
   }
 }
 
@@ -175,6 +215,36 @@ describe("agent turns query API", () => {
     })
     expect(mocks.transaction.mock.calls[0]?.[1]).toMatchObject({ isolationLevel: "RepeatableRead" })
     expect(JSON.stringify(body)).not.toMatch(/inputId|receiptSequence|stepId|rootTaskId/)
+  })
+
+  it("projects a confirmed location through the real acceptance reader on the authenticated GET", async () => {
+    const active = { ...turn("turn_2", 2, "in_progress"), executionMode: "canonical_task_graph", rootTaskId: "root_2",
+      input: { intent: { kind: "objective_task_graph_execution", version: 1 } } }
+    const rows = locationAcceptanceRows()
+    mocks.turnFindFirst.mockResolvedValueOnce(active)
+    mocks.locationScope.mockImplementation((tx, scope) => mocks.realLocationScope(tx, scope))
+    mocks.queryRaw.mockImplementation((query: unknown) => {
+      const sql = sqlText(query)
+      if (sql.includes('SELECT event."causationId"')) return [{ causationId: "event-accepted-1", count: 1 }]
+      if (sql.includes('FROM "agent_events" AS event')) {
+        if (!sql.includes('event."itemId"')) {
+          const { itemId: _itemId, ...selectedColumns } = rows.event
+          return [selectedColumns]
+        }
+        return [rows.event]
+      }
+      if (sql.includes('FROM "agent_events" AS accepted_event')) return [rows.facts]
+      return []
+    })
+
+    const response = await GET(request() as never, params)
+    const body = await response.json()
+
+    expect(response.status).toBe(200)
+    expect(body.projection.activeTurn.locationScope).toEqual({ confirmed: { locations: ["dublin"], status: "pending" } })
+    expect(mocks.realLocationScope).toHaveBeenCalledTimes(1)
+    expect(sqlText(mocks.queryRaw.mock.calls[0]?.[0])).toContain('event."itemId"')
+    expect(JSON.stringify(body)).not.toMatch(/event-location-1|event-accepted-1|inputId|receiptSequence|rootTaskId/)
   })
 
   it("reads the active Turn in the repeatable snapshot and does not reuse location scope when no Turn is active", async () => {
