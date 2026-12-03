@@ -170,8 +170,8 @@ class IntegrationPg {
   turnRow(): Record<string, unknown> { return { ...this.state.turn } }
 
   private sessionRow(): QueryResponse { return this.state.sessionStatus === "running" ? { rows: [{ id: SESSION_ID, userId: USER_ID, status: "running" }], rowCount: 1 } : { rows: [], rowCount: 0 } }
-  private hasVisibleOutboxKey(keys: readonly unknown[]): boolean {
-    return this.outbox.some(row => row.aggregateId === SESSION_ID && keys.includes(row.idempotencyKey))
+  private hasReservedOutboxKey(keys: readonly unknown[]): boolean {
+    return this.outbox.some(row => keys.includes(row.idempotencyKey))
   }
   private taskRow(task: SubagentTaskRecord): Record<string, unknown> { return { ...task, userId: task.userId, sessionId: task.sessionId, turnId: task.turnId, rootTaskId: task.rootTaskId, status: task.status } }
   private waitRow(): Record<string, unknown> { return { ...this.state.wait, targetTaskIds: [...this.state.wait.targetTaskIds], matchedTaskIds: [...this.state.wait.matchedTaskIds], result: this.state.wait.result, createdAt: NOW, deadlineAt: new Date(NOW.getTime() + 60_000) } }
@@ -181,7 +181,7 @@ class IntegrationPg {
     const trimmed = sql.trim()
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(trimmed) || sql.includes("set_config")) return { rows: [], rowCount: 0 }
     if (trimmed === 'SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1') {
-      const found = this.hasVisibleOutboxKey(values)
+      const found = this.hasReservedOutboxKey(values)
       this.afterPrivateCompletionRead?.()
       return found ? { rows: [{ privateCompletion: true }], rowCount: 1 } : { rows: [], rowCount: 0 }
     }
@@ -262,7 +262,7 @@ class IntegrationPg {
     if (sql.includes('UPDATE "agent_wait_conditions" SET "suspendedAt"')) { this.state.wait.suspendedAt = new Date(String(values[1])); return { rows: [], rowCount: 1 } }
     if (sql.includes('UPDATE "agent_wait_conditions" SET "status" = $1')) { this.state.wait.status = String(values[0]) as WaitState["status"]; this.state.wait.matchedTaskIds = JSON.parse(String(values[1])) as string[]; return { rows: [{ id: this.state.wait.id }], rowCount: 1 } }
     if (sql.includes('SET "status" = \'in_progress\'')) {
-      if (this.state.turn.status !== "queued" || this.hasVisibleOutboxKey(values.slice(5, 7))) return { rows: [], rowCount: 0 }
+      if (this.state.turn.status !== "queued" || this.hasReservedOutboxKey(values.slice(5, 7))) return { rows: [], rowCount: 0 }
       this.state.turn.status = "in_progress"; this.state.turn.leaseOwnerId = String(values[2]); this.state.turn.leaseStartedAt = new Date(String(values[3])); this.state.turn.leaseExpiresAt = new Date(this.state.turn.leaseStartedAt.getTime() + Number(values[4])); this.state.turn.leaseVersion += 1; this.state.turn.revision += 1
       return { rows: [this.turnRow()], rowCount: 1 }
     }
@@ -331,19 +331,30 @@ describe("canonical child wait resume composition", () => {
     },
   )
 
-  it("ignores unrelated Turn keys and keys outside the owned fixture Session", async () => {
+  it("ignores private keys for unrelated Turns", async () => {
     const db = new IntegrationPg(new HarnessStore(), "root-1")
     db.outbox.push({ id: "other-turn", aggregateId: SESSION_ID, topic: "private",
       idempotencyKey: applicationFillTerminalOnlyReceiptKey("other-turn"), payload: {}, attemptCount: 0, publishedAt: null })
     db.outbox.push({ id: "other-session", aggregateId: "foreign-session", topic: "private",
-      idempotencyKey: applicationFillTerminalOnlyRecoveryKey(TURN_ID), payload: {}, attemptCount: 0, publishedAt: null })
+      idempotencyKey: applicationFillTerminalOnlyRecoveryKey("other-turn"), payload: {}, attemptCount: 0, publishedAt: null })
     await expect(claimTurnLease(db.pool, { turnId: TURN_ID, sessionId: SESSION_ID, ownerId: ROOT_OWNER }, NOW))
       .resolves.toMatchObject({ turnId: TURN_ID, sessionId: SESSION_ID, ownerId: ROOT_OWNER, leaseVersion: 1 })
   })
 
+  it.each([applicationFillTerminalOnlyReceiptKey, applicationFillTerminalOnlyRecoveryKey])(
+    "rejects a current Turn private key even when its aggregate is mismatched", async key => {
+      const db = new IntegrationPg(new HarnessStore(), "root-1")
+      db.outbox.push({ id: "wrong-aggregate", aggregateId: "foreign-session", topic: "private", idempotencyKey: key(TURN_ID),
+        payload: {}, attemptCount: 0, publishedAt: null })
+      await expect(claimTurnLease(db.pool, { turnId: TURN_ID, sessionId: SESSION_ID, ownerId: ROOT_OWNER }, NOW))
+        .rejects.toBeInstanceOf(TurnPrivateCompletionPendingError)
+      expect(db.state.turn).toMatchObject({ status: "queued", leaseVersion: 0, leaseOwnerId: null })
+    },
+  )
+
   it("rechecks the private key in the conditional claim after the initial read", async () => {
     const db = new IntegrationPg(new HarnessStore(), "root-1")
-    db.afterPrivateCompletionRead = () => db.outbox.push({ id: "racing-private-row", aggregateId: SESSION_ID,
+    db.afterPrivateCompletionRead = () => db.outbox.push({ id: "racing-private-row", aggregateId: "foreign-session",
       topic: "private", idempotencyKey: applicationFillTerminalOnlyRecoveryKey(TURN_ID), payload: {}, attemptCount: 0, publishedAt: null })
     await expect(claimTurnLease(db.pool, { turnId: TURN_ID, sessionId: SESSION_ID, ownerId: ROOT_OWNER }, NOW))
       .rejects.toMatchObject({ code: "lease_not_available" })
