@@ -1,5 +1,7 @@
 import type pg from "pg"
 import { canonicalJson } from "@jobcopilot/shared"
+import { objectiveProgressSnapshotFromContext } from "../context/task-graph-objective-progress-delta.js"
+import { buildCognitiveAgendaStepReceipt, rebuildUnprojectedAgendaForResume } from "./cognitive-agenda-progress-delta.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION, cognitiveAgendaReceiptIdempotencyKey,
   parseCognitiveAgendaReceipt, type CognitiveAgendaReceipt } from "./cognitive-agenda-receipt.js"
 import { ownedPreAgendaRootEvent, preAgendaSequence, type PreAgendaScope, type PreAgendaStep } from "./turn-pre-agenda-resume.js"
@@ -90,8 +92,27 @@ export async function committedAgendaHasNoActiveWork(client: QueryClient, scope:
 }
 
 export function committedAgendaReceipt(
-  expected: CommittedAgendaResume, computed: CognitiveAgendaReceipt, context: { sessionId: string; turnId: string; taskId: string; stepId: string },
+  expected: CommittedAgendaResume, input: Parameters<typeof buildCognitiveAgendaStepReceipt>[0],
 ): CognitiveAgendaReceipt | null {
-  const stored = parseCognitiveAgendaReceipt(JSON.parse(expected.receiptJson) as unknown, context)
-  return stored && stored.goalRevision === computed.goalRevision && stored.planRevision === computed.planRevision ? stored : null
+  const { scope, context } = input
+  if (input.rootTaskId !== scope.taskId || context.sessionId !== scope.sessionId || context.turnId !== scope.turnId
+    || context.stepId !== scope.stepId) return null
+  const stored = parseCognitiveAgendaReceipt(JSON.parse(expected.receiptJson) as unknown, scope)
+  if (!stored?.resumeFence || stored.resumeFence.inputThroughSequence !== input.inputThroughSequence.toString()
+    || canonicalJson(stored.resumeFence.consumedInputIds) !== canonicalJson(input.consumedInputIds)) return null
+  const current = buildCognitiveAgendaStepReceipt(input)
+  if (!current) return null
+
+  if (stored.schemaVersion === COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION && stored.objectiveProgressSnapshot === null
+    && objectiveProgressSnapshotFromContext(context) !== null) {
+    // Only the previously committed unprojected shape can use the old projection.
+    if (stored.goalRevision === null) return null
+    const prior = rebuildUnprojectedAgendaForResume(input)
+    return prior && canonicalJson(prior) === expected.receiptJson ? stored : null
+  }
+  if (stored.schemaVersion !== current.schemaVersion || stored.goalRevision !== current.goalRevision
+    || stored.planRevision !== current.planRevision) return null
+  if (stored.schemaVersion === COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION && current.schemaVersion === COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION
+    && canonicalJson(stored.objectiveProgressSnapshot) !== canonicalJson(current.objectiveProgressSnapshot)) return null
+  return stored
 }

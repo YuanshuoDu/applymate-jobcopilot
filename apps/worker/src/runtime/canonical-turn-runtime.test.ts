@@ -2996,6 +2996,7 @@ describe("createCanonicalTurnRuntime", () => {
       freshModelFirst?: boolean
       freshStop?: "root" | "expired-lease"
       freshBoundedV1?: boolean
+      historicalV2?: boolean
       changePlanOnRestart?: boolean
       steerOnRebuild?: boolean
       nonObjective?: boolean
@@ -3398,8 +3399,10 @@ describe("createCanonicalTurnRuntime", () => {
             }
             if (!options.freshBoundedV1) return context
             const revision = options.changePlanOnRestart && processLease.leaseVersion > restartLease.leaseVersion ? 8 : 7
+            // The original writer omitted the progress packet. Rebuilding the same Step can now exceed the v2 cap.
+            if (options.historicalV2 && processLease.leaseVersion === restartLease.leaseVersion) return { ...context, taskGraphRevision: revision }
             const progress: ContextBlock = {
-              id: TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID, layer: "tool_observation", role: "data",
+              id: `observation:${TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID}`, layer: "tool_observation", role: "data",
               source: "tool_or_subagent", trust: "external_untrusted",
               content: { schemaVersion: TASK_GRAPH_OBJECTIVE_PROGRESS_SCHEMA_VERSION, advisory: true, revision,
                 requirements: Array.from({ length: 8 }, (_, index) => ({
@@ -3495,10 +3498,11 @@ describe("createCanonicalTurnRuntime", () => {
     })
 
     it.each([
-      { firstStep: true, freshBoundedV1: true }, { firstStep: false, freshBoundedV1: true },
-      { firstStep: true, freshBoundedV1: false }, { firstStep: false, freshBoundedV1: false },
-    ])("reuses the committed agenda through two cuts with firstStep=$firstStep and boundedV1=$freshBoundedV1", async ({ firstStep, freshBoundedV1 }) => {
-      const fixture = await recoveryFixture({ firstCut: "after-agenda", firstStep, freshBoundedV1, maxSteps: firstStep ? 1 : 2,
+      { firstStep: true, freshBoundedV1: true, historicalV2: false }, { firstStep: false, freshBoundedV1: true, historicalV2: false },
+      { firstStep: true, freshBoundedV1: false, historicalV2: false }, { firstStep: false, freshBoundedV1: false, historicalV2: false },
+      { firstStep: true, freshBoundedV1: true, historicalV2: true }, { firstStep: false, freshBoundedV1: true, historicalV2: true },
+    ])("reuses the committed agenda through two cuts with firstStep=$firstStep, boundedV1=$freshBoundedV1, historicalV2=$historicalV2", async ({ firstStep, freshBoundedV1, historicalV2 }) => {
+      const fixture = await recoveryFixture({ firstCut: "after-agenda", firstStep, freshBoundedV1, historicalV2, maxSteps: firstStep ? 1 : 2,
         ...(firstStep ? {} : { childAt: "between" }) })
       const leaseAfter = (version: number) => ({ ...restartLease, ownerId: "agenda-worker-" + version, leaseVersion: restartLease.leaseVersion + version })
       try { await expect(fixture.execute()).rejects.toMatchObject({ code: "lease_lost" }) }
@@ -3510,8 +3514,12 @@ describe("createCanonicalTurnRuntime", () => {
       const durableAgenda = structuredClone(agenda)
       const input = firstStep ? original : accepted
       expect(durableAgenda).toMatchObject({ causationId: start?.id,
-        payload: { schemaVersion: freshBoundedV1 ? COGNITIVE_AGENDA_RECEIPT_SCHEMA_VERSION : COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION,
+        payload: { schemaVersion: freshBoundedV1 && !historicalV2 ? COGNITIVE_AGENDA_RECEIPT_SCHEMA_VERSION : COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION,
           resumeFence: { inputThroughSequence: String(input.acceptedSequence), consumedInputIds: [input.id] } } })
+      if (historicalV2) expect(durableAgenda?.payload).toMatchObject({
+        goalRevision: expect.stringMatching(/^[a-f0-9]{64}$/), objectiveProgressSnapshot: null,
+        progressDelta: { availability: "unavailable", requirements: [] },
+      })
       expect(fixture.durableEvents.filter(event => event.type === "model.started")).toEqual([])
       expect(fixture.authorizeUsage).not.toHaveBeenCalled()
 
