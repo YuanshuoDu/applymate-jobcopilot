@@ -24794,7 +24794,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(await readWait(initialWaitId)).toEqual(originalWait)
       expect(await readWait(repairWaitId)).toEqual(storedRepairWait)
       if (workbench) {
-        const { canonicalTaskGraphSourceKey } = await import("@/lib/agent/session/final-task-graph-source-detail") as {
+        const detailModuleName = "@/lib/agent/session/final-task-graph-source-detail"
+        const { canonicalTaskGraphSourceKey } = await import(detailModuleName) as {
           canonicalTaskGraphSourceKey(finalItemId: string, graphRevision: number, nodeIndex: number): string
         }
         const graphRevision = terminalProof.manifest.graphRevision
