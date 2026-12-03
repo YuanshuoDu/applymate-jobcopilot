@@ -318,6 +318,9 @@ const PARKED_SETTLED_WORKER_MARKERS = new Set([
   "PARKED_SETTLED_FILL_READY", "PARKED_SETTLED_APPLY_ARMED", "REVIEWED_MULTIPART_CAPTURE bound",
   "REVIEWED_MULTIPART_START_ACKNOWLEDGED", "REVIEWED_MULTIPART_RECEIPT_OBSERVING", "REVIEWED_MULTIPART_RECEIPT_VERIFIED",
 ])
+const PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX = "REVIEWED_MULTIPART_TRANSPORT_SELECTION "
+const PARKED_SETTLED_TRANSPORT_SELECTIONS = new Set(["selected", "gate_not_holding", "scope_mismatch", "destination_mismatch"])
+const PARKED_SETTLED_TRANSPORT_READY = "REVIEWED_MULTIPART_TRANSPORT_READY"
 const PARKED_SETTLED_CAPTURE_PREFIX = "REVIEWED_MULTIPART_CAPTURE "
 const PARKED_SETTLED_CAPTURE_STATES = new Set(["bound", "attachment_unavailable", "headers_unavailable", "attachment_mismatch",
   "first_name_mismatch", "length_mismatch"])
@@ -340,6 +343,13 @@ function parseParkedSettledApplyWorkerPhase(line: unknown): string | null {
   return PARKED_SETTLED_APPLY_WORKER_PHASES.has(phase) ? phase : null
 }
 function sanitizeParkedSettledApplyWorkerLine(line: string): string {
+  if (line.startsWith(PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX)
+    && !PARKED_SETTLED_TRANSPORT_SELECTIONS.has(line.slice(PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX.length))) {
+    return `${PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX}invalid`
+  }
+  if (line.startsWith(PARKED_SETTLED_TRANSPORT_READY) && line !== PARKED_SETTLED_TRANSPORT_READY) {
+    return `${PARKED_SETTLED_TRANSPORT_READY} invalid`
+  }
   if (line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX) && parseParkedSettledApplyWorkerPhase(line) === null) {
     return `${PARKED_SETTLED_APPLY_PHASE_PREFIX}invalid`
   }
@@ -359,6 +369,10 @@ function sanitizeParkedSettledApplyWorkerLine(line: string): string {
 }
 function isParkedSettledWorkerMarker(line: string): boolean {
   return PARKED_SETTLED_WORKER_MARKERS.has(line)
+    || line.startsWith(PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX)
+      && (PARKED_SETTLED_TRANSPORT_SELECTIONS.has(line.slice(PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX.length))
+        || line === `${PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX}invalid`)
+    || line === PARKED_SETTLED_TRANSPORT_READY || line === `${PARKED_SETTLED_TRANSPORT_READY} invalid`
     || line.startsWith(PARKED_SETTLED_CAPTURE_PREFIX)
     && (PARKED_SETTLED_CAPTURE_STATES.has(line.slice(PARKED_SETTLED_CAPTURE_PREFIX.length)) || line === `${PARKED_SETTLED_CAPTURE_PREFIX}invalid`)
     || line.startsWith(PARKED_SETTLED_CAPTURE_DETAIL_PREFIX)
@@ -1616,6 +1630,12 @@ describe("Parked settled Apply arming diagnostic", () => {
   })
 
   it("collects only known capture and release outcomes and replaces arbitrary marker text", () => {
+    expect(sanitizeParkedSettledApplyWorkerLine(`${PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX}private detail`))
+      .toBe(`${PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX}invalid`)
+    expect(sanitizeParkedSettledApplyWorkerLine(`${PARKED_SETTLED_TRANSPORT_READY} private detail`))
+      .toBe(`${PARKED_SETTLED_TRANSPORT_READY} invalid`)
+    expect(isParkedSettledWorkerMarker(PARKED_SETTLED_TRANSPORT_READY)).toBe(true)
+    expect(isParkedSettledWorkerMarker(`${PARKED_SETTLED_TRANSPORT_READY} invalid`)).toBe(true)
     expect(sanitizeParkedSettledApplyWorkerLine(`${PARKED_SETTLED_CAPTURE_PREFIX}headers_unavailable`))
       .toBe(`${PARKED_SETTLED_CAPTURE_PREFIX}headers_unavailable`)
     expect(sanitizeParkedSettledApplyWorkerLine(`${PARKED_SETTLED_CAPTURE_PREFIX}private detail`))
@@ -1639,7 +1659,8 @@ const PARKED_SETTLED_QUEUE_STATES = new Map([
 const PARKED_SETTLED_TASK_STATUSES = new Set(["discovered", "analyzing", "generating_materials", "queued", "filling", "waiting_for_user",
   "waiting_for_authorization", "submitted", "skipped", "failed", "cancelled"])
 const PARKED_SETTLED_TASK_CHECKPOINTS = new Set(["form_filled", "submission_authorized", "browser_active", "submission_request_started",
-  "submission_uncertain", "submission_verified", "submission_blocked", "user_takeover", "turn_stopped_before_submit"])
+  "submission_uncertain", "submission_verified", "submission_blocked", "user_takeover", "turn_stopped_before_submit",
+  "execution_failed", "worker_failed"])
 const PARKED_SETTLED_JOB_STATUSES = new Set(["saved", "applied", "interview", "offer", "rejected"])
 const PARKED_SETTLED_JOB_STATES = new Set(["draft", "ready_to_apply", "queued", "submitting", "submitted"])
 const PARKED_SETTLED_APPROVAL_STATES = new Set(["pending", "approved", "consumed", "rejected", "expired"])
@@ -1665,7 +1686,8 @@ type ParkedSettledSyntheticReadback = Readonly<{
 type ParkedSettledSyntheticDiagnostic = Readonly<{
   queueResumeReturned: boolean
   markers: Readonly<{ receiverArmed: boolean; workerArmed: boolean; receiverAccepted: boolean; captureBound: boolean;
-    captureStatus: string; captureDetail: string; releaseOutcome: string; startAcknowledged: boolean; receiptObserving: boolean }>
+    transportSelection: string; transportReady: string; captureStatus: string; captureDetail: string; releaseOutcome: string;
+    startAcknowledged: boolean; receiptObserving: boolean }>
   dispatch: Readonly<{ publication: string; attempts: string; error: string }>
   queueJob: string
   lifecycle: Readonly<{
@@ -1860,6 +1882,7 @@ function projectParkedSettledSyntheticDiagnostic(input: Readonly<{
     const state = matches[0]!.slice(prefix.length)
     return allowed.has(state) ? state : "invalid"
   }
+  const transportReady = markerState(input.workerLines, PARKED_SETTLED_TRANSPORT_READY, new Set([""]))
   let publication = "unavailable", attempts = "unavailable", error = "unavailable", queueJob = "unavailable"
   const readback = input.readback
   if (readback) {
@@ -1894,6 +1917,8 @@ function projectParkedSettledSyntheticDiagnostic(input: Readonly<{
       workerArmed: has(input.workerLines, "PARKED_SETTLED_APPLY_ARMED"),
       receiverAccepted: has(input.receiverLines, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
       captureBound: has(input.workerLines, "REVIEWED_MULTIPART_CAPTURE bound"),
+      transportSelection: markerState(input.workerLines, PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX, PARKED_SETTLED_TRANSPORT_SELECTIONS),
+      transportReady: transportReady === "" ? "observed" : transportReady,
       captureStatus: markerState(input.workerLines, PARKED_SETTLED_CAPTURE_PREFIX, PARKED_SETTLED_CAPTURE_STATES),
       captureDetail: markerState(input.workerLines, PARKED_SETTLED_CAPTURE_DETAIL_PREFIX, PARKED_SETTLED_CAPTURE_DETAIL_STATES),
       releaseOutcome: markerState(input.workerLines, PARKED_SETTLED_RELEASE_PREFIX, PARKED_SETTLED_RELEASE_STATES),
@@ -2047,6 +2072,7 @@ describe("Parked settled synthetic request diagnostic", () => {
       readback: readback(database, "active") })
     expect(projected).toEqual({ queueResumeReturned: true, markers: { receiverArmed: true, workerArmed: true,
       receiverAccepted: true, captureBound: true, captureStatus: "bound", releaseOutcome: "start_acknowledged",
+      transportSelection: "not_observed", transportReady: "not_observed",
       captureDetail: "bound", startAcknowledged: true, receiptObserving: true },
       dispatch: { publication: "published", attempts: "positive", error: "terminal:attempt_already_claimed_or_terminal" },
       queueJob: "active", lifecycle: {
@@ -2120,6 +2146,41 @@ describe("Parked settled synthetic request diagnostic", () => {
         events: { queued: "unavailable", started: "unavailable", settled: "unavailable", observed: "unavailable", executionPair: "unavailable" },
         settledResume: "unavailable" } })
     expect(JSON.stringify(projected)).not.toContain("private")
+  })
+
+  it("keeps only repository-owned failure checkpoints and hides dynamic values", () => {
+    const projectCheckpoint = (checkpoint: string) => projectParkedSettledSyntheticDiagnostic({ scope,
+      queueResumeReturned: true, receiverLines: [], workerLines: [], readback: readback(emptyDatabase({
+        applicationTask: available([{ id: scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId,
+          sessionId: scope.sessionId, fillTurnId: scope.fillTurnId, fillTurnSessionId: scope.sessionId,
+          fillTurnUserId: scope.userId, workerTaskId: scope.workerTaskId, status: "failed", checkpoint }]),
+      }), "absent") })
+    expect(projectCheckpoint("execution_failed").lifecycle.applicationTask.checkpoint).toBe("execution_failed")
+    expect(projectCheckpoint("worker_failed").lifecycle.applicationTask.checkpoint).toBe("worker_failed")
+    const unknown = projectCheckpoint("private provider detail")
+    expect(unknown.lifecycle.applicationTask.checkpoint).toBe("other")
+    expect(JSON.stringify(unknown)).not.toContain("private provider detail")
+  })
+
+  it("reports only bounded transport markers without inferring their scope", () => {
+    const project = (workerLines: string[], database = emptyDatabase()) => projectParkedSettledSyntheticDiagnostic({ scope,
+      queueResumeReturned: true, receiverLines: [], workerLines: workerLines.map(sanitizeParkedSettledApplyWorkerLine)
+        .filter(isParkedSettledWorkerMarker), readback: readback(database, null) })
+    expect(project([]).markers).toMatchObject({ transportSelection: "not_observed", transportReady: "not_observed" })
+    expect(project([`${PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX}selected`, PARKED_SETTLED_TRANSPORT_READY]).markers)
+      .toMatchObject({ transportSelection: "selected", transportReady: "observed" })
+    expect(project([`${PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX}selected`, `${PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX}selected`,
+      PARKED_SETTLED_TRANSPORT_READY, PARKED_SETTLED_TRANSPORT_READY]).markers)
+      .toMatchObject({ transportSelection: "ambiguous", transportReady: "ambiguous" })
+    const unknown = project([`${PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX}private detail`, `${PARKED_SETTLED_TRANSPORT_READY} private detail`])
+    expect(unknown.markers).toMatchObject({ transportSelection: "invalid", transportReady: "invalid" })
+    expect(JSON.stringify(unknown)).not.toContain("private detail")
+    const wrongScope = project([`${PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX}scope_mismatch`], emptyDatabase({
+      applicationTask: available([{ id: scope.applicationTaskId, userId: "private-other-owner" }]),
+    }))
+    expect(wrongScope.markers.transportSelection).toBe("scope_mismatch")
+    expect(wrongScope.lifecycle.applicationTask).toMatchObject({ status: "mismatch", checkpoint: "mismatch", workerTaskIdMatches: null })
+    expect(JSON.stringify(wrongScope)).not.toContain("private-other-owner")
   })
 
   it("retains only fixed capture and release outcomes and marks duplicate observations ambiguous", () => {
