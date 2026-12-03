@@ -200,6 +200,41 @@ describe('AgentSupervisorPlanView', () => {
     expect(historical).toContain('Loading selected job progress…')
   })
 
+  it('reads the active batch once after an exact owned Turn replay and rejects conflicting bindings', () => {
+    const olderBatch = { ...turn('turn-old'), selectedJobBatchPreparation: true as const }
+    const activeBatch = { ...turn('turn-current'), status: 'in_progress', selectedJobBatchPreparation: true as const }
+    const projection = { activeTurnId: activeBatch.id, activeTurn: {
+      id: activeBatch.id, sessionId: activeBatch.sessionId, status: activeBatch.status,
+      revision: activeBatch.revision, selectedJobBatchPreparation: true,
+    } }
+    const batchUrl = '/api/agent/sessions/session-1/selected-job-batches/turn-current'
+    api.responses.set(batchUrl, { data: {
+      sessionId: 'session-1', turnId: 'turn-current',
+      source: { sessionId: 'session-1', sourceTurnId: 'source-turn', rootTaskId: 'source-root', graphItemId: 'source-item', graphRevision: 1 },
+      graph: { itemId: 'graph-current', rootTaskId: 'root-current', revision: 2 }, status: 'pending',
+      jobs: [{ slotId: 'slot-current', jobId: 'job-current', company: 'Current batch fixture', role: 'Analyst', status: 'pending',
+        writer: { status: 'pending' }, reviewer: { status: 'pending' } }],
+    }, loading: false, error: null, refetch: () => undefined })
+    const batchReads = () => api.calls.filter(call => call.enabled && call.url.includes('/selected-job-batches/'))
+
+    const current = renderToStaticMarkup(view(undefined, undefined, items, tasks, [olderBatch, activeBatch, { ...activeBatch }], projection))
+    expect(current).toContain('CURRENT_PLAN_MARKER')
+    expect(current).toContain('Current batch fixture · Analyst')
+    expect(batchReads()).toEqual([{ url: batchUrl, enabled: true }])
+
+    const foreign = { ...activeBatch, sessionId: 'other-session' }
+    for (const [rows, activeProjection] of [
+      [[olderBatch, activeBatch, { ...activeBatch, revision: activeBatch.revision + 1 }], projection],
+      [[olderBatch, foreign], { ...projection, activeTurn: { ...projection.activeTurn, sessionId: foreign.sessionId } }],
+    ] as const) {
+      api.calls = []
+      const unavailable = renderToStaticMarkup(view(undefined, undefined, items, tasks, [...rows], activeProjection))
+      expect(unavailable).toContain('CURRENT_PLAN_MARKER')
+      expect(unavailable).not.toContain('Current batch fixture · Analyst')
+      expect(batchReads()).toEqual([])
+    }
+  })
+
   it('suppresses stale session, Turn, graph, or revision responses instead of showing another plan', () => {
     const url = buildTaskGraphTaskLookupUrl('session-1', items, 'turn-old')!
     const identity = selectedTaskGraphIdentity(items, 'session-1', 'turn-old')!

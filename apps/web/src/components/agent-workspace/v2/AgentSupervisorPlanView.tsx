@@ -60,7 +60,7 @@ export function AgentSupervisorPlanView({
   const selection = resolveTaskGraphPlanInspectionSelection({ sessionId, selectedNodeId, selectedNode, turns: inspectionTurns, tasks, items })
   const turnId = selection.kind === 'selected' ? selection.turnId : null
   const historyLookup = useMemo(() => turnId ? readTaskGraphLookup(latestTaskGraphItem(items, sessionId, turnId)) : null, [items, sessionId, turnId])
-  const currentBatch = resolveCurrentSelectedJobBatchTurn(turns, sessionId, activeTurnProjection)
+  const currentBatch = resolveCurrentSelectedJobBatchTurn(inspectionTurns, sessionId, activeTurnProjection)
   const planIdentity = turnId ? historyLookup?.identity : currentPlan?.lookup?.identity
   const selectionIdentity = JSON.stringify([sessionId, selection.kind, selectedNodeId ?? null, turnId ?? currentPlan?.turnId ?? null,
     planIdentity?.graphItemId ?? null, planIdentity?.rootTaskId ?? null, planIdentity?.revision ?? null])
