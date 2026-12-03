@@ -22,16 +22,24 @@ describe("protected Analyst continuation inputs", () => {
   it("derives the final item only from the completed Root result and its unique exact Turn receipt", () => {
     const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root" }
     const rootResult = { status: "completed", finalItemId: "final-item" }
-    const receipt = { id: "terminal-event", type: "turn.completed", itemId: "final-item", actor: "orchestrator",
-      payload: { turnId: "turn", taskId: "root", finalItemId: "final-item" } }
+    const receipt = { id: "terminal-event", sessionId: "session", turnId: "turn", taskId: "root",
+      type: "turn.completed", itemId: "final-item", actor: "orchestrator",
+      payload: { turnId: "turn", taskId: "root", finalItemId: "final-item", usage: { inputTokens: 2, outputTokens: 1, estimatedCostUsd: 0 } } }
     expect(resolveRepairContinuationFinalItemId(rootResult, [receipt], scope, "terminal-event")).toBe("final-item")
+    expect(resolveRepairContinuationFinalItemId(rootResult, [receipt], scope, null)).toBe("final-item")
+    expect(resolveRepairContinuationFinalItemId(rootResult, [receipt], scope, undefined)).toBe("final-item")
     expect(resolveRepairContinuationFinalItemId(rootResult, [receipt], { ...scope, finalItemId: "final-item" }, "terminal-event")).toBe("final-item")
     expect(() => resolveRepairContinuationFinalItemId(rootResult, [receipt, receipt], scope, "terminal-event")).toThrow()
     expect(() => resolveRepairContinuationFinalItemId({ ...rootResult, finalItemId: "other-item" }, [receipt], scope, "terminal-event")).toThrow()
     expect(() => resolveRepairContinuationFinalItemId({ ...rootResult, status: "failed" }, [receipt], scope, "terminal-event")).toThrow()
     expect(() => resolveRepairContinuationFinalItemId(rootResult, [{ ...receipt, actor: "user" }], scope, "terminal-event")).toThrow()
+    expect(() => resolveRepairContinuationFinalItemId(rootResult, [{ ...receipt, sessionId: "foreign-session" }], scope, null)).toThrow()
+    expect(() => resolveRepairContinuationFinalItemId(rootResult, [{ ...receipt, turnId: "foreign-turn" }], scope, null)).toThrow()
+    expect(() => resolveRepairContinuationFinalItemId(rootResult, [{ ...receipt, taskId: "foreign-root" }], scope, null)).toThrow()
     expect(() => resolveRepairContinuationFinalItemId(rootResult, [{ ...receipt, payload: { ...receipt.payload, taskId: "foreign-root" } }], scope, "terminal-event")).toThrow()
     expect(() => resolveRepairContinuationFinalItemId(rootResult, [receipt], scope, "other-event")).toThrow()
+    expect(() => resolveRepairContinuationFinalItemId(rootResult, [receipt], scope, "")).toThrow()
+    expect(() => resolveRepairContinuationFinalItemId(rootResult, [{ ...receipt, id: "" }], scope, null)).toThrow()
     expect(() => resolveRepairContinuationFinalItemId(rootResult, [receipt], { ...scope, finalItemId: "other-item" }, "terminal-event")).toThrow()
   })
 
