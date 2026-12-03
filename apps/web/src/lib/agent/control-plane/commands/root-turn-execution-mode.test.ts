@@ -18,13 +18,13 @@ const verifiedShortlistSelection: VerifiedShortlistSelectionBinding = {
 
 describe("rootTurnExecutionData", () => {
   it("pins only an admitted user single-Job preparation without other intent or requirements", () => {
-    expect(rootTurnExecutionData(user, { ...rootInput, selectedJobPreparation })).toEqual({
+    expect(rootTurnExecutionData(user, { ...rootInput, selectedJobPreparation, pinValidatedSingleJob: true })).toEqual({
       executionMode: "canonical_task_graph",
       input: { ...rootInput, clientMessageId: user.clientMessageId, selectedJobPreparation },
     })
-    expect(rootTurnExecutionData({ ...user, source: "automation" }, { ...rootInput, selectedJobPreparation }))
+    expect(rootTurnExecutionData({ ...user, source: "automation" }, { ...rootInput, selectedJobPreparation, pinValidatedSingleJob: true }))
       .not.toHaveProperty("executionMode")
-    expect(rootTurnExecutionData(user, { ...rootInput, selectedJobPreparation, retryBudgetSnapshotPresent: true }))
+    expect(rootTurnExecutionData(user, { ...rootInput, selectedJobPreparation }))
       .not.toHaveProperty("executionMode")
   })
 
@@ -41,7 +41,13 @@ describe("rootTurnExecutionData", () => {
     { verificationRequirements: null },
   ])("preserves other selected-job input shapes without granting the single-job mode", mixed => {
     const value = { ...rootInput, selectedJobPreparation, ...mixed }
-    expect(rootTurnExecutionData(user, value)).toEqual({ input: { ...value, clientMessageId: user.clientMessageId } })
+    expect(rootTurnExecutionData(user, { ...value, pinValidatedSingleJob: true }))
+      .toEqual({ input: { ...value, clientMessageId: user.clientMessageId } })
+  })
+
+  it.each([{ jobId: "" }, { jobId: " job_1" }, { jobId: "job_1", extra: true }])("does not pin a malformed selected Job even when requested", selectedJobPreparation => {
+    expect(rootTurnExecutionData(user, { ...rootInput, selectedJobPreparation, pinValidatedSingleJob: true }))
+      .not.toHaveProperty("executionMode")
   })
 
   it("keeps the verified shortlist binding on the canonical batch", () => {

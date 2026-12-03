@@ -1,8 +1,6 @@
 import { randomUUID } from "node:crypto"
-
 import { Prisma } from "@prisma/client"
 import type { InputContentPart, TurnSource, VerifiedShortlistSelectionBinding } from "@jobcopilot/agent-protocol"
-
 import { appendAgentEventWithOutboxInTransaction } from "../../session/fact-store"
 import { readRootOutputTokenBudgetSnapshot } from "../root-output-token-budget"
 import { activeTurnChanged, sessionNotFound } from "./errors"
@@ -46,6 +44,8 @@ export interface AcceptedCommandFacts {
 export interface RootTurnCreationOptions {
   /** Retries pass the predecessor's persisted snapshot instead of rereading configuration. */
   budgetSnapshot?: Prisma.InputJsonValue
+  /** Only the authenticated selected-Job message admission requests this pin. */
+  pinValidatedSingleJob?: boolean
 }
 
 function json(value: unknown): Prisma.InputJsonValue {
@@ -103,7 +103,7 @@ export async function createRootTurn(
   const goal = explicitGoal ?? (content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim() || "Process the provided content")
   const { input, ...mode } = rootTurnExecutionData(command, {
     goal, content, selectedJobPreparation, intent, verificationRequirements, verifiedShortlistSelection,
-    retryBudgetSnapshotPresent: options.budgetSnapshot !== undefined,
+    pinValidatedSingleJob: options.pinValidatedSingleJob === true,
   })
   const turn = await tx.agentTurn.create({
     data: {
