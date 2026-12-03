@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import type { HarnessModelRequest, ModelAdapter, ModelStreamEvent } from "@jobcopilot/agent-model"
 
 import { executionOwnerFence } from "../execution-owner.js"
+import { bindModelUsageSettingsVersion } from "../model-usage-settings-version.js"
 import type { TurnExecutionStore } from "../turns/turn-execution-types.js"
 import type { SubagentLease } from "./types.js"
 import type { TreeBudgetReservationStore } from "./tree-budget-types.js"
@@ -173,6 +174,9 @@ describe("native verification dispatch classification", () => {
       appendEvent: async input => { persistedEvents.push(input); return { id: input.id } },
       recordFinalResponse: async input => { persistedResponses.push(input.response) },
     }
+    bindModelUsageSettingsVersion(adapter, {
+      settingsVersion: "739",
+    })
     const authorizeUsage = vi.fn(async () => ({ outputReservationRequired: false, maxOutputTokens: null, settle: async () => undefined, settleUnknown: async () => undefined }))
     const result = await dispatchNativeVerificationTask({
       ...base.input,
@@ -202,7 +206,8 @@ describe("native verification dispatch classification", () => {
     expect(systemText).not.toContain(originalReferenceId)
     expect(reservationCount).toBe(1)
     expect(settlementCount).toBe(1)
-    expect(authorizeUsage).toHaveBeenCalledTimes(1)
+    expect(authorizeUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ modelSettingsVersion: "739" }))
+    expect(requests[0]).not.toHaveProperty("modelSettingsVersion")
     expect(JSON.stringify(result)).not.toContain(answer)
     expect(JSON.stringify(result)).not.toContain(originalTaskText)
     expect(JSON.stringify(result)).not.toContain(originalReferenceId)
@@ -211,6 +216,7 @@ describe("native verification dispatch classification", () => {
     expect(persistedItems.length).toBeGreaterThan(0)
     expect(persistedEvents.length).toBeGreaterThan(0)
     expect(persisted).toContain("private_output_captured")
+    expect(persisted).not.toContain("modelSettingsVersion")
     expect(persisted).not.toContain(answer)
     expect(persisted).not.toContain(originalTaskText)
     expect(persisted).not.toContain(originalReferenceId)

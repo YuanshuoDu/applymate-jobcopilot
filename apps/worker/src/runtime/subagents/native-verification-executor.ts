@@ -1,6 +1,7 @@
 import { MODEL_SCHEMA_VERSION, type ModelAdapter, type ModelResponse } from "@jobcopilot/agent-model"
 import type { JsonValue, ContextBlock, StepContextSnapshot } from "../context/step-context-builder.js"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
+import { inheritModelUsageSettingsVersion } from "../model-usage-settings-version.js"
 import type { TurnBudgetLimits } from "../budget.js"
 import { runTurnExecutionLoop } from "../turns/turn-execution-loop.js"
 import type { TurnExecutionContextBuilder, TurnExecutionStore } from "../turns/turn-execution-types.js"
@@ -102,7 +103,7 @@ function privateOutputAdapter(adapter: ModelAdapter, capture: (value: string | n
     if (unsafe || finishReason !== "stop" || typeof text !== "string" || Buffer.byteLength(text, "utf8") > MAX_CAPTURE_BYTES) { capture(null); return }
     capture(adapter.profile.nativeTools ? text : fallbackReportText(text))
   }
-  return {
+  return inheritModelUsageSettingsVersion(adapter, {
     ...adapter,
     ...(adapter.complete ? {
       async complete(request) {
@@ -126,7 +127,7 @@ function privateOutputAdapter(adapter: ModelAdapter, capture: (value: string | n
       yield { type: "text_delta", text: receipt }
       if (finishReason) yield { type: "completed", finishReason }
     },
-  }
+  })
 }
 
 function contextBuilder(lease: SubagentLease, owner: ExecutionOwnerFence, packet: NativeVerificationPacket, adapter: ModelAdapter): TurnExecutionContextBuilder {
