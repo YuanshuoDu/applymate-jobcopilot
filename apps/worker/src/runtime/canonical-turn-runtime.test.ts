@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, schemaVersion } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, REVIEWED_APPLICATION_REVIEW_INTENT, schemaVersion } from "@jobcopilot/agent-protocol"
 import { Type } from "@sinclair/typebox"
 
 vi.mock("ioredis", () => ({ Redis: vi.fn().mockImplementation(() => ({ disconnect: vi.fn() })) }))
@@ -44,6 +44,7 @@ afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks() })
 
 import { canonicalJson, redactSensitiveValue } from "@jobcopilot/shared"
 import * as canonicalTurnContextBuilderModule from "./canonical-turn-context-builder.js"
+import * as reviewedApplicationReviewTurn from "./canonical-reviewed-application-review-turn.js"
 import type { HarnessModelRequest, ModelAdapter, ModelStreamEvent } from "@jobcopilot/agent-model"
 import { createHarnessModelRuntime, type HarnessFetch } from "./harness-model.js"
 import type pg from "pg"
@@ -887,6 +888,55 @@ async function routeCanonicalRootMutation(toolName: "agent.spawn" | "spawn_subag
 }
 
 describe("createCanonicalTurnRuntime", () => {
+  it("dispatches a persisted owned review request before any optional model, fill or graph tool setup", async () => {
+    const intent = { ...REVIEWED_APPLICATION_REVIEW_INTENT, sourceTurnId: "review-source", jobId: "review-job" }
+    const input = {
+      goal: "Review these application materials", content: [{ type: "text", text: "Review these materials" }],
+      clientMessageId: "review-command", intent,
+    }
+    const query = vi.fn(async (sql: string, _values?: readonly unknown[]) => {
+      if (sql.includes('FROM "agent_turns"') && sql.includes('"executionMode"')) return { rows: [{
+        id: lease.turnId, userId: lease.userId, sessionId: lease.sessionId, source: "user", executionMode: "canonical_task_graph",
+        input, rootTaskId: "root-1", contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {},
+      }] }
+      if (sql.includes('FROM "agent_inputs" AS accepted')) return { rows: [{ id: "review-input" }] }
+      if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: lease.sessionId }] }
+      if (sql === "BEGIN" || sql === "COMMIT" || sql.includes("set_config")) return { rows: [] }
+      throw new Error("unexpected query before review dispatch")
+    })
+    const connect = vi.fn(async () => ({ query, release: vi.fn() }))
+    const roots = rootStore(), optionalSetup = vi.fn(() => { throw new Error("generic setup reached for a review Turn") })
+    const graph = { appendAndSchedule: vi.fn(), readCurrent: vi.fn() }
+    const waitId = "reviewed-application-review:turn-1"
+    const run = vi.spyOn(reviewedApplicationReviewTurn, "runCanonicalReviewedApplicationReviewTurn").mockResolvedValueOnce({
+      status: "waiting_for_approval", waitId, stepCount: 0, toolCallCount: 0,
+    })
+    try {
+      const runtime = await createCanonicalTurnRuntime({ connect } as unknown as pg.Pool, {
+        workerId: lease.ownerId, now: () => lease.leaseStartedAt, rootTaskStore: roots,
+        productionFlags: resolveProductionAgentFlags({
+          ENABLE_AGENT_TASK_GRAPH_PLANNING: "1", ENABLE_AGENT_CHILD_EXECUTION: "1", ENABLE_AGENT_WAIT_RESOLVER: "1",
+        }),
+        taskGraphCommandPort: graph, toolRuntimeFactory: optionalSetup, modelRuntimeFactory: optionalSetup,
+        selectedJobPreparationLoader: optionalSetup, applicationFillPreparationLoader: optionalSetup,
+      })
+      await expect(runtime.execute({ lease, signal: new AbortController().signal })).resolves.toMatchObject({ status: "waiting_for_approval", waitId })
+      expect(connect).toHaveBeenCalledOnce()
+      expect(query).toHaveBeenCalledWith(expect.stringContaining('FROM "agent_inputs" AS accepted'), [
+        lease.turnId, lease.sessionId, lease.userId, input.clientMessageId, JSON.stringify(input.content),
+        "reviewed-application-review:terminal:turn-1", waitId, intent.jobId,
+      ])
+      expect(roots.ensure).toHaveBeenCalledWith(expect.objectContaining({ lease, allowedActions: [] }))
+      expect(run).toHaveBeenCalledWith(expect.objectContaining({ lease, rootTaskId: "root-1", intent, rootInputId: "review-input" }))
+      expect(roots.finish).toHaveBeenCalledWith(expect.objectContaining({
+        rootTaskId: "root-1", lease, result: { status: "waiting_for_approval", waitId, stepCount: 0, toolCallCount: 0 },
+      }))
+      expect(optionalSetup).not.toHaveBeenCalled()
+      expect(graph.appendAndSchedule).not.toHaveBeenCalled()
+      expect(graph.readCurrent).not.toHaveBeenCalled()
+    } finally { run.mockRestore() }
+  })
+
   it("rejects malformed scheduled automation context before registering planner tools or creating children", async () => {
     const roots = rootStore()
     const toolRuntimeFactory = vi.fn(() => { throw new Error("tool_runtime_registered_before_validation") })
@@ -972,7 +1022,9 @@ describe("createCanonicalTurnRuntime", () => {
   })
 
   it("keeps ordinary Turns on the existing model path when no selected-job intent is present", async () => {
+    const stateLoader = vi.fn(async () => state())
     const fixture = setup({
+      stateLoader,
       selectedJobPreparationLoader: async () => undefined,
       taskGraphCommandPort: {
         appendAndSchedule: vi.fn(async () => ({ status: "accepted", revision: 1, nodes: [], readyTaskIds: [] })),
@@ -983,6 +1035,7 @@ describe("createCanonicalTurnRuntime", () => {
     await expect((await fixture.runtime).execute({ lease, signal: new AbortController().signal })).resolves.toMatchObject({ status: "completed" })
     expect(fixture.getModelCalls()).toBe(2)
     expect(fixture.tool.execute).toHaveBeenCalledOnce()
+    expect(stateLoader).toHaveBeenCalledOnce()
   })
 
   it("reloads compacted context before the first request without consuming waits twice", async () => {
