@@ -94,11 +94,11 @@ describe('useSupervisorHistoryPagination', () => {
 
   it.each(['turns', 'tasks'] as const)('rejects replay-only terminal pages and retries with same-time rows for %s', async collection => {
     const makeRow = (id: string) => collection === 'turns' ? turn(id) : task(id)
-    const boundary = makeRow(`${collection}-m`), replay = makeRow(`${collection}-a`), fresh = makeRow(`${collection}-z`)
+    const boundary = makeRow(`${collection}-m`), replay = makeRow(`${collection}-a`), unknownBehind = makeRow(`${collection}-b`), fresh = makeRow(`${collection}-z`)
     const staleBoundary = { ...boundary, goal: 'stale duplicate' }
     const get = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(returnedPage(collection, [replay], null))
-      .mockResolvedValueOnce(returnedPage(collection, [staleBoundary, fresh], null))
+      .mockResolvedValueOnce(returnedPage(collection, [unknownBehind, staleBoundary, fresh], null))
     vi.stubGlobal('fetch', get)
     const history = mountHistory(collection, boundary)
     await history.render()
