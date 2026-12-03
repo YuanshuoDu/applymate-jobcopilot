@@ -99,6 +99,7 @@ const WAIT_CALL_ID = "p3-resume-wait"
 const DISCOVERY_RESTART_WAIT_CALL_ID = "p3-process-restart-discovery-wait-call"
 const DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID = "p3-process-restart-discovery-analyst-plan"
 const DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID = "p3-process-restart-discovery-analyst-wait"
+const OBJECTIVE_LOCATION_ANALYST_WAIT_CALL_ID = "objective-location-wait-analyst"
 const ARCHIVED_WAIT_CALL_ID = "p3-process-archived-wait-call"
 const ARCHIVED_WAIT_TAIL_CALL_ID = "p3-process-archived-wait-unexecuted-tail"
 const ARCHIVED_WAIT_FRESH_LIST_CALL_ID = "p3-process-archived-wait-fresh-list"
@@ -106,6 +107,7 @@ const ARCHIVED_WAIT_IDEMPOTENCY_KEY = "p3-process-archived-wait"
 const OBJECTIVE_TAILOR_DIAGNOSTIC_CALL_PREFIX = "p3-1327-objective-tailor:"
 const DISCOVERY_RESTART_DIAGNOSTIC_CALL_IDS = new Set([
   DISCOVERY_RESTART_WAIT_CALL_ID, DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID,
+  OBJECTIVE_LOCATION_ANALYST_WAIT_CALL_ID,
 ])
 const FOLLOW_UP_PLAN_CALL_ID = "p3-resume-follow-up-plan"
 const FOLLOW_UP_WAIT_CALL_ID = "p3-resume-follow-up-wait"
@@ -1084,6 +1086,7 @@ const ERROR_DIAGNOSTIC_CODES = new Set([
   "task_graph_schedule_failed", "task_graph_dispatch_conflict", "task_graph_dependency_blocked",
   "task_graph_dependency_task_missing", "task_graph_child_wait_state_failed", "revision_mismatch",
   "task_graph_revision_mismatch", "task_graph_verification_failed", "task_graph_verification_unverified",
+  "task_graph_verification_report_invalid", "task_graph_analyst_location_binding_invalid",
   "revision_limit", "idempotency_conflict", "objective_tailor_root_only", "objective_tailor_unavailable",
   "objective_tailor_input_invalid", "objective_tailor_failed", "objective_tailor_source_material_stale",
   "objective_tailor_candidate_stale", "objective_tailor_not_eligible", "objective_tailor_pair_invalid",
@@ -22075,7 +22078,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               } else if (stage === 4 || renewMissingIssuance && stage === 5) {
                 const taskIds = planTaskIds(request, analystPlanCall, 1)
                 analystTaskId = taskIds[0]!
-                yield { type: "tool_call_completed", callId: "objective-location-wait-analyst", name: "agent.wait", arguments: {
+                yield { type: "tool_call_completed", callId: OBJECTIVE_LOCATION_ANALYST_WAIT_CALL_ID, name: "agent.wait", arguments: {
                   idempotencyKey: analystWaitKey, taskIds, mode: "all", timeoutMs: 20_000,
                 } }
               } else {
@@ -22371,8 +22374,16 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const { drainAgentWakeups } = await import("../wakeup/consumer.js")
       await drainAgentWakeups(database)
     }
-    const requiredCalls = renewMissingIssuance ? [questionCall, renewalQuestionCall, scoutPlanCall] : [questionCall, scoutPlanCall]
-    await waitForTurnStatus(database, value.turnId, expectedTurnStatus, 50_000, analystPlanCall, requiredCalls)
+    const diagnosticCalls = [OBJECTIVE_LOCATION_ANALYST_WAIT_CALL_ID, questionCall, scoutPlanCall]
+    if (renewMissingIssuance) diagnosticCalls.push(renewalQuestionCall)
+    try {
+      await waitForTurnStatus(database, value.turnId, expectedTurnStatus, 50_000, analystPlanCall, diagnosticCalls)
+    } catch (error) {
+      const analystWait = await cohortRepairFailureDiagnostics(database, value.turnId, [OBJECTIVE_LOCATION_ANALYST_WAIT_CALL_ID])
+      throw new Error("Objective location terminal witness: " + JSON.stringify({
+        failure: waitForTurnStatusFailureDiagnostic(error), analystWait,
+      }))
+    }
     await bootstrap.close()
     bootstrap = undefined
     if (!findingRead) throw await phaseFailure("analyst_read")
@@ -22561,11 +22572,73 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           JOIN "agent_steps" AS step ON step."taskId" = task."id" AND step."sessionId" = task."sessionId" AND step."turnId" = task."turnId"
           WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3`, [analystTaskId, value.sessionId, value.turnId, value.userId])
         expect(storedAnalystContext.rows.length).toBeGreaterThan(0)
-        const publicOutput = JSON.stringify([events.rows.filter(event => !privacy.isPrivateV2EventType(event.type)), items.rows, final])
-        const durableChildContext = JSON.stringify(storedAnalystContext.rows)
         const privateFields = ["objectiveScopeDigest", "issuanceEventId", OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT,
           "agent.plan.objective_location_question", binding.answer.objectiveScopeDigest, binding.scout.reportDigest,
           ...privateEvents.map(event => event.id)]
+        const issuance = issuanceEvents[0]!
+        const stepId = binding.answer.askStepId
+        const stepKey = `turn:${value.turnId}:event:step-completed:${stepId}`
+        const stepCloses = events.rows.filter(event => event.idempotencyKey === stepKey)
+        const stepClose = stepCloses[0]
+        const closePayload = record(stepClose?.payload)
+        if (issuance.taskId !== rootTaskId || issuance.itemId !== null || issuance.actor !== "orchestrator"
+          || issuance.idempotencyKey !== `turn:${value.turnId}:event:objective-location-question:${question.waitId}`
+          || record(issuance.payload)?.stepId !== stepId || stepCloses.length !== 1 || !stepClose
+          || stepClose.type !== "step.completed" || stepClose.actor !== "orchestrator" || stepClose.itemId !== null
+          || stepClose.taskId !== rootTaskId || stepClose.correlationId !== stepId || stepClose.causationId !== issuance.id
+          || closePayload?.stepId !== stepId || closePayload.taskId !== rootTaskId || closePayload.status !== "waiting_for_user"
+          || BigInt(stepClose.sequence) <= BigInt(issuance.sequence)) throw new Error("Objective location SSE source lineage invalid")
+
+        // Replay the exact persisted question close and final boundary through the public stream.
+        // Every private receipt under test precedes the final boundary and must be omitted.
+        const terminal = events.rows.filter(event => event.taskId === rootTaskId
+          && event.type === (expectedTurnStatus === "completed" ? "turn.completed" : "final.rejected")).at(-1)
+        if (!terminal || [stepClose, ...privateEvents].some(event => BigInt(event.sequence) >= BigInt(terminal.sequence))) {
+          throw new Error("Objective location SSE replay boundary invalid")
+        }
+        const streamPath = "@/lib/agent/session/v2-event-stream"
+        const identityPath = "@/lib/agent/session/public-tool-identity"
+        const { createV2EventStream } = await import(streamPath) as {
+          createV2EventStream(db: unknown, options: { sessionId: string; afterSequence: bigint; signal: AbortSignal;
+            redisFactory: () => null; eventRedisFactory: () => null }): ReadableStream<Uint8Array>
+        }
+        const { publicAgentEventId } = await import(identityPath) as { publicAgentEventId(sessionId: string, rawId: string): string }
+        const publicCause = publicAgentEventId(value.sessionId, issuance.id)
+        const replayRows = events.rows.filter(event => event === stepClose || event === terminal || privateEvents.includes(event))
+          .map(event => ({ ...event, sessionId: value.sessionId, turnId: value.turnId, sequence: BigInt(event.sequence) }))
+        const replay = new AbortController()
+        const stream = createV2EventStream({
+          agentEvent: { async findMany(query: { where: { sessionId: string; sequence: { gt: bigint } }; take: number }) {
+            return query.where.sessionId === value.sessionId
+              ? replayRows.filter(row => row.sequence > query.where.sequence.gt).slice(0, query.take) : []
+          } },
+        }, { sessionId: value.sessionId, afterSequence: 0n, signal: AbortSignal.any([replay.signal, AbortSignal.timeout(5_000)]),
+          redisFactory: () => null, eventRedisFactory: () => null })
+        const reader = stream.getReader()
+        const decoder = new TextDecoder()
+        try {
+          for (const event of [stepClose, terminal]) {
+            const frame = await reader.read()
+            if (frame.done) throw new Error("Objective location SSE did not reach the replay boundary")
+            const text = decoder.decode(frame.value)
+            const prefix = `event: ${event.type}\nid: ${event.sequence}\ndata: `
+            expect(text.startsWith(prefix), "Objective location SSE replay order invalid").toBe(true)
+            expect(privateFields.every(field => !text.includes(field)), "Objective location SSE contained private proof").toBe(true)
+            if (event === stepClose) {
+              const envelope = diagnosticJsonRecord(text.slice(prefix.length))
+              expect(envelope?.causationId === publicCause && envelope.causationId !== issuance.id).toBe(true)
+            }
+          }
+        } finally {
+          replay.abort()
+          reader.releaseLock()
+        }
+
+        // Keep the raw storage scan except for the precise causal reference proved above.
+        const eventScan = events.rows.filter(event => !privacy.isPrivateV2EventType(event.type))
+          .map(event => event === stepClose ? { ...event, causationId: publicCause } : event)
+        const publicOutput = JSON.stringify([eventScan, items.rows, final])
+        const durableChildContext = JSON.stringify(storedAnalystContext.rows)
         expect(privateFields.every(field => !publicOutput.includes(field) && !durableChildContext.includes(field))).toBe(true)
         expect(privateFields.every(field => analystRequests.every(request => !request.includes(field)))).toBe(true)
         for (const guidance of analystGuidance) {
