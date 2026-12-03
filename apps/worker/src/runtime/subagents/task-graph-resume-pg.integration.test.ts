@@ -23861,9 +23861,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       parentLeaseOwner: value.ownerId, parentAttemptCount: rootLease.attemptCount,
     }
     const proposal = { expectedRevision: 0, nodes: [
-      { key: "scout-a", templateId: "scout", goal: "Find the first group", successCriteria: ["Find candidates"], dependsOn: [] },
-      { key: "scout-b", templateId: "scout", goal: "Find the second group", successCriteria: ["Find candidates"], dependsOn: [] },
-      { key: "analysis", templateId: "analyst", goal: "Analyze both groups", successCriteria: ["Return findings"], dependsOn: ["scout-a", "scout-b"] },
+      { key: "scout-a", templateId: "scout", goal: "Find the first group", successCriteria: ["Find candidates"], dependsOn: [], verification: SCOUT_VERIFICATION },
+      { key: "scout-b", templateId: "scout", goal: "Find the second group", successCriteria: ["Find candidates"], dependsOn: [], verification: SCOUT_VERIFICATION },
+      { key: "analysis", templateId: "analyst", goal: "Analyze both groups", successCriteria: ["Return findings"], dependsOn: ["scout-a", "scout-b"], verification: ANALYST_VERIFICATION },
     ] } as const
     const plan = await createPgTaskGraphCommandPort(pool!).appendAndSchedule({ scope, proposal, templates: TASK_GRAPH_TEMPLATES })
     const taskId = (key: string) => plan.nodes.find(node => node.key === key)?.taskId
