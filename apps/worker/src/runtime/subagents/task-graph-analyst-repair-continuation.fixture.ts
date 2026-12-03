@@ -1,9 +1,14 @@
+import type { Pool } from "pg"
 import type { HarnessModelRequest, ModelAdapter } from "@jobcopilot/agent-model"
+import { formatObjectiveLocationSteerMessage } from "@jobcopilot/agent-protocol"
+import { canonicalJson } from "@jobcopilot/shared"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
+import { parseTaskGraphSnapshot, taskGraphItemId } from "./task-graph-snapshot.js"
 
 export const repairContinuationObjective = "Analyze at least 25 percent of both independently discovered cohorts."
-export const repairContinuationSteer = "Review the same Scout cohorts again and verify the current findings."
+export const repairContinuationLocations = ["dublin"] as const
+export const repairContinuationSteer = formatObjectiveLocationSteerMessage(repairContinuationLocations)
 export const repairContinuationScoutKeys = ["scout-a", "scout-b"] as const
 export const repairContinuationCriterionId = "each-scout"
 const findingCount = { id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } } as const
@@ -25,7 +30,7 @@ export const initialRepairContinuationNodes = [
     successCriteria: ["Return four evidence-bound candidates"], dependsOn: [], verification: scoutVerification })),
   analysis,
 ]
-export const freshRepairContinuationNode = { ...analysis, key: "fresh-analysis", goal: repairContinuationSteer } as const
+export const freshRepairContinuationNode = { ...analysis, key: "fresh-analysis", goal: "Verify findings for both confirmed Dublin Scout cohorts" } as const
 
 export function deltaRepairContinuationNode(originalTaskId: string) {
   return { ...analysis, key: "analysis-repair", goal: "Verify the missing finding in the second Scout group",
@@ -34,8 +39,7 @@ export function deltaRepairContinuationNode(originalTaskId: string) {
 }
 
 export function obsoleteRepairContinuationNode(source: "analysis" | "analysis-repair") {
-  return { ...freshRepairContinuationNode, key: "obsolete-" + source, dependsOn: [source],
-    verification: { ...analystVerification, criteria: [findingCount] } }
+  return { ...freshRepairContinuationNode, key: "obsolete-" + source, dependsOn: [...repairContinuationScoutKeys, source] }
 }
 
 export const repairContinuationProfile = {
@@ -105,4 +109,88 @@ export function createRepairContinuationChildAdapter(
       yield { type: "completed", finishReason: "stop" }
     },
   }
+}
+
+type FinalScope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string; finalItemId: string }>
+type Row = Record<string, unknown>
+
+function sourcePositions(manifest: Row | undefined): unknown[] {
+  return Array.isArray(manifest?.sources) ? manifest.sources.map(source => object(source)?.nodeIndex) : []
+}
+
+/** Uses the Web projections on the actual owner-scoped rows and terminal event from the disposable run. */
+export async function readRepairContinuationFinalFacts(database: Pick<Pool, "connect">, scope: FinalScope) {
+  const { userId, sessionId, turnId, rootTaskId, finalItemId } = scope
+  const client = await database.connect()
+  try {
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    await client.query("SELECT set_config('app.user_id', $1, true)", [userId])
+    const { rows: parents } = await client.query<Row>(
+      `SELECT session."userId", turn."id", turn."sessionId", turn."rootTaskId", turn."status", turn."finalResponse"
+       FROM "agent_sessions" AS session JOIN "agent_turns" AS turn ON turn."sessionId" = session."id" AND turn."userId" = session."userId"
+       WHERE session."id" = $1 AND session."userId" = $2 AND turn."id" = $3 AND turn."rootTaskId" = $4`,
+      [sessionId, userId, turnId, rootTaskId])
+    const turn = parents[0]
+    if (parents.length !== 1 || turn?.status !== "completed" || typeof turn.finalResponse !== "string") {
+      throw new Error("Coverage witness has no completed owned Turn")
+    }
+
+    const { rows: items } = await client.query<Row>(
+      `SELECT "id", "sessionId", "turnId", "taskId", "type", "status", "phase", "revision", "content" FROM "agent_items"
+       WHERE "id" IN ($1, $2) AND "sessionId" = $3 AND "turnId" = $4 AND "taskId" = $5`,
+      [finalItemId, taskGraphItemId(rootTaskId), sessionId, turnId, rootTaskId])
+    const finalItem = items.find(row => row.id === finalItemId && row.type === "agent_message"
+      && row.status === "completed" && row.phase === "final_answer")
+    const graph = items.find(row => row.id === taskGraphItemId(rootTaskId) && row.type === "task_graph")
+    const content = object(finalItem?.content), manifest = object(content?.taskGraphSources)
+    const final = object(JSON.parse(turn.finalResponse) as unknown)
+    if (items.length !== 2 || !finalItem || !graph || typeof graph.revision !== "number" || !manifest
+      || manifest.graphRevision !== graph.revision || !final || typeof final.response !== "string"
+      || final.response !== content?.text || canonicalJson(final) !== canonicalJson(content.final)) {
+      throw new Error("Coverage witness final copies or graph binding differ")
+    }
+    const snapshot = parseTaskGraphSnapshot(graph.content)
+    const taskIds = [rootTaskId, ...snapshot.nodes.map(node => node.taskId)]
+    const { rows: taskRows } = await client.query<Row>(
+      `SELECT "id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "role", "taskType", "status",
+         "goal", "result", "context", "failureReason", "attemptCount", "updatedAt" FROM "sub_agent_tasks"
+       WHERE "sessionId" = $1 AND "turnId" = $2 AND "rootTaskId" = $3 AND "id" = ANY($4::text[])`,
+      [sessionId, turnId, rootTaskId, taskIds])
+    if (taskRows.length !== taskIds.length || taskRows.find(task => task.id === rootTaskId)?.status !== "completed") {
+      throw new Error("Coverage witness lost its completed Root or persisted graph members")
+    }
+
+    const { rows: events } = await client.query<Row>(
+      `SELECT "type", "payload" FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
+         AND "itemId" = $4 AND "type" IN ('item.completed', 'turn.completed') ORDER BY "sequence" LIMIT 3`,
+      [sessionId, turnId, rootTaskId, finalItemId])
+    const itemCompleted = object(events[0]?.payload), turnCompleted = object(events[1]?.payload)
+    if (events.length !== 2 || events[0]?.type !== "item.completed" || itemCompleted?.itemId !== finalItemId
+      || canonicalJson(itemCompleted.content) !== canonicalJson(content)
+      || events[1]?.type !== "turn.completed" || turnCompleted?.finalItemId !== finalItemId
+      || turnCompleted.taskId !== rootTaskId || turnCompleted.turnId !== turnId) {
+      throw new Error("Coverage witness lost the exact terminal item and Turn receipts")
+    }
+
+    const detailModuleName = "@/lib/agent/session/final-task-graph-source-detail"
+    const streamModuleName = "@/lib/agent/session/stream-redaction"
+    const detailModule = object(await import(detailModuleName)), streamModule = object(await import(streamModuleName))
+    const sourceKey = detailModule?.canonicalTaskGraphSourceKey, project = detailModule?.projectFinalTaskGraphSourceDetail
+    const redact = streamModule?.redactStreamEventPayload
+    if (typeof sourceKey !== "function" || typeof project !== "function" || typeof redact !== "function") {
+      throw new Error("Coverage witness cannot load the production Workbench source projectors")
+    }
+    const sourceDetail = (nodeIndex: number, ownerId = userId): unknown => project({
+      userId: ownerId, sessionId, finalItemId, sourceKey: sourceKey(finalItemId, graph.revision, nodeIndex),
+      session: { id: turn.sessionId, userId: turn.userId }, finalItem, turn, graphRows: [graph], taskRows,
+    })
+    const detail = sourceDetail(4)
+    const stream = object(redact("item.completed", itemCompleted, { sessionId, turnId, itemId: finalItemId, taskId: rootTaskId }))
+    const publicManifest = object(object(stream?.content)?.taskGraphSources)
+    return {
+      final, manifest, detail, positions: sourcePositions(manifest), publicPositions: sourcePositions(publicManifest),
+      historicalDetails: [sourceDetail(2), sourceDetail(3)], foreignDetail: sourceDetail(4, userId + "-foreign"),
+      publicText: JSON.stringify({ detail, stream }),
+    }
+  } finally { await client.query("ROLLBACK").catch(() => undefined); client.release() }
 }

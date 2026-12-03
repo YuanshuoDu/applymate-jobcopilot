@@ -31,8 +31,9 @@ describe("protected Analyst continuation inputs", () => {
     expect(freshRepairContinuationNode.verification).toEqual(original?.verification)
     expect(freshRepairContinuationNode.dependsOn).toEqual(repairContinuationScoutKeys)
     expect(freshRepairContinuationNode).not.toHaveProperty("repairOf")
-    expect(obsoleteRepairContinuationNode("analysis").dependsOn).toEqual(["analysis"])
-    expect(obsoleteRepairContinuationNode("analysis-repair").dependsOn).toEqual(["analysis-repair"])
+    expect(obsoleteRepairContinuationNode("analysis").dependsOn).toEqual([...repairContinuationScoutKeys, "analysis"])
+    expect(obsoleteRepairContinuationNode("analysis-repair").dependsOn).toEqual([...repairContinuationScoutKeys, "analysis-repair"])
+    expect(obsoleteRepairContinuationNode("analysis").verification).toEqual(original?.verification)
   })
 
   it("only emits the repair result after observing its own B read", async () => {
