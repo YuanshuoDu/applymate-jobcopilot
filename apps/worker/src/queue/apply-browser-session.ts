@@ -7,6 +7,7 @@ import { evaluateUnattendedApplyControl } from "./unattended-apply-control.js";
 import { isApplicationSubmissionStopped } from "../runtime/interrupt/application-submission-probe.js";
 import { isValidSubmissionIntent, type SubmissionRequestIntent } from "../flows/submission-intent.js";
 import { prepareReviewedGreenhouseSubmitForm } from "../flows/greenhouse-flow.js";
+import { readReviewedGreenhouseResume } from "../flows/reviewed-greenhouse-resume.js";
 import { readReviewedApplicationSubmitSelection } from "../db/reviewed-application-submit-material.js";
 import type { FlowType } from "../flows/index.js";
 import type { ApplyTask } from "../harness/agent-harness.js";
@@ -155,7 +156,7 @@ export async function runApplyBrowserSession(
     const reviewedSelection = operation === "submit" ? await readReviewedSubmissionRequirement(context) : "absent";
     let reviewedBrowser: ReviewedBrowserSubmission | undefined;
     if (reviewedSelection === "selected" && protectReviewedTransport && state.approvedTurnScope && state.flow === "greenhouse" && !dryRun) {
-      const prepared = await prepareProtectedReviewedForm(page, protectReviewedTransport, randomUUID());
+      const prepared = await prepareProtectedReviewedForm(page, protectReviewedTransport, randomUUID(), taskContext.resumeTempPath);
       if (prepared && await canSubmit()) {
         reviewedBrowser = createActiveReviewedBrowserSubmission(prepared, {
           page, task: applyTask, state, canSubmit, installRoute, arm,
@@ -180,10 +181,12 @@ async function readReviewedSubmissionRequirement(context: ApplyJobRunContext): P
   } catch { return "required"; }
 }
 
-async function prepareProtectedReviewedForm(page: Page, protect: ProtectReviewedSubmitTransport, attemptToken: string) {
+async function prepareProtectedReviewedForm(page: Page, protect: ProtectReviewedSubmitTransport, attemptToken: string, resumePath?: string) {
   try {
     const form = await prepareReviewedGreenhouseSubmitForm(page);
     if (!form || new URL(form.intent.url).origin !== new URL(page.url()).origin || await page.evaluate(() => Boolean(navigator.serviceWorker?.controller))) return null;
+    const resume = await readReviewedGreenhouseResume(resumePath);
+    if (!resume) return null;
     const transport = await protect(page, form.intent, attemptToken);
     if (typeof transport?.release !== "function" || typeof transport.observeReceipt !== "function") return null;
     let released = false;
@@ -192,7 +195,7 @@ async function prepareProtectedReviewedForm(page: Page, protect: ProtectReviewed
       released = true;
       return transport.release(request, signal);
     };
-    return { form, attemptToken, release, observeReceipt: transport.observeReceipt.bind(transport) };
+    return { form, resume, attemptToken, release, observeReceipt: transport.observeReceipt.bind(transport) };
   } catch { return null; }
 }
 

@@ -2,13 +2,15 @@ import type { Page } from "playwright-core";
 import { runGreenhouseFlow, type ReviewedGreenhouseSubmitField, type ReviewedGreenhouseSubmitForm } from "../flows/greenhouse-flow.js";
 import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js";
 import type { ApplyTask, HarnessResult } from "../harness/agent-harness.js";
+import type { ReviewedGreenhouseResumeBinding, ReviewedGreenhouseResumeFile } from "../flows/reviewed-greenhouse-resume.js";
 import { waitForSubmissionAcknowledgement, type ReviewedSubmissionRelease, type SubmissionRequestProtection } from "./application-submission-route-gate.js";
 import { isReviewedSubmissionReceipt, type ReviewedBrowserSubmission, type ReviewedSubmissionReceipt } from "./apply-browser-strategy.js";
 import type { ApplyJobRunState } from "./apply-job-runner.js";
-import { matchesReviewedGreenhouseSubmitRequest } from "./reviewed-greenhouse-submit-request.js";
+import { matchesReviewedGreenhouseSubmitRequest, type ReviewedGreenhouseSubmitAttachment } from "./reviewed-greenhouse-submit-request.js";
 
 type ReviewedTransport = Readonly<{
   form: ReviewedGreenhouseSubmitForm;
+  resume: ReviewedGreenhouseResumeFile;
   attemptToken: string;
   release: ReviewedSubmissionRelease;
   observeReceipt(signal: AbortSignal): Promise<ReviewedSubmissionReceipt>;
@@ -66,14 +68,27 @@ export function createActiveReviewedBrowserSubmission(
         finishCandidateWait();
       };
       signal.addEventListener("abort", closeAdmission, { once: true });
+      let resumeBinding: ReviewedGreenhouseResumeBinding | null = null;
       let result: HarnessResult;
       try {
-        result = await runGreenhouseFlow(page, task, {
+        result = await runGreenhouseFlow(page, { ...task, resumePath: "db:reviewed" }, {
           form, content: input.reviewedCoverLetter, signal,
-          beforeWrite: async intent => stillOriginal(intent) && await canSubmit()
-            && !signal.aborted && await installRoute(intent, guards.protection),
-          beforeSubmit: async (intent, field) => stillOriginal(intent) && await input.beforeSubmit(intent) && await canSubmit()
-            && !signal.aborted && guards.bind(field),
+          beforeWrite: async intent => {
+            if (!stillOriginal(intent) || !await canSubmit() || signal.aborted
+              || !await installRoute(intent, guards.protection) || signal.aborted || !await canSubmit()) return false;
+            resumeBinding = await form.stageResume(prepared.resume);
+            return !!resumeBinding && !signal.aborted && await canSubmit() && await form.resumeIsCurrent(resumeBinding);
+          },
+          beforeSubmit: async (intent, field) => {
+            if (!stillOriginal(intent) || field.encoding !== "multipart/form-data" || !resumeBinding
+              || !await form.resumeIsCurrent(resumeBinding) || !await input.beforeSubmit(intent) || !await canSubmit()
+              || signal.aborted || !await form.resumeIsCurrent(resumeBinding)) return false;
+            const attachment: ReviewedGreenhouseSubmitAttachment = {
+              fieldName: resumeBinding.fieldName, filename: prepared.resume.filename,
+              mimeType: prepared.resume.mimeType, bytes: prepared.resume.buffer,
+            };
+            return guards.bind(field, attachment);
+          },
           beforeNativeClick: intent => {
             if (signal.aborted || !stillOriginal(intent) || !arm(intent)) return false;
             armedForClick = true;
@@ -114,12 +129,16 @@ export function createActiveReviewedRouteCleanup(page: Page, contextClosed: () =
   };
 }
 
+type BoundReviewedSubmit = ReviewedGreenhouseSubmitField & Readonly<{
+  attachment?: ReviewedGreenhouseSubmitAttachment;
+}>;
+
 export function prepareReviewedRequestProtection(text: string, release: ReviewedSubmissionRelease, attemptToken: string, afterFenceCommitted: () => void, afterCandidateRegistered?: () => void): {
-  protection: SubmissionRequestProtection; bind(field: ReviewedGreenhouseSubmitField): boolean;
+  protection: SubmissionRequestProtection; bind(field: ReviewedGreenhouseSubmitField, attachment?: ReviewedGreenhouseSubmitAttachment): boolean;
 } {
-  let bound: ReviewedGreenhouseSubmitField | null = null;
+  let bound: BoundReviewedSubmit | null = null;
   return {
-    bind(field) { if (bound) return false; bound = { ...field }; return true; },
+    bind(field, attachment) { if (bound) return false; bound = { ...field, ...(attachment ? { attachment } : {}) }; return true; },
     protection: { kind: "reviewed-required", release, attemptToken, afterFenceCommitted, afterCandidateRegistered, verify: async request => {
       if (!bound) return false;
       const headers = new Map<string, string>();
@@ -131,7 +150,7 @@ export function prepareReviewedRequestProtection(text: string, release: Reviewed
       }
       const contentType = headers.get("content-type");
       if (contentType?.split(";", 1)[0]?.trim().toLowerCase() !== bound.encoding) return false;
-      return matchesReviewedGreenhouseSubmitRequest({ method: request.method(), contentType, contentEncoding: headers.get("content-encoding"), contentLength: headers.get("content-length"), body: request.postDataBuffer() }, { fieldName: bound.fieldName, text });
+      return matchesReviewedGreenhouseSubmitRequest({ method: request.method(), contentType, contentEncoding: headers.get("content-encoding"), contentLength: headers.get("content-length"), body: request.postDataBuffer() }, { fieldName: bound.fieldName, text, ...(bound.attachment ? { attachment: bound.attachment } : {}) });
     } },
   };
 }

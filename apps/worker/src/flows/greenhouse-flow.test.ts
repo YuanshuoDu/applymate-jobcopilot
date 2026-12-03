@@ -290,16 +290,47 @@ describe("approved reviewed Greenhouse native form", () => {
       hasAttribute = () => false;
       ownerDocument = { querySelector: () => null, characterSet: "UTF-8" };
     }
+    class FileInput {
+      type = "file";
+      name = "job_application[resume]";
+      files: Array<{ name: string; type: string; size: number }> = [];
+      disabled = false;
+      matches = (selector: string) => selector === ":disabled" && this.disabled;
+      isConnected = true;
+      form: object | null = null;
+      getClientRects = () => [{}];
+      setInputFiles = vi.fn(async (file: { name: string; mimeType: string; buffer: Buffer }) => {
+        this.files = [{ name: file.name, type: file.mimeType, size: file.buffer.byteLength }];
+      });
+    }
+    class FormElements extends Array<Textarea | FileInput> {
+      namedItem = vi.fn<(name: string) => unknown>();
+    }
+    let resumeInput: FileInput;
+    let resumeInputHandle: { asElement: () => FileInput | null; setInputFiles: (file: { name: string; mimeType: string; buffer: Buffer }) => Promise<void> };
+    class Form {
+      action = action; method = "post"; enctype = "multipart/form-data"; target = ""; acceptCharset = "";
+      elements = new FormElements();
+      evaluate = vi.fn(async (fn: (owner: Form, args: { element: unknown; expectedFile: unknown }) => unknown, args: { element: unknown; expectedFile: unknown }) =>
+        fn(this, { ...args, element: resumeInput }));
+      evaluateHandle = vi.fn(async (fn: (owner: Form) => unknown) => ({ asElement: () => fn(this) ? resumeInputHandle.asElement() : null }));
+    }
     vi.stubGlobal("HTMLTextAreaElement", Textarea);
     vi.stubGlobal("HTMLButtonElement", Button);
-    vi.stubGlobal("HTMLInputElement", class {});
+    vi.stubGlobal("HTMLInputElement", FileInput);
+    vi.stubGlobal("HTMLFormElement", Form);
     vi.stubGlobal("getComputedStyle", () => ({ visibility: "visible" }));
 
     const textarea = new Textarea();
-    const form = {
-      action, method: "post", enctype: "multipart/form-data", target: "", acceptCharset: "",
-      elements: { namedItem: vi.fn<(name: string) => unknown>(() => textarea) },
+    resumeInput = new FileInput();
+    resumeInputHandle = {
+      asElement: () => resumeInput,
+      setInputFiles: resumeInput.setInputFiles,
     };
+    const form = new Form();
+    form.elements.push(textarea, resumeInput);
+    form.elements.namedItem.mockImplementation(name => name === fieldName ? textarea : name === resumeInput.name ? resumeInput : null);
+    resumeInput.form = form;
     const button = new Button();
     textarea.form = button.form = form;
     const field = {
@@ -325,7 +356,7 @@ describe("approved reviewed Greenhouse native form", () => {
       return original(css, options);
     });
     vi.mocked(page.$$).mockResolvedValue([]);
-    return { page, form, textarea, button, field, submitter, fieldCount, submitterCount };
+    return { page, form, textarea, resumeInput, resumeInputHandle, button, field, submitter, fieldCount, submitterCount };
   }
 
   afterEach(() => vi.unstubAllGlobals());
@@ -347,6 +378,9 @@ describe("approved reviewed Greenhouse native form", () => {
       return true;
     });
     const protection = { ...guards(beforeSubmit), beforeNativeClick };
+    protection.beforeWrite.mockImplementation(async () => !!await form!.stageResume({
+      filename: "resume.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-approved"),
+    }));
     const ordinaryGuard = vi.fn();
     const result = await runGreenhouseFlow(fixture.page, { ...reviewedTask, allowSubmit: true, beforeSubmit: ordinaryGuard }, {
       form: form!, content: exact, signal: new AbortController().signal, ...protection,
@@ -369,6 +403,18 @@ describe("approved reviewed Greenhouse native form", () => {
     expect(fixture.submitter.click).toHaveBeenCalledOnce();
   });
 
+  it("pins one enabled native resume input and rechecks its staged selection", async () => {
+    const fixture = nativePage();
+    const prepared = await prepareReviewedGreenhouseSubmitForm(fixture.page);
+    const file = { filename: "resume.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-approved") } as const;
+    const binding = await prepared!.stageResume(file);
+    expect(fixture.resumeInputHandle.setInputFiles).toHaveBeenCalledExactlyOnceWith({ name: file.filename, mimeType: file.mimeType, buffer: file.buffer });
+    expect(binding).toEqual({ fieldName: fixture.resumeInput.name, filename: file.filename, mimeType: file.mimeType, size: file.buffer.length });
+    expect(await prepared!.resumeIsCurrent(binding!)).toBe(true);
+    fixture.resumeInput.files[0]!.name = "replacement.pdf";
+    expect(await prepared!.resumeIsCurrent(binding!)).toBe(false);
+  });
+
   it("writes nothing before the reviewed request gate is installed", async () => {
     const fixture = nativePage();
     const prepared = await prepareReviewedGreenhouseSubmitForm(fixture.page);
@@ -389,6 +435,9 @@ describe("approved reviewed Greenhouse native form", () => {
     ["unknown encoding", (f: ReturnType<typeof nativePage>) => { f.form.enctype = "text/plain"; }],
     ["unsupported charset", (f: ReturnType<typeof nativePage>) => { f.form.acceptCharset = "windows-1252"; }],
     ["popup target", (f: ReturnType<typeof nativePage>) => { f.form.target = "_blank"; }],
+    ["duplicate resume controls", (f: ReturnType<typeof nativePage>) => f.form.elements.push(Object.assign(Object.create(Object.getPrototypeOf(f.resumeInput)), f.resumeInput) as typeof f.resumeInput)],
+    ["disabled resume control", (f: ReturnType<typeof nativePage>) => { f.resumeInput.disabled = true; }],
+    ["preselected resume control", (f: ReturnType<typeof nativePage>) => { f.resumeInput.files = [{ name: "prior.pdf", type: "application/pdf", size: 12 }]; }],
   ] as const)("advertises no native form support for %s", async (_label, change) => {
     const fixture = nativePage();
     change(fixture);
@@ -402,13 +451,18 @@ describe("approved reviewed Greenhouse native form", () => {
     ["field name", (f: ReturnType<typeof nativePage>) => { f.textarea.name = "another_cover"; }],
     ["actual field value", (f: ReturnType<typeof nativePage>) => { f.textarea.value = "different"; }],
     ["form element", (f: ReturnType<typeof nativePage>) => { f.textarea.form = f.button.form = { ...f.form }; }],
+    ["staged resume selection", (f: ReturnType<typeof nativePage>) => { f.resumeInput.files[0]!.name = "replacement.pdf"; }],
   ] as const)("keeps the click blocked when the %s changes during arming", async (_label, change) => {
     const fixture = nativePage();
     const prepared = await prepareReviewedGreenhouseSubmitForm(fixture.page);
     expect(prepared).not.toBeNull();
     const beforeSubmit = vi.fn(async () => { change(fixture); return true; });
     const beforeNativeClick = vi.fn(() => true);
-    await expect(prepared!.submit(exact, new AbortController().signal, { ...guards(beforeSubmit), beforeNativeClick })).resolves.toMatchObject({ outcome: "blocked" });
+    const protection = { ...guards(beforeSubmit), beforeNativeClick };
+    protection.beforeWrite.mockImplementation(async () => !!await prepared!.stageResume({
+      filename: "resume.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-approved"),
+    }));
+    await expect(prepared!.submit(exact, new AbortController().signal, protection)).resolves.toMatchObject({ outcome: "blocked" });
     expect(fixture.field.fill).toHaveBeenCalledExactlyOnceWith(exact, { timeout: 1_000 });
     expect(beforeSubmit).toHaveBeenCalledOnce();
     expect(beforeNativeClick).not.toHaveBeenCalled();
@@ -419,7 +473,11 @@ describe("approved reviewed Greenhouse native form", () => {
     const fixture = nativePage();
     const prepared = await prepareReviewedGreenhouseSubmitForm(fixture.page);
     const beforeNativeClick = vi.fn(() => false);
-    await expect(prepared!.submit(exact, new AbortController().signal, { ...guards(), beforeNativeClick })).resolves.toMatchObject({ outcome: "blocked" });
+    const protection = { ...guards(), beforeNativeClick };
+    protection.beforeWrite.mockImplementation(async () => !!await prepared!.stageResume({
+      filename: "resume.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-approved"),
+    }));
+    await expect(prepared!.submit(exact, new AbortController().signal, protection)).resolves.toMatchObject({ outcome: "blocked" });
     expect(beforeNativeClick).toHaveBeenCalledOnce();
     expect(fixture.submitter.click).not.toHaveBeenCalled();
   });
@@ -429,7 +487,11 @@ describe("approved reviewed Greenhouse native form", () => {
     const prepared = await prepareReviewedGreenhouseSubmitForm(fixture.page);
     fixture.field.fill.mockImplementationOnce(async () => { fixture.textarea.value = "not approved"; });
     const authorize = vi.fn();
-    await expect(prepared!.submit(exact, new AbortController().signal, guards(authorize))).resolves.toMatchObject({ outcome: "blocked" });
+    const protection = guards(authorize);
+    protection.beforeWrite.mockImplementation(async () => !!await prepared!.stageResume({
+      filename: "resume.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-approved"),
+    }));
+    await expect(prepared!.submit(exact, new AbortController().signal, protection)).resolves.toMatchObject({ outcome: "blocked" });
     expect(fixture.field.fill).toHaveBeenCalledOnce();
     expect(authorize).not.toHaveBeenCalled();
     expect(fixture.submitter.click).not.toHaveBeenCalled();
@@ -440,7 +502,11 @@ describe("approved reviewed Greenhouse native form", () => {
     const prepared = await prepareReviewedGreenhouseSubmitForm(fixture.page);
     const controller = new AbortController();
     const authorize = vi.fn(async () => { controller.abort(); return true; });
-    await expect(prepared!.submit(exact, controller.signal, guards(authorize))).resolves.toMatchObject({ outcome: "blocked" });
+    const protection = guards(authorize);
+    protection.beforeWrite.mockImplementation(async () => !!await prepared!.stageResume({
+      filename: "resume.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-approved"),
+    }));
+    await expect(prepared!.submit(exact, controller.signal, protection)).resolves.toMatchObject({ outcome: "blocked" });
     expect(fixture.field.fill).toHaveBeenCalledOnce();
     expect(fixture.submitter.click).not.toHaveBeenCalled();
   });
