@@ -13,6 +13,27 @@ type DigestCanonicalJson = (canonicalJson: string) => string | null
 const HEX = /^[a-f0-9]{64}$/
 const MAX_NODES = 11
 
+/** Compares complete typed contracts after an authored-order, one-to-one Scout selector remap. */
+export function sameTaskGraphFinalAnalystFreshPlanContracts(originalValue: unknown, freshValue: unknown,
+  originalScoutValues: readonly unknown[], freshScoutValues: readonly unknown[]): boolean {
+  try {
+    const original = record(originalValue), fresh = record(freshValue)
+    if (!original || !fresh || !analyst(original) || !analyst(fresh) || !parsePersistedTaskGraphNode(original)
+      || !parsePersistedTaskGraphNode(fresh) || !denseNodes(originalScoutValues) || !denseNodes(freshScoutValues)
+      || originalScoutValues.length !== freshScoutValues.length) return false
+    const oldKeys: string[] = [], freshKeys: string[] = [], mapping = new Map<string, string>()
+    for (let index = 0; index < originalScoutValues.length; index += 1) {
+      const oldScout = record(originalScoutValues[index]), newScout = record(freshScoutValues[index])
+      if (!oldScout || !newScout || !scout(oldScout) || !scout(newScout) || !parsePersistedTaskGraphNode(oldScout)
+        || !parsePersistedTaskGraphNode(newScout) || !same(oldScout.verification, newScout.verification)) return false
+      oldKeys.push(String(oldScout.key)); freshKeys.push(String(newScout.key)); mapping.set(String(oldScout.key), String(newScout.key))
+    }
+    return new Set(oldKeys).size === oldKeys.length && new Set(freshKeys).size === freshKeys.length
+      && same(original.dependsOn, oldKeys) && same(fresh.dependsOn, freshKeys)
+      && same(remapContract(original.verification, mapping), fresh.verification)
+  } catch { return false }
+}
+
 /** Parses the closed private sidecar once for both the Worker writer and Web reader. */
 export function parseTaskGraphFinalAnalystFreshPlanProofPositions(value: unknown): TaskGraphFinalAnalystFreshPlanProofPositions | null {
   const row = record(value), remap = row?.scoutRemap
@@ -40,20 +61,19 @@ export function taskGraphFinalAnalystFreshPlanFactsInput(rootTaskId: string, gra
     const relation = record(repair.repairOf)
     if (!relation || relation.graphRootTaskId !== rootTaskId || relation.nodeKey !== original.key || relation.taskId !== original.taskId
       || !repairContract(original, repair, relation)) return null
-    const remapped = new Map<string, string>(), scouts: Row[] = []
+    const originalScouts: Row[] = [], freshScouts: Row[] = []
     for (let index = 0; index < scoutRemap.length; index += 1) {
       const pair = scoutRemap[index]!, oldScout = nodes[pair.originalNodeIndex], freshScout = nodes[pair.freshNodeIndex]
       if (!oldScout || !freshScout || !scout(oldScout) || !scout(freshScout)
         || oldScout.key !== original.dependsOn[index] || freshScout.key !== replacement.dependsOn[index]
         || !same(oldScout.verification, freshScout.verification) || pair.originalNodeIndex >= oi || pair.freshNodeIndex <= ri || pair.freshNodeIndex >= fi) return null
-      remapped.set(String(oldScout.key), String(freshScout.key))
-      scouts.push(oldScout, freshScout)
+      originalScouts.push(oldScout); freshScouts.push(freshScout)
     }
     if (original.dependsOn.length !== scoutRemap.length || replacement.dependsOn.length !== scoutRemap.length
-      || !same(remapContract(original.verification, remapped), replacement.verification)
+      || !sameTaskGraphFinalAnalystFreshPlanContracts(original, replacement, originalScouts, freshScouts)
       || !uniqueFreshAnalyst(nodes, fi, replacement)
       || nodes.some((node, index) => ![oi, ri].includes(index) && referencesHistory(node, original, repair))) return null
-    const selected = [original, repair, replacement, ...scouts]
+    const selected = [original, repair, replacement, ...originalScouts, ...freshScouts]
     if (selected.some(node => !parsePersistedTaskGraphNode(node))) return null
     const tasks = new Map<string, Row>()
     for (const raw of taskRows) {
@@ -190,6 +210,8 @@ function denseRemap(value: unknown): value is readonly TaskGraphFinalAnalystScou
       && Number.isSafeInteger(row.freshNodeIndex) && Number(row.freshNodeIndex) >= 0 && Number(row.freshNodeIndex) < MAX_NODES)
     && new Set(value.map(row => row.originalNodeIndex)).size === value.length && new Set(value.map(row => row.freshNodeIndex)).size === value.length
 }
+function denseNodes(value: readonly unknown[]): boolean { return Array.isArray(value) && Object.getPrototypeOf(value) === Array.prototype
+  && value.length >= 2 && value.length <= 8 && denseArray(value) }
 function id(value: unknown): value is string { return typeof value === "string" && value.length > 0 && value.length <= 256 && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value) }
 function record(value: unknown): Row | null {
   if (typeof value === "string") { try { return record(JSON.parse(value) as unknown) } catch { return null } }
