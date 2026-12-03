@@ -176,10 +176,14 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
     if (!file.isFile() || !file.size || file.size > MAX_BODY_BYTES) return null
     const approvedAttachment = await readFile(resumePath)
     if (approvedAttachment.length !== file.size) return null
+    const reportMarker = value => { try { report(value) } catch { /* Diagnostics do not affect the guarded request. */ } }
+    reportMarker("REVIEWED_MULTIPART_TRANSPORT_READY")
     let observed, flight, used = false, started = false, observing = false
+    let releaseEntered = false
     const inspect = request => {
       if (observed || request.method() !== "POST" || request.url() !== intent.url || request.redirectedFrom() !== null
         || !request.isNavigationRequest() || request.frame() !== page.mainFrame()) return
+      reportMarker("REVIEWED_MULTIPART_NATIVE_REQUEST_OBSERVED")
       const proof = captureMultipart(request, approvedAttachment, basename(resumePath), expectedFirstName)
         .catch(() => ({ status: "attachment_unavailable", detail: "capture_exception" }))
         .then(capture => {
@@ -194,6 +198,10 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
 
     return {
       async release(request, signal) {
+        if (!releaseEntered) {
+          releaseEntered = true
+          reportMarker("REVIEWED_MULTIPART_RELEASE_ENTERED")
+        }
         const result = (status, outcome) => {
           try { report("REVIEWED_MULTIPART_RELEASE " + outcome) } catch { /* Diagnostics do not affect the guarded request. */ }
           return { status, attemptToken }

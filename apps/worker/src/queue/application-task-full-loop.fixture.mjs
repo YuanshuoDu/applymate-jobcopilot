@@ -370,11 +370,15 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
       readFile(required("AGENT_TEST_TLS_CA_PATH")), import("../flows/helpers.js"),
     ])
     const socketPath = required("APPLICATION_TASK_FULL_LOOP_SOCKET_PATH") + ".rs"
-    applyWorker = await createReviewedFixtureQueueWorker(queue, (scope, task) =>
-      multipartGate.holding && multipartGate.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId) && task.applyUrl === REVIEWED_MULTIPART_URL
-        ? provisionReviewedSubmitTransport({ socketPath, ca, resumePath: task.resumeTempPath,
-          expectedFirstName: getPersonaValue(task.persona, "firstName"), report: say }) : undefined,
-    )
+    applyWorker = await createReviewedFixtureQueueWorker(queue, (scope, task) => {
+      const selection = !multipartGate.holding ? "gate_not_holding"
+        : !multipartGate.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId) ? "scope_mismatch"
+          : task.applyUrl !== REVIEWED_MULTIPART_URL ? "destination_mismatch" : "selected"
+      say("REVIEWED_MULTIPART_TRANSPORT_SELECTION " + selection)
+      return selection === "selected" ? provisionReviewedSubmitTransport({ socketPath, ca,
+        resumePath: task.resumeTempPath, expectedFirstName: getPersonaValue(task.persona, "firstName"), report: say })
+        : undefined
+    })
   }
   applyWorker.on("active", job => say(`APPLY_JOB_ACTIVE ${job?.id ?? "unknown"} attemptsMade=${job?.attemptsMade ?? -1} attemptsStarted=${job?.attemptsStarted ?? -1} stalledCounter=${job?.stalledCounter ?? -1}`))
   applyWorker.on("stalled", (jobId, previousState) => say(`APPLY_JOB_STALLED ${jobId} previousState=${previousState}`))

@@ -2516,6 +2516,32 @@ describe("multipart original approval wake lane", () => {
   })
 })
 
+describe("active reviewed multipart capture observation", () => {
+  it("projects only fixed phase markers, counts and closed outcome categories", () => {
+    expect(activeMultipartMarkerProjection([
+      "APPLY_JOB_ACTIVE private-job-id attemptsMade=0",
+      "REVIEWED_MULTIPART_TRANSPORT_SELECTION selected",
+      "REVIEWED_MULTIPART_TRANSPORT_READY",
+      "REVIEWED_MULTIPART_NATIVE_REQUEST_OBSERVED",
+      "REVIEWED_MULTIPART_RELEASE_ENTERED",
+      "REVIEWED_MULTIPART_CAPTURE attachment_unavailable",
+      "REVIEWED_MULTIPART_CAPTURE_DETAIL attachment_part_missing",
+    ], ["REVIEWED_MULTIPART_RECEIVER_ARMED"])).toEqual({
+      applyJobActive: "one", transportSelection: "selected", transportReady: "one",
+      nativeRequestObserved: "one", releaseEntered: "one", capture: "attachment_unavailable",
+      captureDetail: "attachment_part_missing", receiverArmed: "one", receiverAccepted: "zero",
+    })
+    expect(activeMultipartMarkerProjection([
+      "REVIEWED_MULTIPART_TRANSPORT_SELECTION private-scope-data",
+      "REVIEWED_MULTIPART_TRANSPORT_SELECTION selected",
+    ], [])).toEqual({
+      applyJobActive: "zero", transportSelection: "ambiguous", transportReady: "zero",
+      nativeRequestObserved: "zero", releaseEntered: "zero", capture: "missing",
+      captureDetail: "missing", receiverArmed: "zero", receiverAccepted: "zero",
+    })
+  })
+})
+
 function captureMultipartOriginalWakeLane(scope: MultipartWakeScope) {
   const { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion } = scope
   return beforeDeadline(() => testDb.$transaction(async tx => {
@@ -2694,6 +2720,88 @@ function captureMultipartWakeDiagnostic(scope: MultipartWakeScope, ack?: Respons
 }
 
 type MultipartWakeDiagnostic = Awaited<ReturnType<typeof captureMultipartWakeDiagnostic>>
+
+const ACTIVE_MULTIPART_SELECTIONS = new Set(["selected", "gate_not_holding", "scope_mismatch", "destination_mismatch"])
+const ACTIVE_MULTIPART_CAPTURE_STATES = new Set(["bound", "attachment_unavailable", "attachment_mismatch",
+  "headers_unavailable", "length_mismatch", "first_name_mismatch"])
+const ACTIVE_MULTIPART_CAPTURE_DETAILS = new Set(["wire_body_missing", "wire_body_empty", "wire_body_oversized",
+  "multipart_structure_rejected", "attachment_part_missing", "attachment_part_ambiguous", "attachment_part_invalid",
+  "attachment_binding_mismatch", "first_name_mismatch", "request_headers_rejected", "declared_length_mismatch",
+  "capture_exception", "bound"])
+
+function exactMarkerState(lines: readonly string[], prefix: string, allowed: ReadonlySet<string>): string {
+  const found = lines.filter(line => line.startsWith(prefix)).map(line => line.slice(prefix.length))
+  if (!found.length) return "missing"
+  if (found.length !== 1) return "ambiguous"
+  return allowed.has(found[0]!) ? found[0]! : "invalid"
+}
+
+function activeMultipartMarkerProjection(workerLines: readonly string[], receiverLines: readonly string[]) {
+  const count = (lines: readonly string[], prefix: string) => {
+    const matches = lines.filter(line => line.startsWith(prefix)).length
+    return matches === 0 ? "zero" : matches === 1 ? "one" : "multiple"
+  }
+  return {
+    applyJobActive: count(workerLines, "APPLY_JOB_ACTIVE "),
+    transportSelection: exactMarkerState(workerLines, "REVIEWED_MULTIPART_TRANSPORT_SELECTION ", ACTIVE_MULTIPART_SELECTIONS),
+    transportReady: count(workerLines, "REVIEWED_MULTIPART_TRANSPORT_READY"),
+    nativeRequestObserved: count(workerLines, "REVIEWED_MULTIPART_NATIVE_REQUEST_OBSERVED"),
+    releaseEntered: count(workerLines, "REVIEWED_MULTIPART_RELEASE_ENTERED"),
+    capture: exactMarkerState(workerLines, "REVIEWED_MULTIPART_CAPTURE ", ACTIVE_MULTIPART_CAPTURE_STATES),
+    captureDetail: exactMarkerState(workerLines, "REVIEWED_MULTIPART_CAPTURE_DETAIL ", ACTIVE_MULTIPART_CAPTURE_DETAILS),
+    receiverArmed: count(receiverLines, "REVIEWED_MULTIPART_RECEIVER_ARMED"),
+    receiverAccepted: count(receiverLines, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
+  }
+}
+
+function smallCount(value: unknown): string {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return "invalid"
+  return value === 0 ? "zero" : value === 1 ? "one" : "multiple"
+}
+
+async function captureActiveMultipartApplyDiagnostic(input: {
+  queue: InstanceType<typeof Queue>; worker: Child; receiver: Child; scope: MultipartWakeScope
+  workerTaskId: string; approvalId: string
+}) {
+  try {
+    return await beforeDeadline(async () => {
+      const [wake, task, attempt, job, receiverStats] = await Promise.all([
+        captureMultipartWakeDiagnostic(input.scope, undefined, input.worker),
+        testDb.applicationTask.findFirst({ where: { id: input.scope.applicationTaskId, userId: input.scope.userId,
+          jobId: input.scope.jobId, sessionId: input.scope.sessionId, fillTurnId: input.scope.fillTurnId },
+          select: { status: true, checkpoint: true, workerTaskId: true } }),
+        testDb.submissionAttempt.findUnique({ where: { receiptId: input.approvalId }, select: { state: true, responseRef: true } }),
+        input.queue.getJob(input.workerTaskId),
+        requestFixtureStats().catch(() => null),
+      ])
+      const jobState = job ? await job.getState().catch(() => "unavailable") : "missing"
+      const taskStatus = multipartDiagnosticState(task?.status,
+        ["waiting_for_authorization", "filling", "submission_uncertain", "submitted", "failed", "cancelled"])
+      const taskCheckpoint = multipartDiagnosticState(task?.checkpoint,
+        ["form_filled", "browser_active", "submission_request_started", "submission_uncertain", "submission_verified", "turn_stopped_before_submit"])
+      return {
+        child: { alive: !exited(input.worker), markers: activeMultipartMarkerProjection(input.worker.lines, input.receiver.lines) },
+        wake: wake === MULTIPART_WAKE_UNAVAILABLE ? "unavailable" : {
+          outbox: wake.wake.outbox, dispatch: wake.dispatch, turn: wake.turn.status, root: wake.root.status,
+          modelStartedAfterWake: wake.root.modelStartedAfterWake,
+        },
+        queue: { state: multipartDiagnosticState(jobState,
+          ["waiting", "active", "delayed", "completed", "failed", "paused", "waiting-children", "prioritized"]),
+          attemptsMade: smallCount(job?.attemptsMade), attemptsStarted: smallCount(job?.attemptsStarted) },
+        task: { status: taskStatus, checkpoint: taskCheckpoint, workerTaskMatches: task?.workerTaskId === input.workerTaskId },
+        attempt: { state: multipartDiagnosticState(attempt?.state, ["reserved", "submitted", "failed"]),
+          responseRefPresent: Boolean(attempt?.responseRef) },
+        receiver: receiverStats ? {
+          requestCount: smallCount(receiverStats.reviewedReceiverRequestCount),
+          acceptedCount: smallCount(receiverStats.reviewedReceiverAcceptedCount),
+          receiptCount: smallCount(receiverStats.reviewedReceiverReceiptCount),
+        } : "unavailable",
+      }
+    }, Date.now() + 8_000)
+  } catch {
+    return { state: "unavailable" as const }
+  }
+}
 
 type ReviewedFillLabel = "positive" | "multipart" | "pre-intent" | "post-intent" | "submit-recovery" | "parked-settled"
 
@@ -5385,7 +5493,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ARMED")
       submitWorkerCommands.write("start-reviewed-multipart-apply\n")
 
-      const capture = await waitLine(resumedWorker, "REVIEWED_MULTIPART_CAPTURE", 60_000)
+      const capture = await waitLine(resumedWorker, "REVIEWED_MULTIPART_CAPTURE", 60_000).catch(async error => {
+        const diagnostic = await captureActiveMultipartApplyDiagnostic({ queue, worker: resumedWorker, receiver,
+          scope: wakeScope, workerTaskId, approvalId })
+        try { console.error("reviewed_multipart_active_capture_diagnostic " + JSON.stringify(diagnostic)) } catch {}
+        throw error
+      })
       nativeBound = capture === "REVIEWED_MULTIPART_CAPTURE bound"
       if (nativeBound) {
         await Promise.all([waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
