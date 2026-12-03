@@ -93,7 +93,8 @@ export function buildNativeRootPacketContent(input: Readonly<{
   const nodes = state.snapshot?.nodes ?? []
   const graphLeaves = new Set(nodes.filter(node => !nodes.some(candidate => candidate.dependsOn.includes(node.key))).map(node => node.key))
   const activeNative = new Set(nativeVerificationFrontier(state).map(node => node.key))
-  for (const node of nodes) {
+  for (const node of nodes.filter(({ taskId }) => taskId !== state.terminalAnalystReplacement?.original.taskId
+    && taskId !== state.terminalAnalystReplacement?.repair.taskId)) {
     const task = state.tasks.get(node.taskId)
     if (!task) return null
     if (task.result !== null && containsSecretField(task.result)) return null

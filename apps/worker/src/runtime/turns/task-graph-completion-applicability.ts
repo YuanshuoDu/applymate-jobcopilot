@@ -1,6 +1,7 @@
 import type { SteeringReconciliationState } from "../subagents/steering-reconciliation-contract.js"
 import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state.js"
 import type { StoredTaskGraphNode } from "../subagents/task-graph-snapshot.js"
+import { taskGraphTerminalAnalystReplacement } from "../subagents/task-graph-terminal-analyst-replacement.js"
 
 type LatestUserRevision = NonNullable<SteeringReconciliationState["latestUserRevision"]>
 export type TaskGraphCompletionApplicability = Readonly<{
@@ -22,6 +23,9 @@ export function taskGraphCompletionApplicability(
     || latestUserRevision.resultingRevision > currentRevision || latestUserRevision.inputThroughSequence < 0n
     || !loaded.sourceInputCheckpointByNodeKey || !validRetiredScouts(loaded, retiredScoutKeys, latestUserRevision)) return { kind: "replan" }
 
+  const replacement = taskGraphTerminalAnalystReplacement(loaded)
+  if (replacement && (replacement.inputThroughSequence !== latestUserRevision.inputThroughSequence.toString()
+    || !verifiedCompletedTaskIds.has(replacement.replacement.taskId))) return { kind: "replan" }
   const historicalNodeIndices = new Set<number>(), historicalKeys = new Set<string>(), currentRoles = new Set<string>()
   for (const [nodeIndex, node] of loaded.snapshot.nodes.entries()) {
     if (retiredScoutKeys.has(node.key)) continue
@@ -35,7 +39,8 @@ export function taskGraphCompletionApplicability(
         currentRoles.add(role)
         continue
       }
-      if (task?.status === "completed" && task.failureReason === null && verifiedCompletedTaskIds.has(task.id)) {
+      if (replacement && (nodeIndex === replacement.original.nodeIndex || nodeIndex === replacement.repair.nodeIndex)
+        || task?.status === "completed" && task.failureReason === null && verifiedCompletedTaskIds.has(task.id)) {
         historicalNodeIndices.add(nodeIndex)
         historicalKeys.add(node.key)
       } else return { kind: "replan" }

@@ -1,5 +1,6 @@
 import { projectFinalAnswerDisplayContent, type FinalAnswerDisplayContent } from './final-answer-evidence-projection'
-import { isFinalTaskGraphArtifactVersionProof, TASK_GRAPH_FINAL_ARTIFACT_MANIFEST_SCHEMA } from '@jobcopilot/agent-protocol'
+import { isFinalTaskGraphArtifactVersionProof, TASK_GRAPH_FINAL_ARTIFACT_MANIFEST_SCHEMA,
+  TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA, type TaskGraphFinalAnalystReplacementPositions } from '@jobcopilot/agent-protocol'
 
 export const TASK_GRAPH_SOURCES_SCHEMA_VERSION = 'agent-harness.v2.task-graph-sources.v1' as const
 export const TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2 = 'agent-harness.v2.task-graph-sources.v2' as const
@@ -70,11 +71,13 @@ export async function isCanonicalTaskGraphSourceManifestWeb(finalItemId: string,
 const TERMINAL = new Set<TaskGraphSourceTaskStatus>(['completed', 'failed', 'interrupted', 'cancelled', 'closed'])
 const NONTERMINAL = new Set<TaskGraphSourceTaskStatus>(['queued', 'running', 'retrying', 'waiting', 'waiting_for_user'])
 const SOURCE_KEY = /^src_[A-Za-z0-9_-]{43}$/
+const ANALYST_REPLACEMENT_KEYS = ['analystReplacement', 'graphRevision', 'historicalNodeIndices', 'retiredNodeIndices', 'schemaVersion', 'sources']
 
 /** Projects the versioned public sibling manifest; it deliberately contains no record IDs or prose. */
 export function parseFinalTaskGraphSourceManifest(value: unknown): FinalTaskGraphSourceManifest | null {
   const row = record(value)
   if (!row) return null
+  if (exactKeys(row, ANALYST_REPLACEMENT_KEYS) && row.schemaVersion === TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA) return projectAnalystReplacementManifest(row)
   const v1Shape = exactKeys(row, ['graphRevision', 'schemaVersion', 'sources'])
   const v2Shape = !v1Shape && exactKeys(row, ['graphRevision', 'historicalNodeIndices', 'schemaVersion', 'sources'])
   const extendedShape = !v1Shape && !v2Shape && exactKeys(row, ['graphRevision', 'historicalNodeIndices', 'retiredNodeIndices', 'schemaVersion', 'sources'])
@@ -86,7 +89,7 @@ export function parseFinalTaskGraphSourceManifest(value: unknown): FinalTaskGrap
     : v2Shape ? schemaVersion !== TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2 : !v3Shape && !v4Shape) return null
 
   const graphRevision = row.graphRevision
-  const sourceRows = extendedShape ? denseData(row.sources, 1, 8) : dense(row.sources, 1, 8) ? row.sources : null
+  const sourceRows = denseData(row.sources, 1, 8)
   if (!integer(graphRevision, 1, Number.MAX_SAFE_INTEGER) || !sourceRows) return null
 
   const sources: FinalTaskGraphSource[] = []
@@ -151,6 +154,33 @@ export function parseFinalTaskGraphSourceManifest(value: unknown): FinalTaskGrap
   return { schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION_V3, graphRevision, sources, historicalNodeIndices, retiredNodeIndices }
 }
 
+export function parseFinalTaskGraphAnalystReplacementProof(value: unknown): (TaskGraphFinalAnalystReplacementPositions & { proof: string }) | null {
+  const row = record(value)
+  if (!row || !exactKeys(row, ANALYST_REPLACEMENT_KEYS) || row.schemaVersion !== TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA) return null
+  const proofRow = record(row.analystReplacement)
+  if (!proofRow || !exactKeys(proofRow, ['originalNodeIndex', 'repairNodeIndex', 'replacementNodeIndex', 'proof'])) return null
+  const { originalNodeIndex, repairNodeIndex, replacementNodeIndex, proof } = proofRow
+  return integer(originalNodeIndex, 0, 7) && integer(repairNodeIndex, originalNodeIndex + 1, 7)
+    && integer(replacementNodeIndex, repairNodeIndex + 1, 7) && typeof proof === 'string' && /^[a-f0-9]{64}$/.test(proof)
+    ? { originalNodeIndex, repairNodeIndex, replacementNodeIndex, proof } : null
+}
+
+function projectAnalystReplacementManifest(row: Record<string, unknown>): FinalTaskGraphSourceManifest | null {
+  const proof = parseFinalTaskGraphAnalystReplacementProof(row), retired = denseData(row.retiredNodeIndices, 0, 8)
+  if (!proof || !retired || !denseData(row.sources, 1, 8)) return null
+  const { graphRevision, sources, historicalNodeIndices, retiredNodeIndices } = row
+  const base = { graphRevision, sources, historicalNodeIndices }
+  const manifest = parseFinalTaskGraphSourceManifest({ ...base, retiredNodeIndices, schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4 })
+    ?? parseFinalTaskGraphSourceManifest(retired.length
+      ? { ...base, retiredNodeIndices, schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION_V3 }
+      : { ...base, schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2 })
+  if (!manifest || manifest.schemaVersion === TASK_GRAPH_SOURCES_SCHEMA_VERSION
+    || !manifest.historicalNodeIndices.includes(proof.originalNodeIndex) || !manifest.historicalNodeIndices.includes(proof.repairNodeIndex)
+    || !manifest.sources.some(source => source.nodeIndex === proof.replacementNodeIndex && source.role === 'analyst'
+      && source.taskStatus === 'completed' && source.resultState === 'valid' && source.roleResultStatus === 'completed')) return null
+  return manifest
+}
+
 /** Keeps the strict final-answer DTO and adds only the bounded public sidecar. */
 export function projectFinalAnswerWithTaskGraphSources(value: unknown): FinalAnswerWithTaskGraphSources | null {
   const row = record(value)
@@ -187,19 +217,6 @@ function exactKeys(value: Record<string, unknown>, expected: readonly string[]):
     const keys = Reflect.ownKeys(value)
     return keys.length === expected.length && keys.every(key => typeof key === 'string' && expected.includes(key)
       && Object.hasOwn(Object.getOwnPropertyDescriptor(value, key) ?? {}, 'value'))
-  } catch { return false }
-}
-
-function dense(value: unknown, min: number, max: number): value is unknown[] {
-  try {
-    if (!Array.isArray(value)) return false
-    const length = Object.getOwnPropertyDescriptor(value, 'length')?.value
-    if (!integer(length, min, max) || Reflect.ownKeys(value).length !== length + 1) return false
-    for (let index = 0; index < length; index++) {
-      const descriptor = Object.getOwnPropertyDescriptor(value, String(index))
-      if (!descriptor || !Object.hasOwn(descriptor, 'value')) return false
-    }
-    return true
   } catch { return false }
 }
 

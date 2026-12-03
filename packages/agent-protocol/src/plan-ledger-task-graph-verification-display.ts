@@ -135,6 +135,12 @@ function displayCheck(check: RawNode | null, status: unknown, reason?: TaskGraph
     && id(check.dependencyNodeKey) && integer(check.minimumPercent, 100, 1)) {
     return withDisplayReason({ kind: "findings_cover_scout_candidates_gte", minimumPercent: check.minimumPercent, status }, reason)
   }
+  if (check.kind === "findings_cover_each_scout_candidates_gte" && status === "passed"
+    && exact(check, "dependencyNodeKeys,kind,minimumPercent") && dense(check.dependencyNodeKeys, 2, 8)
+    && check.dependencyNodeKeys.every(id) && new Set(check.dependencyNodeKeys).size === check.dependencyNodeKeys.length
+    && integer(check.minimumPercent, 100, 1)) {
+    return { kind: "findings_cover_scout_candidates_gte", minimumPercent: check.minimumPercent, status }
+  }
   return check.kind === "findings_from_scout_dependency" && exact(check, "dependencyNodeKey,kind")
     && id(check.dependencyNodeKey) ? withDisplayReason({ kind: "findings_from_scout_dependency", status }, reason) : null
 }

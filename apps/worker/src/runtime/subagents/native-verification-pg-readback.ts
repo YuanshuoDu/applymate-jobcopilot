@@ -17,6 +17,7 @@ import { nativeSemanticCheckpoint, type NativeSemanticRejectionIdentity } from "
 import type { NativeVerificationRootGoalWitness, NativeVerificationTerminalProofReader } from "./native-verification-port.js"
 import type { TaskGraphReadScope } from "./task-graph-command-port.js"
 import { appendNativeUserSelfAttestations } from "./native-verification-user-evidence.js"
+import { hasUnavailableTaskGraphTerminalResults, readNativeTaskGraphTerminalAnalystReplacement, taskGraphTerminalAnalystReplacement } from "./task-graph-terminal-analyst-replacement.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 export type NativeVerificationControlProof = Readonly<{
@@ -165,9 +166,12 @@ export function nativeVerificationControlMatchesCurrentTarget(proof: NativeVerif
 
 export function nativeVerificationTypedCriteriaReady(loaded: Awaited<ReturnType<typeof loadTaskGraph>>): boolean {
   try {
+    const replacement = taskGraphTerminalAnalystReplacement(loaded)
+    if (!replacement && hasUnavailableTaskGraphTerminalResults(loaded)) return false
     const current = currentTaskGraph(loaded)
     for (const node of loaded.snapshot?.nodes ?? []) {
       if (node.verificationDisposition !== "typed") continue
+      if (node.key === replacement?.original.nodeKey || node.key === replacement?.repair.nodeKey) continue
       const view = current.nodes.find(item => item.key === node.key)
       const repaired = loaded.state?.repairSatisfiedNodeKeys?.includes(node.key) === true
       if (!view || !repaired && (view.status !== "completed" || view.verificationReport?.status !== "passed")) return false
@@ -202,8 +206,9 @@ export const readNativeVerificationTerminalProofWithClient: NativeVerificationTe
   try { candidateDigest = digestNativeVerificationValue(candidateText) } catch { return false }
   if (candidateDigest !== witness.candidateDigest) return false
 
-  const loaded = await loadTaskGraph(client, scope, true)
-  const state = await loadNativeVerificationOwnedState(client, scope, loaded.snapshot, true)
+  const loaded = await readNativeTaskGraphTerminalAnalystReplacement(client, scope, await loadTaskGraph(client, scope, true))
+  if (!loaded) return false
+  const state = await loadNativeVerificationOwnedState(client, scope, loaded.snapshot, true, loaded)
   if (!nativeVerificationTypedCriteriaReady(loaded) || !state.criteriaValid || !state.goal || state.turnGoalConflict) return false
   const proofs = await readNativeVerificationControlProofs(client, scope)
   const children = nativeVerificationFrontier(state)

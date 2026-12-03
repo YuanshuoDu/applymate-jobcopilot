@@ -83,6 +83,27 @@ function scoutResult(candidateCount = 4) {
 }
 
 describe("TaskGraph verification display projection", () => {
+  it("shows grouped coverage only when both current Scout bindings match", () => {
+    const scouts = ["a", "b"].map(key => typedNode(key, "task-" + key, "scout", scoutCriteria))
+    const criteria = [{ id: "grouped", check: {
+      kind: "findings_cover_each_scout_candidates_gte", dependencyNodeKeys: ["a", "b"], minimumPercent: 25,
+    } }]
+    const analyst = typedNode("current", "task-current", "analyst", criteria, ["a", "b"])
+    const scoutReport = report(scoutCriteria)
+    const bindings = scouts.map(node => ({ nodeKey: node.key, taskId: node.taskId, attemptCount: 1, nodeDigest: workerDigest(node),
+      resultDigest: scoutReport.resultDigest, evidenceDigest: scoutReport.evidenceDigest, reportDigest: workerDigest(publicReport(scoutReport)) }))
+    const peers = [row(rootTaskId, "orchestrator", "completed"), ...scouts.map(node =>
+      row(node.taskId, "scout", "completed", passedResult(scoutCriteria, { structuredResult: scoutResult() })))]
+    const display = (dependencyBindings: unknown) => summary([...scouts, analyst], [...peers, row(analyst.taskId, "analyst", "completed",
+      passedResult(criteria, { taskGraphVerificationReport: { ...report(criteria), dependencyBindings } }))])?.nodes[2]
+    expect(display(bindings)).toMatchObject({ status: "passed", totalCount: 1, checks: [{
+      kind: "findings_cover_scout_candidates_gte", minimumPercent: 25, status: "passed",
+    }] })
+    expect(display(bindings.slice(0, 1))).toEqual({ status: "unavailable" })
+    expect(display([bindings[0], { ...bindings[1], attemptCount: 2 }])).toEqual({ status: "unavailable" })
+    expect(JSON.stringify(display(bindings))).not.toContain("task-")
+  })
+
   it("projects the closed check kinds in snapshot order and omits private identities and evidence", () => {
     const scout = typedNode("scout", "task-scout", "scout", scoutCriteria)
     const analyst = typedNode("analyst", "task-analyst", "analyst", analystCriteria, ["scout"])
