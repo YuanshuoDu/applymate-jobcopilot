@@ -13,7 +13,7 @@ const snapshot = (revision: number | null, status: TaskGraphObjectiveProgressSta
 
 function context(content: unknown): StepContext {
   return { schemaVersion: "agent-harness.v2", sessionId: "session-1", turnId: "turn-1", stepId: "step-1",
-    inputThroughSequence: 0n, consumedInputIds: [], canonicalJson: "{}", blocks: [{ id: TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID,
+    inputThroughSequence: 0n, consumedInputIds: [], canonicalJson: "{}", blocks: [{ id: `observation:${TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID}`,
       layer: "tool_observation", role: "data", trust: "external_untrusted", source: "tool_or_subagent", content: content as never }] }
 }
 
@@ -24,6 +24,20 @@ describe("TaskGraph objective progress delta", () => {
     expect(objectiveProgressSnapshotFromContext({ ...context(snapshot(4)), blocks: [
       ...context(snapshot(4)).blocks, ...context(snapshot(4)).blocks,
     ] })).toBeNull()
+  })
+
+  it("rejects aliases and an observation without the canonical block metadata", () => {
+    const original = context(snapshot(4))
+    const observation = original.blocks[0]!
+    for (const patch of [
+      { id: TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID },
+      { id: `custom:${TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID}` },
+      { layer: "pending_input" }, { role: "instruction" }, { trust: "internal_record" }, { source: "user_input" },
+    ] as const) {
+      expect(objectiveProgressSnapshotFromContext({ ...original, blocks: [{ ...observation, ...patch }] })).toBeNull()
+    }
+    expect(objectiveProgressSnapshotFromContext({ ...original, blocks: [] })).toBeNull()
+    expect(objectiveProgressSnapshotFromContext({ ...original, blocks: [observation, { ...observation, source: "user_input" }] })).toBeNull()
   })
 
   it("rejects malformed rows, duplicate criteria, and unknown statuses", () => {

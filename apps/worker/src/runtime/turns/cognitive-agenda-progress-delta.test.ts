@@ -35,7 +35,7 @@ function context(stepId: string, snapshot?: ObjectiveProgressSnapshot, taskGraph
   return { schemaVersion: "agent-harness.v2", sessionId: rootScope.sessionId, turnId: rootScope.turnId, stepId,
     inputThroughSequence: 2n, consumedInputIds: [], canonicalJson: "{}",
     ...(taskGraphRevision === undefined ? {} : { taskGraphRevision }), blocks: snapshot ? [{
-      id: TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID, layer: "tool_observation", role: "data", trust: "external_untrusted",
+      id: `observation:${TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID}`, layer: "tool_observation", role: "data", trust: "external_untrusted",
       source: "tool_or_subagent", content: snapshot as never,
     }] : [] }
 }
