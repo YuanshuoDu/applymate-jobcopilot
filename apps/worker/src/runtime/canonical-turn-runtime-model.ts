@@ -144,7 +144,7 @@ export function modelWithUsage(runtime: HarnessModelRuntime, lease: TurnLease, a
         const { authorization, requestedOutputTokens } = attempt
         if (attempt.locallyFittedOutput) {
           if (!authorization.start) throw new UsageBridgeError("usage_start_unavailable")
-          resolveStartedOutput(authorization, authorization.maxOutputTokens, requestedOutputTokens)
+          if (resolveStartedOutput(authorization, authorization.maxOutputTokens, requestedOutputTokens) === null) throw new UsageBridgeError("output_reservation_unknown")
         }
         let started: number | null | undefined
         if (authorization.start) {
