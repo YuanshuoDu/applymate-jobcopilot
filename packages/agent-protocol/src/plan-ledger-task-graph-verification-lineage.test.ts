@@ -118,6 +118,35 @@ describe("TaskGraph verification current lineage", () => {
     expect(summary([scout, analyst], rows)?.nodes[1]).toMatchObject({ status: "passed" })
   })
 
+  it("accepts attempt-scoped Worker final item IDs up to the private result limit", () => {
+    const scoutTaskId = "subagent-00000000-0000-4000-8000-000000000001"
+    const analystTaskId = "subagent-00000000-0000-4000-8000-000000000002"
+    const workerFinalItemId = (taskId: string) => {
+      const stepId = `task:${taskId}:step:1:attempt:1`
+      return `task:${taskId}:item:final:${stepId}:attempt:1`
+    }
+    const scoutFinalItemId = workerFinalItemId(scoutTaskId)
+    const analystFinalItemId = workerFinalItemId(analystTaskId)
+    expect(scoutFinalItemId.length).toBeGreaterThan(128)
+    expect(analystFinalItemId.length).toBeGreaterThan(128)
+    expect(analystFinalItemId.length).toBeLessThanOrEqual(256)
+
+    const scout = node("scout", scoutTaskId, "scout", scoutCriteria)
+    const analyst = node("analyst", analystTaskId, "analyst", analystCriteria, ["scout"])
+    const scoutReport = report(scoutCriteria)
+    const binding = { nodeKey: "scout", taskId: scoutTaskId, attemptCount: 1, nodeDigest: workerDigest(scout),
+      resultDigest: scoutReport.resultDigest, evidenceDigest: scoutReport.evidenceDigest, reportDigest: workerDigest(publicReport(scoutReport)) }
+    const analystReport = { ...report(analystCriteria), dependencyBindings: [binding] }
+    const rows = [row(rootTaskId, "orchestrator", "running", null),
+      row(scoutTaskId, "scout", "completed", envelope(scoutReport, { finalItemId: scoutFinalItemId })),
+      row(analystTaskId, "analyst", "completed", envelope(analystReport, { finalItemId: analystFinalItemId }, "analyst"))]
+    expect(summary([scout, analyst], rows)?.nodes[1]).toMatchObject({ status: "passed" })
+
+    const overLimitRows = [rows[0], rows[1], row(analystTaskId, "analyst", "completed",
+      envelope(analystReport, { finalItemId: "x".repeat(257) }, "analyst"))]
+    expect(summary([scout, analyst], overLimitRows)?.nodes[1]).toEqual({ status: "unavailable" })
+  })
+
   it("keeps direct verification visible but fails dependent lineage closed without a server digest", () => {
     const scout = node("scout", "task-scout", "scout", scoutCriteria)
     const analyst = node("analyst", "task-analyst", "analyst", analystCriteria, ["scout"])
