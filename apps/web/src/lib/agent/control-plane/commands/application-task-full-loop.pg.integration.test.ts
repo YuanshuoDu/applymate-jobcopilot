@@ -3211,6 +3211,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     if (turnWasPaused) throw new Error("reviewed_post_intent_turn_queue_already_paused")
     const firstScope = reviewedScopes.length
     let fill: ReviewedFillWitness | undefined
+    let originalWakeScope: MultipartWakeScope | undefined
     let postIntentWorker: Child | undefined
     let baseline: FixtureStats | undefined
     let failure: string | undefined
@@ -3227,7 +3228,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
 
       stage = "original_fill"
       fill = await witnessReviewedFill("post-intent")
-      const { userId, sessionId, fillTurnId, approvalId, fillerTaskId, fillerAttemptCount } = fill
+      const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, fillerTaskId, fillerAttemptCount } = fill
       const waitItemId = "agent-wait:approval:" + approvalId
       const pending = await pollReviewed("reviewed_post_intent_waiting_fill_missing", () => testDb.agentTurn.findFirst({
         where: { id: fillTurnId, userId, sessionId, executionMode: "canonical_task_graph", status: "waiting_for_approval",
@@ -3236,6 +3237,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }), 30_000)
       const { rootTaskId } = pending
       if (!rootTaskId) throw new Error("reviewed_post_intent_original_root_missing")
+      originalWakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId,
+        priorLeaseVersion: pending.leaseVersion }
       const before = await pollReviewed("reviewed_post_intent_original_filler_missing", async () => {
         const history = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
         const filler = history.fillers[0]
@@ -3337,12 +3340,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await assertReviewedPostIntentNoSubmission(baseline)
     } catch {
       failure = "reviewed_post_intent_" + stage + "_failed"
-      if (fill && (stage === "parked" || stage === "terminal")) {
-        const { userId, sessionId, fillTurnId, approvalId } = fill
-        const safeCheckpoint = await beforeDeadline(
-          () => reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, "agent-wait:approval:" + approvalId), Date.now() + 2_000,
-        ).catch(() => ({ snapshotAvailable: false }))
+      if (originalWakeScope && (stage === "parked" || stage === "terminal")) {
+        const { userId, sessionId, fillTurnId, approvalId } = originalWakeScope
+        const [safeCheckpoint, originalWakeLane] = await Promise.all([
+          beforeDeadline(
+            () => reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, "agent-wait:approval:" + approvalId), Date.now() + 2_000,
+          ).catch(() => ({ snapshotAvailable: false })),
+          captureMultipartOriginalWakeLane(originalWakeScope),
+        ])
         failure += "; safe checkpoint=" + JSON.stringify(safeCheckpoint)
+        failure += "; original wake lane=" + JSON.stringify(originalWakeLane)
       }
     } finally {
       let cleanupStage = "queue_pause"
