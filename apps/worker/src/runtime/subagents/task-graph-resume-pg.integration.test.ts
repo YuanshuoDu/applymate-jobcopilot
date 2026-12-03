@@ -5836,7 +5836,12 @@ function createByokRecoveryDiagnostic() {
     snapshot() {
       const workerState = !bSpawned ? "not_spawned" : !worker || worker.pid === undefined ? "unavailable"
         : worker.exitCode === null && worker.signalCode === null ? "exit_not_observed" : "exited"
-      return { checkpoint, worker: workerState, handlerFailed, operations }
+      const observed = (marker: string) => worker?.output?.includes(marker) === true
+      return { checkpoint, worker: workerState, handlerFailed, operations,
+        dublin: { reclaimed: observed("P3_BYOK_DUBLIN_RECLAIMED"),
+          expectedAttempt: observed("P3_BYOK_DUBLIN_EXPECTED_ATTEMPT"),
+          historyMatched: observed("P3_BYOK_DUBLIN_HISTORY_MATCHED"),
+          recheckRequested: observed("P3_BYOK_DUBLIN_RECHECK_REQUESTED") } }
     },
   }
 }
@@ -10532,7 +10537,8 @@ describe("BYOK recovery diagnostic projection", () => {
     diagnostic.mark("a_usage_cut_verified")
     expect(diagnostic.snapshot()).toMatchObject({ checkpoint: "a_usage_cut_verified", worker: "not_spawned",
       operations: { a_turn_authorize: { routeOk: true }, b_turn_authorize: { routeOk: false } } })
-    diagnostic.mark("b_spawned", { pid: 123, exitCode: null, signalCode: null } as ProcessFixtureChild)
+    diagnostic.mark("b_spawned", { pid: 123, exitCode: null, signalCode: null,
+      output: ["P3_BYOK_DUBLIN_RECLAIMED", "private-fixture-data"] } as ProcessFixtureChild)
     diagnostic.note("turn", "authorize", "received")
     diagnostic.note("turn", "authorize", "routeOk")
     diagnostic.note("unknown", "authorize", "received")
@@ -10540,8 +10546,10 @@ describe("BYOK recovery diagnostic projection", () => {
     diagnostic.note("unknown", "settle", "routeFailed")
     expect(diagnostic.snapshot()).toMatchObject({ checkpoint: "b_spawned", worker: "exit_not_observed",
       operations: { b_turn_authorize: { received: true, routeOk: true }, b_unknown_authorize: { received: true },
-        b_unknown_start: { routeRejected: true }, b_unknown_settle: { routeFailed: true } } })
+        b_unknown_start: { routeRejected: true }, b_unknown_settle: { routeFailed: true } },
+      dublin: { reclaimed: true, expectedAttempt: false, historyMatched: false, recheckRequested: false } })
     expect(JSON.stringify(diagnostic.snapshot())).not.toContain("123")
+    expect(JSON.stringify(diagnostic.snapshot())).not.toContain("private-fixture-data")
   })
 })
 
@@ -20978,7 +20986,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       if (expiredDublinLease.rowCount !== 1) throw new Error("Exact killed Dublin lease was not expired for normal reclaim")
       }
 
-      resumeWorker = startTaskGraphRestartWorker("resume-successive-replan", { ...fixtureInput, dublinAttemptBeforeRestart }, {
+      resumeWorker = startTaskGraphRestartWorker("resume-successive-replan", { ...fixtureInput, dublinAttemptBeforeRestart,
+        ...(byok ? { byokExpectedDublinTaskId: dublinTaskId } : {}) }, {
         ...workerEnv, NODE_ENV: "test", AGENT_RUNTIME_PG_TEST_RECOVERY_TRACE_TASK_ID: dublinTaskId,
       })
       markByok("b_spawned", resumeWorker)

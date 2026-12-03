@@ -1,6 +1,45 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import type { Socket } from "node:net"
 import type { Pool } from "pg"
+import { isDeepStrictEqual } from "node:util"
+import type { ModelMessage } from "@jobcopilot/agent-model"
+
+export function isByokRecoveredTarget(input: {
+  enabled: unknown; mode: unknown; taskId: unknown; expectedTaskId: unknown; attempt: unknown; previousAttempt: unknown
+}): boolean {
+  return input.enabled === true && input.mode === "resume-successive-replan"
+    && typeof input.taskId === "string" && input.taskId.length > 0 && input.taskId === input.expectedTaskId
+    && typeof input.attempt === "number" && Number.isSafeInteger(input.attempt)
+    && typeof input.previousAttempt === "number" && Number.isSafeInteger(input.previousAttempt)
+    && input.previousAttempt >= 1 && input.attempt > input.previousAttempt
+}
+
+export function readRestoredByokSearch(request: { readonly messages: readonly ModelMessage[] }, expectedInput: unknown): { result: unknown } | null {
+  const uses: { id: unknown; position: number }[] = []
+  let position = 0
+  for (const message of request.messages) for (const part of message.content) {
+    if (message.role === "assistant" && part.type === "tool_use" && part.name === "jobs.search"
+      && isDeepStrictEqual(part.input, expectedInput)) uses.push({ id: part.id, position })
+    position++
+  }
+  if (uses.length !== 1 || typeof uses[0]!.id !== "string" || !uses[0]!.id.trim()) return null
+  const match = uses[0]!
+  let useCount = 0, resultCount = 0, resultPosition = -1, resultContent: string | null = null
+  position = 0
+  for (const message of request.messages) for (const part of message.content) {
+    if (message.role === "assistant" && part.type === "tool_use" && part.id === match.id) useCount++
+    if (part.type === "tool_result" && part.toolUseId === match.id) {
+      resultCount++
+      if (message.role === "tool" && part.isError !== true && typeof part.content === "string") {
+        resultPosition = position
+        resultContent = part.content
+      }
+    }
+    position++
+  }
+  if (useCount !== 1 || resultCount !== 1 || resultPosition <= match.position || resultContent === null) return null
+  try { return { result: JSON.parse(resultContent) as unknown } } catch { return null }
+}
 
 const USAGE_PATH = "/api/internal/agent-runtime/usage"
 const MAX_BODY_BYTES = 16_384

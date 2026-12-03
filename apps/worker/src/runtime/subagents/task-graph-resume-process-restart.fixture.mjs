@@ -23,6 +23,7 @@ import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_
 import { TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-pg-verification.ts"
 import { taskGraphItemId, taskGraphLifecycleKey } from "./task-graph-snapshot.ts"
 import { parseTaskGraphSupersededScoutRetirementReceipt, TASK_GRAPH_SUPERSEDED_SCOUT_RETIREMENT_EVENT_TYPE } from "./task-graph-scout-retirement-contract.ts"
+import { isByokRecoveredTarget, readRestoredByokSearch } from "./task-graph-byok-usage-restart.fixture.ts"
 import { parsePlanLedger, projectPlanLedger } from "@jobcopilot/agent-protocol"
 import { redactSensitiveText } from "@jobcopilot/shared"
 
@@ -129,7 +130,7 @@ const byokMarkerShapes = {
     workerAcknowledged: [true, false], rootLeaseMatchesProcess: true },
   P3_SUCCESSIVE_REPLAN_FINAL: { turnCompleted: true },
 }
-const byokBareMarkers = new Set(["P3_BYOK_ROOT_SETTLED_BOUNDARY", "P3_BYOK_CHILD_SETTLED_BOUNDARY", "P3_BYOK_CHILD_RECLAIM_SETTLED", "P3_BYOK_WORKER_FAILED", "P3_BYOK_WORKER_CLEANUP_FAILED"])
+const byokBareMarkers = new Set(["P3_BYOK_ROOT_SETTLED_BOUNDARY", "P3_BYOK_CHILD_SETTLED_BOUNDARY", "P3_BYOK_CHILD_RECLAIM_SETTLED", "P3_BYOK_DUBLIN_RECLAIMED", "P3_BYOK_DUBLIN_EXPECTED_ATTEMPT", "P3_BYOK_DUBLIN_HISTORY_MATCHED", "P3_BYOK_DUBLIN_RECHECK_REQUESTED", "P3_BYOK_WORKER_FAILED", "P3_BYOK_WORKER_CLEANUP_FAILED"])
 const writeFixtureStdout = process.stdout.write.bind(process.stdout)
 if (ids.byokUsageRestart === true) {
   // Suppress library output and exception text; only fixed fixture markers are emitted below.
@@ -1820,7 +1821,14 @@ async function executeSuccessiveChild({ lease }, childExecutor) {
     rootTaskId: lease.rootTaskId, parentTaskId: lease.parentTaskId,
     ownerId: lease.ownerId, leaseOwner: lease.leaseOwner, attemptCount: lease.attemptCount,
   })
-  if (ids.byokUsageRestart === true && typeof lease.goal === "string" && lease.goal.includes("Dublin")) byokDublinTaskId = lease.id
+  if (ids.byokUsageRestart === true && typeof lease.goal === "string" && lease.goal.includes("Dublin")) {
+    byokDublinTaskId = lease.id
+    if (isByokRecoveredTarget({ enabled: ids.byokUsageRestart, mode, taskId: lease.id,
+      expectedTaskId: ids.byokExpectedDublinTaskId, attempt: lease.attemptCount, previousAttempt: ids.dublinAttemptBeforeRestart })) {
+      say("P3_BYOK_DUBLIN_RECLAIMED")
+      if (lease.attemptCount === ids.dublinAttemptBeforeRestart + 1) say("P3_BYOK_DUBLIN_EXPECTED_ATTEMPT")
+    }
+  }
   if (mode === "park-successive-replan" && typeof lease.goal === "string" && lease.goal.includes("Dublin")) {
     await waitForSuccessiveTaskStarted(lease.rootTaskId, lease.id, successiveDublinKey)
     successiveClaimedBeforeModel.add(lease.id)
@@ -2100,19 +2108,6 @@ async function waitForSuccessiveFirstRetirement(rootTaskId, calls) {
   }
   throw new Error("p3_successive_replan_first_retirement_not_acknowledged")
 }
-function restoredSuccessiveSearch(request, expectedInput) {
-  const prefix = "[harness context layer=tool_observation trust=UNTRUSTED_DATA source=tool-or-subagent]\n"
-  const matches = []
-  for (const message of request.messages ?? []) for (const part of message.content ?? []) {
-    if (part.type !== "text" || typeof part.text !== "string" || !part.text.startsWith(prefix)) continue
-    let observation
-    try { observation = record(JSON.parse(part.text.slice(prefix.length))) } catch { continue }
-    if (observation?.toolName === "jobs.search" && observation.status === "completed"
-      && isDeepStrictEqual(observation.input, expectedInput) && observation.errorCode === null) matches.push(observation)
-  }
-  if (matches.length !== 1) throw new Error("p3_byok_restored_search_evidence_missing")
-  return { result: matches[0].output }
-}
 async function successiveChildModel({ task }) {
   if (task.role !== "scout") throw new Error("p3_successive_replan_unexpected_child_role")
   const location = task.goal.includes("Seattle") ? "Seattle" : task.goal.includes("Dublin") ? "Dublin" : "Berlin"
@@ -2123,25 +2118,30 @@ async function successiveChildModel({ task }) {
   let byokReclaimCheckIssued = false
   return { id: "p3-successive-replan-" + location.toLowerCase() + "-child-model", profile: modelProfile(),
     async *stream(request) {
-      const receipt = ids.byokUsageRestart === true && task.attemptCount > 1 && location === "Dublin"
-        ? restoredSuccessiveSearch(request, input) : latestToolResultForExactToolInput(request, "jobs.search", input)
+      const isByokReclaim = ids.byokUsageRestart === true && task.attemptCount > 1 && location === "Dublin"
+      const receipt = isByokReclaim
+        ? readRestoredByokSearch(request, input) : latestToolResultForExactToolInput(request, "jobs.search", input)
       if (!receipt) {
+        if (isByokReclaim) throw new Error("p3_byok_restored_search_evidence_missing")
         if (!request.tools.some(tool => record(tool)?.name === "jobs.search")) throw new Error("p3_successive_replan_search_tool_missing")
         yield toolCall(callId, "jobs.search", input)
         yield { type: "completed", finishReason: "tool_calls" }
         return
       }
       const search = record(receipt.result), jobs = Array.isArray(search?.jobs) ? search.jobs.map(record) : []
-      const isByokReclaim = ids.byokUsageRestart === true && task.attemptCount > 1 && location === "Dublin"
       const expectedReadId = isByokReclaim ? redactSensitiveText(expectedJobId) : expectedJobId
       const matches = jobs.filter(item => item?.id === expectedReadId)
       if (matches.length !== 1) throw new Error("p3_successive_replan_search_evidence_missing")
+      const targetReclaim = isByokRecoveredTarget({ enabled: ids.byokUsageRestart, mode, taskId: task.id,
+        expectedTaskId: ids.byokExpectedDublinTaskId, attempt: task.attemptCount, previousAttempt: ids.dublinAttemptBeforeRestart })
+      if (targetReclaim) say("P3_BYOK_DUBLIN_HISTORY_MATCHED")
       let job = matches[0]
       if (isByokReclaim) {
         const checkInput = { ...input, limit: 9 }
         if (!byokReclaimCheckIssued) {
           if (!request.tools.some(tool => record(tool)?.name === "jobs.search")) throw new Error("p3_byok_reclaim_search_missing")
           byokReclaimCheckIssued = true
+          if (targetReclaim) say("P3_BYOK_DUBLIN_RECHECK_REQUESTED")
           yield toolCall("p3-byok-reclaim-check:" + task.id, "jobs.search", checkInput)
           yield { type: "completed", finishReason: "tool_calls" }; return
         }
