@@ -26,7 +26,6 @@ type StoredOutcome = Readonly<{
 type MutableOutcome = { sourceTurnId: string; sourceRootTaskId: string; sourceSessionDiffers: true; terminalSequence: string
   terminalXid8: string; terminalWitnessEventId: string
   taskGraph: { revision: number; nodes: SafeNode[] }; sourceNodeOrdinals: number[]; nodeLessons?: (RootTaskHistoryNodeLesson | null)[] }
-
 export type RootTaskHistoryObjectiveSnapshotIdentity = Readonly<{
   schemaVersion: string; sessionId: string; userId: string; authorizationEventId: string; consentVersion: number
   gateEnabledAtCapture: boolean; objectiveDigest: string; canonicalOrigin: string; intentKind: string | null
@@ -221,7 +220,7 @@ function parseStoredPayload(value: unknown, expected: RootTaskHistoryObjectiveSn
         if (rawLesson === null) { lessons.push(null); continue }
         const parsed = parseRootTaskHistoryNodeLesson(rawLesson, role(nodes[index]!.templateId), nodes[index]!.status)
         const safe = parsed && sanitizeRootTaskHistoryNodeLessonForCrossSession(parsed)
-        if (!safe || JSON.stringify(safe) !== JSON.stringify(rawLesson)) return null
+        if (!safe || JSON.stringify(toRepositoryJson(safe)) !== JSON.stringify(toRepositoryJson(rawLesson))) return null
         lessons.push(safe)
       }
     }
