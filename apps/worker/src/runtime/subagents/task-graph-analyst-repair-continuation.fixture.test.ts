@@ -1,8 +1,12 @@
 import { MODEL_SCHEMA_VERSION, type HarnessModelRequest, type ModelStreamEvent } from "@jobcopilot/agent-model"
 import { describe, expect, it, vi } from "vitest"
+import { resolveRootTaskVerificationRequirements } from "../context/root-task-objective.js"
+import { appendTaskGraphProposal, createInitialTaskGraphState, TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
+import { evaluateTaskGraphObjectiveCoverage } from "../planning/task-graph-objective-coverage.js"
+import { TASK_GRAPH_TEMPLATES } from "./task-graph-templates.js"
 import {
   createRepairContinuationChildAdapter, deltaRepairContinuationNode, freshRepairContinuationNode, initialRepairContinuationNodes,
-  obsoleteRepairContinuationNode, repairContinuationJobIds, repairContinuationScoutKeys,
+  obsoleteRepairContinuationNode, repairContinuationJobIds, repairContinuationRequirements, repairContinuationScoutKeys,
 } from "./task-graph-analyst-repair-continuation.fixture.js"
 
 async function collect(events: AsyncIterable<ModelStreamEvent>): Promise<ModelStreamEvent[]> {
@@ -13,6 +17,30 @@ async function collect(events: AsyncIterable<ModelStreamEvent>): Promise<ModelSt
 
 describe("protected Analyst continuation inputs", () => {
   const groups = [["a1", "a2", "a3", "a4"], ["b1", "b2", "b3", "b4"]] as const
+
+  it("assigns the Web Objective's candidate count to one Scout lineage and keeps both four-job checks", () => {
+    const coverage = (nodes: readonly unknown[]) => {
+      const graph = appendTaskGraphProposal(createInitialTaskGraphState(), { expectedRevision: 0, nodes }, {
+        registeredTemplateIds: new Set(Object.keys(TASK_GRAPH_TEMPLATES)), maxNodes: TASK_GRAPH_LIMITS.maxNodes, maxDepth: TASK_GRAPH_LIMITS.maxDepth,
+      })
+      if (!graph.ok) throw new Error(graph.error.code)
+      const requirements = resolveRootTaskVerificationRequirements({ verificationRequirements: repairContinuationRequirements })
+      expect(requirements.status).toBe("valid")
+      return evaluateTaskGraphObjectiveCoverage(requirements, graph.state.nodes, TASK_GRAPH_TEMPLATES, "fixture-root")
+    }
+
+    const [first, second] = initialRepairContinuationNodes
+    if (!first || !second) throw new Error("Missing the first two Scout groups")
+    const fourCandidates = { kind: "candidate_count_gte", minimum: 4 }
+    expect(first.verification.criteria).toEqual([{ id: "candidate-count", check: fourCandidates }])
+    expect(second.verification.criteria).toEqual([{ id: "second-cohort-count", check: fourCandidates }])
+    expect(coverage(initialRepairContinuationNodes)).toEqual({ status: "covered" })
+    const duplicateLineage = initialRepairContinuationNodes.map(node =>
+      node.key === "scout-b" ? { ...node, verification: first.verification } : node)
+    expect(coverage(duplicateLineage)).toEqual({ status: "incomplete", requirements: [
+      { id: "candidate-count", role: "scout", ...fourCandidates },
+    ] })
+  })
 
   it("uses only the missing group for the delta and both groups for the current Analyst", () => {
     expect(repairContinuationJobIds("scout-a", groups)).toEqual(groups[0])

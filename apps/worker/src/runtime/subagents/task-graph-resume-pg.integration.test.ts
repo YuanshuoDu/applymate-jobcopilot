@@ -68,7 +68,7 @@ import { verifyCompletedScoutDependencies } from "./task-graph-pg-completed-depe
 import {
   createRepairContinuationChildAdapter, deltaRepairContinuationNode, freshRepairContinuationNode, initialRepairContinuationNodes,
   obsoleteRepairContinuationNode, readRepairContinuationFinalFacts, repairContinuationCriterionId, repairContinuationJobIds,
-  repairContinuationLocations, repairContinuationObjective,
+  repairContinuationLocations, repairContinuationObjective, repairContinuationScoutCriterionIds,
   repairContinuationProfile, repairContinuationRequirements, repairContinuationScoutKeys, repairContinuationSteer,
   type RepairContinuationChildKey, type RepairContinuationGroups,
 } from "./task-graph-analyst-repair-continuation.fixture.js"
@@ -24398,7 +24398,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
                 expect(node(key)).toMatchObject({ taskId: requiredTaskId(key), status, resultProjection: { availability: "unavailable" } })
                 expect(node(key)).not.toHaveProperty("verificationReport")
               }
-              for (const key of repairContinuationScoutKeys) expectPassedVerificationReport(node(key)?.verificationReport, "candidate-count")
+              for (const key of repairContinuationScoutKeys) {
+                expectPassedVerificationReport(node(key)?.verificationReport, repairContinuationScoutCriterionIds[key])
+              }
               yield plan("fresh-plan", [freshRepairContinuationNode])
             } else if (phase === "fresh" && round === 2) {
               takePlan("fresh-plan", ["fresh-analysis"])

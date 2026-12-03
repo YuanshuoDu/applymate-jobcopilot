@@ -13,6 +13,7 @@ export const repairContinuationScoutKeys = ["scout-a", "scout-b"] as const
 export const repairContinuationCriterionId = "each-scout"
 const findingCount = { id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } } as const
 const candidateCount = { id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 4 } } as const
+export const repairContinuationScoutCriterionIds = { "scout-a": candidateCount.id, "scout-b": "second-cohort-count" } as const
 export const repairContinuationRequirements = {
   schemaVersion: "agent-harness.v2.objective-requirements.v1", requirements: [candidateCount, findingCount],
 } as const
@@ -20,14 +21,15 @@ const coverage = { id: repairContinuationCriterionId, check: { kind: "findings_c
   dependencyNodeKeys: repairContinuationScoutKeys, minimumPercent: 25 } } as const
 const analystVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst",
   criteria: [coverage, findingCount] } as const
-const scoutVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
-  criteria: [candidateCount] } as const
 const analysis = { key: "analysis", templateId: "analyst", goal: repairContinuationObjective,
   successCriteria: ["Verify one finding from each group"], dependsOn: repairContinuationScoutKeys, verification: analystVerification } as const
 
 export const initialRepairContinuationNodes = [
   ...repairContinuationScoutKeys.map((key, index) => ({ key, templateId: "scout", goal: "Discover fixture group " + (index + 1),
-    successCriteria: ["Return four evidence-bound candidates"], dependsOn: [], verification: scoutVerification })),
+    successCriteria: ["Return four evidence-bound candidates"], dependsOn: [], verification: {
+      schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout" as const,
+      criteria: [{ ...candidateCount, id: repairContinuationScoutCriterionIds[key] }],
+    } })),
   analysis,
 ]
 export const freshRepairContinuationNode = { ...analysis, key: "fresh-analysis", goal: "Verify findings for both confirmed Dublin Scout cohorts" } as const
