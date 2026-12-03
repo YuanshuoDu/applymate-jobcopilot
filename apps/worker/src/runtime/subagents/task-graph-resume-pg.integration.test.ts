@@ -12,7 +12,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import type { HarnessModelRequest, ModelAdapter } from "@jobcopilot/agent-model"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import { formatObjectiveLocationSteerMessage } from "@jobcopilot/agent-protocol"
-import { canonicalJson, redactSensitiveText } from "@jobcopilot/shared"
+import { canonicalJson, redactAgentEvent, redactSensitiveText } from "@jobcopilot/shared"
 import {
   OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
   PLAN_LEDGER_SCHEMA_VERSION,
@@ -46,7 +46,7 @@ import { loadCanonicalTurnState } from "../canonical-turn-state.js"
 import { resolveRootTaskVerificationRequirements } from "../context/root-task-objective.js"
 import { loadTaskGraphCurrentObservation, mergeTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
 import { createPgInputClaimStore, createPgInputClaimTransaction } from "../context/input-claim-store.js"
-import { createPgContextOwnerFence, StepContextBuilder } from "../context/step-context-builder.js"
+import { createPgContextOwnerFence, StepContextBuilder, type StepContext } from "../context/step-context-builder.js"
 import { attachAnalystCoverageCandidate, readAnalystCoverageBasis, type AnalystCoverageCandidate } from "../context/task-graph-analyst-coverage-context.js"
 import { checkTaskGraphTerminalVerification, TASK_GRAPH_VERIFICATION_BLOCKER } from "../turns/turn-execution-completion-gate.js"
 import { executionOwnerFence } from "../execution-owner.js"
@@ -85,6 +85,8 @@ import { createWorkerUsageAuthorizer, type WorkerUsageSettlementInput } from "..
 import { readTaskGraphConfirmedLocationSteer } from "./task-graph-confirmed-location-steer.js"
 import { parseTaskGraphSupersededScoutRetirementReceipt, TASK_GRAPH_SUPERSEDED_SCOUT_RETIREMENT_EVENT_TYPE } from "./task-graph-scout-retirement-contract.js"
 import { readSteeringReconciliationState } from "./steering-reconciliation-read.js"
+import { buildCognitiveActionAgenda } from "../turns/cognitive-action-agenda.js"
+import { buildCognitiveAgendaReceipt, cognitiveAgendaReceiptIdempotencyKey } from "../turns/cognitive-agenda-receipt.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const authorizeUnreservedUsage = async () => ({
@@ -23746,6 +23748,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   it("keeps the ordinary input checkpoint claim prompt when its optional coverage row is locked", async () => {
     const value = coverageAdvisoryOwner
     const taskStore = new PgSubagentTaskStore(pool!, 300_000)
+    const clientMessageId = `p3-coverage-advisory:${value.suffix}`
+    const inputParts = [{ type: "text" as const, text: "Keep the ordinary checkpoint claim available" }]
     const root = await taskStore.create({
       userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, role: "orchestrator", taskType: "root",
       goal: "Keep the ordinary checkpoint claim available", allowedActions: ["agent.plan", "agent.wait"],
@@ -23755,7 +23759,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const linked = await pool!.query(`UPDATE "agent_turns" SET "rootTaskId" = $2, "input" = $3::jsonb,
         "executionMode" = 'canonical_task_graph', "updatedAt" = CURRENT_TIMESTAMP
       WHERE "id" = $1 AND "sessionId" = $4 AND "userId" = $5 AND "status" = 'waiting_for_user' AND "rootTaskId" IS NULL`, [
-      value.turnId, root.id, JSON.stringify({ goal: "Keep the ordinary checkpoint claim available", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }),
+      value.turnId, root.id, JSON.stringify({ goal: "Keep the ordinary checkpoint claim available", content: inputParts,
+        clientMessageId, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }),
       value.sessionId, value.userId,
     ])
     if (linked.rowCount !== 1) throw new Error("Coverage advisory fixture root could not be linked")
@@ -23777,13 +23782,73 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const next = await seedClient.query<{ eventSequence: string | bigint }>(`UPDATE "agent_sessions"
         SET "eventSequence" = "eventSequence" + 1 WHERE "id" = $1 AND "userId" = $2 RETURNING "eventSequence"`,
       [value.sessionId, value.userId])
-      if (String(next.rows[0]?.eventSequence) !== "1") throw new Error("Coverage advisory fixture sequence changed")
+      const acceptedSequenceValue = next.rows[0]?.eventSequence
+      if (acceptedSequenceValue === undefined || String(acceptedSequenceValue) !== "1") {
+        throw new Error("Coverage advisory fixture sequence changed")
+      }
+      const acceptedSequence = BigInt(acceptedSequenceValue)
+      const acceptedItemId = `p3-coverage-advisory-item-${value.suffix}`
+      const acceptedEventId = `p3-coverage-advisory-event-${value.suffix}`
+      const acceptedOutboxId = `p3-coverage-advisory-outbox-${value.suffix}`
+      const disposition = "started"
+      const acceptedPayload = redactAgentEvent({
+        type: "input.accepted", body: "",
+        data: { inputId, clientMessageId, delivery: "follow_up", source: "user", disposition },
+        routing: { sessionId: value.sessionId, turnId: value.turnId, itemId: acceptedItemId, taskId: null,
+          actor: "user", correlationId: value.turnId, causationId: null, outboxTopic: "agent.session.event" },
+      }).data
+      if (!acceptedPayload || Array.isArray(acceptedPayload) || typeof acceptedPayload !== "object") {
+        throw new Error("Coverage advisory fixture could not redact its original accepted input")
+      }
+      await seedClient.query(`INSERT INTO "agent_items"
+        ("id", "sessionId", "turnId", "stepId", "taskId", "type", "status", "phase", "revision", "content", "startedAt", "completedAt", "updatedAt")
+        VALUES ($1, $2, $3, NULL, NULL, 'user_message', 'completed', 'commentary', 0, $4::jsonb,
+          CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+      [acceptedItemId, value.sessionId, value.turnId,
+        JSON.stringify({ parts: inputParts, clientMessageId, source: "user", disposition })])
+      const acceptedKey = `agent-command:${clientMessageId}`
+      await seedClient.query(`INSERT INTO "agent_events"
+        ("id", "sessionId", "turnId", "itemId", "taskId", "sequence", "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload")
+        VALUES ($1, $2, $3, $4, NULL, $5, 'input.accepted', 'user', $3, NULL, $6, $7::jsonb)`,
+      [acceptedEventId, value.sessionId, value.turnId, acceptedItemId, acceptedSequence, acceptedKey, JSON.stringify(acceptedPayload)])
       await seedClient.query(`INSERT INTO "agent_inputs"
         ("id", "sessionId", "targetTurnId", "userId", "clientMessageId", "delivery", "status", "content",
          "acceptedSequence", "consumedByStepId", "consumedAt")
-        VALUES ($1, $2, $3, $4, $5, 'steer', 'consumed', $6::jsonb, 1, $7, CURRENT_TIMESTAMP)`,
-      [inputId, value.sessionId, value.turnId, value.userId, `p3-coverage-advisory:${value.suffix}`,
-        JSON.stringify([{ type: "text", text: "Already checkpointed fixture input" }]), stepId])
+        VALUES ($1, $2, $3, $4, $5, 'follow_up', 'consumed', $6::jsonb, $7, $8, CURRENT_TIMESTAMP)`,
+      [inputId, value.sessionId, value.turnId, value.userId, clientMessageId, JSON.stringify(inputParts), acceptedSequence, stepId])
+      const acceptedOutboxPayload = { eventId: acceptedEventId, sessionId: value.sessionId, turnId: value.turnId,
+        itemId: acceptedItemId, taskId: null, sequence: acceptedSequence.toString(), type: "input.accepted", actor: "user",
+        correlationId: value.turnId, causationId: null, idempotencyKey: acceptedKey, payload: acceptedPayload }
+      await seedClient.query(`INSERT INTO "agent_outbox" ("id", "topic", "aggregateId", "idempotencyKey", "payload")
+        VALUES ($1, 'agent.session.event', $2, $3, $4::jsonb)`,
+      [acceptedOutboxId, value.sessionId, `agent-event:${acceptedEventId}`, JSON.stringify(acceptedOutboxPayload)])
+
+      const agendaSequenceResult = await seedClient.query<{ eventSequence: string | bigint }>(`UPDATE "agent_sessions"
+        SET "eventSequence" = "eventSequence" + 1 WHERE "id" = $1 AND "userId" = $2 RETURNING "eventSequence"`,
+      [value.sessionId, value.userId])
+      const agendaSequenceValue = agendaSequenceResult.rows[0]?.eventSequence
+      if (agendaSequenceValue === undefined || String(agendaSequenceValue) !== "2") {
+        throw new Error("Coverage advisory agenda sequence changed")
+      }
+      const agendaContext: StepContext = { schemaVersion: "agent-harness.v2", sessionId: value.sessionId, turnId: value.turnId,
+        stepId, inputThroughSequence: acceptedSequence, consumedInputIds: [inputId], blocks: [], canonicalJson: "{}", taskGraphRevision: 0 }
+      const agenda = buildCognitiveActionAgenda(agendaContext)
+      const agendaReceipt = buildCognitiveAgendaReceipt({ sessionId: value.sessionId, turnId: value.turnId,
+        taskId: root.id, stepId, agenda, inputThroughSequence: acceptedSequence, consumedInputIds: [inputId] })
+      const agendaKey = cognitiveAgendaReceiptIdempotencyKey(stepId)
+      if (!agendaReceipt || !agendaKey) throw new Error("Coverage advisory fixture could not build its owned agenda")
+      const agendaEventId = `p3-coverage-advisory-agenda-${value.suffix}`
+      const agendaOutboxId = `p3-coverage-advisory-agenda-outbox-${value.suffix}`
+      await seedClient.query(`INSERT INTO "agent_events"
+        ("id", "sessionId", "turnId", "itemId", "taskId", "sequence", "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload")
+        VALUES ($1, $2, $3, NULL, $4, $5, 'cognitive.agenda', 'orchestrator', $6, NULL, $7, $8::jsonb)`,
+      [agendaEventId, value.sessionId, value.turnId, root.id, BigInt(agendaSequenceValue), stepId, agendaKey, JSON.stringify(agendaReceipt)])
+      const agendaOutboxPayload = { eventId: agendaEventId, sessionId: value.sessionId, turnId: value.turnId,
+        itemId: null, taskId: root.id, sequence: String(agendaSequenceValue), type: "cognitive.agenda", actor: "orchestrator",
+        correlationId: stepId, causationId: null, idempotencyKey: agendaKey, payload: agendaReceipt }
+      await seedClient.query(`INSERT INTO "agent_outbox" ("id", "topic", "aggregateId", "idempotencyKey", "payload")
+        VALUES ($1, 'agent.session.event', $2, $3, $4::jsonb)`,
+      [agendaOutboxId, value.sessionId, `agent-event:${agendaEventId}`, JSON.stringify(agendaOutboxPayload)])
       await seedClient.query("COMMIT")
     } catch (error: unknown) {
       await seedClient.query("ROLLBACK").catch(() => undefined)
