@@ -1446,6 +1446,107 @@ jobs:
         env:
           AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
         run: pnpm --filter @jobcopilot/worker exec vitest run src/runtime/turns/recovery-scanner-lock-order-pg.integration.test.ts
+      - name: Verify authenticated V5 final Workbench source on disposable services
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          AGENT_TURN_REDIS_TEST_URL: redis://127.0.0.1:6379/15
+          AGENT_TURN_REDIS_TEST_DISPOSABLE: "true"
+        run: |
+          set -euo pipefail
+          test "$CI" = true
+          test "$RUNNER_OS" = Linux
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = true
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = true
+          test "$AGENT_TURN_REDIS_TEST_URL" = "redis://127.0.0.1:6379/15"
+          test "$AGENT_TURN_REDIS_TEST_DISPOSABLE" = true
+          test -z "${AGENT_PREVIEW_FIXTURE:-}"
+          test -S /var/run/docker.sock
+          docker_local() { env -u DOCKER_HOST -u DOCKER_CONTEXT docker --host unix:///var/run/docker.sock "$@"; }
+          pg_image=pgvector/pgvector:pg16
+          redis_image=redis:7.4-alpine
+          docker_local image inspect "$pg_image" "$redis_image" >/dev/null
+          image="applymate-workbench-v5-ci:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if docker_local image inspect "$image" >/dev/null 2>&1; then
+            echo 'Refusing to reuse an existing V5 Workbench fixture image' >&2
+            exit 1
+          fi
+          context="$(mktemp -d)"
+          database='' redis='' fixture=''
+          built_image=false
+          cleanup() {
+            local result=$? failed=0
+            trap - EXIT
+            for id in "$fixture" "$redis" "$database"; do
+              if [ -n "$id" ]; then docker_local rm -fv "$id" >/dev/null || failed=1; fi
+            done
+            if "$built_image"; then docker_local image rm "$image" >/dev/null || failed=1; fi
+            rm -rf -- "$context" || failed=1
+            if [ "$result" -ne 0 ]; then exit "$result"; fi
+            exit "$failed"
+          }
+          trap cleanup EXIT
+          git archive HEAD | tar -x -C "$context"
+          docker_local build -f "$context/e2e/application-authenticated.Dockerfile" -t "$image" "$context"
+          built_image=true
+
+          # Three containers share a private network namespace with only loopback.
+          database="$(docker_local create --pull never --network none -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=applymate_agent_brain_ci "$pg_image" postgres -c listen_addresses=127.0.0.1)"
+          test "$(docker_local inspect -f '{{.HostConfig.NetworkMode}}' "$database")" = none
+          docker_local start "$database" >/dev/null
+          loopback="container:$database"
+          redis="$(docker_local create --pull never --network "$loopback" "$redis_image" redis-server --bind 127.0.0.1)"
+          test "$(docker_local inspect -f '{{.HostConfig.NetworkMode}}' "$redis")" = "$loopback"
+          docker_local start "$redis" >/dev/null
+          for attempt in $(seq 1 60); do
+            if docker_local exec "$database" pg_isready -h 127.0.0.1 -U postgres -d applymate_agent_brain_ci >/dev/null \
+              && docker_local exec "$redis" redis-cli -h 127.0.0.1 ping | grep -qx PONG; then break; fi
+            test "$attempt" -lt 60
+            sleep 1
+          done
+
+          fixture="$(docker_local create --pull never --interactive --init --network "$loopback" --cap-drop ALL --security-opt no-new-privileges \
+            -e CI=true -e PLATFORM_ENV=development -e RLS_RUNTIME_MODE=off \
+            -e AGENT_RUNTIME_PG_TEST_URL -e AGENT_RUNTIME_PG_TEST_REQUIRED -e AGENT_RUNTIME_PG_TEST_DISPOSABLE \
+            -e AGENT_TURN_REDIS_TEST_URL -e AGENT_TURN_REDIS_TEST_DISPOSABLE "$image" bash -se)"
+          test "$(docker_local inspect -f '{{.HostConfig.NetworkMode}}' "$fixture")" = "$loopback"
+          docker_local start --attach --interactive "$fixture" <<'WORKBENCH'
+          set -euo pipefail
+          node -e 'const nets = Object.values(require("node:os").networkInterfaces()).flat();
+            if (nets.some(net => !net.internal) || !nets.some(net => net.address === "127.0.0.1")) throw Error("Workbench requires loopback only")'
+          test -z "${AGENT_PREVIEW_FIXTURE:-}"
+          export DATABASE_URL="$AGENT_RUNTIME_PG_TEST_URL" DIRECT_URL="$AGENT_RUNTIME_PG_TEST_URL" REDIS_URL="$AGENT_TURN_REDIS_TEST_URL"
+          export AGENT_REVIEWED_FINAL_WORKBENCH_ORIGIN=http://127.0.0.1:3100
+          export AGENT_REVIEWED_FINAL_WORKBENCH_V5_ONLY=true
+          export AUTH_URL="$AGENT_REVIEWED_FINAL_WORKBENCH_ORIGIN" NEXTAUTH_URL="$AGENT_REVIEWED_FINAL_WORKBENCH_ORIGIN"
+          export AUTH_SECRET="$(node -p 'require("node:crypto").randomBytes(32).toString("base64url")')"
+          export NODE_OPTIONS=--max-old-space-size=4096
+          pnpm --filter @jobcopilot/web exec prisma migrate deploy --schema prisma/schema.prisma
+          pnpm --filter web exec next start --hostname 127.0.0.1 --port 3100 >/tmp/workbench-next.log 2>&1 &
+          next_pid=$!
+          trap 'kill "$next_pid" 2>/dev/null || true' EXIT
+          node --input-type=module <<'READY'
+          const login = 'http://127.0.0.1:3100/login'
+          const deadline = Date.now() + 90_000
+          while (Date.now() < deadline) {
+            try {
+              const timeout = Math.max(1, Math.min(1000, deadline - Date.now()))
+              const response = await fetch(login, { redirect: 'error', signal: AbortSignal.timeout(timeout) })
+              await response.body?.cancel()
+              if (response.status === 200) process.exit(0)
+            } catch {}
+            await new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(1000, deadline - Date.now()))))
+          }
+          throw Error('Disposable Workbench login did not become ready')
+          READY
+          pnpm --filter @jobcopilot/worker exec vitest run --no-color --no-file-parallelism \
+            --testNamePattern 'restarts a two-Scout delta repair and adopts a fresh verified Analyst on the same Root$' \
+            src/runtime/subagents/task-graph-resume-pg.integration.test.ts | tee /tmp/reviewed-final-workbench-v5-vitest.log
+          test "$(grep -Fxc REVIEWED_FINAL_WORKBENCH_V5_VERIFIED /tmp/reviewed-final-workbench-v5-vitest.log)" -eq 1
+          WORKBENCH
+          test "$(docker_local inspect -f '{{.State.Running}} {{.State.ExitCode}}' "$fixture")" = "false 0"
   custom-agent-role-migration-postgres:
     name: CustomAgentRole migration PostgreSQL integration
     runs-on: ubuntu-latest

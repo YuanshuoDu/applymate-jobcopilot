@@ -94,6 +94,7 @@ import { createWorkerUsageAuthorizer, type WorkerUsageSettlementInput } from "..
 import { readTaskGraphConfirmedLocationSteer } from "./task-graph-confirmed-location-steer.js"
 import { parseTaskGraphSupersededScoutRetirementReceipt, TASK_GRAPH_SUPERSEDED_SCOUT_RETIREMENT_EVENT_TYPE } from "./task-graph-scout-retirement-contract.js"
 import { readSteeringReconciliationState } from "./steering-reconciliation-read.js"
+import { openReviewedFinalWorkbench, requireReviewedFinalWorkbench } from "./task-graph-reviewed-final-workbench.fixture.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const authorizeUnreservedUsage = async () => ({
@@ -350,6 +351,8 @@ const databaseUrl = dedicatedDatabaseUrl()
 const redisUrl = dedicatedRedisUrl()
 assertLocalDisposablePair(databaseUrl, redisUrl)
 assertRequiredIntegrationServices(process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true", databaseUrl, redisUrl)
+const reviewedFinalWorkbenchRequired = requireReviewedFinalWorkbench(databaseUrl, redisUrl)
+let reviewedFinalWorkbenchCompleted = false
 const describeWithServices = databaseUrl && redisUrl ? describe : describe.skip
 
 type DisposableWebPrismaClient = { $disconnect(): Promise<void> }
@@ -11003,7 +11006,11 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     else process.env.BULLMQ_STALLED_INTERVAL_MS = priorStalledIntervalMs
     vi.doUnmock("../../redis.js")
     mark("finish")
+    if (reviewedFinalWorkbenchRequired && !reviewedFinalWorkbenchCompleted) {
+      cleanupFailures.push("reviewed_final_workbench_required_v5_readback_missing")
+    }
     if (cleanupFailures.length > 0) throw new Error("TaskGraph integration cleanup failed:\n" + cleanupFailures.join("\n"))
+    if (reviewedFinalWorkbenchRequired) console.info("REVIEWED_FINAL_WORKBENCH_V5_VERIFIED")
   }), TASK_GRAPH_CLEANUP_TIMEOUT_MS)
 
   it("persists exact typed resume failures through TaskGraph lifecycle and Root context projection", async () => {
@@ -24709,6 +24716,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     phase = "fresh"
     const nextWorkerId = value.ownerId + "-resumed"
     const afterSteer = await makeRuntime(nextWorkerId)
+    let workbench: Awaited<ReturnType<typeof openReviewedFinalWorkbench>> | undefined
     try {
       freshWaitId = await runToSuspendedWait(afterSteer, nextWorkerId)
       expect(await readPlanInput("fresh-analysis")).toMatchObject({ cursor: accepted.sequence, inputIds: [accepted.inputId] })
@@ -24742,6 +24750,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const failedFinal = async (outcome: string, errorCode?: unknown) => new Error("Coverage witness did not commit a final item. "
         + JSON.stringify({ outcome, error: diagnosticErrorCode(errorCode) ?? "none", model: finalModel, operations: finalOperations,
           durable: await readCoverageContinuationFinalProgress(database, { ...value, rootTaskId: rootId, waitId: freshWaitId }) }))
+      if (reviewedFinalWorkbenchRequired) workbench = await openReviewedFinalWorkbench(database, {
+        userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId: rootId,
+      })
       const terminal = await runOwnedTurn(afterSteer, nextWorkerId).catch(async (error: unknown) => {
         throw await failedFinal("threw", record(error)?.code)
       })
@@ -24782,7 +24793,37 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(await readTask("analysis-repair")).toEqual(delta)
       expect(await readWait(initialWaitId)).toEqual(originalWait)
       expect(await readWait(repairWaitId)).toEqual(storedRepairWait)
-    } finally { await afterSteer.close() }
+      if (workbench) {
+        const { canonicalTaskGraphSourceKey } = await import("@/lib/agent/session/final-task-graph-source-detail") as {
+          canonicalTaskGraphSourceKey(finalItemId: string, graphRevision: number, nodeIndex: number): string
+        }
+        const graphRevision = terminalProof.manifest.graphRevision
+        const text = record(record(record(JSON.parse(terminalProof.publicText))?.stream)?.content)?.text
+        const proof = record(terminalProof.manifest.analystReplacement)?.proof
+        if (typeof graphRevision !== "number" || typeof text !== "string" || typeof proof !== "string") {
+          throw new Error("reviewed_final_workbench_durable_projection")
+        }
+        const finalItemId = terminalProof.finalItemId
+        const historicalIndices = [2, 3]
+        const positions = [0, 1, 4]
+        const currentNodes = [...initialRepairContinuationNodes.slice(0, 2), freshRepairContinuationNode]
+        await workbench.verify({
+          finalItemId, text, graphRevision, historicalIndices,
+          historicalKeys: historicalIndices.map(index => canonicalTaskGraphSourceKey(finalItemId, graphRevision, index)),
+          privateValues: [requiredTaskId("analysis"), requiredTaskId("analysis-repair"), requiredTaskId("fresh-analysis"), ...ids, proof],
+          sources: currentNodes.map((node, index) => {
+            const role = index === 2 ? "analyst" : "scout"
+            if (node.templateId !== role) throw new Error("reviewed_final_workbench_plan_role")
+            return { nodeIndex: positions[index]!, role, goal: node.goal, checks: node.verification.criteria.map(({ check }) =>
+              check.kind === "findings_cover_each_scout_candidates_gte"
+                ? { kind: "findings_cover_scout_candidates_gte", minimumPercent: check.minimumPercent } : check) }
+          }),
+        })
+        reviewedFinalWorkbenchCompleted = true
+      }
+    } finally {
+      try { await workbench?.close() } finally { await afterSteer.close() }
+    }
   }, 120_000)
 
   it.each(["verified union", "empty Analyst proof", "prior-attempt callId orphan event",
