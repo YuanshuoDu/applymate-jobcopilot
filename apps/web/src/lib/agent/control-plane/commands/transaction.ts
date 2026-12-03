@@ -103,6 +103,7 @@ export async function createRootTurn(
   const goal = explicitGoal ?? (content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim() || "Process the provided content")
   const { input, ...mode } = rootTurnExecutionData(command, {
     goal, content, selectedJobPreparation, intent, verificationRequirements, verifiedShortlistSelection,
+    retryBudgetSnapshotPresent: options.budgetSnapshot !== undefined,
   })
   const turn = await tx.agentTurn.create({
     data: {

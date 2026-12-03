@@ -1312,6 +1312,16 @@ describe("AgentCommandService", () => {
     expect(fake.state.outbox).toHaveLength(0)
   })
 
+  it("keeps an ordinary retry of an old single-Job Turn unpinned", async () => {
+    const input = { goal: "Prepare the selected job", content: [...content], selectedJobPreparation: { jobId: "job_1" } }
+    const fake = makeDb({ retryTarget: retryTarget("failed", input) })
+    await new AgentCommandService(fake.db).retry(retryCommand("retry_old_selected_job"))
+    expect(fake.tx.agentTurn.create).toHaveBeenCalledOnce()
+    const args = fake.tx.agentTurn.create.mock.calls[0]?.[0] as { data: Record<string, unknown> }
+    expect(args.data).not.toHaveProperty("executionMode")
+    expect(args.data.input).toMatchObject({ selectedJobPreparation: { jobId: "job_1" } })
+  })
+
   it("rejects malformed location requirements before creating a retry Turn or outbox entry", async () => {
     vi.stubEnv("AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED", "1")
     const input = {

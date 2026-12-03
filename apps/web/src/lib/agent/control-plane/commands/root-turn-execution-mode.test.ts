@@ -24,6 +24,8 @@ describe("rootTurnExecutionData", () => {
     })
     expect(rootTurnExecutionData({ ...user, source: "automation" }, { ...rootInput, selectedJobPreparation }))
       .not.toHaveProperty("executionMode")
+    expect(rootTurnExecutionData(user, { ...rootInput, selectedJobPreparation, retryBudgetSnapshotPresent: true }))
+      .not.toHaveProperty("executionMode")
   })
 
   it("retains the canonical mode of an existing typed Objective with single-job preparation", () => {
