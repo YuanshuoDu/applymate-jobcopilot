@@ -33,18 +33,20 @@ type RepairReadinessFixtureOptions = {
   repairStatus?: 'queued' | 'running' | 'completed'
   downstreamStatus?: 'waiting' | 'queued' | 'completed'
   receipt?: 'exact' | 'foreign'
+  omitTargetVerification?: boolean
   extra?: 'blocker' | 'transitive_blocker' | 'unknown' | 'pending' | 'duplicate_repair'
-  graphKind?: 'typed' | 'legacy' | 'foreign_repair' | 'partial_repair' | 'location'
+  graphKind?: 'typed' | 'legacy' | 'foreign_repair' | 'partial_repair' | 'multi_check_repair' | 'location'
 }
 
 function repairReadinessFixture({
-  repairStatus = 'queued', downstreamStatus = 'waiting', receipt, extra, graphKind = 'typed',
+  repairStatus = 'queued', downstreamStatus = 'waiting', receipt, omitTargetVerification = false, extra, graphKind = 'typed',
 }: RepairReadinessFixtureOptions = {}) {
   const location = graphKind === 'location'
+  const extraCriterion = { id: 'evidence-count', check: { kind: 'evidence_count_gte', minimum: 1 } }
   const criteria = location
     ? [{ id: 'candidate-location', check: { kind: 'candidate_location_in', locations: ['dublin'] } }]
-    : [{ id: 'candidate-count', check: { kind: 'candidate_count_gte', minimum: 2 } }]
-  const extraCriterion = { id: 'evidence-count', check: { kind: 'evidence_count_gte', minimum: 1 } }
+    : [{ id: 'candidate-count', check: { kind: 'candidate_count_gte', minimum: 2 } },
+      ...(graphKind === 'multi_check_repair' ? [extraCriterion] : [])]
   const verification = { schemaVersion: location ? 'agent-harness.v2.task-graph-verification.v2' : 'agent-harness.v2.task-graph-verification.v1',
     role: 'scout', criteria }
   const scout = {
@@ -92,7 +94,7 @@ function repairReadinessFixture({
   const scopedRows = ownedTasks.map(task => ({
     ...task, attemptCount: 1,
     failureReason: task.id === scout.taskId ? 'task_graph_verification_failed' : null,
-    result: task.id === scout.taskId ? result('failed', targetCriteria) : task.id === repair.taskId && repairStatus === 'completed' ? {
+    result: task.id === scout.taskId && !omitTargetVerification ? result('failed', targetCriteria) : task.id === repair.taskId && repairStatus === 'completed' ? {
       ...result('passed', criteria),
       ...(receipt ? { taskGraphRepairReceipt: {
         schemaVersion: 'agent-harness.v2.task-graph-repair-receipt.v1', graphRootTaskId: 'root-task',
@@ -142,6 +144,7 @@ describe('TaskGraphPlanPanel', () => {
     expect(downstreamReadiness(beforeReadback)).toBe('Blocked by a dependency')
     expect(downstreamReadiness(replay)).toBe('Waiting for repair')
     for (const html of [fresh, replay]) {
+      expect(html).toContain('data-task-graph-repair-attention="true"')
       expect(html).toContain('Verification: Failed')
       expect(html).toContain('Find candidate jobs — Failed')
       expect(html).not.toMatch(/PRIVATE_REPAIR_FIXTURE_RESULT|candidate-count|failed-scout-task|taskGraphRepairReceipt/)
@@ -188,6 +191,7 @@ describe('TaskGraphPlanPanel', () => {
     expect(fixture.ledger.verificationSummary?.nodes[2]).toEqual({ status: 'unavailable' })
     const html = renderRepairReadiness(fixture)
     expect(downstreamReadiness(html)).toBe('Blocked by a dependency · Repair verification evidence unavailable')
+    expect(html).toContain('data-task-graph-repair-attention="true"')
     expect(html).toContain('Find candidate jobs — Failed')
   })
 
@@ -209,6 +213,98 @@ describe('TaskGraphPlanPanel', () => {
     expect(downstreamReadiness(renderRepairReadiness(blocked))).toBe('Blocked by a dependency')
     const completed = repairReadinessFixture({ ...scenario, downstreamStatus: 'completed' })
     expect(downstreamReadiness(renderRepairReadiness(completed))).toBe('Finished')
+  })
+
+  it('clears only the completed repair hint when restoring the owner ledger', () => {
+    const fixture = repairReadinessFixture({
+      repairStatus: 'completed', receipt: 'exact', downstreamStatus: 'queued', graphKind: 'partial_repair',
+    })
+    expect(fixture.ledger.verificationSummary?.nodes[0]).toMatchObject({ status: 'failed', failedCount: 2 })
+    expect(fixture.ledger.verificationSummary?.nodes[2]).toMatchObject({ status: 'passed', passedCount: 1 })
+
+    const html = renderRepairReadiness(fixture, JSON.parse(JSON.stringify(fixture.ledger)))
+    expect(html).toContain('Repair attempt for Find candidate jobs')
+    expect(html).toContain('Verification: Passed')
+    expect(html).toContain('Verification: Failed')
+    expect(html).toContain('At least this many evidence items: 1')
+    expect(html).not.toContain('data-task-graph-repair-attention')
+    expect(html).not.toContain('data-task-graph-verification-readback="unavailable"')
+    expect(downstreamReadiness(html)).toBe('Blocked by a dependency')
+  })
+
+  it('keeps restored attention for a partial or mismatched summary for the selected repair', () => {
+    const fixture = repairReadinessFixture({ repairStatus: 'completed', receipt: 'exact', graphKind: 'multi_check_repair' })
+    const summary = fixture.ledger.verificationSummary
+    const proof = summary?.nodes[2]
+    if (!summary || proof?.status !== 'passed') throw new Error('Expected the owner projection to verify the repair')
+    expect(proof.checks).toHaveLength(2)
+
+    const partial = { ...proof, checks: proof.checks.slice(0, 1), totalCount: 1, passedCount: 1 }
+    const mismatched = { ...proof, checks: [{ kind: 'candidate_count_gte', minimum: 3, status: 'passed' }, ...proof.checks.slice(1)] }
+    for (const candidate of [partial, mismatched]) {
+      const ledger = { ...fixture.ledger, verificationSummary: { ...summary,
+        nodes: summary.nodes.map((node, index) => index === 2 ? candidate : node) } }
+      const html = renderRepairReadiness(fixture, ledger)
+      expect(html).toContain('data-task-graph-repair-attention="true"')
+      expect(downstreamReadiness(html)).toBe('Blocked by a dependency · Repair verification evidence unavailable')
+    }
+  })
+
+  it('keeps the matched repair visible for attention when the owner read loses its target proof', () => {
+    const fixture = repairReadinessFixture({ repairStatus: 'completed', receipt: 'exact', omitTargetVerification: true })
+    const { verificationSummary, ...ledgerWithoutSummary } = fixture.ledger
+    expect(verificationSummary?.nodes[0]).toEqual({ status: 'unavailable' })
+    expect(fixture.ledger.projection.nodes[2]).toMatchObject({ repairTargetNodeIndex: 0, repairTargetCheckIndexes: [0] })
+    for (const ledger of [fixture.ledger, ledgerWithoutSummary]) {
+      const html = renderRepairReadiness(fixture, JSON.parse(JSON.stringify(ledger)))
+      const repairCard = html.slice(html.indexOf('Repeat the Scout check'))
+      expect(repairCard).toContain('data-task-graph-repair-attention="true"')
+      expect(html).toContain('Find candidate jobs — Failed')
+      expect(downstreamReadiness(html)).toBe('Blocked by a dependency · Repair verification evidence unavailable')
+    }
+  })
+
+  it('shows neutral verification when the only owner response has a stale revision', () => {
+    const current = repairReadinessFixture({ repairStatus: 'running' })
+    const previous = repairReadinessFixture({ repairStatus: 'completed', receipt: 'exact' }).ledger
+    expect(previous.verificationSummary?.nodes[2]).toMatchObject({ status: 'passed' })
+    const revision = current.ledger.identity.revision - 1
+    const stale = { ...previous, identity: { ...previous.identity, revision }, projection: { ...previous.projection, revision } }
+    const html = renderRepairReadiness(current, stale)
+    expect(html).toContain('data-task-graph-verification-readback="unavailable"')
+    expect(html).toContain('Verification · Unavailable')
+    expect(html).toContain('Find candidate jobs — Failed')
+    expect(html).not.toContain('data-task-graph-repair-attention')
+    expect(html).not.toContain('Verification: Passed')
+    expect(downstreamReadiness(html)).toBe('Blocked by a dependency')
+  })
+
+  it('keeps verification unavailable for a previous Turn’s passing repair at the same revision', () => {
+    const previous = repairReadinessFixture({ repairStatus: 'completed', receipt: 'exact' })
+    expect(previous.ledger.verificationSummary?.nodes[2]).toMatchObject({ status: 'passed' })
+    const current = item({ schemaVersion: TASK_GRAPH_SCHEMA_VERSION, nodes: [
+      { key: 'current-scout', templateId: 'scout', goal: 'Find fresh Objective candidates', successCriteria: ['Return current evidence'],
+        dependsOn: [], depth: 1, taskId: 'current-scout-task' },
+    ] }, '2026-10-02T12:00:00.000Z', previous.ledger.identity.revision, 'current-root', 'current-graph', 'current-turn')
+    const html = renderToStaticMarkup(<TaskGraphPlanPanel sessionId="session-1" items={[...previous.graphItems, current]}
+      tasks={previous.ownedTasks} selectedPreparationTurnId="current-turn" ledger={previous.ledger} />)
+    expect(html).toContain('Find fresh Objective candidates')
+    expect(html).toContain('data-task-graph-verification-readback="unavailable"')
+    expect(html).not.toContain('Repeat the Scout check')
+    expect(html).not.toContain('Verification: Passed')
+  })
+
+  it('ignores a prior revision’s passing repair and shows attention from the current owner read', () => {
+    const current = repairReadinessFixture({ repairStatus: 'running' })
+    const previous = repairReadinessFixture({ repairStatus: 'completed', receipt: 'exact' }).ledger
+    const revision = current.ledger.identity.revision - 1
+    const stale = { ...previous, identity: { ...previous.identity, revision }, projection: { ...previous.projection, revision } }
+    const fallback = renderRepairReadiness(current, stale)
+    expect(fallback).not.toContain('Verification: Passed')
+    expect(downstreamReadiness(fallback)).toBe('Blocked by a dependency')
+    const html = renderRepairReadiness(current)
+    expect(html).toContain('data-task-graph-repair-attention="true"')
+    expect(downstreamReadiness(html)).toBe('Waiting for repair')
   })
 
   it('enables preparation only for the exact current verified shortlist and a supplied command', () => {
