@@ -42,6 +42,12 @@ import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
 import { buildModelRequest } from "../turns/turn-engine-messages.js"
 import { claimTurnLease, parseTurnJobPayload, releaseTurnLease, type TurnLease } from "../turns/lease.js"
 import { turnJobId } from "../turns/recovery-scanner.js"
+import {
+  COGNITIVE_AGENDA_EVENT_TYPE,
+  COGNITIVE_AGENDA_RECEIPT_MAX_BYTES,
+  COGNITIVE_AGENDA_RECEIPT_SCHEMA_VERSION,
+  parseCognitiveAgendaReceipt,
+} from "../turns/cognitive-agenda-receipt.js"
 import { loadCanonicalTurnState } from "../canonical-turn-state.js"
 import { resolveRootTaskVerificationRequirements } from "../context/root-task-objective.js"
 import { loadTaskGraphCurrentObservation, mergeTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
@@ -6021,7 +6027,8 @@ function processDiscoveryTurnWorkerDiagnostics(
 function startTaskGraphRestartWorker(
   mode: "park-parent" | "resume-parent" | "park-discovery" | "resume-discovery" | "park-successive-replan"
     | "resume-successive-replan" | "crash-archived-wait" | "resume-archived-wait"
-    | "correction-writer-worker-one" | "correction-writer-worker-two" | "worker2-input-guard-self-test",
+    | "correction-writer-worker-one" | "correction-writer-worker-two" | "worker2-input-guard-self-test"
+    | "bounded-v1-worker-one" | "bounded-v1-worker-two",
   value: Record<string, unknown>,
   envOverrides: Record<string, string> = {},
 ): ProcessFixtureChild {
@@ -10664,6 +10671,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   const emptyAnalystCurrentReceiptOwner = fixture()
   const emptyAnalystMutationOwner = fixture()
   const archivedWaitOwner = fixture()
+  const boundedAgendaRestartOwner = fixture()
   const rootRecoveryScanSeed = fixture()
   const rootRecoveryScanOwner = {
     ...rootRecoveryScanSeed,
@@ -10766,7 +10774,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       locationRepairOwner, locationMismatchOwner, locationConflictOwner, locationForeignOwner, replanApplicabilityOwner, supersededReadOnlyScoutOwner,
       successiveReplanOwner, successiveReplanProcessOwner, leaseRecoveryOwner,
       coverageRepairOwner, scoutUnionOwner, emptyAnalystOwner, emptyAnalystOrphanOwner, emptyAnalystCurrentReceiptOwner,
-      emptyAnalystMutationOwner, rootRecoveryScanOwner, archivedWaitOwner, objectiveScoutAuthorityOwner,
+      emptyAnalystMutationOwner, rootRecoveryScanOwner, archivedWaitOwner, boundedAgendaRestartOwner, objectiveScoutAuthorityOwner,
       objectiveAnalystAuthorityOwner, objectiveTailorAcceptanceOwner, objectiveTailorDenialOwner,
       objectiveFindingPartitionOwner, objectiveEmptySearchOwner]
     const allFixtureWorkersExited = [...fixtureProcessChildren].every(processFixtureExited)
@@ -29029,4 +29037,214 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       evidenceDigest: repairReport?.evidenceDigest,
     })
   }, 120_000)
+
+  it("recovers the committed bounded-v1 Objective agenda in a new Worker process", async () => {
+    const value = boundedAgendaRestartOwner
+    const objective = "Inspect the bounded restart fixture and ask before choosing the next step."
+    const requirements = {
+      schemaVersion: "agent-harness.v2.objective-requirements.v1",
+      requirements: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }],
+    } as const satisfies ObjectiveStartFixtureCommand["verificationRequirements"]
+    let workerOne: ProcessFixtureChild | undefined
+    let workerTwo: ProcessFixtureChild | undefined
+    const expectedInputs: Array<{ id: string; sequence: string }> = []
+    try {
+      await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+        [value.userId, `${value.userId}@example.invalid`])
+      await pool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+        VALUES ($1, $2, $3, 'running', 'test', CURRENT_TIMESTAMP)`, [value.sessionId, value.userId, objective])
+
+      const startService = await createDisposableWebObjectiveStartService(databaseUrl!)
+      let started: ObjectiveStartFixtureResult | undefined
+      try {
+        started = await startService.commands.start({ sessionId: value.sessionId, userId: value.userId,
+          clientMessageId: `p3-1693-objective-start:${value.suffix}`, source: "user", objective,
+          content: [{ type: "text", text: objective }], verificationRequirements: requirements })
+      } finally { await startService.prisma.$disconnect() }
+      if (!started) throw new Error("Production ObjectiveStart did not return a Turn")
+      expect(started.disposition).toBe("started")
+      value.turnId = started.turnId
+      expectedInputs.push({ id: started.inputId, sequence: started.sequence })
+      const budgetSnapshot = { limits: { maxSteps: 1, maxToolCalls: 1 } }
+      const budgetWrite = await pool!.query(`UPDATE "agent_turns" SET "budgetSnapshot" = $1::jsonb, "updatedAt" = CURRENT_TIMESTAMP
+        WHERE "id" = $2 AND "sessionId" = $3 AND "userId" = $4 AND "status" = 'queued'
+          AND "executionMode" = 'canonical_task_graph'`,
+      [JSON.stringify(budgetSnapshot), value.turnId, value.sessionId, value.userId])
+      expect(budgetWrite.rowCount).toBe(1)
+
+      const steerService = await createDisposableWebSteerService(databaseUrl!)
+      try {
+        for (let index = 0; index < 71; index += 1) {
+          const accepted = await steerService.commands.steer({ sessionId: value.sessionId, userId: value.userId,
+            clientMessageId: `p3-1693-steer:${value.suffix}:${index}`, source: "user", expectedTurnId: value.turnId,
+            content: [{ type: "text", text: `Bounded context item ${index + 1}` }] })
+          expect(accepted.disposition).toBe("steered")
+          expect(accepted.turnId).toBe(value.turnId)
+          expectedInputs.push({ id: accepted.inputId, sequence: accepted.sequence })
+        }
+      } finally { await steerService.prisma.$disconnect() }
+      expect(expectedInputs).toHaveLength(72)
+      expect(new Set(expectedInputs.map(input => input.id)).size).toBe(72)
+      expect(expectedInputs.map(input => BigInt(input.sequence))).toEqual(
+        [...expectedInputs.map(input => BigInt(input.sequence))].sort((left, right) => left < right ? -1 : left > right ? 1 : 0))
+      const expectedInputIds = expectedInputs.map(input => input.id)
+      const expectedInputThroughSequence = expectedInputs.at(-1)?.sequence
+      if (!expectedInputThroughSequence) throw new Error("ObjectiveStart and Steer inputs have no final sequence")
+      const workerValue = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, ownerId: value.ownerId,
+        expectedGoal: objective, expectedInputIds, expectedInputThroughSequence }
+      const [{ TURN_QUEUE_NAME }, { SUBAGENT_QUEUE_NAME }] = await Promise.all([
+        import("../turns/recovery-scanner.js"), import("../../queue/subagent-queue.js"),
+      ])
+      turnQueueName = TURN_QUEUE_NAME
+      childQueueName = SUBAGENT_QUEUE_NAME
+
+      const readDurableState = async () => {
+        const ownerRows = await pool!.query<{
+          executionMode: string | null; turnStatus: string; turnInput: unknown; turnBudgetSnapshot: unknown; turnRootTaskId: string | null;
+          sessionStatus: string; rootRootTaskId: string; rootParentTaskId: string | null; rootRole: string; rootTaskType: string;
+          rootGoal: string; rootStatus: string; rootBudgetSnapshot: unknown;
+        }>(`SELECT turn."executionMode", turn."status" AS "turnStatus", turn."input" AS "turnInput",
+             turn."budgetSnapshot" AS "turnBudgetSnapshot", turn."rootTaskId" AS "turnRootTaskId",
+             session."status" AS "sessionStatus", root."rootTaskId" AS "rootRootTaskId",
+             root."parentTaskId" AS "rootParentTaskId", root."role" AS "rootRole", root."taskType" AS "rootTaskType",
+             root."goal" AS "rootGoal", root."status" AS "rootStatus", root."budgetSnapshot" AS "rootBudgetSnapshot"
+           FROM "agent_turns" AS turn
+           JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+           JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
+             AND root."turnId" = turn."id" AND root."rootTaskId" = root."id" AND root."parentTaskId" IS NULL
+           WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3`,
+        [value.turnId, value.sessionId, value.userId])
+        const root = ownerRows.rows[0]
+        if (ownerRows.rows.length !== 1 || !root?.turnRootTaskId) throw new Error("Owner-scoped Objective Root was not durable")
+        const rootTaskId = root.turnRootTaskId
+        const [steps, agendas, inputs, modelStarts, questionItems, taskCount] = await Promise.all([
+          pool!.query<{ id: string; ordinal: number; attempt: number; status: string; inputThroughSequence: string | bigint; consumedInputIds: unknown }>(
+            `SELECT step."id", step."ordinal", step."attempt", step."status", step."inputThroughSequence", step."consumedInputIds"
+             FROM "agent_steps" AS step JOIN "agent_turns" AS turn
+               ON turn."id" = step."turnId" AND turn."sessionId" = step."sessionId" AND turn."rootTaskId" = step."taskId"
+             JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+             WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 ORDER BY step."ordinal", step."id"`,
+            [value.turnId, value.sessionId, value.userId]),
+          pool!.query<{ id: string; actor: string; itemId: string | null; taskId: string; correlationId: string; payload: unknown }>(
+            `SELECT event."id", event."actor", event."itemId", event."taskId", event."correlationId", event."payload"
+             FROM "agent_events" AS event JOIN "agent_turns" AS turn
+               ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId" AND turn."rootTaskId" = event."taskId"
+             JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+             WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND event."type" = $4
+             ORDER BY event."sequence", event."id"`,
+            [value.turnId, value.sessionId, value.userId, COGNITIVE_AGENDA_EVENT_TYPE]),
+          pool!.query<{ id: string; status: string; acceptedSequence: string | bigint; consumedByStepId: string | null }>(
+            `SELECT input."id", input."status", input."acceptedSequence", input."consumedByStepId"
+             FROM "agent_inputs" AS input JOIN "agent_sessions" AS session
+               ON session."id" = input."sessionId" AND session."userId" = input."userId"
+             JOIN "agent_turns" AS turn ON turn."id" = input."targetTurnId" AND turn."sessionId" = input."sessionId"
+               AND turn."userId" = input."userId"
+             WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
+             ORDER BY input."acceptedSequence", input."id"`, [value.turnId, value.sessionId, value.userId]),
+          pool!.query<{ count: string }>(
+            `SELECT COUNT(*) AS "count" FROM "agent_events" AS event JOIN "agent_turns" AS turn
+               ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId" AND turn."rootTaskId" = event."taskId"
+             JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+             WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
+               AND event."type" = 'model.started'`, [value.turnId, value.sessionId, value.userId]),
+          pool!.query<{ id: string; status: string; stepId: string; taskId: string }>(
+            `SELECT item."id", item."status", item."stepId", item."taskId" FROM "agent_items" AS item
+             JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = item."sessionId"
+               AND turn."rootTaskId" = item."taskId"
+             JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+             WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND item."type" = 'question'`,
+            [value.turnId, value.sessionId, value.userId]),
+          pool!.query<{ count: string }>(`SELECT COUNT(*) AS "count" FROM "sub_agent_tasks" AS task
+             JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+               AND turn."rootTaskId" = task."rootTaskId"
+             JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+             WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND task."rootTaskId" = $4`,
+            [value.turnId, value.sessionId, value.userId, rootTaskId]),
+        ])
+        return { root, rootTaskId, steps: steps.rows, agendas: agendas.rows, inputs: inputs.rows,
+          modelStartCount: Number(modelStarts.rows[0]?.count ?? 0), questionItems: questionItems.rows,
+          taskCount: Number(taskCount.rows[0]?.count ?? 0) }
+      }
+
+      workerOne = startTaskGraphRestartWorker("bounded-v1-worker-one", workerValue, { BULLMQ_STALLED_INTERVAL_MS: "30000" })
+      const agendaLine = await waitForProcessLine(workerOne, "P3_BOUNDED_V1_AGENDA_COMMITTED ", 35_000)
+      const agendaMarker = record(JSON.parse(agendaLine.slice("P3_BOUNDED_V1_AGENDA_COMMITTED ".length)))
+      expect(agendaMarker).toMatchObject({ schemaVersion: COGNITIVE_AGENDA_RECEIPT_SCHEMA_VERSION,
+        inputCount: 72, inputFenceMatches: true, exactRootOwner: true })
+      expect(Number(agendaMarker?.byteLength)).toBeLessThanOrEqual(COGNITIVE_AGENDA_RECEIPT_MAX_BYTES)
+      expect(workerOne.output.some(line => line.startsWith("P3_BOUNDED_V1_FIRST_MODEL_UNEXPECTED"))).toBe(false)
+
+      const before = await readDurableState()
+      const beforeRoot = before.root
+      const beforeStep = before.steps[0]
+      expect(before.root).toMatchObject({ executionMode: "canonical_task_graph", turnStatus: "in_progress",
+        sessionStatus: "running", turnRootTaskId: before.rootTaskId, rootRootTaskId: before.rootTaskId,
+        rootParentTaskId: null, rootRole: "orchestrator", rootTaskType: "root", rootGoal: objective, rootStatus: "running" })
+      const turnLimits = record(beforeRoot.turnBudgetSnapshot) && record(record(beforeRoot.turnBudgetSnapshot)?.limits)
+      const rootLimits = record(beforeRoot.rootBudgetSnapshot) && record(record(beforeRoot.rootBudgetSnapshot)?.limits)
+      expect(turnLimits?.maxSteps).toBe(1)
+      expect(turnLimits?.maxToolCalls).toBe(1)
+      expect(rootLimits?.maxSteps).toBe(1)
+      expect(rootLimits?.maxToolCalls).toBe(1)
+      expect(before.steps).toHaveLength(1)
+      expect(beforeStep).toMatchObject({ attempt: 1, status: "streaming" })
+      expect(before.agendas).toHaveLength(1)
+      const beforeAgenda = before.agendas[0]!
+      expect(beforeAgenda).toMatchObject({ taskId: before.rootTaskId, itemId: null, correlationId: beforeStep?.id })
+      const parsedBeforeAgenda = parseCognitiveAgendaReceipt(beforeAgenda.payload, {
+        sessionId: value.sessionId, turnId: value.turnId, taskId: before.rootTaskId, stepId: beforeStep!.id,
+      })
+      expect(parsedBeforeAgenda?.schemaVersion).toBe(COGNITIVE_AGENDA_RECEIPT_SCHEMA_VERSION)
+      expect(Buffer.byteLength(JSON.stringify(beforeAgenda.payload), "utf8")).toBeLessThanOrEqual(COGNITIVE_AGENDA_RECEIPT_MAX_BYTES)
+      expect(parsedBeforeAgenda?.resumeFence?.inputThroughSequence).toBe(expectedInputThroughSequence)
+      expect([...parsedBeforeAgenda!.resumeFence!.consumedInputIds].sort()).toEqual([...expectedInputIds].sort())
+      expect(String(beforeStep?.inputThroughSequence)).toBe(expectedInputThroughSequence)
+      expect([...(Array.isArray(beforeStep?.consumedInputIds) ? beforeStep.consumedInputIds : [])].sort()).toEqual([...expectedInputIds].sort())
+      expect(before.inputs).toHaveLength(72)
+      expect(before.inputs.map(input => input.id).sort()).toEqual([...expectedInputIds].sort())
+      expect(before.inputs.every(input => input.status === "consumed" && input.consumedByStepId === beforeStep?.id)).toBe(true)
+      expect(before.modelStartCount).toBe(0)
+      expect(before.questionItems).toHaveLength(0)
+      expect(before.taskCount).toBe(1)
+
+      noteFixtureSigkillTurnJob(workerOne, turnQueueName!, turnJobId(value.turnId, 0))
+      await killProcessFixture(workerOne)
+      expect(processFixtureExited(workerOne)).toBe(true)
+      expect(workerOne.terminationSignal).toBe("SIGKILL")
+      expect(workerOne.signalCode).toBe("SIGKILL")
+
+      const resumedValue = { ...workerValue, expectedRootTaskId: before.rootTaskId, expectedStepId: beforeStep!.id }
+      workerTwo = startTaskGraphRestartWorker("bounded-v1-worker-two", resumedValue, { BULLMQ_STALLED_INTERVAL_MS: "30000" })
+      await waitForProcessLine(workerTwo, "P3_BOUNDED_V1_WORKER_READY worker_two", 20_000)
+      const modelLine = await waitForProcessLine(workerTwo, "P3_BOUNDED_V1_MODEL_STARTED ", 70_000)
+      expect(record(JSON.parse(modelLine.slice("P3_BOUNDED_V1_MODEL_STARTED ".length)))).toEqual({
+        callCount: 1, sameStep: true, objectiveMode: true,
+      })
+      await waitForTurnStatus(pool!, value.turnId, "waiting_for_user", 15_000,
+        `p3-1693-bounded-agenda-question:${value.turnId}`)
+
+      const after = await readDurableState()
+      expect(after.rootTaskId).toBe(before.rootTaskId)
+      expect(after.root).toMatchObject({ executionMode: "canonical_task_graph", turnStatus: "waiting_for_user",
+        sessionStatus: "running", turnRootTaskId: before.rootTaskId, rootRootTaskId: before.rootTaskId,
+        rootParentTaskId: null, rootRole: "orchestrator", rootTaskType: "root", rootGoal: objective,
+        rootStatus: "waiting_for_user", turnBudgetSnapshot: beforeRoot.turnBudgetSnapshot,
+        rootBudgetSnapshot: beforeRoot.rootBudgetSnapshot })
+      expect(after.steps).toHaveLength(1)
+      expect(after.steps[0]).toMatchObject({ id: beforeStep?.id, ordinal: beforeStep?.ordinal, attempt: beforeStep?.attempt,
+        status: "waiting_for_user", inputThroughSequence: beforeStep?.inputThroughSequence,
+        consumedInputIds: beforeStep?.consumedInputIds })
+      expect(after.agendas).toEqual(before.agendas)
+      expect(after.inputs).toEqual(before.inputs)
+      expect(after.modelStartCount).toBe(1)
+      expect(after.questionItems).toHaveLength(1)
+      expect(after.questionItems[0]).toMatchObject({ stepId: beforeStep?.id, taskId: before.rootTaskId, status: "started" })
+      expect(after.taskCount).toBe(1)
+      await stopProcessFixture(workerTwo)
+      workerTwo = undefined
+    } finally {
+      if (workerTwo && !processFixtureExited(workerTwo)) await stopProcessFixture(workerTwo)
+      if (workerOne && !processFixtureExited(workerOne)) await killProcessFixture(workerOne)
+    }
+  }, 125_000)
 })
