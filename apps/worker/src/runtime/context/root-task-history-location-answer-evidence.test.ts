@@ -5,6 +5,7 @@ import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { issueNativeQuestionControlReceipt } from "../turns/native-question-attestation.js"
 import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, parseTurnQuestionArguments } from "../turns/turn-question-contract.js"
 import { issueObjectiveLocationQuestion } from "../turns/turn-question-objective-location-choice.js"
+import { appendQuestionPauseEvents } from "../turns/turn-question-store-events.js"
 import { TURN_QUESTION_PLANNING_SCHEMA_VERSION, type TurnQuestionPlanningReceipt } from "../turns/turn-question-planning-contract.js"
 import { questionId, questionItemId, type TurnQuestionQueryClient } from "../turns/turn-question-store-guards.js"
 import { readRootTaskHistoryLocationAnswerEvidence } from "./root-task-history-location-answer-evidence.js"
@@ -155,5 +156,77 @@ describe("cross-session Task History location answer evidence", () => {
       await expect(readRootTaskHistoryLocationAnswerEvidence(f.client, { ...scope, lease: { ...lease, ...change } })).resolves.toBe("unavailable")
     }
     expect(f.query).toHaveBeenCalledTimes(3)
+  })
+})
+
+
+async function pausedBeforeIssuance() {
+  const resumeOwner: TurnExecutionOwnerFence = { ...lease, kind: "turn", taskId: owner.rootTaskId }
+  const callItemId = "paused-call", resultItemId = "paused-result"
+  const callInput = { purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE }
+  const state = {
+    mark: { ...mark, askStatus: "interrupted", askError: "session_pause_requested", issued: false },
+    items: [
+      { id: callItemId, stepId: askStepId, taskId: owner.rootTaskId, type: "tool_call", status: "interrupted",
+        content: { toolCallId, toolName: "agent.ask_user", toolVersion: "1", status: "cancelled", errorCode: null, input: callInput } },
+      { id: resultItemId, stepId: askStepId, taskId: owner.rootTaskId, type: "tool_result", status: "interrupted",
+        content: { toolCallId, output: null, status: "cancelled", errorCode: null } },
+    ] as Row[],
+    pauseEvents: [] as Row[],
+    lineage: [{ ...owner, id: "after-pause-step", sequence: "20", type: "step.started", actor: "orchestrator",
+      taskId: owner.rootTaskId, itemId: null, correlationId: scope.stepId,
+      idempotencyKey: `turn:${owner.turnId}:event:step-started:${scope.stepId}`,
+      payload: { stepId: scope.stepId, ordinal: 2, taskId: owner.rootTaskId } }] as Row[],
+  }
+  let sequence = 10
+  const query = vi.fn(async (sql: string, values: readonly unknown[]) => {
+    if (sql.includes("WITH current_step AS")) return { rows: [state.mark] }
+    if (sql.startsWith('SELECT "id", "stepId", "taskId"')) {
+      expect(values.slice(0, 7)).toEqual([owner.sessionId, owner.turnId, itemId, askStepId, toolCallId, waitId, owner.rootTaskId])
+      return { rows: state.items }
+    }
+    if (sql.includes('ORDER BY "sequence" LIMIT 7')) return { rows: state.lineage }
+    if (sql.includes('"idempotencyKey" = ANY($4::text[]) FOR SHARE')) {
+      expect(values.slice(0, 3)).toEqual([owner.sessionId, owner.turnId, owner.rootTaskId])
+      return { rows: state.pauseEvents }
+    }
+    if (sql.startsWith('SELECT "id"') && sql.includes('FROM "agent_events"')) return { rows: [] }
+    if (sql.startsWith('UPDATE "agent_sessions"')) return { rows: [{ eventSequence: String(++sequence) }] }
+    if (sql.startsWith('INSERT INTO "agent_events"')) {
+      const [id, sessionId, turnId, itemId, taskId, sequence, type, correlationId, causationId, idempotencyKey, payload] = values
+      state.pauseEvents.push({ id, sessionId, turnId, itemId, taskId, sequence, type, actor: "orchestrator",
+        correlationId, causationId, idempotencyKey, payload: JSON.parse(String(payload)) })
+      return { rows: [] }
+    }
+    if (sql.startsWith('INSERT INTO "agent_outbox"')) return { rows: [], rowCount: 1 }
+    throw new Error("Unexpected query in pre-issuance pause fixture")
+  })
+  const client = { query } as unknown as TurnQuestionQueryClient
+  await appendQuestionPauseEvents(client, { owner: resumeOwner, stepId: askStepId, toolCallId, callItemId, resultItemId, digest: waitId })
+  query.mockClear()
+  return { client, query, state }
+}
+
+describe("pre-issuance location question cancellation", () => {
+  it("preserves existing memory after a durable pause cancelled only an unissued native call", async () => {
+    const f = await pausedBeforeIssuance()
+    expect(f.state.pauseEvents).toHaveLength(4)
+    await expect(readRootTaskHistoryLocationAnswerEvidence(f.client, scope)).resolves.toBe("no_location_answer")
+    expect(f.query.mock.calls.every(([sql]) => !/\b(INSERT|UPDATE|DELETE)\b/u.test(sql))).toBe(true)
+  })
+
+  it.each([
+    ["a surviving issuance", (f: Awaited<ReturnType<typeof pausedBeforeIssuance>>) => { f.state.mark.issued = true }],
+    ["an issuance whose absence is unproved", (f: Awaited<ReturnType<typeof pausedBeforeIssuance>>) => { Object.assign(f.state.mark, { issued: null }) }],
+    ["a non-pause Step failure", (f: Awaited<ReturnType<typeof pausedBeforeIssuance>>) => { f.state.mark.askError = "storage_error" }],
+    ["a remaining Question", (f: Awaited<ReturnType<typeof pausedBeforeIssuance>>) => { f.state.items.push({ id: itemId, type: "question" }) }],
+    ["a duplicate Tool Call", (f: Awaited<ReturnType<typeof pausedBeforeIssuance>>) => { f.state.items.push({ ...f.state.items[0]!, id: "duplicate" }) }],
+    ["a foreign result", (f: Awaited<ReturnType<typeof pausedBeforeIssuance>>) => { f.state.items[1]!.taskId = "foreign-root" }],
+    ["a remaining Question event", (f: Awaited<ReturnType<typeof pausedBeforeIssuance>>) => { f.state.lineage.push({ id: "asserted-answer" }) }],
+    ["a missing cancellation event", (f: Awaited<ReturnType<typeof pausedBeforeIssuance>>) => { f.state.pauseEvents.pop() }],
+  ])("keeps memory closed with %s", async (_label, damage) => {
+    const f = await pausedBeforeIssuance()
+    damage(f)
+    await expect(readRootTaskHistoryLocationAnswerEvidence(f.client, scope)).resolves.toBe("unavailable")
   })
 })
