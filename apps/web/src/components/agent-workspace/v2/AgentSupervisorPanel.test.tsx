@@ -1,8 +1,26 @@
 import React from 'react'
+import { createHash } from 'node:crypto'
+import { canonicalJson } from '@jobcopilot/shared'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const supervisorApi = vi.hoisted(() => ({ calls: [] as string[], responses: new Map<string, unknown>() }))
+const supervisorApi = vi.hoisted(() => ({
+  calls: [] as string[], responses: new Map<string, unknown>(), graphRead: vi.fn(), taskRead: vi.fn(), tenantRead: vi.fn(),
+}))
+vi.mock('@/lib/db', () => ({ db: {
+  agentSession: { findFirst: async ({ where }: { where: { userId: string; id: string } }) =>
+    where.userId === 'fixture-owner' && where.id === 'session-1' ? { id: where.id } : null },
+  agentItem: { findFirst: supervisorApi.graphRead }, subAgentTask: { findMany: supervisorApi.taskRead },
+  agentEvent: { findMany: async () => [] },
+} }))
+vi.mock('@/lib/db/tenant-store', () => ({ runWithTenantContext: (userId: string, read: () => unknown) => {
+  supervisorApi.tenantRead(userId)
+  return read()
+} }))
+vi.mock('@/lib/api-helpers', () => ({
+  requireAuth: async () => ({ userId: 'fixture-owner' }), isErrorResponse: (value: unknown) => value instanceof Response,
+  ok: (data: unknown, status = 200) => Response.json(data, { status }),
+}))
 vi.mock('@/lib/hooks', () => ({ useApi: (url: string) => {
   supervisorApi.calls.push(url)
   return supervisorApi.responses.get(url) ?? { data: null, loading: false, error: null, refetch: () => undefined }
@@ -10,6 +28,10 @@ vi.mock('@/lib/hooks', () => ({ useApi: (url: string) => {
 vi.mock('next-auth/react', () => ({ useSession: () => ({ data: null, status: 'unauthenticated' }) }))
 
 import { translate } from '@/lib/i18n'
+import { GET as getTaskLedger } from '@/app/api/agent/sessions/[id]/tasks/route'
+import { itemDto, turnDto, type ItemQueryRow } from '@/app/api/agent/sessions/query-dto'
+import { projectCurrentTaskGraph } from './task-graph-plan'
+import { createTimelineState, selectTimelineItems, timelineReducer } from './timeline-reducer'
 import { AgentSupervisorPanel, EvidenceSummary, projectSelectedEvidence, selectedWorkerForNode } from './AgentSupervisorPanel'
 import { projectSelectedTaskInterrupt } from './task-tree-projection'
 import { TaskInterruptControl } from './TaskTreePanel'
@@ -39,8 +61,178 @@ function pendingApprovalTimeline(): AgentTimelineSnapshot {
     connection: 'connected', restoring: false, error: null }
 }
 
+
+
+const objectiveScope = { sessionId: 'session-1', turnId: 'revised-objective', rootTaskId: 'root-objective', userId: 'fixture-owner' }
+const prepScope = { ...objectiveScope, turnId: 'previous-preparation', rootTaskId: 'root-preparation' }
+const previousStart = new Date('2026-10-01T10:00:00.000Z')
+const objectiveStart = new Date('2026-10-01T11:00:00.000Z')
+
+type FixtureNode = { key: string; templateId: string; taskId: string; goal: string; verification?: object }
+type FixtureState = { revision: number; nodes: readonly FixtureNode[] }
+type FixtureSnapshot = { nodes: readonly FixtureNode[] }
+type WriterClient = { query(sql: string, values: readonly unknown[]): Promise<{ rowCount: number; rows: object[] }> }
+
+// The Worker modules are loaded by Vitest without compiling their sources with Web's TypeScript target.
+const [graphBuilder, snapshotBuilder, graphWriter, verifier] = await Promise.all([
+  vi.importActual<{
+    createInitialTaskGraphState(): FixtureState
+    appendTaskGraphProposal(state: FixtureState, proposal: object, options: object): { ok: true; state: FixtureState } | { ok: false }
+  }>('../../../../../worker/src/runtime/planning/task-graph.ts'),
+  vi.importActual<{
+    taskGraphSnapshot(state: FixtureState, taskIds: ReadonlyMap<string, string>, pin?: readonly string[]): FixtureSnapshot
+    taskGraphState(snapshot: FixtureSnapshot, revision: number, statuses: ReadonlyMap<string, object>, events: readonly unknown[]): FixtureState
+    taskGraphItemId(rootTaskId: string): string
+    taskGraphProposalKey(rootTaskId: string, observedRevision: number): string
+    taskGraphFingerprint(proposal: object): string
+  }>('../../../../../worker/src/runtime/subagents/task-graph-snapshot.ts'),
+  vi.importActual<{ writePlanReceiptWithIdentity(client: WriterClient, input: object): Promise<{ id: string }> }>(
+    '../../../../../worker/src/runtime/subagents/task-graph-pg-events.ts'),
+  vi.importActual<{ evaluateTaskGraphVerification(contract: object, evidence: object): { status: string; reasonCode: string; criteria: object[] } }>(
+    '../../../../../worker/src/runtime/planning/task-graph-verification.ts'),
+])
+
+const constructNode = (key: string, templateId: string, goal: string, dependsOn: string[], verification?: object) =>
+  ({ key, templateId, goal, dependsOn, successCriteria: ['Return exact evidence'], ...(verification ? { verification } : {}) })
+const locationContract = (city: string) => ({ schemaVersion: 'agent-harness.v2.task-graph-verification.v2', role: 'scout',
+  criteria: [{ id: 'location', check: { kind: 'candidate_location_in', locations: [city] } }] })
+const analysisContract = { schemaVersion: 'agent-harness.v2.task-graph-verification.v2', role: 'analyst',
+  criteria: [{ id: 'finding', check: { kind: 'finding_count_gte', minimum: 1 } }] }
+const childId = (node: { key: string }) => 'fixture-' + node.key
+const idMap = (state: FixtureState) => new Map(state.nodes.map(node => [node.key, childId(node)]))
+
+function appendGraph(state: FixtureState, nodes: ReturnType<typeof constructNode>[]) {
+  const proposal = { expectedRevision: state.revision, nodes }
+  const created = graphBuilder.appendTaskGraphProposal(state, proposal, {
+    registeredTemplateIds: new Set(['scout', 'analyst', 'cover_letter_writer']), maxNodes: 8, maxDepth: 8,
+  })
+  if (!created.ok) throw new Error('Expected the native TaskGraph builder to accept the fixture proposal')
+  return { proposal, state: created.state }
+}
+
+async function persistedGraph(scope: typeof objectiveScope, plan: ReturnType<typeof appendGraph>, at: Date, pin?: readonly string[]) {
+  const snapshot = snapshotBuilder.taskGraphSnapshot(plan.state, idMap(plan.state), pin)
+  let itemRow: ItemQueryRow | undefined
+  const writer: WriterClient = { query: async (sql, values) => {
+    if (sql.startsWith('INSERT INTO "agent_items"')) {
+      const [id, sessionId, turnId, stepId, taskId, type, revision, content] = values
+      expect(values[9]).toBe(scope.userId)
+      expect(values[10]).toBe(plan.proposal.expectedRevision)
+      itemRow = { id: String(id), sessionId: String(sessionId), turnId: String(turnId), stepId: String(stepId), taskId: String(taskId),
+        type: String(type), revision: Number(revision), content: JSON.parse(String(content)) as unknown, status: 'streaming',
+        phase: null, startedAt: at, completedAt: null, createdAt: at, updatedAt: at }
+      return { rowCount: 1, rows: [{ id }] }
+    }
+    if (sql.startsWith('UPDATE "agent_sessions"')) return { rowCount: 1, rows: [{ eventSequence: '80' }] }
+    if (sql.startsWith('INSERT INTO "agent_events"') || sql.startsWith('INSERT INTO "agent_outbox"')) return { rowCount: 1, rows: [] }
+    throw new Error('Unexpected query from the TaskGraph writer')
+  } }
+  await graphWriter.writePlanReceiptWithIdentity(writer, { scope: { ...scope, parentTaskId: scope.rootTaskId, stepId: 'plan-step' },
+    state: plan.state, snapshot, expectedRevision: plan.proposal.expectedRevision, now: at,
+    idempotencyKey: snapshotBuilder.taskGraphProposalKey(scope.rootTaskId, plan.proposal.expectedRevision),
+    fingerprint: snapshotBuilder.taskGraphFingerprint(plan.proposal),
+    receipt: { status: 'accepted', revision: plan.state.revision,
+      nodes: plan.proposal.nodes.map(node => ({ key: node.key, taskId: childId(node), status: node.dependsOn.length ? 'waiting' : 'queued' })),
+      readyTaskIds: plan.proposal.nodes.filter(node => !node.dependsOn.length).map(childId) } })
+  if (!itemRow) throw new Error('Expected the stored Worker graph item')
+  expect(itemRow.id).toBe(snapshotBuilder.taskGraphItemId(scope.rootTaskId))
+  return { item: itemRow, snapshot }
+}
+
+function verifiedTaskResult(node: FixtureNode, location: string) {
+  if (!node.verification) return null
+  const role = node.templateId, jobId = 'fixture-job-' + location, evidenceIds = ['read:job:' + jobId]
+  const candidate = { jobId, observedLocation: location, locationEvidenceStatus: 'verified', evidenceIds }
+  const finding = { jobId, score: 8, evidenceIds }
+  const projection = { schemaVersion: 'agent-harness.v2.task-graph-verification-evidence.v2', role, evidenceIds,
+    ...(role === 'scout' ? { candidates: [candidate] } : { findings: [finding] }) }
+  const evaluation = verifier.evaluateTaskGraphVerification(node.verification, projection)
+  expect(evaluation.status).toBe('passed')
+  const structuredResult = { schemaVersion: 'agent-harness.v2.subagent.result', role, status: 'completed', summary: 'Fixture evidence verified',
+    ...(role === 'scout' ? { candidates: [{ jobId, source: 'greenhouse', url: 'https://fixture.invalid/posting', evidenceIds }] } : { findings: [finding] }),
+    evidence: [{ id: evidenceIds[0], kind: 'job', ref: jobId, source: 'greenhouse' }] }
+  const digest = (data: object) => createHash('sha256').update(canonicalJson(data), 'utf8').digest('hex')
+  return { status: 'completed', finalItemId: null, finalText: 'Completed', stepCount: 1, toolCallCount: 1, structuredResult,
+    taskGraphVerificationReport: { verifierVersion: 'agent-harness.v2.task-graph-verifier.v1', ...evaluation,
+      resultDigest: digest(structuredResult), evidenceDigest: digest(projection) } }
+}
+
+function taskRows(scope: typeof objectiveScope, snapshot: FixtureSnapshot, at: Date) {
+  const base = { sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId, status: 'completed', failureReason: null,
+    confidence: null, createdAt: at, updatedAt: at, attemptCount: 1 }
+  return [
+    { ...base, id: scope.rootTaskId, parentTaskId: null, path: 'fixture-root', role: 'orchestrator', taskType: 'root',
+      goal: scope.turnId === prepScope.turnId ? 'Earlier cover-letter preparation' : 'Current location Objective', result: null },
+    ...snapshot.nodes.map(node => {
+      const role = node.templateId === 'cover_letter_writer' ? 'writer' : node.templateId
+      const result = role === 'writer' ? { status: 'completed', structuredResult: {
+        schemaVersion: 'agent-harness.v2.subagent.result', role: 'writer', status: 'completed',
+        artifactRef: { artifactId: 'earlier-draft', version: 7, contentHash: 'sha256:' + 'a'.repeat(64), sourceDigest: 'sha256:' + 'b'.repeat(64) },
+      } } : verifiedTaskResult(node, node.key.startsWith('dublin') ? 'dublin' : 'berlin')
+      return { ...base, id: node.taskId, parentTaskId: scope.rootTaskId, path: 'fixture-child', role,
+        taskType: role === 'scout' ? 'job_discovery' : role === 'analyst' ? 'job_analysis' : 'cover_letter_draft', goal: node.goal, result }
+    }),
+  ]
+}
+
+async function restoredLocationFixture(preparationRevision = 15) {
+  const initial = graphBuilder.createInitialTaskGraphState()
+  const preparation = appendGraph({ ...initial, revision: preparationRevision - 1 }, [constructNode('earlier-writer', 'cover_letter_writer', 'Draft the earlier cover letter', [])])
+  const prior = appendGraph(initial, [constructNode('berlin-scout', 'scout', 'Preserve the previous Scout', [], locationContract('berlin'))])
+  const pin = ['Current location Objective', 'Use the confirmed location']
+  const priorSnapshot = snapshotBuilder.taskGraphSnapshot(prior.state, idMap(prior.state), pin)
+  const continued = snapshotBuilder.taskGraphState(priorSnapshot, 5, new Map(priorSnapshot.nodes.map(node =>
+    [node.taskId, { status: 'completed', failureReason: null }])), [])
+  const replacement = appendGraph(continued, [
+    constructNode('dublin-scout', 'scout', 'Find the newly confirmed Dublin jobs', [], locationContract('dublin')),
+    constructNode('dublin-analyst', 'analyst', 'Verify only the new Dublin Scout roles', ['dublin-scout'], analysisContract),
+  ])
+  const previous = await persistedGraph(prepScope, preparation, previousStart)
+  const current = await persistedGraph(objectiveScope, replacement, objectiveStart, pin)
+  expect(current.snapshot.nodes.slice(0, 1)).toEqual(priorSnapshot.nodes)
+  // A later task update on the historical Turn must not determine which Turn is current.
+  const oldItem = { ...previous.item, updatedAt: new Date('2026-10-03T10:00:00.000Z') }
+  const graphs = [oldItem, current.item]
+  const rows = [...taskRows(prepScope, previous.snapshot, previousStart), ...taskRows(objectiveScope, current.snapshot, objectiveStart)]
+  supervisorApi.graphRead.mockImplementation(async ({ where }) => graphs.find(graph => graph.id === where.id && graph.sessionId === where.sessionId) ?? null)
+  supervisorApi.taskRead.mockImplementation(async ({ where }) => {
+    expect(where.sessionId).toBe(objectiveScope.sessionId)
+    return rows.filter(row => row.turnId === where.turnId && row.rootTaskId === where.rootTaskId && where.id.in.includes(row.id))
+  })
+
+  const message = (scope: typeof objectiveScope, content: string, createdAt: Date) => itemDto({ id: 'input-' + scope.turnId,
+    sessionId: scope.sessionId, turnId: scope.turnId, stepId: null, taskId: null, type: 'user_message', phase: 'commentary',
+    status: 'completed', revision: 0, content: { parts: [{ type: 'text', text: content }] },
+    createdAt, updatedAt: createdAt, startedAt: createdAt, completedAt: createdAt })
+  const snapshot = [message(prepScope, SELECTED_JOB_PREPARATION_MESSAGE_TEXT, previousStart),
+    message(objectiveScope, 'Find qualified roles', objectiveStart), ...graphs.map(itemDto)]
+  const state = timelineReducer(createTimelineState(objectiveScope.sessionId), { type: 'hydrate', items: snapshot })
+  const replay = timelineReducer(timelineReducer(state, { type: 'disconnected' }), { type: 'hydrate', items: snapshot })
+  const live = timelineReducer(replay, { type: 'connected' })
+  const items = selectTimelineItems(live)
+  const url = buildTaskGraphTaskLookupUrl(objectiveScope.sessionId, items, objectiveScope.turnId)!
+  const oldUrl = buildTaskGraphTaskLookupUrl(objectiveScope.sessionId, items, prepScope.turnId)!
+  const read = async (target: string) => {
+    const response = await getTaskLedger(new Request('http://fixture.invalid' + target) as never,
+      { params: Promise.resolve({ id: objectiveScope.sessionId }) })
+    expect(response.status).toBe(200)
+    return response.json()
+  }
+  const turns = graphs.map(graph => turnDto({ id: graph.turnId, sessionId: graph.sessionId, source: 'user', executionMode: 'canonical_task_graph',
+    status: 'completed', revision: 4, input: { goal: graph.turnId, ...(graph.turnId === prepScope.turnId
+      ? { selectedJobPreparation: { jobId: 'earlier-saved-job' } } : {}) },
+    steps: [], items: [], createdAt: new Date(graph.createdAt), updatedAt: new Date(graph.updatedAt), completedAt: new Date(graph.createdAt) }))
+  return { current: await read(url), old: await read(oldUrl), turns, items, url, oldUrl }
+}
+
 describe('AgentSupervisorPanel selected evidence', () => {
-  beforeEach(() => { supervisorApi.calls = []; supervisorApi.responses.clear() })
+  beforeEach(() => {
+    supervisorApi.calls = []
+    supervisorApi.responses.clear()
+    supervisorApi.graphRead.mockReset()
+    supervisorApi.taskRead.mockReset()
+    supervisorApi.tenantRead.mockClear()
+  })
 
   it('resolves the selected child node to exactly that worker task', () => {
     const tasks = [
@@ -205,7 +397,8 @@ describe('AgentSupervisorPanel selected evidence', () => {
     const graphUrl = buildTaskGraphTaskLookupUrl('session-1', [graph, preparation], 'turn-current')!
     supervisorApi.responses.set(turnsUrl, { data: { turns: [currentTurn] }, loading: false, error: null, refetch: vi.fn() })
     supervisorApi.responses.set(tasksUrl, { data: { tasks: currentTasks }, loading: false, error: null, refetch: vi.fn() })
-    supervisorApi.responses.set(graphUrl, { data: { tasks: currentTasks, discoveryShortlist }, loading: false, error: null, refetch: vi.fn() })
+    const planLedger = { identity: discoveryShortlist.identity, projection: projectCurrentTaskGraph([graph], currentTasks, 'session-1') }
+    supervisorApi.responses.set(graphUrl, { data: { tasks: currentTasks, planLedger, discoveryShortlist }, loading: false, error: null, refetch: vi.fn() })
 
     const html = renderToStaticMarkup(<AgentSupervisorPanel sessionId="session-1" timeline={timeline} />)
     expect(html).toContain('data-verified-shortlist-controls="true"')
@@ -276,6 +469,71 @@ describe('AgentSupervisorPanel selected evidence', () => {
     expect(html).toContain('data-draft-version="2"')
     expect(html).not.toContain('data-draft-version="99"')
     expect(html).not.toContain('Plan for selected turn')
+  })
+
+
+
+  it.each(['in_progress', 'completed'])('restores the verified newer Objective plan after reconnect while %s', async status => {
+    const { current, old, turns, items, url, oldUrl } = await restoredLocationFixture()
+    expect(current.planLedger.identity).toMatchObject({ turnId: objectiveScope.turnId, revision: 6 })
+    expect(current.planLedger.verificationSummary.nodes.slice(1).map((node: { status: string }) => node.status)).toEqual(['passed', 'passed'])
+    const currentRow = { ...turns[1]!, status }
+    const projection = status === 'completed' ? { activeTurnId: null, activeTurn: null }
+      : { activeTurnId: currentRow.id, activeTurn: { id: currentRow.id, status, revision: currentRow.revision, canSteerLocation: true } }
+    supervisorApi.responses.set('/api/agent/sessions/session-1/turns?limit=100', { data: { turns: [turns[0], currentRow], projection }, loading: false })
+    supervisorApi.responses.set(url, { data: current, loading: false })
+    supervisorApi.responses.set(oldUrl, { data: old, loading: false })
+
+    const html = renderToStaticMarkup(<AgentSupervisorPanel sessionId="session-1" timeline={{ ...pendingApprovalTimeline(), items }} />)
+    expect(supervisorApi.calls).toContain(url)
+    expect(supervisorApi.calls).not.toContain(oldUrl)
+    expect(html).toContain('data-agent-task-graph-revision="6"')
+    expect(html).toContain('Find the newly confirmed Dublin jobs')
+    expect(html).toContain('Verify only the new Dublin Scout roles')
+    expect(html).toContain('Candidates match the requested locations')
+    expect(html).not.toContain('Draft the earlier cover letter')
+    expect(supervisorApi.tenantRead).toHaveBeenLastCalledWith('fixture-owner')
+  })
+
+  it('keeps stale graph results and draft references out of the selected current read', async () => {
+    const { current, old, turns, items, url } = await restoredLocationFixture()
+    const oldDraft = { artifactId: 'private-old-draft', version: 9, contentHash: 'sha256:' + 'a'.repeat(64), sourceDigest: 'sha256:' + 'b'.repeat(64) }
+    const stale = { ...old, tasks: [
+      ...old.tasks,
+      { ...current.tasks[1], role: 'writer', taskType: 'cover_letter_draft', artifactRef: oldDraft },
+    ] }
+    supervisorApi.responses.set('/api/agent/sessions/session-1/turns?limit=100', { data: { turns }, loading: false })
+    supervisorApi.responses.set(url, { data: stale, loading: false })
+    const html = renderToStaticMarkup(<AgentSupervisorPanel sessionId="session-1" timeline={{ ...pendingApprovalTimeline(), items }} />)
+    expect(supervisorApi.calls).toContain(url)
+    expect(html).toContain('data-agent-task-graph-revision="6"')
+    expect(html).not.toContain('data-task-graph-verification="passed"')
+    expect(html).not.toContain('Draft the earlier cover letter')
+    expect(html).not.toContain('data-selected-job-draft')
+  })
+
+  it('keeps the replayed owner plan when both Turns share a revision and a previous draft read arrives late', async () => {
+    const { current, old, turns, items, url, oldUrl } = await restoredLocationFixture(6)
+    expect(old.planLedger.identity).toMatchObject({ turnId: prepScope.turnId, revision: current.planLedger.identity.revision })
+    expect(old.tasks).toContainEqual(expect.objectContaining({ turnId: prepScope.turnId, artifactRef: expect.objectContaining({ version: 7 }) }))
+    supervisorApi.responses.set('/api/agent/sessions/session-1/turns?limit=100', {
+      data: { turns: [...turns, ...turns.map(turn => ({ ...turn }))] }, loading: false,
+    })
+    supervisorApi.responses.set(url, { data: old, loading: false })
+    const render = () => renderToStaticMarkup(<AgentSupervisorPanel sessionId="session-1" timeline={{ ...pendingApprovalTimeline(), items }} />)
+    const waiting = render()
+    expect(supervisorApi.calls).toContain(url)
+    expect(supervisorApi.calls).not.toContain(oldUrl)
+    expect(waiting).toContain('Find the newly confirmed Dublin jobs')
+    expect(waiting).not.toContain('Earlier cover-letter preparation')
+    expect(waiting).not.toContain('data-selected-job-draft')
+
+    supervisorApi.responses.set(url, { data: current, loading: false })
+    const verified = render()
+    expect(verified).toContain('Verify only the new Dublin Scout roles')
+    expect(verified).toContain('Candidates match the requested locations')
+    expect(verified).not.toContain('Draft the earlier cover letter')
+    expect(verified).not.toContain('data-selected-job-draft')
   })
 
   it('projects bounded audit metadata and renders only safe references', () => {
