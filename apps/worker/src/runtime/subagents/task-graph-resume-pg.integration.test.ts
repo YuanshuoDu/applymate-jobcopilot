@@ -22379,10 +22379,56 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     try {
       await waitForTurnStatus(database, value.turnId, expectedTurnStatus, 50_000, analystPlanCall, diagnosticCalls)
     } catch (error) {
-      const analystWait = await cohortRepairFailureDiagnostics(database, value.turnId, [OBJECTIVE_LOCATION_ANALYST_WAIT_CALL_ID])
-      throw new Error("Objective location terminal witness: " + JSON.stringify({
-        failure: waitForTurnStatusFailureDiagnostic(error), analystWait,
-      }))
+      const readDlq = async (): Promise<RecordValue> => {
+        const query: QueryConfig<unknown[]> & { query_timeout: number } = {
+          text: `SELECT dlq."payload"->>'reason_code' AS "reasonCode", dlq."payload"->>'error_code' AS "errorCode",
+              CASE WHEN jsonb_typeof(dlq."payload"->'attemptsMade') = 'number'
+                THEN dlq."payload"->>'attemptsMade' END AS "attemptsMade"
+            FROM "agent_outbox" AS dlq
+            JOIN "agent_turns" AS turn ON turn."id" = dlq."aggregateId" AND turn."id" = dlq."payload"->>'turnId'
+            JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+            WHERE dlq."topic" = 'agent.turn.dlq' AND turn."id" = $1 AND session."id" = $2 AND session."userId" = $3
+              AND dlq."payload"->>'sessionId' = session."id"
+            ORDER BY dlq."createdAt" DESC, dlq."id" DESC LIMIT 2`,
+          values: [value.turnId, value.sessionId, value.userId],
+          query_timeout: ANALYST_WAIT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+        }
+        const { rows } = await database.query<{ reasonCode: string | null; errorCode: string | null; attemptsMade: string | null }>(query)
+        const reasonCodes = new Set(["schema_invalid_payload", "max_retries_exhausted", "execution_failed", "lease_lost",
+          "cognitive_agenda_resume_fence_invalid"])
+        const errorCodes = new Set(["lease_not_available", "lease_lost", "invalid_payload",
+          "cognitive_agenda_resume_fence_invalid", "turn_execution_error"])
+        return {
+          available: true, present: rows.length > 0, sampleCount: rows.length,
+          entries: rows.map(row => ({
+            reasonCode: diagnosticEnum(row.reasonCode, reasonCodes) ?? (row.reasonCode === null ? "missing" : "other"),
+            errorCode: diagnosticEnum(row.errorCode, errorCodes) ?? (row.errorCode === null ? "missing" : "other"),
+            attemptsMade: row.attemptsMade === null ? null : diagnosticBoundedCount(Number(row.attemptsMade)),
+          })),
+        }
+      }
+      const evidence: { analystWait: RecordValue; dlq: RecordValue } = {
+        analystWait: { available: false }, dlq: { available: false },
+      }
+      let deadline: ReturnType<typeof setTimeout> | undefined
+      try {
+        const reads = Promise.allSettled([
+          cohortRepairFailureDiagnostics(database, value.turnId, [OBJECTIVE_LOCATION_ANALYST_WAIT_CALL_ID])
+            .then(result => { evidence.analystWait = result }),
+          readDlq().then(result => { evidence.dlq = result }),
+        ])
+        await Promise.race([reads, new Promise<void>(resolve => {
+          deadline = setTimeout(resolve, ANALYST_WAIT_DIAGNOSTIC_QUERY_TIMEOUT_MS)
+        })])
+        console.error("[objective-location-terminal-evidence] " + JSON.stringify({
+          failure: waitForTurnStatusFailureDiagnostic(error), ...evidence,
+        }))
+      } catch {
+        // Keep the original terminal failure if diagnostic output is unavailable.
+      } finally {
+        if (deadline !== undefined) clearTimeout(deadline)
+      }
+      throw error
     }
     await bootstrap.close()
     bootstrap = undefined
