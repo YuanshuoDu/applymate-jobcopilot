@@ -6,6 +6,8 @@ import { Pool } from "pg"
 import { createCanonicalTurnRuntime } from "../canonical-turn-runtime.ts"
 import { loadCanonicalTurnState } from "../canonical-turn-state.ts"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.ts"
+import { COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGENDA_RECEIPT_MAX_BYTES, COGNITIVE_AGENDA_RECEIPT_SCHEMA_VERSION,
+  parseCognitiveAgendaReceipt } from "../turns/cognitive-agenda-receipt.ts"
 import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.ts"
 import { ROLE_RESULT_SCHEMA } from "./role-results.ts"
 import { createProductionChildExecutor } from "./production-child-runtime.ts"
@@ -2422,6 +2424,106 @@ async function runSuccessiveReplanWorker(resume) {
   }
   await waitForStop()
 }
+async function runBoundedAgendaRestartWorker(resume) {
+  const expectedInputIds = Array.isArray(ids.expectedInputIds) ? ids.expectedInputIds : []
+  if (!ids.userId || !ids.sessionId || !ids.turnId || typeof ids.expectedGoal !== "string"
+    || expectedInputIds.length !== 72 || expectedInputIds.some(value => typeof value !== "string" || !value)
+    || new Set(expectedInputIds).size !== expectedInputIds.length
+    || typeof ids.expectedInputThroughSequence !== "string") throw new Error("p3_bounded_agenda_restart_scope_invalid")
+  if (resume && (typeof ids.expectedRootTaskId !== "string" || typeof ids.expectedStepId !== "string")) {
+    throw new Error("p3_bounded_agenda_restart_resume_identity_invalid")
+  }
+  const ownerId = `p3-bounded-agenda-worker-${resume ? "two" : "one"}-${process.pid}`
+  let agendaBarrierReached = false, modelStreamCount = 0
+  const runtime = await createCanonicalTurnRuntime(pool, {
+    workerId: ownerId, productionFlags: flags(), nativeQuestionWaitEnabled: true,
+    taskGraphTemplates: TASK_GRAPH_TEMPLATES, taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
+    authorizeUsage: async () => noReservationUsageAuthorization(),
+    turnEngineStoreFactory(database, terminalGuard) {
+      const base = createPgTurnEngineStore(database, terminalGuard)
+      if (resume) return base
+      return new Proxy(base, { get(target, property, receiver) {
+        if (property === "appendEvent") return async input => {
+          const owner = record(input?.owner)
+          const exactAgenda = !agendaBarrierReached && input?.type === COGNITIVE_AGENDA_EVENT_TYPE
+            && input?.itemId === null && input?.correlationId && owner?.kind === "turn"
+            && owner.taskId === owner.rootTaskId && owner.sessionId === ids.sessionId
+            && owner.turnId === ids.turnId && owner.userId === ids.userId
+          if (!exactAgenda) return target.appendEvent(input)
+          const appended = await target.appendEvent(input)
+          const receipt = parseCognitiveAgendaReceipt(input.payload, {
+            sessionId: ids.sessionId, turnId: ids.turnId, taskId: owner.taskId, stepId: input.correlationId,
+          })
+          const fence = receipt?.resumeFence
+          const receivedIds = fence?.consumedInputIds
+          const expected = [...expectedInputIds].sort()
+          const actual = Array.isArray(receivedIds) ? [...receivedIds].sort() : []
+          const byteLength = Buffer.byteLength(JSON.stringify(input.payload), "utf8")
+          if (receipt?.schemaVersion !== COGNITIVE_AGENDA_RECEIPT_SCHEMA_VERSION
+            || !fence || fence.inputThroughSequence !== ids.expectedInputThroughSequence
+            || actual.length !== expected.length || actual.some((value, index) => value !== expected[index])
+            || byteLength > COGNITIVE_AGENDA_RECEIPT_MAX_BYTES) {
+            throw new Error("p3_bounded_agenda_v1_input_fence_invalid")
+          }
+          agendaBarrierReached = true
+          say("P3_BOUNDED_V1_AGENDA_COMMITTED " + JSON.stringify({
+            schemaVersion: receipt.schemaVersion, inputCount: actual.length, byteLength,
+            inputFenceMatches: true, exactRootOwner: true,
+          }))
+          await waitForCommand("continue-bounded-v1-agenda")
+          return appended
+        }
+        const value = Reflect.get(target, property, receiver)
+        return typeof value === "function" ? value.bind(target) : value
+      } })
+    },
+    modelRuntimeFactory({ state }) {
+      if (resume) {
+        const intent = record(state.intent)
+        if (state.goal !== ids.expectedGoal || state.rootTaskId !== ids.expectedRootTaskId
+          || intent?.kind !== "objective_task_graph_execution" || intent.version !== 1) {
+          throw new Error("p3_bounded_agenda_objective_context_not_restored")
+        }
+      }
+      return { adapter: {
+        id: resume ? "p3-bounded-agenda-resume-model" : "p3-bounded-agenda-first-model",
+        profile: modelProfile(),
+        async *stream(request) {
+          modelStreamCount += 1
+          if (!resume) {
+            say("P3_BOUNDED_V1_FIRST_MODEL_UNEXPECTED")
+            throw new Error("p3_bounded_agenda_first_model_started_before_process_loss")
+          }
+          const metadata = record(request?.metadata)
+          const toolNames = Array.isArray(request?.tools) ? request.tools.map(tool => record(tool)?.name) : []
+          if (modelStreamCount !== 1 || metadata?.userId !== ids.userId || metadata?.sessionId !== ids.sessionId
+            || metadata?.turnId !== ids.turnId || metadata?.taskId !== ids.expectedRootTaskId
+            || metadata?.stepId !== ids.expectedStepId || !toolNames.includes("agent.ask_user")) {
+            throw new Error("p3_bounded_agenda_resume_model_scope_invalid")
+          }
+          say("P3_BOUNDED_V1_MODEL_STARTED " + JSON.stringify({ callCount: modelStreamCount, sameStep: true, objectiveMode: true }))
+          yield toolCall(`p3-1693-bounded-agenda-question:${ids.turnId}`, "agent.ask_user", {
+            question: "Which next step should the agent take?", choices: [{ label: "Continue", value: "continue" }],
+          })
+          yield { type: "usage", inputTokens: 7, outputTokens: 3, estimatedCostUsd: 0.0003 }
+          yield { type: "completed", finishReason: "tool_calls" }
+        },
+      }, registry: {}, candidates: [] }
+    },
+  })
+  const [{ createProductionWorkerBootstrap }, { createTurnQueue }] = await Promise.all([
+    import("../../queue/production-bootstrap.ts"), import("../turns/turn-queue.ts"),
+  ])
+  bootstrap = await createProductionWorkerBootstrap({
+    pool, runtime, ownerId, turnQueueFactory: options => createTurnQueue({ ...options, leaseMs: 1_000, heartbeatMs: 200 }),
+    turnRecoveryIntervalMs: 100,
+    waitResolver: { intervalMs: 3_600_000, batchSize: 10, ownerId: `p3-bounded-agenda-wait-${process.pid}` },
+    subagents: { intervalMs: 10, async execute() { throw new Error("p3_bounded_agenda_unexpected_child_execution") } },
+  })
+  await bootstrap.turns.worker.waitUntilReady()
+  say("P3_BOUNDED_V1_WORKER_READY " + (resume ? "worker_two" : "worker_one"))
+  await waitForStop()
+}
 async function createArchivedWaitChildren(rootTaskId) {
   const store = new PgSubagentTaskStore(pool), policy = defaultSubagentPolicy(), taskIds = []
   for (let index = 0; index < 7; index++) {
@@ -3094,6 +3196,7 @@ try {
     process.stdin.off("data", onStdinData); process.stdin.pause(); process.stdin.destroy()
   }
   else if (mode === "correction-writer-worker-one" || mode === "correction-writer-worker-two"
+    || mode === "bounded-v1-worker-one" || mode === "bounded-v1-worker-two"
     || mode === "park-parent" || mode === "resume-parent" || mode === "park-discovery" || mode === "resume-discovery"
     || mode === "park-successive-replan" || mode === "resume-successive-replan"
     || mode === "crash-archived-wait" || mode === "resume-archived-wait") {
@@ -3101,6 +3204,8 @@ try {
     await loadSharedRedisModule()
     if (mode === "correction-writer-worker-one") await runCorrectionWriterRestartWorker(false)
     else if (mode === "correction-writer-worker-two") await runCorrectionWriterRestartWorker(true)
+    else if (mode === "bounded-v1-worker-one") await runBoundedAgendaRestartWorker(false)
+    else if (mode === "bounded-v1-worker-two") await runBoundedAgendaRestartWorker(true)
     else if (mode === "park-parent") await runFirstWorker()
     else if (mode === "resume-parent") await runSecondWorker()
     else if (mode === "park-discovery") await runDiscoveryFirstWorker()

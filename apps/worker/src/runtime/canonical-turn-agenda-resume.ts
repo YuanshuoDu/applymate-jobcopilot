@@ -92,8 +92,7 @@ async function proveCommittedStep(
   client: QueryClient, scope: Scope, steps: readonly Row[], events: readonly Row[], receipt: CognitiveAgendaReceipt,
 ): Promise<"current" | PreAgendaStepResume> {
   const last = steps.at(-1), older = steps.at(-2)
-  if (last?.taskId !== scope.rootTaskId || last.status !== "streaming"
-    || (receipt.schemaVersion !== COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION && !supersededAgendaStep(older))) return "current"
+  if (last?.taskId !== scope.rootTaskId || last.status !== "streaming") return "current"
   const modelStart = committedModelStart(events, scope, receipt.stepId)
   if (modelStart === "started") return "current"
   // The canonical runner commits model.started before entering usage authorization or the provider.
@@ -110,7 +109,9 @@ async function proveCommittedStep(
   const priorReceipt = previous && closure
     ? parseCognitiveAgendaReceipt(JSON.parse(closure.receipt) as unknown, { ...scope, taskId: scope.rootTaskId, stepId: previous.id }) : undefined
   if (older && (!priorReceipt?.resumeFence || !matchesFence(priorReceipt, older))) throw new Error("committed_agenda_resume_fence_invalid")
-  const committedAgenda = (closure?.steer ? readInputBoundStepAgenda : readCommittedAgenda)(events, scope, latest)
+  // Only a matching current Step reaches this proof. The bounded v1 writer preserves its input fence.
+  const committedAgenda = receipt.schemaVersion === COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION
+    ? readCommittedAgenda(events, scope, latest) : readInputBoundStepAgenda(events, scope, latest)
   const start = committedAgenda && committedAgenda.receiptJson === canonicalJson(receipt)
     ? await readPreAgendaSuccessor(client, scope, previous ?? undefined, latest, closure?.closedSequence ?? 0n,
       committedAgenda.eventId, undefined, closure?.steer ? closure.closeId : undefined) : null
