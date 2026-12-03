@@ -31,10 +31,31 @@ const GENERIC_FALLBACK_SQL = `SELECT wake."id",wake."aggregateId",wake."payload"
   WHERE wake."id"=$1 AND wake."topic"=$2 AND wake."aggregateId"=$3 FOR UPDATE OF wake`
 const SET_CONFIG_SQL = "SELECT set_config($1,$2,true)"
 const SESSION_PROOF_SQL = 'SELECT "id","userId","status" FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2 FOR UPDATE'
-const TURN_PROOF_SQL = 'SELECT turn."id",turn."source",turn."executionMode",turn."input",turn."status",turn."revision" FROM "agent_turns" AS turn WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 FOR UPDATE'
-const ROOT_PROOF_SQL = 'SELECT root."id",root."status" FROM "sub_agent_tasks" AS root WHERE root."id"=$1 AND root."sessionId"=$2 AND root."turnId"=$3 AND turn."userId"=$4 FOR UPDATE OF root'
-const FILLER_PROOF_SQL = 'SELECT filler."id",filler."attemptCount" FROM "sub_agent_tasks" AS filler WHERE filler."sessionId"=$1 AND filler."turnId"=$2 AND turn."userId"=$4 LIMIT 2 FOR UPDATE OF filler'
-const APPLICATION_PROOF_SQL = 'SELECT "id","userId","jobId","sessionId","fillTurnId","fillTurnSessionId","fillTurnUserId" FROM "application_tasks" WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "fillTurnId"=$4 AND "fillTurnSessionId"=$3 AND "fillTurnUserId"=$2 FOR UPDATE'
+const TURN_PROOF_SQL = `SELECT turn."id",turn."source",turn."executionMode",turn."input",turn."status",turn."revision",
+  turn."rootTaskId",turn."leaseOwnerId",turn."leaseExpiresAt",turn."leaseStartedAt",turn."completedAt",
+  NOT EXISTS (SELECT 1 FROM "agent_events" AS stopped WHERE stopped."sessionId"=turn."sessionId"
+    AND stopped."turnId"=turn."id" AND stopped."type" IN ('turn.interrupt.requested','turn.interrupted')) AS "notStopped",
+  NOT EXISTS (SELECT 1 FROM "agent_events" AS pause WHERE pause."sessionId"=turn."sessionId" AND pause."turnId"=turn."id"
+    AND pause."type"='session.pause_requested' AND NOT EXISTS (SELECT 1 FROM "agent_events" AS resumed
+      WHERE resumed."sessionId"=pause."sessionId" AND resumed."turnId"=pause."turnId"
+        AND resumed."type"='session.resume_requested' AND resumed."sequence">pause."sequence")) AS "notPaused"
+  FROM "agent_turns" AS turn WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 FOR UPDATE`
+const ROOT_PROOF_SQL = `SELECT root."id",root."status",root."leaseOwner",root."leaseExpiresAt",root."interruptRequestedAt",
+  root."completedAt",root."closedAt",root."nextAttemptAt",root."failureReason" FROM "sub_agent_tasks" AS root
+  JOIN "agent_turns" AS turn ON turn."id"=root."turnId" AND turn."sessionId"=root."sessionId"
+  WHERE root."id"=$1 AND root."sessionId"=$2 AND root."turnId"=$3 AND turn."userId"=$4
+    AND root."rootTaskId"=$1 AND root."parentTaskId" IS NULL AND root."role"='orchestrator'
+    AND root."taskType"='root' AND root."depth"=0 AND root."attemptCount"=1 FOR UPDATE OF root`
+const FILLER_PROOF_SQL = `SELECT filler."id",filler."attemptCount",filler."status",filler."leaseOwner",filler."leaseExpiresAt",
+  filler."interruptRequestedAt",filler."completedAt",filler."closedAt",filler."nextAttemptAt",filler."failureReason"
+  FROM "sub_agent_tasks" AS filler JOIN "agent_turns" AS turn ON turn."id"=filler."turnId" AND turn."sessionId"=filler."sessionId"
+  WHERE filler."sessionId"=$1 AND filler."turnId"=$2 AND turn."userId"=$4
+    AND filler."rootTaskId"=$3 AND filler."parentTaskId"=$3 AND filler."role"='application_filler'
+    AND filler."taskType"='application_fill_for_review' ORDER BY filler."id" LIMIT 2 FOR UPDATE OF filler`
+const APPLICATION_PROOF_SQL = `SELECT "id","userId","jobId","sessionId","fillTurnId","fillTurnSessionId","fillTurnUserId",
+  "status","checkpoint","workerTaskId","resumeId","question" FROM "application_tasks"
+  WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "fillTurnId"=$4
+    AND "fillTurnSessionId"=$3 AND "fillTurnUserId"=$2 FOR UPDATE`
 const JOB_PROOF_SQL = 'SELECT "id","userId","url","status","workflowState","appliedAt" FROM "Job" WHERE "id"=$1 AND "userId"=$2 FOR UPDATE'
 const ITEM_PROOF_SQL = 'SELECT "id","sessionId","turnId","taskId","stepId","type","status","revision","content" FROM "agent_items" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 FOR UPDATE'
 const APPROVAL_PROOF_SQL = 'SELECT "id","userId","sessionId","turnId","taskId","jobId","type","status","title","body","impact","payload","resourceHash","materialHash","answersHash","scopeHash","nonceHash","revision","expiresAt","decidedAt","consumedAt" FROM "agent_approvals" WHERE "id"=$1 FOR UPDATE'
@@ -277,7 +298,8 @@ describe("parked settled wake diagnostic observer", () => {
     const diagnostic = JSON.parse(marker) as { category?: string; family?: string; phase?: string; proof?: Record<string, unknown> }
     expect(diagnostic).toMatchObject({ category: "non_query", family: "none", phase: "reservation_waits" })
     expect(diagnostic.proof).toMatchObject({ capture: "complete", headers: "match", approval: "approved",
-      item: "exact", events: "none", eventCount: 0, attempt: "none", wait: "match", scope: "match" })
+      item: "exact", events: "none", eventCount: 0, attempt: "none", wait: "match", scope: "match",
+      headerGap: { family: "none", reason: "none" } })
     const serialized = JSON.stringify(diagnostic)
     for (const privateValue of [OWNER, SESSION, OUTBOX, "turn-a", "root-a", "application-a", "job-a",
       "application-fill:application-a:turn-a"]) expect(serialized).not.toContain(privateValue)

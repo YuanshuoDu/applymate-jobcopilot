@@ -2,6 +2,7 @@ const MAX_CAPTURE_BYTES = 32_768
 const MAX_CANDIDATE_BYTES = 4_096
 const PROOF_QUERIES = Object.freeze({ session: 1, turn: 1, root: 1, filler: 1, application: 1, job: 1,
   item: 1, approval: 1, events: 5, attempts: 2 })
+const HEADER_FAMILIES = ["session", "turn", "root", "filler", "application", "job"]
 const ENVELOPE_KEYS = "actor,causationId,correlationId,eventId,idempotencyKey,itemId,payload,sequence,sessionId,taskId,turnId,type"
 const WAKE_KEYS = "answerAvailable,itemId,nextTurnRevision,status,toolCallId,turnId,waitId,waitKind"
 
@@ -9,9 +10,7 @@ function record(value) {
   if (typeof value === "string") { try { value = JSON.parse(value) } catch { return null } }
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null
 }
-
 function exactKeys(value, keys) { return value && Object.keys(value).sort().join(",") === keys }
-
 export function reviewedWakeCandidate(row, ownerId) {
   const event = record(row?.payload), body = record(event?.payload)
   if (!event || !body || !exactKeys(event, ENVELOPE_KEYS) || !exactKeys(body, WAKE_KEYS)
@@ -82,7 +81,7 @@ function proofQuery(sql) {
   if (query.startsWith('select filler."id",filler."attemptcount"') && query.includes('from "sub_agent_tasks" as filler')
     && query.includes('where filler."sessionid"=$1 and filler."turnid"=$2 and turn."userid"=$4')
     && query.includes('limit 2 for update of filler')) return "filler"
-  if (query.startsWith('select "id","userid","jobid","sessionid","fillturnid","fillturnsessionid","fillturnuserid" from "application_tasks"')
+  if (query.startsWith('select "id","userid","jobid","sessionid","fillturnid","fillturnsessionid","fillturnuserid","status","checkpoint","workertaskid","resumeid","question" from "application_tasks"')
     && query.includes('where "id"=$1 and "userid"=$2 and "sessionid"=$3 and "fillturnid"=$4')
     && query.endsWith("for update")) return "application"
   if (query.startsWith('select "id","userid","url","status","workflowstate","appliedat" from "job"')
@@ -182,18 +181,18 @@ export function createWakeApprovalProofCapture(ownerId, hint, validators) {
   const candidateBytes = captureSize(nominee?.envelope)
   const candidate = { ownerId, sessionId: nominee?.sessionId, envelope: candidateBytes <= MAX_CANDIDATE_BYTES ? nominee?.envelope : null,
     payload: parsed.payload && candidateBytes <= MAX_CANDIDATE_BYTES ? parsed.payload : null, taskId: parsed.taskId }
-  const states = Object.create(null), rows = Object.create(null)
+  const states = Object.create(null), rows = Object.create(null), headerReasons = Object.create(null)
   let bytes = candidateBytes <= MAX_CANDIDATE_BYTES ? candidateBytes : 0
   const capture = (sql, values, result) => {
     const kind = proofQuery(sql)
     if (!kind) return
-    if (states[kind]) { states[kind] = "ambiguous"; delete rows[kind]; return }
+    if (states[kind]) { states[kind] = "ambiguous"; headerReasons[kind] = "ambiguous"; delete rows[kind]; return }
     states[kind] = "incomplete"
     const found = Array.isArray(result?.rows) ? result.rows : null
-    if (!found || !boundMatches(kind, values, candidate, rows)) return
-    if (found.length > PROOF_QUERIES[kind]) { states[kind] = "ambiguous"; return }
+    if (!found || !boundMatches(kind, values, candidate, rows)) { headerReasons[kind] = "binding_mismatch"; return }
+    if (found.length > PROOF_QUERIES[kind]) { states[kind] = "ambiguous"; headerReasons[kind] = "ambiguous"; return }
     const size = captureSize(found)
-    if (!Number.isFinite(size) || bytes + size > MAX_CAPTURE_BYTES) return
+    if (!Number.isFinite(size) || bytes + size > MAX_CAPTURE_BYTES) { headerReasons[kind] = "size_limit"; return }
     bytes += size
     rows[kind] = found
     states[kind] = "captured"
@@ -201,8 +200,8 @@ export function createWakeApprovalProofCapture(ownerId, hint, validators) {
   const failed = sql => {
     const kind = proofQuery(sql)
     if (!kind) return
-    if (states[kind] === "captured") { states[kind] = "ambiguous"; delete rows[kind] }
-    else states[kind] = "incomplete"
+    if (states[kind] === "captured") { states[kind] = "ambiguous"; headerReasons[kind] = "ambiguous"; delete rows[kind] }
+    else { states[kind] = "incomplete"; headerReasons[kind] = "not_observed" }
   }
   const summarize = async now => {
     const headers = candidate.payload ? headerStatus(states, rows, ownerId, candidate) : "incomplete"
@@ -240,8 +239,11 @@ export function createWakeApprovalProofCapture(ownerId, hint, validators) {
         approvalId: payload.waitId, constraintHash: hash }) ? "match" : "mismatch"
     }
     const capturedAll = Object.keys(PROOF_QUERIES).every(kind => states[kind] === "captured")
+    const gapFamily = HEADER_FAMILIES.find(kind => states[kind] !== "captured")
+    const headerGap = gapFamily ? { family: gapFamily, reason: headerReasons[gapFamily] ?? "not_observed" }
+      : { family: "none", reason: "none" }
     return Object.freeze({ capture: candidate.payload && capturedAll ? "complete" : "incomplete", headers, approval, item,
-      events: eventSummary.category, eventCount: eventSummary.count, attempt, wait, scope })
+      events: eventSummary.category, eventCount: eventSummary.count, attempt, wait, scope, headerGap })
   }
   return Object.freeze({ capture, failed, summarize })
 }

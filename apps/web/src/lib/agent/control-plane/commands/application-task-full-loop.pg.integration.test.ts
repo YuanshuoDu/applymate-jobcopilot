@@ -324,18 +324,30 @@ const PARKED_SETTLED_WAKE_PROOF_ENUMS = Object.freeze({
   attempt: new Set(["none", "exact", "mismatched", "ambiguous", "incomplete"]),
   wait: new Set(["match", "mismatch", "incomplete"]), scope: new Set(["match", "mismatch", "incomplete"]),
 })
+const PARKED_SETTLED_WAKE_HEADER_FAMILIES = new Set(["session", "turn", "root", "filler", "application", "job", "none"])
+const PARKED_SETTLED_WAKE_HEADER_REASONS = new Set(["not_observed", "binding_mismatch", "size_limit", "ambiguous", "none"])
+type ParkedSettledWakeHeaderGap = Readonly<{ family: string; reason: string }>
 type ParkedSettledWakeProof = Readonly<{ capture: string; headers: string; approval: string; item: string; events: string;
-  eventCount: number; attempt: string; wait: string; scope: string }>
+  eventCount: number; attempt: string; wait: string; scope: string; headerGap: ParkedSettledWakeHeaderGap }>
 type ParkedSettledWakeDiagnostic = Readonly<{ category: string; family: string; handling: string; phase: string; proof?: ParkedSettledWakeProof }>
+
+function parseParkedSettledWakeHeaderGap(value: unknown): ParkedSettledWakeHeaderGap | null {
+  const row = jsonRecord(value)
+  if (!row || Object.keys(row).sort().join(",") !== "family,reason"
+    || typeof row.family !== "string" || !PARKED_SETTLED_WAKE_HEADER_FAMILIES.has(row.family)
+    || typeof row.reason !== "string" || !PARKED_SETTLED_WAKE_HEADER_REASONS.has(row.reason)) return null
+  return { family: row.family, reason: row.reason }
+}
 
 function parseParkedSettledWakeProof(value: unknown): ParkedSettledWakeProof | null {
   const row = jsonRecord(value)
-  if (!row || Object.keys(row).sort().join(",") !== "approval,attempt,capture,eventCount,events,headers,item,scope,wait"
+  const headerGap = parseParkedSettledWakeHeaderGap(row?.headerGap)
+  if (!row || Object.keys(row).sort().join(",") !== "approval,attempt,capture,eventCount,events,headerGap,headers,item,scope,wait"
     || !Object.entries(PARKED_SETTLED_WAKE_PROOF_ENUMS).every(([key, allowed]) => typeof row[key] === "string" && allowed.has(row[key] as string))
-    || !Number.isInteger(row.eventCount) || (row.eventCount as number) < 0 || (row.eventCount as number) > 5) return null
+    || !Number.isInteger(row.eventCount) || (row.eventCount as number) < 0 || (row.eventCount as number) > 5 || !headerGap) return null
   return { capture: row.capture as string, headers: row.headers as string, approval: row.approval as string,
     item: row.item as string, events: row.events as string, eventCount: row.eventCount as number,
-    attempt: row.attempt as string, wait: row.wait as string, scope: row.scope as string }
+    attempt: row.attempt as string, wait: row.wait as string, scope: row.scope as string, headerGap }
 }
 
 function parseParkedSettledWakeDiagnostic(line: unknown): ParkedSettledWakeDiagnostic | null {
@@ -1396,7 +1408,7 @@ describe("Parked settled wake timeout diagnostic", () => {
   it("accepts only the bounded exact approval proof projection", () => {
     const base = { category: "non_query", family: "none", handling: "processing_error_committed", phase: "reservation_waits" }
     const proof = { capture: "complete", headers: "match", approval: "approved", item: "exact", events: "turn_resumed",
-      eventCount: 1, attempt: "none", wait: "mismatch", scope: "match" }
+      eventCount: 1, attempt: "none", wait: "mismatch", scope: "match", headerGap: { family: "none", reason: "none" } }
     const marker = `${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}${JSON.stringify({ ...base, proof })}`
     expect(parseParkedSettledWakeDiagnostic(marker)).toEqual({ ...base, proof })
     expect(parkedSettledWakeProcessingDiagnostic([marker])).toEqual({ ...base, proof })
@@ -1406,6 +1418,10 @@ describe("Parked settled wake timeout diagnostic", () => {
       proof: { ...proof, eventId: "private" } })}`)).toBeNull()
     expect(parseParkedSettledWakeDiagnostic(`${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}${JSON.stringify({ ...base,
       proof: { ...proof, scope: "private" } })}`)).toBeNull()
+    expect(parseParkedSettledWakeDiagnostic(`${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}${JSON.stringify({ ...base,
+      proof: { ...proof, headerGap: { family: "turn.input", reason: "size_limit" } } })}`)).toBeNull()
+    expect(parseParkedSettledWakeDiagnostic(`${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}${JSON.stringify({ ...base,
+      proof: { ...proof, headerGap: { family: "turn", reason: "raw_error" } } })}`)).toBeNull()
   })
 })
 

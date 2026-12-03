@@ -63,9 +63,11 @@ export function observeParkedSettledWakeFailures(pool, ownerId, report, proofVal
       candidates.clear()
     }
     if (!pending.proofCapture || !proofValidators) { publish(null); return }
-    void pending.proofCapture.summarize(new Date()).then(publish, () => publish({ capture: "incomplete", headers: "incomplete",
-      approval: "incomplete", item: "incomplete", events: "incomplete", eventCount: 0,
-      attempt: "incomplete", wait: "incomplete", scope: "incomplete" }))
+    void pending.proofCapture.summarize(new Date()).then(publish, () => publish({
+      capture: "incomplete", headers: "incomplete", approval: "incomplete", item: "incomplete",
+      events: "incomplete", eventCount: 0, attempt: "incomplete", wait: "incomplete", scope: "incomplete",
+      headerGap: { family: "none", reason: "none" },
+    }))
   }
 
   const isProofStart = (sql, values, candidate) => sql.replace(/\s+/g, " ").toLowerCase()
