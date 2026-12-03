@@ -166,6 +166,28 @@ describe('versioned Plan Ledger contract', () => {
     expect(parseTaskGraphSnapshot(JSON.stringify(overLimit))).toBeNull()
   })
 
+  it('accepts a pinned Worker graph without exposing its private Root criteria', () => {
+    const pinned = { ...graph, rootSuccessCriteria: ['PRIVATE_ROOT_OBJECTIVE', 'PRIVATE_ROOT_CRITERION'] }
+    expect(parseTaskGraphSnapshot(pinned)).toEqual(parseTaskGraphSnapshot(graph))
+    expect(parseTaskGraphSnapshot(JSON.stringify(pinned))).toEqual(parseTaskGraphSnapshot(graph))
+    const ledgerInput = { sessionId, rootTaskId, revision: 1, tasks: [] }
+    expect(projectPlanLedger({ ...ledgerInput, graph: pinned })).toEqual(projectPlanLedger({ ...ledgerInput, graph }))
+    expect(parseTaskGraphSnapshot({ ...pinned, unexpected: true })).toBeNull()
+    expect(parseTaskGraphSnapshot({ ...snapshotAtUtf8ByteLimit(), rootSuccessCriteria: ['Owned objective'] })).toBeNull()
+  })
+
+  it('rejects a malformed pin or a graph accessor without invoking it', () => {
+    expect(parseTaskGraphSnapshot({ ...graph, rootSuccessCriteria: ['Goal', 'Goal'] })).toBeNull()
+    let reads = 0
+    const accessor = () => { reads += 1; return ['Private'] }
+    for (const key of ['rootSuccessCriteria', 'schemaVersion', 'nodes']) {
+      const candidate = { ...graph, rootSuccessCriteria: ['Goal'] }
+      Object.defineProperty(candidate, key, { enumerable: true, get: accessor })
+      expect(parseTaskGraphSnapshot(candidate)).toBeNull()
+    }
+    expect(reads).toBe(0)
+  })
+
   it('rejects sparse TaskGraph arrays and preserves legacy whitespace identifiers', () => {
     const first = graph.nodes[0]!
     expect(parseTaskGraphSnapshot({ schemaVersion: TASK_GRAPH_SCHEMA_VERSION, nodes: sparseArrayWithNamedKey() })).toBeNull()
