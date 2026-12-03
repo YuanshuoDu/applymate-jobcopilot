@@ -2,7 +2,7 @@ import type { Pool } from "pg"
 import type { HarnessModelRequest, ModelAdapter } from "@jobcopilot/agent-model"
 import { formatObjectiveLocationSteerMessage } from "@jobcopilot/agent-protocol"
 import { canonicalJson } from "@jobcopilot/shared"
-import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
+import { remapTaskGraphVerificationCheckDependencies, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import { parseTaskGraphSnapshot, taskGraphItemId } from "./task-graph-snapshot.js"
 
@@ -25,12 +25,32 @@ const scoutVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSIO
 const analysis = { key: "analysis", templateId: "analyst", goal: repairContinuationObjective,
   successCriteria: ["Verify one finding from each group"], dependsOn: repairContinuationScoutKeys, verification: analystVerification } as const
 
-export const initialRepairContinuationNodes = [
-  ...repairContinuationScoutKeys.map((key, index) => ({ key, templateId: "scout", goal: "Discover fixture group " + (index + 1),
-    successCriteria: ["Return four evidence-bound candidates"], dependsOn: [], verification: scoutVerification })),
-  analysis,
-]
+const initialScouts = repairContinuationScoutKeys.map((key, index) => ({ key, templateId: "scout", goal: "Discover fixture group " + (index + 1),
+  successCriteria: ["Return four evidence-bound candidates"], dependsOn: [], verification: scoutVerification }))
+export const initialRepairContinuationNodes = [...initialScouts, analysis]
 export const freshRepairContinuationNode = { ...analysis, key: "fresh-analysis", goal: "Verify findings for both confirmed Dublin Scout cohorts" } as const
+
+const rebuiltScoutKeys = ["fresh-scout-a", "fresh-scout-b"] as const
+const scoutSuccessor = new Map<string, string>(repairContinuationScoutKeys.map((key, index) => [key, rebuiltScoutKeys[index]!]))
+const originalScoutsForRebuild = initialScouts.map(scout => scout.key === "scout-b" ? { ...scout, verification: {
+  ...scout.verification, criteria: [candidateCount, { id: "candidate-evidence", check: {
+    kind: "all_candidates_have_evidence", minimumItems: 4,
+  } }] as const,
+} } : scout)
+const rebuiltAnalyst = { ...freshRepairContinuationNode, goal: "Verify findings for both new security consulting groups",
+  dependsOn: rebuiltScoutKeys, verification: { ...analystVerification, criteria: analystVerification.criteria.map(criterion => ({
+    ...criterion, check: remapTaskGraphVerificationCheckDependencies(criterion.check, scoutSuccessor),
+  })) },
+}
+export const rebuiltScoutContinuation = {
+  target: "Security Consultant",
+  steer: "Prioritize security consulting roles. Keep the two Scout groups and the per-group evidence threshold.",
+  scoutKeys: rebuiltScoutKeys,
+  initialNodes: [...originalScoutsForRebuild, analysis],
+  newAnalyst: rebuiltAnalyst,
+  plan: [...originalScoutsForRebuild.map((scout, index) => ({ ...scout, key: rebuiltScoutKeys[index]!,
+    goal: "Discover the new security consulting group " + (index + 1) })), rebuiltAnalyst],
+} as const
 
 export function deltaRepairContinuationNode(originalTaskId: string) {
   return { ...analysis, key: "analysis-repair", goal: "Verify the missing finding in the second Scout group",
@@ -49,7 +69,8 @@ export const repairContinuationProfile = {
   supportsBackgroundResponse: false, maxContextTokens: null, maxOutputTokens: 128, costClass: "low" as const,
 }
 
-export type RepairContinuationChildKey = "scout-a" | "scout-b" | "analysis" | "analysis-repair" | "fresh-analysis"
+export type RepairContinuationChildKey = typeof repairContinuationScoutKeys[number] | typeof rebuiltScoutKeys[number]
+  | "analysis" | "analysis-repair" | "fresh-analysis"
 export type RepairContinuationGroups = readonly [readonly string[], readonly string[]]
 type ReadObservation = (request: HarnessModelRequest, toolName: "jobs.get" | "jobs.search", input: Record<string, unknown>) => unknown
 type FixtureModelScope = Readonly<{ userId: string; sessionId: string; turnId: string; taskId: string }>
@@ -62,8 +83,8 @@ export function repairContinuationJobIds(key: RepairContinuationChildKey, groups
   if (groups.some(group => group.length !== 4) || new Set(groups.flat()).size !== 8) throw new Error("Coverage witness requires two distinct four-job groups")
   const [a, b] = groups
   switch (key) {
-    case "scout-a": return a
-    case "scout-b": return b
+    case "scout-a": case "fresh-scout-a": return a
+    case "scout-b": case "fresh-scout-b": return b
     case "analysis": return [a[0]!]
     case "analysis-repair": return [b[0]!]
     case "fresh-analysis": return [a[0]!, b[0]!]
@@ -72,11 +93,13 @@ export function repairContinuationJobIds(key: RepairContinuationChildKey, groups
 
 export function createRepairContinuationChildAdapter(
   key: RepairContinuationChildKey, groups: RepairContinuationGroups, scope: FixtureModelScope, readObservation: ReadObservation,
+  observeFirstRequest?: (request: HarnessModelRequest) => void,
 ): ModelAdapter {
   const ids = repairContinuationJobIds(key, groups)
-  const scout = key === "scout-a" || key === "scout-b"
+  const rebuiltScout = rebuiltScoutKeys.some(scoutKey => scoutKey === key)
+  const scout = rebuiltScout || key === "scout-a" || key === "scout-b"
   const reads = scout
-    ? [{ toolName: "jobs.search" as const, input: { target: "Software Engineer", location: "Dublin", limit: 10 } }]
+    ? [{ toolName: "jobs.search" as const, input: { target: rebuiltScout ? rebuiltScoutContinuation.target : "Software Engineer", location: "Dublin", limit: 10 } }]
     : ids.map(jobId => ({ toolName: "jobs.get" as const, input: { jobId } }))
   let round = 0
   return { id: "analyst-repair-continuation-child-" + key, profile: repairContinuationProfile,
@@ -85,6 +108,7 @@ export function createRepairContinuationChildAdapter(
         || request.metadata.turnId !== scope.turnId || request.metadata.taskId !== scope.taskId) throw new Error("Coverage witness received a foreign child request")
       round += 1
       if (round === 1) {
+        observeFirstRequest?.(request)
         for (const [index, read] of reads.entries()) {
           if (!request.tools.some(tool => object(tool)?.name === read.toolName)) throw new Error("Coverage witness tool was unavailable")
           yield { type: "tool_call_completed", callId: `coverage-continuation:${scope.taskId}:read-${index + 1}`, name: read.toolName, arguments: read.input }
@@ -119,7 +143,9 @@ function sourcePositions(manifest: Row | undefined): unknown[] {
 }
 
 /** Uses the Web projections on the actual owner-scoped rows and terminal event from the disposable run. */
-export async function readRepairContinuationFinalFacts(database: Pick<Pool, "connect">, scope: FinalScope) {
+export async function readRepairContinuationFinalFacts(database: Pick<Pool, "connect">, scope: FinalScope,
+  selection: { analystIndex: number; historicalIndices: readonly number[] } = { analystIndex: 4, historicalIndices: [2, 3] },
+) {
   const { userId, sessionId, turnId, rootTaskId, finalItemId } = scope
   const client = await database.connect()
   try {
@@ -184,12 +210,13 @@ export async function readRepairContinuationFinalFacts(database: Pick<Pool, "con
       userId: ownerId, sessionId, finalItemId, sourceKey: sourceKey(finalItemId, graph.revision, nodeIndex),
       session: { id: turn.sessionId, userId: turn.userId }, finalItem, turn, graphRows: [graph], taskRows,
     })
-    const detail = sourceDetail(4)
+    const detail = sourceDetail(selection.analystIndex)
     const stream = object(redact("item.completed", itemCompleted, { sessionId, turnId, itemId: finalItemId, taskId: rootTaskId }))
     const publicManifest = object(object(stream?.content)?.taskGraphSources)
     return {
       final, manifest, detail, positions: sourcePositions(manifest), publicPositions: sourcePositions(publicManifest),
-      historicalDetails: [sourceDetail(2), sourceDetail(3)], foreignDetail: sourceDetail(4, userId + "-foreign"),
+      historicalDetails: selection.historicalIndices.map(index => sourceDetail(index)),
+      foreignDetail: sourceDetail(selection.analystIndex, userId + "-foreign"),
       publicText: JSON.stringify({ detail, stream }),
     }
   } finally { await client.query("ROLLBACK").catch(() => undefined); client.release() }

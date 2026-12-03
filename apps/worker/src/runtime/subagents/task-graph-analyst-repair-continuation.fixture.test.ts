@@ -1,8 +1,11 @@
 import { MODEL_SCHEMA_VERSION, type HarnessModelRequest, type ModelStreamEvent } from "@jobcopilot/agent-model"
 import { describe, expect, it, vi } from "vitest"
+import { appendTaskGraphProposal, TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
+import { taskGraphSnapshot } from "./task-graph-snapshot.js"
 import {
   createRepairContinuationChildAdapter, deltaRepairContinuationNode, freshRepairContinuationNode, initialRepairContinuationNodes,
-  obsoleteRepairContinuationNode, repairContinuationJobIds, repairContinuationScoutKeys,
+  obsoleteRepairContinuationNode, rebuiltScoutContinuation, repairContinuationJobIds, repairContinuationScoutKeys,
+  type RepairContinuationGroups,
 } from "./task-graph-analyst-repair-continuation.fixture.js"
 
 async function collect(events: AsyncIterable<ModelStreamEvent>): Promise<ModelStreamEvent[]> {
@@ -55,5 +58,60 @@ describe("protected Analyst continuation inputs", () => {
     expect(observe).toHaveBeenCalledExactlyOnceWith(request, "jobs.get", { jobId: "b1" })
     const output = events.find(event => event.type === "text_delta")
     expect(output && JSON.parse(output.text)).toMatchObject({ findings: [{ jobId: "b1" }], evidence: [{ ref: "b1" }] })
+  })
+})
+
+describe("protected fresh Scout continuation inputs", () => {
+  const cohorts: RepairContinuationGroups = [["new-a1", "new-a2", "new-a3", "new-a4"], ["new-b1", "new-b2", "new-b3", "new-b4"]]
+  const { initialNodes, plan, newAnalyst, scoutKeys } = rebuiltScoutContinuation
+
+  it("preserves each distinct Scout contract and remaps only the Analyst selectors in order", () => {
+    expect(plan.map(node => node.key)).toEqual([...scoutKeys, "fresh-analysis"])
+    expect(plan[0]?.verification).toEqual(initialNodes[0]?.verification)
+    expect(plan[1]?.verification).toEqual(initialNodes[1]?.verification)
+    expect(plan[0]?.verification).not.toEqual(plan[1]?.verification)
+    expect(newAnalyst).toMatchObject({ dependsOn: scoutKeys, verification: { criteria: [
+      { id: "each-scout", check: {
+        kind: "findings_cover_each_scout_candidates_gte", dependencyNodeKeys: scoutKeys, minimumPercent: 25,
+      } },
+      { id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } },
+    ] } })
+    expect(newAnalyst).not.toHaveProperty("repairOf")
+    const options = { registeredTemplateIds: new Set(["scout", "analyst"]), maxDepth: TASK_GRAPH_LIMITS.maxDepth, maxNodes: TASK_GRAPH_LIMITS.maxNodes }
+    const initial = appendTaskGraphProposal({ revision: 0, nodes: [], appliedEvents: [] },
+      { expectedRevision: 0, nodes: initialNodes }, options)
+    if (!initial.ok) throw new Error(initial.error.code)
+    const current = appendTaskGraphProposal(initial.state, { expectedRevision: 1, nodes: plan }, options)
+    if (!current.ok) throw new Error(current.error.code)
+    const taskIds = new Map(current.state.nodes.map(node => [node.key, "task-" + node.key]))
+    expect(taskGraphSnapshot(current.state, taskIds).nodes.at(-1)).toMatchObject({
+      verificationDisposition: "typed", verification: newAnalyst.verification,
+    })
+    const wrongSource = { ...newAnalyst, dependsOn: [repairContinuationScoutKeys[0], scoutKeys[1]] }
+    const wrongPlan = appendTaskGraphProposal(initial.state, { expectedRevision: 1, nodes: [...plan.slice(0, 2), wrongSource] }, options)
+    if (!wrongPlan.ok) throw new Error(wrongPlan.error.code)
+    expect(() => taskGraphSnapshot(wrongPlan.state, taskIds)).toThrow("task_graph_snapshot_verification_dependency_invalid")
+    expect(appendTaskGraphProposal(initial.state, { expectedRevision: 0, nodes: plan }, options))
+      .toMatchObject({ ok: false, error: { code: "revision_mismatch" } })
+  })
+
+  it("searches the new role and selects only fresh group evidence", async () => {
+    const scope = { userId: "owner", sessionId: "session", turnId: "turn", taskId: "new-scout" }
+    const request: HarnessModelRequest = {
+      schemaVersion: MODEL_SCHEMA_VERSION, provider: "fixture", model: "fixture-model", messages: [],
+      tools: [{ name: "jobs.search" }], capabilities: { nativeTools: true, streaming: true, structuredOutput: true, continuationCursor: false },
+      signal: new AbortController().signal, metadata: { ...scope, stepId: "step" },
+    }
+    expect(repairContinuationJobIds("fresh-scout-a", cohorts)).toEqual(cohorts[0])
+    expect(repairContinuationJobIds("fresh-scout-b", cohorts)).toEqual(cohorts[1])
+    expect(repairContinuationJobIds("fresh-analysis", cohorts)).toEqual(["new-a1", "new-b1"])
+    const rows = [...cohorts.flat(), "old-a1"].map(id => ({ id, source: "greenhouse" }))
+    const scout = createRepairContinuationChildAdapter("fresh-scout-a", cohorts, scope, () => ({ jobs: rows }))
+    expect(await collect(scout.stream(request))).toMatchObject([
+      { type: "tool_call_completed", name: "jobs.search", arguments: { target: rebuiltScoutContinuation.target } },
+      { type: "completed", finishReason: "tool_calls" },
+    ])
+    const result = (await collect(scout.stream(request))).find(event => event.type === "text_delta")
+    expect(result && JSON.parse(result.text)).toMatchObject({ candidates: cohorts[0].map(jobId => ({ jobId })) })
   })
 })
