@@ -5,11 +5,15 @@ import type { LoadedGraph } from "./task-graph-pg-state.js"
 import type { TaskGraphCurrentNode } from "./task-graph-command-port.js"
 import type { ContextSeedBlock, StepContextRequest } from "../context/step-context-builder.js"
 import { TASK_GRAPH_RESULT_PAGE_SCHEMA, TASK_GRAPH_RESULT_PAGE_V1_SCHEMA } from "./task-graph-result-page-contract.js"
+import { TASK_GRAPH_HISTORICAL_DISCOVERY_PAGE_SCHEMA, parseTaskGraphHistoricalDiscoveryPage } from "./task-graph-historical-discovery-page-contract.js"
 import {
   attachTaskGraphResultApplicability, carryTaskGraphRepairInputBoundary, mergeRevalidatedWaitProjections,
   omitUnavailableTaskGraphWaitResults, projectClaimedTaskGraphRepairObservations, projectCurrentTaskGraphObservations,
 } from "./task-graph-repair-applicability.js"
 import type { StoredAgentInput } from "../context/input-claim-types.js"
+import { mergeTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
+import { StepContextBuilder } from "../context/step-context-builder.js"
+import type { InputClaimStore, InputClaimTransaction } from "../context/input-claim-store.js"
 
 const output = {
   waitId: "wait-1", status: "ready", matchedTaskIds: ["repair-task", "other-task"], targetTaskIds: ["repair-task", "other-task"],
@@ -125,5 +129,68 @@ describe("TaskGraph result-page applicability", () => {
     expect(projected[1]?.content).toMatchObject({ output: { availability: "unavailable", graphRevision: 9 } })
     expect(projected[2]?.content).toMatchObject({ output: { availability: "unavailable", graphRevision: 7 } })
     expect(projected[3]).toBe(unrelated)
+  })
+})
+
+describe("ambiguous cached TaskGraph pages through the real context paths", () => {
+  function ambiguousPage(id: string, version: 1 | 2): ContextSeedBlock {
+    const original = pageObservation(currentNode.key, 9, 9, id)
+    const content = original.content as Record<string, unknown>
+    const page = content.output as Record<string, unknown>
+    return { ...original, content: { ...content, input: { nodeKey: currentNode.key, expectedRevision: 9, offset: 0, extra: true },
+      output: { ...page, schemaVersion: version === 1 ? TASK_GRAPH_RESULT_PAGE_V1_SCHEMA : TASK_GRAPH_RESULT_PAGE_SCHEMA } } }
+  }
+
+  it("filters unattributed validated pages in the normal graph refresh while preserving other list modes", () => {
+    const nodes = [currentNode, otherNode]
+    attachTaskGraphResultApplicability(nodes, unavailableGraph(9))
+    const badV1 = ambiguousPage("ambiguous-v1", 1), badV2 = ambiguousPage("ambiguous-v2", 2)
+    const missingInput = { ...badV2, id: "missing-input", content: { ...(badV2.content as Record<string, unknown>), input: null } }
+    const malformedOutput = { ...badV2, id: "not-a-page", content: {
+      ...(badV2.content as Record<string, unknown>), output: { schemaVersion: TASK_GRAPH_RESULT_PAGE_SCHEMA, availability: "available" },
+    } }
+    const safe = pageObservation(otherNode.key, 9)
+    const legacy = { id: "legacy", content: { toolName: "agent.list", input: { includeTerminal: true }, output: { tasks: [] } } }
+    const historical = { id: "history", content: { toolName: "agent.list", input: { mode: "historical_discovery", offset: 0 },
+      output: { schemaVersion: TASK_GRAPH_HISTORICAL_DISCOVERY_PAGE_SCHEMA, trust: "untrusted", availability: "available",
+        observation: "historical_discovery", verificationStatus: "unverified", sourceToken: "a".repeat(64),
+        sourceResultStatus: "completed", totalCount: 1, offset: 0, nextOffset: null, truncated: false, items: [{ jobId: JOB_ID }] } } }
+    expect(parseTaskGraphHistoricalDiscoveryPage(historical.content.output)).not.toBeNull()
+    const before = structuredClone([badV1, badV2, missingInput, malformedOutput, safe, legacy, historical])
+    const snapshot = { system: [], profile: [], steerHistory: [], businessRefs: [],
+      toolObservations: [badV1, badV2, missingInput, malformedOutput, safe, legacy, historical] }
+    const actual = mergeTaskGraphCurrentObservation(snapshot, { revision: 9, nodes })
+    expect(actual.toolObservations.map(block => block.id)).toEqual(["not-a-page", "scout-1-9", "legacy", "history", "task-graph-current"])
+    expect([badV1, badV2, missingInput, malformedOutput, safe, legacy, historical]).toEqual(before)
+  })
+
+  it("filters unattributed pages when the actual Step builder claims a newer steer", async () => {
+    const nodes = [currentNode, otherNode]
+    attachTaskGraphResultApplicability(nodes, unavailableGraph(9, true))
+    const badV1 = ambiguousPage("ambiguous-v1", 1), badV2 = ambiguousPage("ambiguous-v2", 2)
+    const safe = pageObservation(otherNode.key, 9)
+    const historical = { id: "history", content: { toolName: "agent.list", input: { mode: "historical_discovery", offset: 0 },
+      output: { schemaVersion: TASK_GRAPH_HISTORICAL_DISCOVERY_PAGE_SCHEMA, trust: "untrusted", availability: "available",
+        observation: "historical_discovery", verificationStatus: "unverified", sourceToken: "a".repeat(64),
+        sourceResultStatus: "completed", totalCount: 1, offset: 0, nextOffset: null, truncated: false, items: [{ jobId: JOB_ID }] } } }
+    // The pre-claim graph was still current during the refresh.
+    const liveNodes = [currentNode, otherNode]
+    attachTaskGraphResultApplicability(liveNodes, { ...unavailableGraph(9, true), state: {} } as unknown as LoadedGraph)
+    const snapshot = mergeTaskGraphCurrentObservation({ system: [], profile: [], steerHistory: [], businessRefs: [],
+      toolObservations: [badV1, badV2, safe, historical] }, { revision: 9, nodes: liveNodes })
+    const steer = { id: "new-steer", userId: "owner", sessionId: "session", targetTurnId: "turn", delivery: "steer", status: "consumed",
+      consumedByStepId: "fresh-step", acceptedSequence: 5n, content: [{ type: "text", text: "Updated" }] } as unknown as StoredAgentInput
+    const store = { scope: { userId: "owner" }, withTransaction: async (run: (tx: InputClaimTransaction) => Promise<unknown>) => run({
+      getCheckpoint: async () => ({ inputThroughSequence: 0n, consumedInputIds: [] }),
+      claimInputs: async () => ({ inputs: [steer], newlyClaimedInputIds: ["new-steer"] }),
+      persistCheckpoint: async () => undefined,
+    } as unknown as InputClaimTransaction) } as InputClaimStore
+    const context = await new StepContextBuilder(store).build({
+      scope: { userId: "owner" }, sessionId: "session", turnId: "turn", taskId: "root", stepId: "fresh-step", snapshot,
+    })
+    expect(context.blocks.map(block => block.id)).not.toContain("observation:ambiguous-v1")
+    expect(context.blocks.map(block => block.id)).not.toContain("observation:ambiguous-v2")
+    expect(context.blocks.map(block => block.id)).toContain("observation:scout-1-9")
+    expect(context.blocks.map(block => block.id)).toContain("observation:history")
   })
 })

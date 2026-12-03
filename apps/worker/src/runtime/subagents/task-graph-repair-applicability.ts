@@ -104,7 +104,12 @@ function projectTaskGraphResultPageObservation(item: ContextSeedBlock, unavailab
   const content = jsonObject(item.content as RepositoryJsonValue)
   if (content?.toolName !== "agent.list") return item
   const request = parseTaskGraphResultPageRequest(content.input)
-  if (!request || !unavailableNodeKeys.has(request.nodeKey) || !Object.hasOwn(content, "output") || content.output === null) return item
+  if (!Object.hasOwn(content, "output") || content.output === null) return item
+  if (!request) {
+    const page = parseTaskGraphResultPage(content.output) ?? parseTaskGraphResultPageV1(content.output)
+    return page?.availability === "available" ? null : item
+  }
+  if (!unavailableNodeKeys.has(request.nodeKey)) return item
   const page = parseTaskGraphResultPage(content.output)
   if (page?.graphRevision === request.expectedRevision) {
     if (page.availability === "unavailable") return item
