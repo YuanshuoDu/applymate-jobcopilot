@@ -197,7 +197,7 @@ function isVerificationStatus(value: unknown): value is "passed" | "failed" | "u
 function validResultEnvelope(result: RawNode): boolean {
   return (result.status === "completed" || result.status === "failed") && integer(result.stepCount, 10_000)
     && integer(result.toolCallCount, 10_000) && typeof result.finalText === "string" && result.finalText.length <= 8_192
-    && (result.finalItemId === null || id(result.finalItemId))
+    && (result.finalItemId === null || privateResultId(result.finalItemId))
 }
 function criteriaOf(value: unknown): Array<RawNode | null> | null { return Array.isArray(value) ? value.map(record) : null }
 function sameCheck(left: unknown, right: unknown): boolean {
@@ -215,5 +215,6 @@ function record(value: unknown): RawNode | null {
 }
 function exact(value: RawNode, keys: string): boolean { return Reflect.ownKeys(value).sort().join(",") === keys }
 function id(value: unknown): value is string { return typeof value === "string" && value.trim() === value && value.length > 0 && value.length <= 128 }
+function privateResultId(value: unknown): value is string { return typeof value === "string" && value.trim() === value && value.length > 0 && value.length <= 256 }
 function integer(value: unknown, max: number): boolean { return Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= max }
 function digest(value: unknown): boolean { return typeof value === "string" && DIGEST.test(value) }
