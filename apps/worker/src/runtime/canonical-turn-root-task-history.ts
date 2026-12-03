@@ -152,7 +152,9 @@ export async function buildCanonicalRootTaskHistoryContext(input: Readonly<{
         if (memory && (!prepared || memory.outcomes.length)) {
           const orderedLocal = prepared ? await prepared.ordered(fence) : sameSessionOutcomes
           if (orderedLocal) built = await replaceBuiltHistory(built, appendCanonicalRootTaskHistoryOutcomes({ snapshot: sameSessionSnapshot,
-            sameSessionOutcomes: orderedLocal, crossSessionOutcomes: memory.outcomes, crossSessionRootTaskHistoryEnabled: true }))
+            sameSessionOutcomes: orderedLocal, crossSessionOutcomes: memory.outcomes, crossSessionRootTaskHistoryEnabled: true,
+            retainCertifiedPassedLesson: certified?.explicitObjective === true && Boolean(chronology)
+              && fence.currentOrigin === EXPLICIT_OBJECTIVE_HISTORY_ORIGIN }))
         }
       }
       if (searchFootprintsAllowed && fence.searchFootprintOrigin && fence.searchFootprintStartWitness
@@ -202,6 +204,7 @@ export function appendCanonicalRootTaskHistoryOutcomes(input: Readonly<{
   sameSessionOutcomes: readonly ValidatedRootTaskHistoryOutcome[]
   crossSessionOutcomes?: readonly ValidatedRootTaskHistoryOutcome[]
   crossSessionRootTaskHistoryEnabled?: boolean
+  retainCertifiedPassedLesson?: boolean
 }>): StepContextSnapshot {
   const observations = input.snapshot.toolObservations.filter(item => item.id !== "root-task-history")
   const crossSessionEnabled = input.crossSessionRootTaskHistoryEnabled === true
@@ -214,7 +217,7 @@ export function appendCanonicalRootTaskHistoryOutcomes(input: Readonly<{
     && cross.every(outcome => outcome.sourceSessionDiffers === true)
   const outcomes = canComposeCrossSession ? [...input.sameSessionOutcomes, ...cross] : input.sameSessionOutcomes
   const block: ContextSeedBlock | undefined = outcomes.length
-    ? projectRootTaskHistory(outcomes, canComposeCrossSession)
+    ? projectRootTaskHistory(outcomes, canComposeCrossSession, { retainCertifiedPassedLesson: input.retainCertifiedPassedLesson })
     : undefined
   return block
     ? { ...input.snapshot, toolObservations: [...observations, block] }
