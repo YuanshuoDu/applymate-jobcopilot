@@ -29088,6 +29088,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(expectedInputs.map(input => BigInt(input.sequence))).toEqual(
         [...expectedInputs.map(input => BigInt(input.sequence))].sort((left, right) => left < right ? -1 : left > right ? 1 : 0))
       const expectedInputIds = expectedInputs.map(input => input.id)
+      const uuidInputId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
+      expect(expectedInputIds.every(inputId => uuidInputId.test(inputId))).toBe(true)
       const expectedInputThroughSequence = expectedInputs.at(-1)?.sequence
       if (!expectedInputThroughSequence) throw new Error("ObjectiveStart and Steer inputs have no final sequence")
       const workerValue = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, ownerId: value.ownerId,
@@ -29246,5 +29248,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       if (workerTwo && !processFixtureExited(workerTwo)) await stopProcessFixture(workerTwo)
       if (workerOne && !processFixtureExited(workerOne)) await killProcessFixture(workerOne)
     }
-  }, 125_000)
+  // Serial waits total 140s (35 + 20 + 70 + 15); the 300s cap leaves 160s
+  // for ObjectiveStart/71 steers, process startup, and up to 15s of teardown.
+  }, 300_000)
 })
