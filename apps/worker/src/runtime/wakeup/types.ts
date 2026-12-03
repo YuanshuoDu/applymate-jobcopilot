@@ -10,9 +10,6 @@ export type ApplicationFillTerminalOnlyScope = Readonly<{
   userId: string; sessionId: string; fillTurnId: string; rootTaskId: string; applicationTaskId: string
   jobId: string; approvalId: string; fillerTaskId: string; fillerAttemptCount: number; priorLeaseVersion: number
 }>
-export type ApplicationFillTerminalOnlyDispatch = Readonly<{
-  scope: ApplicationFillTerminalOnlyScope; payload: AgentTurnWakeupPayload; outboxId: string; constraintHash: string; generation: number
-}>
 export type WakeupConsumerOptions = Readonly<{
   settledFillWakeHold?: typeof SETTLED_FILL_WAKE_HOLD_MODE
   settledFillWakeOwners?: SettledFillWakeOwners

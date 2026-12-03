@@ -3,7 +3,8 @@ import { RootAbortController } from "../interrupt/registry.js"
 import { isSessionPauseRequestedError } from "../session-gate.js"
 import type { ApplicationFillTerminalOnlyWake } from "../wakeup/types.js"
 import { claimApprovedFillTerminalLease, getApprovedFillTerminalClaim } from "./approved-fill-terminal-claim.js"
-import { claimTurnLease, expireTurnLease, releaseTurnLease, TurnLeaseError, type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
+import { claimTurnLease, expireTurnLease, releaseTurnLease, TurnLeaseError, TurnPrivateCompletionPendingError,
+  type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { turnJobId } from "./recovery-scanner-common.js"
 import { safePersistedInterrupt, startInterruptProbe } from "./turn-interrupt-probe.js"
 import type { RunTurnJobOptions, TurnExecutionResult } from "./turn-queue.js"
@@ -30,24 +31,25 @@ export async function claimCanonicalTurnQueueLease(input: Readonly<{
 }>): Promise<TurnLease | null> {
   const { pool, payload, jobId, now, leaseMs } = input
   const admission = input.approvedFillTerminalAdmission
-  if (admission === protectedApprovedFillTerminalAdmission) {
-    const generation = dispatchGeneration(payload.turnId, jobId)
-    if (generation !== undefined) {
-      const lease = await claimApprovedFillTerminalLease({ pool, payload, now: now(), leaseMs, dispatchGeneration: generation })
-      if (lease) return lease
-    }
-  } else if (admission && typeof admission === "object") {
-    const { readApplicationFillTerminalOnlyWake } = await import("../wakeup/application-fill-terminal-only-wake.js")
-    const { scope, dispatch } = readApplicationFillTerminalOnlyWake(pool, admission)
+  const generation = dispatchGeneration(payload.turnId, jobId)
+  if (admission && typeof admission === "object") {
+    const { readApplicationFillTerminalOnlyWakeScope } = await import("../wakeup/application-fill-terminal-only-wake.js")
+    const scope = readApplicationFillTerminalOnlyWakeScope(pool, admission)
     if (scope?.fillTurnId === payload.turnId) {
-      const generation = dispatchGeneration(payload.turnId, jobId)
-      if (payload.sessionId !== scope.sessionId || !dispatch || generation !== dispatch.generation) return null
-      return claimApprovedFillTerminalLease({ pool, payload, now: now(), leaseMs, dispatchGeneration: generation, terminalOnly: dispatch })
+      if (payload.sessionId !== scope.sessionId || generation === undefined) return null
+      return claimApprovedFillTerminalLease({ pool, payload, now: now(), leaseMs, dispatchGeneration: generation, requireReceipt: true })
     }
+  }
+  if (admission === protectedApprovedFillTerminalAdmission && generation !== undefined) {
+    const lease = await claimApprovedFillTerminalLease({ pool, payload, now: now(), leaseMs, dispatchGeneration: generation })
+    if (lease) return lease
   }
   try {
     return await claimTurnLease(pool, payload, now(), leaseMs)
   } catch (error: unknown) {
+    if (error instanceof TurnPrivateCompletionPendingError && generation !== undefined && admission !== protectedApprovedFillTerminalAdmission) {
+      return claimApprovedFillTerminalLease({ pool, payload, now: now(), leaseMs, dispatchGeneration: generation, requireReceipt: true })
+    }
     if (!(error instanceof TurnLeaseError) || error.code !== "lease_not_available") throw error
     return null
   }
