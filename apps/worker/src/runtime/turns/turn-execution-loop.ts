@@ -27,6 +27,7 @@ import { resolveTurnFinalAnswerMarkers } from "./turn-execution-evidence.js"
 import { completeTurnExecutionFinalAnswer, replayScheduledFinalAnswer } from "./turn-execution-final-answer.js"
 import { scheduledPipelineRecoveryStepMarker, withScheduledPipelineRecoveryStepProfile } from "../subagents/scheduled-pipeline-recovery-step.js"
 import { handleTurnExecutionStepError, matchedTaskGraphDenialCheckpoint, terminalizeTurnExecutionError, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminalization.js"
+import { refreshRootModelAfterConflict } from "../root-model-settings-refresh.js"
 const DEFAULT_MAX_STEPS = 32
 type ObjectiveProgressContextBuilder = TurnExecutionOptions["contextBuilder"] & { readonly objectiveProgressGoalRevision?: () => string | undefined }
 export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promise<TurnEngineResult> {
@@ -160,10 +161,10 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
             continuation, freshSteering: options.identity.kind === "turn" && freshSteering, cognitiveAgendaReceipt: receipt })
           answerEvidenceBindingMap = preparedRequest.bindingMap
           const reservation = budget.reserveModel()
-          if (canonicalRootTurn && planSchemaRepair?.retryPending) planSchemaRepair = { ...planSchemaRepair, retryPending: false }
           output = await runTurnExecutionModelStep({ options, writer, stepId: step.id, request: preparedRequest.request, reservation,
             classifyRootPlanSchemaRejection: canonicalRootTurn, now: now(),
             onUsageAccepted: accepted => { stepOutput = accepted } })
+          if (canonicalRootTurn && planSchemaRepair?.retryPending) planSchemaRepair = { ...planSchemaRepair, retryPending: false }
         }
         output = toolCallProjection ? { ...output, toolCalls: normalizeProjectedToolCallIds(output.toolCalls, toolCallProjection) } : output; stepOutput = output; continuation = output.continuation ?? undefined
         if (output.planSchemaRejection === "invalid_arguments") {
@@ -221,6 +222,8 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         if (outcome.kind === "wait" || outcome.kind === "completed") return outcome.result
         snapshot = applyVerifiedScheduledPostGateRecovery(denialProgress.replan(snapshot, step.id, outcome.feedback, outcome.taskGraphDenialCheckpoint, context), outcome.feedback, outcome[SCHEDULED_POST_GATE_PLAN_REQUIRED_RECOVERY]); continuation = undefined; continue
       } catch (error: unknown) {
+        const refreshed = await refreshRootModelAfterConflict({ error, options, stepId: step.id, writer, signal, now, onClosed: () => { closedSteps.add(step.id) } })
+        if (refreshed) { options = { ...options, model: refreshed }; continuation = undefined; continue }
         await handleTurnExecutionStepError({ error, options, writer, step, stepOutput, questionIntentCallId, executionOptions, signal, now, closedSteps, receiptClosedSteps })
       }
     }
