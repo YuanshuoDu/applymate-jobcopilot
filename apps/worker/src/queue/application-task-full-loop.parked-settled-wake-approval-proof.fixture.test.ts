@@ -28,7 +28,7 @@ const parseWakeup = (value: unknown) => {
 
 // Keep these statement and binding shapes aligned with settled-fill-wake-transaction.ts.
 const queries: Array<readonly [string, unknown[], unknown[]]> = [
-  ['SELECT "id","userId","status" FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2 FOR UPDATE', [SESSION, OWNER], [{ id: SESSION, userId: OWNER }]],
+  ['SELECT "id","userId","status" FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2 FOR UPDATE', [SESSION, OWNER], [{ id: SESSION, userId: OWNER, status: "running" }]],
   [`SELECT turn."id",turn."source",turn."executionMode",turn."input",turn."status",turn."revision",
       turn."rootTaskId",turn."leaseOwnerId",turn."leaseExpiresAt",turn."leaseStartedAt",turn."completedAt",
       NOT EXISTS (SELECT 1 FROM "agent_events" AS stopped WHERE stopped."sessionId"=turn."sessionId"
@@ -38,28 +38,35 @@ const queries: Array<readonly [string, unknown[], unknown[]]> = [
           WHERE resumed."sessionId"=pause."sessionId" AND resumed."turnId"=pause."turnId"
             AND resumed."type"='session.resume_requested' AND resumed."sequence">pause."sequence")) AS "notPaused"
     FROM "agent_turns" AS turn WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 FOR UPDATE`,
-    [TURN, SESSION, OWNER], [{ id: TURN, sessionId: SESSION, userId: OWNER, rootTaskId: ROOT }]],
+    [TURN, SESSION, OWNER], [{ id: TURN, source: "user", executionMode: "canonical_task_graph", input: {}, status: "waiting_for_approval",
+      revision: 7, rootTaskId: ROOT, leaseOwnerId: null, leaseExpiresAt: null, leaseStartedAt: null, completedAt: null,
+      notStopped: true, notPaused: true }]],
   [`SELECT root."id",root."status",root."leaseOwner",root."leaseExpiresAt",root."interruptRequestedAt",
       root."completedAt",root."closedAt",root."nextAttemptAt",root."failureReason" FROM "sub_agent_tasks" AS root
     JOIN "agent_turns" AS turn ON turn."id"=root."turnId" AND turn."sessionId"=root."sessionId"
     WHERE root."id"=$1 AND root."sessionId"=$2 AND root."turnId"=$3 AND turn."userId"=$4
       AND root."rootTaskId"=$1 AND root."parentTaskId" IS NULL AND root."role"='orchestrator'
       AND root."taskType"='root' AND root."depth"=0 AND root."attemptCount"=1 FOR UPDATE OF root`,
-    [ROOT, SESSION, TURN, OWNER], [{ id: ROOT, sessionId: SESSION, turnId: TURN }]],
+    [ROOT, SESSION, TURN, OWNER], [{ id: ROOT, status: "waiting", leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null,
+      completedAt: null, closedAt: null, nextAttemptAt: null, failureReason: null }]],
   [`SELECT filler."id",filler."attemptCount",filler."status",filler."leaseOwner",filler."leaseExpiresAt",
       filler."interruptRequestedAt",filler."completedAt",filler."closedAt",filler."nextAttemptAt",filler."failureReason"
     FROM "sub_agent_tasks" AS filler JOIN "agent_turns" AS turn ON turn."id"=filler."turnId" AND turn."sessionId"=filler."sessionId"
     WHERE filler."sessionId"=$1 AND filler."turnId"=$2 AND turn."userId"=$4
       AND filler."rootTaskId"=$3 AND filler."parentTaskId"=$3 AND filler."role"='application_filler'
       AND filler."taskType"='application_fill_for_review' ORDER BY filler."id" LIMIT 2 FOR UPDATE OF filler`,
-    [SESSION, TURN, ROOT, OWNER], [{ id: "filler-private", sessionId: SESSION, turnId: TURN, rootTaskId: ROOT }]],
+    [SESSION, TURN, ROOT, OWNER], [{ id: "filler-private", attemptCount: 1, status: "completed", leaseOwner: null, leaseExpiresAt: null,
+      interruptRequestedAt: null, completedAt: new Date("2026-12-01T00:00:00.000Z"), closedAt: null, nextAttemptAt: null,
+      failureReason: null }]],
   [`SELECT "id","userId","jobId","sessionId","fillTurnId","fillTurnSessionId","fillTurnUserId",
       "status","checkpoint","workerTaskId","resumeId","question" FROM "application_tasks"
     WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "fillTurnId"=$4
       AND "fillTurnSessionId"=$3 AND "fillTurnUserId"=$2 FOR UPDATE`,
     [APP, OWNER, SESSION, TURN], [{ id: APP, userId: OWNER, jobId: JOB, sessionId: SESSION, fillTurnId: TURN,
-      fillTurnSessionId: SESSION, fillTurnUserId: OWNER }]],
-  ['SELECT "id","userId","url","status","workflowState","appliedAt" FROM "Job" WHERE "id"=$1 AND "userId"=$2 FOR UPDATE', [JOB, OWNER], [{ id: JOB, userId: OWNER }]],
+      fillTurnSessionId: SESSION, fillTurnUserId: OWNER, status: "waiting_for_authorization", checkpoint: "form_filled",
+      workerTaskId: "worker-task-a", resumeId: null, question: null }]],
+  ['SELECT "id","userId","url","status","workflowState","appliedAt" FROM "Job" WHERE "id"=$1 AND "userId"=$2 FOR UPDATE',
+    [JOB, OWNER], [{ id: JOB, userId: OWNER, url: "https://example.test/apply", status: "saved", workflowState: null, appliedAt: null }]],
   ['SELECT "id","sessionId","turnId","taskId","stepId","type","status","revision","content" FROM "agent_items" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 FOR UPDATE',
     [ITEM, SESSION, TURN], [{ id: ITEM, sessionId: SESSION, turnId: TURN, taskId: null, stepId: null, type: "approval_request",
       status: "completed", revision: 1, content: { private: "must never appear in the report" } }]],
@@ -124,6 +131,31 @@ describe("parked settled approval proof snapshot", () => {
     ambiguous.capture(queries[0][0], [...queries[0][1]], { rows: [...queries[0][2]] })
     ambiguous.capture(queries[0][0], [...queries[0][1]], { rows: [...queries[0][2]] })
     expect(await ambiguous.summarize(new Date())).toMatchObject({ headerGap: { family: "session", reason: "ambiguous" } })
+  })
+
+  it("proves owner and lineage from bound predicates when scope columns are not projected", async () => {
+    const { createWakeApprovalProofCapture } = await load()
+    const rootMismatch = createWakeApprovalProofCapture(OWNER, nominee, makeCapture().validators)
+    for (const [sql, values, rows] of queries.slice(0, 2)) rootMismatch.capture(sql, [...values], { rows: [...rows] })
+    rootMismatch.capture(queries[2][0], ["foreign-root", SESSION, TURN, OWNER], { rows: [...queries[2][2]] })
+    expect(await rootMismatch.summarize(new Date())).toMatchObject({ headerGap: { family: "root", reason: "binding_mismatch" } })
+
+    const fillerMismatch = createWakeApprovalProofCapture(OWNER, nominee, makeCapture().validators)
+    for (const [sql, values, rows] of queries.slice(0, 3)) fillerMismatch.capture(sql, [...values], { rows: [...rows] })
+    fillerMismatch.capture(queries[3][0], [SESSION, "foreign-turn", ROOT, OWNER], { rows: [...queries[3][2]] })
+    expect(await fillerMismatch.summarize(new Date())).toMatchObject({ headerGap: { family: "filler", reason: "binding_mismatch" } })
+
+    const missingRootPredicate = createWakeApprovalProofCapture(OWNER, nominee, makeCapture().validators)
+    for (const [sql, values, rows] of queries.slice(0, 2)) missingRootPredicate.capture(sql, [...values], { rows: [...rows] })
+    missingRootPredicate.capture(queries[2][0].replace('root."parentTaskId" IS NULL', 'root."parentTaskId" IS NOT NULL'),
+      [...queries[2][1]], { rows: [...queries[2][2]] })
+    expect(await missingRootPredicate.summarize(new Date())).toMatchObject({ headerGap: { family: "root", reason: "not_observed" } })
+
+    const missingFillerPredicate = createWakeApprovalProofCapture(OWNER, nominee, makeCapture().validators)
+    for (const [sql, values, rows] of queries.slice(0, 3)) missingFillerPredicate.capture(sql, [...values], { rows: [...rows] })
+    missingFillerPredicate.capture(queries[3][0].replace('filler."parentTaskId"=$3', 'filler."parentTaskId" IS NULL'),
+      [...queries[3][1]], { rows: [...queries[3][2]] })
+    expect(await missingFillerPredicate.summarize(new Date())).toMatchObject({ headerGap: { family: "filler", reason: "not_observed" } })
   })
 
   it("marks missing, repeated, misbound and oversized observations incomplete or ambiguous", async () => {

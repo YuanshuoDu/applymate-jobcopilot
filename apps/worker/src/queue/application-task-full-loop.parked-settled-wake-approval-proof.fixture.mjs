@@ -68,19 +68,22 @@ export function postgresErrorClass(error) {
 }
 
 function normalized(sql) { return sql.replace(/\s+/g, " ").replace(/,\s*/g, ",").toLowerCase() }
-
+function includesAll(query, parts) { return parts.every(part => query.includes(part)) }
 function proofQuery(sql) {
   const query = normalized(sql)
-  if (query.startsWith('select "id","userid","status" from "agent_sessions"')
-    && query.includes('where "id"=$1 and "userid"=$2 for update')) return "session"
-  if (query.startsWith('select turn."id",turn."source",turn."executionmode",turn."input",turn."status",turn."revision"')
+  if (query.startsWith('select "id","userid","status" from "agent_sessions" where "id"=$1 and "userid"=$2 for update')) return "session"
+  if (query.startsWith('select turn."id",turn."source",turn."executionmode",turn."input",turn."status",turn."revision",turn."roottaskid",turn."leaseownerid",turn."leaseexpiresat",turn."leasestartedat",turn."completedat",not exists')
+    && query.includes('as "notstopped"') && query.includes('as "notpaused"')
     && query.includes('from "agent_turns" as turn where turn."id"=$1 and turn."sessionid"=$2 and turn."userid"=$3 for update')) return "turn"
-  if (query.startsWith('select root."id",root."status"') && query.includes('from "sub_agent_tasks" as root')
-    && query.includes('where root."id"=$1 and root."sessionid"=$2 and root."turnid"=$3 and turn."userid"=$4')
+  if (query.startsWith('select root."id",root."status",root."leaseowner",root."leaseexpiresat",root."interruptrequestedat",root."completedat",root."closedat",root."nextattemptat",root."failurereason" from "sub_agent_tasks" as root')
+    && includesAll(query, ['where root."id"=$1 and root."sessionid"=$2 and root."turnid"=$3 and turn."userid"=$4',
+      'and root."roottaskid"=$1 and root."parenttaskid" is null and root."role"=\'orchestrator\' and root."tasktype"=\'root\'',
+      'and root."depth"=0 and root."attemptcount"=1'])
     && query.endsWith("for update of root")) return "root"
-  if (query.startsWith('select filler."id",filler."attemptcount"') && query.includes('from "sub_agent_tasks" as filler')
-    && query.includes('where filler."sessionid"=$1 and filler."turnid"=$2 and turn."userid"=$4')
-    && query.includes('limit 2 for update of filler')) return "filler"
+  if (query.startsWith('select filler."id",filler."attemptcount",filler."status",filler."leaseowner",filler."leaseexpiresat",filler."interruptrequestedat",filler."completedat",filler."closedat",filler."nextattemptat",filler."failurereason" from "sub_agent_tasks" as filler')
+    && includesAll(query, ['where filler."sessionid"=$1 and filler."turnid"=$2 and turn."userid"=$4',
+      'and filler."roottaskid"=$3 and filler."parenttaskid"=$3 and filler."role"=\'application_filler\'',
+      'and filler."tasktype"=\'application_fill_for_review\' order by filler."id" limit 2 for update of filler'])) return "filler"
   if (query.startsWith('select "id","userid","jobid","sessionid","fillturnid","fillturnsessionid","fillturnuserid","status","checkpoint","workertaskid","resumeid","question" from "application_tasks"')
     && query.includes('where "id"=$1 and "userid"=$2 and "sessionid"=$3 and "fillturnid"=$4')
     && query.endsWith("for update")) return "application"
@@ -106,7 +109,6 @@ function parseCandidate(candidate, validators) {
     && payload.itemId === `agent-wait:approval:${payload.waitId}`
   return { payload: valid ? payload : null, taskId: valid ? match[1] : null }
 }
-
 function captureSize(value) {
   try { return Buffer.byteLength(JSON.stringify(value), "utf8") } catch { return Infinity }
 }
@@ -141,9 +143,8 @@ function headerStatus(states, rows, ownerId, candidate) {
   const p = candidate.payload, taskId = candidate.taskId
   const [session, turn, root, filler, app, job] = required.map(key => rows[key][0])
   return session.id === p.sessionId && session.userId === ownerId
-    && turn.id === p.turnId && turn.sessionId === p.sessionId && turn.userId === ownerId
-    && typeof turn.rootTaskId === "string" && root.id === turn.rootTaskId && root.sessionId === p.sessionId && root.turnId === p.turnId
-    && filler.sessionId === p.sessionId && filler.turnId === p.turnId && filler.rootTaskId === turn.rootTaskId
+    && turn.id === p.turnId && typeof turn.rootTaskId === "string" && root.id === turn.rootTaskId
+    && typeof filler.id === "string"
     && app.id === taskId && app.userId === ownerId && app.sessionId === p.sessionId && app.fillTurnId === p.turnId
     && app.fillTurnSessionId === p.sessionId && app.fillTurnUserId === ownerId
     && typeof app.jobId === "string" && job.id === app.jobId && job.userId === ownerId ? "match" : "mismatch"
