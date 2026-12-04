@@ -45,7 +45,8 @@ describe("private completion-only Fill receipt storage", () => {
 
   it("requires the exact pending receipt for the terminal acknowledgement", async () => {
     const { query, client } = fakeClient()
-    query.mockResolvedValueOnce({ rowCount: 0, rows: [] }).mockResolvedValueOnce({ rowCount: 1, rows: [{ id: identity.id }] })
+    query.mockResolvedValueOnce({ rows: [], rowCount: 0 }).mockResolvedValueOnce({ rowCount: 0, rows: [] })
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 }).mockResolvedValueOnce({ rowCount: 1, rows: [{ id: identity.id }] })
     await expect(acknowledgeApplicationFillTerminalOnlyReceipt(client, receipt)).resolves.toBe(false)
     await expect(acknowledgeApplicationFillTerminalOnlyReceipt(client, receipt)).resolves.toBe(true)
     expect(query).toHaveBeenLastCalledWith(expect.stringContaining('"publishedAt" IS NULL AND "attemptCount"=0 AND "lastError" IS NULL'),
