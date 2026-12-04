@@ -17,7 +17,7 @@ export class TurnEngine {
       ...this.options,
       rootContextInputId: this.options.rootInputId,
       identity,
-      store: bindStore(this.options.store),
+      store: bindStore(this.options.store, this.options.resume?.preAgendaStep),
       contextBuilder: bindContextBuilder(this.options, identity),
       preflightDiscoveryPersonaMemory: this.options.preflightDiscoveryPersonaMemory ?? this.options.contextBuilder.preflightDiscoveryPersonaMemory,
       signalError: () => new TurnLeaseError("lease_lost", "Turn execution stopped after lease loss"),
@@ -26,7 +26,8 @@ export class TurnEngine {
   }
 }
 
-function bindStore(store: TurnEngineOptions["store"]): TurnExecutionStore {
+function bindStore(store: TurnEngineOptions["store"], proof: NonNullable<TurnEngineOptions["resume"]>["preAgendaStep"]): TurnExecutionStore {
+  let admissionState: "pending" | "in_flight" | "admitted" | "rejected" = proof ? "pending" : "admitted"
   return {
     startStep: (input) => store.startStep({ ...withoutIdentity(input), owner: input.identity }),
     updateStep: (input) => store.updateStep({ ...withoutIdentity(input), owner: input.identity }),
@@ -54,7 +55,26 @@ function bindStore(store: TurnEngineOptions["store"]): TurnExecutionStore {
     } : undefined,
     createItem: (input) => store.createItem({ ...withoutIdentity(input), owner: input.identity }),
     updateItem: (input) => store.updateItem({ ...withoutIdentity(input), owner: input.identity }),
-    appendEvent: (input) => store.appendEvent({ ...withoutIdentity(input), owner: input.identity }),
+    appendEvent: async (input) => {
+      const event = { ...withoutIdentity(input), owner: input.identity }
+      if (input.type === "model.started" && proof && admissionState === "admitted"
+        && (input.correlationId === proof.stepId || input.idempotencyKey === `turn:${input.identity.turnId}:event:model-started:${proof.stepId}`)) {
+        throw new Error("pre_agenda_model_admission_unavailable")
+      }
+      if (input.type === "model.started" && admissionState !== "admitted") {
+        if (admissionState !== "pending" || !proof) throw new Error("pre_agenda_model_admission_unavailable")
+        admissionState = "in_flight"
+        try {
+          const result = await store.appendEvent(event, proof)
+          admissionState = "admitted"
+          return result
+        } catch (error: unknown) {
+          admissionState = "rejected"
+          throw error
+        }
+      }
+      return store.appendEvent(event)
+    },
     appendEvents: store.appendEvents ? (inputs) => store.appendEvents!(inputs.map(input => ({ ...withoutIdentity(input), owner: input.identity }))) : undefined,
     recordFinalResponse: store.recordFinalResponse ? (input) => {
       if (input.identity.kind !== "turn") throw new TurnLeaseError("lease_lost", "Child execution cannot persist a Turn final response")
@@ -79,6 +99,7 @@ function bindContextBuilder(options: TurnEngineOptions, identity: TurnExecutionI
       rootInputId,
       rootContextInputId,
       taskId,
+      ...(stepId === options.resume?.preAgendaStep?.stepId ? { mode: "retry" as const } : {}),
       lease: { ownerId: options.lease.ownerId, leaseVersion: options.lease.leaseVersion, now },
       now,
       steeringMarkerContext,

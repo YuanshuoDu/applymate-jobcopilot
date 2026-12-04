@@ -14,6 +14,7 @@ import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
 import type { ObjectiveHistoryBuildIntentMode } from "./objective-history-owner-build-intent.js"
 import { updateItemWithJobSourceProofWithClient } from "../tools/job-source-proof-repo.js"
 import type { TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
+import { admitCommittedAgendaModelStart, admitPreAgendaStep } from "./turn-committed-agenda-resume.js"
 function json(value: RepositoryJsonValue): string { return JSON.stringify(value) }
 function sameJson(left: unknown, right: unknown): boolean { return JSON.stringify(toRepositoryJson(left)) === JSON.stringify(toRepositoryJson(right)) }
 function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: number, sessionParameter: number, allowWaiting = false): { sql: string; values: unknown[] } {
@@ -49,7 +50,7 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
     async startStep(input): Promise<TurnEngineStep> {
       const actualAttempt = input.owner.kind === "task" ? input.owner.attemptCount : 1
       if (input.attempt !== actualAttempt) throw conflict(`step ${input.stepId} attempt`)
-      const client = await pool.connect(); let committed = false
+      const client = await pool.connect(); let committed = false, commitAttempted = false, discard: Error | undefined
       try {
         await client.query("BEGIN")
         await client.query("SELECT set_config($1, $2, true)", ["app.user_id", input.owner.userId])
@@ -60,15 +61,22 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
           : await client.query<Row>(`SELECT turn."id" FROM "agent_turns" AS turn ${fence.joins} WHERE turn."id" = $3 AND turn."sessionId" = $2 AND ${fence.where} FOR UPDATE`, fence.values as unknown[])
         if (!owned.rows[0]) throw conflict(`step ${input.stepId}`)
         await assertSessionWorkAdmission(client, input.owner)
+        const reuse = input.preAgendaStep
+        const admission = reuse && await admitPreAgendaStep(client, reuse, input.owner, input.modelProfileSnapshot)
+        if (reuse && (!admission || input.stepId !== reuse.stepId || input.ordinal !== reuse.ordinal || input.attempt !== reuse.attempt
+          || input.inputThroughSequence !== reuse.inputThroughSequence || !sameJson(input.consumedInputIds, reuse.consumedInputIds))) throw conflict("pre-agenda Step proof")
         const existing = await client.query<Row>(`SELECT "id", "ordinal", "taskId", "attempt", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot"
           FROM "agent_steps" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 FOR UPDATE`, [input.stepId, input.owner.sessionId, input.owner.turnId])
         if (existing.rows[0]) {
           const row = existing.rows[0]
-          if (row.taskId !== input.owner.taskId || Number(row.attempt) !== input.attempt || String(row.inputThroughSequence) !== input.inputThroughSequence.toString()
+          if (row.taskId !== input.owner.taskId || Number(row.attempt) !== input.attempt || (reuse && Number(row.ordinal) !== reuse.ordinal) || String(row.inputThroughSequence) !== input.inputThroughSequence.toString()
             || !sameJson(row.consumedInputIds, input.consumedInputIds) || !sameJson(row.modelProfileSnapshot, input.modelProfileSnapshot)) throw conflict(`step ${input.stepId} identity`)
-          await client.query("COMMIT"); committed = true
+          commitAttempted = true; const result = await client.query("COMMIT")
+          if (reuse && result.command !== "COMMIT") throw new Error("pre_agenda_commit_unconfirmed")
+          committed = true; if (admission) admission.afterCommit()
           return { id: String(row.id), ordinal: Number(row.ordinal) }
         }
+        if (reuse) throw conflict("pre-agenda Step missing")
         await enforceRootStepAndUsageBudgets(client, input.owner)
         const ordinalResult = await client.query<{ ordinal: number | string }>(`SELECT COALESCE(MAX("ordinal"), -1) + 1 AS "ordinal" FROM "agent_steps" WHERE "turnId" = $1 AND "sessionId" = $2`, [input.owner.turnId, input.owner.sessionId])
         const ordinal = Number(ordinalResult.rows[0]?.ordinal ?? 0)
@@ -78,8 +86,8 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
         if (!result.rows[0]) throw conflict(`step ${input.stepId}`)
         await client.query("COMMIT"); committed = true
         return { id: result.rows[0].id, ordinal }
-      } catch (error: unknown) { if (!committed) await client.query("ROLLBACK").catch(() => undefined); throw error }
-      finally { client.release() }
+      } catch (error: unknown) { if (!committed) await client.query("ROLLBACK").catch(() => undefined); if (input.preAgendaStep && commitAttempted && !committed) discard = new Error("pre_agenda_commit_unconfirmed"); throw error }
+      finally { client.release(discard) }
     },
     async updateStep(input): Promise<void> {
       return tenantTransaction(pool, input.owner.userId, async client => {
@@ -195,8 +203,18 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
         return updateResultItem()
       })
     },
-    async appendEvent(input): Promise<{ id: string }> {
-      return (await appendTurnEngineEventBatch(pool, [input], undefined, objectiveHistoryBuildIntent))[0]!
+    async appendEvent(input, proof): Promise<{ id: string }> {
+      if (!proof) return (await appendTurnEngineEventBatch(pool, [input], undefined, objectiveHistoryBuildIntent))[0]!
+      const client = await pool.connect(); let committed = false, commitAttempted = false, discard: Error | undefined
+      try {
+        await client.query("BEGIN"); await client.query("SELECT set_config($1, $2, true)", ["app.user_id", input.owner.userId])
+        await admitCommittedAgendaModelStart(client, proof, input)
+        const event = (await appendTurnEngineEventBatch(pool, [input], client))[0]!
+        commitAttempted = true; const result = await client.query("COMMIT")
+        if (result.command !== "COMMIT") throw new Error("pre_agenda_commit_unconfirmed")
+        committed = true; return event
+      } catch (error: unknown) { if (!committed) await client.query("ROLLBACK").catch(() => undefined); if (commitAttempted && !committed) discard = new Error("pre_agenda_commit_unconfirmed"); throw error }
+      finally { client.release(discard) }
     },
     async appendEvents(inputs): Promise<readonly { id: string }[]> { return appendTurnEngineEventBatch(pool, inputs) },
     async recordFinalResponse(input) {

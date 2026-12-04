@@ -5,8 +5,12 @@ import { TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID } from "../context/task-gr
 import { buildCognitiveAgendaStepReceipt, rebuildUnprojectedAgendaForResume } from "./cognitive-agenda-progress-delta.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION, cognitiveAgendaReceiptIdempotencyKey,
   parseCognitiveAgendaReceipt, type CognitiveAgendaReceipt } from "./cognitive-agenda-receipt.js"
-import { ownedPreAgendaRootEvent, preAgendaSequence, type PreAgendaScope, type PreAgendaStep } from "./turn-pre-agenda-resume.js"
-
+import { hasExactConsumedStepInputs, ownedPreAgendaRootEvent, parsePreAgendaStep, preAgendaProfileKey, preAgendaSequence,
+  readBoundAgendaSteer, readPreAgendaSuccessor, type PreAgendaScope, type PreAgendaStep } from "./turn-pre-agenda-resume.js"
+import type { AgendaPredecessor } from "./turn-committed-agenda-supersession.js"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
+import type { ExecutionOwnerFence } from "../execution-owner.js"
+import type { TurnEngineEventInput } from "./turn-engine-types.js"
 type Row = Record<string, unknown>
 type QueryClient = Pick<pg.PoolClient, "query">
 export type CommittedAgendaResume = Readonly<{
@@ -16,10 +20,8 @@ export type CommittedAgendaResume = Readonly<{
   receiptJson: string
   previousGoalRevision?: CognitiveAgendaReceipt["goalRevision"]
 }>
-
 function object(value: unknown): Row { return value && typeof value === "object" && !Array.isArray(value) ? value as Row : {} }
 function payload(row: Row): Row { const value = object(row.payload); return object(value.payload ?? value) }
-
 function parseBoundStepAgenda(events: readonly Row[], scope: PreAgendaScope, step: PreAgendaStep) {
   const key = cognitiveAgendaReceiptIdempotencyKey(step.id)
   if (!key) return null
@@ -36,17 +38,14 @@ function parseBoundStepAgenda(events: readonly Row[], scope: PreAgendaScope, ste
   return { schemaVersion: receipt.schemaVersion,
     bound: Object.freeze({ eventId: event.id, startEventId: event.causationId, sequence, receiptJson: canonicalJson(receipt) }) }
 }
-
 export function readCommittedAgenda(events: readonly Row[], scope: PreAgendaScope, step: PreAgendaStep): CommittedAgendaResume | null {
   const parsed = parseBoundStepAgenda(events, scope, step)
   return parsed?.schemaVersion === COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION ? parsed.bound : null
 }
-
 /** Fresh admission and exact supersession also recognize the writer's bounded v1 receipt. */
 export function readInputBoundStepAgenda(events: readonly Row[], scope: PreAgendaScope, step: PreAgendaStep): CommittedAgendaResume | null {
   return parseBoundStepAgenda(events, scope, step)?.bound ?? null
 }
-
 export function committedModelStart(events: readonly Row[], scope: PreAgendaScope, stepId: string): "absent" | "started" | "conflict" {
   const key = "model-started:" + stepId
   const matching = events.filter(event => event.type === "model.started" && (event.correlationId === stepId
@@ -60,7 +59,6 @@ export function committedModelStart(events: readonly Row[], scope: PreAgendaScop
     && typeof body.provider === "string" && body.provider.trim() && typeof body.model === "string" && body.model.trim()
     ? "started" : "conflict"
 }
-
 export async function readStoredInputBoundStepAgenda(client: QueryClient, scope: PreAgendaScope, step: PreAgendaStep): Promise<CommittedAgendaResume | null> {
   const result = await client.query<Row>(`SELECT event."id", event."actor", event."sessionId", event."turnId", event."taskId", event."itemId",
     event."sequence", event."type", event."correlationId", event."causationId", event."idempotencyKey", event."payload", session."userId"
@@ -72,13 +70,11 @@ export async function readStoredInputBoundStepAgenda(client: QueryClient, scope:
     "turn:" + scope.turnId + ":event:" + cognitiveAgendaReceiptIdempotencyKey(step.id)])
   return readInputBoundStepAgenda(result.rows, scope, step)
 }
-
 export async function recheckCommittedAgenda(client: QueryClient, scope: PreAgendaScope, step: PreAgendaStep, expected: CommittedAgendaResume): Promise<boolean> {
   const current = await readStoredInputBoundStepAgenda(client, scope, step)
   return current?.eventId === expected.eventId && current.startEventId === expected.startEventId
     && current.sequence === expected.sequence && current.receiptJson === expected.receiptJson
 }
-
 /** Preserve unresolved approval and Wait controls while reopening a pre-model Step. */
 export async function committedAgendaHasNoActiveWork(client: QueryClient, scope: PreAgendaScope): Promise<boolean> {
   const result = await client.query<Row>(`SELECT
@@ -93,7 +89,6 @@ export async function committedAgendaHasNoActiveWork(client: QueryClient, scope:
   const row = result.rows[0]
   return result.rows.length === 1 && row?.pendingApproval === false && row.pendingWait === false
 }
-
 export function committedAgendaReceipt(
   expected: CommittedAgendaResume, input: Parameters<typeof buildCognitiveAgendaStepReceipt>[0],
 ): CognitiveAgendaReceipt | null {
@@ -108,7 +103,6 @@ export function committedAgendaReceipt(
     || canonicalJson(stored.resumeFence.consumedInputIds) !== canonicalJson(input.consumedInputIds)) return null
   const current = buildCognitiveAgendaStepReceipt(input)
   if (!current) return null
-
   const progress = objectiveProgressSnapshotFromContext(context)
   if (stored.schemaVersion === COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION && stored.objectiveProgressSnapshot === null
     && progress === null && context.blocks.some(block => block.id === `observation:${TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID}`)) return null
@@ -120,4 +114,137 @@ export function committedAgendaReceipt(
     return prior && canonicalJson(prior) === expected.receiptJson ? stored : null
   }
   return canonicalJson(current) === expected.receiptJson ? stored : null
+}
+type ResumeScope = PreAgendaScope & Readonly<{ ownerId: string; leaseVersion: number; clientMessageId: string }>
+export type PreAgendaStepResume = Readonly<{ stepId: string; ordinal: number; attempt: 1; inputThroughSequence: bigint;
+  consumedInputIds: readonly string[]; priorConsumedInputIds: readonly string[]; startEventId: string; committedAgenda: CommittedAgendaResume;
+  previousReceipt?: CognitiveAgendaReceipt }>
+type ResumeData = Readonly<{ scope: ResumeScope; latest: PreAgendaStep; previous?: PreAgendaStep; closure?: AgendaPredecessor;
+  agenda: CommittedAgendaResume; profileKey: string; startEventId: string; startSequence: bigint }>
+const pendingProofs = new WeakMap<PreAgendaStepResume, ResumeData>()
+const activeProofs = new WeakMap<PreAgendaStepResume, ResumeData>()
+const modelProofs = new WeakMap<PreAgendaStepResume, ResumeData>()
+function freezeReceipt<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) { Object.values(value).forEach(freezeReceipt); Object.freeze(value) }
+  return value
+}
+/** An unlocked hint changes only lock ordering; all authority is rechecked under lock. */
+export async function lockCandidateAgendaSession(client: QueryClient, lease: ResumeScope | Omit<ResumeScope, "rootTaskId" | "clientMessageId">,
+  consumeWaitOutcomes: boolean): Promise<boolean> {
+  const result = await client.query<Row>(`SELECT turn."id" FROM "agent_turns" AS turn
+    WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."source" = 'user'
+      AND turn."executionMode" = 'canonical_task_graph' AND turn."input"->'intent'->>'kind' = $4
+      AND EXISTS (SELECT 1 FROM "agent_steps" AS step WHERE step."sessionId" = turn."sessionId"
+        AND step."turnId" = turn."id" AND step."taskId" = turn."rootTaskId" AND step."status" = 'streaming')
+      AND EXISTS (SELECT 1 FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId"
+        AND event."turnId" = turn."id" AND event."type" = 'cognitive.agenda') LIMIT 1`,
+  [lease.turnId, lease.sessionId, lease.userId, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind])
+  const hinted = result.rows.length === 1
+  if (hinted || consumeWaitOutcomes) await client.query(`SELECT "id" FROM "agent_sessions"
+    WHERE "id" = $1 AND "userId" = $2 FOR ${hinted ? "UPDATE" : "SHARE"}`, [lease.sessionId, lease.userId])
+  return hinted
+}
+function sameStep(left: PreAgendaStep, right: PreAgendaStep): boolean {
+  return left.id === right.id && left.ordinal === right.ordinal && left.cursor === right.cursor
+    && canonicalJson(left.inputIds) === canonicalJson(right.inputIds)
+}
+function sameClosure(left: AgendaPredecessor, right: AgendaPredecessor): boolean {
+  return left.agendaId === right.agendaId && left.closeId === right.closeId && left.agendaSequence === right.agendaSequence
+    && left.closedSequence === right.closedSequence && left.receipt === right.receipt && left.steer?.id === right.steer?.id
+    && left.steer?.eventId === right.steer?.eventId && left.steer?.itemId === right.steer?.itemId && left.steer?.sequence === right.steer?.sequence
+}
+
+async function noModelStart(client: QueryClient, scope: ResumeScope, stepId: string): Promise<boolean> {
+  const rows = await client.query<Row>(`SELECT event."id" FROM "agent_events" AS event
+    JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
+    WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."type" = 'model.started'
+      AND (event."correlationId" = $4 OR event."idempotencyKey" = $5 OR event."payload"->>'stepId' = $4
+        OR event."payload"->'payload'->>'stepId' = $4) LIMIT 2`,
+  [scope.sessionId, scope.turnId, scope.userId, stepId, `turn:${scope.turnId}:event:model-started:${stepId}`])
+  return rows.rows.length === 0
+}
+
+function exactOwner(scope: ResumeScope, owner: ExecutionOwnerFence): boolean {
+  return owner.kind === "turn" && owner.userId === scope.userId && owner.sessionId === scope.sessionId
+    && owner.turnId === scope.turnId && owner.rootTaskId === scope.rootTaskId && owner.taskId === scope.rootTaskId
+    && owner.ownerId === scope.ownerId && owner.leaseVersion === scope.leaseVersion
+}
+
+async function recheckResume(client: QueryClient, data: ResumeData): Promise<boolean> {
+  const { scope, latest, previous, closure, agenda } = data
+  const { lockTaskGraphScope } = await import("../subagents/task-graph-pg-state.js")
+  await lockTaskGraphScope(client, { ...scope, parentTaskId: scope.rootTaskId, stepId: latest.id, parentAttemptCount: 1,
+    turnLeaseOwner: scope.ownerId, turnLeaseVersion: scope.leaseVersion, parentLeaseOwner: scope.ownerId }, true)
+  if (previous) {
+    const { readStoredAgendaPredecessor } = await import("./turn-committed-agenda-supersession.js")
+    const stored = await readStoredAgendaPredecessor(client, scope, previous.id, latest)
+    if (!stored || !closure || !sameStep(stored.step, previous) || !sameClosure(stored.closure, closure)) return false
+  } else if (closure) return false
+  if (!await recheckCommittedAgenda(client, scope, latest, agenda) || !await committedAgendaHasNoActiveWork(client, scope)
+    || !await noModelStart(client, scope, latest.id) || await readBoundAgendaSteer(client, scope, latest.cursor) !== "none"
+    || !await hasExactConsumedStepInputs(client, scope, previous, latest, scope.clientMessageId)) return false
+  const start = await readPreAgendaSuccessor(client, scope, previous, latest, closure?.closedSequence ?? 0n,
+    agenda.eventId, undefined, closure?.steer ? closure.closeId : undefined)
+  return start?.eventId === data.startEventId && start.sequence === data.startSequence && start.profileKey === data.profileKey
+}
+
+/** Prepare while owner rows are locked. The returned activation must run only after known COMMIT. */
+export async function prepareCommittedAgendaStep(client: QueryClient, scope: ResumeScope, steps: readonly Row[],
+  receipt: CognitiveAgendaReceipt): Promise<{ proof: PreAgendaStepResume; afterCommit: () => void } | null> {
+  const last = steps.at(-1), older = steps.at(-2), latest = last && parsePreAgendaStep(last, scope.rootTaskId)
+  if (!latest || last.status !== "streaming" || steps.slice(0, -1).some(row => row.status === "streaming" || row.ordinal === latest.ordinal)) return null
+  const previous = older && parsePreAgendaStep(older, scope.rootTaskId)
+  if (older && !previous) return null
+  const { lockTaskGraphScope } = await import("../subagents/task-graph-pg-state.js")
+  await lockTaskGraphScope(client, { ...scope, parentTaskId: scope.rootTaskId, stepId: latest.id, parentAttemptCount: 1,
+    turnLeaseOwner: scope.ownerId, turnLeaseVersion: scope.leaseVersion, parentLeaseOwner: scope.ownerId }, true)
+  const stored = previous && await (await import("./turn-committed-agenda-supersession.js")).readStoredAgendaPredecessor(client, scope, previous.id, latest)
+  if (previous && (!stored || !sameStep(stored.step, previous))) return null
+  const closure = stored?.closure
+  if (previous && (previous.ordinal >= latest.ordinal || (closure?.steer && !latest.inputIds.includes(closure.steer.id)))) return null
+  let prior: CognitiveAgendaReceipt | undefined
+  if (previous && closure) { try { prior = parseCognitiveAgendaReceipt(JSON.parse(closure.receipt) as unknown,
+    { ...scope, taskId: scope.rootTaskId, stepId: previous.id }) ?? undefined } catch { return null }
+    if (!prior?.resumeFence || prior.resumeFence.inputThroughSequence !== previous.cursor.toString()
+      || canonicalJson(prior.resumeFence.consumedInputIds) !== canonicalJson(previous.inputIds)) return null }
+  const found = await readStoredInputBoundStepAgenda(client, scope, latest)
+  const agenda = found && Object.freeze({ ...found, ...(prior ? { previousGoalRevision: prior.goalRevision } : {}) })
+  if (!agenda || agenda.receiptJson !== canonicalJson(receipt)) return null
+  const start = await readPreAgendaSuccessor(client, scope, previous || undefined, latest, closure?.closedSequence ?? 0n,
+    agenda.eventId, undefined, closure?.steer ? closure.closeId : undefined)
+  if (!start || start.eventId !== agenda.startEventId || start.sequence >= agenda.sequence) return null
+  const data: ResumeData = { scope: Object.freeze({ ...scope }), latest: Object.freeze({ ...latest, inputIds: Object.freeze([...latest.inputIds]) }),
+    ...(previous ? { previous: Object.freeze({ ...previous, inputIds: Object.freeze([...previous.inputIds]) }) } : {}), ...(closure ? { closure: freezeReceipt(closure) } : {}),
+    agenda, profileKey: start.profileKey, startEventId: start.eventId, startSequence: start.sequence }
+  if (!await recheckResume(client, data)) return null
+  const proof = Object.freeze({ stepId: latest.id, ordinal: latest.ordinal, attempt: 1 as const, inputThroughSequence: latest.cursor,
+    consumedInputIds: Object.freeze([...latest.inputIds]), priorConsumedInputIds: Object.freeze([...(previous?.inputIds ?? [])]),
+    startEventId: start.eventId, committedAgenda: agenda, ...(prior ? { previousReceipt: freezeReceipt(prior) } : {}) })
+  pendingProofs.set(proof, data)
+  return { proof, afterCommit: () => { const bound = pendingProofs.get(proof); pendingProofs.delete(proof); if (bound) activeProofs.set(proof, bound) } }
+}
+
+export async function admitPreAgendaStep(client: QueryClient, proof: PreAgendaStepResume, owner: ExecutionOwnerFence,
+  profile: unknown): Promise<false | { afterCommit: () => void }> {
+  const data = activeProofs.get(proof)
+  activeProofs.delete(proof)
+  if (!data || !exactOwner(data.scope, owner) || preAgendaProfileKey(profile) !== data.profileKey) return false
+  if (!await recheckResume(client, data)) return false
+  let activated = false
+  return { afterCommit: () => { if (!activated) { activated = true; modelProofs.set(proof, data) } } }
+}
+
+export async function admitCommittedAgendaModelStart(client: QueryClient, proof: PreAgendaStepResume,
+  event: TurnEngineEventInput): Promise<void> {
+  const data = modelProofs.get(proof)
+  modelProofs.delete(proof)
+  const body = object(event.payload)
+  let profile: Row
+  try { profile = data ? object(JSON.parse(data.profileKey) as unknown) : {} } catch { throw new Error("committed_agenda_model_start_invalid") }
+  if (!data || !exactOwner(data.scope, event.owner) || event.type !== "model.started" || event.itemId !== null
+    || event.actor !== undefined || event.correlationId !== data.latest.id || event.causationId !== data.agenda.eventId
+    || Object.keys(body).sort().join(",") !== "model,provider,taskId" || body.taskId !== data.scope.rootTaskId
+    || body.provider !== profile.provider || body.model !== profile.model
+    || event.idempotencyKey !== `turn:${data.scope.turnId}:event:model-started:${data.latest.id}`) throw new Error("committed_agenda_model_start_invalid")
+  if (!await recheckResume(client, data)) throw new Error("committed_agenda_model_start_invalid")
 }

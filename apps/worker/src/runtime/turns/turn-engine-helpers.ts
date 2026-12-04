@@ -9,6 +9,11 @@ import type { ModelStepResult } from "./turn-engine-model.js"
 import type { TurnEngineToolExecutor, TurnResumeState } from "./turn-engine-types.js"
 import { executionId, type TurnExecutionOptions, type TurnExecutionStore } from "./turn-execution-types.js"
 import type { TurnBudgetLimits, TurnUsage } from "../budget.js"
+import type { StepContext } from "../context/step-context-builder.js"
+import type { PreAgendaStepResume } from "./turn-committed-agenda-resume.js"
+import { toRepositoryJson, TurnEngineError } from "./turn-engine-output.js"
+import { buildCognitiveAgendaStepReceipt } from "./cognitive-agenda-progress-delta.js"
+import { committedAgendaReceipt, type CommittedAgendaResume } from "./turn-committed-agenda-resume.js"
 
 export function turnErrorCode(error: unknown): string {
   if (error && typeof error === "object" && "code" in error && typeof error.code === "string") return error.code
@@ -111,4 +116,40 @@ export function assertModelAllowance(snapshot: BudgetSnapshot): void {
 
 export function updateExecutionStep(options: TurnExecutionOptions, input: Omit<Parameters<TurnExecutionStore["updateStep"]>[0], "identity">): Promise<void> {
   return options.store.updateStep({ identity: options.identity, ...input })
+}
+
+function sameInputIds(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((id, index) => id === right[index])
+}
+
+/** Forward the original Step to the Store; only its transactional proof check authorizes reuse. */
+export async function reopenPreAgendaStep(options: TurnExecutionOptions, signal: AbortSignal, now: () => Date) {
+  const { identity, resume } = options, proof = resume?.preAgendaStep
+  if (!proof) return undefined
+  if (!resume || !proof.committedAgenda || identity.kind !== "turn" || identity.taskId !== identity.rootTaskId || options.scope.userId !== identity.userId
+    || options.toolCallRecovery?.length || options.recoveredWaitControl || options.childWaitClaimRecovery || options.childWaitOrphanRecovery
+    || options.recoveredFinalCandidate !== undefined
+    || resume.inputThroughSequence !== proof.inputThroughSequence || !sameInputIds(resume.consumedInputIds, proof.consumedInputIds)
+    || resume.nextOrdinal <= proof.ordinal) throw new TurnEngineError("persistence_conflict", "Pre-agenda Step recovery is inconsistent")
+  assertExecutionAlive(options, signal)
+  const step = await options.store.startStep({ identity, preAgendaStep: proof, stepId: proof.stepId, ordinal: proof.ordinal,
+    attempt: proof.attempt, inputThroughSequence: proof.inputThroughSequence, consumedInputIds: proof.consumedInputIds,
+    modelProfileSnapshot: toRepositoryJson(options.model.profile), now: now() })
+  if (step.id !== proof.stepId || step.ordinal !== proof.ordinal) throw new TurnEngineError("persistence_conflict", "Pre-agenda Step was replaced")
+  return { proof, step }
+}
+
+export function resolveCommittedAgendaReceipt(committed: CommittedAgendaResume | undefined,
+  input: Parameters<typeof buildCognitiveAgendaStepReceipt>[0]) {
+  const receipt = committed ? committedAgendaReceipt(committed, input) : buildCognitiveAgendaStepReceipt(input)
+  if (committed && !receipt) throw new TurnEngineError("persistence_conflict", "Committed agenda no longer matches the current goal or plan")
+  return receipt
+}
+
+export function assertPreAgendaContext(context: StepContext, proof: PreAgendaStepResume, identity: TurnExecutionOptions["identity"]): void {
+  if (identity.kind !== "turn" || identity.taskId !== identity.rootTaskId || context.stepId !== proof.stepId
+    || context.sessionId !== identity.sessionId || context.turnId !== identity.turnId
+    || context.inputThroughSequence !== proof.inputThroughSequence || !sameInputIds(context.consumedInputIds, proof.consumedInputIds)) {
+    throw new TurnEngineError("persistence_conflict", "Pre-agenda Step context changed")
+  }
 }

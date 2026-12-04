@@ -6,8 +6,12 @@ import { buildCognitiveAgendaReceipt, COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGE
   cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
 import type { ContextBlock, StepContext } from "../context/step-context-builder.js"
 import { TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID, TASK_GRAPH_OBJECTIVE_PROGRESS_SCHEMA_VERSION } from "../context/task-graph-objective-progress.js"
-import { committedAgendaHasNoActiveWork, committedAgendaReceipt, committedModelStart,
+import { admitCommittedAgendaModelStart, admitPreAgendaStep, prepareCommittedAgendaStep, committedAgendaHasNoActiveWork, committedAgendaReceipt, committedModelStart,
   readCommittedAgenda, readInputBoundStepAgenda, readStoredInputBoundStepAgenda, recheckCommittedAgenda } from "./turn-committed-agenda-resume.js"
+
+vi.mock("../subagents/task-graph-pg-state.js", () => ({ lockTaskGraphScope: vi.fn(async () => ({})) }))
+const predecessorMock = vi.hoisted(() => vi.fn())
+vi.mock("./turn-committed-agenda-supersession.js", () => ({ readStoredAgendaPredecessor: predecessorMock }))
 
 const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root" }
 const step = { id: "step-b", ordinal: 1, cursor: 9n, inputIds: ["steer-1"] }
@@ -206,4 +210,97 @@ describe("private committed Root agenda evidence", () => {
     expect(query.mock.calls[0]?.[1]).toEqual([scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId])
   })
 
+})
+
+describe("committed agenda private reopening proof", () => {
+  const owner = { kind: "turn" as const, ...scope, taskId: scope.rootTaskId, ownerId: "worker", leaseVersion: 4, leaseExpiresAt: new Date(500000) }
+  const resumeScope = { ...scope, ownerId: owner.ownerId, leaseVersion: owner.leaseVersion, clientMessageId: "objective-start" }
+  const profile = { provider: "fixture", model: "fixture-model" }
+  const stepRow = { ...step, taskId: scope.rootTaskId, status: "streaming", attempt: 1,
+    inputThroughSequence: step.cursor.toString(), consumedInputIds: step.inputIds }
+  const started = { ...agenda, id: "start-b", type: "step.started", sequence: "8",
+    idempotencyKey: `turn:${scope.turnId}:event:step-started:${step.id}`,
+    payload: { stepId: step.id, taskId: scope.rootTaskId, ordinal: step.ordinal }, modelProfileSnapshot: profile }
+  const input = { id: step.inputIds[0], userId: scope.userId, sessionId: scope.sessionId, targetTurnId: scope.turnId,
+    delivery: "follow_up", status: "consumed", consumedByStepId: step.id, liveConsumption: true, cancelledAt: null,
+    acceptedSequence: step.cursor.toString(), clientMessageId: resumeScope.clientMessageId, acceptedUserMessage: true,
+    originalContentMatches: true, acceptedPayload: { clientMessageId: resumeScope.clientMessageId, delivery: "follow_up",
+      disposition: "started", inputId: step.inputIds[0], source: "user" } }
+  function clientWithModel(modelRows: readonly unknown[] = [], consumedInput: Record<string, unknown> = input) {
+    const query = vi.fn(async (sql: string) => {
+      if (sql.includes("event.\"type\" = 'model.started'")) return { rows: modelRows }
+      if (sql.includes('event."type" = \'cognitive.agenda\'')) return { rows: [agenda] }
+      if (sql.includes('FROM "agent_steps" AS step JOIN "agent_events" AS started')) return { rows: [started] }
+      if (sql.includes('FROM "agent_approvals"')) return { rows: [{ pendingApproval: false, pendingWait: false }] }
+      if (sql.includes('FROM "agent_inputs" AS input')) return { rows: sql.includes("input.\"delivery\" = 'steer'") ? [] : [consumedInput] }
+      throw new Error("unexpected proof query")
+    })
+    return { client: { query } as unknown as Pick<pg.PoolClient, "query">, query }
+  }
+  it("keeps proof unusable until activation and makes both handoffs one-shot", async () => {
+    const { client } = clientWithModel()
+    const staged = await prepareCommittedAgendaStep(client, resumeScope, [stepRow], receipt)
+    expect(staged).not.toBeNull()
+    expect(await admitPreAgendaStep(client, staged!.proof, owner, profile)).toBe(false)
+    staged!.afterCommit()
+    const admitted = await admitPreAgendaStep(client, staged!.proof, owner, profile)
+    expect(admitted).not.toBe(false)
+    expect(await admitPreAgendaStep(client, staged!.proof, owner, profile)).toBe(false)
+    const event = { owner, id: "event", type: "model.started", itemId: null, correlationId: step.id,
+      causationId: agenda.id, idempotencyKey: modelStart.idempotencyKey, payload: modelStart.payload }
+    await expect(admitCommittedAgendaModelStart(client, staged!.proof, event)).rejects.toThrow()
+    if (admitted) admitted.afterCommit()
+    await expect(admitCommittedAgendaModelStart(client, staged!.proof, event)).resolves.toBeUndefined()
+    if (admitted) admitted.afterCommit()
+    await expect(admitCommittedAgendaModelStart(client, staged!.proof, event)).rejects.toThrow()
+  })
+  it("refuses an ambiguous model-start candidate without task prefiltering", async () => {
+    const { client, query } = clientWithModel([{ id: "ambiguous" }])
+    await expect(prepareCommittedAgendaStep(client, resumeScope, [stepRow], receipt)).resolves.toBeNull()
+    const modelSql = query.mock.calls.map(call => call[0]).find(sql => sql.includes("event.\"type\" = 'model.started'"))!
+    expect(modelSql).not.toContain('event."taskId"')
+    expect(modelSql).toContain("event.\"payload\"->'payload'->>'stepId' = $4")
+  })
+  it.each([{ ...modelStart.payload, model: "other" }, { ...modelStart.payload, provider: "other" },
+    { ...modelStart.payload, taskId: "other" }, { ...modelStart.payload, extra: true }])(
+    "consumes and rejects a model-start event whose closed payload differs from the original profile", async payload => {
+      const { client } = clientWithModel()
+      const staged = await prepareCommittedAgendaStep(client, resumeScope, [stepRow], receipt)
+      expect(staged).not.toBeNull()
+      staged!.afterCommit()
+      const admitted = await admitPreAgendaStep(client, staged!.proof, owner, profile)
+      expect(admitted).not.toBe(false)
+      if (admitted) admitted.afterCommit()
+      const event = { owner, id: "event", type: "model.started", itemId: null, correlationId: step.id,
+        causationId: agenda.id, idempotencyKey: modelStart.idempotencyKey, payload }
+      await expect(admitCommittedAgendaModelStart(client, staged!.proof, event)).rejects.toThrow("committed_agenda_model_start_invalid")
+      await expect(admitCommittedAgendaModelStart(client, staged!.proof, { ...event, payload: modelStart.payload })).rejects.toThrow()
+    },
+  )
+  it("rejects predecessor steer not consumed by the exact successor", async () => {
+    const previous = { id: "step-a", ordinal: 0, cursor: 3n, inputIds: ["original"] }
+    predecessorMock.mockResolvedValueOnce({ step: previous, closure: { agendaId: "previous-agenda", closeId: "close",
+      agendaSequence: 4n, closedSequence: 5n, receipt: "{}", steer: { id: "other-steer", eventId: "steer-event", itemId: "item", sequence: 6n } } })
+    const priorRow = { ...previous, taskId: scope.rootTaskId, status: "completed", attempt: 1,
+      inputThroughSequence: previous.cursor.toString(), consumedInputIds: previous.inputIds }
+    await expect(prepareCommittedAgendaStep(clientWithModel().client, resumeScope, [priorRow, stepRow], receipt)).resolves.toBeNull()
+  })
+  it("retains the validated immutable predecessor receipt when its steer was consumed", async () => {
+    const previous = { id: "step-a", ordinal: 0, cursor: 3n, inputIds: ["original"] }
+    const priorContext = { ...context, stepId: previous.id, inputThroughSequence: previous.cursor, consumedInputIds: previous.inputIds }
+    const prior = buildCognitiveAgendaStepReceipt({ ...receiptInputAt(), scope: priorContext, context: priorContext,
+      agenda: buildCognitiveActionAgenda(priorContext), inputThroughSequence: previous.cursor, consumedInputIds: previous.inputIds })!
+    predecessorMock.mockResolvedValue({ step: previous, closure: { agendaId: "previous-agenda", closeId: "close",
+      agendaSequence: 4n, closedSequence: 5n, receipt: JSON.stringify(prior),
+      steer: { id: step.inputIds[0], eventId: "steer-event", itemId: "item", sequence: 6n } } })
+    const priorRow = { ...previous, taskId: scope.rootTaskId, status: "completed", attempt: 1,
+      inputThroughSequence: previous.cursor.toString(), consumedInputIds: previous.inputIds }
+    const steer = { ...input, delivery: "steer", acceptedPayload: { ...input.acceptedPayload, delivery: "steer", disposition: "steered" } }
+    try {
+      const staged = await prepareCommittedAgendaStep(clientWithModel([], steer).client, resumeScope, [priorRow, stepRow], receipt)
+      expect(staged?.proof.previousReceipt).toEqual(prior)
+      expect(staged?.proof.committedAgenda.previousGoalRevision).toBe(prior.goalRevision)
+      expect(Object.isFrozen(staged?.proof.previousReceipt)).toBe(true)
+    } finally { predecessorMock.mockReset() }
+  })
 })
