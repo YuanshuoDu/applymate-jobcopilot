@@ -55,13 +55,13 @@ export async function claimApplicationTask(
   );
   return result.rowCount === 1;
 }
-export async function finishApplicationTask(
-  pool: Pool | PoolClient, taskId: string, status: TerminalStatus, checkpoint: string, error: string | null,
+/** Caller must already hold the exact attempt fence and own the transaction. */
+export async function finishApplicationTaskWithClient(
+  client: Pick<PoolClient, "query">, taskId: string, status: TerminalStatus, checkpoint: string, error: string | null,
   operation: "fill" | "submit", identity?: ApplicationSubmitIdentity,
-): Promise<"current" | "superseded"> {
+): Promise<boolean> {
   if (operation === "submit" && !identity) throw new Error("Submit task results require an exact application attempt identity.");
-  const write = async (client: Pick<PoolClient, "query">): Promise<void> => {
-    const transitioned = await client.query<{ sessionId: string | null }>(
+  const transitioned = await client.query<{ sessionId: string | null }>(
     `UPDATE application_tasks
      SET status = $2, "checkpoint" = $3, error = $4,
            "completedAt" = CASE WHEN $2 IN ('submitted', 'failed') THEN NOW() ELSE NULL END,
@@ -79,7 +79,7 @@ export async function finishApplicationTask(
      RETURNING "sessionId"`,
     [taskId, status, checkpoint, error, operation, identity?.sessionId ?? null, identity?.fillTurnId ?? null],
   );
-  if (transitioned.rowCount !== 1) return;
+  if (transitioned.rowCount !== 1) return false;
   await client.query(
     `INSERT INTO application_task_events (id, "taskId", type, actor, body, "createdAt")
      VALUES ('evt_' || md5(random()::text || clock_timestamp()::text), $1, $2, 'worker', $3, NOW())`,
@@ -87,7 +87,16 @@ export async function finishApplicationTask(
   );
   const sessionId = transitioned.rows[0]?.sessionId;
   if (sessionId) await refreshSessionStatus(client as PoolClient, sessionId);
-  };
+  return true;
+}
+
+export async function finishApplicationTask(
+  pool: Pool | PoolClient, taskId: string, status: TerminalStatus, checkpoint: string, error: string | null,
+  operation: "fill" | "submit", identity?: ApplicationSubmitIdentity,
+): Promise<"current" | "superseded"> {
+  if (operation === "submit" && !identity) throw new Error("Submit task results require an exact application attempt identity.");
+  const write = (client: Pick<PoolClient, "query">) =>
+    finishApplicationTaskWithClient(client, taskId, status, checkpoint, error, operation, identity);
   if (operation === "fill") {
     await write(pool as PoolClient);
     return "current";

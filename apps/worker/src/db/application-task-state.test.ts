@@ -43,6 +43,7 @@ import {
   completeFillForReview,
   claimApplicationTask,
   finishApplicationTask,
+  finishApplicationTaskWithClient,
   needsUserTakeover,
   USER_TAKEOVER_CHECKPOINT,
   isUserActive,
@@ -56,6 +57,46 @@ function testPool() {
 }
 
 describe("finishApplicationTask", () => {
+  it("rejects submit without an identity before querying the caller's client", async () => {
+    const { pool, query } = testPool();
+    await expect(finishApplicationTaskWithClient(pool, "task_1", "submitted", "submission_verified", null, "submit"))
+      .rejects.toThrow("Submit task results require an exact application attempt identity.");
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it("reports a missed transition without writing an event or controlling the transaction", async () => {
+    const { pool, query } = testPool();
+    query.mockResolvedValueOnce({ rowCount: 0, rows: [] });
+    await expect(finishApplicationTaskWithClient(pool, "task_1", "submitted", "submission_verified", null, "submit", submissionIdentity))
+      .resolves.toBe(false);
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(String(query.mock.calls[0]?.[0])).toContain('UPDATE application_tasks');
+  });
+
+  it("reports an actual transition after writing its event and refreshing its session on the same client", async () => {
+    const { pool, query } = testPool();
+    query.mockResolvedValueOnce({ rowCount: 1, rows: [{ sessionId: "session_1" }] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [] })
+      .mockResolvedValueOnce({ rows: [{ status: "submitted" }] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [] });
+    await expect(finishApplicationTaskWithClient(pool, "task_1", "submitted", "submission_verified", null, "submit", submissionIdentity))
+      .resolves.toBe(true);
+    expect(query).toHaveBeenCalledTimes(4);
+    expect(String(query.mock.calls[1]?.[0])).toContain("INSERT INTO application_task_events");
+    expect(String(query.mock.calls[2]?.[0])).toContain('SELECT status FROM application_tasks');
+    expect(query.mock.calls[3]?.[1]).toEqual(["session_1", "completed"]);
+    expect(query.mock.calls.map(([sql]) => String(sql).trim())).not.toEqual(expect.arrayContaining(["BEGIN", "COMMIT", "ROLLBACK"]));
+  });
+
+  it("propagates an event write failure so the owning transaction can roll back", async () => {
+    const { pool, query } = testPool();
+    query.mockResolvedValueOnce({ rowCount: 1, rows: [{ sessionId: "session_1" }] })
+      .mockRejectedValueOnce(new Error("event write failed"));
+    await expect(finishApplicationTaskWithClient(pool, "task_1", "submitted", "submission_verified", null, "submit", submissionIdentity))
+      .rejects.toThrow("event write failed");
+    expect(query).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps submission uncertainty durable without reopening a stopped or terminal session", async () => {
     const { pool, query } = testPool();
     query
