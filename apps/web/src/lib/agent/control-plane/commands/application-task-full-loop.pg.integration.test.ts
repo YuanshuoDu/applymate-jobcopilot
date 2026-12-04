@@ -357,6 +357,35 @@ const PARKED_SETTLED_APPLY_WEB_PHASES = new Set(["queue_preflight", "receiver_ar
   "worker_start_command", "worker_armed_wait", "post_arm_queue_preflight", "worker_count_check", "complete"])
 const PARKED_SETTLED_APPLY_WORKER_PHASES = new Set(["worker_start_command", "worker_exact_intent", "worker_queue_preflight",
   "worker_guarded_setup", "worker_registration", "worker_last_readiness", "worker_armed_marker"])
+const PARKED_SETTLED_SHUTDOWN_STAGE_PREFIX = "PARKED_SETTLED_SHUTDOWN_STAGE "
+const PARKED_SETTLED_SHUTDOWN_STAGES = new Set(["shutdown_command", "apply_worker_close", "apply_run", "private_runtime_close",
+  "cleanup_apply_worker_close", "cleanup_apply_run", "queue_worker_close", "queue_close", "browser_slots_close",
+  "apply_results_pool_close", "worker_pool_close", "nomination_pool_close", "redis_close"])
+const PARKED_SETTLED_SHUTDOWN_DISPOSITIONS = new Set(["started", "completed", "failed"])
+const PARKED_SETTLED_SHUTDOWN_STAGE_INVALID = `${PARKED_SETTLED_SHUTDOWN_STAGE_PREFIX}invalid`
+const PARKED_SETTLED_SHUTDOWN_STAGE_LIMIT = PARKED_SETTLED_SHUTDOWN_STAGES.size * PARKED_SETTLED_SHUTDOWN_DISPOSITIONS.size
+type ParkedSettledShutdownStage = Readonly<{ stage: string; disposition: string }>
+type ParkedSettledShutdownProjection = Readonly<{
+  state: "not_observed" | "exact" | "invalid" | "ambiguous"
+  stage: string
+  disposition: string
+}>
+function parseParkedSettledShutdownStage(line: unknown): ParkedSettledShutdownStage | null {
+  if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_SHUTDOWN_STAGE_PREFIX)) return null
+  const parts = line.slice(PARKED_SETTLED_SHUTDOWN_STAGE_PREFIX.length).split(" ")
+  if (parts.length !== 2 || !PARKED_SETTLED_SHUTDOWN_STAGES.has(parts[0]!)
+    || !PARKED_SETTLED_SHUTDOWN_DISPOSITIONS.has(parts[1]!)) return null
+  return { stage: parts[0]!, disposition: parts[1]! }
+}
+function projectParkedSettledShutdownStage(lines: readonly string[] | undefined): ParkedSettledShutdownProjection {
+  const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_SHUTDOWN_STAGE_PREFIX))
+  if (!markers.length) return { state: "not_observed", stage: "unclassified", disposition: "unclassified" }
+  if (markers.length > PARKED_SETTLED_SHUTDOWN_STAGE_LIMIT) return { state: "ambiguous", stage: "unclassified", disposition: "unclassified" }
+  const parsed = markers.map(parseParkedSettledShutdownStage)
+  if (parsed.some(stage => stage === null)) return { state: "invalid", stage: "unclassified", disposition: "unclassified" }
+  const last = parsed[parsed.length - 1]!
+  return { state: "exact", stage: last!.stage, disposition: last!.disposition }
+}
 function parseParkedSettledApplyWorkerPhase(line: unknown): string | null {
   if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX)) return null
   const phase = line.slice(PARKED_SETTLED_APPLY_PHASE_PREFIX.length)
@@ -376,6 +405,9 @@ function sanitizeParkedSettledApplyWorkerLine(line: string): string {
   if (line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX) && parseParkedSettledApplyWorkerPhase(line) === null) {
     return `${PARKED_SETTLED_APPLY_PHASE_PREFIX}invalid`
   }
+  if (line.startsWith(PARKED_SETTLED_SHUTDOWN_STAGE_PREFIX) && parseParkedSettledShutdownStage(line) === null) {
+    return PARKED_SETTLED_SHUTDOWN_STAGE_INVALID
+  }
   if (line.startsWith(PARKED_SETTLED_CAPTURE_PREFIX)
     && !PARKED_SETTLED_CAPTURE_STATES.has(line.slice(PARKED_SETTLED_CAPTURE_PREFIX.length))) {
     return `${PARKED_SETTLED_CAPTURE_PREFIX}invalid`
@@ -393,6 +425,7 @@ function sanitizeParkedSettledApplyWorkerLine(line: string): string {
 function isParkedSettledWorkerMarker(line: string): boolean {
   return PARKED_SETTLED_WORKER_MARKERS.has(line)
     || parseParkedSettledResumeStage(line) !== null || line === `${PARKED_SETTLED_RESUME_STAGE_PREFIX}invalid`
+    || parseParkedSettledShutdownStage(line) !== null || line === PARKED_SETTLED_SHUTDOWN_STAGE_INVALID
     || line.startsWith(PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX)
       && (PARKED_SETTLED_TRANSPORT_SELECTIONS.has(line.slice(PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX.length))
         || line === `${PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX}invalid`)
@@ -760,6 +793,32 @@ describe("ApplicationTask full-loop stage trace parser", () => {
     }
     const child = { lines: [`APPLICATION_FILL_STAGE_TRACE ${JSON.stringify(trace)}`] } as unknown as Child
     expect(applicationFillStageTraces(child)).toEqual([{ traceInvalid: true }])
+  })
+})
+
+describe("Parked settled shutdown stage projection", () => {
+  it("projects the final fixed stage and disposition", () => {
+    expect(projectParkedSettledShutdownStage([
+      "PARKED_SETTLED_SHUTDOWN_STAGE shutdown_command started",
+      "PARKED_SETTLED_SHUTDOWN_STAGE shutdown_command completed",
+      "PARKED_SETTLED_SHUTDOWN_STAGE private_runtime_close started",
+    ])).toEqual({ state: "exact", stage: "private_runtime_close", disposition: "started" })
+  })
+
+  it("sanitizes unlisted stages without retaining their value", () => {
+    const sanitized = sanitizeParkedSettledApplyWorkerLine("PARKED_SETTLED_SHUTDOWN_STAGE private_detail started")
+    expect(sanitized).toBe(PARKED_SETTLED_SHUTDOWN_STAGE_INVALID)
+    expect(projectParkedSettledShutdownStage([sanitized])).toEqual({
+      state: "invalid", stage: "unclassified", disposition: "unclassified",
+    })
+  })
+
+  it("rejects an overlong marker trace as ambiguous", () => {
+    const markers = Array.from({ length: PARKED_SETTLED_SHUTDOWN_STAGE_LIMIT + 1 }, () =>
+      "PARKED_SETTLED_SHUTDOWN_STAGE apply_run started")
+    expect(projectParkedSettledShutdownStage(markers)).toEqual({
+      state: "ambiguous", stage: "unclassified", disposition: "unclassified",
+    })
   })
 })
 
@@ -6892,8 +6951,15 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         () => queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 10_000))
       const previousWorker = worker
       await cleanup("worker_join", async () => {
+        const reportJoinOutcome = (outcome: FixtureJoinOutcome) => {
+          console.error(`PARKED_SETTLED_WORKER_JOIN ${outcome}`)
+          if (outcome === "forced_timeout" || outcome === "forced_timeout_unconfirmed") {
+            const projection = projectParkedSettledShutdownStage(previousWorker?.lines)
+            console.error(`PARKED_SETTLED_WORKER_JOIN_LAST_STAGE ${projection.state} ${projection.stage} ${projection.disposition}`)
+          }
+        }
         await stopFixture(previousWorker, { closeInput: true, requireGraceful: true, timeoutMs: 10_000,
-          onOutcome: outcome => console.error(`PARKED_SETTLED_WORKER_JOIN ${outcome}`) })
+          onOutcome: reportJoinOutcome })
         if (previousWorker && (!exited(previousWorker) || previousWorker.exitCode !== 0 || previousWorker.signalCode !== null)) {
           throw new Error("parked_settled_worker_join_unconfirmed")
         }

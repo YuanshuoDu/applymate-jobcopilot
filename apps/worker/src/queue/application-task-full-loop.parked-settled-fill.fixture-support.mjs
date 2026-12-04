@@ -158,6 +158,29 @@ const RESUME_STAGES = new Set(["nomination", "receipt_read", "scope", "receipt_s
   "dependency", "claim", "terminal_proof", "terminal_write", "ack", "commit"])
 const RESUME_DISPOSITIONS = new Set(["entered", "advanced", "unavailable", "replay", "exception"])
 
+const SHUTDOWN_STAGES = new Set(["shutdown_command", "apply_worker_close", "apply_run", "private_runtime_close",
+  "cleanup_apply_worker_close", "cleanup_apply_run", "queue_worker_close", "queue_close", "browser_slots_close",
+  "apply_results_pool_close", "worker_pool_close", "nomination_pool_close", "redis_close"])
+const SHUTDOWN_DISPOSITIONS = new Set(["started", "completed", "failed"])
+
+/** Fixed, bounded shutdown markers; diagnostics never change the cleanup path. */
+function reportParkedSettledShutdownStage(report, stage, disposition) {
+  if (!SHUTDOWN_STAGES.has(stage) || !SHUTDOWN_DISPOSITIONS.has(disposition)) return
+  try { report(`PARKED_SETTLED_SHUTDOWN_STAGE ${stage} ${disposition}`) } catch { /* Optional observation. */ }
+}
+
+async function observeParkedSettledShutdownStage(report, stage, action) {
+  reportParkedSettledShutdownStage(report, stage, "started")
+  try {
+    const result = await action()
+    reportParkedSettledShutdownStage(report, stage, "completed")
+    return result
+  } catch (error) {
+    reportParkedSettledShutdownStage(report, stage, "failed")
+    throw error
+  }
+}
+
 /** Fixed, bounded labels only; reports cannot change the observed transaction. */
 export function createParkedSettledResumeStageObserver(report) {
   const emitted = new Set()
@@ -231,27 +254,30 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
     if (runFailed || await queue.applyQueue.isPaused() !== true) throw new Error("parked_settled_apply_queue_unpaused_early")
     phase = "worker_armed_marker"
     report("PARKED_SETTLED_APPLY_ARMED")
-    const shutdown = await readParkedSettledCommand(input)
+    const shutdown = await observeParkedSettledShutdownStage(report, "shutdown_command", () => readParkedSettledCommand(input))
     if (shutdown !== "shutdown") throw new Error("parked_settled_worker_shutdown_invalid")
-    await applyWorker.close()
-    await applyRun
+    await observeParkedSettledShutdownStage(report, "apply_worker_close", () => applyWorker.close())
+    await observeParkedSettledShutdownStage(report, "apply_run", () => applyRun)
     applyWorker = undefined
     applyRun = undefined
   } catch {
     try { report(parkedSettledApplyPhaseMarker(phase)) } catch {}
     throw new Error("parked_settled_worker_failed")
   } finally {
-    try { await applyWorker?.close(); await applyRun } catch {}
-    try { await privateRuntime?.close() } catch {} finally {
+    try {
+      if (applyWorker) await observeParkedSettledShutdownStage(report, "cleanup_apply_worker_close", () => applyWorker.close())
+      if (applyRun) await observeParkedSettledShutdownStage(report, "cleanup_apply_run", () => applyRun)
+    } catch {}
+    try { await observeParkedSettledShutdownStage(report, "private_runtime_close", () => privateRuntime?.close()) } catch {} finally {
       try { releaseResumeObserver?.() } catch {}
       wakeObserver?.close()
     }
-    try { await queue?.applyWorker.close() } catch {}
-    try { await queue?.applyQueue.close() } catch {}
-    try { await closeSlots?.() } catch {}
-    try { await applyResultsPool?.end() } catch {}
-    try { await workerPool.end() } catch {}
-    try { await nominationPool.end() } catch {}
-    try { await redis?.closeSharedRedisConnections() } catch {}
+    try { await observeParkedSettledShutdownStage(report, "queue_worker_close", () => queue?.applyWorker.close()) } catch {}
+    try { await observeParkedSettledShutdownStage(report, "queue_close", () => queue?.applyQueue.close()) } catch {}
+    try { await observeParkedSettledShutdownStage(report, "browser_slots_close", () => closeSlots?.()) } catch {}
+    try { await observeParkedSettledShutdownStage(report, "apply_results_pool_close", () => applyResultsPool?.end()) } catch {}
+    try { await observeParkedSettledShutdownStage(report, "worker_pool_close", () => workerPool.end()) } catch {}
+    try { await observeParkedSettledShutdownStage(report, "nomination_pool_close", () => nominationPool.end()) } catch {}
+    try { await observeParkedSettledShutdownStage(report, "redis_close", () => redis?.closeSharedRedisConnections()) } catch {}
   }
 }
