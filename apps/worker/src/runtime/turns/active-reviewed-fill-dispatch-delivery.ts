@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util"
 import type { PoolClient } from "pg"
 import { activeReviewedFillReclaimKeyPrefix, type TurnJobPayload } from "./lease.js"
 import { readActiveReviewedFillReclaimReceipt } from "./active-reviewed-fill-reclaim-receipt.js"
-import { activeReviewedFillRecoveryOwner, readActiveReviewedFillDispatchLinkForClaim } from "./active-reviewed-fill-dispatch-link.js"
+import { activeReviewedFillRecoveryOwner, isActiveReviewedFillRecoveryOwner, readActiveReviewedFillDispatchLinkForClaim } from "./active-reviewed-fill-dispatch-link.js"
 import { turnDispatchKey } from "./recovery-scanner-common.js"
 
 export type ActiveDeliveryRow = Readonly<{ id: string; aggregateId: string; idempotencyKey: string; payload: unknown;
@@ -19,12 +19,12 @@ export async function hasActiveReviewedFillOrigin(client: PoolClient, sessionId:
   if (session.rows.length !== 1 || typeof userId !== "string" || userId.length === 0) throw new Error("active_reviewed_fill_origin_unavailable")
   await client.query("SELECT set_config('app.user_id',$1,true)", [userId])
   const result = await client.query<{ active: boolean }>(`SELECT (
-    EXISTS (SELECT 1 FROM "agent_outbox" WHERE left("idempotencyKey",length($3))=$3)
+    EXISTS (SELECT 1 FROM "agent_outbox" WHERE left("idempotencyKey",length($3))=$3 AND ($2<>'' OR "aggregateId"=$1))
     OR EXISTS (SELECT 1 FROM "application_tasks" AS app JOIN "application_task_events" AS event
       ON event."taskId"=app."id" AND event."type"='reviewed_fill_submit_generation_captured'
       WHERE ($2='' OR app."fillTurnId"=$2) AND app."sessionId"=$1 AND app."userId"=$4)
     OR EXISTS (SELECT 1 FROM "agent_outbox" AS link WHERE (link."topic"='agent.reviewed-fill.active-dispatch-link.v1'
-      OR left(link."idempotencyKey",length('active-reviewed-fill-dispatch-link:v1:'))='active-reviewed-fill-dispatch-link:v1:')
+      OR left(link."idempotencyKey",length('active-reviewed-fill-dispatch-link:v1:'))='active-reviewed-fill-dispatch-link:v1:') AND link."aggregateId"=$1
       AND (link."payload"->>'dispatchId'=$5 OR link."payload"->>'dispatchKey'=$6))
     ) AS active`, [sessionId, turnId, turnId ? activeReviewedFillReclaimKeyPrefix(turnId) : "active-reviewed-fill-reclaim:v1:", userId, dispatch?.id ?? null, dispatch?.idempotencyKey ?? null])
   if (result.rows.length !== 1 || typeof result.rows[0]?.active !== "boolean") throw new Error("active_reviewed_fill_origin_unavailable")
@@ -44,13 +44,13 @@ export async function classifyActiveReviewedFillDispatch(client: PoolClient, inp
       AND event."type"='reviewed_fill_submit_generation_captured'
       WHERE app."fillTurnId"=$2 AND app."sessionId"=$3 AND app."userId"=$4) AS captured,
     EXISTS (SELECT 1 FROM "agent_outbox" AS link WHERE (link."topic"='agent.reviewed-fill.active-dispatch-link.v1'
-      OR left(link."idempotencyKey",length('active-reviewed-fill-dispatch-link:v1:'))='active-reviewed-fill-dispatch-link:v1:')
+      OR left(link."idempotencyKey",length('active-reviewed-fill-dispatch-link:v1:'))='active-reviewed-fill-dispatch-link:v1:') AND link."aggregateId"=$3
       AND (link."payload"->>'dispatchId'=$5 OR link."payload"->>'dispatchKey'=$6)) AS linked`,
   [activeReviewedFillReclaimKeyPrefix(turn.id), turn.id, turn.sessionId, turn.userId, row.id, row.idempotencyKey])
   const marker = markers.rows[0]
   if (markers.rows.length !== 1 || !marker || typeof marker.reclaim !== "boolean"
     || typeof marker.captured !== "boolean" || typeof marker.linked !== "boolean") return "blocked"
-  const reserved = payload.ownerId.startsWith("active-reviewed-fill-recovery:")
+  const reserved = isActiveReviewedFillRecoveryOwner(payload.ownerId)
   if (!marker.reclaim && !marker.captured && !marker.linked && !reserved) return "ordinary"
   if (!enabled || !marker.reclaim || !marker.captured || !marker.linked || !reserved) return "blocked"
   const basis = await readActiveReviewedFillReclaimReceipt(client, { userId: turn.userId, sessionId: turn.sessionId, turnId: turn.id })

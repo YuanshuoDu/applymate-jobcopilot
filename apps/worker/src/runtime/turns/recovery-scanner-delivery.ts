@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto"
 import { parseTurnJobPayload, type LeasePool, type TurnJobPayload } from "./lease.js"
 import { payloadIdentity, TURN_DLQ_TOPIC } from "./dlq.js"
 import { classifyActiveReviewedFillDispatch, hasActiveReviewedFillOrigin, type ActiveDeliveryTurn } from "./active-reviewed-fill-dispatch-delivery.js"
+import { isActiveReviewedFillRecoveryOwner } from "./active-reviewed-fill-dispatch-link.js"
 import { RUNNABLE_SESSION } from "../session-gate.js"
 import {
   TURN_DISPATCH_LINEAGE_ERROR,
@@ -52,6 +53,7 @@ export async function dispatchPendingTurnOutbox(
     return result.rows
   })
   let dispatched = 0
+  let deferredUncertain: Error | undefined
   for (const row of rows) {
     const payload = parseTurnJobPayload(row.payload)
     if (!payload) {
@@ -63,7 +65,6 @@ export async function dispatchPendingTurnOutbox(
     let queueAddFailed = false
     let queueAddFailure: unknown
     let activePrivate = false
-    let rollbackConfirmed = false
     try {
       const outcome = await withDeliveryTransaction<DispatchOutcome>(pool, async (client) => {
         // Keep the session fence held across queue.add and the publish mark. A
@@ -87,11 +88,11 @@ export async function dispatchPendingTurnOutbox(
         )
         if (!pending.rows[0]) return "skipped"
         const keyTurn = dispatchTurnId(row.idempotencyKey)
-        if (keyTurn && keyTurn !== payload.turnId && (payload.ownerId.startsWith("active-reviewed-fill-recovery:")
+        if (keyTurn && keyTurn !== payload.turnId && (isActiveReviewedFillRecoveryOwner(payload.ownerId)
           || await hasActiveReviewedFillOrigin(client, sessionId, keyTurn, row))) return "skipped"
         const lineageMismatch = (row.aggregateId !== undefined && row.aggregateId !== payload.sessionId) || sessionId !== payload.sessionId
         if (lineageMismatch) {
-          if (payload.ownerId.startsWith("active-reviewed-fill-recovery:") || await hasActiveReviewedFillOrigin(client, sessionId, payload.turnId, row)) return "skipped"
+          if (isActiveReviewedFillRecoveryOwner(payload.ownerId) || await hasActiveReviewedFillOrigin(client, sessionId, payload.turnId, row)) return "skipped"
           await quarantineTurnDispatch(client, row.id)
           return "poisoned"
         }
@@ -107,7 +108,7 @@ export async function dispatchPendingTurnOutbox(
           [payload.turnId, sessionId],
         )
         if (!lineage.rows[0]) {
-          if (payload.ownerId.startsWith("active-reviewed-fill-recovery:") || await hasActiveReviewedFillOrigin(client, sessionId, payload.turnId, row)) return "skipped"
+          if (isActiveReviewedFillRecoveryOwner(payload.ownerId) || await hasActiveReviewedFillOrigin(client, sessionId, payload.turnId, row)) return "skipped"
           await quarantineTurnDispatch(client, row.id)
           return "poisoned"
         }
@@ -134,17 +135,18 @@ export async function dispatchPendingTurnOutbox(
         )
         if (published.rowCount !== 1 || published.rows[0]?.id !== row.id) throw new Error("turn_dispatch_publish_unconfirmed")
         return "published"
-      }, () => { rollbackConfirmed = true })
+      })
       if (outcome === "skipped") continue
       if (outcome === "poisoned") {
         console.error("[turn-dispatch] quarantined outbox row with invalid session/Turn lineage:", row.id)
         continue
       }
     } catch (error: unknown) {
+      if (activePrivate && queueAddStarted) {
+        deferredUncertain ??= new Error("turn_dispatch_delivery_uncertain", { cause: error })
+        continue
+      }
       if (queueAddFailed) {
-        // A queue rejection can still mean Redis accepted the same job ID.
-        if (activePrivate && rollbackConfirmed) continue
-        if (activePrivate) throw new Error("turn_dispatch_delivery_uncertain", { cause: error })
         await markDispatchError(pool, row, "queue_add_failed", false, payload.turnId)
         throw queueAddFailure ?? error
       }
@@ -156,10 +158,11 @@ export async function dispatchPendingTurnOutbox(
     }
     dispatched += 1
   }
+  if (deferredUncertain) throw deferredUncertain
   return dispatched
 }
 
-async function withDeliveryTransaction<T>(pool: LeasePool, work: (client: pg.PoolClient) => Promise<T>, onRollback: () => void): Promise<T> {
+async function withDeliveryTransaction<T>(pool: LeasePool, work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect()
   let begun = false, commitStarted = false, destroy = false
   try {
@@ -176,7 +179,6 @@ async function withDeliveryTransaction<T>(pool: LeasePool, work: (client: pg.Poo
     if (begun) {
       try {
         if ((await client.query("ROLLBACK")).command !== "ROLLBACK") destroy = true
-        else if (!commitStarted) onRollback()
       }
       catch { destroy = true }
     }
@@ -187,21 +189,23 @@ async function withDeliveryTransaction<T>(pool: LeasePool, work: (client: pg.Poo
 async function quarantineMalformedDispatch(pool: LeasePool, row: OutboxRow): Promise<void> {
   const identity = payloadIdentity(row.payload)
   const keyTurn = dispatchTurnId(row.idempotencyKey)
-  const turnId = keyTurn || identity.turnId || ""
   const raw = row.payload && typeof row.payload === "object" && !Array.isArray(row.payload) ? row.payload as Record<string, unknown> : null
-  if ((keyTurn && identity.turnId && identity.turnId !== keyTurn)
-    || (typeof raw?.ownerId === "string" && raw.ownerId.startsWith("active-reviewed-fill-recovery:"))) return
+  if (typeof raw?.ownerId === "string" && isActiveReviewedFillRecoveryOwner(raw.ownerId)) return
+  const rawTurn = typeof raw?.turnId === "string" && raw.turnId.length <= 512 ? raw.turnId : ""
+  const turns = [...new Set([keyTurn, rawTurn].filter(Boolean))]
   await withTransaction(pool, async client => {
     const session = await client.query<{ id: string }>(`SELECT session."id" FROM "agent_sessions" AS session WHERE session."id"=$1 FOR UPDATE`, [row.aggregateId])
-    if (!session.rows[0] || await hasActiveReviewedFillOrigin(client, row.aggregateId, turnId, row)) return
+    if (!session.rows[0]) return
+    for (const turn of turns.length ? turns : [""]) if (await hasActiveReviewedFillOrigin(client, row.aggregateId, turn, row)) return
     const changed = await client.query<{ id: string }>(`UPDATE "agent_outbox" AS dispatch
       SET "attemptCount"="attemptCount"+1,"lastError"='schema_invalid_payload',"publishedAt"=CURRENT_TIMESTAMP
       WHERE dispatch."id"=$1 AND dispatch."aggregateId"=$2 AND dispatch."topic"=$3 AND dispatch."idempotencyKey"=$4
         AND dispatch."attemptCount"=$5 AND dispatch."payload"=$6::jsonb AND dispatch."publishedAt" IS NULL
         AND dispatch."lastError" IS NOT DISTINCT FROM $7 AND NOT EXISTS (SELECT 1 FROM "agent_outbox" AS private_receipt
-          WHERE private_receipt."idempotencyKey" IN ('reviewed-fill-terminal-only:' || $8, 'reviewed-fill-terminal-only-recovery:' || $8))
+          WHERE private_receipt."idempotencyKey" IN ('reviewed-fill-terminal-only:' || $8, 'reviewed-fill-terminal-only-recovery:' || $8,
+            'reviewed-fill-terminal-only:' || $9, 'reviewed-fill-terminal-only-recovery:' || $9))
       RETURNING dispatch."id"`, [row.id, row.aggregateId, TURN_DISPATCH_TOPIC, row.idempotencyKey, row.attemptCount,
-      JSON.stringify(row.payload), row.lastError, turnId])
+      JSON.stringify(row.payload), row.lastError, keyTurn, rawTurn])
     if (changed.rowCount !== 1 || changed.rows[0]?.id !== row.id) return
     await client.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")
       VALUES ($1,$2,$3,$4,$5::jsonb) ON CONFLICT ("idempotencyKey") DO NOTHING`,

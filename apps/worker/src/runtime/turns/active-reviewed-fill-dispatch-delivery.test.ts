@@ -7,6 +7,7 @@ vi.mock("./active-reviewed-fill-reclaim-receipt.js", () => ({ readActiveReviewed
 vi.mock("./active-reviewed-fill-dispatch-link.js", () => ({
   readActiveReviewedFillDispatchLinkForClaim: readers.link,
   activeReviewedFillRecoveryOwner: (id: string) => `active-reviewed-fill-recovery:${id}`,
+  isActiveReviewedFillRecoveryOwner: (id: string) => id.startsWith("active-reviewed-fill-recovery:"),
 }))
 
 const basis = { outboxId: "reclaim", idempotencyKey: "active-reviewed-fill-reclaim:v1:turn:1:execution", receipt: { userId: "user", sessionId: "session", turnId: "turn", priorDispatchAttemptCount: 6 } }
@@ -42,6 +43,17 @@ describe("active reviewed Fill delivery routing", () => {
     const ordinary = { ...payload, ownerId: "ordinary" }
     expect(await classifyActiveReviewedFillDispatch(client({ reclaim: false, captured: false, linked: false }),
       { row: { ...row, payload: ordinary }, payload: ordinary, turn, enabled: false })).toBe("ordinary")
+  })
+  it("scopes link discovery to the locked Session for both delivery and malformed-row checks", async () => {
+    const fake = client({ reclaim: false, captured: false, linked: false })
+    const ordinary = { ...payload, ownerId: "ordinary" }
+    expect(await classifyActiveReviewedFillDispatch(fake, { row: { ...row, payload: ordinary }, payload: ordinary, turn, enabled: true })).toBe("ordinary")
+    const check = vi.mocked(fake.query).mock.calls.find(([sql]) => typeof sql === "string" && sql.includes("AS linked"))
+    expect(check?.[0]).toContain('link."aggregateId"=$3')
+    const malformed = client({ active: false })
+    expect(await hasActiveReviewedFillOrigin(malformed, "session", "turn", row)).toBe(false)
+    const origin = vi.mocked(malformed.query).mock.calls.find(([sql]) => typeof sql === "string" && sql.includes("AS active"))
+    expect(origin?.[0]).toContain('link."aggregateId"=$1')
   })
   it.each([
     [{ reclaim: true, captured: false, linked: false }, "ordinary"],
@@ -87,6 +99,7 @@ describe("active reviewed Fill delivery routing", () => {
     expect(await hasActiveReviewedFillOrigin(fake, "session", "", { id: "dispatch", idempotencyKey: "malformed" })).toBe(false)
     const call = vi.mocked(fake.query).mock.calls.find(([sql]) => typeof sql === "string" && sql.includes("AS active"))
     expect(call?.[0]).toContain(`($2='' OR app."fillTurnId"=$2)`)
+    expect(call?.[0]).toContain(`($2<>'' OR "aggregateId"=$1)`)
     expect(call?.[1]).toEqual(["session", "", "active-reviewed-fill-reclaim:v1:", "user", "dispatch", "malformed"])
   })
   it("can reject a deleted Turn without requiring that Turn to exist", async () => {

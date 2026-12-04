@@ -76,7 +76,7 @@ describe("recovery scanner queue delivery", () => {
     const fake = privateDeliveryFixture("")
     const queue = { add: vi.fn().mockRejectedValueOnce(new Error("unknown queue result")).mockResolvedValueOnce(undefined) }
     vi.mocked(classifyActiveReviewedFillDispatch).mockResolvedValue("private")
-    await expect(dispatchPendingTurnOutbox(fake.pool, queue, 1, { activeReviewedFill: true })).resolves.toBe(0)
+    await expect(dispatchPendingTurnOutbox(fake.pool, queue, 1, { activeReviewedFill: true })).rejects.toThrow("turn_dispatch_delivery_uncertain")
     expect(fake.outbox).toMatchObject({ attemptCount: 8, publishedAt: null, lastError: null })
     expect(fake.calls.some(([sql]) => sql.startsWith('UPDATE "agent_outbox" AS dispatch'))).toBe(false)
     await expect(dispatchPendingTurnOutbox(fake.pool, queue, 1, { activeReviewedFill: true })).resolves.toBe(1)
@@ -182,6 +182,22 @@ describe("recovery scanner queue delivery", () => {
     expect(client.query.mock.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(true)
   })
 
+  it.each([true, false])("checks both malformed Turn coordinates before deciding quarantine: active=%s", async active => {
+    const row = { id: "dispatch-1", aggregateId: "session-1", idempotencyKey: "turn-dispatch:turn-key",
+      payload: { turnId: "turn-payload", ownerId: "ordinary" }, attemptCount: 0, lastError: null, publishedAt: null }
+    const client = { query: vi.fn(async (sql: string) => {
+      if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) return { rows: [row], rowCount: 1 }
+      if (sql.includes('SELECT session."id"')) return { rows: [{ id: row.aggregateId }], rowCount: 1 }
+      if (sql.startsWith('UPDATE "agent_outbox" AS dispatch')) return { rows: [{ id: row.id }], rowCount: 1 }
+      return { rows: [], rowCount: 0 }
+    }), release: vi.fn() }
+    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool
+    vi.mocked(hasActiveReviewedFillOrigin).mockResolvedValueOnce(false).mockResolvedValueOnce(active)
+    await expect(dispatchPendingTurnOutbox(pool, { add: vi.fn() })).resolves.toBe(0)
+    expect(vi.mocked(hasActiveReviewedFillOrigin).mock.calls.map(call => call[2])).toEqual(["turn-key", "turn-payload"])
+    expect(client.query.mock.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(!active)
+  })
+
   it("continues to a separate ordinary row after a blocked private row", async () => {
     const first = { id: "dispatch-a", aggregateId: "session-1", idempotencyKey: "turn-dispatch:turn-a", attemptCount: 1,
       payload: { turnId: "turn-a", sessionId: "session-1", ownerId: "a" }, lastError: null, publishedAt: null }
@@ -200,6 +216,51 @@ describe("recovery scanner queue delivery", () => {
     await expect(dispatchPendingTurnOutbox({ connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool, queue)).resolves.toBe(1)
     expect(queue.add).toHaveBeenCalledOnce()
     expect(queue.add).toHaveBeenCalledWith("turn", second.payload, { jobId: turnJobId("turn-b", 1), attempts: 5 })
+  })
+  it("delivers an unrelated row before surfacing a private enqueue uncertainty", async () => {
+    const first = { id: "dispatch-a", aggregateId: "session-1", idempotencyKey: "turn-dispatch:turn-a", attemptCount: 1,
+      payload: { turnId: "turn-a", sessionId: "session-1", ownerId: "a" }, lastError: null, publishedAt: null }
+    const second = { ...first, id: "dispatch-b", idempotencyKey: "turn-dispatch:turn-b", payload: { ...first.payload, turnId: "turn-b" } }
+    const updates: unknown[] = []
+    const client = { query: vi.fn(async (sql: string, params?: unknown[]) => {
+      if (sql === "COMMIT" || sql === "ROLLBACK") return { rows: [], rowCount: 0, command: sql }
+      if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) return { rows: [first, second], rowCount: 2 }
+      if (sql.includes('SELECT session."id"')) return { rows: [{ id: first.aggregateId }], rowCount: 1 }
+      if (sql.startsWith('SELECT dispatch."id" FROM "agent_outbox"')) return { rows: [{ id: params?.[0] }], rowCount: 1 }
+      if (sql.includes('FROM "agent_turns" AS turn')) return { rows: [{ id: params?.[0], source: "user", executionMode: "canonical_task_graph" }], rowCount: 1 }
+      if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP')) { updates.push(params?.[0]); return { rows: [{ id: params?.[0] }], rowCount: 1 } }
+      return { rows: [], rowCount: 0 }
+    }), release: vi.fn() }
+    const queue = { add: vi.fn().mockRejectedValueOnce(new Error("unknown queue result")).mockResolvedValueOnce(undefined) }
+    vi.mocked(classifyActiveReviewedFillDispatch).mockResolvedValueOnce("private").mockResolvedValueOnce("ordinary")
+    await expect(dispatchPendingTurnOutbox({ connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool, queue, 2,
+      { activeReviewedFill: true })).rejects.toThrow("turn_dispatch_delivery_uncertain")
+    expect(queue.add.mock.calls.map(call => call[2]?.jobId)).toEqual([turnJobId("turn-a", 1), turnJobId("turn-b", 1)])
+    expect(updates).toEqual(["dispatch-b"])
+  })
+  it("delivers an unrelated row before surfacing a private commit uncertainty", async () => {
+    const first = { id: "dispatch-a", aggregateId: "session-1", idempotencyKey: "turn-dispatch:turn-a", attemptCount: 1,
+      payload: { turnId: "turn-a", sessionId: "session-1", ownerId: "a" }, lastError: null, publishedAt: null }
+    const second = { ...first, id: "dispatch-b", idempotencyKey: "turn-dispatch:turn-b", payload: { ...first.payload, turnId: "turn-b" } }
+    const updates: unknown[] = []
+    let commits = 0
+    const client = { query: vi.fn(async (sql: string, params?: unknown[]) => {
+      if (sql === "COMMIT") return { rows: [], rowCount: 0, command: ++commits === 2 ? "ROLLBACK" : "COMMIT" }
+      if (sql === "ROLLBACK") return { rows: [], rowCount: 0, command: "ROLLBACK" }
+      if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) return { rows: [first, second], rowCount: 2 }
+      if (sql.includes('SELECT session."id"')) return { rows: [{ id: first.aggregateId }], rowCount: 1 }
+      if (sql.startsWith('SELECT dispatch."id" FROM "agent_outbox"')) return { rows: [{ id: params?.[0] }], rowCount: 1 }
+      if (sql.includes('FROM "agent_turns" AS turn')) return { rows: [{ id: params?.[0], source: "user", executionMode: "canonical_task_graph" }], rowCount: 1 }
+      if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP')) { updates.push(params?.[0]); return { rows: [{ id: params?.[0] }], rowCount: 1 } }
+      return { rows: [], rowCount: 0 }
+    }), release: vi.fn() }
+    const queue = { add: vi.fn().mockResolvedValue(undefined) }
+    vi.mocked(classifyActiveReviewedFillDispatch).mockResolvedValueOnce("private").mockResolvedValueOnce("ordinary")
+    await expect(dispatchPendingTurnOutbox({ connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool, queue, 2,
+      { activeReviewedFill: true })).rejects.toThrow("turn_dispatch_delivery_uncertain")
+    expect(queue.add.mock.calls.map(call => call[2]?.jobId)).toEqual([turnJobId("turn-a", 1), turnJobId("turn-b", 1)])
+    expect(updates).toEqual(["dispatch-a", "dispatch-b"])
+    expect(client.release).toHaveBeenCalledWith(true)
   })
   it("enqueues a validated row under its generation ID before marking it published", async () => {
     const calls: Array<[string, unknown[]?]> = []
