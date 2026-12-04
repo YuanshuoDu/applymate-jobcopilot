@@ -30,14 +30,14 @@ export async function readPreAgendaModelFailure(client: Client, owner: Execution
   const events = await client.query<Row>(`SELECT event."id", event."type", event."actor", event."taskId", event."itemId", event."sequence",
       event."correlationId", event."causationId", event."idempotencyKey", event."payload"
     FROM "agent_events" AS event WHERE event."sessionId" = $1 AND event."turnId" = $2
-      AND event."type" IN ('model.started', 'model.failed', 'model.completed')
+      AND event."type" IN ('model.started', 'model.failed', 'model.completed', 'model.usage')
       AND (event."correlationId" = $3 OR event."payload"->>'stepId' = $3 OR event."payload"->'payload'->>'stepId' = $3
         OR event."idempotencyKey" = ANY($4::text[]) OR (event."type" = 'model.started' AND event."causationId" = $5)
         OR event."causationId" IN (SELECT candidate."id" FROM "agent_events" AS candidate
           WHERE candidate."sessionId" = $1 AND candidate."turnId" = $2 AND candidate."type" = 'model.started'
             AND (candidate."correlationId" = $3 OR candidate."idempotencyKey" = 'turn:' || $2 || ':event:model-started:' || $3 OR candidate."causationId" = $5)))
     ORDER BY event."sequence" LIMIT 3`,
-  [owner.sessionId, owner.turnId, stepId, ["started", "failed", "completed"].map(kind => `turn:${owner.turnId}:event:model-${kind}:${stepId}`), agendaEventId])
+  [owner.sessionId, owner.turnId, stepId, ["started", "failed", "completed", "usage"].map(kind => `turn:${owner.turnId}:event:model-${kind}:${stepId}`), agendaEventId])
   if (events.rows.length !== 2) return false
   const [start, failure] = events.rows, startPayload = object(start!.payload), failedPayload = object(failure!.payload)
   const profile = object(result.rows[0]!.modelProfileSnapshot), startSequence = sequence(start!.sequence), failureSequence = sequence(failure!.sequence)

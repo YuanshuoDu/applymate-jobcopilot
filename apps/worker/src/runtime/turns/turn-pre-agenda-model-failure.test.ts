@@ -37,6 +37,7 @@ describe("pre-agenda model failure proof", () => {
     [start, { ...failure, taskId: "foreign" }], [start, { ...failure, sequence: "9" }],
     [start, { ...failure, payload: { ...failure.payload, errorCode: "raw details!" } }],
     [start, { ...failure, type: "model.completed" }],
+    [start, failure, { ...failure, id: "usage", type: "model.usage" }],
   ])("rejects missing, ambiguous or mismatched effects", async (...events) => {
     await expect(readPreAgendaModelFailure(fixture(events).client, owner, step.id, "agenda")).resolves.toBe(false)
   })
