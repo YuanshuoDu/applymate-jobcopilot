@@ -1,8 +1,13 @@
-import type { ApplicationSubmitProvider } from "./application-submit-tool.js"
+import type { ApplicationSubmitProvider, ApplicationSubmitProviderResult } from "./application-submit-tool.js"
 import type { HarnessResult } from "../../harness/agent-harness.js"
 import type { SubmissionRequestIntent } from "../../flows/submission-intent.js"
 
 export type BrowserSubmitRunner = (beforeSubmit: (intent?: SubmissionRequestIntent) => Promise<boolean>) => Promise<HarnessResult>
+export type BrowserReviewedSubmitRunner = (reviewedCoverLetter: string, beforeSubmit: (intent?: SubmissionRequestIntent) => Promise<boolean>) => Promise<HarnessResult>
+type ReviewedBrowserProviderInput = Readonly<{
+  reviewedCoverLetter: string
+  beforeSubmit: (intent?: SubmissionRequestIntent) => Promise<boolean>
+}>
 
 export class BrowserApplicationSubmitError extends Error {
   readonly provider = "browser"
@@ -29,6 +34,19 @@ export function createBrowserApplicationSubmitProvider(input: {
 }): ApplicationSubmitProvider {
   return async ({ beforeSubmit }) => {
     const result = await input.run(beforeSubmit)
+    if (result.status !== "submitted") throw new BrowserApplicationSubmitError(result)
+    return { confirmationId: input.confirmationId, postSubmitUrl: input.postSubmitUrl() }
+  }
+}
+
+/** Supplies private approved text only to the Greenhouse reviewed-field runner. */
+export function createReviewedBrowserApplicationSubmitProvider(input: {
+  readonly run: BrowserReviewedSubmitRunner
+  readonly confirmationId: string
+  readonly postSubmitUrl: () => string
+}): (request: ReviewedBrowserProviderInput) => Promise<ApplicationSubmitProviderResult> {
+  return async ({ reviewedCoverLetter, beforeSubmit }) => {
+    const result = await input.run(reviewedCoverLetter, beforeSubmit)
     if (result.status !== "submitted") throw new BrowserApplicationSubmitError(result)
     return { confirmationId: input.confirmationId, postSubmitUrl: input.postSubmitUrl() }
   }

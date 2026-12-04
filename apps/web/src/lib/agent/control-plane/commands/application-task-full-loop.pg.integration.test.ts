@@ -1,12 +1,14 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
 import { spawn, type ChildProcess } from "node:child_process"
 import { connect as connectSocket } from "node:net"
 import { createServer, type Server } from "node:http"
-import { access, chmod, unlink } from "node:fs/promises"
+import { EventEmitter } from "node:events"
+import { access, chmod, readFile, unlink } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
+import { pathToFileURL } from "node:url"
 
 import { Prisma, PrismaClient } from "@prisma/client"
 import { hashApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol"
@@ -182,12 +184,178 @@ const redisUrl = serviceUrl(process.env.AGENT_TURN_REDIS_TEST_URL, "redis")
 const enabled = databaseUrl !== null && redisUrl !== null
 const describeWithServices = enabled ? describe : describe.skip
 
+describe("reviewed submit Stop fixture barrier", () => {
+  type Result = { rowCount?: number; command?: string }
+  const scope = { applicationTaskId: "task", approvalId: "approval", constraintHash: "a".repeat(64),
+    fillTurnId: "turn", jobId: "job", sessionId: "session", userId: "owner", workerTaskId: "worker" }
+  const values = [scope.applicationTaskId, scope.userId, scope.jobId, scope.sessionId, scope.fillTurnId,
+    "execution", scope.workerTaskId, scope.approvalId, scope.constraintHash]
+  function deferred<T>() {
+    let resolve!: (value: T) => void
+    let reject!: (error: Error) => void
+    const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail })
+    return { promise, resolve, reject }
+  }
+  async function setup(query: (sql: string, values?: unknown[]) => Promise<Result>) {
+    const source = await readFile(resolve(process.cwd(), "../worker/src/db/application-task-state.ts"), "utf8")
+    const sql = source.match(/export async function markSubmissionRequestStarted[\s\S]*?client\.query\(\s*`([\s\S]*?)`,\s*\[scope\.applicationTaskId/)
+    if (!sql) throw new Error("fixture_marker_sql_missing")
+    const moduleUrl = pathToFileURL(resolve(process.cwd(), "../worker/src/queue/application-task-full-loop.reviewed-handoff.fixture.mjs")).href
+    const { installReviewedSubmitStopBarrier } = await import(/* @vite-ignore */ moduleUrl) as {
+      installReviewedSubmitStopBarrier: (pool: unknown, options: { userId: string; say: (line: string) => void; input: EventEmitter }) => { close(): void }
+    }
+    const input = new EventEmitter(), say = vi.fn()
+    const client = { query: vi.fn(query), release: vi.fn() }
+    const pool = { connect: vi.fn((callback?: (error: null, value: typeof client) => void) => {
+      if (callback) { callback(null, client); return undefined }
+      return Promise.resolve(client)
+    }) }
+    const barrier = installReviewedSubmitStopBarrier(pool, { userId: scope.userId, say, input })
+    const arm = (value: unknown = scope) => input.emit("data", `arm-reviewed-submit-stop ${JSON.stringify(value)}\n`)
+    return { input, say, client, pool, barrier, arm, sql: sql[1]! }
+  }
+  const normal = async (sql: string): Promise<Result> => sql === "COMMIT" ? { command: "COMMIT" } : { rowCount: 1 }
+
+  it("holds only after the actual matching marker and confirmed COMMIT, then releases once", async () => {
+    const pending = deferred<Result>()
+    const h = await setup(sql => sql === "COMMIT" ? pending.promise : normal(sql))
+    try {
+      h.arm()
+      const client = (await h.pool.connect())!
+      await client.query("BEGIN")
+      await client.query(h.sql, values)
+      const commit = client.query("COMMIT")
+      let completed = false
+      void commit.then(() => { completed = true })
+      expect(h.say).not.toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_MARKER_COMMITTED")
+      pending.resolve({ command: "COMMIT" })
+      await vi.waitFor(() => expect(h.say).toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_MARKER_COMMITTED"))
+      expect(completed).toBe(false)
+      h.input.emit("data", "release-reviewed-submit-stop\n")
+      await expect(commit).resolves.toEqual({ command: "COMMIT" })
+      expect(h.say).toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_RELEASED")
+      h.input.emit("data", "release-reviewed-submit-stop\n")
+      expect(h.say).toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_INVALID")
+    } finally { h.barrier.close() }
+  })
+
+  it.each([0, 1, 2, 3, 4, 6, 7, 8])("does not hold a marker with different scope field %i", async index => {
+    const h = await setup(normal)
+    try {
+      h.arm()
+      const client = (await h.pool.connect())!
+      await client.query("BEGIN")
+      const changed = [...values]; changed[index] = "different"
+      await client.query(h.sql, changed)
+      await expect(client.query("COMMIT")).resolves.toEqual({ command: "COMMIT" })
+      expect(h.say).not.toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_MARKER_COMMITTED")
+    } finally { h.barrier.close() }
+  })
+
+  it.each(["ordinary", "zero-row", "rollback"])("does not hold %s transactions", async kind => {
+    const h = await setup(sql => sql.includes("WITH started AS") && kind === "zero-row" ? Promise.resolve({ rowCount: 0 }) : normal(sql))
+    try {
+      h.arm()
+      const client = (await h.pool.connect())!
+      await client.query("BEGIN")
+      await client.query(kind === "ordinary" ? "SELECT 1" : h.sql, values)
+      if (kind === "rollback") await client.query("ROLLBACK")
+      await expect(client.query("COMMIT")).resolves.toEqual({ command: "COMMIT" })
+      expect(h.say).not.toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_MARKER_COMMITTED")
+    } finally { h.barrier.close() }
+  })
+
+  it.each(["rollback-tag", "commit-error"])("does not release on %s", async kind => {
+    const h = await setup(sql => sql === "COMMIT"
+      ? kind === "rollback-tag" ? Promise.resolve({ command: "ROLLBACK" }) : Promise.reject(new Error("commit_failed"))
+      : normal(sql))
+    try {
+      h.arm(); const client = (await h.pool.connect())!
+      await client.query("BEGIN"); await client.query(h.sql, values)
+      await expect(client.query("COMMIT")).rejects.toThrow()
+      expect(h.say).not.toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_MARKER_COMMITTED")
+    } finally { h.barrier.close() }
+  })
+
+  it("rejects duplicate arms and forwards callback-style connects without wrapping", async () => {
+    const h = await setup(normal)
+    try {
+      h.arm(); h.arm()
+      expect(h.say).toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_INVALID")
+      const callback = vi.fn()
+      expect(h.pool.connect(callback)).toBeUndefined()
+      expect(callback).toHaveBeenCalledWith(null, h.client)
+    } finally { h.barrier.close() }
+  })
+
+  it.each(["marker", "commit"])("fails closed when closed during a pending %s", async stage => {
+    const pending = deferred<Result>()
+    const h = await setup(sql => stage === "marker" && sql !== "BEGIN" || stage === "commit" && sql === "COMMIT"
+      ? pending.promise : normal(sql))
+    h.arm(); const client = (await h.pool.connect())!
+    await client.query("BEGIN")
+    const marker = client.query(h.sql, values)
+    if (stage === "marker") {
+      const rejection = expect(marker).rejects.toThrow()
+      h.barrier.close(); pending.resolve({ rowCount: 1 }); await rejection
+    } else {
+      await marker
+      const rejection = expect(client.query("COMMIT")).rejects.toThrow()
+      h.barrier.close(); pending.resolve({ command: "COMMIT" }); await rejection
+    }
+    expect(h.say).not.toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_MARKER_COMMITTED")
+  })
+
+  it("rejects an exact marker on a new connection after close", async () => {
+    const h = await setup(normal)
+    h.arm(); h.barrier.close()
+    const client = (await h.pool.connect())!
+    await client.query("BEGIN")
+    await expect(client.query(h.sql, values)).rejects.toThrow("reviewed_submit_stop_barrier_closed")
+    expect(h.client.query).not.toHaveBeenCalledWith(h.sql, values)
+  })
+
+  it.each(["close", "end"])("rejects a held commit on %s and cannot release it later", async signal => {
+    const h = await setup(normal)
+    h.arm(); const client = (await h.pool.connect())!
+    await client.query("BEGIN"); await client.query(h.sql, values)
+    const commit = client.query("COMMIT")
+    const rejection = expect(commit).rejects.toThrow("reviewed_submit_stop_barrier_closed")
+    await vi.waitFor(() => expect(h.say).toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_MARKER_COMMITTED"))
+    if (signal === "end") h.input.emit("end")
+    else h.barrier.close()
+    await rejection
+    h.input.emit("data", "release-reviewed-submit-stop\n")
+    expect(h.say).not.toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_RELEASED")
+  })
+
+  it("fails closed when the held marker times out", async () => {
+    vi.useFakeTimers()
+    const h = await setup(normal)
+    try {
+      h.arm(); const client = (await h.pool.connect())!
+      await client.query("BEGIN"); await client.query(h.sql, values)
+      const commit = client.query("COMMIT")
+      const rejection = expect(commit).rejects.toThrow("reviewed_submit_stop_barrier_timeout")
+      await Promise.resolve()
+      expect(h.say).toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_MARKER_COMMITTED")
+      await vi.advanceTimersByTimeAsync(20_000)
+      await rejection
+      expect(h.say).toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_TIMEOUT")
+      h.input.emit("data", "release-reviewed-submit-stop\n")
+      expect(h.say).not.toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_RELEASED")
+    } finally { h.barrier.close(); vi.useRealTimers() }
+  })
+})
+
 type Child = ChildProcess & { readonly lines: string[]; readonly errors: string[] }
 type FixtureStats = {
   submitCount: number
   reviewedGetCount: number
   reviewedMaterialExactCount: number
   reviewedSubmitCount: number
+  reviewedNativeSubmitCount: number
+  reviewedNativeExactCount: number
   blocked: string[]
   requests: string[]
   browserTrace: string[]
@@ -271,7 +439,7 @@ async function assertEgressBlocked(): Promise<void> {
   }
 }
 
-function spawnFixture(mode: "site" | "worker" | "reviewed-worker", reviewedUserId?: string): Child {
+function spawnFixture(mode: "site" | "worker" | "reviewed-worker" | "reviewed-stop-worker", reviewedUserId?: string): Child {
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode], {
     cwd: workerCwd,
     env: {
@@ -283,11 +451,11 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-worker", reviewedUserI
       CLOAK_PROXY_URL: "http://127.0.0.1:9443", APPLICATION_TASK_FULL_LOOP_SOCKET_PATH: socketPath,
       APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH: reviewedBridgeSocket,
       AGENT_WEB_URL: "", WEB_APP_URL: "", APPLYMATE_WEB_URL: "",
-      AGENT_WORKER_SECRET: mode === "reviewed-worker" ? reviewedBridgeSecret : "",
+      AGENT_WORKER_SECRET: mode === "reviewed-worker" || mode === "reviewed-stop-worker" ? reviewedBridgeSecret : "",
       APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST: mode === "worker" ? "true" : "false",
       BULLMQ_STALLED_INTERVAL_MS: "30000",
       ...(mode === "worker" ? { APPLICATION_TASK_FULL_LOOP_USER_ID: ids.user } : {}),
-      ...(mode === "reviewed-worker" ? { APPLICATION_TASK_FULL_LOOP_USER_ID: reviewedUserId } : {}),
+      ...(mode === "reviewed-worker" || mode === "reviewed-stop-worker" ? { APPLICATION_TASK_FULL_LOOP_USER_ID: reviewedUserId } : {}),
     },
     stdio: ["pipe", "pipe", "pipe"],
   }) as Child
@@ -639,7 +807,7 @@ async function seedReviewedCandidate() {
   return { userId, resumeId }
 }
 
-async function startReviewedSource(label: "positive" | "denied"): Promise<ReviewedScenario> {
+async function startReviewedSource(label: "positive" | "denied" | "submit" | "stop"): Promise<ReviewedScenario> {
   const { userId, resumeId } = await seedReviewedCandidate()
   if (!reviewedBridge) {
     await stopFixture(worker)
@@ -655,7 +823,8 @@ async function startReviewedSource(label: "positive" | "denied"): Promise<Review
   const scope = { userId, jobId: `full-loop-reviewed-job-${runId}-${label}`, sessionId: `full-loop-reviewed-session-${runId}-${label}` }
   reviewedScopes.push(scope)
   await testDb.job.create({ data: { id: scope.jobId, userId, company: "ApplyMate Synthetic Fixture Employer", role: "Software Engineer",
-    location: "Dublin", url: reviewedDestination, description: "Synthetic selected-job description for isolated reviewed form-fill testing.",
+    location: "Dublin", url: label === "submit" || label === "stop" ? "https://boards.greenhouse.io/example-reviewed-submit/jobs/1" : reviewedDestination,
+    description: "Synthetic selected-job description for isolated reviewed form-fill testing.",
     keywords: "TypeScript", score: 92, workflowState: "ready_to_apply", status: "saved" } })
   await testDb.agentSession.create({ data: { id: scope.sessionId, userId, goal: "Review a synthetic job application", status: "running", source: "application_full_loop" } })
   const token = await signedBearer(userId)
@@ -1784,6 +1953,287 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       reviewedTargetScope = null
       if (await turnQueue.isPaused()) await turnQueue.resume()
       reviewedQueuePaused = false
+    }
+  }, 300_000)
+
+  it("submits the exact reviewed materials only after a separate approval to the isolated multipart receiver", async () => {
+    const scenario = await startReviewedSource("submit"), proof = await readReviewedSourceProof(scenario)
+    const { userId, sessionId, jobId, sourceTurnId, resumeId } = scenario
+    const { applicationTaskId, reviewTurnId, approve } = await issueReviewedWait(scenario, "submit")
+    const before = await requestFixtureStats()
+    const reviewDecision = await approve("submit")
+    expect(reviewDecision.status).toBe(202)
+    const accepted = await jsonResponse(reviewDecision)
+    expect(accepted.status === "approved" && accepted.turnId === reviewTurnId && accepted.disposition === "resolved").toBe(true)
+    const fill = await pollReviewed("reviewed_submit_fill_timeout", async () => {
+      const task = await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } })
+      if (task.status === "failed") throw new Error("reviewed_submit_fill_failed")
+      return task.status === "waiting_for_authorization" && task.checkpoint === "form_filled" ? task : null
+    }, 150_000)
+    const fillTurnId = fill.fillTurnId
+    if (!fillTurnId) throw new Error("reviewed_submit_fill_turn_missing")
+    expect(fill.userId === userId && fill.sessionId === sessionId && fill.jobId === jobId && fill.resumeId === resumeId
+      && fill.fillTurnUserId === userId && fill.fillTurnSessionId === sessionId).toBe(true)
+    const browserProofs = await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
+      type: "reviewed_application_fill_browser_started", actor: "worker" }, select: { data: true } })
+    expect(browserProofs).toHaveLength(1)
+    const binding = parseReviewedApplicationFillBrowserStartEvent(browserProofs[0]?.data)
+    expect(Boolean(binding && binding.userId === userId && binding.sessionId === sessionId && binding.jobId === jobId
+      && binding.applicationTaskId === applicationTaskId && binding.fillTurnId === fillTurnId
+      && canonicalJson(binding.proof) === canonicalJson(proof))).toBe(true)
+    if (!binding) throw new Error("reviewed_submit_binding_missing")
+    const approvals = await testDb.agentApproval.findMany({ where: { userId, sessionId, taskId: applicationTaskId,
+      turnId: fillTurnId, type: "submit_application" } })
+    expect(approvals).toHaveLength(1)
+    const submit = approvals[0]!
+    expect(submit.status === "pending" && submit.consumedAt === null && submit.decidedAt === null && submit.jobId === jobId).toBe(true)
+    expect(await testDb.agentItem.count({ where: { id: `agent-wait:approval:${submit.id}`, sessionId, turnId: fillTurnId,
+      type: "approval_request", status: "started" } })).toBe(1)
+    const material = await bindReviewedApplicationSubmissionMaterial(submit.payload, binding.proof)
+    const commitment = await hashReviewedApplicationMaterialProof(proof)
+    const manifest = await testDb.agentArtifact.findUniqueOrThrow({ where: { id: `application:${applicationTaskId}` } })
+    expect(Boolean(material && commitment && material.reviewedCoverLetterHash === commitment
+      && submit.materialHash === await hashApplicationSubmissionMaterial(material)
+      && isApplicationSubmissionManifest(manifest.content)
+      && canonicalJson(manifest.content) === canonicalJson({ schemaVersion: "agent-harness.application-submission.v2", ...material, answersHash: submit.answersHash })
+      && manifest.hash === `sha256:${submit.resourceHash}`)).toBe(true)
+    expect((await requestFixtureStats()).reviewedNativeSubmitCount).toBe(before.reviewedNativeSubmitCount)
+    await assertNoReviewedSubmit(sessionId, applicationTaskId, userId, jobId)
+
+    const token = await signedBearer(userId)
+    const { GET: getApproval } = await import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route")
+    const receiptResponse = await getApproval(apiRequest(`/api/agent/sessions/${sessionId}/approvals/${submit.id}`, token, "GET"), {
+      params: Promise.resolve({ id: sessionId, approvalId: submit.id }),
+    })
+    expect(receiptResponse.status).toBe(200)
+    const receiptNonce = jsonString(await jsonResponse(receiptResponse), "receiptNonce")
+    if (!receiptNonce) throw new Error("reviewed_submit_receipt_missing")
+    const { POST: approvalAction } = await import("@/app/api/agent/sessions/[id]/actions/route")
+    const actionPath = `/api/agent/sessions/${sessionId}/actions`
+    const action = { type: "approval_response", approvalId: submit.id, decision: "approved", receiptNonce }
+    const decide = () => approvalAction(apiRequest(actionPath, token, "POST", action), { params: Promise.resolve({ id: sessionId }) })
+    expect((await decide()).status).toBe(200)
+    const completed = await pollReviewed("reviewed_native_submit_timeout", async () => {
+      const attempt = await testDb.submissionAttempt.findUnique({ where: { receiptId: submit.id } })
+      if (attempt?.state === "failed") throw new Error("reviewed_native_submit_failed")
+      return attempt?.state === "submitted" && attempt.userId === userId && attempt.jobId === jobId ? attempt : null
+    }, 150_000)
+    expect(completed.responseRef !== null).toBe(true)
+    const outboxes = await testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" } })
+    expect(outboxes).toHaveLength(1)
+    const payload = jsonRecord(outboxes[0]!.payload)
+    const workerTaskId = jsonString(payload, "workerTaskId")
+    if (!payload || !workerTaskId) throw new Error("reviewed_submit_worker_task_missing")
+    expect(payload.applicationTaskId === applicationTaskId && payload.userId === userId && payload.jobId === jobId
+      && payload.sessionId === sessionId && payload.fillTurnId === fillTurnId && payload.receiptId === submit.id).toBe(true)
+    const terminals = await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId,
+      workerTaskId, approvalId: submit.id, constraintHash: payload.constraintHash })
+    expect(jsonRecord(terminals[0]?.data)?.terminalState).toBe("completed")
+    expect((await testDb.agentApproval.findUniqueOrThrow({ where: { id: submit.id } })).status).toBe("consumed")
+    expect(await testDb.applicationTask.count({ where: { id: applicationTaskId, userId, sessionId, jobId, fillTurnId,
+      status: "submitted", checkpoint: "submission_verified" } })).toBe(1)
+    const observed = await requestFixtureStats()
+    expect(observed.reviewedNativeSubmitCount - before.reviewedNativeSubmitCount).toBe(1)
+    expect(observed.reviewedNativeExactCount - before.reviewedNativeExactCount).toBe(1)
+    const replay = await decide()
+    expect(replay.status).toBe(200)
+    expect((await jsonResponse(replay)).duplicate).toBe(true)
+    await delay(1_000)
+    expect((await requestFixtureStats()).reviewedNativeSubmitCount - before.reviewedNativeSubmitCount).toBe(1)
+    const replayJobs = (await submitQueueJobs()).filter(job => jsonString(job.data, "applicationTaskId") === applicationTaskId)
+    expect(replayJobs.length === 1 && replayJobs[0]?.id === workerTaskId).toBe(true)
+    expect(await replayJobs[0]!.getState()).toBe("completed")
+    expect(await testDb.submissionAttempt.count({ where: { receiptId: submit.id, userId, jobId } })).toBe(1)
+    expect(await testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" } })).toBe(1)
+    expect(sourceTurnId === proof.sourceTurnId).toBe(true)
+  }, 300_000)
+
+  it("stops the exact reviewed submission after its committed start marker and before native release", async () => {
+    const scenario = await startReviewedSource("stop").catch(() => { throw new Error("reviewed_stop_source_unavailable") })
+    const proof = await readReviewedSourceProof(scenario).catch(() => { throw new Error("reviewed_stop_source_proof_invalid") })
+    const { userId, sessionId, jobId } = scenario
+    const { applicationTaskId, reviewTurnId, approve } = await issueReviewedWait(scenario, "stop").catch(() => { throw new Error("reviewed_stop_review_wait_invalid") })
+    const before = await requestFixtureStats()
+    expect((await approve("stop")).status).toBe(202)
+    const fill = await pollReviewed("reviewed_stop_fill_timeout", async () => {
+      const task = await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } })
+      if (task.status === "failed") throw new Error("reviewed_stop_fill_failed")
+      return task.status === "waiting_for_authorization" && task.checkpoint === "form_filled" ? task : null
+    }, 150_000)
+    const fillTurnId = fill.fillTurnId
+    if (!fillTurnId || !turnQueue || !applyQueue || !worker) throw new Error("reviewed_stop_fixture_scope_missing")
+    expect(fill.userId === userId && fill.sessionId === sessionId && fill.jobId === jobId
+      && fill.fillTurnUserId === userId && fill.fillTurnSessionId === sessionId).toBe(true)
+    const browserProofs = await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
+      type: "reviewed_application_fill_browser_started", actor: "worker" }, select: { data: true } })
+    const binding = parseReviewedApplicationFillBrowserStartEvent(browserProofs[0]?.data)
+    expect(browserProofs.length === 1 && Boolean(binding && binding.userId === userId && binding.sessionId === sessionId
+      && binding.applicationTaskId === applicationTaskId && binding.fillTurnId === fillTurnId && binding.jobId === jobId
+      && canonicalJson(binding.proof) === canonicalJson(proof))).toBe(true)
+    await pollReviewed("reviewed_stop_wait_not_parked", async () => {
+      const turn = await testDb.agentTurn.findFirst({ where: { id: fillTurnId, userId, sessionId },
+        select: { status: true, leaseOwnerId: true, leaseExpiresAt: true } })
+      return turn?.status === "waiting_for_approval" && turn.leaseOwnerId === null && turn.leaseExpiresAt === null ? true : null
+    })
+    const approvals = await testDb.agentApproval.findMany({ where: { userId, sessionId, taskId: applicationTaskId,
+      turnId: fillTurnId, jobId, type: "submit_application" } })
+    expect(approvals.length === 1 && approvals[0]?.status === "pending" && approvals[0]?.consumedAt === null).toBe(true)
+    const submit = approvals[0]!
+    expect(await testDb.submissionAttempt.count({ where: { userId, jobId } })).toBe(0)
+    expect(await testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" } })).toBe(0)
+    expect((await submitQueueJobs()).filter(job => jsonString(job.data, "applicationTaskId") === applicationTaskId).length).toBe(0)
+    expect((await requestFixtureStats()).reviewedNativeSubmitCount - before.reviewedNativeSubmitCount).toBe(0)
+    let stopWorker: Child | undefined
+    let turnPaused = false, applyPaused = false
+    let failed = false
+    try {
+      await turnQueue.pause(); turnPaused = true
+      await applyQueue.pause(); applyPaused = true
+      const previous = worker
+      await stopFixture(previous)
+      if (previous.exitCode !== 0) throw new Error("reviewed_stop_previous_worker_join_unconfirmed")
+      worker = undefined
+      stopWorker = spawnFixture("reviewed-stop-worker", userId); worker = stopWorker
+      await waitLine(stopWorker, "WORKER_READY", 90_000)
+      const token = await signedBearer(userId)
+      const { GET: getApproval } = await import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route")
+      const receiptResponse = await getApproval(apiRequest(`/api/agent/sessions/${sessionId}/approvals/${submit.id}`, token, "GET"), {
+        params: Promise.resolve({ id: sessionId, approvalId: submit.id }),
+      })
+      expect(receiptResponse.status).toBe(200)
+      const receiptNonce = jsonString(await jsonResponse(receiptResponse), "receiptNonce")
+      if (!receiptNonce) throw new Error("reviewed_stop_receipt_missing")
+      const { POST: approvalAction } = await import("@/app/api/agent/sessions/[id]/actions/route")
+      const actionPath = `/api/agent/sessions/${sessionId}/actions`
+      const action = { type: "approval_response", approvalId: submit.id, decision: "approved", receiptNonce }
+      const decide = () => approvalAction(apiRequest(actionPath, token, "POST", action), { params: Promise.resolve({ id: sessionId }) })
+      expect((await decide()).status).toBe(200)
+      const outboxes = await testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" } })
+      expect(outboxes.length).toBe(1)
+      const payload = jsonRecord(outboxes[0]!.payload)
+      const workerTaskId = jsonString(payload, "workerTaskId"), constraintHash = jsonString(payload, "constraintHash")
+      if (!payload || !workerTaskId || !constraintHash) throw new Error("reviewed_stop_submit_identity_missing")
+      expect(payload.applicationTaskId === applicationTaskId && payload.userId === userId && payload.jobId === jobId
+        && payload.sessionId === sessionId && payload.fillTurnId === fillTurnId && payload.receiptId === submit.id).toBe(true)
+      const turn = await pollReviewed("reviewed_stop_wakeup_not_queued", async () => {
+        const current = await testDb.agentTurn.findFirst({ where: { id: fillTurnId, userId, sessionId },
+          select: { status: true, revision: true, leaseOwnerId: true, leaseExpiresAt: true } })
+        return current?.status === "queued" && current.leaseOwnerId === null && current.leaseExpiresAt === null ? current : null
+      })
+      if (!stopWorker.stdin) throw new Error("reviewed_stop_control_unavailable")
+      const scope = { userId, sessionId, fillTurnId, applicationTaskId, jobId, approvalId: submit.id, workerTaskId, constraintHash }
+      stopWorker.stdin.write(`arm-reviewed-submit-stop ${JSON.stringify(scope)}\n`)
+      await waitLine(stopWorker, "REVIEWED_SUBMIT_STOP_ARMED")
+      await applyQueue.resume(); applyPaused = false
+      await waitLine(stopWorker, "REVIEWED_SUBMIT_STOP_MARKER_COMMITTED", 120_000)
+      const starts = await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
+        type: "submission_execution_started", actor: "worker" }, select: { data: true } })
+      const start = jsonRecord(starts[0]?.data)
+      const executionId = jsonString(start, "executionId")
+      expect(starts.length === 1 && Boolean(executionId) && start?.applicationTaskId === applicationTaskId
+        && start?.userId === userId && start?.sessionId === sessionId && start?.fillTurnId === fillTurnId
+        && start?.jobId === jobId && start?.workerTaskId === workerTaskId && start?.approvalId === submit.id
+        && start?.constraintHash === constraintHash).toBe(true)
+      const currentTurn = await testDb.agentTurn.findFirst({ where: { id: fillTurnId, userId, sessionId }, select: { status: true, revision: true } })
+      expect(currentTurn?.status === "queued" && currentTurn.revision === turn.revision).toBe(true)
+      const { POST: interrupt } = await import("@/app/api/agent/sessions/[id]/turns/[turnId]/interrupt/route")
+      const stopCommandId = `reviewed-stop-${runId}`
+      const stopResponse = await interrupt(apiRequest(`/api/agent/sessions/${sessionId}/turns/${fillTurnId}/interrupt`, token, "POST", {
+        clientMessageId: stopCommandId, expectedRevision: turn.revision,
+      }), { params: Promise.resolve({ id: sessionId, turnId: fillTurnId }) })
+      expect(stopResponse.status).toBe(202)
+      const stopResult = await jsonResponse(stopResponse)
+      const stopInputId = jsonString(stopResult, "inputId")
+      if (!stopInputId) throw new Error("reviewed_stop_input_missing")
+      expect(stopResult.disposition === "interrupted" && stopResult.turnId === fillTurnId).toBe(true)
+      const eventKey = `agent-command:${stopCommandId}`
+      const [stoppedTurn, stopInputs, stopEvents] = await Promise.all([
+        testDb.agentTurn.findFirst({ where: { id: fillTurnId, userId, sessionId }, select: { status: true } }),
+        testDb.agentInput.findMany({ where: { id: stopInputId, userId, sessionId, targetTurnId: fillTurnId,
+          clientMessageId: stopCommandId, delivery: "steer" }, take: 2 }),
+        testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId,
+          idempotencyKey: { in: [eventKey, `${eventKey}:turn-interrupted`] } }, take: 3 }),
+      ])
+      const stopInput = stopInputs[0], acceptedEvent = stopEvents.find(event => event.idempotencyKey === eventKey)
+      const interruptedEvent = stopEvents.find(event => event.idempotencyKey === `${eventKey}:turn-interrupted`)
+      const acceptedPayload = jsonRecord(acceptedEvent?.payload), interruptedPayload = jsonRecord(interruptedEvent?.payload)
+      expect(stoppedTurn?.status === "interrupted" && stopInputs.length === 1 && stopEvents.length === 2
+        && Boolean(acceptedEvent?.itemId) && acceptedEvent?.type === "input.accepted" && acceptedEvent.actor === "user"
+        && acceptedEvent.taskId === null && acceptedEvent.correlationId === fillTurnId && acceptedEvent.causationId === null
+        && acceptedEvent.sequence === stopInput?.acceptedSequence && String(acceptedEvent.sequence) === stopResult.sequence
+        && Boolean(acceptedPayload && Object.keys(acceptedPayload).sort().join(",") === "clientMessageId,delivery,disposition,inputId,source")
+        && acceptedPayload?.inputId === stopInputId && acceptedPayload.source === "user" && acceptedPayload.delivery === "steer"
+        && acceptedPayload.disposition === "interrupted" && interruptedEvent?.type === "turn.interrupted"
+        && interruptedEvent.actor === "orchestrator" && interruptedEvent.itemId === null && interruptedEvent.taskId === null
+        && interruptedEvent.correlationId === fillTurnId && interruptedEvent.causationId === null
+        && interruptedEvent.sequence > acceptedEvent.sequence && interruptedPayload?.reason === "command_interrupt"
+        && interruptedPayload.turnId === "[REDACTED]" && Object.keys(interruptedPayload).sort().join(",") === "reason,turnId").toBe(true)
+      stopWorker.stdin.write("release-reviewed-submit-stop\n")
+      await waitLine(stopWorker, "REVIEWED_SUBMIT_STOP_RELEASED")
+      await pollReviewed("reviewed_stop_settlement_timeout", async () => {
+        const [task, attempt, facts] = await Promise.all([
+          testDb.applicationTask.findUnique({ where: { id: applicationTaskId } }),
+          testDb.submissionAttempt.findUnique({ where: { receiptId: submit.id } }),
+          testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
+            type: { in: ["reviewed_submission_stopped_before_release", "reviewed_submission_stop_settled"] } }, select: { id: true, type: true, actor: true, data: true } }),
+        ])
+        if (task?.status !== "cancelled" || task.checkpoint !== "turn_stopped_before_submit" || attempt?.state !== "failed" || facts.length !== 2) return null
+        const stopped = facts.find(fact => fact.type === "reviewed_submission_stopped_before_release")
+        const settled = facts.find(fact => fact.type === "reviewed_submission_stop_settled")
+        const stopData = jsonRecord(stopped?.data), settledData = jsonRecord(settled?.data)
+        const stopKeys = ["applicationTaskId", "approvalId", "attemptId", "constraintHash", "executionId", "fillTurnId", "jobId",
+          "outcome", "schemaVersion", "sessionId", "sourceTurnId", "stopAcceptedEventId", "stopInputId", "stopInterruptedEventId", "userId", "workerTaskId"]
+        const matches = (data: Record<string, unknown> | null) => Boolean(data && data.applicationTaskId === applicationTaskId
+          && data.userId === userId && data.sessionId === sessionId && data.fillTurnId === fillTurnId && data.jobId === jobId
+          && data.approvalId === submit.id && data.workerTaskId === workerTaskId && data.constraintHash === constraintHash
+          && data.executionId === executionId && data.sourceTurnId === scenario.sourceTurnId && data.attemptId === attempt.id
+          && data.outcome === "never_granted" && data.stopInputId === stopInputId
+          && data.stopAcceptedEventId === acceptedEvent?.id && data.stopInterruptedEventId === interruptedEvent?.id)
+        return stopped?.actor === "worker" && settled?.actor === "worker" && matches(stopData) && matches(settledData)
+          && stopData?.schemaVersion === "agent-harness.reviewed-submission-stop.v1"
+          && settledData?.schemaVersion === "agent-harness.reviewed-submission-stop-settlement.v1"
+          && Object.keys(stopData).sort().join(",") === stopKeys.sort().join(",")
+          && Object.keys(settledData).sort().join(",") === [...stopKeys, "stopReceiptId", "attemptErrorHash"].sort().join(",")
+          && typeof attempt.errorCode === "string" && attempt.errorCode.length > 0
+          && settledData.attemptErrorHash === createHash("sha256").update(attempt.errorCode, "utf8").digest("hex")
+          && settledData?.stopReceiptId === stopped.id && attempt.userId === userId && attempt.jobId === jobId && attempt.responseRef === null ? true : null
+      }, 120_000)
+      expect(await testDb.job.count({ where: { id: jobId, userId, status: "saved", workflowState: "ready_to_apply", appliedAt: null } })).toBe(1)
+      expect((await testDb.agentApproval.findUniqueOrThrow({ where: { id: submit.id } })).status).toBe("consumed")
+      expect((await requestFixtureStats()).reviewedNativeSubmitCount - before.reviewedNativeSubmitCount).toBe(0)
+      expect((await decide()).status).toBe(409)
+      await delay(1_000)
+      const after = await requestFixtureStats()
+      expect(after.reviewedNativeSubmitCount - before.reviewedNativeSubmitCount).toBe(0)
+      expect(after.reviewedNativeExactCount - before.reviewedNativeExactCount).toBe(0)
+      expect(after.reviewedSubmitCount).toBe(before.reviewedSubmitCount)
+      expect(after.submitCount).toBe(before.submitCount)
+      expect(after.blocked.length).toBe(0)
+      expect(await testDb.submissionAttempt.count({ where: { receiptId: submit.id, userId, jobId } })).toBe(1)
+      expect(await testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" } })).toBe(1)
+      expect(await testDb.applicationTaskEvent.count({ where: { taskId: applicationTaskId, type: "submission_evidence_recorded" } })).toBe(0)
+      expect(await testDb.applicationTaskEvent.count({ where: { taskId: applicationTaskId, type: "form_filled", actor: "worker" } })).toBe(1)
+      expect(await testDb.subAgentTask.count({ where: { sessionId, turnId: fillTurnId, role: "application_filler", taskType: "application_fill_for_review" } })).toBe(1)
+      const turns = await testDb.agentTurn.findMany({ where: { userId, sessionId }, select: { id: true } })
+      expect(turns.length === 3 && [scenario.sourceTurnId, reviewTurnId, fillTurnId].every(id => turns.some(turn => turn.id === id))).toBe(true)
+    } catch (error) {
+      failed = true
+      throw error
+    } finally {
+      const cleanupWorker = stopWorker ?? worker
+      let cleanupFailed = false
+      try { if (cleanupWorker && !exited(cleanupWorker)) await stopFixture(cleanupWorker) } catch { cleanupFailed = true }
+      const confirmedExit = !cleanupWorker || exited(cleanupWorker)
+      if (!confirmedExit || cleanupWorker && cleanupWorker.exitCode !== 0) cleanupFailed = true
+      if (confirmedExit) {
+        if (worker === cleanupWorker) worker = undefined
+        try { if (applyPaused && await applyQueue.isPaused()) await applyQueue.resume() } catch { cleanupFailed = true }
+        try { if (turnPaused && await turnQueue.isPaused()) await turnQueue.resume() } catch { cleanupFailed = true }
+      }
+      if (cleanupFailed) {
+        if (failed) process.stderr.write("REVIEWED_STOP_CLEANUP_UNCONFIRMED\n")
+        else throw new Error("reviewed_stop_cleanup_unconfirmed")
+      }
     }
   }, 300_000)
 })
