@@ -95,7 +95,7 @@ import { projectRootTaskHistory, type ValidatedRootTaskHistoryOutcome } from "./
 import { projectLoadedRootTaskHistoryGraph } from "./context/root-task-history-lesson-projection.js"
 import { buildCognitiveActionAgenda } from "./turns/cognitive-action-agenda.js"
 import { buildCognitiveAgendaStepReceipt } from "./turns/cognitive-agenda-progress-delta.js"
-import { buildCognitiveAgendaReceipt, COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./turns/cognitive-agenda-receipt.js"
+import { buildCognitiveAgendaReceipt, COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey, parseCognitiveAgendaReceipt } from "./turns/cognitive-agenda-receipt.js"
 import type { SteeringReconciliationOperation } from "./subagents/steering-reconciliation-contract.js"
 import { buildTaskGraphPlanningFacts } from "./subagents/task-graph-planning-facts.js"
 import { buildTaskGraphFinalSummaryBinding, TASK_GRAPH_FINAL_SUMMARY_BINDING } from "./subagents/task-graph-final-summary-binding.js"
@@ -712,9 +712,9 @@ async function taskGraphRootSurface(
   let allowedActions: readonly string[] = []
   let terminalGuard: Parameters<TurnEngineStoreFactory>[1] | undefined
   const roots = {
-    ensure: vi.fn(async (input: { allowedActions: readonly string[] }) => {
+    ensure: vi.fn(async (input: { allowedActions: readonly string[]; goal: string }) => {
       allowedActions = [...input.allowedActions]
-      return { id: "root-1", attemptCount: 1 } as never
+      return { id: "root-1", attemptCount: 1, ...(objectiveProgressFixture ? { goal: input.goal, successCriteria: [] } : {}) } as never
     }),
     checkCompletion: vi.fn(async (_input?: { readonly requireTaskGraph?: boolean }) => ({ ok: true as const })), finish: vi.fn(async () => undefined),
   }
@@ -773,11 +773,27 @@ async function taskGraphRootSurface(
         resume: { nextOrdinal: 1, stepCount: 1, toolCallCount: 1, inputThroughSequence: 0n, consumedInputIds: [], usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 } },
       } : {}),
     })),
-    rootTaskStore: roots as never, turnEngineStoreFactory: (_pool, guard) => { terminalGuard = guard; return store(events) }, contextBuilderFactory: () => ({ build: async request => {
-      const built = await contextBuilder().build(request)
-      contexts.push(built)
-      return built
-    } }),
+    rootTaskStore: roots as never, turnEngineStoreFactory: (_pool, guard) => { terminalGuard = guard; return store(events) },
+    contextBuilderFactory: ({ scope }) => {
+      const builder = objectiveProgressFixture ? new StepContextBuilder({
+        scope,
+        withTransaction: work => work({
+          getCheckpoint: async () => ({ inputThroughSequence: 0n, consumedInputIds: [] }),
+          claimInputs: async ({ sessionId, turnId, stepId }) => ({
+            inputs: [{ id: "objective-input", sessionId, targetTurnId: turnId, userId: scope.userId, clientMessageId: "objective-start",
+              delivery: "follow_up", status: "consumed", content: [{ type: "text", text: "Find jobs" }],
+              acceptedSequence: 5n, consumedByStepId: stepId, consumedAt: lease.leaseStartedAt, createdAt: lease.leaseStartedAt }],
+            newlyClaimedInputIds: ["objective-input"],
+          }),
+          persistCheckpoint: async () => undefined,
+        }),
+      }) : contextBuilder()
+      return { build: async request => {
+        const built = await builder.build(request)
+        contexts.push(built)
+        return built
+      } }
+    },
     ...(boundaryOptions.runner ? { turnBoundaryCompactionRunner: boundaryOptions.runner } : {}),
     ...(interactiveDiscovery ? { interactiveDiscoveryShortlistLoader: async () => undefined } : {}),
     ...(scheduledAutomation ? {
@@ -3262,7 +3278,7 @@ describe("createCanonicalTurnRuntime", () => {
     }
   })
 
-  it("includes the advisory progress packet in the actual Root request for a valid structured objective", async () => {
+  it("persists advisory progress from the actual Root context builder and includes it in the request", async () => {
     const turnInput = { input: { goal: "Find jobs", verificationRequirements: {
       schemaVersion: "agent-harness.v2.objective-requirements.v1",
       requirements: [{ id: "candidate-total", check: { kind: "candidate_count_gte", minimum: 2 } }],
@@ -3284,6 +3300,21 @@ describe("createCanonicalTurnRuntime", () => {
     })
     const requestText = surface.requests[0]?.messages.flatMap(message => message.content)
       .flatMap(part => part.type === "text" ? [part.text] : []).join("\n") ?? ""
+    const stepId = surface.requests[0]?.metadata.stepId
+    if (!stepId) throw new Error("Missing Objective model request")
+    const agendas = surface.events.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE && event.correlationId === stepId)
+    expect(agendas).toHaveLength(1)
+    expect(surface.contexts[0]?.blocks).toContainEqual(expect.objectContaining({
+      id: "observation:task-graph-objective-progress", layer: "tool_observation",
+    }))
+    expect(parseCognitiveAgendaReceipt(agendas[0]?.payload, {
+      sessionId: lease.sessionId, turnId: lease.turnId, taskId: "root-1", stepId,
+    })).toMatchObject({
+      schemaVersion: "agent-harness.cognitive-agenda-receipt.v2", goalRevision: expect.stringMatching(/^[a-f0-9]{64}$/), planRevision: 3,
+      resumeFence: { inputThroughSequence: "5", consumedInputIds: ["objective-input"] },
+      objectiveProgressSnapshot: { revision: 3, requirements: [{ id: "candidate-total", kind: "candidate_count_gte", minimum: 2, status: "reported_passed" }] },
+      progressDelta: { availability: "unavailable", requirements: [{ id: "candidate-total", beforeStatus: "unknown", afterStatus: "reported_passed" }] },
+    })
 
     expect(requestText).toContain('"kind":"canonical_objective_verification_requirements"')
     expect(requestText).toContain(`"schemaVersion":"agent-harness.v2.objective-progress.v1"`)
