@@ -4,10 +4,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { createCompletedFillSubmitReservationBinding } from "./reviewed-application-submit-material.js"
 import { settleCompletedFillSubmission } from "./application-completed-fill-submit-outcome.js"
 
-const mocks = vi.hoisted(() => ({ fence: vi.fn(), source: vi.fn(), completed: vi.fn(), replayCompleted: vi.fn(), marker: vi.fn(), stages: vi.fn(), selection: vi.fn(), material: vi.fn(), approval: vi.fn(), consume: vi.fn(), taskWrite: vi.fn(), jobWrite: vi.fn(), settled: vi.fn(), evidence: vi.fn() }))
+const mocks = vi.hoisted(() => ({ fence: vi.fn(), source: vi.fn(), completed: vi.fn(), replayCompleted: vi.fn(), marker: vi.fn(), stages: vi.fn(), selection: vi.fn(), material: vi.fn(), approval: vi.fn(), consume: vi.fn(), consumePreparation: vi.fn(), taskWrite: vi.fn(), jobWrite: vi.fn(), settled: vi.fn(), evidence: vi.fn() }))
 vi.mock("../queue/application-submit-fence.js", async original => ({ ...await original<typeof import("../queue/application-submit-fence.js")>(), withExactAttemptFence: mocks.fence, recordSubmissionExecutionSettledWithClient: mocks.settled }))
 vi.mock("../queue/application-submission-evidence.js", () => ({ recordApplicationSubmissionEvidence: mocks.evidence }))
 vi.mock("../queue/application-completed-fill-browser.js", () => ({ consumeCompletedFillBrowserResult: mocks.consume }))
+vi.mock("../queue/application-completed-fill-runner.js", () => ({ consumeCompletedFillPreparationFailure: mocks.consumePreparation }))
 vi.mock("./source-material-fence.js", () => ({ acquireSourceMaterialFence: mocks.source }))
 vi.mock("./reviewed-application-submit-turn-state.js", () => ({ hasNormallyCompletedApplicationSubmissionTurnWithClient: mocks.completed, hasNormallyCompletedApplicationSubmissionTurnForReplayWithClient: mocks.replayCompleted, hasExpectedApplicationSubmissionStartMarkerWithClient: mocks.marker }))
 vi.mock("./application-submission-stop-state.js", () => ({ hasExactApplicationSubmissionDispatchGrantWithClient: mocks.stages }))
@@ -202,6 +203,21 @@ describe("completed Fill submission settlement", () => {
     mocks.consume.mockImplementation((value, binding) => value === result && binding === f.binding ? result : null)
     await expect(settleCompletedFillSubmission(f.pool, scope, f.binding, { kind: "browser", result })).resolves.toBe("uncertain")
     expect(mocks.taskWrite).toHaveBeenCalledOnce(); expect(mocks.jobWrite).not.toHaveBeenCalled()
+  })
+  it("settles a proven post-claim preparation failure as uncertain without browser or submission writes", async () => {
+    const f = fixture(); f.data.tasks[0]!.checkpoint = "browser_active"; f.data.attempts = []; f.data.protocol = []; f.data.started = false
+    mocks.approval.mockResolvedValue({ ...approval, status: "approved", consumedAt: null })
+    const preparation = Object.freeze({ state: "post_claim_unavailable" })
+    mocks.consumePreparation.mockImplementation((value, binding) => value === preparation && binding === f.binding)
+    await expect(settleCompletedFillSubmission(f.pool, scope, f.binding, { kind: "preparation", result: preparation })).resolves.toBe("uncertain")
+    expect(mocks.consumePreparation).toHaveBeenCalledWith(preparation, f.binding, scope)
+    expect(mocks.consume).not.toHaveBeenCalled(); expect(mocks.jobWrite).not.toHaveBeenCalled(); expect(mocks.settled).not.toHaveBeenCalled()
+    expect(mocks.taskWrite).toHaveBeenCalledWith(f.client, scope.applicationTaskId, "waiting_for_user", "submission_uncertain", expect.any(String), "submit", scope)
+  })
+  it("rejects an unproven preparation failure before database access", async () => {
+    const f = fixture(); mocks.consumePreparation.mockReturnValue(false)
+    await expect(settleCompletedFillSubmission(f.pool, scope, f.binding, { kind: "preparation", result: { state: "post_claim_unavailable" } })).resolves.toBe("unavailable")
+    expect(f.connect).not.toHaveBeenCalled(); expect(mocks.taskWrite).not.toHaveBeenCalled()
   })
   it("records uncertainty before a start marker without creating a Job or settlement write, then replays without writes", async () => {
     const f = fixture(); f.data.tasks[0]!.checkpoint = "browser_active"; f.data.attempts = []; f.data.protocol = []; f.data.started = false

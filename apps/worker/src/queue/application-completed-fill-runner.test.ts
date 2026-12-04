@@ -3,7 +3,7 @@ import type { Job } from "bullmq"
 import type { ApplyTaskPayload } from "@jobcopilot/shared"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { createCompletedFillAdmission, createCompletedFillJobProcessor, revokeCompletedFillAdmission } from "./application-completed-fill-admission.js"
-import { prepareCompletedFillRun, type CompletedFillPreparation } from "./application-completed-fill-runner.js"
+import { consumeCompletedFillPreparationFailure, prepareCompletedFillRun, type CompletedFillPreparation } from "./application-completed-fill-runner.js"
 import { validateCompletedFillBrowserOptions } from "./application-completed-fill-browser.js"
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 
@@ -67,6 +67,32 @@ describe("completed Fill post-claim preparation", () => {
     await createCompletedFillJobProcessor(admission, f.pause)(f.job, "token")
     await expect(prepareCompletedFillRun(captured!)).resolves.toEqual({ state: "pre_claim_unavailable" })
     expect(mocks.load).not.toHaveBeenCalled()
+  })
+  it("consumes only the exact frozen post-claim preparation failure once", async () => {
+    const f = fixture(); mocks.load.mockRejectedValueOnce(new Error("private loader detail")); await f.run()
+    const result = f.result()
+    if (result?.state !== "post_claim_unavailable") throw new Error("missing post-claim failure")
+    expect(Object.isFrozen(result)).toBe(true)
+    expect(consumeCompletedFillPreparationFailure(Object.freeze({ ...result }), result.binding, result.scope)).toBe(false)
+    expect(consumeCompletedFillPreparationFailure(Object.freeze({ state: "post_claim_unavailable" }), result.binding, result.scope)).toBe(false)
+    expect(consumeCompletedFillPreparationFailure({ state: "post_claim_unavailable" }, result.binding, result.scope)).toBe(false)
+    const hostileScope = new Proxy(result.scope, { get: () => { throw new Error("private proxy detail") } })
+    expect(consumeCompletedFillPreparationFailure(result, result.binding, hostileScope)).toBe(false)
+    const hostileResult = new Proxy({}, { ownKeys: () => { throw new Error("private proxy detail") } })
+    expect(consumeCompletedFillPreparationFailure(hostileResult, result.binding, result.scope)).toBe(false)
+    expect(consumeCompletedFillPreparationFailure(result, {} as typeof result.binding, result.scope)).toBe(false)
+    for (const change of ["workerTaskId", "turnId", "executionId"] as const) {
+      const wrongScope = { ...result.scope, [change]: `other-${change}` }
+      expect(consumeCompletedFillPreparationFailure(result, result.binding, wrongScope)).toBe(false)
+    }
+    const preClaim = await prepareCompletedFillRun({} as never)
+    expect(consumeCompletedFillPreparationFailure(preClaim, result.binding, result.scope)).toBe(false)
+    const readyFixture = fixture(); await readyFixture.run(); const ready = readyFixture.result()
+    if (ready?.state !== "ready") throw new Error("missing ready preparation")
+    expect(consumeCompletedFillPreparationFailure(ready, ready.binding, ready.scope)).toBe(false)
+    expect(consumeCompletedFillPreparationFailure(result, result.binding, result.scope)).toBe(true)
+    expect(consumeCompletedFillPreparationFailure(result, result.binding, result.scope)).toBe(false)
+    expect(mocks.browser).not.toHaveBeenCalled()
   })
   it("reports an unconfirmed temporary-file cleanup without repeating it", async () => {
     const f = fixture(); mocks.unlink.mockRejectedValue(new Error("private filesystem detail"))

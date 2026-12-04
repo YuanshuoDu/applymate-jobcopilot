@@ -18,6 +18,37 @@ export type CompletedFillPreparation = Readonly<{ state: "pre_claim_unavailable"
   | (Readonly<{ state: "post_claim_unavailable"; dispose: Dispose }> & Authority)
   | (Readonly<{ state: "ready"; context: ApplyJobRunContext; dispose: Dispose }> & Authority)
 const PRE_CLAIM_UNAVAILABLE = Object.freeze({ state: "pre_claim_unavailable" } as const)
+type PreparationFailureProof = Readonly<{ binding: CompletedFillSubmitReservationBinding; scope: Readonly<ApplicationSubmissionStartScope> }>
+const preparationFailures = new WeakMap<object, PreparationFailureProof>()
+
+/** Consume only the frozen, process-private result of a real post-claim preparation failure. */
+export function consumeCompletedFillPreparationFailure(
+  value: unknown, binding: CompletedFillSubmitReservationBinding, scope: Readonly<ApplicationSubmissionStartScope>,
+): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  let frozen = false
+  try { frozen = Object.isFrozen(value) } catch { return false }
+  if (!frozen) return false
+  try {
+    const proof = preparationFailures.get(value)
+    if (!proof || proof.binding !== binding || !samePreparationScope(proof.scope, scope)) return false
+    const issued = value as { state?: unknown; binding?: unknown; scope?: unknown }
+    if (issued.state !== "post_claim_unavailable" || issued.binding !== binding || !samePreparationScope(proof.scope, issued.scope)) return false
+    const bound = readCompletedFillSubmitReservationScope(binding, scope)
+    if (bound !== proof.scope || !Object.isFrozen(bound)) return false
+    preparationFailures.delete(value)
+    return true
+  } catch { return false }
+}
+
+function samePreparationScope(expected: Readonly<ApplicationSubmissionStartScope>, value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const actual = value as Partial<ApplicationSubmissionStartScope>
+  return actual.userId === expected.userId && actual.sessionId === expected.sessionId && actual.turnId === expected.turnId
+    && actual.fillTurnId === expected.fillTurnId && actual.jobId === expected.jobId && actual.applicationTaskId === expected.applicationTaskId
+    && actual.approvalId === expected.approvalId && actual.constraintHash === expected.constraintHash
+    && actual.workerTaskId === expected.workerTaskId && actual.executionId === expected.executionId
+}
 
 /** Prepare only the committed, currently owned admission; no browser, sender or generic outcome is run here. */
 export async function prepareCompletedFillRun(handoff: CompletedFillClaimHandoff): Promise<CompletedFillPreparation> {
@@ -35,7 +66,12 @@ export async function prepareCompletedFillRun(handoff: CompletedFillClaimHandoff
       return !!error && typeof error === "object" && "code" in error && error.code === "ENOENT"
     }
   })()
-  const unavailable = Object.freeze({ state: "post_claim_unavailable", dispose, ...authority } as const)
+  const unavailable = () => {
+    const result = Object.freeze({ state: "post_claim_unavailable", dispose, ...authority } as const)
+    const bound = readCompletedFillSubmitReservationScope(binding, scope)
+    if (bound && Object.isFrozen(bound) && samePreparationScope(bound, scope)) preparationFailures.set(result, Object.freeze({ binding, scope: bound }))
+    return result
+  }
   const current = () => {
     try {
       const bound = readCompletedFillSubmitReservationScope(binding, scope)
@@ -50,27 +86,27 @@ export async function prepareCompletedFillRun(handoff: CompletedFillClaimHandoff
     } catch { return false }
   }
   try {
-    if (!current()) return unavailable
+    if (!current()) return unavailable()
     context = createApplyJobRunContext(job, isQueuePaused, scope.executionId)
     if (!claim.attachStop(() => context!.state.stopController.abort()) || !context.validSubmitPayload || !current()
-      || await isQueuePaused() || !current()) return unavailable
+      || await isQueuePaused() || !current()) return unavailable()
     const pool = getPool()
     context.taskContext = await loadTaskContext(pool, scope.userId, scope.jobId, target.submitPayload.applyUrl, scope.applicationTaskId, scope)
     ownedResumePath = context.taskContext.resumeTempPath
     if (!current() || context.taskContext.applyUrl !== target.submitPayload.applyUrl
-      || typeof context.taskContext.resumeTempPath !== "string" || !context.taskContext.resumeTempPath.trim()) { await dispose(); return unavailable }
+      || typeof context.taskContext.resumeTempPath !== "string" || !context.taskContext.resumeTempPath.trim()) { await dispose(); return unavailable() }
     const control = await evaluateUnattendedApplyControl(pool, context.taskContext.applyUrl, scope.userId)
     if (!current() || !control.allowed || control.flow !== "greenhouse"
-      || !isAllowedAtsDestination(context.taskContext.applyUrl, "greenhouse", target.submitPayload.applyUrl)) { await dispose(); return unavailable }
+      || !isAllowedAtsDestination(context.taskContext.applyUrl, "greenhouse", target.submitPayload.applyUrl)) { await dispose(); return unavailable() }
     if (await isQueuePaused() || !current() || !await observeClaim(pool, scope, binding, current) || !current()
-      || await isQueuePaused() || !current()) { await dispose(); return unavailable }
+      || await isQueuePaused() || !current()) { await dispose(); return unavailable() }
     context.state.submissionClaimed = true
     context.state.approvedTurnScope = scope
     context.state.flow = "greenhouse"
     return Object.freeze({ state: "ready", context, dispose, ...authority })
   } catch {
     await dispose()
-    return unavailable
+    return unavailable()
   }
 }
 

@@ -1,6 +1,7 @@
 import type { Pool, PoolClient } from "pg"
 import { applicationSubmissionStopEventId, matchesExactApplicationSubmissionStopAttempt, parseApplicationSubmissionStopRecord } from "@jobcopilot/shared/application-submission-stop-protocol"
 import { consumeCompletedFillBrowserResult } from "../queue/application-completed-fill-browser.js"
+import { consumeCompletedFillPreparationFailure } from "../queue/application-completed-fill-runner.js"
 import { recordApplicationSubmissionEvidence } from "../queue/application-submission-evidence.js"
 import { recordSubmissionExecutionSettledWithClient, withExactAttemptFence } from "../queue/application-submit-fence.js"
 import { createPgApprovalStore } from "../runtime/approval/pg-store.js"
@@ -12,7 +13,7 @@ import { acquireSourceMaterialFence } from "./source-material-fence.js"
 import { UNCONFIRMED_SUBMISSION_MESSAGE, updateJobForSubmissionWithClient } from "./submission-guard.js"
 
 export type CompletedFillSubmitOutcome = "submitted" | "uncertain" | "unavailable" | "commit_unknown"
-type Input = Readonly<{ kind: "browser"; result: unknown }> | Readonly<{ kind: "replay" }>
+type Input = Readonly<{ kind: "browser" | "preparation"; result: unknown }> | Readonly<{ kind: "replay" }>
 type Result = "submitted" | "uncertain"
 type Task = { status: string; checkpoint: string | null; workerTaskId: string | null; error: string | null; completedAt: Date | null;
   jobStatus: string; workflowState: string; jobAppliedAt: Date | null }
@@ -44,11 +45,14 @@ export async function settleCompletedFillSubmission(
     if (!prior || prior.scope !== bound) return "unavailable"
     desired = "replay"
   }
-  else {
+  else if (input.kind === "preparation") {
+    if (!consumeCompletedFillPreparationFailure(input.result, binding, scope)) return "unavailable"
+    desired = "uncertain"
+  } else if (input.kind === "browser") {
     const result = consumeCompletedFillBrowserResult(input.result, binding, scope)
     if (!result || result.state === "stopped") return "unavailable"
     desired = result.state === "acknowledged_and_received" ? "submitted" : "uncertain"
-  }
+  } else return "unavailable"
   const requireCurrent = () => { if (!current()) throw new Error("completed_fill_outcome_unavailable") }
   let client: PoolClient | undefined, open = false, begun = false, commitSent = false, discard = false
   let result: Readonly<{ outcome: Result; marker: boolean }> | null = null, project = false
