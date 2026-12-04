@@ -5,9 +5,8 @@ import { readFile, unlink } from "node:fs/promises"
 import { Pool } from "pg"
 import { HOST, fixtureModel, required, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
 import { REVIEWED_SOURCE_GOAL, reviewedChildModel, reviewedPlanModel } from "./application-task-full-loop.reviewed-source.fixture.mjs"
-import { REVIEWED_FILL_BRIDGE_PATH, createReviewedSiteState, forwardReviewedFillBridge, listen } from "./application-task-full-loop.reviewed-handoff.fixture.mjs"
+import { REVIEWED_FILL_BRIDGE_PATH, createReviewedSiteState, forwardReviewedFillBridge, installReviewedSubmitStopBarrier, listen } from "./application-task-full-loop.reviewed-handoff.fixture.mjs"
 import { applicationFillStageTrace, traceApplicationFillExecutor } from "./application-task-full-loop.trace-support.mjs"
-
 const [, , mode] = process.argv
 const SOCKET = process.env.APPLICATION_TASK_FULL_LOOP_SOCKET_PATH
 const stageObserver = process.env.APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST === "true" ? applicationFillStageTrace() : undefined
@@ -141,7 +140,6 @@ async function startSite() {
     }
   })
 }
-
 async function startWorker({ reviewedSource = false } = {}) {
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
@@ -153,6 +151,7 @@ async function startWorker({ reviewedSource = false } = {}) {
     || process.env.APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED !== "true"
     || process.env.CLOAK_PROXY_URL !== "http://127.0.0.1:9443") throw new Error("application_task_full_loop_service_guard_failed")
   const pool = new Pool({ connectionString: databaseUrl, max: 8 })
+  const stopBarrier = mode === "reviewed-stop-worker" ? installReviewedSubmitStopBarrier((await import("../db/apply-results.ts")).getPool(), { userId, say }) : null
   const noOpProjection = { start: async () => undefined, finish: async () => undefined }
   const [{ createCanonicalTurnRuntime }, { createOptionalProductionChildExecutor }, { startProductionAgentRuntime },
     { startProductionWorkerRuntime }, { resolveProductionAgentFlags }, taskGraphCommandPortModule,
@@ -231,6 +230,7 @@ async function startWorker({ reviewedSource = false } = {}) {
     buffer = lines.pop() ?? ""
     if (lines.some(line => line.trim() === "shutdown")) {
       say("WORKER_SHUTDOWN_ENTER stdinSignal")
+      stopBarrier?.close()
       process.stdin.destroy()
       say("WORKER_SHUTDOWN_COMPLETE stdinSignal")
       resolve()
@@ -246,5 +246,5 @@ async function startWorker({ reviewedSource = false } = {}) {
 }
 if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()
-else if (mode === "reviewed-worker") await startWorker({ reviewedSource: true })
+else if (mode === "reviewed-worker" || mode === "reviewed-stop-worker") await startWorker({ reviewedSource: true })
 else throw new Error("fixture_mode_must_be_site_or_worker")

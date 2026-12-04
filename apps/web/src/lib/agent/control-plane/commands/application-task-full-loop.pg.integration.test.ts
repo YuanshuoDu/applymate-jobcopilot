@@ -3,10 +3,12 @@ import { createRequire } from "node:module"
 import { spawn, type ChildProcess } from "node:child_process"
 import { connect as connectSocket } from "node:net"
 import { createServer, type Server } from "node:http"
-import { access, chmod, unlink } from "node:fs/promises"
+import { EventEmitter } from "node:events"
+import { access, chmod, readFile, unlink } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
+import { pathToFileURL } from "node:url"
 
 import { Prisma, PrismaClient } from "@prisma/client"
 import { hashApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol"
@@ -181,6 +183,170 @@ const databaseUrl = serviceUrl(process.env.AGENT_RUNTIME_PG_TEST_URL, "postgres"
 const redisUrl = serviceUrl(process.env.AGENT_TURN_REDIS_TEST_URL, "redis")
 const enabled = databaseUrl !== null && redisUrl !== null
 const describeWithServices = enabled ? describe : describe.skip
+
+describe("reviewed submit Stop fixture barrier", () => {
+  type Result = { rowCount?: number; command?: string }
+  const scope = { applicationTaskId: "task", approvalId: "approval", constraintHash: "a".repeat(64),
+    fillTurnId: "turn", jobId: "job", sessionId: "session", userId: "owner", workerTaskId: "worker" }
+  const values = [scope.applicationTaskId, scope.userId, scope.jobId, scope.sessionId, scope.fillTurnId,
+    "execution", scope.workerTaskId, scope.approvalId, scope.constraintHash]
+  function deferred<T>() {
+    let resolve!: (value: T) => void
+    let reject!: (error: Error) => void
+    const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail })
+    return { promise, resolve, reject }
+  }
+  async function setup(query: (sql: string, values?: unknown[]) => Promise<Result>) {
+    const source = await readFile(resolve(process.cwd(), "../worker/src/db/application-task-state.ts"), "utf8")
+    const sql = source.match(/export async function markSubmissionRequestStarted[\s\S]*?client\.query\(\s*`([\s\S]*?)`,\s*\[scope\.applicationTaskId/)
+    if (!sql) throw new Error("fixture_marker_sql_missing")
+    const moduleUrl = pathToFileURL(resolve(process.cwd(), "../worker/src/queue/application-task-full-loop.reviewed-handoff.fixture.mjs")).href
+    const { installReviewedSubmitStopBarrier } = await import(/* @vite-ignore */ moduleUrl) as {
+      installReviewedSubmitStopBarrier: (pool: unknown, options: { userId: string; say: (line: string) => void; input: EventEmitter }) => { close(): void }
+    }
+    const input = new EventEmitter(), say = vi.fn()
+    const client = { query: vi.fn(query), release: vi.fn() }
+    const pool = { connect: vi.fn((callback?: (error: null, value: typeof client) => void) => {
+      if (callback) { callback(null, client); return undefined }
+      return Promise.resolve(client)
+    }) }
+    const barrier = installReviewedSubmitStopBarrier(pool, { userId: scope.userId, say, input })
+    const arm = (value: unknown = scope) => input.emit("data", `arm-reviewed-submit-stop ${JSON.stringify(value)}\n`)
+    return { input, say, client, pool, barrier, arm, sql: sql[1]! }
+  }
+  const normal = async (sql: string): Promise<Result> => sql === "COMMIT" ? { command: "COMMIT" } : { rowCount: 1 }
+
+  it("holds only after the actual matching marker and confirmed COMMIT, then releases once", async () => {
+    const pending = deferred<Result>()
+    const h = await setup(sql => sql === "COMMIT" ? pending.promise : normal(sql))
+    try {
+      h.arm()
+      const client = (await h.pool.connect())!
+      await client.query("BEGIN")
+      await client.query(h.sql, values)
+      const commit = client.query("COMMIT")
+      let completed = false
+      void commit.then(() => { completed = true })
+      expect(h.say).not.toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_MARKER_COMMITTED")
+      pending.resolve({ command: "COMMIT" })
+      await vi.waitFor(() => expect(h.say).toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_MARKER_COMMITTED"))
+      expect(completed).toBe(false)
+      h.input.emit("data", "release-reviewed-submit-stop\n")
+      await expect(commit).resolves.toEqual({ command: "COMMIT" })
+      expect(h.say).toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_RELEASED")
+      h.input.emit("data", "release-reviewed-submit-stop\n")
+      expect(h.say).toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_INVALID")
+    } finally { h.barrier.close() }
+  })
+
+  it.each([0, 1, 2, 3, 4, 6, 7, 8])("does not hold a marker with different scope field %i", async index => {
+    const h = await setup(normal)
+    try {
+      h.arm()
+      const client = (await h.pool.connect())!
+      await client.query("BEGIN")
+      const changed = [...values]; changed[index] = "different"
+      await client.query(h.sql, changed)
+      await expect(client.query("COMMIT")).resolves.toEqual({ command: "COMMIT" })
+      expect(h.say).not.toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_MARKER_COMMITTED")
+    } finally { h.barrier.close() }
+  })
+
+  it.each(["ordinary", "zero-row", "rollback"])("does not hold %s transactions", async kind => {
+    const h = await setup(sql => sql.includes("WITH started AS") && kind === "zero-row" ? Promise.resolve({ rowCount: 0 }) : normal(sql))
+    try {
+      h.arm()
+      const client = (await h.pool.connect())!
+      await client.query("BEGIN")
+      await client.query(kind === "ordinary" ? "SELECT 1" : h.sql, values)
+      if (kind === "rollback") await client.query("ROLLBACK")
+      await expect(client.query("COMMIT")).resolves.toEqual({ command: "COMMIT" })
+      expect(h.say).not.toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_MARKER_COMMITTED")
+    } finally { h.barrier.close() }
+  })
+
+  it.each(["rollback-tag", "commit-error"])("does not release on %s", async kind => {
+    const h = await setup(sql => sql === "COMMIT"
+      ? kind === "rollback-tag" ? Promise.resolve({ command: "ROLLBACK" }) : Promise.reject(new Error("commit_failed"))
+      : normal(sql))
+    try {
+      h.arm(); const client = (await h.pool.connect())!
+      await client.query("BEGIN"); await client.query(h.sql, values)
+      await expect(client.query("COMMIT")).rejects.toThrow()
+      expect(h.say).not.toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_MARKER_COMMITTED")
+    } finally { h.barrier.close() }
+  })
+
+  it("rejects duplicate arms and forwards callback-style connects without wrapping", async () => {
+    const h = await setup(normal)
+    try {
+      h.arm(); h.arm()
+      expect(h.say).toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_INVALID")
+      const callback = vi.fn()
+      expect(h.pool.connect(callback)).toBeUndefined()
+      expect(callback).toHaveBeenCalledWith(null, h.client)
+    } finally { h.barrier.close() }
+  })
+
+  it.each(["marker", "commit"])("fails closed when closed during a pending %s", async stage => {
+    const pending = deferred<Result>()
+    const h = await setup(sql => stage === "marker" && sql !== "BEGIN" || stage === "commit" && sql === "COMMIT"
+      ? pending.promise : normal(sql))
+    h.arm(); const client = (await h.pool.connect())!
+    await client.query("BEGIN")
+    const marker = client.query(h.sql, values)
+    if (stage === "marker") {
+      const rejection = expect(marker).rejects.toThrow()
+      h.barrier.close(); pending.resolve({ rowCount: 1 }); await rejection
+    } else {
+      await marker
+      const rejection = expect(client.query("COMMIT")).rejects.toThrow()
+      h.barrier.close(); pending.resolve({ command: "COMMIT" }); await rejection
+    }
+    expect(h.say).not.toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_MARKER_COMMITTED")
+  })
+
+  it("rejects an exact marker on a new connection after close", async () => {
+    const h = await setup(normal)
+    h.arm(); h.barrier.close()
+    const client = (await h.pool.connect())!
+    await client.query("BEGIN")
+    await expect(client.query(h.sql, values)).rejects.toThrow("reviewed_submit_stop_barrier_closed")
+    expect(h.client.query).not.toHaveBeenCalledWith(h.sql, values)
+  })
+
+  it.each(["close", "end"])("rejects a held commit on %s and cannot release it later", async signal => {
+    const h = await setup(normal)
+    h.arm(); const client = (await h.pool.connect())!
+    await client.query("BEGIN"); await client.query(h.sql, values)
+    const commit = client.query("COMMIT")
+    const rejection = expect(commit).rejects.toThrow("reviewed_submit_stop_barrier_closed")
+    await vi.waitFor(() => expect(h.say).toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_MARKER_COMMITTED"))
+    if (signal === "end") h.input.emit("end")
+    else h.barrier.close()
+    await rejection
+    h.input.emit("data", "release-reviewed-submit-stop\n")
+    expect(h.say).not.toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_RELEASED")
+  })
+
+  it("fails closed when the held marker times out", async () => {
+    vi.useFakeTimers()
+    const h = await setup(normal)
+    try {
+      h.arm(); const client = (await h.pool.connect())!
+      await client.query("BEGIN"); await client.query(h.sql, values)
+      const commit = client.query("COMMIT")
+      const rejection = expect(commit).rejects.toThrow("reviewed_submit_stop_barrier_timeout")
+      await Promise.resolve()
+      expect(h.say).toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_MARKER_COMMITTED")
+      await vi.advanceTimersByTimeAsync(20_000)
+      await rejection
+      expect(h.say).toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_TIMEOUT")
+      h.input.emit("data", "release-reviewed-submit-stop\n")
+      expect(h.say).not.toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_RELEASED")
+    } finally { h.barrier.close(); vi.useRealTimers() }
+  })
+})
 
 type Child = ChildProcess & { readonly lines: string[]; readonly errors: string[] }
 type FixtureStats = {
