@@ -12,8 +12,10 @@ const sequence = (value: unknown): bigint | null => {
   return BigInt(value)
 }
 
+export type PreAgendaModelFailureEvidence = Readonly<{ kind: "failed" | "started_unresolved"; startEventId: string; failureEventId: string | null }>
+
 /** Read only inside the caller's owner-fenced transaction; a start alone does not prove a provider failure. */
-export async function inspectPreAgendaModelFailure(client: Client, owner: ExecutionOwnerFence, stepId: string, agendaEventId: string): Promise<"failed" | "started_unresolved" | null> {
+export async function readPreAgendaModelFailureEvidence(client: Client, owner: ExecutionOwnerFence, stepId: string, agendaEventId: string): Promise<PreAgendaModelFailureEvidence | null> {
   if (owner.kind !== "turn" || owner.taskId !== owner.rootTaskId || !stepId || !agendaEventId) return null
   const { lockTaskGraphScope } = await import("../subagents/task-graph-pg-state.js")
   await lockTaskGraphScope(client, { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId,
@@ -47,12 +49,17 @@ export async function inspectPreAgendaModelFailure(client: Client, owner: Execut
     && startSequence !== null && agenda.sequence < startSequence && Object.keys(startPayload).sort().join(",") === "model,provider,taskId"
     && typeof profile.provider === "string" && !!profile.provider && typeof profile.model === "string" && !!profile.model
     && startPayload.taskId === owner.rootTaskId && startPayload.provider === profile.provider && startPayload.model === profile.model)) return null
-  if (!failure) return "started_unresolved"
+  if (!failure) return { kind: "started_unresolved", startEventId: start!.id as string, failureEventId: null }
   const failedPayload = object(failure.payload), failureSequence = sequence(failure.sequence)
   return exact(failure, "model.failed") && typeof failure.id === "string" && !!failure.id && failure.causationId === start!.id
     && failureSequence !== null && startSequence < failureSequence && Object.keys(failedPayload).sort().join(",") === "errorCode,model,provider,taskId"
     && failedPayload.taskId === owner.rootTaskId && failedPayload.provider === profile.provider && failedPayload.model === profile.model
-    && typeof failedPayload.errorCode === "string" && /^[A-Za-z0-9_]{1,64}$/.test(failedPayload.errorCode) ? "failed" : null
+    && typeof failedPayload.errorCode === "string" && /^[A-Za-z0-9_]{1,64}$/.test(failedPayload.errorCode)
+    ? { kind: "failed", startEventId: start!.id as string, failureEventId: failure.id as string } : null
+}
+
+export async function inspectPreAgendaModelFailure(client: Client, owner: ExecutionOwnerFence, stepId: string, agendaEventId: string): Promise<"failed" | "started_unresolved" | null> {
+  return (await readPreAgendaModelFailureEvidence(client, owner, stepId, agendaEventId))?.kind ?? null
 }
 
 export async function readPreAgendaModelFailure(client: Client, owner: ExecutionOwnerFence, stepId: string, agendaEventId: string): Promise<boolean> {

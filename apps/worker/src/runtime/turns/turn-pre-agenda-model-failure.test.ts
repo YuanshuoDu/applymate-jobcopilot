@@ -1,6 +1,6 @@
 import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
-import { inspectPreAgendaModelFailure, readPreAgendaModelFailure } from "./turn-pre-agenda-model-failure.js"
+import { inspectPreAgendaModelFailure, readPreAgendaModelFailure, readPreAgendaModelFailureEvidence } from "./turn-pre-agenda-model-failure.js"
 
 const mocks = vi.hoisted(() => ({ lock: vi.fn(), agenda: vi.fn() }))
 vi.mock("../subagents/task-graph-pg-state.js", () => ({ lockTaskGraphScope: mocks.lock }))
@@ -37,6 +37,13 @@ describe("pre-agenda model failure proof", () => {
     await expect(readPreAgendaModelFailure(fixture([start]).client, owner, step.id, "agenda")).resolves.toBe(false)
     await expect(inspectPreAgendaModelFailure(fixture([{ ...start, causationId: "foreign" }]).client, owner, step.id, "agenda")).resolves.toBeNull()
     await expect(inspectPreAgendaModelFailure(fixture([start, { ...failure, type: "model.usage" }]).client, owner, step.id, "agenda")).resolves.toBeNull()
+  })
+
+  it("returns only the exact committed start and optional failure identity", async () => {
+    await expect(readPreAgendaModelFailureEvidence(fixture().client, owner, step.id, "agenda"))
+      .resolves.toEqual({ kind: "failed", startEventId: "start", failureEventId: "failed" })
+    await expect(readPreAgendaModelFailureEvidence(fixture([start]).client, owner, step.id, "agenda"))
+      .resolves.toEqual({ kind: "started_unresolved", startEventId: "start", failureEventId: null })
   })
 
   it.each([
