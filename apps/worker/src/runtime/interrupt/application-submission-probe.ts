@@ -1,10 +1,10 @@
 import type { Pool, PoolClient } from "pg"
 import { markSubmissionRequestStarted, type ApplicationSubmissionStartScope } from "../../db/application-task-state.js"
 import { readSubmissionTurnState, withReviewedApplicationSubmitRequestFence } from "../../db/reviewed-application-submit-request-fence.js"
+import { recordReviewedApplicationSubmitStop } from "../../db/reviewed-application-submit-stop.js"
 import { appendFencedSubmitAudit } from "../../queue/application-submit-fence.js"
 
 export const APPLICATION_SUBMISSION_STOP_POLL_MS = 250
-
 export type ApplicationSubmissionStopProbe = {
   pollNow(): Promise<void>
   stop(): void
@@ -55,10 +55,10 @@ export async function acquireApplicationSubmissionStartFence(
     markerClient = undefined
     reserved?.release()
   }
-  const releaseBoundaryClient = (): void => {
+  const releaseBoundaryClient = (discard = false): void => {
     const reserved = boundaryClient
     boundaryClient = undefined
-    reserved?.release()
+    reserved?.release(discard)
   }
   try {
     markerClient = await pool.connect()
@@ -116,9 +116,11 @@ export async function acquireApplicationSubmissionStartFence(
     await boundary.query("BEGIN")
     open = true
     await boundary.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
-    const boundaryAttempt = await withReviewedApplicationSubmitRequestFence(boundary, scope, "boundary", markerSourceTurnId, async () => {
+    const boundaryAttempt = await withReviewedApplicationSubmitRequestFence(boundary, scope, "boundary", markerSourceTurnId, async sourceTurnId => {
       const state = await readSubmissionTurnState(boundary, scope)
-      return isStopped(state.sessionStatus, state.turnStatus, state.interrupted) ? "stopped" as const : "ready" as const
+      if (!isStopped(state.sessionStatus, state.turnStatus, state.interrupted)) return "ready" as const
+      return sourceTurnId && await recordReviewedApplicationSubmitStop(boundary, scope, sourceTurnId)
+        ? "recorded_stop" as const : "stopped" as const
     })
     if (boundaryAttempt.kind === "invalid") {
       await boundary.query("ROLLBACK")
@@ -136,6 +138,13 @@ export async function acquireApplicationSubmissionStartFence(
     }
     if (boundaryAttempt.value === "stopped") {
       await boundary.query("ROLLBACK")
+      open = false
+      releaseBoundaryClient()
+      return declined("stopped", releasePermitOnce)
+    }
+    if (boundaryAttempt.value === "recorded_stop") {
+      const commit = await boundary.query("COMMIT")
+      if (commit.command !== "COMMIT") throw new Error("Reviewed Stop receipt commit was not confirmed")
       open = false
       releaseBoundaryClient()
       return declined("stopped", releasePermitOnce)
@@ -160,7 +169,7 @@ export async function acquireApplicationSubmissionStartFence(
     try {
       const active = boundaryClient ?? markerClient
       if (active && open) await active.query("ROLLBACK").catch(() => undefined)
-      if (boundaryClient) { released = true; releaseBoundaryClient() }
+      if (boundaryClient) { released = true; releaseBoundaryClient(markerCommitted) }
     } finally {
       try { releaseReservedMarkerClient() } finally { releasePermitOnce() }
     }
