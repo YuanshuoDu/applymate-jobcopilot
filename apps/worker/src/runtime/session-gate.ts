@@ -200,6 +200,11 @@ export async function rebindSettledApprovedFillRootForTerminalAdmission(
   if (!data || !nomination || !lease || owner.kind !== "turn" || owner.taskId !== owner.rootTaskId || owner.rootTaskId !== data.rootTaskId
     || owner.userId !== lease.userId || owner.sessionId !== lease.sessionId || owner.turnId !== lease.turnId
     || owner.ownerId !== lease.ownerId || owner.leaseVersion !== lease.leaseVersion || owner.leaseExpiresAt.getTime() !== lease.leaseExpiresAt.getTime() || chronologyLock?.userId !== owner.userId) throw new SessionPauseRequestedError()
+  const active = await import("./turns/active-reviewed-fill-terminal-admission.js")
+  if (active.hasActiveReviewedFillTerminalAdmission(descriptor)) {
+    return active.assertActiveReviewedFillTerminalAdmission(client, owner, descriptor, chronologyLock,
+      () => terminalAdmission(client, owner, { kind: "approved_fill", xid8: chronologyLock.xid8, ownerId: owner.ownerId, leaseVersion: owner.leaseVersion }))
+  }
   const coordinates = [lease.sessionId, lease.userId, lease.turnId, data.rootTaskId, lease.ownerId, lease.leaseVersion,
     chronologyLock.xid8, `agent-task-graph-stop:${lease.sessionId}:${lease.turnId}`, lease.leaseStartedAt, lease.leaseExpiresAt]
   const eligible = await client.query<{ id: string; checkedAt: Date; status: string; leaseOwner: string | null; leaseExpiresAt: Date | null; revision: number }>(
