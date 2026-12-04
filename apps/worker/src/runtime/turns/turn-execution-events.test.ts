@@ -22,6 +22,7 @@ import { ToolRouter } from "../tools/router.js"
 import { ToolExecutionError } from "../tools/types.js"
 import { createReadOnlyTools, type ReadToolDataSource } from "../tools/read-tools.js"
 import { jobSourceMaterialDigest } from "../tools/job-source-proof.js"
+import { bindOrphanModelEffectStore, isOrphanModelEffectFence } from "./turn-orphan-model-effect-close.js"
 
 function identity(kind: "turn", taskId: string): Extract<TurnExecutionIdentity, { kind: "turn" }>
 function identity(kind: "task", taskId: string): Extract<TurnExecutionIdentity, { kind: "task" }>
@@ -47,6 +48,20 @@ function options(owner: TurnExecutionIdentity, events: Array<{ id: string; type:
 }
 
 describe("TurnExecutionEventWriter", () => {
+  it("rejects a forged model-start receipt before notifying when the configured store is spread", async () => {
+    const events: Array<{ id: string; type: string; itemId: string | null; identity: TurnExecutionIdentity }> = []
+    const base = options(identity("turn", "root-1"), events)
+    const pool = { connect: vi.fn() } as never
+    const configured = bindOrphanModelEffectStore(base.store, pool, true)
+    const subscribe = vi.fn()
+    const writer = new TurnExecutionEventWriter({ ...base, store: { ...configured }, subscribe })
+    let failure: unknown
+    try { await writer.append("model.started", "step-1", null, {}, "model-started:step-1") }
+    catch (error: unknown) { failure = error }
+    expect(isOrphanModelEffectFence(failure)).toBe(true)
+    expect(subscribe).not.toHaveBeenCalled()
+  })
+
   it("persists a private Scout jobs.get proof only with the exact completed result item", async () => {
     const jobId = "c123456789012345678901234"
     const job = { id: jobId, company: "Example", role: "Engineer", location: "Dublin", status: "saved", score: 5,

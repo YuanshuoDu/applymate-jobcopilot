@@ -1,5 +1,4 @@
 import { Queue, Worker, type Job } from "bullmq"
-
 import { redisConnection } from "../../redis.js"
 import { workerPollingOptions } from "../../queue/worker-polling-options.js"
 import {
@@ -29,30 +28,25 @@ import {
 import { linkAbortSignals } from "../interrupt/bridge.js"
 import { RootAbortController, signalWasInterrupted, type RootAbortControllerRegistry } from "../interrupt/registry.js"
 import { isSessionPauseRequestedError } from "../session-gate.js"
+import { invalidateOrphanModelEffectPending, isOrphanModelEffectFence, isOrphanModelEffectPending } from "./turn-orphan-model-effect-close.js"
 import { releaseTurnLeaseForPause } from "./pause-lease-release.js"
 import { interruptPollInterval, safePersistedInterrupt, startInterruptProbe, TURN_INTERRUPT_POLL_INTERVAL_MS } from "./turn-interrupt-probe.js"
 import { attachTurnDispatchStateProbe } from "./recovery-scanner-common.js"
 import { assertCanonicalAutomationMode, releaseCommittedQuestionSteeringRefresh } from "./turn-queue-state-refresh.js"
-
 export { TURN_INTERRUPT_POLL_INTERVAL_MS } from "./turn-interrupt-probe.js"
-
 export const TURN_QUEUE_NAME = "agent-turns"
-
 export type TurnExecutionResult = {
   status: LeaseReleaseStatus
   summary?: string
   /** Durable dependency waits must carry their receipt to the lease handoff. */
   waitId?: string
 }
-
 export type TurnExecutor = (input: { lease: TurnLease; signal: AbortSignal }) => Promise<TurnExecutionResult>
 export type TurnWaitHandoff = (input: { lease: TurnLease; waitId: string; now: Date }) => Promise<unknown>
-
 export type ActiveTurnExecution = {
   lease: TurnLease
   abort: () => Promise<void>
 }
-
 export class TurnExecutionRegistry {
   private readonly active = new Map<string, ActiveTurnExecution>()
 
@@ -65,7 +59,6 @@ export class TurnExecutionRegistry {
 export interface TurnQueueLike extends TurnDispatchQueue {
   close(): Promise<void>
 }
-
 export interface RunTurnJobOptions {
   pool: LeasePool
   execute: TurnExecutor
@@ -133,12 +126,13 @@ export async function runTurnJob(
     await releaseTurnLease(options.pool, lease, "queued", options.now?.() ?? new Date()).catch(() => undefined)
     throw error
   }
+  let pendingAtHeartbeatLoss = false
   const heartbeat = new TurnHeartbeat(lease, {
     pool: options.pool,
     intervalMs: options.heartbeatMs,
     now: options.now,
     renew: (current, now) => renewTurnLease(options.pool, current, now, options.leaseMs ?? TURN_LEASE_WINDOW_MS),
-    expire: (current, now) => expireTurnLease(options.pool, current, now),
+    expire: (current, now) => (pendingAtHeartbeatLoss ||= isOrphanModelEffectPending(options.pool, current)) ? Promise.resolve(false) : expireTurnLease(options.pool, current, now),
   })
   const active = options.active ?? new TurnExecutionRegistry()
   const target = { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId }
@@ -169,6 +163,14 @@ export async function runTurnJob(
     if (!released) throw new TurnLeaseError("lease_lost", "Turn lease was fenced before completion")
     return result
   } catch (error: unknown) {
+    if (isOrphanModelEffectFence(error) || (error instanceof TurnLeaseError && error.code === "lease_lost"
+      && (pendingAtHeartbeatLoss || isOrphanModelEffectPending(options.pool, heartbeat.currentLease)))) {
+      invalidateOrphanModelEffectPending(options.pool, heartbeat.currentLease)
+      if (!(root?.stopped || await safePersistedInterrupt(options.pool, heartbeat.currentLease, options.isInterrupted)))
+        return { status: "skipped", reasonCode: "model_effect_fenced" }
+      await releaseTurnLease(options.pool, heartbeat.currentLease, "interrupted", options.now?.() ?? new Date()).catch(() => undefined)
+      return { status: "interrupted", summary: "Turn stopped by a persisted interrupt" }
+    }
     if (isSessionPauseRequestedError(error)) {
       await releaseTurnLeaseForPause(options.pool, heartbeat.currentLease, options.now?.() ?? new Date()).catch(() => undefined)
       return { status: "requeued", reasonCode: "session_pause_requested" }

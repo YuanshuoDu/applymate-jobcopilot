@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vitest"
 
 const bullMqMocks = vi.hoisted(() => ({ queueConstructor: vi.fn(), workerConstructor: vi.fn(), processor: undefined as undefined | ((job: { data: unknown; attemptsMade: number }) => Promise<unknown>) }))
+const effectMocks = vi.hoisted(() => ({ pending: vi.fn(() => false), invalidate: vi.fn(() => false) }))
+vi.mock("./turn-orphan-model-effect-close.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./turn-orphan-model-effect-close.js")>(),
+  isOrphanModelEffectPending: effectMocks.pending, invalidateOrphanModelEffectPending: effectMocks.invalidate,
+}))
 vi.mock("bullmq", async importOriginal => {
   const actual = await importOriginal<typeof import("bullmq")>()
   return { ...actual, Queue: bullMqMocks.queueConstructor, Worker: bullMqMocks.workerConstructor }
@@ -14,6 +19,7 @@ import { COGNITIVE_AGENDA_RESUME_FENCE_INVALID } from "./dlq.js"
 import { SessionPauseRequestedError } from "../session-gate.js"
 import { TurnQuestionSteeringRefreshCommittedError } from "./turn-question-contract.js"
 import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
+import { createOrphanModelEffectFence } from "./turn-orphan-model-effect-close.js"
 
 const lease: TurnLease = {
   turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1", userId: "user_1", leaseVersion: 1,
@@ -115,6 +121,78 @@ function waitingPool() {
 }
 
 describe("Turn queue processor", () => {
+  it("does not expire or retry a pending model effect when heartbeat loses the race", async () => {
+    vi.useFakeTimers(); vi.setSystemTime(lease.leaseStartedAt)
+    // The effect may disappear after the heartbeat observes it but before catch.
+    effectMocks.pending.mockReturnValueOnce(true).mockReturnValue(false)
+    const fake = interruptedAfterHeartbeatPool(), registry = new TurnExecutionRegistry()
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    let markEntered!: () => void
+    const entered = new Promise<void>(resolve => { markEntered = resolve })
+    const execute = vi.fn(async () => { markEntered(); await held; throw createOrphanModelEffectFence() })
+    const running = runTurnJob({ data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 },
+      { pool: fake.pool, execute, active: registry, heartbeatMs: 1, isInterrupted: async () => false })
+    try {
+      await entered
+      await vi.advanceTimersByTimeAsync(5)
+      await expect(running).resolves.toEqual({ status: "skipped", reasonCode: "model_effect_fenced" })
+      expect(effectMocks.pending).toHaveBeenCalledOnce()
+      expect(effectMocks.invalidate).toHaveBeenCalledWith(fake.pool, expect.objectContaining({ turnId: lease.turnId }))
+      expect(fake.calls.some(([sql]) => containsSql(sql, 'SET "leaseOwnerId"=NULL,"leaseExpiresAt"=$5')
+        || containsSql(sql, 'SET "status"=$5'))).toBe(false)
+      expect(registry.size).toBe(0)
+      expect(execute).toHaveBeenCalledOnce()
+    } finally { release(); effectMocks.pending.mockReset().mockReturnValue(false); effectMocks.invalidate.mockReset(); vi.useRealTimers() }
+  })
+
+  it("preserves a confirmed Stop if heartbeat loses a pending model effect", async () => {
+    vi.useFakeTimers(); vi.setSystemTime(lease.leaseStartedAt)
+    effectMocks.pending.mockReturnValueOnce(true).mockReturnValue(false)
+    const fake = interruptedAfterHeartbeatPool()
+    let release!: () => void, markEntered!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    const entered = new Promise<void>(resolve => { markEntered = resolve })
+    const execute = vi.fn(async () => { markEntered(); await held; throw createOrphanModelEffectFence() })
+    const running = runTurnJob({ data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 },
+      { pool: fake.pool, execute, heartbeatMs: 1, isInterrupted: async () => true })
+    try {
+      await entered
+      await vi.advanceTimersByTimeAsync(5)
+      await expect(running).resolves.toEqual({ status: "interrupted", summary: "Turn stopped by a persisted interrupt" })
+      expect(effectMocks.invalidate).toHaveBeenCalledOnce()
+      expect(fake.calls.some(([sql]) => containsSql(sql, 'SET "leaseOwnerId"=NULL,"leaseExpiresAt"=$5'))).toBe(false)
+      const releaseWrites = fake.calls.filter(([sql]) => containsSql(sql, 'SET "status"=$5'))
+      expect(releaseWrites).toHaveLength(1)
+      expect(releaseWrites[0]?.[1]?.[4]).toBe("interrupted")
+    } finally { release(); effectMocks.pending.mockReset().mockReturnValue(false); effectMocks.invalidate.mockReset(); vi.useRealTimers() }
+  })
+
+  it("leaves a fenced model result without a normal lease release, DLQ or retry", async () => {
+    const fake = pool(), registry = new TurnExecutionRegistry(), fence = createOrphanModelEffectFence()
+    let beforeFailure = 0
+    const execute = vi.fn(async () => { beforeFailure = fake.calls.length; throw fence })
+    const result = await runTurnJob({ data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 4 },
+      { pool: fake.pool, execute, active: registry, isInterrupted: async () => false })
+    expect(result).toEqual({ status: "skipped", reasonCode: "model_effect_fenced" })
+    expect(execute).toHaveBeenCalledOnce()
+    expect(fake.calls.slice(beforeFailure).some(sql => /UPDATE\s+"agent_turns"|INSERT\s+INTO\s+"agent_outbox"/i.test(sql))).toBe(false)
+    expect(registry.size).toBe(0)
+  })
+
+  it("honors a persisted Stop when a private model result is fenced", async () => {
+    const fake = pool(), fence = createOrphanModelEffectFence()
+    let beforeFailure = 0
+    const execute = vi.fn(async () => { beforeFailure = fake.calls.length; throw fence })
+    const result = await runTurnJob({ data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 },
+      { pool: fake.pool, execute, isInterrupted: async () => true })
+    expect(result).toMatchObject({ status: "interrupted" })
+    const writes = fake.queries.slice(beforeFailure).filter(([sql]) => containsSql(sql, 'SET "status" = $5'))
+    expect(writes).toHaveLength(1)
+    expect(writes[0]?.[1]?.[4]).toBe("interrupted")
+    expect(execute).toHaveBeenCalledOnce()
+  })
+
   it("scopes dispatch claim bookkeeping by session and turn key", async () => {
     const query = vi.fn().mockResolvedValue({ rows: [], rowCount: 1 })
     const fakePool = { connect: vi.fn().mockResolvedValue({ query, release: vi.fn() }) }

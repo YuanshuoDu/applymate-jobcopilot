@@ -1,4 +1,5 @@
 import { TurnLeaseError, type TurnLease } from "./lease.js"
+import { inheritOrphanModelEffectStore } from "./turn-orphan-model-effect-close.js"
 import { executionOwnerFence } from "../execution-owner.js"
 import { runTurnExecutionLoop } from "./turn-execution-loop.js"
 import type { TurnExecutionIdentity, TurnExecutionOptions, TurnExecutionStore } from "./turn-execution-types.js"
@@ -28,7 +29,7 @@ export class TurnEngine {
 
 function bindStore(store: TurnEngineOptions["store"], proof: NonNullable<TurnEngineOptions["resume"]>["preAgendaStep"]): TurnExecutionStore {
   let agendaAdmission: TurnEngineStep["agendaSuccessor" | "ordinaryAgenda"]
-  return {
+  return inheritOrphanModelEffectStore({
     startStep: async (input) => {
       const step = await store.startStep({ ...withoutIdentity(input), owner: input.identity })
       agendaAdmission = step.agendaSuccessor ?? step.ordinaryAgenda
@@ -70,7 +71,7 @@ function bindStore(store: TurnEngineOptions["store"], proof: NonNullable<TurnEng
       if (input.identity.kind !== "turn") throw new TurnLeaseError("lease_lost", "Child execution cannot persist a Turn final response")
       return store.recordFinalResponse!({ ...withoutIdentity(input), owner: input.identity })
     } : undefined,
-  }
+  }, store)
 }
 
 type BoundContextBuilder = TurnExecutionOptions["contextBuilder"] & {

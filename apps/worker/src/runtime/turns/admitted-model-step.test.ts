@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 
+const fence = vi.hoisted(() => ({ isFence: vi.fn() }))
+vi.mock("./turn-orphan-model-effect-close.js", () => ({ isOrphanModelEffectFence: fence.isFence }))
 import { runAdmittedModelStep } from "./admitted-model-step.js"
 
 function writer(events: string[], failStart = false) {
@@ -29,9 +31,17 @@ describe("admitted model step", () => {
   })
 
   it("writes a failed settlement for a completed provider error", async () => {
+    fence.isFence.mockReturnValue(false)
     const events: string[] = [], sink = writer(events), failure = Object.assign(new Error("provider"), { code: "provider_unavailable" })
     await expect(runAdmittedModelStep({ writer: sink, stepId: "step-1", provider: "fixture", model: "test", invoke: async () => { throw failure } })).rejects.toBe(failure)
     expect(events).toEqual(["model.started", "model.failed"])
     expect(sink.append.mock.calls[1]?.[3]).toMatchObject({ errorCode: "provider_unavailable" })
+  })
+
+  it("propagates an effect fence without writing model.failed", async () => {
+    const events: string[] = [], sink = writer(events), failure = new Error("effect fence")
+    fence.isFence.mockImplementation(error => error === failure)
+    await expect(runAdmittedModelStep({ writer: sink, stepId: "step-1", provider: "fixture", model: "test", invoke: async () => { throw failure } })).rejects.toBe(failure)
+    expect(events).toEqual(["model.started"])
   })
 })
