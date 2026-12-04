@@ -5,20 +5,47 @@ import type { Pool, PoolClient } from "pg"
 import { getPool } from "../db/apply-results.js"
 import { isUserActive, type ApplicationSubmissionStartScope } from "../db/application-task-state.js"
 import { inspectQueuedReviewedSubmissionReadiness } from "../db/reviewed-application-submit-pre-arm.js"
-import type { CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
+import { readCompletedFillSubmitReservationScope, type CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
 import { checkRateLimit } from "../rate-limit.js"
 import { matchesSubmitJobPayload, type SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 import { evaluateUnattendedApplyControl } from "./unattended-apply-control.js"
-import { claimCompletedFillSubmission, matchesCompletedFillDelivery } from "./application-completed-fill-claim.js"
+import { claimCompletedFillSubmission, consumeConfirmedCompletedFillClaimFailure, matchesCompletedFillDelivery } from "./application-completed-fill-claim.js"
 
 const admissionBrand: unique symbol = Symbol("completedFillAdmission")
 export type CompletedFillAdmission = Readonly<{ [admissionBrand]: true }>
-type ReadyHandler = (scope: Readonly<ApplicationSubmissionStartScope>, binding: CompletedFillSubmitReservationBinding) => Promise<void>
+const handoffBrand: unique symbol = Symbol("completedFillClaimHandoff")
+export type CompletedFillClaimHandoff = Readonly<{ [handoffBrand]: true }>
+type ClaimHandoff = { job: Job<ApplyTaskPayload>; isQueuePaused: () => Promise<boolean>; target: SubmitOutboxIntent;
+  scope: Readonly<ApplicationSubmissionStartScope>; binding: CompletedFillSubmitReservationBinding; current: () => boolean;
+  attachStop: (stop: () => void) => boolean; stop?: () => void; active: boolean; consumed: boolean }
+const handoffs = new WeakMap<CompletedFillClaimHandoff, ClaimHandoff>()
+const claimedFailures = new WeakMap<Error, Readonly<{ scope: Readonly<ApplicationSubmissionStartScope>; binding: CompletedFillSubmitReservationBinding }>>()
+/** Recover only process-private, confirmed claim authority; no identifiers are attached to the error. */
+export function consumeCompletedFillClaimFailure(error: unknown): Readonly<{ scope: Readonly<ApplicationSubmissionStartScope>; binding: CompletedFillSubmitReservationBinding }> | null {
+  if (!(error instanceof Error)) return null
+  const authority = claimedFailures.get(error)
+  claimedFailures.delete(error)
+  return authority ?? null
+}
+function claimedFailure(scope: Readonly<ApplicationSubmissionStartScope>, binding: CompletedFillSubmitReservationBinding, message: string): UnrecoverableError {
+  const error = new UnrecoverableError(message)
+  claimedFailures.set(error, Object.freeze({ scope, binding }))
+  return error
+}
+export function consumeCompletedFillClaimHandoff(handoff: CompletedFillClaimHandoff): Readonly<Omit<ClaimHandoff, "active" | "consumed" | "stop">> | null {
+  const record = handoffs.get(handoff)
+  if (!record || !record.active || record.consumed) return null
+  record.consumed = true
+  const { job, isQueuePaused, target, scope, binding, current, attachStop } = record
+  return Object.freeze({ job, isQueuePaused, target, scope, binding, current, attachStop })
+}
+type ReadyHandler = (scope: Readonly<ApplicationSubmissionStartScope>, binding: CompletedFillSubmitReservationBinding, handoff: CompletedFillClaimHandoff) => Promise<void>
 type AdmissionBinding = {
   readonly target: SubmitOutboxIntent
   readonly onReady: ReadyHandler
   handedOff: boolean
   revoked: boolean
+  activeHandoff?: ClaimHandoff
 }
 const bindings = new WeakMap<CompletedFillAdmission, AdmissionBinding>()
 
@@ -40,7 +67,7 @@ export function createCompletedFillAdmission(input: Readonly<{
 /** Revocation prevents a previously created processor from handing off the selected job. */
 export function revokeCompletedFillAdmission(admission: CompletedFillAdmission): void {
   const binding = bindings.get(admission)
-  if (binding) binding.revoked = true
+  if (binding) { binding.revoked = true; try { binding.activeHandoff?.stop?.() } catch { /* Remains revoked. */ } }
 }
 
 function unavailable(): UnrecoverableError {
@@ -86,13 +113,31 @@ export function createCompletedFillJobProcessor(admission: CompletedFillAdmissio
     try {
       reservationBinding = await claimCompletedFillSubmission(getPool(), scope, target, () => !binding.revoked && !signal?.aborted
         && job.id === target.workerTaskId && matchesSubmitJobPayload(job.data, target))
-    } catch { throw unavailable() }
-    if (binding.revoked || signal?.aborted || job.id !== target.workerTaskId || !matchesSubmitJobPayload(job.data, target)) throw unavailable()
-    try {
-      await onReady(scope, reservationBinding)
-    } catch {
-      throw new UnrecoverableError("completed_fill_handoff_failed")
+    } catch (error: unknown) {
+      const confirmed = consumeConfirmedCompletedFillClaimFailure(error)
+      const bound = confirmed && readCompletedFillSubmitReservationScope(confirmed.binding, scope)
+      if (confirmed && bound && readCompletedFillSubmitReservationScope(confirmed.binding, confirmed.scope) === bound
+        && [scope, confirmed.scope].every(value => value.turnId === bound.turnId && value.workerTaskId === bound.workerTaskId
+          && value.executionId === bound.executionId)) throw claimedFailure(scope, confirmed.binding, "completed_fill_admission_unavailable")
+      throw unavailable()
     }
+    if (binding.revoked || signal?.aborted || job.id !== target.workerTaskId || !matchesSubmitJobPayload(job.data, target)) {
+      throw claimedFailure(scope, reservationBinding, "completed_fill_admission_unavailable")
+    }
+    const handoff: CompletedFillClaimHandoff = Object.freeze({ [handoffBrand]: true })
+    const record: ClaimHandoff = { job, isQueuePaused, target, scope, binding: reservationBinding, active: true, consumed: false,
+      current: () => record.active && !binding.revoked && !signal?.aborted && job.id === target.workerTaskId && matchesSubmitJobPayload(job.data, target),
+      attachStop: stop => { if (!record.current() || record.stop) return false; record.stop = stop; return true } }
+    binding.activeHandoff = record
+    handoffs.set(handoff, record)
+    const stop = () => { try { record.stop?.() } catch { /* The private lane remains closed. */ } }
+    signal?.addEventListener("abort", stop, { once: true })
+    if (signal?.aborted) stop()
+    try {
+      await onReady(scope, reservationBinding, handoff)
+    } catch {
+      throw claimedFailure(scope, reservationBinding, "completed_fill_handoff_failed")
+    } finally { record.active = false; stop(); signal?.removeEventListener("abort", stop); binding.activeHandoff = undefined }
   }
 }
 

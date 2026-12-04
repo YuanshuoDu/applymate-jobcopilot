@@ -12,7 +12,7 @@ vi.mock("../db/reviewed-application-submit-material.js", () => ({ createComplete
 vi.mock("../db/submission-guard.js", () => ({
   claimUnattendedSubmissionWithClient: mocks.claim, withExactSubmissionClientWrite: mocks.fence,
 }))
-import { claimCompletedFillSubmission, consumeCommittedCompletedFillTarget } from "./application-completed-fill-claim.js"
+import { claimCompletedFillSubmission, consumeCommittedCompletedFillTarget, consumeConfirmedCompletedFillClaimFailure } from "./application-completed-fill-claim.js"
 
 const scope: ApplicationSubmissionStartScope = {
   userId: "owner", sessionId: "session", turnId: "fill", fillTurnId: "fill", applicationTaskId: "task",
@@ -126,7 +126,8 @@ describe("completed Fill atomic claim", () => {
       if (sql === "COMMIT" && mode === "throw") throw new Error("connection lost")
       return { command: sql === "COMMIT" ? "ROLLBACK" : sql, rows: sql.includes('outbox."payload"') ? [{ exact: true }] : [] }
     })
-    await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true)).rejects.toThrow()
+    const error = await claimCompletedFillSubmission(f.pool, scope, target, () => true).catch(value => value)
+    expect(error).toBeInstanceOf(Error); expect(consumeConfirmedCompletedFillClaimFailure(error)).toBeNull()
     expect(f.release).toHaveBeenCalledWith(true)
     expect(consumeCommittedCompletedFillTarget(binding as never)).toBeNull()
   })
@@ -142,7 +143,36 @@ describe("completed Fill atomic claim", () => {
       if (sql === "COMMIT") current = false
       return { command: sql, rows: sql.includes('outbox."payload"') ? [{ exact: true }] : [] }
     })
-    await expect(claimCompletedFillSubmission(f.pool, scope, target, () => current)).rejects.toThrow()
+    const error = await claimCompletedFillSubmission(f.pool, scope, target, () => current).catch(value => value)
+    expect(error).toBeInstanceOf(Error)
+    const authority = consumeConfirmedCompletedFillClaimFailure(error)
+    expect(authority?.scope).toEqual(scope); expect(authority?.binding).toBe(binding)
+    expect(consumeConfirmedCompletedFillClaimFailure(error)).toBeNull(); expect(JSON.stringify(error)).not.toContain(scope.sessionId)
+    expect(consumeCommittedCompletedFillTarget(binding as never)).toBeNull()
+  })
+  it("retains only confirmed claim authority when the post-commit currentness check throws", async () => {
+    const f = fixture(); let committed = false
+    f.query.mockImplementation(async sql => {
+      if (sql === "COMMIT") committed = true
+      return { command: sql, rows: sql.includes('outbox."payload"') ? [{ exact: true }] : [] }
+    })
+    const error = await claimCompletedFillSubmission(f.pool, scope, target, () => { if (committed) throw new Error("private"); return true }).catch(value => value)
+    expect(consumeConfirmedCompletedFillClaimFailure(error)?.binding).toBe(binding)
+    expect(consumeCommittedCompletedFillTarget(binding as never)).toBeNull()
+    expect(error.message).toBe("completed_fill_claim_unavailable")
+  })
+  it("withholds the browser target but preserves a confirmed claim if connection release fails", async () => {
+    const f = fixture(); f.release.mockImplementation(() => { throw new Error("private release detail") })
+    const error = await claimCompletedFillSubmission(f.pool, scope, target, () => true).catch(value => value)
+    expect(consumeConfirmedCompletedFillClaimFailure(error)?.binding).toBe(binding)
+    expect(consumeCommittedCompletedFillTarget(binding as never)).toBeNull()
+    expect(error.message).toBe("completed_fill_claim_unavailable")
+  })
+  it("does not report a confirmed claim if connection release fails before commit", async () => {
+    const f = fixture(); mocks.post.mockResolvedValue(null)
+    f.release.mockImplementation(() => { throw new Error("private release detail") })
+    const error = await claimCompletedFillSubmission(f.pool, scope, target, () => true).catch(value => value)
+    expect(consumeConfirmedCompletedFillClaimFailure(error)).toBeNull()
     expect(consumeCommittedCompletedFillTarget(binding as never)).toBeNull()
   })
   it("discards a connection if rollback cannot be confirmed", async () => {

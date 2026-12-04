@@ -1,15 +1,16 @@
 import { createHash } from "node:crypto"
 import type { ApplyTaskPayload } from "@jobcopilot/shared"
+import { createCompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
 import { DelayedError, UnrecoverableError, type Job } from "bullmq"
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { createCompletedFillAdmission, createCompletedFillJobProcessor, revokeCompletedFillAdmission } from "./application-completed-fill-admission.js"
+import { consumeCompletedFillClaimFailure, consumeCompletedFillClaimHandoff, createCompletedFillAdmission, createCompletedFillJobProcessor, revokeCompletedFillAdmission } from "./application-completed-fill-admission.js"
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 
 const mocks = vi.hoisted(() => {
   const client = { query: vi.fn(), release: vi.fn() }
   const pool = { connect: vi.fn(async () => client) }
   return {
-    client, pool, getPool: vi.fn(() => pool), inspect: vi.fn(), claim: vi.fn(),
+    client, pool, getPool: vi.fn(() => pool), inspect: vi.fn(), claim: vi.fn(), claimFailure: vi.fn(),
     isUserActive: vi.fn(), evaluate: vi.fn(), rateLimit: vi.fn(),
   }
 })
@@ -21,6 +22,7 @@ vi.mock("../rate-limit.js", () => ({ checkRateLimit: mocks.rateLimit }))
 vi.mock("./application-completed-fill-claim.js", async importOriginal => ({
   ...await importOriginal<typeof import("./application-completed-fill-claim.js")>(),
   claimCompletedFillSubmission: mocks.claim,
+  consumeConfirmedCompletedFillClaimFailure: mocks.claimFailure,
 }))
 
 const ownerToken = "bull-worker-lock-token"
@@ -65,9 +67,26 @@ beforeEach(() => {
   mocks.rateLimit.mockResolvedValue({ allowed: true })
   mocks.inspect.mockResolvedValue({ kind: "ready" })
   mocks.claim.mockResolvedValue({})
+  mocks.claimFailure.mockReturnValue(null)
 })
 
 describe("private completed Fill admission", () => {
+  it("hands off the original Job and queue callback once, only while onReady is live", async () => {
+    const f = bind(); let captured: Parameters<typeof consumeCompletedFillClaimHandoff>[0] | undefined
+    let current: (() => boolean) | undefined
+    f.onReady.mockImplementationOnce(async (scope, binding, handoff) => {
+      captured = handoff
+      const received = consumeCompletedFillClaimHandoff(handoff)
+      expect(received?.job).toBe(f.job); expect(received?.isQueuePaused).toBe(f.isQueuePaused)
+      expect(received?.scope).toBe(scope); expect(received?.binding).toBe(binding)
+      expect(received?.target).toEqual(target); expect(Object.isFrozen(received?.target.submitPayload)).toBe(true)
+      expect(received?.current()).toBe(true); current = received?.current
+      expect(consumeCompletedFillClaimHandoff(handoff)).toBeNull()
+    })
+    await createCompletedFillJobProcessor(f.admission, f.isQueuePaused)(f.job as never, ownerToken)
+    expect(current?.()).toBe(false); expect(consumeCompletedFillClaimHandoff(captured!)).toBeNull()
+    expect(consumeCompletedFillClaimHandoff({} as never)).toBeNull()
+  })
   it("hands off the same exact scope after same-client readiness and a committed binding read", async () => {
     const { run, onReady } = bind()
     await run(ownerToken)
@@ -263,9 +282,43 @@ describe("private completed Fill admission", () => {
       if (fault === "drift") job.id = "another-job"
       return {}
     })
-    await expect(createCompletedFillJobProcessor(admission, isQueuePaused)(job as never, ownerToken, abort.signal))
-      .rejects.toMatchObject(unavailable)
+    const error = await createCompletedFillJobProcessor(admission, isQueuePaused)(job as never, ownerToken, abort.signal).catch(value => value)
+    expect(error).toMatchObject(unavailable)
+    const authority = consumeCompletedFillClaimFailure(error)
+    expect(authority?.scope.workerTaskId).toBe(target.workerTaskId); expect(authority?.binding).toBe(await mocks.claim.mock.results[0]?.value)
+    expect(consumeCompletedFillClaimFailure(error)).toBeNull()
+    expect(JSON.stringify(error)).not.toContain(identity.sessionId)
     expect(onReady).not.toHaveBeenCalled()
+  })
+  it("does not manufacture claimed authority for an unconfirmed claim or a forged error", async () => {
+    const f = bind(); mocks.claim.mockRejectedValueOnce(new Error("commit unknown"))
+    const error = await f.run(ownerToken).catch(value => value)
+    expect(error).toMatchObject(unavailable)
+    expect(consumeCompletedFillClaimFailure(error)).toBeNull()
+    expect(consumeCompletedFillClaimFailure(new UnrecoverableError("completed_fill_admission_unavailable"))).toBeNull()
+  })
+  it("preserves exact private authority when C2 confirms commit but loses currentness", async () => {
+    const f = bind()
+    mocks.claim.mockImplementationOnce(async (_pool, scope) => {
+      const binding = createCompletedFillSubmitReservationBinding(scope)
+      mocks.claimFailure.mockReturnValueOnce({ scope, binding })
+      throw new Error("completed_fill_claim_unavailable")
+    })
+    const error = await f.run(ownerToken).catch(value => value)
+    expect(error).toMatchObject(unavailable)
+    const authority = consumeCompletedFillClaimFailure(error)
+    expect(authority?.scope.workerTaskId).toBe(target.workerTaskId); expect(authority?.binding).toBeDefined()
+    expect(consumeCompletedFillClaimFailure(error)).toBeNull(); expect(f.onReady).not.toHaveBeenCalled()
+  })
+  it("rejects a confirmed failure bound to a different execution", async () => {
+    const f = bind()
+    mocks.claim.mockImplementationOnce(async (_pool, scope) => {
+      const binding = createCompletedFillSubmitReservationBinding(scope)
+      mocks.claimFailure.mockReturnValueOnce({ scope: { ...scope, executionId: "foreign" }, binding })
+      throw new Error("completed_fill_claim_unavailable")
+    })
+    const error = await f.run(ownerToken).catch(value => value)
+    expect(consumeCompletedFillClaimFailure(error)).toBeNull(); expect(f.onReady).not.toHaveBeenCalled()
   })
 })
 

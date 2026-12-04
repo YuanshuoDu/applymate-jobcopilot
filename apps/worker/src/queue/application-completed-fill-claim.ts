@@ -8,6 +8,15 @@ import { claimUnattendedSubmissionWithClient, withExactSubmissionClientWrite } f
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 
 const committedTargets = new WeakMap<CompletedFillSubmitReservationBinding, SubmitOutboxIntent>()
+const confirmedFailures = new WeakMap<Error, Readonly<{ scope: Readonly<ApplicationSubmissionStartScope>; binding: CompletedFillSubmitReservationBinding }>>()
+
+/** A confirmed claim that lost currentness grants no browser target, but may be settled by its exact owner. */
+export function consumeConfirmedCompletedFillClaimFailure(error: unknown): Readonly<{ scope: Readonly<ApplicationSubmissionStartScope>; binding: CompletedFillSubmitReservationBinding }> | null {
+  if (!(error instanceof Error)) return null
+  const authority = confirmedFailures.get(error)
+  confirmedFailures.delete(error)
+  return authority ?? null
+}
 
 /** A committed claim is private, bound to its exact delivery, and consumable once. */
 export function consumeCommittedCompletedFillTarget(binding: CompletedFillSubmitReservationBinding): SubmitOutboxIntent | null {
@@ -38,9 +47,11 @@ export async function matchesCompletedFillDelivery(client: PoolClient, scope: Re
 export async function claimCompletedFillSubmission(
   pool: Pool, scope: Readonly<ApplicationSubmissionStartScope>, target: SubmitOutboxIntent, isCurrent: () => boolean,
 ): Promise<CompletedFillSubmitReservationBinding> {
+  scope = Object.freeze({ ...scope })
   target = Object.freeze({ ...target, submitPayload: Object.freeze({ ...target.submitPayload }) })
   const client = await pool.connect()
   let open = false, beginSent = false, commitSent = false, discard = false
+  let committedBinding: CompletedFillSubmitReservationBinding | undefined
   const requireCurrent = () => { if (!isCurrent()) throw new Error("completed_fill_claim_unavailable") }
   try {
     beginSent = true
@@ -63,7 +74,14 @@ export async function claimCompletedFillSubmission(
     commitSent = true
     if ((await client.query("COMMIT")).command !== "COMMIT") throw new Error("completed_fill_claim_unavailable")
     open = false
-    requireCurrent()
+    committedBinding = binding
+    let current = false
+    try { current = isCurrent() } catch { /* The committed claim is no longer usable. */ }
+    if (!current) {
+      const error = new Error("completed_fill_claim_unavailable")
+      confirmedFailures.set(error, Object.freeze({ scope: Object.freeze({ ...scope }), binding }))
+      throw error
+    }
     committedTargets.set(binding, target)
     return binding
   } catch (error: unknown) {
@@ -72,5 +90,14 @@ export async function claimCompletedFillSubmission(
       discard = !rolledBack || rolledBack.command !== "ROLLBACK"
     } else if ((commitSent && open) || (!open && !commitSent && beginSent)) discard = true
     throw error
-  } finally { client.release(discard || undefined) }
+  } finally {
+    try { client.release(discard || undefined) } catch {
+      const error = new Error("completed_fill_claim_unavailable")
+      if (committedBinding) {
+        committedTargets.delete(committedBinding)
+        confirmedFailures.set(error, Object.freeze({ scope, binding: committedBinding }))
+      }
+      throw error
+    }
+  }
 }
