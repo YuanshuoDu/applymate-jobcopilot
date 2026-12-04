@@ -123,11 +123,12 @@ async function disconnectPrismaWithin(client: PrismaClient): Promise<boolean> {
   return await waitUntilSettled(disconnect) && disconnected
 }
 
-function createLockBoundedPrisma(): PrismaClient {
+function createLockBoundedPrisma(bindingApplicationName: string): PrismaClient {
   const url = new URL(databaseUrl!)
   url.searchParams.set("schema", schema)
   url.searchParams.set("options", `-c lock_timeout=${BINDING_LOCK_TIMEOUT_MS}ms`)
-  url.searchParams.set("application_name", applicationName)
+  url.searchParams.set("application_name", bindingApplicationName)
+  url.searchParams.set("connection_limit", "1")
   return new PrismaClient({
     datasources: { db: { url: url.toString() } },
     transactionOptions: { maxWait: 1_000, timeout: BINDING_TRANSACTION_TIMEOUT_MS },
@@ -315,6 +316,11 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
       const worker = workerClient
       const observer = observerClient
       await worker.query("BEGIN")
+      const writerPidRows = await worker.query("SELECT pg_backend_pid() AS pid")
+      const writerPid = writerPidRows.rows[0]?.pid
+      if (writerPidRows.rows.length !== 1 || typeof writerPid !== "number" || !Number.isSafeInteger(writerPid) || writerPid <= 0) {
+        throw new Error("Legacy outcome writer backend identity unavailable")
+      }
       await worker.query("SELECT set_config($1, $2, true)", ["app.user_id", workerFirst.userId])
       const outcome = (async () => {
         const result = await persistLegacyApplicationTaskOutcome(worker as unknown as Parameters<typeof persistLegacyApplicationTaskOutcome>[0], {
@@ -331,8 +337,15 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
       outcomePromise = outcome
       await waitForSignal(writerHasLock, "legacy outcome writer lock")
 
-      const bindingDb = createLockBoundedPrisma()
+      const bindingApplicationName = `applymate-fill-bind-${randomUUID()}`
+      const bindingDb = createLockBoundedPrisma(bindingApplicationName)
       bindingPrisma = bindingDb
+      const bindingPidRows = await bindingDb.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`
+      const bindingPid = bindingPidRows[0]?.pid
+      if (bindingPidRows.length !== 1 || typeof bindingPid !== "number" || !Number.isSafeInteger(bindingPid)
+        || bindingPid <= 0 || bindingPid === writerPid) {
+        throw new Error("Dedicated binding backend identity unavailable")
+      }
       const bindingAttempt = startApplicationFillForReview(bindingDb, {
         sessionId: workerFirst.sessionId, userId: workerFirst.userId, applicationTaskId: workerFirst.taskId,
         clientMessageId: `race-worker-first-${randomUUID()}`,
@@ -340,10 +353,14 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
       bindingAttemptPromise = bindingAttempt
       let blocked = false
       for (let attempt = 0; attempt < 200; attempt++) {
-        const state = await observer.query(`SELECT pid FROM pg_stat_activity
-          WHERE wait_event_type = 'Lock' AND query ILIKE '%agent_sessions%' AND query ILIKE '%FOR UPDATE%'
-            AND application_name = $1`, [applicationName])
-        if (state.rows.length > 0) {
+        const state = await observer.query(`SELECT pid, wait_event_type = 'Lock' AS waiting,
+          $2::integer = ANY(pg_blocking_pids(pid)) AS blocked_by_writer FROM pg_stat_activity
+          WHERE application_name = $1 AND datname = current_database() AND backend_type = 'client backend'`,
+        [bindingApplicationName, writerPid])
+        if (state.rows.length > 1 || (state.rows.length === 1 && state.rows[0]?.pid !== bindingPid)) {
+          throw new Error("Dedicated binding backend identity changed or was ambiguous")
+        }
+        if (state.rows.length === 1 && state.rows[0]?.waiting === true && state.rows[0]?.blocked_by_writer === true) {
           blocked = true
           break
         }
