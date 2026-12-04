@@ -58,18 +58,50 @@ export function turnEngineOwnerConflict(resource: string): Error {
   return error
 }
 
-export async function turnEngineTenantTransaction<T>(pool: TurnEnginePool, userId: string, work: (client: TurnEngineQueryClient) => Promise<T>): Promise<T> {
-  const client = await pool.connect(); let committed = false
+export class TurnEngineCommitUnconfirmedError extends Error {
+  constructor(cause?: unknown) { super("Turn transaction commit was not confirmed", { cause }); this.name = "TurnEngineCommitUnconfirmedError" }
+}
+
+const guardedTransactions = new WeakMap<object, TurnEnginePool>()
+/** True only during this Pool's strictly acknowledged transaction callback. */
+export function isGuardedTurnEngineTransaction(pool: TurnEnginePool, client: TurnEngineQueryClient): boolean {
+  return !!client && typeof client === "object" && guardedTransactions.get(client) === pool
+}
+
+export async function turnEngineTenantTransaction<T>(pool: TurnEnginePool, userId: string, work: (client: TurnEngineQueryClient) => Promise<T>,
+  options?: Readonly<{ requireCommitAcknowledgement?: boolean }>): Promise<T> {
+  const client = await pool.connect(); let committed = false, commitSent = false, bound = false; let discard: Error | undefined
   try {
     await client.query("BEGIN")
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", userId])
-    const result = await work(client)
-    await client.query("COMMIT"); committed = true
+    if (options?.requireCommitAcknowledgement) {
+      if (guardedTransactions.has(client)) throw new Error("turn_transaction_client_already_bound")
+      guardedTransactions.set(client, pool); bound = true
+    }
+    let result: T
+    try { result = await work(client) }
+    finally { if (bound) { guardedTransactions.delete(client); bound = false } }
+    if (options?.requireCommitAcknowledgement) {
+      commitSent = true
+      try {
+        const reply = await client.query("COMMIT")
+        if (reply.command !== "COMMIT") throw new Error("unexpected_commit_command")
+      } catch (error: unknown) {
+        discard = new TurnEngineCommitUnconfirmedError(error)
+        throw discard
+      }
+    } else await client.query("COMMIT")
+    committed = true
     return result
   } catch (error: unknown) {
-    if (!committed) await client.query("ROLLBACK").catch(() => undefined)
+    if (!committed && !commitSent) {
+      try {
+        const reply = await client.query("ROLLBACK")
+        if (options?.requireCommitAcknowledgement && reply.command !== "ROLLBACK") discard = new Error("turn_transaction_rollback_unconfirmed")
+      } catch { if (options?.requireCommitAcknowledgement) discard = new Error("turn_transaction_rollback_unconfirmed") }
+    }
     throw error
-  } finally { client.release() }
+  } finally { if (bound) guardedTransactions.delete(client); if (discard) client.release(discard); else client.release() }
 }
 
 export async function lockTurnEngineOwnedTurn(client: TurnEngineQueryClient, owner: ExecutionOwnerFence, allowWaiting = false): Promise<boolean> {

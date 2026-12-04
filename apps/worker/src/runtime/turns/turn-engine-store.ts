@@ -28,7 +28,7 @@ function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: nu
   }
 }
 export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: TurnEngineTerminalGuard,
-  options: { readonly enableJobSourceProofWrites?: boolean; readonly freshObjectiveAgendaAdmissionObserver?: FreshObjectiveAdmissionObserver } = {}): TurnEngineStore {
+  options: { readonly enableJobSourceProofWrites?: boolean; readonly freshObjectiveAgendaAdmissionObserver?: FreshObjectiveAdmissionObserver; readonly orphanModelStartAuthority?: import("./turn-orphan-model-start-authority.js").OrphanModelStartAuthority } = {}): TurnEngineStore {
   const enableJobSourceProofWrites = options.enableJobSourceProofWrites ?? process.env.AGENT_SCOUT_JOB_SOURCE_PROOF_WRITES_ENABLED === "true"
   return attachTurnQuestionStore({
     async resolveNativeSemanticProgressMode(input) {
@@ -226,12 +226,13 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
       })
     },
     async appendEvent(input, proof): Promise<{ id: string }> {
+      if (!proof && input.type === "model.started" && options.orphanModelStartAuthority !== undefined) throw conflict("private model start admission")
       if (!proof) return (await appendTurnEngineEventBatch(pool, [input]))[0]!
       return appendAfterAgendaAdmission(pool, input, client => {
         if ("retirement" in proof) return admitAgendaSuccessorModelStart(client, proof, input)
         if ("kind" in proof) return admitFreshObjectiveAgendaModelStart(client, proof, input, options.freshObjectiveAgendaAdmissionObserver)
         return admitCommittedAgendaModelStart(client, proof, input)
-      }, true)
+      }, true, options.orphanModelStartAuthority)
     },
     async appendEvents(inputs): Promise<readonly { id: string }[]> { return appendTurnEngineEventBatch(pool, inputs) },
     async recordFinalResponse(input) {

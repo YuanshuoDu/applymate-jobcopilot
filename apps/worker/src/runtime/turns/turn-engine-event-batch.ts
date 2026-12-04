@@ -3,8 +3,7 @@ import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import { canonicalJson } from "@jobcopilot/shared"
 import type { ExecutionOwnerFence, TaskExecutionOwnerFence } from "../execution-owner.js"
 import { STEERING_MARKER_EVENT_TYPE } from "../context/steering-marker.js"
-import {
-  acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness,
+import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness,
   type RootTaskHistoryChronologyBoundary, type RootTaskHistoryChronologyLock,
 } from "../context/root-task-history-chronology-witness.js"
 import { matchesAgentOutboxIdentity, type AgentOutboxIdentity, type AgentOutboxPayload } from "../outbox-identity.js"
@@ -14,7 +13,12 @@ import { assertCurrentItemLineage, lockTurnEngineOpenSession as lockOpenSession,
 import { toRepositoryJson, type TurnEngineEventInput } from "./turn-engine-types.js"
 import { projectWaitCallEventContent } from "./turn-execution-wait-event-projection.js"
 import { safeSubagentWaitJson, waitResult } from "../subagents/durable-subagent-wait-store.js"
-
+const newModelStartReceipts = new WeakMap<object, { client: QueryClient; event: TurnEngineEventInput; xid: string }>()
+export function consumeNewModelStartReceipt(receipt: unknown, client: QueryClient, event: TurnEngineEventInput, xid: string): boolean {
+  if (!receipt || typeof receipt !== "object") return false
+  const saved = newModelStartReceipts.get(receipt); newModelStartReceipts.delete(receipt)
+  return saved?.client === client && saved.event === event && saved.xid === xid
+}
 function json(value: RepositoryJsonValue): string { return JSON.stringify(value) }
 function outboxPayload(input: { owner: ExecutionOwnerFence; eventId: string; itemId: string | null; sequence: string; type: string; actor: string; correlationId: string; causationId: string | null; idempotencyKey: string; payload: RepositoryJsonValue }): AgentOutboxPayload {
   return { eventId: input.eventId, sessionId: input.owner.sessionId, turnId: input.owner.turnId, taskId: input.owner.taskId,
@@ -44,31 +48,24 @@ function startBoundary(input: TurnEngineEventInput): RootTaskHistoryChronologyBo
 function chronologyInput(owner: Extract<ExecutionOwnerFence, { kind: "turn" }>, boundary: RootTaskHistoryChronologyBoundary, boundaryEventId: string) {
   return { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId, boundary, boundaryEventId }
 }
-
-export async function appendTurnEngineEventBatch(pool: TurnEnginePool, inputs: readonly TurnEngineEventInput[], transactionClient?: QueryClient): Promise<readonly { id: string }[]> {
-  return appendEventBatch(pool, inputs, transactionClient)
+export async function appendTurnEngineEventBatch(pool: TurnEnginePool, inputs: readonly TurnEngineEventInput[], transactionClient?: QueryClient,
+  options?: Readonly<{ requireNewModelStart?: boolean }>): Promise<readonly { id: string }[]> {
+  const event = inputs[0]
+  if (options?.requireNewModelStart && (!transactionClient || inputs.length !== 1 || !event || event.type !== "model.started" || event.itemId !== null
+    || event.actor !== undefined || event.owner.kind !== "turn" || event.owner.taskId !== event.owner.rootTaskId || !event.id.trim() || event.id !== event.id.trim()
+    || !event.correlationId.trim() || event.correlationId !== event.correlationId.trim() || event.idempotencyKey !== `turn:${event.owner.turnId}:event:model-started:${event.correlationId}`)) throw conflict("new root model-start transaction")
+  return appendEventBatch(pool, inputs, transactionClient, undefined, options?.requireNewModelStart === true)
 }
-
-export type ChildWaitSourceLifecycleEventBatch = Readonly<{
-  owner: TaskExecutionOwnerFence
-  waitId: string
-  sourceStepId: string
-  sourceAttempt: number
-  callItemId: string
-  resultItemId: string
-  toolCallId: string
-  events: readonly TurnEngineEventInput[]
-}>
-
+export type ChildWaitSourceLifecycleEventBatch = Readonly<{ owner: TaskExecutionOwnerFence; waitId: string; sourceStepId: string; sourceAttempt: number
+  callItemId: string; resultItemId: string; toolCallId: string; events: readonly TurnEngineEventInput[] }>
 /** Replays only the four completion events for a validated historical consumed child wait. */
 export async function appendChildWaitSourceLifecycleEventBatch(pool: TurnEnginePool, proof: ChildWaitSourceLifecycleEventBatch,
   transactionClient: QueryClient): Promise<readonly { id: string }[]> {
   if (!transactionClient || proof.events.length !== 4) throw conflict("historical child wait requires exact transaction batch")
   return appendEventBatch(pool, proof.events, transactionClient, proof)
 }
-
 async function appendEventBatch(pool: TurnEnginePool, inputs: readonly TurnEngineEventInput[], transactionClient?: QueryClient,
-  historical?: ChildWaitSourceLifecycleEventBatch): Promise<readonly { id: string }[]> {
+  historical?: ChildWaitSourceLifecycleEventBatch, requireNewModelStart = false): Promise<readonly { id: string }[]> {
   if (inputs.length === 0) return []
   const owner = inputs[0]!.owner
   if (inputs.some(input => input.owner.kind !== owner.kind || input.owner.userId !== owner.userId || input.owner.sessionId !== owner.sessionId
@@ -96,6 +93,7 @@ async function appendEventBatch(pool: TurnEnginePool, inputs: readonly TurnEngin
       const causationId = previousId ?? input.causationId
       let eventId: string, eventSequence: string, created = false
       if (existing.rows[0]) {
+        if (requireNewModelStart) throw conflict("model-start replay")
         const row = existing.rows[0]
         if (row.taskId !== owner.taskId || row.turnId !== owner.turnId || row.itemId !== input.itemId || row.type !== input.type
           || row.correlationId !== input.correlationId || row.causationId !== causationId || String(row.actor) !== actor || !sameEventPayload(row.type, row.payload, input.payload)) throw conflict(`event ${input.idempotencyKey} identity`)
@@ -127,13 +125,16 @@ async function appendEventBatch(pool: TurnEnginePool, inputs: readonly TurnEngin
         } else await readRootTaskHistoryChronologyWitness(client, witnessInput)
       }
       await projectRootTerminalEvent(client, owner, input.type, eventId)
-      result.push({ id: eventId }); previousId = eventId
+      const xid = requireNewModelStart ? await client.query<{ xid: string }>('SELECT pg_current_xact_id()::text AS "xid"') : undefined
+      if (requireNewModelStart && (xid?.rows.length !== 1 || typeof xid.rows[0]?.xid !== "string" || !xid.rows[0].xid)) throw conflict("model-start transaction identity")
+      const saved = requireNewModelStart ? Object.freeze({ id: eventId }) : { id: eventId }
+      if (requireNewModelStart && created) newModelStartReceipts.set(saved, { client, event: input, xid: xid!.rows[0]!.xid })
+      result.push(saved); previousId = eventId
     }
     return result
   }
   return transactionClient ? append(transactionClient) : tenantTransaction(pool, owner.userId, append)
 }
-
 function record(value: unknown): Row { return value && typeof value === "object" && !Array.isArray(value) ? value as Row : {} }
 function exactKeys(value: Row, keys: readonly string[]): boolean { return Object.keys(value).sort().join("\0") === [...keys].sort().join("\0") }
 function ids(value: unknown, minimum = 1): string[] | undefined {
@@ -172,7 +173,6 @@ function sourceResultId(taskId: string, waitId: string, callId: string): string 
 }
 const TERMINAL_WAIT_TASK = new Set(["completed", "failed", "interrupted", "cancelled", "closed", "passed", "skipped"])
 const VALID_WAIT_TASK = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user", ...TERMINAL_WAIT_TASK])
-
 async function assertHistoricalChildWaitEvents(client: QueryClient, ownerFence: ExecutionOwnerFence, proof: ChildWaitSourceLifecycleEventBatch, inputs: readonly TurnEngineEventInput[]): Promise<ReadonlySet<string>> {
   const { owner, waitId, sourceStepId, sourceAttempt, callItemId, resultItemId, toolCallId } = proof
   if (ownerFence.kind !== "task" || !sameOwner(owner, ownerFence) || !Number.isSafeInteger(sourceAttempt)

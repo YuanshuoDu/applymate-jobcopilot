@@ -6,12 +6,14 @@ import { committedAgendaHasNoActiveWork, readStoredInputBoundStepAgenda } from "
 import { committedAgendaRetirement, readStoredAgendaPredecessor, retireCommittedAgendaStep,
   type AgendaStepRetirement, type AgendaSupersession } from "./turn-committed-agenda-supersession.js"
 import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
-import { turnEngineTenantTransaction, type TurnEnginePool } from "./turn-engine-owner-sql.js"
+import { turnEngineTenantTransaction, TurnEngineCommitUnconfirmedError, type TurnEnginePool } from "./turn-engine-owner-sql.js"
 import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
 import { hasExactConsumedStepInputs, parsePreAgendaStep, readBoundAgendaSteer, readPreAgendaSuccessor, SUPERSEDED_AGENDA_STEP_REASON,
   type PreAgendaStep } from "./turn-pre-agenda-resume.js"
 import { TurnEngineError, type TurnEngineEventInput } from "./turn-engine-types.js"
 import { prepareOrphanModelStartWitness } from "./turn-orphan-model-start-binding.js"
+import { assertOrphanModelStartAuthority, beginOrphanModelStartAuthority, registerOrphanModelStartAuthority,
+  revokeOrphanModelStartAuthority, type OrphanModelStartAuthority } from "./turn-orphan-model-start-authority.js"
 
 type Client = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
@@ -84,18 +86,29 @@ export async function admitAgendaSuccessorModelStart(client: Client, binding: Ag
 
 /** Serialize model admission and exact supersession through the same tenant transaction. */
 export async function appendAfterAgendaAdmission(pool: TurnEnginePool, input: TurnEngineEventInput,
-  admit: (client: Client) => Promise<AgendaSupersession | null>, recordOrdinaryStart = false): Promise<{ id: string }> {
+  admit: (client: Client) => Promise<AgendaSupersession | null>, recordOrdinaryStart = false,
+  authority?: OrphanModelStartAuthority): Promise<{ id: string }> {
+  if (authority !== undefined) assertOrphanModelStartAuthority(pool, authority)
   let closingAgenda = false
   const result = await turnEngineTenantTransaction(pool, input.owner.userId, async client => {
-    const append = async (event: TurnEngineEventInput) => (await appendTurnEngineEventBatch(pool, [event], client))[0]!
+    let startScope: object | undefined
+    const append = async (event: TurnEngineEventInput) => (await appendTurnEngineEventBatch(pool, [event], client,
+      authority && event.type === "model.started" ? { requireNewModelStart: true } : undefined))[0]!
     const supersede = await admit(client)
     closingAgenda = supersede !== null
     if (supersede) return { retired: await retireCommittedAgendaStep(client, { ...supersede, owner: input.owner, append }) }
     const recordStart = recordOrdinaryStart ? await prepareOrphanModelStartWitness(client, input) : undefined
-    const admitted = await append(input)
-    if (recordStart) await recordStart(admitted.id)
-    return { admitted }
-  }).catch((error: unknown) => { throw closingAgenda ? new TurnStateRefreshRetryError() : error })
+    if (authority && !recordStart) throw new Error("orphan_model_start_authority_unavailable")
+    if (authority) startScope = await beginOrphanModelStartAuthority(pool, authority, client, input)
+    try {
+      const admitted = await append(input)
+      if (recordStart) await recordStart(admitted.id)
+      if (startScope) await registerOrphanModelStartAuthority(startScope, client, input, admitted)
+      return { admitted }
+    } finally { if (startScope) revokeOrphanModelStartAuthority(startScope) }
+  }, authority ? { requireCommitAcknowledgement: true } : undefined).catch((error: unknown) => {
+    throw closingAgenda && !(error instanceof TurnEngineCommitUnconfirmedError) ? new TurnStateRefreshRetryError() : error
+  })
   if (result.retired) throw committedAgendaRetirement(result.retired)
   return result.admitted
 }

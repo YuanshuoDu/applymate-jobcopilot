@@ -2,12 +2,13 @@ import { createHash } from "node:crypto"
 import { describe, expect, it, vi } from "vitest"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import type pg from "pg"
-import { appendChildWaitSourceLifecycleEventBatch, appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
+import { appendChildWaitSourceLifecycleEventBatch, appendTurnEngineEventBatch, consumeNewModelStartReceipt } from "./turn-engine-event-batch.js"
 import { TurnExecutionEventWriter } from "./turn-execution-events.js"
 import { safeSubagentWaitJson, waitResult } from "../subagents/durable-subagent-wait-store.js"
 import { projectWaitCallEventContent } from "./turn-execution-wait-event-projection.js"
 import type { TurnExecutionOptions } from "./turn-execution-types.js"
 import type { TurnEngineEventInput } from "./turn-engine-types.js"
+import type { TurnEngineQueryClient } from "./turn-engine-owner-sql.js"
 
 const owner = { kind: "turn" as const, userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "root-1",
   rootTaskId: "root-1", ownerId: "owner-1", leaseVersion: 1, leaseExpiresAt: new Date("2026-10-20T12:01:00Z") }
@@ -23,8 +24,9 @@ function fixture() {
   const client = { query: vi.fn(async (sql: string, values?: unknown[]) => {
     calls.push({ sql, values })
     if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config") || sql.includes("pg_advisory_xact_lock")) return { rows: [], rowCount: 1 }
-    if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "101" }], rowCount: 1 }
+    if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "101", xid: "101" }], rowCount: 1 }
     if (sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")) return { rows: [{ id: owner.sessionId }], rowCount: 1 }
+    if (sql.includes('SELECT session."id" FROM "agent_sessions" AS session')) return { rows: [{ id: owner.sessionId }], rowCount: 1 }
     if (sql.includes('SELECT turn."id"')) return { rows: [{ id: owner.turnId }], rowCount: 1 }
     if (sql.includes('FROM "agent_events"')) {
       if (sql.includes('WHERE "id"=$1 AND "sessionId"=$2')) {
@@ -84,6 +86,75 @@ function defaultEventWriter(fake: ReturnType<typeof fixture>, submitted: TurnEng
 }
 
 describe("TurnEngine event batch chronology", () => {
+  it("requires a genuinely new exact root model start on the supplied client, while default replay remains unchanged", async () => {
+    const f = fixture()
+    const client = f.client as unknown as TurnEngineQueryClient
+    const start: TurnEngineEventInput = { owner, id: "model-start-1", itemId: null, type: "model.started", correlationId: "step-1",
+      causationId: "agenda-1", idempotencyKey: `turn:${owner.turnId}:event:model-started:step-1`,
+      payload: { taskId: owner.taskId, provider: "fixture", model: "fixture" } }
+    const [receipt] = await appendTurnEngineEventBatch(f.pool, [start], client, { requireNewModelStart: true })
+    expect(receipt).toEqual({ id: start.id })
+    expect(consumeNewModelStartReceipt({ ...receipt }, client, start, "101")).toBe(false)
+    expect(consumeNewModelStartReceipt(receipt, client, start, "101")).toBe(true)
+    expect(consumeNewModelStartReceipt(receipt, client, start, "101")).toBe(false)
+    expect(f.pool.connect).not.toHaveBeenCalled()
+    expect(f.events.get(start.idempotencyKey)).toMatchObject({ id: start.id, type: "model.started" })
+    expect(f.outboxes.has(`agent-event:${start.id}`)).toBe(true)
+    const writes = f.calls.filter(call => call.sql.includes('INSERT INTO "agent_events"')).length
+    await expect(appendTurnEngineEventBatch(f.pool, [start], client, { requireNewModelStart: true })).rejects.toThrow()
+    expect(f.calls.filter(call => call.sql.includes('INSERT INTO "agent_events"'))).toHaveLength(writes)
+    const [replay] = await appendTurnEngineEventBatch(f.pool, [start], client)
+    expect(replay).toEqual({ id: start.id })
+    expect(consumeNewModelStartReceipt(replay, client, start, "101")).toBe(false)
+  })
+  it("rejects missing client, multiple events, non-root and wrong event identity before any write", async () => {
+    const f = fixture()
+    const client = f.client as unknown as TurnEngineQueryClient
+    const start: TurnEngineEventInput = { owner, id: "model-start-1", itemId: null, type: "model.started", correlationId: "step-1",
+      causationId: "agenda-1", idempotencyKey: `turn:${owner.turnId}:event:model-started:step-1`,
+      payload: { taskId: owner.taskId, provider: "fixture", model: "fixture" } }
+    await expect(appendTurnEngineEventBatch(f.pool, [start], undefined, { requireNewModelStart: true })).rejects.toThrow()
+    await expect(appendTurnEngineEventBatch(f.pool, [start, start], client, { requireNewModelStart: true })).rejects.toThrow()
+    await expect(appendTurnEngineEventBatch(f.pool, [{ ...start, owner: { ...owner, taskId: "other" } }], client,
+      { requireNewModelStart: true })).rejects.toThrow()
+    await expect(appendTurnEngineEventBatch(f.pool, [{ ...start, idempotencyKey: "wrong" }], client,
+      { requireNewModelStart: true })).rejects.toThrow()
+    await expect(appendTurnEngineEventBatch(f.pool, [{ ...start, type: "model.completed" }], client,
+      { requireNewModelStart: true })).rejects.toThrow()
+    expect(f.calls).toEqual([])
+    expect(f.pool.connect).not.toHaveBeenCalled()
+  })
+  it("rejects a foreign or unavailable Session before creating the model event", async () => {
+    const f = fixture()
+    const client = f.client as unknown as TurnEngineQueryClient
+    f.client.query.mockResolvedValueOnce({ rows: [], rowCount: 0 })
+    const start: TurnEngineEventInput = { owner, id: "model-start-1", itemId: null, type: "model.started", correlationId: "step-1",
+      causationId: "agenda-1", idempotencyKey: `turn:${owner.turnId}:event:model-started:step-1`,
+      payload: { taskId: owner.taskId, provider: "fixture", model: "fixture" } }
+    await expect(appendTurnEngineEventBatch(f.pool, [start], client, { requireNewModelStart: true })).rejects.toThrow()
+    expect(f.events.size).toBe(0)
+    expect(f.outboxes.size).toBe(0)
+  })
+  it.each(["client", "event", "xid"] as const)("consumes and rejects a receipt presented with a different %s", async mismatch => {
+    const f = fixture(), client = f.client as unknown as TurnEngineQueryClient
+    const start: TurnEngineEventInput = { owner, id: "model-start-1", itemId: null, type: "model.started", correlationId: "step-1",
+      causationId: "agenda-1", idempotencyKey: `turn:${owner.turnId}:event:model-started:step-1`,
+      payload: { taskId: owner.taskId, provider: "fixture", model: "fixture" } }
+    const [receipt] = await appendTurnEngineEventBatch(f.pool, [start], client, { requireNewModelStart: true })
+    const otherClient = fixture().client as unknown as TurnEngineQueryClient
+    expect(consumeNewModelStartReceipt(receipt, mismatch === "client" ? otherClient : client,
+      mismatch === "event" ? { ...start } : start, mismatch === "xid" ? "102" : "101")).toBe(false)
+    expect(consumeNewModelStartReceipt(receipt, client, start, "101")).toBe(false)
+  })
+  it("does not grant a receipt for a default newly inserted model start", async () => {
+    const f = fixture(), client = f.client as unknown as TurnEngineQueryClient
+    const start: TurnEngineEventInput = { owner, id: "model-start-1", itemId: null, type: "model.started", correlationId: "step-1",
+      causationId: "agenda-1", idempotencyKey: `turn:${owner.turnId}:event:model-started:step-1`,
+      payload: { taskId: owner.taskId, provider: "fixture", model: "fixture" } }
+    const [receipt] = await appendTurnEngineEventBatch(f.pool, [start], client)
+    expect(consumeNewModelStartReceipt(receipt, client, start, "101")).toBe(false)
+    expect(f.calls.some(call => call.sql.includes("pg_current_xact_id"))).toBe(false)
+  })
   it("binds a random writer start ID across first write, idempotent replay, and strict identity rejection", async () => {
     const fake = fixture(), submitted: TurnEngineEventInput[] = []
     const startKey = `turn:${owner.turnId}:event:turn-started`

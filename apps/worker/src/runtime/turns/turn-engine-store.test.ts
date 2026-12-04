@@ -6,6 +6,7 @@ import { steeringMarkerIdempotencyKey, type SteeringMarkerPayload } from "../con
 import { SessionPauseRequestedError, SESSION_WORK_ADMISSION } from "../session-gate.js"
 import { TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, type TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
 import { ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE } from "../context/root-task-history-chronology-witness.js"
+import { prepareOrphanModelStartAuthority } from "./turn-orphan-model-start-authority.js"
 
 const { updateRootObjectiveHistoryProjectionMock, cleanupFailedRootTaskGraphMock } = vi.hoisted(() => ({
   updateRootObjectiveHistoryProjectionMock: vi.fn(async () => true), cleanupFailedRootTaskGraphMock: vi.fn(async () => undefined),
@@ -124,6 +125,17 @@ function interruptedStepFixture(input: {
 }
 
 describe("PostgreSQL TurnEngine store", () => {
+  it("does not fall back to ordinary model start when the private lane lacks agenda admission", async () => {
+    const fixture = turnStartBudgetFixture({ budgetSnapshot: {} })
+    const register = vi.fn(async () => true)
+    const authority = prepareOrphanModelStartAuthority(fixture.pool, register)
+    const store = createPgTurnEngineStore(fixture.pool, undefined, { orphanModelStartAuthority: authority })
+    await expect(store.appendEvent({ owner, id: "model-start", type: "model.started", itemId: null, correlationId: "step-b",
+      causationId: "agenda-b", idempotencyKey: "turn:turn-1:event:model-started:step-b", payload: {} })).rejects.toThrow(/private model start admission/)
+    expect(fixture.pool.connect).not.toHaveBeenCalled()
+    expect(register).not.toHaveBeenCalled()
+  })
+
   it("rolls back a committed-agenda model start without an actual one-use reopen proof", async () => {
     const fixture = turnStartBudgetFixture({ budgetSnapshot: {} })
     const store = createPgTurnEngineStore(fixture.pool)
