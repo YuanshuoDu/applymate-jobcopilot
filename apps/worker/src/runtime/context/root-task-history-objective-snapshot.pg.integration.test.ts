@@ -23,6 +23,7 @@ import {
 } from "./root-task-history-chronology-witness.js"
 import { createPgDirectRootTaskHistoryStore, type DirectRootTaskHistoryLoadInput } from "./root-task-history-direct-store.js"
 import { readRootTaskHistoryFence } from "./root-task-history-fence.js"
+import { revalidateRootTaskHistoryCertifiedReplay } from "./root-task-history-certified-replay.js"
 import { withRootTaskHistoryObjectiveSnapshot, ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE,
   ROOT_TASK_HISTORY_SEARCH_FOOTPRINT_SNAPSHOT_EVENT_TYPE } from "./root-task-history-objective-snapshot.js"
 import { rootTaskHistoryObjectiveCountsKey } from "./root-task-history-objective-snapshot-counts.js"
@@ -1948,6 +1949,63 @@ async function readOwnerBuildPlannerSnapshot(observer: Pool, anchor: BuildWitnes
   return { snapshot, counts }
 }
 
+async function revalidateNativeOwnerBuildReplay(observer: Pool, anchor: BuildWitnessAnchor & { rootTaskId: string }, stepId: string,
+  original: Awaited<ReturnType<typeof readOwnerBuildPlannerSnapshot>>, sources: readonly BuildWitnessCountedSource[]) {
+  return buildWitnessTransaction(observer, anchor.userId, async client => {
+    const current = await client.query<{ leaseOwnerId: string; leaseVersion: number; leaseStartedAt: Date | string; leaseExpiresAt: Date | string;
+      rootAttemptCount: number }>('SELECT turn."leaseOwnerId",turn."leaseVersion",turn."leaseStartedAt",turn."leaseExpiresAt",root."attemptCount" AS "rootAttemptCount"'
+      + ' FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"'
+      + ' WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND root."id"=$4 AND root."parentTaskId" IS NULL',
+    [anchor.turnId, anchor.sessionId, anchor.userId, anchor.rootTaskId])
+    const row = current.rows[0]
+    ownerBuildCheck(current.rows.length === 1 && row?.leaseOwnerId && Number.isSafeInteger(Number(row.leaseVersion))
+      && Number(row.rootAttemptCount) >= 1, "replay_current_lease_unproved")
+    const lease = { userId: anchor.userId, sessionId: anchor.sessionId, turnId: anchor.turnId, ownerId: row.leaseOwnerId,
+      leaseVersion: Number(row.leaseVersion), leaseStartedAt: new Date(row.leaseStartedAt), leaseExpiresAt: new Date(row.leaseExpiresAt) }
+    const input = { lease, rootTaskId: anchor.rootTaskId, rootAttemptCount: Number(row.rootAttemptCount), stepId, now: new Date(),
+      crossSessionRootTaskHistoryEnabled: true as const, explicitObjectiveHistoryEnabled: true as const }
+    const chronology = await acquireRootTaskHistoryChronologyLock(client, anchor.userId)
+    const fence = await readRootTaskHistoryFence(client, input)
+    ownerBuildCheck(fence, "replay_current_fence_missing")
+    ownerBuildCheck(fence.currentOrigin === EXPLICIT_OBJECTIVE_HISTORY_ORIGIN, "replay_current_fence_unproved")
+    const ids = sources.map(source => source.turnId)
+    const terminals = await client.query<{ turnId: string; sequence: string }>(
+      'SELECT turn."id" AS "turnId",event."sequence"::text AS "sequence" FROM "agent_turns" AS turn'
+      + ' JOIN "agent_events" AS event ON event."id"=turn."terminalEventId" AND event."sessionId"=turn."sessionId"'
+      + ' WHERE turn."id"=ANY($1::text[]) AND turn."userId"=$2 AND turn."status" IN (\'completed\',\'failed\',\'interrupted\')',
+    [ids, anchor.userId])
+    const terminalByTurn = new Map(terminals.rows.map(value => [value.turnId, value.sequence]))
+    ownerBuildCheck(terminals.rows.length === sources.length && sources.every(source => terminalByTurn.has(source.turnId)),
+      "replay_terminal_sequence_unproved")
+    const outcomes = original.snapshot.payload.outcomes.map(value => {
+      const source = sources.find(candidate => candidate.turnId === value.sourceTurnId && candidate.rootTaskId === value.sourceRootTaskId)
+      const terminalSequence = source && terminalByTurn.get(source.turnId)
+      ownerBuildCheck(Boolean(source && terminalSequence && value.sourceSessionDiffers === true
+        && value.terminalXid8 === source.xid8 && value.terminalWitnessEventId === source.witnessId), "replay_snapshot_binding_unproved")
+      return { sourceTurnId: value.sourceTurnId, sourceRootTaskId: value.sourceRootTaskId, terminalSequence: BigInt(terminalSequence!),
+        terminalXid8: value.terminalXid8, terminalWitnessEventId: value.terminalWitnessEventId, sourceSessionDiffers: true,
+        taskGraph: { revision: 1, nodes: [] }, sourceNodeOrdinals: value.sourceNodeOrdinals }
+    })
+    const result = await revalidateRootTaskHistoryCertifiedReplay(client, input, fence, chronology, outcomes)
+    ownerBuildCheck(result.every(value => outcomes.includes(value)), "replay_outcome_identity_changed")
+    return result
+  })
+}
+
+async function withBusyOwnerBuildGraph<T>(observer: Pool, rootTaskIds: readonly string[], operation: () => Promise<T>): Promise<T> {
+  const blocker = await observer.connect()
+  try {
+    ownerBuildCheck((await blocker.query("BEGIN")).command === "BEGIN", "replay_blocker_begin_unconfirmed")
+    const locked = await blocker.query<{ id: string }>('SELECT "id" FROM "sub_agent_tasks" WHERE "id"=ANY($1::text[]) FOR UPDATE', [rootTaskIds])
+    ownerBuildCheck(locked.rows.length === rootTaskIds.length && rootTaskIds.every(id => locked.rows.some(row => row.id === id)),
+      "replay_blocker_lock_unconfirmed")
+    return await operation()
+  } finally {
+    await blocker.query("ROLLBACK").catch(() => undefined)
+    blocker.release()
+  }
+}
+
 function ownerBuildRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
@@ -2595,6 +2653,19 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     const admittedDispatch = probeChildren.dispatches[0]
     ownerBuildCheck(probeChildren.dispatches.length === 1 && admittedDispatch?.taskId === plan.taskId
       && admittedDispatch.rootTaskId === plan.rootTaskId && await childQueue.isPaused(), "probe_child_dispatch_unproved")
+    stage = "replay_lock_contention"
+    const replayAnchor = { ...probe, rootTaskId: plan.rootTaskId }
+    const blockedReplay = await withBusyOwnerBuildGraph(observer, [source.rootTaskId, retained.rootTaskId], () =>
+      revalidateNativeOwnerBuildReplay(observer, replayAnchor, plan.stepId, original, [source, retained]))
+    ownerBuildCheck(blockedReplay.length === 0, "replay_lock_timeout_exposed_history")
+    const unlockedReplay = await revalidateNativeOwnerBuildReplay(observer, replayAnchor, plan.stepId, original, [source, retained])
+    ownerBuildCheck(unlockedReplay.length === original.snapshot.payload.outcomes.length
+      && unlockedReplay.every(value => value.sourceSessionDiffers === true), "replay_after_unlock_unproved")
+    const unchanged = await readOwnerBuildPlannerSnapshot(observer, probe, [source, retained])
+    ownerBuildCheck(unchanged.snapshot.id === original.snapshot.id && unchanged.counts.id === original.counts.id
+      && unchanged.snapshot.sequence === original.snapshot.sequence && unchanged.counts.sequence === original.counts.sequence
+      && canonicalJson(unchanged.snapshot.payload) === canonicalJson(original.snapshot.payload)
+      && canonicalJson(unchanged.counts.payload) === canonicalJson(original.counts.payload), "replay_lock_mutated_snapshot")
     buildWitnessCommand(workerB, "resume-plan-replay")
     await ownerBuildMarker(workerB, "OWNER_BUILD_REPLAYED")
     const parkedProbe = await waitBuildTurnParked(observer, probe, workerB, "waiting_for_dependency")

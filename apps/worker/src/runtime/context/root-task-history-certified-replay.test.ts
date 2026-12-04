@@ -59,18 +59,24 @@ type Retained = ReturnType<typeof retained>
 
 async function fixture(sources: Retained[]) {
   const state = { locator: [] as string[], deleted: new Set<string>(), queryFailure: new Set<string>(), missingScope: new Set<string>(),
-    badRollback: false, badRelease: false, transactionXid8: xid8 }
+    lockTimeoutSource: new Set<string>(), lockTimeout: "0", badRollback: false, badRelease: false, transactionXid8: xid8 }
   let aborted = false
   const query = vi.fn(async (sql: string, args: readonly unknown[] = []) => {
     const reply = (rows: Row[], command = "SELECT") => ({ rows, rowCount: rows.length, command })
     if (sql.startsWith("ROLLBACK TO SAVEPOINT")) {
       if (state.badRollback) return reply([], "SELECT")
       aborted = false
+      state.lockTimeout = "0"
       return reply([], "ROLLBACK")
     }
     if (aborted) throw new Error("transaction aborted")
     if (sql.startsWith("SAVEPOINT")) return reply([], "SAVEPOINT")
     if (sql.startsWith("RELEASE SAVEPOINT")) return reply([], state.badRelease ? "SELECT" : "RELEASE")
+    if (sql.includes("current_setting('lock_timeout')")) return reply([{ value: state.lockTimeout }])
+    if (sql.includes("set_config('lock_timeout'")) {
+      state.lockTimeout = String(args[0])
+      return reply([{ value: state.lockTimeout }])
+    }
     if (sql.startsWith("SELECT pg_advisory_xact_lock")) return reply([])
     if (sql.startsWith("SELECT pg_current_xact_id()")) return reply([{ xid8: state.transactionXid8 }])
     if (sql.includes('AS "retainedSourceSessionId"')) {
@@ -79,6 +85,10 @@ async function fixture(sources: Retained[]) {
       const source = match.source
       expect(args).toEqual([source.turnId, source.rootTaskId, owner, session, match.outcome.terminalWitnessEventId, match.outcome.terminalXid8])
       state.locator.push(source.turnId)
+      if (state.lockTimeoutSource.has(source.turnId)) {
+        aborted = true
+        throw Object.assign(new Error("fixture lock timeout"), { code: "55P03" })
+      }
       return reply(state.deleted.has(source.turnId) ? [] : [
         { retainedSourceSessionId: source.sessionId, retainedTerminalEventId: source.terminalEventId },
       ])
@@ -158,6 +168,16 @@ describe("certified Objective history replay source proof", () => {
     const first = retained(0), db = await fixture([first])
     db.state.badRelease = true
     await expect(db.read()).rejects.toMatchObject({ code: "persistence_conflict" })
+  })
+
+  it("continues after a bounded historical-source lock timeout and preserves later sources", async () => {
+    const first = retained(0), second = retained(1), db = await fixture([first, second])
+    db.state.lockTimeoutSource.add(first.source.turnId)
+    await expect(db.read()).resolves.toEqual([second.outcome])
+    expect(db.state.locator).toEqual([first.source.turnId, second.source.turnId])
+    expect(db.state.lockTimeout).toBe("0")
+    expect(db.query.mock.calls.some(([sql, args]) => sql.includes("set_config('lock_timeout'") && args?.[0] === "1ms")).toBe(true)
+    expect(db.query.mock.calls.some(([sql, args]) => sql.includes("set_config('lock_timeout'") && args?.[0] === "0")).toBe(true)
   })
 
   it("requires the same branded owner transaction before looking up any retained source", async () => {

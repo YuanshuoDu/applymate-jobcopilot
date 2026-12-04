@@ -5,6 +5,7 @@ import {
 } from "./root-task-history-chronology-witness.js"
 import { rootTaskHistoryEligibleScopeKey } from "./root-task-history-eligible-window-scope.js"
 import { readRootTaskHistoryEligibleSource } from "./root-task-history-eligible-window-source.js"
+import { withCertifiedRootTaskHistoryReadTransaction } from "./root-task-history-certified-read-transaction.js"
 import type { RootTaskHistoryFence, RootTaskHistoryFenceInput } from "./root-task-history-fence.js"
 import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, EXPLICIT_OBJECTIVE_HISTORY_ORIGIN } from "./root-task-history-origin.js"
 import { readRootTaskHistorySourceCandidateRow } from "./root-task-history-source-candidate-projection.js"
@@ -15,6 +16,7 @@ import type { ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
 type Client = Pick<pg.PoolClient, "query">
 type Outcome = ValidatedRootTaskHistoryOutcome
 type Locator = { retainedSourceSessionId: string; retainedTerminalEventId: string }
+type ReplayRead = Readonly<{ status: "exact" }> | Readonly<{ status: "unavailable" }>
 const SAVEPOINT = "root_task_history_certified_replay_source"
 const SEMANTICS = EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
 
@@ -57,7 +59,7 @@ async function sourceMatches(client: Client, input: RootTaskHistoryFenceInput, f
 }
 
 /** Rechecks only retained explicit sources in the authenticated Builder transaction. */
-export async function revalidateRootTaskHistoryCertifiedReplay(client: Client,
+export async function revalidateRootTaskHistoryCertifiedReplay(client: pg.PoolClient,
   input: RootTaskHistoryFenceInput, fence: RootTaskHistoryFence, lock: RootTaskHistoryChronologyLock,
   outcomes: readonly Outcome[]): Promise<readonly Outcome[]> {
   if (input.crossSessionRootTaskHistoryEnabled !== true || input.explicitObjectiveHistoryEnabled !== true
@@ -69,7 +71,12 @@ export async function revalidateRootTaskHistoryCertifiedReplay(client: Client,
   for (const outcome of outcomes) {
     await requireCommand(client, `SAVEPOINT ${SAVEPOINT}`, "SAVEPOINT")
     let matches = false
-    try { matches = await sourceMatches(client, input, fence, lock, scopeKey, outcome) } catch { /* Restore the transaction below. */ }
+    try {
+      const read = await withCertifiedRootTaskHistoryReadTransaction(client, async (): Promise<ReplayRead> =>
+        sourceMatches(client, input, fence, lock, scopeKey, outcome)
+          .then(matched => matched ? { status: "exact" } : { status: "unavailable" }))
+      matches = read.status === "exact"
+    } catch { /* Restore the transaction below. */ }
     if (!matches) await requireCommand(client, `ROLLBACK TO SAVEPOINT ${SAVEPOINT}`, "ROLLBACK")
     await requireCommand(client, `RELEASE SAVEPOINT ${SAVEPOINT}`, "RELEASE")
     if (matches) eligible.push(outcome)
