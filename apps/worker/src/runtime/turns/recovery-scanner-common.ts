@@ -27,14 +27,16 @@ export const ACTIVE_REVIEWED_FILL_RESERVED_ORIGIN = `EXISTS (
 )`
 
 export type TurnDispatchJobState = "completed" | "failed" | "delayed" | "active" | "prioritized" | "waiting" | "waiting-children" | "unknown"
+export type TurnDispatchJobPresence = "missing" | "present" | "unavailable"
 
 export type TurnDispatchQueue = {
   add(name: string, payload: TurnJobPayload, options?: { jobId?: string; attempts?: number }): Promise<unknown>
   // Optional for focused fakes; a published dispatch is never re-armed without a successful state probe.
   getJobState?(jobId: string): Promise<TurnDispatchJobState>
+  getJobPresence?(jobId: string): Promise<TurnDispatchJobPresence>
 }
 
-type BullQueueJob = { getState(): Promise<string> }
+type BullQueueJob = { id?: string; getState(): Promise<string> }
 type BullQueueWithJobLookup = TurnDispatchQueue & { getJob?: (jobId: string) => Promise<BullQueueJob | undefined> }
 
 function normalizeTurnDispatchJobState(state: string): TurnDispatchJobState {
@@ -56,7 +58,16 @@ function normalizeTurnDispatchJobState(state: string): TurnDispatchJobState {
 /** Install the recovery probe on BullMQ Queues without guessing when inspection is unavailable. */
 export function attachTurnDispatchStateProbe<T extends TurnDispatchQueue>(queue: T): T {
   const source = queue as T & BullQueueWithJobLookup
-  if (queue.getJobState || typeof source.getJob !== "function") return queue
+  if (typeof source.getJob !== "function") return queue
+
+  if (!queue.getJobPresence) queue.getJobPresence = async (jobId) => {
+    try {
+      const job = await source.getJob!.call(queue, jobId)
+      if (job === undefined) return "missing"
+      return job && typeof job === "object" && job.id === jobId && typeof job.getState === "function" ? "present" : "unavailable"
+    } catch { return "unavailable" }
+  }
+  if (queue.getJobState) return queue
 
   queue.getJobState = async (jobId) => {
     const job = await source.getJob!.call(queue, jobId)
@@ -64,6 +75,16 @@ export function attachTurnDispatchStateProbe<T extends TurnDispatchQueue>(queue:
     return normalizeTurnDispatchJobState(await job.getState())
   }
   return queue
+}
+
+/** Treat missing capability, malformed results, and lookup failures as inconclusive. */
+export async function probeTurnDispatchJobPresence(queue: TurnDispatchQueue, jobId: string): Promise<TurnDispatchJobPresence> {
+  if (typeof jobId !== "string" || !jobId || jobId.trim() !== jobId || jobId.length > 2048) return "unavailable"
+  try {
+    if (typeof queue.getJobPresence !== "function") return "unavailable"
+    const result = await queue.getJobPresence(jobId)
+    return result === "missing" || result === "present" ? result : "unavailable"
+  } catch { return "unavailable" }
 }
 
 export type ReclaimedTurn = Readonly<{ turnId: string; sessionId: string; previousLeaseVersion: number;
