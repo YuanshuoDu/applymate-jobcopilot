@@ -44,7 +44,7 @@ function row(overrides: Record<string, unknown> = {}) {
   }
 }
 
-function fakePool(existing: Record<string, unknown> | null = null, updateCount = 1, sessionStatus = "running", sessionUserId = "user-1", turnRootTaskId: string | null = "root-turn-1") {
+function fakePool(existing: Record<string, unknown> | null = null, updateCount = 1, sessionStatus = "running", sessionUserId = "user-1", turnRootTaskId: string | null = "root-turn-1", liveTurnExpiry = new Date(Date.now() + 60_000), owner = lease.ownerId, generation = lease.leaseVersion) {
   const calls: string[] = []
   let rootStatus = String(existing?.status ?? row().status)
   const client = {
@@ -55,9 +55,12 @@ function fakePool(existing: Record<string, unknown> | null = null, updateCount =
       if (sql.includes('FROM "agent_turns" AS turn')) return turnRootTaskId === values?.[3]
         ? { rows: [{ id: "turn-1", sessionId: "session-1", userId: "user-1", rootTaskId: turnRootTaskId, status: "in_progress", leaseOwnerId: "worker-1", leaseVersion: 3 }], rowCount: 1 }
         : { rows: [], rowCount: 0 }
-      if (sql.includes('SELECT "rootTaskId" FROM "agent_turns"')) return { rows: [{ rootTaskId: existing?.id ? "root-turn-1" : null }], rowCount: 1 }
-      if (sql.includes('SELECT "id", "rootTaskId" FROM "agent_turns"')) return turnRootTaskId === values?.[5]
-        ? { rows: [{ id: "turn-1", rootTaskId: turnRootTaskId }], rowCount: 1 }
+      if (sql.includes('SELECT "rootTaskId", "leaseExpiresAt" FROM "agent_turns"')) {
+        const valid = liveTurnExpiry > new Date(String(values?.[5])) && values?.[3] === owner && values?.[4] === generation
+        return valid ? { rows: [{ rootTaskId: existing?.id ? "root-turn-1" : null, leaseExpiresAt: liveTurnExpiry }], rowCount: 1 } : { rows: [], rowCount: 0 }
+      }
+      if (sql.includes('SELECT "id", "rootTaskId", "status", "input", "source", "executionMode", "revision" FROM "agent_turns"')) return turnRootTaskId === values?.[5]
+        ? { rows: [{ id: "turn-1", rootTaskId: turnRootTaskId, status: "in_progress", source: "user", input: {}, executionMode: "canonical_task_graph", revision: 1 }], rowCount: 1 }
         : { rows: [], rowCount: 0 }
       if (sql.includes("INSERT INTO \"sub_agent_tasks\"")) return { rows: [], rowCount: 1 }
       if (sql.includes('UPDATE "agent_turns"')) return { rows: [], rowCount: 1 }
@@ -73,6 +76,38 @@ function fakePool(existing: Record<string, unknown> | null = null, updateCount =
     release: vi.fn(),
   }
   return { pool: { connect: vi.fn(async () => client) } as never, calls, client }
+}
+
+function reviewedWaitPool(inputOverrides: Record<string, unknown> = {}) {
+  const calls: Array<{ sql: string; values?: unknown[] }> = []
+  const intent = { kind: "reviewed_application_review", version: 1, sourceTurnId: "source-turn-1", jobId: "job-1" }
+  const expiry = new Date("2026-09-07T00:15:00.000Z"), approvalId = "reviewed-application-review:turn-1"
+  const scopeHash = `sha256:${"a".repeat(64)}`
+  const turn = { id: "turn-1", rootTaskId: "root-turn-1", status: "waiting_for_approval", source: "user",
+    executionMode: "canonical_task_graph", revision: 5, input: { intent, goal: "Review", clientMessageId: "review-command", content: [{ type: "text", text: "Review" }] }, ...inputOverrides }
+  const approval = { id: approvalId, userId: "user-1", sessionId: "session-1", turnId: "turn-1", jobId: "job-1",
+    taskId: "application-task-1", type: "review_application", status: "pending", title: "Review selected application",
+    body: "Approve these reviewed materials for a later form fill. This approval does not authorize submission.",
+    payload: { applicationTaskId: "application-task-1", jobId: "job-1" }, toolCallId: "review_application:turn-1",
+    scopeHash, revision: 4, expiresAt: expiry, decidedAt: null, consumedAt: null }
+  const item = { status: "started", taskId: null, stepId: null, revision: 0, content: {
+    waitKind: "approval", approvalId, toolCallId: "review_application:turn-1", action: "review_application",
+    title: approval.title, body: approval.body, impact: { externalSubmission: false, jobId: "job-1" },
+    scopeHash, receiptRevision: 4, expiresAt: expiry.toISOString(), decision: null,
+  } }
+  const root = row({ status: "running", leaseOwner: "worker-1" })
+  const client = { query: vi.fn(async (sql: string, values?: unknown[]) => {
+    calls.push({ sql, values })
+    if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config")) return { rows: [], rowCount: 0 }
+    if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: "session-1", userId: "user-1", status: "running" }], rowCount: 1 }
+    if (sql.includes('FROM "agent_turns"') && sql.includes('"input"')) return ["in_progress", "waiting_for_approval"].includes(String(turn.status)) ? { rows: [turn], rowCount: 1 } : { rows: [], rowCount: 0 }
+    if (sql.includes('FROM "agent_approvals"')) return { rows: [approval], rowCount: 1 }
+    if (sql.includes('FROM "agent_items"')) return { rows: [item], rowCount: 1 }
+    if (sql.includes('FROM "agent_events"')) return { rows: [], rowCount: 0 }
+    if (sql.startsWith('UPDATE "sub_agent_tasks"')) { root.status = String(values?.[0]); return { rows: [], rowCount: 1 } }
+    return { rows: [], rowCount: 1 }
+  }), release: vi.fn() }
+  return { pool: { connect: vi.fn().mockResolvedValue(client) } as never, calls, client, root }
 }
 
 function completionPool(descendants: Array<Record<string, unknown>>, owned = true, hasTaskGraphProposal = false, hasGraphSnapshot = false, beforeGraphRead?: () => Promise<void>) {
@@ -303,6 +338,35 @@ describe("createPgRootTaskStore", () => {
     expect(fake.calls.findIndex(sql => sql.includes('FROM "agent_sessions"'))).toBeLessThan(fake.calls.findIndex(sql => sql.includes('FROM "agent_turns"')))
   })
 
+  it("uses the renewed expiry from the locked Turn when ensuring a Root", async () => {
+    const now = new Date(), renewedExpiry = new Date(now.getTime() + 120_000)
+    const created = fakePool(null, 1, "running", "user-1", "root-turn-1", renewedExpiry)
+    await createPgRootTaskStore(created.pool).ensure({ lease, goal: "Find jobs", now })
+    const insert = created.client.query.mock.calls.find(([sql]) => sql.includes("INSERT INTO \"sub_agent_tasks\""))
+    expect(insert?.[1]?.[10]).toEqual(renewedExpiry)
+    expect(created.client.query.mock.calls.find(([sql]) => sql.includes('SELECT "rootTaskId", "leaseExpiresAt"'))?.[0])
+      .toContain('"leaseVersion" = $5 AND "leaseExpiresAt" > $6')
+
+    const rebound = fakePool(row(), 1, "running", "user-1", "root-turn-1", renewedExpiry)
+    await createPgRootTaskStore(rebound.pool).ensure({ lease, goal: "Find jobs", now })
+    const update = rebound.client.query.mock.calls.find(([sql]) => sql.includes("SET \"status\" = 'running'"))
+    expect(update?.[1]?.[1]).toEqual(renewedExpiry)
+
+    const expired = fakePool(null, 1, "running", "user-1", "root-turn-1", new Date(now.getTime() - 1))
+    await expect(createPgRootTaskStore(expired.pool).ensure({ lease, goal: "Find jobs", now })).rejects.toThrow("root_turn_not_owned")
+    expect(expired.client.query.mock.calls.some(([sql]) => sql.includes("INSERT INTO \"sub_agent_tasks\""))).toBe(false)
+  })
+
+  it.each([["another-owner", lease.leaseVersion], [lease.ownerId, lease.leaseVersion + 1]] as const)(
+    "does not rebind a Root using a different locked owner or generation", async (owner, generation) => {
+      const now = new Date(), expiry = new Date(now.getTime() + 120_000)
+      const fake = fakePool(row(), 1, "running", "user-1", "root-turn-1", expiry, owner, generation)
+      await expect(createPgRootTaskStore(fake.pool).ensure({ lease, goal: "Find jobs", now })).rejects.toThrow("root_turn_not_owned")
+      expect(fake.client.query.mock.calls.some(([sql]) => sql.includes('UPDATE "sub_agent_tasks"'))).toBe(false)
+      expect(fake.calls).toContain("ROLLBACK")
+    },
+  )
+
   it.each(["running", "paused", "waiting_for_user"])("keeps %s sessions compatible with root admission", async (sessionStatus) => {
     await expect(createPgRootTaskStore(fakePool(null, 1, sessionStatus).pool).ensure({ lease, goal: "Find jobs" })).resolves.toBeDefined()
   })
@@ -335,6 +399,59 @@ describe("createPgRootTaskStore", () => {
     expect(serialized).toBe(JSON.stringify({ status: "completed", stepCount: 1, toolCallCount: 0, finalItemId: null, waitId: null }))
   })
 
+  it("settles only the canonical reviewed approval Wait while its issuing Turn lease is owned", async () => {
+    const fake = reviewedWaitPool()
+    await createPgRootTaskStore(fake.pool).finish({ lease, rootTaskId: "root-turn-1", result: {
+      status: "waiting_for_approval", waitId: "reviewed-application-review:turn-1", stepCount: 0, toolCallCount: 0,
+    } })
+    const turnLock = fake.client.query.mock.calls.find(([sql]) => sql.includes('"input"') && sql.includes('FROM "agent_turns"'))
+    expect(turnLock?.[0]).toContain('"status" IN (\'in_progress\', \'waiting_for_approval\')')
+    expect(fake.calls.some(call => call.sql.includes('FROM "agent_approvals"'))).toBe(true)
+    expect(fake.calls.some(call => call.sql.includes('FROM "agent_items"'))).toBe(true)
+    expect(fake.calls.some(call => call.sql.includes('UPDATE "sub_agent_tasks" SET'))).toBe(true)
+    expect(fake.root.status).toBe("waiting_for_user")
+  })
+
+  it("keeps ordinary approval Wait settlement on the in-progress Turn path", async () => {
+    const fake = fakePool(row({ status: "running", leaseOwner: "worker-1" }))
+    await createPgRootTaskStore(fake.pool).finish({ lease, rootTaskId: "root-turn-1", result: {
+      status: "waiting_for_approval", waitId: "ordinary-approval-wait", stepCount: 0, toolCallCount: 0,
+    } })
+    const turnLock = fake.client.query.mock.calls.find(([sql]) => sql.includes('SELECT "id", "rootTaskId", "status"'))
+    expect(turnLock?.[0]).toContain('"status" IN (\'in_progress\', \'waiting_for_approval\')')
+    expect(fake.calls.some(sql => sql.includes('FROM "agent_approvals"'))).toBe(false)
+    expect(fake.client.query.mock.calls.some(([sql]) => sql.includes('UPDATE "sub_agent_tasks" SET'))).toBe(true)
+  })
+
+  it("rejects an ordinary approval wait already persisted on the Turn", async () => {
+    const fake = reviewedWaitPool({ input: { goal: "ordinary" } })
+    await expect(createPgRootTaskStore(fake.pool).finish({ lease, rootTaskId: "root-turn-1", result: {
+      status: "waiting_for_approval", waitId: "ordinary-approval-wait", stepCount: 0, toolCallCount: 0,
+    } })).rejects.toThrow("root_turn_fenced")
+    expect(fake.calls.some(call => call.sql.includes('FROM "agent_approvals"'))).toBe(false)
+    expect(fake.calls.some(call => call.sql.startsWith('UPDATE "sub_agent_tasks"'))).toBe(false)
+    expect(fake.calls.some(call => call.sql === "ROLLBACK")).toBe(true)
+  })
+
+  it("requires reviewed approval waits to be persisted before Root settlement", async () => {
+    const fake = reviewedWaitPool({ status: "in_progress" })
+    await expect(createPgRootTaskStore(fake.pool).finish({ lease, rootTaskId: "root-turn-1", result: {
+      status: "waiting_for_approval", waitId: "reviewed-application-review:turn-1", stepCount: 0, toolCallCount: 0,
+    } })).rejects.toThrow("root_turn_fenced")
+    expect(fake.calls.some(call => call.sql.includes('FROM "agent_approvals"'))).toBe(false)
+    expect(fake.calls.some(call => call.sql.startsWith('UPDATE "sub_agent_tasks"'))).toBe(false)
+  })
+
+  it("rejects reviewed approval settlement when the result names another wait", async () => {
+    const fake = reviewedWaitPool()
+    await expect(createPgRootTaskStore(fake.pool).finish({ lease, rootTaskId: "root-turn-1", result: {
+      status: "waiting_for_approval", waitId: "foreign-approval", stepCount: 0, toolCallCount: 0,
+    } })).rejects.toThrow("root_turn_fenced")
+    expect(fake.calls.some(call => call.sql.includes('FROM "agent_approvals"'))).toBe(false)
+    expect(fake.calls.some(call => call.sql.includes('UPDATE "sub_agent_tasks" SET'))).toBe(false)
+    expect(fake.calls.some(call => call.sql === "ROLLBACK")).toBe(true)
+  })
+
   it("blocks successful fallback Root settlement while planning steering is unresolved", async () => {
     const fake = fakePool(row({ status: "running", leaseOwner: "worker-1", allowedActions: ["agent.plan"] }))
     assertNoUnresolvedSteeringMock.mockReset().mockRejectedValueOnce(new Error("steering_reconciliation_pending"))
@@ -357,7 +474,7 @@ describe("createPgRootTaskStore", () => {
 
     await createPgRootTaskStore(fake.pool).finish({ lease, rootTaskId: "root-turn-1", result })
 
-    const turnLock = fake.client.query.mock.calls.find(([sql]) => sql.includes('SELECT "id", "rootTaskId" FROM "agent_turns"'))
+    const turnLock = fake.client.query.mock.calls.find(([sql]) => sql.includes('SELECT "id", "rootTaskId", "status"') && sql.includes('FROM "agent_turns"'))
     expect(turnLock?.[0]).toContain('"rootTaskId" = $6')
     expect(turnLock?.[1]).toEqual([lease.turnId, lease.sessionId, lease.userId, lease.ownerId, lease.leaseVersion, "root-turn-1"])
     expect(fake.client.query.mock.calls.some(([sql]) => sql.includes('UPDATE "sub_agent_tasks" SET'))).toBe(true)
@@ -371,7 +488,7 @@ describe("createPgRootTaskStore", () => {
     })).rejects.toThrow("root_turn_fenced")
 
     const sessionLock = fake.client.query.mock.calls.findIndex(([sql]) => sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE"))
-    const turnLock = fake.client.query.mock.calls.findIndex(([sql]) => sql.includes('SELECT "id", "rootTaskId" FROM "agent_turns"'))
+    const turnLock = fake.client.query.mock.calls.findIndex(([sql]) => sql.includes('SELECT "id", "rootTaskId", "status"') && sql.includes('FROM "agent_turns"'))
     expect(sessionLock).toBeGreaterThanOrEqual(0)
     expect(sessionLock).toBeLessThan(turnLock)
     expect(fake.client.query.mock.calls.some(([sql]) => sql.includes('UPDATE "sub_agent_tasks" SET'))).toBe(false)

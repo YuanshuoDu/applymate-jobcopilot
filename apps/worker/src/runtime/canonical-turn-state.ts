@@ -1,5 +1,6 @@
 import type pg from "pg"
-import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, TurnIntentSchema, validate, type TenantScope, type RepositoryJsonValue, type TurnIntent, type TurnSource } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, REVIEWED_APPLICATION_REVIEW_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, TurnIntentSchema, validate, type TenantScope, type RepositoryJsonValue, type TurnIntent, type TurnSource } from "@jobcopilot/agent-protocol"
+import { loadReviewedApplicationReviewState } from "./canonical-reviewed-application-review-dispatch.js"
 
 import { loadCanonicalTurnSnapshot } from "./context/canonical-turn-snapshot-loader.js"
 import type { SelectedJobMemoryRecord } from "./context/selected-job-memory.js"
@@ -21,9 +22,10 @@ import { restoreTaskGraphDenialProgress, TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE
 export type CanonicalTurnState = {
   readonly scope: TenantScope
   readonly source?: TurnSource
+  readonly executionMode?: "canonical_task_graph"
   readonly automationRunMode?: "scheduled" | "manual"
   readonly goal: string
-  /** Original persisted Turn payload for canonical objective resolution only; never model context. */
+  /** Original persisted Turn payload; never model context. */
   readonly turnInput?: unknown
   readonly modelProfileSnapshot: RepositoryJsonValue
   readonly toolPolicySnapshot: unknown
@@ -73,6 +75,7 @@ function turnIntent(value: unknown): CanonicalTurnIntent | undefined {
   const root = object(value)
   const input = object(root.input)
   const source = Object.keys(input).length > 0 ? input : root
+  if (source !== root && object(root.intent).kind === REVIEWED_APPLICATION_REVIEW_INTENT.kind) throw new Error("turn_intent_invalid")
   if (!Object.hasOwn(source, "intent")) return undefined
   const intent = source.intent
   if (!validate(TurnIntentSchema, intent)) throw new Error("turn_intent_invalid")
@@ -80,6 +83,7 @@ function turnIntent(value: unknown): CanonicalTurnIntent | undefined {
   if (parsed.kind === INTERACTIVE_DISCOVERY_INTENT.kind) return INTERACTIVE_DISCOVERY_INTENT
   if (parsed.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind) return OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT
   if (parsed.kind === SELECTED_JOB_BATCH_PREPARATION_INTENT.kind) return SELECTED_JOB_BATCH_PREPARATION_INTENT
+  if (parsed.kind === REVIEWED_APPLICATION_REVIEW_INTENT.kind) return parsed
   throw new Error("turn_intent_invalid")
 }
 
@@ -110,6 +114,13 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     if (Object.hasOwn(persistedInput, "verifiedShortlistSelection")) {
       const intent = object(persistedInput.intent)
       if (!validate(TurnIntentSchema, intent) || intent.kind !== SELECTED_JOB_BATCH_PREPARATION_INTENT.kind || intent.version !== SELECTED_JOB_BATCH_PREPARATION_INTENT.version) throw new Error("turn_intent_invalid")
+    }
+    const intent = turnIntent(turn.input)
+    if (intent?.kind === REVIEWED_APPLICATION_REVIEW_INTENT.kind) {
+      const review = await loadReviewedApplicationReviewState({ client, lease, turn, intent, goal: turnGoal(turn.input), source: turnSource(turn.source) })
+      await client.query("COMMIT")
+      committed = true
+      return review
     }
     const consumedWaits = options.consumeWaitOutcomes ? await consumeDurableWaitOutcomes({ client, lease, turn, now }) : []
     const stepsResult = await client.query<Row>(
@@ -215,7 +226,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       ? { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId } : undefined
     const agendaScope = await validateCanonicalAgendaResumeFence({ client, receipt: restoredAgenda,
       steps: stepsResult.rows, events: eventsResult.rows, ordinaryObjective })
-    const intent = turnIntent(turn.input), result = {
+    const result = {
       scope, goal, turnInput: turn.input, ...(source ? { source } : {}), ...(runMode ? { automationRunMode: runMode } : {}), modelProfileSnapshot: json(turn.modelProfileSnapshot), toolPolicySnapshot: turn.toolPolicySnapshot ?? {}, budgetSnapshot: turn.budgetSnapshot ?? {},
       ...(intent ? { intent } : {}),
       contextSnapshotPinned: turn.contextSnapshotId !== null && turn.contextSnapshotId !== undefined,

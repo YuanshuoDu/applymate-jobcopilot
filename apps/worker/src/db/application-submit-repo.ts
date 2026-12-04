@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto"
 import type { Pool, PoolClient } from "pg"
+import type { ReviewedApplicationFillSourceSelection } from "@jobcopilot/shared"
 import { appendFencedSubmitAudit, lockApplicationSubmitFence, type ApplicationSubmitIdentity } from "../queue/application-submit-fence.js"
+import { createPgApprovalStore } from "../runtime/approval/pg-store.js"
+import {
+  hasReviewedSubmissionEvidence, readReviewedApplicationSubmitMaterial, readReviewedApplicationSubmitSelection,
+  reviewedApplicationSubmitIsOpen, type ReviewedApplicationSubmitMaterial,
+} from "./reviewed-application-submit-material.js"
+import { acquireSourceMaterialFence } from "./source-material-fence.js"
 
 export type SubmissionAttemptState = "reserved" | "submitted" | "failed"
 export type ApplicationTarget = { readonly id: string; readonly userId: string; readonly jobId: string; readonly company: string; readonly role: string; readonly applyUrl: string; readonly source: string | null }
@@ -9,7 +16,11 @@ export type SubmissionAttempt = {
   readonly state: SubmissionAttemptState; readonly responseRef: string | null; readonly errorCode: string | null; readonly createdAt: Date; readonly updatedAt: Date
 }
 export type SubmissionAuthorization = { readonly kind: "authorized"; readonly artifactHash: string } | { readonly kind: "fenced" }
-export type SubmissionClaim = { readonly kind: "reserved" | "replay"; readonly attempt: SubmissionAttempt; readonly artifactHash: string } | { readonly kind: "fenced" }
+export type SubmissionClaim =
+  | { readonly kind: "reserved"; readonly attempt: SubmissionAttempt; readonly artifactHash: string; readonly reviewedCoverLetter?: string }
+  | { readonly kind: "replay"; readonly attempt: SubmissionAttempt; readonly artifactHash: string }
+  | { readonly kind: "fenced" }
+type ReviewedReservationOptions = Readonly<{ reviewedSubmissionReady: true }>
 export type SubmissionClaimAuthorizer = (client: PoolClient, mode: "new" | "replay") => Promise<SubmissionAuthorization>
 export type SubmissionAttemptWrite = { readonly kind: "updated"; readonly attempt: SubmissionAttempt } | { readonly kind: "fenced" }
 
@@ -59,6 +70,32 @@ async function withTransaction<T>(pool: Pool, userId: string, work: (client: Poo
 function matches(attempt: SubmissionAttempt, identity: ApplicationSubmitIdentity): boolean {
   return attempt.userId === identity.userId && attempt.jobId === identity.jobId && attempt.receiptId === identity.approvalId && attempt.constraintHash === identity.constraintHash
 }
+function sameSelection(a: ReviewedApplicationFillSourceSelection, b: ReviewedApplicationFillSourceSelection): boolean {
+  return a.kind === b.kind && (a.kind !== "selected" || (b.kind === "selected" && a.sourceTurnId === b.sourceTurnId))
+}
+async function authorizeReviewedSubmission(
+  pool: Pool, client: PoolClient, identity: ApplicationSubmitIdentity, sourceTurnId: string, mode: "new" | "replay",
+): Promise<ReviewedApplicationSubmitMaterial | { readonly kind: "fenced" } | null> {
+  const issuing = mode === "new"
+  if (issuing && !await reviewedApplicationSubmitIsOpen(client, identity)) return null
+  const store = createPgApprovalStore(pool, { userId: identity.userId })
+  const receipt = await store.inspectSubmissionInTransaction(client, identity.approvalId, identity)
+  if (!receipt || receipt.scope.toolCallId !== `application-submit:${identity.applicationTaskId}`
+    || (issuing ? receipt.status !== "approved" || receipt.consumedAt !== null : receipt.status !== "consumed" || !receipt.consumedAt)) return null
+  const material = await readReviewedApplicationSubmitMaterial({
+    client, identity, sourceTurnId,
+    approval: { ...receipt.scope, payload: receipt.payload },
+    currentSource: issuing,
+  })
+  if (!issuing) return material
+  if (!material?.reviewedCoverLetter) return null
+  const consumed = await store.consumeSubmissionInTransaction(client, identity.approvalId, identity)
+  if (!consumed) return null
+  if (consumed.status !== "consumed" || consumed.scopeHash !== receipt.scopeHash || consumed.scope.resourceHash !== material.artifactHash) {
+    throw new ApplicationSubmitRepositoryError("invalid_state", "Reviewed submission receipt changed during reservation.")
+  }
+  return material
+}
 
 export function createApplicationSubmitRepository(pool: Pool) {
   return {
@@ -66,27 +103,38 @@ export function createApplicationSubmitRepository(pool: Pool) {
       const result = await pool.query<Record<string, unknown>>(`SELECT "id", "userId", "company", "role", "url", "source" FROM "Job" WHERE "id" = $1 AND "userId" = $2 AND "url" IS NOT NULL`, [applicationTargetId, userId])
       return result.rows[0] ? asTarget(result.rows[0]) : null
     },
-    async reserveAndConsume(identity: ApplicationSubmitIdentity, authorize: SubmissionClaimAuthorizer): Promise<SubmissionClaim> {
+    async reserveAndConsume(identity: ApplicationSubmitIdentity, authorize: SubmissionClaimAuthorizer, reviewed?: ReviewedReservationOptions): Promise<SubmissionClaim> {
       try {
         return await withTransaction(pool, identity.userId, async client => {
+          const hint = await readReviewedApplicationSubmitSelection(client, identity)
+          if (hint.kind === "selected") await acquireSourceMaterialFence(client, [identity.userId])
           if (await lockApplicationSubmitFence(client, identity) === "superseded") {
             await appendFencedSubmitAudit(client, identity, "claim")
             return { kind: "fenced" }
           }
+          const source = await readReviewedApplicationSubmitSelection(client, identity)
+          if (source.kind === "invalid" || !sameSelection(hint, source)) return { kind: "fenced" }
+          if (source.kind === "absent" && await hasReviewedSubmissionEvidence(client, identity)) return { kind: "fenced" }
           const existingRow = await client.query<Record<string, unknown>>(`SELECT ${attemptColumns} FROM "submission_attempt" WHERE "receiptId" = $1 FOR UPDATE`, [identity.approvalId])
           const existing = existingRow.rows[0] ? asAttempt(existingRow.rows[0]) : null
           if (existing) {
             if (!matches(existing, identity)) throw new ApplicationSubmitRepositoryError("idempotency_conflict", "This approval is already bound to a different submission attempt.")
-            const authorization = await authorize(client, "replay")
-            if (authorization.kind === "fenced") {
+            const authorization = source.kind === "selected"
+              ? await authorizeReviewedSubmission(pool, client, identity, source.sourceTurnId, "replay")
+              : await authorize(client, "replay")
+            if (!authorization || ("kind" in authorization && authorization.kind === "fenced")) {
               await appendFencedSubmitAudit(client, identity, "replay")
               return { kind: "fenced" }
             }
             if (authorization.artifactHash !== existing.artifactHash) throw new ApplicationSubmitRepositoryError("idempotency_conflict", "This approval no longer matches its original artifact.")
             return { kind: "replay", attempt: existing, artifactHash: existing.artifactHash }
           }
-          const authorization = await authorize(client, "new")
-          if (authorization.kind === "fenced") {
+          // A reviewed reservation needs a dedicated protected provider; the ordinary adapter cannot carry private reviewed text.
+          if (source.kind === "selected" && reviewed?.reviewedSubmissionReady !== true) return { kind: "fenced" }
+          const authorization = source.kind === "selected"
+            ? await authorizeReviewedSubmission(pool, client, identity, source.sourceTurnId, "new")
+            : await authorize(client, "new")
+          if (!authorization || ("kind" in authorization && authorization.kind === "fenced")) {
             await appendFencedSubmitAudit(client, identity, "claim")
             return { kind: "fenced" }
           }
@@ -95,7 +143,12 @@ export function createApplicationSubmitRepository(pool: Pool) {
             `INSERT INTO "submission_attempt" (${attemptColumns}) VALUES ($1, $2, $3, $4, $5, $6, 'reserved', NULL, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING ${attemptColumns}`,
             [randomUUID(), identity.userId, identity.jobId, identity.approvalId, identity.constraintHash, authorization.artifactHash],
           )
-          return { kind: "reserved", attempt: asAttempt(result.rows[0] ?? {}), artifactHash: authorization.artifactHash }
+          const reviewedCoverLetter = source.kind === "selected" && "reviewedCoverLetter" in authorization
+            ? authorization.reviewedCoverLetter : undefined
+          return {
+            kind: "reserved", attempt: asAttempt(result.rows[0] ?? {}), artifactHash: authorization.artifactHash,
+            ...(reviewedCoverLetter ? { reviewedCoverLetter } : {}),
+          }
         })
       } catch (error: unknown) {
         if (isUniqueViolation(error)) throw new ApplicationSubmitRepositoryError("idempotency_replay", "This approval already has a submission attempt.")

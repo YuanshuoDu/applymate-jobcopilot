@@ -1,6 +1,10 @@
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { Prisma, PrismaClient } from "@prisma/client"
 import { hashApprovalNonce } from "@jobcopilot/agent-protocol"
+
+const reviewed = vi.hoisted(() => ({ read: vi.fn(), append: vi.fn() }))
+vi.mock("./reviewed-application-review-decision", () => ({ readReviewedApplicationReviewDecision: reviewed.read }))
+vi.mock("./reviewed-fill-source-binding", () => ({ appendReviewedFillSourceBindingInTransaction: reviewed.append }))
 
 import { resolvePendingApprovalInTransaction, verifyWorkbenchSubmitReplay } from "./decision"
 
@@ -33,7 +37,8 @@ function makeTransaction(
     $queryRaw: vi.fn(async () => {
       queryCount += 1
       if (queryCount === 1) return sessionPresent ? [{ id: row.sessionId }] : []
-      return [freshness]
+      if (queryCount === 2) return [freshness]
+      return [{ id: queryCount === 3 ? row.turnId : row.id }]
     }),
     agentApproval: {
       findFirst: vi.fn(async () => row),
@@ -52,7 +57,65 @@ const input = {
   now: NOW,
 }
 
+beforeEach(() => {
+  reviewed.read.mockReset().mockResolvedValue({ status: "legacy" })
+  reviewed.append.mockReset().mockResolvedValue(undefined)
+})
+
 describe("Web pending approval freshness", () => {
+  it("locks the reviewed Turn and receipt, then appends the bound source only after the CAS", async () => {
+    const fake = makeTransaction()
+    fake.row.type = "review_application"
+    reviewed.read.mockResolvedValue({ status: "reviewed_approved", jobId: "job_1", sourceTurnId: "source_1" })
+    await resolvePendingApprovalInTransaction(fake.tx, { ...input, sourceMaterialFenceAcquired: true, receiptNonce: "nonce" })
+    expect(fake.rawQuery).toHaveBeenCalledTimes(5)
+    expect(fake.rawQuery.mock.invocationCallOrder[3]).toBeLessThan(reviewed.read.mock.invocationCallOrder[0]!)
+    expect(reviewed.read.mock.invocationCallOrder[0]).toBeLessThan(fake.rawQuery.mock.invocationCallOrder[4]!)
+    expect(fake.rawQuery.mock.invocationCallOrder[4]).toBeLessThan(fake.approvalUpdateMany.mock.invocationCallOrder[0]!)
+    expect(fake.approvalUpdateMany.mock.invocationCallOrder[0]).toBeLessThan(reviewed.append.mock.invocationCallOrder[0]!)
+    expect(fake.approvalUpdateMany).toHaveBeenCalledWith({ where: expect.objectContaining({ type: "review_application",
+      scopeHash: "scope_hash", nonceHash: "nonce_hash", revision: 3 }), data: { status: "approved", decidedAt: NOW } })
+  })
+
+  it("never appends a handoff for a rejected or unavailable reviewed decision", async () => {
+    const rejected = makeTransaction(); rejected.row.type = "review_application"
+    reviewed.read.mockResolvedValueOnce({ status: "reviewed_rejected" })
+    await resolvePendingApprovalInTransaction(rejected.tx, { ...input, decision: "rejected", sourceMaterialFenceAcquired: true })
+    expect(reviewed.append).not.toHaveBeenCalled()
+    const unavailable = makeTransaction(); unavailable.row.type = "review_application"
+    reviewed.read.mockResolvedValueOnce({ status: "unavailable" })
+    await expect(resolvePendingApprovalInTransaction(unavailable.tx, input)).rejects.toMatchObject({ code: "approval_scope_mismatch" })
+    expect(unavailable.approvalUpdateMany).not.toHaveBeenCalled()
+  })
+
+  it("does not append a reviewed handoff when the receipt CAS loses a rotation", async () => {
+    const fake = makeTransaction(); fake.row.type = "review_application"
+    reviewed.read.mockResolvedValue({ status: "reviewed_approved", jobId: "job_1", sourceTurnId: "source_1" })
+    fake.approvalUpdateMany.mockResolvedValueOnce({ count: 0 })
+    await expect(resolvePendingApprovalInTransaction(fake.tx, { ...input, sourceMaterialFenceAcquired: true }))
+      .rejects.toMatchObject({ code: "approval_not_approved" })
+    expect(reviewed.append).not.toHaveBeenCalled()
+  })
+
+  it("rejects a reviewed receipt that expires while waiting for the row locks", async () => {
+    const fake = makeTransaction(); fake.row.type = "review_application"
+    reviewed.read.mockResolvedValue({ status: "reviewed_approved", jobId: "job_1", sourceTurnId: "source_1" })
+    fake.rawQuery.mockResolvedValueOnce([{ id: "session_1" }]).mockResolvedValueOnce([{ hasRequest: true, hasGoalRevision: false }])
+      .mockResolvedValueOnce([{ id: "turn_1" }]).mockResolvedValueOnce([{ id: "approval_1" }]).mockResolvedValueOnce([])
+    await expect(resolvePendingApprovalInTransaction(fake.tx, { ...input, sourceMaterialFenceAcquired: true }))
+      .rejects.toMatchObject({ code: "approval_expired" })
+    expect(reviewed.read).toHaveBeenCalledOnce()
+    expect(fake.approvalUpdateMany).not.toHaveBeenCalled()
+  })
+
+  it("keeps an ordinary review without an expiry on its existing legacy path", async () => {
+    const fake = makeTransaction(); fake.row.type = "review_application"
+    Object.assign(fake.row, { expiresAt: null })
+    await resolvePendingApprovalInTransaction(fake.tx, { ...input, sourceMaterialFenceAcquired: true })
+    expect(fake.rawQuery).toHaveBeenCalledTimes(4)
+    expect(fake.approvalUpdateMany).toHaveBeenCalledOnce()
+    expect(reviewed.append).not.toHaveBeenCalled()
+  })
   it("rejects a pending approval after a goal revision event", async () => {
     const fake = makeTransaction("pending", { hasRequest: true, hasGoalRevision: true })
 

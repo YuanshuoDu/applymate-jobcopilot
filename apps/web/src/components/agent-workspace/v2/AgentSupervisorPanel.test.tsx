@@ -57,6 +57,7 @@ import type { TimelineItem } from './timeline-reducer'
 import type { TaskTreeNode } from './types'
 import { SELECTED_JOB_PREPARATION_MESSAGE_TEXT } from './selected-job-preparation-action'
 import { buildTaskGraphTaskLookupUrl } from './task-graph-plan-query'
+import * as reviewedAction from './reviewed-application-review-action'
 import { createApprovalLedgerState, reduceApprovalLedger, selectApprovalLedgerProjection } from './approval-ledger-view'
 
 function item(overrides: Partial<TimelineItem> = {}): TimelineItem {
@@ -406,6 +407,7 @@ describe('AgentSupervisorPanel selected evidence', () => {
   })
 
   it('keeps the current preparation query and restored draft bound to the preparation Turn', () => {
+    const reviewSource = vi.spyOn(reviewedAction, 'reviewedApplicationSourceTurnId')
     const now = '2026-10-01T12:00:00.000Z'
     const graph = item({ id: 'graph-current', turnId: 'turn-current', taskId: 'root-current', type: 'task_graph', revision: 2,
       content: { schemaVersion: 'agent-harness.v2.task-graph', nodes: [{ key: 'writer', templateId: 'writer', goal: 'Prepare a cover letter', successCriteria: ['Save the draft'], dependsOn: [], depth: 1, taskId: 'writer-current' }] } })
@@ -432,6 +434,18 @@ describe('AgentSupervisorPanel selected evidence', () => {
     expect(html).toContain('data-draft-version="2"')
     expect(html).not.toContain('data-draft-version="99"')
     expect(html).not.toContain('Plan for selected turn')
+    expect(supervisorApi.options.get(currentUrl)).toMatchObject({ cache: false, latestOnly: true })
+    expect(reviewSource).toHaveBeenLastCalledWith(expect.objectContaining({ graphTasks: [] }))
+
+    const identity = { sessionId: 'session-1', turnId: 'turn-current', rootTaskId: 'root-current', graphItemId: 'graph-current', revision: 2 }
+    const response = supervisorApi.responses.get(currentUrl) as { data: { tasks: unknown[]; planLedger?: unknown }; loading: boolean; error: null; refetch: () => void }
+    response.data.planLedger = { identity: { ...identity, revision: 1 } }
+    renderToStaticMarkup(<AgentSupervisorPanel sessionId="session-1" timeline={timeline} />)
+    expect(reviewSource).toHaveBeenLastCalledWith(expect.objectContaining({ graphTasks: [] }))
+    response.data.planLedger = { identity }
+    renderToStaticMarkup(<AgentSupervisorPanel sessionId="session-1" timeline={timeline} />)
+    expect(reviewSource).toHaveBeenLastCalledWith(expect.objectContaining({ graphTasks: response.data.tasks }))
+    reviewSource.mockRestore()
   })
 
   it('projects bounded audit metadata and renders only safe references', () => {

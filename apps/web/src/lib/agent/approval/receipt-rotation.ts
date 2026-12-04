@@ -23,6 +23,15 @@ export async function reissueApprovalNonce(
   const nonceHash = await hashApprovalNonce(nonce)
 
   return db.$transaction(async (tx) => {
+    // Match approval decisions' Session-before-approval lock order.
+    const sessions = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+      SELECT "id" FROM "agent_sessions"
+      WHERE "id" = ${input.sessionId} AND "userId" = ${input.userId}
+      FOR UPDATE
+    `)
+    if (sessions.length !== 1 || sessions[0]?.id !== input.sessionId) {
+      throw new ApprovalStoreError("approval_not_found", "Approval receipt was not found")
+    }
     const row = await tx.agentApproval.findFirst({
       where: { id: input.approvalId, sessionId: input.sessionId, userId: input.userId },
     })
