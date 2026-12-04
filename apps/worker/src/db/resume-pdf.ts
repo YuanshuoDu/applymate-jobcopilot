@@ -1,4 +1,5 @@
 import PDFDocument from 'pdfkit'
+import { randomUUID } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -20,14 +21,16 @@ export interface ResumeContent {
 }
 
 export async function generateResumePdf(
-  userId: string,
+  _userId: string,
   content: ResumeContent,
 ): Promise<string> {
-  const outputPath = join(tmpdir(), `resume-${userId}-${Date.now()}.pdf`)
+  const outputPath = join(tmpdir(), `resume-${randomUUID()}.pdf`)
 
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ margin: 50, size: 'A4' })
-    const stream = createWriteStream(outputPath)
+    const stream = createWriteStream(outputPath, { flags: 'wx' })
+    stream.on('finish', () => resolve(outputPath))
+    stream.on('error', reject)
     doc.pipe(stream)
 
     // Header — name + contact
@@ -90,8 +93,6 @@ export async function generateResumePdf(
     }
 
     doc.end()
-    stream.on('finish', () => resolve(outputPath))
-    stream.on('error', reject)
   })
 }
 
