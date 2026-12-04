@@ -15,6 +15,10 @@ function text(value: unknown, max = 256): string | null {
   return normalized && normalized.length <= max ? normalized : null
 }
 
+function boundedToken(value: unknown, max: number): string | null {
+  return typeof value === "string" && value.length > 0 && value.length <= max && value.trim() === value ? value : null
+}
+
 function revision(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null
 }
@@ -40,6 +44,7 @@ export type ApprovalDecisionCommand = {
   expectedTurnId: string
   expectedRevision: number
   decision: "approved" | "rejected"
+  receiptNonce?: string
 }
 
 export type QuestionAnswerCommand = {
@@ -51,17 +56,19 @@ export type QuestionAnswerCommand = {
 
 export function parseApprovalDecision(bodyValue: unknown, request: Request): ApprovalDecisionCommand | NextResponse {
   const body = record(bodyValue)
-  if (!body || !allowed(body, ["schemaVersion", "clientMessageId", "expectedTurnId", "expectedRevision", "decision"])) {
+  if (!body || !allowed(body, ["schemaVersion", "clientMessageId", "expectedTurnId", "expectedRevision", "decision", "receiptNonce"])) {
     return invalid("Unsupported or forbidden approval decision field")
   }
   if (body.schemaVersion !== undefined && body.schemaVersion !== schemaVersion) return invalid("Unsupported command schema version")
   const clientMessageId = commandId(body, request)
   const expectedTurnId = text(body.expectedTurnId)
   const expectedRevision = revision(body.expectedRevision)
+  const receiptNonce = body.receiptNonce === undefined ? undefined : boundedToken(body.receiptNonce, 128)
   if (!clientMessageId || !expectedTurnId || expectedRevision === null || (body.decision !== "approved" && body.decision !== "rejected")) {
     return invalid("Approval decision requires a command id, expected Turn revision, and decision")
   }
-  return { clientMessageId, expectedTurnId, expectedRevision, decision: body.decision }
+  if (body.receiptNonce !== undefined && !receiptNonce) return invalid("Approval receipt nonce is invalid")
+  return { clientMessageId, expectedTurnId, expectedRevision, decision: body.decision, ...(receiptNonce ? { receiptNonce } : {}) }
 }
 
 export function parseQuestionAnswer(bodyValue: unknown, request: Request): QuestionAnswerCommand | NextResponse {

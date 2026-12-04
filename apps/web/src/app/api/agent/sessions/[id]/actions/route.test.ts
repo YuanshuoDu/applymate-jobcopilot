@@ -541,6 +541,69 @@ describe("agent session actions API", () => {
     expect(mocks.enqueueApplyTask).not.toHaveBeenCalled()
   })
 
+  it.each(["approved", "rejected"] as const)("routes an exact reviewed %s through its canonical decision", async decision => {
+    const approvalId = "reviewed-application-review:turn_1"
+    mocks.approvalFindFirst.mockResolvedValueOnce(approvalRecord({ id: approvalId, type: "review_application",
+      turnId: "turn_1", toolCallId: "review_application:turn_1" }))
+    mocks.resolveLegacyApproval.mockResolvedValueOnce(canonicalResolution(decision))
+    const res = await callPost(postRequest({ type: "approval_response", approvalId, decision,
+      ...(decision === "approved" ? { receiptNonce: "nonce_1" } : {}) }) as never, ctx)
+    expect(res.status).toBe(202)
+    const [db, input, options] = mocks.resolveLegacyApproval.mock.calls[0]!
+    expect(db).toBeDefined()
+    expect(input).toMatchObject({ decision, ...(decision === "approved" ? { receiptNonce: "nonce_1" } : {}) })
+    expect(options.beforeResolve).toBeUndefined()
+    await expect(options.beforeLegacyOnlyResolve()).rejects.toThrow("canonical wait")
+    expect(mocks.validatePendingApprovalReceipt).not.toHaveBeenCalled()
+    expect(mocks.consumeLegacyReceipt).not.toHaveBeenCalled()
+    expect(mocks.queueApplicationFill).not.toHaveBeenCalled()
+  })
+
+  it("rejects an exact reviewed approval without nonce or canonical wait", async () => {
+    const approvalId = "reviewed-application-review:turn_1"
+    const approval = approvalRecord({ id: approvalId, type: "review_application", turnId: "turn_1", toolCallId: "review_application:turn_1" })
+    mocks.approvalFindFirst.mockResolvedValueOnce(approval).mockResolvedValueOnce(approval)
+    const withoutNonce = await callPost(postRequest({ type: "approval_response", approvalId, decision: "approved" }) as never, ctx)
+    expect(withoutNonce.status).toBe(428)
+    expect(mocks.resolveLegacyApproval).not.toHaveBeenCalled()
+    mocks.resolveLegacyApproval.mockResolvedValueOnce({ disposition: "legacy_only", decision: "approved" })
+    const withoutWait = await callPost(postRequest({ type: "approval_response", approvalId, decision: "approved", receiptNonce: "nonce_1" }) as never, ctx)
+    expect(withoutWait.status).toBe(409)
+    expect(mocks.consumeLegacyReceipt).not.toHaveBeenCalled()
+    expect(mocks.queueApplicationFill).not.toHaveBeenCalled()
+  })
+
+  it("rejects a partial Review marker before legacy validation or replay", async () => {
+    const approvalId = "reviewed-application-review:turn_1"
+    const mismatched = approvalRecord({ id: approvalId, type: "review_application", turnId: "turn_1", toolCallId: "other_call", payload: { applicationTaskId: "task_1", jobId: "job_1" } })
+    mocks.applicationFillTaskGraphEnabled.mockReturnValue(true)
+    mocks.approvalFindFirst.mockResolvedValueOnce(mismatched).mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValueOnce(mismatched)
+    const input = postRequest({ type: "approval_response", approvalId, decision: "approved", receiptNonce: "nonce_1" })
+    expect((await callPost(input as never, ctx)).status).toBe(409)
+    expect((await callPost(postRequest({ type: "approval_response", approvalId, decision: "approved", receiptNonce: "nonce_1" }) as never, ctx)).status).toBe(409)
+    expect(mocks.resolveLegacyApproval).not.toHaveBeenCalled()
+    expect(mocks.validatePendingApprovalReceipt).not.toHaveBeenCalled()
+    expect(mocks.queueApplicationFill).not.toHaveBeenCalled()
+  })
+
+  it.each(["approved", "rejected"] as const)("replays an exact reviewed %s as a read-only canonical decision", async decision => {
+    const approvalId = "reviewed-application-review:turn_1"
+    const prior = approvalRecord({ id: approvalId, type: "review_application", turnId: "turn_1", toolCallId: "review_application:turn_1" })
+    mocks.applicationFillTaskGraphEnabled.mockReturnValue(true)
+    mocks.approvalFindFirst.mockResolvedValueOnce(null)
+    if (decision === "approved") mocks.approvalFindFirst.mockResolvedValueOnce(null)
+    mocks.approvalFindFirst.mockResolvedValueOnce(prior)
+    mocks.resolveLegacyApproval.mockResolvedValueOnce(canonicalResolution(decision, "duplicate"))
+    const response = await callPost(postRequest({ type: "approval_response", approvalId, decision,
+      ...(decision === "approved" ? { receiptNonce: "nonce_1" } : {}) }) as never, ctx)
+    expect(response.status).toBe(202)
+    await expect(response.json()).resolves.toMatchObject({ disposition: decision, duplicate: true })
+    expect(mocks.resolveLegacyApproval).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ decision,
+      ...(decision === "approved" ? { receiptNonce: "nonce_1" } : {}) }), expect.anything())
+    expect(mocks.queueApplicationFill).not.toHaveBeenCalled()
+    expect(mocks.consumeLegacyReceipt).not.toHaveBeenCalled()
+  })
+
   it("queues an approved canonical submission after validating its scoped receipt", async () => {
     const payload = { applicationTaskId: "task_1", jobId: "job_1", resumeId: "resume_1", coverLetterId: null }
     const expiresAt = new Date("2026-06-18T10:15:00.000Z")
