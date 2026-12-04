@@ -8,6 +8,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { isDeepStrictEqual } from "node:util"
+import { pathToFileURL } from "node:url"
 
 import { Prisma, PrismaClient } from "@prisma/client"
 import { hashApprovalNonce, hashApprovalScope, isApprovalHash } from "@jobcopilot/agent-protocol"
@@ -811,45 +812,139 @@ async function waitExit(child: Child, timeoutMs: number): Promise<boolean> {
   })
 }
 
+const FIXTURE_JOIN_OUTCOMES = ["no_child", "graceful", "nonzero", "signaled", "forced_timeout", "forced_timeout_unconfirmed"] as const
+type FixtureJoinOutcome = typeof FIXTURE_JOIN_OUTCOMES[number]
+
+function fixtureJoinOutcome(child: Child): Exclude<FixtureJoinOutcome, "no_child" | "forced_timeout" | "forced_timeout_unconfirmed"> {
+  if (child.signalCode !== null) return "signaled"
+  return child.exitCode === 0 ? "graceful" : "nonzero"
+}
+
 type FixtureStopOptions = Readonly<{
   closeInput?: boolean
   timeoutMs?: number
   requireGraceful?: boolean
+  onOutcome?: (outcome: FixtureJoinOutcome) => void
 }>
 
+function reportFixtureJoinOutcome(options: FixtureStopOptions, outcome: FixtureJoinOutcome): void {
+  try { options.onOutcome?.(outcome) } catch { /* Diagnostics cannot affect cleanup. */ }
+}
+
 async function stopFixture(child: Child | undefined, options: FixtureStopOptions = {}): Promise<void> {
-  if (!child || exited(child)) return
+  if (!child) {
+    reportFixtureJoinOutcome(options, "no_child")
+    return
+  }
+  if (exited(child)) {
+    const outcome = fixtureJoinOutcome(child)
+    reportFixtureJoinOutcome(options, outcome)
+    if (options.requireGraceful && outcome !== "graceful") throw new Error(`Fixture exited without a clean status: ${outcome}`)
+    return
+  }
   if (options.closeInput && child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end("shutdown\n")
   else child.stdin?.write("shutdown\n")
   if (!await waitExit(child, options.timeoutMs ?? 10_000)) {
     child.kill("SIGKILL")
-    if (!await waitExit(child, 1_000)) throw new Error("Fixture did not shut down cleanly")
+    if (!await waitExit(child, 1_000)) {
+      reportFixtureJoinOutcome(options, "forced_timeout_unconfirmed")
+      throw new Error("Fixture did not shut down cleanly")
+    }
+    reportFixtureJoinOutcome(options, "forced_timeout")
     if (options.requireGraceful) throw new Error("Fixture required a forced shutdown")
     return
   }
-  if (child.signalCode !== null || child.exitCode !== 0) {
-    throw new Error(`Fixture exited without a clean status; child=${JSON.stringify(childSummary(child))}`)
+  const outcome = fixtureJoinOutcome(child)
+  reportFixtureJoinOutcome(options, outcome)
+  if (outcome === "signaled") {
+    if (options.requireGraceful) throw new Error(`Fixture exited without a clean status: ${outcome}`)
+    return
+  }
+  if (outcome === "nonzero") {
+    if (options.requireGraceful) throw new Error(`Fixture exited without a clean status: ${outcome}`)
+    throw new Error(`Fixture exited with nonzero status; child=${JSON.stringify(childSummary(child))}`)
   }
 }
 
+function spawnParkedSettledCommandParser(): Child {
+  const parserUrl = pathToFileURL(resolve(workerCwd, "src/queue/application-task-full-loop.parked-settled-apply-observation.fixture.mjs")).href
+  const childCode = `const { readParkedSettledCommand } = await import(${JSON.stringify(parserUrl)}); process.stdout.write(await readParkedSettledCommand(process.stdin))`
+  const child = spawn(process.execPath, ["--input-type=module", "-e", childCode], {
+    cwd: workerCwd,
+    stdio: ["pipe", "pipe", "pipe"],
+  }) as Child
+  Object.defineProperties(child, { lines: { value: [] }, errors: { value: [] }, runtimeObservationLines: { value: [] } })
+  return child
+}
+
+function waitChildOutput(child: Child, expected: string, timeoutMs: number): Promise<string> {
+  return new Promise((resolveOutput, rejectOutput) => {
+    let output = ""
+    const finish = (callback: () => void) => {
+      clearTimeout(timer)
+      child.stdout?.off("data", onData)
+      child.off("exit", onExit)
+      child.off("error", onError)
+      callback()
+    }
+    const onData = (chunk: unknown) => {
+      output += String(chunk)
+      if (output.includes(expected)) finish(() => resolveOutput(output))
+    }
+    const onExit = () => finish(() => rejectOutput(new Error("parser_child_exited_before_output")))
+    const onError = () => finish(() => rejectOutput(new Error("parser_child_output_failed")))
+    const timer = setTimeout(() => finish(() => rejectOutput(new Error("parser_child_output_timeout"))), timeoutMs)
+    child.stdout?.setEncoding("utf8")
+    child.stdout?.on("data", onData)
+    child.once("exit", onExit)
+    child.once("error", onError)
+  })
+}
+
 describe("fixture process join semantics", () => {
-  it("joins a parked-style child after ending its command input", async () => {
-    const child = spawn(process.execPath, ["-e", "process.stdin.setEncoding('utf8'); process.stdin.on('data', value => { if (value.includes('shutdown')) process.exit(0) })"], {
-      stdio: ["pipe", "ignore", "ignore"],
-    }) as Child
-    await expect(stopFixture(child, { closeInput: true, requireGraceful: true, timeoutMs: 5_000 })).resolves.toBeUndefined()
-    expect(child.exitCode).toBe(0)
-    expect(child.signalCode).toBeNull()
+  it("uses the production parked parser and joins after ending its command input", async () => {
+    const child = spawnParkedSettledCommandParser(), outcomes: FixtureJoinOutcome[] = []
+    try {
+      const output = waitChildOutput(child, "shutdown", 5_000)
+      child.stdin?.write("shutdown\n")
+      await expect(output).resolves.toBe("shutdown")
+      expect(exited(child)).toBe(false)
+      await expect(stopFixture(child, { closeInput: true, requireGraceful: true, timeoutMs: 5_000,
+        onOutcome: outcome => outcomes.push(outcome) })).resolves.toBeUndefined()
+      expect(outcomes).toEqual(["graceful"])
+      expect(child.exitCode).toBe(0)
+      expect(child.signalCode).toBeNull()
+    } finally {
+      if (!exited(child)) { child.kill("SIGKILL"); await waitExit(child, 1_000) }
+    }
   })
 
   it("does not report a forced child exit as a graceful join", async () => {
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1_000)"], {
       stdio: ["pipe", "ignore", "ignore"],
     }) as Child
-    await expect(stopFixture(child, { closeInput: true, requireGraceful: true, timeoutMs: 2_000 }))
+    const outcomes: FixtureJoinOutcome[] = []
+    await expect(stopFixture(child, { closeInput: true, requireGraceful: true, timeoutMs: 2_000,
+      onOutcome: outcome => outcomes.push(outcome) }))
       .rejects.toThrow("Fixture required a forced shutdown")
+    expect(outcomes).toEqual(["forced_timeout"])
     expect(child.exitCode).toBeNull()
     expect(child.signalCode).toBe("SIGKILL")
+  })
+
+  it("distinguishes nonzero and signaled exits with fixed outcomes", async () => {
+    const nonzero = spawn(process.execPath, ["-e", "process.exit(3)"], { stdio: ["pipe", "ignore", "ignore"] }) as Child
+    await expect(waitExit(nonzero, 2_000)).resolves.toBe(true)
+    const nonzeroOutcomes: FixtureJoinOutcome[] = []
+    await expect(stopFixture(nonzero, { requireGraceful: true, onOutcome: outcome => nonzeroOutcomes.push(outcome) }))
+      .rejects.toThrow("Fixture exited without a clean status: nonzero")
+    expect(nonzeroOutcomes).toEqual(["nonzero"])
+
+    const signaled = { exitCode: null, signalCode: "SIGTERM", stdin: undefined } as unknown as Child
+    const signaledOutcomes: FixtureJoinOutcome[] = []
+    await expect(stopFixture(signaled, { requireGraceful: true, onOutcome: outcome => signaledOutcomes.push(outcome) }))
+      .rejects.toThrow("Fixture exited without a clean status: signaled")
+    expect(signaledOutcomes).toEqual(["signaled"])
   })
 })
 
@@ -6773,7 +6868,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         () => queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 10_000))
       const previousWorker = worker
       await cleanup("worker_join", async () => {
-        await stopFixture(previousWorker, { closeInput: true, requireGraceful: true, timeoutMs: 30_000 })
+        await stopFixture(previousWorker, { closeInput: true, requireGraceful: true, timeoutMs: 10_000,
+          onOutcome: outcome => console.error(`PARKED_SETTLED_WORKER_JOIN ${outcome}`) })
         if (previousWorker && (!exited(previousWorker) || previousWorker.exitCode !== 0 || previousWorker.signalCode !== null)) {
           throw new Error("parked_settled_worker_join_unconfirmed")
         }
