@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
+import { EventEmitter } from "node:events"
 import { createRequire } from "node:module"
 import { spawn, type ChildProcess } from "node:child_process"
 import { createServer, type Server } from "node:http"
@@ -858,7 +859,7 @@ async function stopFixture(child: Child | undefined, options: FixtureStopOptions
   reportFixtureJoinOutcome(options, outcome)
   if (outcome === "signaled") {
     if (options.requireGraceful) throw new Error(`Fixture exited without a clean status: ${outcome}`)
-    return
+    throw new Error(`Fixture exited with nonzero status; child=${JSON.stringify(childSummary(child))}`)
   }
   if (outcome === "nonzero") {
     if (options.requireGraceful) throw new Error(`Fixture exited without a clean status: ${outcome}`)
@@ -945,6 +946,29 @@ describe("fixture process join semantics", () => {
     await expect(stopFixture(signaled, { requireGraceful: true, onOutcome: outcome => signaledOutcomes.push(outcome) }))
       .rejects.toThrow("Fixture exited without a clean status: signaled")
     expect(signaledOutcomes).toEqual(["signaled"])
+
+    const genericSignaledEmitter = new EventEmitter()
+    const genericSignaledState = { exitCode: null as number | null, signalCode: null as string | null }
+    const genericSignaled = Object.assign(genericSignaledEmitter, {
+      lines: [],
+      errors: [],
+      runtimeObservationLines: [],
+      stdin: { destroyed: false, writableEnded: false, write: () => {
+        setTimeout(() => {
+          genericSignaledState.signalCode = "SIGTERM"
+          genericSignaledEmitter.emit("exit", null, "SIGTERM")
+        }, 0)
+        return true
+      } },
+    }) as unknown as Child
+    Object.defineProperties(genericSignaled, {
+      exitCode: { configurable: true, get: () => genericSignaledState.exitCode },
+      signalCode: { configurable: true, get: () => genericSignaledState.signalCode },
+    })
+    const genericOutcomes: FixtureJoinOutcome[] = []
+    await expect(stopFixture(genericSignaled, { onOutcome: outcome => genericOutcomes.push(outcome) }))
+      .rejects.toThrow("Fixture exited with nonzero status; child=")
+    expect(genericOutcomes).toEqual(["signaled"])
   })
 })
 
