@@ -12,7 +12,7 @@ BEGIN
   CREATE ROLE applymate_completed_fill_capability NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
   SELECT oid INTO capability FROM pg_catalog.pg_roles
     WHERE rolname = 'applymate_completed_fill_capability' AND NOT rolcanlogin AND NOT rolsuper
-      AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolinherit AND NOT rolbypassrls;
+      AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolinherit AND NOT rolbypassrls AND NOT rolreplication;
   IF capability IS NULL OR EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members WHERE roleid = capability OR member = capability) THEN
     RAISE EXCEPTION 'completed_fill_capability_not_isolated';
   END IF;
