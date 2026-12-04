@@ -18,7 +18,7 @@ vi.mock("../runtime/tools/application-submit-tool.js", () => ({ createPgApplicat
 vi.mock("./application-submission-held-route.js", () => ({
   createHeldSubmissionRouteProtection: mocks.protection, readHeldSubmissionRouteOutcome: mocks.outcome,
 }))
-import { runCompletedFillBrowserStrategy, validateCompletedFillBrowserOptions } from "./application-completed-fill-browser.js"
+import { consumeCompletedFillBrowserResult, runCompletedFillBrowserStrategy, validateCompletedFillBrowserOptions } from "./application-completed-fill-browser.js"
 import { claimCompletedFillSubmission } from "./application-completed-fill-claim.js"
 
 const identity = { userId: "owner", sessionId: "session", fillTurnId: "fill", applicationTaskId: "task", jobId: "job", approvalId: "approval", constraintHash: "a".repeat(64) }
@@ -91,7 +91,9 @@ describe("private completed Fill browser", () => {
   })
   it("rejects an already armed route and an unvalidated strategy invocation", async () => {
     const f = await fixture()
-    await expect(runCompletedFillBrowserStrategy(f.context, f.page, f.options, f.runReviewed, f.armRoute)).resolves.toEqual({ state: "uncertain", dispatchAcknowledged: false, receiptVerified: false })
+    const result = await runCompletedFillBrowserStrategy(f.context, f.page, f.options, f.runReviewed, f.armRoute)
+    expect(result).toEqual({ state: "uncertain", dispatchAcknowledged: false, receiptVerified: false })
+    expect(consumeCompletedFillBrowserResult(result, f.options.completedFillBinding, scope)).toBeNull()
     f.state.armedSubmissionIntent = destination
     expect(validateCompletedFillBrowserOptions(f.context, f.options)).toBeNull()
     expect(f.prepareTransport).not.toHaveBeenCalled()
@@ -123,7 +125,17 @@ describe("private completed Fill browser", () => {
   })
   it("requires both held dispatch and same-token receipt before returning submitted", async () => {
     const f = await fixture(); const options = validateCompletedFillBrowserOptions(f.context, f.options)!
-    await expect(runCompletedFillBrowserStrategy(f.context, f.page, options, f.runReviewed, f.armRoute)).resolves.toEqual({ state: "acknowledged_and_received" })
+    const result = await runCompletedFillBrowserStrategy(f.context, f.page, options, f.runReviewed, f.armRoute)
+    expect(result).toEqual({ state: "acknowledged_and_received" })
+    expect(Object.isFrozen(result)).toBe(true)
+    const other = await fixture()
+    expect(consumeCompletedFillBrowserResult({ state: "acknowledged_and_received" }, f.options.completedFillBinding, scope)).toBeNull()
+    expect(consumeCompletedFillBrowserResult(result, other.options.completedFillBinding, scope)).toBeNull()
+    expect(consumeCompletedFillBrowserResult(result, f.options.completedFillBinding, { ...scope, executionId: "other" })).toBeNull()
+    expect(consumeCompletedFillBrowserResult(result, f.options.completedFillBinding, { ...scope, turnId: "other" })).toBeNull()
+    expect(consumeCompletedFillBrowserResult(result, f.options.completedFillBinding, { ...scope, workerTaskId: "other" })).toBeNull()
+    expect(consumeCompletedFillBrowserResult(result, f.options.completedFillBinding, scope)).toBe(result)
+    expect(consumeCompletedFillBrowserResult(result, f.options.completedFillBinding, scope)).toBeNull()
     expect(f.prepareHeld).toHaveBeenCalledOnce(); expect(f.observeReceipt).toHaveBeenCalledOnce(); expect(f.close).toHaveBeenCalledOnce()
     expect(f.page.close).toHaveBeenCalledOnce(); expect(f.state.submissionRouteState.cleanup).toBeNull()
     expect(mocks.tool.mock.calls[0]?.[0].completedFillBinding).toBe(f.options.completedFillBinding)
@@ -177,7 +189,9 @@ describe("private completed Fill browser", () => {
   it("does not turn a wrong-token receiver into a submission", async () => {
     const f = await fixture(); f.observeReceipt.mockResolvedValue({ status: "received", attemptToken: "wrong" })
     const options = validateCompletedFillBrowserOptions(f.context, f.options)!
-    await expect(runCompletedFillBrowserStrategy(f.context, f.page, options, f.runReviewed, f.armRoute)).resolves.toEqual({ state: "uncertain", dispatchAcknowledged: true, receiptVerified: false })
+    const result = await runCompletedFillBrowserStrategy(f.context, f.page, options, f.runReviewed, f.armRoute)
+    expect(result).toEqual({ state: "uncertain", dispatchAcknowledged: true, receiptVerified: false })
+    expect(consumeCompletedFillBrowserResult(result, f.options.completedFillBinding, scope)).toBe(result)
     expect(f.close).toHaveBeenCalledOnce()
   })
   it("rejects an accessor-backed transport without invoking the accessor", async () => {
@@ -242,7 +256,9 @@ describe("private completed Fill browser", () => {
       mocks.outcome.mockReturnValue("stopped"); return Boolean(protection)
     })
     const options = validateCompletedFillBrowserOptions(f.context, f.options)!
-    await expect(runCompletedFillBrowserStrategy(f.context, f.page, options, f.runReviewed, f.armRoute)).resolves.toEqual({ state: "stopped" })
+    const result = await runCompletedFillBrowserStrategy(f.context, f.page, options, f.runReviewed, f.armRoute)
+    expect(result).toEqual({ state: "stopped" })
+    expect(consumeCompletedFillBrowserResult(result, f.options.completedFillBinding, scope)).toBe(result)
     expect(f.observeReceipt).not.toHaveBeenCalled()
   })
 })

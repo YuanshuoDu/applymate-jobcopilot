@@ -36,6 +36,28 @@ type ArmRoute = (intent: SubmissionRequestIntent, protection: HeldSubmissionRout
 const engaged = new WeakSet<CompletedFillSubmitReservationBinding>()
 const validated = new WeakSet<CompletedFillBrowserOptions>()
 const targets = new WeakMap<CompletedFillBrowserOptions, SubmitOutboxIntent>()
+const results = new WeakMap<CompletedFillBrowserResult, Readonly<{ binding: CompletedFillSubmitReservationBinding; scope: Readonly<ApplicationSubmissionStartScope> }>>()
+
+/** A completed strategy result belongs to one committed admission and can be consumed only once. */
+export function consumeCompletedFillBrowserResult(
+  value: unknown, binding: CompletedFillSubmitReservationBinding, scope: Readonly<ApplicationSubmissionStartScope>,
+): CompletedFillBrowserResult | null {
+  if (!value || typeof value !== "object") return null
+  const result = value as CompletedFillBrowserResult, proof = results.get(result)
+  try {
+    if (!proof || proof.binding !== binding || readCompletedFillSubmitReservationScope(binding, scope) !== proof.scope
+      || scope.turnId !== proof.scope.turnId || scope.workerTaskId !== proof.scope.workerTaskId
+      || scope.executionId !== proof.scope.executionId) return null
+    results.delete(result)
+    return result
+  } catch { return null }
+}
+
+function completedResult(options: CompletedFillBrowserOptions, result: CompletedFillBrowserResult): CompletedFillBrowserResult {
+  const frozen = Object.freeze(result)
+  results.set(frozen, { binding: options.completedFillBinding, scope: options.scope })
+  return frozen
+}
 
 /** Private capability validation happens before obtaining a browser page. */
 export function validateCompletedFillBrowserOptions(context: ApplyJobRunContext, options: CompletedFillBrowserOptions): CompletedFillBrowserOptions | null {
@@ -160,9 +182,9 @@ export async function runCompletedFillBrowserStrategy(
     finally { linked.dispose() }
   } catch { /* The private result remains uncertain. */ }
   finally { await settleRoute() }
-  if (retired && protection && readHeldSubmissionRouteOutcome(protection) === "stopped" && !dispatchAcknowledged && !receiptVerified) return { state: "stopped" }
-  return retired && toolResult?.status === "submitted" && dispatchAcknowledged && receiptVerified && transportClosed && isCurrentCompletedFillBrowser(context, options)
-    ? { state: "acknowledged_and_received" } : { state: "uncertain", dispatchAcknowledged, receiptVerified }
+  if (retired && protection && readHeldSubmissionRouteOutcome(protection) === "stopped" && !dispatchAcknowledged && !receiptVerified) return completedResult(options, { state: "stopped" })
+  return completedResult(options, retired && toolResult?.status === "submitted" && dispatchAcknowledged && receiptVerified && transportClosed && isCurrentCompletedFillBrowser(context, options)
+    ? { state: "acknowledged_and_received" } : { state: "uncertain", dispatchAcknowledged, receiptVerified })
 
   async function settleRoute(): Promise<void> {
     if (retired) return
