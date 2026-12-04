@@ -3,7 +3,7 @@ import type { ApplyTaskPayload } from "@jobcopilot/shared"
 import { createCompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
 import { DelayedError, UnrecoverableError, type Job } from "bullmq"
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { consumeCompletedFillClaimFailure, consumeCompletedFillClaimHandoff, createCompletedFillAdmission, createCompletedFillJobProcessor, revokeCompletedFillAdmission } from "./application-completed-fill-admission.js"
+import { consumeCompletedFillClaimFailure, consumeCompletedFillClaimHandoff, createCompletedFillAdmission, createCompletedFillJobProcessor, renewCompletedFillJobLease, revokeCompletedFillAdmission } from "./application-completed-fill-admission.js"
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 
 const mocks = vi.hoisted(() => {
@@ -48,8 +48,8 @@ function bind() {
   const moveToDelayed = vi.fn<Job<ApplyTaskPayload>["moveToDelayed"]>().mockResolvedValue(undefined)
   const job = {
     id: target.workerTaskId, data: { ...target.submitPayload }, token: ownerToken, attemptsMade: 0, attemptsStarted: 1,
-    opts: { attempts: 3, backoff: { type: "exponential", delay: 60_000 } }, moveToDelayed,
-  } satisfies Pick<Job<ApplyTaskPayload>, "id" | "data" | "token" | "attemptsMade" | "attemptsStarted" | "opts" | "moveToDelayed">
+    opts: { attempts: 3, backoff: { type: "exponential", delay: 60_000 } }, moveToDelayed, extendLock: vi.fn(async () => 1),
+  } satisfies Pick<Job<ApplyTaskPayload>, "id" | "data" | "token" | "attemptsMade" | "attemptsStarted" | "opts" | "moveToDelayed" | "extendLock">
   const run = (token?: string, override: Partial<Job<ApplyTaskPayload>> = {}) =>
     processor({ ...job, ...override } as unknown as Job<ApplyTaskPayload>, token)
   return { onReady, isQueuePaused, admission, job, moveToDelayed, run }
@@ -71,6 +71,39 @@ beforeEach(() => {
 })
 
 describe("private completed Fill admission", () => {
+  it("renews only the live original Job and exact execution scope", async () => {
+    const f = bind(); let originalScope: Parameters<typeof renewCompletedFillJobLease>[1] | undefined
+    f.onReady.mockImplementationOnce(async (scope, _binding, handoff) => {
+      const received = consumeCompletedFillClaimHandoff(handoff)!
+      originalScope = scope
+      expect(await renewCompletedFillJobLease(received.job, { ...scope, executionId: "foreign" })).toBe(false)
+      expect(await renewCompletedFillJobLease({ ...received.job } as Job<ApplyTaskPayload>, scope)).toBe(false)
+      expect(await renewCompletedFillJobLease(received.job, scope)).toBe(true)
+      f.job.extendLock.mockResolvedValueOnce(0)
+      expect(await renewCompletedFillJobLease(received.job, scope)).toBe(false)
+    })
+    await createCompletedFillJobProcessor(f.admission, f.isQueuePaused)(f.job as never, ownerToken)
+    expect(await renewCompletedFillJobLease(f.job as never, originalScope!)).toBe(false)
+  })
+  it.each([0, -1])("never hands off a committed claim when Redis renewal returns %s", async result => {
+    const f = bind(); f.job.extendLock.mockResolvedValue(result)
+    await expect(f.run(ownerToken)).rejects.toMatchObject(unavailable)
+    expect(f.onReady).not.toHaveBeenCalled()
+  })
+  it("fails closed if Redis renewal is unavailable", async () => {
+    const f = bind(); f.job.extendLock.mockRejectedValue(new Error("private redis error"))
+    await expect(f.run(ownerToken)).rejects.toMatchObject(unavailable)
+    expect(f.onReady).not.toHaveBeenCalled()
+  })
+  it("does not hand off when cancellation races a successful Redis renewal", async () => {
+    const f = bind(); const abort = new AbortController(); let finish!: (value: number) => void
+    f.job.extendLock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const pending = createCompletedFillJobProcessor(f.admission, f.isQueuePaused)(f.job as never, ownerToken, abort.signal)
+    await vi.waitFor(() => expect(f.job.extendLock).toHaveBeenCalledOnce())
+    abort.abort(); finish(1)
+    await expect(pending).rejects.toMatchObject(unavailable)
+    expect(f.onReady).not.toHaveBeenCalled()
+  })
   it("hands off the original Job and queue callback once, only while onReady is live", async () => {
     const f = bind(); let captured: Parameters<typeof consumeCompletedFillClaimHandoff>[0] | undefined
     let current: (() => boolean) | undefined

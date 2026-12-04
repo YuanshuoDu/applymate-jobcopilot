@@ -4,11 +4,12 @@ import type { ApplicationSubmissionStartScope } from "../db/application-task-sta
 import type { ApplyJobRunContext } from "./apply-job-runner.js"
 import { createHeldSubmissionRouteProtection, readHeldSubmissionRouteOutcome, runHeldSubmissionRoute } from "./application-submission-held-route.js"
 
-const mocks = vi.hoisted(() => ({ pool: { connect: vi.fn() }, inspect: vi.fn(), mark: vi.fn(), record: vi.fn(), granted: vi.fn() }))
+const mocks = vi.hoisted(() => ({ pool: { connect: vi.fn() }, inspect: vi.fn(), mark: vi.fn(), record: vi.fn(), granted: vi.fn(), renew: vi.fn() }))
 vi.mock("../db/apply-results.js", () => ({ getPool: () => mocks.pool }))
 vi.mock("../db/application-task-state.js", () => ({ markSubmissionRequestStarted: mocks.mark }))
 vi.mock("../db/reviewed-application-submit-request-fence.js", () => ({ inspectApplicationSubmitRequestFence: mocks.inspect }))
 vi.mock("../db/application-submission-stop-state.js", () => ({ recordApplicationSubmissionStopStage: mocks.record, hasExactApplicationSubmissionDispatchGrantWithClient: mocks.granted }))
+vi.mock("./application-completed-fill-admission.js", () => ({ renewCompletedFillJobLease: mocks.renew }))
 
 const identity = { userId: "owner", sessionId: "session", jobId: "job", fillTurnId: "fill", applicationTaskId: "task", approvalId: "approval", constraintHash: "a".repeat(64) }
 const scope: ApplicationSubmissionStartScope = { ...identity, turnId: "fill", workerTaskId: "worker", executionId: "execution" }
@@ -39,10 +40,18 @@ function fixture(overrides: Partial<Options> = {}) {
 }
 beforeEach(() => {
   vi.resetAllMocks(); mocks.inspect.mockResolvedValue({ kind: "current", proof: marker }); mocks.mark.mockResolvedValue("started")
-  mocks.record.mockResolvedValue("recorded"); mocks.granted.mockResolvedValue(true)
+  mocks.record.mockResolvedValue("recorded"); mocks.granted.mockResolvedValue(true); mocks.renew.mockResolvedValue(true)
 })
 
 describe("private held reviewed request", () => {
+  it.each([1, 2, 3, 4, 5])("never continues the request if lease check %s is lost", async check => {
+    const f = fixture()
+    for (let i = 1; i < check; i++) mocks.renew.mockResolvedValueOnce(true)
+    mocks.renew.mockResolvedValueOnce(false)
+    await f.run()
+    expect(f.start).not.toHaveBeenCalled()
+    expect(f.outcome()).not.toBe("dispatch_acknowledged")
+  })
   it("arms, grants and waits for exact held acknowledgement before reporting dispatch", async () => {
     const f = fixture(); const commit = deferred<{ command: string }>(); const committing = deferred<void>()
     f.hold.query.mockImplementation(async sql => { if (sql === "COMMIT") { committing.resolve(); return commit.promise }; return { command: sql } })

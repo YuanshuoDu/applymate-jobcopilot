@@ -45,6 +45,19 @@ beforeEach(() => {
 })
 
 describe("completed Fill atomic claim", () => {
+  it("rolls back before commit if the asynchronous lease check loses ownership", async () => {
+    const f = fixture(); const current = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+    await expect(claimCompletedFillSubmission(f.pool, scope, target, current)).rejects.toThrow("completed_fill_claim_unavailable")
+    expect(f.query).toHaveBeenCalledWith("ROLLBACK")
+    expect(f.query).not.toHaveBeenCalledWith("COMMIT")
+  })
+  it("does not return a browser binding if asynchronous lease renewal fails after commit", async () => {
+    const f = fixture(); const current = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+    const error = await claimCompletedFillSubmission(f.pool, scope, target, current).catch(value => value)
+    expect(f.query).toHaveBeenCalledWith("COMMIT")
+    expect(consumeCommittedCompletedFillTarget(binding as never)).toBeNull()
+    expect(consumeConfirmedCompletedFillClaimFailure(error)).toEqual({ scope, binding })
+  })
   it("reuses one client for queued proof, canonical claim and post-claim proof before returning its binding", async () => {
     const f = fixture()
     await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true)).resolves.toBe(binding)

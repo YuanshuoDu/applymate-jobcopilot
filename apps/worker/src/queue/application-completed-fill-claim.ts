@@ -45,38 +45,38 @@ export async function matchesCompletedFillDelivery(client: PoolClient, scope: Re
 
 /** The binding is returned only after the canonical claim and its proof commit together. */
 export async function claimCompletedFillSubmission(
-  pool: Pool, scope: Readonly<ApplicationSubmissionStartScope>, target: SubmitOutboxIntent, isCurrent: () => boolean,
+  pool: Pool, scope: Readonly<ApplicationSubmissionStartScope>, target: SubmitOutboxIntent, isCurrent: () => boolean | Promise<boolean>,
 ): Promise<CompletedFillSubmitReservationBinding> {
   scope = Object.freeze({ ...scope })
   target = Object.freeze({ ...target, submitPayload: Object.freeze({ ...target.submitPayload }) })
   const client = await pool.connect()
   let open = false, beginSent = false, commitSent = false, discard = false
   let committedBinding: CompletedFillSubmitReservationBinding | undefined
-  const requireCurrent = () => { if (!isCurrent()) throw new Error("completed_fill_claim_unavailable") }
+  const requireCurrent = async () => { if (!await isCurrent()) throw new Error("completed_fill_claim_unavailable") }
   try {
     beginSent = true
     if ((await client.query("BEGIN")).command !== "BEGIN") throw new Error("completed_fill_claim_unavailable")
     open = true
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
-    requireCurrent()
+    await requireCurrent()
     if ((await inspectQueuedReviewedSubmissionReadiness(pool, client, scope)).kind !== "ready"
       || !await matchesCompletedFillDelivery(client, scope, target)) throw new Error("completed_fill_claim_unavailable")
-    requireCurrent()
+    await requireCurrent()
     const binding = createCompletedFillSubmitReservationBinding(scope)
     const claim = await withExactSubmissionClientWrite(client, scope, "claim_unattended_submission", () =>
       claimUnattendedSubmissionWithClient(client, scope, scope.workerTaskId))
     if (claim.kind !== "current" || claim.value !== "claimed") throw new Error("completed_fill_claim_unavailable")
-    requireCurrent()
+    await requireCurrent()
     if ((await inspectApprovedReviewedSubmissionStart(pool, client, scope, binding))?.kind !== "approved_reviewed_unreserved") {
       throw new Error("completed_fill_claim_unavailable")
     }
-    requireCurrent()
+    await requireCurrent()
     commitSent = true
     if ((await client.query("COMMIT")).command !== "COMMIT") throw new Error("completed_fill_claim_unavailable")
     open = false
     committedBinding = binding
     let current = false
-    try { current = isCurrent() } catch { /* The committed claim is no longer usable. */ }
+    try { current = await isCurrent() } catch { /* The committed claim is no longer usable. */ }
     if (!current) {
       const error = new Error("completed_fill_claim_unavailable")
       confirmedFailures.set(error, Object.freeze({ scope: Object.freeze({ ...scope }), binding }))

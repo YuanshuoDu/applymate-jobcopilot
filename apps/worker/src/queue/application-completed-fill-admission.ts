@@ -19,6 +19,17 @@ type ClaimHandoff = { job: Job<ApplyTaskPayload>; isQueuePaused: () => Promise<b
   scope: Readonly<ApplicationSubmissionStartScope>; binding: CompletedFillSubmitReservationBinding; current: () => boolean;
   attachStop: (stop: () => void) => boolean; stop?: () => void; active: boolean; consumed: boolean }
 const handoffs = new WeakMap<CompletedFillClaimHandoff, ClaimHandoff>()
+const activeLeases = new WeakMap<Job<ApplyTaskPayload>, Readonly<{ scope: Readonly<ApplicationSubmissionStartScope>; renew: () => Promise<boolean> }>>()
+const COMPLETED_FILL_LOCK_RENEW_MS = 30_000
+
+/** Renew only the original live BullMQ Job and exact private execution. */
+export async function renewCompletedFillJobLease(job: Job<ApplyTaskPayload>, scope: Readonly<ApplicationSubmissionStartScope>): Promise<boolean> {
+  try {
+    const lease = activeLeases.get(job)
+    return !!lease && Object.keys(lease.scope).every(key => lease.scope[key as keyof ApplicationSubmissionStartScope] === scope[key as keyof ApplicationSubmissionStartScope])
+      && await lease.renew()
+  } catch { return false }
+}
 const claimedFailures = new WeakMap<Error, Readonly<{ scope: Readonly<ApplicationSubmissionStartScope>; binding: CompletedFillSubmitReservationBinding }>>()
 /** Recover only process-private, confirmed claim authority; no identifiers are attached to the error. */
 export function consumeCompletedFillClaimFailure(error: unknown): Readonly<{ scope: Readonly<ApplicationSubmissionStartScope>; binding: CompletedFillSubmitReservationBinding }> | null {
@@ -109,10 +120,15 @@ export function createCompletedFillJobProcessor(admission: CompletedFillAdmissio
     }
 
     binding.handedOff = true
+    const leaseCurrent = () => !binding.revoked && !signal?.aborted && job.id === target.workerTaskId
+      && matchesSubmitJobPayload(job.data, target) && typeof token === "string" && !!token.trim() && token !== "0" && job.token === token
+    const renewLease = async () => {
+      try { return leaseCurrent() && await job.extendLock(token!, COMPLETED_FILL_LOCK_RENEW_MS) === 1 && leaseCurrent() }
+      catch { return false }
+    }
     let reservationBinding: CompletedFillSubmitReservationBinding
     try {
-      reservationBinding = await claimCompletedFillSubmission(getPool(), scope, target, () => !binding.revoked && !signal?.aborted
-        && job.id === target.workerTaskId && matchesSubmitJobPayload(job.data, target))
+      reservationBinding = await claimCompletedFillSubmission(getPool(), scope, target, renewLease)
     } catch (error: unknown) {
       const confirmed = consumeConfirmedCompletedFillClaimFailure(error)
       const bound = confirmed && readCompletedFillSubmitReservationScope(confirmed.binding, scope)
@@ -121,7 +137,7 @@ export function createCompletedFillJobProcessor(admission: CompletedFillAdmissio
           && value.executionId === bound.executionId)) throw claimedFailure(scope, confirmed.binding, "completed_fill_admission_unavailable")
       throw unavailable()
     }
-    if (binding.revoked || signal?.aborted || job.id !== target.workerTaskId || !matchesSubmitJobPayload(job.data, target)) {
+    if (!await renewLease()) {
       throw claimedFailure(scope, reservationBinding, "completed_fill_admission_unavailable")
     }
     const handoff: CompletedFillClaimHandoff = Object.freeze({ [handoffBrand]: true })
@@ -129,6 +145,7 @@ export function createCompletedFillJobProcessor(admission: CompletedFillAdmissio
       current: () => record.active && !binding.revoked && !signal?.aborted && job.id === target.workerTaskId && matchesSubmitJobPayload(job.data, target),
       attachStop: stop => { if (!record.current() || record.stop) return false; record.stop = stop; return true } }
     binding.activeHandoff = record
+    activeLeases.set(job, Object.freeze({ scope, renew: () => record.current() ? renewLease() : Promise.resolve(false) }))
     handoffs.set(handoff, record)
     const stop = () => { try { record.stop?.() } catch { /* The private lane remains closed. */ } }
     signal?.addEventListener("abort", stop, { once: true })
@@ -137,7 +154,7 @@ export function createCompletedFillJobProcessor(admission: CompletedFillAdmissio
       await onReady(scope, reservationBinding, handoff)
     } catch {
       throw claimedFailure(scope, reservationBinding, "completed_fill_handoff_failed")
-    } finally { record.active = false; stop(); signal?.removeEventListener("abort", stop); binding.activeHandoff = undefined }
+    } finally { record.active = false; activeLeases.delete(job); stop(); signal?.removeEventListener("abort", stop); binding.activeHandoff = undefined }
   }
 }
 

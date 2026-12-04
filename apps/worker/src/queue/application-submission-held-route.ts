@@ -8,6 +8,7 @@ import {
 } from "../runtime/interrupt/application-submission-held-acknowledgement.js"
 import { createApplicationSubmissionStartGate } from "../runtime/interrupt/application-submission-start-gate.js"
 import type { ApplyJobRunContext } from "./apply-job-runner.js"
+import { renewCompletedFillJobLease } from "./application-completed-fill-admission.js"
 import { matchesReviewedGreenhouseSubmitRequest, type ReviewedGreenhouseSubmitFormIntent } from "./reviewed-greenhouse-submit-request.js"
 
 const heldProtectionBrand: unique symbol = Symbol("heldSubmissionRouteProtection")
@@ -112,21 +113,25 @@ export async function runHeldSubmissionRoute(
     flight.transport = transport
     if (!transport || !isCurrent(scope)) return "unavailable"
 
+    if (!await renewCompletedFillJobLease(context.job, scope) || !isCurrent(scope)) return "unavailable"
     const gate = createApplicationSubmissionStartGate(getPool(), scope)
     state.submissionExecutionStartAttempted = true
     const arm = await gate.arm()
     if (arm === "stopped") return "stopped"
     if (arm === "inactive") return "unavailable"
-    if (arm !== "armed" || !isCurrent(scope)) return "uncertain"
+    if (arm !== "armed" || !isCurrent(scope) || !await renewCompletedFillJobLease(context.job, scope) || !isCurrent(scope)) return "uncertain"
 
     await afterArmed?.(signal)
-    if (!isCurrent(scope)) return "uncertain"
+    if (!isCurrent(scope) || !await renewCompletedFillJobLease(context.job, scope) || !isCurrent(scope)) return "uncertain"
     const grant = await gate.grant()
     if (grant === "stopped") return "stopped"
-    if (grant !== "granted" || !isCurrent(scope)) return "uncertain"
+    if (grant !== "granted" || !isCurrent(scope) || !await renewCompletedFillJobLease(context.job, scope) || !isCurrent(scope)) return "uncertain"
 
     const acknowledgement = await acknowledgeHeldApplicationSubmission({
-      gate, attemptToken, transport: Object.freeze({ ...transport, gate }), signal,
+      gate, attemptToken, transport: Object.freeze({ ...transport, gate, continue: async (startSignal: AbortSignal) => {
+        if (!await renewCompletedFillJobLease(context.job, scope) || !isCurrent(scope) || startSignal.aborted) throw new Error("completed_fill_lease_unavailable")
+        return transport.continue(startSignal)
+      } }), signal,
     })
     return acknowledgement.state === "dispatch_acknowledged" ? "dispatch_acknowledged" : "uncertain"
   }

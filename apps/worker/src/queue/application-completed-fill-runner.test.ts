@@ -31,7 +31,7 @@ const loaded = { applyUrl: payload.applyUrl, persona: {}, jobTitle: "Engineer", 
 function fixture() {
   let result: CompletedFillPreparation | undefined
   const pause = vi.fn(async () => false)
-  const job = { id: workerTaskId, data: { ...payload }, opts: {}, token: "token" } as unknown as Job<ApplyTaskPayload>
+  const job = { id: workerTaskId, data: { ...payload }, opts: {}, token: "token", extendLock: vi.fn(async () => 1) } as unknown as Job<ApplyTaskPayload>
   const admission = createCompletedFillAdmission({ target, onReady: async (_scope, _binding, handoff) => { result = await prepareCompletedFillRun(handoff) } })
   const run = () => createCompletedFillJobProcessor(admission, pause)(job, "token")
   return { admission, pause, job, run, result: () => result }
