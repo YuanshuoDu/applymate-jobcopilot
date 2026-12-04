@@ -56,6 +56,29 @@ function fixture(options: { steps?: readonly Row[]; events?: readonly Row[]; sta
 }
 
 describe("canonical agenda resume fencing", () => {
+  it("reports a closed fence mismatch without changing the public rejection, even if the observer throws", async () => {
+    const event = agendaFor(successor, "15", "15"), report = vi.fn(() => { throw new Error("private observation") })
+    const input = { client: { query: vi.fn() } as unknown as Pick<pg.PoolClient, "query">,
+      receipt: readCanonicalAgendaReceipt([event], lease, scope.rootTaskId), steps: [prior, successor], events: [event],
+      ordinaryObjective: scope, onDiagnostic: report }
+    await expect(validateCanonicalAgendaResumeFence(input)).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
+    expect(report).toHaveBeenCalledOnce()
+    expect(report).toHaveBeenCalledWith("fence_mismatch")
+  })
+
+  it("identifies a missing consumed-input proof after the committed agenda and Step start", async () => {
+    const report = vi.fn(), event = { ...agendaFor(successor, "15"), causationId: started.id }
+    const query = vi.fn(async (sql: string) => {
+      if (sql.includes('AS started')) return { rows: [started] }
+      if (sql.includes('AS "acceptedUserMessage"')) return { rows: [] }
+      throw new Error("unexpected query")
+    })
+    await expect(validateCanonicalAgendaResumeFence({ client: { query } as unknown as Pick<pg.PoolClient, "query">,
+      receipt: readCanonicalAgendaReceipt([event], lease, scope.rootTaskId), steps: [successor], events: [event],
+      ordinaryObjective: scope, onDiagnostic: report })).rejects.toThrow("committed_agenda_resume_fence_invalid")
+    expect(report).toHaveBeenCalledWith("consumed_inputs")
+  })
+
   it("preserves same-Step handling and rejects drift without a recovery read", async () => {
     const current = fixture({ events: [previousAgenda, closed, agendaFor(successor, "15")], ordinary: false })
     await expect(current.validate()).resolves.toBe("current")

@@ -85,7 +85,7 @@ function turnIntent(value: unknown): CanonicalTurnIntent | undefined {
   throw new Error("turn_intent_invalid")
 }
 
-export type CanonicalTurnStateLoadOptions = { readonly consumeWaitOutcomes?: boolean; readonly durableWaitControlReader?: import("./tools/coordination-types.js").DurableWaitControlReader }
+export type CanonicalTurnStateLoadOptions = { readonly consumeWaitOutcomes?: boolean; readonly durableWaitControlReader?: import("./tools/coordination-types.js").DurableWaitControlReader; readonly onAgendaDiagnostic?: (phase: string) => void }
 export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lease: TurnLease, now = new Date(), options: CanonicalTurnStateLoadOptions = {}): Promise<CanonicalTurnState> {
   const client = await pool.connect()
   let committed = false
@@ -134,7 +134,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     const restoredAgenda = readCanonicalAgendaReceipt(eventsResult.rows, lease, turn.rootTaskId)
     const ordinaryObjective = ordinaryObjectiveScope(turn, lease)
     const agendaScope = await validateCanonicalAgendaResumeFence({ client, receipt: restoredAgenda,
-      steps: stepsResult.rows, events: eventsResult.rows, ordinaryObjective })
+      steps: stepsResult.rows, events: eventsResult.rows, ordinaryObjective, onDiagnostic: options.onAgendaDiagnostic })
     // The consumer writes only Wait rows. Keep its writes out of the pre-agenda admission path.
     if (agendaScope !== "current" && options.consumeWaitOutcomes && ordinaryObjective
       && await hasUnconsumedPreAgendaWait(client, ordinaryObjective)) throw new Error("pre_agenda_wait_recovery_conflict")

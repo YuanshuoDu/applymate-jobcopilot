@@ -89,37 +89,39 @@ function rememberProof(data: Proof): PreAgendaStepResume {
 }
 
 async function proveCommittedStep(
-  client: QueryClient, scope: Scope, steps: readonly Row[], events: readonly Row[], receipt: CognitiveAgendaReceipt,
+  client: QueryClient, scope: Scope, steps: readonly Row[], events: readonly Row[], receipt: CognitiveAgendaReceipt, report?: (phase: string) => void,
 ): Promise<"current" | PreAgendaStepResume> {
+  const reject = (phase: string): never => { try { report?.(phase) } catch {} throw new Error("committed_agenda_resume_fence_invalid") }
   const last = steps.at(-1), older = steps.at(-2)
   if (last?.taskId !== scope.rootTaskId || last.status !== "streaming") return "current"
   const modelStart = committedModelStart(events, scope, receipt.stepId)
   if (modelStart === "started") return "current"
   // The canonical runner commits model.started before entering usage authorization or the provider.
-  if (modelStart === "conflict") throw new Error("committed_agenda_resume_fence_invalid")
+  if (modelStart === "conflict") reject("model_conflict")
   const latest = parsePreAgendaStep(last, scope.rootTaskId)
-  if (!latest) throw new Error("committed_agenda_resume_fence_invalid")
+  if (!latest) return reject("step_shape")
   if (steps.slice(0, -1).some(step => step.status === "streaming" || step.ordinal === latest.ordinal)) {
-    throw new Error("committed_agenda_resume_fence_invalid")
+    reject("step_ambiguity")
   }
   const previous = older && parsePreAgendaStep(older, scope.rootTaskId)
   const closure = previous ? await readAgendaPredecessor(client, scope, older, previous, events, latest) : null
   if (older && (!previous || !closure || previous.ordinal >= latest.ordinal
-    || (closure.steer && !latest.inputIds.includes(closure.steer.id)))) throw new Error("committed_agenda_resume_fence_invalid")
+    || (closure.steer && !latest.inputIds.includes(closure.steer.id)))) reject("predecessor")
   const priorReceipt = previous && closure
     ? parseCognitiveAgendaReceipt(JSON.parse(closure.receipt) as unknown, { ...scope, taskId: scope.rootTaskId, stepId: previous.id }) : undefined
-  if (older && (!priorReceipt?.resumeFence || !matchesFence(priorReceipt, older))) throw new Error("committed_agenda_resume_fence_invalid")
+  if (older && (!priorReceipt?.resumeFence || !matchesFence(priorReceipt, older))) reject("prior_receipt")
   // Only a matching current Step reaches this proof. The bounded v1 writer preserves its input fence.
   const committedAgenda = receipt.schemaVersion === COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION
     ? readCommittedAgenda(events, scope, latest) : readInputBoundStepAgenda(events, scope, latest)
   const start = committedAgenda && committedAgenda.receiptJson === canonicalJson(receipt)
     ? await readPreAgendaSuccessor(client, scope, previous ?? undefined, latest, closure?.closedSequence ?? 0n,
       committedAgenda.eventId, undefined, closure?.steer ? closure.closeId : undefined) : null
-  if (!committedAgenda || !start || start.eventId !== committedAgenda.startEventId || start.sequence >= committedAgenda.sequence
-    || !await hasExactConsumedStepInputs(client, scope, previous ?? undefined, latest, scope.clientMessageId)
-    || !await committedAgendaHasNoActiveWork(client, scope)) throw new Error("committed_agenda_resume_fence_invalid")
+  if (!committedAgenda || committedAgenda.receiptJson !== canonicalJson(receipt)) return reject("committed_agenda")
+  if (!start || start.eventId !== committedAgenda.startEventId || start.sequence >= committedAgenda.sequence) return reject("step_start")
+  if (!await hasExactConsumedStepInputs(client, scope, previous ?? undefined, latest, scope.clientMessageId)) return reject("consumed_inputs")
+  if (!await committedAgendaHasNoActiveWork(client, scope)) return reject("active_work")
   const steer = await readBoundAgendaSteer(client, scope, latest.cursor)
-  if (steer === "conflict") throw new Error("committed_agenda_resume_fence_invalid")
+  if (steer === "conflict") return reject("steer_conflict")
   return rememberProof({ scope, previous: previous ?? undefined, latest, closure: closure ?? undefined, start,
     ...(steer === "none" ? {} : { pendingSteer: steer }),
     committedAgenda: Object.freeze({ ...committedAgenda, previousGoalRevision: priorReceipt?.goalRevision }) })
@@ -131,6 +133,7 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
   steps: readonly Row[]
   events: readonly Row[]
   ordinaryObjective: Scope | undefined
+  onDiagnostic?: (phase: string) => void
 }>): Promise<"current" | PreAgendaStepResume | { retiredAgenda: AgendaStepRetirement }> {
   const { receipt, steps, events, ordinaryObjective: scope } = input
   const previous = steps.at(-2), latest = steps.at(-1)
@@ -144,7 +147,7 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
   }
   if (scope && supersededAgendaStep(previous) && !receipt?.resumeFence) throw new Error("committed_agenda_supersession_invalid")
   if (!receipt?.resumeFence) return "current"
-  if (matchesFence(receipt, latest)) return scope ? proveCommittedStep(input.client, scope, steps, events, receipt) : "current"
+  if (matchesFence(receipt, latest)) return scope ? proveCommittedStep(input.client, scope, steps, events, receipt, input.onDiagnostic) : "current"
 
   // Child Steps share the Turn's physical ordinal sequence. Only the scoped Root rows establish adjacency.
   if (scope && previous && (previous.status === "completed" && previous.errorCode === null || supersededAgendaStep(previous)) && latest?.status === "streaming"
@@ -165,7 +168,7 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
       }
     }
   }
-  throw new Error("cognitive_agenda_resume_fence_invalid")
+  try { input.onDiagnostic?.("fence_mismatch") } catch {} throw new Error("cognitive_agenda_resume_fence_invalid")
 }
 
 

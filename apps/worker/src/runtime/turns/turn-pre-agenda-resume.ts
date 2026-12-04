@@ -120,6 +120,12 @@ const INPUT_ACCEPTANCE = `
            input."consumedByStepId", input."consumedAt", input."cancelledAt", input."acceptedSequence", input."clientMessageId",
            accepted."id" AS "acceptedEventId", message."id" AS "acceptedItemId", accepted."payload" AS "acceptedPayload",
            (input."consumedAt" IS NOT NULL AND input."cancelledAt" IS NULL) AS "liveConsumption",
+           (SELECT source_step."ordinal" FROM "agent_steps" AS source_step
+             JOIN "agent_turns" AS source_turn ON source_turn."id" = source_step."turnId" AND source_turn."sessionId" = source_step."sessionId"
+               AND source_turn."userId" = input."userId" AND source_turn."rootTaskId" = source_step."taskId"
+             JOIN "agent_sessions" AS source_session ON source_session."id" = source_turn."sessionId" AND source_session."userId" = input."userId"
+             WHERE source_step."id" = input."consumedByStepId" AND source_step."sessionId" = input."sessionId"
+               AND source_step."turnId" = input."targetTurnId" LIMIT 1) AS "consumingRootStepOrdinal",
            EXISTS (SELECT 1 FROM "agent_turns" AS origin WHERE origin."id" = input."targetTurnId"
              AND origin."sessionId" = input."sessionId" AND origin."userId" = input."userId"
              AND origin."input"->>'clientMessageId' = input."clientMessageId"
@@ -162,11 +168,18 @@ export async function hasExactConsumedStepInputs(client: QueryClient, scope: Pre
   let cursor = previous?.cursor ?? 0n, hasInitialInput = false
   for (const [index, input] of result.rows.entries()) {
     const accepted = preAgendaSequence(input.acceptedSequence), payload = object(input.acceptedPayload)
-    const initial = !previous && index === 0 && input.delivery === "follow_up" && input.clientMessageId === firstClientMessageId
+    const originalFollowUp = firstClientMessageId !== undefined && input.delivery === "follow_up"
+      && input.clientMessageId === firstClientMessageId && payload.disposition === "started" && input.originalContentMatches === true
+    const initial = !previous && index === 0 && originalFollowUp
+    const consumingRootStepOrdinal = input.consumingRootStepOrdinal
+    const inherited = !!previous && index === 0 && originalFollowUp && typeof input.id === "string"
+      && previous.inputIds.includes(input.id) && accepted !== null && accepted <= previous.cursor
+      && typeof consumingRootStepOrdinal === "number" && Number.isSafeInteger(consumingRootStepOrdinal)
+      && consumingRootStepOrdinal >= 0 && consumingRootStepOrdinal <= previous.ordinal && consumingRootStepOrdinal < latest.ordinal
     if (input.id !== latest.inputIds[index] || !isOwnedAcceptedUserInput(input, scope)
-      || (!initial && input.delivery !== "steer") || input.status !== "consumed" || input.consumedByStepId !== latest.id
-      || input.liveConsumption !== true || accepted === null || accepted <= cursor
-      || (initial && (payload.disposition !== "started" || input.originalContentMatches !== true))) return false
+      || (!initial && !inherited && input.delivery !== "steer") || input.status !== "consumed" || input.liveConsumption !== true
+      || accepted === null || (!inherited && input.consumedByStepId !== latest.id) || (!inherited && accepted <= cursor)) return false
+    if (inherited) continue
     cursor = accepted
     hasInitialInput ||= initial
   }
