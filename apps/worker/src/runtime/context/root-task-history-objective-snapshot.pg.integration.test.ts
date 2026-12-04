@@ -41,7 +41,9 @@ import { matchesAgentOutboxIdentity } from "../outbox-identity.js"
 import { toRepositoryJson } from "../turns/turn-engine-output.js"
 import { readRootTaskHistoryEligibleCoverageCertificateStrict } from "./root-task-history-eligible-coverage-certificate.js"
 import { readRootTaskHistoryExplicitConsentGeneration } from "./root-task-history-explicit-consent-generation.js"
-import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, type RootTaskHistoryCoverageSemanticsVersion } from "./root-task-history-origin.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, EXPLICIT_OBJECTIVE_HISTORY_ORIGIN,
+  type RootTaskHistoryCoverageSemanticsVersion } from "./root-task-history-origin.js"
+import type { ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
 import {
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC,
   readRootTaskHistoryEligibleOwnerBuildIntent,
@@ -1977,7 +1979,7 @@ async function revalidateNativeOwnerBuildReplay(observer: Pool, anchor: BuildWit
     const terminalByTurn = new Map(terminals.rows.map(value => [value.turnId, value.sequence]))
     ownerBuildCheck(terminals.rows.length === sources.length && sources.every(source => terminalByTurn.has(source.turnId)),
       "replay_terminal_sequence_unproved")
-    const outcomes = original.snapshot.payload.outcomes.map(value => {
+    const outcomes: ValidatedRootTaskHistoryOutcome[] = original.snapshot.payload.outcomes.map(value => {
       const source = sources.find(candidate => candidate.turnId === value.sourceTurnId && candidate.rootTaskId === value.sourceRootTaskId)
       const terminalSequence = source && terminalByTurn.get(source.turnId)
       ownerBuildCheck(Boolean(source && terminalSequence && value.sourceSessionDiffers === true
