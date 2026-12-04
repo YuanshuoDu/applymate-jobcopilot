@@ -71,10 +71,10 @@ export async function createCanonicalEffectAuthorityFixture(client: Client, suff
       SET search_path = pg_catalog, ${schema} AS $body$
       BEGIN
         IF NEW."topic"='agent.turn.orphan_model_start' AND
-          CASE WHEN jsonb_typeof(NEW."payload")='object' THEN
+          (CASE WHEN jsonb_typeof(NEW."payload")='object' THEN
             (SELECT count(*)=12 FROM jsonb_object_keys(NEW."payload")) AND NEW."payload" ?& ARRAY[
               'schemaVersion','userId','sessionId','turnId','rootTaskId','rootAttempt','stepId','modelStartedEventId',
-              'leaseOwnerId','leaseVersion','leaseStartedAt','mac'] ELSE false END
+              'leaseOwnerId','leaseVersion','leaseStartedAt','mac'] ELSE false END)
           AND EXISTS (SELECT 1 FROM ${f("config")} AS cfg
             WHERE cfg.user_id=current_setting('app.user_id',true) AND NEW."aggregateId"=cfg.session_id
               AND NEW."payload"->>'userId'=cfg.user_id AND NEW."payload"->>'sessionId'=cfg.session_id
