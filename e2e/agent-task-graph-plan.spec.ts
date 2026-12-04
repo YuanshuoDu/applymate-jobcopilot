@@ -1268,6 +1268,75 @@ async function showTaskDetails(page: Page, locale: 'en' | 'zh' = 'en') {
   await expect(page.locator('[data-agent-supervisor-panel]')).toBeVisible()
 }
 
+test('mounted Workbench refreshes scoped submission evidence and rejects an old Session response', async ({ page }) => {
+  const fixture = await installTaskGraphFixture(page, persistedTraceParserFixture())
+  const sessionA = fixture.sessionA
+  fixture.setDeliveryMode('snapshot-tail')
+  const unknown = { visible: true, availability: 'unknown', workerReport: 'unknown', localRecord: 'unknown', employerReceipt: 'unverified' }
+  const verified = { visible: true, availability: 'available', workerReport: 'submitted', localRecord: 'recorded', employerReceipt: 'unverified' }
+  const detail = (sessionId: string, evidence: typeof unknown) => ({ session: {
+    id: sessionId, goal: sessionId === sessionA ? 'Plan employer research' : GOAL_B, status: 'running', updatedAt: TIME,
+    tasks: [], approvals: [], questions: [], artifacts: [], qualityScore: 100,
+    applicationTasks: [{ id: sessionId === sessionA ? 'application-a' : 'application-b', status: 'submitted',
+      checkpoint: 'submission_verified', error: null, question: null,
+      job: { company: sessionId === sessionA ? 'Synthetic Alpha' : 'Synthetic Beta', role: 'Engineer' }, submissionEvidence: evidence }],
+  } })
+  let state: 'unknown' | 'verified' | 'hold' = 'unknown'
+  let releaseLate!: () => void, noteLateStarted!: () => void, noteLateFinished!: () => void
+  const lateGate = new Promise<void>(resolve => { releaseLate = resolve })
+  const lateStarted = new Promise<void>(resolve => { noteLateStarted = resolve })
+  const lateFinished = new Promise<void>(resolve => { noteLateFinished = resolve })
+  let held = false
+  await page.route(url => url.pathname === `/api/agent/sessions/${sessionA}` || url.pathname === `/api/agent/sessions/${SESSION_B}`, async route => {
+    if (route.request().method() !== 'GET') return route.fallback()
+    const sessionId = new URL(route.request().url()).pathname.split('/').at(-1)!
+    if (sessionId === SESSION_B) return json(route, detail(sessionId, unknown))
+    if (state === 'hold' && !held) {
+      held = true
+      noteLateStarted()
+      await lateGate
+      try { await json(route, detail(sessionA, verified)) } finally { noteLateFinished() }
+      return
+    }
+    return json(route, detail(sessionA, state === 'unknown' ? unknown : verified))
+  })
+
+  try {
+    await page.goto(`/agent-preview?supervisor=1&locale=en&sessionId=${encodeURIComponent(sessionA)}`)
+    const console = page.locator('.agent-session-console')
+    if (await page.evaluate(() => window.innerWidth) <= 900) await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+    await expect(console.getByText('Synthetic Alpha · Engineer')).toBeVisible()
+    await expect(console.getByText('Unknown').first()).toBeVisible()
+    await expect(console.getByText('System recorded a submission')).toHaveCount(0)
+    await expect.poll(() => fixture.requestsByMode.get(`snapshot-tail:${sessionA}`)?.length ?? 0).toBe(1)
+
+    state = 'verified'
+    fixture.releaseSnapshotClose()
+    await expect.poll(() => fixture.requestsByMode.get(`snapshot-tail:${sessionA}`)?.length ?? 0).toBeGreaterThanOrEqual(2)
+    fixture.releaseSnapshotTail()
+    await expect(console.getByText('System recorded a submission')).toBeVisible()
+    await expect(console.getByText('Not verified')).toBeVisible()
+
+    state = 'hold'
+    await page.evaluate(id => window.dispatchEvent(new CustomEvent('applymate:sessions-changed', { detail: { sessionId: id } })), sessionA)
+    await lateStarted
+    await console.getByRole('button').filter({ hasText: GOAL_B }).first().click()
+    await expect(console.getByText('Synthetic Beta · Engineer')).toBeVisible()
+    await expect(console.getByText('Unknown').first()).toBeVisible()
+    releaseLate()
+    await lateFinished
+    await expect(console.getByText('Synthetic Alpha · Engineer')).toHaveCount(0)
+    await expect(console.getByText('System recorded a submission')).toHaveCount(0)
+    await expect(console.getByText('Synthetic Beta · Engineer')).toBeVisible()
+    expect(fixture.forbiddenApiRequests).toEqual([])
+    expect(fixture.externalRequests).toEqual([])
+  } finally {
+    releaseLate()
+    fixture.releaseSnapshotClose()
+    fixture.releaseSnapshotTail()
+  }
+})
+
 test('Plan Ledger restores the same persisted trace session after SSE reconnect without leaking across sessions', async ({ page }, testInfo) => {
   const persistedTrace = requireProductionTraceArtifact()
   const persistedLedger = persistedTrace.planLedger
