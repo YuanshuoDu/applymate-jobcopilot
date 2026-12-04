@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
-import type { PoolClient } from "pg"
-import type { LeasePool, TurnJobPayload, TurnLease } from "./lease.js"
+import type { Pool, PoolClient } from "pg"
+import type { TurnJobPayload, TurnLease } from "./lease.js"
 import { TURN_DISPATCH_TOPIC, turnDispatchKey, turnJobId } from "./recovery-scanner-common.js"
 import { activeReviewedFillDispatchLinkKey, activeReviewedFillRecoveryOwner, ACTIVE_REVIEWED_FILL_DISPATCH_LINK_SCHEMA,
   ACTIVE_REVIEWED_FILL_DISPATCH_LINK_TOPIC, type ActiveReviewedFillDispatchLink } from "./active-reviewed-fill-dispatch-link.js"
@@ -11,7 +11,7 @@ import { inspectActiveReviewedFillTerminalTransactionProof, withActiveReviewedFi
 import type { ApprovedFillSettledTerminalProof } from "./approved-fill-settled-terminal-proof.js"
 import type { AtomicTurnCompletionResult } from "./turn-engine-types.js"
 
-const deps = vi.hoisted(() => ({ reclaim: vi.fn(), settled: vi.fn() }))
+const deps = vi.hoisted(() => ({ reclaim: vi.fn(), settled: vi.fn(), approvalStore: vi.fn() }))
 vi.mock("./active-reviewed-fill-reclaim-receipt.js", async importOriginal => {
   const actual = await importOriginal<typeof import("./active-reviewed-fill-reclaim-receipt.js")>()
   return { ...actual, readActiveReviewedFillReclaimReceipt: deps.reclaim }
@@ -20,6 +20,7 @@ vi.mock("./approved-fill-settled-terminal-proof.js", async importOriginal => {
   const actual = await importOriginal<typeof import("./approved-fill-settled-terminal-proof.js")>()
   return { ...actual, readApprovedFillSettledTerminalProof: deps.settled }
 })
+vi.mock("../approval/pg-store.js", () => ({ createPgApprovalStore: deps.approvalStore }))
 
 const now = new Date("2030-01-01T00:03:01.000Z")
 const oldExpiry = "2030-01-01T00:02:00.000Z"
@@ -74,12 +75,19 @@ let capturedLease: TurnLease | null = null
 let capturedCapability: unknown
 let capturedChronologyLock: RootTaskHistoryChronologyLock | null = null
 let capturedScope: ReturnType<typeof inspectActiveReviewedFillTerminalTransactionProof>
-const completionResult: AtomicTurnCompletionResult = { status: "completed", finalItemId: "final-1", events: [] }
+type ApprovalStore = ReturnType<typeof import("../approval/pg-store.js").createPgApprovalStore>
+let capturedApprovals: ApprovalStore | undefined
+let capturedSettledApprovals: ApprovalStore | undefined
+const completionResult: AtomicTurnCompletionResult = { status: "completed", finalItemId: "final-1", events: [
+  { id: "terminal-event-1", type: "turn.completed", itemId: "final-1", correlationId: "step-1", causationId: "item-completed-event-1",
+    payload: { turnId: "turn-1", taskId: "root-1", finalItemId: "final-1" } },
+] }
 
 type Options = Readonly<{ pause?: boolean; stop?: boolean; turnUpdateFails?: boolean; rootUpdateFails?: boolean; dispatchCount?: number;
   dispatchPublished?: Date | null; ackFails?: boolean; settled?: ApprovedFillSettledTerminalProof | null; ownerRows?: Row[]; loseCommitAck?: boolean }>
 type Row = Record<string, unknown>
-type State = { session: Row; turn: Row; root: Row; dispatch: Row; rootRebound: boolean; terminalCompleted: boolean; committed: boolean; trace: string[] }
+type State = { session: Row; turn: Row; root: Row; dispatch: Row; finalItem: Row | null; terminalEvent: Row | null; itemCompletedEvent: Row | null;
+  rootRebound: boolean; terminalCompleted: boolean; committed: boolean; trace: string[] }
 type Harness = { client: PoolClient; state: State; query: ReturnType<typeof vi.fn>; options: Options }
 
 function makeHarness(options: Options = {}): Harness {
@@ -89,10 +97,11 @@ function makeHarness(options: Options = {}): Harness {
     turn: { id: "turn-1", sessionId: "session-1", userId: "user-1", rootTaskId: "root-1", source: "user",
       executionMode: "canonical_task_graph", status: "queued", leaseOwnerId: null, leaseVersion: 6, leaseStartedAt: null,
       leaseExpiresAt: null, revision: 20, completedAt: null, error: null },
-    root: { id: "root-1", leaseOwner: "worker-old", leaseExpiresAt: new Date(oldExpiry), status: "running" },
+    root: { id: "root-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", attemptCount: 1,
+      leaseOwner: "worker-old", leaseExpiresAt: new Date(oldExpiry), status: "running", result: null, completedAt: null },
     dispatch: { id: link.dispatchId, topic: TURN_DISPATCH_TOPIC, aggregateId: link.sessionId, idempotencyKey: link.dispatchKey,
       payload: dispatchPayload, publishedAt: options.dispatchPublished ?? null, attemptCount: options.dispatchCount ?? generation, lastError: null },
-    rootRebound: false, terminalCompleted: false, committed: false, trace: [],
+    finalItem: null, terminalEvent: null, itemCompletedEvent: null, rootRebound: false, terminalCompleted: false, committed: false, trace: [],
   }
   let snapshot: State | null = null
   const query = vi.fn(async (sql: string, args: readonly unknown[] = []) => {
@@ -109,15 +118,23 @@ function makeHarness(options: Options = {}): Harness {
     if (sql.includes("pg_advisory_xact_lock")) return { rows: [{ transaction_id: "77" }], rowCount: 1 }
     if (sql.includes("SELECT pg_current_xact_id()::text AS transaction_id")) return { rows: [{ transaction_id: "77" }], rowCount: 1 }
     if (sql.includes('SELECT pg_current_xact_id()::text AS "xid8"')) return { rows: [{ xid8: "77" }], rowCount: 1 }
-    if (sql.startsWith("SELECT set_config")) return { rows: [{ set_config: "user-1" }], rowCount: 1 }
+    if (sql.startsWith("SELECT set_config")) return { rows: [{ set_config: args[1] }], rowCount: 1 }
     if (sql.includes('SELECT session."id" AS "sessionId",turn."id" AS "turnId"')) return {
       rows: options.ownerRows ?? [{ sessionId: "session-1", turnId: "turn-1", userId: "user-1", rootTaskId: "root-1" }], rowCount: 1,
     }
-    if (sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")) return { rows: [state.session], rowCount: 1 }
+    if (sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")) {
+      const owned = state.session.id === args[0] && state.session.userId === args[1] && state.session.status === "running"
+      if (owned) state.trace.push("session-lock")
+      return { rows: owned ? [state.session] : [], rowCount: owned ? 1 : 0 }
+    }
     if (sql.startsWith('SELECT session."id" FROM "agent_sessions"') && sql.includes("NOT EXISTS")) {
       return { rows: options.pause ? [] : [{ id: "session-1" }], rowCount: options.pause ? 0 : 1 }
     }
-    if (sql.includes('FROM "agent_turns" WHERE') && sql.includes("FOR UPDATE")) return { rows: [state.turn], rowCount: 1 }
+    if (sql.includes('FROM "agent_turns" WHERE') && sql.includes("FOR UPDATE")) {
+      const owned = state.turn.id === args[0] && state.turn.sessionId === args[1] && state.turn.userId === args[2]
+      if (owned) state.trace.push("turn-lock")
+      return { rows: owned ? [state.turn] : [], rowCount: owned ? 1 : 0 }
+    }
     if (sql.includes('FROM "agent_outbox" WHERE "idempotencyKey"=$1 LIMIT 2 FOR UPDATE') && args[0] === linkKey) {
       return { rows: [{ id: `agent-${linkKey}`, topic: ACTIVE_REVIEWED_FILL_DISPATCH_LINK_TOPIC, aggregateId: link.sessionId,
         idempotencyKey: linkKey, payload: link, publishedAt: null, attemptCount: 0, lastError: null }], rowCount: 1 }
@@ -144,6 +161,20 @@ function makeHarness(options: Options = {}): Harness {
       state.dispatch = { ...state.dispatch, publishedAt: at, attemptCount: generation + 1 }
       return { rows: [{ id: state.dispatch.id, attemptCount: generation + 1, publishedAt: at }], rowCount: 1 }
     }
+    if (sql.includes('SELECT 1 AS "verified" FROM "agent_turns" AS turn')) {
+      const terminalArgsMatch = state.terminalEvent?.id === args[3] && state.terminalEvent?.correlationId === args[7]
+        && state.terminalEvent?.idempotencyKey === args[4]
+        && state.terminalEvent?.causationId === args[10] && state.itemCompletedEvent?.id === args[10]
+        && state.finalItem?.id === args[5] && state.root.id === args[6] && state.root.attemptCount === args[8]
+        && state.turn.leaseVersion === args[9]
+      const complete = state.terminalCompleted && terminalArgsMatch && state.turn.status === "completed"
+        && state.turn.leaseOwnerId === null && state.turn.leaseStartedAt === null && state.turn.leaseExpiresAt === null
+        && state.root.status === "completed" && state.root.leaseOwner === null && state.root.leaseExpiresAt === null
+        && state.finalItem?.status === "completed" && state.itemCompletedEvent?.status === "completed"
+        && state.itemCompletedEvent?.idempotencyKey === `turn:${state.turn.id}:event:final-completed:${state.finalItem?.id}:1`
+      state.trace.push("terminal-proof")
+      return { rows: complete ? [{ verified: 1 }] : [], rowCount: complete ? 1 : 0 }
+    }
     throw new Error(`unexpected query: ${sql.slice(0, 100)}`)
   })
   const client = { query, release: vi.fn() } as unknown as PoolClient
@@ -156,21 +187,40 @@ function run(fake: Harness, request: TurnJobPayload = payload, jobId = turnJobId
   capturedCapability = undefined
   capturedChronologyLock = null
   capturedScope = undefined
+  capturedApprovals = undefined
+  capturedSettledApprovals = undefined
+  deps.approvalStore.mockClear()
   deps.reclaim.mockImplementation(async () => reclaim)
   deps.settled.mockImplementation(async (_client, input) => {
     capturedLease = input.lease as TurnLease
+    capturedSettledApprovals = input.approvals
     return fake.options.settled === undefined ? proof : fake.options.settled
   })
-  const approvals = { inspectSubmissionInTransaction: vi.fn() } as unknown as Parameters<typeof withActiveReviewedFillTerminalClaim>[0]["approvals"]
-  return withActiveReviewedFillTerminalClaim({ pool: { connect: async () => fake.client } as unknown as LeasePool,
-    payload: request, jobId, now, leaseMs: 60_000, approvals }, complete ?? (async (client, lock, capability) => {
+  const approvals = { inspectSubmissionInTransaction: vi.fn() } as unknown as ApprovalStore
+  deps.approvalStore.mockImplementation(() => { fake.state.trace.push("approval-store"); capturedApprovals = approvals; return approvals })
+  const pool = { connect: async () => fake.client } as unknown as Pool
+  return withActiveReviewedFillTerminalClaim({ pool, payload: request, jobId, now, leaseMs: 60_000 }, complete ?? (async (client, lock, capability) => {
       capturedCapability = capability
       capturedChronologyLock = lock
       capturedScope = inspectActiveReviewedFillTerminalTransactionProof(capability, client, lock)
-      if (capturedScope) fake.state.terminalCompleted = true
+      if (capturedScope) persistCanonicalCompletion(fake)
       fake.state.trace.push("complete")
       return completionResult
     }))
+}
+
+function persistCanonicalCompletion(fake: Harness): void {
+  const event = completionResult.events[0]!
+  fake.state.terminalCompleted = true
+  fake.state.turn = { ...fake.state.turn, status: "completed", leaseOwnerId: null, leaseStartedAt: null, leaseExpiresAt: null,
+    completedAt: now, revision: 22 }
+  fake.state.root = { ...fake.state.root, status: "completed", leaseOwner: null, leaseExpiresAt: null, completedAt: now,
+    result: { status: "completed", finalItemId: completionResult.finalItemId } }
+  fake.state.finalItem = { id: completionResult.finalItemId, status: "completed", type: "agent_message", phase: "final_answer", revision: 1 }
+  fake.state.itemCompletedEvent = { id: "item-completed-event-1", type: "item.completed", actor: "orchestrator", status: "completed",
+    idempotencyKey: `turn:turn-1:event:final-completed:${completionResult.finalItemId}:1` }
+  fake.state.terminalEvent = { id: event.id, correlationId: event.correlationId, causationId: fake.state.itemCompletedEvent.id,
+    idempotencyKey: "turn:turn-1:event:turn-completed" }
 }
 
 describe("active reviewed Fill terminal claim", () => {
@@ -179,11 +229,15 @@ describe("active reviewed Fill terminal claim", () => {
     await expect(run(fake)).resolves.toEqual(completionResult)
 
     expect(capturedScope).toMatchObject({ lease: { turnId: "turn-1", ownerId: payload.ownerId, leaseVersion: 7 }, proof })
-    expect(fake.state.turn).toMatchObject({ status: "in_progress", revision: 21, leaseVersion: 7 })
+    expect(fake.state.turn).toMatchObject({ status: "completed", revision: 22, leaseVersion: 7, leaseOwnerId: null, leaseExpiresAt: null })
     expect(fake.state.rootRebound).toBe(true)
     expect(fake.state.terminalCompleted).toBe(true)
     expect(fake.state.dispatch).toMatchObject({ attemptCount: generation + 1, publishedAt: expect.any(Date) })
-    expect(fake.state.trace).toEqual(["complete", "ack"])
+    expect(fake.state.trace).toEqual(["session-lock", "turn-lock", "approval-store", "complete", "terminal-proof", "ack"])
+    expect(deps.approvalStore).toHaveBeenCalledTimes(1)
+    expect(deps.approvalStore.mock.calls[0]?.[1]).toEqual({ userId: "user-1" })
+    expect(capturedScope?.approvals).toBe(capturedApprovals)
+    expect(capturedSettledApprovals).toBe(capturedApprovals)
     expect(inspectActiveReviewedFillTerminalTransactionProof(capturedCapability, fake.client, capturedChronologyLock!)).toBeUndefined()
     const sourceFence = fake.query.mock.calls.findIndex(([sql]) => String(sql).includes("pg_advisory_xact_lock(hashtextextended($1::text, 0))"))
     const chronologyLock = fake.query.mock.calls.findIndex(([sql]) => String(sql).includes("pg_advisory_xact_lock(hashtextextended($1::text || $2::text, 0))"))
@@ -207,7 +261,7 @@ describe("active reviewed Fill terminal claim", () => {
       expect(inspectActiveReviewedFillTerminalTransactionProof(capability, client, { ...lock } as RootTaskHistoryChronologyLock)).toBeUndefined()
       expect(inspectActiveReviewedFillTerminalTransactionProof(capability, { query: vi.fn() } as unknown as PoolClient, lock)).toBeUndefined()
       expect(inspectActiveReviewedFillTerminalTransactionProof(capability, client, lock)).toMatchObject({ proof, reclaim, link })
-      fake.state.terminalCompleted = true
+      persistCanonicalCompletion(fake)
       return completionResult
     })
     expect(inspectActiveReviewedFillTerminalTransactionProof(capturedCapability, fake.client, capturedChronologyLock!)).toBeUndefined()
@@ -220,6 +274,18 @@ describe("active reviewed Fill terminal claim", () => {
     expect(fake.state.rootRebound).toBe(false)
     expect(fake.state.terminalCompleted).toBe(false)
     expect(fake.state.dispatch.attemptCount).toBe(generation)
+  })
+
+  it("does not ACK a fabricated completed result without the persisted Turn, Root, final item, and event", async () => {
+    const fake = makeHarness()
+    await expect(run(fake, payload, turnJobId(payload.turnId, generation), async (client, lock, capability) => {
+      expect(inspectActiveReviewedFillTerminalTransactionProof(capability, client, lock)).toBeDefined()
+      return completionResult
+    })).resolves.toBeNull()
+    expect(fake.state.turn).toMatchObject({ status: "queued", revision: 20, leaseVersion: 6 })
+    expect(fake.state.root).toMatchObject({ status: "running", leaseOwner: "worker-old" })
+    expect(fake.state.dispatch.attemptCount).toBe(generation)
+    expect(fake.state.trace).not.toContain("ack")
   })
 
   it("accepts only the already-published generation plus its single ACK increment", async () => {
@@ -286,7 +352,7 @@ describe("active reviewed Fill terminal claim", () => {
     await expect(run(uncertain)).rejects.toThrow("commit_ack_unavailable")
     expect(capturedLease).not.toBeNull()
     expect(inspectActiveReviewedFillTerminalTransactionProof(capturedCapability, uncertain.client, capturedChronologyLock!)).toBeUndefined()
-    expect(uncertain.state.turn.status).toBe("in_progress")
+    expect(uncertain.state.turn.status).toBe("completed")
     await expect(run(uncertain)).resolves.toBeNull()
 
     const duplicate = makeHarness()
@@ -298,6 +364,11 @@ describe("active reviewed Fill terminal claim", () => {
     const foreign = makeHarness({ ownerRows: [{ sessionId: "session-1", turnId: "turn-1", userId: "user-1", rootTaskId: "other-root" }] })
     await expect(run(foreign)).resolves.toBeNull()
     expect(foreign.state.turn.status).toBe("queued")
+    expect(deps.approvalStore).not.toHaveBeenCalled()
+
+    const mismatchedOwner = makeHarness({ ownerRows: [{ sessionId: "session-1", turnId: "turn-1", userId: "user-2", rootTaskId: "root-1" }] })
+    await expect(run(mismatchedOwner)).resolves.toBeNull()
+    expect(deps.approvalStore).not.toHaveBeenCalled()
 
     const root = makeHarness({ rootUpdateFails: true })
     await expect(run(root)).resolves.toBeNull()
