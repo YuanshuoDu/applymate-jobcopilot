@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { matchesApplyTaskSubmitPayload, type ApplyTaskPayload } from "@jobcopilot/shared";
 import type { Job } from "bullmq";
 import { getPool } from "../db/apply-results.js";
+import { createActiveReviewedFillCaptureSelector, type ActiveReviewedFillCaptureTarget } from "../db/active-reviewed-fill-submit-generation.js";
 import * as legacyFillOutcomes from "./legacy-apply-outcomes.js";
 import { loadTaskContext, type TaskContext } from "../db/load-task-context.js";
 import { hasReviewedSubmissionEvidence, readReviewedApplicationSubmitSelection } from "../db/reviewed-application-submit-material.js";
@@ -86,8 +87,9 @@ export type ApplyJobRunContext = {
   lifecycle: ApplyJobLifecycle | null;
   isQueuePaused(): Promise<boolean>;
   state: ApplyJobRunState;
-};
-export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise<boolean> }) {
+} & Readonly<{ captureReviewedFillGeneration?: (scope: ApplicationSubmissionStartScope) => boolean }>;
+export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise<boolean>; reviewedFillCaptureTarget?: ActiveReviewedFillCaptureTarget }) {
+  const capture = dependencies.reviewedFillCaptureTarget === undefined ? undefined : createActiveReviewedFillCaptureSelector(dependencies.reviewedFillCaptureTarget);
   return async (job: Job<ApplyTaskPayload>): Promise<void> => {
     const payload = job.data;
     const workerTaskId = typeof job.id === "string" ? job.id : "";
@@ -141,7 +143,7 @@ export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise
     const context: ApplyJobRunContext = {
       job, payload, workerTaskId, executionId, submissionIdentity, validSubmitPayload, domain,
       startedAt: Date.now(), taskContext: null, lifecycle: null,
-      isQueuePaused: dependencies.isQueuePaused, state,
+      isQueuePaused: dependencies.isQueuePaused, state, ...(capture ? { captureReviewedFillGeneration: capture } : {}),
     };
     context.lifecycle = createApplyJobFinalization(context);
     try {

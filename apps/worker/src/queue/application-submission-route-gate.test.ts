@@ -78,6 +78,29 @@ describe("approved application route scope", () => {
     expect(attempt.lifecycle.closeActivePage).toHaveBeenCalledOnce();
   });
 
+  it("enables private capture only when the process selector matches the approved scope", async () => {
+    mocks.acquireStartFence.mockReset().mockResolvedValue({ state: "inactive" });
+    const attempt = routeAttempt();
+    attempt.context.captureReviewedFillGeneration = vi.fn(() => true);
+    await createApplicationSubmissionRouteHandler(attempt.context as never, attempt.page as never, attempt.destination,
+      attempt.frame as never, new Set())(attempt.route as never);
+    expect(attempt.context.captureReviewedFillGeneration).toHaveBeenCalledWith(attempt.context.state.approvedTurnScope);
+    expect(mocks.acquireStartFence).toHaveBeenCalledWith(expect.anything(), attempt.context.state.approvedTurnScope,
+      { captureActiveReviewedFillSubmitGeneration: true });
+    expect(attempt.route.abort).toHaveBeenCalledWith("aborted");
+    expect(attempt.route.continue).not.toHaveBeenCalled();
+  });
+
+  it("keeps private capture disabled for a different scope", async () => {
+    mocks.acquireStartFence.mockReset().mockResolvedValue({ state: "inactive" });
+    const attempt = routeAttempt();
+    attempt.context.captureReviewedFillGeneration = vi.fn(() => false);
+    await createApplicationSubmissionRouteHandler(attempt.context as never, attempt.page as never, attempt.destination,
+      attempt.frame as never, new Set())(attempt.route as never);
+    expect(mocks.acquireStartFence).toHaveBeenCalledWith(expect.anything(), attempt.context.state.approvedTurnScope, undefined);
+    expect(attempt.route.continue).not.toHaveBeenCalled();
+  });
+
   it("rejects a changed native form value before attempting the durable start fence", async () => {
     mocks.acquireStartFence.mockReset();
     const attempt = routeAttempt();
@@ -154,7 +177,8 @@ function routeAttempt() {
     stopController: new AbortController(), turnStopped: false, approvedTurnScope: {}, pendingSubmissionFence: null,
     submissionRouteState: { work: null }, submissionExecutionStartAttempted: false,
   };
-  const context = { state, payload: { applicationTaskId: "task" }, lifecycle };
+  const context = { state, payload: { applicationTaskId: "task" }, lifecycle,
+    captureReviewedFillGeneration: undefined as ((scope: unknown) => boolean) | undefined };
   const request = {
     frame: () => frame, method: () => "POST", isNavigationRequest: () => false,
     url: () => destination.url, headersArray: vi.fn(async () => [{ name: "Content-Type", value: "application/x-www-form-urlencoded" }]),

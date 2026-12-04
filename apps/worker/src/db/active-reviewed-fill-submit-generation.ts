@@ -24,6 +24,10 @@ export type ActiveReviewedFillSubmitGeneration = ActiveReviewedFillSubmitGenerat
   approvalId: string; constraintHash: string; reservationId: string
   artifactHash: string; consumedAt: string; executionId: string; startEventId: string
 }>
+export type ActiveReviewedFillCaptureTarget = Readonly<Pick<ApplicationSubmissionStartScope,
+  "userId" | "sessionId" | "turnId" | "fillTurnId" | "applicationTaskId" | "jobId" | "approvalId" | "constraintHash" | "workerTaskId">>
+const CAPTURE_TARGET_KEYS = ["userId","sessionId","turnId","fillTurnId","applicationTaskId","jobId","approvalId","constraintHash","workerTaskId"] as const
+const CAPTURE_TARGET_ERROR = "active_reviewed_fill_capture_target_invalid"
 type TurnRow = { rootTaskId: string | null; status: string; executionMode: string | null; leaseOwnerId: string | null; leaseVersion: number; leaseStartedAt: Date | string | null; leaseExpiresAt: Date | string | null; revision: number }
 type RootRow = { id: string; status: string; role: string; taskType: string; attemptCount: number; leaseOwner: string | null; leaseExpiresAt: Date | string | null }
 type EventRow = { id: string; actor: string; body: string; data: unknown }
@@ -172,3 +176,40 @@ function iso(v:Date|string|null|undefined):string|null {
   const d=v instanceof Date?v:new Date(v); return Number.isFinite(d.getTime())?d.toISOString():null
 }
 function isIso(v:unknown):v is string { if(typeof v!=="string")return false; const d=new Date(v); return Number.isFinite(d.getTime())&&d.toISOString()===v }
+
+/** Makes a closed matching hint; authorization still comes from the caller's reviewed owner fence. */
+export function createActiveReviewedFillCaptureSelector(value: unknown): (scope: ApplicationSubmissionStartScope) => boolean {
+  const target = parseCaptureTarget(value)
+  if (!target) throw new Error(CAPTURE_TARGET_ERROR)
+  return scope => CAPTURE_TARGET_KEYS.every(key => target[key] === scope[key])
+}
+
+function parseCaptureTarget(value: unknown): ActiveReviewedFillCaptureTarget | null {
+  try {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null
+    const prototype = Object.getPrototypeOf(value)
+    if (prototype !== Object.prototype && prototype !== null) return null
+    const keys = Reflect.ownKeys(value)
+    if (keys.length !== CAPTURE_TARGET_KEYS.length || keys.some(key => typeof key !== "string" || !CAPTURE_TARGET_KEYS.includes(key as typeof CAPTURE_TARGET_KEYS[number]))) return null
+    const fields = Object.create(null) as Record<string, unknown>
+    for (const key of CAPTURE_TARGET_KEYS) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key)
+      if (!descriptor?.enumerable || !Object.prototype.hasOwnProperty.call(descriptor, "value")) return null
+      fields[key] = descriptor.value
+    }
+    for (const key of CAPTURE_TARGET_KEYS) {
+      const field = fields[key]
+      if (key === "constraintHash") {
+        if (typeof field !== "string" || !/^[a-f0-9]{64}$/.test(field)) return null
+      } else if (typeof field !== "string" || field.length === 0 || field.length > 512 || field.trim() !== field || /[\u0000-\u001f\u007f-\u009f]/.test(field)) return null
+    }
+    if (fields.turnId !== fields.fillTurnId) return null
+    return Object.freeze({ userId: fields.userId as string, sessionId: fields.sessionId as string,
+      turnId: fields.turnId as string, fillTurnId: fields.fillTurnId as string,
+      applicationTaskId: fields.applicationTaskId as string, jobId: fields.jobId as string,
+      approvalId: fields.approvalId as string, constraintHash: fields.constraintHash as string,
+      workerTaskId: fields.workerTaskId as string })
+  } catch {
+    return null
+  }
+}

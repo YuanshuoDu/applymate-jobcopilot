@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createApplyJobProcessor } from "./apply-job-runner.js";
+import { createApplyJobProcessor, type ApplyJobRunContext } from "./apply-job-runner.js";
 
 const mocks = vi.hoisted(() => {
   const query = vi.fn(), release = vi.fn();
@@ -90,6 +90,27 @@ describe("submit context admission before legacy materials", () => {
     expect(mocks.loadTaskContext.mock.invocationCallOrder[0]).toBeLessThan(mocks.claim.mock.invocationCallOrder[0]);
     expect(mocks.runBrowser).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("passes only an explicit private capture target to the running job context", async () => {
+    const target = { ...identity, turnId: identity.fillTurnId, workerTaskId };
+    const privateProcess = createApplyJobProcessor({ isQueuePaused: vi.fn(async () => false), reviewedFillCaptureTarget: target });
+    await expect(privateProcess(job)).resolves.toBeUndefined();
+    const context = mocks.runBrowser.mock.calls[0]?.[0] as ApplyJobRunContext;
+    expect(context.captureReviewedFillGeneration?.({ ...target, executionId: "execution" })).toBe(true);
+    expect(context.captureReviewedFillGeneration?.({ ...target, userId: "foreign", executionId: "execution" })).toBe(false);
+  });
+
+  it("does not accept capture configuration from a queue payload", async () => {
+    const payload = { ...(job as { data: object }).data, reviewedFillCaptureTarget: { ...identity } };
+    await expect(process({ id: workerTaskId, data: payload } as never)).resolves.toBeUndefined();
+    const context = mocks.runBrowser.mock.calls[0]?.[0] as ApplyJobRunContext;
+    expect(context.captureReviewedFillGeneration).toBeUndefined();
+  });
+
+  it("rejects malformed explicitly configured targets before processing jobs", () => {
+    expect(() => createApplyJobProcessor({ isQueuePaused: vi.fn(), reviewedFillCaptureTarget: { ...identity } as never }))
+      .toThrow("active_reviewed_fill_capture_target_invalid");
   });
 
   it("keeps legacy context when the selector is absent and no reviewed evidence exists", async () => {

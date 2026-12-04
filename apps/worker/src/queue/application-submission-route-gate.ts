@@ -11,7 +11,6 @@ import { matchesReviewedGreenhouseSubmitRequest, type ReviewedGreenhouseSubmitFo
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 
 const ROUTE_CONTINUATION_ACK_TIMEOUT_MS = 8_000;
-
 export type ApplicationSubmissionRequestProtection = { kind: "ordinary" } | { kind: "reviewed-required"; formIntent: ReviewedGreenhouseSubmitFormIntent | null; approvedLetter: string | null };
 
 export async function loadApprovedTurnScope(
@@ -151,7 +150,8 @@ export function createApplicationSubmissionRouteHandler(
         }
         if (state.queueCatchStarted || state.stopController.signal.aborted || state.turnStopped || state.submissionFenceUnavailable) { await route.abort("aborted").catch(() => undefined); return; }
         state.submissionExecutionStartAttempted = true;
-        const fence = await acquireApplicationSubmissionStartFence(getPool(), state.approvedTurnScope!);
+        const fence = await acquireApplicationSubmissionStartFence(getPool(), state.approvedTurnScope!,
+          context.captureReviewedFillGeneration?.(state.approvedTurnScope!) ? { captureActiveReviewedFillSubmitGeneration: true } : undefined);
         if (fence.state === "uncertain") {
           state.pendingSubmissionFence = fence;
           state.submissionRequestStarted = true;

@@ -11,6 +11,7 @@ vi.mock("./reviewed-application-submit-request-fence.js", () => ({ inspectReview
 import {
   ACTIVE_REVIEWED_FILL_SUBMIT_GENERATION_EVENT,
   ACTIVE_REVIEWED_FILL_SUBMIT_GENERATION_SCHEMA,
+  createActiveReviewedFillCaptureSelector,
   lockActiveReviewedFillSubmitGeneration,
   readActiveReviewedFillSubmitGenerationReceipt,
   recordActiveReviewedFillSubmitGeneration,
@@ -21,6 +22,11 @@ const scope: ApplicationSubmissionStartScope = {
   userId: "user-1", sessionId: "session-1", turnId: "turn-1", fillTurnId: "turn-1",
   applicationTaskId: "application-1", jobId: "job-1", approvalId: "approval-1",
   constraintHash: "b".repeat(64), workerTaskId: "worker-attempt-1", executionId: "execution-1",
+}
+const captureTarget = {
+  userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, fillTurnId: scope.fillTurnId,
+  applicationTaskId: scope.applicationTaskId, jobId: scope.jobId, approvalId: scope.approvalId,
+  constraintHash: scope.constraintHash, workerTaskId: scope.workerTaskId,
 }
 const proof = { kind: "reviewed", sourceTurnId: "source-turn-1", reservationId: "reservation-1",
   artifactHash: "a".repeat(64), consumedAt: "2030-01-01T00:02:00.000Z" } as const
@@ -97,6 +103,60 @@ beforeEach(() => {
 })
 
 describe("active reviewed Fill submit generation receipt", () => {
+  it("creates an exact closed capture selector from plain or null-prototype data", () => {
+    expect(createActiveReviewedFillCaptureSelector(captureTarget)(scope)).toBe(true)
+    const nullPrototypeTarget = Object.assign(Object.create(null) as Record<string, unknown>, captureTarget)
+    expect(createActiveReviewedFillCaptureSelector(nullPrototypeTarget)(scope)).toBe(true)
+    const maximumLengthTarget = { ...captureTarget, userId: "u".repeat(512) }
+    expect(createActiveReviewedFillCaptureSelector(maximumLengthTarget)({ ...scope, userId: maximumLengthTarget.userId })).toBe(true)
+  })
+
+  it.each([
+    ["owner", { userId: "other-user" }], ["session", { sessionId: "other-session" }],
+    ["turn", { turnId: "other-turn" }], ["fill turn", { fillTurnId: "other-fill-turn" }],
+    ["task", { applicationTaskId: "other-task" }], ["job", { jobId: "other-job" }],
+    ["approval", { approvalId: "other-approval" }], ["constraint hash", { constraintHash: "c".repeat(64) }],
+    ["worker attempt", { workerTaskId: "other-worker" }],
+  ] as const)("does not select a different %s", (_label, change) => {
+    expect(createActiveReviewedFillCaptureSelector(captureTarget)({ ...scope, ...change })).toBe(false)
+  })
+
+  it("throws the same fixed error for malformed capture configuration without reading accessors", () => {
+    const getter = vi.fn(() => "approval-1")
+    const accessor = { ...captureTarget }
+    Object.defineProperty(accessor, "approvalId", { enumerable: true, get: getter })
+    const symbolKey = { ...captureTarget, [Symbol("extra")]: "hidden" }
+    const extraKey = { ...captureTarget, unexpected: "extra" }
+    const hiddenExtra = { ...captureTarget }
+    Object.defineProperty(hiddenExtra, "hidden", { enumerable: false, value: "extra" })
+    const customPrototype = Object.assign(Object.create({ inherited: true }) as object, captureTarget)
+    const nonEnumerable = { ...captureTarget }
+    Object.defineProperty(nonEnumerable, "jobId", { enumerable: false, value: "job-1" })
+    for (const invalid of [null, 1, [], accessor, symbolKey, extraKey, hiddenExtra, customPrototype, nonEnumerable,
+      { ...captureTarget, fillTurnId: "different-turn" }]) {
+      expect(() => createActiveReviewedFillCaptureSelector(invalid)).toThrow("active_reviewed_fill_capture_target_invalid")
+    }
+    expect(getter).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["empty identifier", { userId: "" }], ["untrimmed identifier", { jobId: " job-1" }], ["whitespace identifier", { approvalId: "  " }],
+    ["oversized identifier", { workerTaskId: "w".repeat(513) }], ["control character", { approvalId: "bad\u0000id" }],
+    ["uppercase hash", { constraintHash: "A".repeat(64) }], ["short hash", { constraintHash: "a".repeat(63) }],
+  ] as const)("rejects an invalid %s", (_label, change) => {
+    expect(() => createActiveReviewedFillCaptureSelector({ ...captureTarget, ...change }))
+      .toThrow("active_reviewed_fill_capture_target_invalid")
+  })
+
+  it("copies and freezes the exact configuration before returning the selector", () => {
+    const mutable = { ...captureTarget }
+    const select = createActiveReviewedFillCaptureSelector(mutable)
+    mutable.userId = "changed-after-creation"
+    mutable.constraintHash = "c".repeat(64)
+    expect(select(scope)).toBe(true)
+    expect(select({ ...scope, userId: mutable.userId })).toBe(false)
+  })
+
   it("locks the exact live canonical Turn and Root before the filler fence", async () => {
     const fake = fakeClient()
 
