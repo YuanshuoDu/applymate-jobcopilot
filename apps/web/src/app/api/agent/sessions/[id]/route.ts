@@ -1,9 +1,11 @@
 import { NextRequest } from "next/server"
+import { Prisma } from "@prisma/client"
 import { db } from "@/lib/db"
 import { err, isErrorResponse, ok, requireAuth } from "@/lib/api-helpers"
 import { readApplicationSubmissionEvidence } from "@/lib/agent/application-submission-evidence-read"
 import { projectApplicationTaskReadViews } from "@/lib/agent/application-task-view"
 import type { ApplicationSubmissionEvidence } from "@/lib/agent/application-submission-evidence"
+import { readReviewedFillAccountingEvidence, readReviewedFillAccountingVerificationKeys } from "@/lib/agent/reviewed-fill-accounting-evidence-read"
 import { advanceRootTaskHistorySessionExitGeneration, lockRootTaskHistorySessionExit } from "@/lib/agent/control-plane/commands/root-task-history-session-invalidation"
 
 interface RouteCtx {
@@ -68,6 +70,7 @@ function serializeSession(session: {
     question: unknown | null
     job: { company: string; role: string }
     submissionEvidence: ApplicationSubmissionEvidence
+    accountingStatus?: "pending"
   }>
   execution: { id: string; status: string; checkpoint: string; error: string | null; attemptCount: number } | null
   questions: Array<{ id: string; stage: string; question: string; options: unknown }>
@@ -165,11 +168,26 @@ export async function GET(req: NextRequest, ctx: RouteCtx) {
     ),
   ])
   const ownedTasks = applicationTasks.filter(task => task.userId === auth.userId && task.sessionId === id)
-  const evidence = await readApplicationSubmissionEvidence(db, auth.userId, ownedTasks).catch(() => new Map())
+  let evidence = await readApplicationSubmissionEvidence(db, auth.userId, ownedTasks).catch(() => new Map())
+  let pending: ReadonlySet<string> = new Set()
+  const keys = readReviewedFillAccountingVerificationKeys(process.env)
+  if (ownedTasks.length > 0 && Object.keys(keys).length > 0) {
+    try {
+      const current = await db.$transaction(async tx => {
+        const submission = await readApplicationSubmissionEvidence(tx, auth.userId, ownedTasks)
+        const accounting = await readReviewedFillAccountingEvidence(tx, auth.userId, id, ownedTasks, submission, keys)
+        return { submission, accounting }
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
+      evidence = current.submission
+      pending = current.accounting
+    } catch { /* Preserve independent submission evidence if accounting proof is unavailable. */ }
+  }
   const projected = projectApplicationTaskReadViews(ownedTasks, evidence)
   const safeTasks = ownedTasks.map((task, index) => ({ id: task.id, status: task.status, checkpoint: task.checkpoint,
     error: task.error, question: task.question, job: { company: task.job.company, role: task.job.role },
-    submissionEvidence: projected[index]!.submissionEvidence }))
+    submissionEvidence: projected[index]!.submissionEvidence,
+    ...(pending.has(task.id) && projected[index]!.submissionEvidence.availability === "available"
+      && projected[index]!.submissionEvidence.workerReport === "submitted" ? { accountingStatus: "pending" as const } : {}) }))
   return ok({ session: serializeSession({ ...session, questions, applicationTasks: safeTasks, execution }) })
 }
 

@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => ({
   questionFindMany: vi.fn(),
   applicationTaskFindMany: vi.fn(),
   approvalFindMany: vi.fn(),
+  accountingKeys: vi.fn(),
+  readAccounting: vi.fn(),
   executionFindFirst: vi.fn(),
   deleteMany: vi.fn(),
   updateMany: vi.fn(),
@@ -41,6 +43,11 @@ vi.mock("@/lib/db", () => ({
 vi.mock("@/lib/agent/control-plane/commands/root-task-history-session-invalidation", () => ({
   lockRootTaskHistorySessionExit: mocks.lockSessionExit,
   advanceRootTaskHistorySessionExitGeneration: mocks.advanceGeneration,
+}))
+
+vi.mock("@/lib/agent/reviewed-fill-accounting-evidence-read", () => ({
+  readReviewedFillAccountingVerificationKeys: mocks.accountingKeys,
+  readReviewedFillAccountingEvidence: mocks.readAccounting,
 }))
 
 function getRequest() {
@@ -86,6 +93,8 @@ describe("agent session detail API", () => {
     mocks.questionFindMany.mockReset()
     mocks.applicationTaskFindMany.mockReset()
     mocks.approvalFindMany.mockReset().mockResolvedValue([])
+    mocks.accountingKeys.mockReset().mockReturnValue({})
+    mocks.readAccounting.mockReset().mockResolvedValue(new Set())
     mocks.executionFindFirst.mockReset()
     mocks.deleteMany.mockReset()
     mocks.updateMany.mockReset()
@@ -102,7 +111,8 @@ describe("agent session detail API", () => {
     mocks.executionFindFirst.mockResolvedValue(null)
     mocks.lockSessionExit.mockResolvedValue(mocks.sessionFence)
     mocks.transaction.mockImplementation(async (callback: (tx: unknown) => Promise<unknown>) => {
-      const tx = { agentSession: { deleteMany: mocks.deleteMany } }
+      const tx = { agentSession: { deleteMany: mocks.deleteMany }, applicationTask: { findMany: mocks.applicationTaskFindMany },
+        agentApproval: { findMany: mocks.approvalFindMany } }
       mocks.transactionClient = tx
       return callback(tx)
     })
@@ -258,6 +268,64 @@ describe("agent session detail API", () => {
     expect(mocks.applicationTaskFindMany.mock.calls[0]?.[0]).toMatchObject({ where: { userId: "user_1", sessionId: "session_1" }, take: 20 })
     expect(mocks.applicationTaskFindMany.mock.calls[1]?.[0]).toMatchObject({ where: { userId: "user_1", id: { in: ["task_1"] } } })
     expect(JSON.stringify(body)).not.toMatch(/turn_private|worker_private|attempt_private|approval_private|execution_private|artifact_private|hash_private|submission_evidence_recorded/)
+    expect(mocks.transaction).not.toHaveBeenCalled()
+  })
+
+  it("returns only the bounded accounting indicator from the same verified snapshot", async () => {
+    const task = submissionTask(), row = submissionEvidenceRow(task), approval = submissionApproval()
+    mocks.findFirst.mockResolvedValueOnce(session())
+    mocks.applicationTaskFindMany.mockResolvedValueOnce([task]).mockResolvedValueOnce([row]).mockResolvedValueOnce([row])
+    mocks.approvalFindMany.mockResolvedValueOnce([approval]).mockResolvedValueOnce([approval])
+    mocks.accountingKeys.mockReturnValue({ current: "public-key" })
+    mocks.readAccounting.mockResolvedValue(new Set([task.id]))
+    const { GET } = await import("./route")
+    const body = await (await GET(getRequest() as never, params)).json()
+    expect(body.session.applicationTasks[0]).toMatchObject({ accountingStatus: "pending", submissionEvidence: {
+      workerReport: "submitted", employerReceipt: "unverified" } })
+    expect(mocks.transaction).toHaveBeenCalledOnce()
+    expect(mocks.transaction.mock.calls[0]?.[1]).toEqual({ isolationLevel: "RepeatableRead" })
+    expect(mocks.readAccounting).toHaveBeenCalledOnce()
+    expect(mocks.readAccounting.mock.calls[0]?.[0]).toBe(mocks.transactionClient)
+    expect(JSON.stringify(body)).not.toMatch(/turn_private|worker_private|attempt_private|approval_private|execution_private|artifact_private|hash_private/)
+  })
+
+  it("keeps independent submission evidence if accounting read or transaction cannot commit", async () => {
+    const task = submissionTask()
+    mocks.findFirst.mockResolvedValueOnce(session())
+    mocks.applicationTaskFindMany.mockResolvedValueOnce([task]).mockResolvedValueOnce([submissionEvidenceRow(task)])
+    mocks.approvalFindMany.mockResolvedValueOnce([submissionApproval()])
+    mocks.accountingKeys.mockReturnValue({ current: "public-key" })
+    mocks.transaction.mockRejectedValueOnce(new Error("private error"))
+    const { GET } = await import("./route")
+    const body = await (await GET(getRequest() as never, params)).json()
+    expect(body.session.applicationTasks[0]).toMatchObject({ submissionEvidence: { workerReport: "submitted" } })
+    expect(body.session.applicationTasks[0]).not.toHaveProperty("accountingStatus")
+    expect(JSON.stringify(body)).not.toContain("private error")
+  })
+
+  it("does not show accounting pending when the transaction's submission evidence is no longer valid", async () => {
+    const task = submissionTask(), row = submissionEvidenceRow(task)
+    mocks.findFirst.mockResolvedValueOnce(session())
+    mocks.applicationTaskFindMany.mockResolvedValueOnce([task]).mockResolvedValueOnce([row]).mockResolvedValueOnce([{ ...row, events: [] }])
+    mocks.approvalFindMany.mockResolvedValueOnce([submissionApproval()])
+    mocks.accountingKeys.mockReturnValue({ current: "public-key" })
+    mocks.readAccounting.mockResolvedValue(new Set([task.id]))
+    const { GET } = await import("./route")
+    const body = await (await GET(getRequest() as never, params)).json()
+    expect(body.session.applicationTasks[0]).toMatchObject({ submissionEvidence: { workerReport: "unknown" } })
+    expect(body.session.applicationTasks[0]).not.toHaveProperty("accountingStatus")
+  })
+
+  it("does not infer accounting pending when signed evidence is unavailable", async () => {
+    const task = submissionTask(), row = submissionEvidenceRow(task), approval = submissionApproval()
+    mocks.findFirst.mockResolvedValueOnce(session())
+    mocks.applicationTaskFindMany.mockResolvedValueOnce([task]).mockResolvedValueOnce([row]).mockResolvedValueOnce([row])
+    mocks.approvalFindMany.mockResolvedValueOnce([approval]).mockResolvedValueOnce([approval])
+    mocks.accountingKeys.mockReturnValue({ current: "public-key" })
+    const { GET } = await import("./route")
+    const body = await (await GET(getRequest() as never, params)).json()
+    expect(body.session.applicationTasks[0]).toMatchObject({ submissionEvidence: { workerReport: "submitted" } })
+    expect(body.session.applicationTasks[0]).not.toHaveProperty("accountingStatus")
   })
 
   it.each(["missing", "stale", "foreign", "wrong_binding", "missing_event", "duplicate", "unavailable"])("keeps %s evidence unknown without changing the task", async failure => {
