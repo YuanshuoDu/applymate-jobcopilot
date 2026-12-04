@@ -30,7 +30,8 @@ vi.mock("@/lib/agent/policy/legacy", async original => ({
 }))
 
 import { AutoApplyError } from "@/lib/auto-apply-guards"
-import { dispatchReviewedFillHandoff } from "./reviewed-fill-admission"
+import { classifyReviewedFillMaterial, dispatchReviewedFillHandoff } from "./reviewed-fill-admission"
+import type { CommandTransaction } from "../control-plane/commands/transaction"
 import type { ReviewedFillDelivery } from "./reviewed-fill-handoff-receiver"
 
 const userId = "user_1", sessionId = "session_1", applicationTaskId = "application_1", jobId = "job_1", sourceTurnId = "turn_source"
@@ -177,6 +178,112 @@ describe("reviewed fill admission", () => {
     }
   })
 
+  it("classifies only authenticated issuance and source as material drift", async () => {
+    const classify = (fake: ReturnType<typeof harness>) => classifyReviewedFillMaterial(fake.tx as unknown as CommandTransaction, delivery, jobId, sourceTurnId)
+    const valid = harness()
+    await expect(classify(valid)).resolves.toBe("valid")
+    const noIssuance = harness(); noIssuance.tx.applicationTaskEvent.findMany.mockResolvedValue([])
+    await expect(classify(noIssuance)).resolves.toBe("invalid")
+    const badScope = harness(); badScope.tx.agentApproval.findFirst.mockResolvedValue({ ...currentMaterial.approval, scopeHash: "a".repeat(64) })
+    await expect(classify(badScope)).resolves.toBe("invalid")
+    const foreign = harness(); foreign.tx.agentApproval.findFirst.mockResolvedValue({ ...currentMaterial.approval, userId: "foreign" })
+    await expect(classify(foreign)).resolves.toBe("invalid")
+    const missingSource = harness(); missingSource.tx.agentTurn.findFirst.mockResolvedValue(null)
+    await expect(classify(missingSource)).resolves.toBe("invalid")
+    const missingRoot = harness(); missingRoot.tx.subAgentTask.findFirst.mockResolvedValue(null)
+    await expect(classify(missingRoot)).resolves.toBe("invalid")
+    const missingGraph = harness(); missingGraph.tx.agentItem.findFirst.mockResolvedValue(null)
+    await expect(classify(missingGraph)).resolves.toBe("invalid")
+    const duplicateIssuance = harness(); duplicateIssuance.tx.applicationTaskEvent.findMany.mockResolvedValue([currentMaterial.issuance, currentMaterial.issuance])
+    await expect(classify(duplicateIssuance)).resolves.toBe("invalid")
+    const malformedIssuance = harness(); malformedIssuance.tx.applicationTaskEvent.findMany.mockResolvedValue([{ ...currentMaterial.issuance,
+      data: { ...currentMaterial.issuance.data, proof: { ...currentMaterial.proof, extra: true } } }])
+    await expect(classify(malformedIssuance)).resolves.toBe("invalid")
+    const changes = [
+      (fake: ReturnType<typeof harness>) => fake.tx.$queryRawUnsafe.mockImplementation(async (sql: string) => {
+        if (sql.includes('FROM "Job"')) return [{ ...currentMaterial.fullJob, description: "changed" }]
+        if (sql.includes('FROM "Resume"')) return [currentMaterial.baseResume]
+        return []
+      }),
+      (fake: ReturnType<typeof harness>) => fake.tx.applicationTask.findFirst.mockResolvedValue({ resumeId: "different" }),
+      (fake: ReturnType<typeof harness>) => fake.tx.$queryRawUnsafe.mockImplementation(async (sql: string) => {
+        if (sql.includes('FROM "Job"')) return [currentMaterial.fullJob]
+        if (sql.includes('FROM "Resume"')) return [{ ...currentMaterial.baseResume, content: { title: "Changed synthetic resume" } }]
+        return []
+      }),
+      (fake: ReturnType<typeof harness>) => fake.tx.agentArtifactReview.findMany.mockResolvedValue([]),
+      (fake: ReturnType<typeof harness>) => fake.tx.agentArtifact.findFirst.mockResolvedValue(null),
+      (fake: ReturnType<typeof harness>) => fake.tx.agentArtifactVersion.findFirst.mockResolvedValue({ id: "version_1", content: "changed" }),
+    ]
+    for (const change of changes) {
+      const fake = harness(); change(fake)
+      await expect(classify(fake)).resolves.toBe("unavailable")
+    }
+  })
+
+  it("rejects Root or graph drift after the display authentication boundary", async () => {
+    for (const target of ["root", "graph"] as const) {
+      const fake = harness(), authenticated = vi.fn(), recover = vi.fn()
+      if (target === "root") fake.tx.subAgentTask.findFirst.mockResolvedValueOnce({ id: currentMaterial.proof.rootTaskId }).mockResolvedValueOnce(null)
+      else fake.tx.agentItem.findFirst.mockResolvedValueOnce({ id: currentMaterial.graphId }).mockResolvedValueOnce(null)
+      await expect(classifyReviewedFillMaterial(fake.tx as unknown as CommandTransaction, delivery, jobId, sourceTurnId,
+        { onAuthenticated: authenticated, onMaterialError: recover })).resolves.toBe("invalid")
+      expect(authenticated).toHaveBeenCalledOnce(); expect(recover).not.toHaveBeenCalled()
+    }
+  })
+
+  it.each(["root", "graph", "root-and-material", "graph-and-material", "material"] as const)(
+    "rechecks authority after a second %s read failure", async (kind) => {
+      const fake = harness(), failure = new Error("private read failure"), authenticated = vi.fn(), recover = vi.fn()
+      if (kind.startsWith("root")) fake.tx.subAgentTask.findFirst.mockResolvedValueOnce({ id: currentMaterial.proof.rootTaskId }).mockRejectedValueOnce(failure)
+      if (kind.startsWith("graph")) fake.tx.agentItem.findFirst.mockResolvedValueOnce({ id: currentMaterial.graphId }).mockRejectedValueOnce(failure)
+      if (kind.endsWith("material")) fake.tx.agentArtifact.findFirst.mockRejectedValue(failure)
+      await expect(classifyReviewedFillMaterial(fake.tx as unknown as CommandTransaction, delivery, jobId, sourceTurnId,
+        { onAuthenticated: authenticated, onMaterialError: recover })).resolves.toBe("unavailable")
+      expect(authenticated).toHaveBeenCalledOnce(); expect(recover).toHaveBeenCalledOnce()
+    },
+  )
+
+  it.each(["root_missing", "graph_missing", "root_error", "graph_error"] as const)(
+    "does not project when authority is %s after rollback", async kind => {
+      const fake = harness(), failure = new Error("private storage failure"), recover = vi.fn()
+      fake.tx.agentArtifact.findFirst.mockRejectedValue(failure)
+      if (kind.startsWith("root")) {
+        fake.tx.subAgentTask.findFirst.mockResolvedValueOnce({ id: currentMaterial.proof.rootTaskId })
+        if (kind.endsWith("missing")) fake.tx.subAgentTask.findFirst.mockResolvedValue(null)
+        else fake.tx.subAgentTask.findFirst.mockRejectedValue(failure)
+      } else {
+        fake.tx.agentItem.findFirst.mockResolvedValueOnce({ id: currentMaterial.graphId })
+        if (kind.endsWith("missing")) fake.tx.agentItem.findFirst.mockResolvedValue(null)
+        else fake.tx.agentItem.findFirst.mockRejectedValue(failure)
+      }
+      await expect(classifyReviewedFillMaterial(fake.tx as unknown as CommandTransaction, delivery, jobId, sourceTurnId,
+        { onAuthenticated: vi.fn(), onMaterialError: recover })).resolves.toBe("invalid")
+      expect(recover).toHaveBeenCalledOnce()
+    },
+  )
+
+  it("does not turn a failed savepoint rollback into a display status", async () => {
+    const fake = harness(), failure = new Error("rollback failed"), recover = vi.fn().mockRejectedValue(failure)
+    fake.tx.agentArtifact.findFirst.mockRejectedValue(new Error("material failure"))
+    await expect(classifyReviewedFillMaterial(fake.tx as unknown as CommandTransaction, delivery, jobId, sourceTurnId,
+      { onAuthenticated: vi.fn(), onMaterialError: recover })).rejects.toBe(failure)
+    expect(recover).toHaveBeenCalledOnce()
+  })
+
+  it("only converts material read errors after authentication when the display hook recovers", async () => {
+    const fake = harness(), failure = new Error("private storage failure"), authenticated = vi.fn(), recover = vi.fn()
+    fake.tx.$queryRawUnsafe.mockRejectedValue(failure)
+    const tx = fake.tx as unknown as CommandTransaction
+    await expect(classifyReviewedFillMaterial(tx, delivery, jobId, sourceTurnId)).rejects.toBe(failure)
+    await expect(classifyReviewedFillMaterial(tx, delivery, jobId, sourceTurnId, { onAuthenticated: authenticated, onMaterialError: recover })).resolves.toBe("unavailable")
+    expect(authenticated).toHaveBeenCalledOnce(); expect(recover).toHaveBeenCalledOnce()
+    const early = harness(); early.tx.agentApproval.findFirst.mockRejectedValue(failure)
+    await expect(classifyReviewedFillMaterial(early.tx as unknown as CommandTransaction, delivery, jobId, sourceTurnId,
+      { onAuthenticated: authenticated, onMaterialError: recover })).rejects.toBe(failure)
+    expect(authenticated).toHaveBeenCalledOnce(); expect(recover).toHaveBeenCalledOnce()
+  })
+
   it("accepts the current rotated nonce scope with the same issued material", async () => {
     const fake = harness(), nonceHash = await hashApprovalNonce("new rotated nonce")
     const receiptScope = currentMaterial.issuance.data.receiptScope
@@ -184,6 +291,14 @@ describe("reviewed fill admission", () => {
     fake.tx.agentApproval.findFirst.mockResolvedValue({ ...currentMaterial.approval, nonceHash, scopeHash })
     await expect(fake.dispatch()).resolves.toBe("queued")
     expect(fake.create).toHaveBeenCalledOnce()
+  })
+
+  it("keeps a simultaneous missing Root and material read failure retryable", async () => {
+    const fake = harness(), failure = new Error("material unavailable")
+    fake.tx.subAgentTask.findFirst.mockResolvedValue(null)
+    fake.tx.agentArtifact.findFirst.mockRejectedValue(failure)
+    await expect(fake.dispatch()).rejects.toBe(failure)
+    expect(fake.create).not.toHaveBeenCalled()
   })
 
   it("keeps unexpected material read errors retryable", async () => {
