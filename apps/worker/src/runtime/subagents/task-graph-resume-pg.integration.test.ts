@@ -2077,15 +2077,20 @@ const BOUNDED_RESTART_ERRORS = new Set(["invalid_payload", "turn_execution_error
 const BOUNDED_RESTART_SUMMARIES = new Set(["turn_intent_invalid", "persistence_conflict", "lease_lost", "budget_exceeded",
   "root_turn_not_owned", "root_task_fenced", "objective_task_graph_unavailable", "invalid_output", "step_start_receipt_mismatch", "turn_interrupted", "task_graph_session_fenced",
   "task_graph_turn_fenced", "task_graph_parent_fenced", "cognitive_agenda_resume_fence_invalid"])
-const BOUNDED_RESTART_TRACE_STAGES = new Set(["loader", "runtime", "step_start"])
+const BOUNDED_RESTART_TRACE_STAGES = new Set(["loader", "runtime", "step_start", "agenda_predicate"])
 const BOUNDED_RESTART_TRACE_OUTCOMES = new Set(["entered", "returned", "threw"])
 const BOUNDED_RESTART_TRACE_ERRORS = new Set(["pre_agenda", "agenda_fence", "owner", "lease", "other"])
 const BOUNDED_RESTART_TRACE_RESULTS = new Set(["result_failed", "result_completed", "result_waiting", "result_interrupted", "result_other"])
+const BOUNDED_RESTART_TRACE_PREDICATES = new Set(["model_conflict", "step_shape", "step_ambiguity", "predecessor", "prior_receipt",
+  "committed_agenda", "step_start", "consumed_inputs", "active_work", "steer_conflict", "fence_mismatch",
+  "read_scope", "read_sequence", "read_receipt", "supersession"])
 
 function parseBoundedRestartTrace(line: string): string | null {
   const match = /^P3_BOUNDED_V1_TRACE ([a-z_]+) ([a-z_]+) ([a-z_]+)$/.exec(line)
   if (!match || !BOUNDED_RESTART_TRACE_STAGES.has(match[1]!) || !BOUNDED_RESTART_TRACE_OUTCOMES.has(match[2]!)) return null
   const [, stage, outcome, category] = match
+  if (stage === "agenda_predicate") return outcome === "threw" && BOUNDED_RESTART_TRACE_PREDICATES.has(category!)
+    ? `${stage}_${outcome}_${category}` : null
   if (outcome === "entered" && category !== "none"
     || outcome === "threw" && !BOUNDED_RESTART_TRACE_ERRORS.has(category!)
     || outcome === "returned" && (stage === "runtime" ? !BOUNDED_RESTART_TRACE_RESULTS.has(category!) : category !== "none")) return null
@@ -2120,6 +2125,8 @@ function projectBoundedRestartDlq(rows: unknown, expected: { turnId: string; ses
 describe("bounded restart closed diagnostic projections", () => {
   it("accepts only fixed trace lines and safe result categories", () => {
     expect(parseBoundedRestartTrace("P3_BOUNDED_V1_TRACE loader threw agenda_fence")).toBe("loader_threw_agenda_fence")
+    expect(parseBoundedRestartTrace("P3_BOUNDED_V1_TRACE agenda_predicate threw consumed_inputs")).toBe("agenda_predicate_threw_consumed_inputs")
+    expect(parseBoundedRestartTrace("P3_BOUNDED_V1_TRACE agenda_predicate threw private")).toBeNull()
     expect(parseBoundedRestartTrace("P3_BOUNDED_V1_TRACE runtime returned result_failed")).toBe("runtime_returned_result_failed")
     expect(parseBoundedRestartTrace("P3_BOUNDED_V1_TRACE loader returned result_failed")).toBeNull()
     expect(parseBoundedRestartTrace("P3_BOUNDED_V1_TRACE step_start threw private")).toBeNull()

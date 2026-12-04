@@ -23,7 +23,7 @@ describe("bounded objective restart observer", () => {
     expect(wrappedStore.startStep(input)).toBe(stepPromise)
     await Promise.all([loaderPromise, runtimePromise, stepPromise])
     expect(loader.mock.instances[0]).toBe(receiver)
-    expect(loader).toHaveBeenCalledWith("pool", lease, now, options)
+    expect(loader).toHaveBeenCalledWith("pool", lease, now, { ...options, onAgendaDiagnostic: expect.any(Function) })
     expect(runtime.execute.mock.instances[0]).toBe(runtime)
     expect(runtime.execute).toHaveBeenCalledWith(runtimeInput)
     expect(store.startStep.mock.instances[0]).toBe(store)
@@ -33,6 +33,21 @@ describe("bounded objective restart observer", () => {
       `${prefix}loader returned none`, `${prefix}runtime returned result_failed`, `${prefix}step_start returned none`,
     ])
     expect(JSON.stringify(report.mock.calls)).not.toContain("private")
+  })
+
+  it("reports only allowed agenda predicates for the exact lease", async () => {
+    const report = vi.fn(), observer = createBoundedAgendaRestartObserver({ ...scope, report })
+    const loader = vi.fn(async (_pool: unknown, _lease: unknown, _now: unknown, options: { onAgendaDiagnostic?: (phase: string) => void }) => {
+      options.onAgendaDiagnostic?.("consumed_inputs")
+      options.onAgendaDiagnostic?.("private-data")
+      options.onAgendaDiagnostic?.("consumed_inputs")
+      throw new Error("committed_agenda_resume_fence_invalid")
+    })
+    await expect(observer.wrapLoader(loader)({}, lease, new Date(), {})).rejects.toThrow("committed_agenda_resume_fence_invalid")
+    expect(report.mock.calls.map(([line]) => line)).toEqual([
+      `${prefix}loader entered none`, `${prefix}agenda_predicate threw consumed_inputs`, `${prefix}loader threw agenda_fence`,
+    ])
+    expect(JSON.stringify(report.mock.calls)).not.toContain("private-data")
   })
 
   it("preserves exact thrown or rejected values and emits only closed error categories", async () => {
