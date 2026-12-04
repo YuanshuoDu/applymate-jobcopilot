@@ -203,15 +203,22 @@ export async function updateJobForSubmission(
   input: { readonly status: string; readonly workflowState: string; readonly applied?: boolean; readonly expectedWorkflowStates?: readonly string[] },
   phase: string,
 ): Promise<ExactSubmissionWrite<boolean>> {
-  const outcome = await withExactSubmissionSourceWrite(pool, identity, phase, async client => {
-    const result = await client.query(
+  return withExactSubmissionSourceWrite(pool, identity, phase, client =>
+    updateJobForSubmissionWithClient(client, identity, input));
+}
+
+/** Caller owns the transaction and holds the exact source and attempt fences. */
+export async function updateJobForSubmissionWithClient(
+  client: PoolClient,
+  identity: ApplicationSubmitIdentity,
+  input: { readonly status: string; readonly workflowState: string; readonly applied?: boolean; readonly expectedWorkflowStates?: readonly string[] },
+): Promise<boolean> {
+  const result = await client.query(
       `UPDATE "Job" SET status = $1, "workflowState" = $2,
          "appliedAt" = CASE WHEN $3 THEN NOW() ELSE "appliedAt" END, "updatedAt" = NOW()
        WHERE id = $4 AND "userId" = $5
          AND ($6::text[] IS NULL OR "workflowState"::text = ANY($6::text[]))`,
       [input.status, input.workflowState, input.applied === true, identity.jobId, identity.userId, input.expectedWorkflowStates ?? null],
-    );
-    return result.rowCount === 1;
-  });
-  return outcome;
+  );
+  return result.rowCount === 1;
 }

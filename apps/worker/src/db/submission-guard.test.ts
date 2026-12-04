@@ -17,6 +17,7 @@ import {
   releaseUncertainSubmission,
   UNCONFIRMED_SUBMISSION_MESSAGE,
   updateJobForSubmission,
+  updateJobForSubmissionWithClient,
 } from "./submission-guard.js";
 import type { ApplicationSubmitIdentity } from "../queue/application-submit-fence.js";
 
@@ -55,6 +56,18 @@ beforeEach(() => {
 });
 
 describe("submission guard", () => {
+  it.each([1, 0, 2, null])("updates the Job on the caller's client without managing its transaction (row count %s)", async rowCount => {
+    const { client, query } = poolWith({ rowCount });
+    await expect(updateJobForSubmissionWithClient(client as unknown as PoolClient, identity, {
+      status: "applied", workflowState: "submitted", applied: true, expectedWorkflowStates: ["submitting"],
+    })).resolves.toBe(rowCount === 1);
+    expect(query).toHaveBeenCalledOnce();
+    expect(query).toHaveBeenCalledWith(expect.stringContaining('UPDATE "Job" SET status'),
+      ["applied", "submitted", true, "job-1", "user-1", ["submitting"]]);
+    expect(acquireSourceMaterialFence).not.toHaveBeenCalled();
+    expect(withExactAttemptFence).not.toHaveBeenCalled();
+  });
+
   it("reuses the canonical claim on a caller-owned client without committing it", async () => {
     const { client, query } = poolWith(
       { rowCount: 1 }, { rowCount: 1 }, { rowCount: 1 },
