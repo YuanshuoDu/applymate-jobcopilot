@@ -51,6 +51,15 @@ function validateScope(scope: GraphScope): void {
 }
 /** Locks the tenant, Turn and parent in the same order used by TaskGraph writes. */
 export async function lockTaskGraphScope(client: Queryable, scope: GraphScope, requireWorkAdmission = false): Promise<GraphParent> {
+  return lockTaskGraphScopeInternal(client, scope, requireWorkAdmission, "full")
+}
+/** Locks the same exact scope for steering checks without reading the parent projection. */
+export async function lockTaskGraphScopeForSteering(client: Queryable, scope: GraphScope, requireWorkAdmission = false): Promise<void> {
+  await lockTaskGraphScopeInternal(client, scope, requireWorkAdmission, "id")
+}
+function lockTaskGraphScopeInternal(client: Queryable, scope: GraphScope, requireWorkAdmission: boolean, projection: "full"): Promise<GraphParent>
+function lockTaskGraphScopeInternal(client: Queryable, scope: GraphScope, requireWorkAdmission: boolean, projection: "id"): Promise<void>
+async function lockTaskGraphScopeInternal(client: Queryable, scope: GraphScope, requireWorkAdmission: boolean, projection: "full" | "id"): Promise<GraphParent | void> {
   validateScope(scope)
   const session = await client.query(`SELECT "id" FROM "agent_sessions"
     WHERE "id" = $1 AND "userId" = $2 AND "status" NOT IN ('aborted', 'archived') FOR UPDATE`, [scope.sessionId, scope.userId])
@@ -61,7 +70,8 @@ export async function lockTaskGraphScope(client: Queryable, scope: GraphScope, r
   [scope.turnId, scope.sessionId, scope.userId, scope.rootTaskId, scope.turnLeaseOwner, scope.turnLeaseVersion])
   if (!turn.rows[0]) throw new Error("task_graph_turn_fenced")
   if (requireWorkAdmission) await assertSessionWorkAdmission(client, scope)
-  const parent = await client.query(`SELECT task.*, session."userId" AS "userId" FROM "sub_agent_tasks" AS task
+  const parentColumns = projection === "id" ? 'task."id"' : 'task.*, session."userId" AS "userId"'
+  const parent = await client.query(`SELECT ${parentColumns} FROM "sub_agent_tasks" AS task
     JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
     WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3
       AND task."rootTaskId" = $4 AND session."userId" = $5 AND task."status" = 'running'
@@ -95,7 +105,7 @@ export async function lockTaskGraphScope(client: Queryable, scope: GraphScope, r
   const leaseState = leases.rows[0] as Record<string, unknown> | undefined
   if (!leaseState || leaseState.turnLeaseValid !== true) throw new Error("task_graph_turn_fenced")
   if (leaseState.parentLeaseValid !== true) throw new Error("task_graph_parent_fenced")
-  return parent.rows[0] as GraphParent
+  return projection === "full" ? parent.rows[0] as GraphParent : undefined
 }
 export async function loadTaskGraph(client: Queryable, scope: GraphIdentityScope, forUpdate = true, options: TaskGraphSourceOptions = {}): Promise<LoadedGraph> {
   const turnRoutingProjection = options.explicitTurnRouting
