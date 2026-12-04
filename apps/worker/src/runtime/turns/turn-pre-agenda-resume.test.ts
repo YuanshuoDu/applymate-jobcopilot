@@ -58,6 +58,7 @@ describe("private pre-agenda successor proof", () => {
     const sql = query.mock.calls[0]?.[0] ?? ""
     expect(sql).toContain(`(later."type" = 'model.started' AND later."idempotencyKey" = 'turn:' || $2 || ':event:model-started:' || $4) OR`)
     expect(sql.indexOf(`later."type" = 'model.started'`)).toBeLessThan(sql.indexOf('($15::text IS NOT NULL AND (later."causationId"'))
+    expect(sql.indexOf(`later."payload"->'payload'->>'stepId' = $4`)).toBeLessThan(sql.indexOf('($15::text IS NOT NULL AND (later."causationId"'))
     expect(query.mock.calls[0]?.[1]?.[14]).toBeNull()
   })
 

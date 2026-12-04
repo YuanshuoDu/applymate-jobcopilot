@@ -71,10 +71,9 @@ export async function readPreAgendaSuccessor(client: QueryClient, scope: PreAgen
       AND NOT EXISTS (SELECT 1 FROM "agent_events" AS later
         WHERE later."sessionId" = $1 AND later."turnId" = $2 AND later."id" <> started."id"
         AND later."id" IS DISTINCT FROM $15::text AND later."id" IS DISTINCT FROM $16::text
-        AND (later."correlationId" = $4 OR later."payload"->>'stepId' = $4 OR
+        AND (later."correlationId" = $4 OR later."payload"->>'stepId' = $4 OR later."payload"->'payload'->>'stepId' = $4 OR
           (later."type" = 'model.started' AND later."idempotencyKey" = 'turn:' || $2 || ':event:model-started:' || $4) OR
-          ($15::text IS NOT NULL AND (later."causationId" = started."id" OR later."causationId" = $15
-            OR later."payload"->'payload'->>'stepId' = $4)) OR
+          ($15::text IS NOT NULL AND (later."causationId" = started."id" OR later."causationId" = $15)) OR
           (later."sequence" > CASE WHEN $15::text IS NULL THEN $8 ELSE started."sequence" END
             AND ($17::bigint IS NULL OR later."sequence" < $17)
             AND (later."taskId" IS NULL OR later."taskId" = $3) AND
