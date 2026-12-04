@@ -1520,6 +1520,68 @@ function coverageContinuationGateIssue(feedback: unknown): string {
     .exec(feedback)?.[1] ?? "other"
 }
 
+async function readFirstCoverageRepairFailure(pool: Pick<Pool, "query">,
+  scope: Pick<Fixture, "userId" | "sessionId" | "turnId"> & { rootTaskId: string; taskId: string; targetTaskId: string }): Promise<RecordValue> {
+  try {
+    const values = [scope.taskId, scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId, scope.targetTaskId]
+    const owned = `FROM "sub_agent_tasks" AS task
+      JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+      JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+      WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3
+        AND task."rootTaskId" = $4 AND task."parentTaskId" = $4 AND turn."rootTaskId" = $4
+        AND turn."userId" = $5 AND task."role" = 'analyst' AND $6::text IS NOT NULL`
+    const run = (text: string) => pool.query({ text, values, query_timeout: ANALYST_WAIT_DIAGNOSTIC_QUERY_TIMEOUT_MS } as QueryConfig<unknown[]> & { query_timeout: number })
+    const tasks = await run(`SELECT task."status", task."failureReason", task."attemptCount",
+      jsonb_typeof(task."result"->'taskGraphVerificationReport') = 'object' AS "reportPresent",
+      task."result"->'taskGraphVerificationReport'->>'status' AS "reportStatus",
+      task."result"->'taskGraphVerificationReport'->>'reasonCode' AS "reportReason",
+      jsonb_typeof(task."result"->'taskGraphRepairReceipt') = 'object' AS "repairReceiptPresent",
+      CASE WHEN jsonb_typeof(task."result"->'taskGraphRepairReceipt') = 'object' THEN
+        COALESCE(task."result"->'taskGraphRepairReceipt'->>'targetTaskId' = $6
+          AND task."result"->'taskGraphRepairReceipt'->>'repairTaskId' = $1
+          AND task."result"->'taskGraphRepairReceipt'->>'targetNodeKey' = 'analysis'
+          AND task."result"->'taskGraphRepairReceipt'->>'repairNodeKey' = 'analysis-repair', false)
+        ELSE NULL END AS "receiptLineageMatches"
+      ${owned} LIMIT 2`)
+    if (tasks.rows.length !== 1) return { available: true, scope: tasks.rows.length === 0 ? "missing" : "ambiguous" }
+    const ownedTask = `SELECT task."id", task."sessionId", task."turnId" ${owned}`
+    const [steps, items] = await Promise.all([
+      run(`SELECT step."status", step."errorCode" FROM "agent_steps" AS step
+        JOIN (${ownedTask}) AS owned ON owned."id" = step."taskId" AND owned."sessionId" = step."sessionId"
+          AND owned."turnId" = step."turnId" ORDER BY step."ordinal", step."attempt" LIMIT 5`),
+      run(`SELECT item."type", item."status", item."content"->>'toolName' AS "toolName",
+        item."content"->>'errorCode' AS "errorCode",
+        jsonb_typeof(item."content"->'output'->'job') = 'object' AS "jobPresent",
+        EXISTS (SELECT 1 FROM "agent_items" AS call WHERE call."sessionId" = item."sessionId"
+          AND call."turnId" = item."turnId" AND call."taskId" = item."taskId" AND call."type" = 'tool_call'
+          AND call."content"->>'toolName' = 'jobs.get' AND call."content"->>'toolCallId' = item."content"->>'toolCallId') AS "matchingJobCall"
+        FROM "agent_items" AS item JOIN (${ownedTask}) AS owned ON owned."id" = item."taskId"
+          AND owned."sessionId" = item."sessionId" AND owned."turnId" = item."turnId"
+        WHERE item."type" IN ('tool_call', 'tool_result') ORDER BY item."createdAt" LIMIT 9`),
+    ])
+    const task = tasks.rows[0]!
+    return { available: true, scope: "exact", task: {
+      status: diagnosticEnum(task.status, TASK_DIAGNOSTIC_STATUSES) ?? "other",
+      failureReason: task.failureReason === null ? "none" : diagnosticErrorCode(task.failureReason) ?? "other",
+      attempts: diagnosticBoundedCount(task.attemptCount), reportPresent: task.reportPresent === true,
+      reportStatus: task.reportStatus == null ? "none" : diagnosticEnum(task.reportStatus, TASK_GRAPH_VERIFICATION_STATUSES) ?? "other",
+      reportReason: task.reportReason == null ? "none" : diagnosticEnum(task.reportReason, TASK_GRAPH_VERIFICATION_REASONS) ?? "other",
+      repairReceiptPresent: task.repairReceiptPresent === true,
+      receiptLineageMatches: typeof task.receiptLineageMatches === "boolean" ? task.receiptLineageMatches : null,
+    }, stepsTruncated: steps.rows.length > 4, steps: steps.rows.slice(0, 4).map(step => ({
+      status: diagnosticEnum(step.status, STEP_DIAGNOSTIC_STATUSES) ?? "other",
+      errorCode: step.errorCode === null ? "none" : diagnosticErrorCode(step.errorCode) ?? "other",
+    })), itemsTruncated: items.rows.length > 8, items: items.rows.slice(0, 8).map(item => ({
+      type: diagnosticEnum(item.type, TOOL_ITEM_TYPES) ?? "other",
+      status: diagnosticEnum(item.status, ITEM_DIAGNOSTIC_STATUSES) ?? "other",
+      tool: item.type === "tool_call" ? item.toolName === "jobs.get" ? "jobs.get" : "other"
+        : item.matchingJobCall === true ? "jobs.get" : "unmatched",
+      matchingJobCall: item.matchingJobCall === true, jobPresent: item.jobPresent === true,
+      errorCode: item.errorCode === null ? "none" : diagnosticErrorCode(item.errorCode) ?? "other",
+    })) }
+  } catch { return { available: false } }
+}
+
 async function readCoverageContinuationFinalProgress(pool: Pick<Pool, "query">,
   scope: Pick<Fixture, "userId" | "sessionId" | "turnId"> & { rootTaskId: string; waitId: string }): Promise<RecordValue> {
   try {
@@ -9607,6 +9669,63 @@ describe("coverage continuation final failure diagnostics", () => {
   it("reports an unavailable diagnostic when the read fails", async () => {
     const query = vi.fn().mockRejectedValue(new Error("private diagnostic failure"))
     await expect(readCoverageContinuationFinalProgress({ query }, scope)).resolves.toEqual({ available: false })
+  })
+})
+
+describe("first coverage repair failure diagnostic", () => {
+  const scope = { userId: "private-owner", sessionId: "private-session", turnId: "private-turn",
+    rootTaskId: "private-root", taskId: "private-repair", targetTaskId: "private-target" }
+
+  it("binds every read to the exact owned lineage and emits only fixed categories", async () => {
+    const secret = "private-untrusted-detail"
+    const query = vi.fn().mockResolvedValueOnce({ rows: [{ status: "failed", failureReason: "task_graph_verification_failed",
+      attemptCount: 1, reportPresent: true, reportStatus: "failed", reportReason: "canonical_evidence_missing",
+      repairReceiptPresent: false, receiptLineageMatches: null, extra: secret }] })
+      .mockResolvedValueOnce({ rows: [{ status: "completed", errorCode: null, extra: secret }] })
+      .mockResolvedValueOnce({ rows: [
+        { type: "tool_call", status: "completed", toolName: "jobs.get", matchingJobCall: true, jobPresent: false, errorCode: null },
+        { type: "tool_result", status: "completed", toolName: secret, matchingJobCall: true, jobPresent: true, errorCode: secret },
+      ] })
+    const diagnostic = await readFirstCoverageRepairFailure({ query } as unknown as Pick<Pool, "query">, scope)
+    expect(diagnostic).toMatchObject({ available: true, scope: "exact", task: { status: "failed", attempts: 1,
+      failureReason: "task_graph_verification_failed", reportPresent: true, reportStatus: "failed",
+      reportReason: "canonical_evidence_missing", repairReceiptPresent: false, receiptLineageMatches: null },
+      stepsTruncated: false, itemsTruncated: false, items: [{ tool: "jobs.get" }, { tool: "jobs.get", jobPresent: true, errorCode: "other" }] })
+    expect(query).toHaveBeenCalledTimes(3)
+    for (const [config] of query.mock.calls) {
+      expect(config.values).toEqual([scope.taskId, scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId, scope.targetTaskId])
+      expect(config.text).toContain('turn."userId" = $5')
+      expect(config.text).toContain('task."parentTaskId" = $4')
+      expect(config.text).not.toContain('task."userId"')
+      expect(config.query_timeout).toBe(ANALYST_WAIT_DIAGNOSTIC_QUERY_TIMEOUT_MS)
+    }
+    for (const value of [...Object.values(scope), secret]) expect(JSON.stringify(diagnostic)).not.toContain(value)
+  })
+
+  it("fails closed for missing, ambiguous, or unavailable scoped reads", async () => {
+    for (const rows of [[], [{}, {}]]) {
+      const query = vi.fn().mockResolvedValue({ rows })
+      const result = await readFirstCoverageRepairFailure({ query } as unknown as Pick<Pool, "query">, scope)
+      expect(result).toEqual({ available: true, scope: rows.length ? "ambiguous" : "missing" })
+      expect(query).toHaveBeenCalledTimes(1)
+    }
+    const query = vi.fn().mockRejectedValue(new Error("private error"))
+    expect(await readFirstCoverageRepairFailure({ query } as unknown as Pick<Pool, "query">, scope)).toEqual({ available: false })
+  })
+
+  it("caps observations and maps unknown values without revealing them", async () => {
+    const secret = "private-untrusted-detail"
+    const query = vi.fn().mockResolvedValueOnce({ rows: [{ status: secret, failureReason: secret, attemptCount: 1,
+      reportPresent: true, reportStatus: secret, reportReason: secret, repairReceiptPresent: true, receiptLineageMatches: false }] })
+      .mockResolvedValueOnce({ rows: Array.from({ length: 5 }, () => ({ status: secret, errorCode: secret })) })
+      .mockResolvedValueOnce({ rows: Array.from({ length: 9 }, () => ({ type: secret, status: secret,
+        toolName: secret, errorCode: secret, matchingJobCall: false, jobPresent: false })) })
+    const result = await readFirstCoverageRepairFailure({ query } as unknown as Pick<Pool, "query">, scope)
+    expect(result).toMatchObject({ task: { status: "other", failureReason: "other", reportStatus: "other", reportReason: "other",
+      repairReceiptPresent: true, receiptLineageMatches: false }, stepsTruncated: true, itemsTruncated: true })
+    expect((result.steps as unknown[])).toHaveLength(4)
+    expect((result.items as unknown[])).toHaveLength(8)
+    expect(JSON.stringify(result)).not.toContain(secret)
   })
 })
 
@@ -24815,11 +24934,16 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           { ...value, taskId: task.id }, (request, tool, input) => latestToolResultForExactToolInput(request, tool, input)?.result)
       },
     })
+    let firstRepairExecution: RecordValue | null = null
     const finish = async (key: RepairContinuationChildKey) => {
       const taskId = requiredTaskId(key), ownerId = value.ownerId + "-" + key
       const leased = await store.claim({ taskId, sessionId: value.sessionId, ownerId, policy: defaultSubagentPolicy(), now: new Date() })
       if (!leased?.leaseExpiresAt) throw new Error("Coverage witness child did not acquire its scoped lease")
       const result = await childExecutor({ lease: { ...leased, ownerId, leaseExpiresAt: leased.leaseExpiresAt, signal: new AbortController().signal } })
+      if (key === "analysis-repair") {
+        const { ordinal: _ordinal, ...diagnostic } = repairChildOutcomeDiagnostic("analyst", result, 0)
+        firstRepairExecution = diagnostic
+      }
       return store.finish({ taskId, sessionId: value.sessionId, ownerId, attemptCount: leased.attemptCount,
         status: result.status, result: result.result, failureReason: result.failureReason, retryDisposition: result.retryDisposition,
         mailboxMessageIds: result.mailboxMessageIds, now: new Date() })
@@ -24911,7 +25035,16 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(initialAdmission).toEqual({ ordinal: 0, cursor: started.sequence, inputIds: [started.inputId] })
       expect(deltaAdmission).toMatchObject({ cursor: started.sequence, inputIds: [] })
       expect(deltaAdmission.ordinal).toBeGreaterThan(initialAdmission.ordinal)
-      expect(await finish("analysis-repair")).toBe("completed")
+      const firstRepairStatus = await finish("analysis-repair")
+      if (firstRepairStatus !== "completed") {
+        try {
+          const durable = await withinIntegrationDeadline(readFirstCoverageRepairFailure(database, {
+            ...value, rootTaskId: rootId, taskId: requiredTaskId("analysis-repair"), targetTaskId: requiredTaskId("analysis"),
+          }), "coverage_repair_diagnostic_unavailable", 2_000).catch(() => ({ available: false }))
+          console.error("COVERAGE_FIRST_REPAIR_FAILURE " + JSON.stringify({ execution: firstRepairExecution, durable }))
+        } catch { /* The diagnostic must not change the original failure. */ }
+      }
+      expect(firstRepairStatus).toBe("completed")
     } finally { await beforeSteer.close() }
 
     const original = await readTask("analysis"), delta = await readTask("analysis-repair")
