@@ -1,7 +1,8 @@
 import type { PoolClient } from "pg"
 import { describe, expect, it, vi } from "vitest"
 import { reviewedFillDependencyWaitReceipt } from "./settled-approved-fill-dependency-park.js"
-import { claimParkedSettledFillResume, lockSettledFillResumeScope, type SettledFillResumeReceipt } from "./settled-approved-fill-resume-claim.js"
+import { claimParkedSettledFillResume, lockSettledFillResumeScope, readSettledApprovedFillAccounting,
+  type SettledFillResumeReceipt } from "./settled-approved-fill-resume-claim.js"
 
 const payload: SettledFillResumeReceipt["payload"] = {
   schemaVersion: "agent-harness.v2.settled-approved-fill-resume.v1", userId: "owner", sessionId: "session", fillTurnId: "fill",
@@ -45,7 +46,8 @@ function lineageWait(currentHash: string, initialHash = currentHash, rotationHas
 }
 function fixture(options: { noSession?: boolean; noRoot?: boolean; turn?: Record<string, unknown>; wait?: unknown; rootResult?: unknown;
   rootStatus?: "waiting_for_user" | "waiting"; leaseCount?: number | null; currentHash?: string; initialHash?: string; rotationHash?: string;
-  dependency?: { stepCount: number; toolCallCount: number } } = {}) {
+  dependency?: { stepCount: number; toolCallCount: number }; accounting?: { steps?: Record<string, unknown>[];
+    items?: Record<string, unknown>[]; events?: Record<string, unknown>[]; maxOrdinal?: number | null } } = {}) {
   const currentPayload = { ...payload, constraintHash: options.currentHash ?? payload.constraintHash }
   const currentWait = lineageWait(currentPayload.constraintHash, options.initialHash ?? currentPayload.constraintHash, options.rotationHash)
   const turn = { status: "waiting_for_approval", revision: 5, leaseVersion: 4, completedAt: null, finalResponse: null, ...options.turn }
@@ -59,13 +61,17 @@ function fixture(options: { noSession?: boolean; noRoot?: boolean; turn?: Record
         result: options.rootResult === undefined ? waitingResult : options.rootResult }] }
     }
     if (sql.includes('FROM "agent_approvals"')) return { rows: options.wait === null ? [] : [options.wait ?? currentWait] }
-    if (sql.includes('SELECT "id","taskId","ordinal"')) return { rows: [
+    if (sql.includes('SELECT "id","taskId","ordinal"')) return { rows:
+      params?.[0] === payload.sessionId && params?.[1] === payload.fillTurnId && params?.[2] === payload.rootTaskId
+        ? options.accounting?.steps ?? [
       { id: "step-a", taskId: "root", ordinal: 0, attempt: 1, status: "completed", completedAt: decidedAt,
         inputThroughSequence: "1", inputTokens: 7, outputTokens: 2, estimatedCostUsd: "0.00100000" },
       { id: "step-b", taskId: "root", ordinal: 1, attempt: 1, status: "waiting_for_tool", completedAt: decidedAt,
         inputThroughSequence: "9007199254740993", inputTokens: 3, outputTokens: 5, estimatedCostUsd: "0.00200000" },
-    ] }
-    if (sql.includes('FROM "agent_items"')) return { rows: [{ id: "tool", stepId: "step-a", type: "tool_call", status: "completed" }] }
+    ] : [] }
+    if (sql.includes('FROM "agent_items"')) return { rows:
+      params?.[0] === payload.sessionId && params?.[1] === payload.fillTurnId && params?.[2] === payload.rootTaskId
+        ? options.accounting?.items ?? [{ id: "tool", stepId: "step-a", type: "tool_call", status: "completed" }] : [] }
     const dependency = options.dependency
     if (sql.includes('FROM "application_task_events"')) return { rows: dependency ? [{ ...reviewedFillDependencyWaitReceipt(payload,
       { ...dependency, waitId: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a", waitStepId: "step-b", waitToolCallId: "tool", fillerTaskId: "filler", fillerAttemptCount: 2 },
@@ -76,19 +82,111 @@ function fixture(options: { noSession?: boolean; noRoot?: boolean; turn?: Record
     if (sql.includes('FROM "sub_agent_tasks" AS filler')) return { rows: dependency ? [{ id: "filler", attemptCount: 2,
       taskType: "application_fill_for_review", status: "completed", completedAt: decidedAt, leaseOwner: null, leaseExpiresAt: null,
       interruptRequestedAt: null, closedAt: null, nextAttemptAt: null, failureReason: null }] : [] }
-    if (sql.includes('FROM "agent_events"')) return { rows: [] }
-    if (sql.includes('SELECT MAX("ordinal")')) return { rows: [{ maxOrdinal: 3 }] }
+    if (sql.includes('FROM "agent_events"')) return { rows:
+      params?.[0] === payload.sessionId && params?.[1] === payload.fillTurnId && params?.[2] === payload.rootTaskId
+        && params?.[3] === payload.userId ? options.accounting?.events ?? [] : [] }
+    if (sql.includes('SELECT MAX("ordinal")')) {
+      const exactTurn = params?.[0] === payload.sessionId && params?.[1] === payload.fillTurnId
+      const configuredMax = options.accounting?.maxOrdinal
+      return { rows: [{ maxOrdinal: exactTurn ? (configuredMax === undefined ? 3 : configuredMax) : null }] }
+    }
     if (sql.includes('UPDATE "agent_turns" AS turn')) return { rowCount: options.leaseCount === undefined ? 1 : options.leaseCount,
       rows: [{ leaseVersion: 5, leaseStartedAt: decidedAt, leaseExpiresAt: new Date(decidedAt.getTime() + 30_000) }] }
     throw new Error("Unexpected parked scope query")
   })
   const client = { query } as unknown as PoolClient
   const lock = () => lockSettledFillResumeScope(client, currentPayload)
-  return { query, lock, claim: async () => {
+  return { query, lock, readAccounting: (scope = { userId: currentPayload.userId, sessionId: currentPayload.sessionId,
+    fillTurnId: currentPayload.fillTurnId, rootTaskId: currentPayload.rootTaskId }) => readSettledApprovedFillAccounting(client, scope), claim: async () => {
     const scope = await lock()
     return scope && claimParkedSettledFillResume(client, scope, currentPayload)
   } }
 }
+
+function closedWaitAccountingRows(toolCallCount = 2) {
+  const stepId = "step-closed-wait", toolCallId = "wait-call", callItemId = "call-item", createdAt = decidedAt
+  const scope = { userId: payload.userId, sessionId: payload.sessionId, turnId: payload.fillTurnId, taskId: payload.rootTaskId }
+  const event = (id: string, type: string, sequence: string, correlationId: string, idempotencyKey: string,
+    eventPayload: unknown, itemId: string | null = null, causationId: string | null = null) => ({
+      id, ...scope, type, sequence, correlationId, idempotencyKey, itemId, causationId, actor: "orchestrator", payload: eventPayload,
+    })
+  return {
+    steps: [{ id: stepId, taskId: payload.rootTaskId, ordinal: 4, attempt: 1, status: "waiting_for_tool", finishReason: "tool_calls",
+      errorCode: null, inputThroughSequence: "9007199254740993", consumedInputIds: ["input-1"], inputTokens: 17, outputTokens: 5,
+      estimatedCostUsd: "0.00300000", completedAt: decidedAt }],
+    items: [
+      { id: callItemId, stepId, taskId: payload.rootTaskId, type: "tool_call", status: "completed", revision: 1, createdAt,
+        content: { toolCallId, toolName: "agent.wait", input: { taskIds: ["child"] }, status: "completed" } },
+      { id: "result-item", stepId, taskId: payload.rootTaskId, type: "tool_result", status: "completed", revision: 1, createdAt,
+        content: { toolCallId, output: { waited: true } } },
+    ],
+    events: [
+      event("model-started", "model.started", "1", stepId, `turn:${payload.fillTurnId}:event:model-started:${stepId}`,
+        { taskId: payload.rootTaskId, provider: "fixture", model: "test" }),
+      event("model-completed", "model.completed", "2", stepId, `turn:${payload.fillTurnId}:event:model-completed:${stepId}`,
+        { taskId: payload.rootTaskId, provider: "fixture", model: "test", toolCallCount }, null, "model-started"),
+      event("model-usage", "model.usage", "3", stepId, `turn:${payload.fillTurnId}:event:model-usage:${stepId}`,
+        { taskId: payload.rootTaskId, provider: "fixture", model: "test", usage: { inputTokens: 17, outputTokens: 5, estimatedCostUsd: 0.003 } },
+        null, "model-completed"),
+      event("tool-finished", "tool_call.completed", "4", toolCallId, `turn:${payload.fillTurnId}:event:tool-finished:${toolCallId}`,
+        { taskId: payload.rootTaskId, toolCallId, toolName: "agent.wait", status: "completed" }, callItemId),
+      event("step-completed", "step.completed", "5", stepId, `turn:${payload.fillTurnId}:event:step-completed:${stepId}`,
+        { stepId, status: "waiting_for_dependency", toolCallCount, taskId: payload.rootTaskId }),
+    ],
+    maxOrdinal: 4,
+  }
+}
+
+describe("settled approved Fill root accounting", () => {
+  it("reuses exact persisted counters and the closed archived Wait receipt without parked admission", async () => {
+    const test = fixture({ accounting: closedWaitAccountingRows() })
+    const scope = { userId: payload.userId, sessionId: payload.sessionId, fillTurnId: payload.fillTurnId, rootTaskId: payload.rootTaskId }
+    await expect(test.lock()).resolves.not.toBeNull()
+
+    await expect(test.readAccounting(scope)).resolves.toMatchObject({ nextOrdinal: 5, stepCount: 1, toolCallCount: 2,
+      inputThroughSequence: 9007199254740993n, consumedInputIds: ["input-1"],
+      usage: { inputTokens: 17, outputTokens: 5, estimatedCostUsd: 0.003 } })
+    const calls = test.query.mock.calls
+    expect(calls.some(([sql]) => sql.includes('SELECT event."id"'))).toBe(true)
+    expect(calls.some(([sql]) => sql.includes('FROM "agent_approvals"') || sql.includes('UPDATE "agent_turns"'))).toBe(false)
+    expect(calls.find(([sql]) => sql.includes('SELECT event."id"'))?.[1]).toEqual([
+      payload.sessionId, payload.fillTurnId, payload.rootTaskId, payload.userId,
+    ])
+  })
+
+  it("rejects an open Step, unresolved tool item, wrong root scope and invalid persisted counters", async () => {
+    const openStep = closedWaitAccountingRows()
+    const openStepRow = openStep.steps[0] as unknown as Record<string, unknown>
+    openStepRow.completedAt = null
+    await expect(fixture({ accounting: openStep }).readAccounting()).resolves.toBeNull()
+
+    const openTool = closedWaitAccountingRows()
+    openTool.items[0]!.status = "started"
+    await expect(fixture({ accounting: openTool }).readAccounting()).resolves.toBeNull()
+
+    const wrongScope = fixture({ accounting: closedWaitAccountingRows() })
+    await expect(wrongScope.readAccounting({ userId: payload.userId, sessionId: payload.sessionId,
+      fillTurnId: payload.fillTurnId, rootTaskId: "another-root" })).resolves.toBeNull()
+
+    const invalidCounter = closedWaitAccountingRows()
+    invalidCounter.steps[0]!.inputTokens = -1
+    await expect(fixture({ accounting: invalidCounter }).readAccounting()).resolves.toBeNull()
+
+    const exhaustedOrdinal = closedWaitAccountingRows()
+    exhaustedOrdinal.maxOrdinal = 2_147_483_647
+    await expect(fixture({ accounting: exhaustedOrdinal }).readAccounting()).resolves.toBeNull()
+  })
+
+  it("fails closed when the archived Wait tool count conflicts with its model receipt", async () => {
+    const accounting = closedWaitAccountingRows()
+    const completion = accounting.events.find(event => event.type === "step.completed")
+    const body = completion?.payload as Record<string, unknown> | undefined
+    if (!body) throw new Error("missing test completion payload")
+    body.toolCallCount = 3
+
+    await expect(fixture({ accounting }).readAccounting()).rejects.toThrow("archived_wait_accounting_invalid")
+  })
+})
 
 describe("parked settled Fill claim", () => {
   it("locks exact Session then Turn then Root, and derives an unpublished lease from the approved Wait and exact accounting", async () => {

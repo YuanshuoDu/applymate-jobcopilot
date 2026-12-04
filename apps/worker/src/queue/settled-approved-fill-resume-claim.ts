@@ -111,8 +111,12 @@ async function hasExactResolvedWait(client: PoolClient, scope: Scope, payload: P
       expiresAt: row.expiresAt.toISOString(), decision: "approved", respondedAt: row.decidedAt.toISOString(), responseAvailable: true })
 }
 
-async function readParkedAccounting(client: PoolClient, payload: Payload) {
-  const { userId, sessionId, fillTurnId: turnId, rootTaskId } = payload
+/** Reads persisted Root counters after the caller holds the exact owner-scoped Session, Turn, and Root locks. */
+export async function readSettledApprovedFillAccounting(
+  client: Pick<PoolClient, "query">,
+  scope: Readonly<{ userId: string; sessionId: string; fillTurnId: string; rootTaskId: string }>,
+) {
+  const { userId, sessionId, fillTurnId: turnId, rootTaskId } = scope
   const steps = await client.query<Row>(`SELECT "id","taskId","ordinal","attempt","status","finishReason","errorCode","inputThroughSequence",
     "consumedInputIds","inputTokens","outputTokens","estimatedCostUsd","completedAt" FROM "agent_steps"
     WHERE "sessionId"=$1 AND "turnId"=$2 AND ("taskId" IS NULL OR "taskId"=$3) ORDER BY "ordinal","attempt"`, [sessionId, turnId, rootTaskId])
@@ -145,7 +149,9 @@ async function readParkedAccounting(client: PoolClient, payload: Payload) {
 export async function claimParkedSettledFillResume(client: PoolClient, scope: Scope, payload: Payload) {
   if (scope.status !== "parked" || scope.leaseVersion >= 2_147_483_647 || scope.revision > 2_147_483_645
     || !await hasExactResolvedWait(client, scope, payload)) return null
-  const accounting = await readParkedAccounting(client, payload)
+  const accounting = await readSettledApprovedFillAccounting(client, {
+    userId: payload.userId, sessionId: payload.sessionId, fillTurnId: payload.fillTurnId, rootTaskId: payload.rootTaskId,
+  })
   if (!accounting) return null
   if (scope.rootStatus === "waiting") {
     const dependency = await readSettledApprovedFillDependencyPark(client, payload, scope.rootResult)
