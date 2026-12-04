@@ -23,7 +23,7 @@ export type ApprovedFillSettledTerminalProof = Readonly<{
   queuedEventId: string; executionId: string; startedEventId: string; settledEventId: string; terminalEventId: string
   terminalState: "completed"; attemptsMade: number; attempts: number; submittedResponsePresent: true
 }>
-type Input = Readonly<{ lease: TurnLease; rootTaskId: string; applicationTaskId: string; approvalId: string; approvals: ApprovalInspector }>
+type Input = Readonly<{ lease: TurnLease; rootTaskId: string; applicationTaskId: string; approvalId: string; approvals: ApprovalInspector; onTerminalObservation?: (event: Readonly<Row>) => void }>
 const HEX = /^[a-f0-9]{64}$/
 const EVENT_TYPES = ["submission_queued", "submission_execution_started", "submission_execution_settled", "submission_terminal_observed", "reviewed_application_fill_browser_started"]
 export const parkedSettledFillProof = Symbol("parkedSettledFillProof")
@@ -87,9 +87,9 @@ export async function readApprovedFillSettledTerminalProof(
   if (!material || material.artifactHash !== attempt.artifactHash || material.artifactHash !== approval.scope.resourceHash) return null
   const outbox = await readPublishedOutbox(client, scope, identity, approvalId)
   if (!outbox || !matchesEventTimeline(events, outbox, scope.checkedAt)) return null
-  const start = events.started.data as Row
-  const terminal = events.terminal.data as Row
-  const sourceProof = events.browser.proof
+  const start = events.started.data as Row, terminal = events.terminal.data as Row, sourceProof = events.browser.proof
+  input.onTerminalObservation?.({ id: events.terminal.id, taskId: applicationTaskId, type: "submission_terminal_observed",
+    actor: events.terminal.actor, body: events.terminal.body, data: { ...terminal }, createdAt: new Date(events.terminal.createdAt.getTime()) })
   return Object.freeze({
     schemaVersion: "agent-harness.v2.approved-fill-settled-terminal-proof.v1",
     userId: lease.userId, sessionId: lease.sessionId, fillTurnId: lease.turnId, rootTaskId, applicationTaskId, jobId: identity.jobId,

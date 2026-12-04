@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import type { PoolClient } from "pg"
+import { reviewedFillAccountingTerminalEventDigest } from "@jobcopilot/shared/reviewed-fill-accounting-signature"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const mocks = vi.hoisted(() => ({
@@ -137,12 +138,37 @@ function fixture(options: { events?: Record<string, unknown>[]; approval?: Retur
   mocks.selection.mockResolvedValue({ kind: "selected", sourceTurnId: "source-turn" })
   mocks.material.mockImplementation(async () => { order.push("historical-material"); return { artifactHash: hashes.resource } })
   return { client, calls, order, eventQueries, approvals,
-    read: (parked?: typeof parkedSettledFillProof) => readApprovedFillSettledTerminalProof(client, { lease, ...ids, approvals }, parked) }
+    read: (parked?: typeof parkedSettledFillProof, onTerminalObservation?: (event: Readonly<Record<string, unknown>>) => void) =>
+      readApprovedFillSettledTerminalProof(client, { lease, ...ids, approvals, onTerminalObservation }, parked) }
 }
 
 beforeEach(() => { vi.clearAllMocks() })
 
 describe("approved Fill settled terminal proof", () => {
+  it("reports only the validated first terminal observation without altering the proof", async () => {
+    const observed = vi.fn((_event: Readonly<Record<string, unknown>>) => {}), test = fixture(), before = await test.read(), proof = await test.read(undefined, observed)
+    const terminal = events().find(row => row.type === "submission_terminal_observed")!
+    const digest = reviewedFillAccountingTerminalEventDigest({ ...terminal, taskId: applicationTaskId })
+    expect(digest).toMatch(/^[a-f0-9]{64}$/)
+    expect(proof).toEqual(before)
+    expect(observed).toHaveBeenCalledOnce()
+    expect(observed).toHaveBeenCalledWith({ ...terminal, taskId: applicationTaskId })
+    expect(reviewedFillAccountingTerminalEventDigest(observed.mock.calls[0]?.[0])).toBe(digest)
+    expect(Object.keys(proof ?? {})).not.toContain("terminalEventDigest")
+    const isolated = await fixture().read(undefined, event => {
+      Object.assign(event.data as Record<string, unknown>, { attemptsMade: 9 })
+      const observedAt = event.createdAt as Date
+      observedAt.setTime(0)
+    })
+    expect(isolated).toEqual(before)
+  })
+  it("does not report invalid or incomplete proof and propagates an observer failure", async () => {
+    const observed = vi.fn(), wrong = events().map(row => row.type === "submission_terminal_observed" ? { ...row, actor: "user" } : row)
+    expect(await fixture({ events: wrong }).read(undefined, observed)).toBeNull()
+    expect(await fixture({ outbox: { ...outbox(), publishedAt: null } }).read(undefined, observed)).toBeNull()
+    expect(observed).not.toHaveBeenCalled()
+    await expect(fixture().read(undefined, () => { throw new Error("observer failed") })).rejects.toThrow("observer failed")
+  })
   it("uses the idle waiting root only with the private nomination reader and keeps the final read strict", async () => {
     const root = { status: "waiting_for_user", leaseOwner: null, leaseExpiresAt: null }
     const test = fixture({ root, turn: { sessionStatus: "completed" } })

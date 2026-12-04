@@ -12,6 +12,7 @@ import { nativeSemanticSchemaConflict, readNativeSemanticRejectionsWithClient } 
 import { commitTurnNoProgress } from "./turn-engine-no-progress-terminalization.js"
 import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
 import { updateItemWithJobSourceProofWithClient } from "../tools/job-source-proof-repo.js"
+import { retainActiveReviewedFillStepOriginWithClient, type LockedReviewedFillTurn } from "./active-reviewed-fill-step-origin.js"
 function json(value: RepositoryJsonValue): string { return JSON.stringify(value) }
 function sameJson(left: unknown, right: unknown): boolean { return JSON.stringify(toRepositoryJson(left)) === JSON.stringify(toRepositoryJson(right)) }
 function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: number, sessionParameter: number, allowWaiting = false): { sql: string; values: unknown[] } {
@@ -23,8 +24,9 @@ function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: nu
   }
 }
 export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: TurnEngineTerminalGuard,
-  options: { readonly enableJobSourceProofWrites?: boolean } = {}): TurnEngineStore {
+  options: { readonly enableJobSourceProofWrites?: boolean; readonly enableActiveReviewedFillStepOrigins?: boolean } = {}): TurnEngineStore {
   const enableJobSourceProofWrites = options.enableJobSourceProofWrites ?? process.env.AGENT_SCOUT_JOB_SOURCE_PROOF_WRITES_ENABLED === "true"
+  const enableActiveReviewedFillStepOrigins = options.enableActiveReviewedFillStepOrigins === true
   return attachTurnQuestionStore({
     async resolveNativeSemanticProgressMode(input) {
       try { return await tenantTransaction(pool, input.owner.userId, client => resolveNativeSemanticProgressModeWithClient(client, input)) }
@@ -42,15 +44,20 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
       const actualAttempt = input.owner.kind === "task" ? input.owner.attemptCount : 1
       if (input.attempt !== actualAttempt) throw conflict(`step ${input.stepId} attempt`)
       const client = await pool.connect(); let committed = false
+      const disposition: { value: "rollback" | "release" | "discard" } = { value: "rollback" }
       try {
         await client.query("BEGIN")
         await client.query("SELECT set_config($1, $2, true)", ["app.user_id", input.owner.userId])
         if (!await lockOpenSession(client, input.owner)) throw conflict(`step ${input.stepId}`)
         const fence = ownerFenceSql(input.owner, 1)
+        const readFillOrigin = enableActiveReviewedFillStepOrigins && input.owner.kind === "turn"
+        const turnFields = `turn."id",turn."sessionId",turn."userId",turn."source",turn."executionMode",turn."input",turn."rootTaskId",
+          turn."status",turn."completedAt",turn."error",turn."revision",turn."leaseOwnerId",turn."leaseVersion",turn."leaseStartedAt",turn."leaseExpiresAt"`
         const owned = input.owner.kind === "turn"
-          ? await client.query<Row>(`SELECT turn."id" FROM "agent_turns" AS turn ${fence.joins} WHERE turn."id" = $5 AND turn."sessionId" = $6 AND ${fence.where} FOR UPDATE`, [...fence.values, input.owner.turnId, input.owner.sessionId])
+          ? await client.query<Row>(`SELECT ${readFillOrigin ? turnFields : 'turn."id"'} FROM "agent_turns" AS turn ${fence.joins} WHERE turn."id" = $5 AND turn."sessionId" = $6 AND ${fence.where} FOR UPDATE`, [...fence.values, input.owner.turnId, input.owner.sessionId])
           : await client.query<Row>(`SELECT turn."id" FROM "agent_turns" AS turn ${fence.joins} WHERE turn."id" = $3 AND turn."sessionId" = $2 AND ${fence.where} FOR UPDATE`, fence.values as unknown[])
         if (!owned.rows[0]) throw conflict(`step ${input.stepId}`)
+        const lockedTurn = readFillOrigin ? owned.rows[0] as LockedReviewedFillTurn : null
         await assertSessionWorkAdmission(client, input.owner)
         const existing = await client.query<Row>(`SELECT "id", "ordinal", "taskId", "attempt", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot"
           FROM "agent_steps" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 FOR UPDATE`, [input.stepId, input.owner.sessionId, input.owner.turnId])
@@ -58,7 +65,11 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
           const row = existing.rows[0]
           if (row.taskId !== input.owner.taskId || Number(row.attempt) !== input.attempt || String(row.inputThroughSequence) !== input.inputThroughSequence.toString()
             || !sameJson(row.consumedInputIds, input.consumedInputIds) || !sameJson(row.modelProfileSnapshot, input.modelProfileSnapshot)) throw conflict(`step ${input.stepId} identity`)
-          await client.query("COMMIT"); committed = true
+          const origin = lockedTurn && input.owner.kind === "turn" ? await retainActiveReviewedFillStepOriginWithClient({
+            client, owner: input.owner, turn: lockedTurn, stepId: input.stepId, stepOrdinal: Number(row.ordinal),
+            stepAttempt: input.attempt, inputThroughSequence: input.inputThroughSequence, mode: "replay",
+          }) : null
+          await commitStepStart(client, origin !== null, next => { disposition.value = next }); committed = true
           return { id: String(row.id), ordinal: Number(row.ordinal) }
         }
         await enforceRootStepAndUsageBudgets(client, input.owner)
@@ -68,10 +79,14 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
           ("id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot", "startedAt")
           VALUES ($1, $2, $3, $4, $5, $6, 'streaming', $7, $8::jsonb, $9::jsonb, $10) RETURNING "id"`, [input.stepId, input.owner.sessionId, input.owner.turnId, input.owner.taskId, ordinal, input.attempt, input.inputThroughSequence.toString(), json([...input.consumedInputIds]), json(input.modelProfileSnapshot), input.now])
         if (!result.rows[0]) throw conflict(`step ${input.stepId}`)
-        await client.query("COMMIT"); committed = true
+        const origin = lockedTurn && input.owner.kind === "turn" ? await retainActiveReviewedFillStepOriginWithClient({
+          client, owner: input.owner, turn: lockedTurn, stepId: input.stepId, stepOrdinal: ordinal,
+          stepAttempt: input.attempt, inputThroughSequence: input.inputThroughSequence, mode: "created",
+        }) : null
+        await commitStepStart(client, origin !== null, next => { disposition.value = next }); committed = true
         return { id: result.rows[0].id, ordinal }
-      } catch (error: unknown) { if (!committed) await client.query("ROLLBACK").catch(() => undefined); throw error }
-      finally { client.release() }
+      } catch (error: unknown) { if (!committed && disposition.value === "rollback") await client.query("ROLLBACK").catch(() => undefined); throw error }
+      finally { if (disposition.value === "discard") client.release(true); else client.release() }
     },
     async updateStep(input): Promise<void> {
       return tenantTransaction(pool, input.owner.userId, async client => {
@@ -201,4 +216,14 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
       })
     },
   }, pool)
+}
+
+async function commitStepStart(client: QueryClient, guardedOrigin: boolean,
+  setDisposition: (value: "rollback" | "release" | "discard") => void): Promise<void> {
+  if (guardedOrigin) setDisposition("discard")
+  const result = await client.query("COMMIT")
+  if (guardedOrigin) {
+    if (result.command === "COMMIT" || result.command === "ROLLBACK") setDisposition("release")
+    if (result.command !== "COMMIT") throw conflict("reviewed fill Step origin commit")
+  }
 }

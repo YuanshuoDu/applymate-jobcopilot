@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto"
+import { createHash, createPublicKey, generateKeyPairSync, randomUUID } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { createRequire } from "node:module"
 import { spawn, type ChildProcess } from "node:child_process"
@@ -17,6 +17,7 @@ import { APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_TOPIC, applicationFillTerminalOn
   bindReviewedApplicationSubmissionMaterial, canonicalJson, hashApplicationSubmissionMaterial, hashReviewedApplicationMaterialProof, isApplicationSubmissionManifest,
   matchesApplyTaskSubmitPayload, parseApplicationFillTerminalOnlyReceiptRow, parseReviewedApplicationFillBrowserStartEvent,
   REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, type ApplyTaskSubmitIdentity } from "@jobcopilot/shared"
+import { REVIEWED_FILL_ACCOUNTING_SIGNATURE_TOPIC, verifyReviewedFillAccountingSignature } from "@jobcopilot/shared/reviewed-fill-accounting-signature"
 import { SignJWT } from "jose"
 import { NextRequest } from "next/server"
 import { afterAll, beforeAll, describe, expect, it, onTestFailed, vi } from "vitest"
@@ -515,8 +516,39 @@ function parkedSettledWakeProcessingDiagnostic(lines: readonly string[] | undefi
     ?? { category: "invalid", family: "none", handling: "invalid", phase: "unclassified" }
 }
 
-function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker"
+type FixtureAccountingRole = Readonly<{ identity: "fixture_postgres" | "other"; superuser: boolean; bypassRls: boolean;
+  eventSelect: boolean; outboxSelect: boolean; outboxInsert: boolean; outboxLock: boolean; eventRls: boolean; outboxRls: boolean }>
+type FixtureAccountingPublicKey = Readonly<{ type: "reviewed-active-accounting-public-key"; keyId: string; publicKey: string; role: FixtureAccountingRole }>
+const accountingPublicKeys = new WeakMap<Child, { count: number; key: FixtureAccountingPublicKey | null }>()
+function parseFixtureAccountingPublicKey(value: unknown): FixtureAccountingPublicKey | null {
+  const row = jsonRecord(value)
+  if (!row || Object.keys(row).sort().join(",") !== "keyId,publicKey,role,type" || row.type !== "reviewed-active-accounting-public-key"
+    || typeof row.keyId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(row.keyId)
+    || typeof row.publicKey !== "string" || row.publicKey.length > 2048 || !/^-----BEGIN PUBLIC KEY-----\r?\n/.test(row.publicKey)) return null
+  const role = jsonRecord(row.role), fields = ["superuser", "bypassRls", "eventSelect", "outboxSelect", "outboxInsert", "outboxLock", "eventRls", "outboxRls"] as const
+  if (!role || Object.keys(role).sort().join(",") !== [...fields, "identity"].sort().join(",")
+    || (role.identity !== "fixture_postgres" && role.identity !== "other") || !fields.every(field => typeof role[field] === "boolean")) return null
+  try {
+    const key = createPublicKey(row.publicKey)
+    return key.type === "public" && key.asymmetricKeyType === "ed25519"
+      ? { type: "reviewed-active-accounting-public-key", keyId: row.keyId, publicKey: row.publicKey, role: role as FixtureAccountingRole } : null
+  } catch { return null }
+}
+async function fixtureAccountingPublicKey(child: Child): Promise<FixtureAccountingPublicKey> {
+  const until = Date.now() + 30_000
+  while (Date.now() < until) {
+    const state = accountingPublicKeys.get(child)
+    if (!state || state.count > 1 || (state.count === 1 && !state.key)) throw new Error("reviewed_accounting_public_key_invalid")
+    if (state.key) return state.key
+    if (exited(child)) throw new Error("reviewed_accounting_public_key_unavailable")
+    await delay(20)
+  }
+  throw new Error("reviewed_accounting_public_key_timeout")
+}
+
+function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-submit-step-origin-worker" | "reviewed-pre-intent-worker"
   | "workbench-submit-recovery-publisher" | "parked-settled-fill-worker" | "reviewed-multipart-original-worker"
+  | "reviewed-active-recovery-worker"
   | "reviewed-terminal-only-pre-intent-worker" | "reviewed-terminal-only-claim-worker" | "reviewed-terminal-only-claim-crash-worker",
   reviewedWitness: "pre-intent" | PreIntentRestartWitness | "post-intent" | "submit-recovery" | "parked-settled" = "pre-intent",
   recoveryPublisher?: { ownerId: string; pgUrl: string },
@@ -560,14 +592,19 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       ...(mode !== "site" ? {
         APPLICATION_TASK_FULL_LOOP_USER_ID: reviewedWitness === "parked-settled" || mode === "parked-settled-fill-worker" ? parkedSettledCandidate.userId
           : reviewedWitness === "submit-recovery" ? submitRecoveryCandidate.userId
-          : mode === "reviewed-submit-worker" || mode === "reviewed-multipart-original-worker" ? multipartCandidate.userId
+          : mode === "reviewed-submit-worker" || mode === "reviewed-submit-step-origin-worker" || mode === "reviewed-multipart-original-worker" || mode === "reviewed-active-recovery-worker" ? multipartCandidate.userId
           : terminalOnlyWorker ? (restartCandidate ?? preIntentCandidate).userId
           : mode === "reviewed-pre-intent-worker"
             ? (reviewedWitness === "post-intent" ? postIntentCandidate : restartCandidate ?? preIntentCandidate).userId : ids.user,
       } : {}),
     },
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: mode === "reviewed-active-recovery-worker" ? ["pipe", "pipe", "pipe", "ipc"] : ["pipe", "pipe", "pipe"],
   }) as Child
+  if (mode === "reviewed-active-recovery-worker") {
+    const state = { count: 0, key: null as FixtureAccountingPublicKey | null }
+    accountingPublicKeys.set(child, state)
+    child.on("message", value => { state.count++; state.key = state.count === 1 ? parseFixtureAccountingPublicKey(value) : null })
+  }
   Object.defineProperties(child, { lines: { value: [] }, errors: { value: [] }, runtimeObservationLines: { value: [] } })
   for (const [stream, target] of [[child.stdout, child.lines], [child.stderr, child.errors]] as const) {
     let pending = ""
@@ -2971,6 +3008,210 @@ type PostIntentParkedScope = Readonly<{ userId: string; sessionId: string; fillT
 type PostIntentWakePayload = Readonly<{ eventId: string; sessionId: string; turnId: string; itemId: string; waitKind: string
   waitId: string; toolCallId: string | null; status: string; nextTurnRevision: number }>
 type PostIntentPgClient = Readonly<{ query: (sql: string, values?: readonly unknown[]) => Promise<{ rows: Record<string, unknown>[] }>; release: () => void }>
+type ActiveStepOriginScope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string; stepId: string }>
+type ActiveStepOriginRecord = Readonly<{ outboxId: string; idempotencyKey: string; origin: Readonly<{
+  userId: string; sessionId: string; turnId: string; rootTaskId: string; stepId: string
+  turnOwnerId: string; turnLeaseVersion: number; turnLeaseStartedAt: string; turnLeaseExpiresAt: string; turnRevision: number
+  rootAttemptCount: number; rootLeaseOwnerId: string; rootLeaseExpiresAt: string
+  stepOrdinal: number; stepAttempt: number; inputThroughSequence: string; recordedAt: string
+}> }>
+type ActiveStepOriginExpected = ActiveStepOriginScope & Readonly<{
+  ownerId: string; leaseVersion: number; leaseStartedAt: Date; turnRevision: number; turnLeaseExpiresAt: Date
+  rootAttemptCount: number; rootLeaseExpiresAt: Date; stepOrdinal: number; stepAttempt: number; inputThroughSequence: bigint
+}>
+const ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING = "active_reviewed_fill_accounting_pending"
+const ACTIVE_PENDING_ACCOUNTING_TOPIC = "agent.reviewed-fill.interrupted-accounting-pending.v1"
+const ACTIVE_PENDING_ACCOUNTING_SCHEMA = "agent-harness.v2.active-reviewed-fill-interrupted-accounting-pending.v1"
+const ACTIVE_PENDING_ACCOUNTING_KEYS = ["schemaVersion", "userId", "sessionId", "turnId", "rootTaskId", "sourceTurnId",
+  "applicationTaskId", "jobId", "workerTaskId", "approvalId", "constraintHash", "reservationId", "artifactHash", "executionId",
+  "submitOutboxId", "startEventId", "settledEventId", "terminalEventId", "settledProofHash", "reclaimOutboxId", "reclaimIdempotencyKey",
+  "dispatchId", "dispatchKey", "dispatchGeneration", "claimOwnerId", "claimLeaseVersion", "claimLeaseStartedAt", "claimLeaseExpiresAt",
+  "stepOriginOutboxId", "stepOriginIdempotencyKey", "stepId", "stepOrdinal", "stepAttempt", "inputThroughSequence",
+  "originTurnLeaseVersion", "originTurnLeaseStartedAt", "originTurnLeaseExpiresAt", "originTurnRevision", "originRootAttemptCount",
+  "originRootLeaseOwnerId", "originRootLeaseExpiresAt", "originRecordedAt", "accountingStatus", "errorCode", "recordedAt"].sort()
+
+function matchesActivePendingAccountingCoordinates(value: unknown, expected: Readonly<{
+  sessionId: string; turnId: string; generation: number; payload: Record<string, unknown>; reclaimedAt: number; observedAt: number
+}>): boolean {
+  const row = jsonRecord(value), payload = jsonRecord(row?.payload)
+  if (!row || !payload || Object.keys(payload).sort().join("\0") !== ACTIVE_PENDING_ACCOUNTING_KEYS.join("\0")
+    || !Object.entries(expected.payload).every(([key, item]) => Object.hasOwn(payload, key) && isDeepStrictEqual(payload[key], item))
+    || payload.schemaVersion !== ACTIVE_PENDING_ACCOUNTING_SCHEMA
+    || payload.sessionId !== expected.sessionId || payload.turnId !== expected.turnId || payload.dispatchGeneration !== expected.generation
+    || payload.accountingStatus !== "pending" || payload.errorCode !== ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING
+    || typeof payload.settledProofHash !== "string" || !/^[a-f0-9]{64}$/.test(payload.settledProofHash)) return false
+  const key = `active-reviewed-fill-interrupted-accounting-pending:v1:${expected.turnId}:${expected.generation}`
+  if (row.id !== `agent-active-reviewed-fill-interrupted-accounting-pending-${createHash("sha256").update(key).digest("hex")}`
+    || row.topic !== ACTIVE_PENDING_ACCOUNTING_TOPIC || row.aggregateId !== expected.sessionId || row.idempotencyKey !== key
+    || row.publishedAt !== null || row.attemptCount !== 0 || row.lastError !== null) return false
+  const times = [payload.claimLeaseStartedAt, payload.claimLeaseExpiresAt, payload.recordedAt]
+  if (!times.every(value => typeof value === "string" && Number.isFinite(Date.parse(value))
+    && new Date(value).toISOString() === value)) return false
+  const [started, expires, recorded] = times.map(value => Date.parse(value as string))
+  return Number.isFinite(expected.reclaimedAt) && Number.isFinite(expected.observedAt)
+    && started! >= expected.reclaimedAt && started! <= recorded! && recorded! < expires!
+    && recorded! <= expected.observedAt
+}
+
+function matchesActiveInterruptedEvent(value: unknown, turnId: string, rootTaskId: string, sequence: bigint | null,
+  stepEventId: string): boolean {
+  const event = jsonRecord(value)
+  return !!event && event.type === "turn.interrupted" && event.actor === "orchestrator"
+    && event.turnId === turnId && event.taskId === rootTaskId && event.itemId === null
+    && event.correlationId === turnId && event.causationId === stepEventId && event.idempotencyKey === `turn:${turnId}:event:turn-interrupted`
+    && typeof event.sequence === "bigint" && event.sequence === sequence
+    && isDeepStrictEqual(event.payload, { turnId, taskId: rootTaskId, errorCode: ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING })
+}
+
+function matchesActiveInterruptedStepEvent(value: unknown, input: Readonly<{
+  sessionId: string; turnId: string; rootTaskId: string; stepId: string; modelStartId: string; modelStartSequence: bigint; terminalSequence: bigint
+}>): boolean {
+  const event = jsonRecord(value)
+  return !!event && typeof event.id === "string" && event.id.length > 0 && event.type === "step.completed"
+    && event.actor === "orchestrator" && event.sessionId === input.sessionId && event.turnId === input.turnId
+    && event.taskId === input.rootTaskId && event.itemId === null && event.correlationId === input.stepId
+    && event.causationId === input.modelStartId && event.idempotencyKey === `turn:${input.turnId}:event:step-interrupted:${input.stepId}`
+    && typeof event.sequence === "bigint" && event.sequence > input.modelStartSequence && event.sequence < input.terminalSequence
+    && isDeepStrictEqual(event.payload, { stepId: input.stepId, status: "interrupted",
+      errorCode: ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING, taskId: input.rootTaskId })
+}
+
+function matchesActiveStepOrigin(record: ActiveStepOriginRecord | null, expected: ActiveStepOriginExpected): boolean {
+  if (!record) return false
+  const origin = record.origin, recordedAt = Date.parse(origin.recordedAt), originExpiry = Date.parse(origin.turnLeaseExpiresAt)
+  return origin.userId === expected.userId && origin.sessionId === expected.sessionId && origin.turnId === expected.turnId
+    && origin.rootTaskId === expected.rootTaskId && origin.stepId === expected.stepId
+    && origin.turnOwnerId === expected.ownerId && origin.rootLeaseOwnerId === expected.ownerId
+    && origin.turnLeaseVersion === expected.leaseVersion && origin.turnRevision === expected.turnRevision
+    && origin.turnLeaseStartedAt === expected.leaseStartedAt.toISOString()
+    && origin.rootAttemptCount === expected.rootAttemptCount && origin.rootLeaseExpiresAt === origin.turnLeaseExpiresAt
+    && Number.isFinite(recordedAt) && Number.isFinite(originExpiry)
+    && recordedAt >= expected.leaseStartedAt.getTime() && recordedAt < originExpiry
+    && originExpiry <= expected.turnLeaseExpiresAt.getTime() && originExpiry <= expected.rootLeaseExpiresAt.getTime()
+    && origin.stepOrdinal === expected.stepOrdinal && origin.stepAttempt === expected.stepAttempt
+    && origin.inputThroughSequence === expected.inputThroughSequence.toString()
+}
+
+async function readActiveStepOrigin(scope: ActiveStepOriginScope): Promise<ActiveStepOriginRecord | null> {
+  if (!databaseUrl) throw new Error("reviewed_multipart_active_origin_read_unavailable")
+  const Pool = (workerRequire("pg") as { Pool: new (options: { connectionString: string; max: number; connectionTimeoutMillis: number }) => {
+    connect(): Promise<PostIntentPgClient>; end(): Promise<void>
+  } }).Pool
+  const pool = new Pool({ connectionString: databaseUrl, max: 1, connectionTimeoutMillis: 2_000 })
+  let client: PostIntentPgClient | undefined
+  try {
+    const reader = await vi.importActual<{ readActiveReviewedFillStepOriginWithClient:
+      (client: PostIntentPgClient, scope: ActiveStepOriginScope) => Promise<ActiveStepOriginRecord | null> }>(
+      resolve(workerCwd, "src/runtime/turns/active-reviewed-fill-step-origin.ts"))
+    client = await pool.connect()
+    await client.query("BEGIN READ ONLY")
+    await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
+    const record = await reader.readActiveReviewedFillStepOriginWithClient(client, scope)
+    await client.query("COMMIT")
+    return record
+  } catch {
+    await client?.query("ROLLBACK").catch(() => undefined)
+    throw new Error("reviewed_multipart_active_origin_read_unavailable")
+  } finally { client?.release(); await pool.end().catch(() => undefined) }
+}
+
+describe("active reviewed Fill Step origin readback", () => {
+  it("accepts only one closed Ed25519 public-key message from the fixture", () => {
+    const publicKey = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString()
+    const role = { identity: "fixture_postgres", superuser: true, bypassRls: true, eventSelect: true, outboxSelect: true,
+      outboxInsert: true, outboxLock: true, eventRls: true, outboxRls: true }
+    const message = { type: "reviewed-active-accounting-public-key", keyId: "fixture-key", publicKey, role }
+    expect(isDeepStrictEqual(parseFixtureAccountingPublicKey(message), message)).toBe(true)
+    expect(parseFixtureAccountingPublicKey({ ...message, extra: true })).toBeNull()
+    expect(parseFixtureAccountingPublicKey({ ...message, keyId: "bad key" })).toBeNull()
+    expect(parseFixtureAccountingPublicKey({ ...message, publicKey: "invalid" })).toBeNull()
+    expect(parseFixtureAccountingPublicKey({ ...message, role: { ...role, identity: "private-name" } })).toBeNull()
+    expect(parseFixtureAccountingPublicKey({ ...message, role: { ...role, outboxLock: "true" } })).toBeNull()
+    expect(parseFixtureAccountingPublicKey({ ...message, role: { ...role, extra: true } })).toBeNull()
+    expect(parseFixtureAccountingPublicKey({ ...message, role: null })).toBeNull()
+    const wrongType = generateKeyPairSync("x25519").publicKey.export({ type: "spki", format: "pem" }).toString()
+    expect(parseFixtureAccountingPublicKey({ ...message, publicKey: wrongType })).toBeNull()
+  })
+  it("checks pending receipt coordinates and the claim window against the terminal observation", () => {
+    const turnId = "turn", sessionId = "session", generation = 3
+    const key = `active-reviewed-fill-interrupted-accounting-pending:v1:${turnId}:${generation}`
+    const payload: Record<string, unknown> = Object.fromEntries(ACTIVE_PENDING_ACCOUNTING_KEYS.map(field => [field, "fixture"]))
+    Object.assign(payload, { schemaVersion: ACTIVE_PENDING_ACCOUNTING_SCHEMA, sessionId, turnId, dispatchGeneration: generation,
+      settledProofHash: "a".repeat(64), accountingStatus: "pending", errorCode: ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING,
+      claimLeaseStartedAt: "2026-01-01T10:00:00.000Z", claimLeaseExpiresAt: "2026-01-01T10:01:00.000Z",
+      recordedAt: "2026-01-01T10:00:02.000Z" })
+    const row = { id: `agent-active-reviewed-fill-interrupted-accounting-pending-${createHash("sha256").update(key).digest("hex")}`,
+      topic: ACTIVE_PENDING_ACCOUNTING_TOPIC, aggregateId: sessionId, idempotencyKey: key, payload,
+      publishedAt: null, attemptCount: 0, lastError: null }
+    const coordinates = { sessionId, turnId, generation, payload: { sessionId, turnId, dispatchGeneration: generation },
+      reclaimedAt: Date.parse("2026-01-01T09:59:59.000Z"), observedAt: Date.parse("2026-01-01T10:00:03.000Z") }
+    expect(matchesActivePendingAccountingCoordinates(row, coordinates)).toBe(true)
+    expect(matchesActivePendingAccountingCoordinates({ ...row, payload: { ...payload, dispatchGeneration: 4 } }, coordinates)).toBe(false)
+    expect(matchesActivePendingAccountingCoordinates({ ...row, payload: { ...payload, settledProofHash: "invalid" } }, coordinates)).toBe(false)
+    expect(matchesActivePendingAccountingCoordinates({ ...row, aggregateId: "foreign" }, coordinates)).toBe(false)
+    expect(matchesActivePendingAccountingCoordinates({ ...row, payload: { ...payload, extra: true } }, coordinates)).toBe(false)
+    expect(matchesActivePendingAccountingCoordinates({ ...row, publishedAt: new Date() }, coordinates)).toBe(false)
+    expect(matchesActivePendingAccountingCoordinates(row, { ...coordinates, reclaimedAt: Date.parse("2026-01-01T10:00:01.000Z") })).toBe(false)
+    expect(matchesActivePendingAccountingCoordinates(row, { ...coordinates, observedAt: Date.parse("2026-01-01T10:00:01.000Z") })).toBe(false)
+    expect(matchesActivePendingAccountingCoordinates(row, { ...coordinates, observedAt: Date.parse("2026-01-01T10:02:00.000Z") })).toBe(true)
+  })
+  it("accepts only the standard accounting-pending interruption on the original Root", () => {
+    const event = { type: "turn.interrupted", actor: "orchestrator", turnId: "turn", taskId: "root", itemId: null, causationId: "step-event",
+      correlationId: "turn", idempotencyKey: "turn:turn:event:turn-interrupted", sequence: BigInt(12),
+      payload: { turnId: "turn", taskId: "root", errorCode: ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING } }
+    expect(matchesActiveInterruptedEvent(event, "turn", "root", BigInt(12), "step-event")).toBe(true)
+    expect(matchesActiveInterruptedEvent({ ...event, actor: "user" }, "turn", "root", BigInt(12), "step-event")).toBe(false)
+    expect(matchesActiveInterruptedEvent({ ...event, taskId: "other" }, "turn", "root", BigInt(12), "step-event")).toBe(false)
+    expect(matchesActiveInterruptedEvent({ ...event, payload: { ...event.payload, extra: true } }, "turn", "root", BigInt(12), "step-event")).toBe(false)
+    expect(matchesActiveInterruptedEvent(event, "turn", "root", BigInt(13), "step-event")).toBe(false)
+    expect(matchesActiveInterruptedEvent(event, "turn", "root", BigInt(12), "other-event")).toBe(false)
+  })
+  it("binds the interrupted Step closure to its own model start and terminal event", () => {
+    const scope = { sessionId: "session", turnId: "turn", rootTaskId: "root", stepId: "step", modelStartId: "start",
+      modelStartSequence: BigInt(2), terminalSequence: BigInt(4) }
+    const event = { id: "closed", type: "step.completed", actor: "orchestrator", sessionId: scope.sessionId, turnId: scope.turnId,
+      taskId: scope.rootTaskId, itemId: null, correlationId: scope.stepId, causationId: scope.modelStartId,
+      idempotencyKey: `turn:${scope.turnId}:event:step-interrupted:${scope.stepId}`, sequence: BigInt(3),
+      payload: { stepId: scope.stepId, status: "interrupted", errorCode: ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING, taskId: scope.rootTaskId } }
+    expect(matchesActiveInterruptedStepEvent(event, scope)).toBe(true)
+    expect(matchesActiveInterruptedStepEvent({ ...event, causationId: "other" }, scope)).toBe(false)
+    expect(matchesActiveInterruptedStepEvent({ ...event, idempotencyKey: "other" }, scope)).toBe(false)
+    expect(matchesActiveInterruptedStepEvent({ ...event, sequence: BigInt(4) }, scope)).toBe(false)
+    expect(matchesActiveInterruptedStepEvent({ ...event, payload: { ...event.payload, extra: true } }, scope)).toBe(false)
+  })
+  it("uses the closed Worker reader and compares the live Step, lease generation and time window", async () => {
+    const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root", stepId: "step" }
+    const identity = `active-reviewed-fill-step-origin:v1:${createHash("sha256").update(`${scope.turnId}\0${scope.stepId}`).digest("hex")}`
+    const outboxId = `agent-reviewed-fill-step-origin-${createHash("sha256").update(identity).digest("hex")}`
+    const start = new Date("2026-01-01T10:00:00.000Z"), expiry = new Date("2026-01-01T10:01:00.000Z")
+    const origin = { schemaVersion: "agent-harness.v2.active-reviewed-fill-step-origin.v1", ...scope,
+      turnOwnerId: "worker", rootLeaseOwnerId: "worker", turnLeaseVersion: 4, turnRevision: 7,
+      turnLeaseStartedAt: start.toISOString(), turnLeaseExpiresAt: expiry.toISOString(), rootLeaseExpiresAt: expiry.toISOString(),
+      rootAttemptCount: 1, stepOrdinal: 5, stepAttempt: 1, inputThroughSequence: "9007199254740993", recordedAt: "2026-01-01T10:00:01.000Z" }
+    const row = { id: outboxId, topic: "agent.reviewed-fill.active-step-origin.v1", aggregateId: scope.sessionId,
+      idempotencyKey: identity, payload: origin, publishedAt: null, attemptCount: 0, lastError: null }
+    const expected: ActiveStepOriginExpected = { ...scope, ownerId: "worker", leaseVersion: 4, leaseStartedAt: start,
+      turnRevision: 7, turnLeaseExpiresAt: new Date(expiry.getTime() + 10_000), rootAttemptCount: 1,
+      rootLeaseExpiresAt: new Date(expiry.getTime() + 10_000), stepOrdinal: 5, stepAttempt: 1, inputThroughSequence: BigInt("9007199254740993") }
+    const reader = await vi.importActual<{ readActiveReviewedFillStepOriginWithClient:
+      (client: PostIntentPgClient, requested: ActiveStepOriginScope) => Promise<ActiveStepOriginRecord | null> }>(
+      resolve(workerCwd, "src/runtime/turns/active-reviewed-fill-step-origin.ts"))
+    const query = vi.fn(async (): Promise<{ rows: Record<string, unknown>[] }> => ({ rows: [row] }))
+    const client: PostIntentPgClient = { query, release: () => undefined }
+    const stored = await reader.readActiveReviewedFillStepOriginWithClient(client, scope)
+    expect(matchesActiveStepOrigin(stored, expected)).toBe(true)
+    expect(matchesActiveStepOrigin(stored, { ...expected, stepOrdinal: 6 })).toBe(false)
+    expect(matchesActiveStepOrigin(stored, { ...expected, leaseVersion: 5 })).toBe(false)
+    expect(matchesActiveStepOrigin(stored, { ...expected, turnRevision: 8 })).toBe(false)
+    expect(matchesActiveStepOrigin(stored, { ...expected, inputThroughSequence: BigInt(2) })).toBe(false)
+    expect(matchesActiveStepOrigin(stored, { ...expected, turnLeaseExpiresAt: new Date(start.getTime() + 2_000) })).toBe(false)
+    expect(await reader.readActiveReviewedFillStepOriginWithClient(client, { ...scope, userId: "foreign-owner" })).toBeNull()
+    query.mockResolvedValueOnce({ rows: [row, row] })
+    expect(await reader.readActiveReviewedFillStepOriginWithClient(client, scope)).toBeNull()
+    query.mockResolvedValueOnce({ rows: [{ ...row, payload: { ...origin, extra: "private" } }] })
+    expect(await reader.readActiveReviewedFillStepOriginWithClient(client, scope)).toBeNull()
+  })
+})
 type PostIntentWakeModules = Readonly<{
   parseWakeup: (value: unknown) => PostIntentWakePayload | null
   isExactWakeEnvelope: (value: unknown, payload: PostIntentWakePayload) => boolean
@@ -7036,7 +7277,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const fillScope = { id: fillTurnId, userId, sessionId }
     let submitWorker: Child | undefined
     let nativeBound = false
+    let activeRecoveryCut = false
     let expectedRootTaskId: string | null = null
+    let verifyNoRecoveryEffects: (() => Promise<void>) | undefined
     let holdTimeoutDiagnostics: Promise<[MultipartWakeDiagnostic, MultipartWakeDiagnostic]> | undefined
     try {
       const pendingFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
@@ -7069,7 +7312,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const replacementQueue = await syntheticApplyQueueState(queue, false, Date.now() + 10_000)
       if (replacementQueue !== "idle") throw new Error("reviewed_multipart_replacement_apply_queue_" + replacementQueue)
 
-      const resumedWorker = submitWorker = spawnFixture("reviewed-submit-worker")
+      const resumedWorker = submitWorker = spawnFixture("reviewed-submit-step-origin-worker")
       worker = resumedWorker
       const submitWorkerCommands = resumedWorker.stdin
       if (!submitWorkerCommands) throw new Error("reviewed_multipart_worker_command_unavailable")
@@ -7167,8 +7410,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           .map(status => `REVIEWED_MULTIPART_CAPTURE ${status}`)).toContain(capture)
       }
 
-      await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
-      const [attempt, terminalTask, approvedReceipt, generationRows, startRows] = await Promise.all([
+      const submittedTerminalProof = await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
+      const [attempt, terminalTask, approvedReceipt, generationRows, startRows, settlementRows] = await Promise.all([
         testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
         testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } }),
         testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { status: true, consumedAt: true, resourceHash: true } }),
@@ -7177,6 +7420,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           select: { id: true, actor: true, body: true, data: true } }),
         testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
           type: "submission_execution_started", actor: "worker" }, take: 2,
+          select: { id: true, actor: true, body: true, data: true } }),
+        testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
+          type: "submission_execution_settled", actor: "worker" }, take: 2,
           select: { id: true, actor: true, body: true, data: true } }),
       ])
       const { resourceHash, ...decision } = approvedReceipt
@@ -7216,7 +7462,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         && generationExpiry >= heldTurnExpiry && generationExpiry >= heldRootExpiry
         && generation.rootLeaseExpiresAt === generation.turnLeaseExpiresAt
         && generation.fillerTaskId === fillerTaskId && generation.fillerAttemptCount === fillerAttemptCount
-        && generation.artifactHash === resourceHash && generation.consumedAt === approvalConsumedAt
+        && generation.reservationId === attempt.id && generation.artifactHash === resourceHash && generation.consumedAt === approvalConsumedAt
         && startEvent?.actor === "worker" && startEvent.body === "Submit execution started"
         && Object.keys(start).sort().join("\0") === startKeys
         && start.executionId === generation.executionId && start.workerTaskId === workerTaskId
@@ -7235,10 +7481,313 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (nativeBound) {
         expect(attempt).toMatchObject({ state: "submitted", responseRef: `application:${applicationTaskId}`, errorCode: null })
         expect(terminalTask).toMatchObject({ status: "submitted", checkpoint: "submission_verified", workerTaskId, fillTurnId })
+        if (submittedTerminalProof.length !== 1 || jsonRecord(submittedTerminalProof[0]?.data)?.terminalState !== "completed") {
+          throw new Error("reviewed_multipart_submit_terminal_not_completed")
+        }
+        const settled = settlementRows[0]
+        if (settlementRows.length !== 1 || !settled || settled.actor !== "worker" || settled.body !== "Submit execution settled"
+          || !isDeepStrictEqual(settled.data, startEvent?.data)) throw new Error("reviewed_multipart_submit_settlement_unproven")
         const starts = await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
           type: "submission_execution_started", actor: "worker" }, select: { data: true } })
         expect(starts).toEqual([{ data: expect.objectContaining({ applicationTaskId, userId, jobId, sessionId,
           fillTurnId, workerTaskId, approvalId, constraintHash }) }])
+
+        // The submitted receipt is durable while the original Root is still held by this exact live lease.
+        const [cutTurn, cutRoot, priorDispatches, historyBefore, finalCountBefore, terminalCountBefore] = await Promise.all([
+          testDb.agentTurn.findFirstOrThrow({ where: fillScope, select: { status: true, rootTaskId: true, leaseOwnerId: true,
+            leaseVersion: true, leaseStartedAt: true, leaseExpiresAt: true, revision: true } }),
+          testDb.subAgentTask.findFirstOrThrow({ where: { id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId,
+            parentTaskId: null }, select: { status: true, attemptCount: true, leaseOwner: true, leaseExpiresAt: true } }),
+          testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch",
+            idempotencyKey: `turn-dispatch:${fillTurnId}` }, take: 2 }),
+          readReviewedFillHistory({ sessionId, turnId: fillTurnId }),
+          testDb.agentItem.count({ where: { sessionId, turnId: fillTurnId, type: "agent_message", phase: "final_answer" } }),
+          testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.completed" } }),
+        ])
+        const priorDispatch = priorDispatches[0]
+        if (cutTurn.status !== "in_progress" || cutTurn.rootTaskId !== rootTaskId || !cutTurn.leaseOwnerId
+          || cutTurn.leaseOwnerId !== activeFill.leaseOwnerId || cutTurn.leaseVersion !== activeFill.leaseVersion
+          || !cutTurn.leaseStartedAt || !cutTurn.leaseExpiresAt || cutTurn.leaseExpiresAt <= new Date()
+          || cutRoot.status !== "running" || cutRoot.attemptCount !== heldRoot?.attemptCount
+          || cutRoot.leaseOwner !== cutTurn.leaseOwnerId || !cutRoot.leaseExpiresAt || cutRoot.leaseExpiresAt <= new Date()
+          || finalCountBefore !== 0 || terminalCountBefore !== 0
+          || priorDispatches.length !== 1 || !priorDispatch || !priorDispatch.publishedAt || priorDispatch.lastError !== null
+          || !isDeepStrictEqual(priorDispatch.payload, { sessionId, turnId: fillTurnId, ownerId: cutTurn.leaseOwnerId })) {
+          throw new Error("reviewed_multipart_active_cut_scope_unproven")
+        }
+        const effectCounts = async () => {
+          const [models, tools, toolItems, tasks, applications, approvals, attempts] = await Promise.all([
+            testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "model.started" } }),
+            testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "tool_call.started" } }),
+            testDb.agentItem.count({ where: { sessionId, turnId: fillTurnId, type: { in: ["tool_call", "tool_result"] } } }),
+            testDb.subAgentTask.count({ where: { sessionId, turnId: fillTurnId } }),
+            testDb.applicationTask.count({ where: { userId, sessionId } }),
+            testDb.agentApproval.count({ where: { userId, sessionId, turnId: fillTurnId, type: "submit_application" } }),
+            testDb.submissionAttempt.count({ where: { OR: [{ receiptId: approvalId }, { userId, jobId }] } }),
+          ])
+          return { models, tools, toolItems, tasks, applications, approvals, attempts }
+        }
+        const beforeEffects = await effectCounts()
+        if (beforeEffects.approvals !== 1 || beforeEffects.attempts !== 1) throw new Error("reviewed_multipart_cut_counts_invalid")
+        const [liveTurn, liveRoot, streamingSteps, liveFinals, liveTerminals] = await Promise.all([
+          testDb.agentTurn.findFirst({ where: { ...fillScope, rootTaskId, status: "in_progress", leaseOwnerId: cutTurn.leaseOwnerId,
+            leaseVersion: cutTurn.leaseVersion, revision: cutTurn.revision, leaseExpiresAt: { gt: new Date() } }, select: { id: true } }),
+          testDb.subAgentTask.findFirst({ where: { id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId, parentTaskId: null,
+            status: "running", attemptCount: cutRoot.attemptCount, leaseOwner: cutTurn.leaseOwnerId,
+            leaseExpiresAt: { gt: new Date() } }, select: { id: true } }),
+          testDb.agentStep.findMany({ where: { sessionId, turnId: fillTurnId, taskId: rootTaskId, status: "streaming" },
+            take: 2, select: { id: true, completedAt: true, ordinal: true, attempt: true, inputThroughSequence: true,
+              inputTokens: true, outputTokens: true, estimatedCostUsd: true } }),
+          testDb.agentItem.count({ where: { sessionId, turnId: fillTurnId, type: "agent_message", phase: "final_answer" } }),
+          testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.completed" } }),
+        ])
+        if (!liveTurn || !liveRoot || exited(resumedWorker)) throw new Error("reviewed_multipart_active_owner_no_longer_live")
+        const streamingStep = streamingSteps[0]
+        if (streamingSteps.length !== 1 || !streamingStep || streamingStep.completedAt !== null || liveFinals !== 0 || liveTerminals !== 0) {
+          throw new Error("reviewed_multipart_active_streaming_step_unproven")
+        }
+        const modelStartKey = `turn:${fillTurnId}:event:model-started:${streamingStep.id}`
+        const modelStarts = await testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId,
+          type: "model.started", OR: [{ correlationId: streamingStep.id }, { idempotencyKey: modelStartKey }] }, take: 2,
+          select: { id: true, sequence: true, actor: true, taskId: true, itemId: true, correlationId: true, idempotencyKey: true, payload: true } })
+        const modelStart = modelStarts[0]
+        if (modelStarts.length !== 1 || !modelStart || modelStart.actor !== "orchestrator" || modelStart.taskId !== rootTaskId || modelStart.itemId !== null
+          || modelStart.correlationId !== streamingStep.id || modelStart.idempotencyKey !== modelStartKey
+          || jsonRecord(modelStart.payload)?.taskId !== rootTaskId) throw new Error("reviewed_multipart_active_model_start_unproven")
+        const originScope = { userId, sessionId, turnId: fillTurnId, rootTaskId, stepId: streamingStep.id }
+        const expectedOrigin: ActiveStepOriginExpected = { ...originScope, ownerId: cutTurn.leaseOwnerId,
+          leaseVersion: cutTurn.leaseVersion, leaseStartedAt: cutTurn.leaseStartedAt, turnRevision: cutTurn.revision,
+          turnLeaseExpiresAt: cutTurn.leaseExpiresAt, rootAttemptCount: cutRoot.attemptCount, rootLeaseExpiresAt: cutRoot.leaseExpiresAt,
+          stepOrdinal: streamingStep.ordinal, stepAttempt: streamingStep.attempt, inputThroughSequence: streamingStep.inputThroughSequence }
+        const originalStepOrigin = await readActiveStepOrigin(originScope)
+        if (!originalStepOrigin || !matchesActiveStepOrigin(originalStepOrigin, expectedOrigin)) throw new Error("reviewed_multipart_active_step_origin_unproven")
+        activeRecoveryCut = true
+        if (exited(resumedWorker) || !resumedWorker.kill("SIGKILL") || !await waitExit(resumedWorker, 10_000)
+          || resumedWorker.signalCode !== "SIGKILL") throw new Error("reviewed_multipart_active_cut_unconfirmed")
+        // Recheck after join so a natural gate release between the read and SIGKILL cannot satisfy this witness.
+        const [cutStep, closedEvents, cutFinals, cutTerminals, retainedStepOrigin] = await Promise.all([
+          testDb.agentStep.findFirst({ where: { id: streamingStep.id, sessionId, turnId: fillTurnId, taskId: rootTaskId,
+            status: "streaming", completedAt: null }, select: { id: true, completedAt: true, ordinal: true, attempt: true, inputThroughSequence: true,
+              inputTokens: true, outputTokens: true, estimatedCostUsd: true } }),
+          testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: { in: ["model.completed", "model.failed", "model.usage", "step.completed"] },
+            OR: [{ correlationId: streamingStep.id }, { idempotencyKey: { in: [
+              `turn:${fillTurnId}:event:model-completed:${streamingStep.id}`, `turn:${fillTurnId}:event:model-failed:${streamingStep.id}`,
+              `turn:${fillTurnId}:event:model-usage:${streamingStep.id}`,
+              `turn:${fillTurnId}:event:step-completed:${streamingStep.id}`,
+            ] } }] } }),
+          testDb.agentItem.count({ where: { sessionId, turnId: fillTurnId, type: "agent_message", phase: "final_answer" } }),
+          testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.completed" } }),
+          readActiveStepOrigin(originScope),
+        ])
+        if (!cutStep || cutStep.id !== streamingStep.id || cutStep.ordinal !== streamingStep.ordinal
+          || cutStep.attempt !== streamingStep.attempt || cutStep.inputThroughSequence !== streamingStep.inputThroughSequence
+          || cutStep.inputTokens !== streamingStep.inputTokens || cutStep.outputTokens !== streamingStep.outputTokens
+          || cutStep.estimatedCostUsd.toString() !== streamingStep.estimatedCostUsd.toString()
+          || !matchesActiveStepOrigin(retainedStepOrigin, expectedOrigin)
+          || !isDeepStrictEqual(retainedStepOrigin, originalStepOrigin) || closedEvents !== 0 || cutFinals !== 0 || cutTerminals !== 0) {
+          throw new Error("reviewed_multipart_active_cut_step_changed")
+        }
+        process.stdout.write("REVIEWED_MULTIPART_STREAMING_CUT_CONFIRMED\n")
+        worker = undefined
+        const recoveryWorker = worker = spawnFixture("reviewed-active-recovery-worker")
+        await waitLine(recoveryWorker, "FIXTURE_READY", 90_000)
+        const fixtureKey = await fixtureAccountingPublicKey(recoveryWorker)
+        // The Worker observed a pool connection; it is not the later transaction client.
+        console.info("REVIEWED_ACTIVE_ACCOUNTING_FIXTURE_ROLE " + JSON.stringify(fixtureKey.role))
+        // The real lease may have nearly a full 60 seconds remaining at the cut.
+        const recoveredTurn = await pollReviewed("reviewed_multipart_active_recovery_timeout", async () => {
+          const turn = await testDb.agentTurn.findFirst({ where: fillScope })
+          return turn && ["completed", "failed", "interrupted", "cancelled"].includes(turn.status) ? turn : null
+        }, 90_000)
+        if (recoveredTurn.status !== "interrupted" || recoveredTurn.rootTaskId !== rootTaskId
+          || recoveredTurn.leaseOwnerId !== null || recoveredTurn.leaseStartedAt !== null || recoveredTurn.leaseExpiresAt !== null
+          || recoveredTurn.error !== ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING || recoveredTurn.finalResponse !== null
+          || !recoveredTurn.completedAt) throw new Error("reviewed_multipart_recovered_turn_invalid")
+        const [reclaims, links, dispatchAfter, roots, finals, terminalEvents, interruptedSteps, stepEvents, lateModelEvents, userInterrupts, pendingRows] = await Promise.all([
+          testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.reviewed-fill.active-reclaim.v1" }, take: 2 }),
+          testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.reviewed-fill.active-dispatch-link.v1" }, take: 2 }),
+          testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch",
+            idempotencyKey: `turn-dispatch:${fillTurnId}` }, take: 2 }),
+          testDb.subAgentTask.findMany({ where: { sessionId, turnId: fillTurnId, parentTaskId: null, role: "orchestrator", taskType: "root" }, take: 2 }),
+          testDb.agentItem.findMany({ where: { sessionId, turnId: fillTurnId, type: "agent_message", phase: "final_answer" }, take: 2 }),
+          testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId,
+            type: { in: ["turn.completed", "turn.failed", "turn.interrupted"] } }, take: 2 }),
+          testDb.agentStep.findMany({ where: { id: streamingStep.id, sessionId, turnId: fillTurnId, taskId: rootTaskId }, take: 2,
+            select: { id: true, ordinal: true, attempt: true, inputThroughSequence: true, status: true, errorCode: true,
+              inputTokens: true, outputTokens: true, estimatedCostUsd: true, completedAt: true } }),
+          testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId, type: "step.completed", OR: [
+            { correlationId: streamingStep.id }, { idempotencyKey: `turn:${fillTurnId}:event:step-interrupted:${streamingStep.id}` },
+          ] }, take: 2 }),
+          testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: { in: ["model.completed", "model.failed", "model.usage"] },
+            OR: [{ correlationId: streamingStep.id }, { idempotencyKey: { in: [
+              `turn:${fillTurnId}:event:model-completed:${streamingStep.id}`, `turn:${fillTurnId}:event:model-failed:${streamingStep.id}`,
+              `turn:${fillTurnId}:event:model-usage:${streamingStep.id}`,
+            ] } }] } }),
+          testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.interrupt.requested" } }),
+          testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: ACTIVE_PENDING_ACCOUNTING_TOPIC }, take: 2 }),
+        ])
+        const observedClock = await testDb.$queryRaw<Array<{ observedAt: Date }>>`SELECT clock_timestamp() AS "observedAt"`
+        const reclaimRow = reclaims[0], linkRow = links[0], dispatchAfterRow = dispatchAfter[0]
+        const reclaim = jsonRecord(reclaimRow?.payload), link = jsonRecord(linkRow?.payload)
+        const reclaimedAt = typeof reclaim?.reclaimedAt === "string" ? Date.parse(reclaim.reclaimedAt) : NaN
+        const effectiveExpiry = typeof reclaim?.effectiveLeaseExpiresAt === "string" ? Date.parse(reclaim.effectiveLeaseExpiresAt) : NaN
+        const effectiveRootExpiry = typeof reclaim?.effectiveRootLeaseExpiresAt === "string" ? Date.parse(reclaim.effectiveRootLeaseExpiresAt) : NaN
+        const dispatchGeneration = link?.dispatchGeneration
+        const recoveredOwner = reclaimRow && `active-reviewed-fill-recovery:${reclaimRow.id}`
+        const reclaimKey = `active-reviewed-fill-reclaim:v1:${fillTurnId}:${cutTurn.leaseVersion}:${String(generation?.executionId)}`
+        const reclaimId = `agent-active-reviewed-fill-reclaim-${createHash("sha256").update(reclaimKey).digest("hex")}`
+        const linkKey = `active-reviewed-fill-dispatch-link:v1:${reclaimId}`
+        const linkExact = reclaims.length === 1 && links.length === 1 && dispatchAfter.length === 1 && reclaimRow && linkRow && dispatchAfterRow
+          && reclaim && link && reclaim.schemaVersion === "agent-harness.v2.active-reviewed-fill-reclaim.v1"
+          && reclaimRow.id === reclaimId && reclaimRow.idempotencyKey === reclaimKey && linkRow.id === `agent-${linkKey}`
+          && reclaimRow.publishedAt === null && reclaimRow.attemptCount === 0 && reclaimRow.lastError === null
+          && linkRow.idempotencyKey === linkKey && linkRow.publishedAt === null && linkRow.attemptCount === 0 && linkRow.lastError === null
+          && reclaim.userId === userId && reclaim.sessionId === sessionId && reclaim.turnId === fillTurnId && reclaim.fillTurnId === fillTurnId
+          && reclaim.rootTaskId === rootTaskId && reclaim.applicationTaskId === applicationTaskId && reclaim.jobId === jobId
+          && reclaim.workerTaskId === workerTaskId && reclaim.approvalId === approvalId && reclaim.constraintHash === constraintHash
+          && reclaim.generationEventId === generationEvent?.id && reclaim.executionId === generation?.executionId
+          && reclaim.startEventId === startEvent?.id && reclaim.turnOwnerId === cutTurn.leaseOwnerId
+          && reclaim.sourceTurnId === generation?.sourceTurnId && reclaim.reservationId === generation?.reservationId
+          && reclaim.artifactHash === resourceHash && reclaim.consumedAt === approvalConsumedAt
+          && reclaim.fillerTaskId === fillerTaskId && reclaim.fillerAttemptCount === fillerAttemptCount
+          && reclaim.rootAttemptCount === cutRoot.attemptCount && reclaim.rootLeaseOwnerId === cutTurn.leaseOwnerId
+          && reclaim.turnLeaseVersion === cutTurn.leaseVersion && reclaim.turnLeaseStartedAt === cutTurn.leaseStartedAt.toISOString()
+          && reclaim.turnRevision === cutTurn.revision && reclaim.turnRevision === generation?.turnRevision
+          && reclaim.queuedStatus === "queued" && reclaim.queuedLeaseOwnerId === null && reclaim.queuedLeaseStartedAt === null
+          && reclaim.queuedLeaseExpiresAt === null && reclaim.queuedLeaseVersion === cutTurn.leaseVersion + 1
+          && reclaim.queuedRevision === cutTurn.revision + 1 && effectiveExpiry >= cutTurn.leaseExpiresAt.getTime()
+          && effectiveRootExpiry >= cutRoot.leaseExpiresAt.getTime() && effectiveRootExpiry === effectiveExpiry
+          && reclaim.rootLeaseExpiresAt === reclaim.effectiveRootLeaseExpiresAt && reclaimedAt >= effectiveExpiry
+          && reclaim.priorDispatchId === priorDispatch.id
+          && reclaim.priorDispatchKey === priorDispatch.idempotencyKey && reclaim.priorDispatchOwnerId === cutTurn.leaseOwnerId
+          && reclaim.priorDispatchAttemptCount === priorDispatch.attemptCount && reclaim.priorDispatchPublishedAt === priorDispatch.publishedAt.toISOString()
+          && link.schemaVersion === "agent-harness.v2.active-reviewed-fill-dispatch-link.v1" && link.state === "armed"
+          && link.reclaimOutboxId === reclaimRow.id && link.reclaimIdempotencyKey === reclaimRow.idempotencyKey
+          && link.userId === userId && link.sessionId === sessionId && link.turnId === fillTurnId && link.rootTaskId === rootTaskId
+          && link.turnOwnerId === cutTurn.leaseOwnerId && link.queuedStatus === "queued" && link.queuedLeaseOwnerId === null
+          && link.queuedLeaseStartedAt === null && link.queuedLeaseExpiresAt === null && link.queuedRevision === reclaim.queuedRevision
+          && link.priorDispatchId === reclaim.priorDispatchId && link.priorDispatchKey === reclaim.priorDispatchKey
+          && link.priorDispatchOwnerId === reclaim.priorDispatchOwnerId && link.priorDispatchAttemptCount === reclaim.priorDispatchAttemptCount
+          && link.priorDispatchPublishedAt === reclaim.priorDispatchPublishedAt
+          && link.queuedLeaseVersion === reclaim.queuedLeaseVersion && link.dispatchId === priorDispatch.id
+          && link.dispatchKey === priorDispatch.idempotencyKey && link.dispatchOwnerId === recoveredOwner
+          && typeof dispatchGeneration === "number" && dispatchGeneration === priorDispatch.attemptCount + 1
+          && dispatchAfterRow.id === priorDispatch.id && dispatchAfterRow.attemptCount === dispatchGeneration + 1
+          && dispatchAfterRow.publishedAt instanceof Date && dispatchAfterRow.lastError === null
+          && isDeepStrictEqual(dispatchAfterRow.payload, { sessionId, turnId: fillTurnId, ownerId: recoveredOwner })
+          && recoveredTurn.leaseVersion === Number(reclaim.queuedLeaseVersion) + 1
+        expect(Boolean(linkExact), "one exact reclaim, linked dispatch generation and terminal ACK").toBe(true)
+        const root = roots[0], terminal = terminalEvents[0], interruptedStep = interruptedSteps[0], stepEvent = stepEvents[0]
+        expect(roots.length === 1 && root?.id === rootTaskId && root.rootTaskId === rootTaskId && root.status === "interrupted"
+          && root.attemptCount === cutRoot.attemptCount && root.leaseOwner === null && root.leaseExpiresAt === null
+          && root.completedAt instanceof Date && root.interruptRequestedAt === null && root.failureReason === ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING
+          && isDeepStrictEqual(root.result, { status: "interrupted", accountingStatus: "pending" }) && finals.length === 0
+          && terminalEvents.length === 1 && stepEvents.length === 1 && typeof stepEvent?.id === "string"
+          && recoveredTurn.terminalEventSequence !== null
+          && matchesActiveInterruptedStepEvent(stepEvent, { sessionId, turnId: fillTurnId, rootTaskId, stepId: streamingStep.id,
+            modelStartId: modelStart.id, modelStartSequence: modelStart.sequence, terminalSequence: recoveredTurn.terminalEventSequence })
+          && matchesActiveInterruptedEvent(terminal, fillTurnId, rootTaskId, recoveredTurn.terminalEventSequence, stepEvent.id)
+          && interruptedSteps.length === 1 && interruptedStep?.status === "interrupted"
+          && interruptedStep.errorCode === ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING && interruptedStep.completedAt instanceof Date
+          && interruptedStep.id === streamingStep.id && interruptedStep.ordinal === streamingStep.ordinal
+          && interruptedStep.attempt === streamingStep.attempt && interruptedStep.inputThroughSequence === streamingStep.inputThroughSequence
+          && interruptedStep.inputTokens === streamingStep.inputTokens && interruptedStep.outputTokens === streamingStep.outputTokens
+          && interruptedStep.estimatedCostUsd.toString() === streamingStep.estimatedCostUsd.toString()
+          && lateModelEvents === 0 && userInterrupts === 0,
+        "original Root and Step interrupted with model accounting pending").toBe(true)
+        if (typeof dispatchGeneration !== "number" || !Number.isSafeInteger(dispatchGeneration) || !reclaimRow || !dispatchAfterRow
+          || observedClock.length !== 1 || !(observedClock[0]?.observedAt instanceof Date) || pendingRows.length !== 1) {
+          throw new Error("reviewed_multipart_active_accounting_coordinates_unproven")
+        }
+        const origin = originalStepOrigin.origin
+        const pendingCoordinates = { schemaVersion: ACTIVE_PENDING_ACCOUNTING_SCHEMA, userId, sessionId, turnId: fillTurnId, rootTaskId,
+          sourceTurnId: generation?.sourceTurnId, applicationTaskId, jobId, workerTaskId, approvalId, constraintHash,
+          reservationId: attempt.id, artifactHash: resourceHash, executionId: start?.executionId,
+          submitOutboxId: dispatch.id, startEventId: startEvent?.id, settledEventId: settlementRows[0]?.id,
+          terminalEventId: submittedTerminalProof[0]?.id, reclaimOutboxId: reclaimRow.id, reclaimIdempotencyKey: reclaimRow.idempotencyKey,
+          dispatchId: dispatchAfterRow.id, dispatchKey: dispatchAfterRow.idempotencyKey, dispatchGeneration,
+          claimOwnerId: recoveredOwner, claimLeaseVersion: recoveredTurn.leaseVersion,
+          stepOriginOutboxId: originalStepOrigin.outboxId, stepOriginIdempotencyKey: originalStepOrigin.idempotencyKey,
+          stepId: streamingStep.id, stepOrdinal: streamingStep.ordinal, stepAttempt: streamingStep.attempt,
+          inputThroughSequence: streamingStep.inputThroughSequence.toString(), originTurnLeaseVersion: origin.turnLeaseVersion,
+          originTurnLeaseStartedAt: origin.turnLeaseStartedAt, originTurnLeaseExpiresAt: origin.turnLeaseExpiresAt,
+          originTurnRevision: origin.turnRevision, originRootAttemptCount: origin.rootAttemptCount,
+          originRootLeaseOwnerId: origin.rootLeaseOwnerId, originRootLeaseExpiresAt: origin.rootLeaseExpiresAt,
+          originRecordedAt: origin.recordedAt, accountingStatus: "pending", errorCode: ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING }
+        if (!matchesActivePendingAccountingCoordinates(pendingRows[0], { sessionId, turnId: fillTurnId, generation: dispatchGeneration,
+          payload: pendingCoordinates, reclaimedAt, observedAt: observedClock[0].observedAt.getTime() })) {
+          throw new Error("reviewed_multipart_active_accounting_coordinates_unproven")
+        }
+        const signatureSelect = { id: true, topic: true, aggregateId: true, idempotencyKey: true, payload: true,
+          publishedAt: true, attemptCount: true, lastError: true } as const
+        const signatureRows = await testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: REVIEWED_FILL_ACCOUNTING_SIGNATURE_TOPIC },
+          select: signatureSelect, take: 2 })
+        const pending = pendingRows[0]!
+        const pendingForVerification = { id: pending.id, topic: pending.topic, aggregateId: pending.aggregateId,
+          idempotencyKey: pending.idempotencyKey, payload: pending.payload, publishedAt: pending.publishedAt,
+          attemptCount: pending.attemptCount, lastError: pending.lastError }
+        const signed = signatureRows.length === 1 ? verifyReviewedFillAccountingSignature(pendingForVerification, signatureRows[0],
+          { [fixtureKey.keyId]: createPublicKey(fixtureKey.publicKey) }) : undefined
+        if (!signed || signed.submissionAttemptId !== attempt.id) throw new Error("reviewed_multipart_active_signature_unproven")
+        const savedKeyId = process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY_ID, savedKey = process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY
+        try {
+          if (process.env.DATABASE_URL !== databaseUrl) throw new Error("reviewed_accounting_session_database_scope_invalid")
+          process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY_ID = fixtureKey.keyId
+          process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY = fixtureKey.publicKey
+          const { GET: readSession } = await import("@/app/api/agent/sessions/[id]/route")
+          const path = `/api/agent/sessions/${sessionId}`
+          const read = async (bearer: string) => readSession(apiRequest(path, bearer, "GET"), { params: Promise.resolve({ id: sessionId }) })
+          const response = await read(token), body = await jsonResponse(response)
+          const session = jsonRecord(body.session), tasks = session?.applicationTasks
+          const matching = Array.isArray(tasks) ? tasks.map(jsonRecord).filter(row => row?.id === applicationTaskId) : []
+          const publicTask = matching[0], evidence = jsonRecord(publicTask?.submissionEvidence)
+          const serialized = JSON.stringify(body)
+          if (response.status !== 200 || matching.length !== 1 || publicTask?.accountingStatus !== "pending"
+            || evidence?.availability !== "available" || evidence.workerReport !== "submitted"
+            || /"(?:settledProofHash|terminalEventDigest|recoveryChainDigest|signature|reservationId|claimOwnerId|idempotencyKey)"\s*:/.test(serialized)
+            || serialized.includes(fixtureKey.publicKey)) throw new Error("reviewed_multipart_active_workbench_evidence_unproven")
+          process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString()
+          const wrong = await read(token), wrongBody = await jsonResponse(wrong)
+          const wrongTasks = jsonRecord(wrongBody.session)?.applicationTasks
+          const wrongTask = Array.isArray(wrongTasks) ? wrongTasks.map(jsonRecord).find(row => row?.id === applicationTaskId) : null
+          if (wrong.status !== 200 || !wrongTask || wrongTask.accountingStatus !== undefined) throw new Error("reviewed_multipart_active_wrong_key_accepted")
+          const foreign = await read(await signedBearer(ids.foreignUser))
+          if (foreign.status !== 404) throw new Error("reviewed_multipart_active_foreign_session_visible")
+        } finally {
+          if (savedKeyId === undefined) delete process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY_ID
+          else process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY_ID = savedKeyId
+          if (savedKey === undefined) delete process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY
+          else process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY = savedKey
+        }
+        verifyNoRecoveryEffects = async () => {
+          expect(await effectCounts()).toEqual(beforeEffects)
+          const after = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
+          expect(isDeepStrictEqual(after.fillers, historyBefore.fillers), "original filler is unchanged").toBe(true)
+          const [currentApproval, currentAttempt, currentTask, currentJob, currentTerminalProof, currentPendingRows, currentSignatures, receiverAfter] = await Promise.all([
+            testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { status: true, consumedAt: true, resourceHash: true } }),
+            testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
+            testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } }),
+            testDb.job.findFirstOrThrow({ where: { id: jobId, userId }, select: { status: true, workflowState: true, appliedAt: true } }),
+            testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: "submission_terminal_observed", actor: "worker" },
+              select: { id: true, taskId: true, type: true, actor: true, data: true } }),
+            testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: ACTIVE_PENDING_ACCOUNTING_TOPIC }, take: 2 }),
+            testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: REVIEWED_FILL_ACCOUNTING_SIGNATURE_TOPIC }, select: signatureSelect, take: 2 }),
+            requestFixtureStats(),
+          ])
+          expect(isDeepStrictEqual(currentApproval, approvedReceipt) && isDeepStrictEqual(currentAttempt, attempt)
+            && currentTask.status === "submitted" && currentTask.checkpoint === "submission_verified"
+            && currentTask.userId === userId && currentTask.sessionId === sessionId && currentTask.jobId === jobId
+            && currentTask.workerTaskId === workerTaskId && currentTask.fillTurnId === fillTurnId
+            && currentJob.status === "applied" && currentJob.workflowState === "submitted" && currentJob.appliedAt instanceof Date
+            && isDeepStrictEqual(currentTerminalProof, submittedTerminalProof)
+            && currentPendingRows.length === 1 && isDeepStrictEqual(currentPendingRows, pendingRows)
+            && currentSignatures.length === 1 && isDeepStrictEqual(currentSignatures, signatureRows)
+            && accountingPublicKeys.get(recoveryWorker)?.count === 1
+            && receiverAfter.reviewedReceiverRequestCount === 1 && receiverAfter.reviewedReceiverAcceptedCount === 1
+            && receiverAfter.reviewedReceiverReceiptCount === 1 && receiverAfter.blocked.length === 0,
+          "approval, submitted attempt, job, Worker receipts and receiver remain unchanged").toBe(true)
+        }
+        await verifyNoRecoveryEffects()
       } else {
         expect(attempt.state).not.toBe("submitted")
         expect(attempt.responseRef).toBeNull()
@@ -7249,12 +7798,17 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const replay = await approve()
       expect(replay.status).toBe(isReplayableSubmitState(terminalTask.status, terminalTask.checkpoint) ? 200 : 409)
       if (replay.status === 200) expect(await jsonResponse(replay)).toMatchObject({ queued: true, taskId: workerTaskId, duplicate: true })
+      if (nativeBound) {
+        expect(replay.status).toBe(200)
+        if (!verifyNoRecoveryEffects) throw new Error("reviewed_multipart_recovery_effect_check_missing")
+        await verifyNoRecoveryEffects()
+      }
       expect(await testDb.agentOutbox.count({ where: { topic: "application.submit.dispatch", aggregateId: sessionId } })).toBe(1)
       const delivered = nativeBound ? 1 : 0
       expect(await requestFixtureStats()).toMatchObject({ reviewedSubmitCount: 0, blocked: [], reviewedReceiverRequestCount: delivered,
         reviewedReceiverAcceptedCount: delivered, reviewedReceiverReceiptCount: delivered })
     } finally {
-      if (submitWorker && !exited(submitWorker)) submitWorker.stdin?.write("release-reviewed-multipart-final\n")
+      if (!activeRecoveryCut && submitWorker && !exited(submitWorker)) submitWorker.stdin?.write("release-reviewed-multipart-final\n")
       if (holdTimeoutDiagnostics) {
         try {
           const [approvalAck, holdTimeout] = await holdTimeoutDiagnostics
@@ -7273,8 +7827,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (error instanceof Error && error.message === "reviewed_turn_terminal_timeout") await reportTerminalDiagnostic()
       throw error
     }
-    if (terminalTurn.status !== "completed") await reportTerminalDiagnostic()
-    expect(terminalTurn.status).toBe("completed")
+    if (terminalTurn.status !== (nativeBound ? "interrupted" : "completed")) await reportTerminalDiagnostic()
+    expect(terminalTurn.status).toBe(nativeBound ? "interrupted" : "completed")
     process.stdout.write(nativeBound
       ? "REVIEWED_MULTIPART_HOST_DELIVERED_EXACT_ATTACHMENT_AND_RECEIPT\n"
       : "REVIEWED_MULTIPART_HOST_FAIL_CLOSED_ZERO_PRIVATE_REQUESTS\n")

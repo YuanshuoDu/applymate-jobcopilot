@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { applicationFillTerminalOnlyReceiptKey } from "@jobcopilot/shared"
 import { applicationFillTerminalOnlyRecoveryKey } from "../wakeup/application-fill-terminal-only-recovery-schema.js"
+import { activeReviewedFillReclaimKeyPrefix } from "./active-reviewed-fill-reclaim-receipt.js"
 
 import {
   claimTurnLease,
@@ -10,6 +11,7 @@ import {
   renewTurnLease,
   TurnLeaseError,
   TURN_MAX_LEASE_MS,
+  TurnActiveReviewedFillClaimRequiredError,
   TurnPrivateCompletionPendingError,
   type LeasePool,
   type TurnLease,
@@ -22,16 +24,33 @@ const row = {
 }
 function normalizedSql(sql: string): string { return sql.replace(/\s+/g, " ").trim() }
 
+type CapturedGenerationRow = {
+  eventType: string; eventTaskId: string; appId: string; userId: string; sessionId: string
+  fillTurnId: string; fillTurnSessionId: string; fillTurnUserId: string
+}
+const capturedGenerationEvent = "reviewed_fill_submit_generation_captured"
+function capturedGeneration(overrides: Partial<CapturedGenerationRow> = {}): CapturedGenerationRow {
+  return { eventType: capturedGenerationEvent, eventTaskId: "app_1", appId: "app_1", userId: "user_1",
+    sessionId: "session_1", fillTurnId: "turn_1", fillTurnSessionId: "session_1", fillTurnUserId: "user_1", ...overrides }
+}
+
 function fakePool(rows: unknown[] = [row], sessionStatus = "running", sessionUserId = "user_1", rootRows?: unknown[],
-  privateReceipt = false, privateKey?: string) {
+  privateReceipt = false, privateKey?: string, activeReclaimKeys: string[] = [], activeReclaimAtCas = false,
+  capturedGenerationRows: CapturedGenerationRow[] = [], capturedGenerationAtCas = false) {
   const calls: Array<[string, unknown[]?]> = []
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push([sql, params])
       if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "42" }], rowCount: 1 }
-      if (sql.startsWith('SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1')) {
-        const present = privateReceipt && (!privateKey || params?.includes(privateKey))
-        return present ? { rows: [{ privateCompletion: true }], rowCount: 1 } : { rows: [], rowCount: 0 }
+      if (sql.includes('AS "activeReviewedFillReclaim"')) {
+        const present = privateReceipt && (!privateKey || params?.slice(0, 2).includes(privateKey))
+        const prefix = String(params?.[2] ?? "")
+        const activeReviewedFillReclaim = activeReclaimKeys.some(key => key.startsWith(prefix))
+        const [turnId, sessionId, userId] = params?.slice(3) ?? []
+        const capturedReviewedFillGeneration = capturedGenerationRows.some(event => event.eventType === capturedGenerationEvent
+          && event.eventTaskId === event.appId && event.userId === userId && event.sessionId === sessionId
+          && event.fillTurnId === turnId && event.fillTurnSessionId === sessionId && event.fillTurnUserId === userId)
+        return { rows: [{ privateCompletion: present, activeReviewedFillReclaim, capturedReviewedFillGeneration }], rowCount: 1 }
       }
       if (sql.includes('SELECT session."userId"')) {
         return ["missing", "aborted", "archived"].includes(sessionStatus) ? { rows: [], rowCount: 0 } : { rows: [{ userId: sessionUserId }], rowCount: 1 }
@@ -40,6 +59,7 @@ function fakePool(rows: unknown[] = [row], sessionStatus = "running", sessionUse
         return sessionStatus === "running" ? { rows: [{ id: "session_1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
       }
       if (sql.includes('UPDATE "sub_agent_tasks"')) return { rows: rootRows ?? rows, rowCount: (rootRows ?? rows).length }
+      if (sql.includes('UPDATE "agent_turns"') && (activeReclaimAtCas || capturedGenerationAtCas)) return { rows: [], rowCount: 0 }
       if (sql.includes('UPDATE "agent_turns"') && ["missing", "aborted", "archived"].includes(sessionStatus)) return { rows: [], rowCount: 0 }
       if (sql.includes('UPDATE "agent_turns"') && sessionUserId !== "user_1") return { rows: [], rowCount: 0 }
       return { rows, rowCount: rows.length }
@@ -115,10 +135,11 @@ describe("database Turn lease", () => {
     const claimUpdate = fake.calls.find(([sql]) => sql.includes('UPDATE "agent_turns"'))
     expect(claimUpdate?.[0]).toContain("status\" = 'queued'")
     expect(normalizedSql(claimUpdate?.[0] ?? "")).toContain(
-      'AND NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($6, $7))',
+      'AND NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($6, $7) OR left("idempotencyKey", length($8)) = $8)',
     )
     expect(claimUpdate?.[1]?.[5]).toBe(applicationFillTerminalOnlyReceiptKey(payload.turnId))
     expect(claimUpdate?.[1]?.[6]).toBe(applicationFillTerminalOnlyRecoveryKey(payload.turnId))
+    expect(claimUpdate?.[1]?.[7]).toBe(activeReviewedFillReclaimKeyPrefix(payload.turnId))
     expect(fake.calls.find(([sql]) => sql.includes('SELECT session."userId"'))?.[0]).toContain("status\" NOT IN ('aborted', 'archived')")
     expect(fake.calls.find(([sql]) => sql.includes('SELECT session."userId"'))?.[0]).not.toContain('controlGate')
     expect(fake.calls.find(([sql]) => sql.includes('SELECT session."userId"'))?.[0]).toContain("FOR UPDATE")
@@ -132,8 +153,10 @@ describe("database Turn lease", () => {
     await expect(claimTurnLease(fake.pool, payload, now)).rejects.toBeInstanceOf(TurnPrivateCompletionPendingError)
     const ownerFence = fake.calls.findIndex(([sql]) => sql.includes('SELECT session."userId"'))
     const tenant = fake.calls.findIndex(([sql]) => sql.includes("set_config('app.user_id'"))
-    const marker = fake.calls.findIndex(([sql]) => sql.startsWith('SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1'))
-    expect(fake.calls[marker]?.[1]).toEqual([applicationFillTerminalOnlyReceiptKey(payload.turnId), applicationFillTerminalOnlyRecoveryKey(payload.turnId)])
+    const marker = fake.calls.findIndex(([sql]) => sql.includes('AS "activeReviewedFillReclaim"'))
+    expect(fake.calls[marker]?.[1]).toEqual([applicationFillTerminalOnlyReceiptKey(payload.turnId),
+      applicationFillTerminalOnlyRecoveryKey(payload.turnId), activeReviewedFillReclaimKeyPrefix(payload.turnId),
+      payload.turnId, payload.sessionId, "user_1"])
     expect(ownerFence).toBeGreaterThan(-1)
     expect(tenant).toBeGreaterThan(ownerFence)
     expect(marker).toBeGreaterThan(tenant)
@@ -145,10 +168,108 @@ describe("database Turn lease", () => {
     const companionKey = applicationFillTerminalOnlyRecoveryKey(payload.turnId)
     const fake = fakePool([row], "running", "user_1", undefined, true, companionKey)
     await expect(claimTurnLease(fake.pool, payload, now)).rejects.toBeInstanceOf(TurnPrivateCompletionPendingError)
-    const marker = fake.calls.findIndex(([sql]) => sql.startsWith('SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1'))
-    expect(fake.calls[marker]?.[1]).toEqual([applicationFillTerminalOnlyReceiptKey(payload.turnId), companionKey])
+    const marker = fake.calls.findIndex(([sql]) => sql.includes('AS "activeReviewedFillReclaim"'))
+    expect(fake.calls[marker]?.[1]).toEqual([applicationFillTerminalOnlyReceiptKey(payload.turnId), companionKey,
+      activeReviewedFillReclaimKeyPrefix(payload.turnId), payload.turnId, payload.sessionId, "user_1"])
     expect(fake.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
     expect(fake.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true)
+  })
+
+  it("reserves any turn-scoped active reclaim marker before ordinary claim", async () => {
+    const prefix = activeReviewedFillReclaimKeyPrefix(payload.turnId)
+    const fake = fakePool([row], "running", "user_1", undefined, false, undefined,
+      [`${prefix}4:execution-1`, `${prefix}5:execution-2`])
+
+    await expect(claimTurnLease(fake.pool, payload, now)).rejects.toBeInstanceOf(TurnActiveReviewedFillClaimRequiredError)
+
+    const ownerFence = fake.calls.findIndex(([sql]) => sql.includes('SELECT session."userId"'))
+    const tenant = fake.calls.findIndex(([sql]) => sql.includes("set_config('app.user_id'"))
+    const marker = fake.calls.findIndex(([sql]) => sql.includes('AS "activeReviewedFillReclaim"'))
+    const query = fake.calls[marker]?.[0] ?? ""
+    expect(fake.calls[marker]?.[1]).toEqual([applicationFillTerminalOnlyReceiptKey(payload.turnId),
+      applicationFillTerminalOnlyRecoveryKey(payload.turnId), prefix, payload.turnId, payload.sessionId, "user_1"])
+    expect(query).toContain('left("idempotencyKey", length($3)) = $3')
+    expect(query).not.toContain('"topic"')
+    expect(query).not.toContain('"aggregateId"')
+    expect(ownerFence).toBeGreaterThan(-1)
+    expect(tenant).toBeGreaterThan(ownerFence)
+    expect(marker).toBeGreaterThan(tenant)
+    expect(fake.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
+    expect(fake.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true)
+  })
+
+  it("does not reserve a different Turn's active reclaim namespace", async () => {
+    const otherTurnMarker = `${activeReviewedFillReclaimKeyPrefix("turn_2")}5:execution-1`
+    const fake = fakePool([row], "running", "user_1", undefined, false, undefined, [otherTurnMarker])
+
+    await expect(claimTurnLease(fake.pool, payload, now)).resolves.toMatchObject({ turnId: payload.turnId })
+
+    const marker = fake.calls.find(([sql]) => sql.includes('AS "activeReviewedFillReclaim"'))
+    expect(marker?.[1]?.[2]).toBe(activeReviewedFillReclaimKeyPrefix(payload.turnId))
+  })
+
+  it("keeps the active reclaim prefix in the atomic lease CAS", async () => {
+    const fake = fakePool([row], "running", "user_1", undefined, false, undefined, [], true)
+    await expect(claimTurnLease(fake.pool, payload, now)).rejects.toMatchObject({ code: "lease_not_available" })
+
+    const update = fake.calls.find(([sql]) => sql.includes('UPDATE "agent_turns"'))
+    expect(normalizedSql(update?.[0] ?? "")).toContain('OR left("idempotencyKey", length($8)) = $8')
+    expect(update?.[1]?.[7]).toBe(activeReviewedFillReclaimKeyPrefix(payload.turnId))
+    expect(fake.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true)
+  })
+
+  it("reserves a captured reviewed-submit origin before any reclaim receipt exists", async () => {
+    const fake = fakePool([row], "running", "user_1", undefined, false, undefined, [], false,
+      [capturedGeneration(), capturedGeneration()])
+
+    await expect(claimTurnLease(fake.pool, payload, now)).rejects.toBeInstanceOf(TurnActiveReviewedFillClaimRequiredError)
+
+    const sessionLock = fake.calls.findIndex(([sql]) => sql.includes('SELECT session."userId"'))
+    const tenant = fake.calls.findIndex(([sql]) => sql.includes("set_config('app.user_id'"))
+    const markerIndex = fake.calls.findIndex(([sql]) => sql.includes('AS "capturedReviewedFillGeneration"'))
+    const marker = fake.calls[markerIndex]?.[0] ?? ""
+    expect(marker).toContain('JOIN "application_tasks" AS app ON app."id"=event."taskId"')
+    expect(marker).toContain('event."type"=\'reviewed_fill_submit_generation_captured\'')
+    expect(marker).toContain('app."userId"=$6 AND app."sessionId"=$5 AND app."fillTurnId"=$4')
+    expect(marker).toContain('app."fillTurnSessionId"=$5 AND app."fillTurnUserId"=$6')
+    expect(marker).not.toContain('"data"')
+    expect(fake.calls[markerIndex]?.[1]).toEqual([applicationFillTerminalOnlyReceiptKey(payload.turnId),
+      applicationFillTerminalOnlyRecoveryKey(payload.turnId), activeReviewedFillReclaimKeyPrefix(payload.turnId),
+      payload.turnId, payload.sessionId, "user_1"])
+    expect(sessionLock).toBeGreaterThan(-1)
+    expect(tenant).toBeGreaterThan(sessionLock)
+    expect(markerIndex).toBeGreaterThan(tenant)
+    expect(fake.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
+    expect(fake.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true)
+  })
+
+  it.each([
+    ["different owner", { userId: "user_2" }],
+    ["different session", { sessionId: "session_2" }],
+    ["different Fill Turn", { fillTurnId: "turn_2" }],
+    ["different Fill Turn session", { fillTurnSessionId: "session_2" }],
+    ["different Fill Turn owner", { fillTurnUserId: "user_2" }],
+    ["unrelated event task", { eventTaskId: "other-app" }],
+    ["different event type", { eventType: "submission_execution_started" }],
+  ])("does not reserve a captured-generation event with a mismatched %s", async (_label, mismatch) => {
+    const fake = fakePool([row], "running", "user_1", undefined, false, undefined, [], false, [capturedGeneration(mismatch)])
+
+    await expect(claimTurnLease(fake.pool, payload, now)).resolves.toMatchObject({ turnId: payload.turnId })
+    expect(fake.calls.some(([sql]) => sql.includes('AS "capturedReviewedFillGeneration"'))).toBe(true)
+  })
+
+  it("keeps the captured-generation presence predicate in the atomic lease CAS", async () => {
+    const fake = fakePool([row], "running", "user_1", undefined, false, undefined, [], false, [], true)
+    await expect(claimTurnLease(fake.pool, payload, now)).rejects.toMatchObject({ code: "lease_not_available" })
+
+    const update = fake.calls.find(([sql]) => sql.includes('UPDATE "agent_turns"'))
+    const sql = normalizedSql(update?.[0] ?? "")
+    expect(sql).toContain('JOIN "application_tasks" AS app ON app."id"=event."taskId"')
+    expect(sql).toContain('event."type"=\'reviewed_fill_submit_generation_captured\'')
+    expect(sql).toContain('app."userId"="agent_turns"."userId" AND app."sessionId"="agent_turns"."sessionId"')
+    expect(sql).toContain('app."fillTurnId"="agent_turns"."id" AND app."fillTurnSessionId"="agent_turns"."sessionId"')
+    expect(sql).toContain('app."fillTurnUserId"="agent_turns"."userId"')
+    expect(fake.calls.some(([statement]) => statement === "ROLLBACK")).toBe(true)
   })
 
   it.each(["missing", "aborted", "archived"])("does not claim a Turn whose session is %s", async (sessionStatus) => {

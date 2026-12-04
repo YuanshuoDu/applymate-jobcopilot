@@ -1,9 +1,41 @@
 import { describe, expect, it, vi } from "vitest"
 
-import { turnDispatchKey, turnJobId, withTransaction } from "./recovery-scanner-common.js"
+import { attachTurnDispatchStateProbe, probeTurnDispatchJobPresence, turnDispatchKey, turnJobId, withTransaction, type TurnDispatchQueue } from "./recovery-scanner-common.js"
 import type { LeasePool } from "./lease.js"
 
 describe("recovery scanner shared helpers", () => {
+  it("only treats the BullMQ undefined lookup result as a confirmed missing job", async () => {
+    const getState = vi.fn().mockResolvedValue("active")
+    const getJob = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce({ id: "job-1", getState })
+      .mockResolvedValueOnce(null).mockResolvedValueOnce({ id: "other", getState }).mockResolvedValueOnce({ id: "job-1" })
+      .mockRejectedValueOnce(new Error("unavailable"))
+    const source = { add: vi.fn(), getJob }
+    const queue = attachTurnDispatchStateProbe(source)
+    await expect(probeTurnDispatchJobPresence(queue, "job-1")).resolves.toBe("missing")
+    await expect(probeTurnDispatchJobPresence(queue, "job-1")).resolves.toBe("present")
+    for (let i = 0; i < 4; i++) await expect(probeTurnDispatchJobPresence(queue, "job-1")).resolves.toBe("unavailable")
+    expect(getState).not.toHaveBeenCalled()
+  })
+
+  it("keeps existing state probes and rejects missing, malformed, or failing presence capabilities", async () => {
+    const getJobState = vi.fn().mockResolvedValue("unknown")
+    const source = { add: vi.fn(), getJobState, getJob: vi.fn().mockResolvedValue(undefined) }
+    const queue = attachTurnDispatchStateProbe(source)
+    expect(queue.getJobState).toBe(getJobState)
+    await expect(probeTurnDispatchJobPresence(queue, "job-1")).resolves.toBe("missing")
+    await expect(probeTurnDispatchJobPresence({ add: vi.fn() }, "job-1")).resolves.toBe("unavailable")
+    await expect(probeTurnDispatchJobPresence({ add: vi.fn(), getJobPresence: vi.fn().mockResolvedValue("unknown") }, "job-1")).resolves.toBe("unavailable")
+    await expect(probeTurnDispatchJobPresence({ add: vi.fn(), getJobPresence: vi.fn().mockRejectedValue(new Error("unavailable")) }, "job-1")).resolves.toBe("unavailable")
+    await expect(probeTurnDispatchJobPresence(queue, " job-1 ")).resolves.toBe("unavailable")
+  })
+
+  it("preserves the prior unknown state result for missing and unrecognized job states", async () => {
+    const source = { add: vi.fn(), getJob: vi.fn().mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ id: "job-1", getState: vi.fn().mockResolvedValue("other") }) }
+    const queue: TurnDispatchQueue = attachTurnDispatchStateProbe(source)
+    await expect(queue.getJobState!("job-1")).resolves.toBe("unknown")
+    await expect(queue.getJobState!("job-1")).resolves.toBe("unknown")
+  })
   it("creates stable dispatch keys and colon-free queue job IDs", () => {
     expect(turnDispatchKey("turn_1")).toBe("turn-dispatch:turn_1")
     expect(turnJobId("turn:one", 2)).toBe(`agent-turn-${Buffer.from("turn:one").toString("base64url")}-2`)
