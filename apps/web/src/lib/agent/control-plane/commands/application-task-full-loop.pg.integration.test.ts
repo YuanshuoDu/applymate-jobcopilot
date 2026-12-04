@@ -2,13 +2,17 @@ import { randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
 import { spawn, type ChildProcess } from "node:child_process"
 import { connect as connectSocket } from "node:net"
-import { access, unlink } from "node:fs/promises"
+import { createServer, type Server } from "node:http"
+import { access, chmod, unlink } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 
 import { Prisma, PrismaClient } from "@prisma/client"
 import { hashApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol"
+import { bindReviewedApplicationSubmissionMaterial, canonicalJson, hashApplicationSubmissionMaterial,
+  hashReviewedApplicationMaterialProof, isApplicationSubmissionManifest, parseReviewedApplicationFillBrowserStartEvent,
+  REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA } from "@jobcopilot/shared"
 import { SignJWT } from "jose"
 import { NextRequest } from "next/server"
 import { afterAll, beforeAll, describe, expect, it, onTestFailed, vi } from "vitest"
@@ -24,6 +28,11 @@ const REDIS_URL = "redis://127.0.0.1:6379/15"
 const runId = randomUUID().replaceAll("-", "")
 const candidateName = "A B"
 const candidateEmail = `${runId.slice(0, 1)}@${runId.slice(1, 3)}.co`
+const reviewedGoal = "FULL_LOOP_REVIEWED_SOURCE: produce and review a selected-job cover letter"
+const reviewedLetter = "SYNTHETIC REVIEWED COVER LETTER — isolated fill only."
+const reviewedDestination = "https://boards.greenhouse.io/example-reviewed/jobs/1"
+const reviewedBridgeSecret = `full-loop-reviewed-bridge-${runId}`
+const reviewedBridgeSocket = join(tmpdir(), `am-${runId.slice(0, 16)}-rf.sock`)
 const ids = {
   user: `full-loop-user-${runId}`,
   foreignUser: `full-loop-foreign-${runId}`,
@@ -176,6 +185,9 @@ const describeWithServices = enabled ? describe : describe.skip
 type Child = ChildProcess & { readonly lines: string[]; readonly errors: string[] }
 type FixtureStats = {
   submitCount: number
+  reviewedGetCount: number
+  reviewedMaterialExactCount: number
+  reviewedSubmitCount: number
   blocked: string[]
   requests: string[]
   browserTrace: string[]
@@ -214,6 +226,9 @@ const { Queue } = workerRequire("bullmq") as { Queue: new (name: string, options
   add(name: string, data: unknown, options: { jobId: string }): Promise<{ id?: string; getState(): Promise<string> }>
   close(): Promise<void>
   disconnect(): Promise<void>
+  pause(): Promise<void>
+  resume(): Promise<void>
+  isPaused(): Promise<boolean>
 } }
 let site: Child | undefined
 let worker: Child | undefined
@@ -223,6 +238,13 @@ let subagentQueue: InstanceType<typeof Queue> | undefined
 let createdUsers: string[] = []
 let dbConnected = false
 let priorApplicationFillTaskGraph: string | undefined
+let priorWorkerSecret: string | undefined
+let reviewedBridge: Server | undefined
+let reviewedRouteDb: PrismaClient | undefined
+const reviewedScopes: Array<{ userId: string; sessionId: string; jobId: string }> = []
+const reviewedBridgeAttempts: Array<{ outboxId: string; status: string | null; lost: boolean }> = []
+let reviewedTargetOutboxId: string | null = null, holdReviewedRetry = false, reviewedQueuePaused = false
+let reviewedTargetScope: { userId: string; sessionId: string; predecessorTurnId: string } | null = null
 
 function checkTlsAndIsolation(): void {
   if (!enabled) return
@@ -248,7 +270,7 @@ async function assertEgressBlocked(): Promise<void> {
   }
 }
 
-function spawnFixture(mode: "site" | "worker"): Child {
+function spawnFixture(mode: "site" | "worker" | "reviewed-worker", reviewedUserId?: string): Child {
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode], {
     cwd: workerCwd,
     env: {
@@ -258,9 +280,13 @@ function spawnFixture(mode: "site" | "worker"): Child {
       AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true", AGENT_RUNTIME_PG_TEST_REQUIRED: "true",
       AGENT_TURN_REDIS_TEST_DISPOSABLE: "true", RUN_AGENT_TURN_REDIS_INTEGRATION: "1",
       CLOAK_PROXY_URL: "http://127.0.0.1:9443", APPLICATION_TASK_FULL_LOOP_SOCKET_PATH: socketPath,
+      APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH: reviewedBridgeSocket,
+      AGENT_WEB_URL: "", WEB_APP_URL: "", APPLYMATE_WEB_URL: "",
+      AGENT_WORKER_SECRET: mode === "reviewed-worker" ? reviewedBridgeSecret : "",
       APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST: mode === "worker" ? "true" : "false",
       BULLMQ_STALLED_INTERVAL_MS: "30000",
       ...(mode === "worker" ? { APPLICATION_TASK_FULL_LOOP_USER_ID: ids.user } : {}),
+      ...(mode === "reviewed-worker" ? { APPLICATION_TASK_FULL_LOOP_USER_ID: reviewedUserId } : {}),
     },
     stdio: ["pipe", "pipe", "pipe"],
   }) as Child
@@ -474,6 +500,210 @@ async function jsonResponse(response: Response): Promise<Record<string, unknown>
   const value: unknown = await response.json()
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected a JSON API response")
   return value as Record<string, unknown>
+}
+
+type ReviewedScenario = { userId: string; resumeId: string; sessionId: string; jobId: string; token: string; sourceTurnId: string; sourceRootId: string }
+
+async function pollReviewed<T>(errorCode: string, read: () => Promise<T | null>, timeoutMs = 60_000): Promise<T> {
+  const until = Date.now() + timeoutMs
+  while (Date.now() < until) {
+    const value = await read()
+    if (value !== null) return value
+    if (worker && exited(worker)) throw new Error(`${errorCode}: worker_exited`)
+    await delay(100)
+  }
+  throw new Error(errorCode)
+}
+
+async function reviewedTurnTerminal(userId: string, sessionId: string, turnId: string) {
+  return pollReviewed("reviewed_turn_terminal_timeout", async () => {
+    const turn = await testDb.agentTurn.findFirst({ where: { userId, sessionId, id: turnId } })
+    return turn && ["completed", "failed", "interrupted", "cancelled"].includes(turn.status) ? turn : null
+  })
+}
+
+/** Fixed local bridge calls the actual authenticated internal receiver. */
+async function startReviewedBridge(): Promise<void> {
+  const { db } = await import("@/lib/db")
+  reviewedRouteDb = db
+  const { POST } = await import("@/app/api/internal/agent-runtime/reviewed-fill/route")
+  const path = "/api/internal/agent-runtime/reviewed-fill"
+  const server = createServer((incoming, outgoing) => {
+    void (async () => {
+      if (incoming.method !== "POST" || incoming.url !== path) { outgoing.writeHead(404).end(); return }
+      const chunks: Buffer[] = []; let size = 0
+      for await (const chunk of incoming) {
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        size += bytes.byteLength
+        if (size > 1_024) { outgoing.writeHead(413).end(); return }
+        chunks.push(bytes)
+      }
+      const rawBody = Buffer.concat(chunks).toString("utf8")
+      const outboxId = jsonString(JSON.parse(rawBody), "outboxId")
+      if (outboxId && outboxId === reviewedTargetOutboxId && holdReviewedRetry) {
+        outgoing.writeHead(503).end(); return
+      }
+      if (outboxId && outboxId === reviewedTargetOutboxId && reviewedTargetScope && !reviewedQueuePaused) {
+        const scope = reviewedTargetScope
+        const outbox = await testDb.agentOutbox.findFirst({ where: { id: outboxId, aggregateId: scope.sessionId,
+          topic: "agent.reviewed-fill.dispatch" }, select: { payload: true } })
+        const exact = jsonString(outbox?.payload, "userId") === scope.userId
+          && jsonString(outbox?.payload, "sessionId") === scope.sessionId
+          && jsonString(outbox?.payload, "predecessorTurnId") === scope.predecessorTurnId
+        const predecessor = exact ? await testDb.agentTurn.findFirst({ where: { id: scope.predecessorTurnId,
+          userId: scope.userId, sessionId: scope.sessionId }, select: { status: true } }) : null
+        if (predecessor?.status === "completed") {
+          if (!turnQueue) throw new Error("reviewed_turn_queue_unavailable")
+          await turnQueue.pause(); reviewedQueuePaused = true
+        }
+      }
+      const secret = incoming.headers["x-agent-worker-secret"]
+      const response = await POST(new NextRequest(`http://localhost${path}`, { method: "POST", body: rawBody,
+        headers: { "content-type": "application/json", "x-agent-worker-secret": typeof secret === "string" ? secret : "" } }))
+      const body = await response.text()
+      const status = response.status === 200 ? jsonString(JSON.parse(body), "status") ?? null : null
+      const lost = Boolean(outboxId && outboxId === reviewedTargetOutboxId && reviewedQueuePaused && status === "queued" && !holdReviewedRetry)
+      if (outboxId && reviewedBridgeAttempts.length < 256) reviewedBridgeAttempts.push({ outboxId, status, lost })
+      if (lost) { holdReviewedRetry = true; outgoing.destroy(); return }
+      outgoing.writeHead(response.status, { "content-type": "application/json" }).end(body)
+    })().catch(() => { if (!outgoing.destroyed) outgoing.writeHead(500).end() })
+  })
+  reviewedBridge = server
+  await new Promise<void>((ready, reject) => {
+    server.once("error", reject); server.listen(reviewedBridgeSocket, () => { server.off("error", reject); ready() })
+  })
+  await chmod(reviewedBridgeSocket, 0o600)
+}
+
+async function stopReviewedBridge(): Promise<void> {
+  if (reviewedBridge?.listening) {
+    reviewedBridge.closeAllConnections()
+    await new Promise<void>((done, reject) => reviewedBridge!.close(error => error ? reject(error) : done()))
+  }
+  reviewedBridge = undefined
+  await unlink(reviewedBridgeSocket).catch(() => undefined)
+  await reviewedRouteDb?.$disconnect()
+  reviewedRouteDb = undefined
+}
+
+async function seedReviewedCandidate() {
+  const userId = `${ids.user}-review`, resumeId = `${ids.resume}-review`
+  if (!createdUsers.includes(userId)) {
+    await testDb.user.create({ data: { id: userId, email: `r${candidateEmail}`, name: candidateName, plan: "pro", phone: "+353000000000",
+      location: "Dublin", personaFields: [{ key: "firstName", value: "A" }, { key: "lastName", value: "B" }] } })
+    createdUsers.push(userId)
+    await testDb.resume.create({ data: { id: resumeId, userId, name: "Synthetic Resume", isDefault: true,
+      content: { basics: { name: candidateName, email: `r${candidateEmail}` }, experience: [], education: [], skills: [] } } })
+  }
+  return { userId, resumeId }
+}
+
+async function startReviewedSource(label: "positive" | "denied"): Promise<ReviewedScenario> {
+  const { userId, resumeId } = await seedReviewedCandidate()
+  if (!reviewedBridge) {
+    await stopFixture(worker)
+    if (worker && worker.exitCode !== 0) throw new Error("reviewed_previous_worker_join_unconfirmed")
+    worker = undefined
+    process.env.AGENT_WORKER_SECRET = reviewedBridgeSecret
+    await startReviewedBridge()
+    worker = spawnFixture("reviewed-worker", userId)
+    await waitLine(worker, "WORKER_READY", 90_000)
+  }
+  const scope = { userId, jobId: `full-loop-reviewed-job-${runId}-${label}`, sessionId: `full-loop-reviewed-session-${runId}-${label}` }
+  reviewedScopes.push(scope)
+  await testDb.job.create({ data: { id: scope.jobId, userId, company: "ApplyMate Synthetic Fixture Employer", role: "Software Engineer",
+    location: "Dublin", url: reviewedDestination, description: "Synthetic selected-job description for isolated reviewed form-fill testing.",
+    keywords: "TypeScript", score: 92, workflowState: "ready_to_apply", status: "saved" } })
+  await testDb.agentSession.create({ data: { id: scope.sessionId, userId, goal: "Review a synthetic job application", status: "running", source: "application_full_loop" } })
+  const token = await signedBearer(userId)
+  const { POST: message } = await import("@/app/api/agent/sessions/[id]/messages/route")
+  const response = await message(apiRequest(`/api/agent/sessions/${scope.sessionId}/messages`, token, "POST", {
+    clientMessageId: `reviewed-source-${runId}-${label}`, delivery: "follow_up",
+    content: [{ type: "text", text: reviewedGoal }], selectedJobPreparation: { jobId: scope.jobId },
+  }), { params: Promise.resolve({ id: scope.sessionId }) })
+  expect(response.status).toBe(202)
+  const sourceTurnId = jsonString(await jsonResponse(response), "turnId")
+  if (!sourceTurnId) throw new Error("reviewed_source_turn_missing")
+  const turn = await reviewedTurnTerminal(userId, scope.sessionId, sourceTurnId)
+  if (turn.status !== "completed") throw new Error(`reviewed_source_turn_failed: ${diagnosticMachineErrorCode(turn.error) ?? "unknown"}`)
+  expect(turn).toMatchObject({ source: "user", executionMode: "canonical_task_graph", input: { selectedJobPreparation: { jobId: scope.jobId } } })
+  if (!turn.rootTaskId) throw new Error("reviewed_source_root_missing")
+  return { ...scope, resumeId, token, sourceTurnId, sourceRootId: turn.rootTaskId }
+}
+
+async function readReviewedSourceProof(scenario: ReviewedScenario) {
+  const { userId, sessionId, jobId, sourceTurnId, sourceRootId } = scenario
+  const children = await testDb.subAgentTask.findMany({ where: { sessionId, turnId: sourceTurnId, rootTaskId: sourceRootId,
+    role: { in: ["writer", "reviewer"] }, status: "completed" }, select: { id: true, role: true, result: true } })
+  expect(children.map(child => child.role).sort()).toEqual(["reviewer", "writer"])
+  const writer = children.find(child => child.role === "writer")!, reviewer = children.find(child => child.role === "reviewer")!
+  const draft = jsonRecord(jsonRecord(writer.result)?.structuredResult), checked = jsonRecord(jsonRecord(reviewer.result)?.structuredResult)
+  const artifact = jsonRecord(draft?.artifactRef), checkedArtifact = jsonRecord(checked?.artifactRef)
+  const artifactId = jsonString(artifact, "artifactId"), contentHash = jsonString(artifact, "contentHash"), sourceDigest = jsonString(artifact, "sourceDigest")
+  const reviewHash = jsonString(checked, "reviewHash"), version = artifact?.version
+  if (!artifactId || !contentHash || !sourceDigest || !reviewHash || typeof version !== "number" || !Number.isSafeInteger(version)
+    || draft?.role !== "writer" || draft.status !== "completed" || checked?.role !== "reviewer" || checked.status !== "completed"
+    || checked.reviewStatus !== "passed" || canonicalJson(checkedArtifact) !== canonicalJson(artifact)) throw new Error("reviewed_source_result_invalid")
+  const where = { userId, sessionId, jobId, artifactId, version }
+  const [versions, reviews, graph] = await Promise.all([
+    testDb.agentArtifactVersion.findMany({ where, select: { taskId: true, content: true, contentHash: true, sourceDigest: true } }),
+    testDb.agentArtifactReview.findMany({ where, select: { taskId: true, toolCallId: true, status: true, reviewHash: true } }),
+    testDb.agentItem.findFirstOrThrow({ where: { sessionId, turnId: sourceTurnId, taskId: sourceRootId, type: "task_graph" }, select: { revision: true } }),
+  ])
+  expect(versions).toHaveLength(1)
+  expect(versions[0]?.content === reviewedLetter).toBe(true)
+  expect(versions[0]).toMatchObject({ taskId: writer.id, contentHash, sourceDigest })
+  expect(reviews).toHaveLength(1)
+  expect(reviews[0]).toMatchObject({ taskId: reviewer.id, status: "passed", reviewHash })
+  return { jobId, sourceTurnId, rootTaskId: sourceRootId, graphRevision: graph.revision, writerTaskId: writer.id,
+    reviewerTaskId: reviewer.id, reviewerToolCallId: reviews[0]!.toolCallId, reviewHash, artifactId, version, contentHash, sourceDigest }
+}
+
+async function issueReviewedWait(scenario: ReviewedScenario, label: string) {
+  const { POST: review } = await import("@/app/api/agent/sessions/[id]/reviewed-application-review/route")
+  const { userId, sessionId, jobId, sourceTurnId, token } = scenario
+  const response = await review(apiRequest(`/api/agent/sessions/${sessionId}/reviewed-application-review`, token, "POST", {
+    sourceTurnId, idempotencyKey: `reviewed-review-${runId}-${label}`,
+  }), { params: Promise.resolve({ id: sessionId }) })
+  expect(response.status).toBe(202)
+  const reviewTurnId = jsonString(await jsonResponse(response), "turnId")
+  if (!reviewTurnId) throw new Error("reviewed_application_review_turn_missing")
+  const approvalId = `reviewed-application-review:${reviewTurnId}`, waitItemId = `agent-wait:approval:${approvalId}`
+  const approval = await pollReviewed("reviewed_application_wait_timeout", async () => {
+    const turn = await testDb.agentTurn.findFirst({ where: { id: reviewTurnId, sessionId, userId }, select: { status: true, error: true, leaseOwnerId: true } })
+    if (turn?.status === "failed") throw new Error(`reviewed_application_review_failed: ${diagnosticMachineErrorCode(turn.error) ?? "unknown"}`)
+    return turn?.status === "waiting_for_approval" && turn.leaseOwnerId === null ? testDb.agentApproval.findUnique({ where: { id: approvalId } }) : null
+  })
+  expect(approval).toMatchObject({ userId, sessionId, jobId, turnId: reviewTurnId, type: "review_application", status: "pending" })
+  if (!approval.taskId || !approval.expiresAt) throw new Error("reviewed_approval_scope_missing")
+  const applicationTaskId = approval.taskId
+  expect(await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } })).toMatchObject({
+    userId, sessionId, jobId, status: "waiting_for_user", checkpoint: "materials_ready", fillTurnId: null,
+  })
+  expect(await testDb.agentItem.findUniqueOrThrow({ where: { id: waitItemId } })).toMatchObject({ sessionId, turnId: reviewTurnId,
+    type: "approval_request", status: "started", revision: 0,
+    content: { waitKind: "approval", approvalId, action: "review_application", impact: { externalSubmission: false, jobId } } })
+  const path = `/api/agent/sessions/${sessionId}/approvals/${approvalId}`, context = { params: Promise.resolve({ id: sessionId, approvalId }) }
+  const receipt = await import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route")
+  const nonceResponse = await receipt.GET(apiRequest(path, token, "GET"), context)
+  expect(nonceResponse.status).toBe(200)
+  const receiptNonce = jsonString(await jsonResponse(nonceResponse), "receiptNonce")
+  expect(Boolean(receiptNonce && /^[a-f0-9]{64}$/.test(receiptNonce))).toBe(true)
+  const revision = await testDb.agentTurn.findUniqueOrThrow({ where: { id: reviewTurnId }, select: { revision: true } })
+  return { approvalId, waitItemId, reviewTurnId, applicationTaskId, expiresAt: approval.expiresAt,
+    approve: (decisionLabel: string, ownerToken = token) => receipt.POST(apiRequest(path, ownerToken, "POST", {
+      clientMessageId: `reviewed-decision-${runId}-${decisionLabel}`, expectedTurnId: reviewTurnId, expectedRevision: revision.revision,
+      decision: "approved", receiptNonce,
+    }), context) }
+}
+
+async function assertNoReviewedSubmit(sessionId: string, applicationTaskId: string, userId: string, jobId: string) {
+  expect(await testDb.submissionAttempt.count({ where: { userId, jobId } })).toBe(0)
+  expect(await testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" } })).toBe(0)
+  expect((await submitQueueJobs()).filter(job => jsonString(job.data, "applicationTaskId") === applicationTaskId)).toHaveLength(0)
+  const stats = await requestFixtureStats()
+  expect(stats.reviewedSubmitCount).toBe(0)
+  expect(stats.blocked).toEqual([])
 }
 
 async function answerResumeFailureCategory(response: Response): Promise<string> {
@@ -860,21 +1090,23 @@ async function cleanRunArtifacts(): Promise<void> {
     await unlink(socketPath).catch(() => undefined)
     return
   }
-  const [submitOutbox, task, sessionTurns, sessionSubagents] = await Promise.all([
-    testDb.agentOutbox.findMany({ where: { aggregateId: ids.session, topic: "application.submit.dispatch" }, select: { payload: true } }),
-    gateTaskId ? testDb.applicationTask.findUnique({ where: { id: gateTaskId }, select: { workerTaskId: true } }) : Promise.resolve(null),
-    testDb.agentTurn.findMany({ where: { sessionId: ids.session }, select: { id: true } }),
-    testDb.subAgentTask.findMany({ where: { sessionId: ids.session }, select: { id: true } }),
+  const sessionIds = [ids.session, ...reviewedScopes.map(scope => scope.sessionId)]
+  const [submitOutbox, tasks, sessionTurns, sessionSubagents] = await Promise.all([
+    testDb.agentOutbox.findMany({ where: { aggregateId: { in: sessionIds }, topic: "application.submit.dispatch" }, select: { payload: true } }),
+    testDb.applicationTask.findMany({ where: { sessionId: { in: sessionIds } }, select: { id: true, workerTaskId: true } }),
+    testDb.agentTurn.findMany({ where: { sessionId: { in: sessionIds } }, select: { id: true } }),
+    testDb.subAgentTask.findMany({ where: { sessionId: { in: sessionIds } }, select: { id: true } }),
   ])
   const ownedSubmitJobIds = new Set(submitOutbox.map(row => jsonString(row.payload, "workerTaskId")).filter((id): id is string => Boolean(id)))
-  if (task?.workerTaskId) ownedSubmitJobIds.add(task.workerTaskId)
+  for (const task of tasks) if (task.workerTaskId) ownedSubmitJobIds.add(task.workerTaskId)
+  const ownedApplicationTaskIds = new Set(tasks.map(task => task.id))
   const ownedTurnIds = new Set(sessionTurns.map(turnRow => turnRow.id))
   const ownedSubagentTaskIds = new Set(sessionSubagents.map(taskRow => taskRow.id))
   const queueCleanupDeadline = Date.now() + 20_000
   const queueCleanup = await Promise.allSettled([
     removeScopedQueueJobs(applyQueue, job => {
       const applicationTaskId = jsonString(job.data, "applicationTaskId")
-      return Boolean(job.id && ownedSubmitJobIds.has(job.id)) || (gateTaskId !== undefined && applicationTaskId === gateTaskId)
+      return Boolean(job.id && ownedSubmitJobIds.has(job.id)) || (applicationTaskId !== undefined && ownedApplicationTaskIds.has(applicationTaskId))
     }, queueCleanupDeadline),
     removeScopedQueueJobs(turnQueue, job => {
       const turnId = jsonString(job.data, "turnId")
@@ -886,7 +1118,8 @@ async function cleanRunArtifacts(): Promise<void> {
     }, queueCleanupDeadline),
   ])
   const failedQueueCleanup = queueCleanup.some(result => result.status === "rejected")
-  await testDb.agentOutbox.deleteMany({ where: { aggregateId: ids.session } })
+  await testDb.agentOutbox.deleteMany({ where: { aggregateId: { in: sessionIds } } })
+  for (const { userId, jobId } of reviewedScopes) await testDb.agentArtifact.deleteMany({ where: { userId, jobId } })
   if (createdUsers.length) await testDb.user.deleteMany({ where: { id: { in: createdUsers } } })
   await unlink(socketPath).catch(() => undefined)
   if (failedQueueCleanup) throw new Error("Scoped BullMQ cleanup left owned jobs behind")
@@ -903,6 +1136,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   beforeAll(async () => {
     // This fixture creates a TaskGraph-bound fill; exercise the matching production PATCH route.
     priorApplicationFillTaskGraph = process.env.ENABLE_APPLICATION_FILL_TASKGRAPH
+    priorWorkerSecret = process.env.AGENT_WORKER_SECRET
     process.env.ENABLE_APPLICATION_FILL_TASKGRAPH = "1"
     checkTlsAndIsolation()
     if (!enabled) return
@@ -921,7 +1155,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
 
   afterAll(async () => {
     let cleanupError: unknown
-    try { await stopFixture(worker) } catch (error) { cleanupError = error }
+    holdReviewedRetry = false
+    if (reviewedQueuePaused && turnQueue) try { await turnQueue.resume(); reviewedQueuePaused = false } catch (error) { cleanupError = error }
+    try { await stopFixture(worker) } catch (error) { cleanupError ??= error }
+    try { await stopReviewedBridge() } catch (error) { cleanupError ??= error }
     try { await stopFixture(site) } catch (error) { cleanupError ??= error }
     try { await cleanRunArtifacts() } catch (error) { cleanupError ??= error }
     const queueCloseDeadline = Date.now() + 4_000
@@ -929,6 +1166,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     try { await closeQueueWithinDeadline(turnQueue, queueCloseDeadline) } catch (error) { cleanupError ??= error }
     try { await closeQueueWithinDeadline(subagentQueue, queueCloseDeadline) } catch (error) { cleanupError ??= error }
     try { await testDb.$disconnect(); dbConnected = false } catch (error) { cleanupError ??= error }
+    if (priorWorkerSecret === undefined) delete process.env.AGENT_WORKER_SECRET
+    else process.env.AGENT_WORKER_SECRET = priorWorkerSecret
     if (priorApplicationFillTaskGraph === undefined) delete process.env.ENABLE_APPLICATION_FILL_TASKGRAPH
     else process.env.ENABLE_APPLICATION_FILL_TASKGRAPH = priorApplicationFillTaskGraph
     if (cleanupError) throw cleanupError
@@ -1316,6 +1555,156 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     }
     expect(redeliveryEvent.jobId).toBe(workerTaskId)
     expect((await requestFixtureStats()).submitCount).toBe(1)
+  }, 300_000)
+
+  it("rejects a stale reviewed source before creating a Fill or submit approval", async () => {
+    const scenario = await startReviewedSource("denied")
+    await readReviewedSourceProof(scenario)
+    const { approvalId, waitItemId, applicationTaskId, approve } = await issueReviewedWait(scenario, "denied")
+    const before = await requestFixtureStats()
+    await testDb.job.update({ where: { id: scenario.jobId, userId: scenario.userId },
+      data: { description: "Synthetic description changed after the verified review." } })
+    const stale = await approve("stale")
+    expect(stale.status).toBe(409)
+    expect(await jsonResponse(stale)).toMatchObject({ error: { code: "wait_scope_mismatch" } })
+    expect(await testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId } })).toMatchObject({ status: "pending", decidedAt: null, consumedAt: null })
+    expect(await testDb.agentItem.findUniqueOrThrow({ where: { id: waitItemId } })).toMatchObject({ status: "started", revision: 0 })
+    expect(await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } })).toMatchObject({
+      fillTurnId: null, workerTaskId: null, status: "waiting_for_user", checkpoint: "materials_ready" })
+    expect(await testDb.applicationTaskEvent.count({ where: { taskId: applicationTaskId,
+      type: { in: ["reviewed_material_source_bound", "reviewed_application_fill_browser_started", "form_filled"] } } })).toBe(0)
+    expect(await testDb.agentOutbox.count({ where: { aggregateId: scenario.sessionId, topic: "agent.reviewed-fill.dispatch" } })).toBe(0)
+    expect(await testDb.agentApproval.count({ where: { userId: scenario.userId, sessionId: scenario.sessionId, type: "submit_application" } })).toBe(0)
+    const after = await requestFixtureStats()
+    expect(after.submitCount).toBe(before.submitCount)
+    expect(after.reviewedGetCount).toBe(before.reviewedGetCount)
+    expect(after.reviewedMaterialExactCount).toBe(before.reviewedMaterialExactCount)
+    await assertNoReviewedSubmit(scenario.sessionId, applicationTaskId, scenario.userId, scenario.jobId)
+  }, 300_000)
+
+  it("restarts the publisher after a lost handoff acknowledgement and fills the same reviewed material once", async () => {
+    const bridgeOffset = reviewedBridgeAttempts.length
+    const scenario = await startReviewedSource("positive"), proof = await readReviewedSourceProof(scenario)
+    const { userId, sessionId, jobId, sourceTurnId, resumeId } = scenario
+    const { approvalId, waitItemId, reviewTurnId, applicationTaskId, approve } = await issueReviewedWait(scenario, "positive")
+    const before = await requestFixtureStats()
+    if (!turnQueue || !worker) throw new Error("reviewed_worker_or_turn_queue_unavailable")
+    const original = worker
+    await turnQueue.pause()
+    try {
+      const decision = await approve("positive")
+      expect(decision.status).toBe(202)
+      expect(await jsonResponse(decision)).toMatchObject({ waitId: approvalId, turnId: reviewTurnId, status: "approved", disposition: "resolved" })
+      const outboxes = await testDb.agentOutbox.findMany({ where: { topic: "agent.reviewed-fill.dispatch", aggregateId: sessionId } })
+      expect(outboxes).toHaveLength(1)
+      const handoff = outboxes[0]!
+      reviewedTargetOutboxId = handoff.id
+      reviewedTargetScope = { userId, sessionId, predecessorTurnId: reviewTurnId }
+      expect(handoff).toMatchObject({ idempotencyKey: `agent-reviewed-fill:${approvalId}`, publishedAt: null, attemptCount: 0 })
+      expect(handoff.payload).toEqual({ schemaVersion: "agent-harness.v2.reviewed-fill-handoff.v1", approvalId, userId,
+        sessionId, applicationTaskId, predecessorTurnId: reviewTurnId })
+      await pollReviewed("reviewed_fill_deferred_delivery_missing", async () => reviewedBridgeAttempts.some(
+        attempt => attempt.outboxId === handoff.id && attempt.status === "deferred" && !attempt.lost) ? true : null, 30_000)
+      expect(await testDb.agentOutbox.findUniqueOrThrow({ where: { id: handoff.id }, select: { publishedAt: true, attemptCount: true } }))
+        .toEqual({ publishedAt: null, attemptCount: 0 })
+      expect(await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId }, select: { fillTurnId: true } }))
+        .toEqual({ fillTurnId: null })
+      expect((await requestFixtureStats()).reviewedGetCount).toBe(before.reviewedGetCount)
+      await turnQueue.resume()
+
+      await pollReviewed("reviewed_fill_lost_ack_missing", async () => reviewedBridgeAttempts.some(
+        attempt => attempt.outboxId === handoff.id && attempt.status === "queued" && attempt.lost) ? true : null, 60_000)
+      expect(reviewedQueuePaused).toBe(true)
+      const review = await reviewedTurnTerminal(userId, sessionId, reviewTurnId)
+      expect(review).toMatchObject({ status: "completed", executionMode: "canonical_task_graph", leaseOwnerId: null, leaseExpiresAt: null })
+      const root = await testDb.subAgentTask.findFirstOrThrow({ where: { id: review.rootTaskId ?? "", rootTaskId: review.rootTaskId ?? "",
+        sessionId, turnId: reviewTurnId, parentTaskId: null, role: "orchestrator", taskType: "root" } })
+      expect(root).toMatchObject({ status: "completed", attemptCount: 1, failureReason: null, leaseOwner: null,
+        result: { status: "completed", stepCount: 1, toolCallCount: 0, waitId: null,
+          finalItemId: `turn:${reviewTurnId}:item:final:reviewed-application-review:terminal:${reviewTurnId}` } })
+      expect(await testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId } })).toMatchObject({ status: "approved", consumedAt: null })
+      expect(await testDb.agentItem.findUniqueOrThrow({ where: { id: waitItemId } })).toMatchObject({ status: "completed", revision: 1,
+        content: { decision: "approved", responseAvailable: true } })
+      expect(await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: "reviewed_material_source_bound" },
+        select: { actor: true, data: true } })).toEqual([{ actor: "user", data: {
+        schemaVersion: "agent-harness.v2.reviewed-material-source-binding.v1", approvalId, reviewTurnId, userId,
+        sessionId, applicationTaskId, jobId, sourceTurnId } }])
+      expect(await testDb.agentOutbox.findUniqueOrThrow({ where: { id: handoff.id }, select: { publishedAt: true, attemptCount: true } }))
+        .toEqual({ publishedAt: null, attemptCount: 0 })
+      const queuedTask = await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } })
+      const fillTurnId = queuedTask.fillTurnId
+      if (!fillTurnId) throw new Error("reviewed_fill_turn_missing")
+      expect((await requestFixtureStats()).reviewedGetCount).toBe(before.reviewedGetCount)
+      expect(await testDb.applicationTaskEvent.count({ where: { taskId: applicationTaskId, type: "reviewed_application_fill_browser_started" } })).toBe(0)
+      await assertNoReviewedSubmit(sessionId, applicationTaskId, userId, jobId)
+
+      await stopFixture(original)
+      expect(original.exitCode).toBe(0)
+      worker = spawnFixture("reviewed-worker", userId)
+      await waitLine(worker, "WORKER_READY", 90_000)
+      holdReviewedRetry = false
+      const published = await pollReviewed("reviewed_fill_lost_ack_recovery_timeout", async () => {
+        const current = await testDb.agentOutbox.findUniqueOrThrow({ where: { id: handoff.id }, select: { publishedAt: true, attemptCount: true } })
+        return current.publishedAt ? current : null
+      }, 30_000)
+      expect(published.attemptCount).toBe(1)
+      const attempts = reviewedBridgeAttempts.slice(bridgeOffset).filter(attempt => attempt.outboxId === handoff.id && attempt.status !== "deferred")
+      expect(attempts.map(({ status, lost }) => ({ status, lost }))).toEqual([{ status: "queued", lost: true }, { status: "duplicate", lost: false }])
+      expect(await turnQueue.isPaused()).toBe(true)
+      await turnQueue.resume(); reviewedQueuePaused = false
+      const fill = await pollReviewed("reviewed_fill_form_filled_timeout", async () => {
+        const task = await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } })
+        if (task.status === "failed") throw new Error(`reviewed_fill_failed: ${diagnosticMachineErrorCode(task.error) ?? "unknown"}`)
+        return task.status === "waiting_for_authorization" && task.checkpoint === "form_filled" ? task : null
+      }, 150_000)
+      expect(fill).toMatchObject({ userId, resumeId, fillTurnId, fillTurnUserId: userId, sessionId, fillTurnSessionId: sessionId, jobId })
+      const turns = await testDb.agentTurn.findMany({ where: { userId, sessionId }, select: { id: true, input: true, executionMode: true } })
+      expect(turns.map(turn => turn.id).sort()).toEqual([fillTurnId, reviewTurnId, sourceTurnId].sort())
+      expect(turns.find(turn => turn.id === fillTurnId)).toMatchObject({ executionMode: "canonical_task_graph", input: {
+        clientMessageId: handoff.idempotencyKey, reviewedApplicationMaterialSource: { schemaVersion: REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, sourceTurnId } } })
+      expect(await testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch", idempotencyKey: `turn-dispatch:${fillTurnId}` } })).toBe(1)
+      expect(await testDb.agentInput.count({ where: { userId, sessionId, clientMessageId: handoff.idempotencyKey, targetTurnId: fillTurnId } })).toBe(1)
+      const browserProofs = await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
+        type: "reviewed_application_fill_browser_started", actor: "worker" }, select: { data: true } })
+      expect(browserProofs).toHaveLength(1)
+      const browserBinding = parseReviewedApplicationFillBrowserStartEvent(browserProofs[0]?.data)
+      if (!browserBinding) throw new Error("reviewed_fill_browser_binding_invalid")
+      expect(browserBinding).toMatchObject({ jobId, applicationTaskId, fillTurnId, userId, sessionId, proof })
+      expect(await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: "form_filled", actor: "worker" },
+        select: { data: true } })).toEqual([{ data: { turnId: fillTurnId } }])
+      const reviewedCoverLetterHash = await hashReviewedApplicationMaterialProof(proof)
+      if (!reviewedCoverLetterHash) throw new Error("reviewed_source_proof_hash_invalid")
+      const manifest = await testDb.agentArtifact.findUniqueOrThrow({ where: { id: `application:${applicationTaskId}` } })
+      expect(manifest).toMatchObject({ userId, jobId, artifactType: "application", lifecycle: "base" })
+      expect(isApplicationSubmissionManifest(manifest.content)).toBe(true)
+      const approvals = await testDb.agentApproval.findMany({ where: { userId, sessionId, type: "submit_application" } })
+      expect(approvals).toHaveLength(1)
+      const submit = approvals[0]!
+      const receiptPayload = { applicationTaskId, jobId, resumeId: fill.resumeId, coverLetterId: fill.coverLetterId }
+      expect(submit).toMatchObject({ status: "pending", consumedAt: null, decidedAt: null, jobId, taskId: applicationTaskId, turnId: fillTurnId })
+      expect(canonicalJson(submit.payload) === canonicalJson(receiptPayload)).toBe(true)
+      const approvedMaterial = await bindReviewedApplicationSubmissionMaterial(submit.payload, browserBinding.proof)
+      if (!approvedMaterial) throw new Error("reviewed_submit_material_binding_invalid")
+      expect(approvedMaterial.reviewedCoverLetterHash === reviewedCoverLetterHash).toBe(true)
+      expect(submit.materialHash === await hashApplicationSubmissionMaterial(approvedMaterial)).toBe(true)
+      expect(canonicalJson(manifest.content) === canonicalJson({ schemaVersion: "agent-harness.application-submission.v2", ...approvedMaterial, answersHash: submit.answersHash })).toBe(true)
+      expect(manifest.hash === `sha256:${submit.resourceHash}`).toBe(true)
+      expect(await testDb.agentItem.findUniqueOrThrow({ where: { id: `agent-wait:approval:${submit.id}` } })).toMatchObject({
+        sessionId, turnId: fillTurnId, type: "approval_request", status: "started", content: { approvalId: submit.id, action: "submit_application" } })
+      const after = await pollReviewed("reviewed_letter_exact_browser_readback_missing", async () => {
+        const stats = await requestFixtureStats()
+        return stats.reviewedMaterialExactCount > before.reviewedMaterialExactCount ? stats : null
+      }, 20_000)
+      expect(after.submitCount).toBe(before.submitCount)
+      expect(after.reviewedGetCount).toBeGreaterThan(before.reviewedGetCount)
+      await assertNoReviewedSubmit(sessionId, applicationTaskId, userId, jobId)
+    } finally {
+      holdReviewedRetry = false
+      reviewedTargetOutboxId = null
+      reviewedTargetScope = null
+      if (await turnQueue.isPaused()) await turnQueue.resume()
+      reviewedQueuePaused = false
+    }
   }, 300_000)
 })
 
