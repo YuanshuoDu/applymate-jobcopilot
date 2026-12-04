@@ -1,9 +1,12 @@
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { callLlm, loadWorkerAiConfig } from "@jobcopilot/shared";
-import type { ApplicationSubmitIdentity } from "../queue/application-submit-fence.js";
+import { lockApplicationSubmitFence, type ApplicationSubmitIdentity } from "../queue/application-submit-fence.js";
+import { createPgApprovalStore } from "../runtime/approval/pg-store.js";
 import { turnEngineTenantTransaction } from "../runtime/turns/turn-engine-owner-sql.js";
 import { generateResumePdf, type ResumeContent } from "./resume-pdf.js";
+import { acquireSourceMaterialFence } from "./source-material-fence.js";
 import { tailorResumeKeywords } from "./tailor-resume.js";
+import { readReviewedApplicationSubmitMaterial, readReviewedApplicationSubmitSelection } from "./reviewed-application-submit-material.js";
 
 export interface TaskContext {
   persona: Record<string, string>;
@@ -20,10 +23,7 @@ type PersonaSource = {
   name?: string | null; email?: string | null; phone?: string | null; location?: string | null; linkedin?: string | null;
   personaFields?: Array<{ key: string; value: string }> | null;
 };
-type ReviewedTaskRow = PersonaSource & {
-  accountStatus: string; role: string | null; company: string | null; keywords: string | null; url: string | null;
-  resumeContent: unknown; confirmedAnswers: unknown;
-};
+type ReviewedUserRow = PersonaSource & { accountStatus: string };
 
 export async function loadTaskContext(
   pool: Pool,
@@ -130,33 +130,46 @@ export async function loadTaskContext(
 
 async function loadReviewedSubmitContext(pool: Pool, scope: ApplicationSubmitIdentity): Promise<TaskContext> {
   const { applicationTaskId, userId, jobId, sessionId, fillTurnId } = scope;
-  const row = await turnEngineTenantTransaction(pool, userId, async client => {
-    const result = await client.query<ReviewedTaskRow>(
-      `SELECT usr.name, usr.email, usr.phone, usr.location, usr.linkedin, usr."personaFields", usr."accountStatus",
-         job.role, job.company, job.keywords, job.url, resume.content AS "resumeContent", app."confirmedAnswers"
-       FROM "application_tasks" app
-       JOIN "User" usr ON usr.id = app."userId"
-       JOIN "Job" job ON job.id = app."jobId" AND job."userId" = app."userId"
-       JOIN "Resume" resume ON resume.id = app."resumeId" AND resume."userId" = app."userId"
-       WHERE app.id = $1 AND app."userId" = $2 AND app."jobId" = $3 AND app."sessionId" = $4
-         AND app."fillTurnId" = $5 AND app."fillTurnSessionId" = $4 AND app."fillTurnUserId" = $2 LIMIT 2`,
-      [applicationTaskId, userId, jobId, sessionId, fillTurnId],
-    );
-    return result.rows.length === 1 ? result.rows[0] : null;
+  const snapshot = await turnEngineTenantTransaction(pool, userId, async client => {
+    const transactionClient = client as PoolClient;
+    await acquireSourceMaterialFence(transactionClient, [userId]);
+    if (await lockApplicationSubmitFence(transactionClient, scope) !== "current") return null;
+    const selection = await readReviewedApplicationSubmitSelection(client, scope);
+    if (selection.kind !== "selected") return null;
+    const approval = await createPgApprovalStore(pool, { userId })
+      .inspectSubmissionInTransaction(transactionClient, scope.approvalId, scope);
+    if (!approval || approval.status !== "consumed" || !approval.consumedAt) return null;
+    const material = await readReviewedApplicationSubmitMaterial({
+      client: transactionClient, identity: scope, sourceTurnId: selection.sourceTurnId,
+      approval: { ...approval.scope, payload: approval.payload }, currentSource: true, includeResumeSource: true,
+    });
+    if (!material?.reviewedCoverLetter || !material.resumeSource) return null;
+    const [users, tasks] = await Promise.all([
+      client.query<ReviewedUserRow>(
+        `SELECT name, email, phone, location, linkedin, "personaFields", "accountStatus"
+           FROM "User" WHERE id = $1 AND "accountStatus" = 'active'`, [userId],
+      ),
+      client.query<{ confirmedAnswers: unknown }>(
+        `SELECT "confirmedAnswers" FROM "application_tasks" WHERE "id"=$1 AND "userId"=$2 AND "jobId"=$3
+           AND "sessionId"=$4 AND "fillTurnId"=$5 AND "fillTurnSessionId"=$4 AND "fillTurnUserId"=$2`,
+        [applicationTaskId, userId, jobId, sessionId, fillTurnId],
+      ),
+    ]);
+    return users.rows.length === 1 && tasks.rows.length === 1
+      ? { user: users.rows[0]!, answers: tasks.rows[0]!.confirmedAnswers, ...material.resumeSource } : null;
   });
-  const applyUrl = row?.url?.trim();
-  if (!row || row.accountStatus !== "active" || !applyUrl ||
-    !row.resumeContent || typeof row.resumeContent !== "object" || Array.isArray(row.resumeContent)) {
+  const applyUrl = snapshot?.job.url?.trim();
+  if (!snapshot || !applyUrl || !snapshot.baseResume.content || typeof snapshot.baseResume.content !== "object"
+    || Array.isArray(snapshot.baseResume.content)) {
     throw new Error("Reviewed application context is unavailable.");
   }
-  const persona = buildPersona(row);
+  const persona = buildPersona(snapshot.user);
   delete persona.coverLetter;
-  // Match the reviewed Fill's deterministic PDF preparation for the bound resume.
-  const jobKeywords = (row.keywords ?? "").slice(0, 8_000);
-  const resumeTempPath = await generateResumePdf(userId, tailorResumeKeywords(row.resumeContent as ResumeContent, jobKeywords));
+  const jobKeywords = (snapshot.job.keywords ?? "").slice(0, 8_000);
+  const resumeTempPath = await generateResumePdf(userId, tailorResumeKeywords(snapshot.baseResume.content as ResumeContent, jobKeywords));
   return {
-    persona, jobTitle: row.role ?? "", jobCompany: row.company ?? "", jobKeywords, applyUrl,
-    coverLetterText: null, resumeTempPath, confirmedAnswers: parseConfirmedAnswers(row.confirmedAnswers, true),
+    persona, jobTitle: snapshot.job.role, jobCompany: snapshot.job.company, jobKeywords, applyUrl,
+    coverLetterText: null, resumeTempPath, confirmedAnswers: parseConfirmedAnswers(snapshot.answers, true),
   };
 }
 
