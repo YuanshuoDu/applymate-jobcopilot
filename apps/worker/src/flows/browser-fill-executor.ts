@@ -2,7 +2,7 @@ import { assertValid, schemaVersion } from "@jobcopilot/agent-protocol";
 import { Type, type Static } from "@sinclair/typebox";
 import type { Page } from "playwright-core";
 import type { AtsSourceKey } from "@jobcopilot/shared/ats-url";
-import { runGreenhouseFlow } from "./greenhouse-flow.js";
+import { runGreenhouseFlow, type ReviewedGreenhouseCoverLetter } from "./greenhouse-flow.js";
 import { runLeverFlow } from "./lever-flow.js";
 import { runPersonioFlow } from "./personio-flow.js";
 import { runSmartRecruitersFlow } from "./smartrecruiters-flow.js";
@@ -43,6 +43,8 @@ export interface BrowserFillExecutorContext {
   pattern?: FormPatternRow | null;
   aiAvailable?: boolean;
   harnessConfig?: Omit<HarnessConfig, "dryRun" | "mode" | "maxTurns">;
+  /** Private server-owned content captured from the exact reviewed fill proof. */
+  reviewedCoverLetter?: ReviewedGreenhouseCoverLetter;
 }
 
 export function parseFillFormInput(input: unknown): FillFormInput {
@@ -56,6 +58,13 @@ export function parseFillFormInput(input: unknown): FillFormInput {
 export async function executeBrowserFill(input: unknown, context: BrowserFillExecutorContext): Promise<HarnessResult> {
   const value = parseFillFormInput(input);
   const strategy = selectFillStrategy({ atsType: value.atsType, pattern: context.pattern, aiAvailable: context.aiAvailable });
+  const reviewed = context.reviewedCoverLetter;
+  if (reviewed && (value.submit !== false || strategy.kind !== "deterministic" || strategy.atsType !== "greenhouse")) {
+    return {
+      status: "manual", error: "Reviewed material requires the Greenhouse fill-for-review path.", durationMs: 0,
+      reviewReady: false, classification: "waiting_for_user", waitReason: "stale_review",
+    };
+  }
   const task: ApplyTask = {
     jobId: value.jobId, applyUrl: value.applyUrl, persona: value.persona, jobTitle: value.jobTitle,
     jobCompany: value.jobCompany, jobKeywords: value.jobKeywords, jobDescription: value.jobDescription,
@@ -70,7 +79,9 @@ export async function executeBrowserFill(input: unknown, context: BrowserFillExe
     return { status: "manual", error: wait.message, durationMs: 0, classification: "waiting_for_user", waitReason: wait.reason };
   }
   if (strategy.kind === "pattern") return replayPatternForReview(context.page, strategy.pattern, value.persona);
-  if (strategy.kind === "deterministic") return withDeterministicEvidence(await runDeterministicFlow(strategy.atsType, context.page, task));
+  if (strategy.kind === "deterministic") {
+    return withDeterministicEvidence(await runDeterministicFlow(strategy.atsType, context.page, task, reviewed));
+  }
 
   const harness = new AgentHarness({
     userId: context.harnessConfig?.userId ?? "runtime",
@@ -95,9 +106,11 @@ function withDeterministicEvidence(result: HarnessResult): HarnessResult {
   return { ...result, ...(Object.keys(mappings).length ? { fieldMappings: mappings, mappingArtifact: createFormMappingArtifact(mappings, "deterministic") } : {}), ...(items.length ? { items } : {}) };
 }
 
-async function runDeterministicFlow(atsType: AtsSourceKey, page: Page, task: ApplyTask): Promise<HarnessResult> {
+async function runDeterministicFlow(
+  atsType: AtsSourceKey, page: Page, task: ApplyTask, reviewed?: ReviewedGreenhouseCoverLetter,
+): Promise<HarnessResult> {
   switch (atsType) {
-    case "greenhouse": return runGreenhouseFlow(page, task);
+    case "greenhouse": return runGreenhouseFlow(page, task, reviewed);
     case "lever": return runLeverFlow(page, task);
     case "workday": return runWorkdayFlow(page, task);
     case "personio": return runPersonioFlow(page, task);
