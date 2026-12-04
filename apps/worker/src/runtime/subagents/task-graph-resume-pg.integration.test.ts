@@ -41,7 +41,7 @@ import { commitTurnTerminal } from "../turns/turn-engine-terminal-commit.js"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
 import { buildModelRequest } from "../turns/turn-engine-messages.js"
 import { claimTurnLease, parseTurnJobPayload, releaseTurnLease, type TurnLease } from "../turns/lease.js"
-import { turnJobId } from "../turns/recovery-scanner.js"
+import { TURN_DISPATCH_TOPIC, turnDispatchKey, turnJobId } from "../turns/recovery-scanner.js"
 import {
   COGNITIVE_AGENDA_EVENT_TYPE,
   COGNITIVE_AGENDA_RECEIPT_MAX_BYTES,
@@ -29112,13 +29112,16 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const readDurableState = async () => {
         const ownerRows = await pool!.query<{
           executionMode: string | null; turnStatus: string; turnInput: unknown; turnBudgetSnapshot: unknown; turnRootTaskId: string | null;
+          turnLeaseOwnerId: string | null; turnLeaseExpiresAt: Date | null; turnLeaseVersion: number;
           sessionStatus: string; rootRootTaskId: string; rootParentTaskId: string | null; rootRole: string; rootTaskType: string;
-          rootGoal: string; rootStatus: string; rootBudgetSnapshot: unknown;
+          rootGoal: string; rootStatus: string; rootBudgetSnapshot: unknown; rootLeaseOwner: string | null; rootLeaseExpiresAt: Date | null;
         }>(`SELECT turn."executionMode", turn."status" AS "turnStatus", turn."input" AS "turnInput",
              turn."budgetSnapshot" AS "turnBudgetSnapshot", turn."rootTaskId" AS "turnRootTaskId",
+             turn."leaseOwnerId" AS "turnLeaseOwnerId", turn."leaseExpiresAt" AS "turnLeaseExpiresAt", turn."leaseVersion" AS "turnLeaseVersion",
              session."status" AS "sessionStatus", root."rootTaskId" AS "rootRootTaskId",
              root."parentTaskId" AS "rootParentTaskId", root."role" AS "rootRole", root."taskType" AS "rootTaskType",
-             root."goal" AS "rootGoal", root."status" AS "rootStatus", root."budgetSnapshot" AS "rootBudgetSnapshot"
+             root."goal" AS "rootGoal", root."status" AS "rootStatus", root."budgetSnapshot" AS "rootBudgetSnapshot",
+             root."leaseOwner" AS "rootLeaseOwner", root."leaseExpiresAt" AS "rootLeaseExpiresAt"
            FROM "agent_turns" AS turn
            JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
            JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
@@ -29129,8 +29132,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         if (ownerRows.rows.length !== 1 || !root?.turnRootTaskId) throw new Error("Owner-scoped Objective Root was not durable")
         const rootTaskId = root.turnRootTaskId
         const [steps, agendas, inputs, modelStarts, questionItems, taskCount] = await Promise.all([
-          pool!.query<{ id: string; ordinal: number; attempt: number; status: string; inputThroughSequence: string | bigint; consumedInputIds: unknown }>(
-            `SELECT step."id", step."ordinal", step."attempt", step."status", step."inputThroughSequence", step."consumedInputIds"
+          pool!.query<{ id: string; ordinal: number; attempt: number; status: string; errorCode: string | null;
+            inputThroughSequence: string | bigint; consumedInputIds: unknown }>(
+            `SELECT step."id", step."ordinal", step."attempt", step."status", step."errorCode",
+               step."inputThroughSequence", step."consumedInputIds"
              FROM "agent_steps" AS step JOIN "agent_turns" AS turn
                ON turn."id" = step."turnId" AND turn."sessionId" = step."sessionId" AND turn."rootTaskId" = step."taskId"
              JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
@@ -29175,6 +29180,146 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         return { root, rootTaskId, steps: steps.rows, agendas: agendas.rows, inputs: inputs.rows,
           modelStartCount: Number(modelStarts.rows[0]?.count ?? 0), questionItems: questionItems.rows,
           taskCount: Number(taskCount.rows[0]?.count ?? 0) }
+      }
+      const readRestartFailureProjection = async (before: Awaited<ReturnType<typeof readDurableState>>, child: ProcessFixtureChild) => {
+        const stages = new Map([
+          ["P3_BOUNDED_V1_WORKER_READY worker_two", "worker_ready"],
+          ["P3_BOUNDED_V1_MODEL_START_ADMISSION_ENTERED", "model_start_admission_entered"],
+          ["P3_BOUNDED_V1_MODEL_START_ADMISSION_ACCEPTED", "model_start_admission_accepted"],
+          ["P3_BOUNDED_V1_MODEL_START_ADMISSION_REJECTED", "model_start_admission_rejected"],
+          ["P3_BOUNDED_V1_RESUME_ADAPTER_ENTERED", "resume_adapter_entered"],
+          ["P3_BOUNDED_V1_RESUME_CONTEXT_REJECTED", "resume_context_rejected"],
+          ["P3_BOUNDED_V1_RESUME_CONTEXT_VALIDATED", "resume_context_validated"],
+          ["P3_BOUNDED_V1_RESUME_STREAM_ENTERED", "resume_stream_entered"],
+          ["P3_BOUNDED_V1_RESUME_REQUEST_REJECTED", "resume_request_rejected"],
+          ["P3_BOUNDED_V1_RESUME_REQUEST_VALIDATED", "resume_request_validated"],
+          ["P3_BOUNDED_V1_MODEL_STARTED ", "model_started"],
+        ])
+        const observedStages = child.output.flatMap(line => {
+          const entry = [...stages].find(([prefix]) => line.startsWith(prefix))
+          return entry ? [entry[1]] : []
+        }).slice(0, 12)
+        let after: Awaited<ReturnType<typeof readDurableState>> | undefined
+        try { after = await readDurableState() } catch { /* Keep the read unavailable as a closed fact. */ }
+        const afterRoot = after?.root
+        const turnLeaseExpiresAt = afterRoot?.turnLeaseExpiresAt
+        const rootLeaseExpiresAt = afterRoot?.rootLeaseExpiresAt
+        const currentStep = after?.steps.find(step => step.id === before.steps[0]?.id)
+        const latestStep = after?.steps.at(-1)
+        const stepErrorCodes = new Set([
+          "turn_intent_invalid", "persistence_conflict", "lease_lost", "budget_exceeded", "root_turn_not_owned",
+          "invalid_output", "step_start_receipt_mismatch", "turn_interrupted", "task_graph_session_fenced",
+          "task_graph_turn_fenced", "task_graph_parent_fenced",
+        ])
+        const queueStates = new Set([
+          "active", "waiting", "delayed", "completed", "failed", "paused", "waiting-children", "prioritized", "wait",
+          "missing", "unavailable",
+        ])
+        let dispatchRead = "unavailable"
+        let dispatchRows = 0
+        let dispatchAttemptCount: number | null = null
+        let dispatchGeneration: number | null = null
+        let dispatchPublished: boolean | null = null
+        let dispatchOwnerPresent: boolean | null = null
+        let queueRead = "unavailable"
+        let queuePaused: boolean | null = null
+        let originalJob = { generation: 0, state: "unavailable", kind: "unavailable", payloadMatches: null as boolean | null }
+        let currentJob = { generation: null as number | null, state: "unavailable", kind: "unavailable", payloadMatches: null as boolean | null }
+        let queue: Queue | undefined
+        try {
+          const dispatchResult = await pool!.query<{ payload: unknown; attemptCount: number; publishedAt: Date | string | null }>(
+            `SELECT dispatch."payload", dispatch."attemptCount", dispatch."publishedAt"
+             FROM "agent_outbox" AS dispatch
+             JOIN "agent_turns" AS turn ON turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
+               AND turn."rootTaskId" = $4 AND dispatch."aggregateId" = turn."sessionId"
+             JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+             WHERE dispatch."topic" = $5 AND dispatch."idempotencyKey" = $6`,
+            [value.turnId, value.sessionId, value.userId, before.rootTaskId, TURN_DISPATCH_TOPIC, turnDispatchKey(value.turnId)])
+          dispatchRows = dispatchResult.rows.length
+          const dispatch = dispatchResult.rows[0]
+          dispatchRead = dispatchRows === 0 ? "missing" : dispatchRows === 1 ? "ok" : "ambiguous"
+          const payload = dispatchRows === 1 ? fixtureTurnDispatchPayloadForOwner(dispatch?.payload, value) : null
+          dispatchOwnerPresent = typeof payload?.ownerId === "string" && payload.ownerId.length > 0
+          if (dispatch && payload && Number.isSafeInteger(Number(dispatch.attemptCount))) {
+            dispatchAttemptCount = diagnosticBoundedCount(Number(dispatch.attemptCount))
+            dispatchPublished = dispatch.publishedAt !== null
+            try {
+              const generations = fixtureDispatchGenerations(dispatch.attemptCount, dispatch.publishedAt)
+              dispatchGeneration = generations.find(entry => entry.currentGeneration)?.generation ?? null
+              if (dispatchGeneration === null) dispatchRead = "invalid"
+            } catch { dispatchRead = "invalid" }
+          } else if (dispatchRows === 1) dispatchRead = "invalid"
+
+          if (turnQueueName && redis) {
+            queue = new Queue(turnQueueName, { connection: redis, skipVersionCheck: true })
+            await queue.waitUntilReady()
+            queueRead = "ok"
+            queuePaused = await queue.isPaused()
+            const readJob = async (generation: number, currentGeneration: boolean, ownerId: string) => {
+              const jobId = turnJobId(value.turnId, generation)
+              const job = await queue!.getJob(jobId)
+              const state = job ? await job.getState() : "missing"
+              const identity: FixtureQueueJobIdentity = {
+                queueName: turnQueueName!, kind: "turn", jobId, sessionId: value.sessionId, turnId: value.turnId,
+                ownerId, generation, currentGeneration,
+              }
+              return {
+                generation,
+                state: diagnosticEnum(state, queueStates) ?? "other",
+                kind: job ? job.name === "turn" ? "turn" : "other" : "missing",
+                payloadMatches: !!job && fixtureJobPayloadMatches(identity, job.data),
+              }
+            }
+            const ownerId = payload?.ownerId ?? ""
+            originalJob = await readJob(0, dispatchGeneration === 0, ownerId)
+            if (dispatchGeneration !== null && dispatchGeneration !== 0) {
+              currentJob = await readJob(dispatchGeneration, true, ownerId)
+            } else if (dispatchGeneration === 0) currentJob = originalJob
+          }
+        } catch { if (queue) queueRead = "unavailable" }
+        finally { await queue?.close().catch(() => undefined) }
+        return {
+          worker: {
+            exited: processFixtureExited(child), exitCode: diagnosticBoundedCount(child.exitCode),
+            signalReceived: child.signalCode !== null, stdoutLineCount: diagnosticBoundedCount(child.output.length),
+            stderrLineCount: diagnosticBoundedCount(child.errors.length), stages: observedStages,
+          },
+          durable: {
+            readable: !!after, turnStatus: diagnosticEnum(afterRoot?.turnStatus,
+              new Set(["queued", "in_progress", "waiting_for_user", "waiting_for_approval", "completed", "failed", "cancelled", "interrupted"])) ?? "unavailable",
+            sessionStatus: diagnosticEnum(afterRoot?.sessionStatus, new Set(["running", "completed", "failed", "cancelled"])) ?? "unavailable",
+            turnRootMatches: afterRoot?.turnRootTaskId === before.rootTaskId,
+            rootSelfLineageMatches: afterRoot?.rootRootTaskId === after?.rootTaskId && afterRoot?.rootParentTaskId === null,
+            rootStatus: diagnosticEnum(afterRoot?.rootStatus, PROCESS_FIXTURE_TASK_STATUSES) ?? "unavailable",
+            turnLeaseOwnerPresent: typeof afterRoot?.turnLeaseOwnerId === "string" && afterRoot.turnLeaseOwnerId.length > 0,
+            turnLeaseLive: turnLeaseExpiresAt instanceof Date && turnLeaseExpiresAt.getTime() > Date.now(),
+            turnLeaseExpired: turnLeaseExpiresAt instanceof Date && turnLeaseExpiresAt.getTime() <= Date.now(),
+            turnLeaseVersion: diagnosticBoundedCount(afterRoot?.turnLeaseVersion),
+            turnLeaseVersionAdvanced: typeof afterRoot?.turnLeaseVersion === "number"
+              && typeof before.root.turnLeaseVersion === "number" && afterRoot.turnLeaseVersion > before.root.turnLeaseVersion,
+            rootLeaseOwnerPresent: typeof afterRoot?.rootLeaseOwner === "string" && afterRoot.rootLeaseOwner.length > 0,
+            rootLeaseLive: rootLeaseExpiresAt instanceof Date && rootLeaseExpiresAt.getTime() > Date.now(),
+            rootLeaseExpired: rootLeaseExpiresAt instanceof Date && rootLeaseExpiresAt.getTime() <= Date.now(),
+            stepCount: diagnosticBoundedCount(after?.steps.length),
+            originalStepMatches: !!currentStep && currentStep.id === before.steps[0]?.id
+              && currentStep.ordinal === before.steps[0]?.ordinal && currentStep.attempt === before.steps[0]?.attempt,
+            originalStepStatus: diagnosticEnum(currentStep?.status,
+              new Set(["queued", "streaming", "waiting_for_tool", "waiting_for_approval", "waiting_for_user", "completed", "failed", "interrupted"])) ?? "missing",
+            originalStepError: currentStep?.errorCode === null || currentStep?.errorCode === undefined
+              ? null : diagnosticEnum(currentStep.errorCode, stepErrorCodes) ?? "other",
+            latestStepStatus: diagnosticEnum(latestStep?.status,
+              new Set(["queued", "streaming", "waiting_for_tool", "waiting_for_approval", "waiting_for_user", "completed", "failed", "interrupted"])) ?? "missing",
+            inputCount: diagnosticBoundedCount(after?.inputs.length), inputsUnchanged: !!after && isDeepStrictEqual(after.inputs, before.inputs),
+            agendaCount: diagnosticBoundedCount(after?.agendas.length), agendasUnchanged: !!after && isDeepStrictEqual(after.agendas, before.agendas),
+            modelStartCount: diagnosticBoundedCount(after?.modelStartCount), questionCount: diagnosticBoundedCount(after?.questionItems.length),
+            taskCount: diagnosticBoundedCount(after?.taskCount),
+          },
+          dispatch: {
+            read: dispatchRead, rows: diagnosticBoundedCount(dispatchRows), attemptCount: dispatchAttemptCount,
+            generation: dispatchGeneration, published: dispatchPublished, ownerPresent: dispatchOwnerPresent,
+            queueRead, queuePaused, originalJob, currentJob,
+          },
+        }
       }
 
       workerOne = startTaskGraphRestartWorker("bounded-v1-worker-one", workerValue, { BULLMQ_STALLED_INTERVAL_MS: "30000" })
@@ -29227,7 +29372,12 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const resumedValue = { ...workerValue, expectedRootTaskId: before.rootTaskId, expectedStepId: beforeStep!.id }
       workerTwo = startTaskGraphRestartWorker("bounded-v1-worker-two", resumedValue, { BULLMQ_STALLED_INTERVAL_MS: "30000" })
       await waitForProcessLine(workerTwo, "P3_BOUNDED_V1_WORKER_READY worker_two", 20_000)
-      const modelLine = await waitForProcessLine(workerTwo, "P3_BOUNDED_V1_MODEL_STARTED ", 70_000)
+      let modelLine: string
+      try { modelLine = await waitForProcessLine(workerTwo, "P3_BOUNDED_V1_MODEL_STARTED ", 70_000) }
+      catch {
+        const diagnostic = await readRestartFailureProjection(before, workerTwo)
+        throw new Error(`P3_BOUNDED_V1_RESTART_FAILURE ${JSON.stringify(diagnostic)}`)
+      }
       expect(record(JSON.parse(modelLine.slice("P3_BOUNDED_V1_MODEL_STARTED ".length)))).toEqual({
         callCount: 1, sameStep: true, objectiveMode: true,
       })

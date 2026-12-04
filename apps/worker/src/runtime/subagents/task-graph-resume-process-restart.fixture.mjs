@@ -2441,7 +2441,27 @@ async function runBoundedAgendaRestartWorker(resume) {
     authorizeUsage: async () => noReservationUsageAuthorization(),
     turnEngineStoreFactory(database, terminalGuard) {
       const base = createPgTurnEngineStore(database, terminalGuard)
-      if (resume) return base
+      if (resume) return new Proxy(base, { get(target, property, receiver) {
+        if (property === "appendEvent") return async (...args) => {
+          const input = record(args[0]), owner = record(input?.owner)
+          const exactModelStart = input?.type === "model.started" && input?.itemId === null
+            && input?.correlationId === ids.expectedStepId && owner?.kind === "turn"
+            && owner.taskId === ids.expectedRootTaskId && owner.rootTaskId === ids.expectedRootTaskId
+            && owner.sessionId === ids.sessionId && owner.turnId === ids.turnId && owner.userId === ids.userId
+          if (!exactModelStart) return target.appendEvent(...args)
+          say("P3_BOUNDED_V1_MODEL_START_ADMISSION_ENTERED")
+          try {
+            const result = await target.appendEvent(...args)
+            say("P3_BOUNDED_V1_MODEL_START_ADMISSION_ACCEPTED")
+            return result
+          } catch (error) {
+            say("P3_BOUNDED_V1_MODEL_START_ADMISSION_REJECTED")
+            throw error
+          }
+        }
+        const value = Reflect.get(target, property, receiver)
+        return typeof value === "function" ? value.bind(target) : value
+      } })
       return new Proxy(base, { get(target, property, receiver) {
         if (property === "appendEvent") return async input => {
           const owner = record(input?.owner)
@@ -2479,11 +2499,14 @@ async function runBoundedAgendaRestartWorker(resume) {
     },
     modelRuntimeFactory({ state }) {
       if (resume) {
+        say("P3_BOUNDED_V1_RESUME_ADAPTER_ENTERED")
         const intent = record(state.intent)
         if (state.goal !== ids.expectedGoal || state.rootTaskId !== ids.expectedRootTaskId
           || intent?.kind !== "objective_task_graph_execution" || intent.version !== 1) {
+          say("P3_BOUNDED_V1_RESUME_CONTEXT_REJECTED")
           throw new Error("p3_bounded_agenda_objective_context_not_restored")
         }
+        say("P3_BOUNDED_V1_RESUME_CONTEXT_VALIDATED")
       }
       return { adapter: {
         id: resume ? "p3-bounded-agenda-resume-model" : "p3-bounded-agenda-first-model",
@@ -2494,13 +2517,16 @@ async function runBoundedAgendaRestartWorker(resume) {
             say("P3_BOUNDED_V1_FIRST_MODEL_UNEXPECTED")
             throw new Error("p3_bounded_agenda_first_model_started_before_process_loss")
           }
+          say("P3_BOUNDED_V1_RESUME_STREAM_ENTERED")
           const metadata = record(request?.metadata)
           const toolNames = Array.isArray(request?.tools) ? request.tools.map(tool => record(tool)?.name) : []
           if (modelStreamCount !== 1 || metadata?.userId !== ids.userId || metadata?.sessionId !== ids.sessionId
             || metadata?.turnId !== ids.turnId || metadata?.taskId !== ids.expectedRootTaskId
             || metadata?.stepId !== ids.expectedStepId || !toolNames.includes("agent.ask_user")) {
+            say("P3_BOUNDED_V1_RESUME_REQUEST_REJECTED")
             throw new Error("p3_bounded_agenda_resume_model_scope_invalid")
           }
+          say("P3_BOUNDED_V1_RESUME_REQUEST_VALIDATED")
           say("P3_BOUNDED_V1_MODEL_STARTED " + JSON.stringify({ callCount: modelStreamCount, sameStep: true, objectiveMode: true }))
           yield toolCall(`p3-1693-bounded-agenda-question:${ids.turnId}`, "agent.ask_user", {
             question: "Which next step should the agent take?", choices: [{ label: "Continue", value: "continue" }],
