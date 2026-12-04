@@ -16,6 +16,8 @@ import { formatTaskGraphFinalSummary } from "../subagents/task-graph-final-summa
 import { taskGraphItemId, taskGraphState, TASK_GRAPH_SNAPSHOT_VERSION, type TaskGraphSnapshot } from "../subagents/task-graph-snapshot.js"
 import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state.js"
 
+const { buildObjectiveShortlistMock } = vi.hoisted(() => ({ buildObjectiveShortlistMock: vi.fn() }))
+vi.mock("../subagents/objective-verified-shortlist-proof.js", () => ({ buildCompletedObjectiveShortlist: buildObjectiveShortlistMock }))
 const { terminalSteeringReadMock } = vi.hoisted(() => ({ terminalSteeringReadMock: vi.fn() }))
 const { updateRootObjectiveHistoryProjectionMock } = vi.hoisted(() => ({ updateRootObjectiveHistoryProjectionMock: vi.fn(async () => true) }))
 vi.mock("../subagents/steering-reconciliation-read.js", async importOriginal => ({
@@ -25,6 +27,7 @@ vi.mock("../subagents/steering-reconciliation-read.js", async importOriginal => 
 vi.mock("../context/objective-history-projection.js", () => ({ updateRootObjectiveHistoryProjection: updateRootObjectiveHistoryProjectionMock }))
 beforeEach(() => {
   updateRootObjectiveHistoryProjectionMock.mockReset().mockResolvedValue(true)
+  buildObjectiveShortlistMock.mockReset().mockResolvedValue(null)
   terminalSteeringReadMock.mockReset().mockResolvedValue({ unresolvedInputs: [] })
 })
 afterEach(() => vi.unstubAllEnvs())
@@ -211,6 +214,35 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
 }
 
 describe("atomic Turn terminal commit", () => {
+  it("appends the private Objective receipt after the terminal chain and emits it once across replay", async () => {
+    const fake = makePool([], { intent: { kind: "objective_task_graph_execution", version: 1 } }, { executionMode: "canonical_task_graph" })
+    const terminalId = "turn:" + owner.turnId + ":event:turn-completed"
+    const privateId = "turn:" + owner.turnId + ":event:objective-verified-shortlist"
+    buildObjectiveShortlistMock.mockImplementationOnce(async client => {
+      expect(client).toBe(fake.client)
+      expect(fake.state.root.status).toBe("completed")
+      expect(fake.calls.some(call => call.sql.includes('FROM "agent_steps" AS step'))).toBe(true)
+      return { authority: { source: { graphItemId: taskGraphItemId(owner.taskId) } }, proof: "fixture" }
+    })
+    const guard = vi.fn(async () => ({ ok: true as const }))
+    const first = await commitTurnTerminal(fake.pool, input, guard)
+    const replay = await commitTurnTerminal(fake.pool, input, guard)
+    expect(replay).toEqual(first)
+    expect(first.events.map(event => event.type)).toEqual(["item.started", "item.completed", "turn.completed"])
+    expect(fake.events.get(privateId)).toMatchObject({ type: "agent.plan.objective_verified_shortlist", causationId: terminalId, itemId: input.finalItemId })
+    expect(fake.outboxes.get("agent-event:" + privateId)).toBeDefined()
+    expect(buildObjectiveShortlistMock).toHaveBeenCalledOnce()
+  })
+
+  it("rolls back terminal completion when the private Objective proof cannot be read", async () => {
+    const fake = makePool([], { intent: { kind: "objective_task_graph_execution", version: 1 } }, { executionMode: "canonical_task_graph" })
+    const failure = new Error("fixture proof query failure")
+    buildObjectiveShortlistMock.mockRejectedValueOnce(failure)
+    await expect(commitTurnTerminal(fake.pool, input, async () => ({ ok: true }))).rejects.toBe(failure)
+    expect(fake.calls.some(call => call.sql === "ROLLBACK")).toBe(true)
+    expect(fake.calls.some(call => call.sql === "COMMIT")).toBe(false)
+  })
+
   it("projects the persisted Root-owned completion receipt and accepts the same event on replay", async () => {
     const fake = makePool()
     await commitTurnTerminal(fake.pool, input)
