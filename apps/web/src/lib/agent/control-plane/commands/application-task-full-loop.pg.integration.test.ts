@@ -6901,17 +6901,49 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         }
         const beforeEffects = await effectCounts()
         if (beforeEffects.approvals !== 1 || beforeEffects.attempts !== 1) throw new Error("reviewed_multipart_cut_counts_invalid")
-        const [liveTurn, liveRoot] = await Promise.all([
+        const [liveTurn, liveRoot, streamingSteps, liveFinals, liveTerminals] = await Promise.all([
           testDb.agentTurn.findFirst({ where: { ...fillScope, rootTaskId, status: "in_progress", leaseOwnerId: cutTurn.leaseOwnerId,
             leaseVersion: cutTurn.leaseVersion, revision: cutTurn.revision, leaseExpiresAt: { gt: new Date() } }, select: { id: true } }),
           testDb.subAgentTask.findFirst({ where: { id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId, parentTaskId: null,
             status: "running", attemptCount: cutRoot.attemptCount, leaseOwner: cutTurn.leaseOwnerId,
             leaseExpiresAt: { gt: new Date() } }, select: { id: true } }),
+          testDb.agentStep.findMany({ where: { sessionId, turnId: fillTurnId, taskId: rootTaskId, status: "streaming" },
+            take: 2, select: { id: true, completedAt: true } }),
+          testDb.agentItem.count({ where: { sessionId, turnId: fillTurnId, type: "agent_message", phase: "final_answer" } }),
+          testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.completed" } }),
         ])
         if (!liveTurn || !liveRoot || exited(resumedWorker)) throw new Error("reviewed_multipart_active_owner_no_longer_live")
+        const streamingStep = streamingSteps[0]
+        if (streamingSteps.length !== 1 || !streamingStep || streamingStep.completedAt !== null || liveFinals !== 0 || liveTerminals !== 0) {
+          throw new Error("reviewed_multipart_active_streaming_step_unproven")
+        }
+        const modelStartKey = `turn:${fillTurnId}:event:model-started:${streamingStep.id}`
+        const modelStarts = await testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId,
+          type: "model.started", OR: [{ correlationId: streamingStep.id }, { idempotencyKey: modelStartKey }] }, take: 2,
+          select: { actor: true, taskId: true, itemId: true, correlationId: true, idempotencyKey: true, payload: true } })
+        const modelStart = modelStarts[0]
+        if (modelStarts.length !== 1 || !modelStart || modelStart.actor !== "orchestrator" || modelStart.taskId !== rootTaskId || modelStart.itemId !== null
+          || modelStart.correlationId !== streamingStep.id || modelStart.idempotencyKey !== modelStartKey
+          || jsonRecord(modelStart.payload)?.taskId !== rootTaskId) throw new Error("reviewed_multipart_active_model_start_unproven")
         activeRecoveryCut = true
         if (exited(resumedWorker) || !resumedWorker.kill("SIGKILL") || !await waitExit(resumedWorker, 10_000)
           || resumedWorker.signalCode !== "SIGKILL") throw new Error("reviewed_multipart_active_cut_unconfirmed")
+        // Recheck after join so a natural gate release between the read and SIGKILL cannot satisfy this witness.
+        const [cutStep, closedEvents, cutFinals, cutTerminals] = await Promise.all([
+          testDb.agentStep.findFirst({ where: { id: streamingStep.id, sessionId, turnId: fillTurnId, taskId: rootTaskId,
+            status: "streaming", completedAt: null }, select: { id: true } }),
+          testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: { in: ["model.completed", "model.failed", "step.completed"] },
+            OR: [{ correlationId: streamingStep.id }, { idempotencyKey: { in: [
+              `turn:${fillTurnId}:event:model-completed:${streamingStep.id}`, `turn:${fillTurnId}:event:model-failed:${streamingStep.id}`,
+              `turn:${fillTurnId}:event:step-completed:${streamingStep.id}`,
+            ] } }] } }),
+          testDb.agentItem.count({ where: { sessionId, turnId: fillTurnId, type: "agent_message", phase: "final_answer" } }),
+          testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.completed" } }),
+        ])
+        if (!cutStep || closedEvents !== 0 || cutFinals !== 0 || cutTerminals !== 0) {
+          throw new Error("reviewed_multipart_active_cut_step_changed")
+        }
+        process.stdout.write("REVIEWED_MULTIPART_STREAMING_CUT_CONFIRMED\n")
         worker = undefined
         const recoveryWorker = worker = spawnFixture("reviewed-active-recovery-worker")
         await waitLine(recoveryWorker, "FIXTURE_READY", 90_000)
