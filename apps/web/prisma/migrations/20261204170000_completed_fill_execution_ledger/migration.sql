@@ -85,10 +85,12 @@ DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'applymate_candidate') THEN
     REVOKE ALL ON TABLE public."submission_execution", public."submission_execution_outbox" FROM applymate_candidate;
-    IF pg_catalog.has_table_privilege('applymate_candidate', 'public.submission_execution', 'SELECT,INSERT,UPDATE,DELETE')
-      OR pg_catalog.has_table_privilege('applymate_candidate', 'public.submission_execution_outbox', 'SELECT,INSERT,UPDATE,DELETE') THEN
+    IF pg_catalog.has_table_privilege('applymate_candidate', 'public.submission_execution', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+      OR pg_catalog.has_table_privilege('applymate_candidate', 'public.submission_execution_outbox', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+      OR pg_catalog.has_any_column_privilege('applymate_candidate', 'public.submission_execution', 'SELECT,INSERT,UPDATE,REFERENCES')
+      OR pg_catalog.has_any_column_privilege('applymate_candidate', 'public.submission_execution_outbox', 'SELECT,INSERT,UPDATE,REFERENCES') THEN
       RAISE EXCEPTION 'completed_fill_candidate_inherited_privilege';
     END IF;
   END IF;
-END $$;
+END; $$;
 COMMIT;

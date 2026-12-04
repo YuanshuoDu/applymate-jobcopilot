@@ -9,7 +9,7 @@ const identity: CompletedFillLedgerIdentity = {
   ledgerId: "ledger", sourceTurnId: "source", artifactHash: "b".repeat(64), generation: 1,
   dispatchKey: "dispatch", queueLeaseHash: "c".repeat(64),
 }
-function client(result: { rowCount: number; rows: unknown[] } = { rowCount: 1, rows: [{ id: "ledger" }] }) {
+function client(result: { rowCount: number; rows: unknown[] } = { rowCount: 1, rows: [{ applied: true }] }) {
   const query = vi.fn(async () => result)
   return { query, client: { query } as unknown as Pick<PoolClient, "query"> }
 }
@@ -20,13 +20,7 @@ describe("completed Fill execution ledger transaction primitives", () => {
     expect(await claimCompletedFillExecutionWithClient(f.client, identity)).toBe(true)
     expect(f.query).toHaveBeenCalledOnce()
     const [sql, values] = f.query.mock.calls[0] as unknown as [string, unknown[]]
-    for (const field of ["version", "generation", "userId", "sessionId", "fillTurnId", "sourceTurnId", "applicationTaskId",
-      "jobId", "approvalId", "workerTaskId", "constraintHash", "artifactHash", "dispatchKey", "queueJobId"]) {
-      expect(sql).toContain(`"${field}"`)
-    }
-    expect(sql).toContain("execution.\"state\" = 'queued'")
-    expect(sql).toContain("dispatch.\"state\" = 'published'")
-    expect(sql).toContain("INTERVAL '60 minutes'")
+    expect(sql).toContain("public.completed_fill_execution_claim_v1(")
     expect(values).toEqual(["ledger", 1, "user", "session", "fill", "source", "application", "job", "approval",
       "worker", "execution", "a".repeat(64), "b".repeat(64), "dispatch", "c".repeat(64)])
     expect(sql).not.toMatch(/\b(COMMIT|BEGIN|ROLLBACK)\b/i)
@@ -55,14 +49,16 @@ describe("completed Fill execution ledger transaction primitives", () => {
     expect(await claimCompletedFillExecutionWithClient(f.client, identity)).toBe(false)
   })
 
+  it.each([{ applied: false }, { applied: "true" }, { other: true }])("requires an exact database boolean before reporting a claim", async row => {
+    const f = client({ rowCount: 1, rows: [row] })
+    expect(await claimCompletedFillExecutionWithClient(f.client, identity)).toBe(false)
+  })
+
   it("records unknown only for the same claimed execution, lease and published generation", async () => {
     const f = client()
     expect(await markCompletedFillExecutionUnknownWithClient(f.client, identity)).toBe(true)
     const [sql, values] = f.query.mock.calls[0] as unknown as [string, unknown[]]
-    expect(sql).toContain("execution.\"state\" IN ('claimed', 'armed', 'granted')")
-    expect(sql).toContain('execution."executionId" = $11')
-    expect(sql).toContain('execution."queueLeaseHash" = $15')
-    expect(sql).toContain("dispatch.\"state\" = 'published'")
+    expect(sql).toContain("public.completed_fill_execution_unknown_v1(")
     expect(values[14]).toBe(identity.queueLeaseHash)
   })
 

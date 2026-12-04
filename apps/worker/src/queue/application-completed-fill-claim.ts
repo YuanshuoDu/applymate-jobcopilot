@@ -1,0 +1,122 @@
+import { createHash } from "node:crypto"
+import { matchesApplyTaskSubmitPayload } from "@jobcopilot/shared"
+import type { Pool, PoolClient } from "pg"
+import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
+import { createCompletedFillSubmitReservationBinding, readReviewedApplicationSubmitSelection, type CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
+import { claimCompletedFillExecutionWithClient, type CompletedFillLedgerIdentity } from "../db/application-completed-fill-execution-ledger.js"
+import { inspectApprovedReviewedSubmissionStart, inspectQueuedReviewedSubmissionReadiness } from "../db/reviewed-application-submit-pre-arm.js"
+import { claimUnattendedSubmissionWithClient, withExactSubmissionClientWrite } from "../db/submission-guard.js"
+import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
+
+const committedTargets = new WeakMap<CompletedFillSubmitReservationBinding, SubmitOutboxIntent>()
+const confirmedFailures = new WeakMap<Error, Readonly<{ scope: Readonly<ApplicationSubmissionStartScope>; binding: CompletedFillSubmitReservationBinding }>>()
+
+/** A confirmed claim that lost currentness grants no browser target, but may be settled by its exact owner. */
+export function consumeConfirmedCompletedFillClaimFailure(error: unknown): Readonly<{ scope: Readonly<ApplicationSubmissionStartScope>; binding: CompletedFillSubmitReservationBinding }> | null {
+  if (!(error instanceof Error)) return null
+  const authority = confirmedFailures.get(error)
+  confirmedFailures.delete(error)
+  return authority ?? null
+}
+
+/** A committed claim is private, bound to its exact delivery, and consumable once. */
+export function consumeCommittedCompletedFillTarget(binding: CompletedFillSubmitReservationBinding): SubmitOutboxIntent | null {
+  const target = committedTargets.get(binding)
+  committedTargets.delete(binding)
+  return target ?? null
+}
+
+/** Caller uses this read only after acquiring the queued readiness locks. */
+export async function matchesCompletedFillDelivery(client: PoolClient, scope: Readonly<ApplicationSubmissionStartScope>, target: SubmitOutboxIntent): Promise<boolean> {
+  if (scope.userId !== target.userId || scope.sessionId !== target.sessionId || scope.fillTurnId !== target.fillTurnId
+    || scope.turnId !== target.fillTurnId || scope.applicationTaskId !== target.applicationTaskId || scope.jobId !== target.jobId
+    || scope.approvalId !== target.receiptId || scope.constraintHash !== target.constraintHash || scope.workerTaskId !== target.workerTaskId
+    || !matchesApplyTaskSubmitPayload(target.submitPayload, target)) return false
+  const digest = createHash("sha256").update(JSON.stringify([scope.applicationTaskId, scope.fillTurnId, scope.approvalId])).digest("hex")
+  if (scope.workerTaskId !== `apply-submit-${digest}`) return false
+  const delivery = await client.query<{ exact: boolean }>(`SELECT job."url" = $3 AND outbox."payload" = $6::jsonb AS "exact"
+    FROM "Job" AS job JOIN "agent_outbox" AS outbox ON outbox."id" = $7 AND outbox."idempotencyKey" = $8
+      AND outbox."topic" = 'application.submit.dispatch' AND outbox."aggregateId" = $4
+      AND outbox."payload"->>'workerTaskId' = $5
+    WHERE job."id" = $1 AND job."userId" = $2 FOR UPDATE OF outbox`,
+  [scope.jobId, scope.userId, target.submitPayload.applyUrl, scope.sessionId, scope.workerTaskId, JSON.stringify(target),
+    `application-submit-outbox-${digest}`, `application-submit:${digest}`])
+  return delivery.rows.length === 1 && delivery.rows[0]?.exact === true
+}
+
+/** The binding is returned only after the canonical claim and its proof commit together. */
+export async function claimCompletedFillSubmission(
+  pool: Pool, scope: Readonly<ApplicationSubmissionStartScope>, target: SubmitOutboxIntent, isCurrent: () => boolean | Promise<boolean>,
+  ledger?: CompletedFillLedgerIdentity,
+): Promise<CompletedFillSubmitReservationBinding> {
+  scope = Object.freeze({ ...scope })
+  target = Object.freeze({ ...target, submitPayload: Object.freeze({ ...target.submitPayload }) })
+  if (ledger) {
+    const keys: readonly (keyof ApplicationSubmissionStartScope)[] = ["userId", "sessionId", "turnId", "fillTurnId", "applicationTaskId",
+      "jobId", "approvalId", "constraintHash", "workerTaskId", "executionId"]
+    if (!ledger.scope || keys.some(key => ledger!.scope[key] !== scope[key])) throw new Error("completed_fill_claim_unavailable")
+    ledger = Object.freeze({ ...ledger, scope })
+  }
+  const client = await pool.connect()
+  let open = false, beginSent = false, commitSent = false, discard = false
+  let committedBinding: CompletedFillSubmitReservationBinding | undefined
+  const requireCurrent = async () => { if (!await isCurrent()) throw new Error("completed_fill_claim_unavailable") }
+  try {
+    beginSent = true
+    if ((await client.query("BEGIN")).command !== "BEGIN") throw new Error("completed_fill_claim_unavailable")
+    open = true
+    await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
+    await requireCurrent()
+    if ((await inspectQueuedReviewedSubmissionReadiness(pool, client, scope)).kind !== "ready"
+      || !await matchesCompletedFillDelivery(client, scope, target)) throw new Error("completed_fill_claim_unavailable")
+    await requireCurrent()
+    const binding = createCompletedFillSubmitReservationBinding(scope)
+    const claim = await withExactSubmissionClientWrite(client, scope, "claim_unattended_submission", () =>
+      claimUnattendedSubmissionWithClient(client, scope, scope.workerTaskId))
+    if (claim.kind !== "current" || claim.value !== "claimed") throw new Error("completed_fill_claim_unavailable")
+    await requireCurrent()
+    if ((await inspectApprovedReviewedSubmissionStart(pool, client, scope, binding))?.kind !== "approved_reviewed_unreserved") {
+      throw new Error("completed_fill_claim_unavailable")
+    }
+    await requireCurrent()
+    if (ledger) {
+      const source = await readReviewedApplicationSubmitSelection(client, scope)
+      if (source.kind !== "selected" || source.sourceTurnId !== ledger.sourceTurnId) throw new Error("completed_fill_claim_unavailable")
+      const approval = await client.query<{ resourceHash: string }>(`SELECT "resourceHash" FROM "agent_approvals"
+        WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "turnId"=$4 AND "taskId"=$5 AND "jobId"=$6
+          AND "type"='submit_application' AND "status"='approved' AND "scopeHash"=$7 AND "resourceHash"=$8 FOR UPDATE`,
+      [scope.approvalId, scope.userId, scope.sessionId, scope.fillTurnId, scope.applicationTaskId, scope.jobId, scope.constraintHash, ledger.artifactHash])
+      if (approval.rows.length !== 1 || approval.rows[0]?.resourceHash !== ledger.artifactHash
+        || !await claimCompletedFillExecutionWithClient(client, ledger)) throw new Error("completed_fill_claim_unavailable")
+      await requireCurrent()
+    }
+    commitSent = true
+    if ((await client.query("COMMIT")).command !== "COMMIT") throw new Error("completed_fill_claim_unavailable")
+    open = false
+    committedBinding = binding
+    let current = false
+    try { current = await isCurrent() } catch { /* The committed claim is no longer usable. */ }
+    if (!current) {
+      const error = new Error("completed_fill_claim_unavailable")
+      confirmedFailures.set(error, Object.freeze({ scope: Object.freeze({ ...scope }), binding }))
+      throw error
+    }
+    committedTargets.set(binding, target)
+    return binding
+  } catch (error: unknown) {
+    if (open && !commitSent) {
+      const rolledBack = await client.query("ROLLBACK").catch(() => undefined)
+      discard = !rolledBack || rolledBack.command !== "ROLLBACK"
+    } else if ((commitSent && open) || (!open && !commitSent && beginSent)) discard = true
+    throw error
+  } finally {
+    try { client.release(discard || undefined) } catch {
+      const error = new Error("completed_fill_claim_unavailable")
+      if (committedBinding) {
+        committedTargets.delete(committedBinding)
+        confirmedFailures.set(error, Object.freeze({ scope, binding: committedBinding }))
+      }
+      throw error
+    }
+  }
+}
