@@ -3,7 +3,10 @@ import { hashApprovalScope } from "@jobcopilot/agent-protocol"
 import { bindReviewedApplicationSubmissionMaterial, buildAgentSelectedJobMaterial, buildApplicationSubmissionManifest, hashAgentReceiptValue, hashApplicationSubmissionMaterial } from "@jobcopilot/shared"
 import type { Pool } from "pg"
 
-import { createApplicationSubmitRepository, type SubmissionAttempt } from "./application-submit-repo.js"
+import { createApplicationSubmitRepository, type ReviewedReservationOptions, type SubmissionAttempt } from "./application-submit-repo.js"
+import { createCompletedFillSubmitReservationBinding } from "./reviewed-application-submit-material.js"
+import * as preArm from "./reviewed-application-submit-pre-arm.js"
+import * as turnState from "./reviewed-application-submit-turn-state.js"
 import type { ApplicationSubmitIdentity } from "../queue/application-submit-fence.js"
 import { protocolScope, type ApprovalScopeInput } from "../runtime/approval/types.js"
 import { readSelectedJobReviewedArtifactWithClient, type SelectedJobReviewedArtifact } from "../runtime/selected-job-reviewed-artifact-read.js"
@@ -178,7 +181,8 @@ async function reviewedFixture(options: {
     const result = (rows: unknown[]) => ({ rows, rowCount: rows.length })
     if (sql === "BEGIN") { snapshot = { approval, attempt }; markerReads = 0 }
     if (sql === "ROLLBACK") { approval = snapshot.approval; attempt = snapshot.attempt }
-    if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK" || sql.includes("set_config")) return result([])
+    if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { ...result([]), command: sql }
+    if (sql.includes("set_config")) return result([])
     if (sql.includes("pg_current_xact_id")) return result([{ transaction_id: "77" }])
     if (sql.startsWith('SELECT "input" FROM "agent_turns"')) {
       const input = markerReads++ === 0
@@ -219,6 +223,10 @@ async function reviewedFixture(options: {
       attempt = { ...savedAttempt, id: String(args[0]), constraintHash: String(args[4]), artifactHash: String(args[5]) }
       return result([attempt])
     }
+    if (sql.startsWith('UPDATE "submission_attempt"') && attempt?.state === "reserved") {
+      attempt = { ...attempt, state: "submitted", responseRef: String(args[0]) }
+      return result([attempt])
+    }
     if (sql.startsWith("INSERT")) return result([])
     throw new Error("Unexpected reviewed reservation query: " + sql)
   })
@@ -230,8 +238,9 @@ async function reviewedFixture(options: {
   vi.mocked(readSelectedJobReviewedArtifactWithClient).mockResolvedValue(options.current === undefined ? source : options.current)
   return {
     calls, client, legacyAuthorize, nowApproval: () => approval, attempt: () => attempt,
-    reserve: (reviewed?: typeof support) => repository.reserveAndConsume(reviewedIdentity, legacyAuthorize, reviewed),
+    reserve: (reviewed?: ReviewedReservationOptions) => repository.reserveAndConsume(reviewedIdentity, legacyAuthorize, reviewed),
     reserveLegacy: () => repository.reserveAndConsume(reviewedIdentity, legacyAuthorize),
+    finish: () => repository.markSubmitted(reviewedIdentity, "synthetic-confirmation"),
     reviewedIdentity,
   }
 }
@@ -305,5 +314,119 @@ describe("reviewed Worker reservation", () => {
     expect(replay).toEqual({ kind: "replay", attempt: test.attempt(), artifactHash: test.nowApproval().resourceHash })
     expect(readSelectedJobReviewedArtifactWithClient).not.toHaveBeenCalled()
     expect(test.calls.slice(index).some(call => /^(UPDATE|INSERT|DELETE)/.test(call.sql))).toBe(false)
+  })
+})
+
+
+describe("completed Fill reservation admission", () => {
+  it("discards the private transaction client when rollback cannot be confirmed", async () => {
+    const test = await reviewedFixture()
+    const scope = { ...test.reviewedIdentity, turnId: identity.fillTurnId, workerTaskId: "worker", executionId: "execution" }
+    const proof = vi.spyOn(preArm, "readCompletedFillReservationAuthorityWithClient").mockRejectedValue(new Error("proof_failed"))
+    const query = test.client.query.getMockImplementation()!
+    test.client.query.mockImplementation(async (sql, args) => {
+      if (sql === "ROLLBACK") throw new Error("rollback_ack_lost")
+      return query(sql, args)
+    })
+    try {
+      await expect(test.reserve({ ...support, completedFillBinding: createCompletedFillSubmitReservationBinding(scope) })).rejects.toThrow("proof_failed")
+      expect(test.client.release).toHaveBeenCalledWith(true)
+      expect(test.legacyAuthorize).not.toHaveBeenCalled()
+    } finally { proof.mockRestore() }
+  })
+
+  it.each(["rollback", "unknown"])("does not return a reservation on %s commit and discards the client", async outcome => {
+    const test = await reviewedFixture()
+    const scope = { ...test.reviewedIdentity, turnId: identity.fillTurnId, workerTaskId: "worker", executionId: "execution" }
+    const proof = vi.spyOn(preArm, "readCompletedFillReservationAuthorityWithClient").mockResolvedValue({
+      approval: { status: "approved", consumedAt: null, scopeHash: test.reviewedIdentity.constraintHash,
+        scope: { toolCallId: `application-submit:${identity.applicationTaskId}`, resourceHash: test.nowApproval().resourceHash } },
+      material: { artifactHash: test.nowApproval().resourceHash, reviewedCoverLetter: privateContent },
+    } as Awaited<ReturnType<typeof preArm.readCompletedFillReservationAuthorityWithClient>>)
+    const query = test.client.query.getMockImplementation()!
+    test.client.query.mockImplementation(async (sql, args) => {
+      if (sql === "COMMIT") {
+        if (outcome === "unknown") throw new Error("commit_ack_lost")
+        return { rows: [], rowCount: 0, command: "ROLLBACK" }
+      }
+      return query(sql, args)
+    })
+    try {
+      await expect(test.reserve({ ...support, completedFillBinding: createCompletedFillSubmitReservationBinding(scope) })).rejects.toThrow()
+      expect(test.client.release).toHaveBeenCalledWith(true)
+      expect(test.calls.some(call => call.sql === "ROLLBACK")).toBe(false)
+      expect(test.legacyAuthorize).not.toHaveBeenCalled()
+    } finally { proof.mockRestore() }
+  })
+
+  it("revalidates on the fenced transaction client before consuming and reserving", async () => {
+    const test = await reviewedFixture()
+    const scope = { ...test.reviewedIdentity, turnId: identity.fillTurnId, workerTaskId: "worker", executionId: "execution" }
+    const proof = vi.spyOn(preArm, "readCompletedFillReservationAuthorityWithClient").mockImplementation(async (_pool, client, actual, sourceTurnId) => {
+      expect(client).toBe(test.client)
+      expect(actual).toEqual(scope)
+      expect(sourceTurnId).toBe(source.sourceTurnId)
+      expect(test.calls.some(call => call.sql.includes('FROM "submission_attempt"') && call.sql.includes("FOR UPDATE"))).toBe(true)
+      return {
+        approval: { status: "approved", consumedAt: null, scopeHash: test.reviewedIdentity.constraintHash,
+          scope: { toolCallId: `application-submit:${identity.applicationTaskId}`, resourceHash: test.nowApproval().resourceHash } },
+        material: { artifactHash: test.nowApproval().resourceHash, reviewedCoverLetter: privateContent },
+      } as Awaited<ReturnType<typeof preArm.readCompletedFillReservationAuthorityWithClient>>
+    })
+    try {
+      const completedFillBinding = createCompletedFillSubmitReservationBinding(scope)
+      await expect(test.reserve({ ...support, completedFillBinding })).resolves.toMatchObject({ kind: "reserved" })
+      expect(proof).toHaveBeenCalledOnce()
+      expect(test.nowApproval().status).toBe("consumed")
+      expect(test.legacyAuthorize).not.toHaveBeenCalled()
+    } finally { proof.mockRestore() }
+  })
+
+  it("replays a consumed exact reservation read-only and requires the original execution boundary after submission", async () => {
+    const test = await reviewedFixture()
+    const scope = { ...test.reviewedIdentity, turnId: identity.fillTurnId, workerTaskId: "worker", executionId: "execution" }
+    const completedFillBinding = createCompletedFillSubmitReservationBinding(scope)
+    const proof = vi.spyOn(preArm, "readCompletedFillReservationAuthorityWithClient").mockImplementation(async () => ({
+      approval: { status: "approved", consumedAt: null, scopeHash: test.reviewedIdentity.constraintHash,
+        scope: { toolCallId: `application-submit:${identity.applicationTaskId}`, resourceHash: test.nowApproval().resourceHash } },
+      material: { artifactHash: test.nowApproval().resourceHash, reviewedCoverLetter: privateContent },
+    } as Awaited<ReturnType<typeof preArm.readCompletedFillReservationAuthorityWithClient>>))
+    const marker = vi.spyOn(turnState, "hasExpectedApplicationSubmissionStartMarkerWithClient").mockResolvedValue(false)
+    try {
+      await expect(test.reserve({ ...support, completedFillBinding })).resolves.toMatchObject({ kind: "reserved" })
+      vi.mocked(readSelectedJobReviewedArtifactWithClient).mockReset().mockResolvedValue(null)
+      const start = test.calls.length
+      await expect(test.reserve({ ...support, completedFillBinding })).resolves.toMatchObject({ kind: "replay", attempt: { state: "reserved" } })
+      expect(test.calls.slice(start).some(call => /^(UPDATE|INSERT|DELETE)/.test(call.sql))).toBe(false)
+      expect(readSelectedJobReviewedArtifactWithClient).not.toHaveBeenCalled()
+      await expect(test.finish()).resolves.toMatchObject({ kind: "updated" })
+      await expect(test.reserve({ ...support, completedFillBinding })).resolves.toEqual({ kind: "fenced" })
+      expect(marker).toHaveBeenLastCalledWith(test.client, scope, "boundary")
+      marker.mockResolvedValue(true)
+      await expect(test.reserve({ ...support, completedFillBinding })).resolves.toMatchObject({ kind: "replay", attempt: { state: "submitted" } })
+      expect(test.legacyAuthorize).not.toHaveBeenCalled()
+      expect(test.calls.filter(call => call.sql.startsWith('INSERT INTO "submission_attempt"'))).toHaveLength(1)
+    } finally { proof.mockRestore(); marker.mockRestore() }
+  })
+
+  it("rejects an invalid or mismatched private binding before any transaction", async () => {
+    const test = await reviewedFixture()
+    const scope = { ...test.reviewedIdentity, turnId: identity.fillTurnId, workerTaskId: "worker", executionId: "execution" }
+    const completedFillBinding = createCompletedFillSubmitReservationBinding({ ...scope, userId: "foreign" })
+    await expect(test.reserve({ ...support, completedFillBinding })).resolves.toEqual({ kind: "fenced" })
+    expect(test.calls).toHaveLength(0)
+    expect(test.legacyAuthorize).not.toHaveBeenCalled()
+  })
+
+  it("does not consume or fall back when current completed Fill proof is unavailable", async () => {
+    const test = await reviewedFixture()
+    const scope = { ...test.reviewedIdentity, turnId: identity.fillTurnId, workerTaskId: "worker", executionId: "execution" }
+    const proof = vi.spyOn(preArm, "readCompletedFillReservationAuthorityWithClient").mockResolvedValue(null)
+    try {
+      await expect(test.reserve({ ...support, completedFillBinding: createCompletedFillSubmitReservationBinding(scope) })).resolves.toEqual({ kind: "fenced" })
+      expect(test.nowApproval().status).toBe("approved")
+      expect(test.attempt()).toBeNull()
+      expect(test.legacyAuthorize).not.toHaveBeenCalled()
+    } finally { proof.mockRestore() }
   })
 })

@@ -20,6 +20,7 @@ vi.mock("./reviewed-application-submit-turn-state.js", async () => {
 
 import { buildAgentSourceMaterialFenceKey } from "@jobcopilot/shared"
 import { inspectApprovedReviewedSubmissionStart, inspectQueuedReviewedSubmissionReadiness } from "./reviewed-application-submit-pre-arm.js"
+import { createCompletedFillSubmitReservationBinding } from "./reviewed-application-submit-material.js"
 
 const ids = { userId: "user", sessionId: "session", fillTurnId: "fill-turn", applicationTaskId: "application",
   jobId: "job", approvalId: "approval", constraintHash: "c".repeat(64), executionId: "execution" }
@@ -197,4 +198,47 @@ describe("private reviewed submit queued readiness", () => {
     expect(test.query.mock.calls.some(([sql]) => sql.includes('AS "uniqueIntent"'))).toBe(true)
     expect(test.query.mock.calls.some(([sql]) => sql.includes('FROM "agent_outbox"'))).toBe(false)
   })
+})
+
+describe("private completed Fill post-claim observation", () => {
+  const claimed = {
+    sessionStatus: "waiting_for_user", turnStatus: "completed", checkpoint: "browser_active", jobWorkflow: "submitting",
+  }
+  const exactBinding = createCompletedFillSubmitReservationBinding(scope)
+
+  it("uses the completed Fill proof and reads the current unreserved material on the caller's locked client", async () => {
+    const test = await fixture(claimed)
+    await expect(inspectApprovedReviewedSubmissionStart(test.pool, test.client, test.currentScope)).resolves.toBeNull()
+    expect(mocks.normallyCompleted).not.toHaveBeenCalled()
+
+    test.query.mockClear()
+    await expect(inspectApprovedReviewedSubmissionStart(test.pool, test.client, test.currentScope, exactBinding))
+      .resolves.toEqual({ kind: "approved_reviewed_unreserved" })
+    expect(mocks.normallyCompleted).toHaveBeenCalledExactlyOnceWith(test.client, test.currentScope)
+    expect(mocks.approval).toHaveBeenCalledExactlyOnceWith(test.client, ids.approvalId, test.currentScope)
+    expect(mocks.material).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ client: test.client, currentSource: true }))
+    expect(test.query.mock.calls.filter(([sql]) => sql.includes('FROM "submission_attempt"'))).toHaveLength(1)
+    expect(test.query.mock.calls.filter(([sql]) => sql.includes('FROM "agent_outbox"'))).toHaveLength(1)
+    expect(test.query.mock.calls.some(([sql]) => /^\s*(INSERT|UPDATE|DELETE)\b/i.test(sql))).toBe(false)
+    expect(test.connect).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { normalCompletion: false }, { checkpoint: "submission_authorized" }, { jobWorkflow: "queued" },
+    { workerTaskId: "successor-worker" }, { attempt: true }, { consumed: true }, { expired: true }, { staleMaterial: true },
+    { event: "mismatched" }, { outbox: "missing" }, { stopStage: true }, { startMarker: true }, { staleSelection: true },
+  ] satisfies Options[])("closes a changed post-claim proof %#", async overrides => {
+    const test = await fixture({ ...claimed, ...overrides })
+    await expect(inspectApprovedReviewedSubmissionStart(test.pool, test.client, test.currentScope, exactBinding)).resolves.toBeNull()
+    expect(test.connect).not.toHaveBeenCalled()
+  })
+
+  it.each([{ workerTaskId: "other-worker" }, { executionId: "other-execution" }])(
+    "requires the same full invocation scope even when the approval identity matches %#", async overrides => {
+      const test = await fixture(claimed)
+      const otherBinding = createCompletedFillSubmitReservationBinding({ ...scope, ...overrides })
+      await expect(inspectApprovedReviewedSubmissionStart(test.pool, test.client, test.currentScope, otherBinding)).resolves.toBeNull()
+      expect(test.query).not.toHaveBeenCalled()
+    },
+  )
 })

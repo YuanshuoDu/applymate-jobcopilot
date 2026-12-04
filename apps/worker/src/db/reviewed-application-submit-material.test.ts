@@ -8,6 +8,7 @@ import type { ApplicationSubmitIdentity } from "../queue/application-submit-fenc
 import { readSelectedJobReviewedArtifactWithClient, type SelectedJobReviewedArtifact } from "../runtime/selected-job-reviewed-artifact-read.js"
 import { hashArtifactContent } from "../runtime/subagents/artifact-adapters.js"
 import {
+  createCompletedFillSubmitReservationBinding, readCompletedFillSubmitReservationScope, type CompletedFillSubmitReservationBinding,
   hasReviewedSubmissionArtifact, hasReviewedSubmissionEvidence, readReviewedApplicationSubmitMaterial,
   readReviewedApplicationSubmitSelection,
 } from "./reviewed-application-submit-material.js"
@@ -237,5 +238,36 @@ describe("reviewed Worker submit material proof", () => {
     await expect(hasReviewedSubmissionArtifact(legacy.client, identity)).resolves.toBe(false)
     const malformed = await fixture({ artifact: { content: { schemaVersion: "agent-harness.application-submission.v9" } } })
     await expect(hasReviewedSubmissionArtifact(malformed.client, identity)).resolves.toBe(true)
+  })
+})
+
+describe("private completed Fill submission binding", () => {
+  const scope = { ...identity, turnId: identity.fillTurnId, workerTaskId: "worker", executionId: "execution" }
+
+  it("binds a frozen snapshot of the exact attempt without serializing its identity", () => {
+    const input = { ...scope }
+    const token = createCompletedFillSubmitReservationBinding(input)
+    input.workerTaskId = "rotated-worker"
+    input.executionId = "other-execution"
+    expect(Object.isFrozen(token)).toBe(true)
+    expect(JSON.stringify(token)).toBe("{}")
+    expect(readCompletedFillSubmitReservationScope(token, identity)).toEqual(scope)
+    expect(Object.isFrozen(readCompletedFillSubmitReservationScope(token, identity))).toBe(true)
+    for (const impostor of [{ ...token }, JSON.parse(JSON.stringify(token)), Object.create(token), null]) {
+      expect(readCompletedFillSubmitReservationScope(impostor as CompletedFillSubmitReservationBinding, identity)).toBeNull()
+    }
+  })
+
+  it.each(Object.keys(identity) as Array<keyof ApplicationSubmitIdentity>)("rejects a different %s", key => {
+    const token = createCompletedFillSubmitReservationBinding(scope)
+    expect(readCompletedFillSubmitReservationScope(token, { ...identity, [key]: "different" })).toBeNull()
+  })
+
+  it.each([
+    { turnId: "other-turn" }, { workerTaskId: "" }, { executionId: "wrong\u0000execution" },
+    { approvalId: " approval" }, { constraintHash: "a".repeat(64) + "\n" },
+  ])("rejects an incomplete or malformed server scope %#", overrides => {
+    expect(() => createCompletedFillSubmitReservationBinding({ ...scope, ...overrides }))
+      .toThrow(expect.objectContaining({ code: "submission_scope_mismatch" }))
   })
 })

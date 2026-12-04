@@ -49,6 +49,17 @@ const job = { id: workerTaskId, data: {
   ...identity, receiptId: identity.approvalId, operation: "submit", applyUrl, personaId: "server-side", resumePath: "",
 } } as never;
 
+describe("completed Fill processor selection", () => {
+  it.each([null, {}])("rejects an invalid selected capability without ordinary side effects", async capability => {
+    vi.clearAllMocks();
+    const processJob = createApplyJobProcessor({ isQueuePaused: vi.fn(async () => false), completedFillAdmission: capability as never });
+    await expect(processJob(job)).rejects.toMatchObject({ name: "UnrecoverableError" });
+    for (const call of [mocks.stopCheck, mocks.stopProbe, mocks.persistStopped, mocks.claim, mocks.runBrowser, mocks.failure, mocks.finalize]) {
+      expect(call).not.toHaveBeenCalled();
+    }
+  });
+});
+
 describe("submit context admission before legacy materials", () => {
   const process = createApplyJobProcessor({ isQueuePaused: vi.fn(async () => false) });
   let taskBound: boolean;

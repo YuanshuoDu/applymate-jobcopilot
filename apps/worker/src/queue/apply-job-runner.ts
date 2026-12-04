@@ -30,6 +30,7 @@ import { runApplyBrowserSession } from "./apply-browser-session.js";
 import { loadApprovedTurnScope } from "./application-submission-route-gate.js";
 import { handOffUnavailableUnattendedTask } from "./apply-job-outcomes.js";
 import { awaitApplyBrowserExecution } from "./apply-job-browser-deadline.js";
+import { createCompletedFillJobProcessor, type CompletedFillAdmission } from "./application-completed-fill-admission.js";
 export type ApplyJobRunState = {
   resultWritten: boolean;
   resultWriteStarted: boolean;
@@ -87,7 +88,8 @@ export type ApplyJobRunContext = {
   isQueuePaused(): Promise<boolean>;
   state: ApplyJobRunState;
 };
-export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise<boolean> }) {
+export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise<boolean>; completedFillAdmission?: CompletedFillAdmission }) {
+  if (dependencies.completedFillAdmission !== undefined) return createCompletedFillJobProcessor(dependencies.completedFillAdmission, dependencies.isQueuePaused);
   return async (job: Job<ApplyTaskPayload>): Promise<void> => {
     const payload = job.data;
     const workerTaskId = typeof job.id === "string" ? job.id : "";

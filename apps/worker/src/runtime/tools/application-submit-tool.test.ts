@@ -5,6 +5,7 @@ import type { PoolClient } from "pg"
 import { InMemoryArtifactToolStore } from "./artifact-tools.js"
 import { createApplicationSubmitTool, type SubmissionApprovalStore, type SubmissionAttemptStore } from "./application-submit-tool.js"
 import type { ApplicationTarget, SubmissionAttempt } from "../../db/application-submit-repo.js"
+import { createCompletedFillSubmitReservationBinding, type CompletedFillSubmitReservationBinding } from "../../db/reviewed-application-submit-material.js"
 import type { ApplicationSubmitIdentity } from "../../queue/application-submit-fence.js"
 import type { SubmissionRequestIntent } from "../../flows/submission-intent.js"
 
@@ -61,7 +62,7 @@ function context(overrides: Record<string, unknown> = {}) {
   return { scope: { userId }, sessionId: identity.sessionId, turnId: identity.fillTurnId, stepId: "application.submit", taskId: identity.applicationTaskId, signal: new AbortController().signal, capabilities: ["submission"], reportProgress: vi.fn(), ...overrides }
 }
 function input(overrides: Record<string, unknown> = {}) { return { applicationTargetId: jobId, receiptId: identity.approvalId, constraintHash, ...overrides } }
-function harness(options: { resourceHash?: string; approvalError?: string; target?: ApplicationTarget | null; reviewedProvider?: boolean; reviewedCoverLetter?: string } = {}) {
+function harness(options: { resourceHash?: string; approvalError?: string; target?: ApplicationTarget | null; reviewedProvider?: boolean; reviewedCoverLetter?: string; completedFillBinding?: CompletedFillSubmitReservationBinding } = {}) {
   const artifacts = new InMemoryArtifactToolStore()
   const base = artifacts.registerBase({ id: "artifact-a", type: "resume", jobId, userId, content: "verified resume" })
   const attempts = new Attempts()
@@ -80,7 +81,7 @@ function harness(options: { resourceHash?: string; approvalError?: string; targe
   attempts.reviewedCoverLetterForClaim = options.reviewedCoverLetter ?? null
   const tool = createApplicationSubmitTool({
     identity, targets: { findTarget: vi.fn(async () => options.target === undefined ? target() : options.target) }, attempts, approvals, artifacts, submit,
-    ...(options.reviewedProvider ? { submitReviewed } : {}),
+    ...(options.reviewedProvider ? { submitReviewed } : {}), completedFillBinding: options.completedFillBinding,
   })
   return { tool, attempts, approvals, artifacts, submit, submitReviewed, base }
 }
@@ -215,5 +216,75 @@ describe("application.submit typed tool", () => {
     tested.submit.mockRejectedValueOnce({ provider: "Greenhouse", statusCode: 422, message: "candidate secret" })
     await expect(tested.tool.execute(context(), input())).resolves.toMatchObject({ status: "failed", errorCode: "greenhouse_422", output: null })
     expect(tested.attempts.rows.get(identity.approvalId)).toMatchObject({ state: "failed", errorCode: "greenhouse_422" })
+  })
+})
+
+describe("private completed Fill submission", () => {
+  const scope = { ...identity, turnId: identity.fillTurnId, workerTaskId: "worker", executionId: "execution" }
+  const binding = createCompletedFillSubmitReservationBinding(scope)
+  it("passes the private binding only to the reviewed reservation and never falls back to the ordinary authorizer", async () => {
+    const test = harness({ reviewedProvider: true, completedFillBinding: binding })
+    const hash = test.base.hash.slice("sha256:".length), now = new Date()
+    const attempt: SubmissionAttempt = { id: "attempt-a", userId, jobId, receiptId: identity.approvalId, constraintHash,
+      artifactHash: hash, state: "reserved", responseRef: null, errorCode: null, createdAt: now, updatedAt: now }
+    vi.spyOn(test.attempts, "reserveAndConsume").mockImplementationOnce(async (_identity, authorize, reviewed) => {
+      expect(reviewed).toEqual({ reviewedSubmissionReady: true, completedFillBinding: binding })
+      await expect(authorize({} as PoolClient, "new")).resolves.toEqual({ kind: "fenced" })
+      test.attempts.rows.set(identity.approvalId, attempt)
+      return { kind: "reserved", attempt, artifactHash: hash, reviewedCoverLetter: "Approved text" }
+    })
+    await expect(test.tool.execute(context(), input())).resolves.toMatchObject({ status: "submitted" })
+    expect(test.approvals.consumeSubmissionInTransaction).not.toHaveBeenCalled()
+    expect(test.submitReviewed).toHaveBeenCalledOnce(); expect(test.submit).not.toHaveBeenCalled()
+  })
+  it("does not fall back when a private reservation is unavailable", async () => {
+    const test = harness({ reviewedProvider: true, completedFillBinding: binding })
+    await expect(test.tool.execute(context(), input())).resolves.toMatchObject({ status: "failed", errorCode: "submission_attempt_fenced" })
+    expect(test.approvals.consumeSubmissionInTransaction).not.toHaveBeenCalled()
+    expect(test.submit).not.toHaveBeenCalled(); expect(test.submitReviewed).not.toHaveBeenCalled()
+  })
+  it("returns the exact prior result on replay without another submission", async () => {
+    const test = harness({ reviewedProvider: true, completedFillBinding: binding })
+    const hash = test.base.hash.slice("sha256:".length), now = new Date()
+    const attempt: SubmissionAttempt = { id: "attempt-a", userId, jobId, receiptId: identity.approvalId, constraintHash,
+      artifactHash: hash, state: "reserved", responseRef: null, errorCode: null, createdAt: now, updatedAt: now }
+    vi.spyOn(test.attempts, "reserveAndConsume")
+      .mockImplementationOnce(async () => {
+        test.attempts.rows.set(identity.approvalId, attempt)
+        return { kind: "reserved", attempt, artifactHash: hash, reviewedCoverLetter: "Approved text" }
+      })
+      .mockImplementationOnce(async (_identity, authorize, reviewed) => {
+        expect(reviewed).toEqual({ reviewedSubmissionReady: true, completedFillBinding: binding })
+        await expect(authorize({} as PoolClient, "replay")).resolves.toEqual({ kind: "fenced" })
+        return { kind: "replay", attempt: test.attempts.rows.get(identity.approvalId)!, artifactHash: hash }
+      })
+    await expect(test.tool.execute(context(), input())).resolves.toMatchObject({ status: "submitted" })
+    await expect(test.tool.execute(context(), input())).resolves.toMatchObject({ status: "replayed", confirmationId: "reviewed-confirmation" })
+    expect(test.submitReviewed).toHaveBeenCalledOnce(); expect(test.submit).not.toHaveBeenCalled()
+    expect(test.approvals.inspectSubmissionInTransaction).not.toHaveBeenCalled()
+  })
+  it.each([
+    { binding: {} as CompletedFillSubmitReservationBinding, reviewedProvider: true, error: "submission_scope_mismatch" },
+    { binding: createCompletedFillSubmitReservationBinding({ ...scope, approvalId: "different" }), reviewedProvider: true, error: "submission_scope_mismatch" },
+    { binding, reviewedProvider: false, error: "reviewed_submission_adapter_unavailable" },
+  ])("rejects invalid private configuration before reservation %#", async row => {
+    const test = harness({ reviewedProvider: row.reviewedProvider, completedFillBinding: row.binding })
+    await expect(test.tool.execute(context(), input())).resolves.toMatchObject({ status: "failed", errorCode: row.error })
+    expect(test.attempts.reviewedOptions).toEqual([]); expect(test.submit).not.toHaveBeenCalled()
+  })
+  it("rejects attempts to supply a private capability in the tool payload", async () => {
+    const test = harness({ reviewedProvider: true })
+    await expect(test.tool.execute(context(), input({ completedFillBinding: binding }))).resolves.toMatchObject({ status: "failed", errorCode: "invalid_input" })
+    expect(test.attempts.reviewedOptions).toEqual([])
+  })
+  it("does not send if a private reserved result omits the reviewed material", async () => {
+    const test = harness({ reviewedProvider: true, completedFillBinding: binding }), hash = test.base.hash.slice("sha256:".length), now = new Date()
+    const attempt: SubmissionAttempt = { id: "attempt-a", userId, jobId, receiptId: identity.approvalId, constraintHash,
+      artifactHash: hash, state: "reserved", responseRef: null, errorCode: null, createdAt: now, updatedAt: now }
+    vi.spyOn(test.attempts, "reserveAndConsume").mockImplementationOnce(async () => {
+      test.attempts.rows.set(identity.approvalId, attempt); return { kind: "reserved", attempt, artifactHash: hash }
+    })
+    await expect(test.tool.execute(context(), input())).resolves.toMatchObject({ status: "failed", errorCode: "reviewed_submission_adapter_unavailable" })
+    expect(test.submit).not.toHaveBeenCalled(); expect(test.submitReviewed).not.toHaveBeenCalled()
   })
 })

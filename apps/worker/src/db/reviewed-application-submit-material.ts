@@ -14,7 +14,8 @@ import {
   type LegacyApplicationSubmissionMaterial,
   type ReviewedApplicationFillSourceSelection,
 } from "@jobcopilot/shared"
-import type { ApplicationSubmitIdentity } from "../queue/application-submit-fence.js"
+import { ApplicationSubmitFenceError, type ApplicationSubmitIdentity } from "../queue/application-submit-fence.js"
+import type { ApplicationSubmissionStartScope } from "./application-task-state.js"
 import { readCurrentReviewedFillMaterial } from "../runtime/reviewed-application-fill-binding.js"
 import { hashArtifactContent } from "../runtime/subagents/artifact-adapters.js"
 
@@ -40,6 +41,38 @@ export type ReviewedApplicationSubmitMaterial = Readonly<{
   reviewedCoverLetter?: string
   resumeSource?: Pick<AgentSelectedJobMaterial, "job" | "baseResume">
 }>
+
+declare const completedFillBindingBrand: unique symbol
+export type CompletedFillSubmitReservationBinding = Readonly<{ [completedFillBindingBrand]: true }>
+const completedFillScopes = new WeakMap<CompletedFillSubmitReservationBinding, Readonly<ApplicationSubmissionStartScope>>()
+
+/** Binds the trusted Worker's exact invocation. Eligibility is re-read under the reservation fences. */
+export function createCompletedFillSubmitReservationBinding(scope: ApplicationSubmissionStartScope): CompletedFillSubmitReservationBinding {
+  const { userId, sessionId, turnId, fillTurnId, jobId, applicationTaskId, approvalId, constraintHash, workerTaskId, executionId } = scope
+  if (turnId !== fillTurnId || typeof constraintHash !== "string" || constraintHash.length !== 64 || !/^[a-f0-9]{64}$/.test(constraintHash)
+    || ![userId, sessionId, turnId, jobId, applicationTaskId, approvalId, workerTaskId, executionId].every(validScopeId)) {
+    throw new ApplicationSubmitFenceError("submission_scope_mismatch", "The completed Fill submission scope is incomplete.")
+  }
+  const binding = Object.freeze({}) as CompletedFillSubmitReservationBinding
+  completedFillScopes.set(binding, Object.freeze({
+    userId, sessionId, turnId, fillTurnId, jobId, applicationTaskId, approvalId, constraintHash, workerTaskId, executionId,
+  }))
+  return binding
+}
+
+export function readCompletedFillSubmitReservationScope(
+  binding: CompletedFillSubmitReservationBinding, identity: ApplicationSubmitIdentity,
+): Readonly<ApplicationSubmissionStartScope> | null {
+  const scope = completedFillScopes.get(binding)
+  return scope && scope.userId === identity.userId && scope.sessionId === identity.sessionId && scope.fillTurnId === identity.fillTurnId
+    && scope.jobId === identity.jobId && scope.applicationTaskId === identity.applicationTaskId && scope.approvalId === identity.approvalId
+    && scope.constraintHash === identity.constraintHash ? scope : null
+}
+
+function validScopeId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 256 && value === value.trim()
+    && !/[\u0000-\u001f\u007f]/.test(value)
+}
 
 /** Reads the private selector from the exact fill Turn on the caller's tenant transaction. */
 export async function readReviewedApplicationSubmitSelection(client: Client, identity: ApplicationSubmitIdentity): Promise<ReviewedApplicationFillSourceSelection> {
