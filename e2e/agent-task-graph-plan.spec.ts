@@ -1304,7 +1304,8 @@ test('mounted Workbench refreshes scoped submission evidence and rejects an old 
   try {
     await page.goto(`/agent-preview?supervisor=1&locale=en&sessionId=${encodeURIComponent(sessionA)}`)
     const console = page.locator('.agent-session-console')
-    if (await page.evaluate(() => window.innerWidth) <= 900) await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+    const mobile = await page.evaluate(() => window.innerWidth) <= 900
+    if (mobile) await page.getByRole('button', { name: 'Conversations', exact: true }).click()
     await expect(console.getByText('Synthetic Alpha · Engineer')).toBeVisible()
     await expect(console.getByText('Unknown').first()).toBeVisible()
     await expect(console.getByText('System recorded a submission')).toHaveCount(0)
@@ -1321,6 +1322,7 @@ test('mounted Workbench refreshes scoped submission evidence and rejects an old 
     await page.evaluate(id => window.dispatchEvent(new CustomEvent('applymate:sessions-changed', { detail: { sessionId: id } })), sessionA)
     await lateStarted
     await console.getByRole('button').filter({ hasText: GOAL_B }).first().click()
+    if (mobile) await page.getByRole('button', { name: 'Conversations', exact: true }).click()
     await expect(console.getByText('Synthetic Beta · Engineer')).toBeVisible()
     await expect(console.getByText('Unknown').first()).toBeVisible()
     releaseLate()
