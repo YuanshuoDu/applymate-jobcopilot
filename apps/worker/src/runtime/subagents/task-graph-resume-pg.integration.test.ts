@@ -2603,13 +2603,18 @@ function successiveFreshAdmissionObservations(output: readonly string[]): string
     .map(line => allowed.has(line.slice(prefix.length)) ? line.slice(prefix.length) : "other")
 }
 
-type CrashRootStep = { state: "captured"; id: string } | { state: "not_observed" | "missing" | "ambiguous" | "unavailable" }
+type CrashRootStep = { state: "captured"; id: string } | { state: "not_observed" | "unavailable" }
+  | { state: "missing"; reason: "scope_or_step_missing" | "start_missing" }
+  | { state: "ambiguous"; reason: "scope_multiple" | "streaming_multiple" | "start_multiple" }
   | { state: "inconsistent"; reason: "lease_binding" | "invalid_step" | "invalid_counts" | "start_identity" | "model_ended" }
 type CrashRootStepRow = { id: string; streamingCount: number; startCount: number; validStartCount: number; endCount: number }
 function classifyCrashRootStep(rows: readonly CrashRootStepRow[]): CrashRootStep {
   const row = rows[0]
-  if (rows.length > 1 || (row?.streamingCount ?? 0) > 1 || (row?.startCount ?? 0) > 1) return { state: "ambiguous" }
-  if (!row || row.startCount === 0) return { state: "missing" }
+  if (rows.length > 1) return { state: "ambiguous", reason: "scope_multiple" }
+  if (!row) return { state: "missing", reason: "scope_or_step_missing" }
+  if (row.streamingCount > 1) return { state: "ambiguous", reason: "streaming_multiple" }
+  if (row.startCount > 1) return { state: "ambiguous", reason: "start_multiple" }
+  if (row.startCount === 0) return { state: "missing", reason: "start_missing" }
   if (typeof row.id !== "string" || !row.id) return { state: "inconsistent", reason: "invalid_step" }
   if (row.streamingCount !== 1 || row.startCount !== 1 || !Number.isSafeInteger(row.endCount) || row.endCount < 0)
     return { state: "inconsistent", reason: "invalid_counts" }
@@ -2626,7 +2631,7 @@ function crashLeaseMarkerMatches(output: readonly string[], key: string, scope: 
     .update("applymate.fixture.crash-lease.v1\0" + JSON.stringify(scope)).digest("hex")
 }
 function projectCrashSibling(capture: CrashRootStep, rows: readonly { count: number; matches: number }[]) {
-  if (capture.state !== "captured") return { capture: capture.state, ...(capture.state === "inconsistent" ? { reason: capture.reason } : {}), siblingCount: "unavailable", capturedIsSibling: null }
+  if (capture.state !== "captured") return { capture: capture.state, ...("reason" in capture ? { reason: capture.reason } : {}), siblingCount: "unavailable", capturedIsSibling: null }
   const row = rows[0]
   if (rows.length !== 1 || !row || !Number.isSafeInteger(row.count) || row.count < 0
     || !Number.isSafeInteger(row.matches) || row.matches < 0 || row.matches > 1 || row.matches > row.count) {
@@ -8254,11 +8259,13 @@ describe("compact TaskGraph wait failure diagnostics", () => {
   it("captures only one exact unfinished Root model start", () => {
     const row: CrashRootStepRow = { id: "private-step", streamingCount: 1, startCount: 1, validStartCount: 1, endCount: 0 }
     expect(classifyCrashRootStep([row])).toEqual({ state: "captured", id: "private-step" })
-    expect(classifyCrashRootStep([{ ...row, streamingCount: 2 }])).toEqual({ state: "ambiguous" })
+    expect(classifyCrashRootStep([{ ...row, streamingCount: 2 }])).toEqual({ state: "ambiguous", reason: "streaming_multiple" })
+    expect(classifyCrashRootStep([{ ...row, startCount: 2 }])).toEqual({ state: "ambiguous", reason: "start_multiple" })
     expect(classifyCrashRootStep([{ ...row, validStartCount: 0 }])).toEqual({ state: "inconsistent", reason: "start_identity" })
     expect(classifyCrashRootStep([{ ...row, endCount: 1 }])).toEqual({ state: "inconsistent", reason: "model_ended" })
     expect(classifyCrashRootStep([{ ...row, streamingCount: 0 }])).toEqual({ state: "inconsistent", reason: "invalid_counts" })
-    expect(classifyCrashRootStep([])).toEqual({ state: "missing" })
+    expect(classifyCrashRootStep([])).toEqual({ state: "missing", reason: "scope_or_step_missing" })
+    expect(classifyCrashRootStep([{ ...row, startCount: 0 }])).toEqual({ state: "missing", reason: "start_missing" })
   })
   it("binds the crash marker to exactly the observed owner and lease version", () => {
     const key = "a".repeat(64), scope = ["user", "session", "turn", "root", "wake-owner", 4]
@@ -8275,7 +8282,7 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     expect(projectCrashSibling(captured, [{ count: 1, matches: 1 }])).toEqual({ capture: "captured", siblingCount: "one", capturedIsSibling: true })
     expect(projectCrashSibling(captured, [{ count: 2, matches: 0 }])).toEqual({ capture: "captured", siblingCount: "multiple", capturedIsSibling: false })
     expect(projectCrashSibling(captured, [{ count: 0, matches: 1 }])).toEqual({ capture: "captured", siblingCount: "unavailable", capturedIsSibling: null })
-    expect(projectCrashSibling({ state: "ambiguous" }, [])).toEqual({ capture: "ambiguous", siblingCount: "unavailable", capturedIsSibling: null })
+    expect(projectCrashSibling({ state: "ambiguous", reason: "streaming_multiple" }, [])).toEqual({ capture: "ambiguous", reason: "streaming_multiple", siblingCount: "unavailable", capturedIsSibling: null })
     expect(projectCrashSibling({ state: "inconsistent", reason: "lease_binding" }, [])).toEqual({ capture: "inconsistent", reason: "lease_binding", siblingCount: "unavailable", capturedIsSibling: null })
     expect(JSON.stringify(projectCrashSibling(captured, [{ count: 1, matches: 1 }]))).not.toContain("private-step")
   })
