@@ -98,6 +98,58 @@ function turnStartBudgetFixture(input: {
   return { calls, client, pool }
 }
 
+function activeReviewedFillStepFixture(input: {
+  readonly enableOrigins?: boolean
+  readonly rootResult?: unknown
+  readonly commitCommand?: string
+  readonly commitError?: Error
+}) {
+  const calls: Array<{ sql: string; values?: readonly unknown[] }> = []
+  let outboxRows: Record<string, unknown>[] = []
+  const reviewedInput = { reviewedApplicationMaterialSource: {
+    schemaVersion: "agent-harness.v2.selected-job-reviewed-fill-source.v1", sourceTurnId: "source-turn-1",
+  } }
+  const turnRow = { id: owner.turnId, sessionId: owner.sessionId, userId: owner.userId, source: "user", executionMode: "canonical_task_graph",
+    input: reviewedInput, rootTaskId: owner.rootTaskId, status: "in_progress", completedAt: null, error: null, revision: 7,
+    leaseOwnerId: owner.ownerId, leaseVersion: owner.leaseVersion, leaseStartedAt: lease.leaseStartedAt, leaseExpiresAt: lease.leaseExpiresAt }
+  const rootRow = { id: owner.rootTaskId, status: "running", role: "orchestrator", taskType: "root", depth: 0, parentTaskId: null,
+    attemptCount: 1, leaseOwner: owner.ownerId, leaseExpiresAt: lease.leaseExpiresAt, absoluteDeadlineAt: null,
+    interruptRequestedAt: null, failureReason: null, completedAt: null, closedAt: null, nextAttemptAt: null,
+    result: input.rootResult ?? null, leaseStartedAt: lease.leaseStartedAt, turnLeaseExpiresAt: lease.leaseExpiresAt }
+  const appRow = { id: "application-1", userId: owner.userId, sessionId: owner.sessionId, jobId: "job-1",
+    fillTurnId: owner.turnId, fillTurnSessionId: owner.sessionId, fillTurnUserId: owner.userId }
+  const client = { query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
+    calls.push({ sql, values })
+    if (sql === "BEGIN" || sql === "ROLLBACK" || sql.includes("set_config")) return { rows: [], rowCount: 1 }
+    if (sql === "COMMIT") {
+      if (input.commitError) throw input.commitError
+      return { rows: [], rowCount: 1, ...(input.commitCommand ? { command: input.commitCommand } : {}) }
+    }
+    if (sql.includes(SESSION_WORK_ADMISSION)) return { rows: [{ id: owner.sessionId }], rowCount: 1 }
+    if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: owner.sessionId }], rowCount: 1 }
+    if (sql.includes('SELECT turn."id",turn."sessionId"')) return { rows: [turnRow], rowCount: 1 }
+    if (sql.includes('SELECT turn."id"')) return { rows: [{ id: owner.turnId }], rowCount: 1 }
+    if (sql.includes('SELECT "id", "ordinal", "taskId"')) return { rows: [], rowCount: 0 }
+    if (sql.includes('SELECT root_task."budgetSnapshot"')) return { rows: [{ budgetSnapshot: { limits: { maxSteps: 32 } } }], rowCount: 1 }
+    if (sql.includes('COUNT(*)::bigint AS "used"')) return { rows: [{ used: "0" }], rowCount: 1 }
+    if (sql.includes('MAX("ordinal")')) return { rows: [{ ordinal: 0 }], rowCount: 1 }
+    if (sql.includes('INSERT INTO "agent_steps"')) return { rows: [{ id: "new-step" }], rowCount: 1 }
+    if (sql.includes('FROM "sub_agent_tasks" root JOIN "agent_turns" turn')) return { rows: [rootRow], rowCount: 1 }
+    if (sql.includes('FROM "application_tasks"')) return { rows: [appRow], rowCount: 1 }
+    if (sql.includes("clock_timestamp()")) return { rows: [{ now: new Date("2026-09-01T00:00:10.000Z") }], rowCount: 1 }
+    if (sql.includes('FROM "agent_outbox"')) return { rows: outboxRows.slice(0, 2), rowCount: outboxRows.length }
+    if (sql.startsWith('INSERT INTO "agent_outbox"')) {
+      const [id, topic, aggregateId, idempotencyKey, payload] = values ?? []
+      outboxRows = [{ id, topic, aggregateId, idempotencyKey, payload: JSON.parse(String(payload)), publishedAt: null, attemptCount: 0, lastError: null }]
+      return { rows: [{ id }], rowCount: 1 }
+    }
+    throw new Error("unexpected query")
+  }), release: vi.fn() }
+  const pool = { connect: vi.fn(async () => client) } as unknown as Pick<pg.Pool, "connect">
+  const store = createPgTurnEngineStore(pool, undefined, { enableActiveReviewedFillStepOrigins: input.enableOrigins === true })
+  return { calls, client, pool, store }
+}
+
 type InterruptedTaskOwnerState = Pick<typeof childOwner, "userId" | "sessionId" | "turnId" | "taskId" | "rootTaskId" | "ownerId" | "attemptCount">
   & { status: string; leaseOwner: string | null; leaseExpiresAt: Date | null }
 type InterruptedStepState = Pick<InterruptedTaskOwnerState, "sessionId" | "turnId" | "taskId" | "attemptCount"> & { id: string; status: string }
@@ -465,6 +517,52 @@ describe("PostgreSQL TurnEngine store", () => {
     expect(stepUpdateRowCounts).toEqual([0])
     expect(calls.map(call => call.sql)).toContain("ROLLBACK")
     expect(calls.map(call => call.sql)).not.toContain("COMMIT")
+  })
+
+  it("records the active reviewed Fill Step origin after Step creation and requires an acknowledged commit", async () => {
+    const current = activeReviewedFillStepFixture({ enableOrigins: true, commitCommand: "COMMIT" })
+    await expect(current.store.startStep({ owner, stepId: "active-fill-step", ordinal: 0, attempt: 1,
+      inputThroughSequence: 4n, consumedInputIds: [], modelProfileSnapshot: {}, now })).resolves.toEqual({ id: "new-step", ordinal: 0 })
+    const stepInsert = current.calls.findIndex(({ sql }) => sql.includes('INSERT INTO "agent_steps"'))
+    const rootLock = current.calls.findIndex(({ sql }) => sql.includes("FOR UPDATE OF root"))
+    const originInsert = current.calls.findIndex(({ sql }) => sql.startsWith('INSERT INTO "agent_outbox"'))
+    expect(stepInsert).toBeGreaterThan(-1)
+    expect(rootLock).toBeGreaterThan(stepInsert)
+    expect(originInsert).toBeGreaterThan(rootLock)
+    expect(current.calls.at(-1)?.sql).toBe("COMMIT")
+    expect(current.calls.some(({ sql }) => sql.includes('root."result" IS NULL'))).toBe(false)
+
+    const unacknowledged = activeReviewedFillStepFixture({ enableOrigins: true })
+    await expect(unacknowledged.store.startStep({ owner, stepId: "active-fill-step", ordinal: 0, attempt: 1,
+      inputThroughSequence: 4n, consumedInputIds: [], modelProfileSnapshot: {}, now })).rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+    expect(unacknowledged.calls.map(({ sql }) => sql)).not.toContain("ROLLBACK")
+    expect(unacknowledged.client.release).toHaveBeenCalledWith(true)
+
+    const confirmedRollback = activeReviewedFillStepFixture({ enableOrigins: true, commitCommand: "ROLLBACK" })
+    await expect(confirmedRollback.store.startStep({ owner, stepId: "active-fill-step", ordinal: 0, attempt: 1,
+      inputThroughSequence: 4n, consumedInputIds: [], modelProfileSnapshot: {}, now })).rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+    expect(confirmedRollback.calls.map(({ sql }) => sql).filter(sql => sql === "ROLLBACK")).toHaveLength(0)
+    expect(confirmedRollback.client.release).toHaveBeenCalledWith()
+
+    const lostCommit = activeReviewedFillStepFixture({ enableOrigins: true, commitError: new Error("connection lost") })
+    await expect(lostCommit.store.startStep({ owner, stepId: "active-fill-step", ordinal: 0, attempt: 1,
+      inputThroughSequence: 4n, consumedInputIds: [], modelProfileSnapshot: {}, now })).rejects.toThrow("connection lost")
+    expect(lostCommit.calls.map(({ sql }) => sql)).not.toContain("ROLLBACK")
+    expect(lostCommit.client.release).toHaveBeenCalledWith(true)
+  })
+
+  it("accepts the exact prior approval-wait Root result and keeps origin admission default-off", async () => {
+    const priorWait = { status: "waiting_for_approval", stepCount: 2, toolCallCount: 1, finalItemId: null,
+      waitId: "application-fill:application-1:turn-1" }
+    const resumed = activeReviewedFillStepFixture({ enableOrigins: true, rootResult: priorWait, commitCommand: "COMMIT" })
+    await expect(resumed.store.startStep({ owner, stepId: "active-fill-step-after-wait", ordinal: 0, attempt: 1,
+      inputThroughSequence: 4n, consumedInputIds: [], modelProfileSnapshot: {}, now })).resolves.toEqual({ id: "new-step", ordinal: 0 })
+
+    const legacy = activeReviewedFillStepFixture({ commitCommand: undefined })
+    await expect(legacy.store.startStep({ owner, stepId: "ordinary-default-off", ordinal: 0, attempt: 1,
+      inputThroughSequence: 4n, consumedInputIds: [], modelProfileSnapshot: {}, now })).resolves.toEqual({ id: "new-step", ordinal: 0 })
+    expect(legacy.calls.some(({ sql }) => sql.includes("FOR UPDATE OF root"))).toBe(false)
+    expect(legacy.calls.some(({ sql }) => sql.includes('INSERT INTO "agent_outbox"'))).toBe(false)
   })
 
   it("checks the root step and usage budgets before allocating a new Step", async () => {
