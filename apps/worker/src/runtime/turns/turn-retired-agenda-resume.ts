@@ -1,9 +1,11 @@
 import type pg from "pg"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
 import { noCommittedAgendaModelStart, readStoredAgendaPredecessor, type AgendaPredecessor } from "./turn-committed-agenda-supersession.js"
-import { exactPreAgendaOwner, type PreAgendaScope, type PreAgendaStep } from "./turn-pre-agenda-resume.js"
+import { exactPreAgendaOwner, hasExactConsumedStepInputs, parsePreAgendaStep, readBoundAgendaSteer, readPreAgendaSuccessor,
+  type PreAgendaScope, type PreAgendaStep } from "./turn-pre-agenda-resume.js"
 import { committedAgendaHasNoActiveWork } from "./turn-committed-agenda-resume.js"
 import { hasUnconsumedPreAgendaWait } from "./turn-pre-agenda-resume.js"
+import { cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
 
 type Client = Pick<pg.PoolClient, "query">
 type Scope = PreAgendaScope & Readonly<{ ownerId: string; leaseVersion: number }>
@@ -71,4 +73,39 @@ export async function admitRetiredAgendaSuccessor(client: Client, proof: Retired
     && current.closure.receipt === saved.closure.receipt && current.closure.steer?.eventId === saved.closure.steer?.eventId
     && current.closure.steer?.id === saved.closure.steer?.id && current.closure.steer?.itemId === saved.closure.steer?.itemId
     && current.closure.steer?.sequence === saved.closure.steer?.sequence
+}
+
+/** Read the consumed-Steer successor only under the current Root lease; this alone grants no execution authority. */
+export async function inspectRetiredStartedSuccessor(client: Client, owner: ExecutionOwnerFence, priorId: string, successorId: string) {
+  if (owner.kind !== "turn" || owner.taskId !== owner.rootTaskId || !priorId || !successorId || priorId === successorId) return null
+  const scope = { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId }
+  const { lockTaskGraphScope } = await import("../subagents/task-graph-pg-state.js")
+  await lockTaskGraphScope(client, { ...scope, parentTaskId: scope.rootTaskId, stepId: successorId, parentAttemptCount: 1,
+    turnLeaseOwner: owner.ownerId, turnLeaseVersion: owner.leaseVersion, parentLeaseOwner: owner.ownerId }, true)
+  const rows = await client.query<Record<string, unknown>>(`SELECT "id", "taskId", "ordinal", "attempt", "status", "errorCode",
+      "inputThroughSequence", "consumedInputIds" FROM "agent_steps"
+    WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "id" = ANY($4::text[]) FOR UPDATE`,
+  [scope.sessionId, scope.turnId, scope.rootTaskId, [priorId, successorId]])
+  const previous = rows.rows.find(row => row.id === priorId), current = rows.rows.find(row => row.id === successorId)
+  const prior = previous && parsePreAgendaStep(previous, scope.rootTaskId), successor = current && parsePreAgendaStep(current, scope.rootTaskId)
+  if (rows.rows.length !== 2 || !prior || !successor || previous?.status !== "interrupted"
+    || previous.errorCode !== "agenda_superseded_by_steer" || current?.status !== "streaming" || successor.ordinal <= prior.ordinal) return null
+  const stored = await readStoredAgendaPredecessor(client, scope, prior.id, successor)
+  if (!stored?.closure.steer || !successor.inputIds.includes(stored.closure.steer.id)
+    || !await noCommittedAgendaModelStart(client, scope, prior.id) || !await noCommittedAgendaModelStart(client, scope, successor.id)
+    || await readBoundAgendaSteer(client, scope, successor.cursor) !== "none"
+    || !await committedAgendaHasNoActiveWork(client, scope) || await hasUnconsumedPreAgendaWait(client, scope)) return null
+  const turn = await client.query<{ clientMessageId: string }>(`SELECT "input"->>'clientMessageId' AS "clientMessageId" FROM "agent_turns"
+    WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "rootTaskId" = $4`,
+  [scope.turnId, scope.sessionId, scope.userId, scope.rootTaskId])
+  const clientMessageId = turn.rows[0]?.clientMessageId, key = cognitiveAgendaReceiptIdempotencyKey(successor.id)
+  if (turn.rows.length !== 1 || typeof clientMessageId !== "string" || !clientMessageId.trim() || !key) return null
+  if (!await hasExactConsumedStepInputs(client, scope, prior, successor, clientMessageId)) return null
+  const started = await readPreAgendaSuccessor(client, scope, prior, successor, stored.closure.closedSequence, undefined, undefined, stored.closure.closeId)
+  if (!started) return null
+  const effects = await client.query(`SELECT "id" FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND
+    ("causationId" = $5 OR ("type" = 'cognitive.agenda' AND ("correlationId" = $3 OR "payload"->>'stepId' = $3
+      OR "payload"->'payload'->>'stepId' = $3 OR "idempotencyKey" = $4))) LIMIT 1`,
+  [scope.sessionId, scope.turnId, successor.id, `turn:${scope.turnId}:event:${key}`, started.eventId])
+  return effects.rows.length === 0 ? { step: successor, startEventId: started.eventId, closeEventId: stored.closure.closeId } : null
 }

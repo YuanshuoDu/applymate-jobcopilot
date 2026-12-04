@@ -1,13 +1,15 @@
 import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
-import { admitRetiredAgendaSuccessor, prepareRetiredAgendaResume } from "./turn-retired-agenda-resume.js"
+import { admitRetiredAgendaSuccessor, inspectRetiredStartedSuccessor, prepareRetiredAgendaResume } from "./turn-retired-agenda-resume.js"
 
-const mocks = vi.hoisted(() => ({ predecessor: vi.fn(), noModel: vi.fn(), noWork: vi.fn(), wait: vi.fn(), lock: vi.fn() }))
+const mocks = vi.hoisted(() => ({ predecessor: vi.fn(), noModel: vi.fn(), noWork: vi.fn(), wait: vi.fn(), lock: vi.fn(),
+  started: vi.fn(), consumed: vi.fn(), steer: vi.fn() }))
 vi.mock("./turn-committed-agenda-supersession.js", () => ({ readStoredAgendaPredecessor: mocks.predecessor, noCommittedAgendaModelStart: mocks.noModel }))
 vi.mock("./turn-committed-agenda-resume.js", () => ({ committedAgendaHasNoActiveWork: mocks.noWork }))
 vi.mock("../subagents/task-graph-pg-state.js", () => ({ lockTaskGraphScope: mocks.lock }))
 vi.mock("./turn-pre-agenda-resume.js", async original => ({
   ...await original<typeof import("./turn-pre-agenda-resume.js")>(), hasUnconsumedPreAgendaWait: mocks.wait,
+  readPreAgendaSuccessor: mocks.started, hasExactConsumedStepInputs: mocks.consumed, readBoundAgendaSteer: mocks.steer,
 }))
 
 const scope = { userId: "user", sessionId: "session", turnId: "turn", rootTaskId: "root", ownerId: "worker", leaseVersion: 2 }
@@ -59,5 +61,22 @@ describe("retired agenda continuation", () => {
     if (missing === "pending work") mocks.noWork.mockResolvedValue(false)
     if (missing === "pending wait") mocks.wait.mockResolvedValue(true)
     expect(await prepareRetiredAgendaResume(client, scope, step.id, 2)).toBeNull()
+  })
+
+  it.each(["exact", "pending", "new steer", "model", "side effect"] as const)("inspects the started successor with %s evidence", async mode => {
+    fixture()
+    const previous = { ...step, taskId: "root", attempt: 1, status: "interrupted", errorCode: "agenda_superseded_by_steer",
+      inputThroughSequence: "9", consumedInputIds: step.inputIds }
+    const successor = { id: "new-step", taskId: "root", ordinal: 2, attempt: 1, status: "streaming", errorCode: null,
+      inputThroughSequence: "11", consumedInputIds: mode === "pending" ? [] : ["steer"] }
+    mocks.started.mockReset().mockResolvedValue({ eventId: "new-start" })
+    mocks.consumed.mockReset().mockResolvedValue(true); mocks.steer.mockReset().mockResolvedValue(mode === "new steer" ? "conflict" : "none")
+    if (mode === "model") mocks.noModel.mockResolvedValue(false)
+    const query = vi.fn(async (sql: string) => ({ rows: sql.includes('FROM "agent_steps"') ? [previous, successor]
+      : sql.includes('FROM "agent_turns"') ? [{ clientMessageId: "objective-start" }]
+        : mode === "side effect" ? [{ id: "effect" }] : [] }))
+    const result = await inspectRetiredStartedSuccessor({ query } as unknown as Pick<pg.PoolClient, "query">, owner, previous.id, successor.id)
+    if (mode === "exact") expect(result).toMatchObject({ startEventId: "new-start", closeEventId: "close" })
+    else expect(result).toBeNull()
   })
 })
