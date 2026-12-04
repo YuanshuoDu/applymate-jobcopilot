@@ -2,7 +2,8 @@ import { createHash } from "node:crypto"
 import { matchesApplyTaskSubmitPayload } from "@jobcopilot/shared"
 import type { Pool, PoolClient } from "pg"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
-import { createCompletedFillSubmitReservationBinding, type CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
+import { createCompletedFillSubmitReservationBinding, readReviewedApplicationSubmitSelection, type CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
+import { claimCompletedFillExecutionWithClient, type CompletedFillLedgerIdentity } from "../db/application-completed-fill-execution-ledger.js"
 import { inspectApprovedReviewedSubmissionStart, inspectQueuedReviewedSubmissionReadiness } from "../db/reviewed-application-submit-pre-arm.js"
 import { claimUnattendedSubmissionWithClient, withExactSubmissionClientWrite } from "../db/submission-guard.js"
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
@@ -46,9 +47,16 @@ export async function matchesCompletedFillDelivery(client: PoolClient, scope: Re
 /** The binding is returned only after the canonical claim and its proof commit together. */
 export async function claimCompletedFillSubmission(
   pool: Pool, scope: Readonly<ApplicationSubmissionStartScope>, target: SubmitOutboxIntent, isCurrent: () => boolean | Promise<boolean>,
+  ledger?: CompletedFillLedgerIdentity,
 ): Promise<CompletedFillSubmitReservationBinding> {
   scope = Object.freeze({ ...scope })
   target = Object.freeze({ ...target, submitPayload: Object.freeze({ ...target.submitPayload }) })
+  if (ledger) {
+    const keys: readonly (keyof ApplicationSubmissionStartScope)[] = ["userId", "sessionId", "turnId", "fillTurnId", "applicationTaskId",
+      "jobId", "approvalId", "constraintHash", "workerTaskId", "executionId"]
+    if (!ledger.scope || keys.some(key => ledger!.scope[key] !== scope[key])) throw new Error("completed_fill_claim_unavailable")
+    ledger = Object.freeze({ ...ledger, scope })
+  }
   const client = await pool.connect()
   let open = false, beginSent = false, commitSent = false, discard = false
   let committedBinding: CompletedFillSubmitReservationBinding | undefined
@@ -71,6 +79,17 @@ export async function claimCompletedFillSubmission(
       throw new Error("completed_fill_claim_unavailable")
     }
     await requireCurrent()
+    if (ledger) {
+      const source = await readReviewedApplicationSubmitSelection(client, scope)
+      if (source.kind !== "selected" || source.sourceTurnId !== ledger.sourceTurnId) throw new Error("completed_fill_claim_unavailable")
+      const approval = await client.query<{ resourceHash: string }>(`SELECT "resourceHash" FROM "agent_approvals"
+        WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "turnId"=$4 AND "taskId"=$5 AND "jobId"=$6
+          AND "type"='submit_application' AND "status"='approved' AND "scopeHash"=$7 AND "resourceHash"=$8 FOR UPDATE`,
+      [scope.approvalId, scope.userId, scope.sessionId, scope.fillTurnId, scope.applicationTaskId, scope.jobId, scope.constraintHash, ledger.artifactHash])
+      if (approval.rows.length !== 1 || approval.rows[0]?.resourceHash !== ledger.artifactHash
+        || !await claimCompletedFillExecutionWithClient(client, ledger)) throw new Error("completed_fill_claim_unavailable")
+      await requireCurrent()
+    }
     commitSent = true
     if ((await client.query("COMMIT")).command !== "COMMIT") throw new Error("completed_fill_claim_unavailable")
     open = false

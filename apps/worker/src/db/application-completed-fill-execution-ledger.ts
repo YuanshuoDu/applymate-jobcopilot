@@ -40,37 +40,17 @@ function values(input: CompletedFillLedgerIdentity): readonly unknown[] {
  */
 export async function claimCompletedFillExecutionWithClient(client: Client, input: CompletedFillLedgerIdentity): Promise<boolean> {
   if (!valid(input)) return false
-  const result = await client.query(`UPDATE public."submission_execution" AS execution
-    SET "state" = 'claimed', "executionId" = $11, "queueLeaseHash" = $15,
-      "claimedAt" = statement_timestamp() AT TIME ZONE 'UTC',
-      "deadlineAt" = (statement_timestamp() AT TIME ZONE 'UTC') + INTERVAL '60 minutes',
-      "updatedAt" = statement_timestamp() AT TIME ZONE 'UTC'
-    FROM public."submission_execution_outbox" AS dispatch
-    WHERE execution."id" = $1 AND execution."version" = 1 AND execution."generation" = $2
-      AND execution."userId" = $3 AND execution."sessionId" = $4 AND execution."fillTurnId" = $5
-      AND execution."sourceTurnId" = $6 AND execution."applicationTaskId" = $7 AND execution."jobId" = $8
-      AND execution."approvalId" = $9 AND execution."workerTaskId" = $10 AND execution."constraintHash" = $12
-      AND execution."artifactHash" = $13 AND execution."state" = 'queued' AND execution."executionId" IS NULL
-      AND dispatch."executionId" = execution."id" AND dispatch."generation" = execution."generation"
-      AND dispatch."dispatchKey" = $14 AND dispatch."queueJobId" = $10 AND dispatch."state" = 'published'
-    RETURNING execution."id"`, [...values(input)])
-  return result.rowCount === 1 && result.rows.length === 1
+  const result = await client.query<{ applied: boolean }>(`SELECT public.completed_fill_execution_claim_v1(
+    $1::text, $2::integer, $3::text, $4::text, $5::text, $6::text, $7::text, $8::text,
+    $9::text, $10::text, $11::text, $12::text, $13::text, $14::text, $15::text) AS applied`, [...values(input)])
+  return result.rowCount === 1 && result.rows.length === 1 && result.rows[0]?.applied === true
 }
 
 /** Caller must revalidate exact ownership and hold the original fences before recording uncertainty. */
 export async function markCompletedFillExecutionUnknownWithClient(client: Client, input: CompletedFillLedgerIdentity): Promise<boolean> {
   if (!valid(input)) return false
-  const result = await client.query(`UPDATE public."submission_execution" AS execution
-    SET "state" = 'unknown', "updatedAt" = statement_timestamp() AT TIME ZONE 'UTC'
-    FROM public."submission_execution_outbox" AS dispatch
-    WHERE execution."id" = $1 AND execution."version" = 1 AND execution."generation" = $2
-      AND execution."userId" = $3 AND execution."sessionId" = $4 AND execution."fillTurnId" = $5
-      AND execution."sourceTurnId" = $6 AND execution."applicationTaskId" = $7 AND execution."jobId" = $8
-      AND execution."approvalId" = $9 AND execution."workerTaskId" = $10 AND execution."executionId" = $11
-      AND execution."constraintHash" = $12 AND execution."artifactHash" = $13 AND execution."queueLeaseHash" = $15
-      AND execution."state" IN ('claimed', 'armed', 'granted')
-      AND dispatch."executionId" = execution."id" AND dispatch."generation" = execution."generation"
-      AND dispatch."dispatchKey" = $14 AND dispatch."queueJobId" = $10 AND dispatch."state" = 'published'
-    RETURNING execution."id"`, [...values(input)])
-  return result.rowCount === 1 && result.rows.length === 1
+  const result = await client.query<{ applied: boolean }>(`SELECT public.completed_fill_execution_unknown_v1(
+    $1::text, $2::integer, $3::text, $4::text, $5::text, $6::text, $7::text, $8::text,
+    $9::text, $10::text, $11::text, $12::text, $13::text, $14::text, $15::text) AS applied`, [...values(input)])
+  return result.rowCount === 1 && result.rows.length === 1 && result.rows[0]?.applied === true
 }

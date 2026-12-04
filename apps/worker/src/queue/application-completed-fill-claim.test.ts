@@ -4,11 +4,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 
-const mocks = vi.hoisted(() => ({ queued: vi.fn(), post: vi.fn(), claim: vi.fn(), fence: vi.fn(), bind: vi.fn() }))
+const mocks = vi.hoisted(() => ({ queued: vi.fn(), post: vi.fn(), claim: vi.fn(), fence: vi.fn(), bind: vi.fn(), ledger: vi.fn(), selection: vi.fn() }))
 vi.mock("../db/reviewed-application-submit-pre-arm.js", () => ({
   inspectQueuedReviewedSubmissionReadiness: mocks.queued, inspectApprovedReviewedSubmissionStart: mocks.post,
 }))
-vi.mock("../db/reviewed-application-submit-material.js", () => ({ createCompletedFillSubmitReservationBinding: mocks.bind }))
+vi.mock("../db/reviewed-application-submit-material.js", () => ({ createCompletedFillSubmitReservationBinding: mocks.bind, readReviewedApplicationSubmitSelection: mocks.selection }))
+vi.mock("../db/application-completed-fill-execution-ledger.js", () => ({ claimCompletedFillExecutionWithClient: mocks.ledger }))
 vi.mock("../db/submission-guard.js", () => ({
   claimUnattendedSubmissionWithClient: mocks.claim, withExactSubmissionClientWrite: mocks.fence,
 }))
@@ -28,7 +29,8 @@ const target: SubmitOutboxIntent = {
 }
 let binding: Readonly<Record<string, never>>
 function fixture() {
-  const query = vi.fn(async (sql: string) => ({ command: sql, rows: sql.includes('outbox."payload"') ? [{ exact: true }] : [] }))
+  const query = vi.fn(async (sql: string): Promise<{ command: string; rows: Record<string, unknown>[]; rowCount?: number }> =>
+    ({ command: sql, rows: sql.includes('outbox."payload"') ? [{ exact: true }] : [] }))
   const release = vi.fn()
   const client = { query, release } as unknown as PoolClient
   const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as Pool
@@ -41,10 +43,49 @@ beforeEach(() => {
   mocks.post.mockResolvedValue({ kind: "approved_reviewed_unreserved" })
   mocks.claim.mockResolvedValue("claimed")
   mocks.bind.mockReturnValue(binding)
+  mocks.ledger.mockResolvedValue(true); mocks.selection.mockResolvedValue({ kind: "selected", sourceTurnId: "source" })
   mocks.fence.mockImplementation(async (_client, _scope, _phase, write) => ({ kind: "current", value: await write() }))
 })
 
 describe("completed Fill atomic claim", () => {
+  const ledger = { scope, ledgerId: "ledger", sourceTurnId: "source", artifactHash: "b".repeat(64),
+    generation: 1, dispatchKey: "dispatch", queueLeaseHash: "c".repeat(64) }
+  it("commits the exact execution ledger claim on the same client as the canonical claim", async () => {
+    const f = fixture(); const original = f.query.getMockImplementation()!
+    f.query.mockImplementation(async sql => sql.includes('"resourceHash"')
+      ? { command: "SELECT", rows: [{ resourceHash: ledger.artifactHash }] } : original(sql))
+    await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true, ledger)).resolves.toBe(binding)
+    expect(mocks.selection).toHaveBeenCalledWith(f.client, scope)
+    expect(mocks.ledger).toHaveBeenCalledOnce()
+    expect(mocks.ledger.mock.calls[0]?.[0]).toBe(f.client)
+    expect(mocks.post.mock.invocationCallOrder[0]).toBeLessThan(mocks.ledger.mock.invocationCallOrder[0]!)
+    expect(mocks.ledger.mock.invocationCallOrder[0]).toBeLessThan(f.query.mock.invocationCallOrder.at(-1)!)
+    expect(f.query.mock.calls.at(-1)?.[0]).toBe("COMMIT")
+  })
+  it.each(["ledger", "source", "approval"] as const)("rolls back both claims when %s proof is unavailable", async fault => {
+    const f = fixture(); const original = f.query.getMockImplementation()!
+    f.query.mockImplementation(async sql => sql.includes('"resourceHash"')
+      ? { command: "SELECT", rows: fault === "approval" ? [] : [{ resourceHash: ledger.artifactHash }] } : original(sql))
+    if (fault === "source") mocks.selection.mockResolvedValue({ kind: "selected", sourceTurnId: "other" })
+    if (fault === "ledger") mocks.ledger.mockResolvedValue(false)
+    await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true, ledger)).rejects.toThrow("completed_fill_claim_unavailable")
+    expect(f.query).toHaveBeenCalledWith("ROLLBACK"); expect(f.query).not.toHaveBeenCalledWith("COMMIT")
+    expect(consumeCommittedCompletedFillTarget(binding as never)).toBeNull()
+  })
+  it("rejects a foreign ledger scope before taking a connection", async () => {
+    const f = fixture()
+    await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true,
+      { ...ledger, scope: { ...scope, userId: "foreign" } })).rejects.toThrow("completed_fill_claim_unavailable")
+    expect(f.pool.connect).not.toHaveBeenCalled(); expect(mocks.ledger).not.toHaveBeenCalled()
+  })
+  it("does not return a capability when the combined claim commit is unconfirmed", async () => {
+    const f = fixture(); const original = f.query.getMockImplementation()!
+    f.query.mockImplementation(async sql => sql === "COMMIT" ? { command: "ROLLBACK", rows: [] }
+      : sql.includes('"resourceHash"') ? { command: "SELECT", rows: [{ resourceHash: ledger.artifactHash }] } : original(sql))
+    await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true, ledger)).rejects.toThrow("completed_fill_claim_unavailable")
+    expect(mocks.ledger).toHaveBeenCalledOnce(); expect(f.release).toHaveBeenCalledWith(true)
+    expect(consumeCommittedCompletedFillTarget(binding as never)).toBeNull()
+  })
   it("rolls back before commit if the asynchronous lease check loses ownership", async () => {
     const f = fixture(); const current = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValueOnce(false)
     await expect(claimCompletedFillSubmission(f.pool, scope, target, current)).rejects.toThrow("completed_fill_claim_unavailable")
