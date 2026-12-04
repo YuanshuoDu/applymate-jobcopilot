@@ -277,7 +277,7 @@ async function runUnroutedReviewedPostProbe() {
   say("REVIEWED_BROWSER_NATIVE_POST_DENIED")
 }
 async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, reviewedMultipartOriginal = false,
-  terminalOnlyPreIntent = false, terminalOnlyClaimRestart = false, terminalOnlyClaimCrash = false } = {}) {
+  terminalOnlyPreIntent = false, terminalOnlyClaimRestart = false, terminalOnlyClaimCrash = false, activeReviewedRecovery = false } = {}) {
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
   const databaseUrl = required("AGENT_RUNTIME_PG_TEST_URL")
@@ -316,8 +316,11 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     const execute = createReviewedTerminalOnlyClaimGate(userId, getApplicationFillTerminalOnlyClaim, say)
     crashTurnQueueFactory = options => createTurnQueue({ ...options, execute, leaseMs: REVIEWED_TERMINAL_ONLY_CRASH_LEASE_MS })
   }
-  const flags = { ...resolveProductionAgentFlags(), taskGraphPlanningEnabled: true, childExecutionEnabled: true,
-    coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false }
+  const activeFactories = activeReviewedRecovery ? (await import("./application-task-full-loop.active-reviewed-fill-recovery.fixture-support.mjs"))
+    .createActiveReviewedFillRecoveryFactories({ pool, ...(await import("../runtime/turns/turn-queue.ts")),
+      ...(await import("../runtime/turns/recovery-scanner.ts")) }) : undefined
+  const flags = { ...resolveProductionAgentFlags(), taskGraphPlanningEnabled: true, childExecutionEnabled: !activeReviewedRecovery,
+    coordinationEnabled: !activeReviewedRecovery, consumeWaitOutcomes: !activeReviewedRecovery, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false }
   const taskGraphCommandPort = flags.taskGraphPlanningEnabled
     ? taskGraphCommandPortModule.createPgTaskGraphCommandPort(pool) : undefined
   const authorizeUsage = async () => ({
@@ -333,7 +336,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     (await import("../runtime/turns/turn-engine-store.ts")).createPgTurnEngineStore) : createCanonicalTurnRuntime
   const observer = createMultipartRuntimeObserver(reviewedSubmit, userId, say, createRuntime,
     loadCanonicalTurnState, loadApplicationFillPreparation)
-  if (!terminalOnlyClaimRestart) await withCloakContext(userId, async page => {
+  if (!terminalOnlyClaimRestart && !activeReviewedRecovery) await withCloakContext(userId, async page => {
     const response = await page.goto("https://boards.greenhouse.io/example/jobs/1")
     if (response?.status() !== 200) throw new Error("application_task_full_loop_browser_warmup_http_status_unexpected")
     if (await page.title() !== "Fixture Application") throw new Error("application_task_full_loop_browser_warmup_title_unexpected")
@@ -353,7 +356,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     createWorkerUsageAuthorizer: () => authorizeUsage,
     createCanonicalExecutionProjection: () => noOpProjection,
     createCanonicalSessionProjection: () => noOpProjection,
-    startReviewedFillHandoffOutboxPublisher: publisherPool => reviewedOutbox.startReviewedFillHandoffOutboxPublisher(publisherPool, {
+    startReviewedFillHandoffOutboxPublisher: publisherPool => activeReviewedRecovery ? { close: async () => undefined } : reviewedOutbox.startReviewedFillHandoffOutboxPublisher(publisherPool, {
       endpointUrl: `http://127.0.0.1:9443${REVIEWED_FILL_BRIDGE_PATH}`, secret: required("AGENT_WORKER_SECRET"), pollMs: 250,
     }),
     startProductionAgentRuntime: options => startProductionAgentRuntime({
@@ -367,6 +370,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
           ...bootstrapOptions,
           ...(approvedFillTerminalAdmission ? { approvedFillTerminalAdmission } : {}),
           ...(crashTurnQueueFactory ? { turnQueueFactory: crashTurnQueueFactory } : {}),
+          ...activeFactories,
           // Source admission and dependency resume both pass through the real Turn dispatch scan.
           turnRecoveryIntervalMs: 250,
           ...(subagents ? { subagents: { ...subagents, intervalMs: 250 } } : {}),
@@ -374,7 +378,8 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
       },
     }),
   })
-  const publisher = outbox.startApplicationSubmitOutboxPublisher(pool, queue.applyQueue, { pollMs: 250 })
+  const publisher = activeReviewedRecovery ? { close: async () => undefined }
+    : outbox.startApplicationSubmitOutboxPublisher(pool, queue.applyQueue, { pollMs: 250 })
   let applyWorker = queue.applyWorker
   if (multipartGate) {
     const [ca, { getPersonaValue }] = await Promise.all([
@@ -395,28 +400,31 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
   applyWorker.on("stalled", (jobId, previousState) => say(`APPLY_JOB_STALLED ${jobId} previousState=${previousState}`))
   applyWorker.on("failed", (job, error) => say(`APPLY_JOB_FAILED ${job?.id ?? "unknown"} ${error.message}`))
   const turns = bootstrap?.turns.worker
+  if (!activeReviewedRecovery) {
   turns?.on("active", job => say(`TURN_JOB_ACTIVE ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"}`))
   turns?.on("completed", (job, result) => say(`TURN_JOB_COMPLETED ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"} status=${result?.status ?? "unknown"}`))
   turns?.on("failed", (job, error) => say(`TURN_JOB_FAILED ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"} ${error.message}`))
   turns?.on("error", error => say(`TURN_WORKER_ERROR ${error.message}`))
   turns?.on("stalled", jobId => say(`TURN_JOB_STALLED ${jobId}`))
+  } else turns?.on("error", () => say("REVIEWED_ACTIVE_RECOVERY_WORKER_ERROR"))
   const subagents = bootstrap?.subagents?.queue.worker
   subagents?.on("active", job => say(`SUBAGENT_JOB_ACTIVE ${job?.id ?? "unknown"} taskId=${job?.data?.taskId ?? "unknown"}`))
   subagents?.on("completed", (job, result) => say(`SUBAGENT_JOB_COMPLETED ${job?.id ?? "unknown"} taskId=${job?.data?.taskId ?? "unknown"} status=${result?.status ?? "unknown"}`))
   subagents?.on("failed", (job, error) => say(`SUBAGENT_JOB_FAILED ${job?.id ?? "unknown"} taskId=${job?.data?.taskId ?? "unknown"} ${error.message}`))
   subagents?.on("error", error => say(`SUBAGENT_WORKER_ERROR ${error.message}`))
   subagents?.on("stalled", jobId => say(`SUBAGENT_JOB_STALLED ${jobId}`))
-  if (!turns || !subagents) throw new Error("canonical_turn_or_subagent_consumer_missing")
+  if (!turns || (!activeReviewedRecovery && !subagents)) throw new Error("canonical_turn_or_subagent_consumer_missing")
   const startApplyWorker = () => { void applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")) }
   const turnDispatchQueue = bootstrap?.turns.queue
   if (terminalOnlyClaimRestart && (approvedFillTerminalAdmission || !turnDispatchQueue
     || !await turnDispatchQueue.isPaused() || !await queue.applyQueue.isPaused() || applyWorker.isRunning())) {
     throw new Error("reviewed_terminal_only_restart_containment_failed")
   }
-  if (terminalOnlyClaimRestart) await applyWorker.close()
-  if (!multipartGate && !reviewedPreIntent && !terminalOnlyClaimRestart) startApplyWorker()
-  say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
+  if (terminalOnlyClaimRestart || activeReviewedRecovery) await applyWorker.close()
+  if (!multipartGate && !reviewedPreIntent && !terminalOnlyClaimRestart && !activeReviewedRecovery) startApplyWorker()
+  if (!activeReviewedRecovery) say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
   say("WORKER_READY")
+  if (activeReviewedRecovery) { say("FIXTURE_READY"); say("REVIEWED_ACTIVE_RECOVERY_READY") }
   if (terminalOnlyClaimRestart) say("REVIEWED_TERMINAL_ONLY_CLAIM_WORKER_READY")
   process.stdin.setEncoding("utf8")
   let buffer = ""
@@ -444,7 +452,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     originalPlanGate?.armFromCommands(commands)
     armMultipartRuntimeObservation(commands, observer.observation, say)
     if (commands.includes("release-reviewed-multipart-final")) multipartGate?.release()
-    if (commands.includes("shutdown")) { multipartGate?.release(); process.stdin.pause(); resolve(false); return }
+    if (commands.includes("shutdown")) { multipartGate?.release(); if (activeReviewedRecovery) process.stdin.destroy(); else process.stdin.pause(); resolve(false); return }
     armMultipartFinalGate(commands, multipartGate)
     if (multipartGate?.holding && commands.includes("start-reviewed-multipart-apply") && !applyWorker.isRunning()) startApplyWorker()
     if (!reviewedWakeups && commands.includes("start-reviewed-wakeups")) {
@@ -475,6 +483,7 @@ else if (mode === "reviewed-pre-intent-worker") await startWorker({ reviewedPreI
 else if (mode === "reviewed-terminal-only-pre-intent-worker") await startWorker({ reviewedPreIntent: true, terminalOnlyPreIntent: true })
 else if (mode === "reviewed-terminal-only-claim-worker") await startWorker({ terminalOnlyClaimRestart: true })
 else if (mode === "reviewed-terminal-only-claim-crash-worker") await startWorker({ terminalOnlyClaimRestart: true, terminalOnlyClaimCrash: true })
+else if (mode === "reviewed-active-recovery-worker") await startWorker({ activeReviewedRecovery: true })
 else if (mode === "workbench-submit-recovery-publisher") {
   try {
     const { runWorkbenchSubmitRecoveryPublisher } = await import("./application-task-full-loop.submit-recovery.fixture-support.mjs")
