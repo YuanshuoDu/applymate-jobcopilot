@@ -1282,6 +1282,7 @@ test('mounted Workbench refreshes scoped submission evidence and rejects an old 
       job: { company: sessionId === sessionA ? 'Synthetic Alpha' : 'Synthetic Beta', role: 'Engineer' }, submissionEvidence: evidence }],
   } })
   let state: 'unknown' | 'verified' | 'hold' = 'unknown'
+  let verifiedReads = 0
   let releaseLate!: () => void, noteLateStarted!: () => void, noteLateFinished!: () => void
   const lateGate = new Promise<void>(resolve => { releaseLate = resolve })
   const lateStarted = new Promise<void>(resolve => { noteLateStarted = resolve })
@@ -1301,8 +1302,46 @@ test('mounted Workbench refreshes scoped submission evidence and rejects an old 
       } finally { noteLateFinished() }
       return
     }
+    if (state === 'verified') verifiedReads++
     return json(route, detail(sessionA, state === 'unknown' ? unknown : verified))
   })
+
+  // Keep the first two synthetic SSE responses open until the real page has rendered each connection state.
+  await page.addInitScript(id => {
+    const originalFetch = window.fetch
+    const releases: Array<() => void> = []
+    ;(window as Window & { releaseEvidenceStream?: (index: number) => void }).releaseEvidenceStream = index => releases[index]?.()
+    let streamCount = 0
+    window.fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), window.location.href)
+      if (url.pathname !== `/api/agent/sessions/${encodeURIComponent(id)}/events` || streamCount >= 2) return originalFetch.call(window, input, init)
+      const index = streamCount++
+      const response = await originalFetch.call(window, input, init)
+      if (!response.body) return response
+      const reader = response.body.getReader()
+      let cancelled = false
+      let release!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      releases[index] = release
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          void (async () => {
+            try {
+              for (;;) {
+                const next = await reader.read()
+                if (next.done) break
+                controller.enqueue(next.value)
+              }
+              await gate
+              if (!cancelled) controller.close()
+            } catch (error) { if (!cancelled) controller.error(error) }
+          })()
+        },
+        cancel() { cancelled = true; release(); void reader.cancel().catch(() => undefined) },
+      })
+      return new Response(stream, { status: response.status, statusText: response.statusText, headers: response.headers })
+    }
+  }, sessionA)
 
   try {
     await page.goto(`/agent-preview?supervisor=1&locale=en&sessionId=${encodeURIComponent(sessionA)}`)
@@ -1314,10 +1353,25 @@ test('mounted Workbench refreshes scoped submission evidence and rejects an old 
     await expect(console.getByText('System recorded a submission')).toHaveCount(0)
     await expect.poll(() => fixture.requestsByMode.get(`snapshot-tail:${sessionA}`)?.length ?? 0).toBe(1)
 
-    state = 'verified'
     fixture.releaseSnapshotClose()
+    const connection = page.locator('[data-agent-supervisor-connection]')
+    await expect(connection).toHaveAttribute('data-agent-supervisor-connection', 'connected')
+    await page.evaluate(id => {
+      document.documentElement.dataset.evidenceReconnect = 'waiting'
+      window.addEventListener('applymate:sessions-changed', event => {
+        if ((event as CustomEvent<{ sessionId?: string }>).detail?.sessionId === id) {
+          document.documentElement.dataset.evidenceReconnect = 'observed'
+        }
+      })
+    }, sessionA)
+    state = 'verified'
+    await page.evaluate(() => (window as Window & { releaseEvidenceStream: (index: number) => void }).releaseEvidenceStream(0))
+    await expect(connection).toHaveAttribute('data-agent-supervisor-connection', 'reconnecting')
     await expect.poll(() => fixture.requestsByMode.get(`snapshot-tail:${sessionA}`)?.length ?? 0).toBeGreaterThanOrEqual(2)
     fixture.releaseSnapshotTail()
+    await expect(connection).toHaveAttribute('data-agent-supervisor-connection', 'connected')
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.evidenceReconnect)).toBe('observed')
+    await expect.poll(() => verifiedReads).toBeGreaterThan(0)
     await expect(console.getByText('System recorded a submission')).toBeVisible()
     await expect(console.getByText('Not verified')).toBeVisible()
 
@@ -1362,6 +1416,10 @@ test('mounted Workbench refreshes scoped submission evidence and rejects an old 
     releaseLate()
     fixture.releaseSnapshotClose()
     fixture.releaseSnapshotTail()
+    await page.evaluate(() => {
+      const release = (window as Window & { releaseEvidenceStream?: (index: number) => void }).releaseEvidenceStream
+      release?.(0); release?.(1)
+    }).catch(() => undefined)
   }
 })
 
