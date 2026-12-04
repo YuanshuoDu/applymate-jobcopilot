@@ -8,6 +8,11 @@ const mocks = vi.hoisted(() => ({
   executionFindFirst: vi.fn(),
   deleteMany: vi.fn(),
   updateMany: vi.fn(),
+  transaction: vi.fn(),
+  lockSessionExit: vi.fn(),
+  advanceGeneration: vi.fn(),
+  sessionFence: { id: "session_1", userId: "user_1", status: "running", source: "manual_run", generation: BigInt(7) as bigint | null, semanticsVersion: 2 },
+  transactionClient: null as unknown,
 }))
 
 vi.mock("@/lib/api-helpers", () => ({
@@ -19,6 +24,7 @@ vi.mock("@/lib/api-helpers", () => ({
 
 vi.mock("@/lib/db", () => ({
   db: {
+    $transaction: mocks.transaction,
     agentSession: {
       findFirst: mocks.findFirst,
       deleteMany: mocks.deleteMany,
@@ -28,6 +34,11 @@ vi.mock("@/lib/db", () => ({
     applicationTask: { findMany: mocks.applicationTaskFindMany },
     agentExecution: { findFirst: mocks.executionFindFirst },
   },
+}))
+
+vi.mock("@/lib/agent/control-plane/commands/root-task-history-session-invalidation", () => ({
+  lockRootTaskHistorySessionExit: mocks.lockSessionExit,
+  advanceRootTaskHistorySessionExitGeneration: mocks.advanceGeneration,
 }))
 
 function getRequest() {
@@ -46,12 +57,23 @@ describe("agent session detail API", () => {
     mocks.executionFindFirst.mockReset()
     mocks.deleteMany.mockReset()
     mocks.updateMany.mockReset()
+    mocks.transaction.mockReset()
+    mocks.lockSessionExit.mockReset()
+    mocks.advanceGeneration.mockReset()
+    mocks.sessionFence = { id: "session_1", userId: "user_1", status: "running", source: "manual_run", generation: BigInt(7), semanticsVersion: 2 }
+    mocks.transactionClient = null
     mocks.requireAuth.mockResolvedValue({ userId: "user_1" })
     mocks.deleteMany.mockResolvedValue({ count: 1 })
     mocks.updateMany.mockResolvedValue({ count: 1 })
     mocks.questionFindMany.mockResolvedValue([])
     mocks.applicationTaskFindMany.mockResolvedValue([])
     mocks.executionFindFirst.mockResolvedValue(null)
+    mocks.lockSessionExit.mockResolvedValue(mocks.sessionFence)
+    mocks.transaction.mockImplementation(async (callback: (tx: unknown) => Promise<unknown>) => {
+      const tx = { agentSession: { deleteMany: mocks.deleteMany } }
+      mocks.transactionClient = tx
+      return callback(tx)
+    })
   })
 
   it("returns a session with task and approval summaries for the owner", async () => {
@@ -199,15 +221,17 @@ describe("agent session detail API", () => {
     await expect(res.json()).resolves.toEqual({ error: "Session not found" })
   })
 
-  it("deletes an owned session", async () => {
+  it("deletes an owned eligible session and advances the same-owner generation", async () => {
     const { DELETE } = await import("./route")
 
     const res = await DELETE(getRequest() as never, params)
 
     expect(res.status).toBe(204)
     expect(mocks.deleteMany).toHaveBeenCalledWith({
-      where: { id: "session_1", userId: "user_1" },
+      where: { id: "session_1", userId: "user_1", status: "running", source: "manual_run" },
     })
+    expect(mocks.lockSessionExit).toHaveBeenCalledWith(mocks.transactionClient, { userId: "user_1", sessionId: "session_1" })
+    expect(mocks.advanceGeneration).toHaveBeenCalledWith(mocks.transactionClient, mocks.sessionFence, 1)
   })
 
   it("records the last opened session only when it belongs to the user", async () => {
@@ -234,13 +258,36 @@ describe("agent session detail API", () => {
   })
 
   it("does not delete a session outside the current user", async () => {
-    mocks.deleteMany.mockResolvedValueOnce({ count: 0 })
+    mocks.lockSessionExit.mockResolvedValueOnce(null)
     const { DELETE } = await import("./route")
 
     const res = await DELETE(getRequest() as never, params)
 
     expect(res.status).toBe(404)
     await expect(res.json()).resolves.toEqual({ error: "Session not found" })
+    expect(mocks.deleteMany).not.toHaveBeenCalled()
+    expect(mocks.advanceGeneration).not.toHaveBeenCalled()
+  })
+
+  it("preserves excluded and no-generation deletes without changing the route response", async () => {
+    mocks.sessionFence = { ...mocks.sessionFence, status: "aborted", generation: null }
+    mocks.lockSessionExit.mockResolvedValueOnce(mocks.sessionFence)
+    const { DELETE } = await import("./route")
+
+    const res = await DELETE(getRequest() as never, params)
+
+    expect(res.status).toBe(204)
+    expect(mocks.advanceGeneration).toHaveBeenCalledWith(mocks.transactionClient, mocks.sessionFence, 1)
+  })
+
+  it("returns 404 and skips invalidation when the delete CAS loses", async () => {
+    mocks.deleteMany.mockResolvedValueOnce({ count: 0 })
+    const { DELETE } = await import("./route")
+
+    const res = await DELETE(getRequest() as never, params)
+
+    expect(res.status).toBe(404)
+    expect(mocks.advanceGeneration).toHaveBeenCalledWith(mocks.transactionClient, mocks.sessionFence, 0)
   })
 
   it("returns auth errors without querying sessions", async () => {

@@ -7,6 +7,9 @@ type State = {
   execution: { id: string; sessionId: string; userId: string; status: string; attemptCount: number } | null
   sessionSource: string | null
   sessionStatus: string
+  historyGeneration: bigint | null
+  historyGenerationBumps: number
+  historyOrder: string[]
   active: { id: string; source: string; status: string; revision: number } | null
   tasks: Array<{
     userId: string
@@ -65,6 +68,9 @@ function makeTransaction(options: {
   approvals?: State["approvals"]
   inputs?: State["inputs"]
   items?: State["items"]
+  sessionStatus?: string
+  historyGeneration?: bigint | null
+  historyGenerationUpdateCount?: number
   afterSessionLock?: (state: State) => void
   attemptCount?: number
 }) {
@@ -77,7 +83,10 @@ function makeTransaction(options: {
       attemptCount: options.attemptCount ?? 4,
     },
     sessionSource: options.sessionSource,
-    sessionStatus: "active",
+    sessionStatus: options.sessionStatus ?? "active",
+    historyGeneration: options.historyGeneration === undefined ? BigInt(7) : options.historyGeneration,
+    historyGenerationBumps: 0,
+    historyOrder: [],
     active: options.activeSource
       ? { id: options.activeTurnId ?? "turn_1", source: options.activeSource, status: "in_progress", revision: 0 }
       : null,
@@ -94,9 +103,22 @@ function makeTransaction(options: {
     $queryRaw: vi.fn(async (query: unknown) => {
       const strings = (query as { strings?: readonly string[] }).strings ?? []
       const sql = strings.join(" ")
+      if (sql.includes("pg_advisory_xact_lock")) {
+        state.historyOrder.push("owner-lock")
+        return [{ lock_acquired: "" }]
+      }
+      if (sql.includes("pg_current_xact_id()::text AS transaction_id")) {
+        state.historyOrder.push("transaction-id")
+        return [{ transaction_id: "17" }]
+      }
+      if (sql.includes('"agent_root_history_eligible_source_generations"')) {
+        state.historyOrder.push("generation-lock")
+        return state.historyGeneration === null ? [] : [{ generation: state.historyGeneration }]
+      }
       if (sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")) {
+        state.historyOrder.push("session-lock")
         options.afterSessionLock?.(state)
-        return [{ id: "session_1" }]
+        return state.sessionSource === null ? [] : [{ id: "session_1", userId: "user_1", status: state.sessionStatus, source: state.sessionSource }]
       }
       if (strings.join(" ").includes("SELECT")) return [{ id: "session_1" }]
       sequence += BigInt(1)
@@ -106,6 +128,13 @@ function makeTransaction(options: {
       const strings = (query as { strings?: readonly string[] }).strings ?? []
       const sql = strings.join(" ")
       const values = (query as { values?: readonly unknown[] }).values ?? []
+      if (sql.includes('UPDATE "agent_root_history_eligible_source_generations"')) {
+        state.historyOrder.push("generation-bump")
+        if (options.historyGenerationUpdateCount !== undefined) return options.historyGenerationUpdateCount
+        state.historyGenerationBumps += 1
+        state.historyGeneration = (state.historyGeneration ?? BigInt(0)) + BigInt(1)
+        return 1
+      }
       if (sql.includes('UPDATE "application_tasks"')) {
         const requestedAt = values[0] instanceof Date ? values[0] : new Date(String(values[0]))
         const userId = String(values[1])
@@ -172,7 +201,10 @@ function makeTransaction(options: {
     },
     agentSession: {
       findFirst: vi.fn(async () => state.sessionSource ? { source: state.sessionSource } : null),
-      updateMany: vi.fn(async () => {
+      updateMany: vi.fn(async (args: unknown) => {
+        const where = whereOf(args)
+        if (where.id !== "session_1" || where.userId !== "user_1" || where.status !== state.sessionStatus || where.source !== state.sessionSource) return { count: 0 }
+        state.historyOrder.push("session-mutate")
         state.sessionStatus = "aborted"
         return { count: 1 }
       }),
@@ -270,6 +302,30 @@ describe("execution cancellation transaction", () => {
     expect(noTurn.state.execution).toMatchObject({ status: "cancelled" })
     expect(noTurn.state.sessionStatus).toBe("aborted")
     expect(noTurn.state.inputs).toHaveLength(0)
+    expect(noTurn.state.historyOrder).toEqual(["owner-lock", "generation-lock", "session-lock", "transaction-id", "session-mutate", "transaction-id", "generation-bump"])
+    expect(noTurn.state.historyGeneration).toBe(BigInt(8))
+    expect(noTurn.state.historyGenerationBumps).toBe(1)
+  })
+
+  it("does not initialize absent coverage or bump excluded and repeated aborts", async () => {
+    const absent = makeTransaction({ executionStatus: "running", sessionSource: "automation", historyGeneration: null })
+    await expect(cancelExecutionInTransaction(absent.tx, { executionId: "execution_1", userId: "user_1" })).resolves.toBe(true)
+    expect(absent.state.historyGeneration).toBeNull()
+    expect(absent.state.historyGenerationBumps).toBe(0)
+
+    const excluded = makeTransaction({ executionStatus: "cancelled", sessionSource: "automation", sessionStatus: "aborted", historyGeneration: BigInt(11) })
+    await expect(cancelExecutionInTransaction(excluded.tx, { executionId: "execution_1", userId: "user_1" })).resolves.toBe(true)
+    await expect(cancelExecutionInTransaction(excluded.tx, { executionId: "execution_1", userId: "user_1" })).resolves.toBe(true)
+    expect(excluded.state.historyGeneration).toBe(BigInt(11))
+    expect(excluded.state.historyGenerationBumps).toBe(0)
+    expect(excluded.state.historyOrder).not.toContain("generation-bump")
+  })
+
+  it("lets a generation CAS failure abort the caller's cancellation transaction", async () => {
+    const fake = makeTransaction({ executionStatus: "running", sessionSource: "automation", historyGeneration: BigInt(15), historyGenerationUpdateCount: 0 })
+    await expect(cancelExecutionInTransaction(fake.tx, { executionId: "execution_1", userId: "user_1" }))
+      .rejects.toThrow("root_task_history_session_invalidation_conflict")
+    expect(fake.state.historyOrder.slice(-3)).toEqual(["session-mutate", "transaction-id", "generation-bump"])
   })
 
   it("does not interrupt a user Turn or a non-automation session", async () => {

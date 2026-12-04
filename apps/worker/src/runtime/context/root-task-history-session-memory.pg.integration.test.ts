@@ -11,6 +11,8 @@ import { setAgentSearchFootprintMemoryConsent } from "@/lib/agent-search-footpri
 import { sessionSnapshotFields, withAgentSearchFootprintSessionSnapshot } from "@/lib/agent-search-footprint-session-snapshot"
 // @ts-expect-error Worker Vitest supplies the Web alias for the real event fact-store writer.
 import { appendAgentEventWithOutboxInTransaction } from "@/lib/agent/session/fact-store"
+// @ts-expect-error Worker Vitest supplies the Web alias for the owner-fenced Session exit helper.
+import { advanceRootTaskHistorySessionExitGeneration, lockRootTaskHistorySessionExit } from "@/lib/agent/control-plane/commands/root-task-history-session-invalidation"
 import { ROOT_TASK_HISTORY_SESSION_AUTHORIZATION_EVENT_TYPE, withRootTaskHistorySessionAuthorization,
   type AuthorizedRootTaskHistoryWork } from "./root-task-history-session-memory.js"
 import { createPgInputClaimStore, createPgInputClaimTransaction } from "./input-claim-store.js"
@@ -18,12 +20,16 @@ import { StepContextBuilder } from "./step-context-builder.js"
 import { readRootTaskHistorySteerEvidence } from "./root-task-history-steer-evidence.js"
 import { executionOwnerFence, type TurnExecutionOwnerFence } from "../execution-owner.js"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
+import { commitTurnTerminal } from "../turns/turn-engine-terminal-commit.js"
 import { toRepositoryJson } from "../turns/turn-engine-output.js"
 import { releaseTurnLease, type TurnLease } from "../turns/lease.js"
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness,
   type RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import { backfillRootTerminalChronologyLocatorPage } from "./root-task-history-chronology-locator-backfill.js"
-import { updateRootObjectiveHistoryProjection } from "./objective-history-projection.js"
+import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, updateRootObjectiveHistoryProjection } from "./objective-history-projection.js"
+import { bumpRootTaskHistoryEligibleSourceGeneration } from "./root-task-history-eligible-generation.js"
+import { readRootTaskHistoryEligibleCoverageCheckpoint } from "./root-task-history-eligible-coverage-checkpoint.js"
+import { runRootTaskHistoryEligibleCoverageStep } from "./root-task-history-eligible-coverage-step.js"
 import { readRootTaskHistoryFence, type RootTaskHistoryFenceInput } from "./root-task-history-fence.js"
 import { readRootTaskHistoryCandidates } from "./root-task-history-source-store.js"
 import { parseTaskGraphSnapshot, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId } from "../subagents/task-graph-snapshot.js"
@@ -47,6 +53,9 @@ type WebPrisma = {
   $connect(): Promise<void>; $disconnect(): Promise<void>
   $transaction<T>(work: (tx: unknown) => Promise<T>): Promise<T>
   user: { create(args: { data: { id: string; email: string } }): Promise<unknown> }
+}
+type SessionExitTransaction = Parameters<typeof lockRootTaskHistorySessionExit>[0] & {
+  agentSession: { deleteMany(args: { where: { id: string; userId: string; status: string; source: string } }): Promise<{ count: number }> }
 }
 const webRequire = createRequire(new URL("../../../../web/package.json", import.meta.url))
 const PrismaClient = (webRequire("@prisma/client") as {
@@ -1608,5 +1617,116 @@ describePg("root task history Session authorization PostgreSQL serialization", (
       { sessionId: sourceSessionId, consentEnabled: true, gateEnabledAtCapture: true },
       { sessionId: crossSessionId, consentEnabled: true, gateEnabledAtCapture: true },
     ]))
+  })
+
+  it("invalidates real C7 coverage on a Web Session exit and resumes at the new generation", async () => {
+    const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    const firstPool = new Pool({ connectionString: databaseUrl!, application_name: `history-coverage-first-${suffix}`, max: 1 })
+    const resumePool = new Pool({ connectionString: databaseUrl!, application_name: `history-coverage-resume-${suffix}`, max: 1 })
+    try {
+      await addCanonicalTaskGraph(fixture)
+      await setMatchingHistoryObjective(fixture)
+      const sourceGeneration = await inLocatorHistoryTransaction(userId,
+        (client, lock) => bumpRootTaskHistoryEligibleSourceGeneration(client,
+          { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock), firstPool)
+      expect(sourceGeneration).toEqual({ status: "exact", generation: "1" })
+
+      const prepared = await prepareCompletedStep(fixture)
+      const terminal = await commitTurnTerminal(pool!, {
+        owner: prepared.owner, response: JSON.stringify({ response: "Terminal history fixture" }), now: prepared.now,
+        stepId: fixture.stepId, finalItemId: `history-final-${fixture.turnId}`,
+        finalContent: { text: "Terminal history fixture" }, stepCount: 1, toolCallCount: 0,
+        usage: { inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0 },
+      }, undefined, { persistTerminalLocator: true, persistEligibleCandidate: true })
+      const terminalEvent = terminal.events.find(event => event.type === "turn.completed")
+      if (!terminalEvent) throw new Error("Opted-in Worker terminal event is missing")
+      const witness = await readChronologyWitness({ userId, sessionId, turnId: fixture.turnId,
+        rootTaskId: fixture.rootTaskId, boundary: "root_terminal", boundaryEventId: terminalEvent.id })
+      expect(witness).toBeDefined()
+      expect(await readReleaseLocatorState(fixture)).toMatchObject({ terminalEventId: terminalEvent.id,
+        terminalWitnessEventId: witness!.eventId, terminalWitnessXid8: witness!.xid8 })
+      const directoryBefore = await pool!.query<{ candidates: string; runs: string }>(`SELECT
+        (SELECT COUNT(*)::text FROM "agent_root_history_eligible_candidates" WHERE "userId"=$1 AND "sessionId"=$2
+          AND "sourceGeneration"=1) AS candidates,
+        (SELECT COUNT(*)::text FROM "agent_root_history_session_runs" WHERE "userId"=$1 AND "sessionId"=$2
+          AND "sourceGeneration"=1) AS runs`, [userId, sessionId])
+      expect(directoryBefore.rows[0]).toEqual({ candidates: "1", runs: "1" })
+
+      const first = await inLocatorHistoryTransaction(userId, async (client, lock) => {
+        const pid = Number((await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]?.pid)
+        return { pid, step: await runRootTaskHistoryEligibleCoverageStep(client, userId, lock),
+          checkpoint: await readRootTaskHistoryEligibleCoverageCheckpoint(client,
+            { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock) }
+      }, firstPool)
+      expect(first.step).toEqual({ status: "advanced", scanned: 1, inserted: 0, exact: 1, ineligible: 0 })
+      expect(first.checkpoint).toMatchObject({ status: "exact", checkpoint: {
+        sourceGeneration: "1", revision: "2", phase: "session_scan", lastExhaustedSessionId: sessionId, activeSession: null,
+      } })
+
+      const resumed = await inLocatorHistoryTransaction(userId, async (client, lock) => {
+        const pid = Number((await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]?.pid)
+        return { pid, step: await runRootTaskHistoryEligibleCoverageStep(client, userId, lock),
+          checkpoint: await readRootTaskHistoryEligibleCoverageCheckpoint(client,
+            { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock) }
+      }, resumePool)
+      expect(first.pid).toBeGreaterThan(0)
+      expect(resumed.pid).toBeGreaterThan(0)
+      expect(resumed.pid).not.toBe(first.pid)
+      expect(resumed.step).toEqual({ status: "raw_scan_exhausted", scanned: 0, inserted: 0, exact: 0, ineligible: 0 })
+      expect(resumed.checkpoint).toMatchObject({ status: "exact", checkpoint: {
+        sourceGeneration: "1", revision: "3", phase: "raw_scan_exhausted", lastExhaustedSessionId: sessionId, activeSession: null,
+      } })
+
+      const ownerLocked = deferred<{ pid: number }>(), releaseOwner = deferred<void>()
+      let held: Promise<unknown> | undefined, deletion: Promise<number> | undefined
+      try {
+        held = inLocatorHistoryTransaction(userId, async client => {
+          const pid = Number((await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]?.pid)
+          ownerLocked.resolve({ pid })
+          await releaseOwner.promise
+          return true
+        }, firstPool)
+        const blocker = await ownerLocked.promise
+        expect(blocker.pid).toBeGreaterThan(0)
+        deletion = prisma!.$transaction(async raw => {
+          const tx = raw as SessionExitTransaction
+          const fence = await lockRootTaskHistorySessionExit(tx, { userId, sessionId })
+          if (!fence) return 0
+          const removed = await tx.agentSession.deleteMany({ where: {
+            id: sessionId, userId, status: fence.status, source: fence.source,
+          } })
+          await advanceRootTaskHistorySessionExitGeneration(tx, fence, removed.count)
+          return removed.count
+        })
+        await waitForAdvisoryWait(prismaApplication)
+        await waitForBlockedBy(prismaApplication, blocker.pid, BLOCKING_PROOF_TIMEOUT_MS)
+        releaseOwner.resolve()
+        await expect(deletion).resolves.toBe(1)
+      } finally {
+        releaseOwner.resolve()
+        await Promise.allSettled([...(held ? [held] : []), ...(deletion ? [deletion] : [])])
+      }
+
+      const afterDelete = await pool!.query<{ generation: string; sessions: string; candidates: string; runs: string }>(`SELECT
+        (SELECT "generation"::text FROM "agent_root_history_eligible_source_generations"
+          WHERE "userId"=$1 AND "semanticsVersion"=$2) AS generation,
+        (SELECT COUNT(*)::text FROM "agent_sessions" WHERE "id"=$3 AND "userId"=$1) AS sessions,
+        (SELECT COUNT(*)::text FROM "agent_root_history_eligible_candidates" WHERE "userId"=$1 AND "sessionId"=$3) AS candidates,
+        (SELECT COUNT(*)::text FROM "agent_root_history_session_runs" WHERE "userId"=$1 AND "sessionId"=$3) AS runs`,
+      [userId, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, sessionId])
+      expect(afterDelete.rows[0]).toEqual({ generation: "2", sessions: "0", candidates: "0", runs: "0" })
+
+      const restarted = await inLocatorHistoryTransaction(userId, async (client, lock) => ({
+        step: await runRootTaskHistoryEligibleCoverageStep(client, userId, lock),
+        checkpoint: await readRootTaskHistoryEligibleCoverageCheckpoint(client,
+          { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock),
+      }), resumePool)
+      expect(restarted.step).toEqual({ status: "raw_scan_exhausted", scanned: 0, inserted: 0, exact: 0, ineligible: 0 })
+      expect(restarted.checkpoint).toMatchObject({ status: "exact", checkpoint: {
+        sourceGeneration: "2", revision: "5", phase: "raw_scan_exhausted", lastExhaustedSessionId: null, activeSession: null,
+      } })
+    } finally {
+      await Promise.all([firstPool.end(), resumePool.end()])
+    }
   })
 })
