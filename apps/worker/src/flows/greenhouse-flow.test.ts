@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { writeFile, rm } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { runGreenhouseFlow } from "./greenhouse-flow.js";
@@ -150,7 +150,7 @@ describe("runGreenhouseFlow", () => {
     const resumePath = join(tmpdir(), `applymate-reviewed-${randomUUID()}.pdf`);
     await writeFile(resumePath, bytes);
     try {
-      const fixture = reviewedSubmitPage(resumePath, bytes.byteLength);
+      const fixture = reviewedSubmitPage(bytes.byteLength);
       const approved = "Approved Unicode letter: Élodie.\nSecond line.";
       const onBeforeSubmit = vi.fn().mockResolvedValue(true);
       const ordinaryGuard = vi.fn().mockResolvedValue(true);
@@ -164,10 +164,15 @@ describe("runGreenhouseFlow", () => {
       expect(onBeforeSubmit).toHaveBeenCalledExactlyOnceWith({
         destination: { url: "https://boards.greenhouse.io/acme/apply", method: "POST" },
         fieldName: "cover_letter", fieldValue: approved,
-        attachment: { fieldName: "resume", filename: basename(resumePath), mimeType: "application/pdf", bytes },
+        attachment: { fieldName: "resume", filename: "resume.pdf", mimeType: "application/pdf", bytes },
       });
       expect(fixture.coverField.fill).toHaveBeenCalledExactlyOnceWith(approved, { timeout: 1_000 });
-      expect(fixture.resumeField.setInputFiles).toHaveBeenCalledExactlyOnceWith(resumePath);
+      expect(fixture.resumeField.setInputFiles).toHaveBeenCalledOnce();
+      const upload = fixture.resumeField.setInputFiles.mock.calls[0]?.[0] as { name: string; mimeType: string; buffer: Buffer };
+      expect(upload.name).toBe("resume.pdf");
+      expect(upload.mimeType).toBe("application/pdf");
+      expect(upload.buffer.equals(bytes)).toBe(true);
+      expect(onBeforeSubmit.mock.calls[0]?.[0].attachment?.bytes === upload.buffer).toBe(true);
       expect(fixture.submitButton.click).toHaveBeenCalledOnce();
       expect(ordinaryGuard).not.toHaveBeenCalled();
       expect(JSON.stringify(result)).not.toContain(approved);
@@ -179,7 +184,7 @@ describe("runGreenhouseFlow", () => {
     const resumePath = join(tmpdir(), `applymate-reviewed-${randomUUID()}.pdf`);
     await writeFile(resumePath, bytes);
     try {
-      const fixture = reviewedSubmitPage(resumePath, bytes.byteLength, { resumeFieldCount: 2 });
+      const fixture = reviewedSubmitPage(bytes.byteLength, { resumeFieldCount: 2 });
       const onBeforeSubmit = vi.fn().mockResolvedValue(true);
       const result = await runGreenhouseFlow(fixture.page, {
         jobId: "job-reviewed", applyUrl: "https://boards.greenhouse.io/acme/jobs/1",
@@ -230,7 +235,7 @@ function reviewedPage(options: { current?: string; count?: number; tagName?: str
   return { page, field };
 }
 
-function reviewedSubmitPage(resumePath: string, resumeSize: number, options: { resumeFieldCount?: number } = {}) {
+function reviewedSubmitPage(resumeSize: number, options: { resumeFieldCount?: number } = {}) {
   const form = { action: "https://boards.greenhouse.io/acme/apply", method: "post", target: "" };
   const coverElement = {
     tagName: "TEXTAREA", value: "", name: "cover_letter", disabled: false, readOnly: false,
@@ -245,7 +250,9 @@ function reviewedSubmitPage(resumePath: string, resumeSize: number, options: { r
   const resumeField = {
     filter: vi.fn(() => resumeField), count: vi.fn(async () => options.resumeFieldCount ?? 1),
     evaluate: vi.fn(async (run: (target: HTMLInputElement, submitter: unknown) => unknown, submitter?: unknown) => run(resumeElement, submitter)),
-    setInputFiles: vi.fn(async (_path: string) => { resumeElement.files = [{ name: basename(resumePath), type: "application/pdf", size: resumeSize }] as unknown as FileList; }),
+    setInputFiles: vi.fn(async (file: { name: string; mimeType: string; buffer: Buffer }) => {
+      resumeElement.files = [{ name: file.name, type: file.mimeType, size: file.buffer.byteLength }] as unknown as FileList;
+    }),
   };
   const submitElement = {
     tagName: "BUTTON", type: "submit", form, hasAttribute: () => false,
