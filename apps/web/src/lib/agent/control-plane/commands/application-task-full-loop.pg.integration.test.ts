@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto"
+import { createHash, createPublicKey, generateKeyPairSync, randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
 import { spawn, type ChildProcess } from "node:child_process"
 import { createServer, type Server } from "node:http"
@@ -15,6 +15,7 @@ import { APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_TOPIC, applicationFillTerminalOn
   bindReviewedApplicationSubmissionMaterial, canonicalJson, hashApplicationSubmissionMaterial, hashReviewedApplicationMaterialProof, isApplicationSubmissionManifest,
   matchesApplyTaskSubmitPayload, parseApplicationFillTerminalOnlyReceiptRow, parseReviewedApplicationFillBrowserStartEvent,
   REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, type ApplyTaskSubmitIdentity } from "@jobcopilot/shared"
+import { REVIEWED_FILL_ACCOUNTING_SIGNATURE_TOPIC, verifyReviewedFillAccountingSignature } from "@jobcopilot/shared/reviewed-fill-accounting-signature"
 import { SignJWT } from "jose"
 import { NextRequest } from "next/server"
 import { afterAll, beforeAll, describe, expect, it, onTestFailed, vi } from "vitest"
@@ -458,6 +459,36 @@ function parkedSettledWakeProcessingDiagnostic(lines: readonly string[] | undefi
     ?? { category: "invalid", family: "none", handling: "invalid", phase: "unclassified" }
 }
 
+type FixtureAccountingRole = Readonly<{ identity: "fixture_postgres" | "other"; superuser: boolean; bypassRls: boolean;
+  eventSelect: boolean; outboxSelect: boolean; outboxInsert: boolean; outboxLock: boolean; eventRls: boolean; outboxRls: boolean }>
+type FixtureAccountingPublicKey = Readonly<{ type: "reviewed-active-accounting-public-key"; keyId: string; publicKey: string; role: FixtureAccountingRole }>
+const accountingPublicKeys = new WeakMap<Child, { count: number; key: FixtureAccountingPublicKey | null }>()
+function parseFixtureAccountingPublicKey(value: unknown): FixtureAccountingPublicKey | null {
+  const row = jsonRecord(value)
+  if (!row || Object.keys(row).sort().join(",") !== "keyId,publicKey,role,type" || row.type !== "reviewed-active-accounting-public-key"
+    || typeof row.keyId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(row.keyId)
+    || typeof row.publicKey !== "string" || row.publicKey.length > 2048 || !/^-----BEGIN PUBLIC KEY-----\r?\n/.test(row.publicKey)) return null
+  const role = jsonRecord(row.role), fields = ["superuser", "bypassRls", "eventSelect", "outboxSelect", "outboxInsert", "outboxLock", "eventRls", "outboxRls"] as const
+  if (!role || Object.keys(role).sort().join(",") !== [...fields, "identity"].sort().join(",")
+    || (role.identity !== "fixture_postgres" && role.identity !== "other") || !fields.every(field => typeof role[field] === "boolean")) return null
+  try {
+    const key = createPublicKey(row.publicKey)
+    return key.type === "public" && key.asymmetricKeyType === "ed25519"
+      ? { type: "reviewed-active-accounting-public-key", keyId: row.keyId, publicKey: row.publicKey, role: role as FixtureAccountingRole } : null
+  } catch { return null }
+}
+async function fixtureAccountingPublicKey(child: Child): Promise<FixtureAccountingPublicKey> {
+  const until = Date.now() + 30_000
+  while (Date.now() < until) {
+    const state = accountingPublicKeys.get(child)
+    if (!state || state.count > 1 || (state.count === 1 && !state.key)) throw new Error("reviewed_accounting_public_key_invalid")
+    if (state.key) return state.key
+    if (exited(child)) throw new Error("reviewed_accounting_public_key_unavailable")
+    await delay(20)
+  }
+  throw new Error("reviewed_accounting_public_key_timeout")
+}
+
 function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-submit-step-origin-worker" | "reviewed-pre-intent-worker"
   | "workbench-submit-recovery-publisher" | "parked-settled-fill-worker" | "reviewed-multipart-original-worker"
   | "reviewed-active-recovery-worker"
@@ -510,8 +541,13 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
             ? (reviewedWitness === "post-intent" ? postIntentCandidate : restartCandidate ?? preIntentCandidate).userId : ids.user,
       } : {}),
     },
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: mode === "reviewed-active-recovery-worker" ? ["pipe", "pipe", "pipe", "ipc"] : ["pipe", "pipe", "pipe"],
   }) as Child
+  if (mode === "reviewed-active-recovery-worker") {
+    const state = { count: 0, key: null as FixtureAccountingPublicKey | null }
+    accountingPublicKeys.set(child, state)
+    child.on("message", value => { state.count++; state.key = state.count === 1 ? parseFixtureAccountingPublicKey(value) : null })
+  }
   Object.defineProperties(child, { lines: { value: [] }, errors: { value: [] }, runtimeObservationLines: { value: [] } })
   for (const [stream, target] of [[child.stdout, child.lines], [child.stderr, child.errors]] as const) {
     let pending = ""
@@ -2713,6 +2749,22 @@ async function readActiveStepOrigin(scope: ActiveStepOriginScope): Promise<Activ
 }
 
 describe("active reviewed Fill Step origin readback", () => {
+  it("accepts only one closed Ed25519 public-key message from the fixture", () => {
+    const publicKey = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString()
+    const role = { identity: "fixture_postgres", superuser: true, bypassRls: true, eventSelect: true, outboxSelect: true,
+      outboxInsert: true, outboxLock: true, eventRls: true, outboxRls: true }
+    const message = { type: "reviewed-active-accounting-public-key", keyId: "fixture-key", publicKey, role }
+    expect(isDeepStrictEqual(parseFixtureAccountingPublicKey(message), message)).toBe(true)
+    expect(parseFixtureAccountingPublicKey({ ...message, extra: true })).toBeNull()
+    expect(parseFixtureAccountingPublicKey({ ...message, keyId: "bad key" })).toBeNull()
+    expect(parseFixtureAccountingPublicKey({ ...message, publicKey: "invalid" })).toBeNull()
+    expect(parseFixtureAccountingPublicKey({ ...message, role: { ...role, identity: "private-name" } })).toBeNull()
+    expect(parseFixtureAccountingPublicKey({ ...message, role: { ...role, outboxLock: "true" } })).toBeNull()
+    expect(parseFixtureAccountingPublicKey({ ...message, role: { ...role, extra: true } })).toBeNull()
+    expect(parseFixtureAccountingPublicKey({ ...message, role: null })).toBeNull()
+    const wrongType = generateKeyPairSync("x25519").publicKey.export({ type: "spki", format: "pem" }).toString()
+    expect(parseFixtureAccountingPublicKey({ ...message, publicKey: wrongType })).toBeNull()
+  })
   it("checks pending receipt coordinates and the claim window against the terminal observation", () => {
     const turnId = "turn", sessionId = "session", generation = 3
     const key = `active-reviewed-fill-interrupted-accounting-pending:v1:${turnId}:${generation}`
@@ -7160,6 +7212,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         worker = undefined
         const recoveryWorker = worker = spawnFixture("reviewed-active-recovery-worker")
         await waitLine(recoveryWorker, "FIXTURE_READY", 90_000)
+        const fixtureKey = await fixtureAccountingPublicKey(recoveryWorker)
+        // The Worker observed a pool connection; it is not the later transaction client.
+        console.info("REVIEWED_ACTIVE_ACCOUNTING_FIXTURE_ROLE " + JSON.stringify(fixtureKey.role))
         // The real lease may have nearly a full 60 seconds remaining at the cut.
         const recoveredTurn = await pollReviewed("reviewed_multipart_active_recovery_timeout", async () => {
           const turn = await testDb.agentTurn.findFirst({ where: fillScope })
@@ -7284,11 +7339,52 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           payload: pendingCoordinates, reclaimedAt, observedAt: observedClock[0].observedAt.getTime() })) {
           throw new Error("reviewed_multipart_active_accounting_coordinates_unproven")
         }
+        const signatureSelect = { id: true, topic: true, aggregateId: true, idempotencyKey: true, payload: true,
+          publishedAt: true, attemptCount: true, lastError: true } as const
+        const signatureRows = await testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: REVIEWED_FILL_ACCOUNTING_SIGNATURE_TOPIC },
+          select: signatureSelect, take: 2 })
+        const pending = pendingRows[0]!
+        const pendingForVerification = { id: pending.id, topic: pending.topic, aggregateId: pending.aggregateId,
+          idempotencyKey: pending.idempotencyKey, payload: pending.payload, publishedAt: pending.publishedAt,
+          attemptCount: pending.attemptCount, lastError: pending.lastError }
+        const signed = signatureRows.length === 1 ? verifyReviewedFillAccountingSignature(pendingForVerification, signatureRows[0],
+          { [fixtureKey.keyId]: createPublicKey(fixtureKey.publicKey) }) : undefined
+        if (!signed || signed.submissionAttemptId !== attempt.id) throw new Error("reviewed_multipart_active_signature_unproven")
+        const savedKeyId = process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY_ID, savedKey = process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY
+        try {
+          if (process.env.DATABASE_URL !== databaseUrl) throw new Error("reviewed_accounting_session_database_scope_invalid")
+          process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY_ID = fixtureKey.keyId
+          process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY = fixtureKey.publicKey
+          const { GET: readSession } = await import("@/app/api/agent/sessions/[id]/route")
+          const path = `/api/agent/sessions/${sessionId}`
+          const read = async (bearer: string) => readSession(apiRequest(path, bearer, "GET"), { params: Promise.resolve({ id: sessionId }) })
+          const response = await read(token), body = await jsonResponse(response)
+          const session = jsonRecord(body.session), tasks = session?.applicationTasks
+          const matching = Array.isArray(tasks) ? tasks.map(jsonRecord).filter(row => row?.id === applicationTaskId) : []
+          const publicTask = matching[0], evidence = jsonRecord(publicTask?.submissionEvidence)
+          const serialized = JSON.stringify(body)
+          if (response.status !== 200 || matching.length !== 1 || publicTask?.accountingStatus !== "pending"
+            || evidence?.availability !== "available" || evidence.workerReport !== "submitted"
+            || /"(?:settledProofHash|terminalEventDigest|recoveryChainDigest|signature|reservationId|claimOwnerId|idempotencyKey)"\s*:/.test(serialized)
+            || serialized.includes(fixtureKey.publicKey)) throw new Error("reviewed_multipart_active_workbench_evidence_unproven")
+          process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString()
+          const wrong = await read(token), wrongBody = await jsonResponse(wrong)
+          const wrongTasks = jsonRecord(wrongBody.session)?.applicationTasks
+          const wrongTask = Array.isArray(wrongTasks) ? wrongTasks.map(jsonRecord).find(row => row?.id === applicationTaskId) : null
+          if (wrong.status !== 200 || !wrongTask || wrongTask.accountingStatus !== undefined) throw new Error("reviewed_multipart_active_wrong_key_accepted")
+          const foreign = await read(await signedBearer(ids.foreignUser))
+          if (foreign.status !== 404) throw new Error("reviewed_multipart_active_foreign_session_visible")
+        } finally {
+          if (savedKeyId === undefined) delete process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY_ID
+          else process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY_ID = savedKeyId
+          if (savedKey === undefined) delete process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY
+          else process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY = savedKey
+        }
         verifyNoRecoveryEffects = async () => {
           expect(await effectCounts()).toEqual(beforeEffects)
           const after = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
           expect(isDeepStrictEqual(after.fillers, historyBefore.fillers), "original filler is unchanged").toBe(true)
-          const [currentApproval, currentAttempt, currentTask, currentJob, currentTerminalProof, currentPendingRows, receiverAfter] = await Promise.all([
+          const [currentApproval, currentAttempt, currentTask, currentJob, currentTerminalProof, currentPendingRows, currentSignatures, receiverAfter] = await Promise.all([
             testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { status: true, consumedAt: true, resourceHash: true } }),
             testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
             testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } }),
@@ -7296,6 +7392,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
             testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: "submission_terminal_observed", actor: "worker" },
               select: { id: true, taskId: true, type: true, actor: true, data: true } }),
             testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: ACTIVE_PENDING_ACCOUNTING_TOPIC }, take: 2 }),
+            testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: REVIEWED_FILL_ACCOUNTING_SIGNATURE_TOPIC }, select: signatureSelect, take: 2 }),
             requestFixtureStats(),
           ])
           expect(isDeepStrictEqual(currentApproval, approvedReceipt) && isDeepStrictEqual(currentAttempt, attempt)
@@ -7305,6 +7402,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
             && currentJob.status === "applied" && currentJob.workflowState === "submitted" && currentJob.appliedAt instanceof Date
             && isDeepStrictEqual(currentTerminalProof, submittedTerminalProof)
             && currentPendingRows.length === 1 && isDeepStrictEqual(currentPendingRows, pendingRows)
+            && currentSignatures.length === 1 && isDeepStrictEqual(currentSignatures, signatureRows)
+            && accountingPublicKeys.get(recoveryWorker)?.count === 1
             && receiverAfter.reviewedReceiverRequestCount === 1 && receiverAfter.reviewedReceiverAcceptedCount === 1
             && receiverAfter.reviewedReceiverReceiptCount === 1 && receiverAfter.blocked.length === 0,
           "approval, submitted attempt, job, Worker receipts and receiver remain unchanged").toBe(true)
