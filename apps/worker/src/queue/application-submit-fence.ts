@@ -108,8 +108,27 @@ export async function recordSubmissionExecutionSettled(pool: Pool, scope: Applic
   try {
     await client.query("BEGIN"); transactionOpen = true
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
-    const fenced = await withExactAttemptFence(client, scope, async () => {
-      const result = await client.query(
+    const fenced = await withExactAttemptFence(client, scope, () => recordSubmissionExecutionSettledWithClient(client, scope))
+    if (fenced.kind === "superseded") await appendFencedSubmitAudit(client, scope, "submission_execution_settled")
+    await client.query("COMMIT"); transactionOpen = false
+    if (fenced.kind === "current") {
+      projectEvidence = true
+      settled = fenced.value
+    }
+  } catch (error: unknown) {
+    if (transactionOpen) await client.query("ROLLBACK").catch(() => undefined)
+    throw error
+  } finally { client.release() }
+  if (projectEvidence) {
+    // This read model is optional and cannot turn a settled submit into a retry.
+    try { await recordApplicationSubmissionEvidence(pool, scope) } catch { /* Missing projection remains unknown. */ }
+  }
+  return settled
+}
+
+/** Caller holds the exact attempt fence and owns the transaction. */
+export async function recordSubmissionExecutionSettledWithClient(client: PoolClient, scope: ApplicationSubmissionExecution): Promise<boolean> {
+  const result = await client.query(
         `WITH starts AS (
           SELECT 1 FROM "application_task_events" WHERE "taskId" = $1 AND "type" = 'submission_execution_started'
             AND "actor" = 'worker' AND "data"->>'workerTaskId' = $2
@@ -129,22 +148,6 @@ export async function recordSubmissionExecutionSettled(pool: Pool, scope: Applic
         RETURNING "id"`,
         [scope.applicationTaskId, scope.workerTaskId, scope.executionId, scope.userId, scope.jobId,
           scope.sessionId, scope.fillTurnId, scope.approvalId, scope.constraintHash, `evt_${randomUUID()}`],
-      )
-      return result.rowCount === 1
-    })
-    if (fenced.kind === "superseded") await appendFencedSubmitAudit(client, scope, "submission_execution_settled")
-    await client.query("COMMIT"); transactionOpen = false
-    if (fenced.kind === "current") {
-      projectEvidence = true
-      settled = fenced.value
-    }
-  } catch (error: unknown) {
-    if (transactionOpen) await client.query("ROLLBACK").catch(() => undefined)
-    throw error
-  } finally { client.release() }
-  if (projectEvidence) {
-    // This read model is optional and cannot turn a settled submit into a retry.
-    try { await recordApplicationSubmissionEvidence(pool, scope) } catch { /* Missing projection remains unknown. */ }
-  }
-  return settled
+  )
+  return result.rowCount === 1
 }

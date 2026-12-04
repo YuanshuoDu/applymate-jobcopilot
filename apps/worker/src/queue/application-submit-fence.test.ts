@@ -7,6 +7,7 @@ import {
   lockApplicationSubmitFence,
   matchesExactApplicationSubmitTerminalProof,
   recordSubmissionExecutionSettled,
+  recordSubmissionExecutionSettledWithClient,
   type ApplicationSubmitIdentity,
 } from "./application-submit-fence.js"
 
@@ -35,6 +36,17 @@ const terminalProof = {
 }
 
 describe("application submit fence", () => {
+  it.each([0, 1, 2])("uses only the caller's client and accepts exactly one settlement row (%s)", async rowCount => {
+    const query = vi.fn(async (_sql: string, _values?: unknown[]) => ({ rows: [], rowCount }))
+    const scope = { ...identity, workerTaskId: "bull-a", executionId: "execution-a" }
+    await expect(recordSubmissionExecutionSettledWithClient({ query } as unknown as PoolClient, scope)).resolves.toBe(rowCount === 1)
+    expect(query).toHaveBeenCalledOnce()
+    const [sql, values] = query.mock.calls[0]!
+    expect(sql).toContain("WITH starts AS"); expect(sql).toContain("submission_execution_settled")
+    expect(values?.slice(0, 9)).toEqual([identity.applicationTaskId, "bull-a", "execution-a", identity.userId, identity.jobId,
+      identity.sessionId, identity.fillTurnId, identity.approvalId, identity.constraintHash])
+    expect(sql).not.toContain("BEGIN"); expect(sql).not.toContain("COMMIT"); expect(sql).not.toContain("ROLLBACK")
+  })
   it("matches exact terminal proof and requires failed attempts to be exhausted", () => {
     expect(isValidApplicationSubmitTerminalObservation(terminalProof)).toBe(true)
     expect(matchesExactApplicationSubmitTerminalProof(terminalProof, terminalProofIdentity)).toBe(true)
