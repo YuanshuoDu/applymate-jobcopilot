@@ -6513,7 +6513,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       JOIN "agent_steps" AS step ON step."id" = ${step.id} AND step."turnId" = turn."id" AND step."taskId" = root."id"
       JOIN "agent_items" AS item ON item."id" = ${item.id} AND item."stepId" = step."id" AND item."turnId" = turn."id"
       JOIN "agent_events" AS completion ON completion."id" = ${completion.id} AND completion."turnId" = turn."id" AND completion."itemId" = item."id"
-      JOIN "agent_outbox" AS handoff ON handoff."id" = ${receipt.id} AND handoff."aggregateId" = turn."sessionId"
+      JOIN "agent_outbox" AS handoff ON handoff."id" = ${id} AND handoff."aggregateId" = turn."sessionId"
       WHERE turn."id" = ${fillTurnId} AND turn."sessionId" = ${sessionId} AND turn."userId" = ${userId} AND root."id" = ${rootTaskId}
     `
     if (transaction.length !== 1 || transaction[0]?.same !== true) throw new Error("parked_settled_final_ack_atomicity_unconfirmed")
