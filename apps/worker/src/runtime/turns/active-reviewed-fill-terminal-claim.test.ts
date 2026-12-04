@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
+import { reviewedFillAccountingTerminalEventDigest } from "@jobcopilot/shared/reviewed-fill-accounting-signature"
 import type { Pool, PoolClient } from "pg"
 import type { TurnJobPayload, TurnLease } from "./lease.js"
 import { TURN_DISPATCH_TOPIC, turnDispatchKey, turnJobId } from "./recovery-scanner-common.js"
@@ -23,6 +24,12 @@ vi.mock("./approved-fill-settled-terminal-proof.js", async importOriginal => {
 vi.mock("../approval/pg-store.js", () => ({ createPgApprovalStore: deps.approvalStore }))
 
 const now = new Date("2030-01-01T00:03:01.000Z")
+const terminalObservation = { id: "terminal-1", taskId: "application-1", type: "submission_terminal_observed", actor: "worker",
+  body: "Worker observed a final terminal submit delivery", createdAt: new Date("2030-01-01T00:02:00.000Z"), data: {
+    applicationTaskId: "application-1", userId: "user-1", jobId: "job-1", sessionId: "session-1", fillTurnId: "turn-1",
+    workerTaskId: "worker-task-1", approvalId: "approval-1", receiptId: "approval-1", constraintHash: "a".repeat(64),
+    terminalState: "completed", attemptsMade: 0, attempts: 5 } }
+const firstDigest = reviewedFillAccountingTerminalEventDigest(terminalObservation)!
 const oldExpiry = "2030-01-01T00:02:00.000Z"
 const payload: TurnJobPayload = { turnId: "turn-1", sessionId: "session-1", ownerId: "active-reviewed-fill-recovery:agent-reclaim-1" }
 const reclaimReceipt: ActiveReviewedFillReclaimReceipt = Object.freeze({
@@ -84,7 +91,8 @@ const completionResult: AtomicTurnCompletionResult = { status: "completed", fina
 ] }
 
 type Options = Readonly<{ pause?: boolean; stop?: boolean; turnUpdateFails?: boolean; rootUpdateFails?: boolean; dispatchCount?: number;
-  dispatchPublished?: Date | null; ackFails?: boolean; settled?: ApprovedFillSettledTerminalProof | null; ownerRows?: Row[]; loseCommitAck?: boolean }>
+  dispatchPublished?: Date | null; ackFails?: boolean; settled?: ApprovedFillSettledTerminalProof | null; ownerRows?: Row[]; loseCommitAck?: boolean;
+  observation?: "missing" | "invalid"; duplicateObservation?: boolean }>
 type Row = Record<string, unknown>
 type State = { session: Row; turn: Row; root: Row; dispatch: Row; finalItem: Row | null; terminalEvent: Row | null; itemCompletedEvent: Row | null;
   rootRebound: boolean; terminalCompleted: boolean; committed: boolean; trace: string[] }
@@ -194,7 +202,12 @@ function run(fake: Harness, request: TurnJobPayload = payload, jobId = turnJobId
   deps.settled.mockImplementation(async (_client, input) => {
     capturedLease = input.lease as TurnLease
     capturedSettledApprovals = input.approvals
-    return fake.options.settled === undefined ? proof : fake.options.settled
+    const result = fake.options.settled === undefined ? proof : fake.options.settled
+    if (result && fake.options.observation !== "missing") {
+      input.onTerminalObservation(fake.options.observation === "invalid" ? { ...terminalObservation, actor: "user" } : terminalObservation)
+      if (fake.options.duplicateObservation) input.onTerminalObservation(terminalObservation)
+    }
+    return result
   })
   const approvals = { inspectSubmissionInTransaction: vi.fn() } as unknown as ApprovalStore
   deps.approvalStore.mockImplementation(() => { fake.state.trace.push("approval-store"); capturedApprovals = approvals; return approvals })
@@ -224,11 +237,35 @@ function persistCanonicalCompletion(fake: Harness): void {
 }
 
 describe("active reviewed Fill terminal claim", () => {
+  it.each([{ observation: "missing" as const }, { observation: "invalid" as const }, { duplicateObservation: true }])(
+    "rolls back before completion or ACK when the first observation is absent or ambiguous: %o", async options => {
+      const fake = makeHarness(options)
+      await expect(run(fake)).resolves.toBeNull()
+      expect(fake.state.committed).toBe(false)
+      expect(fake.state.turn.status).toBe("queued")
+      expect(fake.state.trace).not.toContain("complete")
+      expect(fake.state.trace).not.toContain("ack")
+    },
+  )
+  it("rolls back without ACK when the terminal writer rejects a changed observation", async () => {
+    const fake = makeHarness()
+    await expect(run(fake, payload, turnJobId(payload.turnId, generation), async (client, lock, capability) => {
+      const scoped = inspectActiveReviewedFillTerminalTransactionProof(capability, client, lock)
+      expect(scoped?.firstTerminalEventDigest).toBe(firstDigest)
+      fake.state.terminalCompleted = true
+      throw new Error("terminal_observation_changed")
+    })).rejects.toThrow("terminal_observation_changed")
+    expect(fake.state.turn.status).toBe("queued")
+    expect(fake.state.terminalCompleted).toBe(false)
+    expect(fake.state.trace).not.toContain("ack")
+    expect(fake.state.committed).toBe(false)
+  })
   it("completes from the exact claim proof, then ACKs before the same canonical commit", async () => {
     const fake = makeHarness()
     await expect(run(fake)).resolves.toEqual(completionResult)
 
-    expect(capturedScope).toMatchObject({ lease: { turnId: "turn-1", ownerId: payload.ownerId, leaseVersion: 7 }, proof })
+    expect(capturedScope).toMatchObject({ lease: { turnId: "turn-1", ownerId: payload.ownerId, leaseVersion: 7 }, proof,
+      firstTerminalEventDigest: firstDigest })
     expect(fake.state.turn).toMatchObject({ status: "completed", revision: 22, leaseVersion: 7, leaseOwnerId: null, leaseExpiresAt: null })
     expect(fake.state.rootRebound).toBe(true)
     expect(fake.state.terminalCompleted).toBe(true)

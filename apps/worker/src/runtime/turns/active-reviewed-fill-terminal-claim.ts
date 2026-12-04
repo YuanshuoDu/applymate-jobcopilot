@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util"
 import { applicationFillTerminalOnlyReceiptKey } from "@jobcopilot/shared"
+import { reviewedFillAccountingTerminalEventDigest } from "@jobcopilot/shared/reviewed-fill-accounting-signature"
 import type { Pool, PoolClient } from "pg"
 import { acquireRootTaskHistoryChronologyLock, type RootTaskHistoryChronologyLock } from "../context/root-task-history-chronology-witness.js"
 import { applicationFillTerminalOnlyRecoveryKey } from "../wakeup/application-fill-terminal-only-recovery-schema.js"
@@ -15,17 +16,15 @@ import { parseTurnJobPayload, TURN_MAX_LEASE_MS, type LeasePool, type TurnJobPay
 import { TURN_DISPATCH_TOPIC, turnDispatchKey, turnJobId } from "./recovery-scanner-common.js"
 import { withTurnTerminalTransaction } from "./turn-engine-terminal-transaction.js"
 import type { AtomicTurnCompletionResult } from "./turn-engine-types.js"
-
 type Row = Record<string, unknown>
 type SettledInput = Parameters<typeof readApprovedFillSettledTerminalProof>[1]
 const proofBrand: unique symbol = Symbol("ActiveReviewedFillTerminalTransactionProof")
 export type ActiveReviewedFillTerminalTransactionProof = Readonly<{ [proofBrand]: true }>
-type ScopedProof = Readonly<{ lease: TurnLease; proof: ApprovedFillSettledTerminalProof; reclaim: ActiveReviewedFillReclaimRecord;
+type ScopedProof = Readonly<{ lease: TurnLease; proof: ApprovedFillSettledTerminalProof; firstTerminalEventDigest: string; reclaim: ActiveReviewedFillReclaimRecord;
   link: ActiveReviewedFillDispatchLink; approvals: SettledInput["approvals"] }>
 type ProofCapability = { client: PoolClient; chronologyLock: RootTaskHistoryChronologyLock; scoped: ScopedProof; inspected: boolean }
 const proofCapabilities = new WeakMap<object, ProofCapability>()
 const MAX_INT = 2_147_483_647
-
 /** Reveals this claim only inside the same canonical terminal client and chronology XID. */
 export function inspectActiveReviewedFillTerminalTransactionProof(
   capability: unknown, client: PoolClient, chronologyLock: RootTaskHistoryChronologyLock,
@@ -67,13 +66,14 @@ export async function withActiveReviewedFillTerminalClaim(input: Readonly<{
       const link = await readActiveReviewedFillDispatchLinkForClaim(client, reclaim)
       if (!link || !matchesQueue(link, reclaim, payload, input.jobId!, generation)) throw new LeaseUnavailable()
       if (!queuedCoordinatesMatch(turn, link)) throw new LeaseUnavailable()
-
       const lease = await claimTurn(client, payload, ownerHint.userId, link, input.now, input.leaseMs)
       if (!lease || !await rebindActiveReviewedFillReclaimedRoot(client, reclaim, lease, input.now)) throw new LeaseUnavailable()
+      let firstTerminalEventDigest: string | undefined
       const proof = await readApprovedFillSettledTerminalProof(client, { lease, rootTaskId: reclaim.receipt.rootTaskId,
-        applicationTaskId: reclaim.receipt.applicationTaskId, approvalId: reclaim.receipt.approvalId, approvals })
-      if (!proof || !matchesSettledProof(proof, reclaim, lease)) throw new LeaseUnavailable()
-      const scoped = Object.freeze({ lease, proof: Object.freeze({ ...proof }), reclaim, link, approvals })
+        applicationTaskId: reclaim.receipt.applicationTaskId, approvalId: reclaim.receipt.approvalId, approvals,
+        onTerminalObservation: value => { if (firstTerminalEventDigest !== undefined) throw new LeaseUnavailable(); firstTerminalEventDigest = reviewedFillAccountingTerminalEventDigest(value) ?? "" } })
+      if (!proof || !firstTerminalEventDigest || !/^[a-f0-9]{64}$/.test(firstTerminalEventDigest) || !matchesSettledProof(proof, reclaim, lease)) throw new LeaseUnavailable()
+      const scoped = Object.freeze({ lease, proof: Object.freeze({ ...proof }), firstTerminalEventDigest, reclaim, link, approvals })
       const token = Object.freeze({ [proofBrand]: true as const })
       proofCapabilities.set(token, { client, chronologyLock, scoped, inspected: false })
       let result: AtomicTurnCompletionResult
