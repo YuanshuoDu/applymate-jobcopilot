@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto"
 import { Pool } from "pg"
 import { describe, expect, it } from "vitest"
+import { preflightCompletedFillWorkerPoolIsolation } from "../db/application-completed-fill-worker-pool.js"
 
 // Permission prototype only: this does not implement a production ledger or prove restart.
 function disposableDatabase(): string | null {
@@ -82,6 +83,9 @@ describePg("completed Fill isolated database role prototype", () => {
         `SELECT session_user::text = $1 AS exact, current_database() = 'applymate_agent_brain_ci' AS same_database`, [workerRole])
       expect(webIdentity.rows[0]).toEqual({ exact: true, same_database: true, member: false })
       expect(workerIdentity.rows[0]).toEqual({ exact: true, same_database: true })
+      expect(await preflightCompletedFillWorkerPoolIsolation({
+        enabled: true, referencePool: web, workerURL: loginUrl(databaseUrl!, workerRole, workerPassword),
+      })).toEqual({ status: "unavailable", reason: "runtime_capability_not_ready" })
       expect(await denied(() => web.query(`SET ROLE "${workerRole}"`))).toBe(true)
       const call = `SELECT "${schema}".claim($1, $2, $3, $4, $5) AS claimed`
       const exact = ["fixture_owner", "fixture_job", "fixture_attempt", "fixture_approval", 1]
