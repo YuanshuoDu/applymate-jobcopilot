@@ -155,7 +155,7 @@ describe("apply browser strategy", () => {
 
       process.env.CI = "true";
       const ordinary = await captureOrdinaryRouteRun(routeStageState());
-      await ordinary("private ordinary input", async () => true);
+      await ordinary(async () => true);
       expect(write).toHaveBeenCalledTimes(1);
     } finally {
       write.mockRestore();
