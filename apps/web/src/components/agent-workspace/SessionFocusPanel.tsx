@@ -9,7 +9,7 @@ import { useI18n } from '@/lib/i18n'
 import { budgetViewState } from './agent-workspace-projection'
 import { SessionStatusCards } from './SessionStatusCards'
 import { SubmissionRecoveryControl } from './SubmissionRecoveryControl'
-import { SessionApplicationSubmissionEvidence } from './SessionApplicationSubmissionEvidence'
+import { applicationTaskStatusLabel, SessionApplicationSubmissionEvidence } from './SessionApplicationSubmissionEvidence'
 import { focusQuestionOptions } from './session-focus-parts'
 import type { TimelineConnection } from './v2/timeline-reducer'
 
@@ -144,12 +144,13 @@ function SessionFocusPanelInner({ sessionId, onAttentionChange }: { sessionId: s
           const fields = task.status === 'waiting_for_user' && task.checkpoint === 'form_answer_required' ? formQuestionFields(task.question) : []
           const waitId = formWaitId(task.question)
           const retryableFill = isRetryableApplicationFill(task)
+          const displayStatus = applicationTaskStatusLabel(task.status, task.checkpoint)
           return (
           <div key={task.id} style={rowStyle}>
             <div style={{ minWidth: 0, flex: 1 }}>
               <div style={rowTitleStyle}>{task.job.company} · {task.job.role}</div>
-              <div style={rowMetaStyle}>{task.status}{task.checkpoint ? ` · ${task.checkpoint}` : ''}</div>
-              <SessionApplicationSubmissionEvidence value={task.submissionEvidence} />
+              {displayStatus && <div style={rowMetaStyle}>{displayStatus}</div>}
+              <SessionApplicationSubmissionEvidence value={task.submissionEvidence} submissionClaim={task.status === 'submitted' || task.checkpoint === 'submission_verified'} />
               {task.error && <div style={{ ...rowMetaStyle, color: '#d97706' }}>{task.error}</div>}
               {task.status === 'waiting_for_user' && task.checkpoint === 'submission_uncertain' && <SubmissionRecoveryControl sessionId={sessionId} applicationTaskId={task.id} taskStatus={task.status} checkpoint={task.checkpoint} />}
               {fields.length > 0 && !waitId && <div style={{ ...rowMetaStyle, color: '#d97706' }}>This saved form wait is missing its wait ID and cannot be safely resumed.</div>}

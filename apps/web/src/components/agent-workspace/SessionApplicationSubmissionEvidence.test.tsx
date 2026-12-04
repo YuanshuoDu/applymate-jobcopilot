@@ -42,4 +42,12 @@ describe('SessionApplicationSubmissionEvidence', () => {
     expect(html).toContain('Unknown')
     expect(html).not.toContain('System recorded a submission')
   })
+
+  it('shows a localized unknown for an unsupported raw submission claim', () => {
+    language.value = 'zh'
+    const html = renderToStaticMarkup(<SessionApplicationSubmissionEvidence value={undefined} submissionClaim />)
+    expect(html).toContain('未知')
+    expect(html).not.toContain('系统已记录提交')
+    language.value = 'en'
+  })
 })

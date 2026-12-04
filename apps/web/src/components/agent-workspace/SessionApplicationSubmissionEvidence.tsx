@@ -22,9 +22,14 @@ export function parseSessionSubmissionEvidence(value: unknown): ApplicationSubmi
     localRecord: row.localRecord as ApplicationSubmissionEvidence['localRecord'], employerReceipt: 'unverified' }
 }
 
-export function SessionApplicationSubmissionEvidence({ value }: { value: unknown }) {
+export function applicationTaskStatusLabel(status: string, checkpoint: string | null): string {
+  return [status === 'submitted' ? null : status, checkpoint === 'submission_verified' ? null : checkpoint].filter(Boolean).join(' · ')
+}
+
+export function SessionApplicationSubmissionEvidence({ value, submissionClaim = false }: { value: unknown; submissionClaim?: boolean }) {
   const { lang } = useI18n()
-  const evidence = parseSessionSubmissionEvidence(value)
+  const parsed = parseSessionSubmissionEvidence(value)
+  const evidence = submissionClaim && !parsed?.visible ? unknownApplicationSubmissionEvidence(true, 'unknown') : parsed
   const copy = evidence && applicationSubmissionEvidenceCopy(evidence, lang)
   if (!copy) return null
   return <div aria-label={copy.heading} style={{ fontSize: 11, lineHeight: 1.5 }}>
