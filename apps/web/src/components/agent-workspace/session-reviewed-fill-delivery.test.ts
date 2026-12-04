@@ -20,4 +20,14 @@ describe('reviewed Fill observation hint', () => {
       expect(hasReviewedFillCandidate(session(id))).toBe(false)
     }
   })
+
+  it('does not request delivery status for an incomplete Session detail', () => {
+    const asSession = (value: unknown) => value as AgentSessionDetail
+    expect(hasReviewedFillCandidate(asSession({ id: 'session', status: 'running', goal: 'Fixture task' }))).toBe(false)
+    expect(hasReviewedFillCandidate(asSession({ applicationTasks: [{ status: 'waiting_for_user', checkpoint: 'materials_ready' }] }))).toBe(false)
+    expect(hasReviewedFillCandidate(asSession({ approvals: [], applicationTasks: null }))).toBe(false)
+    expect(hasReviewedFillCandidate(asSession({ approvals: null, applicationTasks: [] }))).toBe(false)
+    expect(hasReviewedFillCandidate(asSession({ approvals: [null], applicationTasks: [null] }))).toBe(false)
+    expect(hasReviewedFillCandidate(asSession({ approvals: [null], applicationTasks: [{ status: 'waiting_for_user', checkpoint: 'materials_ready' }] }))).toBe(false)
+  })
 })

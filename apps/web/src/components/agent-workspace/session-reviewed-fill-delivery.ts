@@ -8,10 +8,11 @@ type ReviewedFillDelivery = { tasks: Array<{ id: string; reviewedFillDelivery: '
 
 /** A client-side hint only: the server independently validates task and receipt. */
 export function hasReviewedFillCandidate(session: AgentSessionDetail | undefined): boolean {
-  if (!session?.applicationTasks.some(task => task.status === 'waiting_for_user' && task.checkpoint === 'materials_ready')) return false
+  if (!Array.isArray(session?.applicationTasks) || !Array.isArray(session.approvals)
+    || !session.applicationTasks.some(task => task?.status === 'waiting_for_user' && task.checkpoint === 'materials_ready')) return false
   const prefix = 'reviewed-application-review:'
   return session.approvals.some(approval => {
-    if (approval.type !== 'review_application' || approval.status !== 'approved' || typeof approval.id !== 'string'
+    if (!approval || approval.type !== 'review_application' || approval.status !== 'approved' || typeof approval.id !== 'string'
       || approval.id.length > 256 || !approval.id.startsWith(prefix)) return false
     const turnId = approval.id.slice(prefix.length)
     return turnId.length > 0 && !/\s/.test(turnId)

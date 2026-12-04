@@ -46,6 +46,13 @@ describe('SessionFocusPanel application fill retry', () => {
   })
   afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks() })
 
+  it('renders incomplete Session detail without starting reviewed Fill polling', () => {
+    installSession([], undefined, false, { applicationTasks: undefined, approvals: undefined })
+    expect(() => renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)).not.toThrow()
+    const delivery = mocks.useApi.mock.calls.find(([url]) => typeof url === 'string' && url.includes('projection=reviewed-fill-delivery'))
+    expect(delivery?.[1]).toMatchObject({ enabled: false })
+  })
+
   it('polls while any retryable TaskGraph fill checkpoint is not ready', () => {
     expect(needsApplicationFillRetryPolling([task()], [], false)).toBe(true)
     expect(needsApplicationFillRetryPolling([task()], [{ id: 'application_1', cancelledFillRetryReady: true }], false)).toBe(false)
