@@ -6,9 +6,7 @@ import { fileURLToPath } from "node:url"
 import { PrismaClient } from "@prisma/client"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 
-import { acknowledgeApplicationFillCancellation, completeApplicationFillForReview, failApplicationFillBeforeBrowser, persistApplicationFillWait } from "../../../../../../worker/src/db/application-task-completion.js"
 import { formAnswerKeyForSelector } from "../../../../../../worker/src/form-answer-key.js"
-import { executeApplicationFillForReview } from "../../../../../../worker/src/runtime/subagents/application-fill-for-review.js"
 import type { SubagentLease } from "../../../../../../worker/src/runtime/subagents/types.js"
 import { insertApplyResultWithClient, persistLegacyApplicationTaskOutcome } from "../../../../../../worker/src/db/legacy-application-task-outcome.js"
 import { AgentCommandService } from "./agent-command-service"
@@ -16,7 +14,7 @@ import { startApplicationFillForReview } from "./application-fill-command"
 
 const browserContextSpy = vi.hoisted(() => vi.fn())
 vi.mock("../../../../../../worker/src/cloak/pool.js", async (importOriginal) => {
-  const original = await importOriginal<typeof import("../../../../../../worker/src/cloak/pool.js")>()
+  const original = await importOriginal<Record<string, unknown>>()
   return { ...original, withCloakContext: browserContextSpy }
 })
 
@@ -55,12 +53,33 @@ const ids = { user: `fill-user-${randomUUID()}`, session: `fill-session-${random
 const fixture = readFileSync(fileURLToPath(new URL("./application-fill-command.pg.fixture.sql", import.meta.url)), "utf8")
 type WorkerPgClient = { query(sql: string, values?: unknown[]): Promise<{ rows: Array<Record<string, unknown>>; rowCount: number | null }>; release(error?: Error | boolean): void }
 type WorkerPgPool = { connect(): Promise<WorkerPgClient>; end(): Promise<void> }
+type ScopedWorkerPool = Pick<WorkerPgPool, "connect">
+type FillCompletionResult = { status: "completed" | "waiting" | "stale" | "conflict" | "failed" | "cancelled" }
+type FillCompletion = (pool: ScopedWorkerPool, input: { lease: SubagentLease }) => Promise<FillCompletionResult>
+type FillCompletionModule = {
+  acknowledgeApplicationFillCancellation: FillCompletion
+  completeApplicationFillForReview: FillCompletion
+  failApplicationFillBeforeBrowser: FillCompletion
+  persistApplicationFillWait: (pool: ScopedWorkerPool, input: { lease: SubagentLease; checkpoint: "form_answer_required";
+    detail: "required_field"; needs: { missing: Array<{ key: string | null; label: string }>; sensitive: Array<{ key: string | null; label: string }> } }) => Promise<FillCompletionResult>
+}
+type FillExecutorModule = {
+  executeApplicationFillForReview: (input: { pool: ScopedWorkerPool; lease: SubagentLease }) => Promise<{ status: string; failureReason?: string }>
+}
+function loadWorkerModule<T>(path: string): Promise<T> {
+  return vi.importActual<T>(fileURLToPath(new URL(`../../../../../../worker/src/${path}.js`, import.meta.url)))
+}
+let acknowledgeApplicationFillCancellation: FillCompletionModule["acknowledgeApplicationFillCancellation"]
+let completeApplicationFillForReview: FillCompletionModule["completeApplicationFillForReview"]
+let failApplicationFillBeforeBrowser: FillCompletionModule["failApplicationFillBeforeBrowser"]
+let persistApplicationFillWait: FillCompletionModule["persistApplicationFillWait"]
+let executeApplicationFillForReview: FillExecutorModule["executeApplicationFillForReview"]
 const workerRequire = createRequire(new URL("../../../../../../worker/package.json", import.meta.url))
 const WorkerPool = (workerRequire("pg") as { Pool: new (options: { connectionString: string; max: number }) => WorkerPgPool }).Pool
 let admin: PrismaClient | undefined
 let prisma: PrismaClient | undefined
 let workerPool: WorkerPgPool | undefined
-let workerSchemaPool: Parameters<typeof completeApplicationFillForReview>[0] | undefined
+let workerSchemaPool: ScopedWorkerPool | undefined
 let schemaCreated = false
 
 async function waitForSignal(signal: Promise<void>, label: string): Promise<void> {
@@ -104,11 +123,12 @@ async function disconnectPrismaWithin(client: PrismaClient): Promise<boolean> {
   return await waitUntilSettled(disconnect) && disconnected
 }
 
-function createLockBoundedPrisma(): PrismaClient {
+function createLockBoundedPrisma(bindingApplicationName: string): PrismaClient {
   const url = new URL(databaseUrl!)
   url.searchParams.set("schema", schema)
   url.searchParams.set("options", `-c lock_timeout=${BINDING_LOCK_TIMEOUT_MS}ms`)
-  url.searchParams.set("application_name", applicationName)
+  url.searchParams.set("application_name", bindingApplicationName)
+  url.searchParams.set("connection_limit", "1")
   return new PrismaClient({
     datasources: { db: { url: url.toString() } },
     transactionOptions: { maxWait: 1_000, timeout: BINDING_TRANSACTION_TIMEOUT_MS },
@@ -176,8 +196,25 @@ async function startLeasedFill(
   }
 }
 
+it.skipIf(Boolean(databaseUrl))("loads the real Worker fill modules without requiring services", async () => {
+  const redisPath = fileURLToPath(new URL("../../../../../../worker/src/redis.js", import.meta.url))
+  vi.doMock(redisPath, () => ({ redisConnection: {}, redisCommandConnection: {}, closeSharedRedisConnections: async () => undefined }))
+  try {
+    const completion = await loadWorkerModule<FillCompletionModule>("db/application-task-completion")
+    const executor = await loadWorkerModule<FillExecutorModule>("runtime/subagents/application-fill-for-review")
+    expect(completion.completeApplicationFillForReview).toEqual(expect.any(Function))
+    expect(executor.executeApplicationFillForReview).toEqual(expect.any(Function))
+  } finally {
+    vi.doUnmock(redisPath)
+    vi.resetModules()
+  }
+}, 30_000)
+
 describePg("application fill command PostgreSQL binding and idempotency", () => {
   beforeAll(async () => {
+    ;({ acknowledgeApplicationFillCancellation, completeApplicationFillForReview, failApplicationFillBeforeBrowser,
+      persistApplicationFillWait } = await loadWorkerModule<FillCompletionModule>("db/application-task-completion"))
+    ;({ executeApplicationFillForReview } = await loadWorkerModule<FillExecutorModule>("runtime/subagents/application-fill-for-review"))
     admin = new PrismaClient({ datasources: { db: { url: databaseUrl! } } })
     await admin.$executeRawUnsafe(`CREATE SCHEMA "${schema}"`)
     schemaCreated = true
@@ -191,7 +228,7 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
     workerPool = new WorkerPool({ connectionString: workerUrl.toString(), max: 4 })
     workerSchemaPool = {
       connect: connectWorkerClient,
-    } as unknown as Parameters<typeof completeApplicationFillForReview>[0]
+    }
     for (const statement of fixture.split(";").map((part) => part.trim()).filter(Boolean)) {
       await prisma.$executeRawUnsafe(statement)
     }
@@ -279,6 +316,11 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
       const worker = workerClient
       const observer = observerClient
       await worker.query("BEGIN")
+      const writerPidRows = await worker.query("SELECT pg_backend_pid() AS pid")
+      const writerPid = writerPidRows.rows[0]?.pid
+      if (writerPidRows.rows.length !== 1 || typeof writerPid !== "number" || !Number.isSafeInteger(writerPid) || writerPid <= 0) {
+        throw new Error("Legacy outcome writer backend identity unavailable")
+      }
       await worker.query("SELECT set_config($1, $2, true)", ["app.user_id", workerFirst.userId])
       const outcome = (async () => {
         const result = await persistLegacyApplicationTaskOutcome(worker as unknown as Parameters<typeof persistLegacyApplicationTaskOutcome>[0], {
@@ -295,8 +337,15 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
       outcomePromise = outcome
       await waitForSignal(writerHasLock, "legacy outcome writer lock")
 
-      const bindingDb = createLockBoundedPrisma()
+      const bindingApplicationName = `applymate-fill-bind-${randomUUID()}`
+      const bindingDb = createLockBoundedPrisma(bindingApplicationName)
       bindingPrisma = bindingDb
+      const bindingPidRows = await bindingDb.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`
+      const bindingPid = bindingPidRows[0]?.pid
+      if (bindingPidRows.length !== 1 || typeof bindingPid !== "number" || !Number.isSafeInteger(bindingPid)
+        || bindingPid <= 0 || bindingPid === writerPid) {
+        throw new Error("Dedicated binding backend identity unavailable")
+      }
       const bindingAttempt = startApplicationFillForReview(bindingDb, {
         sessionId: workerFirst.sessionId, userId: workerFirst.userId, applicationTaskId: workerFirst.taskId,
         clientMessageId: `race-worker-first-${randomUUID()}`,
@@ -304,10 +353,14 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
       bindingAttemptPromise = bindingAttempt
       let blocked = false
       for (let attempt = 0; attempt < 200; attempt++) {
-        const state = await observer.query(`SELECT pid FROM pg_stat_activity
-          WHERE wait_event_type = 'Lock' AND query ILIKE '%agent_sessions%' AND query ILIKE '%FOR UPDATE%'
-            AND application_name = $1`, [applicationName])
-        if (state.rows.length > 0) {
+        const state = await observer.query(`SELECT pid, wait_event_type = 'Lock' AS waiting,
+          $2::integer = ANY(pg_blocking_pids(pid)) AS blocked_by_writer FROM pg_stat_activity
+          WHERE application_name = $1 AND datname = current_database() AND backend_type = 'client backend'`,
+        [bindingApplicationName, writerPid])
+        if (state.rows.length > 1 || (state.rows.length === 1 && state.rows[0]?.pid !== bindingPid)) {
+          throw new Error("Dedicated binding backend identity changed or was ambiguous")
+        }
+        if (state.rows.length === 1 && state.rows[0]?.waiting === true && state.rows[0]?.blocked_by_writer === true) {
           blocked = true
           break
         }

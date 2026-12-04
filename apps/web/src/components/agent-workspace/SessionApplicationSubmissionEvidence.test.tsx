@@ -1,7 +1,7 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import { SessionApplicationSubmissionEvidence, parseSessionSubmissionEvidence } from './SessionApplicationSubmissionEvidence'
+import { SessionApplicationSubmissionEvidence, SessionApplicationTaskEvidence, parseSessionSubmissionEvidence } from './SessionApplicationSubmissionEvidence'
 
 const language = vi.hoisted(() => ({ value: 'en' }))
 vi.mock('@/lib/i18n', () => ({ useI18n: () => ({ lang: language.value }) }))
@@ -9,6 +9,15 @@ vi.mock('@/lib/i18n', () => ({ useI18n: () => ({ lang: language.value }) }))
 const submitted = { visible: true, availability: 'available', workerReport: 'submitted', localRecord: 'recorded', employerReceipt: 'unverified' }
 
 describe('SessionApplicationSubmissionEvidence', () => {
+  it('shows a reviewed-delivery status even when no submission evidence exists', () => {
+    language.value = 'en'
+    const task = { status: 'waiting_for_user', checkpoint: 'materials_ready' }
+    const html = renderToStaticMarkup(<SessionApplicationTaskEvidence task={task} reviewedStatus="pending" metaStyle={{}} />)
+    expect(html).toContain('Approved. Waiting to start form fill.')
+    expect(html).not.toContain('System recorded a submission')
+    expect(html).not.toContain('Model usage is awaiting reconciliation')
+  })
+
   it('uses the existing closed English and Chinese copy, with an unverified employer receipt', () => {
     language.value = 'en'
     const en = renderToStaticMarkup(<SessionApplicationSubmissionEvidence value={submitted} />)

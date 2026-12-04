@@ -1,22 +1,23 @@
 import { randomUUID } from "node:crypto"
 import type { Pool, PoolClient } from "pg"
-import { createApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol"
-import { hashAgentReceiptValue, redactSensitiveText } from "@jobcopilot/shared"
+import { createApprovalNonce } from "@jobcopilot/agent-protocol"
+import { hashAgentReceiptValue, hashApplicationSubmissionMaterial, redactSensitiveText } from "@jobcopilot/shared"
 import type { FormReviewNeeds } from "../harness/form-review.js"
 import { isFormAnswerKeyV2 } from "../form-answer-key.js"
 import { createPgApprovalStore } from "../runtime/approval/pg-store.js"
-import { protocolScope, type ApprovalScopeInput, type IssueApprovalReceiptInput } from "../runtime/approval/types.js"
+import type { IssueApprovalReceiptInput } from "../runtime/approval/types.js"
+import type { ReviewedApplicationFillReadback } from "../runtime/subagents/application-fill-reviewed-readback.js"
 import type { SubagentLease } from "../runtime/subagents/types.js"
-import { hashArtifactContent } from "../runtime/subagents/artifact-adapters.js"
+import {
+  approvalResourceHash, hasExistingApplicationFillCompletion, readApplicationFillCompletionHint,
+  readApplicationFillCompletionMaterial, reviewedFillLeaseStillLive, writeReviewedApplicationFillManifest,
+} from "./reviewed-application-fill-completion.js"
+import { acquireSourceMaterialFence } from "./source-material-fence.js"
 import { ensureSubmissionArtifactWithClient } from "./submission-artifact.js"
 
-type TurnRow = { id: string; status: string; revision: number }
+type TurnRow = { id: string; status: string; revision: number; input: unknown }
 type ApplicationRow = { id: string; userId: string; sessionId: string | null; jobId: string; fillTurnId: string | null; fillTurnSessionId: string | null
   fillTurnUserId: string | null; status: string; checkpoint: string | null; resumeId: string | null; coverLetterId: string | null; confirmedAnswers: unknown }
-type ExistingApprovalRow = { id: string; userId: string; sessionId: string; turnId: string | null; jobId: string | null; type: string; taskId: string | null; status: string
-  toolCallId: string | null; payload: unknown; resourceHash: string | null; materialHash: string | null; answersHash: string | null; scopeHash: string | null; nonceHash: string | null; revision: number; expiresAt: Date | string | null }
-type ExistingArtifactRow = { id: string; userId: string; jobId: string; artifactType: string; lifecycle: string; baseId: string | null; baseHash: string | null
-  content: unknown; hash: string; constraintHash: string; provenanceRefs: unknown; evidenceRefs: unknown; previousHash: string | null; version: number }
 type FillStatus = { status: "completed" | "waiting" | "stale" | "conflict" | "failed" | "cancelled" }; export type ApplicationFillCompletionStaleGate = "lease_input_invalid" | "session_scope" | "turn_row_unavailable" | "turn_status_queued" | "turn_status_interrupted" | "turn_status_terminal" | "turn_status_other" | "child_lease_fence" | "application_task_scope"
 type WaitCheckpoint = "fill_outcome_uncertain" | "form_answer_required"
 type WaitDetail = "captcha_required" | "authentication_required" | "mfa_required" | "unknown_sensitive_field" | "required_field" | "stale_review" | "review_required" | "fill_outcome_uncertain" | "unattended_apply_unavailable" | "cancelled" | "browser_fill_failed"
@@ -38,7 +39,7 @@ async function lockFillScope(client: Client, lease: SubagentLease, now: Date, ca
   const sessionStates = cancellation ? "'running', 'waiting_for_user', 'paused', 'aborted'" : "'running', 'waiting_for_user'"
   const session = await client.query(`SELECT "id" FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2 AND "status" IN (${sessionStates}) FOR UPDATE`, [lease.sessionId, lease.userId])
   if (!session.rows[0]) { if (onStaleGate) reportStaleGate(onStaleGate, "session_scope"); return null }
-  const turnResult = await client.query<TurnRow>(`SELECT "id", "status", "revision" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 FOR UPDATE`, [lease.turnId, lease.sessionId, lease.userId])
+  const turnResult = await client.query<TurnRow>(`SELECT "id", "status", "revision", "input" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 FOR UPDATE`, [lease.turnId, lease.sessionId, lease.userId])
   const turn = turnResult.rows[0]
   if (!turn || (!(cancellation ? ["in_progress", "waiting_for_user", "waiting_for_approval", "waiting_for_dependency", "interrupted"] : ["in_progress", "waiting_for_user", "waiting_for_approval", "waiting_for_dependency"]).includes(turn.status) && !(allowQueuedCompletion && turn.status === "queued"))) { if (onStaleGate) reportStaleGate(onStaleGate, !turn ? "turn_row_unavailable" : turn.status === "queued" ? "turn_status_queued" : turn.status === "interrupted" ? "turn_status_interrupted" : ["completed", "failed", "cancelled"].includes(turn.status) ? "turn_status_terminal" : "turn_status_other"); return null }
   const interruptCheck = cancellation ? "IS NOT NULL" : "IS NULL"
@@ -76,14 +77,15 @@ export async function acknowledgeApplicationFillCancellation(pool: Pool, input: 
   })
 }
 
-async function inTransaction<T>(pool: Pool, userId: string, work: (client: PoolClient) => Promise<T>): Promise<T> {
+async function inTransaction(pool: Pool, userId: string, work: (client: PoolClient) => Promise<FillStatus>): Promise<FillStatus> {
   const client = await pool.connect()
-  let committed = false
   try {
     await client.query("BEGIN"); await client.query("SELECT set_config($1, $2, true)", ["app.user_id", userId])
-    const result = await work(client); await client.query("COMMIT"); committed = true; return result
+    const result = await work(client)
+    await client.query(result.status === "conflict" || result.status === "stale" ? "ROLLBACK" : "COMMIT")
+    return result
   } catch (error: unknown) {
-    if (!committed) await client.query("ROLLBACK").catch(() => undefined)
+    await client.query("ROLLBACK").catch(() => undefined)
     throw error
   } finally { client.release() }
 }
@@ -92,81 +94,58 @@ function submissionPayload(task: ApplicationRow) {
   return { applicationTaskId: task.id, jobId: task.jobId, resumeId: task.resumeId, coverLetterId: task.coverLetterId }
 }
 
-function exactSubmissionPayload(value: unknown, expected: ReturnType<typeof submissionPayload>): boolean {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false
-  const payload = value as Record<string, unknown>
-  return Object.getPrototypeOf(value) === Object.prototype && Object.keys(payload).sort().join(",") === "applicationTaskId,coverLetterId,jobId,resumeId"
-    && payload.applicationTaskId === expected.applicationTaskId && payload.jobId === expected.jobId && payload.resumeId === expected.resumeId && payload.coverLetterId === expected.coverLetterId
-}
-
-function date(value: Date | string | null): Date | undefined { if (!value) return undefined; const parsed = value instanceof Date ? value : new Date(value); return Number.isFinite(parsed.getTime()) ? parsed : undefined }
-
-function approvalResourceHash(value: string): string | undefined {
-  const match = /^sha256:([a-f0-9]{64})$/.exec(value)
-  return match?.[0] === value ? match[1] : undefined
-}
-
-async function existingCompletion(client: Client, lease: SubagentLease, task: ApplicationRow, turn: TurnRow, approvedOnly = false): Promise<boolean> {
-  const payload = submissionPayload(task), turnId = lease.turnId
-  if (!turnId) return false
-  const answersHash = await hashAgentReceiptValue("answers", task.confirmedAnswers ?? null)
-  const materialHash = await hashAgentReceiptValue("material", payload)
-  const artifactContent = { schemaVersion: "agent-harness.application-submission.v1", ...payload, answersHash }
-  let artifactHash: string
-  try { artifactHash = hashArtifactContent(artifactContent) } catch { return false }
-  const artifactId = `application:${task.id}`, taskRef = `application-task:${task.id}`
-  const artifacts = await client.query<ExistingArtifactRow>(`SELECT "id", "userId", "jobId", "artifactType", "lifecycle", "baseId", "baseHash", "content", "hash", "constraintHash", "provenanceRefs", "evidenceRefs", "previousHash", "version" FROM "agent_artifact" WHERE "id" = $1 AND "userId" = $2`, [artifactId, lease.userId])
-  const artifact = artifacts.rows[0]
-  let contentHash: string | undefined
-  try { if (artifact) contentHash = hashArtifactContent(artifact.content) } catch { return false }
-  const refsMatch = (value: unknown) => Array.isArray(value) && value.length === 1 && value[0] === taskRef
-  if (!artifact || artifact.id !== artifactId || artifact.userId !== lease.userId || artifact.jobId !== task.jobId
-    || artifact.artifactType !== "application" || artifact.lifecycle !== "base" || artifact.baseId !== artifactId
-    || artifact.baseHash !== artifactHash || artifact.hash !== artifactHash || artifact.constraintHash !== hashArtifactContent({ applicationTaskId: task.id, jobId: task.jobId })
-    || !refsMatch(artifact.provenanceRefs) || !refsMatch(artifact.evidenceRefs) || artifact.previousHash !== null || artifact.version !== 1
-    || contentHash !== artifactHash) return false
-  const resourceHash = approvalResourceHash(artifactHash)
-  if (!resourceHash) return false
-  const found = await client.query<ExistingApprovalRow>(`SELECT "id", "userId", "sessionId", "turnId", "jobId", "type", "taskId", "status", "toolCallId", "payload", "resourceHash", "materialHash", "answersHash", "scopeHash", "nonceHash", "revision", "expiresAt" FROM "agent_approvals" WHERE "id" = $1 AND "userId" = $2 AND "status" IN ('pending', 'approved')`, [`application-fill:${task.id}:${turnId}`, lease.userId])
-  const approval = found.rows[0], expiresAt = approval && date(approval.expiresAt)
-  if (found.rows.length !== 1 || !approval || !expiresAt || !approval.nonceHash || !approval.scopeHash
-    || !["pending", "approved"].includes(approval.status) || (approvedOnly && approval.status !== "approved")
-    || approval.userId !== lease.userId || approval.sessionId !== lease.sessionId || approval.turnId !== turnId
-    || approval.jobId !== task.jobId || approval.taskId !== task.id || approval.type !== "submit_application"
-    || approval.toolCallId !== `application-submit:${task.id}` || approval.resourceHash !== resourceHash
-    || approval.materialHash !== materialHash || approval.answersHash !== answersHash || !exactSubmissionPayload(approval.payload, payload)
-    || !Number.isSafeInteger(approval.revision) || approval.revision + 1 !== turn.revision) return false
-  const scope: ApprovalScopeInput = { userId: approval.userId, sessionId: approval.sessionId, turnId, jobId: task.jobId,
-    toolCallId: `application-submit:${task.id}`, action: "submit_application", resourceHash, materialHash, answersHash, revision: approval.revision, expiresAt }
-  return await hashApprovalScope(protocolScope(scope, approval.nonceHash)) === approval.scopeHash
-}
-
 /** Commits the review checkpoint, immutable manifest, approval, Turn wait, and Session projection together. */
-export async function completeApplicationFillForReview(pool: Pool, input: { readonly lease: SubagentLease; readonly now?: Date; readonly onStaleGate?: StaleGateObserver }): Promise<FillStatus> {
+export async function completeApplicationFillForReview(pool: Pool, input: {
+  readonly lease: SubagentLease
+  readonly now?: Date
+  readonly onStaleGate?: StaleGateObserver
+  readonly reviewedFillReadback?: ReviewedApplicationFillReadback
+}): Promise<FillStatus> {
   const { lease } = input, now = input.now ?? new Date()
   if (!validLease(lease, now) || !lease.turnId) { if (input.onStaleGate) reportStaleGate(input.onStaleGate, "lease_input_invalid"); return { status: "stale" } }
   const turnId = lease.turnId
   return inTransaction(pool, lease.userId, async client => {
+    const hint = await readApplicationFillCompletionHint(client, lease)
+    if (hint.kind !== "absent") await acquireSourceMaterialFence(client, [lease.userId])
     const locked = await lockFillScope(client, lease, now, false, input.onStaleGate, true)
     if (!locked) return { status: "stale" }
     const { turn, task } = locked
     const awaitingApproval = task.status === "waiting_for_authorization" && task.checkpoint === "form_filled", authorizedForSubmission = task.status === "filling" && task.checkpoint === "submission_authorized", queueRetry = task.status === "waiting_for_authorization" && task.checkpoint === "queue_retry"
-    if (awaitingApproval || authorizedForSubmission || queueRetry) return turn.status === "waiting_for_approval"
-      ? { status: await existingCompletion(client, lease, task, turn, authorizedForSubmission || queueRetry) ? "completed" : "conflict" } : { status: "conflict" }
-    if (task.status !== "filling" || task.checkpoint !== "browser_active" || !["in_progress", "waiting_for_dependency", "queued"].includes(turn.status)) return { status: "conflict" }
+    const replay = awaitingApproval || authorizedForSubmission || queueRetry
+    const browserActive = task.status === "filling" && task.checkpoint === "browser_active"
+    if (replay ? turn.status !== "waiting_for_approval" : !browserActive) return { status: "conflict" }
+    const payload = submissionPayload(task)
+    const selection = await readApplicationFillCompletionMaterial(client, {
+      lease, hint, lockedInput: turn.input, payload, readback: input.reviewedFillReadback, replay,
+    })
+    if (selection.kind === "invalid") return replay ? { status: "conflict" } : waitForStaleReviewedFill(client, lease, locked, now)
+    const reviewed = selection.kind === "reviewed" ? selection.material : undefined
+    if (replay) {
+      const completed = await hasExistingApplicationFillCompletion(client, {
+        lease, payload, confirmedAnswers: task.confirmedAnswers, turnRevision: turn.revision,
+        approvedOnly: authorizedForSubmission || queueRetry, reviewed,
+      })
+      if (!completed) return { status: "conflict" }
+      return { status: reviewed && !await reviewedFillLeaseStillLive(client, lease) ? "stale" : "completed" }
+    }
+    if (!["in_progress", "waiting_for_dependency", "queued"].includes(turn.status)) return { status: "conflict" }
+    const answersHash = await hashAgentReceiptValue("answers", task.confirmedAnswers ?? null)
+    const reviewedArtifactHash = reviewed ? await writeReviewedApplicationFillManifest(client, lease.userId, reviewed, answersHash) : undefined
+    if (reviewedArtifactHash === null) return waitForStaleReviewedFill(client, lease, locked, now)
     const transitioned = await client.query(`UPDATE "application_tasks" SET "status" = 'waiting_for_authorization', "checkpoint" = 'form_filled', "error" = NULL, "question" = NULL, "updatedAt" = $4 WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3 AND "status" = 'filling' AND "checkpoint" = 'browser_active' RETURNING "id"`, [task.id, lease.userId, lease.sessionId, now])
     if (transitioned.rowCount !== 1) return { status: "conflict" }
     await client.query(`INSERT INTO "application_task_events" ("id", "taskId", "type", "actor", "body", "data", "createdAt")
       VALUES ($1, $2, 'form_filled', 'worker', $3, $4::jsonb, $5)`, [randomUUID(), task.id, "Form filled without submission; final user authorization requested.", JSON.stringify({ turnId: lease.turnId }), now])
-    const answersHash = await hashAgentReceiptValue("answers", task.confirmedAnswers ?? null)
-    const artifact = await ensureSubmissionArtifactWithClient(client, { applicationTaskId: task.id, userId: lease.userId, jobId: task.jobId, resumeId: task.resumeId, coverLetterId: task.coverLetterId, answersHash })
-    const resourceHash = approvalResourceHash(artifact.hash)
+    const artifactHash = reviewedArtifactHash ?? (await ensureSubmissionArtifactWithClient(client, { ...payload, userId: lease.userId, answersHash })).hash
+    const resourceHash = approvalResourceHash(artifactHash)
     if (!resourceHash) throw new Error("Application submission artifact hash is invalid")
-    const payload = submissionPayload(task)
+    const materialHash = reviewed ? await hashApplicationSubmissionMaterial(reviewed) : await hashAgentReceiptValue("material", payload)
+    if (!materialHash) throw new Error("Application submission material is invalid")
     const approvalInput: IssueApprovalReceiptInput = { approvalId: `application-fill:${task.id}:${turnId}`, taskId: task.id,
       scope: { userId: lease.userId, sessionId: lease.sessionId, turnId, jobId: task.jobId, toolCallId: `application-submit:${task.id}`, action: "submit_application", resourceHash,
-        materialHash: await hashAgentReceiptValue("material", payload), answersHash, revision: turn.revision, expiresAt: new Date(now.getTime() + 15 * 60 * 1000) },
+        materialHash, answersHash, revision: turn.revision, expiresAt: new Date(now.getTime() + 15 * 60 * 1000) },
       title: COMPLETION_TITLE, body: COMPLETION_BODY, impact: { externalSubmission: true, jobId: task.jobId }, payload, nonce: createApprovalNonce() }
+    if (reviewed && !await reviewedFillLeaseStillLive(client, lease)) return { status: "stale" }
     const receipt = await createPgApprovalStore(pool, { userId: lease.userId }).issueInTransaction(client, approvalInput)
     await client.query(`INSERT INTO "agent_transcript_events" ("id", "sessionId", "taskId", "type", "speaker", "title", "body", "data", "createdAt") VALUES ($1, $2, NULL, 'approval_request', 'Executor', $3, $4, jsonb_build_object('approval', jsonb_build_object('id', $5::text, 'type', 'submit_application', 'title', $3::text, 'body', $4::text, 'impact', jsonb_build_object('externalSubmission', true, 'jobId', $6::text), 'payload', $7::jsonb, 'scopeHash', $8::text, 'status', 'pending')), $9)`, [randomUUID(), lease.sessionId, COMPLETION_TITLE, COMPLETION_BODY, receipt.approval.id, task.jobId, JSON.stringify(payload), receipt.approval.scopeHash, now])
     await client.query(`UPDATE "agent_sessions" SET "status" = 'waiting_for_user', "completedAt" = NULL, "updatedAt" = $2 WHERE "id" = $1 AND "userId" = $3`, [lease.sessionId, now, lease.userId])
@@ -222,29 +201,44 @@ export async function persistApplicationFillWait(
   return inTransaction(pool, lease.userId, async client => {
     const locked = await lockFillScope(client, lease, now)
     if (!locked) return { status: "stale" }
-    const { turn, task } = locked
-    const expectedCheckpoint = input.checkpoint
-    if (task.status === "waiting_for_user" && task.checkpoint === expectedCheckpoint) return { status: "waiting" }
-    if (task.status !== "filling" || task.checkpoint !== "browser_active" || !["in_progress", "waiting_for_user", "waiting_for_dependency"].includes(turn.status)) return { status: "conflict" }
-    const needs = safeNeeds(input.needs), message = waitMessage(detail)
-    const checkpoint: WaitCheckpoint = detail === "fill_outcome_uncertain" ? "fill_outcome_uncertain" : expectedCheckpoint
-    const question = checkpoint === "form_answer_required" ? { waitId: randomUUID(), detail: message, missing: needs.missing, sensitive: needs.sensitive } : null
-    const updated = await client.query(`UPDATE "application_tasks" SET "status" = 'waiting_for_user', "checkpoint" = $4, "error" = $5,
-      "question" = $6::jsonb, "updatedAt" = $7 WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3
-      AND "status" = 'filling' AND "checkpoint" = 'browser_active' RETURNING "id"`,
-    [task.id, lease.userId, lease.sessionId, checkpoint, message, JSON.stringify(question), now])
-    if (updated.rowCount !== 1) return { status: "conflict" }
-    await client.query(`INSERT INTO "application_task_events" ("id", "taskId", "type", "actor", "body", "data", "createdAt")
-      VALUES ($1, $2, $3, 'worker', $4, $5::jsonb, $6)`, [randomUUID(), task.id, checkpoint, message,
-      JSON.stringify({ reason: detail, missingCount: needs.missing.length, sensitiveCount: needs.sensitive.length, turnId: lease.turnId, attemptCount: lease.attemptCount }), now])
-    await client.query(`INSERT INTO "agent_transcript_events" ("id", "sessionId", "taskId", "type", "speaker", "title", "body", "data", "createdAt")
-      VALUES ($1, $2, NULL, 'subagent_result', 'Executor', 'Application fill needs your attention', $3, $4::jsonb, $5)`,
-    [randomUUID(), lease.sessionId, message, JSON.stringify({ applicationTaskId: task.id, checkpoint, turnId: lease.turnId }), now])
-    const turnUpdate = await client.query(`UPDATE "agent_turns" SET "status" = 'waiting_for_user', "revision" = "revision" + 1,
-      "completedAt" = NULL, "updatedAt" = $4 WHERE "id" = $1 AND "sessionId" = $2 AND "revision" = $3
-      AND "status" IN ('in_progress', 'waiting_for_user', 'waiting_for_dependency') RETURNING "id"`, [lease.turnId, lease.sessionId, turn.revision, now])
-    if (turnUpdate.rowCount !== 1) return { status: "conflict" }
-    await client.query(`UPDATE "agent_sessions" SET "status" = 'waiting_for_user', "completedAt" = NULL, "updatedAt" = $2 WHERE "id" = $1 AND "userId" = $3`, [lease.sessionId, now, lease.userId])
-    return { status: "waiting" }
+    return writeLockedFillWait(client, lease, locked, now, { checkpoint: input.checkpoint, detail, needs: input.needs })
   })
+}
+
+async function waitForStaleReviewedFill(
+  client: Client, lease: SubagentLease, locked: { turn: TurnRow; task: ApplicationRow }, now: Date,
+): Promise<FillStatus> {
+  if (!["in_progress", "waiting_for_user", "waiting_for_dependency"].includes(locked.turn.status)) return { status: "conflict" }
+  if (!await reviewedFillLeaseStillLive(client, lease)) return { status: "stale" }
+  return writeLockedFillWait(client, lease, locked, now, { checkpoint: "form_answer_required", detail: "stale_review" })
+}
+
+async function writeLockedFillWait(
+  client: Client, lease: SubagentLease, locked: { turn: TurnRow; task: ApplicationRow }, now: Date,
+  input: { checkpoint: WaitCheckpoint; detail: WaitDetail; needs?: FormReviewNeeds },
+): Promise<FillStatus> {
+  const { turn, task } = locked
+  const { checkpoint: expectedCheckpoint, detail } = input
+  if (task.status === "waiting_for_user" && task.checkpoint === expectedCheckpoint) return { status: "waiting" }
+  if (task.status !== "filling" || task.checkpoint !== "browser_active" || !["in_progress", "waiting_for_user", "waiting_for_dependency"].includes(turn.status)) return { status: "conflict" }
+  const needs = safeNeeds(input.needs), message = waitMessage(detail)
+  const checkpoint: WaitCheckpoint = detail === "fill_outcome_uncertain" ? "fill_outcome_uncertain" : expectedCheckpoint
+  const question = checkpoint === "form_answer_required" ? { waitId: randomUUID(), detail: message, missing: needs.missing, sensitive: needs.sensitive } : null
+  const updated = await client.query(`UPDATE "application_tasks" SET "status" = 'waiting_for_user', "checkpoint" = $4, "error" = $5,
+    "question" = $6::jsonb, "updatedAt" = $7 WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3
+    AND "status" = 'filling' AND "checkpoint" = 'browser_active' RETURNING "id"`,
+  [task.id, lease.userId, lease.sessionId, checkpoint, message, JSON.stringify(question), now])
+  if (updated.rowCount !== 1) return { status: "conflict" }
+  await client.query(`INSERT INTO "application_task_events" ("id", "taskId", "type", "actor", "body", "data", "createdAt")
+    VALUES ($1, $2, $3, 'worker', $4, $5::jsonb, $6)`, [randomUUID(), task.id, checkpoint, message,
+    JSON.stringify({ reason: detail, missingCount: needs.missing.length, sensitiveCount: needs.sensitive.length, turnId: lease.turnId, attemptCount: lease.attemptCount }), now])
+  await client.query(`INSERT INTO "agent_transcript_events" ("id", "sessionId", "taskId", "type", "speaker", "title", "body", "data", "createdAt")
+    VALUES ($1, $2, NULL, 'subagent_result', 'Executor', 'Application fill needs your attention', $3, $4::jsonb, $5)`,
+  [randomUUID(), lease.sessionId, message, JSON.stringify({ applicationTaskId: task.id, checkpoint, turnId: lease.turnId }), now])
+  const turnUpdate = await client.query(`UPDATE "agent_turns" SET "status" = 'waiting_for_user', "revision" = "revision" + 1,
+    "completedAt" = NULL, "updatedAt" = $4 WHERE "id" = $1 AND "sessionId" = $2 AND "revision" = $3
+    AND "status" IN ('in_progress', 'waiting_for_user', 'waiting_for_dependency') RETURNING "id"`, [lease.turnId, lease.sessionId, turn.revision, now])
+  if (turnUpdate.rowCount !== 1) return { status: "conflict" }
+  await client.query(`UPDATE "agent_sessions" SET "status" = 'waiting_for_user', "completedAt" = NULL, "updatedAt" = $2 WHERE "id" = $1 AND "userId" = $3`, [lease.sessionId, now, lease.userId])
+  return { status: "waiting" }
 }

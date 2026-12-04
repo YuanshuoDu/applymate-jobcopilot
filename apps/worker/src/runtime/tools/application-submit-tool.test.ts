@@ -26,7 +26,10 @@ class Attempts implements SubmissionAttemptStore {
   readonly rows = new Map<string, SubmissionAttempt>()
   superseded = false
   audit: string[] = []
-  async reserveAndConsume(attemptIdentity: ApplicationSubmitIdentity, authorize: (client: PoolClient, mode: "new" | "replay") => Promise<{ kind: "authorized"; artifactHash: string } | { kind: "fenced" }>) {
+  reviewedOptions: Array<{ readonly reviewedSubmissionReady: true } | undefined> = []
+  reviewedCoverLetterForClaim: string | null = null
+  async reserveAndConsume(attemptIdentity: ApplicationSubmitIdentity, authorize: (client: PoolClient, mode: "new" | "replay") => Promise<{ kind: "authorized"; artifactHash: string } | { kind: "fenced" }>, reviewed?: { readonly reviewedSubmissionReady: true }) {
+    this.reviewedOptions.push(reviewed)
     if (this.superseded) { this.audit.push("claim"); return { kind: "fenced" as const } }
     const existing = this.rows.get(attemptIdentity.approvalId)
     const authorization = await authorize({} as PoolClient, existing ? "replay" : "new")
@@ -35,7 +38,8 @@ class Attempts implements SubmissionAttemptStore {
     const now = new Date()
     const attempt: SubmissionAttempt = { id: "attempt-a", userId: attemptIdentity.userId, jobId: attemptIdentity.jobId, receiptId: attemptIdentity.approvalId, constraintHash: attemptIdentity.constraintHash, artifactHash: authorization.artifactHash, state: "reserved", responseRef: null, errorCode: null, createdAt: now, updatedAt: now }
     this.rows.set(attemptIdentity.approvalId, attempt)
-    return { kind: "reserved" as const, attempt, artifactHash: authorization.artifactHash }
+    return { kind: "reserved" as const, attempt, artifactHash: authorization.artifactHash,
+      ...(reviewed?.reviewedSubmissionReady && this.reviewedCoverLetterForClaim ? { reviewedCoverLetter: this.reviewedCoverLetterForClaim } : {}) }
   }
   async isCurrent() { if (this.superseded) this.audit.push("pre_submit"); return !this.superseded }
   async markSubmitted(_identity: ApplicationSubmitIdentity, responseRef: string) {
@@ -57,7 +61,7 @@ function context(overrides: Record<string, unknown> = {}) {
   return { scope: { userId }, sessionId: identity.sessionId, turnId: identity.fillTurnId, stepId: "application.submit", taskId: identity.applicationTaskId, signal: new AbortController().signal, capabilities: ["submission"], reportProgress: vi.fn(), ...overrides }
 }
 function input(overrides: Record<string, unknown> = {}) { return { applicationTargetId: jobId, receiptId: identity.approvalId, constraintHash, ...overrides } }
-function harness(options: { resourceHash?: string; approvalError?: string; target?: ApplicationTarget | null } = {}) {
+function harness(options: { resourceHash?: string; approvalError?: string; target?: ApplicationTarget | null; reviewedProvider?: boolean; reviewedCoverLetter?: string } = {}) {
   const artifacts = new InMemoryArtifactToolStore()
   const base = artifacts.registerBase({ id: "artifact-a", type: "resume", jobId, userId, content: "verified resume" })
   const attempts = new Attempts()
@@ -72,10 +76,13 @@ function harness(options: { resourceHash?: string; approvalError?: string; targe
     }),
   }
   const submit = vi.fn(async (_input: { beforeSubmit: (intent?: SubmissionRequestIntent) => Promise<boolean> }) => ({ confirmationId: "confirmation-1", postSubmitUrl: "https://jobs.example/confirmation" }))
+  const submitReviewed = vi.fn(async (_input: { reviewedCoverLetter: string }) => ({ confirmationId: "reviewed-confirmation", postSubmitUrl: "https://jobs.example/reviewed-confirmation" }))
+  attempts.reviewedCoverLetterForClaim = options.reviewedCoverLetter ?? null
   const tool = createApplicationSubmitTool({
     identity, targets: { findTarget: vi.fn(async () => options.target === undefined ? target() : options.target) }, attempts, approvals, artifacts, submit,
+    ...(options.reviewedProvider ? { submitReviewed } : {}),
   })
-  return { tool, attempts, approvals, artifacts, submit, base }
+  return { tool, attempts, approvals, artifacts, submit, submitReviewed, base }
 }
 
 describe("application.submit typed tool", () => {
@@ -106,6 +113,26 @@ describe("application.submit typed tool", () => {
     await expect(tested.tool.execute(context(), input())).resolves.toMatchObject({ status: "replayed", confirmationId: "confirmation-1" })
     expect(tested.submit).toHaveBeenCalledOnce()
     expect(tested.approvals.inspectSubmissionInTransaction).toHaveBeenCalledOnce()
+  })
+
+  it("routes transient reviewed text only through an explicitly supplied protected provider", async () => {
+    const privateDraft = "Exact approved reviewed letter."
+    const tested = harness({ reviewedProvider: true, reviewedCoverLetter: privateDraft })
+    const result = await tested.tool.execute(context(), input())
+    expect(result).toMatchObject({ status: "submitted", confirmationId: "reviewed-confirmation" })
+    expect(tested.attempts.reviewedOptions).toEqual([{ reviewedSubmissionReady: true }])
+    expect(tested.submitReviewed).toHaveBeenCalledWith(expect.objectContaining({ reviewedCoverLetter: privateDraft }))
+    expect(tested.submit).not.toHaveBeenCalled()
+    expect(JSON.stringify(tested.attempts.rows.get(identity.approvalId))).not.toContain(privateDraft)
+    expect(JSON.stringify(result)).not.toContain(privateDraft)
+  })
+
+  it("does not call either provider when an exact reviewed replay returns only its durable attempt", async () => {
+    const tested = harness({ reviewedProvider: true, reviewedCoverLetter: "Exact approved reviewed letter." })
+    await tested.tool.execute(context(), input())
+    await expect(tested.tool.execute(context(), input())).resolves.toMatchObject({ status: "replayed", confirmationId: "reviewed-confirmation" })
+    expect(tested.submitReviewed).toHaveBeenCalledOnce()
+    expect(tested.submit).not.toHaveBeenCalled()
   })
 
   it("rejects mismatched runtime or queue identity before reading the target or consuming approval", async () => {

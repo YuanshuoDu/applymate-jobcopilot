@@ -1,7 +1,7 @@
 import { db } from "@/lib/db";
 import { Prisma } from "@prisma/client";
-import { hashApprovalNonce, hashApprovalScope, type ApprovalScope } from "@jobcopilot/agent-protocol";
 import { hashAgentReceiptValue, matchesApplyTaskSubmitPayload, type ApplyTaskSubmitPayload } from "@jobcopilot/shared";
+import { lockAndReadReviewedSubmitMaterial, readCommittedSubmitReplayMode, replayReceiptScopeMatches } from "@/lib/agent/approval/reviewed-submit-material";
 import { createSubmitIntent, enqueueApplyTask, isReplayableSubmitState, resolveExistingSubmitIntent } from "@/lib/apply-queue-client";
 import { AgentCommandService } from '@/lib/agent/control-plane/commands/agent-command-service'
 import { requireLegacyPolicy } from '@/lib/agent/policy/legacy'
@@ -117,30 +117,21 @@ export async function queueAutonomousApplication(input: {
   };
   const snapshotMaterialHash = await hashAgentReceiptValue("material", material);
   const snapshotAnswersHash = await hashAgentReceiptValue("answers", taskSnapshot?.confirmedAnswers ?? null);
-  let replayReceiptValid = !input.replayOnly;
-  if (input.replayOnly && approval && input.receiptNonce && approval.nonceHash && approval.resourceHash && approval.materialHash && approval.answersHash && approval.expiresAt && approval.sessionId && approval.turnId && approval.toolCallId && approval.jobId) {
-    const scope: ApprovalScope = {
-      userId: input.userId, sessionId: approval.sessionId, turnId: approval.turnId, jobId: approval.jobId,
-      toolCallId: approval.toolCallId, action: "submit_application", resourceHash: approval.resourceHash,
-      materialHash: approval.materialHash, answersHash: approval.answersHash, revision: approval.revision,
-      nonceHash: approval.nonceHash, expiresAt: approval.expiresAt.toISOString(),
-    };
-    replayReceiptValid = approval.nonceHash === await hashApprovalNonce(input.receiptNonce) &&
-      approval.scopeHash === await hashApprovalScope(scope);
-  }
+  const replayReceiptValid = !input.replayOnly || Boolean(approval && input.receiptNonce &&
+    await replayReceiptScopeMatches(approval, { userId: input.userId, receiptNonce: input.receiptNonce }));
   if (!approval || !taskSnapshot?.sessionId || !taskSnapshot.fillTurnId ||
     (input.sessionId && input.sessionId !== taskSnapshot.sessionId) || approval.sessionId !== taskSnapshot.sessionId ||
     approval.taskId !== input.applicationTaskId || approval.turnId !== taskSnapshot.fillTurnId ||
     payload.applicationTaskId !== input.applicationTaskId || payload.jobId !== input.jobId ||
     payload.resumeId !== material.resumeId || payload.coverLetterId !== material.coverLetterId ||
     ("confirmedAnswers" in payload && JSON.stringify(payload.confirmedAnswers ?? null) !== JSON.stringify(taskSnapshot?.confirmedAnswers ?? null)) ||
-    approval.materialHash !== snapshotMaterialHash || approval.answersHash !== snapshotAnswersHash ||
+    approval.answersHash !== snapshotAnswersHash ||
     !approval.toolCallId || approval.jobId !== input.jobId || !approval.expiresAt ||
     !approval.scopeHash || !input.receiptNonce || !replayReceiptValid) {
     throw new AutoApplyError("A current, explicit approval is required before this application can be submitted.");
   }
   const receiptSessionId = taskSnapshot.sessionId;
-  const fillTurnId = taskSnapshot.fillTurnId;
+  const fillTurnId = taskSnapshot.fillTurnId, receiptExpiresAt = approval.expiresAt;
 
   const submitIdentity = { applicationTaskId: input.applicationTaskId, jobId: input.jobId, userId: input.userId,
     personaId: "server-side", resumePath: "", operation: "submit" as const, sessionId: receiptSessionId,
@@ -175,7 +166,11 @@ export async function queueAutonomousApplication(input: {
     sessionId: receiptSessionId, fillTurnId, receiptId: approval.id, constraintHash: approval.scopeHash,
   })) throw new AutoApplyError("The submit payload does not match the current approved application attempt.");
 
+  const scope = { userId: input.userId, sessionId: receiptSessionId, applicationTaskId: input.applicationTaskId,
+    jobId: input.jobId, fillTurnId, approvalId: approval.id, receiptNonce: input.receiptNonce };
   const taskId = await db.$transaction(async tx => {
+    const proof = taskSnapshot.workerTaskId === stableWorkerTaskId ? null : await lockAndReadReviewedSubmitMaterial(tx, scope)
+      .catch(() => { throw new AutoApplyError("Application submission is temporarily unavailable."); });
     const taskWhere = { id: input.applicationTaskId, userId: input.userId, jobId: input.jobId, sessionId: receiptSessionId, fillTurnId };
     const current = await tx.applicationTask.findFirst({
       where: taskWhere,
@@ -186,10 +181,18 @@ export async function queueAutonomousApplication(input: {
       JSON.stringify(current.confirmedAnswers ?? null) !== JSON.stringify(taskSnapshot.confirmedAnswers ?? null)) return false;
     if (current.workerTaskId === intent.payload.workerTaskId) {
       if (!isReplayableSubmitState(current.status, current.checkpoint)) return false;
+      if (!await replayReceiptScopeMatches(approval, { userId: input.userId, receiptNonce: scope.receiptNonce })) return false;
+      const replayMode = await readCommittedSubmitReplayMode(tx, scope)
+        .catch(() => { throw new AutoApplyError("Application submission is temporarily unavailable."); });
+      if (replayMode === "unavailable" || (replayMode === "legacy" && approval.materialHash !== snapshotMaterialHash)) return false;
       return resolveExistingSubmitIntent(tx, intent);
     }
     if (input.replayOnly && approval.status !== "approved") return false;
     if (current.status !== "waiting_for_authorization" || current.checkpoint !== "form_filled" || !current.resumeId || current.question !== null) return false;
+    if (receiptExpiresAt <= new Date()) throw new AutoApplyError("The approval expired before its submit intent was committed.");
+    if (proof?.mode === "legacy" && proof.materialHash !== snapshotMaterialHash) throw new AutoApplyError("A current, explicit approval is required before this application can be submitted.");
+    if (!proof || proof.mode === "unavailable" || proof.scopeHash !== approval.scopeHash || proof.resourceHash !== approval.resourceHash
+      || proof.materialHash !== approval.materialHash || proof.answersHash !== snapshotAnswersHash) throw new AutoApplyError("The approved submission receipt changed or its material proof is unavailable.");
 
     const resume = await tx.resume.findFirst({
       where: { id: current.resumeId, userId: input.userId, OR: [{ targetJobId: input.jobId }, { isDefault: true }] }, select: { id: true },
@@ -223,8 +226,8 @@ export async function queueAutonomousApplication(input: {
         AND "jobId" = ${input.jobId} AND "toolCallId" = ${approval.toolCallId}
         AND "type" = 'submit_application' AND "status" = 'approved' AND "scopeHash" = ${approval.scopeHash}
         AND "nonceHash" = ${approval.nonceHash} AND "resourceHash" = ${approval.resourceHash}
-        AND "materialHash" = ${snapshotMaterialHash} AND "answersHash" = ${snapshotAnswersHash}
-        AND "revision" = ${approval.revision} AND "expiresAt" = ${approval.expiresAt} AND "expiresAt" > CURRENT_TIMESTAMP
+        AND "materialHash" = ${approval.materialHash} AND "answersHash" = ${snapshotAnswersHash}
+        AND "revision" = ${approval.revision} AND "expiresAt" = ${approval.expiresAt} AND "expiresAt" > clock_timestamp()
         AND "payload" = ${JSON.stringify(approval.payload)}::jsonb
       FOR UPDATE
     `);

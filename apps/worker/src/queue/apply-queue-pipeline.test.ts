@@ -3,7 +3,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => {
   const agentRun = vi.fn().mockResolvedValue({ status: "submitted", durationMs: 11 });
   const outcomeTransaction = { nextId: 1000, currentId: null as string | null };
-  const outcomeQuery = vi.fn(async (sql: string) => {
+  const reviewedSourceEvidence = {
+    turnInput: { goal: "Fill the server-bound application form for user review. Never submit it.",
+      content: [{ type: "text", text: "Fill the server-bound application form for user review. Never submit it." }], clientMessageId: "fill-request-1" } as unknown,
+    browserStartEvents: [] as Array<{ actor: string; data: unknown; createdAt: Date | string }>,
+    artifacts: [] as Array<{ content: unknown }>,
+  };
+  const outcomeQuery = vi.fn(async (sql: string, values?: readonly unknown[]) => {
     if (sql === "BEGIN") {
       outcomeTransaction.currentId = String(outcomeTransaction.nextId++);
       return { rows: [], rowCount: 1 };
@@ -17,6 +23,25 @@ const mocks = vi.hoisted(() => {
     }
     if (sql.includes('SELECT "sessionId" FROM application_tasks')) return { rows: [{ sessionId: "session-1" }], rowCount: 1 };
     if (sql.includes('FROM agent_sessions')) return { rows: [{ id: "session-1" }], rowCount: 1 };
+    if (sql.startsWith('SELECT "input" FROM "agent_turns"')) {
+      expect(sql).toBe('SELECT "input" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3');
+      expect(values).toEqual(["agent-turn-1", "agent-session-1", "user-1"]);
+      return { rows: [{ input: reviewedSourceEvidence.turnInput }], rowCount: 1 };
+    }
+    if (sql.startsWith('SELECT "actor", "data", "createdAt" FROM "application_task_events"')) {
+      expect(sql).toContain('WHERE "taskId" = $1');
+      expect(sql).toContain('"type" = \'reviewed_application_fill_browser_started\'');
+      expect(sql).toContain('"data"->>\'fillTurnId\' = $2');
+      expect(sql).toContain('OR jsonb_typeof("data"->\'fillTurnId\') IS DISTINCT FROM \'string\'');
+      expect(sql).toContain("LIMIT 2");
+      expect(values).toEqual(["application-task-1", "agent-turn-1"]);
+      return { rows: reviewedSourceEvidence.browserStartEvents, rowCount: reviewedSourceEvidence.browserStartEvents.length };
+    }
+    if (sql.startsWith('SELECT "content" FROM "agent_artifact"')) {
+      expect(sql).toContain('WHERE "id" = $1 AND "userId" = $2 AND "jobId" = $3');
+      expect(values).toEqual(["application:application-task-1", "user-1", "job-1"]);
+      return { rows: reviewedSourceEvidence.artifacts, rowCount: reviewedSourceEvidence.artifacts.length };
+    }
     if (sql.includes('FROM agent_turns')) return { rows: [{ id: "turn-1" }], rowCount: 1 };
     if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ id: "filler-1" }], rowCount: 1 };
     if (sql.includes('SELECT "sessionId", "fillTurnId", "fillTurnSessionId", "fillTurnUserId"')) {
@@ -60,6 +85,7 @@ const mocks = vi.hoisted(() => {
     query: vi.fn().mockResolvedValue({ rowCount: 1 }),
     outcomeQuery,
     outcomeTransaction,
+    reviewedSourceEvidence,
     outcomeClient,
     loadTaskContext: vi.fn(),
     detectCaptcha: vi.fn().mockResolvedValue(false),
@@ -258,6 +284,13 @@ describe("apply-queue Phase 5 pipeline", () => {
     mocks.outcomeTransaction.nextId = 1000;
     mocks.outcomeTransaction.currentId = null;
     mocks.outcomeQuery.mockClear();
+    mocks.reviewedSourceEvidence.turnInput = {
+      goal: "Fill the server-bound application form for user review. Never submit it.",
+      content: [{ type: "text", text: "Fill the server-bound application form for user review. Never submit it." }],
+      clientMessageId: "fill-request-1",
+    };
+    mocks.reviewedSourceEvidence.browserStartEvents = [];
+    mocks.reviewedSourceEvidence.artifacts = [];
     mocks.outcomeClient.release.mockClear();
     mocks.workerHandler = undefined;
     mocks.workerEvents = {};
@@ -330,6 +363,16 @@ describe("apply-queue Phase 5 pipeline", () => {
     await expect(runApplyJob()).resolves.toBeUndefined();
 
     expect(mocks.checkBudget).toHaveBeenCalledWith("user-1");
+    expect(mocks.outcomeQuery).toHaveBeenCalledWith(
+      'SELECT "input" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3',
+      ["agent-turn-1", "agent-session-1", "user-1"],
+    );
+    expect(mocks.outcomeQuery).toHaveBeenCalledWith(
+      expect.stringContaining('FROM "application_task_events"'), ["application-task-1", "agent-turn-1"],
+    );
+    expect(mocks.outcomeQuery).toHaveBeenCalledWith(
+      expect.stringContaining('FROM "agent_artifact"'), ["application:application-task-1", "user-1", "job-1"],
+    );
     expect(mocks.findFormPattern).toHaveBeenCalledWith("user-1", "jobs.example", "apply/start/");
     expect(mocks.shouldUsePattern).toHaveBeenCalledWith(formPattern);
     expect(mocks.replayPattern).toHaveBeenCalledWith(
@@ -361,6 +404,68 @@ describe("apply-queue Phase 5 pipeline", () => {
     );
     expect(mocks.withCloakContext).toHaveBeenCalledOnce();
   }, 15_000);
+
+  it("threads a current reviewed source only from the exact owner-scoped Turn input", async () => {
+    mocks.reviewedSourceEvidence.turnInput = { reviewedApplicationMaterialSource: {
+      schemaVersion: "agent-harness.v2.selected-job-reviewed-fill-source.v1", sourceTurnId: "source-turn-1",
+    } };
+
+    await expect(runApplyJob()).resolves.toBeUndefined();
+
+    expect(mocks.loadTaskContext).toHaveBeenCalledWith(
+      expect.anything(), "user-1", "job-1", payload.applyUrl, "application-task-1",
+      expect.objectContaining({ applicationTaskId: "application-task-1", sessionId: "agent-session-1", fillTurnId: "agent-turn-1" }),
+    );
+    expect(mocks.outcomeQuery.mock.calls.some(([sql]) => sql.startsWith('SELECT "actor", "data", "createdAt" FROM "application_task_events"'))).toBe(false);
+    expect(mocks.outcomeQuery.mock.calls.some(([sql]) => sql.startsWith('SELECT "content" FROM "agent_artifact"'))).toBe(false);
+    expect(mocks.claimUnattendedSubmission).toHaveBeenCalledOnce();
+    expect(mocks.withCloakContext).toHaveBeenCalledOnce();
+  }, 15_000);
+
+  it("rejects an invalid reviewed source marker before task loading or submit claim", async () => {
+    mocks.reviewedSourceEvidence.turnInput = { reviewedApplicationMaterialSource: {
+      schemaVersion: "agent-harness.v2.unknown-reviewed-fill-source.v1", sourceTurnId: "source-turn-1",
+    } };
+
+    await expect(runApplyJob()).rejects.toThrow("Reviewed application context selector is unavailable.");
+
+    expect(mocks.outcomeQuery).toHaveBeenCalledWith(
+      'SELECT "input" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3',
+      ["agent-turn-1", "agent-session-1", "user-1"],
+    );
+    expect(mocks.loadTaskContext).not.toHaveBeenCalled();
+    expect(mocks.claimUnattendedSubmission).not.toHaveBeenCalled();
+    expect(mocks.withCloakContext).not.toHaveBeenCalled();
+    expect(mocks.fakePage.goto).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when the owner-scoped legacy Turn input is absent but a reviewed start event exists", async () => {
+    mocks.reviewedSourceEvidence.browserStartEvents = [{ actor: "worker", data: { fillTurnId: "agent-turn-1" }, createdAt: new Date() }];
+
+    await expect(runApplyJob()).rejects.toThrow("Reviewed application context selector is unavailable.");
+
+    expect(mocks.outcomeQuery).toHaveBeenCalledWith(
+      expect.stringContaining('FROM "application_task_events"'), ["application-task-1", "agent-turn-1"],
+    );
+    expect(mocks.outcomeQuery.mock.calls.some(([sql]) => sql.startsWith('SELECT "content" FROM "agent_artifact"'))).toBe(false);
+    expect(mocks.claimUnattendedSubmission).not.toHaveBeenCalled();
+    expect(mocks.withCloakContext).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when the owner-scoped legacy Turn input is absent but a reviewed manifest exists", async () => {
+    mocks.reviewedSourceEvidence.artifacts = [{ content: { schemaVersion: "agent-harness.application-submission.v2" } }];
+
+    await expect(runApplyJob()).rejects.toThrow("Reviewed application context selector is unavailable.");
+
+    expect(mocks.outcomeQuery).toHaveBeenCalledWith(
+      expect.stringContaining('FROM "application_task_events"'), ["application-task-1", "agent-turn-1"],
+    );
+    expect(mocks.outcomeQuery).toHaveBeenCalledWith(
+      expect.stringContaining('FROM "agent_artifact"'), ["application:application-task-1", "user-1", "job-1"],
+    );
+    expect(mocks.claimUnattendedSubmission).not.toHaveBeenCalled();
+    expect(mocks.withCloakContext).not.toHaveBeenCalled();
+  });
 
   it("lets only one concurrent delivery reach browser setup before the submit-start marker", async () => {
     let claimCount = 0;

@@ -117,6 +117,23 @@ describe("agent turns query API", () => {
     expect(mocks.inputCount).toHaveBeenCalledWith({ where: { sessionId: "session_1", userId: "user_1", status: "accepted", delivery: "follow_up" } })
   })
 
+  it("exposes the eligibility bit only through the owned Turn list", async () => {
+    const source = { ...turn("source_turn", 1), executionMode: "canonical_task_graph", input: {
+      clientMessageId: "message_1", goal: "Prepare", content: [{ type: "text", text: "PRIVATE_SOURCE" }], selectedJobPreparation: { jobId: "job_1" },
+    } }
+    mocks.turnFindMany.mockResolvedValueOnce([source])
+    const response = await GET(request() as never, params)
+    const body = await response.json()
+    expect(body.turns).toEqual([expect.objectContaining({ id: "source_turn", reviewedApplicationSource: true })])
+    expect(JSON.stringify(body)).not.toContain("PRIVATE_SOURCE")
+    expect(mocks.sessionFindFirst).toHaveBeenCalledWith({ where: { id: "session_1", userId: "user_1" }, select: { id: true } })
+    expect(mocks.turnFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: { sessionId: "session_1", userId: "user_1" } }))
+    mocks.sessionFindFirst.mockResolvedValueOnce(null)
+    mocks.turnFindMany.mockClear()
+    expect((await GET(request() as never, params)).status).toBe(404)
+    expect(mocks.turnFindMany).not.toHaveBeenCalled()
+  })
+
   it("reprojects both exact recovery reasons on a fresh GET using one bounded Root query per page", async () => {
     const changed = failureRoot("changed")
     const unconfirmed = failureRoot("unconfirmed", "usage_model_settings_unconfirmed")

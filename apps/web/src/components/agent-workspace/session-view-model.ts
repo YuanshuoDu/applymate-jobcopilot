@@ -223,3 +223,11 @@ export function approvalResponseIds(events: AgentTranscriptEvent[]): Set<string>
   }
   return ids
 }
+
+/** Advisory delivery can only describe the exact still-waiting application. */
+export function reviewedFillDeliveryStatus(task: { id: string; status: string; checkpoint: string | null }, rows: unknown): 'pending' | 'unavailable' | null {
+  if (task.status !== 'waiting_for_user' || task.checkpoint !== 'materials_ready' || !Array.isArray(rows)) return null
+  const matches = rows.filter((row: unknown) => row !== null && typeof row === 'object' && !Array.isArray(row) && (row as { id?: unknown }).id === task.id)
+  const status = matches.length === 1 ? (matches[0] as { reviewedFillDelivery?: unknown }).reviewedFillDelivery : null
+  return status === 'pending' || status === 'unavailable' ? status : null
+}

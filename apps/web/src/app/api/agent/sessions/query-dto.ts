@@ -8,7 +8,7 @@ import { publicToolCallIdOrNull, publicToolItemId } from "@/lib/agent/session/pu
 
 import { toIso, type CursorRow } from "./query-helpers"
 import { projectTaskEvidencePreview } from "./task-evidence-preview"
-import { parseSelectedJobBatchTurnIdentity, projectSelectedJobId } from "@/lib/agent/session/selected-job-batch-turn-identity"
+import { parseSelectedJobBatchTurnIdentity, projectSelectedJobId, isReviewedApplicationSourceInput } from "@/lib/agent/session/selected-job-batch-turn-identity"
 
 const SENSITIVE_KEY = /(api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|cookie|password|secret|private[_-]?key|credential|token|answer|(?:full[_-]?)?resume(?:[_-]?(text|content|data))?|cv(?:[_-]?(text|content|data))?|raw[_-]?(content|text))/i
 function redactString(value: string): string { return redactFinalAnswerText(value) }
@@ -158,6 +158,8 @@ export function turnDto(row: TurnQueryRow) {
     source: row.source,
     goal: typeof input.goal === "string" ? redactString(input.goal) : "Process agent task",
     ...(selectedJobId ? { selectedJobId } : {}), ...(selectedJobBatchPreparation ? { selectedJobBatchPreparation } : {}),
+    ...(row.source === "user" && row.status === "completed" && row.executionMode === "canonical_task_graph"
+      && isReviewedApplicationSourceInput(row.input) ? { reviewedApplicationSource: true as const } : {}),
     status: row.status,
     revision: row.revision,
     activeStepId: row.steps[0]?.id ?? null,

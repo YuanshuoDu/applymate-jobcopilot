@@ -26,6 +26,21 @@ export function applicationTaskStatusLabel(status: string, checkpoint: string | 
   return [status === 'submitted' ? null : status, checkpoint === 'submission_verified' ? null : checkpoint].filter(Boolean).join(' · ')
 }
 
+/** Reviewed delivery and submitted evidence are independent observations of this task. */
+export function SessionApplicationTaskEvidence({ task, reviewedStatus, metaStyle }: {
+  task: { status: string; checkpoint: string | null; submissionEvidence?: unknown; accountingStatus?: unknown }
+  reviewedStatus: 'pending' | 'unavailable' | null
+  metaStyle: React.CSSProperties
+}) {
+  const displayStatus = applicationTaskStatusLabel(task.status, task.checkpoint)
+  return <>
+    {displayStatus && <div style={metaStyle}>{displayStatus}</div>}
+    {reviewedStatus && <div style={metaStyle}>{reviewedStatus === 'pending' ? 'Approved. Waiting to start form fill.' : 'Reviewed form fill is unavailable.'}</div>}
+    <SessionApplicationSubmissionEvidence value={task.submissionEvidence} accountingStatus={task.accountingStatus}
+      submissionClaim={task.status === 'submitted' || task.checkpoint === 'submission_verified'} />
+  </>
+}
+
 export function SessionApplicationSubmissionEvidence({ value, accountingStatus, submissionClaim = false }: { value: unknown; accountingStatus?: unknown; submissionClaim?: boolean }) {
   const { lang } = useI18n()
   const parsed = parseSessionSubmissionEvidence(value)
