@@ -630,6 +630,50 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: pnpm turbo build --filter=@jobcopilot/worker
+      - name: Verify orphan model effect authority on disposable PostgreSQL
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+          RESULT_PATH: ${{ runner.temp }}/orphan-model-effect-authority-vitest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          readonly EXPECTED_PG_URL=postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          trap 'rm -f -- "$RESULT_PATH" > /dev/null 2>&1' EXIT
+          if ! rm -f -- "$RESULT_PATH" > /dev/null 2>&1; then
+            echo 'orphan_model_effect_authority_report_failed' >&2
+            exit 1
+          fi
+          if [[ "$CI" != true || "$DATABASE_URL" != "$EXPECTED_PG_URL" || "$AGENT_RUNTIME_PG_TEST_URL" != "$EXPECTED_PG_URL" || "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" != true || "$AGENT_RUNTIME_PG_TEST_REQUIRED" != true ]]; then
+            echo 'orphan_model_effect_authority_guard_failed' >&2
+            exit 1
+          fi
+          if ! pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/turns/turn-orphan-model-effect-authority.pg.integration.test.ts \
+            --reporter=json --outputFile.json="$RESULT_PATH" > /dev/null 2>&1; then
+            echo 'orphan_model_effect_authority_tests_failed' >&2
+            exit 1
+          fi
+          node - "$RESULT_PATH" <<'NODE'
+          try {
+            const { readFileSync } = require("node:fs")
+            const path = require("node:path")
+            const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+            const suites = report.testResults
+            const expected = path.resolve(process.env.GITHUB_WORKSPACE, "apps/worker/src/runtime/turns/turn-orphan-model-effect-authority.pg.integration.test.ts")
+            if (report.success !== true || report.numTotalTests !== 17 || report.numPassedTests !== 17
+              || report.numFailedTests !== 0 || report.numPendingTests !== 0 || !Array.isArray(suites) || suites.length !== 1
+              || suites[0].name !== expected || suites[0].status !== "passed" || !Array.isArray(suites[0].assertionResults)
+              || suites[0].assertionResults.length !== 17 || suites[0].assertionResults.some(test => test.status !== "passed")) throw new Error()
+            console.log("orphan_model_effect_authority_passed_17")
+          } catch {
+            console.error("orphan_model_effect_authority_report_failed")
+            process.exitCode = 1
+          }
+          NODE
       - name: Verify digest-verified Scout history after a real child Worker restart
         env:
           CI: "true"
