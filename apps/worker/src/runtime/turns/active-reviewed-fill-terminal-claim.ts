@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util"
 import { applicationFillTerminalOnlyReceiptKey } from "@jobcopilot/shared"
 import type { PoolClient } from "pg"
-import { acquireSourceMaterialFence } from "../../db/source-material-fence.js"
+import { acquireRootTaskHistoryChronologyLock, type RootTaskHistoryChronologyLock } from "../context/root-task-history-chronology-witness.js"
 import { applicationFillTerminalOnlyRecoveryKey } from "../wakeup/application-fill-terminal-only-recovery-schema.js"
 import { assertSessionWorkAdmission, isSessionPauseRequestedError } from "../session-gate.js"
 import { readApprovedFillSettledTerminalProof, type ApprovedFillSettledTerminalProof } from "./approved-fill-settled-terminal-proof.js"
@@ -9,74 +9,97 @@ import { rebindActiveReviewedFillReclaimedRoot } from "./active-reviewed-fill-re
 import { readActiveReviewedFillReclaimReceipt, type ActiveReviewedFillReclaimRecord } from "./active-reviewed-fill-reclaim-receipt.js"
 import { activeReviewedFillRecoveryOwner, readActiveReviewedFillDispatchLinkForClaim,
   type ActiveReviewedFillDispatchLink } from "./active-reviewed-fill-dispatch-link.js"
-import { LeaseUnavailable, transaction } from "./lease-transaction.js"
+import { LeaseUnavailable } from "./lease-transaction.js"
 import { parseTurnJobPayload, TURN_MAX_LEASE_MS, type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { TURN_DISPATCH_TOPIC, turnDispatchKey, turnJobId } from "./recovery-scanner-common.js"
+import { withTurnTerminalTransaction } from "./turn-engine-terminal-transaction.js"
+import type { AtomicTurnCompletionResult } from "./turn-engine-types.js"
 
 type Row = Record<string, unknown>
 type SettledInput = Parameters<typeof readApprovedFillSettledTerminalProof>[1]
-type Claim = Readonly<{ lease: TurnLease; proof: ApprovedFillSettledTerminalProof }>
-const claims = new WeakMap<TurnLease, Claim>()
+const proofBrand: unique symbol = Symbol("ActiveReviewedFillTerminalTransactionProof")
+export type ActiveReviewedFillTerminalTransactionProof = Readonly<{ [proofBrand]: true }>
+type ScopedProof = Readonly<{ lease: TurnLease; proof: ApprovedFillSettledTerminalProof; reclaim: ActiveReviewedFillReclaimRecord; link: ActiveReviewedFillDispatchLink }>
+type ProofCapability = { client: PoolClient; chronologyLock: RootTaskHistoryChronologyLock; scoped: ScopedProof; inspected: boolean }
+const proofCapabilities = new WeakMap<object, ProofCapability>()
 const MAX_INT = 2_147_483_647
 
-/** The exact lease object is the process-local receipt for completion-only admission. */
-export function getActiveReviewedFillTerminalClaim(lease: TurnLease): ApprovedFillSettledTerminalProof | undefined {
-  return claims.get(lease)?.proof
+/** Reveals this claim only inside the same canonical terminal client and chronology XID. */
+export function inspectActiveReviewedFillTerminalTransactionProof(
+  capability: unknown, client: PoolClient, chronologyLock: RootTaskHistoryChronologyLock,
+): ScopedProof | undefined {
+  if (!capability || typeof capability !== "object") return undefined
+  const held = proofCapabilities.get(capability)
+  if (!held || held.client !== client || held.chronologyLock !== chronologyLock || chronologyLock.userId !== held.scoped.lease.userId) return undefined
+  held.inspected = true
+  return held.scoped
 }
 
-/** Claims only the linked active reviewed Fill generation; callers must block ordinary fallback. */
-export async function claimActiveReviewedFillTerminalLease(input: Readonly<{
+/** Claims and completes only the linked active reviewed Fill inside one canonical terminal transaction. */
+export async function withActiveReviewedFillTerminalClaim(input: Readonly<{
   pool: LeasePool; payload: TurnJobPayload; jobId: string | undefined; now: Date; leaseMs: number; approvals: SettledInput["approvals"]
-}>): Promise<TurnLease | null> {
+}>, complete: (client: PoolClient, chronologyLock: RootTaskHistoryChronologyLock,
+  capability: ActiveReviewedFillTerminalTransactionProof) => Promise<AtomicTurnCompletionResult>): Promise<AtomicTurnCompletionResult | null> {
   const payload = parseTurnJobPayload(input.payload)
   if (!payload) return null
   const generation = dispatchGeneration(payload.turnId, input.jobId)
   if (generation === undefined || !validDate(input.now) || !validLeaseWindow(input.leaseMs)) return null
-  let claimed: Claim
+  const ownerHint = await readOwnerHint(input.pool, payload)
+  if (!ownerHint) return null
   try {
-    claimed = await transaction(input.pool, null, async client => {
-      const owner = await resolveOwner(client, payload)
-      if (!owner) throw new LeaseUnavailable()
-      await client.query("SELECT set_config('app.user_id',$1,true)", [owner.userId])
-      await acquireSourceMaterialFence(client, [owner.userId])
+    return await withTurnTerminalTransaction(input.pool, ownerHint.userId,
+      { guarded: true, reviewedFillSourceFence: true, requireCommitAcknowledgement: true }, async client => {
+      const chronologyLock = await acquireRootTaskHistoryChronologyLock(client, ownerHint.userId)
       const session = await client.query<Row>(`SELECT "id","userId","status" FROM "agent_sessions"
-        WHERE "id"=$1 AND "userId"=$2 AND "status"='running' FOR UPDATE`, [payload.sessionId, owner.userId])
-      if (session.rows.length !== 1 || session.rows[0]?.id !== payload.sessionId || session.rows[0]?.userId !== owner.userId) throw new LeaseUnavailable()
-      await assertSessionWorkAdmission(client, { userId: owner.userId, sessionId: payload.sessionId, turnId: payload.turnId })
+        WHERE "id"=$1 AND "userId"=$2 AND "status"='running' FOR UPDATE`, [payload.sessionId, ownerHint.userId])
+      if (session.rows.length !== 1 || session.rows[0]?.id !== payload.sessionId || session.rows[0]?.userId !== ownerHint.userId) throw new LeaseUnavailable()
+      await assertSessionWorkAdmission(client, { userId: ownerHint.userId, sessionId: payload.sessionId, turnId: payload.turnId })
       const turns = await client.query<Row>(`SELECT "id","sessionId","userId","rootTaskId","source","executionMode","status",
           "leaseOwnerId","leaseVersion","leaseStartedAt","leaseExpiresAt","revision","completedAt","error"
-        FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 FOR UPDATE`, [payload.turnId, payload.sessionId, owner.userId])
+        FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 FOR UPDATE`, [payload.turnId, payload.sessionId, ownerHint.userId])
       const turn = turns.rows[0]
-      if (turns.rows.length !== 1 || !turn || !queuedTurnMatches(turn, payload, owner, input.now)) throw new LeaseUnavailable()
-      const reclaim = await readActiveReviewedFillReclaimReceipt(client, { userId: owner.userId, sessionId: payload.sessionId, turnId: payload.turnId })
-      if (!reclaim || !validReclaim(reclaim, owner, input.now)) throw new LeaseUnavailable()
+      if (turns.rows.length !== 1 || !turn || !queuedTurnMatches(turn, payload, ownerHint, input.now)) throw new LeaseUnavailable()
+      const reclaim = await readActiveReviewedFillReclaimReceipt(client, { userId: ownerHint.userId, sessionId: payload.sessionId, turnId: payload.turnId })
+      if (!reclaim || !validReclaim(reclaim, ownerHint, input.now)) throw new LeaseUnavailable()
       const link = await readActiveReviewedFillDispatchLinkForClaim(client, reclaim)
       if (!link || !matchesQueue(link, reclaim, payload, input.jobId!, generation)) throw new LeaseUnavailable()
       if (!queuedCoordinatesMatch(turn, link)) throw new LeaseUnavailable()
 
-      const lease = await claimTurn(client, payload, owner.userId, link, input.now, input.leaseMs)
+      const lease = await claimTurn(client, payload, ownerHint.userId, link, input.now, input.leaseMs)
       if (!lease || !await rebindActiveReviewedFillReclaimedRoot(client, reclaim, lease, input.now)) throw new LeaseUnavailable()
       const proof = await readApprovedFillSettledTerminalProof(client, { lease, rootTaskId: reclaim.receipt.rootTaskId,
         applicationTaskId: reclaim.receipt.applicationTaskId, approvalId: reclaim.receipt.approvalId, approvals: input.approvals })
       if (!proof || !matchesSettledProof(proof, reclaim, lease)) throw new LeaseUnavailable()
+      const scoped = Object.freeze({ lease, proof: Object.freeze({ ...proof }), reclaim, link })
+      const token = Object.freeze({ [proofBrand]: true as const })
+      proofCapabilities.set(token, { client, chronologyLock, scoped, inspected: false })
+      let result: AtomicTurnCompletionResult
+      let inspected = false
+      try {
+        result = await complete(client, chronologyLock, token)
+        inspected = proofCapabilities.get(token)?.inspected === true
+      }
+      finally { proofCapabilities.delete(token) }
+      if (!inspected || !isCompletionResult(result)) throw new LeaseUnavailable()
       if (!await acknowledgeDispatch(client, link, payload, generation)) throw new LeaseUnavailable()
-      return Object.freeze({ lease, proof: Object.freeze({ ...proof }) })
+      return result
     })
   } catch (error: unknown) {
     if (error instanceof LeaseUnavailable || isSessionPauseRequestedError(error)) return null
     throw error
   }
-  claims.set(claimed.lease, claimed)
-  return claimed.lease
 }
 
-async function resolveOwner(client: PoolClient, payload: TurnJobPayload): Promise<{ userId: string; rootTaskId: string } | null> {
-  const result = await client.query<Row>(`SELECT session."userId",turn."rootTaskId" FROM "agent_sessions" AS session
+async function readOwnerHint(pool: LeasePool, payload: TurnJobPayload): Promise<{ userId: string; rootTaskId: string } | null> {
+  const client = await pool.connect()
+  try {
+    const result = await client.query<Row>(`SELECT session."id" AS "sessionId",turn."id" AS "turnId",session."userId",turn."rootTaskId" FROM "agent_sessions" AS session
     JOIN "agent_turns" AS turn ON turn."sessionId"=session."id" AND turn."userId"=session."userId"
     WHERE session."id"=$1 AND turn."id"=$2 LIMIT 2`, [payload.sessionId, payload.turnId])
-  const row = result.rows[0]
-  return result.rows.length === 1 && validId(row?.userId) && validId(row?.rootTaskId)
-    ? { userId: row.userId, rootTaskId: row.rootTaskId } : null
+    const row = result.rows[0]
+    return result.rows.length === 1 && row?.sessionId === payload.sessionId && row?.turnId === payload.turnId
+      && validId(row?.userId) && validId(row?.rootTaskId) ? { userId: row.userId, rootTaskId: row.rootTaskId } : null
+  } finally { client.release() }
 }
 
 async function claimTurn(client: PoolClient, payload: TurnJobPayload, userId: string, link: ActiveReviewedFillDispatchLink,
@@ -174,6 +197,12 @@ function matchesSettledProof(proof: ApprovedFillSettledTerminalProof, reclaim: A
     && proof.approvalScopeHash === r.constraintHash && proof.approvalConsumedAt === r.consumedAt
     && proof.submissionAttemptId === r.reservationId && proof.artifactHash === r.artifactHash
     && proof.executionId === r.executionId && proof.startedEventId === r.startEventId
+}
+
+function isCompletionResult(value: unknown): value is AtomicTurnCompletionResult {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const row = value as Record<string, unknown>
+  return row.status === "completed" && validId(row.finalItemId) && Array.isArray(row.events)
 }
 
 function dispatchGeneration(turnId: string, jobId: string | undefined): number | undefined {
