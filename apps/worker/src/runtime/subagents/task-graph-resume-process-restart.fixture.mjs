@@ -2248,6 +2248,7 @@ function startSuccessiveReplanRuntime(ownerId, resume, calls) {
             yield { type: "completed", finishReason: "tool_calls" }; return
           }
           if (berlin && !dublinRetirementIssued) {
+            say("P3_SUCCESSIVE_REPLAN_BERLIN_CONTINUATION_ENTERED")
             const plan = record(latestToolResult(request, calls.berlinPlan))
             const berlinTaskId = acceptedNodeTaskId(request, calls.berlinPlan, successiveBerlinKey) ?? berlin.taskId
             const planCount = await countSuccessiveBerlinPlans(rootTaskId)

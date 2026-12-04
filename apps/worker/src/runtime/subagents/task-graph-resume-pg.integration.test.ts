@@ -19980,6 +19980,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         ["P3_SUCCESSIVE_REPLAN_CHILD_CLAIMED_BEFORE_MODEL ", "dublin_claimed_before_model"],
         ["P3_SUCCESSIVE_REPLAN_CRASH_CUT ", "crash_cut"],
         ["P3_SUCCESSIVE_REPLAN_CONTEXT ", "resume_context"],
+        ["P3_SUCCESSIVE_REPLAN_BERLIN_CONTINUATION_ENTERED", "berlin_plan_continuation_entered"],
         ["P3_SUCCESSIVE_REPLAN_PLAN_ACCEPTED ", "berlin_plan_accepted"],
         ["P3_SUCCESSIVE_REPLAN_BERLIN_REFRESHED ", "berlin_refresh"],
         ["P3_SUCCESSIVE_REPLAN_RECOVERY_TRACE ", "dublin_recovery_trace"],
@@ -20238,14 +20239,16 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const readLatestState = async () => {
         try {
           const query: QueryConfig<unknown[]> & { query_timeout: number } = {
-            text: `SELECT turn."status" AS "turnStatus", root."status" AS "rootStatus", latest."status" AS "stepStatus"
+            text: `SELECT turn."status" AS "turnStatus", root."status" AS "rootStatus",
+                          root."failureReason" AS "rootFailureReason", latest."status" AS "stepStatus",
+                          latest."errorCode" AS "stepErrorCode"
                    FROM "agent_turns" AS turn
                    JOIN "agent_sessions" AS session ON session."id" = turn."sessionId"
                    JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
                      AND root."turnId" = turn."id" AND root."rootTaskId" = root."id"
                      AND root."parentTaskId" IS NULL AND root."role" = 'orchestrator'
                    LEFT JOIN LATERAL (
-                     SELECT step."status" FROM "agent_steps" AS step
+                      SELECT step."status", step."errorCode" FROM "agent_steps" AS step
                      WHERE step."sessionId" = turn."sessionId" AND step."turnId" = turn."id" AND step."taskId" = root."id"
                      ORDER BY step."ordinal" DESC, step."attempt" DESC LIMIT 1
                    ) AS latest ON true
@@ -20256,7 +20259,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             query_timeout: ANALYST_WAIT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
           }
           const rows = await pool!.query<{
-            turnStatus: string; rootStatus: string; stepStatus: string | null
+            turnStatus: string; rootStatus: string; rootFailureReason: string | null
+            stepStatus: string | null; stepErrorCode: string | null
           }>(query)
           if (rows.rows.length === 0) return { cardinality: "missing" }
           if (rows.rows.length !== 1) return { cardinality: "ambiguous" }
@@ -20265,7 +20269,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             cardinality: "unique",
             turnStatus: diagnosticEnum(row.turnStatus, TURN_DIAGNOSTIC_STATUSES) ?? "other",
             rootStatus: diagnosticEnum(row.rootStatus, TASK_DIAGNOSTIC_STATUSES) ?? "other",
+            rootFailureCode: row.rootFailureReason === null ? "none" : diagnosticRootFailureCode(row.rootFailureReason),
             latestStepStatus: diagnosticEnum(row.stepStatus, STEP_DIAGNOSTIC_STATUSES) ?? "missing",
+            latestStepErrorCode: row.stepErrorCode === null ? "none" : diagnosticErrorCode(row.stepErrorCode) ?? "other",
           }
         } catch { return { cardinality: "unavailable" } }
       }
@@ -20274,6 +20280,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         planCallMarkerObserved: resumeWorker?.output.some(line => line === "P3_SUCCESSIVE_REPLAN_PLAN_CALL_EMITTED") ?? false,
         planReceipt,
         latestState,
+        resumeWorkerFailure: startupFailureProjection(resumeWorker!, "after_berlin_plan_before_dublin_interrupt"),
       }
     }
     const readSearchCount = async (taskId: string) => {
