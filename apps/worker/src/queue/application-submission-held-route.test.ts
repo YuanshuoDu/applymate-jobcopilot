@@ -1,4 +1,4 @@
-import type { Request } from "playwright-core"
+import type { Request, Route } from "playwright-core"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
 import type { ApplyJobRunContext } from "./apply-job-runner.js"
@@ -56,13 +56,23 @@ describe("private held reviewed request", () => {
     const f = fixture(); const commit = deferred<{ command: string }>(); const committing = deferred<void>()
     f.hold.query.mockImplementation(async sql => { if (sql === "COMMIT") { committing.resolve(); return commit.promise }; return { command: sql } })
     const work = f.run(); await committing.promise
-    expect(f.prepareHeld).toHaveBeenCalledExactlyOnceWith(f.request, token)
+    expect(f.prepareHeld).toHaveBeenCalledExactlyOnceWith(f.request, token, undefined)
     expect(mocks.record).toHaveBeenNthCalledWith(1, mocks.pool, f.arm, scope, "armed")
     expect(mocks.record).toHaveBeenNthCalledWith(2, mocks.pool, f.grant, scope, "dispatch_granted")
     expect(f.state.submissionRequestStarted).toBe(false); expect(f.outcome()).toBeNull()
     commit.resolve({ command: "COMMIT" }); await work
     expect(f.abort).toHaveBeenCalledOnce(); expect(f.state.submissionRequestStarted).toBe(true)
     expect(f.outcome()).toBe("dispatch_acknowledged")
+  })
+  it("passes the exact intercepted native Route to the held adapter", async () => {
+    const f = fixture(); const route = { request: () => f.request } as unknown as Route
+    await runHeldSubmissionRoute(f.context, f.request, true, f.protection, f.abort, route)
+    expect(f.prepareHeld).toHaveBeenCalledExactlyOnceWith(f.request, token, route)
+  })
+  it("refuses a native Route whose request is not the held request", async () => {
+    const f = fixture(); const route = { request: () => ({}) } as unknown as Route
+    await runHeldSubmissionRoute(f.context, f.request, true, f.protection, f.abort, route)
+    expect(f.prepareHeld).not.toHaveBeenCalled(); expect(f.outcome()).toBe("unavailable")
   })
   it("returns stopped after the post-arm barrier and joins transport close", async () => {
     const barrier = deferred<void>(), armed = deferred<void>(), closing = deferred<"closed">()

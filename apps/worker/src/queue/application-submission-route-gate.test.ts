@@ -16,6 +16,7 @@ vi.mock("../runtime/approval/pg-store.js", () => ({
 vi.mock("./application-submission-held-route.js", async importOriginal => ({
   ...await importOriginal<typeof import("./application-submission-held-route.js")>(), runHeldSubmissionRoute: mocks.heldRun,
 }));
+vi.mock("./application-completed-fill-admission.js", () => ({ renewCompletedFillJobLease: vi.fn().mockResolvedValue(false) }));
 import { createHeldSubmissionRouteProtection } from "./application-submission-held-route.js";
 
 const identity = {
@@ -176,6 +177,7 @@ describe("approved application route scope", () => {
     await handler(duplicate as never);
     expect(duplicate.abort).toHaveBeenCalledWith("aborted");
     expect(mocks.heldRun).toHaveBeenCalledOnce();
+    expect(mocks.heldRun).toHaveBeenCalledWith(attempt.context, attempt.request, true, protection, expect.any(Function), attempt.route);
     expect(attempt.context.state.submissionRouteState.work).not.toBeNull();
     release(); await first;
     expect(attempt.route.abort).toHaveBeenCalledWith("aborted");

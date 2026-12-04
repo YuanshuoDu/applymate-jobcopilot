@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
 import type { ApplyJobRunContext } from "./apply-job-runner.js"
 
-const mocks = vi.hoisted(() => ({ tool: vi.fn(), outcome: vi.fn(), protection: vi.fn(), queued: vi.fn(), post: vi.fn(), claim: vi.fn(), fence: vi.fn(), arm: vi.fn(), grant: vi.fn() }))
+const mocks = vi.hoisted(() => ({ tool: vi.fn(), outcome: vi.fn(), protection: vi.fn(), queued: vi.fn(), post: vi.fn(), claim: vi.fn(), fence: vi.fn(), arm: vi.fn(), grant: vi.fn(), renew: vi.fn() }))
 vi.mock("../db/apply-results.js", () => ({ getPool: () => ({}) }))
 vi.mock("../db/reviewed-application-submit-pre-arm.js", () => ({ inspectQueuedReviewedSubmissionReadiness: mocks.queued, inspectApprovedReviewedSubmissionStart: mocks.post }))
 vi.mock("../db/submission-guard.js", () => ({ claimUnattendedSubmissionWithClient: mocks.claim, withExactSubmissionClientWrite: mocks.fence }))
@@ -15,6 +15,7 @@ vi.mock("../runtime/interrupt/application-submission-held-acknowledgement.js", (
   return { state: ack.status === "started" && ack.attemptToken === transport.attemptToken ? "dispatch_acknowledged" : "uncertain" }
 } }))
 vi.mock("../runtime/tools/application-submit-tool.js", () => ({ createPgApplicationSubmitTool: mocks.tool }))
+vi.mock("./application-completed-fill-admission.js", () => ({ renewCompletedFillJobLease: mocks.renew }))
 vi.mock("./application-submission-held-route.js", () => ({
   createHeldSubmissionRouteProtection: mocks.protection, readHeldSubmissionRouteOutcome: mocks.outcome,
 }))
@@ -73,6 +74,7 @@ beforeEach(() => {
   mocks.queued.mockResolvedValue({ kind: "ready" }); mocks.post.mockResolvedValue({ kind: "approved_reviewed_unreserved" })
   mocks.claim.mockResolvedValue("claimed"); mocks.fence.mockImplementation(async (_client, _scope, _phase, write) => ({ kind: "current", value: await write() }))
   mocks.arm.mockResolvedValue("armed"); mocks.grant.mockResolvedValue("granted")
+  mocks.renew.mockResolvedValue(true)
   mocks.tool.mockImplementation(options => ({ execute: async () => {
     try { await options.submitReviewed({ reviewedCoverLetter: "Approved letter", beforeSubmit: async () => true,
       context: { signal: new AbortController().signal } }); return { status: "submitted" } }
@@ -140,7 +142,7 @@ describe("private completed Fill browser", () => {
     expect(f.page.close).toHaveBeenCalledOnce(); expect(f.state.submissionRouteState.cleanup).toBeNull()
     expect(mocks.tool.mock.calls[0]?.[0].completedFillBinding).toBe(f.options.completedFillBinding)
   })
-  it("routes the claimed reviewed request through the real held-route checks", async () => {
+  it("routes the claimed reviewed request through held-route checks with a stubbed lease", async () => {
     const f = await fixture()
     const held = await vi.importActual<typeof import("./application-submission-held-route.js")>("./application-submission-held-route.js")
     mocks.protection.mockImplementation(held.createHeldSubmissionRouteProtection)

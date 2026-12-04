@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { matchesApplyTaskSubmitPayload } from "@jobcopilot/shared"
-import type { Page, Request } from "playwright-core"
+import type { Page, Request, Route } from "playwright-core"
 import { getPool } from "../db/apply-results.js"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
 import { readCompletedFillSubmitReservationScope, type CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
@@ -18,7 +18,7 @@ import type { ReviewedGreenhouseSubmitFormIntent } from "./reviewed-greenhouse-s
 type HeldHandle = Readonly<{ request: Request; attemptToken: string;
   continue(signal: AbortSignal): Promise<Readonly<{ status: "started"; attemptToken: string }>>; close(): Promise<"closed" | "uncertain"> }>
 type HeldAdapter = Readonly<{
-  prepareHeld(request: Request, token: string): Promise<HeldHandle | null> | HeldHandle | null
+  prepareHeld(request: Request, token: string, route?: Route): Promise<HeldHandle | null> | HeldHandle | null
   observeReceipt(signal: AbortSignal): Promise<unknown>
 }>
 export type CompletedFillBrowserOptions = Readonly<{
@@ -127,8 +127,8 @@ export async function runCompletedFillBrowserStrategy(
           await options.afterArmed?.(signal)
           if (!current()) throw new Error("completed_fill_binding_unavailable")
         },
-        async prepareHeld(request, attemptToken) {
-          const handle = await prepared.prepareHeld(request, attemptToken)
+        async prepareHeld(request, attemptToken, route) {
+          const handle = await prepared.prepareHeld(request, attemptToken, route)
           if (!handle || Reflect.ownKeys(handle).length !== 4
             || Object.getOwnPropertyDescriptor(handle, "request")?.value !== request
             || Object.getOwnPropertyDescriptor(handle, "attemptToken")?.value !== attemptToken) return null

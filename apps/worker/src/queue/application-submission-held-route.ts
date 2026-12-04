@@ -1,4 +1,4 @@
-import type { Request } from "playwright-core"
+import type { Request, Route } from "playwright-core"
 import { matchesApplyTaskSubmitPayload } from "@jobcopilot/shared"
 import { getPool } from "../db/apply-results.js"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
@@ -24,7 +24,7 @@ type HeldRouteOptions = Readonly<{
   attemptToken: string
   formIntent: ReviewedGreenhouseSubmitFormIntent | null
   approvedLetter: string | null
-  prepareHeld(request: Request, attemptToken: string): BoundHeldTransport | null | Promise<BoundHeldTransport | null>
+  prepareHeld(request: Request, attemptToken: string, route?: Route): BoundHeldTransport | null | Promise<BoundHeldTransport | null>
   afterArmed?(signal: AbortSignal): void | Promise<void>
 }>
 type Binding = { readonly options: HeldRouteOptions; claimed: boolean; outcome: HeldRouteOutcome | null }
@@ -59,7 +59,7 @@ export function readHeldSubmissionRouteOutcome(protection: HeldSubmissionRoutePr
 
 export async function runHeldSubmissionRoute(
   context: ApplyJobRunContext, request: Request, isNavigationRequest: boolean,
-  protection: HeldSubmissionRouteProtection, abortRoute: () => Promise<void>,
+  protection: HeldSubmissionRouteProtection, abortRoute: () => Promise<void>, nativeRoute?: Route,
 ): Promise<void> {
   const { state } = context
   const stored = bindings.get(protection)
@@ -109,7 +109,8 @@ export async function runHeldSubmissionRoute(
       )
     } catch { verified = false }
     if (!verified || !isCurrent(scope)) return "unavailable"
-    const transport = exactTransport(await prepareHeld(request, attemptToken), request, attemptToken)
+    if (nativeRoute && nativeRoute.request() !== request) return "unavailable"
+    const transport = exactTransport(await prepareHeld(request, attemptToken, nativeRoute), request, attemptToken)
     flight.transport = transport
     if (!transport || !isCurrent(scope)) return "unavailable"
 

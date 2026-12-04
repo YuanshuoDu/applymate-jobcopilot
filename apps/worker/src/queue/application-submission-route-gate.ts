@@ -127,7 +127,7 @@ export function createApplicationSubmissionRouteHandler(
     if (state.submissionFenceTimer) clearTimeout(state.submissionFenceTimer);
     state.submissionFenceTimer = null;
     const work = protection.kind === "reviewed-held"
-      ? runHeldSubmissionRoute(context, request, isNavigationRequest, protection, () => route.abort("aborted"))
+      ? runHeldSubmissionRoute(context, request, isNavigationRequest, protection, () => route.abort("aborted"), route)
       : (async () => {
       let continuationAttempted = false;
       try {
