@@ -14,6 +14,7 @@ import type { TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment
 import { parseTaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
 import { STEERING_RECONCILIATION_BLOCKER, STEERING_RECONCILIATION_FEEDBACK } from "../subagents/steering-reconciliation-contract.js"
 import { tagTaskGraphRepairRecovery, TASK_GRAPH_RECOVERY_REVISION, SCHEDULED_POST_GATE_PLAN_REQUIRED_RECOVERY } from "./completion-recovery-context.js"
+import { readSteeredScoutReplanHint, STEERED_SCOUT_REPLAN_HINT } from "./steered-scout-replan-hint.js"
 import { isTurnStateRefreshRetryError } from "./turn-execution-question.js"
 
 export const TASK_GRAPH_VERIFICATION_BLOCKER = "task_graph_verification_unverified"
@@ -108,7 +109,9 @@ export async function assertCompletionAllowed(options: CompletionGateOptions, wr
   if (decision.blocker === TASK_GRAPH_VERIFICATION_BLOCKER) {
     const stamped: unknown = Reflect.get(decision, TASK_GRAPH_RECOVERY_REVISION)
     const revision = typeof stamped === "number" && Number.isSafeInteger(stamped) && stamped >= 0 ? stamped : null
-    return { feedback: tagTaskGraphRepairRecovery(feedback, revision),
+    const scoutHint = options.identity.kind === "turn" && options.identity.taskId === options.identity.rootTaskId
+      && !stopForSemanticNoProgress && rawRejection === undefined ? readSteeredScoutReplanHint(Reflect.get(decision, STEERED_SCOUT_REPLAN_HINT)) : undefined
+    return { feedback: tagTaskGraphRepairRecovery(feedback, revision, scoutHint),
       ...(stopForSemanticNoProgress ? { [NATIVE_SEMANTIC_NO_PROGRESS]: true as const } : {}),
       ...(rejection ? { [NATIVE_SEMANTIC_REJECTION]: rejection } : {}),
       ...(denialCheckpoint ? { [TASK_GRAPH_DENIAL_CHECKPOINT]: denialCheckpoint } : {}) }

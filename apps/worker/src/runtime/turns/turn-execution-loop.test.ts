@@ -5,9 +5,11 @@ import { Value } from "@sinclair/typebox/value"
 import type { TenantScope } from "@jobcopilot/agent-protocol"
 import { AgentModelError, type HarnessModelRequest, type ModelAdapter, type ModelStreamEvent } from "@jobcopilot/agent-model"
 import { PolicyEngine } from "../policy/index.js"
+import { createCanonicalPolicy } from "../policy/canonical-policy.js"
 import { StepContextBuilder, type StepContext } from "../context/step-context-builder.js"
 import type { InputClaimStore, InputClaimTransaction, StepCheckpoint, StoredAgentInput } from "../context/input-claim-store.js"
 import { mergeTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
+import { createCanonicalRootCompletionGate } from "../canonical-turn-native-verification-runtime.js"
 import { nativeVerificationFeedbackText } from "../canonical-turn-native-verification.js"
 import { buildCanonicalTurnResumeState } from "../canonical-turn-wait-resume-accounting.js"
 import type { NativeVerificationFeedback } from "../subagents/native-verification-port.js"
@@ -30,8 +32,15 @@ import { ToolExecutionError, type RuntimeToolDefinition, type ToolExecutionConte
 import { createAskUserTool } from "../tools/ask-user.js"
 import { createTaskGraphPlanningTool } from "../tools/planning-executors.js"
 import type { TaskGraphCommandPort, TaskGraphCurrentState, TaskGraphScheduleReceipt } from "../subagents/task-graph-command-port.js"
-import { TASK_GRAPH_VERIFIER_VERSION } from "../subagents/task-graph-pg-verification.js"
-import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
+import { TASK_GRAPH_VERIFIER_VERSION, verifyTaskGraphNodeEvidence } from "../subagents/task-graph-pg-verification.js"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, type TaskGraphVerificationEvidenceProjection } from "../planning/task-graph-verification.js"
+import { appendTaskGraphProposal, deriveReadyTaskGraphNodes, TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
+import * as taskGraphStore from "../subagents/task-graph-pg-state.js"
+import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state.js"
+import { ROLE_RESULT_SCHEMA } from "../subagents/role-results.js"
+import { createPgRootTaskStore } from "../subagents/root-task-store.js"
+import { parseTaskGraphSnapshot, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId, taskGraphSnapshot, taskGraphState,
+  type StoredTaskGraphNode, type TaskGraphSnapshot } from "../subagents/task-graph-snapshot.js"
 import { createUsageAwareModelAdapter } from "./usage-aware-model.js"
 import type { HarnessRequestAdmissionDiagnostic } from "../harness-model-admission.js"
 import type { WorkerUsageAuthorization, WorkerUsageAuthorizationInput, WorkerUsageSettlementInput } from "../../queue/ai-usage-bridge.js"
@@ -46,7 +55,9 @@ import { SCHEDULED_PIPELINE_COMPLETION } from "./turn-execution-types.js"
 import { createScheduledPipelineCandidateStore, parseScheduledPipelineCandidatePayload, SCHEDULED_PIPELINE_CANDIDATE_EVENT, SCHEDULED_PIPELINE_CANDIDATE_SCHEMA } from "../subagents/scheduled-pipeline-candidate-store.js"
 import type { SteeringMarkerContext, SteeringMarkerWrite } from "../context/steering-marker-store.js"
 import type { HydrationScope } from "../context/steering-reconciliation-context.js"
-import { STEERING_RECONCILIATION_BLOCKER, STEERING_RECONCILIATION_FEEDBACK } from "../subagents/steering-reconciliation-contract.js"
+import { STEERING_RECONCILIATION_BLOCKER, STEERING_RECONCILIATION_EVENT_TYPE, STEERING_RECONCILIATION_FEEDBACK,
+  type SteeringReconciliationState } from "../subagents/steering-reconciliation-contract.js"
+import * as reconciliationStore from "../subagents/steering-reconciliation-read.js"
 import { steeringReconciliationRecoveryError } from "./turn-execution-completion-gate.js"
 import { applyCompletionRecovery, FINAL_EVIDENCE_RECOVERY_FEEDBACK, tagTaskGraphRepairRecovery, TASK_GRAPH_RECOVERY_REVISION } from "./completion-recovery-context.js"
 import { TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, type TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
@@ -487,6 +498,61 @@ function attachRootContextBuilder(root: Fixture, claimStore: RootContextClaimSto
       }),
     },
   }
+}
+
+function steeredLoopNode(key: string, role: "scout" | "analyst", dependency?: string) {
+  const check = role === "scout" ? { kind: "candidate_count_gte" as const, minimum: 1 }
+    : { kind: "findings_from_scout_dependency" as const, dependencyNodeKey: dependency! }
+  return {
+    key, templateId: role, goal: role === "scout" ? "Find a relevant job" : "Analyze the verified Scout result",
+    successCriteria: ["Return independently verifiable evidence"], dependsOn: dependency ? [dependency] : [],
+    verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role, criteria: [{ id: "verification", check }] },
+  }
+}
+
+async function verifySteeredLoopChild(snapshot: TaskGraphSnapshot, node: StoredTaskGraphNode, jobId: string,
+  dependencies: ReadonlyMap<string, TaskGraphVerificationEvidenceProjection>) {
+  const taskId = node.taskId, role = node.verification!.role
+  const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId,
+    rootTaskId: "root-1", parentTaskId: "root-1", attemptCount: 1 }
+  const evidence = [{ id: "model-reference", kind: "job", ref: jobId, source: "greenhouse" }]
+  const structuredResult = { schemaVersion: ROLE_RESULT_SCHEMA, role, status: "completed", summary: "PRIVATE_CHILD_OUTPUT", evidence,
+    ...(role === "scout" ? { candidates: [{ jobId, source: "greenhouse", url: null, evidenceIds: ["model-reference"] }] }
+      : { findings: [{ jobId, score: 8, evidenceIds: ["model-reference"] }] }) }
+  const read = { id: jobId, source: "greenhouse" }, toolName = role === "scout" ? "jobs.search" : "jobs.get"
+  const toolCallId = `read-${taskId}`, stepId = `step-${taskId}`, itemId = `call-${taskId}`
+  const common = { sessionId: scope.sessionId, turnId: scope.turnId, taskId, stepId, joinedStepId: stepId,
+    rootTaskId: scope.rootTaskId, turnRootTaskId: scope.rootTaskId, stepStatus: "completed", ordinal: 1, attempt: 1, status: "completed" }
+  const items = [
+    { ...common, id: itemId, type: "tool_call", revision: 2, content: {
+      toolCallId, toolName, toolVersion: "1", status: "completed", errorCode: null, input: role === "scout" ? {} : { jobId },
+    } },
+    { ...common, id: `result-${taskId}`, type: "tool_result", revision: 1, content: {
+      toolCallId, output: role === "scout" ? { jobs: [read] } : { job: read }, errorCode: null,
+    } },
+  ]
+  const event = { itemId, taskId, correlationId: toolCallId }, payload = { taskId, toolCallId, toolName }
+  const events = [
+    { ...event, id: `started-${taskId}`, type: "tool_call.started", sequence: 1, payload },
+    { ...event, id: `completed-${taskId}`, type: "tool_call.completed", sequence: 2,
+      payload: { ...payload, status: "completed", errorCode: null } },
+  ]
+  const task = { ...scope, id: taskId, turnRootTaskId: scope.rootTaskId, status: "running", role,
+    taskType: role === "scout" ? "job_discovery" : "job_analysis", failureReason: null, result: null }
+  const query = vi.fn(async (sql: string) => {
+    if (sql.includes('SELECT task."id"')) return { rows: [task] }
+    if (sql.startsWith('SELECT item."id", item."sessionId"')) return { rows: items }
+    if (sql.startsWith('SELECT event."id", event."itemId"')) return { rows: events }
+    throw new Error("unexpected_steered_loop_child_verification_query")
+  })
+  const exactDependencies = new Map(node.dependsOn.map(key => [key, dependencies.get(key)!]))
+  const result = await verifyTaskGraphNodeEvidence({ query } as unknown as Pick<pg.PoolClient, "query">,
+    { scope, snapshot, node, structuredResult, dependencies: exactDependencies })
+  expect(result.verified, `${node.key} verification returned ${result.report.reasonCode}`).toBe(true)
+  expect(result.report).toMatchObject({ status: "passed", reasonCode: "criteria_met" })
+  if (!result.projection) throw new Error("steered_loop_child_verification_unavailable")
+  return { projection: result.projection, result: { status: "completed",
+    structuredResult: result.structuredResult, taskGraphVerificationReport: result.report } }
 }
 
 function addSteeringInput(root: Fixture, alreadyConsumed = false): void {
@@ -4685,6 +4751,237 @@ describe("owner-agnostic turn execution loop", () => {
     expect(root.requests).toHaveLength(1)
     expect(root.stepStatuses).toEqual(["failed"])
     expect(root.events.some(event => event.type === "turn.failed")).toBe(true)
+  })
+
+  it("reuses the verified Scout after a durable steer and plans only one independently verified Analyst", async () => {
+    const root = fixture(identity("turn", "root-1"))
+    const owner = root.options.identity
+    if (owner.kind !== "turn") throw new Error("steered_loop_requires_root")
+    const scope = { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId, parentTaskId: owner.taskId }
+    const lease = { ...scope, ownerId: owner.ownerId, leaseVersion: owner.leaseVersion,
+      leaseStartedAt: new Date("2026-09-08T02:59:00Z"), leaseExpiresAt: owner.leaseExpiresAt }
+    const original: StoredAgentInput = {
+      id: "ordinary-root-input", ...scope, targetTurnId: scope.turnId, clientMessageId: "ordinary-root-message",
+      delivery: "follow_up", status: "consumed", acceptedSequence: 4n, consumedByStepId: "turn:turn-1:step:0",
+      content: [{ type: "text", text: "Find and assess an engineering role" }],
+      createdAt: lease.leaseStartedAt, consumedAt: lease.leaseStartedAt,
+    }
+    const steer = { ...original, id: "ordinary-steer", clientMessageId: "ordinary-steer-message",
+      delivery: "steer" as const, status: "accepted" as const, acceptedSequence: 5n, consumedByStepId: null, consumedAt: null,
+      content: [{ type: "text" as const, text: lateSteerText }] }
+    const inputStore = new RootContextClaimStore(original)
+    inputStore.addInput(steer)
+    const templateMap = {
+      scout: { role: "scout", taskType: "job_discovery", allowedActions: ["jobs.search"] },
+      analyst: { role: "analyst", taskType: "job_analysis", allowedActions: ["jobs.get"] },
+    } as const
+    const tasks = new Map<string, GraphTaskRow>(), taskIds = new Map<string, string>()
+    const sources = new Map<string, { inputThroughSequence: bigint }>()
+    const projections = new Map<string, TaskGraphVerificationEvidenceProjection>()
+    const childId = (ordinal: number) => `subagent-00000000-0000-4000-8000-${String(ordinal).padStart(12, "0")}`
+    const oldScout = steeredLoopNode("old-scout", "scout"), oldAnalyst = steeredLoopNode("old-analyst", "analyst", oldScout.key)
+    let graph = parseTaskGraphSnapshot({ schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION,
+      nodes: [oldScout, oldAnalyst].map((node, index) => ({ ...node, depth: index + 1,
+        taskId: childId(index + 1), verificationDisposition: "typed" })) })
+    let revision = 4, steerRevision: SteeringReconciliationState["latestUserRevision"]
+    const planned: string[] = [], executed: string[] = [], verified: string[] = []
+    for (const node of graph.nodes) {
+      const proof = await verifySteeredLoopChild(graph, node, "job-before-steer", projections)
+      const template = templateMap[node.templateId as keyof typeof templateMap]
+      tasks.set(node.taskId, { id: node.taskId, role: template.role, taskType: template.taskType,
+        status: "completed", failureReason: null, result: proof.result })
+      taskIds.set(node.key, node.taskId)
+      sources.set(node.key, { inputThroughSequence: 4n })
+      projections.set(node.key, proof.projection)
+    }
+    const loaded = (): LoadedGraph => ({
+      rootTaskId: scope.rootTaskId, item: { id: taskGraphItemId(scope.rootTaskId), revision, content: graph, createdAt: lease.leaseStartedAt },
+      discoveryTurnEligibility: "ordinary", snapshot: graph, state: taskGraphState(graph, revision, tasks, []), tasks,
+      sourceInputCheckpointByNodeKey: sources,
+    })
+    const passChild = async (node: StoredTaskGraphNode) => {
+      const task = tasks.get(node.taskId)!
+      const proof = await verifySteeredLoopChild(graph, node, "job-current", projections)
+      projections.set(node.key, proof.projection)
+      tasks.set(node.taskId, { ...task, status: "completed", result: proof.result })
+      verified.push(node.key)
+      revision += 1
+    }
+    const commandPort: TaskGraphCommandPort = {
+      appendAndSchedule: vi.fn(async () => { throw new Error("must_use_reconciliation") }),
+      appendAndScheduleWithReconciliation: vi.fn<NonNullable<TaskGraphCommandPort["appendAndScheduleWithReconciliation"]>>(async (input, operation) => {
+        expect(input.scope).toMatchObject(scope)
+        expect(operation).toMatchObject({ decision: "revise", expectedRevision: revision, scope: input.scope })
+        const checkpoint = inputStore.checkpoints.get(input.scope.stepId)
+        expect(checkpoint?.inputThroughSequence).toBe(5n)
+        const appended = appendTaskGraphProposal(loaded().state!, input.proposal, {
+          registeredTemplateIds: new Set(Object.keys(input.templates)), maxNodes: TASK_GRAPH_LIMITS.maxNodes, maxDepth: TASK_GRAPH_LIMITS.maxDepth,
+        })
+        if (!appended.ok) throw new Error(appended.error.code)
+        const ready = deriveReadyTaskGraphNodes(appended.state)
+        expect(ready.map(node => node.key)).toEqual(appended.addedNodes.map(node => node.key))
+        expect(ready).toHaveLength(1)
+        const node = ready[0]!, taskId = childId(tasks.size + 1), template = input.templates[node.templateId]!
+        taskIds.set(node.key, taskId)
+        graph = taskGraphSnapshot(appended.state, taskIds)
+        revision = appended.state.revision
+        sources.set(node.key, { inputThroughSequence: checkpoint!.inputThroughSequence })
+        tasks.set(taskId, { id: taskId, status: "queued", role: template.role, taskType: template.taskType, failureReason: null, result: null })
+        if (!steerRevision) {
+          expect(checkpoint?.consumedInputIds).toContain(steer.id)
+          expect(inputStore.inputs.find(input => input.id === steer.id)?.consumedByStepId).toBe(input.scope.stepId)
+          steerRevision = { resultingRevision: revision, stepId: input.scope.stepId, inputThroughSequence: checkpoint!.inputThroughSequence,
+            acceptedSteerInputs: [{ id: steer.id, acceptedSequence: steer.acceptedSequence }] }
+          inputStore.reconcileSteering(steer.id)
+        }
+        planned.push(node.key)
+        return { status: "accepted", revision, nodes: [{ key: node.key, taskId, status: "queued" }], readyTaskIds: [taskId] }
+      }),
+      readCurrent: vi.fn(async () => taskGraphStore.currentTaskGraph(loaded())),
+    }
+    const tool = createTaskGraphPlanningTool({ commandPort, templates: templateMap, turnLeaseOwner: lease.ownerId,
+      turnLeaseVersion: lease.leaseVersion, parentLeaseOwner: lease.ownerId, parentAttemptCount: () => 1,
+      rootInputId: original.id })
+    const capabilities = ["coordination", "canManageChildren"]
+    const registry = new ToolRegistry([tool])
+    const router = new ToolRouter(registry, new ToolLifecycle({ sink: new InMemoryToolLifecycleSink() }), createCanonicalPolicy(undefined, true, true))
+    const client = { release: vi.fn(), query: vi.fn(async (sql: string, values: readonly unknown[]) => {
+      if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config")) return { rows: [] }
+      if (sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")) {
+        expect(values).toEqual([scope.sessionId, scope.userId])
+        return { rows: [{ id: scope.sessionId }] }
+      }
+      if (sql.includes('SELECT "id", "rootTaskId" FROM "agent_turns"')) {
+        expect(values.slice(0, 6)).toEqual([scope.turnId, scope.sessionId, scope.userId, lease.ownerId, lease.leaseVersion, scope.rootTaskId])
+        return { rows: [{ id: scope.turnId, rootTaskId: scope.rootTaskId }] }
+      }
+      if (sql.includes('task."id" <> $3')) {
+        expect(values).toEqual([scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId])
+        return { rows: [...tasks.values()].filter(task => task.status !== "completed").map(task => ({ ...scope, ...task })) }
+      }
+      if (sql.includes('SELECT 1 FROM "agent_events"')) {
+        return { rows: values[3] === STEERING_RECONCILIATION_EVENT_TYPE && steerRevision ? [{}] : [] }
+      }
+      throw new Error("unexpected_steered_loop_completion_query")
+    }) } as unknown as pg.PoolClient
+    const rootStore = createPgRootTaskStore({ connect: async () => client })
+    const childChecks = vi.fn(async () => rootStore.checkCompletion!({
+      lease, rootTaskId: scope.rootTaskId, now: lease.leaseStartedAt, taskGraphVerification: true, requireTaskGraph: true,
+    }))
+    const completionGate = createCanonicalRootCompletionGate({
+      enabled: true, nativeVerification: { checkCompletion: async () => null, accepted: () => false },
+      onCandidateStart: () => undefined, checkChildren: childChecks, selectedJobMode: false,
+    })
+    const durableReconciliation = vi.spyOn(reconciliationStore, "readSteeringReconciliationState").mockImplementation(async (_client, received) => {
+      expect(received).toMatchObject(scope)
+      return { originalInputId: original.id, currentRevision: revision, decisionStepId: null, decisionStepOrdinal: null,
+        decisionStepAttempt: null, decisionInputThroughSequence: null, agendaPlanRevision: null, unresolvedInputs: [],
+        latestUserRevision: steerRevision, lastReconciledInputThroughSequence: steerRevision?.inputThroughSequence }
+    })
+    const loadGraph = vi.spyOn(taskGraphStore, "loadTaskGraph").mockImplementation(async (_client, received, forUpdate, options) => {
+      expect(received).toEqual(scope)
+      expect(forUpdate).toBe(true)
+      expect(options?.includeSourceProvenance).toBe(true)
+      return loaded()
+    })
+    const scout = steeredLoopNode("current-scout", "scout")
+    const hintText = "The accepted user steer left a current independently verified Scout"
+    const refresh = (snapshot: Parameters<NonNullable<TurnExecutionOptions["refreshTaskGraphBeforeStep"]>>[0]) =>
+      mergeTaskGraphCurrentObservation(snapshot, taskGraphStore.currentTaskGraph(loaded()))
+    attachRootContextBuilder(root, inputStore, original.id, "new", undefined,
+      { ...scope, turnLeaseOwner: lease.ownerId, turnLeaseVersion: 1, parentLeaseOwner: lease.ownerId, parentAttemptCount: 1 })
+    const recordFinalResponse = vi.fn(root.options.store.recordFinalResponse!)
+    root.options = {
+      ...root.options, completionGate, capabilities, tools: registry.list(capabilities),
+      store: { ...root.options.store, recordFinalResponse },
+      now: () => lease.leaseStartedAt, budget: { maxSteps: 8, maxToolCalls: 2 },
+      resume: { nextOrdinal: 1, stepCount: 1, toolCallCount: 0, inputThroughSequence: 4n, consumedInputIds: [original.id],
+        usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 } },
+      validateToolArguments: (name, input) => registry.validateArguments(name, input),
+      executeTool: createToolRouterExecutor(router),
+      refreshTaskGraphAfterPlan: async snapshot => {
+        for (const node of graph.nodes) {
+          const task = tasks.get(node.taskId)!
+          if (task.status !== "queued") continue
+          tasks.set(node.taskId, { ...task, status: "running" })
+          executed.push(node.key)
+          revision += 1
+          if (node.templateId === "scout") await passChild(node)
+        }
+        return refresh(snapshot)
+      },
+      refreshTaskGraphBeforeStep: async snapshot => {
+        if (root.requests.length === 3) {
+          expect(root.finalResponses).toEqual([])
+          const analyst = graph.nodes.find(node => node.key === "current-analyst")!
+          await expect(childChecks()).resolves.toMatchObject({ ok: false, blocker: "child_tasks_pending" })
+          await passChild(analyst)
+        }
+        return refresh(snapshot)
+      },
+      model: { ...root.options.model, async *stream(request: HarnessModelRequest): AsyncGenerator<ModelStreamEvent> {
+        root.requests.push(request)
+        const messages = request.messages.filter(message => message.role === "system")
+          .flatMap(message => message.content.flatMap(part => part.type === "text" ? [part.text] : []))
+        if (root.requests.length === 1) {
+          expect(messages.some(message => message.includes(hintText))).toBe(false)
+          yield { type: "tool_call_completed", callId: "revise-with-current-scout", name: "agent.plan",
+            arguments: { expectedRevision: 4, nodes: [scout] } }
+          yield { type: "completed", finishReason: "tool_calls" }
+          return
+        }
+        if (root.requests.length === 3) {
+          const hint = messages.find(message => message.startsWith(hintText))
+          const selected = hint?.match(/expectedRevision (\d+).*dependsOn \["([A-Za-z0-9._:-]+)"\]/)
+          if (!selected) throw new Error("actual_next_request_missing_steered_scout_hint")
+          expect(selected.slice(1)).toEqual(["7", scout.key])
+          expect(hint).not.toContain("PRIVATE_CHILD_OUTPUT")
+          yield { type: "tool_call_completed", callId: "reuse-current-scout", name: "agent.plan", arguments: {
+            expectedRevision: Number(selected[1]), nodes: [steeredLoopNode("current-analyst", "analyst", selected[2])],
+          } }
+          yield { type: "completed", finishReason: "tool_calls" }
+          return
+        }
+        expect(messages.some(message => message.includes(hintText))).toBe(false)
+        const answer = root.requests.length === 2 ? "Premature answer using the older analysis."
+          : "Current verified analysis of the Dublin candidate is ready."
+        yield { type: "text_delta", text: answer }
+        yield { type: "completed", finishReason: "stop" }
+      } },
+    }
+    try {
+      const result = await runTurnExecutionLoop(root.options)
+      const failures = root.events.filter(event => ["tool_call.failed", "final.rejected", "turn.failed"].includes(event.type) && event.payload !== undefined)
+      expect(result, JSON.stringify({ requests: root.requests.length, planned, executed, verified, failures }))
+        .toMatchObject({ status: "completed", toolCallCount: 2 })
+      expect(root.requests).toHaveLength(4)
+      expect(planned).toEqual([scout.key, "current-analyst"])
+      expect(executed).toEqual([scout.key, "current-analyst"])
+      expect(verified).toEqual([scout.key, "current-analyst"])
+      expect(inputStore.claimCounts.get(steer.id)).toBe(1)
+      expect(commandPort.appendAndSchedule).not.toHaveBeenCalled()
+      expect(commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(2)
+      expect(graph.nodes.find(node => node.key === "current-analyst")?.dependsOn).toEqual([scout.key])
+      const rejections = root.events.filter(event => event.type === "final.rejected" && event.payload !== undefined)
+      expect(rejections.map(event => event.payload)).toEqual([
+        { code: "business_precondition_failed", blocker: "task_graph_verification_unverified",
+          feedback: `${taskGraphFeedbackLead} issue=result_applicability`, taskId: scope.rootTaskId },
+      ])
+      expect(childChecks).toHaveBeenCalledTimes(3)
+      expect(root.finalResponses).toHaveLength(1)
+      expect(result.finalText).toContain("Analysis results: 1 unique job with findings reported (complete coverage).")
+      expect(recordFinalResponse).toHaveBeenCalledOnce()
+      expect(recordFinalResponse.mock.calls[0]?.[0].terminal?.finalContent).toMatchObject({
+        taskGraphSources: { graphRevision: 10, historicalNodeIndices: [0, 1], sources: [
+          { nodeIndex: 2, role: "scout", taskStatus: "completed", resultState: "valid" },
+          { nodeIndex: 3, role: "analyst", taskStatus: "completed", resultState: "valid" },
+        ] },
+      })
+      expect(JSON.stringify(root.events)).not.toContain("steered-scout-replan")
+    } finally {
+      loadGraph.mockRestore()
+      durableReconciliation.mockRestore()
+    }
   })
 
   it("retires old denial guidance on an accepted plan and stops unchanged repeats after observing its revision", async () => {
