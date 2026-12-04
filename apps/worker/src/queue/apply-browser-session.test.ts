@@ -8,7 +8,8 @@ import { createApplicationSubmissionRouteHandler } from "./application-submissio
 import type { ReviewedGreenhouseSubmitFormIntent } from "./reviewed-greenhouse-submit-request.js";
 import { runApplyBrowserStrategy, runApplySubmitStrategy } from "./apply-browser-strategy.js";
 import { persistApplyJobOutcome } from "./apply-job-outcomes.js";
-import { isAllowedAtsDestination, runApplyBrowserSession } from "./apply-browser-session.js";
+import { isAllowedAtsDestination, runApplyBrowserSession, runCompletedFillBrowserSession } from "./apply-browser-session.js";
+import * as completedFill from "./application-completed-fill-browser.js";
 
 vi.mock("../cloak/pool.js", () => ({ withCloakContext: vi.fn() }));
 vi.mock("../db/apply-results.js", () => ({ getPool: vi.fn(() => ({})) }));
@@ -85,4 +86,35 @@ describe("reviewed Greenhouse route protection", () => {
     expect(JSON.stringify(state.armedSubmissionIntent)).not.toContain("approved private letter");
     if (state.submissionFenceTimer) clearTimeout(state.submissionFenceTimer as ReturnType<typeof setTimeout>);
   });
+});
+
+it("keeps the staged session on its private outcome path when route setup fails", async () => {
+  vi.clearAllMocks();
+  const browserContext = { pages: vi.fn(), route: vi.fn(async () => { throw new Error("private-sentinel"); }), unroute: vi.fn(), close: vi.fn() };
+  const page = { goto: vi.fn(), url: () => "https://boards.greenhouse.io/acme/apply", context: () => browserContext,
+    mainFrame: () => ({}), evaluate: vi.fn(async () => false), close: vi.fn(), title: vi.fn(async () => "Application") } as unknown as Page;
+  browserContext.pages.mockReturnValue([page]);
+  vi.mocked(withCloakContext).mockImplementation(async (_user, work) => work(page));
+  vi.mocked(applicationTaskStillActive).mockResolvedValue(true); vi.mocked(detectCaptcha).mockResolvedValue(false);
+  vi.mocked(evaluateUnattendedApplyControl).mockResolvedValue({ allowed: true } as never);
+  const state = { activePageCloseRef: { current: null }, stopController: new AbortController(), turnStopped: false,
+    submissionFenceUnavailable: false, queueCatchStarted: false, armedSubmissionIntent: null, submissionCandidateSeen: false,
+    submissionRequestStarted: false, approvedTurnScope: {}, submissionRouteState: { cleanup: null }, flow: "greenhouse" };
+  const context = { payload: { applicationTaskId: "task", operation: "submit", userId: "owner", jobId: "job", applyUrl: page.url() },
+    taskContext: { applyUrl: page.url(), persona: {}, jobTitle: "Engineer", jobCompany: "Acme", jobKeywords: "", confirmedAnswers: {} },
+    state, isQueuePaused: async () => false };
+  const options = { scope: { userId: "owner" } } as unknown as completedFill.CompletedFillBrowserOptions;
+  const validate = vi.spyOn(completedFill, "validateCompletedFillBrowserOptions").mockReturnValue(options);
+  const current = vi.spyOn(completedFill, "isCurrentCompletedFillBrowser").mockReturnValue(true);
+  const staged = vi.spyOn(completedFill, "runCompletedFillBrowserStrategy").mockImplementation(async (_context, _page, _options, _reviewed, arm) => {
+    await arm({ url: "https://boards.greenhouse.io/acme/submit", method: "POST" }, {} as never, () => true);
+    return completedFill.UNVERIFIED_COMPLETED_FILL_BROWSER;
+  });
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    await expect(runCompletedFillBrowserSession(context as never, options)).resolves.toEqual(completedFill.UNVERIFIED_COMPLETED_FILL_BROWSER);
+    expect(validate).toHaveBeenCalledOnce(); expect(withCloakContext).toHaveBeenCalledOnce(); expect(applicationTaskStillActive).toHaveBeenCalledTimes(2);
+    expect(staged).toHaveBeenCalledOnce(); expect(runApplySubmitStrategy).not.toHaveBeenCalled(); expect(persistApplyJobOutcome).not.toHaveBeenCalled();
+    expect(warn.mock.calls.flat().join(" ")).not.toContain("private-sentinel");
+  } finally { validate.mockRestore(); current.mockRestore(); staged.mockRestore(); warn.mockRestore(); }
 });

@@ -7,6 +7,15 @@ import { inspectApprovedReviewedSubmissionStart, inspectQueuedReviewedSubmission
 import { claimUnattendedSubmissionWithClient, withExactSubmissionClientWrite } from "../db/submission-guard.js"
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 
+const committedTargets = new WeakMap<CompletedFillSubmitReservationBinding, SubmitOutboxIntent>()
+
+/** A committed claim is private, bound to its exact delivery, and consumable once. */
+export function consumeCommittedCompletedFillTarget(binding: CompletedFillSubmitReservationBinding): SubmitOutboxIntent | null {
+  const target = committedTargets.get(binding)
+  committedTargets.delete(binding)
+  return target ?? null
+}
+
 /** Caller uses this read only after acquiring the queued readiness locks. */
 export async function matchesCompletedFillDelivery(client: PoolClient, scope: Readonly<ApplicationSubmissionStartScope>, target: SubmitOutboxIntent): Promise<boolean> {
   if (scope.userId !== target.userId || scope.sessionId !== target.sessionId || scope.fillTurnId !== target.fillTurnId
@@ -29,6 +38,7 @@ export async function matchesCompletedFillDelivery(client: PoolClient, scope: Re
 export async function claimCompletedFillSubmission(
   pool: Pool, scope: Readonly<ApplicationSubmissionStartScope>, target: SubmitOutboxIntent, isCurrent: () => boolean,
 ): Promise<CompletedFillSubmitReservationBinding> {
+  target = Object.freeze({ ...target, submitPayload: Object.freeze({ ...target.submitPayload }) })
   const client = await pool.connect()
   let open = false, beginSent = false, commitSent = false, discard = false
   const requireCurrent = () => { if (!isCurrent()) throw new Error("completed_fill_claim_unavailable") }
@@ -54,6 +64,7 @@ export async function claimCompletedFillSubmission(
     if ((await client.query("COMMIT")).command !== "COMMIT") throw new Error("completed_fill_claim_unavailable")
     open = false
     requireCurrent()
+    committedTargets.set(binding, target)
     return binding
   } catch (error: unknown) {
     if (open && !commitSent) {

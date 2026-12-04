@@ -13,16 +13,31 @@ import { SUBMISSION_START_OBSERVATION_TIMEOUT_MS } from "./apply-job-finalizatio
 import { createApplicationSubmissionRouteHandler, type ApplicationSubmissionRequestProtection } from "./application-submission-route-gate.js";
 import { runApplyBrowserStrategy, runApplySubmitStrategy } from "./apply-browser-strategy.js";
 import { persistApplyJobOutcome } from "./apply-job-outcomes.js";
+import { isCurrentCompletedFillBrowser, runCompletedFillBrowserStrategy, UNVERIFIED_COMPLETED_FILL_BROWSER, validateCompletedFillBrowserOptions,
+  type CompletedFillBrowserOptions, type CompletedFillBrowserResult } from "./application-completed-fill-browser.js";
 
 export async function runApplyBrowserSession(context: ApplyJobRunContext): Promise<void> {
+  await runBrowserSession(context);
+}
+export async function runCompletedFillBrowserSession(context: ApplyJobRunContext, options: CompletedFillBrowserOptions): Promise<CompletedFillBrowserResult> {
+  const staged = validateCompletedFillBrowserOptions(context, options);
+  if (!staged || !isAllowedAtsDestination(context.payload.applyUrl, "greenhouse", context.payload.applyUrl)) return UNVERIFIED_COMPLETED_FILL_BROWSER;
+  try {
+    if (await context.isQueuePaused() || !(await evaluateUnattendedApplyControl(getPool(), context.taskContext!.applyUrl, staged.scope.userId)).allowed
+      || !isCurrentCompletedFillBrowser(context, staged)) return UNVERIFIED_COMPLETED_FILL_BROWSER;
+    return await runBrowserSession(context, staged) ?? UNVERIFIED_COMPLETED_FILL_BROWSER;
+  } catch { return UNVERIFIED_COMPLETED_FILL_BROWSER; }
+}
+async function runBrowserSession(context: ApplyJobRunContext, staged?: CompletedFillBrowserOptions): Promise<void | CompletedFillBrowserResult> {
   const { payload, state } = context;
   const { applicationTaskId, operation, userId, jobId, applyUrl, resumePath, coverLetterPath, dryRun } = payload;
   const taskContext = context.taskContext!;
-  await withCloakContext(userId, async (page) => {
+  return withCloakContext(userId, async (page) => {
     state.activePageCloseRef.current = async () => { await page.close(); };
     const submissionBrowserContext = page.context();
     state.activeSubmissionContextClose = async () => { await submissionBrowserContext.close(); };
     if (state.stopController.signal.aborted || state.turnStopped) {
+      if (staged) return UNVERIFIED_COMPLETED_FILL_BROWSER;
       await context.lifecycle!.closeActivePage();
       if (state.submissionClaimed) throw new Error("Agent turn was stopped before the application submission request started.");
       return;
@@ -31,6 +46,7 @@ export async function runApplyBrowserSession(context: ApplyJobRunContext): Promi
       getPool(),
       applicationTaskId, userId, jobId, operation === "submit" ? "submit" : "fill", context.submissionIdentity ?? undefined,
     )) {
+      if (staged) return UNVERIFIED_COMPLETED_FILL_BROWSER;
       if (state.approvedTurnScope && await isApplicationSubmissionStopped(
         getPool(), state.approvedTurnScope,
       )) {
@@ -40,10 +56,11 @@ export async function runApplyBrowserSession(context: ApplyJobRunContext): Promi
       return;
     }
 
+    if (staged && !isCurrentCompletedFillBrowser(context, staged)) return UNVERIFIED_COMPLETED_FILL_BROWSER;
     state.browserAttemptStarted = true;
-    console.log("[apply-worker] Navigating to " + taskContext.applyUrl + " (user=" + userId + ", job=" + jobId + ", dryRun=" + (dryRun ?? false) + ")");
+    if (!staged) console.log("[apply-worker] Navigating to " + taskContext.applyUrl + " (user=" + userId + ", job=" + jobId + ", dryRun=" + (dryRun ?? false) + ")");
     await page.goto(taskContext.applyUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
-    if (!isAllowedAtsDestination(page.url(), state.flow, taskContext.applyUrl)) {
+    if ((staged && page.url() !== taskContext.applyUrl) || !isAllowedAtsDestination(page.url(), state.flow, taskContext.applyUrl)) {
       throw new Error("Application page redirected outside the approved ATS origin.");
     }
 
@@ -56,13 +73,14 @@ export async function runApplyBrowserSession(context: ApplyJobRunContext): Promi
         return true;
       } catch (error: unknown) {
         state.challengeBoundary = "detection_error";
-        console.warn("[apply-worker] Challenge detection failed; requesting user takeover.", error);
+        if (!staged) console.warn("[apply-worker] Challenge detection failed; requesting user takeover.", error);
         return false;
       }
     };
     const authorizeAndArmSubmission = async (
       intent?: SubmissionRequestIntent,
       protection: ApplicationSubmissionRequestProtection = { kind: "ordinary" },
+      current: () => boolean = () => true,
     ): Promise<boolean> => {
       if (state.queueCatchStarted || state.stopController.signal.aborted || state.turnStopped || state.submissionFenceUnavailable
         || !isValidSubmissionIntent(intent)) return false;
@@ -72,6 +90,7 @@ export async function runApplyBrowserSession(context: ApplyJobRunContext): Promi
       if (!await applicationTaskStillActive(
         getPool(), applicationTaskId, userId, jobId, "submit", context.submissionIdentity ?? undefined,
       )) {
+        if (staged) { state.submissionTaskInactive = true; return false; }
         if (state.approvedTurnScope) {
           try {
             if (await isApplicationSubmissionStopped(getPool(), state.approvedTurnScope)) await context.lifecycle!.interruptStoppedTurn();
@@ -82,8 +101,8 @@ export async function runApplyBrowserSession(context: ApplyJobRunContext): Promi
       }
       if (!isAllowedAtsDestination(page.url(), state.flow, taskContext.applyUrl)
         || !(await evaluateUnattendedApplyControl(getPool(), taskContext.applyUrl, userId)).allowed) return false;
-      if (state.queueCatchStarted || state.stopController.signal.aborted || state.turnStopped || state.submissionFenceUnavailable) return false;
-      if (!state.approvedTurnScope) return true;
+      if (state.queueCatchStarted || state.stopController.signal.aborted || state.turnStopped || state.submissionFenceUnavailable || !current()) return false;
+      if (!state.approvedTurnScope) return !staged;
       if (state.armedSubmissionIntent || state.submissionCandidateSeen || state.submissionRequestStarted) return false;
       try {
         if (await page.evaluate(() => Boolean(navigator.serviceWorker?.controller))) {
@@ -99,6 +118,7 @@ export async function runApplyBrowserSession(context: ApplyJobRunContext): Promi
         );
         await submissionContext.route(routeMatcher, routeHandler);
         state.submissionRouteState.cleanup = async () => { await submissionContext.unroute(routeMatcher, routeHandler); };
+        if (!current()) return false;
         state.armedSubmissionIntent = requestIntent;
         state.submissionFenceTimer = setTimeout(() => {
           if (!state.armedSubmissionIntent || state.submissionCandidateSeen || state.submissionRequestStarted) return;
@@ -115,7 +135,7 @@ export async function runApplyBrowserSession(context: ApplyJobRunContext): Promi
         return true;
       } catch (error: unknown) {
         state.submissionFenceUnavailable = true;
-        console.warn("[apply-worker] Could not arm exact submission request gate:", error instanceof Error ? error.message : String(error));
+        if (!staged) console.warn("[apply-worker] Could not arm exact submission request gate:", error instanceof Error ? error.message : String(error));
         return false;
       }
     };
@@ -137,13 +157,18 @@ export async function runApplyBrowserSession(context: ApplyJobRunContext): Promi
     };
     const runBrowserFlow = (typedSubmitGuard?: (intent?: SubmissionRequestIntent) => Promise<boolean>) =>
       runApplyBrowserStrategy(context, page, applyTask, challengeAllowsAction, typedSubmitGuard);
-    const runReviewedBrowserFlow = (letter: string, beforeSubmit: (intent?: SubmissionRequestIntent) => Promise<boolean>) =>
-      runApplyBrowserStrategy(context, page, applyTask, challengeAllowsAction, beforeSubmit, {
+    const runReviewedBrowserFlow = (letter: string, beforeSubmit: (intent?: SubmissionRequestIntent) => Promise<boolean>,
+      arm?: (form: import("./reviewed-greenhouse-submit-request.js").ReviewedGreenhouseSubmitFormIntent, letter: string) => Promise<boolean>) =>
+      staged && !isCurrentCompletedFillBrowser(context, staged)
+        ? Promise.resolve({ status: "manual" as const, turns: 0, durationMs: 0, log: [] })
+        : runApplyBrowserStrategy(context, page, applyTask, challengeAllowsAction, beforeSubmit, {
         content: letter,
-        onBeforeSubmit: formIntent => authorizeAndArmSubmission(formIntent.destination, {
+        onBeforeSubmit: formIntent => arm ? arm(formIntent, letter) : authorizeAndArmSubmission(formIntent.destination, {
           kind: "reviewed-required", formIntent, approvedLetter: letter,
         }),
       });
+    if (staged) return runCompletedFillBrowserStrategy(context, page, staged, runReviewedBrowserFlow,
+      (intent, protection, current) => authorizeAndArmSubmission(intent, protection, current));
     const harnessResult = await runApplySubmitStrategy(context, page, runBrowserFlow, runReviewedBrowserFlow);
     if (state.queueCatchStarted || state.submissionSuperseded) return;
     await persistApplyJobOutcome(context, page, harnessResult);

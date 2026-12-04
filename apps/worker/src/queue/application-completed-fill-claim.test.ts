@@ -12,7 +12,7 @@ vi.mock("../db/reviewed-application-submit-material.js", () => ({ createComplete
 vi.mock("../db/submission-guard.js", () => ({
   claimUnattendedSubmissionWithClient: mocks.claim, withExactSubmissionClientWrite: mocks.fence,
 }))
-import { claimCompletedFillSubmission } from "./application-completed-fill-claim.js"
+import { claimCompletedFillSubmission, consumeCommittedCompletedFillTarget } from "./application-completed-fill-claim.js"
 
 const scope: ApplicationSubmissionStartScope = {
   userId: "owner", sessionId: "session", turnId: "fill", fillTurnId: "fill", applicationTaskId: "task",
@@ -26,7 +26,7 @@ const target: SubmitOutboxIntent = {
     jobId: scope.jobId, receiptId: scope.approvalId, constraintHash: scope.constraintHash, operation: "submit",
     applyUrl: "https://boards.greenhouse.io/example/jobs/1", personaId: "persona", resumePath: "" },
 }
-const binding = Object.freeze({})
+let binding: Readonly<Record<string, never>>
 function fixture() {
   const query = vi.fn(async (sql: string) => ({ command: sql, rows: sql.includes('outbox."payload"') ? [{ exact: true }] : [] }))
   const release = vi.fn()
@@ -36,6 +36,7 @@ function fixture() {
 }
 beforeEach(() => {
   vi.resetAllMocks()
+  binding = Object.freeze({})
   mocks.queued.mockResolvedValue({ kind: "ready" })
   mocks.post.mockResolvedValue({ kind: "approved_reviewed_unreserved" })
   mocks.claim.mockResolvedValue("claimed")
@@ -54,6 +55,16 @@ describe("completed Fill atomic claim", () => {
     expect(mocks.claim.mock.invocationCallOrder[0]).toBeLessThan(mocks.post.mock.invocationCallOrder[0]!)
     expect(mocks.post.mock.invocationCallOrder[0]).toBeLessThan(f.query.mock.invocationCallOrder.at(-1)!)
     expect(f.query.mock.calls.at(-1)?.[0]).toBe("COMMIT")
+  })
+  it("releases only the committed frozen target, once, for the exact binding", async () => {
+    const f = fixture(); const mutable = { ...target, submitPayload: { ...target.submitPayload } }
+    await claimCompletedFillSubmission(f.pool, scope, mutable, () => true)
+    mutable.submitPayload.applyUrl = "https://boards.greenhouse.io/other"
+    expect(consumeCommittedCompletedFillTarget(Object.freeze({}) as never)).toBeNull()
+    const committed = consumeCommittedCompletedFillTarget(binding as never)
+    expect(committed?.submitPayload.applyUrl).toBe(target.submitPayload.applyUrl)
+    expect(Object.isFrozen(committed)).toBe(true); expect(Object.isFrozen(committed?.submitPayload)).toBe(true)
+    expect(consumeCommittedCompletedFillTarget(binding as never)).toBeNull()
   })
   it.each(["not_ready", "unavailable"])("does not claim when queued proof is %s", async kind => {
     const f = fixture(); mocks.queued.mockResolvedValue({ kind })
@@ -89,6 +100,7 @@ describe("completed Fill atomic claim", () => {
     await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true)).rejects.toThrow()
     expect(mocks.claim).toHaveBeenCalledOnce(); expect(f.query).toHaveBeenCalledWith("ROLLBACK")
     expect(f.query).not.toHaveBeenCalledWith("COMMIT")
+    expect(consumeCommittedCompletedFillTarget(binding as never)).toBeNull()
   })
   it.each([true, false])("runs the actual claim writer under the same transaction when post-proof is %s", async accepted => {
     const f = fixture()
@@ -116,12 +128,22 @@ describe("completed Fill atomic claim", () => {
     })
     await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true)).rejects.toThrow()
     expect(f.release).toHaveBeenCalledWith(true)
+    expect(consumeCommittedCompletedFillTarget(binding as never)).toBeNull()
   })
   it("rolls back if the binding is revoked after the claim", async () => {
     const f = fixture(); let current = true
     mocks.claim.mockImplementation(async () => { current = false; return "claimed" })
     await expect(claimCompletedFillSubmission(f.pool, scope, target, () => current)).rejects.toThrow()
     expect(mocks.post).not.toHaveBeenCalled(); expect(f.query).toHaveBeenCalledWith("ROLLBACK")
+  })
+  it("does not issue the target if ownership is lost while COMMIT is completing", async () => {
+    const f = fixture(); let current = true
+    f.query.mockImplementation(async sql => {
+      if (sql === "COMMIT") current = false
+      return { command: sql, rows: sql.includes('outbox."payload"') ? [{ exact: true }] : [] }
+    })
+    await expect(claimCompletedFillSubmission(f.pool, scope, target, () => current)).rejects.toThrow()
+    expect(consumeCommittedCompletedFillTarget(binding as never)).toBeNull()
   })
   it("discards a connection if rollback cannot be confirmed", async () => {
     const f = fixture(); mocks.post.mockResolvedValue(null)
