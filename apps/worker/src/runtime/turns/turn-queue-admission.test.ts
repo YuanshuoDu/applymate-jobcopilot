@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { claimCanonicalTurnQueueLease, protectedApprovedFillTerminalAdmission } from "./turn-queue-admission.js"
-import { TurnLeaseError, TurnPrivateCompletionPendingError, type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
+import { TurnActiveReviewedFillClaimRequiredError, TurnLeaseError, TurnPrivateCompletionPendingError,
+  type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { turnJobId } from "./recovery-scanner-common.js"
 import type { ApplicationFillTerminalOnlyWake } from "../wakeup/types.js"
 
@@ -45,6 +46,20 @@ describe("canonical Turn queue admission", () => {
     expect(claimApproved).toHaveBeenCalledExactlyOnceWith({ pool, payload, now: startedAt, leaseMs, dispatchGeneration: 17, requireReceipt: true })
     expect(claimOrdinary).toHaveBeenCalledOnce()
     expect(claimOrdinary.mock.invocationCallOrder[0]).toBeLessThan(claimApproved.mock.invocationCallOrder[0]!)
+  })
+
+  it.each([
+    { label: "current queue job", jobId: currentJobId, ownerId: payload.ownerId },
+    { label: "old queue job", jobId: turnJobId(payload.turnId, 16), ownerId: payload.ownerId },
+    { label: "changed payload owner", jobId: currentJobId, ownerId: "stale-owner" },
+  ])("does not route an active reclaim reservation through terminal-only fallback for a $label", async ({ jobId, ownerId }) => {
+    claimOrdinary.mockRejectedValueOnce(new TurnActiveReviewedFillClaimRequiredError())
+    const stalePayload = { ...payload, ownerId }
+
+    await expect(claimCanonicalTurnQueueLease({ pool, payload: stalePayload, jobId, now: () => startedAt, leaseMs })).resolves.toBeNull()
+
+    expect(claimOrdinary).toHaveBeenCalledExactlyOnceWith(pool, stalePayload, startedAt, leaseMs)
+    expect(claimApproved).not.toHaveBeenCalled()
   })
 
   it.each([0, 17])("claims verified generation %i before ordinary admission can take ownership", async generation => {

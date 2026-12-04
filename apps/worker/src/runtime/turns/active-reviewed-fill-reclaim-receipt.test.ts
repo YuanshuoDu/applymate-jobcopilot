@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest"
 import {
   ACTIVE_REVIEWED_FILL_RECLAIM_SCHEMA,
   ACTIVE_REVIEWED_FILL_RECLAIM_TOPIC,
+  activeReviewedFillReclaimKeyPrefix,
   readActiveReviewedFillReclaimReceipt,
   recordActiveReviewedFillReclaimReceipt,
   type ActiveReviewedFillReclaimCas,
@@ -72,6 +73,10 @@ function client(overrides: {
 }
 
 describe("active reviewed Fill reclaim receipt", () => {
+  it("exports the exact turn-scoped private namespace as a literal prefix", () => {
+    expect(activeReviewedFillReclaimKeyPrefix("turn_%")).toBe("active-reviewed-fill-reclaim:v1:turn_%:")
+  })
+
   it("captures the effective heartbeat expiry and exact queued CAS tuple", async () => {
     const fake = client()
 
