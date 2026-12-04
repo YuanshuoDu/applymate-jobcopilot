@@ -146,6 +146,7 @@ const SAFE_SUBMISSION_ATTEMPT_ERROR_CODES = [
   "submission_in_flight",
   "stale_artifact",
   "submission_guard_denied",
+  "reviewed_submission_adapter_unavailable",
   "provider_invalid_response",
   "provider_error",
 ] as const
@@ -157,6 +158,14 @@ function diagnosticSubmissionAttemptErrorCode(value: unknown): null | "other" | 
   return typeof value === "string" && SAFE_SUBMISSION_ATTEMPT_ERROR_CODE_SET.has(value)
     ? value as SafeSubmissionAttemptErrorCode
     : "other"
+}
+
+function diagnosticReviewedSubmitAttempt(rows: readonly { state: string; errorCode: string | null }[]) {
+  if (rows.length === 0) return { state: "missing", errorCode: null }
+  if (rows.length !== 1) return { state: "ambiguous", errorCode: null }
+  const row = rows[0]!
+  const state = ["reserved", "failed", "submitted"].includes(row.state) ? row.state : "other"
+  return { state, errorCode: state === "failed" ? diagnosticSubmissionAttemptErrorCode(row.errorCode) : null }
 }
 
 function serviceUrl(value: string | undefined, kind: "postgres" | "redis"): string | null {
@@ -654,6 +663,35 @@ describe("ApplicationTask submission attempt diagnostic classifier", () => {
     expect(diagnosticSubmissionAttemptErrorCode(undefined)).toBeNull()
     expect(diagnosticSubmissionAttemptErrorCode("unlisted_attempt_detail")).toBe("other")
     expect(diagnosticSubmissionAttemptErrorCode({ message: "raw error detail" })).toBe("other")
+  })
+
+  it("reports only a unique attempt and its allowlisted failure code", () => {
+    expect(diagnosticReviewedSubmitAttempt([])).toEqual({ state: "missing", errorCode: null })
+    expect(diagnosticReviewedSubmitAttempt([{ state: "failed", errorCode: "stale_artifact" }]))
+      .toEqual({ state: "failed", errorCode: "stale_artifact" })
+    expect(diagnosticReviewedSubmitAttempt([{ state: "failed", errorCode: "private error text" }]))
+      .toEqual({ state: "failed", errorCode: "other" })
+    expect(diagnosticReviewedSubmitAttempt([{ state: "reserved", errorCode: "private error text" }]))
+      .toEqual({ state: "reserved", errorCode: null })
+    expect(diagnosticReviewedSubmitAttempt([{ state: "unknown", errorCode: "private error text" }]))
+      .toEqual({ state: "other", errorCode: null })
+    expect(diagnosticReviewedSubmitAttempt([{ state: "failed", errorCode: "stale_artifact" }, { state: "failed", errorCode: null }]))
+      .toEqual({ state: "ambiguous", errorCode: null })
+  })
+
+  it("classifies a marker only against the exact scoped identity", () => {
+    const scope = { userId: "user", sessionId: "session", fillTurnId: "turn", applicationTaskId: "task",
+      jobId: "job", approvalId: "approval", workerTaskId: "worker", constraintHash: "hash" }
+    const data = { ...scope, executionId: "execution" }
+    expect(diagnosticReviewedSubmitMarker([], scope)).toBe("missing")
+    expect(diagnosticReviewedSubmitMarker([{ data }], scope)).toBe("exact")
+    expect(diagnosticReviewedSubmitMarker([{ data: { ...data, approvalId: "other" } }], scope)).toBe("mismatch")
+    expect(diagnosticReviewedSubmitMarker([{ data: { ...data, workerTaskId: "other" } }], scope)).toBe("mismatch")
+    expect(diagnosticReviewedSubmitMarker([{ data: { ...data, extra: true } }], scope)).toBe("mismatch")
+    expect(diagnosticReviewedSubmitMarker([{ data: { ...data, executionId: "" } }], scope)).toBe("mismatch")
+    expect(diagnosticReviewedSubmitMarker([{ data }], { ...scope, workerTaskId: undefined })).toBe("unverified")
+    expect(diagnosticReviewedSubmitMarker([{ data: null }], scope)).toBe("mismatch")
+    expect(diagnosticReviewedSubmitMarker([{ data }, { data }], scope)).toBe("ambiguous")
   })
 })
 
@@ -1173,6 +1211,44 @@ function jsonRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : null
+}
+
+type ReviewedSubmitDiagnosticScope = {
+  userId: string; sessionId: string; fillTurnId: string; applicationTaskId: string; jobId: string; approvalId: string
+  workerTaskId?: string; constraintHash?: string
+}
+
+function diagnosticReviewedSubmitMarker(markers: readonly { data: unknown }[], scope: ReviewedSubmitDiagnosticScope): string {
+  if (markers.length === 0) return "missing"
+  if (markers.length !== 1) return "ambiguous"
+  const data = jsonRecord(markers[0]?.data)
+  if (!data || Object.keys(data).sort().join(",") !== "applicationTaskId,approvalId,constraintHash,executionId,fillTurnId,jobId,sessionId,userId,workerTaskId"
+    || typeof data.executionId !== "string" || !data.executionId.trim()) return "mismatch"
+  if (!(data.applicationTaskId === scope.applicationTaskId && data.userId === scope.userId
+    && data.sessionId === scope.sessionId && data.fillTurnId === scope.fillTurnId && data.jobId === scope.jobId
+    && data.approvalId === scope.approvalId)) return "mismatch"
+  if (!scope.workerTaskId || !scope.constraintHash) return "unverified"
+  return data.workerTaskId === scope.workerTaskId && data.constraintHash === scope.constraintHash ? "exact" : "mismatch"
+}
+
+async function reportReviewedSubmitFailure(kind: "native" | "stop", scope: ReviewedSubmitDiagnosticScope): Promise<void> {
+  let result: unknown = { kind, attempt: { state: "unknown", errorCode: null }, marker: "unknown" }
+  try {
+    const snapshot = await beforeDeadline(async () => {
+      const task = await testDb.applicationTask.findFirst({ where: { id: scope.applicationTaskId, userId: scope.userId,
+        sessionId: scope.sessionId, fillTurnId: scope.fillTurnId, jobId: scope.jobId }, select: { id: true } })
+      if (!task) return { attempt: { state: "unknown", errorCode: null }, marker: "unknown" }
+      const [attempts, markers] = await Promise.all([
+        testDb.submissionAttempt.findMany({ where: { receiptId: scope.approvalId, userId: scope.userId, jobId: scope.jobId },
+          select: { state: true, errorCode: true }, take: 2 }),
+        testDb.applicationTaskEvent.findMany({ where: { taskId: scope.applicationTaskId, type: "submission_execution_started", actor: "worker" },
+          select: { data: true }, take: 2 }),
+      ])
+      return { attempt: diagnosticReviewedSubmitAttempt(attempts), marker: diagnosticReviewedSubmitMarker(markers, scope) }
+    }, Date.now() + 2_000)
+    result = { kind, ...snapshot }
+  } catch { /* Diagnostics do not replace the original failure. */ }
+  try { process.stderr.write(`REVIEWED_SUBMIT_FAILURE ${JSON.stringify(result)}\n`) } catch { /* Ignore diagnostic output failure. */ }
 }
 
 const ALL_QUEUE_STATES = ["waiting", "active", "delayed", "completed", "failed", "paused", "waiting-children", "prioritized"] as const
@@ -2015,7 +2091,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     expect((await decide()).status).toBe(200)
     const completed = await pollReviewed("reviewed_native_submit_timeout", async () => {
       const attempt = await testDb.submissionAttempt.findUnique({ where: { receiptId: submit.id } })
-      if (attempt?.state === "failed") throw new Error("reviewed_native_submit_failed")
+      if (attempt?.state === "failed") {
+        await reportReviewedSubmitFailure("native", { userId, sessionId, fillTurnId, applicationTaskId, jobId, approvalId: submit.id })
+        throw new Error("reviewed_native_submit_failed")
+      }
       return attempt?.state === "submitted" && attempt.userId === userId && attempt.jobId === jobId ? attempt : null
     }, 150_000)
     expect(completed.responseRef !== null).toBe(true)
@@ -2125,7 +2204,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       stopWorker.stdin.write(`arm-reviewed-submit-stop ${JSON.stringify(scope)}\n`)
       await waitLine(stopWorker, "REVIEWED_SUBMIT_STOP_ARMED")
       await applyQueue.resume(); applyPaused = false
-      await waitLine(stopWorker, "REVIEWED_SUBMIT_STOP_MARKER_COMMITTED", 120_000)
+      try {
+        await waitLine(stopWorker, "REVIEWED_SUBMIT_STOP_MARKER_COMMITTED", 120_000)
+      } catch (error) {
+        await reportReviewedSubmitFailure("stop", scope)
+        throw error
+      }
       const starts = await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
         type: "submission_execution_started", actor: "worker" }, select: { data: true } })
       const start = jsonRecord(starts[0]?.data)
