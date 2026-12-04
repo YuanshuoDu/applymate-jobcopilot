@@ -772,6 +772,83 @@ async function assertCertifiedHistoryBusyRecovery(fixture: Fixture, historical: 
     try { await blocker.query("ROLLBACK") } finally { blocker.release() }
   }
   expect((await read()).workResult).toEqual(baseline)
+
+  // Hold only the historical graph, after the Session/Turn/Root SKIP LOCKED reads.
+  const graphId = taskGraphItemId(historical.rootTaskId)
+  const graphBlocker = await pool!.connect()
+  let locatorQueries = 0, locatorLockTimeouts = 0, savepointRollbacks = 0, savepointReleases = 0
+  const observedPool: Pick<Pool, "connect"> = {
+    async connect() {
+      const client = await pool!.connect()
+      return new Proxy(client, { get(target, property) {
+        if (property === "query") return (...args: unknown[]) => {
+          const [sql, values] = args
+          const exactLocator = typeof sql === "string" && sql.includes('SELECT turn."terminalEventId"')
+            && sql.includes("FOR UPDATE OF turn FOR SHARE OF session, root, graph") && Array.isArray(values)
+            && values.length === 6 && values[0] === historical.turnId && values[1] === historical.sessionId
+            && values[2] === fixture.userId && values[3] === historical.rootTaskId && values[4] === "completed" && values[5] === graphId
+          const result = Reflect.apply(target.query, target, args) as Promise<unknown>
+          const savepointCommand = typeof sql === "string" && /^ROLLBACK TO SAVEPOINT root_history_certified_read_\d+$/.test(sql)
+            ? "ROLLBACK" : typeof sql === "string" && /^RELEASE SAVEPOINT root_history_certified_read_\d+$/.test(sql) ? "RELEASE" : null
+          if (savepointCommand) return result.then(value => {
+            if (value && typeof value === "object" && "command" in value && value.command === savepointCommand) {
+              if (savepointCommand === "ROLLBACK") savepointRollbacks += 1
+              else savepointReleases += 1
+            }
+            return value
+          })
+          if (!exactLocator) return result
+          locatorQueries += 1
+          return result.catch((error: unknown) => {
+            if (error && typeof error === "object" && "code" in error && error.code === "55P03") locatorLockTimeouts += 1
+            throw error
+          })
+        }
+        const value: unknown = Reflect.get(target, property, target)
+        return typeof value === "function" ? value.bind(target) : value
+      } })
+    },
+  }
+  try {
+    await graphBlocker.query("BEGIN")
+    const graph = await graphBlocker.query(`SELECT "id" FROM "agent_items" WHERE "id"=$1 AND "sessionId"=$2
+      AND "turnId"=$3 AND "taskId"=$4 AND "type"='task_graph' FOR UPDATE`,
+    [graphId, historical.sessionId, historical.turnId, historical.rootTaskId])
+    expect(graph.rowCount).toBe(1)
+    // A separate transaction proves the other source rows are not held, then releases them.
+    const probe = await pool!.connect()
+    try {
+      await probe.query("BEGIN")
+      const session = await probe.query(`SELECT "id" FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2 FOR UPDATE NOWAIT`,
+          [historical.sessionId, fixture.userId])
+      const turn = await probe.query(`SELECT "id" FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "rootTaskId"=$4 FOR UPDATE NOWAIT`,
+          [historical.turnId, historical.sessionId, fixture.userId, historical.rootTaskId])
+      const root = await probe.query(`SELECT "id" FROM "sub_agent_tasks" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "rootTaskId"=$1 FOR UPDATE NOWAIT`,
+          [historical.rootTaskId, historical.sessionId, historical.turnId])
+      expect([session.rowCount, turn.rowCount, root.rowCount]).toEqual([1, 1, 1])
+    } finally {
+      try { await probe.query("ROLLBACK") } finally { probe.release() }
+    }
+    await inLocatorHistoryTransaction(fixture.userId, (client, lock) =>
+      withRootTaskHistorySessionAuthorization(client, workerInput(fixture), async (authorized, authorization, allowed) => {
+        expect(allowed).toBe(true)
+        await authorized.query("SELECT set_config('statement_timeout',$1,true)", [String(BLOCKING_PROOF_TIMEOUT_MS)])
+        await authorized.query("SELECT set_config('lock_timeout',$1,true)", ["23ms"])
+        const before = await authorized.query<{ lock_timeout: string }>("SHOW lock_timeout")
+        const result = await store.loadCertifiedWithClient(authorized,
+          { fenceInput: input, authorization, historyReadAllowed: allowed }, lock)
+        expect(result).toEqual({ status: "unavailable" })
+        expect(locatorQueries).toBe(1)
+        expect(locatorLockTimeouts).toBe(1)
+        expect([savepointRollbacks, savepointReleases]).toEqual([1, 1])
+        expect((await authorized.query<{ value: number }>("SELECT 1 AS value")).rows[0]?.value).toBe(1)
+        const after = await authorized.query<{ lock_timeout: string }>("SHOW lock_timeout")
+        expect(after.rows).toEqual(before.rows)
+      }), observedPool)
+  } finally {
+    try { await graphBlocker.query("ROLLBACK") } finally { graphBlocker.release() }
+  }
+  expect((await read()).workResult).toEqual(baseline)
 }
 
 async function locatorSourceState(sessionId: string) {
