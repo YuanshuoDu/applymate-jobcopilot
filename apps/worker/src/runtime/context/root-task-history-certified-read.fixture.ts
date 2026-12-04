@@ -1,11 +1,36 @@
 import type { HarnessModelRequest, ModelAdapter } from "@jobcopilot/agent-model"
 import { randomUUID } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
 import type { Pool } from "pg"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
+import { isCanonicalJobId } from "../tools/job-read-output-redaction.js"
 import type { TurnLease } from "../turns/lease.js"
 
 const PLAN_CALL = "certified-history-plan"
 const WAIT_CALL = "certified-history-wait"
+
+/** Construct only from the uniquely paired, model-visible search result. */
+export function buildCertifiedHistoryScoutResult(request: Pick<HarnessModelRequest, "messages">): string {
+  const parts = request.messages.flatMap(message => message.content.map(part => ({ role: message.role, part })))
+  const calls = parts.filter(({ part }) => part.type === "tool_use" && part.id === "certified-history-search")
+  const results = parts.filter(({ part }) => part.type === "tool_result" && part.toolUseId === "certified-history-search")
+  const call = calls[0], found = results[0]
+  if (calls.length !== 1 || results.length !== 1 || call?.role !== "assistant" || call.part.type !== "tool_use"
+    || call.part.name !== "jobs.search" || !isDeepStrictEqual(call.part.input, { target: "Software Engineer", location: "Dublin", limit: 10 })
+    || !found || found.role !== "tool" || found.part.type !== "tool_result" || found.part.isError === true
+    || typeof found.part.content !== "string" || parts.indexOf(found) <= parts.indexOf(call)) throw new Error("certified_history_search_unavailable")
+  let value: unknown
+  try { value = JSON.parse(found.part.content) as unknown } catch { throw new Error("certified_history_search_unavailable") }
+  const jobs = value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>).jobs : null
+  const job = Array.isArray(jobs) && jobs.length === 1 && jobs[0] && typeof jobs[0] === "object" && !Array.isArray(jobs[0])
+    ? jobs[0] as Record<string, unknown> : null
+  if (!job || !isCanonicalJobId(job.id) || job.source !== "greenhouse" || typeof job.url !== "string"
+    || !/^https:\/\/jobs\.example\.invalid\/[a-z0-9-]+$/.test(job.url)) throw new Error("certified_history_search_unavailable")
+  const evidence = { id: "local-scout-evidence", kind: "job", ref: job.id, source: job.source }
+  return JSON.stringify({ schemaVersion: "agent-harness.v2.subagent.result", role: "scout", status: "completed",
+    candidates: [{ jobId: job.id, source: job.source, url: job.url, evidenceIds: [evidence.id] }], evidence: [evidence],
+    summary: "One synthetic owned role" })
+}
 
 function safeDiagnosticValue(value: unknown, allowed: readonly string[]): string {
   if (value === null || value === undefined) return "none"

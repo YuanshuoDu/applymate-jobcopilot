@@ -1,7 +1,10 @@
 import type { HarnessModelRequest, ModelStreamEvent } from "@jobcopilot/agent-model"
 import type { Pool } from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { classifyCertifiedHistoryScoutDiagnostic, createCertifiedHistoryModelScript, startCertifiedHistoryCurrentTurn } from "./root-task-history-certified-read.fixture.js"
+import { buildCertifiedHistoryScoutResult, classifyCertifiedHistoryScoutDiagnostic, createCertifiedHistoryModelScript, startCertifiedHistoryCurrentTurn } from "./root-task-history-certified-read.fixture.js"
+import { createObservedEvidenceIndex, recordReadToolOutput } from "../subagents/child-evidence.js"
+import { parseAndBindStructuredResultOutcome } from "../subagents/child-structured-result-outcome.js"
+import { redactJobReadOutput } from "../tools/job-read-output-redaction.js"
 
 const mocks = vi.hoisted(() => ({ start: vi.fn(), claim: vi.fn(), release: vi.fn(), runtime: vi.fn(), close: vi.fn(), query: vi.fn(), done: vi.fn() }))
 vi.mock("@/lib/agent/control-plane/commands/agent-command-service", () => ({
@@ -12,6 +15,47 @@ vi.mock("../canonical-turn-runtime.js", () => ({ createCanonicalTurnRuntime: moc
 vi.mock("../subagents/pg-task-graph-command-port.js", () => ({ createPgTaskGraphCommandPort: () => ({}) }))
 
 const emptyRequest = { messages: [], tools: [], signal: new AbortController().signal } as unknown as HarnessModelRequest
+
+describe("certified Scout model-visible evidence", () => {
+  const id = "00000000-0000-4000-8000-000000000000"
+  const input = { target: "Software Engineer", location: "Dublin", limit: 10 }
+  const job = { id, source: "greenhouse", url: "https://jobs.example.invalid/fixture-role", location: "Dublin" }
+  const call = { role: "assistant", content: [{ type: "tool_use", id: "certified-history-search", name: "jobs.search", input }] }
+  const result = (output: unknown, isError = false) => ({ role: "tool", content: [{ type: "tool_result",
+    toolUseId: "certified-history-search", content: JSON.stringify(output), isError }] })
+  const request = (...messages: unknown[]) => ({ messages } as Pick<HarnessModelRequest, "messages">)
+
+  it("uses genuine redaction and binds observed facts through the production matcher", () => {
+    const raw = { jobs: [job], page: 1, hasMore: false }
+    expect(redactJobReadOutput("jobs.search", { ...raw, jobs: [{ ...job, id: `prefix-${id}` }] })).toBe("[REDACTED]")
+    const safe = redactJobReadOutput("jobs.search", raw)
+    expect(safe).toMatchObject({ jobs: [{ id, source: "greenhouse", url: job.url }] })
+    const text = buildCertifiedHistoryScoutResult(request(call, result(safe)))
+    const index = createObservedEvidenceIndex()
+    recordReadToolOutput(index, "jobs.search", safe)
+    expect(parseAndBindStructuredResultOutcome(text, "scout", index)).toMatchObject({ kind: "valid", result: {
+      candidates: [{ jobId: id, source: "greenhouse", url: job.url, evidenceIds: [`read:job:${id}`] }],
+    } })
+    const tampered = JSON.parse(text) as { candidates: Array<{ source: string; jobId: string }> }
+    tampered.candidates[0]!.source = "other"
+    expect(parseAndBindStructuredResultOutcome(JSON.stringify(tampered), "scout", index)).toMatchObject({ kind: "invalid" })
+    tampered.candidates[0]!.source = "greenhouse"; tampered.candidates[0]!.jobId = "other"
+    expect(parseAndBindStructuredResultOutcome(JSON.stringify(tampered), "scout", index)).toMatchObject({ kind: "invalid" })
+  })
+
+  it("rejects missing, duplicate, error, out-of-order, redacted and mismatched observations", () => {
+    const valid = { jobs: [job], page: 1, hasMore: false }
+    const badCall = { ...call, content: [{ ...call.content[0], input: { ...input, location: "Elsewhere" } }] }
+    for (const messages of [[call], [result(valid), call], [call, call, result(valid)], [call, result(valid), result(valid)],
+      [call, result(valid, true)], [call, { ...result(valid), role: "user" }], [call, result("[REDACTED]")], [call, result({ jobs: [] })],
+      [call, { role: "tool", content: [{ type: "tool_result", toolUseId: "certified-history-search", content: "{" }] }],
+      [call, result({ jobs: [{ ...job, id: `prefix-${id}` }] })], [call, result({ jobs: [job, job] })],
+      [call, result({ jobs: [{ ...job, source: "other" }] })], [call, result({ jobs: [{ ...job, url: "[REDACTED]" }] })],
+      [badCall, result(valid)]]) {
+      expect(() => buildCertifiedHistoryScoutResult(request(...messages))).toThrow("certified_history_search_unavailable")
+    }
+  })
+})
 
 describe("bounded Scout diagnostics", () => {
   it("keeps only allowlisted labels and bounded counts", () => {

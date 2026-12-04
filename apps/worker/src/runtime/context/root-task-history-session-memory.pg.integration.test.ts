@@ -1817,10 +1817,10 @@ describePg("root task history Session authorization PostgreSQL serialization", (
     await setConsent(userId, true, 0)
     const historicalSession = await createSession(userId), currentSession = await createSession(userId)
     const goal = "Find software engineering roles in Dublin"
-    const jobId = `history-certified-job-${randomUUID()}`
+    const jobId = randomUUID()
     await pool!.query(`INSERT INTO "Job" ("id","userId","company","role","location","status","url","description","source","updatedAt")
       VALUES ($1,$2,'Fixture Labs','Software Engineer','Dublin','saved',$3,'Synthetic owned role','greenhouse',CURRENT_TIMESTAMP)`,
-    [jobId, userId, `https://jobs.example.invalid/${jobId}`])
+    [jobId, userId, "https://jobs.example.invalid/fixture-role"])
     // @ts-expect-error Worker Vitest supplies the Web alias for the genuine command service.
     const { AgentCommandService } = await import("@/lib/agent/control-plane/commands/agent-command-service")
     const { createCanonicalTurnRuntime } = await import("../canonical-turn-runtime.js")
@@ -1829,7 +1829,8 @@ describePg("root task history Session authorization PostgreSQL serialization", (
     const { reconcileDurableWaits } = await import("../subagents/durable-wait-resolver.js")
     const { createProductionChildExecutor } = await import("../subagents/production-child-runtime.js")
     const { runSubagentQueueJob } = await import("../../queue/subagent-pause-dispatch.js")
-    const { classifyCertifiedHistoryScoutDiagnostic, createCertifiedHistoryModelScript, startCertifiedHistoryCurrentTurn } = await import("./root-task-history-certified-read.fixture.js")
+    const { classifyCertifiedHistoryScoutDiagnostic, createCertifiedHistoryModelScript, startCertifiedHistoryCurrentTurn,
+      buildCertifiedHistoryScoutResult } = await import("./root-task-history-certified-read.fixture.js")
     const started = await new AgentCommandService(prisma as never).start({ userId, sessionId: historicalSession,
       clientMessageId: `history-certified-${randomUUID()}`, source: "user", content: [{ type: "text", text: goal }] })
     expect(started.disposition).toBe("started")
@@ -1866,7 +1867,7 @@ describePg("root task history Session authorization PostgreSQL serialization", (
       let childRound = 0
       const executor = createProductionChildExecutor({ pool: pool!, authorizeUsage,
         jobDiscoveryClient: { discover: async () => { throw new Error("fixture_external_discovery_forbidden") } },
-        modelRuntimeFactory: () => ({ ...script.adapter, async *stream() {
+        modelRuntimeFactory: () => ({ ...script.adapter, async *stream(request) {
           childRound += 1
           if (childRound === 1) {
             yield { type: "tool_call_completed" as const, callId: "certified-history-search", name: "jobs.search",
@@ -1875,10 +1876,7 @@ describePg("root task history Session authorization PostgreSQL serialization", (
             return
           }
           if (childRound !== 2) throw new Error("certified_history_unexpected_child_request")
-          const evidenceId = `read:job:${jobId}`
-          yield { type: "text_delta" as const, text: JSON.stringify({ schemaVersion: "agent-harness.v2.subagent.result",
-            role: "scout", status: "completed", candidates: [{ jobId, source: "greenhouse", url: null, evidenceIds: [evidenceId] }],
-            evidence: [{ id: evidenceId, kind: "job", ref: jobId, source: "greenhouse" }], summary: "One synthetic owned role" }) }
+          yield { type: "text_delta" as const, text: buildCertifiedHistoryScoutResult(request) }
           yield { type: "completed" as const, finishReason: "stop" as const }
         } }) })
       let execution: "not_called" | "returned" | "threw" = "not_called"
