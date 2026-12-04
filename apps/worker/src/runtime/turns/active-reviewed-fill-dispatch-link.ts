@@ -121,7 +121,7 @@ async function hasCurrentQueuedTurn(client: Client, r: ActiveReviewedFillReclaim
   const row = turn.rows[0]
   return turn.rows.length === 1 && row?.id === r.turnId && row.sessionId === r.sessionId && row.userId === r.userId
     && row.rootTaskId === r.rootTaskId && row.status === r.queuedStatus && row.source === "user"
-    && (row.executionMode === "canonical_task_graph" || row.executionMode === null)
+    && row.executionMode === "canonical_task_graph"
     && row.leaseOwnerId === null && row.leaseStartedAt === null && row.leaseExpiresAt === null
     && row.leaseVersion === r.queuedLeaseVersion && row.revision === r.queuedRevision && row.completedAt === null
 }
