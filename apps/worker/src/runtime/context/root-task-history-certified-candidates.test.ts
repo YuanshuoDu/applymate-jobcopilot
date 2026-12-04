@@ -58,7 +58,7 @@ describe("certified root task history candidate hydration", () => {
     expect(mocks.source).toHaveBeenCalledTimes(2)
     for (const [index, row] of tuples.entries()) {
       expect(mocks.source).toHaveBeenNthCalledWith(index + 1, client,
-        { userId, sessionId: row.sessionId, turnId: row.turnId, rootTaskId: row.rootTaskId }, lock)
+        { userId, sessionId: row.sessionId, turnId: row.turnId, rootTaskId: row.rootTaskId }, lock, { lockMode: "skip_locked" })
       expect(mocks.hydrate).toHaveBeenNthCalledWith(index + 1, client, fenceInput, fence, row)
     }
     expect(mocks.certificate).toHaveBeenCalledTimes(2)
@@ -97,6 +97,9 @@ describe("certified root task history candidate hydration", () => {
     }
   })
   it("requires source proof and exact hydrated row, and does not return partial results on errors", async () => {
+    mocks.source.mockResolvedValueOnce({ status: "ineligible" })
+    expect(await readCertifiedRootTaskHistoryCandidates(client, input, lock)).toEqual(unavailable)
+    expect(mocks.hydrate).not.toHaveBeenCalled()
     mocks.source.mockResolvedValueOnce({ status: "incompatible", reason: "invalid_receipt" })
     expect(await readCertifiedRootTaskHistoryCandidates(client, input, lock)).toEqual(unavailable)
     mocks.hydrate.mockResolvedValueOnce(undefined)

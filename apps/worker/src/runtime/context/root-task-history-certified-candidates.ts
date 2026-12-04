@@ -51,7 +51,7 @@ export async function readCertifiedRootTaskHistoryCandidates(
         || seen.has(identity) || previous && compareRootTaskHistoryEligibleCursors(rootTaskHistoryEligibleCursorOf(previous), rootTaskHistoryEligibleCursorOf(tuple)) <= 0) return UNAVAILABLE
       seen.add(identity); previous = tuple
       const proof = await readRootTaskHistoryEligibleSource(client, { userId: lease.userId, sessionId: tuple.sessionId,
-        turnId: tuple.turnId, rootTaskId: tuple.rootTaskId }, lock)
+        turnId: tuple.turnId, rootTaskId: tuple.rootTaskId }, lock, { lockMode: "skip_locked" })
       if (proof.status !== "proved") return UNAVAILABLE
       const source = proof.source
       if (source.userId !== tuple.userId || source.sessionId !== tuple.sessionId || source.turnId !== tuple.turnId

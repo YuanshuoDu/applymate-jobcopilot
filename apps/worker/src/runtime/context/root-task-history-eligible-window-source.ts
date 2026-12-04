@@ -83,10 +83,11 @@ const LEGACY_RAW_CANDIDATES = `SELECT event."id" AS "terminalEventId", witness."
     AND ${scheduledAutomationHistoryCompatibilitySql("$5")}
   LIMIT 2`
 
-async function lockTerminalSource(client: Queryable, scope: RootTaskHistoryChronologyOwner): Promise<Row | undefined> {
+async function lockTerminalSource(client: Queryable, scope: RootTaskHistoryChronologyOwner, skipLocked: boolean): Promise<Row | undefined> {
   const session = await client.query<Row>(`SELECT "id", "userId", "status" FROM "agent_sessions"
-    WHERE "id" = $1 AND "userId" = $2 FOR UPDATE`, [scope.sessionId, scope.userId])
+    WHERE "id" = $1 AND "userId" = $2 FOR UPDATE${skipLocked ? " SKIP LOCKED" : ""}`, [scope.sessionId, scope.userId])
   const sessionRow = session.rows[0]
+  if (skipLocked && session.rows.length === 0) return undefined
   if (session.rows.length !== 1 || sessionRow?.id !== scope.sessionId || sessionRow.userId !== scope.userId
     || typeof sessionRow.status !== "string") throw conflict()
   if (sessionRow.status === "aborted" || sessionRow.status === "archived") return undefined
@@ -99,7 +100,7 @@ async function lockTerminalSource(client: Queryable, scope: RootTaskHistoryChron
     WHERE turn."sessionId" = $1 AND turn."userId" = $2 AND turn."id" = $3 AND turn."rootTaskId" = $4
       AND turn."status" IN ('completed', 'failed', 'interrupted') AND root."status" = turn."status"
       AND root."parentTaskId" IS NULL AND root."role" = 'orchestrator' AND root."taskType" = 'root'
-    FOR UPDATE OF turn, root`, [scope.sessionId, scope.userId, scope.turnId, scope.rootTaskId])
+    FOR UPDATE OF turn, root${skipLocked ? " SKIP LOCKED" : ""}`, [scope.sessionId, scope.userId, scope.turnId, scope.rootTaskId])
   if (result.rows.length > 1 || (result.rows[0] && !terminalStatus(result.rows[0].status))) throw conflict()
   return result.rows[0]
 }
@@ -119,13 +120,15 @@ async function verifiedReceipt(client: Queryable, scope: RootTerminalChronologyS
 /** Proves one exact ordinary Root source on the caller's owner-chronology-locked client. */
 export async function readRootTaskHistoryEligibleSource(
   client: Queryable, owner: RootTaskHistoryChronologyOwner, lock: RootTaskHistoryChronologyLock,
+  options?: Readonly<{ lockMode: "skip_locked" }>,
 ): Promise<RootTaskHistoryEligibleSourceResult> {
+  if (options !== undefined && options.lockMode !== "skip_locked") throw conflict()
   const { userId, sessionId, turnId, rootTaskId } = owner
   const identityScope = { userId, sessionId, turnId, rootTaskId }
   const identity = [userId, sessionId, turnId, rootTaskId]
   if (!identity.every(value => typeof value === "string" && value.length > 0 && !value.includes("\0"))) throw conflict()
   await assertRootTaskHistoryChronologyTransaction(client, userId, lock)
-  const source = await lockTerminalSource(client, identityScope)
+  const source = await lockTerminalSource(client, identityScope, options?.lockMode === "skip_locked")
   const semanticsVersion = OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, objectiveDigest = source?.objectiveDigest
   if (!source || !terminalStatus(source.status) || source.objectiveIndexSemanticsVersion !== semanticsVersion
     || typeof objectiveDigest !== "string" || !/^[0-9a-f]{64}$/.test(objectiveDigest)) return { status: "ineligible" }

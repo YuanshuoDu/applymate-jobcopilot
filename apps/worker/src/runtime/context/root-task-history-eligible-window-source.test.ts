@@ -152,6 +152,40 @@ describe("eligible history source proof", () => {
     expect(fake.calls.every(call => !/^\s*(INSERT|UPDATE|DELETE)\b/i.test(call.sql))).toBe(true)
   })
 
+  it("uses skip-locked only for the private exact source mode", async () => {
+    const fake = fixture()
+    const result = await readRootTaskHistoryEligibleSource(fake.client as unknown as pg.PoolClient, owner, lock, { lockMode: "skip_locked" })
+    expect(result.status).toBe("proved")
+    expect(fake.calls[0]!.sql).toContain('"id" = $1 AND "userId" = $2 FOR UPDATE SKIP LOCKED')
+    expect(fake.calls[1]!.sql).toContain("FOR UPDATE OF turn, root SKIP LOCKED")
+    expect(fake.calls[0]!.args).toEqual([owner.sessionId, owner.userId])
+    expect(fake.calls[1]!.args).toEqual([owner.sessionId, owner.userId, owner.turnId, owner.rootTaskId])
+  })
+
+  it.each([{ noSession: true }, { noTurn: true }])("fails closed without further proof when a private source lock is skipped: %j", async options => {
+    const fake = fixture(options)
+    await expect(readRootTaskHistoryEligibleSource(fake.client as unknown as pg.PoolClient, owner, lock, { lockMode: "skip_locked" }))
+      .resolves.toEqual({ status: "ineligible" })
+    expect(mocks.lockLocator).not.toHaveBeenCalled()
+    expect(mocks.readTerminalReceipt).not.toHaveBeenCalled()
+    expect(fake.calls).toHaveLength(options.noSession ? 1 : 2)
+  })
+
+  it("retains blocking defaults and rejects a malformed private mode", async () => {
+    const ordinary = fixture()
+    await readRootTaskHistoryEligibleSource(ordinary.client as unknown as pg.PoolClient, owner, lock)
+    expect(ordinary.calls[0]!.sql).not.toContain("SKIP LOCKED")
+    expect(ordinary.calls[1]!.sql).not.toContain("SKIP LOCKED")
+    const malformed = fixture()
+    await expect(readRootTaskHistoryEligibleSource(malformed.client as unknown as pg.PoolClient, owner, lock,
+      { lockMode: "other" } as unknown as { lockMode: "skip_locked" })).rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(malformed.calls).toHaveLength(0)
+    const foreign = fixture({ sessionUser: "foreign" })
+    await expect(readRootTaskHistoryEligibleSource(foreign.client as unknown as pg.PoolClient, owner, lock,
+      { lockMode: "skip_locked" })).rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(foreign.calls).toHaveLength(1)
+  })
+
   it("rejects a foreign Session before reading Turn or locator evidence", async () => {
     const fake = fixture({ sessionUser: "user-other" })
     await expect(readRootTaskHistoryEligibleSource(fake.client as unknown as pg.PoolClient, owner, lock))
