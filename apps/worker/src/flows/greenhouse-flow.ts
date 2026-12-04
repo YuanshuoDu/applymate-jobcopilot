@@ -4,6 +4,7 @@ import { clickSubmit, fillCustomQuestions, getPersonaValue, tryFill, uploadResum
 import { readSubmissionRequestIntent, type SubmissionRequestIntent } from "./submission-intent.js";
 import { readFile } from "node:fs/promises";
 import type { ReviewedGreenhouseSubmitFormIntent } from "../queue/reviewed-greenhouse-submit-request.js";
+import { fillReviewedCoverLetter } from "./greenhouse-reviewed-cover-letter-field.js";
 
 /** Field map: try each selector in order, fill from persona if found */
 const PERSONAL_FIELDS = [
@@ -57,7 +58,7 @@ export async function runGreenhouseFlow(
   let reviewedUpload: ReviewedGreenhouseResume | null = null;
 
   if (reviewed) {
-    const field = await fillReviewedCoverLetter(page, reviewed);
+    const field = await fillReviewedCoverLetter(page, reviewed, COVER_LETTER_SELECTOR);
     if (!field) return {
       status: "manual", error: "Reviewed cover letter could not be safely filled.", durationMs: Date.now() - startedAt,
       reviewReady: false, classification: "waiting_for_user", waitReason: "stale_review", log,
@@ -162,27 +163,6 @@ export async function runGreenhouseFlow(
     durationMs: Date.now() - startedAt,
     log,
   };
-}
-
-async function fillReviewedCoverLetter(
-  page: Page, reviewed: ReviewedGreenhouseCoverLetter,
-): Promise<ReviewedGreenhouseField | null> {
-  const { content, signal } = reviewed;
-  if (!content.trim() || content.length > 2_000 || signal.aborted) return null;
-  try {
-    const locator = page.locator(COVER_LETTER_SELECTOR).filter({ visible: true });
-    if (await locator.count() !== 1) return null;
-    const canFill = await locator.evaluate((element, length) => {
-      if (element.tagName !== "TEXTAREA") return false;
-      const textarea = element as HTMLTextAreaElement;
-      return textarea.value === "" && !textarea.readOnly && !textarea.matches(":disabled")
-        && (textarea.maxLength === -1 || length <= textarea.maxLength);
-    }, content.length, { timeout: REVIEWED_FIELD_TIMEOUT });
-    if (!canFill || signal.aborted) return null;
-    await locator.fill(content, { timeout: REVIEWED_FIELD_TIMEOUT });
-    if (await locator.inputValue({ timeout: REVIEWED_FIELD_TIMEOUT }) !== content || signal.aborted) return null;
-    return { selector: COVER_LETTER_SELECTOR, locator };
-  } catch { return null }
 }
 
 async function readReviewedFieldBinding(

@@ -708,6 +708,32 @@ describe("ApplicationTask submission attempt diagnostic classifier", () => {
     expect(projection).toBe("invalid")
     expect(JSON.stringify(projection)).not.toContain("private")
   })
+
+  it("projects only fixed field and route stages from the scoped approval window", () => {
+    for (const stage of REVIEWED_COVER_FIELD_STAGES) {
+      expect(diagnosticReviewedWorkerStages([`${REVIEWED_COVER_FIELD_STAGE_PREFIX}${stage}`], 0).fieldStage).toBe(stage)
+    }
+    for (const stage of REVIEWED_SUBMIT_ROUTE_STAGES) {
+      expect(diagnosticReviewedWorkerStages([`${REVIEWED_SUBMIT_ROUTE_STAGE_PREFIX}${stage}`], 0).routeStage).toBe(stage)
+    }
+    expect(diagnosticReviewedWorkerStages(null, 0)).toEqual({ browserStage: "unavailable", fieldStage: "unavailable", routeStage: "unavailable" })
+    expect(diagnosticReviewedWorkerStages([], 1)).toEqual({ browserStage: "unavailable", fieldStage: "unavailable", routeStage: "unavailable" })
+    expect(diagnosticReviewedWorkerStages([`${REVIEWED_COVER_FIELD_STAGE_PREFIX}field_missing`], 1))
+      .toEqual({ browserStage: "missing", fieldStage: "missing", routeStage: "missing" })
+    expect(diagnosticReviewedWorkerStages([
+      `${REVIEWED_COVER_FIELD_STAGE_PREFIX}invalid_input`, `${REVIEWED_COVER_FIELD_STAGE_PREFIX}fill_error`,
+      `${REVIEWED_SUBMIT_ROUTE_STAGE_PREFIX}armed_no_candidate`,
+    ], 1)).toEqual({ browserStage: "missing", fieldStage: "fill_error", routeStage: "armed_no_candidate" })
+    expect(diagnosticReviewedWorkerStages([
+      `${REVIEWED_COVER_FIELD_STAGE_PREFIX}field_missing`, `${REVIEWED_COVER_FIELD_STAGE_PREFIX}field_missing`,
+      `${REVIEWED_SUBMIT_ROUTE_STAGE_PREFIX}request_started`, `${REVIEWED_SUBMIT_ROUTE_STAGE_PREFIX}not_armed`,
+    ], 0)).toEqual({ browserStage: "missing", fieldStage: "ambiguous", routeStage: "ambiguous" })
+    const privateOutput = "private document text and identifier"
+    const result = diagnosticReviewedWorkerStages([`${REVIEWED_COVER_FIELD_STAGE_PREFIX}${privateOutput}`,
+      `${REVIEWED_SUBMIT_ROUTE_STAGE_PREFIX}${privateOutput}`], 0)
+    expect(result).toEqual({ browserStage: "missing", fieldStage: "invalid", routeStage: "invalid" })
+    expect(JSON.stringify(result)).not.toContain(privateOutput)
+  })
 })
 
 async function waitLine(child: Child, expected: string, timeoutMs = 30_000): Promise<string> {
@@ -1238,17 +1264,38 @@ const REVIEWED_BROWSER_MANUAL_STAGES = new Set([
   "reviewed_cover_letter_field", "reviewed_pdf_binding", "reviewed_pdf_unavailable",
   "submit_control_missing", "unconfirmed_outcome", "other",
 ])
+const REVIEWED_COVER_FIELD_STAGE_PREFIX = "REVIEWED_COVER_FIELD_STAGE "
+const REVIEWED_COVER_FIELD_STAGES = new Set([
+  "invalid_input", "aborted", "field_missing", "field_ambiguous", "wrong_element", "field_nonempty",
+  "field_readonly", "field_disabled", "maxlength", "locator_error", "evaluate_error", "fill_error", "readback_error", "readback_mismatch",
+])
+const REVIEWED_SUBMIT_ROUTE_STAGE_PREFIX = "REVIEWED_SUBMIT_ROUTE_STAGE "
+const REVIEWED_SUBMIT_ROUTE_STAGES = new Set([
+  "not_armed", "armed_no_candidate", "candidate_without_marker", "fence_unavailable", "request_started",
+])
 
-function diagnosticReviewedBrowserManualStage(lines: readonly string[] | null): string {
+function diagnosticReviewedStage(lines: readonly string[] | null, prefix: string, allowed: ReadonlySet<string>): string {
   if (lines === null) return "unavailable"
   let stage: string | null = null
   for (const line of lines) {
-    if (!line.startsWith(REVIEWED_BROWSER_MANUAL_STAGE_PREFIX)) continue
+    if (!line.startsWith(prefix)) continue
     if (stage !== null) return "ambiguous"
-    stage = line.slice(REVIEWED_BROWSER_MANUAL_STAGE_PREFIX.length)
+    stage = line.slice(prefix.length)
   }
   if (stage === null) return "missing"
-  return REVIEWED_BROWSER_MANUAL_STAGES.has(stage) ? stage : "invalid"
+  return allowed.has(stage) ? stage : "invalid"
+}
+
+function diagnosticReviewedBrowserManualStage(lines: readonly string[] | null): string {
+  return diagnosticReviewedStage(lines, REVIEWED_BROWSER_MANUAL_STAGE_PREFIX, REVIEWED_BROWSER_MANUAL_STAGES)
+}
+
+function diagnosticReviewedWorkerStages(lines: readonly string[] | null, firstLineIndex: number) {
+  const scoped = lines && Number.isSafeInteger(firstLineIndex) && firstLineIndex >= 0 && firstLineIndex <= lines.length
+    ? lines.slice(firstLineIndex) : null
+  return { browserStage: diagnosticReviewedBrowserManualStage(scoped),
+    fieldStage: diagnosticReviewedStage(scoped, REVIEWED_COVER_FIELD_STAGE_PREFIX, REVIEWED_COVER_FIELD_STAGES),
+    routeStage: diagnosticReviewedStage(scoped, REVIEWED_SUBMIT_ROUTE_STAGE_PREFIX, REVIEWED_SUBMIT_ROUTE_STAGES) }
 }
 
 function diagnosticReviewedSubmitMarker(markers: readonly { data: unknown }[], scope: ReviewedSubmitDiagnosticScope): string {
@@ -1267,10 +1314,8 @@ function diagnosticReviewedSubmitMarker(markers: readonly { data: unknown }[], s
 async function reportReviewedSubmitFailure(
   kind: "native" | "stop", scope: ReviewedSubmitDiagnosticScope, child: Child | undefined, firstLineIndex: number,
 ): Promise<void> {
-  const browserStage = child && Number.isSafeInteger(firstLineIndex) && firstLineIndex >= 0 && firstLineIndex <= child.lines.length
-    ? diagnosticReviewedBrowserManualStage(child.lines.slice(firstLineIndex))
-    : "unavailable"
-  let result: unknown = { kind, attempt: { state: "unknown", errorCode: null }, marker: "unknown", browserStage }
+  const stages = diagnosticReviewedWorkerStages(child?.lines ?? null, firstLineIndex)
+  let result: unknown = { kind, attempt: { state: "unknown", errorCode: null }, marker: "unknown", ...stages }
   try {
     const snapshot = await beforeDeadline(async () => {
       const task = await testDb.applicationTask.findFirst({ where: { id: scope.applicationTaskId, userId: scope.userId,
@@ -1284,7 +1329,7 @@ async function reportReviewedSubmitFailure(
       ])
       return { attempt: diagnosticReviewedSubmitAttempt(attempts), marker: diagnosticReviewedSubmitMarker(markers, scope) }
     }, Date.now() + 2_000)
-    result = { kind, ...snapshot, browserStage }
+    result = { kind, ...snapshot, ...stages }
   } catch { /* Diagnostics do not replace the original failure. */ }
   try { process.stderr.write(`REVIEWED_SUBMIT_FAILURE ${JSON.stringify(result)}\n`) } catch { /* Ignore diagnostic output failure. */ }
 }
