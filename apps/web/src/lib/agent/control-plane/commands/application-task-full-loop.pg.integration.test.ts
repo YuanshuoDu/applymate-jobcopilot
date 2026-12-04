@@ -2247,7 +2247,7 @@ describe("Parked settled final acknowledgement timeout diagnostic", () => {
     expect(privateStatus).toMatchObject({
       turn: { state: "exact", status: "other", lease: { owner: "present" } },
       root: { state: "mismatch", status: "mismatch", lease: { owner: "unavailable", expires: "unavailable" } },
-      latestStep: { state: "exact", status: "other" },
+      latestStep: { state: "mismatch", status: "unavailable" },
     })
     expect(JSON.stringify(privateStatus)).not.toContain("private status")
     expect(JSON.stringify(privateStatus)).not.toContain("private-owner")
