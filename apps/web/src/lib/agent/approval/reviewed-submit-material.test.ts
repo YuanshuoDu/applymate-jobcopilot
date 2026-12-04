@@ -57,7 +57,7 @@ const body = "Synthetic private reviewed letter for the exact saved job"
 const scope = { userId, sessionId, turnId: fillTurnId, jobId, applicationTaskId }
 const ids = { userId, sessionId, applicationTaskId, jobId, fillTurnId, receiptNonce, now }
 
-async function fixture(kind: "reviewed" | "legacy" | "objective" = "reviewed") {
+async function fixture(kind: "reviewed" | "legacy" | "objective" = "reviewed", taskResumeId = "resume-1") {
   const { applicationTaskId: taskId } = scope
   const reviewed = kind === "reviewed"
   const approvalId = reviewed || kind === "objective" ? `application-fill:${taskId}:${fillTurnId}` : "legacy-v1-approval"
@@ -70,7 +70,8 @@ async function fixture(kind: "reviewed" | "legacy" | "objective" = "reviewed") {
   const resume = { id: "resume-1", kind: "base", userId, targetJobId: null, isDefault: true, name: "Synthetic CV",
     origin: "manual", content: { title: "Current base resume" }, createdAt: now.toISOString(), updatedAt: now.toISOString() }
   const { userId: _resumeOwner, targetJobId: _target, ...baseResume } = resume
-  const cover = { id: "legacy-letter", userId, jobId, resumeId: resume.id }
+  const taskResume = taskResumeId === resume.id ? resume : { ...resume, id: taskResumeId }
+  const cover = { id: "legacy-letter", userId, jobId, resumeId: taskResume.id }
   const persona = ["first", "second"].map(key => ({
     id: key, key, category: "work", value: "private " + key, source: "user", sourceRef: null, confidence: 1, allowedUses: ["cover_letter"],
   }))
@@ -78,7 +79,7 @@ async function fixture(kind: "reviewed" | "legacy" | "objective" = "reviewed") {
   const proof = { jobId, sourceTurnId, rootTaskId, graphRevision: 4, artifactId: "draft-1", version: 2, contentHash: hashArtifactContent(body),
     sourceDigest, writerTaskId: "writer-1", reviewerTaskId: "reviewer-1", reviewerToolCallId: "review-call-1",
     reviewHash: hashArtifactContent({ verdict: "passed" }) }
-  const payload = { applicationTaskId: taskId, jobId, resumeId: resume.id, coverLetterId: cover.id }
+  const payload = { applicationTaskId: taskId, jobId, resumeId: taskResume.id, coverLetterId: cover.id }
   const answers: Record<string, string> = { rightToWork: "confirmed" }
   const task = { id: taskId, userId, sessionId, jobId, fillTurnId, fillTurnSessionId: sessionId, fillTurnUserId: userId,
     status: "waiting_for_authorization", checkpoint: "form_filled", workerTaskId: null as string | null, question: null as unknown, confirmedAnswers: answers,
@@ -148,7 +149,7 @@ async function fixture(kind: "reviewed" | "legacy" | "objective" = "reviewed") {
     agentItem: { findFirst: findFirst([graph]) },
     agentArtifactVersion: { findFirst: vi.fn(async ({ where, select }: Query & { select: { reviews: Query & { take: number } } }) =>
       matches(draft, where) ? { ...draft, reviews: reviews.filter(row => matches(row, select.reviews.where)).slice(0, select.reviews.take) } : null) },
-    resume: { findFirst: findFirst([resume]) },
+    resume: { findFirst: findFirst([taskResume]) },
     coverLetter: { findFirst: findFirst([cover]) },
     agentEvent: { findFirst: findFirst(events) },
     $queryRaw: vi.fn(async (sql: string[] | { text: string }) => {
@@ -188,7 +189,7 @@ async function fixture(kind: "reviewed" | "legacy" | "objective" = "reviewed") {
     return lockAndReadReviewedSubmitMaterial(client, input)
   }
   const expected = { mode: reviewed ? "reviewed" : "legacy", resourceHash, materialHash, answersHash, scopeHash: approval.scopeHash }
-  return { input, client, tx, trace, locks, read, locked, expected, scopeInput, session, job, resume, cover, persona, fill, task, approval, base,
+  return { input, client, tx, trace, locks, read, locked, expected, scopeInput, session, job, resume, baseResume, cover, persona, fill, task, approval, base,
     artifacts, start, starts, filler, fillers, source, graph, head, draft, review, reviews, audit, events }
 }
 
@@ -205,6 +206,19 @@ describe("reviewed submit material", () => {
     expect(state.trace).toEqual(["hint", "source-fence", "verify-fence", "session", "turn", "task", "job", "approval",
       "source-read", "source-read", "source-read"])
     expect(state.tx.subAgentTask.findMany).toHaveBeenCalledOnce()
+  })
+
+  it("rejects an approved task Resume ID that differs from the base Resume in the committed source digest", async () => {
+    const state = await fixture("reviewed", "application-resume-2")
+    expect(state.task.resumeId).not.toBe(state.baseResume.id)
+    await expect(state.locked()).resolves.toEqual(unavailable)
+  })
+
+  it("rejects same-ID base Resume content drift from the committed source digest", async () => {
+    const state = await fixture()
+    expect(state.task.resumeId).toBe(state.resume.id)
+    state.resume.content = { title: "Changed base resume bytes" }
+    await expect(state.read()).resolves.toEqual(unavailable)
   })
 
   it.each(["legacy", "objective"] as const)("preserves the approved %s v1 artifact and existing resource encoding", async kind => {

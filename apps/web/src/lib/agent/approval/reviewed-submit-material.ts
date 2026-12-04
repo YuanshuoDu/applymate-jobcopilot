@@ -120,7 +120,7 @@ export async function resolveReviewedSubmitMaterial(tx: Tx, input: ReviewedSubmi
     const reviewed = await bindReviewedApplicationSubmissionMaterial(legacy, binding.proof)
     if (!reviewed) return UNAVAILABLE
     material = reviewed
-    if (!await currentReviewedSource(tx, userId, sessionId, binding.proof)) return UNAVAILABLE
+    if (!await currentReviewedSource(tx, userId, sessionId, binding.proof, task.resumeId)) return UNAVAILABLE
   } else if (starts.length !== 0) return UNAVAILABLE
   const answersHash = await hashAgentReceiptValue("answers", task.confirmedAnswers ?? null)
   const manifest = buildApplicationSubmissionManifest(material, answersHash)
@@ -189,7 +189,7 @@ function validBase(row: Pick<Prisma.AgentArtifactGetPayload<{}>, "id" | "userId"
     && row.evidenceRefs.length === 1 && row.evidenceRefs[0] === ref
     && isApplicationSubmissionManifest(row.content) && hashArtifactContent(row.content) === expectedHash
 }
-async function currentReviewedSource(tx: Tx, userId: string, sessionId: string, proof: ReviewedApplicationMaterialProof): Promise<boolean> {
+async function currentReviewedSource(tx: Tx, userId: string, sessionId: string, proof: ReviewedApplicationMaterialProof, resumeId: string): Promise<boolean> {
   const { sourceTurnId, rootTaskId, jobId, version, artifactId, contentHash, sourceDigest } = proof
   const source = await tx.agentTurn.findFirst({
     where: { id: sourceTurnId, rootTaskId, userId, sessionId, source: "user", executionMode: "canonical_task_graph", status: "completed" },
@@ -223,7 +223,7 @@ async function currentReviewedSource(tx: Tx, userId: string, sessionId: string, 
     const current = await readAgentSelectedJobMaterial({ query: async <T>(sql: string, params: readonly AgentSelectedJobQueryParameter[]) => ({
       rows: await tx.$queryRawUnsafe<T[]>(sql, ...params),
     }) }, { userId, jobId })
-    return current.preparation.jobId === jobId && current.preparation.sourceDigest === sourceDigest
+    return current.baseResume.id === resumeId && current.preparation.jobId === jobId && current.preparation.sourceDigest === sourceDigest
   } catch (error) {
     if (error instanceof Error && ["selected_job_not_found", "selected_job_base_resume_missing", "selected_job_material_invalid"].includes(error.message)) return false
     throw error
