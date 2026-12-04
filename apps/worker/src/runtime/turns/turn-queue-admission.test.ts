@@ -62,6 +62,15 @@ describe("canonical Turn queue admission", () => {
     expect(claimApproved).not.toHaveBeenCalled()
   })
 
+  it("does not route a captured reviewed-submit origin reservation through terminal-only fallback", async () => {
+    claimOrdinary.mockRejectedValueOnce(new TurnActiveReviewedFillClaimRequiredError())
+
+    await expect(claimCanonicalTurnQueueLease({ pool, payload, jobId: currentJobId, now: () => startedAt, leaseMs })).resolves.toBeNull()
+
+    expect(claimOrdinary).toHaveBeenCalledOnce()
+    expect(claimApproved).not.toHaveBeenCalled()
+  })
+
   it.each([0, 17])("claims verified generation %i before ordinary admission can take ownership", async generation => {
     claimOrdinary.mockResolvedValueOnce({ ...lease })
     claimApproved.mockResolvedValueOnce(lease)
