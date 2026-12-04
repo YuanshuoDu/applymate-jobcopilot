@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => {
   const client = { query: vi.fn(), release: vi.fn() }
   const pool = { connect: vi.fn(async () => client) }
   return {
-    client, pool, getPool: vi.fn(() => pool), inspect: vi.fn(),
+    client, pool, getPool: vi.fn(() => pool), inspect: vi.fn(), claim: vi.fn(),
     isUserActive: vi.fn(), evaluate: vi.fn(), rateLimit: vi.fn(),
   }
 })
@@ -17,6 +17,10 @@ vi.mock("../db/application-task-state.js", () => ({ isUserActive: mocks.isUserAc
 vi.mock("../db/reviewed-application-submit-pre-arm.js", () => ({ inspectQueuedReviewedSubmissionReadiness: mocks.inspect }))
 vi.mock("./unattended-apply-control.js", () => ({ evaluateUnattendedApplyControl: mocks.evaluate }))
 vi.mock("../rate-limit.js", () => ({ checkRateLimit: mocks.rateLimit }))
+vi.mock("./application-completed-fill-claim.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./application-completed-fill-claim.js")>(),
+  claimCompletedFillSubmission: mocks.claim,
+}))
 
 const ownerToken = "bull-worker-lock-token"
 const identity = {
@@ -59,6 +63,7 @@ beforeEach(() => {
   mocks.evaluate.mockResolvedValue({ allowed: true, flow: "greenhouse" })
   mocks.rateLimit.mockResolvedValue({ allowed: true })
   mocks.inspect.mockResolvedValue({ kind: "ready" })
+  mocks.claim.mockResolvedValue({})
 })
 
 describe("private completed Fill admission", () => {
@@ -72,6 +77,7 @@ describe("private completed Fill admission", () => {
       workerTaskId: target.workerTaskId, executionId: expect.any(String),
     })
     expect(Object.isFrozen(scope)).toBe(true)
+    expect(onReady.mock.calls[0]?.[1]).toBe(await mocks.claim.mock.results[0]?.value)
     expect(mocks.pool.connect).toHaveBeenCalledOnce()
     expect(mocks.client.query).toHaveBeenNthCalledWith(1, "BEGIN")
     expect(mocks.client.query).toHaveBeenNthCalledWith(2, "SELECT set_config($1, $2, true)", ["app.user_id", identity.userId])

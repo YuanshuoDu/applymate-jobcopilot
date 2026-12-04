@@ -95,36 +95,43 @@ export async function claimUnattendedSubmission(
   workerTaskId: string,
 ): Promise<SubmissionClaim> {
   if (!workerTaskId.trim()) return "unavailable";
-  const outcome = await withExactSubmissionWrite(pool, identity, "claim_unattended_submission", async client => {
-    const approval = await client.query(
-      `SELECT 1 FROM "agent_approvals"
-       WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3 AND "turnId" = $4 AND "taskId" = $5
-         AND "jobId" = $6 AND "type" = 'submit_application' AND "toolCallId" = 'application-submit:' || $5
-         AND "status" = 'approved' AND "scopeHash" = $7 AND "expiresAt" > NOW()
-         AND "payload"->>'applicationTaskId' = $5 AND "payload"->>'jobId' = $6 FOR UPDATE`,
-      [identity.approvalId, identity.userId, identity.sessionId, identity.fillTurnId, identity.applicationTaskId,
-        identity.jobId, identity.constraintHash],
-    );
-    if (approval.rowCount !== 1) return "unavailable" as const;
-    const task = await client.query(
-      `UPDATE "application_tasks" SET "checkpoint" = 'browser_active', "updatedAt" = NOW()
-       WHERE "id" = $1 AND "userId" = $2 AND "jobId" = $3 AND "sessionId" = $4 AND "fillTurnId" = $5
-         AND "workerTaskId" = $6 AND "status" = 'filling' AND "checkpoint" = 'submission_authorized'
-         AND EXISTS (SELECT 1 FROM "User" u WHERE u."id" = $2 AND u."accountStatus" = 'active')
-         AND EXISTS (SELECT 1 FROM "Job" j WHERE j."id" = $3 AND j."userId" = $2 AND j."status" = 'saved' AND j."workflowState" = 'queued')
-       RETURNING "id"`,
-      [identity.applicationTaskId, identity.userId, identity.jobId, identity.sessionId, identity.fillTurnId, workerTaskId],
-    );
-    if (task.rowCount !== 1) return "unavailable" as const;
-    const job = await client.query(
-      `UPDATE "Job" SET "workflowState" = 'submitting', "updatedAt" = NOW()
-       WHERE "id" = $1 AND "userId" = $2 AND "status" = 'saved' AND "workflowState" = 'queued' RETURNING "id"`,
-      [identity.jobId, identity.userId],
-    );
-    if (job.rowCount !== 1) throw new Error("Application Job changed during its exact submit claim.");
-    return "claimed" as const;
-  });
+  const outcome = await withExactSubmissionWrite(pool, identity, "claim_unattended_submission", client =>
+    claimUnattendedSubmissionWithClient(client, identity, workerTaskId));
   return outcome.kind === "current" ? outcome.value : "superseded";
+}
+
+/** Caller holds the exact attempt fence and owns the transaction. */
+export async function claimUnattendedSubmissionWithClient(
+  client: PoolClient, identity: ApplicationSubmitIdentity, workerTaskId: string,
+): Promise<Exclude<SubmissionClaim, "superseded">> {
+  if (!workerTaskId.trim()) return "unavailable";
+  const approval = await client.query(
+    `SELECT 1 FROM "agent_approvals"
+     WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3 AND "turnId" = $4 AND "taskId" = $5
+       AND "jobId" = $6 AND "type" = 'submit_application' AND "toolCallId" = 'application-submit:' || $5
+       AND "status" = 'approved' AND "scopeHash" = $7 AND "expiresAt" > NOW()
+       AND "payload"->>'applicationTaskId' = $5 AND "payload"->>'jobId' = $6 FOR UPDATE`,
+    [identity.approvalId, identity.userId, identity.sessionId, identity.fillTurnId, identity.applicationTaskId,
+      identity.jobId, identity.constraintHash],
+  );
+  if (approval.rowCount !== 1) return "unavailable" as const;
+  const task = await client.query(
+    `UPDATE "application_tasks" SET "checkpoint" = 'browser_active', "updatedAt" = NOW()
+     WHERE "id" = $1 AND "userId" = $2 AND "jobId" = $3 AND "sessionId" = $4 AND "fillTurnId" = $5
+       AND "workerTaskId" = $6 AND "status" = 'filling' AND "checkpoint" = 'submission_authorized'
+       AND EXISTS (SELECT 1 FROM "User" u WHERE u."id" = $2 AND u."accountStatus" = 'active')
+       AND EXISTS (SELECT 1 FROM "Job" j WHERE j."id" = $3 AND j."userId" = $2 AND j."status" = 'saved' AND j."workflowState" = 'queued')
+     RETURNING "id"`,
+    [identity.applicationTaskId, identity.userId, identity.jobId, identity.sessionId, identity.fillTurnId, workerTaskId],
+  );
+  if (task.rowCount !== 1) return "unavailable" as const;
+  const job = await client.query(
+    `UPDATE "Job" SET "workflowState" = 'submitting', "updatedAt" = NOW()
+     WHERE "id" = $1 AND "userId" = $2 AND "status" = 'saved' AND "workflowState" = 'queued' RETURNING "id"`,
+    [identity.jobId, identity.userId],
+  );
+  if (job.rowCount !== 1) throw new Error("Application Job changed during its exact submit claim.");
+  return "claimed" as const;
 }
 
 /** Resolves a browser claim only after its terminal BullMQ event and lock check. */

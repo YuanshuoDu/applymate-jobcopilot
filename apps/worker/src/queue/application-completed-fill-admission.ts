@@ -5,13 +5,15 @@ import type { Pool, PoolClient } from "pg"
 import { getPool } from "../db/apply-results.js"
 import { isUserActive, type ApplicationSubmissionStartScope } from "../db/application-task-state.js"
 import { inspectQueuedReviewedSubmissionReadiness } from "../db/reviewed-application-submit-pre-arm.js"
+import type { CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
 import { checkRateLimit } from "../rate-limit.js"
 import { matchesSubmitJobPayload, type SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 import { evaluateUnattendedApplyControl } from "./unattended-apply-control.js"
+import { claimCompletedFillSubmission, matchesCompletedFillDelivery } from "./application-completed-fill-claim.js"
 
 const admissionBrand: unique symbol = Symbol("completedFillAdmission")
 export type CompletedFillAdmission = Readonly<{ [admissionBrand]: true }>
-type ReadyHandler = (scope: Readonly<ApplicationSubmissionStartScope>) => Promise<void>
+type ReadyHandler = (scope: Readonly<ApplicationSubmissionStartScope>, binding: CompletedFillSubmitReservationBinding) => Promise<void>
 type AdmissionBinding = {
   readonly target: SubmitOutboxIntent
   readonly onReady: ReadyHandler
@@ -45,7 +47,7 @@ function unavailable(): UnrecoverableError {
   return new UnrecoverableError("completed_fill_admission_unavailable")
 }
 
-/** A configured Worker processes only its bound attempt. Its handler owns claim and subsequent writes. */
+/** A configured Worker processes only its bound attempt. */
 export function createCompletedFillJobProcessor(admission: CompletedFillAdmission, isQueuePaused: () => Promise<boolean>) {
   const binding = bindings.get(admission)
   return async (job: Job<ApplyTaskPayload>, token?: string, signal?: AbortSignal): Promise<void> => {
@@ -80,8 +82,13 @@ export function createCompletedFillJobProcessor(admission: CompletedFillAdmissio
     }
 
     binding.handedOff = true
+    let reservationBinding: CompletedFillSubmitReservationBinding
     try {
-      await onReady(scope)
+      reservationBinding = await claimCompletedFillSubmission(getPool(), scope, target, () => !binding.revoked && !signal?.aborted
+        && job.id === target.workerTaskId && matchesSubmitJobPayload(job.data, target))
+    } catch { throw unavailable() }
+    try {
+      await onReady(scope, reservationBinding)
     } catch {
       throw new UnrecoverableError("completed_fill_handoff_failed")
     }
@@ -115,14 +122,7 @@ async function observeBoundReadiness(
     const observation = await inspectQueuedReviewedSubmissionReadiness(pool, client as PoolClient, scope)
     if (observation.kind !== "ready" && observation.kind !== "not_ready") throw unavailable()
     // The readiness reader checks intent identity and material. Bind the full delivery and destination under its locks.
-    const delivery = await client.query<{ exact: boolean }>(`SELECT job."url" = $3 AND EXISTS (
-      SELECT 1 FROM "agent_outbox" AS outbox WHERE outbox."topic" = 'application.submit.dispatch'
-        AND outbox."aggregateId" = $4 AND outbox."payload"->>'workerTaskId' = $5
-        AND outbox."payload"->'submitPayload' = $6::jsonb) AS "exact"
-      FROM "Job" AS job WHERE job."id" = $1 AND job."userId" = $2 LIMIT 2`,
-    [scope.jobId, scope.userId, target.submitPayload.applyUrl, scope.sessionId, scope.workerTaskId,
-      JSON.stringify(target.submitPayload)])
-    if (delivery.rows.length !== 1 || delivery.rows[0]?.exact !== true) throw unavailable()
+    if (!await matchesCompletedFillDelivery(client, scope, target)) throw unavailable()
     commitSent = true
     if ((await client.query("COMMIT")).command !== "COMMIT") throw unavailable()
     open = false
