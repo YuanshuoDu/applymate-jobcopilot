@@ -85,6 +85,30 @@ describe("exact committed agenda supersession", () => {
     expect(query.mock.calls[1]?.[0]).toContain(`event."payload"->'payload'->>'stepId' = $3`)
   })
 
+  it("reconstructs only the exact retired Step and its pending accepted steer", async () => {
+    const retiredStep = { ...step, taskId: owner.rootTaskId, attempt: 1, inputThroughSequence: "9", consumedInputIds: step.inputIds,
+      status: "interrupted", errorCode: "agenda_superseded_by_steer", finishReason: null, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
+    const close = { ...agendaRow, id: "retired-close", type: "step.completed", sequence: "12", causationId: steer.eventId,
+      idempotencyKey: `turn:${owner.turnId}:event:step-agenda-superseded:${step.id}`,
+      payload: { stepId: step.id, taskId: owner.rootTaskId, status: "interrupted", errorCode: "agenda_superseded_by_steer" } }
+    const load = (events: readonly unknown[], persistedStep = retiredStep, inputRows: readonly unknown[] = [row]) => {
+      const query = vi.fn(async (sql: string) => ({ rows: sql.includes('FROM "agent_steps" WHERE') ? [persistedStep]
+        : sql.includes('FROM "agent_events" AS event') ? events
+          : sql.includes('FROM "agent_steps" AS step JOIN "agent_events" AS started') ? [startRow]
+            : sql.includes('FROM "agent_inputs" AS input') ? inputRows : [] }))
+      return readStoredAgendaPredecessor({ query } as unknown as Pick<pg.PoolClient, "query">, owner, step.id)
+    }
+    const exact = await load([agendaRow, close])
+    expect(exact?.step).toEqual(step)
+    expect(exact?.closure).toMatchObject({ agendaId: agenda.eventId, closeId: close.id, steer })
+    for (const events of [[agendaRow], [agendaRow, close, { ...close, id: "duplicate" }],
+      [agendaRow, { ...close, userId: "foreign" }], [agendaRow, { ...close, causationId: "wrong" }]]) {
+      expect(await load(events)).toBeNull()
+    }
+    expect(await load([agendaRow, close], { ...retiredStep, inputTokens: 1 })).toBeNull()
+    expect(await load([agendaRow, close], retiredStep, [{ ...row, userId: "foreign" }])).toBeNull()
+  })
+
   it("binds the later input, accepted event and user message through the common owned relation", async () => {
     const { client, query } = fakeRows([row])
     await expect(readBoundAgendaSteer(client, owner, step.cursor)).resolves.toEqual(steer)
