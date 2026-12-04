@@ -2603,6 +2603,27 @@ function successiveFreshAdmissionObservations(output: readonly string[]): string
     .map(line => allowed.has(line.slice(prefix.length)) ? line.slice(prefix.length) : "other")
 }
 
+type CrashRootStep = { state: "captured"; id: string } | { state: "not_observed" | "missing" | "ambiguous" | "inconsistent" | "unavailable" }
+type CrashRootStepRow = { id: string; streamingCount: number; startCount: number; validStartCount: number; endCount: number }
+function classifyCrashRootStep(rows: readonly CrashRootStepRow[]): CrashRootStep {
+  const row = rows[0]
+  if (rows.length > 1 || (row?.streamingCount ?? 0) > 1 || (row?.startCount ?? 0) > 1) return { state: "ambiguous" }
+  if (!row || row.startCount === 0) return { state: "missing" }
+  if (typeof row.id !== "string" || !row.id || row.streamingCount !== 1 || row.startCount !== 1
+    || row.validStartCount !== 1 || row.endCount !== 0) return { state: "inconsistent" }
+  return { state: "captured", id: row.id }
+}
+function projectCrashSibling(capture: CrashRootStep, rows: readonly { count: number; matches: number }[]) {
+  if (capture.state !== "captured") return { capture: capture.state, siblingCount: "unavailable", capturedIsSibling: null }
+  const row = rows[0]
+  if (rows.length !== 1 || !row || !Number.isSafeInteger(row.count) || row.count < 0
+    || !Number.isSafeInteger(row.matches) || row.matches < 0 || row.matches > 1 || row.matches > row.count) {
+    return { capture: "captured", siblingCount: "unavailable", capturedIsSibling: null }
+  }
+  return { capture: "captured", siblingCount: row.count === 0 ? "none" : row.count === 1 ? "one" : "multiple",
+    capturedIsSibling: row.matches === 1 }
+}
+
 const SCOUT_HISTORY_ROOT_FAILURE_STAGES = new Set([
   "not_started", "second_worker_ready", "history_resumed", "parent_model_failed", "restored_final_graph",
 ])
@@ -8218,6 +8239,22 @@ describe("persisted TaskGraph wait scope", () => {
 })
 
 describe("compact TaskGraph wait failure diagnostics", () => {
+  it("captures only one exact unfinished Root model start", () => {
+    const row: CrashRootStepRow = { id: "private-step", streamingCount: 1, startCount: 1, validStartCount: 1, endCount: 0 }
+    expect(classifyCrashRootStep([row])).toEqual({ state: "captured", id: "private-step" })
+    expect(classifyCrashRootStep([{ ...row, streamingCount: 2 }])).toEqual({ state: "ambiguous" })
+    expect(classifyCrashRootStep([{ ...row, validStartCount: 0 }])).toEqual({ state: "inconsistent" })
+    expect(classifyCrashRootStep([{ ...row, endCount: 1 }])).toEqual({ state: "inconsistent" })
+    expect(classifyCrashRootStep([])).toEqual({ state: "missing" })
+  })
+  it("projects only bounded crash-step correlation and fails closed on malformed counts", () => {
+    const captured: CrashRootStep = { state: "captured", id: "private-step" }
+    expect(projectCrashSibling(captured, [{ count: 1, matches: 1 }])).toEqual({ capture: "captured", siblingCount: "one", capturedIsSibling: true })
+    expect(projectCrashSibling(captured, [{ count: 2, matches: 0 }])).toEqual({ capture: "captured", siblingCount: "multiple", capturedIsSibling: false })
+    expect(projectCrashSibling(captured, [{ count: 0, matches: 1 }])).toEqual({ capture: "captured", siblingCount: "unavailable", capturedIsSibling: null })
+    expect(projectCrashSibling({ state: "ambiguous" }, [])).toEqual({ capture: "ambiguous", siblingCount: "unavailable", capturedIsSibling: null })
+    expect(JSON.stringify(projectCrashSibling(captured, [{ count: 1, matches: 1 }]))).not.toContain("private-step")
+  })
   it("keeps successive fresh admission observations bounded and closed", () => {
     const prefix = "P3_SUCCESSIVE_REPLAN_FRESH_ADMISSION "
     expect(successiveFreshAdmissionObservations([
@@ -19965,6 +20002,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let acceptedBerlin: AcceptedLocationSteer | undefined
     let dublinAttemptBeforeRestart = 0
     let killedDublinDispatch: FixtureQueueJobIdentity | undefined
+    let crashRootStep: CrashRootStep = { state: "not_observed" }
     const assertMarker = (line: string, prefix: string, fields: RecordValue) => {
       let parsed: RecordValue | null = null
       try { parsed = record(JSON.parse(line.slice(prefix.length)) as unknown) } catch { /* marker remains invalid */ }
@@ -20336,12 +20374,50 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             stepStarted: row.stepStarted, agenda: row.agenda, modelStarted: row.modelStarted, stepCompleted: row.stepCompleted }
         } catch { return { relation: "unavailable" } }
       }
-      const [planReceipt, latestState, stepBoundary] = await Promise.all([readReceipt(), readLatestState(), readStepBoundary()])
+      const readCrashSibling = async () => {
+        if (crashRootStep.state !== "captured") return projectCrashSibling(crashRootStep, [])
+        try {
+          const query: QueryConfig<unknown[]> & { query_timeout: number } = {
+            text: `WITH owned AS (
+                     SELECT turn."id" AS "turnId", turn."sessionId", root."id" AS "rootId" FROM "agent_turns" turn
+                     JOIN "agent_sessions" session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+                     JOIN "sub_agent_tasks" root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
+                       AND root."turnId"=turn."id" AND root."rootTaskId"=root."id" AND root."parentTaskId" IS NULL AND root."role"='orchestrator'
+                     WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND root."id"=$4
+                   ), tail AS (
+                     SELECT step."id", step."ordinal", step."attempt", step."taskId", step."status", step."errorCode",
+                       row_number() OVER (ORDER BY step."ordinal" DESC, step."attempt" DESC) AS position
+                     FROM "agent_steps" step JOIN owned o ON step."sessionId"=o."sessionId" AND step."turnId"=o."turnId"
+                     WHERE step."taskId" IS NULL OR step."taskId"=o."rootId"
+                   ), siblings AS (
+                     SELECT other."id" FROM "agent_steps" other JOIN owned o ON other."sessionId"=o."sessionId" AND other."turnId"=o."turnId"
+                     JOIN tail latest ON latest.position=1 LEFT JOIN tail prior ON prior.position=2
+                     WHERE (other."taskId" IS NULL OR other."taskId"=o."rootId") AND other."id"<>latest."id"
+                       AND other."id" IS DISTINCT FROM prior."id"
+                       AND (other."ordinal">=COALESCE(prior."ordinal",0) OR other."status"='streaming')
+                   )
+                   SELECT (SELECT count(*)::int FROM siblings) AS count,
+                     (SELECT count(*)::int FROM siblings WHERE "id"=$5) AS matches
+                   FROM owned o JOIN tail latest ON latest.position=1 AND latest."taskId"=o."rootId"
+                     AND latest."status"='failed' AND latest."errorCode"='persistence_conflict'
+                   WHERE EXISTS (SELECT 1 FROM "agent_events" e WHERE e."sessionId"=o."sessionId" AND e."turnId"=o."turnId"
+                     AND e."taskId"=o."rootId" AND e."type"='cognitive.agenda' AND e."actor"='orchestrator' AND e."itemId" IS NULL
+                     AND e."correlationId"=latest."id" AND e."idempotencyKey"='turn:'||o."turnId"||':event:cognitive.agenda:'||latest."id")
+                   LIMIT 2`,
+            values: [value.turnId, value.sessionId, value.userId, rootTaskId, crashRootStep.id],
+            query_timeout: ANALYST_WAIT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+          }
+          const result = await pool!.query<{ count: number; matches: number }>(query)
+          return projectCrashSibling(crashRootStep, result.rows)
+        } catch { return projectCrashSibling(crashRootStep, []) }
+      }
+      const [planReceipt, latestState, stepBoundary, crashSibling] = await Promise.all([readReceipt(), readLatestState(), readStepBoundary(), readCrashSibling()])
       return {
         planCallMarkerObserved: resumeWorker?.output.some(line => line === "P3_SUCCESSIVE_REPLAN_PLAN_CALL_EMITTED") ?? false,
         planReceipt,
         latestState,
         stepBoundary,
+        postFailureCrashSibling: crashSibling,
         freshAdmission: successiveFreshAdmissionObservations(resumeWorker?.output ?? []),
         resumeWorkerFailure: startupFailureProjection(resumeWorker!, "after_berlin_plan_before_dublin_interrupt"),
       }
@@ -20857,6 +20933,35 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const dispatch = turnDispatchRow.rows[0]!
       const generation = dispatch.publishedAt === null ? dispatch.attemptCount : dispatch.attemptCount - 1
       if (!Number.isSafeInteger(generation) || generation < 0) throw new Error("Crash-cut dispatch generation was invalid")
+      if (turnAtCut.leaseOwnerId !== `p3-process-restart-successive-worker-${firstWorker.pid}`) crashRootStep = { state: "inconsistent" }
+      else try {
+        const query: QueryConfig<unknown[]> & { query_timeout: number } = {
+          text: `SELECT step."id",
+                   (SELECT count(*)::int FROM "agent_steps" s WHERE s."sessionId"=step."sessionId" AND s."turnId"=step."turnId"
+                     AND s."taskId"=step."taskId" AND s."status"='streaming') AS "streamingCount",
+                   (SELECT count(*)::int FROM "agent_events" e WHERE e."sessionId"=step."sessionId" AND e."turnId"=step."turnId"
+                     AND e."type"='model.started' AND (e."correlationId"=step."id" OR e."idempotencyKey"='turn:'||step."turnId"||':event:model-started:'||step."id")) AS "startCount",
+                   (SELECT count(*)::int FROM "agent_events" e WHERE e."sessionId"=step."sessionId" AND e."turnId"=step."turnId"
+                     AND e."taskId"=step."taskId" AND e."type"='model.started' AND e."actor"='orchestrator' AND e."itemId" IS NULL
+                     AND e."correlationId"=step."id" AND e."idempotencyKey"='turn:'||step."turnId"||':event:model-started:'||step."id") AS "validStartCount",
+                   (SELECT count(*)::int FROM "agent_events" e WHERE e."sessionId"=step."sessionId" AND e."turnId"=step."turnId"
+                     AND e."type" IN ('model.completed','model.failed') AND (e."correlationId"=step."id"
+                       OR e."idempotencyKey" IN ('turn:'||step."turnId"||':event:model-completed:'||step."id",'turn:'||step."turnId"||':event:model-failed:'||step."id"))) AS "endCount"
+                 FROM "agent_turns" turn JOIN "agent_sessions" session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+                 JOIN "sub_agent_tasks" root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId" AND root."turnId"=turn."id"
+                   AND root."rootTaskId"=root."id" AND root."parentTaskId" IS NULL AND root."role"='orchestrator'
+                   AND root."status"='running' AND root."leaseOwner"=$5 AND root."attemptCount"=1 AND root."leaseExpiresAt">clock_timestamp()
+                 JOIN LATERAL (SELECT candidate.* FROM "agent_steps" candidate WHERE candidate."sessionId"=turn."sessionId"
+                   AND candidate."turnId"=turn."id" AND candidate."taskId"=root."id" ORDER BY candidate."ordinal" DESC, candidate."attempt" DESC LIMIT 1) step ON true
+                 WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND root."id"=$4
+                   AND turn."status"='in_progress' AND turn."leaseOwnerId"=$5 AND turn."leaseVersion"=$6 AND turn."leaseExpiresAt">clock_timestamp()
+                   AND step."status"='streaming' AND step."attempt"=1 LIMIT 2`,
+          values: [value.turnId, value.sessionId, value.userId, rootTaskId, turnAtCut.leaseOwnerId, turnAtCut.leaseVersion],
+          query_timeout: ANALYST_WAIT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+        }
+        const result = await pool!.query<CrashRootStepRow>(query)
+        crashRootStep = classifyCrashRootStep(result.rows)
+      } catch { crashRootStep = { state: "unavailable" } }
       firstWorker.fixtureScopes = [...firstWorker.fixtureScopes ?? [], { sessionId: value.sessionId, turnId: value.turnId,
         selectedQueueName: dublinDispatchIdentity.queueName, selectedTaskIds: [dublinTaskId] }]
       noteFixtureSigkillSubagentJob(firstWorker, dublinDispatchIdentity, value.userId, dublinAtCrash.attemptCount)
