@@ -40,9 +40,19 @@ export async function runApplySubmitStrategy(
   const approvedTurnScope = context.state.approvedTurnScope;
   if (payload.operation !== "submit" || !submissionIdentity) return runBrowserFlow();
   if (!approvedTurnScope) throw new Error("Approved application submission is missing its durable Turn scope.");
-  const observeRoute = async (result: HarnessResult): Promise<HarnessResult> => {
+  const observeRoute = async (result: HarnessResult, reviewed = false): Promise<HarnessResult> => {
     const activeRouteWork = context.state.submissionRouteState.work;
-    if (activeRouteWork) await activeRouteWork;
+    try { if (activeRouteWork) await activeRouteWork; }
+    finally {
+      if (reviewed && process.env.CI === "true" && process.env.APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED === "true") {
+        const { state } = context;
+        const stage = state.submissionRequestStarted ? "request_started"
+          : state.submissionFenceUnavailable ? "fence_unavailable"
+            : state.submissionCandidateSeen ? "candidate_without_marker"
+              : state.armedSubmissionIntent ? "armed_no_candidate" : "not_armed";
+        try { process.stdout.write(`REVIEWED_SUBMIT_ROUTE_STAGE ${stage}\n`); } catch { /* Diagnostics cannot change submit behavior. */ }
+      }
+    }
     return context.state.submissionAcknowledgementUncertain
       ? { ...result, status: "manual", error: UNCONFIRMED_SUBMISSION_MESSAGE }
       : result;
@@ -54,7 +64,7 @@ export async function runApplySubmitStrategy(
   });
   const submitReviewed = context.state.flow === "greenhouse" && context.payload.dryRun !== true && runReviewedBrowserFlow
     ? createReviewedBrowserApplicationSubmitProvider({
-        run: async (letter, beforeSubmit) => observeRoute(await runReviewedBrowserFlow(letter, beforeSubmit)),
+        run: async (letter, beforeSubmit) => observeRoute(await runReviewedBrowserFlow(letter, beforeSubmit), true),
         confirmationId: "application:" + applicationTaskId,
         postSubmitUrl: () => page.url(),
       })
