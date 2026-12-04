@@ -82,6 +82,13 @@ describe("active reviewed Fill delivery routing", () => {
     expect(await hasActiveReviewedFillOrigin(client({ active: false }), "session", "turn")).toBe(false)
     await expect(hasActiveReviewedFillOrigin(client(null), "session", "turn")).rejects.toThrow("active_reviewed_fill_origin_unavailable")
   })
+  it("checks the entire Session and tenant reclaim prefix when a malformed dispatch has no Turn", async () => {
+    const fake = client({ active: false })
+    expect(await hasActiveReviewedFillOrigin(fake, "session", "", { id: "dispatch", idempotencyKey: "malformed" })).toBe(false)
+    const call = vi.mocked(fake.query).mock.calls.find(([sql]) => typeof sql === "string" && sql.includes("AS active"))
+    expect(call?.[0]).toContain(`($2='' OR app."fillTurnId"=$2)`)
+    expect(call?.[1]).toEqual(["session", "", "active-reviewed-fill-reclaim:v1:", "user", "dispatch", "malformed"])
+  })
   it("can reject a deleted Turn without requiring that Turn to exist", async () => {
     const connection = client({ active: false })
     expect(await hasActiveReviewedFillOrigin(connection, "session", "deleted-turn")).toBe(false)

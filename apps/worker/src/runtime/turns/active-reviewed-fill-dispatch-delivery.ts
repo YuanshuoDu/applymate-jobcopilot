@@ -22,11 +22,11 @@ export async function hasActiveReviewedFillOrigin(client: PoolClient, sessionId:
     EXISTS (SELECT 1 FROM "agent_outbox" WHERE left("idempotencyKey",length($3))=$3)
     OR EXISTS (SELECT 1 FROM "application_tasks" AS app JOIN "application_task_events" AS event
       ON event."taskId"=app."id" AND event."type"='reviewed_fill_submit_generation_captured'
-      WHERE app."fillTurnId"=$2 AND app."sessionId"=$1 AND app."userId"=$4)
+      WHERE ($2='' OR app."fillTurnId"=$2) AND app."sessionId"=$1 AND app."userId"=$4)
     OR EXISTS (SELECT 1 FROM "agent_outbox" AS link WHERE (link."topic"='agent.reviewed-fill.active-dispatch-link.v1'
       OR left(link."idempotencyKey",length('active-reviewed-fill-dispatch-link:v1:'))='active-reviewed-fill-dispatch-link:v1:')
       AND (link."payload"->>'dispatchId'=$5 OR link."payload"->>'dispatchKey'=$6))
-    ) AS active`, [sessionId, turnId, activeReviewedFillReclaimKeyPrefix(turnId), userId, dispatch?.id ?? null, dispatch?.idempotencyKey ?? null])
+    ) AS active`, [sessionId, turnId, turnId ? activeReviewedFillReclaimKeyPrefix(turnId) : "active-reviewed-fill-reclaim:v1:", userId, dispatch?.id ?? null, dispatch?.idempotencyKey ?? null])
   if (result.rows.length !== 1 || typeof result.rows[0]?.active !== "boolean") throw new Error("active_reviewed_fill_origin_unavailable")
   return result.rows[0].active
 }

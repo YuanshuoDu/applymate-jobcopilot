@@ -14,7 +14,7 @@ beforeEach(() => {
   vi.mocked(hasActiveReviewedFillOrigin).mockResolvedValue(false)
 })
 
-function privateDeliveryFixture(privateKey: string, staleMutation?: "attemptCount" | "payload" | "publish" | "commitRollback") {
+function privateDeliveryFixture(privateKey: string, staleMutation?: "attemptCount" | "payload" | "publish" | "commitRollback" | "rollbackFailure") {
   const calls: Array<[string, unknown[]?]> = []
   const payload = { turnId: "turn-private", sessionId: "session-private", ownerId: "recovery-worker" }
   let outbox = { id: "dispatch-private", aggregateId: payload.sessionId, payload, attemptCount: 8,
@@ -24,11 +24,12 @@ function privateDeliveryFixture(privateKey: string, staleMutation?: "attemptCoun
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       if (sql === "COMMIT") return { rows: [], rowCount: 0, command: ++commits === 2 && staleMutation === "commitRollback" ? "ROLLBACK" : "COMMIT" }
+      if (sql === "ROLLBACK") return { rows: [], rowCount: 0, command: staleMutation === "rollbackFailure" ? "UNKNOWN" : "ROLLBACK" }
       calls.push([sql, params])
       if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(sql)) return { rows: [], rowCount: 0 }
       if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) {
         const selected = { ...outbox, payload: { ...outbox.payload } }
-        if (staleMutation && staleMutation !== "publish" && staleMutation !== "commitRollback" && !mutated) {
+        if (staleMutation && staleMutation !== "publish" && staleMutation !== "commitRollback" && staleMutation !== "rollbackFailure" && !mutated) {
           mutated = true
           outbox = staleMutation === "attemptCount" ? { ...outbox, attemptCount: 9 }
             : { ...outbox, payload: { ...outbox.payload, ownerId: "replacement-worker" } }
@@ -75,7 +76,7 @@ describe("recovery scanner queue delivery", () => {
     const fake = privateDeliveryFixture("")
     const queue = { add: vi.fn().mockRejectedValueOnce(new Error("unknown queue result")).mockResolvedValueOnce(undefined) }
     vi.mocked(classifyActiveReviewedFillDispatch).mockResolvedValue("private")
-    await expect(dispatchPendingTurnOutbox(fake.pool, queue, 1, { activeReviewedFill: true })).rejects.toThrow("turn_dispatch_delivery_uncertain")
+    await expect(dispatchPendingTurnOutbox(fake.pool, queue, 1, { activeReviewedFill: true })).resolves.toBe(0)
     expect(fake.outbox).toMatchObject({ attemptCount: 8, publishedAt: null, lastError: null })
     expect(fake.calls.some(([sql]) => sql.startsWith('UPDATE "agent_outbox" AS dispatch'))).toBe(false)
     await expect(dispatchPendingTurnOutbox(fake.pool, queue, 1, { activeReviewedFill: true })).resolves.toBe(1)
@@ -100,6 +101,15 @@ describe("recovery scanner queue delivery", () => {
     await expect(dispatchPendingTurnOutbox(fake.pool, queue, 1, { activeReviewedFill: true })).rejects.toThrow("turn_dispatch_delivery_uncertain")
     expect(fake.client.release).toHaveBeenLastCalledWith(true)
     expect(fake.calls.some(([sql]) => sql.startsWith('UPDATE "agent_outbox" AS dispatch'))).toBe(false)
+  })
+
+  it("stops and discards the connection when a private enqueue rollback is unconfirmed", async () => {
+    const fake = privateDeliveryFixture("", "rollbackFailure")
+    const queue = { add: vi.fn().mockRejectedValue(new Error("unknown queue result")) }
+    vi.mocked(classifyActiveReviewedFillDispatch).mockResolvedValue("private")
+    await expect(dispatchPendingTurnOutbox(fake.pool, queue, 1, { activeReviewedFill: true })).rejects.toThrow("turn_dispatch_delivery_uncertain")
+    expect(fake.client.release).toHaveBeenLastCalledWith(true)
+    expect(fake.outbox).toMatchObject({ attemptCount: 8, publishedAt: null, lastError: null })
   })
 
   it("does not enqueue a blocked private row and does not opt in by default", async () => {
@@ -155,6 +165,21 @@ describe("recovery scanner queue delivery", () => {
     const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool
     await expect(dispatchPendingTurnOutbox(pool, { add: vi.fn() })).resolves.toBe(0)
     expect(client.query.mock.calls.some(([sql]) => /^(UPDATE|INSERT)/.test(sql))).toBe(false)
+  })
+
+  it("retains ordinary malformed-row quarantine when its Turn cannot be derived and no private origin exists", async () => {
+    const row = { id: "dispatch-1", aggregateId: "session-1", idempotencyKey: "malformed-key",
+      payload: { unrelated: true }, attemptCount: 0, lastError: null, publishedAt: null }
+    const client = { query: vi.fn(async (sql: string) => {
+      if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) return { rows: [row], rowCount: 1 }
+      if (sql.includes('SELECT session."id"')) return { rows: [{ id: row.aggregateId }], rowCount: 1 }
+      if (sql.startsWith('UPDATE "agent_outbox" AS dispatch')) return { rows: [{ id: row.id }], rowCount: 1 }
+      return { rows: [], rowCount: 0 }
+    }), release: vi.fn() }
+    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool
+    await expect(dispatchPendingTurnOutbox(pool, { add: vi.fn() })).resolves.toBe(0)
+    expect(vi.mocked(hasActiveReviewedFillOrigin).mock.calls[0]?.[2]).toBe("")
+    expect(client.query.mock.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(true)
   })
 
   it("continues to a separate ordinary row after a blocked private row", async () => {

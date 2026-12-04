@@ -63,6 +63,7 @@ export async function dispatchPendingTurnOutbox(
     let queueAddFailed = false
     let queueAddFailure: unknown
     let activePrivate = false
+    let rollbackConfirmed = false
     try {
       const outcome = await withDeliveryTransaction<DispatchOutcome>(pool, async (client) => {
         // Keep the session fence held across queue.add and the publish mark. A
@@ -133,7 +134,7 @@ export async function dispatchPendingTurnOutbox(
         )
         if (published.rowCount !== 1 || published.rows[0]?.id !== row.id) throw new Error("turn_dispatch_publish_unconfirmed")
         return "published"
-      })
+      }, () => { rollbackConfirmed = true })
       if (outcome === "skipped") continue
       if (outcome === "poisoned") {
         console.error("[turn-dispatch] quarantined outbox row with invalid session/Turn lineage:", row.id)
@@ -142,6 +143,7 @@ export async function dispatchPendingTurnOutbox(
     } catch (error: unknown) {
       if (queueAddFailed) {
         // A queue rejection can still mean Redis accepted the same job ID.
+        if (activePrivate && rollbackConfirmed) continue
         if (activePrivate) throw new Error("turn_dispatch_delivery_uncertain", { cause: error })
         await markDispatchError(pool, row, "queue_add_failed", false, payload.turnId)
         throw queueAddFailure ?? error
@@ -157,7 +159,7 @@ export async function dispatchPendingTurnOutbox(
   return dispatched
 }
 
-async function withDeliveryTransaction<T>(pool: LeasePool, work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+async function withDeliveryTransaction<T>(pool: LeasePool, work: (client: pg.PoolClient) => Promise<T>, onRollback: () => void): Promise<T> {
   const client = await pool.connect()
   let begun = false, commitStarted = false, destroy = false
   try {
@@ -172,7 +174,10 @@ async function withDeliveryTransaction<T>(pool: LeasePool, work: (client: pg.Poo
   } catch (error: unknown) {
     if (commitStarted || !begun) destroy = true
     if (begun) {
-      try { if ((await client.query("ROLLBACK")).command !== "ROLLBACK") destroy = true }
+      try {
+        if ((await client.query("ROLLBACK")).command !== "ROLLBACK") destroy = true
+        else if (!commitStarted) onRollback()
+      }
       catch { destroy = true }
     }
     throw error
@@ -181,9 +186,10 @@ async function withDeliveryTransaction<T>(pool: LeasePool, work: (client: pg.Poo
 
 async function quarantineMalformedDispatch(pool: LeasePool, row: OutboxRow): Promise<void> {
   const identity = payloadIdentity(row.payload)
-  const turnId = dispatchTurnId(row.idempotencyKey)
+  const keyTurn = dispatchTurnId(row.idempotencyKey)
+  const turnId = keyTurn || identity.turnId || ""
   const raw = row.payload && typeof row.payload === "object" && !Array.isArray(row.payload) ? row.payload as Record<string, unknown> : null
-  if (!turnId || (identity.turnId && identity.turnId !== turnId)
+  if ((keyTurn && identity.turnId && identity.turnId !== keyTurn)
     || (typeof raw?.ownerId === "string" && raw.ownerId.startsWith("active-reviewed-fill-recovery:"))) return
   await withTransaction(pool, async client => {
     const session = await client.query<{ id: string }>(`SELECT session."id" FROM "agent_sessions" AS session WHERE session."id"=$1 FOR UPDATE`, [row.aggregateId])
