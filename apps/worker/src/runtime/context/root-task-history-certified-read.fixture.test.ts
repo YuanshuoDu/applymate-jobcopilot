@@ -1,7 +1,7 @@
 import type { HarnessModelRequest, ModelStreamEvent } from "@jobcopilot/agent-model"
 import type { Pool } from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { createCertifiedHistoryModelScript, startCertifiedHistoryCurrentTurn } from "./root-task-history-certified-read.fixture.js"
+import { classifyCertifiedHistoryScoutDiagnostic, createCertifiedHistoryModelScript, startCertifiedHistoryCurrentTurn } from "./root-task-history-certified-read.fixture.js"
 
 const mocks = vi.hoisted(() => ({ start: vi.fn(), claim: vi.fn(), release: vi.fn(), runtime: vi.fn(), close: vi.fn(), query: vi.fn(), done: vi.fn() }))
 vi.mock("@/lib/agent/control-plane/commands/agent-command-service", () => ({
@@ -12,6 +12,40 @@ vi.mock("../canonical-turn-runtime.js", () => ({ createCanonicalTurnRuntime: moc
 vi.mock("../subagents/pg-task-graph-command-port.js", () => ({ createPgTaskGraphCommandPort: () => ({}) }))
 
 const emptyRequest = { messages: [], tools: [], signal: new AbortController().signal } as unknown as HarnessModelRequest
+
+describe("bounded Scout diagnostics", () => {
+  it("keeps only allowlisted labels and bounded counts", () => {
+    expect(classifyCertifiedHistoryScoutDiagnostic({ rounds: 2, execution: "returned", errorName: "TurnEngineError",
+      errorCode: "42501", failureReason: "invalid_structured_result", structuredFailure: "evidence_binding_invalid",
+      searchCalls: 1, searchCompleted: 0, searchResults: 9, searchSucceeded: -1, reason: "session_pause_requested" })).toEqual({
+      rounds: "2", execution: "returned", errorName: "TurnEngineError", errorCode: "42501",
+      failureReason: "invalid_structured_result", structuredFailure: "evidence_binding_invalid",
+      searchCalls: "1", searchCompleted: "0", searchResults: "many", searchSucceeded: "unknown", reason: "session_pause_requested",
+    })
+  })
+
+  it.each([[0, "0"], [1, "1"], [2, "2"], [3, "more"], [-1, "unknown"]] as const)("classifies model round %s as %s", (rounds, expected) => {
+    expect(classifyCertifiedHistoryScoutDiagnostic({ rounds, execution: "not_called", errorName: null, errorCode: null,
+      failureReason: null, structuredFailure: null, searchCalls: 0, searchCompleted: 0, searchResults: 0,
+      searchSucceeded: 0, reason: null }).rounds).toBe(expected)
+  })
+
+  it("never serializes unrecognized or adversarial inputs", () => {
+    const secret = "private payload 9ab3"
+    const bad = { toString() { throw new Error(secret) } }
+    const result = classifyCertifiedHistoryScoutDiagnostic({ rounds: Number.NaN, execution: secret,
+      errorName: bad, errorCode: secret, failureReason: secret, structuredFailure: secret,
+      searchCalls: Number.MAX_SAFE_INTEGER + 1, searchCompleted: -1, searchResults: 0.1, searchSucceeded: Infinity, reason: secret })
+    expect(result).toEqual({ rounds: "unknown", execution: "other", errorName: "other", errorCode: "other",
+      failureReason: "other", structuredFailure: "other", searchCalls: "unknown", searchCompleted: "unknown",
+      searchResults: "unknown", searchSucceeded: "unknown", reason: "other" })
+    expect(JSON.stringify(result)).not.toContain(secret)
+    expect(classifyCertifiedHistoryScoutDiagnostic({ rounds: 0, execution: null, errorName: undefined, errorCode: null,
+      failureReason: null, structuredFailure: undefined, searchCalls: 0, searchCompleted: 0, searchResults: 0,
+      searchSucceeded: 0, reason: null })).toMatchObject({ execution: "none", errorName: "none", errorCode: "none",
+      failureReason: "none", structuredFailure: "none", reason: "none" })
+  })
+})
 
 function requestWithPlanResults(outputs: readonly unknown[]): HarnessModelRequest {
   return {

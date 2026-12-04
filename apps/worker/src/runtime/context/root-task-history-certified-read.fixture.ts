@@ -7,6 +7,38 @@ import type { TurnLease } from "../turns/lease.js"
 const PLAN_CALL = "certified-history-plan"
 const WAIT_CALL = "certified-history-wait"
 
+function safeDiagnosticValue(value: unknown, allowed: readonly string[]): string {
+  if (value === null || value === undefined) return "none"
+  return typeof value === "string" && allowed.includes(value) ? value : "other"
+}
+function safeDiagnosticCount(value: number): "0" | "1" | "many" | "unknown" {
+  if (!Number.isSafeInteger(value) || value < 0) return "unknown"
+  return value === 0 ? "0" : value === 1 ? "1" : "many"
+}
+function safeDiagnosticRounds(value: number): "0" | "1" | "2" | "more" | "unknown" {
+  if (!Number.isSafeInteger(value) || value < 0) return "unknown"
+  return value === 0 ? "0" : value === 1 ? "1" : value === 2 ? "2" : "more"
+}
+
+/** Fixed labels only: no error messages, identifiers or tool output leave the fixture. */
+export function classifyCertifiedHistoryScoutDiagnostic(input: {
+  rounds: number; execution: unknown; errorName: unknown; errorCode: unknown; failureReason: unknown
+  structuredFailure: unknown; searchCalls: number; searchCompleted: number; searchResults: number
+  searchSucceeded: number; reason: unknown
+}) {
+  const count = safeDiagnosticCount, label = safeDiagnosticValue
+  return {
+    rounds: safeDiagnosticRounds(input.rounds), execution: label(input.execution, ["not_called", "returned", "threw"]),
+    errorName: label(input.errorName, ["Error", "TypeError", "RangeError", "TurnEngineError", "SubagentLeaseError", "TreeBudgetStoreError", "ToolExecutionError", "AgentModelError"]),
+    errorCode: label(input.errorCode, ["23503", "23505", "40001", "40P01", "42501", "42703", "55P03", "57014", "budget_exhausted", "persistence_conflict", "invalid_output", "model_error", "tree_step_budget_exhausted"]),
+    failureReason: label(input.failureReason, ["invalid_structured_result", "budget_exhausted", "model_error", "persistence_conflict", "evidence_missing", "final_unverified", "no_progress", "invalid_output", "business_precondition_failed", "child_resume_unavailable", "child_resume_evidence_unavailable", "tree_step_budget_exhausted", "fixture_external_discovery_forbidden", "certified_history_unexpected_child_request"]),
+    structuredFailure: label(input.structuredFailure, ["missing_final_output", "result_too_large", "result_shape_invalid", "evidence_binding_invalid"]),
+    searchCalls: count(input.searchCalls), searchCompleted: count(input.searchCompleted),
+    searchResults: count(input.searchResults), searchSucceeded: count(input.searchSucceeded),
+    reason: label(input.reason, ["session_pause_requested", "not_available"]),
+  }
+}
+
 function admittedScout(request: HarnessModelRequest): string {
   const results = request.messages.flatMap(message => message.content)
     .filter(part => part.type === "tool_result" && part.toolUseId === PLAN_CALL)

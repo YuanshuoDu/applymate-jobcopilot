@@ -1829,7 +1829,7 @@ describePg("root task history Session authorization PostgreSQL serialization", (
     const { reconcileDurableWaits } = await import("../subagents/durable-wait-resolver.js")
     const { createProductionChildExecutor } = await import("../subagents/production-child-runtime.js")
     const { runSubagentQueueJob } = await import("../../queue/subagent-pause-dispatch.js")
-    const { createCertifiedHistoryModelScript, startCertifiedHistoryCurrentTurn } = await import("./root-task-history-certified-read.fixture.js")
+    const { classifyCertifiedHistoryScoutDiagnostic, createCertifiedHistoryModelScript, startCertifiedHistoryCurrentTurn } = await import("./root-task-history-certified-read.fixture.js")
     const started = await new AgentCommandService(prisma as never).start({ userId, sessionId: historicalSession,
       clientMessageId: `history-certified-${randomUUID()}`, source: "user", content: [{ type: "text", text: goal }] })
     expect(started.disposition).toBe("started")
@@ -1881,8 +1881,49 @@ describePg("root task history Session authorization PostgreSQL serialization", (
             evidence: [{ id: evidenceId, kind: "job", ref: jobId, source: "greenhouse" }], summary: "One synthetic owned role" }) }
           yield { type: "completed" as const, finishReason: "stop" as const }
         } }) })
-      const child = await runSubagentQueueJob(pool!, runtime.manager, executor,
+      let execution: "not_called" | "returned" | "threw" = "not_called"
+      let errorName: unknown, errorCode: unknown
+      const observedExecutor: typeof executor = async input => {
+        try {
+          const result = await executor(input)
+          execution = "returned"
+          return result
+        } catch (error: unknown) {
+          execution = "threw"
+          if (error instanceof Error) errorName = error.name
+          if (error && typeof error === "object" && "code" in error) errorCode = error.code
+          throw error
+        }
+      }
+      const child = await runSubagentQueueJob(pool!, runtime.manager, observedExecutor,
         { taskId, sessionId: historicalSession, rootTaskId, ownerId: `history-child-${randomUUID()}` })
+      if (child.status !== "completed") {
+        try {
+          const diagnostic = await pool!.query<{ failureReason: unknown; structuredFailure: unknown; searchCalls: number;
+            searchCompleted: number; searchResults: number; searchSucceeded: number }>(`SELECT task."failureReason",
+              task."result"->>'structuredOutputFailureCategory' AS "structuredFailure",
+              COUNT(item."id") FILTER (WHERE item."type"='tool_call')::int AS "searchCalls",
+              COUNT(item."id") FILTER (WHERE item."type"='tool_call' AND item."status"='completed')::int AS "searchCompleted",
+              COUNT(item."id") FILTER (WHERE item."type"='tool_result')::int AS "searchResults",
+              COUNT(item."id") FILTER (WHERE item."type"='tool_result' AND item."status"='completed'
+                AND item."content"->>'errorCode' IS NULL)::int AS "searchSucceeded"
+            FROM "sub_agent_tasks" task JOIN "agent_sessions" session ON session."id"=task."sessionId" AND session."userId"=$4
+            LEFT JOIN "agent_steps" step ON step."taskId"=task."id" AND step."sessionId"=task."sessionId"
+              AND step."turnId"=task."turnId" AND step."attempt"=task."attemptCount"
+            LEFT JOIN "agent_items" item ON item."stepId"=step."id" AND item."taskId"=task."id"
+              AND item."sessionId"=task."sessionId" AND item."turnId"=task."turnId"
+              AND item."type" IN ('tool_call','tool_result') AND item."content"->>'toolCallId'='certified-history-search'
+            WHERE task."id"=$1 AND task."sessionId"=$2 AND task."turnId"=$3 AND task."rootTaskId"=$5
+            GROUP BY task."id",task."failureReason",task."result"`, [taskId, historicalSession, started.turnId, userId, rootTaskId])
+          const row = diagnostic.rows[0]
+          if (diagnostic.rows.length !== 1 || !row) throw new Error("fixture_diagnostic_unavailable")
+          console.error("CERTIFIED_HISTORY_SCOUT_FAILURE", JSON.stringify(classifyCertifiedHistoryScoutDiagnostic({
+            rounds: childRound, execution, errorName, errorCode, failureReason: row.failureReason,
+            structuredFailure: row.structuredFailure, searchCalls: row.searchCalls, searchCompleted: row.searchCompleted,
+            searchResults: row.searchResults, searchSucceeded: row.searchSucceeded, reason: child.reason,
+          })))
+        } catch { console.error("CERTIFIED_HISTORY_SCOUT_FAILURE diagnostic_unavailable") }
+      }
       expect(child.status).toBe("completed")
       const verified = await pool!.query<{ result: unknown }>(`SELECT "result" FROM "sub_agent_tasks" WHERE "id"=$1 AND "sessionId"=$2
         AND "turnId"=$3 AND "rootTaskId"=$4 AND "status"='completed'`, [taskId, historicalSession, started.turnId, rootTaskId])
