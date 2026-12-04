@@ -27,6 +27,8 @@ describe("pre-agenda model failure proof", () => {
     const { client, query } = fixture()
     await expect(readPreAgendaModelFailure(client, owner, step.id, "agenda")).resolves.toBe(true)
     expect(mocks.lock).toHaveBeenCalledOnce()
+    expect(query.mock.calls[0]?.[0]).toContain('"finishReason" IS NULL')
+    expect(query.mock.calls[0]?.[0]).toContain('"providerResponseId" IS NULL')
     expect(query.mock.calls[1]?.[0]).toContain('LIMIT 3')
     expect(query.mock.calls[1]?.[0]).not.toMatch(/event\."taskId"\s+(?:IS|=)/)
     expect(query.mock.calls[1]?.[0]).toContain('event."causationId" IN (SELECT candidate."id"')

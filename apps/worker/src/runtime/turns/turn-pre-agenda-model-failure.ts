@@ -22,7 +22,8 @@ export async function readPreAgendaModelFailureEvidence(client: Client, owner: E
     rootTaskId: owner.rootTaskId, parentTaskId: owner.rootTaskId, stepId, parentAttemptCount: 1,
     turnLeaseOwner: owner.ownerId, turnLeaseVersion: owner.leaseVersion, parentLeaseOwner: owner.ownerId }, true)
   const result = await client.query<Row>(`SELECT "id", "taskId", "ordinal", "attempt", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot"
-    FROM "agent_steps" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "status" = 'streaming' FOR UPDATE`,
+    FROM "agent_steps" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "status" = 'streaming'
+      AND "finishReason" IS NULL AND "completedAt" IS NULL AND "providerResponseId" IS NULL AND "providerConversationId" IS NULL FOR UPDATE`,
   [stepId, owner.sessionId, owner.turnId, owner.rootTaskId])
   const step = result.rows.length === 1 ? parsePreAgendaStep(result.rows[0]!, owner.rootTaskId) : null
   if (!step) return null
