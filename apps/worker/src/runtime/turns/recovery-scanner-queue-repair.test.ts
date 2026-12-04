@@ -15,7 +15,10 @@ import { readActiveReviewedFillReclaimReceipt, type ActiveReviewedFillReclaimRec
 import { armActiveReviewedFillDispatchLink, type ActiveReviewedFillDispatchLink } from "./active-reviewed-fill-dispatch-link.js"
 
 vi.mock("./active-reviewed-fill-reclaim-receipt.js", () => ({ readActiveReviewedFillReclaimReceipt: vi.fn() }))
-vi.mock("./active-reviewed-fill-dispatch-link.js", () => ({ armActiveReviewedFillDispatchLink: vi.fn() }))
+vi.mock("./active-reviewed-fill-dispatch-link.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./active-reviewed-fill-dispatch-link.js")>(),
+  armActiveReviewedFillDispatchLink: vi.fn(),
+}))
 
 beforeEach(() => {
   dispatchRecovery.hasVerifiedSubmitted.mockReset().mockResolvedValue(true)
@@ -34,6 +37,10 @@ function fixture(initial: DispatchState | null = {
   const state: { dispatch: DispatchState | null; privateRows: ReservedPrivateRow[] } = { dispatch: initial, privateRows }
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
+      if (sql === "COMMIT" || sql === "ROLLBACK") return { rows: [], rowCount: 0, command: sql }
+      if (sql.includes("AS reclaim") && sql.includes("AS captured") && sql.includes("AS linked")) {
+        return { rows: [{ reclaim: false, captured: false, linked: false }], rowCount: 1 }
+      }
       if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"') && sql.includes('FROM "agent_outbox" AS dispatch')) {
         const dispatch = state.dispatch
         return dispatch && dispatch.publishedAt === null
@@ -45,7 +52,9 @@ function fixture(initial: DispatchState | null = {
         return dispatch && dispatch.publishedAt === null ? { rows: [{ id: dispatch.id }], rowCount: 1 } : { rows: [], rowCount: 0 }
       }
       if (sql.includes('SELECT turn."id"') && sql.includes('FROM "agent_turns" AS turn') && sql.includes("FOR UPDATE OF turn, turnSession")) {
-        return { rows: [{ id: "turn_1" }], rowCount: 1 }
+        return { rows: [{ id: "turn_1", sessionId: "session_1", userId: "user_1", rootTaskId: "root_1",
+          source: "user", executionMode: "canonical_task_graph", status: "queued", leaseOwnerId: null,
+          leaseStartedAt: null, leaseExpiresAt: null, leaseVersion: 1, revision: 1, completedAt: null, error: null }], rowCount: 1 }
       }
       if (sql.includes('SELECT session."id" FROM "agent_sessions" AS session')) return { rows: [{ id: "session_1" }], rowCount: 1 }
       if (sql.includes('LEFT JOIN "agent_outbox" AS dispatch')) {
