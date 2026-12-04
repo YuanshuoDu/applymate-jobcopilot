@@ -11,6 +11,7 @@ import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
 import { hasExactConsumedStepInputs, parsePreAgendaStep, readBoundAgendaSteer, readPreAgendaSuccessor, SUPERSEDED_AGENDA_STEP_REASON,
   type PreAgendaStep } from "./turn-pre-agenda-resume.js"
 import { TurnEngineError, type TurnEngineEventInput } from "./turn-engine-types.js"
+import { prepareOrphanModelStartWitness } from "./turn-orphan-model-start-binding.js"
 
 type Client = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
@@ -83,14 +84,17 @@ export async function admitAgendaSuccessorModelStart(client: Client, binding: Ag
 
 /** Serialize model admission and exact supersession through the same tenant transaction. */
 export async function appendAfterAgendaAdmission(pool: TurnEnginePool, input: TurnEngineEventInput,
-  admit: (client: Client) => Promise<AgendaSupersession | null>): Promise<{ id: string }> {
+  admit: (client: Client) => Promise<AgendaSupersession | null>, recordOrdinaryStart = false): Promise<{ id: string }> {
   let closingAgenda = false
   const result = await turnEngineTenantTransaction(pool, input.owner.userId, async client => {
     const append = async (event: TurnEngineEventInput) => (await appendTurnEngineEventBatch(pool, [event], client))[0]!
     const supersede = await admit(client)
     closingAgenda = supersede !== null
     if (supersede) return { retired: await retireCommittedAgendaStep(client, { ...supersede, owner: input.owner, append }) }
-    return { admitted: await append(input) }
+    const recordStart = recordOrdinaryStart ? await prepareOrphanModelStartWitness(client, input) : undefined
+    const admitted = await append(input)
+    if (recordStart) await recordStart(admitted.id)
+    return { admitted }
   }).catch((error: unknown) => { throw closingAgenda ? new TurnStateRefreshRetryError() : error })
   if (result.retired) throw committedAgendaRetirement(result.retired)
   return result.admitted

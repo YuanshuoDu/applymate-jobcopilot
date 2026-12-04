@@ -53,9 +53,22 @@ describe("fresh ordinary Objective model admission", () => {
     const proof = afterCommit!()
     expect(Object.isFrozen(proof)).toBe(true)
     expect(query.mock.calls[0]?.[1]).toEqual([owner.sessionId, owner.turnId, owner.userId, owner.rootTaskId, owner.ownerId, owner.leaseVersion])
-    await expect(admitFreshObjectiveAgendaModelStart(client, { ...proof }, modelStart)).rejects.toMatchObject({ code: "persistence_conflict" })
+    const observations: string[] = []
+    await expect(admitFreshObjectiveAgendaModelStart(client, { ...proof }, modelStart, value => observations.push(value)))
+      .rejects.toMatchObject({ code: "persistence_conflict", message: "Fresh Objective agenda admission is inconsistent" })
+    expect(observations).toEqual(["proof_event_mismatch"])
     await expect(admitFreshObjectiveAgendaModelStart(client, proof, { ...modelStart, owner: { ...owner, leaseVersion: 5 } })).rejects.toMatchObject({ code: "persistence_conflict" })
     await expect(admitFreshObjectiveAgendaModelStart(client, proof, { ...modelStart, idempotencyKey: "forged" })).rejects.toMatchObject({ code: "persistence_conflict" })
     expect(query).toHaveBeenCalledTimes(1)
+  })
+
+  it("keeps allocation rejection public while exposing only the fixed private reason", async () => {
+    const { client } = fakeRows([turn])
+    const observations: string[] = []
+    await expect(prepareFreshObjectiveAgendaAdmission(client, owner, { ...allocation, profile: { provider: "fixture" } },
+      value => observations.push(value))).rejects.toMatchObject({
+      code: "persistence_conflict", message: "Fresh Objective agenda admission is inconsistent",
+    })
+    expect(observations).toEqual(["allocation_profile_invalid"])
   })
 })

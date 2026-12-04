@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import type pg from "pg"
 import { OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
 import { canonicalJson, redactSensitiveText } from "@jobcopilot/shared"
@@ -20,6 +21,7 @@ function identifier(value: unknown): value is string {
   return typeof value === "string" && value.trim() === value && value.length > 0 && value.length <= 256
     && !/[\u0000-\u001f\u007f]/.test(value)
 }
+export function rootTaskHistorySessionAuthorizationEventId(sessionId: string): string { return `agent-root-task-history-${createHash("sha256").update(`root-task-history-session-authorization:${sessionId}:v1`).digest("hex")}` }
 export function preAgendaSequence(value: unknown): bigint | null {
   if (typeof value !== "bigint" && (typeof value !== "string" || !/^(0|[1-9][0-9]{0,18})$/.test(value))) return null
   const parsed = BigInt(value)
@@ -42,6 +44,7 @@ export function ownedPreAgendaRootEvent(event: Row, scope: PreAgendaScope, stepI
 export async function readPreAgendaSuccessor(client: QueryClient, scope: PreAgendaScope, previous: PreAgendaStep | undefined,
   latest: PreAgendaStep, closed: bigint, committedAgendaId?: string, retirement?: { eventId: string; sequence: bigint }, startCause?: string) {
   const startKey = "step-started:" + latest.id
+  const sessionAuthorizationId = rootTaskHistorySessionAuthorizationEventId(scope.sessionId)
   // Check the whole successor window, including effects whose correlation is a call or wait rather than the Step.
   const result = await client.query<Row>(`
     SELECT started."id", started."actor", started."sessionId", started."turnId", started."taskId", started."itemId",
@@ -96,14 +99,31 @@ export async function readPreAgendaSuccessor(client: QueryClient, scope: PreAgen
                    AND later."payload"->>'acceptedInputSequence' = accepted."sequence"::text
                    AND later."sequence" > accepted."sequence"
                    AND starts_with(later."idempotencyKey", 'agent-objective-locations:' || steer."clientMessageId" || ':')
-                   AND substring(later."idempotencyKey", char_length('agent-objective-locations:' || steer."clientMessageId" || ':') + 1)
-                     ~ '^(0|[1-9][0-9]{0,9})$')))) IS NOT TRUE)))
+                    AND substring(later."idempotencyKey", char_length('agent-objective-locations:' || steer."clientMessageId" || ':') + 1)
+                      ~ '^(0|[1-9][0-9]{0,9})$')))) IS NOT TRUE
+            AND (later."id"=$19 AND later."idempotencyKey"='root-task-history-session-authorization:'||$1||':v1'
+              AND later."type"='agent.plan.root_task_history_session_authorization' AND later."actor"='orchestrator'
+              AND later."taskId"=$3 AND later."itemId" IS NULL AND later."correlationId"=$3 AND later."causationId" IS NULL
+              AND later."sequence">started."sequence" AND CASE WHEN jsonb_typeof(later."payload")='object' THEN
+                later."payload"-ARRAY['consentEnabled','consentVersion','gateEnabledAtCapture','schemaVersion','sessionId','userId']='{}'::jsonb
+                AND later."payload"->>'schemaVersion'='agent-harness.v2.root-task-history-session-authorization.v1'
+                AND later."payload"->>'sessionId'=$1 AND later."payload"->>'userId'=$14
+                AND jsonb_typeof(later."payload"->'consentEnabled')='boolean'
+                AND jsonb_typeof(later."payload"->'gateEnabledAtCapture')='boolean'
+                AND CASE WHEN jsonb_typeof(later."payload"->'consentVersion')='number' THEN
+                  (later."payload"->>'consentVersion')::numeric BETWEEN 0 AND 9007199254740991
+                  AND trunc((later."payload"->>'consentVersion')::numeric)=(later."payload"->>'consentVersion')::numeric
+                  ELSE FALSE END
+              ELSE FALSE END AND ($15::text IS NULL OR EXISTS (SELECT 1 FROM "agent_events" AS agenda
+                WHERE agenda."id"=$15 AND agenda."sessionId"=$1 AND agenda."turnId"=$2 AND agenda."taskId"=$3
+                  AND agenda."type"='cognitive.agenda' AND agenda."actor"='orchestrator' AND agenda."itemId" IS NULL
+                  AND agenda."correlationId"=$4 AND agenda."causationId"=started."id" AND agenda."sequence">later."sequence"))) IS NOT TRUE)))
     LIMIT 2`, [
     scope.sessionId, scope.turnId, scope.rootTaskId, latest.id, latest.ordinal, latest.cursor.toString(),
     JSON.stringify(latest.inputIds), closed.toString(), "turn:" + scope.turnId + ":event:" + startKey,
     previous?.ordinal ?? 0, previous?.id ?? null, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE,
     OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, scope.userId, committedAgendaId ?? null,
-    retirement?.eventId ?? null, retirement?.sequence.toString() ?? null, startCause ?? null,
+    retirement?.eventId ?? null, retirement?.sequence.toString() ?? null, startCause ?? null, sessionAuthorizationId,
   ])
   const start = result.rows[0]
   if (!start || result.rows.length !== 1 || !ownedPreAgendaRootEvent(start, scope, latest.id, startKey)) return null
@@ -120,6 +140,12 @@ const INPUT_ACCEPTANCE = `
            input."consumedByStepId", input."consumedAt", input."cancelledAt", input."acceptedSequence", input."clientMessageId",
            accepted."id" AS "acceptedEventId", message."id" AS "acceptedItemId", accepted."payload" AS "acceptedPayload",
            (input."consumedAt" IS NOT NULL AND input."cancelledAt" IS NULL) AS "liveConsumption",
+           (SELECT source_step."ordinal" FROM "agent_steps" AS source_step
+             JOIN "agent_turns" AS source_turn ON source_turn."id" = source_step."turnId" AND source_turn."sessionId" = source_step."sessionId"
+               AND source_turn."userId" = input."userId" AND source_turn."rootTaskId" = source_step."taskId"
+             JOIN "agent_sessions" AS source_session ON source_session."id" = source_turn."sessionId" AND source_session."userId" = input."userId"
+             WHERE source_step."id" = input."consumedByStepId" AND source_step."sessionId" = input."sessionId"
+               AND source_step."turnId" = input."targetTurnId" LIMIT 1) AS "consumingRootStepOrdinal",
            EXISTS (SELECT 1 FROM "agent_turns" AS origin WHERE origin."id" = input."targetTurnId"
              AND origin."sessionId" = input."sessionId" AND origin."userId" = input."userId"
              AND origin."input"->>'clientMessageId' = input."clientMessageId"
@@ -162,11 +188,18 @@ export async function hasExactConsumedStepInputs(client: QueryClient, scope: Pre
   let cursor = previous?.cursor ?? 0n, hasInitialInput = false
   for (const [index, input] of result.rows.entries()) {
     const accepted = preAgendaSequence(input.acceptedSequence), payload = object(input.acceptedPayload)
-    const initial = !previous && index === 0 && input.delivery === "follow_up" && input.clientMessageId === firstClientMessageId
+    const originalFollowUp = firstClientMessageId !== undefined && input.delivery === "follow_up"
+      && input.clientMessageId === firstClientMessageId && payload.disposition === "started" && input.originalContentMatches === true
+    const initial = !previous && index === 0 && originalFollowUp
+    const consumingRootStepOrdinal = input.consumingRootStepOrdinal
+    const inherited = !!previous && index === 0 && originalFollowUp && typeof input.id === "string"
+      && previous.inputIds.includes(input.id) && accepted !== null && accepted <= previous.cursor
+      && typeof consumingRootStepOrdinal === "number" && Number.isSafeInteger(consumingRootStepOrdinal)
+      && consumingRootStepOrdinal >= 0 && consumingRootStepOrdinal <= previous.ordinal && consumingRootStepOrdinal < latest.ordinal
     if (input.id !== latest.inputIds[index] || !isOwnedAcceptedUserInput(input, scope)
-      || (!initial && input.delivery !== "steer") || input.status !== "consumed" || input.consumedByStepId !== latest.id
-      || input.liveConsumption !== true || accepted === null || accepted <= cursor
-      || (initial && (payload.disposition !== "started" || input.originalContentMatches !== true))) return false
+      || (!initial && !inherited && input.delivery !== "steer") || input.status !== "consumed" || input.liveConsumption !== true
+      || accepted === null || (!inherited && input.consumedByStepId !== latest.id) || (!inherited && accepted <= cursor)) return false
+    if (inherited) continue
     cursor = accepted
     hasInitialInput ||= initial
   }

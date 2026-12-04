@@ -7,6 +7,7 @@ import { buildCognitiveActionAgenda } from "./turns/cognitive-action-agenda.js"
 import { buildCognitiveAgendaStepReceipt } from "./turns/cognitive-agenda-progress-delta.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./turns/cognitive-agenda-receipt.js"
 import type { TurnLease } from "./turns/lease.js"
+import { rootTaskHistorySessionAuthorizationEventId } from "./turns/turn-pre-agenda-resume.js"
 
 const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root", ownerId: "replacement", leaseVersion: 3, clientMessageId: "start" }
 const lease: TurnLease = { ...scope, leaseStartedAt: new Date(0), leaseExpiresAt: new Date(60_000) }
@@ -82,9 +83,11 @@ describe("canonical agenda resume fencing", () => {
     expect(stepProof?.[0]).toContain('accepted."id" = later."causationId"')
     expect(stepProof?.[0]).toContain('starts_with(later."idempotencyKey", \'agent-objective-locations:\' || steer."clientMessageId" || \':\')')
     expect(stepProof?.[0]).toContain("IS NOT TRUE")
+    expect(stepProof?.[0]).toContain(`later."id"=$19 AND later."idempotencyKey"='root-task-history-session-authorization:'||$1||':v1'`)
     expect(stepProof?.[1]).toEqual([scope.sessionId, scope.turnId, scope.rootTaskId, successor.id, 4, "14",
       '["steer-14"]', "12", started.idempotencyKey, 3, prior.id, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE,
-      OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, scope.userId, null, null, null, null])
+      OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, scope.userId, null, null, null, null,
+      rootTaskHistorySessionAuthorizationEventId(scope.sessionId)])
     expect(inputProof?.[0]).toContain('accepted."idempotencyKey" = \'agent-command:\' || input."clientMessageId"')
     expect(inputProof?.[0]).toContain('message."content"->\'parts\' = input."content"')
     expect(inputProof?.[1]).toEqual([scope.sessionId, scope.turnId, scope.userId, successor.id, successor.consumedInputIds, 2])
