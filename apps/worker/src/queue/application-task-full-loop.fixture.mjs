@@ -277,7 +277,8 @@ async function runUnroutedReviewedPostProbe() {
   say("REVIEWED_BROWSER_NATIVE_POST_DENIED")
 }
 async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, reviewedMultipartOriginal = false,
-  terminalOnlyPreIntent = false, terminalOnlyClaimRestart = false, terminalOnlyClaimCrash = false, activeReviewedRecovery = false } = {}) {
+  terminalOnlyPreIntent = false, terminalOnlyClaimRestart = false, terminalOnlyClaimCrash = false, activeReviewedRecovery = false,
+  activeReviewedStepOrigins = false } = {}) {
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
   const databaseUrl = required("AGENT_RUNTIME_PG_TEST_URL")
@@ -334,6 +335,8 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
   const originalPlanGate = reviewedMultipartOriginal ? reviewedMultipartOriginalPlanGate(userId, say) : undefined
   const createRuntime = originalPlanGate ? originalPlanGate.wrapRuntimeFactory(createCanonicalTurnRuntime,
     (await import("../runtime/turns/turn-engine-store.ts")).createPgTurnEngineStore) : createCanonicalTurnRuntime
+  const createOriginStore = activeReviewedStepOrigins
+    ? (await import("../runtime/turns/turn-engine-store.ts")).createPgTurnEngineStore : undefined
   const observer = createMultipartRuntimeObserver(reviewedSubmit, userId, say, createRuntime,
     loadCanonicalTurnState, loadApplicationFillPreparation)
   if (!terminalOnlyClaimRestart && !activeReviewedRecovery) await withCloakContext(userId, async page => {
@@ -351,6 +354,8 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     },
     createCanonicalTurnRuntime: (runtimePool, productionOptions) => observer.factory(runtimePool, {
       ...productionOptions, ...taskGraphTemplatesModule.taskGraphRuntimeOptions(taskGraphCommandPort),
+      ...(createOriginStore ? { turnEngineStoreFactory: (storePool, terminalGuard) =>
+        createOriginStore(storePool, terminalGuard, { enableActiveReviewedFillStepOrigins: true }) } : {}),
       modelRuntimeFactory: ({ state }) => state.goal === REVIEWED_SOURCE_GOAL ? reviewedPlanModel() : fixtureModel({ beforeFinalResponse: multipartGate?.beforeFinalResponse }), authorizeUsage,
     }),
     createWorkerUsageAuthorizer: () => authorizeUsage,
@@ -478,6 +483,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
 if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()
 else if (mode === "reviewed-submit-worker") await startWorker({ reviewedSubmit: true })
+else if (mode === "reviewed-submit-step-origin-worker") await startWorker({ reviewedSubmit: true, activeReviewedStepOrigins: true })
 else if (mode === "reviewed-multipart-original-worker") await startWorker({ reviewedSubmit: true, reviewedMultipartOriginal: true })
 else if (mode === "reviewed-pre-intent-worker") await startWorker({ reviewedPreIntent: true })
 else if (mode === "reviewed-terminal-only-pre-intent-worker") await startWorker({ reviewedPreIntent: true, terminalOnlyPreIntent: true })

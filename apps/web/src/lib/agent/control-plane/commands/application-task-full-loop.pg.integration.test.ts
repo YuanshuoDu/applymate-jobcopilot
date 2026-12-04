@@ -458,7 +458,7 @@ function parkedSettledWakeProcessingDiagnostic(lines: readonly string[] | undefi
     ?? { category: "invalid", family: "none", handling: "invalid", phase: "unclassified" }
 }
 
-function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker"
+function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-submit-step-origin-worker" | "reviewed-pre-intent-worker"
   | "workbench-submit-recovery-publisher" | "parked-settled-fill-worker" | "reviewed-multipart-original-worker"
   | "reviewed-active-recovery-worker"
   | "reviewed-terminal-only-pre-intent-worker" | "reviewed-terminal-only-claim-worker" | "reviewed-terminal-only-claim-crash-worker",
@@ -504,7 +504,7 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       ...(mode !== "site" ? {
         APPLICATION_TASK_FULL_LOOP_USER_ID: reviewedWitness === "parked-settled" || mode === "parked-settled-fill-worker" ? parkedSettledCandidate.userId
           : reviewedWitness === "submit-recovery" ? submitRecoveryCandidate.userId
-          : mode === "reviewed-submit-worker" || mode === "reviewed-multipart-original-worker" || mode === "reviewed-active-recovery-worker" ? multipartCandidate.userId
+          : mode === "reviewed-submit-worker" || mode === "reviewed-submit-step-origin-worker" || mode === "reviewed-multipart-original-worker" || mode === "reviewed-active-recovery-worker" ? multipartCandidate.userId
           : terminalOnlyWorker ? (restartCandidate ?? preIntentCandidate).userId
           : mode === "reviewed-pre-intent-worker"
             ? (reviewedWitness === "post-intent" ? postIntentCandidate : restartCandidate ?? preIntentCandidate).userId : ids.user,
@@ -6693,7 +6693,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const replacementQueue = await syntheticApplyQueueState(queue, false, Date.now() + 10_000)
       if (replacementQueue !== "idle") throw new Error("reviewed_multipart_replacement_apply_queue_" + replacementQueue)
 
-      const resumedWorker = submitWorker = spawnFixture("reviewed-submit-worker")
+      const resumedWorker = submitWorker = spawnFixture("reviewed-submit-step-origin-worker")
       worker = resumedWorker
       const submitWorkerCommands = resumedWorker.stdin
       if (!submitWorkerCommands) throw new Error("reviewed_multipart_worker_command_unavailable")
