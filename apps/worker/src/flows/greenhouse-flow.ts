@@ -3,7 +3,6 @@ import type { ApplyTask, HarnessResult } from "../harness/agent-harness.js";
 import { clickSubmit, fillCustomQuestions, getPersonaValue, tryFill, uploadResume } from "./helpers.js";
 import { readSubmissionRequestIntent, type SubmissionRequestIntent } from "./submission-intent.js";
 import { readFile } from "node:fs/promises";
-import { basename } from "node:path";
 import type { ReviewedGreenhouseSubmitFormIntent } from "../queue/reviewed-greenhouse-submit-request.js";
 
 /** Field map: try each selector in order, fill from persona if found */
@@ -207,7 +206,7 @@ type ReviewedGreenhouseResume = Readonly<{ attachment: ReviewedGreenhouseAttachm
 async function uploadReviewedResume(page: Page, filePath: string): Promise<ReviewedGreenhouseResume | null> {
   try {
     const bytes = await readFile(filePath);
-    const filename = basename(filePath);
+    const filename = "resume.pdf";
     if (bytes.length < 5 || bytes.length > MAX_REVIEWED_RESUME_BYTES || bytes.toString("ascii", 0, 5) !== "%PDF-"
       || filename.length > 128 || !/^[a-z0-9][a-z0-9._ -]*\.pdf$/i.test(filename)) return null;
     const fields = page.locator(RESUME_SELECTORS.join(", ")).filter({ visible: true });
@@ -219,7 +218,7 @@ async function uploadReviewedResume(page: Page, filePath: string): Promise<Revie
     });
     if (!before || before.type !== "file" || !before.name.trim() || before.name.length > 256 || before.name === "_charset_"
       || before.disabled || before.multiple || before.count !== 0) return null;
-    await fields.setInputFiles(filePath);
+    await fields.setInputFiles({ name: filename, mimeType: "application/pdf", buffer: bytes });
     const after = await fields.evaluate(element => {
       if (element.tagName !== "INPUT") return null;
       const input = element as HTMLInputElement, file = input.files?.length === 1 ? input.files[0] : null;
