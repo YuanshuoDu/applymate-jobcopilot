@@ -15,6 +15,7 @@ vi.mock("./submission-guard.js", () => ({ withExactSubmissionClientWrite: mocks.
 
 import {
   hasExactApplicationSubmissionDispatchGrantWithClient,
+  hasExactApplicationSubmissionStopBeforeGrantWithClient,
   recordApplicationSubmissionStopStage,
 } from "./application-submission-stop-state.js"
 import { markSubmissionRequestStarted, type ApplicationSubmissionStartScope } from "./application-task-state.js"
@@ -47,8 +48,18 @@ function stageRow(stage: ApplicationSubmissionStopStage, overrides: Record<strin
   }
 }
 
+function conflicts(data: unknown, approvalId: unknown, workerTaskId: unknown, executionId: unknown, stop: boolean, taskId: unknown, userId: unknown, jobId: unknown): boolean {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return true
+  const row = data as Record<string, unknown>
+  return ["sessionId", "fillTurnId", "applicationTaskId", "userId", "jobId", "constraintHash", "approvalId", "workerTaskId", "executionId", ...(stop ? ["receiptId"] : [])]
+    .some(key => typeof row[key] !== "string" || !(row[key] as string).trim() || (row[key] as string).trim() !== row[key])
+    || !/^[a-f0-9]{64}$/.test(String(row.constraintHash)) || (stop && row.receiptId !== row.approvalId)
+    || row.applicationTaskId !== taskId || row.userId !== userId || row.jobId !== jobId
+    || row.approvalId === approvalId || row.workerTaskId === workerTaskId || row.executionId === executionId
+}
+
 function harness(options: {
-  taskRows?: readonly unknown[]; attemptRows?: readonly unknown[]; approval?: unknown | null; startedRows?: readonly unknown[]; events?: readonly unknown[]
+  taskRows?: readonly unknown[]; attemptRows?: readonly unknown[]; approval?: unknown | null; startedRows?: readonly unknown[]; extraStarts?: readonly unknown[]; events?: readonly unknown[]
 } = {}) {
   const events = [...(options.events ?? [])] as Array<Record<string, unknown>>
   const calls: Array<{ sql: string; values: unknown[] }> = []
@@ -57,6 +68,15 @@ function harness(options: {
     if (sql.includes("FROM application_tasks")) return { rows: options.taskRows ?? [{ status: "filling", checkpoint: "submission_request_started", workerTaskId: scope.workerTaskId }], rowCount: 1 }
     if (sql.includes('FROM "submission_attempt"')) return { rows: options.attemptRows ?? [{ artifactHash: "artifact-hash", state: "reserved" }], rowCount: 1 }
     if (sql.includes('WHERE "id" = $1') && sql.includes('FROM "application_task_events"')) return { rows: options.startedRows ?? [startEvent], rowCount: 1 }
+    if (sql.includes('"type" = \'submission_execution_started\' AND "id" <> $2')) {
+      const rows = (options.extraStarts ?? []) as Array<{ data?: unknown }>
+      return { rows: rows.filter(row => conflicts(row.data, values[2], values[3], values[4], false, values[0], values[5], values[6])).slice(0, 1) }
+    }
+    if (sql.includes('NOT ("id" = ANY($3::text[]))')) {
+      const ids = values[2] as string[]
+      return { rows: events.filter(row => row.taskId === values[0] && row.type === values[1] && !ids.includes(String(row.id))
+        && conflicts(row.data, values[3], values[4], values[5], true, values[0], values[6], values[7])).slice(0, 1) }
+    }
     if (sql.includes('WHERE "id" = ANY($1::text[])')) {
       const ids = values[0] as string[]
       return { rows: events.filter(row => ids.includes(String(row.id))), rowCount: events.length }
@@ -78,6 +98,85 @@ beforeEach(() => {
 })
 
 describe("Worker application submission Stop storage", () => {
+  it("proves only a unique exact start with armed and user Stop and no other protocol event", async () => {
+    const test = harness({ events: [stageRow("armed"), stageRow("stop_requested")] })
+    await expect(hasExactApplicationSubmissionStopBeforeGrantWithClient(test.client, scope)).resolves.toBe(true)
+    expect(test.calls.find(call => call.sql.includes('NOT ("id" = ANY'))?.sql).toContain("FOR UPDATE")
+    expect(test.calls.some(call => call.sql.includes("INSERT"))).toBe(false)
+  })
+  it.each([
+    ["missing armed", [stageRow("stop_requested")]],
+    ["missing stop", [stageRow("armed")]],
+    ["grant", [stageRow("armed"), stageRow("stop_requested"), stageRow("dispatch_granted")]],
+    ["duplicate", [stageRow("armed"), stageRow("armed"), stageRow("stop_requested")]],
+    ["foreign execution", [stageRow("armed"), stageRow("stop_requested", { data: { ...attempt, executionId: "foreign", schemaVersion: APPLICATION_SUBMISSION_STOP_PROTOCOL_SCHEMA, stage: "stop_requested" } })]],
+    ["wrong actor", [stageRow("armed"), stageRow("stop_requested", { actor: "worker" })]],
+    ["noncanonical conflicting row", [stageRow("armed"), stageRow("stop_requested"), stageRow("dispatch_granted", { id: "unexpected" })]],
+  ] as const)("rejects %s before granting Stop settlement", async (_label, events) => {
+    const test = harness({ events })
+    await expect(hasExactApplicationSubmissionStopBeforeGrantWithClient(test.client, scope)).resolves.toBe(false)
+  })
+  it.each([{ startedRows: [] }, { startedRows: [startEvent, startEvent] }, { startedRows: [{ ...startEvent, actor: "user" }] }, { startedRows: [{ ...startEvent, data: { ...startData, executionId: "foreign" } }] }])(
+    "rejects missing, duplicate or foreign execution start", async ({ startedRows }) => {
+      const test = harness({ events: [stageRow("armed"), stageRow("stop_requested")], startedRows })
+      await expect(hasExactApplicationSubmissionStopBeforeGrantWithClient(test.client, scope)).resolves.toBe(false)
+    },
+  )
+  it("rejects an additional noncanonical start for the same execution", async () => {
+    const test = harness({ events: [stageRow("armed"), stageRow("stop_requested")], extraStarts: [{ id: "extra", data: startData }] })
+    await expect(hasExactApplicationSubmissionStopBeforeGrantWithClient(test.client, scope)).resolves.toBe(false)
+  })
+  it("ignores a fully identified distinct historical attempt", async () => {
+    const history = { ...attempt, approvalId: "old-approval", receiptId: "old-approval", workerTaskId: "old-worker", executionId: "old-execution" }
+    const test = harness({ events: [stageRow("armed"), stageRow("stop_requested"), stageRow("dispatch_granted", {
+      id: "historical-stop", data: { ...history, schemaVersion: APPLICATION_SUBMISSION_STOP_PROTOCOL_SCHEMA, stage: "dispatch_granted" },
+    })], extraStarts: [{ id: "historical-start", data: history }] })
+    await expect(hasExactApplicationSubmissionStopBeforeGrantWithClient(test.client, scope)).resolves.toBe(true)
+  })
+  it.each(["approvalId", "workerTaskId", "executionId"] as const)("rejects an extra stop with matching or missing %s", async key => {
+    const history = { ...attempt, approvalId: "old-approval", workerTaskId: "old-worker", executionId: "old-execution" }
+    for (const value of [attempt[key], undefined, " "]) {
+      const row = stageRow("dispatch_granted", { id: "extra", data: { ...history, [key]: value } })
+      const test = harness({ events: [stageRow("armed"), stageRow("stop_requested"), row] })
+      await expect(hasExactApplicationSubmissionStopBeforeGrantWithClient(test.client, scope)).resolves.toBe(false)
+    }
+  })
+  it.each(["approvalId", "workerTaskId", "executionId"] as const)("rejects an extra start with matching or missing %s", async key => {
+    const history = { ...attempt, approvalId: "old-approval", workerTaskId: "old-worker", executionId: "old-execution" }
+    for (const value of [attempt[key], undefined, " "]) {
+      const test = harness({ events: [stageRow("armed"), stageRow("stop_requested")], extraStarts: [{ id: "extra", data: { ...history, [key]: value } }] })
+      await expect(hasExactApplicationSubmissionStopBeforeGrantWithClient(test.client, scope)).resolves.toBe(false)
+    }
+  })
+  it.each(["userId", "sessionId", "fillTurnId", "applicationTaskId", "jobId", "constraintHash"] as const)("rejects an otherwise distinct history missing %s", async key => {
+    const history = { ...attempt, approvalId: "old-approval", receiptId: "old-approval", workerTaskId: "old-worker", executionId: "old-execution", [key]: undefined }
+    const stop = harness({ events: [stageRow("armed"), stageRow("stop_requested"), stageRow("armed", { id: "old", data: history })] })
+    const start = harness({ events: [stageRow("armed"), stageRow("stop_requested")], extraStarts: [{ id: "old", data: history }] })
+    await expect(hasExactApplicationSubmissionStopBeforeGrantWithClient(stop.client, scope)).resolves.toBe(false)
+    await expect(hasExactApplicationSubmissionStopBeforeGrantWithClient(start.client, scope)).resolves.toBe(false)
+  })
+  it("rejects a distinct Stop row whose receipt and approval do not agree", async () => {
+    const history = { ...attempt, approvalId: "old-approval", receiptId: "different", workerTaskId: "old-worker", executionId: "old-execution" }
+    const test = harness({ events: [stageRow("armed"), stageRow("stop_requested"), stageRow("armed", { id: "old", data: history })] })
+    await expect(hasExactApplicationSubmissionStopBeforeGrantWithClient(test.client, scope)).resolves.toBe(false)
+  })
+  it.each(["applicationTaskId", "userId", "jobId"] as const)("rejects a distinct historical attempt with foreign %s", async key => {
+    const history = { ...attempt, approvalId: "old-approval", receiptId: "old-approval", workerTaskId: "old-worker", executionId: "old-execution", [key]: "foreign" }
+    const stop = harness({ events: [stageRow("armed"), stageRow("stop_requested"), stageRow("armed", { id: "old", data: history })] })
+    const start = harness({ events: [stageRow("armed"), stageRow("stop_requested")], extraStarts: [{ id: "old", data: history }] })
+    await expect(hasExactApplicationSubmissionStopBeforeGrantWithClient(stop.client, scope)).resolves.toBe(false)
+    await expect(hasExactApplicationSubmissionStopBeforeGrantWithClient(start.client, scope)).resolves.toBe(false)
+  })
+  it.each(["sessionId", "fillTurnId", "applicationTaskId", "userId", "jobId", "approvalId", "workerTaskId", "executionId", "receiptId", "constraintHash"] as const)("rejects a noncanonical historical %s", async key => {
+    const history = { ...attempt, approvalId: "old-approval", receiptId: "old-approval", workerTaskId: "old-worker", executionId: "old-execution" }
+    const value = key === "constraintHash" ? "z".repeat(64) : ` ${history[key]}`
+    const stop = harness({ events: [stageRow("armed"), stageRow("stop_requested"), stageRow("armed", { id: "old", data: { ...history, [key]: value } })] })
+    await expect(hasExactApplicationSubmissionStopBeforeGrantWithClient(stop.client, scope)).resolves.toBe(false)
+    if (key !== "receiptId") {
+      const start = harness({ events: [stageRow("armed"), stageRow("stop_requested")], extraStarts: [{ id: "old", data: { ...history, [key]: value } }] })
+      await expect(hasExactApplicationSubmissionStopBeforeGrantWithClient(start.client, scope)).resolves.toBe(false)
+    }
+  })
   it("reads only the exact canonical armed and grant stages under the held transaction", async () => {
     const test = harness({ events: [stageRow("armed"), stageRow("dispatch_granted")] })
     await expect(hasExactApplicationSubmissionDispatchGrantWithClient(test.client, scope)).resolves.toBe(true)

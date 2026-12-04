@@ -25,6 +25,10 @@ type StopEventRow = { id: string; taskId: string; type: string; actor: string; b
 const EVENT_TYPE = "submission_stop_protocol"
 const EVENT_BODY = "Application submission Stop protocol state recorded."
 const START_DATA_KEYS = "applicationTaskId,approvalId,constraintHash,executionId,fillTurnId,jobId,sessionId,userId,workerTaskId"
+const AMBIGUOUS_COMMON_IDENTITY = ["sessionId", "fillTurnId", "applicationTaskId", "userId", "jobId", "constraintHash"]
+  .map(key => `(jsonb_typeof("data"->'${key}') IS DISTINCT FROM 'string' OR btrim("data"->>'${key}') = '' OR "data"->>'${key}' ~ '^[[:space:]]|[[:space:]]$')`).join(" OR ")
+const AMBIGUOUS_ATTEMPT_IDENTITY = ["approvalId", "workerTaskId", "executionId"]
+  .map(key => `(jsonb_typeof("data"->'${key}') IS DISTINCT FROM 'string' OR btrim("data"->>'${key}') = '' OR "data"->>'${key}' ~ '^[[:space:]]|[[:space:]]$')`).join(" OR ")
 
 function plainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype
@@ -62,6 +66,45 @@ export async function hasExactApplicationSubmissionDispatchGrantWithClient(
   if (!attempt) return false
   const stages = await readStopStages(client, attempt)
   return stages?.size === 2 && stages.has("armed") && stages.has("dispatch_granted") && !stages.has("stop_requested")
+}
+
+/** Caller holds the same tenant, source, attempt, approval and reservation locks. */
+export async function hasExactApplicationSubmissionStopBeforeGrantWithClient(
+  client: PoolClient, scope: ApplicationSubmissionStartScope,
+): Promise<boolean> {
+  if (!scope || typeof scope.turnId !== "string" || scope.turnId !== scope.fillTurnId || !scope.turnId.trim()) return false
+  const attempt = parseApplicationSubmissionStopRecord({ schemaVersion: APPLICATION_SUBMISSION_STOP_PROTOCOL_SCHEMA,
+    stage: "stop_requested", ...stopAttempt(scope) })
+  if (!attempt) return false
+  const started = await client.query<StartEventRow>(`SELECT "taskId", "type", "actor", "data" FROM "application_task_events" WHERE "id" = $1`,
+    [`evt_${attempt.executionId}`])
+  if (started.rows.length !== 1 || !matchesStartedEvent(started.rows[0], attempt)) return false
+  const extraStart = await client.query<{ id: string }>(`SELECT "id" FROM "application_task_events"
+    WHERE "taskId" = $1 AND "type" = 'submission_execution_started' AND "id" <> $2
+      AND (jsonb_typeof("data") IS DISTINCT FROM 'object'
+        OR ${AMBIGUOUS_COMMON_IDENTITY}
+        OR "data"->>'applicationTaskId' IS DISTINCT FROM "taskId"
+        OR "data"->>'userId' IS DISTINCT FROM $6 OR "data"->>'jobId' IS DISTINCT FROM $7
+        OR "data"->>'constraintHash' !~ '^[a-f0-9]{64}$' OR ${AMBIGUOUS_ATTEMPT_IDENTITY}
+        OR "data"->>'approvalId' = $3 OR "data"->>'workerTaskId' = $4 OR "data"->>'executionId' = $5) LIMIT 1 FOR UPDATE`,
+  [attempt.applicationTaskId, `evt_${attempt.executionId}`, attempt.approvalId, attempt.workerTaskId, attempt.executionId, attempt.userId, attempt.jobId])
+  if (extraStart.rows.length !== 0) return false
+  const stages = await readStopStages(client, attempt)
+  if (!stages || stages.size !== 2 || !stages.has("armed") || !stages.has("stop_requested")) return false
+  const ids = APPLICATION_SUBMISSION_STOP_STAGES.map(stage => applicationSubmissionStopEventId(stopEventKey(attempt), stage))
+  const extra = await client.query<{ id: string }>(`SELECT "id" FROM "application_task_events"
+    WHERE "taskId" = $1 AND "type" = $2 AND NOT ("id" = ANY($3::text[]))
+      AND (jsonb_typeof("data") IS DISTINCT FROM 'object'
+        OR ${AMBIGUOUS_COMMON_IDENTITY}
+        OR "data"->>'applicationTaskId' IS DISTINCT FROM "taskId"
+        OR "data"->>'userId' IS DISTINCT FROM $7 OR "data"->>'jobId' IS DISTINCT FROM $8
+        OR jsonb_typeof("data"->'receiptId') IS DISTINCT FROM 'string' OR btrim("data"->>'receiptId') = ''
+        OR "data"->>'receiptId' ~ '^[[:space:]]|[[:space:]]$' OR "data"->>'constraintHash' !~ '^[a-f0-9]{64}$'
+        OR "data"->>'receiptId' IS DISTINCT FROM "data"->>'approvalId'
+        OR ${AMBIGUOUS_ATTEMPT_IDENTITY}
+        OR "data"->>'approvalId' = $4 OR "data"->>'workerTaskId' = $5 OR "data"->>'executionId' = $6) LIMIT 1 FOR UPDATE`,
+  [attempt.applicationTaskId, EVENT_TYPE, ids, attempt.approvalId, attempt.workerTaskId, attempt.executionId, attempt.userId, attempt.jobId])
+  return extra.rows.length === 0
 }
 
 /** Writes one Worker stage inside the caller's transaction; the caller commits before any request release. */

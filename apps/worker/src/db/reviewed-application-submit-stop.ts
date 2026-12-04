@@ -201,14 +201,19 @@ async function settleLockedStop(
       AND "fillTurnId"=$5 AND "workerTaskId"=$6 AND "status"='filling' AND "checkpoint"='submission_request_started' RETURNING "id"`,
   [identity.applicationTaskId, identity.userId, identity.jobId, identity.sessionId, identity.fillTurnId, workerTaskId])
   if (stopped.rowCount !== 1) throw new Error("Reviewed Stop task changed")
-  const job = await client.query(`UPDATE "Job" SET "workflowState"='ready_to_apply', "updatedAt"=NOW()
-    WHERE "id"=$1 AND "userId"=$2 AND "status"='saved' AND "appliedAt" IS NULL AND "workflowState"='submitting' RETURNING "id"`, [identity.jobId, identity.userId])
-  if (job.rowCount !== 1) throw new Error("Reviewed Stop job changed")
+  if (!await restoreStoppedSubmissionJob(client, identity)) throw new Error("Reviewed Stop job changed")
   const event = await client.query(`INSERT INTO "application_task_events" ("id", "taskId", "type", "actor", "body", "data", "createdAt")
     VALUES ($1, $2, 'reviewed_submission_stop_settled', 'worker', 'Reviewed submission stopped before release', $3::jsonb, NOW()) RETURNING "id"`,
   [`evt_${randomUUID()}`, identity.applicationTaskId, JSON.stringify(settlement)])
   if (event.rowCount !== 1) throw new Error("Reviewed Stop settlement changed")
   return "stopped"
+}
+
+/** Caller holds the exact owner and attempt locks in its transaction. */
+export async function restoreStoppedSubmissionJob(client: PoolClient, identity: ApplicationSubmitIdentity): Promise<boolean> {
+  const job = await client.query(`UPDATE "Job" SET "workflowState"='ready_to_apply', "updatedAt"=NOW()
+    WHERE "id"=$1 AND "userId"=$2 AND "status"='saved' AND "appliedAt" IS NULL AND "workflowState"='submitting' RETURNING "id"`, [identity.jobId, identity.userId])
+  return job.rowCount === 1
 }
 
 function closed(value: Record<string, unknown>, keys: string): boolean { return Object.keys(value).sort().join(",") === keys }
