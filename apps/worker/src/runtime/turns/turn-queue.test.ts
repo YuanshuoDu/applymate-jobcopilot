@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import type { Pool } from "pg"
 
-const bullMqMocks = vi.hoisted(() => ({ queueConstructor: vi.fn(), workerConstructor: vi.fn(), processor: undefined as undefined | ((job: { data: unknown; attemptsMade: number }) => Promise<unknown>) }))
+const bullMqMocks = vi.hoisted(() => ({ queueConstructor: vi.fn(), workerConstructor: vi.fn(), processor: undefined as undefined | ((job: { data: unknown; attemptsMade: number; id?: string }) => Promise<unknown>) }))
+const activeTerminal = vi.hoisted(() => ({ consume: vi.fn() }))
+vi.mock("./active-reviewed-fill-terminal-consumer.js", () => ({ consumeActiveReviewedFillTerminal: activeTerminal.consume }))
 vi.mock("bullmq", async importOriginal => {
   const actual = await importOriginal<typeof import("bullmq")>()
   return { ...actual, Queue: bullMqMocks.queueConstructor, Worker: bullMqMocks.workerConstructor }
@@ -20,6 +23,9 @@ import { COGNITIVE_AGENDA_RESUME_FENCE_INVALID } from "./dlq.js"
 import { SessionPauseRequestedError } from "../session-gate.js"
 import { TurnQuestionSteeringRefreshCommittedError } from "./turn-question-contract.js"
 import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
+
+const realActiveTerminal = await vi.importActual<typeof import("./active-reviewed-fill-terminal-consumer.js")>(
+  "./active-reviewed-fill-terminal-consumer.js")
 
 const lease: TurnLease = {
   turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1", userId: "user_1", leaseVersion: 1,
@@ -258,6 +264,80 @@ function waitingPool() {
 }
 
 describe("Turn queue processor", () => {
+  it("routes into the real consumer and claim without generic execution when the owner cannot be found", async () => {
+    const query = vi.fn().mockResolvedValue({ rows: [], rowCount: 0 }), release = vi.fn()
+    const exactPool = { connect: vi.fn().mockResolvedValue({ query, release }) } as unknown as Pool
+    const execute = vi.fn(), data = { turnId: "turn_1", sessionId: "session_1", ownerId: "active-reviewed-fill-recovery:reclaim" }
+    activeTerminal.consume.mockReset().mockImplementationOnce(realActiveTerminal.consumeActiveReviewedFillTerminal)
+    await expect(runTurnJob({ data, attemptsMade: 0, id: turnJobId(data.turnId, 4) },
+      { pool: exactPool, execute, activeReviewedFillTerminalPool: exactPool, requireCanonicalAutomationMode: true }))
+      .resolves.toMatchObject({ status: "skipped" })
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0]?.[0]).toContain('JOIN "agent_turns"')
+    expect(release).toHaveBeenCalledOnce()
+    expect(execute).not.toHaveBeenCalled()
+  })
+
+  it("routes reserved jobs before generic admission and passes the real Worker pool and Bull id", async () => {
+    const fake = pool(), execute = vi.fn(), exactPool = fake.pool as unknown as Pool
+    const data = { turnId: "turn_1", sessionId: "session_1", ownerId: "active-reviewed-fill-recovery:reclaim" }
+    const job = { data, attemptsMade: 0, id: turnJobId(data.turnId, 17) }
+    activeTerminal.consume.mockReset().mockResolvedValue({ status: "completed", finalItemId: "final", events: [] })
+    await expect(runTurnJob(job, { pool: exactPool, execute, activeReviewedFillTerminalPool: exactPool,
+      requireCanonicalAutomationMode: true })).resolves.toEqual({ status: "completed" })
+    expect(activeTerminal.consume).toHaveBeenCalledWith(expect.objectContaining({ pool: exactPool, payload: data, jobId: job.id }))
+    expect(fake.calls).toEqual([])
+    expect(execute).not.toHaveBeenCalled()
+  })
+
+  it("forwards the opt-in only from the actual Worker constructor", async () => {
+    const fake = pool(), execute = vi.fn(), exactPool = fake.pool as unknown as Pool
+    let processor: typeof bullMqMocks.processor
+    bullMqMocks.queueConstructor.mockImplementation(() => ({ add: vi.fn(), getJob: vi.fn(), close: vi.fn() }))
+    bullMqMocks.workerConstructor.mockImplementation((_name, handler) => { processor = handler; return { close: vi.fn() } })
+    activeTerminal.consume.mockReset().mockResolvedValue({ status: "completed", finalItemId: "final", events: [] })
+    try {
+      const queue = createTurnQueue({ pool: exactPool, execute, activeReviewedFillTerminalPool: exactPool })
+      const data = { turnId: "turn_1", sessionId: "session_1", ownerId: "active-reviewed-fill-recovery:reclaim" }
+      const id = turnJobId(data.turnId, 4)
+      await expect(processor?.({ data, attemptsMade: 0, id })).resolves.toEqual({ status: "completed" })
+      expect(activeTerminal.consume).toHaveBeenCalledWith(expect.objectContaining({ pool: exactPool, payload: data, jobId: id }))
+      expect(fake.calls).toEqual([])
+      expect(execute).not.toHaveBeenCalled()
+      await queue.close()
+    } finally { bullMqMocks.queueConstructor.mockReset(); bullMqMocks.workerConstructor.mockReset() }
+  })
+
+  it.each(["active-reviewed-fill-recovery:", "active-reviewed-fill-recovery:  ", "active-reviewed-fill-recovery:bad:"])(
+    "isolates reserved owner %s with no opt-in before generic queries", async ownerId => {
+      const fake = pool(), execute = vi.fn()
+      activeTerminal.consume.mockReset()
+      const result = await runTurnJob({ data: { turnId: "turn_1", sessionId: "session_1", ownerId }, attemptsMade: 0 },
+        { pool: fake.pool, execute, requireCanonicalAutomationMode: true })
+      expect(result).toMatchObject({ status: "skipped" })
+      expect(fake.calls).toEqual([])
+      expect(execute).not.toHaveBeenCalled()
+      expect(activeTerminal.consume).not.toHaveBeenCalled()
+    },
+  )
+
+  it("keeps pool mismatch, unavailable replay, and uncertain commit out of generic execution", async () => {
+    const fake = pool(), execute = vi.fn(), exactPool = fake.pool as unknown as Pool
+    const job = { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "active-reviewed-fill-recovery:reclaim" },
+      attemptsMade: 0, id: turnJobId("turn_1", 4) }
+    activeTerminal.consume.mockReset().mockResolvedValue(null)
+    await expect(runTurnJob(job, { pool: exactPool, execute, activeReviewedFillTerminalPool: {} as Pool }))
+      .resolves.toMatchObject({ status: "skipped" })
+    expect(activeTerminal.consume).not.toHaveBeenCalled()
+    await expect(runTurnJob(job, { pool: exactPool, execute, activeReviewedFillTerminalPool: exactPool }))
+      .resolves.toMatchObject({ status: "skipped" })
+    const unknownCommit = new Error("commit acknowledgement unavailable")
+    activeTerminal.consume.mockRejectedValueOnce(unknownCommit)
+    await expect(runTurnJob(job, { pool: exactPool, execute, activeReviewedFillTerminalPool: exactPool })).rejects.toBe(unknownCommit)
+    expect(fake.calls).toEqual([])
+    expect(execute).not.toHaveBeenCalled()
+  })
+
   it("scopes dispatch claim bookkeeping by session and turn key", async () => {
     const query = vi.fn().mockResolvedValue({ rows: [], rowCount: 1 })
     const fakePool = { connect: vi.fn().mockResolvedValue({ query, release: vi.fn() }) }

@@ -8,11 +8,20 @@ import {
   ACTIVE_REVIEWED_FILL_DISPATCH_LINK_TOPIC,
   activeReviewedFillDispatchLinkKey,
   activeReviewedFillRecoveryOwner,
+  isActiveReviewedFillRecoveryOwner,
   armActiveReviewedFillDispatchLink,
   readActiveReviewedFillDispatchLinkForClaim,
   type ActiveReviewedFillDispatchLink,
   type ActiveReviewedFillReclaimBasis,
 } from "./active-reviewed-fill-dispatch-link.js"
+
+it("treats the entire reserved prefix as a routing hint, including malformed suffixes", () => {
+  expect(isActiveReviewedFillRecoveryOwner(activeReviewedFillRecoveryOwner("reclaim"))).toBe(true)
+  expect(isActiveReviewedFillRecoveryOwner("active-reviewed-fill-recovery:")).toBe(true)
+  expect(isActiveReviewedFillRecoveryOwner("active-reviewed-fill-recovery:bad:")).toBe(true)
+  expect(isActiveReviewedFillRecoveryOwner("active-reviewed-fill-recovery")).toBe(false)
+  expect(isActiveReviewedFillRecoveryOwner("other:active-reviewed-fill-recovery:reclaim")).toBe(false)
+})
 
 const publishedAt = new Date("2026-12-03T10:00:00.000Z")
 const basis: ActiveReviewedFillReclaimBasis = Object.freeze({
