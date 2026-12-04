@@ -20194,6 +20194,88 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       return result.rows.length === 1 && result.rows[0]?.status === "completed"
         && record(result.rows[0]?.output)?.status === "accepted"
     }
+    const readBerlinPlanFailureDiagnostic = async () => {
+      const readReceipt = async () => {
+        try {
+          const query: QueryConfig<unknown[]> & { query_timeout: number } = {
+            text: `SELECT call."status" AS "callStatus", result."status" AS "resultStatus",
+                          result."content"->'output'->>'status' AS "outputStatus",
+                          result."content"->>'errorCode' AS "errorCode"
+                   FROM "agent_items" AS call
+                   JOIN "agent_sessions" AS session ON session."id" = call."sessionId"
+                   JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId"
+                   JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
+                     AND root."turnId" = turn."id" AND root."rootTaskId" = root."id"
+                     AND root."parentTaskId" IS NULL AND root."role" = 'orchestrator'
+                   LEFT JOIN "agent_items" AS result ON result."sessionId" = call."sessionId"
+                     AND result."turnId" = call."turnId" AND result."taskId" = call."taskId"
+                     AND result."type" = 'tool_result' AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+                   WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $3
+                     AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'agent.plan'
+                     AND call."content"->>'toolCallId' = $4 AND turn."rootTaskId" = $3
+                     AND turn."userId" = $5 AND session."userId" = $5
+                   ORDER BY result."createdAt" DESC NULLS LAST LIMIT 2`,
+            values: [value.sessionId, value.turnId, rootTaskId, `p3-1248-berlin-plan:${value.turnId}`, value.userId],
+            query_timeout: ANALYST_WAIT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+          }
+          const rows = await pool!.query<{
+            callStatus: string; resultStatus: string | null; outputStatus: string | null; errorCode: string | null
+          }>(query)
+          if (rows.rows.length === 0) return { cardinality: "missing" }
+          if (rows.rows.length !== 1) return { cardinality: "ambiguous" }
+          const row = rows.rows[0]!
+          return {
+            cardinality: "unique",
+            callStatus: diagnosticEnum(row.callStatus, ITEM_DIAGNOSTIC_STATUSES) ?? "other",
+            resultStatus: row.resultStatus === null ? "missing"
+              : diagnosticEnum(row.resultStatus, ITEM_DIAGNOSTIC_STATUSES) ?? "other",
+            outputStatus: row.outputStatus === null ? "missing"
+              : diagnosticEnum(row.outputStatus, TOOL_RESULT_DIAGNOSTIC_STATUSES) ?? "other",
+            errorCode: diagnosticErrorCode(row.errorCode) ?? "none",
+          }
+        } catch { return { cardinality: "unavailable" } }
+      }
+      const readLatestState = async () => {
+        try {
+          const query: QueryConfig<unknown[]> & { query_timeout: number } = {
+            text: `SELECT turn."status" AS "turnStatus", root."status" AS "rootStatus", latest."status" AS "stepStatus"
+                   FROM "agent_turns" AS turn
+                   JOIN "agent_sessions" AS session ON session."id" = turn."sessionId"
+                   JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
+                     AND root."turnId" = turn."id" AND root."rootTaskId" = root."id"
+                     AND root."parentTaskId" IS NULL AND root."role" = 'orchestrator'
+                   LEFT JOIN LATERAL (
+                     SELECT step."status" FROM "agent_steps" AS step
+                     WHERE step."sessionId" = turn."sessionId" AND step."turnId" = turn."id" AND step."taskId" = root."id"
+                     ORDER BY step."ordinal" DESC, step."attempt" DESC LIMIT 1
+                   ) AS latest ON true
+                   WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
+                     AND turn."rootTaskId" = $4 AND session."userId" = $3
+                   LIMIT 2`,
+            values: [value.turnId, value.sessionId, value.userId, rootTaskId],
+            query_timeout: ANALYST_WAIT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+          }
+          const rows = await pool!.query<{
+            turnStatus: string; rootStatus: string; stepStatus: string | null
+          }>(query)
+          if (rows.rows.length === 0) return { cardinality: "missing" }
+          if (rows.rows.length !== 1) return { cardinality: "ambiguous" }
+          const row = rows.rows[0]!
+          return {
+            cardinality: "unique",
+            turnStatus: diagnosticEnum(row.turnStatus, TURN_DIAGNOSTIC_STATUSES) ?? "other",
+            rootStatus: diagnosticEnum(row.rootStatus, TASK_DIAGNOSTIC_STATUSES) ?? "other",
+            latestStepStatus: diagnosticEnum(row.stepStatus, STEP_DIAGNOSTIC_STATUSES) ?? "missing",
+          }
+        } catch { return { cardinality: "unavailable" } }
+      }
+      const [planReceipt, latestState] = await Promise.all([readReceipt(), readLatestState()])
+      return {
+        planCallMarkerObserved: resumeWorker?.output.some(line => line === "P3_SUCCESSIVE_REPLAN_PLAN_CALL_EMITTED") ?? false,
+        planReceipt,
+        latestState,
+      }
+    }
     const readSearchCount = async (taskId: string) => {
       const result = await pool!.query<{ status: string; attemptCount: number; calls: number; results: number }>(
         `SELECT task."status", task."attemptCount",
@@ -20743,7 +20825,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         || resumedTurn.leaseVersion <= turnAtCut.leaseVersion) {
         throw new Error("Replacement Root Worker did not acquire a distinct newer lease")
       }
-      const planAccepted = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_PLAN_ACCEPTED ", 90_000)
+      let planAccepted: string
+      try {
+        planAccepted = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_PLAN_ACCEPTED ", 90_000)
+      } catch {
+        throw new Error("Replacement Worker missed Berlin plan acceptance marker; diagnostic="
+          + JSON.stringify(await readBerlinPlanFailureDiagnostic()))
+      }
       assertMarker(planAccepted, "P3_SUCCESSIVE_REPLAN_PLAN_ACCEPTED ",
         { accepted: true, berlinNodePresent: true, acceptedPlanCount: 1, rootLeaseMatchesProcess: true })
       const berlinPlanCalls = await readPlanCallsForKey("scout-berlin-final")

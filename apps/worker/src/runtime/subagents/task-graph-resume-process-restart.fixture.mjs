@@ -2241,6 +2241,7 @@ function startSuccessiveReplanRuntime(ownerId, resume, calls) {
               berlinScopePresent: true, priorRetirementPresent: true, planToolAvailable: true,
               rootLeaseMatchesProcess: await requireSuccessiveRootLeaseMatchesProcess(rootTaskId),
             }))
+            say("P3_SUCCESSIVE_REPLAN_PLAN_CALL_EMITTED")
             berlinPlanIssued = true
             yield toolCall(calls.berlinPlan, "agent.plan", { expectedRevision: graph.revision,
               nodes: [successiveLocationNode(successiveBerlinKey, "Berlin")] })
