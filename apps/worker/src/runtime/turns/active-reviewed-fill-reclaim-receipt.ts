@@ -158,7 +158,7 @@ function makeReceipt(g: ActiveReviewedFillSubmitGeneration, row: ActiveReviewedF
     queuedLeaseVersion:row.queuedLeaseVersion,queuedRevision:row.queuedRevision,reclaimedAt })
 }
 function rowIdentity(receipt: ActiveReviewedFillReclaimReceipt) {
-  const idempotencyKey=`active-reviewed-fill-reclaim:v1:${receipt.turnId}:${receipt.turnLeaseVersion}:${receipt.executionId}`
+  const idempotencyKey=`${activeReviewedFillReclaimKeyPrefix(receipt.turnId)}${receipt.turnLeaseVersion}:${receipt.executionId}`
   const id=`agent-active-reviewed-fill-reclaim-${createHash("sha256").update(idempotencyKey).digest("hex")}`
   return { id,idempotencyKey }
 }
