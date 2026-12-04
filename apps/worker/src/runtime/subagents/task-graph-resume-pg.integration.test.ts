@@ -2068,6 +2068,86 @@ function diagnosticBoundedCount(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 10_000 ? value : null
 }
 
+const BOUNDED_RESTART_RETURN_STATUSES = new Set(["queued", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user",
+  "interrupted", "failed", "completed", "skipped", "dead_lettered", "requeued"])
+const BOUNDED_RESTART_REASONS = new Set(["schema_invalid_payload", "max_retries_exhausted", "execution_failed", "lease_lost",
+  "lease_not_available", "session_pause_requested", "cognitive_agenda_resume_fence_invalid"])
+const BOUNDED_RESTART_ERRORS = new Set(["invalid_payload", "turn_execution_error", "lease_lost", "lease_not_available",
+  "cognitive_agenda_resume_fence_invalid"])
+const BOUNDED_RESTART_SUMMARIES = new Set(["turn_intent_invalid", "persistence_conflict", "lease_lost", "budget_exceeded",
+  "root_turn_not_owned", "root_task_fenced", "objective_task_graph_unavailable", "invalid_output", "step_start_receipt_mismatch", "turn_interrupted", "task_graph_session_fenced",
+  "task_graph_turn_fenced", "task_graph_parent_fenced", "cognitive_agenda_resume_fence_invalid"])
+const BOUNDED_RESTART_TRACE_STAGES = new Set(["loader", "runtime", "step_start"])
+const BOUNDED_RESTART_TRACE_OUTCOMES = new Set(["entered", "returned", "threw"])
+const BOUNDED_RESTART_TRACE_ERRORS = new Set(["pre_agenda", "agenda_fence", "owner", "lease", "other"])
+const BOUNDED_RESTART_TRACE_RESULTS = new Set(["result_failed", "result_completed", "result_waiting", "result_interrupted", "result_other"])
+
+function parseBoundedRestartTrace(line: string): string | null {
+  const match = /^P3_BOUNDED_V1_TRACE ([a-z_]+) ([a-z_]+) ([a-z_]+)$/.exec(line)
+  if (!match || !BOUNDED_RESTART_TRACE_STAGES.has(match[1]!) || !BOUNDED_RESTART_TRACE_OUTCOMES.has(match[2]!)) return null
+  const [, stage, outcome, category] = match
+  if (outcome === "entered" && category !== "none"
+    || outcome === "threw" && !BOUNDED_RESTART_TRACE_ERRORS.has(category!)
+    || outcome === "returned" && (stage === "runtime" ? !BOUNDED_RESTART_TRACE_RESULTS.has(category!) : category !== "none")) return null
+  return `${match[1]}_${match[2]}_${match[3]}`
+}
+
+function projectBoundedRestartBullResult(state: string, value: unknown, exactJob: boolean) {
+  if (!exactJob || state !== "completed") return { disposition: "unavailable", reason: "unavailable", summary: "unavailable" }
+  const result = record(value)
+  if (!result) return { disposition: "invalid", reason: "unavailable", summary: "unavailable" }
+  const disposition = diagnosticEnum(result.status, BOUNDED_RESTART_RETURN_STATUSES) ?? "other"
+  const reason = result.reasonCode === undefined ? "none" : diagnosticEnum(result.reasonCode, BOUNDED_RESTART_REASONS) ?? "other"
+  const summary = result.summary === undefined ? "none" : diagnosticEnum(result.summary, BOUNDED_RESTART_SUMMARIES) ?? "other"
+  return { disposition, reason, summary }
+}
+
+function projectBoundedRestartDlq(rows: unknown, expected: { turnId: string; sessionId: string; ownerId: string }) {
+  if (!Array.isArray(rows)) return { state: "unavailable", reason: "unavailable", error: "unavailable" }
+  if (!rows.length) return { state: "missing", reason: "none", error: "none" }
+  if (rows.length !== 1) return { state: "ambiguous", reason: "unavailable", error: "unavailable" }
+  const row = record(rows[0]), payload = record(row?.payload), attempts = payload?.attemptsMade
+  const reason = diagnosticEnum(payload?.reason_code, BOUNDED_RESTART_REASONS)
+  const error = diagnosticEnum(payload?.error_code, BOUNDED_RESTART_ERRORS)
+  if (!row || !payload || Object.keys(payload).sort().join(",") !== "attemptsMade,error_code,ownerId,reason_code,sessionId,turnId"
+    || payload.turnId !== expected.turnId || payload.sessionId !== expected.sessionId || payload.ownerId !== expected.ownerId
+    || typeof attempts !== "number" || !Number.isSafeInteger(attempts) || attempts < 1 || attempts > 5 || !reason || !error
+    || row.idempotencyKey !== `turn-dlq:${expected.turnId}:${attempts}:${reason}`)
+    return { state: "invalid", reason: "unavailable", error: "unavailable" }
+  return { state: "exact", reason, error }
+}
+
+describe("bounded restart closed diagnostic projections", () => {
+  it("accepts only fixed trace lines and safe result categories", () => {
+    expect(parseBoundedRestartTrace("P3_BOUNDED_V1_TRACE loader threw agenda_fence")).toBe("loader_threw_agenda_fence")
+    expect(parseBoundedRestartTrace("P3_BOUNDED_V1_TRACE runtime returned result_failed")).toBe("runtime_returned_result_failed")
+    expect(parseBoundedRestartTrace("P3_BOUNDED_V1_TRACE loader returned result_failed")).toBeNull()
+    expect(parseBoundedRestartTrace("P3_BOUNDED_V1_TRACE step_start threw private")).toBeNull()
+    expect(parseBoundedRestartTrace("P3_BOUNDED_V1_TRACE loader entered none private")).toBeNull()
+    expect(projectBoundedRestartBullResult("completed", { status: "failed", summary: "private detail" }, true))
+      .toEqual({ disposition: "failed", reason: "none", summary: "other" })
+    expect(projectBoundedRestartBullResult("completed", { status: "failed", summary: "objective_task_graph_unavailable" }, true))
+      .toEqual({ disposition: "failed", reason: "none", summary: "objective_task_graph_unavailable" })
+    expect(projectBoundedRestartBullResult("completed", { status: "dead_lettered", reasonCode: "max_retries_exhausted" }, true))
+      .toEqual({ disposition: "dead_lettered", reason: "max_retries_exhausted", summary: "none" })
+    expect(projectBoundedRestartBullResult("completed", { status: "failed" }, false).disposition).toBe("unavailable")
+  })
+
+  it("requires exact current owner, turn, session and deterministic DLQ key", () => {
+    const expected = { turnId: "private-turn", sessionId: "private-session", ownerId: "private-owner" }
+    const payload = { ...expected, attemptsMade: 5, reason_code: "max_retries_exhausted", error_code: "turn_execution_error" }
+    const row = { idempotencyKey: `turn-dlq:${expected.turnId}:5:max_retries_exhausted`, payload }
+    const exact = projectBoundedRestartDlq([row], expected)
+    expect(exact).toEqual({ state: "exact", reason: "max_retries_exhausted", error: "turn_execution_error" })
+    expect(JSON.stringify(exact)).not.toContain("private")
+    expect(projectBoundedRestartDlq([], expected).state).toBe("missing")
+    expect(projectBoundedRestartDlq([row, row], expected).state).toBe("ambiguous")
+    expect(projectBoundedRestartDlq([{ ...row, payload: { ...payload, ownerId: "foreign" } }], expected).state).toBe("invalid")
+    expect(projectBoundedRestartDlq([{ ...row, idempotencyKey: "wrong" }], expected).state).toBe("invalid")
+    expect(projectBoundedRestartDlq([{ ...row, payload: { ...payload, error_code: "private" } }], expected).state).toBe("invalid")
+  })
+})
+
 type TaskGraphCleanupCheckpointStage = "bootstrap_close" | "derive_queue_identities" | "create_queues"
   | "wait_queue_ready" | "remove_queue_jobs" | "close_queues" | "retry_queue_close"
   | "delete_owner_rows" | "delete_owner_outbox" | "delete_owner_user" | "close_postgres"
@@ -29207,9 +29287,11 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           ["P3_BOUNDED_V1_MODEL_STARTED ", "model_started"],
         ])
         const observedStages = child.output.flatMap(line => {
+          const trace = parseBoundedRestartTrace(line)
+          if (trace) return [trace]
           const entry = [...stages].find(([prefix]) => line.startsWith(prefix))
           return entry ? [entry[1]] : []
-        }).slice(0, 12)
+        }).slice(0, 24)
         let after: Awaited<ReturnType<typeof readDurableState>> | undefined
         try { after = await readDurableState(projectionQueryTimeoutMs) } catch { /* Keep the read unavailable as a closed fact. */ }
         const afterRoot = after?.root
@@ -29234,8 +29316,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         let dispatchOwnerPresent: boolean | null = null
         let queueRead = "unavailable"
         let queuePaused: boolean | null = null
-        let originalJob = { generation: 0, state: "unavailable", kind: "unavailable", payloadMatches: null as boolean | null }
-        let currentJob = { generation: null as number | null, state: "unavailable", kind: "unavailable", payloadMatches: null as boolean | null }
+        const unavailableResult = { disposition: "unavailable", reason: "unavailable", summary: "unavailable" }
+        let originalJob = { generation: 0, state: "unavailable", kind: "unavailable", payloadMatches: null as boolean | null, result: unavailableResult }
+        let currentJob = { generation: null as number | null, state: "unavailable", kind: "unavailable", payloadMatches: null as boolean | null, result: unavailableResult }
+        let dlq = { state: "unavailable", reason: "unavailable", error: "unavailable" }
         let queue: Queue | undefined
         try {
           const dispatchResult = await readStateQuery<{ payload: unknown; attemptCount: number; publishedAt: Date | string | null }>(
@@ -29262,6 +29346,18 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             } catch { dispatchRead = "invalid" }
           } else if (dispatchRows === 1) dispatchRead = "invalid"
 
+          if (dispatchRead === "ok" && payload && dispatchGeneration !== null) {
+            try {
+              const rows = await readStateQuery<{ idempotencyKey: string; payload: unknown }>(`SELECT dlq."idempotencyKey",dlq."payload"
+                FROM "agent_outbox" AS dlq JOIN "agent_turns" AS turn ON turn."id"=$1 AND turn."sessionId"=$2
+                  AND turn."userId"=$3 AND turn."rootTaskId"=$4
+                JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+                WHERE dlq."topic"='agent.turn.dlq' AND dlq."aggregateId"=turn."id" LIMIT 2`,
+              [value.turnId, value.sessionId, value.userId, before.rootTaskId], projectionQueryTimeoutMs)
+              dlq = projectBoundedRestartDlq(rows.rows, { turnId: value.turnId, sessionId: value.sessionId, ownerId: payload.ownerId })
+            } catch { /* The optional exact read remains unavailable. */ }
+          }
+
           if (turnQueueName && redis) {
             queue = new Queue(turnQueueName, { connection: redis, skipVersionCheck: true })
             await withinIntegrationDeadline(queue.waitUntilReady(), "bounded queue readiness timed out", projectionQueueTimeoutMs)
@@ -29276,11 +29372,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
                   queueName: turnQueueName!, kind: "turn", jobId, sessionId: value.sessionId, turnId: value.turnId,
                   ownerId, generation, currentGeneration,
                 }
+                const payloadMatches = !!job && fixtureJobPayloadMatches(identity, job.data)
                 return {
                   generation,
                   state: diagnosticEnum(state, queueStates) ?? "other",
                   kind: job ? job.name === "turn" ? "turn" : "other" : "missing",
-                  payloadMatches: !!job && fixtureJobPayloadMatches(identity, job.data),
+                  payloadMatches,
+                  result: projectBoundedRestartBullResult(state, job?.returnvalue,
+                    currentGeneration && job?.id === jobId && job?.name === "turn" && payloadMatches),
                 }
               })(), "bounded queue job read timed out", projectionQueueTimeoutMs)
             }
@@ -29338,7 +29437,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           dispatch: {
             read: dispatchRead, rows: diagnosticBoundedCount(dispatchRows), attemptCount: dispatchAttemptCount,
             generation: dispatchGeneration, published: dispatchPublished, ownerPresent: dispatchOwnerPresent,
-            queueRead, queuePaused, originalJob, currentJob,
+            queueRead, queuePaused, originalJob, currentJob, dlq,
           },
         }
       }

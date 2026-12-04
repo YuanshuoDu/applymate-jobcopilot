@@ -2435,12 +2435,17 @@ async function runBoundedAgendaRestartWorker(resume) {
   }
   const ownerId = `p3-bounded-agenda-worker-${resume ? "two" : "one"}-${process.pid}`
   let agendaBarrierReached = false, modelStreamCount = 0
+  const observation = resume ? (await import("./task-graph-bounded-v1-objective-restart.fixture.mjs"))
+    .createBoundedAgendaRestartObserver({ userId: ids.userId, sessionId: ids.sessionId, turnId: ids.turnId, ownerId,
+      rootTaskId: ids.expectedRootTaskId, stepId: ids.expectedStepId, report: say }) : undefined
   const runtime = await createCanonicalTurnRuntime(pool, {
     workerId: ownerId, productionFlags: flags(), nativeQuestionWaitEnabled: true,
     taskGraphTemplates: TASK_GRAPH_TEMPLATES, taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
     authorizeUsage: async () => noReservationUsageAuthorization(),
+    ...(observation ? { stateLoader: observation.wrapLoader(loadCanonicalTurnState) } : {}),
     turnEngineStoreFactory(database, terminalGuard) {
-      const base = createPgTurnEngineStore(database, terminalGuard)
+      const actual = createPgTurnEngineStore(database, terminalGuard)
+      const base = observation ? observation.wrapStore(actual) : actual
       if (resume) return new Proxy(base, { get(target, property, receiver) {
         if (property === "appendEvent") return async (...args) => {
           const input = record(args[0]), owner = record(input?.owner)
@@ -2541,7 +2546,8 @@ async function runBoundedAgendaRestartWorker(resume) {
     import("../../queue/production-bootstrap.ts"), import("../turns/turn-queue.ts"),
   ])
   bootstrap = await createProductionWorkerBootstrap({
-    pool, runtime, ownerId, turnQueueFactory: options => createTurnQueue({ ...options, leaseMs: 1_000, heartbeatMs: 200 }),
+    pool, runtime: observation ? observation.wrapRuntime(runtime) : runtime, ownerId,
+    turnQueueFactory: options => createTurnQueue({ ...options, leaseMs: 1_000, heartbeatMs: 200 }),
     turnRecoveryIntervalMs: 100,
     waitResolver: { intervalMs: 3_600_000, batchSize: 10, ownerId: `p3-bounded-agenda-wait-${process.pid}` },
     subagents: { intervalMs: 10, async execute() { throw new Error("p3_bounded_agenda_unexpected_child_execution") } },
