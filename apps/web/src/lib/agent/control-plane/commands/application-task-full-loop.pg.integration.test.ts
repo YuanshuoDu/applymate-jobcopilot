@@ -242,8 +242,9 @@ let priorWorkerSecret: string | undefined
 let reviewedBridge: Server | undefined
 let reviewedRouteDb: PrismaClient | undefined
 const reviewedScopes: Array<{ userId: string; sessionId: string; jobId: string }> = []
-const reviewedBridgeAttempts: Array<{ outboxId: string; status: string | null; lost: boolean }> = []
-let reviewedTargetOutboxId: string | null = null, holdReviewedRetry = false, reviewedQueuePaused = false
+const reviewedBridgeAttempts: Array<{ outboxId: string; status: string | null; lost: boolean; unavailable: boolean }> = []
+let reviewedTargetOutboxId: string | null = null, reviewedBridgeUnavailable = false
+let holdReviewedRetry = false, reviewedQueuePaused = false
 let reviewedTargetScope: { userId: string; sessionId: string; predecessorTurnId: string } | null = null
 
 function checkTlsAndIsolation(): void {
@@ -540,6 +541,10 @@ async function startReviewedBridge(): Promise<void> {
       }
       const rawBody = Buffer.concat(chunks).toString("utf8")
       const outboxId = jsonString(JSON.parse(rawBody), "outboxId")
+      if (reviewedBridgeUnavailable) {
+        if (outboxId && reviewedBridgeAttempts.length < 256) reviewedBridgeAttempts.push({ outboxId, status: null, lost: false, unavailable: true })
+        outgoing.writeHead(503).end(); return
+      }
       if (outboxId && outboxId === reviewedTargetOutboxId && holdReviewedRetry) {
         outgoing.writeHead(503).end(); return
       }
@@ -563,7 +568,7 @@ async function startReviewedBridge(): Promise<void> {
       const body = await response.text()
       const status = response.status === 200 ? jsonString(JSON.parse(body), "status") ?? null : null
       const lost = Boolean(outboxId && outboxId === reviewedTargetOutboxId && reviewedQueuePaused && status === "queued" && !holdReviewedRetry)
-      if (outboxId && reviewedBridgeAttempts.length < 256) reviewedBridgeAttempts.push({ outboxId, status, lost })
+      if (outboxId && reviewedBridgeAttempts.length < 256) reviewedBridgeAttempts.push({ outboxId, status, lost, unavailable: false })
       if (lost) { holdReviewedRetry = true; outgoing.destroy(); return }
       outgoing.writeHead(response.status, { "content-type": "application/json" }).end(body)
     })().catch(() => { if (!outgoing.destroyed) outgoing.writeHead(500).end() })
@@ -1155,6 +1160,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
 
   afterAll(async () => {
     let cleanupError: unknown
+    reviewedBridgeUnavailable = false
     holdReviewedRetry = false
     if (reviewedQueuePaused && turnQueue) try { await turnQueue.resume(); reviewedQueuePaused = false } catch (error) { cleanupError = error }
     try { await stopFixture(worker) } catch (error) { cleanupError ??= error }
@@ -1582,7 +1588,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     await assertNoReviewedSubmit(scenario.sessionId, applicationTaskId, scenario.userId, scenario.jobId)
   }, 300_000)
 
-  it("restarts the publisher after a lost handoff acknowledgement and fills the same reviewed material once", async () => {
+  it("keeps an accepted handoff pending while its bridge is unavailable, then recovers a lost acknowledgement once", async () => {
     const bridgeOffset = reviewedBridgeAttempts.length
     const scenario = await startReviewedSource("positive"), proof = await readReviewedSourceProof(scenario)
     const { userId, sessionId, jobId, sourceTurnId, resumeId } = scenario
@@ -1592,6 +1598,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const original = worker
     await turnQueue.pause()
     try {
+      reviewedBridgeUnavailable = true
       const decision = await approve("positive")
       expect(decision.status).toBe(202)
       expect(await jsonResponse(decision)).toMatchObject({ waitId: approvalId, turnId: reviewTurnId, status: "approved", disposition: "resolved" })
@@ -1603,6 +1610,21 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(handoff).toMatchObject({ idempotencyKey: `agent-reviewed-fill:${approvalId}`, publishedAt: null, attemptCount: 0 })
       expect(handoff.payload).toEqual({ schemaVersion: "agent-harness.v2.reviewed-fill-handoff.v1", approvalId, userId,
         sessionId, applicationTaskId, predecessorTurnId: reviewTurnId })
+      await pollReviewed("reviewed_fill_unavailable_bridge_attempt_missing", async () => reviewedBridgeAttempts.some(
+        attempt => attempt.outboxId === handoff.id && attempt.unavailable && attempt.status === null && !attempt.lost) ? true : null, 5_000)
+      expect(await testDb.agentOutbox.findUniqueOrThrow({ where: { id: handoff.id }, select: { publishedAt: true, attemptCount: true } }))
+        .toEqual({ publishedAt: null, attemptCount: 0 })
+      expect(await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId }, select: { fillTurnId: true } }))
+        .toEqual({ fillTurnId: null })
+      expect(await testDb.agentInput.count({ where: { userId, sessionId, clientMessageId: handoff.idempotencyKey } })).toBe(0)
+      expect(await testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { status: true, consumedAt: true } }))
+        .toEqual({ status: "approved", consumedAt: null })
+      expect((await requestFixtureStats()).reviewedGetCount).toBe(before.reviewedGetCount)
+      expect(await testDb.applicationTaskEvent.count({ where: { taskId: applicationTaskId,
+        type: { in: ["reviewed_application_fill_browser_started", "form_filled"] } } })).toBe(0)
+      await assertNoReviewedSubmit(sessionId, applicationTaskId, userId, jobId)
+
+      reviewedBridgeUnavailable = false
       await pollReviewed("reviewed_fill_deferred_delivery_missing", async () => reviewedBridgeAttempts.some(
         attempt => attempt.outboxId === handoff.id && attempt.status === "deferred" && !attempt.lost) ? true : null, 30_000)
       expect(await testDb.agentOutbox.findUniqueOrThrow({ where: { id: handoff.id }, select: { publishedAt: true, attemptCount: true } }))
@@ -1648,7 +1670,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         return current.publishedAt ? current : null
       }, 30_000)
       expect(published.attemptCount).toBe(1)
-      const attempts = reviewedBridgeAttempts.slice(bridgeOffset).filter(attempt => attempt.outboxId === handoff.id && attempt.status !== "deferred")
+      const attempts = reviewedBridgeAttempts.slice(bridgeOffset).filter(attempt => attempt.outboxId === handoff.id
+        && !attempt.unavailable && attempt.status !== "deferred")
       expect(attempts.map(({ status, lost }) => ({ status, lost }))).toEqual([{ status: "queued", lost: true }, { status: "duplicate", lost: false }])
       expect(await turnQueue.isPaused()).toBe(true)
       await turnQueue.resume(); reviewedQueuePaused = false
@@ -1699,6 +1722,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(after.reviewedGetCount).toBeGreaterThan(before.reviewedGetCount)
       await assertNoReviewedSubmit(sessionId, applicationTaskId, userId, jobId)
     } finally {
+      reviewedBridgeUnavailable = false
       holdReviewedRetry = false
       reviewedTargetOutboxId = null
       reviewedTargetScope = null
