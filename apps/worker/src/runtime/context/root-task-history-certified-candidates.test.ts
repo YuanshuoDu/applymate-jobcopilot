@@ -527,6 +527,41 @@ describe("canonical context with a private explicit Objective reader", () => {
   const mode = "certified-explicit"
   const stamp = { sourceGeneration: explicitCertificate.sourceGeneration, consentVersion: 4 }
 
+  it("continues the current Objective without a cold capture after a safely recovered local read", async () => {
+    const db = fixture({ explicit: true, local, failLocalRead: true })
+    const context = await db.build(mode)
+    expect(context.inputThroughSequence).toBe(12n)
+    expect(history(context)).toBeUndefined()
+    expect(objectiveEvents(db)).toEqual([])
+    expect(db.trace).not.toContain("directory")
+    expect(db.trace).not.toContain("legacy-directory")
+    expect(mocks.certificate).not.toHaveBeenCalled()
+    expect(db.calls.some(call => call.sql.startsWith("ROLLBACK TO SAVEPOINT root_history_certified_read_"))).toBe(true)
+    expect(db.calls.some(call => call.sql.startsWith("RELEASE SAVEPOINT root_history_certified_read_"))).toBe(true)
+    expect(db.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("replays the already authorized snapshot after a safely recovered local read without a new cold load", async () => {
+    const options: Options = { explicit: true, local }
+    const db = fixture(options)
+    await db.build(mode)
+    const [captured] = objectiveEvents(db)
+    expect(captured).toBeDefined()
+    options.failLocalRead = true
+    db.trace.length = 0
+    mocks.certificate.mockClear()
+    mocks.eligibleSource.mockClear()
+    const replay = await db.build(mode)
+    expect(history(replay)?.turns.map(turn => turn.nodes[0]?.status)).toEqual(["completed"])
+    expect(objectiveEvents(db)).toEqual([captured])
+    expect(db.outboxes).toHaveLength(2)
+    expect(db.trace).not.toContain("directory")
+    expect(db.trace).not.toContain("legacy-directory")
+    expect(mocks.certificate).not.toHaveBeenCalled()
+    expect(mocks.eligibleSource).not.toHaveBeenCalled()
+    expect(db.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
   it("fails the owner transaction when prepare cannot safely recover a busy local read", async () => {
     const db = fixture({ explicit: true, failLocalRead: true, failOuterRecovery: true })
     await expect(db.build(mode)).rejects.toThrow("root_task_history_certified_transaction_uncertain")

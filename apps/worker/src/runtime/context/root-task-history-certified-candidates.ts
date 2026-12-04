@@ -89,6 +89,7 @@ async function readCrossSession(client: pg.PoolClient, input: RootTaskHistoryFen
 const SAVEPOINT = "root_task_history_certified_candidates"
 const activeCertifiedCandidateReads = new WeakSet<pg.PoolClient>()
 const UNAVAILABLE = Object.freeze({ status: "unavailable" as const })
+const PREPARE_UNAVAILABLE = Object.freeze({ outcomes: Object.freeze([]), ordered: async () => Object.freeze([]), load: async () => undefined })
 type CandidateProof = Readonly<{ certificate: Certificate; candidates: readonly Candidate[]; outcomes?: readonly Outcome[] }>
 type LocalLane = Awaited<ReturnType<typeof readRootTaskHistorySameSessionChronologyLane>>
 type CandidateBoundary = Readonly<{ scope: CertifiedScope; orderLocal: (xid8: string) => Promise<LocalLane>; consentVersion?: number }>
@@ -192,7 +193,7 @@ export function createRootTaskHistoryCertifiedObjectiveReader(hydrate: Hydrate,
         const outcomes = await hydrate(client, localInput, candidates)
         return outcomes ? { status: "exact" as const, localFence, candidates, outcomes } : UNAVAILABLE
       })
-      if (prepared.status !== "exact") throw transactionFailure()
+      if (prepared.status !== "exact") return PREPARE_UNAVAILABLE
       const { localFence, candidates, outcomes } = prepared
       const matchesLocalFence = (fence: RootTaskHistoryFence) => localFence?.objectiveDigest === fence.objectiveDigest
         && localFence.currentStartSequence === fence.currentStartSequence
