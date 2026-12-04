@@ -116,7 +116,7 @@ export function createApplicationSubmissionRouteHandler(
       return;
     }
     if (!armedIntent || !matchesSubmissionRequest(armedIntent, request)) {
-      if (armedIntent) observePreCandidate("method_mismatch", request);
+      if (armedIntent) observePreCandidate("armed_mismatch", request, armedIntent);
       await route.abort("aborted").catch(() => undefined);
       return;
     }

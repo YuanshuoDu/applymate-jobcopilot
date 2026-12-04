@@ -16,7 +16,8 @@ describe("reviewed submit pre-candidate observation", () => {
   it("does not report ordinary reads, navigation methods, other origins or unproven methods", () => {
     expect(classifyReviewedSubmitPreCandidate({ intent, reason: "source_frame", requestMethod: "GET", requestUrl: intent.url })).toBeNull()
     expect(classifyReviewedSubmitPreCandidate({ intent, reason: "action_mismatch", requestMethod: "POST", requestUrl: "https://other.invalid/post" })).toBeNull()
-    expect(classifyReviewedSubmitPreCandidate({ intent: { url: intent.url, method: "GET" }, reason: "method_mismatch", requestMethod: "POST", requestUrl: intent.url })).toBe("method_mismatch")
+    expect(classifyReviewedSubmitPreCandidate({ intent, armedIntent: { url: intent.url, method: "GET" }, reason: "armed_mismatch", requestMethod: "POST", requestUrl: intent.url })).toBe("method_mismatch")
+    expect(classifyReviewedSubmitPreCandidate({ intent, armedIntent: { url: "https://apply.example.invalid/other", method: "POST" }, reason: "armed_mismatch", requestMethod: "POST", requestUrl: intent.url })).toBe("action_mismatch")
     expect(classifyReviewedSubmitPreCandidate({ intent, reason: "frame_unavailable", requestMethod: "POST", requestUrl: "not a URL" })).toBeNull()
   })
 
