@@ -6,9 +6,7 @@ import { fileURLToPath } from "node:url"
 import { PrismaClient } from "@prisma/client"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 
-import { acknowledgeApplicationFillCancellation, completeApplicationFillForReview, failApplicationFillBeforeBrowser, persistApplicationFillWait } from "../../../../../../worker/src/db/application-task-completion.js"
 import { formAnswerKeyForSelector } from "../../../../../../worker/src/form-answer-key.js"
-import { executeApplicationFillForReview } from "../../../../../../worker/src/runtime/subagents/application-fill-for-review.js"
 import type { SubagentLease } from "../../../../../../worker/src/runtime/subagents/types.js"
 import { insertApplyResultWithClient, persistLegacyApplicationTaskOutcome } from "../../../../../../worker/src/db/legacy-application-task-outcome.js"
 import { AgentCommandService } from "./agent-command-service"
@@ -16,7 +14,7 @@ import { startApplicationFillForReview } from "./application-fill-command"
 
 const browserContextSpy = vi.hoisted(() => vi.fn())
 vi.mock("../../../../../../worker/src/cloak/pool.js", async (importOriginal) => {
-  const original = await importOriginal<typeof import("../../../../../../worker/src/cloak/pool.js")>()
+  const original = await importOriginal<Record<string, unknown>>()
   return { ...original, withCloakContext: browserContextSpy }
 })
 
@@ -55,12 +53,33 @@ const ids = { user: `fill-user-${randomUUID()}`, session: `fill-session-${random
 const fixture = readFileSync(fileURLToPath(new URL("./application-fill-command.pg.fixture.sql", import.meta.url)), "utf8")
 type WorkerPgClient = { query(sql: string, values?: unknown[]): Promise<{ rows: Array<Record<string, unknown>>; rowCount: number | null }>; release(error?: Error | boolean): void }
 type WorkerPgPool = { connect(): Promise<WorkerPgClient>; end(): Promise<void> }
+type ScopedWorkerPool = Pick<WorkerPgPool, "connect">
+type FillCompletionResult = { status: "completed" | "waiting" | "stale" | "conflict" | "failed" | "cancelled" }
+type FillCompletion = (pool: ScopedWorkerPool, input: { lease: SubagentLease }) => Promise<FillCompletionResult>
+type FillCompletionModule = {
+  acknowledgeApplicationFillCancellation: FillCompletion
+  completeApplicationFillForReview: FillCompletion
+  failApplicationFillBeforeBrowser: FillCompletion
+  persistApplicationFillWait: (pool: ScopedWorkerPool, input: { lease: SubagentLease; checkpoint: "form_answer_required";
+    detail: "required_field"; needs: { missing: Array<{ key: string | null; label: string }>; sensitive: Array<{ key: string | null; label: string }> } }) => Promise<FillCompletionResult>
+}
+type FillExecutorModule = {
+  executeApplicationFillForReview: (input: { pool: ScopedWorkerPool; lease: SubagentLease }) => Promise<{ status: string; failureReason?: string }>
+}
+function loadWorkerModule<T>(path: string): Promise<T> {
+  return vi.importActual<T>(fileURLToPath(new URL(`../../../../../../worker/src/${path}.js`, import.meta.url)))
+}
+let acknowledgeApplicationFillCancellation: FillCompletionModule["acknowledgeApplicationFillCancellation"]
+let completeApplicationFillForReview: FillCompletionModule["completeApplicationFillForReview"]
+let failApplicationFillBeforeBrowser: FillCompletionModule["failApplicationFillBeforeBrowser"]
+let persistApplicationFillWait: FillCompletionModule["persistApplicationFillWait"]
+let executeApplicationFillForReview: FillExecutorModule["executeApplicationFillForReview"]
 const workerRequire = createRequire(new URL("../../../../../../worker/package.json", import.meta.url))
 const WorkerPool = (workerRequire("pg") as { Pool: new (options: { connectionString: string; max: number }) => WorkerPgPool }).Pool
 let admin: PrismaClient | undefined
 let prisma: PrismaClient | undefined
 let workerPool: WorkerPgPool | undefined
-let workerSchemaPool: Parameters<typeof completeApplicationFillForReview>[0] | undefined
+let workerSchemaPool: ScopedWorkerPool | undefined
 let schemaCreated = false
 
 async function waitForSignal(signal: Promise<void>, label: string): Promise<void> {
@@ -176,8 +195,25 @@ async function startLeasedFill(
   }
 }
 
+it.skipIf(Boolean(databaseUrl))("loads the real Worker fill modules without requiring services", async () => {
+  const redisPath = fileURLToPath(new URL("../../../../../../worker/src/redis.js", import.meta.url))
+  vi.doMock(redisPath, () => ({ redisConnection: {}, redisCommandConnection: {}, closeSharedRedisConnections: async () => undefined }))
+  try {
+    const completion = await loadWorkerModule<FillCompletionModule>("db/application-task-completion")
+    const executor = await loadWorkerModule<FillExecutorModule>("runtime/subagents/application-fill-for-review")
+    expect(completion.completeApplicationFillForReview).toEqual(expect.any(Function))
+    expect(executor.executeApplicationFillForReview).toEqual(expect.any(Function))
+  } finally {
+    vi.doUnmock(redisPath)
+    vi.resetModules()
+  }
+}, 30_000)
+
 describePg("application fill command PostgreSQL binding and idempotency", () => {
   beforeAll(async () => {
+    ;({ acknowledgeApplicationFillCancellation, completeApplicationFillForReview, failApplicationFillBeforeBrowser,
+      persistApplicationFillWait } = await loadWorkerModule<FillCompletionModule>("db/application-task-completion"))
+    ;({ executeApplicationFillForReview } = await loadWorkerModule<FillExecutorModule>("runtime/subagents/application-fill-for-review"))
     admin = new PrismaClient({ datasources: { db: { url: databaseUrl! } } })
     await admin.$executeRawUnsafe(`CREATE SCHEMA "${schema}"`)
     schemaCreated = true
@@ -191,7 +227,7 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
     workerPool = new WorkerPool({ connectionString: workerUrl.toString(), max: 4 })
     workerSchemaPool = {
       connect: connectWorkerClient,
-    } as unknown as Parameters<typeof completeApplicationFillForReview>[0]
+    }
     for (const statement of fixture.split(";").map((part) => part.trim()).filter(Boolean)) {
       await prisma.$executeRawUnsafe(statement)
     }
