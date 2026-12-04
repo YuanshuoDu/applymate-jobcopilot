@@ -8,6 +8,7 @@ import { readCompletedFillSubmitReservationScope, readReviewedApplicationSubmitM
 import { hasNormallyCompletedApplicationSubmissionTurnWithClient, hasExpectedApplicationSubmissionStartMarkerWithClient } from "./reviewed-application-submit-turn-state.js"
 import { hasExactApplicationSubmissionStopBeforeGrantWithClient } from "./application-submission-stop-state.js"
 import { restoreStoppedSubmissionJob } from "./reviewed-application-submit-stop.js"
+import { markCompletedFillExecutionStoppedWithClient, type CompletedFillLedgerIdentity } from "./application-completed-fill-execution-ledger.js"
 
 export type CompletedFillStopOutcome = "stopped" | "unavailable" | "commit_unknown"
 const STOP_MESSAGE = "Application submission was stopped before the request was released."
@@ -21,6 +22,7 @@ type AttemptRow = { id: string; userId: string; jobId: string; receiptId: string
 /** Close only the original completed Fill's exact committed Stop-first attempt. */
 export async function settleCompletedFillStop(
   pool: Pool, scope: Readonly<ApplicationSubmissionStartScope>, binding: CompletedFillSubmitReservationBinding,
+  ledger?: CompletedFillLedgerIdentity,
 ): Promise<CompletedFillStopOutcome> {
   const requested = scope
   let bound: Readonly<ApplicationSubmissionStartScope> | null
@@ -30,6 +32,14 @@ export async function settleCompletedFillStop(
       || bound.workerTaskId !== scope.workerTaskId || bound.executionId !== scope.executionId) return "unavailable"
   } catch { return "unavailable" }
   scope = bound
+  if (ledger) {
+    try {
+      const keys: readonly (keyof ApplicationSubmissionStartScope)[] = ["userId", "sessionId", "turnId", "fillTurnId", "applicationTaskId",
+        "jobId", "approvalId", "constraintHash", "workerTaskId", "executionId"]
+      if (!ledger.scope || keys.some(key => ledger!.scope[key] !== scope[key])) return "unavailable"
+      ledger = Object.freeze({ ...ledger, scope })
+    } catch { return "unavailable" }
+  }
   const current = () => {
     try { return readCompletedFillSubmitReservationScope(binding, requested) === bound && requested.turnId === bound!.turnId
       && requested.workerTaskId === bound!.workerTaskId && requested.executionId === bound!.executionId } catch { return false }
@@ -46,7 +56,7 @@ export async function settleCompletedFillStop(
     await acquireSourceMaterialFence(client, [scope.userId])
     requireCurrent()
     const tx = client
-    const fenced = await withExactAttemptFence(tx, scope, () => settleLocked(pool, tx, scope, requireCurrent))
+    const fenced = await withExactAttemptFence(tx, scope, () => settleLocked(pool, tx, scope, requireCurrent, ledger))
     requireCurrent()
     if (fenced.kind !== "current" || !fenced.value) {
       const rolledBack = await tx.query("ROLLBACK").catch(() => undefined); open = false
@@ -66,7 +76,8 @@ export async function settleCompletedFillStop(
   } finally { try { client?.release(discard || undefined) } catch { /* Do not invent a transaction outcome. */ } }
 }
 
-async function settleLocked(pool: Pool, client: PoolClient, scope: Readonly<ApplicationSubmissionStartScope>, requireCurrent: () => void): Promise<boolean> {
+async function settleLocked(pool: Pool, client: PoolClient, scope: Readonly<ApplicationSubmissionStartScope>, requireCurrent: () => void,
+  ledger?: CompletedFillLedgerIdentity): Promise<boolean> {
   const task = await client.query<TaskRow>(`SELECT app."status", app."checkpoint", app."workerTaskId", app."error", app."completedAt",
     job."status" AS "jobStatus", job."workflowState", job."appliedAt" AS "jobAppliedAt" FROM "application_tasks" app
     JOIN "Job" job ON job."id"=app."jobId" AND job."userId"=app."userId"
@@ -122,13 +133,15 @@ async function settleLocked(pool: Pool, client: PoolClient, scope: Readonly<Appl
   [scope.applicationTaskId, scope.approvalId, scope.workerTaskId, scope.executionId, scope.userId, scope.jobId])
   requireCurrent()
   if (conflicts.rows.length !== 1 || conflicts.rows[0]?.found !== false) return false
-  if (replay) return true
+  if (replay) return !ledger || await markCompletedFillExecutionStoppedWithClient(client, ledger, attempt.id)
   const closed = await client.query(`UPDATE "submission_attempt" SET "state"='failed', "errorCode"='user_stopped_before_release', "updatedAt"=NOW()
     WHERE "id"=$1 AND "userId"=$2 AND "jobId"=$3 AND "receiptId"=$4 AND "constraintHash"=$5 AND "artifactHash"=$6
       AND "state"='reserved' AND "responseRef" IS NULL AND "errorCode" IS NULL RETURNING "id"`,
   [attempt.id, scope.userId, scope.jobId, scope.approvalId, scope.constraintHash, attempt.artifactHash])
   requireCurrent()
   if (closed.rowCount !== 1) throw new Error("completed_fill_stop_attempt_changed")
+  if (ledger && !await markCompletedFillExecutionStoppedWithClient(client, ledger, attempt.id)) throw new Error("completed_fill_stop_ledger_changed")
+  requireCurrent()
   const updated = await client.query(`UPDATE "application_tasks" SET "status"='failed', "checkpoint"='turn_stopped_before_submit',
     "error"=$7, "completedAt"=NOW(), "updatedAt"=NOW() WHERE "id"=$1 AND "userId"=$2 AND "jobId"=$3 AND "sessionId"=$4
       AND "fillTurnId"=$5 AND "fillTurnSessionId"=$4 AND "fillTurnUserId"=$2 AND "workerTaskId"=$6

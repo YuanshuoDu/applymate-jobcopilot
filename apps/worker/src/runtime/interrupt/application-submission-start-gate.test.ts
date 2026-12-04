@@ -1,12 +1,17 @@
 import type { Pool, PoolClient } from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
-const spies = vi.hoisted(() => ({ inspect: vi.fn(), mark: vi.fn(), record: vi.fn(), hasGrant: vi.fn() }))
+const spies = vi.hoisted(() => ({ inspect: vi.fn(), mark: vi.fn(), record: vi.fn(), hasGrant: vi.fn(), transition: vi.fn(), ledgerGranted: vi.fn() }))
 vi.mock("../../db/reviewed-application-submit-request-fence.js", () => ({ inspectApplicationSubmitRequestFence: spies.inspect }))
 vi.mock("../../db/application-task-state.js", () => ({ markSubmissionRequestStarted: spies.mark }))
 vi.mock("../../db/application-submission-stop-state.js", () => ({
   recordApplicationSubmissionStopStage: spies.record,
   hasExactApplicationSubmissionDispatchGrantWithClient: spies.hasGrant,
+}))
+vi.mock("../../db/application-completed-fill-execution-ledger.js", async original => ({
+  ...await original<typeof import("../../db/application-completed-fill-execution-ledger.js")>(),
+  transitionCompletedFillExecutionWithClient: spies.transition,
+  isCompletedFillExecutionGrantedWithClient: spies.ledgerGranted,
 }))
 
 import { createApplicationSubmissionStartGate, holdExactApplicationSubmissionGrant } from "./application-submission-start-gate.js"
@@ -18,8 +23,10 @@ const scope: ApplicationSubmissionStartScope = {
 }
 const proof = {
   kind: "reviewed", sourceTurnId: "source-turn", reservationId: "reservation",
-  artifactHash: "resource-hash", consumedAt: "2026-01-01T00:00:00.000Z",
+  artifactHash: "b".repeat(64), consumedAt: "2026-01-01T00:00:00.000Z",
 } as const
+const ledger = { scope, ledgerId: "ledger", sourceTurnId: proof.sourceTurnId, artifactHash: proof.artifactHash,
+  generation: 1, dispatchKey: "dispatch", queueLeaseHash: "c".repeat(64) }
 
 function fixture() {
   const calls: string[] = []
@@ -55,9 +62,61 @@ beforeEach(() => {
   spies.mark.mockResolvedValue("started")
   spies.record.mockResolvedValue("recorded")
   spies.hasGrant.mockResolvedValue(true)
+  spies.transition.mockResolvedValue(true)
+  spies.ledgerGranted.mockResolvedValue(true)
 })
 
 describe("staged reviewed submission start gate", () => {
+  it("moves the exact ledger in each stage and rechecks it inside the held transaction", async () => {
+    const test = fixture(), gate = createApplicationSubmissionStartGate(test.pool, scope, ledger)
+    await expect(gate.arm()).resolves.toBe("armed")
+    await expect(gate.grant()).resolves.toBe("granted")
+    expect(spies.transition).toHaveBeenNthCalledWith(1, test.client, ledger, "reservation", "armed")
+    expect(spies.transition).toHaveBeenNthCalledWith(2, test.client, ledger, "reservation", "granted")
+    const held = await gate.holdGranted()
+    expect(spies.ledgerGranted).toHaveBeenCalledExactlyOnceWith(test.client, ledger, "reservation")
+    if (held.state !== "ready") throw new Error("Missing test hold")
+    await expect(held.release(false)).resolves.toBe("rolled_back")
+  })
+
+  it.each(["armed", "granted"] as const)("rolls back the %s stage if the exact ledger transition fails", async stage => {
+    const test = fixture(), gate = createApplicationSubmissionStartGate(test.pool, scope, ledger)
+    if (stage === "armed") spies.transition.mockResolvedValueOnce(false)
+    if (stage === "granted") spies.transition.mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+    await expect(gate.arm()).resolves.toBe(stage === "armed" ? "inactive" : "armed")
+    await expect(gate.grant()).resolves.toBe("inactive")
+    expect(test.calls.at(-1)).toBe("ROLLBACK")
+    await expect(gate.holdGranted()).resolves.toEqual({ state: "inactive" })
+  })
+
+  it("refuses the held boundary when the private ledger is no longer granted", async () => {
+    const test = fixture(), gate = createApplicationSubmissionStartGate(test.pool, scope, ledger)
+    await expect(gate.arm()).resolves.toBe("armed")
+    await expect(gate.grant()).resolves.toBe("granted")
+    spies.ledgerGranted.mockResolvedValue(false)
+    await expect(gate.holdGranted()).resolves.toEqual({ state: "uncertain" })
+    expect(test.calls.at(-1)).toBe("ROLLBACK")
+  })
+
+  it.each(["owner", "source", "artifact"] as const)("rejects a foreign ledger %s before arming", async field => {
+    const test = fixture()
+    const wrong = field === "owner" ? { ...ledger, scope: { ...scope, userId: "foreign" } }
+      : field === "source" ? { ...ledger, sourceTurnId: "foreign" } : { ...ledger, artifactHash: "d".repeat(64) }
+    const gate = createApplicationSubmissionStartGate(test.pool, scope, wrong)
+    await expect(gate.arm()).resolves.toBe("inactive")
+    expect(spies.transition).not.toHaveBeenCalled()
+    if (field === "owner") expect(test.connect).not.toHaveBeenCalled()
+    else expect(test.calls.at(-1)).toBe("ROLLBACK")
+  })
+
+  it("keeps the original private ledger scope when caller-owned inputs change", async () => {
+    const test = fixture(), mutable = { ...ledger, scope: { ...scope } }
+    const gate = createApplicationSubmissionStartGate(test.pool, scope, mutable)
+    mutable.scope.userId = "foreign"; mutable.queueLeaseHash = "d".repeat(64)
+    await expect(gate.arm()).resolves.toBe("armed")
+    expect(spies.transition).toHaveBeenCalledWith(test.client, ledger, "reservation", "armed")
+  })
+
   it.each(["arm", "grant", "held"] as const)("discards an unconfirmed BEGIN during %s", async phase => {
     const test = fixture(), gate = createApplicationSubmissionStartGate(test.pool, scope)
     const original = test.query.getMockImplementation()!

@@ -93,4 +93,19 @@ BEGIN
     END IF;
   END IF;
 END; $$;
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_catalog.pg_class AS obj JOIN pg_catalog.pg_namespace AS ns ON ns.oid = obj.relnamespace
+    CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(obj.relacl, pg_catalog.acldefault('r', obj.relowner))) AS acl_entry
+    WHERE ns.nspname = 'public' AND obj.relname IN ('submission_execution', 'submission_execution_outbox')
+      AND acl_entry.grantee <> obj.relowner
+  ) OR EXISTS (
+    SELECT 1 FROM pg_catalog.pg_attribute AS att JOIN pg_catalog.pg_class AS obj ON obj.oid = att.attrelid
+    JOIN pg_catalog.pg_namespace AS ns ON ns.oid = obj.relnamespace
+    CROSS JOIN LATERAL pg_catalog.aclexplode(att.attacl) AS acl_entry
+    WHERE ns.nspname = 'public' AND obj.relname IN ('submission_execution', 'submission_execution_outbox')
+      AND acl_entry.grantee <> obj.relowner
+  ) THEN RAISE EXCEPTION 'completed_fill_unexpected_table_grant'; END IF;
+END; $$;
 COMMIT;

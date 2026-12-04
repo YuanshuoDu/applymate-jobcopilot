@@ -1,13 +1,9 @@
 -- Install only during an explicitly approved private rollout, never at Worker startup.
--- With no explicitly supplied login pair this creates no membership and remains off.
+-- Membership is granted only by the separately audited verification script.
 BEGIN;
 DO $$
 DECLARE
   capability oid;
-  worker_oid oid;
-  web_oid oid;
-  worker_login text := nullif(current_setting('app.completed_fill_worker_login', true), '');
-  web_login text := nullif(current_setting('app.completed_fill_web_login', true), '');
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'applymate_completed_fill_capability') THEN
     CREATE ROLE applymate_completed_fill_capability NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
@@ -15,26 +11,8 @@ BEGIN
   SELECT oid INTO capability FROM pg_catalog.pg_roles
     WHERE rolname = 'applymate_completed_fill_capability' AND NOT rolcanlogin AND NOT rolsuper
       AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolinherit AND NOT rolbypassrls;
-  IF capability IS NULL OR EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members WHERE member = capability)
-    OR (worker_login IS NULL) <> (web_login IS NULL) THEN
+  IF capability IS NULL OR EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members WHERE roleid = capability OR member = capability) THEN
     RAISE EXCEPTION 'completed_fill_capability_not_isolated';
-  END IF;
-  IF worker_login IS NULL THEN
-    IF EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members WHERE roleid = capability) THEN
-      RAISE EXCEPTION 'completed_fill_capability_not_isolated';
-    END IF;
-  ELSE
-    SELECT oid INTO worker_oid FROM pg_catalog.pg_roles WHERE rolname = worker_login
-      AND rolcanlogin AND rolinherit AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolbypassrls;
-    SELECT oid INTO web_oid FROM pg_catalog.pg_roles WHERE rolname = web_login
-      AND rolcanlogin AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolbypassrls;
-    IF worker_oid IS NULL OR web_oid IS NULL OR worker_oid = web_oid
-      OR EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members WHERE roleid = capability AND member <> worker_oid)
-      OR pg_catalog.pg_has_role(web_oid, worker_oid, 'MEMBER') OR pg_catalog.pg_has_role(worker_oid, web_oid, 'MEMBER')
-      OR pg_catalog.pg_has_role(web_oid, capability, 'MEMBER') THEN
-      RAISE EXCEPTION 'completed_fill_capability_not_isolated';
-    END IF;
-    EXECUTE format('GRANT applymate_completed_fill_capability TO %I', worker_login);
   END IF;
 END; $$;
 
@@ -107,43 +85,118 @@ BEGIN
   RETURN FOUND;
 END; $$;
 
+-- Caller must first verify the exact Stop-before-grant evidence under the canonical fences.
+CREATE OR REPLACE FUNCTION public.completed_fill_execution_stop_v1(
+  p_id text, p_generation integer, p_user text, p_session text, p_fill text, p_source text,
+  p_application text, p_job text, p_approval text, p_worker text, p_execution text,
+  p_constraint text, p_artifact text, p_dispatch text, p_lease_hash text, p_attempt text
+) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+  IF current_setting('app.user_id', true) IS DISTINCT FROM p_user THEN RETURN false; END IF;
+  UPDATE public."submission_execution" AS execution
+    SET "state" = 'stopped', "attemptId" = p_attempt, "updatedAt" = statement_timestamp() AT TIME ZONE 'UTC'
+    FROM public."submission_execution_outbox" AS dispatch, public."submission_attempt" AS attempt
+    WHERE execution."id" = p_id AND execution."version" = 1 AND execution."generation" = p_generation
+      AND execution."userId" = p_user AND execution."sessionId" = p_session AND execution."fillTurnId" = p_fill
+      AND execution."sourceTurnId" = p_source AND execution."applicationTaskId" = p_application AND execution."jobId" = p_job
+      AND execution."approvalId" = p_approval AND execution."workerTaskId" = p_worker AND execution."executionId" = p_execution
+      AND execution."constraintHash" = p_constraint AND execution."artifactHash" = p_artifact AND execution."queueLeaseHash" = p_lease_hash
+      AND execution."state" = 'armed' AND execution."attemptId" = p_attempt
+      AND dispatch."executionId" = execution."id" AND dispatch."generation" = execution."generation"
+      AND dispatch."dispatchKey" = p_dispatch AND dispatch."queueJobId" = p_worker AND dispatch."state" = 'published'
+      AND attempt."id" = p_attempt AND attempt."userId" = p_user AND attempt."jobId" = p_job AND attempt."receiptId" = p_approval
+      AND attempt."constraintHash" = p_constraint AND attempt."artifactHash" = p_artifact
+      AND attempt."state" = 'failed' AND attempt."errorCode" = 'user_stopped_before_release' AND attempt."responseRef" IS NULL;
+  IF FOUND THEN RETURN true; END IF;
+  RETURN EXISTS (
+    SELECT 1 FROM public."submission_execution" AS execution
+    JOIN public."submission_execution_outbox" AS dispatch ON dispatch."executionId" = execution."id" AND dispatch."generation" = execution."generation"
+    JOIN public."submission_attempt" AS attempt ON attempt."id" = execution."attemptId"
+    WHERE execution."id" = p_id AND execution."version" = 1 AND execution."generation" = p_generation
+      AND execution."userId" = p_user AND execution."sessionId" = p_session AND execution."fillTurnId" = p_fill
+      AND execution."sourceTurnId" = p_source AND execution."applicationTaskId" = p_application AND execution."jobId" = p_job
+      AND execution."approvalId" = p_approval AND execution."workerTaskId" = p_worker AND execution."executionId" = p_execution
+      AND execution."constraintHash" = p_constraint AND execution."artifactHash" = p_artifact AND execution."queueLeaseHash" = p_lease_hash
+      AND execution."state" = 'stopped' AND execution."attemptId" = p_attempt
+      AND dispatch."dispatchKey" = p_dispatch AND dispatch."queueJobId" = p_worker AND dispatch."state" IN ('published', 'closed')
+      AND attempt."userId" = p_user AND attempt."jobId" = p_job AND attempt."receiptId" = p_approval
+      AND attempt."constraintHash" = p_constraint AND attempt."artifactHash" = p_artifact
+      AND attempt."state" = 'failed' AND attempt."errorCode" = 'user_stopped_before_release' AND attempt."responseRef" IS NULL
+  );
+END; $$;
+
+-- Worker invokes this only while the matching Stop stage and canonical fences are held.
+CREATE OR REPLACE FUNCTION public.completed_fill_execution_transition_v1(
+  p_id text, p_generation integer, p_user text, p_session text, p_fill text, p_source text,
+  p_application text, p_job text, p_approval text, p_worker text, p_execution text,
+  p_constraint text, p_artifact text, p_dispatch text, p_lease_hash text, p_attempt text, p_transition text
+) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE expected jsonb;
+BEGIN
+  IF current_setting('app.user_id', true) IS DISTINCT FROM p_user OR p_transition NOT IN ('armed', 'granted') THEN RETURN false; END IF;
+  expected := jsonb_build_object('schemaVersion', 'agent-harness.v2.application-submission-stop.v1',
+    'stage', CASE WHEN p_transition = 'armed' THEN 'armed' ELSE 'dispatch_granted' END, 'sessionId', p_session,
+    'fillTurnId', p_fill, 'applicationTaskId', p_application, 'userId', p_user, 'jobId', p_job,
+    'approvalId', p_approval, 'receiptId', p_approval, 'constraintHash', p_constraint,
+    'workerTaskId', p_worker, 'executionId', p_execution);
+  UPDATE public."submission_execution" AS execution
+    SET "state" = p_transition, "attemptId" = p_attempt, "updatedAt" = statement_timestamp() AT TIME ZONE 'UTC'
+    FROM public."submission_execution_outbox" AS dispatch, public."submission_attempt" AS attempt
+    WHERE execution."id" = p_id AND execution."version" = 1 AND execution."generation" = p_generation
+      AND execution."userId" = p_user AND execution."sessionId" = p_session AND execution."fillTurnId" = p_fill
+      AND execution."sourceTurnId" = p_source AND execution."applicationTaskId" = p_application AND execution."jobId" = p_job
+      AND execution."approvalId" = p_approval AND execution."workerTaskId" = p_worker AND execution."executionId" = p_execution
+      AND execution."constraintHash" = p_constraint AND execution."artifactHash" = p_artifact AND execution."queueLeaseHash" = p_lease_hash
+      AND execution."deadlineAt" > statement_timestamp() AT TIME ZONE 'UTC'
+      AND ((p_transition = 'armed' AND execution."state" = 'claimed' AND (execution."attemptId" IS NULL OR execution."attemptId" = p_attempt))
+        OR (p_transition = 'granted' AND execution."state" = 'armed' AND execution."attemptId" = p_attempt))
+      AND dispatch."executionId" = execution."id" AND dispatch."generation" = execution."generation"
+      AND dispatch."dispatchKey" = p_dispatch AND dispatch."queueJobId" = p_worker AND dispatch."state" = 'published'
+      AND attempt."id" = p_attempt AND attempt."userId" = p_user AND attempt."jobId" = p_job AND attempt."receiptId" = p_approval
+      AND attempt."constraintHash" = p_constraint AND attempt."artifactHash" = p_artifact
+      AND attempt."state" = 'reserved' AND attempt."errorCode" IS NULL AND attempt."responseRef" IS NULL
+      AND (SELECT count(*) FROM public."application_task_events" WHERE "taskId" = p_application AND "type" = 'submission_stop_protocol'
+        AND "actor" = 'worker' AND "body" = 'Application submission Stop protocol state recorded.' AND "data" = expected) = 1
+      AND (p_transition = 'armed' OR (SELECT count(*) FROM public."application_task_events" WHERE "taskId" = p_application
+        AND "type" = 'submission_stop_protocol' AND "actor" = 'worker' AND "body" = 'Application submission Stop protocol state recorded.'
+        AND "data" = jsonb_set(expected, '{stage}', to_jsonb('armed'::text))) = 1)
+      AND NOT EXISTS (SELECT 1 FROM public."application_task_events" WHERE "taskId" = p_application AND "type" = 'submission_stop_protocol'
+        AND (jsonb_typeof("data") IS DISTINCT FROM 'object' OR jsonb_typeof("data"->'stage') IS DISTINCT FROM 'string'
+          OR "data"->>'stage' NOT IN ('armed', 'dispatch_granted', 'stop_requested') OR "data"->>'stage' = 'stop_requested'
+          OR (p_transition = 'armed' AND "data"->>'stage' = 'dispatch_granted'))
+        AND (jsonb_typeof("data") IS DISTINCT FROM 'object' OR jsonb_typeof("data"->'approvalId') IS DISTINCT FROM 'string'
+          OR jsonb_typeof("data"->'workerTaskId') IS DISTINCT FROM 'string' OR "data"->>'approvalId' = p_approval OR "data"->>'workerTaskId' = p_worker));
+  RETURN FOUND;
+END; $$;
+
 REVOKE ALL ON FUNCTION public.completed_fill_execution_claim_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.completed_fill_execution_unknown_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.completed_fill_execution_stop_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.completed_fill_execution_transition_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO applymate_completed_fill_capability;
 GRANT EXECUTE ON FUNCTION public.completed_fill_execution_claim_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
 GRANT EXECUTE ON FUNCTION public.completed_fill_execution_unknown_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
+GRANT EXECUTE ON FUNCTION public.completed_fill_execution_stop_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
+GRANT EXECUTE ON FUNCTION public.completed_fill_execution_transition_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
 
 DO $$
-DECLARE
-  worker_login text := nullif(current_setting('app.completed_fill_worker_login', true), '');
-  web_login text := nullif(current_setting('app.completed_fill_web_login', true), '');
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'applymate_candidate') THEN
     REVOKE ALL ON TABLE public."submission_execution", public."submission_execution_outbox" FROM applymate_candidate;
     REVOKE ALL ON FUNCTION public.completed_fill_execution_claim_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
     REVOKE ALL ON FUNCTION public.completed_fill_execution_unknown_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
+    REVOKE ALL ON FUNCTION public.completed_fill_execution_stop_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
+    REVOKE ALL ON FUNCTION public.completed_fill_execution_transition_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
     IF pg_catalog.has_table_privilege('applymate_candidate', 'public.submission_execution', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
       OR pg_catalog.has_table_privilege('applymate_candidate', 'public.submission_execution_outbox', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
       OR pg_catalog.has_any_column_privilege('applymate_candidate', 'public.submission_execution', 'SELECT,INSERT,UPDATE,REFERENCES')
       OR pg_catalog.has_any_column_privilege('applymate_candidate', 'public.submission_execution_outbox', 'SELECT,INSERT,UPDATE,REFERENCES')
       OR pg_catalog.has_function_privilege('applymate_candidate', 'public.completed_fill_execution_claim_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')
-      OR pg_catalog.has_function_privilege('applymate_candidate', 'public.completed_fill_execution_unknown_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE') THEN
+      OR pg_catalog.has_function_privilege('applymate_candidate', 'public.completed_fill_execution_unknown_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')
+      OR pg_catalog.has_function_privilege('applymate_candidate', 'public.completed_fill_execution_stop_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')
+      OR pg_catalog.has_function_privilege('applymate_candidate', 'public.completed_fill_execution_transition_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE') THEN
       RAISE EXCEPTION 'completed_fill_candidate_inherited_privilege';
     END IF;
   END IF;
-  IF web_login IS NOT NULL AND (
-    pg_catalog.has_table_privilege(web_login, 'public.submission_execution', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-    OR pg_catalog.has_table_privilege(web_login, 'public.submission_execution_outbox', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-    OR pg_catalog.has_any_column_privilege(web_login, 'public.submission_execution', 'SELECT,INSERT,UPDATE,REFERENCES')
-    OR pg_catalog.has_any_column_privilege(web_login, 'public.submission_execution_outbox', 'SELECT,INSERT,UPDATE,REFERENCES')
-    OR pg_catalog.has_table_privilege(worker_login, 'public.submission_execution', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-    OR pg_catalog.has_table_privilege(worker_login, 'public.submission_execution_outbox', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-    OR pg_catalog.has_any_column_privilege(worker_login, 'public.submission_execution', 'SELECT,INSERT,UPDATE,REFERENCES')
-    OR pg_catalog.has_any_column_privilege(worker_login, 'public.submission_execution_outbox', 'SELECT,INSERT,UPDATE,REFERENCES')
-    OR pg_catalog.has_function_privilege(web_login, 'public.completed_fill_execution_claim_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')
-    OR pg_catalog.has_function_privilege(web_login, 'public.completed_fill_execution_unknown_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')
-    OR NOT pg_catalog.has_function_privilege(worker_login, 'public.completed_fill_execution_claim_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')
-    OR NOT pg_catalog.has_function_privilege(worker_login, 'public.completed_fill_execution_unknown_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')
-  ) THEN RAISE EXCEPTION 'completed_fill_login_privilege_mismatch'; END IF;
 END; $$;
 COMMIT;

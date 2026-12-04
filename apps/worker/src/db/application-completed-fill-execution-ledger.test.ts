@@ -1,6 +1,7 @@
 import type { PoolClient } from "pg"
 import { describe, expect, it, vi } from "vitest"
-import { claimCompletedFillExecutionWithClient, markCompletedFillExecutionUnknownWithClient,
+import { claimCompletedFillExecutionWithClient, isCompletedFillExecutionGrantedWithClient, markCompletedFillExecutionStoppedWithClient, markCompletedFillExecutionUnknownWithClient,
+  transitionCompletedFillExecutionWithClient,
   type CompletedFillLedgerIdentity } from "./application-completed-fill-execution-ledger.js"
 
 const identity: CompletedFillLedgerIdentity = {
@@ -65,5 +66,39 @@ describe("completed Fill execution ledger transaction primitives", () => {
   it("propagates database failures for the owning transaction to roll back", async () => {
     const query = vi.fn().mockRejectedValue(new Error("synthetic database failure"))
     await expect(claimCompletedFillExecutionWithClient({ query } as never, identity)).rejects.toThrow("synthetic database failure")
+  })
+
+  it("binds Stop to the same exact execution, lease and reservation", async () => {
+    const f = client()
+    expect(await markCompletedFillExecutionStoppedWithClient(f.client, identity, "attempt")).toBe(true)
+    const [sql, values] = f.query.mock.calls[0] as unknown as [string, unknown[]]
+    expect(sql).toContain("public.completed_fill_execution_stop_v1(")
+    expect(values.at(-1)).toBe("attempt")
+    expect(values[14]).toBe(identity.queueLeaseHash)
+    expect(sql).not.toMatch(/\b(COMMIT|BEGIN|ROLLBACK)\b/i)
+  })
+
+  it("rejects an invalid Stop reservation without querying", async () => {
+    const f = client()
+    expect(await markCompletedFillExecutionStoppedWithClient(f.client, identity, " attempt ")).toBe(false)
+    expect(f.query).not.toHaveBeenCalled()
+  })
+
+  it.each(["armed", "granted"] as const)("binds %s to the exact execution and reservation", async transition => {
+    const f = client()
+    expect(await transitionCompletedFillExecutionWithClient(f.client, identity, "attempt", transition)).toBe(true)
+    const [sql, values] = f.query.mock.calls[0] as unknown as [string, unknown[]]
+    expect(sql).toContain("public.completed_fill_execution_transition_v1(")
+    expect(values.slice(-2)).toEqual(["attempt", transition])
+    expect(sql).not.toMatch(/\b(COMMIT|BEGIN|ROLLBACK)\b/i)
+  })
+
+  it("reads the exact granted ledger state without granting or committing", async () => {
+    const f = client()
+    expect(await isCompletedFillExecutionGrantedWithClient(f.client, identity, "attempt")).toBe(true)
+    const [sql, values] = f.query.mock.calls[0] as unknown as [string, unknown[]]
+    expect(sql).toContain("public.completed_fill_execution_granted_v1(")
+    expect(values.at(-1)).toBe("attempt")
+    expect(sql).not.toMatch(/\b(UPDATE|INSERT|DELETE|COMMIT|BEGIN|ROLLBACK)\b/i)
   })
 })

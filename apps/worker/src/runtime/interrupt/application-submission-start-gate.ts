@@ -1,5 +1,7 @@
 import type { Pool, PoolClient } from "pg"
 import { markSubmissionRequestStarted, type ApplicationSubmissionStartScope } from "../../db/application-task-state.js"
+import { isCompletedFillExecutionGrantedWithClient, matchesCompletedFillLedgerScope, transitionCompletedFillExecutionWithClient,
+  type CompletedFillLedgerIdentity } from "../../db/application-completed-fill-execution-ledger.js"
 import {
   hasExactApplicationSubmissionDispatchGrantWithClient,
   recordApplicationSubmissionStopStage,
@@ -34,7 +36,16 @@ type TransactionOutcome<T extends string, V = undefined> =
 export function createApplicationSubmissionStartGate(
   pool: Pool,
   scope: ApplicationSubmissionStartScope,
+  ledger?: CompletedFillLedgerIdentity,
 ): ApplicationSubmissionStartGate {
+  let invalidLedger = false
+  if (ledger) {
+    try {
+      scope = Object.freeze({ ...scope })
+      ledger = Object.freeze({ ...ledger, scope: Object.freeze({ ...ledger.scope }) })
+      invalidLedger = !matchesCompletedFillLedgerScope(ledger, scope, ledger.sourceTurnId, ledger.artifactHash)
+    } catch { invalidLedger = true }
+  }
   let armedProof: SubmissionRequestProof | undefined
   let freshGrantProof: SubmissionRequestProof | undefined
   let armAttempted = false
@@ -42,7 +53,7 @@ export function createApplicationSubmissionStartGate(
   let holdAttempted = false
   const gate: ApplicationSubmissionStartGate = {
     arm: async () => {
-      if (armAttempted || grantAttempted) return "inactive"
+      if (invalidLedger || armAttempted || grantAttempted) return "inactive"
       armAttempted = true
       const outcome = await inTransaction(pool, scope.userId, client => arm(client))
       if (outcome.kind === "uncertain") return "uncertain"
@@ -71,7 +82,7 @@ export function createApplicationSubmissionStartGate(
       const expected = freshGrantProof
       freshGrantProof = undefined
       holdAttempted = true
-      return acquireGrantedBoundary(pool, scope, expected)
+      return acquireGrantedBoundary(pool, scope, expected, ledger)
     },
   }
   heldGrantPorts.set(gate, gate.holdGranted)
@@ -85,6 +96,8 @@ export function createApplicationSubmissionStartGate(
     if (await markSubmissionRequestStarted(client, scope) !== "started") return decline("inactive")
     const armed = await recordApplicationSubmissionStopStage(pool, client, scope, "armed")
     if (armed === "stopped") return decline("stopped")
+    if (armed === "recorded" && ledger && (!matchesCompletedFillLedgerScope(ledger, scope, observed.proof.sourceTurnId, observed.proof.artifactHash)
+      || !await transitionCompletedFillExecutionWithClient(client, ledger, observed.proof.reservationId, "armed"))) return decline("inactive")
     return armed === "recorded" ? commit("armed", observed.proof) : decline("inactive")
   }
 
@@ -95,13 +108,15 @@ export function createApplicationSubmissionStartGate(
     if (observed.kind !== "current" || observed.proof.kind !== "reviewed") return decline("inactive")
     const granted = await recordApplicationSubmissionStopStage(pool, client, scope, "dispatch_granted")
     if (granted === "stopped") return decline("stopped")
+    if (granted === "recorded" && ledger && (!matchesCompletedFillLedgerScope(ledger, scope, observed.proof.sourceTurnId, observed.proof.artifactHash)
+      || !await transitionCompletedFillExecutionWithClient(client, ledger, observed.proof.reservationId, "granted"))) return decline("inactive")
     if (granted === "recorded") return commit("granted", observed.proof)
     return granted === "duplicate" ? decline("duplicate") : decline("inactive")
   }
 }
 
 async function acquireGrantedBoundary(
-  pool: Pool, scope: ApplicationSubmissionStartScope, expected: SubmissionRequestProof,
+  pool: Pool, scope: ApplicationSubmissionStartScope, expected: SubmissionRequestProof, ledger?: CompletedFillLedgerIdentity,
 ): Promise<ApplicationSubmissionHeldBoundary> {
   if (!matchesFillTurn(scope) || expected.kind !== "reviewed") return { state: "inactive" }
   let client: PoolClient | undefined
@@ -128,7 +143,9 @@ async function acquireGrantedBoundary(
       kind: "normal_completed_grant", marker: expected,
     })
     if (observed.kind !== "current" || observed.proof.kind !== "reviewed" || !sameProof(expected, observed.proof)
-      || !await hasExactApplicationSubmissionDispatchGrantWithClient(client, scope)) {
+      || !await hasExactApplicationSubmissionDispatchGrantWithClient(client, scope)
+      || (ledger && (!matchesCompletedFillLedgerScope(ledger, scope, expected.sourceTurnId, expected.artifactHash)
+        || !await isCompletedFillExecutionGrantedWithClient(client, ledger, expected.reservationId)))) {
       await rollback(); dispose()
       return { state: "uncertain" }
     }

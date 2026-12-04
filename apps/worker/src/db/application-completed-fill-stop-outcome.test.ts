@@ -3,13 +3,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { createCompletedFillSubmitReservationBinding } from "./reviewed-application-submit-material.js"
 import { settleCompletedFillStop } from "./application-completed-fill-stop-outcome.js"
 
-const mocks = vi.hoisted(() => ({ fence: vi.fn(), source: vi.fn(), completed: vi.fn(), marker: vi.fn(), stages: vi.fn(), selection: vi.fn(), material: vi.fn(), approval: vi.fn() }))
+const mocks = vi.hoisted(() => ({ fence: vi.fn(), source: vi.fn(), completed: vi.fn(), marker: vi.fn(), stages: vi.fn(), selection: vi.fn(), material: vi.fn(), approval: vi.fn(), ledgerStop: vi.fn() }))
 vi.mock("../queue/application-submit-fence.js", () => ({ withExactAttemptFence: mocks.fence }))
 vi.mock("./source-material-fence.js", () => ({ acquireSourceMaterialFence: mocks.source }))
 vi.mock("./reviewed-application-submit-turn-state.js", () => ({ hasNormallyCompletedApplicationSubmissionTurnWithClient: mocks.completed, hasExpectedApplicationSubmissionStartMarkerWithClient: mocks.marker }))
 vi.mock("./application-submission-stop-state.js", () => ({ hasExactApplicationSubmissionStopBeforeGrantWithClient: mocks.stages }))
 vi.mock("./reviewed-application-submit-material.js", async original => ({ ...await original<typeof import("./reviewed-application-submit-material.js")>(), readReviewedApplicationSubmitSelection: mocks.selection, readReviewedApplicationSubmitMaterial: mocks.material }))
 vi.mock("../runtime/approval/pg-store.js", () => ({ createPgApprovalStore: () => ({ inspectSubmissionInTransaction: mocks.approval }) }))
+vi.mock("./application-completed-fill-execution-ledger.js", () => ({ markCompletedFillExecutionStoppedWithClient: mocks.ledgerStop }))
 
 const scope = { userId: "owner", sessionId: "session", turnId: "fill", fillTurnId: "fill", applicationTaskId: "application",
   jobId: "job", approvalId: "approval", constraintHash: "a".repeat(64), workerTaskId: "worker", executionId: "execution" }
@@ -59,9 +60,39 @@ beforeEach(() => {
   mocks.source.mockResolvedValue(undefined); mocks.completed.mockResolvedValue(true); mocks.marker.mockResolvedValue(true)
   mocks.stages.mockResolvedValue(true); mocks.selection.mockResolvedValue({ kind: "selected", sourceTurnId: "source" })
   mocks.approval.mockResolvedValue(approval); mocks.material.mockResolvedValue({ artifactHash: resourceHash, reviewedCoverLetter: "approved" })
+  mocks.ledgerStop.mockResolvedValue(true)
 })
 
 describe("completed Fill exact Stop settlement", () => {
+  const ledger = { scope, ledgerId: "ledger", sourceTurnId: "source", artifactHash: resourceHash,
+    generation: 1, dispatchKey: "dispatch", queueLeaseHash: "c".repeat(64) }
+  it("closes the reserved attempt and private ledger on the same client before Task and Job", async () => {
+    const f = fixture()
+    await expect(settleCompletedFillStop(f.pool, scope, f.binding, ledger)).resolves.toBe("stopped")
+    expect(mocks.ledgerStop).toHaveBeenCalledOnce()
+    expect(mocks.ledgerStop.mock.calls[0]?.[0]).toBe(f.client)
+    expect(mocks.ledgerStop.mock.calls[0]?.[2]).toBe("attempt")
+    const attempt = f.query.mock.calls.findIndex(([sql]) => /UPDATE\s+"?submission_attempt"?/i.test(sql))
+    const task = f.query.mock.calls.findIndex(([sql]) => /UPDATE\s+"?application_tasks"?/i.test(sql))
+    expect(f.query.mock.invocationCallOrder[attempt]).toBeLessThan(mocks.ledgerStop.mock.invocationCallOrder[0]!)
+    expect(mocks.ledgerStop.mock.invocationCallOrder[0]).toBeLessThan(f.query.mock.invocationCallOrder[task]!)
+    expect(f.query.mock.calls.at(-1)?.[0]).toBe("COMMIT")
+  })
+  it("rolls back the attempt and does not change Task or Job if the private ledger refuses Stop", async () => {
+    const f = fixture(); mocks.ledgerStop.mockResolvedValue(false)
+    await expect(settleCompletedFillStop(f.pool, scope, f.binding, ledger)).resolves.toBe("unavailable")
+    expect(f.query).toHaveBeenCalledWith("ROLLBACK"); expect(f.query).not.toHaveBeenCalledWith("COMMIT")
+    expect(f.data.attempts[0]).toMatchObject({ state: "reserved", errorCode: null })
+    expect(f.data.tasks[0]).toMatchObject({ status: "filling", workflowState: "submitting" })
+  })
+  it("checks the exact ledger again on Stop replay without mutating Task or attempt", async () => {
+    const f = fixture()
+    await expect(settleCompletedFillStop(f.pool, scope, f.binding, ledger)).resolves.toBe("stopped")
+    f.query.mockClear(); mocks.ledgerStop.mockClear()
+    await expect(settleCompletedFillStop(f.pool, scope, f.binding, ledger)).resolves.toBe("stopped")
+    expect(mocks.ledgerStop).toHaveBeenCalledOnce()
+    expect(f.query.mock.calls.some(([sql]) => /^UPDATE/i.test(sql))).toBe(false)
+  })
   it("closes the reserved attempt and both original rows in the same transaction", async () => {
     const f = fixture()
     await expect(settleCompletedFillStop(f.pool, scope, f.binding)).resolves.toBe("stopped")
