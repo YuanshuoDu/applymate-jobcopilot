@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import { loadTaskGraph } from "./task-graph-pg-state.js"
 import { taskGraphItemId, TASK_GRAPH_SNAPSHOT_VERSION } from "./task-graph-snapshot.js"
-import { reduceTaskGraphFinalSummary, type TaskGraphFinalSummaryNode } from "./task-graph-final-summary.js"
+import { reduceTaskGraphFinalSummary, type TaskGraphFinalSummaryNode, type TaskGraphSponsorshipObservation } from "./task-graph-final-summary.js"
 
 const hash = (character: string) => `sha256:${character.repeat(64)}`
 const artifactRef = { artifactId: "cover-letter-1", version: 2, contentHash: hash("a"), sourceDigest: hash("b") }
@@ -46,10 +46,11 @@ function prepareResult() {
   }
 }
 
-function node(taskId: string, role: string, taskStatus: string, structuredResult?: unknown, kind: "business" | "internal_control" = "business"): TaskGraphFinalSummaryNode {
+function node(taskId: string, role: string, taskStatus: string, structuredResult?: unknown, kind: "business" | "internal_control" = "business",
+  sponsorshipObservations?: readonly TaskGraphSponsorshipObservation[]): TaskGraphFinalSummaryNode {
   const attemptCount = role === "prepare" ? 1 : undefined
-  return structuredResult === undefined ? { kind, taskId, role, taskStatus, ...(attemptCount ? { attemptCount } : {}) } as TaskGraphFinalSummaryNode
-    : { kind, taskId, role, taskStatus, ...(attemptCount ? { attemptCount } : {}), structuredResult } as TaskGraphFinalSummaryNode
+  return structuredResult === undefined ? { kind, taskId, role, taskStatus, ...(attemptCount ? { attemptCount } : {}), ...(sponsorshipObservations ? { sponsorshipObservations } : {}) } as TaskGraphFinalSummaryNode
+    : { kind, taskId, role, taskStatus, ...(attemptCount ? { attemptCount } : {}), ...(sponsorshipObservations ? { sponsorshipObservations } : {}), structuredResult } as TaskGraphFinalSummaryNode
 }
 
 function deepFreeze<T>(value: T): T {
@@ -88,6 +89,29 @@ async function mapPersistedRowsToSummaryNodes(taskId: string, role: "scout" | "a
 }
 
 describe("TaskGraph final-summary reducer", () => {
+  it("carries only ordered closed sponsorship statuses and drops conflicts", () => {
+    const frame = { schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1" as const, status: "inconclusive" as const, reason: "interpretation_unverified" as const }
+    const observations = [{ jobId: "job-1", sourceRef: "saved_job_listing" as const, observation: frame }]
+    const summary = reduceTaskGraphFinalSummary({ graphRevision: 1, nodes: [node("scout-a", "scout", "completed", scoutResult(["job-1"]), "business", observations)] })
+    expect(summary.sponsorshipObservations).toEqual([{ jobId: "job-1", taskIds: ["scout-a"], observation: frame }])
+    expect(summary.discoveredJobs).toEqual([{ jobId: "job-1", taskIds: ["scout-a"] }])
+
+    const conflict = { ...frame, status: "unavailable" as const, reason: "source_missing" as const }
+    const conflicted = reduceTaskGraphFinalSummary({ graphRevision: 1, nodes: [
+      node("scout-a", "scout", "completed", scoutResult(["job-1"]), "business", observations),
+      node("scout-b", "scout", "completed", scoutResult(["job-1"]), "business", [{ jobId: "job-1", sourceRef: "saved_job_listing", observation: conflict }]),
+    ] })
+    expect(conflicted.sponsorshipObservations).toBeUndefined()
+
+    const explicit = { schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1" as const, status: "explicit" as const,
+      claim: { kind: "work_visa_sponsorship" as const, polarity: "available" as const, scope: "same_role" as const, countryCode: "IE" as const } }
+    const explicitSummary = reduceTaskGraphFinalSummary({ graphRevision: 1, nodes: [
+      node("scout-explicit", "scout", "completed", scoutResult(["job-1"]), "business", [{ jobId: "job-1", sourceRef: "saved_job_listing", observation: explicit }]),
+    ] })
+    expect(explicitSummary.sponsorshipObservations).toBeUndefined()
+    expect(explicitSummary.taskOutcomes).toEqual([{ taskId: "scout-explicit", role: "scout", taskStatus: "completed", resultState: "invalid" }])
+  })
+
   it("uses full role results, deduplicates facts, and preserves stable task provenance", () => {
     const nodes = [
       node("scout-a", "scout", "completed", scoutResult(["job-1", "job-2", "job-3", "job-4", "job-5"])),

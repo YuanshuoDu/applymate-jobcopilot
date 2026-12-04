@@ -104,6 +104,22 @@ describe("grounded TaskGraph final response", () => {
     expect(new TextEncoder().encode(response).byteLength).toBeLessThanOrEqual(4_096)
   })
 
+  it("renders only bounded sponsorship status counts in the grounded final output", () => {
+    const summary = reduceTaskGraphFinalSummary({ graphRevision: 9, nodes: [
+      { ...node("private-scout-task", "scout", "completed", {
+        schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
+        candidates: [{ jobId: "private-job-1", source: "private-source", url: null, evidenceIds: ["private-evidence-1"] }],
+        evidence: [{ id: "private-evidence-1", kind: "job", ref: "private-job-1", source: "private-source" }], summary: "private",
+      }), sponsorshipObservations: [
+        { jobId: "private-job-1", sourceRef: "saved_job_listing", observation: { schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status: "inconclusive", reason: "interpretation_unverified" } },
+      ] },
+    ] })
+    const response = buildGroundedTaskGraphFinalResponse(binding(summary))
+    expect(response).toContain("Sponsorship status observations: explicit 0, inconclusive 1, unavailable 0, not checked 0.")
+    expect(response).toContain("Source status only; not employer policy or eligibility.")
+    expect(response).not.toContain("private-job-1")
+  })
+
   it("renders only exact private batch proof as bounded per-Job review outcomes", () => {
     const response = buildGroundedTaskGraphFinalResponse(batchBinding())
     expect(response).toContain("Per-Job preparation outcomes:")

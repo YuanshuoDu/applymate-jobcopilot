@@ -1,6 +1,8 @@
 import { isProxy } from "node:util/types"
 
+import { parseSponsorshipObservationPublicFrame } from "./sponsorship-observation-contract.js"
 import { validateRoleResult } from "./role-results.js"
+import type { SponsorshipWaitObservation } from "../tools/coordination-types.js"
 
 const MAX_CHILDREN = 2
 const MAX_CANDIDATES = 20
@@ -16,6 +18,7 @@ export type NestedScoutChildProjection = Readonly<{
   taskId: string
   taskStatus: "completed"
   candidates: readonly NestedScoutCandidateProjection[]
+  sponsorshipObservations?: readonly SponsorshipWaitObservation[]
 }>
 export type NestedScoutResultProjection =
   | Readonly<{ availability: "unavailable" }>
@@ -65,17 +68,41 @@ export function projectNestedScoutResults(
       candidateTotal += result.candidates.length
       if (candidateTotal > MAX_CANDIDATES) return UNAVAILABLE
 
+      const sponsorshipObservations = readSponsorshipObservations(wrapper, result.candidates.map(candidate => candidate.jobId))
+      if (sponsorshipObservations === null) return UNAVAILABLE
+
       const candidates = result.candidates.map(candidate => {
         if (!boundedString(candidate.jobId) || !boundedString(candidate.source)) throw new Error("nested_scout_string_out_of_bounds")
         return { jobId: candidate.jobId, source: candidate.source }
       })
-      children.push({ taskId, taskStatus: "completed", candidates })
+      children.push({ taskId, taskStatus: "completed", candidates,
+        ...(sponsorshipObservations ? { sponsorshipObservations } : {}) })
     }
 
     return { availability: "available", children }
   } catch {
     return UNAVAILABLE
   }
+}
+
+function readSponsorshipObservations(value: Record<string, unknown>, candidateIds: readonly string[]): readonly SponsorshipWaitObservation[] | null | undefined {
+  if (!Object.hasOwn(value, "sponsorshipObservations")) return undefined
+  const rows = value.sponsorshipObservations
+  if (!denseArray(rows, MAX_CANDIDATES) || rows.length !== candidateIds.length || rows.length === 0) return null
+  const observations: SponsorshipWaitObservation[] = []
+  const seen = new Set<string>()
+  for (const [index, item] of rows.entries()) {
+    const row = safeRecord(item)
+    if (!row || Object.keys(row).sort().join(",") !== "guidance,jobId,observation,sourceRef"
+      || row.jobId !== candidateIds[index] || typeof row.jobId !== "string" || seen.has(row.jobId)
+      || row.sourceRef !== "saved_job_listing"
+      || row.guidance !== SPONSORSHIP_WAIT_GUIDANCE) return null
+    const observation = parseSponsorshipObservationPublicFrame(row.observation)
+    if (!observation || observation.status === "explicit") return null
+    seen.add(row.jobId)
+    observations.push({ jobId: row.jobId, sourceRef: "saved_job_listing", observation, guidance: SPONSORSHIP_WAIT_GUIDANCE })
+  }
+  return observations
 }
 
 function readExpectedIds(value: readonly string[]): string[] | null {
@@ -168,6 +195,8 @@ function safeJsonData(value: unknown, seen = new Set<object>(), depth = 0): bool
 function boundedString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= MAX_STRING_LENGTH
 }
+
+const SPONSORSHIP_WAIT_GUIDANCE = "Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source." as const
 
 function nullableString(value: unknown, maximumLength: number): boolean {
   return value === null || (typeof value === "string" && value.length <= maximumLength)

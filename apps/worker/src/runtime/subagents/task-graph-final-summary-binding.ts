@@ -10,6 +10,7 @@ import { hasSelectedJobBatchMembers, readBoundSelectedJobBatchFinalOutcome } fro
 import type { SelectedJobBatchFinalOutcome } from "./selected-job-batch-final-outcome.js"
 import { buildFinalExecutionFailureOutcomes, readFinalExecutionFailureOutcomes } from "./task-graph-final-failure-outcomes.js"
 import type { TaskGraphExecutionFailureCategory } from "./task-graph-failure-category.js"
+import { persistedSponsorshipWaitObservations } from "./sponsorship-durable-wait.js"
 
 export const TASK_GRAPH_FINAL_SUMMARY_BINDING: unique symbol = Symbol("task_graph_final_summary_binding")
 
@@ -113,6 +114,9 @@ export function buildTaskGraphFinalSummaryBinding(
   const nodes = boundMembers.filter((member): member is CurrentTaskGraphFinalSummaryMember => member.kind === "business" || member.kind === "internal_control").map(member => {
     const task = loaded.tasks.get(member.taskId)!
     const nested = persistedStructuredResult(task.result)
+    const sponsorshipObservations = persistedSponsorshipWaitObservations(task.result)?.map(item => ({
+      jobId: item.jobId, sourceRef: item.sourceRef, observation: item.observation,
+    }))
     return {
       kind: member.kind,
       taskId: member.taskId,
@@ -120,6 +124,7 @@ export function buildTaskGraphFinalSummaryBinding(
       taskStatus: member.taskStatus,
       ...(Number.isSafeInteger(task.attemptCount) && task.attemptCount! > 0 ? { attemptCount: task.attemptCount } : {}),
       ...(nested.present ? { structuredResult: nested.value } : {}),
+      ...(sponsorshipObservations ? { sponsorshipObservations } : {}),
     }
   })
   const graphRevision = loaded.item.revision

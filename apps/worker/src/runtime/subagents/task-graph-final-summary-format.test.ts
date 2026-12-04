@@ -56,6 +56,19 @@ describe("TaskGraph final-summary formatter", () => {
     expect(formatted).not.toContain("authorized")
   })
 
+  it("renders bounded sponsorship status counts without exposing Job identity", () => {
+    const summaryWithObservation = {
+      ...summary(),
+      sponsorshipObservations: [{ jobId: "PRIVATE_JOB_ID", taskIds: ["PRIVATE_TASK_ID"], observation: {
+        schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status: "unavailable", reason: "source_missing",
+      } }],
+    } as TaskGraphFinalSummary
+    const formatted = formatTaskGraphFinalSummary(summaryWithObservation)
+    expect(formatted).toContain("Sponsorship status observations: explicit 0, inconclusive 0, unavailable 1, not checked 0.")
+    expect(formatted).toContain("Source status only; not employer policy or eligibility.")
+    expect(formatted).not.toContain("PRIVATE")
+  })
+
   it("counts observed Prepare status records across tasks without claiming unique jobs", () => {
     const reduced = reduceTaskGraphFinalSummary({ graphRevision: 1, nodes: [
       prepareNode("prepare-a", [{ jobId: "job-shared", status: "prepared" }, { jobId: "job-failed", status: "failed" }]),
