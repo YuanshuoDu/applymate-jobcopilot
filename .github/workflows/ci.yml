@@ -629,6 +629,21 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: pnpm turbo build --filter=@jobcopilot/worker
+      - name: Verify root task history consent and steer ordering on disposable PostgreSQL
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+        run: |
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$DATABASE_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/context/root-task-history-session-memory.pg.integration.test.ts
       - name: Verify digest-verified Scout history after a real child Worker restart
         env:
           CI: "true"
@@ -731,21 +746,6 @@ jobs:
           test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
             src/runtime/subagents/durable-child-wait-fairness-pg.integration.test.ts
-      - name: Verify root task history consent and steer ordering on disposable PostgreSQL
-        env:
-          CI: "true"
-          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
-          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
-          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
-          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
-        run: |
-          test "$CI" = "true"
-          test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
-          test "$AGENT_RUNTIME_PG_TEST_URL" = "$DATABASE_URL"
-          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
-          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
-          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
-            src/runtime/context/root-task-history-session-memory.pg.integration.test.ts
       - name: Verify root task history objective snapshots on disposable PostgreSQL
         env:
           CI: "true"

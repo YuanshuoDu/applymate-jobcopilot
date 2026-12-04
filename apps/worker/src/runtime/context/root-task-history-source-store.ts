@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer"
+import type { RootTaskHistoryEligibleCandidate } from "./root-task-history-eligible-directory-generation.js"
 import type pg from "pg"
 import { type RootTaskHistoryFence, type RootTaskHistoryFenceInput } from "./root-task-history-fence.js"
 import { parseRootTaskHistoryChronologyXid8, readRootTaskHistoryChronologyWitness } from "./root-task-history-chronology-witness.js"
@@ -10,11 +11,9 @@ import { buildRootTaskHistoryCrossSessionWindow, buildRootTaskHistoryFootprintCr
 import { parseRootTaskHistoryPage, scanRootTaskHistoryPages, validateRootTaskHistoryCandidate, validateRootTaskHistoryFootprintCandidate,
   buildRootTaskHistorySameSessionPageWindow,
   type RootTaskHistoryCandidate, type RootTaskHistoryPage, type RootTaskHistorySourceCursor } from "./root-task-history-source-page.js"
-
 type Client = pg.PoolClient
 type Row = Record<string, unknown>
 export type { RootTaskHistoryCandidate } from "./root-task-history-source-page.js"
-
 async function objectiveHistoryIndexReady(client: Client): Promise<boolean> {
   const result = await client.query<Row>(`SELECT "indexName", "semanticsVersion", "isReady"
     FROM "agent_objective_history_index_readiness"
@@ -25,9 +24,8 @@ async function objectiveHistoryIndexReady(client: Client): Promise<boolean> {
     && result.rows[0]?.semanticsVersion === OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
     && result.rows[0]?.isReady === true
 }
-
 async function readCandidateWindowPage(client: Client, input: RootTaskHistoryFenceInput, fence: RootTaskHistoryFence,
-  indexed: boolean, cursor: RootTaskHistorySourceCursor | undefined, limit: number, footprint = false): Promise<RootTaskHistoryPage> {
+  indexed: boolean, cursor: RootTaskHistorySourceCursor | undefined, limit: number, footprint = false, exact?: RootTaskHistoryEligibleCandidate): Promise<RootTaskHistoryPage> {
   const crossSession = input.crossSessionRootTaskHistoryEnabled === true
   const compatibilityParameter = indexed ? "$7" : "$5"
   const compatibility = scheduledAutomationHistoryCompatibilitySql(compatibilityParameter)
@@ -66,7 +64,15 @@ async function readCandidateWindowPage(client: Client, input: RootTaskHistoryFen
       ORDER BY turn."terminalEventSequence" DESC, turn."id"::text COLLATE "C" DESC`
   const sameWindow = indexed ? indexedWindow : legacyWindow
   const samePageWindow = crossWindow ? undefined : buildRootTaskHistorySameSessionPageWindow(sameWindow, indexed, cursor, limit)
-  const window = crossWindow?.sql ?? samePageWindow!.sql
+  const window = exact ? `WITH bounded_witnesses AS MATERIALIZED (
+    SELECT event."id" AS "terminalEventId", event."sessionId", event."turnId", event."taskId", witness."id" AS "terminalWitnessEventId", witness."payload"->>'xid8' AS "terminalWitnessXid8"
+    FROM "agent_events" event JOIN "agent_events" witness ON witness."sessionId" = event."sessionId" AND witness."turnId" = event."turnId" AND witness."taskId" = event."taskId" AND witness."causationId" = event."id" AND witness."type" = 'agent.plan.root_task_history_chronology_witness'
+      AND witness."actor" = 'orchestrator' AND witness."itemId" IS NULL AND witness."correlationId" = event."taskId" AND witness."idempotencyKey" = ('root-task-history-chronology-witness:root_terminal:' || event."id" || ':v1')
+    WHERE event."sessionId" = $4 AND event."turnId" = $5 AND event."taskId" = $6 AND event."type" IN ('turn.completed', 'turn.failed', 'turn.interrupted') AND $1::text <> $4::text LIMIT 2
+    ), witnessed AS MATERIALIZED (SELECT bounded_witnesses.*, COUNT(*) OVER () AS "terminalWitnessCount" FROM bounded_witnesses), matched AS MATERIALIZED (SELECT * FROM witnessed WHERE "terminalEventId" = $7 AND "terminalWitnessEventId" = $8 AND "terminalWitnessXid8" = $9 AND "terminalWitnessCount" = 1)
+    SELECT matched.*, FALSE AS "isPageWatermark", NULL::text AS "pageCursorXid8", NULL::text AS "pageCursorTurnId",
+      NULL::text AS "pageCursorTerminalEventId", NULL::text AS "pageCursorWitnessEventId", NULL::integer AS "pageRawRowCount" FROM matched UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, TRUE, (SELECT "terminalWitnessXid8" FROM matched),
+      (SELECT "turnId" FROM matched), (SELECT "terminalEventId" FROM matched), (SELECT "terminalWitnessEventId" FROM matched), (SELECT COUNT(*)::integer FROM matched)` : crossWindow?.sql ?? samePageWindow!.sql
   const projectionColumns = indexed ? `, turn."objectiveDigest" AS "turnObjectiveDigest",
       turn."canonicalOriginDigest" AS "turnCanonicalOriginDigest",
       turn."objectiveIndexSemanticsVersion" AS "turnObjectiveIndexSemanticsVersion",
@@ -75,7 +81,7 @@ async function readCandidateWindowPage(client: Client, input: RootTaskHistoryFen
       AND terminal."createdAt" = roots."indexedTerminalAt"` : ""
   const pageSequenceProjection = crossSession ? 'NULL::text AS "pageCursorSequence"' : 'page."pageCursorSequence"'
   const scheduleCriteria = fence.scheduledAutomationCriteria ? JSON.stringify(fence.scheduledAutomationCriteria) : null
-  const values: unknown[] = crossWindow ? [...crossWindow.values] : (indexed
+  const values: unknown[] = exact ? [input.lease.sessionId, input.lease.userId, input.lease.turnId, exact.sessionId, exact.turnId, exact.rootTaskId, exact.terminalEventId, exact.witnessEventId, exact.xid8] : crossWindow ? [...crossWindow.values] : (indexed
     ? [input.lease.sessionId, input.lease.userId, input.lease.turnId, String(fence.currentStartSequence),
         fence.objectiveHistoryIndexObjectiveDigest, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, scheduleCriteria, limit,
         ...samePageWindow!.cursorValues]
@@ -175,7 +181,17 @@ async function readCandidateWindowPage(client: Client, input: RootTaskHistoryFen
   if (!page) throw new Error("Root task history page metadata is invalid")
   return page
 }
-
+/** Private hydration only after the wrapper proves this tuple on the same chronology transaction. */
+export async function readExactRootTaskHistorySource(client: Client, input: RootTaskHistoryFenceInput, fence: RootTaskHistoryFence,
+  tuple: RootTaskHistoryEligibleCandidate): Promise<RootTaskHistoryCandidate | undefined> {
+  if (input.crossSessionRootTaskHistoryEnabled !== true || tuple.userId !== input.lease.userId || tuple.sessionId === input.lease.sessionId || !fence.currentStartWitness || !fence.currentOrigin) return undefined
+  const page = await readCandidateWindowPage(client, input, fence, false, undefined, 1, false, tuple)
+  if (page.rawRowCount !== 1 || page.rows.length !== 1) return undefined
+  const value = validateRootTaskHistoryCandidate(page.rows[0]!, input, fence, false)
+  if (!value || value.sessionId !== tuple.sessionId || value.turnId !== tuple.turnId || value.rootTaskId !== tuple.rootTaskId || value.terminalEventId !== tuple.terminalEventId || value.terminalWitnessEventId !== tuple.witnessEventId || value.terminalXid8 !== tuple.xid8) return undefined
+  const witness = await readRootTaskHistoryChronologyWitness(client, { boundaryEventId: tuple.terminalEventId, boundary: "root_terminal", userId: tuple.userId, sessionId: tuple.sessionId, turnId: tuple.turnId, rootTaskId: tuple.rootTaskId })
+  return witness?.eventId === tuple.witnessEventId && witness.xid8 === tuple.xid8 ? value : undefined
+}
 async function readCandidateWindow(client: Client, input: RootTaskHistoryFenceInput,
   fence: RootTaskHistoryFence, footprint = false): Promise<RootTaskHistoryCandidate[]> {
   const crossSession = input.crossSessionRootTaskHistoryEnabled === true
@@ -197,7 +213,6 @@ async function readCandidateWindow(client: Client, input: RootTaskHistoryFenceIn
     identity: value => JSON.stringify([value.turnId, value.rootTaskId]),
   })
 }
-
 export async function readRootTaskHistoryCandidates(client: Client, input: RootTaskHistoryFenceInput, fence: RootTaskHistoryFence): Promise<RootTaskHistoryCandidate[]> {
   if (input.crossSessionRootTaskHistoryEnabled !== true) return readCandidateWindow(client, input, fence)
   if (!fence.currentStartWitness || !fence.currentOrigin) return readCandidateWindow(client, { ...input, crossSessionRootTaskHistoryEnabled: false }, fence)
@@ -227,7 +242,6 @@ export async function readRootTaskHistoryCandidates(client: Client, input: RootT
     return Buffer.compare(Buffer.from(right.terminalWitnessEventId ?? "", "utf8"), Buffer.from(left.terminalWitnessEventId ?? "", "utf8"))
   })
 }
-
 /** Reads only prior cross-Session candidates through the independently fenced footprint origin. */
 export async function readRootTaskHistoryFootprintCandidates(client: Client, input: RootTaskHistoryFenceInput,
   fence: RootTaskHistoryFence): Promise<RootTaskHistoryCandidate[]> {

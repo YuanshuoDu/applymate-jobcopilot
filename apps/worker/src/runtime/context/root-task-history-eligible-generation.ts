@@ -3,9 +3,10 @@ import type pg from "pg"
 import { TurnEngineError } from "../turns/turn-engine-output.js"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
 import {
-  assertRootTaskHistoryChronologyTransaction, type RootTaskHistoryChronologyLock,
+  assertRootTaskHistoryChronologyTransaction, parseRootTaskHistoryChronologyXid8, type RootTaskHistoryChronologyLock,
 } from "./root-task-history-chronology-witness.js"
 import { isEligibleHistoryIdentifier } from "./root-task-history-eligible-run-insert.js"
+import { isRootTaskHistoryEligibleSourceGeneration } from "./root-task-history-eligible-directory-generation.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 type Scope = Readonly<{ userId: string; semanticsVersion: number }>
@@ -28,16 +29,32 @@ function scopeValues(scope: Scope): ScopeValues {
 function exactGeneration(row: Row, [userId, semanticsVersion]: ScopeValues): ExactGeneration {
   const generation = row.generation
   if (row.userId !== userId || row.semanticsVersion !== semanticsVersion
-    || typeof generation !== "string" || !/^[1-9][0-9]{0,18}$/.test(generation)
-    || BigInt(generation) > MAX_GENERATION) throw conflict()
+    || !isRootTaskHistoryEligibleSourceGeneration(generation)) throw conflict()
   return { status: "exact", generation }
 }
 
 /** Reads the current-semantics generation through the client's existing snapshot. */
 export async function readRootTaskHistoryEligibleSourceGeneration(client: Queryable, scope: Scope): Promise<GenerationRead> {
+  return readGeneration(client, scope, false)
+}
+
+/** Locks only an existing owner generation row after the branded chronology fence. */
+export async function readRootTaskHistoryEligibleSourceGenerationForUpdate(client: Queryable, scope: Scope,
+  lock: RootTaskHistoryChronologyLock): Promise<GenerationRead> {
+  const values = scopeValues(scope)
+  const ownerId = values[0], semanticsVersion = values[1]
+  const lockOwnerId = lock?.userId, lockXid8 = lock?.xid8
+  if (!lock || lockOwnerId !== ownerId || parseRootTaskHistoryChronologyXid8(lockXid8) === undefined) throw conflict()
+  const snapshot = Object.freeze({ userId: ownerId, semanticsVersion })
+  await assertRootTaskHistoryChronologyTransaction(client, ownerId, lock)
+  if (lock.userId !== lockOwnerId || lock.xid8 !== lockXid8) throw conflict()
+  return readGeneration(client, snapshot, true)
+}
+
+async function readGeneration(client: Queryable, scope: Scope, forUpdate: boolean): Promise<GenerationRead> {
   const values = scopeValues(scope)
   const result = await client.query<Row>(`SELECT "userId", "semanticsVersion", "generation"::text AS "generation"
-    FROM "agent_root_history_eligible_source_generations" WHERE "userId" = $1 AND "semanticsVersion" = $2`, values)
+    FROM "agent_root_history_eligible_source_generations" WHERE "userId" = $1 AND "semanticsVersion" = $2${forUpdate ? " FOR UPDATE" : ""}`, values)
   if (result.rowCount !== result.rows.length || result.rows.length > 1) throw conflict()
   const row = result.rows[0]
   return row ? exactGeneration(row, values) : { status: "absent" }

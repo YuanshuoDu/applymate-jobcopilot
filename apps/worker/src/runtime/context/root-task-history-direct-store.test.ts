@@ -15,6 +15,9 @@ import { resolveRootTaskObjective } from "./root-task-objective.js"
 import * as historyProjection from "./root-task-history-lesson-projection.js"
 import { createPgDirectRootTaskHistoryStore, type DirectRootTaskHistoryLoadInput } from "./root-task-history-direct-store.js"
 
+const { readCertifiedPacket } = vi.hoisted(() => ({ readCertifiedPacket: vi.fn() }))
+vi.mock("./root-task-history-certified-packet.js", () => ({ readCertifiedRootTaskHistoryPacket: readCertifiedPacket }))
+
 const { readWitness } = vi.hoisted(() => ({ readWitness: vi.fn(async (_client: unknown, input: { boundary: string; boundaryEventId: string; turnId: string }) => {
   if (input.boundary === "turn_start") return { eventId: "start-marker", xid8: "1000" }
   const index = Number(input.turnId.replace("turn-source-", ""))
@@ -47,6 +50,7 @@ type Options = Readonly<{
   sourceSessionLockedAtGraphLoad?: boolean
   tenantScope?: string | null
   omitSameSessionTerminalTime?: boolean
+  certifiedFailure?: "rollback" | "release" | "restore"
   branchReplacementEvent?: Row
 }>
 
@@ -144,11 +148,28 @@ function fixture(options: Options = {}) {
   const queries: Array<{ sql: string; values?: readonly unknown[] }> = []
   let connects = 0
   let tenantScope = options.tenantScope === undefined ? "user-1" : options.tenantScope
+  let lockTimeout = "3s", savedTimeout = "", aborted = false
   const sourceRows = options.candidates ?? [candidate(1)]
   const client = {
     async query(sql: string, values?: readonly unknown[]) {
       queries.push({ sql, values })
       if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql)) return { rows: [], rowCount: 1 }
+      if (sql.startsWith("ROLLBACK TO SAVEPOINT")) {
+        if (options.certifiedFailure === "rollback") throw new Error("rollback failed")
+        lockTimeout = savedTimeout; aborted = false
+        return { rows: [], command: "ROLLBACK" }
+      }
+      if (aborted) throw new Error("transaction aborted")
+      if (sql.startsWith("SAVEPOINT ")) { savedTimeout = lockTimeout; return { rows: [], command: "SAVEPOINT" } }
+      if (sql.startsWith("RELEASE SAVEPOINT")) {
+        if (options.certifiedFailure === "release") throw new Error("release failed")
+        return { rows: [], command: "RELEASE" }
+      }
+      if (sql.includes("current_setting('lock_timeout')")) return { rows: [{ value: lockTimeout }], command: "SELECT" }
+      if (sql.includes("set_config('lock_timeout'")) {
+        if (options.certifiedFailure === "restore" && values?.[0] !== "1ms") throw new Error("restore failed")
+        lockTimeout = String(values?.[0]); return { rows: [{ value: lockTimeout }], command: "SELECT" }
+      }
       if (sql.includes("set_config")) { tenantScope = String(values?.[1]); return { rows: [], rowCount: 1 } }
       if (sql.includes("current_setting('app.user_id'")) return { rows: [{ userId: tenantScope }] }
       if (sql.includes("FOR SHARE") && sql.includes('FROM "agent_sessions"')) return { rows: options.sourceSessionStatusAtGraphLoad || options.sourceSessionLockedAtGraphLoad ? [] : [{ id: values?.[0] }] }
@@ -279,6 +300,8 @@ function fixture(options: Options = {}) {
   }
   return { store: createPgDirectRootTaskHistoryStore(pool), input, queries, client: client as unknown as pg.PoolClient,
     get tenantScope() { return tenantScope },
+    get lockTimeout() { return lockTimeout },
+    abortTransaction() { aborted = true },
     get connects() { return connects } }
 }
 
@@ -741,5 +764,100 @@ describe("direct Root-task history PostgreSQL store", () => {
     const scopeFailure = new Error("task_graph_task_scope_invalid")
     const scoped = fixture({ graphError: scopeFailure })
     await expect(scoped.store.load(scoped.input)).rejects.toBe(scopeFailure)
+  })
+})
+
+
+describe("private certified direct-store graph entry", () => {
+  const lock = { userId: "user-1", xid8: "900" } as import("./root-task-history-chronology-witness.js").RootTaskHistoryChronologyLock
+  const certifiedSource = (index: number) => ({ sessionId: "session-other", turnId: `turn-source-${index}`,
+    rootTaskId: `root-source-${index}`, terminalEventId: `terminal-parent-turn-source-${index}`,
+    terminalSequence: BigInt(index * 2 + 2), terminalXid8: String(100 + index), terminalWitnessEventId: `witness-turn-source-${index}` })
+  const row = (index: number) => ({ ...candidate(index), sessionId: "session-other", terminalStepSessionId: "session-other", terminalStepEventSessionId: "session-other" })
+  const request = (test: ReturnType<typeof fixture>) => ({ fenceInput: { ...test.input, crossSessionRootTaskHistoryEnabled: true },
+    authorization: { userId: "user-1", sessionId: "session-1", eventId: "auth", consentVersion: 1, consentEnabled: true, gateEnabledAtCapture: true }, historyReadAllowed: true })
+  it("uses the same owned graph projection as the ordinary reader without a legacy candidate query", async () => {
+    const baseline = fixture({ candidates: [row(1)] })
+    const old = await baseline.store.loadWithClient(baseline.client, request(baseline).fenceInput)
+    expect(old).toHaveLength(1)
+    const test = fixture({ candidates: [row(1)] }), source = certifiedSource(1), input = request(test)
+    readCertifiedPacket.mockReset().mockImplementationOnce(async (_client, _input, _lock, build) => ({ status: "exact", outcomes: [await build(source)] }))
+    const result = await test.store.loadCertifiedWithClient(test.client, input, lock)
+    expect(result).toEqual({ status: "exact", outcomes: old })
+    expect(readCertifiedPacket).toHaveBeenCalledWith(test.client, input, lock, expect.any(Function))
+    expect(test.queries.filter(q => q.sql.includes('FROM "agent_items" AS item')).map(q => q.values?.slice(1, 4)))
+      .toEqual([["session-other", "turn-source-1", "root-source-1"]])
+    expect(test.queries.some(q => q.sql.includes("WITH terminal_window AS MATERIALIZED"))).toBe(false)
+    expect(test.queries.some(q => ["BEGIN", "COMMIT", "ROLLBACK"].includes(q.sql))).toBe(false)
+    expect(test.lockTimeout).toBe("3s")
+  })
+  it.each([{ sourceSessionLockedAtGraphLoad: true }, { badGraph: true }])("leaves a busy or invalid graph unavailable %#", async options => {
+    const test = fixture({ candidates: [row(1)], ...options }), source = certifiedSource(1)
+    readCertifiedPacket.mockReset().mockImplementationOnce(async (_client, _input, _lock, build) =>
+      await build(source) ? { status: "exact" } : { status: "unavailable" })
+    await expect(test.store.loadCertifiedWithClient(test.client, request(test), lock)).resolves.toEqual({ status: "unavailable" })
+    expect(test.queries.some(q => q.sql.includes("WITH terminal_window AS MATERIALIZED"))).toBe(false)
+  })
+  it("fails closed before packet or graph work for another tenant", async () => {
+    const test = fixture({ tenantScope: "other" })
+    readCertifiedPacket.mockReset()
+    await expect(test.store.loadCertifiedWithClient(test.client, request(test), lock)).resolves.toEqual({ status: "unavailable" })
+    expect(readCertifiedPacket).not.toHaveBeenCalled()
+    expect(test.queries.some(q => q.sql.includes('FROM "agent_items" AS item') || q.sql.includes("WITH terminal_window AS MATERIALIZED"))).toBe(false)
+  })
+  it("restores the original lock timeout on successful certified work", async () => {
+    const test = fixture()
+    readCertifiedPacket.mockReset().mockResolvedValueOnce({ status: "exact", outcomes: [], packet: null })
+    expect(await test.store.loadCertifiedWithClient(test.client, request(test), lock)).toMatchObject({ status: "exact" })
+    const sql = test.queries.map(q => q.sql)
+    expect(sql.findIndex(s => s.startsWith("SAVEPOINT "))).toBeLessThan(sql.findIndex(s => s.includes("set_config('lock_timeout'")))
+    expect(test.queries.filter(q => q.sql.includes("set_config('lock_timeout'"))).toEqual([
+      expect.objectContaining({ values: ["1ms"] }), expect.objectContaining({ values: ["3s"] }),
+    ])
+    expect(sql.some(s => s.startsWith("RELEASE SAVEPOINT"))).toBe(true)
+    expect(test.lockTimeout).toBe("3s")
+  })
+
+  it.each([false, true])("rolls back unavailable work and preserves a usable client; SQL aborted=%s", async abort => {
+    const test = fixture()
+    readCertifiedPacket.mockReset().mockImplementationOnce(async () => {
+      if (abort) test.abortTransaction()
+      return { status: "unavailable" }
+    })
+    expect(await test.store.loadCertifiedWithClient(test.client, request(test), lock)).toEqual({ status: "unavailable" })
+    expect(test.queries.some(q => q.sql.startsWith("ROLLBACK TO SAVEPOINT"))).toBe(true)
+    expect(test.queries.some(q => q.sql.startsWith("RELEASE SAVEPOINT"))).toBe(true)
+    expect(test.queries.some(q => q.sql.includes("WITH terminal_window AS MATERIALIZED"))).toBe(false)
+    expect(test.lockTimeout).toBe("3s")
+    await expect(test.client.query("SELECT current_setting('app.user_id', true) AS \"userId\"")).resolves.toMatchObject({ rows: [{ userId: "user-1" }] })
+  })
+
+  it("returns unavailable when timeout restore fails but savepoint recovery is confirmed", async () => {
+    const test = fixture({ certifiedFailure: "restore" })
+    readCertifiedPacket.mockReset().mockResolvedValueOnce({ status: "exact", outcomes: [], packet: null })
+    await expect(test.store.loadCertifiedWithClient(test.client, request(test), lock)).resolves.toEqual({ status: "unavailable" })
+    expect(test.queries.some(q => q.sql.startsWith("ROLLBACK TO SAVEPOINT"))).toBe(true)
+    expect(test.queries.some(q => q.sql.startsWith("RELEASE SAVEPOINT"))).toBe(true)
+    expect(test.lockTimeout).toBe("3s")
+    await expect(test.client.query("SELECT current_setting('app.user_id', true) AS \"userId\"")).resolves.toMatchObject({ rows: [{ userId: "user-1" }] })
+  })
+
+  it.each(["rollback", "release"] as const)("propagates %s recovery uncertainty to the transaction owner", async failure => {
+    const test = fixture({ certifiedFailure: failure })
+    readCertifiedPacket.mockReset().mockResolvedValueOnce(failure === "rollback" ? { status: "unavailable" } : { status: "exact", outcomes: [], packet: null })
+    await expect(test.store.loadCertifiedWithClient(test.client, request(test), lock)).rejects.toThrow("root_task_history_certified_transaction_uncertain")
+  })
+
+  it("keeps graph work bounded by the packet caller and exact source scope", async () => {
+    const test = fixture({ candidates: Array.from({ length: 10 }, (_, index) => row(index + 1)) })
+    readCertifiedPacket.mockReset().mockImplementationOnce(async (_client, _input, _lock, build) => {
+      const outcomes = []
+      for (let index = 1; index <= 8; index++) outcomes.push(await build(certifiedSource(index)))
+      return { status: "exact", outcomes }
+    })
+    const result = await test.store.loadCertifiedWithClient(test.client, request(test), lock)
+    expect(result.status).toBe("exact")
+    expect(test.queries.filter(q => q.sql.includes('FROM "agent_items" AS item'))).toHaveLength(8)
+    expect(test.queries.some(q => q.sql.includes("WITH terminal_window AS MATERIALIZED"))).toBe(false)
   })
 })

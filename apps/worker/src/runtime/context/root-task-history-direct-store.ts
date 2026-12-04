@@ -2,6 +2,9 @@ import type pg from "pg"
 import { currentTaskGraph, loadTaskGraph, type GraphIdentityScope } from "../subagents/task-graph-pg-state.js"
 import { projectLoadedRootTaskHistoryGraph, type LoadedRootTaskHistoryGraphProjection } from "./root-task-history-lesson-projection.js"
 import type { ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
+import type { RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
+import { readCertifiedRootTaskHistoryPacket } from "./root-task-history-certified-packet.js"
+import { withCertifiedRootTaskHistoryReadTransaction } from "./root-task-history-certified-read-transaction.js"
 import { projectRootTaskHistoryBranchReplacementEpisode } from "./root-task-history-branch-replacement-history.js"
 import { STEERING_RECONCILIATION_EVENT_TYPE, STEERING_RECONCILIATION_FAILED_BRANCH_REPAIR_SCHEMA_VERSION,
   parseSteeringReconciliationReceipt, steeringReconciliationDurableIdempotencyKey, steeringReconciliationId } from "../subagents/steering-reconciliation-contract.js"
@@ -109,6 +112,21 @@ async function graphForCandidate(client: Client, input: RootTaskHistoryFenceInpu
   }
 }
 
+async function outcomeForCandidate(client: Client, input: RootTaskHistoryFenceInput,
+  source: RootTaskHistoryCandidate): Promise<ValidatedRootTaskHistoryOutcome | undefined> {
+  const graph = await graphForCandidate(client, input, source)
+  if (!graph) return undefined
+  const branchReplacementEpisode = await branchReplacementEpisodeForCandidate(client, input, source)
+  return { sourceTurnId: source.turnId, sourceRootTaskId: source.rootTaskId,
+    terminalSequence: source.terminalSequence,
+    ...(source.terminalXid8 ? { terminalXid8: source.terminalXid8 } : {}),
+    ...(source.terminalWitnessEventId ? { terminalWitnessEventId: source.terminalWitnessEventId } : {}),
+    ...(input.crossSessionRootTaskHistoryEnabled === true ? { sourceSessionDiffers: source.sessionId !== input.lease.sessionId } : {}),
+    taskGraph: graph.taskGraph, sourceNodeOrdinals: graph.sourceNodeOrdinals,
+    ...(graph.nodeLessons ? { nodeLessons: graph.nodeLessons } : {}), ...(graph.reportedOutputs ? { reportedOutputs: graph.reportedOutputs } : {}),
+    ...(branchReplacementEpisode ? { branchReplacementEpisode } : {}) }
+}
+
 async function assertTenantScope(client: Client, userId: string): Promise<void> {
   const result = await client.query<{ userId: string | null }>(`SELECT current_setting('app.user_id', true) AS "userId"`)
   if (result.rows.length !== 1 || result.rows[0]?.userId !== userId) throw new Error("root_task_history_scope_mismatch")
@@ -153,23 +171,22 @@ export function createPgDirectRootTaskHistoryStore(pool: Pool) {
     for (const source of sources) {
       if (graphLoads >= GRAPH_LOAD_LIMIT) break
       graphLoads += 1
-      const graph = await graphForCandidate(client, input, source)
-      if (graph) {
-        const branchReplacementEpisode = await branchReplacementEpisodeForCandidate(client, input, source)
-        outcomes.push({ sourceTurnId: source.turnId, sourceRootTaskId: source.rootTaskId,
-          terminalSequence: source.terminalSequence,
-          ...(source.terminalXid8 ? { terminalXid8: source.terminalXid8 } : {}),
-          ...(source.terminalWitnessEventId ? { terminalWitnessEventId: source.terminalWitnessEventId } : {}),
-          ...(input.crossSessionRootTaskHistoryEnabled === true ? { sourceSessionDiffers: source.sessionId !== input.lease.sessionId } : {}),
-          taskGraph: graph.taskGraph, sourceNodeOrdinals: graph.sourceNodeOrdinals,
-          ...(graph.nodeLessons ? { nodeLessons: graph.nodeLessons } : {}), ...(graph.reportedOutputs ? { reportedOutputs: graph.reportedOutputs } : {}),
-          ...(branchReplacementEpisode ? { branchReplacementEpisode } : {}) })
-      }
+      const outcome = await outcomeForCandidate(client, input, source)
+      if (outcome) outcomes.push(outcome)
     }
     return outcomes
   }
 
   return {
+    async loadCertifiedWithClient(client: Client, input: Parameters<typeof readCertifiedRootTaskHistoryPacket>[1], lock: RootTaskHistoryChronologyLock) {
+      return withCertifiedRootTaskHistoryReadTransaction(client, async () => {
+        try {
+          validateRootTaskHistoryFenceInput(input.fenceInput)
+          await assertTenantScope(client, input.fenceInput.lease.userId)
+          return await readCertifiedRootTaskHistoryPacket(client, input, lock, source => outcomeForCandidate(client, input.fenceInput, source))
+        } catch { return { status: "unavailable" as const } }
+      })
+    },
     async loadWithClient(client: Client, input: DirectRootTaskHistoryLoadInput): Promise<readonly ValidatedRootTaskHistoryOutcome[]> {
       validateRootTaskHistoryFenceInput(input)
       await assertTenantScope(client, input.lease.userId)
