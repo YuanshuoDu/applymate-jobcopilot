@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { spawnSync } from "node:child_process"
+import { fileURLToPath } from "node:url"
 
 const host = vi.hoisted(() => ({
   platform: vi.fn(),
@@ -36,5 +38,15 @@ describe("completed Fill process isolation preflight", () => {
     expect((await inspectCompletedFillIsolationPreflight()).reason).toBe("cgroup_v2_unavailable")
     host.readFile.mockResolvedValue("not an events file")
     expect((await inspectCompletedFillIsolationPreflight()).reason).toBe("cgroup_v2_unavailable")
+  })
+
+  it("refuses to start the real browser fixture outside the disposable CI harness", () => {
+    const fixture = fileURLToPath(new URL("./application-completed-fill-execution-child.fixture.mjs", import.meta.url))
+    const child = spawnSync(process.execPath, [fixture], {
+      encoding: "utf8", timeout: 5000, env: { ...process.env, CI: "false" },
+    })
+    expect(child.status).not.toBe(0)
+    expect(child.stdout).toBe("")
+    expect(child.stderr).toContain("completed_fill_isolation_fixture_unavailable")
   })
 })
