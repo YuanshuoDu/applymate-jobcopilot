@@ -244,7 +244,6 @@ async function startWorker({ reviewedSource = false } = {}) {
     ["workerPoolClose", () => pool.end()], ["redisConnectionsClose", () => redis.closeSharedRedisConnections()],
   ]) { say(`WORKER_SHUTDOWN_ENTER ${stage}`); await close(); say(`WORKER_SHUTDOWN_COMPLETE ${stage}`) }
 }
-
 if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()
 else if (mode === "reviewed-worker") await startWorker({ reviewedSource: true })
