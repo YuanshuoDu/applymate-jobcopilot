@@ -43,7 +43,8 @@ CREATE OR REPLACE FUNCTION public.completed_fill_execution_stage_v1(
 ) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE inserted text;
 BEGIN
-  IF current_setting('app.user_id', true) IS DISTINCT FROM p_user OR p_source = p_fill THEN RETURN false; END IF;
+  IF current_setting('app.user_id', true) IS DISTINCT FROM p_user OR p_source = p_fill
+    OR p_worker !~ '^apply-submit-[a-f0-9]{64}$' THEN RETURN false; END IF;
   IF NOT EXISTS (
     SELECT 1 FROM public."application_tasks" AS app
     JOIN public."Job" AS job ON job."id" = app."jobId" AND job."userId" = app."userId"
@@ -61,18 +62,22 @@ BEGIN
       AND approval."decidedAt" < approval."expiresAt" AND approval."expiresAt" > clock_timestamp()
       AND approval."scopeHash" = p_constraint AND approval."resourceHash" = p_artifact
   ) OR EXISTS (SELECT 1 FROM public."submission_attempt" WHERE "receiptId" = p_approval) THEN RETURN false; END IF;
-  IF (SELECT count(*) FROM public."application_task_events" WHERE "taskId" = p_application AND "type" = 'submission_queued'
-      AND (jsonb_typeof("data") IS DISTINCT FROM 'object' OR "data"->>'receiptId' = p_approval OR "data"->>'workerTaskId' = p_worker)) <> 1
+  IF (SELECT count(*) FROM (SELECT 1 FROM public."application_task_events" WHERE "taskId" = p_application AND "type" = 'submission_queued'
+      AND (jsonb_typeof("data") IS DISTINCT FROM 'object' OR jsonb_typeof("data"->'receiptId') IS DISTINCT FROM 'string'
+        OR jsonb_typeof("data"->'workerTaskId') IS DISTINCT FROM 'string' OR "data"->>'receiptId' = p_approval OR "data"->>'workerTaskId' = p_worker) LIMIT 2) AS candidates) <> 1
     OR NOT EXISTS (SELECT 1 FROM public."application_task_events" WHERE "taskId" = p_application AND "type" = 'submission_queued'
       AND "actor" = 'user' AND "body" = 'User approved this job for background submission.' AND "data" = jsonb_build_object(
         'applicationTaskId', p_application, 'userId', p_user, 'jobId', p_job, 'sessionId', p_session, 'fillTurnId', p_fill,
         'approvalId', p_approval, 'receiptId', p_approval, 'constraintHash', p_constraint, 'workerTaskId', p_worker)) THEN RETURN false; END IF;
-  IF (SELECT count(*) FROM public."agent_outbox" WHERE "topic" = 'application.submit.dispatch'
-      AND "payload"->>'workerTaskId' = p_worker) <> 1 OR NOT EXISTS (
-    SELECT 1 FROM public."agent_outbox" WHERE "topic" = 'application.submit.dispatch' AND "aggregateId" = p_session
-      AND "payload"->>'applicationTaskId' = p_application AND "payload"->>'userId' = p_user AND "payload"->>'jobId' = p_job
-      AND "payload"->>'sessionId' = p_session AND "payload"->>'fillTurnId' = p_fill AND "payload"->>'receiptId' = p_approval
-      AND "payload"->>'constraintHash' = p_constraint AND "payload"->>'workerTaskId' = p_worker
+  IF (SELECT count(*) FROM (SELECT 1 FROM public."agent_outbox" WHERE "id" = regexp_replace(p_worker, '^apply-submit-', 'application-submit-outbox-')
+      OR "idempotencyKey" = regexp_replace(p_worker, '^apply-submit-', 'application-submit:') OR "payload"->>'workerTaskId' = p_worker LIMIT 2) AS candidates) <> 1 OR NOT EXISTS (
+    SELECT 1 FROM public."agent_outbox" WHERE "id" = regexp_replace(p_worker, '^apply-submit-', 'application-submit-outbox-')
+      AND "idempotencyKey" = regexp_replace(p_worker, '^apply-submit-', 'application-submit:')
+      AND "topic" = 'application.submit.dispatch' AND "aggregateId" = p_session AND jsonb_typeof("payload"->'submitPayload') = 'object'
+      AND "payload" - 'submitPayload' = jsonb_build_object('applicationTaskId', p_application, 'userId', p_user, 'jobId', p_job,
+        'sessionId', p_session, 'fillTurnId', p_fill, 'receiptId', p_approval, 'constraintHash', p_constraint, 'workerTaskId', p_worker)
+      AND "payload"->'submitPayload' @> jsonb_build_object('applicationTaskId', p_application, 'userId', p_user, 'jobId', p_job,
+        'sessionId', p_session, 'fillTurnId', p_fill, 'receiptId', p_approval, 'constraintHash', p_constraint, 'operation', 'submit')
   ) THEN RETURN false; END IF;
   INSERT INTO public."submission_execution" ("id", "version", "userId", "sessionId", "fillTurnId", "sourceTurnId",
     "applicationTaskId", "jobId", "approvalId", "workerTaskId", "constraintHash", "artifactHash", "generation", "state")
@@ -94,15 +99,46 @@ BEGIN
 END; $$;
 REVOKE ALL ON FUNCTION public.completed_fill_execution_stage_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text) FROM PUBLIC;
 
+-- Caller must confirm the same queue job and payload before acknowledging publication.
+CREATE OR REPLACE FUNCTION public.completed_fill_execution_publish_v1(
+  p_id text, p_generation integer, p_user text, p_session text, p_fill text, p_source text,
+  p_application text, p_job text, p_approval text, p_worker text, p_constraint text, p_artifact text,
+  p_outbox text, p_dispatch text
+) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+  IF current_setting('app.user_id', true) IS DISTINCT FROM p_user THEN RETURN false; END IF;
+  UPDATE public."submission_execution_outbox" AS dispatch
+    SET "state" = 'published', "updatedAt" = statement_timestamp() AT TIME ZONE 'UTC'
+    FROM public."submission_execution" AS execution
+    WHERE execution."id" = p_id AND execution."version" = 1 AND execution."generation" = p_generation AND execution."userId" = p_user
+      AND execution."sessionId" = p_session AND execution."fillTurnId" = p_fill AND execution."sourceTurnId" = p_source
+      AND execution."applicationTaskId" = p_application AND execution."jobId" = p_job AND execution."approvalId" = p_approval
+      AND execution."workerTaskId" = p_worker AND execution."constraintHash" = p_constraint AND execution."artifactHash" = p_artifact
+      AND execution."state" = 'queued' AND dispatch."executionId" = execution."id" AND dispatch."generation" = execution."generation"
+      AND dispatch."id" = p_outbox AND dispatch."dispatchKey" = p_dispatch AND dispatch."queueJobId" = p_worker AND dispatch."state" = 'pending';
+  IF FOUND THEN RETURN true; END IF;
+  RETURN EXISTS (SELECT 1 FROM public."submission_execution" AS execution JOIN public."submission_execution_outbox" AS dispatch
+    ON dispatch."executionId" = execution."id" AND dispatch."generation" = execution."generation"
+    WHERE execution."id" = p_id AND execution."version" = 1 AND execution."generation" = p_generation AND execution."userId" = p_user
+      AND execution."sessionId" = p_session AND execution."fillTurnId" = p_fill AND execution."sourceTurnId" = p_source
+      AND execution."applicationTaskId" = p_application AND execution."jobId" = p_job AND execution."approvalId" = p_approval
+      AND execution."workerTaskId" = p_worker AND execution."constraintHash" = p_constraint AND execution."artifactHash" = p_artifact
+      AND execution."state" = 'queued' AND dispatch."id" = p_outbox AND dispatch."dispatchKey" = p_dispatch
+      AND dispatch."queueJobId" = p_worker AND dispatch."state" = 'published');
+END; $$;
+REVOKE ALL ON FUNCTION public.completed_fill_execution_publish_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text) FROM PUBLIC;
+
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'applymate_candidate') THEN
     REVOKE ALL ON FUNCTION public.completed_fill_execution_granted_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
     REVOKE ALL ON FUNCTION public.completed_fill_execution_stage_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
+    REVOKE ALL ON FUNCTION public.completed_fill_execution_publish_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
   END IF;
 END; $$;
 GRANT EXECUTE ON FUNCTION public.completed_fill_execution_granted_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
 GRANT EXECUTE ON FUNCTION public.completed_fill_execution_stage_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
+GRANT EXECUTE ON FUNCTION public.completed_fill_execution_publish_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
 
 DO $$
 DECLARE
@@ -116,8 +152,10 @@ DECLARE
     'public.completed_fill_execution_unknown_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
     'public.completed_fill_execution_stop_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
     'public.completed_fill_execution_transition_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
+    'public.completed_fill_execution_recovery_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
     'public.completed_fill_execution_granted_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
-    'public.completed_fill_execution_stage_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid
+    'public.completed_fill_execution_stage_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
+    'public.completed_fill_execution_publish_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid
   ];
 BEGIN
   SELECT oid INTO capability FROM pg_catalog.pg_roles
