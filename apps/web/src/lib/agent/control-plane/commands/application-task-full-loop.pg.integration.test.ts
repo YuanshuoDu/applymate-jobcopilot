@@ -811,16 +811,47 @@ async function waitExit(child: Child, timeoutMs: number): Promise<boolean> {
   })
 }
 
-async function stopFixture(child: Child | undefined): Promise<void> {
+type FixtureStopOptions = Readonly<{
+  closeInput?: boolean
+  timeoutMs?: number
+  requireGraceful?: boolean
+}>
+
+async function stopFixture(child: Child | undefined, options: FixtureStopOptions = {}): Promise<void> {
   if (!child || exited(child)) return
-  child.stdin?.write("shutdown\n")
-  if (!await waitExit(child, 10_000)) {
+  if (options.closeInput && child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end("shutdown\n")
+  else child.stdin?.write("shutdown\n")
+  if (!await waitExit(child, options.timeoutMs ?? 10_000)) {
     child.kill("SIGKILL")
     if (!await waitExit(child, 1_000)) throw new Error("Fixture did not shut down cleanly")
+    if (options.requireGraceful) throw new Error("Fixture required a forced shutdown")
     return
   }
-  if (child.exitCode !== 0) throw new Error(`Fixture exited with nonzero status; child=${JSON.stringify(childSummary(child))}`)
+  if (child.signalCode !== null || child.exitCode !== 0) {
+    throw new Error(`Fixture exited without a clean status; child=${JSON.stringify(childSummary(child))}`)
+  }
 }
+
+describe("fixture process join semantics", () => {
+  it("joins a parked-style child after ending its command input", async () => {
+    const child = spawn(process.execPath, ["-e", "process.stdin.setEncoding('utf8'); process.stdin.on('data', value => { if (value.includes('shutdown')) process.exit(0) })"], {
+      stdio: ["pipe", "ignore", "ignore"],
+    }) as Child
+    await expect(stopFixture(child, { closeInput: true, requireGraceful: true, timeoutMs: 5_000 })).resolves.toBeUndefined()
+    expect(child.exitCode).toBe(0)
+    expect(child.signalCode).toBeNull()
+  })
+
+  it("does not report a forced child exit as a graceful join", async () => {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1_000)"], {
+      stdio: ["pipe", "ignore", "ignore"],
+    }) as Child
+    await expect(stopFixture(child, { closeInput: true, requireGraceful: true, timeoutMs: 2_000 }))
+      .rejects.toThrow("Fixture required a forced shutdown")
+    expect(child.exitCode).toBeNull()
+    expect(child.signalCode).toBe("SIGKILL")
+  })
+})
 
 const REVIEWED_PRE_INTENT_SHUTDOWN = [
   ["wakeups_close", "REVIEWED_PRE_INTENT_WAKEUPS_CLOSED"],
@@ -6742,8 +6773,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         () => queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 10_000))
       const previousWorker = worker
       await cleanup("worker_join", async () => {
-        await stopFixture(previousWorker)
-        if (previousWorker && previousWorker.exitCode !== 0) throw new Error("parked_settled_worker_join_unconfirmed")
+        await stopFixture(previousWorker, { closeInput: true, requireGraceful: true, timeoutMs: 30_000 })
+        if (previousWorker && (!exited(previousWorker) || previousWorker.exitCode !== 0 || previousWorker.signalCode !== null)) {
+          throw new Error("parked_settled_worker_join_unconfirmed")
+        }
       })
       // A reported exit failure remains evidence even when the process has terminated.
       const workerEnded = !previousWorker || exited(previousWorker)
