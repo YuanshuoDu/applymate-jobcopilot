@@ -50,4 +50,27 @@ describe('SessionApplicationSubmissionEvidence', () => {
     expect(html).not.toContain('系统已记录提交')
     language.value = 'en'
   })
+
+  it('displays verified accounting pending separately from submission and the employer receipt', () => {
+    language.value = 'en'
+    const en = renderToStaticMarkup(<SessionApplicationSubmissionEvidence value={submitted} accountingStatus="pending" />)
+    expect(en).toContain('System recorded a submission')
+    expect(en).toContain('Not verified')
+    expect(en).toContain('The model step was interrupted. Model usage is awaiting reconciliation.')
+    language.value = 'zh'
+    const zh = renderToStaticMarkup(<SessionApplicationSubmissionEvidence value={submitted} accountingStatus="pending" />)
+    expect(zh).toContain('系统已记录提交')
+    expect(zh).toContain('雇主收件')
+    expect(zh).toContain('模型步骤已中断，用量待核对。')
+    language.value = 'en'
+  })
+
+  it('does not infer accounting pending from missing or inconsistent inputs', () => {
+    for (const [value, accountingStatus] of [[submitted, undefined], [submitted, 'unknown'], [submitted, { status: 'pending' }],
+      [undefined, 'pending'], [{ ...submitted, availability: 'unavailable' }, 'pending'],
+      [{ ...submitted, workerReport: 'unknown', localRecord: 'unknown' }, 'pending']]) {
+      const html = renderToStaticMarkup(<SessionApplicationSubmissionEvidence value={value} accountingStatus={accountingStatus} submissionClaim />)
+      expect(html).not.toContain('Model usage is awaiting reconciliation')
+    }
+  })
 })
