@@ -72,4 +72,3 @@ export async function admitRetiredAgendaSuccessor(client: Client, proof: Retired
     && current.closure.steer?.id === saved.closure.steer?.id && current.closure.steer?.itemId === saved.closure.steer?.itemId
     && current.closure.steer?.sequence === saved.closure.steer?.sequence
 }
-
