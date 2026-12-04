@@ -4,7 +4,7 @@ import { db } from "@/lib/db"
 import { err, isErrorResponse, ok, requireAuth } from "@/lib/api-helpers"
 import { readApplicationSubmissionEvidence } from "@/lib/agent/application-submission-evidence-read"
 import { projectApplicationTaskReadViews } from "@/lib/agent/application-task-view"
-import type { ApplicationSubmissionEvidence } from "@/lib/agent/application-submission-evidence"
+import { unknownApplicationSubmissionEvidence, type ApplicationSubmissionEvidence } from "@/lib/agent/application-submission-evidence"
 import { readReviewedFillAccountingEvidence, readReviewedFillAccountingVerificationKeys } from "@/lib/agent/reviewed-fill-accounting-evidence-read"
 import { advanceRootTaskHistorySessionExitGeneration, lockRootTaskHistorySessionExit } from "@/lib/agent/control-plane/commands/root-task-history-session-invalidation"
 
@@ -32,6 +32,10 @@ async function optionalControlPlane<T>(query: () => Promise<T>, fallback: T) {
     if (missingControlPlaneTable(error)) return fallback
     throw error
   }
+}
+
+function unavailableSubmissionEvidence(tasks: readonly { id: string }[]) {
+  return new Map(tasks.map(task => [task.id, unknownApplicationSubmissionEvidence(false, "unavailable")] as const))
 }
 
 function serializeSession(session: {
@@ -168,19 +172,23 @@ export async function GET(req: NextRequest, ctx: RouteCtx) {
     ),
   ])
   const ownedTasks = applicationTasks.filter(task => task.userId === auth.userId && task.sessionId === id)
-  let evidence = await readApplicationSubmissionEvidence(db, auth.userId, ownedTasks).catch(() => new Map())
+  let evidence: ReadonlyMap<string, ApplicationSubmissionEvidence> = new Map()
   let pending: ReadonlySet<string> = new Set()
   const keys = readReviewedFillAccountingVerificationKeys(process.env)
   if (ownedTasks.length > 0 && Object.keys(keys).length > 0) {
+    let transactionEvidence: ReadonlyMap<string, ApplicationSubmissionEvidence> | null = null
     try {
       const current = await db.$transaction(async tx => {
         const submission = await readApplicationSubmissionEvidence(tx, auth.userId, ownedTasks)
+        transactionEvidence = submission
         const accounting = await readReviewedFillAccountingEvidence(tx, auth.userId, id, ownedTasks, submission, keys)
         return { submission, accounting }
       }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
       evidence = current.submission
       pending = current.accounting
-    } catch { /* Preserve independent submission evidence if accounting proof is unavailable. */ }
+    } catch { evidence = transactionEvidence ?? unavailableSubmissionEvidence(ownedTasks) }
+  } else {
+    evidence = await readApplicationSubmissionEvidence(db, auth.userId, ownedTasks).catch(() => new Map())
   }
   const projected = projectApplicationTaskReadViews(ownedTasks, evidence)
   const safeTasks = ownedTasks.map((task, index) => ({ id: task.id, status: task.status, checkpoint: task.checkpoint,

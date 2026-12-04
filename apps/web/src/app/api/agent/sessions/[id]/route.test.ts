@@ -67,22 +67,23 @@ function submissionTask() {
     checkpoint: "submission_verified", updatedAt: new Date("2026-11-12T10:00:00Z"), error: null, question: null,
     job: { company: "Example", role: "Engineer" } }
 }
-function submissionEvidenceRow(task: ReturnType<typeof submissionTask>) {
+function submissionEvidenceRow(task: ReturnType<typeof submissionTask>, suffix = "private") {
+  const approvalId = `approval_${suffix}`, constraintHash = `hash_${suffix}`
   const identity = { applicationTaskId: task.id, userId: task.userId, jobId: task.jobId, sessionId: task.sessionId,
-    fillTurnId: task.fillTurnId, workerTaskId: task.workerTaskId, approvalId: "approval_private", constraintHash: "hash_private" }
-  const execution = { ...identity, executionId: "execution_private" }
+    fillTurnId: task.fillTurnId, workerTaskId: task.workerTaskId, approvalId, constraintHash }
+  const execution = { ...identity, executionId: `execution_${suffix}` }
   return { ...task, events: [
-    { id: "queued", type: "submission_queued", actor: "user", data: { ...identity, receiptId: "approval_private" } },
+    { id: "queued", type: "submission_queued", actor: "user", data: { ...identity, receiptId: approvalId } },
     { id: "started", type: "submission_execution_started", actor: "worker", data: execution },
     { id: "settled", type: "submission_execution_settled", actor: "worker", data: execution },
     { id: "evidence", type: "submission_evidence_recorded", actor: "worker", data: { schemaVersion: 1, ...execution,
-      attemptId: "attempt_private", artifactHash: "artifact_private", workerReport: "recorded_submitted", localRecord: "correlated", siteOutcome: "unverified" } },
+      attemptId: `attempt_${suffix}`, artifactHash: `artifact_${suffix}`, workerReport: "recorded_submitted", localRecord: "correlated", siteOutcome: "unverified" } },
   ] }
 }
-function submissionApproval() {
-  return { id: "approval_private", userId: "user_1", sessionId: "session_1", taskId: "task_1", turnId: "turn_private",
-    jobId: "job_1", toolCallId: "application-submit:task_1", type: "submit_application", status: "consumed",
-    scopeHash: "hash_private", resourceHash: "artifact_private" }
+function submissionApproval(task = submissionTask(), suffix = "private") {
+  return { id: `approval_${suffix}`, userId: task.userId, sessionId: task.sessionId, taskId: task.id, turnId: task.fillTurnId,
+    jobId: task.jobId, toolCallId: `application-submit:${task.id}`, type: "submit_application", status: "consumed",
+    scopeHash: `hash_${suffix}`, resourceHash: `artifact_${suffix}` }
 }
 
 describe("agent session detail API", () => {
@@ -274,8 +275,8 @@ describe("agent session detail API", () => {
   it("returns only the bounded accounting indicator from the same verified snapshot", async () => {
     const task = submissionTask(), row = submissionEvidenceRow(task), approval = submissionApproval()
     mocks.findFirst.mockResolvedValueOnce(session())
-    mocks.applicationTaskFindMany.mockResolvedValueOnce([task]).mockResolvedValueOnce([row]).mockResolvedValueOnce([row])
-    mocks.approvalFindMany.mockResolvedValueOnce([approval]).mockResolvedValueOnce([approval])
+    mocks.applicationTaskFindMany.mockResolvedValueOnce([task]).mockResolvedValueOnce([row])
+    mocks.approvalFindMany.mockResolvedValueOnce([approval])
     mocks.accountingKeys.mockReturnValue({ current: "public-key" })
     mocks.readAccounting.mockResolvedValue(new Set([task.id]))
     const { GET } = await import("./route")
@@ -289,38 +290,85 @@ describe("agent session detail API", () => {
     expect(JSON.stringify(body)).not.toMatch(/turn_private|worker_private|attempt_private|approval_private|execution_private|artifact_private|hash_private/)
   })
 
-  it("keeps independent submission evidence if accounting read or transaction cannot commit", async () => {
+  it("keeps submission evidence unavailable if the transaction cannot obtain a submission read", async () => {
     const task = submissionTask()
     mocks.findFirst.mockResolvedValueOnce(session())
-    mocks.applicationTaskFindMany.mockResolvedValueOnce([task]).mockResolvedValueOnce([submissionEvidenceRow(task)])
-    mocks.approvalFindMany.mockResolvedValueOnce([submissionApproval()])
+    mocks.applicationTaskFindMany.mockResolvedValueOnce([task]).mockRejectedValueOnce(new Error("private error"))
     mocks.accountingKeys.mockReturnValue({ current: "public-key" })
-    mocks.transaction.mockRejectedValueOnce(new Error("private error"))
     const { GET } = await import("./route")
     const body = await (await GET(getRequest() as never, params)).json()
-    expect(body.session.applicationTasks[0]).toMatchObject({ submissionEvidence: { workerReport: "submitted" } })
+    expect(body.session.applicationTasks[0]).toMatchObject({ submissionEvidence: { availability: "unavailable", workerReport: "unknown" } })
     expect(body.session.applicationTasks[0]).not.toHaveProperty("accountingStatus")
     expect(JSON.stringify(body)).not.toContain("private error")
   })
 
-  it("does not show accounting pending when the transaction's submission evidence is no longer valid", async () => {
+  it("does not report submission evidence when the transaction approval is absent", async () => {
     const task = submissionTask(), row = submissionEvidenceRow(task)
     mocks.findFirst.mockResolvedValueOnce(session())
-    mocks.applicationTaskFindMany.mockResolvedValueOnce([task]).mockResolvedValueOnce([row]).mockResolvedValueOnce([{ ...row, events: [] }])
+    mocks.applicationTaskFindMany.mockResolvedValueOnce([task]).mockResolvedValueOnce([row])
+    mocks.approvalFindMany.mockResolvedValueOnce([])
+    mocks.accountingKeys.mockReturnValue({ current: "public-key" })
+    const { GET } = await import("./route")
+    const body = await (await GET(getRequest() as never, params)).json()
+    expect(body.session.applicationTasks[0]).toMatchObject({ submissionEvidence: {
+      availability: "unknown", workerReport: "unknown", localRecord: "unknown",
+    } })
+    expect(body.session.applicationTasks[0]).not.toHaveProperty("accountingStatus")
+    expect(JSON.stringify(body)).not.toContain("private error")
+  })
+
+  it("uses the complete transaction submission evidence when accounting read fails", async () => {
+    const task = submissionTask(), row = submissionEvidenceRow(task)
+    mocks.findFirst.mockResolvedValueOnce(session())
+    mocks.applicationTaskFindMany.mockResolvedValueOnce([task]).mockResolvedValueOnce([row])
     mocks.approvalFindMany.mockResolvedValueOnce([submissionApproval()])
+    mocks.accountingKeys.mockReturnValue({ current: "public-key" })
+    mocks.readAccounting.mockRejectedValueOnce(new Error("private accounting error"))
+    const { GET } = await import("./route")
+    const body = await (await GET(getRequest() as never, params)).json()
+    expect(body.session.applicationTasks[0]).toMatchObject({ submissionEvidence: {
+      availability: "available", workerReport: "submitted", localRecord: "recorded",
+    } })
+    expect(body.session.applicationTasks[0]).not.toHaveProperty("accountingStatus")
+    expect(JSON.stringify(body)).not.toContain("private accounting error")
+  })
+
+  it("keeps an unaffected task's evidence separate from a stale task in the same read", async () => {
+    const task = submissionTask()
+    const otherTask = { ...submissionTask(), id: "task_2", jobId: "job_2", fillTurnId: "turn_2", workerTaskId: "worker_2" }
+    const row = submissionEvidenceRow(task)
+    const otherRow = submissionEvidenceRow(otherTask, "two")
+    mocks.findFirst.mockResolvedValueOnce(session())
+    mocks.applicationTaskFindMany.mockResolvedValueOnce([task, otherTask]).mockResolvedValueOnce([
+      { ...row, updatedAt: new Date("2026-11-12T10:01:00Z") }, otherRow,
+    ])
+    mocks.approvalFindMany.mockResolvedValueOnce([submissionApproval(), submissionApproval(otherTask, "two")])
+    mocks.accountingKeys.mockReturnValue({ current: "public-key" })
+    const { GET } = await import("./route")
+    const body = await (await GET(getRequest() as never, params)).json()
+    expect(body.session.applicationTasks.map((task: { id: string; submissionEvidence: unknown }) => [task.id, task.submissionEvidence])).toEqual([
+      ["task_1", { visible: true, availability: "unknown", workerReport: "unknown", localRecord: "unknown", employerReceipt: "unverified" }],
+      ["task_2", { visible: true, availability: "available", workerReport: "submitted", localRecord: "recorded", employerReceipt: "unverified" }],
+    ])
+  })
+
+  it("does not report submission evidence after transaction event drift", async () => {
+    const task = submissionTask(), row = submissionEvidenceRow(task)
+    mocks.findFirst.mockResolvedValueOnce(session())
+    mocks.applicationTaskFindMany.mockResolvedValueOnce([task]).mockResolvedValueOnce([{ ...row, events: [] }])
     mocks.accountingKeys.mockReturnValue({ current: "public-key" })
     mocks.readAccounting.mockResolvedValue(new Set([task.id]))
     const { GET } = await import("./route")
     const body = await (await GET(getRequest() as never, params)).json()
-    expect(body.session.applicationTasks[0]).toMatchObject({ submissionEvidence: { workerReport: "unknown" } })
+    expect(body.session.applicationTasks[0]).toMatchObject({ submissionEvidence: { availability: "unknown", workerReport: "unknown" } })
     expect(body.session.applicationTasks[0]).not.toHaveProperty("accountingStatus")
   })
 
   it("does not infer accounting pending when signed evidence is unavailable", async () => {
     const task = submissionTask(), row = submissionEvidenceRow(task), approval = submissionApproval()
     mocks.findFirst.mockResolvedValueOnce(session())
-    mocks.applicationTaskFindMany.mockResolvedValueOnce([task]).mockResolvedValueOnce([row]).mockResolvedValueOnce([row])
-    mocks.approvalFindMany.mockResolvedValueOnce([approval]).mockResolvedValueOnce([approval])
+    mocks.applicationTaskFindMany.mockResolvedValueOnce([task]).mockResolvedValueOnce([row])
+    mocks.approvalFindMany.mockResolvedValueOnce([approval])
     mocks.accountingKeys.mockReturnValue({ current: "public-key" })
     const { GET } = await import("./route")
     const body = await (await GET(getRequest() as never, params)).json()
