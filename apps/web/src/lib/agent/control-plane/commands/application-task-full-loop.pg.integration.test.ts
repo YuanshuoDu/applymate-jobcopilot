@@ -6740,14 +6740,19 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         throw error
       })
       const activeFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
-        select: { status: true, executionMode: true, rootTaskId: true, leaseVersion: true, leaseOwnerId: true, leaseExpiresAt: true } })
+        select: { status: true, executionMode: true, rootTaskId: true, leaseVersion: true, leaseOwnerId: true,
+          leaseStartedAt: true, leaseExpiresAt: true, revision: true, input: true } })
       expect(activeFill).toMatchObject({ status: "in_progress", executionMode: "canonical_task_graph", rootTaskId, leaseOwnerId: expect.any(String) })
       expect(activeFill.leaseVersion).toBeGreaterThan(pendingFill.leaseVersion)
       expect(Boolean(activeFill.leaseExpiresAt && activeFill.leaseExpiresAt > new Date())).toBe(true)
       expect(activeFill.leaseOwnerId !== originalLease.ownerId).toBe(true)
-      expect(await testDb.subAgentTask.count({ where: { id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId,
+      const heldRoots = await testDb.subAgentTask.findMany({ where: { id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId,
         parentTaskId: null, role: "orchestrator", taskType: "root", attemptCount: 1, status: "running",
-        leaseOwner: activeFill.leaseOwnerId, leaseExpiresAt: { gt: new Date() } } })).toBe(1)
+        leaseOwner: activeFill.leaseOwnerId, leaseExpiresAt: { gt: new Date() } },
+        take: 2, select: { attemptCount: true, leaseOwner: true, leaseExpiresAt: true } })
+      const heldRoot = heldRoots[0]
+      expect(heldRoots.length === 1 && heldRoot !== undefined && heldRoot.attemptCount === 1 && heldRoot.leaseOwner === activeFill.leaseOwnerId
+        && heldRoot.leaseExpiresAt instanceof Date).toBe(true)
       expect(await captureMultipartWakeDiagnostic(wakeScope, undefined, resumedWorker)).toMatchObject({
         wake: { recorded: true, outbox: "published", errorCode: "none" },
         requeuedByApproval: true, dispatch: "published",
@@ -6784,14 +6789,67 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
 
       await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
-      const [attempt, terminalTask, approvedReceipt] = await Promise.all([
+      const [attempt, terminalTask, approvedReceipt, generationRows, startRows] = await Promise.all([
         testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
         testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } }),
         testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { status: true, consumedAt: true, resourceHash: true } }),
+        testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
+          type: "reviewed_fill_submit_generation_captured", actor: "worker" }, take: 2,
+          select: { id: true, actor: true, body: true, data: true } }),
+        testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
+          type: "submission_execution_started", actor: "worker" }, take: 2,
+          select: { id: true, actor: true, body: true, data: true } }),
       ])
       const { resourceHash, ...decision } = approvedReceipt
       if (resourceHash?.length !== 64 || !/^[a-f0-9]{64}$/.test(resourceHash) || artifactHash !== `sha256:${resourceHash}`) {
         throw new Error("reviewed_multipart_submit_artifact_binding_invalid")
+      }
+      const generationEvent = generationRows.length === 1 ? generationRows[0] : undefined
+      const startEvent = startRows.length === 1 ? startRows[0] : undefined
+      const generation = jsonRecord(generationEvent?.data), start = jsonRecord(startEvent?.data)
+      const currentMaterialSource = jsonRecord(jsonRecord(activeFill.input)?.reviewedApplicationMaterialSource)
+      const generationKeys = ["schemaVersion", "sourceTurnId", "rootTaskId", "turnOwnerId", "turnLeaseVersion", "turnLeaseStartedAt",
+        "turnLeaseExpiresAt", "turnRevision", "rootAttemptCount", "rootLeaseOwnerId", "rootLeaseExpiresAt", "fillerTaskId",
+        "fillerAttemptCount", "userId", "sessionId", "turnId", "fillTurnId", "applicationTaskId", "jobId", "workerTaskId",
+        "approvalId", "constraintHash", "reservationId", "artifactHash", "consumedAt", "executionId", "startEventId"]
+        .sort().join("\0")
+      const startKeys = ["executionId", "workerTaskId", "applicationTaskId", "userId", "jobId", "sessionId", "fillTurnId",
+        "approvalId", "constraintHash"].sort().join("\0")
+      const generationExpiry = typeof generation?.turnLeaseExpiresAt === "string" ? Date.parse(generation.turnLeaseExpiresAt) : NaN
+      const heldTurnExpiry = activeFill.leaseExpiresAt?.getTime() ?? NaN
+      const heldRootExpiry = heldRoot?.leaseExpiresAt?.getTime() ?? NaN
+      const approvalConsumedAt = approvedReceipt.consumedAt instanceof Date ? approvedReceipt.consumedAt.toISOString() : null
+      const activeSubmitGenerationExact = generation !== null && start !== null && generationEvent !== undefined && startEvent !== undefined
+        && generationEvent.actor === "worker"
+        && generationEvent.body === "Active reviewed Fill submit generation captured"
+        && Object.keys(generation).sort().join("\0") === generationKeys
+        && generation.schemaVersion === "agent-harness.v2.active-reviewed-fill-submit-generation.v1"
+        && generation.userId === userId && generation.sessionId === sessionId && generation.turnId === fillTurnId
+        && generation.fillTurnId === fillTurnId && generation.applicationTaskId === applicationTaskId && generation.jobId === jobId
+        && generation.workerTaskId === workerTaskId && generation.approvalId === approvalId && generation.constraintHash === constraintHash
+        && generation.sourceTurnId === currentMaterialSource?.sourceTurnId && typeof currentMaterialSource?.sourceTurnId === "string"
+        && generation.rootTaskId === rootTaskId && generation.rootAttemptCount === heldRoot?.attemptCount
+        && generation.rootLeaseOwnerId === activeFill.leaseOwnerId && generation.turnOwnerId === activeFill.leaseOwnerId
+        && generation.turnLeaseVersion === activeFill.leaseVersion
+        && generation.turnLeaseStartedAt === activeFill.leaseStartedAt?.toISOString()
+        && typeof generation.turnRevision === "number" && Number.isSafeInteger(generation.turnRevision)
+        && generation.turnRevision >= activeFill.revision
+        && generationExpiry >= heldTurnExpiry && generationExpiry >= heldRootExpiry
+        && generation.rootLeaseExpiresAt === generation.turnLeaseExpiresAt
+        && generation.fillerTaskId === fillerTaskId && generation.fillerAttemptCount === fillerAttemptCount
+        && generation.artifactHash === resourceHash && generation.consumedAt === approvalConsumedAt
+        && startEvent?.actor === "worker" && startEvent.body === "Submit execution started"
+        && Object.keys(start).sort().join("\0") === startKeys
+        && start.executionId === generation.executionId && start.workerTaskId === workerTaskId
+        && start.applicationTaskId === applicationTaskId && start.userId === userId && start.jobId === jobId
+        && start.sessionId === sessionId && start.fillTurnId === fillTurnId && start.approvalId === approvalId
+        && start.constraintHash === constraintHash && generation.startEventId === startEvent.id
+        && startEvent.id === `evt_${String(generation.executionId)}`
+        && generationEvent.id === `evt_reviewed_submit_generation_${String(generation.executionId)}`
+      if (nativeBound) {
+        expect(activeSubmitGenerationExact).toBe(true)
+        expect(generation !== null && generation.turnOwnerId !== originalLease.ownerId
+          && Number(generation.turnLeaseVersion) > pendingFill.leaseVersion).toBe(true)
       }
       expect(attempt).toMatchObject({ userId, jobId, receiptId: approvalId, constraintHash, artifactHash: resourceHash })
       expect(decision).toEqual({ status: "consumed", consumedAt: expect.any(Date) })
