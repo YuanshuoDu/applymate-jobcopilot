@@ -9,6 +9,7 @@ export const ACTIVE_REVIEWED_FILL_DISPATCH_LINK_TOPIC = "agent.reviewed-fill.act
 export const ACTIVE_REVIEWED_FILL_DISPATCH_LINK_SCHEMA = "agent-harness.v2.active-reviewed-fill-dispatch-link.v1"
 const RECLAIM_TOPIC = "agent.reviewed-fill.active-reclaim.v1"
 const RECLAIM_SCHEMA = "agent-harness.v2.active-reviewed-fill-reclaim.v1"
+const RECOVERY_OWNER_PREFIX = "active-reviewed-fill-recovery:"
 const MAX_INT = 2_147_483_647
 type Client = Pick<PoolClient, "query">
 type Row = Record<string, unknown>
@@ -93,7 +94,12 @@ export function activeReviewedFillDispatchLinkKey(reclaimOutboxId: string): stri
 
 /** Stable only for this immutable reclaim; it carries no claim authority by itself. */
 export function activeReviewedFillRecoveryOwner(reclaimOutboxId: string): string {
-  return "active-reviewed-fill-recovery:" + reclaimOutboxId
+  return RECOVERY_OWNER_PREFIX + reclaimOutboxId
+}
+
+/** A routing hint only; the transaction must still prove the exact reclaim and dispatch. */
+export function isActiveReviewedFillRecoveryOwner(ownerId: string): boolean {
+  return ownerId.startsWith(RECOVERY_OWNER_PREFIX)
 }
 
 /** Reads the closed companion after the caller has acquired source, Session, and Turn locks. */

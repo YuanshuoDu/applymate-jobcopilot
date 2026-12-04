@@ -1,0 +1,17 @@
+import type { Pool } from "pg"
+import type { LeasePool, TurnJobPayload } from "./lease.js"
+
+type Result = { status: "completed" } | { status: "skipped"; reasonCode: string }
+
+/** A reserved owner is only a routing hint; the transactional consumer proves authority. */
+export async function routeActiveReviewedFillQueueJob(input: Readonly<{
+  pool: LeasePool; terminalPool?: Pool; payload: TurnJobPayload; jobId: string | undefined; now: () => Date; leaseMs: number
+}>): Promise<Result | undefined> {
+  const { isActiveReviewedFillRecoveryOwner } = await import("./active-reviewed-fill-dispatch-link.js")
+  if (!isActiveReviewedFillRecoveryOwner(input.payload.ownerId)) return undefined
+  if (!input.terminalPool || input.terminalPool !== input.pool) return { status: "skipped", reasonCode: "active_reviewed_fill_unavailable" }
+  const { consumeActiveReviewedFillTerminal } = await import("./active-reviewed-fill-terminal-consumer.js")
+  const completed = await consumeActiveReviewedFillTerminal({ pool: input.terminalPool, payload: input.payload,
+    jobId: input.jobId, now: input.now(), leaseMs: input.leaseMs })
+  return completed ? { status: "completed" } : { status: "skipped", reasonCode: "active_reviewed_fill_unavailable" }
+}
