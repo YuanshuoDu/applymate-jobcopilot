@@ -61,7 +61,7 @@ async function readClosedAccounting(client: PoolClient, lease: TurnLease, rootTa
     && step.errorCode === null && safeCount(step.inputTokens) && safeCount(step.outputTokens)
     && typeof step.estimatedCostUsd === "string" && /^\d+(?:\.\d+)?$/.test(step.estimatedCostUsd)
     && /^\d{1,19}$/.test(String(step.inputThroughSequence))
-    && ["completed", "failed", "interrupted", "waiting_for_tool", "waiting_for_approval", "waiting_for_user"].includes(String(step.status)))) return null
+    && ["completed", "waiting_for_tool", "waiting_for_approval", "waiting_for_user"].includes(String(step.status)))) return null
   const items = await client.query<Row>(`SELECT "id","stepId","taskId","type","status","revision","content" FROM "agent_items"
     WHERE "sessionId"=$1 AND "turnId"=$2 AND ("taskId" IS NULL OR "taskId"=$3) AND "type" IN ('tool_call','tool_result')
     ORDER BY "createdAt","id"`, [sessionId, turnId, rootTaskId])
@@ -123,6 +123,7 @@ export async function assertActiveReviewedFillTerminalAdmission<T>(
       AND root."leaseOwner"=$5 AND root."leaseExpiresAt"=$8 AND root."leaseExpiresAt">clock_timestamp()
       AND root."interruptRequestedAt" IS NULL AND root."completedAt" IS NULL AND root."closedAt" IS NULL
       AND root."nextAttemptAt" IS NULL AND root."failureReason" IS NULL
+      AND (root."absoluteDeadlineAt" IS NULL OR root."absoluteDeadlineAt">clock_timestamp())
       AND current_setting('app.user_id',true)=$2 AND pg_current_xact_id_if_assigned()::text=$9
       AND NOT EXISTS (SELECT 1 FROM "agent_events" stopped WHERE stopped."sessionId"=$1 AND stopped."turnId"=$3
         AND stopped."type" IN ('turn.interrupt.requested','turn.interrupted'))
@@ -130,6 +131,8 @@ export async function assertActiveReviewedFillTerminalAdmission<T>(
       AND NOT EXISTS (SELECT 1 FROM "agent_inputs" pending WHERE pending."sessionId"=$1 AND pending."userId"=$2
         AND pending."status" IN ('accepted','queued') AND pending."consumedByStepId" IS NULL AND pending."consumedAt" IS NULL
         AND pending."cancelledAt" IS NULL AND (pending."targetTurnId"=$3 OR pending."delivery"='follow_up'))
+      AND NOT EXISTS (SELECT 1 FROM "agent_wait_conditions" waiting WHERE waiting."userId"=$2 AND waiting."sessionId"=$1
+        AND waiting."consumedAt" IS NULL)
       AND NOT EXISTS (SELECT 1 FROM "sub_agent_tasks" child WHERE child."sessionId"=$1 AND child."turnId"=$3
         AND child."rootTaskId"=$4 AND child."id"<>$4 AND child."status" NOT IN ('completed','failed','interrupted','cancelled'))
       AND NOT EXISTS (SELECT 1 FROM "agent_items" other WHERE other."sessionId"=$1 AND other."turnId"=$3

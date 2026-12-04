@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { PoolClient } from "pg"
 import type { RootTaskHistoryChronologyLock } from "../context/root-task-history-chronology-witness.js"
-import { executionOwnerFence } from "../execution-owner.js"
+import { executionOwnerFence, type TurnExecutionOwnerFence } from "../execution-owner.js"
 import { createSettledApprovedFillTerminalAdmission } from "./settled-approved-fill-terminal-admission.js"
 import { assertActiveReviewedFillTerminalAdmission, bindActiveReviewedFillTerminalAdmission,
   hasActiveReviewedFillTerminalAdmission } from "./active-reviewed-fill-terminal-admission.js"
@@ -30,8 +30,9 @@ const capability = Object.freeze({})
 const trustedApprovals = Object.freeze({ inspectSubmissionInTransaction: vi.fn() })
 const descriptorApprovals = Object.freeze({ inspectSubmissionInTransaction: vi.fn() })
 const lock = { userId: lease.userId, xid8: "123" } as unknown as RootTaskHistoryChronologyLock
-const owner = executionOwnerFence({ kind: "turn", taskId: "root-1", lease })
-if (owner.kind !== "turn") throw new Error("expected turn")
+const candidateOwner = executionOwnerFence({ kind: "turn", taskId: "root-1", lease })
+if (candidateOwner.kind !== "turn") throw new Error("expected turn")
+const owner: TurnExecutionOwnerFence = candidateOwner
 const step = { id: "old-step", taskId: "root-1", ordinal: 0, attempt: 1, status: "completed", finishReason: "stop",
   errorCode: null as string | null, inputThroughSequence: "4", consumedInputIds: [], inputTokens: 7, outputTokens: 3,
   estimatedCostUsd: "0.125", completedAt: new Date("2026-12-01T09:59:00Z") as Date | null }
@@ -41,11 +42,11 @@ function descriptor() {
     stepCount: 1, toolCallCount: 0, usage: { inputTokens: 7, outputTokens: 3, estimatedCostUsd: 0.125 } })
 }
 function fixture() {
-  const state = { allowed: true, pendingInput: false, pendingChild: false, pendingOtherWait: false, originalWaitOpen: false,
+  const state = { allowed: true, deadlineExpired: false, pendingInput: false, pendingChild: false, pendingOtherWait: false, originalWaitOpen: false, unconsumedWait: false,
     steps: [step], items: [] as object[], events: [] as object[], maxOrdinal: 0 }
   const query = vi.fn(async (sql: string, _values?: readonly unknown[]) => {
-    if (sql.includes('SELECT root."id" FROM "agent_sessions"')) return { rows: state.allowed && !state.pendingInput
-      && !state.pendingChild && !state.pendingOtherWait && !state.originalWaitOpen ? [{ id: "root-1" }] : [] }
+    if (sql.includes('SELECT root."id" FROM "agent_sessions"')) return { rows: state.allowed && !state.deadlineExpired && !state.pendingInput
+      && !state.pendingChild && !state.pendingOtherWait && !state.originalWaitOpen && !state.unconsumedWait ? [{ id: "root-1" }] : [] }
     if (sql.includes('SELECT "id","taskId","ordinal"')) return { rows: state.steps }
     if (sql.includes('SELECT "id","stepId","taskId"')) return { rows: state.items }
     if (sql.includes('SELECT event."id",event."type"')) return { rows: state.events }
@@ -85,6 +86,9 @@ describe("active reviewed Fill terminal admission", () => {
     expect(sql).toContain('FROM "agent_inputs" pending')
     expect(sql).toContain("pending.\"delivery\"='follow_up'")
     expect(sql).toContain('pending."consumedByStepId" IS NULL')
+    expect(sql).toContain('waiting."userId"=$2 AND waiting."sessionId"=$1')
+    expect(sql).toContain('waiting."consumedAt" IS NULL')
+    expect(sql).toContain('root."absoluteDeadlineAt">clock_timestamp()')
     expect(sql).toContain('child."rootTaskId"=$4 AND child."id"<>$4')
     expect(sql).toContain("child.\"status\" NOT IN ('completed','failed','interrupted','cancelled')")
     expect(sql).toContain('other."sessionId"=$1 AND other."turnId"=$3')
@@ -96,6 +100,10 @@ describe("active reviewed Fill terminal admission", () => {
     const f = fixture(), value = descriptor()
     f.state.steps = [{ ...step, status: "failed", errorCode: "turn_execution_failed" }]
     await bindActiveReviewedFillTerminalAdmission(value, capability, f.client, lock)
+    await expect(assertAdmission(f.client, owner, value, lock)).rejects.toThrow()
+    f.state.steps = [{ ...step, status: "failed", errorCode: null }]
+    await expect(assertAdmission(f.client, owner, value, lock)).rejects.toThrow()
+    f.state.steps = [{ ...step, status: "interrupted", errorCode: null }]
     await expect(assertAdmission(f.client, owner, value, lock)).rejects.toThrow()
   })
   it("rejects forged, foreign, repeated and revoked capabilities without parked fallback", async () => {
@@ -146,6 +154,9 @@ describe("active reviewed Fill terminal admission", () => {
     f.state.allowed = false
     await expect(assertAdmission(f.client, owner, value, lock)).rejects.toThrow()
     f.state.allowed = true
+    f.state.deadlineExpired = true
+    await expect(assertAdmission(f.client, owner, value, lock)).rejects.toThrow()
+    f.state.deadlineExpired = false
     f.state.steps = [{ ...step, status: "streaming", completedAt: null }]
     await expect(assertAdmission(f.client, owner, value, lock)).rejects.toThrow()
     f.state.steps = [{ ...step, inputTokens: 8 }]
@@ -183,6 +194,10 @@ describe("active reviewed Fill terminal admission", () => {
     await expect(assertAdmission(f.client, owner, value, lock, mint)).rejects.toThrow()
     expect(mint).not.toHaveBeenCalled()
     f.state.originalWaitOpen = false
+    f.state.unconsumedWait = true
+    await expect(assertAdmission(f.client, owner, value, lock, mint)).rejects.toThrow()
+    expect(mint).not.toHaveBeenCalled()
+    f.state.unconsumedWait = false
     await expect(assertAdmission(f.client, owner, value, lock, mint)).resolves.toBeUndefined()
     expect(mint).toHaveBeenCalledTimes(1)
   })
