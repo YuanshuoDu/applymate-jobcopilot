@@ -1,29 +1,24 @@
-import { Buffer } from "node:buffer"
-import { createHash } from "node:crypto"
 import type pg from "pg"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
-import { parseRootTaskHistoryChronologyXid8 } from "./root-task-history-chronology-witness.js"
-import type { ScheduledAutomationCriteria } from "../subagents/scheduled-automation-snapshot.js"
+import { parseRootTaskHistoryChronologyXid8, type RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import {
-  compareRootTaskHistoryEligibleCursors, isRootTaskHistoryEligibleCursor, isRootTaskHistoryEligibleSourceGeneration,
+  readRootTaskHistoryEligibleCoverageCertificate, type RootTaskHistoryEligibleCoverageCertificate as Certificate,
+} from "./root-task-history-eligible-coverage-certificate.js"
+import {
+  ROOT_TASK_HISTORY_ELIGIBLE_PAGE_SIZE, safeError, snapshotCertifiedWindowFacts, text, validateInput,
+  type RootTaskHistoryEligibleInput, type RootTaskHistoryEligibleCertifiedWindowInput,
+} from "./root-task-history-eligible-window-scope.js"
+import {
+  compareRootTaskHistoryEligibleCursors, isRootTaskHistoryEligibleSourceGeneration,
   rootTaskHistoryEligibleCursorOf, type RootTaskHistoryEligibleCandidate, type RootTaskHistoryEligibleCursor,
-  type RootTaskHistoryEligibleSourceGeneration,
 } from "./root-task-history-eligible-directory-generation.js"
 export type { RootTaskHistoryEligibleCandidate, RootTaskHistoryEligibleCursor } from "./root-task-history-eligible-directory-generation.js"
+export { ROOT_TASK_HISTORY_ELIGIBLE_PAGE_SIZE, rootTaskHistoryEligibleScopeKey } from "./root-task-history-eligible-window-scope.js"
+export type { RootTaskHistoryEligibleScope, RootTaskHistoryEligibleInput, RootTaskHistoryEligibleCertifiedWindowInput } from "./root-task-history-eligible-window-scope.js"
+
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
-const MAX_IDENTIFIER_BYTES = 256
-export const ROOT_TASK_HISTORY_ELIGIBLE_PAGE_SIZE = 64
 export const ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET = 128
-export type RootTaskHistoryEligibleScope = Readonly<{
-  semanticsVersion: number; objectiveDigest: string; canonicalOrigin: string
-  scheduledCriteria: ScheduledAutomationCriteria | null
-}>
-export type RootTaskHistoryEligibleInput = RootTaskHistoryEligibleScope & Readonly<{
-  userId: string; sourceGeneration: RootTaskHistoryEligibleSourceGeneration
-  currentSessionId: string; currentStartXid8: string; scopeKey: string
-  afterCursor?: RootTaskHistoryEligibleCursor
-}>
 export type RootTaskHistoryEligibleWork = Readonly<{
   candidateSeekCount: number; runContainmentSeekCount: number; skippedCurrentSessionRuns: number
 }>
@@ -31,62 +26,6 @@ export type RootTaskHistoryEligiblePage = Readonly<{
   rows: readonly RootTaskHistoryEligibleCandidate[]; rawRowCount: number
   cursor: RootTaskHistoryEligibleCursor | null; work: RootTaskHistoryEligibleWork
 }>
-const SCOPE_SCHEMA = "agent-harness.v2.root-task-history-eligible-ordinary-scope.v1"
-function safeError(): Error { return new Error("root_task_history_eligible_window_invalid") }
-function text(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && value.trim() === value
-    && !value.includes("\0") && Buffer.byteLength(value, "utf8") <= MAX_IDENTIFIER_BYTES
-}
-function scopeKeyShape(value: unknown): value is string { return typeof value === "string" && /^[0-9a-f]{64}$/.test(value) }
-function validOrigin(value: string): boolean {
-  try {
-    const parsed: unknown = JSON.parse(value)
-    if (!Array.isArray(parsed) || JSON.stringify(parsed) !== value) return false
-    return typeof parsed[0] === "string" && !!parsed[0].trim()
-      && (parsed.length === 2 && parsed[1] === "none"
-        || parsed.length === 3 && parsed[1] === "interactive_discovery_shortlist" && parsed[2] === 1)
-  } catch { return false }
-}
-function normalizedList(value: unknown, minimum: number): readonly string[] {
-  if (!Array.isArray(value) || value.length < minimum || value.length > 8) throw safeError()
-  const entries: readonly unknown[] = value
-  try {
-    const keys = Reflect.ownKeys(entries)
-    if (keys.length !== entries.length + 1 || keys.some(key => key !== "length"
-      && (typeof key !== "string" || !/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= entries.length))) throw safeError()
-  } catch { throw safeError() }
-  const normalized: string[] = []
-  for (const item of entries) {
-    if (typeof item !== "string" || !item.trim() || item.includes("\0") || item.length > 160) throw safeError()
-    normalized.push(item.trim())
-  }
-  return normalized
-}
-function normalizedCriteria(value: ScheduledAutomationCriteria | null): readonly unknown[] | null {
-  if (value === null) return null
-  try {
-    if (!value || !Number.isInteger(value.minScore) || value.minScore < 0 || value.minScore > 100) throw safeError()
-    return [normalizedList(value.targetRoles, 1), normalizedList(value.targetLocations, 0), value.minScore]
-  } catch { throw safeError() }
-}
-/** Hashes the ordinary complete Objective digest, origin and normalized role/location/minScore criteria. */
-export function rootTaskHistoryEligibleScopeKey(scope: RootTaskHistoryEligibleScope): string {
-  if (scope.semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
-    || !scopeKeyShape(scope.objectiveDigest) || !text(scope.canonicalOrigin) || !validOrigin(scope.canonicalOrigin)) throw safeError()
-  const criteria = normalizedCriteria(scope.scheduledCriteria)
-  return createHash("sha256").update(JSON.stringify([SCOPE_SCHEMA, scope.semanticsVersion,
-    scope.objectiveDigest, scope.canonicalOrigin, criteria])).digest("hex")
-}
-function validateInput(input: RootTaskHistoryEligibleInput, limit: number): bigint {
-  const start = parseRootTaskHistoryChronologyXid8(input.currentStartXid8)
-  if (!text(input.userId) || !isRootTaskHistoryEligibleSourceGeneration(input.sourceGeneration)
-    || !text(input.currentSessionId) || !scopeKeyShape(input.scopeKey) || !start
-    || input.semanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION
-    || rootTaskHistoryEligibleScopeKey(input) !== input.scopeKey
-    || !isRootTaskHistoryEligibleCursor(input.afterCursor, start, input.sourceGeneration)
-    || !Number.isInteger(limit) || limit < 1 || limit > ROOT_TASK_HISTORY_ELIGIBLE_PAGE_SIZE) throw safeError()
-  return start
-}
 
 export type RootTaskHistoryEligibleSqlKind = "first" | "after" | "run"
 export function rootTaskHistoryEligibleSql(kind: RootTaskHistoryEligibleSqlKind): string {
@@ -174,7 +113,7 @@ async function nextCandidate(client: Queryable, input: RootTaskHistoryEligibleIn
 }
 
 async function containingRun(client: Queryable, input: RootTaskHistoryEligibleInput,
-  candidate: RootTaskHistoryEligibleCandidate): Promise<Readonly<{ oldest: RootTaskHistoryEligibleCursor; newest: RootTaskHistoryEligibleCursor }>> {
+  candidate: RootTaskHistoryEligibleCandidate, coverage?: Certificate): Promise<Readonly<{ oldest: RootTaskHistoryEligibleCursor; newest: RootTaskHistoryEligibleCursor }>> {
   const tuple = rootTaskHistoryEligibleCursorOf(candidate)
   const result = await client.query<Row>(runSql(), [input.userId, input.semanticsVersion, input.sourceGeneration,
     input.scopeKey, candidate.sessionId,
@@ -191,18 +130,19 @@ async function containingRun(client: Queryable, input: RootTaskHistoryEligibleIn
       && row[`${side}CandidateSessionId`] === input.currentSessionId
       && compareRootTaskHistoryEligibleCursors(stored, bound) === 0
   }
+  const covered = row.isCertified === false && coverage?.userId === input.userId
+    && coverage.semanticsVersion === input.semanticsVersion && coverage.sourceGeneration === input.sourceGeneration
   if (row.userId !== input.userId || row.semanticsVersion !== input.semanticsVersion
     || row.sourceGeneration !== input.sourceGeneration || row.scopeKey !== input.scopeKey
-    || row.sessionId !== input.currentSessionId || row.isCertified !== true || !oldest || !newest
+    || row.sessionId !== input.currentSessionId || (row.isCertified !== true && !covered) || !oldest || !newest
     || !endpointMatches("oldest", oldest) || !endpointMatches("newest", newest)
     || compareRootTaskHistoryEligibleCursors(oldest, tuple) > 0
     || compareRootTaskHistoryEligibleCursors(tuple, newest) > 0) throw safeError()
   return { oldest, newest }
 }
 
-/** Reads one exact page. The caller owns a consistent transaction; this helper is intentionally not routed. */
-export async function readRootTaskHistoryEligiblePage(client: Queryable, input: RootTaskHistoryEligibleInput,
-  limit = ROOT_TASK_HISTORY_ELIGIBLE_PAGE_SIZE): Promise<RootTaskHistoryEligiblePage> {
+async function readPage(client: Queryable, input: RootTaskHistoryEligibleInput, limit: number,
+  coverage?: Certificate): Promise<RootTaskHistoryEligiblePage> {
   const start = validateInput(input, limit), rows: RootTaskHistoryEligibleCandidate[] = []
   let cursor = input.afterCursor, candidateSeekCount = 0, runContainmentSeekCount = 0, skippedCurrentSessionRuns = 0
   while (rows.length < limit) {
@@ -213,7 +153,7 @@ export async function readRootTaskHistoryEligiblePage(client: Queryable, input: 
     const tuple = rootTaskHistoryEligibleCursorOf(candidate)
     if (candidate.sessionId === input.currentSessionId) {
       if (runContainmentSeekCount >= limit + 1) throw safeError()
-      const run = await containingRun(client, input, candidate)
+      const run = await containingRun(client, input, candidate, coverage)
       runContainmentSeekCount++
       if (compareRootTaskHistoryEligibleCursors(run.oldest, tuple) > 0
         || (cursor && compareRootTaskHistoryEligibleCursors(run.oldest, cursor) >= 0)) throw safeError()
@@ -229,15 +169,13 @@ export async function readRootTaskHistoryEligiblePage(client: Queryable, input: 
     work: { candidateSeekCount, runContainmentSeekCount, skippedCurrentSessionRuns } }
 }
 
-/** Reads at most the canonical two-page raw lane; accepted/graph caps remain downstream. */
-export async function readRootTaskHistoryEligibleWindow(client: Queryable,
-  input: RootTaskHistoryEligibleInput): Promise<RootTaskHistoryEligiblePage> {
+async function readWindow(client: Queryable, input: RootTaskHistoryEligibleInput, coverage?: Certificate): Promise<RootTaskHistoryEligiblePage> {
   validateInput(input, 1)
   const rows: RootTaskHistoryEligibleCandidate[] = []
   let cursor = input.afterCursor, candidateSeekCount = 0, runContainmentSeekCount = 0, skippedCurrentSessionRuns = 0, exhausted = false
   while (rows.length < ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET) {
     const limit = Math.min(ROOT_TASK_HISTORY_ELIGIBLE_PAGE_SIZE, ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET - rows.length)
-    const page = await readRootTaskHistoryEligiblePage(client, { ...input, ...(cursor ? { afterCursor: cursor } : {}) }, limit)
+    const page = await readPage(client, { ...input, ...(cursor ? { afterCursor: cursor } : {}) }, limit, coverage)
     rows.push(...page.rows)
     candidateSeekCount += page.work.candidateSeekCount
     runContainmentSeekCount += page.work.runContainmentSeekCount
@@ -247,4 +185,61 @@ export async function readRootTaskHistoryEligibleWindow(client: Queryable,
   }
   return { rows, rawRowCount: rows.length, cursor: exhausted ? null : rows.length ? rootTaskHistoryEligibleCursorOf(rows[rows.length - 1]!) : null,
     work: { candidateSeekCount, runContainmentSeekCount, skippedCurrentSessionRuns } }
+}
+
+/** Reads one exact legacy page in the caller's consistent transaction. */
+export async function readRootTaskHistoryEligiblePage(client: Queryable, input: RootTaskHistoryEligibleInput,
+  limit = ROOT_TASK_HISTORY_ELIGIBLE_PAGE_SIZE): Promise<RootTaskHistoryEligiblePage> {
+  return readPage(client, input, limit)
+}
+
+/** Reads at most the canonical two-page raw lane; accepted/graph caps remain downstream. */
+export async function readRootTaskHistoryEligibleWindow(client: Queryable,
+  input: RootTaskHistoryEligibleInput): Promise<RootTaskHistoryEligiblePage> {
+  return readWindow(client, input)
+}
+
+const UNAVAILABLE = Object.freeze({ status: "unavailable" as const })
+const CERTIFIED_WINDOW_SAVEPOINT = "root_task_history_eligible_certified_window"
+const activeCertifiedReads = new WeakSet<Queryable>()
+type CertifiedWindow = typeof UNAVAILABLE | Readonly<{
+  status: "exact"; certificate: Certificate; window: RootTaskHistoryEligiblePage
+}>
+
+function sameProof(left: Certificate, right: Certificate): boolean {
+  return left.userId === right.userId && left.semanticsVersion === right.semanticsVersion
+    && left.sourceGeneration === right.sourceGeneration && left.producerRevision === right.producerRevision
+    && left.verifierRevision === right.verifierRevision
+}
+
+/** Dormant owner-bound candidate window. The caller must retain its admitted chronology transaction. */
+export async function readRootTaskHistoryEligibleCertifiedWindow(client: Queryable,
+  input: RootTaskHistoryEligibleCertifiedWindowInput, lock: RootTaskHistoryChronologyLock): Promise<CertifiedWindow> {
+  if (activeCertifiedReads.has(client)) return UNAVAILABLE
+  let opened = false
+  try {
+    activeCertifiedReads.add(client)
+    const facts = snapshotCertifiedWindowFacts(input)
+    const scope = { userId: facts.userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }
+    const before = await readRootTaskHistoryEligibleCoverageCertificate(client, scope, lock)
+    if (before.status !== "exact") return UNAVAILABLE
+    const { certificate } = before
+    const saved = await client.query(`SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)
+    opened = true
+    if (saved.command !== "SAVEPOINT") throw safeError()
+    const window = await readWindow(client, { ...facts, semanticsVersion: certificate.semanticsVersion,
+      sourceGeneration: certificate.sourceGeneration }, certificate)
+    const after = await readRootTaskHistoryEligibleCoverageCertificate(client, scope, lock)
+    if ((await client.query(`RELEASE SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)).command !== "RELEASE") throw safeError()
+    return after.status === "exact" && sameProof(certificate, after.certificate)
+      ? { status: "exact", certificate, window } : UNAVAILABLE
+  } catch {
+    if (opened) {
+      try {
+        await client.query(`ROLLBACK TO SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)
+        await client.query(`RELEASE SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)
+      } catch { /* The owning transaction controls recovery after a failed read. */ }
+    }
+    return UNAVAILABLE
+  } finally { activeCertifiedReads.delete(client) }
 }
