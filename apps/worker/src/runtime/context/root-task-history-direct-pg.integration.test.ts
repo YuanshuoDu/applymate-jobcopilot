@@ -1677,22 +1677,26 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
   })
 
   it("finds exact same-session objectives behind more than 64 newer unrelated indexed outcomes", async () => {
-    for (const source of sameSessionUnrelated) await insertSource(source)
-    await projectSources(sameSessionUnrelated)
-    await withObjectiveHistoryIndexReady(async () => {
-      const graphLoads: string[] = []
-      const observed = observeQueries(pool!, async (sql, values) => {
-        if (sql.includes('FROM "agent_items" AS item')) graphLoads.push(String(values?.[2]))
-      })
-      const input: DirectRootTaskHistoryLoadInput = { lease, rootTaskId: currentRootTaskId,
-        rootAttemptCount: 2, stepId: currentStepId, now: new Date(), objectiveHistoryIndexEnabled: true }
-      const history = await createPgDirectRootTaskHistoryStore(observed).load(input)
+    try {
+      for (const source of sameSessionUnrelated) await insertSource(source)
+      await projectSources(sameSessionUnrelated)
+      await withObjectiveHistoryIndexReady(async () => {
+        const graphLoads: string[] = []
+        const observed = observeQueries(pool!, async (sql, values) => {
+          if (sql.includes('FROM "agent_items" AS item')) graphLoads.push(String(values?.[2]))
+        })
+        const input: DirectRootTaskHistoryLoadInput = { lease, rootTaskId: currentRootTaskId,
+          rootAttemptCount: 2, stepId: currentStepId, now: new Date(), objectiveHistoryIndexEnabled: true }
+        const history = await createPgDirectRootTaskHistoryStore(observed).load(input)
 
-      expect(history.map(item => item.sourceTurnId)).toEqual([matching[1]!.turnId, matching[0]!.turnId])
-      expect(graphLoads).toEqual([matching[1]!.turnId, matching[0]!.turnId])
-      const fillerTurnIds = new Set(sameSessionUnrelated.map(source => source.turnId))
-      expect(graphLoads.filter(turnId => fillerTurnIds.has(turnId))).toEqual([])
-    })
+        expect(history.map(item => item.sourceTurnId)).toEqual([matching[1]!.turnId, matching[0]!.turnId])
+        expect(graphLoads).toEqual([matching[1]!.turnId, matching[0]!.turnId])
+        const fillerTurnIds = new Set(sameSessionUnrelated.map(source => source.turnId))
+        expect(graphLoads.filter(turnId => fillerTurnIds.has(turnId))).toEqual([])
+      })
+    } finally {
+      await deleteSourceFixtures(sameSessionUnrelated)
+    }
   })
 
   rootHistoryCase("typed_contracts", async scope => {
