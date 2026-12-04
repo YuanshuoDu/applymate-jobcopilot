@@ -318,6 +318,24 @@ const PARKED_SETTLED_WORKER_MARKERS = new Set([
   "PARKED_SETTLED_FILL_READY", "PARKED_SETTLED_APPLY_ARMED", "REVIEWED_MULTIPART_CAPTURE bound",
   "REVIEWED_MULTIPART_START_ACKNOWLEDGED", "REVIEWED_MULTIPART_RECEIPT_OBSERVING", "REVIEWED_MULTIPART_RECEIPT_VERIFIED",
 ])
+const PARKED_SETTLED_RESUME_STAGE_PREFIX = "PARKED_SETTLED_RESUME_STAGE "
+const PARKED_SETTLED_RESUME_STAGES = new Set(["nomination", "receipt_read", "scope", "receipt_state", "approval_wait",
+  "accounting", "dependency", "claim", "terminal_proof", "terminal_write", "ack", "commit"])
+const PARKED_SETTLED_RESUME_DISPOSITIONS = new Set(["entered", "advanced", "unavailable", "replay", "exception"])
+const PARKED_SETTLED_RESUME_STAGE_LIMIT = PARKED_SETTLED_RESUME_STAGES.size * PARKED_SETTLED_RESUME_DISPOSITIONS.size
+function parseParkedSettledResumeStage(line: unknown): { stage: string; disposition: string } | null {
+  if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_RESUME_STAGE_PREFIX)) return null
+  const parts = line.slice(PARKED_SETTLED_RESUME_STAGE_PREFIX.length).split(" ")
+  if (parts.length !== 2 || !PARKED_SETTLED_RESUME_STAGES.has(parts[0]!) || !PARKED_SETTLED_RESUME_DISPOSITIONS.has(parts[1]!)) return null
+  return { stage: parts[0]!, disposition: parts[1]! }
+}
+function projectParkedSettledResumeStages(lines: readonly string[] | undefined) {
+  const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_RESUME_STAGE_PREFIX))
+  if (!markers.length) return { state: "not_observed", stages: [] }
+  if (markers.length > PARKED_SETTLED_RESUME_STAGE_LIMIT || new Set(markers).size !== markers.length) return { state: "ambiguous", stages: [] }
+  const stages = markers.map(parseParkedSettledResumeStage)
+  return stages.some(stage => stage === null) ? { state: "invalid", stages: [] } : { state: "exact", stages }
+}
 const PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX = "REVIEWED_MULTIPART_TRANSPORT_SELECTION "
 const PARKED_SETTLED_TRANSPORT_SELECTIONS = new Set(["selected", "gate_not_holding", "scope_mismatch", "destination_mismatch"])
 const PARKED_SETTLED_TRANSPORT_READY = "REVIEWED_MULTIPART_TRANSPORT_READY"
@@ -343,6 +361,9 @@ function parseParkedSettledApplyWorkerPhase(line: unknown): string | null {
   return PARKED_SETTLED_APPLY_WORKER_PHASES.has(phase) ? phase : null
 }
 function sanitizeParkedSettledApplyWorkerLine(line: string): string {
+  if (line.startsWith(PARKED_SETTLED_RESUME_STAGE_PREFIX) && !parseParkedSettledResumeStage(line)) {
+    return `${PARKED_SETTLED_RESUME_STAGE_PREFIX}invalid`
+  }
   if (line.startsWith(PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX)
     && !PARKED_SETTLED_TRANSPORT_SELECTIONS.has(line.slice(PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX.length))) {
     return `${PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX}invalid`
@@ -369,6 +390,7 @@ function sanitizeParkedSettledApplyWorkerLine(line: string): string {
 }
 function isParkedSettledWorkerMarker(line: string): boolean {
   return PARKED_SETTLED_WORKER_MARKERS.has(line)
+    || parseParkedSettledResumeStage(line) !== null || line === `${PARKED_SETTLED_RESUME_STAGE_PREFIX}invalid`
     || line.startsWith(PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX)
       && (PARKED_SETTLED_TRANSPORT_SELECTIONS.has(line.slice(PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX.length))
         || line === `${PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX}invalid`)
@@ -519,14 +541,18 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       pending += String(chunk)
       const parts = pending.split("\n")
       pending = parts.pop() ?? ""
-      const lines = parts.map(line => line.trim())
+      const lines = parts.map(line => mode === "parked-settled-fill-worker" && line.includes(PARKED_SETTLED_RESUME_STAGE_PREFIX) ? line : line.trim())
         .map(line => mode === "parked-settled-fill-worker" ? sanitizeParkedSettledApplyWorkerLine(line) : line)
         .filter(line => mode === "workbench-submit-recovery-publisher"
         ? line === WORKBENCH_SUBMIT_RECOVERY_READY || line === WORKBENCH_SUBMIT_RECOVERY_SCAN || line === WORKBENCH_SUBMIT_RECOVERY_SCAN_EMPTY
         : mode === "parked-settled-fill-worker" ? isParkedSettledWorkerMarker(line)
           || line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX)
           || parseParkedSettledWakeDiagnostic(line) !== null : Boolean(line))
-      target.push(...lines)
+      for (const line of lines) {
+        if (mode === "parked-settled-fill-worker" && line.startsWith(PARKED_SETTLED_RESUME_STAGE_PREFIX)
+          && target.filter(item => item.startsWith(PARKED_SETTLED_RESUME_STAGE_PREFIX)).length > PARKED_SETTLED_RESUME_STAGE_LIMIT) continue
+        target.push(line)
+      }
       if (target === child.lines) {
         for (const line of lines) captureMultipartRuntimeObservationLine(child.runtimeObservationLines, line)
       }
@@ -2284,6 +2310,25 @@ describe("Parked settled final acknowledgement timeout diagnostic", () => {
     approvalId: "private-approval", constraintHash: "private-constraint-hash", artifactHash: "private-artifact-hash",
     rootTaskId: "private-root", dispatchId: "private-dispatch" }
   const available = <T>(value: T): ParkedSettledSyntheticReadResult<T> => ({ available: true, value })
+
+  it("reports only closed bounded resume stages and rejects injected or duplicate markers", () => {
+    const marker = `${PARKED_SETTLED_RESUME_STAGE_PREFIX}approval_wait unavailable`
+    expect(parseParkedSettledResumeStage(marker)).toEqual({ stage: "approval_wait", disposition: "unavailable" })
+    expect(parseParkedSettledResumeStage(`${PARKED_SETTLED_RESUME_STAGE_PREFIX}claim exception`))
+      .toEqual({ stage: "claim", disposition: "exception" })
+    expect(isParkedSettledWorkerMarker(marker)).toBe(true)
+    expect(projectParkedSettledResumeStages([marker])).toEqual({ state: "exact",
+      stages: [{ stage: "approval_wait", disposition: "unavailable" }] })
+    expect(projectParkedSettledResumeStages([])).toEqual({ state: "not_observed", stages: [] })
+    expect(projectParkedSettledResumeStages([marker, marker])).toEqual({ state: "ambiguous", stages: [] })
+    const injected = `${marker} private-user`
+    expect(parseParkedSettledResumeStage(injected)).toBeNull()
+    const sanitized = sanitizeParkedSettledApplyWorkerLine(injected)
+    expect(sanitized).toBe(`${PARKED_SETTLED_RESUME_STAGE_PREFIX}invalid`)
+    expect(isParkedSettledWorkerMarker(sanitized)).toBe(true)
+    expect(projectParkedSettledResumeStages([sanitized])).toEqual({ state: "invalid", stages: [] })
+    expect(JSON.stringify(projectParkedSettledResumeStages([sanitized]))).not.toContain("private-user")
+  })
 
   it("classifies the exact Turn and submit dispatch independently without exposing payloads", async () => {
     const { createSubmitIntent } = await import("@/lib/apply-queue-client")
@@ -6362,12 +6407,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (error instanceof Error && error.message === "parked_settled_final_ack_timeout") {
         try {
           const diagnostic = await readParkedSettledFinalAckTimeoutDiagnostic(diagnosticScope)
-          console.error("PARKED_SETTLED_FINAL_ACK_DIAGNOSTIC " + JSON.stringify(diagnostic))
+          console.error("PARKED_SETTLED_FINAL_ACK_DIAGNOSTIC " + JSON.stringify({ ...diagnostic,
+            resumeStages: projectParkedSettledResumeStages(worker?.lines) }))
         } catch {
           const diagnostic = projectParkedSettledAckTimeoutDiagnostic(diagnosticScope, {
             database: { available: false }, turn: { available: false }, root: { available: false }, steps: { available: false },
           })
-          console.error("PARKED_SETTLED_FINAL_ACK_DIAGNOSTIC " + JSON.stringify(diagnostic))
+          console.error("PARKED_SETTLED_FINAL_ACK_DIAGNOSTIC " + JSON.stringify({ ...diagnostic,
+            resumeStages: projectParkedSettledResumeStages(worker?.lines) }))
         }
       }
       throw error

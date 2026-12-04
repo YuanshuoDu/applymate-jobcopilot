@@ -5,6 +5,7 @@ import {
   createOwnerScopedSettledFillResumeNominationSource, startSettledApprovedFillResumePublisher,
 } from "./settled-approved-fill-resume-publisher.js"
 import { SETTLED_APPROVED_FILL_RESUME_TOPIC as TOPIC } from "./settled-approved-fill-resume-outbox.js"
+import { registerSettledFillResumeObserver } from "./settled-approved-fill-resume-observation.js"
 
 const consume = vi.hoisted(() => vi.fn<(pool: Pool, candidate: Receipt) => Promise<{ kind: string }>>())
 vi.mock("./settled-approved-fill-resume-consumer.js", () => ({ consumeSettledApprovedFillResume: consume }))
@@ -132,6 +133,34 @@ describe("private settled Fill pending scanner", () => {
     expect(loads[1]?.[0]).toMatch(/session\."userId" = \$1/)
     expect(loads[1]?.[0]).not.toMatch(/"publishedAt"|FOR UPDATE/)
     expect(consume).toHaveBeenCalledExactlyOnceWith(loader.pool, valid)
+  })
+
+  it("observes only real nominations and exact read dispositions without changing delivery", async () => {
+    const valid = makeReceipt("alpha", "valid"), invalid = makeReceipt("alpha", "invalid")
+    const nomination = fakePool((_, [, , , limit]) => limit === 0 ? [] : [nominate(valid), nominate(invalid)])
+    const loader = reader([valid, { ...invalid, payload: { ...invalid.payload, userId: "foreign-private" } }])
+    const observed = vi.fn()
+    const unbind = registerSettledFillResumeObserver(loader.pool, observed)
+    try {
+      await start(nomination.pool, loader.pool, ["alpha"])
+      expect(observed.mock.calls).toEqual([["nomination", "advanced"], ["receipt_read", "advanced"], ["receipt_read", "unavailable"]])
+      expect(consume).toHaveBeenCalledExactlyOnceWith(loader.pool, valid, observed)
+      expect(JSON.stringify(observed.mock.calls)).not.toContain("private")
+    } finally { unbind() }
+  })
+
+  it("keeps processing semantics when observation throws and reports exact read exceptions", async () => {
+    const receipt = makeReceipt("alpha", "read-error"), nomination = fakePool((_, [, , , limit]) => limit === 0 ? [] : [nominate(receipt)])
+    const loader = fakePool((_, [, , id]) => { if (id !== null) throw new Error("private error"); return [] })
+    const warnings = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+    const observed = vi.fn(() => { throw new Error("private observer failure") })
+    const unbind = registerSettledFillResumeObserver(loader.pool, observed)
+    try {
+      await start(nomination.pool, loader.pool, ["alpha"])
+      expect(observed.mock.calls).toEqual([["nomination", "advanced"], ["receipt_read", "exception"]])
+      expect(consume).not.toHaveBeenCalled()
+      expect(warnings.mock.calls).toEqual([["[settled-fill-resume] receipt processing will retry"]])
+    } finally { unbind() }
   })
 
   it("advances past errors and unavailable receipts with independent owner cursors and a positive delay", async () => {

@@ -154,12 +154,29 @@ async function assertRunnableQueue(queue, expected, allowTarget) {
   }
 }
 
+const RESUME_STAGES = new Set(["nomination", "receipt_read", "scope", "receipt_state", "approval_wait", "accounting",
+  "dependency", "claim", "terminal_proof", "terminal_write", "ack", "commit"])
+const RESUME_DISPOSITIONS = new Set(["entered", "advanced", "unavailable", "replay", "exception"])
+
+/** Fixed, bounded labels only; reports cannot change the observed transaction. */
+export function createParkedSettledResumeStageObserver(report) {
+  const emitted = new Set()
+  return (stage, disposition) => {
+    if (!RESUME_STAGES.has(stage) || !RESUME_DISPOSITIONS.has(disposition)) return
+    const marker = `PARKED_SETTLED_RESUME_STAGE ${stage} ${disposition}`
+    if (emitted.has(marker)) return
+    emitted.add(marker)
+    try { report(marker) } catch { /* Optional observation cannot affect runtime. */ }
+  }
+}
+
 export async function runParkedSettledFillWorker({ env, input, report, platform = process.platform }) {
   const guard = requireProtectedFixture(env, platform)
   const { Pool } = await import("pg")
   const workerPool = new Pool({ connectionString: guard.worker.connectionString, max: 4, connectionTimeoutMillis: 5_000 })
   const nominationPool = new Pool({ connectionString: guard.nomination.connectionString, max: 1, connectionTimeoutMillis: 5_000 })
-  let queue, applyWorker, applyRun, privateRuntime, applyResultsPool, closeSlots, redis, wakeObserver, runFailed = false, phase = "worker_start_command"
+  let queue, applyWorker, applyRun, privateRuntime, applyResultsPool, closeSlots, redis, wakeObserver, releaseResumeObserver,
+    runFailed = false, phase = "worker_start_command"
   try {
     await Promise.all([assertRole(workerPool, guard.worker.login, false), assertRole(nominationPool, guard.nomination.login, true)])
     const [queueModule, privateModule, transportModule, shared, cloak, redisModule, applyResults, wakeDiagnostic, holdValidators, wakeTypes] = await Promise.all([
@@ -179,6 +196,10 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
     wakeObserver = wakeDiagnostic.observeParkedSettledWakeFailures(
       workerPool, guard.userId, report,
       { exactApprovedFillWait: holdValidators.exactApprovedFillWait, scopeMatches: holdValidators.scopeMatches, parseWakeup: wakeTypes.parseWakeup })
+    try {
+      const { registerSettledFillResumeObserver } = await import("./settled-approved-fill-resume-observation.js")
+      releaseResumeObserver = registerSettledFillResumeObserver(workerPool, createParkedSettledResumeStageObserver(report))
+    } catch { /* Failure to observe must not affect the real operation. */ }
     privateRuntime = await privateModule.startPrivateSettledFillRuntime(prepared)
     report("PARKED_SETTLED_FILL_READY")
     const line = await readParkedSettledCommand(input)
@@ -221,7 +242,10 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
     throw new Error("parked_settled_worker_failed")
   } finally {
     try { await applyWorker?.close(); await applyRun } catch {}
-    try { await privateRuntime?.close() } catch {} finally { wakeObserver?.close() }
+    try { await privateRuntime?.close() } catch {} finally {
+      try { releaseResumeObserver?.() } catch {}
+      wakeObserver?.close()
+    }
     try { await queue?.applyWorker.close() } catch {}
     try { await queue?.applyQueue.close() } catch {}
     try { await closeSlots?.() } catch {}
