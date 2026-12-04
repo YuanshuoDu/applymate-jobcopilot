@@ -13,6 +13,22 @@ function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
 }
 
+function deliveryFixtureResponse(sql: string) {
+  if (sql === "COMMIT" || sql === "ROLLBACK") return { rows: [], rowCount: 0, command: sql }
+  if (sql.startsWith('SELECT "userId" FROM "agent_sessions"')) return { rows: [{ userId: "user_1" }], rowCount: 1 }
+  if (sql.includes("AS active") && sql.includes("active-reviewed-fill-dispatch-link:v1:")) return { rows: [{ active: false }], rowCount: 1 }
+  if (sql.includes("AS reclaim") && sql.includes("AS captured") && sql.includes("AS linked")) {
+    return { rows: [{ reclaim: false, captured: false, linked: false }], rowCount: 1 }
+  }
+  return undefined
+}
+
+function deliveryTurn(value: unknown) {
+  return { sessionId: "session_1", userId: "user_1", rootTaskId: "root_1", source: "user", executionMode: "canonical_task_graph",
+    status: "queued", leaseOwnerId: null, leaseStartedAt: null, leaseExpiresAt: null, leaseVersion: 1, revision: 1,
+    completedAt: null, error: null, ...record(value) }
+}
+
 function matchingLegacyRows(rows: unknown[]): unknown[] {
   return rows.flatMap((value) => {
     const row = record(value)
@@ -33,6 +49,8 @@ function pool(rows: unknown[] = [], sessionStatus: string | null = "running", qu
   const open = sessionStatus !== null && !["aborted", "archived"].includes(sessionStatus)
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
+      const deliveryResponse = deliveryFixtureResponse(sql)
+      if (deliveryResponse) return deliveryResponse
       calls.push([sql, params])
       if (sql.includes("WITH stale")) return open ? { rows: [{ id: "turn_1", sessionId: "session_1", leaseVersion: 9 }], rowCount: 1 } : { rows: [], rowCount: 0 }
       if (sql.includes("WITH candidates AS")) {
@@ -56,7 +74,7 @@ function pool(rows: unknown[] = [], sessionStatus: string | null = "running", qu
       if (sql.includes('UPDATE "agent_outbox"') && sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP')
         && sql.includes('RETURNING "id"')) return { rows: [{ id: params?.[0] }], rowCount: 1 }
       if (sql.includes('WHERE turn."id" = $1') && sql.includes("FOR UPDATE OF turn, session")) return { rows: lineageRows, rowCount: lineageRows.length }
-      if (sql.includes('WHERE turn."id" = $1') && sql.includes("FOR UPDATE OF turn, turnSession")) return { rows: lineageRows, rowCount: lineageRows.length }
+      if (sql.includes('WHERE turn."id" = $1') && sql.includes("FOR UPDATE OF turn, turnSession")) return { rows: lineageRows.map(deliveryTurn), rowCount: lineageRows.length }
       if (sql.includes('FROM "agent_turns" AS turn')) return open ? { rows: queuedRows, rowCount: queuedRows.length } : { rows: [], rowCount: 0 }
       if (sql.includes('FROM "agent_outbox"') && sql.includes('SELECT')) return open ? { rows, rowCount: rows.length } : { rows: [], rowCount: 0 }
       if (sql.includes('FROM "agent_sessions"')) return open ? { rows: [{ id: "session_1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
@@ -220,6 +238,8 @@ describe("Turn recovery scanner", () => {
     const calls: Array<[string, unknown[]?]> = []
     const client = {
       query: vi.fn(async (sql: string, params?: unknown[]) => {
+        const deliveryResponse = deliveryFixtureResponse(sql)
+        if (deliveryResponse) return deliveryResponse
         calls.push([sql, params])
         if (sql.includes("WITH candidates AS")) {
           if (aggregateId !== "turn_1") return { rows: [], rowCount: 0 }
@@ -293,6 +313,8 @@ describe("Turn recovery scanner", () => {
     const calls: Array<[string, unknown[]?]> = []
     const client = {
       query: vi.fn(async (sql: string, params?: unknown[]) => {
+        const deliveryResponse = deliveryFixtureResponse(sql)
+        if (deliveryResponse) return deliveryResponse
         calls.push([sql, params])
         if (sql.includes("WITH stale") || sql.includes("WITH candidates AS")) return { rows: [], rowCount: 0 }
         if (sql.includes('FROM "agent_turns" AS turn') && sql.includes('LEFT JOIN "agent_outbox" AS dispatch')) {
@@ -351,7 +373,9 @@ describe("Turn recovery scanner", () => {
     const state = { attemptCount: 0, published: false }
     const client = {
       query: vi.fn(async (sql: string, params?: unknown[]) => {
-        if (sql.includes('WHERE turn."id" = $1') && (sql.includes("FOR UPDATE OF turn, session") || sql.includes("FOR UPDATE OF turn, turnSession"))) return { rows: [{ id: "turn:1" }], rowCount: 1 }
+        const deliveryResponse = deliveryFixtureResponse(sql)
+        if (deliveryResponse) return deliveryResponse
+        if (sql.includes('WHERE turn."id" = $1') && (sql.includes("FOR UPDATE OF turn, session") || sql.includes("FOR UPDATE OF turn, turnSession"))) return { rows: [deliveryTurn({ id: "turn:1" })], rowCount: 1 }
         if (sql.includes('SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1')) {
           if (params?.[0] !== "reviewed-fill-terminal-only:turn:1" || params[1] !== "reviewed-fill-terminal-only-recovery:turn:1") {
             throw new Error("Unexpected private completion scope in generation fixture")
@@ -428,10 +452,12 @@ describe("Turn recovery scanner", () => {
     const calls: Array<[string, unknown[]?]> = []
     const client = {
       query: vi.fn(async (sql: string, params?: unknown[]) => {
+        const deliveryResponse = deliveryFixtureResponse(sql)
+        if (deliveryResponse) return deliveryResponse
         calls.push([sql, params])
         if (sql.includes('FROM "agent_outbox"') && sql.includes("SELECT")) return { rows: [{ id: "outbox_1", aggregateId: "session_1", idempotencyKey: "turn-dispatch:turn_1", payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptCount: 4 }], rowCount: 1 }
-        if (sql.includes('WHERE turn."id" = $1') && sql.includes("FOR UPDATE OF turn, turnSession")) return { rows: [{ id: "turn_1" }], rowCount: 1 }
-        if (sql.includes('WHERE "id" = $1 AND "publishedAt" IS NULL')) throw new Error("database unavailable")
+        if (sql.includes('WHERE turn."id" = $1') && sql.includes("FOR UPDATE OF turn, turnSession")) return { rows: [deliveryTurn({ id: "turn_1" })], rowCount: 1 }
+        if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP')) throw new Error("database unavailable")
         if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: "session_1" }], rowCount: 1 }
         return { rows: [], rowCount: 1 }
       }),
@@ -448,10 +474,12 @@ describe("Turn recovery scanner", () => {
     const calls: Array<[string, unknown[]?]> = []
     const client = {
       query: vi.fn(async (sql: string, params?: unknown[]) => {
+        const deliveryResponse = deliveryFixtureResponse(sql)
+        if (deliveryResponse) return deliveryResponse
         calls.push([sql, params])
         if (sql.includes("WITH stale")) return { rows: [{ id: "turn_1", sessionId: "session_1", leaseVersion: 2 }], rowCount: 1 }
         if (sql.includes('FROM "agent_turns" AS turn') && sql.includes('LEFT JOIN "agent_outbox" AS dispatch')) return { rows: [{ id: "turn_1", sessionId: "session_1" }], rowCount: 1 }
-        if (sql.includes('WHERE turn."id" = $1') && (sql.includes("FOR UPDATE OF turn, session") || sql.includes("FOR UPDATE OF turn, turnSession"))) return { rows: [{ id: "turn_1" }], rowCount: 1 }
+        if (sql.includes('WHERE turn."id" = $1') && (sql.includes("FOR UPDATE OF turn, session") || sql.includes("FOR UPDATE OF turn, turnSession"))) return { rows: [deliveryTurn({ id: "turn_1" })], rowCount: 1 }
         if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: "session_1" }], rowCount: 1 }
         if (sql.includes('FROM "agent_outbox" AS receipt') && sql.includes('JOIN "agent_outbox" AS recovery')) return { rows: [], rowCount: 0 }
         if (sql.includes('SELECT "id","topic","aggregateId","idempotencyKey","payload","publishedAt","attemptCount","lastError"')
@@ -497,6 +525,8 @@ describe("Turn recovery scanner", () => {
     const calls: string[] = []
     const client = {
       query: vi.fn(async (sql: string) => {
+        const deliveryResponse = deliveryFixtureResponse(sql)
+        if (deliveryResponse) return deliveryResponse
         calls.push(sql)
         if (sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes("SELECT dispatch.")) {
           scanCompleted = true
