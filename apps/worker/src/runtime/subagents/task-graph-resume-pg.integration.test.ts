@@ -24006,7 +24006,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       policy: defaultSubagentPolicy(), now: new Date() })
     if (!rootLease?.leaseOwner) throw new Error("Coverage advisory fixture root did not acquire its lease")
     const stepId = `p3-coverage-advisory-step-${value.suffix}`
-    const inputId = `p3-coverage-advisory-checkpoint-${value.suffix}`
+    const inputId = randomUUID()
     await pool!.query(`INSERT INTO "agent_steps"
       ("id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot")
       VALUES ($1, $2, $3, $4, 0, 1, 'streaming', 1, $5::jsonb, '{}'::jsonb)`,
@@ -24023,7 +24023,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         throw new Error("Coverage advisory fixture sequence changed")
       }
       const acceptedSequence = BigInt(acceptedSequenceValue)
-      const acceptedItemId = `p3-coverage-advisory-item-${value.suffix}`
+      const acceptedItemId = randomUUID()
       const acceptedEventId = `p3-coverage-advisory-event-${value.suffix}`
       const acceptedOutboxId = `p3-coverage-advisory-outbox-${value.suffix}`
       const disposition = "started"
@@ -24036,6 +24036,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       if (!acceptedPayload || Array.isArray(acceptedPayload) || typeof acceptedPayload !== "object") {
         throw new Error("Coverage advisory fixture could not redact its original accepted input")
       }
+      expect(acceptedPayload).toMatchObject({ inputId, clientMessageId: redactSensitiveText(clientMessageId),
+        delivery: "follow_up", source: "user", disposition })
       await seedClient.query(`INSERT INTO "agent_items"
         ("id", "sessionId", "turnId", "stepId", "taskId", "type", "status", "phase", "revision", "content", "startedAt", "completedAt", "updatedAt")
         VALUES ($1, $2, $3, NULL, NULL, 'user_message', 'completed', 'commentary', 0, $4::jsonb,
