@@ -7,9 +7,12 @@ import { finishApplicationTask } from "../db/application-task-state.js";
 import { UNCONFIRMED_SUBMISSION_MESSAGE } from "../db/submission-guard.js";
 import { acquireApplicationSubmissionStartFence } from "../runtime/interrupt/application-submission-probe.js";
 import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js";
+import { matchesReviewedGreenhouseSubmitRequest, type ReviewedGreenhouseSubmitFormIntent } from "./reviewed-greenhouse-submit-request.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 
 const ROUTE_CONTINUATION_ACK_TIMEOUT_MS = 8_000;
+
+export type ApplicationSubmissionRequestProtection = { kind: "ordinary" } | { kind: "reviewed-required"; formIntent: ReviewedGreenhouseSubmitFormIntent | null; approvedLetter: string | null };
 
 export async function loadApprovedTurnScope(
   identity: ApplicationSubmitIdentity,
@@ -38,6 +41,7 @@ export function createApplicationSubmissionRouteHandler(
   requestIntent: SubmissionRequestIntent,
   submissionFrame: Frame,
   pagesPresentWhenArmed: Set<Page>,
+  protection: ApplicationSubmissionRequestProtection = { kind: "ordinary" },
 ): (route: Route) => Promise<void> {
   return async (route: Route): Promise<void> => {
     const { state, payload } = context;
@@ -130,6 +134,22 @@ export function createApplicationSubmissionRouteHandler(
           await route.abort("aborted").catch(() => undefined);
           return;
         }
+        if (protection.kind !== "ordinary") {
+          let matchesReviewedForm = false;
+          try {
+            if (protection.kind === "reviewed-required") matchesReviewedForm = matchesReviewedGreenhouseSubmitRequest(
+              { url: request.url(), method: request.method(), headers: await request.headersArray(), body: request.postDataBuffer() },
+              protection.formIntent, protection.approvedLetter,
+            );
+          } catch { matchesReviewedForm = false; }
+          if (!matchesReviewedForm) {
+            state.submissionFenceUnavailable = true;
+            await route.abort("failed").catch(() => undefined);
+            await context.lifecycle!.closeActivePage().catch(() => undefined);
+            return;
+          }
+        }
+        if (state.queueCatchStarted || state.stopController.signal.aborted || state.turnStopped || state.submissionFenceUnavailable) { await route.abort("aborted").catch(() => undefined); return; }
         state.submissionExecutionStartAttempted = true;
         const fence = await acquireApplicationSubmissionStartFence(getPool(), state.approvedTurnScope!);
         if (fence.state === "uncertain") {
