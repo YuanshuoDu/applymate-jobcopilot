@@ -19,6 +19,7 @@ import type { Page } from "playwright-core";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { APPLY_TIMEOUT_MS } from "./apply-job-finalization.js";
 import type { ReviewedGreenhouseSubmitFormIntent } from "./reviewed-greenhouse-submit-request.js";
+import { emitReviewedSubmitRouteStage } from "./reviewed-submit-route-observation.js";
 
 type ReviewedBrowserFlow = (
   reviewedCoverLetter: string,
@@ -44,14 +45,7 @@ export async function runApplySubmitStrategy(
     const activeRouteWork = context.state.submissionRouteState.work;
     try { if (activeRouteWork) await activeRouteWork; }
     finally {
-      if (reviewed && process.env.CI === "true" && process.env.APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED === "true") {
-        const { state } = context;
-        const stage = state.submissionRequestStarted ? "request_started"
-          : state.submissionFenceUnavailable ? "fence_unavailable"
-            : state.submissionCandidateSeen ? "candidate_without_marker"
-              : state.armedSubmissionIntent ? "armed_no_candidate" : "not_armed";
-        try { process.stdout.write(`REVIEWED_SUBMIT_ROUTE_STAGE ${stage}\n`); } catch { /* Diagnostics cannot change submit behavior. */ }
-      }
+      if (reviewed) emitReviewedSubmitRouteStage(context.state.submissionRequestStarted, context.state.submissionFenceUnavailable, context.state.submissionCandidateSeen, context.state.armedSubmissionIntent !== null);
     }
     return context.state.submissionAcknowledgementUncertain
       ? { ...result, status: "manual", error: UNCONFIRMED_SUBMISSION_MESSAGE }
