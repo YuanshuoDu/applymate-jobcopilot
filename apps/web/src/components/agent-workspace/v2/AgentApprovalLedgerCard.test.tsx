@@ -1,10 +1,23 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+const mocks = vi.hoisted(() => ({ post: vi.fn(), hooks: null as null | Record<string, (...args: unknown[]) => unknown> }))
+vi.mock('react', async importOriginal => {
+  const actual = await importOriginal<typeof import('react')>()
+  const hook = (name: 'useState' | 'useRef' | 'useEffect' | 'useCallback') => (...args: unknown[]) =>
+    mocks.hooks ? mocks.hooks[name]!(...args) : Reflect.apply(actual[name], undefined, args)
+  return { ...actual, useState: hook('useState'), useRef: hook('useRef'), useEffect: hook('useEffect'), useCallback: hook('useCallback') }
+})
+vi.mock('./approval-action', async importOriginal => ({ ...await importOriginal<Record<string, unknown>>(), postAgentApprovalDecision: mocks.post }))
+vi.mock('@/lib/i18n', async importOriginal => {
+  const actual = await importOriginal<typeof import('@/lib/i18n')>()
+  return { ...actual, useI18n: () => ({ t: (key: string) => actual.translate('en', key) }) }
+})
 
 import { I18nProvider, translate } from '@/lib/i18n'
 
-import { AgentApprovalLedgerCard, isApprovalActionDisabled } from './AgentApprovalLedgerCard'
+import { AgentApprovalLedgerCard, isApprovalActionDisabled, notifyReviewedFillApproval } from './AgentApprovalLedgerCard'
 import { createApprovalLedgerState, reduceApprovalLedger, selectApprovalLedgerProjection } from './approval-ledger-view'
 
 const turns = [{
@@ -23,6 +36,138 @@ function ledger() {
 }
 
 describe('AgentApprovalLedgerCard', () => {
+  afterEach(() => { mocks.hooks = null; vi.unstubAllGlobals(); vi.restoreAllMocks(); mocks.post.mockReset() })
+
+  it.each(['resolved', 'duplicate'] as const)('refreshes only the current Session after a %s reviewed approval', disposition => {
+    const events = new EventTarget()
+    vi.stubGlobal('window', events)
+    const handler = vi.fn()
+    events.addEventListener('applymate:sessions-changed', handler)
+    notifyReviewedFillApproval({ currentEpoch: 2, requestEpoch: 2, selectionKey: 'current', requestSelectionKey: 'current',
+      sessionId: 'session-1', ledgerSessionId: 'session-1',
+      actionRef: { action: 'review_application', approvalId: 'reviewed-application-review:turn-1', turnId: 'turn-1', taskId: 'task-1' },
+      decision: 'approved', result: { disposition } })
+    expect(handler).toHaveBeenCalledOnce()
+    const event = handler.mock.calls[0]![0] as CustomEvent
+    expect(event.detail).toEqual({ sessionId: 'session-1' })
+  })
+
+  it('does not refresh for another action, rejection, failed response, wrong identity, or stale selection', () => {
+    const events = new EventTarget()
+    vi.stubGlobal('window', events)
+    const handler = vi.fn()
+    events.addEventListener('applymate:sessions-changed', handler)
+    const actionRef = { action: 'review_application', approvalId: 'reviewed-application-review:turn-1', turnId: 'turn-1', taskId: 'task-1' }
+    const input = { currentEpoch: 2, requestEpoch: 2, selectionKey: 'current', requestSelectionKey: 'current',
+      sessionId: 'session-1', ledgerSessionId: 'session-1', actionRef, decision: 'approved' as const, result: { disposition: 'resolved' as const } }
+    notifyReviewedFillApproval({ ...input, actionRef: { ...actionRef, action: 'submit_application' } })
+    notifyReviewedFillApproval({ ...input, decision: 'rejected' })
+    notifyReviewedFillApproval({ ...input, result: null })
+    notifyReviewedFillApproval({ ...input, actionRef: { ...actionRef, approvalId: 'reviewed-application-review:other' } })
+    notifyReviewedFillApproval({ ...input, actionRef: { ...actionRef, taskId: null } })
+    notifyReviewedFillApproval({ ...input, ledgerSessionId: 'session-2' })
+    notifyReviewedFillApproval({ ...input, currentEpoch: 3 })
+    notifyReviewedFillApproval({ ...input, selectionKey: 'new-selection' })
+    expect(handler).not.toHaveBeenCalled()
+  })
+
+  it.each([{ disposition: 'resolved', runEffects: true }, { disposition: 'duplicate', runEffects: true }, { disposition: 'resolved', runEffects: false }] as const)('runs the current decision callback for $disposition', async ({ disposition, runEffects }) => {
+    const events = new EventTarget()
+    vi.stubGlobal('window', events)
+    const listener = vi.fn(), accepted = vi.fn()
+    events.addEventListener('applymate:sessions-changed', listener)
+    let decision: ((action: { action: string; approvalId: string; turnId: string; taskId: string }, revision: number, decision: 'approved') => void) | undefined
+    const effects: React.EffectCallback[] = []
+    mocks.hooks = {
+      useState: initial => [initial, vi.fn()], useRef: initial => ({ current: initial }),
+      useEffect: effect => { effects.push(effect as React.EffectCallback) },
+      useCallback: callback => { decision = callback as typeof decision; return callback },
+    }
+    mocks.post.mockResolvedValue({ disposition })
+    AgentApprovalLedgerCard({ ...cardProps(ledger()), onAccepted: accepted })
+    if (runEffects) effects.forEach(effect => effect())
+    expect(decision).toBeTypeOf('function')
+    decision!({ action: 'review_application', approvalId: 'reviewed-application-review:turn-1', turnId: 'turn-1', taskId: 'task-1' }, 7, 'approved')
+    await vi.waitFor(() => expect(accepted).toHaveBeenCalledOnce())
+    expect(listener).toHaveBeenCalledOnce()
+    expect((listener.mock.calls[0]![0] as CustomEvent).detail).toEqual({ sessionId: 'session-1' })
+  })
+
+  it('discards the actual decision response after the selection or Session changes', async () => {
+    const events = new EventTarget()
+    vi.stubGlobal('window', events)
+    const listener = vi.fn(), accepted = vi.fn()
+    events.addEventListener('applymate:sessions-changed', listener)
+    let resolve!: (value: { disposition: 'resolved' }) => void
+    mocks.post.mockReturnValue(new Promise(done => { resolve = done }))
+    let decision: ((action: { action: string; approvalId: string; turnId: string; taskId: string }, revision: number, decision: 'approved') => void) | undefined
+    const refs: Array<{ current: unknown }> = []
+    let index = 0
+    const effects: React.EffectCallback[] = []
+    mocks.hooks = {
+      useState: initial => [initial, vi.fn()], useRef: initial => (refs[index++] ??= { current: initial }),
+      useEffect: effect => { effects.push(effect as React.EffectCallback) },
+      useCallback: callback => { decision = callback as typeof decision; return callback },
+    }
+    AgentApprovalLedgerCard({ ...cardProps(ledger()), onAccepted: accepted, selectionKey: 'before' })
+    effects.forEach(effect => effect())
+    decision!({ action: 'review_application', approvalId: 'reviewed-application-review:turn-1', turnId: 'turn-1', taskId: 'task-1' }, 7, 'approved')
+    index = 0
+    AgentApprovalLedgerCard({ ...cardProps(ledger()), onAccepted: accepted, selectionKey: 'after', sessionId: 'session-2' })
+    resolve({ disposition: 'resolved' })
+    await vi.waitFor(() => expect(mocks.post).toHaveBeenCalledOnce())
+    await Promise.resolve()
+    expect(accepted).not.toHaveBeenCalled()
+    expect(listener).not.toHaveBeenCalled()
+  })
+
+  it('does not notify or accept when the real decision handler rejects', async () => {
+    const events = new EventTarget()
+    vi.stubGlobal('window', events)
+    const listener = vi.fn(), accepted = vi.fn(), feedback = vi.fn()
+    events.addEventListener('applymate:sessions-changed', listener)
+    mocks.post.mockRejectedValue(new Error('decision_failed'))
+    let decision: ((action: { action: string; approvalId: string; turnId: string; taskId: string }, revision: number, decision: 'approved') => void) | undefined
+    let stateIndex = 0
+    const effects: React.EffectCallback[] = []
+    mocks.hooks = {
+      useState: initial => [initial, stateIndex++ === 1 ? feedback : vi.fn()], useRef: initial => ({ current: initial }),
+      useEffect: effect => { effects.push(effect as React.EffectCallback) },
+      useCallback: callback => { decision = callback as typeof decision; return callback },
+    }
+    AgentApprovalLedgerCard({ ...cardProps(ledger()), onAccepted: accepted })
+    effects.forEach(effect => effect())
+    decision!({ action: 'review_application', approvalId: 'reviewed-application-review:turn-1', turnId: 'turn-1', taskId: 'task-1' }, 7, 'approved')
+    await vi.waitFor(() => expect(feedback).toHaveBeenCalledTimes(3))
+    const update = feedback.mock.calls[2]![0] as (value: object) => unknown
+    expect(update({})).toMatchObject({ 'reviewed-application-review:turn-1': 'failed' })
+    expect(accepted).not.toHaveBeenCalled()
+    expect(listener).not.toHaveBeenCalled()
+  })
+
+  it('does not notify after unmount while retaining the existing acceptance callback', async () => {
+    const events = new EventTarget()
+    vi.stubGlobal('window', events)
+    const listener = vi.fn(), accepted = vi.fn()
+    events.addEventListener('applymate:sessions-changed', listener)
+    let resolve!: (value: { disposition: 'resolved' }) => void
+    mocks.post.mockReturnValue(new Promise(done => { resolve = done }))
+    let decision: ((action: { action: string; approvalId: string; turnId: string; taskId: string }, revision: number, decision: 'approved') => void) | undefined
+    const effects: React.EffectCallback[] = []
+    mocks.hooks = {
+      useState: initial => [initial, vi.fn()], useRef: initial => ({ current: initial }),
+      useEffect: effect => { effects.push(effect as React.EffectCallback) },
+      useCallback: callback => { decision = callback as typeof decision; return callback },
+    }
+    AgentApprovalLedgerCard({ ...cardProps(ledger()), onAccepted: accepted })
+    const cleanups = effects.map(effect => effect())
+    decision!({ action: 'review_application', approvalId: 'reviewed-application-review:turn-1', turnId: 'turn-1', taskId: 'task-1' }, 7, 'approved')
+    cleanups.forEach(cleanup => { if (cleanup) cleanup() })
+    resolve({ disposition: 'resolved' })
+    await vi.waitFor(() => expect(accepted).toHaveBeenCalledOnce())
+    expect(listener).not.toHaveBeenCalled()
+  })
+
   it('renders translated safe status without receipt material or actions', () => {
     const html = renderToStaticMarkup(<I18nProvider><AgentApprovalLedgerCard {...cardProps(ledger())} /></I18nProvider>)
     expect(html).toContain('data-agent-approval-ledger="true"')
