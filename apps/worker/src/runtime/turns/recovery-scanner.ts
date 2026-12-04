@@ -55,7 +55,9 @@ export async function recoverTurnQueue(
     catch { console.error("[turn-recovery] active reviewed Fill staging scan failed") }
   }
   const repaired = legacyRepaired + activeReviewedFillStaged + await ensureQueuedTurnDispatches(pool, queue, ownerId, TURN_DISPATCH_MAX_BATCH)
-  const dispatched = await dispatchPendingTurnOutbox(pool, queue)
+  const dispatched = options.activeReviewedFillDispatchRecovery === true
+    ? await dispatchPendingTurnOutbox(pool, queue, TURN_DISPATCH_MAX_BATCH, { activeReviewedFill: true })
+    : await dispatchPendingTurnOutbox(pool, queue)
   return { reclaimed: reclaimed.length, repaired, dispatched }
 }
 
