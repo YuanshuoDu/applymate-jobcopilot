@@ -12,9 +12,9 @@ const sequence = (value: unknown): bigint | null => {
   return BigInt(value)
 }
 
-/** Read only inside the caller's owner-fenced transaction; no provider usage is inferred here. */
-export async function readPreAgendaModelFailure(client: Client, owner: ExecutionOwnerFence, stepId: string, agendaEventId: string): Promise<boolean> {
-  if (owner.kind !== "turn" || owner.taskId !== owner.rootTaskId || !stepId || !agendaEventId) return false
+/** Read only inside the caller's owner-fenced transaction; a start alone does not prove a provider failure. */
+export async function inspectPreAgendaModelFailure(client: Client, owner: ExecutionOwnerFence, stepId: string, agendaEventId: string): Promise<"failed" | "started_unresolved" | null> {
+  if (owner.kind !== "turn" || owner.taskId !== owner.rootTaskId || !stepId || !agendaEventId) return null
   const { lockTaskGraphScope } = await import("../subagents/task-graph-pg-state.js")
   await lockTaskGraphScope(client, { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId,
     rootTaskId: owner.rootTaskId, parentTaskId: owner.rootTaskId, stepId, parentAttemptCount: 1,
@@ -23,10 +23,10 @@ export async function readPreAgendaModelFailure(client: Client, owner: Execution
     FROM "agent_steps" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "status" = 'streaming' FOR UPDATE`,
   [stepId, owner.sessionId, owner.turnId, owner.rootTaskId])
   const step = result.rows.length === 1 ? parsePreAgendaStep(result.rows[0]!, owner.rootTaskId) : null
-  if (!step) return false
+  if (!step) return null
   const scope = { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId }
   const agenda = await readStoredInputBoundStepAgenda(client, scope, step)
-  if (!agenda || agenda.eventId !== agendaEventId) return false
+  if (!agenda || agenda.eventId !== agendaEventId) return null
   const events = await client.query<Row>(`SELECT event."id", event."type", event."actor", event."taskId", event."itemId", event."sequence",
       event."correlationId", event."causationId", event."idempotencyKey", event."payload"
     FROM "agent_events" AS event WHERE event."sessionId" = $1 AND event."turnId" = $2
@@ -38,18 +38,23 @@ export async function readPreAgendaModelFailure(client: Client, owner: Execution
             AND (candidate."correlationId" = $3 OR candidate."idempotencyKey" = 'turn:' || $2 || ':event:model-started:' || $3 OR candidate."causationId" = $5)))
     ORDER BY event."sequence" LIMIT 3`,
   [owner.sessionId, owner.turnId, stepId, ["started", "failed", "completed", "usage"].map(kind => `turn:${owner.turnId}:event:model-${kind}:${stepId}`), agendaEventId])
-  if (events.rows.length !== 2) return false
-  const [start, failure] = events.rows, startPayload = object(start!.payload), failedPayload = object(failure!.payload)
-  const profile = object(result.rows[0]!.modelProfileSnapshot), startSequence = sequence(start!.sequence), failureSequence = sequence(failure!.sequence)
+  if (events.rows.length < 1 || events.rows.length > 2) return null
+  const [start, failure] = events.rows, startPayload = object(start!.payload)
+  const profile = object(result.rows[0]!.modelProfileSnapshot), startSequence = sequence(start!.sequence)
   const exact = (row: Row, type: string) => row.type === type && row.actor === "orchestrator" && row.taskId === owner.rootTaskId
     && row.itemId === null && row.correlationId === stepId && row.idempotencyKey === `turn:${owner.turnId}:event:${type.replace(".", "-")}:${stepId}`
-  return exact(start!, "model.started") && exact(failure!, "model.failed") && typeof start!.id === "string" && !!start!.id
-    && typeof failure!.id === "string" && !!failure!.id && start!.causationId === agendaEventId && failure!.causationId === start!.id
-    && startSequence !== null && failureSequence !== null && agenda.sequence < startSequence && startSequence < failureSequence
-    && Object.keys(startPayload).sort().join(",") === "model,provider,taskId"
-    && Object.keys(failedPayload).sort().join(",") === "errorCode,model,provider,taskId"
+  if (!(exact(start!, "model.started") && typeof start!.id === "string" && !!start!.id && start!.causationId === agendaEventId
+    && startSequence !== null && agenda.sequence < startSequence && Object.keys(startPayload).sort().join(",") === "model,provider,taskId"
     && typeof profile.provider === "string" && !!profile.provider && typeof profile.model === "string" && !!profile.model
-    && startPayload.taskId === owner.rootTaskId && startPayload.provider === profile.provider && startPayload.model === profile.model
+    && startPayload.taskId === owner.rootTaskId && startPayload.provider === profile.provider && startPayload.model === profile.model)) return null
+  if (!failure) return "started_unresolved"
+  const failedPayload = object(failure.payload), failureSequence = sequence(failure.sequence)
+  return exact(failure, "model.failed") && typeof failure.id === "string" && !!failure.id && failure.causationId === start!.id
+    && failureSequence !== null && startSequence < failureSequence && Object.keys(failedPayload).sort().join(",") === "errorCode,model,provider,taskId"
     && failedPayload.taskId === owner.rootTaskId && failedPayload.provider === profile.provider && failedPayload.model === profile.model
-    && typeof failedPayload.errorCode === "string" && /^[A-Za-z0-9_]{1,64}$/.test(failedPayload.errorCode)
+    && typeof failedPayload.errorCode === "string" && /^[A-Za-z0-9_]{1,64}$/.test(failedPayload.errorCode) ? "failed" : null
+}
+
+export async function readPreAgendaModelFailure(client: Client, owner: ExecutionOwnerFence, stepId: string, agendaEventId: string): Promise<boolean> {
+  return await inspectPreAgendaModelFailure(client, owner, stepId, agendaEventId) === "failed"
 }

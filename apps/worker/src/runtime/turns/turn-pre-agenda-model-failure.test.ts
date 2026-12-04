@@ -1,6 +1,6 @@
 import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
-import { readPreAgendaModelFailure } from "./turn-pre-agenda-model-failure.js"
+import { inspectPreAgendaModelFailure, readPreAgendaModelFailure } from "./turn-pre-agenda-model-failure.js"
 
 const mocks = vi.hoisted(() => ({ lock: vi.fn(), agenda: vi.fn() }))
 vi.mock("../subagents/task-graph-pg-state.js", () => ({ lockTaskGraphScope: mocks.lock }))
@@ -30,6 +30,13 @@ describe("pre-agenda model failure proof", () => {
     expect(query.mock.calls[1]?.[0]).toContain('LIMIT 3')
     expect(query.mock.calls[1]?.[0]).not.toMatch(/event\."taskId"\s+(?:IS|=)/)
     expect(query.mock.calls[1]?.[0]).toContain('event."causationId" IN (SELECT candidate."id"')
+  })
+
+  it("classifies a lone exact start as unresolved, never as a proven failure or safe retry", async () => {
+    await expect(inspectPreAgendaModelFailure(fixture([start]).client, owner, step.id, "agenda")).resolves.toBe("started_unresolved")
+    await expect(readPreAgendaModelFailure(fixture([start]).client, owner, step.id, "agenda")).resolves.toBe(false)
+    await expect(inspectPreAgendaModelFailure(fixture([{ ...start, causationId: "foreign" }]).client, owner, step.id, "agenda")).resolves.toBeNull()
+    await expect(inspectPreAgendaModelFailure(fixture([start, { ...failure, type: "model.usage" }]).client, owner, step.id, "agenda")).resolves.toBeNull()
   })
 
   it.each([
