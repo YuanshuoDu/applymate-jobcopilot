@@ -7,6 +7,9 @@ import { buildTaskGraphTaskLookupUrl, selectedTaskGraphIdentity } from "@/compon
 import { createTimelineState, selectTimelineItems, timelineReducer } from "@/components/agent-workspace/v2/timeline-reducer"
 import { redactStreamEventPayload, redactStreamValue } from "@/lib/agent/session/stream-redaction"
 import { redactTaskGraphTimelineContent } from "@/lib/task-graph-repair-display"
+import { resolveRootPlanCriteriaReadback } from "../../../../../../../../worker/src/runtime/subagents/root-plan-criteria.js"
+import { parseTaskGraphSnapshot as parseWorkerTaskGraphSnapshot, taskGraphSnapshot } from "../../../../../../../../worker/src/runtime/subagents/task-graph-snapshot.js"
+import type { TaskGraphState } from "../../../../../../../../worker/src/runtime/planning/task-graph.js"
 import {
   TASK_GRAPH_FAILED_BRANCH_RECONCILIATION_SCHEMA_VERSION,
   TASK_GRAPH_FAILED_BRANCH_REPAIR_RELATION_SCHEMA_VERSION,
@@ -61,6 +64,8 @@ const receiptCodecs = {
 
 const locationPlanAt = "2026-08-31T00:00:00Z"
 const locationPlanScope = { id: "graph_1", sessionId: "session_1", turnId: "turn_1", taskId: "root-turn_1" }
+const locationPlanRootGoal = "Review verified candidates"
+const privateAdditionalRootCriterion = "Private Root criterion"
 const scoutLocationCheck = { kind: "candidate_location_in", locations: ["cork", "dublin"] }
 
 function locationPlanItem(verificationVersion: 1 | 2, revision: number) {
@@ -94,8 +99,18 @@ function pinnedLocationReplan() {
   const nodes = [...prior.content.nodes, ...current.content.nodes.map(node => ({
     ...node, key: "confirmed-" + node.key, dependsOn: node.dependsOn.map(key => "confirmed-" + key),
   }))]
+  const criteria = [locationPlanRootGoal, privateAdditionalRootCriterion]
+  const readback = resolveRootPlanCriteriaReadback(locationPlanRootGoal, [], criteria)
+  if (!readback.valid || !readback.criteria) throw new Error("fixture_root_criteria_invalid")
+  const taskIds = new Map(nodes.map(node => [node.key, node.taskId] as const))
+  const state: TaskGraphState = {
+    revision: current.revision,
+    nodes: nodes.map(({ taskId: _taskId, ...node }) => ({ ...node, status: "completed" })),
+    appliedEvents: [],
+  }
+  const workerGraph = taskGraphSnapshot(state, taskIds, readback.criteria)
   return { ...current, id: taskGraphItemId(current.taskId, receiptCodecs),
-    content: { ...current.content, nodes, rootSuccessCriteria: ["Private Root goal", "Private Root criterion"] } }
+    content: workerGraph }
 }
 
 type LocationPlanReadItem = Omit<ReturnType<typeof locationPlanItem>, "content"> & {
@@ -354,6 +369,10 @@ describe("agent task query API", () => {
 
   it("restores the same pinned location replan and all its history over the stream and identified GET", async () => {
     const current = pinnedLocationReplan()
+    expect(resolveRootPlanCriteriaReadback(locationPlanRootGoal, [], [locationPlanRootGoal, privateAdditionalRootCriterion]))
+      .toEqual({ valid: true, criteria: [locationPlanRootGoal, privateAdditionalRootCriterion] })
+    expect(resolveRootPlanCriteriaReadback(locationPlanRootGoal, [], ["Private Root goal", privateAdditionalRootCriterion]).valid).toBe(false)
+    expect(parseWorkerTaskGraphSnapshot(current.content)).toEqual(current.content)
     const original = { ...locationPlanItem(1, 5), id: current.id }
     const originalSnapshot = JSON.stringify(current.content)
     const initial = createTimelineState(current.sessionId)
