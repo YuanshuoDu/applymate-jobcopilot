@@ -204,7 +204,7 @@ async function getTaskList(request: NextRequest, context: RouteContext, userId: 
       if (graphLookup?.kind === "identified" && displayProjection) {
         failedBranchReplacement = await readFailedBranchReplacementDisplay({
           scope: { userId, sessionId: graph.sessionId, turnId: graph.turnId, rootTaskId: graph.taskId, revision: graph.revision },
-          graph: graph.content })
+          graph: graph.content, workbench })
       }
       const planLedger = displayProjection ? {
         identity,
