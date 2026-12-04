@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto"
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto"
 import { Buffer } from "node:buffer"
 import { rm, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
@@ -2603,18 +2603,30 @@ function successiveFreshAdmissionObservations(output: readonly string[]): string
     .map(line => allowed.has(line.slice(prefix.length)) ? line.slice(prefix.length) : "other")
 }
 
-type CrashRootStep = { state: "captured"; id: string } | { state: "not_observed" | "missing" | "ambiguous" | "inconsistent" | "unavailable" }
+type CrashRootStep = { state: "captured"; id: string } | { state: "not_observed" | "missing" | "ambiguous" | "unavailable" }
+  | { state: "inconsistent"; reason: "lease_binding" | "invalid_step" | "invalid_counts" | "start_identity" | "model_ended" }
 type CrashRootStepRow = { id: string; streamingCount: number; startCount: number; validStartCount: number; endCount: number }
 function classifyCrashRootStep(rows: readonly CrashRootStepRow[]): CrashRootStep {
   const row = rows[0]
   if (rows.length > 1 || (row?.streamingCount ?? 0) > 1 || (row?.startCount ?? 0) > 1) return { state: "ambiguous" }
   if (!row || row.startCount === 0) return { state: "missing" }
-  if (typeof row.id !== "string" || !row.id || row.streamingCount !== 1 || row.startCount !== 1
-    || row.validStartCount !== 1 || row.endCount !== 0) return { state: "inconsistent" }
+  if (typeof row.id !== "string" || !row.id) return { state: "inconsistent", reason: "invalid_step" }
+  if (row.streamingCount !== 1 || row.startCount !== 1 || !Number.isSafeInteger(row.endCount) || row.endCount < 0)
+    return { state: "inconsistent", reason: "invalid_counts" }
+  if (row.validStartCount !== 1) return { state: "inconsistent", reason: "start_identity" }
+  if (row.endCount !== 0) return { state: "inconsistent", reason: "model_ended" }
   return { state: "captured", id: row.id }
 }
+function crashLeaseMarkerMatches(output: readonly string[], key: string, scope: readonly unknown[]): boolean {
+  const prefix = "P3_SUCCESSIVE_REPLAN_CRASH_LEASE "
+  const markers = output.filter(line => line.startsWith(prefix))
+  if (markers.length !== 1 || !/^[a-f0-9]{64}$/.test(key)) return false
+  const digest = markers[0]!.slice(prefix.length)
+  return /^[a-f0-9]{64}$/.test(digest) && digest === createHmac("sha256", key)
+    .update("applymate.fixture.crash-lease.v1\0" + JSON.stringify(scope)).digest("hex")
+}
 function projectCrashSibling(capture: CrashRootStep, rows: readonly { count: number; matches: number }[]) {
-  if (capture.state !== "captured") return { capture: capture.state, siblingCount: "unavailable", capturedIsSibling: null }
+  if (capture.state !== "captured") return { capture: capture.state, ...(capture.state === "inconsistent" ? { reason: capture.reason } : {}), siblingCount: "unavailable", capturedIsSibling: null }
   const row = rows[0]
   if (rows.length !== 1 || !row || !Number.isSafeInteger(row.count) || row.count < 0
     || !Number.isSafeInteger(row.matches) || row.matches < 0 || row.matches > 1 || row.matches > row.count) {
@@ -8243,9 +8255,20 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     const row: CrashRootStepRow = { id: "private-step", streamingCount: 1, startCount: 1, validStartCount: 1, endCount: 0 }
     expect(classifyCrashRootStep([row])).toEqual({ state: "captured", id: "private-step" })
     expect(classifyCrashRootStep([{ ...row, streamingCount: 2 }])).toEqual({ state: "ambiguous" })
-    expect(classifyCrashRootStep([{ ...row, validStartCount: 0 }])).toEqual({ state: "inconsistent" })
-    expect(classifyCrashRootStep([{ ...row, endCount: 1 }])).toEqual({ state: "inconsistent" })
+    expect(classifyCrashRootStep([{ ...row, validStartCount: 0 }])).toEqual({ state: "inconsistent", reason: "start_identity" })
+    expect(classifyCrashRootStep([{ ...row, endCount: 1 }])).toEqual({ state: "inconsistent", reason: "model_ended" })
+    expect(classifyCrashRootStep([{ ...row, streamingCount: 0 }])).toEqual({ state: "inconsistent", reason: "invalid_counts" })
     expect(classifyCrashRootStep([])).toEqual({ state: "missing" })
+  })
+  it("binds the crash marker to exactly the observed owner and lease version", () => {
+    const key = "a".repeat(64), scope = ["user", "session", "turn", "root", "wake-owner", 4]
+    const prefix = "P3_SUCCESSIVE_REPLAN_CRASH_LEASE "
+    const digest = createHmac("sha256", key).update("applymate.fixture.crash-lease.v1\0" + JSON.stringify(scope)).digest("hex")
+    expect(crashLeaseMarkerMatches([prefix + digest], key, scope)).toBe(true)
+    expect(crashLeaseMarkerMatches([prefix + digest], key, [...scope.slice(0, -1), 5])).toBe(false)
+    expect(crashLeaseMarkerMatches([prefix + digest], key, [...scope.slice(0, 4), "other-owner", 4])).toBe(false)
+    expect(crashLeaseMarkerMatches([prefix + digest, prefix + digest], key, scope)).toBe(false)
+    expect(crashLeaseMarkerMatches([prefix + digest + "private"], key, scope)).toBe(false)
   })
   it("projects only bounded crash-step correlation and fails closed on malformed counts", () => {
     const captured: CrashRootStep = { state: "captured", id: "private-step" }
@@ -8253,6 +8276,7 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     expect(projectCrashSibling(captured, [{ count: 2, matches: 0 }])).toEqual({ capture: "captured", siblingCount: "multiple", capturedIsSibling: false })
     expect(projectCrashSibling(captured, [{ count: 0, matches: 1 }])).toEqual({ capture: "captured", siblingCount: "unavailable", capturedIsSibling: null })
     expect(projectCrashSibling({ state: "ambiguous" }, [])).toEqual({ capture: "ambiguous", siblingCount: "unavailable", capturedIsSibling: null })
+    expect(projectCrashSibling({ state: "inconsistent", reason: "lease_binding" }, [])).toEqual({ capture: "inconsistent", reason: "lease_binding", siblingCount: "unavailable", capturedIsSibling: null })
     expect(JSON.stringify(projectCrashSibling(captured, [{ count: 1, matches: 1 }]))).not.toContain("private-step")
   })
   it("keeps successive fresh admission observations bounded and closed", () => {
@@ -19987,7 +20011,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       dublinJobId, `https://jobs.example.invalid/${dublinJobId}`, berlinJobId, `https://jobs.example.invalid/${berlinJobId}`])
 
     const workerEnv = { DATABASE_URL: databaseUrl!, BULLMQ_STALLED_INTERVAL_MS: "30000" }
-    const fixtureInput = { ...value, seattleJobId, dublinJobId, berlinJobId }
+    const crashLeaseProofKey = randomBytes(32).toString("hex")
+    const fixtureInput = { ...value, seattleJobId, dublinJobId, berlinJobId, crashLeaseProofKey }
     let firstWorker: ProcessFixtureChild | undefined
     let resumeWorker: ProcessFixtureChild | undefined
     let rootTaskId = ""
@@ -20933,7 +20958,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const dispatch = turnDispatchRow.rows[0]!
       const generation = dispatch.publishedAt === null ? dispatch.attemptCount : dispatch.attemptCount - 1
       if (!Number.isSafeInteger(generation) || generation < 0) throw new Error("Crash-cut dispatch generation was invalid")
-      if (turnAtCut.leaseOwnerId !== `p3-process-restart-successive-worker-${firstWorker.pid}`) crashRootStep = { state: "inconsistent" }
+      if (!crashLeaseMarkerMatches(firstWorker.output, crashLeaseProofKey,
+        [value.userId, value.sessionId, value.turnId, rootTaskId, turnAtCut.leaseOwnerId, turnAtCut.leaseVersion])) {
+        crashRootStep = { state: "inconsistent", reason: "lease_binding" }
+      }
       else try {
         const query: QueryConfig<unknown[]> & { query_timeout: number } = {
           text: `SELECT step."id",

@@ -1,5 +1,6 @@
 import { errorMonitor } from "node:events"
 import { AsyncLocalStorage } from "node:async_hooks"
+import { createHmac } from "node:crypto"
 import { Buffer } from "node:buffer"
 import { isDeepStrictEqual } from "node:util"
 import { Queue, Worker } from "bullmq"
@@ -2228,11 +2229,19 @@ function startSuccessiveReplanRuntime(ownerId, resume, calls) {
                 || !facts.unresolvedSteeringCuePresent || !facts.berlinScopePresent || !prior || planCount !== 0) {
                 throw new Error("p3_successive_replan_crash_cut_proof_invalid")
               }
+              const rootLeaseMatchesProcess = await requireSuccessiveRootLeaseMatchesProcess(rootTaskId)
+              if (typeof ids.crashLeaseProofKey === "string" && /^[a-f0-9]{64}$/.test(ids.crashLeaseProofKey) && successiveRootLease) {
+                const lease = successiveRootLease
+                const digest = createHmac("sha256", ids.crashLeaseProofKey).update("applymate.fixture.crash-lease.v1\0" + JSON.stringify([
+                  lease.userId, lease.sessionId, lease.turnId, rootTaskId, lease.ownerId, lease.leaseVersion,
+                ])).digest("hex")
+                say("P3_SUCCESSIVE_REPLAN_CRASH_LEASE " + digest)
+              }
               say("P3_SUCCESSIVE_REPLAN_CRASH_CUT " + JSON.stringify({
                 inspectResultValid: true, steerConsumed: true,
                 unresolvedSteeringCuePresent: facts.unresolvedSteeringCuePresent, berlinScopePresent: true,
                 priorRetirementPresent: true, acceptedBerlinPlanCount: 0,
-                rootLeaseMatchesProcess: await requireSuccessiveRootLeaseMatchesProcess(rootTaskId),
+                rootLeaseMatchesProcess,
               }))
               await waitForCommand("continue-after-consumed-steer")
               throw new Error("p3_successive_replan_crash_cut_not_killed")
