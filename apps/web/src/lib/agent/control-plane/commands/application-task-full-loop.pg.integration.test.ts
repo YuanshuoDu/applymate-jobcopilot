@@ -316,6 +316,42 @@ function childSummary(child: Child) {
   }
 }
 
+const WORKER_SHUTDOWN_STAGES = new Set([
+  "stdinSignal", "reviewedWakeupsClose", "publisherClose", "bootstrapClose", "applyWorkerClose", "applyQueueClose",
+  "cloakSlotsClose", "resultsPoolClose", "workerPoolClose", "redisConnectionsClose",
+])
+function workerShutdownProjection(child: Child) {
+  let stage: string | null = null, stageState: "none" | "entered" | "completed" = "none"
+  for (const line of child.lines) {
+    const entered = line.startsWith("WORKER_SHUTDOWN_ENTER "), completed = line.startsWith("WORKER_SHUTDOWN_COMPLETE ")
+    const candidate = line.slice((entered ? "WORKER_SHUTDOWN_ENTER " : "WORKER_SHUTDOWN_COMPLETE ").length)
+    if ((entered || completed) && WORKER_SHUTDOWN_STAGES.has(candidate)) {
+      stage = candidate; stageState = entered ? "entered" : "completed"
+    }
+  }
+  return {
+    stage,
+    stageState,
+    termination: child.signalCode !== null ? "signal" : child.exitCode === null ? "running"
+      : child.exitCode === 0 ? "exit_zero" : "exit_nonzero",
+  } as const
+}
+
+describe("Worker shutdown diagnostic projection", () => {
+  it("keeps the active known stage and only a closed termination category", () => {
+    const child = { lines: ["WORKER_SHUTDOWN_ENTER bootstrapClose", "WORKER_SHUTDOWN_COMPLETE bootstrapClose",
+      "WORKER_SHUTDOWN_ENTER applyQueueClose", "WORKER_SHUTDOWN_ENTER arbitrary-private-value"],
+      exitCode: null, signalCode: "SIGKILL" } as unknown as Child
+    expect(workerShutdownProjection(child)).toEqual({ stage: "applyQueueClose", stageState: "entered", termination: "signal" })
+  })
+
+  it("ignores arbitrary lines and reports a clean completed fixture", () => {
+    const child = { lines: ["WORKER_SHUTDOWN_COMPLETE redisConnectionsClose", "exception private details"],
+      exitCode: 0, signalCode: null } as unknown as Child
+    expect(workerShutdownProjection(child)).toEqual({ stage: "redisConnectionsClose", stageState: "completed", termination: "exit_zero" })
+  })
+})
+
 function fixtureStatsSummary(stats: FixtureStats) {
   return {
     submitCount: stats.submitCount,
@@ -477,10 +513,10 @@ async function stopFixture(child: Child | undefined): Promise<void> {
   child.stdin?.write("shutdown\n")
   if (!await waitExit(child, 10_000)) {
     child.kill("SIGKILL")
-    if (!await waitExit(child, 1_000)) throw new Error("Fixture did not shut down cleanly")
+    if (!await waitExit(child, 1_000)) throw new Error(`Fixture did not shut down cleanly ${JSON.stringify(workerShutdownProjection(child))}`)
     return
   }
-  if (child.exitCode !== 0) throw new Error(`Fixture exited with nonzero status; child=${JSON.stringify(childSummary(child))}`)
+  if (child.exitCode !== 0) throw new Error(`Fixture exited with nonzero status ${JSON.stringify(workerShutdownProjection(child))}`)
 }
 
 async function signedBearer(userId: string): Promise<string> {
@@ -607,7 +643,9 @@ async function startReviewedSource(label: "positive" | "denied"): Promise<Review
   const { userId, resumeId } = await seedReviewedCandidate()
   if (!reviewedBridge) {
     await stopFixture(worker)
-    if (worker && worker.exitCode !== 0) throw new Error("reviewed_previous_worker_join_unconfirmed")
+    if (worker && worker.exitCode !== 0) {
+      throw new Error(`reviewed_previous_worker_join_unconfirmed ${JSON.stringify(workerShutdownProjection(worker))}`)
+    }
     worker = undefined
     process.env.AGENT_WORKER_SECRET = reviewedBridgeSecret
     await startReviewedBridge()

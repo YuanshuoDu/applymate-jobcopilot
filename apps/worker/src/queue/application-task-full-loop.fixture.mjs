@@ -230,18 +230,20 @@ async function startWorker({ reviewedSource = false } = {}) {
     buffer += chunk; const lines = buffer.split("\n")
     buffer = lines.pop() ?? ""
     if (lines.some(line => line.trim() === "shutdown")) {
+      say("WORKER_SHUTDOWN_ENTER stdinSignal")
       if (reviewedSource) process.stdin.destroy()
       else process.stdin.pause()
+      say("WORKER_SHUTDOWN_COMPLETE stdinSignal")
       resolve()
     }
   }))
-  await reviewedWakeups?.close()
-  await publisher.close(); await bootstrap?.close()
-  await queue.applyWorker.close(); await queue.applyQueue.close()
-  await closeAllSlots()
-  const { getPool } = await import("../db/apply-results.ts")
-  await getPool().end()
-  await pool.end(); await redis.closeSharedRedisConnections()
+  for (const [stage, close] of [
+    ["reviewedWakeupsClose", () => reviewedWakeups?.close()], ["publisherClose", () => publisher.close()],
+    ["bootstrapClose", () => bootstrap?.close()], ["applyWorkerClose", () => queue.applyWorker.close()],
+    ["applyQueueClose", () => queue.applyQueue.close()], ["cloakSlotsClose", () => closeAllSlots()],
+    ["resultsPoolClose", async () => { const { getPool } = await import("../db/apply-results.ts"); await getPool().end() }],
+    ["workerPoolClose", () => pool.end()], ["redisConnectionsClose", () => redis.closeSharedRedisConnections()],
+  ]) { say(`WORKER_SHUTDOWN_ENTER ${stage}`); await close(); say(`WORKER_SHUTDOWN_COMPLETE ${stage}`) }
 }
 
 if (mode === "site") await startSite()
