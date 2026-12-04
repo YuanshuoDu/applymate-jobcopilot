@@ -1,7 +1,8 @@
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { AGENT_STREAM_SCHEMA_VERSION, parseTaskGraphSnapshot } from "@jobcopilot/agent-protocol"
+import { AGENT_STREAM_SCHEMA_VERSION, OBJECTIVE_VERIFIED_SHORTLIST_SCHEMA, parseTaskGraphSnapshot } from "@jobcopilot/agent-protocol"
+import { hashContent } from "@jobcopilot/shared"
 import { buildTaskGraphTaskLookupUrl, selectedTaskGraphIdentity } from "@/components/agent-workspace/v2/task-graph-plan-query"
 import { createTimelineState, selectTimelineItems, timelineReducer } from "@/components/agent-workspace/v2/timeline-reducer"
 import { redactStreamEventPayload, redactStreamValue } from "@/lib/agent/session/stream-redaction"
@@ -27,6 +28,7 @@ const mocks = vi.hoisted(() => {
     }),
     requireAuth: vi.fn(), sessionFindFirst: vi.fn(), taskFindMany: vi.fn(), graphFindFirst: vi.fn(), graphFindMany: vi.fn(),
     agentEventFindMany: vi.fn(), readObjective: vi.fn(),
+    transactionClient: {} as object,
   }
 })
 
@@ -39,7 +41,7 @@ vi.mock("@/lib/api-helpers", () => ({
 vi.mock("@/lib/db", () => ({ db: {
   agentSession: { findFirst: mocks.sessionFindFirst }, subAgentTask: { findMany: mocks.taskFindMany }, agentItem: { findFirst: mocks.graphFindFirst, findMany: mocks.graphFindMany },
   agentEvent: { findMany: mocks.agentEventFindMany },
-  $transaction: (callback: (tx: object) => unknown) => callback({}),
+  $transaction: (callback: (tx: object) => unknown) => callback(mocks.transactionClient),
 } }))
 
 vi.mock("@/lib/agent/session/objective-verified-shortlist-source", () => ({ readCompletedObjectiveShortlist: mocks.readObjective }))
@@ -140,6 +142,7 @@ describe("agent task query API", () => {
     mocks.requireAuth.mockReset(); mocks.sessionFindFirst.mockReset(); mocks.taskFindMany.mockReset(); mocks.graphFindFirst.mockReset(); mocks.graphFindMany.mockReset()
     mocks.agentEventFindMany.mockReset()
     mocks.readObjective.mockReset().mockResolvedValue(null)
+    mocks.transactionClient = {}
     mocks.runWithTenantContext.mockClear(); mocks.tenantContext.userId = null
     mocks.requireAuth.mockResolvedValue({ userId: "user_1" })
     mocks.sessionFindFirst.mockResolvedValue({ id: "session_1" })
@@ -425,6 +428,64 @@ describe("agent task query API", () => {
     ] })
     expect(JSON.stringify(body)).not.toMatch(/Private Root|rootSuccessCriteria|candidate-location|locations|dublin|criterionId|taskGraphVerificationReport/)
     expect(JSON.stringify(current.content)).toBe(originalSnapshot)
+
+    // Exercise the real shortlist reader using this same raw pinned graph, not its display copy.
+    const source = { sessionId: current.sessionId, sourceTurnId: current.turnId, rootTaskId: current.taskId,
+      graphItemId: current.id, graphRevision: current.revision }
+    const childRows = rows.map(row => ({ ...row, allowedActions: ["jobs.get"], expectedOutputSchema: { role: row.role } }))
+    const evidence = childRows.map(({ id, attemptCount, role, taskType, status, failureReason, result, allowedActions, expectedOutputSchema }) =>
+      ({ id, attemptCount, role, taskType, status, failureReason, result, allowedActions, expectedOutputSchema }))
+    const jobs = ["job-1", "job-2"].map(id => ({ id, company: "Synthetic employer", role: "Engineer", location: "Dublin", url: null,
+      source: null, salary: null, description: "PRIVATE_JOB_SOURCE", keywords: null }))
+    const terminalEventId = "terminal-event", finalItemId = "final-item", finalContent = { text: "Final" }
+    const authority = { terminalEventId, finalItemId, finalContent, graphContent: current.content, payload: {
+      schemaVersion: OBJECTIVE_VERIFIED_SHORTLIST_SCHEMA,
+      authority: { userId: "user_1", source, terminalEventId, finalItemId,
+        graphDigest: hashContent({ snapshot: current.content, evidence }).slice(7), finalEvidenceDigest: hashContent(finalContent).slice(7) },
+      candidates: jobs.map((job, index) => ({ jobId: job.id, score: 9 - index, materialDigest: hashContent(job), analyst: {
+        nodeKey: "confirmed-analyst", taskId: current.content.nodes[3]!.taskId, attemptCount: 1, proofDigest: "f".repeat(64),
+      } })),
+    } }
+    const tx = { $queryRaw: vi.fn().mockResolvedValue([authority]), subAgentTask: { findMany: vi.fn().mockResolvedValue(childRows) },
+      job: { findMany: vi.fn().mockResolvedValue(jobs) } }
+    mocks.transactionClient = tx
+    const actual = await vi.importActual<typeof import("@/lib/agent/session/objective-verified-shortlist-source")>(
+      "@/lib/agent/session/objective-verified-shortlist-source")
+    mocks.readObjective.mockImplementation(async (client: Parameters<typeof actual.readCompletedObjectiveShortlist>[0], userId: string,
+      identity: Parameters<typeof actual.readCompletedObjectiveShortlist>[2]) => {
+      expect(mocks.tenantContext.userId).toBe(userId)
+      return actual.readCompletedObjectiveShortlist(client, userId, identity)
+    })
+    mocks.taskFindMany.mockResolvedValue([{ ...rows[0]!, id: identity.rootTaskId, parentTaskId: null,
+      role: "orchestrator", taskType: "root", goal: "Review verified candidates", result: null }, ...rows])
+    const combined = await (await GET(request(query) as never, params)).json()
+    expect(combined.planLedger.identity).toEqual(identity)
+    expect(combined.planLedger.projection.nodes.map((node: { key: string }) => node.key))
+      .toEqual(["scout", "analyst", "confirmed-scout", "confirmed-analyst"])
+    expect(mocks.readObjective).toHaveBeenLastCalledWith(tx, "user_1", source)
+    expect(tx.$queryRaw).toHaveBeenCalledOnce()
+    expect(tx.subAgentTask.findMany).toHaveBeenCalledOnce()
+    expect(tx.job.findMany).toHaveBeenCalledOnce()
+    expect(combined.discoveryShortlist).toMatchObject({ identity, result: { status: "completed", items: [{ jobId: "job-1", score: 9 }, { jobId: "job-2", score: 8 }] } })
+    expect(tx.job.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: "user_1", id: { in: ["job-1", "job-2"] } } }))
+    expect(JSON.stringify(combined)).not.toContain("PRIVATE_JOB_SOURCE")
+    expect(JSON.stringify(current.content)).toBe(originalSnapshot)
+
+    const stale = new URLSearchParams(query); stale.set("graphRevision", "5")
+    const callsBeforeStale = mocks.readObjective.mock.calls.length
+    expect(await (await GET(request(`?${stale}`) as never, params)).json()).toMatchObject({ tasks: [], planLedger: null })
+    expect(mocks.readObjective).toHaveBeenCalledTimes(callsBeforeStale)
+    mocks.sessionFindFirst.mockResolvedValueOnce(null)
+    mocks.requireAuth.mockResolvedValueOnce({ userId: "foreign-owner" })
+    expect((await GET(request(query) as never, params)).status).toBe(404)
+    expect(mocks.readObjective).toHaveBeenCalledTimes(callsBeforeStale)
+
+    const driftedGraph = { ...current.content, rootSuccessCriteria: ["Different Root goal"] }
+    mocks.graphFindFirst.mockResolvedValueOnce({ ...current, content: driftedGraph })
+    tx.$queryRaw.mockResolvedValueOnce([{ ...authority, graphContent: driftedGraph }])
+    expect(await (await GET(request(query) as never, params)).json()).not.toHaveProperty("discoveryShortlist")
+    tx.job.findMany.mockResolvedValueOnce([{ ...jobs[0]!, description: "changed" }, jobs[1]!])
+    expect(await (await GET(request(query) as never, params)).json()).not.toHaveProperty("discoveryShortlist")
   })
 
   it("fails closed across Workbench reads when a pinned location replan is malformed or mismatched", async () => {
