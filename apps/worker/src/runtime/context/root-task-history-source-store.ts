@@ -64,12 +64,12 @@ async function readCandidateWindowPage(client: Client, input: RootTaskHistoryFen
       ORDER BY turn."terminalEventSequence" DESC, turn."id"::text COLLATE "C" DESC`
   const sameWindow = indexed ? indexedWindow : legacyWindow
   const samePageWindow = crossWindow ? undefined : buildRootTaskHistorySameSessionPageWindow(sameWindow, indexed, cursor, limit)
-  const window = exact ? `WITH witnessed AS MATERIALIZED (
-    SELECT event."id" AS "terminalEventId", event."sessionId", event."turnId", event."taskId", witness."id" AS "terminalWitnessEventId", witness."payload"->>'xid8' AS "terminalWitnessXid8", COUNT(*) OVER () AS "terminalWitnessCount"
+  const window = exact ? `WITH bounded_witnesses AS MATERIALIZED (
+    SELECT event."id" AS "terminalEventId", event."sessionId", event."turnId", event."taskId", witness."id" AS "terminalWitnessEventId", witness."payload"->>'xid8' AS "terminalWitnessXid8"
     FROM "agent_events" event JOIN "agent_events" witness ON witness."sessionId" = event."sessionId" AND witness."turnId" = event."turnId" AND witness."taskId" = event."taskId" AND witness."causationId" = event."id" AND witness."type" = 'agent.plan.root_task_history_chronology_witness'
       AND witness."actor" = 'orchestrator' AND witness."itemId" IS NULL AND witness."correlationId" = event."taskId" AND witness."idempotencyKey" = ('root-task-history-chronology-witness:root_terminal:' || event."id" || ':v1')
-    WHERE event."sessionId" = $4 AND event."turnId" = $5 AND event."taskId" = $6 AND event."type" IN ('turn.completed', 'turn.failed', 'turn.interrupted') AND $1::text <> $4::text
-    ), matched AS MATERIALIZED (SELECT * FROM witnessed WHERE "terminalEventId" = $7 AND "terminalWitnessEventId" = $8 AND "terminalWitnessXid8" = $9 AND "terminalWitnessCount" = 1)
+    WHERE event."sessionId" = $4 AND event."turnId" = $5 AND event."taskId" = $6 AND event."type" IN ('turn.completed', 'turn.failed', 'turn.interrupted') AND $1::text <> $4::text LIMIT 2
+    ), witnessed AS MATERIALIZED (SELECT bounded_witnesses.*, COUNT(*) OVER () AS "terminalWitnessCount" FROM bounded_witnesses), matched AS MATERIALIZED (SELECT * FROM witnessed WHERE "terminalEventId" = $7 AND "terminalWitnessEventId" = $8 AND "terminalWitnessXid8" = $9 AND "terminalWitnessCount" = 1)
     SELECT matched.*, FALSE AS "isPageWatermark", NULL::text AS "pageCursorXid8", NULL::text AS "pageCursorTurnId",
       NULL::text AS "pageCursorTerminalEventId", NULL::text AS "pageCursorWitnessEventId", NULL::integer AS "pageRawRowCount" FROM matched UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, TRUE, (SELECT "terminalWitnessXid8" FROM matched),
       (SELECT "turnId" FROM matched), (SELECT "terminalEventId" FROM matched), (SELECT "terminalWitnessEventId" FROM matched), (SELECT COUNT(*)::integer FROM matched)` : crossWindow?.sql ?? samePageWindow!.sql

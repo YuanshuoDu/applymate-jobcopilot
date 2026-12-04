@@ -606,8 +606,15 @@ describe("private exact eligible source hydration", () => {
       terminalEventId: tuple.terminalEventId, terminalSequence: 200n, terminalXid8: "8", terminalWitnessEventId: "source-witness" })
     const [sql, values] = db.query.mock.calls[0] as unknown as [string, unknown[]]
     expect(values).toEqual(["current-session", "user-a", "current-turn", "source-session", "source-turn", "source-root", "source-parent", "source-witness", "8"])
-    expect(sql).toContain('COUNT(*) OVER () AS "terminalWitnessCount"')
-    expect(sql.indexOf('COUNT(*) OVER () AS "terminalWitnessCount"')).toBeLessThan(sql.indexOf('WHERE "terminalEventId" = $7'))
+    const bounded = sql.indexOf('WITH bounded_witnesses AS MATERIALIZED')
+    const limit = sql.indexOf('LIMIT 2', bounded)
+    const count = sql.indexOf('COUNT(*) OVER () AS "terminalWitnessCount"', limit)
+    const match = sql.indexOf('WHERE "terminalEventId" = $7', count)
+    expect(bounded).toBeGreaterThanOrEqual(0)
+    expect(limit).toBeGreaterThan(bounded)
+    expect(count).toBeGreaterThan(limit)
+    expect(match).toBeGreaterThan(count)
+    expect(sql.slice(bounded, limit)).not.toMatch(/\$(7|8|9)\b/)
     expect(sql).toContain('FROM "agent_events" event JOIN "agent_events" witness')
     expect(sql).toContain('COUNT(*) OVER () AS "terminalEventCount"')
     expect(sql).toContain('COUNT(*) OVER () AS "startEventCount"')
@@ -619,6 +626,7 @@ describe("private exact eligible source hydration", () => {
     ["current session", { ...tuple, sessionId: "current-session" }, row()],
     ["different root", tuple, row({ taskRootTaskId: "other" })],
     ["duplicate terminal", tuple, row({ terminalEventCount: 2 })],
+    ["ambiguous witnesses", tuple, row({ terminalWitnessCount: 2 })],
     ["duplicate start", tuple, row({ startEventCount: 2 })],
     ["different terminal", tuple, row({ terminalEventId: "other" })],
     ["different witness", tuple, row({ terminalWitnessEventId: "other" })],
