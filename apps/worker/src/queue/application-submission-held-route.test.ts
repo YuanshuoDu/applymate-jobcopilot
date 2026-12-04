@@ -126,6 +126,20 @@ describe("private held reviewed request", () => {
     expect(f.hold.query).toHaveBeenCalledWith("ROLLBACK"); expect(f.outcome()).toBe("uncertain")
     expect(f.abort).toHaveBeenCalledOnce(); expect(f.state.submissionRequestStarted).toBe(false)
   })
+  it("joins one shared close when continuation settles before close completes", async () => {
+    const f = fixture(); const started = deferred<void>(); const enteredClose = deferred<void>(); const closing = deferred<"closed" | "uncertain">()
+    const ack = deferred<{ status: "started"; attemptToken: string }>()
+    f.start.mockImplementation(() => { started.resolve(); return ack.promise })
+    f.close.mockImplementation(() => { enteredClose.resolve(); return closing.promise })
+    const work = f.run(); await started.promise; f.state.stopController.abort()
+    await enteredClose.promise; expect(f.close).toHaveBeenCalledOnce()
+    ack.resolve({ status: "started", attemptToken: token }); await ack.promise
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(f.hold.query).not.toHaveBeenCalledWith("ROLLBACK"); expect(f.outcome()).toBeNull()
+    closing.resolve("closed"); await work
+    expect(f.hold.query).toHaveBeenCalledWith("ROLLBACK"); expect(f.outcome()).toBe("uncertain")
+    expect(f.close).toHaveBeenCalledOnce(); expect(f.abort).toHaveBeenCalledOnce()
+  })
   it("accepts the protection only once", async () => {
     const f = fixture(); await f.run(); await f.run()
     expect(f.prepareHeld).toHaveBeenCalledOnce(); expect(f.start).toHaveBeenCalledOnce()

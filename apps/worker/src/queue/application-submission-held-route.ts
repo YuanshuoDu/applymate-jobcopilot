@@ -152,10 +152,12 @@ function exactTransport(value: unknown, request: Request, attemptToken: string):
   const start: unknown = Object.getOwnPropertyDescriptor(value, "continue")?.value
   const close: unknown = Object.getOwnPropertyDescriptor(value, "close")?.value
   if (typeof start !== "function" || typeof close !== "function") return null
+  const finish = (close as Transport["close"]).bind(value)
+  let closing: Promise<"closed" | "uncertain"> | undefined
   return {
     attemptToken,
     continue: (start as Transport["continue"]).bind(value),
-    close: (close as Transport["close"]).bind(value),
+    close: () => closing ??= Promise.resolve().then(finish),
   }
 }
 

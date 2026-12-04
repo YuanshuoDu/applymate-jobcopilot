@@ -112,13 +112,10 @@ async function continueWhileHeld(
 }
 
 async function joinTransport(settlement: Promise<Settlement> | undefined, close: CloseTransport): Promise<void> {
-  const confirmedClose = Promise.resolve().then(() => {
-    const closing = close()
-    return closing instanceof Promise ? closing.then(result => result === "closed") : false
-  }).catch(() => false)
+  const confirmedClose = await Promise.resolve().then(close).then(result => result === "closed", () => false)
   if (settlement) {
-    if (!await Promise.race([settlement.then(() => true), confirmedClose])) await settlement
-  } else if (!await confirmedClose) {
+    if (!confirmedClose) await settlement
+  } else if (!confirmedClose) {
     // The adapter violated its contract. Keep the fence held without inventing a settlement or a retry.
     await new Promise<never>(() => {})
   }

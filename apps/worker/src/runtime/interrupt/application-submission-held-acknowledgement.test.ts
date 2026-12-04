@@ -253,6 +253,7 @@ describe("private held submission acknowledgement", () => {
     const signal = await test.entered.promise
     test.acknowledgement.resolve(started)
     test.stop.abort()
+    test.termination.resolve("closed")
     await expect(result).resolves.toEqual({ state: "uncertain", reason: "continuation_aborted" })
     expect(signal.aborted).toBe(true)
     expect(test.calls.slice(-2)).toEqual(["rollback", "release"])
@@ -276,6 +277,19 @@ describe("private held submission acknowledgement", () => {
     expect(test.calls).toEqual(["begin", "continue", "abort", "close", "rollback", "release"])
   })
 
+  it("joins the already-started close even if continuation settles first", async () => {
+    const test = await fixture(); const work = test.run()
+    await test.entered.promise; test.stop.abort(); await test.closing.promise
+    test.acknowledgement.resolve(started)
+    await test.acknowledgement.promise
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(test.calls).toEqual(["begin", "continue", "abort", "close"])
+    expect(test.transport.close).toHaveBeenCalledOnce()
+    test.termination.resolve("closed")
+    await expect(work).resolves.toEqual({ state: "uncertain", reason: "continuation_aborted" })
+    expect(test.calls).toEqual(["begin", "continue", "abort", "close", "rollback", "release"])
+  })
+
   it("aborts at the existing eight-second deadline and joins the late operation without accepting its ACK", async () => {
     vi.useFakeTimers()
     const test = await fixture()
@@ -288,8 +302,8 @@ describe("private held submission acknowledgement", () => {
     expect(test.calls).toEqual(["begin", "continue", "abort", "close"])
     expect(test.release).not.toHaveBeenCalled()
     test.acknowledgement.resolve(started)
-    await expect(result).resolves.toEqual({ state: "uncertain", reason: "acknowledgement_timeout" })
     test.termination.resolve("closed")
+    await expect(result).resolves.toEqual({ state: "uncertain", reason: "acknowledgement_timeout" })
     expect(test.calls).toEqual(["begin", "continue", "abort", "close", "rollback", "release"])
     expect(vi.getTimerCount()).toBe(0)
   })
