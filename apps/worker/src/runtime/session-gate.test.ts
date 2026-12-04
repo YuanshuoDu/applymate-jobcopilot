@@ -1,6 +1,16 @@
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { assertSessionTerminalAdmission, assertSessionWorkAdmission, OPEN_SESSION, RUNNABLE_SESSION, SESSION_WORK_ADMISSION, SessionPauseRequestedError, isSessionPauseRequestedError, revokeSessionTerminalAdmissionsForClient, sessionTerminalAdmissionKindFor } from "./session-gate.js"
+import { assertSessionTerminalAdmission, assertSessionWorkAdmission, OPEN_SESSION, RUNNABLE_SESSION, SESSION_WORK_ADMISSION, SessionPauseRequestedError, isSessionPauseRequestedError, rebindSettledApprovedFillRootForTerminalAdmission, revokeSessionTerminalAdmissionsForClient, sessionTerminalAdmissionKindFor } from "./session-gate.js"
+
+const activeAdmission = vi.hoisted(() => ({ has: vi.fn(), check: vi.fn(), data: vi.fn() }))
+vi.mock("./turns/active-reviewed-fill-terminal-admission.js", () => ({
+  hasActiveReviewedFillTerminalAdmission: activeAdmission.has,
+  assertActiveReviewedFillTerminalAdmission: activeAdmission.check,
+}))
+vi.mock("./turns/settled-approved-fill-terminal-admission.js", () => ({
+  settledApprovedFillTerminalAdmissionData: activeAdmission.data,
+  matchesSettledApprovedFillTerminalNomination: vi.fn(),
+}))
 
 describe("Worker session gates", () => {
   it("keeps runnable work fenced to open sessions", () => {
@@ -157,5 +167,61 @@ describe("Worker session gates", () => {
     expect(query.mock.calls[1]?.[0]).toContain(`fill_task."checkpoint" = 'submission_uncertain'`)
     expect(query.mock.calls[1]?.[0]).toContain(`pause_request."type" = 'session.pause_requested'`)
     expect(query.mock.calls[1]?.[0]).toContain(`resumed."sequence" > pause_request."sequence"`)
+  })
+})
+
+describe("settled Fill active terminal admission", () => {
+  const started = new Date("2026-01-01T00:00:00.000Z"), expires = new Date("2026-01-01T00:01:00.000Z")
+  const lease = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", ownerId: "owner-1", leaseVersion: 4,
+    leaseStartedAt: started, leaseExpiresAt: expires }
+  const owner = { kind: "turn" as const, ...lease, taskId: "root-1", rootTaskId: "root-1" }
+  const lock = { userId: "user-1", xid8: "123" } as never
+  const descriptor = {} as never
+
+  afterEach(() => { vi.restoreAllMocks(); activeAdmission.has.mockReset(); activeAdmission.check.mockReset(); activeAdmission.data.mockReset() })
+
+  function fakeDescriptor() {
+    activeAdmission.data.mockReturnValue({
+      nomination: {}, lease, rootTaskId: "root-1",
+    })
+  }
+
+  it("returns the original transaction-bound admission only after active revalidation", async () => {
+    fakeDescriptor()
+    activeAdmission.has.mockReturnValue(true)
+    activeAdmission.check.mockImplementation(async (_client, _owner, _descriptor, _lock, mint: () => unknown) => mint())
+    const query = vi.fn(async () => ({ rows: [{ xid8: "123", userId: "user-1" }] }))
+    const client = { query } as never
+    const admission = await rebindSettledApprovedFillRootForTerminalAdmission(client, owner, descriptor, lock)
+    expect(activeAdmission.check).toHaveBeenCalledOnce()
+    expect(activeAdmission.check).toHaveBeenCalledWith(client, owner, descriptor, lock, expect.any(Function))
+    expect(query).not.toHaveBeenCalled()
+    await expect(sessionTerminalAdmissionKindFor(admission, client, owner)).resolves.toBe("approved_fill")
+    await expect(sessionTerminalAdmissionKindFor(admission, { query } as never, owner)).rejects.toThrow("session_terminal_admission_mismatch")
+    query.mockResolvedValueOnce({ rows: [{ xid8: "124", userId: "user-1" }] })
+    await expect(sessionTerminalAdmissionKindFor(admission, client, owner)).rejects.toThrow("session_terminal_admission_mismatch")
+    revokeSessionTerminalAdmissionsForClient(client)
+    await expect(sessionTerminalAdmissionKindFor(admission, client, owner)).rejects.toThrow("session_terminal_admission_mismatch")
+  })
+
+  it("does not fall back to parked admission when an attached active proof is revoked", async () => {
+    fakeDescriptor()
+    activeAdmission.has.mockReturnValue(true)
+    activeAdmission.check.mockRejectedValue(new Error("active_admission_unavailable"))
+    const query = vi.fn(async () => ({ rows: [] }))
+    await expect(rebindSettledApprovedFillRootForTerminalAdmission({ query } as never, owner, descriptor, lock))
+      .rejects.toThrow("active_admission_unavailable")
+    expect(query).not.toHaveBeenCalled()
+  })
+
+  it("continues through the original parked gate when no active proof was attached", async () => {
+    fakeDescriptor()
+    activeAdmission.has.mockReturnValue(false)
+    const query = vi.fn(async (_sql: string, _values?: unknown[]) => ({ rows: [] }))
+    await expect(rebindSettledApprovedFillRootForTerminalAdmission({ query } as never, owner, descriptor, lock))
+      .rejects.toBeInstanceOf(SessionPauseRequestedError)
+    expect(activeAdmission.check).not.toHaveBeenCalled()
+    expect(query).toHaveBeenCalledOnce()
+    expect(query.mock.calls[0]?.[0]).toContain(`root."status" IN ('waiting','waiting_for_user')`)
   })
 })
