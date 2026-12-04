@@ -1,8 +1,15 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { Pool, type PoolClient } from "pg"
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { createOrphanEffectAuthorityFixture, type OrphanEffectAuthorityFixture } from "./turn-orphan-model-effect-authority.pg.fixture.js"
 import { createCanonicalEffectAuthorityFixture } from "./turn-orphan-model-effect-canonical.pg.fixture.js"
+import { seedCanonicalEffectRuntime, prepareCanonicalEffectAgenda } from "./turn-orphan-model-effect-runtime.pg.fixture.js"
+import { assertCanonicalRuntimeRole, installCanonicalRuntimeRole } from "./turn-orphan-model-effect-runtime-role.pg.fixture.js"
+import { createPgTurnEngineStore } from "./turn-engine-store.js"
+import { prepareOrphanModelStartAuthority } from "./turn-orphan-model-start-authority.js"
+import { appendWithOrphanModelEffect, closeOrphanModelEffectForStep, prepareOrphanModelEffectWriter } from "./turn-orphan-model-effect-close.js"
+import { orphanModelStartWitnessLocator, verifyOrphanModelStartWitness, type OrphanModelStartFacts } from "./turn-orphan-model-start-binding.js"
+import type { TurnEnginePool, TurnEngineQueryClient } from "./turn-engine-owner-sql.js"
 
 const FIXED_URL = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 
@@ -614,4 +621,197 @@ describeWithPostgres("disposable canonical model effect authority role controls"
     const rows = await canonicalPool.query<{ count: string }>(`SELECT count(*)::text AS count FROM "${canonical.schema}"."proof"`)
     expect(rows.rows[0]?.count).toBe("0")
   })
+
+  it("closes a real canonical Store model start only after the restricted transaction COMMIT", async () => {
+    vi.stubEnv("AGENT_WORKER_SECRET", scope.secret)
+    const poolOptions = { connectionString: databaseUrl!, max: 2, connectionTimeoutMillis: 8_000,
+      statement_timeout: 8_000, query_timeout: 8_000 }
+    const driver = new Pool(poolOptions), observationPool = new Pool(poolOptions)
+    const bounded = async <T>(pending: Promise<T>, stage: string): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        return await Promise.race([pending, new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`canonical_effect_${stage}_timeout`)), 8_000)
+        })])
+      } finally { if (timer) clearTimeout(timer) }
+    }
+    const tracked = new WeakSet<object>()
+    let armCommit = false, resolved = false
+    let releaseCommit!: () => void, signalCommit!: () => void
+    const holdCommit = new Promise<void>(resolve => { releaseCommit = resolve })
+    const observedCommit = new Promise<void>(resolve => { signalCommit = resolve })
+    let closeTask: Promise<void> | undefined
+    let seeded = false, failed = false
+    let primaryFailure: unknown
+    let runtimeRole: Awaited<ReturnType<typeof installCanonicalRuntimeRole>> | undefined
+    const restrictedPool: TurnEnginePool = { connect: async () => {
+      const client = await driver.connect()
+      try { await client.query(`SET ROLE "${canonical.workerRole}"`) }
+      catch (error: unknown) { client.release(true); throw error }
+      const proxy = {
+        query: async (sql: string, values?: unknown[]) => {
+          const result = await client.query(sql, values)
+          if (sql === "COMMIT" && armCommit) {
+            armCommit = false
+            signalCommit()
+            await holdCommit
+          }
+          return result
+        },
+        release: (error?: Error | boolean) => client.release(error),
+      } as unknown as PoolClient
+      tracked.add(proxy)
+      return proxy
+    } }
+    async function asScopedWorker<T>(userId: string, operation: (client: TurnEngineQueryClient) => Promise<T>): Promise<T> {
+      const client = await restrictedPool.connect()
+      let failed = false, discard = false
+      try {
+        await client.query("BEGIN")
+        await client.query("SELECT set_config('app.user_id',$1,true)", [userId])
+        return await operation(client)
+      } catch (error: unknown) {
+        failed = true
+        throw error
+      } finally {
+        try {
+          const result = await client.query("ROLLBACK")
+          if (result.command !== "ROLLBACK") throw new Error("canonical_effect_probe_rollback_unconfirmed")
+        } catch (error: unknown) {
+          discard = true
+          if (!failed) throw error
+        } finally { client.release(discard ? new Error("canonical_effect_probe_rollback_unconfirmed") : undefined) }
+      }
+    }
+    let startFacts: OrphanModelStartFacts | undefined
+    let startXid: string | undefined, closeXid: string | undefined
+    const transition = async (client: TurnEngineQueryClient, facts: OrphanModelStartFacts, name: "register" | "close") => {
+      expect(tracked.has(client)).toBe(true)
+      await assertCanonicalRuntimeRole(client, { workerRole: canonical.workerRole, ownerRole: canonical.ownerRole,
+        userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId })
+      const tx = await client.query<{ xid: string; userId: string; currentUser: string }>(
+        `SELECT pg_current_xact_id()::text AS xid, current_setting('app.user_id',true) AS "userId", current_user AS "currentUser"`)
+      expect(tx.rows).toHaveLength(1)
+      expect(tx.rows[0]?.userId).toBe(scope.userId)
+      expect(tx.rows[0]?.currentUser).toBe(canonical.workerRole)
+      const bytes = Buffer.from(JSON.stringify([facts.schemaVersion, facts.userId, facts.sessionId, facts.turnId,
+        facts.rootTaskId, facts.rootAttempt, facts.stepId, facts.modelStartedEventId, facts.leaseOwnerId, facts.leaseVersion, facts.leaseStartedAt]), "utf8")
+      const result = await client.query<{ admitted: boolean }>(call(name), [facts.userId, facts.sessionId, facts.turnId, facts.rootTaskId,
+        facts.stepId, facts.modelStartedEventId, facts.leaseOwnerId, facts.leaseVersion, new Date(facts.leaseStartedAt), bytes])
+      if (name === "register") { startFacts = facts; startXid = tx.rows[0]?.xid }
+      else { closeXid = tx.rows[0]?.xid; if (result.rows[0]?.admitted === true) armCommit = true }
+      return result.rows[0]?.admitted === true
+    }
+    try {
+      const seedClient = await observationPool.connect()
+      let seedComplete = false
+      let runtime: Awaited<ReturnType<typeof seedCanonicalEffectRuntime>>
+      try { seeded = true; runtime = await seedCanonicalEffectRuntime(seedClient, scope); seedComplete = true }
+      finally { seedClient.release(!seedComplete) }
+      const roleClient = await observationPool.connect()
+      let installed = false
+      try {
+        runtimeRole = await installCanonicalRuntimeRole(roleClient, { workerRole: canonical.workerRole,
+          ownerRole: canonical.ownerRole, userId: scope.userId, sessionId: scope.sessionId,
+          turnId: scope.turnId, rootTaskId: scope.rootTaskId })
+        installed = true
+      } finally { roleClient.release(!installed) }
+      const authority = prepareOrphanModelStartAuthority(restrictedPool,
+        (client, facts) => transition(client, facts, "register"), (client, facts) => transition(client, facts, "close"))
+      const store = createPgTurnEngineStore(restrictedPool, undefined, { orphanModelStartAuthority: authority })
+      const agenda = await prepareCanonicalEffectAgenda(store, restrictedPool, runtime)
+      if (!agenda.step.ordinaryAgenda) throw new Error("canonical_effect_missing_ordinary_agenda")
+      const modelStartId = `${runtime.stepId}:model-start`
+      const writer = {}
+      prepareOrphanModelEffectWriter(writer, store, runtime.owner)
+      const admitted = await appendWithOrphanModelEffect(writer, "model.started", runtime.stepId, () => store.appendEvent({
+        owner: runtime.owner, id: modelStartId, type: "model.started", itemId: null, correlationId: runtime.stepId,
+        causationId: agenda.agendaEventId, idempotencyKey: `turn:${scope.turnId}:event:model-started:${runtime.stepId}`,
+        payload: { ...runtime.profile, taskId: scope.rootTaskId },
+      }, agenda.step.ordinaryAgenda))
+      expect(admitted.id).toBe(modelStartId)
+      if (!startFacts || !startXid) throw new Error("canonical_effect_start_not_registered")
+      const facts: OrphanModelStartFacts = startFacts
+      const locator = orphanModelStartWitnessLocator(facts, scope.secret)
+      if (!locator) throw new Error("canonical_effect_start_locator_missing")
+      const event = await observationPool.query(`SELECT 1 FROM "agent_events" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3
+        AND "taskId"=$4 AND "type"='model.started' AND "actor"='orchestrator' AND "correlationId"=$5`,
+      [modelStartId, scope.sessionId, scope.turnId, scope.rootTaskId, runtime.stepId])
+      expect(event.rows).toHaveLength(1)
+      const witness = await observationPool.query<{ id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: unknown }>(
+        `SELECT "id","topic","aggregateId","idempotencyKey","payload" FROM "agent_outbox" WHERE "id"=$1`, [locator.id])
+      expect(witness.rows).toHaveLength(1)
+      expect(verifyOrphanModelStartWitness(witness.rows[0], facts, scope.secret)).toBe(true)
+      const proof = await observationPool.query<{ state: string; eventXid: string; outboxXid: string }>(
+        `SELECT p.state, e.xid AS "eventXid", o.xid AS "outboxXid" FROM "${canonical.schema}"."proof" p
+         JOIN "${canonical.schema}"."witness" e ON e.event_id=p.start_id
+         JOIN "${canonical.schema}"."outbox_witness" o ON o.outbox_id=$3
+         WHERE p.user_id=$1 AND p.step_id=$2`, [scope.userId, runtime.stepId, locator.id])
+      expect(proof.rows).toHaveLength(1)
+      expect(proof.rows[0]?.state).toBe("eligible")
+      expect(proof.rows[0]?.eventXid).toBe(startXid)
+      expect(proof.rows[0]?.outboxXid).toBe(startXid)
+      for (const [table, id] of [["agent_events", modelStartId], ["agent_outbox", locator.id]] as const) {
+        const read = (userId: string) => asScopedWorker(userId, client => client.query(`SELECT "id" FROM "${table}" WHERE "id"=$1`, [id]))
+        expect((await read(scope.userId)).rows).toHaveLength(1)
+        expect((await read(`${prefix}other-user`)).rows).toHaveLength(0)
+        let failure: unknown
+        try { await asScopedWorker(scope.userId, client => client.query(`UPDATE "${table}" SET "id"="id" WHERE "id"=$1`, [id])) }
+        catch (error: unknown) { failure = error }
+        expect(code(failure)).toBe("42501")
+      }
+      const exactArgs = [facts.userId, facts.sessionId, facts.turnId, facts.rootTaskId, facts.stepId, facts.modelStartedEventId,
+        facts.leaseOwnerId, facts.leaseVersion, new Date(facts.leaseStartedAt), Buffer.from(JSON.stringify([
+          facts.schemaVersion, facts.userId, facts.sessionId, facts.turnId, facts.rootTaskId, facts.rootAttempt, facts.stepId,
+          facts.modelStartedEventId, facts.leaseOwnerId, facts.leaseVersion, facts.leaseStartedAt]), "utf8")]
+      const foreign = await asScopedWorker(`${prefix}other-user`, client => client.query<{ admitted: boolean }>(call("close"), exactArgs))
+      expect(foreign.rows[0]?.admitted).toBe(false)
+      const originalPayload = witness.rows[0]!.payload
+      await observationPool.query(`UPDATE "agent_outbox" SET "payload"=jsonb_set("payload",'{mac}',to_jsonb(CASE WHEN "payload"->>'mac'=repeat('0',64) THEN repeat('1',64) ELSE repeat('0',64) END),false) WHERE "id"=$1`, [locator.id])
+      try {
+        const forged = await asScopedWorker(scope.userId, client => client.query<{ admitted: boolean }>(call("close"), exactArgs))
+        expect(forged.rows[0]?.admitted).toBe(false)
+      } finally {
+        await observationPool.query(`UPDATE "agent_outbox" SET "payload"=$2::jsonb WHERE "id"=$1`, [locator.id, JSON.stringify(originalPayload)])
+      }
+      closeTask = closeOrphanModelEffectForStep(writer, runtime.stepId).then(() => { resolved = true })
+      await bounded(Promise.race([observedCommit, closeTask.then(() => { throw new Error("canonical_effect_close_not_held") })]), "commit_marker")
+      expect(resolved).toBe(false)
+      expect(closeXid).toBeTruthy()
+      expect(closeXid).not.toBe(startXid)
+      const closed = await observationPool.query<{ state: string }>(
+        `SELECT state FROM "${canonical.schema}"."proof" WHERE user_id=$1 AND step_id=$2`, [scope.userId, runtime.stepId])
+      expect(closed.rows[0]?.state).toBe("effect_seen")
+      releaseCommit()
+      await bounded(closeTask, "close_join")
+      expect(resolved).toBe(true)
+      await expect(closeOrphanModelEffectForStep(writer, runtime.stepId)).rejects.toThrow("orphan_model_effect_unavailable")
+    } catch (error: unknown) {
+      failed = true
+      primaryFailure = error
+      throw error
+    } finally {
+      releaseCommit()
+      let cleanupFailure: unknown, cleanupFailed = false
+      const cleanup = async (stage: string, operation: () => Promise<unknown>) => {
+        try { await bounded(operation(), stage) } catch (error: unknown) { if (!cleanupFailed) cleanupFailure = error; cleanupFailed = true }
+      }
+      if (closeTask) await cleanup("close_cleanup", () => closeTask!)
+      await cleanup("pool_cleanup", () => driver.end())
+      if (runtimeRole) await cleanup("role_cleanup", async () => {
+        const client = await observationPool.connect()
+        let disposed = false
+        try { await runtimeRole!.dispose(client); disposed = true } finally { client.release(!disposed) }
+      })
+      if (seeded) {
+        await cleanup("outbox_cleanup", () => observationPool.query({ text: `DELETE FROM "agent_outbox" WHERE "aggregateId"=$1`, values: [scope.sessionId] }))
+        await cleanup("session_cleanup", () => observationPool.query({ text: `DELETE FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2`, values: [scope.sessionId, scope.userId] }))
+        await cleanup("user_cleanup", () => observationPool.query({ text: `DELETE FROM "User" WHERE "id"=$1`, values: [scope.userId] }))
+      }
+      await cleanup("observation_pool_cleanup", () => observationPool.end())
+      vi.unstubAllEnvs()
+      if (cleanupFailed && failed) throw new AggregateError([primaryFailure, cleanupFailure], "canonical_effect_test_and_cleanup_failed")
+      if (cleanupFailed) throw cleanupFailure
+    }
+  }, 15_000)
 })

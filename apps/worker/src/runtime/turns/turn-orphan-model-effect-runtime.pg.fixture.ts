@@ -1,4 +1,5 @@
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
+import { redactSensitiveText } from "@jobcopilot/shared"
 import type pg from "pg"
 import { createPgInputClaimStore } from "../context/input-claim-store.js"
 import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
@@ -51,7 +52,7 @@ export async function seedCanonicalEffectRuntime(client: Client, scope: Scope): 
       VALUES ($1,$2,$3,$4,$5,'follow_up','accepted',$6::jsonb,1)`, [inputId, scope.sessionId, scope.turnId, scope.userId, messageId, JSON.stringify(content)])
     await client.query(`INSERT INTO "agent_events" ("id","sessionId","turnId","itemId","taskId","sequence","type","actor","correlationId","causationId","idempotencyKey","payload")
       VALUES ($1,$2,$3,$4,NULL,1,'input.accepted','user',$3,NULL,$5,$6::jsonb)`, [`${prefix}:accepted`, scope.sessionId, scope.turnId, itemId,
-      `agent-command:${messageId}`, JSON.stringify({ inputId, clientMessageId: messageId, delivery: "follow_up", source: "user", disposition: "started" })])
+      `agent-command:${messageId}`, JSON.stringify({ inputId, clientMessageId: redactSensitiveText(messageId), delivery: "follow_up", source: "user", disposition: "started" })])
     sent = true
     if ((await client.query("COMMIT")).command !== "COMMIT") throw new Error("canonical_effect_runtime_commit_unconfirmed")
   } catch (error: unknown) { if (!sent) await client.query("ROLLBACK").catch(() => undefined); throw error }

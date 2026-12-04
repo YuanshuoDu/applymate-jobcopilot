@@ -664,11 +664,13 @@ jobs:
             const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
             const suites = report.testResults
             const expected = path.resolve(process.env.GITHUB_WORKSPACE, "apps/worker/src/runtime/turns/turn-orphan-model-effect-authority.pg.integration.test.ts")
-            if (report.success !== true || report.numTotalTests !== 17 || report.numPassedTests !== 17
+            if (report.success !== true || report.numTotalTests !== 24 || report.numPassedTests !== 24
               || report.numFailedTests !== 0 || report.numPendingTests !== 0 || !Array.isArray(suites) || suites.length !== 1
               || suites[0].name !== expected || suites[0].status !== "passed" || !Array.isArray(suites[0].assertionResults)
-              || suites[0].assertionResults.length !== 17 || suites[0].assertionResults.some(test => test.status !== "passed")) throw new Error()
-            console.log("orphan_model_effect_authority_passed_17")
+              || suites[0].assertionResults.length !== 24 || suites[0].assertionResults.some(test => test.status !== "passed")) throw new Error()
+            const witness = suites[0].assertionResults.filter(test => test.title === "closes a real canonical Store model start only after the restricted transaction COMMIT")
+            if (witness.length !== 1 || witness[0].status !== "passed") throw new Error()
+            console.log("orphan_model_effect_authority_passed_24")
           } catch {
             console.error("orphan_model_effect_authority_report_failed")
             process.exitCode = 1
