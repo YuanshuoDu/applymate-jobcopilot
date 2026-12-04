@@ -63,17 +63,19 @@ describePg("completed Fill isolated database role prototype", () => {
       await admin.query(`CREATE SCHEMA "${schema}"`)
       schemaCreated = true
       creationPending = false
-      await admin.query(`CREATE TABLE "${schema}".ledger (owner_key text NOT NULL, attempt_key text NOT NULL, state text NOT NULL)`)
-      await admin.query(`INSERT INTO "${schema}".ledger VALUES ('fixture_owner', 'fixture_attempt', 'ready')`)
-      await admin.query(`CREATE FUNCTION "${schema}".claim(p_owner text, p_attempt text) RETURNS boolean
+      await admin.query(`CREATE TABLE "${schema}".ledger (owner_key text NOT NULL, job_key text NOT NULL, attempt_key text NOT NULL,
+        approval_key text NOT NULL, generation bigint NOT NULL, state text NOT NULL)`)
+      await admin.query(`INSERT INTO "${schema}".ledger VALUES ('fixture_owner', 'fixture_job', 'fixture_attempt', 'fixture_approval', 1, 'ready')`)
+      await admin.query(`CREATE FUNCTION "${schema}".claim(p_owner text, p_job text, p_attempt text, p_approval text, p_generation bigint) RETURNS boolean
         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
         BEGIN UPDATE "${schema}".ledger SET state = 'claimed'
-          WHERE owner_key = p_owner AND attempt_key = p_attempt AND state = 'ready'; RETURN FOUND; END; $$`)
+          WHERE owner_key = p_owner AND job_key = p_job AND attempt_key = p_attempt AND approval_key = p_approval
+            AND generation = p_generation AND state = 'ready'; RETURN FOUND; END; $$`)
       await admin.query(`REVOKE ALL ON SCHEMA "${schema}" FROM PUBLIC`)
       await admin.query(`REVOKE ALL ON TABLE "${schema}".ledger FROM PUBLIC`)
-      await admin.query(`REVOKE ALL ON FUNCTION "${schema}".claim(text, text) FROM PUBLIC`)
+      await admin.query(`REVOKE ALL ON FUNCTION "${schema}".claim(text, text, text, text, bigint) FROM PUBLIC`)
       await admin.query(`GRANT USAGE ON SCHEMA "${schema}" TO "${webRole}", "${workerRole}"`)
-      await admin.query(`GRANT EXECUTE ON FUNCTION "${schema}".claim(text, text) TO "${workerRole}"`)
+      await admin.query(`GRANT EXECUTE ON FUNCTION "${schema}".claim(text, text, text, text, bigint) TO "${workerRole}"`)
       const webIdentity = await web.query<{ exact: boolean; same_database: boolean; member: boolean }>(
         `SELECT session_user::text = $1 AS exact, current_database() = 'applymate_agent_brain_ci' AS same_database,
           pg_has_role(session_user, $2::name, 'member') AS member`, [webRole, workerRole])
@@ -82,14 +84,20 @@ describePg("completed Fill isolated database role prototype", () => {
       expect(webIdentity.rows[0]).toEqual({ exact: true, same_database: true, member: false })
       expect(workerIdentity.rows[0]).toEqual({ exact: true, same_database: true })
       expect(await denied(() => web.query(`SET ROLE "${workerRole}"`))).toBe(true)
-      expect(await denied(() => web.query(`SELECT "${schema}".claim('fixture_owner', 'fixture_attempt')`))).toBe(true)
+      const call = `SELECT "${schema}".claim($1, $2, $3, $4, $5) AS claimed`
+      const exact = ["fixture_owner", "fixture_job", "fixture_attempt", "fixture_approval", 1]
+      expect(await denied(() => web.query(call, exact))).toBe(true)
       expect(await denied(() => web.query(`SELECT * FROM "${schema}".ledger`))).toBe(true)
       expect(await denied(() => web.query(`UPDATE "${schema}".ledger SET state = 'claimed'`))).toBe(true)
       expect(await denied(() => worker.query(`SELECT * FROM "${schema}".ledger`))).toBe(true)
       expect(await denied(() => worker.query(`UPDATE "${schema}".ledger SET state = 'claimed'`))).toBe(true)
-      expect((await worker.query<{ claimed: boolean }>(`SELECT "${schema}".claim($1, $2) AS claimed`, ["wrong_owner", "fixture_attempt"])).rows[0]?.claimed).toBe(false)
-      expect((await worker.query<{ claimed: boolean }>(`SELECT "${schema}".claim($1, $2) AS claimed`, ["fixture_owner", "fixture_attempt"])).rows[0]?.claimed).toBe(true)
-      expect((await worker.query<{ claimed: boolean }>(`SELECT "${schema}".claim($1, $2) AS claimed`, ["fixture_owner", "fixture_attempt"])).rows[0]?.claimed).toBe(false)
+      for (let index = 0; index < exact.length; index++) {
+        const wrong = [...exact]
+        wrong[index] = index === 4 ? 2 : "wrong"
+        expect((await worker.query<{ claimed: boolean }>(call, wrong)).rows[0]?.claimed).toBe(false)
+      }
+      expect((await worker.query<{ claimed: boolean }>(call, exact)).rows[0]?.claimed).toBe(true)
+      expect((await worker.query<{ claimed: boolean }>(call, exact)).rows[0]?.claimed).toBe(false)
     } catch {
       // Do not leak credentials, connection strings or role names through the reporter.
       failed = true
