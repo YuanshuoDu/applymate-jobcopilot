@@ -9,7 +9,7 @@ import { schedulePlanSchemaRepair, withPlanSchemaRepairSnapshot } from "./turn-e
 import { TurnEngineError, toRepositoryJson, type TurnEngineResult, type TurnEngineStep } from "./turn-engine-types.js"
 import { publishCommentary, publishReasoningSummary, TurnExecutionEventWriter } from "./turn-execution-events.js"
 import { READ_TASK_GRAPH_DENIAL_CHECKPOINT, RESET_NATIVE_SEMANTIC_PROGRESS, type TurnExecutionOptions } from "./turn-execution-types.js"
-import { assertExecutionAlive, assertModelAllowance, assertPreAgendaContext, discoveryReplayOverflowStepIds, hasAcceptedAgentPlan, makeExecutionId, reopenPreAgendaStep, resolveCommittedAgendaReceipt, resumedBudgetLimits, retirePreAgendaStep, withRemainingTurnStepBudget } from "./turn-engine-helpers.js"
+import { assertExecutionAlive, assertModelAllowance, assertPreAgendaContext, discoveryReplayOverflowStepIds, hasAcceptedAgentPlan, makeExecutionId, reopenOrRetirePreAgendaStep, resolveCommittedAgendaReceipt, resumedBudgetLimits, retirePreAgendaStep, withRemainingTurnStepBudget } from "./turn-engine-helpers.js"
 import { buildCognitiveActionAgenda, excludeUnconsumedRootReferenceFromAgenda } from "./cognitive-action-agenda.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
 import { hasFreshSteering, recoverPersistedToolCalls, rememberSteeringMarkers, withServerGeneratedFinalDependencyWait } from "./turn-execution-tools.js"
@@ -40,17 +40,14 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
   let recoveredCandidate = options.recoveredFinalCandidate, recoveredScheduledCandidate: ReturnType<typeof takeRecoveredScheduledPipelineCandidate> = undefined
   if (options.identity.kind === "turn" && options.identity.taskId === options.identity.rootTaskId && recoveredCandidate !== undefined) recoveredScheduledCandidate = takeRecoveredScheduledPipelineCandidate({ owner: options.identity, candidateText: recoveredCandidate })
   let steeringMarkerState = options.steeringMarkerState, priorAgendaReceipt = options.resume?.cognitiveAgendaReceipt; const seenCallIds = new Set<string>()
-  let lastStep: TurnEngineStep | null = null, closedSteps = new Set<string>(), receiptClosedSteps = new Set<string>(), protectingReopen = !!options.resume?.preAgendaStep
+  let lastStep: TurnEngineStep | null = null, closedSteps = new Set<string>(), receiptClosedSteps = new Set<string>(), protectingReopen = !!(options.resume?.preAgendaStep || options.resume?.retiredAgendaStep)
   try {
-    let preAgendaStep: Awaited<ReturnType<typeof reopenPreAgendaStep>>, retired: Awaited<ReturnType<typeof retirePreAgendaStep>> = undefined, triedReopen = false
-    try { preAgendaStep = await reopenPreAgendaStep(options, signal, now, () => { triedReopen = true }) }
-    catch (error: unknown) {
-      if (!triedReopen || signal.aborted || options.isOwnershipLost?.(error, signal) || error instanceof Error && error.message === "pre_agenda_commit_unconfirmed") throw error
-      retired = await retirePreAgendaStep(options)
-      if (!retired) throw error
-      protectingReopen = false; closedSteps.add(retired.stepId)
-    }
-    let nextOrdinal = options.resume?.nextOrdinal ?? 0
+    const recovered = await reopenOrRetirePreAgendaStep(options, signal, now)
+    let preAgendaStep = recovered.step; const retired = recovered.retired
+    if (retired) { protectingReopen = false; closedSteps.add(retired.stepId) }
+    let nextOrdinal = options.resume?.nextOrdinal ?? 0, retiredContinuation = options.resume?.retiredAgendaStep
+    if (retiredContinuation && (preAgendaStep || options.toolCallRecovery?.length || options.recoveredWaitControl || options.childWaitClaimRecovery
+      || options.childWaitOrphanRecovery || options.recoveredFinalCandidate !== undefined)) throw new TurnEngineError("persistence_conflict", "Retired agenda recovery is inconsistent")
     await writer.append("turn.started", options.identity.turnId, null,
       { goal: options.goal, taskId: options.identity.taskId, rootTaskId: options.identity.rootTaskId }, "turn-started")
     if (retired) writer.seedCausationId(retired.eventId)
@@ -81,7 +78,8 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
     }
     for (;;) {
       assertExecutionAlive(options, signal)
-      const reuse = preAgendaStep, ordinal = reuse?.step.ordinal ?? nextOrdinal++; preAgendaStep = undefined; if (!reuse) protectingReopen = false
+      const reuse = preAgendaStep, retiredProof = retiredContinuation, ordinal = reuse?.step.ordinal ?? nextOrdinal++; preAgendaStep = undefined; retiredContinuation = undefined
+      if (!reuse && !retiredProof) protectingReopen = false
       const replayCandidate = recoveredScheduledCandidate && ordinal === options.resume?.nextOrdinal ? recoveredScheduledCandidate : undefined
       const replayScheduled = replayCandidate !== undefined
       const tail = replayCandidate?.recoveryTail
@@ -102,7 +100,8 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         ? existingRecovery?.modelProfileSnapshot ?? withScheduledPipelineRecoveryStepProfile(toRepositoryJson(options.model.profile), recoveryMarker)
         : toRepositoryJson(options.model.profile)
       const step = reuse?.step ?? await options.store.startStep({ identity: options.identity, stepId, ordinal: stepStartOrdinal,
-        attempt: options.identity.kind === "task" ? options.identity.attemptCount ?? 1 : 1, inputThroughSequence: recoveryInputThroughSequence, consumedInputIds: [], modelProfileSnapshot, now: now() })
+        attempt: options.identity.kind === "task" ? options.identity.attemptCount ?? 1 : 1, inputThroughSequence: recoveryInputThroughSequence, consumedInputIds: [], modelProfileSnapshot, now: now(), ...(retiredProof ? { retiredAgendaStep: retiredProof } : {}) })
+      if (retiredProof) { protectingReopen = false; writer.seedCausationId(retiredProof.closeId) }
       lastStep = step
       let stepOutput: ModelStepResult | null = null
       let questionIntentCallId: string | null = null

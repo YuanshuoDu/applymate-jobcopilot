@@ -7,6 +7,7 @@ import { SessionPauseRequestedError, SESSION_WORK_ADMISSION } from "../session-g
 import { TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, type TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
 import { ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE } from "../context/root-task-history-chronology-witness.js"
 import * as preAgenda from "./turn-committed-agenda-resume.js"
+import * as retiredAgenda from "./turn-retired-agenda-resume.js"
 import * as eventBatch from "./turn-engine-event-batch.js"
 
 const { updateRootObjectiveHistoryProjectionMock, cleanupFailedRootTaskGraphMock } = vi.hoisted(() => ({
@@ -66,6 +67,30 @@ const markerPayload = (stepId: string, changes: Partial<SteeringMarkerPayload> =
 })
 
 describe("pre-agenda Store transaction boundary", () => {
+  it.each(["COMMIT", "ROLLBACK", "unknown", "throw"] as const)("admits a retired successor only after %s", async tag => {
+    const proof = { stepId: "old-step", closeId: "close", nextOrdinal: 2 }
+    const guard = vi.spyOn(retiredAgenda, "admitRetiredAgendaSuccessor").mockResolvedValue(true)
+    const append = vi.spyOn(eventBatch, "appendTurnEngineEventBatch").mockResolvedValue([{ id: "started" }])
+    const fixture = turnStartBudgetFixture({ budgetSnapshot: {} })
+    const original = fixture.client.query.getMockImplementation()!
+    fixture.client.query.mockImplementation(async (sql, values) => {
+      if (sql === "COMMIT") {
+        if (tag === "throw") throw new Error("lost commit acknowledgement")
+        return { rows: [], rowCount: 0, command: tag === "unknown" ? undefined : tag }
+      }
+      if (sql.includes('MAX("ordinal")')) return { rows: [{ ordinal: 2 }], rowCount: 1 }
+      return original(sql, values)
+    })
+    const request = { owner, stepId: "new-step", ordinal: 2, attempt: 1, inputThroughSequence: 4n,
+      consumedInputIds: [], modelProfileSnapshot: {}, now, retiredAgendaStep: proof }
+    try {
+      if (tag === "COMMIT") await expect(createPgTurnEngineStore(fixture.pool).startStep(request)).resolves.toEqual({ id: "new-step", ordinal: 2 })
+      else await expect(createPgTurnEngineStore(fixture.pool).startStep(request)).rejects.toThrow()
+      expect(guard).toHaveBeenCalledWith(fixture.client, proof, owner, request)
+      expect(append).toHaveBeenCalledWith(fixture.pool, [expect.objectContaining({ type: "step.started", correlationId: "new-step", causationId: "close" })], fixture.client)
+      if (tag !== "COMMIT") expect(fixture.client.release).toHaveBeenCalledWith(expect.any(Error))
+    } finally { guard.mockRestore(); append.mockRestore() }
+  })
   it.each(["COMMIT", "ROLLBACK", "unknown", "throw"] as const)("activates a rechecked Step only after %s", async tag => {
     const afterCommit = vi.fn(), proof = { stepId: "replayed-step", ordinal: 4, attempt: 1, inputThroughSequence: 0n, consumedInputIds: [] } as never
     const guard = vi.spyOn(preAgenda, "admitPreAgendaStep").mockResolvedValue({ afterCommit })

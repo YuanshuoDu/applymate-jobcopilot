@@ -173,6 +173,17 @@ export async function reopenPreAgendaStep(options: TurnExecutionOptions, signal:
   return { proof, step }
 }
 
+export async function reopenOrRetirePreAgendaStep(options: TurnExecutionOptions, signal: AbortSignal, now: () => Date) {
+  let tried = false
+  try { return { step: await reopenPreAgendaStep(options, signal, now, () => { tried = true }), retired: undefined } }
+  catch (error: unknown) {
+    if (!tried || signal.aborted || options.isOwnershipLost?.(error, signal) || error instanceof Error && error.message === "pre_agenda_commit_unconfirmed") throw error
+    const retired = await retirePreAgendaStep(options)
+    if (!retired) throw error
+    return { step: undefined, retired }
+  }
+}
+
 export function resolveCommittedAgendaReceipt(committed: CommittedAgendaResume | undefined,
   input: Parameters<typeof buildCognitiveAgendaStepReceipt>[0]) {
   const receipt = committed ? committedAgendaReceipt(committed, input) : buildCognitiveAgendaStepReceipt(input)

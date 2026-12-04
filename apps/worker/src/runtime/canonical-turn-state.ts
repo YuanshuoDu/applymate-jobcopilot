@@ -14,6 +14,7 @@ import { STEERING_MARKER_EVENT_TYPE } from "./context/steering-marker.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, type CognitiveAgendaReceipt } from "./turns/cognitive-agenda-receipt.js"
 import { readCanonicalAgendaReceipt, validateCanonicalAgendaResumeFence } from "./canonical-turn-agenda-resume.js"
 import { lockCandidateAgendaSession, prepareCommittedAgendaStep } from "./turns/turn-committed-agenda-resume.js"
+import { hasRetiredAgendaNomination, prepareRetiredAgendaResume } from "./turns/turn-retired-agenda-resume.js"
 import { hydrateNativeVerificationHistoricalAdvisories } from "./subagents/native-verification-historical-advisory.js"
 import { recoverCanonicalTurnQuestionContext } from "./turns/turn-question-runtime-support.js"
 import { buildCanonicalTurnResumeState } from "./canonical-turn-wait-resume-accounting.js"
@@ -217,7 +218,12 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     const staged = needsProof && restoredAgenda?.resumeFence && last?.id === restoredAgenda.stepId && proofHint && baseResume ? await prepareCommittedAgendaStep(client,
       { ...ordinaryObjective!, ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, clientMessageId: persistedInput.clientMessageId as string }, stepsResult.rows, restoredAgenda!) : null
     if (needsProof && !staged) throw new Error("committed_agenda_resume_fence_invalid")
-    const resume = baseResume && restoredAgenda ? { ...baseResume, cognitiveAgendaReceipt: restoredAgenda, ...(staged ? { preAgendaStep: staged.proof } : {}) } : baseResume
+    const retirementNomination = last?.errorCode === "agenda_superseded_by_steer" || !!(ordinaryObjective && typeof last?.id === "string"
+      && await hasRetiredAgendaNomination(client, ordinaryObjective, last.id))
+    if (retirementNomination && (!ordinaryObjective || !baseResume || !proofHint || typeof last?.id !== "string")) throw new Error("retired_agenda_resume_fence_invalid")
+    const retired = retirementNomination ? await prepareRetiredAgendaResume(client, { ...ordinaryObjective!, ownerId: lease.ownerId, leaseVersion: lease.leaseVersion }, last!.id as string, baseResume!.nextOrdinal) : null
+    if (retirementNomination && (!retired || !restoredAgenda)) throw new Error("retired_agenda_resume_fence_invalid")
+    const resume = baseResume && restoredAgenda ? { ...baseResume, cognitiveAgendaReceipt: restoredAgenda, ...(staged ? { preAgendaStep: staged.proof } : {}), ...(retired ? { retiredAgendaStep: retired.proof } : {}) } : baseResume
     if (resume?.finalEvidenceRecoveryUsed) snapshot = applyCompletionRecovery(snapshot, "resume", FINAL_EVIDENCE_RECOVERY_FEEDBACK)
     const intent = turnIntent(turn.input), result = {
       scope, goal, turnInput: turn.input, ...(source ? { source } : {}), ...(runMode ? { automationRunMode: runMode } : {}), modelProfileSnapshot: json(turn.modelProfileSnapshot), toolPolicySnapshot: turn.toolPolicySnapshot ?? {}, budgetSnapshot: turn.budgetSnapshot ?? {},
@@ -227,12 +233,13 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       ...(rootInput.rows[0] ? { rootInputId: rootInput.rows[0].id } : {}), snapshot, ...(resume ? { resume } : {}), ...(recoveredWaitControl ? { recoveredWaitControl } : {}),
       ...(selectedJobMemories ? { selectedJobMemories } : {}),
     }
-    discard = !!staged
+    discard = !!staged || !!retired
     const commitResult = await client.query("COMMIT")
-    if (staged && commitResult.command !== "COMMIT") throw new Error("committed_agenda_commit_unconfirmed")
+    if ((staged || retired) && commitResult.command !== "COMMIT") throw new Error("committed_agenda_commit_unconfirmed")
     discard = false
     committed = true
     staged?.afterCommit()
+    retired?.afterCommit()
     return result
   } catch (error: unknown) {
     if (!committed) await client.query("ROLLBACK").catch(() => undefined)

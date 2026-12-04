@@ -1,4 +1,5 @@
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
+import { randomUUID } from "node:crypto"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
 import { assertCurrentItemLineage, assertCurrentStepLineage, lockTurnEngineOpenSession as lockOpenSession, lockTurnEngineOwnedTurn as lockOwnedTurn, ownerFenceSql, turnEngineTenantTransaction as tenantTransaction, type TurnEnginePool, type TurnEngineQueryClient as QueryClient, type TurnEngineRow as Row } from "./turn-engine-owner-sql.js"
 import { enforceRootStepAndUsageBudgets, enforceRootToolCallBudget } from "./turn-engine-root-budget.js"
@@ -16,6 +17,7 @@ import { updateItemWithJobSourceProofWithClient } from "../tools/job-source-proo
 import type { TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 import { admitCommittedAgendaModelStart, admitPreAgendaStep } from "./turn-committed-agenda-resume.js"
 import { commitAgendaRetirement } from "./turn-committed-agenda-supersession.js"
+import { admitRetiredAgendaSuccessor } from "./turn-retired-agenda-resume.js"
 function json(value: RepositoryJsonValue): string { return JSON.stringify(value) }
 function sameJson(left: unknown, right: unknown): boolean { return JSON.stringify(toRepositoryJson(left)) === JSON.stringify(toRepositoryJson(right)) }
 function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: number, sessionParameter: number, allowWaiting = false): { sql: string; values: unknown[] } {
@@ -68,6 +70,7 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
         const admission = reuse && await admitPreAgendaStep(client, reuse, input.owner, input.modelProfileSnapshot)
         if (reuse && (!admission || input.stepId !== reuse.stepId || input.ordinal !== reuse.ordinal || input.attempt !== reuse.attempt
           || input.inputThroughSequence !== reuse.inputThroughSequence || !sameJson(input.consumedInputIds, reuse.consumedInputIds))) throw conflict("pre-agenda Step proof")
+        if (input.retiredAgendaStep && (reuse || !await admitRetiredAgendaSuccessor(client, input.retiredAgendaStep, input.owner, input))) throw conflict("retired agenda proof")
         const existing = await client.query<Row>(`SELECT "id", "ordinal", "taskId", "attempt", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot"
           FROM "agent_steps" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 FOR UPDATE`, [input.stepId, input.owner.sessionId, input.owner.turnId])
         if (existing.rows[0]) {
@@ -83,13 +86,20 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
         await enforceRootStepAndUsageBudgets(client, input.owner)
         const ordinalResult = await client.query<{ ordinal: number | string }>(`SELECT COALESCE(MAX("ordinal"), -1) + 1 AS "ordinal" FROM "agent_steps" WHERE "turnId" = $1 AND "sessionId" = $2`, [input.owner.turnId, input.owner.sessionId])
         const ordinal = Number(ordinalResult.rows[0]?.ordinal ?? 0)
+        if (input.retiredAgendaStep && ordinal !== input.retiredAgendaStep.nextOrdinal) throw conflict("retired agenda ordinal")
         const result = await client.query<{ id: string }>(`INSERT INTO "agent_steps"
           ("id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot", "startedAt")
           VALUES ($1, $2, $3, $4, $5, $6, 'streaming', $7, $8::jsonb, $9::jsonb, $10) RETURNING "id"`, [input.stepId, input.owner.sessionId, input.owner.turnId, input.owner.taskId, ordinal, input.attempt, input.inputThroughSequence.toString(), json([...input.consumedInputIds]), json(input.modelProfileSnapshot), input.now])
         if (!result.rows[0]) throw conflict(`step ${input.stepId}`)
-        await client.query("COMMIT"); committed = true
+        if (input.retiredAgendaStep) await appendTurnEngineEventBatch(pool, [{ owner: input.owner, id: randomUUID(), itemId: null,
+          type: "step.started", correlationId: input.stepId, causationId: input.retiredAgendaStep.closeId,
+          idempotencyKey: `turn:${input.owner.turnId}:event:step-started:${input.stepId}`,
+          payload: { stepId: input.stepId, ordinal, taskId: input.owner.taskId } }], client)
+        commitAttempted = true; const resultCommit = await client.query("COMMIT")
+        if (input.retiredAgendaStep && resultCommit.command !== "COMMIT") throw new Error("pre_agenda_commit_unconfirmed")
+        committed = true
         return { id: result.rows[0].id, ordinal }
-      } catch (error: unknown) { if (!committed) await client.query("ROLLBACK").catch(() => undefined); if (input.preAgendaStep && commitAttempted && !committed) { discard = new Error("pre_agenda_commit_unconfirmed"); throw discard } throw error }
+      } catch (error: unknown) { if (!committed) await client.query("ROLLBACK").catch(() => undefined); if ((input.preAgendaStep || input.retiredAgendaStep) && commitAttempted && !committed) { discard = new Error("pre_agenda_commit_unconfirmed"); throw discard } throw error }
       finally { client.release(discard) }
     },
     async updateStep(input): Promise<void> {

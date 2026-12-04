@@ -341,6 +341,35 @@ describe("TurnEngine", () => {
     expect(fixture.fake.events.some(event => ["model.usage", "step.completed", "turn.failed"].includes(event.type))).toBe(false)
   })
 
+  it("starts the next Step with the retired receipt as causation only after Store admission", async () => {
+    const fixture = baseOptions(), proof = { stepId: "old-step", closeId: "retired-close", nextOrdinal: 2 }
+    const originalStart = fixture.options.store.startStep.bind(fixture.options.store)
+    const startStep = vi.fn(async (input: Parameters<TurnEngineStore["startStep"]>[0]) => {
+      expect(input.retiredAgendaStep).toBe(proof)
+      return originalStart(input)
+    })
+    const stream = vi.fn(async function* () { throw new Error("fixture_new_step_stop") })
+    const options: TurnEngineOptions = { ...fixture.options, model: { ...fixture.options.model, stream },
+      store: { ...fixture.options.store, startStep }, resume: { nextOrdinal: 2, stepCount: 2, toolCallCount: 0,
+        inputThroughSequence: 1n, consumedInputIds: ["steer-1"], usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }, retiredAgendaStep: proof } }
+    await expect(new TurnEngine(options).run()).resolves.toMatchObject({ status: "failed" })
+    expect(startStep).toHaveBeenCalledOnce()
+    expect(stream).toHaveBeenCalledOnce()
+    expect(fixture.fake.events.find(event => event.type === "step.started")?.causationId).toBe("retired-close")
+  })
+
+  it("does not run the next Step if the retired receipt cannot be confirmed", async () => {
+    const fixture = baseOptions(), proof = { stepId: "old-step", closeId: "retired-close", nextOrdinal: 2 }
+    const stream = vi.fn(fixture.options.model.stream.bind(fixture.options.model))
+    const options: TurnEngineOptions = { ...fixture.options, model: { ...fixture.options.model, stream },
+      store: { ...fixture.options.store, startStep: async () => { throw new Error("pre_agenda_commit_unconfirmed") } },
+      resume: { nextOrdinal: 2, stepCount: 2, toolCallCount: 0, inputThroughSequence: 1n, consumedInputIds: ["steer-1"],
+        usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }, retiredAgendaStep: proof } }
+    await expect(new TurnEngine(options).run()).rejects.toThrow("pre_agenda_commit_unconfirmed")
+    expect(stream).not.toHaveBeenCalled()
+    expect(fixture.fake.events.some(event => event.type === "turn.failed")).toBe(false)
+  })
+
   it("reuses the original Step and receipt through the real engine with an accepting mock Store", async () => {
     const fixture = baseOptions()
     const view: StepContext = { schemaVersion: "agent-harness.v2", sessionId: lease.sessionId, turnId: lease.turnId,

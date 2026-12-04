@@ -19,18 +19,15 @@ export type { TurnEngineToolExecutor } from "./turn-engine-tool-executor.js"
 export type TurnEngineItemType = "agent_message" | "reasoning_summary" | "tool_call" | "tool_result" | "question" | "error"
 export type TurnEngineItemPhase = "commentary" | "final_answer" | null
 export type TurnEngineItemStatus = "started" | "streaming" | "completed" | "failed" | "interrupted"
-
 export type TurnEngineStep = {
   readonly id: string
   /** Stored order allocated while holding the Turn row lock. */
   readonly ordinal: number
 }
-
 export type TurnEngineItem = {
   readonly id: string
   readonly revision: number
 }
-
 /** Private Scout jobs.get proof carried only to the result-item database write. */
 export type JobSourceProofCompletion = Readonly<{
   readonly schemaVersion: "agent-harness.v2.scout-job-source-proof.v1"
@@ -97,6 +94,7 @@ export type TurnEngineStore = {
     modelProfileSnapshot: RepositoryJsonValue
     now: Date
     preAgendaStep?: TurnResumeState["preAgendaStep"]
+    retiredAgendaStep?: TurnResumeState["retiredAgendaStep"]
   }): Promise<TurnEngineStep>
   updateStep(input: {
     owner: ExecutionOwnerFence
@@ -226,6 +224,7 @@ export type TurnResumeState = {
   /** Latest validated same-Turn agenda receipt; private recovery input, never model context. */
   readonly cognitiveAgendaReceipt?: CognitiveAgendaReceipt
   readonly preAgendaStep?: import("./turn-committed-agenda-resume.js").PreAgendaStepResume
+  readonly retiredAgendaStep?: import("./turn-retired-agenda-resume.js").RetiredAgendaResume
   /** Root-only server receipt; retryPending survives until the correction model attempt starts. */
   readonly planSchemaRepair?: Readonly<{ sourceStepId: string; sourceStepOrdinal: number; retryPending: boolean }>
   readonly usage: {
