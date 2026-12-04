@@ -53,6 +53,53 @@ const ROOT_HISTORY_DIAGNOSTIC_ABORT = new Error("root_history_diagnostic_client_
 const MAX_ROOT_HISTORY_DIAGNOSTIC_EVENTS = 64
 let rootHistoryDiagnosticEventCount = 0
 
+type RootHistoryCaseName = "typed_contracts" | "readiness_reset" | "cross_session_window" | "scheduled_history"
+type RootHistoryCasePhase = "setup" | "source_insert" | "projection" | "indexed_read" | "fallback_read"
+  | "readiness_read" | "reset_attempt" | "candidate_read" | "cleanup"
+type RootHistoryCaseScope = Readonly<{ name: RootHistoryCaseName }>
+let rootHistoryCaseDiagnosticEventCount = 0
+const MAX_ROOT_HISTORY_CASE_DIAGNOSTIC_EVENTS = 64
+
+function writeRootHistoryCaseDiagnostic(
+  event: "start" | "pass" | "failure",
+  name: RootHistoryCaseName,
+  phase: RootHistoryCasePhase,
+  failure?: RootHistoryDiagnosticFailure,
+): void {
+  if (rootHistoryCaseDiagnosticEventCount >= MAX_ROOT_HISTORY_CASE_DIAGNOSTIC_EVENTS) return
+  rootHistoryCaseDiagnosticEventCount += 1
+  const kind = failure ? ` kind=${failure}` : ""
+  process.stderr.write(`[root-history-pg] case=${name} event=${event} phase=${phase}${kind}\n`)
+}
+
+async function runRootHistoryCasePhase<T>(
+  scope: RootHistoryCaseScope,
+  phase: RootHistoryCasePhase,
+  run: () => Promise<T>,
+): Promise<T> {
+  writeRootHistoryCaseDiagnostic("start", scope.name, phase)
+  try {
+    const result = await run()
+    writeRootHistoryCaseDiagnostic("pass", scope.name, phase)
+    return result
+  } catch (error: unknown) {
+    writeRootHistoryCaseDiagnostic("failure", scope.name, phase, rootHistoryDiagnosticFailure(error))
+    throw error
+  }
+}
+
+function rootHistoryCase(
+  name: RootHistoryCaseName,
+  run: (scope: RootHistoryCaseScope) => Promise<void>,
+  timeout?: number,
+): void {
+  it(name === "typed_contracts" ? "filters changed typed contracts before the indexed limit and keeps fallback recall bounded"
+    : name === "readiness_reset" ? "holds readiness through indexed candidate selection while an explicit reset is attempted"
+      : name === "cross_session_window" ? "filters more than 64 newer cross-session wrong-origin rows before loading graphs"
+        : "keeps matching scheduled history behind malformed and mismatched rows in indexed and legacy windows",
+  async () => { await run({ name }) }, timeout)
+}
+
 function writeRootHistoryDiagnostic(
   event: "start" | "pass" | "near_timeout" | "failure",
   stage: RootHistoryDiagnosticStage,
@@ -1585,7 +1632,7 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
     })
   })
 
-  it("filters changed typed contracts before the indexed limit and keeps fallback recall bounded", async () => {
+  rootHistoryCase("typed_contracts", async scope => {
     const requirements = (candidateMinimum: number, reverse = false) => {
       const rows = [
         { id: "candidate-count", check: { kind: "candidate_count_gte", minimum: candidateMinimum } },
@@ -1607,27 +1654,31 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
     const originalInput = { goal: objective, successCriteria: criteria }
 
     expect(sources).toHaveLength(67)
-    await updateCurrentTurn("user", currentInput)
+    await runRootHistoryCasePhase(scope, "setup", () => updateCurrentTurn("user", currentInput))
     try {
-      await insertSourcesInBoundedBatches(sources)
-      await projectSources(sources)
+      await runRootHistoryCasePhase(scope, "source_insert", () => insertSourcesInBoundedBatches(sources))
+      await runRootHistoryCasePhase(scope, "projection", () => projectSources(sources))
       const input: DirectRootTaskHistoryLoadInput = { lease, rootTaskId: currentRootTaskId,
         rootAttemptCount: 2, stepId: currentStepId, now: new Date(), objectiveHistoryIndexEnabled: true }
 
-      const indexed = await withObjectiveHistoryIndexReady(() => createPgDirectRootTaskHistoryStore(pool!).load(input))
+      const indexed = await runRootHistoryCasePhase(scope, "indexed_read",
+        () => withObjectiveHistoryIndexReady(() => createPgDirectRootTaskHistoryStore(pool!).load(input)))
       expect(indexed.map(item => item.sourceTurnId)).toEqual([exactRecent.turnId, exactOld.turnId])
 
-      const fallback = await createPgDirectRootTaskHistoryStore(pool!).load({ ...input, objectiveHistoryIndexEnabled: false })
+      const fallback = await runRootHistoryCasePhase(scope, "fallback_read",
+        () => createPgDirectRootTaskHistoryStore(pool!).load({ ...input, objectiveHistoryIndexEnabled: false }))
       expect(fallback.map(item => item.sourceTurnId)).toEqual([exactRecent.turnId, exactOld.turnId])
       expect(fallback.some(item => changed.some(source => source.turnId === item.sourceTurnId))).toBe(false)
     } finally {
-      try { await updateCurrentTurn("user", originalInput) }
-      finally { await deleteSourceFixtures(sources) }
+      await runRootHistoryCasePhase(scope, "cleanup", async () => {
+        try { await updateCurrentTurn("user", originalInput) }
+        finally { await deleteSourceFixtures(sources) }
+      })
     }
   })
 
-  it("holds readiness through indexed candidate selection while an explicit reset is attempted", async () => {
-    await withObjectiveHistoryIndexReady(async () => {
+  rootHistoryCase("readiness_reset", async scope => {
+    await runRootHistoryCasePhase(scope, "indexed_read", () => withObjectiveHistoryIndexReady(async () => {
       const readinessRead = gate(), continueCandidateSelection = gate()
       let readinessPaused = false
       let candidateSql: string | undefined
@@ -1645,44 +1696,50 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
       let resetter: PoolClient | undefined
       try {
         reader = createPgDirectRootTaskHistoryStore(observed).load(input)
-        await withTimeout(readinessRead.promise, "readiness row was not read")
+        await runRootHistoryCasePhase(scope, "readiness_read",
+          () => withTimeout(readinessRead.promise, "readiness row was not read"))
 
         resetter = await pool!.connect()
         await resetter.query("BEGIN")
         await resetter.query("SET LOCAL lock_timeout = '1000ms'")
         let resetError: unknown
         let resetCommitted = false
-        try {
-          await resetter.query(`UPDATE "agent_objective_history_index_readiness"
-            SET "isReady" = FALSE, "updatedAt" = CURRENT_TIMESTAMP
-            WHERE "indexName" = $1 AND "semanticsVersion" = $2`,
-          ["agent_turns_objective_history", OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION])
-          await resetter.query("COMMIT")
-          resetCommitted = true
-        } catch (error: unknown) {
-          resetError = error
-          await resetter.query("ROLLBACK").catch(() => undefined)
-        }
+        await runRootHistoryCasePhase(scope, "reset_attempt", async () => {
+          try {
+            await resetter!.query(`UPDATE "agent_objective_history_index_readiness"
+              SET "isReady" = FALSE, "updatedAt" = CURRENT_TIMESTAMP
+              WHERE "indexName" = $1 AND "semanticsVersion" = $2`,
+            ["agent_turns_objective_history", OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION])
+            await resetter!.query("COMMIT")
+            resetCommitted = true
+          } catch (error: unknown) {
+            resetError = error
+            await resetter!.query("ROLLBACK").catch(() => undefined)
+          }
+        })
         expect(resetCommitted).toBe(false)
         expect(errorCode(resetError)).toBe("55P03")
 
         continueCandidateSelection.open()
-        const history = await withTimeout(reader, "indexed candidate selection did not finish")
+        const history = await runRootHistoryCasePhase(scope, "candidate_read",
+          () => withTimeout(reader!, "indexed candidate selection did not finish"))
         expect(candidateSql).toContain('FROM "agent_turns" AS turn')
         expect(history.map(item => item.sourceTurnId)).toEqual([matching[1]!.turnId, matching[0]!.turnId])
       } finally {
-        continueCandidateSelection.open()
-        if (resetter) {
-          await resetter.query("ROLLBACK").catch(() => undefined)
-          resetter.release()
-        }
-        if (reader) await reader.catch(() => undefined)
+        await runRootHistoryCasePhase(scope, "cleanup", async () => {
+          continueCandidateSelection.open()
+          if (resetter) {
+            await resetter.query("ROLLBACK").catch(() => undefined)
+            resetter.release()
+          }
+          if (reader) await reader.catch(() => undefined)
+        })
       }
-    })
+    }))
   })
 
-  it("filters more than 64 newer cross-session wrong-origin rows before loading graphs", async () => {
-    await withObjectiveHistoryIndexReady(async () => {
+  rootHistoryCase("cross_session_window", async scope => {
+    await runRootHistoryCasePhase(scope, "indexed_read", () => withObjectiveHistoryIndexReady(async () => {
       const graphLoads: string[] = []
       const observed = observeQueries(pool!, async (sql, values) => {
         if (sql.includes('FROM "agent_items" AS item')) graphLoads.push(String(values?.[2]))
@@ -1701,10 +1758,10 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
       const fillerTurnIds = new Set(crossSessionWrongOriginFillers.map(source => source.turnId))
       expect(graphLoads.filter(turnId => fillerTurnIds.has(turnId))).toEqual([])
       expect(history.some(item => [crossWrongOrigin.turnId, future.turnId].includes(item.sourceTurnId))).toBe(false)
-    })
+    }))
   })
 
-  it("keeps matching scheduled history behind malformed and mismatched rows in indexed and legacy windows", async () => {
+  rootHistoryCase("scheduled_history", async scope => {
     const targetRoles = ["Platform Engineer"]
     const validSnapshot = scheduledSnapshot(targetRoles)
     const malformedSameSession: Source[] = Array.from({ length: 65 }, (_, index): Source => ({
@@ -1765,17 +1822,19 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
     const sources = [...malformedSameSession, ...mismatchedCriteria, hugeExponentMalformed,
       matchingSameSession, numericBoundaryMatch, matchingCrossSession]
     expect(sources).toHaveLength(264)
-    await insertSession(scheduledSessionId, userId, SCHEDULED_FIXTURE_EVENT_SEQUENCE)
-    await pool!.query(`UPDATE "agent_sessions" SET "eventSequence" = $2 WHERE "id" = $1`, [otherSessionId, SCHEDULED_FIXTURE_EVENT_SEQUENCE])
-    await insertSourcesInBoundedBatches(sources)
+    await runRootHistoryCasePhase(scope, "setup", () => insertSession(scheduledSessionId, userId, SCHEDULED_FIXTURE_EVENT_SEQUENCE))
+    await runRootHistoryCasePhase(scope, "setup", () =>
+      pool!.query(`UPDATE "agent_sessions" SET "eventSequence" = $2 WHERE "id" = $1`, [otherSessionId, SCHEDULED_FIXTURE_EVENT_SEQUENCE]))
+    await runRootHistoryCasePhase(scope, "source_insert", () => insertSourcesInBoundedBatches(sources))
     const hugeExponentInput = JSON.stringify(hugeExponentMalformed.input).replace('"minScore":70', '"minScore":1e10000')
     const preciseBoundaryInput = JSON.stringify(numericBoundaryMatch.input)
       .replace('"minScore":100', '"minScore":100.00000000000000000000000001')
       .replace('"dailyCap":10', '"dailyCap":10.00000000000000000000000001')
-    await updateTurnInputJson(hugeExponentMalformed.turnId, hugeExponentInput)
-    await updateTurnInputJson(numericBoundaryMatch.turnId, preciseBoundaryInput)
-    await projectSources(sources)
-    const scheduledLease = await insertScheduledCurrentTurn(scheduledTurnInput(validSnapshot))
+    await runRootHistoryCasePhase(scope, "setup", () => updateTurnInputJson(hugeExponentMalformed.turnId, hugeExponentInput))
+    await runRootHistoryCasePhase(scope, "setup", () => updateTurnInputJson(numericBoundaryMatch.turnId, preciseBoundaryInput))
+    await runRootHistoryCasePhase(scope, "projection", () => projectSources(sources))
+    const scheduledLease = await runRootHistoryCasePhase(scope, "setup",
+      () => insertScheduledCurrentTurn(scheduledTurnInput(validSnapshot)))
 
     try {
       for (const crossSession of [false, true]) {
@@ -1790,7 +1849,8 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
             ...(indexed ? { objectiveHistoryIndexEnabled: true } : { objectiveHistoryIndexEnabled: false }),
           }
           const run = () => createPgDirectRootTaskHistoryStore(observed).load(input)
-          const history = indexed ? await withObjectiveHistoryIndexReady(run) : await run()
+          const history = await runRootHistoryCasePhase(scope, indexed ? "indexed_read" : "fallback_read",
+            () => indexed ? withObjectiveHistoryIndexReady(run) : run())
           const expected = crossSession ? [matchingSameSession.turnId, matchingCrossSession.turnId] : [matchingSameSession.turnId]
           expect(new Set(history.map(item => item.sourceTurnId))).toEqual(new Set(expected))
           expect(graphLoads).toEqual(history.map(item => item.sourceTurnId))
@@ -1799,7 +1859,7 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
         }
       }
 
-      await updateScheduledCurrentTurn(scheduledTurnInput(numericBoundarySnapshot))
+      await runRootHistoryCasePhase(scope, "setup", () => updateScheduledCurrentTurn(scheduledTurnInput(numericBoundarySnapshot)))
       for (const crossSession of [false, true]) {
         for (const indexed of [false, true]) {
           const graphLoads: string[] = []
@@ -1812,13 +1872,14 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
             ...(indexed ? { objectiveHistoryIndexEnabled: true } : { objectiveHistoryIndexEnabled: false }),
           }
           const run = () => createPgDirectRootTaskHistoryStore(observed).load(input)
-          const history = indexed ? await withObjectiveHistoryIndexReady(run) : await run()
+          const history = await runRootHistoryCasePhase(scope, indexed ? "indexed_read" : "fallback_read",
+            () => indexed ? withObjectiveHistoryIndexReady(run) : run())
           expect(history.map(item => item.sourceTurnId)).toEqual([numericBoundaryMatch.turnId])
           expect(graphLoads).toEqual([numericBoundaryMatch.turnId])
         }
       }
     } finally {
-      await updateScheduledCurrentTurn(scheduledTurnInput(validSnapshot))
+      await runRootHistoryCasePhase(scope, "cleanup", () => updateScheduledCurrentTurn(scheduledTurnInput(validSnapshot)))
     }
 
     const manualSource: Source = {
@@ -1835,21 +1896,24 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
       input: { goal: objective, successCriteria: criteria }, startSequence: 495,
       terminalCreatedAt: new Date("2022-01-02T00:00:00.000Z"),
     }
-    await insertSource(manualSource)
-    await insertSource(legacyAutomationSource)
-    await projectSources([manualSource, legacyAutomationSource])
-    await updateCurrentTurn("automation", { goal: objective, successCriteria: criteria, automationRunMode: "manual" })
+    await runRootHistoryCasePhase(scope, "source_insert", async () => {
+      await insertSource(manualSource)
+      await insertSource(legacyAutomationSource)
+    })
+    await runRootHistoryCasePhase(scope, "projection", () => projectSources([manualSource, legacyAutomationSource]))
+    await runRootHistoryCasePhase(scope, "setup",
+      () => updateCurrentTurn("automation", { goal: objective, successCriteria: criteria, automationRunMode: "manual" }))
     try {
-      const legacyHistory = await createPgDirectRootTaskHistoryStore(pool!).load({
+      const legacyHistory = await runRootHistoryCasePhase(scope, "fallback_read", () => createPgDirectRootTaskHistoryStore(pool!).load({
         lease, rootTaskId: currentRootTaskId, rootAttemptCount: 2, stepId: currentStepId, now: new Date(),
         objectiveHistoryIndexEnabled: false,
-      })
+      }))
       expect(legacyHistory.map(item => item.sourceTurnId)).toContain(manualSource.turnId)
       expect(legacyHistory.map(item => item.sourceTurnId)).toContain(legacyAutomationSource.turnId)
-      const indexedHistory = await withObjectiveHistoryIndexReady(() => createPgDirectRootTaskHistoryStore(pool!).load({
+      const indexedHistory = await runRootHistoryCasePhase(scope, "indexed_read", () => withObjectiveHistoryIndexReady(() => createPgDirectRootTaskHistoryStore(pool!).load({
         lease, rootTaskId: currentRootTaskId, rootAttemptCount: 2, stepId: currentStepId, now: new Date(),
         objectiveHistoryIndexEnabled: true,
-      }))
+      })))
       expect(indexedHistory.map(item => item.sourceTurnId)).toContain(manualSource.turnId)
       expect(indexedHistory.map(item => item.sourceTurnId)).toContain(legacyAutomationSource.turnId)
       expect(indexedHistory.map(item => item.sourceTurnId)).toContain(matching[0]!.turnId)
@@ -1858,7 +1922,7 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
         matchingSameSession, numericBoundaryMatch, matchingCrossSession].map(source => source.turnId))
       expect(indexedHistory.some(item => scheduledTurnIds.has(item.sourceTurnId))).toBe(false)
     } finally {
-      await updateCurrentTurn("user", { goal: objective, successCriteria: criteria })
+      await runRootHistoryCasePhase(scope, "cleanup", () => updateCurrentTurn("user", { goal: objective, successCriteria: criteria }))
     }
   }, 30_000)
 })
