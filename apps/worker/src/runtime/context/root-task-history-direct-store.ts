@@ -4,6 +4,7 @@ import { projectLoadedRootTaskHistoryGraph, type LoadedRootTaskHistoryGraphProje
 import type { ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
 import type { RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import { readCertifiedRootTaskHistoryPacket } from "./root-task-history-certified-packet.js"
+import { withCertifiedRootTaskHistoryReadTransaction } from "./root-task-history-certified-read-transaction.js"
 import { projectRootTaskHistoryBranchReplacementEpisode } from "./root-task-history-branch-replacement-history.js"
 import { STEERING_RECONCILIATION_EVENT_TYPE, STEERING_RECONCILIATION_FAILED_BRANCH_REPAIR_SCHEMA_VERSION,
   parseSteeringReconciliationReceipt, steeringReconciliationDurableIdempotencyKey, steeringReconciliationId } from "../subagents/steering-reconciliation-contract.js"
@@ -178,11 +179,13 @@ export function createPgDirectRootTaskHistoryStore(pool: Pool) {
 
   return {
     async loadCertifiedWithClient(client: Client, input: Parameters<typeof readCertifiedRootTaskHistoryPacket>[1], lock: RootTaskHistoryChronologyLock) {
-      try {
-        validateRootTaskHistoryFenceInput(input.fenceInput)
-        await assertTenantScope(client, input.fenceInput.lease.userId)
-        return await readCertifiedRootTaskHistoryPacket(client, input, lock, source => outcomeForCandidate(client, input.fenceInput, source))
-      } catch { return { status: "unavailable" as const } }
+      return withCertifiedRootTaskHistoryReadTransaction(client, async () => {
+        try {
+          validateRootTaskHistoryFenceInput(input.fenceInput)
+          await assertTenantScope(client, input.fenceInput.lease.userId)
+          return await readCertifiedRootTaskHistoryPacket(client, input, lock, source => outcomeForCandidate(client, input.fenceInput, source))
+        } catch { return { status: "unavailable" as const } }
+      })
     },
     async loadWithClient(client: Client, input: DirectRootTaskHistoryLoadInput): Promise<readonly ValidatedRootTaskHistoryOutcome[]> {
       validateRootTaskHistoryFenceInput(input)
