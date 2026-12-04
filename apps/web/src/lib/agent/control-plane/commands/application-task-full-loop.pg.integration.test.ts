@@ -188,6 +188,8 @@ type FixtureStats = {
   reviewedGetCount: number
   reviewedMaterialExactCount: number
   reviewedSubmitCount: number
+  reviewedNativeSubmitCount: number
+  reviewedNativeExactCount: number
   blocked: string[]
   requests: string[]
   browserTrace: string[]
@@ -639,7 +641,7 @@ async function seedReviewedCandidate() {
   return { userId, resumeId }
 }
 
-async function startReviewedSource(label: "positive" | "denied"): Promise<ReviewedScenario> {
+async function startReviewedSource(label: "positive" | "denied" | "submit"): Promise<ReviewedScenario> {
   const { userId, resumeId } = await seedReviewedCandidate()
   if (!reviewedBridge) {
     await stopFixture(worker)
@@ -655,7 +657,8 @@ async function startReviewedSource(label: "positive" | "denied"): Promise<Review
   const scope = { userId, jobId: `full-loop-reviewed-job-${runId}-${label}`, sessionId: `full-loop-reviewed-session-${runId}-${label}` }
   reviewedScopes.push(scope)
   await testDb.job.create({ data: { id: scope.jobId, userId, company: "ApplyMate Synthetic Fixture Employer", role: "Software Engineer",
-    location: "Dublin", url: reviewedDestination, description: "Synthetic selected-job description for isolated reviewed form-fill testing.",
+    location: "Dublin", url: label === "submit" ? "https://boards.greenhouse.io/example-reviewed-submit/jobs/1" : reviewedDestination,
+    description: "Synthetic selected-job description for isolated reviewed form-fill testing.",
     keywords: "TypeScript", score: 92, workflowState: "ready_to_apply", status: "saved" } })
   await testDb.agentSession.create({ data: { id: scope.sessionId, userId, goal: "Review a synthetic job application", status: "running", source: "application_full_loop" } })
   const token = await signedBearer(userId)
@@ -1785,6 +1788,98 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (await turnQueue.isPaused()) await turnQueue.resume()
       reviewedQueuePaused = false
     }
+  }, 300_000)
+
+  it("submits the exact reviewed materials only after a separate approval to the isolated multipart receiver", async () => {
+    const scenario = await startReviewedSource("submit"), proof = await readReviewedSourceProof(scenario)
+    const { userId, sessionId, jobId, sourceTurnId, resumeId } = scenario
+    const { applicationTaskId, reviewTurnId, approve } = await issueReviewedWait(scenario, "submit")
+    const before = await requestFixtureStats()
+    const reviewDecision = await approve("submit")
+    expect(reviewDecision.status).toBe(202)
+    const accepted = await jsonResponse(reviewDecision)
+    expect(accepted.status === "approved" && accepted.turnId === reviewTurnId && accepted.disposition === "resolved").toBe(true)
+    const fill = await pollReviewed("reviewed_submit_fill_timeout", async () => {
+      const task = await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } })
+      if (task.status === "failed") throw new Error("reviewed_submit_fill_failed")
+      return task.status === "waiting_for_authorization" && task.checkpoint === "form_filled" ? task : null
+    }, 150_000)
+    const fillTurnId = fill.fillTurnId
+    if (!fillTurnId) throw new Error("reviewed_submit_fill_turn_missing")
+    expect(fill.userId === userId && fill.sessionId === sessionId && fill.jobId === jobId && fill.resumeId === resumeId
+      && fill.fillTurnUserId === userId && fill.fillTurnSessionId === sessionId).toBe(true)
+    const browserProofs = await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
+      type: "reviewed_application_fill_browser_started", actor: "worker" }, select: { data: true } })
+    expect(browserProofs).toHaveLength(1)
+    const binding = parseReviewedApplicationFillBrowserStartEvent(browserProofs[0]?.data)
+    expect(Boolean(binding && binding.userId === userId && binding.sessionId === sessionId && binding.jobId === jobId
+      && binding.applicationTaskId === applicationTaskId && binding.fillTurnId === fillTurnId
+      && canonicalJson(binding.proof) === canonicalJson(proof))).toBe(true)
+    if (!binding) throw new Error("reviewed_submit_binding_missing")
+    const approvals = await testDb.agentApproval.findMany({ where: { userId, sessionId, taskId: applicationTaskId,
+      turnId: fillTurnId, type: "submit_application" } })
+    expect(approvals).toHaveLength(1)
+    const submit = approvals[0]!
+    expect(submit.status === "pending" && submit.consumedAt === null && submit.decidedAt === null && submit.jobId === jobId).toBe(true)
+    expect(await testDb.agentItem.count({ where: { id: `agent-wait:approval:${submit.id}`, sessionId, turnId: fillTurnId,
+      type: "approval_request", status: "started" } })).toBe(1)
+    const material = await bindReviewedApplicationSubmissionMaterial(submit.payload, binding.proof)
+    const commitment = await hashReviewedApplicationMaterialProof(proof)
+    const manifest = await testDb.agentArtifact.findUniqueOrThrow({ where: { id: `application:${applicationTaskId}` } })
+    expect(Boolean(material && commitment && material.reviewedCoverLetterHash === commitment
+      && submit.materialHash === await hashApplicationSubmissionMaterial(material)
+      && isApplicationSubmissionManifest(manifest.content)
+      && canonicalJson(manifest.content) === canonicalJson({ schemaVersion: "agent-harness.application-submission.v2", ...material, answersHash: submit.answersHash })
+      && manifest.hash === `sha256:${submit.resourceHash}`)).toBe(true)
+    expect((await requestFixtureStats()).reviewedNativeSubmitCount).toBe(before.reviewedNativeSubmitCount)
+    await assertNoReviewedSubmit(sessionId, applicationTaskId, userId, jobId)
+
+    const token = await signedBearer(userId)
+    const { GET: getApproval } = await import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route")
+    const receiptResponse = await getApproval(apiRequest(`/api/agent/sessions/${sessionId}/approvals/${submit.id}`, token, "GET"), {
+      params: Promise.resolve({ id: sessionId, approvalId: submit.id }),
+    })
+    expect(receiptResponse.status).toBe(200)
+    const receiptNonce = jsonString(await jsonResponse(receiptResponse), "receiptNonce")
+    if (!receiptNonce) throw new Error("reviewed_submit_receipt_missing")
+    const { POST: approvalAction } = await import("@/app/api/agent/sessions/[id]/actions/route")
+    const actionPath = `/api/agent/sessions/${sessionId}/actions`
+    const action = { type: "approval_response", approvalId: submit.id, decision: "approved", receiptNonce }
+    const decide = () => approvalAction(apiRequest(actionPath, token, "POST", action), { params: Promise.resolve({ id: sessionId }) })
+    expect((await decide()).status).toBe(200)
+    const completed = await pollReviewed("reviewed_native_submit_timeout", async () => {
+      const attempt = await testDb.submissionAttempt.findUnique({ where: { receiptId: submit.id } })
+      if (attempt?.state === "failed") throw new Error("reviewed_native_submit_failed")
+      return attempt?.state === "submitted" && attempt.userId === userId && attempt.jobId === jobId ? attempt : null
+    }, 150_000)
+    expect(completed.responseRef !== null).toBe(true)
+    const outboxes = await testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" } })
+    expect(outboxes).toHaveLength(1)
+    const payload = jsonRecord(outboxes[0]!.payload)
+    const workerTaskId = jsonString(payload, "workerTaskId")
+    if (!payload || !workerTaskId) throw new Error("reviewed_submit_worker_task_missing")
+    expect(payload.applicationTaskId === applicationTaskId && payload.userId === userId && payload.jobId === jobId
+      && payload.sessionId === sessionId && payload.fillTurnId === fillTurnId && payload.receiptId === submit.id).toBe(true)
+    const terminals = await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId,
+      workerTaskId, approvalId: submit.id, constraintHash: payload.constraintHash })
+    expect(jsonRecord(terminals[0]?.data)?.terminalState).toBe("completed")
+    expect((await testDb.agentApproval.findUniqueOrThrow({ where: { id: submit.id } })).status).toBe("consumed")
+    expect(await testDb.applicationTask.count({ where: { id: applicationTaskId, userId, sessionId, jobId, fillTurnId,
+      status: "submitted", checkpoint: "submission_verified" } })).toBe(1)
+    const observed = await requestFixtureStats()
+    expect(observed.reviewedNativeSubmitCount - before.reviewedNativeSubmitCount).toBe(1)
+    expect(observed.reviewedNativeExactCount - before.reviewedNativeExactCount).toBe(1)
+    const replay = await decide()
+    expect(replay.status).toBe(200)
+    expect((await jsonResponse(replay)).duplicate).toBe(true)
+    await delay(1_000)
+    expect((await requestFixtureStats()).reviewedNativeSubmitCount - before.reviewedNativeSubmitCount).toBe(1)
+    const replayJobs = (await submitQueueJobs()).filter(job => jsonString(job.data, "applicationTaskId") === applicationTaskId)
+    expect(replayJobs.length === 1 && replayJobs[0]?.id === workerTaskId).toBe(true)
+    expect(await replayJobs[0]!.getState()).toBe("completed")
+    expect(await testDb.submissionAttempt.count({ where: { receiptId: submit.id, userId, jobId } })).toBe(1)
+    expect(await testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" } })).toBe(1)
+    expect(sourceTurnId === proof.sourceTurnId).toBe(true)
   }, 300_000)
 })
 
