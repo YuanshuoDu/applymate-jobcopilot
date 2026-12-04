@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   findFirst: vi.fn(),
   questionFindMany: vi.fn(),
   applicationTaskFindMany: vi.fn(),
+  approvalFindMany: vi.fn(),
   executionFindFirst: vi.fn(),
   deleteMany: vi.fn(),
   updateMany: vi.fn(),
@@ -26,6 +27,7 @@ vi.mock("@/lib/db", () => ({
     },
     agentRunQuestion: { findMany: mocks.questionFindMany },
     applicationTask: { findMany: mocks.applicationTaskFindMany },
+    agentApproval: { findMany: mocks.approvalFindMany },
     agentExecution: { findFirst: mocks.executionFindFirst },
   },
 }))
@@ -36,6 +38,35 @@ function getRequest() {
 
 const params = { params: Promise.resolve({ id: "session_1" }) }
 
+function session() {
+  return { id: "session_1", goal: "Goal", status: "completed", source: "user", memorySummary: "", qualityScore: null,
+    currentTaskId: null, createdAt: new Date("2026-11-12T10:00:00Z"), updatedAt: new Date("2026-11-12T10:00:00Z"),
+    completedAt: null, tasks: [], approvals: [] }
+}
+function submissionTask() {
+  return { id: "task_1", userId: "user_1", jobId: "job_1", sessionId: "session_1", fillTurnId: "turn_private",
+    fillTurnSessionId: "session_1", fillTurnUserId: "user_1", workerTaskId: "worker_private", status: "submitted",
+    checkpoint: "submission_verified", updatedAt: new Date("2026-11-12T10:00:00Z"), error: null, question: null,
+    job: { company: "Example", role: "Engineer" } }
+}
+function submissionEvidenceRow(task: ReturnType<typeof submissionTask>) {
+  const identity = { applicationTaskId: task.id, userId: task.userId, jobId: task.jobId, sessionId: task.sessionId,
+    fillTurnId: task.fillTurnId, workerTaskId: task.workerTaskId, approvalId: "approval_private", constraintHash: "hash_private" }
+  const execution = { ...identity, executionId: "execution_private" }
+  return { ...task, events: [
+    { id: "queued", type: "submission_queued", actor: "user", data: { ...identity, receiptId: "approval_private" } },
+    { id: "started", type: "submission_execution_started", actor: "worker", data: execution },
+    { id: "settled", type: "submission_execution_settled", actor: "worker", data: execution },
+    { id: "evidence", type: "submission_evidence_recorded", actor: "worker", data: { schemaVersion: 1, ...execution,
+      attemptId: "attempt_private", artifactHash: "artifact_private", workerReport: "recorded_submitted", localRecord: "correlated", siteOutcome: "unverified" } },
+  ] }
+}
+function submissionApproval() {
+  return { id: "approval_private", userId: "user_1", sessionId: "session_1", taskId: "task_1", turnId: "turn_private",
+    jobId: "job_1", toolCallId: "application-submit:task_1", type: "submit_application", status: "consumed",
+    scopeHash: "hash_private", resourceHash: "artifact_private" }
+}
+
 describe("agent session detail API", () => {
   beforeEach(() => {
     vi.resetModules()
@@ -43,6 +74,7 @@ describe("agent session detail API", () => {
     mocks.findFirst.mockReset()
     mocks.questionFindMany.mockReset()
     mocks.applicationTaskFindMany.mockReset()
+    mocks.approvalFindMany.mockReset().mockResolvedValue([])
     mocks.executionFindFirst.mockReset()
     mocks.deleteMany.mockReset()
     mocks.updateMany.mockReset()
@@ -187,6 +219,55 @@ describe("agent session detail API", () => {
     await expect(res.json()).resolves.toMatchObject({
       session: { id: "session_1", questions: [], applicationTasks: [], execution: null },
     })
+  })
+
+  it("projects the exact owned submission evidence without exposing its private binding", async () => {
+    const task = submissionTask()
+    mocks.findFirst.mockResolvedValueOnce(session())
+    mocks.applicationTaskFindMany.mockResolvedValueOnce([task]).mockResolvedValueOnce([submissionEvidenceRow(task)])
+    mocks.approvalFindMany.mockResolvedValueOnce([submissionApproval()])
+    const { GET } = await import("./route")
+    const response = await GET(getRequest() as never, params)
+    const body = await response.json()
+    expect(body.session.applicationTasks).toEqual([{ id: "task_1", status: "submitted", checkpoint: "submission_verified",
+      error: null, question: null, job: { company: "Example", role: "Engineer" }, submissionEvidence: {
+        visible: true, availability: "available", workerReport: "submitted", localRecord: "recorded", employerReceipt: "unverified",
+      } }])
+    expect(mocks.applicationTaskFindMany.mock.calls[0]?.[0]).toMatchObject({ where: { userId: "user_1", sessionId: "session_1" }, take: 20 })
+    expect(mocks.applicationTaskFindMany.mock.calls[1]?.[0]).toMatchObject({ where: { userId: "user_1", id: { in: ["task_1"] } } })
+    expect(JSON.stringify(body)).not.toMatch(/turn_private|worker_private|attempt_private|approval_private|execution_private|artifact_private|hash_private|submission_evidence_recorded/)
+  })
+
+  it.each(["missing", "stale", "foreign", "wrong_binding", "missing_event", "duplicate", "unavailable"])("keeps %s evidence unknown without changing the task", async failure => {
+    const task = { ...submissionTask(), ...(failure === "wrong_binding" ? { fillTurnUserId: "foreign" } : {}) }
+    const row = submissionEvidenceRow(task)
+    mocks.findFirst.mockResolvedValueOnce(session())
+    mocks.applicationTaskFindMany.mockResolvedValueOnce([task])
+    if (failure === "unavailable") mocks.applicationTaskFindMany.mockRejectedValueOnce(new Error("private error"))
+    else mocks.applicationTaskFindMany.mockResolvedValueOnce(failure === "missing" ? [] : [{ ...row,
+      ...(failure === "stale" ? { updatedAt: new Date("2026-11-12T10:01:00Z") } : {}),
+      ...(failure === "foreign" ? { fillTurnUserId: "foreign" } : {}),
+      ...(failure === "missing_event" ? { events: row.events.slice(0, -1) } : {}),
+      ...(failure === "duplicate" ? { events: [...row.events, { ...row.events[3]!, id: "duplicate" }] } : {}) }])
+    mocks.approvalFindMany.mockResolvedValueOnce([submissionApproval()])
+    const { GET } = await import("./route")
+    const response = await GET(getRequest() as never, params)
+    expect(response.status).toBe(200)
+    const body = await response.json()
+    expect(body.session.applicationTasks[0]).toMatchObject({ status: "submitted", checkpoint: "submission_verified",
+      submissionEvidence: { visible: true, availability: failure === "unavailable" ? "unavailable" : "unknown",
+        workerReport: "unknown", localRecord: "unknown", employerReceipt: "unverified" } })
+    expect(JSON.stringify(body)).not.toContain("private error")
+  })
+
+  it("omits an application row outside the authenticated Session before reading its evidence", async () => {
+    mocks.findFirst.mockResolvedValueOnce(session())
+    mocks.applicationTaskFindMany.mockResolvedValueOnce([{ ...submissionTask(), sessionId: "another-session" }])
+    const { GET } = await import("./route")
+    const response = await GET(getRequest() as never, params)
+    expect((await response.json()).session.applicationTasks).toEqual([])
+    expect(mocks.applicationTaskFindMany).toHaveBeenCalledTimes(1)
+    expect(mocks.approvalFindMany).not.toHaveBeenCalled()
   })
 
   it("returns 404 when the session is not owned by the user", async () => {

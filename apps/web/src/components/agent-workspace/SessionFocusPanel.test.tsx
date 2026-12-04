@@ -7,7 +7,7 @@ import type { TimelineConnection } from './v2/timeline-reducer'
 
 const mocks = vi.hoisted(() => ({ useApi: vi.fn(), formQuestionFields: vi.fn() }))
 vi.mock('@/lib/hooks', () => ({ useApi: mocks.useApi }))
-vi.mock('@/lib/i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
+vi.mock('@/lib/i18n', () => ({ useI18n: () => ({ t: (key: string) => key, lang: 'en' }) }))
 vi.mock('@/lib/agent/application-task-input', () => ({ formQuestionFields: mocks.formQuestionFields }))
 
 type ApplicationTask = {
@@ -16,6 +16,7 @@ type ApplicationTask = {
   checkpoint: string | null
   error: string | null
   question: unknown
+  submissionEvidence?: unknown
   job: { company: string; role: string }
 }
 
@@ -128,6 +129,19 @@ describe('SessionFocusPanel application fill retry', () => {
     const html = renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
     expect(html).not.toContain('submission_uncertain')
     expect(html).not.toContain('data-submission-recovery')
+  })
+
+  it('displays the scoped submission evidence beside its own application only', () => {
+    installSession([{ ...task('submitted', 'submission_verified'), submissionEvidence: {
+      visible: true, availability: 'available', workerReport: 'submitted', localRecord: 'recorded', employerReceipt: 'unverified',
+    } }, { ...task('waiting_for_user', 'submission_uncertain'), id: 'other', job: { company: 'Other', role: 'Designer' },
+      submissionEvidence: { visible: true, availability: 'unknown', workerReport: 'unknown', localRecord: 'unknown', employerReceipt: 'unverified' } }])
+    const html = renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+    expect(html).toContain('System recorded a submission')
+    expect(html).toContain('Not verified')
+    expect(html).toContain('Unknown')
+    expect(html).toContain('Confirm and start fresh fill for review')
+    expect(html.indexOf('System recorded a submission')).toBeLessThan(html.indexOf('Other'))
   })
 
   it.each([
