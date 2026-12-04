@@ -8,6 +8,7 @@ vi.mock("../session-control/pause-recovery.js", () => ({ reconcilePendingSession
 import { dispatchPendingTurnOutbox, persistTurnDispatch, reclaimExpiredTurns, repairLegacyTurnDispatchAggregates, recoverTurnQueue, turnJobId } from "./recovery-scanner.js"
 import { markTurnDispatchClaimed } from "./turn-queue.js"
 import * as delivery from "./recovery-scanner-delivery.js"
+import * as publishedRedrive from "./active-reviewed-fill-published-redrive.js"
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
@@ -178,17 +179,21 @@ describe("Turn recovery scanner", () => {
 
   it("maps only the explicit private scanner option to the linked delivery lane", async () => {
     const dispatch = vi.spyOn(delivery, "dispatchPendingTurnOutbox").mockResolvedValue(0)
+    const redrive = vi.spyOn(publishedRedrive, "redrivePublishedActiveReviewedFillDispatches").mockResolvedValue(0)
     try {
       const disabled = pool(), queue = { add: vi.fn() }, now = new Date("2026-09-01T00:00:00.000Z")
       await recoverTurnQueue(disabled.pool, queue, "owner", now)
       expect(dispatch).toHaveBeenLastCalledWith(disabled.pool, queue)
       await recoverTurnQueue(disabled.pool, queue, "owner", now, { activeReviewedFillDispatchRecovery: false })
       expect(dispatch).toHaveBeenLastCalledWith(disabled.pool, queue)
+      expect(redrive).not.toHaveBeenCalled()
       const enabled = pool()
       await recoverTurnQueue(enabled.pool, queue, "owner", now, { activeReviewedFillDispatchRecovery: true })
       expect(dispatch).toHaveBeenLastCalledWith(enabled.pool, queue, 50, { activeReviewedFill: true })
+      expect(redrive).toHaveBeenCalledOnce()
+      expect(redrive).toHaveBeenCalledWith(enabled.pool, queue, 50)
       expect(enabled.calls.some(([sql]) => sql.includes('FROM "agent_outbox" AS reclaim') && sql.includes("submission_terminal_observed"))).toBe(true)
-    } finally { dispatch.mockRestore() }
+    } finally { dispatch.mockRestore(); redrive.mockRestore() }
   })
 
   it("persists a deduplicated dispatch intent before queueing", async () => {

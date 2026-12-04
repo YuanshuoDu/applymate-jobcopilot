@@ -5,6 +5,7 @@ import type { LeasePool } from "./lease.js"
 import { TURN_DISPATCH_MAX_BATCH, type TurnDispatchQueue } from "./recovery-scanner-common.js"
 import { ensureQueuedTurnDispatches, stageActiveReviewedFillDispatches } from "./recovery-scanner-queue-repair.js"
 import { dispatchPendingTurnOutbox } from "./recovery-scanner-delivery.js"
+import { redrivePublishedActiveReviewedFillDispatches } from "./active-reviewed-fill-published-redrive.js"
 import { reconcilePendingSessionControls } from "../session-control/pause-recovery.js"
 import {
   persistTurnDispatch,
@@ -58,7 +59,12 @@ export async function recoverTurnQueue(
   const dispatched = options.activeReviewedFillDispatchRecovery === true
     ? await dispatchPendingTurnOutbox(pool, queue, TURN_DISPATCH_MAX_BATCH, { activeReviewedFill: true })
     : await dispatchPendingTurnOutbox(pool, queue)
-  return { reclaimed: reclaimed.length, repaired, dispatched }
+  let redriven = 0
+  if (options.activeReviewedFillDispatchRecovery === true) {
+    try { redriven = await redrivePublishedActiveReviewedFillDispatches(pool, queue, TURN_DISPATCH_MAX_BATCH) }
+    catch { console.error("[turn-recovery] active reviewed Fill redrive scan failed") }
+  }
+  return { reclaimed: reclaimed.length, repaired: repaired + redriven, dispatched }
 }
 
 export function startTurnRecoveryScanner(
