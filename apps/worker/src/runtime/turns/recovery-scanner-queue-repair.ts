@@ -1,8 +1,14 @@
 import { randomUUID } from "node:crypto"
+import { acquireSourceMaterialFence } from "../../db/source-material-fence.js"
 
 import type { LeasePool, TurnJobPayload } from "./lease.js"
 import { RUNNABLE_SESSION } from "../session-gate.js"
 import { beginReviewedFillRecoveryFence, rearmReviewedFillRecoveryDispatch } from "./recovery-scanner-reviewed-fill.js"
+import { readActiveReviewedFillReclaimReceipt } from "./active-reviewed-fill-reclaim-receipt.js"
+import {
+  armActiveReviewedFillDispatchLink,
+  type ActiveReviewedFillDispatchLink,
+} from "./active-reviewed-fill-dispatch-link.js"
 import {
   TURN_DISPATCH_TOPIC,
   turnDispatchKey,
@@ -19,6 +25,50 @@ type QueuedTurnRow = {
   dispatchPublishedAt: string | null
   turnLeaseVersion: number
   turnRevision: number
+}
+
+export type PreparedActiveReviewedFillDispatch = Readonly<{
+  link: ActiveReviewedFillDispatchLink
+  payload: TurnJobPayload
+  jobId: string
+}>
+
+/** Prepare one exact private generation for a future guarded delivery caller; this is intentionally unwired. */
+export async function prepareActiveReviewedFillDispatch(
+  pool: LeasePool,
+  scope: Readonly<{ sessionId: string; turnId: string }>,
+): Promise<PreparedActiveReviewedFillDispatch | null> {
+  if (!validScopeId(scope.sessionId) || !validScopeId(scope.turnId)) return null
+  return withTransaction(pool, async client => {
+    const owner = await client.query<{ id: string; sessionId: string; userId: string }>(
+      `SELECT turn."id",turn."sessionId",turn."userId" FROM "agent_turns" AS turn
+       JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+       WHERE turn."id"=$1 AND turn."sessionId"=$2 LIMIT 2`, [scope.turnId, scope.sessionId],
+    )
+    if (owner.rows.length !== 1 || owner.rows[0]?.id !== scope.turnId || owner.rows[0]?.sessionId !== scope.sessionId
+      || !validScopeId(owner.rows[0]?.userId)) return null
+
+    const userId = owner.rows[0].userId
+    await client.query("SELECT set_config('app.user_id',$1,true)", [userId])
+    await acquireSourceMaterialFence(client, [userId])
+    const reclaim = await readActiveReviewedFillReclaimReceipt(client, {
+      userId, sessionId: scope.sessionId, turnId: scope.turnId,
+    })
+    if (!reclaim) return null
+
+    const link = await armActiveReviewedFillDispatchLink(client, reclaim)
+    if (!link) return null
+    if (link.userId !== userId || link.sessionId !== scope.sessionId || link.turnId !== scope.turnId) {
+      throw new Error("active_reviewed_fill_dispatch_link_scope_mismatch")
+    }
+    const payload: TurnJobPayload = { turnId: link.turnId, sessionId: link.sessionId, ownerId: link.dispatchOwnerId }
+    return Object.freeze({ link, payload: Object.freeze(payload), jobId: turnJobId(link.turnId, link.dispatchGeneration) })
+  })
+}
+
+function validScopeId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value === value.trim() && value.length <= 512
+    && !/[\u0000-\u001f\u007f]/.test(value)
 }
 
 // BullMQ reports jobs stored in a globally paused queue's `paused` list as `waiting`.

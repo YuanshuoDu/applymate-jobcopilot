@@ -1,9 +1,19 @@
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import type { LeasePool } from "./lease.js"
 import { dispatchPendingTurnOutbox } from "./recovery-scanner-delivery.js"
-import { ensureQueuedTurnDispatches } from "./recovery-scanner-queue-repair.js"
+import { ensureQueuedTurnDispatches, prepareActiveReviewedFillDispatch } from "./recovery-scanner-queue-repair.js"
 import { attachTurnDispatchStateProbe, turnJobId, type TurnDispatchQueue } from "./recovery-scanner-common.js"
+import { readActiveReviewedFillReclaimReceipt, type ActiveReviewedFillReclaimRecord } from "./active-reviewed-fill-reclaim-receipt.js"
+import { armActiveReviewedFillDispatchLink, type ActiveReviewedFillDispatchLink } from "./active-reviewed-fill-dispatch-link.js"
+
+vi.mock("./active-reviewed-fill-reclaim-receipt.js", () => ({ readActiveReviewedFillReclaimReceipt: vi.fn() }))
+vi.mock("./active-reviewed-fill-dispatch-link.js", () => ({ armActiveReviewedFillDispatchLink: vi.fn() }))
+
+beforeEach(() => {
+  vi.mocked(readActiveReviewedFillReclaimReceipt).mockReset()
+  vi.mocked(armActiveReviewedFillDispatchLink).mockReset()
+})
 
 type DispatchState = { id: string; idempotencyKey: string; aggregateId: string; attemptCount: number; publishedAt: string | null; payload: unknown }
 type ReservedPrivateRow = { idempotencyKey: string; topic: string }
@@ -97,6 +107,30 @@ function queueWithBullMqState(state: string) {
   const source = { add: vi.fn(), getJob }
   const queue = attachTurnDispatchStateProbe(source)
   return { queue, getJob, getState }
+}
+
+function activePreparationPool(ownerRows: Array<{ id: string; sessionId: string; userId: string }> = [
+  { id: "turn_1", sessionId: "session_1", userId: "user_1" },
+]) {
+  const events: string[] = []
+  const client = {
+    query: vi.fn(async (sql: string) => {
+      if (sql === "BEGIN") events.push("begin")
+      else if (sql.includes('FROM "agent_turns" AS turn')) {
+        events.push("discover-owner")
+        return { rows: ownerRows, rowCount: ownerRows.length }
+      } else if (sql.includes("set_config('app.user_id'")) events.push("set-tenant")
+      else if (sql.includes("pg_advisory_xact_lock")) events.push("source-fence")
+      else if (sql.includes("pg_current_xact_id()::text AS transaction_id")) events.push("verify-fence")
+      else if (sql === "COMMIT") events.push("commit")
+      else if (sql === "ROLLBACK") events.push("rollback")
+      else throw new Error("unexpected SQL in active preparation harness")
+      return { rows: [{ transaction_id: "77" }], rowCount: 1 }
+    }),
+    release: vi.fn(),
+  }
+  const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool
+  return { pool, client, events }
 }
 
 describe("queued Turn dispatch repair", () => {
@@ -259,6 +293,100 @@ describe("queued Turn dispatch repair", () => {
     expect(insert?.[0]).toContain('private_receipt."idempotencyKey" IN')
     expect(insert?.[0]).not.toContain('private_receipt."topic"')
     expect(fake.state.dispatch).toBeNull()
+  })
+
+  it("prepares one exact active generation under the source fence without publishing it", async () => {
+    const fake = activePreparationPool()
+    const reclaim = { outboxId: "reclaim-physical", idempotencyKey: "active-reviewed-fill-reclaim:v1:turn_1:5:exec_1",
+      receipt: { userId: "user_1", sessionId: "session_1", turnId: "turn_1" } } as ActiveReviewedFillReclaimRecord
+    const link = { schemaVersion: "agent-harness.v2.active-reviewed-fill-dispatch-link.v1", state: "armed",
+      reclaimOutboxId: reclaim.outboxId, reclaimIdempotencyKey: reclaim.idempotencyKey, userId: "user_1",
+      sessionId: "session_1", turnId: "turn_1", rootTaskId: "root_1", turnOwnerId: "worker_old",
+      queuedStatus: "queued", queuedLeaseOwnerId: null, queuedLeaseStartedAt: null, queuedLeaseExpiresAt: null,
+      queuedLeaseVersion: 6, queuedRevision: 20, priorDispatchId: "dispatch_1", priorDispatchKey: "turn-dispatch:turn_1",
+      priorDispatchOwnerId: "worker_old", priorDispatchAttemptCount: 11, priorDispatchPublishedAt: new Date(0).toISOString(),
+      dispatchId: "dispatch_1", dispatchKey: "turn-dispatch:turn_1", dispatchOwnerId: `active-reviewed-fill-recovery:${reclaim.outboxId}`,
+      dispatchGeneration: 12 } as ActiveReviewedFillDispatchLink
+    vi.mocked(readActiveReviewedFillReclaimReceipt).mockImplementation(async (_client, scope) => {
+      fake.events.push("read-reclaim")
+      expect(scope).toEqual({ userId: "user_1", sessionId: "session_1", turnId: "turn_1" })
+      return reclaim
+    })
+    vi.mocked(armActiveReviewedFillDispatchLink).mockImplementation(async (_client, basis) => {
+      fake.events.push("arm-companion")
+      expect(basis).toBe(reclaim)
+      return link
+    })
+
+    const result = await prepareActiveReviewedFillDispatch(fake.pool, { sessionId: "session_1", turnId: "turn_1" })
+
+    expect(result).toEqual({ link, payload: { turnId: "turn_1", sessionId: "session_1", ownerId: link.dispatchOwnerId },
+      jobId: turnJobId("turn_1", 12) })
+    expect(fake.events).toEqual(["begin", "discover-owner", "set-tenant", "source-fence", "verify-fence", "read-reclaim", "arm-companion", "commit"])
+    expect(fake.client.release).toHaveBeenCalledOnce()
+    expect(fake.client.query.mock.calls.some(([sql]) => String(sql).includes("queue.add"))).toBe(false)
+  })
+
+  it.each([
+    { label: "missing", rows: [] as Array<{ id: string; sessionId: string; userId: string }> },
+    { label: "ambiguous", rows: [
+      { id: "turn_1", sessionId: "session_1", userId: "user_1" },
+      { id: "turn_1", sessionId: "session_1", userId: "user_2" },
+    ] },
+  ])("does not arm when the initial owner lookup is $label", async ({ rows }) => {
+    const fake = activePreparationPool(rows)
+
+    await expect(prepareActiveReviewedFillDispatch(fake.pool, { sessionId: "session_1", turnId: "turn_1" })).resolves.toBeNull()
+
+    expect(readActiveReviewedFillReclaimReceipt).not.toHaveBeenCalled()
+    expect(armActiveReviewedFillDispatchLink).not.toHaveBeenCalled()
+    expect(fake.events).toEqual(["begin", "discover-owner", "commit"])
+  })
+
+  it("does not arm a missing private reclaim receipt", async () => {
+    const fake = activePreparationPool()
+    vi.mocked(readActiveReviewedFillReclaimReceipt).mockImplementation(async () => {
+      fake.events.push("read-reclaim")
+      return null
+    })
+
+    await expect(prepareActiveReviewedFillDispatch(fake.pool, { sessionId: "session_1", turnId: "turn_1" })).resolves.toBeNull()
+
+    expect(armActiveReviewedFillDispatchLink).not.toHaveBeenCalled()
+    expect(fake.events).toEqual(["begin", "discover-owner", "set-tenant", "source-fence", "verify-fence", "read-reclaim", "commit"])
+  })
+
+  it("rolls back if the armed link contradicts its tenant or Turn scope", async () => {
+    const fake = activePreparationPool()
+    const reclaim = { outboxId: "reclaim-physical", idempotencyKey: "active-reviewed-fill-reclaim:v1:turn_1:5:exec_1",
+      receipt: { userId: "user_1", sessionId: "session_1", turnId: "turn_1" } } as ActiveReviewedFillReclaimRecord
+    vi.mocked(readActiveReviewedFillReclaimReceipt).mockImplementation(async () => {
+      fake.events.push("read-reclaim")
+      return reclaim
+    })
+    vi.mocked(armActiveReviewedFillDispatchLink).mockImplementation(async () => {
+      fake.events.push("arm-companion")
+      return { userId: "foreign_user", sessionId: "session_1", turnId: "turn_1" } as ActiveReviewedFillDispatchLink
+    })
+
+    await expect(prepareActiveReviewedFillDispatch(fake.pool, { sessionId: "session_1", turnId: "turn_1" }))
+      .rejects.toThrow("active_reviewed_fill_dispatch_link_scope_mismatch")
+
+    expect(fake.events).toEqual(["begin", "discover-owner", "set-tenant", "source-fence", "verify-fence", "read-reclaim", "arm-companion", "rollback"])
+    expect(fake.client.release).toHaveBeenCalledOnce()
+  })
+
+  it("keeps the preparation seam dormant in ordinary queue repair", async () => {
+    vi.mocked(readActiveReviewedFillReclaimReceipt).mockClear()
+    vi.mocked(armActiveReviewedFillDispatchLink).mockClear()
+    const fake = fixture()
+    const queue: TurnDispatchQueue = { add: vi.fn(), getJobState: vi.fn().mockResolvedValue("active") }
+
+    await ensureQueuedTurnDispatches(fake.pool, queue, "ordinary_recovery", 10)
+
+    expect(readActiveReviewedFillReclaimReceipt).not.toHaveBeenCalled()
+    expect(armActiveReviewedFillDispatchLink).not.toHaveBeenCalled()
+    expect(queue.add).not.toHaveBeenCalled()
   })
 
   it("re-arms only a canonical-pinned automation dispatch", async () => {
