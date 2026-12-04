@@ -46,7 +46,7 @@ export function agendaSupersessionKey(stepId: string): string { return "step-age
 
 /** No retirement authority escapes until the exact Step close and causal event both commit. */
 export async function commitAgendaRetirement(pool: Pick<pg.Pool, "connect">, owner: ExecutionOwnerFence, proof: PreAgendaStepResume,
-  append: (client: Client, input: TurnEngineEventInput) => Promise<{ id: string }>): Promise<Error | undefined> {
+  append: (client: pg.PoolClient, input: TurnEngineEventInput) => Promise<{ id: string }>): Promise<Error | undefined> {
   const client = await pool.connect(); let committed = false, commitAttempted = false, discard: Error | undefined
   try {
     await client.query("BEGIN")

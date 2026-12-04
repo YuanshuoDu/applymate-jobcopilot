@@ -61,6 +61,7 @@ describe("exact committed agenda supersession", () => {
       if (tag === "COMMIT") {
         const committed = await commitAgendaRetirement(pool, owner, proof, append)
         expect(readCommittedAgendaRetirement(committed)).toMatchObject({ stepId: step.id, agendaEventId: agenda.eventId })
+        expect(append).toHaveBeenCalledWith(client, expect.anything())
         expect(await commitAgendaRetirement(pool, owner, proof, append)).toBeUndefined()
         expect(append).toHaveBeenCalledTimes(1)
       } else {
