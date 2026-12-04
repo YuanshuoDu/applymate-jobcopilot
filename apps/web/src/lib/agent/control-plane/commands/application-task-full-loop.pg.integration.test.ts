@@ -1631,6 +1631,19 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const scenario = await startReviewedSource("positive"), proof = await readReviewedSourceProof(scenario)
     const { userId, sessionId, jobId, sourceTurnId, resumeId } = scenario
     const { approvalId, waitItemId, reviewTurnId, applicationTaskId, approve } = await issueReviewedWait(scenario, "positive")
+    const { GET: getApplicationTasks } = await import("@/app/api/agent/application-tasks/route")
+    const assertDeliveryProjection = async (pending: boolean) => {
+      const path = `/api/agent/application-tasks?projection=reviewed-fill-delivery&sessionId=${encodeURIComponent(sessionId)}`
+      const response = await getApplicationTasks(apiRequest(path, scenario.token, "GET"))
+      expect(response.status).toBe(200)
+      expect(response.headers.get("cache-control")).toBe("no-store, private")
+      const body = await jsonResponse(response)
+      const tasks = body.tasks
+      const entry = Array.isArray(tasks) && tasks.length === 1 ? jsonRecord(tasks[0]) : null
+      expect(Object.keys(body).length === 1 && Array.isArray(tasks) && (pending
+        ? Boolean(entry && Object.keys(entry).length === 2 && entry.id === applicationTaskId && entry.reviewedFillDelivery === "pending")
+        : tasks.length === 0)).toBe(true)
+    }
     const before = await requestFixtureStats()
     if (!turnQueue || !worker) throw new Error("reviewed_worker_or_turn_queue_unavailable")
     const original = worker
@@ -1654,6 +1667,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         .toEqual({ publishedAt: null, attemptCount: 0 })
       expect(await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId }, select: { fillTurnId: true } }))
         .toEqual({ fillTurnId: null })
+      await assertDeliveryProjection(true)
       expect(await testDb.agentInput.count({ where: { userId, sessionId, clientMessageId: handoff.idempotencyKey } })).toBe(0)
       expect(await testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { status: true, consumedAt: true } }))
         .toEqual({ status: "approved", consumedAt: null })
@@ -1694,6 +1708,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const queuedTask = await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } })
       const fillTurnId = queuedTask.fillTurnId
       if (!fillTurnId) throw new Error("reviewed_fill_turn_missing")
+      expect(queuedTask.userId === userId && queuedTask.sessionId === sessionId && queuedTask.jobId === jobId
+        && queuedTask.fillTurnUserId === userId && queuedTask.fillTurnSessionId === sessionId).toBe(true)
+      expect(await testDb.agentTurn.count({ where: { id: fillTurnId, userId, sessionId } })).toBe(1)
+      await assertDeliveryProjection(false)
       expect((await requestFixtureStats()).reviewedGetCount).toBe(before.reviewedGetCount)
       expect(await testDb.applicationTaskEvent.count({ where: { taskId: applicationTaskId, type: "reviewed_application_fill_browser_started" } })).toBe(0)
       await assertNoReviewedSubmit(sessionId, applicationTaskId, userId, jobId)
