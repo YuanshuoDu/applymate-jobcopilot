@@ -50,6 +50,105 @@ describe("bounded objective restart observer", () => {
     expect(JSON.stringify(report.mock.calls)).not.toContain("private-data")
   })
 
+  it("classifies a non-null agenda rejection without exposing durable values", async () => {
+    const report = vi.fn(), originalQuery = vi.fn(async () => ({ rows: [] }))
+    let resolveDiagnostic: () => void = () => {}
+    const diagnosticDone = new Promise<void>(resolve => { resolveDiagnostic = resolve })
+    const diagnosticQuery = vi.fn(async (sql: unknown) => {
+      if (String(sql).includes("WITH step_rows")) return { rows: [{ stepFieldsOk: true, startCount: 1, identityOk: true, payloadOk: true,
+        profileOk: true, closedOk: true, agendaOrderOk: true, agendaBindingOk: true, causeOk: true }] }
+      if (String(sql) === "COMMIT" || String(sql) === "ROLLBACK") resolveDiagnostic()
+      return { rows: [] }
+    })
+    const originalClient = { query: originalQuery, release: vi.fn() }, diagnosticClient = { query: diagnosticQuery, release: vi.fn() }
+    const pool = { connect: vi.fn().mockResolvedValueOnce(originalClient).mockResolvedValueOnce(diagnosticClient) }
+    const observer = createBoundedAgendaRestartObserver({ ...scope, report })
+    const sql = 'FROM "agent_steps" AS step JOIN "agent_events" AS started later."id" IS DISTINCT FROM $15::text'
+    const values = Array.from({ length: 18 }, (_, index) => `private-${index}`)
+    values[14] = "private-agenda"
+    const loader = observer.wrapLoader(async (wrappedPool: typeof pool, _lease: unknown, _now: unknown,
+      options: { onAgendaDiagnostic?: (phase: string) => void }) => {
+      const wrappedClient = await wrappedPool.connect()
+      await wrappedClient.query(sql, values)
+      options.onAgendaDiagnostic?.("step_start")
+      throw new Error("committed_agenda_resume_fence_invalid")
+    })
+    await expect(loader(pool, lease, new Date(), {})).rejects.toThrow("committed_agenda_resume_fence_invalid")
+    await diagnosticDone
+    expect(report.mock.calls.map(([line]) => line)).toEqual([
+      `${prefix}loader entered none`, `${prefix}agenda_predicate threw step_start`,
+      `${prefix}loader threw agenda_fence`, `${prefix}agenda_predicate classified window_events`,
+    ])
+    expect(JSON.stringify(report.mock.calls)).not.toContain("private-agenda")
+    expect(JSON.stringify(report.mock.calls)).not.toContain("private-0")
+    expect(originalQuery).toHaveBeenCalledTimes(1)
+    expect(diagnosticQuery).toHaveBeenCalledWith("BEGIN READ ONLY")
+    expect(diagnosticQuery.mock.calls.some(([sql]) => String(sql).includes("WITH step_rows"))).toBe(true)
+  })
+
+  it("leaves a valid non-null agenda result and loader outcome untouched", async () => {
+    const report = vi.fn(), originalClient = { query: vi.fn(async () => ({ rows: [{}] })), release: vi.fn() }
+    let resolveDiagnostic: () => void = () => {}
+    const diagnosticDone = new Promise<void>(resolve => { resolveDiagnostic = resolve })
+    const diagnosticClient = { query: vi.fn(async (sql: unknown) => {
+      if (String(sql) === "COMMIT" || String(sql) === "ROLLBACK") resolveDiagnostic()
+      return { rows: String(sql).includes("WITH step_rows") ? [{ stepFieldsOk: true, startCount: 1, identityOk: true,
+        payloadOk: true, profileOk: true, closedOk: true, agendaOrderOk: true, agendaBindingOk: true, causeOk: true }] : [] }
+    }), release: vi.fn() }
+    const pool = { connect: vi.fn().mockResolvedValueOnce(originalClient).mockResolvedValueOnce(diagnosticClient) }
+    const observer = createBoundedAgendaRestartObserver({ ...scope, report })
+    const sql = 'FROM "agent_steps" AS step JOIN "agent_events" AS started later."id" IS DISTINCT FROM $15::text'
+    const values = Array.from({ length: 18 }, () => "private")
+    values[14] = "private-agenda"
+    const loader = observer.wrapLoader(async (wrappedPool: typeof pool) => {
+      const wrappedClient = await wrappedPool.connect()
+      return wrappedClient.query(sql, values)
+    })
+    await expect(loader(pool, lease, new Date(), {})).resolves.toEqual({ rows: [{}] })
+    await diagnosticDone
+    expect(report.mock.calls.map(([line]) => line)).toEqual([
+      `${prefix}loader entered none`, `${prefix}loader returned none`,
+    ])
+    expect(JSON.stringify(report.mock.calls)).not.toContain("private-agenda")
+  })
+
+  it("keeps the original rejection when the independent diagnostic transaction fails", async () => {
+    const report = vi.fn(), originalError = new Error("private original failure")
+    const originalClient = { query: vi.fn(async () => ({ rows: [] })), release: vi.fn() }
+    let resolveDiagnostic: () => void = () => {}
+    const diagnosticDone = new Promise<void>(resolve => { resolveDiagnostic = resolve })
+    const diagnosticClient = { query: vi.fn(async (sql: unknown) => {
+      if (String(sql).includes("WITH step_rows")) throw new Error("private diagnostic failure")
+      if (String(sql) === "ROLLBACK") resolveDiagnostic()
+      return { rows: [] }
+    }), release: vi.fn() }
+    let originalFlowSettled = false, connectCount = 0
+    const pool = { connect: vi.fn(async () => {
+      connectCount += 1
+      if (connectCount === 1) return originalClient
+      expect(originalFlowSettled).toBe(true)
+      return diagnosticClient
+    }) }
+    const observer = createBoundedAgendaRestartObserver({ ...scope, report })
+    const sql = 'FROM "agent_steps" AS step JOIN "agent_events" AS started later."id" IS DISTINCT FROM $15::text'
+    const values = Array.from({ length: 18 }, () => "private")
+    values[14] = "private-agenda"
+    const loader = observer.wrapLoader(async (wrappedPool: typeof pool) => {
+      const wrappedClient = await wrappedPool.connect()
+      await wrappedClient.query(sql, values)
+      originalFlowSettled = true
+      throw originalError
+    })
+    await expect(loader(pool, lease, new Date(), {})).rejects.toBe(originalError)
+    await diagnosticDone
+    expect(diagnosticClient.query).toHaveBeenCalledWith("BEGIN READ ONLY")
+    expect(diagnosticClient.query).toHaveBeenCalledWith("ROLLBACK")
+    expect(report.mock.calls.map(([line]) => line)).toEqual([
+      `${prefix}loader entered none`, `${prefix}loader threw other`,
+    ])
+    expect(JSON.stringify(report.mock.calls)).not.toContain("private")
+  })
+
   it("preserves exact thrown or rejected values and emits only closed error categories", async () => {
     const report = vi.fn(), observer = createBoundedAgendaRestartObserver({ ...scope, report })
     const error = new Error("committed_agenda_resume_fence_invalid")
