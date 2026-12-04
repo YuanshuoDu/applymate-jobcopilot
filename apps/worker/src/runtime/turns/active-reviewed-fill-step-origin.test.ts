@@ -1,0 +1,222 @@
+import type { PoolClient } from "pg"
+import { describe, expect, it, vi } from "vitest"
+import type { TurnExecutionOwnerFence } from "../execution-owner.js"
+import {
+  ACTIVE_REVIEWED_FILL_STEP_ORIGIN_SCHEMA,
+  ACTIVE_REVIEWED_FILL_STEP_ORIGIN_TOPIC,
+  readActiveReviewedFillStepOriginWithClient,
+  retainActiveReviewedFillStepOriginWithClient,
+  type ActiveReviewedFillStepOriginRecord,
+  type LockedReviewedFillTurn,
+} from "./active-reviewed-fill-step-origin.js"
+
+const start = new Date("2030-01-01T00:00:00.000Z")
+const expiry = new Date("2030-01-01T00:01:00.000Z")
+const now = new Date("2030-01-01T00:00:10.000Z")
+const owner: TurnExecutionOwnerFence = {
+  kind: "turn", userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "root-1", rootTaskId: "root-1",
+  ownerId: "owner-1", leaseVersion: 3, leaseExpiresAt: expiry,
+}
+const marker = { reviewedApplicationMaterialSource: {
+  schemaVersion: "agent-harness.v2.selected-job-reviewed-fill-source.v1", sourceTurnId: "source-turn-1",
+} }
+const turn: LockedReviewedFillTurn = {
+  id: owner.turnId, sessionId: owner.sessionId, userId: owner.userId, source: "user", executionMode: "canonical_task_graph",
+  input: marker, rootTaskId: owner.rootTaskId, status: "in_progress", completedAt: null, error: null, revision: 7,
+  leaseOwnerId: owner.ownerId, leaseVersion: owner.leaseVersion, leaseStartedAt: start, leaseExpiresAt: expiry,
+}
+const root = {
+  id: owner.rootTaskId, status: "running", role: "orchestrator", taskType: "root", depth: 0, parentTaskId: null,
+  attemptCount: 1, leaseOwner: owner.ownerId, leaseExpiresAt: expiry, absoluteDeadlineAt: null,
+  interruptRequestedAt: null, failureReason: null, completedAt: null, closedAt: null, nextAttemptAt: null, result: null,
+  leaseStartedAt: start, turnLeaseExpiresAt: expiry,
+}
+const application = { id: "application-1", userId: owner.userId, sessionId: owner.sessionId, jobId: "job-1",
+  fillTurnId: owner.turnId, fillTurnSessionId: owner.sessionId, fillTurnUserId: owner.userId }
+const write = { owner, turn, stepId: "step-1", stepOrdinal: 0, stepAttempt: 1, inputThroughSequence: 4n }
+
+function client(overrides: {
+  rootRows?: unknown[]; appRows?: unknown[]; dbClock?: unknown; outboxRows?: unknown[]; insertAck?: boolean
+} = {}) {
+  const calls: Array<{ sql: string; values?: unknown[] }> = []
+  let stored: unknown[] = overrides.outboxRows ?? []
+  const query = vi.fn(async (sql: string, values?: unknown[]) => {
+    calls.push({ sql, values })
+    if (sql.includes('FROM "sub_agent_tasks" root JOIN "agent_turns"')) return { rows: overrides.rootRows ?? [root], rowCount: (overrides.rootRows ?? [root]).length }
+    if (sql.includes('FROM "application_tasks"')) return { rows: overrides.appRows ?? [application], rowCount: (overrides.appRows ?? [application]).length }
+    if (sql.includes("clock_timestamp()")) return { rows: [{ now: overrides.dbClock ?? now }], rowCount: 1 }
+    if (sql.startsWith('SELECT "id","topic","aggregateId","idempotencyKey","payload"')) return { rows: stored, rowCount: stored.length }
+    if (sql.startsWith('INSERT INTO "agent_outbox"')) {
+      if (overrides.insertAck === false) return { rows: [], rowCount: 0 }
+      const [id, topic, aggregateId, idempotencyKey, payload] = values ?? []
+      const row = { id, topic, aggregateId, idempotencyKey, payload: JSON.parse(String(payload)), publishedAt: null, attemptCount: 0, lastError: null }
+      stored = [row]
+      return { rows: [{ id }], rowCount: 1 }
+    }
+    throw new Error("unexpected query")
+  })
+  return { client: { query } as unknown as PoolClient, calls, query, rows: () => stored }
+}
+
+async function create(fake = client()): Promise<{ fake: ReturnType<typeof client>; saved: ActiveReviewedFillStepOriginRecord }> {
+  const saved = await retainActiveReviewedFillStepOriginWithClient({ client: fake.client, ...write, mode: "created" })
+  if (!saved) throw new Error("expected reviewed Step origin")
+  return { fake, saved }
+}
+
+describe("active reviewed Fill Step origin", () => {
+  it("records a closed identity row after the actual Step insert on the caller's client", async () => {
+    const fake = client()
+    const saved = await retainActiveReviewedFillStepOriginWithClient({ client: fake.client, ...write, mode: "created" })
+
+    expect(saved).toMatchObject({ origin: {
+      schemaVersion: ACTIVE_REVIEWED_FILL_STEP_ORIGIN_SCHEMA, userId: owner.userId, sessionId: owner.sessionId,
+      turnId: owner.turnId, rootTaskId: owner.rootTaskId, turnOwnerId: owner.ownerId, turnLeaseVersion: 3,
+      turnLeaseStartedAt: start.toISOString(), rootAttemptCount: 1, rootLeaseOwnerId: owner.ownerId,
+      stepId: "step-1", stepOrdinal: 0, stepAttempt: 1, inputThroughSequence: "4", recordedAt: now.toISOString(),
+    } })
+    expect(fake.calls.map(call => call.sql)).toEqual([
+      expect.stringContaining("FOR UPDATE OF root"), expect.stringContaining('FROM "application_tasks"'),
+      expect.stringContaining("clock_timestamp()"), expect.stringContaining('FROM "agent_outbox"'),
+      expect.stringContaining('INSERT INTO "agent_outbox"'), expect.stringContaining('FROM "agent_outbox"'),
+    ])
+    expect(fake.calls[0]?.values).toEqual([owner.rootTaskId, owner.ownerId, owner.turnId, owner.sessionId, owner.userId, owner.leaseVersion])
+    const insert = fake.calls.find(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))!
+    expect(insert.sql).toContain('ON CONFLICT ("idempotencyKey") DO NOTHING RETURNING "id"')
+    expect(insert.values?.slice(1, 4)).toEqual([ACTIVE_REVIEWED_FILL_STEP_ORIGIN_TOPIC, owner.sessionId, expect.stringMatching(/^active-reviewed-fill-step-origin:v1:[a-f0-9]{64}$/)])
+    expect(fake.rows()[0]).toMatchObject({ publishedAt: null, attemptCount: 0, lastError: null })
+    const payload = (fake.rows()[0] as { payload: Record<string, unknown> }).payload
+    expect(Object.keys(payload).sort()).toEqual([
+      "inputThroughSequence", "recordedAt", "rootAttemptCount", "rootLeaseExpiresAt", "rootLeaseOwnerId", "rootTaskId",
+      "schemaVersion", "sessionId", "stepAttempt", "stepId", "stepOrdinal", "turnId", "turnLeaseExpiresAt",
+      "turnLeaseStartedAt", "turnLeaseVersion", "turnOwnerId", "turnRevision", "userId",
+    ].sort())
+    expect(payload).not.toHaveProperty("sourceTurnId")
+    expect(payload).not.toHaveProperty("applicationTaskId")
+    expect(JSON.stringify(payload)).not.toContain("source-turn-1")
+  })
+
+  it("accepts the same Step replay only for its immutable owner generation while allowing heartbeat expiry extension", async () => {
+    const { saved } = await create()
+    const extendedExpiry = new Date("2030-01-01T00:02:00.000Z")
+    const replayClient = client({ outboxRows: [clientRow(saved, owner.sessionId)], rootRows: [{ ...root, leaseExpiresAt: extendedExpiry,
+      turnLeaseExpiresAt: extendedExpiry }], dbClock: new Date("2030-01-01T00:01:10.000Z") })
+    const replay = await retainActiveReviewedFillStepOriginWithClient({ client: replayClient.client, ...write, turn: { ...turn, leaseExpiresAt: extendedExpiry }, mode: "replay" })
+    expect(replay).toEqual(saved)
+    expect(replayClient.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+
+    const foreign = client({ outboxRows: [clientRow(saved, owner.sessionId)], rootRows: [{ ...root, leaseOwner: "other-owner" }] })
+    await expect(retainActiveReviewedFillStepOriginWithClient({ client: foreign.client, ...write,
+      owner: { ...owner, ownerId: "other-owner", leaseVersion: 4 }, turn: { ...turn, leaseOwnerId: "other-owner", leaseVersion: 4 }, mode: "replay" }))
+      .rejects.toThrow("active_reviewed_fill_step_origin_unconfirmed")
+    expect(foreign.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+  })
+
+  it("does not write when expiry passes while owner locks are acquired", async () => {
+    const fake = client({ dbClock: new Date("2030-01-01T00:01:01.000Z") })
+    await expect(retainActiveReviewedFillStepOriginWithClient({ client: fake.client, ...write, mode: "created" }))
+      .rejects.toThrow("active_reviewed_fill_step_origin_unconfirmed")
+    expect(fake.calls.findIndex(call => call.sql.includes("FOR UPDATE OF root"))).toBeLessThan(fake.calls.findIndex(call => call.sql.includes("clock_timestamp()")))
+    expect(fake.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+  })
+
+  it("accepts only the exact prior reviewed approval-wait result when the Root has resumed", async () => {
+    const priorWait = { status: "waiting_for_approval", stepCount: 2, toolCallCount: 1, finalItemId: null,
+      waitId: "application-fill:application-1:turn-1" }
+    const resumed = client({ rootRows: [{ ...root, result: priorWait }] })
+    await expect(retainActiveReviewedFillStepOriginWithClient({ client: resumed.client, ...write, mode: "created" }))
+      .resolves.toMatchObject({ origin: { rootAttemptCount: 1 } })
+
+    for (const result of [
+      { ...priorWait, waitId: "dependency-wait" },
+      { ...priorWait, status: "waiting_for_dependency" },
+      { ...priorWait, structuredResult: { arbitrary: true } },
+      { ...priorWait, stepCount: -1 },
+    ]) {
+      const rejected = client({ rootRows: [{ ...root, result }] })
+      await expect(retainActiveReviewedFillStepOriginWithClient({ client: rejected.client, ...write, mode: "created" }))
+        .rejects.toThrow("active_reviewed_fill_step_origin_unconfirmed")
+      expect(rejected.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+    }
+  })
+
+  it("requires a recorded time inside the original Turn lease and a signed-bigint cursor", async () => {
+    const beforeStart = client({ dbClock: new Date("2029-12-31T23:59:59.999Z") })
+    await expect(retainActiveReviewedFillStepOriginWithClient({ client: beforeStart.client, ...write, mode: "created" }))
+      .rejects.toThrow("active_reviewed_fill_step_origin_unconfirmed")
+    const beyondBigint = client()
+    await expect(retainActiveReviewedFillStepOriginWithClient({ client: beyondBigint.client, ...write,
+      inputThroughSequence: 9_223_372_036_854_775_808n, mode: "created" })).rejects.toThrow("active_reviewed_fill_step_origin_unconfirmed")
+    expect(beyondBigint.calls).toHaveLength(0)
+  })
+
+  it.each([
+    ["foreign owner", { rootRows: [{ ...root, leaseOwner: "foreign" }] }],
+    ["wrong root attempt", { rootRows: [{ ...root, attemptCount: 2 }] }],
+    ["interrupted Root", { rootRows: [{ ...root, interruptRequestedAt: now }] }],
+    ["terminal Root", { rootRows: [{ ...root, completedAt: now }] }],
+    ["expired absolute deadline", { rootRows: [{ ...root, absoluteDeadlineAt: now }] }],
+    ["missing ApplicationTask", { appRows: [] }],
+    ["ambiguous ApplicationTask", { appRows: [application, application] }],
+    ["foreign ApplicationTask", { appRows: [{ ...application, fillTurnUserId: "foreign" }] }],
+  ])("fails closed for %s", async (_label, overrides) => {
+    const fake = client(overrides)
+    await expect(retainActiveReviewedFillStepOriginWithClient({ client: fake.client, ...write, mode: "created" }))
+      .rejects.toThrow("active_reviewed_fill_step_origin_unconfirmed")
+    expect(fake.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+  })
+
+  it("rejects malformed or absent reviewed source and refuses a conflicting preexisting origin", async () => {
+    const absent = client()
+    await expect(retainActiveReviewedFillStepOriginWithClient({ client: absent.client, ...write,
+      turn: { ...turn, input: { goal: "legacy" } }, mode: "created" })).resolves.toBeNull()
+    expect(absent.calls).toHaveLength(0)
+    const malformed = client()
+    await expect(retainActiveReviewedFillStepOriginWithClient({ client: malformed.client, ...write,
+      turn: { ...turn, input: { reviewedApplicationMaterialSource: { ...marker.reviewedApplicationMaterialSource, extra: true } } }, mode: "created" }))
+      .rejects.toThrow("active_reviewed_fill_step_origin_unconfirmed")
+    const conflict = client({ outboxRows: [{ id: "foreign-row" }] })
+    await expect(retainActiveReviewedFillStepOriginWithClient({ client: conflict.client, ...write, mode: "created" }))
+      .rejects.toThrow("active_reviewed_fill_step_origin_unconfirmed")
+    expect(conflict.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+  })
+
+  it("reads only an exact inert row bound to the requested client scope", async () => {
+    const { fake, saved } = await create()
+    const row = fake.rows()[0]
+    await expect(readActiveReviewedFillStepOriginWithClient(fake.client, {
+      userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId, stepId: write.stepId,
+    })).resolves.toEqual(saved)
+    expect(fake.query.mock.calls.at(-1)?.[0]).toContain('WHERE "idempotencyKey"=$1 LIMIT 2')
+    for (const rows of [[row, row]]) {
+      const duplicate = client({ outboxRows: rows })
+      await expect(readActiveReviewedFillStepOriginWithClient(duplicate.client, {
+        userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId, stepId: write.stepId,
+      })).resolves.toBeNull()
+    }
+    await expect(readActiveReviewedFillStepOriginWithClient(fake.client, {
+      userId: "foreign", sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId, stepId: write.stepId,
+    })).resolves.toBeNull()
+  })
+
+  it.each([
+    ["unknown payload field", (row: Record<string, unknown>) => ({ ...row, payload: { ...(row.payload as object), prose: "private" } })],
+    ["wrong topic", (row: Record<string, unknown>) => ({ ...row, topic: "agent.turn.dispatch" })],
+    ["wrong aggregate", (row: Record<string, unknown>) => ({ ...row, aggregateId: "foreign" })],
+    ["published", (row: Record<string, unknown>) => ({ ...row, publishedAt: now })],
+    ["attempted", (row: Record<string, unknown>) => ({ ...row, attemptCount: 1 })],
+    ["errored", (row: Record<string, unknown>) => ({ ...row, lastError: "failure" })],
+  ])("rejects a %s row", async (_label, mutate) => {
+    const { fake } = await create()
+    const row = mutate(fake.rows()[0] as Record<string, unknown>)
+    const reader = client({ outboxRows: [row] })
+    await expect(readActiveReviewedFillStepOriginWithClient(reader.client, {
+      userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId, stepId: write.stepId,
+    })).resolves.toBeNull()
+  })
+})
+
+function clientRow(saved: ActiveReviewedFillStepOriginRecord, aggregateId: string): Record<string, unknown> {
+  return { id: saved.outboxId, topic: ACTIVE_REVIEWED_FILL_STEP_ORIGIN_TOPIC, aggregateId,
+    idempotencyKey: saved.idempotencyKey, payload: saved.origin, publishedAt: null, attemptCount: 0, lastError: null }
+}
