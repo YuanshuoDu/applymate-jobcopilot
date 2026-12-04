@@ -89,6 +89,7 @@ describe("submit context admission before legacy materials", () => {
     expect(mocks.selection.mock.invocationCallOrder[0]).toBeLessThan(mocks.loadTaskContext.mock.invocationCallOrder[0]);
     expect(mocks.loadTaskContext.mock.invocationCallOrder[0]).toBeLessThan(mocks.claim.mock.invocationCallOrder[0]);
     expect(mocks.runBrowser).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("keeps legacy context when the selector is absent and no reviewed evidence exists", async () => {
