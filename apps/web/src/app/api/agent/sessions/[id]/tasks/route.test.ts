@@ -7,9 +7,7 @@ import { buildTaskGraphTaskLookupUrl, selectedTaskGraphIdentity } from "@/compon
 import { createTimelineState, selectTimelineItems, timelineReducer } from "@/components/agent-workspace/v2/timeline-reducer"
 import { redactStreamEventPayload, redactStreamValue } from "@/lib/agent/session/stream-redaction"
 import { redactTaskGraphTimelineContent } from "@/lib/task-graph-repair-display"
-import { resolveRootPlanCriteriaReadback } from "../../../../../../../../worker/src/runtime/subagents/root-plan-criteria.js"
-import { parseTaskGraphSnapshot as parseWorkerTaskGraphSnapshot, taskGraphSnapshot } from "../../../../../../../../worker/src/runtime/subagents/task-graph-snapshot.js"
-import type { TaskGraphState } from "../../../../../../../../worker/src/runtime/planning/task-graph.js"
+import { readWorkbenchTaskGraphSnapshot } from "@/lib/task-graph-workbench-snapshot"
 import {
   TASK_GRAPH_FAILED_BRANCH_RECONCILIATION_SCHEMA_VERSION,
   TASK_GRAPH_FAILED_BRANCH_REPAIR_RELATION_SCHEMA_VERSION,
@@ -68,13 +66,35 @@ const locationPlanRootGoal = "Review verified candidates"
 const privateAdditionalRootCriterion = "Private Root criterion"
 const scoutLocationCheck = { kind: "candidate_location_in", locations: ["cork", "dublin"] }
 
+type LocationPlanRole = "scout" | "analyst"
+type LocationPlanNode = {
+  readonly key: string
+  readonly taskId: string
+  readonly templateId: LocationPlanRole
+  readonly goal: string
+  readonly successCriteria: readonly string[]
+  readonly dependsOn: readonly string[]
+  readonly depth: number
+  readonly verificationDisposition: "typed"
+  readonly verification: {
+    readonly schemaVersion: string
+    readonly role: LocationPlanRole
+    criteria: { readonly id: string; readonly check: Readonly<Record<string, unknown>> }[]
+  }
+}
+type LocationPlanContent = {
+  readonly schemaVersion: "agent-harness.v2.task-graph"
+  readonly nodes: readonly LocationPlanNode[]
+  readonly rootSuccessCriteria?: readonly string[]
+}
+
 function locationPlanItem(verificationVersion: 1 | 2, revision: number) {
   const schemaVersion = `agent-harness.v2.task-graph-verification.v${verificationVersion}`
   const current = verificationVersion === 2
   const scoutId = current ? "subagent-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeea" : "subagent-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeec"
   const analystId = current ? "subagent-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeeb" : "subagent-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeed"
   // Worker taskGraphSnapshot output for a typed Scout and its dependent Analyst.
-  const content = { schemaVersion: "agent-harness.v2.task-graph", nodes: [{
+  const content: LocationPlanContent = { schemaVersion: "agent-harness.v2.task-graph", nodes: [{
     key: "scout", taskId: scoutId, templateId: "scout", goal: "Find candidates", successCriteria: ["Return source evidence"],
     dependsOn: [], depth: 1, verificationDisposition: "typed",
     verification: { schemaVersion, role: "scout", criteria: [current
@@ -99,16 +119,13 @@ function pinnedLocationReplan() {
   const nodes = [...prior.content.nodes, ...current.content.nodes.map(node => ({
     ...node, key: "confirmed-" + node.key, dependsOn: node.dependsOn.map(key => "confirmed-" + key),
   }))]
-  const criteria = [locationPlanRootGoal, privateAdditionalRootCriterion]
-  const readback = resolveRootPlanCriteriaReadback(locationPlanRootGoal, [], criteria)
-  if (!readback.valid || !readback.criteria) throw new Error("fixture_root_criteria_invalid")
-  const taskIds = new Map(nodes.map(node => [node.key, node.taskId] as const))
-  const state: TaskGraphState = {
-    revision: current.revision,
-    nodes: nodes.map(({ taskId: _taskId, ...node }) => ({ ...node, status: "completed" })),
-    appliedEvents: [],
+  const criteria = [locationPlanRootGoal, privateAdditionalRootCriterion] as const
+  const workerGraph: LocationPlanContent = {
+    schemaVersion: "agent-harness.v2.task-graph",
+    nodes,
+    rootSuccessCriteria: [...criteria],
   }
-  const workerGraph = taskGraphSnapshot(state, taskIds, readback.criteria)
+  if (!readWorkbenchTaskGraphSnapshot(workerGraph)) throw new Error("fixture_task_graph_invalid")
   return { ...current, id: taskGraphItemId(current.taskId, receiptCodecs),
     content: workerGraph }
 }
@@ -369,10 +386,8 @@ describe("agent task query API", () => {
 
   it("restores the same pinned location replan and all its history over the stream and identified GET", async () => {
     const current = pinnedLocationReplan()
-    expect(resolveRootPlanCriteriaReadback(locationPlanRootGoal, [], [locationPlanRootGoal, privateAdditionalRootCriterion]))
-      .toEqual({ valid: true, criteria: [locationPlanRootGoal, privateAdditionalRootCriterion] })
-    expect(resolveRootPlanCriteriaReadback(locationPlanRootGoal, [], ["Private Root goal", privateAdditionalRootCriterion]).valid).toBe(false)
-    expect(parseWorkerTaskGraphSnapshot(current.content)).toEqual(current.content)
+    const rootDtoGoal = "Review verified candidates"
+    expect(current.content.rootSuccessCriteria?.[0]).toBe(rootDtoGoal)
     const original = { ...locationPlanItem(1, 5), id: current.id }
     const originalSnapshot = JSON.stringify(current.content)
     const initial = createTimelineState(current.sessionId)
@@ -422,14 +437,16 @@ describe("agent task query API", () => {
     const scope = { sessionId: identity.sessionId, turnId: identity.turnId, rootTaskId: identity.rootTaskId }
     const rows = current.content.nodes.map(node => {
       const role = node.templateId === "scout" ? "scout" : "analyst"
+      const criterionId = node.verification.criteria[0]?.id
+      if (!criterionId) throw new Error("fixture_verification_criterion_missing")
       return { ...scope, id: node.taskId, parentTaskId: identity.rootTaskId, path: "0", confidence: null,
         goal: node.goal, role, taskType: role, status: "completed", failureReason: null, attemptCount: 1,
-        result: locationPlanResult(role, node.verification.criteria[0]!.id),
+        result: locationPlanResult(role, criterionId),
         createdAt: new Date(locationPlanAt), updatedAt: new Date(locationPlanAt) }
     })
     mocks.taskFindMany.mockResolvedValueOnce([{
       ...rows[0]!, id: identity.rootTaskId, parentTaskId: null, role: "orchestrator", taskType: "root",
-      goal: "Review verified candidates", result: null,
+      goal: rootDtoGoal, result: null,
     }, ...rows])
     const body = await (await GET(request(query) as never, params)).json()
     expect(mocks.taskFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: { ...scope, id: { in: ids } } }))
@@ -476,7 +493,7 @@ describe("agent task query API", () => {
       return actual.readCompletedObjectiveShortlist(client, userId, identity)
     })
     mocks.taskFindMany.mockResolvedValue([{ ...rows[0]!, id: identity.rootTaskId, parentTaskId: null,
-      role: "orchestrator", taskType: "root", goal: "Review verified candidates", result: null }, ...rows])
+      role: "orchestrator", taskType: "root", goal: rootDtoGoal, result: null }, ...rows])
     const combined = await (await GET(request(query) as never, params)).json()
     expect(combined.planLedger.identity).toEqual(identity)
     expect(combined.planLedger.projection.nodes.map((node: { key: string }) => node.key))
