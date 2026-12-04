@@ -74,6 +74,14 @@ export {
   type ReviewedApplicationFillSourceSelection,
 } from "./application-reviewed-fill-proof.js";
 export {
+  APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_SCHEMA,
+  APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_TOPIC,
+  applicationFillTerminalOnlyReceiptIdentity,
+  applicationFillTerminalOnlyReceiptKey,
+  parseApplicationFillTerminalOnlyReceiptRow,
+  type ApplicationFillTerminalOnlyReceipt,
+} from "./application-fill-terminal-only-receipt.js";
+export {
   buildAgentSourceMaterialFenceKey,
   normalizeAgentSourceMaterialFenceError,
   sortUniqueAgentSourceMaterialFenceUserIds,
