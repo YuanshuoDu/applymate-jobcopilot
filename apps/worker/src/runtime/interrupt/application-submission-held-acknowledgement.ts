@@ -10,10 +10,9 @@ type ReviewedSubmissionStartAck = Readonly<{ status: "started"; attemptToken: st
 
 /**
  * A trusted isolated adapter binds both callbacks to the same validated, paused request.
- * Continuation settlement, including rejection, proves that this call can never initiate
- * a request later. The adapter reports an ambiguous or duplicate start signal as uncertain.
- * Close may report "closed" only after confirming the same guarantee for that invocation.
- * A transport that cannot guarantee either proof on abort must decline to supply this handle.
+ * Continuation settlement alone does not prove that the request can no longer be sent.
+ * Close may report "closed" only after proving the held request cannot be sent later.
+ * Missing proof keeps the grant held; an adapter unable to prove closure must decline this handle.
  */
 export type CooperativeHeldSubmissionTransport = Readonly<{
   gate: ApplicationSubmissionStartGate
@@ -107,16 +106,15 @@ async function continueWhileHeld(
   }
 
   controller.abort()
-  if (!observed) await joinTransport(settlement, close)
+  await joinTransport(settlement, close)
   return finishBoundary(held, { state: "uncertain", reason: interruption ?? "acknowledgement_unverified" })
 }
 
 async function joinTransport(settlement: Promise<Settlement> | undefined, close: CloseTransport): Promise<void> {
   const confirmedClose = await Promise.resolve().then(close).then(result => result === "closed", () => false)
-  if (settlement) {
-    if (!confirmedClose) await settlement
-  } else if (!confirmedClose) {
-    // The adapter violated its contract. Keep the fence held without inventing a settlement or a retry.
+  if (settlement) await settlement
+  if (!confirmedClose) {
+    // A settled continuation does not prove that an external request can no longer be sent.
     await new Promise<never>(() => {})
   }
 }

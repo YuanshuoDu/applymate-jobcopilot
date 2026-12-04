@@ -214,9 +214,12 @@ describe("private held submission acknowledgement", () => {
     const result = test.run()
     const signal = await test.entered.promise
     test.acknowledgement.resolve(value as unknown as ReviewedSubmissionStartAck)
+    await test.closing.promise
+    expect(test.release).not.toHaveBeenCalled()
+    test.termination.resolve("closed")
     await expect(result).resolves.toEqual({ state: "uncertain", reason: "acknowledgement_unverified" })
     expect(signal.aborted).toBe(true)
-    expect(test.calls).toEqual(["begin", "continue", "abort", "rollback", "release"])
+    expect(test.calls).toEqual(["begin", "continue", "abort", "close", "rollback", "release"])
     await expect(test.run()).resolves.toEqual({ state: "unavailable", reason: "hold_inactive" })
     expect(test.transport.continue).toHaveBeenCalledOnce()
   })
@@ -226,9 +229,13 @@ describe("private held submission acknowledgement", () => {
     const getter = vi.fn(() => "started")
     const ack = { attemptToken, get status() { return getter() } }
     test.transport.continue.mockResolvedValueOnce(ack as ReviewedSubmissionStartAck)
-    await expect(test.run()).resolves.toEqual({ state: "uncertain", reason: "acknowledgement_unverified" })
+    const result = test.run()
+    await test.closing.promise
+    expect(test.release).not.toHaveBeenCalled()
+    test.termination.resolve("closed")
+    await expect(result).resolves.toEqual({ state: "uncertain", reason: "acknowledgement_unverified" })
     expect(getter).not.toHaveBeenCalled()
-    expect(test.calls).toEqual(["begin", "rollback", "release"])
+    expect(test.calls).toEqual(["begin", "close", "rollback", "release"])
   })
 
   it("aborts a synchronous continuation failure and joins a confirmed close before rollback", async () => {
@@ -271,8 +278,10 @@ describe("private held submission acknowledgement", () => {
     expect(test.calls).toEqual(["begin", "continue", "abort", "close"])
     expect(test.release).not.toHaveBeenCalled()
     test.termination.resolve("closed")
-    await expect(result).resolves.toEqual({ state: "uncertain", reason: "continuation_aborted" })
+    await Promise.resolve(); await Promise.resolve()
+    expect(test.release).not.toHaveBeenCalled()
     test.acknowledgement.resolve(started)
+    await expect(result).resolves.toEqual({ state: "uncertain", reason: "continuation_aborted" })
     await test.acknowledgement.promise
     expect(test.calls).toEqual(["begin", "continue", "abort", "close", "rollback", "release"])
   })
@@ -315,26 +324,48 @@ describe("private held submission acknowledgement", () => {
     const result = test.run()
     await test.entered.promise
     test.acknowledgement.resolve(started)
+    await test.closing.promise
+    expect(test.release).not.toHaveBeenCalled()
+    test.termination.resolve("closed")
     await expect(result).resolves.toEqual({ state: "uncertain", reason: "acknowledgement_timeout" })
-    expect(test.calls).toEqual(["begin", "continue", "abort", "rollback", "release"])
+    expect(test.calls).toEqual(["begin", "continue", "abort", "close", "rollback", "release"])
     expect(vi.getTimerCount()).toBe(0)
   })
 
-  it.each(["uncertain close", "close error"] as const)("keeps waiting for real settlement after %s", async failure => {
-    vi.useFakeTimers()
+  it("keeps the DB fence pending when an invalid ACK arrives while close is pending", async () => {
     const test = await fixture()
-    if (failure === "close error") test.transport.close.mockRejectedValueOnce(new Error("private close details"))
     const result = test.run()
     await test.entered.promise
-    test.stop.abort()
-    if (failure === "uncertain close") test.termination.resolve("uncertain")
-    await vi.advanceTimersByTimeAsync(0)
+    test.acknowledgement.resolve({ ...started, attemptToken: "foreign" })
+    await test.closing.promise
     expect(test.transport.close).toHaveBeenCalledOnce()
     expect(test.release).not.toHaveBeenCalled()
-    test.acknowledgement.resolve(started)
-    await expect(result).resolves.toEqual({ state: "uncertain", reason: "continuation_aborted" })
-    expect(test.calls.slice(-2)).toEqual(["rollback", "release"])
-    expect(test.calls).not.toContain("commit")
+    test.termination.resolve("closed")
+    await expect(result).resolves.toEqual({ state: "uncertain", reason: "acknowledgement_unverified" })
+    expect(test.calls).toEqual(["begin", "continue", "abort", "close", "rollback", "release"])
+  })
+
+  it.each(["uncertain close", "close error"] as const)("keeps the held DB fence pending after settled continuation and %s", async failure => {
+    const test = await fixture()
+    if (failure === "close error") test.transport.close.mockImplementationOnce(async () => {
+      test.calls.push("close")
+      throw new Error("private close details")
+    })
+    const result = test.run()
+    await test.entered.promise
+    test.acknowledgement.resolve({ ...started, attemptToken: "foreign" })
+    await vi.waitFor(() => expect(test.transport.close).toHaveBeenCalledOnce())
+    if (failure === "uncertain close") test.termination.resolve("uncertain")
+    else await Promise.resolve()
+    await test.acknowledgement.promise
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+    let completed = false
+    void result.then(() => { completed = true }, () => { completed = true })
+    await Promise.resolve()
+    expect(completed).toBe(false)
+    expect(test.transport.close).toHaveBeenCalledOnce()
+    expect(test.release).not.toHaveBeenCalled()
+    expect(test.calls).toEqual(["begin", "continue", "abort", "close"])
   })
 
   it("keeps Stop during a pending commit uncertain and closes the transaction once", async () => {
@@ -376,8 +407,10 @@ describe("private held submission acknowledgement", () => {
     const result = test.run()
     await test.entered.promise
     test.acknowledgement.resolve({ status: "uncertain", attemptToken } as unknown as ReviewedSubmissionStartAck)
+    await test.closing.promise
+    test.termination.resolve("closed")
     await expect(result).resolves.toEqual({ state: "uncertain", reason: "release_uncertain" })
-    expect(test.calls).toEqual(["begin", "continue", "abort", "rollback", "release"])
+    expect(test.calls).toEqual(["begin", "continue", "abort", "close", "rollback", "release"])
     expect(test.release).toHaveBeenCalledExactlyOnceWith(true)
   })
 })
