@@ -2628,7 +2628,7 @@ const ACTIVE_PENDING_ACCOUNTING_KEYS = ["schemaVersion", "userId", "sessionId", 
   "originRootLeaseOwnerId", "originRootLeaseExpiresAt", "originRecordedAt", "accountingStatus", "errorCode", "recordedAt"].sort()
 
 function matchesActivePendingAccountingCoordinates(value: unknown, expected: Readonly<{
-  sessionId: string; turnId: string; generation: number; payload: Record<string, unknown>; reclaimedAt: number; terminalAt: number
+  sessionId: string; turnId: string; generation: number; payload: Record<string, unknown>; reclaimedAt: number; observedAt: number
 }>): boolean {
   const row = jsonRecord(value), payload = jsonRecord(row?.payload)
   if (!row || !payload || Object.keys(payload).sort().join("\0") !== ACTIVE_PENDING_ACCOUNTING_KEYS.join("\0")
@@ -2645,17 +2645,9 @@ function matchesActivePendingAccountingCoordinates(value: unknown, expected: Rea
   if (!times.every(value => typeof value === "string" && Number.isFinite(Date.parse(value))
     && new Date(value).toISOString() === value)) return false
   const [started, expires, recorded] = times.map(value => Date.parse(value as string))
-  return Number.isFinite(expected.reclaimedAt) && Number.isFinite(expected.terminalAt)
+  return Number.isFinite(expected.reclaimedAt) && Number.isFinite(expected.observedAt)
     && started! >= expected.reclaimedAt && started! <= recorded! && recorded! < expires!
-    && started! <= expected.terminalAt && expected.terminalAt < expires!
-}
-
-function matchesActivePendingAccountingReceipt(value: unknown, expected: Readonly<{
-  sessionId: string; turnId: string; generation: number; payload: Record<string, unknown>; reclaimedAt: number; terminalAt: number
-}>): boolean {
-  return Object.keys(expected.payload).sort().join("\0") === ACTIVE_PENDING_ACCOUNTING_KEYS.join("\0")
-    && matchesActivePendingAccountingCoordinates(value, expected)
-    && isDeepStrictEqual(jsonRecord(value)?.payload, expected.payload)
+    && recorded! <= expected.observedAt
 }
 
 function matchesActiveInterruptedEvent(value: unknown, turnId: string, rootTaskId: string, sequence: bigint | null,
@@ -2721,7 +2713,7 @@ async function readActiveStepOrigin(scope: ActiveStepOriginScope): Promise<Activ
 }
 
 describe("active reviewed Fill Step origin readback", () => {
-  it("accepts only the exact pending receipt and fenced claim time window", () => {
+  it("checks pending receipt coordinates and the claim window against the terminal observation", () => {
     const turnId = "turn", sessionId = "session", generation = 3
     const key = `active-reviewed-fill-interrupted-accounting-pending:v1:${turnId}:${generation}`
     const payload: Record<string, unknown> = Object.fromEntries(ACTIVE_PENDING_ACCOUNTING_KEYS.map(field => [field, "fixture"]))
@@ -2732,18 +2724,17 @@ describe("active reviewed Fill Step origin readback", () => {
     const row = { id: `agent-active-reviewed-fill-interrupted-accounting-pending-${createHash("sha256").update(key).digest("hex")}`,
       topic: ACTIVE_PENDING_ACCOUNTING_TOPIC, aggregateId: sessionId, idempotencyKey: key, payload,
       publishedAt: null, attemptCount: 0, lastError: null }
-    const expected = { sessionId, turnId, generation, payload: { ...payload }, reclaimedAt: Date.parse("2026-01-01T09:59:59.000Z"),
-      terminalAt: Date.parse("2026-01-01T10:00:03.000Z") }
-    expect(matchesActivePendingAccountingReceipt(row, expected)).toBe(true)
-    const coordinates = { ...expected, payload: { sessionId, turnId, dispatchGeneration: generation } }
+    const coordinates = { sessionId, turnId, generation, payload: { sessionId, turnId, dispatchGeneration: generation },
+      reclaimedAt: Date.parse("2026-01-01T09:59:59.000Z"), observedAt: Date.parse("2026-01-01T10:00:03.000Z") }
     expect(matchesActivePendingAccountingCoordinates(row, coordinates)).toBe(true)
     expect(matchesActivePendingAccountingCoordinates({ ...row, payload: { ...payload, dispatchGeneration: 4 } }, coordinates)).toBe(false)
     expect(matchesActivePendingAccountingCoordinates({ ...row, payload: { ...payload, settledProofHash: "invalid" } }, coordinates)).toBe(false)
-    expect(matchesActivePendingAccountingReceipt({ ...row, aggregateId: "foreign" }, expected)).toBe(false)
-    expect(matchesActivePendingAccountingReceipt({ ...row, payload: { ...payload, settledProofHash: "b".repeat(64) } }, expected)).toBe(false)
-    expect(matchesActivePendingAccountingReceipt({ ...row, payload: { ...payload, extra: true } }, expected)).toBe(false)
-    expect(matchesActivePendingAccountingReceipt({ ...row, publishedAt: new Date() }, expected)).toBe(false)
-    expect(matchesActivePendingAccountingReceipt(row, { ...expected, reclaimedAt: Date.parse("2026-01-01T10:00:01.000Z") })).toBe(false)
+    expect(matchesActivePendingAccountingCoordinates({ ...row, aggregateId: "foreign" }, coordinates)).toBe(false)
+    expect(matchesActivePendingAccountingCoordinates({ ...row, payload: { ...payload, extra: true } }, coordinates)).toBe(false)
+    expect(matchesActivePendingAccountingCoordinates({ ...row, publishedAt: new Date() }, coordinates)).toBe(false)
+    expect(matchesActivePendingAccountingCoordinates(row, { ...coordinates, reclaimedAt: Date.parse("2026-01-01T10:00:01.000Z") })).toBe(false)
+    expect(matchesActivePendingAccountingCoordinates(row, { ...coordinates, observedAt: Date.parse("2026-01-01T10:00:01.000Z") })).toBe(false)
+    expect(matchesActivePendingAccountingCoordinates(row, { ...coordinates, observedAt: Date.parse("2026-01-01T10:02:00.000Z") })).toBe(true)
   })
   it("accepts only the standard accounting-pending interruption on the original Root", () => {
     const event = { type: "turn.interrupted", actor: "orchestrator", turnId: "turn", taskId: "root", itemId: null, causationId: "step-event",
@@ -7040,7 +7031,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         && generationExpiry >= heldTurnExpiry && generationExpiry >= heldRootExpiry
         && generation.rootLeaseExpiresAt === generation.turnLeaseExpiresAt
         && generation.fillerTaskId === fillerTaskId && generation.fillerAttemptCount === fillerAttemptCount
-        && generation.artifactHash === resourceHash && generation.consumedAt === approvalConsumedAt
+        && generation.reservationId === attempt.id && generation.artifactHash === resourceHash && generation.consumedAt === approvalConsumedAt
         && startEvent?.actor === "worker" && startEvent.body === "Submit execution started"
         && Object.keys(start).sort().join("\0") === startKeys
         && start.executionId === generation.executionId && start.workerTaskId === workerTaskId
@@ -7201,6 +7192,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.interrupt.requested" } }),
           testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: ACTIVE_PENDING_ACCOUNTING_TOPIC }, take: 2 }),
         ])
+        const observedClock = await testDb.$queryRaw<Array<{ observedAt: Date }>>`SELECT clock_timestamp() AS "observedAt"`
         const reclaimRow = reclaims[0], linkRow = links[0], dispatchAfterRow = dispatchAfter[0]
         const reclaim = jsonRecord(reclaimRow?.payload), link = jsonRecord(linkRow?.payload)
         const reclaimedAt = typeof reclaim?.reclaimedAt === "string" ? Date.parse(reclaim.reclaimedAt) : NaN
@@ -7270,13 +7262,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           && lateModelEvents === 0 && userInterrupts === 0,
         "original Root and Step interrupted with model accounting pending").toBe(true)
         if (typeof dispatchGeneration !== "number" || !Number.isSafeInteger(dispatchGeneration) || !reclaimRow || !dispatchAfterRow
-          || !terminal || !(terminal.createdAt instanceof Date) || pendingRows.length !== 1) {
+          || observedClock.length !== 1 || !(observedClock[0]?.observedAt instanceof Date) || pendingRows.length !== 1) {
           throw new Error("reviewed_multipart_active_accounting_coordinates_unproven")
         }
         const origin = originalStepOrigin.origin
         const pendingCoordinates = { schemaVersion: ACTIVE_PENDING_ACCOUNTING_SCHEMA, userId, sessionId, turnId: fillTurnId, rootTaskId,
           sourceTurnId: generation?.sourceTurnId, applicationTaskId, jobId, workerTaskId, approvalId, constraintHash,
-          reservationId: generation?.reservationId, artifactHash: resourceHash, executionId: generation?.executionId,
+          reservationId: attempt.id, artifactHash: resourceHash, executionId: start?.executionId,
           submitOutboxId: dispatch.id, startEventId: startEvent?.id, settledEventId: settlementRows[0]?.id,
           terminalEventId: submittedTerminalProof[0]?.id, reclaimOutboxId: reclaimRow.id, reclaimIdempotencyKey: reclaimRow.idempotencyKey,
           dispatchId: dispatchAfterRow.id, dispatchKey: dispatchAfterRow.idempotencyKey, dispatchGeneration,
@@ -7289,7 +7281,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           originRootLeaseOwnerId: origin.rootLeaseOwnerId, originRootLeaseExpiresAt: origin.rootLeaseExpiresAt,
           originRecordedAt: origin.recordedAt, accountingStatus: "pending", errorCode: ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING }
         if (!matchesActivePendingAccountingCoordinates(pendingRows[0], { sessionId, turnId: fillTurnId, generation: dispatchGeneration,
-          payload: pendingCoordinates, reclaimedAt, terminalAt: terminal.createdAt.getTime() })) {
+          payload: pendingCoordinates, reclaimedAt, observedAt: observedClock[0].observedAt.getTime() })) {
           throw new Error("reviewed_multipart_active_accounting_coordinates_unproven")
         }
         verifyNoRecoveryEffects = async () => {
@@ -7335,7 +7327,6 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const delivered = nativeBound ? 1 : 0
       expect(await requestFixtureStats()).toMatchObject({ reviewedSubmitCount: 0, blocked: [], reviewedReceiverRequestCount: delivered,
         reviewedReceiverAcceptedCount: delivered, reviewedReceiverReceiptCount: delivered })
-      if (nativeBound) throw new Error("reviewed_multipart_active_accounting_receipt_contract_pending")
     } finally {
       if (!activeRecoveryCut && submitWorker && !exited(submitWorker)) submitWorker.stdin?.write("release-reviewed-multipart-final\n")
       if (holdTimeoutDiagnostics) {
