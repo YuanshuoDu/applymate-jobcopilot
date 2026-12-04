@@ -26,10 +26,15 @@ import { TASK_GRAPH_FAILED_BRANCH_REPAIR_RELATION_SCHEMA_VERSION, parseTaskGraph
 import { TASK_GRAPH_OPERATIONAL_FAILED_BRANCH_RELATION_SCHEMA_VERSION, parseTaskGraphOperationalFailedBranchRelation,
   taskGraphOperationalFailedBranchFingerprint } from "./task-graph-pg-operational-failed-branch-relation.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
-import { assertSessionTerminalAdmission, SessionPauseRequestedError } from "../session-gate.js"
+import { assertSessionTerminalAdmission, rebindSettledApprovedFillRootForTerminalAdmission, SessionPauseRequestedError } from "../session-gate.js"
 import { assertNoUnresolvedSteering, readSteeringReconciliationState, readSteeringReconciliationStateForTerminal } from "./steering-reconciliation-read.js"
 
 const historyOverride = vi.hoisted(() => ({ entries: null as readonly unknown[] | null }))
+const activeTerminalMock = vi.hoisted(() => ({ has: vi.fn(), assert: vi.fn() }))
+vi.mock("../turns/active-reviewed-fill-terminal-admission.js", () => ({
+  hasActiveReviewedFillTerminalAdmission: activeTerminalMock.has,
+  assertActiveReviewedFillTerminalAdmission: activeTerminalMock.assert,
+}))
 vi.mock("./steering-reconciliation-history.js", async importOriginal => {
   const actual = await importOriginal<typeof import("./steering-reconciliation-history.js")>()
   return {
@@ -110,6 +115,7 @@ function fixture(options: { steerStatus?: string; steerConsumer?: string | null;
   const calls: Array<{ sql: string; values?: unknown[] }> = []
   const client = { query: vi.fn(async (sql: string, values?: unknown[]) => {
     calls.push({ sql, values })
+    if (sql.includes("pg_current_xact_id_if_assigned()")) return { rows: [{ xid8: "123", userId: scope.userId }], rowCount: 1 }
     if (sql.includes('JOIN "application_tasks" AS fill_task')) return { rows: options.terminalFillEvidence ? [{ id: scope.sessionId }] : [], rowCount: options.terminalFillEvidence ? 1 : 0 }
     if (sql.startsWith('SELECT session."id"') && sql.includes("pause_request")) return { rows: options.workAdmissionDenied ? [] : [{ id: scope.sessionId }], rowCount: options.workAdmissionDenied ? 0 : 1 }
     if (sql.includes("FOR UPDATE") && sql.includes('FROM "agent_sessions"')) return { rows: [{ id: scope.sessionId }], rowCount: 1 }
@@ -487,7 +493,7 @@ function capacityReadFixture(pendingCount: number, consumedCount = 0) {
   return { client, calls, scope: currentScope }
 }
 
-afterEach(() => { historyOverride.entries = null })
+afterEach(() => { historyOverride.entries = null; activeTerminalMock.has.mockReset(); activeTerminalMock.assert.mockReset() })
 
 describe("durable steering reconciliation reader", () => {
   it("keeps ordinary admission strict and permits only the same exact terminal receipt to skip work admission", async () => {
@@ -516,6 +522,24 @@ describe("durable steering reconciliation reader", () => {
     await expect(readSteeringReconciliationStateForTerminal(other.client, scope, admission)).rejects.toThrow("session_terminal_admission_mismatch")
     await expect(readSteeringReconciliationStateForTerminal(f.client, { ...scope, userId: "foreign-user" }, admission))
       .rejects.toThrow("session_terminal_admission_mismatch")
+  })
+
+  it("rechecks the active Fill XID before reading steering without ordinary work admission", async () => {
+    const f = fixture(), descriptor = {} as never, lock = { userId: scope.userId, xid8: "123" } as never
+    const owner = { kind: "turn", taskId: scope.rootTaskId, rootTaskId: scope.rootTaskId, userId: scope.userId,
+      sessionId: scope.sessionId, turnId: scope.turnId, ownerId: scope.turnLeaseOwner, leaseVersion: scope.turnLeaseVersion,
+      leaseExpiresAt: new Date("2026-10-01T00:01:00.000Z") } as never
+    const readScope = { ...scope, parentLeaseOwner: scope.turnLeaseOwner, rootInputId: null }
+    activeTerminalMock.has.mockReturnValue(true)
+    activeTerminalMock.assert.mockImplementation(async (_client, _owner, _descriptor, _lock, mint: () => unknown) => mint())
+    const admission = await rebindSettledApprovedFillRootForTerminalAdmission(f.client as never, owner, descriptor, lock)
+
+    const state = await readSteeringReconciliationStateForTerminal(f.client, readScope, admission)
+    expect(state.unresolvedInputs).toHaveLength(1)
+    expect(activeTerminalMock.assert).toHaveBeenCalledOnce()
+    expect(f.calls.some(call => call.sql.includes("pg_current_xact_id_if_assigned()"))).toBe(true)
+    expect(f.calls.some(call => call.sql.startsWith('SELECT session."id"') && call.sql.includes("pause_request"))).toBe(false)
+    expect(f.calls.some(call => call.sql.includes('FROM "agent_sessions"') && call.sql.includes("FOR UPDATE"))).toBe(true)
   })
 
   it("excludes the Turn-bound original regardless of delivery and validates historical consumption", async () => {

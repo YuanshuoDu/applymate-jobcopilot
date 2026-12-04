@@ -7,7 +7,7 @@ import { steeringReconciliationId, steeringReconciliationRevision, steeringRecon
 import { lockTaskGraphScope } from "./task-graph-pg-state.js"
 import { taskGraphItemId } from "./task-graph-snapshot.js"
 import { readSteeringReconciliationHistory } from "./steering-reconciliation-history.js"
-import { sessionTerminalAdmissionKindFor, type SessionTerminalAdmission } from "../session-gate.js"
+import { assertSessionTerminalAdmissionForCurrentTransaction, sessionTerminalAdmissionKindFor, type SessionTerminalAdmission } from "../session-gate.js"
 
 type Client = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
@@ -174,11 +174,11 @@ async function readAgenda(client: Client, scope: SteeringReconciliationScope, st
   if (!agenda) throw new Error("steering_reconciliation_agenda_invalid")
   return agenda.planRevision
 }
-
 async function readSteeringReconciliationStateInternal(client: Client, scope: SteeringReconciliationScope, admission?: SessionTerminalAdmission): Promise<SteeringReconciliationState> {
   if (!validSteeringReconciliationScope(scope)) throw new Error("steering_reconciliation_scope_invalid")
   const admissionKind = admission ? sessionTerminalAdmissionKindFor(admission, client, scope) : null
-  await lockTaskGraphScope(client, scope, admissionKind !== "derived_fill")
+  if (admission && admissionKind === "approved_fill") await assertSessionTerminalAdmissionForCurrentTransaction(admission, client, scope)
+  await lockTaskGraphScope(client, scope, admissionKind !== "derived_fill" && admissionKind !== "approved_fill")
   const rootId = await readOriginalInputId(client, scope, scope.rootInputId)
   const candidates = readInputCandidates(client, scope, rootId)
   const graph = await client.query<Row>(`SELECT item."revision" FROM "agent_items" AS item WHERE item."id" = $1 AND item."sessionId" = $2 AND item."turnId" = $3 AND item."taskId" = $4 AND item."type" = 'task_graph'`,
