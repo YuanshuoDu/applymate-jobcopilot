@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util"
 import type { PoolClient } from "pg"
 import type { RootTaskHistoryChronologyLock } from "../context/root-task-history-chronology-witness.js"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
-import { buildCanonicalTurnResumeState } from "../canonical-turn-wait-resume-accounting.js"
+import { readSettledApprovedFillAccounting } from "../../queue/settled-approved-fill-resume-claim.js"
 import type { ApprovedFillSettledTerminalProof, readApprovedFillSettledTerminalProof } from "./approved-fill-settled-terminal-proof.js"
 import type { TurnLease } from "./lease.js"
 import { matchesSettledApprovedFillTerminalNomination, settledApprovedFillTerminalAdmissionData,
@@ -45,41 +45,6 @@ function sameLease(left: TurnLease, right: TurnLease): boolean {
     && left.leaseExpiresAt instanceof Date && right.leaseExpiresAt instanceof Date
     && left.leaseStartedAt.getTime() === right.leaseStartedAt.getTime()
     && left.leaseExpiresAt.getTime() === right.leaseExpiresAt.getTime()
-}
-
-type Row = Record<string, unknown>
-const safeCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0
-
-/** Fail closed on incomplete history; reconstruct accounting from the original durable receipts. */
-async function readClosedAccounting(client: PoolClient, lease: TurnLease, rootTaskId: string) {
-  const { userId, sessionId, turnId } = lease
-  const steps = await client.query<Row>(`SELECT "id","taskId","ordinal","attempt","status","finishReason","errorCode","inputThroughSequence",
-    "consumedInputIds","inputTokens","outputTokens","estimatedCostUsd","completedAt" FROM "agent_steps"
-    WHERE "sessionId"=$1 AND "turnId"=$2 AND ("taskId" IS NULL OR "taskId"=$3) ORDER BY "ordinal","attempt"`, [sessionId, turnId, rootTaskId])
-  const last = steps.rows.at(-1)
-  if (!last || !steps.rows.every(step => step.completedAt instanceof Date && safeCount(step.ordinal)
-    && step.errorCode === null && safeCount(step.inputTokens) && safeCount(step.outputTokens)
-    && typeof step.estimatedCostUsd === "string" && /^\d+(?:\.\d+)?$/.test(step.estimatedCostUsd)
-    && /^\d{1,19}$/.test(String(step.inputThroughSequence))
-    && ["completed", "waiting_for_tool", "waiting_for_approval", "waiting_for_user"].includes(String(step.status)))) return null
-  const items = await client.query<Row>(`SELECT "id","stepId","taskId","type","status","revision","content" FROM "agent_items"
-    WHERE "sessionId"=$1 AND "turnId"=$2 AND ("taskId" IS NULL OR "taskId"=$3) AND "type" IN ('tool_call','tool_result')
-    ORDER BY "createdAt","id"`, [sessionId, turnId, rootTaskId])
-  if (items.rows.some(item => item.status !== "completed" && item.status !== "failed" && item.status !== "interrupted")) return null
-  const events = await client.query<Row>(`SELECT event."id",event."type",event."actor",session."userId",event."sessionId",event."turnId",
-    event."taskId",event."sequence",event."correlationId",event."causationId",event."itemId",event."idempotencyKey",
-    item."type" AS "eventItemType",item."stepId" AS "eventItemStepId",item."taskId" AS "eventItemTaskId",event."payload"
-    FROM "agent_events" event JOIN "agent_sessions" session ON session."id"=event."sessionId" AND session."userId"=$4
-    LEFT JOIN "agent_items" item ON item."id"=event."itemId" AND item."sessionId"=$1 AND item."turnId"=$2 AND item."taskId"=$3
-    WHERE event."sessionId"=$1 AND event."turnId"=$2 AND (event."taskId" IS NULL OR event."taskId"=$3)
-      AND event."type" IN ('model.started','model.completed','model.usage','tool_call.started','tool_call.completed','tool_call.failed',
-        'step.completed','final.rejected','item.started','item.delta','item.completed') ORDER BY event."sequence"`, [sessionId, turnId, rootTaskId, userId])
-  const ordinal = await client.query<{ maxOrdinal: number | null }>(`SELECT MAX("ordinal") AS "maxOrdinal" FROM "agent_steps"
-    WHERE "sessionId"=$1 AND "turnId"=$2`, [sessionId, turnId])
-  const maxOrdinal = ordinal.rows[0]?.maxOrdinal
-  if (!safeCount(maxOrdinal) || maxOrdinal >= 2_147_483_647) return null
-  return buildCanonicalTurnResumeState({ last, maxOrdinal, steps: steps.rows, items: items.rows, events: events.rows,
-    persistedToolCallCount: items.rows.filter(item => item.type === "tool_call").length, scope: { userId, sessionId, turnId, rootTaskId } }) ?? null
 }
 
 /** Associate only a genuine settled descriptor and a live same-transaction capability. */
@@ -143,7 +108,8 @@ export async function assertActiveReviewedFillTerminalAdmission<T>(
   [owner.sessionId, owner.userId, owner.turnId, owner.rootTaskId, owner.ownerId, owner.leaseVersion,
     data.lease.leaseStartedAt, data.lease.leaseExpiresAt, lock.xid8, `agent-task-graph-stop:${owner.sessionId}:${owner.turnId}`])
   if (scope.rows.length !== 1 || scope.rows[0]?.id !== owner.rootTaskId) throw denied()
-  const accounting = await readClosedAccounting(client, data.lease, data.rootTaskId)
+  const accounting = await readSettledApprovedFillAccounting(client, { userId: data.lease.userId, sessionId: data.lease.sessionId,
+    fillTurnId: data.lease.turnId, rootTaskId: data.rootTaskId })
   if (!accounting || accounting.nextOrdinal !== data.ordinal || accounting.inputThroughSequence !== data.inputThroughSequence
     || accounting.stepCount !== data.stepCount || accounting.toolCallCount !== data.toolCallCount
     || !isDeepStrictEqual(accounting.usage, data.usage)) throw denied()

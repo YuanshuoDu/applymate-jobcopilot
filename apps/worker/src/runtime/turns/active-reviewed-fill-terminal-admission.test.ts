@@ -36,10 +36,10 @@ const owner: TurnExecutionOwnerFence = candidateOwner
 const step = { id: "old-step", taskId: "root-1", ordinal: 0, attempt: 1, status: "completed", finishReason: "stop",
   errorCode: null as string | null, inputThroughSequence: "4", consumedInputIds: [], inputTokens: 7, outputTokens: 3,
   estimatedCostUsd: "0.125", completedAt: new Date("2026-12-01T09:59:00Z") as Date | null }
-function descriptor() {
+function descriptor(ordinal = 1, stepCount = 1) {
   return createSettledApprovedFillTerminalAdmission({ nomination, lease, rootTaskId: "root-1",
-    approvals: descriptorApprovals, ordinal: 1, inputThroughSequence: 4n,
-    stepCount: 1, toolCallCount: 0, usage: { inputTokens: 7, outputTokens: 3, estimatedCostUsd: 0.125 } })
+    approvals: descriptorApprovals, ordinal, inputThroughSequence: 4n,
+    stepCount, toolCallCount: 0, usage: { inputTokens: 7, outputTokens: 3, estimatedCostUsd: 0.125 } })
 }
 function fixture() {
   const state = { allowed: true, deadlineExpired: false, pendingInput: false, pendingChild: false, pendingOtherWait: false, originalWaitOpen: false, unconsumedWait: false,
@@ -96,14 +96,18 @@ describe("active reviewed Fill terminal admission", () => {
     expect(sql).toContain("other.\"type\" IN ('approval_request','question') AND other.\"status\" IN ('started','streaming')")
     expect(f.query.mock.calls[0]?.[1]).toHaveLength(10)
   })
-  it("fails closed for an already closed failed Step with an error code", async () => {
-    const f = fixture(), value = descriptor()
-    f.state.steps = [{ ...step, status: "failed", errorCode: "turn_execution_failed" }]
+  it("counts a closed historical failure without treating it as the current Turn failure", async () => {
+    const f = fixture(), value = descriptor(2, 2)
+    f.state.steps = [
+      { ...step, status: "failed", errorCode: "turn_execution_failed" },
+      { ...step, id: "current-step", ordinal: 1, inputTokens: 0, outputTokens: 0, estimatedCostUsd: "0" },
+    ]
+    f.state.maxOrdinal = 1
     await bindActiveReviewedFillTerminalAdmission(value, capability, f.client, lock)
-    await expect(assertAdmission(f.client, owner, value, lock)).rejects.toThrow()
-    f.state.steps = [{ ...step, status: "failed", errorCode: null }]
-    await expect(assertAdmission(f.client, owner, value, lock)).rejects.toThrow()
-    f.state.steps = [{ ...step, status: "interrupted", errorCode: null }]
+    await expect(assertAdmission(f.client, owner, value, lock)).resolves.toBeUndefined()
+    f.state.steps[0] = { ...f.state.steps[0]!, status: "interrupted" }
+    await expect(assertAdmission(f.client, owner, value, lock)).resolves.toBeUndefined()
+    f.state.steps[0] = { ...f.state.steps[0]!, completedAt: null }
     await expect(assertAdmission(f.client, owner, value, lock)).rejects.toThrow()
   })
   it("rejects forged, foreign, repeated and revoked capabilities without parked fallback", async () => {
