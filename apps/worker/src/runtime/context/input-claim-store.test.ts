@@ -31,6 +31,9 @@ function makeClient(options: FakeOptions = {}) {
       const text = String(sql); calls.push({ text, values })
       if (options.failOn && text.includes(options.failOn)) throw new Error("fixture query failure")
       if (["BEGIN", "COMMIT", "ROLLBACK"].includes(text) || text.includes("set_config") || text.includes("SAVEPOINT")) return { rows: [] }
+      if (text.includes("FROM pg_settings") && text.includes('AS "outerLockTimeout"')) return { rows: [{
+        outerLockTimeout: "2s", outerStatementTimeout: "9s", lockTimeoutMs: 2000, statementTimeoutMs: 9000,
+      }] }
       if (text.includes('AS "graphDigest"')) return { rows: options.coverageRows ?? [] }
       if (options.coverageRows && text.startsWith('SELECT task.*, session.')) return { rows: [{ id: "task-a" }] }
       if (options.coverageRows && text.startsWith('SELECT "id" FROM "agent_steps"')) return { rows: [{ id: "step-a" }] }
@@ -332,7 +335,7 @@ describe("Analyst coverage readback inside the input claim", () => {
 
   it.each(["exact", "graph version changed", "step changed", "result changed", "read failed"] as const)(
     "commits one normal claim with an optional %s lookup", async mode => {
-      const verifyWithClient = vi.fn(async () => [{ scoutNodePosition: 2, actualCount: 0, requiredCount: 1 }])
+      const verifyWithClient = vi.fn(async (_client: Pick<pg.PoolClient, "query">) => [{ scoutNodePosition: 2, actualCount: 0, requiredCount: 1 }])
       const candidate = { ...baseline, verifyWithClient }
       const row = { stepId: "step-a", graphDigest: baseline.observed.graphDigest, throughSequence: "0", consumedInputIds: [],
         taskEvidence: structuredClone(baseline.observed.taskEvidence) }
@@ -368,8 +371,13 @@ describe("Analyst coverage readback inside the input claim", () => {
       expect(fake.calls[checked]?.text).toContain("FOR SHARE OF graph")
       expect(commands.filter(sql => sql.includes("WITH candidates"))).toHaveLength(1)
       expect(commands.filter(sql => sql.startsWith("ROLLBACK TO SAVEPOINT"))).toHaveLength(mode === "exact" ? 0 : 1)
-      if (mode === "exact") expect(verifyWithClient).toHaveBeenCalledExactlyOnceWith(fake.client)
-      else expect(verifyWithClient).not.toHaveBeenCalled()
+      if (mode === "exact") {
+        expect(verifyWithClient).toHaveBeenCalledOnce()
+        const verifierClient = verifyWithClient.mock.calls[0]?.[0]
+        expect(verifierClient).toBeDefined()
+        expect(verifierClient?.query).not.toBe(fake.client.query)
+        expect(commands.some(sql => sql.startsWith("SELECT set_config('statement_timeout', LEAST($1::int, $2::int)"))).toBe(true)
+      } else expect(verifyWithClient).not.toHaveBeenCalled()
       expect(commands.at(-1)).toBe("COMMIT")
       expect(fake.pool.connect).toHaveBeenCalledOnce()
     },
