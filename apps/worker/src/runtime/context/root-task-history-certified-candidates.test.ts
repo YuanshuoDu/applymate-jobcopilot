@@ -113,6 +113,7 @@ type Options = {
   tuples?: readonly Tuple[]
   local?: Tuple
   currentWitnessMissing?: boolean
+  startSequence?: (read: number) => string
   localWitnessMissing?: boolean
   txXid?: string
   proof?: (source: RootTaskHistoryEligibleSourceTuple, index: number) => RootTaskHistoryEligibleSourceResult
@@ -120,6 +121,8 @@ type Options = {
   projection?: (base: Row, index: number) => readonly Row[]
   failRelease?: boolean
   failRollbackTo?: "throw" | "wrong-command"
+  failOuterRecovery?: boolean
+  failLocalRead?: boolean
   sourceLockBusy?: boolean
   crossGraph?: GraphRead
   commit?: "rolled-back" | "lost-ack"
@@ -135,7 +138,8 @@ function fixture(options: Options = {}) {
   const events: Row[] = [], outboxes: Row[] = []
   const consent = { id: userId, agentTaskHistoryMemoryEnabled: true, agentTaskHistoryMemoryConsentVersion: 4 }
   const release = vi.fn()
-  let certificateReads = 0, stampReads = 0, sequence = 70, checkpoint = 12n
+  let certificateReads = 0, stampReads = 0, startReads = 0, sequence = 70, checkpoint = 12n
+  let lockTimeout = "0"
   let startingPosition: { events: number; outboxes: number; sequence: number; checkpoint: bigint } | undefined
   function rollback() {
     if (!startingPosition) return
@@ -170,6 +174,10 @@ function fixture(options: Options = {}) {
     if (sql.startsWith("SELECT pg_current_xact_id()")) return reply([{ xid8: options.txXid ?? "18446744073709551615" }])
     if (sql.startsWith("SAVEPOINT")) return reply([], "SAVEPOINT")
     if (sql.startsWith("ROLLBACK TO SAVEPOINT")) {
+      if (sql.includes("root_history_certified_read_")) {
+        if (options.failOuterRecovery) throw new Error("outer rollback failed")
+        lockTimeout = "0"
+      }
       if (sql.endsWith("root_task_history_certified_candidates")) {
         if (options.failRollbackTo === "throw") throw new Error("untrusted detail")
         if (options.failRollbackTo === "wrong-command") return reply([], "SELECT")
@@ -187,6 +195,8 @@ function fixture(options: Options = {}) {
     if (sql.startsWith('SELECT session."id" FROM "agent_sessions"') || sql.includes('SELECT "id"\n     FROM "agent_sessions"')) {
       return reply([{ id: currentSession }])
     }
+    if (sql.startsWith("SELECT set_config('lock_timeout'")) { lockTimeout = String(args[0]); return reply([{ value: lockTimeout }]) }
+    if (sql.startsWith("SELECT current_setting('lock_timeout'")) return reply([{ value: lockTimeout }])
     if (sql.startsWith("SELECT set_config")) return reply([])
     if (sql.startsWith("SELECT current_setting")) return reply([{ userId }])
     if (sql.startsWith('SELECT "id","agentTaskHistoryMemoryEnabled"')) return reply([consent])
@@ -248,7 +258,7 @@ function fixture(options: Options = {}) {
     }
     if (sql.includes('AS "startEventCount"') && sql.startsWith('SELECT event."id"')) {
       return reply([{ id: "current-start", userId, sessionId: currentSession, turnId: currentTurn,
-        taskId: input.rootTaskId, itemId: null, sequence: "70", type: "turn.started", actor: "orchestrator",
+        taskId: input.rootTaskId, itemId: null, sequence: options.startSequence?.(++startReads) ?? "70", type: "turn.started", actor: "orchestrator",
         correlationId: currentTurn, idempotencyKey: `turn:${currentTurn}:event:turn-started`,
         payload: { taskId: input.rootTaskId, rootTaskId: input.rootTaskId }, startEventCount: "1" }])
     }
@@ -264,7 +274,17 @@ function fixture(options: Options = {}) {
       const index = tuples.findIndex(value => value.terminalEventId === args[5])
       return reply(index !== -1 ? project(tuples[index]!, index) : [])
     }
+    if (sql.includes("WITH bounded_witnesses AS MATERIALIZED")) {
+      trace.push("projection")
+      const index = tuples.findIndex(value => value.terminalEventId === args[6])
+      const row = index !== -1 ? project(tuples[index]!, index)[0] : undefined
+      return reply([{ ...(row ?? {}), isPageWatermark: !row, pageRawRowCount: row ? 1 : 0,
+        pageSentinelCount: 1, pageServerEncoding: "UTF8", pageCursorSequence: null,
+        pageCursorXid8: row?.terminalWitnessXid8 ?? null, pageCursorTurnId: row?.turnId ?? null,
+        pageCursorTerminalEventId: row?.terminalEventId ?? null, pageCursorWitnessEventId: row?.terminalWitnessEventId ?? null }])
+    }
     if (sql.includes("page_meta") && !sql.includes('event."sessionId" <> $1')) {
+      if (options.failLocalRead) throw new Error("local row busy")
       trace.push("same-session")
       return reply(sameSessionPage(options.local))
     }
@@ -290,8 +310,10 @@ function fixture(options: Options = {}) {
       scopeKey: windowScope, semanticsVersion: windowCertificate.semanticsVersion }
     return options.proof ? options.proof(source, index) : { status: "proved", source }
   })
-  mocks.witness.mockImplementation(async (_client, boundary: { boundary: string }) => {
+  mocks.witness.mockImplementation(async (_client, boundary: { boundary: string; boundaryEventId?: string }) => {
     if (boundary.boundary === "turn_start") return options.currentWitnessMissing ? undefined : { eventId: "current-witness", xid8: startXid8 }
+    const source = tuples.find(value => value.terminalEventId === boundary.boundaryEventId)
+    if (source) return { eventId: source.witnessEventId, xid8: source.xid8 }
     return options.local && !options.localWitnessMissing ? { eventId: options.local.witnessEventId, xid8: options.local.xid8 } : undefined
   })
   mocks.graph.mockImplementation(async (_client, scope: { sessionId: string; turnId: string }) => {
@@ -350,15 +372,15 @@ describe("certified root history candidate materialization", () => {
       terminalSequence: index === 0 ? 30n : 9007199254740993n,
     })) })
     expect(mocks.eligibleSource).toHaveBeenCalledExactlyOnceWith(fixtureDb.client,
-      { userId, sessionId: prior.sessionId, turnId: prior.turnId, rootTaskId: prior.rootTaskId }, lock, semanticsVersion)
+      { userId, sessionId: prior.sessionId, turnId: prior.turnId, rootTaskId: prior.rootTaskId }, lock, semanticsVersion, { lockMode: "skip_locked" })
     expect(mocks.certificate.mock.calls).toEqual(Array.from({ length: 3 }, () => [fixtureDb.client, { userId, semanticsVersion }, lock]))
     expect(fixtureDb.trace).toEqual(["same-session", "certificate", "directory", "directory", "certificate",
       "source-proof", "projection", "certificate"])
     expect(fixtureDb.calls.find(call => call.sql.includes('FROM "agent_root_history_eligible_candidates" AS candidate'))?.args)
       .toEqual([userId, semanticsVersion, certificate.sourceGeneration, scopeKey, startXid8])
-    expect(fixtureDb.calls.find(call => call.sql.includes('AS "boundTerminalEventId"'))?.args)
-      .toEqual([prior.sessionId, userId, currentTurn, prior.turnId, prior.rootTaskId, prior.terminalEventId, prior.witnessEventId, prior.xid8])
-    expect(fixtureDb.calls.at(-1)?.sql).toBe("RELEASE SAVEPOINT root_task_history_certified_candidates")
+    expect(fixtureDb.calls.find(call => call.sql.includes('WITH bounded_witnesses AS MATERIALIZED'))?.args)
+      .toEqual([currentSession, userId, currentTurn, prior.sessionId, prior.turnId, prior.rootTaskId, prior.terminalEventId, prior.witnessEventId, prior.xid8])
+    expect(fixtureDb.calls.some(call => call.sql === "RELEASE SAVEPOINT root_task_history_certified_candidates")).toBe(true)
     expect(fixtureDb.calls.some(call => call.sql.includes("WITH eligible_candidates AS"))).toBe(false)
   })
 
@@ -367,8 +389,14 @@ describe("certified root history candidate materialization", () => {
     const lock = await other.lock()
     const db = fixture({ txXid: "701" })
     await expect(readRootTaskHistoryCertifiedCandidates(db.client, input, lock)).resolves.toEqual({ status: "unavailable" })
-    expect(db.calls.map(call => call.sql)).toEqual(['SELECT pg_current_xact_id()::text AS "xid8"'])
+    expect(db.calls.some(call => call.sql === 'SELECT pg_current_xact_id()::text AS "xid8"')).toBe(true)
+    expect(db.calls.some(call => call.sql.includes('FROM "agent_sessions"'))).toBe(false)
     expect(mocks.certificate).not.toHaveBeenCalled()
+  })
+
+  it("propagates an unconfirmed outer rollback to the direct caller", async () => {
+    const db = fixture({ currentWitnessMissing: true, failOuterRecovery: true })
+    await expect(db.read()).rejects.toThrow("root_task_history_certified_transaction_uncertain")
   })
 
   it("preserves the prior opt-in and requires its supported current start witness", async () => {
@@ -427,7 +455,7 @@ describe("certified root history candidate materialization", () => {
     const db = fixture({ proof: source => ({ status: "proved", source: { ...source, ...drift } }) })
     await expect(db.read()).resolves.toEqual({ status: "unavailable" })
     expect(db.trace).not.toContain("projection")
-    expect(db.calls.at(-2)?.sql).toBe("ROLLBACK TO SAVEPOINT root_task_history_certified_candidates")
+    expect(db.calls.some(call => call.sql === "ROLLBACK TO SAVEPOINT root_task_history_certified_candidates")).toBe(true)
   })
 
   it("discards already validated candidates when C8A cannot prove a later source", async () => {
@@ -451,39 +479,36 @@ describe("certified root history candidate materialization", () => {
     const invalid: readonly Row[] = [{ startEventCount: "2" }, { terminalEventCount: "2" }, { terminalStepEventCount: "2" }]
     const db = fixture({ tuples, projection: (row, index) => [{ ...row, ...invalid[index] }] })
     const result = await db.read()
-    expect(result.status === "exact" && result.candidates.map(value => value.turnId)).toEqual([tuples[3]!.turnId])
-    expect(mocks.eligibleSource).toHaveBeenCalledTimes(4)
+    expect(result).toEqual({ status: "unavailable" })
+    expect(mocks.eligibleSource).toHaveBeenCalledTimes(1)
   })
 
-  it("caps the lane at 64 accepted candidates even when more proved raw positions exist", async () => {
+  it("proves the complete raw window and caps accepted results at 64", async () => {
     const tuples = Array.from({ length: 140 }, (_, index) => tuple(index))
     const local = tuple(200, { sessionId: currentSession, xid8: "301" })
-    const db = fixture({ tuples, local, projection: (row, index) => [index < 20 ? { ...row, startEventCount: "2" } : row] })
+    const db = fixture({ tuples, local })
     const result = await db.read()
     expect(result.status === "exact" && result.candidates.map(value => value.turnId))
-      .toEqual([local.turnId, ...tuples.slice(20, 84).map(value => value.turnId)])
-    expect(mocks.eligibleSource).toHaveBeenCalledTimes(84)
+      .toEqual([local.turnId, ...tuples.slice(0, 64).map(value => value.turnId)])
+    expect(mocks.eligibleSource).toHaveBeenCalledTimes(128)
     expect(db.trace.filter(value => value === "directory")).toHaveLength(128)
   })
 
-  it("counts rejected positions toward the 128 raw limit and leaves the same-Session lane available", async () => {
+  it("does not return a partial certified lane if a later raw receipt is ambiguous", async () => {
     const tuples = Array.from({ length: 140 }, (_, index) => tuple(index))
     const local = tuple(200, { sessionId: currentSession })
-    const db = fixture({ tuples, local, projection: (row, index) => [index < 128 ? { ...row, startEventCount: "2" } : row] })
-    const result = await db.read()
-    expect(result.status === "exact" && result.candidates.map(value => value.turnId)).toEqual([local.turnId])
-    expect(mocks.eligibleSource).toHaveBeenCalledTimes(128)
+    const db = fixture({ tuples, local, projection: (row, index) => [index === 100 ? { ...row, startEventCount: "2" } : row] })
+    await expect(db.read()).resolves.toEqual({ status: "unavailable" })
+    expect(mocks.eligibleSource).toHaveBeenCalledTimes(101)
   })
 
   it("does not return candidate data if the source binding disappears or savepoint release fails", async () => {
     const missing = fixture({ projection: () => [] })
     await expect(missing.read()).resolves.toEqual({ status: "unavailable" })
-    expect(missing.calls.slice(-2).map(call => call.sql)).toEqual([
-      "ROLLBACK TO SAVEPOINT root_task_history_certified_candidates", "RELEASE SAVEPOINT root_task_history_certified_candidates",
-    ])
+    expect(missing.calls.some(call => call.sql === "ROLLBACK TO SAVEPOINT root_task_history_certified_candidates")).toBe(true)
     const rejected = fixture({ failRelease: true })
-    await expect(rejected.read()).rejects.toMatchObject({ code: "persistence_conflict" })
-    expect(rejected.calls.at(-1)?.sql).toBe("RELEASE SAVEPOINT root_task_history_certified_candidates")
+    await expect(rejected.read()).resolves.toEqual({ status: "unavailable" })
+    expect(rejected.calls.some(call => call.sql.startsWith("ROLLBACK TO SAVEPOINT root_history_certified_read_"))).toBe(true)
   })
 })
 
@@ -501,6 +526,19 @@ function objectiveEvents(db: ReturnType<typeof fixture>): Row[] {
 describe("canonical context with a private explicit Objective reader", () => {
   const mode = "certified-explicit"
   const stamp = { sourceGeneration: explicitCertificate.sourceGeneration, consentVersion: 4 }
+
+  it("fails the owner transaction when prepare cannot safely recover a busy local read", async () => {
+    const db = fixture({ explicit: true, failLocalRead: true, failOuterRecovery: true })
+    await expect(db.build(mode)).rejects.toThrow("root_task_history_certified_transaction_uncertain")
+    expect(db.calls.at(-1)?.sql).toBe("ROLLBACK")
+    expect(objectiveEvents(db)).toEqual([])
+  })
+
+  it.each([3, 4])("refuses start-sequence drift at proof read %i", async at => {
+    const db = fixture({ explicit: true, local, stamp: () => stamp, startSequence: read => read >= at ? "71" : "70" })
+    await db.build(mode)
+    expect(objectiveEvents(db)).toEqual([])
+  })
 
   it("uses v3 from the real canonical snapshot callback and replays the immutable v2 event", async () => {
     let current = true
@@ -520,9 +558,9 @@ describe("canonical context with a private explicit Objective reader", () => {
     const firstSeek = db.calls.find(call => call.sql.includes('FROM "agent_root_history_eligible_candidates" AS candidate'))
     expect(firstSeek?.args).toEqual([userId, explicitVersion, stamp.sourceGeneration, explicitScopeKey, startXid8])
     expect(mocks.eligibleSource).toHaveBeenCalledExactlyOnceWith(db.client,
-      { userId, sessionId: "prior-session", turnId: "turn-0", rootTaskId: "root-0" }, expect.anything(), explicitVersion)
+      { userId, sessionId: "prior-session", turnId: "turn-0", rootTaskId: "root-0" }, expect.anything(), explicitVersion, { lockMode: "skip_locked" })
     expect(db.trace.filter(label => ["live-consent", "epoch-stamp", "directory", "cross-graph"].includes(label))).toEqual([
-      "live-consent", "epoch-stamp", "directory", "directory", "epoch-stamp", "cross-graph", "epoch-stamp", "live-consent",
+      "live-consent", "epoch-stamp", "directory", "directory", "epoch-stamp", "cross-graph", "epoch-stamp", "epoch-stamp", "live-consent",
     ])
 
     current = false
@@ -581,7 +619,7 @@ describe("canonical context with a private explicit Objective reader", () => {
     const db = fixture({ explicit: true, tuples: Array.from({ length: 129 }, (_, index) => tuple(index)), stamp: () => stamp })
     await db.build(mode)
     expect(db.trace.filter(label => label === "directory")).toHaveLength(128)
-    expect(mocks.eligibleSource).toHaveBeenCalledTimes(64)
+    expect(mocks.eligibleSource).toHaveBeenCalledTimes(128)
     expect(db.trace.filter(label => label === "cross-graph")).toHaveLength(8)
     expect(objectiveEvents(db)).toHaveLength(1)
   })
@@ -655,8 +693,8 @@ describe("canonical context with a private certified Objective reader", () => {
     expect(chronology).toBeLessThan(consent)
     expect(consent).toBeLessThan(owner)
     expect(db.trace).toEqual(["same-session", "local-graph", "live-consent", "certificate", "directory", "directory",
-      "certificate", "source-proof", "projection", "certificate", "cross-graph", "local-graph"])
-    expect(mocks.witness.mock.calls.filter(call => call[1].boundary === "root_terminal")).toHaveLength(1)
+      "certificate", "source-proof", "projection", "certificate", "cross-graph", "local-graph", "certificate"])
+    expect(mocks.witness.mock.calls.filter(call => call[1].boundary === "root_terminal")).toHaveLength(3)
 
     covered = false
     db.trace.length = 0
@@ -789,12 +827,11 @@ describe("canonical context with a private certified Objective reader", () => {
     { failRelease: true, cert: () => undefined },
     { failRollbackTo: "throw", cert: () => undefined },
     { failRollbackTo: "wrong-command", cert: () => undefined },
-  ])("rolls back context when the candidate savepoint cannot be closed (%j)", async options => {
+  ])("keeps only local context when outer recovery safely rolls back a failed inner savepoint (%j)", async options => {
     const db = fixture({ ...options, local })
-    await expect(db.build()).rejects.toMatchObject({ code: "persistence_conflict" })
-    expect(db.calls.at(-1)?.sql).toBe("ROLLBACK")
-    expect(db.events).toEqual([])
-    expect(db.outboxes).toEqual([])
+    await expect(db.build()).resolves.toBeDefined()
+    expect(db.calls.some(call => call.sql.startsWith("ROLLBACK TO SAVEPOINT root_history_certified_read_"))).toBe(true)
+    expect(objectiveEvents(db)).toEqual([])
   })
 
   it("fails context and discards the connection when COMMIT reports ROLLBACK", async () => {

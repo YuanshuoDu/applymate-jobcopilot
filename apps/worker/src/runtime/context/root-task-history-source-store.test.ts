@@ -1,6 +1,6 @@
 import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
-import { readRootTaskHistoryCandidates, readRootTaskHistoryFootprintCandidates } from "./root-task-history-source-store.js"
+import { readExactRootTaskHistorySource, readRootTaskHistoryCandidates, readRootTaskHistoryFootprintCandidates } from "./root-task-history-source-store.js"
 import { rootTaskHistoryIndexKeys, rootTaskHistoryObjectiveDigest, type RootTaskHistoryFence, type RootTaskHistoryFenceInput } from "./root-task-history-fence.js"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
 
@@ -584,5 +584,62 @@ describe("Root history source scan", () => {
     for (const value of [conflicting, invalid]) {
       await expect(readRootTaskHistoryCandidates(client([row({ input: value })], []) as unknown as pg.PoolClient, input, validFence)).resolves.toEqual([])
     }
+  })
+})
+
+
+describe("private exact eligible source hydration", () => {
+  const tuple = { userId: "user-a", sourceGeneration: "2", sessionId: "source-session", turnId: "source-turn", rootTaskId: "source-root", terminalEventId: "source-parent", witnessEventId: "source-witness", xid8: "8" }
+  function exactClient(rows: Row[]) {
+    const metadata = { isPageWatermark: false, pageCursorSequence: null, pageCursorXid8: "8", pageCursorTurnId: "source-turn",
+      pageCursorTerminalEventId: "source-parent", pageCursorWitnessEventId: "source-witness", pageRawRowCount: 1, pageSentinelCount: 1, pageServerEncoding: "UTF8" }
+    const query = vi.fn(async () => ({ rows: rows.length ? rows.map(value => ({ ...value, ...metadata })) : [{ ...metadata,
+      isPageWatermark: true, pageRawRowCount: 0, pageCursorXid8: null, pageCursorTurnId: null,
+      pageCursorTerminalEventId: null, pageCursorWitnessEventId: null }] }))
+    return { client: { query } as unknown as pg.PoolClient, query }
+  }
+  it("hydrates the bound source using rich receipt checks and the exact chronology witness", async () => {
+    readWitness.mockResolvedValueOnce({ eventId: "source-witness", xid8: "8" })
+    const db = exactClient([row()])
+    await expect(readExactRootTaskHistorySource(db.client, input, fence, tuple)).resolves.toMatchObject({
+      sessionId: tuple.sessionId, turnId: tuple.turnId, rootTaskId: tuple.rootTaskId,
+      terminalEventId: tuple.terminalEventId, terminalSequence: 200n, terminalXid8: "8", terminalWitnessEventId: "source-witness" })
+    const [sql, values] = db.query.mock.calls[0] as unknown as [string, unknown[]]
+    expect(values).toEqual(["current-session", "user-a", "current-turn", "source-session", "source-turn", "source-root", "source-parent", "source-witness", "8"])
+    const bounded = sql.indexOf('WITH bounded_witnesses AS MATERIALIZED')
+    const limit = sql.indexOf('LIMIT 2', bounded)
+    const count = sql.indexOf('COUNT(*) OVER () AS "terminalWitnessCount"', limit)
+    const match = sql.indexOf('WHERE "terminalEventId" = $7', count)
+    expect(bounded).toBeGreaterThanOrEqual(0)
+    expect(limit).toBeGreaterThan(bounded)
+    expect(count).toBeGreaterThan(limit)
+    expect(match).toBeGreaterThan(count)
+    expect(sql.slice(bounded, limit)).not.toMatch(/\$(7|8|9)\b/)
+    expect(sql).toContain('FROM "agent_events" event JOIN "agent_events" witness')
+    expect(sql).toContain('COUNT(*) OVER () AS "terminalEventCount"')
+    expect(sql).toContain('COUNT(*) OVER () AS "startEventCount"')
+    expect(sql).toContain('COUNT(*) OVER () AS "stepCompletedEventCount"')
+    expect(sql.indexOf('COUNT(*) OVER () AS "terminalEventCount"')).toBeLessThan(sql.indexOf('terminal."id" = roots."windowTerminalEventId"'))
+  })
+  it.each([
+    ["foreign owner", { ...tuple, userId: "foreign" }, row()],
+    ["current session", { ...tuple, sessionId: "current-session" }, row()],
+    ["different root", tuple, row({ taskRootTaskId: "other" })],
+    ["duplicate terminal", tuple, row({ terminalEventCount: 2 })],
+    ["ambiguous witnesses", tuple, row({ terminalWitnessCount: 2 })],
+    ["duplicate start", tuple, row({ startEventCount: 2 })],
+    ["different terminal", tuple, row({ terminalEventId: "other" })],
+    ["different witness", tuple, row({ terminalWitnessEventId: "other" })],
+    ["different xid", tuple, row({ terminalWitnessXid8: "9" })],
+  ])("rejects %s", async (_label, target, source) => {
+    const db = exactClient([source])
+    await expect(readExactRootTaskHistorySource(db.client, input, fence, target)).resolves.toBeUndefined()
+  })
+  it("rejects a missing row or a changed actual witness", async () => {
+    const empty = exactClient([])
+    await expect(readExactRootTaskHistorySource(empty.client, input, fence, tuple)).resolves.toBeUndefined()
+    readWitness.mockResolvedValueOnce({ eventId: "source-witness", xid8: "9" })
+    const db = exactClient([row()])
+    await expect(readExactRootTaskHistorySource(db.client, input, fence, tuple)).resolves.toBeUndefined()
   })
 })

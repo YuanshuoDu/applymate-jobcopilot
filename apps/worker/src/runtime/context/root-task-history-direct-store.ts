@@ -3,6 +3,9 @@ import { currentTaskGraph, loadTaskGraph, type GraphIdentityScope } from "../sub
 import { projectLoadedRootTaskHistoryGraph, type LoadedRootTaskHistoryGraphProjection } from "./root-task-history-lesson-projection.js"
 import type { ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
 import { createRootTaskHistoryCertifiedObjectiveReader, type RootTaskHistoryCertifiedSnapshotMode } from "./root-task-history-certified-candidates.js"
+import type { RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
+import { readCertifiedRootTaskHistoryPacket } from "./root-task-history-certified-packet.js"
+import { withCertifiedRootTaskHistoryReadTransaction } from "./root-task-history-certified-read-transaction.js"
 import { projectRootTaskHistoryBranchReplacementEpisode } from "./root-task-history-branch-replacement-history.js"
 import { STEERING_RECONCILIATION_EVENT_TYPE, STEERING_RECONCILIATION_FAILED_BRANCH_REPAIR_SCHEMA_VERSION,
   parseSteeringReconciliationReceipt, steeringReconciliationDurableIdempotencyKey, steeringReconciliationId } from "../subagents/steering-reconciliation-contract.js"
@@ -185,6 +188,16 @@ export function createPgDirectRootTaskHistoryStore(pool: Pool, options?: Readonl
   return {
     ...(mode === true || mode === "certified-explicit"
       ? { certifiedObjective: createRootTaskHistoryCertifiedObjectiveReader(hydrateHistoryCandidates, assertTenantScope, mode) } : {}),
+    async loadCertifiedWithClient(client: Client, input: Parameters<typeof readCertifiedRootTaskHistoryPacket>[1], lock: RootTaskHistoryChronologyLock) {
+      return withCertifiedRootTaskHistoryReadTransaction(client, async () => {
+        try {
+          validateRootTaskHistoryFenceInput(input.fenceInput)
+          await assertTenantScope(client, input.fenceInput.lease.userId)
+          return await readCertifiedRootTaskHistoryPacket(client, input, lock, async source =>
+            (await hydrateHistoryCandidates(client, input.fenceInput, [source], true))?.[0])
+        } catch { return { status: "unavailable" as const } }
+      })
+    },
     async loadWithClient(client: Client, input: DirectRootTaskHistoryLoadInput): Promise<readonly ValidatedRootTaskHistoryOutcome[]> {
       validateRootTaskHistoryFenceInput(input)
       await assertTenantScope(client, input.lease.userId)

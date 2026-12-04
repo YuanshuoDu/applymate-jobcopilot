@@ -188,7 +188,7 @@ export async function readRootTaskHistoryBoundWindowCertificate(client: Queryabl
 export async function readRootTaskHistoryEligibleCertifiedWindow(client: Queryable,
   input: RootTaskHistoryEligibleCertifiedWindowInput, lock: RootTaskHistoryChronologyLock, explicitConsentVersion?: number): Promise<CertifiedWindow> {
   if (activeCertifiedReads.has(client)) return UNAVAILABLE
-  let opened = false
+  let opened = false, databaseAttempted = false
   try {
     activeCertifiedReads.add(client)
     const facts = snapshotCertifiedWindowFacts(input)
@@ -197,24 +197,24 @@ export async function readRootTaskHistoryEligibleCertifiedWindow(client: Queryab
     const explicit = semanticsVersion === EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
     if (explicit !== (explicitConsentVersion !== undefined)) return UNAVAILABLE
     const scope = { userId: facts.userId, semanticsVersion }
-    let certificate = explicit ? undefined : await readRootTaskHistoryBoundWindowCertificate(client, scope, lock)
-    if (!explicit && !certificate) return UNAVAILABLE
+    databaseAttempted = true
     const saved = await client.query(`SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)
     opened = true
     if (saved.command !== "SAVEPOINT") throw safeError()
-    certificate ??= await readRootTaskHistoryBoundWindowCertificate(client, scope, lock, explicitConsentVersion)
-    const window = certificate && await readWindow(client, { ...facts, semanticsVersion, sourceGeneration: certificate.sourceGeneration }, certificate)
-    const after = window && await readRootTaskHistoryBoundWindowCertificate(client, scope, lock, explicitConsentVersion)
+    const certificate = await readRootTaskHistoryBoundWindowCertificate(client, scope, lock, explicitConsentVersion)
+    if (!certificate) throw safeError()
+    const window = await readWindow(client, { ...facts, semanticsVersion,
+      sourceGeneration: certificate.sourceGeneration }, certificate)
+    const after = await readRootTaskHistoryBoundWindowCertificate(client, scope, lock, explicitConsentVersion)
+    if (!after || !sameRootTaskHistoryEligibleCoverageProof(certificate, after)) throw safeError()
     if ((await client.query(`RELEASE SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)).command !== "RELEASE") throw safeError()
-    return certificate && window && after && sameRootTaskHistoryEligibleCoverageProof(certificate, after)
-      ? { status: "exact", certificate, window } : UNAVAILABLE
+    opened = false
+    return { status: "exact", certificate, window }
   } catch {
     if (opened) {
-      try {
-        await client.query(`ROLLBACK TO SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)
-        await client.query(`RELEASE SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)
-      } catch { /* The owning transaction controls recovery after a failed read. */ }
-    }
+      if ((await client.query(`ROLLBACK TO SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)).command !== "ROLLBACK") throw safeError()
+      if ((await client.query(`RELEASE SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)).command !== "RELEASE") throw safeError()
+    } else if (databaseAttempted) throw safeError()
     return UNAVAILABLE
   } finally { activeCertifiedReads.delete(client) }
 }
