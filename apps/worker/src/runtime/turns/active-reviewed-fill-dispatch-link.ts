@@ -96,6 +96,17 @@ export function activeReviewedFillRecoveryOwner(reclaimOutboxId: string): string
   return "active-reviewed-fill-recovery:" + reclaimOutboxId
 }
 
+/** Reads the closed companion after the caller has acquired source, Session, and Turn locks. */
+export async function readActiveReviewedFillDispatchLinkForClaim(
+  client: Client, basis: ActiveReviewedFillReclaimBasis,
+): Promise<ActiveReviewedFillDispatchLink | null> {
+  if (!validBasis(basis)) return null
+  const found = await readLink(client, activeReviewedFillDispatchLinkKey(basis.outboxId), basis.outboxId, basis.receipt.sessionId)
+  if (found.kind !== "valid") return null
+  const expected = linkFromBasis(basis, activeReviewedFillRecoveryOwner(basis.outboxId), found.link.dispatchGeneration)
+  return isDeepStrictEqual(found.link, expected) ? found.link : null
+}
+
 function validBasis(basis: ActiveReviewedFillReclaimBasis): boolean {
   const r = basis?.receipt
   return !!r && validId(basis.outboxId) && validId(basis.idempotencyKey) && r.schemaVersion === RECLAIM_SCHEMA
