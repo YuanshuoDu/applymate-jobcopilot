@@ -22,7 +22,11 @@ describe("canonical effect SQL fixture", () => {
     expect(sql).toContain(`convert_to('applymate.orphan-model-start-binding.v1:mac','UTF8') || decode('00','hex') || $10`)
     expect(sql).toContain("jsonb_object_keys(outbox_row.\"payload\")")
     expect(sql).toContain("compact IS DISTINCT FROM jsonb_build_array")
-    for (const parameter of ["$5", "$6", "$7"]) expect(sql).toContain(`${parameter} !~ '^[A-Za-z0-9._:-]{1,256}$'`)
+    for (const parameter of ["$5", "$6", "$7"]) {
+      expect(sql).toContain(`${parameter} IS NULL OR char_length(${parameter}) NOT BETWEEN 1 AND 256`)
+      expect(sql).toContain(`(${parameter} COLLATE "C") !~ '^[A-Za-z0-9._:-]+$'`)
+    }
+    expect(sql).not.toContain("{1,256}")
     expect(sql).toContain("e.\"actor\"='orchestrator'")
     expect(sql).toContain("event_id=$6 AND xid=pg_current_xact_id()::text")
     expect(sql).toContain('FROM "oef_test"."outbox_witness" WHERE outbox_id=actual_outbox_id')

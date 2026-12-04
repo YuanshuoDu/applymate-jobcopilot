@@ -24,8 +24,10 @@ export async function installCanonicalEffectSql(client: Client, scope: Canonical
     BEGIN
       IF NOT EXISTS (SELECT 1 FROM ${schema}."config" WHERE user_id=$1 AND session_id=$2 AND turn_id=$3 AND root_id=$4)
         OR current_setting('app.user_id',true) IS DISTINCT FROM $1
-        OR $5 IS NULL OR $5 !~ '^[A-Za-z0-9._:-]{1,256}$' OR $6 IS NULL OR $6 !~ '^[A-Za-z0-9._:-]{1,256}$'
-        OR $7 IS NULL OR $7 !~ '^[A-Za-z0-9._:-]{1,256}$' OR $8 IS NULL OR $8<1 OR $9 IS NULL OR NOT isfinite($9) OR $10 IS NULL THEN RETURN false; END IF;
+        OR $5 IS NULL OR char_length($5) NOT BETWEEN 1 AND 256 OR ($5 COLLATE "C") !~ '^[A-Za-z0-9._:-]+$'
+        OR $6 IS NULL OR char_length($6) NOT BETWEEN 1 AND 256 OR ($6 COLLATE "C") !~ '^[A-Za-z0-9._:-]+$'
+        OR $7 IS NULL OR char_length($7) NOT BETWEEN 1 AND 256 OR ($7 COLLATE "C") !~ '^[A-Za-z0-9._:-]+$'
+        OR $8 IS NULL OR $8<1 OR $9 IS NULL OR NOT isfinite($9) OR $10 IS NULL THEN RETURN false; END IF;
       SELECT secret INTO STRICT secret_value FROM ${schema}."secret";
       compact := convert_from($10,'UTF8')::jsonb;
       IF compact IS DISTINCT FROM jsonb_build_array('${domain}',$1,$2,$3,$4,1,$5,$6,$7,$8,
