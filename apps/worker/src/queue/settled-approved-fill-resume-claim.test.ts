@@ -84,13 +84,31 @@ function fixture(options: { noSession?: boolean; noRoot?: boolean; turn?: Record
   })
   const client = { query } as unknown as PoolClient
   const lock = () => lockSettledFillResumeScope(client, currentPayload)
-  return { query, lock, claim: async () => {
+  return { query, lock, claim: async (observer?: (stage: string, disposition: string) => void) => {
     const scope = await lock()
-    return scope && claimParkedSettledFillResume(client, scope, currentPayload)
+    return scope && claimParkedSettledFillResume(client, scope, currentPayload, observer)
   } }
 }
 
 describe("parked settled Fill claim", () => {
+  it("reports only the actual Wait, accounting and dependency results without affecting the claim", async () => {
+    const rootResult = { ...waitingResult, status: "waiting_for_dependency", waitId: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a" }
+    const report = vi.fn(() => { throw new Error("private observation failure") })
+    const success = fixture({ rootStatus: "waiting", rootResult, dependency: { stepCount: 2, toolCallCount: 1 } })
+    expect(await success.claim(report)).toMatchObject({ lease: { turnId: "fill" } })
+    expect(report.mock.calls).toEqual([["approval_wait", "entered"], ["approval_wait", "advanced"],
+      ["accounting", "entered"], ["accounting", "advanced"], ["dependency", "entered"], ["dependency", "advanced"],
+      ["claim", "entered"], ["claim", "advanced"]])
+    const denied = fixture({ rootStatus: "waiting", rootResult: { ...rootResult, stepCount: 3 },
+      dependency: { stepCount: 3, toolCallCount: 1 } })
+    report.mockClear()
+    expect(await denied.claim(report)).toBeNull()
+    expect(report.mock.calls.at(-1)).toEqual(["dependency", "unavailable"])
+    const waitMissing = fixture({ wait: null })
+    report.mockClear()
+    expect(await waitMissing.claim(report)).toBeNull()
+    expect(report.mock.calls.at(-1)).toEqual(["approval_wait", "unavailable"])
+  })
   it("locks exact Session then Turn then Root, and derives an unpublished lease from the approved Wait and exact accounting", async () => {
     const test = fixture(), picked = await test.claim()
     expect(picked?.lease).toMatchObject({ userId: "owner", turnId: "fill", sessionId: "session", leaseVersion: 5,

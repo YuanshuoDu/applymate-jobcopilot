@@ -2,6 +2,7 @@ import type { Pool } from "pg"
 import { turnEngineTenantTransaction, type TurnEnginePool, type TurnEngineQueryClient } from "../runtime/turns/turn-engine-owner-sql.js"
 import { consumeSettledApprovedFillResume } from "./settled-approved-fill-resume-consumer.js"
 import { parseSettledApprovedFillResumeOutboxRow, SETTLED_APPROVED_FILL_RESUME_TOPIC } from "./settled-approved-fill-resume-outbox.js"
+import { getSettledFillResumeObserver, observeSettledFillResume } from "./settled-approved-fill-resume-observation.js"
 
 const MAX_BATCH_SIZE = 25
 const DEFAULT_POLL_MS = 1_000
@@ -74,6 +75,7 @@ export async function startSettledApprovedFillResumePublisher(
   const source = nominationSources.get(nomination)
   if (!source) throw new Error("settled_fill_resume_nomination_source_invalid")
   const { pool: nominationPool, owners } = source
+  const observer = getSettledFillResumeObserver(pool)
   const { batchSize = MAX_BATCH_SIZE, pollMs = DEFAULT_POLL_MS } = options
   if (!Number.isSafeInteger(batchSize) || batchSize < 1) throw new RangeError("Settled Fill scan batch size must be positive")
   if (!Number.isSafeInteger(pollMs) || pollMs < 250 || pollMs > 30_000) throw new RangeError("Settled Fill scan delay must be between 250 and 30000 ms")
@@ -92,15 +94,24 @@ export async function startSettledApprovedFillResumePublisher(
   async function poll() {
     const ownerId = owners[ownerIndex]!
     ownerIndex = (ownerIndex + 1) % owners.length
-    const page = await scanPending(nominationPool, ownerId, cursors.get(ownerId) ?? null, limit)
+    let page: Nomination[]
+    try { page = await scanPending(nominationPool, ownerId, cursors.get(ownerId) ?? null, limit) }
+    catch (error) { observeSettledFillResume(observer, "nomination", "exception"); throw error }
+    if (page.length > 0) observeSettledFillResume(observer, "nomination", "advanced")
     if (page.length === limit) cursors.set(ownerId, page[page.length - 1]!.cursor)
     else cursors.delete(ownerId)
 
     for (const receiptId of new Set(page.map(row => row.receiptId))) {
       if (closed) return
       try {
-        const receipt = await readExactReceipt(pool, ownerId, receiptId)
-        if (receipt) await consumeSettledApprovedFillResume(pool, receipt)
+        let receipt: Awaited<ReturnType<typeof readExactReceipt>>
+        try { receipt = await readExactReceipt(pool, ownerId, receiptId) }
+        catch (error) { observeSettledFillResume(observer, "receipt_read", "exception"); throw error }
+        observeSettledFillResume(observer, "receipt_read", receipt ? "advanced" : "unavailable")
+        if (receipt) {
+          if (observer) await consumeSettledApprovedFillResume(pool, receipt, observer)
+          else await consumeSettledApprovedFillResume(pool, receipt)
+        }
       } catch {
         console.warn("[settled-fill-resume] receipt processing will retry")
       }

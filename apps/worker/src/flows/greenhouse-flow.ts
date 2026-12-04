@@ -39,6 +39,7 @@ export type ReviewedGreenhouseSubmitField = Readonly<{
 type ReviewedSubmitGuards = Readonly<{
   beforeWrite: (intent: SubmissionRequestIntent) => Promise<boolean>;
   beforeSubmit: (intent: SubmissionRequestIntent, field: ReviewedGreenhouseSubmitField) => Promise<boolean>;
+  beforeNativeClick?: (intent: SubmissionRequestIntent) => boolean;
 }>;
 export type ReviewedGreenhouseSubmitForm = Readonly<{
   intent: SubmissionRequestIntent;
@@ -73,6 +74,7 @@ export async function runGreenhouseFlow(
     reviewed.onFilled(field);
     log.push({ field: "coverLetter", selector: field.selector, action: "fill" });
   }
+
   // Fill personal info fields
   for (const field of PERSONAL_FIELDS) {
     const value = getPersonaValue(task.persona, field.key);
@@ -99,6 +101,7 @@ export async function runGreenhouseFlow(
   if (task.resumePath && !task.resumePath.startsWith("db:")) {
     await uploadResume(page, RESUME_SELECTORS, task.resumePath, log);
   }
+
   if (!reviewed && task.persona.coverLetter) {
     await tryFill(page, COVER_LETTER_SELECTORS, task.persona.coverLetter.slice(0, COVER_LETTER_LIMIT), "coverLetter", log);
   }
@@ -107,7 +110,6 @@ export async function runGreenhouseFlow(
   // confirmed for this application task, never from the shared Persona.
   await fillCustomQuestions(page, approved ? { ...task.persona, coverLetter: "" } : task.persona, log, task.confirmedAnswers);
 
-  // Submit
   if (task.allowSubmit !== true) {
     return { status: "manual", turns: 1, error: "Form filled and ready for user review.", durationMs: Date.now() - startedAt, log, reviewReady: true };
   }
@@ -176,10 +178,7 @@ export async function prepareReviewedGreenhouseSubmitForm(page: Page): Promise<R
     const resumeIsCurrent = (binding = stagedResumeBinding) => binding
       ? reviewedGreenhouseResumeIsCurrent(resumeInput, form, binding) : Promise.resolve(false);
     let used = false;
-    return { intent,
-      stageResume,
-      resumeIsCurrent,
-      submit: async (content, signal, { beforeWrite, beforeSubmit }) => {
+    return { intent, stageResume, resumeIsCurrent, submit: async (content, signal, { beforeWrite, beforeSubmit, beforeNativeClick }) => {
       const blocked = { outcome: "blocked", reason: "guard_false", message: "Reviewed submission could not be verified." } as const;
       if (used) return blocked;
       used = true;
@@ -193,6 +192,7 @@ export async function prepareReviewedGreenhouseSubmitForm(page: Page): Promise<R
         if (!await stillBound(value) || signal.aborted) return blocked;
         const authorization = await assertSubmissionAuthorized(() => beforeSubmit(intent, { fieldName, encoding }), intent);
         if (!authorization.authorized || !await stillBound(value) || signal.aborted || !stagedResumeBinding || !await resumeIsCurrent(stagedResumeBinding)) return blocked;
+        if (beforeNativeClick && beforeNativeClick(intent) !== true) return blocked;
         await submitter.click(actionOptions);
         await page.waitForLoadState("networkidle", { timeout: 20_000 }).catch(() => undefined);
         return { outcome: "submitted" };

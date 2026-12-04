@@ -24,8 +24,13 @@ class SerializedInput {
   form: SerializedForm | null = null;
   isConnected = true;
   disabled = false;
+  disabledByFieldset = false;
   files: Array<{ name: string; type: string; size: number }> = [];
   onUpload: (() => void) | null = null;
+
+  matches(selector: string): boolean {
+    return selector === ":disabled" && (this.disabled || this.disabledByFieldset);
+  }
 
   async setInputFiles(file: { name: string; mimeType: string; buffer: Buffer }): Promise<void> {
     this.files = [{ name: file.name, type: file.mimeType, size: file.buffer.byteLength }];
@@ -105,5 +110,11 @@ describe("reviewed Greenhouse resume", () => {
     renamed.input.onUpload = () => { renamed.input.name = "job_application[changed]"; };
     const renamedInput = await findReviewedGreenhouseResumeInput(renamed.handle);
     expect(await stageReviewedGreenhouseResume(renamedInput!, renamed.handle, file)).toBeNull();
+  });
+
+  it("rejects a file control disabled by its fieldset", async () => {
+    const fixture = serializedFormFixture();
+    fixture.input.disabledByFieldset = true;
+    expect(await findReviewedGreenhouseResumeInput(fixture.handle)).toBeNull();
   });
 });

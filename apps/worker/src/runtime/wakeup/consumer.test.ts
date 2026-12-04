@@ -2,6 +2,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 
 const holdControl = vi.hoisted(() => ({ holdIds: [] as string[], errorIds: [] as string[] }))
+const wakeDisposition = vi.hoisted(() => ({ protectedEventIds: [] as string[], defer: vi.fn() }))
+const runTerminalOnlyWake = vi.hoisted(() => vi.fn())
+vi.mock("./application-fill-terminal-only-wake.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./application-fill-terminal-only-wake.js")>(),
+  runApplicationFillTerminalOnlyWake: runTerminalOnlyWake,
+}))
 vi.mock("./settled-fill-wake-transaction.js", async () => {
   const actual = await vi.importActual<typeof import("./settled-fill-wake-transaction.js")>("./settled-fill-wake-transaction.js")
   return {
@@ -20,8 +26,60 @@ vi.mock("./settled-fill-wake-transaction.js", async () => {
     }),
   }
 })
+vi.mock("./reviewed-fill-wake-disposition.js", async () => {
+  type PagePool = { connect(): Promise<{ query(sql: string, values?: unknown[]): Promise<{ rows: Array<Record<string, unknown>> }>; release(): void }> }
+  const cursors = new WeakMap<object, { createdAt: string; id: string }>()
+  const deferred = async (_client: unknown, payload: AgentTurnWakeupPayload) => wakeDisposition.protectedEventIds.includes(payload.eventId)
+    ? { status: "deferred" as const, sessionId: payload.sessionId, turnId: payload.turnId,
+      itemId: payload.itemId, toolCallId: payload.toolCallId } : null
+  return {
+    deferProtectedReviewedSubmitWake: wakeDisposition.defer,
+    observeProtectedReviewedSubmitWake: deferred,
+    isExactReviewedSubmitWakeCandidate: (payload: AgentTurnWakeupPayload) => {
+      const taskId = /^application-fill:([^:]+):/.exec(payload.waitId)?.[1]
+      return payload.waitKind === "approval" && payload.status === "approved" && !!taskId
+        && payload.waitId === `application-fill:${taskId}:${payload.turnId}`
+        && payload.itemId === `agent-wait:approval:${payload.waitId}` && payload.toolCallId === `application-submit:${taskId}`
+    },
+    DEFAULT_WAKEUP_BATCH_SIZE: 10,
+    DEFAULT_WAKEUP_POLL_MS: 1_000,
+    createGenericWakeupPager(pool: PagePool, batchSize: number) {
+      let pages = 0
+      return {
+        async next() {
+          if (pages >= 16) return []
+          const cursor = cursors.get(pool)
+          const client = await pool.connect()
+          try {
+            await client.query("BEGIN")
+            const result = await client.query(`SELECT "id","aggregateId","payload","createdAt"::text AS "createdAt"
+              FROM "agent_outbox" WHERE "topic"=$1 AND "publishedAt" IS NULL
+                AND ($2::timestamp IS NULL OR ("createdAt","id")>($2::timestamp,$3::text))
+              ORDER BY "createdAt","id" LIMIT $4 FOR UPDATE SKIP LOCKED`,
+            ["agent.turn.wakeup", cursor?.createdAt ?? null, cursor?.id ?? null, batchSize])
+            await client.query("COMMIT")
+            if (result.rows.length) pages += 1
+            else cursors.delete(pool)
+            return result.rows
+          } catch (error) {
+            await client.query("ROLLBACK")
+            throw error
+          } finally { client.release() }
+        },
+        advance(row: { id: string; createdAt?: Date | string }) {
+          const createdAt = row.createdAt instanceof Date ? row.createdAt.toISOString().replace("T", " ").replace("Z", "") : row.createdAt
+          if (typeof createdAt !== "string") throw new Error("test cursor unavailable")
+          cursors.set(pool, { createdAt, id: row.id })
+        },
+      }
+    },
+  }
+})
 
 import { drainAgentWakeups, resumeAgentTurn, startAgentWakeupConsumer } from "./consumer.js"
+import { prepareApplicationFillTerminalOnlyWake } from "./application-fill-terminal-only-wake.js"
+import { reviewedFillDependencyWaitReceipt } from "../../queue/settled-approved-fill-dependency-park.js"
+import { rootTaskStatusFromTurnResult } from "../subagents/root-task-status.js"
 import { createSettledFillWakeupOptions } from "./settled-fill-hold.js"
 import type { AgentTurnWakeupPayload } from "./types.js"
 
@@ -56,6 +114,9 @@ type FakeOptions = {
   beforeWakeAck?: (id: string) => Promise<void>
   turnUpdateRows?: number
   reviewedWait?: { status?: "approved" | "rejected"; rootLive?: boolean; rootSettled?: boolean; applicationTaskId?: string } | null
+  readReviewedFillRows?: (sql: string, params?: unknown[]) => Record<string, unknown>[] | undefined
+  queuedTurnId?: string
+  sessionLockUnavailable?: boolean
 }
 
 function wakeupEnvelope(payload = wakeup) {
@@ -143,13 +204,15 @@ function fakePool(options: FakeOptions = {}) {
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push([sql, params])
+      const reviewedRows = options.readReviewedFillRows?.(sql, params)
+      if (reviewedRows) return { rows: reviewedRows, rowCount: reviewedRows.length }
       if (sql === "BEGIN") {
         transactionSnapshot = { turn: turn ? { ...turn } : turn, execution: execution ? { ...execution } : execution, dispatchRows: dispatchRows.map(row => ({ ...row })) }
         return { rows: [], rowCount: 0 }
       }
       if (sql === "COMMIT") {
         transactionSnapshot = null
-        return { rows: [], rowCount: 0 }
+        return { command: "COMMIT", rows: [], rowCount: 0 }
       }
       if (sql === "ROLLBACK") {
         if (transactionSnapshot) {
@@ -170,8 +233,15 @@ function fakePool(options: FakeOptions = {}) {
         const scoped = row && row.aggregateId === params?.[2] && params?.[3] === "user_1"
         return { rows: scoped ? [{ ...row, payload: options.currentPayload ?? row.payload }] : [], rowCount: scoped ? 1 : 0 }
       }
-      if (sql.includes('SELECT "id", "aggregateId", "payload"') && sql.includes('"publishedAt" IS NULL')) {
-        const pending = [...rows.values()].filter((row) => row.publishedAt === null).map(({ publishedAt: _publishedAt, ...row }) => row)
+      if (sql.includes('FROM "agent_outbox"') && sql.includes('"createdAt"::text AS "createdAt"') && sql.includes("FOR UPDATE SKIP LOCKED")) {
+        const cursorTime = params?.[1] ? Date.parse(String(params[1])) : -Infinity
+        const cursorId = String(params?.[2] ?? "")
+        const time = (row: FakeOutboxRow) => row.createdAt instanceof Date ? row.createdAt.getTime() : Date.parse(String(row.createdAt))
+        const pending = [...rows.values()].filter(row => row.publishedAt === null)
+          .filter(row => time(row) > cursorTime || (time(row) === cursorTime && row.id > cursorId))
+          .sort((left, right) => time(left) - time(right) || left.id.localeCompare(right.id))
+          .slice(0, Number(params?.[3]))
+          .map(row => ({ ...row, createdAt: new Date(time(row)).toISOString().replace("T", " ").replace("Z", "") }))
         return { rows: pending, rowCount: pending.length }
       }
       if (sql.includes('SELECT "id", "aggregateId", "payload", "publishedAt"')) {
@@ -179,6 +249,7 @@ function fakePool(options: FakeOptions = {}) {
         return { rows: row ? [row] : [], rowCount: row ? 1 : 0 }
       }
       if (sql.includes('SELECT "userId", "status" FROM "agent_sessions"')) {
+        if (sql.includes("NOWAIT") && options.sessionLockUnavailable) throw Object.assign(new Error("lock unavailable"), { code: "55P03" })
         return { rows: [{ userId: "user_1", status: options.sessionStatus ?? "running" }], rowCount: 1 }
       }
       if (sql.includes('FROM "agent_events"')) {
@@ -188,6 +259,14 @@ function fakePool(options: FakeOptions = {}) {
           failEventOnce = false
           throw new Error("temporary database failure")
         }
+        if (sql.includes("type\" = 'turn.wakeup'") && !sql.includes("LIMIT 2")) {
+          if (options.event !== undefined) return { rows: event ? [event] : [], rowCount: event ? 1 : 0 }
+          const row = [...rows.values()].find(candidate => (candidate.payload as { eventId?: string }).eventId === params?.[0])
+          const envelope = row?.payload as { turnId?: string; itemId?: string; type?: string; payload?: unknown } | undefined
+          const wakeEvent = row && envelope ? { sessionId: row.aggregateId, turnId: envelope.turnId, itemId: envelope.itemId,
+            type: envelope.type, payload: envelope.payload } : null
+          return { rows: wakeEvent ? [wakeEvent] : [], rowCount: wakeEvent ? 1 : 0 }
+        }
         return { rows: event ? [event] : [], rowCount: event ? 1 : 0 }
       }
       if (sql.includes('SELECT "aggregateId", "topic" FROM "agent_outbox"')) {
@@ -195,7 +274,12 @@ function fakePool(options: FakeOptions = {}) {
         return row ? { rows: [{ aggregateId: row.aggregateId, topic: row.topic ?? "agent.turn.dispatch" }], rowCount: 1 } : { rows: [], rowCount: 0 }
       }
       if (sql.includes('SELECT turn."id"') && sql.includes('FROM "agent_turns"')) return { rows: turn ? [{ id: currentWakeup.turnId }] : [], rowCount: turn ? 1 : 0 }
-      if (sql.includes('SELECT turn."userId"')) return { rows: turn ? [turn] : [], rowCount: turn ? 1 : 0 }
+      if (sql.includes('SELECT turn."userId"')) {
+        const selected = params?.[0] === options.queuedTurnId
+          ? { userId: "user_1", status: "queued", revision: 1, source: "user", executionMode: null, input: {}, rootTaskId: null, hasLiveLease: false }
+          : turn
+        return { rows: selected ? [selected] : [], rowCount: selected ? 1 : 0 }
+      }
       if (sql.includes('SELECT set_config')) return { rows: [], rowCount: 1 }
       if (sql.includes('FROM "agent_approvals"')) return { rows: reviewedApproval ? [reviewedApproval] : [], rowCount: reviewedApproval ? 1 : 0 }
       if (sql.includes('FROM "agent_items"')) return { rows: item ? [item] : [], rowCount: item ? 1 : 0 }
@@ -271,7 +355,144 @@ function hasWrite(calls: Array<[string, unknown[] | undefined]>): boolean {
 }
 
 describe("Agent wakeup consumer", () => {
-  beforeEach(() => { holdControl.holdIds = []; holdControl.errorIds = [] })
+  beforeEach(() => {
+    holdControl.holdIds = []
+    holdControl.errorIds = []
+    wakeDisposition.protectedEventIds = []
+    wakeDisposition.defer.mockReset().mockImplementation(async (_client, payload: AgentTurnWakeupPayload) =>
+      wakeDisposition.protectedEventIds.includes(payload.eventId) ? {
+        status: "deferred", sessionId: payload.sessionId, turnId: payload.turnId,
+        itemId: payload.itemId, toolCallId: payload.toolCallId,
+      } : null)
+  })
+
+  it.each([
+    { lane: "ordinary approval", active: true, authorized: true, consumed: false, outcome: "resumed" },
+    { lane: "settled dependency", active: false, authorized: true, consumed: true, outcome: "deferred" },
+    { lane: "unproven dependency", active: false, authorized: true, consumed: false, outcome: "blocked" },
+    { lane: "dependency before submit intent", active: false, authorized: false, consumed: true, outcome: "blocked" },
+  ])("separates the same approved submit wake at the original Root for $lane", async ({ active, authorized, consumed, outcome }) => {
+    const { deferProtectedReviewedSubmitWake } = await vi.importActual<typeof import("./reviewed-fill-wake-disposition.js")>(
+      "./reviewed-fill-wake-disposition.js",
+    )
+    wakeDisposition.defer.mockImplementation(deferProtectedReviewedSubmitWake)
+    const { eventId, sessionId, turnId, itemId, payload: wake } = settledSubmitEnvelope()
+    const payload: AgentTurnWakeupPayload = { eventId, sessionId, turnId, itemId, waitKind: "approval",
+      waitId: wake.waitId, toolCallId: wake.toolCallId, status: "approved", nextTurnRevision: wake.nextTurnRevision }
+    const identity = { userId: "user_1", sessionId, fillTurnId: turnId, rootTaskId: "root_1",
+      applicationTaskId: "application_1", jobId: "job_1", approvalId: wake.waitId }
+    const waitId = "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a", stepCount = 2, toolCallCount = 2
+    const engineResult = { status: active ? "waiting_for_approval" as const : "waiting_for_dependency" as const,
+      waitId: active ? wake.waitId : waitId, stepCount, toolCallCount }
+    const dependency = { waitId, stepCount, toolCallCount, fillerTaskId: "filler", fillerAttemptCount: 1,
+      waitStepId: "wait-step", waitToolCallId: "wait-call" }
+    const stamp = new Date("2026-12-01T10:00:00Z")
+    const receipt = reviewedFillDependencyWaitReceipt(identity, dependency, stamp)
+    const cleared = { leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null, closedAt: null,
+      nextAttemptAt: null, failureReason: null }
+    const turn = { userId: identity.userId, status: "waiting_for_approval", revision: wake.nextTurnRevision,
+      rootTaskId: identity.rootTaskId, source: "user", executionMode: "canonical_task_graph", hasLiveLease: false }
+    const fake = fakePool({ payload, turn, item: { status: "completed", content: {
+      waitKind: "approval", approvalId: wake.waitId, toolCallId: wake.toolCallId,
+    } }, readReviewedFillRows(sql, params) {
+      if (sql.includes('FROM "sub_agent_tasks" AS root')) {
+        expect(params).toEqual([identity.rootTaskId, sessionId, turnId, identity.userId])
+        return [{ ...cleared, id: identity.rootTaskId, sessionId, turnId, rootTaskId: identity.rootTaskId, parentTaskId: null,
+          role: "orchestrator", taskType: "root", attemptCount: 1, depth: 0, completedAt: null,
+          status: rootTaskStatusFromTurnResult(engineResult), result: { ...engineResult, finalItemId: null } }]
+      }
+      if (sql.includes('FROM "application_tasks"')) {
+        expect(params).toEqual([identity.applicationTaskId, identity.userId, sessionId, turnId])
+        return [{ id: identity.applicationTaskId, userId: identity.userId, sessionId, jobId: identity.jobId, fillTurnId: turnId,
+          fillTurnSessionId: sessionId, fillTurnUserId: identity.userId,
+          status: authorized ? "filling" : "waiting_for_authorization", checkpoint: authorized ? "submission_authorized" : "form_filled",
+          workerTaskId: authorized ? "submission_1" : null }]
+      }
+      if (sql.includes('FROM "application_task_events"')) {
+        expect(params).toEqual([identity.applicationTaskId, receipt.type, receipt.id, turnId, waitId])
+        return [{ ...receipt, createdAt: stamp }]
+      }
+      if (sql.includes('FROM "agent_wait_conditions"')) {
+        expect(params).toEqual([identity.userId, sessionId, waitId])
+        return [{ id: waitId, userId: identity.userId, sessionId, consumedAt: consumed ? stamp : null }]
+      }
+      if (sql.includes('FROM "sub_agent_tasks" AS filler')) {
+        expect(params).toEqual([identity.userId, sessionId, turnId, identity.rootTaskId, dependency.waitStepId, dependency.waitToolCallId])
+        return [{ ...cleared, id: dependency.fillerTaskId, attemptCount: dependency.fillerAttemptCount,
+          status: "completed", taskType: "application_fill_for_review", completedAt: stamp }]
+      }
+    } })
+    const resumed = outcome === "resumed"
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(outcome === "deferred" ? 0 : 1)
+    expect(fake.turn).toMatchObject({ status: resumed ? "queued" : "waiting_for_approval" })
+    expect(fake.dispatchRows()).toHaveLength(Number(resumed))
+    expect(hasWrite(fake.calls)).toBe(resumed)
+    expect(fake.outboxUpdates).toEqual(outcome === "deferred" ? [] : [
+      { id: "outbox_1", lastError: resumed ? null : "wait_scope_mismatch" },
+    ])
+    if (outcome === "deferred") expect(fake.rows.get("outbox_1")?.publishedAt).toBeNull()
+  })
+
+  it("defers an exact parked submit without writing and paginates to an ordinary later wake", async () => {
+    const approvalId = "application-fill:application_1:fill_turn"
+    const parked: AgentTurnWakeupPayload = { eventId: "parked_submit", sessionId: "session_1", turnId: "fill_turn",
+      itemId: `agent-wait:approval:${approvalId}`, waitKind: "approval", waitId: approvalId,
+      toolCallId: "application-submit:application_1", status: "approved", nextTurnRevision: 9 }
+    const later: AgentTurnWakeupPayload = { ...wakeup, eventId: "already_queued", turnId: "queued_turn",
+      itemId: "agent-wait:question:q2", waitId: "q2", toolCallId: "call_2" }
+    const fake = fakePool({ payload: parked, rows: [
+      { id: "parked_outbox", aggregateId: "session_1", payload: wakeupEnvelope(parked), createdAt: new Date("2026-12-01T10:00:00Z") },
+      { id: "later_outbox", aggregateId: "session_1", payload: wakeupEnvelope(later), createdAt: new Date("2026-12-01T10:00:01Z") },
+    ], queuedTurnId: "queued_turn", turn: { userId: "user_1", status: "waiting_for_approval", revision: 9,
+      rootTaskId: "root_1", hasLiveLease: false }, item: { status: "completed", taskId: null, content: {
+        waitKind: "approval", approvalId, toolCallId: parked.toolCallId,
+      } } })
+    wakeDisposition.protectedEventIds = [parked.eventId]
+
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(1)
+    expect(fake.rows.get("parked_outbox")?.publishedAt).toBeNull()
+    expect(fake.outboxUpdates).toEqual([{ id: "later_outbox", lastError: null }])
+    expect(fake.dispatchRows()).toHaveLength(0)
+    expect(fake.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
+    expect(wakeDisposition.defer).toHaveBeenCalledOnce()
+  })
+
+  it("retries a reviewed wake on Session lock contention without blocking a later outbox row", async () => {
+    const approvalId = "application-fill:application_1:fill_turn"
+    const reviewed: AgentTurnWakeupPayload = { eventId: "reviewed_contention", sessionId: "session_1", turnId: "fill_turn",
+      itemId: `agent-wait:approval:${approvalId}`, waitKind: "approval", waitId: approvalId,
+      toolCallId: "application-submit:application_1", status: "approved", nextTurnRevision: 9 }
+    const later: AgentTurnWakeupPayload = { ...wakeup, eventId: "later_ordinary", turnId: "queued_turn" }
+    const fake = fakePool({ payload: reviewed,
+      rows: [
+        { id: "reviewed_outbox", aggregateId: reviewed.sessionId, payload: wakeupEnvelope(reviewed), createdAt: new Date("2026-12-01T10:00:00Z") },
+        { id: "later_outbox", aggregateId: "session_1", payload: wakeupEnvelope(later), createdAt: new Date("2026-12-01T10:00:01Z") },
+      ], queuedTurnId: "queued_turn", sessionLockUnavailable: true })
+
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(1)
+    expect(fake.rows.get("reviewed_outbox")?.publishedAt).toBeNull()
+    expect(fake.rows.get("later_outbox")?.publishedAt).not.toBeNull()
+    expect(fake.outboxUpdates).toEqual([
+      { id: "reviewed_outbox", lastError: "processing_error" }, { id: "later_outbox", lastError: null },
+    ])
+    expect(fake.dispatchRows()).toHaveLength(0)
+    expect(fake.calls.some(([sql]) => sql.includes("FOR UPDATE NOWAIT"))).toBe(true)
+    expect(fake.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
+  })
+
+  it.each(["queued", "in_progress"] as const)("keeps an exact parked duplicate %s wake pending", async status => {
+    const approvalId = "application-fill:application_1:fill_turn"
+    const parked: AgentTurnWakeupPayload = { eventId: `parked_${status}`, sessionId: "session_1", turnId: "fill_turn",
+      itemId: `agent-wait:approval:${approvalId}`, waitKind: "approval", waitId: approvalId,
+      toolCallId: "application-submit:application_1", status: "approved", nextTurnRevision: 9 }
+    const fake = fakePool({ payload: parked, turn: { userId: "user_1", status, revision: 10,
+      rootTaskId: "root_1", hasLiveLease: false } })
+    wakeDisposition.protectedEventIds = [parked.eventId]
+
+    await expect(resumeAgentTurn(fake.pool, parked)).resolves.toMatchObject({ status: "deferred" })
+    expect(fake.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"') || sql.includes("INSERT INTO"))).toBe(false)
+    expect(wakeDisposition.defer).not.toHaveBeenCalled()
+  })
 
   it("resumes the same Turn and preserves the original toolCallId", async () => {
     const fake = fakePool()
@@ -368,7 +589,7 @@ describe("Agent wakeup consumer", () => {
     await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(1)
     expect(fake.outboxUpdates).toEqual([{ id: "outbox_1", lastError: null }])
     const pendingSelect = fake.calls.find(([sql]) => sql.includes('FROM "agent_outbox"') && sql.includes('"publishedAt" IS NULL'))
-    expect(pendingSelect?.[0]).toContain('LIMIT $2 FOR UPDATE SKIP LOCKED')
+    expect(pendingSelect?.[0]).toContain('LIMIT $4 FOR UPDATE SKIP LOCKED')
     expect(pendingSelect?.[0]).not.toContain('FOR UPDATE SKIP LOCKED LIMIT')
     expect(fake.calls.some(([sql]) => sql === "COMMIT")).toBe(true)
   })
@@ -746,5 +967,32 @@ describe("Agent wakeup consumer", () => {
     expect(fake.outboxUpdates).toEqual([{ id: "rejected_submit", lastError: null }])
     expect(fake.turn).toMatchObject({ status: "queued" })
     expect(fake.dispatchRows()).toHaveLength(1)
+  })
+})
+
+describe("private pre-intent Fill wake intake", () => {
+  it("rolls back a failed private wake before ordinary dispatch or acknowledgement", async () => {
+    const wake = settledSubmitEnvelope()
+    const payload: AgentTurnWakeupPayload = { eventId: wake.eventId, sessionId: wake.sessionId, turnId: wake.turnId,
+      itemId: wake.itemId, waitKind: "approval", status: "approved", waitId: wake.payload.waitId,
+      toolCallId: wake.payload.toolCallId, nextTurnRevision: wake.payload.nextTurnRevision }
+    const fake = fakePool({ payload, rows: [{ id: "private_wake", aggregateId: wake.sessionId, payload: wake }] })
+    const prepared = prepareApplicationFillTerminalOnlyWake(fake.pool, "user_1")
+    expect(prepared.nominate({ userId: "user_1", sessionId: wake.sessionId, fillTurnId: wake.turnId, rootTaskId: "root_1",
+      applicationTaskId: "application_1", jobId: "job_1", approvalId: payload.waitId, fillerTaskId: "filler",
+      fillerAttemptCount: 1, priorLeaseVersion: 1 })).toBe(true)
+    runTerminalOnlyWake.mockImplementationOnce(async (client: pg.PoolClient) => {
+      await client.query(`UPDATE "agent_turns" SET "status" = 'queued'`)
+      throw new Error("private wake lost its dispatch proof")
+    })
+    await expect(drainAgentWakeups(fake.pool, 1, { applicationFillTerminalOnlyWake: prepared.capability })).resolves.toBe(0)
+    expect(runTerminalOnlyWake).toHaveBeenCalledWith(fake.client, fake.pool, prepared.capability,
+      expect.objectContaining({ id: "private_wake" }))
+    expect(fake.turn?.status).toBe("waiting_for_approval")
+    expect(fake.dispatchRows()).toEqual([])
+    expect(fake.rows.get("private_wake")?.publishedAt).toBeNull()
+    expect(fake.outboxUpdates).toEqual([{ id: "private_wake", lastError: "processing_error" }])
+    expect(fake.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true)
+    expect(fake.calls.some(([sql]) => sql.includes('WHERE "id" = $1 AND "topic" = $2 FOR UPDATE'))).toBe(false)
   })
 })

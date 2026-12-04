@@ -245,6 +245,6 @@ async function writeTurnTerminal(
     return { status: "completed", finalItemId: input.finalItemId, events: saved }
   }
   if ("client" in target) return write(target.client, target.chronologyLock)
-  return withTurnTerminalTransaction(target, owner.userId, { guarded: leaseGuard, reviewedFillSourceFence }, async client =>
+  return withTurnTerminalTransaction(target, owner.userId, { guarded: leaseGuard, reviewedFillSourceFence, ...(descriptor === undefined ? {} : { requireCommitAcknowledgement: true as const }) }, async client =>
     write(client, await acquireRootTaskHistoryChronologyLock(client, owner.userId)))
 }

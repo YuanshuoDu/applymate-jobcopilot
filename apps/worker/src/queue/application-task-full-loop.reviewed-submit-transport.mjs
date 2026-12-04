@@ -1,9 +1,8 @@
 import { createHash } from "node:crypto"
 import { readFile, stat } from "node:fs/promises"
 import { createServer, request as httpsRequest } from "node:https"
-import { basename } from "node:path"
 import { REVIEWED_COVER_LETTER } from "./application-task-full-loop.fixture-support.mjs"
-import { bindReviewedMultipartAttachment, classifyMultipartWireBody, inspectReviewedMultipartBody, MAX_MULTIPART_BODY_BYTES }
+import { bindReviewedMultipartAttachment, classifyMultipartWireBody, inspectReviewedMultipartBody, inspectReviewedSubmitPreflight, MAX_MULTIPART_BODY_BYTES }
   from "./application-task-full-loop.multipart-capture-diagnostic.mjs"
 
 const HOST = "boards.greenhouse.io"
@@ -170,17 +169,21 @@ function startProtectedPost(socketPath, ca, capture, attemptToken, signal) {
 
 export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, expectedFirstName, report }) {
   return async (page, intent, attemptToken) => {
-    if (intent.method !== "POST" || intent.url !== REVIEWED_MULTIPART_URL || page.url() !== REVIEWED_MULTIPART_URL
-      || !exactToken(attemptToken) || !resumePath || !expectedFirstName) return null
-    const file = await stat(resumePath)
-    if (!file.isFile() || !file.size || file.size > MAX_BODY_BYTES) return null
-    const approvedAttachment = await readFile(resumePath)
-    if (approvedAttachment.length !== file.size) return null
+    const reportMarker = value => { try { report(value) } catch { /* Diagnostics do not affect the guarded request. */ } }
+    reportMarker("REVIEWED_MULTIPART_TRANSPORT_CALLBACK_ENTERED")
+    const preflight = await inspectReviewedSubmitPreflight({ method: intent.method, intentUrl: intent.url, page, expectedUrl: REVIEWED_MULTIPART_URL,
+      token: attemptToken, isExactToken: exactToken, resumePath, expectedFirstName, maxBytes: MAX_BODY_BYTES, statFile: stat, readFile, report: reportMarker })
+    if (preflight.kind === "thrown") throw preflight.error
+    if (preflight.kind !== "ready") return null
+    const { approvedAttachment } = preflight
+    reportMarker("REVIEWED_MULTIPART_TRANSPORT_READY")
     let observed, flight, used = false, started = false, observing = false
+    let releaseEntered = false
     const inspect = request => {
       if (observed || request.method() !== "POST" || request.url() !== intent.url || request.redirectedFrom() !== null
         || !request.isNavigationRequest() || request.frame() !== page.mainFrame()) return
-      const proof = captureMultipart(request, approvedAttachment, basename(resumePath), expectedFirstName)
+      reportMarker("REVIEWED_MULTIPART_NATIVE_REQUEST_OBSERVED")
+      const proof = captureMultipart(request, approvedAttachment, "resume.pdf", expectedFirstName)
         .catch(() => ({ status: "attachment_unavailable", detail: "capture_exception" }))
         .then(capture => {
           try { report("REVIEWED_MULTIPART_CAPTURE " + capture.status) } catch { /* Diagnostics do not affect the guarded request. */ }
@@ -194,6 +197,10 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
 
     return {
       async release(request, signal) {
+        if (!releaseEntered) {
+          releaseEntered = true
+          reportMarker("REVIEWED_MULTIPART_RELEASE_ENTERED")
+        }
         const result = (status, outcome) => {
           try { report("REVIEWED_MULTIPART_RELEASE " + outcome) } catch { /* Diagnostics do not affect the guarded request. */ }
           return { status, attemptToken }

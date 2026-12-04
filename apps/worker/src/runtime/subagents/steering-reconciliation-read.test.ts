@@ -554,6 +554,9 @@ describe("durable steering reconciliation reader", () => {
     expect(f.calls.slice(beforeTerminalRead).some(call => call.sql.startsWith('SELECT session."id"') && call.sql.includes("pause_request"))).toBe(false)
     expect(f.calls.some(call => call.sql.includes('FROM "agent_sessions"') && call.sql.includes("FOR UPDATE"))).toBe(true)
     expect(f.calls.some(call => call.sql.includes('FROM "agent_turns"') && call.sql.includes("FOR UPDATE"))).toBe(true)
+    const parentLock = f.calls.find(call => call.sql.includes('FROM "sub_agent_tasks" AS task'))
+    expect(parentLock?.sql).toContain('SELECT task."id" FROM "sub_agent_tasks" AS task')
+    expect(parentLock?.sql).not.toContain('SELECT task.*,')
     expect(f.calls.some(call => call.sql.includes("WITH wall_clock"))).toBe(true)
   })
 

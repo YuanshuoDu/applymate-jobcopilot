@@ -265,7 +265,10 @@ async function invokeWorkerReader(fixture: ReturnType<typeof facts>): Promise<nu
   const workerRoot = resolve(process.cwd(), "../../apps/worker/src/runtime/subagents")
   const readerPath = resolve(workerRoot, "steering-reconciliation-read.ts")
   const graphStatePath = resolve(workerRoot, "task-graph-pg-state.ts")
-  vi.doMock(graphStatePath, () => ({ lockTaskGraphScope: async () => ({}) }))
+  vi.doMock(graphStatePath, () => ({
+    lockTaskGraphScope: async () => ({}),
+    lockTaskGraphScopeForSteering: async () => undefined,
+  }))
   try {
     // Load the real Worker reader only at test runtime, outside Web's static TypeScript module graph.
     const reader = await vi.importActual<WorkerReader>(readerPath)

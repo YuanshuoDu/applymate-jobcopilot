@@ -5,19 +5,20 @@ import { detectCaptcha } from "../cloak/captcha.js";
 import { applicationTaskStillActive } from "../db/application-task-state.js";
 import { evaluateUnattendedApplyControl } from "./unattended-apply-control.js";
 import { isApplicationSubmissionStopped } from "../runtime/interrupt/application-submission-probe.js";
-import { isValidSubmissionIntent, matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js";
-import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow, type ReviewedGreenhouseSubmitField } from "../flows/greenhouse-flow.js";
+import { isValidSubmissionIntent, type SubmissionRequestIntent } from "../flows/submission-intent.js";
+import { prepareReviewedGreenhouseSubmitForm } from "../flows/greenhouse-flow.js";
+import { readReviewedGreenhouseResume } from "../flows/reviewed-greenhouse-resume.js";
 import { readReviewedApplicationSubmitSelection } from "../db/reviewed-application-submit-material.js";
 import type { FlowType } from "../flows/index.js";
-import type { ApplyTask, HarnessResult } from "../harness/agent-harness.js";
+import type { ApplyTask } from "../harness/agent-harness.js";
 import type { Page } from "playwright-core";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { SUBMISSION_START_OBSERVATION_TIMEOUT_MS } from "./apply-job-finalization.js";
-import { createApplicationSubmissionRouteHandler, waitForSubmissionAcknowledgement, type ReviewedSubmissionRelease, type SubmissionRequestProtection } from "./application-submission-route-gate.js";
-import { isReviewedSubmissionReceipt, runApplyBrowserStrategy, runApplySubmitStrategy, type ReviewedBrowserSubmission, type ReviewedSubmissionReceipt } from "./apply-browser-strategy.js";
+import { createApplicationSubmissionRouteHandler, type ReviewedSubmissionRelease, type SubmissionRequestProtection } from "./application-submission-route-gate.js";
+import { runApplyBrowserStrategy, runApplySubmitStrategy, type ReviewedBrowserSubmission, type ReviewedSubmissionReceipt } from "./apply-browser-strategy.js";
 import { persistApplyJobOutcome } from "./apply-job-outcomes.js";
-import { prepareReviewedRequestProtection, type ReviewedGreenhouseSubmitAttachment } from "./reviewed-greenhouse-submit-request.js";
-import { readReviewedGreenhouseResume, type ReviewedGreenhouseResumeBinding } from "../flows/reviewed-greenhouse-resume.js";
+import { createActiveReviewedBrowserSubmission, createActiveReviewedRouteCleanup } from "./application-active-reviewed-route-completion.js";
+export { prepareReviewedRequestProtection } from "./application-active-reviewed-route-completion.js";
 export type ProtectReviewedSubmitTransport = (page: Page, intent: SubmissionRequestIntent, attemptToken: string) =>
   Promise<Readonly<{ release: ReviewedSubmissionRelease; observeReceipt(signal: AbortSignal): Promise<ReviewedSubmissionReceipt> }> | null>;
 
@@ -88,6 +89,7 @@ export async function runApplyBrowserSession(
     const canArm = () => !state.armedSubmissionIntent && !state.submissionCandidateSeen && !state.submissionRequestStarted;
     const installRoute = async (intent: SubmissionRequestIntent, protection: SubmissionRequestProtection): Promise<boolean> => {
       if (!canArm() || state.submissionRouteState.cleanup || submissionInterrupted()) return false;
+      let routeCleanup: ReturnType<typeof createActiveReviewedRouteCleanup> | null = null;
       try {
         if (await page.evaluate(() => Boolean(navigator.serviceWorker?.controller))) {
           state.submissionFenceUnavailable = true;
@@ -98,10 +100,16 @@ export async function runApplyBrowserSession(
         const routeHandler = createApplicationSubmissionRouteHandler(
           context, page, intent, page.mainFrame(), new Set(submissionContext.pages()), protection,
         );
+        const unroute = async () => { await submissionContext.unroute(routeMatcher, routeHandler); };
+        routeCleanup = protection.kind === "reviewed-required"
+          ? createActiveReviewedRouteCleanup(page, () => state.submissionContextCloseConfirmed === true, unroute) : null;
+        if (routeCleanup) state.submissionRouteState.cleanup = routeCleanup.cleanup;
         await submissionContext.route(routeMatcher, routeHandler);
-        state.submissionRouteState.cleanup = async () => { await submissionContext.unroute(routeMatcher, routeHandler); };
+        if (routeCleanup) routeCleanup.installationSettled();
+        else state.submissionRouteState.cleanup = unroute;
         return !submissionInterrupted();
       } catch {
+        routeCleanup?.installationSettled();
         state.submissionFenceUnavailable = true;
         console.warn("[apply-worker] Could not install exact submission request gate.");
         return false;
@@ -148,45 +156,11 @@ export async function runApplyBrowserSession(
     const reviewedSelection = operation === "submit" ? await readReviewedSubmissionRequirement(context) : "absent";
     let reviewedBrowser: ReviewedBrowserSubmission | undefined;
     if (reviewedSelection === "selected" && protectReviewedTransport && state.approvedTurnScope && state.flow === "greenhouse" && !dryRun) {
-      const prepared = await prepareProtectedReviewedForm(page, protectReviewedTransport, randomUUID());
+      const prepared = await prepareProtectedReviewedForm(page, protectReviewedTransport, randomUUID(), taskContext.resumeTempPath);
       if (prepared && await canSubmit()) {
-        const { form } = prepared;
-        reviewedBrowser = { attemptToken: prepared.attemptToken, release: prepared.release,
-          async run({ reviewedCoverLetter, approvedApplyUrl, signal, beforeSubmit }, release) {
-            const unavailable: HarnessResult = { status: "manual", durationMs: 0, error: "Reviewed submission is unavailable.", log: [] }; const uncertain = { status: "uncertain", attemptToken: prepared.attemptToken } as const;
-            if (approvedApplyUrl.trim() !== taskContext.applyUrl || signal.aborted || !await canSubmit()) return { result: unavailable, receipt: uncertain };
-            const resume = await readReviewedGreenhouseResume(taskContext.resumeTempPath);
-            if (!resume || signal.aborted) return { result: unavailable, receipt: uncertain };
-            let receiptPromise: Promise<ReviewedSubmissionReceipt> | null = null;
-            const startReceiptObservation = () => {
-              if (receiptPromise) return;
-              receiptPromise = waitForSubmissionAcknowledgement(observerSignal => prepared.observeReceipt(observerSignal), signal)
-                .then(value => isReviewedSubmissionReceipt(value, prepared.attemptToken) ? value : uncertain).catch(() => uncertain);
-            };
-            const guards = prepareReviewedRequestProtection(reviewedCoverLetter, release, prepared.attemptToken, startReceiptObservation);
-            const stillOriginal = (intent: SubmissionRequestIntent) => matchesSubmissionRequest(form.intent, {
-              url: () => intent.url, method: () => intent.method,
-            });
-            let resumeBinding: ReviewedGreenhouseResumeBinding | null = null;
-            const result = await runGreenhouseFlow(page, { ...applyTask, resumePath: "db:reviewed" }, {
-              form, content: reviewedCoverLetter, signal,
-              beforeWrite: async intent => {
-                if (!stillOriginal(intent) || !await canSubmit() || !await installRoute(intent, guards.protection) || signal.aborted || !await canSubmit()) return false;
-                resumeBinding = await form.stageResume(resume);
-                return !!resumeBinding && !signal.aborted && await canSubmit() && await form.resumeIsCurrent(resumeBinding);
-              },
-              beforeSubmit: async (intent, field) => {
-                if (!stillOriginal(intent) || field.encoding !== "multipart/form-data" || !resumeBinding || !await form.resumeIsCurrent(resumeBinding) || !await beforeSubmit(intent) ||
-                  !await canSubmit() || !await form.resumeIsCurrent(resumeBinding)) return false;
-                const attachment: ReviewedGreenhouseSubmitAttachment = {
-                  fieldName: resumeBinding.fieldName, filename: resume.filename, mimeType: resume.mimeType, bytes: resume.buffer,
-                };
-                return guards.bind(field, attachment) && arm(intent);
-              },
-            });
-            return { result, receipt: receiptPromise ? await receiptPromise : uncertain };
-          },
-        };
+        reviewedBrowser = createActiveReviewedBrowserSubmission(prepared, {
+          page, task: applyTask, state, canSubmit, installRoute, arm,
+        });
       }
     }
     const harnessResult = await runApplySubmitStrategy(context, page, runBrowserFlow, reviewedBrowser, reviewedSelection !== "absent");
@@ -207,10 +181,12 @@ async function readReviewedSubmissionRequirement(context: ApplyJobRunContext): P
   } catch { return "required"; }
 }
 
-async function prepareProtectedReviewedForm(page: Page, protect: ProtectReviewedSubmitTransport, attemptToken: string) {
+async function prepareProtectedReviewedForm(page: Page, protect: ProtectReviewedSubmitTransport, attemptToken: string, resumePath?: string) {
   try {
     const form = await prepareReviewedGreenhouseSubmitForm(page);
     if (!form || new URL(form.intent.url).origin !== new URL(page.url()).origin || await page.evaluate(() => Boolean(navigator.serviceWorker?.controller))) return null;
+    const resume = await readReviewedGreenhouseResume(resumePath);
+    if (!resume) return null;
     const transport = await protect(page, form.intent, attemptToken);
     if (typeof transport?.release !== "function" || typeof transport.observeReceipt !== "function") return null;
     let released = false;
@@ -219,7 +195,7 @@ async function prepareProtectedReviewedForm(page: Page, protect: ProtectReviewed
       released = true;
       return transport.release(request, signal);
     };
-    return { form, attemptToken, release, observeReceipt: transport.observeReceipt.bind(transport) };
+    return { form, resume, attemptToken, release, observeReceipt: transport.observeReceipt.bind(transport) };
   } catch { return null; }
 }
 

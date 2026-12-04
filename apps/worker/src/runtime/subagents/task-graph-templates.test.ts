@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { TASK_GRAPH_TEMPLATES, taskGraphRuntimeForTurn, taskGraphRuntimeOptions, taskGraphTemplatesForApplicationFill, taskGraphTemplatesForSelectedJob } from "./task-graph-templates.js"
+import { APPLICATION_FILL_RESUME_ONLY } from "../application-fill-resume-admission.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import type { TaskGraphCommandPort } from "./task-graph-command-port.js"
 
@@ -142,6 +143,20 @@ describe("TaskGraph server-owned templates", () => {
     expect(JSON.stringify(templates?.application_filler)).not.toMatch(/applicationTaskId|taskId|userId|sessionId|turnId/)
   })
 
+  it("keeps resume-only setup free of the filler template and fresh interactive defaults", async () => {
+    const base = { scout: TASK_GRAPH_TEMPLATES.scout }
+    const result = await taskGraphRuntimeForTurn({
+      enabled: true, turnSource: "user", pool: {} as never, lease: {} as never, now: () => new Date(),
+      taskGraphTemplates: base, selectedJobPreparationLoader: async () => undefined,
+      applicationFillPreparationLoader: async () => APPLICATION_FILL_RESUME_ONLY,
+    })
+
+    expect(result.applicationFillResumeOnly).toBe(true)
+    expect(Object.keys(result.templates ?? {})).toEqual(["scout"])
+    expect(result.templates).not.toHaveProperty("application_filler")
+    expect(result.templates).not.toHaveProperty("analyst")
+  })
+
   it("keeps generic templates unchanged and strips the reserved filler key without exact preparation", () => {
     const base = { scout: TASK_GRAPH_TEMPLATES.scout }
     expect(taskGraphTemplatesForApplicationFill(base, undefined)).toBe(base)
@@ -166,11 +181,26 @@ describe("TaskGraph server-owned templates", () => {
 
     expect(loader).toHaveBeenCalledWith(base.pool, base.lease, expect.any(Date))
     expect(available.templates?.application_filler).toMatchObject({ role: "application_filler", taskType: "application_fill_for_review", allowedActions: [] })
+    expect(available.applicationFillResumeOnly).toBeUndefined()
     expect(available.templates).not.toHaveProperty("scheduled.application.execute")
     expect(available.templates).not.toHaveProperty("scheduled.post_gate_audit")
     expect(absent.templates).toBe(baseTemplates)
     expect(absent.templates).not.toHaveProperty("scheduled.application.execute")
     expect(absent.templates).not.toHaveProperty("scheduled.post_gate_audit")
+  })
+
+  it("marks exact resume-only admission without exposing a Fill template or interactive defaults", async () => {
+    const result = await taskGraphRuntimeForTurn({
+      enabled: true, turnSource: "user", pool: {} as never, lease: {} as never, now: () => new Date(),
+      taskGraphTemplates: TASK_GRAPH_TEMPLATES,
+      selectedJobPreparationLoader: async () => undefined,
+      applicationFillPreparationLoader: async () => APPLICATION_FILL_RESUME_ONLY,
+    })
+
+    expect(result.applicationFillResumeOnly).toBe(true)
+    expect(result.templates).not.toHaveProperty("application_filler")
+    expect(result.templates?.scout).toBe(TASK_GRAPH_TEMPLATES.scout)
+    expect(result.templates?.scout.allowedActions).not.toContain("scout.delegate")
   })
 
   it("withholds only the reserved application_filler template when preparation is unavailable", async () => {

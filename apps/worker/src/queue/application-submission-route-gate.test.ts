@@ -107,11 +107,13 @@ describe("paused reviewed request before the database start fence", () => {
   it("aborts a write triggered during field filling while the reviewed request is still unarmed", async () => {
     const verify = vi.fn().mockReturnValue(true);
     const release = fakeRelease();
-    const fixture = paused({ kind: "reviewed-required", verify, release });
+    const afterCandidateRegistered = vi.fn();
+    const fixture = paused({ kind: "reviewed-required", verify, release, afterCandidateRegistered });
     fixture.state.armedSubmissionIntent = null;
     await fixture.handle();
     expect(fixture.controls.abort).toHaveBeenCalledExactlyOnceWith("aborted");
     expect(fixture.state.submissionCandidateSeen).toBe(false);
+    expect(afterCandidateRegistered).not.toHaveBeenCalled();
     expect(verify).not.toHaveBeenCalled();
     expect(release).not.toHaveBeenCalled();
     expect(mocks.acquire).not.toHaveBeenCalled();
@@ -123,9 +125,17 @@ describe("paused reviewed request before the database start fence", () => {
     const afterFenceCommitted = vi.fn();
     let acknowledge!: () => void;
     const release = vi.fn<ReviewedSubmissionRelease>(() => new Promise(resolve => { acknowledge = () => resolve({ status: "started", attemptToken: START_TOKEN }); }));
-    const fixture = paused({ kind: "reviewed-required", verify, release, afterFenceCommitted });
+    let registeredWork: Promise<void> | null = null;
+    const afterCandidateRegistered = vi.fn((): void => {
+      registeredWork = fixture.state.submissionRouteState.work;
+      throw new Error("Observer failure must not change the actual route.");
+    });
+    const fixture = paused({ kind: "reviewed-required", verify, release, afterFenceCommitted, afterCandidateRegistered });
     const work = fixture.handle();
     await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+    expect(afterCandidateRegistered).toHaveBeenCalledOnce();
+    expect(registeredWork).not.toBeNull();
+    expect(registeredWork).toBe(fixture.state.submissionRouteState.work);
     expect(verify).toHaveBeenCalledExactlyOnceWith(fixture.request);
     expect(release).toHaveBeenCalledExactlyOnceWith(fixture.request, expect.any(AbortSignal));
     expect(mocks.acquire).toHaveBeenCalledExactlyOnceWith(expect.anything(), scope);
@@ -139,6 +149,7 @@ describe("paused reviewed request before the database start fence", () => {
     const duplicate = { ...fixture.controls, abort: vi.fn().mockResolvedValue(undefined) };
     await fixture.handle(duplicate);
     expect(duplicate.abort).toHaveBeenCalledExactlyOnceWith("aborted");
+    expect(afterCandidateRegistered).toHaveBeenCalledOnce();
     acknowledge();
     await work;
     expect(fixture.state.submissionRequestStarted).toBe(true);

@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Prisma } from "@prisma/client";
 import { hashApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol";
-import { hashAgentReceiptValue } from "@jobcopilot/shared";
+import {
+  APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_SCHEMA, applicationFillTerminalOnlyReceiptIdentity, hashAgentReceiptValue,
+  type ApplicationFillTerminalOnlyReceipt,
+} from "@jobcopilot/shared";
 
 const mocks = vi.hoisted(() => ({
   approvalFindFirst: vi.fn(),
@@ -545,6 +548,42 @@ describe("auto-apply authorization", () => {
     expect(mocks.txTaskEventCreate).toHaveBeenCalledTimes(1);
     expect(mocks.enqueueApplyTask).not.toHaveBeenCalled();
   })
+
+  it.each(["pending", "completed"] as const)("classifies the actual submit writer with a %s original Fill receipt", async state => {
+    const { userId, sessionId, applicationTaskId, jobId } = input, fillTurnId = "turn_1";
+    const approvalId = `application-fill:${applicationTaskId}:${fillTurnId}`;
+    const approval = { ...await makeApproval(), id: approvalId };
+    const receipt: ApplicationFillTerminalOnlyReceipt = {
+      userId, sessionId, applicationTaskId, jobId, fillTurnId, approvalId, constraintHash: approval.scopeHash,
+      schemaVersion: APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_SCHEMA, rootTaskId: "root_1", fillerTaskId: "filler_1",
+      fillerAttemptCount: 1, priorLeaseVersion: 1, approvedTurnRevision: 7, decisionEventId: "decision", wakeEventId: "wake",
+      wakeOutboxId: "wake-outbox", dispatchId: "dispatch", dispatchGeneration: 3,
+    };
+    const marker = applicationFillTerminalOnlyReceiptIdentity(receipt);
+    mocks.approvalFindFirst.mockResolvedValue(approval);
+    mocks.approvalLock.mockResolvedValue([{ id: approvalId }]);
+    mocks.txTurnFindFirst.mockResolvedValue({ id: fillTurnId, rootTaskId: receipt.rootTaskId, input: null, status: state === "pending" ? "queued" : "completed" });
+    mocks.outboxFindUnique.mockImplementation(async ({ where }: { where: { idempotencyKey: string } }) =>
+      where.idempotencyKey === marker.idempotencyKey
+        ? { ...marker, payload: receipt, publishedAt: state === "pending" ? null : new Date(), attemptCount: state === "pending" ? 0 : 1, lastError: null }
+        : null);
+    mocks.outboxCreate.mockRejectedValueOnce(new Error("synthetic outbox failure"));
+    const { queueAutonomousApplication } = await import("./auto-apply");
+    const { OriginalFillCompletionAdmissionError, readCompletedFillAtQueueFailure } = await import("./auto-apply-submit-transaction");
+    const error = await queueAutonomousApplication({ ...input, approvalId }).catch((failure: unknown) => failure);
+
+    if (state === "pending") {
+      expect(error).toBeInstanceOf(OriginalFillCompletionAdmissionError);
+      expect(readCompletedFillAtQueueFailure(error)).toBeUndefined();
+      expect(mocks.outboxCreate).not.toHaveBeenCalled();
+    } else {
+      expect(error).toMatchObject({ message: "Application submission is temporarily unavailable." });
+      expect(readCompletedFillAtQueueFailure(error)).toEqual(receipt);
+      expect(mocks.outboxCreate).toHaveBeenCalledTimes(1);
+    }
+    expect(mocks.transactionCommit).not.toHaveBeenCalled();
+    expect(mocks.enqueueApplyTask).not.toHaveBeenCalled();
+  });
 
   it("restores task, Job, event, and outbox state when a post-outbox transaction write fails", async () => {
     type ProducerState = { task: Record<string, unknown>; job: Record<string, unknown>; events: unknown[]; outbox: unknown[] };

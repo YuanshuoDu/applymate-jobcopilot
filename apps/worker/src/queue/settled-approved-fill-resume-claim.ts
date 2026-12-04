@@ -6,6 +6,7 @@ import { matchesApprovedFillReceiptLineage } from "../runtime/turns/approved-fil
 import type { TurnLease } from "../runtime/turns/lease.js"
 import { readSettledApprovedFillDependencyPark } from "./settled-approved-fill-dependency-park.js"
 import type { parseSettledApprovedFillResumeOutboxRow } from "./settled-approved-fill-resume-outbox.js"
+import { observeSettledFillResume, type SettledFillResumeObserver, type SettledFillResumeStage } from "./settled-approved-fill-resume-observation.js"
 
 type Row = Record<string, unknown>
 export type SettledFillResumeReceipt = NonNullable<ReturnType<typeof parseSettledApprovedFillResumeOutboxRow>>
@@ -142,28 +143,49 @@ async function readParkedAccounting(client: PoolClient, payload: Payload) {
     persistedToolCallCount: items.rows.filter(item => item.type === "tool_call").length, scope: { userId, sessionId, turnId, rootTaskId } }) ?? null
 }
 
-export async function claimParkedSettledFillResume(client: PoolClient, scope: Scope, payload: Payload) {
-  if (scope.status !== "parked" || scope.leaseVersion >= 2_147_483_647 || scope.revision > 2_147_483_645
-    || !await hasExactResolvedWait(client, scope, payload)) return null
-  const accounting = await readParkedAccounting(client, payload)
+async function observeClaimRead<T>(observer: SettledFillResumeObserver | undefined, stage: SettledFillResumeStage,
+  read: () => Promise<T>, accepted: (value: T) => boolean): Promise<T> {
+  observeSettledFillResume(observer, stage, "entered")
+  try {
+    const value = await read()
+    if (observer) {
+      try { observeSettledFillResume(observer, stage, accepted(value) ? "advanced" : "unavailable") } catch { /* Diagnostic only. */ }
+    }
+    return value
+  } catch (error) { observeSettledFillResume(observer, stage, "exception"); throw error }
+}
+
+export async function claimParkedSettledFillResume(client: PoolClient, scope: Scope, payload: Payload,
+  observer?: SettledFillResumeObserver) {
+  if (scope.status !== "parked" || scope.leaseVersion >= 2_147_483_647 || scope.revision > 2_147_483_645) {
+    observeSettledFillResume(observer, "claim", "unavailable")
+    return null
+  }
+  if (!await observeClaimRead(observer, "approval_wait", () => hasExactResolvedWait(client, scope, payload), Boolean)) return null
+  const accounting = await observeClaimRead(observer, "accounting", () => readParkedAccounting(client, payload), Boolean)
   if (!accounting) return null
   if (scope.rootStatus === "waiting") {
-    const dependency = await readSettledApprovedFillDependencyPark(client, payload, scope.rootResult)
+    const dependency = await observeClaimRead(observer, "dependency", () => readSettledApprovedFillDependencyPark(client, payload, scope.rootResult),
+      value => !!value && value.stepCount === accounting.stepCount && value.toolCallCount === accounting.toolCallCount)
     if (!dependency || dependency.stepCount !== accounting.stepCount || dependency.toolCallCount !== accounting.toolCallCount) return null
   } else if (scope.rootResult !== null && !isDeepStrictEqual(scope.rootResult, {
     status: "waiting_for_approval", stepCount: accounting.stepCount, toolCallCount: accounting.toolCallCount,
     finalItemId: null, waitId: payload.approvalId,
-  })) return null
+  })) { observeSettledFillResume(observer, "dependency", "unavailable"); return null }
+  else observeSettledFillResume(observer, "dependency", "advanced")
   const { userId, sessionId, fillTurnId: turnId, rootTaskId } = payload
   const ownerId = `settled-fill-resume:${randomUUID()}`
-  const lease = await client.query<Pick<TurnLease, "leaseVersion" | "leaseStartedAt" | "leaseExpiresAt">>(`WITH stamp AS MATERIALIZED
+  const lease = await observeClaimRead(observer, "claim", () => client.query<Pick<TurnLease, "leaseVersion" | "leaseStartedAt" | "leaseExpiresAt">>(`WITH stamp AS MATERIALIZED
       (SELECT date_trunc('milliseconds',clock_timestamp()) AS "at")
     UPDATE "agent_turns" AS turn SET "status"='in_progress',"leaseOwnerId"=$7,"leaseVersion"=turn."leaseVersion"+1,
       "leaseStartedAt"=stamp."at","leaseExpiresAt"=stamp."at"+interval '30 seconds',"updatedAt"=stamp."at","revision"=turn."revision"+1
     FROM stamp WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$4
       AND turn."status"='waiting_for_approval' AND turn."revision"=$5 AND turn."leaseVersion"=$6
       AND turn."leaseOwnerId" IS NULL AND turn."leaseStartedAt" IS NULL AND turn."leaseExpiresAt" IS NULL
-    RETURNING turn."leaseVersion",turn."leaseStartedAt",turn."leaseExpiresAt"`, [turnId, sessionId, userId, rootTaskId, scope.revision, scope.leaseVersion, ownerId])
+    RETURNING turn."leaseVersion",turn."leaseStartedAt",turn."leaseExpiresAt"`, [turnId, sessionId, userId, rootTaskId, scope.revision, scope.leaseVersion, ownerId]),
+    value => value.rowCount === 1 && value.rows.length === 1 && value.rows[0]?.leaseVersion === scope.leaseVersion + 1
+      && value.rows[0]?.leaseStartedAt instanceof Date && value.rows[0]?.leaseExpiresAt instanceof Date
+      && value.rows[0].leaseExpiresAt.getTime() - value.rows[0].leaseStartedAt.getTime() === 30_000)
   const owned = lease.rows[0]
   if (lease.rowCount === 0) return null
   if (lease.rowCount !== 1 || lease.rows.length !== 1 || !owned || owned.leaseVersion !== scope.leaseVersion + 1

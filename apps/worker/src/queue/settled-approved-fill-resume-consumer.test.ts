@@ -110,12 +110,70 @@ function fixture(options: { ackFails?: boolean; firstCommit?: "lost-ack" | "miss
   })
   mocks.witness.mockResolvedValue({ eventId: "terminal-witness" })
   const pool = { connect } as unknown as Pool
-  return { calls, client, replayClient, connect, state: () => state, consume: (receipt: unknown = handoff) => consumeSettledApprovedFillResume(pool, receipt) }
+  return { calls, client, replayClient, connect, state: () => state,
+    consume: (receipt: unknown = handoff, observer?: (stage: string, disposition: string) => void) => consumeSettledApprovedFillResume(pool, receipt, observer) }
 }
 
 beforeEach(() => vi.resetAllMocks())
 
 describe("private settled Fill resume consumer", () => {
+  it("reports a known commit only after the actual ACK and isolates observer failures", async () => {
+    const test = fixture(), stages: string[] = []
+    const report = (stage: string, disposition: string) => {
+      stages.push(`${stage}:${disposition}`)
+      if (stage === "commit") expect(test.calls.at(-1)).toBe("commit")
+      throw new Error("private observer failure")
+    }
+    await expect(test.consume(handoff, report)).resolves.toMatchObject({ kind: "completed" })
+    expect(stages).toEqual(["scope:entered", "scope:advanced", "receipt_state:entered", "receipt_state:advanced",
+      "terminal_proof:entered", "terminal_proof:advanced", "terminal_write:entered", "terminal_write:advanced",
+      "ack:entered", "ack:advanced", "commit:advanced"])
+    expect(stages.join(" ")).not.toContain("private")
+  })
+
+  it("distinguishes proof refusal, ACK failure, and an unconfirmed commit", async () => {
+    const stages: string[] = [], report = (stage: string, disposition: string) => stages.push(`${stage}:${disposition}`)
+    const badProof = fixture()
+    mocks.proof.mockResolvedValueOnce({ ...proof, executionId: "other" })
+    expect(await badProof.consume(handoff, report)).toEqual({ kind: "unavailable" })
+    expect(stages).toContain("terminal_proof:unavailable")
+    expect(stages).not.toContain("ack:entered")
+    stages.length = 0
+    const badAck = fixture({ ackFails: true })
+    await expect(badAck.consume(handoff, report)).rejects.toThrow("settled_fill_resume_ack_unconfirmed")
+    expect(stages).toContain("ack:exception")
+    expect(stages).not.toContain("commit:advanced")
+    stages.length = 0
+    const lostCommit = fixture({ firstCommit: "lost-ack" })
+    await expect(lostCommit.consume(handoff, report)).rejects.toThrow("commit acknowledgement lost")
+    expect(stages).toContain("ack:advanced")
+    expect(stages).toContain("commit:exception")
+    expect(stages).not.toContain("commit:advanced")
+  })
+
+  it("reports an exception before scoped reads without exposing it", async () => {
+    const test = fixture(), stages: string[] = []
+    test.client.query.mockRejectedValueOnce(new Error("private database failure"))
+    await expect(test.consume(handoff, (stage, disposition) => stages.push(`${stage}:${disposition}`)))
+      .rejects.toThrow("private database failure")
+    expect(stages).toEqual(["scope:entered", "scope:exception"])
+    expect(stages.join(" ")).not.toContain("private")
+  })
+
+  it("reports an exact committed replay without claiming or writing a second time", async () => {
+    const test = fixture(), stages: string[] = []
+    const report = (stage: string, disposition: string) => stages.push(`${stage}:${disposition}`)
+    const first = await test.consume(handoff, report)
+    expect(first.kind).toBe("completed")
+    stages.length = 0
+    expect((await test.consume(handoff, report)).kind).toBe("already_completed")
+    expect(stages).toContain("receipt_state:replay")
+    expect(stages).toContain("commit:replay")
+    expect(stages).not.toContain("terminal_write:entered")
+    expect(stages).not.toContain("ack:entered")
+    expect(mocks.claim).toHaveBeenCalledOnce()
+    expect(mocks.writer).toHaveBeenCalledOnce()
+  })
   it("uses the fenced client for the claim, exact proof, terminal writer and ACK in order", async () => {
     const test = fixture(), result = await test.consume()
     expect(result.kind).toBe("completed")
