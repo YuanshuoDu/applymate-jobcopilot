@@ -5,8 +5,8 @@ import { TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID } from "../context/task-gr
 import { buildCognitiveAgendaStepReceipt, rebuildUnprojectedAgendaForResume } from "./cognitive-agenda-progress-delta.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION, cognitiveAgendaReceiptIdempotencyKey,
   parseCognitiveAgendaReceipt, type CognitiveAgendaReceipt } from "./cognitive-agenda-receipt.js"
-import { hasExactConsumedStepInputs, ownedPreAgendaRootEvent, parsePreAgendaStep, preAgendaProfileKey, preAgendaSequence,
-  readBoundAgendaSteer, readPreAgendaSuccessor, type PreAgendaScope, type PreAgendaStep } from "./turn-pre-agenda-resume.js"
+import { exactPreAgendaOwner, hasExactConsumedStepInputs, ownedPreAgendaRootEvent, parsePreAgendaStep, preAgendaProfileKey, preAgendaSequence,
+  readBoundAgendaSteer, readPreAgendaSuccessor, type BoundAgendaSteer, type PreAgendaScope, type PreAgendaStep } from "./turn-pre-agenda-resume.js"
 import type { AgendaPredecessor } from "./turn-committed-agenda-supersession.js"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
@@ -124,6 +124,7 @@ type ResumeData = Readonly<{ scope: ResumeScope; latest: PreAgendaStep; previous
 const pendingProofs = new WeakMap<PreAgendaStepResume, ResumeData>()
 const activeProofs = new WeakMap<PreAgendaStepResume, ResumeData>()
 const modelProofs = new WeakMap<PreAgendaStepResume, ResumeData>()
+const retirementProofs = new WeakMap<PreAgendaStepResume, ResumeData>()
 function freezeReceipt<T>(value: T): T {
   if (value && typeof value === "object" && !Object.isFrozen(value)) { Object.values(value).forEach(freezeReceipt); Object.freeze(value) }
   return value
@@ -153,24 +154,7 @@ function sameClosure(left: AgendaPredecessor, right: AgendaPredecessor): boolean
     && left.closedSequence === right.closedSequence && left.receipt === right.receipt && left.steer?.id === right.steer?.id
     && left.steer?.eventId === right.steer?.eventId && left.steer?.itemId === right.steer?.itemId && left.steer?.sequence === right.steer?.sequence
 }
-
-async function noModelStart(client: QueryClient, scope: ResumeScope, stepId: string): Promise<boolean> {
-  const rows = await client.query<Row>(`SELECT event."id" FROM "agent_events" AS event
-    JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
-    WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."type" = 'model.started'
-      AND (event."correlationId" = $4 OR event."idempotencyKey" = $5 OR event."payload"->>'stepId' = $4
-        OR event."payload"->'payload'->>'stepId' = $4) LIMIT 2`,
-  [scope.sessionId, scope.turnId, scope.userId, stepId, `turn:${scope.turnId}:event:model-started:${stepId}`])
-  return rows.rows.length === 0
-}
-
-function exactOwner(scope: ResumeScope, owner: ExecutionOwnerFence): boolean {
-  return owner.kind === "turn" && owner.userId === scope.userId && owner.sessionId === scope.sessionId
-    && owner.turnId === scope.turnId && owner.rootTaskId === scope.rootTaskId && owner.taskId === scope.rootTaskId
-    && owner.ownerId === scope.ownerId && owner.leaseVersion === scope.leaseVersion
-}
-
-async function recheckResume(client: QueryClient, data: ResumeData): Promise<boolean> {
+async function recheckResume(client: QueryClient, data: ResumeData, expectedSteer?: BoundAgendaSteer): Promise<boolean> {
   const { scope, latest, previous, closure, agenda } = data
   const { lockTaskGraphScope } = await import("../subagents/task-graph-pg-state.js")
   await lockTaskGraphScope(client, { ...scope, parentTaskId: scope.rootTaskId, stepId: latest.id, parentAttemptCount: 1,
@@ -180,8 +164,12 @@ async function recheckResume(client: QueryClient, data: ResumeData): Promise<boo
     const stored = await readStoredAgendaPredecessor(client, scope, previous.id, latest)
     if (!stored || !closure || !sameStep(stored.step, previous) || !sameClosure(stored.closure, closure)) return false
   } else if (closure) return false
+  const steer = await readBoundAgendaSteer(client, scope, latest.cursor)
+  const { noCommittedAgendaModelStart } = await import("./turn-committed-agenda-supersession.js")
   if (!await recheckCommittedAgenda(client, scope, latest, agenda) || !await committedAgendaHasNoActiveWork(client, scope)
-    || !await noModelStart(client, scope, latest.id) || await readBoundAgendaSteer(client, scope, latest.cursor) !== "none"
+    || !await noCommittedAgendaModelStart(client, scope, latest.id)
+    || (expectedSteer ? typeof steer !== "object" || steer.id !== expectedSteer.id || steer.eventId !== expectedSteer.eventId
+      || steer.itemId !== expectedSteer.itemId || steer.sequence !== expectedSteer.sequence : steer !== "none")
     || !await hasExactConsumedStepInputs(client, scope, previous, latest, scope.clientMessageId)) return false
   const start = await readPreAgendaSuccessor(client, scope, previous, latest, closure?.closedSequence ?? 0n,
     agenda.eventId, undefined, closure?.steer ? closure.closeId : undefined)
@@ -221,14 +209,26 @@ export async function prepareCommittedAgendaStep(client: QueryClient, scope: Res
     consumedInputIds: Object.freeze([...latest.inputIds]), priorConsumedInputIds: Object.freeze([...(previous?.inputIds ?? [])]),
     startEventId: start.eventId, committedAgenda: agenda, ...(prior ? { previousReceipt: freezeReceipt(prior) } : {}) })
   pendingProofs.set(proof, data)
-  return { proof, afterCommit: () => { const bound = pendingProofs.get(proof); pendingProofs.delete(proof); if (bound) activeProofs.set(proof, bound) } }
+  return { proof, afterCommit: () => { const bound = pendingProofs.get(proof); pendingProofs.delete(proof); if (bound) { activeProofs.set(proof, bound); retirementProofs.set(proof, bound) } } }
+}
+
+/** A later steer is only a nomination until the exact committed proof is rechecked under the same locks. */
+export async function resolveCommittedAgendaRetirement(client: QueryClient, proof: PreAgendaStepResume, owner: ExecutionOwnerFence) {
+  const data = retirementProofs.get(proof)
+  if (!data || !exactPreAgendaOwner(data.scope, owner)) return null
+  const steer = await readBoundAgendaSteer(client, data.scope, data.latest.cursor)
+  if (typeof steer !== "object" || !await recheckResume(client, data, steer)) return null
+  return { step: data.latest, agenda: data.agenda, steer }
+}
+export function revokeCommittedAgendaProof(proof: PreAgendaStepResume): void {
+  retirementProofs.delete(proof); activeProofs.delete(proof); modelProofs.delete(proof)
 }
 
 export async function admitPreAgendaStep(client: QueryClient, proof: PreAgendaStepResume, owner: ExecutionOwnerFence,
   profile: unknown): Promise<false | { afterCommit: () => void }> {
   const data = activeProofs.get(proof)
   activeProofs.delete(proof)
-  if (!data || !exactOwner(data.scope, owner) || preAgendaProfileKey(profile) !== data.profileKey) return false
+  if (!data || !exactPreAgendaOwner(data.scope, owner) || preAgendaProfileKey(profile) !== data.profileKey) return false
   if (!await recheckResume(client, data)) return false
   let activated = false
   return { afterCommit: () => { if (!activated) { activated = true; modelProofs.set(proof, data) } } }
@@ -241,7 +241,7 @@ export async function admitCommittedAgendaModelStart(client: QueryClient, proof:
   const body = object(event.payload)
   let profile: Row
   try { profile = data ? object(JSON.parse(data.profileKey) as unknown) : {} } catch { throw new Error("committed_agenda_model_start_invalid") }
-  if (!data || !exactOwner(data.scope, event.owner) || event.type !== "model.started" || event.itemId !== null
+  if (!data || !exactPreAgendaOwner(data.scope, event.owner) || event.type !== "model.started" || event.itemId !== null
     || event.actor !== undefined || event.correlationId !== data.latest.id || event.causationId !== data.agenda.eventId
     || Object.keys(body).sort().join(",") !== "model,provider,taskId" || body.taskId !== data.scope.rootTaskId
     || body.provider !== profile.provider || body.model !== profile.model

@@ -15,6 +15,7 @@ import type { ObjectiveHistoryBuildIntentMode } from "./objective-history-owner-
 import { updateItemWithJobSourceProofWithClient } from "../tools/job-source-proof-repo.js"
 import type { TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 import { admitCommittedAgendaModelStart, admitPreAgendaStep } from "./turn-committed-agenda-resume.js"
+import { commitAgendaRetirement } from "./turn-committed-agenda-supersession.js"
 function json(value: RepositoryJsonValue): string { return JSON.stringify(value) }
 function sameJson(left: unknown, right: unknown): boolean { return JSON.stringify(toRepositoryJson(left)) === JSON.stringify(toRepositoryJson(right)) }
 function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: number, sessionParameter: number, allowWaiting = false): { sql: string; values: unknown[] } {
@@ -35,6 +36,8 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
     : buildIntent === "explicit-v3" && locator?.persistTerminalLocator === true
       && locator.maintainEligibleDirectory === true && locator.maintainExplicitObjectiveDirectory === true ? buildIntent : undefined
   return attachTurnQuestionStore({
+    retirePreAgendaStep: ({ owner, proof }: Parameters<NonNullable<TurnEngineStore["retirePreAgendaStep"]>>[0]) => commitAgendaRetirement(pool, owner, proof,
+      async (client, input) => (await appendTurnEngineEventBatch(pool, [input], client))[0]!),
     async resolveNativeSemanticProgressMode(input) {
       try { return await tenantTransaction(pool, input.owner.userId, client => resolveNativeSemanticProgressModeWithClient(client, input)) }
       catch (error: unknown) { return nativeSemanticSchemaConflict(error) }
@@ -86,7 +89,7 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
         if (!result.rows[0]) throw conflict(`step ${input.stepId}`)
         await client.query("COMMIT"); committed = true
         return { id: result.rows[0].id, ordinal }
-      } catch (error: unknown) { if (!committed) await client.query("ROLLBACK").catch(() => undefined); if (input.preAgendaStep && commitAttempted && !committed) discard = new Error("pre_agenda_commit_unconfirmed"); throw error }
+      } catch (error: unknown) { if (!committed) await client.query("ROLLBACK").catch(() => undefined); if (input.preAgendaStep && commitAttempted && !committed) { discard = new Error("pre_agenda_commit_unconfirmed"); throw discard } throw error }
       finally { client.release(discard) }
     },
     async updateStep(input): Promise<void> {
@@ -213,7 +216,7 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
         commitAttempted = true; const result = await client.query("COMMIT")
         if (result.command !== "COMMIT") throw new Error("pre_agenda_commit_unconfirmed")
         committed = true; return event
-      } catch (error: unknown) { if (!committed) await client.query("ROLLBACK").catch(() => undefined); if (commitAttempted && !committed) discard = new Error("pre_agenda_commit_unconfirmed"); throw error }
+      } catch (error: unknown) { if (!committed) await client.query("ROLLBACK").catch(() => undefined); if (commitAttempted && !committed) { discard = new Error("pre_agenda_commit_unconfirmed"); throw discard } throw error }
       finally { client.release(discard) }
     },
     async appendEvents(inputs): Promise<readonly { id: string }[]> { return appendTurnEngineEventBatch(pool, inputs) },

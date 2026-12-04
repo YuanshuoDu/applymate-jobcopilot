@@ -4,7 +4,8 @@ import { canonicalJson } from "@jobcopilot/shared"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
 import type { TurnEngineEventInput } from "./turn-engine-types.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
-import { readInputBoundStepAgenda, recheckCommittedAgenda, type CommittedAgendaResume } from "./turn-committed-agenda-resume.js"
+import { readInputBoundStepAgenda, recheckCommittedAgenda, resolveCommittedAgendaRetirement, revokeCommittedAgendaProof,
+  type CommittedAgendaResume, type PreAgendaStepResume } from "./turn-committed-agenda-resume.js"
 import { SUPERSEDED_AGENDA_STEP_REASON, ownedPreAgendaRootEvent, parsePreAgendaStep, preAgendaSequence, readBoundAgendaSteer, readPreAgendaSuccessor,
   type BoundAgendaSteer, type PreAgendaScope, type PreAgendaStep } from "./turn-pre-agenda-resume.js"
 
@@ -15,6 +16,16 @@ export type AgendaStepRetirement = Readonly<{ stepId: string; eventId: string; a
 export type AgendaSupersession = Readonly<{ step: PreAgendaStep; agenda: CommittedAgendaResume; steer: BoundAgendaSteer }>
 
 const committedRetirements = new WeakMap<Error, AgendaStepRetirement>()
+
+export async function noCommittedAgendaModelStart(client: Client, scope: PreAgendaScope, stepId: string): Promise<boolean> {
+  const rows = await client.query<Row>(`SELECT event."id" FROM "agent_events" AS event
+    JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
+    WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."type" = 'model.started'
+      AND (event."correlationId" = $4 OR event."idempotencyKey" = $5 OR event."payload"->>'stepId' = $4
+        OR event."payload"->'payload'->>'stepId' = $4) LIMIT 2`,
+  [scope.sessionId, scope.turnId, scope.userId, stepId, `turn:${scope.turnId}:event:model-started:${stepId}`])
+  return rows.rows.length === 0
+}
 
 /** Call only when the Step close and its canonical event have committed. */
 export function committedAgendaRetirement(receipt: AgendaStepRetirement): Error {
@@ -32,6 +43,28 @@ export function supersededAgendaStep(row: Row | undefined): boolean {
 }
 
 export function agendaSupersessionKey(stepId: string): string { return "step-agenda-superseded:" + stepId }
+
+/** No retirement authority escapes until the exact Step close and causal event both commit. */
+export async function commitAgendaRetirement(pool: Pick<pg.Pool, "connect">, owner: ExecutionOwnerFence, proof: PreAgendaStepResume,
+  append: (client: Client, input: TurnEngineEventInput) => Promise<{ id: string }>): Promise<Error | undefined> {
+  const client = await pool.connect(); let committed = false, commitAttempted = false, discard: Error | undefined
+  try {
+    await client.query("BEGIN")
+    await client.query("SELECT set_config($1, $2, true)", ["app.user_id", owner.userId])
+    const candidate = await resolveCommittedAgendaRetirement(client, proof, owner)
+    if (!candidate) { await client.query("ROLLBACK"); return undefined }
+    const receipt = await retireCommittedAgendaStep(client, { ...candidate, owner, append: input => append(client, input) })
+    commitAttempted = true
+    const result = await client.query("COMMIT")
+    if (result.command !== "COMMIT") throw new Error("agenda_supersession_commit_unconfirmed")
+    committed = true; revokeCommittedAgendaProof(proof)
+    return committedAgendaRetirement(receipt)
+  } catch (error: unknown) {
+    if (!committed) await client.query("ROLLBACK").catch(() => undefined)
+    if (commitAttempted && !committed) discard = new Error("agenda_supersession_commit_unconfirmed")
+    throw error
+  } finally { client.release(discard) }
+}
 
 /** The caller already holds the tenant Session, Turn, Root and exact Step locks. */
 export async function retireCommittedAgendaStep(client: Client, input: AgendaSupersession & {

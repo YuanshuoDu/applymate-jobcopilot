@@ -114,7 +114,8 @@ async function hasPreModelSuccessor(client: QueryClient, scope: Scope, previous:
         WHERE wait."sessionId" = $1 AND wait."turnId" = $2 AND wait."stepId" = $4)
       AND NOT EXISTS (SELECT 1 FROM "agent_events" AS later
         WHERE later."sessionId" = $1 AND later."turnId" = $2 AND later."id" <> started."id"
-        AND (later."correlationId" = $4 OR later."payload"->>'stepId' = $4 OR
+        AND (later."correlationId" = $4 OR later."payload"->>'stepId' = $4 OR later."payload"->'payload'->>'stepId' = $4 OR
+          (later."type" = 'model.started' AND later."idempotencyKey" = 'turn:' || $2 || ':event:model-started:' || $4) OR
           (later."sequence" > $8 AND (later."taskId" IS NULL OR later."taskId" = $3) AND
             (later."actor" = 'user' AND later."correlationId" = $2 AND
               ((later."type" = 'input.accepted' AND later."taskId" IS NULL AND later."itemId" IS NOT NULL

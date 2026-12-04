@@ -14,6 +14,7 @@ import type { PreAgendaStepResume } from "./turn-committed-agenda-resume.js"
 import { toRepositoryJson, TurnEngineError } from "./turn-engine-output.js"
 import { buildCognitiveAgendaStepReceipt } from "./cognitive-agenda-progress-delta.js"
 import { committedAgendaReceipt, type CommittedAgendaResume } from "./turn-committed-agenda-resume.js"
+import { readCommittedAgendaRetirement } from "./turn-committed-agenda-supersession.js"
 
 export function turnErrorCode(error: unknown): string {
   if (error && typeof error === "object" && "code" in error && typeof error.code === "string") return error.code
@@ -122,8 +123,40 @@ function sameInputIds(left: readonly string[], right: readonly string[]): boolea
   return left.length === right.length && left.every((id, index) => id === right[index])
 }
 
+/** Only an exact committed Store receipt authorizes advancing beyond the old Step. */
+export async function retirePreAgendaStep(options: TurnExecutionOptions) {
+  const proof = options.resume?.preAgendaStep
+  const store = options.store as TurnExecutionStore & {
+    retirePreAgendaStep?: (input: { identity: TurnExecutionOptions["identity"]; proof: PreAgendaStepResume }) => Promise<Error | undefined>
+  }
+  if (!proof || !store.retirePreAgendaStep) return undefined
+  const result = await store.retirePreAgendaStep({ identity: options.identity, proof })
+  if (!result) return undefined
+  const receipt = readCommittedAgendaRetirement(result)
+  if (!receipt || receipt.stepId !== proof.stepId || receipt.agendaEventId !== proof.committedAgenda.eventId) {
+    throw new TurnEngineError("persistence_conflict", "Pre-agenda retirement is inconsistent")
+  }
+  return receipt
+}
+
+export function hasAcceptedAgentPlan(output: ModelStepResult, snapshot: TurnExecutionOptions["snapshot"]): boolean {
+  return output.toolCalls.some(call => {
+    const value = snapshot.toolObservations.find(item => item.id === `tool-result:${call.id}`)?.content
+    if (call.name !== "agent.plan" || !value || typeof value !== "object" || Array.isArray(value)) return false
+    const result = value as Record<string, unknown>, plan = result.output
+    if (result.toolCallId !== call.id || result.toolName !== call.name || result.status !== "completed" || result.errorCode !== null || !plan || typeof plan !== "object" || Array.isArray(plan)) return false
+    const status = (plan as Record<string, unknown>).status; return status === "accepted" || status === "duplicate"
+  })
+}
+
+export function discoveryReplayOverflowStepIds(error: unknown): readonly string[] {
+  if (!error || typeof error !== "object" || Array.isArray(error)) return []
+  const stepIds = (error as { discoveryReplayStepIds?: unknown }).discoveryReplayStepIds
+  return Array.isArray(stepIds) && stepIds.every(stepId => typeof stepId === "string" && stepId.length > 0) ? stepIds : []
+}
+
 /** Forward the original Step to the Store; only its transactional proof check authorizes reuse. */
-export async function reopenPreAgendaStep(options: TurnExecutionOptions, signal: AbortSignal, now: () => Date) {
+export async function reopenPreAgendaStep(options: TurnExecutionOptions, signal: AbortSignal, now: () => Date, onStoreAttempt?: () => void) {
   const { identity, resume } = options, proof = resume?.preAgendaStep
   if (!proof) return undefined
   if (!resume || !proof.committedAgenda || identity.kind !== "turn" || identity.taskId !== identity.rootTaskId || options.scope.userId !== identity.userId
@@ -132,6 +165,7 @@ export async function reopenPreAgendaStep(options: TurnExecutionOptions, signal:
     || resume.inputThroughSequence !== proof.inputThroughSequence || !sameInputIds(resume.consumedInputIds, proof.consumedInputIds)
     || resume.nextOrdinal <= proof.ordinal) throw new TurnEngineError("persistence_conflict", "Pre-agenda Step recovery is inconsistent")
   assertExecutionAlive(options, signal)
+  onStoreAttempt?.()
   const step = await options.store.startStep({ identity, preAgendaStep: proof, stepId: proof.stepId, ordinal: proof.ordinal,
     attempt: proof.attempt, inputThroughSequence: proof.inputThroughSequence, consumedInputIds: proof.consumedInputIds,
     modelProfileSnapshot: toRepositoryJson(options.model.profile), now: now() })

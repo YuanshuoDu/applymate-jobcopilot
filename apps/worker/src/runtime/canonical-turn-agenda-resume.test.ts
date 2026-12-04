@@ -81,6 +81,8 @@ describe("canonical agenda resume fencing", () => {
     expect(stepProof?.[0]).toContain('other."id" NOT IN ($4, $11)')
     expect(stepProof?.[0]).toContain('later."correlationId" = $4')
     expect(stepProof?.[0]).toContain('later."payload"->>\'stepId\' = $4')
+    expect(stepProof?.[0]).toContain('later."payload"->\'payload\'->>\'stepId\' = $4')
+    expect(stepProof?.[0]).toContain('later."idempotencyKey" = \'turn:\' || $2 || \':event:model-started:\' || $4')
     expect(stepProof?.[0]).toContain('item."stepId" = $4')
     expect(stepProof?.[0]).toContain('wait."stepId" = $4')
     expect(stepProof?.[0]).toContain('accepted."id" = later."causationId"')
@@ -119,6 +121,13 @@ describe("canonical agenda resume fencing", () => {
     }
     await expect(fixture({ events: [previousAgenda, closed, { ...model, correlationId: prior.id,
       idempotencyKey: `turn:${scope.turnId}:event:model-started:${prior.id}` }] }).validate()).resolves.toBe("historical")
+  })
+
+  it.each(["key", "nested"] as const)("rejects a conflicting same-Turn model start identified only by %s", async form => {
+    const model = { ...proofEvent("model.started", "unrelated", "different-step", "15", {}), taskId: "foreign-task",
+      ...(form === "key" ? { idempotencyKey: `turn:${scope.turnId}:event:model-started:${successor.id}` }
+        : { payload: { payload: { stepId: successor.id } } }) }
+    await expect(fixture({ events: [previousAgenda, closed, model] }).validate()).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
   })
 
   it("rejects when the scoped successor query finds no eligible row", async () => {

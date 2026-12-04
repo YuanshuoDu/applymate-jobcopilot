@@ -12,6 +12,7 @@ import { readCanonicalAgendaReceipt, validateCanonicalAgendaResumeFence } from "
 import { createPgRootTaskStore } from "../subagents/root-task-store.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE } from "./cognitive-agenda-receipt.js"
 import { claimTurnLease } from "./lease.js"
+import { readCommittedAgendaRetirement } from "./turn-committed-agenda-supersession.js"
 import { TurnEngine } from "./turn-engine.js"
 import { createPgTurnEngineStore } from "./turn-engine-store.js"
 import { toRepositoryJson, type TurnEngineEventInput, type TurnEngineOptions, type TurnEngineStore } from "./turn-engine-types.js"
@@ -174,6 +175,23 @@ describeWithPostgres("committed Objective Step on disposable PostgreSQL", () => 
         expect(await rejected(realStore.appendEvent(event, proof))).toBe(true)
         expect(await rejected(realStore.appendEvent(event, proof))).toBe(true)
         expect(await rejected(loadCanonicalTurnState(pool, lease))).toBe(true)
+        const retired = await realStore.retirePreAgendaStep!({ owner, proof })
+        const closed = readCommittedAgendaRetirement(retired)
+        expect(!!closed && closed.stepId === proof.stepId && closed.agendaEventId === proof.committedAgenda.eventId).toBe(true)
+        const closure = await pool.query<{ exact: boolean }>(`SELECT EXISTS (
+          SELECT 1 FROM "agent_steps" AS step JOIN "agent_events" AS event
+            ON event."sessionId" = step."sessionId" AND event."turnId" = step."turnId" AND event."correlationId" = step."id"
+          WHERE step."id" = $1 AND step."sessionId" = $2 AND step."turnId" = $3 AND step."taskId" = $4
+            AND step."status" = 'interrupted' AND step."errorCode" = 'agenda_superseded_by_steer'
+            AND event."id" = $5 AND event."type" = 'step.completed' AND event."causationId" IN (
+              SELECT accepted."id" FROM "agent_events" AS accepted JOIN "agent_inputs" AS input
+                ON input."sessionId" = accepted."sessionId" AND input."targetTurnId" = accepted."turnId"
+                AND input."acceptedSequence" = accepted."sequence"
+              WHERE accepted."sessionId" = $2 AND accepted."turnId" = $3 AND accepted."type" = 'input.accepted'
+                AND input."userId" = $6 AND input."delivery" = 'steer' AND input."clientMessageId" = $7)) AS "exact"`,
+        [proof.stepId, sessionId, turnId, root.id, closed?.eventId, userId, `agenda-steer-${suffix}`])
+        expect(closure.rows[0]?.exact).toBe(true)
+        expect(await realStore.retirePreAgendaStep!({ owner, proof })).toBeUndefined()
       } else {
         const stream = vi.fn(async function* () {
           modelEntered.resolve()
@@ -275,6 +293,17 @@ describeWithPostgres("committed Objective Step on disposable PostgreSQL", () => 
         await client.query("SELECT set_config('app.user_id', $1, true)", [userId])
         const input = { client, receipt, steps: [previous!, successor!], events: events.rows, ordinaryObjective: { userId, sessionId, turnId, rootTaskId: root.id } }
         await expect(validateCanonicalAgendaResumeFence(input)).resolves.toBe("historical")
+        for (const form of ["key", "nested"] as const) {
+          await client.query("SAVEPOINT conflicting_model_start")
+          await client.query(`INSERT INTO "agent_events" ("id", "sessionId", "turnId", "taskId", "sequence", "type", "actor", "correlationId", "idempotencyKey", "payload")
+            SELECT $1, $2, $3, 'foreign-diagnostic-task', COALESCE(MAX("sequence"), 0) + 1, 'model.started', 'orchestrator', 'unrelated-step', $4, $5::jsonb
+            FROM "agent_events" WHERE "sessionId" = $2`,
+          [`diagnostic-${randomUUID()}`, sessionId, turnId,
+            form === "key" ? `turn:${turnId}:event:model-started:${successor!.id}` : `diagnostic-${randomUUID()}`,
+            JSON.stringify(form === "nested" ? { payload: { stepId: successor!.id } } : {})])
+          await expect(validateCanonicalAgendaResumeFence(input)).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
+          await client.query("ROLLBACK TO SAVEPOINT conflicting_model_start")
+        }
         const changed = await client.query(`UPDATE "agent_steps" SET "status" = 'streaming' WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4`,
           [older!.id, sessionId, turnId, root.id])
         expect(changed.rowCount).toBe(1)

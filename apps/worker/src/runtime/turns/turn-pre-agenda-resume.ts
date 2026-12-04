@@ -1,10 +1,16 @@
 import type pg from "pg"
 import { OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
 import { canonicalJson, redactSensitiveText } from "@jobcopilot/shared"
+import type { ExecutionOwnerFence } from "../execution-owner.js"
 
 type Row = Record<string, unknown>
 export type PreAgendaScope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>
 export type PreAgendaStep = Readonly<{ id: string; ordinal: number; cursor: bigint; inputIds: readonly string[] }>
+export function exactPreAgendaOwner(scope: PreAgendaScope & { ownerId: string; leaseVersion: number }, owner: ExecutionOwnerFence): boolean {
+  return owner.kind === "turn" && owner.userId === scope.userId && owner.sessionId === scope.sessionId
+    && owner.turnId === scope.turnId && owner.rootTaskId === scope.rootTaskId && owner.taskId === scope.rootTaskId
+    && owner.ownerId === scope.ownerId && owner.leaseVersion === scope.leaseVersion
+}
 export const SUPERSEDED_AGENDA_STEP_REASON = "agenda_superseded_by_steer"
 type QueryClient = Pick<pg.PoolClient, "query">
 

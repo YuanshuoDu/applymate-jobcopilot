@@ -7,11 +7,14 @@ import { buildCognitiveAgendaReceipt, COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGE
 import type { ContextBlock, StepContext } from "../context/step-context-builder.js"
 import { TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID, TASK_GRAPH_OBJECTIVE_PROGRESS_SCHEMA_VERSION } from "../context/task-graph-objective-progress.js"
 import { admitCommittedAgendaModelStart, admitPreAgendaStep, prepareCommittedAgendaStep, committedAgendaHasNoActiveWork, committedAgendaReceipt, committedModelStart,
-  readCommittedAgenda, readInputBoundStepAgenda, readStoredInputBoundStepAgenda, recheckCommittedAgenda } from "./turn-committed-agenda-resume.js"
+  readCommittedAgenda, readInputBoundStepAgenda, readStoredInputBoundStepAgenda, recheckCommittedAgenda,
+  resolveCommittedAgendaRetirement, revokeCommittedAgendaProof } from "./turn-committed-agenda-resume.js"
 
 vi.mock("../subagents/task-graph-pg-state.js", () => ({ lockTaskGraphScope: vi.fn(async () => ({})) }))
 const predecessorMock = vi.hoisted(() => vi.fn())
-vi.mock("./turn-committed-agenda-supersession.js", () => ({ readStoredAgendaPredecessor: predecessorMock }))
+vi.mock("./turn-committed-agenda-supersession.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./turn-committed-agenda-supersession.js")>(), readStoredAgendaPredecessor: predecessorMock,
+}))
 
 const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root" }
 const step = { id: "step-b", ordinal: 1, cursor: 9n, inputIds: ["steer-1"] }
@@ -226,13 +229,13 @@ describe("committed agenda private reopening proof", () => {
     acceptedSequence: step.cursor.toString(), clientMessageId: resumeScope.clientMessageId, acceptedUserMessage: true,
     originalContentMatches: true, acceptedPayload: { clientMessageId: resumeScope.clientMessageId, delivery: "follow_up",
       disposition: "started", inputId: step.inputIds[0], source: "user" } }
-  function clientWithModel(modelRows: readonly unknown[] = [], consumedInput: Record<string, unknown> = input) {
+  function clientWithModel(modelRows: readonly unknown[] = [], consumedInput: Record<string, unknown> = input, steerRows: readonly unknown[] = []) {
     const query = vi.fn(async (sql: string) => {
       if (sql.includes("event.\"type\" = 'model.started'")) return { rows: modelRows }
       if (sql.includes('event."type" = \'cognitive.agenda\'')) return { rows: [agenda] }
       if (sql.includes('FROM "agent_steps" AS step JOIN "agent_events" AS started')) return { rows: [started] }
       if (sql.includes('FROM "agent_approvals"')) return { rows: [{ pendingApproval: false, pendingWait: false }] }
-      if (sql.includes('FROM "agent_inputs" AS input')) return { rows: sql.includes("input.\"delivery\" = 'steer'") ? [] : [consumedInput] }
+      if (sql.includes('FROM "agent_inputs" AS input')) return { rows: sql.includes("input.\"delivery\" = 'steer'") ? steerRows : [consumedInput] }
       throw new Error("unexpected proof query")
     })
     return { client: { query } as unknown as Pick<pg.PoolClient, "query">, query }
@@ -253,6 +256,34 @@ describe("committed agenda private reopening proof", () => {
     await expect(admitCommittedAgendaModelStart(client, staged!.proof, event)).resolves.toBeUndefined()
     if (admitted) admitted.afterCommit()
     await expect(admitCommittedAgendaModelStart(client, staged!.proof, event)).rejects.toThrow()
+  })
+  it.each(["before reopening", "after reopening"] as const)("rechecks a fresh steer %s using the committed owner proof", async timing => {
+    const steers: unknown[] = [], modelRows: unknown[] = []
+    const { client } = clientWithModel(modelRows, input, steers)
+    const staged = await prepareCommittedAgendaStep(client, resumeScope, [stepRow], receipt)
+    expect(staged).not.toBeNull()
+    expect(await resolveCommittedAgendaRetirement(client, staged!.proof, owner)).toBeNull()
+    staged!.afterCommit()
+    if (timing === "after reopening") {
+      const admitted = await admitPreAgendaStep(client, staged!.proof, owner, profile)
+      expect(admitted).not.toBe(false)
+      if (admitted) admitted.afterCommit()
+    }
+    steers.push({ ...input, id: "fresh-steer", clientMessageId: "fresh-command", delivery: "steer", status: "accepted",
+      consumedByStepId: null, consumedAt: null, acceptedSequence: "10", acceptedEventId: "fresh-event", acceptedItemId: "fresh-item",
+      acceptedPayload: { clientMessageId: "fresh-command", delivery: "steer", disposition: "steered", inputId: "fresh-steer", source: "user" } })
+    expect(await resolveCommittedAgendaRetirement(client, { ...staged!.proof }, owner)).toBeNull()
+    for (const foreign of [{ ...owner, userId: "foreign" }, { ...owner, rootTaskId: "foreign" },
+      { ...owner, ownerId: "different-worker" }, { ...owner, leaseVersion: owner.leaseVersion + 1 }]) {
+      expect(await resolveCommittedAgendaRetirement(client, staged!.proof, foreign)).toBeNull()
+    }
+    if (timing === "before reopening") expect(await admitPreAgendaStep(client, staged!.proof, owner, profile)).toBe(false)
+    const nomination = await resolveCommittedAgendaRetirement(client, staged!.proof, owner)
+    expect(nomination?.steer).toEqual({ id: "fresh-steer", eventId: "fresh-event", itemId: "fresh-item", sequence: 10n })
+    modelRows.push({ id: "model-started" })
+    expect(await resolveCommittedAgendaRetirement(client, staged!.proof, owner)).toBeNull()
+    modelRows.pop(); revokeCommittedAgendaProof(staged!.proof)
+    expect(await resolveCommittedAgendaRetirement(client, staged!.proof, owner)).toBeNull()
   })
   it("refuses an ambiguous model-start candidate without task prefiltering", async () => {
     const { client, query } = clientWithModel([{ id: "ambiguous" }])

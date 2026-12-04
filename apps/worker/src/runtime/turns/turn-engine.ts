@@ -3,6 +3,7 @@ import { executionOwnerFence } from "../execution-owner.js"
 import { runTurnExecutionLoop } from "./turn-execution-loop.js"
 import type { TurnExecutionIdentity, TurnExecutionOptions, TurnExecutionStore } from "./turn-execution-types.js"
 import type { TurnEngineOptions, TurnEngineResult } from "./turn-engine-types.js"
+import { readCommittedAgendaRetirement } from "./turn-committed-agenda-supersession.js"
 
 /** Root compatibility wrapper. The shared loop is deliberately lease-free. */
 export class TurnEngine {
@@ -28,7 +29,13 @@ export class TurnEngine {
 
 function bindStore(store: TurnEngineOptions["store"], proof: NonNullable<TurnEngineOptions["resume"]>["preAgendaStep"]): TurnExecutionStore {
   let admissionState: "pending" | "in_flight" | "admitted" | "rejected" = proof ? "pending" : "admitted"
-  return {
+  const bound: TurnExecutionStore & { retirePreAgendaStep?: (input: { identity: TurnExecutionIdentity; proof: NonNullable<typeof proof> }) => Promise<Error | undefined> } = {
+    ...(store.retirePreAgendaStep ? { retirePreAgendaStep: async (input: { identity: TurnExecutionIdentity; proof: NonNullable<typeof proof> }) => {
+      const result = await store.retirePreAgendaStep!({ owner: input.identity, proof: input.proof })
+      const receipt = readCommittedAgendaRetirement(result)
+      if (proof && input.proof === proof && receipt?.stepId === proof.stepId && receipt.agendaEventId === proof.committedAgenda.eventId) admissionState = "admitted"
+      return result
+    } } : {}),
     startStep: (input) => store.startStep({ ...withoutIdentity(input), owner: input.identity }),
     updateStep: (input) => store.updateStep({ ...withoutIdentity(input), owner: input.identity }),
     completeNativeSemanticRejectionStep: store.completeNativeSemanticRejectionStep ? input => {
@@ -81,6 +88,7 @@ function bindStore(store: TurnEngineOptions["store"], proof: NonNullable<TurnEng
       return store.recordFinalResponse!({ ...withoutIdentity(input), owner: input.identity })
     } : undefined,
   }
+  return bound
 }
 
 type BoundContextBuilder = TurnExecutionOptions["contextBuilder"] & {

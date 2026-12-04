@@ -13,6 +13,7 @@ import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
 import { buildCognitiveAgendaStepReceipt } from "./cognitive-agenda-progress-delta.js"
 import type { TurnExecutionOptions } from "./turn-execution-types.js"
 import * as executionLoopModule from "./turn-execution-loop.js"
+import { committedAgendaRetirement } from "./turn-committed-agenda-supersession.js"
 
 const lease = {
   turnId: "turn-1", sessionId: "session-1", ownerId: "owner-1", userId: "user-1", leaseVersion: 4,
@@ -213,11 +214,13 @@ describe("TurnEngine", () => {
       const proof = { stepId: "old-step", ordinal: 0, attempt: 1 as const, inputThroughSequence: 1n,
         consumedInputIds: ["steer-1"], priorConsumedInputIds: [], startEventId: "start",
         committedAgenda: { eventId: "agenda", startEventId: "start", sequence: 2n, receiptJson: "{}" } }
+      const retirePreAgendaStep = vi.fn(async () => committedAgendaRetirement({ stepId: proof.stepId, eventId: "retired", agendaEventId: "agenda" }))
       const options: TurnEngineOptions = { ...fixture.options, ...competing as unknown as Partial<TurnEngineOptions>,
-        model: { ...model, stream }, executeTool, resume: { nextOrdinal: 1, stepCount: 1, toolCallCount: 0,
+        model: { ...model, stream }, executeTool, store: { ...fixture.options.store, retirePreAgendaStep }, resume: { nextOrdinal: 1, stepCount: 1, toolCallCount: 0,
           inputThroughSequence: 1n, consumedInputIds: ["steer-1"], usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }, preAgendaStep: proof } }
       await expect(new TurnEngine(options).run()).rejects.toThrow("Pre-agenda Step recovery is inconsistent")
       expect(startStep).not.toHaveBeenCalled()
+      expect(retirePreAgendaStep).not.toHaveBeenCalled()
       expect(executeTool).not.toHaveBeenCalled()
       expect(stream).not.toHaveBeenCalled()
       expect(fixture.fake.events.some(event => event.type === "turn.started" || event.type === "turn.failed")).toBe(false)
@@ -249,6 +252,93 @@ describe("TurnEngine", () => {
     expect(stream).not.toHaveBeenCalled()
     expect(fixture.fake.events.some(event => event.type === "turn.failed")).toBe(false)
     expect(fixture.options.store.recordFinalResponse).not.toHaveBeenCalled()
+  })
+
+  it.each(["reopen", "model admission"] as const)("continues after exact committed retirement at %s", async phase => {
+    const fixture = baseOptions()
+    const view: StepContext = { schemaVersion: "agent-harness.v2", sessionId: lease.sessionId, turnId: lease.turnId,
+      stepId: "old-step", inputThroughSequence: 1n, consumedInputIds: ["steer-1"], blocks: [], canonicalJson: "{}" }
+    const receipt = buildCognitiveAgendaStepReceipt({ scope: { sessionId: lease.sessionId, turnId: lease.turnId, taskId: "root-1", stepId: view.stepId },
+      rootTaskId: "root-1", context: view, agenda: buildCognitiveActionAgenda(view), inputThroughSequence: 1n, consumedInputIds: ["steer-1"] })!
+    const proof = { stepId: view.stepId, ordinal: 0, attempt: 1 as const, inputThroughSequence: 1n, consumedInputIds: ["steer-1"],
+      priorConsumedInputIds: [], startEventId: "start", committedAgenda: { eventId: "agenda", startEventId: "start", sequence: 2n, receiptJson: canonicalJson(receipt) } }
+    const originalStart = fixture.options.store.startStep.bind(fixture.options.store)
+    const startStep = vi.fn(async (input: Parameters<TurnEngineStore["startStep"]>[0]) => {
+      if (input.stepId === proof.stepId) {
+        if (phase === "reopen") throw new Error("proof_denied")
+        return { id: proof.stepId, ordinal: proof.ordinal }
+      }
+      return originalStart(input)
+    })
+    const originalAppend = fixture.options.store.appendEvent.bind(fixture.options.store)
+    const appendEvent = vi.fn(async (...args: Parameters<TurnEngineStore["appendEvent"]>) => {
+      if (args[0].type === "model.started" && args[0].correlationId === proof.stepId) throw new Error("proof_denied")
+      return originalAppend(...args)
+    })
+    const retirePreAgendaStep = vi.fn(async () => committedAgendaRetirement({ stepId: proof.stepId, eventId: "retired", agendaEventId: "agenda" }))
+    const stream = vi.fn(async function* () { throw new Error("fixture_new_step_stop") })
+    const options: TurnEngineOptions = { ...fixture.options, model: { ...fixture.options.model, stream },
+      contextBuilder: { build: async request => request.stepId === proof.stepId ? view : contextBuilder([]).build(request) },
+      store: { ...fixture.options.store, startStep, appendEvent, retirePreAgendaStep }, resume: { nextOrdinal: 1, stepCount: 1, toolCallCount: 0,
+        inputThroughSequence: 1n, consumedInputIds: ["steer-1"], usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }, preAgendaStep: proof } }
+    const outcome = await new TurnEngine(options).run()
+    expect({ status: outcome.status, code: "errorCode" in outcome ? outcome.errorCode : null }).toEqual({ status: "failed", code: "turn_execution_failed" })
+    expect(retirePreAgendaStep).toHaveBeenCalledOnce()
+    expect(stream).toHaveBeenCalledOnce()
+    expect(appendEvent.mock.calls.filter(([event]) => event.type === "model.started" && event.correlationId !== proof.stepId)).toHaveLength(1)
+    const next = fixture.fake.events.find(event => event.type === "step.started")
+    expect(next?.causationId).toBe("retired")
+    expect(fixture.fake.events.some(event => event.type === "turn.failed")).toBe(true)
+  })
+
+  it.each(["unconfirmed commit", "unconfirmed model-start commit", "aborted owner"] as const)("does not attempt retirement after %s", async failure => {
+    const fixture = baseOptions()
+    const view: StepContext = { schemaVersion: "agent-harness.v2", sessionId: lease.sessionId, turnId: lease.turnId,
+      stepId: "old-step", inputThroughSequence: 1n, consumedInputIds: ["steer-1"], blocks: [], canonicalJson: "{}" }
+    const receipt = buildCognitiveAgendaStepReceipt({ scope: { sessionId: lease.sessionId, turnId: lease.turnId, taskId: "root-1", stepId: view.stepId },
+      rootTaskId: "root-1", context: view, agenda: buildCognitiveActionAgenda(view), inputThroughSequence: 1n, consumedInputIds: ["steer-1"] })!
+    const proof = { stepId: "old-step", ordinal: 0, attempt: 1 as const, inputThroughSequence: 1n,
+      consumedInputIds: ["steer-1"], priorConsumedInputIds: [], startEventId: "start",
+      committedAgenda: { eventId: "agenda", startEventId: "start", sequence: 2n, receiptJson: canonicalJson(receipt) } }
+    const retirePreAgendaStep = vi.fn(async () => committedAgendaRetirement({ stepId: proof.stepId, eventId: "retired", agendaEventId: "agenda" }))
+    const stream = vi.fn(fixture.options.model.stream.bind(fixture.options.model))
+    const controller = new AbortController()
+    if (failure === "aborted owner") controller.abort()
+    const originalAppend = fixture.options.store.appendEvent.bind(fixture.options.store)
+    const options: TurnEngineOptions = { ...fixture.options, model: { ...fixture.options.model, stream }, contextBuilder: { build: async () => view },
+      signal: controller.signal,
+      store: { ...fixture.options.store, startStep: async () => {
+        if (failure === "unconfirmed model-start commit") return { id: proof.stepId, ordinal: proof.ordinal }
+        throw new Error("pre_agenda_commit_unconfirmed")
+      }, appendEvent: async (...args) => {
+        if (failure === "unconfirmed model-start commit" && args[0].type === "model.started") throw new Error("pre_agenda_commit_unconfirmed")
+        return originalAppend(...args)
+      }, retirePreAgendaStep },
+      resume: { nextOrdinal: 1, stepCount: 1, toolCallCount: 0, inputThroughSequence: 1n, consumedInputIds: ["steer-1"],
+        usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }, preAgendaStep: proof } }
+    await expect(new TurnEngine(options).run()).rejects.toThrow()
+    expect(retirePreAgendaStep).not.toHaveBeenCalled()
+    expect(stream).not.toHaveBeenCalled()
+  })
+
+  it("preserves unknown provider usage when a reopened Step's started model fails", async () => {
+    const fixture = baseOptions()
+    const view: StepContext = { schemaVersion: "agent-harness.v2", sessionId: lease.sessionId, turnId: lease.turnId,
+      stepId: "old-step", inputThroughSequence: 1n, consumedInputIds: ["steer-1"], blocks: [], canonicalJson: "{}" }
+    const receipt = buildCognitiveAgendaStepReceipt({ scope: { sessionId: lease.sessionId, turnId: lease.turnId, taskId: "root-1", stepId: view.stepId },
+      rootTaskId: "root-1", context: view, agenda: buildCognitiveActionAgenda(view), inputThroughSequence: 1n, consumedInputIds: ["steer-1"] })!
+    const proof = { stepId: view.stepId, ordinal: 0, attempt: 1 as const, inputThroughSequence: 1n, consumedInputIds: ["steer-1"],
+      priorConsumedInputIds: [], startEventId: "start", committedAgenda: { eventId: "agenda", startEventId: "start", sequence: 2n, receiptJson: canonicalJson(receipt) } }
+    const stream = vi.fn(async function* () { throw new Error("fixture_model_failed") })
+    const retirePreAgendaStep = vi.fn(async () => undefined)
+    const options: TurnEngineOptions = { ...fixture.options, model: { ...fixture.options.model, stream }, contextBuilder: { build: async () => view },
+      store: { ...fixture.options.store, retirePreAgendaStep }, resume: { nextOrdinal: 1, stepCount: 1, toolCallCount: 0,
+        inputThroughSequence: 1n, consumedInputIds: ["steer-1"], usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }, preAgendaStep: proof } }
+    await expect(new TurnEngine(options).run()).rejects.toThrow("fixture_model_failed")
+    expect(stream).toHaveBeenCalledOnce()
+    expect(fixture.fake.events.map(event => event.type)).toContain("model.started")
+    expect(fixture.fake.events.map(event => event.type)).toContain("model.failed")
+    expect(fixture.fake.events.some(event => ["model.usage", "step.completed", "turn.failed"].includes(event.type))).toBe(false)
   })
 
   it("reuses the original Step and receipt through the real engine with an accepting mock Store", async () => {

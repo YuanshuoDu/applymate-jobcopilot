@@ -1,6 +1,7 @@
 import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
-import { committedAgendaRetirement, readCommittedAgendaRetirement, readStoredAgendaPredecessor, retireCommittedAgendaStep } from "./turn-committed-agenda-supersession.js"
+import { commitAgendaRetirement, committedAgendaRetirement, readCommittedAgendaRetirement, readStoredAgendaPredecessor, retireCommittedAgendaStep } from "./turn-committed-agenda-supersession.js"
+import * as preAgenda from "./turn-committed-agenda-resume.js"
 import { readBoundAgendaSteer } from "./turn-pre-agenda-resume.js"
 import type { TurnEngineEventInput } from "./turn-engine-types.js"
 import { buildCognitiveAgendaReceipt, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
@@ -42,6 +43,34 @@ function retirementClient(options: { agendaRows?: readonly unknown[]; steerRows?
 }
 
 describe("exact committed agenda supersession", () => {
+  it.each(["COMMIT", "ROLLBACK", "unknown", "throw"] as const)("exposes a retirement only after %s", async tag => {
+    const proof = {} as preAgenda.PreAgendaStepResume, base = retirementClient()
+    const query = vi.fn(async (sql: string, args?: readonly unknown[]) => {
+      if (sql === "COMMIT") {
+        if (tag === "throw") throw new Error("lost commit acknowledgement")
+        return { rows: [], command: tag === "unknown" ? undefined : tag }
+      }
+      if (sql === "BEGIN" || sql === "ROLLBACK" || sql.includes("set_config")) return { rows: [] }
+      return base.query(sql, args)
+    })
+    const client = { query, release: vi.fn() }, pool = { connect: async () => client } as unknown as Pick<pg.Pool, "connect">
+    const resolve = vi.spyOn(preAgenda, "resolveCommittedAgendaRetirement").mockResolvedValueOnce({ step, agenda, steer }).mockResolvedValue(null)
+    const revoke = vi.spyOn(preAgenda, "revokeCommittedAgendaProof").mockImplementation(() => undefined)
+    const append = vi.fn(async (_client: Pick<pg.PoolClient, "query">, input: TurnEngineEventInput) => ({ id: input.id }))
+    try {
+      if (tag === "COMMIT") {
+        const committed = await commitAgendaRetirement(pool, owner, proof, append)
+        expect(readCommittedAgendaRetirement(committed)).toMatchObject({ stepId: step.id, agendaEventId: agenda.eventId })
+        expect(await commitAgendaRetirement(pool, owner, proof, append)).toBeUndefined()
+        expect(append).toHaveBeenCalledTimes(1)
+      } else {
+        await expect(commitAgendaRetirement(pool, owner, proof, append)).rejects.toThrow()
+        expect(client.release).toHaveBeenCalledWith(expect.any(Error))
+      }
+      expect(resolve).toHaveBeenCalledWith(client, proof, owner)
+      expect(revoke).toHaveBeenCalledTimes(tag === "COMMIT" ? 1 : 0)
+    } finally { resolve.mockRestore(); revoke.mockRestore() }
+  })
   it("rejects a conflicting predecessor event from another task in the same Turn", async () => {
     const closed = { ...agendaRow, id: "closed", type: "step.completed", sequence: "12",
       idempotencyKey: `turn:${owner.turnId}:event:step-completed:${step.id}`,
