@@ -231,7 +231,7 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
         if ("retirement" in proof) return admitAgendaSuccessorModelStart(client, proof, input)
         if ("kind" in proof) return admitFreshObjectiveAgendaModelStart(client, proof, input, options.freshObjectiveAgendaAdmissionObserver)
         return admitCommittedAgendaModelStart(client, proof, input)
-      })
+      }, true)
     },
     async appendEvents(inputs): Promise<readonly { id: string }[]> { return appendTurnEngineEventBatch(pool, inputs) },
     async recordFinalResponse(input) {
