@@ -44,7 +44,7 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
       const actualAttempt = input.owner.kind === "task" ? input.owner.attemptCount : 1
       if (input.attempt !== actualAttempt) throw conflict(`step ${input.stepId} attempt`)
       const client = await pool.connect(); let committed = false
-      let disposition: "rollback" | "release" | "discard" = "rollback"
+      const disposition: { value: "rollback" | "release" | "discard" } = { value: "rollback" }
       try {
         await client.query("BEGIN")
         await client.query("SELECT set_config($1, $2, true)", ["app.user_id", input.owner.userId])
@@ -69,7 +69,7 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
             client, owner: input.owner, turn: lockedTurn, stepId: input.stepId, stepOrdinal: Number(row.ordinal),
             stepAttempt: input.attempt, inputThroughSequence: input.inputThroughSequence, mode: "replay",
           }) : null
-          await commitStepStart(client, origin !== null, next => { disposition = next }); committed = true
+          await commitStepStart(client, origin !== null, next => { disposition.value = next }); committed = true
           return { id: String(row.id), ordinal: Number(row.ordinal) }
         }
         await enforceRootStepAndUsageBudgets(client, input.owner)
@@ -83,10 +83,10 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
           client, owner: input.owner, turn: lockedTurn, stepId: input.stepId, stepOrdinal: ordinal,
           stepAttempt: input.attempt, inputThroughSequence: input.inputThroughSequence, mode: "created",
         }) : null
-        await commitStepStart(client, origin !== null, next => { disposition = next }); committed = true
+        await commitStepStart(client, origin !== null, next => { disposition.value = next }); committed = true
         return { id: result.rows[0].id, ordinal }
-      } catch (error: unknown) { if (!committed && disposition === "rollback") await client.query("ROLLBACK").catch(() => undefined); throw error }
-      finally { if (disposition === "discard") client.release(true); else client.release() }
+      } catch (error: unknown) { if (!committed && disposition.value === "rollback") await client.query("ROLLBACK").catch(() => undefined); throw error }
+      finally { if (disposition.value === "discard") client.release(true); else client.release() }
     },
     async updateStep(input): Promise<void> {
       return tenantTransaction(pool, input.owner.userId, async client => {
