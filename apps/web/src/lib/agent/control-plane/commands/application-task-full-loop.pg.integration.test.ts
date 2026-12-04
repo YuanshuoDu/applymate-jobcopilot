@@ -1671,6 +1671,12 @@ const PARKED_SETTLED_JOB_STATUSES = new Set(["saved", "applied", "interview", "o
 const PARKED_SETTLED_JOB_STATES = new Set(["draft", "ready_to_apply", "queued", "submitting", "submitted"])
 const PARKED_SETTLED_APPROVAL_STATES = new Set(["pending", "approved", "consumed", "rejected", "expired"])
 const PARKED_SETTLED_ATTEMPT_STATES = new Set(["reserved", "submitted", "failed"])
+const PARKED_SETTLED_TURN_DIAGNOSTIC_STATUSES = new Set(["queued", "in_progress", "waiting_for_dependency",
+  "waiting_for_approval", "waiting_for_user", "waiting_for_tool", "completed", "failed", "interrupted", "cancelled"])
+const PARKED_SETTLED_ROOT_DIAGNOSTIC_STATUSES = new Set(["queued", "running", "waiting", "waiting_for_user",
+  "waiting_for_dependency", "retrying", "completed", "failed", "interrupted", "cancelled", "closed"])
+const PARKED_SETTLED_STEP_DIAGNOSTIC_STATUSES = new Set(["streaming", "waiting_for_tool", "waiting_for_approval",
+  "waiting_for_user", "completed", "failed", "interrupted"])
 const PARKED_SETTLED_EVENT_TYPES = ["submission_queued", "submission_execution_started", "submission_execution_settled",
   "submission_terminal_observed"] as const
 type ParkedSettledSyntheticScope = Readonly<{ userId: string; sessionId: string; jobId: string; applicationTaskId: string
@@ -1688,6 +1694,12 @@ type ParkedSettledSyntheticDatabase = Readonly<{
 type ParkedSettledSyntheticReadback = Readonly<{
   database: ParkedSettledSyntheticReadResult<ParkedSettledSyntheticDatabase>
   queue: ParkedSettledSyntheticReadResult<unknown>
+}>
+type ParkedSettledAckReadback = Readonly<{
+  database: ParkedSettledSyntheticReadResult<ParkedSettledSyntheticDatabase>
+  turn: ParkedSettledSyntheticReadResult<unknown>
+  root: ParkedSettledSyntheticReadResult<unknown>
+  steps: ParkedSettledSyntheticReadResult<unknown>
 }>
 type ParkedSettledSyntheticDiagnostic = Readonly<{
   queueResumeReturned: boolean
@@ -1878,6 +1890,100 @@ function projectParkedSettledLifecycle(
       observed: observed!.category, executionPair }, settledResume }
 }
 
+type ParkedSettledAckState = "absent" | "ambiguous" | "mismatched" | "exact_pending" | "exact_acknowledged" | "unavailable"
+
+function projectParkedSettledAckState(
+  receiptIdentity: string, receiptRead: ParkedSettledSyntheticReadResult<unknown>,
+): ParkedSettledAckState {
+  if (!receiptRead.available) return "unavailable"
+  if (receiptIdentity === "none") return "absent"
+  if (receiptIdentity === "ambiguous") return "ambiguous"
+  if (receiptIdentity !== "exact") return "mismatched"
+  const rows = diagnosticRow(receiptRead.value)
+  if (rows.state === "ambiguous") return "ambiguous"
+  if (rows.state !== "one") return rows.state === "unavailable" ? "unavailable" : "mismatched"
+  const row = rows.row!
+  if (row.publishedAt === null && row.attemptCount === 0 && row.lastError === null) return "exact_pending"
+  if (row.publishedAt instanceof Date && Number.isFinite(row.publishedAt.getTime())
+    && row.attemptCount === 1 && row.lastError === null) return "exact_acknowledged"
+  return "mismatched"
+}
+
+function presenceCategory(row: Record<string, unknown> | undefined, field: string): "present" | "absent" | "unavailable" {
+  if (!row || !Object.hasOwn(row, field) || row[field] === undefined) return "unavailable"
+  return row[field] === null ? "absent" : "present"
+}
+
+function projectParkedSettledTurn(read: ParkedSettledSyntheticReadResult<unknown>, scope: ParkedSettledSyntheticScope) {
+  const rows = read.available ? diagnosticRow(read.value) : { state: "unavailable" as const }
+  const identity = rows.state === "one" ? diagnosticIdentityMatches(rows.row, {
+    id: scope.fillTurnId, userId: scope.userId, sessionId: scope.sessionId, rootTaskId: scope.rootTaskId,
+  }) : null
+  const exact = identity === true ? rows.row : undefined
+  return {
+    state: identity === true ? "exact" : identity === false ? "mismatch" : rows.state,
+    status: exact ? diagnosticState(exact.status, PARKED_SETTLED_TURN_DIAGNOSTIC_STATUSES, "other")
+      : identity === false ? "mismatch" : rows.state,
+    lease: {
+      owner: presenceCategory(exact, "leaseOwnerId"),
+      started: presenceCategory(exact, "leaseStartedAt"),
+      expires: presenceCategory(exact, "leaseExpiresAt"),
+    },
+  }
+}
+
+function projectParkedSettledRoot(read: ParkedSettledSyntheticReadResult<unknown>, scope: ParkedSettledSyntheticScope) {
+  const rows = read.available ? diagnosticRow(read.value) : { state: "unavailable" as const }
+  const identity = rows.state === "one" ? diagnosticIdentityMatches(rows.row, {
+    id: scope.rootTaskId, rootTaskId: scope.rootTaskId, sessionId: scope.sessionId, turnId: scope.fillTurnId,
+    parentTaskId: null, role: "orchestrator", taskType: "root", depth: 0, ownerUserId: scope.userId,
+  }) : null
+  const exact = identity === true ? rows.row : undefined
+  return {
+    state: identity === true ? "exact" : identity === false ? "mismatch" : rows.state,
+    status: exact ? diagnosticState(exact.status, PARKED_SETTLED_ROOT_DIAGNOSTIC_STATUSES, "other")
+      : identity === false ? "mismatch" : rows.state,
+    lease: { owner: presenceCategory(exact, "leaseOwner"), expires: presenceCategory(exact, "leaseExpiresAt") },
+  }
+}
+
+function projectParkedSettledLatestStep(read: ParkedSettledSyntheticReadResult<unknown>, scope: ParkedSettledSyntheticScope) {
+  if (!read.available) return { state: "unavailable", status: "unavailable" }
+  if (!Array.isArray(read.value)) return { state: "invalid", status: "invalid" }
+  if (read.value.length === 0) return { state: "missing", status: "missing" }
+  if (read.value.length > 2) return { state: "invalid", status: "invalid" }
+  const row = jsonRecord(read.value[0])
+  if (!row) return { state: "invalid", status: "invalid" }
+  if (!Number.isSafeInteger(row.ordinal) || Number(row.ordinal) < 1
+    || !Number.isSafeInteger(row.attempt) || Number(row.attempt) < 1) return { state: "invalid", status: "invalid" }
+  if (read.value.length === 2) {
+    const next = jsonRecord(read.value[1])
+    if (!next || !Number.isSafeInteger(next.ordinal) || !Number.isSafeInteger(next.attempt)) return { state: "invalid", status: "invalid" }
+    if (row.ordinal === next.ordinal && row.attempt === next.attempt) return { state: "ambiguous", status: "ambiguous" }
+    if (Number(next.ordinal) > Number(row.ordinal)
+      || next.ordinal === row.ordinal && Number(next.attempt) > Number(row.attempt)) return { state: "invalid", status: "invalid" }
+  }
+  if (row.sessionId !== scope.sessionId || row.turnId !== scope.fillTurnId
+    || row.taskId !== null && row.taskId !== scope.rootTaskId) return { state: "mismatch", status: "mismatch" }
+  return { state: "exact", status: diagnosticState(row.status, PARKED_SETTLED_STEP_DIAGNOSTIC_STATUSES, "other") }
+}
+
+function projectParkedSettledAckTimeoutDiagnostic(
+  scope: ParkedSettledSyntheticScope, readback: ParkedSettledAckReadback,
+) {
+  const database = readback.database.available ? readback.database.value : null
+  const lifecycle = projectParkedSettledLifecycle(database, scope)
+  const turn = projectParkedSettledTurn(readback.turn, scope)
+  const root = projectParkedSettledRoot(readback.root, scope)
+  const latestStep = turn.state === "exact" && root.state === "exact"
+    ? projectParkedSettledLatestStep(readback.steps, scope)
+    : { state: turn.state !== "exact" ? turn.state : root.state, status: "unavailable" }
+  return {
+    settledResume: projectParkedSettledAckState(lifecycle.settledResume, database?.settledResume ?? { available: false }),
+    turn, root, latestStep,
+  }
+}
+
 function projectParkedSettledSyntheticDiagnostic(input: Readonly<{
   queueResumeReturned: boolean
   receiverLines: readonly string[] | undefined
@@ -2023,6 +2129,131 @@ async function readParkedSettledSyntheticDiagnostic(input: Readonly<{
     return projectParkedSettledSyntheticDiagnostic({ ...input, readback: null })
   }
 }
+
+async function readParkedSettledFinalAckTimeoutDiagnostic(
+  scope: ParkedSettledSyntheticScope,
+): Promise<ReturnType<typeof projectParkedSettledAckTimeoutDiagnostic>> {
+  const unavailable: ParkedSettledSyntheticReadResult<unknown> = { available: false }
+  try {
+    const resumeDigest = createHash("sha256")
+      .update(JSON.stringify([scope.applicationTaskId, scope.fillTurnId]), "utf8").digest("hex")
+    const databasePromise = Promise.resolve().then(async (): Promise<ParkedSettledSyntheticDatabase> => {
+      const [attempts, events, settledResume] = await Promise.all([
+        safeDiagnosticRead(() => testDb.submissionAttempt.findMany({ where: { receiptId: scope.approvalId,
+          userId: scope.userId, jobId: scope.jobId }, take: 2, select: { id: true, userId: true, jobId: true,
+            receiptId: true, constraintHash: true, artifactHash: true, state: true } })),
+        safeDiagnosticRead(() => testDb.applicationTaskEvent.findMany({ where: { taskId: scope.applicationTaskId,
+          type: { in: [...PARKED_SETTLED_EVENT_TYPES] } }, take: PARKED_SETTLED_SYNTHETIC_EVENT_LIMIT,
+          select: { id: true, type: true, actor: true, data: true } })),
+        safeDiagnosticRead(() => testDb.$queryRaw<Array<{ id: string; topic: string; aggregateId: string; idempotencyKey: string;
+          payload: unknown; publishedAt: Date | null; attemptCount: number; lastError: string | null }>>`
+          SELECT outbox."id", outbox."topic", outbox."aggregateId", outbox."idempotencyKey", outbox."payload",
+            outbox."publishedAt", outbox."attemptCount", outbox."lastError"
+          FROM "agent_outbox" AS outbox
+          JOIN "agent_sessions" AS session ON session."id" = outbox."aggregateId" AND session."userId" = ${scope.userId}
+          WHERE outbox."aggregateId" = ${scope.sessionId}
+            AND outbox."topic" = 'agent.reviewed-fill.settled-resume'
+            AND (outbox."payload"->>'fillTurnId' = ${scope.fillTurnId}
+              OR outbox."id" = ${`settled-fill-resume-outbox-${resumeDigest}`}
+              OR outbox."idempotencyKey" = ${`settled-fill-resume:${resumeDigest}`})
+          LIMIT 2`),
+      ])
+      return { dispatch: unavailable, applicationTask: unavailable, job: unavailable, approval: unavailable,
+        attempts, events, settledResume }
+    })
+    const statePromise = Promise.resolve().then(async () => {
+      const [turn, root, steps] = await Promise.all([
+        safeDiagnosticRead(() => testDb.agentTurn.findMany({ where: { id: scope.fillTurnId, userId: scope.userId,
+          sessionId: scope.sessionId, rootTaskId: scope.rootTaskId }, take: 2,
+          select: { id: true, userId: true, sessionId: true, rootTaskId: true, status: true,
+            leaseOwnerId: true, leaseStartedAt: true, leaseExpiresAt: true } })),
+        safeDiagnosticRead(() => testDb.$queryRaw<Array<Record<string, unknown>>>
+          `SELECT root."id", root."rootTaskId", root."sessionId", root."turnId", root."parentTaskId", root."role",
+            root."taskType", root."depth", root."status", root."leaseOwner", root."leaseExpiresAt",
+            session."userId" AS "ownerUserId"
+          FROM "sub_agent_tasks" AS root
+          JOIN "agent_sessions" AS session ON session."id" = root."sessionId" AND session."userId" = ${scope.userId}
+          WHERE root."id" = ${scope.rootTaskId} AND root."rootTaskId" = ${scope.rootTaskId}
+            AND root."sessionId" = ${scope.sessionId} AND root."turnId" = ${scope.fillTurnId}
+            AND root."parentTaskId" IS NULL AND root."role" = 'orchestrator'
+            AND root."taskType" = 'root' AND root."depth" = 0
+          LIMIT 2`),
+        safeDiagnosticRead(() => testDb.agentStep.findMany({ where: { sessionId: scope.sessionId, turnId: scope.fillTurnId,
+          OR: [{ taskId: scope.rootTaskId }, { taskId: null }] }, orderBy: [{ ordinal: "desc" }, { attempt: "desc" }], take: 2,
+          select: { sessionId: true, turnId: true, taskId: true, ordinal: true, attempt: true, status: true } })),
+      ])
+      return { turn, root, steps }
+    })
+    const [database, states] = await settleParkedSettledSyntheticReadbacks(databasePromise, statePromise)
+    return projectParkedSettledAckTimeoutDiagnostic(scope, {
+      database: database.available ? database : { available: false },
+      turn: states.available ? states.value.turn : { available: false },
+      root: states.available ? states.value.root : { available: false },
+      steps: states.available ? states.value.steps : { available: false },
+    })
+  } catch {
+    return projectParkedSettledAckTimeoutDiagnostic(scope, {
+      database: { available: false }, turn: { available: false }, root: { available: false }, steps: { available: false },
+    })
+  }
+}
+
+describe("Parked settled final acknowledgement timeout diagnostic", () => {
+  const scope: ParkedSettledSyntheticScope = { userId: "private-user", sessionId: "private-session", jobId: "private-job",
+    applicationTaskId: "private-application-task", fillTurnId: "private-fill-turn", workerTaskId: "private-worker-task",
+    approvalId: "private-approval", constraintHash: "private-constraint-hash", artifactHash: "private-artifact-hash",
+    rootTaskId: "private-root", dispatchId: "private-dispatch" }
+  const available = <T>(value: T): ParkedSettledSyntheticReadResult<T> => ({ available: true, value })
+
+  it("reports only absent, ambiguous, mismatched, exact pending or exact acknowledged receipt states", () => {
+    const pending = { id: "private-receipt", publishedAt: null, attemptCount: 0, lastError: null, payload: "private-payload" }
+    const acknowledged = { ...pending, publishedAt: new Date(), attemptCount: 1 }
+    expect(projectParkedSettledAckState("none", available([]))).toBe("absent")
+    expect(projectParkedSettledAckState("ambiguous", available([pending, pending]))).toBe("ambiguous")
+    expect(projectParkedSettledAckState("present_unverified", available([pending]))).toBe("mismatched")
+    expect(projectParkedSettledAckState("exact", available([pending]))).toBe("exact_pending")
+    expect(projectParkedSettledAckState("exact", available([acknowledged]))).toBe("exact_acknowledged")
+    expect(projectParkedSettledAckState("exact", available([{ ...pending, attemptCount: 7 }]))).toBe("mismatched")
+    expect(projectParkedSettledAckState("exact", { available: false })).toBe("unavailable")
+    expect(JSON.stringify(["absent", "ambiguous", "mismatched", "exact_pending", "exact_acknowledged", "unavailable"]))
+      .not.toContain("private")
+  })
+
+  it("keeps exact Turn, Root and latest Step statuses closed and hides identities", () => {
+    const turn = { id: scope.fillTurnId, userId: scope.userId, sessionId: scope.sessionId, rootTaskId: scope.rootTaskId,
+      status: "waiting_for_approval", leaseOwnerId: null, leaseStartedAt: null, leaseExpiresAt: null }
+    const root = { id: scope.rootTaskId, rootTaskId: scope.rootTaskId, sessionId: scope.sessionId, turnId: scope.fillTurnId,
+      parentTaskId: null, role: "orchestrator", taskType: "root", depth: 0, ownerUserId: scope.userId,
+      status: "waiting_for_user", leaseOwner: null, leaseExpiresAt: null }
+    const diagnostic = projectParkedSettledAckTimeoutDiagnostic(scope, {
+      database: { available: false }, turn: available([turn]), root: available([root]),
+      steps: available([
+        { sessionId: scope.sessionId, turnId: scope.fillTurnId, taskId: scope.rootTaskId, ordinal: 4, attempt: 1, status: "waiting_for_tool" },
+        { sessionId: scope.sessionId, turnId: scope.fillTurnId, taskId: null, ordinal: 3, attempt: 1, status: "completed" },
+      ]),
+    })
+    expect(diagnostic).toMatchObject({ settledResume: "unavailable",
+      turn: { state: "exact", status: "waiting_for_approval", lease: { owner: "absent", started: "absent", expires: "absent" } },
+      root: { state: "exact", status: "waiting_for_user", lease: { owner: "absent", expires: "absent" } },
+      latestStep: { state: "exact", status: "waiting_for_tool" } })
+    expect(JSON.stringify(diagnostic)).not.toContain("private-")
+
+    const privateStatus = projectParkedSettledAckTimeoutDiagnostic(scope, {
+      database: { available: false }, turn: available([{ ...turn, status: "private status", leaseOwnerId: "private-owner" }]),
+      root: available([{ ...root, ownerUserId: "foreign-owner", status: "private status" }]),
+      steps: available([{ sessionId: scope.sessionId, turnId: scope.fillTurnId, taskId: scope.rootTaskId,
+        ordinal: 1, attempt: 1, status: "private status" }]),
+    })
+    expect(privateStatus).toMatchObject({
+      turn: { state: "exact", status: "other", lease: { owner: "present" } },
+      root: { state: "mismatch", status: "mismatch", lease: { owner: "unavailable", expires: "unavailable" } },
+      latestStep: { state: "exact", status: "other" },
+    })
+    expect(JSON.stringify(privateStatus)).not.toContain("private status")
+    expect(JSON.stringify(privateStatus)).not.toContain("private-owner")
+    expect(JSON.stringify(privateStatus)).not.toContain("foreign-owner")
+  })
+})
 
 describe("Parked settled synthetic request diagnostic", () => {
   const scope: ParkedSettledSyntheticScope = { userId: "private-user", sessionId: "private-session", jobId: "private-job",
@@ -5968,11 +6199,30 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const { rootTaskId } = parked
     const { workerTaskId, constraintHash, approvedTurnRevision, decision } = approved
     const scope = { sessionId, turnId: fillTurnId }
-    const receiptRow = await pollReviewed("parked_settled_final_ack_timeout", async () => {
+    const readAcknowledgedReceipt = async () => {
       const rows = await testDb.agentOutbox.findMany({ where: { topic: "agent.reviewed-fill.settled-resume", aggregateId: sessionId }, take: 2 })
       if (rows.length > 1) throw new Error("parked_settled_duplicate_handoff")
       return rows[0]?.publishedAt ? rows[0] : null
-    })
+    }
+    const diagnosticScope: ParkedSettledSyntheticScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId,
+      workerTaskId, approvalId, constraintHash, artifactHash: fill.artifactHash, rootTaskId, dispatchId }
+    let receiptRow: NonNullable<Awaited<ReturnType<typeof readAcknowledgedReceipt>>>
+    try {
+      receiptRow = await pollReviewed("parked_settled_final_ack_timeout", readAcknowledgedReceipt)
+    } catch (error: unknown) {
+      if (error instanceof Error && error.message === "parked_settled_final_ack_timeout") {
+        try {
+          const diagnostic = await readParkedSettledFinalAckTimeoutDiagnostic(diagnosticScope)
+          console.error("PARKED_SETTLED_FINAL_ACK_DIAGNOSTIC " + JSON.stringify(diagnostic))
+        } catch {
+          const diagnostic = projectParkedSettledAckTimeoutDiagnostic(diagnosticScope, {
+            database: { available: false }, turn: { available: false }, root: { available: false }, steps: { available: false },
+          })
+          console.error("PARKED_SETTLED_FINAL_ACK_DIAGNOSTIC " + JSON.stringify(diagnostic))
+        }
+      }
+      throw error
+    }
     const { id, topic, aggregateId, idempotencyKey, payload } = receiptRow
     const receipt = jsonRecord(payload)
     const receiptKey = createHash("sha256").update(JSON.stringify([applicationTaskId, fillTurnId]), "utf8").digest("hex")
