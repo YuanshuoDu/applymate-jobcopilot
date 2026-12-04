@@ -30,6 +30,9 @@ import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, updateRootObjectiveHistoryPr
 import { bumpRootTaskHistoryEligibleSourceGeneration } from "./root-task-history-eligible-generation.js"
 import { readRootTaskHistoryEligibleCoverageCheckpoint } from "./root-task-history-eligible-coverage-checkpoint.js"
 import { runRootTaskHistoryEligibleCoverageStep } from "./root-task-history-eligible-coverage-step.js"
+import { runRootTaskHistoryEligibleVerifierStep } from "./root-task-history-eligible-verifier-step.js"
+import { issueRootTaskHistoryEligibleCoverageCertificate } from "./root-task-history-eligible-coverage-certificate.js"
+import { projectRootTaskHistory } from "./root-task-history.js"
 import { readRootTaskHistoryFence, type RootTaskHistoryFenceInput } from "./root-task-history-fence.js"
 import { readRootTaskHistoryCandidates } from "./root-task-history-source-store.js"
 import { parseTaskGraphSnapshot, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId } from "../subagents/task-graph-snapshot.js"
@@ -690,6 +693,85 @@ async function inLocatorHistoryTransaction<T>(userId: string,
     await client.query("ROLLBACK").catch(() => undefined)
     throw error
   } finally { client.release() }
+}
+
+/** Uses only the actual locator, C7, C8 and certificate writers for one owner. */
+async function certifyHistoryFixture(userId: string, historicalSessionId: string) {
+  const generation = await inLocatorHistoryTransaction(userId, async (client, lock) => {
+    const admitted = await bumpRootTaskHistoryEligibleSourceGeneration(client,
+      { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock)
+    const page = await backfillRootTerminalChronologyLocatorPage(client,
+      { userId, sessionId: historicalSessionId, limit: 32 }, lock)
+    expect(page.nextCursor).toBeNull()
+    expect(page.written + page.exact).toBe(1)
+    return admitted
+  })
+  expect(generation.status).toBe("exact")
+  let producerDone = false
+  for (let count = 0; count < 32 && !producerDone; count += 1) {
+    const result = await inLocatorHistoryTransaction(userId,
+      (client, lock) => runRootTaskHistoryEligibleCoverageStep(client, userId, lock))
+    expect(["advanced", "raw_scan_exhausted"]).toContain(result.status)
+    producerDone = result.status === "raw_scan_exhausted"
+  }
+  expect(producerDone).toBe(true)
+  let verifierDone = false
+  for (let count = 0; count < 32 && !verifierDone; count += 1) {
+    const result = await inLocatorHistoryTransaction(userId,
+      (client, lock) => runRootTaskHistoryEligibleVerifierStep(client, userId, lock))
+    expect(["advanced", "phase_advanced", "scans_exhausted"]).toContain(result.status)
+    verifierDone = result.status === "scans_exhausted"
+  }
+  expect(verifierDone).toBe(true)
+  const certificate = await inLocatorHistoryTransaction(userId, (client, lock) =>
+    issueRootTaskHistoryEligibleCoverageCertificate(client,
+      { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock))
+  expect(certificate.status).toBe("exact")
+}
+
+/** Busy historical row must leave the caller's transaction and timeout usable. */
+async function assertCertifiedHistoryBusyRecovery(fixture: Fixture, historical: { sessionId: string; turnId: string; rootTaskId: string }) {
+  const input: RootTaskHistoryFenceInput = { lease: fixture.lease, rootTaskId: fixture.rootTaskId,
+    rootAttemptCount: 1, stepId: fixture.stepId, now: new Date(), crossSessionRootTaskHistoryEnabled: true }
+  const store = createPgDirectRootTaskHistoryStore(pool!)
+  const read = () => inLocatorHistoryTransaction(fixture.userId, (client, lock) =>
+    withRootTaskHistorySessionAuthorization(client, workerInput(fixture), async (authorized, authorization, allowed) => {
+      expect(allowed).toBe(true)
+      const certified = await store.loadCertifiedWithClient(authorized,
+        { fenceInput: input, authorization, historyReadAllowed: allowed }, lock)
+      if (certified.status !== "exact") throw new Error("certified_history_packet_unavailable")
+      const legacy = await store.loadWithClient(authorized, input)
+      expect(certified.outcomes).toEqual(legacy)
+      expect(certified.packet).toEqual(projectRootTaskHistory(legacy, true))
+      expect(certified.packet).not.toBeNull()
+      expect(certified.outcomes).toHaveLength(1)
+      expect(certified.outcomes[0]).toMatchObject({ sourceTurnId: historical.turnId,
+        sourceRootTaskId: historical.rootTaskId, sourceSessionDiffers: true })
+      return certified
+    }))
+  const baseline = (await read()).workResult
+  const blocker = await pool!.connect()
+  try {
+    await blocker.query("BEGIN")
+    const held = await blocker.query(`SELECT "id" FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2 FOR UPDATE`,
+      [historical.sessionId, fixture.userId])
+    expect(held.rowCount).toBe(1)
+    await inLocatorHistoryTransaction(fixture.userId, (client, lock) =>
+      withRootTaskHistorySessionAuthorization(client, workerInput(fixture), async (authorized, authorization, allowed) => {
+        expect(allowed).toBe(true)
+        await authorized.query("SELECT set_config('statement_timeout',$1,true)", [String(BLOCKING_PROOF_TIMEOUT_MS)])
+        const before = await authorized.query<{ lock_timeout: string }>("SHOW lock_timeout")
+        const result = await store.loadCertifiedWithClient(authorized,
+          { fenceInput: input, authorization, historyReadAllowed: allowed }, lock)
+        expect(result).toEqual({ status: "unavailable" })
+        expect((await authorized.query<{ value: number }>("SELECT 1 AS value")).rows[0]?.value).toBe(1)
+        const after = await authorized.query<{ lock_timeout: string }>("SHOW lock_timeout")
+        expect(after.rows).toEqual(before.rows)
+      }))
+  } finally {
+    try { await blocker.query("ROLLBACK") } finally { blocker.release() }
+  }
+  expect((await read()).workResult).toEqual(baseline)
 }
 
 async function locatorSourceState(sessionId: string) {
@@ -1729,4 +1811,131 @@ describePg("root task history Session authorization PostgreSQL serialization", (
       await Promise.all([firstPool.end(), resumePool.end()])
     }
   })
+
+  it("reads a real certified historical packet and recovers after an exact source row is busy", async () => {
+    const userId = await createUser()
+    await setConsent(userId, true, 0)
+    const historicalSession = await createSession(userId), currentSession = await createSession(userId)
+    const goal = "Find software engineering roles in Dublin"
+    const jobId = `history-certified-job-${randomUUID()}`
+    await pool!.query(`INSERT INTO "Job" ("id","userId","company","role","location","status","url","description","source","updatedAt")
+      VALUES ($1,$2,'Fixture Labs','Software Engineer','Dublin','saved',$3,'Synthetic owned role','greenhouse',CURRENT_TIMESTAMP)`,
+    [jobId, userId, `https://jobs.example.invalid/${jobId}`])
+    // @ts-expect-error Worker Vitest supplies the Web alias for the genuine command service.
+    const { AgentCommandService } = await import("@/lib/agent/control-plane/commands/agent-command-service")
+    const { createCanonicalTurnRuntime } = await import("../canonical-turn-runtime.js")
+    const { runTurnJob } = await import("../turns/turn-queue.js")
+    const { createPgDurableWaitPort } = await import("../subagents/durable-wait-store.js")
+    const { reconcileDurableWaits } = await import("../subagents/durable-wait-resolver.js")
+    const { createProductionChildExecutor } = await import("../subagents/production-child-runtime.js")
+    const { runSubagentQueueJob } = await import("../../queue/subagent-pause-dispatch.js")
+    const { createCertifiedHistoryModelScript, startCertifiedHistoryCurrentTurn } = await import("./root-task-history-certified-read.fixture.js")
+    const started = await new AgentCommandService(prisma as never).start({ userId, sessionId: historicalSession,
+      clientMessageId: `history-certified-${randomUUID()}`, source: "user", content: [{ type: "text", text: goal }] })
+    expect(started.disposition).toBe("started")
+    const ownerId = `history-certified-worker-${randomUUID()}`
+    let release!: () => void
+    const script = createCertifiedHistoryModelScript({ goal, releaseAfterWait: new Promise(resolve => { release = resolve }) })
+    const authorizeUsage = async () => ({ outputReservationRequired: false, maxOutputTokens: null,
+      settle: async () => undefined, settleUnknown: async () => undefined })
+    const runtime = await createCanonicalTurnRuntime(pool!, { workerId: ownerId,
+      productionFlags: { taskGraphPlanningEnabled: true, childExecutionEnabled: true, coordinationEnabled: true,
+        consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false },
+      taskGraphCommandPort: createPgTaskGraphCommandPort(pool!), taskGraphTemplates: TASK_GRAPH_TEMPLATES,
+      authorizeUsage, modelRuntimeFactory: () => ({ adapter: script.adapter, registry: {} as never, candidates: [] }) })
+    let current: Awaited<ReturnType<typeof startCertifiedHistoryCurrentTurn>> | undefined
+    try {
+      const payload = { turnId: started.turnId, sessionId: historicalSession, ownerId }
+      const run = () => runTurnJob({ data: payload, attemptsMade: 0 }, { pool: pool!, execute: runtime.execute,
+        waitHandoff: input => createPgDurableWaitPort(pool!).suspendAndRelease(input) })
+      const waiting = await run()
+      expect(waiting.status).toBe("waiting_for_dependency")
+      if (!("waitId" in waiting) || !waiting.waitId) throw new Error("certified_history_wait_unavailable")
+      const bound = await pool!.query<{ rootTaskId: string; taskId: string }>(`SELECT root."id" AS "rootTaskId", child."id" AS "taskId"
+        FROM "agent_turns" turn JOIN "agent_sessions" session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+        JOIN "sub_agent_tasks" root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId" AND root."turnId"=turn."id"
+        JOIN "sub_agent_tasks" child ON child."parentTaskId"=root."id" AND child."rootTaskId"=root."id" AND child."turnId"=turn."id"
+        WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND child."role"='scout'`,
+      [started.turnId, historicalSession, userId])
+      expect(bound.rows).toHaveLength(1)
+      const { rootTaskId, taskId } = bound.rows[0]!
+      const wait = await pool!.query<{ targetTaskIds: unknown; status: string }>(`SELECT "targetTaskIds","status"
+        FROM "agent_wait_conditions" WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "turnId"=$4 AND "parentTaskId"=$5`,
+      [waiting.waitId, userId, historicalSession, started.turnId, rootTaskId])
+      expect(wait.rows).toEqual([{ targetTaskIds: [taskId], status: "waiting" }])
+      let childRound = 0
+      const executor = createProductionChildExecutor({ pool: pool!, authorizeUsage,
+        jobDiscoveryClient: { discover: async () => { throw new Error("fixture_external_discovery_forbidden") } },
+        modelRuntimeFactory: () => ({ ...script.adapter, async *stream() {
+          childRound += 1
+          if (childRound === 1) {
+            yield { type: "tool_call_completed" as const, callId: "certified-history-search", name: "jobs.search",
+              arguments: { target: "Software Engineer", location: "Dublin", limit: 10 } }
+            yield { type: "completed" as const, finishReason: "tool_calls" as const }
+            return
+          }
+          if (childRound !== 2) throw new Error("certified_history_unexpected_child_request")
+          const evidenceId = `read:job:${jobId}`
+          yield { type: "text_delta" as const, text: JSON.stringify({ schemaVersion: "agent-harness.v2.subagent.result",
+            role: "scout", status: "completed", candidates: [{ jobId, source: "greenhouse", url: null, evidenceIds: [evidenceId] }],
+            evidence: [{ id: evidenceId, kind: "job", ref: jobId, source: "greenhouse" }], summary: "One synthetic owned role" }) }
+          yield { type: "completed" as const, finishReason: "stop" as const }
+        } }) })
+      const child = await runSubagentQueueJob(pool!, runtime.manager, executor,
+        { taskId, sessionId: historicalSession, rootTaskId, ownerId: `history-child-${randomUUID()}` })
+      expect(child.status).toBe("completed")
+      const verified = await pool!.query<{ result: unknown }>(`SELECT "result" FROM "sub_agent_tasks" WHERE "id"=$1 AND "sessionId"=$2
+        AND "turnId"=$3 AND "rootTaskId"=$4 AND "status"='completed'`, [taskId, historicalSession, started.turnId, rootTaskId])
+      expect(verified.rows).toHaveLength(1)
+      expect(verified.rows[0]?.result).toMatchObject({ taskGraphVerificationReport: { status: "passed",
+        criteria: expect.arrayContaining([expect.objectContaining({ criterionId: "candidate-count", status: "passed" })]) } })
+      const toolEvidence = await pool!.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_items" AS result
+        JOIN "agent_items" AS call_item ON call_item."sessionId"=result."sessionId" AND call_item."turnId"=result."turnId"
+          AND call_item."taskId"=result."taskId" AND call_item."stepId"=result."stepId"
+          AND call_item."content"->>'toolCallId'=result."content"->>'toolCallId'
+        JOIN "agent_steps" step ON step."id"=result."stepId" AND step."sessionId"=result."sessionId"
+          AND step."turnId"=result."turnId" AND step."taskId"=result."taskId"
+        JOIN "sub_agent_tasks" task ON task."id"=result."taskId" AND task."sessionId"=result."sessionId"
+          AND task."turnId"=result."turnId" AND step."attempt"=task."attemptCount"
+        WHERE result."sessionId"=$1 AND result."turnId"=$2 AND result."taskId"=$3 AND result."type"='tool_result'
+          AND result."status"='completed' AND result."content"->>'errorCode' IS NULL
+          AND call_item."type"='tool_call' AND call_item."status"='completed' AND call_item."content"->>'toolName'='jobs.search'
+          AND call_item."content"->>'status'='completed'
+          AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE
+            WHEN jsonb_typeof(result."content"->'output'->'jobs')='array' THEN result."content"->'output'->'jobs'
+            ELSE '[]'::jsonb END) AS job WHERE job->>'id'=$4)`, [historicalSession, started.turnId, taskId, jobId])
+      expect(toolEvidence.rows[0]?.count).toBe(1)
+      const resolved = await reconcileDurableWaits(pool!, { ownerId: `history-wait-${randomUUID()}` })
+      expect(resolved.woken).toBeGreaterThan(0)
+      const resumed = await pool!.query<{ status: string; matchedTaskIds: unknown; turnStatus: string; leaseOwnerId: string | null }>(
+        `SELECT wait."status",wait."matchedTaskIds",turn."status" AS "turnStatus",turn."leaseOwnerId"
+         FROM "agent_wait_conditions" wait JOIN "agent_turns" turn
+           ON turn."id"=wait."turnId" AND turn."sessionId"=wait."sessionId" AND turn."userId"=wait."userId"
+         WHERE wait."id"=$1 AND wait."userId"=$2 AND wait."sessionId"=$3 AND wait."turnId"=$4 AND wait."parentTaskId"=$5`,
+      [waiting.waitId, userId, historicalSession, started.turnId, rootTaskId])
+      expect(resumed.rows).toEqual([{ status: "ready", matchedTaskIds: [taskId], turnStatus: "queued", leaseOwnerId: null }])
+      release()
+      const terminal = await run()
+      expect(terminal.status).toBe("completed")
+      const consumed = await pool!.query(`SELECT "id" FROM "agent_wait_conditions" WHERE "id"=$1 AND "userId"=$2
+        AND "sessionId"=$3 AND "turnId"=$4 AND "parentTaskId"=$5 AND "status"='ready' AND "consumedAt" IS NOT NULL`,
+      [waiting.waitId, userId, historicalSession, started.turnId, rootTaskId])
+      expect(consumed.rowCount).toBe(1)
+      const persisted = await pool!.query(`SELECT event."id" FROM "agent_turns" turn JOIN "sub_agent_tasks" root
+        ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId" AND root."turnId"=turn."id" AND root."status"='completed'
+        JOIN "agent_events" event ON event."sessionId"=turn."sessionId" AND event."turnId"=turn."id"
+          AND event."taskId"=root."id" AND event."type"='turn.completed'
+        WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$4 AND turn."status"='completed'`,
+      [started.turnId, historicalSession, userId, rootTaskId])
+      expect(persisted.rows).toHaveLength(1)
+      current = await startCertifiedHistoryCurrentTurn({ pool: pool!, prisma, userId, sessionId: currentSession, goal })
+      await certifyHistoryFixture(userId, historicalSession)
+      await assertCertifiedHistoryBusyRecovery({ userId, sessionId: currentSession, turnId: current.lease.turnId,
+        rootTaskId: current.rootTaskId, stepId: current.stepId, lease: current.lease },
+      { sessionId: historicalSession, turnId: started.turnId, rootTaskId })
+    } finally {
+      release()
+      try { await current?.close() } finally { await runtime.close() }
+    }
+  }, 90_000)
 })
