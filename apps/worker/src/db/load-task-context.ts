@@ -138,7 +138,8 @@ async function loadReviewedSubmitContext(pool: Pool, scope: ApplicationSubmitIde
     if (selection.kind !== "selected") return null;
     const approval = await createPgApprovalStore(pool, { userId })
       .inspectSubmissionInTransaction(transactionClient, scope.approvalId, scope);
-    if (!approval || approval.status !== "consumed" || !approval.consumedAt) return null;
+    // The browser claim consumes this receipt later; context loading only reads the approved state.
+    if (!approval || approval.status !== "approved" || approval.consumedAt !== null) return null;
     const material = await readReviewedApplicationSubmitMaterial({
       client: transactionClient, identity: scope, sourceTurnId: selection.sourceTurnId,
       approval: { ...approval.scope, payload: approval.payload }, currentSource: true, includeResumeSource: true,

@@ -173,16 +173,17 @@ const reviewedUser = {
   personaFields: [{ key: "coverLetter", value: "Legacy learned wording" }, { key: "notice", value: "Two weeks" }],
 };
 const reviewedTask = { confirmedAnswers: { eligibility: "Confirmed", "": "ignored", blank: " ", invented: true } };
-const consumedApproval = {
-  id: "approval", status: "consumed", consumedAt: new Date("2026-01-03T00:00:00.000Z"), payload: { opaque: true },
+const freshApproval = {
+  id: "approval", status: "approved", consumedAt: null, payload: { opaque: true },
   scope: { resourceHash: "a".repeat(64), materialHash: "b".repeat(64), answersHash: "c".repeat(64) },
 };
-type ApprovalFixture = Omit<typeof consumedApproval, "consumedAt" | "payload"> & { consumedAt: Date | null; payload: unknown };
+type ApprovalFixture = Omit<typeof freshApproval, "consumedAt" | "payload"> & { consumedAt: Date | null; payload: unknown };
 
 function reviewedPool(options: {
   users?: readonly Record<string, unknown>[]; tasks?: readonly Record<string, unknown>[];
   resumeSource?: ReviewedSnapshot | null;
-  fence?: "current" | "superseded"; approval?: ApprovalFixture | null; selection?: { kind: string; sourceTurnId?: string };
+  fence?: "current" | "superseded"; approval?: ApprovalFixture | null; inspectionError?: Error;
+  selection?: { kind: string; sourceTurnId?: string };
 } = {}) {
   const query = vi.fn(async (sql: string, values?: unknown[]) => {
     if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config")) return { rows: [] };
@@ -197,7 +198,9 @@ function reviewedPool(options: {
   vi.mocked(readReviewedApplicationSubmitSelection).mockResolvedValue(
     (options.selection ?? { kind: "selected", sourceTurnId: "source-turn" }) as never,
   );
-  const inspect = vi.fn().mockResolvedValue(options.approval === undefined ? consumedApproval : options.approval);
+  const inspect = vi.fn().mockImplementation(() => options.inspectionError
+    ? Promise.reject(options.inspectionError)
+    : Promise.resolve(options.approval === undefined ? freshApproval : options.approval));
   vi.mocked(createPgApprovalStore).mockReturnValue({ inspectSubmissionInTransaction: inspect } as never);
   vi.mocked(readReviewedApplicationSubmitMaterial).mockResolvedValue(options.resumeSource === null
     ? { artifactHash: "a".repeat(64), reviewedCoverLetter: "Approved private letter." }
@@ -214,7 +217,7 @@ describe("reviewed submit task context", () => {
     vi.mocked(generateResumePdf).mockResolvedValue("/tmp/bound-resume.pdf");
   });
 
-  it("generates the PDF from the exact digest-bound source snapshot after ordered fences", async () => {
+  it("generates the PDF from the exact digest-bound source snapshot for an approved unconsumed receipt", async () => {
     const db = reviewedPool();
     const context = await loadTaskContext(db.client, "owner", "job", "https://example.invalid/stale", "task", reviewed);
     expect(db.query).toHaveBeenCalledWith("SELECT set_config($1, $2, true)", ["app.user_id", "owner"]);
@@ -224,7 +227,7 @@ describe("reviewed submit task context", () => {
     expect(db.inspect).toHaveBeenCalledExactlyOnceWith(expect.anything(), "approval", reviewed);
     expect(readReviewedApplicationSubmitMaterial).toHaveBeenCalledExactlyOnceWith({
       client: expect.anything(), identity: reviewed, sourceTurnId: "source-turn",
-      approval: { ...consumedApproval.scope, payload: consumedApproval.payload }, currentSource: true, includeResumeSource: true,
+      approval: { ...freshApproval.scope, payload: freshApproval.payload }, currentSource: true, includeResumeSource: true,
     });
     expect(vi.mocked(acquireSourceMaterialFence).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(lockApplicationSubmitFence).mock.invocationCallOrder[0]!);
     expect(vi.mocked(lockApplicationSubmitFence).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(readReviewedApplicationSubmitSelection).mock.invocationCallOrder[0]!);
@@ -259,13 +262,16 @@ describe("reviewed submit task context", () => {
   });
 
   it.each([
-    ["missing approval", null],
-    ["unconsumed approval", { ...consumedApproval, status: "approved" }],
-    ["approval without consumed time", { ...consumedApproval, consumedAt: null }],
-  ] as const)("requires consumed approval evidence before preparing Resume bytes: %s", async (_label, approval) => {
-    const db = reviewedPool({ approval });
-    await expect(loadTaskContext(db.client, "owner", "job", "", "task", reviewed))
-      .rejects.toThrow("Reviewed application context is unavailable");
+    ["malformed receipt", { approval: null }],
+    ["rejected receipt", { approval: { ...freshApproval, status: "rejected" } }],
+    ["already consumed receipt", { approval: { ...freshApproval, status: "consumed", consumedAt: new Date("2026-01-03T00:00:00.000Z") } }],
+    ["integrity failure", { inspectionError: new Error("approval_integrity_error") }],
+    ["expired receipt", { inspectionError: new Error("approval_expired") }],
+  ] as const)("fails closed on %s before preparing Resume bytes", async (_label, options) => {
+    const db = reviewedPool(options);
+    const result = loadTaskContext(db.client, "owner", "job", "", "task", reviewed);
+    if ("inspectionError" in options && options.inspectionError) await expect(result).rejects.toThrow(options.inspectionError.message);
+    else await expect(result).rejects.toThrow("Reviewed application context is unavailable");
     expect(readReviewedApplicationSubmitMaterial).not.toHaveBeenCalled();
     expect(generateResumePdf).not.toHaveBeenCalled();
   });
