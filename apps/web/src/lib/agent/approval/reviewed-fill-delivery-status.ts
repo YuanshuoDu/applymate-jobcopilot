@@ -20,7 +20,7 @@ export async function readReviewedFillDeliveryStatuses(
   if (!userId || !sessionId || userId.trim() !== userId || sessionId.trim() !== sessionId || userId.length > 256 || sessionId.length > 256) return empty
   try {
     // Match the Session card's visible window before looking at older receipts.
-    const taskHints = await db.applicationTask.findMany({ where: { userId, sessionId }, orderBy: { updatedAt: "desc" }, take: 20,
+    const taskHints = await db.applicationTask.findMany({ where: { userId, sessionId }, orderBy: [{ updatedAt: "desc" }, { id: "desc" }], take: 20,
       select: { id: true, userId: true, sessionId: true, jobId: true, status: true, checkpoint: true,
         fillTurnId: true, fillTurnSessionId: true, fillTurnUserId: true, workerTaskId: true, startedAt: true, completedAt: true } })
     if (taskHints.length > 20) return empty
