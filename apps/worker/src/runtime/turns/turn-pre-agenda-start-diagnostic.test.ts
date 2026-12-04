@@ -39,6 +39,8 @@ describe("closed pre-agenda start diagnostics", () => {
     expect(sql).toContain('IS NOT TRUE) AS "post_boundary_event"')
     expect(sql).toContain('later."id"=$21')
     expect(sql).toContain('agenda."sequence">later."sequence"')
+    expect(sql).toContain('(other."taskId" IS NULL OR other."taskId"=$4)')
+    expect(sql).toContain('(other."ordinal">=$13 OR ($15::text IS NOT NULL AND other."status"=\'streaming\'))')
   })
 
   it("returns only fixed categories for start, Step, and event rejection branches", async () => {
@@ -47,12 +49,30 @@ describe("closed pre-agenda start diagnostics", () => {
       direct_effect: true, causal_effect: true, post_boundary_event: true, post_boundary_session_authorization: true }
     const result = await diagnosePreAgendaStartFailure({ client: client(row).client, owner, latest, closed: 0n, committedAgendaId: "agenda" })
     expect(result).toEqual([
-      "step_start_diag_step_state", "step_start_diag_step_item", "step_start_diag_step_wait", "step_start_diag_sibling_step",
+      "step_start_diag_step_state", "step_start_diag_step_item", "step_start_diag_step_wait", "step_start_diag_sibling_step", "step_start_diag_sibling_single",
       "step_start_diag_start_identity", "step_start_diag_start_payload", "step_start_diag_start_profile",
       "step_start_diag_direct_effect", "step_start_diag_causal_effect", "step_start_diag_post_boundary_event",
       "step_start_diag_post_boundary_session_authorization_present",
     ])
     expect(result.every(value => typeof value === "string" && value.startsWith("step_start_diag_"))).toBe(true)
+  })
+
+  it("classifies a single owned older streaming sibling without exposing its identity", async () => {
+    const row = { ...healthy, sibling_step: true, sibling_multiple: false, sibling_root: true,
+      sibling_before_prior: true, sibling_first_attempt: true, sibling_streaming: true, private_id: "do-not-expose" }
+    const result = await diagnosePreAgendaStartFailure({ client: client(row).client, owner, latest, closed: 0n })
+    expect(result).toEqual(["step_start_diag_sibling_step", "step_start_diag_sibling_single", "step_start_diag_sibling_root",
+      "step_start_diag_sibling_before_prior", "step_start_diag_sibling_first_attempt", "step_start_diag_sibling_streaming"])
+    expect(JSON.stringify(result)).not.toContain("do-not-expose")
+  })
+
+  it("reports multiple or unscoped and higher-attempt sibling evidence without changing admission", async () => {
+    const row = { ...healthy, sibling_step: true, sibling_multiple: true, sibling_unscoped: true,
+      sibling_at_prior: true, sibling_other_attempt: true, sibling_nonstreaming: true }
+    await expect(diagnosePreAgendaStartFailure({ client: client(row).client, owner, latest, closed: 0n })).resolves.toEqual([
+      "step_start_diag_sibling_step", "step_start_diag_sibling_multiple", "step_start_diag_sibling_unscoped",
+      "step_start_diag_sibling_at_prior", "step_start_diag_sibling_other_attempt", "step_start_diag_sibling_nonstreaming",
+    ])
   })
 
   it.each([

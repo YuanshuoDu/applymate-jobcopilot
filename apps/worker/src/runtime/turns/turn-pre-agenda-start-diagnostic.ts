@@ -12,6 +12,9 @@ export const PRE_AGENDA_START_DIAGNOSTICS = [
   "step_start_diag_post_boundary_event", "step_start_diag_post_boundary_session_authorization_present",
   "step_start_diag_unclassified", "step_start_diag_unavailable",
   "step_start_diag_agenda_linkage", "step_start_diag_agenda_order",
+  "step_start_diag_sibling_single", "step_start_diag_sibling_multiple", "step_start_diag_sibling_root", "step_start_diag_sibling_unscoped",
+  "step_start_diag_sibling_before_prior", "step_start_diag_sibling_at_prior", "step_start_diag_sibling_after_prior",
+  "step_start_diag_sibling_first_attempt", "step_start_diag_sibling_other_attempt", "step_start_diag_sibling_streaming", "step_start_diag_sibling_nonstreaming",
 ] as const
 export type PreAgendaStartDiagnostic = typeof PRE_AGENDA_START_DIAGNOSTICS[number]
 type QueryClient = Pick<pg.PoolClient, "query">
@@ -30,7 +33,12 @@ const SQL = `WITH current_step AS (
     AND (event."correlationId"=$7 OR event."idempotencyKey"=$12)
 ), starts AS (
   SELECT event.* FROM linked_events AS event WHERE event."type"='step.started'
-), one_start AS (SELECT * FROM starts ORDER BY "sequence", "id" LIMIT 1)
+), one_start AS (SELECT * FROM starts ORDER BY "sequence", "id" LIMIT 1), sibling_steps AS (
+  SELECT other."taskId", other."ordinal", other."attempt", other."status" FROM "agent_steps" AS other
+  WHERE other."sessionId"=$1 AND other."turnId"=$2 AND (other."taskId" IS NULL OR other."taskId"=$4)
+    AND other."id"<>$7 AND other."id" IS DISTINCT FROM $14::text
+    AND (other."ordinal">=$13 OR ($15::text IS NOT NULL AND other."status"='streaming'))
+)
 SELECT
   EXISTS (SELECT 1 FROM "agent_turns" AS turn
     JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
@@ -53,9 +61,17 @@ SELECT
     AND step."inputTokens"=0 AND step."outputTokens"=0 AND step."estimatedCostUsd"=0) AS "step_valid",
   EXISTS (SELECT 1 FROM "agent_items" AS item WHERE item."sessionId"=$1 AND item."turnId"=$2 AND item."stepId"=$7) AS "step_item",
   EXISTS (SELECT 1 FROM "agent_wait_conditions" AS wait WHERE wait."sessionId"=$1 AND wait."turnId"=$2 AND wait."stepId"=$7) AS "step_wait",
-  EXISTS (SELECT 1 FROM "agent_steps" AS other WHERE other."sessionId"=$1 AND other."turnId"=$2
-    AND (other."taskId" IS NULL OR other."taskId"=$4) AND other."id"<>$7 AND other."id" IS DISTINCT FROM $14::text
-    AND (other."ordinal">=$13 OR ($15::text IS NOT NULL AND other."status"='streaming'))) AS "sibling_step",
+  EXISTS (SELECT 1 FROM sibling_steps) AS "sibling_step",
+  (SELECT count(*)>1 FROM sibling_steps) AS "sibling_multiple",
+  EXISTS (SELECT 1 FROM sibling_steps WHERE "taskId"=$4) AS "sibling_root",
+  EXISTS (SELECT 1 FROM sibling_steps WHERE "taskId" IS NULL) AS "sibling_unscoped",
+  EXISTS (SELECT 1 FROM sibling_steps WHERE "ordinal"<$13) AS "sibling_before_prior",
+  EXISTS (SELECT 1 FROM sibling_steps WHERE "ordinal"=$13) AS "sibling_at_prior",
+  EXISTS (SELECT 1 FROM sibling_steps WHERE "ordinal">$13) AS "sibling_after_prior",
+  EXISTS (SELECT 1 FROM sibling_steps WHERE "attempt"=1) AS "sibling_first_attempt",
+  EXISTS (SELECT 1 FROM sibling_steps WHERE "attempt"<>1) AS "sibling_other_attempt",
+  EXISTS (SELECT 1 FROM sibling_steps WHERE "status"='streaming') AS "sibling_streaming",
+  EXISTS (SELECT 1 FROM sibling_steps WHERE "status"<>'streaming') AS "sibling_nonstreaming",
   EXISTS (SELECT 1 FROM starts) AS "start_present",
   EXISTS (SELECT 1 FROM linked_events) AND NOT EXISTS (SELECT 1 FROM starts) AS "start_wrong_type",
   (SELECT count(*)>1 FROM starts) AS "start_ambiguous",
@@ -151,7 +167,11 @@ function classify(row: DiagnosticRow): PreAgendaStartDiagnostic[] {
   else if (!yes(row, "step_valid")) codes.push("step_start_diag_step_state")
   if (yes(row, "step_item")) codes.push("step_start_diag_step_item")
   if (yes(row, "step_wait")) codes.push("step_start_diag_step_wait")
-  if (yes(row, "sibling_step")) codes.push("step_start_diag_sibling_step")
+  if (yes(row, "sibling_step")) {
+    codes.push("step_start_diag_sibling_step", yes(row, "sibling_multiple") ? "step_start_diag_sibling_multiple" : "step_start_diag_sibling_single")
+    const details = ["root", "unscoped", "before_prior", "at_prior", "after_prior", "first_attempt", "other_attempt", "streaming", "nonstreaming"] as const
+    for (const detail of details) if (yes(row, `sibling_${detail}`)) codes.push(`step_start_diag_sibling_${detail}`)
+  }
   if (!yes(row, "start_present")) codes.push(yes(row, "start_wrong_type") ? "step_start_diag_start_wrong_type" : "step_start_diag_start_absent")
   else if (yes(row, "start_ambiguous")) codes.push("step_start_diag_start_ambiguous")
   else {
