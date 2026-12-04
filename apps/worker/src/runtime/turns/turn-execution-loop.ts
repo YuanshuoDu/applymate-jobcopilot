@@ -149,10 +149,10 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         }
         const previousGoalRevision = committed ? committed.previousGoalRevision : priorAgendaReceipt?.goalRevision
         const scope = { sessionId: options.identity.sessionId, turnId: options.identity.turnId, taskId: options.identity.taskId, stepId: step.id }
-        const computed = buildCognitiveAgendaStepReceipt({ scope, rootTaskId: options.identity.rootTaskId,
+        const receiptInput = { scope, rootTaskId: options.identity.rootTaskId,
           context: agendaContext, agenda: buildCognitiveActionAgenda(agendaContext, { freshSteering }), previousReceipt: priorAgendaReceipt,
-          objectiveProgressGoalRevision: (options.contextBuilder as ObjectiveProgressContextBuilder).objectiveProgressGoalRevision, inputThroughSequence, consumedInputIds })
-        const receipt = committed && computed ? committedAgendaReceipt(committed, computed, scope) : computed
+          objectiveProgressGoalRevision: (options.contextBuilder as ObjectiveProgressContextBuilder).objectiveProgressGoalRevision, inputThroughSequence, consumedInputIds }
+        const receipt = committed ? committedAgendaReceipt(committed, receiptInput) : buildCognitiveAgendaStepReceipt(receiptInput)
         const receiptKey = cognitiveAgendaReceiptIdempotencyKey(step.id)
         if (committed && !receipt) throw new TurnEngineError("persistence_conflict", "Committed agenda no longer matches the current goal or plan")
         if (!receipt || !receiptKey) throw new TurnEngineError("invalid_output", "Cognitive agenda receipt could not be built")
