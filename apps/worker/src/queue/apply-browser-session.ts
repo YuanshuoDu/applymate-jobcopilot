@@ -10,7 +10,7 @@ import type { ApplyTask } from "../harness/agent-harness.js";
 import type { Page } from "playwright-core";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { SUBMISSION_START_OBSERVATION_TIMEOUT_MS } from "./apply-job-finalization.js";
-import { createApplicationSubmissionRouteHandler } from "./application-submission-route-gate.js";
+import { createApplicationSubmissionRouteHandler, type ApplicationSubmissionRequestProtection } from "./application-submission-route-gate.js";
 import { runApplyBrowserStrategy, runApplySubmitStrategy } from "./apply-browser-strategy.js";
 import { persistApplyJobOutcome } from "./apply-job-outcomes.js";
 
@@ -60,6 +60,65 @@ export async function runApplyBrowserSession(context: ApplyJobRunContext): Promi
         return false;
       }
     };
+    const authorizeAndArmSubmission = async (
+      intent?: SubmissionRequestIntent,
+      protection: ApplicationSubmissionRequestProtection = { kind: "ordinary" },
+    ): Promise<boolean> => {
+      if (state.queueCatchStarted || state.stopController.signal.aborted || state.turnStopped || state.submissionFenceUnavailable
+        || !isValidSubmissionIntent(intent)) return false;
+      const requestIntent = intent;
+      if (!await challengeAllowsAction()) return false;
+      if (await context.isQueuePaused()) return false;
+      if (!await applicationTaskStillActive(
+        getPool(), applicationTaskId, userId, jobId, "submit", context.submissionIdentity ?? undefined,
+      )) {
+        if (state.approvedTurnScope) {
+          try {
+            if (await isApplicationSubmissionStopped(getPool(), state.approvedTurnScope)) await context.lifecycle!.interruptStoppedTurn();
+            else state.submissionTaskInactive = true;
+          } catch { state.submissionFenceUnavailable = true; }
+        }
+        return false;
+      }
+      if (!isAllowedAtsDestination(page.url(), state.flow, taskContext.applyUrl)
+        || !(await evaluateUnattendedApplyControl(getPool(), taskContext.applyUrl, userId)).allowed) return false;
+      if (state.queueCatchStarted || state.stopController.signal.aborted || state.turnStopped || state.submissionFenceUnavailable) return false;
+      if (!state.approvedTurnScope) return true;
+      if (state.armedSubmissionIntent || state.submissionCandidateSeen || state.submissionRequestStarted) return false;
+      try {
+        if (await page.evaluate(() => Boolean(navigator.serviceWorker?.controller))) {
+          state.submissionFenceUnavailable = true;
+          return false;
+        }
+        const submissionContext = page.context();
+        const submissionFrame = page.mainFrame();
+        const pagesPresentWhenArmed = new Set(submissionContext.pages());
+        const routeMatcher = (): boolean => true;
+        const routeHandler = createApplicationSubmissionRouteHandler(
+          context, page, requestIntent, submissionFrame, pagesPresentWhenArmed, protection,
+        );
+        await submissionContext.route(routeMatcher, routeHandler);
+        state.submissionRouteState.cleanup = async () => { await submissionContext.unroute(routeMatcher, routeHandler); };
+        state.armedSubmissionIntent = requestIntent;
+        state.submissionFenceTimer = setTimeout(() => {
+          if (!state.armedSubmissionIntent || state.submissionCandidateSeen || state.submissionRequestStarted) return;
+          state.submissionFenceUnavailable = true;
+          if (!state.stopController.signal.aborted) state.stopController.abort(new Error("The approved submission request did not start after the final approval gate."));
+          void context.lifecycle!.closeActivePage();
+        }, SUBMISSION_START_OBSERVATION_TIMEOUT_MS);
+        state.submissionFenceTimer.unref?.();
+        if (state.stopController.signal.aborted || state.turnStopped) {
+          state.armedSubmissionIntent = null;
+          await context.lifecycle!.closeActivePage();
+          return false;
+        }
+        return true;
+      } catch (error: unknown) {
+        state.submissionFenceUnavailable = true;
+        console.warn("[apply-worker] Could not arm exact submission request gate:", error instanceof Error ? error.message : String(error));
+        return false;
+      }
+    };
     const applyTask: ApplyTask = {
       jobId,
       applyUrl: taskContext.applyUrl,
@@ -73,77 +132,19 @@ export async function runApplyBrowserSession(context: ApplyJobRunContext): Promi
       allowSubmit: operation === "submit",
       confirmedAnswers: taskContext.confirmedAnswers,
       ...(operation === "submit" ? {
-        beforeSubmit: async (intent?: SubmissionRequestIntent): Promise<boolean> => {
-          if (state.queueCatchStarted || state.stopController.signal.aborted || state.turnStopped || state.submissionFenceUnavailable) return false;
-          if (!isValidSubmissionIntent(intent)) return false;
-          const requestIntent = intent;
-          if (!await challengeAllowsAction()) return false;
-          if (await context.isQueuePaused()) return false;
-          if (!await applicationTaskStillActive(
-            getPool(),
-            applicationTaskId, userId, jobId, "submit", context.submissionIdentity ?? undefined,
-          )) {
-            if (state.approvedTurnScope) {
-              try {
-                if (await isApplicationSubmissionStopped(
-                  getPool(), state.approvedTurnScope,
-                )) await context.lifecycle!.interruptStoppedTurn();
-                else state.submissionTaskInactive = true;
-              } catch {
-                state.submissionFenceUnavailable = true;
-              }
-            }
-            return false;
-          }
-          if (!isAllowedAtsDestination(page.url(), state.flow, taskContext.applyUrl)) return false;
-          if (!(await evaluateUnattendedApplyControl(
-            getPool(), taskContext.applyUrl, userId,
-          )).allowed) return false;
-          if (state.queueCatchStarted || state.stopController.signal.aborted || state.turnStopped || state.submissionFenceUnavailable) return false;
-          if (!state.approvedTurnScope) return true;
-          if (state.armedSubmissionIntent || state.submissionCandidateSeen || state.submissionRequestStarted) return false;
-          try {
-            const serviceWorkerControlsPage = await page.evaluate(() => Boolean(navigator.serviceWorker?.controller));
-            if (serviceWorkerControlsPage) {
-              state.submissionFenceUnavailable = true;
-              return false;
-            }
-            const submissionContext = page.context();
-            const submissionFrame = page.mainFrame();
-            const pagesPresentWhenArmed = new Set(submissionContext.pages());
-            const routeMatcher = (): boolean => true;
-            const routeHandler = createApplicationSubmissionRouteHandler(
-              context, page, requestIntent, submissionFrame, pagesPresentWhenArmed,
-            );
-            await submissionContext.route(routeMatcher, routeHandler);
-            state.submissionRouteState.cleanup = async () => { await submissionContext.unroute(routeMatcher, routeHandler); };
-            state.armedSubmissionIntent = requestIntent;
-            state.submissionFenceTimer = setTimeout(() => {
-              if (!state.armedSubmissionIntent || state.submissionCandidateSeen || state.submissionRequestStarted) return;
-              state.submissionFenceUnavailable = true;
-              if (!state.stopController.signal.aborted) {
-                state.stopController.abort(new Error("The approved submission request did not start after the final approval gate."));
-              }
-              void context.lifecycle!.closeActivePage();
-            }, SUBMISSION_START_OBSERVATION_TIMEOUT_MS);
-            state.submissionFenceTimer.unref?.();
-            if (state.stopController.signal.aborted || state.turnStopped) {
-              state.armedSubmissionIntent = null;
-              await context.lifecycle!.closeActivePage();
-              return false;
-            }
-            return true;
-          } catch (error: unknown) {
-            state.submissionFenceUnavailable = true;
-            console.warn("[apply-worker] Could not arm exact submission request gate:", error instanceof Error ? error.message : String(error));
-            return false;
-          }
-        },
+        beforeSubmit: intent => authorizeAndArmSubmission(intent),
       } : {}),
     };
     const runBrowserFlow = (typedSubmitGuard?: (intent?: SubmissionRequestIntent) => Promise<boolean>) =>
       runApplyBrowserStrategy(context, page, applyTask, challengeAllowsAction, typedSubmitGuard);
-    const harnessResult = await runApplySubmitStrategy(context, page, runBrowserFlow);
+    const runReviewedBrowserFlow = (letter: string, beforeSubmit: (intent?: SubmissionRequestIntent) => Promise<boolean>) =>
+      runApplyBrowserStrategy(context, page, applyTask, challengeAllowsAction, beforeSubmit, {
+        content: letter,
+        onBeforeSubmit: formIntent => authorizeAndArmSubmission(formIntent.destination, {
+          kind: "reviewed-required", formIntent, approvedLetter: letter,
+        }),
+      });
+    const harnessResult = await runApplySubmitStrategy(context, page, runBrowserFlow, runReviewedBrowserFlow);
     if (state.queueCatchStarted || state.submissionSuperseded) return;
     await persistApplyJobOutcome(context, page, harnessResult);
   });
