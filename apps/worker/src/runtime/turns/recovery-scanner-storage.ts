@@ -31,8 +31,8 @@ export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: num
        )
        UPDATE "agent_turns" AS turn
        SET "status" = 'queued', "leaseOwnerId" = NULL, "leaseExpiresAt" = NULL,
-           "leaseStartedAt" = NULL, "leaseVersion" = "leaseVersion" + 1,
-           "revision" = "revision" + 1, "completedAt" = NULL, "updatedAt" = $1
+           "leaseStartedAt" = NULL, "leaseVersion" = turn."leaseVersion" + 1,
+           "revision" = turn."revision" + 1, "completedAt" = NULL, "updatedAt" = $1
        FROM stale
        WHERE turn."id" = stale."id"
          AND (turn."source" <> 'automation' OR turn."executionMode" = 'canonical_task_graph')

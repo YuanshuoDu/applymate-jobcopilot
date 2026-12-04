@@ -142,6 +142,8 @@ describe("recovery scanner persistence helpers", () => {
     ])
     const stale = fake.calls.find(([sql]) => sql.includes("WITH stale"))?.[0] ?? ""
     expect(stale).toContain("SKIP LOCKED")
+    expect(stale).toContain('"leaseVersion" = turn."leaseVersion" + 1')
+    expect(stale).toContain('"revision" = turn."revision" + 1')
     expect(stale).toContain('(turn."source" <> \'automation\' OR turn."executionMode" = \'canonical_task_graph\')')
     expect(fake.calls.some(([sql]) => sql.includes('WHERE turn."id" = stale."id"'))).toBe(true)
   })
