@@ -57,7 +57,7 @@ describePg("completed Fill isolated database role prototype", () => {
       await admin.query(`CREATE FUNCTION "${schema}".claim(p_owner text, p_attempt text) RETURNS boolean
         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
         BEGIN UPDATE "${schema}".ledger SET state = 'claimed'
-          WHERE owner_key = p_owner AND attempt_key = p_attempt AND state = 'ready'; RETURN FOUND; END $$`)
+          WHERE owner_key = p_owner AND attempt_key = p_attempt AND state = 'ready'; RETURN FOUND; END; $$`)
       await admin.query(`REVOKE ALL ON SCHEMA "${schema}" FROM PUBLIC`)
       await admin.query(`REVOKE ALL ON TABLE "${schema}".ledger FROM PUBLIC`)
       await admin.query(`REVOKE ALL ON FUNCTION "${schema}".claim(text, text) FROM PUBLIC`)
@@ -65,13 +65,16 @@ describePg("completed Fill isolated database role prototype", () => {
       await admin.query(`GRANT EXECUTE ON FUNCTION "${schema}".claim(text, text) TO "${workerRole}"`)
       const webIdentity = await web.query<{ exact: boolean; same_database: boolean; member: boolean }>(
         `SELECT session_user::text = $1 AS exact, current_database() = 'applymate_agent_brain_ci' AS same_database,
-          pg_has_role(session_user, $2, 'member') AS member`, [webRole, workerRole])
+          pg_has_role(session_user, $2::name, 'member') AS member`, [webRole, workerRole])
       const workerIdentity = await worker.query<{ exact: boolean; same_database: boolean }>(
         `SELECT session_user::text = $1 AS exact, current_database() = 'applymate_agent_brain_ci' AS same_database`, [workerRole])
       expect(webIdentity.rows[0]).toEqual({ exact: true, same_database: true, member: false })
       expect(workerIdentity.rows[0]).toEqual({ exact: true, same_database: true })
+      expect(await denied(() => web.query(`SET ROLE "${workerRole}"`))).toBe(true)
       expect(await denied(() => web.query(`SELECT "${schema}".claim('fixture_owner', 'fixture_attempt')`))).toBe(true)
+      expect(await denied(() => web.query(`SELECT * FROM "${schema}".ledger`))).toBe(true)
       expect(await denied(() => web.query(`UPDATE "${schema}".ledger SET state = 'claimed'`))).toBe(true)
+      expect(await denied(() => worker.query(`SELECT * FROM "${schema}".ledger`))).toBe(true)
       expect(await denied(() => worker.query(`UPDATE "${schema}".ledger SET state = 'claimed'`))).toBe(true)
       expect((await worker.query<{ claimed: boolean }>(`SELECT "${schema}".claim($1, $2) AS claimed`, ["wrong_owner", "fixture_attempt"])).rows[0]?.claimed).toBe(false)
       expect((await worker.query<{ claimed: boolean }>(`SELECT "${schema}".claim($1, $2) AS claimed`, ["fixture_owner", "fixture_attempt"])).rows[0]?.claimed).toBe(true)
