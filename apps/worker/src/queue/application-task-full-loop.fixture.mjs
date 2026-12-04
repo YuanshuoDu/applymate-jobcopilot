@@ -231,8 +231,7 @@ async function startWorker({ reviewedSource = false } = {}) {
     buffer = lines.pop() ?? ""
     if (lines.some(line => line.trim() === "shutdown")) {
       say("WORKER_SHUTDOWN_ENTER stdinSignal")
-      if (reviewedSource) process.stdin.destroy()
-      else process.stdin.pause()
+      process.stdin.destroy()
       say("WORKER_SHUTDOWN_COMPLETE stdinSignal")
       resolve()
     }
