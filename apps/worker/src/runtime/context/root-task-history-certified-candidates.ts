@@ -17,11 +17,12 @@ import {
 } from "./root-task-history-eligible-window.js"
 import { text } from "./root-task-history-eligible-window-scope.js"
 import { readRootTaskHistoryEligibleSource } from "./root-task-history-eligible-window-source.js"
+import { terminalHistorySourcePreservesLocationScope } from "./root-task-history-terminal-location-evidence.js"
 import { readRootTaskHistoryFence, validateRootTaskHistoryFenceInput,
   type RootTaskHistoryFence, type RootTaskHistoryFenceInput } from "./root-task-history-fence.js"
 import { withCertifiedRootTaskHistoryReadTransaction } from "./root-task-history-certified-read-transaction.js"
 import type { RootTaskHistoryCandidate } from "./root-task-history-source-page.js"
-import { mergeRootTaskHistoryChronologyLanes, readExactRootTaskHistorySource, readRootTaskHistoryCandidates, readRootTaskHistorySameSessionChronologyLane,
+import { mergeRootTaskHistoryChronologyLanes, readExactRootTaskHistorySourceWithInput, readRootTaskHistoryCandidates, readRootTaskHistorySameSessionChronologyLane,
 } from "./root-task-history-source-store.js"
 type Certificate = RootTaskHistoryEligibleCoverageCertificate
 type Candidate = RootTaskHistoryCandidate
@@ -55,7 +56,7 @@ async function readCrossSession(client: pg.PoolClient, input: RootTaskHistoryFen
   if (certificate.userId !== userId || certificate.semanticsVersion !== semanticsVersion
     || !isRootTaskHistoryEligibleSourceGeneration(certificate.sourceGeneration)
     || window.rawRowCount !== window.rows.length || window.rawRowCount > ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET) return undefined
-  const accepted = new Map<string, Candidate>()
+  const accepted = new Set<string>(), candidates: Candidate[] = []
   let previous: RootTaskHistoryEligibleCursor | undefined
   for (const tuple of window.rows) {
     const order = rootTaskHistoryEligibleCursorOf(tuple)
@@ -64,7 +65,6 @@ async function readCrossSession(client: pg.PoolClient, input: RootTaskHistoryFen
       || !isRootTaskHistoryEligibleCursor(order, start, certificate.sourceGeneration)
       || (previous && compareRootTaskHistoryEligibleCursors(order, previous) >= 0)) return undefined
     previous = order
-
     const proof = await readRootTaskHistoryEligibleSource(client,
       { userId, sessionId: tuple.sessionId, turnId: tuple.turnId, rootTaskId: tuple.rootTaskId }, lock, semanticsVersion, { lockMode: "skip_locked" })
     if (proof.status !== "proved") return undefined
@@ -73,19 +73,21 @@ async function readCrossSession(client: pg.PoolClient, input: RootTaskHistoryFen
       || source.rootTaskId !== tuple.rootTaskId || source.terminalEventId !== tuple.terminalEventId
       || source.witnessEventId !== tuple.witnessEventId || source.xid8 !== tuple.xid8
       || source.semanticsVersion !== semanticsVersion || source.scopeKey !== scopeKey) return undefined
-
-    const candidate = await readExactRootTaskHistorySource(client, input, fence, tuple)
-    if (!candidate) return
+    const exact = await readExactRootTaskHistorySourceWithInput(client, input, fence, tuple)
+    if (!exact) return
+    const { candidate, sourceInput } = exact
     const key = JSON.stringify([candidate.turnId, candidate.rootTaskId])
     if (accepted.has(key)) return
-    accepted.set(key, candidate)
+    // Keep counting verified directory rows even when their source scope makes them unusable.
+    accepted.add(key)
+    if (explicitConsentVersion === undefined
+      || await terminalHistorySourcePreservesLocationScope(client, source, candidate.terminalSequence, sourceInput)) candidates.push(candidate)
   }
-  const cross = { certificate, candidates: [...accepted.values()].slice(0, ACCEPTED_LIMIT) }
+  const cross = { certificate, candidates: candidates.slice(0, ACCEPTED_LIMIT) }
   if (explicitConsentVersion !== undefined) return window.cursor && accepted.size < ACCEPTED_LIMIT ? undefined : cross
   const after = await readRootTaskHistoryBoundWindowCertificate(client, { userId, semanticsVersion }, lock)
   return after && sameRootTaskHistoryEligibleCoverageProof(certificate, after) ? cross : undefined
 }
-
 const SAVEPOINT = "root_task_history_certified_candidates"
 const activeCertifiedCandidateReads = new WeakSet<pg.PoolClient>()
 const UNAVAILABLE = Object.freeze({ status: "unavailable" as const })
@@ -93,11 +95,9 @@ const PREPARE_UNAVAILABLE = Object.freeze({ outcomes: Object.freeze([]), ordered
 type CandidateProof = Readonly<{ certificate: Certificate; candidates: readonly Candidate[]; outcomes?: readonly Outcome[] }>
 type LocalLane = Awaited<ReturnType<typeof readRootTaskHistorySameSessionChronologyLane>>
 type CandidateBoundary = Readonly<{ scope: CertifiedScope; orderLocal: (xid8: string) => Promise<LocalLane>; consentVersion?: number }>
-
 function transactionFailure(): TurnEngineError {
   return new TurnEngineError("persistence_conflict", "Root task history candidate transaction could not be verified.")
 }
-
 async function requireSavepointCommand(client: pg.PoolClient, sql: string, command: string): Promise<void> {
   const result = await client.query(sql).catch(() => undefined)
   if (result?.command !== command) throw transactionFailure()
