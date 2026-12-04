@@ -420,7 +420,9 @@ function waitBoundary() {
     query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
       calls.push(sql)
       if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK" || sql.includes("set_config")) return { rows: [], rowCount: 0 }
-      if (sql.includes('FROM "agent_turns"') && sql.includes('"rootTaskId"')) return { rows: [{ rootTaskId }], rowCount: 1 }
+      if (sql.includes('FROM "agent_turns"') && sql.includes('"rootTaskId"')) {
+        return { rows: [{ rootTaskId, leaseExpiresAt: lease.leaseExpiresAt }], rowCount: 1 }
+      }
       if (sql.includes('INSERT INTO "sub_agent_tasks"')) { rootTaskId = String(values?.[0]); taskStatus = "running"; taskLeaseOwner = String(values?.[9]); return { rows: [], rowCount: 1 } }
       if (sql.includes('UPDATE "agent_turns"')) { rootTaskId = String(values?.[0]); return { rows: [], rowCount: 1 } }
       if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [taskRow()], rowCount: 1 }
@@ -3146,17 +3148,17 @@ describe("createCanonicalTurnRuntime", () => {
     })
 
     it.each([
-      { effect: "model" },
-      { effect: "item" },
-      { effect: "wait" },
-      { missingSteer: true },
-      { domainBinding: { selectedJobPreparation: { jobId: "legacy-specialized-job" } } },
-      { domainBinding: { scheduledAutomationSnapshot: {} } },
-      { domainBinding: { intent: { ...OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, version: 2 } } },
-    ] as const)("fails before model construction for successor effects, missing proof, or a specialized envelope", async options => {
+      { label: "model effect", options: { effect: "model" }, errorCode: "cognitive_agenda_resume_fence_invalid" },
+      { label: "item effect", options: { effect: "item" }, errorCode: "cognitive_agenda_resume_fence_invalid" },
+      { label: "wait effect", options: { effect: "wait" }, errorCode: "cognitive_agenda_resume_fence_invalid" },
+      { label: "missing steer", options: { missingSteer: true }, errorCode: "cognitive_agenda_resume_fence_invalid" },
+      { label: "selected-job envelope", options: { domainBinding: { selectedJobPreparation: { jobId: "legacy-specialized-job" } } }, errorCode: "cognitive_agenda_resume_fence_invalid" },
+      { label: "scheduled envelope", options: { domainBinding: { scheduledAutomationSnapshot: {} } }, errorCode: "cognitive_agenda_resume_fence_invalid" },
+      { label: "malformed Objective intent", options: { domainBinding: { intent: { ...OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, version: 2 } } }, errorCode: "turn_intent_invalid" },
+    ] as const)("rejects $label before model construction", async ({ options, errorCode }) => {
       const { runtime, modelRuntimeFactory, runtimeTool, query } = await recoveryFixture(options)
       try {
-        await expect(runtime.execute({ lease: restartLease, signal: new AbortController().signal })).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
+        await expect(runtime.execute({ lease: restartLease, signal: new AbortController().signal })).rejects.toThrow(errorCode)
         expect(modelRuntimeFactory).not.toHaveBeenCalled()
         expect(runtimeTool.execute).not.toHaveBeenCalled()
         if ("domainBinding" in options) expect(query.mock.calls.some(([sql]) => sql.includes('AS started'))).toBe(false)
@@ -4904,7 +4906,7 @@ describe("createCanonicalTurnRuntime", () => {
     const boundary = waitBoundary()
     const tool = waitingTools()
     const runtime = await createCanonicalTurnRuntime(boundary.pool, {
-      workerId: "worker-1", stateLoader: async () => state(), rootTaskStore: createPgRootTaskStore(boundary.pool),
+      workerId: "worker-1", now: () => lease.leaseStartedAt, stateLoader: async () => state(), rootTaskStore: createPgRootTaskStore(boundary.pool),
       modelRuntimeFactory: async () => ({ adapter: model(() => [{ type: "tool_call_completed", callId: "wait-call", name: "jobs.search", arguments: { location: "Dublin" } }, { type: "completed", finishReason: "tool_calls" }]), registry: {} as never, candidates: [] }),
       toolRuntimeFactory: () => tool as never,
       turnEngineStoreFactory: () => ({ ...store(), waitForUser: async () => boundary.setWaiting() }),
