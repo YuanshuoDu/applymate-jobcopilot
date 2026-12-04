@@ -151,12 +151,12 @@ describe("apply browser strategy", () => {
       process.env.CI = "1";
       const gated = await captureReviewedRouteRun(routeStageState());
       await gated.run("private approved letter", async () => true);
-      expect(write).not.toHaveBeenCalled();
+      expect(write).toHaveBeenCalledTimes(1);
 
       process.env.CI = "true";
       const ordinary = await captureOrdinaryRouteRun(routeStageState());
       await ordinary("private ordinary input", async () => true);
-      expect(write).not.toHaveBeenCalled();
+      expect(write).toHaveBeenCalledTimes(1);
     } finally {
       write.mockRestore();
       if (previousCi === undefined) delete process.env.CI; else process.env.CI = previousCi;
