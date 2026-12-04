@@ -792,6 +792,7 @@ describe("agent session actions API", () => {
       payload: { applicationTaskId: "task_1", jobId: "job_1", resumeId: "resume_1", coverLetterId: null },
     }))
     mocks.jobFindFirst.mockResolvedValueOnce({ url: "https://jobs.example/apply" })
+    mocks.applicationTaskFindFirst.mockResolvedValueOnce({ workerTaskId: "worker_1", checkpoint: "form_filled", updatedAt: new Date("2026-01-01T00:00:00Z") })
     mocks.queueAutonomousApplication.mockImplementationOnce(async () => {
       turnStatus = "interrupted"
       applicationTaskStatus = "cancelled"
@@ -809,13 +810,40 @@ describe("agent session actions API", () => {
     expect(turnStatus).toBe("interrupted")
     expect(applicationTaskStatus).toBe("cancelled")
     expect(mocks.applicationTaskUpdateMany).toHaveBeenCalledWith({
-      where: { id: "task_1", userId: "user_1", status: "waiting_for_authorization" },
+      where: expect.objectContaining({ id: "task_1", userId: "user_1", sessionId: "session_1", jobId: "job_1", fillTurnId: "turn_1", workerTaskId: "worker_1", checkpoint: "form_filled", updatedAt: new Date("2026-01-01T00:00:00Z"), status: "waiting_for_authorization", fillTurn: expect.anything() }),
       data: {
         status: "waiting_for_authorization",
         checkpoint: "queue_retry",
         error: "This application is no longer ready for the approved submission step.",
       },
     })
+  })
+
+  it.each([true, false])("fences a failed submit with its original snapshot when available: %s", async available => {
+    mocks.approvalFindFirst.mockResolvedValueOnce(approvalRecord({ type: "submit_application", payload: { applicationTaskId: "task_1", jobId: "job_1" } }))
+    mocks.jobFindFirst.mockResolvedValueOnce({ url: "https://jobs.example/apply" })
+    const updatedAt = new Date("2026-01-01T00:00:00Z")
+    mocks.applicationTaskFindFirst.mockResolvedValueOnce(available ? { workerTaskId: "worker_1", checkpoint: "form_filled", updatedAt } : null)
+    mocks.queueAutonomousApplication.mockRejectedValueOnce(new Error("queue failed"))
+    const response = await callPost(postRequest({ type: "approval_response", approvalId: "approval_1", decision: "approved", receiptNonce: "nonce_1" }) as never, ctx)
+    expect(response.status).toBe(409)
+    expect(mocks.queueAutonomousApplication).toHaveBeenCalledOnce()
+    if (available) expect(mocks.applicationTaskUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({
+      id: "task_1", userId: "user_1", sessionId: "session_1", jobId: "job_1", fillTurnId: "turn_1", workerTaskId: "worker_1", checkpoint: "form_filled", updatedAt, fillTurn: expect.anything(),
+    }) }))
+    else expect(mocks.applicationTaskUpdateMany).not.toHaveBeenCalled()
+  })
+
+  it("leaves an unbound legacy task untouched when the submit queue fails", async () => {
+    mocks.approvalFindFirst.mockResolvedValueOnce(approvalRecord({ type: "submit_application", turnId: null,
+      payload: { applicationTaskId: "task_1", jobId: "job_1" } }))
+    mocks.jobFindFirst.mockResolvedValueOnce({ url: "https://jobs.example/apply" })
+    mocks.queueAutonomousApplication.mockRejectedValueOnce(new Error("queue failed"))
+    const response = await callPost(postRequest({ type: "approval_response", approvalId: "approval_1", decision: "approved", receiptNonce: "nonce_1" }) as never, ctx)
+    expect(response.status).toBe(409)
+    expect(mocks.queueAutonomousApplication).toHaveBeenCalledOnce()
+    expect(mocks.applicationTaskFindFirst).not.toHaveBeenCalled()
+    expect(mocks.applicationTaskUpdateMany).not.toHaveBeenCalled()
   })
 
   it("returns a duplicate canonical disposition without replaying the action", async () => {
