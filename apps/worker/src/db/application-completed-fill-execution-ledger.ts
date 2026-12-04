@@ -11,6 +11,17 @@ export type CompletedFillLedgerIdentity = Readonly<{
   dispatchKey: string
   queueLeaseHash: string
 }>
+export type CompletedFillRecoveryLookup = Readonly<{
+  scope: Readonly<Omit<ApplicationSubmissionStartScope, "executionId">>
+  ledgerId: string; sourceTurnId: string; artifactHash: string; generation: number; dispatchKey: string
+}>
+export type CompletedFillRecoveryRead = Readonly<{
+  state: "claimed" | "armed" | "granted" | "unknown"
+  identity: CompletedFillLedgerIdentity
+  attemptId: string | null
+  claimedAtMs: number
+  deadlineAtMs: number
+}>
 
 type Client = Pick<PoolClient, "query">
 const validId = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 256
@@ -100,4 +111,31 @@ export async function isCompletedFillExecutionGrantedWithClient(
     $9::text, $10::text, $11::text, $12::text, $13::text, $14::text, $15::text, $16::text) AS applied`,
   [...values(input), attemptId])
   return result.rowCount === 1 && result.rows.length === 1 && result.rows[0]?.applied === true
+}
+
+/** Observes a prior exact execution; it does not prove process exit or authorize recovery. */
+export async function readCompletedFillExecutionForRecoveryWithClient(
+  client: Client, lookup: CompletedFillRecoveryLookup,
+): Promise<CompletedFillRecoveryRead | null> {
+  let probe: CompletedFillLedgerIdentity
+  try { probe = { ...lookup, scope: { ...lookup.scope, executionId: "validation" }, queueLeaseHash: "0".repeat(64) } }
+  catch { return null }
+  if (!valid(probe)) return null
+  const p = values(probe)
+  const result = await client.query<Record<string, unknown>>(`SELECT "state", "executionId", "attemptId", "queueLeaseHash", "claimedAt", "deadlineAt"
+    FROM public.completed_fill_execution_recovery_v1($1::text, $2::integer, $3::text, $4::text, $5::text, $6::text,
+      $7::text, $8::text, $9::text, $10::text, $11::text, $12::text, $13::text)`,
+  [p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[11], p[12], p[13]])
+  const row = result.rows[0]
+  if (result.rowCount !== 1 || result.rows.length !== 1 || !row
+    || Object.keys(row).sort().join(",") !== "attemptId,claimedAt,deadlineAt,executionId,queueLeaseHash,state"
+    || typeof row.state !== "string" || !["claimed", "armed", "granted", "unknown"].includes(row.state) || !validId(row.executionId)
+    || !(row.attemptId === null || validId(row.attemptId)) || !validHash(row.queueLeaseHash)
+    || !(row.claimedAt instanceof Date) || !(row.deadlineAt instanceof Date)) return null
+  const claimedAtMs = row.claimedAt.getTime(), deadlineAtMs = row.deadlineAt.getTime()
+  if (!Number.isFinite(claimedAtMs) || !Number.isFinite(deadlineAtMs) || deadlineAtMs <= claimedAtMs
+    || deadlineAtMs - claimedAtMs > 3_600_000 || ((row.state === "armed" || row.state === "granted") && row.attemptId === null)) return null
+  return Object.freeze({ state: row.state as CompletedFillRecoveryRead["state"], attemptId: row.attemptId as string | null,
+    identity: Object.freeze({ ...probe, scope: Object.freeze({ ...probe.scope, executionId: row.executionId }), queueLeaseHash: row.queueLeaseHash }),
+    claimedAtMs, deadlineAtMs })
 }

@@ -1,6 +1,7 @@
 import type { PoolClient } from "pg"
 import { describe, expect, it, vi } from "vitest"
 import { claimCompletedFillExecutionWithClient, isCompletedFillExecutionGrantedWithClient, markCompletedFillExecutionStoppedWithClient, markCompletedFillExecutionUnknownWithClient,
+  readCompletedFillExecutionForRecoveryWithClient,
   transitionCompletedFillExecutionWithClient,
   type CompletedFillLedgerIdentity } from "./application-completed-fill-execution-ledger.js"
 
@@ -100,5 +101,26 @@ describe("completed Fill execution ledger transaction primitives", () => {
     expect(sql).toContain("public.completed_fill_execution_granted_v1(")
     expect(values.at(-1)).toBe("attempt")
     expect(sql).not.toMatch(/\b(UPDATE|INSERT|DELETE|COMMIT|BEGIN|ROLLBACK)\b/i)
+  })
+
+  it("returns only a bounded exact recovery observation without claiming authority", async () => {
+    const row = { state: "claimed", executionId: "execution", attemptId: null, queueLeaseHash: "c".repeat(64),
+      claimedAt: new Date("2026-01-01T00:00:00Z"), deadlineAt: new Date("2026-01-01T01:00:00Z") }
+    const f = client({ rowCount: 1, rows: [row] })
+    const { queueLeaseHash: _hash, scope: { executionId: _execution, ...scope }, ...other } = identity
+    const result = await readCompletedFillExecutionForRecoveryWithClient(f.client, { ...other, scope })
+    expect(result).toMatchObject({ state: "claimed", identity, attemptId: null, claimedAtMs: row.claimedAt.getTime(), deadlineAtMs: row.deadlineAt.getTime() })
+    expect(Object.isFrozen(result)).toBe(true)
+  })
+
+  it.each([
+    { state: "queued" }, { state: "armed", attemptId: null }, { queueLeaseHash: "bad" },
+    { deadlineAt: new Date("2026-01-01T01:00:01Z") }, { extra: "unexpected" },
+  ])("fails closed for malformed recovery data", async changes => {
+    const row = { state: "claimed", executionId: "execution", attemptId: null, queueLeaseHash: "c".repeat(64),
+      claimedAt: new Date("2026-01-01T00:00:00Z"), deadlineAt: new Date("2026-01-01T01:00:00Z"), ...changes }
+    const f = client({ rowCount: 1, rows: [row] })
+    const { queueLeaseHash: _hash, scope: { executionId: _execution, ...scope }, ...other } = identity
+    expect(await readCompletedFillExecutionForRecoveryWithClient(f.client, { ...other, scope })).toBeNull()
   })
 })

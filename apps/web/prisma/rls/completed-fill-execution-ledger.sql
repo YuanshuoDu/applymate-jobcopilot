@@ -169,15 +169,41 @@ BEGIN
   RETURN FOUND;
 END; $$;
 
+-- Readback is not proof that the original queue lease or browser has terminated.
+CREATE OR REPLACE FUNCTION public.completed_fill_execution_recovery_v1(
+  p_id text, p_generation integer, p_user text, p_session text, p_fill text, p_source text,
+  p_application text, p_job text, p_approval text, p_worker text, p_constraint text, p_artifact text, p_dispatch text
+) RETURNS TABLE(state text, "executionId" text, "attemptId" text, "queueLeaseHash" text, "claimedAt" timestamptz, "deadlineAt" timestamptz)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
+  SELECT execution."state", execution."executionId", execution."attemptId", execution."queueLeaseHash",
+    execution."claimedAt" AT TIME ZONE 'UTC', execution."deadlineAt" AT TIME ZONE 'UTC'
+  FROM public."submission_execution" AS execution
+  JOIN public."submission_execution_outbox" AS dispatch ON dispatch."executionId" = execution."id" AND dispatch."generation" = execution."generation"
+  JOIN public."application_tasks" AS app ON app."id" = execution."applicationTaskId" AND app."userId" = execution."userId"
+  JOIN public."Job" AS job ON job."id" = execution."jobId" AND job."userId" = execution."userId"
+  WHERE current_setting('app.user_id', true) IS NOT DISTINCT FROM p_user
+    AND execution."id" = p_id AND execution."version" = 1 AND execution."generation" = p_generation AND execution."userId" = p_user
+    AND execution."sessionId" = p_session AND execution."fillTurnId" = p_fill AND execution."sourceTurnId" = p_source
+    AND execution."applicationTaskId" = p_application AND execution."jobId" = p_job AND execution."approvalId" = p_approval
+    AND execution."workerTaskId" = p_worker AND execution."constraintHash" = p_constraint AND execution."artifactHash" = p_artifact
+    AND execution."state" IN ('claimed', 'armed', 'granted', 'unknown')
+    AND dispatch."dispatchKey" = p_dispatch AND dispatch."queueJobId" = p_worker AND dispatch."state" = 'published'
+    AND app."sessionId" = p_session AND app."fillTurnId" = p_fill AND app."fillTurnSessionId" = p_session AND app."fillTurnUserId" = p_user
+    AND app."workerTaskId" = p_worker AND app."status" = 'filling' AND app."checkpoint" IN ('browser_active', 'submission_request_started')
+    AND job."status" = 'saved' AND job."workflowState" = 'submitting'
+$$;
+
 REVOKE ALL ON FUNCTION public.completed_fill_execution_claim_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.completed_fill_execution_unknown_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.completed_fill_execution_stop_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.completed_fill_execution_transition_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.completed_fill_execution_recovery_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text) FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO applymate_completed_fill_capability;
 GRANT EXECUTE ON FUNCTION public.completed_fill_execution_claim_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
 GRANT EXECUTE ON FUNCTION public.completed_fill_execution_unknown_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
 GRANT EXECUTE ON FUNCTION public.completed_fill_execution_stop_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
 GRANT EXECUTE ON FUNCTION public.completed_fill_execution_transition_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
+GRANT EXECUTE ON FUNCTION public.completed_fill_execution_recovery_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
 
 DO $$
 BEGIN
@@ -187,6 +213,7 @@ BEGIN
     REVOKE ALL ON FUNCTION public.completed_fill_execution_unknown_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
     REVOKE ALL ON FUNCTION public.completed_fill_execution_stop_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
     REVOKE ALL ON FUNCTION public.completed_fill_execution_transition_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
+    REVOKE ALL ON FUNCTION public.completed_fill_execution_recovery_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
     IF pg_catalog.has_table_privilege('applymate_candidate', 'public.submission_execution', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
       OR pg_catalog.has_table_privilege('applymate_candidate', 'public.submission_execution_outbox', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
       OR pg_catalog.has_any_column_privilege('applymate_candidate', 'public.submission_execution', 'SELECT,INSERT,UPDATE,REFERENCES')
@@ -194,7 +221,8 @@ BEGIN
       OR pg_catalog.has_function_privilege('applymate_candidate', 'public.completed_fill_execution_claim_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')
       OR pg_catalog.has_function_privilege('applymate_candidate', 'public.completed_fill_execution_unknown_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')
       OR pg_catalog.has_function_privilege('applymate_candidate', 'public.completed_fill_execution_stop_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')
-      OR pg_catalog.has_function_privilege('applymate_candidate', 'public.completed_fill_execution_transition_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE') THEN
+      OR pg_catalog.has_function_privilege('applymate_candidate', 'public.completed_fill_execution_transition_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')
+      OR pg_catalog.has_function_privilege('applymate_candidate', 'public.completed_fill_execution_recovery_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE') THEN
       RAISE EXCEPTION 'completed_fill_candidate_inherited_privilege';
     END IF;
   END IF;
