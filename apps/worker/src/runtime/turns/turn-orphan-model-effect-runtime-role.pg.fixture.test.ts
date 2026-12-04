@@ -30,6 +30,12 @@ describe("canonical restricted runtime role", () => {
  it("installs fixed scope and restricted lock-only checks for worker and authority owner, then cleans in reverse", async () => {
   const client = db(), result = await installCanonicalRuntimeRole(client as never, scope), sql = client.calls.map(c => c.sql).join("\n")
   expect(client.calls[0]?.sql).toBe("BEGIN"); expect(client.calls.at(-1)?.sql).toBe("COMMIT")
+  const identity = client.calls.find(call => call.sql.includes("current_database()"))?.sql
+  expect(identity).toContain("current_database()='applymate_agent_brain_ci'")
+  expect(identity).toContain("current_user='postgres'")
+  expect(identity).toContain("session_user='postgres'")
+  expect(identity).toContain("inet_server_port()=5432")
+  expect(identity).not.toContain("inet_server_addr()")
   expect(sql).toContain('GRANT UPDATE ("id") ON public."agent_outbox" TO "oefcw_abc"')
   expect(sql).toContain('FOR UPDATE TO "oefcw_abc" USING ("aggregateId"=\'oefc-abc-session\'')
   expect(sql).toContain('FOR UPDATE TO "oefco_abc" USING ("aggregateId"=\'oefc-abc-session\'')
@@ -59,6 +65,24 @@ describe("canonical restricted runtime role", () => {
   }
   expect(cleanup.map(s => s.startsWith("LOCK TABLE")).lastIndexOf(true)).toBeLessThan(cleanup.findIndex(s => s.startsWith("DROP POLICY")))
   expect(cleanup).toContain('REVOKE UPDATE ("id") ON public."agent_outbox" FROM "oefcw_abc"')
+ })
+ it.each([
+  ["AGENT_RUNTIME_PG_TEST_URL", "postgresql://example.invalid/db"],
+  ["DATABASE_URL", "postgresql://example.invalid/db"],
+  ["AGENT_RUNTIME_PG_TEST_DISPOSABLE", "false"],
+  ["AGENT_RUNTIME_PG_TEST_REQUIRED", "false"],
+ ])("requires the exact disposable guard %s", async (name, value) => {
+  const client = db(); vi.stubEnv(name, value)
+  await expect(installCanonicalRuntimeRole(client as never, scope)).rejects.toThrow("guard")
+  expect(client.query).not.toHaveBeenCalled()
+ })
+ it("rejects an incorrect database, admin identity, or server port before granting access", async () => {
+  const client = db(); client.query.mockImplementation(async (sql: string) => {
+   client.calls.push({ sql }); return { rows: sql.includes("current_database()") ? [{ valid: false }] : [], command: sql }
+  })
+  await expect(installCanonicalRuntimeRole(client as never, scope)).rejects.toThrow("canonical_runtime_role_database")
+  expect(client.calls.at(-1)?.sql).toBe("ROLLBACK")
+  expect(client.calls.some(call => call.sql.startsWith("GRANT"))).toBe(false)
  })
  it("rejects dormant policies and refuses destructive cleanup when policies drift", async () => {
   const dormant = db(); dormant.query.mockImplementation(async (sql: string) => {

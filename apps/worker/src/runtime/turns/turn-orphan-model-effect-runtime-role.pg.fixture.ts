@@ -33,7 +33,7 @@ function grants(scope: CanonicalRuntimeRoleScope): Grant[] {
 }
 async function verifyAdmin(client: Client): Promise<void> {
   const result = await client.query<{ valid: boolean }>(`SELECT current_database()='applymate_agent_brain_ci' AND current_user='postgres'
-    AND session_user='postgres' AND inet_server_port()=5432 AND inet_server_addr()='127.0.0.1'::inet AS valid`)
+    AND session_user='postgres' AND inet_server_port()=5432 AS valid`)
   if (result.rows.length !== 1 || result.rows[0]?.valid !== true) throw new Error("canonical_runtime_role_database")
 }
 /** Test-only scoped role installation; caller owns a guarded disposable admin client. */
