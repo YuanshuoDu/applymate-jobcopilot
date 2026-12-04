@@ -61,7 +61,7 @@ export async function withActiveReviewedFillTerminalClaim(input: Readonly<{
         FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 FOR UPDATE`, [payload.turnId, payload.sessionId, ownerHint.userId])
       const turn = turns.rows[0]
       if (turns.rows.length !== 1 || !turn || !queuedTurnMatches(turn, payload, ownerHint, input.now)) throw new LeaseUnavailable()
-      const approvals = createPgApprovalStore(input.pool, { userId: ownerHint.userId })
+      const approvals = Object.freeze(createPgApprovalStore(input.pool, { userId: ownerHint.userId }))
       const reclaim = await readActiveReviewedFillReclaimReceipt(client, { userId: ownerHint.userId, sessionId: payload.sessionId, turnId: payload.turnId })
       if (!reclaim || !validReclaim(reclaim, ownerHint, input.now)) throw new LeaseUnavailable()
       const link = await readActiveReviewedFillDispatchLinkForClaim(client, reclaim)

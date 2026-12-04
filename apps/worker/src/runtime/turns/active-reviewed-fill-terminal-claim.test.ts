@@ -237,6 +237,7 @@ describe("active reviewed Fill terminal claim", () => {
     expect(deps.approvalStore).toHaveBeenCalledTimes(1)
     expect(deps.approvalStore.mock.calls[0]?.[1]).toEqual({ userId: "user-1" })
     expect(capturedScope?.approvals).toBe(capturedApprovals)
+    expect(Object.isFrozen(capturedScope?.approvals)).toBe(true)
     expect(capturedSettledApprovals).toBe(capturedApprovals)
     expect(inspectActiveReviewedFillTerminalTransactionProof(capturedCapability, fake.client, capturedChronologyLock!)).toBeUndefined()
     const sourceFence = fake.query.mock.calls.findIndex(([sql]) => String(sql).includes("pg_advisory_xact_lock(hashtextextended($1::text, 0))"))
