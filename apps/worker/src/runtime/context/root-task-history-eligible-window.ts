@@ -216,30 +216,30 @@ function sameProof(left: Certificate, right: Certificate): boolean {
 export async function readRootTaskHistoryEligibleCertifiedWindow(client: Queryable,
   input: RootTaskHistoryEligibleCertifiedWindowInput, lock: RootTaskHistoryChronologyLock): Promise<CertifiedWindow> {
   if (activeCertifiedReads.has(client)) return UNAVAILABLE
-  let opened = false
+  let opened = false, databaseAttempted = false
   try {
     activeCertifiedReads.add(client)
     const facts = snapshotCertifiedWindowFacts(input)
     const scope = { userId: facts.userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }
-    const before = await readRootTaskHistoryEligibleCoverageCertificate(client, scope, lock)
-    if (before.status !== "exact") return UNAVAILABLE
-    const { certificate } = before
+    databaseAttempted = true
     const saved = await client.query(`SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)
     opened = true
     if (saved.command !== "SAVEPOINT") throw safeError()
+    const before = await readRootTaskHistoryEligibleCoverageCertificate(client, scope, lock)
+    if (before.status !== "exact") throw safeError()
+    const { certificate } = before
     const window = await readWindow(client, { ...facts, semanticsVersion: certificate.semanticsVersion,
       sourceGeneration: certificate.sourceGeneration }, certificate)
     const after = await readRootTaskHistoryEligibleCoverageCertificate(client, scope, lock)
+    if (after.status !== "exact" || !sameProof(certificate, after.certificate)) throw safeError()
     if ((await client.query(`RELEASE SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)).command !== "RELEASE") throw safeError()
-    return after.status === "exact" && sameProof(certificate, after.certificate)
-      ? { status: "exact", certificate, window } : UNAVAILABLE
+    opened = false
+    return { status: "exact", certificate, window }
   } catch {
     if (opened) {
-      try {
-        await client.query(`ROLLBACK TO SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)
-        await client.query(`RELEASE SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)
-      } catch { /* The owning transaction controls recovery after a failed read. */ }
-    }
+      if ((await client.query(`ROLLBACK TO SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)).command !== "ROLLBACK") throw safeError()
+      if ((await client.query(`RELEASE SAVEPOINT ${CERTIFIED_WINDOW_SAVEPOINT}`)).command !== "RELEASE") throw safeError()
+    } else if (databaseAttempted) throw safeError()
     return UNAVAILABLE
   } finally { activeCertifiedReads.delete(client) }
 }

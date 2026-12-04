@@ -329,12 +329,15 @@ async function certifiedClient(rows: readonly RootTaskHistoryEligibleCandidate[]
     storedCertificate: undefined as ReturnType<typeof certificateIdentity> | undefined,
     verifierPhase: "scans_exhausted", producerPhase: "raw_scan_exhausted",
     onIndexed: undefined as (() => void) | undefined,
+    beforeQuery: undefined as ((sql: string) => void) | undefined,
   }
   const owner = { userId: input.userId, semanticsVersion: input.semanticsVersion }
   const calls: string[] = []
   function result(data: Record<string, unknown>[], command = "SELECT") { return { rows: data, rowCount: data.length, command } }
   const query = vi.fn(async (sql: string, values: readonly unknown[] = []) => {
     calls.push(sql)
+    state.beforeQuery?.(sql)
+    if (sql === "SELECT 1 AS usable") return result([{ usable: 1 }])
     if (sql.includes("pg_advisory_xact_lock")) return result([{}])
     if (sql.includes("pg_current_xact_id()")) return result([{ xid8: state.xid8 }])
     const verb = sql.split(" ", 1)[0]!
@@ -395,7 +398,9 @@ describe("root task history eligible certified window", () => {
     const db = await certifiedClient(rows, { run: run => ({ ...run, isCertified: false }) })
     db.state.certificate = certificateIdentity("8")
     const result = await db.read()
-    expect(result).toMatchObject({ status: "exact", certificate: certificateIdentity("8"), window: { rows: [rows[1]] } })
+    expect(result).toMatchObject({ status: "exact", certificate: certificateIdentity("8"), window: {
+      rows: [rows[1]], rawRowCount: 1, work: { skippedCurrentSessionRuns: 1 },
+    } })
     expect(db.indexed.calls.length).toBeGreaterThan(0)
     expect(db.indexed.calls.every(call => call.values[2] === "8")).toBe(true)
   })
@@ -474,6 +479,37 @@ describe("root task history eligible certified window", () => {
     await expect(changed.read()).resolves.toEqual({ status: "unavailable" })
     expect(lost.indexed.calls.length).toBeGreaterThan(0)
     expect(changed.indexed.calls.length).toBeGreaterThan(0)
+  })
+
+  it("recovers a failed first certificate read before returning unavailable", async () => {
+    const db = await certifiedClient([candidate(9000, "other", "candidate")])
+    let failed = false
+    db.state.beforeQuery = sql => {
+      if (!failed && sql.includes('FROM "agent_root_history_eligible_source_generations"')) {
+        failed = true
+        throw new Error("fixture_certificate_sql_failure")
+      }
+    }
+    await expect(db.read()).resolves.toEqual({ status: "unavailable" })
+    const savepoint = "SAVEPOINT root_task_history_eligible_certified_window"
+    const rollback = "ROLLBACK TO SAVEPOINT root_task_history_eligible_certified_window"
+    const release = "RELEASE SAVEPOINT root_task_history_eligible_certified_window"
+    expect(db.calls.indexOf(savepoint)).toBeGreaterThanOrEqual(0)
+    expect(db.calls.indexOf(savepoint)).toBeLessThan(db.calls.findIndex(sql => sql.includes('FROM "agent_root_history_eligible_source_generations"')))
+    expect(db.calls.indexOf(rollback)).toBeGreaterThan(db.calls.indexOf(savepoint))
+    expect(db.calls.indexOf(release)).toBeGreaterThan(db.calls.indexOf(rollback))
+    await expect(db.client.query("SELECT 1 AS usable")).resolves.toMatchObject({ rows: [{ usable: 1 }] })
+    expect(db.indexed.calls).toHaveLength(0)
+  })
+
+  it.each(["ROLLBACK TO", "RELEASE"])("propagates %s failure while recovering an unavailable read", async verb => {
+    const db = await certifiedClient([candidate(9000, "other", "candidate")])
+    db.state.present = false
+    db.state.beforeQuery = sql => {
+      if (sql === `${verb} SAVEPOINT root_task_history_eligible_certified_window`) throw new Error("fixture_recovery_failure")
+    }
+    await expect(db.read()).rejects.toThrow()
+    expect(db.indexed.calls).toHaveLength(0)
   })
 
   it.each([

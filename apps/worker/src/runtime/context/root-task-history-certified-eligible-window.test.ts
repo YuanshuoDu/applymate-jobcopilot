@@ -4,7 +4,7 @@ import type { RootTaskHistoryChronologyLock } from "./root-task-history-chronolo
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
 import { readCertifiedRootTaskHistoryEligibleWindow } from "./root-task-history-certified-eligible-window.js"
 
-const mocks = vi.hoisted(() => ({ fence: vi.fn(), certificate: vi.fn(), window: vi.fn(), chronology: vi.fn(), steer: vi.fn() }))
+const mocks = vi.hoisted(() => ({ fence: vi.fn(), certificate: vi.fn(), window: vi.fn(), certifiedWindow: vi.fn(), chronology: vi.fn(), steer: vi.fn() }))
 vi.mock("./root-task-history-fence.js", async importOriginal => ({
   ...await importOriginal<typeof import("./root-task-history-fence.js")>(), readRootTaskHistoryFence: mocks.fence,
 }))
@@ -15,6 +15,7 @@ vi.mock("./root-task-history-chronology-witness.js", async importOriginal => ({
 }))
 vi.mock("./root-task-history-eligible-window.js", async importOriginal => ({
   ...await importOriginal<typeof import("./root-task-history-eligible-window.js")>(), readRootTaskHistoryEligibleWindow: mocks.window,
+  readRootTaskHistoryEligibleCertifiedWindow: mocks.certifiedWindow,
 }))
 const userId = "user-a", sessionId = "session-current"
 const lock = { userId, xid8: "900" } as RootTaskHistoryChronologyLock
@@ -43,7 +44,7 @@ beforeEach(() => {
   mocks.fence.mockResolvedValue(fence)
   mocks.steer.mockResolvedValue({ kind: "no_accepted_steer" })
   mocks.certificate.mockResolvedValue({ status: "exact", certificate: cert })
-  mocks.window.mockResolvedValue(page)
+  mocks.certifiedWindow.mockResolvedValue({ status: "exact", certificate: cert, window: page })
 })
 
 describe("private certified eligible history window", () => {
@@ -53,11 +54,12 @@ describe("private certified eligible history window", () => {
     expect(mocks.fence).toHaveBeenCalledWith(client, fenceInput)
     expect(mocks.certificate).toHaveBeenCalledTimes(2)
     expect(mocks.certificate).toHaveBeenNthCalledWith(1, client, { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock)
-    expect(mocks.window).toHaveBeenCalledWith(client, expect.objectContaining({ userId, currentSessionId: sessionId,
-      currentStartXid8: "300", sourceGeneration: "7", objectiveDigest: fence.objectiveDigest, canonicalOrigin: fence.currentOrigin,
-      semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, scheduledCriteria: null, scopeKey: expect.stringMatching(/^[a-f0-9]{64}$/) }))
-    expect(mocks.certificate.mock.invocationCallOrder[0]).toBeLessThan(mocks.window.mock.invocationCallOrder[0]!)
-    expect(mocks.window.mock.invocationCallOrder[0]).toBeLessThan(mocks.certificate.mock.invocationCallOrder[1]!)
+    expect(mocks.certifiedWindow).toHaveBeenCalledWith(client, { userId, currentSessionId: sessionId,
+      currentStartXid8: "300", objectiveDigest: fence.objectiveDigest, canonicalOrigin: fence.currentOrigin,
+      scheduledCriteria: null, scopeKey: expect.stringMatching(/^[a-f0-9]{64}$/) }, lock)
+    expect(mocks.window).not.toHaveBeenCalled()
+    expect(mocks.certificate.mock.invocationCallOrder[0]).toBeLessThan(mocks.certifiedWindow.mock.invocationCallOrder[0]!)
+    expect(mocks.certifiedWindow.mock.invocationCallOrder[0]).toBeLessThan(mocks.certificate.mock.invocationCallOrder[1]!)
   })
   it.each([
     ["disabled", { ...input, historyReadAllowed: false }],
@@ -67,11 +69,13 @@ describe("private certified eligible history window", () => {
   ])("fails closed before reading the window for %s", async (_label, bad) => {
     expect(await readCertifiedRootTaskHistoryEligibleWindow(client, bad, lock)).toEqual(unavailable)
     expect(mocks.window).not.toHaveBeenCalled()
+    expect(mocks.certifiedWindow).not.toHaveBeenCalled()
   })
   it.each(["accepted_steer", "unsafe"])("does not seek when steering evidence is %s", async kind => {
     mocks.steer.mockResolvedValueOnce({ kind })
     expect(await readCertifiedRootTaskHistoryEligibleWindow(client, input, lock)).toEqual(unavailable)
     expect(mocks.window).not.toHaveBeenCalled()
+    expect(mocks.certifiedWindow).not.toHaveBeenCalled()
     expect(mocks.certificate).not.toHaveBeenCalled()
   })
   it("rejects wrong tenant and a chronology lock for another client or owner", async () => {
@@ -80,17 +84,20 @@ describe("private certified eligible history window", () => {
     mocks.chronology.mockRejectedValueOnce(new Error("wrong transaction"))
     expect(await readCertifiedRootTaskHistoryEligibleWindow(client, input, lock)).toEqual(unavailable)
     expect(mocks.window).not.toHaveBeenCalled()
+    expect(mocks.certifiedWindow).not.toHaveBeenCalled()
   })
   it.each([undefined, { ...fence, currentStartWitness: undefined }, { ...fence, currentOrigin: undefined },
     { ...fence, objectiveDigest: "invalid" }])("rejects missing or invalid fenced start/scope", async candidate => {
     mocks.fence.mockResolvedValueOnce(candidate)
     expect(await readCertifiedRootTaskHistoryEligibleWindow(client, input, lock)).toEqual(unavailable)
     expect(mocks.window).not.toHaveBeenCalled()
+    expect(mocks.certifiedWindow).not.toHaveBeenCalled()
   })
   it("rejects missing first certificate without seeking", async () => {
     mocks.certificate.mockResolvedValueOnce(unavailable)
     expect(await readCertifiedRootTaskHistoryEligibleWindow(client, input, lock)).toEqual(unavailable)
     expect(mocks.window).not.toHaveBeenCalled()
+    expect(mocks.certifiedWindow).not.toHaveBeenCalled()
   })
   it.each(["userId", "semanticsVersion", "sourceGeneration", "producerRevision", "verifierRevision"] as const)("rejects a changed certificate %s", async key => {
     mocks.certificate.mockResolvedValueOnce({ status: "exact", certificate: cert })
@@ -98,9 +105,23 @@ describe("private certified eligible history window", () => {
     expect(await readCertifiedRootTaskHistoryEligibleWindow(client, input, lock)).toEqual(unavailable)
   })
   it("does not return partial rows when the bounded reader throws or final certificate disappears", async () => {
-    mocks.window.mockRejectedValueOnce(new Error("unverified run"))
+    mocks.certifiedWindow.mockRejectedValueOnce(new Error("unverified run"))
     expect(await readCertifiedRootTaskHistoryEligibleWindow(client, input, lock)).toEqual(unavailable)
     mocks.certificate.mockResolvedValueOnce({ status: "exact", certificate: cert }).mockResolvedValueOnce(unavailable)
     expect(await readCertifiedRootTaskHistoryEligibleWindow(client, input, lock)).toEqual(unavailable)
+    expect(mocks.window).not.toHaveBeenCalled()
   })
+  it("rejects an unavailable certified read without legacy fallback", async () => {
+    mocks.certifiedWindow.mockResolvedValueOnce(unavailable)
+    expect(await readCertifiedRootTaskHistoryEligibleWindow(client, input, lock)).toEqual(unavailable)
+    expect(mocks.window).not.toHaveBeenCalled()
+  })
+  it.each(["userId", "semanticsVersion", "sourceGeneration", "producerRevision", "verifierRevision"] as const)(
+    "rejects certified window proof drift in %s", async key => {
+      mocks.certifiedWindow.mockResolvedValueOnce({ status: "exact", window: page,
+        certificate: { ...cert, [key]: key === "semanticsVersion" ? 99 : "changed" } })
+      expect(await readCertifiedRootTaskHistoryEligibleWindow(client, input, lock)).toEqual(unavailable)
+      expect(mocks.window).not.toHaveBeenCalled()
+    },
+  )
 })
