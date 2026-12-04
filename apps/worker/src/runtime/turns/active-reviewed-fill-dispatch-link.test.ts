@@ -9,6 +9,7 @@ import {
   activeReviewedFillDispatchLinkKey,
   activeReviewedFillRecoveryOwner,
   armActiveReviewedFillDispatchLink,
+  readActiveReviewedFillDispatchLinkForClaim,
   type ActiveReviewedFillDispatchLink,
   type ActiveReviewedFillReclaimBasis,
 } from "./active-reviewed-fill-dispatch-link.js"
@@ -146,6 +147,18 @@ describe("active reviewed Fill dispatch link", () => {
     const update = fake.query.mock.calls.find(([sql]) => sql.startsWith('UPDATE "agent_outbox"'))!
     expect(update[0]).toContain('AND "payload"=$6::jsonb AND "attemptCount"=$7 AND "publishedAt"=$8 AND "lastError" IS NULL')
     expect(update[1]?.[6]).toBe(basis.receipt.priorDispatchAttemptCount)
+  })
+
+  it("reads only the exact closed companion for the nominated immutable reclaim", async () => {
+    const fake = harness()
+    const armed = await armActiveReviewedFillDispatchLink(fake.client, basis)
+    await expect(readActiveReviewedFillDispatchLinkForClaim(fake.client, basis)).resolves.toEqual(armed)
+
+    const drifted = { ...basis, receipt: { ...basis.receipt, queuedRevision: basis.receipt.queuedRevision + 1 } }
+    await expect(readActiveReviewedFillDispatchLinkForClaim(fake.client, drifted)).resolves.toBeNull()
+
+    fake.state.privateRows[0] = { ...fake.state.privateRows[0], payload: { ...armed, extra: true } }
+    await expect(readActiveReviewedFillDispatchLinkForClaim(fake.client, basis)).resolves.toBeNull()
   })
 
   it("reuses the same immutable owner and generation after scanner restart or lost publish acknowledgement", async () => {
