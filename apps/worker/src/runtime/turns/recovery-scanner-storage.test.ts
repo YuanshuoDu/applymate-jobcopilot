@@ -152,6 +152,62 @@ describe("recovery scanner persistence helpers", () => {
     expect(stale).toContain('reviewed-fill-terminal-only-recovery:\' || turn."id"')
     expect(stale).not.toContain('private_receipt."topic"')
     expect(fake.calls.some(([sql]) => sql.includes('WHERE turn."id" = stale."id"'))).toBe(true)
+    expect(stale).toContain('generation."type"=\'reviewed_fill_submit_generation_captured\'')
+    expect(fake.calls.some(([sql]) => sql.includes('SELECT app."id" AS "applicationTaskId"'))).toBe(false)
+  })
+
+  it("rolls back an eligible active reviewed reclaim when its first-link record is not persisted", async () => {
+    const now = new Date("2030-01-01T00:02:05.000Z"), start = new Date("2030-01-01T00:00:00.000Z")
+    const expiry = new Date("2030-01-01T00:02:00.000Z")
+    const generation = {
+      schemaVersion: "agent-harness.v2.active-reviewed-fill-submit-generation.v1", sourceTurnId: "source-1", rootTaskId: "root-1",
+      turnOwnerId: "worker-1", turnLeaseVersion: 4, turnLeaseStartedAt: start.toISOString(),
+      turnLeaseExpiresAt: "2030-01-01T00:00:30.000Z", turnRevision: 7, rootAttemptCount: 1,
+      rootLeaseOwnerId: "worker-1", rootLeaseExpiresAt: "2030-01-01T00:00:30.000Z", fillerTaskId: "filler-1", fillerAttemptCount: 2,
+      userId: "user-1", sessionId: "session-1", turnId: "turn-1", fillTurnId: "turn-1", applicationTaskId: "application-1",
+      jobId: "job-1", workerTaskId: "worker-task-1", approvalId: "approval-1", constraintHash: "a".repeat(64),
+      reservationId: "reservation-1", artifactHash: "b".repeat(64), consumedAt: start.toISOString(), executionId: "execution-1", startEventId: "evt_execution-1",
+    }
+    const app = { applicationTaskId: "application-1", userId: "user-1", sessionId: "session-1", jobId: "job-1", fillTurnId: "turn-1",
+      fillTurnSessionId: "session-1", fillTurnUserId: "user-1", workerTaskId: "worker-task-1", data: generation }
+    const event = { id: "evt_reviewed_submit_generation_execution-1", actor: "worker", body: "Active reviewed Fill submit generation captured", data: generation }
+    const stale = {
+      id: "turn-1", userId: "user-1", sessionId: "session-1", sessionUserId: "user-1", sessionStatus: "running", rootTaskId: "root-1",
+      source: "user", executionMode: "canonical_task_graph", leaseOwnerId: "worker-1", leaseVersion: 4, leaseStartedAt: start,
+      leaseExpiresAt: expiry, revision: 7, queuedLeaseVersion: 5, queuedRevision: 8, hasReviewedGenerationCandidate: true,
+    }
+    const fake = fakePool(sql => {
+      if (sql.includes('SELECT turn."id" AS "turnId"')) return { rows: [] }
+      if (sql.includes("WITH stale")) return { rows: [stale] }
+      if (sql.includes('SELECT app."id" AS "applicationTaskId"')) return { rows: [app] }
+      if (sql.includes('SELECT "id","actor","body","data" FROM "application_task_events"')) return { rows: [event] }
+      if (sql.includes('FROM "sub_agent_tasks"') && sql.includes("application_filler")) return { rows: [{ id: "filler-1", status: "completed", attemptCount: 2, leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null }] }
+      if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ id: "root-1", status: "running", role: "orchestrator", taskType: "root",
+        attemptCount: 1, leaseOwner: "worker-1", leaseExpiresAt: expiry, interruptRequestedAt: null, failureReason: null, completedAt: null,
+        closedAt: null, nextAttemptAt: null, result: null }] }
+      if (sql.includes("turn.interrupted") || sql.includes("session.pause_requested")) return { rows: [] }
+      if (sql.startsWith('SELECT 1 FROM "agent_outbox"')) return { rows: [] }
+      if (sql.includes('FROM "agent_outbox"') && sql.includes('"publishedAt","lastError"')) return { rows: [{
+        id: "dispatch-1", topic: "agent.turn.dispatch", aggregateId: "session-1", idempotencyKey: "turn-dispatch:turn-1",
+        payload: { turnId: "turn-1", sessionId: "session-1", ownerId: "worker-1" }, attemptCount: 3,
+        publishedAt: new Date("2030-01-01T00:00:15.000Z"), lastError: null,
+      }] }
+      if (sql.startsWith('INSERT INTO "agent_outbox"')) return { rows: [], rowCount: 0 }
+      return {}
+    })
+
+    await expect(reclaimExpiredTurns(fake.pool, now, 1)).rejects.toThrow("active_reviewed_fill_reclaim_receipt_unconfirmed")
+    expect(fake.calls.filter(([sql]) => sql === "BEGIN")).toHaveLength(2)
+    expect(fake.calls.filter(([sql]) => sql === "COMMIT")).toHaveLength(1)
+    expect(fake.calls.filter(([sql]) => sql === "ROLLBACK")).toHaveLength(1)
+    const turnCas = fake.calls.findIndex(([sql]) => sql.includes('WHERE turn."id" = stale."id"'))
+    const dispatchLock = fake.calls.findIndex(([sql]) => sql.includes('FROM "agent_outbox"') && sql.includes('"publishedAt","lastError"'))
+    const privateInsert = fake.calls.findIndex(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))
+    expect(dispatchLock).toBeGreaterThan(turnCas)
+    expect(fake.calls[dispatchLock]?.[0]).toContain("FOR UPDATE")
+    expect(fake.calls[dispatchLock]?.[1]).toEqual(["agent.turn.dispatch", "session-1", "turn-dispatch:turn-1"])
+    expect(privateInsert).toBeGreaterThan(dispatchLock)
+    expect(fake.calls.some(([sql]) => sql.includes('topic" = \'agent.turn.dispatch\''))).toBe(false)
   })
 
   it("leaves unresolved and legacy automation Turns to their AgentRun retry", async () => {

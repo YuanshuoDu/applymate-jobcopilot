@@ -4,6 +4,7 @@ import type { LeasePool, TurnJobPayload } from "./lease.js"
 import { OPEN_SESSION, RUNNABLE_SESSION } from "../session-gate.js"
 import { reclaimExpiredScheduledGateTurns } from "./recovery-scanner-scheduled-gate.js"
 import { beginReviewedFillRecoveryFence, reclaimExpiredReviewedFillTurns, rearmReviewedFillRecoveryDispatch } from "./recovery-scanner-reviewed-fill.js"
+import { recordActiveReviewedFillReclaimReceipt, type ActiveReviewedFillReclaimCas } from "./active-reviewed-fill-reclaim-receipt.js"
 import {
   payloadJson,
   TURN_DISPATCH_LINEAGE_ERROR,
@@ -20,9 +21,16 @@ export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: num
   const remaining = limit - reviewed.length
   if (remaining < 1) return reviewed
   const ordinary = await withTransaction(pool, async (client) => {
-    const result = await client.query<{ id: string; sessionId: string; leaseVersion: number }>(
+    const result = await client.query<ActiveReviewedFillReclaimCas & { hasReviewedGenerationCandidate: boolean }>(
       `WITH stale AS (
-         SELECT turn."id"
+         SELECT turn."id", turn."userId", turn."rootTaskId", turn."source", turn."executionMode",
+           turn."leaseOwnerId", turn."leaseStartedAt", turn."leaseExpiresAt", turn."leaseVersion", turn."revision",
+           session."userId" AS "sessionUserId", session."status" AS "sessionStatus",
+           EXISTS (SELECT 1 FROM "application_tasks" AS app
+             JOIN "application_task_events" AS generation ON generation."taskId"=app."id"
+               AND generation."type"='reviewed_fill_submit_generation_captured'
+             WHERE app."fillTurnId"=turn."id" AND app."sessionId"=turn."sessionId" AND app."userId"=turn."userId")
+             AS "hasReviewedGenerationCandidate"
          FROM "agent_turns" AS turn
          JOIN "agent_sessions" AS session
            ON session."id" = turn."sessionId"
@@ -42,16 +50,29 @@ export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: num
            "revision" = "revision" + 1, "completedAt" = NULL, "updatedAt" = $1
        FROM stale
        WHERE turn."id" = stale."id"
+         AND turn."userId" = stale."userId"
+         AND turn."rootTaskId" IS NOT DISTINCT FROM stale."rootTaskId"
+         AND turn."leaseOwnerId" IS NOT DISTINCT FROM stale."leaseOwnerId"
+         AND turn."leaseStartedAt" IS NOT DISTINCT FROM stale."leaseStartedAt"
+         AND turn."leaseExpiresAt" IS NOT DISTINCT FROM stale."leaseExpiresAt"
+         AND turn."leaseVersion" = stale."leaseVersion" AND turn."revision" = stale."revision"
          AND (turn."source" <> 'automation' OR turn."executionMode" = 'canonical_task_graph')
          AND EXISTS (
            SELECT 1 FROM "agent_sessions" AS session
            WHERE session."id" = turn."sessionId"
              AND ${RUNNABLE_SESSION}
          )
-       RETURNING turn."id", turn."sessionId", turn."leaseVersion"`,
+       RETURNING turn."id", turn."sessionId", turn."leaseVersion" AS "queuedLeaseVersion",
+         turn."revision" AS "queuedRevision", stale."userId", stale."sessionUserId", stale."sessionStatus", stale."rootTaskId",
+         stale."source", stale."executionMode", stale."leaseOwnerId", stale."leaseStartedAt", stale."leaseExpiresAt",
+         stale."leaseVersion", stale."revision", stale."hasReviewedGenerationCandidate"`,
       [now, remaining],
     )
-    const reclaimed = result.rows.map((row) => ({ turnId: row.id, sessionId: row.sessionId, previousLeaseVersion: row.leaseVersion - 1 }))
+    for (const row of result.rows) {
+      if (row.hasReviewedGenerationCandidate === true) await recordActiveReviewedFillReclaimReceipt(client, row, now)
+    }
+    const reclaimed = result.rows.map((row) => ({ turnId: row.id, sessionId: row.sessionId,
+      previousLeaseVersion: (row.queuedLeaseVersion ?? row.leaseVersion) - 1 }))
     return [...reclaimed, ...await reclaimExpiredScheduledGateTurns(client, now, remaining - reclaimed.length)]
   })
   return [...reviewed, ...ordinary]
