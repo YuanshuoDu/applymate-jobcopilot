@@ -18,7 +18,7 @@ function fixture(value = listing, callId = "get-call", archiveId = ref) {
   const archive = {
     id: archiveId, userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId,
     parentTaskId: scope.parentTaskId, taskId: scope.taskId, attempt: scope.attemptCount, stepId: "step",
-    toolCallId: callId, sha256: prepared.sha256, byteCount: prepared.bytes, sanitizedJson: prepared.value,
+    toolCallId: callId, sha256: prepared.sha256, byteCount: prepared.bytes, sanitizedJson: prepared.value, stepStatus: "completed",
   }
   const output = { $ref: archive.id, sizeBytes: archive.byteCount, sha256: archive.sha256 }
   const items = [
@@ -55,7 +55,7 @@ describe("readTaskGraphScoutJobGetArchives", () => {
       .resolves.toEqual(new Map([[archive.toolCallId, { job: { id: jobId, source: "greenhouse", location: "Dublin, Ireland" } }]]))
 
     const [sql, values] = db.query.mock.calls[0]!
-    expect(sql).toContain('AND step."attempt" = $7 AND task."attemptCount" = $7')
+    expect(sql).toContain('AND step."attempt" = $7 AND step."status" = \'completed\' AND task."attemptCount" = $7')
     expect(sql).toContain('archive."stepId" = expected."stepId"')
     expect(sql).toContain('archive."toolCallId" = expected."callId"')
     expect(sql).toContain('AND archive."userId" = $6 AND session."userId" = $6 AND turn."userId" = $6')
@@ -68,7 +68,7 @@ describe("readTaskGraphScoutJobGetArchives", () => {
   it.each([
     ["id", "other-reference"], ["userId", "other-user"], ["sessionId", "other-session"], ["turnId", "other-turn"],
     ["rootTaskId", "other-root"], ["parentTaskId", "other-parent"], ["taskId", "other-task"], ["attempt", 1],
-    ["stepId", "other-step"], ["toolCallId", "other-call"], ["sha256", "0".repeat(64)], ["byteCount", 1],
+    ["stepId", "other-step"], ["stepStatus", "failed"], ["toolCallId", "other-call"], ["sha256", "0".repeat(64)], ["byteCount", 1],
   ])("rejects a mismatched persisted %s", async (key, value) => {
     const { archive, items, outcomes } = fixture(), db = client([{ ...archive, [key]: value }])
     await expect(readTaskGraphScoutJobGetArchives(db.client, scope, items, outcomes, [], 4096))

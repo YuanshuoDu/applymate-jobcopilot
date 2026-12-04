@@ -75,7 +75,7 @@ export async function readTaskGraphScoutJobGetArchives(
   const bindings = [...requests.values()].map(({ ref, stepId, callId, byteCount, sha256 }) => ({ ref, stepId, callId, byteCount, sha256 }))
   const result = await client.query<Row>(`SELECT archive."id", archive."userId", archive."sessionId", archive."turnId",
       archive."taskId", archive."stepId", archive."toolCallId", archive."sanitizedJson", archive."sha256", archive."byteCount",
-      task."rootTaskId", task."parentTaskId", step."attempt"
+      task."rootTaskId", task."parentTaskId", step."attempt", step."status" AS "stepStatus"
     FROM jsonb_to_recordset($8::jsonb) AS expected(ref text, "stepId" text, "callId" text, "byteCount" integer, sha256 text)
     JOIN "agent_tool_result_references" AS archive ON archive."id" = expected.ref AND archive."stepId" = expected."stepId"
       AND archive."toolCallId" = expected."callId" AND archive."sha256" = expected.sha256 AND archive."byteCount" = expected."byteCount"
@@ -87,7 +87,8 @@ export async function readTaskGraphScoutJobGetArchives(
     WHERE archive."taskId" = $1 AND archive."sessionId" = $2 AND archive."turnId" = $3
       AND task."rootTaskId" = $4 AND turn."rootTaskId" = $4 AND task."parentTaskId" = $5
       AND archive."userId" = $6 AND session."userId" = $6 AND turn."userId" = $6
-      AND step."attempt" = $7 AND task."attemptCount" = $7 AND task."role" = 'scout' AND task."taskType" = 'job_discovery'
+      AND step."attempt" = $7 AND step."status" = 'completed' AND task."attemptCount" = $7
+      AND task."role" = 'scout' AND task."taskType" = 'job_discovery'
       AND octet_length(archive."sanitizedJson"::text) <= expected."byteCount" * 2
     LIMIT $9`,
   [scope.taskId, scope.sessionId, scope.turnId, scope.rootTaskId, scope.parentTaskId, scope.userId, scope.attemptCount,
@@ -100,7 +101,7 @@ export async function readTaskGraphScoutJobGetArchives(
     const request = typeof row.id === "string" ? requests.get(row.id) : undefined
     if (!request || row.userId !== scope.userId || row.sessionId !== scope.sessionId || row.turnId !== scope.turnId
       || row.taskId !== scope.taskId || row.rootTaskId !== scope.rootTaskId || row.parentTaskId !== scope.parentTaskId
-      || row.attempt !== scope.attemptCount || row.stepId !== request.stepId || row.toolCallId !== request.callId
+      || row.attempt !== scope.attemptCount || row.stepStatus !== "completed" || row.stepId !== request.stepId || row.toolCallId !== request.callId
       || row.byteCount !== request.byteCount || row.sha256 !== request.sha256) throw invalidArchive()
     if (outputs.has(request.callId)) throw new Error("task_graph_verification_archive_ambiguous")
     const prepared = prepareToolResultJson(row.sanitizedJson, JOBS_GET, scope.taskId, scope.attemptCount, "task")
