@@ -128,7 +128,7 @@ describe("reviewed fill delivery display", () => {
       ...h.task, id: `other-${index}`, status: "submitted", checkpoint: null,
     }))])
     await expect(read(h)).resolves.toEqual({ tasks: [{ id: applicationTaskId, reviewedFillDelivery: "pending" }] })
-    expect(h.preTasks).toHaveBeenCalledWith(expect.objectContaining({ where: { userId, sessionId }, orderBy: { updatedAt: "desc" }, take: 20 }))
+    expect(h.preTasks).toHaveBeenCalledWith(expect.objectContaining({ where: { userId, sessionId }, orderBy: [{ updatedAt: "desc" }, { id: "desc" }], take: 20 }))
     expect(h.preRead).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ taskId: { in: [applicationTaskId] } }) }))
   })
 

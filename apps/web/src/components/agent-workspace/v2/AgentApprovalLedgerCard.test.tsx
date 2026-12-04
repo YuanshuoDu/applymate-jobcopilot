@@ -43,8 +43,7 @@ describe('AgentApprovalLedgerCard', () => {
     vi.stubGlobal('window', events)
     const handler = vi.fn()
     events.addEventListener('applymate:sessions-changed', handler)
-    notifyReviewedFillApproval({ currentEpoch: 2, requestEpoch: 2, selectionKey: 'current', requestSelectionKey: 'current',
-      sessionId: 'session-1', ledgerSessionId: 'session-1',
+    notifyReviewedFillApproval({ sessionId: 'session-1', ledgerSessionId: 'session-1',
       actionRef: { action: 'review_application', approvalId: 'reviewed-application-review:turn-1', turnId: 'turn-1', taskId: 'task-1' },
       decision: 'approved', result: { disposition } })
     expect(handler).toHaveBeenCalledOnce()
@@ -52,22 +51,19 @@ describe('AgentApprovalLedgerCard', () => {
     expect(event.detail).toEqual({ sessionId: 'session-1' })
   })
 
-  it('does not refresh for another action, rejection, failed response, wrong identity, or stale selection', () => {
+  it('does not refresh for another action, rejection, failed response, or wrong identity', () => {
     const events = new EventTarget()
     vi.stubGlobal('window', events)
     const handler = vi.fn()
     events.addEventListener('applymate:sessions-changed', handler)
     const actionRef = { action: 'review_application', approvalId: 'reviewed-application-review:turn-1', turnId: 'turn-1', taskId: 'task-1' }
-    const input = { currentEpoch: 2, requestEpoch: 2, selectionKey: 'current', requestSelectionKey: 'current',
-      sessionId: 'session-1', ledgerSessionId: 'session-1', actionRef, decision: 'approved' as const, result: { disposition: 'resolved' as const } }
+    const input = { sessionId: 'session-1', ledgerSessionId: 'session-1', actionRef, decision: 'approved' as const, result: { disposition: 'resolved' as const } }
     notifyReviewedFillApproval({ ...input, actionRef: { ...actionRef, action: 'submit_application' } })
     notifyReviewedFillApproval({ ...input, decision: 'rejected' })
     notifyReviewedFillApproval({ ...input, result: null })
     notifyReviewedFillApproval({ ...input, actionRef: { ...actionRef, approvalId: 'reviewed-application-review:other' } })
     notifyReviewedFillApproval({ ...input, actionRef: { ...actionRef, taskId: null } })
     notifyReviewedFillApproval({ ...input, ledgerSessionId: 'session-2' })
-    notifyReviewedFillApproval({ ...input, currentEpoch: 3 })
-    notifyReviewedFillApproval({ ...input, selectionKey: 'new-selection' })
     expect(handler).not.toHaveBeenCalled()
   })
 
@@ -93,7 +89,7 @@ describe('AgentApprovalLedgerCard', () => {
     expect((listener.mock.calls[0]![0] as CustomEvent).detail).toEqual({ sessionId: 'session-1' })
   })
 
-  it('discards the actual decision response after the selection or Session changes', async () => {
+  it('refreshes the original Session but discards feedback after the selection or Session changes', async () => {
     const events = new EventTarget()
     vi.stubGlobal('window', events)
     const listener = vi.fn(), accepted = vi.fn()
@@ -118,7 +114,37 @@ describe('AgentApprovalLedgerCard', () => {
     await vi.waitFor(() => expect(mocks.post).toHaveBeenCalledOnce())
     await Promise.resolve()
     expect(accepted).not.toHaveBeenCalled()
-    expect(listener).not.toHaveBeenCalled()
+    expect(listener).toHaveBeenCalledOnce()
+    expect((listener.mock.calls[0]![0] as CustomEvent).detail).toEqual({ sessionId: 'session-1' })
+  })
+
+  it.each(['resolved', 'duplicate'] as const)('refreshes after an SSE resolution precedes the %s HTTP response', async disposition => {
+    const events = new EventTarget()
+    vi.stubGlobal('window', events)
+    const listener = vi.fn(), accepted = vi.fn(), feedback = vi.fn()
+    events.addEventListener('applymate:sessions-changed', listener)
+    let resolve!: (value: { disposition: typeof disposition }) => void
+    mocks.post.mockReturnValue(new Promise(done => { resolve = done }))
+    let decision: ((action: { action: string; approvalId: string; turnId: string; taskId: string }, revision: number, decision: 'approved') => void) | undefined
+    const refs: Array<{ current: unknown }> = []
+    let index = 0, stateIndex = 0
+    mocks.hooks = {
+      useState: initial => [initial, stateIndex++ % 2 === 1 ? feedback : vi.fn()],
+      useRef: initial => (refs[index++] ??= { current: initial }), useEffect: () => undefined,
+      useCallback: callback => { decision = callback as typeof decision; return callback },
+    }
+    const action = { action: 'review_application', approvalId: 'reviewed-application-review:turn-1', turnId: 'turn-1', taskId: 'task-1' }
+    const before = { ...ledger(), pendingActions: [action] }
+    AgentApprovalLedgerCard({ ...cardProps(before), onAccepted: accepted })
+    decision!(action, 7, 'approved')
+    expect(feedback).toHaveBeenCalledTimes(1)
+    index = 0
+    AgentApprovalLedgerCard({ ...cardProps({ ...before, pendingActions: [] }), onAccepted: accepted })
+    resolve({ disposition })
+    await vi.waitFor(() => expect(listener).toHaveBeenCalledOnce())
+    expect((listener.mock.calls[0]![0] as CustomEvent).detail).toEqual({ sessionId: 'session-1' })
+    expect(accepted).not.toHaveBeenCalled()
+    expect(feedback).toHaveBeenCalledTimes(1)
   })
 
   it('does not notify or accept when the real decision handler rejects', async () => {
@@ -145,7 +171,7 @@ describe('AgentApprovalLedgerCard', () => {
     expect(listener).not.toHaveBeenCalled()
   })
 
-  it('does not notify after unmount while retaining the existing acceptance callback', async () => {
+  it('refreshes the original Session after unmount while retaining the existing acceptance callback', async () => {
     const events = new EventTarget()
     vi.stubGlobal('window', events)
     const listener = vi.fn(), accepted = vi.fn()
@@ -165,7 +191,8 @@ describe('AgentApprovalLedgerCard', () => {
     cleanups.forEach(cleanup => { if (cleanup) cleanup() })
     resolve({ disposition: 'resolved' })
     await vi.waitFor(() => expect(accepted).toHaveBeenCalledOnce())
-    expect(listener).not.toHaveBeenCalled()
+    expect(listener).toHaveBeenCalledOnce()
+    expect((listener.mock.calls[0]![0] as CustomEvent).detail).toEqual({ sessionId: 'session-1' })
   })
 
   it('renders translated safe status without receipt material or actions', () => {

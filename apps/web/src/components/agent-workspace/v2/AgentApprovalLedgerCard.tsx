@@ -21,17 +21,15 @@ type BooleanById = Record<string, boolean>
 type FeedbackById = Record<string, ApprovalActionFeedback | undefined>
 
 type ReviewedDecisionNotification = {
-  currentEpoch: number; requestEpoch: number; selectionKey: string; requestSelectionKey: string
   sessionId: string; ledgerSessionId: string; actionRef: ApprovalLedgerActionRef
   decision: ApprovalDecision; result: ApprovalActionResult | null
 }
 
 /** A refresh hint only; no receipt or authority leaves the current Session. */
 export function notifyReviewedFillApproval(input: ReviewedDecisionNotification): void {
-  const { currentEpoch, requestEpoch, selectionKey, requestSelectionKey, sessionId, ledgerSessionId, actionRef, decision, result } = input
+  const { sessionId, ledgerSessionId, actionRef, decision, result } = input
   const identifier = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.trim() === value
-  if (!isCurrentAgentApprovalRequest(currentEpoch, requestEpoch, selectionKey, requestSelectionKey)
-    || !result || (result.disposition !== 'resolved' && result.disposition !== 'duplicate')
+  if (!result || (result.disposition !== 'resolved' && result.disposition !== 'duplicate')
     || decision !== 'approved' || actionRef.action !== 'review_application' || !identifier(sessionId) || ledgerSessionId !== sessionId
     || !identifier(actionRef.turnId) || !identifier(actionRef.taskId)
     || actionRef.approvalId !== `reviewed-application-review:${actionRef.turnId}`) return
@@ -52,7 +50,6 @@ export function AgentApprovalLedgerCard({ ledger, sessionId, turns, onAccepted, 
   const { t } = useI18n()
   const [submitting, setSubmitting] = useState<BooleanById>({})
   const [feedback, setFeedback] = useState<FeedbackById>({})
-  const mountedRef = useRef(true)
   const requestEpochRef = useRef(0)
   const previousSelectionKeyRef = useRef('')
   const submittingKeysRef = useRef(new Set<string>())
@@ -63,13 +60,6 @@ export function AgentApprovalLedgerCard({ ledger, sessionId, turns, onAccepted, 
     previousSelectionKeyRef.current = selectionKey
     requestEpochRef.current += 1
   }
-
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
 
   useEffect(() => {
     setSubmitting({})
@@ -86,9 +76,9 @@ export function AgentApprovalLedgerCard({ ledger, sessionId, turns, onAccepted, 
     setSubmitting(current => ({ ...current, [actionRef.approvalId]: true }))
     setFeedback(current => ({ ...current, [actionRef.approvalId]: undefined }))
     void postAgentApprovalDecision({ sessionId, actionRef, expectedRevision, decision, clientMessageId }).then(result => {
+      notifyReviewedFillApproval({ sessionId, ledgerSessionId: ledger.sessionId, actionRef, decision, result })
       if (!isCurrentAgentApprovalRequest(requestEpochRef.current, requestEpoch, selectionKey, requestSelectionKey)) return
       setFeedback(current => ({ ...current, [actionRef.approvalId]: result.disposition === 'duplicate' ? 'duplicate' : 'accepted' }))
-      if (mountedRef.current) notifyReviewedFillApproval({ currentEpoch: requestEpochRef.current, requestEpoch, selectionKey, requestSelectionKey, sessionId, ledgerSessionId: ledger.sessionId, actionRef, decision, result })
       onAccepted()
     }).catch(() => {
       if (isCurrentAgentApprovalRequest(requestEpochRef.current, requestEpoch, selectionKey, requestSelectionKey)) setFeedback(current => ({ ...current, [actionRef.approvalId]: 'failed' }))

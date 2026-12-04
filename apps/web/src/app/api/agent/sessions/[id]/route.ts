@@ -143,7 +143,7 @@ export async function GET(req: NextRequest, ctx: RouteCtx) {
     optionalControlPlane(
       () => db.applicationTask.findMany({
         where: { userId: auth.userId, sessionId: id },
-        orderBy: { updatedAt: "desc" },
+        orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
         take: 20,
         select: { id: true, status: true, checkpoint: true, error: true, question: true, job: { select: { company: true, role: true } } },
       }),
