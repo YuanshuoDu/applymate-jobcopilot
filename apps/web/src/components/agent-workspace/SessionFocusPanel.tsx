@@ -9,9 +9,9 @@ import { useI18n } from '@/lib/i18n'
 import { budgetViewState } from './agent-workspace-projection'
 import { SessionStatusCards } from './SessionStatusCards'
 import { SubmissionRecoveryControl } from './SubmissionRecoveryControl'
+import { hasReviewedFillCandidate, useReviewedFillDelivery } from './session-reviewed-fill-delivery'
 import { focusQuestionOptions } from './session-focus-parts'
 import type { TimelineConnection } from './v2/timeline-reducer'
-
 /** Revalidate the session detail once a previously connected timeline returns. */
 export function useApplicationOutcomeReconnect(sessionId: string | null, connection: TimelineConnection) {
   const previous = React.useRef<{ sessionId: string | null; phase: TimelineConnection }>({ sessionId: null, phase: 'idle' })
@@ -24,7 +24,6 @@ export function useApplicationOutcomeReconnect(sessionId: string | null, connect
   }, [sessionId, connection])
 }
 
-interface DetailResponse { session: AgentSessionDetail }
 function formWaitId(question: unknown): string | null { const waitId = question && typeof question === 'object' && !Array.isArray(question) ? (question as Record<string, unknown>).waitId : null; return typeof waitId === 'string' && waitId.trim() ? waitId : null }
 export function formAnswerDraftKey(taskId: string, waitId: string, field: string) { return `${taskId}:${waitId}:${field}` }
 export function RetryApplicationFillButton({ sessionId, taskId }: { sessionId: string; taskId: string }) {
@@ -53,11 +52,12 @@ export function SessionFocusPanel({ sessionId, onAttentionChange }: { sessionId:
 }
 function SessionFocusPanelInner({ sessionId, onAttentionChange }: { sessionId: string; onAttentionChange?: AttentionCallback }) {
   const { t } = useI18n()
-  const { data, loading, error, refetch } = useApi<DetailResponse>(`/api/agent/sessions/${encodeURIComponent(sessionId)}`, { cache: false, latestOnly: true })
+  const { data, loading, error, refetch } = useApi<{ session: AgentSessionDetail }>(`/api/agent/sessions/${encodeURIComponent(sessionId)}`, { cache: false, latestOnly: true })
   const session = data?.session?.id === sessionId ? data.session : undefined
   const approvals = session?.approvals ?? []
-  const applicationTasks = session?.applicationTasks ?? []; const reviewedCandidate = applicationTasks.some(task => task.status === 'waiting_for_user' && task.checkpoint === 'materials_ready')
-  const { data: reviewedDelivery, loading: reviewedLoading, error: reviewedError, refetch: refetchReviewedDelivery } = useApi<{ tasks: Array<{ id: string; reviewedFillDelivery: 'pending' | 'unavailable' }> }>(`/api/agent/application-tasks?projection=reviewed-fill-delivery&sessionId=${encodeURIComponent(sessionId)}`, { cache: false, latestOnly: true, enabled: reviewedCandidate })
+  const applicationTasks = session?.applicationTasks ?? []
+  const reviewedCandidate = hasReviewedFillCandidate(session)
+  const { data: reviewedDelivery, loading: reviewedLoading, error: reviewedError } = useReviewedFillDelivery(sessionId, reviewedCandidate, refetch)
   const hasApplicationFillRetryCandidate = applicationTasks.some(isRetryableApplicationFill)
   const { data: retryReadiness, loading: retryReadinessLoading, refetch: refetchRetryReadiness } = useApi<{ tasks: Array<{ id: string; cancelledFillRetryReady: boolean }> }>(`/api/agent/application-tasks?projection=cancelled-fill-retry&sessionId=${encodeURIComponent(sessionId)}`, { cache: false, enabled: hasApplicationFillRetryCandidate })
   const hasCancelledByUserRetryCandidate = applicationTasks.some(task => task.status === 'cancelled' && task.checkpoint === 'cancelled_by_user')
@@ -81,13 +81,13 @@ function SessionFocusPanelInner({ sessionId, onAttentionChange }: { sessionId: s
   React.useEffect(() => {
     const refresh = (event: Event) => {
       if (event instanceof CustomEvent && event.detail?.sessionId !== sessionId) return
-      void refetch(); void refetchReviewedDelivery()
+      void refetch()
       if (hasCancelledByUserRetryCandidate) void refetchRetryReadiness()
     }
     window.addEventListener('applymate:sessions-changed', refresh)
-    const stopPolling = startApplicationFillRetryPolling(needsApplicationFillRetryReadiness, () => { void refetchRetryReadiness() }); const stopReviewedPolling = startApplicationFillRetryPolling(reviewedCandidate, () => { void refetch(); void refetchReviewedDelivery() })
-    return () => { window.removeEventListener('applymate:sessions-changed', refresh); stopPolling(); stopReviewedPolling() }
-  }, [sessionId, refetch, refetchReviewedDelivery, refetchRetryReadiness, hasCancelledByUserRetryCandidate, needsApplicationFillRetryReadiness, reviewedCandidate])
+    const stopPolling = startApplicationFillRetryPolling(needsApplicationFillRetryReadiness, () => { void refetchRetryReadiness() })
+    return () => { window.removeEventListener('applymate:sessions-changed', refresh); stopPolling() }
+  }, [sessionId, refetch, refetchRetryReadiness, hasCancelledByUserRetryCandidate, needsApplicationFillRetryReadiness])
   async function cancelApplicationTask(id: string) {
     const response = await fetch(`/api/agent/application-tasks?id=${encodeURIComponent(id)}`, { method: 'DELETE' })
     if (response.ok) {
@@ -143,7 +143,8 @@ function SessionFocusPanelInner({ sessionId, onAttentionChange }: { sessionId: s
         {applicationTasks.map(task => {
           const fields = task.status === 'waiting_for_user' && task.checkpoint === 'form_answer_required' ? formQuestionFields(task.question) : []
           const waitId = formWaitId(task.question)
-          const retryableFill = isRetryableApplicationFill(task); const reviewedStatus = !reviewedLoading && !reviewedError ? reviewedFillDeliveryStatus(task, reviewedDelivery?.tasks) : null
+          const retryableFill = isRetryableApplicationFill(task)
+          const reviewedStatus = reviewedCandidate && !reviewedLoading && !reviewedError ? reviewedFillDeliveryStatus(task, reviewedDelivery?.tasks) : null
           return (
           <div key={task.id} style={rowStyle}>
             <div style={{ minWidth: 0, flex: 1 }}>

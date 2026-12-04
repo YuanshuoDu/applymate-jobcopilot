@@ -47,8 +47,12 @@ function harness() {
     subAgentTask: { findFirst: vi.fn().mockResolvedValue(root) }, agentInput: { findFirst: vi.fn().mockResolvedValue(null) },
     agentTurn: { findFirst: vi.fn(({ where }: { where: { id?: string } }) => Promise.resolve(where.id === predecessorTurnId ? review : null)) },
   }
-  const db = { $transaction: vi.fn((work: (client: typeof tx) => unknown) => work(tx)) }
-  return { tx, db: db as unknown as PrismaClient, task, approval, outbox, event, wait, review }
+  const preRead = vi.fn().mockResolvedValue([approval])
+  const preTasks = vi.fn().mockResolvedValue([task])
+  const preOutbox = vi.fn().mockResolvedValue([outbox])
+  const transaction = vi.fn((work: (client: typeof tx) => unknown) => work(tx))
+  const db = { agentApproval: { findMany: preRead }, applicationTask: { findMany: preTasks }, agentOutbox: { findMany: preOutbox }, $transaction: transaction }
+  return { tx, db: db as unknown as PrismaClient, preRead, preTasks, preOutbox, transaction, task, approval, outbox, event, wait, review }
 }
 
 const read = (h: ReturnType<typeof harness>) => readReviewedFillDeliveryStatuses(h.db, userId, sessionId)
@@ -58,6 +62,8 @@ describe("reviewed fill delivery display", () => {
     const h = harness()
     await expect(read(h)).resolves.toEqual({ tasks: [{ id: applicationTaskId, reviewedFillDelivery: "pending" }] })
     expect(h.tx.$queryRaw).toHaveBeenCalledTimes(3)
+    expect(h.preRead.mock.invocationCallOrder[0]).toBeLessThan(mocks.fence.mock.invocationCallOrder[0]!)
+    expect(h.preRead).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ userId, sessionId, type: "review_application", status: "approved" }), take: 101 }))
     expect(mocks.fence.mock.invocationCallOrder[0]).toBeLessThan(h.tx.$queryRaw.mock.invocationCallOrder[0]!)
     const finalRead = h.tx.$queryRaw.mock.calls[1]![0]
     expect(finalRead.sql).toContain('outbox."publishedAt" IS NULL')
@@ -69,6 +75,78 @@ describe("reviewed fill delivery display", () => {
     expect(h.tx.applicationTaskEvent.findMany).toHaveBeenCalledTimes(2)
     expect(mocks.classify).toHaveBeenCalledWith(h.tx, expect.objectContaining({ published: false }), jobId, sourceTurnId, expect.any(Object))
   })
+  it.each(["ordinary", "unapproved", "foreign", "wrong-session", "wrong-key", "wrong-call", "expired", "consumed", "duplicate", "overbound", "read-error"])(
+    "avoids the fence and transaction for %s pre-read", async kind => {
+      const h = harness()
+      switch (kind) {
+        case "ordinary": h.preRead.mockResolvedValue([]); break
+        case "unapproved": h.preRead.mockResolvedValue([{ ...h.approval, status: "pending" }]); break
+        case "foreign": h.preRead.mockResolvedValue([{ ...h.approval, userId: "foreign" }]); break
+        case "wrong-session": h.preRead.mockResolvedValue([{ ...h.approval, sessionId: "foreign" }]); break
+        case "wrong-key": h.preRead.mockResolvedValue([{ ...h.approval, id: "legacy" }]); break
+        case "wrong-call": h.preRead.mockResolvedValue([{ ...h.approval, toolCallId: "foreign" }]); break
+        case "expired": h.preRead.mockResolvedValue([{ ...h.approval, expiresAt: new Date(0) }]); break
+        case "consumed": h.preRead.mockResolvedValue([{ ...h.approval, consumedAt: new Date() }]); break
+        case "duplicate": h.preRead.mockResolvedValue([h.approval, h.approval]); break
+        case "overbound": h.preRead.mockResolvedValue(Array.from({ length: 101 }, () => h.approval)); break
+        case "read-error": h.preRead.mockRejectedValue(new Error("private error")); break
+      }
+      await expect(read(h)).resolves.toEqual({ tasks: [] })
+      expect(mocks.fence).not.toHaveBeenCalled(); expect(h.transaction).not.toHaveBeenCalled()
+    },
+  )
+  it.each(["no-task", "foreign-task", "bound-task", "task-overbound", "no-outbox", "foreign-outbox", "published-outbox", "duplicate-outbox", "outbox-overbound"])(
+    "avoids the fence when the pre-lock %s does not match", async kind => {
+      const h = harness()
+      switch (kind) {
+        case "no-task": h.preTasks.mockResolvedValue([]); break
+        case "foreign-task": h.preTasks.mockResolvedValue([{ ...h.task, sessionId: "foreign" }]); break
+        case "bound-task": h.preTasks.mockResolvedValue([{ ...h.task, fillTurnId: "fill" }]); break
+        case "task-overbound": h.preTasks.mockResolvedValue(Array.from({ length: 101 }, () => h.task)); break
+        case "no-outbox": h.preOutbox.mockResolvedValue([]); break
+        case "foreign-outbox": h.preOutbox.mockResolvedValue([{ ...h.outbox, payload: { ...h.outbox.payload, userId: "foreign" } }]); break
+        case "published-outbox": h.preOutbox.mockResolvedValue([{ ...h.outbox, publishedAt: new Date() }]); break
+        case "duplicate-outbox": h.preOutbox.mockResolvedValue([h.outbox, h.outbox]); break
+        case "outbox-overbound": h.preOutbox.mockResolvedValue(Array.from({ length: 101 }, () => h.outbox)); break
+      }
+      await expect(read(h)).resolves.toEqual({ tasks: [] })
+      expect(mocks.fence).not.toHaveBeenCalled()
+      expect(h.transaction).not.toHaveBeenCalled()
+    },
+  )
+  it("rechecks the original outbox under lock after a valid pre-lock hint changes", async () => {
+    const h = harness()
+    h.tx.agentOutbox.findMany.mockResolvedValue([{ ...h.outbox, publishedAt: new Date() }])
+    await expect(read(h)).resolves.toEqual({ tasks: [] })
+    expect(mocks.fence).toHaveBeenCalledOnce()
+    expect(mocks.classify).not.toHaveBeenCalled()
+  })
+
+  it("limits receipt nominations to the 20 current Session cards, not old receipts", async () => {
+    const h = harness()
+    h.preTasks.mockResolvedValue([h.task, ...Array.from({ length: 19 }, (_, index) => ({
+      ...h.task, id: `other-${index}`, status: "submitted", checkpoint: null,
+    }))])
+    await expect(read(h)).resolves.toEqual({ tasks: [{ id: applicationTaskId, reviewedFillDelivery: "pending" }] })
+    expect(h.preTasks).toHaveBeenCalledWith(expect.objectContaining({ where: { userId, sessionId }, orderBy: { updatedAt: "desc" }, take: 20 }))
+    expect(h.preRead).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ taskId: { in: [applicationTaskId] } }) }))
+  })
+
+  it("does not trust a replacement outbox row after the pre-lock hint", async () => {
+    const h = harness()
+    h.tx.agentOutbox.findMany.mockResolvedValue([{ ...h.outbox, id: "replacement-outbox" }])
+    await expect(read(h)).resolves.toEqual({ tasks: [] })
+    expect(mocks.fence).toHaveBeenCalledOnce()
+    expect(mocks.classify).not.toHaveBeenCalled()
+  })
+
+  it("revalidates the nominated approval after the fence rather than accepting a replacement", async () => {
+    const h = harness()
+    h.tx.agentApproval.findMany.mockResolvedValue([{ ...h.approval, id: "reviewed-application-review:new", turnId: "new" }])
+    await expect(read(h)).resolves.toEqual({ tasks: [] })
+    expect(mocks.fence).toHaveBeenCalledOnce(); expect(mocks.classify).not.toHaveBeenCalled()
+  })
+
   it("includes a verified deferred predecessor", async () => {
     const h = harness()
     h.tx.agentTurn.findFirst.mockResolvedValueOnce({ ...h.review, status: "in_progress" })

@@ -7,6 +7,9 @@ import { lockOpenSession } from "../control-plane/commands/transaction"
 import { inspectReviewedFillHandoff } from "./reviewed-fill-handoff"
 
 const MAX_CANDIDATES = 100
+function validId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 256 && value.trim() === value
+}
 export type ReviewedFillDeliveryStatuses = { tasks: Array<{ id: string; reviewedFillDelivery: "pending" | "unavailable" }> }
 
 /** Advisory only: this never grants dispatch or Fill authority. */
@@ -16,11 +19,68 @@ export async function readReviewedFillDeliveryStatuses(
   const empty: ReviewedFillDeliveryStatuses = { tasks: [] }
   if (!userId || !sessionId || userId.trim() !== userId || sessionId.trim() !== sessionId || userId.length > 256 || sessionId.length > 256) return empty
   try {
+    // Match the Session card's visible window before looking at older receipts.
+    const taskHints = await db.applicationTask.findMany({ where: { userId, sessionId }, orderBy: { updatedAt: "desc" }, take: 20,
+      select: { id: true, userId: true, sessionId: true, jobId: true, status: true, checkpoint: true,
+        fillTurnId: true, fillTurnSessionId: true, fillTurnUserId: true, workerTaskId: true, startedAt: true, completedAt: true } })
+    if (taskHints.length > 20) return empty
+    const eligible = new Map(taskHints.filter(task => task.userId === userId && task.sessionId === sessionId
+      && task.status === "waiting_for_user" && task.checkpoint === "materials_ready" && task.fillTurnId === null
+      && task.fillTurnSessionId === null && task.fillTurnUserId === null && task.workerTaskId === null
+      && task.startedAt === null && task.completedAt === null).map(task => [task.id, task.jobId]))
+    if (eligible.size === 0) return empty
+    // Nominate only; all authority and current state are re-read inside the ordered transaction.
+    const candidates = await db.agentApproval.findMany({ where: { userId, sessionId, type: "review_application", status: "approved",
+      id: { startsWith: "reviewed-application-review:" }, taskId: { in: [...eligible.keys()] }, jobId: { not: null }, turnId: { not: null },
+      consumedAt: null, expiresAt: { gt: new Date() }, decidedAt: { not: null } }, take: MAX_CANDIDATES + 1,
+      select: { id: true, userId: true, sessionId: true, taskId: true, jobId: true, turnId: true,
+        type: true, status: true, toolCallId: true, consumedAt: true, expiresAt: true, decidedAt: true } })
+    if (candidates.length > MAX_CANDIDATES) return empty
+    const nominations = new Map<string, { approvalId: string; jobId: string; turnId: string; outboxId?: string }>()
+    const ambiguous = new Set<string>()
+    for (const candidate of candidates) {
+      if (candidate.userId !== userId || candidate.sessionId !== sessionId || candidate.type !== "review_application" || candidate.status !== "approved"
+        || candidate.consumedAt !== null || !validId(candidate.taskId) || !validId(candidate.jobId) || !validId(candidate.turnId)
+        || eligible.get(candidate.taskId) !== candidate.jobId || !reviewedFillHandoffIdempotencyKey(candidate.id) || candidate.id !== `reviewed-application-review:${candidate.turnId}`
+        || candidate.toolCallId !== `review_application:${candidate.turnId}`
+        || !(candidate.expiresAt instanceof Date) || !Number.isFinite(candidate.expiresAt.getTime()) || candidate.expiresAt <= new Date()
+        || !(candidate.decidedAt instanceof Date) || !Number.isFinite(candidate.decidedAt.getTime()) || candidate.decidedAt >= candidate.expiresAt) continue
+      if (nominations.has(candidate.taskId)) {
+        nominations.delete(candidate.taskId)
+        ambiguous.add(candidate.taskId)
+        continue
+      }
+      if (!ambiguous.has(candidate.taskId)) {
+        nominations.set(candidate.taskId, { approvalId: candidate.id, jobId: candidate.jobId, turnId: candidate.turnId })
+      }
+    }
+    if (nominations.size === 0) return empty
+    const keys = [...nominations.values()].map(item => reviewedFillHandoffIdempotencyKey(item.approvalId)!)
+    const outboxHints = await db.agentOutbox.findMany({ where: { topic: REVIEWED_FILL_HANDOFF_TOPIC, aggregateId: sessionId,
+      idempotencyKey: { in: keys }, publishedAt: null }, take: MAX_CANDIDATES + 1,
+      select: { id: true, topic: true, aggregateId: true, idempotencyKey: true, payload: true, publishedAt: true } })
+    if (outboxHints.length > MAX_CANDIDATES) return empty
+    const keyCounts = new Map<string, number>()
+    for (const item of outboxHints) keyCounts.set(item.idempotencyKey, (keyCounts.get(item.idempotencyKey) ?? 0) + 1)
+    const matched = new Set<string>()
+    for (const item of outboxHints) {
+      if (item.publishedAt !== null || keyCounts.get(item.idempotencyKey) !== 1) continue
+      const { publishedAt: _publishedAt, ...value } = item
+      const row = parseReviewedFillHandoffOutboxRow(value)
+      const nomination = row && nominations.get(row.payload.applicationTaskId)
+      if (row && nomination && row.payload.userId === userId && row.payload.sessionId === sessionId
+        && row.payload.approvalId === nomination.approvalId && row.payload.predecessorTurnId === nomination.turnId) {
+        nomination.outboxId = row.id
+        matched.add(row.payload.applicationTaskId)
+      }
+    }
+    for (const id of nominations.keys()) if (!matched.has(id)) nominations.delete(id)
+    if (nominations.size === 0) return empty
     return await db.$transaction(async tx => {
       await acquireSourceMaterialFence(tx, [userId])
       await lockOpenSession(tx, sessionId, userId)
       const tasks = await tx.applicationTask.findMany({ where: {
-        userId, sessionId, status: "waiting_for_user", checkpoint: "materials_ready", fillTurnId: null,
+        id: { in: [...nominations.keys()] }, userId, sessionId, status: "waiting_for_user", checkpoint: "materials_ready", fillTurnId: null,
         fillTurnSessionId: null, fillTurnUserId: null, workerTaskId: null, startedAt: null, completedAt: null,
         job: { userId },
       }, take: MAX_CANDIDATES + 1, select: { id: true, userId: true, sessionId: true, jobId: true,
@@ -30,6 +90,8 @@ export async function readReviewedFillDeliveryStatuses(
       const result: ReviewedFillDeliveryStatuses = { tasks: [] }
       const now = new Date()
       for (const task of tasks) {
+        const nomination = nominations.get(task.id)
+        if (!nomination || nomination.jobId !== task.jobId) continue
         if (task.userId !== userId || task.sessionId !== sessionId || task.status !== "waiting_for_user" || task.checkpoint !== "materials_ready"
           || task.fillTurnId !== null || task.fillTurnSessionId !== null || task.fillTurnUserId !== null || task.workerTaskId !== null
           || task.startedAt !== null || task.completedAt !== null) continue
@@ -39,7 +101,8 @@ export async function readReviewedFillDeliveryStatuses(
             type: true, status: true, consumedAt: true, expiresAt: true } })
         if (approvals.length !== 1) continue
         const approval = approvals[0]!
-        if (approval.userId !== userId || approval.sessionId !== sessionId || approval.taskId !== task.id || approval.jobId !== task.jobId
+        if (approval.id !== nomination.approvalId || approval.turnId !== nomination.turnId
+          || approval.userId !== userId || approval.sessionId !== sessionId || approval.taskId !== task.id || approval.jobId !== task.jobId
           || approval.type !== "review_application" || approval.status !== "approved" || approval.consumedAt !== null
           || !(approval.expiresAt instanceof Date) || !Number.isFinite(approval.expiresAt.getTime()) || approval.expiresAt <= now
           || !approval.turnId || approval.id !== `reviewed-application-review:${approval.turnId}`) continue
@@ -47,7 +110,7 @@ export async function readReviewedFillDeliveryStatuses(
         if (!key) continue
         const rows = await tx.agentOutbox.findMany({ where: { topic: REVIEWED_FILL_HANDOFF_TOPIC, aggregateId: sessionId, idempotencyKey: key },
           take: 2, select: { id: true, topic: true, aggregateId: true, idempotencyKey: true, payload: true, publishedAt: true } })
-        if (rows.length !== 1 || rows[0]!.publishedAt !== null) continue
+        if (rows.length !== 1 || rows[0]!.publishedAt !== null || rows[0]!.id !== nomination.outboxId) continue
         const { publishedAt: _publishedAt, ...value } = rows[0]!
         const row = parseReviewedFillHandoffOutboxRow(value)
         if (!row || row.payload.userId !== userId || row.payload.sessionId !== sessionId || row.payload.applicationTaskId !== task.id
