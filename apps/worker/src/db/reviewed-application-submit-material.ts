@@ -29,6 +29,7 @@ type ArtifactRow = {
 }
 const REVIEWED_MANIFEST_SCHEMA = "agent-harness.application-submission.v2"
 const LEGACY_MANIFEST_SCHEMA = "agent-harness.application-submission.v1"
+const MAX_SOURCE_ID_LENGTH = 256 // Matches the shared reviewed fill binding ID limit.
 
 export type ReviewedApplicationSubmitMaterial = Readonly<{ artifactHash: string; reviewedCoverLetter?: string }>
 
@@ -44,7 +45,10 @@ export async function readReviewedApplicationSubmitSelection(client: Client, ide
 async function browserStartEvents(client: Client, identity: ApplicationSubmitIdentity): Promise<EventRow[]> {
   const result = await client.query<EventRow>(
     `SELECT "actor", "data", "createdAt" FROM "application_task_events" WHERE "taskId" = $1
-       AND "type" = 'reviewed_application_fill_browser_started' AND "data"->>'fillTurnId' = $2 LIMIT 2`,
+       AND "type" = 'reviewed_application_fill_browser_started'
+       AND ("data"->>'fillTurnId' = $2 OR jsonb_typeof("data"->'fillTurnId') IS DISTINCT FROM 'string'
+         OR length("data"->>'fillTurnId') NOT BETWEEN 1 AND ${MAX_SOURCE_ID_LENGTH}
+         OR ("data"->>'fillTurnId') ~ '^[[:space:]]|[[:space:]]$') LIMIT 2`,
     [identity.applicationTaskId, identity.fillTurnId],
   )
   return result.rows

@@ -43,6 +43,13 @@ const binding = {
 }
 const event = { actor: "worker", data: binding, createdAt: new Date("2099-01-02T03:04:00.000Z") }
 const selected = { reviewedApplicationMaterialSource: { schemaVersion: "agent-harness.v2.selected-job-reviewed-fill-source.v1", sourceTurnId: proof.sourceTurnId } }
+function eventFillTurnId(row: unknown): unknown {
+  if (!row || typeof row !== "object" || !("data" in row) || !row.data || typeof row.data !== "object") return undefined
+  return "fillTurnId" in row.data ? row.data.fillTurnId : undefined
+}
+function classifiableFillTurnId(value: unknown): boolean {
+  return typeof value === "string" && value.length > 0 && value.length <= 256 && value.trim() === value
+}
 
 async function fixture(options: {
   tasks?: unknown[]; fillers?: unknown[]; events?: unknown[]; artifact?: Record<string, unknown> | null;
@@ -66,7 +73,12 @@ async function fixture(options: {
     let rows: unknown[]
     if (sql.includes('FROM "application_tasks"')) rows = options.tasks ?? [task]
     else if (sql.includes('FROM "sub_agent_tasks"')) rows = options.fillers ?? [filler]
-    else if (sql.includes('FROM "application_task_events"')) rows = options.events ?? [event]
+    else if (sql.includes('FROM "application_task_events"')) {
+      rows = (options.events ?? [event]).filter(row => {
+        const fillTurnId = eventFillTurnId(row)
+        return fillTurnId === identity.fillTurnId || !classifiableFillTurnId(fillTurnId)
+      }).slice(0, 2)
+    }
     else if (sql.includes('FROM "agent_artifact"')) rows = options.artifact === null ? [] : [artifact]
     else throw new Error("Unexpected material proof query")
     return { rows, rowCount: rows.length }
@@ -140,6 +152,38 @@ describe("reviewed Worker submit material proof", () => {
     await expect(hasReviewedSubmissionEvidence(artifactEvidence.client, identity)).resolves.toBe(true)
     const legacy = await fixture({ events: [], artifact: { content: legacyManifest } })
     await expect(hasReviewedSubmissionEvidence(legacy.client, identity)).resolves.toBe(false)
+  })
+
+  it.each([
+    { label: "missing", missing: true }, { label: "null", fillTurnId: null }, { label: "number", fillTurnId: 7 },
+    { label: "object", fillTurnId: {} }, { label: "empty", fillTurnId: "" },
+    { label: "overlong", fillTurnId: "x".repeat(257) }, { label: "padded", fillTurnId: " previous-fill-turn " },
+  ])("keeps same-task malformed browser-start ID ($label) as blocking evidence", async testCase => {
+    let data: unknown
+    if (testCase.missing) {
+      const { fillTurnId: omitted, ...withoutFillTurnId } = binding
+      void omitted
+      data = withoutFillTurnId
+    } else data = { ...binding, fillTurnId: testCase.fillTurnId }
+    const malformedEvent = { ...event, data }
+    const evidence = await fixture({ events: [malformedEvent], artifact: null })
+    await expect(hasReviewedSubmissionEvidence(evidence.client, identity)).resolves.toBe(true)
+    const eventQuery = evidence.query.mock.calls.find(([sql]) => sql.includes('FROM "application_task_events"'))?.[0]
+    expect(eventQuery).toContain("jsonb_typeof(\"data\"->'fillTurnId') IS DISTINCT FROM 'string'")
+    expect(eventQuery).toContain("length(\"data\"->>'fillTurnId') NOT BETWEEN 1 AND 256")
+
+    const selectedSource = await fixture({ events: [malformedEvent] })
+    await expect(selectedSource.read()).resolves.toBeNull()
+    expect(readSelectedJobReviewedArtifactWithClient).not.toHaveBeenCalled()
+  })
+
+  it("ignores a well-formed same-task historical Fill Turn while binding the current event", async () => {
+    const historical = { ...event, data: { ...binding, fillTurnId: "previous-fill-turn" } }
+    const current = await fixture({ events: [historical, event] })
+    await expect(current.read()).resolves.toEqual({ artifactHash: current.approval.resourceHash, reviewedCoverLetter: content })
+
+    const onlyHistory = await fixture({ events: [historical], artifact: null })
+    await expect(hasReviewedSubmissionEvidence(onlyHistory.client, identity)).resolves.toBe(false)
   })
 
   it("exports a client-bound artifact classifier for downstream exact-source fences", async () => {
