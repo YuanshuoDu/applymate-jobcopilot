@@ -5,6 +5,7 @@ import type { ExecutionOwnerFence } from "../execution-owner.js"
 import { finalizeTurn, serializeFinalResponse } from "../finalizer.js"
 import { NoProgressError } from "../progress.js"
 import { signalWasInterrupted } from "../interrupt/registry.js"
+import { isOrphanModelEffectFence } from "./turn-orphan-model-effect-close.js"
 import { isSessionPauseRequestedError } from "../session-gate.js"
 import { cleanupFailedRootTaskGraph } from "../subagents/task-graph-pg-root-failure-cleanup.js"
 import { assertSessionWorkAdmission } from "../session-gate.js"
@@ -161,6 +162,7 @@ export async function handleTurnExecutionStepError(input: Readonly<{
   closedSteps: Set<string>; receiptClosedSteps: Set<string>
 }>): Promise<never> {
   const { error, options, writer, step, stepOutput, questionIntentCallId, signal, now } = input
+  if (isOrphanModelEffectFence(error)) throw error
   if (input.receiptClosedSteps.has(step.id)) throw error
   if (isPreparedQuestionRetryError(error) || isTurnStateRefreshRetryError(error)) throw error
   if (questionIntentCallId && isSessionPauseRequestedError(error)) {
@@ -193,6 +195,7 @@ export async function terminalizeTurnExecutionError(input: Readonly<{
   now: () => Date; inputThroughSequence: bigint; consumedInputIds: readonly string[]
 }>): Promise<TurnEngineResult> {
   const { error, options, writer, signal, now } = input
+  if (isOrphanModelEffectFence(error)) throw error
   if (isPreparedQuestionRetryError(error) || isTurnStateRefreshRetryError(error)) throw error
   if (signalWasInterrupted(signal)) {
     const code = turnErrorCode(error)

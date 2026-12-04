@@ -12,7 +12,7 @@ import { hasExactConsumedStepInputs, parsePreAgendaStep, readBoundAgendaSteer, r
   type PreAgendaStep } from "./turn-pre-agenda-resume.js"
 import { TurnEngineError, type TurnEngineEventInput } from "./turn-engine-types.js"
 import { prepareOrphanModelStartWitness } from "./turn-orphan-model-start-binding.js"
-import { assertOrphanModelStartAuthority, beginOrphanModelStartAuthority, registerOrphanModelStartAuthority,
+import { assertOrphanModelStartAuthority, beginOrphanModelStartAuthority, confirmOrphanModelStartCommitted, registerOrphanModelStartAuthority,
   revokeOrphanModelStartAuthority, type OrphanModelStartAuthority } from "./turn-orphan-model-start-authority.js"
 
 type Client = Pick<pg.PoolClient, "query">
@@ -103,12 +103,13 @@ export async function appendAfterAgendaAdmission(pool: TurnEnginePool, input: Tu
     try {
       const admitted = await append(input)
       if (recordStart) await recordStart(admitted.id)
-      if (startScope) await registerOrphanModelStartAuthority(startScope, client, input, admitted)
-      return { admitted }
+      const pending = startScope ? await registerOrphanModelStartAuthority(startScope, client, input, admitted) : undefined
+      return { admitted, pending }
     } finally { if (startScope) revokeOrphanModelStartAuthority(startScope) }
   }, authority ? { requireCommitAcknowledgement: true } : undefined).catch((error: unknown) => {
     throw closingAgenda && !(error instanceof TurnEngineCommitUnconfirmedError) ? new TurnStateRefreshRetryError() : error
   })
   if (result.retired) throw committedAgendaRetirement(result.retired)
+  if (result.pending) confirmOrphanModelStartCommitted(result.pending, result.admitted)
   return result.admitted
 }

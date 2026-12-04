@@ -7,20 +7,24 @@ import { consumeNewModelStartReceipt } from "./turn-engine-event-batch.js"
 const brand: unique symbol = Symbol("OrphanModelStartAuthority")
 export type OrphanModelStartAuthority = Readonly<{ [brand]: true }>
 type Register = (client: TurnEngineQueryClient, facts: OrphanModelStartFacts) => Promise<boolean>
-const ports = new WeakMap<object, Readonly<{ pool: TurnEnginePool; register: Register }>>()
+type Close = (client: TurnEngineQueryClient, facts: OrphanModelStartFacts) => Promise<boolean>
+type CommittedStart = Readonly<{ pool: TurnEnginePool; facts: OrphanModelStartFacts; close: Close }>
+const ports = new WeakMap<object, Readonly<{ pool: TurnEnginePool; register: Register; close?: Close }>>()
+const pendingStarts = new WeakMap<object, CommittedStart & { client: TurnEngineQueryClient; receipt: object }>()
+const committedStarts = new WeakMap<object, CommittedStart>()
 const transactions = new WeakMap<object, { pool: TurnEnginePool; authority: OrphanModelStartAuthority;
   client: TurnEngineQueryClient; event: TurnEngineEventInput; xid: string }>()
 
 /** A trusted process may bind its private registrar to exactly one Worker pool. */
-export function prepareOrphanModelStartAuthority(pool: TurnEnginePool, register: Register): OrphanModelStartAuthority {
-  if (!pool || typeof pool.connect !== "function" || typeof register !== "function") throw denied()
+export function prepareOrphanModelStartAuthority(pool: TurnEnginePool, register: Register, close?: Close): OrphanModelStartAuthority {
+  if (!pool || typeof pool.connect !== "function" || typeof register !== "function" || (close !== undefined && typeof close !== "function")) throw denied()
   const authority = Object.freeze({ [brand]: true as const })
-  ports.set(authority, Object.freeze({ pool, register }))
+  ports.set(authority, Object.freeze({ pool, register, close }))
   return authority
 }
 
 export function assertOrphanModelStartAuthority(pool: TurnEnginePool, authority: unknown): asserts authority is OrphanModelStartAuthority {
-  if (!authority || typeof authority !== "object" || ports.get(authority)?.pool !== pool) throw denied()
+  if (!authority || typeof authority !== "object" || ports.get(authority)?.pool !== pool || !ports.get(authority)?.close) throw denied()
 }
 
 /** Issue a one-use binding to the same owner and transaction before appending the event. */
@@ -41,7 +45,7 @@ export function revokeOrphanModelStartAuthority(scope: object): void { transacti
 
 /** Recheck the real event and signed origin under the already-held owner locks before registration. */
 export async function registerOrphanModelStartAuthority(scope: object, client: TurnEngineQueryClient,
-  event: TurnEngineEventInput, receipt: unknown): Promise<void> {
+  event: TurnEngineEventInput, receipt: unknown): Promise<object> {
   const transaction = transactions.get(scope)
   transactions.delete(scope)
   const owner = event.owner
@@ -88,5 +92,27 @@ export async function registerOrphanModelStartAuthority(scope: object, client: T
   const after = await client.query<{ xid: string; userId: string }>(
     `SELECT pg_current_xact_id_if_assigned()::text AS "xid", current_setting('app.user_id',true) AS "userId"`)
   if (after.rows.length !== 1 || after.rows[0]?.xid !== transaction.xid || after.rows[0]?.userId !== owner.userId) throw denied()
+  const pending = Object.freeze({}), close = ports.get(transaction.authority)?.close
+  if (!close) throw denied()
+  if (!receipt || typeof receipt !== "object") throw denied()
+  pendingStarts.set(pending, { pool: transaction.pool, client, facts, close, receipt })
+  return pending
+}
+
+/** Called only after the strict transaction has returned its confirmed COMMIT. */
+export function confirmOrphanModelStartCommitted(pending: object, receipt: unknown): void {
+  const saved = pendingStarts.get(pending)
+  pendingStarts.delete(pending)
+  if (!saved || isGuardedTurnEngineTransaction(saved.pool, saved.client) || receipt !== saved.receipt || !receipt || typeof receipt !== "object"
+    || !Object.isFrozen(receipt) || Object.keys(receipt).length !== 1 || !("id" in receipt)
+    || receipt.id !== saved.facts.modelStartedEventId || committedStarts.has(receipt)) throw denied()
+  committedStarts.set(receipt, Object.freeze({ pool: saved.pool, facts: saved.facts, close: saved.close }))
+}
+
+export function consumeCommittedOrphanModelStart(receipt: unknown): CommittedStart | undefined {
+  if (!receipt || typeof receipt !== "object") return undefined
+  const saved = committedStarts.get(receipt)
+  committedStarts.delete(receipt)
+  return saved
 }
 function denied(): Error { return new Error("orphan_model_start_authority_unavailable") }

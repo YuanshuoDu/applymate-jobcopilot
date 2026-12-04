@@ -7,7 +7,8 @@ import type { TurnEnginePool, TurnEngineQueryClient } from "./turn-engine-owner-
 import type { TurnExecutionOptions } from "./turn-execution-types.js"
 import { TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, type TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
 import { NoProgressError } from "../progress.js"
-import { commitTurnNoProgress, matchedTaskGraphDenialCheckpoint, terminalizeNoProgressFailure, terminalizeTurnExecutionError, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminalization.js"
+import { commitTurnNoProgress, handleTurnExecutionStepError, matchedTaskGraphDenialCheckpoint, terminalizeNoProgressFailure, terminalizeTurnExecutionError, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminalization.js"
+import { createOrphanModelEffectFence } from "./turn-orphan-model-effect-close.js"
 import { TurnEngineError } from "./turn-engine-types.js"
 import { stopForRepeatedTaskGraphDenial } from "./turn-execution-final-candidate.js"
 
@@ -101,6 +102,23 @@ function withCheckpoint(readCheckpoint: (client?: TurnEngineQueryClient) => Prom
 }
 
 describe("atomic no-progress terminalization", () => {
+  it("propagates a private effect fence without Step, final or terminal writes, including an interrupted signal", async () => {
+    const error = createOrphanModelEffectFence(), updateStep = vi.fn(), append = vi.fn(), recordFinalResponse = vi.fn()
+    const options = { identity: owner, goal: "Find a role", store: { updateStep, recordFinalResponse } } as unknown as TurnExecutionOptions
+    const writer = { append, startItem: vi.fn(), completeItem: vi.fn() }
+    const controller = new AbortController()
+    controller.abort(new InterruptRequestedError({ userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId }))
+    await expect(handleTurnExecutionStepError({ error, options, executionOptions: options, writer: writer as never,
+      step: { id: "step-1", ordinal: 1 }, stepOutput: null, questionIntentCallId: null, signal: controller.signal,
+      now: () => now, closedSteps: new Set(), receiptClosedSteps: new Set() })).rejects.toBe(error)
+    await expect(terminalizeTurnExecutionError({ error, options, writer: writer as never, signal: controller.signal,
+      lastStep: { id: "step-1", ordinal: 1 }, stepOpen: true, stepCount: 1, toolCallCount: 0,
+      usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }, now: () => now,
+      inputThroughSequence: 0n, consumedInputIds: [] })).rejects.toBe(error)
+    expect(updateStep).not.toHaveBeenCalled(); expect(append).not.toHaveBeenCalled()
+    expect(writer.startItem).not.toHaveBeenCalled(); expect(recordFinalResponse).not.toHaveBeenCalled()
+    expect(cleanupMock).not.toHaveBeenCalled()
+  })
   it("publishes safe actionable discovery-overflow response and summary without private fact values", async () => {
     const privateValue = "PRIVATE_DISCOVERY_FACT_SENTINEL"
     const recovery = "Confirmed Persona facts exceed the discovery memory limit. Narrow the facts shared for discovery in Persona settings, then start a new Turn."

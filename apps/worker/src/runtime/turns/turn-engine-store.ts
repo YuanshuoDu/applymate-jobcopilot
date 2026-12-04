@@ -17,6 +17,7 @@ import { committedAgendaRetirement, retireCommittedAgendaStep, type AgendaStepRe
 import { admitAgendaSuccessorModelStart, appendAfterAgendaAdmission, appendAgendaSuccessorStart, lockNextAgendaSuccessor } from "./turn-execution-agenda-supersession.js"
 import { admitFreshObjectiveAgendaModelStart, prepareFreshObjectiveAgendaAdmission, type FreshObjectiveAdmissionObserver } from "./turn-ordinary-objective-agenda-admission.js"
 import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
+import { bindOrphanModelEffectStore } from "./turn-orphan-model-effect-close.js"
 function json(value: RepositoryJsonValue): string { return JSON.stringify(value) }
 function sameJson(left: unknown, right: unknown): boolean { return JSON.stringify(toRepositoryJson(left)) === JSON.stringify(toRepositoryJson(right)) }
 function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: number, sessionParameter: number, allowWaiting = false): { sql: string; values: unknown[] } {
@@ -27,10 +28,9 @@ function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: nu
     values: [...fence.values],
   }
 }
-export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: TurnEngineTerminalGuard,
-  options: { readonly enableJobSourceProofWrites?: boolean; readonly freshObjectiveAgendaAdmissionObserver?: FreshObjectiveAdmissionObserver; readonly orphanModelStartAuthority?: import("./turn-orphan-model-start-authority.js").OrphanModelStartAuthority } = {}): TurnEngineStore {
+export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: TurnEngineTerminalGuard, options: { readonly enableJobSourceProofWrites?: boolean; readonly freshObjectiveAgendaAdmissionObserver?: FreshObjectiveAdmissionObserver; readonly orphanModelStartAuthority?: import("./turn-orphan-model-start-authority.js").OrphanModelStartAuthority } = {}): TurnEngineStore {
   const enableJobSourceProofWrites = options.enableJobSourceProofWrites ?? process.env.AGENT_SCOUT_JOB_SOURCE_PROOF_WRITES_ENABLED === "true"
-  return attachTurnQuestionStore({
+  return bindOrphanModelEffectStore(attachTurnQuestionStore({
     async resolveNativeSemanticProgressMode(input) {
       try { return await tenantTransaction(pool, input.owner.userId, client => resolveNativeSemanticProgressModeWithClient(client, input)) }
       catch (error: unknown) { return nativeSemanticSchemaConflict(error) }
@@ -246,5 +246,5 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
         if (result.rowCount !== 1) throw conflict(`final response for turn ${input.owner.turnId}`)
       })
     },
-  }, pool)
+  }, pool), pool, options.orphanModelStartAuthority !== undefined)
 }

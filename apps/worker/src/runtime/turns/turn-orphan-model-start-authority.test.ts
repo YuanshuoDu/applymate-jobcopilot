@@ -4,8 +4,11 @@ import type { TurnEngineEventInput } from "./turn-engine-types.js"
 import { turnEngineTenantTransaction, type TurnEnginePool, type TurnEngineQueryClient } from "./turn-engine-owner-sql.js"
 import { prepareOrphanModelStartWitness } from "./turn-orphan-model-start-binding.js"
 import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
+import { appendWithOrphanModelEffect, bindOrphanModelEffectStore, closeOrphanModelEffectForStep,
+  prepareOrphanModelEffectWriter } from "./turn-orphan-model-effect-close.js"
 import { assertOrphanModelStartAuthority, beginOrphanModelStartAuthority,
-  prepareOrphanModelStartAuthority, registerOrphanModelStartAuthority } from "./turn-orphan-model-start-authority.js"
+  prepareOrphanModelStartAuthority, registerOrphanModelStartAuthority, confirmOrphanModelStartCommitted,
+  consumeCommittedOrphanModelStart } from "./turn-orphan-model-start-authority.js"
 import "./turn-ordinary-objective-agenda-admission.js"
 
 const secret = "synthetic-only-secret"
@@ -48,13 +51,14 @@ async function fixture() {
   const client = { query, release: vi.fn() } as unknown as TurnEngineQueryClient
   const pool = { connect: vi.fn(async () => client) } as unknown as TurnEnginePool
   const register = vi.fn(async (_client: TurnEngineQueryClient, _facts: unknown) => true)
-  const authority = prepareOrphanModelStartAuthority(pool, register)
+  const close = vi.fn(async (_client: TurnEngineQueryClient, _facts: unknown) => true)
+  const authority = prepareOrphanModelStartAuthority(pool, register, close)
   const run = (fn: (scope: object, current: TurnEngineQueryClient, receipt: object) => Promise<void>, append = true) => turnEngineTenantTransaction(pool, "user", async current => {
     const scope = await beginOrphanModelStartAuthority(pool, authority, current, event)
     const receipt = append ? (await appendTurnEngineEventBatch(pool, [event], current, { requireNewModelStart: true }))[0]! : { id: event.id }
     await fn(scope, current, receipt)
   }, { requireCommitAcknowledgement: true })
-  return { client, pool, register, authority, query, state, run }
+  return { client, pool, register, close, authority, query, state, run }
 }
 
 describe("private orphan model start authority", () => {
@@ -78,6 +82,86 @@ describe("private orphan model start authority", () => {
     expect(() => assertOrphanModelStartAuthority(foreign, f.authority)).toThrow()
     await expect(beginOrphanModelStartAuthority(f.pool, {} as never, f.client, event)).rejects.toThrow()
     expect(f.query).not.toHaveBeenCalled()
+  })
+  it("requires a close port even when the start authority is otherwise valid", async () => {
+    const f = await fixture(), incomplete = prepareOrphanModelStartAuthority(f.pool, f.register)
+    expect(() => assertOrphanModelStartAuthority(f.pool, incomplete)).toThrow("authority_unavailable")
+    expect(f.query).not.toHaveBeenCalled()
+  })
+  it("only binds the exact new frozen event object after COMMIT, and consumes it once", async () => {
+    const f = await fixture()
+    let pending: object | undefined, admitted: object | undefined
+    await f.run(async (scope, client, receipt) => {
+      pending = await registerOrphanModelStartAuthority(scope, client, event, receipt)
+      admitted = receipt
+      expect(consumeCommittedOrphanModelStart(receipt)).toBeUndefined()
+    })
+    expect(pending).toBeDefined(); expect(admitted).toBeDefined()
+    confirmOrphanModelStartCommitted(pending!, admitted)
+    expect(consumeCommittedOrphanModelStart({ id: event.id })).toBeUndefined()
+    expect(consumeCommittedOrphanModelStart(admitted)).toEqual({ pool: f.pool, facts: expect.objectContaining({
+      userId: owner.userId, turnId: owner.turnId, modelStartedEventId: event.id }), close: f.close })
+    expect(consumeCommittedOrphanModelStart(admitted)).toBeUndefined()
+    expect(() => confirmOrphanModelStartCommitted(pending!, admitted)).toThrow()
+  })
+  it("carries the committed event through the real one-use effect close and waits for its COMMIT", async () => {
+    const f = await fixture(), graph = await import("../subagents/task-graph-pg-state.js")
+    const lock = vi.spyOn(graph, "lockTaskGraphScope").mockResolvedValue({})
+    try {
+      const store = bindOrphanModelEffectStore({ appendEvent: async () => undefined }, f.pool, true), writer = {}
+      prepareOrphanModelEffectWriter(writer, store, owner)
+      let actual: object | undefined
+      const admitted = await appendWithOrphanModelEffect(writer, "model.started", "step", async () => {
+        let pending: object | undefined
+        await f.run(async (scope, client, receipt) => {
+          actual = receipt
+          pending = await registerOrphanModelStartAuthority(scope, client, event, receipt)
+          expect(consumeCommittedOrphanModelStart(receipt)).toBeUndefined()
+        })
+        confirmOrphanModelStartCommitted(pending!, actual)
+        expect(consumeCommittedOrphanModelStart(Object.freeze({ id: event.id }))).toBeUndefined()
+        return actual!
+      })
+      expect(admitted).toBe(actual)
+      expect(consumeCommittedOrphanModelStart(admitted)).toBeUndefined()
+      expect(f.query.mock.calls.filter(([sql]) => sql === "COMMIT")).toHaveLength(1)
+      const originalQuery = f.query.getMockImplementation()!
+      let release!: () => void, reached!: () => void, finished = false
+      const gate = new Promise<void>(resolve => { release = resolve })
+      const atCommit = new Promise<void>(resolve => { reached = resolve })
+      f.query.mockImplementation(async (sql, values) => {
+        if (sql === "COMMIT") { reached(); await gate }
+        return originalQuery(sql, values)
+      })
+      const closing = closeOrphanModelEffectForStep(writer, "step").then(() => { finished = true })
+      await Promise.race([atCommit, closing])
+      expect(f.close).toHaveBeenCalledOnce()
+      expect(f.close).toHaveBeenCalledWith(f.client, expect.objectContaining({ modelStartedEventId: event.id }))
+      expect(lock).toHaveBeenCalledTimes(2)
+      expect(lock).toHaveBeenCalledWith(f.client, expect.objectContaining({ userId: owner.userId,
+        sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId, stepId: "step" }), true)
+      expect(finished).toBe(false)
+      release(); await closing
+      expect(f.query.mock.calls.filter(([sql]) => sql === "COMMIT")).toHaveLength(2)
+      await expect(closeOrphanModelEffectForStep(writer, "step")).rejects.toThrow("orphan_model_effect_unavailable")
+      expect(f.close).toHaveBeenCalledOnce()
+    } finally { lock.mockRestore() }
+  })
+  it("cannot confirm while the transaction is active or bind an untrusted replacement event", async () => {
+    const active = await fixture()
+    await active.run(async (scope, client, receipt) => {
+      const pending = await registerOrphanModelStartAuthority(scope, client, event, receipt)
+      expect(() => confirmOrphanModelStartCommitted(pending, receipt)).toThrow()
+      expect(consumeCommittedOrphanModelStart(receipt)).toBeUndefined()
+    })
+    const changed = await fixture()
+    let pending: object | undefined, admitted: object | undefined
+    await changed.run(async (scope, client, receipt) => {
+      pending = await registerOrphanModelStartAuthority(scope, client, event, receipt); admitted = receipt
+    })
+    expect(() => confirmOrphanModelStartCommitted(pending!, Object.freeze({ id: event.id }))).toThrow()
+    expect(() => confirmOrphanModelStartCommitted(pending!, admitted)).toThrow()
+    expect(consumeCommittedOrphanModelStart(admitted)).toBeUndefined()
   })
   it.each(["wrong-owner", "missing-event", "missing-witness", "tampered-witness", "foreign-xid"])(
     "fails closed on %s", async failure => {

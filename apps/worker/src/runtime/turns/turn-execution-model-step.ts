@@ -9,6 +9,7 @@ import { buildModelRequest } from "./turn-engine-messages.js"
 import { runModelStep, type ModelStepResult } from "./turn-engine-model.js"
 import type { TurnExecutionEventWriter } from "./turn-execution-events.js"
 import type { TurnExecutionOptions } from "./turn-execution-types.js"
+import { closeOrphanModelEffectForStep } from "./turn-orphan-model-effect-close.js"
 
 export function prepareTurnExecutionModelRequest(input: {
   readonly options: TurnExecutionOptions
@@ -46,7 +47,10 @@ export async function runTurnExecutionModelStep(input: {
     && identity.kind === "turn" && identity.taskId === identity.rootTaskId
   const output = await runAdmittedModelStep({ writer: input.writer, stepId: input.stepId, taskId: identity.taskId,
     provider: input.request.provider, model: input.request.model, invoke: async () => {
-      const result = await runModelStep(input.options.model, input.request, input.options.validateToolArguments, { classifyRootPlanSchemaRejection })
+      let result: ModelStepResult
+      try { result = await runModelStep(input.options.model, input.request, input.options.validateToolArguments, { classifyRootPlanSchemaRejection }) }
+      catch (error: unknown) { await closeOrphanModelEffectForStep(input.writer, input.stepId); throw error }
+      await closeOrphanModelEffectForStep(input.writer, input.stepId)
       if (classifyRootPlanSchemaRejection && result.planSchemaRejection === "invalid_arguments"
         && result.finishReason === "tool_calls" && result.toolCalls.length === 0) await persistPlanSchemaRejectionUsageCheckpoint(input, identity, result)
       return result
