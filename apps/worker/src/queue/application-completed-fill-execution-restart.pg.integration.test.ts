@@ -44,14 +44,25 @@ describePg("completed Fill isolated database role prototype", () => {
     const admin = new Pool({ connectionString: databaseUrl!, max: 1 })
     const web = new Pool({ connectionString: loginUrl(databaseUrl!, webRole, webPassword), max: 1 })
     const worker = new Pool({ connectionString: loginUrl(databaseUrl!, workerRole, workerPassword), max: 1 })
-    let webCreated = false, workerCreated = false, schemaCreated = false, failed = false
+    let webCreated = false, workerCreated = false, schemaCreated = false, failed = false, creationPending = false
     try {
+      // These settings apply only to this disposable admin session, before synthetic credentials exist in SQL.
+      await admin.query(`SET log_statement = 'none'; SET log_min_duration_statement = -1;
+        SET log_min_error_statement = 'panic'; SET log_parameter_max_length = 0; SET log_parameter_max_length_on_error = 0`)
+      const audit = await admin.query<{ present: boolean }>(`SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pgaudit') AS present`)
+      if (audit.rows[0]?.present !== false) throw new Error("completed_fill_role_test_unavailable")
+      creationPending = true
       await admin.query(`CREATE ROLE "${webRole}" LOGIN PASSWORD '${webPassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS`)
       webCreated = true
+      creationPending = false
+      creationPending = true
       await admin.query(`CREATE ROLE "${workerRole}" LOGIN PASSWORD '${workerPassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS`)
       workerCreated = true
+      creationPending = false
+      creationPending = true
       await admin.query(`CREATE SCHEMA "${schema}"`)
       schemaCreated = true
+      creationPending = false
       await admin.query(`CREATE TABLE "${schema}".ledger (owner_key text NOT NULL, attempt_key text NOT NULL, state text NOT NULL)`)
       await admin.query(`INSERT INTO "${schema}".ledger VALUES ('fixture_owner', 'fixture_attempt', 'ready')`)
       await admin.query(`CREATE FUNCTION "${schema}".claim(p_owner text, p_attempt text) RETURNS boolean
@@ -82,6 +93,7 @@ describePg("completed Fill isolated database role prototype", () => {
     } catch {
       // Do not leak credentials, connection strings or role names through the reporter.
       failed = true
+      if (creationPending) console.error("completed_fill_role_test_creation_unconfirmed")
       throw new Error("completed_fill_role_test_failed")
     } finally {
       await Promise.all([web.end(), worker.end()]).catch(() => undefined)
