@@ -1,14 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { generateKeyPairSync } from "node:crypto"
 import type { Pool, PoolClient } from "pg"
 import type { RootTaskHistoryChronologyLock } from "../context/root-task-history-chronology-witness.js"
 import { settledApprovedFillTerminalAdmissionData } from "./settled-approved-fill-terminal-admission.js"
 import { consumeActiveReviewedFillTerminal } from "./active-reviewed-fill-terminal-consumer.js"
 
-const mocks = vi.hoisted(() => ({ claim: vi.fn(), inspect: vi.fn(), accounting: vi.fn(), writer: vi.fn() }))
+const mocks = vi.hoisted(() => ({ claim: vi.fn(), inspect: vi.fn(), accounting: vi.fn(), writer: vi.fn(), interruptedProof: vi.fn(), interruptedWriter: vi.fn() }))
 vi.mock("./active-reviewed-fill-terminal-claim.js", () => ({ withActiveReviewedFillTerminalClaim: mocks.claim,
   inspectActiveReviewedFillTerminalTransactionProof: mocks.inspect }))
 vi.mock("../../queue/settled-approved-fill-resume-claim.js", () => ({ readSettledApprovedFillAccounting: mocks.accounting }))
 vi.mock("./turn-engine-terminal-commit.js", () => ({ commitSettledApprovedFillTerminalInTransaction: mocks.writer }))
+vi.mock("./active-reviewed-fill-interrupted-step-proof.js", () => ({ readActiveReviewedFillInterruptedStepProof: mocks.interruptedProof }))
+vi.mock("./active-reviewed-fill-interrupted-terminal.js", () => ({ commitActiveReviewedFillInterruptedTerminalInTransaction: mocks.interruptedWriter }))
 
 const lease = { turnId: "fill-turn-1", sessionId: "session-1", userId: "user-1", ownerId: "worker-1", leaseVersion: 4,
   leaseStartedAt: new Date("2026-12-01T10:00:00.000Z"), leaseExpiresAt: new Date("2026-12-01T10:01:00.000Z") }
@@ -27,6 +30,7 @@ const proof = { schemaVersion: "agent-harness.v2.approved-fill-settled-terminal-
   settledEventId: "settled-1", terminalEventId: "terminal-1", terminalState: "completed" as const, attemptsMade: 1, attempts: 2 }
 const approvals = Object.freeze({ inspectSubmissionInTransaction: vi.fn() })
 const client = {} as PoolClient
+const queriedClient = { query: vi.fn() } as unknown as PoolClient
 const lock = { userId: lease.userId, xid8: "123" } as unknown as RootTaskHistoryChronologyLock
 const capability = Object.freeze({})
 const scope = { lease, proof, reclaim: { receipt: { rootTaskId: "root-1" } }, link: { dispatchGeneration: 2 }, approvals }
@@ -39,9 +43,11 @@ const completion = { status: "completed" as const, finalItemId: "final-1", event
 describe("private active reviewed Fill terminal consumer", () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    mocks.inspect.mockImplementation((token, actual, actualLock) => token === capability && actual === client && actualLock === lock ? scope : undefined)
+    mocks.inspect.mockImplementation((token, actual, actualLock) => token === capability && (actual === client || actual === queriedClient) && actualLock === lock ? scope : undefined)
     mocks.accounting.mockResolvedValue(accounting)
     mocks.writer.mockResolvedValue(completion)
+    mocks.interruptedProof.mockResolvedValue(null)
+    mocks.interruptedWriter.mockResolvedValue({ status: "interrupted", stepId: "step-1", receiptId: "pending-1" })
     mocks.claim.mockImplementation(async (_input, callback) => callback(client, lock, capability))
   })
   it("uses one transaction, owner-bound approvals, and the original persisted counters in the real descriptor", async () => {
@@ -58,6 +64,24 @@ describe("private active reviewed Fill terminal consumer", () => {
     expect(terminal).toMatchObject({ stepCount: 5, toolCallCount: 3, usage: accounting.usage, now: lease.leaseStartedAt,
       owner: { kind: "turn", userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: "root-1" } })
     expect(mocks.inspect).toHaveBeenCalledWith(capability, client, lock)
+  })
+  it("routes an exact active streaming Step to the private interruption writer before normal accounting", async () => {
+    const interrupted = { stepId: "step-1", stepOrdinal: 1, stepAttempt: 1 }
+    mocks.interruptedProof.mockResolvedValueOnce(interrupted)
+    mocks.claim.mockImplementationOnce(async (_input, callback) => callback(queriedClient, lock, capability))
+    await expect(consumeActiveReviewedFillTerminal(request)).resolves.toEqual({ status: "interrupted", stepId: "step-1", receiptId: "pending-1" })
+    expect(mocks.interruptedProof).toHaveBeenCalledWith(queriedClient, { lease, reclaim: scope.reclaim, settled: proof })
+    expect(mocks.interruptedWriter).toHaveBeenCalledWith({ client: queriedClient, chronologyLock: lock, capability })
+    expect(mocks.accounting).not.toHaveBeenCalled()
+    expect(mocks.writer).not.toHaveBeenCalled()
+  })
+  it("passes a private signer only through the transaction claim", async () => {
+    const signer = { keyId: "test-key", privateKey: generateKeyPairSync("ed25519").privateKey }
+    mocks.interruptedProof.mockResolvedValueOnce({ stepId: "step-1" })
+    mocks.claim.mockImplementationOnce(async (_input, callback) => callback(queriedClient, lock, capability))
+    await consumeActiveReviewedFillTerminal({ ...request, accountingSigner: signer })
+    expect(mocks.claim).toHaveBeenCalledWith({ ...request, accountingSigner: signer }, expect.any(Function))
+    expect(mocks.interruptedWriter).toHaveBeenCalledWith({ client: queriedClient, chronologyLock: lock, capability })
   })
   it("never reaches the writer when the capability or accounting is unavailable", async () => {
     mocks.inspect.mockReturnValueOnce(undefined)

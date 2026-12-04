@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
+import { generateKeyPairSync } from "node:crypto"
 import { reviewedFillAccountingTerminalEventDigest } from "@jobcopilot/shared/reviewed-fill-accounting-signature"
 import type { Pool, PoolClient } from "pg"
 import type { TurnJobPayload, TurnLease } from "./lease.js"
@@ -30,6 +31,7 @@ const terminalObservation = { id: "terminal-1", taskId: "application-1", type: "
     workerTaskId: "worker-task-1", approvalId: "approval-1", receiptId: "approval-1", constraintHash: "a".repeat(64),
     terminalState: "completed", attemptsMade: 0, attempts: 5 } }
 const firstDigest = reviewedFillAccountingTerminalEventDigest(terminalObservation)!
+const signer = { keyId: "test-key", privateKey: generateKeyPairSync("ed25519").privateKey }
 const oldExpiry = "2030-01-01T00:02:00.000Z"
 const payload: TurnJobPayload = { turnId: "turn-1", sessionId: "session-1", ownerId: "active-reviewed-fill-recovery:agent-reclaim-1" }
 const reclaimReceipt: ActiveReviewedFillReclaimReceipt = Object.freeze({
@@ -92,7 +94,7 @@ const completionResult: AtomicTurnCompletionResult = { status: "completed", fina
 
 type Options = Readonly<{ pause?: boolean; stop?: boolean; turnUpdateFails?: boolean; rootUpdateFails?: boolean; dispatchCount?: number;
   dispatchPublished?: Date | null; ackFails?: boolean; settled?: ApprovedFillSettledTerminalProof | null; ownerRows?: Row[]; loseCommitAck?: boolean;
-  observation?: "missing" | "invalid"; duplicateObservation?: boolean }>
+  observation?: "missing" | "invalid"; duplicateObservation?: boolean; withSigner?: boolean }>
 type Row = Record<string, unknown>
 type State = { session: Row; turn: Row; root: Row; dispatch: Row; finalItem: Row | null; terminalEvent: Row | null; itemCompletedEvent: Row | null;
   rootRebound: boolean; terminalCompleted: boolean; committed: boolean; trace: string[] }
@@ -204,15 +206,16 @@ function run(fake: Harness, request: TurnJobPayload = payload, jobId = turnJobId
     capturedSettledApprovals = input.approvals
     const result = fake.options.settled === undefined ? proof : fake.options.settled
     if (result && fake.options.observation !== "missing") {
-      input.onTerminalObservation(fake.options.observation === "invalid" ? { ...terminalObservation, actor: "user" } : terminalObservation)
-      if (fake.options.duplicateObservation) input.onTerminalObservation(terminalObservation)
+      input.onTerminalObservation?.(fake.options.observation === "invalid" ? { ...terminalObservation, actor: "user" } : terminalObservation)
+      if (fake.options.duplicateObservation) input.onTerminalObservation?.(terminalObservation)
     }
     return result
   })
   const approvals = { inspectSubmissionInTransaction: vi.fn() } as unknown as ApprovalStore
   deps.approvalStore.mockImplementation(() => { fake.state.trace.push("approval-store"); capturedApprovals = approvals; return approvals })
   const pool = { connect: async () => fake.client } as unknown as Pool
-  return withActiveReviewedFillTerminalClaim({ pool, payload: request, jobId, now, leaseMs: 60_000 }, complete ?? (async (client, lock, capability) => {
+  return withActiveReviewedFillTerminalClaim({ pool, payload: request, jobId, now, leaseMs: 60_000,
+    ...(fake.options.withSigner ? { accountingSigner: signer } : {}) }, complete ?? (async (client, lock, capability) => {
       capturedCapability = capability
       capturedChronologyLock = lock
       capturedScope = inspectActiveReviewedFillTerminalTransactionProof(capability, client, lock)
@@ -237,9 +240,16 @@ function persistCanonicalCompletion(fake: Harness): void {
 }
 
 describe("active reviewed Fill terminal claim", () => {
+  it("preserves the unconfigured path without demanding a terminal observation", async () => {
+    const fake = makeHarness({ observation: "missing" })
+    await expect(run(fake)).resolves.toEqual(completionResult)
+    expect(capturedScope?.firstTerminalEventDigest).toBeUndefined()
+    expect(capturedScope?.accountingSigner).toBeUndefined()
+    expect(fake.state.trace).toContain("ack")
+  })
   it.each([{ observation: "missing" as const }, { observation: "invalid" as const }, { duplicateObservation: true }])(
     "rolls back before completion or ACK when the first observation is absent or ambiguous: %o", async options => {
-      const fake = makeHarness(options)
+      const fake = makeHarness({ ...options, withSigner: true })
       await expect(run(fake)).resolves.toBeNull()
       expect(fake.state.committed).toBe(false)
       expect(fake.state.turn.status).toBe("queued")
@@ -248,7 +258,7 @@ describe("active reviewed Fill terminal claim", () => {
     },
   )
   it("rolls back without ACK when the terminal writer rejects a changed observation", async () => {
-    const fake = makeHarness()
+    const fake = makeHarness({ withSigner: true })
     await expect(run(fake, payload, turnJobId(payload.turnId, generation), async (client, lock, capability) => {
       const scoped = inspectActiveReviewedFillTerminalTransactionProof(capability, client, lock)
       expect(scoped?.firstTerminalEventDigest).toBe(firstDigest)
@@ -261,7 +271,7 @@ describe("active reviewed Fill terminal claim", () => {
     expect(fake.state.committed).toBe(false)
   })
   it("completes from the exact claim proof, then ACKs before the same canonical commit", async () => {
-    const fake = makeHarness()
+    const fake = makeHarness({ withSigner: true })
     await expect(run(fake)).resolves.toEqual(completionResult)
 
     expect(capturedScope).toMatchObject({ lease: { turnId: "turn-1", ownerId: payload.ownerId, leaseVersion: 7 }, proof,

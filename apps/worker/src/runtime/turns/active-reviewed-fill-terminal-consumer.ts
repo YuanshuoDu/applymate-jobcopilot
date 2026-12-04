@@ -1,10 +1,13 @@
 import { createHash } from "node:crypto"
 import { canonicalJson } from "@jobcopilot/shared"
 import type { Pool } from "pg"
+import type { ActiveReviewedFillAccountingSigner } from "./active-reviewed-fill-accounting-signature.js"
 import { readSettledApprovedFillAccounting } from "../../queue/settled-approved-fill-resume-claim.js"
 import { executionOwnerFence } from "../execution-owner.js"
 import { bindActiveReviewedFillTerminalAdmission } from "./active-reviewed-fill-terminal-admission.js"
 import { inspectActiveReviewedFillTerminalTransactionProof, withActiveReviewedFillTerminalClaim } from "./active-reviewed-fill-terminal-claim.js"
+import { commitActiveReviewedFillInterruptedTerminalInTransaction } from "./active-reviewed-fill-interrupted-terminal.js"
+import { readActiveReviewedFillInterruptedStepProof } from "./active-reviewed-fill-interrupted-step-proof.js"
 import { LeaseUnavailable } from "./lease-transaction.js"
 import type { TurnJobPayload } from "./lease.js"
 import { createSettledApprovedFillTerminalAdmission, settledApprovedFillTerminalAdmissionData,
@@ -13,12 +16,15 @@ import { commitSettledApprovedFillTerminalInTransaction } from "./turn-engine-te
 
 /** Completes an already-settled reviewed Fill using only the original transaction and claim. */
 export async function consumeActiveReviewedFillTerminal(input: Readonly<{
-  pool: Pool; payload: TurnJobPayload; jobId: string | undefined; now: Date; leaseMs: number
+  pool: Pool; payload: TurnJobPayload; jobId: string | undefined; now: Date; leaseMs: number; accountingSigner?: ActiveReviewedFillAccountingSigner
 }>) {
   return withActiveReviewedFillTerminalClaim(input, async (client, chronologyLock, capability) => {
     const active = inspectActiveReviewedFillTerminalTransactionProof(capability, client, chronologyLock)
     if (!active) throw new LeaseUnavailable()
     const { lease, proof, reclaim, link, approvals } = active
+    if (typeof client.query === "function" && await readActiveReviewedFillInterruptedStepProof(client, { lease, reclaim, settled: proof })) {
+      return commitActiveReviewedFillInterruptedTerminalInTransaction({ client, chronologyLock, capability })
+    }
     const rootTaskId = reclaim.receipt.rootTaskId
     const accounting = await readSettledApprovedFillAccounting(client, {
       userId: lease.userId, sessionId: lease.sessionId, fillTurnId: lease.turnId, rootTaskId,

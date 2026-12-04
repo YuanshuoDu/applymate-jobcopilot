@@ -16,11 +16,13 @@ import { parseTurnJobPayload, TURN_MAX_LEASE_MS, type LeasePool, type TurnJobPay
 import { TURN_DISPATCH_TOPIC, turnDispatchKey, turnJobId } from "./recovery-scanner-common.js"
 import { withTurnTerminalTransaction } from "./turn-engine-terminal-transaction.js"
 import type { AtomicTurnCompletionResult } from "./turn-engine-types.js"
+import { verifyActiveReviewedFillTerminalResult, type ActiveReviewedFillInterruptedTerminalResult } from "./active-reviewed-fill-interrupted-terminal.js"
+import type { ActiveReviewedFillAccountingSigner } from "./active-reviewed-fill-accounting-signature.js"
 type Row = Record<string, unknown>
 type SettledInput = Parameters<typeof readApprovedFillSettledTerminalProof>[1]
 const proofBrand: unique symbol = Symbol("ActiveReviewedFillTerminalTransactionProof")
 export type ActiveReviewedFillTerminalTransactionProof = Readonly<{ [proofBrand]: true }>
-type ScopedProof = Readonly<{ lease: TurnLease; proof: ApprovedFillSettledTerminalProof; firstTerminalEventDigest: string; reclaim: ActiveReviewedFillReclaimRecord;
+type ScopedProof = Readonly<{ lease: TurnLease; proof: ApprovedFillSettledTerminalProof; firstTerminalEventDigest?: string; accountingSigner?: ActiveReviewedFillAccountingSigner; reclaim: ActiveReviewedFillReclaimRecord;
   link: ActiveReviewedFillDispatchLink; approvals: SettledInput["approvals"] }>
 type ProofCapability = { client: PoolClient; chronologyLock: RootTaskHistoryChronologyLock; scoped: ScopedProof; inspected: boolean }
 const proofCapabilities = new WeakMap<object, ProofCapability>()
@@ -38,9 +40,9 @@ export function inspectActiveReviewedFillTerminalTransactionProof(
 
 /** Claims and completes only the linked active reviewed Fill inside one canonical terminal transaction. */
 export async function withActiveReviewedFillTerminalClaim(input: Readonly<{
-  pool: Pool; payload: TurnJobPayload; jobId: string | undefined; now: Date; leaseMs: number
+  pool: Pool; payload: TurnJobPayload; jobId: string | undefined; now: Date; leaseMs: number; accountingSigner?: ActiveReviewedFillAccountingSigner
 }>, complete: (client: PoolClient, chronologyLock: RootTaskHistoryChronologyLock,
-  capability: ActiveReviewedFillTerminalTransactionProof) => Promise<AtomicTurnCompletionResult>): Promise<AtomicTurnCompletionResult | null> {
+  capability: ActiveReviewedFillTerminalTransactionProof) => Promise<AtomicTurnCompletionResult | ActiveReviewedFillInterruptedTerminalResult>): Promise<AtomicTurnCompletionResult | ActiveReviewedFillInterruptedTerminalResult | null> {
   const payload = parseTurnJobPayload(input.payload)
   if (!payload) return null
   const generation = dispatchGeneration(payload.turnId, input.jobId)
@@ -71,19 +73,24 @@ export async function withActiveReviewedFillTerminalClaim(input: Readonly<{
       let firstTerminalEventDigest: string | undefined
       const proof = await readApprovedFillSettledTerminalProof(client, { lease, rootTaskId: reclaim.receipt.rootTaskId,
         applicationTaskId: reclaim.receipt.applicationTaskId, approvalId: reclaim.receipt.approvalId, approvals,
-        onTerminalObservation: value => { if (firstTerminalEventDigest !== undefined) throw new LeaseUnavailable(); firstTerminalEventDigest = reviewedFillAccountingTerminalEventDigest(value) ?? "" } })
-      if (!proof || !firstTerminalEventDigest || !/^[a-f0-9]{64}$/.test(firstTerminalEventDigest) || !matchesSettledProof(proof, reclaim, lease)) throw new LeaseUnavailable()
-      const scoped = Object.freeze({ lease, proof: Object.freeze({ ...proof }), firstTerminalEventDigest, reclaim, link, approvals })
+        ...(input.accountingSigner !== undefined ? { onTerminalObservation: (value: Readonly<Row>) => {
+          if (firstTerminalEventDigest !== undefined) throw new LeaseUnavailable()
+          firstTerminalEventDigest = reviewedFillAccountingTerminalEventDigest(value) ?? ""
+        } } : {}) })
+      if (!proof || !matchesSettledProof(proof, reclaim, lease) || (input.accountingSigner !== undefined
+        && (!firstTerminalEventDigest || !/^[a-f0-9]{64}$/.test(firstTerminalEventDigest)))) throw new LeaseUnavailable()
+      const scoped: ScopedProof = Object.freeze({ lease, proof: Object.freeze({ ...proof }), reclaim, link, approvals,
+        ...(input.accountingSigner !== undefined ? { firstTerminalEventDigest, accountingSigner: input.accountingSigner } : {}) })
       const token = Object.freeze({ [proofBrand]: true as const })
       proofCapabilities.set(token, { client, chronologyLock, scoped, inspected: false })
-      let result: AtomicTurnCompletionResult
+      let result: AtomicTurnCompletionResult | ActiveReviewedFillInterruptedTerminalResult
       let inspected = false
       try {
         result = await complete(client, chronologyLock, token)
         inspected = proofCapabilities.get(token)?.inspected === true
       }
       finally { proofCapabilities.delete(token) }
-      if (!inspected || !isCompletionResult(result) || !await terminalCompletionMatches(client, lease, reclaim, result)) throw new LeaseUnavailable()
+      if (!inspected || !await verifyActiveReviewedFillTerminalResult(client, lease, reclaim, result)) throw new LeaseUnavailable()
       if (!await acknowledgeDispatch(client, link, payload, generation)) throw new LeaseUnavailable()
       return result
     })
@@ -202,37 +209,6 @@ function matchesSettledProof(proof: ApprovedFillSettledTerminalProof, reclaim: A
     && proof.executionId === r.executionId && proof.startedEventId === r.startEventId
 }
 
-function isCompletionResult(value: unknown): value is AtomicTurnCompletionResult {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false
-  const row = value as Record<string, unknown>
-  return row.status === "completed" && validId(row.finalItemId) && Array.isArray(row.events)
-}
-async function terminalCompletionMatches(client: PoolClient, lease: TurnLease, reclaim: ActiveReviewedFillReclaimRecord,
-  result: AtomicTurnCompletionResult): Promise<boolean> {
-  const events = result.events.filter(event => event?.type === "turn.completed"), event = events[0]
-  if (events.length !== 1 || !event || !validId(event.id) || !validId(event.correlationId) || !validId(event.causationId) || event.itemId !== result.finalItemId) return false
-  const receipt = reclaim.receipt
-  const saved = await client.query<Row>(`SELECT 1 AS "verified" FROM "agent_turns" AS turn
-    JOIN "sub_agent_tasks" AS root ON root."id"=$7 AND root."sessionId"=turn."sessionId" AND root."turnId"=turn."id"
-      AND root."rootTaskId"=turn."rootTaskId" AND root."attemptCount"=$9 AND root."status"='completed' AND root."leaseOwner" IS NULL
-      AND root."leaseExpiresAt" IS NULL AND root."completedAt" IS NOT NULL AND root."interruptRequestedAt" IS NULL
-      AND root."closedAt" IS NULL AND root."nextAttemptAt" IS NULL AND root."failureReason" IS NULL AND root."result"->>'status'='completed' AND root."result"->>'finalItemId'=$6
-    JOIN "agent_items" AS item ON item."id"=$6 AND item."sessionId"=turn."sessionId" AND item."turnId"=turn."id"
-      AND item."taskId"=root."id" AND item."stepId"=$8 AND item."type"='agent_message' AND item."status"='completed' AND item."phase"='final_answer' AND item."revision"=1
-    JOIN "agent_events" AS item_event ON item_event."sessionId"=turn."sessionId" AND item_event."turnId"=turn."id"
-      AND item_event."taskId"=root."id" AND item_event."itemId"=item."id" AND item_event."type"='item.completed' AND item_event."actor"='orchestrator'
-      AND item_event."idempotencyKey"='turn:' || turn."id" || ':event:final-completed:' || item."id" || ':1' AND item_event."payload"->>'itemId'=item."id" AND item_event."payload"->>'status'='completed'
-    JOIN "agent_events" AS terminal ON terminal."id"=$4 AND terminal."sessionId"=turn."sessionId" AND terminal."turnId"=turn."id"
-      AND terminal."taskId"=root."id" AND terminal."itemId"=item."id" AND terminal."type"='turn.completed' AND terminal."actor"='orchestrator'
-      AND terminal."correlationId"=$8 AND terminal."causationId"=item_event."id" AND terminal."causationId"=$11 AND terminal."idempotencyKey"=$5
-      AND terminal."payload"->>'turnId'=$1 AND terminal."payload"->>'taskId'=$7 AND terminal."payload"->>'finalItemId'=$6
-    WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$7
-      AND turn."status"='completed' AND turn."leaseOwnerId" IS NULL AND turn."leaseStartedAt" IS NULL AND turn."leaseExpiresAt" IS NULL
-      AND turn."leaseVersion"=$10 AND turn."completedAt" IS NOT NULL AND turn."error" IS NULL LIMIT 2`,
-  [lease.turnId, lease.sessionId, lease.userId, event.id, `turn:${lease.turnId}:event:turn-completed`, result.finalItemId,
-    receipt.rootTaskId, event.correlationId, receipt.rootAttemptCount, lease.leaseVersion, event.causationId])
-  return saved.rows.length === 1 && saved.rows[0]?.verified === 1
-}
 
 function dispatchGeneration(turnId: string, jobId: string | undefined): number | undefined {
   if (typeof jobId !== "string" || jobId.length > 2048) return undefined
