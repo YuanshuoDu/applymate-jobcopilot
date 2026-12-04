@@ -15,6 +15,10 @@ export const TURN_HEARTBEAT_INTERVAL_MS = 20_000
 export const TURN_MAX_LEASE_MS = 5 * 60_000
 
 export type TurnJobPayload = { turnId: string; sessionId: string; ownerId: string }
+export function activeReviewedFillReclaimKeyPrefix(turnId: string): string {
+  return `active-reviewed-fill-reclaim:v1:${turnId}:`
+}
+
 export function parseTurnJobPayload(value: unknown): TurnJobPayload | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null
   const row = value as Record<string, unknown>
@@ -40,6 +44,13 @@ export class TurnPrivateCompletionPendingError extends TurnLeaseError {
   constructor() {
     super("lease_not_available", "Turn requires durable Fill completion admission")
     this.name = "TurnPrivateCompletionPendingError"
+  }
+}
+
+export class TurnActiveReviewedFillClaimRequiredError extends TurnLeaseError {
+  constructor() {
+    super("lease_not_available", "Turn requires exact active reviewed Fill recovery admission")
+    this.name = "TurnActiveReviewedFillClaimRequiredError"
   }
 }
 
@@ -71,11 +82,17 @@ export async function claimTurnLease(
       const userId = await lockClaimSession(client, payload)
       const completionKey = applicationFillTerminalOnlyReceiptKey(payload.turnId)
       const recoveryKey = applicationFillTerminalOnlyRecoveryKey(payload.turnId)
+      const activeReclaimPrefix = activeReviewedFillReclaimKeyPrefix(payload.turnId)
       if (userId) {
         await client.query("SELECT set_config('app.user_id', $1, true)", [userId])
-        const receipt = await client.query<{ privateCompletion: true }>(
-          `SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1`, [completionKey, recoveryKey])
-        if (receipt.rows[0]?.privateCompletion === true) throw new TurnPrivateCompletionPendingError()
+        const markers = await client.query<{ privateCompletion: boolean; activeReviewedFillReclaim: boolean }>(
+          `SELECT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2)) AS "privateCompletion",
+             EXISTS (SELECT 1 FROM "agent_outbox" WHERE left("idempotencyKey", length($3)) = $3) AS "activeReviewedFillReclaim"`,
+          [completionKey, recoveryKey, activeReclaimPrefix],
+        )
+        const marker = markers.rows[0]
+        if (marker?.activeReviewedFillReclaim === true) throw new TurnActiveReviewedFillClaimRequiredError()
+        if (marker?.privateCompletion === true) throw new TurnPrivateCompletionPendingError()
         await assertSessionWorkAdmission(client, { userId, sessionId: payload.sessionId, turnId: payload.turnId })
       }
       const result = await client.query<LeaseRow>(
@@ -90,7 +107,8 @@ export async function claimTurnLease(
            "updatedAt" = $4
        WHERE "id" = $1 AND "sessionId" = $2 AND "status" = 'queued'
          AND ("leaseOwnerId" IS NULL OR "leaseExpiresAt" <= $4)
-         AND NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($6, $7))
+         AND NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($6, $7)
+           OR left("idempotencyKey", length($8)) = $8)
          AND EXISTS (
            SELECT 1 FROM "agent_sessions" AS session
            WHERE session."id" = "agent_turns"."sessionId"
@@ -100,7 +118,7 @@ export async function claimTurnLease(
          )
          RETURNING "id", "sessionId", "userId", "leaseOwnerId", "leaseVersion",
                  "leaseStartedAt", "leaseExpiresAt"`,
-        [payload.turnId, payload.sessionId, payload.ownerId, now, leaseMs, completionKey, recoveryKey],
+        [payload.turnId, payload.sessionId, payload.ownerId, now, leaseMs, completionKey, recoveryKey, activeReclaimPrefix],
       )
       const row = result.rows[0]
       if (!row) throw new TurnLeaseError("lease_not_available", "Turn is no longer available for execution")

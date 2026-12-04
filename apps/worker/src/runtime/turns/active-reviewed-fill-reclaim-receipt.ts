@@ -3,8 +3,10 @@ import type { PoolClient } from "pg"
 import type { ApplicationSubmissionStartScope } from "../../db/application-task-state.js"
 import { readActiveReviewedFillSubmitGenerationReceipt, type ActiveReviewedFillSubmitGeneration } from "../../db/active-reviewed-fill-submit-generation.js"
 import type { SubmissionRequestProof } from "../../db/reviewed-application-submit-request-fence.js"
-import { parseTurnJobPayload } from "./lease.js"
+import { activeReviewedFillReclaimKeyPrefix, parseTurnJobPayload } from "./lease.js"
 import { TURN_DISPATCH_TOPIC, turnDispatchKey } from "./recovery-scanner-common.js"
+
+export { activeReviewedFillReclaimKeyPrefix } from "./lease.js"
 
 export const ACTIVE_REVIEWED_FILL_RECLAIM_SCHEMA = "agent-harness.v2.active-reviewed-fill-reclaim.v1" as const
 export const ACTIVE_REVIEWED_FILL_RECLAIM_TOPIC = "agent.reviewed-fill.active-reclaim.v1" as const
@@ -71,7 +73,7 @@ export async function recordActiveReviewedFillReclaimReceipt(client: PoolClient,
       WHERE resume."sessionId"=pause."sessionId" AND resume."turnId"=pause."turnId"
         AND resume."type"='session.resume_requested' AND resume."sequence">pause."sequence") LIMIT 1`, [row.sessionId, row.id])
   if (paused.rows.length) return false
-  const prefix = reclaimKeyPrefix(row.id)
+  const prefix = activeReviewedFillReclaimKeyPrefix(row.id)
   const prior = await client.query(`SELECT 1 FROM "agent_outbox" WHERE left("idempotencyKey",length($1))=$1 LIMIT 2`, [prefix])
   if (prior.rows.length) return false
   const priorDispatch = await readPriorDispatch(client, row)
@@ -91,7 +93,7 @@ export async function recordActiveReviewedFillReclaimReceipt(client: PoolClient,
 export async function readActiveReviewedFillReclaimReceipt(client: PoolClient, scope: ActiveReviewedFillReclaimScope): Promise<ActiveReviewedFillReclaimRecord | null> {
   if (!validId(scope.userId) || !validId(scope.sessionId) || !validId(scope.turnId)) return null
   const result = await client.query<Record<string, unknown>>(`SELECT "id","topic","aggregateId","idempotencyKey","payload"
-    FROM "agent_outbox" WHERE left("idempotencyKey",length($1))=$1 LIMIT 2`, [reclaimKeyPrefix(scope.turnId)])
+    FROM "agent_outbox" WHERE left("idempotencyKey",length($1))=$1 LIMIT 2`, [activeReviewedFillReclaimKeyPrefix(scope.turnId)])
   const record = result.rows.length === 1 ? parseReceipt(result.rows[0]) : null
   return record?.receipt.userId === scope.userId && record.receipt.sessionId === scope.sessionId
     && record.receipt.turnId === scope.turnId ? record : null
@@ -156,7 +158,7 @@ function makeReceipt(g: ActiveReviewedFillSubmitGeneration, row: ActiveReviewedF
     queuedLeaseVersion:row.queuedLeaseVersion,queuedRevision:row.queuedRevision,reclaimedAt })
 }
 function rowIdentity(receipt: ActiveReviewedFillReclaimReceipt) {
-  const idempotencyKey=`active-reviewed-fill-reclaim:v1:${receipt.turnId}:${receipt.turnLeaseVersion}:${receipt.executionId}`
+  const idempotencyKey=`${activeReviewedFillReclaimKeyPrefix(receipt.turnId)}${receipt.turnLeaseVersion}:${receipt.executionId}`
   const id=`agent-active-reviewed-fill-reclaim-${createHash("sha256").update(idempotencyKey).digest("hex")}`
   return { id,idempotencyKey }
 }
@@ -190,7 +192,6 @@ function allDates(v: Record<string, unknown>): boolean {
   return ["rootLeaseExpiresAt","turnLeaseStartedAt","generationLeaseExpiresAt","effectiveLeaseExpiresAt","effectiveRootLeaseExpiresAt","priorDispatchPublishedAt","consumedAt","reclaimedAt"]
     .every(k=>validIso(v[k]))
 }
-function reclaimKeyPrefix(turnId:string):string{return `active-reviewed-fill-reclaim:v1:${turnId}:`}
 function record(v:unknown):Record<string,unknown>|null {
   try { return typeof v==="object"&&v!==null&&!Array.isArray(v)&&Object.getPrototypeOf(v)===Object.prototype?v as Record<string,unknown>:null } catch { return null }
 }
