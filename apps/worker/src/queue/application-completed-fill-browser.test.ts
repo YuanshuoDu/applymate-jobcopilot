@@ -98,7 +98,7 @@ describe("private completed Fill browser", () => {
   })
   it("rejects matching mutable URLs when they differ from the claimed target", async () => {
     const f = await fixture()
-    f.context.payload.applyUrl = "https://boards.greenhouse.io/other"
+    f.context.payload = { ...f.context.payload, applyUrl: "https://boards.greenhouse.io/other" }
     f.context.taskContext = { ...f.context.taskContext!, applyUrl: f.context.payload.applyUrl }
     f.context.job.data = { ...f.context.payload }
     expect(validateCompletedFillBrowserOptions(f.context, f.options)).toBeNull()
@@ -110,7 +110,7 @@ describe("private completed Fill browser", () => {
       f.state.submissionRouteState.cleanup = vi.fn(async () => undefined)
       const callback = mocks.protection.mock.calls.at(-1)?.[0]
       const held = await callback.prepareHeld({} as Request, callback.attemptToken)
-      f.context.payload.applyUrl = "https://boards.greenhouse.io/other"
+      f.context.payload = { ...f.context.payload, applyUrl: "https://boards.greenhouse.io/other" }
       f.context.job.data = { ...f.context.payload }
       f.context.taskContext = { ...f.context.taskContext!, applyUrl: f.context.payload.applyUrl }
       await expect(callback.afterArmed(new AbortController().signal)).rejects.toThrow("completed_fill_binding_unavailable")
