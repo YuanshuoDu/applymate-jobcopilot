@@ -2616,6 +2616,16 @@ type ActiveStepOriginExpected = ActiveStepOriginScope & Readonly<{
   ownerId: string; leaseVersion: number; leaseStartedAt: Date; turnRevision: number; turnLeaseExpiresAt: Date
   rootAttemptCount: number; rootLeaseExpiresAt: Date; stepOrdinal: number; stepAttempt: number; inputThroughSequence: bigint
 }>
+const ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING = "active_reviewed_fill_accounting_pending"
+
+function matchesActiveInterruptedEvent(value: unknown, turnId: string, rootTaskId: string, sequence: bigint | null): boolean {
+  const event = jsonRecord(value)
+  return !!event && event.type === "turn.interrupted" && event.actor === "orchestrator"
+    && event.turnId === turnId && event.taskId === rootTaskId && event.itemId === null
+    && event.correlationId === turnId && event.idempotencyKey === `turn:${turnId}:event:turn-interrupted`
+    && typeof event.sequence === "bigint" && event.sequence === sequence
+    && isDeepStrictEqual(event.payload, { turnId, taskId: rootTaskId, errorCode: ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING })
+}
 
 function matchesActiveStepOrigin(record: ActiveStepOriginRecord | null, expected: ActiveStepOriginExpected): boolean {
   if (!record) return false
@@ -2657,6 +2667,16 @@ async function readActiveStepOrigin(scope: ActiveStepOriginScope): Promise<Activ
 }
 
 describe("active reviewed Fill Step origin readback", () => {
+  it("accepts only the standard accounting-pending interruption on the original Root", () => {
+    const event = { type: "turn.interrupted", actor: "orchestrator", turnId: "turn", taskId: "root", itemId: null,
+      correlationId: "turn", idempotencyKey: "turn:turn:event:turn-interrupted", sequence: BigInt(12),
+      payload: { turnId: "turn", taskId: "root", errorCode: ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING } }
+    expect(matchesActiveInterruptedEvent(event, "turn", "root", BigInt(12))).toBe(true)
+    expect(matchesActiveInterruptedEvent({ ...event, actor: "user" }, "turn", "root", BigInt(12))).toBe(false)
+    expect(matchesActiveInterruptedEvent({ ...event, taskId: "other" }, "turn", "root", BigInt(12))).toBe(false)
+    expect(matchesActiveInterruptedEvent({ ...event, payload: { ...event.payload, extra: true } }, "turn", "root", BigInt(12))).toBe(false)
+    expect(matchesActiveInterruptedEvent(event, "turn", "root", BigInt(13))).toBe(false)
+  })
   it("uses the closed Worker reader and compares the live Step, lease generation and time window", async () => {
     const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root", stepId: "step" }
     const identity = `active-reviewed-fill-step-origin:v1:${createHash("sha256").update(`${scope.turnId}\0${scope.stepId}`).digest("hex")}`
@@ -6876,7 +6896,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           .map(status => `REVIEWED_MULTIPART_CAPTURE ${status}`)).toContain(capture)
       }
 
-      await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
+      const submittedTerminalProof = await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
       const [attempt, terminalTask, approvedReceipt, generationRows, startRows] = await Promise.all([
         testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
         testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } }),
@@ -6944,6 +6964,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (nativeBound) {
         expect(attempt).toMatchObject({ state: "submitted", responseRef: `application:${applicationTaskId}`, errorCode: null })
         expect(terminalTask).toMatchObject({ status: "submitted", checkpoint: "submission_verified", workerTaskId, fillTurnId })
+        if (submittedTerminalProof.length !== 1 || jsonRecord(submittedTerminalProof[0]?.data)?.terminalState !== "completed") {
+          throw new Error("reviewed_multipart_submit_terminal_not_completed")
+        }
         const starts = await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
           type: "submission_execution_started", actor: "worker" }, select: { data: true } })
         expect(starts).toEqual([{ data: expect.objectContaining({ applicationTaskId, userId, jobId, sessionId,
@@ -6993,7 +7016,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
             status: "running", attemptCount: cutRoot.attemptCount, leaseOwner: cutTurn.leaseOwnerId,
             leaseExpiresAt: { gt: new Date() } }, select: { id: true } }),
           testDb.agentStep.findMany({ where: { sessionId, turnId: fillTurnId, taskId: rootTaskId, status: "streaming" },
-            take: 2, select: { id: true, completedAt: true, ordinal: true, attempt: true, inputThroughSequence: true } }),
+            take: 2, select: { id: true, completedAt: true, ordinal: true, attempt: true, inputThroughSequence: true,
+              inputTokens: true, outputTokens: true, estimatedCostUsd: true } }),
           testDb.agentItem.count({ where: { sessionId, turnId: fillTurnId, type: "agent_message", phase: "final_answer" } }),
           testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.completed" } }),
         ])
@@ -7023,17 +7047,23 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         // Recheck after join so a natural gate release between the read and SIGKILL cannot satisfy this witness.
         const [cutStep, closedEvents, cutFinals, cutTerminals, retainedStepOrigin] = await Promise.all([
           testDb.agentStep.findFirst({ where: { id: streamingStep.id, sessionId, turnId: fillTurnId, taskId: rootTaskId,
-            status: "streaming", completedAt: null }, select: { id: true, completedAt: true, ordinal: true, attempt: true, inputThroughSequence: true } }),
-          testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: { in: ["model.completed", "model.failed", "step.completed"] },
+            status: "streaming", completedAt: null }, select: { id: true, completedAt: true, ordinal: true, attempt: true, inputThroughSequence: true,
+              inputTokens: true, outputTokens: true, estimatedCostUsd: true } }),
+          testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: { in: ["model.completed", "model.failed", "model.usage", "step.completed"] },
             OR: [{ correlationId: streamingStep.id }, { idempotencyKey: { in: [
               `turn:${fillTurnId}:event:model-completed:${streamingStep.id}`, `turn:${fillTurnId}:event:model-failed:${streamingStep.id}`,
+              `turn:${fillTurnId}:event:model-usage:${streamingStep.id}`,
               `turn:${fillTurnId}:event:step-completed:${streamingStep.id}`,
             ] } }] } }),
           testDb.agentItem.count({ where: { sessionId, turnId: fillTurnId, type: "agent_message", phase: "final_answer" } }),
           testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.completed" } }),
           readActiveStepOrigin(originScope),
         ])
-        if (!cutStep || !isDeepStrictEqual(cutStep, streamingStep) || !matchesActiveStepOrigin(retainedStepOrigin, expectedOrigin)
+        if (!cutStep || cutStep.id !== streamingStep.id || cutStep.ordinal !== streamingStep.ordinal
+          || cutStep.attempt !== streamingStep.attempt || cutStep.inputThroughSequence !== streamingStep.inputThroughSequence
+          || cutStep.inputTokens !== streamingStep.inputTokens || cutStep.outputTokens !== streamingStep.outputTokens
+          || cutStep.estimatedCostUsd.toString() !== streamingStep.estimatedCostUsd.toString()
+          || !matchesActiveStepOrigin(retainedStepOrigin, expectedOrigin)
           || !isDeepStrictEqual(retainedStepOrigin, originalStepOrigin) || closedEvents !== 0 || cutFinals !== 0 || cutTerminals !== 0) {
           throw new Error("reviewed_multipart_active_cut_step_changed")
         }
@@ -7046,17 +7076,28 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           const turn = await testDb.agentTurn.findFirst({ where: fillScope })
           return turn && ["completed", "failed", "interrupted", "cancelled"].includes(turn.status) ? turn : null
         }, 90_000)
-        if (recoveredTurn.status !== "completed" || recoveredTurn.rootTaskId !== rootTaskId
+        if (recoveredTurn.status !== "interrupted" || recoveredTurn.rootTaskId !== rootTaskId
           || recoveredTurn.leaseOwnerId !== null || recoveredTurn.leaseStartedAt !== null || recoveredTurn.leaseExpiresAt !== null
-          || recoveredTurn.error !== null || !recoveredTurn.completedAt) throw new Error("reviewed_multipart_recovered_turn_invalid")
-        const [reclaims, links, dispatchAfter, roots, finals, terminalEvents] = await Promise.all([
+          || recoveredTurn.error !== ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING || recoveredTurn.finalResponse !== null
+          || !recoveredTurn.completedAt) throw new Error("reviewed_multipart_recovered_turn_invalid")
+        const [reclaims, links, dispatchAfter, roots, finals, terminalEvents, interruptedSteps, lateModelEvents, userInterrupts] = await Promise.all([
           testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.reviewed-fill.active-reclaim.v1" }, take: 2 }),
           testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.reviewed-fill.active-dispatch-link.v1" }, take: 2 }),
           testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch",
             idempotencyKey: `turn-dispatch:${fillTurnId}` }, take: 2 }),
           testDb.subAgentTask.findMany({ where: { sessionId, turnId: fillTurnId, parentTaskId: null, role: "orchestrator", taskType: "root" }, take: 2 }),
           testDb.agentItem.findMany({ where: { sessionId, turnId: fillTurnId, type: "agent_message", phase: "final_answer" }, take: 2 }),
-          testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId, type: "turn.completed" }, take: 2 }),
+          testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId,
+            type: { in: ["turn.completed", "turn.failed", "turn.interrupted"] } }, take: 2 }),
+          testDb.agentStep.findMany({ where: { id: streamingStep.id, sessionId, turnId: fillTurnId, taskId: rootTaskId }, take: 2,
+            select: { id: true, ordinal: true, attempt: true, inputThroughSequence: true, status: true, errorCode: true,
+              inputTokens: true, outputTokens: true, estimatedCostUsd: true, completedAt: true } }),
+          testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: { in: ["model.completed", "model.failed", "model.usage"] },
+            OR: [{ correlationId: streamingStep.id }, { idempotencyKey: { in: [
+              `turn:${fillTurnId}:event:model-completed:${streamingStep.id}`, `turn:${fillTurnId}:event:model-failed:${streamingStep.id}`,
+              `turn:${fillTurnId}:event:model-usage:${streamingStep.id}`,
+            ] } }] } }),
+          testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.interrupt.requested" } }),
         ])
         const reclaimRow = reclaims[0], linkRow = links[0], dispatchAfterRow = dispatchAfter[0]
         const reclaim = jsonRecord(reclaimRow?.payload), link = jsonRecord(linkRow?.payload)
@@ -7108,45 +7149,42 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           && isDeepStrictEqual(dispatchAfterRow.payload, { sessionId, turnId: fillTurnId, ownerId: recoveredOwner })
           && recoveredTurn.leaseVersion === Number(reclaim.queuedLeaseVersion) + 1
         expect(Boolean(linkExact), "one exact reclaim, linked dispatch generation and terminal ACK").toBe(true)
-        const root = roots[0], final = finals[0], terminal = terminalEvents[0]
-        const finalEvents = final ? await testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId,
-          taskId: rootTaskId, itemId: final.id, type: "item.completed" }, take: 2 }) : []
-        const finalEvent = finalEvents[0], terminalPayload = jsonRecord(terminal?.payload), rootResult = jsonRecord(root?.result)
-        let finalResponse: Record<string, unknown> | null
-        try { finalResponse = jsonRecord(JSON.parse(recoveredTurn.finalResponse ?? "")) }
-        catch { throw new Error("reviewed_multipart_recovered_final_invalid") }
-        const finalContent = jsonRecord(final?.content)
-        expect(roots.length === 1 && root?.id === rootTaskId && root.rootTaskId === rootTaskId && root.status === "completed"
+        const root = roots[0], terminal = terminalEvents[0], interruptedStep = interruptedSteps[0]
+        expect(roots.length === 1 && root?.id === rootTaskId && root.rootTaskId === rootTaskId && root.status === "interrupted"
           && root.attemptCount === cutRoot.attemptCount && root.leaseOwner === null && root.leaseExpiresAt === null
-          && root.completedAt instanceof Date && root.interruptRequestedAt === null
-          && rootResult?.status === "completed" && finals.length === 1 && final?.status === "completed" && final.taskId === rootTaskId && final.stepId !== null
-          && final.revision === 1 && final.completedAt instanceof Date && rootResult.finalItemId === final.id
-          && terminalEvents.length === 1 && terminal?.actor === "orchestrator"
-          && terminal.taskId === rootTaskId && terminal.itemId === final.id && terminal.correlationId === final.stepId
-          && terminal.sequence === recoveredTurn.terminalEventSequence && terminalPayload?.turnId === fillTurnId
-          && terminalPayload.taskId === rootTaskId && terminalPayload.finalItemId === final.id
-          && terminal.idempotencyKey === `turn:${fillTurnId}:event:turn-completed`
-          && finalEvents.length === 1 && finalEvent?.actor === "orchestrator" && terminal.causationId === finalEvent.id
-          && finalEvent.idempotencyKey === `turn:${fillTurnId}:event:final-completed:${final.id}:1`
-          && finalResponse?.schemaVersion === "agent-harness.v2.final" && finalResponse.completed === true
-          && finalResponse.terminalReason === "goal_satisfied"
-          && finalResponse.response === "The Worker recorded the application submission as completed."
-          && isDeepStrictEqual(finalResponse.evidenceRefs, ["approved-fill-settled-worker-outcome"])
-          && finalContent?.text === finalResponse.response && isDeepStrictEqual(finalContent.final, finalResponse),
-        "one canonical final Item and terminal event on the original Root").toBe(true)
+          && root.completedAt instanceof Date && root.interruptRequestedAt === null && root.failureReason === ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING
+          && isDeepStrictEqual(root.result, { status: "interrupted", accountingStatus: "pending" }) && finals.length === 0
+          && terminalEvents.length === 1 && matchesActiveInterruptedEvent(terminal, fillTurnId, rootTaskId, recoveredTurn.terminalEventSequence)
+          && interruptedSteps.length === 1 && interruptedStep?.status === "interrupted"
+          && interruptedStep.errorCode === ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING && interruptedStep.completedAt instanceof Date
+          && interruptedStep.id === streamingStep.id && interruptedStep.ordinal === streamingStep.ordinal
+          && interruptedStep.attempt === streamingStep.attempt && interruptedStep.inputThroughSequence === streamingStep.inputThroughSequence
+          && interruptedStep.inputTokens === streamingStep.inputTokens && interruptedStep.outputTokens === streamingStep.outputTokens
+          && interruptedStep.estimatedCostUsd.toString() === streamingStep.estimatedCostUsd.toString()
+          && lateModelEvents === 0 && userInterrupts === 0,
+        "original Root and Step interrupted with model accounting pending").toBe(true)
         verifyNoRecoveryEffects = async () => {
           expect(await effectCounts()).toEqual(beforeEffects)
           const after = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
           expect(isDeepStrictEqual(after.fillers, historyBefore.fillers), "original filler is unchanged").toBe(true)
-          const [currentApproval, currentAttempt, currentTask] = await Promise.all([
+          const [currentApproval, currentAttempt, currentTask, currentJob, currentTerminalProof, receiverAfter] = await Promise.all([
             testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { status: true, consumedAt: true, resourceHash: true } }),
             testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
             testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } }),
+            testDb.job.findFirstOrThrow({ where: { id: jobId, userId }, select: { status: true, workflowState: true, appliedAt: true } }),
+            testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: "submission_terminal_observed", actor: "worker" },
+              select: { id: true, taskId: true, type: true, actor: true, data: true } }),
+            requestFixtureStats(),
           ])
           expect(isDeepStrictEqual(currentApproval, approvedReceipt) && isDeepStrictEqual(currentAttempt, attempt)
             && currentTask.status === "submitted" && currentTask.checkpoint === "submission_verified"
-            && currentTask.workerTaskId === workerTaskId && currentTask.fillTurnId === fillTurnId,
-          "approval, submitted attempt and application remain unchanged").toBe(true)
+            && currentTask.userId === userId && currentTask.sessionId === sessionId && currentTask.jobId === jobId
+            && currentTask.workerTaskId === workerTaskId && currentTask.fillTurnId === fillTurnId
+            && currentJob.status === "applied" && currentJob.workflowState === "submitted" && currentJob.appliedAt instanceof Date
+            && isDeepStrictEqual(currentTerminalProof, submittedTerminalProof)
+            && receiverAfter.reviewedReceiverRequestCount === 1 && receiverAfter.reviewedReceiverAcceptedCount === 1
+            && receiverAfter.reviewedReceiverReceiptCount === 1 && receiverAfter.blocked.length === 0,
+          "approval, submitted attempt, job, Worker receipt and receiver remain unchanged").toBe(true)
         }
         await verifyNoRecoveryEffects()
       } else {
@@ -7168,7 +7206,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const delivered = nativeBound ? 1 : 0
       expect(await requestFixtureStats()).toMatchObject({ reviewedSubmitCount: 0, blocked: [], reviewedReceiverRequestCount: delivered,
         reviewedReceiverAcceptedCount: delivered, reviewedReceiverReceiptCount: delivered })
-      if (nativeBound) process.stdout.write("REVIEWED_MULTIPART_ACTIVE_RECOVERY_VERIFIED\n")
+      if (nativeBound) throw new Error("reviewed_multipart_active_accounting_receipt_contract_pending")
     } finally {
       if (!activeRecoveryCut && submitWorker && !exited(submitWorker)) submitWorker.stdin?.write("release-reviewed-multipart-final\n")
       if (holdTimeoutDiagnostics) {
@@ -7189,8 +7227,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (error instanceof Error && error.message === "reviewed_turn_terminal_timeout") await reportTerminalDiagnostic()
       throw error
     }
-    if (terminalTurn.status !== "completed") await reportTerminalDiagnostic()
-    expect(terminalTurn.status).toBe("completed")
+    if (terminalTurn.status !== (nativeBound ? "interrupted" : "completed")) await reportTerminalDiagnostic()
+    expect(terminalTurn.status).toBe(nativeBound ? "interrupted" : "completed")
     process.stdout.write(nativeBound
       ? "REVIEWED_MULTIPART_HOST_DELIVERED_EXACT_ATTACHMENT_AND_RECEIPT\n"
       : "REVIEWED_MULTIPART_HOST_FAIL_CLOSED_ZERO_PRIVATE_REQUESTS\n")
