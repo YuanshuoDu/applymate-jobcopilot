@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { matchesApplyTaskSubmitPayload } from "@jobcopilot/shared"
 import type { Pool, PoolClient } from "pg"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
@@ -12,12 +13,15 @@ export async function matchesCompletedFillDelivery(client: PoolClient, scope: Re
     || scope.turnId !== target.fillTurnId || scope.applicationTaskId !== target.applicationTaskId || scope.jobId !== target.jobId
     || scope.approvalId !== target.receiptId || scope.constraintHash !== target.constraintHash || scope.workerTaskId !== target.workerTaskId
     || !matchesApplyTaskSubmitPayload(target.submitPayload, target)) return false
-  const delivery = await client.query<{ exact: boolean }>(`SELECT job."url" = $3 AND EXISTS (
-    SELECT 1 FROM "agent_outbox" AS outbox WHERE outbox."topic" = 'application.submit.dispatch'
-      AND outbox."aggregateId" = $4 AND outbox."payload"->>'workerTaskId' = $5
-      AND outbox."payload"->'submitPayload' = $6::jsonb) AS "exact"
-    FROM "Job" AS job WHERE job."id" = $1 AND job."userId" = $2 LIMIT 2`,
-  [scope.jobId, scope.userId, target.submitPayload.applyUrl, scope.sessionId, scope.workerTaskId, JSON.stringify(target.submitPayload)])
+  const digest = createHash("sha256").update(JSON.stringify([scope.applicationTaskId, scope.fillTurnId, scope.approvalId])).digest("hex")
+  if (scope.workerTaskId !== `apply-submit-${digest}`) return false
+  const delivery = await client.query<{ exact: boolean }>(`SELECT job."url" = $3 AND outbox."payload" = $6::jsonb AS "exact"
+    FROM "Job" AS job JOIN "agent_outbox" AS outbox ON outbox."id" = $7 AND outbox."idempotencyKey" = $8
+      AND outbox."topic" = 'application.submit.dispatch' AND outbox."aggregateId" = $4
+      AND outbox."payload"->>'workerTaskId' = $5
+    WHERE job."id" = $1 AND job."userId" = $2 FOR UPDATE OF outbox`,
+  [scope.jobId, scope.userId, target.submitPayload.applyUrl, scope.sessionId, scope.workerTaskId, JSON.stringify(target),
+    `application-submit-outbox-${digest}`, `application-submit:${digest}`])
   return delivery.rows.length === 1 && delivery.rows[0]?.exact === true
 }
 
@@ -26,10 +30,12 @@ export async function claimCompletedFillSubmission(
   pool: Pool, scope: Readonly<ApplicationSubmissionStartScope>, target: SubmitOutboxIntent, isCurrent: () => boolean,
 ): Promise<CompletedFillSubmitReservationBinding> {
   const client = await pool.connect()
-  let open = false, commitSent = false, discard = false
+  let open = false, beginSent = false, commitSent = false, discard = false
   const requireCurrent = () => { if (!isCurrent()) throw new Error("completed_fill_claim_unavailable") }
   try {
-    await client.query("BEGIN"); open = true
+    beginSent = true
+    if ((await client.query("BEGIN")).command !== "BEGIN") throw new Error("completed_fill_claim_unavailable")
+    open = true
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
     requireCurrent()
     if ((await inspectQueuedReviewedSubmissionReadiness(pool, client, scope)).kind !== "ready"
@@ -53,7 +59,7 @@ export async function claimCompletedFillSubmission(
     if (open && !commitSent) {
       const rolledBack = await client.query("ROLLBACK").catch(() => undefined)
       discard = !rolledBack || rolledBack.command !== "ROLLBACK"
-    } else if (commitSent && open) discard = true
+    } else if ((commitSent && open) || (!open && !commitSent && beginSent)) discard = true
     throw error
   } finally { client.release(discard || undefined) }
 }

@@ -87,6 +87,7 @@ export function createCompletedFillJobProcessor(admission: CompletedFillAdmissio
       reservationBinding = await claimCompletedFillSubmission(getPool(), scope, target, () => !binding.revoked && !signal?.aborted
         && job.id === target.workerTaskId && matchesSubmitJobPayload(job.data, target))
     } catch { throw unavailable() }
+    if (binding.revoked || signal?.aborted || job.id !== target.workerTaskId || !matchesSubmitJobPayload(job.data, target)) throw unavailable()
     try {
       await onReady(scope, reservationBinding)
     } catch {
@@ -115,9 +116,11 @@ async function observeBoundReadiness(
   pool: Pool, scope: Readonly<ApplicationSubmissionStartScope>, target: SubmitOutboxIntent,
 ): Promise<"ready" | "not_ready" | "unavailable"> {
   const client = await pool.connect()
-  let open = false, commitSent = false, discard = false
+  let open = false, beginSent = false, commitSent = false, discard = false
   try {
-    await client.query("BEGIN"); open = true
+    beginSent = true
+    if ((await client.query("BEGIN")).command !== "BEGIN") throw unavailable()
+    open = true
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
     const observation = await inspectQueuedReviewedSubmissionReadiness(pool, client as PoolClient, scope)
     if (observation.kind !== "ready" && observation.kind !== "not_ready") throw unavailable()
@@ -131,7 +134,7 @@ async function observeBoundReadiness(
     if (open && !commitSent) {
       const rolledBack = await client.query("ROLLBACK").catch(() => undefined)
       discard = !rolledBack || rolledBack.command !== "ROLLBACK"
-    } else if (commitSent) discard = true
+    } else if (commitSent || (beginSent && !open)) discard = true
     throw error
   } finally { client.release(discard || undefined) }
 }

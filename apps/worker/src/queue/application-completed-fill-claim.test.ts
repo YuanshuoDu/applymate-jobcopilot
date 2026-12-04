@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import type { Pool, PoolClient } from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
@@ -15,7 +16,8 @@ import { claimCompletedFillSubmission } from "./application-completed-fill-claim
 
 const scope: ApplicationSubmissionStartScope = {
   userId: "owner", sessionId: "session", turnId: "fill", fillTurnId: "fill", applicationTaskId: "task",
-  jobId: "job", approvalId: "approval", constraintHash: "a".repeat(64), workerTaskId: "worker", executionId: "execution",
+  jobId: "job", approvalId: "approval", constraintHash: "a".repeat(64),
+  workerTaskId: `apply-submit-${createHash("sha256").update(JSON.stringify(["task", "fill", "approval"])).digest("hex")}`, executionId: "execution",
 }
 const target: SubmitOutboxIntent = {
   userId: scope.userId, sessionId: scope.sessionId, fillTurnId: scope.fillTurnId, applicationTaskId: scope.applicationTaskId,
@@ -63,11 +65,48 @@ describe("completed Fill atomic claim", () => {
     await expect(claimCompletedFillSubmission(f.pool, { ...scope, approvalId: "other" }, target, () => true)).rejects.toThrow()
     expect(mocks.claim).not.toHaveBeenCalled(); expect(f.query).toHaveBeenCalledWith("ROLLBACK")
   })
+  it("rejects a different queued payload before the claim", async () => {
+    const f = fixture()
+    const wrong = { ...target, submitPayload: { ...target.submitPayload, receiptId: "other" } }
+    await expect(claimCompletedFillSubmission(f.pool, scope, wrong, () => true)).rejects.toThrow()
+    expect(mocks.claim).not.toHaveBeenCalled(); expect(f.query).toHaveBeenCalledWith("ROLLBACK")
+  })
+  it("rejects an outbox changed before the exact row lock is acquired", async () => {
+    const f = fixture()
+    f.query.mockImplementation(async sql => ({ command: sql, rows: sql.includes('outbox."payload"') ? [{ exact: false }] : [] }))
+    await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true)).rejects.toThrow()
+    expect(mocks.claim).not.toHaveBeenCalled(); expect(f.query).toHaveBeenCalledWith("ROLLBACK")
+    expect(f.query).toHaveBeenCalledWith(expect.stringContaining("FOR UPDATE OF outbox"), expect.any(Array))
+  })
+  it("rejects a superseded attempt without post-claim proof", async () => {
+    const f = fixture(); mocks.fence.mockResolvedValue({ kind: "superseded" })
+    await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true)).rejects.toThrow()
+    expect(mocks.claim).not.toHaveBeenCalled(); expect(mocks.post).not.toHaveBeenCalled()
+    expect(f.query).toHaveBeenCalledWith("ROLLBACK")
+  })
   it("rolls back both claim writes when the post-claim proof fails", async () => {
     const f = fixture(); mocks.post.mockResolvedValue(null)
     await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true)).rejects.toThrow()
     expect(mocks.claim).toHaveBeenCalledOnce(); expect(f.query).toHaveBeenCalledWith("ROLLBACK")
     expect(f.query).not.toHaveBeenCalledWith("COMMIT")
+  })
+  it.each([true, false])("runs the actual claim writer under the same transaction when post-proof is %s", async accepted => {
+    const f = fixture()
+    const real = await vi.importActual<typeof import("../db/submission-guard.js")>("../db/submission-guard.js")
+    mocks.claim.mockImplementation(real.claimUnattendedSubmissionWithClient)
+    mocks.post.mockResolvedValue(accepted ? { kind: "approved_reviewed_unreserved" } : null)
+    let taskWrite = false, jobWrite = false
+    f.query.mockImplementation(async sql => {
+      if (sql.includes('UPDATE "application_tasks"')) taskWrite = true
+      if (sql.includes('UPDATE "Job"')) jobWrite = true
+      if (sql === "ROLLBACK") { taskWrite = false; jobWrite = false }
+      return { command: sql, rowCount: 1, rows: sql.includes('outbox."payload"') ? [{ exact: true }] : [] }
+    })
+    const operation = claimCompletedFillSubmission(f.pool, scope, target, () => true)
+    if (accepted) await expect(operation).resolves.toBe(binding)
+    else await expect(operation).rejects.toThrow()
+    expect([taskWrite, jobWrite]).toEqual([accepted, accepted])
+    expect(f.query).toHaveBeenCalledWith(accepted ? "COMMIT" : "ROLLBACK")
   })
   it.each(["throw", "rollback"])("never hands off and discards a connection after uncertain commit: %s", async mode => {
     const f = fixture()
@@ -83,5 +122,31 @@ describe("completed Fill atomic claim", () => {
     mocks.claim.mockImplementation(async () => { current = false; return "claimed" })
     await expect(claimCompletedFillSubmission(f.pool, scope, target, () => current)).rejects.toThrow()
     expect(mocks.post).not.toHaveBeenCalled(); expect(f.query).toHaveBeenCalledWith("ROLLBACK")
+  })
+  it("discards a connection if rollback cannot be confirmed", async () => {
+    const f = fixture(); mocks.post.mockResolvedValue(null)
+    f.query.mockImplementation(async sql => {
+      if (sql === "ROLLBACK") throw new Error("connection lost")
+      return { command: sql, rows: sql.includes('outbox."payload"') ? [{ exact: true }] : [] }
+    })
+    await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true)).rejects.toThrow()
+    expect(f.release).toHaveBeenCalledWith(true)
+  })
+  it("discards a connection when BEGIN cannot be confirmed", async () => {
+    const f = fixture()
+    f.query.mockImplementation(async sql => {
+      if (sql === "BEGIN") throw new Error("connection lost")
+      return { command: sql, rows: [] }
+    })
+    await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true)).rejects.toThrow()
+    expect(mocks.queued).not.toHaveBeenCalled()
+    expect(f.release).toHaveBeenCalledWith(true)
+  })
+  it("rejects an unexpected BEGIN command before any claim read", async () => {
+    const f = fixture()
+    f.query.mockImplementation(async sql => ({ command: sql === "BEGIN" ? "ROLLBACK" : sql, rows: [] }))
+    await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true)).rejects.toThrow()
+    expect(mocks.queued).not.toHaveBeenCalled()
+    expect(f.release).toHaveBeenCalledWith(true)
   })
 })

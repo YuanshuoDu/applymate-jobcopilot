@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import type { ApplyTaskPayload } from "@jobcopilot/shared"
 import { DelayedError, UnrecoverableError, type Job } from "bullmq"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -28,7 +29,7 @@ const identity = {
   fillTurnId: "fill", receiptId: "approval", constraintHash: "a".repeat(64),
 }
 const target: SubmitOutboxIntent = {
-  ...identity, workerTaskId: "exact-worker-job",
+  ...identity, workerTaskId: `apply-submit-${createHash("sha256").update(JSON.stringify([identity.applicationTaskId, identity.fillTurnId, identity.receiptId])).digest("hex")}`,
   submitPayload: {
     ...identity, operation: "submit",
     applyUrl: "https://boards.greenhouse.io/example-reviewed-native/jobs/1",
@@ -82,8 +83,9 @@ describe("private completed Fill admission", () => {
     expect(mocks.client.query).toHaveBeenNthCalledWith(1, "BEGIN")
     expect(mocks.client.query).toHaveBeenNthCalledWith(2, "SELECT set_config($1, $2, true)", ["app.user_id", identity.userId])
     expect(mocks.inspect).toHaveBeenCalledExactlyOnceWith(mocks.pool, mocks.client, scope)
-    expect(mocks.client.query).toHaveBeenNthCalledWith(3, expect.stringContaining('outbox."payload"->\'submitPayload\' = $6::jsonb'), [
-      identity.jobId, identity.userId, target.submitPayload.applyUrl, identity.sessionId, target.workerTaskId, JSON.stringify(target.submitPayload),
+    expect(mocks.client.query).toHaveBeenNthCalledWith(3, expect.stringContaining('FOR UPDATE OF outbox'), [
+      identity.jobId, identity.userId, target.submitPayload.applyUrl, identity.sessionId, target.workerTaskId, JSON.stringify(target),
+      expect.stringMatching(/^application-submit-outbox-[a-f0-9]{64}$/), expect.stringMatching(/^application-submit:[a-f0-9]{64}$/),
     ])
     expect(mocks.client.query).toHaveBeenNthCalledWith(4, "COMMIT")
     expect(mocks.client.release.mock.invocationCallOrder[0]).toBeLessThan(onReady.mock.invocationCallOrder[0]!)
@@ -225,6 +227,19 @@ describe("private completed Fill admission", () => {
     expect(mocks.client.release).toHaveBeenCalledWith(true)
   })
 
+  it.each(["throw", "wrong command"])("discards the readiness connection when BEGIN is unconfirmed: %s", async fault => {
+    mocks.client.query.mockImplementation(async (sql: string) => {
+      if (sql === "BEGIN" && fault === "throw") throw new Error("connection lost")
+      if (sql === "BEGIN") return { rows: [], command: "ROLLBACK" }
+      return queryResult(sql)
+    })
+    const { run, onReady } = bind()
+    await expect(run(ownerToken)).rejects.toMatchObject(unavailable)
+    expect(mocks.inspect).not.toHaveBeenCalled()
+    expect(onReady).not.toHaveBeenCalled()
+    expect(mocks.client.release).toHaveBeenCalledWith(true)
+  })
+
   it("refuses cancellation and delivery drift during the readiness transaction", async () => {
     const { admission, isQueuePaused, job, onReady } = bind()
     const abort = new AbortController()
@@ -237,6 +252,20 @@ describe("private completed Fill admission", () => {
     await expect(createCompletedFillJobProcessor(next.admission, next.isQueuePaused)(next.job as never, ownerToken))
       .rejects.toMatchObject(unavailable)
     expect(next.onReady).not.toHaveBeenCalled()
+  })
+
+  it.each(["revoke", "abort", "drift"] as const)("does not hand off if %s happens when the claim returns", async fault => {
+    const { admission, isQueuePaused, job, onReady } = bind()
+    const abort = new AbortController()
+    mocks.claim.mockImplementationOnce(async () => {
+      if (fault === "revoke") revokeCompletedFillAdmission(admission)
+      if (fault === "abort") abort.abort()
+      if (fault === "drift") job.id = "another-job"
+      return {}
+    })
+    await expect(createCompletedFillJobProcessor(admission, isQueuePaused)(job as never, ownerToken, abort.signal))
+      .rejects.toMatchObject(unavailable)
+    expect(onReady).not.toHaveBeenCalled()
   })
 })
 

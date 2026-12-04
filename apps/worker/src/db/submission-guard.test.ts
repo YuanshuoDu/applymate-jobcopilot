@@ -1,4 +1,4 @@
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const withExactAttemptFence = vi.hoisted(() => vi.fn());
@@ -12,6 +12,7 @@ vi.mock("./source-material-fence.js", () => ({ acquireSourceMaterialFence }));
 
 import {
   claimUnattendedSubmission,
+  claimUnattendedSubmissionWithClient,
   reconcileClaimedSubmissionUncertain,
   releaseUncertainSubmission,
   UNCONFIRMED_SUBMISSION_MESSAGE,
@@ -54,6 +55,25 @@ beforeEach(() => {
 });
 
 describe("submission guard", () => {
+  it("reuses the canonical claim on a caller-owned client without committing it", async () => {
+    const { client, query } = poolWith(
+      { rowCount: 1 }, { rowCount: 1 }, { rowCount: 1 },
+    );
+    await expect(claimUnattendedSubmissionWithClient(client as unknown as PoolClient, identity, "bull-1")).resolves.toBe("claimed");
+    expect(query).toHaveBeenCalledTimes(3);
+    expect(query.mock.calls[0]?.[0]).toContain('FROM "agent_approvals"');
+    expect(query.mock.calls[1]?.[0]).toContain('UPDATE "application_tasks"');
+    expect(query.mock.calls[2]?.[0]).toContain('UPDATE "Job"');
+    expect(query).not.toHaveBeenCalledWith("COMMIT");
+  });
+
+  it("throws on a changed Job after the exact task update so the owning transaction can roll back", async () => {
+    const { client, query } = poolWith({ rowCount: 1 }, { rowCount: 1 }, { rowCount: 0 });
+    await expect(claimUnattendedSubmissionWithClient(client as unknown as PoolClient, identity, "bull-1")).rejects.toThrow();
+    expect(query).toHaveBeenCalledTimes(3);
+    expect(query).not.toHaveBeenCalledWith("COMMIT");
+  });
+
   it("acquires the exact user source fence before the attempt fence and Job update", async () => {
     const order: string[] = [];
     const { pool, client, query } = poolWith({ rowCount: 1, rows: [] });
