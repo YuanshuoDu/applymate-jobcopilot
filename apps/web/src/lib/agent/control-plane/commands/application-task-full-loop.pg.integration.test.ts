@@ -7288,13 +7288,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           expect(await effectCounts()).toEqual(beforeEffects)
           const after = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
           expect(isDeepStrictEqual(after.fillers, historyBefore.fillers), "original filler is unchanged").toBe(true)
-          const [currentApproval, currentAttempt, currentTask, currentJob, currentTerminalProof, receiverAfter] = await Promise.all([
+          const [currentApproval, currentAttempt, currentTask, currentJob, currentTerminalProof, currentPendingRows, receiverAfter] = await Promise.all([
             testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { status: true, consumedAt: true, resourceHash: true } }),
             testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
             testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } }),
             testDb.job.findFirstOrThrow({ where: { id: jobId, userId }, select: { status: true, workflowState: true, appliedAt: true } }),
             testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: "submission_terminal_observed", actor: "worker" },
               select: { id: true, taskId: true, type: true, actor: true, data: true } }),
+            testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: ACTIVE_PENDING_ACCOUNTING_TOPIC }, take: 2 }),
             requestFixtureStats(),
           ])
           expect(isDeepStrictEqual(currentApproval, approvedReceipt) && isDeepStrictEqual(currentAttempt, attempt)
@@ -7303,9 +7304,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
             && currentTask.workerTaskId === workerTaskId && currentTask.fillTurnId === fillTurnId
             && currentJob.status === "applied" && currentJob.workflowState === "submitted" && currentJob.appliedAt instanceof Date
             && isDeepStrictEqual(currentTerminalProof, submittedTerminalProof)
+            && currentPendingRows.length === 1 && isDeepStrictEqual(currentPendingRows, pendingRows)
             && receiverAfter.reviewedReceiverRequestCount === 1 && receiverAfter.reviewedReceiverAcceptedCount === 1
             && receiverAfter.reviewedReceiverReceiptCount === 1 && receiverAfter.blocked.length === 0,
-          "approval, submitted attempt, job, Worker receipt and receiver remain unchanged").toBe(true)
+          "approval, submitted attempt, job, Worker receipts and receiver remain unchanged").toBe(true)
         }
         await verifyNoRecoveryEffects()
       } else {
