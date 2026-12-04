@@ -13,6 +13,7 @@ import { restoreCanonicalSteeringMarkers, priorConversation, type SteeringMarker
 import { STEERING_MARKER_EVENT_TYPE } from "./context/steering-marker.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, type CognitiveAgendaReceipt } from "./turns/cognitive-agenda-receipt.js"
 import { readCanonicalAgendaReceipt, validateCanonicalAgendaResumeFence } from "./canonical-turn-agenda-resume.js"
+import { lockCandidateAgendaSession, prepareCommittedAgendaStep } from "./turns/turn-committed-agenda-resume.js"
 import { hydrateNativeVerificationHistoricalAdvisories } from "./subagents/native-verification-historical-advisory.js"
 import { recoverCanonicalTurnQuestionContext } from "./turns/turn-question-runtime-support.js"
 import { buildCanonicalTurnResumeState } from "./canonical-turn-wait-resume-accounting.js"
@@ -86,16 +87,12 @@ function turnIntent(value: unknown): CanonicalTurnIntent | undefined {
 export type CanonicalTurnStateLoadOptions = { readonly consumeWaitOutcomes?: boolean; readonly durableWaitControlReader?: import("./tools/coordination-types.js").DurableWaitControlReader }
 export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lease: TurnLease, now = new Date(), options: CanonicalTurnStateLoadOptions = {}): Promise<CanonicalTurnState> {
   const client = await pool.connect()
-  let committed = false
+  let committed = false, discard = false
   try {
     await client.query("BEGIN")
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", lease.userId])
     const scope = { userId: lease.userId } satisfies TenantScope
-    if (options.consumeWaitOutcomes) {
-      // Expiry recovery locks Session before Turn; preserve that order during wait consumption.
-      // Leave a missing Session row to the existing Turn ownership check below.
-      await client.query(`SELECT "id" FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2 FOR SHARE`, [lease.sessionId, lease.userId])
-    }
+    const proofHint = await lockCandidateAgendaSession(client, lease, options.consumeWaitOutcomes === true)
     const turnResult = await client.query<Row>(
       `SELECT "id", "sessionId", "userId", "source", "status", "leaseOwnerId", "leaseVersion", "leaseExpiresAt", "createdAt",
               "input", "rootTaskId", "contextSnapshotId", "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "executionMode"
@@ -203,8 +200,6 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       persistedToolCallCount: itemsResult.rows.filter(item => item.type === "tool_call").length, items: itemsResult.rows, events: eventsResult.rows,
       scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: rootTaskId ?? "" }, recoveredWaitControl,
       taskGraphDenialProgress })
-    const resume = baseResume && restoredAgenda ? { ...baseResume, cognitiveAgendaReceipt: restoredAgenda } : baseResume
-    if (resume?.finalEvidenceRecoveryUsed) snapshot = applyCompletionRecovery(snapshot, "resume", FINAL_EVIDENCE_RECOVERY_FEEDBACK)
     const persistedIntent = object(persistedInput.intent)
     const ordinaryObjective = source === "user" && turn.executionMode === "canonical_task_graph" && rootTaskId
       && typeof persistedInput.goal === "string" && persistedInput.goal.trim()
@@ -215,6 +210,15 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       ? { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId } : undefined
     const agendaScope = await validateCanonicalAgendaResumeFence({ client, receipt: restoredAgenda,
       steps: stepsResult.rows, events: eventsResult.rows, ordinaryObjective })
+    if (source === "user" && turn.executionMode === "canonical_task_graph" && last?.status === "streaming" && agendaScope === "current"
+      && persistedIntent.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && validate(TurnIntentSchema, persistedIntent) && !ordinaryObjective)
+      throw new Error("committed_agenda_resume_fence_invalid")
+    const needsProof = !!(ordinaryObjective && last?.status === "streaming" && agendaScope === "current")
+    const staged = needsProof && restoredAgenda?.resumeFence && last?.id === restoredAgenda.stepId && proofHint && baseResume ? await prepareCommittedAgendaStep(client,
+      { ...ordinaryObjective!, ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, clientMessageId: persistedInput.clientMessageId as string }, stepsResult.rows, restoredAgenda!) : null
+    if (needsProof && !staged) throw new Error("committed_agenda_resume_fence_invalid")
+    const resume = baseResume && restoredAgenda ? { ...baseResume, cognitiveAgendaReceipt: restoredAgenda, ...(staged ? { preAgendaStep: staged.proof } : {}) } : baseResume
+    if (resume?.finalEvidenceRecoveryUsed) snapshot = applyCompletionRecovery(snapshot, "resume", FINAL_EVIDENCE_RECOVERY_FEEDBACK)
     const intent = turnIntent(turn.input), result = {
       scope, goal, turnInput: turn.input, ...(source ? { source } : {}), ...(runMode ? { automationRunMode: runMode } : {}), modelProfileSnapshot: json(turn.modelProfileSnapshot), toolPolicySnapshot: turn.toolPolicySnapshot ?? {}, budgetSnapshot: turn.budgetSnapshot ?? {},
       ...(intent ? { intent } : {}),
@@ -223,11 +227,15 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       ...(rootInput.rows[0] ? { rootInputId: rootInput.rows[0].id } : {}), snapshot, ...(resume ? { resume } : {}), ...(recoveredWaitControl ? { recoveredWaitControl } : {}),
       ...(selectedJobMemories ? { selectedJobMemories } : {}),
     }
-    await client.query("COMMIT")
+    discard = !!staged
+    const commitResult = await client.query("COMMIT")
+    if (staged && commitResult.command !== "COMMIT") throw new Error("committed_agenda_commit_unconfirmed")
+    discard = false
     committed = true
+    staged?.afterCommit()
     return result
   } catch (error: unknown) {
     if (!committed) await client.query("ROLLBACK").catch(() => undefined)
     throw error
-  } finally { client.release() }
+  } finally { client.release(discard ? true : undefined) }
 }

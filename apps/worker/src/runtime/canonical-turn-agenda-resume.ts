@@ -107,14 +107,15 @@ async function hasPreModelSuccessor(client: QueryClient, scope: Scope, previous:
       AND started."sequence" > $8
       AND NOT EXISTS (SELECT 1 FROM "agent_steps" AS other
         WHERE other."sessionId" = $1 AND other."turnId" = $2 AND (other."taskId" IS NULL OR other."taskId" = $3)
-          AND other."ordinal" >= $10 AND other."id" NOT IN ($4, $11))
+          AND (other."ordinal" >= $10 OR other."status" = 'streaming') AND other."id" NOT IN ($4, $11))
       AND NOT EXISTS (SELECT 1 FROM "agent_items" AS item
         WHERE item."sessionId" = $1 AND item."turnId" = $2 AND item."stepId" = $4)
       AND NOT EXISTS (SELECT 1 FROM "agent_wait_conditions" AS wait
         WHERE wait."sessionId" = $1 AND wait."turnId" = $2 AND wait."stepId" = $4)
       AND NOT EXISTS (SELECT 1 FROM "agent_events" AS later
         WHERE later."sessionId" = $1 AND later."turnId" = $2 AND later."id" <> started."id"
-        AND (later."correlationId" = $4 OR later."payload"->>'stepId' = $4 OR
+        AND (later."correlationId" = $4 OR later."payload"->>'stepId' = $4 OR later."payload"->'payload'->>'stepId' = $4 OR
+          (later."type" = 'model.started' AND later."idempotencyKey" = 'turn:' || $2 || ':event:model-started:' || $4) OR
           (later."sequence" > $8 AND (later."taskId" IS NULL OR later."taskId" = $3) AND
             (later."actor" = 'user' AND later."correlationId" = $2 AND
               ((later."type" = 'input.accepted' AND later."taskId" IS NULL AND later."itemId" IS NOT NULL
@@ -209,6 +210,10 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
     const priorStep = parseStep(previous, scope.rootTaskId), successor = parseStep(latest, scope.rootTaskId)
     if (priorStep && successor && successor.id !== priorStep.id && successor.ordinal > priorStep.ordinal
       && successor.inputIds.length > 0 && successor.cursor > priorStep.cursor
+      && !steps.slice(0, -1).some(step => step.status === "streaming" && (step.taskId === null || step.taskId === scope.rootTaskId))
+      && !events.some(event => event.type === "model.started" && event.sessionId === scope.sessionId && event.turnId === scope.turnId
+        && (event.correlationId === successor.id || event.idempotencyKey === `turn:${scope.turnId}:event:model-started:${successor.id}`
+          || eventPayload(event.payload).stepId === successor.id))
       && steps.filter(step => step.ordinal === priorStep.ordinal || step.ordinal === successor.ordinal).length === 2) {
       const closed = closedStepSequence(events, scope, priorStep)
       if (closed !== null && await hasPreModelSuccessor(input.client, scope, priorStep, successor, closed)

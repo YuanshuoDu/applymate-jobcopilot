@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest"
 
 import { loadCanonicalTurnState } from "./canonical-turn-state.js"
-import { SELECTED_JOB_BATCH_PREPARATION_INTENT } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT } from "@jobcopilot/agent-protocol"
+import * as agendaProof from "./turns/turn-committed-agenda-resume.js"
 import { sha256Hex } from "./context/context-compaction-canonical.js"
 import { snapshotChecksum } from "./context/context-snapshot-canonical.js"
 import { CONTEXT_SNAPSHOT_SCHEMA_VERSION, ContextSnapshotError, type ContextSnapshotContent } from "./context/context-snapshot-types.js"
@@ -65,8 +66,10 @@ function agendaEvent(sequence = "20", patch: Record<string, unknown> = {}, fence
   return { id: `agenda-${sequence}`, type: COGNITIVE_AGENDA_EVENT_TYPE, actor: "system", userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: null, sequence, payload: { ...value, ...patch } }
 }
 
-function pool(rows: { turn?: Record<string, unknown>; steps?: Record<string, unknown>[]; items?: Record<string, unknown>[]; questionItems?: Record<string, unknown>[]; inputs?: Record<string, unknown>[]; events?: Record<string, unknown>[]; questionEvents?: Record<string, unknown>[]; planningEvents?: Record<string, unknown>[]; snapshots?: Record<string, unknown>[]; nativeRoots?: Record<string, unknown>[]; historyTurns?: Record<string, unknown>[]; nativeControls?: Record<string, unknown>[]; steerGuard?: unknown; priorTurns?: Record<string, unknown>[]; priorQuestions?: Record<string, unknown>[]; priorCalls?: Record<string, unknown>[]; priorSteps?: Record<string, unknown>[]; priorQuestionEvents?: Record<string, unknown>[] }) {
+function pool(rows: { turn?: Record<string, unknown>; steps?: Record<string, unknown>[]; items?: Record<string, unknown>[]; questionItems?: Record<string, unknown>[]; inputs?: Record<string, unknown>[]; events?: Record<string, unknown>[]; questionEvents?: Record<string, unknown>[]; planningEvents?: Record<string, unknown>[]; snapshots?: Record<string, unknown>[]; nativeRoots?: Record<string, unknown>[]; historyTurns?: Record<string, unknown>[]; nativeControls?: Record<string, unknown>[]; steerGuard?: unknown; priorTurns?: Record<string, unknown>[]; priorQuestions?: Record<string, unknown>[]; priorCalls?: Record<string, unknown>[]; priorSteps?: Record<string, unknown>[]; priorQuestionEvents?: Record<string, unknown>[]; proofHint?: boolean; commitTag?: string; commitError?: boolean }) {
   const client = { query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
+    if (sql === "COMMIT") { if (rows.commitError) throw new Error("commit_ack_lost"); return { rows: [], rowCount: 0, command: rows.commitTag ?? "COMMIT" } }
+    if (sql.includes('turn."source" = \'user\'') && sql.includes('event."type" = \'cognitive.agenda\'')) return { rows: rows.proofHint ? [{ id: "turn-1" }] : [], rowCount: rows.proofHint ? 1 : 0 }
     if (sql.includes('SELECT EXISTS') && sql.includes('FROM "agent_inputs"')) return { rows: [{ hasSteer: Object.hasOwn(rows, "steerGuard") ? rows.steerGuard : false }], rowCount: 1 }
     if (sql.includes('FROM "sub_agent_tasks" AS root')) return { rows: rows.nativeRoots ?? [], rowCount: rows.nativeRoots?.length ?? 0 }
     if (sql.includes('FROM "agent_turns" AS turn') && sql.includes('JOIN "sub_agent_tasks" AS root')) return { rows: rows.historyTurns ?? [], rowCount: rows.historyTurns?.length ?? 0 }
@@ -196,7 +199,7 @@ describe("loadCanonicalTurnState", () => {
       else expect(value).not.toHaveProperty("automationRunMode")
       if (testCase.name === "scheduled automation") {
         expect(JSON.stringify(value.snapshot)).not.toContain(scheduledSnapshotMarker)
-        const turnQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('FROM "agent_turns"'))?.[0]
+        const turnQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('SELECT "id", "sessionId", "userId", "source"'))?.[0]
         expect(turnQuery).toContain('SELECT "id", "sessionId", "userId", "source", "status"')
         expect(turnQuery).toContain('"input", "rootTaskId"')
         expect(turnQuery).toContain('"leaseOwnerId" = $4')
@@ -781,7 +784,7 @@ describe("loadCanonicalTurnState", () => {
     const value = await loadCanonicalTurnState(fake, lease)
     expect(value.cognitiveAgendaReceipt?.stepId).toBe("step-2")
     expect(value.snapshot.toolObservations).not.toEqual(expect.arrayContaining([expect.objectContaining({ type: COGNITIVE_AGENDA_EVENT_TYPE })]))
-    const eventQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('FROM "agent_events"'))?.[0]
+    const eventQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('SELECT event."id", event."type"'))?.[0]
     expect(eventQuery).toContain(`'${COGNITIVE_AGENDA_EVENT_TYPE}'`)
   })
 
@@ -828,6 +831,81 @@ describe("loadCanonicalTurnState", () => {
     await expect(loadCanonicalTurnState(drifted, lease)).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
   })
 
+  it.each(["COMMIT", "ROLLBACK", "lost"] as const)("activates a prepared same-Step proof only after confirmed %s", async outcome => {
+    const afterCommit = vi.fn(), proof = { stepId: "step-1" } as never
+    const prepare = vi.spyOn(agendaProof, "prepareCommittedAgendaStep").mockResolvedValue({ proof, afterCommit })
+    const step = { id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+      inputThroughSequence: "4", consumedInputIds: ["input-1"], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
+    const fake = pool({ proofHint: true, ...(outcome === "lost" ? { commitError: true } : { commitTag: outcome }),
+      turn: { source: "user", executionMode: "canonical_task_graph", input: { goal: "Find jobs", clientMessageId: "start",
+        content: [{ type: "text", text: "Find jobs" }], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, rootTaskId: "root-1",
+        contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+      steps: [step], events: [agendaEvent("20", {}, { inputThroughSequence: 4n, consumedInputIds: ["input-1"] })] })
+    try {
+      if (outcome === "COMMIT") {
+        await expect(loadCanonicalTurnState(fake, lease)).resolves.toMatchObject({ resume: { preAgendaStep: proof } })
+        expect(afterCommit).toHaveBeenCalledOnce()
+      } else {
+        await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow()
+        expect(afterCommit).not.toHaveBeenCalled()
+        expect(fake.client.release).toHaveBeenCalledWith(true)
+      }
+      expect(prepare).toHaveBeenCalledOnce()
+      const queries = fake.client.query.mock.calls.map(([sql]) => sql)
+      expect(queries.findIndex(sql => sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")))
+        .toBeLessThan(queries.findIndex(sql => sql.includes('SELECT "id", "sessionId", "userId", "source"')))
+    } finally { prepare.mockRestore() }
+  })
+
+  it("refuses an eligible matching Step if the unlocked candidate hint disappeared", async () => {
+    const prepare = vi.spyOn(agendaProof, "prepareCommittedAgendaStep")
+    const step = { id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+      inputThroughSequence: "4", consumedInputIds: ["input-1"], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
+    const fake = pool({ proofHint: false, turn: { source: "user", executionMode: "canonical_task_graph",
+      input: { goal: "Find jobs", clientMessageId: "start", content: [{ type: "text", text: "Find jobs" }],
+        intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, rootTaskId: "root-1", contextSnapshotId: null,
+      modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} }, steps: [step],
+      events: [agendaEvent("20", {}, { inputThroughSequence: 4n, consumedInputIds: ["input-1"] })] })
+    try { await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow("committed_agenda_resume_fence_invalid"); expect(prepare).not.toHaveBeenCalled() }
+    finally { prepare.mockRestore() }
+  })
+
+  it("rejects an ordinary streaming Objective with no committed receipt before the runner can start a new Step", async () => {
+    const prepare = vi.spyOn(agendaProof, "prepareCommittedAgendaStep")
+    const fake = pool({ turn: { source: "user", executionMode: "canonical_task_graph",
+      input: { goal: "Find jobs", clientMessageId: "start", content: [{ type: "text", text: "Find jobs" }],
+        intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, rootTaskId: "root-1", contextSnapshotId: null,
+      modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+      steps: [{ id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+        inputThroughSequence: "4", consumedInputIds: ["input-1"], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }] })
+    try { await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow("committed_agenda_resume_fence_invalid"); expect(prepare).not.toHaveBeenCalled() }
+    finally { prepare.mockRestore() }
+  })
+
+  it.each([
+    ["missing content", { goal: "Find jobs", clientMessageId: "start", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }],
+    ["missing client message", { goal: "Find jobs", content: [{ type: "text", text: "Find jobs" }], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }],
+    ["unrecognized field", { goal: "Find jobs", clientMessageId: "start", content: [{ type: "text", text: "Find jobs" }],
+      intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, unexpected: true }],
+  ])("rejects a streaming Objective whose strict envelope has %s", async (_name, input) => {
+    const fake = pool({ turn: { source: "user", executionMode: "canonical_task_graph", input, rootTaskId: "root-1",
+      contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+      steps: [{ id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+        inputThroughSequence: "4", consumedInputIds: [], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }] })
+    await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow("committed_agenda_resume_fence_invalid")
+  })
+
+  it.each([
+    ["other intent", "user", SELECTED_JOB_BATCH_PREPARATION_INTENT],
+    ["automation", "automation", OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT],
+  ])("preserves existing streaming resume for %s", async (_name, source, intent) => {
+    const fake = pool({ turn: { source, executionMode: "canonical_task_graph", input: { goal: "Find jobs", intent }, rootTaskId: "root-1",
+      contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+      steps: [{ id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+        inputThroughSequence: "4", consumedInputIds: [], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }] })
+    await expect(loadCanonicalTurnState(fake, lease)).resolves.toMatchObject({ resume: { nextOrdinal: 1 } })
+  })
+
   it("replays scoped steering markers as independent canonical control state", async () => {
     const fake = pool({
       turn: { input: { goal: "Find jobs" }, rootTaskId: "root-1", contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
@@ -838,7 +916,7 @@ describe("loadCanonicalTurnState", () => {
     expect(value.steeringMarkers?.applied).toHaveLength(1)
     expect(value.steeringMarkers?.active).toEqual([])
     expect(value.snapshot.toolObservations.some(item => item.id === "marker-observed")).toBe(false)
-    const eventQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('FROM "agent_events"'))?.[0]
+    const eventQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('SELECT event."id", event."type"'))?.[0]
     expect(eventQuery).toContain('event."id"')
     expect(eventQuery).toContain('event."actor"')
     expect(eventQuery).toContain('event_session."userId" AS "userId"')
@@ -1021,7 +1099,7 @@ describe("loadCanonicalTurnState", () => {
     expect(value.snapshot.toolObservations[0]?.content).toMatchObject({ output: { jobs: [{ id: "job-1" }] } })
     expect(fake.client.query.mock.calls[0]?.[0]).toBe("BEGIN")
     expect(fake.client.query.mock.calls[1]?.[0]).toContain("set_config")
-    const turnQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('FROM "agent_turns"'))?.[0]
+    const turnQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('SELECT "id", "sessionId", "userId", "source"'))?.[0]
     expect(turnQuery).toContain('"leaseExpiresAt" > $6')
     expect(fake.client.query.mock.calls.at(-1)?.[0]).toBe("COMMIT")
   })
@@ -1138,7 +1216,7 @@ describe("loadCanonicalTurnState", () => {
     expect(value.resume).toMatchObject({ nextOrdinal: 5, stepCount: 2, usage: { inputTokens: 3, outputTokens: 3 } })
     expect(value.snapshot.steerHistory).toEqual([{ id: "history:assistant:root-message", content: { role: "assistant", text: "root history" } }])
     expect(JSON.stringify(value.snapshot)).not.toContain("private child")
-    const stepQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('FROM "agent_steps"') && !sql.includes('MAX'))
+    const stepQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('SELECT "id", "taskId", "ordinal"'))
     expect(stepQuery?.[0]).toContain('"taskId" IS NULL OR "taskId" = $3')
   })
 
