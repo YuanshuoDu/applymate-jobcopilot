@@ -152,6 +152,8 @@ describe("recovery scanner persistence helpers", () => {
     expect(stale).toContain('reviewed-fill-terminal-only-recovery:\' || turn."id"')
     expect(stale).not.toContain('private_receipt."topic"')
     expect(fake.calls.some(([sql]) => sql.includes('WHERE turn."id" = stale."id"'))).toBe(true)
+    expect(stale).toContain('"leaseVersion" = turn."leaseVersion" + 1')
+    expect(stale).toContain('"revision" = turn."revision" + 1')
     expect(stale).toContain('generation."type"=\'reviewed_fill_submit_generation_captured\'')
     expect(fake.calls.some(([sql]) => sql.includes('SELECT app."id" AS "applicationTaskId"'))).toBe(false)
   })
