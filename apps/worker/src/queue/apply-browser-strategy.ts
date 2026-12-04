@@ -19,6 +19,7 @@ import type { Page } from "playwright-core";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { APPLY_TIMEOUT_MS } from "./apply-job-finalization.js";
 import type { ReviewedGreenhouseSubmitFormIntent } from "./reviewed-greenhouse-submit-request.js";
+import { emitReviewedSubmitRouteStage } from "./reviewed-submit-route-observation.js";
 
 type ReviewedBrowserFlow = (
   reviewedCoverLetter: string,
@@ -40,9 +41,12 @@ export async function runApplySubmitStrategy(
   const approvedTurnScope = context.state.approvedTurnScope;
   if (payload.operation !== "submit" || !submissionIdentity) return runBrowserFlow();
   if (!approvedTurnScope) throw new Error("Approved application submission is missing its durable Turn scope.");
-  const observeRoute = async (result: HarnessResult): Promise<HarnessResult> => {
+  const observeRoute = async (result: HarnessResult, reviewed = false): Promise<HarnessResult> => {
     const activeRouteWork = context.state.submissionRouteState.work;
-    if (activeRouteWork) await activeRouteWork;
+    try { if (activeRouteWork) await activeRouteWork; }
+    finally {
+      if (reviewed) emitReviewedSubmitRouteStage(context.state.submissionRequestStarted, context.state.submissionFenceUnavailable, context.state.submissionCandidateSeen, context.state.armedSubmissionIntent !== null);
+    }
     return context.state.submissionAcknowledgementUncertain
       ? { ...result, status: "manual", error: UNCONFIRMED_SUBMISSION_MESSAGE }
       : result;
@@ -54,7 +58,7 @@ export async function runApplySubmitStrategy(
   });
   const submitReviewed = context.state.flow === "greenhouse" && context.payload.dryRun !== true && runReviewedBrowserFlow
     ? createReviewedBrowserApplicationSubmitProvider({
-        run: async (letter, beforeSubmit) => observeRoute(await runReviewedBrowserFlow(letter, beforeSubmit)),
+        run: async (letter, beforeSubmit) => observeRoute(await runReviewedBrowserFlow(letter, beforeSubmit), true),
         confirmationId: "application:" + applicationTaskId,
         postSubmitUrl: () => page.url(),
       })
