@@ -320,11 +320,32 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
   let activeFactories
   if (activeReviewedRecovery) {
     if (typeof process.send !== "function" || !process.connected) throw new Error("reviewed_active_accounting_ipc_unavailable")
+    let role
+    try {
+      const observed = await pool.query(`SELECT current_user = 'postgres' AS "fixturePostgres", r.rolsuper AS "superuser",
+        r.rolbypassrls AS "bypassRls", row_security_active('public."application_task_events"'::regclass) AS "eventRls",
+        row_security_active('public."agent_outbox"'::regclass) AS "outboxRls",
+        (SELECT bool_and(has_column_privilege('public."application_task_events"', col, 'SELECT'))
+          FROM unnest(ARRAY['id','taskId','type','actor','body','data','createdAt']) col) AS "eventSelect",
+        (SELECT bool_and(has_column_privilege('public."agent_outbox"', col, 'SELECT'))
+          FROM unnest(ARRAY['id','topic','aggregateId','idempotencyKey','payload','publishedAt','attemptCount','lastError']) col) AS "outboxSelect",
+        (SELECT bool_and(has_column_privilege('public."agent_outbox"', col, 'INSERT'))
+          FROM unnest(ARRAY['id','topic','aggregateId','idempotencyKey','payload']) col) AS "outboxInsert",
+        has_any_column_privilege('public."agent_outbox"', 'UPDATE') AS "outboxLock"
+        FROM pg_catalog.pg_roles r WHERE r.rolname = current_user`)
+      const row = observed.rows.length === 1 ? observed.rows[0] : null
+      const fields = ["fixturePostgres", "superuser", "bypassRls", "eventSelect", "outboxSelect", "outboxInsert", "outboxLock", "eventRls", "outboxRls"]
+      if (!row || !fields.every(field => typeof row[field] === "boolean")
+        || !row.eventSelect || !row.outboxSelect || !row.outboxInsert || !row.outboxLock) throw new Error()
+      role = { identity: row.fixturePostgres ? "fixture_postgres" : "other", superuser: row.superuser, bypassRls: row.bypassRls,
+        eventSelect: row.eventSelect, outboxSelect: row.outboxSelect, outboxInsert: row.outboxInsert,
+        outboxLock: row.outboxLock, eventRls: row.eventRls, outboxRls: row.outboxRls }
+    } catch { throw new Error("reviewed_active_accounting_role_unavailable") }
     const { privateKey, publicKey } = generateKeyPairSync("ed25519")
     const keyId = "reviewed-active-accounting-fixture-v1"
     const publicKeyPem = publicKey.export({ type: "spki", format: "pem" })
     await new Promise((resolve, reject) => {
-      process.send({ type: "reviewed-active-accounting-public-key", keyId, publicKey: publicKeyPem }, error => {
+      process.send({ type: "reviewed-active-accounting-public-key", keyId, publicKey: publicKeyPem, role }, error => {
         if (error || !process.connected) reject(new Error("reviewed_active_accounting_ipc_unavailable"))
         else resolve()
       })
