@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto"
 import { readFile, stat } from "node:fs/promises"
 import { createServer, request as httpsRequest } from "node:https"
-import { basename } from "node:path"
 import { REVIEWED_COVER_LETTER } from "./application-task-full-loop.fixture-support.mjs"
 import { bindReviewedMultipartAttachment, classifyMultipartWireBody, inspectReviewedMultipartBody, inspectReviewedSubmitPreflight, MAX_MULTIPART_BODY_BYTES }
   from "./application-task-full-loop.multipart-capture-diagnostic.mjs"
@@ -184,7 +183,7 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
       if (observed || request.method() !== "POST" || request.url() !== intent.url || request.redirectedFrom() !== null
         || !request.isNavigationRequest() || request.frame() !== page.mainFrame()) return
       reportMarker("REVIEWED_MULTIPART_NATIVE_REQUEST_OBSERVED")
-      const proof = captureMultipart(request, approvedAttachment, basename(resumePath), expectedFirstName)
+      const proof = captureMultipart(request, approvedAttachment, "resume.pdf", expectedFirstName)
         .catch(() => ({ status: "attachment_unavailable", detail: "capture_exception" }))
         .then(capture => {
           try { report("REVIEWED_MULTIPART_CAPTURE " + capture.status) } catch { /* Diagnostics do not affect the guarded request. */ }
