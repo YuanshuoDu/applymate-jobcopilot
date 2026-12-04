@@ -693,6 +693,21 @@ describe("ApplicationTask submission attempt diagnostic classifier", () => {
     expect(diagnosticReviewedSubmitMarker([{ data: null }], scope)).toBe("mismatch")
     expect(diagnosticReviewedSubmitMarker([{ data }, { data }], scope)).toBe("ambiguous")
   })
+
+  it("keeps reviewed browser stage output fixed, unique and private", () => {
+    expect(diagnosticReviewedBrowserManualStage(null)).toBe("unavailable")
+    expect(diagnosticReviewedBrowserManualStage([])).toBe("missing")
+    expect(diagnosticReviewedBrowserManualStage(["unrelated worker line", `${REVIEWED_BROWSER_MANUAL_STAGE_PREFIX}reviewed_pdf_binding`]))
+      .toBe("reviewed_pdf_binding")
+    expect(diagnosticReviewedBrowserManualStage([
+      `${REVIEWED_BROWSER_MANUAL_STAGE_PREFIX}reviewed_pdf_binding`,
+      `${REVIEWED_BROWSER_MANUAL_STAGE_PREFIX}submit_control_missing`,
+    ])).toBe("ambiguous")
+    const privateOutput = `${REVIEWED_BROWSER_MANUAL_STAGE_PREFIX}private path and document text`
+    const projection = diagnosticReviewedBrowserManualStage([privateOutput])
+    expect(projection).toBe("invalid")
+    expect(JSON.stringify(projection)).not.toContain("private")
+  })
 })
 
 async function waitLine(child: Child, expected: string, timeoutMs = 30_000): Promise<string> {
@@ -1218,6 +1233,24 @@ type ReviewedSubmitDiagnosticScope = {
   workerTaskId?: string; constraintHash?: string
 }
 
+const REVIEWED_BROWSER_MANUAL_STAGE_PREFIX = "REVIEWED_BROWSER_MANUAL_STAGE "
+const REVIEWED_BROWSER_MANUAL_STAGES = new Set([
+  "reviewed_cover_letter_field", "reviewed_pdf_binding", "reviewed_pdf_unavailable",
+  "submit_control_missing", "unconfirmed_outcome", "other",
+])
+
+function diagnosticReviewedBrowserManualStage(lines: readonly string[] | null): string {
+  if (lines === null) return "unavailable"
+  let stage: string | null = null
+  for (const line of lines) {
+    if (!line.startsWith(REVIEWED_BROWSER_MANUAL_STAGE_PREFIX)) continue
+    if (stage !== null) return "ambiguous"
+    stage = line.slice(REVIEWED_BROWSER_MANUAL_STAGE_PREFIX.length)
+  }
+  if (stage === null) return "missing"
+  return REVIEWED_BROWSER_MANUAL_STAGES.has(stage) ? stage : "invalid"
+}
+
 function diagnosticReviewedSubmitMarker(markers: readonly { data: unknown }[], scope: ReviewedSubmitDiagnosticScope): string {
   if (markers.length === 0) return "missing"
   if (markers.length !== 1) return "ambiguous"
@@ -1231,8 +1264,13 @@ function diagnosticReviewedSubmitMarker(markers: readonly { data: unknown }[], s
   return data.workerTaskId === scope.workerTaskId && data.constraintHash === scope.constraintHash ? "exact" : "mismatch"
 }
 
-async function reportReviewedSubmitFailure(kind: "native" | "stop", scope: ReviewedSubmitDiagnosticScope): Promise<void> {
-  let result: unknown = { kind, attempt: { state: "unknown", errorCode: null }, marker: "unknown" }
+async function reportReviewedSubmitFailure(
+  kind: "native" | "stop", scope: ReviewedSubmitDiagnosticScope, child: Child | undefined, firstLineIndex: number,
+): Promise<void> {
+  const browserStage = child && Number.isSafeInteger(firstLineIndex) && firstLineIndex >= 0 && firstLineIndex <= child.lines.length
+    ? diagnosticReviewedBrowserManualStage(child.lines.slice(firstLineIndex))
+    : "unavailable"
+  let result: unknown = { kind, attempt: { state: "unknown", errorCode: null }, marker: "unknown", browserStage }
   try {
     const snapshot = await beforeDeadline(async () => {
       const task = await testDb.applicationTask.findFirst({ where: { id: scope.applicationTaskId, userId: scope.userId,
@@ -1246,7 +1284,7 @@ async function reportReviewedSubmitFailure(kind: "native" | "stop", scope: Revie
       ])
       return { attempt: diagnosticReviewedSubmitAttempt(attempts), marker: diagnosticReviewedSubmitMarker(markers, scope) }
     }, Date.now() + 2_000)
-    result = { kind, ...snapshot }
+    result = { kind, ...snapshot, browserStage }
   } catch { /* Diagnostics do not replace the original failure. */ }
   try { process.stderr.write(`REVIEWED_SUBMIT_FAILURE ${JSON.stringify(result)}\n`) } catch { /* Ignore diagnostic output failure. */ }
 }
@@ -2088,11 +2126,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const actionPath = `/api/agent/sessions/${sessionId}/actions`
     const action = { type: "approval_response", approvalId: submit.id, decision: "approved", receiptNonce }
     const decide = () => approvalAction(apiRequest(actionPath, token, "POST", action), { params: Promise.resolve({ id: sessionId }) })
+    const submitWorker = worker, submitWorkerLineOffset = submitWorker?.lines.length ?? 0
     expect((await decide()).status).toBe(200)
     const completed = await pollReviewed("reviewed_native_submit_timeout", async () => {
       const attempt = await testDb.submissionAttempt.findUnique({ where: { receiptId: submit.id } })
       if (attempt?.state === "failed") {
-        await reportReviewedSubmitFailure("native", { userId, sessionId, fillTurnId, applicationTaskId, jobId, approvalId: submit.id })
+        await reportReviewedSubmitFailure("native", { userId, sessionId, fillTurnId, applicationTaskId, jobId, approvalId: submit.id },
+          submitWorker, submitWorkerLineOffset)
         throw new Error("reviewed_native_submit_failed")
       }
       return attempt?.state === "submitted" && attempt.userId === userId && attempt.jobId === jobId ? attempt : null
@@ -2186,6 +2226,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const actionPath = `/api/agent/sessions/${sessionId}/actions`
       const action = { type: "approval_response", approvalId: submit.id, decision: "approved", receiptNonce }
       const decide = () => approvalAction(apiRequest(actionPath, token, "POST", action), { params: Promise.resolve({ id: sessionId }) })
+      const submitWorkerLineOffset = stopWorker.lines.length
       expect((await decide()).status).toBe(200)
       const outboxes = await testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" } })
       expect(outboxes.length).toBe(1)
@@ -2207,7 +2248,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       try {
         await waitLine(stopWorker, "REVIEWED_SUBMIT_STOP_MARKER_COMMITTED", 120_000)
       } catch (error) {
-        await reportReviewedSubmitFailure("stop", scope)
+        await reportReviewedSubmitFailure("stop", scope, stopWorker, submitWorkerLineOffset)
         throw error
       }
       const starts = await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
