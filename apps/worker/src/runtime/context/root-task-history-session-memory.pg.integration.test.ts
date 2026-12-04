@@ -1742,6 +1742,108 @@ describePg("root task history Session authorization PostgreSQL serialization", (
     ]))
   })
 
+  it("invalidates a C7 page that raced a real canonical terminal and indexes the terminal in the next generation", async () => {
+    const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    await addCanonicalTaskGraph(fixture)
+    await setMatchingHistoryObjective(fixture)
+    const prepared = await prepareCompletedStep(fixture)
+    const sourceGeneration = await inLocatorHistoryTransaction(userId, (client, lock) =>
+      bumpRootTaskHistoryEligibleSourceGeneration(client,
+        { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock))
+    expect(sourceGeneration).toEqual({ status: "exact", generation: "1" })
+
+    const terminalApplication = `history-terminal-race-${randomUUID()}`
+    const pageReady = deferred<{ pid: number }>(), releasePage = deferred<void>()
+    let page: Promise<unknown> | undefined
+    let completion: ReturnType<typeof commitTurnTerminal> | undefined
+    try {
+      page = inLocatorHistoryTransaction(userId, async (client, lock) => {
+        const step = await runRootTaskHistoryEligibleCoverageStep(client, userId, lock)
+        const checkpoint = await readRootTaskHistoryEligibleCoverageCheckpoint(client,
+          { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock)
+        expect(step).toEqual({ status: "advanced", scanned: 1, inserted: 0, exact: 0, ineligible: 1 })
+        expect(checkpoint).toMatchObject({ status: "exact", checkpoint: { sourceGeneration: "1", lastExhaustedSessionId: sessionId } })
+        const pid = Number((await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]?.pid)
+        pageReady.resolve({ pid })
+        await releasePage.promise
+      })
+      const owner = await Promise.race([pageReady.promise, page.then(() => { throw new Error("C7 page ended before its barrier") })])
+      expect(owner.pid).toBeGreaterThan(0)
+      completion = commitTurnTerminal(testPool(terminalApplication), {
+        owner: prepared.owner, response: JSON.stringify({ response: "Terminal history fixture" }), now: prepared.now,
+        stepId: fixture.stepId, finalItemId: `history-final-${fixture.turnId}`,
+        finalContent: { text: "Terminal history fixture" }, stepCount: 1, toolCallCount: 0,
+        usage: { inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0 },
+      }, undefined, { persistTerminalLocator: true, maintainEligibleDirectory: true })
+      void completion.catch(() => undefined)
+      await waitForBlockedBy(terminalApplication, owner.pid, BLOCKING_PROOF_TIMEOUT_MS)
+      releasePage.resolve()
+      await page
+      const terminal = await completion
+      const terminalEvent = terminal.events.find(event => event.type === "turn.completed")
+      if (!terminalEvent) throw new Error("Canonical terminal event is missing")
+      const witness = await readChronologyWitness({ userId, sessionId, turnId: fixture.turnId,
+        rootTaskId: fixture.rootTaskId, boundary: "root_terminal", boundaryEventId: terminalEvent.id })
+      expect(witness).toBeDefined()
+      expect(await readReleaseLocatorState(fixture)).toMatchObject({ status: "completed", terminalEventId: terminalEvent.id,
+        terminalWitnessEventId: witness!.eventId, terminalWitnessXid8: witness!.xid8 })
+
+      const currentGeneration = await pool!.query<{ generation: string }>(`SELECT "generation"::text AS generation
+        FROM "agent_root_history_eligible_source_generations" WHERE "userId"=$1 AND "semanticsVersion"=$2`,
+      [userId, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION])
+      expect(currentGeneration.rows).toEqual([{ generation: "2" }])
+      await inLocatorHistoryTransaction(userId, async (client, lock) => {
+        await expect(readRootTaskHistoryEligibleCoverageCheckpoint(client,
+          { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock))
+          .rejects.toMatchObject({ code: "persistence_conflict" })
+      })
+
+      const restarted = await inLocatorHistoryTransaction(userId, async (client, lock) => ({
+        step: await runRootTaskHistoryEligibleCoverageStep(client, userId, lock),
+        checkpoint: await readRootTaskHistoryEligibleCoverageCheckpoint(client,
+          { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock),
+      }))
+      expect(restarted.step).toEqual({ status: "advanced", scanned: 1, inserted: 1, exact: 0, ineligible: 0 })
+      expect(restarted.checkpoint).toMatchObject({ status: "exact", checkpoint: { sourceGeneration: "2", lastExhaustedSessionId: sessionId } })
+      const rows = await pool!.query(`SELECT candidate."terminalEventId", candidate."terminalWitnessEventId",
+          candidate."terminalWitnessXid8"::text AS "xid8", run."sourceGeneration"::text AS "generation"
+        FROM "agent_root_history_eligible_candidates" candidate JOIN "agent_root_history_session_runs" run
+          ON run."userId"=candidate."userId" AND run."semanticsVersion"=candidate."semanticsVersion"
+            AND run."sourceGeneration"=candidate."sourceGeneration" AND run."scopeKey"=candidate."scopeKey"
+            AND run."sessionId"=candidate."sessionId"
+        WHERE candidate."userId"=$1 AND candidate."sessionId"=$2 AND candidate."turnId"=$3
+          AND candidate."rootTaskId"=$4 AND candidate."sourceGeneration"=2`, [userId, sessionId, fixture.turnId, fixture.rootTaskId])
+      expect(rows.rows).toEqual([{ terminalEventId: terminalEvent.id, terminalWitnessEventId: witness!.eventId,
+        xid8: witness!.xid8, generation: "2" }])
+    } finally {
+      releasePage.resolve()
+      await Promise.allSettled([...(page ? [page] : []), ...(completion ? [completion] : [])])
+    }
+  })
+
+  it("completes a canonical terminal in private maintenance mode when no generation exists", async () => {
+    const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    await addCanonicalTaskGraph(fixture)
+    await setMatchingHistoryObjective(fixture)
+    const prepared = await prepareCompletedStep(fixture)
+    const terminal = await commitTurnTerminal(pool!, {
+      owner: prepared.owner, response: JSON.stringify({ response: "Terminal history fixture" }), now: prepared.now,
+      stepId: fixture.stepId, finalItemId: `history-final-${fixture.turnId}`,
+      finalContent: { text: "Terminal history fixture" }, stepCount: 1, toolCallCount: 0,
+      usage: { inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0 },
+    }, undefined, { persistTerminalLocator: true, maintainEligibleDirectory: true })
+    const terminalEvent = terminal.events.find(event => event.type === "turn.completed")
+    if (!terminalEvent) throw new Error("Canonical terminal event is missing")
+    const witness = await readChronologyWitness({ userId, sessionId, turnId: fixture.turnId,
+      rootTaskId: fixture.rootTaskId, boundary: "root_terminal", boundaryEventId: terminalEvent.id })
+    expect(witness).toBeDefined()
+    expect(await readReleaseLocatorState(fixture)).toMatchObject({ status: "completed", terminalEventId: terminalEvent.id,
+      terminalWitnessEventId: witness!.eventId, terminalWitnessXid8: witness!.xid8 })
+    const generation = await pool!.query(`SELECT 1 FROM "agent_root_history_eligible_source_generations"
+      WHERE "userId"=$1 AND "semanticsVersion"=$2`, [userId, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION])
+    expect(generation.rowCount).toBe(0)
+  })
+
   it("invalidates real C7 coverage on a Web Session exit and resumes at the new generation", async () => {
     const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
     const firstPool = new Pool({ connectionString: databaseUrl!, application_name: `history-coverage-first-${suffix}`, max: 1 })
