@@ -1295,7 +1295,10 @@ test('mounted Workbench refreshes scoped submission evidence and rejects an old 
       held = true
       noteLateStarted()
       await lateGate
-      try { await json(route, detail(sessionA, verified)) } finally { noteLateFinished() }
+      try {
+        await route.fulfill({ status: 200, contentType: 'application/json', headers: { 'x-test-held-session-detail': '1' },
+          body: JSON.stringify(detail(sessionA, verified)) })
+      } finally { noteLateFinished() }
       return
     }
     return json(route, detail(sessionA, state === 'unknown' ? unknown : verified))
@@ -1318,15 +1321,38 @@ test('mounted Workbench refreshes scoped submission evidence and rejects an old 
     await expect(console.getByText('System recorded a submission')).toBeVisible()
     await expect(console.getByText('Not verified')).toBeVisible()
 
+    // Observe the real response parser without replacing its result or the mounted hook.
+    await page.evaluate(() => {
+      const originalJson = Response.prototype.json
+      document.documentElement.dataset.heldSessionDetail = 'waiting'
+      Response.prototype.json = function (this: Response) {
+        const result = originalJson.call(this)
+        if (this.headers.get('x-test-held-session-detail') === '1') {
+          Response.prototype.json = originalJson
+          void result.then(() => {
+            const channel = new MessageChannel()
+            channel.port1.onmessage = () => {
+              document.documentElement.dataset.heldSessionDetail = 'consumed'
+              channel.port1.close()
+              channel.port2.close()
+            }
+            channel.port2.postMessage(null)
+          }, () => { document.documentElement.dataset.heldSessionDetail = 'failed' })
+        }
+        return result
+      }
+    })
     state = 'hold'
     await page.evaluate(id => window.dispatchEvent(new CustomEvent('applymate:sessions-changed', { detail: { sessionId: id } })), sessionA)
     await lateStarted
+    await expect(console.getByText('Loading tasks…')).toBeVisible()
     await console.getByRole('button').filter({ hasText: GOAL_B }).first().click()
     if (mobile) await page.getByRole('button', { name: 'Conversations', exact: true }).click()
     await expect(console.getByText('Synthetic Beta · Engineer')).toBeVisible()
     await expect(console.getByText('Unknown').first()).toBeVisible()
     releaseLate()
     await lateFinished
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.heldSessionDetail)).toBe('consumed')
     await expect(console.getByText('Synthetic Alpha · Engineer')).toHaveCount(0)
     await expect(console.getByText('System recorded a submission')).toHaveCount(0)
     await expect(console.getByText('Synthetic Beta · Engineer')).toBeVisible()
