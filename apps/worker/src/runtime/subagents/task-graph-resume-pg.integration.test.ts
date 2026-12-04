@@ -29265,6 +29265,24 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           modelStartCount: Number(modelStarts.rows[0]?.count ?? 0), questionItems: questionItems.rows,
           taskCount: Number(taskCount.rows[0]?.count ?? 0) }
       }
+      const waitForQuestionAndRootSettlement = async (expectedRootTaskId: string, expectedStepId: string) => {
+        const deadline = Date.now() + 15_000
+        while (Date.now() < deadline) {
+          const state = await readDurableState()
+          const step = state.steps[0]
+          const question = state.questionItems[0]
+          if (state.rootTaskId === expectedRootTaskId
+            && state.root.turnRootTaskId === expectedRootTaskId
+            && state.root.rootRootTaskId === expectedRootTaskId
+            && state.root.rootParentTaskId === null && state.root.rootRole === "orchestrator"
+            && state.root.turnStatus === "waiting_for_user" && state.root.rootStatus === "waiting_for_user"
+            && state.steps.length === 1 && step?.id === expectedStepId && step.status === "waiting_for_user"
+            && state.questionItems.length === 1 && question?.stepId === expectedStepId
+            && question.taskId === expectedRootTaskId && question.status === "started") return state
+          await new Promise(resolve => setTimeout(resolve, 25))
+        }
+        throw new Error("Bounded-v1 question Step and Root did not settle together")
+      }
 
       workerOne = startTaskGraphRestartWorker("bounded-v1-worker-one", workerValue, { BULLMQ_STALLED_INTERVAL_MS: "30000" })
       const agendaLine = await waitForProcessLine(workerOne, "P3_BOUNDED_V1_AGENDA_COMMITTED ", 35_000)
@@ -29320,10 +29338,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(record(JSON.parse(modelLine.slice("P3_BOUNDED_V1_MODEL_STARTED ".length)))).toEqual({
         callCount: 1, sameStep: true, objectiveMode: true,
       })
-      await waitForTurnStatus(pool!, value.turnId, "waiting_for_user", 15_000,
-        `p3-1693-bounded-agenda-question:${value.turnId}`)
-
-      const after = await readDurableState()
+      const after = await waitForQuestionAndRootSettlement(before.rootTaskId, beforeStep!.id)
       expect(after.rootTaskId).toBe(before.rootTaskId)
       expect(after.root).toMatchObject({ executionMode: "canonical_task_graph", turnStatus: "waiting_for_user",
         sessionStatus: "running", turnRootTaskId: before.rootTaskId, rootRootTaskId: before.rootTaskId,
