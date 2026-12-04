@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server"
 import { db } from "@/lib/db"
 import { err, isErrorResponse, ok, requireAuth } from "@/lib/api-helpers"
+import { advanceRootTaskHistorySessionExitGeneration, lockRootTaskHistorySessionExit } from "@/lib/agent/control-plane/commands/root-task-history-session-invalidation"
 
 interface RouteCtx {
   params: Promise<{ id: string }>
@@ -180,10 +181,16 @@ export async function DELETE(req: NextRequest, ctx: RouteCtx) {
   if (isErrorResponse(auth)) return auth
 
   const { id } = await ctx.params
-  const result = await db.agentSession.deleteMany({
-    where: { id, userId: auth.userId },
+  const deleted = await db.$transaction(async tx => {
+    const fence = await lockRootTaskHistorySessionExit(tx, { userId: auth.userId, sessionId: id })
+    if (!fence) return false
+    const result = await tx.agentSession.deleteMany({
+      where: { id, userId: auth.userId, status: fence.status, source: fence.source },
+    })
+    await advanceRootTaskHistorySessionExitGeneration(tx, fence, result.count)
+    return result.count === 1
   })
-  if (result.count === 0) return err("Session not found", 404)
+  if (!deleted) return err("Session not found", 404)
 
   return new Response(null, { status: 204 })
 }

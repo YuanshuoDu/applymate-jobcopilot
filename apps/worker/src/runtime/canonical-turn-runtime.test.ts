@@ -504,11 +504,11 @@ function waitingTools() {
   return { execute, registry: { list: () => [{ name: "jobs.search", version: "1" }], validateArguments: () => true as const }, router: { execute } }
 }
 
-function setup(overrides: Record<string, unknown> = {}) {
+function setup(overrides: Record<string, unknown> = {}, pool: pg.Pool = { connect: vi.fn() } as never) {
   const roots = rootStore()
   const tool = tools(overrides.coordinationEnabled === true)
   let calls = 0
-  const runtime = createCanonicalTurnRuntime({ connect: vi.fn() } as never, {
+  const runtime = createCanonicalTurnRuntime(pool, {
     workerId: "worker-1", stateLoader: async () => state(), rootTaskStore: roots as never,
     modelRuntimeFactory: async () => ({ adapter: model(() => { calls += 1; return calls === 1 ? [{ type: "tool_call_completed", callId: "call-1", name: "jobs.search", arguments: { location: "Dublin" } }, { type: "completed", finishReason: "tool_calls" }] : [{ type: "text_delta", text: "done" }, { type: "completed", finishReason: "stop" }] }), registry: {} as never, candidates: [] }),
     toolRuntimeFactory: () => tool as never, turnEngineStoreFactory: () => store(), contextBuilderFactory: () => contextBuilder(),
@@ -938,6 +938,164 @@ describe("createCanonicalTurnRuntime", () => {
       expect(graph.readCurrent).not.toHaveBeenCalled()
     } finally { run.mockRestore() }
   })
+
+  it.each([
+    { name: "private certified Objective", mode: "certified", optIn: true, crossSession: true, objective: true, expected: true },
+    { name: "private explicit reader with no v2 queue publication", mode: "certified-explicit", optIn: true, crossSession: true, objective: true, expected: undefined },
+    { name: "private explicit-v3 native source trigger", mode: "certified-explicit", optIn: "explicit-v3", crossSession: true, objective: true, expected: "explicit-v3" },
+    { name: "explicit-v3 request without explicit reader", mode: "certified", optIn: "explicit-v3", crossSession: true, objective: true, expected: undefined },
+    { name: "v2 request with explicit reader", mode: "certified-explicit", optIn: true, crossSession: true, objective: true, expected: undefined },
+    { name: "no process opt-in", mode: "certified", optIn: undefined, crossSession: true, objective: true, expected: undefined },
+    { name: "cross-Session memory is off", mode: undefined, optIn: true, crossSession: false, objective: true, expected: undefined },
+    { name: "ordinary planning", mode: "certified", optIn: true, crossSession: true, objective: false, expected: undefined },
+    { name: "trigger without private maintenance", mode: undefined, optIn: true, crossSession: true, objective: true, expected: undefined },
+    { name: "terminal writer-only mode", mode: true, optIn: true, crossSession: true, objective: true, expected: undefined },
+  ] as const)("uses the native store's build request option only for $name", async ({ mode, optIn, crossSession, objective, expected }) => {
+    const nativeModule = await import("./turns/turn-engine-store.js")
+    const nativeStore = vi.spyOn(nativeModule, "createPgTurnEngineStore").mockReturnValue(store())
+    const buildContext = vi.spyOn(canonicalTurnContextBuilderModule, "createCanonicalTurnContextBuilder").mockImplementation(contextBuilder)
+    const intent = { kind: "objective_task_graph_execution", version: 1 } as const
+    const tool = tools(true)
+    const productionFlags = resolveProductionAgentFlags({
+      ENABLE_AGENT_TASK_GRAPH_PLANNING: "1", ENABLE_AGENT_CHILD_EXECUTION: "1", ENABLE_AGENT_WAIT_RESOLVER: "1",
+      ...(crossSession ? { ENABLE_AGENT_CROSS_SESSION_ROOT_TASK_HISTORY: "1" } : {}),
+    })
+    let runtime: Awaited<ReturnType<typeof createCanonicalTurnRuntime>> | undefined
+    try {
+      runtime = await setup({
+        privateObjectiveHistoryBuildIntent: optIn, privateTerminalHistoryMaintenance: mode, productionFlags,
+        coordinationEnabled: true, turnEngineStoreFactory: undefined, contextBuilderFactory: undefined,
+        taskGraphCommandPort: {
+          appendAndSchedule: async () => ({ status: "accepted", revision: 1, nodes: [], readyTaskIds: [] }),
+          readCurrent: async () => ({ revision: 0, nodes: [] }),
+        },
+        toolRuntimeFactory: () => ({ ...tool, registry: { ...tool.registry, register: vi.fn() } }),
+        taskGraphTemplates: { scout: { role: "scout", taskType: "job_discovery", allowedActions: ["jobs.search"] } },
+        stateLoader: async () => state({ source: "user", ...(objective ? { intent } : {}),
+          turnInput: { ...(objective ? { intent } : {}), privateObjectiveHistoryBuildIntent: true, generation: "12" } }),
+      }, emptyPlanningLedgerPool()).runtime
+      await runtime.execute({ lease, signal: new AbortController().signal })
+      expect(nativeStore).toHaveBeenCalledOnce()
+      const options = nativeStore.mock.calls[0]?.[2]
+      expect(options?.objectiveHistoryBuildIntent).toBe(expected)
+      if (expected === "explicit-v3") {
+        expect(runtime.terminalLocatorOptions).toEqual({ persistTerminalLocator: true, maintainEligibleDirectory: true,
+          maintainExplicitObjectiveDirectory: true })
+        expect(options?.terminalLocatorOptions).toEqual({ ...runtime.terminalLocatorOptions, refreshExplicitObjectiveBuild: true })
+        expect(Object.isFrozen(options?.terminalLocatorOptions)).toBe(true)
+      } else {
+        expect(options?.terminalLocatorOptions).toBe(runtime.terminalLocatorOptions)
+      }
+      expect(buildContext).toHaveBeenCalledWith(expect.objectContaining({
+        certifiedObjectiveSnapshot: mode === "certified-explicit" ? mode : mode === "certified",
+      }))
+    } finally {
+      nativeStore.mockRestore()
+      buildContext.mockRestore()
+      await runtime?.close()
+    }
+  })
+
+  it("keeps private history maintenance off by default and gates custom stores", async () => {
+    const pool = emptyPlanningLedgerPool()
+    const defaultRuntime = await createCanonicalTurnRuntime(pool, { workerId: "worker-1" })
+    expect(defaultRuntime.terminalLocatorOptions).toBeUndefined()
+
+    const nativeStoreModule = await import("./turns/turn-engine-store.js")
+    const nativeStoreFactory = vi.spyOn(nativeStoreModule, "createPgTurnEngineStore").mockReturnValue(store())
+    let nativeRuntime: Awaited<ReturnType<typeof createCanonicalTurnRuntime>> | undefined
+    try {
+      const nativeFixture = setup({ privateTerminalHistoryMaintenance: true, turnEngineStoreFactory: undefined })
+      nativeRuntime = await nativeFixture.runtime
+      expect(nativeRuntime.terminalLocatorOptions).toEqual({ persistTerminalLocator: true, maintainEligibleDirectory: true })
+      expect(Object.isFrozen(nativeRuntime.terminalLocatorOptions)).toBe(true)
+      await expect(nativeRuntime.execute({ lease, signal: new AbortController().signal })).resolves.toMatchObject({ status: "completed" })
+      expect(nativeStoreFactory).toHaveBeenCalledOnce()
+      expect(nativeStoreFactory.mock.calls[0]?.[2]?.terminalLocatorOptions).toBe(nativeRuntime.terminalLocatorOptions)
+    } finally {
+      nativeStoreFactory.mockRestore()
+      await nativeRuntime?.close()
+    }
+
+    const customFactory = vi.fn(() => store())
+    const fixture = setup({ privateTerminalHistoryMaintenance: true, turnEngineStoreFactory: customFactory })
+    const customRuntime = await fixture.runtime
+    expect(customRuntime.terminalLocatorOptions).toBeUndefined()
+    expect(customRuntime).not.toHaveProperty("terminalLocatorOptions")
+    await expect(customRuntime.execute({ lease, signal: new AbortController().signal })).resolves.toMatchObject({ status: "completed" })
+    expect(customFactory).toHaveBeenCalledOnce()
+    expect(customFactory.mock.calls[0]).toHaveLength(2)
+
+    await Promise.all([defaultRuntime.close(), customRuntime.close()])
+  })
+
+  it.each([
+    { name: "default", mode: undefined, maintainsDirectory: false, usesCertifiedReader: false },
+    { name: "writer-only", mode: true, maintainsDirectory: true, usesCertifiedReader: false },
+    { name: "certified", mode: "certified", maintainsDirectory: true, usesCertifiedReader: true },
+    { name: "certified-explicit", mode: "certified-explicit", maintainsDirectory: true, usesCertifiedReader: "certified-explicit" },
+  ] as const)("binds the $name mode at the native runtime boundary", async ({ mode, maintainsDirectory, usesCertifiedReader }) => {
+    const nativeStoreModule = await import("./turns/turn-engine-store.js")
+    const nativeStore = vi.spyOn(nativeStoreModule, "createPgTurnEngineStore").mockReturnValue(store())
+    const buildContext = vi.spyOn(canonicalTurnContextBuilderModule, "createCanonicalTurnContextBuilder").mockImplementation(contextBuilder)
+    const productionFlags = resolveProductionAgentFlags({
+      ENABLE_AGENT_TASK_GRAPH_PLANNING: "1", ENABLE_AGENT_CHILD_EXECUTION: "1", ENABLE_AGENT_WAIT_RESOLVER: "1",
+      ENABLE_AGENT_CROSS_SESSION_ROOT_TASK_HISTORY: "1", ENABLE_AGENT_OBJECTIVE_HISTORY_INDEX: "1",
+    })
+    const taskGraphCommandPort: TaskGraphCommandPort = {
+      appendAndSchedule: async () => ({ status: "accepted", revision: 1, nodes: [], readyTaskIds: [] }),
+      readCurrent: async () => ({ revision: 0, nodes: [] }),
+    }
+    const tool = tools(true)
+    let runtime: Awaited<ReturnType<typeof createCanonicalTurnRuntime>> | undefined
+    try {
+      runtime = await setup({
+        privateTerminalHistoryMaintenance: mode, productionFlags, coordinationEnabled: true,
+        turnEngineStoreFactory: undefined, contextBuilderFactory: undefined, taskGraphCommandPort,
+        toolRuntimeFactory: () => ({ ...tool, registry: { ...tool.registry, register: vi.fn() } }),
+        taskGraphTemplates: { scout: { role: "scout", taskType: "job_discovery", allowedActions: ["jobs.search"] } },
+        stateLoader: async () => state({ turnInput: { privateTerminalHistoryMaintenance: "certified", certifiedObjectiveSnapshot: true } }),
+      }, emptyPlanningLedgerPool()).runtime
+      await runtime.execute({ lease, signal: new AbortController().signal })
+      expect(buildContext).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        planningEnabled: true, selectedJobMode: false, crossSessionRootTaskHistoryEnabled: true, objectiveHistoryIndexEnabled: true,
+        certifiedObjectiveSnapshot: usesCertifiedReader,
+      }))
+      expect(nativeStore).toHaveBeenCalledOnce()
+      const capability = runtime.terminalLocatorOptions
+      expect(nativeStore.mock.calls[0]?.[2]?.terminalLocatorOptions).toBe(capability)
+      if (maintainsDirectory) {
+        expect(capability).toEqual({ persistTerminalLocator: true, maintainEligibleDirectory: true,
+          ...(mode === "certified-explicit" ? { maintainExplicitObjectiveDirectory: true } : {}) })
+        expect(Object.isFrozen(capability)).toBe(true)
+      } else {
+        expect(runtime).not.toHaveProperty("terminalLocatorOptions")
+        expect(nativeStore.mock.calls[0]?.[2]).toBeUndefined()
+      }
+    } finally {
+      nativeStore.mockRestore()
+      buildContext.mockRestore()
+      await runtime?.close()
+    }
+  })
+
+  it.each([
+    { name: "a disabled cross-Session gate", overrides: { productionFlags: resolveProductionAgentFlags({}) } },
+    { name: "an injected Turn store", overrides: { turnEngineStoreFactory: () => store() } },
+    { name: "an injected context builder", overrides: { contextBuilderFactory: () => contextBuilder() } },
+  ] satisfies Array<{ name: string; overrides: Partial<CanonicalTurnRuntimeOptions> }>)(
+    "rejects both certified modes at construction with $name", async ({ overrides }) => {
+      const connect = vi.fn()
+      for (const mode of ["certified", "certified-explicit"] as const) {
+        await expect(createCanonicalTurnRuntimeImpl({ connect } as never, {
+          workerId: lease.ownerId, privateTerminalHistoryMaintenance: mode,
+          productionFlags: resolveProductionAgentFlags({ ENABLE_AGENT_CROSS_SESSION_ROOT_TASK_HISTORY: "1" }),
+          ...overrides,
+        })).rejects.toThrow("certified_history_requires_native_runtime_and_cross_session_history")
+      }
+      expect(connect).not.toHaveBeenCalled()
+    },
+  )
 
   it("rejects malformed scheduled automation context before registering planner tools or creating children", async () => {
     const roots = rootStore()
