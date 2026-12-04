@@ -2605,6 +2605,91 @@ type PostIntentParkedScope = Readonly<{ userId: string; sessionId: string; fillT
 type PostIntentWakePayload = Readonly<{ eventId: string; sessionId: string; turnId: string; itemId: string; waitKind: string
   waitId: string; toolCallId: string | null; status: string; nextTurnRevision: number }>
 type PostIntentPgClient = Readonly<{ query: (sql: string, values?: readonly unknown[]) => Promise<{ rows: Record<string, unknown>[] }>; release: () => void }>
+type ActiveStepOriginScope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string; stepId: string }>
+type ActiveStepOriginRecord = Readonly<{ outboxId: string; idempotencyKey: string; origin: Readonly<{
+  userId: string; sessionId: string; turnId: string; rootTaskId: string; stepId: string
+  turnOwnerId: string; turnLeaseVersion: number; turnLeaseStartedAt: string; turnLeaseExpiresAt: string; turnRevision: number
+  rootAttemptCount: number; rootLeaseOwnerId: string; rootLeaseExpiresAt: string
+  stepOrdinal: number; stepAttempt: number; inputThroughSequence: string; recordedAt: string
+}> }>
+type ActiveStepOriginExpected = ActiveStepOriginScope & Readonly<{
+  ownerId: string; leaseVersion: number; leaseStartedAt: Date; turnRevision: number; turnLeaseExpiresAt: Date
+  rootAttemptCount: number; rootLeaseExpiresAt: Date; stepOrdinal: number; stepAttempt: number; inputThroughSequence: bigint
+}>
+
+function matchesActiveStepOrigin(record: ActiveStepOriginRecord | null, expected: ActiveStepOriginExpected): boolean {
+  if (!record) return false
+  const origin = record.origin, recordedAt = Date.parse(origin.recordedAt), originExpiry = Date.parse(origin.turnLeaseExpiresAt)
+  return origin.userId === expected.userId && origin.sessionId === expected.sessionId && origin.turnId === expected.turnId
+    && origin.rootTaskId === expected.rootTaskId && origin.stepId === expected.stepId
+    && origin.turnOwnerId === expected.ownerId && origin.rootLeaseOwnerId === expected.ownerId
+    && origin.turnLeaseVersion === expected.leaseVersion && origin.turnRevision === expected.turnRevision
+    && origin.turnLeaseStartedAt === expected.leaseStartedAt.toISOString()
+    && origin.rootAttemptCount === expected.rootAttemptCount && origin.rootLeaseExpiresAt === origin.turnLeaseExpiresAt
+    && Number.isFinite(recordedAt) && Number.isFinite(originExpiry)
+    && recordedAt >= expected.leaseStartedAt.getTime() && recordedAt < originExpiry
+    && originExpiry <= expected.turnLeaseExpiresAt.getTime() && originExpiry <= expected.rootLeaseExpiresAt.getTime()
+    && origin.stepOrdinal === expected.stepOrdinal && origin.stepAttempt === expected.stepAttempt
+    && origin.inputThroughSequence === expected.inputThroughSequence.toString()
+}
+
+async function readActiveStepOrigin(scope: ActiveStepOriginScope): Promise<ActiveStepOriginRecord | null> {
+  if (!databaseUrl) throw new Error("reviewed_multipart_active_origin_read_unavailable")
+  const Pool = (workerRequire("pg") as { Pool: new (options: { connectionString: string; max: number; connectionTimeoutMillis: number }) => {
+    connect(): Promise<PostIntentPgClient>; end(): Promise<void>
+  } }).Pool
+  const pool = new Pool({ connectionString: databaseUrl, max: 1, connectionTimeoutMillis: 2_000 })
+  let client: PostIntentPgClient | undefined
+  try {
+    const reader = await vi.importActual<{ readActiveReviewedFillStepOriginWithClient:
+      (client: PostIntentPgClient, scope: ActiveStepOriginScope) => Promise<ActiveStepOriginRecord | null> }>(
+      resolve(workerCwd, "src/runtime/turns/active-reviewed-fill-step-origin.ts"))
+    client = await pool.connect()
+    await client.query("BEGIN READ ONLY")
+    await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
+    const record = await reader.readActiveReviewedFillStepOriginWithClient(client, scope)
+    await client.query("COMMIT")
+    return record
+  } catch {
+    await client?.query("ROLLBACK").catch(() => undefined)
+    throw new Error("reviewed_multipart_active_origin_read_unavailable")
+  } finally { client?.release(); await pool.end().catch(() => undefined) }
+}
+
+describe("active reviewed Fill Step origin readback", () => {
+  it("uses the closed Worker reader and compares the live Step, lease generation and time window", async () => {
+    const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root", stepId: "step" }
+    const identity = `active-reviewed-fill-step-origin:v1:${createHash("sha256").update(`${scope.turnId}\0${scope.stepId}`).digest("hex")}`
+    const outboxId = `agent-reviewed-fill-step-origin-${createHash("sha256").update(identity).digest("hex")}`
+    const start = new Date("2026-01-01T10:00:00.000Z"), expiry = new Date("2026-01-01T10:01:00.000Z")
+    const origin = { schemaVersion: "agent-harness.v2.active-reviewed-fill-step-origin.v1", ...scope,
+      turnOwnerId: "worker", rootLeaseOwnerId: "worker", turnLeaseVersion: 4, turnRevision: 7,
+      turnLeaseStartedAt: start.toISOString(), turnLeaseExpiresAt: expiry.toISOString(), rootLeaseExpiresAt: expiry.toISOString(),
+      rootAttemptCount: 1, stepOrdinal: 5, stepAttempt: 1, inputThroughSequence: "9007199254740993", recordedAt: "2026-01-01T10:00:01.000Z" }
+    const row = { id: outboxId, topic: "agent.reviewed-fill.active-step-origin.v1", aggregateId: scope.sessionId,
+      idempotencyKey: identity, payload: origin, publishedAt: null, attemptCount: 0, lastError: null }
+    const expected: ActiveStepOriginExpected = { ...scope, ownerId: "worker", leaseVersion: 4, leaseStartedAt: start,
+      turnRevision: 7, turnLeaseExpiresAt: new Date(expiry.getTime() + 10_000), rootAttemptCount: 1,
+      rootLeaseExpiresAt: new Date(expiry.getTime() + 10_000), stepOrdinal: 5, stepAttempt: 1, inputThroughSequence: BigInt("9007199254740993") }
+    const reader = await vi.importActual<{ readActiveReviewedFillStepOriginWithClient:
+      (client: PostIntentPgClient, requested: ActiveStepOriginScope) => Promise<ActiveStepOriginRecord | null> }>(
+      resolve(workerCwd, "src/runtime/turns/active-reviewed-fill-step-origin.ts"))
+    const query = vi.fn(async (): Promise<{ rows: Record<string, unknown>[] }> => ({ rows: [row] }))
+    const client: PostIntentPgClient = { query, release: () => undefined }
+    const stored = await reader.readActiveReviewedFillStepOriginWithClient(client, scope)
+    expect(matchesActiveStepOrigin(stored, expected)).toBe(true)
+    expect(matchesActiveStepOrigin(stored, { ...expected, stepOrdinal: 6 })).toBe(false)
+    expect(matchesActiveStepOrigin(stored, { ...expected, leaseVersion: 5 })).toBe(false)
+    expect(matchesActiveStepOrigin(stored, { ...expected, turnRevision: 8 })).toBe(false)
+    expect(matchesActiveStepOrigin(stored, { ...expected, inputThroughSequence: BigInt(2) })).toBe(false)
+    expect(matchesActiveStepOrigin(stored, { ...expected, turnLeaseExpiresAt: new Date(start.getTime() + 2_000) })).toBe(false)
+    expect(await reader.readActiveReviewedFillStepOriginWithClient(client, { ...scope, userId: "foreign-owner" })).toBeNull()
+    query.mockResolvedValueOnce({ rows: [row, row] })
+    expect(await reader.readActiveReviewedFillStepOriginWithClient(client, scope)).toBeNull()
+    query.mockResolvedValueOnce({ rows: [{ ...row, payload: { ...origin, extra: "private" } }] })
+    expect(await reader.readActiveReviewedFillStepOriginWithClient(client, scope)).toBeNull()
+  })
+})
 type PostIntentWakeModules = Readonly<{
   parseWakeup: (value: unknown) => PostIntentWakePayload | null
   isExactWakeEnvelope: (value: unknown, payload: PostIntentWakePayload) => boolean
@@ -6908,7 +6993,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
             status: "running", attemptCount: cutRoot.attemptCount, leaseOwner: cutTurn.leaseOwnerId,
             leaseExpiresAt: { gt: new Date() } }, select: { id: true } }),
           testDb.agentStep.findMany({ where: { sessionId, turnId: fillTurnId, taskId: rootTaskId, status: "streaming" },
-            take: 2, select: { id: true, completedAt: true } }),
+            take: 2, select: { id: true, completedAt: true, ordinal: true, attempt: true, inputThroughSequence: true } }),
           testDb.agentItem.count({ where: { sessionId, turnId: fillTurnId, type: "agent_message", phase: "final_answer" } }),
           testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.completed" } }),
         ])
@@ -6925,13 +7010,20 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         if (modelStarts.length !== 1 || !modelStart || modelStart.actor !== "orchestrator" || modelStart.taskId !== rootTaskId || modelStart.itemId !== null
           || modelStart.correlationId !== streamingStep.id || modelStart.idempotencyKey !== modelStartKey
           || jsonRecord(modelStart.payload)?.taskId !== rootTaskId) throw new Error("reviewed_multipart_active_model_start_unproven")
+        const originScope = { userId, sessionId, turnId: fillTurnId, rootTaskId, stepId: streamingStep.id }
+        const expectedOrigin: ActiveStepOriginExpected = { ...originScope, ownerId: cutTurn.leaseOwnerId,
+          leaseVersion: cutTurn.leaseVersion, leaseStartedAt: cutTurn.leaseStartedAt, turnRevision: cutTurn.revision,
+          turnLeaseExpiresAt: cutTurn.leaseExpiresAt, rootAttemptCount: cutRoot.attemptCount, rootLeaseExpiresAt: cutRoot.leaseExpiresAt,
+          stepOrdinal: streamingStep.ordinal, stepAttempt: streamingStep.attempt, inputThroughSequence: streamingStep.inputThroughSequence }
+        const originalStepOrigin = await readActiveStepOrigin(originScope)
+        if (!matchesActiveStepOrigin(originalStepOrigin, expectedOrigin)) throw new Error("reviewed_multipart_active_step_origin_unproven")
         activeRecoveryCut = true
         if (exited(resumedWorker) || !resumedWorker.kill("SIGKILL") || !await waitExit(resumedWorker, 10_000)
           || resumedWorker.signalCode !== "SIGKILL") throw new Error("reviewed_multipart_active_cut_unconfirmed")
         // Recheck after join so a natural gate release between the read and SIGKILL cannot satisfy this witness.
-        const [cutStep, closedEvents, cutFinals, cutTerminals] = await Promise.all([
+        const [cutStep, closedEvents, cutFinals, cutTerminals, retainedStepOrigin] = await Promise.all([
           testDb.agentStep.findFirst({ where: { id: streamingStep.id, sessionId, turnId: fillTurnId, taskId: rootTaskId,
-            status: "streaming", completedAt: null }, select: { id: true } }),
+            status: "streaming", completedAt: null }, select: { id: true, completedAt: true, ordinal: true, attempt: true, inputThroughSequence: true } }),
           testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: { in: ["model.completed", "model.failed", "step.completed"] },
             OR: [{ correlationId: streamingStep.id }, { idempotencyKey: { in: [
               `turn:${fillTurnId}:event:model-completed:${streamingStep.id}`, `turn:${fillTurnId}:event:model-failed:${streamingStep.id}`,
@@ -6939,8 +7031,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
             ] } }] } }),
           testDb.agentItem.count({ where: { sessionId, turnId: fillTurnId, type: "agent_message", phase: "final_answer" } }),
           testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.completed" } }),
+          readActiveStepOrigin(originScope),
         ])
-        if (!cutStep || closedEvents !== 0 || cutFinals !== 0 || cutTerminals !== 0) {
+        if (!cutStep || !isDeepStrictEqual(cutStep, streamingStep) || !matchesActiveStepOrigin(retainedStepOrigin, expectedOrigin)
+          || !isDeepStrictEqual(retainedStepOrigin, originalStepOrigin) || closedEvents !== 0 || cutFinals !== 0 || cutTerminals !== 0) {
           throw new Error("reviewed_multipart_active_cut_step_changed")
         }
         process.stdout.write("REVIEWED_MULTIPART_STREAMING_CUT_CONFIRMED\n")
