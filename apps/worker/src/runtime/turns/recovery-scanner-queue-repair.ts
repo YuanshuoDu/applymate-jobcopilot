@@ -5,12 +5,14 @@ import type { LeasePool, TurnJobPayload } from "./lease.js"
 import { RUNNABLE_SESSION } from "../session-gate.js"
 import { beginReviewedFillRecoveryFence, rearmReviewedFillRecoveryDispatch } from "./recovery-scanner-reviewed-fill.js"
 import { readActiveReviewedFillReclaimReceipt } from "./active-reviewed-fill-reclaim-receipt.js"
+import { hasVerifiedActiveReviewedFillSubmission, listActiveReviewedFillDispatchNominations } from "./active-reviewed-fill-dispatch-recovery.js"
 import {
   armActiveReviewedFillDispatchLink,
   type ActiveReviewedFillDispatchLink,
 } from "./active-reviewed-fill-dispatch-link.js"
 import {
   TURN_DISPATCH_TOPIC,
+  ACTIVE_REVIEWED_FILL_RESERVED_ORIGIN,
   turnDispatchKey,
   turnJobId,
   withTransaction,
@@ -54,7 +56,7 @@ export async function prepareActiveReviewedFillDispatch(
     const reclaim = await readActiveReviewedFillReclaimReceipt(client, {
       userId, sessionId: scope.sessionId, turnId: scope.turnId,
     })
-    if (!reclaim) return null
+    if (!reclaim || !await hasVerifiedActiveReviewedFillSubmission(client, reclaim.receipt)) return null
 
     const link = await armActiveReviewedFillDispatchLink(client, reclaim)
     if (!link) return null
@@ -64,6 +66,20 @@ export async function prepareActiveReviewedFillDispatch(
     const payload: TurnJobPayload = { turnId: link.turnId, sessionId: link.sessionId, ownerId: link.dispatchOwnerId }
     return Object.freeze({ link, payload: Object.freeze(payload), jobId: turnJobId(link.turnId, link.dispatchGeneration) })
   })
+}
+
+/** Resume exact queued active candidates after process restart; no generic dispatch path is used. */
+export async function stageActiveReviewedFillDispatches(pool: LeasePool, limit: number): Promise<number> {
+  const nominations = await listActiveReviewedFillDispatchNominations(pool, limit)
+  let staged = 0
+  for (const nomination of nominations) {
+    try {
+      if (await prepareActiveReviewedFillDispatch(pool, nomination)) staged += 1
+    } catch {
+      // One unavailable private candidate must not stop unrelated queue recovery.
+    }
+  }
+  return staged
 }
 
 function validScopeId(value: unknown): value is string {
@@ -101,6 +117,7 @@ export async function ensureQueuedTurnDispatches(
       AND dispatch."idempotencyKey" = 'turn-dispatch:' || turn."id"
      WHERE turn."status" = 'queued' AND turn."leaseOwnerId" IS NULL
        AND (turn."source" <> 'automation' OR turn."executionMode" = 'canonical_task_graph')
+       AND NOT (${ACTIVE_REVIEWED_FILL_RESERVED_ORIGIN})
        AND (dispatch."id" IS NULL OR dispatch."publishedAt" IS NOT NULL)
      ORDER BY turn."createdAt" ASC, turn."id" ASC
      LIMIT $2 FOR UPDATE OF turn, session SKIP LOCKED`,
@@ -137,6 +154,7 @@ async function insertMissingDispatch(pool: LeasePool, row: QueuedTurnRow, payloa
            AND turn."leaseVersion" = $7 AND turn."revision" = $8
            AND turn."status" = 'queued' AND turn."leaseOwnerId" IS NULL
            AND (turn."source" <> 'automation' OR turn."executionMode" = 'canonical_task_graph')
+           AND NOT (${ACTIVE_REVIEWED_FILL_RESERVED_ORIGIN})
            AND ${RUNNABLE_SESSION}
        )
        AND NOT EXISTS (SELECT 1 FROM "agent_outbox" AS private_receipt WHERE
@@ -168,6 +186,7 @@ async function rearmMissingPublishedDispatch(
          AND turn."leaseVersion" = $3 AND turn."revision" = $4
          AND (turn."source" <> 'automation' OR turn."executionMode" = 'canonical_task_graph')
          AND ${RUNNABLE_SESSION}
+         AND NOT (${ACTIVE_REVIEWED_FILL_RESERVED_ORIGIN})
        FOR UPDATE OF session, turn`,
       [payload.turnId, payload.sessionId, row.turnLeaseVersion, row.turnRevision],
     )
@@ -194,6 +213,7 @@ async function rearmMissingPublishedDispatch(
              AND turn."leaseVersion" = $9 AND turn."revision" = $10
              AND (turn."source" <> 'automation' OR turn."executionMode" = 'canonical_task_graph')
              AND ${RUNNABLE_SESSION}
+             AND NOT (${ACTIVE_REVIEWED_FILL_RESERVED_ORIGIN})
          )`,
       [JSON.stringify(payload), row.dispatchId, TURN_DISPATCH_TOPIC, payload.sessionId,
         turnDispatchKey(payload.turnId), attemptCount, row.dispatchPublishedAt, payload.turnId,

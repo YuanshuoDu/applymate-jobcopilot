@@ -110,6 +110,53 @@ describe("Turn recovery scanner", () => {
     expect(sql.match(/session\."status" NOT IN/g)?.length).toBeGreaterThanOrEqual(2)
   })
 
+  it("marks a captured reviewed-submit origin active even when the exact second receipt is unavailable", async () => {
+    const fake = pool()
+    const original = fake.client.query.getMockImplementation()!
+    fake.client.query.mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (sql.includes("WITH stale")) return { rows: [{ id: "turn_1", sessionId: "session_1", leaseVersion: 9,
+        queuedLeaseVersion: 10, hasReviewedGenerationCandidate: true }], rowCount: 1 }
+      return original(sql, params)
+    })
+
+    const reclaimed = await reclaimExpiredTurns(fake.pool, new Date("2026-09-01T00:00:00.000Z"), 50)
+
+    expect(reclaimed).toEqual([{ turnId: "turn_1", sessionId: "session_1", previousLeaseVersion: 9,
+      dispatchLane: "active_reviewed_fill" }])
+    expect(fake.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"')
+      && sql.includes("active-reviewed-fill-reclaim"))).toBe(false)
+  })
+
+  it("skips generic dispatch on an active reclaim whose exact private receipt was unavailable", async () => {
+    const fake = pool()
+    const original = fake.client.query.getMockImplementation()!
+    fake.client.query.mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (sql.includes("WITH stale")) return { rows: [{ id: "turn_1", sessionId: "session_1", leaseVersion: 9,
+        queuedLeaseVersion: 10, hasReviewedGenerationCandidate: true }], rowCount: 1 }
+      return original(sql, params)
+    })
+    const queue = { add: vi.fn() }
+
+    await expect(recoverTurnQueue(fake.pool, queue, "generic-owner", new Date("2026-09-01T00:00:00.000Z")))
+      .resolves.toMatchObject({ reclaimed: 1 })
+
+    expect(fake.calls.some(([sql]) => sql.includes('INSERT INTO "agent_outbox"') && sql.includes("turn-dispatch:turn_1"))).toBe(false)
+    expect(fake.calls.some(([sql]) => sql.includes('UPDATE "agent_outbox"') && sql.includes("turn-dispatch:turn_1"))).toBe(false)
+    expect(queue.add).not.toHaveBeenCalled()
+  })
+
+  it("runs bounded active nominations only with the explicit private scanner option", async () => {
+    const disabled = pool()
+    await recoverTurnQueue(disabled.pool, { add: vi.fn() }, "owner", new Date("2026-09-01T00:00:00.000Z"))
+    expect(disabled.calls.some(([sql]) => sql.includes('FROM "agent_outbox" AS reclaim'))).toBe(false)
+
+    const enabled = pool()
+    await recoverTurnQueue(enabled.pool, { add: vi.fn() }, "owner", new Date("2026-09-01T00:00:00.000Z"),
+      { activeReviewedFillDispatchRecovery: true })
+    expect(enabled.calls.some(([sql]) => sql.includes('FROM "agent_outbox" AS reclaim')
+      && sql.includes("submission_terminal_observed") && sql.includes("LIMIT $2"))).toBe(true)
+  })
+
   it("persists a deduplicated dispatch intent before queueing", async () => {
     const fake = pool()
     await persistTurnDispatch(fake.pool, { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" })

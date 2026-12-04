@@ -1,8 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
+const dispatchRecovery = vi.hoisted(() => ({ hasVerifiedSubmitted: vi.fn(), nominations: vi.fn() }))
+
+vi.mock("./active-reviewed-fill-dispatch-recovery.js", () => ({
+  hasVerifiedActiveReviewedFillSubmission: dispatchRecovery.hasVerifiedSubmitted,
+  listActiveReviewedFillDispatchNominations: dispatchRecovery.nominations,
+}))
+
 import type { LeasePool } from "./lease.js"
 import { dispatchPendingTurnOutbox } from "./recovery-scanner-delivery.js"
-import { ensureQueuedTurnDispatches, prepareActiveReviewedFillDispatch } from "./recovery-scanner-queue-repair.js"
+import { ensureQueuedTurnDispatches, prepareActiveReviewedFillDispatch, stageActiveReviewedFillDispatches } from "./recovery-scanner-queue-repair.js"
 import { attachTurnDispatchStateProbe, turnJobId, type TurnDispatchQueue } from "./recovery-scanner-common.js"
 import { readActiveReviewedFillReclaimReceipt, type ActiveReviewedFillReclaimRecord } from "./active-reviewed-fill-reclaim-receipt.js"
 import { armActiveReviewedFillDispatchLink, type ActiveReviewedFillDispatchLink } from "./active-reviewed-fill-dispatch-link.js"
@@ -11,6 +18,8 @@ vi.mock("./active-reviewed-fill-reclaim-receipt.js", () => ({ readActiveReviewed
 vi.mock("./active-reviewed-fill-dispatch-link.js", () => ({ armActiveReviewedFillDispatchLink: vi.fn() }))
 
 beforeEach(() => {
+  dispatchRecovery.hasVerifiedSubmitted.mockReset().mockResolvedValue(true)
+  dispatchRecovery.nominations.mockReset().mockResolvedValue([])
   vi.mocked(readActiveReviewedFillReclaimReceipt).mockReset()
   vi.mocked(armActiveReviewedFillDispatchLink).mockReset()
 })
@@ -323,6 +332,7 @@ describe("queued Turn dispatch repair", () => {
     expect(result).toEqual({ link, payload: { turnId: "turn_1", sessionId: "session_1", ownerId: link.dispatchOwnerId },
       jobId: turnJobId("turn_1", 12) })
     expect(fake.events).toEqual(["begin", "discover-owner", "set-tenant", "source-fence", "verify-fence", "read-reclaim", "arm-companion", "commit"])
+    expect(dispatchRecovery.hasVerifiedSubmitted).toHaveBeenCalledWith(expect.anything(), reclaim.receipt)
     expect(fake.client.release).toHaveBeenCalledOnce()
     expect(fake.client.query.mock.calls.some(([sql]) => String(sql).includes("queue.add"))).toBe(false)
   })
@@ -356,6 +366,43 @@ describe("queued Turn dispatch repair", () => {
     expect(fake.events).toEqual(["begin", "discover-owner", "set-tenant", "source-fence", "verify-fence", "read-reclaim", "commit"])
   })
 
+  it("does not reserve a dispatch when the exact submitted checkpoint has drifted", async () => {
+    const fake = activePreparationPool()
+    const reclaim = { outboxId: "reclaim-physical", idempotencyKey: "active-reviewed-fill-reclaim:v1:turn_1:5:exec_1",
+      receipt: { userId: "user_1", sessionId: "session_1", turnId: "turn_1" } } as ActiveReviewedFillReclaimRecord
+    vi.mocked(readActiveReviewedFillReclaimReceipt).mockResolvedValue(reclaim)
+    dispatchRecovery.hasVerifiedSubmitted.mockResolvedValue(false)
+
+    await expect(prepareActiveReviewedFillDispatch(fake.pool, { sessionId: "session_1", turnId: "turn_1" })).resolves.toBeNull()
+
+    expect(armActiveReviewedFillDispatchLink).not.toHaveBeenCalled()
+    expect(fake.events).toEqual(["begin", "discover-owner", "set-tenant", "source-fence", "verify-fence", "commit"])
+  })
+
+  it("retries a crash cut before link staging and reserves only one deterministic generation", async () => {
+    const fake = activePreparationPool()
+    const reclaim = { outboxId: "reclaim-physical", idempotencyKey: "active-reviewed-fill-reclaim:v1:turn_1:5:exec_1",
+      receipt: { userId: "user_1", sessionId: "session_1", turnId: "turn_1" } } as ActiveReviewedFillReclaimRecord
+    const link = { schemaVersion: "agent-harness.v2.active-reviewed-fill-dispatch-link.v1", state: "armed",
+      reclaimOutboxId: reclaim.outboxId, reclaimIdempotencyKey: reclaim.idempotencyKey, userId: "user_1",
+      sessionId: "session_1", turnId: "turn_1", rootTaskId: "root_1", turnOwnerId: "worker_old",
+      queuedStatus: "queued", queuedLeaseOwnerId: null, queuedLeaseStartedAt: null, queuedLeaseExpiresAt: null,
+      queuedLeaseVersion: 6, queuedRevision: 20, priorDispatchId: "dispatch_1", priorDispatchKey: "turn-dispatch:turn_1",
+      priorDispatchOwnerId: "worker_old", priorDispatchAttemptCount: 11, priorDispatchPublishedAt: new Date(0).toISOString(),
+      dispatchId: "dispatch_1", dispatchKey: "turn-dispatch:turn_1", dispatchOwnerId: `active-reviewed-fill-recovery:${reclaim.outboxId}`,
+      dispatchGeneration: 12 } as ActiveReviewedFillDispatchLink
+    dispatchRecovery.nominations.mockResolvedValue([{ sessionId: "session_1", turnId: "turn_1" }])
+    vi.mocked(readActiveReviewedFillReclaimReceipt).mockResolvedValue(reclaim)
+    vi.mocked(armActiveReviewedFillDispatchLink).mockResolvedValueOnce(null).mockResolvedValueOnce(link)
+
+    await expect(stageActiveReviewedFillDispatches(fake.pool, 10)).resolves.toBe(0)
+    await expect(stageActiveReviewedFillDispatches(fake.pool, 10)).resolves.toBe(1)
+
+    expect(dispatchRecovery.nominations).toHaveBeenNthCalledWith(1, fake.pool, 10)
+    expect(armActiveReviewedFillDispatchLink).toHaveBeenCalledTimes(2)
+    expect(turnKey("turn_1", 12)).toBe("agent-turn-dHVybl8x-12")
+  })
+
   it("rolls back if the armed link contradicts its tenant or Turn scope", async () => {
     const fake = activePreparationPool()
     const reclaim = { outboxId: "reclaim-physical", idempotencyKey: "active-reviewed-fill-reclaim:v1:turn_1:5:exec_1",
@@ -386,6 +433,67 @@ describe("queued Turn dispatch repair", () => {
 
     expect(readActiveReviewedFillReclaimReceipt).not.toHaveBeenCalled()
     expect(armActiveReviewedFillDispatchLink).not.toHaveBeenCalled()
+    expect(queue.add).not.toHaveBeenCalled()
+  })
+
+  it("does not inspect or re-arm captured active origins through generic repair", async () => {
+    const fake = fixture()
+    const queue: TurnDispatchQueue = { add: vi.fn(), getJobState: vi.fn().mockResolvedValue("unknown") }
+    fake.client.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('LEFT JOIN "agent_outbox" AS dispatch')) return { rows: [], rowCount: 0 }
+      return { rows: [], rowCount: 0 }
+    })
+
+    await expect(ensureQueuedTurnDispatches(fake.pool, queue, "generic-owner", 10)).resolves.toBe(0)
+
+    const scan = fake.client.query.mock.calls.find(([sql]) => String(sql).includes('LEFT JOIN "agent_outbox" AS dispatch'))?.[0] ?? ""
+    expect(scan).toContain("reviewed_fill_submit_generation_captured")
+    expect(scan).toContain("active-reviewed-fill-reclaim:v1:")
+    expect(scan).toContain("active-dispatch-link.v1")
+    expect(queue.getJobState).not.toHaveBeenCalled()
+    expect(fake.client.query.mock.calls.some(([sql]) => String(sql).includes('UPDATE "agent_outbox" AS dispatch'))).toBe(false)
+  })
+
+  it("keeps the active-origin reservation in the final lost-published repair CAS", async () => {
+    const fake = fixture()
+    const queue: TurnDispatchQueue = { add: vi.fn(), getJobState: vi.fn().mockResolvedValue("unknown") }
+    fake.client.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('LEFT JOIN "agent_outbox" AS dispatch')) return { rows: [{ id: "turn_1", sessionId: "session_1",
+        dispatchId: "dispatch_1", dispatchAttemptCount: 3, dispatchPublishedAt: "2026-09-24 01:00:00.123456+00" }], rowCount: 1 }
+      if (sql.includes("FOR UPDATE OF session, turn")) return { rows: [{ id: "turn_1" }], rowCount: 1 }
+      if (sql.includes('UPDATE "agent_outbox" AS dispatch')) {
+        expect(sql).toContain("reviewed_fill_submit_generation_captured")
+        expect(sql).toContain("active-reviewed-fill-reclaim:v1:")
+        return { rows: [], rowCount: 0 }
+      }
+      return { rows: [], rowCount: 0 }
+    })
+
+    await expect(ensureQueuedTurnDispatches(fake.pool, queue, "generic-owner", 10)).resolves.toBe(0)
+
+    expect(queue.getJobState).toHaveBeenCalledOnce()
+    expect(fake.client.query.mock.calls.some(([sql]) => String(sql).includes('UPDATE "agent_outbox" AS dispatch'))).toBe(true)
+    expect(fake.state.dispatch).toMatchObject({ attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00" })
+  })
+
+  it("keeps the active-origin reservation in the final missing-dispatch INSERT CAS", async () => {
+    const fake = fixture(null)
+    const queue: TurnDispatchQueue = { add: vi.fn() }
+    fake.client.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('LEFT JOIN "agent_outbox" AS dispatch')) return { rows: [{ id: "turn_1", sessionId: "session_1",
+        dispatchId: null, dispatchAttemptCount: null, dispatchPublishedAt: null }], rowCount: 1 }
+      if (sql.includes('INSERT INTO "agent_outbox"')) {
+        expect(sql).toContain("reviewed_fill_submit_generation_captured")
+        expect(sql).toContain("active-reviewed-fill-reclaim:v1:")
+        return { rows: [], rowCount: 0 }
+      }
+      return { rows: [], rowCount: 0 }
+    })
+
+    await expect(ensureQueuedTurnDispatches(fake.pool, queue, "generic-owner", 10)).resolves.toBe(0)
+
+    expect(fake.client.query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "agent_outbox"'))).toBe(true)
+    expect(fake.state.dispatch).toBeNull()
     expect(queue.add).not.toHaveBeenCalled()
   })
 
