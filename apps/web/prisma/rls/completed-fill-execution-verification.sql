@@ -160,7 +160,7 @@ DECLARE
 BEGIN
   SELECT oid INTO capability FROM pg_catalog.pg_roles
     WHERE rolname = 'applymate_completed_fill_capability' AND NOT rolcanlogin AND NOT rolsuper
-      AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolinherit AND NOT rolbypassrls;
+      AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolinherit AND NOT rolbypassrls AND NOT rolreplication;
   IF capability IS NULL OR EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members WHERE member = capability)
     OR (worker_login IS NULL) <> (web_login IS NULL) THEN RAISE EXCEPTION 'completed_fill_capability_not_isolated'; END IF;
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_proc AS fn JOIN pg_catalog.pg_namespace AS ns ON ns.oid = fn.pronamespace
@@ -197,15 +197,15 @@ BEGIN
   ) THEN RAISE EXCEPTION 'completed_fill_unexpected_grant'; END IF;
   IF worker_login IS NOT NULL THEN
     SELECT oid INTO worker_oid FROM pg_catalog.pg_roles WHERE rolname = worker_login
-      AND rolcanlogin AND rolinherit AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolbypassrls;
+      AND rolcanlogin AND rolinherit AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolbypassrls AND NOT rolreplication;
     SELECT oid INTO web_oid FROM pg_catalog.pg_roles WHERE rolname = web_login
-      AND rolcanlogin AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolbypassrls;
+      AND rolcanlogin AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolbypassrls AND NOT rolreplication;
     IF worker_oid IS NULL OR web_oid IS NULL OR worker_oid = web_oid
       OR EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members WHERE roleid = capability AND (member <> worker_oid OR admin_option))
       OR EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members WHERE roleid = worker_oid)
       OR pg_catalog.pg_has_role(web_oid, worker_oid, 'MEMBER') OR pg_catalog.pg_has_role(worker_oid, web_oid, 'MEMBER')
       OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles AS privileged
-        WHERE (privileged.rolsuper OR privileged.rolcreaterole OR privileged.rolcreatedb OR privileged.rolbypassrls)
+        WHERE (privileged.rolsuper OR privileged.rolcreaterole OR privileged.rolcreatedb OR privileged.rolbypassrls OR privileged.rolreplication)
           AND (pg_catalog.pg_has_role(web_oid, privileged.oid, 'MEMBER') OR pg_catalog.pg_has_role(worker_oid, privileged.oid, 'MEMBER')))
       OR EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'public'
         AND (pg_catalog.pg_has_role(web_oid, nspowner, 'MEMBER') OR pg_catalog.pg_has_role(worker_oid, nspowner, 'MEMBER')))
