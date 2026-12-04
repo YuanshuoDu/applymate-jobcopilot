@@ -1,11 +1,14 @@
 import { projectFinalAnswerDisplayContent, type FinalAnswerDisplayContent } from './final-answer-evidence-projection'
 import { isFinalTaskGraphArtifactVersionProof, TASK_GRAPH_FINAL_ARTIFACT_MANIFEST_SCHEMA,
-  TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA, type TaskGraphFinalAnalystReplacementPositions } from '@jobcopilot/agent-protocol'
+  TASK_GRAPH_FINAL_ANALYST_FRESH_PLAN_STORAGE_SCHEMA, TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA,
+  type TaskGraphFinalAnalystReplacementPositions } from '@jobcopilot/agent-protocol'
+import { projectFinalTaskGraphFreshPlanManifest } from './final-task-graph-fresh-plan-manifest'
 
 export const TASK_GRAPH_SOURCES_SCHEMA_VERSION = 'agent-harness.v2.task-graph-sources.v1' as const
 export const TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2 = 'agent-harness.v2.task-graph-sources.v2' as const
 export const TASK_GRAPH_SOURCES_SCHEMA_VERSION_V3 = 'agent-harness.v2.task-graph-sources.v3' as const
 export const TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4 = TASK_GRAPH_FINAL_ARTIFACT_MANIFEST_SCHEMA
+export const TASK_GRAPH_SOURCES_SCHEMA_VERSION_V6 = TASK_GRAPH_FINAL_ANALYST_FRESH_PLAN_STORAGE_SCHEMA
 
 export const TASK_GRAPH_SOURCE_ROLES = ['scout', 'analyst', 'writer', 'reviewer', 'prepare', 'unsupported'] as const
 export const TASK_GRAPH_SOURCE_TASK_STATUSES = ['queued', 'running', 'retrying', 'waiting', 'waiting_for_user', 'completed', 'failed', 'interrupted', 'cancelled', 'closed'] as const
@@ -77,7 +80,10 @@ const ANALYST_REPLACEMENT_KEYS = ['analystReplacement', 'graphRevision', 'histor
 export function parseFinalTaskGraphSourceManifest(value: unknown): FinalTaskGraphSourceManifest | null {
   const row = record(value)
   if (!row) return null
-  if (exactKeys(row, ANALYST_REPLACEMENT_KEYS) && row.schemaVersion === TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA) return projectAnalystReplacementManifest(row)
+  if (exactKeys(row, ANALYST_REPLACEMENT_KEYS)) {
+    if (row.schemaVersion === TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA) return projectAnalystReplacementManifest(row)
+    if (row.schemaVersion === TASK_GRAPH_SOURCES_SCHEMA_VERSION_V6) return projectFinalTaskGraphFreshPlanManifest(row, projectAnalystReplacementManifest)
+  }
   const v1Shape = exactKeys(row, ['graphRevision', 'schemaVersion', 'sources'])
   const v2Shape = !v1Shape && exactKeys(row, ['graphRevision', 'historicalNodeIndices', 'schemaVersion', 'sources'])
   const extendedShape = !v1Shape && !v2Shape && exactKeys(row, ['graphRevision', 'historicalNodeIndices', 'retiredNodeIndices', 'schemaVersion', 'sources'])

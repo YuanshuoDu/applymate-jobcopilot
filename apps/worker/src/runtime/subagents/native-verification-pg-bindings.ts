@@ -5,9 +5,12 @@ import { digestNativeVerificationValue, canonicalNativeVerificationJson } from "
 import { parseTaskGraphSnapshot, type StoredTaskGraphNode, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import type { TaskGraphNativeSourceProvenance, TaskGraphReadScope } from "./task-graph-command-port.js"
 import { loadNativeVerificationSourceTasks, nativeVerificationSourceIsCurrent } from "./native-verification-pg-sources.js"
-import { taskGraphTerminalAnalystReplacement, type TaskGraphTerminalAnalystReplacement } from "./task-graph-terminal-analyst-replacement.js"
-import type { LoadedGraph } from "./task-graph-pg-state.js"
-
+import { hasUnavailableTaskGraphTerminalResults, readTaskGraphTerminalAnalystReplacement,
+  taskGraphTerminalAnalystReplacement, type TaskGraphTerminalAnalystReplacement } from "./task-graph-terminal-analyst-replacement.js"
+import { readTaskGraphTerminalAnalystFreshPlan, taskGraphTerminalAnalystFreshPlan,
+  type TaskGraphTerminalAnalystFreshPlanProof } from "./task-graph-terminal-analyst-fresh-plan.js"
+import { readSteeringReconciliationState } from "./steering-reconciliation-read.js"
+import { loadTaskGraph, type LoadedGraph } from "./task-graph-pg-state.js"
 export type NativeVerificationTask = Readonly<{
   id: string; parentTaskId: string | null; rootTaskId: string; turnId: string | null
   role: string; taskType: string; status: string; attemptCount: number; result: unknown
@@ -25,6 +28,7 @@ export type NativeVerificationOwnedState = Readonly<{
   turnGoalConflict: boolean
   turnInputDigest: string | null
   terminalAnalystReplacement?: TaskGraphTerminalAnalystReplacement
+  terminalAnalystFreshPlan?: TaskGraphTerminalAnalystFreshPlanProof
   scope: TaskGraphReadScope
 }>
 export type NativeVerificationTarget = Readonly<{
@@ -41,7 +45,17 @@ type Row = Record<string, unknown>
 type Queryable = Pick<pg.PoolClient, "query">
 const MAX_RESULT_BYTES = 16 * 1024
 const MAX_ROOT_CRITERIA = 32
-
+export async function readNativeVerificationTaskGraphHistory(client: Queryable, scope: TaskGraphReadScope,
+  graph: LoadedGraph): Promise<LoadedGraph | null> {
+  if (!hasUnavailableTaskGraphTerminalResults(graph)) return graph
+  const reconciliation = await readSteeringReconciliationState(client, { ...scope, stepId: undefined })
+  const loaded = await loadTaskGraph(client, scope, true, { includeSourceProvenance: true })
+  if (loaded.item?.id !== graph.item?.id || loaded.item?.revision !== graph.item?.revision) return null
+  const v5 = await readTaskGraphTerminalAnalystReplacement(client, { scope, loaded, reconciliation })
+  if (v5.kind === "verified") return loaded
+  const v6 = await readTaskGraphTerminalAnalystFreshPlan(client, { scope, loaded, reconciliation })
+  return v6.kind === "verified" ? loaded : null
+}
 function record(value: unknown): Row | null {
   const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return null } })() : value
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
@@ -109,10 +123,17 @@ export async function loadNativeVerificationOwnedState(
   }
   const nativeSourcesValid = sources.every(source => nativeVerificationSourceIsCurrent(snapshot, source, sourceTasks.get(source.taskId), scope))
   const replacement = graph && taskGraphTerminalAnalystReplacement(graph)
+  const freshPlan = graph && taskGraphTerminalAnalystFreshPlan(graph)
   return { snapshot, tasks, sourceTasks, goal, criteria, criteriaValid, nativeSourcesValid, turnGoalConflict, turnInputDigest, scope,
-    ...(replacement ? { terminalAnalystReplacement: replacement } : {}) }
+    ...(replacement ? { terminalAnalystReplacement: replacement } : {}),
+    ...(freshPlan ? { terminalAnalystFreshPlan: freshPlan } : {}) }
 }
 
+export function nativeVerificationHistoricalGraphIndices(state: NativeVerificationOwnedState): ReadonlySet<number> {
+  const proof = state.terminalAnalystFreshPlan
+  return new Set(proof ? [proof.positions.originalNodeIndex, proof.positions.repairNodeIndex,
+    ...proof.positions.scoutRemap.map(pair => pair.originalNodeIndex)] : [])
+}
 export type NativeVerificationObjective = Readonly<{ goal: string; criteria: readonly string[] }>
 
 /** Shared exact objective derivation. Missing root means rootTaskStore.ensure's fresh-root goal/empty-criteria convention. */
@@ -125,7 +146,6 @@ export function deriveNativeVerificationObjective(
   return objective.goal && !objective.turnGoalConflict && objective.criteriaValid
     ? { goal: objective.goal, criteria: objective.criteria } : null
 }
-
 function mergePinnedCriteria(goal: string | null, criteria: readonly string[], pinned?: readonly string[]): readonly string[] {
   if (!pinned || !goal) return criteria
   const merged = [...new Set([goal, ...criteria, ...pinned.slice(1)])]
@@ -133,7 +153,8 @@ function mergePinnedCriteria(goal: string | null, criteria: readonly string[], p
 }
 /** A predecessor leaves the active frontier only when an owned followup still proves its exact source. */
 export function nativeVerificationFrontier(state: NativeVerificationOwnedState): readonly StoredTaskGraphNode[] {
-  const nodes = state.snapshot?.nodes.filter(node => node.nativeDelegation) ?? []
+  const historical = nativeVerificationHistoricalGraphIndices(state)
+  const nodes = (state.snapshot?.nodes ?? []).filter((node, index) => !historical.has(index) && node.nativeDelegation)
   if (!state.nativeSourcesValid) throw new Error("native_verification_source_stale")
   const byKey = new Map((state.snapshot?.nodes ?? []).map(node => [node.key, node] as const))
   const superseded = new Set<string>(), sourceEdges = new Map<string, string>()
@@ -154,7 +175,6 @@ export function nativeVerificationFrontier(state: NativeVerificationOwnedState):
   if (hasSourceCycle(sourceEdges, nodes.length)) throw new Error("native_verification_provenance_cycle")
   return nodes.filter(node => !superseded.has(node.key))
 }
-
 function hasSourceCycle(edges: ReadonlyMap<string, string>, max: number): boolean {
   for (const start of edges.keys()) {
     const seen = new Set<string>(); let current: string | undefined = start
@@ -165,11 +185,9 @@ function hasSourceCycle(edges: ReadonlyMap<string, string>, max: number): boolea
   }
   return false
 }
-
 export function nativeVerificationCriteria(node: StoredTaskGraphNode): readonly string[] {
   return node.successCriteria.length ? node.successCriteria : [node.goal]
 }
-
 export function nativeVerificationTarget(state: NativeVerificationOwnedState, node: StoredTaskGraphNode): NativeVerificationTarget | null {
   const task = state.tasks.get(node.taskId)
   if (!task || task.status !== "completed" || task.attemptCount < 1 || task.result === null || task.failureReason !== null) return null
@@ -180,27 +198,28 @@ export function nativeVerificationTarget(state: NativeVerificationOwnedState, no
     return { node, task, attempt: task.attemptCount, goal: node.goal, criteria: nativeVerificationCriteria(node), resultText, resultDigest }
   } catch { return null }
 }
-
 export function nativeVerificationBindingDigest(state: NativeVerificationOwnedState, controlHistory: readonly unknown[]): string {
-  const bindings = (state.snapshot?.nodes ?? []).map(node => {
+  const history = nativeVerificationHistoricalGraphIndices(state)
+  const bindings = (state.snapshot?.nodes ?? []).flatMap((node, index) => {
+    if (history.has(index)) return []
     const task = state.tasks.get(node.taskId)!
     let resultDigest: string | null = null
     try { if (task.result !== null) resultDigest = digestNativeVerificationValue(task.result) } catch { /* malformed remains explicitly bound as null */ }
-    return {
+    return [{
       nodeId: node.key, taskId: node.taskId, templateId: node.templateId, goal: node.goal, criteria: node.successCriteria,
       dependsOn: node.dependsOn, verificationDisposition: node.verificationDisposition, native: node.nativeDelegation ?? null,
       status: task.status, attempt: task.attemptCount, resultDigest,
       failureReason: task.failureReason, typedReportDigest: typedReportDigest(task.result),
-    }
+    }]
   }).sort((left, right) => left.nodeId.localeCompare(right.nodeId))
   const childReports = controlHistory.filter(value => {
     const item = record(value)
     return item?.targetKind === "child"
   })
   return digestNativeVerificationValue({ bindings, childReports: [...childReports].sort(compareCanonical),
-    ...(state.terminalAnalystReplacement ? { terminalAnalystReplacement: state.terminalAnalystReplacement.digest } : {}) })
+    ...(state.terminalAnalystReplacement ? { terminalAnalystReplacement: state.terminalAnalystReplacement.digest } : {}),
+    ...(state.terminalAnalystFreshPlan ? { terminalAnalystFreshPlan: state.terminalAnalystFreshPlan.digest } : {}) })
 }
-
 export function nativeVerificationGraphLeavesReadiness(graph: LoadedGraph, state: NativeVerificationOwnedState): Readonly<{ ready: boolean; pendingTaskIds: readonly string[] }> {
   const nodes = state.snapshot?.nodes ?? []
   const activeNative = new Set(nativeVerificationFrontier(state).map(node => node.key))
@@ -208,9 +227,11 @@ export function nativeVerificationGraphLeavesReadiness(graph: LoadedGraph, state
   const repaired = new Set(graph.state?.repairSatisfiedNodeKeys ?? []), pending = new Set<string>()
   const historical = state.terminalAnalystReplacement
   let ready = true
+  const historicalFresh = nativeVerificationHistoricalGraphIndices(state)
   for (const node of leaves) {
     if (node.nativeDelegation && !activeNative.has(node.key) || repaired.has(node.key)
-      || node.key === historical?.original.nodeKey || node.key === historical?.repair.nodeKey) continue
+      || node.key === historical?.original.nodeKey || node.key === historical?.repair.nodeKey
+      || historicalFresh.has(nodes.indexOf(node))) continue
     const task = state.tasks.get(node.taskId)
     if (!task || task.status !== "completed" || task.failureReason !== null || task.result === null) {
       if (task && ["queued", "waiting", "running", "retrying", "waiting_for_user"].includes(task.status)) pending.add(task.id)
@@ -219,7 +240,6 @@ export function nativeVerificationGraphLeavesReadiness(graph: LoadedGraph, state
   }
   return { ready, pendingTaskIds: [...pending] }
 }
-
 function typedReportDigest(value: unknown): string | null {
   const row = record(value), report = row?.taskGraphVerificationReport
   if (report === undefined) return null

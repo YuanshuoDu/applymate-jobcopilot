@@ -1446,7 +1446,7 @@ jobs:
         env:
           AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
         run: pnpm --filter @jobcopilot/worker exec vitest run src/runtime/turns/recovery-scanner-lock-order-pg.integration.test.ts
-      - name: Verify authenticated V5 final Workbench source on disposable services
+      - name: Verify authenticated V5 and V6 final Workbench sources on disposable services
         if: ${{ !cancelled() }}
         shell: bash
         env:
@@ -1467,9 +1467,9 @@ jobs:
           pg_image=pgvector/pgvector:pg16
           redis_image=redis:7.4-alpine
           docker_local image inspect "$pg_image" "$redis_image" >/dev/null
-          image="applymate-workbench-v5-ci:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          image="applymate-workbench-ci:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           if docker_local image inspect "$image" >/dev/null 2>&1; then
-            echo 'Refusing to reuse an existing V5 Workbench fixture image' >&2
+            echo 'Refusing to reuse an existing Workbench fixture image' >&2
             exit 1
           fi
           context="$(mktemp -d)"
@@ -1519,7 +1519,6 @@ jobs:
           test -z "${AGENT_PREVIEW_FIXTURE:-}"
           export DATABASE_URL="$AGENT_RUNTIME_PG_TEST_URL" DIRECT_URL="$AGENT_RUNTIME_PG_TEST_URL" REDIS_URL="$AGENT_TURN_REDIS_TEST_URL"
           export AGENT_REVIEWED_FINAL_WORKBENCH_ORIGIN=http://127.0.0.1:3100
-          export AGENT_REVIEWED_FINAL_WORKBENCH_V5_ONLY=true
           export AUTH_URL="$AGENT_REVIEWED_FINAL_WORKBENCH_ORIGIN" NEXTAUTH_URL="$AGENT_REVIEWED_FINAL_WORKBENCH_ORIGIN"
           export AUTH_SECRET="$(node -p 'require("node:crypto").randomBytes(32).toString("base64url")')"
           export NODE_OPTIONS=--max-old-space-size=4096
@@ -1542,9 +1541,9 @@ jobs:
           throw Error('Disposable Workbench login did not become ready')
           READY
           pnpm --filter @jobcopilot/worker exec vitest run --no-color --no-file-parallelism \
-            --testNamePattern 'restarts a two-Scout delta repair and adopts a fresh verified Analyst on the same Root$' \
-            src/runtime/subagents/task-graph-resume-pg.integration.test.ts | tee /tmp/reviewed-final-workbench-v5-vitest.log
-          test "$(grep -Fxc REVIEWED_FINAL_WORKBENCH_V5_VERIFIED /tmp/reviewed-final-workbench-v5-vitest.log)" -eq 1
+            --testNamePattern '(restarts a two-Scout delta repair and adopts a fresh verified Analyst on the same Root|rebuilds both Scout groups after a non-location steer while keeping the Objective candidate count)$' \
+            src/runtime/subagents/task-graph-resume-pg.integration.test.ts | tee /tmp/reviewed-final-workbench-vitest.log
+          test "$(grep -Fxc REVIEWED_FINAL_WORKBENCH_V5_V6_VERIFIED /tmp/reviewed-final-workbench-vitest.log)" -eq 1
           WORKBENCH
           test "$(docker_local inspect -f '{{.State.Running}} {{.State.ExitCode}}' "$fixture")" = "false 0"
   custom-agent-role-migration-postgres:

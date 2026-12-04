@@ -10,14 +10,16 @@ import { nativeVerificationControlContentMatches, readNativeVerificationControlT
 import { buildNativeChildPacketContent, buildNativeRootPacketContent, nativeVerificationRootPacketHistory, type NativeVerificationHistoryEntry } from "./native-verification-pg-evidence.js"
 import {
   loadNativeVerificationOwnedState, nativeVerificationBindingDigest, nativeVerificationFrontier,
-  nativeVerificationTarget, type NativeVerificationOwnedState,
+  nativeVerificationHistoricalGraphIndices, nativeVerificationTarget, readNativeVerificationTaskGraphHistory,
+  type NativeVerificationOwnedState,
 } from "./native-verification-pg-bindings.js"
 import { currentTaskGraph, loadTaskGraph, type LoadedGraph } from "./task-graph-pg-state.js"
 import { nativeSemanticCheckpoint, type NativeSemanticRejectionIdentity } from "../turns/native-semantic-rejection-ledger.js"
 import type { NativeVerificationRootGoalWitness, NativeVerificationTerminalProofReader } from "./native-verification-port.js"
 import type { TaskGraphReadScope } from "./task-graph-command-port.js"
 import { appendNativeUserSelfAttestations } from "./native-verification-user-evidence.js"
-import { hasUnavailableTaskGraphTerminalResults, readNativeTaskGraphTerminalAnalystReplacement, taskGraphTerminalAnalystReplacement } from "./task-graph-terminal-analyst-replacement.js"
+import { hasUnavailableTaskGraphTerminalResults, taskGraphTerminalAnalystReplacement } from "./task-graph-terminal-analyst-replacement.js"
+import { taskGraphTerminalAnalystFreshPlan } from "./task-graph-terminal-analyst-fresh-plan.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 export type NativeVerificationControlProof = Readonly<{
@@ -102,7 +104,9 @@ function currentGraphReady(graph: LoadedGraph, state: NativeVerificationOwnedSta
   const native = new Set(nodes.filter(node => node.nativeDelegation).map(node => node.key)), active = new Set(frontier.map(node => node.key))
   const superseded = new Set([...native].filter(key => !active.has(key)))
   const repaired = new Set(graph.state?.repairSatisfiedNodeKeys ?? [])
-  return nodes.filter(node => !nodes.some(child => child.dependsOn.includes(node.key)) || active.has(node.key)).every(node => {
+  const historical = nativeVerificationHistoricalGraphIndices(state)
+  return nodes.filter((node, index) => !historical.has(index)
+    && (!nodes.some(child => child.dependsOn.includes(node.key)) || active.has(node.key))).every(node => {
     if (superseded.has(node.key) || repaired.has(node.key)) return true
     const task = state.tasks.get(node.taskId)
     return task?.status === "completed" && task.failureReason === null && task.result !== null
@@ -167,9 +171,13 @@ export function nativeVerificationControlMatchesCurrentTarget(proof: NativeVerif
 export function nativeVerificationTypedCriteriaReady(loaded: Awaited<ReturnType<typeof loadTaskGraph>>): boolean {
   try {
     const replacement = taskGraphTerminalAnalystReplacement(loaded)
-    if (!replacement && hasUnavailableTaskGraphTerminalResults(loaded)) return false
+    const freshPlan = taskGraphTerminalAnalystFreshPlan(loaded)
+    if (!replacement && !freshPlan && hasUnavailableTaskGraphTerminalResults(loaded)) return false
     const current = currentTaskGraph(loaded)
-    for (const node of loaded.snapshot?.nodes ?? []) {
+    const historicalFresh = freshPlan ? new Set([freshPlan.positions.originalNodeIndex, freshPlan.positions.repairNodeIndex,
+      ...freshPlan.positions.scoutRemap.map(pair => pair.originalNodeIndex)]) : new Set<number>()
+    for (const [index, node] of (loaded.snapshot?.nodes ?? []).entries()) {
+      if (historicalFresh.has(index)) continue
       if (node.verificationDisposition !== "typed") continue
       if (node.key === replacement?.original.nodeKey || node.key === replacement?.repair.nodeKey) continue
       const view = current.nodes.find(item => item.key === node.key)
@@ -206,7 +214,7 @@ export const readNativeVerificationTerminalProofWithClient: NativeVerificationTe
   try { candidateDigest = digestNativeVerificationValue(candidateText) } catch { return false }
   if (candidateDigest !== witness.candidateDigest) return false
 
-  const loaded = await readNativeTaskGraphTerminalAnalystReplacement(client, scope, await loadTaskGraph(client, scope, true))
+  const loaded = await readNativeVerificationTaskGraphHistory(client, scope, await loadTaskGraph(client, scope, true))
   if (!loaded) return false
   const state = await loadNativeVerificationOwnedState(client, scope, loaded.snapshot, true, loaded)
   if (!nativeVerificationTypedCriteriaReady(loaded) || !state.criteriaValid || !state.goal || state.turnGoalConflict) return false

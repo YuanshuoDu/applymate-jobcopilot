@@ -22,8 +22,7 @@ export function requireReviewedFinalWorkbench(
   databaseUrl: string | null, redisUrl: string | null, env = process.env,
 ): boolean {
   if (env.AGENT_REVIEWED_FINAL_WORKBENCH_ORIGIN === undefined) return false
-  assert(env.AGENT_REVIEWED_FINAL_WORKBENCH_ORIGIN === origin && env.AGENT_REVIEWED_FINAL_WORKBENCH_V5_ONLY === "true"
-    && env.CI === "true"
+  assert(env.AGENT_REVIEWED_FINAL_WORKBENCH_ORIGIN === origin && env.CI === "true"
     && env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true" && env.AGENT_RUNTIME_PG_TEST_DISPOSABLE === "true"
     && env.AGENT_TURN_REDIS_TEST_DISPOSABLE === "true" && databaseUrl && redisUrl
     && databaseUrl === env.DATABASE_URL && databaseUrl === env.DIRECT_URL && redisUrl === env.REDIS_URL
@@ -41,8 +40,8 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 function readPublicJson(text: string, privateValues: readonly string[]) {
   assert(Buffer.byteLength(text) <= jsonLimit, "public_bytes")
-  assert(!/"(?:analystReplacement|proof)"\s*:/.test(text)
-    && !/agent-harness\.v2\.task-graph-sources\.v5/.test(text)
+  assert(!/"(?:analystReplacement|proof|admissionDigest|scoutRemap|artifactVersionProof)"\s*:/.test(text)
+    && !/agent-harness\.v2\.task-graph-sources\.v[56]/.test(text)
     && !privateValues.some(value => value && text.includes(value)), "private_projection")
   try { return record(JSON.parse(text)) } catch { throw new ProofError("reviewed_final_workbench_json") }
 }

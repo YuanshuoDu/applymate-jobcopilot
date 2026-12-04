@@ -10,12 +10,12 @@ const redis = "redis://127.0.0.1:6379/15"
 const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root" }
 const check = { kind: "candidate_count_gte", minimum: 4 }
 const sources = [
-  { nodeIndex: 0, role: "scout", goal: "Discover the first group", checks: [check] },
-  { nodeIndex: 1, role: "scout", goal: "Discover the second group", checks: [check] },
-  { nodeIndex: 4, role: "analyst", goal: "Verify findings", checks: [{ kind: "finding_count_gte", minimum: 1 }] },
+  { nodeIndex: 4, role: "scout", goal: "Discover the new group", checks: [check] },
+  { nodeIndex: 5, role: "scout", goal: "Discover a second group", checks: [check] },
+  { nodeIndex: 6, role: "analyst", goal: "Verify findings", checks: [{ kind: "finding_count_gte", minimum: 1 }] },
 ] as const
 const key = (char: string) => "src_" + char.repeat(43)
-const expected = { finalItemId: "final", text: "Réponse", graphRevision: 7, historicalIndices: [2, 3], historicalKeys: [key("H"), key("I")],
+const expected = { finalItemId: "final", text: "Réponse", graphRevision: 7, historicalIndices: [0, 1, 2, 3], historicalKeys: [key("H")],
   sources, privateValues: ["db-only-child-id", "db-only-proof-digest"] }
 const item = {
   sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId, itemId: expected.finalItemId,
@@ -40,8 +40,7 @@ const stream = (finalEvent: unknown = item, terminal: unknown = turn) => ({
 
 describe("guarded Workbench selection", () => {
   const guarded = {
-    AGENT_REVIEWED_FINAL_WORKBENCH_ORIGIN: origin, AGENT_REVIEWED_FINAL_WORKBENCH_V5_ONLY: "true",
-    CI: "true", AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true",
+    AGENT_REVIEWED_FINAL_WORKBENCH_ORIGIN: origin, CI: "true", AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true",
     AGENT_RUNTIME_PG_TEST_REQUIRED: "true", AGENT_TURN_REDIS_TEST_DISPOSABLE: "true",
     DATABASE_URL: database, DIRECT_URL: database, REDIS_URL: redis, PLATFORM_ENV: "development", RLS_RUNTIME_MODE: "off",
     AUTH_URL: origin, NEXTAUTH_URL: origin,
@@ -52,7 +51,6 @@ describe("guarded Workbench selection", () => {
     expect(() => requireReviewedFinalWorkbench(null, redis, guarded)).toThrow("workbench_guard")
   })
   it.each([
-    ["AGENT_REVIEWED_FINAL_WORKBENCH_V5_ONLY", "false"],
     ["AGENT_REVIEWED_FINAL_WORKBENCH_ORIGIN", origin + "@" + "external.example.invalid"],
     ["AGENT_REVIEWED_FINAL_WORKBENCH_ORIGIN", "http://localhost:3100"],
     ["DIRECT_URL", "postgresql://external.example.invalid/other"],
@@ -90,7 +88,7 @@ describe("Workbench final event readback", () => {
   it("rejects a private manifest version and a UTF-8 frame over the byte limit", () => {
     const original = JSON.stringify(item)
     const payload = (data: string) => ({ ...stream(), items: [{ id: "final", data }] })
-    expect(() => reviewedFinalSourceKeys(payload(original.replace("sources.v2", "sources.v5")), scope, expected)).toThrow("workbench_private_projection")
+    expect(() => reviewedFinalSourceKeys(payload(original.replace("sources.v2", "sources.v6")), scope, expected)).toThrow("workbench_private_projection")
     expect(() => reviewedFinalSourceKeys(payload(original.replace("Réponse", "é".repeat(8192))), scope, expected)).toThrow("workbench_public_bytes")
   })
 })
