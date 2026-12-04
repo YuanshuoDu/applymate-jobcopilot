@@ -1,6 +1,9 @@
 import type { Pool, PoolClient } from "pg"
 import { markSubmissionRequestStarted, type ApplicationSubmissionStartScope } from "../../db/application-task-state.js"
 import {
+  lockActiveReviewedFillSubmitGeneration, recordActiveReviewedFillSubmitGeneration,
+} from "../../db/active-reviewed-fill-submit-generation.js"
+import {
   inspectApplicationSubmitRequestFence, readApplicationSubmissionStoppedWithClient, type SubmissionRequestProof,
 } from "../../db/reviewed-application-submit-request-fence.js"
 import { appendFencedSubmitAudit } from "../../queue/application-submit-fence.js"
@@ -68,6 +71,7 @@ export async function acquireApplicationSubmissionStartFence(
     await markerConnection.query("BEGIN")
     open = true
     await markerConnection.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
+    const activeGeneration = await lockActiveReviewedFillSubmitGeneration(markerConnection, scope)
     const markerAttempt = await inspectApplicationSubmitRequestFence(pool, markerConnection, scope, { kind: "marker" })
     if (markerAttempt.kind === "superseded") {
       await appendFencedSubmitAudit(markerConnection, scope, "submission_start_marker")
@@ -81,6 +85,14 @@ export async function acquireApplicationSubmissionStartFence(
       open = false
       releaseReservedMarkerClient()
       return declined(markerAttempt.kind === "stopped" ? "stopped" : "inactive", releasePermitOnce)
+    }
+    if (markerAttempt.proof.kind === "reviewed" && activeGeneration) {
+      if (!await recordActiveReviewedFillSubmitGeneration(markerConnection, scope, markerAttempt.proof, activeGeneration)) {
+        await markerConnection.query("ROLLBACK")
+        open = false
+        releaseReservedMarkerClient()
+        return declined("inactive", releasePermitOnce)
+      }
     }
     try {
       await markerConnection.query("COMMIT")
