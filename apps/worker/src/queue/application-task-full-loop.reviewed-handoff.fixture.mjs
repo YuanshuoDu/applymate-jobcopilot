@@ -14,6 +14,7 @@ function listen(server, ...args) {
 
 function createReviewedSiteState() {
   let reviewedGetCount = 0, reviewedMaterialExactCount = 0, reviewedSubmitCount = 0
+  let reviewedSuccessGetCount = 0, reviewedSuccessSubmitCount = 0
   const reviewedHash = createHash("sha256").update(REVIEWED_COVER_LETTER).digest("hex")
   return {
     trace(trace) {
@@ -22,11 +23,13 @@ function createReviewedSiteState() {
       return true
     },
     handle(request, response) {
-      if (request.url !== "/example-reviewed/jobs/1") return false
+      const successPath = request.url === "/example-reviewed-success/jobs/1"
+      if (!successPath && request.url !== "/example-reviewed/jobs/1") return false
       if (request.method === "GET") {
-        reviewedGetCount += 1
+        if (successPath) reviewedSuccessGetCount += 1
+        else reviewedGetCount += 1
         response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
-        response.end(`<!doctype html><title>Fixture Application</title><form method="post" action="/example-reviewed/jobs/1">
+        response.end(`<!doctype html><title>Fixture Application</title><form method="post" action="${successPath ? "/example-reviewed-success/jobs/1" : "/example-reviewed/jobs/1"}">
         <label for="first_name">First name</label><input id="first_name" name="first_name" required>
         <label for="cover_letter">Cover letter</label><textarea id="cover_letter" name="cover_letter" required></textarea>
         <button id="submit-app" type="submit">Submit application</button></form>
@@ -38,6 +41,18 @@ function createReviewedSiteState() {
         return true
       }
       if (request.method === "POST") {
+        if (successPath) {
+          let bytes = 0
+          request.on("data", chunk => { bytes += Buffer.byteLength(chunk) })
+          request.on("end", () => {
+            if (bytes > 1_048_576) return response.writeHead(413).end()
+            reviewedSuccessSubmitCount += 1
+            response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end("<!doctype html><title>Application received</title>")
+          })
+          request.on("error", () => response.destroy())
+          request.resume()
+          return true
+        }
         reviewedSubmitCount += 1
         request.resume()
         response.writeHead(409).end()
@@ -45,7 +60,7 @@ function createReviewedSiteState() {
       }
       return false
     },
-    stats() { return { reviewedGetCount, reviewedMaterialExactCount, reviewedSubmitCount } },
+    stats() { return { reviewedGetCount, reviewedMaterialExactCount, reviewedSubmitCount, reviewedSuccessGetCount, reviewedSuccessSubmitCount } },
   }
 }
 
