@@ -20275,11 +20275,57 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           }
         } catch { return { cardinality: "unavailable" } }
       }
-      const [planReceipt, latestState] = await Promise.all([readReceipt(), readLatestState()])
+      const readStepBoundary = async () => {
+        try {
+          const query: QueryConfig<unknown[]> & { query_timeout: number } = {
+            text: `WITH owned AS (
+                     SELECT turn."id" AS "turnId", turn."sessionId", root."id" AS "rootId"
+                     FROM "agent_turns" turn JOIN "agent_sessions" session ON session."id"=turn."sessionId"
+                     JOIN "sub_agent_tasks" root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
+                       AND root."turnId"=turn."id" AND root."rootTaskId"=root."id" AND root."parentTaskId" IS NULL AND root."role"='orchestrator'
+                     WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND session."userId"=$3 AND root."id"=$4
+                   ), calls AS (
+                     SELECT call."stepId", call."content"->>'toolCallId' AS "callId" FROM "agent_items" call JOIN owned o
+                       ON call."sessionId"=o."sessionId" AND call."turnId"=o."turnId" AND call."taskId"=o."rootId"
+                     WHERE call."type"='tool_call' AND call."content"->>'toolName'='agent.plan' AND call."content"->>'toolCallId'=$5 LIMIT 2
+                   ), results AS (
+                     SELECT result."stepId" FROM "agent_items" result JOIN owned o
+                       ON result."sessionId"=o."sessionId" AND result."turnId"=o."turnId" AND result."taskId"=o."rootId"
+                     WHERE result."type"='tool_result' AND result."content"->>'toolCallId'=$5 LIMIT 2
+                   )
+                   SELECT CASE WHEN latest."id" IS NULL OR (SELECT COUNT(*) FROM calls)=0 OR (SELECT COUNT(*) FROM results)=0 THEN 'missing'
+                     WHEN latest."tieCount"<>1 OR (SELECT COUNT(*) FROM calls)<>1 OR (SELECT COUNT(*) FROM results)<>1 OR plan."id" IS NULL
+                       OR (SELECT "stepId" FROM results LIMIT 1) IS DISTINCT FROM plan."id" THEN 'ambiguous'
+                     WHEN latest."id"=plan."id" THEN 'same_step'
+                     WHEN latest."ordinal" > plan."ordinal" THEN 'later_step' ELSE 'ambiguous' END AS relation,
+                     CASE WHEN latest."id" IS NULL OR latest."tieCount"<>1 THEN NULL ELSE latest."inputThroughSequence" IS NOT NULL AND latest."consumedInputIds" IS NOT NULL END AS "checkpointPresent",
+                     CASE WHEN latest."id" IS NULL OR latest."tieCount"<>1 OR $6::bigint IS NULL THEN NULL ELSE latest."inputThroughSequence">=$6::bigint END AS "checkpointCoversSteer",
+                     CASE WHEN latest."id" IS NULL OR latest."tieCount"<>1 THEN NULL ELSE EXISTS (SELECT 1 FROM "agent_events" e WHERE e."sessionId"=o."sessionId" AND e."turnId"=o."turnId" AND e."taskId"=o."rootId" AND e."correlationId"=latest."id" AND e."actor"='orchestrator' AND e."itemId" IS NULL AND e."type"='step.started' AND e."idempotencyKey"='turn:' || o."turnId" || ':event:step-started:' || latest."id") END AS "stepStarted",
+                     CASE WHEN latest."id" IS NULL OR latest."tieCount"<>1 THEN NULL ELSE EXISTS (SELECT 1 FROM "agent_events" e WHERE e."sessionId"=o."sessionId" AND e."turnId"=o."turnId" AND e."taskId"=o."rootId" AND e."correlationId"=latest."id" AND e."actor"='orchestrator' AND e."itemId" IS NULL AND e."type"='cognitive.agenda' AND e."idempotencyKey"='turn:' || o."turnId" || ':event:cognitive.agenda:' || latest."id") END AS agenda,
+                     CASE WHEN latest."id" IS NULL OR latest."tieCount"<>1 THEN NULL ELSE EXISTS (SELECT 1 FROM "agent_events" e WHERE e."sessionId"=o."sessionId" AND e."turnId"=o."turnId" AND e."taskId"=o."rootId" AND e."correlationId"=latest."id" AND e."actor"='orchestrator' AND e."itemId" IS NULL AND e."type"='model.started' AND e."idempotencyKey"='turn:' || o."turnId" || ':event:model-started:' || latest."id") END AS "modelStarted",
+                     CASE WHEN latest."id" IS NULL OR latest."tieCount"<>1 THEN NULL ELSE EXISTS (SELECT 1 FROM "agent_events" e WHERE e."sessionId"=o."sessionId" AND e."turnId"=o."turnId" AND e."taskId"=o."rootId" AND e."correlationId"=latest."id" AND e."actor"='orchestrator' AND e."itemId" IS NULL AND e."type"='step.completed' AND e."idempotencyKey"='turn:' || o."turnId" || ':event:step-completed:' || latest."id") END AS "stepCompleted"
+                   FROM owned o LEFT JOIN LATERAL (SELECT step.*, COUNT(*) OVER (PARTITION BY step."ordinal",step."attempt") AS "tieCount" FROM "agent_steps" step WHERE step."sessionId"=o."sessionId"
+                     AND step."turnId"=o."turnId" AND step."taskId"=o."rootId" ORDER BY step."ordinal" DESC, step."attempt" DESC LIMIT 1) latest ON true
+                   LEFT JOIN "agent_steps" plan ON plan."id"=(SELECT "stepId" FROM calls LIMIT 1) AND plan."sessionId"=o."sessionId"
+                     AND plan."turnId"=o."turnId" AND plan."taskId"=o."rootId" LIMIT 2`,
+            values: [value.turnId, value.sessionId, value.userId, rootTaskId, `p3-1248-berlin-plan:${value.turnId}`, acceptedBerlin?.sequence ?? null],
+            query_timeout: ANALYST_WAIT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+          }
+          const rows = await pool!.query<{ relation: string; checkpointPresent: boolean | null; checkpointCoversSteer: boolean | null; stepStarted: boolean | null;
+            agenda: boolean | null; modelStarted: boolean | null; stepCompleted: boolean | null }>(query)
+          if (rows.rows.length === 0) return { relation: "missing" }
+          if (rows.rows.length !== 1) return { relation: "ambiguous" }
+          const row = rows.rows[0]!, allowed = new Set(["same_step", "later_step", "missing", "ambiguous"])
+          return { relation: allowed.has(row.relation) ? row.relation : "unavailable", checkpointPresent: row.checkpointPresent, checkpointCoversSteer: row.checkpointCoversSteer,
+            stepStarted: row.stepStarted, agenda: row.agenda, modelStarted: row.modelStarted, stepCompleted: row.stepCompleted }
+        } catch { return { relation: "unavailable" } }
+      }
+      const [planReceipt, latestState, stepBoundary] = await Promise.all([readReceipt(), readLatestState(), readStepBoundary()])
       return {
         planCallMarkerObserved: resumeWorker?.output.some(line => line === "P3_SUCCESSIVE_REPLAN_PLAN_CALL_EMITTED") ?? false,
         planReceipt,
         latestState,
+        stepBoundary,
         resumeWorkerFailure: startupFailureProjection(resumeWorker!, "after_berlin_plan_before_dublin_interrupt"),
       }
     }
