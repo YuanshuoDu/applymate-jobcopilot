@@ -3,6 +3,9 @@ import { markSubmissionRequestStarted, type ApplicationSubmissionStartScope } fr
 import { readSubmissionTurnState, withReviewedApplicationSubmitRequestFence } from "../../db/reviewed-application-submit-request-fence.js"
 import { recordReviewedApplicationSubmitStop } from "../../db/reviewed-application-submit-stop.js"
 import { appendFencedSubmitAudit } from "../../queue/application-submit-fence.js"
+import { classifyReviewedSubmitStopState, emitReviewedSubmitStopObservation, inspectApplicationSubmissionStop } from "./reviewed-submit-stop-observation.js"
+
+export { isApplicationSubmissionStopped } from "./reviewed-submit-stop-observation.js"
 
 export const APPLICATION_SUBMISSION_STOP_POLL_MS = 250
 export type ApplicationSubmissionStopProbe = {
@@ -183,21 +186,6 @@ async function declined(state: "stopped" | "inactive", releasePermit: () => void
   return { state, release: async () => undefined }
 }
 
-export async function isApplicationSubmissionStopped(pool: Pool, scope: ApplicationSubmissionStartScope): Promise<boolean> {
-  const client = await pool.connect()
-  let open = false
-  try {
-    await client.query("BEGIN"); open = true
-    await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
-    const state = await readSubmissionTurnState(client, scope)
-    await client.query("COMMIT"); open = false
-    return isStopped(state.sessionStatus, state.turnStatus, state.interrupted)
-  } catch (error: unknown) {
-    if (open) await client.query("ROLLBACK").catch(() => undefined)
-    throw error
-  } finally { client.release() }
-}
-
 export function startApplicationSubmissionStopProbe(options: {
   pool: Pool
   scope: ApplicationSubmissionStartScope
@@ -215,10 +203,11 @@ export function startApplicationSubmissionStopProbe(options: {
   const pollNow = async (): Promise<void> => {
     if (closed || observedStop || unavailable) return
     if (inFlight) return inFlight
-    const current = isApplicationSubmissionStopped(options.pool, options.scope)
-      .then(async stopped => {
-        if (!stopped || closed || observedStop) return
+    const current = inspectApplicationSubmissionStop(options.pool, options.scope)
+      .then(async observation => {
+        if (observation === "clear" || closed || observedStop) return
         observedStop = true
+        emitReviewedSubmitStopObservation(observation)
         if (!options.controller.signal.aborted) options.controller.abort(new Error("Agent turn was stopped."))
         options.onStopped()
         await options.closePage().catch(() => undefined)
@@ -226,6 +215,7 @@ export function startApplicationSubmissionStopProbe(options: {
       .catch(async error => {
         if (closed) return
         unavailable = true
+        emitReviewedSubmitStopObservation("probe_unavailable")
         options.onUnavailable(error)
         if (!options.hasSubmissionStarted()) {
           if (!options.controller.signal.aborted) options.controller.abort(error)
@@ -245,6 +235,5 @@ export function startApplicationSubmissionStopProbe(options: {
 }
 
 function isStopped(sessionStatus: string | undefined, turnStatus: string | undefined, interruptedEvent: boolean | undefined): boolean {
-  return !sessionStatus || ["aborted", "archived", "closed", "completed", "failed", "cancelled"].includes(sessionStatus) ||
-    !turnStatus || ["interrupted", "cancelled", "completed", "failed"].includes(turnStatus) || interruptedEvent === true
+  return classifyReviewedSubmitStopState({ sessionStatus, turnStatus, interrupted: interruptedEvent }) !== "clear"
 }

@@ -5,6 +5,7 @@ import { readSubmissionRequestIntent, type SubmissionRequestIntent } from "./sub
 import { readFile } from "node:fs/promises";
 import type { ReviewedGreenhouseSubmitFormIntent } from "../queue/reviewed-greenhouse-submit-request.js";
 import { fillReviewedCoverLetter } from "./greenhouse-reviewed-cover-letter-field.js";
+import { observeReviewedGreenhouseFormValidity } from "./greenhouse-reviewed-form-validity.js";
 
 /** Field map: try each selector in order, fill from persona if found */
 const PERSONAL_FIELDS = [
@@ -56,6 +57,7 @@ export async function runGreenhouseFlow(
   let filled = 0;
   let reviewedField: ReviewedGreenhouseField | null = null;
   let reviewedUpload: ReviewedGreenhouseResume | null = null;
+  let reviewedFormValidityObserved = false;
 
   if (reviewed) {
     const field = await fillReviewedCoverLetter(page, reviewed, COVER_LETTER_SELECTOR);
@@ -134,6 +136,11 @@ export async function runGreenhouseFlow(
         const field = await readReviewedFieldBinding(reviewedField, reviewed.content);
         if (!field || field.fieldName.toLowerCase() === reviewedUpload.attachment.fieldName.toLowerCase()
           || !await reviewedFieldsShareSubmitForm(page, reviewedField, reviewedUpload.field, intent)) return false;
+        if (!reviewedFormValidityObserved) {
+          reviewedFormValidityObserved = true;
+          const observation = observeReviewedGreenhouseFormValidity(reviewedField.locator);
+          if (observation) await observation;
+        }
         return reviewed.onBeforeSubmit({ destination: intent, ...field, attachment: reviewedUpload.attachment });
       }
     : task.beforeSubmit;

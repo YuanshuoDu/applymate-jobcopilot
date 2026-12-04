@@ -716,22 +716,43 @@ describe("ApplicationTask submission attempt diagnostic classifier", () => {
     for (const stage of REVIEWED_SUBMIT_ROUTE_STAGES) {
       expect(diagnosticReviewedWorkerStages([`${REVIEWED_SUBMIT_ROUTE_STAGE_PREFIX}${stage}`], 0).routeStage).toBe(stage)
     }
-    expect(diagnosticReviewedWorkerStages(null, 0)).toEqual({ browserStage: "unavailable", fieldStage: "unavailable", routeStage: "unavailable" })
-    expect(diagnosticReviewedWorkerStages([], 1)).toEqual({ browserStage: "unavailable", fieldStage: "unavailable", routeStage: "unavailable" })
+    for (const stage of REVIEWED_SUBMIT_STOP_PROBE_STAGES) {
+      expect(diagnosticReviewedWorkerStages([`${REVIEWED_SUBMIT_STOP_PROBE_PREFIX}${stage}`], 0).stopProbeStage).toBe(stage)
+    }
+    for (const stage of REVIEWED_GREENHOUSE_FORM_VALIDITY_STAGES) {
+      expect(diagnosticReviewedWorkerStages([`${REVIEWED_GREENHOUSE_FORM_VALIDITY_PREFIX}${stage}`], 0).formValidityStage).toBe(stage)
+    }
+    for (const stage of REVIEWED_SUBMIT_PRE_CANDIDATE_STAGES) {
+      expect(diagnosticReviewedWorkerStages([`${REVIEWED_SUBMIT_PRE_CANDIDATE_PREFIX}${stage}`], 0).preCandidateStage).toBe(stage)
+    }
+    const unavailable = { browserStage: "unavailable", fieldStage: "unavailable", routeStage: "unavailable",
+      stopProbeStage: "unavailable", formValidityStage: "unavailable", preCandidateStage: "unavailable" }
+    expect(diagnosticReviewedWorkerStages(null, 0)).toEqual(unavailable)
+    expect(diagnosticReviewedWorkerStages([], 1)).toEqual(unavailable)
     expect(diagnosticReviewedWorkerStages([`${REVIEWED_COVER_FIELD_STAGE_PREFIX}field_missing`], 1))
-      .toEqual({ browserStage: "missing", fieldStage: "missing", routeStage: "missing" })
+      .toEqual({ browserStage: "missing", fieldStage: "missing", routeStage: "missing", stopProbeStage: "missing",
+        formValidityStage: "missing", preCandidateStage: "missing" })
     expect(diagnosticReviewedWorkerStages([
       `${REVIEWED_COVER_FIELD_STAGE_PREFIX}invalid_input`, `${REVIEWED_COVER_FIELD_STAGE_PREFIX}fill_error`,
       `${REVIEWED_SUBMIT_ROUTE_STAGE_PREFIX}armed_no_candidate`,
-    ], 1)).toEqual({ browserStage: "missing", fieldStage: "fill_error", routeStage: "armed_no_candidate" })
+      `${REVIEWED_SUBMIT_STOP_PROBE_PREFIX}turn_completed`, `${REVIEWED_GREENHOUSE_FORM_VALIDITY_PREFIX}invalid`,
+      `${REVIEWED_SUBMIT_PRE_CANDIDATE_PREFIX}wrong_source_frame`,
+    ], 1)).toEqual({ browserStage: "missing", fieldStage: "fill_error", routeStage: "armed_no_candidate",
+      stopProbeStage: "turn_completed", formValidityStage: "invalid", preCandidateStage: "wrong_source_frame" })
     expect(diagnosticReviewedWorkerStages([
       `${REVIEWED_COVER_FIELD_STAGE_PREFIX}field_missing`, `${REVIEWED_COVER_FIELD_STAGE_PREFIX}field_missing`,
       `${REVIEWED_SUBMIT_ROUTE_STAGE_PREFIX}request_started`, `${REVIEWED_SUBMIT_ROUTE_STAGE_PREFIX}not_armed`,
-    ], 0)).toEqual({ browserStage: "missing", fieldStage: "ambiguous", routeStage: "ambiguous" })
+      `${REVIEWED_SUBMIT_STOP_PROBE_PREFIX}durable_stop`, `${REVIEWED_SUBMIT_STOP_PROBE_PREFIX}probe_unavailable`,
+      `${REVIEWED_GREENHOUSE_FORM_VALIDITY_PREFIX}valid`, `${REVIEWED_GREENHOUSE_FORM_VALIDITY_PREFIX}unavailable`,
+      `${REVIEWED_SUBMIT_PRE_CANDIDATE_PREFIX}wrong_source_page`, `${REVIEWED_SUBMIT_PRE_CANDIDATE_PREFIX}action_mismatch`,
+    ], 0)).toEqual({ browserStage: "missing", fieldStage: "ambiguous", routeStage: "ambiguous", stopProbeStage: "ambiguous",
+      formValidityStage: "ambiguous", preCandidateStage: "ambiguous" })
     const privateOutput = "private document text and identifier"
     const result = diagnosticReviewedWorkerStages([`${REVIEWED_COVER_FIELD_STAGE_PREFIX}${privateOutput}`,
-      `${REVIEWED_SUBMIT_ROUTE_STAGE_PREFIX}${privateOutput}`], 0)
-    expect(result).toEqual({ browserStage: "missing", fieldStage: "invalid", routeStage: "invalid" })
+      `${REVIEWED_SUBMIT_ROUTE_STAGE_PREFIX}${privateOutput}`, `${REVIEWED_SUBMIT_STOP_PROBE_PREFIX}${privateOutput}`,
+      `${REVIEWED_GREENHOUSE_FORM_VALIDITY_PREFIX}${privateOutput}`, `${REVIEWED_SUBMIT_PRE_CANDIDATE_PREFIX}${privateOutput}`], 0)
+    expect(result).toEqual({ browserStage: "missing", fieldStage: "invalid", routeStage: "invalid", stopProbeStage: "invalid",
+      formValidityStage: "invalid", preCandidateStage: "invalid" })
     expect(JSON.stringify(result)).not.toContain(privateOutput)
   })
 })
@@ -1273,6 +1294,14 @@ const REVIEWED_SUBMIT_ROUTE_STAGE_PREFIX = "REVIEWED_SUBMIT_ROUTE_STAGE "
 const REVIEWED_SUBMIT_ROUTE_STAGES = new Set([
   "not_armed", "armed_no_candidate", "candidate_without_marker", "fence_unavailable", "request_started",
 ])
+const REVIEWED_SUBMIT_STOP_PROBE_PREFIX = "REVIEWED_SUBMIT_STOP_PROBE "
+const REVIEWED_SUBMIT_STOP_PROBE_STAGES = new Set(["turn_completed", "durable_stop", "probe_unavailable"])
+const REVIEWED_GREENHOUSE_FORM_VALIDITY_PREFIX = "REVIEWED_GREENHOUSE_FORM_VALIDITY "
+const REVIEWED_GREENHOUSE_FORM_VALIDITY_STAGES = new Set(["valid", "invalid", "unavailable"])
+const REVIEWED_SUBMIT_PRE_CANDIDATE_PREFIX = "REVIEWED_SUBMIT_PRE_CANDIDATE_STAGE "
+const REVIEWED_SUBMIT_PRE_CANDIDATE_STAGES = new Set([
+  "post_frame_unavailable", "wrong_source_page", "wrong_source_frame", "action_mismatch", "method_mismatch",
+])
 
 function diagnosticReviewedStage(lines: readonly string[] | null, prefix: string, allowed: ReadonlySet<string>): string {
   if (lines === null) return "unavailable"
@@ -1295,7 +1324,10 @@ function diagnosticReviewedWorkerStages(lines: readonly string[] | null, firstLi
     ? lines.slice(firstLineIndex) : null
   return { browserStage: diagnosticReviewedBrowserManualStage(scoped),
     fieldStage: diagnosticReviewedStage(scoped, REVIEWED_COVER_FIELD_STAGE_PREFIX, REVIEWED_COVER_FIELD_STAGES),
-    routeStage: diagnosticReviewedStage(scoped, REVIEWED_SUBMIT_ROUTE_STAGE_PREFIX, REVIEWED_SUBMIT_ROUTE_STAGES) }
+    routeStage: diagnosticReviewedStage(scoped, REVIEWED_SUBMIT_ROUTE_STAGE_PREFIX, REVIEWED_SUBMIT_ROUTE_STAGES),
+    stopProbeStage: diagnosticReviewedStage(scoped, REVIEWED_SUBMIT_STOP_PROBE_PREFIX, REVIEWED_SUBMIT_STOP_PROBE_STAGES),
+    formValidityStage: diagnosticReviewedStage(scoped, REVIEWED_GREENHOUSE_FORM_VALIDITY_PREFIX, REVIEWED_GREENHOUSE_FORM_VALIDITY_STAGES),
+    preCandidateStage: diagnosticReviewedStage(scoped, REVIEWED_SUBMIT_PRE_CANDIDATE_PREFIX, REVIEWED_SUBMIT_PRE_CANDIDATE_STAGES) }
 }
 
 function diagnosticReviewedSubmitMarker(markers: readonly { data: unknown }[], scope: ReviewedSubmitDiagnosticScope): string {

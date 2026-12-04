@@ -236,7 +236,7 @@ function reviewedPage(options: { current?: string; count?: number; tagName?: str
 }
 
 function reviewedSubmitPage(resumeSize: number, options: { resumeFieldCount?: number } = {}) {
-  const form = { action: "https://boards.greenhouse.io/acme/apply", method: "post", target: "" };
+  const form = { action: "https://boards.greenhouse.io/acme/apply", method: "post", target: "", elements: [] };
   const coverElement = {
     tagName: "TEXTAREA", value: "", name: "cover_letter", disabled: false, readOnly: false,
     maxLength: 2_000, matches: vi.fn(() => false), form, getAttribute: (name: string) => name === "name" ? "cover_letter" : null,
