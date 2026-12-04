@@ -460,6 +460,7 @@ function parkedSettledWakeProcessingDiagnostic(lines: readonly string[] | undefi
 
 function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker"
   | "workbench-submit-recovery-publisher" | "parked-settled-fill-worker" | "reviewed-multipart-original-worker"
+  | "reviewed-active-recovery-worker"
   | "reviewed-terminal-only-pre-intent-worker" | "reviewed-terminal-only-claim-worker" | "reviewed-terminal-only-claim-crash-worker",
   reviewedWitness: "pre-intent" | PreIntentRestartWitness | "post-intent" | "submit-recovery" | "parked-settled" = "pre-intent",
   recoveryPublisher?: { ownerId: string; pgUrl: string },
@@ -503,7 +504,7 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       ...(mode !== "site" ? {
         APPLICATION_TASK_FULL_LOOP_USER_ID: reviewedWitness === "parked-settled" || mode === "parked-settled-fill-worker" ? parkedSettledCandidate.userId
           : reviewedWitness === "submit-recovery" ? submitRecoveryCandidate.userId
-          : mode === "reviewed-submit-worker" || mode === "reviewed-multipart-original-worker" ? multipartCandidate.userId
+          : mode === "reviewed-submit-worker" || mode === "reviewed-multipart-original-worker" || mode === "reviewed-active-recovery-worker" ? multipartCandidate.userId
           : terminalOnlyWorker ? (restartCandidate ?? preIntentCandidate).userId
           : mode === "reviewed-pre-intent-worker"
             ? (reviewedWitness === "post-intent" ? postIntentCandidate : restartCandidate ?? preIntentCandidate).userId : ids.user,
@@ -6657,7 +6658,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const fillScope = { id: fillTurnId, userId, sessionId }
     let submitWorker: Child | undefined
     let nativeBound = false
+    let activeRecoveryCut = false
     let expectedRootTaskId: string | null = null
+    let verifyNoRecoveryEffects: (() => Promise<void>) | undefined
     let holdTimeoutDiagnostics: Promise<[MultipartWakeDiagnostic, MultipartWakeDiagnostic]> | undefined
     try {
       const pendingFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
@@ -6860,6 +6863,166 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           type: "submission_execution_started", actor: "worker" }, select: { data: true } })
         expect(starts).toEqual([{ data: expect.objectContaining({ applicationTaskId, userId, jobId, sessionId,
           fillTurnId, workerTaskId, approvalId, constraintHash }) }])
+
+        // The submitted receipt is durable while the original Root is still held by this exact live lease.
+        const [cutTurn, cutRoot, priorDispatches, historyBefore, finalCountBefore, terminalCountBefore] = await Promise.all([
+          testDb.agentTurn.findFirstOrThrow({ where: fillScope, select: { status: true, rootTaskId: true, leaseOwnerId: true,
+            leaseVersion: true, leaseStartedAt: true, leaseExpiresAt: true, revision: true } }),
+          testDb.subAgentTask.findFirstOrThrow({ where: { id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId,
+            parentTaskId: null }, select: { status: true, attemptCount: true, leaseOwner: true, leaseExpiresAt: true } }),
+          testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch",
+            idempotencyKey: `turn-dispatch:${fillTurnId}` }, take: 2 }),
+          readReviewedFillHistory({ sessionId, turnId: fillTurnId }),
+          testDb.agentItem.count({ where: { sessionId, turnId: fillTurnId, type: "agent_message", phase: "final_answer" } }),
+          testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.completed" } }),
+        ])
+        const priorDispatch = priorDispatches[0]
+        if (cutTurn.status !== "in_progress" || cutTurn.rootTaskId !== rootTaskId || !cutTurn.leaseOwnerId
+          || cutTurn.leaseOwnerId !== activeFill.leaseOwnerId || cutTurn.leaseVersion !== activeFill.leaseVersion
+          || !cutTurn.leaseStartedAt || !cutTurn.leaseExpiresAt || cutTurn.leaseExpiresAt <= new Date()
+          || cutRoot.status !== "running" || cutRoot.attemptCount !== heldRoot?.attemptCount
+          || cutRoot.leaseOwner !== cutTurn.leaseOwnerId || !cutRoot.leaseExpiresAt || cutRoot.leaseExpiresAt <= new Date()
+          || finalCountBefore !== 0 || terminalCountBefore !== 0
+          || priorDispatches.length !== 1 || !priorDispatch || !priorDispatch.publishedAt || priorDispatch.lastError !== null
+          || !isDeepStrictEqual(priorDispatch.payload, { sessionId, turnId: fillTurnId, ownerId: cutTurn.leaseOwnerId })) {
+          throw new Error("reviewed_multipart_active_cut_scope_unproven")
+        }
+        const effectCounts = async () => {
+          const [models, tools, toolItems, tasks, applications, approvals, attempts] = await Promise.all([
+            testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "model.started" } }),
+            testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "tool_call.started" } }),
+            testDb.agentItem.count({ where: { sessionId, turnId: fillTurnId, type: { in: ["tool_call", "tool_result"] } } }),
+            testDb.subAgentTask.count({ where: { sessionId, turnId: fillTurnId } }),
+            testDb.applicationTask.count({ where: { userId, sessionId } }),
+            testDb.agentApproval.count({ where: { userId, sessionId, turnId: fillTurnId, type: "submit_application" } }),
+            testDb.submissionAttempt.count({ where: { OR: [{ receiptId: approvalId }, { userId, jobId }] } }),
+          ])
+          return { models, tools, toolItems, tasks, applications, approvals, attempts }
+        }
+        const beforeEffects = await effectCounts()
+        if (beforeEffects.approvals !== 1 || beforeEffects.attempts !== 1) throw new Error("reviewed_multipart_cut_counts_invalid")
+        const [liveTurn, liveRoot] = await Promise.all([
+          testDb.agentTurn.findFirst({ where: { ...fillScope, rootTaskId, status: "in_progress", leaseOwnerId: cutTurn.leaseOwnerId,
+            leaseVersion: cutTurn.leaseVersion, revision: cutTurn.revision, leaseExpiresAt: { gt: new Date() } }, select: { id: true } }),
+          testDb.subAgentTask.findFirst({ where: { id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId, parentTaskId: null,
+            status: "running", attemptCount: cutRoot.attemptCount, leaseOwner: cutTurn.leaseOwnerId,
+            leaseExpiresAt: { gt: new Date() } }, select: { id: true } }),
+        ])
+        if (!liveTurn || !liveRoot || exited(resumedWorker)) throw new Error("reviewed_multipart_active_owner_no_longer_live")
+        activeRecoveryCut = true
+        if (exited(resumedWorker) || !resumedWorker.kill("SIGKILL") || !await waitExit(resumedWorker, 10_000)
+          || resumedWorker.signalCode !== "SIGKILL") throw new Error("reviewed_multipart_active_cut_unconfirmed")
+        worker = undefined
+        const recoveryWorker = worker = spawnFixture("reviewed-active-recovery-worker")
+        await waitLine(recoveryWorker, "FIXTURE_READY", 90_000)
+        // The real lease may have nearly a full 60 seconds remaining at the cut.
+        const recoveredTurn = await pollReviewed("reviewed_multipart_active_recovery_timeout", async () => {
+          const turn = await testDb.agentTurn.findFirst({ where: fillScope })
+          return turn && ["completed", "failed", "interrupted", "cancelled"].includes(turn.status) ? turn : null
+        }, 90_000)
+        if (recoveredTurn.status !== "completed" || recoveredTurn.rootTaskId !== rootTaskId
+          || recoveredTurn.leaseOwnerId !== null || recoveredTurn.leaseStartedAt !== null || recoveredTurn.leaseExpiresAt !== null
+          || recoveredTurn.error !== null || !recoveredTurn.completedAt) throw new Error("reviewed_multipart_recovered_turn_invalid")
+        const [reclaims, links, dispatchAfter, roots, finals, terminalEvents] = await Promise.all([
+          testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.reviewed-fill.active-reclaim.v1" }, take: 2 }),
+          testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.reviewed-fill.active-dispatch-link.v1" }, take: 2 }),
+          testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch",
+            idempotencyKey: `turn-dispatch:${fillTurnId}` }, take: 2 }),
+          testDb.subAgentTask.findMany({ where: { sessionId, turnId: fillTurnId, parentTaskId: null, role: "orchestrator", taskType: "root" }, take: 2 }),
+          testDb.agentItem.findMany({ where: { sessionId, turnId: fillTurnId, type: "agent_message", phase: "final_answer" }, take: 2 }),
+          testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId, type: "turn.completed" }, take: 2 }),
+        ])
+        const reclaimRow = reclaims[0], linkRow = links[0], dispatchAfterRow = dispatchAfter[0]
+        const reclaim = jsonRecord(reclaimRow?.payload), link = jsonRecord(linkRow?.payload)
+        const reclaimedAt = typeof reclaim?.reclaimedAt === "string" ? Date.parse(reclaim.reclaimedAt) : NaN
+        const effectiveExpiry = typeof reclaim?.effectiveLeaseExpiresAt === "string" ? Date.parse(reclaim.effectiveLeaseExpiresAt) : NaN
+        const effectiveRootExpiry = typeof reclaim?.effectiveRootLeaseExpiresAt === "string" ? Date.parse(reclaim.effectiveRootLeaseExpiresAt) : NaN
+        const dispatchGeneration = link?.dispatchGeneration
+        const recoveredOwner = reclaimRow && `active-reviewed-fill-recovery:${reclaimRow.id}`
+        const reclaimKey = `active-reviewed-fill-reclaim:v1:${fillTurnId}:${cutTurn.leaseVersion}:${String(generation?.executionId)}`
+        const reclaimId = `agent-active-reviewed-fill-reclaim-${createHash("sha256").update(reclaimKey).digest("hex")}`
+        const linkKey = `active-reviewed-fill-dispatch-link:v1:${reclaimId}`
+        const linkExact = reclaims.length === 1 && links.length === 1 && dispatchAfter.length === 1 && reclaimRow && linkRow && dispatchAfterRow
+          && reclaim && link && reclaim.schemaVersion === "agent-harness.v2.active-reviewed-fill-reclaim.v1"
+          && reclaimRow.id === reclaimId && reclaimRow.idempotencyKey === reclaimKey && linkRow.id === `agent-${linkKey}`
+          && reclaimRow.publishedAt === null && reclaimRow.attemptCount === 0 && reclaimRow.lastError === null
+          && linkRow.idempotencyKey === linkKey && linkRow.publishedAt === null && linkRow.attemptCount === 0 && linkRow.lastError === null
+          && reclaim.userId === userId && reclaim.sessionId === sessionId && reclaim.turnId === fillTurnId && reclaim.fillTurnId === fillTurnId
+          && reclaim.rootTaskId === rootTaskId && reclaim.applicationTaskId === applicationTaskId && reclaim.jobId === jobId
+          && reclaim.workerTaskId === workerTaskId && reclaim.approvalId === approvalId && reclaim.constraintHash === constraintHash
+          && reclaim.generationEventId === generationEvent?.id && reclaim.executionId === generation?.executionId
+          && reclaim.startEventId === startEvent?.id && reclaim.turnOwnerId === cutTurn.leaseOwnerId
+          && reclaim.sourceTurnId === generation?.sourceTurnId && reclaim.reservationId === generation?.reservationId
+          && reclaim.artifactHash === resourceHash && reclaim.consumedAt === approvalConsumedAt
+          && reclaim.fillerTaskId === fillerTaskId && reclaim.fillerAttemptCount === fillerAttemptCount
+          && reclaim.rootAttemptCount === cutRoot.attemptCount && reclaim.rootLeaseOwnerId === cutTurn.leaseOwnerId
+          && reclaim.turnLeaseVersion === cutTurn.leaseVersion && reclaim.turnLeaseStartedAt === cutTurn.leaseStartedAt.toISOString()
+          && reclaim.turnRevision === cutTurn.revision && reclaim.turnRevision === generation?.turnRevision
+          && reclaim.queuedStatus === "queued" && reclaim.queuedLeaseOwnerId === null && reclaim.queuedLeaseStartedAt === null
+          && reclaim.queuedLeaseExpiresAt === null && reclaim.queuedLeaseVersion === cutTurn.leaseVersion + 1
+          && reclaim.queuedRevision === cutTurn.revision + 1 && effectiveExpiry >= cutTurn.leaseExpiresAt.getTime()
+          && effectiveRootExpiry >= cutRoot.leaseExpiresAt.getTime() && effectiveRootExpiry === effectiveExpiry
+          && reclaim.rootLeaseExpiresAt === reclaim.effectiveRootLeaseExpiresAt && reclaimedAt >= effectiveExpiry
+          && reclaim.priorDispatchId === priorDispatch.id
+          && reclaim.priorDispatchKey === priorDispatch.idempotencyKey && reclaim.priorDispatchOwnerId === cutTurn.leaseOwnerId
+          && reclaim.priorDispatchAttemptCount === priorDispatch.attemptCount && reclaim.priorDispatchPublishedAt === priorDispatch.publishedAt.toISOString()
+          && link.schemaVersion === "agent-harness.v2.active-reviewed-fill-dispatch-link.v1" && link.state === "armed"
+          && link.reclaimOutboxId === reclaimRow.id && link.reclaimIdempotencyKey === reclaimRow.idempotencyKey
+          && link.userId === userId && link.sessionId === sessionId && link.turnId === fillTurnId && link.rootTaskId === rootTaskId
+          && link.turnOwnerId === cutTurn.leaseOwnerId && link.queuedStatus === "queued" && link.queuedLeaseOwnerId === null
+          && link.queuedLeaseStartedAt === null && link.queuedLeaseExpiresAt === null && link.queuedRevision === reclaim.queuedRevision
+          && link.priorDispatchId === reclaim.priorDispatchId && link.priorDispatchKey === reclaim.priorDispatchKey
+          && link.priorDispatchOwnerId === reclaim.priorDispatchOwnerId && link.priorDispatchAttemptCount === reclaim.priorDispatchAttemptCount
+          && link.priorDispatchPublishedAt === reclaim.priorDispatchPublishedAt
+          && link.queuedLeaseVersion === reclaim.queuedLeaseVersion && link.dispatchId === priorDispatch.id
+          && link.dispatchKey === priorDispatch.idempotencyKey && link.dispatchOwnerId === recoveredOwner
+          && typeof dispatchGeneration === "number" && dispatchGeneration === priorDispatch.attemptCount + 1
+          && dispatchAfterRow.id === priorDispatch.id && dispatchAfterRow.attemptCount === dispatchGeneration + 1
+          && dispatchAfterRow.publishedAt instanceof Date && dispatchAfterRow.lastError === null
+          && isDeepStrictEqual(dispatchAfterRow.payload, { sessionId, turnId: fillTurnId, ownerId: recoveredOwner })
+          && recoveredTurn.leaseVersion === Number(reclaim.queuedLeaseVersion) + 1
+        expect(Boolean(linkExact), "one exact reclaim, linked dispatch generation and terminal ACK").toBe(true)
+        const root = roots[0], final = finals[0], terminal = terminalEvents[0]
+        const finalEvents = final ? await testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId,
+          taskId: rootTaskId, itemId: final.id, type: "item.completed" }, take: 2 }) : []
+        const finalEvent = finalEvents[0], terminalPayload = jsonRecord(terminal?.payload), rootResult = jsonRecord(root?.result)
+        let finalResponse: Record<string, unknown> | null
+        try { finalResponse = jsonRecord(JSON.parse(recoveredTurn.finalResponse ?? "")) }
+        catch { throw new Error("reviewed_multipart_recovered_final_invalid") }
+        const finalContent = jsonRecord(final?.content)
+        expect(roots.length === 1 && root?.id === rootTaskId && root.rootTaskId === rootTaskId && root.status === "completed"
+          && root.attemptCount === cutRoot.attemptCount && root.leaseOwner === null && root.leaseExpiresAt === null
+          && root.completedAt instanceof Date && root.interruptRequestedAt === null
+          && rootResult?.status === "completed" && finals.length === 1 && final?.status === "completed" && final.taskId === rootTaskId && final.stepId !== null
+          && final.revision === 1 && final.completedAt instanceof Date && rootResult.finalItemId === final.id
+          && terminalEvents.length === 1 && terminal?.actor === "orchestrator"
+          && terminal.taskId === rootTaskId && terminal.itemId === final.id && terminal.correlationId === final.stepId
+          && terminal.sequence === recoveredTurn.terminalEventSequence && terminalPayload?.turnId === fillTurnId
+          && terminalPayload.taskId === rootTaskId && terminalPayload.finalItemId === final.id
+          && terminal.idempotencyKey === `turn:${fillTurnId}:event:turn-completed`
+          && finalEvents.length === 1 && finalEvent?.actor === "orchestrator" && terminal.causationId === finalEvent.id
+          && finalEvent.idempotencyKey === `turn:${fillTurnId}:event:final-completed:${final.id}:1`
+          && finalResponse?.schemaVersion === "agent-harness.v2.final" && finalResponse.completed === true
+          && finalResponse.terminalReason === "goal_satisfied"
+          && finalResponse.response === "The Worker recorded the application submission as completed."
+          && isDeepStrictEqual(finalResponse.evidenceRefs, ["approved-fill-settled-worker-outcome"])
+          && finalContent?.text === finalResponse.response && isDeepStrictEqual(finalContent.final, finalResponse),
+        "one canonical final Item and terminal event on the original Root").toBe(true)
+        verifyNoRecoveryEffects = async () => {
+          expect(await effectCounts()).toEqual(beforeEffects)
+          const after = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
+          expect(isDeepStrictEqual(after.fillers, historyBefore.fillers), "original filler is unchanged").toBe(true)
+          const [currentApproval, currentAttempt, currentTask] = await Promise.all([
+            testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { status: true, consumedAt: true, resourceHash: true } }),
+            testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
+            testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } }),
+          ])
+          expect(isDeepStrictEqual(currentApproval, approvedReceipt) && isDeepStrictEqual(currentAttempt, attempt)
+            && currentTask.status === "submitted" && currentTask.checkpoint === "submission_verified"
+            && currentTask.workerTaskId === workerTaskId && currentTask.fillTurnId === fillTurnId,
+          "approval, submitted attempt and application remain unchanged").toBe(true)
+        }
+        await verifyNoRecoveryEffects()
       } else {
         expect(attempt.state).not.toBe("submitted")
         expect(attempt.responseRef).toBeNull()
@@ -6870,12 +7033,18 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const replay = await approve()
       expect(replay.status).toBe(isReplayableSubmitState(terminalTask.status, terminalTask.checkpoint) ? 200 : 409)
       if (replay.status === 200) expect(await jsonResponse(replay)).toMatchObject({ queued: true, taskId: workerTaskId, duplicate: true })
+      if (nativeBound) {
+        expect(replay.status).toBe(200)
+        if (!verifyNoRecoveryEffects) throw new Error("reviewed_multipart_recovery_effect_check_missing")
+        await verifyNoRecoveryEffects()
+      }
       expect(await testDb.agentOutbox.count({ where: { topic: "application.submit.dispatch", aggregateId: sessionId } })).toBe(1)
       const delivered = nativeBound ? 1 : 0
       expect(await requestFixtureStats()).toMatchObject({ reviewedSubmitCount: 0, blocked: [], reviewedReceiverRequestCount: delivered,
         reviewedReceiverAcceptedCount: delivered, reviewedReceiverReceiptCount: delivered })
+      if (nativeBound) process.stdout.write("REVIEWED_MULTIPART_ACTIVE_RECOVERY_VERIFIED\n")
     } finally {
-      if (submitWorker && !exited(submitWorker)) submitWorker.stdin?.write("release-reviewed-multipart-final\n")
+      if (!activeRecoveryCut && submitWorker && !exited(submitWorker)) submitWorker.stdin?.write("release-reviewed-multipart-final\n")
       if (holdTimeoutDiagnostics) {
         try {
           const [approvalAck, holdTimeout] = await holdTimeoutDiagnostics
