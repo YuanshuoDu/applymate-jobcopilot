@@ -4,6 +4,8 @@ import { hashApprovalNonce } from "@jobcopilot/agent-protocol"
 import { ACTIVE_TURN_STATUSES } from "../control-plane/commands/transaction"
 import { ApprovalStoreError, type ApprovalDecision } from "./types"
 import { waitItemId } from "../broker/item-ids"
+import { readReviewedApplicationReviewDecision } from "./reviewed-application-review-decision"
+import { appendReviewedFillSourceBindingInTransaction } from "./reviewed-fill-source-binding"
 
 type Tx = Prisma.TransactionClient
 
@@ -15,6 +17,9 @@ export interface PendingApprovalDecisionInput {
   now: Date
   receiptFence?: { type: "submit_application"; scopeHash: string; nonceHash: string }
   rejectSubmitApproval?: boolean
+  sourceMaterialFenceAcquired?: boolean
+  receiptNonce?: unknown
+  requestedSourceTurnId?: unknown
 }
 
 export interface ResolvedApprovalRow {
@@ -115,12 +120,36 @@ export async function resolvePendingApprovalInTransaction(
   if (row.status !== "pending") throw new ApprovalStoreError(row.status === "consumed" ? "approval_already_consumed" : "approval_not_approved", "Approval receipt is no longer pending")
   if (row.expiresAt && row.expiresAt <= input.now) throw new ApprovalStoreError("approval_expired", "Approval receipt has expired")
   await assertApprovalFreshnessInTransaction(tx, { id: row.id, sessionId: row.sessionId, turnId, userId: input.userId })
+  if (row.type === "review_application" && input.sourceMaterialFenceAcquired === true) {
+    const turns = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+      SELECT "id" FROM "agent_turns" WHERE "id"=${turnId} AND "sessionId"=${input.sessionId} AND "userId"=${input.userId} FOR UPDATE`)
+    const approvals = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+      SELECT "id" FROM "agent_approvals" WHERE "id"=${input.id} AND "sessionId"=${input.sessionId} AND "userId"=${input.userId}
+        AND "turnId"=${turnId} FOR UPDATE`)
+    if (turns.length !== 1 || turns[0]?.id !== turnId || approvals.length !== 1 || approvals[0]?.id !== input.id) {
+      throw new ApprovalStoreError("approval_scope_mismatch", "Reviewed application approval is unavailable")
+    }
+  }
+  const reviewed = await readReviewedApplicationReviewDecision(tx, {
+    approvalId: input.id, userId: input.userId, sessionId: input.sessionId, decision: input.decision, now: input.now,
+    sourceMaterialFenceAcquired: input.sourceMaterialFenceAcquired === true,
+    receiptNonce: input.receiptNonce, requestedSourceTurnId: input.requestedSourceTurnId,
+  })
+  if (reviewed.status === "unavailable") throw new ApprovalStoreError("approval_scope_mismatch", "Reviewed application approval is unavailable")
+  if (reviewed.status === "reviewed_approved" || reviewed.status === "reviewed_rejected") {
+    const live = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+      SELECT "id" FROM "agent_approvals" WHERE "id"=${input.id} AND "sessionId"=${input.sessionId} AND "userId"=${input.userId}
+        AND "turnId"=${turnId} AND "status"='pending' AND "expiresAt" > clock_timestamp()`)
+    if (live.length !== 1 || live[0]?.id !== input.id) throw new ApprovalStoreError("approval_expired", "Approval receipt has expired")
+  }
   const updated = await tx.agentApproval.updateMany({
     where: { id: input.id, userId: input.userId, sessionId: input.sessionId, status: "pending", turnId, revision: row.revision,
-      ...(input.receiptFence ? { type: input.receiptFence.type, scopeHash: input.receiptFence.scopeHash, nonceHash: input.receiptFence.nonceHash } : {}) },
+      ...(input.receiptFence ? { type: input.receiptFence.type, scopeHash: input.receiptFence.scopeHash, nonceHash: input.receiptFence.nonceHash } : {}),
+      ...(reviewed.status === "reviewed_approved" || reviewed.status === "reviewed_rejected" ? { type: row.type, scopeHash: row.scopeHash, nonceHash: row.nonceHash } : {}) },
     data: { status: input.decision, decidedAt: input.now },
   })
   if (updated.count !== 1) throw new ApprovalStoreError("approval_not_approved", "Approval receipt resolution raced with another decision")
+  if (reviewed.status === "reviewed_approved") await appendReviewedFillSourceBindingInTransaction(tx, { ...row, turnId }, reviewed)
   return { ...row, turnId }
 }
 

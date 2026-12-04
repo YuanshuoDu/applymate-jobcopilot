@@ -19,7 +19,7 @@ type ApplicationTask = {
   job: { company: string; role: string }
 }
 
-function installSession(applicationTasks: ApplicationTask[], retryTasks?: Array<{ id: string; cancelledFillRetryReady: boolean }>, retryLoading = false, overrides: Partial<AgentSessionDetail> = {}) {
+function installSession(applicationTasks: ApplicationTask[], retryTasks?: Array<{ id: string; cancelledFillRetryReady: boolean }>, retryLoading = false, overrides: Partial<AgentSessionDetail> = {}, reviewedTasks: Array<{ id: string; reviewedFillDelivery: string }> = []) {
   const session = {
     id: 'session_1', goal: 'Fill application', status: 'completed', source: 'user', memorySummary: '',
     qualityScore: null, currentTaskId: null, createdAt: '2026-10-15T10:00:00.000Z', updatedAt: '2026-10-15T10:00:00.000Z', completedAt: null,
@@ -28,8 +28,12 @@ function installSession(applicationTasks: ApplicationTask[], retryTasks?: Array<
   const readiness = retryTasks ?? applicationTasks.map(item => ({ id: item.id, cancelledFillRetryReady: true }))
   mocks.useApi.mockImplementation((url: string) => url.includes('projection=cancelled-fill-retry')
     ? { data: retryLoading ? null : { tasks: readiness }, loading: retryLoading, error: null, refetch: vi.fn() }
-    : { data: { session }, loading: false, error: null, refetch: vi.fn() })
+    : url.includes('projection=reviewed-fill-delivery')
+      ? { data: { tasks: reviewedTasks }, loading: false, error: null, refetch: vi.fn() }
+      : { data: { session }, loading: false, error: null, refetch: vi.fn() })
 }
+
+const reviewApproval = { id: 'reviewed-application-review:turn_1', type: 'review_application', status: 'approved', title: 'Review', createdAt: '2026-10-15T10:00:00.000Z' }
 
 function task(status = 'cancelled', checkpoint: string | null = 'cancelled_by_user'): ApplicationTask {
   return { id: 'application_1', status, checkpoint, error: null, question: null, job: { company: 'Example', role: 'Engineer' } }
@@ -41,6 +45,13 @@ describe('SessionFocusPanel application fill retry', () => {
     mocks.formQuestionFields.mockReset().mockReturnValue([])
   })
   afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks() })
+
+  it('renders incomplete Session detail without starting reviewed Fill polling', () => {
+    installSession([], undefined, false, { applicationTasks: undefined, approvals: undefined })
+    expect(() => renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)).not.toThrow()
+    const delivery = mocks.useApi.mock.calls.find(([url]) => typeof url === 'string' && url.includes('projection=reviewed-fill-delivery'))
+    expect(delivery?.[1]).toMatchObject({ enabled: false })
+  })
 
   it('polls while any retryable TaskGraph fill checkpoint is not ready', () => {
     expect(needsApplicationFillRetryPolling([task()], [], false)).toBe(true)
@@ -75,9 +86,10 @@ describe('SessionFocusPanel application fill retry', () => {
       current: { sessionId: null, phase: 'idle' },
     }
     vi.spyOn(React, 'useRef').mockReturnValue(previous)
-    const refreshA = vi.fn(), refreshB = vi.fn()
+    const refreshA = vi.fn(), refreshB = vi.fn(), reviewedA = vi.fn(), reviewedB = vi.fn()
     mocks.useApi.mockImplementation((url: string) => ({
-      data: null, loading: false, error: null, refetch: url.endsWith('/session_a') ? refreshA : refreshB,
+      data: null, loading: false, error: null, refetch: url.includes('projection=reviewed-fill-delivery')
+        ? url.endsWith('sessionId=session_a') ? reviewedA : reviewedB : url.endsWith('/session_a') ? refreshA : refreshB,
     }))
     renderToStaticMarkup(<><SessionFocusPanel sessionId="session_a" /><SessionFocusPanel sessionId="session_b" /></>)
     const cleanups = pendingEffects.splice(0).map(effect => effect())
@@ -101,6 +113,8 @@ describe('SessionFocusPanel application fill retry', () => {
       signal('session_a', 'connected')
       expect(refreshA).toHaveBeenCalledOnce()
       expect(refreshB).not.toHaveBeenCalled()
+      expect(reviewedA).not.toHaveBeenCalled()
+      expect(reviewedB).not.toHaveBeenCalled()
 
       signal('session_a', 'reconnecting')
       signal(null, 'idle')
@@ -109,6 +123,143 @@ describe('SessionFocusPanel application fill retry', () => {
       expect(refreshA).toHaveBeenCalledOnce()
       expect(refreshB).not.toHaveBeenCalled()
     } finally { cleanups.forEach(cleanup => { if (cleanup) cleanup() }) }
+  })
+
+  it('shows the scoped approved delivery as waiting without adding an action', () => {
+    installSession([task('waiting_for_user', 'materials_ready')], undefined, false, { approvals: [reviewApproval] }, [{ id: 'application_1', reviewedFillDelivery: 'pending' }])
+    const html = renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+    expect(html).toContain('Approved. Waiting to start form fill.')
+    expect(html).not.toContain('Retry form fill')
+    expect(mocks.useApi).toHaveBeenCalledWith('/api/agent/application-tasks?projection=reviewed-fill-delivery&sessionId=session_1', { cache: false, latestOnly: true, enabled: true })
+  })
+
+  it('shows a fixed unavailable message for the exact reviewed task without adding an action', () => {
+    installSession([task('waiting_for_user', 'materials_ready')], undefined, false, { approvals: [reviewApproval] }, [{ id: 'application_1', reviewedFillDelivery: 'unavailable' }])
+    const html = renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+    expect(html).toContain('Reviewed form fill is unavailable.')
+    expect(html).not.toContain('Approved. Waiting to start form fill.')
+    expect(html).not.toContain('Retry form fill')
+  })
+
+  it.each([
+    { ...reviewApproval, status: 'pending' },
+    { ...reviewApproval, status: 'rejected' },
+    { ...reviewApproval, type: 'submit_application' },
+    { ...reviewApproval, id: 'reviewed-application-review:' },
+    { ...reviewApproval, id: 'reviewed-application-review:bad turn' },
+    { ...reviewApproval, id: 'other-approval' },
+  ])('does not read delivery for an unapproved or malformed review hint', approval => {
+    installSession([task('waiting_for_user', 'materials_ready')], undefined, false, { approvals: [approval] }, [{ id: 'application_1', reviewedFillDelivery: 'pending' }])
+    const html = renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+    expect(html).not.toContain('Approved. Waiting to start form fill.')
+    expect(mocks.useApi).toHaveBeenCalledWith(expect.stringContaining('projection=reviewed-fill-delivery'), { cache: false, latestOnly: true, enabled: false })
+  })
+
+  it('never refetches delivery while disabled, even after a session change event', () => {
+    vi.useFakeTimers()
+    const events = new EventTarget()
+    vi.stubGlobal('window', events)
+    const effects: React.EffectCallback[] = []
+    vi.spyOn(React, 'useEffect').mockImplementation(effect => { effects.push(effect) })
+    installSession([task('waiting_for_user', 'materials_ready')], undefined, false, { approvals: [{ ...reviewApproval, status: 'pending' }] })
+    const original = mocks.useApi.getMockImplementation()!
+    const deliveryRefresh = vi.fn()
+    mocks.useApi.mockImplementation((url: string, ...args: unknown[]) => ({ ...original(url, ...args),
+      refetch: url.includes('projection=reviewed-fill-delivery') ? deliveryRefresh : vi.fn() }))
+    renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+    const cleanup = effects.splice(0).map(effect => effect())
+    events.dispatchEvent(new Event('applymate:sessions-changed'))
+    vi.advanceTimersByTime(20_000)
+    expect(deliveryRefresh).not.toHaveBeenCalled()
+    cleanup.forEach(stop => { if (stop) stop() })
+  })
+
+  it('starts on an approved hint, then stops refetching when it is removed', () => {
+    vi.useFakeTimers()
+    const events = new EventTarget()
+    vi.stubGlobal('window', events)
+    const effects: React.EffectCallback[] = []
+    vi.spyOn(React, 'useEffect').mockImplementation(effect => { effects.push(effect) })
+    const deliveryRefresh = vi.fn()
+    const mount = (approvals: AgentSessionDetail['approvals']) => {
+      installSession([task('waiting_for_user', 'materials_ready')], undefined, false, { approvals })
+      const original = mocks.useApi.getMockImplementation()!
+      mocks.useApi.mockImplementation((url: string, ...args: unknown[]) => ({ ...original(url, ...args),
+        refetch: url.includes('projection=reviewed-fill-delivery') ? deliveryRefresh : vi.fn() }))
+      renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+      return effects.splice(0).map(effect => effect())
+    }
+    const stop = (callbacks: Array<void | (() => void)>) => callbacks.forEach(callback => { if (callback) callback() })
+    let cleanup = mount([])
+    events.dispatchEvent(new Event('applymate:sessions-changed'))
+    vi.advanceTimersByTime(10_000)
+    expect(deliveryRefresh).not.toHaveBeenCalled()
+    stop(cleanup)
+    cleanup = mount([reviewApproval])
+    events.dispatchEvent(new Event('applymate:sessions-changed'))
+    vi.advanceTimersByTime(10_000)
+    expect(deliveryRefresh).toHaveBeenCalledTimes(2)
+    stop(cleanup)
+    cleanup = mount([{ ...reviewApproval, status: 'rejected' }])
+    events.dispatchEvent(new Event('applymate:sessions-changed'))
+    vi.advanceTimersByTime(10_000)
+    expect(deliveryRefresh).toHaveBeenCalledTimes(2)
+    stop(cleanup)
+  })
+
+  it('does not request the delivery proof when no task is waiting for reviewed materials', () => {
+    installSession([task('filling', 'taskgraph_fill_queued')])
+    renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+    expect(mocks.useApi).toHaveBeenCalledWith('/api/agent/application-tasks?projection=reviewed-fill-delivery&sessionId=session_1', { cache: false, latestOnly: true, enabled: false })
+  })
+
+  it.each([
+    ['no status', 'waiting_for_user', 'materials_ready', []],
+    ['other task', 'waiting_for_user', 'materials_ready', [{ id: 'other', reviewedFillDelivery: 'pending' }]],
+    ['unknown value', 'waiting_for_user', 'materials_ready', [{ id: 'application_1', reviewedFillDelivery: 'other' }]],
+    ['duplicate identity', 'waiting_for_user', 'materials_ready', [{ id: 'application_1', reviewedFillDelivery: 'pending' }, { id: 'application_1', reviewedFillDelivery: 'unavailable' }]],
+    ['unavailable for another task', 'waiting_for_user', 'materials_ready', [{ id: 'other', reviewedFillDelivery: 'unavailable' }]],
+    ['unavailable after start', 'filling', 'taskgraph_fill_queued', [{ id: 'application_1', reviewedFillDelivery: 'unavailable' }]],
+    ['started', 'filling', 'taskgraph_fill_queued', [{ id: 'application_1', reviewedFillDelivery: 'pending' }]],
+    ['different checkpoint', 'waiting_for_user', 'form_answer_required', [{ id: 'application_1', reviewedFillDelivery: 'pending' }]],
+    ['cancelled', 'cancelled', 'cancelled_by_user', [{ id: 'application_1', reviewedFillDelivery: 'pending' }]],
+  ] as const)('does not show a stale or unrelated reviewed delivery: %s', (_label, status, checkpoint, rows) => {
+    installSession([task(status, checkpoint)], undefined, false, { approvals: [reviewApproval] }, [...rows])
+    const html = renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+    expect(html).not.toContain('Approved. Waiting to start form fill.')
+    expect(html).not.toContain('Reviewed form fill is unavailable.')
+  })
+
+  it.each([
+    { label: 'before proof', rows: [] },
+    { label: 'after proof', rows: [{ id: 'application_1', reviewedFillDelivery: 'pending' }] },
+    { label: 'when unavailable', rows: [{ id: 'application_1', reviewedFillDelivery: 'unavailable' }] },
+  ])('polls a materials-ready task $label and stops on cleanup', ({ rows: reviewedTasks }) => {
+    vi.useFakeTimers()
+    vi.stubGlobal('window', new EventTarget())
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    const effects: React.EffectCallback[] = []
+    vi.spyOn(React, 'useEffect').mockImplementation(effect => { effects.push(effect) })
+    installSession([task('waiting_for_user', 'materials_ready')], undefined, false, { approvals: [reviewApproval] }, reviewedTasks)
+    const original = mocks.useApi.getMockImplementation()!
+    const sessionRefresh = vi.fn(), deliveryRefresh = vi.fn()
+    mocks.useApi.mockImplementation((url: string, ...args: unknown[]) => ({ ...original(url, ...args),
+      refetch: url.includes('projection=reviewed-fill-delivery') ? deliveryRefresh : sessionRefresh }))
+    renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+    const cleanup = effects.splice(0).map(effect => effect())
+    vi.advanceTimersByTime(20_000)
+    expect(sessionRefresh).toHaveBeenCalledTimes(2)
+    expect(deliveryRefresh).toHaveBeenCalledTimes(2)
+    cleanup.forEach(stop => { if (stop) stop() })
+    installSession([task('waiting_for_user', 'materials_ready')], undefined, false, { id: 'session_2' })
+    renderToStaticMarkup(<SessionFocusPanel sessionId="session_2" />)
+    const newCleanup = effects.splice(0).map(effect => effect())
+    vi.advanceTimersByTime(20_000)
+    expect(sessionRefresh).toHaveBeenCalledTimes(2)
+    expect(deliveryRefresh).toHaveBeenCalledTimes(2)
+    expect(fetchMock).not.toHaveBeenCalled()
+    newCleanup.forEach(stop => { if (stop) stop() })
   })
 
   it.each([

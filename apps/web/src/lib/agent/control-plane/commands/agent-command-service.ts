@@ -10,13 +10,8 @@ import { acceptRetriedInput } from "./retry-lineage"
 import { requirePersistedRootBudgetSnapshot } from "../root-output-token-budget"
 import { assertSteeringCapacity } from "./steering-capacity"
 import {
-  acceptInputFacts,
-  assertExpectedTurn,
-  createRootTurn,
-  findActiveTurn,
-  findExistingCommand,
-  lockOpenSession,
-  fallbackDisposition,
+  acceptInputFacts, assertExpectedTurn, createRootTurn, findActiveTurn,
+  findExistingCommand, lockOpenSession, fallbackDisposition,
   type CommandTransaction,
 } from "./transaction"
 import { lockOwnedSessionForObjectiveReplacement } from "./session-control"
@@ -171,7 +166,8 @@ export class AgentCommandService {
       }
 
       if (!active) {
-        const turn = await createRootTurn(tx, command, command.content, undefined, command.selectedJobPreparation)
+        const turn = await createRootTurn(tx, command, command.content, undefined, command.selectedJobPreparation,
+          undefined, undefined, undefined, { pinValidatedSingleJob: true })
         return acceptInputFacts(tx, command, command.content, turn, command.delivery, "started", true)
           .then((facts) => ({ ...facts, disposition: "started" as const }))
       }

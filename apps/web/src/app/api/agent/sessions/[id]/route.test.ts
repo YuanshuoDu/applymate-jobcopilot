@@ -191,6 +191,11 @@ describe("agent session detail API", () => {
         },
       },
     })
+    expect(mocks.applicationTaskFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { userId: "user_1", sessionId: "session_1" },
+      orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
+      take: 20,
+    }))
   })
 
   it("replays historical sessions when optional control-plane tables are not migrated yet", async () => {

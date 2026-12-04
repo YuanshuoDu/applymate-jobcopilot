@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Prisma } from '@prisma/client'
 
-const mocks = vi.hoisted(() => ({ transaction: vi.fn(), query: vi.fn() }))
+const mocks = vi.hoisted(() => ({ transaction: vi.fn(), query: vi.fn(), sourceFence: vi.fn(), order: [] as string[] }))
 vi.mock('@/lib/db', () => ({ db: { $transaction: mocks.transaction } }))
+vi.mock('@/lib/agent/source-material-fence', () => ({ acquireSourceMaterialFence: mocks.sourceFence }))
 import { AuditMaterialBusyError, lockApplicationAuditMaterials, withApplicationAuditLock } from './application-audit-transaction'
 
 const scope = { userId: 'user_1', jobId: 'job_1' }
@@ -9,6 +11,8 @@ const scope = { userId: 'user_1', jobId: 'job_1' }
 describe('application audit transaction', () => {
   beforeEach(() => {
     vi.resetAllMocks()
+    mocks.order.length = 0
+    mocks.sourceFence.mockImplementation(async () => { mocks.order.push('source-fence') })
     mocks.transaction.mockImplementation((callback: (tx: unknown) => unknown) => callback({ $queryRaw: mocks.query }))
   })
 
@@ -19,6 +23,23 @@ describe('application audit transaction', () => {
     expect(mocks.query.mock.calls[0][0].strings.join('?')).toContain('FOR UPDATE')
     expect(mocks.query.mock.calls[0][0].values).toEqual(['job_1', 'user_1'])
     expect(decision).toHaveBeenCalledTimes(1)
+    expect(mocks.sourceFence).not.toHaveBeenCalled()
+  })
+
+  it('takes the owner source fence before the Job and later Resume row locks when opted in', async () => {
+    mocks.sourceFence.mockImplementation(async () => { mocks.order.push('source-fence') })
+    mocks.query.mockImplementation(async () => {
+      const resume = mocks.order.includes('job-row')
+      mocks.order.push(resume ? 'resume-row' : 'job-row')
+      return [{ id: resume ? 'resume_1' : 'job_1' }]
+    })
+    const decision = vi.fn(async (tx: Prisma.TransactionClient) => {
+      expect(await lockApplicationAuditMaterials(tx, scope, 'resume_1', null)).toBe(true)
+      return 'locked'
+    })
+    await expect(withApplicationAuditLock(scope, decision, { sourceMaterialFence: true })).resolves.toBe('locked')
+    expect(mocks.sourceFence).toHaveBeenCalledWith(expect.objectContaining({ $queryRaw: mocks.query }), ['user_1'])
+    expect(mocks.order).toEqual(['source-fence', 'job-row', 'resume-row'])
   })
 
   it('does not run a decision for an absent or foreign job', async () => {
