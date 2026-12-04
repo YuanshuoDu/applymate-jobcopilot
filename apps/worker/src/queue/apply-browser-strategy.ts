@@ -11,37 +11,55 @@ import { runPersonioFlow } from "../flows/personio-flow.js";
 import { runSmartRecruitersFlow } from "../flows/smartrecruiters-flow.js";
 import type { SubmissionRequestIntent } from "../flows/submission-intent.js";
 import { createPgApplicationSubmitTool, type ApplicationSubmitOutput } from "../runtime/tools/application-submit-tool.js";
-import { createBrowserApplicationSubmitProvider } from "../runtime/tools/browser-submit-provider.js";
+import { createBrowserApplicationSubmitProvider, createReviewedBrowserApplicationSubmitProvider } from "../runtime/tools/browser-submit-provider.js";
 import { linkAbortSignals } from "../runtime/interrupt/bridge.js";
 import { shouldUsePattern } from "../patterns/confidence.js";
 import { replayPattern } from "../patterns/replay.js";
 import type { Page } from "playwright-core";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { APPLY_TIMEOUT_MS } from "./apply-job-finalization.js";
+import type { ReviewedGreenhouseSubmitFormIntent } from "./reviewed-greenhouse-submit-request.js";
+
+type ReviewedBrowserFlow = (
+  reviewedCoverLetter: string,
+  beforeSubmit: (intent?: SubmissionRequestIntent) => Promise<boolean>,
+) => Promise<HarnessResult>;
+type ReviewedGreenhouseFlow = Readonly<{
+  content: string;
+  onBeforeSubmit: (intent: ReviewedGreenhouseSubmitFormIntent) => Promise<boolean>;
+}>;
 
 export async function runApplySubmitStrategy(
   context: ApplyJobRunContext,
   page: Page,
   runBrowserFlow: (typedSubmitGuard?: (intent?: SubmissionRequestIntent) => Promise<boolean>) => Promise<HarnessResult>,
+  runReviewedBrowserFlow?: ReviewedBrowserFlow,
 ): Promise<HarnessResult> {
   const { payload, submissionIdentity } = context;
   const { userId, jobId, receiptId, constraintHash, applicationTaskId } = payload;
   const approvedTurnScope = context.state.approvedTurnScope;
   if (payload.operation !== "submit" || !submissionIdentity) return runBrowserFlow();
   if (!approvedTurnScope) throw new Error("Approved application submission is missing its durable Turn scope.");
+  const observeRoute = async (result: HarnessResult): Promise<HarnessResult> => {
+    const activeRouteWork = context.state.submissionRouteState.work;
+    if (activeRouteWork) await activeRouteWork;
+    return context.state.submissionAcknowledgementUncertain
+      ? { ...result, status: "manual", error: UNCONFIRMED_SUBMISSION_MESSAGE }
+      : result;
+  };
   const submit = createBrowserApplicationSubmitProvider({
-    run: async (beforeSubmit) => {
-      const result = await runBrowserFlow(beforeSubmit);
-      const activeRouteWork = context.state.submissionRouteState.work;
-      if (activeRouteWork) await activeRouteWork;
-      return context.state.submissionAcknowledgementUncertain
-        ? { ...result, status: "manual", error: UNCONFIRMED_SUBMISSION_MESSAGE }
-        : result;
-    },
+    run: async beforeSubmit => observeRoute(await runBrowserFlow(beforeSubmit)),
     confirmationId: "application:" + applicationTaskId,
     postSubmitUrl: () => page.url(),
   });
-  const tool = createPgApplicationSubmitTool({ pool: getPool(), submit, identity: submissionIdentity });
+  const submitReviewed = context.state.flow === "greenhouse" && context.payload.dryRun !== true && runReviewedBrowserFlow
+    ? createReviewedBrowserApplicationSubmitProvider({
+        run: async (letter, beforeSubmit) => observeRoute(await runReviewedBrowserFlow(letter, beforeSubmit)),
+        confirmationId: "application:" + applicationTaskId,
+        postSubmitUrl: () => page.url(),
+      })
+    : undefined;
+  const tool = createPgApplicationSubmitTool({ pool: getPool(), submit, ...(submitReviewed ? { submitReviewed } : {}), identity: submissionIdentity });
   const linkedSignal = linkAbortSignals([AbortSignal.timeout(APPLY_TIMEOUT_MS), context.state.stopController.signal]);
   let toolResult: ApplicationSubmitOutput;
   try {
@@ -87,6 +105,7 @@ export async function runApplyBrowserStrategy(
   applyTask: ApplyTask,
   challengeAllowsAction: () => Promise<boolean>,
   typedSubmitGuard?: (intent?: SubmissionRequestIntent) => Promise<boolean>,
+  reviewed?: ReviewedGreenhouseFlow,
 ): Promise<HarnessResult> {
   const { userId, dryRun } = context.payload;
   const taskContext = context.taskContext!;
@@ -121,7 +140,15 @@ export async function runApplyBrowserStrategy(
     // The challenge branch already decided the outcome.
   } else if (flow === "greenhouse") {
     console.log("[apply-worker] Using Greenhouse pre-programmed flow");
-    result = await runGreenhouseFlow(page, browserTask);
+    result = await runGreenhouseFlow(page, browserTask, reviewed ? {
+      content: reviewed.content,
+      signal: context.state.stopController.signal,
+      onFilled: () => undefined,
+      onBeforeSubmit: async intent => {
+        if (!isGreenhouseRequestTarget(intent.destination) || !typedSubmitGuard || !await typedSubmitGuard(intent.destination)) return false;
+        return reviewed.onBeforeSubmit(intent);
+      },
+    } : undefined);
   } else if (flow === "lever") {
     console.log("[apply-worker] Using Lever pre-programmed flow");
     result = await runLeverFlow(page, browserTask);
@@ -209,4 +236,9 @@ function writeFormPattern(userId: string, applyUrl: string, result: HarnessResul
     urlPattern,
     fieldMapping: result.fieldMappings,
   }).catch((error: Error) => console.warn("[apply-worker] Pattern write failed:", error.message));
+}
+
+function isGreenhouseRequestTarget(intent: SubmissionRequestIntent): boolean {
+  try { const target = new URL(intent.url); return target.protocol === "https:" && /(^|\.)greenhouse\.io$/i.test(target.hostname); }
+  catch { return false; }
 }
