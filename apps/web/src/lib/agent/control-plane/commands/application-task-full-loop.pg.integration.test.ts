@@ -2617,14 +2617,68 @@ type ActiveStepOriginExpected = ActiveStepOriginScope & Readonly<{
   rootAttemptCount: number; rootLeaseExpiresAt: Date; stepOrdinal: number; stepAttempt: number; inputThroughSequence: bigint
 }>
 const ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING = "active_reviewed_fill_accounting_pending"
+const ACTIVE_PENDING_ACCOUNTING_TOPIC = "agent.reviewed-fill.interrupted-accounting-pending.v1"
+const ACTIVE_PENDING_ACCOUNTING_SCHEMA = "agent-harness.v2.active-reviewed-fill-interrupted-accounting-pending.v1"
+const ACTIVE_PENDING_ACCOUNTING_KEYS = ["schemaVersion", "userId", "sessionId", "turnId", "rootTaskId", "sourceTurnId",
+  "applicationTaskId", "jobId", "workerTaskId", "approvalId", "constraintHash", "reservationId", "artifactHash", "executionId",
+  "submitOutboxId", "startEventId", "settledEventId", "terminalEventId", "settledProofHash", "reclaimOutboxId", "reclaimIdempotencyKey",
+  "dispatchId", "dispatchKey", "dispatchGeneration", "claimOwnerId", "claimLeaseVersion", "claimLeaseStartedAt", "claimLeaseExpiresAt",
+  "stepOriginOutboxId", "stepOriginIdempotencyKey", "stepId", "stepOrdinal", "stepAttempt", "inputThroughSequence",
+  "originTurnLeaseVersion", "originTurnLeaseStartedAt", "originTurnLeaseExpiresAt", "originTurnRevision", "originRootAttemptCount",
+  "originRootLeaseOwnerId", "originRootLeaseExpiresAt", "originRecordedAt", "accountingStatus", "errorCode", "recordedAt"].sort()
 
-function matchesActiveInterruptedEvent(value: unknown, turnId: string, rootTaskId: string, sequence: bigint | null): boolean {
+function matchesActivePendingAccountingCoordinates(value: unknown, expected: Readonly<{
+  sessionId: string; turnId: string; generation: number; payload: Record<string, unknown>; reclaimedAt: number; terminalAt: number
+}>): boolean {
+  const row = jsonRecord(value), payload = jsonRecord(row?.payload)
+  if (!row || !payload || Object.keys(payload).sort().join("\0") !== ACTIVE_PENDING_ACCOUNTING_KEYS.join("\0")
+    || !Object.entries(expected.payload).every(([key, item]) => Object.hasOwn(payload, key) && isDeepStrictEqual(payload[key], item))
+    || payload.schemaVersion !== ACTIVE_PENDING_ACCOUNTING_SCHEMA
+    || payload.sessionId !== expected.sessionId || payload.turnId !== expected.turnId || payload.dispatchGeneration !== expected.generation
+    || payload.accountingStatus !== "pending" || payload.errorCode !== ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING
+    || typeof payload.settledProofHash !== "string" || !/^[a-f0-9]{64}$/.test(payload.settledProofHash)) return false
+  const key = `active-reviewed-fill-interrupted-accounting-pending:v1:${expected.turnId}:${expected.generation}`
+  if (row.id !== `agent-active-reviewed-fill-interrupted-accounting-pending-${createHash("sha256").update(key).digest("hex")}`
+    || row.topic !== ACTIVE_PENDING_ACCOUNTING_TOPIC || row.aggregateId !== expected.sessionId || row.idempotencyKey !== key
+    || row.publishedAt !== null || row.attemptCount !== 0 || row.lastError !== null) return false
+  const times = [payload.claimLeaseStartedAt, payload.claimLeaseExpiresAt, payload.recordedAt]
+  if (!times.every(value => typeof value === "string" && Number.isFinite(Date.parse(value))
+    && new Date(value).toISOString() === value)) return false
+  const [started, expires, recorded] = times.map(value => Date.parse(value as string))
+  return Number.isFinite(expected.reclaimedAt) && Number.isFinite(expected.terminalAt)
+    && started! >= expected.reclaimedAt && started! <= recorded! && recorded! < expires!
+    && started! <= expected.terminalAt && expected.terminalAt < expires!
+}
+
+function matchesActivePendingAccountingReceipt(value: unknown, expected: Readonly<{
+  sessionId: string; turnId: string; generation: number; payload: Record<string, unknown>; reclaimedAt: number; terminalAt: number
+}>): boolean {
+  return Object.keys(expected.payload).sort().join("\0") === ACTIVE_PENDING_ACCOUNTING_KEYS.join("\0")
+    && matchesActivePendingAccountingCoordinates(value, expected)
+    && isDeepStrictEqual(jsonRecord(value)?.payload, expected.payload)
+}
+
+function matchesActiveInterruptedEvent(value: unknown, turnId: string, rootTaskId: string, sequence: bigint | null,
+  stepEventId: string): boolean {
   const event = jsonRecord(value)
   return !!event && event.type === "turn.interrupted" && event.actor === "orchestrator"
     && event.turnId === turnId && event.taskId === rootTaskId && event.itemId === null
-    && event.correlationId === turnId && event.idempotencyKey === `turn:${turnId}:event:turn-interrupted`
+    && event.correlationId === turnId && event.causationId === stepEventId && event.idempotencyKey === `turn:${turnId}:event:turn-interrupted`
     && typeof event.sequence === "bigint" && event.sequence === sequence
     && isDeepStrictEqual(event.payload, { turnId, taskId: rootTaskId, errorCode: ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING })
+}
+
+function matchesActiveInterruptedStepEvent(value: unknown, input: Readonly<{
+  sessionId: string; turnId: string; rootTaskId: string; stepId: string; modelStartId: string; modelStartSequence: bigint; terminalSequence: bigint
+}>): boolean {
+  const event = jsonRecord(value)
+  return !!event && typeof event.id === "string" && event.id.length > 0 && event.type === "step.completed"
+    && event.actor === "orchestrator" && event.sessionId === input.sessionId && event.turnId === input.turnId
+    && event.taskId === input.rootTaskId && event.itemId === null && event.correlationId === input.stepId
+    && event.causationId === input.modelStartId && event.idempotencyKey === `turn:${input.turnId}:event:step-interrupted:${input.stepId}`
+    && typeof event.sequence === "bigint" && event.sequence > input.modelStartSequence && event.sequence < input.terminalSequence
+    && isDeepStrictEqual(event.payload, { stepId: input.stepId, status: "interrupted",
+      errorCode: ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING, taskId: input.rootTaskId })
 }
 
 function matchesActiveStepOrigin(record: ActiveStepOriginRecord | null, expected: ActiveStepOriginExpected): boolean {
@@ -2667,15 +2721,53 @@ async function readActiveStepOrigin(scope: ActiveStepOriginScope): Promise<Activ
 }
 
 describe("active reviewed Fill Step origin readback", () => {
+  it("accepts only the exact pending receipt and fenced claim time window", () => {
+    const turnId = "turn", sessionId = "session", generation = 3
+    const key = `active-reviewed-fill-interrupted-accounting-pending:v1:${turnId}:${generation}`
+    const payload: Record<string, unknown> = Object.fromEntries(ACTIVE_PENDING_ACCOUNTING_KEYS.map(field => [field, "fixture"]))
+    Object.assign(payload, { schemaVersion: ACTIVE_PENDING_ACCOUNTING_SCHEMA, sessionId, turnId, dispatchGeneration: generation,
+      settledProofHash: "a".repeat(64), accountingStatus: "pending", errorCode: ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING,
+      claimLeaseStartedAt: "2026-01-01T10:00:00.000Z", claimLeaseExpiresAt: "2026-01-01T10:01:00.000Z",
+      recordedAt: "2026-01-01T10:00:02.000Z" })
+    const row = { id: `agent-active-reviewed-fill-interrupted-accounting-pending-${createHash("sha256").update(key).digest("hex")}`,
+      topic: ACTIVE_PENDING_ACCOUNTING_TOPIC, aggregateId: sessionId, idempotencyKey: key, payload,
+      publishedAt: null, attemptCount: 0, lastError: null }
+    const expected = { sessionId, turnId, generation, payload: { ...payload }, reclaimedAt: Date.parse("2026-01-01T09:59:59.000Z"),
+      terminalAt: Date.parse("2026-01-01T10:00:03.000Z") }
+    expect(matchesActivePendingAccountingReceipt(row, expected)).toBe(true)
+    const coordinates = { ...expected, payload: { sessionId, turnId, dispatchGeneration: generation } }
+    expect(matchesActivePendingAccountingCoordinates(row, coordinates)).toBe(true)
+    expect(matchesActivePendingAccountingCoordinates({ ...row, payload: { ...payload, dispatchGeneration: 4 } }, coordinates)).toBe(false)
+    expect(matchesActivePendingAccountingCoordinates({ ...row, payload: { ...payload, settledProofHash: "invalid" } }, coordinates)).toBe(false)
+    expect(matchesActivePendingAccountingReceipt({ ...row, aggregateId: "foreign" }, expected)).toBe(false)
+    expect(matchesActivePendingAccountingReceipt({ ...row, payload: { ...payload, settledProofHash: "b".repeat(64) } }, expected)).toBe(false)
+    expect(matchesActivePendingAccountingReceipt({ ...row, payload: { ...payload, extra: true } }, expected)).toBe(false)
+    expect(matchesActivePendingAccountingReceipt({ ...row, publishedAt: new Date() }, expected)).toBe(false)
+    expect(matchesActivePendingAccountingReceipt(row, { ...expected, reclaimedAt: Date.parse("2026-01-01T10:00:01.000Z") })).toBe(false)
+  })
   it("accepts only the standard accounting-pending interruption on the original Root", () => {
-    const event = { type: "turn.interrupted", actor: "orchestrator", turnId: "turn", taskId: "root", itemId: null,
+    const event = { type: "turn.interrupted", actor: "orchestrator", turnId: "turn", taskId: "root", itemId: null, causationId: "step-event",
       correlationId: "turn", idempotencyKey: "turn:turn:event:turn-interrupted", sequence: BigInt(12),
       payload: { turnId: "turn", taskId: "root", errorCode: ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING } }
-    expect(matchesActiveInterruptedEvent(event, "turn", "root", BigInt(12))).toBe(true)
-    expect(matchesActiveInterruptedEvent({ ...event, actor: "user" }, "turn", "root", BigInt(12))).toBe(false)
-    expect(matchesActiveInterruptedEvent({ ...event, taskId: "other" }, "turn", "root", BigInt(12))).toBe(false)
-    expect(matchesActiveInterruptedEvent({ ...event, payload: { ...event.payload, extra: true } }, "turn", "root", BigInt(12))).toBe(false)
-    expect(matchesActiveInterruptedEvent(event, "turn", "root", BigInt(13))).toBe(false)
+    expect(matchesActiveInterruptedEvent(event, "turn", "root", BigInt(12), "step-event")).toBe(true)
+    expect(matchesActiveInterruptedEvent({ ...event, actor: "user" }, "turn", "root", BigInt(12), "step-event")).toBe(false)
+    expect(matchesActiveInterruptedEvent({ ...event, taskId: "other" }, "turn", "root", BigInt(12), "step-event")).toBe(false)
+    expect(matchesActiveInterruptedEvent({ ...event, payload: { ...event.payload, extra: true } }, "turn", "root", BigInt(12), "step-event")).toBe(false)
+    expect(matchesActiveInterruptedEvent(event, "turn", "root", BigInt(13), "step-event")).toBe(false)
+    expect(matchesActiveInterruptedEvent(event, "turn", "root", BigInt(12), "other-event")).toBe(false)
+  })
+  it("binds the interrupted Step closure to its own model start and terminal event", () => {
+    const scope = { sessionId: "session", turnId: "turn", rootTaskId: "root", stepId: "step", modelStartId: "start",
+      modelStartSequence: BigInt(2), terminalSequence: BigInt(4) }
+    const event = { id: "closed", type: "step.completed", actor: "orchestrator", sessionId: scope.sessionId, turnId: scope.turnId,
+      taskId: scope.rootTaskId, itemId: null, correlationId: scope.stepId, causationId: scope.modelStartId,
+      idempotencyKey: `turn:${scope.turnId}:event:step-interrupted:${scope.stepId}`, sequence: BigInt(3),
+      payload: { stepId: scope.stepId, status: "interrupted", errorCode: ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING, taskId: scope.rootTaskId } }
+    expect(matchesActiveInterruptedStepEvent(event, scope)).toBe(true)
+    expect(matchesActiveInterruptedStepEvent({ ...event, causationId: "other" }, scope)).toBe(false)
+    expect(matchesActiveInterruptedStepEvent({ ...event, idempotencyKey: "other" }, scope)).toBe(false)
+    expect(matchesActiveInterruptedStepEvent({ ...event, sequence: BigInt(4) }, scope)).toBe(false)
+    expect(matchesActiveInterruptedStepEvent({ ...event, payload: { ...event.payload, extra: true } }, scope)).toBe(false)
   })
   it("uses the closed Worker reader and compares the live Step, lease generation and time window", async () => {
     const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root", stepId: "step" }
@@ -6897,7 +6989,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
 
       const submittedTerminalProof = await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
-      const [attempt, terminalTask, approvedReceipt, generationRows, startRows] = await Promise.all([
+      const [attempt, terminalTask, approvedReceipt, generationRows, startRows, settlementRows] = await Promise.all([
         testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
         testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } }),
         testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { status: true, consumedAt: true, resourceHash: true } }),
@@ -6906,6 +6998,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           select: { id: true, actor: true, body: true, data: true } }),
         testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
           type: "submission_execution_started", actor: "worker" }, take: 2,
+          select: { id: true, actor: true, body: true, data: true } }),
+        testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
+          type: "submission_execution_settled", actor: "worker" }, take: 2,
           select: { id: true, actor: true, body: true, data: true } }),
       ])
       const { resourceHash, ...decision } = approvedReceipt
@@ -6967,6 +7062,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         if (submittedTerminalProof.length !== 1 || jsonRecord(submittedTerminalProof[0]?.data)?.terminalState !== "completed") {
           throw new Error("reviewed_multipart_submit_terminal_not_completed")
         }
+        const settled = settlementRows[0]
+        if (settlementRows.length !== 1 || !settled || settled.actor !== "worker" || settled.body !== "Submit execution settled"
+          || !isDeepStrictEqual(settled.data, startEvent?.data)) throw new Error("reviewed_multipart_submit_settlement_unproven")
         const starts = await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
           type: "submission_execution_started", actor: "worker" }, select: { data: true } })
         expect(starts).toEqual([{ data: expect.objectContaining({ applicationTaskId, userId, jobId, sessionId,
@@ -7029,7 +7127,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         const modelStartKey = `turn:${fillTurnId}:event:model-started:${streamingStep.id}`
         const modelStarts = await testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId,
           type: "model.started", OR: [{ correlationId: streamingStep.id }, { idempotencyKey: modelStartKey }] }, take: 2,
-          select: { actor: true, taskId: true, itemId: true, correlationId: true, idempotencyKey: true, payload: true } })
+          select: { id: true, sequence: true, actor: true, taskId: true, itemId: true, correlationId: true, idempotencyKey: true, payload: true } })
         const modelStart = modelStarts[0]
         if (modelStarts.length !== 1 || !modelStart || modelStart.actor !== "orchestrator" || modelStart.taskId !== rootTaskId || modelStart.itemId !== null
           || modelStart.correlationId !== streamingStep.id || modelStart.idempotencyKey !== modelStartKey
@@ -7040,7 +7138,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           turnLeaseExpiresAt: cutTurn.leaseExpiresAt, rootAttemptCount: cutRoot.attemptCount, rootLeaseExpiresAt: cutRoot.leaseExpiresAt,
           stepOrdinal: streamingStep.ordinal, stepAttempt: streamingStep.attempt, inputThroughSequence: streamingStep.inputThroughSequence }
         const originalStepOrigin = await readActiveStepOrigin(originScope)
-        if (!matchesActiveStepOrigin(originalStepOrigin, expectedOrigin)) throw new Error("reviewed_multipart_active_step_origin_unproven")
+        if (!originalStepOrigin || !matchesActiveStepOrigin(originalStepOrigin, expectedOrigin)) throw new Error("reviewed_multipart_active_step_origin_unproven")
         activeRecoveryCut = true
         if (exited(resumedWorker) || !resumedWorker.kill("SIGKILL") || !await waitExit(resumedWorker, 10_000)
           || resumedWorker.signalCode !== "SIGKILL") throw new Error("reviewed_multipart_active_cut_unconfirmed")
@@ -7080,7 +7178,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           || recoveredTurn.leaseOwnerId !== null || recoveredTurn.leaseStartedAt !== null || recoveredTurn.leaseExpiresAt !== null
           || recoveredTurn.error !== ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING || recoveredTurn.finalResponse !== null
           || !recoveredTurn.completedAt) throw new Error("reviewed_multipart_recovered_turn_invalid")
-        const [reclaims, links, dispatchAfter, roots, finals, terminalEvents, interruptedSteps, lateModelEvents, userInterrupts] = await Promise.all([
+        const [reclaims, links, dispatchAfter, roots, finals, terminalEvents, interruptedSteps, stepEvents, lateModelEvents, userInterrupts, pendingRows] = await Promise.all([
           testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.reviewed-fill.active-reclaim.v1" }, take: 2 }),
           testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.reviewed-fill.active-dispatch-link.v1" }, take: 2 }),
           testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch",
@@ -7092,12 +7190,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           testDb.agentStep.findMany({ where: { id: streamingStep.id, sessionId, turnId: fillTurnId, taskId: rootTaskId }, take: 2,
             select: { id: true, ordinal: true, attempt: true, inputThroughSequence: true, status: true, errorCode: true,
               inputTokens: true, outputTokens: true, estimatedCostUsd: true, completedAt: true } }),
+          testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId, type: "step.completed", OR: [
+            { correlationId: streamingStep.id }, { idempotencyKey: `turn:${fillTurnId}:event:step-interrupted:${streamingStep.id}` },
+          ] }, take: 2 }),
           testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: { in: ["model.completed", "model.failed", "model.usage"] },
             OR: [{ correlationId: streamingStep.id }, { idempotencyKey: { in: [
               `turn:${fillTurnId}:event:model-completed:${streamingStep.id}`, `turn:${fillTurnId}:event:model-failed:${streamingStep.id}`,
               `turn:${fillTurnId}:event:model-usage:${streamingStep.id}`,
             ] } }] } }),
           testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.interrupt.requested" } }),
+          testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: ACTIVE_PENDING_ACCOUNTING_TOPIC }, take: 2 }),
         ])
         const reclaimRow = reclaims[0], linkRow = links[0], dispatchAfterRow = dispatchAfter[0]
         const reclaim = jsonRecord(reclaimRow?.payload), link = jsonRecord(linkRow?.payload)
@@ -7149,12 +7251,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           && isDeepStrictEqual(dispatchAfterRow.payload, { sessionId, turnId: fillTurnId, ownerId: recoveredOwner })
           && recoveredTurn.leaseVersion === Number(reclaim.queuedLeaseVersion) + 1
         expect(Boolean(linkExact), "one exact reclaim, linked dispatch generation and terminal ACK").toBe(true)
-        const root = roots[0], terminal = terminalEvents[0], interruptedStep = interruptedSteps[0]
+        const root = roots[0], terminal = terminalEvents[0], interruptedStep = interruptedSteps[0], stepEvent = stepEvents[0]
         expect(roots.length === 1 && root?.id === rootTaskId && root.rootTaskId === rootTaskId && root.status === "interrupted"
           && root.attemptCount === cutRoot.attemptCount && root.leaseOwner === null && root.leaseExpiresAt === null
           && root.completedAt instanceof Date && root.interruptRequestedAt === null && root.failureReason === ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING
           && isDeepStrictEqual(root.result, { status: "interrupted", accountingStatus: "pending" }) && finals.length === 0
-          && terminalEvents.length === 1 && matchesActiveInterruptedEvent(terminal, fillTurnId, rootTaskId, recoveredTurn.terminalEventSequence)
+          && terminalEvents.length === 1 && stepEvents.length === 1 && typeof stepEvent?.id === "string"
+          && recoveredTurn.terminalEventSequence !== null
+          && matchesActiveInterruptedStepEvent(stepEvent, { sessionId, turnId: fillTurnId, rootTaskId, stepId: streamingStep.id,
+            modelStartId: modelStart.id, modelStartSequence: modelStart.sequence, terminalSequence: recoveredTurn.terminalEventSequence })
+          && matchesActiveInterruptedEvent(terminal, fillTurnId, rootTaskId, recoveredTurn.terminalEventSequence, stepEvent.id)
           && interruptedSteps.length === 1 && interruptedStep?.status === "interrupted"
           && interruptedStep.errorCode === ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING && interruptedStep.completedAt instanceof Date
           && interruptedStep.id === streamingStep.id && interruptedStep.ordinal === streamingStep.ordinal
@@ -7163,6 +7269,29 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           && interruptedStep.estimatedCostUsd.toString() === streamingStep.estimatedCostUsd.toString()
           && lateModelEvents === 0 && userInterrupts === 0,
         "original Root and Step interrupted with model accounting pending").toBe(true)
+        if (typeof dispatchGeneration !== "number" || !Number.isSafeInteger(dispatchGeneration) || !reclaimRow || !dispatchAfterRow
+          || !terminal || !(terminal.createdAt instanceof Date) || pendingRows.length !== 1) {
+          throw new Error("reviewed_multipart_active_accounting_coordinates_unproven")
+        }
+        const origin = originalStepOrigin.origin
+        const pendingCoordinates = { schemaVersion: ACTIVE_PENDING_ACCOUNTING_SCHEMA, userId, sessionId, turnId: fillTurnId, rootTaskId,
+          sourceTurnId: generation?.sourceTurnId, applicationTaskId, jobId, workerTaskId, approvalId, constraintHash,
+          reservationId: generation?.reservationId, artifactHash: resourceHash, executionId: generation?.executionId,
+          submitOutboxId: dispatch.id, startEventId: startEvent?.id, settledEventId: settlementRows[0]?.id,
+          terminalEventId: submittedTerminalProof[0]?.id, reclaimOutboxId: reclaimRow.id, reclaimIdempotencyKey: reclaimRow.idempotencyKey,
+          dispatchId: dispatchAfterRow.id, dispatchKey: dispatchAfterRow.idempotencyKey, dispatchGeneration,
+          claimOwnerId: recoveredOwner, claimLeaseVersion: recoveredTurn.leaseVersion,
+          stepOriginOutboxId: originalStepOrigin.outboxId, stepOriginIdempotencyKey: originalStepOrigin.idempotencyKey,
+          stepId: streamingStep.id, stepOrdinal: streamingStep.ordinal, stepAttempt: streamingStep.attempt,
+          inputThroughSequence: streamingStep.inputThroughSequence.toString(), originTurnLeaseVersion: origin.turnLeaseVersion,
+          originTurnLeaseStartedAt: origin.turnLeaseStartedAt, originTurnLeaseExpiresAt: origin.turnLeaseExpiresAt,
+          originTurnRevision: origin.turnRevision, originRootAttemptCount: origin.rootAttemptCount,
+          originRootLeaseOwnerId: origin.rootLeaseOwnerId, originRootLeaseExpiresAt: origin.rootLeaseExpiresAt,
+          originRecordedAt: origin.recordedAt, accountingStatus: "pending", errorCode: ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING }
+        if (!matchesActivePendingAccountingCoordinates(pendingRows[0], { sessionId, turnId: fillTurnId, generation: dispatchGeneration,
+          payload: pendingCoordinates, reclaimedAt, terminalAt: terminal.createdAt.getTime() })) {
+          throw new Error("reviewed_multipart_active_accounting_coordinates_unproven")
+        }
         verifyNoRecoveryEffects = async () => {
           expect(await effectCounts()).toEqual(beforeEffects)
           const after = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
