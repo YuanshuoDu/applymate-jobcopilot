@@ -29109,8 +29109,19 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       turnQueueName = TURN_QUEUE_NAME
       childQueueName = SUBAGENT_QUEUE_NAME
 
-      const readDurableState = async () => {
-        const ownerRows = await pool!.query<{
+      const projectionQueryTimeoutMs = 500
+      const projectionQueueTimeoutMs = 500
+      const projectionCloseTimeoutMs = 250
+      const projectionTotalTimeoutMs = 4_000
+      const readStateQuery = <Row extends QueryResultRow>(text: string, values: unknown[], queryTimeoutMs?: number) => {
+        if (queryTimeoutMs === undefined) return pool!.query<Row>(text, values)
+        const config: QueryConfig<unknown[]> & { query_timeout: number } = {
+          text, values, query_timeout: queryTimeoutMs,
+        }
+        return pool!.query<Row>(config)
+      }
+      const readDurableState = async (queryTimeoutMs?: number) => {
+        const ownerRows = await readStateQuery<{
           executionMode: string | null; turnStatus: string; turnInput: unknown; turnBudgetSnapshot: unknown; turnRootTaskId: string | null;
           turnLeaseOwnerId: string | null; turnLeaseExpiresAt: Date | null; turnLeaseVersion: number;
           sessionStatus: string; rootRootTaskId: string; rootParentTaskId: string | null; rootRole: string; rootTaskType: string;
@@ -29127,12 +29138,12 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
            JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
              AND root."turnId" = turn."id" AND root."rootTaskId" = root."id" AND root."parentTaskId" IS NULL
            WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3`,
-        [value.turnId, value.sessionId, value.userId])
+        [value.turnId, value.sessionId, value.userId], queryTimeoutMs)
         const root = ownerRows.rows[0]
         if (ownerRows.rows.length !== 1 || !root?.turnRootTaskId) throw new Error("Owner-scoped Objective Root was not durable")
         const rootTaskId = root.turnRootTaskId
         const [steps, agendas, inputs, modelStarts, questionItems, taskCount] = await Promise.all([
-          pool!.query<{ id: string; ordinal: number; attempt: number; status: string; errorCode: string | null;
+          readStateQuery<{ id: string; ordinal: number; attempt: number; status: string; errorCode: string | null;
             inputThroughSequence: string | bigint; consumedInputIds: unknown }>(
             `SELECT step."id", step."ordinal", step."attempt", step."status", step."errorCode",
                step."inputThroughSequence", step."consumedInputIds"
@@ -29140,42 +29151,42 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
                ON turn."id" = step."turnId" AND turn."sessionId" = step."sessionId" AND turn."rootTaskId" = step."taskId"
              JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
              WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 ORDER BY step."ordinal", step."id"`,
-            [value.turnId, value.sessionId, value.userId]),
-          pool!.query<{ id: string; actor: string; itemId: string | null; taskId: string; correlationId: string; payload: unknown }>(
+            [value.turnId, value.sessionId, value.userId], queryTimeoutMs),
+          readStateQuery<{ id: string; actor: string; itemId: string | null; taskId: string; correlationId: string; payload: unknown }>(
             `SELECT event."id", event."actor", event."itemId", event."taskId", event."correlationId", event."payload"
              FROM "agent_events" AS event JOIN "agent_turns" AS turn
                ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId" AND turn."rootTaskId" = event."taskId"
              JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
              WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND event."type" = $4
              ORDER BY event."sequence", event."id"`,
-            [value.turnId, value.sessionId, value.userId, COGNITIVE_AGENDA_EVENT_TYPE]),
-          pool!.query<{ id: string; status: string; acceptedSequence: string | bigint; consumedByStepId: string | null }>(
+            [value.turnId, value.sessionId, value.userId, COGNITIVE_AGENDA_EVENT_TYPE], queryTimeoutMs),
+          readStateQuery<{ id: string; status: string; acceptedSequence: string | bigint; consumedByStepId: string | null }>(
             `SELECT input."id", input."status", input."acceptedSequence", input."consumedByStepId"
              FROM "agent_inputs" AS input JOIN "agent_sessions" AS session
                ON session."id" = input."sessionId" AND session."userId" = input."userId"
              JOIN "agent_turns" AS turn ON turn."id" = input."targetTurnId" AND turn."sessionId" = input."sessionId"
                AND turn."userId" = input."userId"
              WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
-             ORDER BY input."acceptedSequence", input."id"`, [value.turnId, value.sessionId, value.userId]),
-          pool!.query<{ count: string }>(
+             ORDER BY input."acceptedSequence", input."id"`, [value.turnId, value.sessionId, value.userId], queryTimeoutMs),
+          readStateQuery<{ count: string }>(
             `SELECT COUNT(*) AS "count" FROM "agent_events" AS event JOIN "agent_turns" AS turn
                ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId" AND turn."rootTaskId" = event."taskId"
              JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
              WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
-               AND event."type" = 'model.started'`, [value.turnId, value.sessionId, value.userId]),
-          pool!.query<{ id: string; status: string; stepId: string; taskId: string }>(
+               AND event."type" = 'model.started'`, [value.turnId, value.sessionId, value.userId], queryTimeoutMs),
+          readStateQuery<{ id: string; status: string; stepId: string; taskId: string }>(
             `SELECT item."id", item."status", item."stepId", item."taskId" FROM "agent_items" AS item
              JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = item."sessionId"
                AND turn."rootTaskId" = item."taskId"
              JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
              WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND item."type" = 'question'`,
-            [value.turnId, value.sessionId, value.userId]),
-          pool!.query<{ count: string }>(`SELECT COUNT(*) AS "count" FROM "sub_agent_tasks" AS task
+            [value.turnId, value.sessionId, value.userId], queryTimeoutMs),
+          readStateQuery<{ count: string }>(`SELECT COUNT(*) AS "count" FROM "sub_agent_tasks" AS task
              JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
                AND turn."rootTaskId" = task."rootTaskId"
              JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
              WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND task."rootTaskId" = $4`,
-            [value.turnId, value.sessionId, value.userId, rootTaskId]),
+            [value.turnId, value.sessionId, value.userId, rootTaskId], queryTimeoutMs),
         ])
         return { root, rootTaskId, steps: steps.rows, agendas: agendas.rows, inputs: inputs.rows,
           modelStartCount: Number(modelStarts.rows[0]?.count ?? 0), questionItems: questionItems.rows,
@@ -29200,7 +29211,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           return entry ? [entry[1]] : []
         }).slice(0, 12)
         let after: Awaited<ReturnType<typeof readDurableState>> | undefined
-        try { after = await readDurableState() } catch { /* Keep the read unavailable as a closed fact. */ }
+        try { after = await readDurableState(projectionQueryTimeoutMs) } catch { /* Keep the read unavailable as a closed fact. */ }
         const afterRoot = after?.root
         const turnLeaseExpiresAt = afterRoot?.turnLeaseExpiresAt
         const rootLeaseExpiresAt = afterRoot?.rootLeaseExpiresAt
@@ -29227,14 +29238,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         let currentJob = { generation: null as number | null, state: "unavailable", kind: "unavailable", payloadMatches: null as boolean | null }
         let queue: Queue | undefined
         try {
-          const dispatchResult = await pool!.query<{ payload: unknown; attemptCount: number; publishedAt: Date | string | null }>(
+          const dispatchResult = await readStateQuery<{ payload: unknown; attemptCount: number; publishedAt: Date | string | null }>(
             `SELECT dispatch."payload", dispatch."attemptCount", dispatch."publishedAt"
              FROM "agent_outbox" AS dispatch
              JOIN "agent_turns" AS turn ON turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
                AND turn."rootTaskId" = $4 AND dispatch."aggregateId" = turn."sessionId"
              JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
              WHERE dispatch."topic" = $5 AND dispatch."idempotencyKey" = $6`,
-            [value.turnId, value.sessionId, value.userId, before.rootTaskId, TURN_DISPATCH_TOPIC, turnDispatchKey(value.turnId)])
+            [value.turnId, value.sessionId, value.userId, before.rootTaskId, TURN_DISPATCH_TOPIC, turnDispatchKey(value.turnId)],
+            projectionQueryTimeoutMs)
           dispatchRows = dispatchResult.rows.length
           const dispatch = dispatchResult.rows[0]
           dispatchRead = dispatchRows === 0 ? "missing" : dispatchRows === 1 ? "ok" : "ambiguous"
@@ -29252,32 +29264,41 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
 
           if (turnQueueName && redis) {
             queue = new Queue(turnQueueName, { connection: redis, skipVersionCheck: true })
-            await queue.waitUntilReady()
+            await withinIntegrationDeadline(queue.waitUntilReady(), "bounded queue readiness timed out", projectionQueueTimeoutMs)
             queueRead = "ok"
-            queuePaused = await queue.isPaused()
+            queuePaused = await withinIntegrationDeadline(queue.isPaused(), "bounded queue pause read timed out", projectionQueueTimeoutMs)
             const readJob = async (generation: number, currentGeneration: boolean, ownerId: string) => {
-              const jobId = turnJobId(value.turnId, generation)
-              const job = await queue!.getJob(jobId)
-              const state = job ? await job.getState() : "missing"
-              const identity: FixtureQueueJobIdentity = {
-                queueName: turnQueueName!, kind: "turn", jobId, sessionId: value.sessionId, turnId: value.turnId,
-                ownerId, generation, currentGeneration,
-              }
-              return {
-                generation,
-                state: diagnosticEnum(state, queueStates) ?? "other",
-                kind: job ? job.name === "turn" ? "turn" : "other" : "missing",
-                payloadMatches: !!job && fixtureJobPayloadMatches(identity, job.data),
-              }
+              return await withinIntegrationDeadline((async () => {
+                const jobId = turnJobId(value.turnId, generation)
+                const job = await queue!.getJob(jobId)
+                const state = job ? await job.getState() : "missing"
+                const identity: FixtureQueueJobIdentity = {
+                  queueName: turnQueueName!, kind: "turn", jobId, sessionId: value.sessionId, turnId: value.turnId,
+                  ownerId, generation, currentGeneration,
+                }
+                return {
+                  generation,
+                  state: diagnosticEnum(state, queueStates) ?? "other",
+                  kind: job ? job.name === "turn" ? "turn" : "other" : "missing",
+                  payloadMatches: !!job && fixtureJobPayloadMatches(identity, job.data),
+                }
+              })(), "bounded queue job read timed out", projectionQueueTimeoutMs)
             }
             const ownerId = payload?.ownerId ?? ""
-            originalJob = await readJob(0, dispatchGeneration === 0, ownerId)
-            if (dispatchGeneration !== null && dispatchGeneration !== 0) {
-              currentJob = await readJob(dispatchGeneration, true, ownerId)
-            } else if (dispatchGeneration === 0) currentJob = originalJob
+            const [original, current] = await Promise.all([
+              readJob(0, dispatchGeneration === 0, ownerId),
+              dispatchGeneration !== null && dispatchGeneration !== 0
+                ? readJob(dispatchGeneration, true, ownerId) : Promise.resolve(null),
+            ])
+            originalJob = original
+            if (current) currentJob = current
+            else if (dispatchGeneration === 0) currentJob = originalJob
           }
         } catch { if (queue) queueRead = "unavailable" }
-        finally { await queue?.close().catch(() => undefined) }
+        finally {
+          if (queue) await withinIntegrationDeadline(queue.close(), "bounded queue close timed out", projectionCloseTimeoutMs)
+            .catch(() => undefined)
+        }
         return {
           worker: {
             exited: processFixtureExited(child), exitCode: diagnosticBoundedCount(child.exitCode),
@@ -29375,8 +29396,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       let modelLine: string
       try { modelLine = await waitForProcessLine(workerTwo, "P3_BOUNDED_V1_MODEL_STARTED ", 70_000) }
       catch {
-        const diagnostic = await readRestartFailureProjection(before, workerTwo)
-        throw new Error(`P3_BOUNDED_V1_RESTART_FAILURE ${JSON.stringify(diagnostic)}`)
+        const expectedMarker = "P3_BOUNDED_V1_MODEL_STARTED"
+        let diagnostic: unknown = { expectedMarker, projection: "unavailable" }
+        try {
+          const projection = await withinIntegrationDeadline(
+            readRestartFailureProjection(before, workerTwo), "bounded restart projection timed out", projectionTotalTimeoutMs,
+          )
+          diagnostic = { expectedMarker, projection }
+        } catch { /* Preserve the original expected marker when optional readback is unavailable. */ }
+        throw new Error(`Timed out waiting for ${expectedMarker}; diagnostic=${JSON.stringify(diagnostic)}`)
       }
       expect(record(JSON.parse(modelLine.slice("P3_BOUNDED_V1_MODEL_STARTED ".length)))).toEqual({
         callCount: 1, sameStep: true, objectiveMode: true,
