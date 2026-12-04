@@ -13,6 +13,9 @@ export const TURN_HEARTBEAT_INTERVAL_MS = 20_000
 export const TURN_MAX_LEASE_MS = 5 * 60_000
 
 export type TurnJobPayload = { turnId: string; sessionId: string; ownerId: string }
+export function activeReviewedFillReclaimKeyPrefix(turnId: string): string {
+  return `active-reviewed-fill-reclaim:v1:${turnId}:`
+}
 export function parseTurnJobPayload(value: unknown): TurnJobPayload | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null
   const row = value as Record<string, unknown>
