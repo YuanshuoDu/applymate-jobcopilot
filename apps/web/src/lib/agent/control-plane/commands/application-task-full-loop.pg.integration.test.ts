@@ -3049,6 +3049,211 @@ function activeMultipartMarkerProjection(workerLines: readonly string[], receive
   }
 }
 
+function activeMultipartReceiptState(rows: readonly unknown[], validate: (row: Record<string, unknown>) => boolean): string {
+  if (rows.length === 0) return "missing"
+  if (rows.length > 1) return "ambiguous"
+  const row = jsonRecord(rows[0])
+  return row && validate(row) ? "exact" : "invalid"
+}
+
+function activeMultipartSequenceIsPositive(value: unknown): boolean {
+  return typeof value === "bigint" ? value > BigInt(0)
+    : typeof value === "number" ? Number.isSafeInteger(value) && value > 0
+      : typeof value === "string" && /^[1-9][0-9]*$/.test(value)
+}
+
+function activeMultipartTerminalProjection(input: {
+  userId: string; sessionId: string; turnId: string; rootTaskId: string
+  turnRows: readonly unknown[]; rootRows: readonly unknown[]; stepRows: readonly unknown[]
+  stopRows: readonly unknown[]; interruptedRows: readonly unknown[]; completedRows: readonly unknown[]; failedRows: readonly unknown[]
+  nativeBound: boolean; workerLines: readonly string[]; receiverLines: readonly string[]; now: Date
+}) {
+  const turn = input.turnRows.length === 1 ? jsonRecord(input.turnRows[0]) : null
+  const exactTurn = turn?.id === input.turnId && turn.userId === input.userId && turn.sessionId === input.sessionId
+    && turn.executionMode === "canonical_task_graph" && turn.rootTaskId === input.rootTaskId
+  const root = input.rootRows.length === 1 ? jsonRecord(input.rootRows[0]) : null
+  const exactRoot = exactTurn && root?.id === input.rootTaskId && root.rootTaskId === input.rootTaskId
+    && root.parentTaskId === null && root.sessionId === input.sessionId && root.turnId === input.turnId
+    && root.role === "orchestrator" && root.taskType === "root"
+  const firstStep = jsonRecord(input.stepRows[0])
+  const secondStep = jsonRecord(input.stepRows[1])
+  const tiedLatestStep = Boolean(firstStep && secondStep && firstStep.ordinal === secondStep.ordinal && firstStep.attempt === secondStep.attempt)
+  const latestStepRows = tiedLatestStep ? input.stepRows.slice(0, 2) : input.stepRows.slice(0, 1)
+  const step = latestStepRows.length === 1 ? firstStep : null
+  const exactStep = exactTurn && exactRoot && step?.sessionId === input.sessionId && step.turnId === input.turnId
+    && step.taskId === input.rootTaskId && typeof step.id === "string" && typeof step.ordinal === "number"
+    && Number.isSafeInteger(step.ordinal) && typeof step.attempt === "number" && Number.isSafeInteger(step.attempt)
+  const rowState = (count: number, exact: boolean) => count > 1 ? "ambiguous" : exact ? "exact" : count === 0 ? "missing" : "invalid"
+  const stopPrefix = `agent-interrupt:${input.sessionId}:${input.turnId}:`
+  const stopState = activeMultipartReceiptState(input.stopRows, row => {
+    const payload = jsonRecord(row.payload)
+    const requestId = typeof row.id === "string" && row.id.startsWith(`interrupt:${input.turnId}:`)
+      ? row.id.slice(`interrupt:${input.turnId}:`.length) : ""
+    return exactTurn && Boolean(requestId) && row.id === `interrupt:${input.turnId}:${requestId}`
+      && row.sessionId === input.sessionId && row.turnId === input.turnId && row.itemId === null && row.taskId === null
+      && row.type === "turn.interrupt.requested" && row.actor === "system" && row.correlationId === input.turnId
+      && row.causationId === null && row.idempotencyKey === `${stopPrefix}${requestId}`
+      && payload?.turnId === input.turnId && payload.requestId === requestId && activeMultipartSequenceIsPositive(row.sequence)
+  })
+  const interruptedState = activeMultipartReceiptState(input.interruptedRows, row => {
+    const payload = jsonRecord(row.payload)
+    const systemEvent = row.id === `terminal:${input.turnId}`
+      && row.idempotencyKey === `agent-turn:${input.sessionId}:${input.turnId}:terminal`
+      && row.actor === "system" && row.taskId === null && row.itemId === null
+      && typeof payload?.requestId === "string" && row.causationId === payload.requestId
+    const workerEvent = row.id === `turn:${input.turnId}:event:turn-interrupted`
+      && row.idempotencyKey === row.id && row.actor === "orchestrator" && row.taskId === input.rootTaskId
+    return exactTurn && row.sessionId === input.sessionId && row.turnId === input.turnId
+      && row.type === "turn.interrupted" && row.correlationId === input.turnId
+      && (systemEvent || workerEvent) && payload?.turnId === input.turnId && activeMultipartSequenceIsPositive(row.sequence)
+  })
+  const completedState = activeMultipartReceiptState(input.completedRows, row => {
+    const payload = jsonRecord(row.payload)
+    return exactTurn && exactRoot && exactStep && row.id === `turn:${input.turnId}:event:turn-completed`
+      && row.idempotencyKey === row.id && row.sessionId === input.sessionId && row.turnId === input.turnId
+      && row.taskId === input.rootTaskId && row.type === "turn.completed" && row.actor === "orchestrator"
+      && row.itemId !== null && row.correlationId === step!.id && payload?.turnId === input.turnId
+      && payload.taskId === input.rootTaskId && payload.finalItemId === row.itemId
+      && activeMultipartSequenceIsPositive(row.sequence)
+  })
+  const failure = multipartRootFailureProjection({ rootRows: input.rootRows, failedEvents: input.failedRows,
+    userId: input.userId, sessionId: input.sessionId, turnId: input.turnId, rootTaskId: input.rootTaskId,
+    turnStatus: turn?.status, turnError: turn?.error })
+  const status = (value: unknown, allowed: readonly string[]) => multipartDiagnosticState(value, allowed)
+  const lease = (owner: unknown, expires: unknown) => ({
+    ownerPresent: typeof owner === "string" && owner.length > 0,
+    expiryPresent: expires instanceof Date && Number.isFinite(expires.getTime()),
+    unexpired: expires instanceof Date && expires > input.now,
+  })
+  const markers = activeMultipartMarkerProjection(input.workerLines, input.receiverLines)
+  const count = (lines: readonly string[], marker: string) => lines.filter(line => line === marker).length === 1
+  return {
+    turn: { state: rowState(input.turnRows.length, Boolean(exactTurn)), status: exactTurn
+      ? status(turn?.status, ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user",
+        "completed", "failed", "interrupted", "cancelled"])
+      : "missing", errorCode: exactTurn ? diagnosticMachineErrorCode(turn?.error) ?? "none" : "none",
+      lease: exactTurn ? lease(turn?.leaseOwnerId, turn?.leaseExpiresAt) : { ownerPresent: false, expiryPresent: false, unexpired: false } },
+    root: { state: rowState(input.rootRows.length, Boolean(exactRoot)), status: exactRoot
+      ? status(root?.status, ["queued", "running", "retrying", "waiting", "waiting_for_user", "waiting_for_authorization",
+        "completed", "failed", "interrupted", "cancelled", "closed"])
+      : "missing", failureReasonCode: exactRoot ? diagnosticMachineErrorCode(root?.failureReason) ?? "none" : "none",
+      lease: exactRoot ? lease(root?.leaseOwner, root?.leaseExpiresAt) : { ownerPresent: false, expiryPresent: false, unexpired: false } },
+    latestStep: { state: rowState(latestStepRows.length, Boolean(exactStep)), status: exactStep
+      ? status(step?.status, ["queued", "running", "completed", "failed", "cancelled"])
+      : "missing", errorCode: exactStep ? diagnosticMachineErrorCode(step?.errorCode) ?? "none" : "none" },
+    receipts: { stopRequested: stopState, interrupted: interruptedState, completed: completedState,
+      failed: failure.terminalEventState },
+    nativeBound: input.nativeBound,
+    fixture: {
+      transportReady: markers.transportReady === "one", nativeRequestObserved: markers.nativeRequestObserved === "one",
+      releaseEntered: markers.releaseEntered === "one", capture: markers.capture, captureDetail: markers.captureDetail,
+      startAcknowledged: count(input.workerLines, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"),
+      receiptObserving: count(input.workerLines, "REVIEWED_MULTIPART_RECEIPT_OBSERVING"),
+      receiptVerified: count(input.workerLines, "REVIEWED_MULTIPART_RECEIPT_VERIFIED"),
+      receiverAccepted: markers.receiverAccepted === "one",
+    },
+  }
+}
+
+async function captureActiveMultipartTerminalDiagnostic(input: {
+  userId: string; sessionId: string; turnId: string; rootTaskId: string | null
+  nativeBound: boolean; workerLines: readonly string[]; receiverLines: readonly string[]
+}) {
+  try {
+    return await beforeDeadline(async () => {
+      const turnRows = await testDb.agentTurn.findMany({ where: { id: input.turnId, userId: input.userId,
+        sessionId: input.sessionId, executionMode: "canonical_task_graph" }, take: 2,
+        select: { id: true, userId: true, sessionId: true, executionMode: true, rootTaskId: true, status: true,
+          error: true, leaseOwnerId: true, leaseExpiresAt: true } })
+      const turn = turnRows.length === 1 ? turnRows[0] : null
+      const rootTaskId = input.rootTaskId && input.rootTaskId === turn?.rootTaskId ? input.rootTaskId : null
+      const [rootRows, stepRows, stopRows, interruptedRows, completedRows, failedRows] = rootTaskId ? await Promise.all([
+        testDb.subAgentTask.findMany({ where: { id: rootTaskId, rootTaskId, parentTaskId: null, sessionId: input.sessionId,
+          turnId: input.turnId, role: "orchestrator", taskType: "root", turn: { is: { id: input.turnId,
+            sessionId: input.sessionId, userId: input.userId } } }, take: 2,
+          select: { id: true, rootTaskId: true, parentTaskId: true, sessionId: true, turnId: true, role: true, taskType: true,
+            status: true, failureReason: true, leaseOwner: true, leaseExpiresAt: true } }),
+        testDb.agentStep.findMany({ where: { sessionId: input.sessionId, turnId: input.turnId, taskId: rootTaskId },
+          orderBy: [{ ordinal: "desc" }, { attempt: "desc" }], take: 2,
+          select: { id: true, sessionId: true, turnId: true, taskId: true, ordinal: true, attempt: true, status: true, errorCode: true } }),
+        testDb.agentEvent.findMany({ where: { sessionId: input.sessionId, turnId: input.turnId, type: "turn.interrupt.requested" },
+          take: 2, select: { id: true, sessionId: true, turnId: true, itemId: true, taskId: true, sequence: true,
+            type: true, actor: true, correlationId: true, causationId: true, idempotencyKey: true, payload: true } }),
+        testDb.agentEvent.findMany({ where: { sessionId: input.sessionId, turnId: input.turnId, type: "turn.interrupted" },
+          take: 2, select: { id: true, sessionId: true, turnId: true, itemId: true, taskId: true, sequence: true,
+            type: true, actor: true, correlationId: true, causationId: true, idempotencyKey: true, payload: true } }),
+        testDb.agentEvent.findMany({ where: { sessionId: input.sessionId, turnId: input.turnId, type: "turn.completed" },
+          take: 2, select: { id: true, sessionId: true, turnId: true, itemId: true, taskId: true, sequence: true,
+            type: true, actor: true, correlationId: true, idempotencyKey: true, payload: true } }),
+        testDb.agentEvent.findMany({ where: { sessionId: input.sessionId, turnId: input.turnId, taskId: rootTaskId,
+          type: "turn.failed", actor: "orchestrator", correlationId: input.turnId,
+          idempotencyKey: { startsWith: `turn:${input.turnId}:event:turn-failed:` } }, orderBy: { sequence: "desc" }, take: 2,
+          select: { id: true, sessionId: true, turnId: true, taskId: true, type: true, actor: true, correlationId: true,
+            itemId: true, sequence: true, idempotencyKey: true, payload: true } }),
+      ]) : [[], [], [], [], [], []]
+      return activeMultipartTerminalProjection({ ...input, rootTaskId: rootTaskId ?? "", turnRows, rootRows, stepRows,
+        stopRows, interruptedRows, completedRows, failedRows, now: new Date() })
+    }, Date.now() + 2_500)
+  } catch {
+    return { snapshot: "unavailable", nativeBound: input.nativeBound,
+      fixture: { transportReady: input.workerLines.includes("REVIEWED_MULTIPART_TRANSPORT_READY"),
+        nativeRequestObserved: input.workerLines.includes("REVIEWED_MULTIPART_NATIVE_REQUEST_OBSERVED"),
+        releaseEntered: input.workerLines.includes("REVIEWED_MULTIPART_RELEASE_ENTERED"),
+        capture: exactMarkerState(input.workerLines, "REVIEWED_MULTIPART_CAPTURE ", ACTIVE_MULTIPART_CAPTURE_STATES),
+        startAcknowledged: input.workerLines.includes("REVIEWED_MULTIPART_START_ACKNOWLEDGED"),
+        receiptObserving: input.workerLines.includes("REVIEWED_MULTIPART_RECEIPT_OBSERVING"),
+        receiptVerified: input.workerLines.includes("REVIEWED_MULTIPART_RECEIPT_VERIFIED"),
+        receiverAccepted: input.receiverLines.includes("REVIEWED_MULTIPART_RECEIVER_ACCEPTED") } }
+  }
+}
+
+describe("active multipart terminal diagnostic projection", () => {
+  const identity = { userId: "private-user", sessionId: "private-session", turnId: "private-turn", rootTaskId: "private-root" }
+  const now = new Date("2026-01-01T00:00:00.000Z")
+  const turn = { ...identity, id: identity.turnId, executionMode: "canonical_task_graph", status: "completed", error: null,
+    leaseOwnerId: null, leaseExpiresAt: null }
+  const root = { id: identity.rootTaskId, rootTaskId: identity.rootTaskId, parentTaskId: null, sessionId: identity.sessionId,
+    turnId: identity.turnId, role: "orchestrator", taskType: "root", status: "completed", failureReason: null,
+    leaseOwner: null, leaseExpiresAt: null }
+  const step = { id: "private-step", sessionId: identity.sessionId, turnId: identity.turnId, taskId: identity.rootTaskId,
+    ordinal: 1, attempt: 1, status: "completed", errorCode: null }
+  const completion = { id: `turn:${identity.turnId}:event:turn-completed`, idempotencyKey: `turn:${identity.turnId}:event:turn-completed`,
+    sessionId: identity.sessionId, turnId: identity.turnId, taskId: identity.rootTaskId, itemId: "private-item", sequence: BigInt(4),
+    type: "turn.completed", actor: "orchestrator", correlationId: "private-step",
+    payload: { turnId: identity.turnId, taskId: identity.rootTaskId, finalItemId: "private-item", final: "private final text" } }
+
+  it("keeps exact Turn, Root, latest Step, receipts and fixture markers while dropping identities", () => {
+    const projected = activeMultipartTerminalProjection({ ...identity, turnRows: [turn], rootRows: [root], stepRows: [step],
+      stopRows: [], interruptedRows: [], completedRows: [completion], failedRows: [], nativeBound: true,
+      workerLines: ["REVIEWED_MULTIPART_TRANSPORT_READY", "REVIEWED_MULTIPART_NATIVE_REQUEST_OBSERVED",
+        "REVIEWED_MULTIPART_RELEASE_ENTERED", "REVIEWED_MULTIPART_CAPTURE bound", "REVIEWED_MULTIPART_START_ACKNOWLEDGED",
+        "REVIEWED_MULTIPART_RECEIPT_OBSERVING", "REVIEWED_MULTIPART_RECEIPT_VERIFIED"],
+      receiverLines: ["REVIEWED_MULTIPART_RECEIVER_ACCEPTED"], now })
+    expect(projected).toMatchObject({
+      turn: { state: "exact", status: "completed", errorCode: "none", lease: { ownerPresent: false, expiryPresent: false, unexpired: false } },
+      root: { state: "exact", status: "completed", failureReasonCode: "none" },
+      latestStep: { state: "exact", status: "completed", errorCode: "none" },
+      receipts: { stopRequested: "missing", interrupted: "missing", completed: "exact", failed: "missing" },
+      nativeBound: true,
+      fixture: { transportReady: true, nativeRequestObserved: true, releaseEntered: true, capture: "bound",
+        startAcknowledged: true, receiptObserving: true, receiptVerified: true, receiverAccepted: true },
+    })
+    const serialized = JSON.stringify(projected)
+    for (const privateValue of Object.values(identity).concat(["private-step", "private-item", "private final text"])) {
+      expect(serialized.includes(privateValue)).toBe(false)
+    }
+  })
+
+  it("fails closed on duplicate or mismatched terminal rows", () => {
+    const projected = activeMultipartTerminalProjection({ ...identity, turnRows: [turn], rootRows: [{ ...root, turnId: "foreign-turn" }],
+      stepRows: [step], stopRows: [], interruptedRows: [], completedRows: [completion, completion], failedRows: [],
+      nativeBound: false, workerLines: [], receiverLines: [], now })
+    expect(projected.root.state).toBe("invalid")
+    expect(projected.receipts.completed).toBe("ambiguous")
+    expect(projected.latestStep.state).toBe("invalid")
+  })
+})
+
 function smallCount(value: unknown): string {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return "invalid"
   return value === 0 ? "zero" : value === 1 ? "one" : "multiple"
@@ -6166,6 +6371,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const fillScope = { id: fillTurnId, userId, sessionId }
     let submitWorker: Child | undefined
     let nativeBound = false
+    let expectedRootTaskId: string | null = null
     let holdTimeoutDiagnostics: Promise<[MultipartWakeDiagnostic, MultipartWakeDiagnostic]> | undefined
     try {
       const pendingFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
@@ -6173,6 +6379,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(pendingFill).toMatchObject({ status: "waiting_for_approval", executionMode: "canonical_task_graph" })
       const { rootTaskId } = pendingFill
       if (!rootTaskId) throw new Error("reviewed_multipart_fill_root_missing")
+      expectedRootTaskId = rootTaskId
       await pollReviewed("reviewed_multipart_filler_completion_missing", () => testDb.subAgentTask.findFirst({
         where: { id: fillerTaskId, sessionId, turnId: fillTurnId, rootTaskId, attemptCount: fillerAttemptCount,
           role: "application_filler", taskType: "application_fill_for_review", status: "completed", completedAt: { not: null },
@@ -6332,7 +6539,19 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         } catch { /* The original fixture timeout owns the test outcome. */ }
       }
     }
-    expect((await reviewedTurnTerminal(userId, sessionId, fillTurnId)).status).toBe("completed")
+    const reportTerminalDiagnostic = async () => {
+      const diagnostic = await captureActiveMultipartTerminalDiagnostic({ userId, sessionId, turnId: fillTurnId,
+        rootTaskId: expectedRootTaskId, nativeBound, workerLines: submitWorker?.lines ?? [], receiverLines: receiver.lines })
+      console.error("reviewed_multipart_terminal_diagnostic " + JSON.stringify(diagnostic))
+    }
+    let terminalTurn: Awaited<ReturnType<typeof reviewedTurnTerminal>>
+    try { terminalTurn = await reviewedTurnTerminal(userId, sessionId, fillTurnId) }
+    catch (error: unknown) {
+      if (error instanceof Error && error.message === "reviewed_turn_terminal_timeout") await reportTerminalDiagnostic()
+      throw error
+    }
+    if (terminalTurn.status !== "completed") await reportTerminalDiagnostic()
+    expect(terminalTurn.status).toBe("completed")
     process.stdout.write(nativeBound
       ? "REVIEWED_MULTIPART_HOST_DELIVERED_EXACT_ATTACHMENT_AND_RECEIPT\n"
       : "REVIEWED_MULTIPART_HOST_FAIL_CLOSED_ZERO_PRIVATE_REQUESTS\n")
