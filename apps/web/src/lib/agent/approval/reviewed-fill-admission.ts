@@ -135,8 +135,14 @@ export async function dispatchReviewedFillHandoff(db: PrismaClient, delivery: Re
   }
 }
 
-/** Re-read the approved issuance and exact current material inside the locked launch transaction. */
+/** Preserve the original launch semantics, including propagating storage errors. */
 async function verifyCurrentReviewedFillMaterial(tx: CommandTransaction, delivery: ReviewedFillDelivery, jobId: string, sourceTurnId: string): Promise<boolean> {
+  return await classifyReviewedFillMaterial(tx, delivery, jobId, sourceTurnId) === "valid"
+}
+
+/** Separate invalid authority from changed material; error hooks are used only by the read-only projection. */
+export async function classifyReviewedFillMaterial(tx: CommandTransaction, delivery: ReviewedFillDelivery, jobId: string, sourceTurnId: string,
+  hooks?: { onAuthenticated(): Promise<void>; onMaterialError(): Promise<void> }): Promise<"invalid" | "unavailable" | "valid"> {
   const { userId, sessionId, approvalId, applicationTaskId, predecessorTurnId } = delivery.row.payload
   const approval = await tx.agentApproval.findFirst({ where: { id: approvalId, userId, sessionId, taskId: applicationTaskId,
     turnId: predecessorTurnId, jobId, type: "review_application", status: "approved", consumedAt: null } })
@@ -145,7 +151,7 @@ async function verifyCurrentReviewedFillMaterial(tx: CommandTransaction, deliver
     || approval.type !== "review_application" || approval.status !== "approved" || approval.consumedAt !== null
     || approval.toolCallId !== `review_application:${predecessorTurnId}` || !approval.expiresAt || !approval.decidedAt
     || approval.expiresAt <= new Date() || approval.decidedAt >= approval.expiresAt
-    || !approval.resourceHash || !approval.materialHash || !approval.answersHash || !approval.nonceHash) return false
+    || !approval.resourceHash || !approval.materialHash || !approval.answersHash || !approval.nonceHash) return "invalid"
   const events = await tx.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: "reviewed_application_review_issued", OR: [
     { data: { path: ["approvalId"], equals: approvalId } }, { data: { path: ["reviewTurnId"], equals: predecessorTurnId } },
   ] }, take: 2, select: { taskId: true, type: true, actor: true, body: true, data: true } })
@@ -153,53 +159,68 @@ async function verifyCurrentReviewedFillMaterial(tx: CommandTransaction, deliver
   const data = event?.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : null
   if (!event || event.taskId !== applicationTaskId || event.type !== "reviewed_application_review_issued"
     || event.actor !== "worker" || event.body !== "Reviewed application approval binding recorded." || !data
-    || await hashReviewedApplicationMaterialProof(data.proof) !== approval.materialHash) return false
+    || await hashReviewedApplicationMaterialProof(data.proof) !== approval.materialHash) return "invalid"
   const proof = data.proof as ReviewedApplicationMaterialProof
   const receiptScope = { action: "review_application" as const, toolCallId: approval.toolCallId, resourceHash: approval.resourceHash,
     materialHash: approval.materialHash, answersHash: approval.answersHash, revision: approval.revision, expiresAt: approval.expiresAt.toISOString() }
   if (proof.jobId !== jobId || proof.sourceTurnId !== sourceTurnId || !sameJson(data, {
     schemaVersion: "agent-harness.v2.reviewed-application-review-binding.v1", approvalId, reviewTurnId: predecessorTurnId,
     applicationTaskId, userId, sessionId, jobId, proof, receiptScope,
-  })) return false
+  })) return "invalid"
   const scope = protocolScope({ ...receiptScope, userId, sessionId, turnId: predecessorTurnId, jobId, expiresAt: approval.expiresAt }, approval.nonceHash)
-  if (await hashApprovalScope(scope) !== approval.scopeHash) return false
+  if (await hashApprovalScope(scope) !== approval.scopeHash) return "invalid"
   const source = await tx.agentTurn.findFirst({ where: { id: sourceTurnId, rootTaskId: proof.rootTaskId, userId, sessionId,
     source: "user", executionMode: "canonical_task_graph", status: "completed" }, select: { id: true, input: true } })
-  if (!source || source.id !== sourceTurnId || !exactSelectedSource(source.input, jobId)) return false
+  if (!source || source.id !== sourceTurnId || !exactSelectedSource(source.input, jobId)) return "invalid"
   const graphId = "task-graph-" + createHash("sha256").update(proof.rootTaskId).digest("hex")
-  const [root, graph, head, version, task] = await Promise.all([
-    tx.subAgentTask.findFirst({ where: { id: proof.rootTaskId, rootTaskId: proof.rootTaskId, sessionId, turnId: sourceTurnId,
-      parentTaskId: null, role: "orchestrator", taskType: "root", depth: 0, status: "completed" }, select: { id: true } }),
-    tx.agentItem.findFirst({ where: { id: graphId, sessionId, turnId: sourceTurnId, taskId: proof.rootTaskId,
-      type: "task_graph", revision: proof.graphRevision }, select: { id: true } }),
-    tx.agentArtifact.findFirst({ where: { id: proof.artifactId, userId, jobId, artifactType: "cover_letter", lifecycle: "draft",
-      version: proof.version, hash: proof.contentHash }, select: { id: true, content: true } }),
-    tx.agentArtifactVersion.findFirst({ where: { artifactId: proof.artifactId, version: proof.version, userId, sessionId, jobId,
-      artifactType: "cover_letter", contentHash: proof.contentHash, sourceDigest: proof.sourceDigest, taskId: proof.writerTaskId }, select: { id: true, content: true } }),
-    tx.applicationTask.findFirst({ where: { id: applicationTaskId, userId, sessionId, jobId }, select: { resumeId: true } }),
-  ])
-  if (root?.id !== proof.rootTaskId || graph?.id !== graphId || head?.id !== proof.artifactId || !version || !task?.resumeId
-    || !sameJson(head.content, { kind: "agent_artifact_version", artifactId: proof.artifactId,
-      version: proof.version, contentHash: proof.contentHash }) || typeof version.content !== "string"
-    || hashArtifactContent(version.content) !== proof.contentHash) return false
-  const reviews = await tx.agentArtifactReview.findMany({ where: { artifactVersionId: version.id, userId, sessionId, jobId,
-    artifactId: proof.artifactId, version: proof.version, contentHash: proof.contentHash, sourceDigest: proof.sourceDigest,
-    currentSourceDigest: proof.sourceDigest, status: "passed", taskId: proof.reviewerTaskId,
-    toolCallId: proof.reviewerToolCallId, reviewHash: proof.reviewHash }, take: 2, select: { id: true } })
-  if (reviews.length !== 1) return false
-  const client: AgentSelectedJobMaterialQueryClient = { query: async <T>(sql: string, values: readonly AgentSelectedJobQueryParameter[]) => ({
-    rows: await tx.$queryRawUnsafe<T[]>(sql, ...values),
-  }) }
-  const job = await readAgentSelectedJobJob(client, userId, jobId)
-  if (!job) return false
-  const [baseResume, personaFacts] = await Promise.all([
-    readAgentSelectedJobBaseResume(client, userId), readAgentSelectedJobPersonaFacts(client, userId, { useCase: "cover_letter" }),
-  ])
-  if (!baseResume) return false
+  const readRoot = () => tx.subAgentTask.findFirst({ where: { id: proof.rootTaskId, rootTaskId: proof.rootTaskId, sessionId, turnId: sourceTurnId,
+    parentTaskId: null, role: "orchestrator", taskType: "root", depth: 0, status: "completed" }, select: { id: true } })
+  const readGraph = () => tx.agentItem.findFirst({ where: { id: graphId, sessionId, turnId: sourceTurnId, taskId: proof.rootTaskId,
+    type: "task_graph", revision: proof.graphRevision }, select: { id: true } })
+  if (hooks) {
+    const [root, graph] = await Promise.all([readRoot(), readGraph()])
+    if (root?.id !== proof.rootTaskId || graph?.id !== graphId) return "invalid"
+    await hooks.onAuthenticated()
+  }
   try {
-    const material = buildAgentSelectedJobMaterial({ job, baseResume, personaFacts })
-    return material.preparation.jobId === jobId && material.preparation.sourceDigest === proof.sourceDigest && baseResume.id === task.resumeId
-  } catch { return false }
+    const [root, graph, head, version, task] = await Promise.all([readRoot(), readGraph(),
+      tx.agentArtifact.findFirst({ where: { id: proof.artifactId, userId, jobId, artifactType: "cover_letter", lifecycle: "draft",
+        version: proof.version, hash: proof.contentHash }, select: { id: true, content: true } }),
+      tx.agentArtifactVersion.findFirst({ where: { artifactId: proof.artifactId, version: proof.version, userId, sessionId, jobId,
+        artifactType: "cover_letter", contentHash: proof.contentHash, sourceDigest: proof.sourceDigest, taskId: proof.writerTaskId }, select: { id: true, content: true } }),
+      tx.applicationTask.findFirst({ where: { id: applicationTaskId, userId, sessionId, jobId }, select: { resumeId: true } }),
+    ])
+    if (root?.id !== proof.rootTaskId || graph?.id !== graphId) return "invalid"
+    if (head?.id !== proof.artifactId || !version || !task?.resumeId
+      || !sameJson(head.content, { kind: "agent_artifact_version", artifactId: proof.artifactId,
+        version: proof.version, contentHash: proof.contentHash }) || typeof version.content !== "string"
+      || hashArtifactContent(version.content) !== proof.contentHash) return "unavailable"
+    const reviews = await tx.agentArtifactReview.findMany({ where: { artifactVersionId: version.id, userId, sessionId, jobId,
+      artifactId: proof.artifactId, version: proof.version, contentHash: proof.contentHash, sourceDigest: proof.sourceDigest,
+      currentSourceDigest: proof.sourceDigest, status: "passed", taskId: proof.reviewerTaskId,
+      toolCallId: proof.reviewerToolCallId, reviewHash: proof.reviewHash }, take: 2, select: { id: true } })
+    if (reviews.length !== 1) return "unavailable"
+    const client: AgentSelectedJobMaterialQueryClient = { query: async <T>(sql: string, values: readonly AgentSelectedJobQueryParameter[]) => ({
+      rows: await tx.$queryRawUnsafe<T[]>(sql, ...values),
+    }) }
+    const job = await readAgentSelectedJobJob(client, userId, jobId)
+    if (!job) return "unavailable"
+    const [baseResume, personaFacts] = await Promise.all([
+      readAgentSelectedJobBaseResume(client, userId), readAgentSelectedJobPersonaFacts(client, userId, { useCase: "cover_letter" }),
+    ])
+    if (!baseResume) return "unavailable"
+    try {
+      const material = buildAgentSelectedJobMaterial({ job, baseResume, personaFacts })
+      return material.preparation.jobId === jobId && material.preparation.sourceDigest === proof.sourceDigest && baseResume.id === task.resumeId ? "valid" : "unavailable"
+    } catch { return "unavailable" }
+  } catch (error) {
+    if (!hooks) throw error
+    await hooks.onMaterialError()
+    try {
+      const [root, graph] = await Promise.all([readRoot(), readGraph()])
+      return root?.id === proof.rootTaskId && graph?.id === graphId ? "unavailable" : "invalid"
+    } catch { return "invalid" }
+  }
 }
 
 function exactSelectedSource(value: unknown, jobId: string): boolean {

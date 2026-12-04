@@ -3,7 +3,7 @@
 import React from 'react'
 import { useApi } from '@/lib/hooks'
 import type { AgentSessionDetail } from './session-view-model'
-import { sessionStatusLabel } from './session-view-model'
+import { reviewedFillDeliveryStatus, sessionStatusLabel } from './session-view-model'
 import { formQuestionFields } from '@/lib/agent/application-task-input'
 import { useI18n } from '@/lib/i18n'
 import { budgetViewState } from './agent-workspace-projection'
@@ -56,7 +56,8 @@ function SessionFocusPanelInner({ sessionId, onAttentionChange }: { sessionId: s
   const { data, loading, error, refetch } = useApi<DetailResponse>(`/api/agent/sessions/${encodeURIComponent(sessionId)}`, { cache: false, latestOnly: true })
   const session = data?.session?.id === sessionId ? data.session : undefined
   const approvals = session?.approvals ?? []
-  const applicationTasks = session?.applicationTasks ?? []
+  const applicationTasks = session?.applicationTasks ?? []; const reviewedCandidate = applicationTasks.some(task => task.status === 'waiting_for_user' && task.checkpoint === 'materials_ready')
+  const { data: reviewedDelivery, loading: reviewedLoading, error: reviewedError, refetch: refetchReviewedDelivery } = useApi<{ tasks: Array<{ id: string; reviewedFillDelivery: 'pending' | 'unavailable' }> }>(`/api/agent/application-tasks?projection=reviewed-fill-delivery&sessionId=${encodeURIComponent(sessionId)}`, { cache: false, latestOnly: true, enabled: reviewedCandidate })
   const hasApplicationFillRetryCandidate = applicationTasks.some(isRetryableApplicationFill)
   const { data: retryReadiness, loading: retryReadinessLoading, refetch: refetchRetryReadiness } = useApi<{ tasks: Array<{ id: string; cancelledFillRetryReady: boolean }> }>(`/api/agent/application-tasks?projection=cancelled-fill-retry&sessionId=${encodeURIComponent(sessionId)}`, { cache: false, enabled: hasApplicationFillRetryCandidate })
   const hasCancelledByUserRetryCandidate = applicationTasks.some(task => task.status === 'cancelled' && task.checkpoint === 'cancelled_by_user')
@@ -80,13 +81,13 @@ function SessionFocusPanelInner({ sessionId, onAttentionChange }: { sessionId: s
   React.useEffect(() => {
     const refresh = (event: Event) => {
       if (event instanceof CustomEvent && event.detail?.sessionId !== sessionId) return
-      void refetch()
+      void refetch(); void refetchReviewedDelivery()
       if (hasCancelledByUserRetryCandidate) void refetchRetryReadiness()
     }
     window.addEventListener('applymate:sessions-changed', refresh)
-    const stopPolling = startApplicationFillRetryPolling(needsApplicationFillRetryReadiness, () => { void refetchRetryReadiness() })
-    return () => { window.removeEventListener('applymate:sessions-changed', refresh); stopPolling() }
-  }, [sessionId, refetch, refetchRetryReadiness, hasCancelledByUserRetryCandidate, needsApplicationFillRetryReadiness])
+    const stopPolling = startApplicationFillRetryPolling(needsApplicationFillRetryReadiness, () => { void refetchRetryReadiness() }); const stopReviewedPolling = startApplicationFillRetryPolling(reviewedCandidate, () => { void refetch(); void refetchReviewedDelivery() })
+    return () => { window.removeEventListener('applymate:sessions-changed', refresh); stopPolling(); stopReviewedPolling() }
+  }, [sessionId, refetch, refetchReviewedDelivery, refetchRetryReadiness, hasCancelledByUserRetryCandidate, needsApplicationFillRetryReadiness, reviewedCandidate])
   async function cancelApplicationTask(id: string) {
     const response = await fetch(`/api/agent/application-tasks?id=${encodeURIComponent(id)}`, { method: 'DELETE' })
     if (response.ok) {
@@ -142,12 +143,13 @@ function SessionFocusPanelInner({ sessionId, onAttentionChange }: { sessionId: s
         {applicationTasks.map(task => {
           const fields = task.status === 'waiting_for_user' && task.checkpoint === 'form_answer_required' ? formQuestionFields(task.question) : []
           const waitId = formWaitId(task.question)
-          const retryableFill = isRetryableApplicationFill(task)
+          const retryableFill = isRetryableApplicationFill(task); const reviewedStatus = !reviewedLoading && !reviewedError ? reviewedFillDeliveryStatus(task, reviewedDelivery?.tasks) : null
           return (
           <div key={task.id} style={rowStyle}>
             <div style={{ minWidth: 0, flex: 1 }}>
               <div style={rowTitleStyle}>{task.job.company} · {task.job.role}</div>
               <div style={rowMetaStyle}>{task.status}{task.checkpoint ? ` · ${task.checkpoint}` : ''}</div>
+              {reviewedStatus && <div style={rowMetaStyle}>{reviewedStatus === 'pending' ? 'Approved. Waiting to start form fill.' : 'Reviewed form fill is unavailable.'}</div>}
               {task.error && <div style={{ ...rowMetaStyle, color: '#d97706' }}>{task.error}</div>}
               {task.status === 'waiting_for_user' && task.checkpoint === 'submission_uncertain' && <SubmissionRecoveryControl sessionId={sessionId} applicationTaskId={task.id} taskStatus={task.status} checkpoint={task.checkpoint} />}
               {fields.length > 0 && !waitId && <div style={{ ...rowMetaStyle, color: '#d97706' }}>This saved form wait is missing its wait ID and cannot be safely resumed.</div>}
