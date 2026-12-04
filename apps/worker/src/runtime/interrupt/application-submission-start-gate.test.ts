@@ -33,7 +33,7 @@ function fixture() {
     if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") calls.push(sql)
     if (sql === "COMMIT" && ++commits === failCommitAt) throw new Error("commit outcome unavailable")
     if (sql === "ROLLBACK" && ++rollbacks === failRollbackAt) throw new Error("rollback failed")
-    return { rows: [], rowCount: 1 }
+    return { rows: [], rowCount: 1, command: sql }
   })
   const release = vi.fn((_error?: Error | boolean) => {
     if (++releases === failReleaseAt) throw new Error("client disposal failed")
@@ -58,6 +58,105 @@ beforeEach(() => {
 })
 
 describe("staged reviewed submission start gate", () => {
+  it.each(["arm", "grant", "held"] as const)("discards an unconfirmed BEGIN during %s", async phase => {
+    const test = fixture(), gate = createApplicationSubmissionStartGate(test.pool, scope)
+    const original = test.query.getMockImplementation()!
+    let begins = 0
+    const target = phase === "arm" ? 1 : phase === "grant" ? 2 : 3
+    test.query.mockImplementation(async sql => {
+      if (sql === "BEGIN" && ++begins === target) return { rows: [], rowCount: 0, command: "ROLLBACK" }
+      return original(sql)
+    })
+    if (phase === "arm") await expect(gate.arm()).resolves.toBe("uncertain")
+    else {
+      await expect(gate.arm()).resolves.toBe("armed")
+      if (phase === "grant") await expect(gate.grant()).resolves.toBe("uncertain")
+      else { await expect(gate.grant()).resolves.toBe("granted"); await expect(gate.holdGranted()).resolves.toEqual({ state: "uncertain" }) }
+    }
+    if (phase === "arm") await expect(gate.grant()).resolves.toBe("inactive")
+    await expect(gate.holdGranted()).resolves.toEqual({ state: "inactive" })
+    expect(test.release.mock.calls.at(-1)?.[0]).toBe(true)
+  })
+
+  it.each(["arm", "grant", "held"] as const)("never grants capability when %s COMMIT returns ROLLBACK", async phase => {
+    const test = fixture(), gate = createApplicationSubmissionStartGate(test.pool, scope)
+    const original = test.query.getMockImplementation()!
+    let commits = 0
+    const target = phase === "arm" ? 1 : phase === "grant" ? 2 : 3
+    test.query.mockImplementation(async sql => {
+      if (sql === "COMMIT" && ++commits === target) return { rows: [], rowCount: 0, command: "ROLLBACK" }
+      return original(sql)
+    })
+    if (phase === "arm") {
+      await expect(gate.arm()).resolves.toBe("uncertain")
+      await expect(gate.grant()).resolves.toBe("inactive")
+    } else {
+      await expect(gate.arm()).resolves.toBe("armed")
+      if (phase === "grant") await expect(gate.grant()).resolves.toBe("uncertain")
+      else {
+        await expect(gate.grant()).resolves.toBe("granted")
+        const held = await gate.holdGranted()
+        if (held.state !== "ready") throw new Error("Missing test hold")
+        await expect(held.release(true)).resolves.toBe("uncertain")
+        await expect(held.release(true)).resolves.toBe("uncertain")
+      }
+    }
+    await expect(gate.holdGranted()).resolves.toEqual({ state: "inactive" })
+    expect(test.release.mock.calls.at(-1)?.[0]).toBe(true)
+  })
+
+  it.each(["missing", "unexpected"] as const)("does not grant when the COMMIT command is %s", async fault => {
+    const test = fixture(), gate = createApplicationSubmissionStartGate(test.pool, scope)
+    const original = test.query.getMockImplementation()!
+    test.query.mockImplementation(async sql => sql === "COMMIT"
+      ? { rows: [], rowCount: 0, command: fault === "missing" ? undefined as unknown as string : "OTHER" } : original(sql))
+    await expect(gate.arm()).resolves.toBe("uncertain")
+    await expect(gate.grant()).resolves.toBe("inactive")
+    expect(test.release).toHaveBeenCalledWith(true)
+  })
+
+  it("refuses an unconfirmed ROLLBACK and discards the connection", async () => {
+    const test = fixture(), gate = createApplicationSubmissionStartGate(test.pool, scope)
+    spies.inspect.mockResolvedValueOnce({ kind: "inactive" })
+    const original = test.query.getMockImplementation()!
+    test.query.mockImplementation(async sql => sql === "ROLLBACK" ? { rows: [], rowCount: 0, command: "OTHER" } : original(sql))
+    await expect(gate.arm()).resolves.toBe("uncertain")
+    await expect(gate.grant()).resolves.toBe("inactive")
+    expect(test.release).toHaveBeenCalledWith(true)
+  })
+
+  it("keeps a held release uncertain when ROLLBACK returns another command", async () => {
+    const test = fixture(), gate = createApplicationSubmissionStartGate(test.pool, scope)
+    await gate.arm(); await gate.grant()
+    const held = await gate.holdGranted()
+    if (held.state !== "ready") throw new Error("Missing test hold")
+    const original = test.query.getMockImplementation()!
+    test.query.mockImplementation(async sql => sql === "ROLLBACK" ? { rows: [], rowCount: 0, command: "OTHER" } : original(sql))
+    await expect(held.release(false)).resolves.toBe("uncertain")
+    await expect(held.release(true)).resolves.toBe("uncertain")
+    expect(test.release.mock.calls.at(-1)?.[0]).toBe(true)
+    expect(test.query.mock.calls.filter(([sql]) => sql === "ROLLBACK")).toHaveLength(1)
+  })
+
+  it("discards a connection when BEGIN throws", async () => {
+    const test = fixture(), gate = createApplicationSubmissionStartGate(test.pool, scope)
+    test.query.mockImplementation(async sql => { if (sql === "BEGIN") throw new Error("connection lost"); return { rows: [], rowCount: 0, command: sql } })
+    await expect(gate.arm()).resolves.toBe("uncertain")
+    await expect(gate.grant()).resolves.toBe("inactive")
+    expect(test.release).toHaveBeenCalledWith(true)
+  })
+
+  it("does not reuse or concurrently issue an arm capability", async () => {
+    const test = fixture(), gate = createApplicationSubmissionStartGate(test.pool, scope)
+    let finish!: (value: unknown) => void
+    spies.inspect.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const first = gate.arm()
+    await vi.waitFor(() => expect(spies.inspect).toHaveBeenCalledOnce())
+    await expect(gate.arm()).resolves.toBe("inactive")
+    finish({ kind: "current", proof }); await expect(first).resolves.toBe("armed")
+    await expect(gate.grant()).resolves.toBe("granted")
+  })
+
   it("commits the exact marker and armed receipt together, then binds grant to that proof", async () => {
     const test = fixture(), gate = createApplicationSubmissionStartGate(test.pool, scope)
     await expect(gate.arm()).resolves.toBe("armed")
@@ -127,6 +226,7 @@ describe("staged reviewed submission start gate", () => {
     await expect(uncertainGate.grant()).resolves.toBe("uncertain")
     await expect(uncertainGate.holdGranted()).resolves.toEqual({ state: "inactive" })
     expect(uncertain.connect).toHaveBeenCalledTimes(2)
+    expect(uncertain.release.mock.calls.at(-1)?.[0]).toBe(true)
     expect(spies.hasGrant).not.toHaveBeenCalled()
   })
 
@@ -170,6 +270,7 @@ describe("staged reviewed submission start gate", () => {
     await expect(gate.holdGranted()).resolves.toEqual({ state: "inactive" })
     expect(test.calls).toEqual(["BEGIN", "COMMIT", "BEGIN", "COMMIT", "BEGIN", "COMMIT", "ROLLBACK"])
     expect(test.release).toHaveBeenCalledTimes(3)
+    expect(test.release.mock.calls[2]?.[0]).toBe(true)
   })
 
   it("discards clients after rollback failure in setup and held cleanup", async () => {
@@ -272,6 +373,7 @@ describe("staged reviewed submission start gate", () => {
     expect(test.calls).toEqual(["BEGIN", "COMMIT", "ROLLBACK"])
     expect(spies.inspect).toHaveBeenCalledOnce()
     expect(spies.record).toHaveBeenCalledOnce()
+    expect(test.release).toHaveBeenCalledWith(true)
   })
 
   it("rejects mismatched Turn scope before inspecting request state", async () => {

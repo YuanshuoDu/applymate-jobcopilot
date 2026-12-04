@@ -37,11 +37,13 @@ export function createApplicationSubmissionStartGate(
 ): ApplicationSubmissionStartGate {
   let armedProof: SubmissionRequestProof | undefined
   let freshGrantProof: SubmissionRequestProof | undefined
+  let armAttempted = false
   let grantAttempted = false
   let holdAttempted = false
   const gate: ApplicationSubmissionStartGate = {
     arm: async () => {
-      if (grantAttempted) return "inactive"
+      if (armAttempted || grantAttempted) return "inactive"
+      armAttempted = true
       const outcome = await inTransaction(pool, scope.userId, client => arm(client))
       if (outcome.kind === "uncertain") return "uncertain"
       if (outcome.kind === "committed" && outcome.result === "armed" && outcome.value?.kind === "reviewed") {
@@ -113,12 +115,13 @@ async function acquireGrantedBoundary(
   }
   const rollback = async (): Promise<void> => {
     if (!client || !open) return
-    try { await client.query("ROLLBACK"); open = false }
-    catch { discardClient = true; open = false }
+    try { if ((await client.query("ROLLBACK")).command !== "ROLLBACK") discardClient = true }
+    catch { discardClient = true }
+    finally { open = false }
   }
   try {
     client = await pool.connect()
-    try { await client.query("BEGIN"); open = true }
+    try { if ((await client.query("BEGIN")).command !== "BEGIN") throw new Error("begin_unconfirmed"); open = true }
     catch (error: unknown) { discardClient = true; throw error }
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
     const observed = await inspectApplicationSubmitRequestFence(pool, client, scope, {
@@ -136,10 +139,13 @@ async function acquireGrantedBoundary(
         let result: "committed" | "rolled_back" | "uncertain" = "uncertain"
         try {
           if (commit) {
-            await client!.query("COMMIT"); open = false; result = "committed"
+            try {
+              if ((await client!.query("COMMIT")).command !== "COMMIT") throw new Error("commit_unconfirmed")
+              open = false; result = "committed"
+            } catch (error: unknown) { discardClient = true; throw error }
           } else {
-            try { await client!.query("ROLLBACK"); open = false; result = "rolled_back" }
-            catch { discardClient = true; open = false }
+            await rollback()
+            if (!discardClient) result = "rolled_back"
           }
         } catch {
           await rollback()
@@ -169,12 +175,13 @@ async function inTransaction<T extends string, V = undefined>(
   let outcome: TransactionOutcome<T, V> = { kind: "uncertain" }
   const rollback = async (): Promise<void> => {
     if (!client || !open) return
-    try { await client.query("ROLLBACK"); open = false }
-    catch { discardClient = true; open = false }
+    try { if ((await client.query("ROLLBACK")).command !== "ROLLBACK") discardClient = true }
+    catch { discardClient = true }
+    finally { open = false }
   }
   try {
     client = await pool.connect()
-    try { await client.query("BEGIN"); open = true }
+    try { if ((await client.query("BEGIN")).command !== "BEGIN") throw new Error("begin_unconfirmed"); open = true }
     catch (error: unknown) { discardClient = true; throw error }
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", userId])
     const decision = await work(client)
@@ -183,7 +190,10 @@ async function inTransaction<T extends string, V = undefined>(
       outcome = discardClient ? { kind: "uncertain" }
         : { kind: "rolled_back", result: decision.result, ...(decision.value === undefined ? {} : { value: decision.value }) }
     } else {
-      await client.query("COMMIT"); open = false
+      try {
+        if ((await client.query("COMMIT")).command !== "COMMIT") throw new Error("commit_unconfirmed")
+        open = false
+      } catch (error: unknown) { discardClient = true; throw error }
       outcome = { kind: "committed", result: decision.result, ...(decision.value === undefined ? {} : { value: decision.value }) }
     }
   } catch {

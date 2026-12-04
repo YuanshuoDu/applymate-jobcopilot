@@ -41,7 +41,7 @@ async function fixture() {
     if (sql === "BEGIN") calls.push("begin")
     if (sql === "COMMIT") { calls.push("commit"); await onCommit() }
     if (sql === "ROLLBACK") { calls.push("rollback"); await onRollback() }
-    return { rows: [], rowCount: 1 }
+    return { rows: [], rowCount: 1, command: sql }
   })
   const release = vi.fn((_discard?: boolean) => { calls.push("release") })
   const client = { query, release } as unknown as PoolClient
@@ -73,7 +73,7 @@ async function fixture() {
   } satisfies CooperativeHeldSubmissionTransport
   const stop = new AbortController()
   const input = { gate, attemptToken, transport, signal: stop.signal }
-  return { calls, connect, release, gate, stop, transport, entered, acknowledgement, closing, termination, onCommit, onRollback, input,
+  return { calls, query, connect, release, gate, stop, transport, entered, acknowledgement, closing, termination, onCommit, onRollback, input,
     run: () => acknowledgeHeldApplicationSubmission(input) }
 }
 
@@ -91,6 +91,17 @@ afterEach(() => {
 })
 
 describe("private held submission acknowledgement", () => {
+  it("does not report an acknowledgement when held COMMIT actually returns ROLLBACK", async () => {
+    const test = await fixture()
+    const original = test.query.getMockImplementation()!
+    test.query.mockImplementation(async sql => sql === "COMMIT"
+      ? { rows: [], rowCount: 0, command: "ROLLBACK" } : original(sql))
+    const work = test.run()
+    await test.entered.promise
+    test.acknowledgement.resolve(started)
+    await expect(work).resolves.toEqual({ state: "uncertain", reason: "release_uncertain" })
+    expect(test.release).toHaveBeenCalledWith(true)
+  })
   it("awaits the exact ACK under the real held grant, commits once and returns only dispatch acknowledgement", async () => {
     const test = await fixture()
     const result = test.run()
