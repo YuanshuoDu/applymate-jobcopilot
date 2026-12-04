@@ -29,6 +29,7 @@ describe("pre-agenda model failure proof", () => {
     expect(mocks.lock).toHaveBeenCalledOnce()
     expect(query.mock.calls[1]?.[0]).toContain('LIMIT 3')
     expect(query.mock.calls[1]?.[0]).not.toMatch(/event\."taskId"\s+(?:IS|=)/)
+    expect(query.mock.calls[1]?.[0]).toContain('event."causationId" IN (SELECT candidate."id"')
   })
 
   it.each([
