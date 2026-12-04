@@ -99,12 +99,14 @@ export async function recordActiveReviewedFillSubmitGeneration(client: PoolClien
         AND f."status"='completed' AND f."attemptCount"=$22 AND f."leaseOwner" IS NULL AND f."leaseExpiresAt" IS NULL AND f."interruptRequestedAt" IS NULL)
       AND EXISTS (SELECT 1 FROM "application_task_events" WHERE "id"=$23 AND "taskId"=$5 AND "type"='submission_execution_started'
         AND "actor"='worker' AND "body"='Submit execution started' AND "data"=$24::jsonb)
-      AND NOT EXISTS (SELECT 1 FROM "application_task_events" WHERE "taskId"=$5 AND "type"=$2) RETURNING "id"`,
+      AND NOT EXISTS (SELECT 1 FROM "application_task_events" prior WHERE prior."taskId"=$5 AND prior."type"=$2
+        AND (prior."id"=$1 OR prior."data"->>'fillTurnId'=$9 OR prior."data"->>'workerTaskId'=$10
+          OR prior."data"->>'approvalId'=$25 OR prior."data"->>'executionId'=$26)) RETURNING "id"`,
     [eventId(scope.executionId), ACTIVE_REVIEWED_FILL_SUBMIT_GENERATION_EVENT, EVENT_BODY, JSON.stringify(data), scope.applicationTaskId,
       scope.userId, scope.jobId, scope.sessionId, scope.fillTurnId, scope.workerTaskId, scope.turnId, candidate.rootTaskId,
       candidate.turnOwnerId, candidate.turnLeaseVersion, candidate.turnLeaseStartedAt, candidate.turnLeaseExpiresAt,
       candidate.turnRevision, candidate.rootAttemptCount, candidate.rootLeaseOwnerId, candidate.rootLeaseExpiresAt,
-      candidate.fillerTaskId, candidate.fillerAttemptCount, startEventId, JSON.stringify(startMarker(scope))])
+      candidate.fillerTaskId, candidate.fillerAttemptCount, startEventId, JSON.stringify(startMarker(scope)), scope.approvalId, scope.executionId])
   return inserted.rowCount === 1 && inserted.rows[0]?.id === eventId(scope.executionId)
 }
 
@@ -112,11 +114,13 @@ export async function recordActiveReviewedFillSubmitGeneration(client: PoolClien
 export async function readActiveReviewedFillSubmitGenerationReceipt(client: PoolClient, scope: ApplicationSubmissionStartScope,
   proof: SubmissionRequestProof): Promise<ActiveReviewedFillSubmitGeneration | null> {
   if (proof.kind !== "reviewed" || !validScope(scope) || !validReviewedProof(proof)) return null
-  const result = await client.query<EventRow>(`SELECT "id","actor","body","data" FROM "application_task_events" WHERE "taskId"=$1 AND "type"=$2 LIMIT 2`,
-    [scope.applicationTaskId, ACTIVE_REVIEWED_FILL_SUBMIT_GENERATION_EVENT])
-  const event = result.rows[0]; const parsed = event?.data ? parseReceipt(event.data) : null
-  return result.rows.length === 1 && event?.actor === "worker" && event.body === EVENT_BODY && parsed
-    && event.id === eventId(scope.executionId) && sameScope(parsed, scope) && sameProof(parsed, proof) ? parsed : null
+  const rows = await client.query<EventRow>(`SELECT "id","actor","body","data" FROM "application_task_events" WHERE "taskId"=$1 AND "type"=$2
+    AND ("id"=$3 OR "data"->>'fillTurnId'=$4 OR "data"->>'workerTaskId'=$5 OR "data"->>'approvalId'=$6 OR "data"->>'executionId'=$7) LIMIT 2`,
+    [scope.applicationTaskId, ACTIVE_REVIEWED_FILL_SUBMIT_GENERATION_EVENT, eventId(scope.executionId), scope.fillTurnId,
+      scope.workerTaskId, scope.approvalId, scope.executionId])
+  const row = rows.rows[0]; const receipt = row?.actor === "worker" && row.body === EVENT_BODY ? parseReceipt(row.data) : null
+  return rows.rows.length === 1 && row?.id === eventId(scope.executionId) && receipt
+    && sameScope(receipt, scope) && sameProof(receipt, proof) ? receipt : null
 }
 
 function parseReceipt(value: unknown): ActiveReviewedFillSubmitGeneration | null {

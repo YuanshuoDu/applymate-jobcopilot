@@ -36,17 +36,37 @@ const candidate = {
   turnRevision: 7, rootAttemptCount: 1, rootLeaseOwnerId: "worker-owner-2", rootLeaseExpiresAt: ownerExpiry,
   fillerTaskId: "filler-1", fillerAttemptCount: 2,
 }
+type EventRow = { id: string; actor: string; body: string; data: unknown }
+type ReviewedProofForTest = { kind: "reviewed"; sourceTurnId: string; reservationId: string; artifactHash: string; consumedAt: string }
+type CandidateForTest = Omit<typeof candidate, "sourceTurnId"> & { sourceTurnId: string }
+
+function receiptRow(scopeValue: ApplicationSubmissionStartScope, proofValue: ReviewedProofForTest = proof, candidateValue: CandidateForTest = candidate): EventRow {
+  return { id: `evt_reviewed_submit_generation_${scopeValue.executionId}`, actor: "worker", body: "Active reviewed Fill submit generation captured",
+    data: { schemaVersion: ACTIVE_REVIEWED_FILL_SUBMIT_GENERATION_SCHEMA, ...candidateValue,
+      userId: scopeValue.userId, sessionId: scopeValue.sessionId, turnId: scopeValue.turnId, fillTurnId: scopeValue.fillTurnId,
+      applicationTaskId: scopeValue.applicationTaskId, jobId: scopeValue.jobId, workerTaskId: scopeValue.workerTaskId,
+      approvalId: scopeValue.approvalId, constraintHash: scopeValue.constraintHash, reservationId: proofValue.reservationId,
+      artifactHash: proofValue.artifactHash, consumedAt: proofValue.consumedAt, executionId: scopeValue.executionId,
+      startEventId: `evt_${scopeValue.executionId}` } }
+}
 
 function fakeClient(options: {
-  turn?: FakeTurn | null; root?: FakeRoot | null; fillerCount?: number; insertCount?: number; receiptRows?: unknown[]
+  turn?: FakeTurn | null; root?: FakeRoot | null; fillerCount?: number; insertCount?: number; receiptRows?: EventRow[]
 } = {}) {
   let inserted: { id: string; actor: string; body: string; data: unknown } | null = null
   const calls: Array<{ sql: string; values?: unknown[] }> = []
   const query = vi.fn(async (sql: string, values?: unknown[]) => {
     calls.push({ sql, values })
     if (sql.startsWith('INSERT INTO "application_task_events"')) {
-      if ((options.insertCount ?? 1) !== 1) return { rows: [], rowCount: options.insertCount ?? 0 }
-      inserted = { id: String(values?.[0]), actor: "worker", body: String(values?.[2]), data: JSON.parse(String(values?.[3])) as unknown }
+      const data = JSON.parse(String(values?.[3])) as Record<string, unknown>
+      const priorRows = [...(options.receiptRows ?? []), ...(inserted ? [inserted] : [])]
+      const conflict = priorRows.some(row => {
+        const prior = row.data && typeof row.data === "object" ? row.data as Record<string, unknown> : {}
+        return row.id === values?.[0] || prior.fillTurnId === values?.[8] || prior.workerTaskId === values?.[9]
+          || prior.approvalId === values?.[24] || prior.executionId === values?.[25]
+      })
+      if ((options.insertCount ?? 1) !== 1 || conflict) return { rows: [], rowCount: options.insertCount ?? 0 }
+      inserted = { id: String(values?.[0]), actor: "worker", body: String(values?.[2]), data }
       return { rows: [{ id: inserted.id }], rowCount: 1 }
     }
     if (sql.includes('FROM "agent_sessions"')) return { rows: [{ status: "running" }], rowCount: 1 }
@@ -54,8 +74,13 @@ function fakeClient(options: {
     if (sql.includes('FROM "sub_agent_tasks"') && sql.includes("filler.")) return { rows: (options.fillerCount ?? 1) === 1 ? [{ id: "filler-1", attemptCount: 2 }] : [{ id: "filler-1", attemptCount: 2 }, { id: "filler-2", attemptCount: 1 }], rowCount: options.fillerCount ?? 1 }
     if (sql.includes('FROM "sub_agent_tasks"')) return { rows: options.root === null ? [] : [options.root ?? root], rowCount: options.root === null ? 0 : 1 }
     if (sql.includes('FROM "application_task_events"')) {
-      if (options.receiptRows) return { rows: options.receiptRows, rowCount: options.receiptRows.length }
-      return { rows: inserted ? [inserted] : [], rowCount: inserted ? 1 : 0 }
+      const rows = [...(options.receiptRows ?? []), ...(inserted ? [inserted] : [])]
+      const relevant = rows.filter(row => {
+        const data = row.data && typeof row.data === "object" ? row.data as Record<string, unknown> : {}
+        return row.id === values?.[2] || data.fillTurnId === values?.[3] || data.workerTaskId === values?.[4]
+          || data.approvalId === values?.[5] || data.executionId === values?.[6]
+      }).slice(0, 2)
+      return { rows: relevant, rowCount: relevant.length }
     }
     throw new Error("unexpected query")
   })
@@ -122,6 +147,10 @@ describe("active reviewed Fill submit generation receipt", () => {
     expect(insert?.sql).toContain('r."attemptCount"=$18')
     expect(insert?.sql).toContain('"type"=\'submission_execution_started\'')
     expect(insert?.sql).toContain('NOT EXISTS (SELECT 1 FROM "application_task_events"')
+    expect(insert?.sql).toContain('prior."id"=$1 OR prior."data"->>\'fillTurnId\'=$9')
+    expect(insert?.sql).toContain('prior."data"->>\'workerTaskId\'=$10')
+    expect(insert?.sql).toContain('prior."data"->>\'approvalId\'=$25')
+    expect(insert?.sql).toContain('prior."data"->>\'executionId\'=$26')
     expect(insert?.values?.[1]).toBe(ACTIVE_REVIEWED_FILL_SUBMIT_GENERATION_EVENT)
     expect(insert?.values?.[0]).toBe("evt_reviewed_submit_generation_execution-1")
     const saved = fake.inserted?.data as Record<string, unknown>
@@ -154,6 +183,48 @@ describe("active reviewed Fill submit generation receipt", () => {
     await expect(readActiveReviewedFillSubmitGenerationReceipt(fake.client, { ...scope, userId: "other-user" }, proof)).resolves.toBeNull()
     await expect(readActiveReviewedFillSubmitGenerationReceipt(fake.client, scope, { ...proof, reservationId: "other" })).resolves.toBeNull()
     await expect(readActiveReviewedFillSubmitGenerationReceipt(fake.client, scope, { kind: "legacy" })).resolves.toBeNull()
+  })
+
+  it("allows an acknowledged disjoint predecessor while binding the successor to its current attempt", async () => {
+    const priorScope = { ...scope, turnId: "turn-before", fillTurnId: "turn-before", workerTaskId: "worker-before",
+      approvalId: "approval-before", executionId: "execution-before" }
+    const priorProof = { ...proof, sourceTurnId: "source-before", reservationId: "reservation-before",
+      artifactHash: "c".repeat(64), consumedAt: "2030-01-01T00:01:00.000Z" }
+    const prior = receiptRow(priorScope, priorProof, { ...candidate, sourceTurnId: priorProof.sourceTurnId })
+    const recoveryAcknowledgement = { id: "recovery-event-1", actor: "user",
+      body: "Candidate confirmed after checking the employer site that no application was present; this is a user attestation, not provider proof.",
+      data: { applicationTaskId: scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId, sessionId: scope.sessionId,
+        oldFillTurnId: priorScope.fillTurnId, approvalId: priorScope.approvalId, receiptId: priorScope.approvalId,
+        constraintHash: priorScope.constraintHash, workerTaskId: priorScope.workerTaskId, requestId: "recovery-request-1",
+        confirmedNotReceived: true, newFillTurnId: scope.fillTurnId } }
+
+    const writer = fakeClient({ receiptRows: [prior] })
+    await expect(recordActiveReviewedFillSubmitGeneration(writer.client, scope, proof, candidate)).resolves.toBe(true)
+    const insert = writer.calls.find(call => call.sql.startsWith('INSERT INTO "application_task_events"'))
+    expect(insert?.values?.slice(8, 10)).toEqual([scope.fillTurnId, scope.workerTaskId])
+    expect(insert?.values?.[24]).toBe(scope.approvalId)
+    expect(insert?.values?.[25]).toBe(scope.executionId)
+    expect(recoveryAcknowledgement.data).toMatchObject({ oldFillTurnId: priorScope.fillTurnId, newFillTurnId: scope.fillTurnId,
+      workerTaskId: priorScope.workerTaskId, approvalId: priorScope.approvalId, confirmedNotReceived: true })
+
+    const reader = fakeClient({ receiptRows: [prior, receiptRow(scope)] })
+    await expect(readActiveReviewedFillSubmitGenerationReceipt(reader.client, scope, proof)).resolves.toMatchObject({
+      fillTurnId: scope.fillTurnId, workerTaskId: scope.workerTaskId, approvalId: scope.approvalId, executionId: scope.executionId,
+    })
+    const read = reader.calls.find(call => call.sql.startsWith('SELECT "id","actor","body","data"'))
+    expect(read?.sql).toContain('"id"=$3 OR "data"->>\'fillTurnId\'=$4')
+    expect(read?.sql).toContain('"data"->>\'executionId\'=$7')
+  })
+
+  it("fails closed for a duplicate, partially overlapping, or malformed current receipt", async () => {
+    const duplicate = receiptRow(scope)
+    const partial = receiptRow({ ...scope, executionId: "execution-old" })
+    const malformed = { ...duplicate, data: { schemaVersion: "future", fillTurnId: scope.fillTurnId } }
+    for (const receiptRows of [[duplicate, duplicate], [partial], [malformed]]) {
+      const variant = fakeClient({ receiptRows })
+      await expect(recordActiveReviewedFillSubmitGeneration(variant.client, scope, proof, candidate)).resolves.toBe(false)
+      await expect(readActiveReviewedFillSubmitGenerationReceipt(variant.client, scope, proof)).resolves.toBeNull()
+    }
   })
 
   it("rejects duplicate, unknown-schema, and open-ended receipt data", async () => {
