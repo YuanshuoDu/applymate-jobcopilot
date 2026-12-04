@@ -72,6 +72,7 @@ describe("completed Fill exact Stop settlement", () => {
     expect(mocks.ledgerStop).toHaveBeenCalledOnce()
     expect(mocks.ledgerStop.mock.calls[0]?.[0]).toBe(f.client)
     expect(mocks.ledgerStop.mock.calls[0]?.[2]).toBe("attempt")
+    expect(mocks.ledgerStop.mock.calls[0]?.[3]).toBe("fresh")
     const attempt = f.query.mock.calls.findIndex(([sql]) => /UPDATE\s+"?submission_attempt"?/i.test(sql))
     const task = f.query.mock.calls.findIndex(([sql]) => /UPDATE\s+"?application_tasks"?/i.test(sql))
     expect(f.query.mock.invocationCallOrder[attempt]).toBeLessThan(mocks.ledgerStop.mock.invocationCallOrder[0]!)
@@ -91,6 +92,7 @@ describe("completed Fill exact Stop settlement", () => {
     f.query.mockClear(); mocks.ledgerStop.mockClear()
     await expect(settleCompletedFillStop(f.pool, scope, f.binding, ledger)).resolves.toBe("stopped")
     expect(mocks.ledgerStop).toHaveBeenCalledOnce()
+    expect(mocks.ledgerStop.mock.calls[0]?.[3]).toBe("replay")
     expect(f.query.mock.calls.some(([sql]) => /^UPDATE/i.test(sql))).toBe(false)
   })
   it("closes the reserved attempt and both original rows in the same transaction", async () => {

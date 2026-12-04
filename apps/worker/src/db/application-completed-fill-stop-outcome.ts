@@ -133,14 +133,14 @@ async function settleLocked(pool: Pool, client: PoolClient, scope: Readonly<Appl
   [scope.applicationTaskId, scope.approvalId, scope.workerTaskId, scope.executionId, scope.userId, scope.jobId])
   requireCurrent()
   if (conflicts.rows.length !== 1 || conflicts.rows[0]?.found !== false) return false
-  if (replay) return !ledger || await markCompletedFillExecutionStoppedWithClient(client, ledger, attempt.id)
+  if (replay) return !ledger || await markCompletedFillExecutionStoppedWithClient(client, ledger, attempt.id, "replay")
   const closed = await client.query(`UPDATE "submission_attempt" SET "state"='failed', "errorCode"='user_stopped_before_release', "updatedAt"=NOW()
     WHERE "id"=$1 AND "userId"=$2 AND "jobId"=$3 AND "receiptId"=$4 AND "constraintHash"=$5 AND "artifactHash"=$6
       AND "state"='reserved' AND "responseRef" IS NULL AND "errorCode" IS NULL RETURNING "id"`,
   [attempt.id, scope.userId, scope.jobId, scope.approvalId, scope.constraintHash, attempt.artifactHash])
   requireCurrent()
   if (closed.rowCount !== 1) throw new Error("completed_fill_stop_attempt_changed")
-  if (ledger && !await markCompletedFillExecutionStoppedWithClient(client, ledger, attempt.id)) throw new Error("completed_fill_stop_ledger_changed")
+  if (ledger && !await markCompletedFillExecutionStoppedWithClient(client, ledger, attempt.id, "fresh")) throw new Error("completed_fill_stop_ledger_changed")
   requireCurrent()
   const updated = await client.query(`UPDATE "application_tasks" SET "status"='failed', "checkpoint"='turn_stopped_before_submit',
     "error"=$7, "completedAt"=NOW(), "updatedAt"=NOW() WHERE "id"=$1 AND "userId"=$2 AND "jobId"=$3 AND "sessionId"=$4

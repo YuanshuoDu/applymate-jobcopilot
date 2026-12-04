@@ -5,9 +5,11 @@ DO $$
 DECLARE
   capability oid;
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'applymate_completed_fill_capability') THEN
-    CREATE ROLE applymate_completed_fill_capability NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+  -- A pre-existing role can carry unrelated grants that this installer cannot safely adopt.
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'applymate_completed_fill_capability') THEN
+    RAISE EXCEPTION 'completed_fill_capability_preexisting';
   END IF;
+  CREATE ROLE applymate_completed_fill_capability NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
   SELECT oid INTO capability FROM pg_catalog.pg_roles
     WHERE rolname = 'applymate_completed_fill_capability' AND NOT rolcanlogin AND NOT rolsuper
       AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolinherit AND NOT rolbypassrls;
@@ -89,11 +91,12 @@ END; $$;
 CREATE OR REPLACE FUNCTION public.completed_fill_execution_stop_v1(
   p_id text, p_generation integer, p_user text, p_session text, p_fill text, p_source text,
   p_application text, p_job text, p_approval text, p_worker text, p_execution text,
-  p_constraint text, p_artifact text, p_dispatch text, p_lease_hash text, p_attempt text
+  p_constraint text, p_artifact text, p_dispatch text, p_lease_hash text, p_attempt text, p_replay boolean
 ) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN
-  IF current_setting('app.user_id', true) IS DISTINCT FROM p_user THEN RETURN false; END IF;
-  UPDATE public."submission_execution" AS execution
+  IF current_setting('app.user_id', true) IS DISTINCT FROM p_user OR p_replay IS NULL THEN RETURN false; END IF;
+  IF NOT p_replay THEN
+    UPDATE public."submission_execution" AS execution
     SET "state" = 'stopped', "attemptId" = p_attempt, "updatedAt" = statement_timestamp() AT TIME ZONE 'UTC'
     FROM public."submission_execution_outbox" AS dispatch, public."submission_attempt" AS attempt
     WHERE execution."id" = p_id AND execution."version" = 1 AND execution."generation" = p_generation
@@ -107,7 +110,8 @@ BEGIN
       AND attempt."id" = p_attempt AND attempt."userId" = p_user AND attempt."jobId" = p_job AND attempt."receiptId" = p_approval
       AND attempt."constraintHash" = p_constraint AND attempt."artifactHash" = p_artifact
       AND attempt."state" = 'failed' AND attempt."errorCode" = 'user_stopped_before_release' AND attempt."responseRef" IS NULL;
-  IF FOUND THEN RETURN true; END IF;
+    RETURN FOUND;
+  END IF;
   RETURN EXISTS (
     SELECT 1 FROM public."submission_execution" AS execution
     JOIN public."submission_execution_outbox" AS dispatch ON dispatch."executionId" = execution."id" AND dispatch."generation" = execution."generation"
@@ -195,13 +199,13 @@ $$;
 
 REVOKE ALL ON FUNCTION public.completed_fill_execution_claim_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.completed_fill_execution_unknown_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.completed_fill_execution_stop_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.completed_fill_execution_stop_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.completed_fill_execution_transition_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.completed_fill_execution_recovery_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text) FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO applymate_completed_fill_capability;
 GRANT EXECUTE ON FUNCTION public.completed_fill_execution_claim_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
 GRANT EXECUTE ON FUNCTION public.completed_fill_execution_unknown_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
-GRANT EXECUTE ON FUNCTION public.completed_fill_execution_stop_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
+GRANT EXECUTE ON FUNCTION public.completed_fill_execution_stop_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text, boolean) TO applymate_completed_fill_capability;
 GRANT EXECUTE ON FUNCTION public.completed_fill_execution_transition_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
 GRANT EXECUTE ON FUNCTION public.completed_fill_execution_recovery_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
 
@@ -211,7 +215,7 @@ BEGIN
     REVOKE ALL ON TABLE public."submission_execution", public."submission_execution_outbox" FROM applymate_candidate;
     REVOKE ALL ON FUNCTION public.completed_fill_execution_claim_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
     REVOKE ALL ON FUNCTION public.completed_fill_execution_unknown_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
-    REVOKE ALL ON FUNCTION public.completed_fill_execution_stop_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
+    REVOKE ALL ON FUNCTION public.completed_fill_execution_stop_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text, boolean) FROM applymate_candidate;
     REVOKE ALL ON FUNCTION public.completed_fill_execution_transition_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
     REVOKE ALL ON FUNCTION public.completed_fill_execution_recovery_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
     IF pg_catalog.has_table_privilege('applymate_candidate', 'public.submission_execution', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
@@ -220,7 +224,7 @@ BEGIN
       OR pg_catalog.has_any_column_privilege('applymate_candidate', 'public.submission_execution_outbox', 'SELECT,INSERT,UPDATE,REFERENCES')
       OR pg_catalog.has_function_privilege('applymate_candidate', 'public.completed_fill_execution_claim_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')
       OR pg_catalog.has_function_privilege('applymate_candidate', 'public.completed_fill_execution_unknown_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')
-      OR pg_catalog.has_function_privilege('applymate_candidate', 'public.completed_fill_execution_stop_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')
+      OR pg_catalog.has_function_privilege('applymate_candidate', 'public.completed_fill_execution_stop_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text,boolean)', 'EXECUTE')
       OR pg_catalog.has_function_privilege('applymate_candidate', 'public.completed_fill_execution_transition_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE')
       OR pg_catalog.has_function_privilege('applymate_candidate', 'public.completed_fill_execution_recovery_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text)', 'EXECUTE') THEN
       RAISE EXCEPTION 'completed_fill_candidate_inherited_privilege';
