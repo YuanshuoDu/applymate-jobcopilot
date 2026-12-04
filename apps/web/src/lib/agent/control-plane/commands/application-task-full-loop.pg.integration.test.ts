@@ -1702,6 +1702,8 @@ type ParkedSettledAckReadback = Readonly<{
   turn: ParkedSettledSyntheticReadResult<unknown>
   root: ParkedSettledSyntheticReadResult<unknown>
   steps: ParkedSettledSyntheticReadResult<unknown>
+  turnDispatch?: ParkedSettledSyntheticReadResult<unknown>
+  submitDispatch?: ParkedSettledSyntheticReadResult<unknown>
 }>
 type ParkedSettledSyntheticDiagnostic = Readonly<{
   queueResumeReturned: boolean
@@ -1922,6 +1924,40 @@ function projectParkedSettledAckState(
   return "mismatched"
 }
 
+type ParkedSettledDispatchState = "missing" | "pending" | "published" | "ambiguous" | "unavailable"
+
+function projectParkedSettledDispatchState(read: ParkedSettledSyntheticReadResult<unknown> | undefined,
+  scope: ParkedSettledSyntheticScope, kind: "turn" | "submit"): ParkedSettledDispatchState {
+  if (!read?.available) return "unavailable"
+  const rows = diagnosticRow(read.value)
+  if (rows.state === "missing" || rows.state === "ambiguous") return rows.state
+  if (rows.state !== "one" || !rows.row) return "unavailable"
+  const row = rows.row, payload = jsonRecord(row.payload)
+  if (row.ownerUserId !== scope.userId || row.aggregateId !== scope.sessionId || typeof row.id !== "string" || !row.id
+    || !payload || !Number.isSafeInteger(row.attemptCount) || Number(row.attemptCount) < 0
+    || (row.lastError !== null && typeof row.lastError !== "string")) return "unavailable"
+  if (kind === "turn") {
+    if (row.topic !== "agent.turn.dispatch" || row.idempotencyKey !== `turn-dispatch:${scope.fillTurnId}`
+      || typeof payload.ownerId !== "string" || !payload.ownerId.trim()
+      || !isDeepStrictEqual(payload, { sessionId: scope.sessionId, turnId: scope.fillTurnId, ownerId: payload.ownerId })) return "unavailable"
+  } else {
+    const identity: ApplyTaskSubmitIdentity = { userId: scope.userId, sessionId: scope.sessionId, jobId: scope.jobId,
+      applicationTaskId: scope.applicationTaskId, fillTurnId: scope.fillTurnId, receiptId: scope.approvalId, constraintHash: scope.constraintHash }
+    const digest = createHash("sha256").update(JSON.stringify([scope.applicationTaskId, scope.fillTurnId, scope.approvalId])).digest("hex")
+    const submit = payload.submitPayload
+    if (!isApprovalHash(scope.constraintHash) || !matchesApplyTaskSubmitPayload(submit, identity)) return "unavailable"
+    const { applyUrl, personaId, resumePath, coverLetterPath, dryRun } = submit
+    const expectedSubmit = { ...identity, operation: "submit", applyUrl, personaId, resumePath,
+      ...(coverLetterPath === undefined ? {} : { coverLetterPath }), ...(dryRun === undefined ? {} : { dryRun }) }
+    if (row.topic !== "application.submit.dispatch" || row.id !== scope.dispatchId || row.id !== `application-submit-outbox-${digest}`
+      || row.idempotencyKey !== `application-submit:${digest}` || scope.workerTaskId !== `apply-submit-${digest}`
+      || !isDeepStrictEqual(payload, { ...identity, workerTaskId: scope.workerTaskId, submitPayload: expectedSubmit })) return "unavailable"
+  }
+  if (row.publishedAt === null) return "pending"
+  return row.publishedAt instanceof Date && Number.isFinite(row.publishedAt.getTime()) && Number(row.attemptCount) > 0
+    ? "published" : "unavailable"
+}
+
 function presenceCategory(row: Record<string, unknown> | undefined, field: string): "present" | "absent" | "unavailable" {
   if (!row || !Object.hasOwn(row, field) || row[field] === undefined) return "unavailable"
   return row[field] === null ? "absent" : "present"
@@ -1994,6 +2030,8 @@ function projectParkedSettledAckTimeoutDiagnostic(
   return {
     settledResume: projectParkedSettledAckState(lifecycle.settledResume, database?.settledResume ?? { available: false }),
     settledResumeDetail: lifecycle.settledResumeDetail,
+    turnDispatch: turn.state === "exact" ? projectParkedSettledDispatchState(readback.turnDispatch, scope, "turn") : "unavailable",
+    submitDispatch: turn.state === "exact" ? projectParkedSettledDispatchState(readback.submitDispatch, scope, "submit") : "unavailable",
     turn, root, latestStep,
   }
 }
@@ -2153,6 +2191,8 @@ async function readParkedSettledFinalAckTimeoutDiagnostic(
   try {
     const resumeDigest = createHash("sha256")
       .update(JSON.stringify([scope.applicationTaskId, scope.fillTurnId]), "utf8").digest("hex")
+    const submitDigest = createHash("sha256")
+      .update(JSON.stringify([scope.applicationTaskId, scope.fillTurnId, scope.approvalId]), "utf8").digest("hex")
     const databasePromise = Promise.resolve().then(async (): Promise<ParkedSettledSyntheticDatabase> => {
       const [attempts, events, settledResume] = await Promise.all([
         safeDiagnosticRead(() => testDb.submissionAttempt.findMany({ where: { receiptId: scope.approvalId,
@@ -2178,7 +2218,7 @@ async function readParkedSettledFinalAckTimeoutDiagnostic(
         attempts, events, settledResume }
     })
     const statePromise = Promise.resolve().then(async () => {
-      const [turn, root, steps] = await Promise.all([
+      const [turn, root, steps, turnDispatch, submitDispatch] = await Promise.all([
         safeDiagnosticRead(() => testDb.agentTurn.findMany({ where: { id: scope.fillTurnId, userId: scope.userId,
           sessionId: scope.sessionId, rootTaskId: scope.rootTaskId }, take: 2,
           select: { id: true, userId: true, sessionId: true, rootTaskId: true, status: true,
@@ -2197,8 +2237,30 @@ async function readParkedSettledFinalAckTimeoutDiagnostic(
         safeDiagnosticRead(() => testDb.agentStep.findMany({ where: { sessionId: scope.sessionId, turnId: scope.fillTurnId,
           OR: [{ taskId: scope.rootTaskId }, { taskId: null }] }, orderBy: [{ ordinal: "desc" }, { attempt: "desc" }], take: 2,
           select: { sessionId: true, turnId: true, taskId: true, ordinal: true, attempt: true, status: true } })),
+        safeDiagnosticRead(() => testDb.$queryRaw<Array<Record<string, unknown>>>`
+          SELECT outbox."id", outbox."topic", outbox."aggregateId", outbox."idempotencyKey", outbox."payload",
+            outbox."publishedAt", outbox."attemptCount", outbox."lastError", session."userId" AS "ownerUserId"
+          FROM "agent_outbox" AS outbox
+          JOIN "agent_sessions" AS session ON session."id" = outbox."aggregateId" AND session."userId" = ${scope.userId}
+          JOIN "agent_turns" AS turn ON turn."id" = ${scope.fillTurnId} AND turn."sessionId" = session."id"
+            AND turn."userId" = session."userId" AND turn."rootTaskId" = ${scope.rootTaskId}
+          WHERE outbox."aggregateId" = ${scope.sessionId} AND outbox."topic" = 'agent.turn.dispatch'
+            AND (outbox."idempotencyKey" = ${`turn-dispatch:${scope.fillTurnId}`} OR outbox."payload"->>'turnId' = ${scope.fillTurnId})
+          LIMIT 2`),
+        safeDiagnosticRead(() => testDb.$queryRaw<Array<Record<string, unknown>>>`
+          SELECT outbox."id", outbox."topic", outbox."aggregateId", outbox."idempotencyKey", outbox."payload",
+            outbox."publishedAt", outbox."attemptCount", outbox."lastError", session."userId" AS "ownerUserId"
+          FROM "agent_outbox" AS outbox
+          JOIN "agent_sessions" AS session ON session."id" = outbox."aggregateId" AND session."userId" = ${scope.userId}
+          JOIN "agent_turns" AS turn ON turn."id" = ${scope.fillTurnId} AND turn."sessionId" = session."id"
+            AND turn."userId" = session."userId" AND turn."rootTaskId" = ${scope.rootTaskId}
+          WHERE outbox."aggregateId" = ${scope.sessionId} AND outbox."topic" = 'application.submit.dispatch'
+            AND (outbox."id" = ${scope.dispatchId} OR outbox."id" = ${`application-submit-outbox-${submitDigest}`}
+              OR outbox."idempotencyKey" = ${`application-submit:${submitDigest}`}
+              OR outbox."payload"->>'fillTurnId' = ${scope.fillTurnId})
+          LIMIT 2`),
       ])
-      return { turn, root, steps }
+      return { turn, root, steps, turnDispatch, submitDispatch }
     })
     const [database, states] = await settleParkedSettledSyntheticReadbacks(databasePromise, statePromise)
     return projectParkedSettledAckTimeoutDiagnostic(scope, {
@@ -2206,6 +2268,8 @@ async function readParkedSettledFinalAckTimeoutDiagnostic(
       turn: states.available ? states.value.turn : { available: false },
       root: states.available ? states.value.root : { available: false },
       steps: states.available ? states.value.steps : { available: false },
+      turnDispatch: states.available ? states.value.turnDispatch : { available: false },
+      submitDispatch: states.available ? states.value.submitDispatch : { available: false },
     })
   } catch {
     return projectParkedSettledAckTimeoutDiagnostic(scope, {
@@ -2220,6 +2284,55 @@ describe("Parked settled final acknowledgement timeout diagnostic", () => {
     approvalId: "private-approval", constraintHash: "private-constraint-hash", artifactHash: "private-artifact-hash",
     rootTaskId: "private-root", dispatchId: "private-dispatch" }
   const available = <T>(value: T): ParkedSettledSyntheticReadResult<T> => ({ available: true, value })
+
+  it("classifies the exact Turn and submit dispatch independently without exposing payloads", async () => {
+    const { createSubmitIntent } = await import("@/lib/apply-queue-client")
+    const identity = { userId: scope.userId, sessionId: scope.sessionId, jobId: scope.jobId,
+      applicationTaskId: scope.applicationTaskId, fillTurnId: scope.fillTurnId, receiptId: scope.approvalId,
+      constraintHash: "a".repeat(64) }
+    const submit = createSubmitIntent({ ...identity, operation: "submit", applyUrl: "https://example.test/private",
+      personaId: "private-persona", resumePath: "private-resume" })
+    const exactScope = { ...scope, constraintHash: identity.constraintHash, dispatchId: submit.id,
+      workerTaskId: submit.payload.workerTaskId }
+    const turnRow = { id: "private-turn-dispatch", topic: "agent.turn.dispatch", aggregateId: scope.sessionId,
+      idempotencyKey: `turn-dispatch:${scope.fillTurnId}`,
+      payload: { sessionId: scope.sessionId, turnId: scope.fillTurnId, ownerId: "private-owner" },
+      ownerUserId: scope.userId, publishedAt: null, attemptCount: 0, lastError: null }
+    const submitRow = { ...submit, ownerUserId: scope.userId, publishedAt: null, attemptCount: 0, lastError: null }
+    for (const [kind, row] of [["turn", turnRow], ["submit", submitRow]] as const) {
+      const state = (rows: unknown[]) => projectParkedSettledDispatchState(available(rows), exactScope, kind)
+      expect(state([])).toBe("missing")
+      expect(state([row])).toBe("pending")
+      expect(state([{ ...row, publishedAt: new Date(), attemptCount: 1, lastError: "private-error" }])).toBe("published")
+      expect(state([row, row])).toBe("ambiguous")
+      expect(state([{ ...row, ownerUserId: "foreign-owner" }])).toBe("unavailable")
+      expect(state([{ ...row, aggregateId: "foreign-session" }])).toBe("unavailable")
+      expect(state([{ ...row, idempotencyKey: "wrong-key" }])).toBe("unavailable")
+      expect(state([{ ...row, publishedAt: new Date("invalid"), attemptCount: 1 }])).toBe("unavailable")
+      expect(state([{ ...row, publishedAt: new Date(), attemptCount: 0 }])).toBe("unavailable")
+      expect(projectParkedSettledDispatchState({ available: false }, exactScope, kind)).toBe("unavailable")
+    }
+    expect(projectParkedSettledDispatchState(available([{ ...turnRow,
+      payload: { ...turnRow.payload, turnId: "foreign-turn" } }]), exactScope, "turn")).toBe("unavailable")
+    expect(projectParkedSettledDispatchState(available([{ ...submitRow,
+      payload: { ...submitRow.payload, receiptId: "foreign-approval" } }]), exactScope, "submit")).toBe("unavailable")
+    expect(projectParkedSettledDispatchState(available([{ ...submitRow,
+      payload: { ...submitRow.payload, submitPayload: { ...submitRow.payload.submitPayload, extra: "private" } } }]),
+    exactScope, "submit")).toBe("unavailable")
+
+    const turn = { id: scope.fillTurnId, userId: scope.userId, sessionId: scope.sessionId, rootTaskId: scope.rootTaskId,
+      status: "waiting_for_approval", leaseOwnerId: null, leaseStartedAt: null, leaseExpiresAt: null }
+    const diagnostic = projectParkedSettledAckTimeoutDiagnostic(exactScope, {
+      database: { available: false }, turn: available([turn]), root: { available: false }, steps: { available: false },
+      turnDispatch: available([turnRow]), submitDispatch: available([{ ...submitRow, publishedAt: new Date(), attemptCount: 1 }]),
+    })
+    expect(diagnostic).toMatchObject({ settledResume: "unavailable", turnDispatch: "pending", submitDispatch: "published" })
+    expect(JSON.stringify(diagnostic)).not.toContain("private")
+    expect(projectParkedSettledAckTimeoutDiagnostic(exactScope, {
+      database: { available: false }, turn: available([{ ...turn, userId: "foreign-owner" }]), root: { available: false },
+      steps: { available: false }, turnDispatch: available([turnRow]), submitDispatch: available([submitRow]),
+    })).toMatchObject({ turnDispatch: "unavailable", submitDispatch: "unavailable" })
+  })
 
   it("reports only absent, ambiguous, mismatched, exact pending or exact acknowledged receipt states", () => {
     const pending = { id: "private-receipt", publishedAt: null, attemptCount: 0, lastError: null, payload: "private-payload" }
