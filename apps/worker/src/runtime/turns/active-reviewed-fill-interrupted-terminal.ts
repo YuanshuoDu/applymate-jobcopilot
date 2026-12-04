@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { canonicalJson } from "@jobcopilot/shared"
 import type { PoolClient } from "pg"
+import { updateRootObjectiveHistoryProjection } from "../context/objective-history-projection.js"
 import { appendRootTaskHistoryChronologyWitness, type RootTaskHistoryChronologyLock } from "../context/root-task-history-chronology-witness.js"
 import type { ActiveReviewedFillTerminalTransactionProof } from "./active-reviewed-fill-terminal-claim.js"
 import { readActiveReviewedFillInterruptedStepProof, type ActiveReviewedFillInterruptedStepProof } from "./active-reviewed-fill-interrupted-step-proof.js"
@@ -51,6 +52,8 @@ export async function commitActiveReviewedFillInterruptedTerminalInTransaction(i
   if (!await closeStep(input.client, active.lease, rootTaskId, step, recordedAt)) throw conflict("active reviewed Fill Step close")
   if (!await closeTurn(input.client, active.lease, rootTaskId, recordedAt)) throw conflict("active reviewed Fill Turn close")
   if (!await closeRoot(input.client, active.lease, active.reclaim, recordedAt)) throw conflict("active reviewed Fill Root close")
+  if (!await updateRootObjectiveHistoryProjection(input.client, { userId: active.lease.userId, sessionId: active.lease.sessionId,
+    turnId: active.lease.turnId, rootTaskId }, { terminalEventId: terminalEvent.id })) throw conflict("active reviewed Fill objective history")
   const payload = receiptPayload(active, step, proofHash, recordedAt)
   const pending = await persistReceipt(input.client, active.lease.sessionId, payload)
   if (active.accountingSigner !== undefined && (!active.firstTerminalEventDigest || !await signActiveReviewedFillAccountingWithClient(input.client,

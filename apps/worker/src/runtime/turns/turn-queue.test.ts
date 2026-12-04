@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { generateKeyPairSync } from "node:crypto"
 import type { Pool } from "pg"
 
 const bullMqMocks = vi.hoisted(() => ({ queueConstructor: vi.fn(), workerConstructor: vi.fn(), processor: undefined as undefined | ((job: { data: unknown; attemptsMade: number; id?: string }) => Promise<unknown>) }))
@@ -292,20 +293,31 @@ describe("Turn queue processor", () => {
 
   it("forwards the opt-in only from the actual Worker constructor", async () => {
     const fake = pool(), execute = vi.fn(), exactPool = fake.pool as unknown as Pool
+    const signer = { keyId: "fixture-key", privateKey: generateKeyPairSync("ed25519").privateKey }
     let processor: typeof bullMqMocks.processor
     bullMqMocks.queueConstructor.mockImplementation(() => ({ add: vi.fn(), getJob: vi.fn(), close: vi.fn() }))
     bullMqMocks.workerConstructor.mockImplementation((_name, handler) => { processor = handler; return { close: vi.fn() } })
     activeTerminal.consume.mockReset().mockResolvedValue({ status: "completed", finalItemId: "final", events: [] })
     try {
-      const queue = createTurnQueue({ pool: exactPool, execute, activeReviewedFillTerminalPool: exactPool })
+      const queue = createTurnQueue({ pool: exactPool, execute, activeReviewedFillTerminalPool: exactPool, activeReviewedFillAccountingSigner: signer })
       const data = { turnId: "turn_1", sessionId: "session_1", ownerId: "active-reviewed-fill-recovery:reclaim" }
       const id = turnJobId(data.turnId, 4)
       await expect(processor?.({ data, attemptsMade: 0, id })).resolves.toEqual({ status: "completed" })
-      expect(activeTerminal.consume).toHaveBeenCalledWith(expect.objectContaining({ pool: exactPool, payload: data, jobId: id }))
+      expect(activeTerminal.consume).toHaveBeenCalledWith(expect.objectContaining({ pool: exactPool, payload: data, jobId: id, accountingSigner: signer }))
       expect(fake.calls).toEqual([])
       expect(execute).not.toHaveBeenCalled()
       await queue.close()
     } finally { bullMqMocks.queueConstructor.mockReset(); bullMqMocks.workerConstructor.mockReset() }
+  })
+
+  it("never admits a signer supplied in a queue payload", async () => {
+    const fake = pool(), execute = vi.fn(), exactPool = fake.pool as unknown as Pool
+    const signer = { keyId: "untrusted", privateKey: generateKeyPairSync("ed25519").privateKey }
+    activeTerminal.consume.mockReset()
+    await runTurnJob({ data: { turnId: "turn_1", sessionId: "session_1", ownerId: "active-reviewed-fill-recovery:reclaim", accountingSigner: signer } as never,
+      attemptsMade: 0 }, { pool: exactPool, execute, activeReviewedFillTerminalPool: exactPool })
+    expect(activeTerminal.consume).not.toHaveBeenCalled()
+    expect(execute).not.toHaveBeenCalled()
   })
 
   it.each(["active-reviewed-fill-recovery:", "active-reviewed-fill-recovery:  ", "active-reviewed-fill-recovery:bad:"])(

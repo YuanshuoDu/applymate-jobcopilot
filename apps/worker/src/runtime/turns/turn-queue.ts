@@ -35,6 +35,7 @@ import { attachTurnDispatchStateProbe } from "./recovery-scanner-common.js"
 import { assertCanonicalAutomationMode, releaseCommittedQuestionSteeringRefresh } from "./turn-queue-state-refresh.js"
 import { claimCanonicalTurnQueueLease, markTurnDispatchClaimed, runClaimedApprovedFillTerminalQueueJob, type ApprovedFillTerminalAdmission } from "./turn-queue-admission.js"
 import { routeActiveReviewedFillQueueJob } from "./active-reviewed-fill-terminal-queue-job.js"
+import type { ActiveReviewedFillAccountingSigner } from "./active-reviewed-fill-accounting-signature.js"
 
 export { TURN_INTERRUPT_POLL_INTERVAL_MS } from "./turn-interrupt-probe.js"
 export { markTurnDispatchClaimed } from "./turn-queue-admission.js"
@@ -78,6 +79,8 @@ export interface RunTurnJobOptions {
   approvedFillTerminalAdmission?: ApprovedFillTerminalAdmission
   /** Private opt-in, bound to this Turn worker's exact PostgreSQL pool. */
   activeReviewedFillTerminalPool?: Pool
+  /** Private process-local signer for the guarded active Fill path only. */
+  activeReviewedFillAccountingSigner?: ActiveReviewedFillAccountingSigner
   active?: TurnExecutionRegistry
   /** Optional process-local root shared with TurnCancelService. */
   interrupts?: RootAbortControllerRegistry
@@ -105,7 +108,8 @@ export async function runTurnJob(
     return { status: "dead_lettered", reasonCode: "schema_invalid_payload" }
   }
   const privateResult = await routeActiveReviewedFillQueueJob({ pool: options.pool, terminalPool: options.activeReviewedFillTerminalPool,
-    payload, jobId: job.id, now: options.now ?? (() => new Date()), leaseMs: options.leaseMs ?? TURN_LEASE_WINDOW_MS })
+    payload, jobId: job.id, now: options.now ?? (() => new Date()), leaseMs: options.leaseMs ?? TURN_LEASE_WINDOW_MS,
+    accountingSigner: options.activeReviewedFillAccountingSigner })
   if (privateResult) return privateResult
   if (options.requireCanonicalAutomationMode) await assertCanonicalAutomationMode(options.pool, payload)
   const pollIntervalMs = interruptPollInterval(options.interruptPollMs)
@@ -224,6 +228,7 @@ export function createTurnQueue(options: TurnQueueOptions): { queue: TurnQueueLi
       requireCanonicalAutomationMode: true,
       approvedFillTerminalAdmission: options.approvedFillTerminalAdmission,
       activeReviewedFillTerminalPool: options.activeReviewedFillTerminalPool,
+      activeReviewedFillAccountingSigner: options.activeReviewedFillAccountingSigner,
       waitHandoff: options.waitHandoff,
       active,
       interrupts: options.interrupts,

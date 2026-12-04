@@ -257,14 +257,14 @@ describe("active reviewed Fill terminal claim", () => {
       expect(fake.state.trace).not.toContain("ack")
     },
   )
-  it("rolls back without ACK when the terminal writer rejects a changed observation", async () => {
+  it.each(["terminal_observation_changed", "terminal_projection_unavailable"])("rolls back without ACK when the terminal writer fails: %s", async failure => {
     const fake = makeHarness({ withSigner: true })
     await expect(run(fake, payload, turnJobId(payload.turnId, generation), async (client, lock, capability) => {
       const scoped = inspectActiveReviewedFillTerminalTransactionProof(capability, client, lock)
       expect(scoped?.firstTerminalEventDigest).toBe(firstDigest)
       fake.state.terminalCompleted = true
-      throw new Error("terminal_observation_changed")
-    })).rejects.toThrow("terminal_observation_changed")
+      throw new Error(failure)
+    })).rejects.toThrow(failure)
     expect(fake.state.turn.status).toBe("queued")
     expect(fake.state.terminalCompleted).toBe(false)
     expect(fake.state.trace).not.toContain("ack")

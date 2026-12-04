@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { generateKeyPairSync } from "node:crypto"
 import type { Pool } from "pg"
 import { routeActiveReviewedFillQueueJob } from "./active-reviewed-fill-terminal-queue-job.js"
 import { turnJobId } from "./recovery-scanner-common.js"
@@ -14,6 +15,7 @@ const nowValue = new Date("2026-12-01T10:00:00.000Z")
 const now = vi.fn(() => nowValue)
 const jobId = turnJobId(payload.turnId, 17)
 const input = { pool, terminalPool: pool, payload, jobId, now, leaseMs: 60_000 }
+const signer = { keyId: "fixture-key", privateKey: generateKeyPairSync("ed25519").privateKey }
 
 describe("private active reviewed Fill queue routing", () => {
   beforeEach(() => { vi.clearAllMocks(); mocks.consume.mockReset() })
@@ -40,6 +42,15 @@ describe("private active reviewed Fill queue routing", () => {
     mocks.consume.mockResolvedValueOnce({ status: "completed", finalItemId: "final-1", events: [] })
     await expect(routeActiveReviewedFillQueueJob(input)).resolves.toEqual({ status: "completed" })
     expect(mocks.consume).toHaveBeenCalledExactlyOnceWith({ pool, payload, jobId, now: nowValue, leaseMs: 60_000 })
+  })
+  it("passes the process-local signer only for a reserved owner and exact pool", async () => {
+    mocks.consume.mockResolvedValueOnce({ status: "interrupted" })
+    await expect(routeActiveReviewedFillQueueJob({ ...input, accountingSigner: signer })).resolves.toEqual({ status: "completed" })
+    expect(mocks.consume).toHaveBeenCalledExactlyOnceWith({ pool, payload, jobId, now: nowValue, leaseMs: 60_000, accountingSigner: signer })
+    mocks.consume.mockClear()
+    await expect(routeActiveReviewedFillQueueJob({ ...input, terminalPool: otherPool, accountingSigner: signer })).resolves.toMatchObject({ status: "skipped" })
+    await expect(routeActiveReviewedFillQueueJob({ ...input, payload: { ...payload, ownerId: "ordinary-owner" }, accountingSigner: signer })).resolves.toBeUndefined()
+    expect(mocks.consume).not.toHaveBeenCalled()
   })
   it.each([undefined, "wrong-generation", turnJobId(payload.turnId, 16)])("passes an uncertain job ID through for claim validation", async id => {
     mocks.consume.mockResolvedValueOnce(null)

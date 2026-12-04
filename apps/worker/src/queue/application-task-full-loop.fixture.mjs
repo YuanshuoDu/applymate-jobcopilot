@@ -2,7 +2,7 @@ import { createServer as createHttpsServer } from "node:https"
 import { closeFullLoopFixtureWorker } from "./application-task-full-loop.pre-intent-shutdown.fixture.mjs"
 import { createServer as createHttpServer, request as createHttpRequest } from "node:http"
 import { connect as connectTcp } from "node:net"
-import { createHash } from "node:crypto"
+import { createHash, generateKeyPairSync } from "node:crypto"
 import { chmod, readFile, unlink } from "node:fs/promises"
 import { HOST, REVIEWED_COVER_LETTER, REVIEWED_FILL_BRIDGE_PATH, REVIEWED_SOURCE_GOAL,
   fixtureModel, required, reviewedChildModel, reviewedMultipartFinalGate, reviewedMultipartOriginalPlanGate, reviewedPlanModel, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
@@ -317,9 +317,22 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     const execute = createReviewedTerminalOnlyClaimGate(userId, getApplicationFillTerminalOnlyClaim, say)
     crashTurnQueueFactory = options => createTurnQueue({ ...options, execute, leaseMs: REVIEWED_TERMINAL_ONLY_CRASH_LEASE_MS })
   }
-  const activeFactories = activeReviewedRecovery ? (await import("./application-task-full-loop.active-reviewed-fill-recovery.fixture-support.mjs"))
-    .createActiveReviewedFillRecoveryFactories({ pool, ...(await import("../runtime/turns/turn-queue.ts")),
-      ...(await import("../runtime/turns/recovery-scanner.ts")) }) : undefined
+  let activeFactories
+  if (activeReviewedRecovery) {
+    if (typeof process.send !== "function" || !process.connected) throw new Error("reviewed_active_accounting_ipc_unavailable")
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519")
+    const keyId = "reviewed-active-accounting-fixture-v1"
+    const publicKeyPem = publicKey.export({ type: "spki", format: "pem" })
+    await new Promise((resolve, reject) => {
+      process.send({ type: "reviewed-active-accounting-public-key", keyId, publicKey: publicKeyPem }, error => {
+        if (error || !process.connected) reject(new Error("reviewed_active_accounting_ipc_unavailable"))
+        else resolve()
+      })
+    })
+    activeFactories = (await import("./application-task-full-loop.active-reviewed-fill-recovery.fixture-support.mjs"))
+      .createActiveReviewedFillRecoveryFactories({ pool, accountingSigner: { keyId, privateKey },
+        ...(await import("../runtime/turns/turn-queue.ts")), ...(await import("../runtime/turns/recovery-scanner.ts")) })
+  }
   const flags = { ...resolveProductionAgentFlags(), taskGraphPlanningEnabled: true, childExecutionEnabled: !activeReviewedRecovery,
     coordinationEnabled: !activeReviewedRecovery, consumeWaitOutcomes: !activeReviewedRecovery, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false }
   const taskGraphCommandPort = flags.taskGraphPlanningEnabled

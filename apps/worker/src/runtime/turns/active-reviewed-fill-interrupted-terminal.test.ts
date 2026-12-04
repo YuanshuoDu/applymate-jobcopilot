@@ -12,10 +12,11 @@ import {
   type ActiveReviewedFillInterruptedTerminalResult,
 } from "./active-reviewed-fill-interrupted-terminal.js"
 
-const deps = vi.hoisted(() => ({ inspect: vi.fn(), step: vi.fn(), sign: vi.fn(), event: vi.fn(), witness: vi.fn() }))
+const deps = vi.hoisted(() => ({ inspect: vi.fn(), step: vi.fn(), sign: vi.fn(), event: vi.fn(), witness: vi.fn(), projection: vi.fn() }))
 vi.mock("./active-reviewed-fill-terminal-claim.js", () => ({ inspectActiveReviewedFillTerminalTransactionProof: deps.inspect }))
 vi.mock("./active-reviewed-fill-interrupted-step-proof.js", () => ({ readActiveReviewedFillInterruptedStepProof: deps.step }))
 vi.mock("./active-reviewed-fill-accounting-signature.js", () => ({ signActiveReviewedFillAccountingWithClient: deps.sign }))
+vi.mock("../context/objective-history-projection.js", () => ({ updateRootObjectiveHistoryProjection: deps.projection }))
 vi.mock("./turn-engine-terminal-transaction.js", async importOriginal => ({
   ...await importOriginal<typeof import("./turn-engine-terminal-transaction.js")>(), appendTerminalEvent: deps.event,
 }))
@@ -113,6 +114,7 @@ describe("interrupted terminal signature handoff", () => {
     deps.step.mockResolvedValue(step)
     deps.event.mockImplementation(async (_client, event) => event)
     deps.witness.mockResolvedValue(undefined)
+    deps.projection.mockResolvedValue(true)
     deps.sign.mockResolvedValue({ id: "signed-1" })
   })
   it("passes the locked persisted pending row, original proof, lease and observation to the signer on the same client", async () => {
@@ -123,6 +125,8 @@ describe("interrupted terminal signature handoff", () => {
     expect(result.status).toBe("interrupted")
     expect(deps.sign).toHaveBeenCalledOnce()
     expect(deps.sign).toHaveBeenCalledWith(client, { pending: saved(), proof, lease, firstTerminalEventDigest: digest, signer })
+    expect(deps.projection).toHaveBeenCalledExactlyOnceWith(client, { userId: lease.userId, sessionId: lease.sessionId,
+      turnId: lease.turnId, rootTaskId: "root-1" }, { terminalEventId: `turn:${lease.turnId}:event:turn-interrupted` })
     expect(deps.witness).toHaveBeenCalledOnce()
   })
   it.each(["unavailable", "throws"])("does not return success when signing %s", async mode => {
@@ -145,6 +149,14 @@ describe("interrupted terminal signature handoff", () => {
     deps.inspect.mockReturnValue(undefined)
     await expect(commitActiveReviewedFillInterruptedTerminalInTransaction({ client, chronologyLock: lock as never, capability: capability as never })).rejects.toThrow()
     expect(query).not.toHaveBeenCalled()
+  })
+  it("rejects an unconfirmed terminal projection before receipt or signature", async () => {
+    const { client, saved } = writerClient()
+    deps.inspect.mockReturnValue({ ...scoped, firstTerminalEventDigest: digest, accountingSigner: signer })
+    deps.projection.mockResolvedValueOnce(false)
+    await expect(commitActiveReviewedFillInterruptedTerminalInTransaction({ client, chronologyLock: lock as never, capability: capability as never })).rejects.toThrow()
+    expect(saved()).toBeUndefined()
+    expect(deps.sign).not.toHaveBeenCalled()
   })
   it("retains the original writer behavior when no signer is configured", async () => {
     const { client } = writerClient()
