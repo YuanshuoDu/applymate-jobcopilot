@@ -3,16 +3,19 @@ import { describe, expect, it, vi } from "vitest"
 import {
   ROOT_TASK_HISTORY_ELIGIBLE_PAGE_SIZE,
   ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET,
+  readRootTaskHistoryEligibleCertifiedWindow,
   readRootTaskHistoryEligiblePage,
   readRootTaskHistoryEligibleWindow,
   rootTaskHistoryEligibleScopeKey,
   rootTaskHistoryEligibleSql,
   type RootTaskHistoryEligibleCandidate,
+  type RootTaskHistoryEligibleCertifiedWindowInput,
   type RootTaskHistoryEligibleCursor,
   type RootTaskHistoryEligibleInput,
   type RootTaskHistoryEligibleScope,
 } from "./root-task-history-eligible-window.js"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
+import { acquireRootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 
 const scope: RootTaskHistoryEligibleScope = {
   semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION,
@@ -68,6 +71,7 @@ function maximalRuns(rows: readonly RootTaskHistoryEligibleCandidate[]): Run[] {
 
 function fakeClient(rows: readonly RootTaskHistoryEligibleCandidate[], options: {
   run?: (row: Run) => Run; noRuns?: boolean; candidate?: RootTaskHistoryEligibleCandidate; serverEncoding?: string; missingEndpointIds?: boolean
+  runRow?: (row: Record<string, unknown>) => Record<string, unknown>
 } = {}) {
   const sorted = [...rows].sort((a, b) => compareNewest(tuple(a), tuple(b)))
   const runs = maximalRuns(sorted), calls: Array<{ sql: string; values: readonly unknown[] }> = []
@@ -80,7 +84,7 @@ function fakeClient(rows: readonly RootTaskHistoryEligibleCandidate[], options: 
         .sort((a, b) => compareOldest(a.newest, b.newest))[0]
       if (!found) return { rows: [] }
       const run = options.run ? options.run(found) : found
-      return { rows: [{ userId: input.userId, semanticsVersion: input.semanticsVersion,
+      const row = { userId: input.userId, semanticsVersion: input.semanticsVersion,
         sourceGeneration: run.sourceGeneration, scopeKey,
         sessionId: run.sessionId, isCertified: run.isCertified,
         newestCandidateId: options.missingEndpointIds ? undefined : run.newestCandidateId,
@@ -100,7 +104,8 @@ function fakeClient(rows: readonly RootTaskHistoryEligibleCandidate[], options: 
         newestXid8: run.newest.xid8, newestTurnId: run.newest.turnId,
         newestTerminalEventId: run.newest.terminalEventId, newestWitnessEventId: run.newest.witnessEventId,
         oldestXid8: run.oldest.xid8, oldestTurnId: run.oldest.turnId,
-        oldestTerminalEventId: run.oldest.terminalEventId, oldestWitnessEventId: run.oldest.witnessEventId }] }
+        oldestTerminalEventId: run.oldest.terminalEventId, oldestWitnessEventId: run.oldest.witnessEventId }
+      return { rows: [options.runRow ? options.runRow(row) : row] }
     }
     if (sql.includes('FROM "agent_root_history_eligible_candidates"')) {
       const after = sql.includes("< ($5::xid8")
@@ -305,5 +310,228 @@ describe("root-task-history-eligible-window", () => {
     expect(runSql).toContain('FROM "agent_root_history_eligible_candidates" AS newest')
     expect(runSql).toContain("ORDER BY run.\"newestXid8\" ASC")
     expect(runSql).toContain("LIMIT 1")
+  })
+})
+
+const certifiedFacts: RootTaskHistoryEligibleCertifiedWindowInput = {
+  userId: input.userId, currentSessionId: input.currentSessionId, currentStartXid8: input.currentStartXid8,
+  canonicalOrigin: input.canonicalOrigin, objectiveDigest: input.objectiveDigest, scheduledCriteria: input.scheduledCriteria, scopeKey,
+}
+
+function certificateIdentity(sourceGeneration = input.sourceGeneration, producerRevision = "8", verifierRevision = "9") {
+  return { userId: input.userId, semanticsVersion: input.semanticsVersion, sourceGeneration, producerRevision, verifierRevision }
+}
+
+async function certifiedClient(rows: readonly RootTaskHistoryEligibleCandidate[], options?: Parameters<typeof fakeClient>[1]) {
+  const indexed = fakeClient(rows, options)
+  const state = {
+    xid8: "11901", certificate: certificateIdentity(), present: true,
+    storedCertificate: undefined as ReturnType<typeof certificateIdentity> | undefined,
+    verifierPhase: "scans_exhausted", producerPhase: "raw_scan_exhausted",
+    onIndexed: undefined as (() => void) | undefined,
+    beforeQuery: undefined as ((sql: string) => void) | undefined,
+  }
+  const owner = { userId: input.userId, semanticsVersion: input.semanticsVersion }
+  const calls: string[] = []
+  function result(data: Record<string, unknown>[], command = "SELECT") { return { rows: data, rowCount: data.length, command } }
+  const query = vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+    calls.push(sql)
+    state.beforeQuery?.(sql)
+    if (sql === "SELECT 1 AS usable") return result([{ usable: 1 }])
+    if (sql.includes("pg_advisory_xact_lock")) return result([{}])
+    if (sql.includes("pg_current_xact_id()")) return result([{ xid8: state.xid8 }])
+    const verb = sql.split(" ", 1)[0]!
+    if (["SAVEPOINT", "ROLLBACK", "RELEASE"].includes(verb)) return result([], verb)
+
+    const { sourceGeneration, producerRevision, verifierRevision } = state.certificate
+    if (sql.includes('FROM "agent_root_history_eligible_source_generations"')) {
+      expect(values).toEqual([input.userId, input.semanticsVersion])
+      return result([{ ...owner, generation: sourceGeneration }])
+    }
+    if (sql.includes('FROM "agent_root_history_eligible_coverage_checkpoints"')) {
+      return result([{ ...owner, sourceGeneration, revision: producerRevision, phase: state.producerPhase,
+        lastExhaustedSessionId: null, activeSessionId: null, activeTurnCreatedAt: null, activeTurnId: null }])
+    }
+    if (sql.includes('FROM "agent_root_history_eligible_verifier_checkpoints"')) {
+      return result([{ ...owner, sourceGeneration, producerRevision, revision: verifierRevision, phase: state.verifierPhase,
+        rawLastSessionId: null, rawActiveSessionId: null, rawActiveTurnCreatedAt: null, rawActiveTurnId: null,
+        candidateScopeKey: null, candidateXid8: null, candidateTurnId: null, candidateTerminalEventId: null,
+        candidateWitnessEventId: null, runScopeKey: null, runSessionId: null, runNewestXid8: null,
+        runNewestTurnId: null, runNewestTerminalEventId: null, runNewestWitnessEventId: null }])
+    }
+    if (sql.includes('FROM "agent_root_history_eligible_coverage_certificates"')) {
+      expect(values).toEqual([input.userId, input.semanticsVersion])
+      return result(state.present ? [{ ...(state.storedCertificate ?? state.certificate) }] : [])
+    }
+    state.onIndexed?.()
+    return indexed.query(sql, values)
+  })
+  const client = { query } as unknown as Parameters<typeof readRootTaskHistoryEligibleCertifiedWindow>[0]
+  const lock = await acquireRootTaskHistoryChronologyLock(client, input.userId)
+  calls.length = 0
+  return { calls, indexed, state, client, lock,
+    read: (facts = certifiedFacts) => readRootTaskHistoryEligibleCertifiedWindow(client, facts, lock) }
+}
+
+describe("root task history eligible certified window", () => {
+  it.each([true, false])("preserves ordering and bounds when an exact certificate covers a run with bit %s", async isCertified => {
+    const rows = manyCandidates(), db = await certifiedClient(rows, { run: run => ({ ...run, isCertified }) })
+    const legacy = fakeClient(rows)
+    const expected = await readRootTaskHistoryEligibleWindow(legacy.client, input)
+    await expect(db.read()).resolves.toEqual({ status: "exact", certificate: certificateIdentity(), window: expected })
+    expect(expected.rows).toHaveLength(ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET)
+    expect(expected.rows.every(row => row.sessionId !== input.currentSessionId && BigInt(row.xid8) < BigInt(input.currentStartXid8))).toBe(true)
+    expect(db.indexed.calls).toEqual(legacy.calls)
+    const certificateSql = db.calls.filter(sql => sql.includes('FROM "agent_root_history_eligible_coverage_certificates"'))
+    expect(certificateSql).toHaveLength(2)
+    expect(db.calls.indexOf(certificateSql[0]!)).toBeLessThan(db.calls.indexOf(db.indexed.calls[0]!.sql))
+    expect(db.calls.lastIndexOf(certificateSql[1]!)).toBeGreaterThan(db.calls.lastIndexOf(db.indexed.calls.at(-1)!.sql))
+    expect(db.calls.every(sql => !/^(?:UPDATE|INSERT|DELETE|ALTER|GRANT) /.test(sql))).toBe(true)
+  })
+
+  it("uses the current certificate generation for candidate and run parameters", async () => {
+    const rows = [
+      { ...candidate(9200, input.currentSessionId, "current-generation-8"), sourceGeneration: "8" },
+      { ...candidate(9100, "other", "previous-session-generation-8"), sourceGeneration: "8" },
+      candidate(9000, "older", "older-generation"),
+    ]
+    const db = await certifiedClient(rows, { run: run => ({ ...run, isCertified: false }) })
+    db.state.certificate = certificateIdentity("8")
+    const result = await db.read()
+    expect(result).toMatchObject({ status: "exact", certificate: certificateIdentity("8"), window: {
+      rows: [rows[1]], rawRowCount: 1, work: { skippedCurrentSessionRuns: 1 },
+    } })
+    expect(db.indexed.calls.length).toBeGreaterThan(0)
+    expect(db.indexed.calls.every(call => call.values[2] === "8")).toBe(true)
+  })
+
+  it("keeps the existing multi-page entry limited to runs with a true bit", async () => {
+    const db = fakeClient([candidate(9000, input.currentSessionId, "current")], { run: run => ({ ...run, isCertified: false }) })
+    await expect(readRootTaskHistoryEligibleWindow(db.client, input)).rejects.toThrow("root_task_history_eligible_window_invalid")
+  })
+
+  it.each(["absent", "stale certificate", "partial producer", "partial verifier", "malformed certificate", "foreign certificate"] as const)(
+    "runs no directory SQL for an %s proof", async mode => {
+      const db = await certifiedClient(manyCandidates())
+      if (mode === "absent") db.state.present = false
+      if (mode === "partial producer") db.state.producerPhase = "session_scan"
+      if (mode === "partial verifier") db.state.verifierPhase = "run_integrity"
+      if (mode === "stale certificate") db.state.storedCertificate = certificateIdentity("6")
+      if (mode === "malformed certificate") db.state.storedCertificate = certificateIdentity("7", "8", "009")
+      if (mode === "foreign certificate") db.state.storedCertificate = { ...certificateIdentity(), userId: "foreign" }
+      await expect(db.read()).resolves.toEqual({ status: "unavailable" })
+      expect(db.indexed.calls).toHaveLength(0)
+    })
+
+  it("rejects foreign ownership and a different client's transaction before indexed SQL", async () => {
+    const db = await certifiedClient(manyCandidates()), other = await certifiedClient(manyCandidates())
+    await expect(db.read({ ...certifiedFacts, userId: "foreign" })).resolves.toEqual({ status: "unavailable" })
+    other.state.xid8 = "11902"
+    await expect(readRootTaskHistoryEligibleCertifiedWindow(other.client, certifiedFacts, db.lock)).resolves.toEqual({ status: "unavailable" })
+    expect(db.indexed.calls).toHaveLength(0)
+    expect(other.indexed.calls).toHaveLength(0)
+  })
+
+  it("rejects a stale cursor or incompatible scope before any directory seek", async () => {
+    const db = await certifiedClient(manyCandidates())
+    const afterCursor = { ...tuple(candidate(11500, "other", "previous-generation")), sourceGeneration: "6" }
+    await expect(db.read({ ...certifiedFacts, afterCursor })).resolves.toEqual({ status: "unavailable" })
+    await expect(db.read({ ...certifiedFacts, scopeKey: "f".repeat(64) })).resolves.toEqual({ status: "unavailable" })
+    expect(db.indexed.calls).toHaveLength(0)
+  })
+
+  it("resumes a current cursor with the identical strict native tuple and cutoff", async () => {
+    const rows = [
+      candidate(11900, "other", "at-cutoff"),
+      candidate(9500, input.currentSessionId, "run-newest"),
+      candidate(9000, input.currentSessionId, "run-oldest"),
+      candidate(8800, "other", "after-run", "a"),
+      candidate(8800, "other", "after-run", "Z"),
+    ]
+    const db = await certifiedClient(rows, { run: run => ({ ...run, isCertified: false }) })
+    const afterCursor = { ...tuple(rows[1]!), xid8: "9200" }
+    const expected = await readRootTaskHistoryEligibleWindow(fakeClient(rows).client, { ...input, afterCursor })
+    await expect(db.read({ ...certifiedFacts, afterCursor })).resolves.toEqual({
+      status: "exact", certificate: certificateIdentity(), window: expected,
+    })
+    expect(expected.rows.map(row => row.terminalEventId)).toEqual(["a-after-run", "Z-after-run"])
+  })
+
+  it.each([
+    { latest: certificateIdentity("8"), changed: "generation" },
+    { latest: certificateIdentity("7", "10"), changed: "producer revision" },
+    { latest: certificateIdentity("7", "8", "10"), changed: "verifier revision" },
+  ])("discards the window when the new exact certificate changes $changed", async ({ latest }) => {
+    const db = await certifiedClient([candidate(9000, "other", "candidate")])
+    db.state.onIndexed = () => { db.state.certificate = latest }
+    await expect(db.read()).resolves.toEqual({ status: "unavailable" })
+    expect(db.calls.filter(sql => sql.includes('FROM "agent_root_history_eligible_coverage_certificates"'))).toHaveLength(2)
+    expect(db.indexed.calls.length).toBeGreaterThan(0)
+  })
+
+  it("discards an already-read window when the certificate disappears or the transaction changes", async () => {
+    const rows = [candidate(9000, "other", "candidate")]
+    const lost = await certifiedClient(rows)
+    lost.state.onIndexed = () => { lost.state.present = false }
+    await expect(lost.read()).resolves.toEqual({ status: "unavailable" })
+    const changed = await certifiedClient(rows)
+    changed.state.onIndexed = () => { changed.state.xid8 = "11902" }
+    await expect(changed.read()).resolves.toEqual({ status: "unavailable" })
+    expect(lost.indexed.calls.length).toBeGreaterThan(0)
+    expect(changed.indexed.calls.length).toBeGreaterThan(0)
+  })
+
+  it("recovers a failed first certificate read before returning unavailable", async () => {
+    const db = await certifiedClient([candidate(9000, "other", "candidate")])
+    let failed = false
+    db.state.beforeQuery = sql => {
+      if (!failed && sql.includes('FROM "agent_root_history_eligible_source_generations"')) {
+        failed = true
+        throw new Error("fixture_certificate_sql_failure")
+      }
+    }
+    await expect(db.read()).resolves.toEqual({ status: "unavailable" })
+    const savepoint = "SAVEPOINT root_task_history_eligible_certified_window"
+    const rollback = "ROLLBACK TO SAVEPOINT root_task_history_eligible_certified_window"
+    const release = "RELEASE SAVEPOINT root_task_history_eligible_certified_window"
+    expect(db.calls.indexOf(savepoint)).toBeGreaterThanOrEqual(0)
+    expect(db.calls.indexOf(savepoint)).toBeLessThan(db.calls.findIndex(sql => sql.includes('FROM "agent_root_history_eligible_source_generations"')))
+    expect(db.calls.indexOf(rollback)).toBeGreaterThan(db.calls.indexOf(savepoint))
+    expect(db.calls.indexOf(release)).toBeGreaterThan(db.calls.indexOf(rollback))
+    await expect(db.client.query("SELECT 1 AS usable")).resolves.toMatchObject({ rows: [{ usable: 1 }] })
+    expect(db.indexed.calls).toHaveLength(0)
+  })
+
+  it.each(["ROLLBACK TO", "RELEASE"])("propagates %s failure while recovering an unavailable read", async verb => {
+    const db = await certifiedClient([candidate(9000, "other", "candidate")])
+    db.state.present = false
+    db.state.beforeQuery = sql => {
+      if (sql === `${verb} SAVEPOINT root_task_history_eligible_certified_window`) throw new Error("fixture_recovery_failure")
+    }
+    await expect(db.read()).rejects.toThrow()
+    expect(db.indexed.calls).toHaveLength(0)
+  })
+
+  it.each([
+    ["missing bit", { isCertified: undefined }],
+    ["string bit", { isCertified: "false" }],
+    ["foreign endpoint", { oldestCandidateUserId: "foreign" }],
+    ["wrong Session", { newestCandidateSessionId: "other-session" }],
+    ["wrong generation", { newestCandidateSourceGeneration: "6" }],
+    ["wrong tuple", { oldestCandidateTerminalEventId: "foreign-event" }],
+    ["missing endpoint", { oldestEndpointCandidateId: null }],
+  ])("rejects a run with %s even with exact authority", async (_label, corruption) => {
+    const db = await certifiedClient([candidate(9000, input.currentSessionId, "current")], {
+      runRow: row => ({ ...row, isCertified: false, ...corruption }),
+    })
+    await expect(db.read()).resolves.toEqual({ status: "unavailable" })
+    expect(db.calls.some(sql => sql === "ROLLBACK TO SAVEPOINT root_task_history_eligible_certified_window")).toBe(true)
+  })
+
+  it("does not recover a window through a caller-supplied run proof or override generation", async () => {
+    const db = await certifiedClient(manyCandidates())
+    const override = { ...certifiedFacts, sourceGeneration: "7", isCertified: true }
+    await expect(db.read(override)).resolves.toEqual({ status: "unavailable" })
+    expect(db.calls).toHaveLength(0)
   })
 })

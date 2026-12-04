@@ -2,7 +2,7 @@ import type pg from "pg"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
 import { assertRootTaskHistoryChronologyTransaction, type RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import { readRootTaskHistoryEligibleCoverageCertificate, type RootTaskHistoryEligibleCoverageCertificate } from "./root-task-history-eligible-coverage-certificate.js"
-import { readRootTaskHistoryEligibleWindow, rootTaskHistoryEligibleScopeKey, type RootTaskHistoryEligiblePage } from "./root-task-history-eligible-window.js"
+import { readRootTaskHistoryEligibleCertifiedWindow, rootTaskHistoryEligibleScopeKey, type RootTaskHistoryEligiblePage } from "./root-task-history-eligible-window.js"
 import { readRootTaskHistoryFence, validateRootTaskHistoryFenceInput, type RootTaskHistoryFenceInput } from "./root-task-history-fence.js"
 import type { RootTaskHistorySessionAuthorization } from "./root-task-history-session-memory.js"
 import { readRootTaskHistorySteerEvidence } from "./root-task-history-steer-evidence.js"
@@ -53,12 +53,14 @@ export async function readCertifiedRootTaskHistoryEligibleWindow(
     const certificateScope = { userId: lease.userId, semanticsVersion: scope.semanticsVersion }
     const initial = await readRootTaskHistoryEligibleCoverageCertificate(client, certificateScope, lock)
     if (initial.status !== "exact") return UNAVAILABLE
-    const page = await readRootTaskHistoryEligibleWindow(client, { ...scope, userId: lease.userId,
+    const window = await readRootTaskHistoryEligibleCertifiedWindow(client, { userId: lease.userId,
       currentSessionId: lease.sessionId, currentStartXid8: fence.currentStartWitness.xid8,
-      sourceGeneration: initial.certificate.sourceGeneration, scopeKey })
+      objectiveDigest: scope.objectiveDigest, canonicalOrigin: scope.canonicalOrigin,
+      scheduledCriteria: scope.scheduledCriteria, scopeKey }, lock)
+    if (window.status !== "exact" || !sameCertificate(initial.certificate, window.certificate)) return UNAVAILABLE
     const final = await readRootTaskHistoryEligibleCoverageCertificate(client, certificateScope, lock)
     return final.status === "exact" && sameCertificate(initial.certificate, final.certificate)
-      ? { status: "exact", page } : UNAVAILABLE
+      ? { status: "exact", page: window.window } : UNAVAILABLE
   } catch {
     // The transaction owner must roll back if its client is no longer usable.
     return UNAVAILABLE

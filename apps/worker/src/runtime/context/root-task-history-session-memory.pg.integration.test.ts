@@ -32,6 +32,8 @@ import { readRootTaskHistoryEligibleCoverageCheckpoint } from "./root-task-histo
 import { runRootTaskHistoryEligibleCoverageStep } from "./root-task-history-eligible-coverage-step.js"
 import { runRootTaskHistoryEligibleVerifierStep } from "./root-task-history-eligible-verifier-step.js"
 import { issueRootTaskHistoryEligibleCoverageCertificate } from "./root-task-history-eligible-coverage-certificate.js"
+import { readCertifiedRootTaskHistoryEligibleWindow } from "./root-task-history-certified-eligible-window.js"
+import { rootTaskHistoryEligibleScopeKey } from "./root-task-history-eligible-window.js"
 import { projectRootTaskHistory } from "./root-task-history.js"
 import { readRootTaskHistoryFence, type RootTaskHistoryFenceInput } from "./root-task-history-fence.js"
 import { readRootTaskHistoryCandidates } from "./root-task-history-source-store.js"
@@ -696,14 +698,15 @@ async function inLocatorHistoryTransaction<T>(userId: string,
 }
 
 /** Uses only the actual locator, C7, C8 and certificate writers for one owner. */
-async function certifyHistoryFixture(userId: string, historicalSessionId: string) {
+async function certifyHistoryFixture(userId: string, sourceSessionIds: readonly string[]) {
   const generation = await inLocatorHistoryTransaction(userId, async (client, lock) => {
     const admitted = await bumpRootTaskHistoryEligibleSourceGeneration(client,
       { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock)
-    const page = await backfillRootTerminalChronologyLocatorPage(client,
-      { userId, sessionId: historicalSessionId, limit: 32 }, lock)
-    expect(page.nextCursor).toBeNull()
-    expect(page.written + page.exact).toBe(1)
+    for (const sessionId of sourceSessionIds) {
+      const page = await backfillRootTerminalChronologyLocatorPage(client, { userId, sessionId, limit: 32 }, lock)
+      expect(page.nextCursor).toBeNull()
+      expect(page.written + page.exact).toBe(1)
+    }
     return admitted
   })
   expect(generation.status).toBe("exact")
@@ -727,22 +730,60 @@ async function certifyHistoryFixture(userId: string, historicalSessionId: string
     issueRootTaskHistoryEligibleCoverageCertificate(client,
       { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock))
   expect(certificate.status).toBe("exact")
+  if (certificate.status !== "exact") throw new Error("certified_history_certificate_unavailable")
+  return certificate.certificate
 }
 
 /** Busy historical row must leave the caller's transaction and timeout usable. */
-async function assertCertifiedHistoryBusyRecovery(fixture: Fixture, historical: { sessionId: string; turnId: string; rootTaskId: string }) {
+async function assertCertifiedHistoryBusyRecovery(fixture: Fixture, historical: { sessionId: string; turnId: string; rootTaskId: string },
+  currentPrior: { turnId: string; rootTaskId: string }, sourceGeneration: string) {
   const input: RootTaskHistoryFenceInput = { lease: fixture.lease, rootTaskId: fixture.rootTaskId,
     rootAttemptCount: 1, stepId: fixture.stepId, now: new Date(), crossSessionRootTaskHistoryEnabled: true }
   const store = createPgDirectRootTaskHistoryStore(pool!)
   const read = () => inLocatorHistoryTransaction(fixture.userId, (client, lock) =>
     withRootTaskHistorySessionAuthorization(client, workerInput(fixture), async (authorized, authorization, allowed) => {
       expect(allowed).toBe(true)
+      const window = await readCertifiedRootTaskHistoryEligibleWindow(authorized,
+        { fenceInput: input, authorization, historyReadAllowed: allowed }, lock)
+      expect(window.status).toBe("exact")
+      if (window.status !== "exact") throw new Error("certified_history_window_unavailable")
+      expect(window.page).toMatchObject({ rawRowCount: 1, rows: [{ sessionId: historical.sessionId,
+        turnId: historical.turnId, rootTaskId: historical.rootTaskId, sourceGeneration }],
+      work: { skippedCurrentSessionRuns: 1, runContainmentSeekCount: 1 } })
+      const fence = await readRootTaskHistoryFence(authorized, input)
+      if (!fence?.currentStartWitness || !fence.currentOrigin || !window.page.rows[0]) throw new Error("certified_history_order_unavailable")
+      const scopeKey = rootTaskHistoryEligibleScopeKey({ semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION,
+        objectiveDigest: fence.objectiveDigest, canonicalOrigin: fence.currentOrigin,
+        scheduledCriteria: fence.scheduledAutomationCriteria ?? null })
+      const run = await authorized.query<{ isCertified: boolean; xid8: string }>(`SELECT run."isCertified", run."newestXid8"::text AS "xid8"
+        FROM "agent_root_history_session_runs" run
+        JOIN "agent_root_history_eligible_candidates" newest ON newest."candidateId"=run."newestCandidateId"
+          AND newest."sourceGeneration"=run."sourceGeneration" AND newest."scopeKey"=run."scopeKey"
+          AND newest."userId"=run."userId" AND newest."sessionId"=run."sessionId"
+        JOIN "agent_root_history_eligible_candidates" oldest ON oldest."candidateId"=run."oldestCandidateId"
+          AND oldest."sourceGeneration"=run."sourceGeneration" AND oldest."scopeKey"=run."scopeKey"
+          AND oldest."userId"=run."userId" AND oldest."sessionId"=run."sessionId"
+        WHERE run."userId"=$1 AND run."sessionId"=$2 AND run."semanticsVersion"=$3 AND run."sourceGeneration"=$4::bigint
+          AND newest."turnId"=$5 AND newest."rootTaskId"=$6 AND oldest."turnId"=$5 AND oldest."rootTaskId"=$6
+          AND run."scopeKey"=$7 AND newest."terminalWitnessXid8"=run."newestXid8" AND oldest."terminalWitnessXid8"=run."oldestXid8"`,
+      [fixture.userId, fixture.sessionId, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, sourceGeneration, currentPrior.turnId, currentPrior.rootTaskId, scopeKey])
+      expect(run.rows).toHaveLength(1)
+      expect(run.rows[0]?.isCertified).toBe(false)
+      if (!run.rows[0]) throw new Error("certified_history_order_unavailable")
+      expect(BigInt(window.page.rows[0].xid8)).toBeLessThan(BigInt(run.rows[0].xid8))
+      expect(BigInt(run.rows[0].xid8)).toBeLessThan(BigInt(fence.currentStartWitness.xid8))
       const certified = await store.loadCertifiedWithClient(authorized,
         { fenceInput: input, authorization, historyReadAllowed: allowed }, lock)
       if (certified.status !== "exact") throw new Error("certified_history_packet_unavailable")
       const legacy = await store.loadWithClient(authorized, input)
-      expect(certified.outcomes).toEqual(legacy)
-      expect(certified.packet).toEqual(projectRootTaskHistory(legacy, true))
+      const legacyCrossSession = legacy.filter(outcome => outcome.sourceSessionDiffers === true)
+      expect(legacy.filter(outcome => outcome.sourceSessionDiffers === false)).toMatchObject([
+        { sourceTurnId: currentPrior.turnId, sourceRootTaskId: currentPrior.rootTaskId },
+      ])
+      const legacySameSession = await store.loadWithClient(authorized, { ...input, crossSessionRootTaskHistoryEnabled: false })
+      expect(legacySameSession).toMatchObject([{ sourceTurnId: currentPrior.turnId, sourceRootTaskId: currentPrior.rootTaskId }])
+      expect(certified.outcomes).toEqual(legacyCrossSession)
+      expect(certified.packet).toEqual(projectRootTaskHistory(legacyCrossSession, true))
       expect(certified.packet).not.toBeNull()
       expect(certified.outcomes).toHaveLength(1)
       expect(certified.outcomes[0]).toMatchObject({ sourceTurnId: historical.turnId,
@@ -1908,150 +1949,159 @@ describePg("root task history Session authorization PostgreSQL serialization", (
     const { runSubagentQueueJob } = await import("../../queue/subagent-pause-dispatch.js")
     const { classifyCertifiedHistoryScoutDiagnostic, createCertifiedHistoryModelScript, startCertifiedHistoryCurrentTurn,
       buildCertifiedHistoryScoutResult } = await import("./root-task-history-certified-read.fixture.js")
-    const started = await new AgentCommandService(prisma as never).start({ userId, sessionId: historicalSession,
-      clientMessageId: `history-certified-${randomUUID()}`, source: "user", content: [{ type: "text", text: goal }] })
-    expect(started.disposition).toBe("started")
-    const ownerId = `history-certified-worker-${randomUUID()}`
-    let release!: () => void
-    const script = createCertifiedHistoryModelScript({ goal, releaseAfterWait: new Promise(resolve => { release = resolve }) })
-    const authorizeUsage = async () => ({ outputReservationRequired: false, maxOutputTokens: null,
-      settle: async () => undefined, settleUnknown: async () => undefined })
-    const runtime = await createCanonicalTurnRuntime(pool!, { workerId: ownerId,
-      productionFlags: { taskGraphPlanningEnabled: true, childExecutionEnabled: true, coordinationEnabled: true,
-        consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false },
-      taskGraphCommandPort: createPgTaskGraphCommandPort(pool!), taskGraphTemplates: TASK_GRAPH_TEMPLATES,
-      authorizeUsage, modelRuntimeFactory: () => ({ adapter: script.adapter, registry: {} as never, candidates: [] }) })
+    const runHistorical = async (targetSession: string) => {
+      const started = await new AgentCommandService(prisma as never).start({ userId, sessionId: targetSession,
+        clientMessageId: `history-certified-${randomUUID()}`, source: "user", content: [{ type: "text", text: goal }] })
+      expect(started.disposition).toBe("started")
+      const ownerId = `history-certified-worker-${randomUUID()}`
+      let release!: () => void
+      const script = createCertifiedHistoryModelScript({ goal, releaseAfterWait: new Promise(resolve => { release = resolve }) })
+      const authorizeUsage = async () => ({ outputReservationRequired: false, maxOutputTokens: null,
+        settle: async () => undefined, settleUnknown: async () => undefined })
+      const runtime = await createCanonicalTurnRuntime(pool!, { workerId: ownerId,
+        productionFlags: { taskGraphPlanningEnabled: true, childExecutionEnabled: true, coordinationEnabled: true,
+          consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false },
+        taskGraphCommandPort: createPgTaskGraphCommandPort(pool!), taskGraphTemplates: TASK_GRAPH_TEMPLATES,
+        authorizeUsage, modelRuntimeFactory: () => ({ adapter: script.adapter, registry: {} as never, candidates: [] }) })
+      try {
+        const payload = { turnId: started.turnId, sessionId: targetSession, ownerId }
+        const run = () => runTurnJob({ data: payload, attemptsMade: 0 }, { pool: pool!, execute: runtime.execute,
+          waitHandoff: input => createPgDurableWaitPort(pool!).suspendAndRelease(input) })
+        const waiting = await run()
+        expect(waiting.status).toBe("waiting_for_dependency")
+        if (!("waitId" in waiting) || !waiting.waitId) throw new Error("certified_history_wait_unavailable")
+        const bound = await pool!.query<{ rootTaskId: string; taskId: string }>(`SELECT root."id" AS "rootTaskId", child."id" AS "taskId"
+          FROM "agent_turns" turn JOIN "agent_sessions" session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+          JOIN "sub_agent_tasks" root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId" AND root."turnId"=turn."id"
+          JOIN "sub_agent_tasks" child ON child."parentTaskId"=root."id" AND child."rootTaskId"=root."id" AND child."turnId"=turn."id"
+          WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND child."role"='scout'`,
+        [started.turnId, targetSession, userId])
+        expect(bound.rows).toHaveLength(1)
+        const { rootTaskId, taskId } = bound.rows[0]!
+        const wait = await pool!.query<{ targetTaskIds: unknown; status: string }>(`SELECT "targetTaskIds","status"
+          FROM "agent_wait_conditions" WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "turnId"=$4 AND "parentTaskId"=$5`,
+        [waiting.waitId, userId, targetSession, started.turnId, rootTaskId])
+        expect(wait.rows).toEqual([{ targetTaskIds: [taskId], status: "waiting" }])
+        let childRound = 0
+        const executor = createProductionChildExecutor({ pool: pool!, authorizeUsage,
+          jobDiscoveryClient: { discover: async () => { throw new Error("fixture_external_discovery_forbidden") } },
+          modelRuntimeFactory: () => ({ ...script.adapter, async *stream(request) {
+            childRound += 1
+            if (childRound === 1) {
+              yield { type: "tool_call_completed" as const, callId: "certified-history-search", name: "jobs.search",
+                arguments: { target: "Software Engineer", location: "Dublin", limit: 10 } }
+              yield { type: "completed" as const, finishReason: "tool_calls" as const }
+              return
+            }
+            if (childRound !== 2) throw new Error("certified_history_unexpected_child_request")
+            yield { type: "text_delta" as const, text: buildCertifiedHistoryScoutResult(request) }
+            yield { type: "completed" as const, finishReason: "stop" as const }
+          } }) })
+        let execution: "not_called" | "returned" | "threw" = "not_called"
+        let errorName: unknown, errorCode: unknown
+        const observedExecutor: typeof executor = async input => {
+          try {
+            const result = await executor(input)
+            execution = "returned"
+            return result
+          } catch (error: unknown) {
+            execution = "threw"
+            if (error instanceof Error) errorName = error.name
+            if (error && typeof error === "object" && "code" in error) errorCode = error.code
+            throw error
+          }
+        }
+        const child = await runSubagentQueueJob(pool!, runtime.manager, observedExecutor,
+          { taskId, sessionId: targetSession, rootTaskId, ownerId: `history-child-${randomUUID()}` })
+        if (child.status !== "completed") {
+          try {
+            const diagnostic = await pool!.query<{ failureReason: unknown; structuredFailure: unknown; searchCalls: number;
+              searchCompleted: number; searchResults: number; searchSucceeded: number }>(`SELECT task."failureReason",
+                task."result"->>'structuredOutputFailureCategory' AS "structuredFailure",
+                COUNT(item."id") FILTER (WHERE item."type"='tool_call')::int AS "searchCalls",
+                COUNT(item."id") FILTER (WHERE item."type"='tool_call' AND item."status"='completed')::int AS "searchCompleted",
+                COUNT(item."id") FILTER (WHERE item."type"='tool_result')::int AS "searchResults",
+                COUNT(item."id") FILTER (WHERE item."type"='tool_result' AND item."status"='completed'
+                  AND item."content"->>'errorCode' IS NULL)::int AS "searchSucceeded"
+              FROM "sub_agent_tasks" task JOIN "agent_sessions" session ON session."id"=task."sessionId" AND session."userId"=$4
+              LEFT JOIN "agent_steps" step ON step."taskId"=task."id" AND step."sessionId"=task."sessionId"
+                AND step."turnId"=task."turnId" AND step."attempt"=task."attemptCount"
+              LEFT JOIN "agent_items" item ON item."stepId"=step."id" AND item."taskId"=task."id"
+                AND item."sessionId"=task."sessionId" AND item."turnId"=task."turnId"
+                AND item."type" IN ('tool_call','tool_result') AND item."content"->>'toolCallId'='certified-history-search'
+              WHERE task."id"=$1 AND task."sessionId"=$2 AND task."turnId"=$3 AND task."rootTaskId"=$5
+              GROUP BY task."id",task."failureReason",task."result"`, [taskId, targetSession, started.turnId, userId, rootTaskId])
+            const row = diagnostic.rows[0]
+            if (diagnostic.rows.length !== 1 || !row) throw new Error("fixture_diagnostic_unavailable")
+            console.error("CERTIFIED_HISTORY_SCOUT_FAILURE", JSON.stringify(classifyCertifiedHistoryScoutDiagnostic({
+              rounds: childRound, execution, errorName, errorCode, failureReason: row.failureReason,
+              structuredFailure: row.structuredFailure, searchCalls: row.searchCalls, searchCompleted: row.searchCompleted,
+              searchResults: row.searchResults, searchSucceeded: row.searchSucceeded, reason: child.reason,
+            })))
+          } catch { console.error("CERTIFIED_HISTORY_SCOUT_FAILURE diagnostic_unavailable") }
+        }
+        expect(child.status).toBe("completed")
+        const verified = await pool!.query<{ result: unknown }>(`SELECT "result" FROM "sub_agent_tasks" WHERE "id"=$1 AND "sessionId"=$2
+          AND "turnId"=$3 AND "rootTaskId"=$4 AND "status"='completed'`, [taskId, targetSession, started.turnId, rootTaskId])
+        expect(verified.rows).toHaveLength(1)
+        expect(verified.rows[0]?.result).toMatchObject({ taskGraphVerificationReport: { status: "passed",
+          criteria: expect.arrayContaining([expect.objectContaining({ criterionId: "candidate-count", status: "passed" })]) } })
+        const toolEvidence = await pool!.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_items" AS result
+          JOIN "agent_items" AS call_item ON call_item."sessionId"=result."sessionId" AND call_item."turnId"=result."turnId"
+            AND call_item."taskId"=result."taskId" AND call_item."stepId"=result."stepId"
+            AND call_item."content"->>'toolCallId'=result."content"->>'toolCallId'
+          JOIN "agent_steps" step ON step."id"=result."stepId" AND step."sessionId"=result."sessionId"
+            AND step."turnId"=result."turnId" AND step."taskId"=result."taskId"
+          JOIN "sub_agent_tasks" task ON task."id"=result."taskId" AND task."sessionId"=result."sessionId"
+            AND task."turnId"=result."turnId" AND step."attempt"=task."attemptCount"
+          WHERE result."sessionId"=$1 AND result."turnId"=$2 AND result."taskId"=$3 AND result."type"='tool_result'
+            AND result."status"='completed' AND result."content"->>'errorCode' IS NULL
+            AND call_item."type"='tool_call' AND call_item."status"='completed' AND call_item."content"->>'toolName'='jobs.search'
+            AND call_item."content"->>'status'='completed'
+            AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE
+              WHEN jsonb_typeof(result."content"->'output'->'jobs')='array' THEN result."content"->'output'->'jobs'
+              ELSE '[]'::jsonb END) AS job WHERE job->>'id'=$4)`, [targetSession, started.turnId, taskId, jobId])
+        expect(toolEvidence.rows[0]?.count).toBe(1)
+        const resolved = await reconcileDurableWaits(pool!, { ownerId: `history-wait-${randomUUID()}` })
+        expect(resolved.woken).toBeGreaterThan(0)
+        const resumed = await pool!.query<{ status: string; matchedTaskIds: unknown; turnStatus: string; leaseOwnerId: string | null }>(
+          `SELECT wait."status",wait."matchedTaskIds",turn."status" AS "turnStatus",turn."leaseOwnerId"
+           FROM "agent_wait_conditions" wait JOIN "agent_turns" turn
+             ON turn."id"=wait."turnId" AND turn."sessionId"=wait."sessionId" AND turn."userId"=wait."userId"
+           WHERE wait."id"=$1 AND wait."userId"=$2 AND wait."sessionId"=$3 AND wait."turnId"=$4 AND wait."parentTaskId"=$5`,
+        [waiting.waitId, userId, targetSession, started.turnId, rootTaskId])
+        expect(resumed.rows).toEqual([{ status: "ready", matchedTaskIds: [taskId], turnStatus: "queued", leaseOwnerId: null }])
+        release()
+        const terminal = await run()
+        expect(terminal.status).toBe("completed")
+        const consumed = await pool!.query(`SELECT "id" FROM "agent_wait_conditions" WHERE "id"=$1 AND "userId"=$2
+          AND "sessionId"=$3 AND "turnId"=$4 AND "parentTaskId"=$5 AND "status"='ready' AND "consumedAt" IS NOT NULL`,
+        [waiting.waitId, userId, targetSession, started.turnId, rootTaskId])
+        expect(consumed.rowCount).toBe(1)
+        const persisted = await pool!.query(`SELECT event."id" FROM "agent_turns" turn JOIN "sub_agent_tasks" root
+          ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId" AND root."turnId"=turn."id" AND root."status"='completed'
+          JOIN "agent_events" event ON event."sessionId"=turn."sessionId" AND event."turnId"=turn."id"
+            AND event."taskId"=root."id" AND event."type"='turn.completed'
+          WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$4 AND turn."status"='completed'`,
+        [started.turnId, targetSession, userId, rootTaskId])
+        expect(persisted.rows).toHaveLength(1)
+        return { sessionId: targetSession, turnId: started.turnId, rootTaskId }
+      } finally {
+        release()
+        await runtime.close()
+      }
+    }
+    const historical = await runHistorical(historicalSession)
+    const currentPrior = await runHistorical(currentSession)
     let current: Awaited<ReturnType<typeof startCertifiedHistoryCurrentTurn>> | undefined
     try {
-      const payload = { turnId: started.turnId, sessionId: historicalSession, ownerId }
-      const run = () => runTurnJob({ data: payload, attemptsMade: 0 }, { pool: pool!, execute: runtime.execute,
-        waitHandoff: input => createPgDurableWaitPort(pool!).suspendAndRelease(input) })
-      const waiting = await run()
-      expect(waiting.status).toBe("waiting_for_dependency")
-      if (!("waitId" in waiting) || !waiting.waitId) throw new Error("certified_history_wait_unavailable")
-      const bound = await pool!.query<{ rootTaskId: string; taskId: string }>(`SELECT root."id" AS "rootTaskId", child."id" AS "taskId"
-        FROM "agent_turns" turn JOIN "agent_sessions" session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
-        JOIN "sub_agent_tasks" root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId" AND root."turnId"=turn."id"
-        JOIN "sub_agent_tasks" child ON child."parentTaskId"=root."id" AND child."rootTaskId"=root."id" AND child."turnId"=turn."id"
-        WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND child."role"='scout'`,
-      [started.turnId, historicalSession, userId])
-      expect(bound.rows).toHaveLength(1)
-      const { rootTaskId, taskId } = bound.rows[0]!
-      const wait = await pool!.query<{ targetTaskIds: unknown; status: string }>(`SELECT "targetTaskIds","status"
-        FROM "agent_wait_conditions" WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "turnId"=$4 AND "parentTaskId"=$5`,
-      [waiting.waitId, userId, historicalSession, started.turnId, rootTaskId])
-      expect(wait.rows).toEqual([{ targetTaskIds: [taskId], status: "waiting" }])
-      let childRound = 0
-      const executor = createProductionChildExecutor({ pool: pool!, authorizeUsage,
-        jobDiscoveryClient: { discover: async () => { throw new Error("fixture_external_discovery_forbidden") } },
-        modelRuntimeFactory: () => ({ ...script.adapter, async *stream(request) {
-          childRound += 1
-          if (childRound === 1) {
-            yield { type: "tool_call_completed" as const, callId: "certified-history-search", name: "jobs.search",
-              arguments: { target: "Software Engineer", location: "Dublin", limit: 10 } }
-            yield { type: "completed" as const, finishReason: "tool_calls" as const }
-            return
-          }
-          if (childRound !== 2) throw new Error("certified_history_unexpected_child_request")
-          yield { type: "text_delta" as const, text: buildCertifiedHistoryScoutResult(request) }
-          yield { type: "completed" as const, finishReason: "stop" as const }
-        } }) })
-      let execution: "not_called" | "returned" | "threw" = "not_called"
-      let errorName: unknown, errorCode: unknown
-      const observedExecutor: typeof executor = async input => {
-        try {
-          const result = await executor(input)
-          execution = "returned"
-          return result
-        } catch (error: unknown) {
-          execution = "threw"
-          if (error instanceof Error) errorName = error.name
-          if (error && typeof error === "object" && "code" in error) errorCode = error.code
-          throw error
-        }
-      }
-      const child = await runSubagentQueueJob(pool!, runtime.manager, observedExecutor,
-        { taskId, sessionId: historicalSession, rootTaskId, ownerId: `history-child-${randomUUID()}` })
-      if (child.status !== "completed") {
-        try {
-          const diagnostic = await pool!.query<{ failureReason: unknown; structuredFailure: unknown; searchCalls: number;
-            searchCompleted: number; searchResults: number; searchSucceeded: number }>(`SELECT task."failureReason",
-              task."result"->>'structuredOutputFailureCategory' AS "structuredFailure",
-              COUNT(item."id") FILTER (WHERE item."type"='tool_call')::int AS "searchCalls",
-              COUNT(item."id") FILTER (WHERE item."type"='tool_call' AND item."status"='completed')::int AS "searchCompleted",
-              COUNT(item."id") FILTER (WHERE item."type"='tool_result')::int AS "searchResults",
-              COUNT(item."id") FILTER (WHERE item."type"='tool_result' AND item."status"='completed'
-                AND item."content"->>'errorCode' IS NULL)::int AS "searchSucceeded"
-            FROM "sub_agent_tasks" task JOIN "agent_sessions" session ON session."id"=task."sessionId" AND session."userId"=$4
-            LEFT JOIN "agent_steps" step ON step."taskId"=task."id" AND step."sessionId"=task."sessionId"
-              AND step."turnId"=task."turnId" AND step."attempt"=task."attemptCount"
-            LEFT JOIN "agent_items" item ON item."stepId"=step."id" AND item."taskId"=task."id"
-              AND item."sessionId"=task."sessionId" AND item."turnId"=task."turnId"
-              AND item."type" IN ('tool_call','tool_result') AND item."content"->>'toolCallId'='certified-history-search'
-            WHERE task."id"=$1 AND task."sessionId"=$2 AND task."turnId"=$3 AND task."rootTaskId"=$5
-            GROUP BY task."id",task."failureReason",task."result"`, [taskId, historicalSession, started.turnId, userId, rootTaskId])
-          const row = diagnostic.rows[0]
-          if (diagnostic.rows.length !== 1 || !row) throw new Error("fixture_diagnostic_unavailable")
-          console.error("CERTIFIED_HISTORY_SCOUT_FAILURE", JSON.stringify(classifyCertifiedHistoryScoutDiagnostic({
-            rounds: childRound, execution, errorName, errorCode, failureReason: row.failureReason,
-            structuredFailure: row.structuredFailure, searchCalls: row.searchCalls, searchCompleted: row.searchCompleted,
-            searchResults: row.searchResults, searchSucceeded: row.searchSucceeded, reason: child.reason,
-          })))
-        } catch { console.error("CERTIFIED_HISTORY_SCOUT_FAILURE diagnostic_unavailable") }
-      }
-      expect(child.status).toBe("completed")
-      const verified = await pool!.query<{ result: unknown }>(`SELECT "result" FROM "sub_agent_tasks" WHERE "id"=$1 AND "sessionId"=$2
-        AND "turnId"=$3 AND "rootTaskId"=$4 AND "status"='completed'`, [taskId, historicalSession, started.turnId, rootTaskId])
-      expect(verified.rows).toHaveLength(1)
-      expect(verified.rows[0]?.result).toMatchObject({ taskGraphVerificationReport: { status: "passed",
-        criteria: expect.arrayContaining([expect.objectContaining({ criterionId: "candidate-count", status: "passed" })]) } })
-      const toolEvidence = await pool!.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_items" AS result
-        JOIN "agent_items" AS call_item ON call_item."sessionId"=result."sessionId" AND call_item."turnId"=result."turnId"
-          AND call_item."taskId"=result."taskId" AND call_item."stepId"=result."stepId"
-          AND call_item."content"->>'toolCallId'=result."content"->>'toolCallId'
-        JOIN "agent_steps" step ON step."id"=result."stepId" AND step."sessionId"=result."sessionId"
-          AND step."turnId"=result."turnId" AND step."taskId"=result."taskId"
-        JOIN "sub_agent_tasks" task ON task."id"=result."taskId" AND task."sessionId"=result."sessionId"
-          AND task."turnId"=result."turnId" AND step."attempt"=task."attemptCount"
-        WHERE result."sessionId"=$1 AND result."turnId"=$2 AND result."taskId"=$3 AND result."type"='tool_result'
-          AND result."status"='completed' AND result."content"->>'errorCode' IS NULL
-          AND call_item."type"='tool_call' AND call_item."status"='completed' AND call_item."content"->>'toolName'='jobs.search'
-          AND call_item."content"->>'status'='completed'
-          AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE
-            WHEN jsonb_typeof(result."content"->'output'->'jobs')='array' THEN result."content"->'output'->'jobs'
-            ELSE '[]'::jsonb END) AS job WHERE job->>'id'=$4)`, [historicalSession, started.turnId, taskId, jobId])
-      expect(toolEvidence.rows[0]?.count).toBe(1)
-      const resolved = await reconcileDurableWaits(pool!, { ownerId: `history-wait-${randomUUID()}` })
-      expect(resolved.woken).toBeGreaterThan(0)
-      const resumed = await pool!.query<{ status: string; matchedTaskIds: unknown; turnStatus: string; leaseOwnerId: string | null }>(
-        `SELECT wait."status",wait."matchedTaskIds",turn."status" AS "turnStatus",turn."leaseOwnerId"
-         FROM "agent_wait_conditions" wait JOIN "agent_turns" turn
-           ON turn."id"=wait."turnId" AND turn."sessionId"=wait."sessionId" AND turn."userId"=wait."userId"
-         WHERE wait."id"=$1 AND wait."userId"=$2 AND wait."sessionId"=$3 AND wait."turnId"=$4 AND wait."parentTaskId"=$5`,
-      [waiting.waitId, userId, historicalSession, started.turnId, rootTaskId])
-      expect(resumed.rows).toEqual([{ status: "ready", matchedTaskIds: [taskId], turnStatus: "queued", leaseOwnerId: null }])
-      release()
-      const terminal = await run()
-      expect(terminal.status).toBe("completed")
-      const consumed = await pool!.query(`SELECT "id" FROM "agent_wait_conditions" WHERE "id"=$1 AND "userId"=$2
-        AND "sessionId"=$3 AND "turnId"=$4 AND "parentTaskId"=$5 AND "status"='ready' AND "consumedAt" IS NOT NULL`,
-      [waiting.waitId, userId, historicalSession, started.turnId, rootTaskId])
-      expect(consumed.rowCount).toBe(1)
-      const persisted = await pool!.query(`SELECT event."id" FROM "agent_turns" turn JOIN "sub_agent_tasks" root
-        ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId" AND root."turnId"=turn."id" AND root."status"='completed'
-        JOIN "agent_events" event ON event."sessionId"=turn."sessionId" AND event."turnId"=turn."id"
-          AND event."taskId"=root."id" AND event."type"='turn.completed'
-        WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$4 AND turn."status"='completed'`,
-      [started.turnId, historicalSession, userId, rootTaskId])
-      expect(persisted.rows).toHaveLength(1)
       current = await startCertifiedHistoryCurrentTurn({ pool: pool!, prisma, userId, sessionId: currentSession, goal })
-      await certifyHistoryFixture(userId, historicalSession)
+      const certificate = await certifyHistoryFixture(userId, [historicalSession, currentSession])
       await assertCertifiedHistoryBusyRecovery({ userId, sessionId: currentSession, turnId: current.lease.turnId,
         rootTaskId: current.rootTaskId, stepId: current.stepId, lease: current.lease },
-      { sessionId: historicalSession, turnId: started.turnId, rootTaskId })
+      historical, currentPrior, certificate.sourceGeneration)
     } finally {
-      release()
-      try { await current?.close() } finally { await runtime.close() }
+      await current?.close()
     }
   }, 90_000)
 })
