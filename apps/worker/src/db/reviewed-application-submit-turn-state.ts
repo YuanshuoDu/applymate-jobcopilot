@@ -59,6 +59,19 @@ export async function hasNormallyCompletedApplicationSubmissionTurnWithClient(
   client: PoolClient,
   scope: ApplicationSubmissionStartScope,
 ): Promise<boolean> {
+  return hasCompletedTurn(client, scope, true)
+}
+
+/** Read-only historical proof; never use this to authorize a new claim, write, or request. */
+export async function hasNormallyCompletedApplicationSubmissionTurnForReplayWithClient(
+  client: PoolClient,
+  scope: ApplicationSubmissionStartScope,
+): Promise<boolean> {
+  if (scope.turnId !== scope.fillTurnId) return false
+  return hasCompletedTurn(client, scope, false)
+}
+
+async function hasCompletedTurn(client: PoolClient, scope: ApplicationSubmissionStartScope, requireDerivedWait: boolean): Promise<boolean> {
   const session = await client.query<{ status: string }>(
     `SELECT "status" FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2`, [scope.sessionId, scope.userId],
   )
@@ -87,7 +100,7 @@ export async function hasNormallyCompletedApplicationSubmissionTurnWithClient(
     AND "phase" = 'final_answer' AND "revision" = 1 AND "completedAt" IS NOT NULL LIMIT 2`,
   [finalItemId, scope.sessionId, scope.turnId, row.rootTaskId])
   if (item.rows.length !== 1 || item.rows[0]?.id !== finalItemId || item.rows[0]?.stepId !== event.correlationId) return false
-  if (sessionStatus === "waiting_for_user") {
+  if (sessionStatus === "waiting_for_user" && requireDerivedWait) {
     return Number.isSafeInteger(row.revision) && row.revision >= 1
       && await hasExactResolvedApplicationSubmitWaitWithClient(client, scope, row.revision)
   }

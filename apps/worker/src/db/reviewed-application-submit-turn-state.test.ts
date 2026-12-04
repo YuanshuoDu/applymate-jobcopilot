@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest"
 import type { ApplicationSubmissionStartScope } from "./application-task-state.js"
 import {
   hasNormallyCompletedApplicationSubmissionTurnWithClient,
+  hasNormallyCompletedApplicationSubmissionTurnForReplayWithClient,
   readApplicationSubmissionTurnStopStateWithClient,
 } from "./reviewed-application-submit-turn-state.js"
 
@@ -40,7 +41,7 @@ type Options = {
 
 function fixture(options: Options = {}) {
   const turn = { ...completedTurn, ...(options.turn ?? {}) }
-  const query = vi.fn(async (sql: string) => {
+  const query = vi.fn(async (sql: string, _values?: readonly unknown[]) => {
     const result = (rows: readonly unknown[]) => ({ rows, rowCount: rows.length })
     if (sql.startsWith('SELECT "status" FROM "agent_sessions"')) return result(options.missingSession ? [] : [{ status: options.sessionStatus ?? "completed" }])
     if (sql.startsWith('SELECT "status", "rootTaskId"')) return result(options.turnRows ?? [turn])
@@ -103,6 +104,7 @@ describe("reviewed submission terminal Turn proof", () => {
   })
 
   it("admits waiting_for_user only when the private exact derived-wait proof succeeds", async () => {
+    derivedWaitProof.mockClear()
     derivedWaitProof.mockResolvedValueOnce(true).mockResolvedValueOnce(false)
     const accepted = fixture({ sessionStatus: "waiting_for_user" })
     await expect(hasNormallyCompletedApplicationSubmissionTurnWithClient(accepted.client, scope)).resolves.toBe(true)
@@ -111,6 +113,39 @@ describe("reviewed submission terminal Turn proof", () => {
     const rejected = fixture({ sessionStatus: "waiting_for_user" })
     await expect(hasNormallyCompletedApplicationSubmissionTurnWithClient(rejected.client, scope)).resolves.toBe(false)
     expect(derivedWaitProof).toHaveBeenCalledTimes(2)
+  })
+
+  it("replays a normally completed Fill after its Session changes from running to waiting without authorizing a fresh action", async () => {
+    derivedWaitProof.mockReset().mockResolvedValue(false)
+    const running = fixture({ sessionStatus: "running" })
+    expect(await hasNormallyCompletedApplicationSubmissionTurnWithClient(running.client, scope)).toBe(true)
+    const waiting = fixture({ sessionStatus: "waiting_for_user" })
+    expect(await hasNormallyCompletedApplicationSubmissionTurnWithClient(waiting.client, scope)).toBe(false)
+    derivedWaitProof.mockClear()
+    expect(await hasNormallyCompletedApplicationSubmissionTurnForReplayWithClient(waiting.client, scope)).toBe(true)
+    expect(derivedWaitProof).not.toHaveBeenCalled()
+    expect(waiting.query.mock.calls.every(([sql]) => sql.trimStart().startsWith("SELECT"))).toBe(true)
+    expect(waiting.query.mock.calls[0]?.[1]).toEqual([scope.sessionId, scope.userId])
+    expect(waiting.query.mock.calls[1]?.[1]).toEqual([scope.turnId, scope.sessionId, scope.userId])
+  })
+
+  it.each([
+    ["foreign owner", { missingSession: true }],
+    ["foreign Turn", { turnRows: [] }],
+    ["foreign Root", { turn: { rootTaskId: "foreign-root" } }],
+    ["interrupted", { events: [completedEvent, { ...completedEvent, type: "turn.interrupted" }] }],
+    ["extra terminal", { events: [completedEvent, { ...completedEvent, type: "turn.failed" }] }],
+    ["wrong final item", { items: [{ ...completedItem, stepId: "foreign-step" }] }],
+    ["stopped Session", { sessionStatus: "aborted" }],
+  ] satisfies Array<[string, Options]>)("rejects replay for %s", async (_name, options) => {
+    const test = fixture({ sessionStatus: "waiting_for_user", ...options })
+    expect(await hasNormallyCompletedApplicationSubmissionTurnForReplayWithClient(test.client, scope)).toBe(false)
+  })
+
+  it("rejects replay for a different Fill Turn without reading", async () => {
+    const test = fixture({ sessionStatus: "waiting_for_user" })
+    expect(await hasNormallyCompletedApplicationSubmissionTurnForReplayWithClient(test.client, { ...scope, fillTurnId: "other" })).toBe(false)
+    expect(test.query).not.toHaveBeenCalled()
   })
 
   it("keeps the existing generic Stop snapshot limited to the old interruption signal", async () => {

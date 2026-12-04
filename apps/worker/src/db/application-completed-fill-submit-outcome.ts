@@ -5,7 +5,8 @@ import { recordApplicationSubmissionEvidence } from "../queue/application-submis
 import { recordSubmissionExecutionSettledWithClient, withExactAttemptFence } from "../queue/application-submit-fence.js"
 import { createPgApprovalStore } from "../runtime/approval/pg-store.js"
 import { finishApplicationTaskWithClient, type ApplicationSubmissionStartScope } from "./application-task-state.js"
-import { hasNormallyCompletedApplicationSubmissionTurnWithClient, hasExpectedApplicationSubmissionStartMarkerWithClient } from "./reviewed-application-submit-turn-state.js"
+import { hasNormallyCompletedApplicationSubmissionTurnWithClient, hasNormallyCompletedApplicationSubmissionTurnForReplayWithClient,
+  hasExpectedApplicationSubmissionStartMarkerWithClient } from "./reviewed-application-submit-turn-state.js"
 import { readCompletedFillSubmitReservationScope, readReviewedApplicationSubmitMaterial, readReviewedApplicationSubmitSelection, type CompletedFillSubmitReservationBinding } from "./reviewed-application-submit-material.js"
 import { acquireSourceMaterialFence } from "./source-material-fence.js"
 import { UNCONFIRMED_SUBMISSION_MESSAGE, updateJobForSubmissionWithClient } from "./submission-guard.js"
@@ -105,7 +106,8 @@ async function settleLocked(pool: Pool, client: PoolClient, scope: Readonly<Appl
   const marker = desired === "replay" ? prior!.marker : task.checkpoint !== "browser_active"
   if (desired === "replay" && prior?.outcome !== outcome) return null
   if (outcome === "submitted" && !marker) return null
-  if (!await hasNormallyCompletedApplicationSubmissionTurnWithClient(client, scope)
+  const completed = desired === "replay" ? hasNormallyCompletedApplicationSubmissionTurnForReplayWithClient : hasNormallyCompletedApplicationSubmissionTurnWithClient
+  if (!await completed(client, scope)
     || !await hasExpectedApplicationSubmissionStartMarkerWithClient(client, scope, marker ? "boundary" : "marker")) return null
   check()
   const selection = await readReviewedApplicationSubmitSelection(client, scope); check()

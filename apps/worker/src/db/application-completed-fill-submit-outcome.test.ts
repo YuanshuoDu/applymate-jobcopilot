@@ -4,12 +4,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { createCompletedFillSubmitReservationBinding } from "./reviewed-application-submit-material.js"
 import { settleCompletedFillSubmission } from "./application-completed-fill-submit-outcome.js"
 
-const mocks = vi.hoisted(() => ({ fence: vi.fn(), source: vi.fn(), completed: vi.fn(), marker: vi.fn(), stages: vi.fn(), selection: vi.fn(), material: vi.fn(), approval: vi.fn(), consume: vi.fn(), taskWrite: vi.fn(), jobWrite: vi.fn(), settled: vi.fn(), evidence: vi.fn() }))
+const mocks = vi.hoisted(() => ({ fence: vi.fn(), source: vi.fn(), completed: vi.fn(), replayCompleted: vi.fn(), marker: vi.fn(), stages: vi.fn(), selection: vi.fn(), material: vi.fn(), approval: vi.fn(), consume: vi.fn(), taskWrite: vi.fn(), jobWrite: vi.fn(), settled: vi.fn(), evidence: vi.fn() }))
 vi.mock("../queue/application-submit-fence.js", async original => ({ ...await original<typeof import("../queue/application-submit-fence.js")>(), withExactAttemptFence: mocks.fence, recordSubmissionExecutionSettledWithClient: mocks.settled }))
 vi.mock("../queue/application-submission-evidence.js", () => ({ recordApplicationSubmissionEvidence: mocks.evidence }))
 vi.mock("../queue/application-completed-fill-browser.js", () => ({ consumeCompletedFillBrowserResult: mocks.consume }))
 vi.mock("./source-material-fence.js", () => ({ acquireSourceMaterialFence: mocks.source }))
-vi.mock("./reviewed-application-submit-turn-state.js", () => ({ hasNormallyCompletedApplicationSubmissionTurnWithClient: mocks.completed, hasExpectedApplicationSubmissionStartMarkerWithClient: mocks.marker }))
+vi.mock("./reviewed-application-submit-turn-state.js", () => ({ hasNormallyCompletedApplicationSubmissionTurnWithClient: mocks.completed, hasNormallyCompletedApplicationSubmissionTurnForReplayWithClient: mocks.replayCompleted, hasExpectedApplicationSubmissionStartMarkerWithClient: mocks.marker }))
 vi.mock("./application-submission-stop-state.js", () => ({ hasExactApplicationSubmissionDispatchGrantWithClient: mocks.stages }))
 vi.mock("./reviewed-application-submit-material.js", async original => ({ ...await original<typeof import("./reviewed-application-submit-material.js")>(), readReviewedApplicationSubmitSelection: mocks.selection, readReviewedApplicationSubmitMaterial: mocks.material }))
 vi.mock("../runtime/approval/pg-store.js", () => ({ createPgApprovalStore: () => ({ inspectSubmissionInTransaction: mocks.approval }) }))
@@ -37,10 +37,17 @@ function fixture(boundScope = scope) {
     state: "submitted", responseRef: `application:${scope.applicationTaskId}` as string | null, errorCode: null as string | null, artifactHash: resourceHash }
   const data = { tasks: [task], attempts: [attempt], conflict: false, commit: "COMMIT", commitThrows: false,
     extraStarts: [] as Array<{ id: string; data: Record<string, unknown> | null }>,
-    protocol: [event("armed"), event("dispatch_granted")], started: true, stoppedEvidence: false, persisted: false }
+    protocol: [event("armed"), event("dispatch_granted")], started: true, stoppedEvidence: false, persisted: false, sessionStatus: "running" }
   const query = vi.fn(async (sql: string, _values?: unknown[]) => {
     if (sql === "BEGIN" || sql === "ROLLBACK" || sql.startsWith("SELECT set_config")) return { command: sql, rows: [] }
     if (sql === "COMMIT") { if (data.commitThrows) throw new Error("private"); return { command: data.commit, rows: [] } }
+    if (sql.includes('FROM "agent_sessions"')) return { rows: [{ status: data.sessionStatus }] }
+    if (sql.includes('FROM "agent_turns"')) return { rows: [{ status: "completed", rootTaskId: "root", leaseOwnerId: null,
+      leaseStartedAt: null, leaseExpiresAt: null, leaseVersion: 1, revision: 1, completedAt: new Date() }] }
+    if (sql.includes('FROM "agent_events"')) return { rows: [{ id: `turn:${scope.turnId}:event:turn-completed`, type: "turn.completed",
+      actor: "orchestrator", taskId: "root", itemId: "final-item", correlationId: "step", idempotencyKey: `turn:${scope.turnId}:event:turn-completed`,
+      payload: { turnId: scope.turnId, taskId: "root", finalItemId: "final-item", usage: { inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0 } } }] }
+    if (sql.includes('FROM "agent_items"')) return { rows: [{ id: "final-item", stepId: "step" }] }
     if (/SELECT\s+EXISTS/i.test(sql)) return { rows: [{ found: data.conflict }] }
     if (sql.includes('FROM "application_tasks"') && sql.includes('"Job"')) return { rows: data.tasks }
     if (sql.includes('FROM "submission_attempt"')) return { rows: data.attempts }
@@ -68,7 +75,7 @@ function fixture(boundScope = scope) {
 beforeEach(() => {
   vi.resetAllMocks()
   mocks.fence.mockImplementation(async (_client, _scope, work) => ({ kind: "current", value: await work() }))
-  mocks.source.mockResolvedValue(undefined); mocks.completed.mockResolvedValue(true); mocks.marker.mockResolvedValue(true)
+  mocks.source.mockResolvedValue(undefined); mocks.completed.mockResolvedValue(true); mocks.replayCompleted.mockResolvedValue(true); mocks.marker.mockResolvedValue(true)
   mocks.stages.mockResolvedValue(true); mocks.selection.mockResolvedValue({ kind: "selected", sourceTurnId: "source" })
   mocks.approval.mockResolvedValue(approval); mocks.material.mockResolvedValue({ artifactHash: resourceHash, reviewedCoverLetter: "approved" })
   mocks.taskWrite.mockResolvedValue(true); mocks.jobWrite.mockResolvedValue(true); mocks.settled.mockResolvedValue(true)
@@ -90,6 +97,7 @@ describe("completed Fill submission settlement", () => {
     expect(mocks.consume).toHaveBeenCalledWith(f.result, f.binding, scope)
     expect(mocks.source).toHaveBeenCalledWith(f.client, [scope.userId]); expect(mocks.fence).toHaveBeenCalledWith(f.client, scope, expect.any(Function))
     expect(mocks.source.mock.invocationCallOrder[0]).toBeLessThan(mocks.fence.mock.invocationCallOrder[0]!)
+    expect(mocks.completed).toHaveBeenCalledWith(f.client, scope); expect(mocks.replayCompleted).not.toHaveBeenCalled()
     expect(mocks.taskWrite).toHaveBeenCalledOnce(); expect(mocks.jobWrite).toHaveBeenCalledOnce(); expect(mocks.settled).toHaveBeenCalledOnce()
     expect(f.query.mock.calls.at(-1)?.[0]).toBe("COMMIT")
   })
@@ -116,11 +124,33 @@ describe("completed Fill submission settlement", () => {
     await expect(settleCompletedFillSubmission(f.pool, scope, f.binding, input)).resolves.toBe("submitted")
     Object.assign(f.data.tasks[0]!, { status: "submitted", checkpoint: "submission_verified", error: null, completedAt: new Date(),
       jobStatus: "applied", workflowState: "submitted", jobAppliedAt: new Date() })
-    f.data.persisted = true; f.query.mockClear(); mocks.taskWrite.mockClear(); mocks.jobWrite.mockClear(); mocks.settled.mockClear()
+    f.data.persisted = true; f.query.mockClear(); mocks.taskWrite.mockClear(); mocks.jobWrite.mockClear(); mocks.settled.mockClear(); mocks.completed.mockClear()
     await expect(settleCompletedFillSubmission(f.pool, scope, f.binding, { kind: "replay" })).resolves.toBe("submitted")
+    expect(mocks.replayCompleted).toHaveBeenCalledWith(f.client, scope); expect(mocks.completed).not.toHaveBeenCalled()
+    expect(mocks.taskWrite).not.toHaveBeenCalled(); expect(mocks.jobWrite).not.toHaveBeenCalled(); expect(mocks.settled).not.toHaveBeenCalled()
+    mocks.replayCompleted.mockResolvedValueOnce(false)
+    await expect(settleCompletedFillSubmission(f.pool, scope, f.binding, { kind: "replay" })).resolves.toBe("unavailable")
     expect(mocks.taskWrite).not.toHaveBeenCalled(); expect(mocks.jobWrite).not.toHaveBeenCalled(); expect(mocks.settled).not.toHaveBeenCalled()
     f.data.persisted = false
     await expect(settleCompletedFillSubmission(f.pool, scope, f.binding, { kind: "replay" })).resolves.toBe("unavailable")
+  })
+  it("replays with the real historical turn reader after the session enters waiting_for_user without a derived wait", async () => {
+    const f = fixture(); f.data.attempts[0]!.state = "failed"; f.data.attempts[0]!.responseRef = null; f.data.attempts[0]!.errorCode = "provider_unavailable"
+    const result = Object.freeze({ state: "uncertain", dispatchAcknowledged: true, receiptVerified: false })
+    mocks.consume.mockImplementation((value, binding) => value === result && binding === f.binding ? result : null)
+    const actual = await vi.importActual<typeof import("./reviewed-application-submit-turn-state.js")>("./reviewed-application-submit-turn-state.js")
+    mocks.replayCompleted.mockImplementation(actual.hasNormallyCompletedApplicationSubmissionTurnForReplayWithClient)
+    await expect(settleCompletedFillSubmission(f.pool, scope, f.binding, { kind: "browser", result })).resolves.toBe("uncertain")
+    Object.assign(f.data.tasks[0]!, { status: "waiting_for_user", checkpoint: "submission_uncertain", error: mocks.taskWrite.mock.calls[0]![4] })
+    f.data.persisted = true; f.data.sessionStatus = "waiting_for_user"
+    f.query.mockClear(); mocks.taskWrite.mockClear(); mocks.jobWrite.mockClear(); mocks.settled.mockClear(); mocks.completed.mockClear()
+    await expect(settleCompletedFillSubmission(f.pool, scope, f.binding, { kind: "replay" })).resolves.toBe("uncertain")
+    expect(mocks.completed).not.toHaveBeenCalled(); expect(mocks.taskWrite).not.toHaveBeenCalled()
+    expect(mocks.jobWrite).not.toHaveBeenCalled(); expect(mocks.settled).not.toHaveBeenCalled()
+    expect(f.query.mock.calls.find(([sql]) => sql.includes('FROM "agent_sessions"'))?.[1]).toEqual([scope.sessionId, scope.userId])
+    expect(f.query.mock.calls.find(([sql]) => sql.includes('FROM "agent_turns"'))?.[1]).toEqual([scope.turnId, scope.sessionId, scope.userId])
+    expect(f.query.mock.calls.find(([sql]) => sql.includes('FROM "agent_events"'))?.[1]).toEqual([scope.sessionId, scope.turnId])
+    expect(f.query.mock.calls.find(([sql]) => sql.includes('FROM "agent_items"'))?.[1]).toEqual(["final-item", scope.sessionId, scope.turnId, "root"])
   })
   it.each(["wrong response", "wrong worker", "missing marker", "stop or grant conflict", "foreign approval", "material mismatch", "duplicate attempt"] as const)("does not report submission for %s", async fault => {
     const f = fixture(); const input = verified(f)
