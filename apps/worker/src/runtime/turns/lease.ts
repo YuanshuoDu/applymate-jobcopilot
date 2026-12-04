@@ -85,13 +85,20 @@ export async function claimTurnLease(
       const activeReclaimPrefix = activeReviewedFillReclaimKeyPrefix(payload.turnId)
       if (userId) {
         await client.query("SELECT set_config('app.user_id', $1, true)", [userId])
-        const markers = await client.query<{ privateCompletion: boolean; activeReviewedFillReclaim: boolean }>(
+        const markers = await client.query<{ privateCompletion: boolean; activeReviewedFillReclaim: boolean; capturedReviewedFillGeneration: boolean }>(
           `SELECT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2)) AS "privateCompletion",
-             EXISTS (SELECT 1 FROM "agent_outbox" WHERE left("idempotencyKey", length($3)) = $3) AS "activeReviewedFillReclaim"`,
-          [completionKey, recoveryKey, activeReclaimPrefix],
+             EXISTS (SELECT 1 FROM "agent_outbox" WHERE left("idempotencyKey", length($3)) = $3) AS "activeReviewedFillReclaim",
+             EXISTS (SELECT 1 FROM "application_task_events" AS event
+               JOIN "application_tasks" AS app ON app."id"=event."taskId"
+               WHERE event."type"='reviewed_fill_submit_generation_captured'
+                 AND app."userId"=$6 AND app."sessionId"=$5 AND app."fillTurnId"=$4
+                 AND app."fillTurnSessionId"=$5 AND app."fillTurnUserId"=$6) AS "capturedReviewedFillGeneration"`,
+          [completionKey, recoveryKey, activeReclaimPrefix, payload.turnId, payload.sessionId, userId],
         )
         const marker = markers.rows[0]
-        if (marker?.activeReviewedFillReclaim === true) throw new TurnActiveReviewedFillClaimRequiredError()
+        if (marker?.activeReviewedFillReclaim === true || marker?.capturedReviewedFillGeneration === true) {
+          throw new TurnActiveReviewedFillClaimRequiredError()
+        }
         if (marker?.privateCompletion === true) throw new TurnPrivateCompletionPendingError()
         await assertSessionWorkAdmission(client, { userId, sessionId: payload.sessionId, turnId: payload.turnId })
       }
@@ -109,6 +116,12 @@ export async function claimTurnLease(
          AND ("leaseOwnerId" IS NULL OR "leaseExpiresAt" <= $4)
          AND NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($6, $7)
            OR left("idempotencyKey", length($8)) = $8)
+         AND NOT EXISTS (SELECT 1 FROM "application_task_events" AS event
+           JOIN "application_tasks" AS app ON app."id"=event."taskId"
+           WHERE event."type"='reviewed_fill_submit_generation_captured'
+             AND app."userId"="agent_turns"."userId" AND app."sessionId"="agent_turns"."sessionId"
+             AND app."fillTurnId"="agent_turns"."id" AND app."fillTurnSessionId"="agent_turns"."sessionId"
+             AND app."fillTurnUserId"="agent_turns"."userId")
          AND EXISTS (
            SELECT 1 FROM "agent_sessions" AS session
            WHERE session."id" = "agent_turns"."sessionId"
