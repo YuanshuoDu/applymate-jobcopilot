@@ -2658,6 +2658,14 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     const blockedReplay = await withBusyOwnerBuildGraph(observer, [source.rootTaskId, retained.rootTaskId], () =>
       revalidateNativeOwnerBuildReplay(observer, replayAnchor, plan.stepId, original, [source, retained]))
     ownerBuildCheck(blockedReplay.length === 0, "replay_lock_timeout_exposed_history")
+    const partiallyBlockedReplay = await withBusyOwnerBuildGraph(observer, [source.rootTaskId], () =>
+      revalidateNativeOwnerBuildReplay(observer, replayAnchor, plan.stepId, original, [source, retained]))
+    ownerBuildCheck(partiallyBlockedReplay.length === 1 && partiallyBlockedReplay[0]?.sourceSessionDiffers === true
+      && partiallyBlockedReplay[0].sourceTurnId === retained.turnId
+      && partiallyBlockedReplay[0].sourceRootTaskId === retained.rootTaskId
+      && partiallyBlockedReplay[0].terminalXid8 === retained.xid8
+      && partiallyBlockedReplay[0].terminalWitnessEventId === retained.witnessId,
+    "replay_lock_partial_recovery_unproved")
     const unlockedReplay = await revalidateNativeOwnerBuildReplay(observer, replayAnchor, plan.stepId, original, [source, retained])
     ownerBuildCheck(unlockedReplay.length === original.snapshot.payload.outcomes.length
       && unlockedReplay.every(value => value.sourceSessionDiffers === true), "replay_after_unlock_unproved")
