@@ -8,6 +8,18 @@ export function parkedSettledApplyPhaseMarker(value) {
   return `PARKED_SETTLED_APPLY_PHASE ${phase}`
 }
 
+export async function assertParkedSettledRole(pool, expected, nomination, database) {
+  const { rows } = await pool.query(`SELECT current_user AS "login", session_user AS "sessionLogin", current_database() AS "database",
+    role.rolsuper AS "superuser", role.rolbypassrls AS "bypassRls", role.rolcanlogin AS "canLogin",
+    row_security_active('agent_sessions'::regclass) AS "sessionRls", row_security_active('agent_outbox'::regclass) AS "outboxRls",
+    has_column_privilege('agent_outbox', 'payload', 'SELECT') AS "payloadSelect"
+    FROM pg_catalog.pg_roles AS role WHERE role.rolname = current_user`)
+  const role = rows[0]
+  if (rows.length !== 1 || role?.login !== expected || role.sessionLogin !== expected || role.database !== database
+    || role.superuser !== false || role.bypassRls !== false || role.canLogin !== true || role.sessionRls !== true || role.outboxRls !== true
+    || role.payloadSelect !== !nomination) throw new Error("parked_settled_role_boundary_invalid")
+}
+
 export async function waitForParkedSettledWorker(queue) {
   const deadline = Date.now() + 9_000
   while (Date.now() < deadline) {

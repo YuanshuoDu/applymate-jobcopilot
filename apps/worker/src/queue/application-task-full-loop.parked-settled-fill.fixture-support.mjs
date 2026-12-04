@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { isAbsolute, resolve } from "node:path"
-import { observeParkedSettledShutdownStage, parkedSettledApplyPhaseMarker, readParkedSettledCommand, waitForParkedSettledWorker } from "./application-task-full-loop.parked-settled-apply-observation.fixture.mjs"
+import { assertParkedSettledRole, observeParkedSettledShutdownStage, parkedSettledApplyPhaseMarker, readParkedSettledCommand, waitForParkedSettledWorker } from "./application-task-full-loop.parked-settled-apply-observation.fixture.mjs"
 
 const DATABASE = "applymate_agent_brain_ci"
 const DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:5432/${DATABASE}`
@@ -62,17 +62,6 @@ function roleUrl(raw, base, prefix) {
   return { connectionString: url.href, login: url.username }
 }
 
-async function assertRole(pool, expected, nomination) {
-  const { rows } = await pool.query(`SELECT current_user AS "login", session_user AS "sessionLogin", current_database() AS "database",
-    role.rolsuper AS "superuser", role.rolbypassrls AS "bypassRls", role.rolcanlogin AS "canLogin",
-    row_security_active('agent_sessions'::regclass) AS "sessionRls", row_security_active('agent_outbox'::regclass) AS "outboxRls",
-    has_column_privilege('agent_outbox', 'payload', 'SELECT') AS "payloadSelect"
-    FROM pg_catalog.pg_roles AS role WHERE role.rolname = current_user`)
-  const role = rows[0]
-  if (rows.length !== 1 || role?.login !== expected || role.sessionLogin !== expected || role.database !== DATABASE
-    || role.superuser !== false || role.bypassRls !== false || role.canLogin !== true || role.sessionRls !== true || role.outboxRls !== true
-    || role.payloadSelect !== !nomination) throw new Error("parked_settled_role_boundary_invalid")
-}
 function submitIdentity(intent) {
   const { applicationTaskId, userId, jobId, sessionId, fillTurnId, receiptId, constraintHash, workerTaskId } = intent
   return { applicationTaskId, userId, jobId, sessionId, fillTurnId, approvalId: receiptId, constraintHash, workerTaskId }
@@ -177,7 +166,7 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
   let queue, applyWorker, applyRun, privateRuntime, applyResultsPool, closeSlots, redis, wakeObserver, releaseResumeObserver,
     runFailed = false, phase = "worker_start_command"
   try {
-    await Promise.all([assertRole(workerPool, guard.worker.login, false), assertRole(nominationPool, guard.nomination.login, true)])
+    await Promise.all([assertParkedSettledRole(workerPool, guard.worker.login, false, DATABASE), assertParkedSettledRole(nominationPool, guard.nomination.login, true, DATABASE)])
     const [queueModule, privateModule, transportModule, shared, cloak, redisModule, applyResults, wakeDiagnostic, holdValidators, wakeTypes] = await Promise.all([
       import("./apply-queue.js"), import("./private-settled-fill-runtime.js"), import("./application-task-full-loop.reviewed-submit-transport.mjs"),
       import("@jobcopilot/shared"), import("../cloak/pool.js"), import("../redis.js"), import("../db/apply-results.js"),
