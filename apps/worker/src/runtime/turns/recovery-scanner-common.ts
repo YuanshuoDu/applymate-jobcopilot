@@ -6,6 +6,26 @@ export const TURN_DISPATCH_TOPIC = "agent.turn.dispatch"
 export const TURN_DISPATCH_MAX_BATCH = 50
 export const TURN_DISPATCH_LINEAGE_ERROR = "turn_dispatch_lineage_mismatch"
 
+/** Durable active reviewed Fill origin or private reservation; never generic-rearm these Turns. */
+export const ACTIVE_REVIEWED_FILL_RESERVED_ORIGIN = `EXISTS (
+  SELECT 1 FROM "application_tasks" AS active_app
+  JOIN "application_task_events" AS active_generation ON active_generation."taskId"=active_app."id"
+    AND active_generation."type"='reviewed_fill_submit_generation_captured'
+  WHERE active_app."fillTurnId"=turn."id" AND active_app."sessionId"=turn."sessionId"
+    AND active_app."userId"=turn."userId" AND active_app."fillTurnSessionId"=turn."sessionId"
+    AND active_app."fillTurnUserId"=turn."userId"
+) OR EXISTS (
+  SELECT 1 FROM "agent_outbox" AS active_reclaim
+  WHERE active_reclaim."topic"='agent.reviewed-fill.active-reclaim.v1'
+    AND active_reclaim."aggregateId"=turn."sessionId"
+    AND left(active_reclaim."idempotencyKey",length('active-reviewed-fill-reclaim:v1:' || turn."id" || ':'))
+      = 'active-reviewed-fill-reclaim:v1:' || turn."id" || ':'
+) OR EXISTS (
+  SELECT 1 FROM "agent_outbox" AS active_link
+  WHERE active_link."topic"='agent.reviewed-fill.active-dispatch-link.v1'
+    AND active_link."aggregateId"=turn."sessionId" AND active_link."payload"->>'turnId'=turn."id"
+)`
+
 export type TurnDispatchJobState = "completed" | "failed" | "delayed" | "active" | "prioritized" | "waiting" | "waiting-children" | "unknown"
 
 export type TurnDispatchQueue = {
@@ -46,7 +66,8 @@ export function attachTurnDispatchStateProbe<T extends TurnDispatchQueue>(queue:
   return queue
 }
 
-export type ReclaimedTurn = { turnId: string; sessionId: string; previousLeaseVersion: number }
+export type ReclaimedTurn = Readonly<{ turnId: string; sessionId: string; previousLeaseVersion: number;
+  dispatchLane?: "active_reviewed_fill" }>
 
 export function turnDispatchKey(turnId: string): string {
   return `turn-dispatch:${turnId}`

@@ -10,6 +10,7 @@ import {
   TURN_DISPATCH_LINEAGE_ERROR,
   TURN_DISPATCH_MAX_BATCH,
   TURN_DISPATCH_TOPIC,
+  ACTIVE_REVIEWED_FILL_RESERVED_ORIGIN,
   turnDispatchKey,
   withTransaction,
   type ReclaimedTurn,
@@ -72,8 +73,10 @@ export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: num
       if (row.hasReviewedGenerationCandidate === true) await recordActiveReviewedFillReclaimReceipt(client, row, now)
     }
     const reclaimed = result.rows.map((row) => ({ turnId: row.id, sessionId: row.sessionId,
-      previousLeaseVersion: (row.queuedLeaseVersion ?? row.leaseVersion) - 1 }))
-    return [...reclaimed, ...await reclaimExpiredScheduledGateTurns(client, now, remaining - reclaimed.length)]
+      previousLeaseVersion: (row.queuedLeaseVersion ?? row.leaseVersion) - 1,
+      ...(row.hasReviewedGenerationCandidate === true ? { dispatchLane: "active_reviewed_fill" as const } : {}) }))
+    const scheduled = await reclaimExpiredScheduledGateTurns(client, now, remaining - reclaimed.length)
+    return [...reclaimed, ...scheduled]
   })
   return [...reviewed, ...ordinary]
 }
@@ -118,6 +121,12 @@ export async function persistTurnDispatchInTransaction(
     [payload.turnId, payload.sessionId],
   )
   if (!lineage.rows[0]) throw new Error(TURN_DISPATCH_LINEAGE_ERROR)
+  if (resetPublished) {
+    const reserved = await client.query<{ id: string }>(`SELECT turn."id" FROM "agent_turns" AS turn
+      WHERE turn."id"=$1 AND turn."sessionId"=$2 AND (${ACTIVE_REVIEWED_FILL_RESERVED_ORIGIN}) LIMIT 1`,
+    [payload.turnId, payload.sessionId])
+    if (reserved.rows.length !== 0) return
+  }
   if (reviewedFill) {
     if (!await rearmReviewedFillRecoveryDispatch(client, reviewedFill, payload)) throw new Error("reviewed_fill_recovery_rearm_unavailable")
     return
