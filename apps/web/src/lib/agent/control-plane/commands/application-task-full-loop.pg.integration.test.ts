@@ -1695,6 +1695,8 @@ type ParkedSettledSyntheticReadback = Readonly<{
   database: ParkedSettledSyntheticReadResult<ParkedSettledSyntheticDatabase>
   queue: ParkedSettledSyntheticReadResult<unknown>
 }>
+type ParkedSettledResumeDetail = "unavailable" | "invalid" | "none" | "ambiguous" | "row_identity_mismatch"
+  | "payload_invalid" | "payload_context_mismatch" | "payload_evidence_mismatch" | "ack_pending" | "acknowledged" | "ack_storage_mismatch"
 type ParkedSettledAckReadback = Readonly<{
   database: ParkedSettledSyntheticReadResult<ParkedSettledSyntheticDatabase>
   turn: ParkedSettledSyntheticReadResult<unknown>
@@ -1715,6 +1717,7 @@ type ParkedSettledSyntheticDiagnostic = Readonly<{
     attempt: Readonly<{ count: string; state: string; identityMatches: boolean | null }>
     events: Readonly<{ queued: string; started: string; settled: string; observed: string; executionPair: string }>
     settledResume: string
+    settledResumeDetail: ParkedSettledResumeDetail
   }>
 }>
 
@@ -1852,13 +1855,14 @@ function projectParkedSettledLifecycle(
             : started!.exact.length === 1 ? "started_only" : "settled_only"
 
   let settledResume = "unavailable"
+  let settledResumeDetail: ParkedSettledResumeDetail = "unavailable"
   if (resumeRead.available) {
     const rawResumes = resumeRead.value
     const parsedResumes = Array.isArray(rawResumes) ? rawResumes.map(jsonRecord).filter((row): row is Record<string, unknown> => row !== null) : null
     const resumes = Array.isArray(rawResumes) && parsedResumes?.length === rawResumes.length ? parsedResumes : null
-    if (!resumes) settledResume = "invalid"
-    else if (resumes.length === 0) settledResume = "none"
-    else if (resumes.length !== 1) settledResume = "ambiguous"
+    if (!resumes) { settledResume = "invalid"; settledResumeDetail = "invalid" }
+    else if (resumes.length === 0) { settledResume = "none"; settledResumeDetail = "none" }
+    else if (resumes.length !== 1) { settledResume = "ambiguous"; settledResumeDetail = "ambiguous" }
     else {
       const row = resumes[0]!, payload = jsonRecord(row.payload)
       const expectedKeys = ["schemaVersion", "constraintHash", "applicationTaskId", "userId", "jobId", "sessionId", "fillTurnId",
@@ -1870,24 +1874,33 @@ function projectParkedSettledLifecycle(
       const eventsExact = executionPair === "exact_pair" && observed!.exact.length === 1
         && typeof executionId === "string" && startEventId === `evt_${executionId}`
         && new Set([startEventId, settledEventId, observedEventId]).size === 3
-      const payloadMatches = payload && Object.keys(payload).sort().join(",") === expectedKeys.join(",")
+      const payloadShapeMatches = payload && Object.keys(payload).sort().join(",") === expectedKeys.join(",")
         && payload.schemaVersion === "agent-harness.v2.settled-approved-fill-resume.v1"
-        && payload.constraintHash === scope.constraintHash && payload.applicationTaskId === scope.applicationTaskId
-        && payload.userId === scope.userId && payload.jobId === scope.jobId && payload.sessionId === scope.sessionId
-        && payload.fillTurnId === scope.fillTurnId && payload.workerTaskId === scope.workerTaskId
-        && payload.rootTaskId === scope.rootTaskId && payload.approvalId === scope.approvalId
-        && attemptRow && payload.submissionAttemptId === attemptRow.id
-        && eventsExact && payload.executionId === executionId
-        && payload.startedEventId === startEventId && payload.settledEventId === settledEventId
-        && payload.terminalEventId === observedEventId
+      const payloadContextMatches = payloadShapeMatches && payload!.constraintHash === scope.constraintHash
+        && payload!.applicationTaskId === scope.applicationTaskId
+        && payload!.userId === scope.userId && payload!.jobId === scope.jobId && payload!.sessionId === scope.sessionId
+        && payload!.fillTurnId === scope.fillTurnId && payload!.workerTaskId === scope.workerTaskId
+        && payload!.rootTaskId === scope.rootTaskId && payload!.approvalId === scope.approvalId
+      const payloadEvidenceMatches = payloadContextMatches && attemptRow && payload!.submissionAttemptId === attemptRow.id
+        && eventsExact && payload!.executionId === executionId && payload!.startedEventId === startEventId
+        && payload!.settledEventId === settledEventId && payload!.terminalEventId === observedEventId
       const rowMatches = row.topic === "agent.reviewed-fill.settled-resume" && row.aggregateId === scope.sessionId
         && row.id === `settled-fill-resume-outbox-${expectedDigest}` && row.idempotencyKey === `settled-fill-resume:${expectedDigest}`
-      settledResume = !payload || !rowMatches ? "mismatch" : payloadMatches ? "exact" : "present_unverified"
+      if (!rowMatches) { settledResume = "mismatch"; settledResumeDetail = "row_identity_mismatch" }
+      else if (!payloadShapeMatches) { settledResume = "present_unverified"; settledResumeDetail = "payload_invalid" }
+      else if (!payloadContextMatches) { settledResume = "present_unverified"; settledResumeDetail = "payload_context_mismatch" }
+      else if (!payloadEvidenceMatches) { settledResume = "present_unverified"; settledResumeDetail = "payload_evidence_mismatch" }
+      else {
+        settledResume = "exact"
+        settledResumeDetail = row.publishedAt === null && row.attemptCount === 0 && row.lastError === null ? "ack_pending"
+          : row.publishedAt instanceof Date && Number.isFinite(row.publishedAt.getTime()) && row.attemptCount === 1 && row.lastError === null
+            ? "acknowledged" : "ack_storage_mismatch"
+      }
     }
   }
   return { applicationTask: task, job, approval, attempt,
     events: { queued: queued!.category, started: started!.category, settled: settled!.category,
-      observed: observed!.category, executionPair }, settledResume }
+      observed: observed!.category, executionPair }, settledResume, settledResumeDetail }
 }
 
 type ParkedSettledAckState = "absent" | "ambiguous" | "mismatched" | "exact_pending" | "exact_acknowledged" | "unavailable"
@@ -1980,6 +1993,7 @@ function projectParkedSettledAckTimeoutDiagnostic(
     : { state: turn.state !== "exact" ? turn.state : root.state, status: "unavailable" }
   return {
     settledResume: projectParkedSettledAckState(lifecycle.settledResume, database?.settledResume ?? { available: false }),
+    settledResumeDetail: lifecycle.settledResumeDetail,
     turn, root, latestStep,
   }
 }
@@ -2100,8 +2114,10 @@ async function readParkedSettledSyntheticDiagnostic(input: Readonly<{
         safeDiagnosticRead(() => testDb.applicationTaskEvent.findMany({ where: { taskId: input.scope.applicationTaskId,
           type: { in: [...PARKED_SETTLED_EVENT_TYPES] } }, take: PARKED_SETTLED_SYNTHETIC_EVENT_LIMIT,
           select: { id: true, type: true, actor: true, data: true } })),
-        safeDiagnosticRead(() => testDb.$queryRaw<Array<{ id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: unknown }>>`
-          SELECT outbox."id", outbox."topic", outbox."aggregateId", outbox."idempotencyKey", outbox."payload"
+        safeDiagnosticRead(() => testDb.$queryRaw<Array<{ id: string; topic: string; aggregateId: string; idempotencyKey: string;
+          payload: unknown; publishedAt: Date | null; attemptCount: number; lastError: string | null }>>`
+          SELECT outbox."id", outbox."topic", outbox."aggregateId", outbox."idempotencyKey", outbox."payload",
+            outbox."publishedAt", outbox."attemptCount", outbox."lastError"
           FROM "agent_outbox" AS outbox
           JOIN "agent_sessions" AS session ON session."id" = outbox."aggregateId" AND session."userId" = ${input.scope.userId}
           WHERE outbox."aggregateId" = ${input.scope.sessionId}
@@ -2288,6 +2304,9 @@ describe("Parked settled synthetic request diagnostic", () => {
       fillTurnId: scope.fillTurnId, workerTaskId: scope.workerTaskId, rootTaskId: scope.rootTaskId,
       approvalId: scope.approvalId, submissionAttemptId: attemptId, executionId,
       startedEventId: started.id, settledEventId: settled.id, terminalEventId: observed.id }
+    const resumeRow = { id: `settled-fill-resume-outbox-${digest}`, topic: "agent.reviewed-fill.settled-resume",
+      aggregateId: scope.sessionId, idempotencyKey: `settled-fill-resume:${digest}`, payload: receipt,
+      publishedAt: null, attemptCount: 0, lastError: null }
     const database = emptyDatabase({
       dispatch: available([{ id: scope.dispatchId, aggregateId: scope.sessionId, topic: "application.submit.dispatch",
         publishedAt: new Date(), attemptCount: 2, lastError: "terminal:attempt_already_claimed_or_terminal", payload: "private" }]),
@@ -2302,8 +2321,7 @@ describe("Parked settled synthetic request diagnostic", () => {
       attempts: available([{ id: attemptId, userId: scope.userId, jobId: scope.jobId, receiptId: scope.approvalId,
         constraintHash: scope.constraintHash, artifactHash: scope.artifactHash, state: "submitted", errorCode: "private" }]),
       events: available([queued, started, settled, observed]),
-      settledResume: available([{ id: `settled-fill-resume-outbox-${digest}`, topic: "agent.reviewed-fill.settled-resume",
-        aggregateId: scope.sessionId, idempotencyKey: `settled-fill-resume:${digest}`, payload: receipt }]),
+      settledResume: available([resumeRow]),
     })
     const projected = projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: true,
       receiverLines: ["REVIEWED_MULTIPART_RECEIVER_ARMED", "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"],
@@ -2323,8 +2341,26 @@ describe("Parked settled synthetic request diagnostic", () => {
         approval: { status: "consumed", consumed: true, identityMatches: true },
         attempt: { count: "one", state: "submitted", identityMatches: true },
         events: { queued: "one", started: "one", settled: "one", observed: "one", executionPair: "exact_pair" },
-        settledResume: "exact",
+        settledResume: "exact", settledResumeDetail: "ack_pending",
       } })
+    const projectResume = (row: unknown) => projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: true,
+      receiverLines: [], workerLines: [], readback: readback({ ...database, settledResume: available([row]) }, "active") })
+    const rowMismatch = projectResume({ ...resumeRow, aggregateId: "private-other-session" })
+    const payloadInvalid = projectResume({ ...resumeRow, payload: { ...receipt, unsupported: true } })
+    const contextMismatch = projectResume({ ...resumeRow, payload: { ...receipt, fillTurnId: "private-other-turn" } })
+    const badAckStorage = projectResume({ ...resumeRow, attemptCount: 2 })
+    expect(rowMismatch.lifecycle.settledResumeDetail).toBe("row_identity_mismatch")
+    expect(payloadInvalid.lifecycle.settledResumeDetail).toBe("payload_invalid")
+    expect(contextMismatch.lifecycle.settledResumeDetail).toBe("payload_context_mismatch")
+    expect(badAckStorage.lifecycle).toMatchObject({ settledResume: "exact", settledResumeDetail: "ack_storage_mismatch" })
+    for (const diagnostic of [rowMismatch, payloadInvalid, contextMismatch, badAckStorage]) {
+      for (const secret of ["private-user", "private-session", "private-job", "private-application-task", "private-fill-turn",
+        "private-worker-task", "private-approval", "private-constraint-hash", "private-artifact-hash", "private-attempt",
+        "private-execution", "private-settled-event", "private-observed-event", "private-queued-event", "private-root", digest]) {
+        expect(JSON.stringify(diagnostic)).not.toContain(secret)
+      }
+      expect(JSON.stringify(diagnostic)).not.toContain("private")
+    }
     for (const secret of ["private-user", "private-session", "private-job", "private-application-task", "private-fill-turn",
       "private-worker-task", "private-approval", "private-constraint-hash", "private-artifact-hash", "private-attempt",
       "private-execution", "private-settled-event", "private-observed-event", "private-queued-event", "private-root", digest]) {
@@ -6205,7 +6241,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       return rows[0]?.publishedAt ? rows[0] : null
     }
     const diagnosticScope: ParkedSettledSyntheticScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId,
-      workerTaskId, approvalId, constraintHash, artifactHash: fill.artifactHash, rootTaskId, dispatchId }
+      workerTaskId, approvalId, constraintHash, artifactHash: approved.artifactHash, rootTaskId, dispatchId }
     let receiptRow: NonNullable<Awaited<ReturnType<typeof readAcknowledgedReceipt>>>
     try {
       receiptRow = await pollReviewed("parked_settled_final_ack_timeout", readAcknowledgedReceipt)
