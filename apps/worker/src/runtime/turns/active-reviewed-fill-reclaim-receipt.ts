@@ -2,7 +2,6 @@ import { createHash } from "node:crypto"
 import type { PoolClient } from "pg"
 import type { ApplicationSubmissionStartScope } from "../../db/application-task-state.js"
 import { readActiveReviewedFillSubmitGenerationReceipt, type ActiveReviewedFillSubmitGeneration } from "../../db/active-reviewed-fill-submit-generation.js"
-import type { SubmissionRequestProof } from "../../db/reviewed-application-submit-request-fence.js"
 import { activeReviewedFillReclaimKeyPrefix, parseTurnJobPayload } from "./lease.js"
 import { TURN_DISPATCH_TOPIC, turnDispatchKey } from "./recovery-scanner-common.js"
 
@@ -118,7 +117,7 @@ async function readCandidate(client: PoolClient, row: ActiveReviewedFillReclaimC
     sourceTurnId,reservationId,artifactHash,consumedAt].every(Boolean)) return null
   const scope: ApplicationSubmissionStartScope = { userId:userId!,sessionId:sessionId!,turnId:turnId!,fillTurnId:fillTurnId!,
     applicationTaskId:applicationTaskId!,jobId:jobId!,workerTaskId:workerTaskId!,approvalId:approvalId!,constraintHash:constraintHash!,executionId:executionId! }
-  const proof: SubmissionRequestProof = { kind:"reviewed",sourceTurnId:sourceTurnId!,reservationId:reservationId!,artifactHash:artifactHash!,consumedAt:consumedAt! }
+  const proof = { sourceTurnId:sourceTurnId!,reservationId:reservationId!,artifactHash:artifactHash!,consumedAt:consumedAt! }
   const generation = await readActiveReviewedFillSubmitGenerationReceipt(client, scope, proof)
   return generation && app.applicationTaskId===scope.applicationTaskId && app.userId===scope.userId && app.sessionId===scope.sessionId
     && app.jobId===scope.jobId && app.fillTurnId===scope.fillTurnId && app.fillTurnSessionId===scope.sessionId

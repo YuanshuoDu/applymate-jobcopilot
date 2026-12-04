@@ -4,12 +4,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const requestFence = vi.hoisted(() => vi.fn());
 const readTurnState = vi.hoisted(() => vi.fn());
 const appendFencedSubmitAudit = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+const lockGeneration = vi.hoisted(() => vi.fn());
+const recordGeneration = vi.hoisted(() => vi.fn());
 vi.mock("../../queue/application-submit-fence.js", () => ({
   appendFencedSubmitAudit,
 }));
 vi.mock("../../db/reviewed-application-submit-request-fence.js", () => ({
   withReviewedApplicationSubmitRequestFence: requestFence,
   readSubmissionTurnState: readTurnState,
+}));
+vi.mock("../../db/active-reviewed-fill-submit-generation.js", () => ({
+  lockActiveReviewedFillSubmitGeneration: lockGeneration,
+  recordActiveReviewedFillSubmitGeneration: recordGeneration,
 }));
 
 import { acquireApplicationSubmissionStartFence, isApplicationSubmissionStopped, startApplicationSubmissionStopProbe } from "./application-submission-probe.js";
@@ -19,6 +25,8 @@ const scope = {
   applicationTaskId: "task_1", jobId: "job_1", approvalId: "approval_1", constraintHash: "b".repeat(64),
   workerTaskId: "worker_1", executionId: "execution_1",
 };
+const privateCandidate = Object.freeze({ sourceTurnId: "source-turn-1" });
+const privateProof = Object.freeze({});
 
 function fakePool(turnStatus = "in_progress", interrupted = false, markerRowCount = 1, markerCommitFails = false) {
   readTurnState.mockResolvedValue({ sessionStatus: "running", turnStatus, interrupted });
@@ -47,12 +55,15 @@ function fakePool(turnStatus = "in_progress", interrupted = false, markerRowCoun
 }
 
 beforeEach(() => {
+  requestFence.mockReset();
   requestFence.mockImplementation(async (
     _client: unknown, _identity: unknown, _phase: unknown, expectedSourceTurnId: string | null | undefined,
-    work: () => Promise<unknown>,
-  ) => ({ kind: "current", value: await work(), sourceTurnId: expectedSourceTurnId ?? null }));
+    work: (source?: string, proof?: unknown) => Promise<unknown>, options?: { issueReviewedProof?: boolean },
+  ) => ({ kind: "current", value: await work(undefined, options?.issueReviewedProof ? privateProof : undefined), sourceTurnId: expectedSourceTurnId ?? null }));
   readTurnState.mockResolvedValue({ sessionStatus: "running", turnStatus: "in_progress", interrupted: false });
   appendFencedSubmitAudit.mockClear();
+  lockGeneration.mockReset().mockResolvedValue(privateCandidate);
+  recordGeneration.mockReset().mockResolvedValue(true);
 });
 afterEach(() => vi.useRealTimers());
 
@@ -64,6 +75,8 @@ describe("application submission Stop probe", () => {
     const boundary = clients[1];
 
     expect(fence.state).toBe("ready");
+    expect(lockGeneration).not.toHaveBeenCalled();
+    expect(recordGeneration).not.toHaveBeenCalled();
     expect(connect).toHaveBeenCalledTimes(2);
     expect(marker?.query.mock.calls.map(([sql]) => sql)).toEqual([
       "BEGIN", "SELECT set_config($1, $2, true)", expect.stringContaining("submission_request_started"), "COMMIT",
@@ -78,6 +91,56 @@ describe("application submission Stop probe", () => {
 
     expect(boundary?.query).toHaveBeenLastCalledWith("COMMIT");
     expect(boundary?.release).toHaveBeenCalledOnce();
+  });
+
+  it("captures the exact private generation inside the marker transaction before its commit", async () => {
+    const { pool, clients } = fakePool();
+    const fence = await acquireApplicationSubmissionStartFence(pool, scope, { captureActiveReviewedFillSubmitGeneration: true });
+    try {
+      expect(fence.state).toBe("ready");
+      expect(lockGeneration).toHaveBeenCalledExactlyOnceWith(expect.anything(), scope);
+      expect(recordGeneration).toHaveBeenCalledExactlyOnceWith(expect.anything(), scope, privateProof, privateCandidate);
+      expect(lockGeneration.mock.invocationCallOrder[0]).toBeLessThan(requestFence.mock.invocationCallOrder[0]!);
+      expect(recordGeneration.mock.invocationCallOrder[0]).toBeLessThan(clients[0]!.query.mock.invocationCallOrder.at(-1)!);
+    } finally { await fence.release(true); }
+  });
+
+  it.each(["candidate", "receipt"])("rolls back before the request when the private %s is unavailable", async missing => {
+    if (missing === "candidate") lockGeneration.mockResolvedValueOnce(null);
+    else recordGeneration.mockResolvedValueOnce(false);
+    const { pool, clients, connect } = fakePool();
+    await expect(acquireApplicationSubmissionStartFence(pool, scope, { captureActiveReviewedFillSubmitGeneration: true }))
+      .resolves.toMatchObject({ state: "inactive" });
+    expect(connect).toHaveBeenCalledOnce();
+    expect(clients[0]?.query).toHaveBeenLastCalledWith("ROLLBACK");
+  });
+
+  it("fails closed before the marker when private generation access is denied", async () => {
+    lockGeneration.mockRejectedValueOnce(Object.assign(new Error("denied"), { code: "42501" }));
+    const { pool, clients, connect } = fakePool();
+    await expect(acquireApplicationSubmissionStartFence(pool, scope, { captureActiveReviewedFillSubmitGeneration: true }))
+      .rejects.toMatchObject({ code: "42501" });
+    expect(connect).toHaveBeenCalledOnce();
+    expect(clients[0]?.query).toHaveBeenLastCalledWith("ROLLBACK");
+    expect(recordGeneration).not.toHaveBeenCalled();
+  });
+
+  it("does not write the marker or receipt when Stop is observed on the private path", async () => {
+    const { pool, clients, connect } = fakePool("interrupted");
+    await expect(acquireApplicationSubmissionStartFence(pool, scope, { captureActiveReviewedFillSubmitGeneration: true }))
+      .resolves.toMatchObject({ state: "stopped" });
+    expect(connect).toHaveBeenCalledOnce();
+    expect(clients[0]?.query).toHaveBeenLastCalledWith("ROLLBACK");
+    expect(recordGeneration).not.toHaveBeenCalled();
+  });
+
+  it("keeps a private marker commit with unknown outcome from releasing the request", async () => {
+    const { pool, clients, connect } = fakePool("in_progress", false, 1, true);
+    await expect(acquireApplicationSubmissionStartFence(pool, scope, { captureActiveReviewedFillSubmitGeneration: true }))
+      .resolves.toMatchObject({ state: "uncertain" });
+    expect(recordGeneration).toHaveBeenCalledOnce();
+    expect(connect).toHaveBeenCalledOnce();
+    expect(clients[0]?.query).toHaveBeenLastCalledWith("ROLLBACK");
   });
 
   it("serializes probes while one request boundary owns the in-process permit", async () => {

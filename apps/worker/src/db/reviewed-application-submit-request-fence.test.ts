@@ -13,7 +13,8 @@ vi.mock("./reviewed-application-submit-material.js", () => ({
   readReviewedApplicationSubmitMaterial: mocks.readReviewedApplicationSubmitMaterial,
 }))
 
-import { withReviewedApplicationSubmitRequestFence } from "./reviewed-application-submit-request-fence.js"
+import { recordActiveReviewedFillSubmitGeneration } from "./active-reviewed-fill-submit-generation.js"
+import { inspectReviewedSubmissionRequestProof, withReviewedApplicationSubmitRequestFence } from "./reviewed-application-submit-request-fence.js"
 
 const scope = {
   userId: "user_1", sessionId: "session_1", turnId: "turn_1", fillTurnId: "turn_1", applicationTaskId: "task_1",
@@ -31,7 +32,13 @@ const approval = {
   expiresAt: new Date("2026-12-01T00:00:00.000Z"), decidedAt: new Date("2026-11-20T00:00:00.000Z"),
   consumedAt: new Date("2026-11-20T00:01:00.000Z"),
 }
-const attempt = { userId: scope.userId, jobId: scope.jobId, receiptId: scope.approvalId, constraintHash: scope.constraintHash, artifactHash: resourceHash, state: "reserved" }
+const attempt = { id: "reservation_1", userId: scope.userId, jobId: scope.jobId, receiptId: scope.approvalId, constraintHash: scope.constraintHash, artifactHash: resourceHash, state: "reserved" }
+const candidate = {
+  sourceTurnId: "source-turn-1", rootTaskId: "root_1", turnOwnerId: "owner_1", turnLeaseVersion: 1,
+  turnLeaseStartedAt: "2026-11-20T00:00:00.000Z", turnLeaseExpiresAt: "2026-11-20T00:05:00.000Z", turnRevision: 1,
+  rootAttemptCount: 1, rootLeaseOwnerId: "owner_1", rootLeaseExpiresAt: "2026-11-20T00:05:00.000Z",
+  fillerTaskId: "filler_1", fillerAttemptCount: 1,
+}
 const startEvent = {
   approvalId: scope.approvalId, applicationTaskId: scope.applicationTaskId, constraintHash: scope.constraintHash,
   executionId: scope.executionId, fillTurnId: scope.fillTurnId, jobId: scope.jobId, sessionId: scope.sessionId,
@@ -40,7 +47,7 @@ const startEvent = {
 
 function fixture(options: {
   phase?: "marker" | "boundary"; inputs?: unknown[]; taskCheckpoint?: string; taskWorkerTaskId?: string | null; attempt?: typeof attempt | null;
-  attempts?: typeof attempt[]; approval?: typeof approval | null; approvals?: typeof approval[]; event?: unknown; events?: unknown[];
+  attempts?: typeof attempt[]; attemptReadError?: Error; approval?: typeof approval | null; approvals?: typeof approval[]; event?: unknown; events?: unknown[];
 } = {}) {
   const phase = options.phase ?? "marker", inputs = options.inputs ?? [source(), source()]
   const boundaryEvent = options.event === undefined ? (phase === "marker" ? null : startEvent) : options.event
@@ -49,12 +56,16 @@ function fixture(options: {
   let sourceReads = 0
   const query = vi.fn(async (sql: string, values?: unknown[]) => {
     calls.push({ sql, values })
+    if (sql.startsWith('INSERT INTO "application_task_events"')) {
+      return { rows: [{ id: `evt_reviewed_submit_generation_${scope.executionId}` }], rowCount: 1 }
+    }
     if (sql.includes('SELECT "input" FROM "agent_turns"')) {
       const input = inputs[Math.min(sourceReads++, inputs.length - 1)]
       return { rows: [{ input }], rowCount: 1 }
     }
     if (sql.includes('FROM "application_tasks"')) return { rows: [{ status: "filling", checkpoint: options.taskCheckpoint ?? (phase === "marker" ? "browser_active" : "submission_request_started"), workerTaskId: options.taskWorkerTaskId ?? scope.workerTaskId }], rowCount: 1 }
     if (sql.includes('FROM "submission_attempt"')) {
+      if (options.attemptReadError) throw options.attemptReadError
       const rows = options.attempts ?? (options.attempt === null ? [] : [options.attempt ?? attempt])
       return { rows: rows.slice(0, 2), rowCount: Math.min(rows.length, 2) }
     }
@@ -97,7 +108,76 @@ describe("reviewed application submit request source fence", () => {
       approval: { resourceHash, materialHash, answersHash, payload: approval.payload }, currentSource: true,
     })
     expect(calls.find(call => call.sql.includes('FROM "submission_attempt"'))?.sql).toContain("FOR UPDATE")
+    expect(calls.find(call => call.sql.includes('FROM "submission_attempt"'))?.sql).not.toMatch(/SELECT\s+"id",/)
     expect(calls.find(call => call.sql.includes('FROM "agent_approvals"'))?.sql).toContain("FOR UPDATE")
+  })
+
+  it("issues a v1 private capability only inside the callback and lets the exact writer consume it", async () => {
+    resetMocks()
+    const { client, calls } = fixture()
+    const otherClient = { query: vi.fn() } as never
+    let escapedProof: unknown
+    const observed = await withReviewedApplicationSubmitRequestFence(client, scope, "marker", undefined,
+      async (sourceTurnId, proof) => {
+        escapedProof = proof
+        const facts = inspectReviewedSubmissionRequestProof(proof, client, scope)
+        return {
+          sourceTurnId, facts,
+          changedScope: inspectReviewedSubmissionRequestProof(proof, client, { ...scope, executionId: "other" }),
+          otherClient: inspectReviewedSubmissionRequestProof(proof, otherClient, scope),
+          forged: inspectReviewedSubmissionRequestProof({}, client, scope),
+          forgedWrite: await recordActiveReviewedFillSubmitGeneration(client, scope, {}, candidate),
+          recorded: await recordActiveReviewedFillSubmitGeneration(client, scope, proof, candidate),
+        }
+      }, { issueReviewedProof: true })
+
+    const facts = {
+      sourceTurnId: "source-turn-1", reservationId: "reservation_1", artifactHash: resourceHash,
+      consumedAt: "2026-11-20T00:01:00.000Z",
+    }
+    expect(observed).toEqual({ kind: "current", sourceTurnId: "source-turn-1", value: {
+      sourceTurnId: "source-turn-1", facts, changedScope: undefined, otherClient: undefined, forged: undefined,
+      forgedWrite: false, recorded: true,
+    } })
+    expect(calls.filter(call => call.sql.startsWith('INSERT INTO "application_task_events"'))).toHaveLength(1)
+    expect(inspectReviewedSubmissionRequestProof(escapedProof, client, scope)).toBeUndefined()
+    await expect(recordActiveReviewedFillSubmitGeneration(client, scope, escapedProof, candidate)).resolves.toBe(false)
+    expect(calls.filter(call => call.sql.startsWith('INSERT INTO "application_task_events"'))).toHaveLength(1)
+    expect(calls.find(call => call.sql.includes('FROM "submission_attempt"'))?.sql).toMatch(/SELECT\s+"id",/)
+  })
+
+  it("requires reviewed facts and fails closed on a denied reservation read when issuance is requested", async () => {
+    resetMocks()
+    const work = vi.fn(async () => "sent")
+    const legacy = fixture({ inputs: [{}, {}] })
+    await expect(withReviewedApplicationSubmitRequestFence(
+      legacy.client, scope, "marker", undefined, work, { issueReviewedProof: true },
+    )).resolves.toEqual({ kind: "invalid" })
+    expect(work).not.toHaveBeenCalled()
+
+    resetMocks()
+    const missingAttempt = fixture({ attempt: null })
+    await expect(withReviewedApplicationSubmitRequestFence(
+      missingAttempt.client, scope, "marker", undefined, work, { issueReviewedProof: true },
+    )).resolves.toEqual({ kind: "invalid" })
+    expect(work).not.toHaveBeenCalled()
+
+    resetMocks()
+    const denied = fixture({ attemptReadError: new Error("column privilege denied") })
+    await expect(withReviewedApplicationSubmitRequestFence(
+      denied.client, scope, "marker", undefined, work, { issueReviewedProof: true },
+    )).rejects.toThrow("column privilege denied")
+    expect(work).not.toHaveBeenCalled()
+  })
+
+  it("never issues a marker proof from the later request boundary", async () => {
+    resetMocks()
+    const { client, calls } = fixture({ phase: "boundary" })
+    const work = vi.fn()
+    await expect(withReviewedApplicationSubmitRequestFence(client, scope, "boundary", "source-turn-1", work,
+      { issueReviewedProof: true })).resolves.toEqual({ kind: "invalid" })
+    expect(work).not.toHaveBeenCalled()
+    expect(calls).toHaveLength(0)
   })
 
   it("reacquires the source fence before exact locks at the paused request boundary", async () => {

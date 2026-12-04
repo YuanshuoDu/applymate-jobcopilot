@@ -1,8 +1,10 @@
 import type { PoolClient } from "pg"
 import type { ApplicationSubmissionStartScope } from "./application-task-state.js"
-import type { SubmissionRequestProof } from "./reviewed-application-submit-request-fence.js"
+import { inspectReviewedSubmissionRequestProof } from "./reviewed-application-submit-request-fence.js"
 import { readReviewedApplicationSubmitSelection } from "./reviewed-application-submit-material.js"
 import { acquireSourceMaterialFence } from "./source-material-fence.js"
+
+type ReviewedSubmissionFacts = NonNullable<ReturnType<typeof inspectReviewedSubmissionRequestProof>>
 
 export const ACTIVE_REVIEWED_FILL_SUBMIT_GENERATION_SCHEMA = "agent-harness.v2.active-reviewed-fill-submit-generation.v1" as const
 export const ACTIVE_REVIEWED_FILL_SUBMIT_GENERATION_EVENT = "reviewed_fill_submit_generation_captured" as const
@@ -67,8 +69,9 @@ export async function lockActiveReviewedFillSubmitGeneration(client: PoolClient,
 
 /** Writes a closed private receipt only beside the exact newly inserted start marker. */
 export async function recordActiveReviewedFillSubmitGeneration(client: PoolClient, scope: ApplicationSubmissionStartScope,
-  proof: SubmissionRequestProof, candidate: ActiveReviewedFillSubmitGenerationCandidate): Promise<boolean> {
-  if (proof.kind !== "reviewed" || !validScope(scope) || scope.turnId !== scope.fillTurnId || !validReviewedProof(proof) || !validCandidate(candidate)
+  capability: unknown, candidate: ActiveReviewedFillSubmitGenerationCandidate): Promise<boolean> {
+  const proof = inspectReviewedSubmissionRequestProof(capability, client, scope)
+  if (!proof || !validScope(scope) || scope.turnId !== scope.fillTurnId || !validReviewedProof(proof) || !validCandidate(candidate)
     || candidate.sourceTurnId !== proof.sourceTurnId || !/^[a-f0-9]{64}$/.test(proof.artifactHash)) return false
   const startEventId = `evt_${scope.executionId}`
   const data: ActiveReviewedFillSubmitGeneration = Object.freeze({ schemaVersion: ACTIVE_REVIEWED_FILL_SUBMIT_GENERATION_SCHEMA,
@@ -112,8 +115,8 @@ export async function recordActiveReviewedFillSubmitGeneration(client: PoolClien
 
 /** Reads only one exact same-owner receipt; malformed, extra, or duplicate data is unavailable. */
 export async function readActiveReviewedFillSubmitGenerationReceipt(client: PoolClient, scope: ApplicationSubmissionStartScope,
-  proof: SubmissionRequestProof): Promise<ActiveReviewedFillSubmitGeneration | null> {
-  if (proof.kind !== "reviewed" || !validScope(scope) || !validReviewedProof(proof)) return null
+  proof: ReviewedSubmissionFacts): Promise<ActiveReviewedFillSubmitGeneration | null> {
+  if (!validScope(scope) || !validReviewedProof(proof)) return null
   const rows = await client.query<EventRow>(`SELECT "id","actor","body","data" FROM "application_task_events" WHERE "taskId"=$1 AND "type"=$2
     AND ("id"=$3 OR "data"->>'fillTurnId'=$4 OR "data"->>'workerTaskId'=$5 OR "data"->>'approvalId'=$6 OR "data"->>'executionId'=$7) LIMIT 2`,
     [scope.applicationTaskId, ACTIVE_REVIEWED_FILL_SUBMIT_GENERATION_EVENT, eventId(scope.executionId), scope.fillTurnId,
@@ -141,7 +144,7 @@ function sameScope(d: ActiveReviewedFillSubmitGeneration, s: ApplicationSubmissi
     && d.applicationTaskId===s.applicationTaskId && d.jobId===s.jobId && d.workerTaskId===s.workerTaskId
     && d.approvalId===s.approvalId && d.constraintHash===s.constraintHash && d.executionId===s.executionId
 }
-function sameProof(d: ActiveReviewedFillSubmitGeneration, p: Extract<SubmissionRequestProof,{kind:"reviewed"}>): boolean {
+function sameProof(d: ActiveReviewedFillSubmitGeneration, p: ReviewedSubmissionFacts): boolean {
   return d.sourceTurnId===p.sourceTurnId && d.reservationId===p.reservationId && d.artifactHash===p.artifactHash && d.consumedAt===p.consumedAt
 }
 function validCandidate(c: ActiveReviewedFillSubmitGenerationCandidate): boolean {
@@ -149,7 +152,7 @@ function validCandidate(c: ActiveReviewedFillSubmitGenerationCandidate): boolean
     && positive(c.turnLeaseVersion) && nonnegative(c.turnRevision) && c.rootAttemptCount===1 && positive(c.fillerAttemptCount)
     && isIso(c.turnLeaseStartedAt) && isIso(c.turnLeaseExpiresAt) && c.turnLeaseExpiresAt===c.rootLeaseExpiresAt && isIso(c.rootLeaseExpiresAt)
 }
-function validReviewedProof(p: Extract<SubmissionRequestProof,{kind:"reviewed"}>): boolean {
+function validReviewedProof(p: ReviewedSubmissionFacts): boolean {
   return !!p.sourceTurnId && p.sourceTurnId.length<=512 && !!p.reservationId && p.reservationId.length<=512
     && /^[a-f0-9]{64}$/.test(p.artifactHash) && isIso(p.consumedAt)
 }

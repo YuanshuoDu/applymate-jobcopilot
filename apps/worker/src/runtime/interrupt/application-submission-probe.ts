@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from "pg"
 import { markSubmissionRequestStarted, type ApplicationSubmissionStartScope } from "../../db/application-task-state.js"
 import { readSubmissionTurnState, withReviewedApplicationSubmitRequestFence } from "../../db/reviewed-application-submit-request-fence.js"
 import { appendFencedSubmitAudit } from "../../queue/application-submit-fence.js"
+import { lockActiveReviewedFillSubmitGeneration, recordActiveReviewedFillSubmitGeneration } from "../../db/active-reviewed-fill-submit-generation.js"
 
 export const APPLICATION_SUBMISSION_STOP_POLL_MS = 250
 
@@ -36,6 +37,7 @@ async function acquireSubmissionFencePermit(): Promise<() => void> {
 export async function acquireApplicationSubmissionStartFence(
   pool: Pool,
   scope: ApplicationSubmissionStartScope,
+  options?: Readonly<{ captureActiveReviewedFillSubmitGeneration?: boolean }>,
 ): Promise<ApplicationSubmissionStartFence> {
   const releasePermit = await acquireSubmissionFencePermit()
   let permitReleased = false
@@ -67,11 +69,18 @@ export async function acquireApplicationSubmissionStartFence(
     await markerConnection.query("BEGIN")
     open = true
     await markerConnection.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
-    const markerAttempt = await withReviewedApplicationSubmitRequestFence(markerConnection, scope, "marker", undefined, async () => {
+    const candidate = options?.captureActiveReviewedFillSubmitGeneration ? await lockActiveReviewedFillSubmitGeneration(markerConnection, scope) : undefined
+    if (options?.captureActiveReviewedFillSubmitGeneration && !candidate) {
+      await markerConnection.query("ROLLBACK"); open = false; releaseReservedMarkerClient()
+      return declined("inactive", releasePermitOnce)
+    }
+    const markerAttempt = await withReviewedApplicationSubmitRequestFence(markerConnection, scope, "marker", undefined, async (_source, proof) => {
       const state = await readSubmissionTurnState(markerConnection, scope)
       if (isStopped(state.sessionStatus, state.turnStatus, state.interrupted)) return "stopped" as const
-      return await markSubmissionRequestStarted(markerConnection, scope)
-    })
+      const marker = await markSubmissionRequestStarted(markerConnection, scope)
+      if (marker === "started" && candidate && !await recordActiveReviewedFillSubmitGeneration(markerConnection, scope, proof, candidate)) return "inactive" as const
+      return marker
+    }, options?.captureActiveReviewedFillSubmitGeneration ? { issueReviewedProof: true } : undefined)
     if (markerAttempt.kind === "invalid") {
       await markerConnection.query("ROLLBACK")
       open = false

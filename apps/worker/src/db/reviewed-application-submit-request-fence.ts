@@ -15,8 +15,23 @@ type ApprovalRow = {
   type: string; status: string; payload: unknown; resourceHash: string | null; materialHash: string | null; answersHash: string | null
   scopeHash: string | null; expiresAt: Date | string | null; decidedAt: Date | string | null; consumedAt: Date | string | null
 }
-type AttemptRow = { userId: string; jobId: string; receiptId: string; constraintHash: string; artifactHash: string; state: string }
+type AttemptRow = { id?: string; userId: string; jobId: string; receiptId: string; constraintHash: string; artifactHash: string; state: string }
 type EventRow = { data: unknown }
+declare const reviewedRequestProofBrand: unique symbol
+export type ReviewedSubmissionRequestProof = Readonly<{ [reviewedRequestProofBrand]: true }>
+type ReviewedRequestFacts = Readonly<{ sourceTurnId: string; reservationId: string; artifactHash: string; consumedAt: string }>
+const REVIEWED_REQUEST_PROOF_VERSION = 1 as const
+type IssuedProof = Readonly<{ version: typeof REVIEWED_REQUEST_PROOF_VERSION; client: PoolClient; scope: ApplicationSubmissionStartScope; facts: ReviewedRequestFacts }>
+const issuedProofs = new WeakMap<object, IssuedProof>()
+
+export function inspectReviewedSubmissionRequestProof(
+  proof: unknown, client: PoolClient, scope: ApplicationSubmissionStartScope,
+): Readonly<{ sourceTurnId: string; reservationId: string; artifactHash: string; consumedAt: string }> | undefined {
+  if (!proof || typeof proof !== "object") return undefined
+  const issued = issuedProofs.get(proof)
+  return issued?.version === REVIEWED_REQUEST_PROOF_VERSION && issued.client === client && sameScopeValues(issued.scope, scope)
+    ? issued.facts : undefined
+}
 
 /** Revalidates source, consumed approval and exact reservation under the shared request fence. */
 export async function withReviewedApplicationSubmitRequestFence<T>(
@@ -24,8 +39,11 @@ export async function withReviewedApplicationSubmitRequestFence<T>(
   scope: ApplicationSubmissionStartScope,
   phase: Phase,
   expectedSourceTurnId: string | null | undefined,
-  work: (sourceTurnId?: string) => Promise<T>,
+  work: (sourceTurnId?: string, proof?: ReviewedSubmissionRequestProof) => Promise<T>,
+  options: Readonly<{ issueReviewedProof?: boolean }> = {},
 ): Promise<ProofResult<T>> {
+  const issueProof = options.issueReviewedProof === true
+  if (issueProof && phase !== "marker") return { kind: "invalid" }
   const hinted = await readSource(client, scope)
   await acquireSourceMaterialFence(client, [scope.userId])
   const fenced = await withExactAttemptFence(client, scope, async () => {
@@ -34,10 +52,16 @@ export async function withReviewedApplicationSubmitRequestFence<T>(
       return { valid: false as const }
     }
     if (current.kind === "absent" && await hasReviewedSubmissionEvidence(client, scope)) return { valid: false as const }
-    if (current.kind === "selected" && !(await reviewedRequestIsCurrent(client, scope, phase, current.sourceTurnId))) {
-      return { valid: false as const }
-    }
-    return { valid: true as const, value: await work(current.kind === "selected" ? current.sourceTurnId : undefined) }
+    const reviewed = current.kind === "selected"
+      ? await reviewedRequestIsCurrent(client, scope, phase, current.sourceTurnId, issueProof) : null
+    if (current.kind === "selected" && !reviewed) return { valid: false as const }
+    const facts = issueProof && current.kind === "selected" && reviewed !== true ? reviewed : null
+    if (issueProof && !facts) return { valid: false as const }
+    const sourceTurnId = current.kind === "selected" ? current.sourceTurnId : undefined
+    if (!facts) return { valid: true as const, value: await work(sourceTurnId) }
+    const proof = issueReviewedProof(client, scope, facts)
+    try { return { valid: true as const, value: await work(sourceTurnId, proof) } }
+    finally { issuedProofs.delete(proof) }
   })
   if (fenced.kind === "superseded") {
     return phase === "boundary" && (hinted.kind !== "absent" || expectedSourceTurnId != null)
@@ -85,9 +109,9 @@ function matchesExpectedSource(current: ReviewedApplicationFillSourceSelection, 
 }
 
 async function reviewedRequestIsCurrent(
-  client: PoolClient, scope: ApplicationSubmissionStartScope, phase: Phase, sourceTurnId: string,
-): Promise<boolean> {
-  if (scope.turnId !== scope.fillTurnId) return false
+  client: PoolClient, scope: ApplicationSubmissionStartScope, phase: Phase, sourceTurnId: string, issueProof: boolean,
+): Promise<true | ReviewedRequestFacts | null> {
+  if (scope.turnId !== scope.fillTurnId) return null
   const expectedCheckpoint = phase === "marker" ? "browser_active" : "submission_request_started"
   const tasks = await client.query<{ status: string; checkpoint: string; workerTaskId: string | null }>(
     `SELECT "status","checkpoint","workerTaskId" FROM "application_tasks"
@@ -95,7 +119,7 @@ async function reviewedRequestIsCurrent(
     [scope.applicationTaskId, scope.userId, scope.jobId, scope.sessionId, scope.fillTurnId],
   )
   const attempts = await client.query<AttemptRow>(
-    `SELECT "userId","jobId","receiptId","constraintHash","artifactHash","state"
+    `SELECT ${issueProof ? '"id",' : ""}"userId","jobId","receiptId","constraintHash","artifactHash","state"
       FROM "submission_attempt" WHERE "receiptId"=$1 LIMIT 2 FOR UPDATE`, [scope.approvalId],
   )
   const approvals = await client.query<ApprovalRow>(
@@ -110,12 +134,13 @@ async function reviewedRequestIsCurrent(
   )
   const task = tasks.rows[0], attempt = attempts.rows[0], approval = approvals.rows[0]
   if (tasks.rows.length !== 1 || !task || task.status !== "filling" || task.checkpoint !== expectedCheckpoint
-    || task.workerTaskId !== scope.workerTaskId) return false
+    || task.workerTaskId !== scope.workerTaskId) return null
   if (attempts.rows.length !== 1 || !attempt || attempt.userId !== scope.userId || attempt.jobId !== scope.jobId
-    || attempt.receiptId !== scope.approvalId || attempt.constraintHash !== scope.constraintHash || attempt.state !== "reserved") return false
+    || attempt.receiptId !== scope.approvalId || attempt.constraintHash !== scope.constraintHash || attempt.state !== "reserved") return null
   if (approvals.rows.length !== 1 || !approval || !validConsumedApproval(approval, scope)
-    || attempt.artifactHash !== approval.resourceHash) return false
-  if (phase === "marker" ? starts.rows.length !== 0 : starts.rows.length !== 1 || !matchesStartEvent(starts.rows[0]?.data, scope)) return false
+    || attempt.artifactHash !== approval.resourceHash) return null
+  if (phase === "marker" ? starts.rows.length !== 0 : starts.rows.length !== 1 || !matchesStartEvent(starts.rows[0]?.data, scope)) return null
+  if (issueProof && (typeof attempt.id !== "string" || attempt.id.length === 0)) return null
   const proof = await readReviewedApplicationSubmitMaterial({
     client, identity: scope, sourceTurnId,
     approval: {
@@ -124,7 +149,28 @@ async function reviewedRequestIsCurrent(
     },
     currentSource: true,
   })
-  return proof?.artifactHash === approval.resourceHash
+  if (proof?.artifactHash !== approval.resourceHash) return null
+  if (!issueProof) return true
+  const consumedAt = date(approval.consumedAt)
+  return consumedAt ? {
+    sourceTurnId, reservationId: attempt.id!, artifactHash: proof.artifactHash, consumedAt: consumedAt.toISOString(),
+  } : null
+}
+
+function issueReviewedProof(
+  client: PoolClient, scope: ApplicationSubmissionStartScope, facts: ReviewedRequestFacts,
+): ReviewedSubmissionRequestProof {
+  const token = Object.freeze({}) as ReviewedSubmissionRequestProof
+  issuedProofs.set(token, { version: REVIEWED_REQUEST_PROOF_VERSION, client, scope: Object.freeze({ ...scope }), facts: Object.freeze({ ...facts }) })
+  return token
+}
+
+function sameScopeValues(left: ApplicationSubmissionStartScope, right: ApplicationSubmissionStartScope): boolean {
+  try {
+    const leftKeys = Object.keys(left).sort(), rightKeys = Object.keys(right).sort()
+    return leftKeys.length === rightKeys.length && leftKeys.every((key, index) => key === rightKeys[index]
+      && (left as unknown as Record<string, unknown>)[key] === (right as unknown as Record<string, unknown>)[key])
+  } catch { return false }
 }
 
 function validConsumedApproval(row: ApprovalRow, scope: ApplicationSubmissionStartScope): boolean {

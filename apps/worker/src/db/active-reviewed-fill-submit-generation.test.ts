@@ -3,8 +3,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const readSelection = vi.hoisted(() => vi.fn())
 const sourceFence = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
+const inspectProof = vi.hoisted(() => vi.fn())
 vi.mock("./reviewed-application-submit-material.js", () => ({ readReviewedApplicationSubmitSelection: readSelection }))
 vi.mock("./source-material-fence.js", () => ({ acquireSourceMaterialFence: sourceFence }))
+vi.mock("./reviewed-application-submit-request-fence.js", () => ({ inspectReviewedSubmissionRequestProof: inspectProof }))
 
 import {
   ACTIVE_REVIEWED_FILL_SUBMIT_GENERATION_EVENT,
@@ -90,6 +92,8 @@ function fakeClient(options: {
 beforeEach(() => {
   readSelection.mockReset().mockResolvedValue({ kind: "selected", sourceTurnId: proof.sourceTurnId })
   sourceFence.mockClear().mockResolvedValue(undefined)
+  inspectProof.mockReset().mockImplementation((value: unknown) =>
+    value && typeof value === "object" && "kind" in value && value.kind === "reviewed" ? value : undefined)
 })
 
 describe("active reviewed Fill submit generation receipt", () => {
