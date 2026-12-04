@@ -67,11 +67,12 @@ function scopeValues(value: Identity): readonly unknown[] {
 function operationValues(value: Identity, proof = value.proof): readonly unknown[] {
   return [proof, value.user, value.step, value.start, value.leaseOwner, value.leaseVersion, value.leaseStartedAt]
 }
-async function seed(value: Identity, expired = false, includeOrigin = true): Promise<Date> {
+async function seed(value: Identity, expired = false, includeOrigin = true, liveForMs = 5 * 60_000): Promise<Date> {
+  const expiryOffsetMs = expired ? -60_000 : liveForMs
   const result = await pool.query<{ expiry: Date }>(`INSERT INTO ${fixture.live}
     (user_id, session_id, turn_id, root_id, step_id, lease_owner, lease_version, lease_started_at, root_attempt, lease_expires_at)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1,date_trunc('milliseconds', clock_timestamp()) + ${expired ? "interval '-1 minute'" : "interval '5 minutes'"})
-    RETURNING lease_expires_at AS expiry`, [...scopeValues(value)])
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1,date_trunc('milliseconds', clock_timestamp()) + ($9::bigint * interval '1 millisecond'))
+    RETURNING lease_expires_at AS expiry`, [...scopeValues(value), expiryOffsetMs])
   if (includeOrigin) await pool.query(`INSERT INTO ${fixture.origin}
     (start_id, user_id, session_id, turn_id, root_id, step_id, root_attempt, lease_owner, lease_version, lease_started_at, proof_token)
     VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,$9,$10)`,
@@ -101,6 +102,16 @@ async function waitForExactBlocker(blocker: number, waiting: number): Promise<vo
     await new Promise(resolve => setTimeout(resolve, 10))
   }
   throw new Error("effect_authority_expected_lock_wait_unobserved")
+}
+async function waitForDatabaseClockAtOrAfter(expiry: Date): Promise<void> {
+  const deadline = Date.now() + 8_000
+  while (Date.now() < deadline) {
+    const result = await pool.query<{ crossed: boolean }>(
+      'SELECT clock_timestamp() >= $1::timestamptz AS crossed', [expiry])
+    if (result.rows[0]?.crossed === true) return
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  throw new Error("effect_authority_database_clock_deadline_unobserved")
 }
 async function beginWorker(client: PoolClient): Promise<number> {
   await client.query("BEGIN")
@@ -428,17 +439,25 @@ describeWithPostgres("disposable orphan model effect authority prototype", () =>
   }, 15_000)
 
   it("rechecks the database clock after waiting for the actual lease lock", async () => {
-    const value = identity(), expiry = await seed(value)
+    const value = identity(), expiry = await seed(value, false, true, 3_000)
     expect(await register(value, expiry)).toBe(true)
     const owner = await pool.connect(), contender = await pool.connect()
     let pending: Promise<{ value?: boolean; error?: unknown }> | undefined
     try {
       await owner.query("BEGIN")
+      const locked = await owner.query<{ unchanged: boolean }>(`SELECT lease_expires_at = $3::timestamptz AS unchanged
+        FROM ${fixture.live} WHERE user_id = $1 AND step_id = $2 FOR UPDATE`, [value.user, value.step, expiry])
+      expect(locked.rows).toHaveLength(1)
+      expect(locked.rows[0]?.unchanged).toBe(true)
       const ownerPid = (await owner.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!.pid
-      await owner.query(`UPDATE ${fixture.live} SET lease_expires_at = clock_timestamp() - interval '1 second'
-        WHERE user_id = $1 AND step_id = $2`, [value.user, value.step])
       const contenderPid = await beginWorker(contender)
+      const start = await contender.query<{ transactionStartedBeforeExpiry: boolean; clockBeforeExpiry: boolean }>(
+        `SELECT transaction_timestamp() < $1::timestamptz AS "transactionStartedBeforeExpiry",
+          clock_timestamp() < $1::timestamptz AS "clockBeforeExpiry"`, [expiry])
+      expect(start.rows[0]).toEqual({ transactionStartedBeforeExpiry: true, clockBeforeExpiry: true })
       pending = transition(contender, fixture.effect, value).then(value => ({ value }), error => ({ error }))
+      await waitForExactBlocker(ownerPid, contenderPid)
+      await waitForDatabaseClockAtOrAfter(expiry)
       await waitForExactBlocker(ownerPid, contenderPid)
       const committed = await owner.query("COMMIT")
       if (committed.command !== "COMMIT") throw new Error("effect_authority_expiry_commit_unconfirmed")
