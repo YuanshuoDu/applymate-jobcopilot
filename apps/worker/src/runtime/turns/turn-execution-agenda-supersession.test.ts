@@ -5,7 +5,7 @@ import type { TurnEnginePool } from "./turn-engine-owner-sql.js"
 
 const mocks = vi.hoisted(() => ({ append: vi.fn(), witness: vi.fn() }))
 vi.mock("./turn-engine-event-batch.js", () => ({ appendTurnEngineEventBatch: mocks.append }))
-vi.mock("./turn-orphan-model-step-recovery.js", () => ({ prepareOrphanModelStartWitness: mocks.witness }))
+vi.mock("./turn-orphan-model-start-binding.js", () => ({ prepareOrphanModelStartWitness: mocks.witness }))
 
 const owner = { kind: "turn" as const, userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root",
   taskId: "root", ownerId: "lease", leaseVersion: 2, leaseExpiresAt: new Date("2026-09-10T00:01:00Z") }

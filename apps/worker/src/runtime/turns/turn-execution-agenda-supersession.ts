@@ -11,7 +11,7 @@ import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
 import { hasExactConsumedStepInputs, parsePreAgendaStep, readBoundAgendaSteer, readPreAgendaSuccessor, SUPERSEDED_AGENDA_STEP_REASON,
   type PreAgendaStep } from "./turn-pre-agenda-resume.js"
 import { TurnEngineError, type TurnEngineEventInput } from "./turn-engine-types.js"
-import { prepareOrphanModelStartWitness } from "./turn-orphan-model-step-recovery.js"
+import { prepareOrphanModelStartWitness } from "./turn-orphan-model-start-binding.js"
 
 type Client = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
