@@ -51,6 +51,16 @@ describe("private pre-agenda successor proof", () => {
     },
   )
 
+  it("requires the same-Step model-start key to be absent even without a committed agenda", async () => {
+    const query = vi.fn(async (_sql: string, _values?: readonly unknown[]) => ({ rows: [] }))
+    const client = { query } as unknown as Pick<pg.PoolClient, "query">
+    await expect(readPreAgendaSuccessor(client, scope, previous, latest, 11n)).resolves.toBeNull()
+    const sql = query.mock.calls[0]?.[0] ?? ""
+    expect(sql).toContain(`(later."type" = 'model.started' AND later."idempotencyKey" = 'turn:' || $2 || ':event:model-started:' || $4) OR`)
+    expect(sql.indexOf(`later."type" = 'model.started'`)).toBeLessThan(sql.indexOf('($15::text IS NOT NULL AND (later."causationId"'))
+    expect(query.mock.calls[0]?.[1]?.[14]).toBeNull()
+  })
+
   it("inherits only the exact original ObjectiveStart input already fenced by the prior Root Step", async () => {
     const { client, query } = inputClient([originalObjectiveInput])
     await expect(hasExactConsumedStepInputs(client, objectiveScope, priorObjectiveStep, freshObjectiveStep, "objective-start"))
