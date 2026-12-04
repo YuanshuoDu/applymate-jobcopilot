@@ -2,6 +2,7 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { Pool, type PoolClient } from "pg"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { createOrphanEffectAuthorityFixture, type OrphanEffectAuthorityFixture } from "./turn-orphan-model-effect-authority.pg.fixture.js"
+import { createCanonicalEffectAuthorityFixture } from "./turn-orphan-model-effect-canonical.pg.fixture.js"
 
 const FIXED_URL = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 
@@ -473,4 +474,144 @@ describeWithPostgres("disposable orphan model effect authority prototype", () =>
       owner.release(); contender.release()
     }
   }, 15_000)
+})
+
+
+describeWithPostgres("disposable canonical model effect authority role controls", () => {
+  const canonicalSuffix = randomUUID().replaceAll("-", "").slice(0, 20)
+  const prefix = `oefc-${canonicalSuffix}-`
+  const scope = { userId: `${prefix}user`, sessionId: `${prefix}session`, turnId: `${prefix}turn`,
+    rootTaskId: `${prefix}root`, secret: randomBytes(32).toString("hex") }
+  const started = new Date("2026-01-01T00:00:00.000Z")
+  const step = `${prefix}step`, start = `${prefix}start`, owner = `${prefix}worker`
+  const compact = Buffer.from(JSON.stringify(["applymate.orphan-model-start-binding.v1", scope.userId, scope.sessionId,
+    scope.turnId, scope.rootTaskId, 1, step, start, owner, 1, started.toISOString()]), "utf8")
+  let canonicalPool: Pool
+  let canonical: Awaited<ReturnType<typeof createCanonicalEffectAuthorityFixture>>
+
+  async function asCanonicalRole<T>(role: string, operation: (client: PoolClient) => Promise<T>, userId = scope.userId): Promise<T> {
+    const client = await canonicalPool.connect()
+    let committing = false, discard = false
+    try {
+      await client.query("BEGIN")
+      await client.query(`SET LOCAL ROLE "${role}"`)
+      await client.query("SELECT set_config('app.user_id', $1, true)", [userId])
+      const value = await operation(client)
+      committing = true
+      const result = await client.query("COMMIT")
+      if (result.command !== "COMMIT") throw new Error("canonical_effect_commit_unconfirmed")
+      committing = false
+      return value
+    } catch (error: unknown) {
+      if (committing) discard = true
+      await client.query("ROLLBACK").catch(() => { discard = true })
+      throw error
+    } finally { client.release(discard) }
+  }
+  const callValues = () => [scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, step, start, owner, 1, started, compact]
+  const call = (name: "register" | "close" | "validate") => `SELECT "${canonical.schema}"."${name}"($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS admitted`
+
+  beforeAll(async () => {
+    canonicalPool = new Pool({ connectionString: databaseUrl!, max: 4 })
+    const client = await canonicalPool.connect()
+    let ready = false
+    try { canonical = await createCanonicalEffectAuthorityFixture(client, canonicalSuffix, scope); ready = true }
+    finally { client.release(!ready) }
+  })
+  afterAll(async () => {
+    try {
+      if (canonical) {
+        const client = await canonicalPool.connect()
+        let completed = false
+        try { await canonical.dispose(client); completed = true } finally { client.release(!completed) }
+      }
+    } finally { await canonicalPool?.end() }
+  })
+
+  it("keeps all private authority rows inaccessible to both restricted roles", async () => {
+    const roles = await canonicalPool.query<{ rolcanlogin: boolean; rolsuper: boolean; rolbypassrls: boolean; rolinherit: boolean }>(
+      `SELECT rolcanlogin, rolsuper, rolbypassrls, rolinherit FROM pg_roles WHERE rolname = ANY($1::text[])`,
+      [[canonical.ownerRole, canonical.workerRole, canonical.webRole]])
+    expect(roles.rows).toHaveLength(3)
+    expect(roles.rows.every(role => !role.rolcanlogin && !role.rolsuper && !role.rolbypassrls && !role.rolinherit)).toBe(true)
+    for (const role of [canonical.workerRole, canonical.webRole]) {
+      for (const table of ["proof", "witness", "outbox_witness", "config", "secret"]) {
+        for (const operation of [`SELECT * FROM "${canonical.schema}"."${table}"`,
+          `INSERT INTO "${canonical.schema}"."${table}" DEFAULT VALUES`,
+          `UPDATE "${canonical.schema}"."${table}" SET ${table === "secret" ? "secret" : table === "witness" || table === "outbox_witness" ? "xid" : table === "config" ? "user_id" : "state"} = NULL`,
+          `DELETE FROM "${canonical.schema}"."${table}"`]) {
+          let failure: unknown
+          try { await asCanonicalRole(role, client => client.query(operation)) } catch (error: unknown) { failure = error }
+          expect(code(failure)).toBe("42501")
+        }
+      }
+    }
+  })
+
+  it("isolates role membership, schema creation, and fixed-path definer ownership", async () => {
+    const access = await canonicalPool.query<{ webOwner: boolean; workerOwner: boolean; webWorker: boolean; workerWeb: boolean; webCreate: boolean; workerCreate: boolean }>(
+      `SELECT pg_has_role($1,$3,'MEMBER') AS "webOwner", pg_has_role($2,$3,'MEMBER') AS "workerOwner",
+        pg_has_role($1,$2,'MEMBER') AS "webWorker", pg_has_role($2,$1,'MEMBER') AS "workerWeb",
+        has_schema_privilege($1,$4,'CREATE') AS "webCreate", has_schema_privilege($2,$4,'CREATE') AS "workerCreate"`,
+      [canonical.webRole, canonical.workerRole, canonical.ownerRole, canonical.schema])
+    expect(access.rows[0]).toEqual({ webOwner: false, workerOwner: false, webWorker: false,
+      workerWeb: false, webCreate: false, workerCreate: false })
+    const functions = await canonicalPool.query<{ owner: string; definer: boolean; settings: string[] | null; publicExecute: boolean }>(
+      `SELECT r.rolname AS owner, p.prosecdef AS definer, p.proconfig AS settings,
+        EXISTS (SELECT 1 FROM aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) AS acl
+          WHERE acl.grantee=0 AND acl.privilege_type='EXECUTE') AS "publicExecute"
+       FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_roles r ON r.oid=p.proowner
+       WHERE n.nspname=$1 AND p.proname=ANY($2::text[])`, [canonical.schema, ["register", "close"]])
+    expect(functions.rows).toHaveLength(2)
+    expect(functions.rows.every(row => row.owner === canonical.ownerRole && row.definer && !row.publicExecute
+      && row.settings?.some(value => new RegExp(`^search_path=pg_catalog,\\s*"?${canonical.schema}"?$`).test(value)))).toBe(true)
+  })
+
+  it("denies restricted roles update or delete on canonical start evidence", async () => {
+    for (const role of [canonical.workerRole, canonical.webRole]) {
+      for (const table of ["agent_events", "agent_outbox"]) {
+        for (const statement of [`UPDATE public."${table}" SET "id" = "id" WHERE FALSE`,
+          `DELETE FROM public."${table}" WHERE FALSE`]) {
+          let failure: unknown
+          try { await asCanonicalRole(role, client => client.query(statement)) } catch (error: unknown) { failure = error }
+          expect(code(failure)).toBe("42501")
+        }
+      }
+    }
+  })
+
+  it("denies the Web role the transition functions", async () => {
+    for (const name of ["register", "close"] as const) {
+      let failure: unknown
+      try { await asCanonicalRole(canonical.webRole, client => client.query(call(name), callValues())) }
+      catch (error: unknown) { failure = error }
+      expect(code(failure)).toBe("42501")
+    }
+  })
+
+  it("keeps the internal validation function private", async () => {
+    for (const role of [canonical.workerRole, canonical.webRole]) {
+      let failure: unknown
+      try { await asCanonicalRole(role, client => client.query(call("validate"), callValues())) }
+      catch (error: unknown) { failure = error }
+      expect(code(failure)).toBe("42501")
+    }
+  })
+
+  it("rejects missing canonical rows and foreign tenant without creating authority", async () => {
+    for (const name of ["register", "close"] as const) {
+      const missing = await asCanonicalRole(canonical.workerRole, client => client.query<{ admitted: boolean }>(call(name), callValues()))
+      expect(missing.rows[0]?.admitted).toBe(false)
+      const foreign = await asCanonicalRole(canonical.workerRole,
+        client => client.query<{ admitted: boolean }>(call(name), callValues()), `${prefix}foreign-user`)
+      expect(foreign.rows[0]?.admitted).toBe(false)
+      const tampered = [...callValues()]
+      tampered[9] = Buffer.from(JSON.stringify(["applymate.orphan-model-start-binding.v1", scope.userId, scope.sessionId,
+        scope.turnId, scope.rootTaskId, 1, `${prefix}other-step`, start, owner, 1, started.toISOString()]), "utf8")
+      const mismatch = await asCanonicalRole(canonical.workerRole, client => client.query<{ admitted: boolean }>(call(name), tampered))
+      expect(mismatch.rows[0]?.admitted).toBe(false)
+    }
+    const rows = await canonicalPool.query<{ count: string }>(`SELECT count(*)::text AS count FROM "${canonical.schema}"."proof"`)
+    expect(rows.rows[0]?.count).toBe("0")
+  })
 })
