@@ -356,6 +356,26 @@ describe("queued Turn dispatch repair", () => {
     expect(fake.events).toEqual(["begin", "discover-owner", "set-tenant", "source-fence", "verify-fence", "read-reclaim", "commit"])
   })
 
+  it("rolls back if the armed link contradicts its tenant or Turn scope", async () => {
+    const fake = activePreparationPool()
+    const reclaim = { outboxId: "reclaim-physical", idempotencyKey: "active-reviewed-fill-reclaim:v1:turn_1:5:exec_1",
+      receipt: { userId: "user_1", sessionId: "session_1", turnId: "turn_1" } } as ActiveReviewedFillReclaimRecord
+    vi.mocked(readActiveReviewedFillReclaimReceipt).mockImplementation(async () => {
+      fake.events.push("read-reclaim")
+      return reclaim
+    })
+    vi.mocked(armActiveReviewedFillDispatchLink).mockImplementation(async () => {
+      fake.events.push("arm-companion")
+      return { userId: "foreign_user", sessionId: "session_1", turnId: "turn_1" } as ActiveReviewedFillDispatchLink
+    })
+
+    await expect(prepareActiveReviewedFillDispatch(fake.pool, { sessionId: "session_1", turnId: "turn_1" }))
+      .rejects.toThrow("active_reviewed_fill_dispatch_link_scope_mismatch")
+
+    expect(fake.events).toEqual(["begin", "discover-owner", "set-tenant", "source-fence", "verify-fence", "read-reclaim", "arm-companion", "rollback"])
+    expect(fake.client.release).toHaveBeenCalledOnce()
+  })
+
   it("keeps the preparation seam dormant in ordinary queue repair", async () => {
     vi.mocked(readActiveReviewedFillReclaimReceipt).mockClear()
     vi.mocked(armActiveReviewedFillDispatchLink).mockClear()

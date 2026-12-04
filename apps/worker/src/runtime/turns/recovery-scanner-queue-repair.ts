@@ -57,7 +57,10 @@ export async function prepareActiveReviewedFillDispatch(
     if (!reclaim) return null
 
     const link = await armActiveReviewedFillDispatchLink(client, reclaim)
-    if (!link || link.userId !== userId || link.sessionId !== scope.sessionId || link.turnId !== scope.turnId) return null
+    if (!link) return null
+    if (link.userId !== userId || link.sessionId !== scope.sessionId || link.turnId !== scope.turnId) {
+      throw new Error("active_reviewed_fill_dispatch_link_scope_mismatch")
+    }
     const payload: TurnJobPayload = { turnId: link.turnId, sessionId: link.sessionId, ownerId: link.dispatchOwnerId }
     return Object.freeze({ link, payload: Object.freeze(payload), jobId: turnJobId(link.turnId, link.dispatchGeneration) })
   })
