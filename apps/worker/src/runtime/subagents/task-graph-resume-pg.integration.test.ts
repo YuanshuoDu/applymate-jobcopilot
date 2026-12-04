@@ -39,6 +39,7 @@ import { selectedJobArtifactCompletionGate, selectedJobArtifactCompletionGateWit
 import { selectedJobArtifactFinalizationGuard } from "../selected-job-finalization-guard.js"
 import { commitTurnTerminal } from "../turns/turn-engine-terminal-commit.js"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
+import { FRESH_OBJECTIVE_ADMISSION_OBSERVATIONS } from "../turns/turn-ordinary-objective-agenda-admission.js"
 import { buildModelRequest } from "../turns/turn-engine-messages.js"
 import { claimTurnLease, parseTurnJobPayload, releaseTurnLease, type TurnLease } from "../turns/lease.js"
 import { turnJobId } from "../turns/recovery-scanner.js"
@@ -2593,6 +2594,13 @@ function compactTurnProgressDiagnostics(progress: string, maxCharacters = 1_600)
     })),
   }
   return boundedDiagnostic(JSON.stringify(snapshot), maxCharacters)
+}
+
+function successiveFreshAdmissionObservations(output: readonly string[]): string[] {
+  const prefix = "P3_SUCCESSIVE_REPLAN_FRESH_ADMISSION "
+  const allowed = new Set<string>(FRESH_OBJECTIVE_ADMISSION_OBSERVATIONS)
+  return output.filter(line => line.startsWith(prefix)).slice(0, 24)
+    .map(line => allowed.has(line.slice(prefix.length)) ? line.slice(prefix.length) : "other")
 }
 
 const SCOUT_HISTORY_ROOT_FAILURE_STAGES = new Set([
@@ -8210,6 +8218,14 @@ describe("persisted TaskGraph wait scope", () => {
 })
 
 describe("compact TaskGraph wait failure diagnostics", () => {
+  it("keeps successive fresh admission observations bounded and closed", () => {
+    const prefix = "P3_SUCCESSIVE_REPLAN_FRESH_ADMISSION "
+    expect(successiveFreshAdmissionObservations([
+      prefix + "allocation_proof_issued", prefix + "consumed_input_binding_mismatch",
+      prefix + "consumed_input_binding_mismatch:private-detail", "unrelated private text",
+    ])).toEqual(["allocation_proof_issued", "consumed_input_binding_mismatch", "other"])
+    expect(successiveFreshAdmissionObservations(Array(30).fill(prefix + "admitted_later_step"))).toHaveLength(24)
+  })
   it("projects Scout resume failures through a closed stage and category allowlist", () => {
     const projected = scoutHistoryResumeFailureDiagnostics([
       `${SCOUT_HISTORY_RESUME_FAILURE_PREFIX}${JSON.stringify({
@@ -20326,6 +20342,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         planReceipt,
         latestState,
         stepBoundary,
+        freshAdmission: successiveFreshAdmissionObservations(resumeWorker?.output ?? []),
         resumeWorkerFailure: startupFailureProjection(resumeWorker!, "after_berlin_plan_before_dublin_interrupt"),
       }
     }

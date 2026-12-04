@@ -1,4 +1,5 @@
 import { errorMonitor } from "node:events"
+import { AsyncLocalStorage } from "node:async_hooks"
 import { Buffer } from "node:buffer"
 import { isDeepStrictEqual } from "node:util"
 import { Queue, Worker } from "bullmq"
@@ -6,6 +7,7 @@ import { Pool } from "pg"
 import { createCanonicalTurnRuntime } from "../canonical-turn-runtime.ts"
 import { loadCanonicalTurnState } from "../canonical-turn-state.ts"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.ts"
+import { FRESH_OBJECTIVE_ADMISSION_OBSERVATIONS } from "../turns/turn-ordinary-objective-agenda-admission.ts"
 import { COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGENDA_RECEIPT_MAX_BYTES, COGNITIVE_AGENDA_RECEIPT_SCHEMA_VERSION,
   parseCognitiveAgendaReceipt } from "../turns/cognitive-agenda-receipt.ts"
 import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.ts"
@@ -98,6 +100,7 @@ let successiveRecoveryTrace
 let successiveRecoveryTraceEmitted = false
 const successiveChildLeases = new Map()
 let successiveRootLease = null
+const successiveOwnedExecution = new AsyncLocalStorage()
 const queuedCommands = []
 const commandWaiters = new Map()
 process.stdin.setEncoding("utf8")
@@ -2098,9 +2101,18 @@ function startSuccessiveReplanRuntime(ownerId, resume, calls) {
   let firstRetirementWaitIssued = false, berlinInspectionIssued = false, berlinPlanIssued = false
   let berlinRefreshIssued = false, dublinRetirementIssued = false, finalWaitIssued = false, finalListIssued = false
   let dublinReclaimAttempt
+  let admissionObservationCount = 0
   return createCanonicalTurnRuntime(pool, {
     workerId: ownerId, productionFlags: flags(), taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
     taskGraphTemplates: TASK_GRAPH_TEMPLATES, authorizeUsage: async () => noReservationUsageAuthorization(),
+    ...(resume ? { nativeQuestionWaitEnabled: true, turnEngineStoreFactory: (database, terminalGuard) =>
+      createPgTurnEngineStore(database, terminalGuard, { freshObjectiveAgendaAdmissionObserver: observation => {
+        if (successiveOwnedExecution.getStore() === true && berlinPlanIssued && admissionObservationCount < 24
+          && FRESH_OBJECTIVE_ADMISSION_OBSERVATIONS.includes(observation)) {
+          admissionObservationCount++
+          say("P3_SUCCESSIVE_REPLAN_FRESH_ADMISSION " + observation)
+        }
+      } }) } : {}),
     modelRuntimeFactory() {
       return { adapter: {
         id: resume ? "p3-1248-successive-resume-model" : "p3-1248-successive-first-model", profile: modelProfile(),
@@ -2401,12 +2413,13 @@ async function runSuccessiveReplanWorker(resume) {
   const executeTurn = runtime.execute
   runtime.execute = input => {
     const lease = input?.lease
-    if (lease?.turnId === ids.turnId && lease.sessionId === ids.sessionId && lease.userId === ids.userId
-      && typeof lease.ownerId === "string" && Number.isSafeInteger(lease.leaseVersion) && lease.leaseVersion > 0) {
+    const sameScope = lease?.turnId === ids.turnId && lease.sessionId === ids.sessionId && lease.userId === ids.userId
+      && typeof lease.ownerId === "string" && Number.isSafeInteger(lease.leaseVersion) && lease.leaseVersion > 0
+    if (sameScope) {
       successiveRootLease = { turnId: lease.turnId, sessionId: lease.sessionId, userId: lease.userId,
         ownerId: lease.ownerId, leaseVersion: lease.leaseVersion }
     }
-    return executeTurn(input)
+    return successiveOwnedExecution.run(sameScope && lease.ownerId === ownerId, () => executeTurn(input))
   }
   const childExecutor = createProductionChildExecutor({
     pool, authorizeUsage: async () => noReservationUsageAuthorization(),
