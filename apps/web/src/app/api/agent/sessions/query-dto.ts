@@ -1,15 +1,18 @@
-import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, schemaVersion } from "@jobcopilot/agent-protocol"
+import { schemaVersion } from "@jobcopilot/agent-protocol"
 import { projectCompletedAnswerEvidence, projectFinalAnswerText, redactFinalAnswerText } from "@/lib/agent/session/final-answer-evidence-projection"
 import { projectFinalSummary } from "@/lib/agent/session/final-summary-projection"
 import { projectFinalAnswerTaskGraphSourceContent } from "@/lib/agent/session/final-task-graph-source-detail"
 import { projectLegacySubAgentTask } from "@/lib/agent/session/subagent-task-compat"
 import { redactTaskGraphTimelineContent } from "@/lib/task-graph-repair-display"
 import { publicToolCallIdOrNull, publicToolItemId } from "@/lib/agent/session/public-tool-identity"
+
 import { toIso, type CursorRow } from "./query-helpers"
 import { projectTaskEvidencePreview } from "./task-evidence-preview"
-import { parseSelectedJobBatchTurnIdentity, projectSelectedJobId } from "@/lib/agent/session/selected-job-batch-turn-identity"
+import { parseSelectedJobBatchTurnIdentity, projectSelectedJobId, isReviewedApplicationSourceInput } from "@/lib/agent/session/selected-job-batch-turn-identity"
+
 const SENSITIVE_KEY = /(api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|cookie|password|secret|private[_-]?key|credential|token|answer|(?:full[_-]?)?resume(?:[_-]?(text|content|data))?|cv(?:[_-]?(text|content|data))?|raw[_-]?(content|text))/i
 function redactString(value: string): string { return redactFinalAnswerText(value) }
+
 function redactValue(value: unknown, key: string | null = null, depth = 0): unknown {
   if (key && SENSITIVE_KEY.test(key)) return "[REDACTED]"
   if (typeof value === "string") return redactString(value)
@@ -19,15 +22,18 @@ function redactValue(value: unknown, key: string | null = null, depth = 0): unkn
   if (typeof value !== "object") return "[REDACTED]"
   return Object.fromEntries(Object.entries(value).map(([entryKey, entryValue]) => [entryKey, redactValue(entryValue, entryKey, depth + 1)]))
 }
+
 function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
+
 function displayText(value: unknown): string {
   const row = record(value)
   if (typeof row.text === "string") return redactString(row.text)
   if (typeof row.body === "string") return redactString(row.body)
   return ""
 }
+
 function displayParts(value: unknown): unknown[] {
   const parts = record(value).parts
   if (!Array.isArray(parts)) return []
@@ -45,6 +51,7 @@ function displayParts(value: unknown): unknown[] {
     return result
   }, [])
 }
+
 export interface ItemQueryRow extends CursorRow {
   sessionId: string
   turnId: string
@@ -59,6 +66,7 @@ export interface ItemQueryRow extends CursorRow {
   completedAt: Date | null
   updatedAt: Date
 }
+
 export function itemDto(row: ItemQueryRow) {
   const raw = record(row.content)
   let content: unknown
@@ -122,6 +130,7 @@ export function itemDto(row: ItemQueryRow) {
     updatedAt: toIso(row.updatedAt),
   }
 }
+
 export interface TurnQueryRow extends CursorRow {
   id: string
   sessionId: string
@@ -137,21 +146,6 @@ export interface TurnQueryRow extends CursorRow {
   items: Array<{ id: string }>
 }
 
-function sourceRecord(value: unknown): Record<string, unknown> | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null
-  try {
-    const proto = Object.getPrototypeOf(value), descriptors = Object.getOwnPropertyDescriptors(value)
-    return (proto === Object.prototype || proto === null) && Reflect.ownKeys(value).every(key => typeof key === "string" && descriptors[key]?.enumerable && "value" in descriptors[key]!) ? value as Record<string, unknown> : null
-  } catch { return null }
-}
-
-function reviewedSource(value: unknown): boolean {
-  const input = sourceRecord(value), selected = sourceRecord(input?.selectedJobPreparation), intent = sourceRecord(input?.intent)
-  const identity = (v: unknown) => boundedIdentifier(v) && !/[\u0000-\u001f\u007f]/.test(v)
-  return !!input && !!selected && Object.keys(selected).join(",") === "jobId" && identity(selected.jobId) && identity(input.clientMessageId)
-    && typeof input.goal === "string" && Array.isArray(input.content) && (Object.keys(input).sort().join(",") === "clientMessageId,content,goal,selectedJobPreparation"
-      || Object.keys(input).sort().join(",") === "clientMessageId,content,goal,intent,selectedJobPreparation" && !!intent && Object.keys(intent).sort().join(",") === "kind,version" && intent.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && intent.version === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.version)
-}
 export function turnDto(row: TurnQueryRow) {
   const input = record(row.input)
   const selectedJobId = projectSelectedJobId(input.selectedJobPreparation)
@@ -164,7 +158,8 @@ export function turnDto(row: TurnQueryRow) {
     source: row.source,
     goal: typeof input.goal === "string" ? redactString(input.goal) : "Process agent task",
     ...(selectedJobId ? { selectedJobId } : {}), ...(selectedJobBatchPreparation ? { selectedJobBatchPreparation } : {}),
-    ...(row.source === "user" && row.status === "completed" && row.executionMode === "canonical_task_graph" && reviewedSource(row.input) ? { reviewedApplicationSource: true as const } : {}),
+    ...(row.source === "user" && row.status === "completed" && row.executionMode === "canonical_task_graph"
+      && isReviewedApplicationSourceInput(row.input) ? { reviewedApplicationSource: true as const } : {}),
     status: row.status,
     revision: row.revision,
     activeStepId: row.steps[0]?.id ?? null,
@@ -174,6 +169,7 @@ export function turnDto(row: TurnQueryRow) {
     completedAt: toIso(row.completedAt),
   }
 }
+
 export interface TaskQueryRow extends CursorRow {
   id: string
   sessionId: string
@@ -198,6 +194,7 @@ export interface SafeArtifactRef {
   readonly contentHash: string
   readonly sourceDigest: string
 }
+
 function projectArtifactRef(value: unknown, role: string, taskType: string, status: string): SafeArtifactRef | null {
   if (status !== "completed"
     || (role === "writer" && taskType !== "cover_letter_draft")
@@ -217,12 +214,15 @@ function projectArtifactRef(value: unknown, role: string, taskType: string, stat
     || !isDigest(ref.contentHash) || !isDigest(ref.sourceDigest)) return null
   return { artifactId: ref.artifactId, version: Number(ref.version), contentHash: ref.contentHash, sourceDigest: ref.sourceDigest }
 }
+
 function boundedIdentifier(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 256 && value.trim() === value
 }
+
 function isDigest(value: unknown): value is string {
   return typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value)
 }
+
 export function taskDto(row: TaskQueryRow) {
   const legacy = projectLegacySubAgentTask(row)
   const evidencePreview = projectTaskEvidencePreview(row)
