@@ -40,6 +40,7 @@ import { selectedJobArtifactFinalizationGuard } from "../selected-job-finalizati
 import { commitTurnTerminal } from "../turns/turn-engine-terminal-commit.js"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
 import { FRESH_OBJECTIVE_ADMISSION_OBSERVATIONS } from "../turns/turn-ordinary-objective-agenda-admission.js"
+import { ORPHAN_MODEL_START_SCHEMA_VERSION, orphanModelStartWitnessLocator, verifyOrphanModelStartWitness } from "../turns/turn-orphan-model-start-binding.js"
 import { buildModelRequest } from "../turns/turn-engine-messages.js"
 import { claimTurnLease, parseTurnJobPayload, releaseTurnLease, type TurnLease } from "../turns/lease.js"
 import { turnJobId } from "../turns/recovery-scanner.js"
@@ -20017,7 +20018,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     [seattleJobId, value.userId, `https://jobs.example.invalid/${seattleJobId}`,
       dublinJobId, `https://jobs.example.invalid/${dublinJobId}`, berlinJobId, `https://jobs.example.invalid/${berlinJobId}`])
 
-    const workerEnv = { DATABASE_URL: databaseUrl!, BULLMQ_STALLED_INTERVAL_MS: "30000" }
+    const witnessSecret = `test-orphan-model-start-${randomUUID()}`
+    const workerEnv = { DATABASE_URL: databaseUrl!, BULLMQ_STALLED_INTERVAL_MS: "30000", AGENT_WORKER_SECRET: witnessSecret }
     const crashLeaseProofKey = randomBytes(32).toString("hex")
     const fixtureInput = { ...value, seattleJobId, dublinJobId, berlinJobId, crashLeaseProofKey }
     let firstWorker: ProcessFixtureChild | undefined
@@ -20121,8 +20123,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     }
     const currentTurn = async () => {
       const result = await pool!.query<{ revision: number; status: string; rootTaskId: string | null;
-        leaseOwnerId: string | null; leaseVersion: number; leaseExpiresAt: Date | null }>(
-        `SELECT turn."revision", turn."status", turn."rootTaskId", turn."leaseOwnerId", turn."leaseVersion", turn."leaseExpiresAt"
+        leaseOwnerId: string | null; leaseVersion: number; leaseStartedAt: Date | null; leaseExpiresAt: Date | null }>(
+        `SELECT turn."revision", turn."status", turn."rootTaskId", turn."leaseOwnerId", turn."leaseVersion", turn."leaseStartedAt", turn."leaseExpiresAt"
          FROM "agent_turns" AS turn JOIN "agent_sessions" AS session ON session."id" = turn."sessionId"
          WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND session."userId" = $3`,
         [value.turnId, value.sessionId, value.userId])
@@ -20911,7 +20913,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       } finally { await dublinQueue.close() }
       killedDublinDispatch = dublinDispatchIdentity
       const turnAtCut = await currentTurn()
-      if (turnAtCut.status !== "in_progress" || !turnAtCut.leaseOwnerId
+      if (turnAtCut.status !== "in_progress" || !turnAtCut.leaseOwnerId || !(turnAtCut.leaseStartedAt instanceof Date)
         || !(turnAtCut.leaseExpiresAt instanceof Date) || turnAtCut.leaseExpiresAt.getTime() <= Date.now()) {
         throw new Error("Crash cut was not held by the exact live first Root Worker lease")
       }
@@ -20965,6 +20967,49 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const dispatch = turnDispatchRow.rows[0]!
       const generation = dispatch.publishedAt === null ? dispatch.attemptCount : dispatch.attemptCount - 1
       if (!Number.isSafeInteger(generation) || generation < 0) throw new Error("Crash-cut dispatch generation was invalid")
+      try {
+        const starts = await pool!.query<{ stepId: string; eventId: string; taskId: string | null; streamingCount: number; type: string; actor: string; itemId: string | null;
+          correlationId: string | null; idempotencyKey: string }>(
+          `SELECT step."id" AS "stepId", event."id" AS "eventId", event."taskId", event."type", event."actor", event."itemId",
+             event."correlationId", event."idempotencyKey", (SELECT count(*)::int FROM "agent_steps" AS s
+               WHERE s."sessionId" = step."sessionId" AND s."turnId" = step."turnId" AND (s."taskId" IS NULL OR s."taskId" = step."taskId")
+                 AND s."status" = 'streaming') AS "streamingCount"
+           FROM "agent_turns" AS turn JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+           JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
+             AND root."turnId" = turn."id" AND root."rootTaskId" = root."id" AND root."parentTaskId" IS NULL
+             AND root."role" = 'orchestrator' AND root."status" = 'running' AND root."attemptCount" = 1
+             AND root."leaseOwner" = $5 AND root."leaseExpiresAt" > clock_timestamp()
+           JOIN "agent_steps" AS step ON step."sessionId" = turn."sessionId" AND step."turnId" = turn."id"
+             AND step."taskId" = root."id" AND step."attempt" = 1 AND step."status" = 'streaming'
+           JOIN "agent_events" AS event ON event."sessionId" = step."sessionId" AND event."turnId" = step."turnId"
+             AND (event."correlationId" = step."id" OR event."idempotencyKey" = 'turn:' || turn."id" || ':event:model-started:' || step."id")
+             AND (event."type" = 'model.started' OR event."idempotencyKey" = 'turn:' || turn."id" || ':event:model-started:' || step."id")
+           WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND root."id" = $4
+             AND turn."status" = 'in_progress' AND turn."leaseOwnerId" = $5 AND turn."leaseVersion" = $6
+             AND turn."leaseStartedAt" = $7 AND turn."leaseExpiresAt" > clock_timestamp() LIMIT 2`,
+          [value.turnId, value.sessionId, value.userId, rootTaskId, turnAtCut.leaseOwnerId, turnAtCut.leaseVersion, turnAtCut.leaseStartedAt])
+        const start = starts.rows[0]
+        if (starts.rows.length !== 1 || !start || start.streamingCount !== 1 || start.taskId !== rootTaskId
+          || start.type !== "model.started" || start.actor !== "orchestrator"
+          || start.itemId !== null || start.correlationId !== start.stepId
+          || start.idempotencyKey !== `turn:${value.turnId}:event:model-started:${start.stepId}`) throw new Error("unproved")
+        const facts = { schemaVersion: ORPHAN_MODEL_START_SCHEMA_VERSION, userId: value.userId, sessionId: value.sessionId,
+          turnId: value.turnId, rootTaskId, rootAttempt: 1 as const, stepId: start.stepId, modelStartedEventId: start.eventId,
+          leaseOwnerId: turnAtCut.leaseOwnerId, leaseVersion: turnAtCut.leaseVersion, leaseStartedAt: turnAtCut.leaseStartedAt.toISOString() } as const
+        const locator = orphanModelStartWitnessLocator(facts, witnessSecret)
+        if (!locator) throw new Error("unproved")
+        const witnesses = await pool!.query<{ id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: unknown }>(
+          `SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload" FROM "agent_outbox"
+           WHERE "aggregateId" = $1 AND ("id" = $2 OR "idempotencyKey" = $3 OR
+             ("topic" = $4 AND "payload"->>'turnId' = $5 AND "payload"->>'stepId' = $6)) LIMIT 2`,
+          [value.sessionId, locator.id, locator.idempotencyKey, locator.topic, value.turnId, start.stepId])
+        const latestTurn = await currentTurn()
+        if (witnesses.rows.length !== 1 || !verifyOrphanModelStartWitness(witnesses.rows[0], facts, witnessSecret)
+          || latestTurn.status !== "in_progress" || latestTurn.rootTaskId !== rootTaskId
+          || latestTurn.leaseOwnerId !== turnAtCut.leaseOwnerId || latestTurn.leaseVersion !== turnAtCut.leaseVersion
+          || !(latestTurn.leaseStartedAt instanceof Date) || latestTurn.leaseStartedAt.getTime() !== turnAtCut.leaseStartedAt.getTime()
+          || !(latestTurn.leaseExpiresAt instanceof Date) || latestTurn.leaseExpiresAt.getTime() <= Date.now()) throw new Error("unproved")
+      } catch { throw new Error("successive_replan_model_start_binding_unproved") }
       if (!crashLeaseMarkerMatches(firstWorker.output, crashLeaseProofKey,
         [value.userId, value.sessionId, value.turnId, rootTaskId, turnAtCut.leaseOwnerId, turnAtCut.leaseVersion])) {
         crashRootStep = { state: "inconsistent", reason: "lease_binding" }
