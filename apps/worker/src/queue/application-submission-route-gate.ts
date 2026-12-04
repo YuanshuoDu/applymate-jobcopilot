@@ -9,11 +9,10 @@ import { acquireApplicationSubmissionStartFence } from "../runtime/interrupt/app
 import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js";
 import { matchesReviewedGreenhouseSubmitRequest, type ReviewedGreenhouseSubmitFormIntent } from "./reviewed-greenhouse-submit-request.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
+import { createReviewedSubmitPreCandidateObserver } from "./reviewed-submit-pre-candidate-observation.js";
 
 const ROUTE_CONTINUATION_ACK_TIMEOUT_MS = 8_000;
-
 export type ApplicationSubmissionRequestProtection = { kind: "ordinary" } | { kind: "reviewed-required"; formIntent: ReviewedGreenhouseSubmitFormIntent | null; approvedLetter: string | null };
-
 export async function loadApprovedTurnScope(
   identity: ApplicationSubmitIdentity,
   executionId: string,
@@ -43,13 +42,11 @@ export function createApplicationSubmissionRouteHandler(
   pagesPresentWhenArmed: Set<Page>,
   protection: ApplicationSubmissionRequestProtection = { kind: "ordinary" },
 ): (route: Route) => Promise<void> {
+  const observePreCandidate = createReviewedSubmitPreCandidateObserver(protection.kind === "reviewed-required" ? requestIntent : null);
   return async (route: Route): Promise<void> => {
     const { state, payload } = context;
     const { applicationTaskId } = payload;
-    if (state.queueCatchStarted) {
-      await route.abort("aborted").catch(() => undefined);
-      return;
-    }
+    if (state.queueCatchStarted) { await route.abort("aborted").catch(() => undefined); return; }
     const request = route.request();
     const armedIntent = state.armedSubmissionIntent;
     let requestFrame: Frame;
@@ -58,6 +55,7 @@ export function createApplicationSubmissionRouteHandler(
       requestFrame = request.frame();
       requestPage = requestFrame.page();
     } catch {
+      observePreCandidate("frame_unavailable", request);
       await route.abort("aborted").catch(() => undefined);
       return;
     }
@@ -83,6 +81,7 @@ export function createApplicationSubmissionRouteHandler(
     }
     // A pre-existing tab is unrelated. Only the source page can start the approved write.
     if (requestPage !== page) {
+      observePreCandidate("source_page", request);
       if (pagesPresentWhenArmed.has(requestPage)) {
         if (requestTargetsArmedAction) await route.abort("aborted").catch(() => undefined);
         else await route.fallback().catch(() => undefined);
@@ -97,6 +96,7 @@ export function createApplicationSubmissionRouteHandler(
     }
     // An iframe may not change the armed action or navigate while submit is armed.
     if (requestFrame !== submissionFrame) {
+      observePreCandidate("source_frame", request);
       if (requestTargetsArmedAction || !isSafeRead || isNavigationRequest) {
         await route.abort("aborted").catch(() => undefined);
       } else {
@@ -110,18 +110,17 @@ export function createApplicationSubmissionRouteHandler(
       return;
     }
     if (!requestTargetsArmedAction) {
+      if (isNavigationRequest) observePreCandidate("action_mismatch", request);
       if (isNavigationRequest || !isSafeRead) await route.abort("aborted").catch(() => undefined);
       else await route.fallback().catch(() => undefined);
       return;
     }
     if (!armedIntent || !matchesSubmissionRequest(armedIntent, request)) {
+      if (armedIntent) observePreCandidate("armed_mismatch", request, armedIntent);
       await route.abort("aborted").catch(() => undefined);
       return;
     }
-    if (state.submissionCandidateSeen || state.submissionRequestStarted) {
-      await route.abort("aborted").catch(() => undefined);
-      return;
-    }
+    if (state.submissionCandidateSeen || state.submissionRequestStarted) { await route.abort("aborted").catch(() => undefined); return; }
 
     // Hold the exact Session -> Turn -> ApplicationTask fence while the named request is paused.
     state.submissionCandidateSeen = true;
