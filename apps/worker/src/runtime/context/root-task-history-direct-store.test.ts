@@ -15,6 +15,9 @@ import { resolveRootTaskObjective } from "./root-task-objective.js"
 import * as historyProjection from "./root-task-history-lesson-projection.js"
 import { createPgDirectRootTaskHistoryStore, type DirectRootTaskHistoryLoadInput } from "./root-task-history-direct-store.js"
 
+const { readCertifiedPacket } = vi.hoisted(() => ({ readCertifiedPacket: vi.fn() }))
+vi.mock("./root-task-history-certified-packet.js", () => ({ readCertifiedRootTaskHistoryPacket: readCertifiedPacket }))
+
 const { readWitness } = vi.hoisted(() => ({ readWitness: vi.fn(async (_client: unknown, input: { boundary: string; boundaryEventId: string; turnId: string }) => {
   if (input.boundary === "turn_start") return { eventId: "start-marker", xid8: "1000" }
   const index = Number(input.turnId.replace("turn-source-", ""))
@@ -741,5 +744,56 @@ describe("direct Root-task history PostgreSQL store", () => {
     const scopeFailure = new Error("task_graph_task_scope_invalid")
     const scoped = fixture({ graphError: scopeFailure })
     await expect(scoped.store.load(scoped.input)).rejects.toBe(scopeFailure)
+  })
+})
+
+
+describe("private certified direct-store graph entry", () => {
+  const lock = { userId: "user-1", xid8: "900" } as import("./root-task-history-chronology-witness.js").RootTaskHistoryChronologyLock
+  const certifiedSource = (index: number) => ({ sessionId: "session-other", turnId: `turn-source-${index}`,
+    rootTaskId: `root-source-${index}`, terminalEventId: `terminal-parent-turn-source-${index}`,
+    terminalSequence: BigInt(index * 2 + 2), terminalXid8: String(100 + index), terminalWitnessEventId: `witness-turn-source-${index}` })
+  const row = (index: number) => ({ ...candidate(index), sessionId: "session-other", terminalStepSessionId: "session-other", terminalStepEventSessionId: "session-other" })
+  const request = (test: ReturnType<typeof fixture>) => ({ fenceInput: { ...test.input, crossSessionRootTaskHistoryEnabled: true },
+    authorization: { userId: "user-1", sessionId: "session-1", eventId: "auth", consentVersion: 1, consentEnabled: true, gateEnabledAtCapture: true }, historyReadAllowed: true })
+  it("uses the same owned graph projection as the ordinary reader without a legacy candidate query", async () => {
+    const baseline = fixture({ candidates: [row(1)] })
+    const old = await baseline.store.loadWithClient(baseline.client, request(baseline).fenceInput)
+    expect(old).toHaveLength(1)
+    const test = fixture({ candidates: [row(1)] }), source = certifiedSource(1), input = request(test)
+    readCertifiedPacket.mockReset().mockImplementationOnce(async (_client, _input, _lock, build) => ({ status: "exact", outcomes: [await build(source)] }))
+    const result = await test.store.loadCertifiedWithClient(test.client, input, lock)
+    expect(result).toEqual({ status: "exact", outcomes: old })
+    expect(readCertifiedPacket).toHaveBeenCalledWith(test.client, input, lock, expect.any(Function))
+    expect(test.queries.filter(q => q.sql.includes('FROM "agent_items" AS item')).map(q => q.values?.slice(1, 4)))
+      .toEqual([["session-other", "turn-source-1", "root-source-1"]])
+    expect(test.queries.some(q => q.sql.includes("WITH terminal_window AS MATERIALIZED"))).toBe(false)
+    expect(test.queries.some(q => q.sql.includes("set_config") || ["BEGIN", "COMMIT", "ROLLBACK"].includes(q.sql))).toBe(false)
+  })
+  it.each([{ sourceSessionLockedAtGraphLoad: true }, { badGraph: true }])("leaves a busy or invalid graph unavailable %#", async options => {
+    const test = fixture({ candidates: [row(1)], ...options }), source = certifiedSource(1)
+    readCertifiedPacket.mockReset().mockImplementationOnce(async (_client, _input, _lock, build) =>
+      await build(source) ? { status: "exact" } : { status: "unavailable" })
+    await expect(test.store.loadCertifiedWithClient(test.client, request(test), lock)).resolves.toEqual({ status: "unavailable" })
+    expect(test.queries.some(q => q.sql.includes("WITH terminal_window AS MATERIALIZED"))).toBe(false)
+  })
+  it("fails closed before packet or graph work for another tenant", async () => {
+    const test = fixture({ tenantScope: "other" })
+    readCertifiedPacket.mockReset()
+    await expect(test.store.loadCertifiedWithClient(test.client, request(test), lock)).resolves.toEqual({ status: "unavailable" })
+    expect(readCertifiedPacket).not.toHaveBeenCalled()
+    expect(test.queries.some(q => q.sql.includes('FROM "agent_items" AS item') || q.sql.includes("WITH terminal_window AS MATERIALIZED"))).toBe(false)
+  })
+  it("keeps graph work bounded by the packet caller and exact source scope", async () => {
+    const test = fixture({ candidates: Array.from({ length: 10 }, (_, index) => row(index + 1)) })
+    readCertifiedPacket.mockReset().mockImplementationOnce(async (_client, _input, _lock, build) => {
+      const outcomes = []
+      for (let index = 1; index <= 8; index++) outcomes.push(await build(certifiedSource(index)))
+      return { status: "exact", outcomes }
+    })
+    const result = await test.store.loadCertifiedWithClient(test.client, request(test), lock)
+    expect(result.status).toBe("exact")
+    expect(test.queries.filter(q => q.sql.includes('FROM "agent_items" AS item'))).toHaveLength(8)
+    expect(test.queries.some(q => q.sql.includes("WITH terminal_window AS MATERIALIZED"))).toBe(false)
   })
 })
