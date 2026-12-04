@@ -29,6 +29,7 @@ import { APPLY_TIMEOUT_MS, createApplyJobFinalization, finalizeApplyJob, handleA
 import { runApplyBrowserSession } from "./apply-browser-session.js";
 import { loadApprovedTurnScope } from "./application-submission-route-gate.js";
 import { handOffUnavailableUnattendedTask } from "./apply-job-outcomes.js";
+import { awaitApplyBrowserExecution } from "./apply-job-browser-deadline.js";
 export type ApplyJobRunState = {
   resultWritten: boolean;
   resultWriteStarted: boolean;
@@ -237,10 +238,7 @@ export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise
       }
       const browserExecution = runApplyBrowserSession(context);
       state.activeBrowserExecution = browserExecution;
-      await Promise.race([
-        browserExecution,
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Apply timeout: exceeded 5 minutes")), APPLY_TIMEOUT_MS)),
-      ]);
+      await awaitApplyBrowserExecution(browserExecution, APPLY_TIMEOUT_MS);
     } catch (error: unknown) {
       if (await handleApplyJobFailure(context, error)) throw error;
     } finally {
