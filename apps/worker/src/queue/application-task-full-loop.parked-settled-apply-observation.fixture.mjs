@@ -36,3 +36,25 @@ export function readParkedSettledCommand(input) {
     input.on("data", onData); input.once("end", onEnd); input.once("error", onError)
   })
 }
+
+const shutdownStages = new Set(["shutdown_command", "apply_worker_close", "apply_run", "private_runtime_close",
+  "cleanup_apply_worker_close", "cleanup_apply_run", "queue_worker_close", "queue_close", "browser_slots_close",
+  "apply_results_pool_close", "worker_pool_close", "nomination_pool_close", "redis_close"])
+const shutdownDispositions = new Set(["started", "completed", "failed"])
+
+function reportShutdownStage(report, stage, disposition) {
+  if (!shutdownStages.has(stage) || !shutdownDispositions.has(disposition)) return
+  try { report(`PARKED_SETTLED_SHUTDOWN_STAGE ${stage} ${disposition}`) } catch { /* Optional observation. */ }
+}
+
+export async function observeParkedSettledShutdownStage(report, stage, action) {
+  reportShutdownStage(report, stage, "started")
+  try {
+    const result = await action()
+    reportShutdownStage(report, stage, "completed")
+    return result
+  } catch (error) {
+    reportShutdownStage(report, stage, "failed")
+    throw error
+  }
+}

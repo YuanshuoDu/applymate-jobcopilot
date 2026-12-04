@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { isAbsolute, resolve } from "node:path"
-import { parkedSettledApplyPhaseMarker, readParkedSettledCommand, waitForParkedSettledWorker }
-  from "./application-task-full-loop.parked-settled-apply-observation.fixture.mjs"
+import { observeParkedSettledShutdownStage, parkedSettledApplyPhaseMarker, readParkedSettledCommand, waitForParkedSettledWorker } from "./application-task-full-loop.parked-settled-apply-observation.fixture.mjs"
 
 const DATABASE = "applymate_agent_brain_ci"
 const DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:5432/${DATABASE}`
@@ -157,29 +156,6 @@ async function assertRunnableQueue(queue, expected, allowTarget) {
 const RESUME_STAGES = new Set(["nomination", "receipt_read", "scope", "receipt_state", "approval_wait", "accounting",
   "dependency", "claim", "terminal_proof", "terminal_write", "ack", "commit"])
 const RESUME_DISPOSITIONS = new Set(["entered", "advanced", "unavailable", "replay", "exception"])
-
-const SHUTDOWN_STAGES = new Set(["shutdown_command", "apply_worker_close", "apply_run", "private_runtime_close",
-  "cleanup_apply_worker_close", "cleanup_apply_run", "queue_worker_close", "queue_close", "browser_slots_close",
-  "apply_results_pool_close", "worker_pool_close", "nomination_pool_close", "redis_close"])
-const SHUTDOWN_DISPOSITIONS = new Set(["started", "completed", "failed"])
-
-/** Fixed, bounded shutdown markers; diagnostics never change the cleanup path. */
-function reportParkedSettledShutdownStage(report, stage, disposition) {
-  if (!SHUTDOWN_STAGES.has(stage) || !SHUTDOWN_DISPOSITIONS.has(disposition)) return
-  try { report(`PARKED_SETTLED_SHUTDOWN_STAGE ${stage} ${disposition}`) } catch { /* Optional observation. */ }
-}
-
-async function observeParkedSettledShutdownStage(report, stage, action) {
-  reportParkedSettledShutdownStage(report, stage, "started")
-  try {
-    const result = await action()
-    reportParkedSettledShutdownStage(report, stage, "completed")
-    return result
-  } catch (error) {
-    reportParkedSettledShutdownStage(report, stage, "failed")
-    throw error
-  }
-}
 
 /** Fixed, bounded labels only; reports cannot change the observed transaction. */
 export function createParkedSettledResumeStageObserver(report) {
