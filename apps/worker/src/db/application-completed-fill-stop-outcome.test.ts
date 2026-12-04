@@ -25,15 +25,29 @@ function fixture() {
     error: null as string | null, completedAt: null as Date | null, jobStatus: "saved", workflowState: "submitting", jobAppliedAt: null }
   const attempt = { id: "attempt", userId: scope.userId, jobId: scope.jobId, receiptId: scope.approvalId, constraintHash: scope.constraintHash,
     state: "reserved", responseRef: null as string | null, errorCode: null as string | null, artifactHash: resourceHash }
-  const data = { tasks: [task], attempts: [attempt], conflict: false, taskRows: 1, jobRows: 1, commit: "COMMIT", commitThrows: false }
+  const data = { tasks: [task], attempts: [attempt], conflict: false, attemptRows: 1, taskRows: 1, jobRows: 1, commit: "COMMIT", commitThrows: false }
+  let snapshot: { tasks: typeof data.tasks; attempts: typeof data.attempts } | undefined
+  const rollback = () => { if (snapshot) { data.tasks = snapshot.tasks; data.attempts = snapshot.attempts; snapshot = undefined } }
   const query = vi.fn(async (sql: string, _values?: unknown[]) => {
-    if (sql === "BEGIN" || sql === "ROLLBACK" || sql.startsWith("SELECT set_config")) return { command: sql, rows: [] }
-    if (sql === "COMMIT") { if (data.commitThrows) throw new Error("private"); return { command: data.commit, rows: [] } }
+    if (sql === "BEGIN") { snapshot = structuredClone({ tasks: data.tasks, attempts: data.attempts }); return { command: sql, rows: [] } }
+    if (sql === "ROLLBACK") { rollback(); return { command: sql, rows: [] } }
+    if (sql.startsWith("SELECT set_config")) return { command: sql, rows: [] }
+    if (sql === "COMMIT") { if (data.commitThrows) throw new Error("private"); if (data.commit === "ROLLBACK") rollback(); else snapshot = undefined; return { command: data.commit, rows: [] } }
     if (/SELECT\s+EXISTS/i.test(sql)) return { rows: [{ found: data.conflict }] }
     if (sql.includes('FROM "application_tasks"') && sql.includes('"Job"')) return { rows: data.tasks }
     if (sql.includes('FROM "submission_attempt"')) return { rows: data.attempts }
-    if (/UPDATE\s+"?application_tasks"?/i.test(sql)) return { rowCount: data.taskRows, rows: data.taskRows ? [{ id: scope.applicationTaskId }] : [] }
-    if (/UPDATE\s+"Job"/i.test(sql)) return { rowCount: data.jobRows, rows: data.jobRows ? [{ id: scope.jobId }] : [] }
+    if (/UPDATE\s+"?submission_attempt"?/i.test(sql)) {
+      if (data.attemptRows) Object.assign(data.attempts[0]!, { state: "failed", errorCode: "user_stopped_before_release" })
+      return { rowCount: data.attemptRows, rows: data.attemptRows ? [{ id: attempt.id }] : [] }
+    }
+    if (/UPDATE\s+"?application_tasks"?/i.test(sql)) {
+      if (data.taskRows) Object.assign(data.tasks[0]!, { status: "failed", checkpoint: "turn_stopped_before_submit", error: "Application submission was stopped before the request was released.", completedAt: new Date() })
+      return { rowCount: data.taskRows, rows: data.taskRows ? [{ id: scope.applicationTaskId }] : [] }
+    }
+    if (/UPDATE\s+"Job"/i.test(sql)) {
+      if (data.jobRows) data.tasks[0]!.workflowState = "ready_to_apply"
+      return { rowCount: data.jobRows, rows: data.jobRows ? [{ id: scope.jobId }] : [] }
+    }
     throw new Error("unexpected fixture query")
   })
   const release = vi.fn(), client = { query, release }, connect = vi.fn(async () => client), pool = { connect } as unknown as Pool
@@ -48,8 +62,8 @@ beforeEach(() => {
 })
 
 describe("completed Fill exact Stop settlement", () => {
-  it.each(["reserved", "failed"] as const)("settles the exact %s attempt atomically without changing the attempt", async state => {
-    const f = fixture(); f.data.attempts[0]!.state = state; if (state === "failed") f.data.attempts[0]!.errorCode = "stopped"
+  it("closes the reserved attempt and both original rows in the same transaction", async () => {
+    const f = fixture()
     await expect(settleCompletedFillStop(f.pool, scope, f.binding)).resolves.toBe("stopped")
     expect(mocks.source).toHaveBeenCalledWith(f.client, [scope.userId]); expect(mocks.fence).toHaveBeenCalledWith(f.client, scope, expect.any(Function))
     expect(mocks.source.mock.invocationCallOrder[0]).toBeLessThan(mocks.fence.mock.invocationCallOrder[0]!)
@@ -59,8 +73,11 @@ describe("completed Fill exact Stop settlement", () => {
     const attemptRead = sql.findIndex(text => text.includes('FROM "submission_attempt"'))
     expect(attemptRead).toBeGreaterThan(-1)
     expect(f.query.mock.invocationCallOrder[attemptRead]).toBeLessThan(mocks.approval.mock.invocationCallOrder[0]!)
-    expect(sql.filter(text => /^UPDATE/i.test(text))).toHaveLength(2)
-    expect(sql.some(text => /UPDATE\s+"?submission_attempt"?/i.test(text))).toBe(false)
+    expect(sql.filter(text => /^UPDATE/i.test(text))).toHaveLength(3)
+    const attemptUpdate = sql.findIndex(text => /UPDATE\s+"?submission_attempt"?/i.test(text))
+    expect(attemptUpdate).toBeGreaterThan(attemptRead)
+    expect(f.query.mock.calls[attemptUpdate]?.[1]).toEqual(["attempt", scope.userId, scope.jobId, scope.approvalId, scope.constraintHash, resourceHash])
+    expect(f.data.attempts[0]).toMatchObject({ state: "failed", errorCode: "user_stopped_before_release" })
     expect(sql.find(text => /UPDATE\s+"?application_tasks"?/i.test(text))).toContain("turn_stopped_before_submit")
     expect(sql.find(text => /UPDATE\s+"Job"/i.test(text))).toContain("ready_to_apply")
     expect(f.query.mock.calls.find(([text]) => /UPDATE\s+"?application_tasks"?/i.test(text))?.[1]).toEqual([
@@ -72,6 +89,14 @@ describe("completed Fill exact Stop settlement", () => {
   })
   it("replays only the matching terminal pair and existing proof without writing", async () => {
     const f = fixture(); Object.assign(f.data.tasks[0]!, { status: "failed", checkpoint: "turn_stopped_before_submit", workflowState: "ready_to_apply", error: "Application submission was stopped before the request was released.", completedAt: new Date() })
+    Object.assign(f.data.attempts[0]!, { state: "failed", errorCode: "user_stopped_before_release" })
+    await expect(settleCompletedFillStop(f.pool, scope, f.binding)).resolves.toBe("stopped")
+    expect(f.query.mock.calls.some(([sql]) => /^UPDATE/i.test(sql))).toBe(false)
+  })
+  it("replays the exact result produced by the first settlement without another write", async () => {
+    const f = fixture()
+    await expect(settleCompletedFillStop(f.pool, scope, f.binding)).resolves.toBe("stopped")
+    f.query.mockClear()
     await expect(settleCompletedFillStop(f.pool, scope, f.binding)).resolves.toBe("stopped")
     expect(f.query.mock.calls.some(([sql]) => /^UPDATE/i.test(sql))).toBe(false)
   })
@@ -81,6 +106,7 @@ describe("completed Fill exact Stop settlement", () => {
     try {
       mocks.approval.mockResolvedValue(expired)
       const replay = fixture(); Object.assign(replay.data.tasks[0]!, { status: "failed", checkpoint: "turn_stopped_before_submit", workflowState: "ready_to_apply", error: "Application submission was stopped before the request was released.", completedAt: new Date("2026-01-02T00:00:00.000Z") })
+      Object.assign(replay.data.attempts[0]!, { state: "failed", errorCode: "user_stopped_before_release" })
       await expect(settleCompletedFillStop(replay.pool, scope, replay.binding)).resolves.toBe("stopped")
       const fresh = fixture(); await expect(settleCompletedFillStop(fresh.pool, scope, fresh.binding)).resolves.toBe("unavailable")
       expect(fresh.query.mock.calls.some(([sql]) => /^UPDATE/i.test(sql))).toBe(false)
@@ -120,10 +146,19 @@ describe("completed Fill exact Stop settlement", () => {
     await expect(settleCompletedFillStop(f.pool, scope, binding)).resolves.toBe("unavailable")
     expect(f.query.mock.calls.some(([sql]) => /^UPDATE/i.test(sql))).toBe(false)
   })
-  it.each(["task", "job"] as const)("rolls back when the %s CAS does not update exactly one row", async failed => {
-    const f = fixture(); if (failed === "task") f.data.taskRows = 0; else f.data.jobRows = 0
+  it.each(["attempt", "task", "job"] as const)("rolls back when the %s CAS does not update exactly one row", async failed => {
+    const f = fixture(); if (failed === "attempt") f.data.attemptRows = 0; else if (failed === "task") f.data.taskRows = 0; else f.data.jobRows = 0
     await expect(settleCompletedFillStop(f.pool, scope, f.binding)).resolves.toBe("unavailable")
     expect(f.query).toHaveBeenCalledWith("ROLLBACK"); expect(f.query).not.toHaveBeenCalledWith("COMMIT")
+    expect(f.data.attempts[0]).toMatchObject({ state: "reserved", errorCode: null })
+    expect(f.data.tasks[0]).toMatchObject({ status: "filling", workflowState: "submitting" })
+  })
+  it.each(["reserved_replay", "different_failure", "already_failed_fresh"] as const)("rejects inconsistent attempt state: %s", async variant => {
+    const f = fixture()
+    if (variant !== "already_failed_fresh") Object.assign(f.data.tasks[0]!, { status: "failed", checkpoint: "turn_stopped_before_submit", workflowState: "ready_to_apply", error: "Application submission was stopped before the request was released.", completedAt: new Date() })
+    if (variant !== "reserved_replay") Object.assign(f.data.attempts[0]!, { state: "failed", errorCode: "other_failure" })
+    await expect(settleCompletedFillStop(f.pool, scope, f.binding)).resolves.toBe("unavailable")
+    expect(f.query.mock.calls.some(([sql]) => /^UPDATE/i.test(sql))).toBe(false)
   })
   it("rejects scope drift while the database connection is pending", async () => {
     const f = fixture(); const requested = { ...scope }; let enter!: () => void; let release!: () => void

@@ -92,8 +92,8 @@ async function settleLocked(pool: Pool, client: PoolClient, scope: Readonly<Appl
   requireCurrent()
   if (attempts.rows.length !== 1 || !attempt?.id?.trim() || attempt.userId !== scope.userId || attempt.jobId !== scope.jobId
     || attempt.receiptId !== scope.approvalId || attempt.constraintHash !== scope.constraintHash || attempt.responseRef !== null
-    || !(attempt.state === "reserved" && attempt.errorCode === null
-      || attempt.state === "failed" && typeof attempt.errorCode === "string" && !!attempt.errorCode.trim())) return false
+    || !(fresh && attempt.state === "reserved" && attempt.errorCode === null
+      || replay && attempt.state === "failed" && attempt.errorCode === "user_stopped_before_release")) return false
   const approval = await createPgApprovalStore(pool, { userId: scope.userId }).inspectSubmissionInTransaction(client, scope.approvalId, scope)
   requireCurrent()
   if (!approval || approval.id !== scope.approvalId || approval.scopeHash !== scope.constraintHash
@@ -123,6 +123,12 @@ async function settleLocked(pool: Pool, client: PoolClient, scope: Readonly<Appl
   requireCurrent()
   if (conflicts.rows.length !== 1 || conflicts.rows[0]?.found !== false) return false
   if (replay) return true
+  const closed = await client.query(`UPDATE "submission_attempt" SET "state"='failed', "errorCode"='user_stopped_before_release', "updatedAt"=NOW()
+    WHERE "id"=$1 AND "userId"=$2 AND "jobId"=$3 AND "receiptId"=$4 AND "constraintHash"=$5 AND "artifactHash"=$6
+      AND "state"='reserved' AND "responseRef" IS NULL AND "errorCode" IS NULL RETURNING "id"`,
+  [attempt.id, scope.userId, scope.jobId, scope.approvalId, scope.constraintHash, attempt.artifactHash])
+  requireCurrent()
+  if (closed.rowCount !== 1) throw new Error("completed_fill_stop_attempt_changed")
   const updated = await client.query(`UPDATE "application_tasks" SET "status"='failed', "checkpoint"='turn_stopped_before_submit',
     "error"=$7, "completedAt"=NOW(), "updatedAt"=NOW() WHERE "id"=$1 AND "userId"=$2 AND "jobId"=$3 AND "sessionId"=$4
       AND "fillTurnId"=$5 AND "fillTurnSessionId"=$4 AND "fillTurnUserId"=$2 AND "workerTaskId"=$6
