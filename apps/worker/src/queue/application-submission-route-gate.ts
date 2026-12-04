@@ -10,9 +10,9 @@ import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows
 import { matchesReviewedGreenhouseSubmitRequest, type ReviewedGreenhouseSubmitFormIntent } from "./reviewed-greenhouse-submit-request.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { createReviewedSubmitPreCandidateObserver } from "./reviewed-submit-pre-candidate-observation.js";
+import { runHeldSubmissionRoute, waitForRouteContinuationAcknowledgement, type HeldSubmissionRouteProtection } from "./application-submission-held-route.js";
 
-const ROUTE_CONTINUATION_ACK_TIMEOUT_MS = 8_000;
-export type ApplicationSubmissionRequestProtection = { kind: "ordinary" } | { kind: "reviewed-required"; formIntent: ReviewedGreenhouseSubmitFormIntent | null; approvedLetter: string | null };
+export type ApplicationSubmissionRequestProtection = HeldSubmissionRouteProtection | { kind: "ordinary" } | { kind: "reviewed-required"; formIntent: ReviewedGreenhouseSubmitFormIntent | null; approvedLetter: string | null };
 export async function loadApprovedTurnScope(
   identity: ApplicationSubmitIdentity,
   executionId: string,
@@ -126,7 +126,9 @@ export function createApplicationSubmissionRouteHandler(
     state.submissionCandidateSeen = true;
     if (state.submissionFenceTimer) clearTimeout(state.submissionFenceTimer);
     state.submissionFenceTimer = null;
-    const work = (async () => {
+    const work = protection.kind === "reviewed-held"
+      ? runHeldSubmissionRoute(context, request, isNavigationRequest, protection, () => route.abort("aborted"))
+      : (async () => {
       let continuationAttempted = false;
       try {
         if (state.queueCatchStarted || state.stopController.signal.aborted || state.turnStopped || state.submissionFenceUnavailable) {
@@ -228,22 +230,4 @@ export function createApplicationSubmissionRouteHandler(
       if (state.submissionRouteState.work === work) state.submissionRouteState.work = null;
     }
   };
-}
-
-async function waitForRouteContinuationAcknowledgement(continuation: Promise<void>, signal: AbortSignal): Promise<void> {
-  let timeout: ReturnType<typeof setTimeout> | null = null;
-  let onAbort: (() => void) | null = null;
-  try {
-    await Promise.race([continuation, new Promise<void>((_, reject) => {
-      onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("Submission continuation was interrupted."));
-      if (signal.aborted) { onAbort(); return; }
-      signal.addEventListener("abort", onAbort, { once: true });
-      timeout = setTimeout(() => reject(new Error("Submission route acknowledgement timed out.")), ROUTE_CONTINUATION_ACK_TIMEOUT_MS);
-      timeout.unref?.();
-    })]);
-    if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("Submission continuation was interrupted.");
-  } finally {
-    if (timeout) clearTimeout(timeout);
-    if (onAbort) signal.removeEventListener("abort", onAbort);
-  }
 }

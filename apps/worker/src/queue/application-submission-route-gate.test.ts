@@ -5,7 +5,7 @@ import {
   type ApplicationSubmissionRequestProtection,
 } from "./application-submission-route-gate.js";
 
-const mocks = vi.hoisted(() => ({ inspectSubmission: vi.fn(), acquireStartFence: vi.fn() }));
+const mocks = vi.hoisted(() => ({ inspectSubmission: vi.fn(), acquireStartFence: vi.fn(), heldRun: vi.fn() }));
 vi.mock("../db/apply-results.js", () => ({ getPool: vi.fn(() => ({})) }));
 vi.mock("../runtime/interrupt/application-submission-probe.js", () => ({
   acquireApplicationSubmissionStartFence: mocks.acquireStartFence,
@@ -13,6 +13,10 @@ vi.mock("../runtime/interrupt/application-submission-probe.js", () => ({
 vi.mock("../runtime/approval/pg-store.js", () => ({
   createPgApprovalStore: vi.fn(() => ({ inspectSubmission: mocks.inspectSubmission })),
 }));
+vi.mock("./application-submission-held-route.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./application-submission-held-route.js")>(), runHeldSubmissionRoute: mocks.heldRun,
+}));
+import { createHeldSubmissionRouteProtection } from "./application-submission-held-route.js";
 
 const identity = {
   applicationTaskId: "task",
@@ -153,6 +157,31 @@ describe("approved application route scope", () => {
     expect(mocks.acquireStartFence).toHaveBeenCalledOnce();
     expect(ordinary.request.headersArray).not.toHaveBeenCalled();
     expect(ordinary.request.postDataBuffer).not.toHaveBeenCalled();
+  });
+
+  it("joins one matching staged request and aborts a duplicate without ordinary continuation", async () => {
+    const attempt = routeAttempt();
+    const scope = { ...identity, turnId: identity.fillTurnId, workerTaskId: "worker", executionId: "execution" };
+    const protection = createHeldSubmissionRouteProtection({ scope, attemptToken: "fixture-token", formIntent: null,
+      approvedLetter: null, prepareHeld: () => null });
+    attempt.request.isNavigationRequest = () => true;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    mocks.heldRun.mockReset().mockImplementation(async (_context, _request, _navigation, _protection, abort) => { await gate; await abort(); });
+    mocks.acquireStartFence.mockReset();
+    const handler = createApplicationSubmissionRouteHandler(attempt.context as never, attempt.page as never,
+      attempt.destination, attempt.frame as never, new Set(), protection);
+    const first = handler(attempt.route as never);
+    const duplicate = { ...attempt.route, abort: vi.fn(async () => undefined) };
+    await handler(duplicate as never);
+    expect(duplicate.abort).toHaveBeenCalledWith("aborted");
+    expect(mocks.heldRun).toHaveBeenCalledOnce();
+    expect(attempt.context.state.submissionRouteState.work).not.toBeNull();
+    release(); await first;
+    expect(attempt.route.abort).toHaveBeenCalledWith("aborted");
+    expect(attempt.route.continue).not.toHaveBeenCalled();
+    expect(mocks.acquireStartFence).not.toHaveBeenCalled();
+    expect(attempt.context.state.submissionRouteState.work).toBeNull();
   });
 });
 
