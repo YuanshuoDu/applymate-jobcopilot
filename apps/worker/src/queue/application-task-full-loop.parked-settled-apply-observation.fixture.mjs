@@ -43,6 +43,21 @@ export function observeParkedSettledResources(report, input, getResources = () =
   try { report(`PARKED_SETTLED_RESOURCES ${value ? JSON.stringify(value) : "unavailable"}`) } catch {}
 }
 
+/** These optional observations never keep an otherwise idle fixture alive. */
+export function scheduleParkedSettledResourceSamples(report, input, getResources = () => process.getActiveResourcesInfo()) {
+  for (const [stage, delay] of [["early", 250], ["near_deadline", 8_000]]) {
+    let timer
+    try {
+      timer = setTimeout(() => {
+        let value = null
+        try { value = projectParkedSettledResources(getResources(), { readableEnded: input.readableEnded, destroyed: input.destroyed }) } catch {}
+        try { report(`PARKED_SETTLED_RESOURCE_SAMPLE ${stage} ${value ? JSON.stringify(value) : "unavailable"}`) } catch {}
+      }, delay)
+      timer.unref()
+    } catch { if (timer) clearTimeout(timer) }
+  }
+}
+
 export async function assertParkedSettledRole(pool, expected, nomination, database) {
   const { rows } = await pool.query(`SELECT current_user AS "login", session_user AS "sessionLogin", current_database() AS "database",
     role.rolsuper AS "superuser", role.rolbypassrls AS "bypassRls", role.rolcanlogin AS "canLogin",

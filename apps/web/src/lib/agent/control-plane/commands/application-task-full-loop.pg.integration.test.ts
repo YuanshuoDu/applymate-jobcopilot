@@ -389,6 +389,27 @@ function projectParkedSettledResources(lines: readonly string[] | undefined): { 
   const resources = parseParkedSettledResources(markers[0])
   return resources ? { state: "exact", resources } : { state: "invalid" }
 }
+const PARKED_SETTLED_SAMPLE_PREFIX = "PARKED_SETTLED_RESOURCE_SAMPLE "
+const PARKED_SETTLED_SAMPLE_INVALID = `${PARKED_SETTLED_SAMPLE_PREFIX}invalid`
+type ParkedSettledSample = Readonly<{ stage: "early" | "near_deadline"; resources: ParkedSettledResources }>
+function parseParkedSettledSample(line: unknown): ParkedSettledSample | null {
+  if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_SAMPLE_PREFIX) || line.length > 300) return null
+  const raw = line.slice(PARKED_SETTLED_SAMPLE_PREFIX.length), split = raw.indexOf(" ")
+  const stage = raw.slice(0, split)
+  if (stage !== "early" && stage !== "near_deadline") return null
+  const resources = parseParkedSettledResources(PARKED_SETTLED_RESOURCES_PREFIX + raw.slice(split + 1))
+  return resources ? { stage, resources } : null
+}
+function projectParkedSettledSamples(lines: readonly string[] | undefined): { state: "absent" | "invalid" | "ambiguous" | "exact"; samples?: ParkedSettledSample[] } {
+  const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_SAMPLE_PREFIX))
+  if (!markers.length) return { state: "absent" }
+  if (markers.length > 2) return { state: "ambiguous" }
+  const parsed = markers.map(parseParkedSettledSample)
+  if (parsed.some(sample => sample === null)) return { state: "invalid" }
+  const samples = parsed as ParkedSettledSample[]
+  return new Set(samples.map(sample => sample.stage)).size === samples.length
+    ? { state: "exact", samples } : { state: "ambiguous" }
+}
 type ParkedSettledShutdownStage = Readonly<{ stage: string; disposition: string }>
 type ParkedSettledShutdownProjection = Readonly<{
   state: "not_observed" | "exact" | "invalid" | "ambiguous"
@@ -417,6 +438,10 @@ function parseParkedSettledApplyWorkerPhase(line: unknown): string | null {
   return PARKED_SETTLED_APPLY_WORKER_PHASES.has(phase) ? phase : null
 }
 function sanitizeParkedSettledApplyWorkerLine(line: string): string {
+  if (line.startsWith(PARKED_SETTLED_SAMPLE_PREFIX)) {
+    const sample = parseParkedSettledSample(line)
+    return sample ? `${PARKED_SETTLED_SAMPLE_PREFIX}${sample.stage} ${JSON.stringify(sample.resources)}` : PARKED_SETTLED_SAMPLE_INVALID
+  }
   if (line.startsWith(PARKED_SETTLED_RESOURCES_PREFIX)) {
     const resources = parseParkedSettledResources(line)
     return resources ? PARKED_SETTLED_RESOURCES_PREFIX + JSON.stringify(resources) : PARKED_SETTLED_RESOURCES_INVALID
@@ -456,6 +481,7 @@ function isParkedSettledWorkerMarker(line: string): boolean {
     || parseParkedSettledResumeStage(line) !== null || line === `${PARKED_SETTLED_RESUME_STAGE_PREFIX}invalid`
     || parseParkedSettledShutdownStage(line) !== null || line === PARKED_SETTLED_SHUTDOWN_STAGE_INVALID
     || parseParkedSettledResources(line) !== null || line === PARKED_SETTLED_RESOURCES_INVALID
+    || parseParkedSettledSample(line) !== null || line === PARKED_SETTLED_SAMPLE_INVALID
     || line.startsWith(PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX)
       && (PARKED_SETTLED_TRANSPORT_SELECTIONS.has(line.slice(PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX.length))
         || line === `${PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX}invalid`)
@@ -614,6 +640,8 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
           || line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX)
           || parseParkedSettledWakeDiagnostic(line) !== null : Boolean(line))
       for (const line of lines) {
+        if (mode === "parked-settled-fill-worker" && line.startsWith(PARKED_SETTLED_SAMPLE_PREFIX)
+          && target.filter(item => item.startsWith(PARKED_SETTLED_SAMPLE_PREFIX)).length >= 3) continue
         if (mode === "parked-settled-fill-worker" && line.startsWith(PARKED_SETTLED_RESUME_STAGE_PREFIX)
           && target.filter(item => item.startsWith(PARKED_SETTLED_RESUME_STAGE_PREFIX)).length > PARKED_SETTLED_RESUME_STAGE_LIMIT) continue
         target.push(line)
@@ -827,6 +855,26 @@ describe("ApplicationTask full-loop stage trace parser", () => {
 })
 
 describe("Parked settled shutdown stage projection", () => {
+  it("retains only two distinct fixed delayed samples", () => {
+    const resources = { pipe: 2, tcp: 1, timer: 0, immediate: 0, process: 0, other: 2, stdin: "ended" }
+    const early = `${PARKED_SETTLED_SAMPLE_PREFIX}early ${JSON.stringify(resources)}`
+    const late = `${PARKED_SETTLED_SAMPLE_PREFIX}near_deadline ${JSON.stringify(resources)}`
+    expect(isParkedSettledWorkerMarker(sanitizeParkedSettledApplyWorkerLine(early))).toBe(true)
+    expect(projectParkedSettledSamples([early, late])).toEqual({ state: "exact", samples: [
+      { stage: "early", resources }, { stage: "near_deadline", resources },
+    ] })
+    expect(projectParkedSettledSamples([])).toEqual({ state: "absent" })
+    expect(projectParkedSettledSamples([early, early])).toEqual({ state: "ambiguous" })
+    expect(projectParkedSettledSamples([early, late, early])).toEqual({ state: "ambiguous" })
+    for (const line of [`${PARKED_SETTLED_SAMPLE_PREFIX}private ${JSON.stringify(resources)}`,
+      `${PARKED_SETTLED_SAMPLE_PREFIX}early ${JSON.stringify({ ...resources, private: "secret" })}`,
+      `${PARKED_SETTLED_SAMPLE_PREFIX}early unavailable`]) {
+      const sanitized = sanitizeParkedSettledApplyWorkerLine(line)
+      expect(sanitized).toBe(PARKED_SETTLED_SAMPLE_INVALID)
+      expect(isParkedSettledWorkerMarker(sanitized)).toBe(true)
+      expect(projectParkedSettledSamples([sanitized])).toEqual({ state: "invalid" })
+    }
+  })
   it("retains one closed resource marker and projects absent or ambiguous observations", () => {
     const resources = { pipe: 2, tcp: 1, timer: 0, immediate: 0, process: 0, other: 2, stdin: "ended" }
     const line = PARKED_SETTLED_RESOURCES_PREFIX + JSON.stringify(resources)
@@ -7012,6 +7060,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           console.error(`PARKED_SETTLED_WORKER_JOIN ${outcome}`)
           if (outcome === "nonzero" || outcome === "signaled" || outcome === "forced_timeout" || outcome === "forced_timeout_unconfirmed") {
             console.error("PARKED_SETTLED_WORKER_RESOURCES " + JSON.stringify(projectParkedSettledResources(previousWorker?.lines)))
+            console.error("PARKED_SETTLED_WORKER_RESOURCE_SAMPLES " + JSON.stringify(projectParkedSettledSamples(previousWorker?.lines)))
           }
           if (outcome === "forced_timeout" || outcome === "forced_timeout_unconfirmed") {
             const projection = projectParkedSettledShutdownStage(previousWorker?.lines)
