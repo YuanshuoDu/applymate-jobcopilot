@@ -16,6 +16,7 @@ import { buildTaskGraphFinalSummaryBinding, TASK_GRAPH_FINAL_SUMMARY_BINDING } f
 import { readTaskGraphConfirmedLocationSteer } from "../subagents/task-graph-confirmed-location-steer.js"
 import { resolveTaskGraphConfirmedLocationCompletion } from "./task-graph-confirmed-location-completion.js"
 import { taskGraphCompletionApplicability } from "./task-graph-completion-applicability.js"
+import { makeSteeredScoutReplanHint, STEERED_SCOUT_REPLAN_HINT, type SteeredScoutReplanHint } from "./steered-scout-replan-hint.js"
 import { readTaskGraphRetiredScouts } from "./task-graph-retirement-completion.js"
 import { assertCompletionAllowed, TASK_GRAPH_VERIFICATION_BLOCKER } from "./turn-execution-terminal-decision.js"
 import { taskGraphGateFeedbackText, verifyTaskGraphObjectiveFindingAggregation,
@@ -76,10 +77,11 @@ async function readPersistedTurnInput(client: pg.PoolClient, lease: TurnLease, r
 export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, lease: TurnLease, rootTaskId: string, nativeVerificationPassed = false, requireTaskGraph = false, terminalAdmission?: SessionTerminalAdmission): Promise<Awaited<ReturnType<NonNullable<TurnExecutionOptions["completionGate"]>>>> {
   let graphRevision: number | null = null
   let denialCheckpoint: TaskGraphDenialCheckpoint | null = null
-  const deny = (code?: GateFeedbackCode, details: readonly GateFeedbackDetail[] = [], counts?: GateFeedbackCounts) => {
+  const deny = (code?: GateFeedbackCode, details: readonly GateFeedbackDetail[] = [], counts?: GateFeedbackCounts, scoutHint?: SteeredScoutReplanHint) => {
     const decision = { ok: false as const, blocker: TASK_GRAPH_VERIFICATION_BLOCKER, feedback: taskGraphGateFeedbackText(code, details, counts) }
     if (graphRevision !== null) Object.defineProperty(decision, TASK_GRAPH_RECOVERY_REVISION, { value: graphRevision, enumerable: true })
     if (denialCheckpoint) Object.defineProperty(decision, TASK_GRAPH_DENIAL_CHECKPOINT, { value: denialCheckpoint })
+    if (scoutHint) Object.defineProperty(decision, STEERED_SCOUT_REPLAN_HINT, { value: scoutHint })
     return decision
   }
   const scope: GraphIdentityScope = { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId, parentTaskId: rootTaskId }
@@ -190,7 +192,13 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
     if (latestUserRevision && confirmedLocation?.kind !== "confirmed") {
       const applicability = taskGraphCompletionApplicability(loaded, latestUserRevision, reconciliationState!.currentRevision,
         verifiedCompletedTaskIds, undefined, retiredNodeKeys)
-      if (applicability.kind === "replan") return deny("result_applicability")
+      if (applicability.kind === "replan") {
+        const scoutHint = requireTaskGraph && applicability.scoutForMissingAnalyst
+          && latestUserRevision.inputThroughSequence === reconciliationState?.lastReconciledInputThroughSequence
+          ? makeSteeredScoutReplanHint(scope, loaded, latestUserRevision.inputThroughSequence, applicability.scoutForMissingAnalyst, reports)
+          : undefined
+        return deny("result_applicability", [], undefined, scoutHint)
+      }
       historicalNodeIndices = applicability.historicalNodeIndices
     }
     const applicableNodes = nodes.filter((node, index) => !historicalNodeIndices.has(index) && !retiredNodeKeys.has(node.key))
