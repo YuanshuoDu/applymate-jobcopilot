@@ -18,19 +18,19 @@ describe("final sponsorship verification projection", () => {
   it("keeps private proof digests out of JSON while rendering only fixed labels", () => {
     const binding = withFinalSponsorshipStatuses(summary, {
       statuses: ["supported", "not_supported", "unavailable"],
-      labels: ["Job 1 — Acme — Engineer", "Job 2 — Acme — Engineer", "Job 3 — listing details unavailable"],
+      labels: ["Job 1 — Acme — Engineer", "Job 2 — Acme — Engineer", "Job 3 — job identity unavailable"],
       proofDigests: [`sha256:${"a".repeat(64)}`, `sha256:${"b".repeat(64)}`, `sha256:${"c".repeat(64)}`],
     })
     expect(readFinalSponsorshipStatuses(binding)).toEqual(["supported", "not_supported", "unavailable"])
     expect(readFinalSponsorshipRows(binding)).toEqual([
       { label: "Job 1 — Acme — Engineer", status: "supported" },
       { label: "Job 2 — Acme — Engineer", status: "not_supported" },
-      { label: "Job 3 — listing details unavailable", status: "unavailable" },
+      { label: "Job 3 — job identity unavailable", status: "unavailable" },
     ])
     expect(formatFinalSponsorshipRows(readFinalSponsorshipRows(binding))).toEqual([
       "Job 1 — Acme — Engineer: supported",
       "Job 2 — Acme — Engineer: not supported",
-      "Job 3 — listing details unavailable: unavailable",
+      "Job 3 — job identity unavailable: unavailable",
     ])
     expect(JSON.stringify(binding)).not.toContain("a".repeat(64))
     expect(JSON.stringify(binding)).not.toContain("Job 1")

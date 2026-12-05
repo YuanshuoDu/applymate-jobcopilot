@@ -124,13 +124,13 @@ describe("grounded TaskGraph final response", () => {
   it("renders private final support labels without exposing proof material", () => {
     const response = buildGroundedTaskGraphFinalResponse(binding(withFinalSponsorshipStatuses(structuredSummary(), {
       statuses: ["supported", "not_supported", "unavailable"],
-      labels: ["Job 1 — Acme — Senior Engineer", "Job 2 — Beta — Staff Developer", "Job 3 — listing details unavailable"],
+      labels: ["Job 1 — Acme — Senior Engineer", "Job 2 — Beta — Staff Developer", "Job 3 — job identity unavailable"],
       proofDigests: [`sha256:${"a".repeat(64)}`, `sha256:${"b".repeat(64)}`, `sha256:${"c".repeat(64)}`],
     })))
     expect(response).toContain("Sponsorship review status: supported 1, not supported 1, unavailable 1.")
     expect(response).toContain("Job 1 — Acme — Senior Engineer: supported")
     expect(response).toContain("Job 2 — Beta — Staff Developer: not supported")
-    expect(response).toContain("Job 3 — listing details unavailable: unavailable")
+    expect(response).toContain("Job 3 — job identity unavailable: unavailable")
     expect(response).not.toContain("sha256:")
     expect(response).not.toContain("private-")
   })

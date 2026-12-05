@@ -73,7 +73,7 @@ describe("TaskGraph final-summary formatter", () => {
   it("renders final support labels separately from public observations", () => {
     const formatted = formatTaskGraphFinalSummary(withFinalSponsorshipStatuses(summary(), {
       statuses: ["supported", "not_supported", "unavailable"],
-      labels: ["Job 1 — Acme — Engineer", "Job 2 — Beta — Engineer", "Job 3 — listing details unavailable"],
+      labels: ["Job 1 — Acme — Engineer", "Job 2 — Beta — Engineer", "Job 3 — job identity unavailable"],
       proofDigests: [`sha256:${"a".repeat(64)}`, `sha256:${"b".repeat(64)}`, `sha256:${"f".repeat(64)}`],
     }))
     expect(formatted).toContain("Sponsorship review status: supported 1, not supported 1, unavailable 1.")

@@ -4,7 +4,8 @@ import { readNativeVerificationControlTasks, type NativeVerificationControlTask 
 import { readCurrentSponsorshipReviewWithClient } from "./sponsorship-review-current-reader.js"
 import { resolveRootTaskSponsorshipTargetCountry } from "../context/root-task-objective.js"
 import { validateRoleResult } from "./role-results.js"
-import { isSafeSponsorshipJobLabel, numberedSponsorshipJobLabel, readOwnedSponsorshipJobLabelWithClient } from "./task-graph-final-sponsorship-label.js"
+import { isCurrentSponsorshipCandidate, isSafeSponsorshipJobLabel,
+  projectCurrentCandidateSponsorshipJobLabelWithClient } from "./task-graph-final-sponsorship-label.js"
 import type { TaskGraphReadScope } from "./task-graph-command-port.js"
 import type { LoadedGraph } from "./task-graph-pg-state.js"
 import type { TaskGraphFinalSummary } from "./task-graph-final-summary.js"
@@ -57,35 +58,35 @@ export async function readFinalSponsorshipVerification(input: FinalSponsorshipVe
   for (const [index, [jobId, items]] of orderedJobs.entries()) {
     const item = items.length === 1 ? items[0] : undefined
     const target = item?.control.target
+    const scout = target?.kind === "sponsorship_source" ? scouts.get(target.scoutTaskId) : undefined
+    const currentCandidate = target?.kind === "sponsorship_source" && isCurrentSponsorshipCandidate(scout, target)
     let status: FinalSponsorshipStatus = "unavailable"
     let reviewDigest: string | null = null
     if (item && target?.kind === "sponsorship_source" && country.status === "valid"
-      && target.targetCountryCode === country.sponsorshipTargetCountry.countryCode && target.rootAttemptCount === input.rootAttemptCount) {
-      const scout = scouts.get(target.scoutTaskId)
-      if (scout && scout.attempt === target.scoutAttempt && scout.jobs.has(target.jobId)) {
-        try {
-          const review = await readCurrentSponsorshipReviewWithClient(input.client, {
-            scope: input.scope, reviewerTaskId: item.taskId, rootAttemptCount: input.rootAttemptCount,
-            targetCountryCode: target.targetCountryCode,
-          })
-          const observation = review?.observation
-          if (observation?.status === "explicit" && observation.claim.scope === "same_role"
-            && observation.claim.countryCode === target.targetCountryCode) {
-            reviewDigest = digestNativeVerificationValue(observation)
-            status = observation.claim.polarity === "available" ? "supported" : "not_supported"
-          }
-        } catch { status = "unavailable" }
-      }
+      && target.targetCountryCode === country.sponsorshipTargetCountry.countryCode
+      && target.rootAttemptCount === input.rootAttemptCount && currentCandidate) {
+      try {
+        const review = await readCurrentSponsorshipReviewWithClient(input.client, {
+          scope: input.scope, reviewerTaskId: item.taskId, rootAttemptCount: input.rootAttemptCount,
+          targetCountryCode: target.targetCountryCode,
+        })
+        const observation = review?.observation
+        if (observation?.status === "explicit" && observation.claim.scope === "same_role"
+          && observation.claim.countryCode === target.targetCountryCode) {
+          reviewDigest = digestNativeVerificationValue(observation)
+          status = observation.claim.polarity === "available" ? "supported" : "not_supported"
+        }
+      } catch { status = "unavailable" }
     }
-    const rawLabel = await readOwnedSponsorshipJobLabelWithClient(input.client, {
-      userId: input.scope.userId, jobId,
+    const labelProjection = await projectCurrentCandidateSponsorshipJobLabelWithClient(input.client, {
+      ordinal: index + 1, userId: input.scope.userId, jobId, scout,
+      target: target?.kind === "sponsorship_source" ? target : undefined,
       protectedIds: [input.scope.userId, input.scope.sessionId, input.scope.turnId, input.scope.rootTaskId,
-        jobId,
-        ...(item ? [item.taskId, item.control.target.kind === "sponsorship_source" ? item.control.target.scoutTaskId : ""] : [])],
+        jobId, ...(item ? [item.taskId, target?.kind === "sponsorship_source" ? target.scoutTaskId : ""] : [])],
     })
-    const label = numberedSponsorshipJobLabel(index + 1, rawLabel)
+    const label = labelProjection.label
     if (!label || !isSafeSponsorshipJobLabel(label)) throw new Error("task_graph_final_sponsorship_label_invalid")
-    if (!rawLabel) { status = "unavailable"; reviewDigest = null }
+    if (!labelProjection.available) { status = "unavailable"; reviewDigest = null }
     statuses.push(status)
     labels.push(label)
     proofDigests.push(privateProofDigest(input, jobId, item, country.status === "valid" ? country.sponsorshipTargetCountry.countryCode : null, status, reviewDigest, label))

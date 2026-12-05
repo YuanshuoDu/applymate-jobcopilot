@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
-import { isSafeSponsorshipJobLabel, numberedSponsorshipJobLabel, readOwnedSponsorshipJobLabelWithClient } from "./task-graph-final-sponsorship-label.js"
+import { isSafeSponsorshipJobLabel, numberedSponsorshipJobLabel,
+  projectCurrentCandidateSponsorshipJobLabelWithClient, readOwnedSponsorshipJobLabelWithClient } from "./task-graph-final-sponsorship-label.js"
 
 describe("terminal sponsorship job label", () => {
   it("reads only owner-scoped public display fields under a share lock", async () => {
@@ -42,7 +43,27 @@ describe("terminal sponsorship job label", () => {
     expect(contact).toBeNull()
     expect(numberedSponsorshipJobLabel(1, "Acme — Engineer")).toBe("Job 1 — Acme — Engineer")
     expect(numberedSponsorshipJobLabel(2, "Acme — Engineer")).toBe("Job 2 — Acme — Engineer")
-    expect(numberedSponsorshipJobLabel(3, null)).toBe("Job 3 — listing details unavailable")
+    expect(numberedSponsorshipJobLabel(3, null)).toBe("Job 3 — job identity unavailable")
     expect(numberedSponsorshipJobLabel(9, null)).toBeNull()
+  })
+
+  it("does not query or display a Job for a wrong candidate or stale Scout attempt", async () => {
+    const scout = { taskId: "scout-1", attempt: 2, jobs: new Set(["job-1"]) }
+    const query = vi.fn(async () => ({ rows: [{ company: "Secret employer", role: "Engineer", location: null }] }))
+    const common = { userId: "user-1", jobId: "job-1", ordinal: 1, protectedIds: ["user-1", "job-1"], scout }
+    const wrongJob = await projectCurrentCandidateSponsorshipJobLabelWithClient({ query } as never, {
+      ...common, target: { scoutTaskId: "scout-1", scoutAttempt: 2, jobId: "job-2" },
+    })
+    const staleAttempt = await projectCurrentCandidateSponsorshipJobLabelWithClient({ query } as never, {
+      ...common, target: { scoutTaskId: "scout-1", scoutAttempt: 1, jobId: "job-1" },
+    })
+    expect(wrongJob).toEqual({ label: "Job 1 — job identity unavailable", available: false })
+    expect(staleAttempt).toEqual({ label: "Job 1 — job identity unavailable", available: false })
+    expect(query).not.toHaveBeenCalled()
+
+    const currentQuery = vi.fn(async () => ({ rows: [{ company: "Acme", role: "Engineer", location: null }] }))
+    await expect(projectCurrentCandidateSponsorshipJobLabelWithClient({ query: currentQuery } as never, {
+      ...common, target: { scoutTaskId: "scout-1", scoutAttempt: 2, jobId: "job-1" },
+    })).resolves.toEqual({ label: "Job 1 — Acme — Engineer", available: true })
   })
 })

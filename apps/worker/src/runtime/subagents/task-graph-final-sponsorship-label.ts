@@ -35,8 +35,26 @@ export async function readOwnedSponsorshipJobLabelWithClient(client: Queryable, 
 export function numberedSponsorshipJobLabel(ordinal: number, label: string | null): string | null {
   if (!Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > 8
     || label !== null && !isSafeSponsorshipJobLabel(label)) return null
-  const suffix = label ?? "listing details unavailable"
+  const suffix = label ?? "job identity unavailable"
   return `Job ${ordinal} — ${suffix}`
+}
+
+export function isCurrentSponsorshipCandidate(scout: Readonly<{
+  taskId: string; attempt: number; jobs: ReadonlySet<string>
+}> | undefined, target: Readonly<{ scoutTaskId: string; scoutAttempt: number; jobId: string }>): boolean {
+  return !!scout && scout.taskId === target.scoutTaskId && scout.attempt === target.scoutAttempt
+    && scout.jobs.has(target.jobId)
+}
+
+export async function projectCurrentCandidateSponsorshipJobLabelWithClient(client: Queryable, input: Readonly<{
+  ordinal: number; userId: string; jobId: string; protectedIds: readonly string[]
+  scout?: Readonly<{ taskId: string; attempt: number; jobs: ReadonlySet<string> }>
+  target?: Readonly<{ scoutTaskId: string; scoutAttempt: number; jobId: string }>
+}>): Promise<Readonly<{ label: string | null; available: boolean }>> {
+  const bound = input.target !== undefined && input.target.jobId === input.jobId
+    && isCurrentSponsorshipCandidate(input.scout, input.target)
+  const rawLabel = bound ? await readOwnedSponsorshipJobLabelWithClient(client, input) : null
+  return { label: numberedSponsorshipJobLabel(input.ordinal, bound ? rawLabel : null), available: bound && rawLabel !== null }
 }
 
 export function isSafeSponsorshipJobLabel(value: unknown): value is string {
