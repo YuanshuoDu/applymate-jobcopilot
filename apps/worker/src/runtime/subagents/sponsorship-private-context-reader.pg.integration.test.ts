@@ -315,22 +315,26 @@ async function finishScout(input: {
     ORDER BY "ordinal" DESC LIMIT 1`, [input.child.sessionId, input.child.turnId, input.child.id, input.child.attemptCount])
   const stepRow = stepRows.rows[0]
   if (!stepRow) throw new Error(`Fixture Scout ${input.candidateIndex + 1} has no completed source step`)
-  const counts = await input.pool.query<{ stepCount: number; toolCallCount: number }>(`SELECT COUNT(DISTINCT step."id")::int AS "stepCount",
+  const countsSql = `SELECT COUNT(DISTINCT step."id")::int AS "stepCount",
     COUNT(DISTINCT item."id") FILTER (WHERE item."type" = 'tool_call' AND item."status" = 'completed')::int AS "toolCallCount"
     FROM "sub_agent_tasks" AS task
     JOIN "sub_agent_tasks" AS root ON root."id" = task."rootTaskId" AND root."sessionId" = task."sessionId"
-      AND root."turnId" = task."turnId" AND root."userId" = task."userId" AND root."rootTaskId" = root."id"
+      AND root."turnId" = task."turnId" AND root."rootTaskId" = root."id"
       AND root."parentTaskId" IS NULL
-    JOIN "agent_sessions" AS session ON session."id" = task."sessionId" AND session."userId" = task."userId"
+    JOIN "agent_sessions" AS session ON session."id" = task."sessionId" AND session."userId" = $6
     JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
-      AND turn."userId" = task."userId" AND turn."rootTaskId" = root."id"
+      AND turn."userId" = $6 AND turn."rootTaskId" = root."id"
     LEFT JOIN "agent_steps" AS step ON step."sessionId" = task."sessionId" AND step."turnId" = task."turnId"
       AND step."taskId" = task."id" AND step."attempt" = $4 AND step."status" = 'completed'
     LEFT JOIN "agent_items" AS item ON item."sessionId" = step."sessionId" AND item."turnId" = step."turnId"
       AND item."taskId" = step."taskId" AND item."stepId" = step."id"
     WHERE task."id" = $3 AND task."sessionId" = $1 AND task."turnId" = $2 AND task."rootTaskId" = $5
-      AND task."userId" = $6 AND task."attemptCount" = $4 AND task."leaseOwner" = $7 AND task."status" = 'running'`,
-  [identity.sessionId, identity.turnId, identity.taskId, identity.attemptCount, identity.rootTaskId, identity.userId, identity.ownerId])
+      AND task."attemptCount" = $4 AND task."leaseOwner" = $7 AND task."status" = 'running'`
+  expect(countsSql).not.toMatch(/\b(?:task|root)\."userId"/)
+  expect(countsSql).toContain('session."userId" = $6')
+  expect(countsSql).toContain('turn."userId" = $6')
+  const counts = await input.pool.query<{ stepCount: number; toolCallCount: number }>(countsSql,
+    [identity.sessionId, identity.turnId, identity.taskId, identity.attemptCount, identity.rootTaskId, identity.userId, identity.ownerId])
   const stepCount = Number(counts.rows[0]?.stepCount)
   const toolCallCount = Number(counts.rows[0]?.toolCallCount)
   if (!Number.isSafeInteger(stepCount) || stepCount < 1 || !Number.isSafeInteger(toolCallCount) || toolCallCount < 1) {
