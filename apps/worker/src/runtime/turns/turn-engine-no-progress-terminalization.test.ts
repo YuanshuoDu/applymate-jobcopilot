@@ -302,7 +302,7 @@ describe("atomic no-progress terminalization", () => {
     const savedContent = JSON.parse(String(itemInsert?.values?.[5]))
     const turnUpdate = fake.calls.find(({ sql }) => sql.includes('UPDATE "agent_turns"'))
     const savedFinal = JSON.parse(String(turnUpdate?.values?.[7]))
-    const text = "The search did not finish. 1 Scout task passed verification. 1 Scout task stopped because the shared output budget available at the time was insufficient. That search scope remains unverified."
+    const text = "The search did not finish. 1 Scout task passed verification. 1 Scout task stopped because the shared output budget available at the time was insufficient. That search scope remains unverified. To request a search of the unverified scope, send a new message describing what remains. Retry starts a new Turn with the original goal; it does not resume unfinished tasks."
     expect(savedContent).toEqual({ text, final: savedFinal })
     expect(savedFinal).toMatchObject({
       completed: false, terminalReason: "no_progress", response: text, usage: denial.usage, next: [], evidenceRefs: [],
