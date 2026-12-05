@@ -556,33 +556,49 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       await new TurnExecutionEventWriter(options).append(COGNITIVE_AGENDA_EVENT_TYPE, step.id, null, receipt, key)
     }
 
-    // The production loop writes turn.started before checking this generic
-    // abort at the first Step boundary; it must not terminalize or change the lease.
+    // Abort from the post-persistence subscriber for turn.started. The production
+    // loop must then stop before creating a Step or changing terminal/lease state.
     const startOnlyController = new AbortController()
-    startOnlyController.abort(new Error("Fixture stops after the production Turn start receipt"))
-    const startOnlyOptions = toolOptions({ identity: rootIdentity(), store: engine, router: runtimeForRoot().router,
-      actorRole: "orchestrator", capabilities: [] })
+    let startNotifications = 0
+    const startOnlyOptions: TurnExecutionOptions = { ...toolOptions({ identity: rootIdentity(), store: engine, router: runtimeForRoot().router,
+      actorRole: "orchestrator", capabilities: [] }), signal: startOnlyController.signal,
+      subscribe: event => {
+        if (event.type === "turn.started" && event.correlationId === value.turnId) {
+          startNotifications += 1
+          startOnlyController.abort(new Error("Fixture stops after the production Turn start receipt"))
+        }
+      } }
+    const startOnlyStateSql = `SELECT turn."status" AS "turnStatus", turn."leaseOwnerId" AS "turnLeaseOwnerId",
+      turn."leaseVersion" AS "turnLeaseVersion", turn."leaseExpiresAt" AS "turnLeaseExpiresAt",
+      root."status" AS "rootStatus", root."leaseOwner" AS "rootLeaseOwner", root."leaseExpiresAt" AS "rootLeaseExpiresAt",
+      root."attemptCount" AS "rootAttemptCount",
+      (SELECT COUNT(*)::int FROM "agent_steps" AS step WHERE step."sessionId" = turn."sessionId"
+        AND step."turnId" = turn."id") AS "steps",
+      (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId"
+        AND event."turnId" = turn."id" AND event."type" IN ('turn.failed', 'turn.interrupted', 'turn.completed')) AS "terminalEvents"
+      FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId"
+        AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id" AND root."rootTaskId" = root."id"
+      WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = $4 AND root."id" = $4`
+    const startOnlyStateParams = [value.turnId, value.sessionId, value.userId, root.id]
+    const startOnlyBefore = await db.query(startOnlyStateSql, startOnlyStateParams)
+    expect(startOnlyBefore.rows).toHaveLength(1)
     await expect(runTurnExecutionLoop({ ...startOnlyOptions, signal: startOnlyController.signal })).rejects.toThrow("execution_lost")
-    const startRows = await db.query<{ taskId: string; type: string; actor: string; correlationId: string; causationId: string | null;
-      idempotencyKey: string; payload: unknown }>(`SELECT "taskId", "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload"
-      FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "type" = 'turn.started'`,
-    [value.sessionId, value.turnId, root.id])
+    const startRows = await db.query<{ id: string; taskId: string; type: string; actor: string; correlationId: string; causationId: string | null;
+      idempotencyKey: string; payload: unknown }>(`SELECT "id", "taskId", "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload"
+      FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "type" = 'turn.started'`,
+    [value.sessionId, value.turnId])
+    expect(startNotifications).toBe(1)
     expect(startRows.rows).toHaveLength(1)
     expect(startRows.rows[0]).toMatchObject({ taskId: root.id, type: "turn.started", actor: "orchestrator",
       correlationId: value.turnId, causationId: null, idempotencyKey: `turn:${value.turnId}:event:turn-started`,
       payload: { goal: "Check saved job sponsorship evidence", taskId: root.id, rootTaskId: root.id } })
-    const startOnlyState = await db.query<{ turnStatus: string; turnLeaseOwnerId: string; rootStatus: string; rootLeaseOwner: string;
-      rootAttemptCount: number; steps: number; terminalEvents: number }>(`SELECT turn."status" AS "turnStatus", turn."leaseOwnerId" AS "turnLeaseOwnerId",
-      root."status" AS "rootStatus", root."leaseOwner" AS "rootLeaseOwner", root."attemptCount" AS "rootAttemptCount",
-      (SELECT COUNT(*)::int FROM "agent_steps" AS step WHERE step."sessionId" = turn."sessionId"
-        AND step."turnId" = turn."id" AND step."taskId" = root."id") AS "steps",
-      (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId"
-        AND event."turnId" = turn."id" AND event."taskId" = root."id" AND event."type" IN ('turn.failed', 'turn.interrupted')) AS "terminalEvents"
-      FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId"
-      WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND root."id" = $4`,
-    [value.turnId, value.sessionId, value.userId, root.id])
+    expect(startRows.rows[0]?.id.startsWith(`turn:${value.turnId}:event:turn-started:`)).toBe(true)
+    const startOnlyState = await db.query(startOnlyStateSql, startOnlyStateParams)
     expect(startOnlyState.rows).toEqual([{ turnStatus: "in_progress", turnLeaseOwnerId: currentRootLease.ownerId,
-      rootStatus: "running", rootLeaseOwner: currentRootLease.ownerId, rootAttemptCount: 1, steps: 0, terminalEvents: 0 }])
+      turnLeaseVersion: currentRootLease.leaseVersion, turnLeaseExpiresAt: startOnlyBefore.rows[0]?.turnLeaseExpiresAt,
+      rootStatus: "running", rootLeaseOwner: currentRootLease.ownerId, rootLeaseExpiresAt: startOnlyBefore.rows[0]?.rootLeaseExpiresAt,
+      rootAttemptCount: 1, steps: 0, terminalEvents: 0 }])
+    expect(startOnlyState.rows).toEqual(startOnlyBefore.rows)
 
     const graphTaskIds: string[] = []
 
