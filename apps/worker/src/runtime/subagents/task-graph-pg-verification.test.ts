@@ -694,7 +694,7 @@ describe("TaskGraph PostgreSQL verification evidence", () => {
     const prepared = prepareToolResultJson(listing, "jobs.get" as CanonicalToolSourceName)
     const ref = "tool-result-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
     const output = { $ref: ref, sizeBytes: prepared.bytes, sha256: prepared.sha256 }
-    const archive = { ...scope, id: ref, attempt: scope.attemptCount, stepId: "step-1", toolCallId: "call-1",
+    const archive = { ...scope, id: ref, attempt: scope.attemptCount, stepId: "step-1", stepStatus: "completed", toolCallId: "call-1",
       sanitizedJson: prepared.value, sha256: prepared.sha256, byteCount: prepared.bytes }
     const task = { ...scope, id: scope.taskId, turnRootTaskId: scope.rootTaskId, status: "running", role: "scout", allowedActions: ["jobs.get"] }
     const bindings = { toolName: "jobs.get", input: { jobId }, output, task, archiveRows: [archive] }
