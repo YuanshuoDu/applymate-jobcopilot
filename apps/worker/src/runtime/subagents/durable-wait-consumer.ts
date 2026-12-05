@@ -5,16 +5,13 @@ import type { TurnLease } from "../turns/lease.js"
 import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport, taskGraphVerificationReportMatchesStatus, type TaskGraphRepairReceipt, type TaskGraphVerificationReport } from "./task-graph-command-port.js"
 import { canonicalTaskGraphJson, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import { durableWaitReportMatchesCurrent, projectDurableWaitOutcome, readDurableWaitSnapshot, revalidateDurableWaitDependencies, type DurableWaitProjection } from "./durable-wait-dependency-revalidation.js"
-import { readConsumedTaskGraphFailureReport } from "./durable-wait-historical-failure-proof.js"
+import { filterReplayedFailureReason, readConsumedTaskGraphFailureReport } from "./durable-wait-historical-failure-proof.js"
+import { persistPreparedSponsorshipWaitOutcome, readMatchedDurableSponsorshipWaitObservations, readMatchedPersistedSponsorshipWaitObservations, stripSponsorshipWaitObservations } from "./sponsorship-durable-wait.js"
 import { isTerminalSubagentStatus } from "./types.js"
-type Queryable = Pick<pg.PoolClient, "query">
-type Row = Record<string, unknown>
-const MAX_RESULT_BYTES = 8 * 1024
-const MAX_OUTCOME_BYTES = 16 * 1024
-const MAX_TARGETS = 8
-const MAX_ID_LENGTH = 256
-const MAX_SUMMARY_BYTES = 1_000
-const MAX_FAILURE_BYTES = 500
+type Queryable = Pick<pg.PoolClient, "query">; type Row = Record<string, unknown>
+const MAX_RESULT_BYTES = 8 * 1024, MAX_OUTCOME_BYTES = 16 * 1024
+const MAX_TARGETS = 8, MAX_ID_LENGTH = 256
+const MAX_SUMMARY_BYTES = 1_000, MAX_FAILURE_BYTES = 500
 const NON_TERMINAL_TASK_STATUSES: ReadonlySet<string> = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user"])
 const FORBIDDEN_RESULT_KEYS = new Set([
   "id", "userid", "sessionid", "turnid", "stepid", "taskid", "parenttaskid", "roottaskid", "ownerid", "lease",
@@ -79,7 +76,7 @@ function stripIdentity(value: unknown, depth = 0, seen = new Set<object>()): unk
 function resultInfo(value: unknown): ResultInfo {
   if (value === null || value === undefined) return { value: null, bytes: 4, summary: "", hasValue: false }
   try {
-    const safe = redactSensitiveValue(stripIdentity(value))
+    const safe = redactSensitiveValue(stripIdentity(stripSponsorshipWaitObservations(value)))
     const serialized = encoded(safe)
     if (!serialized) throw new TypeError("result is not JSON")
     return { value: safe, bytes: serialized.bytes, summary: utf8Prefix(redactSensitiveText(serialized.text), MAX_SUMMARY_BYTES), hasValue: true }
@@ -161,12 +158,13 @@ function makeOutcome(waitId: string, status: string, targetIds: string[], matche
   }
   return size <= MAX_OUTCOME_BYTES ? { value: outcome, taskIds: targetIds, mode: waitMode } : null
 }
-function generatedOutcome(wait: Row, targets: readonly Row[], snapshot: TaskGraphSnapshot | null, rootTaskId: string): PreparedOutcome | null {
+async function generatedOutcome(client: Queryable, wait: Row, targets: readonly Row[], snapshot: TaskGraphSnapshot | null, rootTaskId: string): Promise<PreparedOutcome | null> {
   const waitId = safeText(wait.id); const status = waitStatus(wait.status); const currentMode = waitMode(wait.mode)
   const targetIds = boundedIds(wait.targetTaskIds); const matchedIds = boundedIds(wait.matchedTaskIds, true)
   if (!status || !currentMode || !targetIds || !matchedIds || matchedIds.some(id => !targetIds.includes(id))) { if (wait.status === "ready") throw new Error("wait_consume_outcome_invalid"); return null }
   if (status === "ready" && (matchedIds.length === 0 || currentMode === "all" && matchedIds.length !== targetIds.length)) throw new Error("wait_consume_outcome_invalid")
   const byId = new Map(targets.map(target => [safeText(target.id), target]))
+  const sponsorship = await readMatchedDurableSponsorshipWaitObservations(client, targets, matchedIds)
   const states: TaskState[] = targetIds.map(taskId => {
     const target = byId.get(taskId), status = taskStatus(target?.status ?? "unknown") ?? "unknown", result = resultInfo(target?.result ?? null)
     const node = snapshot?.nodes.find(candidate => candidate.taskId === taskId), criterionIds = node?.verificationDisposition === "typed" && node.verification ? node.verification.criteria.map(item => item.id) : undefined
@@ -180,7 +178,8 @@ function generatedOutcome(wait: Row, targets: readonly Row[], snapshot: TaskGrap
       || node?.repairOf && status === "completed" && verificationReport?.status === "passed" && !repairReceipt) throw new Error("wait_consume_repair_receipt_invalid")
     return { taskId, status, role: taskRole(target?.role), result, failureReason: failure(target?.failureReason), ...(verificationReport ? { verificationReport } : {}), ...(repairReceipt ? { repairReceipt } : {}) }
   })
-  return states.every(state => state.role !== null) ? makeOutcome(waitId, status, targetIds, matchedIds, states, currentMode) : null
+  const prepared = states.every(state => state.role !== null) ? makeOutcome(waitId, status, targetIds, matchedIds, states, currentMode) : null
+  return persistPreparedSponsorshipWaitOutcome(prepared, sponsorship)
 }
 async function storedOutcome(client: Queryable, scope: Parameters<typeof readDurableWaitSnapshot>[1], wait: Row, snapshot: TaskGraphSnapshot | null, rootTaskId: string, targets: readonly Row[], dependencyTaskIds: ReadonlySet<string>): Promise<PreparedOutcome | null> {
   const raw = record(object(wait.result).outcome), waitId = safeText(wait.id), status = raw ? waitStatus(raw.status) : null, currentMode = waitMode(wait.mode)
@@ -213,9 +212,10 @@ async function storedOutcome(client: Queryable, scope: Parameters<typeof readDur
     const repairOf = node?.repairOf?.graphRootTaskId === rootTaskId ? node.repairOf : undefined
     const repairReceipt = hasReceipt && node ? parseTaskGraphRepairReceipt(task.repairReceipt, { repairOf, repairNodeKey: node.key, repairTaskId: node.taskId, report: verificationReport }) : undefined
     if (hasReceipt && !repairReceipt || node?.repairOf && childStatus === "completed" && verificationReport?.status === "passed" && !repairReceipt) return null
-    states.push({ taskId: task.taskId, status: childStatus, role, result: resultInfo(Object.prototype.hasOwnProperty.call(task, "result") ? task.result : null), failureReason: failure(task.failureReason), ...(verificationReport ? { verificationReport } : {}), ...(repairReceipt ? { repairReceipt } : {}) })
+    states.push({ taskId: task.taskId, status: childStatus, role, result: resultInfo(Object.prototype.hasOwnProperty.call(task, "result") ? task.result : null), failureReason: failure(filterReplayedFailureReason(task.failureReason, authoritative.failureReason)), ...(verificationReport ? { verificationReport } : {}), ...(repairReceipt ? { repairReceipt } : {}) })
   }
-  return seen.size === targetIds.length ? makeOutcome(waitId, status, targetIds, matchedIds, states, currentMode) : null
+  const prepared = seen.size === targetIds.length ? makeOutcome(waitId, status, targetIds, matchedIds, states, currentMode) : null
+  return persistPreparedSponsorshipWaitOutcome(prepared, readMatchedPersistedSponsorshipWaitObservations(raw.tasks, targets, matchedIds))
 }
 export async function consumeDurableWaitOutcomes(input: DurableWaitConsumerInput): Promise<readonly DurableWaitProjection[]> {
   fence(input)
@@ -229,7 +229,7 @@ export async function consumeDurableWaitOutcomes(input: DurableWaitConsumerInput
     if (!step || String(step.status) !== "waiting_for_tool" || Number(step.attempt) !== 1) continue
     const targetIds = boundedIds(wait.targetTaskIds)
     if (!targetIds || !boundedIds(wait.matchedTaskIds, true)?.every(id => targetIds.includes(id))) throw new Error("wait_consume_outcome_invalid")
-    const targets = await input.client.query<Row>(`SELECT task."id", task."rootTaskId", task."turnId", task."sessionId", task."role", task."taskType", task."attemptCount", task."status", task."result", task."failureReason", session."userId" AS "userId" FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId" WHERE task."id" = ANY($1::text[]) AND task."sessionId" = $2 AND task."turnId" = $3 AND session."userId" = $4 AND task."rootTaskId" = $5 AND session."status" NOT IN ('aborted', 'archived')`, [targetIds, input.lease.sessionId, input.lease.turnId, input.lease.userId, input.turn.rootTaskId])
+    const targets = await input.client.query<Row>(`SELECT task."id", task."parentTaskId", task."rootTaskId", task."turnId", task."sessionId", task."role", task."taskType", task."attemptCount", task."status", task."result", task."failureReason", task."context", session."userId" AS "userId" FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId" WHERE task."id" = ANY($1::text[]) AND task."sessionId" = $2 AND task."turnId" = $3 AND session."userId" = $4 AND task."rootTaskId" = $5 AND session."status" NOT IN ('aborted', 'archived')`, [targetIds, input.lease.sessionId, input.lease.turnId, input.lease.userId, input.turn.rootTaskId])
     if (targets.rows.length !== targetIds.length || targets.rows.some(target => !targetIds.includes(String(target.id)) || String(target.rootTaskId ?? target.id) !== input.turn.rootTaskId || String(target.id) === input.turn.rootTaskId)) { if (wait.consumedAt) throw new Error("wait_consume_outcome_invalid"); continue }
     const graphScope = { userId: input.lease.userId, sessionId: input.lease.sessionId, turnId: input.lease.turnId, rootTaskId: input.turn.rootTaskId, parentTaskId: String(parent.id) }
     let snapshot = await readDurableWaitSnapshot(input.client, graphScope), currentTargets = targets.rows, dependencyTaskIds: ReadonlySet<string>
@@ -240,7 +240,7 @@ export async function consumeDurableWaitOutcomes(input: DurableWaitConsumerInput
     const prior = wait.consumedAt ? await storedOutcome(input.client, graphScope, wait, snapshot, input.turn.rootTaskId, currentTargets, dependencyTaskIds) : null
     if (wait.consumedAt && !prior) throw new Error("wait_consume_outcome_invalid")
     if (prior) { projections.push(projectDurableWaitOutcome(safeText(wait.id), prior)); continue }
-    const value = generatedOutcome(wait, currentTargets, snapshot, input.turn.rootTaskId)
+    const value = await generatedOutcome(input.client, wait, currentTargets, snapshot, input.turn.rootTaskId)
     if (!value) continue
     const persisted = encoded(value.value); if (!persisted || persisted.bytes > MAX_OUTCOME_BYTES) continue
     const updated = await input.client.query(`UPDATE "agent_wait_conditions" SET "result" = jsonb_set(COALESCE("result", '{}'::jsonb), '{outcome}', $1::jsonb, true), "consumedAt" = $2, "updatedAt" = $2 WHERE "id" = $3 AND "userId" = $4 AND "sessionId" = $5 AND "turnId" = $6 AND "consumedAt" IS NULL AND EXISTS (SELECT 1 FROM "agent_sessions" AS session WHERE session."id" = "agent_wait_conditions"."sessionId" AND session."status" NOT IN ('aborted', 'archived')) RETURNING "id"`, [persisted.text, input.now, wait.id, input.lease.userId, input.lease.sessionId, input.lease.turnId])

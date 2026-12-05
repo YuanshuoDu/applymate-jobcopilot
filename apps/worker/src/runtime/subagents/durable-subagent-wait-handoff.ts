@@ -4,6 +4,7 @@ import type { SubagentLease } from "./types.js"
 import { assertLease, dateValue, DurableSubagentWaitError, object, parseIds, projectDurableSubagentWait, type DurableSubagentWaitStatus } from "./durable-subagent-wait-store.js"
 import { persistGraphTransition, prepareGraphTransition, type GraphTransitionPreparation, type PreparedGraphTransition } from "./task-graph-pg-lifecycle.js"
 import { safeHandoffWaitResult, strictWaitTargetIds } from "./durable-subagent-wait-handoff-projection.js"
+import { persistMatchedSponsorshipWaitOutcome, stripSponsorshipWaitObservations } from "./sponsorship-durable-wait.js"
 type Client = Pick<pg.PoolClient, "query">; type Row = Record<string, unknown>
 const OPEN_SESSION = `session."status" NOT IN ('aborted', 'archived')`
 const TERMINAL = new Set(["completed", "failed", "interrupted", "cancelled", "closed", "passed", "skipped"])
@@ -47,7 +48,7 @@ async function dispatch(client: Client, task: Row, ownerId?: string): Promise<vo
     WHERE EXISTS (SELECT 1 FROM "agent_sessions" AS session WHERE session."id" = $2 AND ${OPEN_SESSION})
     ON CONFLICT ("idempotencyKey") DO UPDATE SET "payload" = EXCLUDED."payload", "publishedAt" = NULL,
       "lastError" = NULL
-    WHERE "agent_outbox"."topic" = 'agent.subagent.dispatch' AND "agent_outbox"."aggregateId" = EXCLUDED."aggregateId'
+    WHERE "agent_outbox"."topic" = 'agent.subagent.dispatch' AND "agent_outbox"."aggregateId" = EXCLUDED."aggregateId"
     RETURNING "idempotencyKey"`, [randomUUID(), sessionId, `subagent-dispatch:${taskId}`, JSON.stringify(payload)])
   if (result.rowCount !== 1) throw new DurableSubagentWaitError("wait_scope_error", "Child dispatch could not be fenced")
 }
@@ -86,7 +87,7 @@ async function handoffDurableSubagentWaitInternal(client: Client, input: Durable
   if (!targetIds.length || targetIds.length > 8 || new Set(targetIds).size !== targetIds.length
     || !(wait.mode === "any" || wait.mode === "all")) throw new DurableSubagentWaitError("wait_scope_error", "Wait targets are invalid")
   await validateWaitCall(client, lease, wait, targetIds)
-  const targets = (await client.query<Row>(`SELECT task."id", task."parentTaskId", task."rootTaskId", task."turnId", task."sessionId", task."status", task."role", task."result", task."failureReason"
+  const targets = (await client.query<Row>(`SELECT task."id", task."parentTaskId", task."rootTaskId", task."turnId", task."sessionId", task."status", task."role", task."taskType", task."attemptCount", task."context", task."result", task."failureReason", session."userId" AS "userId"
     FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
     WHERE task."id" = ANY($1::text[]) AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4
       AND session."userId" = $5 AND task."parentTaskId" = $6 AND ${OPEN_SESSION}`,
@@ -109,9 +110,9 @@ async function handoffDurableSubagentWaitInternal(client: Client, input: Durable
     ? priorStatus
     : now >= deadline ? "timed_out" : isReady ? "ready" : "waiting"
   if (status === "ready" && !isReady || status === "timed_out" && now < deadline) throw new DurableSubagentWaitError("wait_scope_error", "Resolved child wait no longer matches its targets")
-  const result = object(wait.result)
-  const current = projectDurableSubagentWait({ ...wait, targetTaskIds: targetIds, deadlineAt: deadline }, targets, status, matched)
-  const persistedResult = safeHandoffWaitResult(result, current, targetIds)
+  const result = object(stripSponsorshipWaitObservations(wait.result)), safeTargets = targets.map(target => ({ ...target, result: stripSponsorshipWaitObservations(target.result) }))
+  const current = projectDurableSubagentWait({ ...wait, targetTaskIds: targetIds, deadlineAt: deadline }, safeTargets, status, matched)
+  const persistedResult = await persistMatchedSponsorshipWaitOutcome(client, safeHandoffWaitResult(result, current, targetIds), targets, status === "waiting" ? [] : matched)
   const graphWaiting = await prepareWaiting?.(String(wait.id))
   if (graphWaiting && "blocked" in graphWaiting) return { blocked: true }
   const waitUpdated = await client.query(`UPDATE "agent_wait_conditions" SET "status" = $1, "matchedTaskIds" = $2::jsonb, "result" = $3::jsonb,
@@ -172,17 +173,16 @@ export async function recoverExpiredDurableSubagentWaitWithGraph(client: pg.Pool
     if (error instanceof DurableSubagentWaitError && error.code === "wait_scope_error") return undefined
     throw error
   }
-  const targets = (await client.query<Row>(`SELECT task."id", task."parentTaskId", task."rootTaskId", task."turnId", task."sessionId", task."status", task."role", task."result", task."failureReason"
+  const targets = (await client.query<Row>(`SELECT task."id", task."parentTaskId", task."rootTaskId", task."turnId", task."sessionId", task."status", task."role", task."taskType", task."attemptCount", task."context", task."result", task."failureReason", session."userId" AS "userId"
     FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
     WHERE task."id" = ANY($1::text[]) AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4
       AND session."userId" = $5 AND task."parentTaskId" = $6 AND ${OPEN_SESSION} FOR SHARE OF task`,
   [ids, lease.sessionId, lease.turnId, lease.rootTaskId, lease.userId, lease.id])).rows
   if (targets.length !== ids.length || targets.some(target => String(target.parentTaskId) !== lease.id)) throw new DurableSubagentWaitError("wait_scope_error", "Pending wait targets changed scope")
   const matched = targets.filter(target => TERMINAL.has(String(target.status))).map(target => String(target.id)).sort()
-  const deadline = dateValue(wait.deadlineAt, "deadlineAt"), ready = wait.mode === "any" ? matched.length > 0 : matched.length === ids.length
-  const status: DurableSubagentWaitStatus = now >= deadline ? "timed_out" : ready ? "ready" : "waiting"
-  const result = object(wait.result), outcome = projectDurableSubagentWait({ ...wait, targetTaskIds: ids, deadlineAt: deadline }, targets, status, matched)
-  const persisted = safeHandoffWaitResult(result, outcome, ids)
+  const deadline = dateValue(wait.deadlineAt, "deadlineAt"), ready = wait.mode === "any" ? matched.length > 0 : matched.length === ids.length; const status: DurableSubagentWaitStatus = now >= deadline ? "timed_out" : ready ? "ready" : "waiting"
+  const result = object(stripSponsorshipWaitObservations(wait.result)), safeTargets = targets.map(target => ({ ...target, result: stripSponsorshipWaitObservations(target.result) })), outcome = projectDurableSubagentWait({ ...wait, targetTaskIds: ids, deadlineAt: deadline }, safeTargets, status, matched)
+  const persisted = await persistMatchedSponsorshipWaitOutcome(client, safeHandoffWaitResult(result, outcome, ids), targets, status === "waiting" ? [] : matched)
   const graphWaiting = await prepareGraphTransition(client, { taskId: lease.id, sessionId: lease.sessionId, type: "task.waiting", attemptCount: lease.attemptCount, waitRowId: String(wait.id) })
   if (graphWaiting && "blocked" in graphWaiting) return { blocked: true }
   if (wait.stepStatus === "streaming") {

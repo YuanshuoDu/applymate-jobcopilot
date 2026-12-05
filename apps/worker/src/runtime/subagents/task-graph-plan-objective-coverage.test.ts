@@ -5,13 +5,14 @@ import type { TaskGraphScheduleInput } from "./task-graph-command-port.js"
 import type { PreparedSteeringReconciliation } from "./steering-reconciliation-contract.js"
 import { loadTaskGraph } from "./task-graph-pg-state.js"
 import { readTaskGraphConfirmedLocationSteer } from "./task-graph-confirmed-location-steer.js"
+import { readTaskGraphConfirmedLocationBatch } from "./task-graph-confirmed-location-batch.js"
 import { resolveTaskGraphCurrentLocationEvidence, type TaskGraphCurrentLocationEvidenceResult } from "./task-graph-current-location-evidence.js"
 import { readSteeringReconciliationState } from "./steering-reconciliation-read.js"
 import { buildTaskGraphLocationCoverageNodes, canRetainCompatiblePriorScouts, evaluateTaskGraphPlanObjectiveCoverage } from "./task-graph-plan-objective-coverage.js"
 import { classifyPendingSupersededScouts } from "./task-graph-pending-scout-scope.js"
 
-const { pendingScope, retiredScouts, evaluateCoverage } = vi.hoisted(() => ({
-  pendingScope: vi.fn(), retiredScouts: vi.fn(), evaluateCoverage: vi.fn(),
+const { pendingScope, retiredScouts, evaluateCoverage, confirmedBatch } = vi.hoisted(() => ({
+  pendingScope: vi.fn(), retiredScouts: vi.fn(), evaluateCoverage: vi.fn(), confirmedBatch: vi.fn(),
 }))
 
 vi.mock("../planning/task-graph-objective-coverage.js", async importOriginal => {
@@ -21,6 +22,7 @@ vi.mock("../planning/task-graph-objective-coverage.js", async importOriginal => 
 
 vi.mock("./task-graph-pg-state.js", () => ({ loadTaskGraph: vi.fn() }))
 vi.mock("./task-graph-confirmed-location-steer.js", () => ({ readTaskGraphConfirmedLocationSteer: vi.fn() }))
+vi.mock("./task-graph-confirmed-location-batch.js", () => ({ readTaskGraphConfirmedLocationBatch: confirmedBatch }))
 vi.mock("./task-graph-current-location-evidence.js", () => ({ resolveTaskGraphCurrentLocationEvidence: vi.fn() }))
 vi.mock("./steering-reconciliation-read.js", () => ({ readSteeringReconciliationState: vi.fn() }))
 vi.mock("./task-graph-pending-scout-scope.js", () => ({ classifyPendingSupersededScouts: pendingScope }))
@@ -71,6 +73,7 @@ beforeEach(() => {
   vi.mocked(loadTaskGraph).mockResolvedValue({} as never)
   vi.mocked(resolveTaskGraphCurrentLocationEvidence).mockResolvedValue({ status: "unavailable" })
   pendingScope.mockReturnValue({ status: "unavailable" })
+  confirmedBatch.mockResolvedValue({ kind: "unavailable" })
   retiredScouts.mockResolvedValue(new Map())
   evaluateCoverage.mockReturnValue({ status: "covered" })
 })
@@ -97,6 +100,84 @@ describe("TaskGraph plan objective coverage", () => {
     const nodes = [scout("old-scout")]
     await expect(evaluateTaskGraphPlanObjectiveCoverage({ client, input: input(), nodes })).resolves.toEqual({ status: "covered" })
     expect(readSteeringReconciliationState).not.toHaveBeenCalled()
+  })
+
+  it("uses only a fully rebound multi-input proof for the planner and pending partition", async () => {
+    const batch = { kind: "confirmed" as const, locations: ["dublin"], acceptedInputSequence: 100n,
+      acceptedInputId: "steer-input", acceptedInputIds: ["steer-old", "steer-input"], acceptedInputSequences: [90n, 100n] }
+    vi.mocked(readTaskGraphConfirmedLocationSteer).mockResolvedValue(confirmed)
+    confirmedBatch.mockResolvedValue(batch)
+    pendingScope.mockReturnValue({ status: "available", pendingNodeKeys: new Set<string>() })
+    vi.mocked(resolveTaskGraphCurrentLocationEvidence).mockResolvedValue(available([], []))
+    const prepared = { steerInputIds: ["steer-input", "steer-old"] } as unknown as PreparedSteeringReconciliation
+    await expect(evaluateTaskGraphPlanObjectiveCoverage({ client, input: input(), nodes: [analyst("fresh")], provenance, prepared }))
+      .resolves.toEqual({ status: "covered" })
+    expect(readTaskGraphConfirmedLocationBatch).toHaveBeenCalledWith(expect.objectContaining({
+      client, scope, consumedThroughSequence: 100n, prepared, reconciliation: reconciliationState,
+    }))
+    expect(pendingScope).toHaveBeenCalledWith(expect.objectContaining({ confirmed: batch, prepared }))
+    expect(vi.mocked(resolveTaskGraphCurrentLocationEvidence).mock.calls.at(-1)?.[0]).toMatchObject({
+      verifiedCurrentLocations: ["dublin"], acceptedInputSequence: 100n,
+    })
+  })
+
+  it("keeps visible plan goals and typed requirements when a mixed batch proof is unavailable", async () => {
+    const userGoal = "Keep the Dublin search focused on security analytics roles and explain the risk work."
+    const target = { ...analyst("new-analysis"), goal: userGoal, successCriteria: ["Include security analytics roles", "Explain the risk work"] }
+    const targetRequirements = { status: "valid" as const, requirements: [
+      { id: "candidate-count", kind: "candidate_count_gte" as const, minimum: 2 },
+      { id: "finding-count", kind: "finding_count_gte" as const, minimum: 1 },
+      { id: "candidate-location", kind: "candidate_location_in" as const, locations: ["dublin"] },
+    ] }
+    const preparedIds = ["steer-old", "steer-input"]
+    const state = { ...reconciliationState, lastReconciledInputThroughSequence: 100n,
+      latestUserRevision: { resultingRevision: 2, stepId: scope.stepId, inputThroughSequence: 100n,
+        acceptedSteerInputs: [{ id: "steer-old", acceptedSequence: 90n }, { id: "steer-input", acceptedSequence: 100n }],
+        decisionStepOrdinal: 1, decisionStepAttempt: 1 } }
+    const historical = locationScout("historical-scout", ["berlin"])
+    vi.mocked(readTaskGraphConfirmedLocationSteer).mockResolvedValue(confirmed)
+    vi.mocked(readSteeringReconciliationState).mockResolvedValue(state)
+    confirmedBatch.mockResolvedValue({ kind: "unavailable" })
+    pendingScope.mockReturnValue({ status: "unavailable" })
+    retiredScouts.mockResolvedValue(new Map())
+    vi.mocked(resolveTaskGraphCurrentLocationEvidence).mockResolvedValue({ status: "available",
+      effectiveRequirements: targetRequirements, compatibleRetainedNodeKeys: new Set(),
+      excludedHistoricalNodeKeys: new Set(["historical-scout"]) })
+    const prepared = { decision: "revise", steerInputIds: preparedIds } as unknown as PreparedSteeringReconciliation
+    const request = { ...input(targetRequirements), proposal: { expectedRevision: 1, nodes: [{ key: target.key,
+      templateId: target.templateId, goal: userGoal, successCriteria: target.successCriteria, dependsOn: [] }] } }
+
+    await expect(evaluateTaskGraphPlanObjectiveCoverage({ client, input: request, nodes: [historical, target], provenance, prepared }))
+      .resolves.toEqual({ status: "covered" })
+
+    expect(pendingScope).toHaveBeenCalledWith(expect.objectContaining({ confirmed, prepared, reconciliation: state }))
+    expect(retiredScouts).toHaveBeenCalledOnce()
+    expect(resolveTaskGraphCurrentLocationEvidence).toHaveBeenCalledWith(expect.objectContaining({
+      initialRequirements: targetRequirements, verifiedCurrentLocations: ["dublin"], acceptedInputSequence: 100n,
+      retainCompatiblePriorScouts: false, pendingSupersededNodeKeys: new Set(), retiredNodeKeys: new Set(),
+    }))
+    expect(evaluateCoverage).toHaveBeenCalledWith(targetRequirements, [expect.objectContaining({
+      key: "new-analysis", goal: userGoal, successCriteria: target.successCriteria,
+    })], request.templates, scope.rootTaskId)
+    expect((evaluateCoverage.mock.calls[0]?.[1] as TaskGraphObjectiveLineageNode[]).map(node => node.key)).toEqual(["new-analysis"])
+    expect(state.latestUserRevision?.acceptedSteerInputs).toEqual([
+      { id: "steer-old", acceptedSequence: 90n }, { id: "steer-input", acceptedSequence: 100n },
+    ])
+  })
+
+  it.each([
+    ["input identity", { acceptedInputId: "other-input" }],
+    ["accepted sequence", { acceptedInputSequence: 99n }],
+    ["location set", { locations: ["berlin"] }],
+  ] as const)("rejects a confirmed batch with a mismatched latest steer %s", async (_label, mismatch) => {
+    vi.mocked(readTaskGraphConfirmedLocationSteer).mockResolvedValue(confirmed)
+    confirmedBatch.mockResolvedValue({ kind: "confirmed", locations: ["dublin"], acceptedInputSequence: 100n,
+      acceptedInputId: "steer-input", acceptedInputIds: ["steer-old", "steer-input"], acceptedInputSequences: [90n, 100n], ...mismatch })
+    const prepared = { steerInputIds: ["steer-old", "steer-input"] } as unknown as PreparedSteeringReconciliation
+
+    await expect(evaluateTaskGraphPlanObjectiveCoverage({ client, input: input(), nodes: [], provenance, prepared }))
+      .rejects.toMatchObject({ code: "task_graph_current_location_steer_unavailable" })
+    expect(resolveTaskGraphCurrentLocationEvidence).not.toHaveBeenCalled()
   })
 
   it.each([

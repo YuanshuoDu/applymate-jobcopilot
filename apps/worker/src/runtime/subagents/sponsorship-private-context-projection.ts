@@ -1,4 +1,6 @@
-import type { ContextBlock, StepContextSnapshot } from "../context/step-context-builder.js"
+import { canonicalJson } from "../context/context-snapshot-json.js"
+import type { ContextBlock, StepContext, StepContextSnapshot } from "../context/step-context-builder.js"
+import { TurnEngineError } from "../turns/turn-engine-output.js"
 import type { PrivateSponsorshipContextEntry } from "./sponsorship-private-context-reader.js"
 
 export function hasSponsorshipWaitHint(snapshot: StepContextSnapshot): boolean {
@@ -40,4 +42,17 @@ export function withPrivateSponsorshipContext(blocks: readonly ContextBlock[], e
   ]
   const layerOrder = ["system", "profile", "goal", "steer_history", "business", "tool_observation", "pending_input"]
   return [...blocks, ...additions].sort((left, right) => layerOrder.indexOf(left.layer) - layerOrder.indexOf(right.layer))
+}
+
+export function canonicalizeStepContextWithPrivateFallback(context: StepContext, blocks: readonly ContextBlock[]): StepContext {
+  const serialize = (value: readonly ContextBlock[]) => canonicalJson({ schemaVersion: context.schemaVersion, sessionId: context.sessionId,
+    turnId: context.turnId, stepId: context.stepId, inputThroughSequence: context.inputThroughSequence.toString(),
+    consumedInputIds: context.consumedInputIds, blocks: value })
+  try { return { ...context, blocks, canonicalJson: serialize(blocks) } }
+  catch {
+    const publicBlocks = blocks.filter(block => block.id !== "sponsorship-private-guidance" && !block.id.startsWith("sponsorship-private-source-"))
+    if (publicBlocks.length === blocks.length) throw new TurnEngineError("persistence_conflict", "Discovery memory could not be verified; start a new Turn.")
+    try { return { ...context, blocks: publicBlocks, canonicalJson: serialize(publicBlocks) } }
+    catch { throw new TurnEngineError("persistence_conflict", "Discovery memory could not be verified; start a new Turn.") }
+  }
 }

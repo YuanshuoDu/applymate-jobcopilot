@@ -3,8 +3,10 @@ import { createHash } from "node:crypto"
 import type pg from "pg"
 import { SPONSORSHIP_OBSERVATION_SCHEMA, parseSponsorshipObservation, sponsorshipRoleDigest,
   type SponsorshipObservation, type SponsorshipObservationBinding } from "./sponsorship-observation-contract.js"
-import { scheduledDraftJobMaterialDigest } from "./scheduled-draft-job-material.js"
-import { loadTaskGraphVerificationReceipts, type TaskGraphVerificationReceipts } from "./task-graph-pg-verification-receipts.js"
+import { jobSourceMaterialDigest } from "../tools/job-source-proof.js"
+import { loadTaskGraphSponsorshipReceipts, type TaskGraphVerificationReceipts } from "./task-graph-pg-verification-receipts.js"
+import { archivedSponsorshipJobGetByteCount, exactSponsorshipRecord, readSponsorshipSourceProofWithClient,
+  sponsorshipReceiptPairs, type SponsorshipCandidate, type SponsorshipReceipt } from "./sponsorship-source-proof-reader.js"
 import type { TaskGraphVerificationScope } from "./task-graph-pg-verification-receipt-validation.js"
 import { validateRoleResult } from "./role-results.js"
 import { createPostgresReadToolDataSource } from "../tools/read-data-source.js"
@@ -12,13 +14,14 @@ import { isCanonicalJobId } from "../tools/job-read-output-redaction.js"
 import type { CoordinationTaskView } from "../tools/coordination-types.js"
 
 type Row = Record<string, unknown>
-type Candidate = Readonly<{ jobId: string; source: string; url: string | null }>
-type Receipt = Readonly<{ call: Row; result: Row; callContent: Row; resultContent: Row; outcome: "completed" | "failed" }>
+type Candidate = SponsorshipCandidate
+type Receipt = SponsorshipReceipt
 export type SponsorshipObservationTask = Pick<CoordinationTaskView,
   "id" | "userId" | "sessionId" | "turnId" | "rootTaskId" | "parentTaskId" | "role" | "taskType" | "status" | "attemptCount" | "context" | "result">
 export type BoundSponsorshipObservation = Readonly<{ jobId: string; observation: SponsorshipObservation }>
 const MAX_EXCERPT_BYTES = 1024
 const MAX_CANDIDATES = 50
+const MAX_ARCHIVED_BYTES_PER_READ = 2 * 1024 * 1024
 
 function record(value: unknown): Row | undefined {
   if (typeof value === "string") { try { return record(JSON.parse(value) as unknown) } catch { return undefined } }
@@ -26,6 +29,9 @@ function record(value: unknown): Row | undefined {
   try { const prototype = Object.getPrototypeOf(value); return prototype === Object.prototype || prototype === null ? value as Row : undefined } catch { return undefined }
 }
 function text(value: unknown): value is string { return typeof value === "string" && value.trim().length > 0 }
+function ownValue(value: unknown, key: string): unknown {
+  try { const row = record(value), descriptor = row && Object.getOwnPropertyDescriptor(row, key); return descriptor && "value" in descriptor ? descriptor.value : undefined } catch { return undefined }
+}
 function sha(value: unknown): string { return `sha256:${createHash("sha256").update(stableJson(value), "utf8").digest("hex")}` }
 function stableJson(value: unknown): string {
   const visit = (input: unknown): unknown => {
@@ -67,36 +73,6 @@ function candidatesFrom(value: unknown): Candidate[] | null {
 export function sponsorshipCandidateJobIds(task: SponsorshipObservationTask): readonly string[] | null {
   if (!isSponsorshipObservationTask(task)) return null
   return candidatesFrom(task.result)?.map(candidate => candidate.jobId) ?? null
-}
-function receiptPairs(receipts: TaskGraphVerificationReceipts, candidates: readonly Candidate[]): Map<string, Receipt[]> {
-  const candidateIds = new Set(candidates.map(item => item.jobId)), results = new Map<string, Row>()
-  for (const item of receipts.items) {
-    if (item.type !== "tool_result") continue
-    const content = record(item.content)
-    if (content && text(content.toolCallId)) results.set(content.toolCallId, item)
-  }
-  const byJob = new Map<string, Receipt[]>()
-  for (const item of receipts.items) {
-    if (item.type !== "tool_call") continue
-    const callContent = record(item.content), callId = callContent?.toolCallId
-    if (!callContent || !text(callId) || callContent.toolName !== "jobs.get") continue
-    const input = exactRecord(callContent.input, ["jobId"]), jobId = input?.jobId
-    if (typeof jobId !== "string" || !candidateIds.has(jobId)) continue
-    const result = results.get(callId), resultContent = result && record(result.content), outcome = receipts.outcomes.get(callId)
-    const list = byJob.get(jobId) ?? []
-    if (!result || !resultContent || (outcome !== "completed" && outcome !== "failed")) {
-      list.push({ call: item, result: result ?? {}, callContent, resultContent: resultContent ?? {}, outcome: "failed" })
-    } else list.push({ call: item, result, callContent, resultContent, outcome })
-    byJob.set(jobId, list)
-  }
-  return byJob
-}
-function exactRecord(value: unknown, keys: readonly string[]): Row | undefined {
-  const row = record(value)
-  if (!row) return undefined
-  const ownKeys = Reflect.ownKeys(row)
-  if (ownKeys.length !== keys.length || ownKeys.some(key => typeof key !== "string" || !keys.includes(key))) return undefined
-  return keys.every(key => Object.hasOwn(row, key)) ? row : undefined
 }
 function receiptDigest(receipts: readonly Receipt[]): string {
   return sha([...receipts].map(receipt => ({
@@ -142,27 +118,38 @@ function unavailable(scope: TaskGraphVerificationScope, candidate: Candidate, re
   digest: string | null = null): SponsorshipObservation | null {
   return makeObservation(scope, candidate.jobId, "", "unavailable", reason, undefined, digest)
 }
-function observeCandidate(scope: TaskGraphVerificationScope, candidate: Candidate, calls: readonly Receipt[],
-  invalidJobsGet: boolean, currentJob: Row | null | undefined, readFailed: boolean): SponsorshipObservation | null {
+async function observeCandidate(client: Pick<pg.PoolClient, "query">, scope: TaskGraphVerificationScope, candidate: Candidate,
+  calls: readonly Receipt[], candidateMalformed: boolean, ambiguousMalformed: boolean, archiveBudget: { used: number }): Promise<SponsorshipObservation | null> {
+  if (candidateMalformed || ambiguousMalformed) return unavailable(scope, candidate, "invalid_receipt")
   if (calls.length > 1) return unavailable(scope, candidate, "duplicate_receipt", receiptDigest(calls))
-  if (calls.length === 0) return invalidJobsGet ? unavailable(scope, candidate, "invalid_receipt")
-    : makeObservation(scope, candidate.jobId, "", "not_checked")
+  if (calls.length === 0) return makeObservation(scope, candidate.jobId, "", "not_checked")
   const proofDigest = receiptDigest(calls), receipt = calls[0]!, callInput = record(receipt.callContent.input)
-  if (!exactRecord(receipt.callContent, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
-    || !exactRecord(receipt.resultContent, ["toolCallId", "output", "errorCode"])
+  if (!exactSponsorshipRecord(receipt.callContent, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
+    || !exactSponsorshipRecord(receipt.resultContent, ["toolCallId", "output", "errorCode"])
     || receipt.outcome !== "completed" || receipt.callContent.status !== "completed" || receipt.callContent.toolVersion !== "1"
     || receipt.resultContent.errorCode !== null || !callInput || callInput.jobId !== candidate.jobId) return unavailable(scope, candidate, "read_failed", proofDigest)
-  const output = exactRecord(receipt.resultContent.output, ["job"]), job = output && record(output.job)
-  if (!job) return unavailable(scope, candidate, output?.job === null ? "source_missing" : "invalid_receipt", proofDigest)
-  if (job.id !== candidate.jobId) return unavailable(scope, candidate, "wrong_job", proofDigest)
-  if (readFailed) return unavailable(scope, candidate, "read_failed", proofDigest)
-  if (!currentJob) return unavailable(scope, candidate, "source_missing", proofDigest)
-  const recordedDigest = scheduledDraftJobMaterialDigest(job), currentDigest = scheduledDraftJobMaterialDigest(currentJob)
-  if (!recordedDigest || !currentDigest) return unavailable(scope, candidate, "invalid_receipt", proofDigest)
-  if (recordedDigest !== currentDigest) return unavailable(scope, candidate, "source_drift", proofDigest)
+  const output = exactSponsorshipRecord(receipt.resultContent.output, ["job"]), initialJob = output && record(output.job)
+  if (output?.job === null) return unavailable(scope, candidate, "source_missing", proofDigest)
+  if (initialJob && initialJob.id !== candidate.jobId) return unavailable(scope, candidate, "wrong_job", proofDigest)
+  const archiveBytes = archivedSponsorshipJobGetByteCount(receipt.resultContent.output)
+  if (archiveBytes !== null) {
+    if (archiveBudget.used + archiveBytes > MAX_ARCHIVED_BYTES_PER_READ) return unavailable(scope, candidate, "read_failed", proofDigest)
+    archiveBudget.used += archiveBytes
+  }
+  const source = await readSponsorshipSourceProofWithClient(client, scope, candidate.jobId, receipt)
+  if (!source) return unavailable(scope, candidate, "invalid_receipt", proofDigest)
+  const job = source.job
   if (typeof job.source !== "string" || !job.source.trim() || candidate.source !== job.source || candidate.url !== job.url
     || typeof job.url !== "string" || !text(job.company) || !text(job.role)) return unavailable(scope, candidate, "source_missing", proofDigest)
-  const materialBinding = binding(scope, candidate.jobId, sponsorshipRoleDigest(job.role), proofDigest, recordedDigest)
+  let currentJob: Row | null
+  try { currentJob = await createPostgresReadToolDataSource(client).getJob(scope.userId, candidate.jobId) as Row | null }
+  catch { return unavailable(scope, candidate, "read_failed", proofDigest) }
+  if (!currentJob) return unavailable(scope, candidate, "source_missing", proofDigest)
+  const currentDigest = jobSourceMaterialDigest(currentJob)
+  if (!currentDigest) return unavailable(scope, candidate, "invalid_receipt", proofDigest)
+  if (source.materialDigest !== currentDigest) return unavailable(scope, candidate, "source_drift", proofDigest)
+  const materialDigest = `sha256:${source.materialDigest}`
+  const materialBinding = binding(scope, candidate.jobId, sponsorshipRoleDigest(job.role), proofDigest, materialDigest)
   return parseSponsorshipObservation({ schemaVersion: SPONSORSHIP_OBSERVATION_SCHEMA, status: "inconclusive",
     reason: "interpretation_unverified", binding: materialBinding, sourceContext: sourceContext(job) }, {
     binding: materialBinding, sourceContext: sourceContext(job), sourceFields: { description: typeof job.description === "string" ? job.description : null },
@@ -195,23 +182,22 @@ export async function readSponsorshipTaskObservationsWithClient(
       AND task."rootTaskId" = $5 AND task."parentTaskId" = $6 AND session."userId" = $7 AND turn."userId" = $7 AND turn."rootTaskId" = $5`,
   [scope.taskId, scope.sessionId, scope.turnId, scope.attemptCount, scope.rootTaskId, scope.parentTaskId, scope.userId])
   const counts = record(count.rows[0]), callCount = Number(counts?.callCount ?? 0), resultCount = Number(counts?.resultCount ?? 0)
-  const receipts = callCount > 0 || resultCount > 0 ? await loadTaskGraphVerificationReceipts(client, scope) : undefined
-  const allCalls = receipts?.items.filter(item => item.type === "tool_call" && record(item.content)?.toolName === "jobs.get") ?? []
-  const invalidJobsGet = allCalls.some(item => {
-    const call = record(item.content)
-    return !call || !exactRecord(call, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
-      || !exactRecord(call.input, ["jobId"]) || !isCanonicalJobId(record(call.input)?.jobId)
-  })
-  const pairs = receipts ? receiptPairs(receipts, candidates) : new Map<string, Receipt[]>(), observations: BoundSponsorshipObservation[] = []
-  const dataSource = createPostgresReadToolDataSource(client)
+  const receipts = callCount > 0 || resultCount > 0 ? await loadTaskGraphSponsorshipReceipts(client, scope) : undefined
+  const allCalls = receipts?.items.filter(item => item.type === "tool_call" && ownValue(item.content, "toolName") === "jobs.get") ?? []
+  const candidateIds = new Set(candidates.map(candidate => candidate.jobId)), malformedCandidateIds = new Set<string>()
+  let ambiguousMalformed = false
+  for (const item of allCalls) {
+    const call = record(item.content), input = ownValue(call, "input"), jobId = ownValue(input, "jobId")
+    if (call && exactSponsorshipRecord(call, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
+      && exactSponsorshipRecord(input, ["jobId"]) && isCanonicalJobId(jobId)) continue
+    if (!isCanonicalJobId(jobId)) ambiguousMalformed = true
+    else if (candidateIds.has(jobId)) malformedCandidateIds.add(jobId)
+  }
+  const pairs = receipts ? sponsorshipReceiptPairs(receipts, candidates) : new Map<string, SponsorshipReceipt[]>(), observations: BoundSponsorshipObservation[] = []
+  const archiveBudget = { used: 0 }
   for (const candidate of candidates) {
     const calls = pairs.get(candidate.jobId) ?? []
-    let currentJob: Row | null | undefined, readFailed = false
-    if (calls.length === 1 && calls[0]!.outcome === "completed" && record(calls[0]!.resultContent.output)?.job !== null) {
-      try { currentJob = await dataSource.getJob(task.userId, candidate.jobId) as Row | null }
-      catch { readFailed = true }
-    }
-    const observation = observeCandidate(scope, candidate, calls, invalidJobsGet, currentJob, readFailed)
+    const observation = await observeCandidate(client, scope, candidate, calls, malformedCandidateIds.has(candidate.jobId), ambiguousMalformed, archiveBudget)
       ?? unavailable(scope, candidate, "invalid_receipt")
     if (observation) observations.push({ jobId: candidate.jobId, observation })
   }

@@ -23,11 +23,31 @@ export async function readSponsorshipWaitObservations(pool: Pool, task: Sponsors
   try {
     await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"); transactionOpen = true
     await client.query("SELECT set_config('app.user_id', $1, true)", [task.userId])
-    const observations = await readSponsorshipTaskObservationsWithClient(client, task)
+    const observations = await readSponsorshipWaitObservationsWithClient(client, task)
     await client.query("COMMIT"); transactionOpen = false
-    return publicFrames(observations)
+    return observations
   } catch {
     if (transactionOpen) await client.query("ROLLBACK").catch(() => undefined)
     return publicFrames(fallback)
   } finally { client.release() }
+}
+
+/** Caller-owned tenant transaction variant; isolates only this read with a savepoint. */
+export async function readSponsorshipWaitObservationsWithClient(
+  client: Pick<pg.PoolClient, "query">, task: SponsorshipObservationTask,
+): Promise<readonly SponsorshipWaitObservation[] | undefined> {
+  if (!isSponsorshipObservationTask(task) || !sponsorshipCandidateJobIds(task)?.length) return undefined
+  let savepointOpen = false
+  try {
+    await client.query("SAVEPOINT sponsorship_wait_observations"); savepointOpen = true
+    const observations = await readSponsorshipTaskObservationsWithClient(client, task)
+    await client.query("RELEASE SAVEPOINT sponsorship_wait_observations")
+    return publicFrames(observations)
+  } catch {
+    if (savepointOpen) {
+      await client.query("ROLLBACK TO SAVEPOINT sponsorship_wait_observations").catch(() => undefined)
+      await client.query("RELEASE SAVEPOINT sponsorship_wait_observations").catch(() => undefined)
+    }
+    return publicFrames(failedSponsorshipTaskObservations(task))
+  }
 }

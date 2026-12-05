@@ -2,12 +2,12 @@ import { Prisma } from "@prisma/client"
 
 import { cancelPendingWaitsInTransaction } from "../../broker/interrupt"
 import { activeTurnChanged, executionChanged, sessionNotFound } from "./errors"
+import { advanceRootTaskHistorySessionExitGeneration, lockRootTaskHistorySessionExit } from "./root-task-history-session-invalidation"
 import { enqueueTaskGraphStopIntent } from "./task-graph-stop-intent"
 import {
   acceptInputFacts,
   findActiveTurn,
   findExistingCommand,
-  lockOwnedSession,
   type ActiveTurn,
   type CommandTransaction,
 } from "./transaction"
@@ -182,20 +182,15 @@ export async function cancelExecutionInTransaction(
 ): Promise<boolean> {
   const execution = await tx.agentExecution.findFirst({ where: { id: command.executionId, userId: command.userId, ...(command.sessionId ? { sessionId: command.sessionId } : {}) }, select: { id: true, sessionId: true, status: true, attemptCount: true } })
   if (!execution) return false
-  await lockOwnedSession(tx, execution.sessionId, command.userId)
+  const sessionFence = await lockRootTaskHistorySessionExit(tx, { userId: command.userId, sessionId: execution.sessionId })
+  if (!sessionFence) throw sessionNotFound(execution.sessionId)
 
   const lockedExecution = await tx.agentExecution.findFirst({ where: { id: execution.id, userId: command.userId, sessionId: execution.sessionId }, select: { id: true, sessionId: true, status: true, attemptCount: true } })
   if (!lockedExecution) return false
   if (lockedExecution.status !== "cancelled" && !CANCELLABLE_EXECUTION_STATUSES.includes(lockedExecution.status as (typeof CANCELLABLE_EXECUTION_STATUSES)[number])) return false
 
-  const session = await tx.agentSession.findFirst({
-    where: { id: execution.sessionId, userId: command.userId },
-    select: { source: true },
-  })
-  if (!session) throw sessionNotFound(execution.sessionId)
-
   const active = await findActiveTurn(tx, execution.sessionId, command.userId)
-  const shouldInterrupt = session.source === "automation" && active?.source === "automation"
+  const shouldInterrupt = sessionFence.source === "automation" && active?.source === "automation"
   const interruptCommand: InterruptCommand | null = shouldInterrupt && active
     ? {
         sessionId: execution.sessionId,
@@ -238,9 +233,10 @@ export async function cancelExecutionInTransaction(
   }
 
   const sessionUpdated = await tx.agentSession.updateMany({
-    where: { id: execution.sessionId, userId: command.userId },
+    where: { id: execution.sessionId, userId: command.userId, status: sessionFence.status, source: sessionFence.source },
     data: { status: "aborted", completedAt: new Date(), memorySummary: "Agent execution cancelled by user." },
   })
   if (sessionUpdated.count !== 1) throw sessionNotFound(execution.sessionId)
+  await advanceRootTaskHistorySessionExitGeneration(tx, sessionFence, sessionUpdated.count)
   return true
 }
