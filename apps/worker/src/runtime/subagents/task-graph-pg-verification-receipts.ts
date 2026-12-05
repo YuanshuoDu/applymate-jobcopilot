@@ -18,6 +18,15 @@ export type TaskGraphVerificationReceipts = Readonly<{
 
 /** Reconstruct exact-attempt tool receipts and completed read observations under the caller's transaction. */
 export async function loadTaskGraphVerificationReceipts(client: Queryable, scope: TaskGraphVerificationScope): Promise<TaskGraphVerificationReceipts> {
+  return loadTaskGraphReceipts(client, scope, false)
+}
+
+/** Sponsorship-only lane: validate archived jobs.get receipts without projecting them as generic evidence. */
+export async function loadTaskGraphSponsorshipReceipts(client: Queryable, scope: TaskGraphVerificationScope): Promise<TaskGraphVerificationReceipts> {
+  return loadTaskGraphReceipts(client, scope, true)
+}
+
+async function loadTaskGraphReceipts(client: Queryable, scope: TaskGraphVerificationScope, allowArchivedSponsorshipJobsGet: boolean): Promise<TaskGraphVerificationReceipts> {
   const itemResult = await client.query(`SELECT item."id", item."sessionId", item."turnId", item."taskId", item."stepId",
       item."type", item."status", item."revision", item."content", step."id" AS "joinedStepId", step."status" AS "stepStatus",
       step."attempt" AS "attempt", step."ordinal" AS "ordinal", task."rootTaskId" AS "rootTaskId", turn."rootTaskId" AS "turnRootTaskId"
@@ -90,5 +99,7 @@ export async function loadTaskGraphVerificationReceipts(client: Queryable, scope
   if (restored.pending.length > 0 || restored.observations.length > MAX_OBSERVATIONS) throw new Error("task_graph_verification_observation_limit")
   const restoredBytes = JSON.stringify(restored.observations)
   if (restoredBytes === undefined || Buffer.byteLength(restoredBytes, "utf8") > MAX_TOTAL_BYTES) throw new Error("task_graph_verification_observation_limit")
-  return { items, outcomes: validation.outcomes, replayReceipts, evidenceObservations: canonicalTaskGraphReadObservations(items, validation.outcomes) }
+  return { items, outcomes: validation.outcomes, replayReceipts,
+    evidenceObservations: canonicalTaskGraphReadObservations(items, validation.outcomes,
+      allowArchivedSponsorshipJobsGet ? { allowArchivedSponsorshipJobsGet: true } : undefined) }
 }
