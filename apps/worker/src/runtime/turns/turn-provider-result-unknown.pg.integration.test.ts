@@ -30,10 +30,13 @@ const fixturePath = fileURLToPath(new URL("./turn-provider-result-unknown-proces
 const workerCwd = fileURLToPath(new URL("../../../", import.meta.url))
 const safeAckPhases = new Set(["ACK_PHASE_BEGIN", "ACK_PHASE_CHRONOLOGY_LOCK", "ACK_PHASE_SESSION_LOCK", "ACK_PHASE_TURN_LOCK",
   "ACK_PHASE_STEP_READ", "ACK_PHASE_AGENDA_READ", "ACK_PHASE_MODEL_START_READ", "ACK_PHASE_TERMINAL_ROOT_WRITTEN",
+  "ACK_PHASE_MODEL_EVIDENCE_ROWS_0", "ACK_PHASE_MODEL_EVIDENCE_ROWS_1", "ACK_PHASE_MODEL_EVIDENCE_ROWS_MULTIPLE",
+  "ACK_PHASE_CONTEXT_BINDING_ROWS_0", "ACK_PHASE_CONTEXT_BINDING_ROWS_1", "ACK_PHASE_CONTEXT_BINDING_ROWS_MULTIPLE",
+  "ACK_PHASE_RECOVERY_COMMIT_WITHOUT_TERMINAL",
   "ACK_PHASE_COMMIT_ACK_DROPPED", "ACK_PHASE_ROLLBACK_RETURNED", "ACK_PHASE_RUNTIME_READY", "ACK_PHASE_EXECUTE_ENTERED",
   "ACK_PHASE_EXECUTE_RETURNED", "ACK_PHASE_JOB_RETURNED", "ACK_PHASE_FIXTURE_CAUGHT", "ACK_PHASE_POOL_END", "ACK_PHASE_POOL_ENDED"])
 const safeQueryPhases = ["none", "begin", "commit", "rollback", "chronology", "session_lock", "turn_lock", "root_lock", "step_read",
-  "agenda_read", "model_evidence", "event_write", "step_write", "turn_write", "root_write", "input_write", "outbox_read", "item_read",
+  "agenda_read", "model_evidence", "context_binding_read", "event_write", "step_write", "turn_write", "root_write", "input_write", "outbox_read", "item_read",
   "wait_read", "event_read", "other"]
 const safeAckFailures = new Set(["ACK_PHASE_FAILURE_TERMINAL_COMMITTED", "ACK_PHASE_FAILURE_TERMINAL_UNCERTAIN", "ACK_PHASE_FAILURE_IDENTITY",
   "ACK_PHASE_FAILURE_CONTEXT", "ACK_PHASE_FAILURE_EVIDENCE", "ACK_PHASE_FAILURE_DUPLICATE", "ACK_PHASE_FAILURE_EVENT_CONFLICT",

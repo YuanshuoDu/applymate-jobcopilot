@@ -26,6 +26,7 @@ function queryPhase(sql) {
   if (statement.includes('FROM "agent_steps"')) return "step_read"
   if (statement.includes("cognitive.agenda")) return "agenda_read"
   if (statement.includes("model.started")) return "model_evidence"
+  if (statement.includes('FROM "agent_outbox" AS binding') && statement.includes('JOIN "agent_events" AS agenda')) return "context_binding_read"
   if (statement.startsWith('INSERT INTO "agent_events"')) return "event_write"
   if (statement.startsWith('UPDATE "agent_steps"')) return "step_write"
   if (statement.startsWith('UPDATE "agent_turns"')) return "turn_write"
@@ -85,6 +86,8 @@ if (input.loseTerminalCommitAck === true) {
       if (statement.includes('FROM "agent_steps"')) ackPhase("ACK_PHASE_STEP_READ")
       if (statement.includes("cognitive.agenda")) ackPhase("ACK_PHASE_AGENDA_READ")
       if (statement.includes("model.started")) ackPhase("ACK_PHASE_MODEL_START_READ")
+      if (phase === "model_evidence") ackPhase(`ACK_PHASE_MODEL_EVIDENCE_ROWS_${result.rows.length > 1 ? "MULTIPLE" : result.rows.length}`)
+      if (phase === "context_binding_read") ackPhase(`ACK_PHASE_CONTEXT_BINDING_ROWS_${result.rows.length > 1 ? "MULTIPLE" : result.rows.length}`)
       if (typeof sql === "string" && sql.startsWith('UPDATE "sub_agent_tasks" SET "status"=\'failed\',"result"=$6::jsonb')
         && Array.isArray(args[0]) && args[0][6] === "provider_result_unknown") {
         terminalWrite = true
@@ -95,6 +98,9 @@ if (input.loseTerminalCommitAck === true) {
         const error = new Error("fixture_commit_ack_lost")
         error.code = "provider_result_unknown_recovery_commit_unconfirmed"
         throw error
+      }
+      if (sql === "COMMIT" && ackPhases.has("ACK_PHASE_MODEL_START_READ") && !terminalWrite) {
+        ackPhase("ACK_PHASE_RECOVERY_COMMIT_WITHOUT_TERMINAL")
       }
       if (sql === "ROLLBACK" && terminalWrite) ackPhase("ACK_PHASE_ROLLBACK_RETURNED")
       return result
