@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { Pool } from "pg"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
@@ -19,6 +19,7 @@ import { createPgDurableWaitPort } from "./durable-wait-store.js"
 import { reconcileDurableWaits } from "./durable-wait-resolver.js"
 import { AgentTreeManager } from "./manager.js"
 import { PgSubagentTaskStore } from "./pg-store.js"
+import { parseSubagentDispatchJobId } from "./dispatch-identity.js"
 import { createPgRootTaskStore } from "./root-task-store.js"
 import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.js"
 import { loadTaskGraph } from "./task-graph-pg-state.js"
@@ -38,7 +39,7 @@ import { readPrivateSponsorshipContext, type SponsorshipPrivateContextReadDiagno
 import { NATIVE_VERIFICATION_MODEL_REPORT_SCHEMA, digestNativeVerificationValue, parseNativeVerificationControl } from "./native-verification-contract.js"
 import { parseNativeVerificationPacket } from "./native-verification-packet.js"
 import { templatesForInteractiveScoutDelegation } from "./nested-scout-profile.js"
-import { defaultSubagentPolicy, type PgSubagentPool, type SubagentLease, type SubagentTaskRecord } from "./types.js"
+import { defaultSubagentPolicy, parseSubagentJobPayload, type PgSubagentPool, type SubagentJobPayload, type SubagentLease, type SubagentTaskRecord } from "./types.js"
 import type { TurnEngineToolExecutor } from "../turns/turn-engine-tool-executor.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
@@ -602,6 +603,59 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     const tasks = new PgSubagentTaskStore(db, 300_000)
     const manager = new AgentTreeManager(tasks)
     const { runSubagentQueueJob } = await import("../../queue/subagent-pause-dispatch.js")
+    // Exercise the production outbox publisher with a BullMQ-shaped adapter.
+    // Mocking the unused shared Redis clients keeps this PostgreSQL-only witness
+    // from opening or leaking Redis connections; no BullMQ delivery is claimed.
+    const queueRuntime = await (async () => {
+      vi.doMock("../../redis.js", () => ({
+        redisConnection: { disconnect: () => undefined },
+        redisCommandConnection: { disconnect: () => undefined },
+        closeSharedRedisConnections: async () => undefined,
+      }))
+      try { return await import("../../queue/subagent-queue.js") }
+      finally { vi.doUnmock("../../redis.js") }
+    })()
+    const runPublishedTask = async (expectedTaskId: string) => {
+      const queued: Array<{ name: string; payload: SubagentJobPayload; options?: { jobId?: string; attempts?: number; delay?: number } }> = []
+      const queueAdapter = { async add(name: string, payload: SubagentJobPayload,
+        options?: { jobId?: string; attempts?: number; delay?: number }) { queued.push({ name, payload, options }) } }
+      expect(await queueRuntime.dispatchPendingSubagentOutbox(db as unknown as PgSubagentPool,
+        queueAdapter, 10, value.sessionId)).toBe(1)
+      expect(queued.length === 1 && queued[0]?.name === "subagent" && queued[0]?.payload.taskId === expectedTaskId
+        && queued[0]?.payload.sessionId === value.sessionId && queued[0]?.payload.rootTaskId === root.id).toBe(true)
+      const job = queued[0]
+      if (!job) throw new Error("Production subagent dispatcher did not yield one fixture job")
+      const dispatchIdentity = parseSubagentDispatchJobId(job.options?.jobId, expectedTaskId)
+      expect(dispatchIdentity !== null).toBe(true)
+      if (!dispatchIdentity) throw new Error("Production subagent dispatcher job ID was invalid")
+      const published = await db.query<{ status: string; attemptCount: number; leaseOwner: string | null;
+        leaseExpiresAt: Date | null; dispatchAttemptCount: number; publishedAt: Date | null; payload: unknown }>(`SELECT task."status",
+          task."attemptCount", task."leaseOwner", task."leaseExpiresAt", dispatch."attemptCount" AS "dispatchAttemptCount",
+          dispatch."publishedAt", dispatch."payload"
+        FROM "sub_agent_tasks" AS task
+        JOIN "agent_outbox" AS dispatch ON dispatch."aggregateId" = task."sessionId"
+          AND dispatch."topic" = 'agent.subagent.dispatch' AND dispatch."idempotencyKey" = 'subagent-dispatch:' || task."id"
+        WHERE task."id" = $1 AND task."sessionId" = $2 LIMIT 2`, [expectedTaskId, value.sessionId])
+      const row = published.rows[0]
+      const durablePayload = row ? parseSubagentJobPayload(row.payload) : null
+      expect(published.rows.length === 1 && row?.status === "queued" && row.leaseOwner === null && row.leaseExpiresAt === null
+        && row.publishedAt instanceof Date && Number.isSafeInteger(row.dispatchAttemptCount)
+        && row.dispatchAttemptCount === dispatchIdentity.generation + 1 && durablePayload?.taskId === job.payload.taskId
+        && durablePayload.sessionId === job.payload.sessionId && durablePayload.rootTaskId === job.payload.rootTaskId
+        && durablePayload.ownerId === job.payload.ownerId).toBe(true)
+      const claimCapacity = await db.query<{ runningLeaseCount: number; maxConcurrency: number; rootStatus: string; rootLeaseLive: boolean }>(`SELECT
+          (SELECT COUNT(*)::int FROM "sub_agent_tasks" AS active WHERE active."sessionId" = parent."sessionId"
+            AND active."status" = 'running' AND active."leaseExpiresAt" > clock_timestamp()) AS "runningLeaseCount",
+          COALESCE(NULLIF(parent."budgetSnapshot"->'subagentPolicy'->>'maxConcurrency', '')::int, 4) AS "maxConcurrency",
+          root."status" AS "rootStatus", (root."leaseOwner" IS NOT NULL AND root."leaseExpiresAt" > clock_timestamp()) AS "rootLeaseLive"
+        FROM "sub_agent_tasks" AS parent
+        JOIN "sub_agent_tasks" AS root ON root."id" = parent."rootTaskId" AND root."sessionId" = parent."sessionId"
+          AND root."turnId" = parent."turnId"
+        WHERE parent."id" = $1 AND parent."sessionId" = $2 AND parent."turnId" = $3 AND parent."rootTaskId" = $4
+        LIMIT 2`, [expectedTaskId, value.sessionId, value.turnId, root.id])
+      expect(claimCapacity.rows).toEqual([{ runningLeaseCount: 1, maxConcurrency: 4, rootStatus: "running", rootLeaseLive: true }])
+      return runSubagentQueueJob(db as unknown as PgSubagentPool, manager, executor, job.payload, dispatchIdentity)
+    }
     const waitKey = `p3-sponsorship-scout-wait:${value.suffix}`
     const jobGetCallId = `p3-sponsorship-scout-archive:${value.suffix}`
     let targetTaskId: string | undefined
@@ -708,9 +762,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     })
 
     try {
-      const firstParentRun = await runSubagentQueueJob(db as unknown as PgSubagentPool, manager, executor, {
-        taskId: parentTaskId, sessionId: value.sessionId, rootTaskId: root.id, ownerId: `p3-sponsorship-parent-owner-${value.suffix}`,
-      })
+      const firstParentRun = await runPublishedTask(parentTaskId)
       expect(firstParentRun.status).toBe("waiting")
       expect(targetTaskId).toBeTruthy()
       const waitingParent = await tasks.get(parentTaskId, value.sessionId)
@@ -719,9 +771,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       if (!waitingParent) throw new Error("Fixture Scout parent wait was not persisted")
       expect(waitingParent.attemptCount).toBeGreaterThan(0)
 
-      const nestedRun = await runSubagentQueueJob(db as unknown as PgSubagentPool, manager, executor, {
-        taskId: targetTaskId!, sessionId: value.sessionId, rootTaskId: root.id, ownerId: `p3-sponsorship-nested-owner-${value.suffix}`,
-      })
+      const nestedRun = await runPublishedTask(targetTaskId!)
       expect(nestedRun.status).toBe("completed")
       const nestedTask = await tasks.get(targetTaskId!, value.sessionId)
       expect(nestedTask).toMatchObject({ status: "completed", rootTaskId: root.id, parentTaskId, depth: 2,
@@ -768,9 +818,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       expect(readyWait.stepAttempt).toBe(readyWait.parentAttempt)
       expect(readyWait.parentAttempt).toBe(waitingParent.attemptCount)
 
-      const resumedParentRun = await runSubagentQueueJob(db as unknown as PgSubagentPool, manager, executor, {
-        taskId: parentTaskId, sessionId: value.sessionId, rootTaskId: root.id, ownerId: `p3-sponsorship-parent-resume-${value.suffix}`,
-      })
+      const resumedParentRun = await runPublishedTask(parentTaskId)
       expect(resumedParentRun.status).toBe("completed")
       expect(parentInvocations).toBe(4)
       expect(nestedInvocations).toBe(2)
