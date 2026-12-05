@@ -139,10 +139,11 @@ export function parseObjectiveProgressSnapshot(value: unknown): ObjectiveProgres
 }
 
 export function objectiveProgressSnapshotFromContext(context: StepContext): ObjectiveProgressSnapshot | null {
-  const matches = context.blocks.filter(block => block.id === TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID
-    && block.layer === "tool_observation")
-  if (matches.length !== 1 || !plain(matches[0]?.content)) return null
-  return parseObjectiveProgressSnapshot(matches[0].content)
+  const matches = context.blocks.filter(block => block.id === `observation:${TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID}`)
+  const observation = matches[0]
+  if (matches.length !== 1 || !observation || observation.layer !== "tool_observation" || observation.role !== "data"
+    || observation.trust !== "external_untrusted" || observation.source !== "tool_or_subagent") return null
+  return parseObjectiveProgressSnapshot(observation.content)
 }
 
 function deltaRows(current: ObjectiveProgressSnapshot | null, previous?: ObjectiveProgressSnapshot): ObjectiveProgressDeltaRequirement[] {
