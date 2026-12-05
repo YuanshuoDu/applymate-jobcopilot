@@ -7,6 +7,7 @@ import { HOST, fixtureModel, required, safeBlockedTarget } from "./application-t
 import { REVIEWED_SOURCE_GOAL, reviewedChildModel, reviewedPlanModel } from "./application-task-full-loop.reviewed-source.fixture.mjs"
 import { REVIEWED_FILL_BRIDGE_PATH, createReviewedSiteState, forwardReviewedFillBridge, listen } from "./application-task-full-loop.reviewed-handoff.fixture.mjs"
 import { applicationFillStageTrace, traceApplicationFillExecutor } from "./application-task-full-loop.trace-support.mjs"
+import { createApplicationTaskFullLoopApplyWorkerControl } from "./application-task-full-loop.apply-worker-fixture.mjs"
 
 const [, , mode] = process.argv
 const SOCKET = process.env.APPLICATION_TASK_FULL_LOOP_SOCKET_PATH
@@ -209,9 +210,7 @@ async function startWorker({ reviewedSource = false } = {}) {
   })
   const reviewedWakeups = reviewedSource ? (await import("../runtime/wakeup/consumer.ts")).startAgentWakeupConsumer(pool) : undefined
   const publisher = outbox.startApplicationSubmitOutboxPublisher(pool, queue.applyQueue, { pollMs: 250 })
-  queue.applyWorker.on("active", job => say(`APPLY_JOB_ACTIVE ${job?.id ?? "unknown"} attemptsMade=${job?.attemptsMade ?? -1} attemptsStarted=${job?.attemptsStarted ?? -1} stalledCounter=${job?.stalledCounter ?? -1}`))
-  queue.applyWorker.on("stalled", (jobId, previousState) => say(`APPLY_JOB_STALLED ${jobId} previousState=${previousState}`))
-  queue.applyWorker.on("failed", (job, error) => say(`APPLY_JOB_FAILED ${job?.id ?? "unknown"} ${error.message}`))
+  const applyWorkerControl = createApplicationTaskFullLoopApplyWorkerControl({ queueModule: queue, ownerId: userId, reviewedSource, say })
   const turns = bootstrap?.turns.worker
   turns?.on("active", job => say(`TURN_JOB_ACTIVE ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"}`))
   turns?.on("completed", (job, result) => say(`TURN_JOB_COMPLETED ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"} status=${result?.status ?? "unknown"}`))
@@ -223,22 +222,12 @@ async function startWorker({ reviewedSource = false } = {}) {
   subagents?.on("failed", (job, error) => say(`SUBAGENT_JOB_FAILED ${job?.id ?? "unknown"} taskId=${job?.data?.taskId ?? "unknown"} ${error.message}`))
   subagents?.on("error", error => say(`SUBAGENT_WORKER_ERROR ${error.message}`)); subagents?.on("stalled", jobId => say(`SUBAGENT_JOB_STALLED ${jobId}`))
   if (!turns || !subagents) throw new Error("canonical_turn_or_subagent_consumer_missing")
-  void queue.applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")); say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
+  applyWorkerControl.start(); say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
   say("WORKER_READY")
-  process.stdin.setEncoding("utf8"); let buffer = ""
-  await new Promise(resolve => process.stdin.on("data", chunk => {
-    buffer += chunk; const lines = buffer.split("\n")
-    buffer = lines.pop() ?? ""
-    if (lines.some(line => line.trim() === "shutdown")) {
-      say("WORKER_SHUTDOWN_ENTER stdinSignal")
-      process.stdin.destroy()
-      say("WORKER_SHUTDOWN_COMPLETE stdinSignal")
-      resolve()
-    }
-  }))
+  await applyWorkerControl.waitForShutdown(process.stdin)
   for (const [stage, close] of [
     ["reviewedWakeupsClose", () => reviewedWakeups?.close()], ["publisherClose", () => publisher.close()],
-    ["bootstrapClose", () => bootstrap?.close()], ["applyWorkerClose", () => queue.applyWorker.close()],
+    ["bootstrapClose", () => bootstrap?.close()], ["applyWorkerClose", () => applyWorkerControl.close()],
     ["applyQueueClose", () => queue.applyQueue.close()], ["cloakSlotsClose", () => closeAllSlots()],
     ["resultsPoolClose", async () => { const { getPool } = await import("../db/apply-results.ts"); await getPool().end() }],
     ["workerPoolClose", () => pool.end()], ["redisConnectionsClose", () => redis.closeSharedRedisConnections()],

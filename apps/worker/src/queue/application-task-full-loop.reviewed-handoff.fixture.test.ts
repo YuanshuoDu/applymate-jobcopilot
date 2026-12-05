@@ -10,6 +10,15 @@ function response() {
 }
 
 describe("isolated reviewed application site", () => {
+  it("offers the same empty reviewed-letter field on the distinct success form", () => {
+    const site = createReviewedSiteState(), req = request("GET", "/example-reviewed-success/jobs/1"), res = response()
+    expect(site.handle(req, res)).toBe(true)
+    const html = res.end.mock.calls[0]?.[0]
+    expect(html).toContain('action="/example-reviewed-success/jobs/1"')
+    expect(html).toContain('<textarea id="cover_letter" name="cover_letter" required></textarea>')
+    expect(site.stats()).toMatchObject({ reviewedSuccessGetCount: 1, reviewedSuccessSubmitCount: 0 })
+  })
+
   it("preserves the original 409 control", () => {
     const site = createReviewedSiteState(), req = request("POST", "/example-reviewed/jobs/1"), res = response()
     expect(site.handle(req, res)).toBe(true)
