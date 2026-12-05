@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { TASK_GRAPH_FAILED_BRANCH_RECONCILIATION_SCHEMA_VERSION } from "@jobcopilot/agent-protocol/task-graph-failed-branch-reconciliation"
+import { WORKBENCH_TASK_GRAPH_READ_OPTIONS } from "@/lib/task-graph-workbench-snapshot"
 
 const mocks = vi.hoisted(() => ({ eventFindMany: vi.fn() }))
 vi.mock("@/lib/db", () => ({ db: { agentEvent: { findMany: mocks.eventFindMany } } }))
@@ -62,6 +63,18 @@ const graph = { schemaVersion: "agent-harness.v2.task-graph", nodes: [
   { key: "fresh-scout", templateId: "scout", goal: "Find", successCriteria: ["Search"], dependsOn: ["foundation"], depth: 2, taskId: "fresh-scout-task" },
 ] }
 
+const workbenchGraph = { schemaVersion: "agent-harness.v2.task-graph", nodes: [
+  graph.nodes[0]!,
+  { ...graph.nodes[1]!, verificationDisposition: "typed", verification: {
+    schemaVersion: "agent-harness.v2.task-graph-verification.v2", role: "analyst",
+    criteria: [{ id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } }],
+  } },
+  { ...graph.nodes[2]!, verificationDisposition: "typed", verification: {
+    schemaVersion: "agent-harness.v2.task-graph-verification.v2", role: "scout",
+    criteria: [{ id: "candidate-location", check: { kind: "candidate_location_in", locations: ["cork", "dublin"] } }],
+  } },
+] }
+
 describe("failed branch display projection", () => {
   beforeEach(() => { mocks.eventFindMany.mockReset(); mocks.eventFindMany.mockResolvedValue([event()]) })
 
@@ -80,6 +93,32 @@ describe("failed branch display projection", () => {
         type: true, actor: true, correlationId: true, causationId: true, idempotencyKey: true, payload: true },
       take: 2,
     })
+  })
+
+  it("projects the current successor indexes from a Workbench v2 graph with the same scoped receipt", async () => {
+    await expect(readFailedBranchReplacementDisplay({ scope, graph: workbenchGraph, workbench: WORKBENCH_TASK_GRAPH_READ_OPTIONS })).resolves.toEqual({
+      reason: "previous_branch_unverified", successorNodeIndexes: [1, 2],
+    })
+    expect(mocks.eventFindMany).toHaveBeenCalledOnce()
+
+    await expect(readFailedBranchReplacementDisplay({ scope, graph: workbenchGraph })).resolves.toBeNull()
+    expect(mocks.eventFindMany).toHaveBeenCalledOnce()
+  })
+
+  it("rejects malformed Workbench v2 graph content before reading reconciliation events", async () => {
+    const malformed = JSON.parse(JSON.stringify(workbenchGraph)) as { nodes: Array<Record<string, unknown>> }
+    const scout = malformed.nodes[2]!
+    const verification = scout.verification as { criteria: Array<Record<string, unknown>> }
+    const criterion = verification.criteria[0]!
+    criterion.check = { kind: "candidate_location_in", locations: ["Dublin"] }
+
+    await expect(readFailedBranchReplacementDisplay({ scope, graph: malformed, workbench: WORKBENCH_TASK_GRAPH_READ_OPTIONS })).resolves.toBeNull()
+    expect(mocks.eventFindMany).not.toHaveBeenCalled()
+  })
+
+  it("rejects a reconciliation event from another session for a Workbench v2 graph", async () => {
+    mocks.eventFindMany.mockResolvedValueOnce([{ ...event(), sessionId: "foreign-session" }])
+    await expect(readFailedBranchReplacementDisplay({ scope, graph: workbenchGraph, workbench: WORKBENCH_TASK_GRAPH_READ_OPTIONS })).resolves.toBeNull()
   })
 
   it.each([
