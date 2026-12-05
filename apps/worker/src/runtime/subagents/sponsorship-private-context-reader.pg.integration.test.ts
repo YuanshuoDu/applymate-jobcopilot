@@ -12,6 +12,7 @@ import { createWorkerToolRuntime } from "../tools/index.js"
 import { InMemoryToolLifecycleSink } from "../tools/lifecycle.js"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
 import { TurnExecutionEventWriter, executeToolWithItems, publishFinalResponse, type PersistedToolExecutionReceipt } from "../turns/turn-execution-events.js"
+import { runTurnExecutionLoop } from "../turns/turn-execution-loop.js"
 import type { TurnExecutionOptions, TurnExecutionStore } from "../turns/turn-execution-types.js"
 import { checkTaskGraphTerminalVerification } from "../turns/turn-execution-completion-gate.js"
 import { buildCognitiveActionAgenda } from "../turns/cognitive-action-agenda.js"
@@ -554,6 +555,35 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         actorRole: "orchestrator", capabilities: [] })
       await new TurnExecutionEventWriter(options).append(COGNITIVE_AGENDA_EVENT_TYPE, step.id, null, receipt, key)
     }
+
+    // The production loop writes turn.started before checking this generic
+    // abort at the first Step boundary; it must not terminalize or change the lease.
+    const startOnlyController = new AbortController()
+    startOnlyController.abort(new Error("Fixture stops after the production Turn start receipt"))
+    const startOnlyOptions = toolOptions({ identity: rootIdentity(), store: engine, router: runtimeForRoot().router,
+      actorRole: "orchestrator", capabilities: [] })
+    await expect(runTurnExecutionLoop({ ...startOnlyOptions, signal: startOnlyController.signal })).rejects.toThrow("execution_lost")
+    const startRows = await db.query<{ taskId: string; type: string; actor: string; correlationId: string; causationId: string | null;
+      idempotencyKey: string; payload: unknown }>(`SELECT "taskId", "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload"
+      FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "type" = 'turn.started'`,
+    [value.sessionId, value.turnId, root.id])
+    expect(startRows.rows).toHaveLength(1)
+    expect(startRows.rows[0]).toMatchObject({ taskId: root.id, type: "turn.started", actor: "orchestrator",
+      correlationId: value.turnId, causationId: null, idempotencyKey: `turn:${value.turnId}:event:turn-started`,
+      payload: { goal: "Check saved job sponsorship evidence", taskId: root.id, rootTaskId: root.id } })
+    const startOnlyState = await db.query<{ turnStatus: string; turnLeaseOwnerId: string; rootStatus: string; rootLeaseOwner: string;
+      rootAttemptCount: number; steps: number; terminalEvents: number }>(`SELECT turn."status" AS "turnStatus", turn."leaseOwnerId" AS "turnLeaseOwnerId",
+      root."status" AS "rootStatus", root."leaseOwner" AS "rootLeaseOwner", root."attemptCount" AS "rootAttemptCount",
+      (SELECT COUNT(*)::int FROM "agent_steps" AS step WHERE step."sessionId" = turn."sessionId"
+        AND step."turnId" = turn."id" AND step."taskId" = root."id") AS "steps",
+      (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId"
+        AND event."turnId" = turn."id" AND event."taskId" = root."id" AND event."type" IN ('turn.failed', 'turn.interrupted')) AS "terminalEvents"
+      FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId"
+      WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND root."id" = $4`,
+    [value.turnId, value.sessionId, value.userId, root.id])
+    expect(startOnlyState.rows).toEqual([{ turnStatus: "in_progress", turnLeaseOwnerId: currentRootLease.ownerId,
+      rootStatus: "running", rootLeaseOwner: currentRootLease.ownerId, rootAttemptCount: 1, steps: 0, terminalEvents: 0 }])
+
     const graphTaskIds: string[] = []
 
     for (let index = 0; index < value.jobIds.length; index += 1) {
