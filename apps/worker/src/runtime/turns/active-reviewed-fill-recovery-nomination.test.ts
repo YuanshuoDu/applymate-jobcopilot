@@ -35,22 +35,23 @@ describe("bounded Active Fill recovery nomination", () => {
 
   it("reads only pending-dispatch identity hints and keeps the opaque cursor", async () => {
     const fake = pool([{ userId: "user-b", sessionId: "session-b", turnId: "turn-b", dispatchId: "dispatch-b" }])
-    const page = await nominatePendingActiveReviewedFillDispatches(fake.pool, 1, "dispatch-a")
+    const scanStartedAt = new Date("2026-12-05T12:00:00.000Z")
+    const page = await nominatePendingActiveReviewedFillDispatches(fake.pool, 1, "dispatch-a", scanStartedAt)
 
     expect(page).toEqual({
       rows: [{ userId: "user-b", sessionId: "session-b", turnId: "turn-b", dispatchId: "dispatch-b" }],
       nextCursor: "dispatch-b",
     })
     expect(fake.calls[1]).toEqual([
-      expect.stringContaining("public.nominate_active_reviewed_fill_pending_dispatch_candidates($1::text,$2::integer)"),
-      ["dispatch-a", 1],
+      expect.stringContaining("public.nominate_active_reviewed_fill_pending_dispatch_candidates($1::text,$2::timestamptz,$3::integer)"),
+      ["dispatch-a", scanStartedAt, 1],
     ])
     expect(fake.calls[1]?.[0]).not.toMatch(/payload|body|content|FOR UPDATE|UPDATE/i)
   })
 
   it("fails closed without falling back to a direct table scan when nomination is unavailable", async () => {
     const fake = pool([], true)
-    await expect(nominatePendingActiveReviewedFillDispatches(fake.pool, 5, null))
+    await expect(nominatePendingActiveReviewedFillDispatches(fake.pool, 5, null, new Date("2026-12-05T12:00:00.000Z")))
       .resolves.toEqual({ rows: [], nextCursor: null })
     expect(fake.calls.filter(([sql]) => !["BEGIN", "COMMIT", "ROLLBACK"].includes(sql))).toHaveLength(1)
     expect(fake.calls.at(-1)?.[0]).toBe("ROLLBACK")
@@ -58,8 +59,9 @@ describe("bounded Active Fill recovery nomination", () => {
 
   it("rejects invalid limits, dates, and cursors before connecting", async () => {
     const fake = pool([])
-    await expect(nominatePendingActiveReviewedFillDispatches(fake.pool, 51, null)).rejects.toThrow("bounded")
-    await expect(nominatePendingActiveReviewedFillDispatches(fake.pool, 1, " ")).rejects.toThrow("cursor")
+    await expect(nominatePendingActiveReviewedFillDispatches(fake.pool, 51, null, new Date())).rejects.toThrow("bounded")
+    await expect(nominatePendingActiveReviewedFillDispatches(fake.pool, 1, " ", new Date())).rejects.toThrow("cursor")
+    expect(() => nominatePendingActiveReviewedFillDispatches(fake.pool, 1, null, new Date(Number.NaN))).toThrow("scan start")
     expect(() => nominateExpiredActiveReviewedFillTurns(fake.pool, new Date(Number.NaN), 1, null)).toThrow("cutoff")
     expect(fake.pool.connect).not.toHaveBeenCalled()
   })

@@ -21,12 +21,15 @@ export function nominateExpiredActiveReviewedFillTurns(
 }
 
 export function nominatePendingActiveReviewedFillDispatches(
-  pool: LeasePool, limit: number, afterDispatchId: string | null,
+  pool: LeasePool, limit: number, afterDispatchId: string | null, scanStartedAt: Date,
 ): Promise<NominationPage<PendingActiveReviewedFillNomination>> {
+  if (!(scanStartedAt instanceof Date) || !Number.isFinite(scanStartedAt.getTime())) {
+    throw new RangeError("Recovery scan start must be valid")
+  }
   return readPage(pool,
     `SELECT user_id AS "userId",session_id AS "sessionId",turn_id AS "turnId",dispatch_id AS "dispatchId"
-     FROM public.nominate_active_reviewed_fill_pending_dispatch_candidates($1::text,$2::integer)`,
-    [afterDispatchId, limit], limit, "dispatchId", row => {
+     FROM public.nominate_active_reviewed_fill_pending_dispatch_candidates($1::text,$2::timestamptz,$3::integer)`,
+    [afterDispatchId, scanStartedAt, limit], limit, "dispatchId", row => {
       const { userId, sessionId, turnId, dispatchId } = row
       return validId(userId) && validId(sessionId) && validId(turnId) && validId(dispatchId)
         ? { userId, sessionId, turnId, dispatchId } : null

@@ -19,19 +19,29 @@ import {
   type ReclaimedTurn,
 } from "./recovery-scanner-common.js"
 let activeExpiredTurnCursor: string | null = null
+let activeExpiredTurnScanBefore: Date | null = null
 /** Reclaims stale in-progress rows and exact scheduled Gate waits. */
 export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: number, activeReviewedFillDispatchRecovery = false): Promise<ReclaimedTurn[]> {
   if (!Number.isInteger(limit) || limit < 1) throw new RangeError("Recovery limit must be positive")
   if (activeReviewedFillDispatchRecovery) {
-    const page = await nominateExpiredActiveReviewedFillTurns(pool, now, limit, activeExpiredTurnCursor)
+    if (activeExpiredTurnCursor === null || activeExpiredTurnScanBefore === null) activeExpiredTurnScanBefore = now
+    const scanBefore = activeExpiredTurnScanBefore
+    const page = await nominateExpiredActiveReviewedFillTurns(pool, scanBefore, limit, activeExpiredTurnCursor)
     activeExpiredTurnCursor = page.nextCursor
+    if (page.nextCursor === null) activeExpiredTurnScanBefore = null
     const reclaimed: ReclaimedTurn[] = []
+    let candidateFailed = false
     for (const candidate of page.rows) {
-      const row = await reclaimExpiredActiveReviewedFillTurn(pool, {
-        userId: candidate.userId, sessionId: candidate.sessionId, turnId: candidate.turnId,
-      }, now)
-      if (row) reclaimed.push(row)
+      try {
+        const row = await reclaimExpiredActiveReviewedFillTurn(pool, {
+          userId: candidate.userId, sessionId: candidate.sessionId, turnId: candidate.turnId,
+        }, scanBefore)
+        if (row) reclaimed.push(row)
+      } catch {
+        candidateFailed = true
+      }
     }
+    if (candidateFailed) console.error("[turn-recovery] Active Fill reclaim candidate failed")
     const scheduled = await withTransaction(pool, client => reclaimExpiredScheduledGateTurns(client, now, limit - reclaimed.length))
     return [...reclaimed, ...scheduled]
   }

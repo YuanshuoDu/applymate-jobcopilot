@@ -19,6 +19,7 @@ import {
 type OutboxRow = { id: string; aggregateId?: string; topic?: string; idempotencyKey?: string; payload: unknown; attemptCount?: number; publishedAt?: null; lastError?: string | null }
 type DispatchOutcome = "skipped" | "published" | "poisoned"
 let activePendingDispatchCursor: string | null = null
+let activePendingDispatchScanStartedAt: Date | null = null
 
 export async function dispatchPendingTurnOutbox(
   pool: LeasePool,
@@ -165,13 +166,24 @@ export async function dispatchPendingTurnOutbox(
     dispatched += 1
   }
   if (activeReviewedFillDispatchRecovery) {
-    const page = await nominatePendingActiveReviewedFillDispatches(pool, limit, activePendingDispatchCursor)
-    activePendingDispatchCursor = page.nextCursor
-    for (const candidate of page.rows) {
-      const outcome = await dispatchWithActiveReviewedFillFence({ pool, queue, candidate, reserved: true,
-        markGenericAddFailure: async () => undefined })
-      if (outcome === "published") dispatched += 1
+    if (activePendingDispatchCursor === null || activePendingDispatchScanStartedAt === null) {
+      activePendingDispatchScanStartedAt = new Date()
     }
+    const scanStartedAt = activePendingDispatchScanStartedAt
+    const page = await nominatePendingActiveReviewedFillDispatches(pool, limit, activePendingDispatchCursor, scanStartedAt)
+    activePendingDispatchCursor = page.nextCursor
+    if (page.nextCursor === null) activePendingDispatchScanStartedAt = null
+    let candidateFailed = false
+    for (const candidate of page.rows) {
+      try {
+        const outcome = await dispatchWithActiveReviewedFillFence({ pool, queue, candidate, reserved: true,
+          markGenericAddFailure: async () => undefined })
+        if (outcome === "published") dispatched += 1
+      } catch {
+        candidateFailed = true
+      }
+    }
+    if (candidateFailed) console.error("[turn-recovery] Active Fill dispatch candidate failed")
   }
   return dispatched
 }

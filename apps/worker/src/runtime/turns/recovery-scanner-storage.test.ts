@@ -185,6 +185,34 @@ describe("recovery scanner persistence helpers", () => {
     expect(fake.calls.some(([sql]) => sql.startsWith('UPDATE "agent_turns"'))).toBe(false)
   })
 
+  it("revalidates every nominated Turn after one private transaction fails", async () => {
+    const first = { userId: "user-a", sessionId: "session-a", turnId: "turn-a" }
+    const second = { userId: "user-b", sessionId: "session-b", turnId: "turn-b" }
+    const laterScanTime = new Date("2026-10-21T12:00:00.000Z")
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined)
+    activeRecoveryMocks.reclaim.mockReset().mockRejectedValueOnce(new Error("private detail"))
+      .mockResolvedValueOnce({ turnId: second.turnId, sessionId: second.sessionId,
+        previousLeaseVersion: 8, activeReviewedFillCaptured: true })
+    const fake = fakePool(sql => sql.includes("nominate_active_reviewed_fill_expired_turn_candidates")
+      ? { rows: [first, second] } : {})
+
+    try {
+      await expect(reclaimExpiredTurns(fake.pool, laterScanTime, 2, true)).resolves.toEqual([
+        { turnId: second.turnId, sessionId: second.sessionId, previousLeaseVersion: 8, activeReviewedFillCaptured: true },
+      ])
+      const firstCall = activeRecoveryMocks.reclaim.mock.calls[0]
+      const secondCall = activeRecoveryMocks.reclaim.mock.calls[1]
+      expect(firstCall?.[1]).toEqual(first)
+      expect(secondCall?.[1]).toEqual(second)
+      expect(firstCall?.[2]).toBeInstanceOf(Date)
+      expect(secondCall?.[2]).toBe(firstCall?.[2])
+      expect(log).toHaveBeenCalledWith("[turn-recovery] Active Fill reclaim candidate failed")
+      expect(log).not.toHaveBeenCalledWith(expect.stringContaining("private detail"))
+    } finally {
+      log.mockRestore()
+    }
+  })
+
   it("leaves unresolved and legacy automation Turns to their AgentRun retry", async () => {
     const fake = fakePool(sql => sql.includes("WITH stale") ? { rows: [], rowCount: 0 } : {})
 

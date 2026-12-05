@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const activeDelivery = vi.hoisted(() => ({ send: vi.fn() }))
 const activeNomination = vi.hoisted(() => ({ pending: vi.fn() }))
@@ -17,6 +17,7 @@ import { TURN_DISPATCH_LINEAGE_ERROR, turnJobId } from "./recovery-scanner-commo
 
 describe("recovery scanner queue delivery", () => {
   beforeEach(() => activeNomination.pending.mockReset().mockResolvedValue({ rows: [], nextCursor: null }))
+  afterEach(() => vi.restoreAllMocks())
   it("enqueues a validated row under its generation ID before marking it published", async () => {
     const calls: Array<[string, unknown[]?]> = []
     const payload = { turnId: "turn-1", sessionId: "session-1", ownerId: "owner-1" }
@@ -91,8 +92,28 @@ describe("recovery scanner queue delivery", () => {
     expect(activeDelivery.send).toHaveBeenCalledWith(expect.objectContaining({
       candidate: nomination, reserved: true,
     }))
-    expect(activeNomination.pending).toHaveBeenCalledWith(pool, 1, null)
+    expect(activeNomination.pending).toHaveBeenCalledWith(pool, 1, null, expect.any(Date))
     expect(queue.add).not.toHaveBeenCalled()
+  })
+
+  it("continues the bounded page after one private candidate transaction fails", async () => {
+    const first = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", dispatchId: "private-1" }
+    const second = { userId: "user-2", sessionId: "session-2", turnId: "turn-2", dispatchId: "private-2" }
+    const client = { query: vi.fn(async () => ({ rows: [], rowCount: 0 })), release: vi.fn() }
+    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool
+    const queue = { add: vi.fn() }
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined)
+    activeNomination.pending.mockResolvedValue({ rows: [first, second], nextCursor: "private-2" })
+    activeDelivery.send.mockReset().mockRejectedValueOnce(new Error("private detail"))
+      .mockResolvedValueOnce("published")
+
+    await expect(dispatchPendingTurnOutbox(pool, queue, 2, true)).resolves.toBe(1)
+
+    expect(activeDelivery.send).toHaveBeenCalledTimes(2)
+    expect(activeDelivery.send).toHaveBeenNthCalledWith(1, expect.objectContaining({ candidate: first, reserved: true }))
+    expect(activeDelivery.send).toHaveBeenNthCalledWith(2, expect.objectContaining({ candidate: second, reserved: true }))
+    expect(log).toHaveBeenCalledWith("[turn-recovery] Active Fill dispatch candidate failed")
+    expect(log).not.toHaveBeenCalledWith(expect.stringContaining("private detail"))
   })
 
   it("leaves malformed reserved rows unavailable without DLQ or generic fallback", async () => {

@@ -5,7 +5,7 @@ DECLARE
   caller_role CONSTANT text := 'applymate_active_fill_redrive_caller';
   routine_name CONSTANT text := 'public.nominate_active_reviewed_fill_redrive_candidates(text,integer)';
   expired_routine_name CONSTANT text := 'public.nominate_active_reviewed_fill_expired_turn_candidates(text,timestamp with time zone,integer)';
-  pending_routine_name CONSTANT text := 'public.nominate_active_reviewed_fill_pending_dispatch_candidates(text,integer)';
+  pending_routine_name CONSTANT text := 'public.nominate_active_reviewed_fill_pending_dispatch_candidates(text,timestamp with time zone,integer)';
   owner_oid oid;
   caller_oid oid;
   relation_oid oid;
@@ -31,11 +31,11 @@ BEGIN
   CREATE ROLE applymate_active_fill_redrive_caller NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
   GRANT USAGE ON SCHEMA public TO applymate_active_fill_redrive_function_owner;
   GRANT USAGE ON SCHEMA public TO applymate_active_fill_redrive_caller;
-  GRANT SELECT ("id", "topic", "aggregateId", "idempotencyKey", "payload", "publishedAt")
+  GRANT SELECT ("id", "topic", "aggregateId", "idempotencyKey", "payload", "publishedAt", "createdAt")
     ON TABLE public.agent_outbox TO applymate_active_fill_redrive_function_owner;
   GRANT SELECT ("id", "userId", "status")
     ON TABLE public.agent_sessions TO applymate_active_fill_redrive_function_owner;
-  GRANT SELECT ("id", "sessionId", "userId", "source", "executionMode", "status", "leaseOwnerId", "leaseStartedAt", "leaseExpiresAt")
+  GRANT SELECT ("id", "sessionId", "userId", "source", "executionMode", "status", "leaseOwnerId", "leaseStartedAt", "leaseExpiresAt", "createdAt")
     ON TABLE public.agent_turns TO applymate_active_fill_redrive_function_owner;
   CREATE FUNCTION public.nominate_active_reviewed_fill_redrive_candidates(
     p_after_dispatch_id text, p_page_size integer
@@ -108,6 +108,7 @@ BEGIN
         ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
       WHERE session."status" NOT IN ('aborted', 'archived')
         AND turn."status" = 'in_progress'
+        AND turn."createdAt" <= p_before
         AND (turn."leaseExpiresAt" IS NULL OR turn."leaseExpiresAt" <= p_before)
         AND (turn."source" <> 'automation' OR turn."executionMode" = 'canonical_task_graph')
         AND NOT EXISTS (
@@ -127,14 +128,14 @@ BEGIN
   END;
   $nominate_expired$;
   CREATE FUNCTION public.nominate_active_reviewed_fill_pending_dispatch_candidates(
-    p_after_dispatch_id text, p_page_size integer
+    p_after_dispatch_id text, p_scan_started_at timestamptz, p_page_size integer
   ) RETURNS TABLE (user_id text, session_id text, turn_id text, dispatch_id text)
     LANGUAGE plpgsql STABLE SECURITY DEFINER
     SET search_path = pg_catalog, pg_temp
     SET row_security = off
   AS $nominate_pending$
   BEGIN
-    IF p_page_size IS NULL OR p_page_size < 1 OR p_page_size > 50
+    IF p_scan_started_at IS NULL OR p_page_size IS NULL OR p_page_size < 1 OR p_page_size > 50
       OR (p_after_dispatch_id IS NOT NULL AND (
         pg_catalog.char_length(p_after_dispatch_id) NOT BETWEEN 1 AND 512
         OR p_after_dispatch_id <> pg_catalog.btrim(p_after_dispatch_id)
@@ -151,6 +152,7 @@ BEGIN
         AND turn."sessionId" = dispatch."payload"->>'sessionId'
         AND turn."sessionId" = session."id" AND turn."userId" = session."userId"
       WHERE dispatch."topic" = 'agent.turn.dispatch' AND dispatch."publishedAt" IS NULL
+        AND dispatch."createdAt" <= p_scan_started_at
         AND COALESCE(dispatch."payload"->>'ownerId', '') LIKE 'active-reviewed-fill-recovery:%'
         AND dispatch."aggregateId" = session."id"
         AND turn."source" = 'user' AND turn."executionMode" = 'canonical_task_graph'
@@ -181,14 +183,14 @@ BEGIN
   GRANT CREATE ON SCHEMA public TO applymate_active_fill_redrive_function_owner;
   ALTER FUNCTION public.nominate_active_reviewed_fill_redrive_candidates(text, integer) OWNER TO applymate_active_fill_redrive_function_owner;
   ALTER FUNCTION public.nominate_active_reviewed_fill_expired_turn_candidates(text, timestamptz, integer) OWNER TO applymate_active_fill_redrive_function_owner;
-  ALTER FUNCTION public.nominate_active_reviewed_fill_pending_dispatch_candidates(text, integer) OWNER TO applymate_active_fill_redrive_function_owner;
+  ALTER FUNCTION public.nominate_active_reviewed_fill_pending_dispatch_candidates(text, timestamptz, integer) OWNER TO applymate_active_fill_redrive_function_owner;
   REVOKE CREATE ON SCHEMA public FROM applymate_active_fill_redrive_function_owner;
   REVOKE ALL ON FUNCTION public.nominate_active_reviewed_fill_redrive_candidates(text, integer) FROM PUBLIC;
   REVOKE ALL ON FUNCTION public.nominate_active_reviewed_fill_expired_turn_candidates(text, timestamptz, integer) FROM PUBLIC;
-  REVOKE ALL ON FUNCTION public.nominate_active_reviewed_fill_pending_dispatch_candidates(text, integer) FROM PUBLIC;
+  REVOKE ALL ON FUNCTION public.nominate_active_reviewed_fill_pending_dispatch_candidates(text, timestamptz, integer) FROM PUBLIC;
   GRANT EXECUTE ON FUNCTION public.nominate_active_reviewed_fill_redrive_candidates(text, integer) TO applymate_active_fill_redrive_caller;
   GRANT EXECUTE ON FUNCTION public.nominate_active_reviewed_fill_expired_turn_candidates(text, timestamptz, integer) TO applymate_active_fill_redrive_caller;
-  GRANT EXECUTE ON FUNCTION public.nominate_active_reviewed_fill_pending_dispatch_candidates(text, integer) TO applymate_active_fill_redrive_caller;
+  GRANT EXECUTE ON FUNCTION public.nominate_active_reviewed_fill_pending_dispatch_candidates(text, timestamptz, integer) TO applymate_active_fill_redrive_caller;
   SELECT oid INTO STRICT owner_oid FROM pg_catalog.pg_roles WHERE rolname = function_owner
     AND rolcanlogin = false AND rolsuper = false AND rolcreatedb = false AND rolcreaterole = false
     AND rolreplication = false AND rolbypassrls = true AND rolinherit = false;
@@ -233,9 +235,9 @@ BEGIN
     'public.agent_turns'::pg_catalog.regclass::oid
   ] LOOP
     expected_columns := CASE relation_oid
-      WHEN 'public.agent_outbox'::pg_catalog.regclass::oid THEN ARRAY['id','topic','aggregateId','idempotencyKey','payload','publishedAt']
+      WHEN 'public.agent_outbox'::pg_catalog.regclass::oid THEN ARRAY['id','topic','aggregateId','idempotencyKey','payload','publishedAt','createdAt']
       WHEN 'public.agent_sessions'::pg_catalog.regclass::oid THEN ARRAY['id','userId','status']
-      ELSE ARRAY['id','sessionId','userId','source','executionMode','status','leaseOwnerId','leaseStartedAt','leaseExpiresAt']
+      ELSE ARRAY['id','sessionId','userId','source','executionMode','status','leaseOwnerId','leaseStartedAt','leaseExpiresAt','createdAt']
     END;
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_attribute AS attribute
       WHERE attribute.attrelid = relation_oid AND attribute.attnum > 0 AND NOT attribute.attisdropped

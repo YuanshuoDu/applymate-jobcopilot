@@ -10,8 +10,8 @@ const REDRIVE_ROUTINE = "public.nominate_active_reviewed_fill_redrive_candidates
 const REDRIVE_NOMINATION_SQL = `SELECT user_id,session_id,turn_id,dispatch_id FROM ${REDRIVE_ROUTINE}($1::text,$2::integer)`
 const EXPIRED_ROUTINE = "public.nominate_active_reviewed_fill_expired_turn_candidates(text,timestamptz,integer)"
 const EXPIRED_NOMINATION_SQL = `SELECT user_id,session_id,turn_id FROM ${EXPIRED_ROUTINE}($1::text,$2::timestamptz,$3::integer)`
-const PENDING_ROUTINE = "public.nominate_active_reviewed_fill_pending_dispatch_candidates(text,integer)"
-const PENDING_NOMINATION_SQL = `SELECT user_id,session_id,turn_id,dispatch_id FROM ${PENDING_ROUTINE}($1::text,$2::integer)`
+const PENDING_ROUTINE = "public.nominate_active_reviewed_fill_pending_dispatch_candidates(text,timestamptz,integer)"
+const PENDING_NOMINATION_SQL = `SELECT user_id,session_id,turn_id,dispatch_id FROM ${PENDING_ROUTINE}($1::text,$2::timestamptz,$3::integer)`
 const NOMINATION_ROUTINES = [REDRIVE_ROUTINE, EXPIRED_ROUTINE, PENDING_ROUTINE] as const
 const redriveNominationInstaller = readFileSync(new URL(
   "../../../../web/prisma/rls/active-reviewed-fill-redrive-nomination.sql", import.meta.url,
@@ -542,7 +542,15 @@ describeWithPostgres("reviewed Fill private read projection on a restricted disp
     expect(posture.rows).toEqual([{ userId: null, rlsActive: true }])
 
     const expiredOrder = [...expiredCandidates].sort((a, b) => a.turn_id < b.turn_id ? -1 : a.turn_id > b.turn_id ? 1 : 0)
-    const cutoff = new Date()
+    const cutoff = new Date("2099-01-01T00:00:00.000Z")
+    const lateExpiredTurnId = `lease-review-expired-late-${suffix}`
+    const lateExpiredCreatedAt = new Date("2100-01-01T00:00:00.000Z")
+    const lateExpiredOwner = owners[0]!
+    await admin!.query(`INSERT INTO "agent_turns" ("id","sessionId","userId","status","source","executionMode","input",
+        "modelProfileSnapshot","toolPolicySnapshot","budgetSnapshot","leaseOwnerId","leaseStartedAt","leaseExpiresAt","updatedAt","createdAt")
+      VALUES ($1,$2,$3,'in_progress','user','canonical_task_graph','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,
+        'expired-owner',TIMESTAMPTZ '2000-01-01',TIMESTAMPTZ '2000-01-01',$4,$4)`,
+    [lateExpiredTurnId, lateExpiredOwner.sessionId, lateExpiredOwner.userId, lateExpiredCreatedAt])
     const expiredFirst = await withClient(worker!, client => client.query<ExpiredNominationRow>(EXPIRED_NOMINATION_SQL, [null, cutoff, 1]))
     expect(expiredFirst.rows).toEqual([expiredOrder[0]])
     expect(Object.keys(expiredFirst.rows[0]!).sort()).toEqual(["session_id", "turn_id", "user_id"])
@@ -551,16 +559,43 @@ describeWithPostgres("reviewed Fill private read projection on a restricted disp
     expect(expiredSecond.rows).toEqual([expiredOrder[1]])
     await expect(withClient(worker!, client => client.query(EXPIRED_NOMINATION_SQL, [expiredSecond.rows[0]!.turn_id, cutoff, 1])))
       .resolves.toMatchObject({ rows: [] })
+    const nextExpiredCycle = await withClient(worker!, client => client.query<ExpiredNominationRow>(EXPIRED_NOMINATION_SQL,
+      [null, new Date("2101-01-01T00:00:00.000Z"), 50]))
+    expect(nextExpiredCycle.rows).toEqual(expect.arrayContaining([expect.objectContaining({ turn_id: lateExpiredTurnId })]))
+
+    const scanStartedAt = new Date("2099-01-01T00:00:00.000Z")
+    const lateTurnId = `lease-review-pending-late-turn-${suffix}`
+    const lateDispatchId = `lease-review-pending-late-dispatch-${suffix}`
+    const lateOwner = `active-reviewed-fill-recovery:late-${suffix}`
+    const lateCreatedAt = new Date("2100-01-01T00:00:00.000Z")
+    const lateOwnerRow = owners[0]!
+    const lateKey = `turn-dispatch:${lateTurnId}`
+    await admin!.query(`INSERT INTO "agent_turns" ("id","sessionId","userId","status","source","executionMode","input",
+        "modelProfileSnapshot","toolPolicySnapshot","budgetSnapshot","updatedAt","createdAt")
+      VALUES ($1,$2,$3,'queued','user','canonical_task_graph','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,$4,$4)`,
+    [lateTurnId, lateOwnerRow.sessionId, lateOwnerRow.userId, lateCreatedAt])
+    await admin!.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload","attemptCount","createdAt")
+      VALUES ($1,'agent.turn.dispatch',$2,$3,$4::jsonb,0,$5)`,
+    [lateDispatchId, lateOwnerRow.sessionId, lateKey,
+      JSON.stringify({ turnId: lateTurnId, sessionId: lateOwnerRow.sessionId, ownerId: lateOwner }), lateCreatedAt])
+    await admin!.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")
+      VALUES ($1,'agent.reviewed-fill.active-dispatch-link.v1',$2,$3,$4::jsonb)`,
+    [`lease-review-pending-late-link-${suffix}`, lateOwnerRow.sessionId, `active-reviewed-fill-dispatch-link:${lateDispatchId}`,
+      JSON.stringify({ dispatchId: lateDispatchId, dispatchKey: lateKey, dispatchOwnerId: lateOwner })])
 
     const pendingOrder = [...pendingCandidates].sort((a, b) => a.dispatch_id < b.dispatch_id ? -1 : a.dispatch_id > b.dispatch_id ? 1 : 0)
-    const pendingFirst = await withClient(worker!, client => client.query<NominationRow>(PENDING_NOMINATION_SQL, [null, 1]))
+    const pendingFirst = await withClient(worker!, client => client.query<NominationRow>(PENDING_NOMINATION_SQL, [null, scanStartedAt, 1]))
     expect(pendingFirst.rows).toEqual([pendingOrder[0]])
     expect(Object.keys(pendingFirst.rows[0]!).sort()).toEqual(["dispatch_id", "session_id", "turn_id", "user_id"])
     const pendingSecond = await withClient(worker!, client => client.query<NominationRow>(PENDING_NOMINATION_SQL,
-      [pendingFirst.rows[0]!.dispatch_id, 1]))
+      [pendingFirst.rows[0]!.dispatch_id, scanStartedAt, 1]))
     expect(pendingSecond.rows).toEqual([pendingOrder[1]])
-    await expect(withClient(worker!, client => client.query(PENDING_NOMINATION_SQL, [pendingSecond.rows[0]!.dispatch_id, 1])))
+    await expect(withClient(worker!, client => client.query(PENDING_NOMINATION_SQL,
+      [pendingSecond.rows[0]!.dispatch_id, scanStartedAt, 1])))
       .resolves.toMatchObject({ rows: [] })
+    const nextCycle = await withClient(worker!, client => client.query<NominationRow>(PENDING_NOMINATION_SQL,
+      [null, new Date("2101-01-01T00:00:00.000Z"), 50]))
+    expect(nextCycle.rows).toEqual(expect.arrayContaining([expect.objectContaining({ dispatch_id: lateDispatchId })]))
     const nominatedExpiredIds = [...expiredFirst.rows, ...expiredSecond.rows].map(row => row.turn_id)
     const excludedExpiredIds = owners.flatMap(owner => [
       `lease-review-expired-wrong-mode-${owner.sessionId}`, `lease-review-expired-reserved-${owner.sessionId}`,
@@ -572,8 +607,9 @@ describeWithPostgres("reviewed Fill private read projection on a restricted disp
     for (const [sql, args] of [
       [EXPIRED_NOMINATION_SQL, [null, cutoff, 0]], [EXPIRED_NOMINATION_SQL, [null, cutoff, 51]],
       [EXPIRED_NOMINATION_SQL, [" ", cutoff, 1]], [EXPIRED_NOMINATION_SQL, ["x".repeat(513), cutoff, 1]],
-      [PENDING_NOMINATION_SQL, [null, 0]], [PENDING_NOMINATION_SQL, [null, 51]],
-      [PENDING_NOMINATION_SQL, [" ", 1]], [PENDING_NOMINATION_SQL, ["x".repeat(513), 1]],
+      [PENDING_NOMINATION_SQL, [null, null, 1]], [PENDING_NOMINATION_SQL, [null, scanStartedAt, 0]],
+      [PENDING_NOMINATION_SQL, [null, scanStartedAt, 51]],
+      [PENDING_NOMINATION_SQL, [" ", scanStartedAt, 1]], [PENDING_NOMINATION_SQL, ["x".repeat(513), scanStartedAt, 1]],
     ] as const) {
       await expect(withClient(worker!, client => client.query(sql, [...args]))).rejects.toMatchObject({ code: "22023" })
     }
@@ -582,9 +618,11 @@ describeWithPostgres("reviewed Fill private read projection on a restricted disp
 
     await expect(withClient(missingGrant!, client => client.query(EXPIRED_NOMINATION_SQL, [null, cutoff, 1])))
       .rejects.toMatchObject({ code: "42501" })
-    await expect(withClient(missingGrant!, client => client.query(PENDING_NOMINATION_SQL, [null, 1])))
+    await expect(withClient(missingGrant!, client => client.query(PENDING_NOMINATION_SQL, [null, scanStartedAt, 1])))
       .rejects.toMatchObject({ code: "42501" })
     await expect(withClient(worker!, client => client.query(`SELECT "payload" FROM "agent_outbox" LIMIT 1`)))
+      .rejects.toMatchObject({ code: "42501" })
+    await expect(withClient(worker!, client => client.query(`SELECT "createdAt" FROM "agent_outbox" LIMIT 1`)))
       .rejects.toMatchObject({ code: "42501" })
 
     const definitions = await admin!.query<{ name: string; owner: string; securityDefiner: boolean; config: string[] }>(`SELECT
