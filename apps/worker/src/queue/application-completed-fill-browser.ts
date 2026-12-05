@@ -172,7 +172,7 @@ export async function runCompletedFillBrowserStrategy(
   }
   let toolResult: ApplicationSubmitOutput | undefined
   try {
-    const tool = createPgApplicationSubmitTool({ pool: getPool(), identity: submissionIdentity, completedFillBinding: options.completedFillBinding,
+    const tool = createPgApplicationSubmitTool({ pool: context.completedFillPool ?? getPool(), identity: submissionIdentity, completedFillBinding: options.completedFillBinding,
       submit: async () => { throw new Error("completed_fill_ordinary_provider_forbidden") }, submitReviewed: reviewed })
     const linked = linkAbortSignals([AbortSignal.timeout(APPLY_TIMEOUT_MS), state.stopController.signal])
     try { toolResult = await tool.execute({ scope: { userId: payload.userId }, sessionId: options.scope.sessionId, turnId: options.scope.turnId,

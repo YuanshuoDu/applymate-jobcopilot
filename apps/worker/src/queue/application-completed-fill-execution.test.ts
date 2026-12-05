@@ -40,7 +40,7 @@ let dispose: ReturnType<typeof vi.fn>
 
 function readyPreparation(cleanup: () => Promise<boolean> = async () => true): Extract<CompletedFillPreparation, { state: "ready" }> {
   dispose = vi.fn(cleanup)
-  return Object.freeze({ state: "ready", context, scope, binding, dispose }) as unknown as Extract<CompletedFillPreparation, { state: "ready" }>
+  return Object.freeze({ state: "ready", context, scope, binding, dispose, pool: mocks.pool }) as unknown as Extract<CompletedFillPreparation, { state: "ready" }>
 }
 
 function issueBrowserResult(state: "stopped" | "uncertain" | "acknowledged_and_received"): object {
@@ -134,7 +134,7 @@ describe("fixture-owned completed Fill execution", () => {
   it("settles only the exact post-claim preparation failure as uncertain", async () => {
     create()
     const failedDispose = vi.fn(async () => true)
-    const preparation = Object.freeze({ state: "post_claim_unavailable", scope, binding, dispose: failedDispose })
+    const preparation = Object.freeze({ state: "post_claim_unavailable", scope, binding, dispose: failedDispose, pool: mocks.pool })
     mocks.preparationProofs.set(preparation, { scope, binding })
     nextPreparation = preparation as unknown as CompletedFillPreparation
     await expect(runReady()).resolves.toBeUndefined()
@@ -148,7 +148,7 @@ describe("fixture-owned completed Fill execution", () => {
     const cleanup = vi.fn(async () => true)
     nextPreparation = (state === "ready"
       ? Object.freeze({ state, scope: Object.freeze({ ...scope, executionId: "foreign" }), binding, dispose: cleanup, context })
-      : Object.freeze({ state, scope: Object.freeze({ ...scope, executionId: "foreign" }), binding, dispose: cleanup })) as unknown as CompletedFillPreparation
+      : Object.freeze({ state, scope: Object.freeze({ ...scope, executionId: "foreign" }), binding, dispose: cleanup, pool: mocks.pool })) as unknown as CompletedFillPreparation
     await expect(runReady()).rejects.toThrow("completed_fill_execution_unavailable")
     expect(cleanup).toHaveBeenCalledOnce()
     expect(mocks.browser).not.toHaveBeenCalled()

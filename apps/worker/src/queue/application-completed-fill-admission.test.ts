@@ -137,7 +137,7 @@ describe("private completed Fill admission", () => {
     expect(mocks.inspect).toHaveBeenCalledExactlyOnceWith(mocks.pool, mocks.client, scope)
     expect(mocks.client.query).toHaveBeenNthCalledWith(3, expect.stringContaining('FOR UPDATE OF outbox'), [
       identity.jobId, identity.userId, target.submitPayload.applyUrl, identity.sessionId, target.workerTaskId, JSON.stringify(target),
-      expect.stringMatching(/^application-submit-outbox-[a-f0-9]{64}$/), expect.stringMatching(/^application-submit:[a-f0-9]{64}$/),
+      expect.stringMatching(/^application-submit-outbox-[a-f0-9]{64}$/), expect.stringMatching(/^application-submit:[a-f0-9]{64}$/), "application.submit.dispatch",
     ])
     expect(mocks.client.query).toHaveBeenNthCalledWith(4, "COMMIT")
     expect(mocks.client.release.mock.invocationCallOrder[0]).toBeLessThan(onReady.mock.invocationCallOrder[0]!)

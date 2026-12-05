@@ -1,6 +1,5 @@
 import { unlink } from "node:fs/promises"
 import type { Pool, PoolClient } from "pg"
-import { getPool } from "../db/apply-results.js"
 import { loadTaskContext } from "../db/load-task-context.js"
 import { inspectApprovedReviewedSubmissionStart } from "../db/reviewed-application-submit-pre-arm.js"
 import { readCompletedFillSubmitReservationScope, type CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
@@ -15,8 +14,8 @@ import { isAllowedAtsDestination } from "./apply-browser-session.js"
 type Authority = Readonly<{ scope: Readonly<ApplicationSubmissionStartScope>; binding: CompletedFillSubmitReservationBinding }>
 type Dispose = () => Promise<boolean>
 export type CompletedFillPreparation = Readonly<{ state: "pre_claim_unavailable" }>
-  | (Readonly<{ state: "post_claim_unavailable"; dispose: Dispose }> & Authority)
-  | (Readonly<{ state: "ready"; context: ApplyJobRunContext; dispose: Dispose }> & Authority)
+  | (Readonly<{ state: "post_claim_unavailable"; dispose: Dispose; pool: Pool }> & Authority)
+  | (Readonly<{ state: "ready"; context: ApplyJobRunContext; dispose: Dispose; pool: Pool }> & Authority)
 const PRE_CLAIM_UNAVAILABLE = Object.freeze({ state: "pre_claim_unavailable" } as const)
 type PreparationFailureProof = Readonly<{ binding: CompletedFillSubmitReservationBinding; scope: Readonly<ApplicationSubmissionStartScope> }>
 const preparationFailures = new WeakMap<object, PreparationFailureProof>()
@@ -54,7 +53,7 @@ function samePreparationScope(expected: Readonly<ApplicationSubmissionStartScope
 export async function prepareCompletedFillRun(handoff: CompletedFillClaimHandoff): Promise<CompletedFillPreparation> {
   const claim = consumeCompletedFillClaimHandoff(handoff)
   if (!claim) return PRE_CLAIM_UNAVAILABLE
-  const { job, isQueuePaused, target, scope, binding } = claim
+  const { job, isQueuePaused, target, scope, binding, pool } = claim
   const authority = Object.freeze({ scope, binding })
   let context: ApplyJobRunContext | undefined
   let ownedResumePath: string | undefined
@@ -67,7 +66,7 @@ export async function prepareCompletedFillRun(handoff: CompletedFillClaimHandoff
     }
   })()
   const unavailable = () => {
-    const result = Object.freeze({ state: "post_claim_unavailable", dispose, ...authority } as const)
+    const result = Object.freeze({ state: "post_claim_unavailable", dispose, pool, ...authority } as const)
     const bound = readCompletedFillSubmitReservationScope(binding, scope)
     if (bound && Object.isFrozen(bound) && samePreparationScope(bound, scope)) preparationFailures.set(result, Object.freeze({ binding, scope: bound }))
     return result
@@ -88,9 +87,9 @@ export async function prepareCompletedFillRun(handoff: CompletedFillClaimHandoff
   try {
     if (!current()) return unavailable()
     context = createApplyJobRunContext(job, isQueuePaused, scope.executionId)
+    context.completedFillPool = pool
     if (!claim.attachStop(() => context!.state.stopController.abort()) || !context.validSubmitPayload || !current()
       || await isQueuePaused() || !current()) return unavailable()
-    const pool = getPool()
     context.taskContext = await loadTaskContext(pool, scope.userId, scope.jobId, target.submitPayload.applyUrl, scope.applicationTaskId, scope)
     ownedResumePath = context.taskContext.resumeTempPath
     if (!current() || context.taskContext.applyUrl !== target.submitPayload.applyUrl
@@ -103,7 +102,7 @@ export async function prepareCompletedFillRun(handoff: CompletedFillClaimHandoff
     context.state.submissionClaimed = true
     context.state.approvedTurnScope = scope
     context.state.flow = "greenhouse"
-    return Object.freeze({ state: "ready", context, dispose, ...authority })
+    return Object.freeze({ state: "ready", context, dispose, pool, ...authority })
   } catch {
     await dispose()
     return unavailable()

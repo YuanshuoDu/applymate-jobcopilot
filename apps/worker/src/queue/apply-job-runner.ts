@@ -1,5 +1,6 @@
 import type { ApplyTaskPayload } from "@jobcopilot/shared";
 import type { Job } from "bullmq";
+import type { Pool } from "pg";
 import { getPool } from "../db/apply-results.js";
 import * as legacyFillOutcomes from "./legacy-apply-outcomes.js";
 import { loadTaskContext, type TaskContext } from "../db/load-task-context.js";
@@ -85,6 +86,8 @@ export type ApplyJobRunContext = {
   startedAt: number;
   taskContext: TaskContext | null;
   lifecycle: ApplyJobLifecycle | null;
+  /** Private execution resource only; ordinary queue callers leave this unset. */
+  completedFillPool?: Pool;
   isQueuePaused(): Promise<boolean>;
   state: ApplyJobRunState;
 };

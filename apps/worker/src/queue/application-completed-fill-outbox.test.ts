@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { describe, expect, it, vi } from "vitest"
-import { completedFillDispatchKeys, stageCompletedFillDispatchWithClient } from "./application-completed-fill-outbox.js"
+import { completedFillDispatchKeys, completedFillQueueClaimIdentities, stageCompletedFillDispatchWithClient } from "./application-completed-fill-outbox.js"
 
 const workerTaskId = `apply-submit-${createHash("sha256").update(JSON.stringify(["application", "fill", "approval"])).digest("hex")}`
 const scope = { userId: "user", sessionId: "session", fillTurnId: "fill", sourceTurnId: "source", applicationTaskId: "application",
@@ -28,6 +28,29 @@ describe("completed Fill typed dispatch identity", () => {
       expect(changed?.queueJobId).toBe(original.queueJobId)
     }
   })
+
+  it("binds a fixed generation to only a hash of the current Bull lock token", () => {
+    const submissionScope = { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId,
+      fillTurnId: scope.fillTurnId, applicationTaskId: scope.applicationTaskId, jobId: scope.jobId,
+      approvalId: scope.approvalId, constraintHash: scope.constraintHash, workerTaskId, executionId: "execution" }
+    const result = completedFillQueueClaimIdentities(submissionScope, scope.sourceTurnId, scope.artifactHash, "bull-lock-token")
+    const changed = completedFillQueueClaimIdentities(submissionScope, scope.sourceTurnId, scope.artifactHash, "another-lock-token")
+    expect(result?.ledger.generation).toBe(1)
+    expect(result?.dispatch.queueJobId).toBe(workerTaskId)
+    expect(result?.ledger.queueLeaseHash).toMatch(/^[a-f0-9]{64}$/)
+    expect(result?.ledger.queueLeaseHash).not.toBe(changed?.ledger.queueLeaseHash)
+    expect(JSON.stringify(result)).not.toContain("bull-lock-token")
+    expect(result?.dispatch.scope).not.toHaveProperty("executionId")
+  })
+
+  it.each([undefined, "", "0", " bull-token", "bull-token\n", "x".repeat(257)])(
+    "rejects an absent or malformed queue lock token %#", token => {
+      const submissionScope = { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId,
+        fillTurnId: scope.fillTurnId, applicationTaskId: scope.applicationTaskId, jobId: scope.jobId,
+        approvalId: scope.approvalId, constraintHash: scope.constraintHash, workerTaskId, executionId: "execution" }
+      expect(completedFillQueueClaimIdentities(submissionScope, scope.sourceTurnId, scope.artifactHash, token)).toBeNull()
+    },
+  )
 
   it.each([0, -1, 1.1, 2_147_483_648])("rejects invalid generation %s", generation => {
     expect(completedFillDispatchKeys(scope, generation)).toBeNull()

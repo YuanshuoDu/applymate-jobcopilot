@@ -1,12 +1,18 @@
 import { createHash } from "node:crypto"
 import type { PoolClient } from "pg"
 import type { ApplicationSubmitIdentity } from "./application-submit-fence.js"
+import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
+import type { CompletedFillDispatchIdentity, CompletedFillLedgerIdentity } from "../db/application-completed-fill-execution-ledger.js"
 
 const VERSION = "agent-harness.completed-fill-dispatch.v1"
 export const COMPLETED_FILL_DISPATCH_QUEUE_NAME = "apply-completed-fill-v1"
 type DispatchScope = ApplicationSubmitIdentity & Readonly<{ workerTaskId: string; sourceTurnId: string; artifactHash: string }>
 export type CompletedFillDispatchKeys = Readonly<{ ledgerId: string; outboxId: string; dispatchKey: string; queueJobId: string;
   sourceOutboxId: string; sourceIdempotencyKey: string }>
+export type CompletedFillQueueClaimIdentities = Readonly<{
+  ledger: CompletedFillLedgerIdentity
+  dispatch: CompletedFillDispatchIdentity
+}>
 
 function validId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 256 && value === value.trim()
@@ -31,6 +37,24 @@ export function completedFillDispatchKeys(scope: DispatchScope, generation: numb
       dispatchKey: `completed-fill:v1:${key}`, queueJobId: originalJobId,
       sourceOutboxId: `application-submit-outbox-${sourceDigest}`, sourceIdempotencyKey: `application-submit:${sourceDigest}` })
   } catch { return null }
+}
+
+/** Hashes the live BullMQ lock token; the token itself never enters the database. */
+export function completedFillQueueClaimIdentities(
+  scope: Readonly<ApplicationSubmissionStartScope>, sourceTurnId: string, artifactHash: string, token: unknown,
+): CompletedFillQueueClaimIdentities | null {
+  if (!validId(token) || token === "0") return null
+  const keys = completedFillDispatchKeys({ ...scope, sourceTurnId, artifactHash }, 1)
+  if (!keys) return null
+  const queueLeaseHash = createHash("sha256").update(`completed-fill-queue-lease:v1\0${token}`, "utf8").digest("hex")
+  const dispatchScope = Object.freeze({ userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId,
+    fillTurnId: scope.fillTurnId, applicationTaskId: scope.applicationTaskId, jobId: scope.jobId,
+    approvalId: scope.approvalId, constraintHash: scope.constraintHash, workerTaskId: scope.workerTaskId })
+  return Object.freeze({
+    ledger: Object.freeze({ scope, ledgerId: keys.ledgerId, sourceTurnId, artifactHash, generation: 1,
+      dispatchKey: keys.dispatchKey, queueLeaseHash }),
+    dispatch: Object.freeze({ scope: dispatchScope, ...keys, sourceTurnId, artifactHash, generation: 1 }),
+  })
 }
 
 /** Caller holds the exact source/attempt fences and verified the current reviewed materials. */

@@ -152,7 +152,7 @@ export function createApplicationSubmissionRouteHandler(
         }
         if (state.queueCatchStarted || state.stopController.signal.aborted || state.turnStopped || state.submissionFenceUnavailable) { await route.abort("aborted").catch(() => undefined); return; }
         state.submissionExecutionStartAttempted = true;
-        const fence = await acquireApplicationSubmissionStartFence(getPool(), state.approvedTurnScope!);
+        const fence = await acquireApplicationSubmissionStartFence(context.completedFillPool ?? getPool(), state.approvedTurnScope!);
         if (fence.state === "uncertain") {
           state.pendingSubmissionFence = fence;
           state.submissionRequestStarted = true;
@@ -163,7 +163,7 @@ export function createApplicationSubmissionRouteHandler(
           });
           try {
             if (await finishApplicationTask(
-              getPool(), applicationTaskId, "waiting_for_user", "submission_uncertain",
+              context.completedFillPool ?? getPool(), applicationTaskId, "waiting_for_user", "submission_uncertain",
               UNCONFIRMED_SUBMISSION_MESSAGE, "submit", context.submissionIdentity!,
             ) === "superseded") state.submissionSuperseded = true;
             state.applicationTaskFinalized = true;

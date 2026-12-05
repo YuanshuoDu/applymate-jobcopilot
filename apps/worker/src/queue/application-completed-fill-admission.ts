@@ -4,7 +4,7 @@ import { DelayedError, UnrecoverableError, type Job } from "bullmq"
 import type { Pool, PoolClient } from "pg"
 import { getPool } from "../db/apply-results.js"
 import { isUserActive, type ApplicationSubmissionStartScope } from "../db/application-task-state.js"
-import type { CompletedFillDispatchTarget } from "../db/completed-fill-dispatch-intent.js"
+import { completedFillDispatchTopic, COMPLETED_FILL_DISPATCH_TOPIC, type CompletedFillDispatchTarget } from "../db/completed-fill-dispatch-intent.js"
 import { inspectQueuedReviewedSubmissionReadiness } from "../db/reviewed-application-submit-pre-arm.js"
 import { readCompletedFillSubmitReservationScope, type CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
 import { checkRateLimit } from "../rate-limit.js"
@@ -17,7 +17,7 @@ export type CompletedFillAdmission = Readonly<{ [admissionBrand]: true }>
 const handoffBrand: unique symbol = Symbol("completedFillClaimHandoff")
 export type CompletedFillClaimHandoff = Readonly<{ [handoffBrand]: true }>
 type ClaimHandoff = { job: Job<ApplyTaskPayload>; isQueuePaused: () => Promise<boolean>; target: CompletedFillDispatchTarget;
-  scope: Readonly<ApplicationSubmissionStartScope>; binding: CompletedFillSubmitReservationBinding; current: () => boolean;
+  scope: Readonly<ApplicationSubmissionStartScope>; binding: CompletedFillSubmitReservationBinding; pool: Pool; current: () => boolean;
   attachStop: (stop: () => void) => boolean; stop?: () => void; active: boolean; consumed: boolean }
 const handoffs = new WeakMap<CompletedFillClaimHandoff, ClaimHandoff>()
 const activeLeases = new WeakMap<Job<ApplyTaskPayload>, Readonly<{ scope: Readonly<ApplicationSubmissionStartScope>; renew: () => Promise<boolean> }>>()
@@ -48,12 +48,13 @@ export function consumeCompletedFillClaimHandoff(handoff: CompletedFillClaimHand
   const record = handoffs.get(handoff)
   if (!record || !record.active || record.consumed) return null
   record.consumed = true
-  const { job, isQueuePaused, target, scope, binding, current, attachStop } = record
-  return Object.freeze({ job, isQueuePaused, target, scope, binding, current, attachStop })
+  const { job, isQueuePaused, target, scope, binding, pool, current, attachStop } = record
+  return Object.freeze({ job, isQueuePaused, target, scope, binding, pool, current, attachStop })
 }
 type ReadyHandler = (scope: Readonly<ApplicationSubmissionStartScope>, binding: CompletedFillSubmitReservationBinding, handoff: CompletedFillClaimHandoff) => Promise<void>
 type AdmissionBinding = {
   readonly target: CompletedFillDispatchTarget
+  readonly pool?: Pool
   readonly onReady: ReadyHandler
   handedOff: boolean
   revoked: boolean
@@ -64,13 +65,16 @@ const bindings = new WeakMap<CompletedFillAdmission, AdmissionBinding>()
 /** The dedicated fixture binds one persisted submit intent and a handler that owns later phases. */
 export function createCompletedFillAdmission(input: Readonly<{
   target: CompletedFillDispatchTarget
+  pool?: Pool
   onReady: ReadyHandler
 }>): CompletedFillAdmission {
-  const { target, onReady } = input
+  const { target, pool, onReady } = input
+  const topic = completedFillDispatchTopic(target)
+  if (!topic || (topic === COMPLETED_FILL_DISPATCH_TOPIC && !pool)) throw unavailable()
   const admission: CompletedFillAdmission = Object.freeze({ [admissionBrand]: true })
   bindings.set(admission, {
     target: Object.freeze({ ...target, submitPayload: Object.freeze({ ...target?.submitPayload }) }),
-    onReady,
+    pool, onReady,
     handedOff: false, revoked: false,
   })
   return admission
@@ -98,12 +102,13 @@ export function createCompletedFillJobProcessor(admission: CompletedFillAdmissio
 
     let readiness: "ready" | "not_ready"
     try {
-      const pool = getPool()
+      const pool = binding.pool ?? getPool()
       if (await isQueuePaused() || !await isUserActive(pool, scope.userId)
         || !(await evaluateUnattendedApplyControl(pool, target.submitPayload.applyUrl, scope.userId)).allowed) {
         throw unavailable()
       }
-      const observed = await observeBoundReadiness(pool, scope, target)
+      const privateDispatch = completedFillDispatchTopic(target) === COMPLETED_FILL_DISPATCH_TOPIC
+      const observed = await observeBoundReadiness(pool, scope, target, privateDispatch)
       if (observed !== "ready" && observed !== "not_ready") throw unavailable()
       readiness = observed
     } catch {
@@ -129,7 +134,10 @@ export function createCompletedFillJobProcessor(admission: CompletedFillAdmissio
     }
     let reservationBinding: CompletedFillSubmitReservationBinding
     try {
-      reservationBinding = await claimCompletedFillSubmission(getPool(), scope, target, renewLease)
+      const privateDispatch = completedFillDispatchTopic(target) === COMPLETED_FILL_DISPATCH_TOPIC
+      reservationBinding = privateDispatch
+        ? await claimCompletedFillSubmission(binding.pool ?? getPool(), scope, target, renewLease, token)
+        : await claimCompletedFillSubmission(binding.pool ?? getPool(), scope, target, renewLease)
     } catch (error: unknown) {
       const confirmed = consumeConfirmedCompletedFillClaimFailure(error)
       const bound = confirmed && readCompletedFillSubmitReservationScope(confirmed.binding, scope)
@@ -142,7 +150,7 @@ export function createCompletedFillJobProcessor(admission: CompletedFillAdmissio
       throw claimedFailure(scope, reservationBinding, "completed_fill_admission_unavailable")
     }
     const handoff: CompletedFillClaimHandoff = Object.freeze({ [handoffBrand]: true })
-    const record: ClaimHandoff = { job, isQueuePaused, target, scope, binding: reservationBinding, active: true, consumed: false,
+    const record: ClaimHandoff = { job, isQueuePaused, target, scope, binding: reservationBinding, pool: binding.pool ?? getPool(), active: true, consumed: false,
       current: () => record.active && !binding.revoked && !signal?.aborted && job.id === target.workerTaskId && matchesSubmitJobPayload(job.data, target),
       attachStop: stop => { if (!record.current() || record.stop) return false; record.stop = stop; return true } }
     binding.activeHandoff = record
@@ -176,7 +184,7 @@ function buildScope(target: CompletedFillDispatchTarget, job: Job<ApplyTaskPaylo
 }
 
 async function observeBoundReadiness(
-  pool: Pool, scope: Readonly<ApplicationSubmissionStartScope>, target: CompletedFillDispatchTarget,
+  pool: Pool, scope: Readonly<ApplicationSubmissionStartScope>, target: CompletedFillDispatchTarget, privateDispatch: boolean,
 ): Promise<"ready" | "not_ready" | "unavailable"> {
   const client = await pool.connect()
   let open = false, beginSent = false, commitSent = false, discard = false
@@ -185,7 +193,9 @@ async function observeBoundReadiness(
     if ((await client.query("BEGIN")).command !== "BEGIN") throw unavailable()
     open = true
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
-    const observation = await inspectQueuedReviewedSubmissionReadiness(pool, client as PoolClient, scope)
+    const observation = privateDispatch
+      ? await inspectQueuedReviewedSubmissionReadiness(pool, client as PoolClient, scope, { privateDispatch: true })
+      : await inspectQueuedReviewedSubmissionReadiness(pool, client as PoolClient, scope)
     if (observation.kind !== "ready" && observation.kind !== "not_ready") throw unavailable()
     // The readiness reader checks intent identity and material. Bind the full delivery and destination under its locks.
     if (!await matchesCompletedFillDelivery(client, scope, target)) throw unavailable()

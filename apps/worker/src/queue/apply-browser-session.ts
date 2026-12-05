@@ -23,7 +23,7 @@ export async function runCompletedFillBrowserSession(context: ApplyJobRunContext
   const staged = validateCompletedFillBrowserOptions(context, options);
   if (!staged || !isAllowedAtsDestination(context.payload.applyUrl, "greenhouse", context.payload.applyUrl)) return UNVERIFIED_COMPLETED_FILL_BROWSER;
   try {
-    if (await context.isQueuePaused() || !(await evaluateUnattendedApplyControl(getPool(), context.taskContext!.applyUrl, staged.scope.userId)).allowed
+    if (await context.isQueuePaused() || !(await evaluateUnattendedApplyControl(context.completedFillPool ?? getPool(), context.taskContext!.applyUrl, staged.scope.userId)).allowed
       || !isCurrentCompletedFillBrowser(context, staged)) return UNVERIFIED_COMPLETED_FILL_BROWSER;
     return await runBrowserSession(context, staged) ?? UNVERIFIED_COMPLETED_FILL_BROWSER;
   } catch { return UNVERIFIED_COMPLETED_FILL_BROWSER; }
@@ -43,12 +43,12 @@ async function runBrowserSession(context: ApplyJobRunContext, staged?: Completed
       return;
     }
     if (!await applicationTaskStillActive(
-      getPool(),
+      context.completedFillPool ?? getPool(),
       applicationTaskId, userId, jobId, operation === "submit" ? "submit" : "fill", context.submissionIdentity ?? undefined,
     )) {
       if (staged) return UNVERIFIED_COMPLETED_FILL_BROWSER;
       if (state.approvedTurnScope && await isApplicationSubmissionStopped(
-        getPool(), state.approvedTurnScope,
+        context.completedFillPool ?? getPool(), state.approvedTurnScope,
       )) {
         await context.lifecycle!.interruptStoppedTurn();
         if (state.submissionClaimed) throw new Error("Agent turn was stopped before the application submission request started.");
@@ -88,19 +88,19 @@ async function runBrowserSession(context: ApplyJobRunContext, staged?: Completed
       if (!await challengeAllowsAction()) return false;
       if (await context.isQueuePaused()) return false;
       if (!await applicationTaskStillActive(
-        getPool(), applicationTaskId, userId, jobId, "submit", context.submissionIdentity ?? undefined,
+        context.completedFillPool ?? getPool(), applicationTaskId, userId, jobId, "submit", context.submissionIdentity ?? undefined,
       )) {
         if (staged) { state.submissionTaskInactive = true; return false; }
         if (state.approvedTurnScope) {
           try {
-            if (await isApplicationSubmissionStopped(getPool(), state.approvedTurnScope)) await context.lifecycle!.interruptStoppedTurn();
+            if (await isApplicationSubmissionStopped(context.completedFillPool ?? getPool(), state.approvedTurnScope)) await context.lifecycle!.interruptStoppedTurn();
             else state.submissionTaskInactive = true;
           } catch { state.submissionFenceUnavailable = true; }
         }
         return false;
       }
       if (!isAllowedAtsDestination(page.url(), state.flow, taskContext.applyUrl)
-        || !(await evaluateUnattendedApplyControl(getPool(), taskContext.applyUrl, userId)).allowed) return false;
+        || !(await evaluateUnattendedApplyControl(context.completedFillPool ?? getPool(), taskContext.applyUrl, userId)).allowed) return false;
       if (state.queueCatchStarted || state.stopController.signal.aborted || state.turnStopped || state.submissionFenceUnavailable || !current()) return false;
       if (!state.approvedTurnScope) return !staged;
       if (state.armedSubmissionIntent || state.submissionCandidateSeen || state.submissionRequestStarted) return false;

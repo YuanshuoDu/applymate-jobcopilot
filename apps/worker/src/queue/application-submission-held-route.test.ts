@@ -137,7 +137,7 @@ describe("private held reviewed request", () => {
     const f = fixture(); const started = deferred<void>()
     const ack = deferred<{ status: "started"; attemptToken: string }>()
     f.start.mockImplementation(() => { started.resolve(); return ack.promise })
-    f.close.mockResolvedValue("uncertain")
+    f.close.mockImplementation(async () => { await ack.promise; return "closed" })
     const work = f.run(); await started.promise; f.state.stopController.abort()
     await vi.waitFor(() => expect(f.close).toHaveBeenCalled())
     expect(f.hold.query).not.toHaveBeenCalledWith("ROLLBACK"); expect(f.outcome()).toBeNull()

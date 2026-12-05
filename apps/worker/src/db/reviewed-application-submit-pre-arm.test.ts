@@ -68,6 +68,13 @@ async function fixture(options: Options = {}) {
     idempotencyKey: `application-submit:${digest}`, payload: options.outbox === "mismatched"
       ? { ...outboxPayload, workerTaskId: "rotated-worker" } : outboxPayload,
   }
+  const privateSourceRow = {
+    id: `application-submit-outbox-${digest}`, topic: "application.completed-fill.dispatch.v1", aggregateId: ids.sessionId,
+    idempotencyKey: `application-submit:${digest}`, userId: ids.userId, sessionId: ids.sessionId,
+    fillTurnId: ids.fillTurnId, applicationTaskId: ids.applicationTaskId, jobId: ids.jobId, receiptId: ids.approvalId,
+    constraintHash: ids.constraintHash, workerTaskId: scope.workerTaskId,
+    publishedAt: new Date("2026-01-01T00:00:00Z"), attemptCount: 1,
+  }
   const query = vi.fn(async (sql: string, args: unknown[] = []) => {
     const result = (rows: unknown[]) => ({ rows, rowCount: rows.length })
     if (sql.includes("pg_current_xact_id")) return result([{ transaction_id: "77" }])
@@ -96,6 +103,10 @@ async function fixture(options: Options = {}) {
     if (sql.includes('AS "uniqueIntent"')) {
       expect(args.slice(0, 3)).toEqual([ids.applicationTaskId, ids.approvalId, scope.workerTaskId])
       return result([{ uniqueIntent: options.event !== "missing", exactIntent: options.event !== "mismatched" }])
+    }
+    if (sql.includes("completed_fill_execution_private_source_lock_v1")) {
+      if (options.outbox === "missing" || options.currentJobUrl === "https://example.test/other") return result([])
+      return result([options.outbox === "mismatched" ? { ...privateSourceRow, workerTaskId: "rotated-worker" } : privateSourceRow])
     }
     if (sql.includes('FROM "agent_outbox"')) return result(options.outbox === "missing" ? [] : [outboxRow])
     if (sql.includes("ANY($1::text[])")) return result(options.stopStage ? [{ id: (args[0] as string[])[0] }] : [])
@@ -130,20 +141,35 @@ describe("private reviewed submit queued readiness", () => {
     expect(test.query.mock.calls.some(([sql]) => /^\s*(INSERT|UPDATE|DELETE)\b/i.test(sql))).toBe(false)
   })
 
-  it("admits a private dispatch only when its closed target equals the locked current Job URL", async () => {
+  it("admits a private dispatch only through the bounded locked source identity", async () => {
     const test = await fixture({ privateOutbox: true, sessionStatus: "waiting_for_user", turnStatus: "completed", normalCompletion: true })
-    await expect(inspectQueuedReviewedSubmissionReadiness(test.pool, test.client, test.currentScope)).resolves.toEqual({ kind: "ready" })
+    await expect(inspectQueuedReviewedSubmissionReadiness(test.pool, test.client, test.currentScope, { privateDispatch: true }))
+      .resolves.toEqual({ kind: "ready" })
     const calls = test.query.mock.calls.map(([sql]) => sql)
-    const jobLock = calls.findIndex(sql => sql.includes('FROM "Job"') && sql.includes("FOR UPDATE"))
-    const targetRead = calls.indexOf('SELECT "url" FROM "Job" WHERE "id" = $1 AND "userId" = $2')
-    expect(jobLock).toBeGreaterThanOrEqual(0)
-    expect(targetRead).toBeGreaterThan(jobLock)
-    expect(test.query.mock.calls[targetRead]?.[1]).toEqual([ids.jobId, ids.userId])
+    const sourceLock = calls.findIndex(sql => sql.includes("completed_fill_execution_private_source_lock_v1"))
+    expect(sourceLock).toBeGreaterThanOrEqual(0)
+    expect(calls.some(sql => sql.includes('FROM "agent_outbox"'))).toBe(false)
+    expect(calls[sourceLock]).not.toMatch(/FROM\s+"agent_outbox"/i)
   })
 
-  it("rejects a private dispatch whose target changed from the current Job URL", async () => {
+  it("rejects a private source whose current Job URL no longer matches its payload", async () => {
     const test = await fixture({ privateOutbox: true, currentJobUrl: "https://example.test/other",
       sessionStatus: "waiting_for_user", turnStatus: "completed", normalCompletion: true })
+    await expect(inspectQueuedReviewedSubmissionReadiness(test.pool, test.client, test.currentScope, { privateDispatch: true }))
+      .resolves.toEqual({ kind: "unavailable" })
+  })
+
+  it.each([{ outbox: "missing" }, { outbox: "mismatched" }] satisfies Options[])(
+    "fails closed when the private source reader cannot prove the exact row %#", async options => {
+      const test = await fixture({ ...options, privateOutbox: true, sessionStatus: "waiting_for_user", turnStatus: "completed" })
+      await expect(inspectQueuedReviewedSubmissionReadiness(test.pool, test.client, test.currentScope, { privateDispatch: true }))
+        .resolves.toEqual({ kind: "unavailable" })
+      expect(test.query.mock.calls.some(([sql]) => sql.includes('FROM "agent_outbox"'))).toBe(false)
+    },
+  )
+
+  it("does not let the ordinary lane reinterpret a private source as legacy dispatch", async () => {
+    const test = await fixture({ privateOutbox: true, sessionStatus: "waiting_for_user", turnStatus: "completed" })
     await expect(inspectQueuedReviewedSubmissionReadiness(test.pool, test.client, test.currentScope)).resolves.toEqual({ kind: "unavailable" })
   })
 

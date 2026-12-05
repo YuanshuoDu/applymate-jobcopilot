@@ -181,6 +181,7 @@ describe("private completed Fill outbox publisher", () => {
     const f = fixture()
     const result = await publishCompletedFillDispatchBatch({ enabled: true, pool: f.pool, queue: f.queue })
     expect(mocks.readiness).toHaveBeenCalledOnce()
+    expect(mocks.readiness).toHaveBeenCalledWith(f.pool, f.client, expect.any(Object), { privateDispatch: true })
     expect(mocks.selection).toHaveBeenCalledOnce()
     expect(mocks.dispatchState).toHaveBeenCalledOnce()
     expect(f.queueAdd).toHaveBeenCalledOnce()

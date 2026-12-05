@@ -11,7 +11,7 @@ import { withExactAttemptFence } from "../queue/application-submit-fence.js"
 import { createPgApprovalStore } from "../runtime/approval/pg-store.js"
 import { hasNormallyCompletedApplicationSubmissionTurnWithClient, hasExpectedApplicationSubmissionStartMarkerWithClient } from "./reviewed-application-submit-turn-state.js"
 import type { ApplicationSubmissionStartScope } from "./application-task-state.js"
-import { COMPLETED_FILL_DISPATCH_TOPIC, matchesCompletedFillPrivateOutbox } from "./completed-fill-dispatch-intent.js"
+import { lockCompletedFillPrivateSource } from "./completed-fill-dispatch-intent.js"
 import {
   readCompletedFillSubmitReservationScope, readReviewedApplicationSubmitMaterial, readReviewedApplicationSubmitSelection,
   type CompletedFillSubmitReservationBinding, type ReviewedApplicationSubmitMaterial,
@@ -20,6 +20,7 @@ import { acquireSourceMaterialFence } from "./source-material-fence.js"
 
 export type ApprovedReviewedSubmissionObservation = Readonly<{ kind: "approved_reviewed_unreserved" }>
 export type QueuedReviewedSubmissionReadiness = Readonly<{ kind: "ready" | "not_ready" | "unavailable" }>
+export type ReviewedSubmissionReadOptions = Readonly<{ privateDispatch?: true }>
 type UnreservedReviewedAuthority = Readonly<{ approval: AgentApproval; material: ReviewedApplicationSubmitMaterial }>
 const APPROVED_REVIEWED_UNRESERVED: ApprovedReviewedSubmissionObservation = Object.freeze({ kind: "approved_reviewed_unreserved" })
 const READY: QueuedReviewedSubmissionReadiness = Object.freeze({ kind: "ready" })
@@ -28,7 +29,7 @@ const UNAVAILABLE: QueuedReviewedSubmissionReadiness = Object.freeze({ kind: "un
 
 /** Private same-client queue observation. It establishes no permission to claim or send. */
 export async function inspectQueuedReviewedSubmissionReadiness(
-  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope,
+  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, options?: ReviewedSubmissionReadOptions,
 ): Promise<QueuedReviewedSubmissionReadiness> {
   try {
     if (!exactFillScope(scope)) return UNAVAILABLE
@@ -40,7 +41,7 @@ export async function inspectQueuedReviewedSubmissionReadiness(
       if (!sameSelection(hint, selection) || selection.kind !== "selected") return UNAVAILABLE
       const queued = await readQueuedOwnerState(client, scope)
       if (!queued || await hasSubmissionAttempt(client, scope)
-        || !isFresh(await readUnreservedReviewedAuthority(pool, client, scope, selection.sourceTurnId, "queued"))) return UNAVAILABLE
+        || !isFresh(await readUnreservedReviewedAuthority(pool, client, scope, selection.sourceTurnId, "queued", options?.privateDispatch === true))) return UNAVAILABLE
       if (queued.turnStatus === "completed") {
         return await hasNormallyCompletedApplicationSubmissionTurnWithClient(client, scope) ? READY : UNAVAILABLE
       }
@@ -63,6 +64,7 @@ export async function inspectQueuedReviewedSubmissionReadiness(
 /** Post-claim observation. The private completed-Fill lane still requires a fresh proof at reservation. */
 export async function inspectApprovedReviewedSubmissionStart(
   pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, completedFillBinding?: CompletedFillSubmitReservationBinding,
+  options?: ReviewedSubmissionReadOptions,
 ): Promise<ApprovedReviewedSubmissionObservation | null> {
   if (!exactFillScope(scope)) return null
   const completedFillScope = completedFillBinding === undefined ? undefined : readCompletedFillSubmitReservationScope(completedFillBinding, scope)
@@ -76,7 +78,7 @@ export async function inspectApprovedReviewedSubmissionStart(
     if (!sameSelection(hint, selection) || selection.kind !== "selected") return null
     if (completedFillScope) {
       if (await hasSubmissionAttempt(client, completedFillScope)) return null
-      const authority = await readCompletedFillReservationAuthorityWithClient(pool, client, completedFillScope, selection.sourceTurnId)
+      const authority = await readCompletedFillReservationAuthorityWithClient(pool, client, completedFillScope, selection.sourceTurnId, options)
       return isFresh(authority) ? APPROVED_REVIEWED_UNRESERVED : null
     }
     const session = await client.query<{ status: string }>(
@@ -105,11 +107,11 @@ export async function inspectApprovedReviewedSubmissionStart(
 
 /** Caller holds the source and exact attempt fences and has checked for an existing reservation. */
 export async function readCompletedFillReservationAuthorityWithClient(
-  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, sourceTurnId: string,
+  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, sourceTurnId: string, options?: ReviewedSubmissionReadOptions,
 ): Promise<UnreservedReviewedAuthority | null> {
   if (!await hasNormallyCompletedApplicationSubmissionTurnWithClient(client, scope)
     || !await hasReviewedOwnerState(client, scope, "submitting")) return null
-  return readUnreservedReviewedAuthority(pool, client, scope, sourceTurnId, "completed")
+  return readUnreservedReviewedAuthority(pool, client, scope, sourceTurnId, "completed", options?.privateDispatch === true)
 }
 
 async function hasSubmissionAttempt(client: PoolClient, scope: ApplicationSubmissionStartScope): Promise<boolean> {
@@ -122,13 +124,14 @@ function isFresh(authority: UnreservedReviewedAuthority | null): boolean {
 }
 
 async function readUnreservedReviewedAuthority(
-  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, sourceTurnId: string, phase: "queued" | "active" | "completed",
+  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, sourceTurnId: string,
+  phase: "queued" | "active" | "completed", privateDispatch = false,
 ): Promise<UnreservedReviewedAuthority | null> {
   const approval = await createPgApprovalStore(pool, { userId: scope.userId }).inspectSubmissionInTransaction(client, scope.approvalId, scope)
   if (!approval || approval.status !== "approved" || approval.consumedAt !== null || approval.type !== "submit_application"
     || approval.scope.toolCallId !== `application-submit:${scope.applicationTaskId}`
     || !await hasExactQueuedSubmissionIntent(client, approval.payload, scope)) return null
-  if (phase !== "active" && !await hasExactQueuedSubmissionOutbox(client, scope)) return null
+  if (phase !== "active" && !await hasExactQueuedSubmissionOutbox(client, scope, privateDispatch)) return null
   const expiry = Date.parse(approval.scope.expiresAt), decided = Date.parse(approval.decidedAt ?? "")
   if (!Number.isFinite(expiry) || !Number.isFinite(decided) || decided >= expiry
     || (phase !== "completed" && expiry <= Date.now()) || !await hasExpectedApplicationSubmissionStartMarkerWithClient(client, scope, "marker")) return null
@@ -166,11 +169,12 @@ async function hasExactQueuedSubmissionIntent(client: PoolClient, payload: unkno
   return result.rows.length === 1 && result.rows[0]?.uniqueIntent === true && result.rows[0]?.exactIntent === true
 }
 
-async function hasExactQueuedSubmissionOutbox(client: PoolClient, scope: ApplicationSubmissionStartScope): Promise<boolean> {
+async function hasExactQueuedSubmissionOutbox(client: PoolClient, scope: ApplicationSubmissionStartScope, privateDispatch: boolean): Promise<boolean> {
   const digest = createHash("sha256").update(JSON.stringify([scope.applicationTaskId, scope.fillTurnId, scope.approvalId])).digest("hex")
   const ids = { id: `application-submit-outbox-${digest}`, key: `application-submit:${digest}`,
     workerTaskId: `apply-submit-${digest}` }
   if (scope.workerTaskId !== ids.workerTaskId) return false
+  if (privateDispatch) return lockCompletedFillPrivateSource(client, scope)
   const rows = await client.query<{ id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: unknown }>(
     `SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload" FROM "agent_outbox"
      WHERE "id" = $1 OR "idempotencyKey" = $2 OR "payload"->>'workerTaskId' = $3 LIMIT 2`, [ids.id, ids.key, ids.workerTaskId],
@@ -183,10 +187,6 @@ async function hasExactQueuedSubmissionOutbox(client: PoolClient, scope: Applica
   const allowed = [required, [...required, "coverLetterPath"].sort(), [...required, "dryRun"].sort(),
     [...required, "coverLetterPath", "dryRun"].sort()].map(keys => keys.join(","))
   if (rows.rows.length !== 1 || event?.id !== ids.id || event.aggregateId !== scope.sessionId || event.idempotencyKey !== ids.key) return false
-  if (event.topic === COMPLETED_FILL_DISPATCH_TOPIC) {
-    const jobs = await client.query<{ url: unknown }>('SELECT "url" FROM "Job" WHERE "id" = $1 AND "userId" = $2', [scope.jobId, scope.userId])
-    return jobs.rows.length === 1 && matchesCompletedFillPrivateOutbox(event, { ...identity, workerTaskId: scope.workerTaskId }, jobs.rows[0]?.url)
-  }
   return event.topic === "application.submit.dispatch" && !!outer && Object.keys(outer).sort().join(",") ===
       "applicationTaskId,constraintHash,fillTurnId,jobId,receiptId,sessionId,submitPayload,userId,workerTaskId"
     && outer.applicationTaskId === scope.applicationTaskId && outer.userId === scope.userId && outer.jobId === scope.jobId

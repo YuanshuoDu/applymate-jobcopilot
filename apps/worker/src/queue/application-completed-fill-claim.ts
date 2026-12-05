@@ -3,12 +3,13 @@ import { matchesApplyTaskSubmitPayload } from "@jobcopilot/shared"
 import type { Pool, PoolClient } from "pg"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
 import { completedFillDispatchTopic, COMPLETED_FILL_DISPATCH_TOPIC, LEGACY_SUBMIT_DISPATCH_TOPIC,
-  matchesCompletedFillPrivateSubmitPayload, type CompletedFillDispatchTarget } from "../db/completed-fill-dispatch-intent.js"
+  lockCompletedFillPrivateSource, matchesCompletedFillPrivateSubmitPayload, type CompletedFillDispatchTarget } from "../db/completed-fill-dispatch-intent.js"
 import { createCompletedFillSubmitReservationBinding, readReviewedApplicationSubmitSelection, type CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
-import { claimCompletedFillExecutionWithClient, type CompletedFillLedgerIdentity } from "../db/application-completed-fill-execution-ledger.js"
+import { claimCompletedFillExecutionWithClient, readCompletedFillDispatchStateWithClient } from "../db/application-completed-fill-execution-ledger.js"
 import { inspectApprovedReviewedSubmissionStart, inspectQueuedReviewedSubmissionReadiness } from "../db/reviewed-application-submit-pre-arm.js"
 import { claimUnattendedSubmissionWithClient, withExactSubmissionClientWrite } from "../db/submission-guard.js"
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
+import { completedFillQueueClaimIdentities } from "./application-completed-fill-outbox.js"
 
 const committedTargets = new WeakMap<CompletedFillSubmitReservationBinding, SubmitOutboxIntent>()
 const confirmedFailures = new WeakMap<Error, Readonly<{ scope: Readonly<ApplicationSubmissionStartScope>; binding: CompletedFillSubmitReservationBinding }>>()
@@ -38,6 +39,11 @@ export async function matchesCompletedFillDelivery(client: PoolClient, scope: Re
     || (topic === COMPLETED_FILL_DISPATCH_TOPIC && !matchesCompletedFillPrivateSubmitPayload(target.submitPayload, target, target.submitPayload.applyUrl))) return false
   const digest = createHash("sha256").update(JSON.stringify([scope.applicationTaskId, scope.fillTurnId, scope.approvalId])).digest("hex")
   if (scope.workerTaskId !== `apply-submit-${digest}`) return false
+  if (topic === COMPLETED_FILL_DISPATCH_TOPIC) {
+    if (!await lockCompletedFillPrivateSource(client, scope)) return false
+    const job = await client.query<{ url: unknown }>('SELECT "url" FROM "Job" WHERE "id" = $1 AND "userId" = $2 FOR SHARE', [scope.jobId, scope.userId])
+    return job.rows.length === 1 && matchesCompletedFillPrivateSubmitPayload(target.submitPayload, target, job.rows[0]?.url)
+  }
   const delivery = await client.query<{ exact: boolean }>(`SELECT job."url" = $3 AND outbox."payload" = $6::jsonb AS "exact"
     FROM "Job" AS job JOIN "agent_outbox" AS outbox ON outbox."id" = $7 AND outbox."idempotencyKey" = $8
       AND outbox."topic" = $9 AND outbox."aggregateId" = $4
@@ -52,20 +58,15 @@ export async function matchesCompletedFillDelivery(client: PoolClient, scope: Re
 /** The binding is returned only after the canonical claim and its proof commit together. */
 export async function claimCompletedFillSubmission(
   pool: Pool, scope: Readonly<ApplicationSubmissionStartScope>, target: CompletedFillDispatchTarget, isCurrent: () => boolean | Promise<boolean>,
-  ledger?: CompletedFillLedgerIdentity,
+  queueToken?: string,
 ): Promise<CompletedFillSubmitReservationBinding> {
   scope = Object.freeze({ ...scope })
   target = Object.freeze({ ...target, submitPayload: Object.freeze({ ...target.submitPayload }) })
-  if (completedFillDispatchTopic(target) === COMPLETED_FILL_DISPATCH_TOPIC && !ledger) {
+  const topic = completedFillDispatchTopic(target)
+  const privateDispatch = topic === COMPLETED_FILL_DISPATCH_TOPIC
+  if (!topic || !matchesClaimScope(scope, target, privateDispatch)) throw new Error("completed_fill_claim_unavailable")
+  if (privateDispatch && (typeof queueToken !== "string" || !queueToken.trim() || queueToken === "0" || queueToken !== queueToken.trim())) {
     throw new Error("completed_fill_claim_unavailable")
-  }
-  if (ledger) {
-    try {
-      const keys: readonly (keyof ApplicationSubmissionStartScope)[] = ["userId", "sessionId", "turnId", "fillTurnId", "applicationTaskId",
-        "jobId", "approvalId", "constraintHash", "workerTaskId", "executionId"]
-      if (!ledger.scope || keys.some(key => ledger!.scope[key] !== scope[key])) throw new Error("completed_fill_claim_unavailable")
-      ledger = Object.freeze({ ...ledger, scope })
-    } catch { throw new Error("completed_fill_claim_unavailable") }
   }
   const client = await pool.connect()
   let open = false, beginSent = false, commitSent = false, discard = false
@@ -77,7 +78,11 @@ export async function claimCompletedFillSubmission(
     open = true
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
     await requireCurrent()
-    if ((await inspectQueuedReviewedSubmissionReadiness(pool, client, scope)).kind !== "ready"
+    const privateReadOptions = privateDispatch ? { privateDispatch: true as const } : undefined
+    const queuedRead = privateReadOptions
+      ? await inspectQueuedReviewedSubmissionReadiness(pool, client, scope, privateReadOptions)
+      : await inspectQueuedReviewedSubmissionReadiness(pool, client, scope)
+    if (queuedRead.kind !== "ready"
       || !await matchesCompletedFillDelivery(client, scope, target)) throw new Error("completed_fill_claim_unavailable")
     await requireCurrent()
     const binding = createCompletedFillSubmitReservationBinding(scope)
@@ -85,19 +90,27 @@ export async function claimCompletedFillSubmission(
       claimUnattendedSubmissionWithClient(client, scope, scope.workerTaskId))
     if (claim.kind !== "current" || claim.value !== "claimed") throw new Error("completed_fill_claim_unavailable")
     await requireCurrent()
-    if ((await inspectApprovedReviewedSubmissionStart(pool, client, scope, binding))?.kind !== "approved_reviewed_unreserved") {
+    const postClaimRead = privateReadOptions
+      ? await inspectApprovedReviewedSubmissionStart(pool, client, scope, binding, privateReadOptions)
+      : await inspectApprovedReviewedSubmissionStart(pool, client, scope, binding)
+    if (postClaimRead?.kind !== "approved_reviewed_unreserved") {
       throw new Error("completed_fill_claim_unavailable")
     }
     await requireCurrent()
-    if (ledger) {
+    if (privateDispatch) {
       const source = await readReviewedApplicationSubmitSelection(client, scope)
-      if (source.kind !== "selected" || source.sourceTurnId !== ledger.sourceTurnId) throw new Error("completed_fill_claim_unavailable")
+      if (source.kind !== "selected") throw new Error("completed_fill_claim_unavailable")
       const approval = await client.query<{ resourceHash: string }>(`SELECT "resourceHash" FROM "agent_approvals"
         WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "turnId"=$4 AND "taskId"=$5 AND "jobId"=$6
-          AND "type"='submit_application' AND "status"='approved' AND "scopeHash"=$7 AND "resourceHash"=$8 FOR UPDATE`,
-      [scope.approvalId, scope.userId, scope.sessionId, scope.fillTurnId, scope.applicationTaskId, scope.jobId, scope.constraintHash, ledger.artifactHash])
-      if (approval.rows.length !== 1 || approval.rows[0]?.resourceHash !== ledger.artifactHash
-        || !await claimCompletedFillExecutionWithClient(client, ledger)) throw new Error("completed_fill_claim_unavailable")
+          AND "type"='submit_application' AND "status"='approved' AND "scopeHash"=$7 FOR UPDATE`,
+      [scope.approvalId, scope.userId, scope.sessionId, scope.fillTurnId, scope.applicationTaskId, scope.jobId, scope.constraintHash])
+      const artifactHash = approval.rows[0]?.resourceHash
+      const identities = typeof artifactHash === "string"
+        ? completedFillQueueClaimIdentities(scope, source.sourceTurnId, artifactHash, queueToken) : null
+      if (approval.rows.length !== 1 || !identities) throw new Error("completed_fill_claim_unavailable")
+      const state = await readCompletedFillDispatchStateWithClient(client, identities.dispatch)
+      if (!state || state.executionState !== "queued" || state.dispatchState !== "published" || !state.sourcePublished
+        || !await claimCompletedFillExecutionWithClient(client, identities.ledger)) throw new Error("completed_fill_claim_unavailable")
       await requireCurrent()
     }
     commitSent = true
@@ -129,4 +142,12 @@ export async function claimCompletedFillSubmission(
       throw error
     }
   }
+}
+
+function matchesClaimScope(scope: Readonly<ApplicationSubmissionStartScope>, target: CompletedFillDispatchTarget, privateDispatch: boolean): boolean {
+  return scope.userId === target.userId && scope.sessionId === target.sessionId && scope.fillTurnId === target.fillTurnId
+    && scope.turnId === target.fillTurnId && scope.applicationTaskId === target.applicationTaskId && scope.jobId === target.jobId
+    && scope.approvalId === target.receiptId && scope.constraintHash === target.constraintHash && scope.workerTaskId === target.workerTaskId
+    && matchesApplyTaskSubmitPayload(target.submitPayload, target)
+    && (!privateDispatch || matchesCompletedFillPrivateSubmitPayload(target.submitPayload, target, target.submitPayload.applyUrl))
 }

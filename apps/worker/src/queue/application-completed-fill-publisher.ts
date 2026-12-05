@@ -72,7 +72,7 @@ async function publishOne(pool: Pool, queue: PublisherQueue, scanned: SourceCand
       jobId: sourceIdentity.jobId, approvalId: sourceIdentity.receiptId, constraintHash: sourceIdentity.constraintHash,
       workerTaskId: sourceIdentity.workerTaskId, executionId: randomUUID(),
     })
-    if ((await inspectQueuedReviewedSubmissionReadiness(pool, client, scope)).kind !== "ready") return false
+    if ((await inspectQueuedReviewedSubmissionReadiness(pool, client, scope, { privateDispatch: true })).kind !== "ready") return false
     const selection = await readReviewedApplicationSubmitSelection(client, scope)
     if (selection.kind !== "selected") return false
     const job = await client.query<{ url: unknown }>('SELECT "url" FROM "Job" WHERE "id" = $1 AND "userId" = $2 FOR SHARE', [scope.jobId, scope.userId])

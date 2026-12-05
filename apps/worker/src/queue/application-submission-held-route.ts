@@ -115,7 +115,7 @@ export async function runHeldSubmissionRoute(
     if (!transport || !isCurrent(scope)) return "unavailable"
 
     if (!await renewCompletedFillJobLease(context.job, scope) || !isCurrent(scope)) return "unavailable"
-    const gate = createApplicationSubmissionStartGate(getPool(), scope)
+    const gate = createApplicationSubmissionStartGate(context.completedFillPool ?? getPool(), scope)
     state.submissionExecutionStartAttempted = true
     const arm = await gate.arm()
     if (arm === "stopped") return "stopped"

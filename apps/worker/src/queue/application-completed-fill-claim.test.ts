@@ -5,12 +5,14 @@ import type { ApplicationSubmissionStartScope } from "../db/application-task-sta
 import { COMPLETED_FILL_DISPATCH_TOPIC, type CompletedFillDispatchTarget } from "../db/completed-fill-dispatch-intent.js"
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 
-const mocks = vi.hoisted(() => ({ queued: vi.fn(), post: vi.fn(), claim: vi.fn(), fence: vi.fn(), bind: vi.fn(), ledger: vi.fn(), selection: vi.fn() }))
+const mocks = vi.hoisted(() => ({ queued: vi.fn(), post: vi.fn(), claim: vi.fn(), fence: vi.fn(), bind: vi.fn(), ledger: vi.fn(),
+  dispatchState: vi.fn(), selection: vi.fn() }))
 vi.mock("../db/reviewed-application-submit-pre-arm.js", () => ({
   inspectQueuedReviewedSubmissionReadiness: mocks.queued, inspectApprovedReviewedSubmissionStart: mocks.post,
 }))
 vi.mock("../db/reviewed-application-submit-material.js", () => ({ createCompletedFillSubmitReservationBinding: mocks.bind, readReviewedApplicationSubmitSelection: mocks.selection }))
-vi.mock("../db/application-completed-fill-execution-ledger.js", () => ({ claimCompletedFillExecutionWithClient: mocks.ledger }))
+vi.mock("../db/application-completed-fill-execution-ledger.js", () => ({ claimCompletedFillExecutionWithClient: mocks.ledger,
+  readCompletedFillDispatchStateWithClient: mocks.dispatchState }))
 vi.mock("../db/submission-guard.js", () => ({
   claimUnattendedSubmissionWithClient: mocks.claim, withExactSubmissionClientWrite: mocks.fence,
 }))
@@ -30,8 +32,17 @@ const target: SubmitOutboxIntent = {
 }
 let binding: Readonly<Record<string, never>>
 function fixture() {
-  const query = vi.fn(async (sql: string, _values?: unknown[]): Promise<{ command: string; rows: Record<string, unknown>[]; rowCount?: number }> =>
-    ({ command: sql, rows: sql.includes('outbox."payload"') ? [{ exact: true }] : [] }))
+  const digest = scope.workerTaskId.slice("apply-submit-".length)
+  const privateSource = { id: `application-submit-outbox-${digest}`, topic: COMPLETED_FILL_DISPATCH_TOPIC,
+    aggregateId: scope.sessionId, idempotencyKey: `application-submit:${digest}`, userId: scope.userId,
+    sessionId: scope.sessionId, fillTurnId: scope.fillTurnId, applicationTaskId: scope.applicationTaskId,
+    jobId: scope.jobId, receiptId: scope.approvalId, constraintHash: scope.constraintHash,
+    workerTaskId: scope.workerTaskId, publishedAt: new Date("2026-01-01T00:00:00Z"), attemptCount: 1 }
+  const query = vi.fn(async (sql: string, _values?: unknown[]): Promise<{ command: string; rows: Record<string, unknown>[]; rowCount?: number }> => {
+    if (sql.includes("completed_fill_execution_private_source_lock_v1")) return { command: "SELECT", rows: [privateSource], rowCount: 1 }
+    if (sql.startsWith('SELECT "url" FROM "Job"')) return { command: "SELECT", rows: [{ url: target.submitPayload.applyUrl }], rowCount: 1 }
+    return { command: sql, rows: sql.includes('outbox."payload"') ? [{ exact: true }] : [], rowCount: sql.includes('outbox."payload"') ? 1 : 0 }
+  })
   const release = vi.fn()
   const client = { query, release } as unknown as PoolClient
   const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as Pool
@@ -44,21 +55,31 @@ beforeEach(() => {
   mocks.post.mockResolvedValue({ kind: "approved_reviewed_unreserved" })
   mocks.claim.mockResolvedValue("claimed")
   mocks.bind.mockReturnValue(binding)
-  mocks.ledger.mockResolvedValue(true); mocks.selection.mockResolvedValue({ kind: "selected", sourceTurnId: "source" })
+  mocks.ledger.mockResolvedValue(true)
+  mocks.dispatchState.mockImplementation(async (_client, identity) => identity?.sourceTurnId === "source"
+    ? { executionState: "queued", dispatchState: "published", sourcePublished: true } : null)
+  mocks.selection.mockResolvedValue({ kind: "selected", sourceTurnId: "source" })
   mocks.fence.mockImplementation(async (_client, _scope, _phase, write) => ({ kind: "current", value: await write() }))
 })
 
 describe("completed Fill atomic claim", () => {
   const ledger = { scope, ledgerId: "ledger", sourceTurnId: "source", artifactHash: "b".repeat(64),
     generation: 1, dispatchKey: "dispatch", queueLeaseHash: "c".repeat(64) }
+  const privateTarget = (): CompletedFillDispatchTarget => ({
+    ...target, dispatchTopic: COMPLETED_FILL_DISPATCH_TOPIC,
+    submitPayload: { ...target.submitPayload, personaId: "server-side", resumePath: "" },
+  })
   it("commits the exact execution ledger claim on the same client as the canonical claim", async () => {
     const f = fixture(); const original = f.query.getMockImplementation()!
     f.query.mockImplementation(async sql => sql.includes('"resourceHash"')
       ? { command: "SELECT", rows: [{ resourceHash: ledger.artifactHash }] } : original(sql))
-    await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true, ledger)).resolves.toBe(binding)
+    await expect(claimCompletedFillSubmission(f.pool, scope, privateTarget(), () => true, "bull-lock-token")).resolves.toBe(binding)
     expect(mocks.selection).toHaveBeenCalledWith(f.client, scope)
     expect(mocks.ledger).toHaveBeenCalledOnce()
     expect(mocks.ledger.mock.calls[0]?.[0]).toBe(f.client)
+    expect(mocks.dispatchState.mock.calls[0]?.[0]).toBe(f.client)
+    expect(mocks.queued).toHaveBeenCalledWith(f.pool, f.client, scope, { privateDispatch: true })
+    expect(mocks.post).toHaveBeenCalledWith(f.pool, f.client, scope, binding, { privateDispatch: true })
     expect(mocks.post.mock.invocationCallOrder[0]).toBeLessThan(mocks.ledger.mock.invocationCallOrder[0]!)
     expect(mocks.ledger.mock.invocationCallOrder[0]).toBeLessThan(f.query.mock.invocationCallOrder.at(-1)!)
     expect(f.query.mock.calls.at(-1)?.[0]).toBe("COMMIT")
@@ -69,21 +90,21 @@ describe("completed Fill atomic claim", () => {
       ? { command: "SELECT", rows: fault === "approval" ? [] : [{ resourceHash: ledger.artifactHash }] } : original(sql))
     if (fault === "source") mocks.selection.mockResolvedValue({ kind: "selected", sourceTurnId: "other" })
     if (fault === "ledger") mocks.ledger.mockResolvedValue(false)
-    await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true, ledger)).rejects.toThrow("completed_fill_claim_unavailable")
+    await expect(claimCompletedFillSubmission(f.pool, scope, privateTarget(), () => true, "bull-lock-token")).rejects.toThrow("completed_fill_claim_unavailable")
     expect(f.query).toHaveBeenCalledWith("ROLLBACK"); expect(f.query).not.toHaveBeenCalledWith("COMMIT")
     expect(consumeCommittedCompletedFillTarget(binding as never)).toBeNull()
   })
   it("rejects a foreign ledger scope before taking a connection", async () => {
     const f = fixture()
-    await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true,
-      { ...ledger, scope: { ...scope, userId: "foreign" } })).rejects.toThrow("completed_fill_claim_unavailable")
+    await expect(claimCompletedFillSubmission(f.pool, { ...scope, userId: "foreign" }, privateTarget(), () => true, "bull-lock-token"))
+      .rejects.toThrow("completed_fill_claim_unavailable")
     expect(f.pool.connect).not.toHaveBeenCalled(); expect(mocks.ledger).not.toHaveBeenCalled()
   })
   it("does not return a capability when the combined claim commit is unconfirmed", async () => {
     const f = fixture(); const original = f.query.getMockImplementation()!
     f.query.mockImplementation(async sql => sql === "COMMIT" ? { command: "ROLLBACK", rows: [] }
       : sql.includes('"resourceHash"') ? { command: "SELECT", rows: [{ resourceHash: ledger.artifactHash }] } : original(sql))
-    await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true, ledger)).rejects.toThrow("completed_fill_claim_unavailable")
+    await expect(claimCompletedFillSubmission(f.pool, scope, privateTarget(), () => true, "bull-lock-token")).rejects.toThrow("completed_fill_claim_unavailable")
     expect(mocks.ledger).toHaveBeenCalledOnce(); expect(f.release).toHaveBeenCalledWith(true)
     expect(consumeCommittedCompletedFillTarget(binding as never)).toBeNull()
   })
@@ -111,27 +132,22 @@ describe("completed Fill atomic claim", () => {
     expect(mocks.post.mock.invocationCallOrder[0]).toBeLessThan(f.query.mock.invocationCallOrder.at(-1)!)
     expect(f.query.mock.calls.at(-1)?.[0]).toBe("COMMIT")
   })
-  it("locks only the closed private topic and omits the process marker from persisted JSON comparison", async () => {
+  it("locks private source through its bounded reader and omits process metadata from stored JSON", async () => {
     const f = fixture()
     const original = f.query.getMockImplementation()!
     f.query.mockImplementation(async sql => sql.includes('"resourceHash"')
       ? { command: "SELECT", rows: [{ resourceHash: ledger.artifactHash }] } : original(sql))
-    const privateTarget: CompletedFillDispatchTarget = {
-      ...target, dispatchTopic: COMPLETED_FILL_DISPATCH_TOPIC,
-      submitPayload: { ...target.submitPayload, personaId: "server-side" },
-    }
-    await expect(claimCompletedFillSubmission(f.pool, scope, privateTarget, () => true, ledger)).resolves.toBe(binding)
-    const delivery = f.query.mock.calls.find(([sql]) => sql.includes('outbox."payload"'))
-    expect(delivery?.[0]).toContain('outbox."topic" = $9')
-    expect(delivery?.[1]?.[8]).toBe(COMPLETED_FILL_DISPATCH_TOPIC)
-    expect(JSON.parse(String(delivery?.[1]?.[5]))).not.toHaveProperty("dispatchTopic")
+    await expect(claimCompletedFillSubmission(f.pool, scope, privateTarget(), () => true, "bull-lock-token")).resolves.toBe(binding)
+    const delivery = f.query.mock.calls.find(([sql]) => sql.includes("completed_fill_execution_private_source_lock_v1"))
+    expect(delivery?.[1]).toEqual([`application-submit-outbox-${scope.workerTaskId.slice("apply-submit-".length)}`, scope.userId])
+    expect(f.query.mock.calls.some(([sql]) => sql.includes('FROM "agent_outbox"'))).toBe(false)
+    expect(mocks.dispatchState.mock.calls[0]?.[1]).toMatchObject({ scope: { userId: scope.userId, workerTaskId: scope.workerTaskId }, generation: 1 })
+    expect(JSON.stringify(mocks.ledger.mock.calls[0]?.[1])).not.toContain("bull-lock-token")
     expect(mocks.ledger).toHaveBeenCalledOnce()
   })
   it("rejects private work without its published ledger identity before connecting", async () => {
     const f = fixture()
-    const privateTarget: CompletedFillDispatchTarget = { ...target, dispatchTopic: COMPLETED_FILL_DISPATCH_TOPIC,
-      submitPayload: { ...target.submitPayload, personaId: "server-side" } }
-    await expect(claimCompletedFillSubmission(f.pool, scope, privateTarget, () => true))
+    await expect(claimCompletedFillSubmission(f.pool, scope, privateTarget(), () => true))
       .rejects.toThrow("completed_fill_claim_unavailable")
     expect(f.pool.connect).not.toHaveBeenCalled()
     expect(f.query).not.toHaveBeenCalled()
@@ -162,13 +178,13 @@ describe("completed Fill atomic claim", () => {
   it("rejects a foreign scope before the claim", async () => {
     const f = fixture()
     await expect(claimCompletedFillSubmission(f.pool, { ...scope, approvalId: "other" }, target, () => true)).rejects.toThrow()
-    expect(mocks.claim).not.toHaveBeenCalled(); expect(f.query).toHaveBeenCalledWith("ROLLBACK")
+    expect(mocks.claim).not.toHaveBeenCalled(); expect(f.pool.connect).not.toHaveBeenCalled()
   })
   it("rejects a different queued payload before the claim", async () => {
     const f = fixture()
     const wrong = { ...target, submitPayload: { ...target.submitPayload, receiptId: "other" } }
     await expect(claimCompletedFillSubmission(f.pool, scope, wrong, () => true)).rejects.toThrow()
-    expect(mocks.claim).not.toHaveBeenCalled(); expect(f.query).toHaveBeenCalledWith("ROLLBACK")
+    expect(mocks.claim).not.toHaveBeenCalled(); expect(f.pool.connect).not.toHaveBeenCalled()
   })
   it("rejects an outbox changed before the exact row lock is acquired", async () => {
     const f = fixture()
