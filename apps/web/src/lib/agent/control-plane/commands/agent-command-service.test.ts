@@ -460,6 +460,27 @@ describe("AgentCommandService", () => {
     expect(foreign.state.outbox).toHaveLength(0)
   })
 
+  it("keeps the first explicit country when two Objective starts race on one Session", async () => {
+    const fake = makeDb({ sessionStatus: "running" })
+    const service = new ObjectiveStartCommandService(fake.db)
+    const ireland = {
+      schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1",
+      countryCode: "IE",
+    } as const
+    const unitedStates = { ...ireland, countryCode: "US" } as const
+
+    const results = await Promise.allSettled([
+      service.start({ ...objectiveStartCommand("objective_country_ie"), sponsorshipTargetCountry: ireland }),
+      service.start({ ...objectiveStartCommand("objective_country_us"), sponsorshipTargetCountry: unitedStates }),
+    ])
+
+    expect(results[0]).toMatchObject({ status: "fulfilled", value: { disposition: "started" } })
+    expect(results[1]).toMatchObject({ status: "rejected", reason: { code: "retry_active_conflict", status: 409 } })
+    expect(fake.state.turns).toHaveLength(1)
+    expect(fake.state.turns[0]?.input).toMatchObject({ sponsorshipTargetCountry: ireland })
+    expect(fake.state.inputs).toHaveLength(1)
+    expect(fake.state.outbox.filter((entry) => entry.topic === "agent.turn.dispatch")).toHaveLength(1)
+  })
   it("serializes concurrent same-key objective starts and rolls failed dispatch back", async () => {
     const concurrent = makeDb({ sessionStatus: "running" })
     const service = new ObjectiveStartCommandService(concurrent.db)
@@ -1228,6 +1249,61 @@ describe("AgentCommandService", () => {
     expect(fake.state.active?.input).toMatchObject({ goal: "Retry discovery", content, intent })
   })
 
+  it.each(["user", "automation"] as const)("preserves the selected sponsorship country and exact budget snapshot for a %s retry", async (source) => {
+    const sponsorshipTargetCountry = {
+      schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1",
+      countryCode: "IE",
+    } as const
+    const input = {
+      goal: "Find eligible roles",
+      content: [...content],
+      intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+      sponsorshipTargetCountry,
+    }
+    const predecessorBudget = { limits: { maxOutputTokens: 32, maxSteps: 7 }, executionPolicy: { source: "server" } }
+    const fake = makeDb({ retryTarget: {
+      ...retryTarget("failed", input, source, "canonical_task_graph"), budgetSnapshot: predecessorBudget,
+    } })
+
+    await new AgentCommandService(fake.db).retry(retryCommand("retry_objective_country", 4, source))
+
+    expect(fake.state.active).toMatchObject({
+      input: {
+        goal: "Find eligible roles",
+        intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+        sponsorshipTargetCountry,
+      },
+      budgetSnapshot: predecessorBudget,
+    })
+    expect(fake.tx.agentTurn.findFirst).toHaveBeenCalledWith({
+      where: { id: "turn_failed", sessionId: "session_1", userId: "user_1" },
+      select: { input: true },
+    })
+  })
+
+  it("ignores a country injected outside an automation retry predecessor", async () => {
+    const persistedCountry = {
+      schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1",
+      countryCode: "IE",
+    } as const
+    const injectedCountry = { ...persistedCountry, countryCode: "US" } as const
+    const input = {
+      goal: "Find eligible roles",
+      content: [...content],
+      intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+      sponsorshipTargetCountry: persistedCountry,
+    }
+    const fake = makeDb({ retryTarget: retryTarget("failed", input, "automation", "canonical_task_graph") })
+    const injectedCommand = {
+      ...retryCommand("retry_automation_injected_country", 4, "automation"),
+      sponsorshipTargetCountry: injectedCountry,
+    }
+
+    await new AgentCommandService(fake.db).retry(injectedCommand)
+
+    expect(fake.state.active?.input).toMatchObject({ sponsorshipTargetCountry: persistedCountry })
+    expect(fake.state.active?.input).not.toMatchObject({ sponsorshipTargetCountry: injectedCountry })
+  })
   it("preserves objective intent and verification requirements on the retry successor", async () => {
     vi.stubEnv("AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED", "0")
     const verificationRequirements = {

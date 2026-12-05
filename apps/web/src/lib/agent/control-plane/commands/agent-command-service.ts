@@ -246,7 +246,7 @@ export class AgentCommandService {
 
       const retryBudgetSnapshot = requirePersistedRootBudgetSnapshot(target.budgetSnapshot)
       const created = await createRootTurn(tx, command, persisted.content, persisted.goal, persisted.selectedJobPreparation,
-        persisted.intent, persisted.verificationRequirements, undefined, { budgetSnapshot: retryBudgetSnapshot })
+        persisted.intent, persisted.verificationRequirements, undefined, persisted.sponsorshipTargetCountry, { budgetSnapshot: retryBudgetSnapshot })
       return acceptRetriedInput(tx, command, target, persisted, () => acceptInputFacts(tx, command, persisted.content, created, "follow_up", "started", true))
     })
   }
