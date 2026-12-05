@@ -15,12 +15,26 @@ export const applyQueue = new Queue<ApplyTaskPayload>(QUEUE_NAME, {
   skipVersionCheck: true,
 });
 
+const completedFillDispatchQueues = new WeakSet<object>();
+
 /** A separately named queue handle; this module deliberately creates no private Worker. */
 export function createCompletedFillDispatchQueue(): Queue<ApplyTaskPayload> {
-  return new Queue<ApplyTaskPayload>(COMPLETED_FILL_DISPATCH_QUEUE_NAME, {
+  const queue = new Queue<ApplyTaskPayload>(COMPLETED_FILL_DISPATCH_QUEUE_NAME, {
     connection,
     skipVersionCheck: true,
   });
+  completedFillDispatchQueues.add(queue);
+  return queue;
+}
+
+/** Proves the exact dedicated handle was created here with the canonical Redis connection. */
+export function isCompletedFillDispatchQueue(value: unknown): value is Queue<ApplyTaskPayload> {
+  if (!value || typeof value !== "object") return false;
+  try {
+    const queue = value as Queue<ApplyTaskPayload>;
+    return completedFillDispatchQueues.has(queue) && queue.name === COMPLETED_FILL_DISPATCH_QUEUE_NAME
+      && queue.opts?.connection === connection;
+  } catch { return false; }
 }
 
 export const applyWorker = new Worker<ApplyTaskPayload>(

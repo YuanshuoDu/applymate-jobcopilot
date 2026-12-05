@@ -123,15 +123,17 @@ vi.mock("bullmq", () => {
     mockProcessor.mockImplementation((job) => processor({ id: job.id ?? "worker-task-test", ...job }));
     return mockWorker;
   });
-  const mockQueueCtor = vi.fn().mockReturnValue({
+  const mockQueueCtor = vi.fn().mockImplementation((name: string, opts: unknown) => ({
+    name,
+    opts,
     add: vi.fn().mockResolvedValue({ id: "test-job-1" }),
     client: Promise.resolve({
       get: vi.fn(async (key: string) => (await mockRedisExists(key)) === 0 ? null : "lock-token"),
     }),
     getJob: mockQueueGetJob,
     isPaused: mockQueueIsPaused,
-    toKey: vi.fn((key: string) => `apply-tasks:${key}`),
-  });
+    toKey: vi.fn((key: string) => `${name}:${key}`),
+  }));
   return {
     Worker: mockWorkerCtor,
     Queue: mockQueueCtor,
@@ -415,6 +417,20 @@ describe("apply-queue (unit — mocked)", () => {
         ? { status: "manual", error: "Form filled and ready for user review.", durationMs: 123, reviewReady: true }
         : { status: "submitted", error: null, durationMs: 123, fieldMappings: { "#name": "fullName" } };
     });
+  });
+
+  it("recognizes only the private queue created with the canonical Redis connection", async () => {
+    vi.resetModules();
+    try {
+      const queues = await import("./apply-queue.js");
+      const privateQueue = queues.createCompletedFillDispatchQueue();
+      expect(privateQueue.opts.connection).toBe(queues.connection);
+      expect(queues.isCompletedFillDispatchQueue(privateQueue)).toBe(true);
+      expect(queues.isCompletedFillDispatchQueue(queues.applyQueue)).toBe(false);
+      expect(queues.isCompletedFillDispatchQueue({ ...privateQueue })).toBe(false);
+    } finally {
+      vi.resetModules();
+    }
   });
 
   it("creates a worker on the apply-tasks queue", async () => {
