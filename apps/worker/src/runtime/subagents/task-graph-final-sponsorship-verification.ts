@@ -10,7 +10,7 @@ import type { TaskGraphReadScope } from "./task-graph-command-port.js"
 import type { LoadedGraph } from "./task-graph-pg-state.js"
 import type { TaskGraphFinalSummary } from "./task-graph-final-summary.js"
 
-export type FinalSponsorshipStatus = "supported" | "not_supported" | "unavailable"
+export type FinalSponsorshipStatus = "supported" | "not_supported" | "inconclusive" | "not_checked" | "unavailable"
 export type FinalSponsorshipVerification = Readonly<{
   statuses: readonly FinalSponsorshipStatus[]
   labels: readonly string[]
@@ -22,7 +22,7 @@ const FINAL_SPONSORSHIP_ROWS = Symbol("task_graph_final_sponsorship_rows")
 type SummaryWithFinalSponsorship = TaskGraphFinalSummary & Readonly<{ [FINAL_SPONSORSHIP_ROWS]?: readonly FinalSponsorshipDisplayRow[] }>
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
-type CurrentScout = Readonly<{ taskId: string; attempt: number; jobs: ReadonlySet<string> }>
+type CurrentScout = Readonly<{ taskId: string; attempt: number; jobs: ReadonlySet<string>; resultDigest: string }>
 type SponsorshipControl = NativeVerificationControlTask
 
 export type FinalSponsorshipVerificationInput = Readonly<{
@@ -31,12 +31,13 @@ export type FinalSponsorshipVerificationInput = Readonly<{
   loaded: LoadedGraph
   graphRevision: number
   rootAttemptCount: number
+  applicableTaskIds: ReadonlySet<string>
 }>
 
 /** Reads only current sponsorship controls. Ordinary graphs return undefined before any private proof read. */
 export async function readFinalSponsorshipVerification(input: FinalSponsorshipVerificationInput): Promise<FinalSponsorshipVerification | undefined> {
   if (!Number.isSafeInteger(input.graphRevision) || input.graphRevision < 1 || !Number.isSafeInteger(input.rootAttemptCount) || input.rootAttemptCount < 1) return undefined
-  const scouts = currentScouts(input.loaded)
+  const scouts = currentScouts(input.loaded, input.applicableTaskIds)
   const controls = await readSponsorshipControls(input.client, input.scope)
   if (controls.length === 0) return undefined
   const turn = await input.client.query(`SELECT turn."input" FROM "agent_turns" AS turn
@@ -45,7 +46,8 @@ export async function readFinalSponsorshipVerification(input: FinalSponsorshipVe
       AND turn."leaseOwnerId" = $5 AND turn."leaseVersion" = $6 AND turn."status" = 'in_progress'
       AND session."userId" = $3 FOR SHARE OF turn`,
   [input.scope.turnId, input.scope.sessionId, input.scope.userId, input.scope.rootTaskId, input.scope.turnLeaseOwner, input.scope.turnLeaseVersion])
-  const country = turn.rows.length === 1 ? resolveRootTaskSponsorshipTargetCountry(row(turn.rows[0])?.input) : { status: "invalid" as const }
+  if (turn.rows.length !== 1) return undefined
+  const country = resolveRootTaskSponsorshipTargetCountry(row(turn.rows[0])?.input)
   const byJob = new Map<string, SponsorshipControl[]>()
   for (const item of controls) {
     const target = item.control.target
@@ -53,14 +55,25 @@ export async function readFinalSponsorshipVerification(input: FinalSponsorshipVe
     const list = byJob.get(target.jobId) ?? []
     list.push(item); byJob.set(target.jobId, list)
   }
+  const candidatesByJob = new Map<string, CurrentScout[]>()
+  for (const scout of scouts.values()) for (const jobId of scout.jobs) {
+    const sources = candidatesByJob.get(jobId) ?? []
+    sources.push(scout); candidatesByJob.set(jobId, sources)
+  }
   const statuses: FinalSponsorshipStatus[] = [], labels: string[] = [], proofDigests: string[] = []
-  const orderedJobs = [...byJob].sort(([left], [right]) => left.localeCompare(right))
-  for (const [index, [jobId, items]] of orderedJobs.entries()) {
+  const jobIds = new Set([...byJob.keys(), ...candidatesByJob.keys()])
+  const orderedJobs = [...jobIds].sort((left, right) => left.localeCompare(right))
+  for (const [index, jobId] of orderedJobs.entries()) {
+    const items = byJob.get(jobId) ?? []
+    const candidateSources = (candidatesByJob.get(jobId) ?? []).sort((left, right) => left.taskId.localeCompare(right.taskId))
     const item = items.length === 1 ? items[0] : undefined
     const target = item?.control.target
-    const scout = target?.kind === "sponsorship_source" ? scouts.get(target.scoutTaskId) : undefined
-    const currentCandidate = target?.kind === "sponsorship_source" && isCurrentSponsorshipCandidate(scout, target)
-    let status: FinalSponsorshipStatus = "unavailable"
+    const sourceTarget = target?.kind === "sponsorship_source" ? target : undefined
+    const targetScout = sourceTarget ? scouts.get(sourceTarget.scoutTaskId) : undefined
+    const currentCandidate = sourceTarget !== undefined && isCurrentSponsorshipCandidate(targetScout, sourceTarget)
+    const scout = currentCandidate ? targetScout : candidateSources[0]
+    const labelTarget = scout ? { scoutTaskId: scout.taskId, scoutAttempt: scout.attempt, jobId } : sourceTarget
+    let status: FinalSponsorshipStatus = items.length === 0 && candidateSources.length > 0 ? "not_checked" : "unavailable"
     let reviewDigest: string | null = null
     if (item && target?.kind === "sponsorship_source" && country.status === "valid"
       && target.targetCountryCode === country.sponsorshipTargetCountry.countryCode
@@ -75,21 +88,26 @@ export async function readFinalSponsorshipVerification(input: FinalSponsorshipVe
           && observation.claim.countryCode === target.targetCountryCode) {
           reviewDigest = digestNativeVerificationValue(observation)
           status = observation.claim.polarity === "available" ? "supported" : "not_supported"
+        } else if (observation && (observation.status === "inconclusive" || observation.status === "not_checked" || observation.status === "unavailable")) {
+          reviewDigest = digestNativeVerificationValue(observation)
+          status = observation.status
         }
       } catch { status = "unavailable" }
     }
     const labelProjection = await projectCurrentCandidateSponsorshipJobLabelWithClient(input.client, {
       ordinal: index + 1, userId: input.scope.userId, jobId, scout,
-      target: target?.kind === "sponsorship_source" ? target : undefined,
+      target: labelTarget,
       protectedIds: [input.scope.userId, input.scope.sessionId, input.scope.turnId, input.scope.rootTaskId,
-        jobId, ...(item ? [item.taskId, target?.kind === "sponsorship_source" ? target.scoutTaskId : ""] : [])],
+        jobId, ...items.flatMap(control => control.control.target.kind === "sponsorship_source"
+          ? [control.taskId, control.control.target.scoutTaskId] : [control.taskId]), ...candidateSources.map(source => source.taskId)],
     })
     const label = labelProjection.label
     if (!label || !isSafeSponsorshipJobLabel(label)) throw new Error("task_graph_final_sponsorship_label_invalid")
     if (!labelProjection.available) { status = "unavailable"; reviewDigest = null }
     statuses.push(status)
     labels.push(label)
-    proofDigests.push(privateProofDigest(input, jobId, item, country.status === "valid" ? country.sponsorshipTargetCountry.countryCode : null, status, reviewDigest, label))
+    proofDigests.push(privateProofDigest(input, jobId, items, candidateSources,
+      country.status === "valid" ? country.sponsorshipTargetCountry.countryCode : null, status, reviewDigest, label))
   }
   return { statuses: Object.freeze(statuses), labels: Object.freeze(labels), proofDigests: Object.freeze(proofDigests) }
 }
@@ -145,9 +163,9 @@ export function readFinalSponsorshipRows(summary: TaskGraphFinalSummary): readon
 export function formatFinalSponsorshipStatuses(value: readonly FinalSponsorshipStatus[] | null | undefined): string | null {
   if (value === undefined) return null
   if (!value) return "Sponsorship review status unavailable (summary details are inconsistent)."
-  const counts = { supported: 0, not_supported: 0, unavailable: 0 }
+  const counts = { supported: 0, not_supported: 0, inconclusive: 0, not_checked: 0, unavailable: 0 }
   for (const status of value) counts[status] += 1
-  return `Sponsorship review status: supported ${counts.supported}, not supported ${counts.not_supported}, unavailable ${counts.unavailable}. Listing text only; not employer policy or eligibility.`
+  return `Sponsorship review status: supported ${counts.supported}, not supported ${counts.not_supported}, inconclusive ${counts.inconclusive}, not checked ${counts.not_checked}, unavailable ${counts.unavailable}. Listing text only; not employer policy or eligibility.`
 }
 
 export function formatFinalSponsorshipRows(value: readonly FinalSponsorshipDisplayRow[] | null | undefined): readonly string[] {
@@ -159,19 +177,21 @@ export function formatFinalSponsorshipRows(value: readonly FinalSponsorshipDispl
     || !isSafeSponsorshipJobLabel(item.label) || !isFinalSponsorshipStatus(item.status))) {
     return ["Per-job sponsorship review status unavailable (summary details are inconsistent)."]
   }
-  return value.map(({ label, status }) => `${label}: ${status === "not_supported" ? "not supported" : status}`)
+  return value.map(({ label, status }) => `${label}: ${status === "not_supported" ? "not supported" : status === "not_checked" ? "not checked" : status}`)
 }
 
-function currentScouts(loaded: LoadedGraph): Map<string, CurrentScout> {
+function currentScouts(loaded: LoadedGraph, applicableTaskIds: ReadonlySet<string>): Map<string, CurrentScout> {
   const result = new Map<string, CurrentScout>()
   for (const node of loaded.snapshot?.nodes ?? []) {
+    if (!applicableTaskIds.has(node.taskId)) continue
     const task = loaded.tasks.get(node.taskId)
     const attempt = task?.attemptCount
     if (!task || task.role !== "scout" || task.taskType !== "job_discovery" || task.status !== "completed" || typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1) continue
     const structured = row(task.result)?.structuredResult
     try {
       const parsed = validateRoleResult(structured, "scout")
-      result.set(task.id, { taskId: task.id, attempt, jobs: new Set(parsed.candidates.map(item => item.jobId)) })
+      result.set(task.id, { taskId: task.id, attempt, jobs: new Set(parsed.candidates.map(item => item.jobId)),
+        resultDigest: digestNativeVerificationValue(structured) })
     } catch { /* A current invalid Scout is unavailable to the private proof. */ }
   }
   return result
@@ -182,13 +202,13 @@ async function readSponsorshipControls(client: Queryable, scope: TaskGraphReadSc
   return controls.filter(item => item.control.target.kind === "sponsorship_source")
 }
 
-function privateProofDigest(input: FinalSponsorshipVerificationInput, jobId: string, item: SponsorshipControl | undefined,
-  countryCode: string | null, status: FinalSponsorshipStatus, reviewDigest: string | null, label: string): string {
-  const target = item?.control.target
-  return `sha256:${digestNativeVerificationValue({ schemaVersion: "agent-harness.v2.final-sponsorship-verification.v2",
+function privateProofDigest(input: FinalSponsorshipVerificationInput, jobId: string, items: readonly SponsorshipControl[],
+  candidates: readonly CurrentScout[], countryCode: string | null, status: FinalSponsorshipStatus, reviewDigest: string | null, label: string): string {
+  return `sha256:${digestNativeVerificationValue({ schemaVersion: "agent-harness.v2.final-sponsorship-verification.v3",
     graphRevision: input.graphRevision, owner: input.scope, rootAttemptCount: input.rootAttemptCount, jobId, countryCode,
-    status, reviewDigest, label, reviewerTaskId: item?.taskId ?? null, reviewerAttempt: item?.attemptCount ?? null,
-    target: target?.kind === "sponsorship_source" ? target : null })}`
+    status, reviewDigest, label, reviewers: items.map(item => ({ taskId: item.taskId, attempt: item.attemptCount, target: item.control.target }))
+      .sort((left, right) => left.taskId.localeCompare(right.taskId)),
+    candidates: candidates.map(source => ({ taskId: source.taskId, attempt: source.attempt, resultDigest: source.resultDigest })) })}`
 }
 
 function row(value: unknown): Row | undefined {
@@ -201,5 +221,5 @@ function dense(value: unknown): value is readonly unknown[] {
 }
 
 function isFinalSponsorshipStatus(value: unknown): value is FinalSponsorshipStatus {
-  return value === "supported" || value === "not_supported" || value === "unavailable"
+  return value === "supported" || value === "not_supported" || value === "inconclusive" || value === "not_checked" || value === "unavailable"
 }

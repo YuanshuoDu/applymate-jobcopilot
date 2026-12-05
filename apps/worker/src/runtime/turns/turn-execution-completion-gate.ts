@@ -221,7 +221,7 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
     const finalSponsorshipVerification = hasSponsorshipControls ? await readFinalSponsorshipVerification({ client, scope: {
       ...scope, turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
       parentLeaseOwner: lease.ownerId, parentAttemptCount: rootAttemptCount,
-    }, loaded, graphRevision: loaded.item?.revision ?? 0, rootAttemptCount }) : undefined
+    }, loaded, graphRevision: loaded.item?.revision ?? 0, rootAttemptCount, applicableTaskIds: new Set(applicableNodes.map(node => node.taskId)) }) : undefined
     if (hasSponsorshipControls && !finalSponsorshipVerification) return deny()
     const binding = buildTaskGraphFinalSummaryBinding(loaded, historicalNodeIndices, resolvedRepairTaskIds, retiredScouts, finalSponsorshipVerification)
     if (!binding && retiredScouts.size > 0) return deny("result_applicability")
@@ -242,7 +242,6 @@ export function steeringReconciliationRecoveryError(): Error & Readonly<{ code: 
     blocker: STEERING_RECONCILIATION_BLOCKER, feedback: STEERING_RECONCILIATION_FEEDBACK,
   })
 }
-
 export function steeringReconciliationGateRecovery(error: unknown): { feedback: string } | undefined {
   if (!(error instanceof Error) || error.name !== "SteeringReconciliationRecovery" || error.message !== STEERING_RECONCILIATION_BLOCKER) return undefined
   const value = error as Error & { code?: unknown; blocker?: unknown; feedback?: unknown }

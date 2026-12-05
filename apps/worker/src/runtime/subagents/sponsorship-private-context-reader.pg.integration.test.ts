@@ -22,7 +22,7 @@ import { finalizeTurn, serializeFinalResponse } from "../finalizer.js"
 import { buildGroundedTaskGraphFinalResponse } from "./task-graph-final-response.js"
 import { buildTaskGraphFinalSourceManifest } from "./task-graph-final-source-manifest.js"
 import { formatTaskGraphFinalSummary } from "./task-graph-final-summary-format.js"
-import { readFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
+import { readFinalSponsorshipRows, readFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
 import { TASK_GRAPH_FINAL_SUMMARY_BINDING } from "./task-graph-final-summary-binding.js"
 import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.js"
 import type { TaskGraphNativeCommandInput } from "./task-graph-command-port.js"
@@ -650,19 +650,28 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         expect(state.rows).toEqual([{ turnStatus: "in_progress", rootStatus: "running", finals: 0, completions: 0 }])
       }
 
+      const rejectStaleCandidateCommit = async (binding: NonNullable<Awaited<ReturnType<typeof captureCandidate>>>) => {
+        await expect(commitTurnTerminal(db, terminalInput(binding), guard)).rejects.toThrow("selected-job finalization")
+        await assertNoTerminalSideEffects()
+      }
+
+      const finalStep = await startStep(rootIdentity(), terminalStepId)
+      await engine.updateStep({ owner: rootIdentity(), stepId: finalStep.id, status: "completed", finishReason: "stop", errorCode: null,
+        inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
+      await engine.appendEvent({ owner: terminalIdentity, id: `p3-sponsorship-final-step-event-${value.suffix}`, itemId: null,
+        type: "step.completed", correlationId: terminalStepId, causationId: null,
+        idempotencyKey: `turn:${value.turnId}:event:step-completed:${terminalStepId}`,
+        payload: { taskId: root.id, stepId: terminalStepId, status: "completed" } })
+
       const sourceCandidate = await captureCandidate()
       await db.query(`UPDATE "Job" SET "description" = 'Source changed after candidate capture.' WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId])
-      const sourceDrift = await inspectCandidate(sourceCandidate)
-      expect(sourceDrift.ok).toBe(false)
-      await assertNoTerminalSideEffects()
+      await rejectStaleCandidateCommit(sourceCandidate)
       await db.query(`UPDATE "Job" SET "description" = $3 WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId,
         "For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-SPONSORSHIP-FINAL-CANARY."])
 
       const labelCandidate = await captureCandidate()
       await db.query(`UPDATE "Job" SET "company" = 'Changed Employer' WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId])
-      const labelDrift = await inspectCandidate(labelCandidate)
-      expect(labelDrift.ok).toBe(false)
-      await assertNoTerminalSideEffects()
+      await rejectStaleCandidateCommit(labelCandidate)
       await db.query(`UPDATE "Job" SET "company" = 'Fixture Employer 1' WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId])
 
       const graphCandidate = await captureCandidate()
@@ -708,26 +717,27 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0, now: new Date() })
       await finishScout({ tasks, child: driftChild, jobId: value.unlistedJobId, candidateIndex: 2,
         url: "https://jobs.example.test/unlisted" })
-      const graphDrift = await inspectCandidate(graphCandidate)
-      expect(graphDrift.ok).toBe(false)
-      await assertNoTerminalSideEffects()
+      await rejectStaleCandidateCommit(graphCandidate)
 
       const terminalBinding = await captureCandidate()
       expect(terminalBinding.graphRevision).toBe(Number(newGraphRevision.rows[0]?.revision))
       const finalStatuses = readFinalSponsorshipStatuses(terminalBinding.summary)
-      expect(finalStatuses && new Set(finalStatuses)).toEqual(new Set(["supported", "not_supported"]))
+      expect(finalStatuses && new Set(finalStatuses)).toEqual(new Set(["supported", "not_supported", "not_checked"]))
+      const unlistedRow = readFinalSponsorshipRows(terminalBinding.summary)?.find(row => row.label.includes("Unlisted Employer"))
+      expect(unlistedRow).toMatchObject({ status: "not_checked" })
+      expect(unlistedRow?.label).toMatch(/^Job \d+ — Unlisted Employer — Backend Engineer — Ireland$/)
       const finalText = buildGroundedTaskGraphFinalResponse(terminalBinding)
       expect(finalText).toContain("supported")
       expect(finalText).toContain("not supported")
+      expect(finalText).toContain("Unlisted Employer")
+      expect(finalText).toContain("not checked")
       expect(finalText).not.toContain(value.jobIds[0])
       expect(finalText).not.toContain(value.jobIds[1])
+      expect(finalText).not.toContain(value.unlistedJobId)
       expect(finalText).not.toContain("PRIVATE-SPONSORSHIP-FINAL-CANARY")
       const currentDecision = await inspectCandidate(terminalBinding)
       expect(currentDecision.ok).toBe(true)
 
-      const finalStep = await startStep(rootIdentity(), terminalStepId)
-      await engine.updateStep({ owner: rootIdentity(), stepId: finalStep.id, status: "completed", finishReason: "stop", errorCode: null,
-        inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
       const committed = await commitTurnTerminal(db, terminalInput(terminalBinding), guard)
       expect(committed.status).toBe("completed")
       expect(new Set(guardTransactions).size).toBe(guardTransactions.length)

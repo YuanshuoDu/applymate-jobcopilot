@@ -35,13 +35,29 @@ describe("final sponsorship verification projection", () => {
     expect(JSON.stringify(binding)).not.toContain("a".repeat(64))
     expect(JSON.stringify(binding)).not.toContain("Job 1")
     expect(formatFinalSponsorshipStatuses(readFinalSponsorshipStatuses(binding))).toBe(
-      "Sponsorship review status: supported 1, not supported 1, unavailable 1. Listing text only; not employer policy or eligibility.")
+      "Sponsorship review status: supported 1, not supported 1, inconclusive 0, not checked 0, unavailable 1. Listing text only; not employer policy or eligibility.")
+  })
+
+  it("keeps inconclusive and not-checked candidates distinct in the fixed projection", () => {
+    const binding = withFinalSponsorshipStatuses(summary, {
+      statuses: ["inconclusive", "not_checked"],
+      labels: ["Job 1 — Acme — Engineer", "Job 2 — Beta — Engineer"],
+      proofDigests: [`sha256:${"d".repeat(64)}`, `sha256:${"e".repeat(64)}`],
+    })
+    expect(readFinalSponsorshipStatuses(binding)).toEqual(["inconclusive", "not_checked"])
+    expect(formatFinalSponsorshipRows(readFinalSponsorshipRows(binding))).toEqual([
+      "Job 1 — Acme — Engineer: inconclusive",
+      "Job 2 — Beta — Engineer: not checked",
+    ])
+    expect(formatFinalSponsorshipStatuses(readFinalSponsorshipStatuses(binding))).toBe(
+      "Sponsorship review status: supported 0, not supported 0, inconclusive 1, not checked 1, unavailable 0. Listing text only; not employer policy or eligibility.")
   })
 
   it("does not query private proof for an ordinary graph without sponsorship controls", async () => {
     const query = vi.fn(async () => ({ rows: [] }))
     const loaded = { ...({ rootTaskId: "root-1", item: { id: "item-1", revision: 7 }, snapshot: { nodes: [] }, state: { revision: 7 } } as unknown as LoadedGraph), tasks: new Map() }
-    await expect(readFinalSponsorshipVerification({ client: { query } as never, scope, loaded, graphRevision: 7, rootAttemptCount: 1 })).resolves.toBeUndefined()
+    await expect(readFinalSponsorshipVerification({ client: { query } as never, scope, loaded, graphRevision: 7, rootAttemptCount: 1,
+      applicableTaskIds: new Set() })).resolves.toBeUndefined()
     expect(query).toHaveBeenCalledTimes(1)
   })
 
@@ -72,7 +88,8 @@ describe("final sponsorship verification projection", () => {
       ]]) }
     const query = vi.fn(async () => ({ rows: [{ expectedOutputSchema: { schemaVersion: "agent-harness.v2.native-verifier-control.v1",
       target: { kind: "sponsorship_source" } } }] }))
-    await expect(readFinalSponsorshipVerification({ client: { query } as never, scope, loaded, graphRevision: 7, rootAttemptCount: 1 }))
+    await expect(readFinalSponsorshipVerification({ client: { query } as never, scope, loaded, graphRevision: 7, rootAttemptCount: 1,
+      applicableTaskIds: new Set() }))
       .rejects.toThrow("native_verification_control_marker_invalid")
   })
 })
