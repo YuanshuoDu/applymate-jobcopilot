@@ -310,8 +310,11 @@ function durableCompositionPool(input: {
         const admitted = owned && (admission ? state.session.status === "running" && !paused : !["aborted", "archived"].includes(state.session.status))
         return response<T>(admitted ? [{ id: state.session.id }] : [], admitted ? 1 : 0)
       }
-      if (statement.replace(/\s+/g, " ") === 'SELECT "id" FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2 FOR UPDATE') {
+      const normalizedSessionLock = statement.replace(/\s+/g, " ").replace(/\s*=\s*/g, "=")
+      const sessionLockHasStatusFence = normalizedSessionLock === 'SELECT "id" FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2 AND "status" NOT IN (\'aborted\',\'archived\') FOR UPDATE'
+      if (sessionLockHasStatusFence || normalizedSessionLock === 'SELECT "id" FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2 FOR UPDATE') {
         const owned = String(params[0]) === state.session.id && String(params[1]) === state.session.userId
+          && (!sessionLockHasStatusFence || !["aborted", "archived"].includes(state.session.status))
         return response<T>(owned ? [{ id: state.session.id }] : [], owned ? 1 : 0)
       }
       if (sql.includes('SELECT "id" FROM "agent_sessions"') && sql.includes("FOR SHARE")) {
