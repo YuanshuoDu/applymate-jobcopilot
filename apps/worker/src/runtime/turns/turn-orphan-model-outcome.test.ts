@@ -167,6 +167,19 @@ describe("private orphan model outcome codec", () => {
       .toBe("orphan_model_outcome_invalid")
   })
 
+  it("rejects an oversized sparse tool-call array before enumeration or element access", () => {
+    const calls: unknown[] = new Array(1_000_000)
+    let enumerations = 0, getterReads = 0
+    Object.defineProperty(calls, "0", { enumerable: true, configurable: true, get: () => { getterReads += 1; return {} } })
+    const guarded = new Proxy(calls, { ownKeys: target => { enumerations += 1; return Reflect.ownKeys(target) } })
+    const base = outcome()
+    if (base.kind !== "completed") throw new Error("fixture outcome mismatch")
+    const oversized = { ...base, result: { ...base.result, toolCalls: guarded as unknown as OrphanModelStepResult["toolCalls"] } }
+    expect(codecError(() => sealOrphanModelOutcome({ identity, outcome: oversized, key }))).toBe("orphan_model_outcome_invalid")
+    expect(enumerations).toBe(0)
+    expect(getterReads).toBe(0)
+  })
+
   it("returns only a fixed safe error code for unavailable seals", () => {
     const sealed = sealOrphanModelOutcome({ identity, outcome: outcome(), key })
     const errorCode = codecError(() => openOrphanModelOutcome({ identity: { ...identity, userId: canary }, sealed, key }))

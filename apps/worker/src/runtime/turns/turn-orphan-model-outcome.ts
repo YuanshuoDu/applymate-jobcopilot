@@ -134,7 +134,7 @@ function validResult(value: unknown): value is OrphanModelStepResult {
   const required = ["text", "reasoningSummary", "toolCalls", "provider", "model", "finishReason", "continuation"]
   if (!exactRecord(value, required, ["planSchemaRejection"]) || !isString(value.text, MAX_ORPHAN_MODEL_OUTCOME_BYTES)
     || !isString(value.reasoningSummary, MAX_ORPHAN_MODEL_OUTCOME_BYTES) || !safeIdentifier(value.provider) || !safeIdentifier(value.model)
-    || (value.finishReason !== "stop" && value.finishReason !== "tool_calls") || !safeArray(value.toolCalls) || value.toolCalls.length > 128
+    || (value.finishReason !== "stop" && value.finishReason !== "tool_calls") || !safeArray(value.toolCalls, 128)
     || !validContinuation(value.continuation)) return false
   const ids = new Set<string>()
   for (const call of value.toolCalls) {
@@ -200,8 +200,8 @@ function exactRecord(value: unknown, required: readonly string[], optional: read
   })
 }
 
-function safeArray(value: unknown): value is unknown[] {
-  if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) return false
+function safeArray(value: unknown, maxLength = MAX_JSON_NODES): value is unknown[] {
+  if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype || value.length > maxLength) return false
   const keys = Reflect.ownKeys(value)
   if (keys.length !== value.length + 1 || keys.some(key => typeof key !== "string")) return false
   for (let index = 0; index < value.length; index += 1) {
