@@ -4,7 +4,9 @@ import type { CompletedFillSubmitReservationBinding } from "../db/reviewed-appli
 import type { CompletedFillPreparation } from "./application-completed-fill-runner.js"
 import type { CompletedFillClaimHandoff } from "./application-completed-fill-admission.js"
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
-import { createFixtureOwnedCompletedFillExecution } from "./application-completed-fill-execution.js"
+import type { CompletedFillBrowserOptions } from "./application-completed-fill-browser.js"
+import { createFixtureOwnedCompletedFillExecution, createFixtureOwnedCompletedFillReadyHandler,
+  type CompletedFillFixtureResumeContext } from "./application-completed-fill-execution.js"
 
 const mocks = vi.hoisted(() => ({
   admission: vi.fn(), prepare: vi.fn(), browser: vi.fn(), consumeBrowser: vi.fn(),
@@ -31,7 +33,8 @@ const handoff = Object.freeze({}) as CompletedFillClaimHandoff
 const ledger = Object.freeze({ scope, ledgerId: "ledger", sourceTurnId: "source", artifactHash: "b".repeat(64),
   generation: 1, dispatchKey: "dispatch", queueLeaseHash: "c".repeat(64) })
 const target = Object.freeze({ workerTaskId: "worker-task", submitPayload: Object.freeze({ applyUrl: "https://boards.greenhouse.io/acme/jobs/1" }) }) as unknown as SubmitOutboxIntent
-const context = Object.freeze({}) as never
+const context = Object.freeze({ taskContext: Object.freeze({ applyUrl: target.submitPayload.applyUrl, resumeTempPath: "fixture-owned-resume.pdf",
+  persona: Object.freeze({ fullName: "Ada Lovelace" }) }) }) as never
 const transport = vi.fn(async () => null)
 type Handler = (scope: Readonly<ApplicationSubmissionStartScope>, binding: CompletedFillSubmitReservationBinding,
   handoff: CompletedFillClaimHandoff) => Promise<void>
@@ -113,6 +116,14 @@ describe("fixture-owned completed Fill execution", () => {
     expect(mocks.admission).toHaveBeenCalledOnce()
     expect(captured?.target).toBe(target)
     expect(captured?.onReady).toEqual(expect.any(Function))
+  })
+
+  it("exposes the same exact ready execution for the guarded Worker constructor", async () => {
+    const handler = createFixtureOwnedCompletedFillReadyHandler({ fixtureOwnedTarget: target, prepareInertTransport: transport })
+    await expect(handler(scope, binding, handoff)).resolves.toBeUndefined()
+    expect(mocks.admission).not.toHaveBeenCalled()
+    expect(mocks.settleSubmit).toHaveBeenCalledWith(mocks.pool, scope, binding,
+      { kind: "browser", result: nextBrowserResult }, ledger)
   })
 
   it("rejects accessor input without evaluating it", () => {
@@ -217,6 +228,33 @@ describe("fixture-owned completed Fill execution", () => {
     })
     await expect(runReady()).resolves.toBeUndefined()
     expect(barrier).toHaveBeenCalledOnce()
+  })
+
+  it("forwards only the verified resume path and canonical first name to the native transport callback", async () => {
+    create()
+    mocks.browser.mockImplementation(async (_context: unknown, options: CompletedFillBrowserOptions) => {
+      await options.prepareTransport({} as never, {} as never, "fixture-token")
+      return nextBrowserResult
+    })
+    await expect(runReady()).resolves.toBeUndefined()
+    expect(transport).toHaveBeenCalledOnce()
+    const args = (transport.mock.calls as unknown as Array<unknown[]>)[0]
+    const resumeContext = args?.[3] as CompletedFillFixtureResumeContext
+    expect(resumeContext).toEqual({ resumeTempPath: "fixture-owned-resume.pdf", firstName: "Ada" })
+    expect(Object.isFrozen(resumeContext)).toBe(true)
+    expect(Object.keys(resumeContext).sort()).toEqual(["firstName", "resumeTempPath"])
+  })
+
+  it("does not prepare a native transport when the ready context URL or required fields drift", async () => {
+    create()
+    nextPreparation = Object.freeze({ ...nextPreparation, context: Object.freeze({ taskContext: Object.freeze({
+      applyUrl: "https://foreign.invalid/apply", resumeTempPath: "fixture-owned-resume.pdf", persona: { firstName: "Ada" },
+    }) }) }) as unknown as CompletedFillPreparation
+    await expect(runReady()).rejects.toThrow("completed_fill_execution_unavailable")
+    expect(dispose).toHaveBeenCalledOnce()
+    expect(mocks.browser).not.toHaveBeenCalled()
+    expect(transport).not.toHaveBeenCalled()
+    expect(mocks.settleSubmit).not.toHaveBeenCalled()
   })
 
   it("joins browser work and cleanup before uncertain settlement", async () => {

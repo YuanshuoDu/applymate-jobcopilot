@@ -1,4 +1,5 @@
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
+import { getPersonaValue } from "../flows/helpers.js"
 import { readCommittedCompletedFillLedgerIdentity } from "./application-completed-fill-claim.js"
 import { settleCompletedFillStop } from "../db/application-completed-fill-stop-outcome.js"
 import { settleCompletedFillSubmission } from "../db/application-completed-fill-submit-outcome.js"
@@ -11,8 +12,13 @@ import { createCompletedFillAdmission, type CompletedFillAdmission, type Complet
 import { runCompletedFillBrowserSession } from "./apply-browser-session.js"
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 import { prepareCompletedFillRun, type CompletedFillPreparation } from "./application-completed-fill-runner.js"
+import type { SubmissionRequestIntent } from "../flows/submission-intent.js"
+import type { Page } from "playwright-core"
 
-type InertTransportFactory = CompletedFillBrowserOptions["prepareTransport"]
+export type CompletedFillFixtureResumeContext = Readonly<{ resumeTempPath: string; firstName: string }>
+export type CompletedFillFixtureTransportFactory = (page: Page, intent: SubmissionRequestIntent, token: string,
+  resumeContext: CompletedFillFixtureResumeContext) => ReturnType<CompletedFillBrowserOptions["prepareTransport"]>
+type InertTransportFactory = CompletedFillFixtureTransportFactory
 type ReadyPreparation = Extract<CompletedFillPreparation, { state: "ready" }>
 type FailedPreparation = Extract<CompletedFillPreparation, { state: "post_claim_unavailable" }>
 type BrowserHint = "stopped" | "uncertain" | "acknowledged_and_received"
@@ -28,16 +34,33 @@ export function createFixtureOwnedCompletedFillExecution(input: Readonly<{
 }>): CompletedFillAdmission {
   const parsed = readExecutionInput(input)
   if (!parsed) throw new Error("completed_fill_execution_unavailable")
-  const { target, prepareInertTransport, afterArmed } = parsed
-  return createCompletedFillAdmission({ target, onReady: async (scope, binding, handoff) => {
-    await executeOwnedAttempt(scope, binding, handoff, prepareInertTransport, afterArmed)
-  } })
+  return createCompletedFillAdmission({ target: parsed.target, onReady: createReadyHandler(parsed) })
+}
+
+/** Supplies the exact ready handler to the separately guarded Worker constructor. */
+export function createFixtureOwnedCompletedFillReadyHandler(input: Readonly<{
+  fixtureOwnedTarget: SubmitOutboxIntent
+  prepareInertTransport: InertTransportFactory
+  afterArmed?: CompletedFillBrowserOptions["afterArmed"]
+}>): (scope: Readonly<ApplicationSubmissionStartScope>, binding: CompletedFillSubmitReservationBinding,
+  handoff: CompletedFillClaimHandoff) => Promise<void> {
+  const parsed = readExecutionInput(input)
+  if (!parsed) throw new Error("completed_fill_execution_unavailable")
+  return createReadyHandler(parsed)
+}
+
+type ParsedExecutionInput = NonNullable<ReturnType<typeof readExecutionInput>>
+function createReadyHandler(parsed: ParsedExecutionInput) {
+  return async (scope: Readonly<ApplicationSubmissionStartScope>, binding: CompletedFillSubmitReservationBinding,
+    handoff: CompletedFillClaimHandoff) => executeOwnedAttempt(scope, binding, handoff, parsed.target,
+      parsed.prepareInertTransport, parsed.afterArmed)
 }
 
 async function executeOwnedAttempt(
   scope: Readonly<ApplicationSubmissionStartScope>,
   binding: CompletedFillSubmitReservationBinding,
   handoff: CompletedFillClaimHandoff,
+  target: SubmitOutboxIntent,
   prepareInertTransport: InertTransportFactory,
   afterArmed: CompletedFillBrowserOptions["afterArmed"],
 ): Promise<void> {
@@ -55,7 +78,7 @@ async function executeOwnedAttempt(
     return
   }
 
-  await executeReadyBrowser(scope, binding, preparation, prepareInertTransport, afterArmed, ledger)
+  await executeReadyBrowser(scope, binding, preparation, target, prepareInertTransport, afterArmed, ledger)
 }
 
 async function settlePreparationFailure(
@@ -69,16 +92,23 @@ async function settlePreparationFailure(
 
 async function executeReadyBrowser(
   scope: Readonly<ApplicationSubmissionStartScope>, binding: CompletedFillSubmitReservationBinding,
-  preparation: ReadyPreparation, prepareInertTransport: InertTransportFactory,
+  preparation: ReadyPreparation, target: SubmitOutboxIntent, prepareInertTransport: InertTransportFactory,
   afterArmed: CompletedFillBrowserOptions["afterArmed"],
   ledger: NonNullable<ReturnType<typeof readCommittedCompletedFillLedgerIdentity>>,
 ): Promise<void> {
   const pool = preparation.pool
+  const resumeContext = readFixtureResumeContext(preparation, target.submitPayload.applyUrl)
+  if (!resumeContext) {
+    await disposeSafely(preparation.dispose)
+    throw new Error("completed_fill_execution_unavailable")
+  }
   let browserResult: unknown
   let cleaned = false
   try {
     browserResult = await runCompletedFillBrowserSession(preparation.context, {
-      scope, completedFillBinding: binding, prepareTransport: prepareInertTransport, ...(afterArmed ? { afterArmed } : {}),
+      scope, completedFillBinding: binding,
+      prepareTransport: (page, intent, token) => prepareInertTransport(page, intent, token, resumeContext),
+      ...(afterArmed ? { afterArmed } : {}),
     })
   } finally {
     // The browser session joins route work before resolving; only then may its owned files be removed.
@@ -102,6 +132,16 @@ async function executeReadyBrowser(
   const outcome = await settleCompletedFillSubmission(pool, scope, binding, { kind: "browser", result: browserResult }, ledger)
   if (outcome !== (hint === "uncertain" ? "uncertain" : "submitted")) throw new Error("completed_fill_execution_unavailable")
   if (!cleaned) throw new Error("completed_fill_execution_unavailable")
+}
+
+function readFixtureResumeContext(preparation: ReadyPreparation, applyUrl: string): CompletedFillFixtureResumeContext | null {
+  const task = preparation.context.taskContext
+  const resumeTempPath = task?.resumeTempPath
+  const firstName = task ? getPersonaValue(task.persona, "firstName") : ""
+  if (!task || task.applyUrl !== applyUrl || typeof resumeTempPath !== "string" || !resumeTempPath.trim() || resumeTempPath.length > 4_096
+    || resumeTempPath !== resumeTempPath.trim() || typeof firstName !== "string" || !firstName.trim()
+    || firstName.length > 256 || firstName !== firstName.trim() || /[\u0000-\u001f\u007f]/.test(firstName)) return null
+  return Object.freeze({ resumeTempPath, firstName })
 }
 
 function sameAuthority(
