@@ -6,6 +6,7 @@ import { createObservedEvidenceIndex, hydrateObservedEvidence, parseAndBindStruc
 import { observedJobLocationProjection } from "./child-observed-job-facts.js"
 import { hasScoutArchivePrivateSelectionContext, isScoutJobGetArchiveTask, isTypedScoutJobGetArchiveNode } from "./task-graph-pg-job-get-archive.js"
 import { loadTaskGraphCurrentScoutReceipts, loadTaskGraphVerificationReceipts } from "./task-graph-pg-verification-receipts.js"
+import type { ChildWaitResumeLease } from "./child-resume-consumed-wait.js"
 import { taskGraphEvidenceDigest, type TaskGraphVerificationScope } from "./task-graph-pg-verification-receipt-validation.js"
 import { taskGraphJobDescriptionConflict, taskGraphJobDescriptionDependencyNodeKeys, taskGraphJobDescriptionWitnesses, type TaskGraphJobDescriptionWitnesses } from "./task-graph-job-description-proof.js"
 import { TASK_GRAPH_EMPTY_ANALYST_VERIFIER_VERSION, TASK_GRAPH_VERIFIER_VERSION, type TaskGraphVerificationDependencyBinding, type TaskGraphVerificationReport } from "./task-graph-verification-report.js"
@@ -20,6 +21,7 @@ type Row = Record<string, unknown>
 const MAX_ROLE_RESULT_BYTES = 8 * 1024
 type VerifyTaskGraphInput = Readonly<{
   scope: TaskGraphVerificationScope
+  currentOwnerId?: string
   snapshot: TaskGraphSnapshot
   node: StoredTaskGraphNode
   structuredResult: unknown
@@ -52,11 +54,18 @@ async function verifyTaskGraphEvidenceForStatus(client: Queryable, input: Verify
   if (storedNode.verificationDisposition !== "typed" || !contract || !role || contract.role !== role) return unavailable(contract, "contract_invalid")
   const requiresObservedLocation = role === "scout" && (input.includeObservedLocation === true || contract.criteria.some(item => item.check.kind === "candidate_location_in"))
   if (!validScope(input.scope)) return unavailable(contract, "canonical_evidence_invalid")
-  const taskRows = await client.query(`SELECT task."id", task."sessionId", task."turnId", task."rootTaskId", task."parentTaskId", turn."rootTaskId" AS "turnRootTaskId", task."attemptCount", task."status", task."role", task."taskType", task."context", task."allowedActions", task."failureReason", task."result", session."userId" AS "userId", turn."source" AS "turnSource", turn."executionMode" AS "turnExecutionMode", turn."input" AS "turnInput" FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId" JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId" WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4 AND turn."rootTaskId" = $4 AND task."parentTaskId" = $5 AND session."userId" = $6 AND turn."userId" = $6`,
+  const taskRows = await client.query(`SELECT task."id", task."sessionId", task."turnId", task."rootTaskId", task."parentTaskId", turn."rootTaskId" AS "turnRootTaskId", task."attemptCount", task."status", task."role", task."taskType", task."context", task."allowedActions", task."failureReason", task."result", task."leaseOwner", task."leaseExpiresAt", clock_timestamp() AS "checkedAt", session."userId" AS "userId", turn."source" AS "turnSource", turn."executionMode" AS "turnExecutionMode", turn."input" AS "turnInput" FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId" JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId" WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4 AND turn."rootTaskId" = $4 AND task."parentTaskId" = $5 AND session."userId" = $6 AND turn."userId" = $6`,
   [input.scope.taskId, input.scope.sessionId, input.scope.turnId, input.scope.rootTaskId, input.scope.parentTaskId, input.scope.userId])
   const task = taskRows.rows[0] as Row | undefined
   if (!task || task.status !== expectedStatus || task.role !== role || task.turnRootTaskId !== input.scope.rootTaskId || Number(task.attemptCount) !== input.scope.attemptCount
     || expectedStatus === "failed" && task.failureReason !== "task_graph_verification_failed" && task.failureReason !== "task_graph_verification_unverified") return unavailable(contract, "canonical_evidence_invalid")
+  const leaseExpiresAt = task.leaseExpiresAt instanceof Date ? task.leaseExpiresAt : task.leaseExpiresAt == null ? undefined : new Date(String(task.leaseExpiresAt))
+  const leaseCheckedAt = task.checkedAt instanceof Date ? task.checkedAt : task.checkedAt == null ? undefined : new Date(String(task.checkedAt))
+  if (input.currentOwnerId !== undefined && (!strictText(input.currentOwnerId) || expectedStatus !== "running" || task.leaseOwner !== input.currentOwnerId
+    || !leaseExpiresAt || !leaseCheckedAt || !Number.isFinite(leaseExpiresAt.getTime()) || !Number.isFinite(leaseCheckedAt.getTime()) || leaseExpiresAt <= leaseCheckedAt)) return unavailable(contract, "canonical_evidence_invalid")
+  const archiveReadbackLease: ChildWaitResumeLease | undefined = input.currentOwnerId && leaseExpiresAt
+    ? { id: input.scope.taskId, userId: input.scope.userId, sessionId: input.scope.sessionId, turnId: input.scope.turnId,
+      rootTaskId: input.scope.rootTaskId, ownerId: input.currentOwnerId, attemptCount: input.scope.attemptCount, leaseExpiresAt } : undefined
   if (expectedStatus !== "running" && !persistedStructuredResultMatches(task.result, input.structuredResult)) return unavailable(contract, "result_invalid")
   try {
     if (expectedStatus === "running" && role === "analyst" && contract.criteria.some(item => item.check.kind === "findings_cover_each_scout_candidates_gte")) {
@@ -94,8 +103,9 @@ async function verifyTaskGraphEvidenceForStatus(client: Queryable, input: Verify
     const currentScout = isTypedScoutJobGetArchiveNode(storedNode) && input.scope.exclusiveBeforeOrdinal === undefined
       && isScoutJobGetArchiveTask({ role: task.role, taskType: task.taskType, allowedActions: task.allowedActions },
         hasScoutArchivePrivateSelectionContext(task.context))
-    const loadCurrentReceipts = currentScout ? loadTaskGraphCurrentScoutReceipts : loadTaskGraphVerificationReceipts
-    const receipts = priorScoutReceipts ?? await loadCurrentReceipts(client, input.scope)
+    const receipts = priorScoutReceipts ?? (currentScout
+      ? await loadTaskGraphCurrentScoutReceipts(client, input.scope, archiveReadbackLease)
+      : await loadTaskGraphVerificationReceipts(client, input.scope))
     const index = createObservedEvidenceIndex()
     hydrateObservedEvidence(index, receipts.evidenceObservations)
     if (index.conflicts.size > 0) return unavailable(contract, "canonical_evidence_ambiguous")

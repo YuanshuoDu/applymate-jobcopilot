@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 const sourceLifecycle = vi.hoisted(() => ({ inspect: vi.fn() }))
 vi.mock("./child-resume-source-wait-lifecycle.js", () => ({ inspectChildWaitSourceLifecycle: sourceLifecycle.inspect }))
 
-import { loadChildConsumedWaitResume } from "./child-resume-consumed-wait.js"
+import { loadChildConsumedWaitResume, proveNormallyConsumedWaitStep } from "./child-resume-consumed-wait.js"
 import { loadChildWaitCallRecovery } from "./child-resume-wait-call-recovery.js"
 import { childWaitClaimEventKey } from "./child-durable-wait-replay.js"
 import { SPONSORSHIP_OBSERVATION_PUBLIC_SCHEMA } from "./sponsorship-observation-contract.js"
@@ -28,7 +28,8 @@ function fixture(options: { ids?: string[]; targetIds?: unknown; inputIds?: unkn
   mode?: unknown; inputMode?: unknown; requestMode?: unknown; status?: unknown; outcomeStatus?: unknown; sourceAttempt?: number;
   matchedIds?: unknown; outcomeMatchedIds?: unknown; taskStatuses?: unknown[]; targetRole?: string; targetTaskType?: string;
   targetStatus?: string; includeSponsorshipFrame?: boolean; waitId?: string; inputTimeoutMs?: unknown; requestTimeoutMs?: unknown;
-  deadlineAt?: string | Date; receiptDeadlineAt?: string; missingReceipt?: boolean; sourceLifecycleMarker?: boolean; note?: string } = {}) {
+  deadlineAt?: string | Date; receiptDeadlineAt?: string; missingReceipt?: boolean; sourceLifecycleMarker?: boolean; note?: string;
+  sourceStepStatus?: string; sourceTaskAttempt?: number; sourceOwnerId?: string; duplicateSourceWait?: boolean } = {}) {
   const ids = options.ids ?? [phoneId], targetIds = options.targetIds ?? ids
   const deadlineAt = options.deadlineAt ?? "2026-10-22T10:05:00.000Z"
   const deadlineIso = deadlineAt instanceof Date ? deadlineAt.toISOString() : deadlineAt
@@ -60,6 +61,12 @@ function fixture(options: { ids?: string[]; targetIds?: unknown; inputIds?: unkn
   const queries: string[] = []
   const client = { async query(sql: string) {
     queries.push(sql)
+    if (sql.includes('AS "hasRecoveryMarker"')) {
+      const source = { waitId, hasRecoveryMarker: Boolean(options.sourceLifecycleMarker), stepStatus: options.sourceStepStatus ?? "waiting_for_tool",
+        attempt: options.sourceAttempt ?? 1, attemptCount: options.sourceTaskAttempt ?? child.attemptCount, taskStatus: "running",
+        leaseOwner: options.sourceOwnerId ?? child.ownerId, leaseExpiresAt: child.leaseExpiresAt }
+      return { rows: options.duplicateSourceWait ? [source, { ...source, waitId: "wait-duplicate" }] : [source], rowCount: options.duplicateSourceWait ? 2 : 1 }
+    }
     if (sql.includes("WITH latest_wait AS")) return { rows: [row], rowCount: 1 }
     if (sql.includes('task."id" = ANY($1::text[])')) return { rows: targets, rowCount: targets.length }
     throw new Error(`unexpected query: ${sql}`)
@@ -171,6 +178,48 @@ describe("consumed child wait resume", () => {
     expect(fake.queries[0]).toContain('wait."resolvedAt"')
     expect(sourceLifecycle.inspect).toHaveBeenCalledWith(fake.client, child,
       expect.objectContaining({ resolvedAt: fake.row.resolvedAt }), "step-1", expect.anything())
+  })
+
+  it("proves a normally consumed wait only for the exact current Step, attempt, and owner", async () => {
+    const fake = fixture()
+    await expect(proveNormallyConsumedWaitStep(fake.client as never, child, "step-1")).resolves.toEqual({
+      schemaVersion: "agent-harness.v2.child-consumed-wait-step-proof.v1", waitId: "wait-1", stepId: "step-1",
+      attempt: 1, toolCallId: "call-1", sourceResultItemId: "item-result-1", outcomeStatus: "ready",
+      continuationStepId: "step-2", continuationOrdinal: 1,
+    })
+    expect(fake.queries[0]).toContain('task."leaseOwner" = $8')
+    expect(fake.queries[0]).toContain('step."attempt" = $6 AND step."status" = \'waiting_for_tool\'')
+    expect(fake.queries[1]).toContain('wait."status" IN (\'ready\', \'timed_out\')')
+    expect(fake.queries[1]).toContain('wait."suspendedAt" IS NOT NULL AND wait."consumedAt" IS NOT NULL')
+    expect(sourceLifecycle.inspect).toHaveBeenCalledWith(fake.client, child, expect.objectContaining({ status: "ready" }), "step-1", expect.anything())
+  })
+
+  it("proves a normally consumed timed-out wait through the same continuation", async () => {
+    const fake = fixture({ status: "timed_out", outcomeStatus: "timed_out", matchedIds: [], outcomeMatchedIds: [],
+      deadlineAt: "2000-01-01T00:00:00.000Z", taskStatuses: ["running"], targetStatus: "running" })
+    await expect(proveNormallyConsumedWaitStep(fake.client as never, child, "step-1"))
+      .resolves.toMatchObject({ waitId: "wait-1", stepId: "step-1", attempt: child.attemptCount,
+        outcomeStatus: "timed_out", continuationStepId: "step-2" })
+    expect(sourceLifecycle.inspect).toHaveBeenCalledWith(fake.client, child, expect.objectContaining({ status: "timed_out" }), "step-1", expect.anything())
+  })
+
+  it.each([
+    ["recovered marker", { sourceLifecycleMarker: true }],
+    ["wrong Step status", { sourceStepStatus: "completed" }],
+    ["old source attempt", { sourceAttempt: 1, sourceTaskAttempt: 2 }],
+    ["different lease owner", { sourceOwnerId: "other-worker" }],
+    ["duplicate wait rows", { duplicateSourceWait: true }],
+  ])("rejects %s as a completed-Step substitute", async (_label, options) => {
+    const fake = fixture(options)
+    await expect(proveNormallyConsumedWaitStep(fake.client as never, child, "step-1"))
+      .rejects.toThrow("child_resume_wait_tool_call_conflict")
+  })
+
+  it("rejects a wait without a persisted real tool result", async () => {
+    const fake = fixture({ missingReceipt: true })
+    sourceLifecycle.inspect.mockResolvedValue({ state: "unreconciled", toolCallId: "call-1", callItemId: "source-call-1" })
+    await expect(proveNormallyConsumedWaitStep(fake.client as never, child, "step-1"))
+      .rejects.toThrow("child_resume_wait_tool_call_conflict")
   })
 
   it("compares a PostgreSQL Date deadline at millisecond precision", async () => {

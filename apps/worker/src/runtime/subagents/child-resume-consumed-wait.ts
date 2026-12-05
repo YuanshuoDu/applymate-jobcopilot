@@ -7,6 +7,18 @@ import { inspectChildWaitSourceLifecycle } from "./child-resume-source-wait-life
 
 type QueryClient = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
+export type ChildWaitResumeLease = Pick<SubagentLease, "id" | "userId" | "sessionId" | "turnId" | "rootTaskId" | "ownerId" | "attemptCount" | "leaseExpiresAt">
+export type ChildConsumedWaitStepProof = Readonly<{
+  schemaVersion: "agent-harness.v2.child-consumed-wait-step-proof.v1"
+  waitId: string
+  stepId: string
+  attempt: number
+  toolCallId: string
+  sourceResultItemId: string
+  outcomeStatus: "ready" | "timed_out"
+  continuationStepId: string
+  continuationOrdinal: number
+}>
 const TERMINAL = new Set(["completed", "failed", "interrupted", "cancelled", "closed", "passed", "skipped"])
 const TASK_STATUSES = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user", ...TERMINAL])
 
@@ -81,7 +93,7 @@ function validReceipt(row: Row, ids: readonly string[], toolCallId: string): boo
 }
 
 /** Loads an already-consumed child wait through its exact persisted continuation. */
-export async function loadChildConsumedWaitResume(client: QueryClient, lease: SubagentLease, waitId?: string): Promise<DurableWaitResume | undefined> {
+export async function loadChildConsumedWaitResume(client: QueryClient, lease: ChildWaitResumeLease, waitId?: string): Promise<DurableWaitResume | undefined> {
   if (waitId !== undefined && (!waitId.trim() || waitId !== waitId.trim())) throw new Error("child_resume_wait_lineage")
   const waitIdParam = waitId === undefined ? "" : 'AND candidateWait."id" = $7'
   const exactWaitId = waitId === undefined ? "" : 'AND wait."id" = $7'
@@ -176,4 +188,53 @@ export async function loadChildConsumedWaitResume(client: QueryClient, lease: Su
     || lifecycle.resultItemId !== row.sourceItemId) throw new Error("child_resume_wait_tool_call_conflict")
   return { waitId: String(row.waitId), stepId, attempt, ordinal, toolCallId, sourceItemId,
     input: safeSubagentWaitJson(input, 8_192), output, continuationStepId, continuationOrdinal }
+}
+
+/** Proves one normally consumed wait for a waiting Step under the same live owner and attempt. */
+export async function proveNormallyConsumedWaitStep(client: QueryClient, lease: ChildWaitResumeLease,
+  stepId: string): Promise<ChildConsumedWaitStepProof | undefined> {
+  if (!stepId.trim() || stepId !== stepId.trim() || !lease.turnId || !lease.ownerId.trim()
+    || !Number.isSafeInteger(lease.attemptCount) || lease.attemptCount < 1
+    || !(lease.leaseExpiresAt instanceof Date) || !Number.isFinite(lease.leaseExpiresAt.getTime())) {
+    throw new Error("child_resume_wait_lineage")
+  }
+  const rows = (await client.query<Row>(`SELECT wait."id" AS "waitId", (wait."result" ? 'sourceLifecycleRecovery') AS "hasRecoveryMarker",
+      step."status" AS "stepStatus", step."attempt", task."attemptCount", task."status" AS "taskStatus",
+      task."leaseOwner", task."leaseExpiresAt"
+    FROM "agent_wait_conditions" AS wait
+    JOIN "agent_steps" AS step ON step."id" = wait."stepId" AND step."sessionId" = wait."sessionId"
+      AND step."turnId" = wait."turnId" AND step."taskId" = wait."parentTaskId"
+    JOIN "sub_agent_tasks" AS task ON task."id" = wait."parentTaskId" AND task."sessionId" = wait."sessionId" AND task."turnId" = wait."turnId"
+    JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
+    JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+    JOIN "sub_agent_tasks" AS root ON root."id" = task."rootTaskId" AND root."sessionId" = task."sessionId" AND root."turnId" = task."turnId"
+    WHERE wait."userId" = $1 AND wait."sessionId" = $2 AND wait."turnId" = $3 AND wait."parentTaskId" = $4
+      AND wait."stepId" = $7 AND task."rootTaskId" = $5 AND turn."rootTaskId" = $5
+      AND session."userId" = $1 AND turn."userId" = $1 AND session."status" NOT IN ('aborted', 'archived')
+      AND task."status" = 'running' AND task."leaseOwner" = $8 AND task."attemptCount" = $6
+      AND date_trunc('milliseconds', task."leaseExpiresAt") = date_trunc('milliseconds', $9::timestamptz)
+      AND task."leaseExpiresAt" > clock_timestamp()
+      AND task."interruptRequestedAt" IS NULL AND step."attempt" = $6 AND step."status" = 'waiting_for_tool'
+    ORDER BY wait."createdAt" DESC, wait."id" DESC LIMIT 2 FOR SHARE OF wait, step, task`,
+  [lease.userId, lease.sessionId, lease.turnId, lease.id, lease.rootTaskId, lease.attemptCount, stepId, lease.ownerId, lease.leaseExpiresAt])).rows
+  if (rows.length === 0) return undefined
+  if (rows.length !== 1) throw new Error("child_resume_wait_tool_call_conflict")
+  const row = rows[0]!
+  const waitId = typeof row.waitId === "string" ? row.waitId : ""
+  if (!waitId || row.hasRecoveryMarker !== false || row.stepStatus !== "waiting_for_tool"
+    || Number(row.attempt) !== lease.attemptCount || Number(row.attemptCount) !== lease.attemptCount
+    || row.taskStatus !== "running" || row.leaseOwner !== lease.ownerId
+    || !(row.leaseExpiresAt instanceof Date) || row.leaseExpiresAt.getTime() !== lease.leaseExpiresAt.getTime()) {
+    throw new Error("child_resume_wait_tool_call_conflict")
+  }
+  const resume = await loadChildConsumedWaitResume(client, lease, waitId)
+  if (!resume || resume.waitId !== waitId || resume.stepId !== stepId || resume.attempt !== lease.attemptCount
+    || !resume.toolCallId.trim() || !resume.sourceItemId.trim() || resume.sourceItemId.startsWith("recovered-wait-result:")) {
+    throw new Error("child_resume_wait_tool_call_conflict")
+  }
+  const outcomeStatus = waitObject(resume.output).status
+  if (outcomeStatus !== "ready" && outcomeStatus !== "timed_out") throw new Error("child_resume_wait_tool_call_conflict")
+  return { schemaVersion: "agent-harness.v2.child-consumed-wait-step-proof.v1", waitId, stepId,
+    attempt: resume.attempt, toolCallId: resume.toolCallId, sourceResultItemId: resume.sourceItemId, outcomeStatus,
+    continuationStepId: resume.continuationStepId, continuationOrdinal: resume.continuationOrdinal }
 }

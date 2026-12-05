@@ -571,9 +571,11 @@ describe("subagent PostgreSQL lifecycle helpers", () => {
     const verify = vi.spyOn(taskGraphVerification, "verifyTaskGraphNodeEvidence").mockResolvedValue({
       verified: true, report, structuredResult,
     } as never)
+    const client = { query: vi.fn() }
     try {
-      const result = await prepareTaskGraphFinish({ query: vi.fn() } as never, {
+      const result = await prepareTaskGraphFinish(client as never, {
         taskId: "child-1", sessionId: "session-1", attemptCount: 1, status: "completed", retry: false,
+        ownerId: "worker-1",
         result: JSON.stringify({
           status: "completed", stepCount: 2, toolCallCount: 1, finalItemId: "final-item", finalText, structuredResult,
           taskGraphVerificationReport: { forged: true }, verificationReport: { forged: true }, taskGraphRepairReceipt: { forged: true },
@@ -587,6 +589,7 @@ describe("subagent PostgreSQL lifecycle helpers", () => {
       expect(persisted.taskGraphVerificationReport).toEqual(report)
       expect(persisted.verificationReport).toBeUndefined()
       expect(persisted.taskGraphRepairReceipt).toBeUndefined()
+      expect(verify).toHaveBeenCalledWith(client, expect.objectContaining({ currentOwnerId: "worker-1" }))
     } finally {
       prepare.mockRestore()
       verify.mockRestore()
