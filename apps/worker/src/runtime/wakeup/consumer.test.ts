@@ -409,7 +409,7 @@ describe("Agent wakeup consumer", () => {
           status: authorized ? "filling" : "waiting_for_authorization", checkpoint: authorized ? "submission_authorized" : "form_filled",
           workerTaskId: authorized ? "submission_1" : null }]
       }
-      if (sql.includes('FROM "application_task_events"')) {
+      if (sql.includes('SELECT "id","type","actor","body","data","createdAt" FROM "application_task_events"')) {
         expect(params).toEqual([identity.applicationTaskId, receipt.type, receipt.id, turnId, waitId])
         return [{ ...receipt, createdAt: stamp }]
       }

@@ -204,10 +204,15 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
         const [turnId, sessionId, ownerId, startedAt, leaseMs] = values
         state.claimAttempts.push({ turnId: String(turnId), sessionId: String(sessionId), ownerId: String(ownerId) })
         if (state.turn.status !== "queued" || state.turn.id !== turnId || state.turn.sessionId !== sessionId) return none
-        if (!normalizedSql.includes('NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($6, $7))')) {
+        if (!normalizedSql.includes('NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($6, $7) OR left("idempotencyKey", length($8)) = $8)')
+          || !normalizedSql.includes('NOT EXISTS (SELECT 1 FROM "application_task_events" AS event JOIN "application_tasks" AS app'))
+          || values.length !== 8 || values[5] !== `reviewed-fill-terminal-only:${state.turn.id}`
+          || values[6] !== `reviewed-fill-terminal-only-recovery:${state.turn.id}`
+          || values[7] !== `active-reviewed-fill-reclaim:v1:${state.turn.id}:`) {
           throw new Error("Turn claim fixture expected the private completion fence")
         }
-        if (state.outbox && values.slice(5, 7).includes(state.outbox.idempotencyKey)) return none
+        if (state.outbox && (values.slice(5, 7).includes(state.outbox.idempotencyKey)
+          || state.outbox.idempotencyKey.startsWith(String(values[7])))) return none
         state.turn.status = "in_progress"
         state.turn.leaseOwnerId = String(ownerId)
         state.turn.leaseVersion += 1

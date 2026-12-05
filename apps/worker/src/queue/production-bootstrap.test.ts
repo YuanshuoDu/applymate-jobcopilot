@@ -249,7 +249,7 @@ function durableCompositionPool(input: {
       }
       if (statement === "COMMIT" || statement === "ROLLBACK") {
         state.chronologyTransaction = null
-        return response<T>([], 1)
+        return { ...response<T>([], 1), command: statement }
       }
       if (sql.includes("set_config")) return response<T>([], 1)
       if (statement === "SELECT pg_advisory_xact_lock(hashtextextended($1::text || $2::text, 0))") {
@@ -468,6 +468,16 @@ function durableCompositionPool(input: {
           activeReviewedFillReclaim: state.outbox.some(item => String(item.idempotencyKey).startsWith(String(params[2]))),
           capturedReviewedFillGeneration: false,
         }])
+      }
+      if (sql.includes('AS reclaim') && sql.includes('AS captured') && sql.includes('AS linked')) {
+        const turnId = state.turn.id
+        const dispatch = state.outbox.find(item => item.topic === "agent.turn.dispatch" && item.publishedAt == null)
+        if (params.length !== 6 || params[0] !== `active-reviewed-fill-reclaim:v1:${turnId}:`
+          || params[1] !== turnId || params[2] !== state.turn.sessionId || params[3] !== state.turn.userId
+          || !dispatch || params[4] !== dispatch.id || params[5] !== dispatch.idempotencyKey) {
+          throw new Error("Unexpected active-dispatch marker scope in durable composition fixture")
+        }
+        return response<T>([{ reclaim: false, captured: false, linked: false }])
       }
       if (sql.includes('SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload" FROM "agent_outbox"')) {
         return response<T>(state.outbox.filter(item => String(item.idempotencyKey) === String(params[0])))
