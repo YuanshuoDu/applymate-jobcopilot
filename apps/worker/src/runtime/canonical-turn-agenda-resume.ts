@@ -7,6 +7,8 @@ import {
   parseCognitiveAgendaReceipt, type CognitiveAgendaReceipt,
 } from "./turns/cognitive-agenda-receipt.js"
 import type { TurnLease } from "./turns/lease.js"
+import type { ExecutionOwnerFence } from "./execution-owner.js"
+import { prepareRetiredStartedSuccessorResume } from "./turns/turn-retired-agenda-resume.js"
 
 type Row = Record<string, unknown>
 type Scope = Readonly<Pick<TurnLease, "userId" | "sessionId" | "turnId"> & { rootTaskId: string }>
@@ -87,6 +89,26 @@ function closedStepSequence(events: readonly Row[], scope: Scope, step: Step): b
       && Number.isSafeInteger(payload.toolCallCount) && Number(payload.toolCallCount) >= 0))) return null
   const agendaSequence = sequence(agenda.sequence), closedSequence = sequence(close.sequence)
   return agendaSequence !== null && closedSequence !== null && closedSequence > agendaSequence ? closedSequence : null
+}
+
+export async function prepareRetiredStartedSuccessorCandidate(input: {
+  client: QueryClient; owner: ExecutionOwnerFence; ordinaryObjective?: Scope; proofHint: boolean; steps: readonly Row[];
+  events: readonly Row[]; receipt?: CognitiveAgendaReceipt; nextOrdinal?: number
+}) {
+  if (!input.ordinaryObjective) return null
+  const previous = input.steps.at(-2), latest = input.steps.at(-1)
+  if (previous?.taskId !== input.owner.rootTaskId || previous.status !== "interrupted" || previous.errorCode !== "agenda_superseded_by_steer"
+    || latest?.taskId !== input.owner.rootTaskId || latest.status !== "streaming") return null
+  if (!input.proofHint || !input.receipt || !Number.isSafeInteger(input.nextOrdinal) || typeof previous.id !== "string" || typeof latest.id !== "string") {
+    throw new Error("retired_agenda_resume_fence_invalid")
+  }
+  const agenda = input.receipt.stepId === latest.id ? input.events.find(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE
+    && eventPayload(event.payload).stepId === latest.id) : undefined
+  if (input.receipt.stepId === latest.id && typeof agenda?.id !== "string") throw new Error("retired_agenda_resume_fence_invalid")
+  const proof = await prepareRetiredStartedSuccessorResume(input.client, input.owner, previous.id, latest.id, input.nextOrdinal as number,
+    typeof agenda?.id === "string" ? agenda.id : undefined)
+  if (!proof) throw new Error("retired_agenda_resume_fence_invalid")
+  return proof
 }
 
 async function hasPreModelSuccessor(client: QueryClient, scope: Scope, previous: Step, latest: Step, closed: bigint): Promise<boolean> {
@@ -199,12 +221,15 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
   steps: readonly Row[]
   events: readonly Row[]
   ordinaryObjective: Scope | undefined
+  retiredStartedSuccessor?: boolean
 }>): Promise<"current" | "historical"> {
   const { receipt, steps, events, ordinaryObjective: scope } = input
   if (!receipt?.resumeFence || matchesFence(receipt, steps.at(-1))) return "current"
+  const previous = steps.at(-2), latest = steps.at(-1)
+  if (input.retiredStartedSuccessor && scope && previous?.status === "interrupted"
+    && previous.errorCode === "agenda_superseded_by_steer" && latest?.status === "streaming" && matchesFence(receipt, previous)) return "historical"
 
   // Child Steps share the Turn's physical ordinal sequence. Only the scoped Root rows establish adjacency.
-  const previous = steps.at(-2), latest = steps.at(-1)
   if (scope && previous?.status === "completed" && previous.errorCode === null && latest?.status === "streaming"
     && receipt.schemaVersion === COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION && matchesFence(receipt, previous)) {
     const priorStep = parseStep(previous, scope.rootTaskId), successor = parseStep(latest, scope.rootTaskId)

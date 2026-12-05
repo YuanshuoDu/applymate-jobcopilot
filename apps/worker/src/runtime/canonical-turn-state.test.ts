@@ -885,6 +885,32 @@ describe("loadCanonicalTurnState", () => {
     } finally { prepare.mockRestore() }
   })
 
+  it.each(["COMMIT", "ROLLBACK", "lost"] as const)("activates the committed successor only after confirmed %s", async outcome => {
+    const afterCommit = vi.fn(), successor = { stepId: "step-2", ordinal: 1, inputThroughSequence: 6n, consumedInputIds: ["steer"],
+      startEventId: "successor-start", priorConsumedInputIds: ["input-1"], previousReceiptJson: "{}" }
+    const proof = { stepId: "step-1", closeId: "close", nextOrdinal: 2, successor }
+    const prepare = vi.spyOn(retiredAgenda, "prepareRetiredStartedSuccessorResume").mockResolvedValue({ proof, afterCommit })
+    const common = { attempt: 1, taskId: "root-1", inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
+    const steps = [{ ...common, id: "step-1", ordinal: 0, status: "interrupted", errorCode: "agenda_superseded_by_steer", inputThroughSequence: "4", consumedInputIds: ["input-1"] },
+      { ...common, id: "step-2", ordinal: 1, status: "streaming", errorCode: null, inputThroughSequence: "6", consumedInputIds: ["steer"] }]
+    const fake = pool({ proofHint: true, ...(outcome === "lost" ? { commitError: true } : { commitTag: outcome }),
+      turn: { source: "user", executionMode: "canonical_task_graph", input: { goal: "Find jobs", clientMessageId: "start",
+        content: [{ type: "text", text: "Find jobs" }], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, rootTaskId: "root-1",
+        contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+      steps, events: [agendaEvent("20", {}, { inputThroughSequence: 4n, consumedInputIds: ["input-1"] })] })
+    try {
+      if (outcome === "COMMIT") {
+        await expect(loadCanonicalTurnState(fake, lease)).resolves.toMatchObject({ resume: { retiredAgendaStep: proof } })
+        expect(afterCommit).toHaveBeenCalledOnce()
+      } else {
+        await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow()
+        expect(afterCommit).not.toHaveBeenCalled()
+        expect(fake.client.release).toHaveBeenCalledWith(true)
+      }
+      expect(prepare).toHaveBeenCalledOnce()
+    } finally { prepare.mockRestore() }
+  })
+
   it("refuses an eligible matching Step if the unlocked candidate hint disappeared", async () => {
     const prepare = vi.spyOn(agendaProof, "prepareCommittedAgendaStep")
     const step = { id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",

@@ -15,6 +15,7 @@ import type { TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment
 import type { TurnEngineQueryClient } from "./turn-engine-owner-sql.js"
 import type { CognitiveAgendaReceipt } from "./cognitive-agenda-receipt.js"
 import type { TurnEngineToolExecutor } from "./turn-engine-tool-executor.js"
+import type { ProviderResultUnknownCommit } from "./turn-provider-result-unknown-terminal.js"
 export type { TurnEngineToolExecutor } from "./turn-engine-tool-executor.js"
 export type TurnEngineItemType = "agent_message" | "reasoning_summary" | "tool_call" | "tool_result" | "question" | "error"
 export type TurnEngineItemPhase = "commentary" | "final_answer" | null
@@ -36,7 +37,6 @@ export type JobSourceProofCompletion = Readonly<{
   readonly callItemId: string
   readonly callItemRevision: number
 }>
-
 export type TurnEngineEvent = {
   readonly id: string
   readonly type: string
@@ -45,7 +45,6 @@ export type TurnEngineEvent = {
   readonly causationId: string | null
   readonly payload: RepositoryJsonValue
 }
-
 export type TurnEngineEventInput = {
   readonly owner: ExecutionOwnerFence
   readonly id: string
@@ -140,8 +139,9 @@ export type TurnEngineStore = {
     /** Private metadata, persisted only with the exact successful result-item CAS. */
     jobSourceProof?: JobSourceProofCompletion
   }): Promise<TurnEngineItem>
-  appendEvent(input: TurnEngineEventInput, proof?: TurnResumeState["preAgendaStep"]): Promise<{ id: string }>
+  appendEvent(input: TurnEngineEventInput, proof?: TurnResumeState["preAgendaStep"] | TurnResumeState["retiredAgendaStep"]): Promise<{ id: string }>
   appendEvents?(inputs: readonly TurnEngineEventInput[]): Promise<readonly { id: string }[]>
+  recordProviderResultUnknown?(input: { owner: TurnExecutionOwnerFence; stepId: string; agendaEventId: string; contextDigest: string; now: Date }): Promise<ProviderResultUnknownCommit>
   recordFinalResponse(input: {
     owner: TurnExecutionOwnerFence
     response: string
@@ -211,7 +211,7 @@ export type TurnEngineOptions = {
   /** Server-classified restart repair for persisted tool calls, applied before another model request. */
   readonly toolCallRecovery?: readonly ToolCallRecovery[]
   readonly steeringMarkerState?: { readonly active: readonly SteeringMarkerPayload[] }
-} & Pick<TurnExecutionOptions, "refreshTaskGraphBeforeStep" | "refreshTaskGraphAfterReadyWait" | "refreshTaskGraphAfterPlan" | "recoveredFinalCandidate" | "nativeSemanticProgressMode" | "durableWaitControlReader" | "recoveredWaitControl">
+} & Pick<TurnExecutionOptions, "ordinaryObjectiveContextBinding" | "refreshTaskGraphBeforeStep" | "refreshTaskGraphAfterReadyWait" | "refreshTaskGraphAfterPlan" | "recoveredFinalCandidate" | "nativeSemanticProgressMode" | "durableWaitControlReader" | "recoveredWaitControl">
 
 export type TurnResumeState = {
   readonly nextOrdinal: number

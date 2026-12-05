@@ -13,9 +13,14 @@ import type { StepContext } from "../context/step-context-builder.js"
 import type { PreAgendaStepResume } from "./turn-committed-agenda-resume.js"
 import { toRepositoryJson, TurnEngineError } from "./turn-engine-output.js"
 import { buildCognitiveAgendaStepReceipt } from "./cognitive-agenda-progress-delta.js"
+import { parseCognitiveAgendaReceipt } from "./cognitive-agenda-receipt.js"
 import { committedAgendaReceipt, type CommittedAgendaResume } from "./turn-committed-agenda-resume.js"
 import { readCommittedAgendaRetirement } from "./turn-committed-agenda-supersession.js"
+import type { TaskExecutionOwnerFence } from "../execution-owner.js"
+import { conflict } from "./turn-engine-terminal-commit.js"
+import { lockTurnEngineOpenSession, turnEngineTenantTransaction, type TurnEnginePool, type TurnEngineRow } from "./turn-engine-owner-sql.js"
 
+export type ObjectiveProgressContextBuilder = TurnExecutionOptions["contextBuilder"] & { readonly objectiveProgressGoalRevision?: () => string | undefined }
 export function turnErrorCode(error: unknown): string {
   if (error && typeof error === "object" && "code" in error && typeof error.code === "string") return error.code
   return "turn_execution_failed"
@@ -191,10 +196,52 @@ export function resolveCommittedAgendaReceipt(committed: CommittedAgendaResume |
   return receipt
 }
 
-export function assertPreAgendaContext(context: StepContext, proof: PreAgendaStepResume, identity: TurnExecutionOptions["identity"]): void {
+export function assertPreAgendaContext(context: StepContext, proof: Pick<PreAgendaStepResume, "stepId" | "inputThroughSequence" | "consumedInputIds">, identity: TurnExecutionOptions["identity"]): void {
   if (identity.kind !== "turn" || identity.taskId !== identity.rootTaskId || context.stepId !== proof.stepId
     || context.sessionId !== identity.sessionId || context.turnId !== identity.turnId
     || context.inputThroughSequence !== proof.inputThroughSequence || !sameInputIds(context.consumedInputIds, proof.consumedInputIds)) {
     throw new TurnEngineError("persistence_conflict", "Pre-agenda Step context changed")
   }
+}
+
+export function retiredPriorAgendaReceipt(json: string, stepId: string, identity: TurnExecutionOptions["identity"]) {
+  try {
+    const receipt = parseCognitiveAgendaReceipt(JSON.parse(json) as unknown, { sessionId: identity.sessionId, turnId: identity.turnId, taskId: identity.rootTaskId, stepId })
+    if (receipt) return receipt
+  } catch { /* Invalid persisted receipts fail closed. */ }
+  throw new TurnEngineError("persistence_conflict", "Retired agenda receipt is invalid")
+}
+
+export async function finalizeScheduledPrepareCancellationStep(pool: TurnEnginePool, input: Readonly<{
+  owner: TaskExecutionOwnerFence; stepId: string; inputTokens: number; outputTokens: number; estimatedCostUsd: number; now: Date
+}>): Promise<void> {
+  if (!Number.isSafeInteger(input.inputTokens) || input.inputTokens < 0 || input.inputTokens > 2_147_483_647
+    || !Number.isSafeInteger(input.outputTokens) || input.outputTokens < 0 || input.outputTokens > 2_147_483_647
+    || !Number.isFinite(input.estimatedCostUsd) || input.estimatedCostUsd < 0 || input.estimatedCostUsd >= 10_000) throw conflict(`step ${input.stepId} usage`)
+  const owner = input.owner
+  if (owner.kind !== "task" || !input.stepId.startsWith("scheduled-prepare-model:")) throw conflict(`interrupted step ${input.stepId} owner`)
+  return turnEngineTenantTransaction(pool, owner.userId, async client => {
+    if (!await lockTurnEngineOpenSession(client, owner)) throw conflict(`interrupted step ${input.stepId} session`)
+    const authorized = await client.query<TurnEngineRow>(`SELECT turn."id" FROM "agent_turns" AS turn
+      JOIN "sub_agent_tasks" AS owner_task ON owner_task."id" = $4 AND owner_task."sessionId" = turn."sessionId"
+        AND owner_task."turnId" = turn."id" AND owner_task."rootTaskId" = $5
+      JOIN "sub_agent_tasks" AS root_task ON root_task."id" = $5 AND root_task."sessionId" = turn."sessionId"
+        AND root_task."turnId" = turn."id" AND root_task."rootTaskId" = root_task."id"
+      WHERE turn."userId" = $1 AND turn."sessionId" = $2 AND turn."id" = $3 AND turn."rootTaskId" = $5
+        AND owner_task."attemptCount" = $7 AND owner_task."interruptRequestedAt" IS NOT NULL
+        AND ((owner_task."status" = 'running' AND owner_task."leaseOwner" = $6
+            AND date_trunc('milliseconds', owner_task."leaseExpiresAt") = date_trunc('milliseconds', $8::timestamptz)
+            AND owner_task."leaseExpiresAt" > clock_timestamp())
+          OR (owner_task."status" = 'interrupted' AND owner_task."leaseOwner" IS NULL AND owner_task."leaseExpiresAt" IS NULL))
+      FOR UPDATE OF turn, owner_task`, [owner.userId, owner.sessionId, owner.turnId, owner.taskId, owner.rootTaskId,
+      owner.ownerId, owner.attemptCount, owner.leaseExpiresAt])
+    if (!authorized.rows[0]) throw conflict(`interrupted step ${input.stepId} owner`)
+    const updated = await client.query(`UPDATE "agent_steps" AS step SET "status" = 'interrupted',
+      "finishReason" = 'cancelled', "errorCode" = 'scheduled_prepare_cancelled', "inputTokens" = $1,
+      "outputTokens" = $2, "estimatedCostUsd" = $3, "completedAt" = $4::timestamp(3)
+      WHERE step."id" = $5 AND step."sessionId" = $6 AND step."turnId" = $7 AND step."taskId" = $8
+        AND step."attempt" = $9 AND step."status" = 'streaming' AND step."id" LIKE 'scheduled-prepare-model:%'`, [input.inputTokens, input.outputTokens,
+      input.estimatedCostUsd, input.now, input.stepId, owner.sessionId, owner.turnId, owner.taskId, owner.attemptCount])
+    if (updated.rowCount !== 1) throw conflict(`interrupted step ${input.stepId} lineage`)
+  })
 }

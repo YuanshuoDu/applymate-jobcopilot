@@ -206,6 +206,30 @@ describe("TurnEngine", () => {
     } finally { loop.mockRestore() }
   })
 
+  it("forwards retired proof once and rejects the same successor model start again", async () => {
+    const fixture = baseOptions(), proof = { stepId: "old-step", closeId: "close", nextOrdinal: 2 }
+    const appendEvent = vi.fn(async (event: Parameters<TurnEngineStore["appendEvent"]>[0], _proof?: Parameters<TurnEngineStore["appendEvent"]>[1]) => ({ id: event.id }))
+    const loop = vi.spyOn(executionLoopModule, "runTurnExecutionLoop").mockImplementation(async input => {
+      await input.store.startStep({ identity: input.identity, stepId: "new-step", ordinal: 2, attempt: 1, inputThroughSequence: 1n,
+        consumedInputIds: [], modelProfileSnapshot: toRepositoryJson(profile()), now, retiredAgendaStep: proof })
+      const event = { identity: input.identity, id: "event", type: "model.started", correlationId: "new-step", causationId: "agenda",
+        itemId: null, idempotencyKey: `turn:${input.identity.turnId}:event:model-started:new-step`, payload: {} }
+      await input.store.appendEvent(event)
+      await expect(input.store.appendEvent({ ...event, id: "duplicate" })).rejects.toThrow("retired_agenda_model_admission_unavailable")
+      await input.store.appendEvent({ ...event, id: "later", correlationId: "later-step", idempotencyKey: "later-key" })
+      return { status: "completed", stepCount: 0, toolCallCount: 0 }
+    })
+    try {
+      const options: TurnEngineOptions = { ...fixture.options, store: { ...fixture.options.store, appendEvent },
+        resume: { nextOrdinal: 2, stepCount: 1, toolCallCount: 0, inputThroughSequence: 1n, consumedInputIds: ["steer-1"],
+          usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }, retiredAgendaStep: proof } }
+      await new TurnEngine(options).run()
+      expect(appendEvent).toHaveBeenCalledTimes(2)
+      expect(appendEvent.mock.calls[0]?.[1]).toBe(proof)
+      expect(appendEvent.mock.calls[1]?.[1]).toBeUndefined()
+    } finally { loop.mockRestore() }
+  })
+
   it.each([{ toolCallRecovery: [{}] }, { recoveredWaitControl: {} }])(
     "rejects competing tool or Wait recovery before any side effect", async competing => {
       const fixture = baseOptions(), model = fixture.options.model, stream = vi.fn(model.stream.bind(model))
@@ -334,7 +358,7 @@ describe("TurnEngine", () => {
     const options: TurnEngineOptions = { ...fixture.options, model: { ...fixture.options.model, stream }, contextBuilder: { build: async () => view },
       store: { ...fixture.options.store, retirePreAgendaStep }, resume: { nextOrdinal: 1, stepCount: 1, toolCallCount: 0,
         inputThroughSequence: 1n, consumedInputIds: ["steer-1"], usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }, preAgendaStep: proof } }
-    await expect(new TurnEngine(options).run()).rejects.toThrow("fixture_model_failed")
+    await expect(new TurnEngine(options).run()).rejects.toMatchObject({ name: "ProviderResultUnknownTerminalError", commit: null })
     expect(stream).toHaveBeenCalledOnce()
     expect(fixture.fake.events.map(event => event.type)).toContain("model.started")
     expect(fixture.fake.events.map(event => event.type)).toContain("model.failed")
@@ -352,10 +376,11 @@ describe("TurnEngine", () => {
     const options: TurnEngineOptions = { ...fixture.options, model: { ...fixture.options.model, stream },
       store: { ...fixture.options.store, startStep }, resume: { nextOrdinal: 2, stepCount: 2, toolCallCount: 0,
         inputThroughSequence: 1n, consumedInputIds: ["steer-1"], usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }, retiredAgendaStep: proof } }
-    await expect(new TurnEngine(options).run()).resolves.toMatchObject({ status: "failed" })
+    await expect(new TurnEngine(options).run()).rejects.toMatchObject({ name: "ProviderResultUnknownTerminalError", commit: null })
     expect(startStep).toHaveBeenCalledOnce()
     expect(stream).toHaveBeenCalledOnce()
     expect(fixture.fake.events.find(event => event.type === "step.started")?.causationId).toBe("retired-close")
+    expect(fixture.fake.events.some(event => ["model.usage", "step.completed", "turn.failed"].includes(event.type))).toBe(false)
   })
 
   it("does not run the next Step if the retired receipt cannot be confirmed", async () => {
@@ -368,6 +393,65 @@ describe("TurnEngine", () => {
     await expect(new TurnEngine(options).run()).rejects.toThrow("pre_agenda_commit_unconfirmed")
     expect(stream).not.toHaveBeenCalled()
     expect(fixture.fake.events.some(event => event.type === "turn.failed")).toBe(false)
+  })
+
+  it("reuses the committed successor without a second step.started or an unknown-usage terminal", async () => {
+    const fixture = baseOptions()
+    const successor = { stepId: "successor", ordinal: 2, inputThroughSequence: 1n, consumedInputIds: ["steer-1"], startEventId: "committed-start", priorConsumedInputIds: [], previousReceiptJson: "{}" }
+    const proof = { stepId: "old-step", closeId: "retired-close", nextOrdinal: 3, successor }
+    const startStep = vi.fn(async () => ({ id: successor.stepId, ordinal: successor.ordinal }))
+    const stream = vi.fn(async function* () { throw new Error("fixture_model_unknown") })
+    const options: TurnEngineOptions = { ...fixture.options, model: { ...fixture.options.model, stream },
+      store: { ...fixture.options.store, startStep }, resume: { nextOrdinal: 3, stepCount: 2, toolCallCount: 0,
+        inputThroughSequence: 1n, consumedInputIds: ["steer-1"], usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }, retiredAgendaStep: proof } }
+    await expect(new TurnEngine(options).run()).rejects.toMatchObject({ name: "ProviderResultUnknownTerminalError", commit: null })
+    expect(startStep).toHaveBeenCalledOnce()
+    expect(startStep).toHaveBeenCalledWith(expect.objectContaining({ stepId: successor.stepId, ordinal: successor.ordinal, retiredAgendaStep: proof }))
+    expect(fixture.fake.events.some(event => ["step.started", "model.usage", "step.completed", "turn.failed"].includes(event.type))).toBe(false)
+    expect(stream).toHaveBeenCalledOnce()
+  })
+
+  it.each(["exact", "changed"] as const)("rechecks the %s committed successor agenda before the model", async mode => {
+    const fixture = baseOptions()
+    const view: StepContext = { schemaVersion: "agent-harness.v2", sessionId: lease.sessionId, turnId: lease.turnId,
+      stepId: "successor", inputThroughSequence: 1n, consumedInputIds: ["steer-1"], blocks: [], canonicalJson: "{}" }
+    const oldView = { ...view, stepId: "old-step", inputThroughSequence: 0n, consumedInputIds: [] }
+    const scope = { sessionId: lease.sessionId, turnId: lease.turnId, taskId: "root-1" }
+    const previous = buildCognitiveAgendaStepReceipt({ scope: { ...scope, stepId: oldView.stepId }, rootTaskId: "root-1", context: oldView,
+      agenda: buildCognitiveActionAgenda(oldView), inputThroughSequence: 0n, consumedInputIds: [] })!
+    const receipt = buildCognitiveAgendaStepReceipt({ scope: { ...scope, stepId: view.stepId }, rootTaskId: "root-1", context: view,
+      agenda: buildCognitiveActionAgenda(view, { freshSteering: false }), previousReceipt: previous, inputThroughSequence: 1n, consumedInputIds: ["steer-1"] })!
+    const successor = { stepId: "successor", ordinal: 2, inputThroughSequence: 1n, consumedInputIds: ["steer-1"],
+      startEventId: "committed-start", priorConsumedInputIds: [], previousReceiptJson: canonicalJson(previous),
+      committedAgenda: { eventId: "committed-agenda", startEventId: "committed-start", sequence: 4n, receiptJson: mode === "exact" ? canonicalJson(receipt) : "{}" } }
+    const proof = { stepId: "old-step", closeId: "retired-close", nextOrdinal: 3, successor }
+    const stream = vi.fn(async function* () { throw new Error("fixture_model_unknown") })
+    const startStep = vi.fn(async () => ({ id: successor.stepId, ordinal: successor.ordinal }))
+    const options: TurnEngineOptions = { ...fixture.options, model: { ...fixture.options.model, stream }, contextBuilder: { build: async () => view }, store: { ...fixture.options.store, startStep },
+      resume: { nextOrdinal: 3, stepCount: 2, toolCallCount: 0, inputThroughSequence: 1n, consumedInputIds: ["steer-1"],
+        usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }, cognitiveAgendaReceipt: receipt, retiredAgendaStep: proof } }
+    if (mode === "exact") {
+      await expect(new TurnEngine(options).run()).rejects.toMatchObject({ name: "ProviderResultUnknownTerminalError", commit: null })
+    } else await expect(new TurnEngine(options).run()).rejects.toThrow("Committed agenda no longer matches")
+    expect(stream).toHaveBeenCalledTimes(mode === "exact" ? 1 : 0)
+    expect(fixture.fake.events.some(event => ["step.started", "cognitive.agenda"].includes(event.type))).toBe(false)
+    if (mode === "exact") expect(fixture.fake.events.find(event => event.type === "model.started")?.causationId).toBe("committed-agenda")
+  })
+
+  it("rejects a changed successor context before calling the model", async () => {
+    const fixture = baseOptions()
+    const successor = { stepId: "successor", ordinal: 2, inputThroughSequence: 1n, consumedInputIds: ["steer-1"], startEventId: "committed-start", priorConsumedInputIds: [], previousReceiptJson: "{}" }
+    const proof = { stepId: "old-step", closeId: "retired-close", nextOrdinal: 3, successor }
+    const stream = vi.fn(fixture.options.model.stream.bind(fixture.options.model))
+    const build = vi.fn(async () => ({ schemaVersion: "agent-harness.v2" as const, sessionId: lease.sessionId, turnId: lease.turnId,
+      stepId: successor.stepId, inputThroughSequence: 1n, consumedInputIds: ["different-steer"], blocks: [], canonicalJson: "{}" }))
+    const options: TurnEngineOptions = { ...fixture.options, model: { ...fixture.options.model, stream }, contextBuilder: { build },
+      store: { ...fixture.options.store, startStep: async () => ({ id: successor.stepId, ordinal: successor.ordinal }) },
+      resume: { nextOrdinal: 3, stepCount: 2, toolCallCount: 0, inputThroughSequence: 1n, consumedInputIds: ["steer-1"],
+        usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }, retiredAgendaStep: proof } }
+    await expect(new TurnEngine(options).run()).rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(build).toHaveBeenCalledWith(expect.objectContaining({ mode: "retry" }))
+    expect(stream).not.toHaveBeenCalled()
   })
 
   it("reuses the original Step and receipt through the real engine with an accepting mock Store", async () => {
