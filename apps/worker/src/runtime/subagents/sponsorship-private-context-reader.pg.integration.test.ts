@@ -13,7 +13,20 @@ import { InMemoryToolLifecycleSink } from "../tools/lifecycle.js"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
 import { TurnExecutionEventWriter, executeToolWithItems, type PersistedToolExecutionReceipt } from "../turns/turn-execution-events.js"
 import type { TurnExecutionOptions, TurnExecutionStore } from "../turns/turn-execution-types.js"
+import { checkTaskGraphTerminalVerification } from "../turns/turn-execution-completion-gate.js"
+import { commitTurnTerminal } from "../turns/turn-engine-terminal-commit.js"
+import { toRepositoryJson } from "../turns/turn-engine-types.js"
 import { claimTurnLease, type TurnLease } from "../turns/lease.js"
+import { createCanonicalTurnTerminalGuard } from "../canonical-turn-native-verification-runtime.js"
+import { finalizeTurn, serializeFinalResponse } from "../finalizer.js"
+import { buildGroundedTaskGraphFinalResponse } from "./task-graph-final-response.js"
+import { buildTaskGraphFinalSourceManifest } from "./task-graph-final-source-manifest.js"
+import { formatTaskGraphFinalSummary } from "./task-graph-final-summary-format.js"
+import { readFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
+import { TASK_GRAPH_FINAL_SUMMARY_BINDING } from "./task-graph-final-summary-binding.js"
+import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.js"
+import type { TaskGraphNativeCommandInput } from "./task-graph-command-port.js"
+import { taskGraphItemId } from "./task-graph-snapshot.js"
 import { createPgDurableWaitPort } from "./durable-wait-store.js"
 import { reconcileDurableWaits } from "./durable-wait-resolver.js"
 import { AgentTreeManager } from "./manager.js"
@@ -30,7 +43,8 @@ const DATABASE_NAME = "applymate_agent_brain_ci"
 const SOURCE_CANARY = "PRIVATE-SOURCING-CANARY: visa sponsorship may be considered for this role."
 const MODEL = { provider: "fixture", model: "fixture-model" }
 
-type Fixture = Readonly<{ userId: string; sessionId: string; turnId: string; ownerId: string; jobIds: readonly [string, string]; suffix: string }>
+type Fixture = Readonly<{ userId: string; sessionId: string; turnId: string; ownerId: string; jobIds: readonly [string, string];
+  unlistedJobId: string; foreignUserId: string; foreignJobId: string; suffix: string }>
 type WaitMode = "all" | "any"
 
 function dedicatedDisposableUrl(): string | null {
@@ -62,7 +76,8 @@ function fixture(): Fixture {
     sessionId: `p3-sponsorship-private-session-${suffix}`,
     turnId: `p3-sponsorship-private-turn-${suffix}`,
     ownerId: `p3-sponsorship-private-owner-${suffix}`,
-    jobIds: [randomUUID(), randomUUID()], suffix,
+    jobIds: [randomUUID(), randomUUID()], unlistedJobId: randomUUID(), foreignUserId: `p3-sponsorship-private-foreign-${suffix}`,
+    foreignJobId: randomUUID(), suffix,
   }
   fixtures.push(value)
   return value
@@ -87,6 +102,26 @@ async function seed(pool: Pool, value: Fixture): Promise<void> {
       value.jobIds[index], value.userId, `Fixture Employer ${index + 1}`, `https://jobs.example.test/role-${index + 1}`, `${SOURCE_CANARY} listing-${index + 1}`,
     ])
   }
+}
+
+async function seedFinalProof(pool: Pool, value: Fixture): Promise<void> {
+  await seed(pool, value)
+  await pool.query(`UPDATE "agent_turns" SET "input" = $2::jsonb WHERE "id" = $1`, [value.turnId, JSON.stringify({
+    goal: "Check saved job sponsorship evidence", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+    sponsorshipTargetCountry: { schemaVersion: OBJECTIVE_SPONSORSHIP_TARGET_COUNTRY_SCHEMA_VERSION, countryCode: "IE" },
+  })])
+  await pool.query(`UPDATE "Job" SET "location" = 'Ireland', "description" = $3 WHERE "id" = $1 AND "userId" = $2`,
+    [value.jobIds[0], value.userId, "For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-SPONSORSHIP-FINAL-CANARY."])
+  await pool.query(`UPDATE "Job" SET "location" = 'Ireland', "description" = $3 WHERE "id" = $1 AND "userId" = $2`,
+    [value.jobIds[1], value.userId, "For this Backend Engineer role in Ireland, work visa sponsorship is not available. PRIVATE-SPONSORSHIP-FINAL-CANARY."])
+  await pool.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+    [value.foreignUserId, `${value.foreignUserId}@example.invalid`])
+  await pool.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "location", "status", "url", "description", "source", "workflowState", "updatedAt")
+    VALUES ($1, $2, 'Unlisted Employer', 'Backend Engineer', 'Ireland', 'saved', 'https://jobs.example.test/unlisted',
+      'An owned but unlisted job.', 'greenhouse', 'draft', CURRENT_TIMESTAMP),
+      ($3, $4, 'Foreign Employer', 'Backend Engineer', 'Ireland', 'saved', 'https://jobs.example.test/foreign',
+      'A job owned by another user.', 'greenhouse', 'draft', CURRENT_TIMESTAMP)`,
+  [value.unlistedJobId, value.userId, value.foreignJobId, value.foreignUserId])
 }
 
 function subagentLease(task: SubagentTaskRecord, ownerId: string): SubagentLease {
@@ -255,13 +290,14 @@ async function finishScout(input: {
   child: SubagentLease
   jobId: string
   candidateIndex: number
+  url?: string
 }): Promise<void> {
   const evidenceId = `fixture-job-evidence-${input.candidateIndex}`
   const result = {
     status: "completed", stepCount: 1, toolCallCount: 1,
     structuredResult: {
       schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
-      candidates: [{ jobId: input.jobId, source: "greenhouse", url: `https://jobs.example.test/role-${input.candidateIndex + 1}`, evidenceIds: [evidenceId] }],
+      candidates: [{ jobId: input.jobId, source: "greenhouse", url: input.url ?? `https://jobs.example.test/role-${input.candidateIndex + 1}`, evidenceIds: [evidenceId] }],
       evidence: [{ id: evidenceId, kind: "job", ref: input.jobId, source: "greenhouse" }],
       summary: "A saved job listing was read for this fixture.",
     },
@@ -271,7 +307,7 @@ async function finishScout(input: {
   if (finished !== "completed") throw new Error(`Fixture Scout ${input.candidateIndex + 1} did not finish`)
 }
 
-async function executeSponsorshipAuditor(pool: Pool, input: Readonly<{ taskId: string; sessionId: string; rootTaskId: string }>): Promise<{
+async function executeSponsorshipAuditor(pool: Pool, input: Readonly<{ taskId: string; sessionId: string; rootTaskId: string; polarity?: "available" | "unavailable" }>): Promise<{
   outcome: { status: string }; requests: HarnessModelRequest[]
 }> {
   const [{ createProductionChildExecutor }, { runSubagentQueueJob }] = await Promise.all([
@@ -294,12 +330,13 @@ async function executeSponsorshipAuditor(pool: Pool, input: Readonly<{ taskId: s
       if (!control || !packet || task.id !== input.taskId || packet.target.kind !== "sponsorship_source") {
         throw new Error("fixture_sponsorship_packet_unavailable")
       }
+      const sourcePhrase = input.polarity === "unavailable" ? "sponsorship is not available" : "sponsorship is available"
       const sourceEvidence = packet.evidence.find(item => {
         if (item.kind !== "saved_job_listing_description_segment") return false
         try {
           const summary = JSON.parse(item.summary) as { quote?: unknown }
           return typeof summary.quote === "string" && summary.quote.includes("Backend Engineer")
-            && summary.quote.includes("Ireland") && summary.quote.includes("sponsorship is available")
+            && summary.quote.includes("Ireland") && summary.quote.includes(sourcePhrase)
         } catch { return false }
       })
       if (!sourceEvidence || packet.criteria.length !== 2) throw new Error("fixture_sponsorship_source_segment_unavailable")
@@ -307,12 +344,18 @@ async function executeSponsorshipAuditor(pool: Pool, input: Readonly<{ taskId: s
         id: "sponsorship-review-deterministic", profile,
         async *stream(request: HarnessModelRequest) {
           requests.push(request)
+          const polarity = input.polarity ?? "available"
           const report = { schemaVersion: NATIVE_VERIFICATION_MODEL_REPORT_SCHEMA,
-            criteria: [
+            criteria: polarity === "available" ? [
               { criterionId: packet.criteria[0]!.criterionId, disposition: "passed", reasonCode: "meets_criterion",
                 evidenceReferenceIds: [sourceEvidence.referenceId] },
               { criterionId: packet.criteria[1]!.criterionId, disposition: "failed", reasonCode: "does_not_meet_criterion",
                 evidenceReferenceIds: [] },
+            ] : [
+              { criterionId: packet.criteria[0]!.criterionId, disposition: "failed", reasonCode: "does_not_meet_criterion",
+                evidenceReferenceIds: [] },
+              { criterionId: packet.criteria[1]!.criterionId, disposition: "passed", reasonCode: "meets_criterion",
+                evidenceReferenceIds: [sourceEvidence.referenceId] },
             ] }
           yield { type: "text_delta", text: JSON.stringify(report) }
           yield { type: "usage", inputTokens: 173, outputTokens: 41, estimatedCostUsd: 0.013 }
@@ -345,10 +388,365 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     for (const value of fixtures.splice(0)) {
       await pool.query(`DELETE FROM "agent_outbox" WHERE "aggregateId" = $1`, [value.sessionId])
       await pool.query(`DELETE FROM "User" WHERE "id" = $1`, [value.userId])
+      await pool.query(`DELETE FROM "User" WHERE "id" = $1`, [value.foreignUserId])
     }
   })
 
   afterAll(async () => { await pool?.end() })
+
+  it("revalidates exact sponsorship evidence from final candidate through terminal commit", async () => {
+    const db = pool
+    if (!db) throw new Error("Disposable PostgreSQL fixture was not initialized")
+    const value = fixture()
+    await seedFinalProof(db, value)
+    const turnLease = await claimTurnLease(db, { turnId: value.turnId, sessionId: value.sessionId, ownerId: value.ownerId }, new Date(), 300_000)
+    const rootStore = createPgRootTaskStore(db)
+    const root = await rootStore.ensure({ lease: turnLease, goal: "Check saved job sponsorship evidence",
+      allowedActions: ["agent.plan", "agent.wait", "agent.review_sponsorship", "jobs.get"], modelProfileSnapshot: MODEL,
+      toolPolicySnapshot: { version: "policy.v1", rules: [] }, budgetSnapshot: { limits: { maxSteps: 24, maxToolCalls: 48 } } })
+    const tasks = new PgSubagentTaskStore(db, 300_000)
+    const engine = createPgTurnEngineStore(db, undefined, { enableJobSourceProofWrites: true })
+    const durable = createPgDurableWaitPort(db)
+    const manager = new AgentTreeManager(tasks)
+    try {
+    const lifecycleSink = new InMemoryToolLifecycleSink()
+    let currentRootLease = turnLease
+    const childLeaseById = new Map<string, SubagentLease>()
+    const rootIdentity = () => executionOwnerFence({ kind: "turn", taskId: root.id, lease: currentRootLease })
+    const runtimeForRoot = () => createWorkerToolRuntime(db, {
+      sink: lifecycleSink,
+      resolveOwner: context => {
+        if (context.taskId === root.id) return { kind: "turn", taskId: root.id, lease: currentRootLease }
+        const lease = context.taskId ? childLeaseById.get(context.taskId) : undefined
+        if (lease) return { kind: "task", lease }
+        throw new Error("Fixture lifecycle owner was not found")
+      },
+    }, makePolicy(), { manager, wait: durable, sponsorshipReviewEnabled: true,
+      nativeCoordination: { enabled: true, turnLeaseOwner: currentRootLease.ownerId,
+        turnLeaseVersion: currentRootLease.leaseVersion, parentLeaseOwner: currentRootLease.ownerId,
+        parentAttemptCount: () => 1 } })
+    const runtimeForScout = () => createWorkerToolRuntime(db, {
+      sink: lifecycleSink,
+      resolveOwner: context => {
+        if (context.taskId === root.id) return { kind: "turn", taskId: root.id, lease: currentRootLease }
+        const lease = context.taskId ? childLeaseById.get(context.taskId) : undefined
+        if (lease) return { kind: "task", lease }
+        throw new Error("Fixture lifecycle owner was not found")
+      },
+    }, makePolicy(), { manager, wait: durable })
+    const execute = async (input: Readonly<{ identity: ExecutionOwnerFence; router: ReturnType<typeof createWorkerToolRuntime>["router"];
+      actorRole: "orchestrator" | "subagent"; capabilities: readonly string[]; stepId: string; ordinal: number;
+      call: { id: string; name: string; arguments: unknown }; onResultItemPersisted?: (receipt: PersistedToolExecutionReceipt) => void }>) => {
+      const options = toolOptions({ identity: input.identity, store: engine, router: input.router,
+        actorRole: input.actorRole, capabilities: input.capabilities })
+      return executeToolWithItems(options, new TurnExecutionEventWriter(options), { id: input.stepId, ordinal: input.ordinal },
+        input.call, () => new Date(), undefined, input.onResultItemPersisted)
+    }
+    const startStep = (identity: ExecutionOwnerFence, stepId: string) => engine.startStep({ owner: identity, stepId, ordinal: 0,
+      attempt: 1, inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL, now: new Date() })
+    const graphPort = createPgTaskGraphCommandPort(db as unknown as PgSubagentPool)
+    const appendNative = graphPort.appendNativeCoordination
+    if (!appendNative) throw new Error("Fixture TaskGraph native command port is unavailable")
+    const graphTaskIds: string[] = []
+
+    const initialGraphStep = await startStep(rootIdentity(), `p3-sponsorship-final-plan-${value.suffix}`)
+    for (let index = 0; index < value.jobIds.length; index += 1) {
+      const scope: TaskGraphNativeCommandInput["scope"] = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
+        rootTaskId: root.id, parentTaskId: root.id, stepId: initialGraphStep.id,
+        turnLeaseOwner: currentRootLease.ownerId, turnLeaseVersion: currentRootLease.leaseVersion,
+        parentLeaseOwner: currentRootLease.ownerId, parentAttemptCount: 1 }
+      const request: TaskGraphNativeCommandInput = { scope, request: {
+        kind: "spawn", idempotencyKey: `sponsorship-final-scout-${value.suffix}-${index}`, role: "scout", taskType: "job_discovery",
+        goal: `Read saved sponsorship listing ${index + 1}`, constraints: ["Use only the requested owner-scoped saved Job."],
+        successCriteria: ["Return this exact saved Job as a completed Scout candidate."], allowedActions: ["jobs.get"], context: {},
+      }, outputSchemaMarker: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" } }
+      const receipt = await appendNative(request)
+      expect(receipt.child).toMatchObject({ role: "scout", taskType: "job_discovery", status: "queued" })
+      graphTaskIds.push(receipt.child.taskId)
+    }
+    await engine.updateStep({ owner: rootIdentity(), stepId: initialGraphStep.id, status: "completed", finishReason: "stop",
+      errorCode: null, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
+
+    const policy = defaultSubagentPolicy()
+    const childLeases: SubagentLease[] = []
+    for (let index = 0; index < graphTaskIds.length; index += 1) {
+      const ownerId = `p3-sponsorship-final-scout-owner-${value.suffix}-${index}`
+      const claimed = await tasks.claim({ taskId: graphTaskIds[index]!, sessionId: value.sessionId, ownerId, policy, now: new Date() })
+      if (!claimed) throw new Error(`Fixture Scout ${index + 1} did not acquire a lease`)
+      const child = subagentLease(claimed, ownerId)
+      childLeases.push(child)
+      childLeaseById.set(child.id, child)
+      const identity = executionOwnerFence({ kind: "task", lease: child })
+      const step = await startStep(identity, `p3-sponsorship-final-source-${value.suffix}-${index}`)
+      let sourceReceipt: PersistedToolExecutionReceipt | undefined
+      const read = await execute({ identity, router: runtimeForScout().router, actorRole: "subagent", capabilities: [], stepId: step.id,
+        ordinal: step.ordinal, call: { id: `p3-sponsorship-final-jobs-get-${value.suffix}-${index}`, name: "jobs.get",
+          arguments: { jobId: value.jobIds[index] } }, onResultItemPersisted: receipt => { sourceReceipt = receipt } })
+      expect(read.status).toBe("completed")
+      const readOutput = read.output as { job?: { id?: unknown } | null }
+      expect(readOutput.job?.id).toBe(value.jobIds[index])
+      await assertPersistedJobSourceProof({ pool: db, value, rootTaskId: root.id, child, stepId: step.id,
+        jobId: value.jobIds[index]!, receipt: sourceReceipt })
+      await engine.updateStep({ owner: identity, stepId: step.id, status: "completed", finishReason: "stop", errorCode: null,
+        inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0, now: new Date() })
+    }
+
+    const runRootTool = async (stepId: string, call: { id: string; name: string; arguments: unknown }) => {
+      const step = await db.query<{ ordinal: number }>(`SELECT "ordinal" FROM "agent_steps" WHERE "id" = $1`, [stepId])
+      return execute({ identity: rootIdentity(), router: runtimeForRoot().router, actorRole: "orchestrator", capabilities: ["canManageChildren"],
+        stepId, ordinal: Number(step.rows[0]?.ordinal), call })
+    }
+    const suspendOnTask = async (taskId: string, key: string) => {
+      const step = await startStep(rootIdentity(), `p3-sponsorship-final-wait-${key}-${value.suffix}`)
+      const waited = await runRootTool(step.id, { id: `p3-sponsorship-final-wait-call-${key}-${value.suffix}`, name: "agent.wait",
+        arguments: { idempotencyKey: `p3-sponsorship-final-wait-key-${key}-${value.suffix}`, taskIds: [taskId], mode: "any", timeoutMs: 30_000 } })
+      expect(waited.status).toBe("completed")
+      const output = waited.output as { waitId?: unknown; status?: unknown }
+      expect(output.status).toBe("waiting")
+      expect(typeof output.waitId).toBe("string")
+      await engine.updateStep({ owner: rootIdentity(), stepId: step.id, status: "waiting_for_tool", finishReason: "tool_calls",
+        errorCode: null, inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0, now: new Date() })
+      const handoff = await durable.suspendAndRelease({ lease: currentRootLease, waitId: output.waitId as string, now: new Date() })
+      expect(handoff).toMatchObject({ handoff: "suspended", waitStatus: "waiting" })
+      return { step, waitId: output.waitId as string }
+    }
+    const resumeAfterWait = async (key: string) => {
+      const resolved = await reconcileDurableWaits(db, { ownerId: `p3-sponsorship-final-resolver-${key}-${value.suffix}`, now: new Date() })
+      expect(resolved.resolved).toBe(1)
+      expect(resolved.woken).toBe(1)
+      currentRootLease = await claimTurnLease(db, { turnId: value.turnId, sessionId: value.sessionId,
+        ownerId: `p3-sponsorship-final-resume-${key}-${value.suffix}` }, new Date(), 300_000)
+      const resumed = await rootStore.ensure({ lease: currentRootLease, goal: "Check saved job sponsorship evidence",
+        allowedActions: ["agent.plan", "agent.wait", "agent.review_sponsorship", "jobs.get"], modelProfileSnapshot: MODEL,
+        toolPolicySnapshot: { version: "policy.v1", rules: [] }, budgetSnapshot: { limits: { maxSteps: 24, maxToolCalls: 48 } } })
+      expect(resumed.id).toBe(root.id)
+      return loadCanonicalTurnState(db, currentRootLease, new Date(), { consumeWaitOutcomes: true })
+    }
+    const requestReview = async (index: number, testRejectedJobs: boolean,
+      observations: Awaited<ReturnType<typeof loadCanonicalTurnState>>["snapshot"]["toolObservations"]) => {
+      const step = await startStep(rootIdentity(), `p3-sponsorship-final-review-${value.suffix}-${index}`)
+      if (testRejectedJobs) {
+        const readerInput = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, taskId: root.id, rootTaskId: root.id,
+          rootAttemptCount: 1, turnLeaseOwner: currentRootLease.ownerId, turnLeaseVersion: currentRootLease.leaseVersion, stepId: step.id }
+        const ownedSource = await readPrivateSponsorshipContext(db, readerInput, observations)
+        expect(ownedSource).toHaveLength(1)
+        expect(ownedSource?.[0]?.jobId).toBe(value.jobIds[0])
+        const foreignSource = await readPrivateSponsorshipContext(db, { ...readerInput, userId: value.foreignUserId }, observations)
+        expect(foreignSource).toBeUndefined()
+        const unlisted = await runRootTool(step.id, { id: `p3-sponsorship-final-review-unlisted-${value.suffix}`,
+          name: "agent.review_sponsorship", arguments: { jobId: value.unlistedJobId } })
+        const foreign = await runRootTool(step.id, { id: `p3-sponsorship-final-review-foreign-${value.suffix}`,
+          name: "agent.review_sponsorship", arguments: { jobId: value.foreignJobId } })
+        expect(unlisted.status).toBe("failed")
+        expect(foreign.status).toBe("failed")
+        const rejectedControls = await db.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "sub_agent_tasks"
+          WHERE "sessionId" = $1 AND "turnId" = $2 AND "rootTaskId" = $3 AND "parentTaskId" = $3
+            AND "role" = 'auditor' AND "taskType" = 'native_verification'
+            AND "expectedOutputSchema"->'target'->>'kind' = 'sponsorship_source'
+            AND "expectedOutputSchema"->'target'->>'jobId' = ANY($4::text[])`,
+        [value.sessionId, value.turnId, root.id, [value.unlistedJobId, value.foreignJobId]])
+        expect(rejectedControls.rows[0]?.count).toBe(0)
+      }
+      const accepted = await runRootTool(step.id, { id: `p3-sponsorship-final-review-valid-${value.suffix}-${index}`,
+        name: "agent.review_sponsorship", arguments: { jobId: value.jobIds[index] } })
+      expect(accepted.status).toBe("completed")
+      const review = accepted.output as { taskId?: unknown; status?: unknown }
+      expect(review.status).toBe("queued")
+      expect(typeof review.taskId).toBe("string")
+      await engine.updateStep({ owner: rootIdentity(), stepId: step.id, status: "completed", finishReason: "tool_calls",
+        errorCode: null, inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0, now: new Date() })
+      return review.taskId as string
+    }
+    const runAuditor = async (taskId: string, polarity: "available" | "unavailable", key: string) => {
+      await suspendOnTask(taskId, `auditor-${key}`)
+      const executed = await executeSponsorshipAuditor(db, { taskId, sessionId: value.sessionId, rootTaskId: root.id, polarity })
+      expect(executed.outcome.status).toBe("completed")
+      expect(executed.requests).toHaveLength(1)
+      expect(executed.requests[0]?.tools).toEqual([])
+      expect(JSON.stringify(executed.requests[0]?.messages)).toContain("PRIVATE-SPONSORSHIP-FINAL-CANARY")
+      await resumeAfterWait(`auditor-${key}`)
+    }
+
+      for (let index = 0; index < childLeases.length; index += 1) {
+        const child = childLeases[index]!
+        const waitKey = `source-${index}`
+        await suspendOnTask(child.id, waitKey)
+        await finishScout({ tasks, child, jobId: value.jobIds[index]!, candidateIndex: index })
+        const restored = await resumeAfterWait(waitKey)
+        const reviewTaskId = await requestReview(index, index === 0, restored.snapshot.toolObservations)
+        await runAuditor(reviewTaskId, index === 0 ? "available" : "unavailable", String(index))
+        expect(restored.snapshot.toolObservations.some(item => item.id.startsWith("wait-result:"))).toBe(true)
+      }
+
+      const terminalIdentity = executionOwnerFence({ kind: "turn", taskId: root.id, lease: currentRootLease })
+      if (terminalIdentity.kind !== "turn") throw new Error("Fixture terminal owner was not a root Turn")
+      const candidateTransactions: string[] = []
+      const captureCandidate = async () => {
+        const client = await db.connect()
+        try {
+          await client.query("BEGIN")
+          await client.query("SELECT set_config('app.user_id', $1, true)", [value.userId])
+          const transaction = await client.query<{ txid: string }>("SELECT txid_current()::text AS txid")
+          const decision = await checkTaskGraphTerminalVerification(client, currentRootLease, root.id, true, true)
+          expect(decision.ok).toBe(true)
+          if (!decision.ok || !decision[TASK_GRAPH_FINAL_SUMMARY_BINDING]) throw new Error("Current TaskGraph candidate binding unavailable")
+          const binding = decision[TASK_GRAPH_FINAL_SUMMARY_BINDING]
+          const statuses = readFinalSponsorshipStatuses(binding.summary)
+          expect(statuses && new Set(statuses)).toEqual(new Set(["supported", "not_supported"]))
+          await client.query("COMMIT")
+          candidateTransactions.push(String(transaction.rows[0]?.txid))
+          return binding
+        } catch (error) {
+          await client.query("ROLLBACK").catch(() => undefined)
+          throw error
+        } finally { client.release() }
+      }
+
+      const terminalStepId = `p3-sponsorship-final-terminal-step-${value.suffix}`
+      const finalItemId = `p3-sponsorship-final-item-${value.suffix}`
+      const terminalInput = (binding: NonNullable<Awaited<ReturnType<typeof captureCandidate>>>) => {
+        const responseText = buildGroundedTaskGraphFinalResponse(binding)
+        const usage = { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
+        const final = finalizeTurn({ goal: "Check saved job sponsorship evidence", verification: { ok: true, evidenceRefs: [], businessChecks: [] },
+          terminalReason: "goal_satisfied", usage, stepCount: 1, toolCallCount: 0, response: responseText,
+          summaryOverride: formatTaskGraphFinalSummary(binding.summary) })
+        const manifest = buildTaskGraphFinalSourceManifest(binding, finalItemId)
+        return { owner: terminalIdentity, stepId: terminalStepId, finalItemId,
+          finalContent: toRepositoryJson({ text: responseText, final, ...(manifest ? { taskGraphSources: manifest } : {}) }),
+          response: serializeFinalResponse(final), stepCount: 1, toolCallCount: 0, usage, now: new Date(),
+          [TASK_GRAPH_FINAL_SUMMARY_BINDING]: binding }
+      }
+      const guardTransactions: string[] = []
+      const guard = createCanonicalTurnTerminalGuard({ enabled: true,
+        // The witness isolates sponsorship final-proof revalidation; its Scout sources and sponsorship reviewers are real PG-backed paths.
+        nativeVerification: { checkTerminal: async () => ({ nativeVerificationPassed: true }) },
+        checkRootGraph: async (client, nativePassed, admission) => {
+          const transaction = await client.query<{ txid: string }>("SELECT txid_current()::text AS txid")
+          guardTransactions.push(String(transaction.rows[0]?.txid))
+          return checkTaskGraphTerminalVerification(client, currentRootLease, root.id, nativePassed, true, admission)
+        },
+      })
+      if (!guard) throw new Error("Canonical TaskGraph terminal guard was unavailable")
+      const inspectCandidate = async (binding: NonNullable<Awaited<ReturnType<typeof captureCandidate>>>) => {
+        const client = await db.connect()
+        try {
+          await client.query("BEGIN")
+          await client.query("SELECT set_config('app.user_id', $1, true)", [value.userId])
+          const result = await guard(client, terminalInput(binding))
+          await client.query("ROLLBACK")
+          return result
+        } catch (error) {
+          await client.query("ROLLBACK").catch(() => undefined)
+          throw error
+        } finally { client.release() }
+      }
+      const assertNoTerminalSideEffects = async () => {
+        const state = await db.query<{ turnStatus: string; rootStatus: string; finals: number; completions: number }>(`SELECT turn."status" AS "turnStatus",
+          root."status" AS "rootStatus", (SELECT COUNT(*)::int FROM "agent_items" AS item WHERE item."turnId" = turn."id"
+            AND item."taskId" = root."id" AND item."type" = 'agent_message' AND item."phase" = 'final_answer') AS "finals",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."turnId" = turn."id" AND event."type" = 'turn.completed') AS "completions"
+          FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId"
+          WHERE turn."id" = $1 AND turn."userId" = $2`, [value.turnId, value.userId])
+        expect(state.rows).toEqual([{ turnStatus: "in_progress", rootStatus: "running", finals: 0, completions: 0 }])
+      }
+
+      const sourceCandidate = await captureCandidate()
+      await db.query(`UPDATE "Job" SET "description" = 'Source changed after candidate capture.' WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId])
+      const sourceDrift = await inspectCandidate(sourceCandidate)
+      expect(sourceDrift.ok).toBe(false)
+      await assertNoTerminalSideEffects()
+      await db.query(`UPDATE "Job" SET "description" = $3 WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId,
+        "For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-SPONSORSHIP-FINAL-CANARY."])
+
+      const labelCandidate = await captureCandidate()
+      await db.query(`UPDATE "Job" SET "company" = 'Changed Employer' WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId])
+      const labelDrift = await inspectCandidate(labelCandidate)
+      expect(labelDrift.ok).toBe(false)
+      await assertNoTerminalSideEffects()
+      await db.query(`UPDATE "Job" SET "company" = 'Fixture Employer 1' WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId])
+
+      const graphCandidate = await captureCandidate()
+      const graphItemId = taskGraphItemId(root.id)
+      const oldGraphRevision = await db.query<{ revision: number }>(`SELECT "revision" FROM "agent_items"
+        WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "type" = 'task_graph'`,
+      [graphItemId, value.sessionId, value.turnId, root.id])
+      expect(oldGraphRevision.rows).toHaveLength(1)
+      expect(graphCandidate.graphRevision).toBe(Number(oldGraphRevision.rows[0]?.revision))
+      const graphStep = await startStep(rootIdentity(), `p3-sponsorship-final-graph-drift-${value.suffix}`)
+      const driftScope: TaskGraphNativeCommandInput["scope"] = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
+        rootTaskId: root.id, parentTaskId: root.id, stepId: graphStep.id, turnLeaseOwner: currentRootLease.ownerId,
+        turnLeaseVersion: currentRootLease.leaseVersion, parentLeaseOwner: currentRootLease.ownerId, parentAttemptCount: 1 }
+      const driftReceipt = await appendNative({ scope: driftScope, request: { kind: "spawn",
+        idempotencyKey: `sponsorship-final-graph-drift-${value.suffix}`, role: "scout", taskType: "job_discovery",
+        goal: "Read one additional saved Job", constraints: ["Use only the requested owner-scoped saved Job."],
+        successCriteria: ["Return the exact saved Job as a completed Scout candidate."], allowedActions: ["jobs.get"], context: {} },
+        outputSchemaMarker: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" } })
+      const newGraphRevision = await db.query<{ revision: number }>(`SELECT "revision" FROM "agent_items"
+        WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "type" = 'task_graph'`,
+      [graphItemId, value.sessionId, value.turnId, root.id])
+      expect(Number(newGraphRevision.rows[0]?.revision)).toBeGreaterThan(Number(oldGraphRevision.rows[0]?.revision))
+      await engine.updateStep({ owner: rootIdentity(), stepId: graphStep.id, status: "completed", finishReason: "stop", errorCode: null,
+        inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
+      const driftOwnerId = `p3-sponsorship-final-drift-scout-owner-${value.suffix}`
+      const driftTask = await tasks.claim({ taskId: driftReceipt.child.taskId, sessionId: value.sessionId, ownerId: driftOwnerId, policy, now: new Date() })
+      if (!driftTask) throw new Error("Graph-drift Scout did not acquire a lease")
+      const driftChild = subagentLease(driftTask, driftOwnerId)
+      childLeaseById.set(driftChild.id, driftChild)
+      const driftIdentity = executionOwnerFence({ kind: "task", lease: driftChild })
+      const driftSourceStep = await startStep(driftIdentity, `p3-sponsorship-final-drift-source-${value.suffix}`)
+      const driftCallId = `p3-sponsorship-final-drift-jobs-get-${value.suffix}`
+      let driftSourceReceipt: PersistedToolExecutionReceipt | undefined
+      const driftRead = await execute({ identity: driftIdentity, router: runtimeForScout().router, actorRole: "subagent", capabilities: [],
+        stepId: driftSourceStep.id, ordinal: driftSourceStep.ordinal, call: { id: driftCallId, name: "jobs.get", arguments: { jobId: value.unlistedJobId } },
+        onResultItemPersisted: receipt => { driftSourceReceipt = receipt } })
+      expect(driftRead.status).toBe("completed")
+      const driftReadOutput = driftRead.output as { job?: { id?: unknown } | null }
+      expect(driftReadOutput.job?.id).toBe(value.unlistedJobId)
+      await assertPersistedJobSourceProof({ pool: db, value, rootTaskId: root.id, child: driftChild, stepId: driftSourceStep.id,
+        jobId: value.unlistedJobId, receipt: driftSourceReceipt })
+      await engine.updateStep({ owner: driftIdentity, stepId: driftSourceStep.id, status: "completed", finishReason: "stop", errorCode: null,
+        inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0, now: new Date() })
+      await finishScout({ tasks, child: driftChild, jobId: value.unlistedJobId, candidateIndex: 2,
+        url: "https://jobs.example.test/unlisted" })
+      const graphDrift = await inspectCandidate(graphCandidate)
+      expect(graphDrift.ok).toBe(false)
+      await assertNoTerminalSideEffects()
+
+      const terminalBinding = await captureCandidate()
+      expect(terminalBinding.graphRevision).toBe(Number(newGraphRevision.rows[0]?.revision))
+      const finalStatuses = readFinalSponsorshipStatuses(terminalBinding.summary)
+      expect(finalStatuses && new Set(finalStatuses)).toEqual(new Set(["supported", "not_supported"]))
+      const finalText = buildGroundedTaskGraphFinalResponse(terminalBinding)
+      expect(finalText).toContain("supported")
+      expect(finalText).toContain("not supported")
+      expect(finalText).not.toContain(value.jobIds[0])
+      expect(finalText).not.toContain(value.jobIds[1])
+      expect(finalText).not.toContain("PRIVATE-SPONSORSHIP-FINAL-CANARY")
+      const currentDecision = await inspectCandidate(terminalBinding)
+      expect(currentDecision.ok).toBe(true)
+
+      const finalStep = await startStep(rootIdentity(), terminalStepId)
+      await engine.updateStep({ owner: rootIdentity(), stepId: finalStep.id, status: "completed", finishReason: "stop", errorCode: null,
+        inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
+      const committed = await commitTurnTerminal(db, terminalInput(terminalBinding), guard)
+      expect(committed.status).toBe("completed")
+      expect(new Set(guardTransactions).size).toBe(guardTransactions.length)
+      expect(guardTransactions.some(txid => candidateTransactions.includes(txid))).toBe(false)
+      expect(guardTransactions.length).toBeGreaterThanOrEqual(5)
+      const saved = await db.query<{ status: string; finalResponse: string; rootStatus: string; terminalEvents: number; finalItems: number }>(`SELECT turn."status", turn."finalResponse",
+        root."status" AS "rootStatus", (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."turnId" = turn."id" AND event."type" = 'turn.completed') AS "terminalEvents",
+        (SELECT COUNT(*)::int FROM "agent_items" AS item WHERE item."turnId" = turn."id" AND item."phase" = 'final_answer') AS "finalItems"
+        FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId"
+        WHERE turn."id" = $1 AND turn."userId" = $2`, [value.turnId, value.userId])
+      expect(saved.rows).toHaveLength(1)
+      expect(saved.rows[0]).toMatchObject({ status: "completed", rootStatus: "completed", terminalEvents: 1, finalItems: 1 })
+      expect(saved.rows[0]?.finalResponse).toBe(terminalInput(terminalBinding).response)
+      expect(saved.rows[0]?.finalResponse).not.toContain("PRIVATE-SPONSORSHIP-FINAL-CANARY")
+      expect(await db.query(`SELECT "id" FROM "agent_items" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3
+        AND "taskId" = $4 AND "type" = 'agent_message' AND "phase" = 'final_answer'`, [finalItemId, value.sessionId, value.turnId, root.id]))
+        .toMatchObject({ rows: [expect.objectContaining({ id: finalItemId })] })
+    } finally { await manager.shutdown() }
+  }, 120_000)
 
   it.each(["all", "any"] as const)("rebinds a consumed async %s wait to current same-owner source and keeps excerpts out of public events", async mode => {
     const db = pool
