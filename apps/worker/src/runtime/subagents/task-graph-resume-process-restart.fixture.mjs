@@ -2835,7 +2835,9 @@ async function runDiscoveryFirstWorker() {
     const processOwners = [ownerId, "p3-process-restart-discovery-wait-resolver-" + process.pid]
     const admitted = await pool.query(`SELECT "id" FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3
       AND "source"='user' AND "executionMode"='canonical_task_graph'
-      AND (("status"='queued' AND "leaseOwnerId" IS NULL) OR ("status"='in_progress' AND "leaseOwnerId"=ANY($4::text[])))`,
+      AND (("status"='queued' AND "leaseOwnerId" IS NULL)
+        OR ("status"='in_progress' AND "leaseOwnerId"=ANY($4::text[]))
+        OR ("status"='waiting_for_dependency' AND ("leaseOwnerId" IS NULL OR "leaseOwnerId"=ANY($4::text[]))))`,
     [ids.turnId, ids.sessionId, ids.userId, processOwners])
     if (admitted.rows.length !== 1) throw new Error("p3_discovery_objective_start_turn_not_admitted")
   } else {
