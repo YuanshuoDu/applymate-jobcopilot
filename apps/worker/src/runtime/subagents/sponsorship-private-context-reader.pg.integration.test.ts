@@ -713,14 +713,60 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       })
       expect(firstParentRun.status).toBe("waiting")
       expect(targetTaskId).toBeTruthy()
+      const waitingParent = await tasks.get(parentTaskId, value.sessionId)
+      expect(waitingParent).toMatchObject({ status: "waiting", rootTaskId: root.id, parentTaskId: root.id,
+        depth: 1, role: "scout", taskType: "job_discovery" })
+      if (!waitingParent) throw new Error("Fixture Scout parent wait was not persisted")
+      expect(waitingParent.attemptCount).toBeGreaterThan(0)
 
       const nestedRun = await runSubagentQueueJob(db as unknown as PgSubagentPool, manager, executor, {
         taskId: targetTaskId!, sessionId: value.sessionId, rootTaskId: root.id, ownerId: `p3-sponsorship-nested-owner-${value.suffix}`,
       })
       expect(nestedRun.status).toBe("completed")
+      const nestedTask = await tasks.get(targetTaskId!, value.sessionId)
+      expect(nestedTask).toMatchObject({ status: "completed", rootTaskId: root.id, parentTaskId, depth: 2,
+        role: "scout", taskType: "job_discovery" })
+      if (!nestedTask) throw new Error("Fixture nested Scout completion was not persisted")
+      expect(nestedTask.attemptCount).toBeGreaterThan(0)
       const resolved = await reconcileDurableWaits(db, { ownerId: `p3-sponsorship-wait-resolver-${value.suffix}`, now: new Date() })
-      expect(resolved.resolved).toBe(1)
-      expect(resolved.woken).toBe(1)
+      // This report counts only root-parent waits. The child scanner runs after
+      // that transaction and its result is intentionally not folded into it.
+      expect(resolved).toEqual({ scanned: 1, resolved: 0, woken: 0 })
+      const readyChildWait = await db.query<{ status: string; targetTaskIds: unknown; matchedTaskIds: unknown;
+        suspendedAt: Date | null; resolvedAt: Date | null; consumedAt: Date | null; parentTaskId: string;
+        parentStatus: string; parentAttempt: number; stepId: string; stepStatus: string; stepAttempt: number;
+        targetTaskId: string; targetStatus: string; targetAttempt: number; targetParentTaskId: string;
+        targetRootTaskId: string; targetRole: string; targetTaskType: string }>(`SELECT wait."status", wait."targetTaskIds", wait."matchedTaskIds",
+          wait."suspendedAt", wait."resolvedAt", wait."consumedAt", parent."id" AS "parentTaskId",
+          parent."status" AS "parentStatus", parent."attemptCount" AS "parentAttempt", step."id" AS "stepId",
+          step."status" AS "stepStatus", step."attempt" AS "stepAttempt", target."id" AS "targetTaskId",
+          target."status" AS "targetStatus", target."attemptCount" AS "targetAttempt",
+          target."parentTaskId" AS "targetParentTaskId", target."rootTaskId" AS "targetRootTaskId",
+          target."role" AS "targetRole", target."taskType" AS "targetTaskType"
+        FROM "agent_wait_conditions" AS wait
+        JOIN "sub_agent_tasks" AS parent ON parent."id" = wait."parentTaskId" AND parent."sessionId" = wait."sessionId"
+          AND parent."turnId" = wait."turnId"
+        JOIN "agent_steps" AS step ON step."id" = wait."stepId" AND step."sessionId" = wait."sessionId"
+          AND step."turnId" = wait."turnId" AND step."taskId" = parent."id"
+        JOIN "sub_agent_tasks" AS target ON target."id" = $6 AND target."sessionId" = parent."sessionId"
+          AND target."turnId" = parent."turnId" AND target."rootTaskId" = parent."rootTaskId"
+          AND target."parentTaskId" = parent."id"
+        JOIN "agent_sessions" AS session ON session."id" = wait."sessionId" AND session."userId" = wait."userId"
+        JOIN "agent_turns" AS turn ON turn."id" = wait."turnId" AND turn."sessionId" = wait."sessionId"
+          AND turn."userId" = wait."userId" AND turn."rootTaskId" = $7
+        WHERE wait."userId" = $1 AND wait."sessionId" = $2 AND wait."turnId" = $3
+          AND wait."parentTaskId" = $4 AND wait."idempotencyKey" = $5 AND parent."rootTaskId" = $7
+          AND parent."attemptCount" = step."attempt" AND target."attemptCount" = $8
+        LIMIT 2`, [value.userId, value.sessionId, value.turnId, parentTaskId, waitKey, targetTaskId, root.id, nestedTask.attemptCount])
+      expect(readyChildWait.rows).toHaveLength(1)
+      const readyWait = readyChildWait.rows[0]!
+      expect(readyWait).toMatchObject({ status: "ready", targetTaskIds: [targetTaskId], matchedTaskIds: [targetTaskId],
+        suspendedAt: expect.any(Date), resolvedAt: expect.any(Date), consumedAt: null, parentTaskId,
+        parentStatus: "queued", stepStatus: "waiting_for_tool", targetTaskId, targetStatus: "completed",
+        targetAttempt: nestedTask.attemptCount, targetParentTaskId: parentTaskId, targetRootTaskId: root.id,
+        targetRole: "scout", targetTaskType: "job_discovery" })
+      expect(readyWait.stepAttempt).toBe(readyWait.parentAttempt)
+      expect(readyWait.parentAttempt).toBe(waitingParent.attemptCount)
 
       const resumedParentRun = await runSubagentQueueJob(db as unknown as PgSubagentPool, manager, executor, {
         taskId: parentTaskId, sessionId: value.sessionId, rootTaskId: root.id, ownerId: `p3-sponsorship-parent-resume-${value.suffix}`,
