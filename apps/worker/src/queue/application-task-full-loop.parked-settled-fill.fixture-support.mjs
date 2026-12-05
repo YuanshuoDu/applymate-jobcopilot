@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { isAbsolute, resolve } from "node:path"
-import { assertParkedSettledRole, observeParkedSettledShutdownStage, parkedSettledApplyPhaseMarker, readParkedSettledCommand, waitForParkedSettledWorker } from "./application-task-full-loop.parked-settled-apply-observation.fixture.mjs"
+import { assertParkedSettledRole, observeParkedSettledResources, observeParkedSettledShutdownStage, parkedSettledApplyPhaseMarker, readParkedSettledCommand, scheduleParkedSettledResourceSamples, waitForParkedSettledWorker } from "./application-task-full-loop.parked-settled-apply-observation.fixture.mjs"
 
 const DATABASE = "applymate_agent_brain_ci"
 const DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:5432/${DATABASE}`
@@ -244,5 +244,7 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
     try { await observeParkedSettledShutdownStage(report, "worker_pool_close", () => workerPool.end()) } catch {}
     try { await observeParkedSettledShutdownStage(report, "nomination_pool_close", () => nominationPool.end()) } catch {}
     try { await observeParkedSettledShutdownStage(report, "redis_close", () => redis?.closeSharedRedisConnections()) } catch {}
+    observeParkedSettledResources(report, process.stdin)
+    scheduleParkedSettledResourceSamples(report, process.stdin)
   }
 }

@@ -156,6 +156,10 @@ function steeringLedgerPool(pendingSteer = false, planningRoot = true): pg.Pool 
     if (sql.includes('SELECT "id" FROM "agent_sessions"')) return { rows: [{ id: scope.sessionId }], rowCount: 1 }
     if (sql.includes('SELECT session."id" FROM "agent_sessions"')) return { rows: [{ id: scope.sessionId }], rowCount: 1 }
     if (sql.includes('SELECT "id" FROM "agent_turns"')) return { rows: [{ id: scope.turnId }], rowCount: 1 }
+    if (sql.includes('SELECT task."id" FROM "sub_agent_tasks" AS task')
+      && sql.includes('JOIN "agent_sessions" AS session') && sql.includes('task."status" = \'running\'')
+      && sql.includes('task."leaseOwner" = $6') && sql.includes('task."attemptCount" = $7')
+      && sql.includes('FOR UPDATE OF task')) return { rows: [{ id: scope.rootTaskId }], rowCount: 1 }
     if (sql.includes('SELECT turn."input" FROM "agent_turns"')) return { rows: [{ input: pendingSteer ? { clientMessageId: "original-message" } : {} }], rowCount: 1 }
     if (sql.includes('SELECT task."allowedActions" FROM "sub_agent_tasks"')) return { rows: [{ allowedActions: planningRoot ? ["agent.plan"] : ["jobs.search"] }], rowCount: 1 }
     if (sql.includes('SELECT task.*, session."userId" AS "userId" FROM "sub_agent_tasks"')) return { rows: [{ id: scope.rootTaskId, allowedActions: planningRoot ? ["agent.plan"] : ["jobs.search"] }], rowCount: 1 }
