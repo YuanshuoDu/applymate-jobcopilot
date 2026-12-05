@@ -165,17 +165,23 @@ describeWithPostgres("committed Objective Step on disposable PostgreSQL", () => 
       expect(await rejected(createPgTurnEngineStore(unconfirmedCommit.pool).startStep({ ...reentry, preAgendaStep: unconfirmedProof }))).toBe(true)
       expect(unconfirmedCommit.discarded()).toBe(true)
       expect(await rejected(realStore.appendEvent(event, unconfirmedProof))).toBe(true)
+      const restartState = await loadCanonicalTurnState(pool, lease)
+      const restartProof = restartState.resume?.preAgendaStep
+      if (!restartState.resume || !restartProof || restartProof.stepId !== proof.stepId
+        || restartProof.startEventId !== proof.startEventId || restartProof.committedAgenda.eventId !== proof.committedAgenda.eventId)
+        throw new Error("fixture_restart_proof_missing")
+      const restartReentry = { ...reentry, preAgendaStep: restartProof }
 
       if (scenario === "steer") {
-        const reopened = await realStore.startStep(reentry)
+        const reopened = await realStore.startStep(restartReentry)
         expect(reopened.id === proof.stepId && reopened.ordinal === proof.ordinal).toBe(true)
         const accepted = await commands.steer.steer({ sessionId, userId, clientMessageId: `agenda-steer-${suffix}`, source: "user", expectedTurnId: turnId,
           content: [{ type: "text", text: "Use a different bounded criterion" }] })
         expect(accepted.disposition).toBe("steered")
-        expect(await rejected(realStore.appendEvent(event, proof))).toBe(true)
-        expect(await rejected(realStore.appendEvent(event, proof))).toBe(true)
+        expect(await rejected(realStore.appendEvent(event, restartProof))).toBe(true)
+        expect(await rejected(realStore.appendEvent(event, restartProof))).toBe(true)
         expect(await rejected(loadCanonicalTurnState(pool, lease))).toBe(true)
-        const retired = await realStore.retirePreAgendaStep!({ owner, proof })
+        const retired = await realStore.retirePreAgendaStep!({ owner, proof: restartProof })
         const closed = readCommittedAgendaRetirement(retired)
         expect(!!closed && closed.stepId === proof.stepId && closed.agendaEventId === proof.committedAgenda.eventId).toBe(true)
         const closure = await pool.query<{ exact: boolean }>(`SELECT EXISTS (
@@ -191,7 +197,7 @@ describeWithPostgres("committed Objective Step on disposable PostgreSQL", () => 
                 AND input."userId" = $6 AND input."delivery" = 'steer' AND input."clientMessageId" = $7)) AS "exact"`,
         [proof.stepId, sessionId, turnId, root.id, closed?.eventId, userId, `agenda-steer-${suffix}`])
         expect(closure.rows[0]?.exact).toBe(true)
-        expect(await realStore.retirePreAgendaStep!({ owner, proof })).toBeUndefined()
+        expect(await realStore.retirePreAgendaStep!({ owner, proof: restartProof })).toBeUndefined()
       } else {
         const stream = vi.fn(async function* () {
           modelEntered.resolve()
@@ -199,8 +205,8 @@ describeWithPostgres("committed Objective Step on disposable PostgreSQL", () => 
           if (resumedAbort.signal.aborted) throw new Error("fixture_resumed_stopped")
           yield { type: "completed", finishReason: "stop" } as const
         })
-        resumedRun = new TurnEngine({ ...options, store: realStore, contextBuilder: builder(), snapshot: state.snapshot,
-          rootInputId: state.rootInputId, resume: state.resume, signal: resumedAbort.signal, model: { id: "fixture-resumed", profile, stream } }).run()
+        resumedRun = new TurnEngine({ ...options, store: realStore, contextBuilder: builder(), snapshot: restartState.snapshot,
+          rootInputId: restartState.rootInputId, resume: restartState.resume, signal: resumedAbort.signal, model: { id: "fixture-resumed", profile, stream } }).run()
         void resumedRun.catch(() => undefined)
         await bounded(Promise.race([modelEntered.promise, resumedRun.then(() => { throw new Error("fixture_resumed_finished_early") }, () => { throw new Error("fixture_resumed_failed_early") })]), "fixture_model_timeout")
         expect(stream).toHaveBeenCalledTimes(1)
