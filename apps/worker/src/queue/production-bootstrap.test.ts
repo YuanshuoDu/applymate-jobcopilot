@@ -273,11 +273,11 @@ function durableCompositionPool(input: {
       const statement = sql.trim()
       if (statement === "BEGIN") {
         state.chronologyTransaction = { xid8: String(state.nextXid8++), userId: null }
-        return response<T>([], 1)
+        return { ...response<T>([], 1), command: statement }
       }
       if (statement === "COMMIT" || statement === "ROLLBACK") {
         state.chronologyTransaction = null
-        return response<T>([], 1)
+        return { ...response<T>([], 1), command: statement }
       }
       if (sql.includes("set_config")) return response<T>([], 1)
       if (statement === "SELECT pg_advisory_xact_lock(hashtextextended($1::text || $2::text, 0))") {
