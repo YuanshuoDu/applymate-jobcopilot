@@ -69,7 +69,6 @@ export function projectNestedScoutResults(
       if (candidateTotal > MAX_CANDIDATES) return UNAVAILABLE
 
       const sponsorshipObservations = readSponsorshipObservations(wrapper, result.candidates.map(candidate => candidate.jobId))
-      if (sponsorshipObservations === null) return UNAVAILABLE
 
       const candidates = result.candidates.map(candidate => {
         if (!boundedString(candidate.jobId) || !boundedString(candidate.source)) throw new Error("nested_scout_string_out_of_bounds")
@@ -79,7 +78,18 @@ export function projectNestedScoutResults(
         ...(sponsorshipObservations ? { sponsorshipObservations } : {}) })
     }
 
-    return { availability: "available", children }
+    const sponsorshipFrames = new Map<string, string>()
+    const conflictingSponsorshipJobs = new Set<string>()
+    for (const child of children) for (const item of child.sponsorshipObservations ?? []) {
+      const frame = JSON.stringify(item.observation), previous = sponsorshipFrames.get(item.jobId)
+      if (previous !== undefined && previous !== frame) conflictingSponsorshipJobs.add(item.jobId)
+      else sponsorshipFrames.set(item.jobId, frame)
+    }
+    return { availability: "available", children: children.map(child => {
+      const observations = child.sponsorshipObservations?.filter(item => !conflictingSponsorshipJobs.has(item.jobId))
+      return { taskId: child.taskId, taskStatus: child.taskStatus, candidates: child.candidates,
+        ...(observations?.length ? { sponsorshipObservations: observations } : {}) }
+    }) }
   } catch {
     return UNAVAILABLE
   }

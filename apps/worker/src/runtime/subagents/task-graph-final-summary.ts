@@ -150,9 +150,8 @@ function summarizeTask(node: SummaryNode): SummaryTask {
     const result = validateRoleResult(node.structuredResult, node.role)
     if (result.role === "prepare" && (result.taskId !== node.taskId || result.attemptCount !== node.attemptCount)) return { node, resultState: "invalid" }
     if (!safeResultIdentifiers(result)) return { node, resultState: "invalid" }
-    if (node.sponsorshipObservations !== undefined && result.role !== "scout") return { node, resultState: "invalid" }
-    const sponsorshipObservations = result.role === "scout" ? readSponsorshipObservations(node.sponsorshipObservations, result.candidates.map(candidate => candidate.jobId)) : undefined
-    if (sponsorshipObservations === null) return { node, resultState: "invalid" }
+    const sponsorshipObservations = result.role === "scout"
+      ? readSponsorshipObservations(node.sponsorshipObservations, result.candidates.map(candidate => candidate.jobId)) : undefined
     return { node, result, resultState: "valid", ...(sponsorshipObservations ? { sponsorshipObservations } : {}) }
   }
   catch { return { node, resultState: "invalid" } }

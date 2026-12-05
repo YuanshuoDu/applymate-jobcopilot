@@ -120,6 +120,36 @@ describe("nested Scout result projection", () => {
   })
 
   it.each([
+    ["wrong-job sidecar", [sponsorshipObservation("other-job")], [{ jobId: "job-a", source: "greenhouse" }]],
+    ["malformed frame", [{ ...sponsorshipObservation("job-a"), observation: { schemaVersion: "unknown", status: "inconclusive", reason: "interpretation_unverified" } }], [{ jobId: "job-a", source: "greenhouse" }]],
+    ["explicit claim", [{ ...sponsorshipObservation("job-a"), observation: { schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status: "explicit", claim: { kind: "work_visa_sponsorship", polarity: "available", scope: "same_role", countryCode: "IE" } } }], [{ jobId: "job-a", source: "greenhouse" }]],
+    ["conflicting duplicate rows", [sponsorshipObservation("job-a", "inconclusive"), sponsorshipObservation("job-a", "unavailable")], [{ jobId: "job-a", source: "greenhouse" }, { jobId: "job-a", source: "greenhouse" }]],
+  ] as const)("preserves v1 candidates and drops %s", (_label, sidecar, candidates) => {
+    const structuredResult = scoutResult(candidates)
+    const projection = projectNestedScoutResults([waitTask("child-a", structuredResult, {
+      result: { status: "completed", structuredResult, sponsorshipObservations: sidecar },
+    })], ["child-a"])
+
+    expect(projection).toEqual({ availability: "available", children: [{ taskId: "child-a", taskStatus: "completed",
+      candidates: candidates.map(candidate => ({ jobId: candidate.jobId, source: candidate.source })) }] })
+  })
+
+  it("drops conflicting cross-child sponsorship frames while preserving candidates", () => {
+    const candidates = [{ jobId: "job-a", source: "greenhouse" }]
+    const projection = projectNestedScoutResults([
+      waitTask("child-a", scoutResult(candidates), { result: { status: "completed", structuredResult: scoutResult(candidates),
+        sponsorshipObservations: [sponsorshipObservation("job-a", "inconclusive")] } }),
+      waitTask("child-b", scoutResult(candidates), { result: { status: "completed", structuredResult: scoutResult(candidates),
+        sponsorshipObservations: [sponsorshipObservation("job-a", "unavailable")] } }),
+    ], ["child-a", "child-b"])
+
+    expect(projection).toEqual({ availability: "available", children: [
+      { taskId: "child-a", taskStatus: "completed", candidates },
+      { taskId: "child-b", taskStatus: "completed", candidates },
+    ] })
+  })
+
+  it.each([
     ["foreign child identity", [waitTask("foreign-child", scoutResult())], ["child-a"]],
     ["duplicate child identity", [waitTask("child-a", scoutResult()), waitTask("child-a", scoutResult())], ["child-a", "child-b"]],
     ["incomplete outer task", [waitTask("child-a", scoutResult(), { status: "running" })], ["child-a"]],
@@ -131,11 +161,6 @@ describe("nested Scout result projection", () => {
     ["truncated wait result", [waitTask("child-a", scoutResult(), { result: { $truncated: true } })], ["child-a"]],
     ["unknown Scout field", [waitTask("child-a", { ...scoutResult(), privateNote: "do not project" })], ["child-a"]],
     ["unknown wait task field", [waitTask("child-a", scoutResult(), { privateMetadata: "do not project" })], ["child-a"]],
-    ["wrong sponsorship Job", [waitTask("child-a", scoutResult(), { result: { status: "completed", structuredResult: scoutResult(),
-      sponsorshipObservations: [sponsorshipObservation("other-job")] } })], ["child-a"]],
-    ["explicit sponsorship sidecar", [waitTask("child-a", scoutResult(), { result: { status: "completed", structuredResult: scoutResult(),
-      sponsorshipObservations: [{ ...sponsorshipObservation("job-1"), observation: { schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1",
-        status: "explicit", claim: { kind: "work_visa_sponsorship", polarity: "available", scope: "same_role", countryCode: "IE" } } }] } })], ["child-a"]],
     ["missing expected child", [waitTask("child-a", scoutResult())], ["child-a", "child-b"]],
   ] as const)("fails closed for %s", (_label, tasks, expectedIds) => {
     expect(projectNestedScoutResults(waitOutput(tasks), expectedIds)).toEqual({ availability: "unavailable" })
