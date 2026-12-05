@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import { formatTaskGraphFinalSummary } from "./task-graph-final-summary-format.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import { reduceTaskGraphFinalSummary, type TaskGraphFinalSummary, type TaskGraphFinalSummaryNode } from "./task-graph-final-summary.js"
+import { withFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
 
 function summary(): TaskGraphFinalSummary {
   return {
@@ -66,6 +67,15 @@ describe("TaskGraph final-summary formatter", () => {
     const formatted = formatTaskGraphFinalSummary(summaryWithObservation)
     expect(formatted).toContain("Sponsorship status observations: explicit 0, inconclusive 0, unavailable 1, not checked 0.")
     expect(formatted).toContain("Source status only; not employer policy or eligibility.")
+    expect(formatted).not.toContain("PRIVATE")
+  })
+
+  it("renders final support labels separately from public observations", () => {
+    const formatted = formatTaskGraphFinalSummary(withFinalSponsorshipStatuses(summary(), {
+      statuses: ["supported", "not_supported", "unavailable"], proofDigests: [`sha256:${"f".repeat(64)}`],
+    }))
+    expect(formatted).toContain("Sponsorship review status: supported 1, not supported 1, unavailable 1.")
+    expect(formatted).not.toContain("sha256:")
     expect(formatted).not.toContain("PRIVATE")
   })
 

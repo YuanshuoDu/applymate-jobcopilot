@@ -9,6 +9,7 @@ import {
 } from "./task-graph-final-summary-binding.js"
 import { readFinalExecutionFailureOutcomes } from "./task-graph-final-failure-outcomes.js"
 import type { TaskGraphSnapshot } from "./task-graph-snapshot.js"
+import { withFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
 
 const scoutResult = (jobId: string) => ({
   schemaVersion: ROLE_RESULT_SCHEMA,
@@ -183,6 +184,27 @@ describe("current TaskGraph final-summary binding", () => {
     expect(sameTaskGraphFinalSummaryBinding(first, sameFacts)).toBe(true)
     expect(sameTaskGraphFinalSummaryBinding(first, sameCountDifferentFact)).toBe(false)
     expect(sameTaskGraphFinalSummaryBinding(first, changedRevision)).toBe(false)
+  })
+
+  it("binds private final sponsorship proof digests separately from public summary facts", () => {
+    const verified = buildTaskGraphFinalSummaryBinding(graph(4, ["scout"], [
+      row("scout", "scout", "research", { structuredResult: scoutResult("job-a") }),
+    ]), undefined, undefined, undefined, { statuses: ["supported"], proofDigests: [`sha256:${"a".repeat(64)}`] })!
+    const changed = { ...verified, sponsorshipFinalProofDigests: [`sha256:${"b".repeat(64)}`] }
+    expect(verified.summary).toEqual(buildTaskGraphFinalSummaryBinding(graph(4, ["scout"], [
+      row("scout", "scout", "research", { structuredResult: scoutResult("job-a") }),
+    ]))!.summary)
+    expect(sameTaskGraphFinalSummaryBinding(verified, changed)).toBe(false)
+  })
+
+  it("binds hidden final sponsorship labels as well as their proof digests", () => {
+    const verified = buildTaskGraphFinalSummaryBinding(graph(4, ["scout"], [
+      row("scout", "scout", "research", { structuredResult: scoutResult("job-a") }),
+    ]), undefined, undefined, undefined, { statuses: ["supported"], proofDigests: [`sha256:${"a".repeat(64)}`] })!
+    const changed = { ...verified, summary: withFinalSponsorshipStatuses(verified.summary, {
+      statuses: ["unavailable"], proofDigests: verified.sponsorshipFinalProofDigests ?? [],
+    }) }
+    expect(sameTaskGraphFinalSummaryBinding(verified, changed)).toBe(false)
   })
 
   it("binds hidden controls and exact graph membership even when the public summary is unchanged", () => {

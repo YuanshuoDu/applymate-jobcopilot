@@ -13,6 +13,7 @@ import type { SessionTerminalAdmission } from "../session-gate.js"
 import type { StepContextSnapshot } from "../context/step-context-builder.js"
 import { applyCompletionRecovery, TASK_GRAPH_RECOVERY_REVISION } from "./completion-recovery-context.js"
 import { buildTaskGraphFinalSummaryBinding, TASK_GRAPH_FINAL_SUMMARY_BINDING } from "../subagents/task-graph-final-summary-binding.js"
+import { hasFinalSponsorshipControls, readFinalSponsorshipVerification } from "../subagents/task-graph-final-sponsorship-verification.js"
 import { readTaskGraphConfirmedLocationSteer } from "../subagents/task-graph-confirmed-location-steer.js"
 import { resolveTaskGraphConfirmedLocationCompletion } from "./task-graph-confirmed-location-completion.js"
 import { taskGraphCompletionApplicability } from "./task-graph-completion-applicability.js"
@@ -71,6 +72,21 @@ async function readPersistedTurnInput(client: pg.PoolClient, lease: TurnLease, r
       AND turn."leaseOwnerId" = $5 AND turn."leaseVersion" = $6 AND turn."status" = 'in_progress' LIMIT 2`,
   [lease.turnId, lease.sessionId, lease.userId, rootTaskId, lease.ownerId, lease.leaseVersion])
   return result.rows.length === 1 ? { found: true, input: result.rows[0]?.input } : { found: false }
+}
+async function lockCurrentCompletionRoot(client: pg.PoolClient, lease: TurnLease, rootTaskId: string): Promise<number> {
+  const result = await client.query(`SELECT task."attemptCount" FROM "sub_agent_tasks" AS task
+    JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
+    JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+    WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $1
+      AND task."parentTaskId" IS NULL AND task."status" = 'running' AND task."leaseOwner" = $4
+      AND task."interruptRequestedAt" IS NULL AND session."userId" = $5 AND turn."userId" = $5
+      AND session."status" NOT IN ('aborted', 'archived') AND turn."rootTaskId" = $1
+      AND turn."leaseOwnerId" = $4 AND turn."leaseVersion" = $6 AND turn."status" = 'in_progress'
+      AND turn."leaseExpiresAt" > CURRENT_TIMESTAMP FOR UPDATE OF task`,
+  [rootTaskId, lease.sessionId, lease.turnId, lease.ownerId, lease.userId, lease.leaseVersion])
+  const attempt = Number(result.rows[0]?.attemptCount)
+  if (result.rows.length !== 1 || !Number.isSafeInteger(attempt) || attempt < 1) throw new Error("task_graph_root_fenced")
+  return attempt
 }
 /** Rechecks durable reports against the current immutable graph inside the caller's transaction. */
 export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, lease: TurnLease, rootTaskId: string, nativeVerificationPassed = false, requireTaskGraph = false, terminalAdmission?: SessionTerminalAdmission): Promise<Awaited<ReturnType<NonNullable<TurnExecutionOptions["completionGate"]>>>> {
@@ -199,7 +215,14 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
       discoveryTurnEligibility: loaded.discoveryTurnEligibility })
     if (findingAggregation.status === "invalid") return deny()
     if (findingAggregation.status === "shortfall") return deny("finding_count_shortfall", [], findingAggregation)
-    const binding = buildTaskGraphFinalSummaryBinding(loaded, historicalNodeIndices, resolvedRepairTaskIds, retiredScouts)
+    const hasSponsorshipControls = await hasFinalSponsorshipControls(client, { ...scope, turnLeaseOwner: lease.ownerId,
+      turnLeaseVersion: lease.leaseVersion, parentLeaseOwner: lease.ownerId, parentAttemptCount: 1 })
+    const rootAttemptCount = hasSponsorshipControls ? await lockCurrentCompletionRoot(client, lease, rootTaskId) : 1
+    const finalSponsorshipVerification = hasSponsorshipControls ? await readFinalSponsorshipVerification({ client, scope: {
+      ...scope, turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
+      parentLeaseOwner: lease.ownerId, parentAttemptCount: rootAttemptCount,
+    }, loaded, graphRevision: loaded.item?.revision ?? 0, rootAttemptCount }) : undefined
+    const binding = buildTaskGraphFinalSummaryBinding(loaded, historicalNodeIndices, resolvedRepairTaskIds, retiredScouts, finalSponsorshipVerification)
     if (!binding && retiredScouts.size > 0) return deny("result_applicability")
     return binding ? { ok: true, [TASK_GRAPH_FINAL_SUMMARY_BINDING]: binding } : { ok: true }
   } catch { graphRevision = null; denialCheckpoint = null; return deny() }

@@ -4,6 +4,7 @@ import { ROLE_RESULT_SCHEMA, type ArtifactVersionReference } from "./role-result
 import { reduceTaskGraphFinalSummary, type TaskGraphFinalSummary, type TaskGraphFinalSummaryNode } from "./task-graph-final-summary.js"
 import type { TaskGraphFinalSummaryBinding } from "./task-graph-final-summary-binding.js"
 import type { SelectedJobBatchFinalOutcome } from "./selected-job-batch-final-outcome.js"
+import { withFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
 
 const digest = (value: string) => `sha256:${value.repeat(64)}`
 const artifactRef: ArtifactVersionReference = { artifactId: "private-cover-letter-1", version: 2, contentHash: digest("a"), sourceDigest: digest("b") }
@@ -118,6 +119,15 @@ describe("grounded TaskGraph final response", () => {
     expect(response).toContain("Sponsorship status observations: explicit 0, inconclusive 1, unavailable 0, not checked 0.")
     expect(response).toContain("Source status only; not employer policy or eligibility.")
     expect(response).not.toContain("private-job-1")
+  })
+
+  it("renders private final support labels without exposing proof material", () => {
+    const response = buildGroundedTaskGraphFinalResponse(binding(withFinalSponsorshipStatuses(structuredSummary(), {
+      statuses: ["supported", "not_supported", "unavailable"], proofDigests: [`sha256:${"f".repeat(64)}`],
+    })))
+    expect(response).toContain("Sponsorship review status: supported 1, not supported 1, unavailable 1.")
+    expect(response).not.toContain("sha256:")
+    expect(response).not.toContain("private-")
   })
 
   it("renders only exact private batch proof as bounded per-Job review outcomes", () => {

@@ -11,6 +11,7 @@ import type { SelectedJobBatchFinalOutcome } from "./selected-job-batch-final-ou
 import { buildFinalExecutionFailureOutcomes, readFinalExecutionFailureOutcomes } from "./task-graph-final-failure-outcomes.js"
 import type { TaskGraphExecutionFailureCategory } from "./task-graph-failure-category.js"
 import { persistedSponsorshipWaitObservations } from "./sponsorship-durable-wait.js"
+import { readFinalSponsorshipStatuses, withFinalSponsorshipStatuses, type FinalSponsorshipVerification } from "./task-graph-final-sponsorship-verification.js"
 
 export const TASK_GRAPH_FINAL_SUMMARY_BINDING: unique symbol = Symbol("task_graph_final_summary_binding")
 
@@ -46,6 +47,7 @@ export type TaskGraphFinalSummaryBinding = Readonly<{
   resolvedRepairTaskIds?: readonly string[]
   executionFailureOutcomes?: readonly Readonly<{ taskId: string; category: TaskGraphExecutionFailureCategory }>[]
   selectedJobBatchFinalOutcome?: SelectedJobBatchFinalOutcome
+  sponsorshipFinalProofDigests?: readonly string[]
   summary: TaskGraphFinalSummary
 }>
 
@@ -55,6 +57,7 @@ export function buildTaskGraphFinalSummaryBinding(
   historicalNodeIndices?: ReadonlySet<number>,
   resolvedRepairTaskIdsOrRetiredScouts?: ReadonlySet<string> | ReadonlyMap<string, TaskGraphRetiredScoutProof>,
   retiredScouts?: ReadonlyMap<string, TaskGraphRetiredScoutProof>,
+  finalSponsorshipVerification?: FinalSponsorshipVerification,
 ): TaskGraphFinalSummaryBinding | null {
   const thirdArgumentIsRetirementMap = isRetiredScoutMap(resolvedRepairTaskIdsOrRetiredScouts)
   const resolvedRepairTaskIds = thirdArgumentIsRetirementMap ? undefined : resolvedRepairTaskIdsOrRetiredScouts as ReadonlySet<string> | undefined
@@ -128,12 +131,13 @@ export function buildTaskGraphFinalSummaryBinding(
     }
   })
   const graphRevision = loaded.item.revision
-  const summary = reduceTaskGraphFinalSummary({ graphRevision, nodes })
+  const summary = withFinalSponsorshipStatuses(reduceTaskGraphFinalSummary({ graphRevision, nodes }), finalSponsorshipVerification)
   const resolved = normalizeResolvedRepairTaskIds(resolvedRepairTaskIds, boundMembers, summary)
   const failureOutcomes = buildFinalExecutionFailureOutcomes(loaded, boundMembers, summary)
   return { rootTaskId: loaded.rootTaskId, graphItemId: loaded.item.id, graphRevision, members: boundMembers,
     ...(resolved ? { resolvedRepairTaskIds: resolved } : {}),
-    ...(failureOutcomes ? { executionFailureOutcomes: failureOutcomes } : {}), summary }
+    ...(failureOutcomes ? { executionFailureOutcomes: failureOutcomes } : {}),
+    ...(finalSponsorshipVerification ? { sponsorshipFinalProofDigests: finalSponsorshipVerification.proofDigests } : {}), summary }
 }
 
 /** Compares the exact current graph revision and all deterministic reducer facts. */
@@ -154,7 +158,8 @@ export function sameTaskGraphFinalSummaryBinding(
     if (left.rootTaskId !== right.rootTaskId || left.graphItemId !== right.graphItemId
       || JSON.stringify(left.members) !== JSON.stringify(right.members) || left.graphRevision !== right.graphRevision
       || JSON.stringify(left.resolvedRepairTaskIds) !== JSON.stringify(right.resolvedRepairTaskIds)
-      || JSON.stringify(leftBatch) !== JSON.stringify(rightBatch)
+      || JSON.stringify(leftBatch) !== JSON.stringify(rightBatch) || JSON.stringify(left.sponsorshipFinalProofDigests) !== JSON.stringify(right.sponsorshipFinalProofDigests)
+      || JSON.stringify(readFinalSponsorshipStatuses(left.summary)) !== JSON.stringify(readFinalSponsorshipStatuses(right.summary))
       || left.summary.graphRevision !== left.graphRevision || right.summary.graphRevision !== right.graphRevision) return false
     return JSON.stringify(left.summary) === JSON.stringify(right.summary)
   }

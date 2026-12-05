@@ -604,6 +604,8 @@ function graphClient(nodes: unknown[], tasks: Array<Record<string, unknown>>, re
   const content = { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes }
   return { query: vi.fn(async (sql: string, params?: unknown[]) => {
     onQuery?.(sql, params)
+    if (sql.includes('task."parentTaskId" IS NULL') && sql.includes('FOR UPDATE OF task')) return { rows: [{ attemptCount: 1 }], rowCount: 1 }
+    if (sql.includes('expectedOutputSchema') && sql.includes("sponsorship_source")) return { rows: [], rowCount: 0 }
     if (sql.includes('FROM "agent_items" AS item')) return { rows: [{ id: "graph-item", revision, content,
       ...(turnInput === undefined ? {} : { turnSource: "user", turnExecutionMode: "canonical_task_graph" }) }], rowCount: 1 }
     if (sql.includes('FROM "sub_agent_tasks" AS task')) return { rows: tasks.map(task => ({ taskType: "scout", ...task })), rowCount: tasks.length }
@@ -1004,6 +1006,7 @@ describe("TaskGraph terminal verification gate", () => {
       const content = { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes }
       return { query: vi.fn(async (sql: string, params?: unknown[]) => {
         if (sql.includes('FROM "agent_items" AS item')) return { rows: [{ id: "graph-item", revision, content }], rowCount: 1 }
+        if (sql.includes('expectedOutputSchema') && sql.includes("sponsorship_source")) return { rows: [], rowCount: 0 }
         if (sql.includes('FROM "sub_agent_tasks" AS task')) {
           const requestedIds = params?.[0] as string[]
           taskReads.push([...requestedIds])
