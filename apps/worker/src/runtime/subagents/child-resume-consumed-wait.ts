@@ -3,7 +3,7 @@ import type { SubagentLease } from "./types.js"
 import { markCanonicalSubagentWaitTargetIds } from "./subagent-wait-structural-ids.js"
 import { dateValue, DurableSubagentWaitError, object as waitObject, safeSubagentWaitJson, waitResult, type DurableSubagentWaitResult } from "./durable-subagent-wait-store.js"
 import { resolveDurableWaitOutcome, sameIds, type DurableWaitResume } from "./child-resume-observations.js"
-import { inspectChildWaitSourceLifecycle } from "./child-resume-source-wait-lifecycle.js"
+import { inspectChildWaitSourceLifecycle } from "./child-resume-source-wait-inspection.js"
 
 type QueryClient = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>

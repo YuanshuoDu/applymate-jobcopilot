@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const sourceLifecycle = vi.hoisted(() => ({ inspect: vi.fn() }))
-vi.mock("./child-resume-source-wait-lifecycle.js", () => ({ inspectChildWaitSourceLifecycle: sourceLifecycle.inspect }))
+vi.mock("./child-resume-source-wait-inspection.js", () => ({ inspectChildWaitSourceLifecycle: sourceLifecycle.inspect }))
 
 import { loadChildConsumedWaitResume, proveNormallyConsumedWaitStep } from "./child-resume-consumed-wait.js"
 import { loadChildWaitCallRecovery } from "./child-resume-wait-call-recovery.js"
