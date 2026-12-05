@@ -38,7 +38,7 @@ describe("active reviewed Fill recovery fixture support", () => {
     let release!: () => void
     const held = holdFinalFillResponse(model, report, () => new Promise<void>(resolve => { release = resolve }))
     const emitted: unknown[] = []
-    const running = (async () => { for await (const event of held.adapter.stream({})) emitted.push(event) })()
+    const running = (async () => { for await (const event of held.adapter.stream()) emitted.push(event) })()
     await vi.waitFor(() => expect(report).toHaveBeenCalledWith("ACTIVE_REVIEWED_FILL_FINAL_HELD"))
     expect(emitted).toEqual([{ type: "text_delta", text: "The synthetic application fill reached its durable review boundary." }])
     release()
@@ -53,7 +53,7 @@ describe("active reviewed Fill recovery fixture support", () => {
       yield { type: "completed", finishReason: "stop" }
     } } }
     const emitted = []
-    for await (const event of holdFinalFillResponse(model, report).adapter.stream({})) emitted.push(event)
+    for await (const event of holdFinalFillResponse(model, report).adapter.stream()) emitted.push(event)
     expect(emitted).toHaveLength(2)
     expect(report).not.toHaveBeenCalled()
   })
@@ -61,7 +61,7 @@ describe("active reviewed Fill recovery fixture support", () => {
   it("marks an accidental ordinary model execution in the private recovery worker", async () => {
     const { rejectModelExecution } = await loadFixtureSupport()
     const report = vi.fn(), model = { adapter: { async *stream() { yield { type: "completed", finishReason: "stop" } } } }
-    const stream = rejectModelExecution(model, report).adapter.stream({})
+    const stream = rejectModelExecution(model, report).adapter.stream()
     await expect(stream.next()).rejects.toThrow("active_reviewed_fill_recovery_model_invoked")
     expect(report).toHaveBeenCalledWith("ACTIVE_REVIEWED_FILL_RECOVERY_MODEL_CALLED")
   })
