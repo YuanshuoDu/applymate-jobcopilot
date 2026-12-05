@@ -99,7 +99,7 @@ function readSponsorshipObservations(value: unknown, candidates: readonly Candid
   return observations
 }
 
-function readRedactedSponsorshipObservations(source: readonly SponsorshipWaitObservation[], value: unknown): readonly RepositoryJsonValue[] | null {
+function readRedactedSponsorshipObservations(source: readonly SponsorshipWaitObservation[], value: unknown): RepositoryJsonValue[] | null {
   if (!denseArray(value, MAX_CANDIDATES) || value.length !== source.length) return null
   const output: RepositoryJsonValue[] = []
   for (const [index, item] of value.entries()) {
