@@ -711,7 +711,19 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
           throw error
         } finally { client.release() }
       }
-
+      const inspectCurrentGraph = async () => {
+        const client = await db.connect()
+        try {
+          await client.query("BEGIN")
+          await client.query("SELECT set_config('app.user_id', $1, true)", [value.userId])
+          const decision = await checkTaskGraphTerminalVerification(client, currentRootLease, root.id, true, true)
+          await client.query("ROLLBACK")
+          return decision
+        } catch (error) {
+          await client.query("ROLLBACK").catch(() => undefined)
+          throw error
+        } finally { client.release() }
+      }
       const terminalStepId = `p3-sponsorship-final-terminal-step-${value.suffix}`
       const finalItemId = `p3-sponsorship-final-item-${value.suffix}`
       const terminalInput = (binding: NonNullable<Awaited<ReturnType<typeof captureCandidate>>>) => {
@@ -761,7 +773,10 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       }
 
       const rejectStaleCandidateCommit = async (binding: NonNullable<Awaited<ReturnType<typeof captureCandidate>>>) => {
-        await expect(commitTurnTerminal(db, terminalInput(binding), guard)).rejects.toThrow("selected-job finalization")
+        const currentGraph = await inspectCurrentGraph()
+        expect(currentGraph.ok).toBe(true)
+        await expect(inspectCandidate(binding)).resolves.toMatchObject({ ok: false, blocker: "task_graph_verification_unverified" })
+        await expect(commitTurnTerminal(db, terminalInput(binding), guard)).rejects.toThrow("task_graph_verification_unverified")
         await assertNoTerminalSideEffects()
       }
 
@@ -829,8 +844,6 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0, now: new Date() })
       await finishScout({ pool: db, tasks, store: engine, router: runtimeForScout().router, child: driftChild, jobId: value.unlistedJobId, candidateIndex: 2,
         url: "https://jobs.example.test/unlisted" })
-      await rejectStaleCandidateCommit(graphCandidate)
-
       const terminalBinding = await captureCandidate()
       expect(terminalBinding.graphRevision).toBe(Number(newGraphRevision.rows[0]?.revision))
       const finalStatuses = readFinalSponsorshipStatuses(terminalBinding.summary)
@@ -838,6 +851,10 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       const unlistedRow = readFinalSponsorshipRows(terminalBinding.summary)?.find(row => row.label.includes("Unlisted Employer"))
       expect(unlistedRow).toMatchObject({ status: "not_checked" })
       expect(unlistedRow?.label).toMatch(/^Job \d+ — Unlisted Employer — Backend Engineer — Ireland$/)
+      // The current graph passes before the stale candidate is rechecked. This
+      // commit therefore exercises graph-binding equality, then proves rollback.
+      await rejectStaleCandidateCommit(graphCandidate)
+
       const finalText = buildGroundedTaskGraphFinalResponse(terminalBinding)
       expect(finalText).toContain("supported")
       expect(finalText).toContain("not supported")
