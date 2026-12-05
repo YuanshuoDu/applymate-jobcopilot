@@ -3,6 +3,7 @@ import { Prisma } from "@prisma/client";
 import { hashAgentReceiptValue, matchesApplyTaskSubmitPayload, type ApplyTaskSubmitPayload } from "@jobcopilot/shared";
 import { lockAndReadReviewedSubmitMaterial, readCommittedSubmitReplayMode, replayReceiptScopeMatches } from "@/lib/agent/approval/reviewed-submit-material";
 import { createSubmitIntent, enqueueApplyTask, isReplayableSubmitState, resolveExistingSubmitIntent } from "@/lib/apply-queue-client";
+import { readCompletedFillDispatchMode, selectCompletedFillDispatchIntent } from "./completed-fill-dispatch-intent";
 import { AgentCommandService } from '@/lib/agent/control-plane/commands/agent-command-service'
 import { requireLegacyPolicy } from '@/lib/agent/policy/legacy'
 import { applicationFillTaskGraphEnabled, asRecord, assertActiveAccount, assertJobPreflight, assertUnattendedApplyEnabled, AutoApplyError, validateAutoApplyUrl } from "./auto-apply-guards";
@@ -130,12 +131,11 @@ export async function queueAutonomousApplication(input: {
     !approval.scopeHash || !input.receiptNonce || !replayReceiptValid) {
     throw new AutoApplyError("A current, explicit approval is required before this application can be submitted.");
   }
-  const receiptSessionId = taskSnapshot.sessionId;
-  const fillTurnId = taskSnapshot.fillTurnId, receiptExpiresAt = approval.expiresAt;
+  const receiptSessionId = taskSnapshot.sessionId, fillTurnId = taskSnapshot.fillTurnId, receiptExpiresAt = approval.expiresAt;
 
   const submitIdentity = { applicationTaskId: input.applicationTaskId, jobId: input.jobId, userId: input.userId,
-    personaId: "server-side", resumePath: "", operation: "submit" as const, sessionId: receiptSessionId,
-    fillTurnId, receiptId: approval.id, constraintHash: approval.scopeHash };
+    personaId: "server-side", resumePath: "", operation: "submit" as const, sessionId: receiptSessionId, fillTurnId,
+    receiptId: approval.id, constraintHash: approval.scopeHash };
   const stableWorkerTaskId = createSubmitIntent({ ...submitIdentity, applyUrl }).payload.workerTaskId;
   let expectedJobUrl: string | undefined = input.replayOnly ? undefined : input.applyUrl ?? undefined;
   if (input.replayOnly && taskSnapshot.workerTaskId !== stableWorkerTaskId && approval.status === "approved") {
@@ -148,7 +148,7 @@ export async function queueAutonomousApplication(input: {
     await assertJobPreflight(input);
   }
   const submitPayload: ApplyTaskSubmitPayload = { ...submitIdentity, applyUrl };
-  const intent = createSubmitIntent(submitPayload);
+  const dispatchMode = readCompletedFillDispatchMode(), intent = createSubmitIntent(submitPayload);
 
   try {
     if (!input.replayOnly) requireLegacyPolicy({
@@ -166,8 +166,7 @@ export async function queueAutonomousApplication(input: {
     sessionId: receiptSessionId, fillTurnId, receiptId: approval.id, constraintHash: approval.scopeHash,
   })) throw new AutoApplyError("The submit payload does not match the current approved application attempt.");
 
-  const scope = { userId: input.userId, sessionId: receiptSessionId, applicationTaskId: input.applicationTaskId,
-    jobId: input.jobId, fillTurnId, approvalId: approval.id, receiptNonce: input.receiptNonce };
+  const scope = { userId: input.userId, sessionId: receiptSessionId, applicationTaskId: input.applicationTaskId, jobId: input.jobId, fillTurnId, approvalId: approval.id, receiptNonce: input.receiptNonce };
   const taskId = await db.$transaction(async tx => {
     const proof = taskSnapshot.workerTaskId === stableWorkerTaskId ? null : await lockAndReadReviewedSubmitMaterial(tx, scope)
       .catch(() => { throw new AutoApplyError("Application submission is temporarily unavailable."); });
@@ -233,18 +232,19 @@ export async function queueAutonomousApplication(input: {
     `);
     if (lockedApproval.length !== 1) throw new AutoApplyError("The approved submission receipt changed before its intent was committed.");
 
-    const identity = intent.payload;
+    const selectedIntent = selectCompletedFillDispatchIntent(submitPayload, dispatchMode, proof?.mode === "reviewed");
+    if (!selectedIntent) throw new AutoApplyError("The private submission dispatcher is unavailable.");
+    const identity = selectedIntent.payload;
     await tx.applicationTaskEvent.create({ data: {
       taskId: input.applicationTaskId, type: "submission_queued", actor: "user", body: "User approved this job for background submission.",
       data: { applicationTaskId: identity.applicationTaskId, userId: identity.userId, jobId: identity.jobId,
         sessionId: identity.sessionId, fillTurnId: identity.fillTurnId, approvalId: identity.receiptId, receiptId: identity.receiptId,
         constraintHash: identity.constraintHash, workerTaskId: identity.workerTaskId },
     } });
-    await tx.agentOutbox.create({ data: { ...intent, payload: intent.payload as unknown as Prisma.InputJsonObject } });
+    await tx.agentOutbox.create({ data: { ...selectedIntent, payload: selectedIntent.payload as unknown as Prisma.InputJsonObject } });
     await tx.activity.create({ data: { userId: input.userId, jobId: input.jobId, type: "agent_action",
       text: "Agent queued this application after explicit per-job user authorization.", color: "#7C3AED" } });
     return identity.workerTaskId;
   });
-  if (!taskId) throw new AutoApplyError("This application is no longer ready for the approved submission step.");
-  return { taskId };
+  if (!taskId) throw new AutoApplyError("This application is no longer ready for the approved submission step."); return { taskId };
 }

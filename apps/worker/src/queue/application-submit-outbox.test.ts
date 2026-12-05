@@ -18,16 +18,16 @@ const payload: ApplyTaskSubmitPayload = {
 }
 const intent = { ...identity, workerTaskId, submitPayload: payload }
 const topic = APPLICATION_SUBMIT_OUTBOX_TOPIC
-const makeOutbox = () => ({
-  id: `application-submit-outbox-${digest}`, topic, aggregateId: identity.sessionId,
+const makeOutbox = (topicName = topic) => ({
+  id: `application-submit-outbox-${digest}`, topic: topicName, aggregateId: identity.sessionId,
   idempotencyKey: `application-submit:${digest}`, payload: intent,
   attemptCount: 0, publishedAt: null as Date | null, lastError: null as string | null,
 })
-type FixtureOptions = { turnId?: string; checkpoint?: string; taskStatus?: string; jobWorkflow?: string; failAckOnce?: boolean; failRemoveOnce?: boolean; removeDeletesJob?: boolean; jobState?: string; paused?: boolean; lock?: string | null; approvalExpired?: boolean; approvalProblem?: "missing" | "revoked" | "mismatched"; accountStatus?: string; terminalOnRollback?: boolean; attemptsMade?: number; attempts?: number }
+type FixtureOptions = { turnId?: string; checkpoint?: string; taskStatus?: string; jobWorkflow?: string; failAckOnce?: boolean; failRemoveOnce?: boolean; removeDeletesJob?: boolean; jobState?: string; paused?: boolean; lock?: string | null; approvalExpired?: boolean; approvalProblem?: "missing" | "revoked" | "mismatched"; accountStatus?: string; terminalOnRollback?: boolean; attemptsMade?: number; attempts?: number; privateTopic?: boolean }
 
 function makeFixture(options: FixtureOptions = {}) {
   const state = {
-    outbox: makeOutbox(),
+    outbox: makeOutbox(options.privateTopic ? "application.completed-fill.dispatch.v1" : topic),
     task: { status: options.taskStatus ?? "filling", checkpoint: options.checkpoint ?? "submission_authorized",
       workerTaskId, sessionId: identity.sessionId, fillTurnId: options.turnId ?? identity.fillTurnId },
     job: { status: "saved", workflowState: options.jobWorkflow ?? "queued" },
@@ -59,7 +59,7 @@ function makeFixture(options: FixtureOptions = {}) {
       }
       if (sql.startsWith("SELECT set_config(")) return result([])
       if (sql.includes('FROM "agent_outbox"') && sql.includes('WHERE "topic" = $1')) {
-        const matches = values[0] === topic && (sql.includes('"publishedAt" IS NOT NULL')
+        const matches = values[0] === topic && state.outbox.topic === values[0] && (sql.includes('"publishedAt" IS NOT NULL')
           ? state.outbox.publishedAt !== null && !state.outbox.lastError?.startsWith("terminal:")
           : state.outbox.publishedAt === null && !state.outbox.lastError?.startsWith("terminal:"))
           && (values[2] === null || state.outbox.id > String(values[2]))
@@ -158,6 +158,14 @@ describe("application submit outbox publisher", () => {
     const pageQuery = fixture.client.query.mock.calls.find(([statement, values]) =>
       statement.includes('FROM "agent_outbox"') && statement.includes('WHERE "topic" = $1') && values?.[2] === null)
     expect(pageQuery?.[0]).toContain("$3::text IS NULL OR \"id\" > $3::text")
+  })
+
+  it("never selects or publishes a private completed-Fill topic from the ordinary publisher", async () => {
+    const fixture = makeFixture({ privateTopic: true })
+    await expect(drainApplicationSubmitOutbox(fixture.pool, fixture.queue as never)).resolves.toBe(0)
+    expect(fixture.queue.add).not.toHaveBeenCalled()
+    expect(fixture.state.outbox.publishedAt).toBeNull()
+    expect(fixture.state.outbox.topic).toBe("application.completed-fill.dispatch.v1")
   })
 
   it("recovers Redis-accepted delivery after the database acknowledgement fails", async () => {

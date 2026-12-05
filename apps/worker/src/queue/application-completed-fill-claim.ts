@@ -2,6 +2,8 @@ import { createHash } from "node:crypto"
 import { matchesApplyTaskSubmitPayload } from "@jobcopilot/shared"
 import type { Pool, PoolClient } from "pg"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
+import { completedFillDispatchTopic, COMPLETED_FILL_DISPATCH_TOPIC, LEGACY_SUBMIT_DISPATCH_TOPIC,
+  matchesCompletedFillPrivateSubmitPayload, type CompletedFillDispatchTarget } from "../db/completed-fill-dispatch-intent.js"
 import { createCompletedFillSubmitReservationBinding, readReviewedApplicationSubmitSelection, type CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
 import { claimCompletedFillExecutionWithClient, type CompletedFillLedgerIdentity } from "../db/application-completed-fill-execution-ledger.js"
 import { inspectApprovedReviewedSubmissionStart, inspectQueuedReviewedSubmissionReadiness } from "../db/reviewed-application-submit-pre-arm.js"
@@ -27,26 +29,29 @@ export function consumeCommittedCompletedFillTarget(binding: CompletedFillSubmit
 }
 
 /** Caller uses this read only after acquiring the queued readiness locks. */
-export async function matchesCompletedFillDelivery(client: PoolClient, scope: Readonly<ApplicationSubmissionStartScope>, target: SubmitOutboxIntent): Promise<boolean> {
+export async function matchesCompletedFillDelivery(client: PoolClient, scope: Readonly<ApplicationSubmissionStartScope>, target: CompletedFillDispatchTarget): Promise<boolean> {
+  const topic = completedFillDispatchTopic(target)
   if (scope.userId !== target.userId || scope.sessionId !== target.sessionId || scope.fillTurnId !== target.fillTurnId
     || scope.turnId !== target.fillTurnId || scope.applicationTaskId !== target.applicationTaskId || scope.jobId !== target.jobId
     || scope.approvalId !== target.receiptId || scope.constraintHash !== target.constraintHash || scope.workerTaskId !== target.workerTaskId
-    || !matchesApplyTaskSubmitPayload(target.submitPayload, target)) return false
+    || !topic || !matchesApplyTaskSubmitPayload(target.submitPayload, target)
+    || (topic === COMPLETED_FILL_DISPATCH_TOPIC && !matchesCompletedFillPrivateSubmitPayload(target.submitPayload, target, target.submitPayload.applyUrl))) return false
   const digest = createHash("sha256").update(JSON.stringify([scope.applicationTaskId, scope.fillTurnId, scope.approvalId])).digest("hex")
   if (scope.workerTaskId !== `apply-submit-${digest}`) return false
   const delivery = await client.query<{ exact: boolean }>(`SELECT job."url" = $3 AND outbox."payload" = $6::jsonb AS "exact"
     FROM "Job" AS job JOIN "agent_outbox" AS outbox ON outbox."id" = $7 AND outbox."idempotencyKey" = $8
-      AND outbox."topic" = 'application.submit.dispatch' AND outbox."aggregateId" = $4
+      AND outbox."topic" = $9 AND outbox."aggregateId" = $4
       AND outbox."payload"->>'workerTaskId' = $5
     WHERE job."id" = $1 AND job."userId" = $2 FOR UPDATE OF outbox`,
-  [scope.jobId, scope.userId, target.submitPayload.applyUrl, scope.sessionId, scope.workerTaskId, JSON.stringify(target),
-    `application-submit-outbox-${digest}`, `application-submit:${digest}`])
+  [scope.jobId, scope.userId, target.submitPayload.applyUrl, scope.sessionId, scope.workerTaskId,
+    JSON.stringify({ ...target, ...(topic === LEGACY_SUBMIT_DISPATCH_TOPIC ? {} : { dispatchTopic: undefined }) }),
+    `application-submit-outbox-${digest}`, `application-submit:${digest}`, topic])
   return delivery.rows.length === 1 && delivery.rows[0]?.exact === true
 }
 
 /** The binding is returned only after the canonical claim and its proof commit together. */
 export async function claimCompletedFillSubmission(
-  pool: Pool, scope: Readonly<ApplicationSubmissionStartScope>, target: SubmitOutboxIntent, isCurrent: () => boolean | Promise<boolean>,
+  pool: Pool, scope: Readonly<ApplicationSubmissionStartScope>, target: CompletedFillDispatchTarget, isCurrent: () => boolean | Promise<boolean>,
   ledger?: CompletedFillLedgerIdentity,
 ): Promise<CompletedFillSubmitReservationBinding> {
   scope = Object.freeze({ ...scope })

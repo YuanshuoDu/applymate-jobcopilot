@@ -11,6 +11,7 @@ import { withExactAttemptFence } from "../queue/application-submit-fence.js"
 import { createPgApprovalStore } from "../runtime/approval/pg-store.js"
 import { hasNormallyCompletedApplicationSubmissionTurnWithClient, hasExpectedApplicationSubmissionStartMarkerWithClient } from "./reviewed-application-submit-turn-state.js"
 import type { ApplicationSubmissionStartScope } from "./application-task-state.js"
+import { COMPLETED_FILL_DISPATCH_TOPIC, matchesCompletedFillPrivateOutbox } from "./completed-fill-dispatch-intent.js"
 import {
   readCompletedFillSubmitReservationScope, readReviewedApplicationSubmitMaterial, readReviewedApplicationSubmitSelection,
   type CompletedFillSubmitReservationBinding, type ReviewedApplicationSubmitMaterial,
@@ -167,7 +168,7 @@ async function hasExactQueuedSubmissionIntent(client: PoolClient, payload: unkno
 
 async function hasExactQueuedSubmissionOutbox(client: PoolClient, scope: ApplicationSubmissionStartScope): Promise<boolean> {
   const digest = createHash("sha256").update(JSON.stringify([scope.applicationTaskId, scope.fillTurnId, scope.approvalId])).digest("hex")
-  const ids = { id: `application-submit-outbox-${digest}`, topic: "application.submit.dispatch", key: `application-submit:${digest}`,
+  const ids = { id: `application-submit-outbox-${digest}`, key: `application-submit:${digest}`,
     workerTaskId: `apply-submit-${digest}` }
   if (scope.workerTaskId !== ids.workerTaskId) return false
   const rows = await client.query<{ id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: unknown }>(
@@ -181,8 +182,12 @@ async function hasExactQueuedSubmissionOutbox(client: PoolClient, scope: Applica
   const submitKeys = submit && Object.keys(submit).sort().join(",")
   const allowed = [required, [...required, "coverLetterPath"].sort(), [...required, "dryRun"].sort(),
     [...required, "coverLetterPath", "dryRun"].sort()].map(keys => keys.join(","))
-  return rows.rows.length === 1 && event?.id === ids.id && event.topic === ids.topic && event.aggregateId === scope.sessionId
-    && event.idempotencyKey === ids.key && !!outer && Object.keys(outer).sort().join(",") ===
+  if (rows.rows.length !== 1 || event?.id !== ids.id || event.aggregateId !== scope.sessionId || event.idempotencyKey !== ids.key) return false
+  if (event.topic === COMPLETED_FILL_DISPATCH_TOPIC) {
+    const jobs = await client.query<{ url: unknown }>('SELECT "url" FROM "Job" WHERE "id" = $1 AND "userId" = $2', [scope.jobId, scope.userId])
+    return jobs.rows.length === 1 && matchesCompletedFillPrivateOutbox(event, { ...identity, workerTaskId: scope.workerTaskId }, jobs.rows[0]?.url)
+  }
+  return event.topic === "application.submit.dispatch" && !!outer && Object.keys(outer).sort().join(",") ===
       "applicationTaskId,constraintHash,fillTurnId,jobId,receiptId,sessionId,submitPayload,userId,workerTaskId"
     && outer.applicationTaskId === scope.applicationTaskId && outer.userId === scope.userId && outer.jobId === scope.jobId
     && outer.sessionId === scope.sessionId && outer.fillTurnId === scope.fillTurnId && outer.receiptId === scope.approvalId

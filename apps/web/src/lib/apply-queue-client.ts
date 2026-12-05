@@ -1,35 +1,19 @@
 import { Queue } from "bullmq";
 import { Redis } from "ioredis";
-import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
-import { matchesApplyTaskSubmitPayload, type ApplyTaskSubmitPayload } from "@jobcopilot/shared";
+import { matchesApplyTaskSubmitPayload } from "@jobcopilot/shared";
 import { asRecord, AutoApplyError } from "./auto-apply-guards";
 import { removePendingSubmitJobWithReceipt } from "./apply-queue-removal";
+import { COMPLETED_FILL_DISPATCH_TOPIC, createSubmitIntent, matchesCompletedFillPrivateIntent } from "./completed-fill-dispatch-intent";
+export { createSubmitIntent } from "./completed-fill-dispatch-intent";
 
 type ApplyQueuePayload = EnqueueApplyInput;
-
-export function createSubmitIntent(submitPayload: ApplyTaskSubmitPayload) {
-  const digest = createHash("sha256").update(JSON.stringify([
-    submitPayload.applicationTaskId, submitPayload.fillTurnId, submitPayload.receiptId,
-  ]) ?? "").digest("hex");
-  const workerTaskId = "apply-submit-" + digest;
-  return {
-    id: "application-submit-outbox-" + digest,
-    topic: "application.submit.dispatch",
-    aggregateId: submitPayload.sessionId,
-    idempotencyKey: "application-submit:" + digest,
-    payload: {
-      applicationTaskId: submitPayload.applicationTaskId, userId: submitPayload.userId,
-      jobId: submitPayload.jobId, sessionId: submitPayload.sessionId, fillTurnId: submitPayload.fillTurnId,
-      receiptId: submitPayload.receiptId, constraintHash: submitPayload.constraintHash, workerTaskId, submitPayload,
-    },
-  };
-}
 
 type SubmitIntent = ReturnType<typeof createSubmitIntent>;
 
 function matchesSubmitIntent(value: unknown, expected: SubmitIntent): boolean {
   const row = asRecord(value), payload = asRecord(row.payload), identity = expected.payload;
+  if (row.topic === COMPLETED_FILL_DISPATCH_TOPIC) return matchesCompletedFillPrivateIntent(value, expected);
   return row.id === expected.id && row.topic === expected.topic && row.aggregateId === expected.aggregateId &&
     row.idempotencyKey === expected.idempotencyKey && payload.applicationTaskId === identity.applicationTaskId &&
     payload.userId === identity.userId && payload.jobId === identity.jobId && payload.sessionId === identity.sessionId &&

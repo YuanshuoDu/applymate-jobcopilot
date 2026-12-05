@@ -177,6 +177,7 @@ describe("auto-apply authorization", () => {
     mocks.resolveAiAccess.mockResolvedValue('allowed');
     mocks.startApplicationFillForReview.mockResolvedValue({ inputId: "input_1", turnId: "turn_fill_1", sequence: "1", disposition: "started" });
     vi.stubEnv("ENABLE_APPLICATION_FILL_TASKGRAPH", "0");
+    vi.stubEnv("COMPLETED_FILL_DISPATCH_MODE", "");
   });
 
   it("queues only after matching explicit per-job authorization", async () => {
@@ -223,6 +224,22 @@ describe("auto-apply authorization", () => {
     expect(preflight).toBeLessThan(mocks.jobUpdateMany.mock.invocationCallOrder[0]!);
     expect(preflight).toBeLessThan(mocks.outboxCreate.mock.invocationCallOrder[0]!);
     expect(mocks.outboxCreate).toHaveBeenCalledOnce();
+  });
+
+  it("selects a separate private dispatch only for explicitly enabled current reviewed proof", async () => {
+    const approval = await makeReviewedApproval();
+    mocks.approvalFindFirst.mockResolvedValue(approval);
+    mocks.lockAndReadReviewedSubmitMaterial.mockResolvedValue(reviewedProof(approval));
+    vi.stubEnv("COMPLETED_FILL_DISPATCH_MODE", "private-v1");
+    const { queueAutonomousApplication } = await import("./auto-apply");
+
+    await expect(queueAutonomousApplication(input)).resolves.toMatchObject({ taskId: expect.stringMatching(/^apply-submit-/) });
+    expect(mocks.outboxCreate).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({
+      topic: "application.completed-fill.dispatch.v1", aggregateId: "session_1",
+      idempotencyKey: expect.stringMatching(/^application-submit:/),
+      payload: expect.objectContaining({ workerTaskId: expect.stringMatching(/^apply-submit-/),
+        submitPayload: expect.objectContaining({ operation: "submit", receiptId: "approval_1" }) }),
+    }) }));
   });
 
   it("rejects unavailable reviewed material before any submit mutation", async () => {

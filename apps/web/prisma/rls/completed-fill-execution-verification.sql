@@ -71,13 +71,17 @@ BEGIN
         'approvalId', p_approval, 'receiptId', p_approval, 'constraintHash', p_constraint, 'workerTaskId', p_worker)) THEN RETURN false; END IF;
   IF (SELECT count(*) FROM (SELECT 1 FROM public."agent_outbox" WHERE "id" = regexp_replace(p_worker, '^apply-submit-', 'application-submit-outbox-')
       OR "idempotencyKey" = regexp_replace(p_worker, '^apply-submit-', 'application-submit:') OR "payload"->>'workerTaskId' = p_worker LIMIT 2) AS candidates) <> 1 OR NOT EXISTS (
-    SELECT 1 FROM public."agent_outbox" WHERE "id" = regexp_replace(p_worker, '^apply-submit-', 'application-submit-outbox-')
-      AND "idempotencyKey" = regexp_replace(p_worker, '^apply-submit-', 'application-submit:')
-      AND "topic" = 'application.submit.dispatch' AND "aggregateId" = p_session AND jsonb_typeof("payload"->'submitPayload') = 'object'
-      AND "payload" - 'submitPayload' = jsonb_build_object('applicationTaskId', p_application, 'userId', p_user, 'jobId', p_job,
+    SELECT 1 FROM public."agent_outbox" AS dispatch WHERE dispatch."id" = regexp_replace(p_worker, '^apply-submit-', 'application-submit-outbox-')
+      AND dispatch."idempotencyKey" = regexp_replace(p_worker, '^apply-submit-', 'application-submit:')
+      AND dispatch."topic" = 'application.completed-fill.dispatch.v1' AND dispatch."aggregateId" = p_session AND jsonb_typeof(dispatch."payload"->'submitPayload') = 'object'
+      AND dispatch."payload" - 'submitPayload' = jsonb_build_object('applicationTaskId', p_application, 'userId', p_user, 'jobId', p_job,
         'sessionId', p_session, 'fillTurnId', p_fill, 'receiptId', p_approval, 'constraintHash', p_constraint, 'workerTaskId', p_worker)
-      AND "payload"->'submitPayload' @> jsonb_build_object('applicationTaskId', p_application, 'userId', p_user, 'jobId', p_job,
-        'sessionId', p_session, 'fillTurnId', p_fill, 'receiptId', p_approval, 'constraintHash', p_constraint, 'operation', 'submit')
+      AND jsonb_typeof(dispatch."payload"->'submitPayload'->'applyUrl') = 'string'
+      AND EXISTS (SELECT 1 FROM public."Job" AS target WHERE target."id" = p_job AND target."userId" = p_user
+        AND target."url" = dispatch."payload"->'submitPayload'->>'applyUrl')
+      AND dispatch."payload"->'submitPayload' = jsonb_build_object('applicationTaskId', p_application, 'userId', p_user, 'jobId', p_job,
+        'sessionId', p_session, 'fillTurnId', p_fill, 'receiptId', p_approval, 'constraintHash', p_constraint, 'operation', 'submit',
+        'applyUrl', dispatch."payload"->'submitPayload'->>'applyUrl', 'personaId', 'server-side', 'resumePath', '')
   ) THEN RETURN false; END IF;
   INSERT INTO public."submission_execution" ("id", "version", "userId", "sessionId", "fillTurnId", "sourceTurnId",
     "applicationTaskId", "jobId", "approvalId", "workerTaskId", "constraintHash", "artifactHash", "generation", "state")

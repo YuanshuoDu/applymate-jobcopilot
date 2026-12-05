@@ -34,6 +34,7 @@ type Options = {
   sessionStatus?: string; turnStatus?: string; completedAt?: Date | null; normalCompletion?: boolean
   taskStatus?: string; checkpoint?: string; workerTaskId?: string; jobWorkflow?: string
   attempt?: boolean; event?: "missing" | "mismatched"; outbox?: "missing" | "mismatched"
+  privateOutbox?: boolean; currentJobUrl?: string
   expired?: boolean; consumed?: boolean; staleSelection?: boolean; staleMaterial?: boolean
   startMarker?: boolean; stopStage?: boolean; interruption?: boolean; terminalEvidence?: boolean; turnId?: string
 }
@@ -63,7 +64,7 @@ async function fixture(options: Options = {}) {
       sessionId: ids.sessionId, fillTurnId: ids.fillTurnId, receiptId: ids.approvalId, constraintHash: ids.constraintHash },
   }
   const outboxRow = {
-    id: `application-submit-outbox-${digest}`, topic: "application.submit.dispatch", aggregateId: ids.sessionId,
+    id: `application-submit-outbox-${digest}`, topic: options.privateOutbox ? "application.completed-fill.dispatch.v1" : "application.submit.dispatch", aggregateId: ids.sessionId,
     idempotencyKey: `application-submit:${digest}`, payload: options.outbox === "mismatched"
       ? { ...outboxPayload, workerTaskId: "rotated-worker" } : outboxPayload,
   }
@@ -77,6 +78,7 @@ async function fixture(options: Options = {}) {
       sessionId: ids.sessionId, fillTurnId: ids.fillTurnId, fillTurnSessionId: ids.sessionId, fillTurnUserId: ids.userId,
     }])
     if (sql.includes('FROM "Job"') && sql.includes("FOR UPDATE")) return result([{ id: ids.jobId }])
+    if (sql.startsWith('SELECT "url" FROM "Job"')) return result([{ url: options.currentJobUrl ?? "https://example.test/apply" }])
     if (sql.startsWith('SELECT "input" FROM "agent_turns"')) return result([{ input: sourceInput }])
     if (sql.startsWith('SELECT "status" FROM "agent_sessions"')) return result([{ status: options.sessionStatus ?? "running" }])
     if (sql.startsWith('SELECT "status" FROM "agent_turns"')) return result([{ status: options.turnStatus ?? "waiting_for_approval" }])
@@ -126,6 +128,23 @@ describe("private reviewed submit queued readiness", () => {
     expect(mocks.approval).toHaveBeenCalledWith(test.client, ids.approvalId, test.currentScope)
     expect(test.connect).not.toHaveBeenCalled()
     expect(test.query.mock.calls.some(([sql]) => /^\s*(INSERT|UPDATE|DELETE)\b/i.test(sql))).toBe(false)
+  })
+
+  it("admits a private dispatch only when its closed target equals the locked current Job URL", async () => {
+    const test = await fixture({ privateOutbox: true, sessionStatus: "waiting_for_user", turnStatus: "completed", normalCompletion: true })
+    await expect(inspectQueuedReviewedSubmissionReadiness(test.pool, test.client, test.currentScope)).resolves.toEqual({ kind: "ready" })
+    const calls = test.query.mock.calls.map(([sql]) => sql)
+    const jobLock = calls.findIndex(sql => sql.includes('FROM "Job"') && sql.includes("FOR UPDATE"))
+    const targetRead = calls.indexOf('SELECT "url" FROM "Job" WHERE "id" = $1 AND "userId" = $2')
+    expect(jobLock).toBeGreaterThanOrEqual(0)
+    expect(targetRead).toBeGreaterThan(jobLock)
+    expect(test.query.mock.calls[targetRead]?.[1]).toEqual([ids.jobId, ids.userId])
+  })
+
+  it("rejects a private dispatch whose target changed from the current Job URL", async () => {
+    const test = await fixture({ privateOutbox: true, currentJobUrl: "https://example.test/other",
+      sessionStatus: "waiting_for_user", turnStatus: "completed", normalCompletion: true })
+    await expect(inspectQueuedReviewedSubmissionReadiness(test.pool, test.client, test.currentScope)).resolves.toEqual({ kind: "unavailable" })
   })
 
   it.each([

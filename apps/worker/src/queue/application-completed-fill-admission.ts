@@ -4,10 +4,11 @@ import { DelayedError, UnrecoverableError, type Job } from "bullmq"
 import type { Pool, PoolClient } from "pg"
 import { getPool } from "../db/apply-results.js"
 import { isUserActive, type ApplicationSubmissionStartScope } from "../db/application-task-state.js"
+import type { CompletedFillDispatchTarget } from "../db/completed-fill-dispatch-intent.js"
 import { inspectQueuedReviewedSubmissionReadiness } from "../db/reviewed-application-submit-pre-arm.js"
 import { readCompletedFillSubmitReservationScope, type CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
 import { checkRateLimit } from "../rate-limit.js"
-import { matchesSubmitJobPayload, type SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
+import { matchesSubmitJobPayload } from "./application-submit-outbox-terminal-recovery.js"
 import { evaluateUnattendedApplyControl } from "./unattended-apply-control.js"
 import { claimCompletedFillSubmission, consumeConfirmedCompletedFillClaimFailure, matchesCompletedFillDelivery } from "./application-completed-fill-claim.js"
 
@@ -15,7 +16,7 @@ const admissionBrand: unique symbol = Symbol("completedFillAdmission")
 export type CompletedFillAdmission = Readonly<{ [admissionBrand]: true }>
 const handoffBrand: unique symbol = Symbol("completedFillClaimHandoff")
 export type CompletedFillClaimHandoff = Readonly<{ [handoffBrand]: true }>
-type ClaimHandoff = { job: Job<ApplyTaskPayload>; isQueuePaused: () => Promise<boolean>; target: SubmitOutboxIntent;
+type ClaimHandoff = { job: Job<ApplyTaskPayload>; isQueuePaused: () => Promise<boolean>; target: CompletedFillDispatchTarget;
   scope: Readonly<ApplicationSubmissionStartScope>; binding: CompletedFillSubmitReservationBinding; current: () => boolean;
   attachStop: (stop: () => void) => boolean; stop?: () => void; active: boolean; consumed: boolean }
 const handoffs = new WeakMap<CompletedFillClaimHandoff, ClaimHandoff>()
@@ -52,7 +53,7 @@ export function consumeCompletedFillClaimHandoff(handoff: CompletedFillClaimHand
 }
 type ReadyHandler = (scope: Readonly<ApplicationSubmissionStartScope>, binding: CompletedFillSubmitReservationBinding, handoff: CompletedFillClaimHandoff) => Promise<void>
 type AdmissionBinding = {
-  readonly target: SubmitOutboxIntent
+  readonly target: CompletedFillDispatchTarget
   readonly onReady: ReadyHandler
   handedOff: boolean
   revoked: boolean
@@ -62,7 +63,7 @@ const bindings = new WeakMap<CompletedFillAdmission, AdmissionBinding>()
 
 /** The dedicated fixture binds one persisted submit intent and a handler that owns later phases. */
 export function createCompletedFillAdmission(input: Readonly<{
-  target: SubmitOutboxIntent
+  target: CompletedFillDispatchTarget
   onReady: ReadyHandler
 }>): CompletedFillAdmission {
   const { target, onReady } = input
@@ -158,7 +159,7 @@ export function createCompletedFillJobProcessor(admission: CompletedFillAdmissio
   }
 }
 
-function buildScope(target: SubmitOutboxIntent, job: Job<ApplyTaskPayload>): Readonly<ApplicationSubmissionStartScope> | null {
+function buildScope(target: CompletedFillDispatchTarget, job: Job<ApplyTaskPayload>): Readonly<ApplicationSubmissionStartScope> | null {
   const { workerTaskId, submitPayload, applicationTaskId, userId, jobId, sessionId, fillTurnId, receiptId, constraintHash } = target
   if (typeof workerTaskId !== "string" || !workerTaskId.trim() || workerTaskId !== job.id
     || !/^[a-f0-9]{64}$/.test(constraintHash) || !matchesApplyTaskSubmitPayload(submitPayload, target)
@@ -175,7 +176,7 @@ function buildScope(target: SubmitOutboxIntent, job: Job<ApplyTaskPayload>): Rea
 }
 
 async function observeBoundReadiness(
-  pool: Pool, scope: Readonly<ApplicationSubmissionStartScope>, target: SubmitOutboxIntent,
+  pool: Pool, scope: Readonly<ApplicationSubmissionStartScope>, target: CompletedFillDispatchTarget,
 ): Promise<"ready" | "not_ready" | "unavailable"> {
   const client = await pool.connect()
   let open = false, beginSent = false, commitSent = false, discard = false
