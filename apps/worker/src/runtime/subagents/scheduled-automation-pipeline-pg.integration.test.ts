@@ -55,9 +55,10 @@ const SCOUT_VERIFICATION: TaskGraphVerificationContract = {
 const databaseUrl = dedicatedDisposableUrl()
 const redisUrl = dedicatedDisposableRedisUrl()
 const describeWithServices = databaseUrl && redisUrl ? describe : describe.skip
-type ScheduledPrepareDiagnosticMode = "success" | "zero-eligible" | "cancel"
+type ScheduledPrepareDiagnosticMode = "success" | "zero-eligible" | "cancel" | "suite"
 type ScheduledPrepareDiagnosticStage =
   | "case_started" | "graph_seed.before" | "graph_seed.after" | "analysis_proof.before" | "analysis_proof.after"
+  | "suite_worker_modules.before" | "suite_worker_modules.after"
   | "continuation_queue_ready.before" | "continuation_queue_ready.after"
   | "continuation_first_worker_ready.before" | "continuation_first_worker_ready.after"
   | "continuation_first_failure.before" | "continuation_first_failure.after"
@@ -79,7 +80,6 @@ type ScheduledPrepareDiagnosticStage =
   | "prepare_receipt_outbox_readback.before" | "prepare_receipt_outbox_readback.after"
   | "prepare_dispatch_outbox_readback.before" | "prepare_dispatch_outbox_readback.after"
   | "prepare_digest_rejection.before" | "prepare_digest_rejection.after"
-  | "prepare_runtime_imports.before" | "prepare_runtime_imports.after"
   | "prepare_queue_ready.before" | "prepare_queue_ready.after"
   | "prepare_outbox_dispatch.before" | "prepare_outbox_dispatch.after"
   | "prepare_worker_ready.before" | "prepare_worker_ready.after"
@@ -88,9 +88,18 @@ type ScheduledPrepareDiagnosticStage =
   | "case_cleanup.started" | "case_cleanup.finished"
 
 function markScheduledPrepareDiagnostic(mode: ScheduledPrepareDiagnosticMode, stage: ScheduledPrepareDiagnosticStage): void {
-  const scenario = mode === "success" ? "eligible_job" : mode === "zero-eligible" ? "zero_eligible_jobs" : "prepare_cancellation"
+  const scenario = mode === "suite" ? "suite" : mode === "success" ? "eligible_job" : mode === "zero-eligible" ? "zero_eligible_jobs" : "prepare_cancellation"
   console.info(`[scheduled-prepare-diagnostic] ${scenario}:${stage}`)
 }
+
+type ScheduledPrepareWorkerModules = Readonly<{
+  childRuntime: typeof import("./production-child-runtime.js")
+  childStore: typeof import("./pg-store.js")
+  childManager: typeof import("./manager.js")
+  childRunner: typeof import("../../queue/subagent-pause-dispatch.js")
+  childQueue: typeof import("../../queue/subagent-queue.js")
+  dispatchIdentity: typeof import("./dispatch-identity.js")
+}>
 
 type Fixture = Readonly<{
   userId: string
@@ -112,12 +121,38 @@ let pool: PgPool | undefined
 let fixtureUserIds: string[] = []
 let disconnectWebDatabase: (() => Promise<void>) | undefined
 let priorDatabaseUrl: string | undefined
+let databaseUrlConfigured = false
+let scheduledPrepareWorkerModules: ScheduledPrepareWorkerModules | undefined
+let closeScheduledPrepareRedis: (() => Promise<void>) | undefined
 const prismaApplicationName = `scheduled-analysis-${randomUUID()}`
 const analyzeModulePath = "@/lib/agent/stages/analyze"
 const scheduledRouteRunServicePath = "@/lib/agent/run-service"
 const scheduledRouteModelRouterPath = "@/lib/model-router"
 const scheduledRouteEntitlementsPath = "@/lib/entitlements"
 const scheduledPipelineRoutePath: string = "@/app/api/internal/agent-runtime/scheduled-pipeline/route"
+
+async function closeScheduledPrepareSuiteResources(): Promise<void> {
+  const currentPool = pool
+  const disconnectDatabase = disconnectWebDatabase
+  const closeRedis = closeScheduledPrepareRedis
+  pool = undefined
+  disconnectWebDatabase = undefined
+  closeScheduledPrepareRedis = undefined
+  const cleanup = await Promise.allSettled([
+    Promise.resolve().then(() => currentPool?.end()),
+    Promise.resolve().then(() => disconnectDatabase?.()),
+    Promise.resolve().then(() => closeRedis?.()),
+  ])
+  const failure = cleanup.find(result => result.status === "rejected")
+  if (failure?.status === "rejected") throw failure.reason
+}
+
+function restoreScheduledPrepareDatabaseUrl(): void {
+  if (!databaseUrlConfigured) return
+  if (priorDatabaseUrl === undefined) delete process.env.DATABASE_URL
+  else process.env.DATABASE_URL = priorDatabaseUrl
+  databaseUrlConfigured = false
+}
 
 afterEach(() => {
   vi.doUnmock(analyzeModulePath)
@@ -129,11 +164,27 @@ afterEach(() => {
 
 describeWithServices("scheduled automation TaskGraph continuation on disposable PostgreSQL and Redis", () => {
   beforeAll(async () => {
-    pool = new PgPool({ connectionString: databaseUrl!, max: 4 })
-    priorDatabaseUrl = process.env.DATABASE_URL
-    const prismaUrl = new URL(databaseUrl!)
-    prismaUrl.searchParams.set("application_name", prismaApplicationName)
-    process.env.DATABASE_URL = prismaUrl.toString()
+    try {
+      pool = new PgPool({ connectionString: databaseUrl!, max: 4 })
+      priorDatabaseUrl = process.env.DATABASE_URL
+      const prismaUrl = new URL(databaseUrl!)
+      prismaUrl.searchParams.set("application_name", prismaApplicationName)
+      process.env.DATABASE_URL = prismaUrl.toString()
+      databaseUrlConfigured = true
+      markScheduledPrepareDiagnostic("suite", "suite_worker_modules.before")
+      const redisRuntime = await import("../../redis.js")
+      closeScheduledPrepareRedis = () => redisRuntime.closeSharedRedisConnections()
+      const [childRuntime, childStore, childManager, childRunner, childQueue, dispatchIdentity] = await Promise.all([
+        import("./production-child-runtime.js"), import("./pg-store.js"), import("./manager.js"),
+        import("../../queue/subagent-pause-dispatch.js"), import("../../queue/subagent-queue.js"), import("./dispatch-identity.js"),
+      ])
+      scheduledPrepareWorkerModules = { childRuntime, childStore, childManager, childRunner, childQueue, dispatchIdentity }
+      markScheduledPrepareDiagnostic("suite", "suite_worker_modules.after")
+    } catch (error: unknown) {
+      try { await closeScheduledPrepareSuiteResources() } catch { /* Preserve the initialization failure. */ }
+      restoreScheduledPrepareDatabaseUrl()
+      throw error
+    }
   })
 
   it("loads the Web route through the Worker Vitest alias", async () => {
@@ -142,11 +193,15 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
   }, 30_000)
 
   afterAll(async () => {
-    if (pool && fixtureUserIds.length) await pool.query(`DELETE FROM "User" WHERE "id" = ANY($1::text[])`, [fixtureUserIds])
-    await pool?.end()
-    await disconnectWebDatabase?.()
-    if (priorDatabaseUrl === undefined) delete process.env.DATABASE_URL
-    else process.env.DATABASE_URL = priorDatabaseUrl
+    try {
+      if (pool && fixtureUserIds.length) await pool.query(`DELETE FROM "User" WHERE "id" = ANY($1::text[])`, [fixtureUserIds])
+    } finally {
+      try {
+        await closeScheduledPrepareSuiteResources()
+      } finally {
+        restoreScheduledPrepareDatabaseUrl()
+      }
+    }
   })
 
   it("reuses per-job Analyze journal rows after recreating the Worker runner", async () => {
@@ -1383,12 +1438,8 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
         .rejects.toMatchObject({ code: "scheduled_prepare_graph_mismatch" })
       markScheduledPrepareDiagnostic(scenario.mode, "prepare_digest_rejection.after")
 
-      markScheduledPrepareDiagnostic(scenario.mode, "prepare_runtime_imports.before")
-      const [childRuntime, childStore, childManager, childRunner, childQueue, dispatchIdentity] = await Promise.all([
-        import("./production-child-runtime.js"), import("./pg-store.js"), import("./manager.js"),
-        import("../../queue/subagent-pause-dispatch.js"), import("../../queue/subagent-queue.js"), import("./dispatch-identity.js"),
-      ])
-      markScheduledPrepareDiagnostic(scenario.mode, "prepare_runtime_imports.after")
+      if (!scheduledPrepareWorkerModules) throw new Error("Scheduled Prepare worker modules were not initialized")
+      const { childRuntime, childStore, childManager, childRunner, childQueue, dispatchIdentity } = scheduledPrepareWorkerModules
       const profile: ModelAdapter["profile"] = {
         provider: "fixture", model: "scheduled-prepare-integration", nativeTools: true, structuredOutput: true, streaming: true,
         continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: false, supportsReasoningSummary: false,
