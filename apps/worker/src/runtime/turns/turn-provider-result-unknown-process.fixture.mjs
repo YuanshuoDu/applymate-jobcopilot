@@ -25,9 +25,9 @@ function queryPhase(sql) {
   if (statement.includes('FROM "sub_agent_tasks"') && statement.includes("FOR UPDATE")) return "root_lock"
   if (/^SELECT "id","taskId","ordinal","attempt","status","inputThroughSequence","consumedInputIds","modelProfileSnapshot"\s+FROM "agent_steps" WHERE "sessionId"=\$1 AND "turnId"=\$2 AND "taskId"=\$3 AND "status"='streaming'\s+ORDER BY "ordinal" DESC,"attempt" DESC LIMIT 2$/.test(statement)) return "step_candidates"
   if (statement.includes('FROM "agent_steps"')) return "step_read"
+  if (statement.includes('FROM "agent_outbox" AS binding') && statement.includes('JOIN "agent_events" AS agenda')) return "context_binding_read"
   if (statement.includes("cognitive.agenda")) return "agenda_read"
   if (statement.includes("model.started")) return "model_evidence"
-  if (statement.includes('FROM "agent_outbox" AS binding') && statement.includes('JOIN "agent_events" AS agenda')) return "context_binding_read"
   if (statement.startsWith('INSERT INTO "agent_events"')) return "event_write"
   if (statement.startsWith('UPDATE "agent_steps"')) return "step_write"
   if (statement.startsWith('UPDATE "agent_turns"')) return "turn_write"
@@ -93,6 +93,9 @@ if (input.loseTerminalCommitAck === true) {
       try { result = await query(sql, ...args) } catch (error) {
         if (inRecovery) ackPhase(`ACK_PHASE_RECOVERY_QUERY_FAILED_${phase.toUpperCase()}`)
         throw error
+      }
+      if (inRecovery && phase !== "other" && phase !== "commit" && phase !== "rollback") {
+        ackPhase(`ACK_PHASE_RECOVERY_${phase.toUpperCase()}`)
       }
       if (inRecovery && phase === "step_candidates") {
         ackPhase(`ACK_PHASE_RECOVERY_STEP_CANDIDATE_ROWS_${result.rows.length > 1 ? "MULTIPLE" : result.rows.length}`)
