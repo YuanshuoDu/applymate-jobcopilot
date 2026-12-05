@@ -182,11 +182,11 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
           AND root."sessionId"=$1 AND root."turnId"=$2 AND root."attemptCount"=1`, [sessionId, started.turnId, originalJob.ownerId])
       expect(oldRoot.rows[0]).toEqual({ expired: true, stillOwnedByOldWorker: true })
       await expect(recoverProviderResultUnknown(pool, activeLease, new Date())).resolves.toBeNull()
-      const afterReclaimStaleAttempt = await pool.query<{ ownerId: string; turnStatus: string; receipts: string }>(`SELECT turn."leaseOwnerId" AS "ownerId",turn."status" AS "turnStatus",
+      const afterReclaimStaleAttempt = await pool.query<{ ownerId: string | null; turnStatus: string; receipts: string }>(`SELECT turn."leaseOwnerId" AS "ownerId",turn."status" AS "turnStatus",
         (SELECT COUNT(*)::text FROM "agent_events" AS event WHERE event."sessionId"=$1 AND event."turnId"=$2
           AND event."type"='agent.plan.provider_result_unknown_receipt') AS "receipts"
         FROM "agent_turns" AS turn WHERE turn."sessionId"=$1 AND turn."id"=$2`, [sessionId, started.turnId])
-      expect(afterReclaimStaleAttempt.rows).toEqual([{ ownerId: recoveryJob.ownerId, turnStatus: "in_progress", receipts: "0" }])
+      expect(afterReclaimStaleAttempt.rows).toEqual([{ ownerId: null, turnStatus: "queued", receipts: "0" }])
 
       second = startProcess("recover-unknown-ack-lost", { payload: recoveryJob, leaseMs, heartbeatMs, loseTerminalCommitAck: true })
       const resultLine = await waitForLine(second, "ACK_LOST_RESULT ", 30_000)
