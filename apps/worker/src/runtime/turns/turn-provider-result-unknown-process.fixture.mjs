@@ -6,7 +6,7 @@ const [, , mode, raw] = process.argv
 const input = JSON.parse(raw)
 const pool = new Pool({ connectionString: process.env.AGENT_RUNTIME_PG_TEST_URL, max: 3 })
 const ackPhases = new Set()
-let lastQueryPhase = "none"
+let recoveryClient = null
 function ackPhase(name) {
   if (mode === "recover-unknown-ack-lost" && !ackPhases.has(name)) {
     ackPhases.add(name)
@@ -23,6 +23,7 @@ function queryPhase(sql) {
   if (statement.includes('FROM "agent_sessions"') && statement.includes("FOR UPDATE")) return "session_lock"
   if (statement.includes('FROM "agent_turns"') && statement.includes("FOR UPDATE")) return "turn_lock"
   if (statement.includes('FROM "sub_agent_tasks"') && statement.includes("FOR UPDATE")) return "root_lock"
+  if (/^SELECT "id","taskId","ordinal","attempt","status","inputThroughSequence","consumedInputIds","modelProfileSnapshot"\s+FROM "agent_steps" WHERE "sessionId"=\$1 AND "turnId"=\$2 AND "taskId"=\$3 AND "status"='streaming'\s+ORDER BY "ordinal" DESC,"attempt" DESC LIMIT 2$/.test(statement)) return "step_candidates"
   if (statement.includes('FROM "agent_steps"')) return "step_read"
   if (statement.includes("cognitive.agenda")) return "agenda_read"
   if (statement.includes("model.started")) return "model_evidence"
@@ -61,11 +62,9 @@ function safeFailurePhase(error) {
   if (/^[0-9A-Z]{5}$/.test(code)) return "ACK_PHASE_FAILURE_DATABASE"
   if (code === "persistence_conflict") return "ACK_PHASE_FAILURE_PERSISTENCE_CONFLICT"
   if (error && typeof error === "object" && error.name === "SessionPauseRequestedError") return "ACK_PHASE_FAILURE_SESSION_PAUSED"
-  if (error && typeof error === "object" && error.name === "TurnEnginePersistenceConflict") {
-    return `ACK_PHASE_FAILURE_OWNER_CONFLICT_AFTER_${lastQueryPhase.toUpperCase()}`
-  }
+  if (error && typeof error === "object" && error.name === "TurnEnginePersistenceConflict") return "ACK_PHASE_FAILURE_OWNER_CONFLICT"
   if (error && typeof error === "object" && error.name === "TurnEngineError") return "ACK_PHASE_FAILURE_ENGINE_CONFLICT"
-  return known.get(code) ?? known.get(message) ?? `ACK_PHASE_FAILURE_AFTER_${lastQueryPhase.toUpperCase()}`
+  return known.get(code) ?? known.get(message) ?? "ACK_PHASE_FAILURE_OTHER"
 }
 if (input.loseTerminalCommitAck === true) {
   const connect = pool.connect.bind(pool)
@@ -73,36 +72,64 @@ if (input.loseTerminalCommitAck === true) {
     const client = await connect()
     const query = client.query.bind(client)
     let terminalWrite = false
+    let recoveryCandidate = false
+    const candidatePhases = new Set()
     client.query = async (sql, ...args) => {
       const phase = queryPhase(sql)
-      let result
-      try { result = await query(sql, ...args) } catch (error) { lastQueryPhase = phase; throw error }
-      lastQueryPhase = phase
       const statement = typeof sql === "string" ? sql.trim() : ""
-      if (statement === "BEGIN") ackPhase("ACK_PHASE_BEGIN")
-      if (statement.startsWith("SELECT pg_advisory_xact_lock")) ackPhase("ACK_PHASE_CHRONOLOGY_LOCK")
-      if (statement.includes('FROM "agent_sessions"') && statement.includes("FOR UPDATE")) ackPhase("ACK_PHASE_SESSION_LOCK")
-      if (statement.includes('FROM "agent_turns"') && statement.includes("FOR UPDATE")) ackPhase("ACK_PHASE_TURN_LOCK")
-      if (statement.includes('FROM "agent_steps"')) ackPhase("ACK_PHASE_STEP_READ")
-      if (statement.includes("cognitive.agenda")) ackPhase("ACK_PHASE_AGENDA_READ")
-      if (statement.includes("model.started")) ackPhase("ACK_PHASE_MODEL_START_READ")
-      if (phase === "model_evidence") ackPhase(`ACK_PHASE_MODEL_EVIDENCE_ROWS_${result.rows.length > 1 ? "MULTIPLE" : result.rows.length}`)
-      if (phase === "context_binding_read") ackPhase(`ACK_PHASE_CONTEXT_BINDING_ROWS_${result.rows.length > 1 ? "MULTIPLE" : result.rows.length}`)
-      if (typeof sql === "string" && sql.startsWith('UPDATE "sub_agent_tasks" SET "status"=\'failed\',"result"=$6::jsonb')
+      if (statement === "BEGIN") {
+        recoveryCandidate = ackPhases.has("ACK_PHASE_EXECUTE_ENTERED")
+        candidatePhases.clear()
+        if (recoveryCandidate) candidatePhases.add("begin")
+      } else if (recoveryCandidate && phase !== "other") candidatePhases.add(phase)
+      if (recoveryCandidate && recoveryClient === null && phase === "step_candidates") {
+        recoveryClient = client
+        ackPhase("ACK_PHASE_RECOVERY_TRANSACTION_BOUND")
+        for (const candidatePhase of candidatePhases) ackPhase(`ACK_PHASE_RECOVERY_${candidatePhase.toUpperCase()}`)
+        ackPhase("ACK_PHASE_RECOVERY_STEP_CANDIDATES_QUERY")
+      }
+      const inRecovery = client === recoveryClient
+      let result
+      try { result = await query(sql, ...args) } catch (error) {
+        if (inRecovery) ackPhase(`ACK_PHASE_RECOVERY_QUERY_FAILED_${phase.toUpperCase()}`)
+        throw error
+      }
+      if (inRecovery && phase === "step_candidates") {
+        ackPhase(`ACK_PHASE_RECOVERY_STEP_CANDIDATE_ROWS_${result.rows.length > 1 ? "MULTIPLE" : result.rows.length}`)
+      }
+      if (inRecovery && phase === "session_lock") ackPhase("ACK_PHASE_RECOVERY_SESSION_LOCK")
+      if (inRecovery && phase === "turn_lock") ackPhase("ACK_PHASE_RECOVERY_TURN_LOCK")
+      if (inRecovery && phase === "root_lock") ackPhase("ACK_PHASE_RECOVERY_ROOT_LOCK")
+      if (inRecovery && phase === "step_read") ackPhase("ACK_PHASE_RECOVERY_STEP_READ")
+      if (inRecovery && phase === "agenda_read") ackPhase("ACK_PHASE_RECOVERY_AGENDA_READ")
+      if (inRecovery && phase === "model_evidence") {
+        ackPhase("ACK_PHASE_RECOVERY_MODEL_EVIDENCE_READ")
+        ackPhase(`ACK_PHASE_RECOVERY_MODEL_EVIDENCE_ROWS_${result.rows.length > 1 ? "MULTIPLE" : result.rows.length}`)
+      }
+      if (inRecovery && phase === "context_binding_read") {
+        ackPhase("ACK_PHASE_RECOVERY_CONTEXT_BINDING_READ")
+        ackPhase(`ACK_PHASE_RECOVERY_CONTEXT_BINDING_ROWS_${result.rows.length > 1 ? "MULTIPLE" : result.rows.length}`)
+      }
+      if (inRecovery && typeof sql === "string" && sql.startsWith('UPDATE "sub_agent_tasks" SET "status"=\'failed\',"result"=$6::jsonb')
         && Array.isArray(args[0]) && args[0][6] === "provider_result_unknown") {
         terminalWrite = true
-        ackPhase("ACK_PHASE_TERMINAL_ROOT_WRITTEN")
+        ackPhase("ACK_PHASE_RECOVERY_TERMINAL_ROOT_WRITTEN")
       }
-      if (sql === "COMMIT" && terminalWrite) {
-        ackPhase("ACK_PHASE_COMMIT_ACK_DROPPED")
+      if (statement === "COMMIT" && inRecovery && terminalWrite) {
+        ackPhase("ACK_PHASE_RECOVERY_COMMIT_ACK_DROPPED")
+        recoveryClient = null
         const error = new Error("fixture_commit_ack_lost")
         error.code = "provider_result_unknown_recovery_commit_unconfirmed"
         throw error
       }
-      if (sql === "COMMIT" && ackPhases.has("ACK_PHASE_MODEL_START_READ") && !terminalWrite) {
-        ackPhase("ACK_PHASE_RECOVERY_COMMIT_WITHOUT_TERMINAL")
+      if (statement === "COMMIT" && inRecovery) {
+        ackPhase("ACK_PHASE_RECOVERY_COMMITTED_WITHOUT_TERMINAL")
+        recoveryClient = null
       }
-      if (sql === "ROLLBACK" && terminalWrite) ackPhase("ACK_PHASE_ROLLBACK_RETURNED")
+      if (statement === "ROLLBACK" && inRecovery) {
+        ackPhase("ACK_PHASE_RECOVERY_ROLLBACK_RETURNED")
+        recoveryClient = null
+      }
       return result
     }
     return client
