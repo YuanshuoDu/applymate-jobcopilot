@@ -424,13 +424,14 @@ describe("Agent wakeup consumer", () => {
       }
     } })
     const resumed = outcome === "resumed"
-    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(outcome === "deferred" ? 0 : 1)
-    expect(fake.turn).toMatchObject({ status: resumed ? "queued" : "waiting_for_approval" })
-    expect(fake.dispatchRows()).toHaveLength(Number(resumed))
-    expect(hasWrite(fake.calls)).toBe(resumed)
+    const processed = await drainAgentWakeups(fake.pool, 1)
     expect(fake.outboxUpdates).toEqual(outcome === "deferred" ? [] : [
       { id: "outbox_1", lastError: resumed ? null : "wait_scope_mismatch" },
     ])
+    expect(processed).toBe(outcome === "deferred" ? 0 : 1)
+    expect(fake.turn).toMatchObject({ status: resumed ? "queued" : "waiting_for_approval" })
+    expect(fake.dispatchRows()).toHaveLength(Number(resumed))
+    expect(hasWrite(fake.calls)).toBe(resumed)
     if (outcome === "deferred") expect(fake.rows.get("outbox_1")?.publishedAt).toBeNull()
   })
 

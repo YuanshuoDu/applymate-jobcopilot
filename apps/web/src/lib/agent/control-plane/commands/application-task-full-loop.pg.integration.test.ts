@@ -6838,8 +6838,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(await testDb.applicationTaskEvent.count({ where: { taskId: applicationTaskId, type: "reviewed_application_fill_browser_started" } })).toBe(0)
       await assertNoReviewedSubmit(sessionId, applicationTaskId)
 
-      await stopFixture(original)
-      expect(original.exitCode).toBe(0)
+      if (exited(original) || !original.kill("SIGKILL") || !await waitExit(original, 5_000)
+        || original.signalCode !== "SIGKILL") throw new Error("reviewed_signed_active_original_cut_unconfirmed")
       worker = spawnFixture("reviewed-held-worker", "pre-intent", undefined, undefined, userId)
       await waitLine(worker, "WORKER_READY", 90_000)
       worker.stdin?.write("start-reviewed-wakeups\n")

@@ -42,11 +42,13 @@ type FixtureOutbox = {
   payload: TurnPayload
   publishedAt: Date | null
   attemptCount: number
+  lastError: string | null
 }
 type FixtureTurn = {
   id: string
   sessionId: string
   userId: string
+  rootTaskId: string | null
   source: string
   executionMode: string | null
   status: string
@@ -54,14 +56,18 @@ type FixtureTurn = {
   leaseVersion: number
   leaseStartedAt: Date | null
   leaseExpiresAt: Date | null
+  revision: number
+  completedAt: Date | null
+  error: string | null
 }
 
 /** Only the SQL state needed by the real dispatch scanner and lease fence. */
 function createSqlFixture(ids: { turnId: string; sessionId: string; userId: string }) {
   const turn: FixtureTurn = {
     id: ids.turnId, sessionId: ids.sessionId, userId: ids.userId,
-    source: "user", executionMode: null, status: "queued",
+    rootTaskId: null, source: "user", executionMode: null, status: "queued",
     leaseOwnerId: null, leaseVersion: 0, leaseStartedAt: null, leaseExpiresAt: null,
+    revision: 0, completedAt: null, error: null,
   }
   const state = {
     turn,
@@ -74,7 +80,7 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
   const client = {
     async query(sql: string, values: unknown[] = []) {
       const none = { rows: [] as Array<Record<string, unknown>>, rowCount: 0 }
-      if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql)) return none
+      if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql)) return { ...none, command: sql }
       if (sql.includes("SELECT set_config('app.user_id'")) return { rows: [], rowCount: 1 }
       const sessionControlSql = sql.toLowerCase()
       const isSessionControlRecoveryScan =
@@ -149,7 +155,23 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
           }
           : none
       }
-      if (sql.includes('SELECT turn."id", turn."sessionId"')) return none
+      if (normalizedSql.startsWith('SELECT turn."id", turn."sessionId", turn."userId", turn."rootTaskId", turn."status", turn."source", turn."executionMode",')) {
+        if (!sql.includes('JOIN "agent_sessions" AS turnSession') || !sql.includes("FOR UPDATE OF turn, turnSession")
+          || values.length !== 2) throw new Error("Turn delivery fixture expected the owner-bound exact lineage read")
+        return state.turn.id === values[0] && state.turn.sessionId === values[1]
+          ? { rows: [{ ...state.turn }], rowCount: 1 }
+          : none
+      }
+      if (normalizedSql.startsWith('SELECT EXISTS (SELECT 1 FROM "agent_outbox" WHERE left("idempotencyKey",length($1))=$1) AS reclaim,')) {
+        const [prefix, turnId, sessionId, userId, dispatchId, dispatchKey] = values
+        if (!sql.includes("AS captured") || !sql.includes("AS linked") || values.length !== 6
+          || prefix !== `active-reviewed-fill-reclaim:v1:${state.turn.id}:` || turnId !== state.turn.id
+          || sessionId !== state.turn.sessionId || userId !== state.turn.userId
+          || dispatchId !== state.outbox?.id || dispatchKey !== state.outbox?.idempotencyKey) {
+          throw new Error("Turn delivery fixture expected the exact ordinary private-origin marker scope")
+        }
+        return { rows: [{ reclaim: false, captured: false, linked: false }], rowCount: 1 }
+      }
       if (/SELECT\s+turn\."id"\s+FROM\s+"agent_turns"\s+AS\s+turn/.test(sql)) {
         return state.turn.id === values[0] && state.turn.sessionId === values[1]
           ? { rows: [{ id: state.turn.id }], rowCount: 1 }
@@ -168,7 +190,8 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
       if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) {
         const row = state.outbox
         return row?.publishedAt === null
-          ? { rows: [{ id: row.id, aggregateId: row.aggregateId, payload: row.payload, attemptCount: row.attemptCount }], rowCount: 1 }
+          ? { rows: [{ id: row.id, aggregateId: row.aggregateId, payload: row.payload, attemptCount: row.attemptCount,
+            idempotencyKey: row.idempotencyKey, lastError: row.lastError, publishedAt: row.publishedAt }], rowCount: 1 }
           : none
       }
       if (sql.includes('SELECT dispatch."id" FROM "agent_outbox"')) {
@@ -182,7 +205,7 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
           state.outbox = {
             id: String(values[0]), topic: String(values[1]), aggregateId: String(values[2]),
             idempotencyKey: String(values[3]), payload: JSON.parse(String(values[4])) as TurnPayload,
-            publishedAt: null, attemptCount: 0,
+            publishedAt: null, attemptCount: 0, lastError: null,
           }
         }
         return { rows: [], rowCount: 1 }
@@ -195,7 +218,8 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
           if (matches && sessionMatches) {
             row.publishedAt = new Date()
             row.attemptCount += 1
-            return { rows: [], rowCount: 1 }
+            row.lastError = null
+            return { rows: [{ id: row.id }], rowCount: 1 }
           }
         }
         return none
@@ -275,18 +299,18 @@ describe("production bootstrap SQL fixture", () => {
     for (const key of ["reviewed-fill-terminal-only:", "reviewed-fill-terminal-only-recovery:"]) {
       const fixture = createSqlFixture(ids)
       fixture.state.outbox = { id: "private-row", topic: "private", aggregateId: "wrong-session", idempotencyKey: key + ids.turnId,
-        payload, publishedAt: new Date(), attemptCount: 1 }
+        payload, publishedAt: new Date(), attemptCount: 1, lastError: null }
       await expect(claimTurnLease(fixture.pool as never, payload, new Date(), 10_000)).rejects.toThrow()
       expect(fixture.state.turn.status).toBe("queued")
     }
     const ordinary = createSqlFixture(ids)
     ordinary.state.outbox = { id: "other-row", topic: "private", aggregateId: ids.sessionId,
-      idempotencyKey: "reviewed-fill-terminal-only:other-turn", payload, publishedAt: null, attemptCount: 0 }
+      idempotencyKey: "reviewed-fill-terminal-only:other-turn", payload, publishedAt: null, attemptCount: 0, lastError: null }
     expect((await claimTurnLease(ordinary.pool as never, payload, new Date(), 10_000)).turnId).toBe(ids.turnId)
     const raced = createSqlFixture(ids)
     raced.state.afterPrivateCompletionRead = () => {
       raced.state.outbox = { id: "private-row", topic: "private", aggregateId: "wrong-session",
-        idempotencyKey: `reviewed-fill-terminal-only:${ids.turnId}`, payload, publishedAt: null, attemptCount: 0 }
+        idempotencyKey: `reviewed-fill-terminal-only:${ids.turnId}`, payload, publishedAt: null, attemptCount: 0, lastError: null }
     }
     await expect(claimTurnLease(raced.pool as never, payload, new Date(), 10_000)).rejects.toThrow()
     expect(raced.state.turn.status).toBe("queued")
@@ -316,6 +340,24 @@ describe("production bootstrap SQL fixture", () => {
     expect(deliveryLineage.rows[0]).toEqual({ id: ids.turnId, source: "user", executionMode: null })
     expect(canonicalIntake.rows[0]).toEqual({ source: "user", executionMode: null })
     expect(fixture.state.modeLookupShapes).toEqual(["id-source-mode", "source-mode"])
+  })
+
+  it("delivers an ordinary Turn through the exact owner-bound lineage and marker reads", async () => {
+    const ids = { turnId: "fixture-turn", sessionId: "fixture-session", userId: "fixture-user" }
+    const fixture = createSqlFixture(ids)
+    const payload = { turnId: ids.turnId, sessionId: ids.sessionId, ownerId: "fixture-worker" }
+    fixture.state.outbox = { id: "dispatch-row", topic: "agent.turn.dispatch", aggregateId: ids.sessionId,
+      idempotencyKey: `turn-dispatch:${ids.turnId}`, payload, publishedAt: null, attemptCount: 0, lastError: null }
+    const add = vi.fn(async (..._args: unknown[]) => undefined)
+    const { dispatchPendingTurnOutbox } = await import("../runtime/turns/recovery-scanner-delivery.js")
+
+    await expect(dispatchPendingTurnOutbox(fixture.pool as never, { add } as never)).resolves.toBe(1)
+
+    expect(add).toHaveBeenCalledTimes(1)
+    expect(add.mock.calls[0]?.[0]).toBe("turn")
+    expect(add.mock.calls[0]?.[1]).toEqual(payload)
+    expect(fixture.state.outbox).toMatchObject({ attemptCount: 1, lastError: null })
+    expect(fixture.state.outbox?.publishedAt).toBeInstanceOf(Date)
   })
 })
 
