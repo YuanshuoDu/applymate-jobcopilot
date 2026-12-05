@@ -195,7 +195,7 @@ export function restoreTaskInterruptFocus(trigger: HTMLElement | null, fallback:
   target?.focus()
 }
 
-function renderNodes(nodes: readonly TaskTreeNode[], depth: number, selectedId: string | undefined, onSelect: (node: TaskTreeNode) => void, t: (key: string) => string, lang: string): React.ReactNode {
+function renderNodes(nodes: readonly TaskTreeNode[], depth: number, selectedId: string | undefined, onSelect: (node: TaskTreeNode) => void, t: (key: string) => string, lang: Lang): React.ReactNode {
   if (depth >= 5) return null
   return nodes.map(node => (
     <React.Fragment key={node.id}>
