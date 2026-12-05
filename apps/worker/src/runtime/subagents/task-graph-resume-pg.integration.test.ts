@@ -1277,7 +1277,8 @@ const PROCESS_RESTART_TASK_ROLES = new Set(["orchestrator", "scout", "analyst"])
 const PROCESS_RESTART_GUARD_MARKERS = new Set([
   "snapshot_not_restored", "source_node_not_restored", "summary_node_not_restored", "other_node_not_restored",
   "wait_result_missing", "source_verification_not_restored", "summary_verification_not_restored",
-  "source_projection_missing", "other", "none",
+  "source_projection_missing", "scout_not_completed", "replan_tool_missing", "analyst_plan_task_mismatch",
+  "analyst_wait_tool_missing", "analyst_task_missing", "analyst_wait_receipt_invalid", "final_graph_incomplete", "other", "none",
 ])
 const PROCESS_RESTART_PLAN_EVENT_TYPES = new Set([
   "tool_call.started", "tool_call.completed", "tool_call.failed", "tool_call.interrupted",
@@ -2629,6 +2630,7 @@ function compactScoutHistoryRootFailureDiagnostics(
   return boundedDiagnostic(JSON.stringify({
     workerStage,
     parentModelFailure: processFixtureFailureCategory(workerOutput, "P3_DISCOVERY_PARENT_MODEL_FAILURE "),
+    parentModelGuard: processRestartGuardMarker(workerOutput),
     rootStepFailure: failedStep ? {
       ordinal: diagnosticBoundedCount(failedStep.ordinal),
       status: diagnosticEnum(failedStep.status, STEP_DIAGNOSTIC_STATUSES),
@@ -8384,11 +8386,13 @@ describe("compact TaskGraph wait failure diagnostics", () => {
       "P3_DISCOVERY_SECOND_WORKER_READY " + privateText,
       "P3_DISCOVERY_SCOUT_HISTORY_RESUMED " + privateText,
       "P3_DISCOVERY_PARENT_MODEL_FAILURE task_graph_failure",
+      "P3_PARENT_MODEL_FAILURE_GUARD scout_not_completed",
     ])) as RecordValue
 
     expect(witness).toMatchObject({
       workerStage: "parent_model_failed",
       parentModelFailure: "task_graph_failure",
+      parentModelGuard: "scout_not_completed",
       rootStepFailure: { ordinal: 14, status: "failed", errorCode: "turn_execution_failed" },
       rootToolFailureOrPhase: {
         kind: "failed_tool", callId: DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID,
@@ -8398,6 +8402,12 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     expect(JSON.stringify(witness)).not.toContain(privateText)
     expect(JSON.stringify(witness)).not.toContain("P3_DISCOVERY")
     expect(JSON.stringify(witness).length).toBeLessThanOrEqual(900)
+
+    const unknownGuard = JSON.parse(compactScoutHistoryRootFailureDiagnostics("{}", [
+      "P3_PARENT_MODEL_FAILURE_GUARD private-unrecognized-detail",
+    ])) as RecordValue
+    expect(unknownGuard.parentModelGuard).toBe("none")
+    expect(JSON.stringify(unknownGuard)).not.toContain("private-unrecognized-detail")
   })
 
   it("retains allowlisted counts from preprojected root tool diagnostics", () => {

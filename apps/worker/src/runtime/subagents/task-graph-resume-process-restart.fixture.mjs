@@ -68,7 +68,8 @@ const STEP_ERROR_CLASS_BY_CODE = new Map([
 const RESTORED_GRAPH_GUARD_MARKERS = new Set([
   "snapshot_not_restored", "source_node_not_restored", "summary_node_not_restored", "other_node_not_restored",
   "wait_result_missing", "source_verification_not_restored", "summary_verification_not_restored",
-  "source_projection_missing", "other",
+  "source_projection_missing", "scout_not_completed", "replan_tool_missing", "analyst_plan_task_mismatch",
+  "analyst_wait_tool_missing", "analyst_task_missing", "analyst_wait_receipt_invalid", "final_graph_incomplete", "other",
 ])
 const resultMarker = "p3-process-restart-source-result", finalMarker = "p3-process-restart-parent-resumed-after-follow-up"
 const planCallId = "p3-process-restart-plan", waitCallId = "p3-process-restart-wait"
@@ -207,6 +208,13 @@ function restoredGraphGuardMarker(error) {
     marker = key === "source" ? "source_node_not_restored"
       : key === "summary" ? "summary_node_not_restored" : "other_node_not_restored"
   } else if (message === "p3_durable_wait_result_missing") marker = "wait_result_missing"
+  else if (message === "p3_discovery_restored_scout_not_completed") marker = "scout_not_completed"
+  else if (message === "p3_discovery_replan_tool_missing") marker = "replan_tool_missing"
+  else if (message === "p3_discovery_analyst_plan_task_mismatch") marker = "analyst_plan_task_mismatch"
+  else if (message === "p3_discovery_analyst_wait_tool_missing") marker = "analyst_wait_tool_missing"
+  else if (message === "p3_discovery_analyst_task_missing") marker = "analyst_task_missing"
+  else if (message === "p3_discovery_analyst_wait_receipt_invalid") marker = "analyst_wait_receipt_invalid"
+  else if (message === "p3_discovery_final_graph_incomplete") marker = "final_graph_incomplete"
   else if (message === "p3_typed_verification_report_not_restored:candidate-count") marker = "source_verification_not_restored"
   else if (message === "p3_typed_verification_report_not_restored:finding-count") marker = "summary_verification_not_restored"
   else if (message.startsWith("p3_restored_graph_source_projection_missing:")) marker = "source_projection_missing"
@@ -1690,7 +1698,10 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
       }
       return {
         adapter: captureModelStreamFailure(adapter, error => {
-          if (resume) say("P3_DISCOVERY_PARENT_MODEL_FAILURE " + safeFailureCategory(error))
+          if (resume) {
+            say("P3_DISCOVERY_PARENT_MODEL_FAILURE " + safeFailureCategory(error))
+            say("P3_PARENT_MODEL_FAILURE_GUARD " + restoredGraphGuardMarker(error))
+          }
         }),
         registry: {}, candidates: [],
       }
