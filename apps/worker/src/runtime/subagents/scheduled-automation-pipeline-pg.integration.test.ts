@@ -71,6 +71,15 @@ type ScheduledPrepareDiagnosticStage =
   | "prepare_route_handoff.before" | "prepare_route_handoff.after"
   | "prepare_graph_resume.before" | "prepare_graph_resume.after"
   | "prepare_graph_append.before" | "prepare_graph_append.after"
+  | "prepare_task_readback.before" | "prepare_task_readback.after"
+  | "prepare_graph_readback.before" | "prepare_graph_readback.after"
+  | "prepare_binding_receipt_readback.before" | "prepare_binding_receipt_readback.after"
+  | "prepare_current_choice_readback.before" | "prepare_current_choice_readback.after"
+  | "prepare_stale_choice_readback.before" | "prepare_stale_choice_readback.after"
+  | "prepare_receipt_outbox_readback.before" | "prepare_receipt_outbox_readback.after"
+  | "prepare_dispatch_outbox_readback.before" | "prepare_dispatch_outbox_readback.after"
+  | "prepare_digest_rejection.before" | "prepare_digest_rejection.after"
+  | "prepare_runtime_imports.before" | "prepare_runtime_imports.after"
   | "prepare_queue_ready.before" | "prepare_queue_ready.after"
   | "prepare_outbox_dispatch.before" | "prepare_outbox_dispatch.after"
   | "prepare_worker_ready.before" | "prepare_worker_ready.after"
@@ -1320,19 +1329,25 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
         choice: { required: true, status: "answered", waitId: expectedChoiceWaitId } })
       const prepareTaskId = scheduledReceipt.nodes[0]!.taskId
       prepareTaskIdForCleanup = prepareTaskId
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_task_readback.before")
       const preparedTask = await pool!.query<{ rootTaskId: string; parentTaskId: string; status: string; role: string; taskType: string; allowedActions: string[] }>(
         `SELECT "rootTaskId", "parentTaskId", "status", "role", "taskType", "allowedActions" FROM "sub_agent_tasks" WHERE "id" = $1`, [prepareTaskId])
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_task_readback.after")
       expect(preparedTask.rows[0]).toMatchObject({ rootTaskId: value.rootTaskId, parentTaskId: value.rootTaskId,
         status: "queued", role: TASK_GRAPH_TEMPLATES.prepare.role, taskType: TASK_GRAPH_TEMPLATES.prepare.taskType,
         allowedActions: [...TASK_GRAPH_TEMPLATES.prepare.allowedActions] })
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_graph_readback.before")
       const storedGraph = await pool!.query<{ revision: number; content: Record<string, unknown> }>(
         `SELECT "revision", "content" FROM "agent_items" WHERE "id" = $1`, [taskGraphItemId(value.rootTaskId)])
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_graph_readback.after")
       expect(storedGraph.rows[0]).toMatchObject({ revision: 3, content: { rootSuccessCriteria: snapshot.rootSuccessCriteria } })
       expect((storedGraph.rows[0]!.content.nodes as Array<{ key: string; taskId: string }>)[2]).toMatchObject({ key: "prepare", taskId: prepareTaskId })
 
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_binding_receipt_readback.before")
       const privateReceipts = await pool!.query<{ id: string; itemId: string | null; taskId: string | null; actor: string; payload: Record<string, unknown> }>(
         `SELECT "id", "itemId", "taskId", "actor", "payload" FROM "agent_events"
           WHERE "sessionId" = $1 AND "turnId" = $2 AND "type" = 'agent.plan.scheduled_prepare_binding'`, [value.sessionId, value.turnId])
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_binding_receipt_readback.after")
       expect(privateReceipts.rows).toHaveLength(1)
       const privateReceipt = privateReceipts.rows[0]!
       expect(privateReceipt).toMatchObject({ itemId: null, taskId: null, actor: "system" })
@@ -1344,24 +1359,36 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       expect(persistedContinuationKey).not.toBe(continuationKey)
       expect(privateReceipt.payload).toMatchObject({ continuationKey: persistedContinuationKey, analyzeGraphRevision: 2, prepareScheduleRevision: 3,
         owner: { turnLeaseOwnerId: resumedLease.ownerId, turnLeaseVersion: resumedLease.leaseVersion } })
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_current_choice_readback.before")
       await expect(questionStore.readScheduledPrepareChoice({ owner: resumedTurnExecutionOwner, receipt: privateReceipt.payload, now: new Date() }))
         .resolves.toMatchObject({ status: "answered", waitId: expectedChoiceWaitId, itemId: choiceWait.itemId, answer: "keep_resume" })
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_current_choice_readback.after")
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_stale_choice_readback.before")
       await expect(questionStore.readScheduledPrepareChoice({ owner: turnExecutionOwner, receipt: privateReceipt.payload, now: new Date() }))
         .rejects.toMatchObject({ code: "question_not_current" })
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_stale_choice_readback.after")
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_receipt_outbox_readback.before")
       const receiptOutbox = await pool!.query(`SELECT "id" FROM "agent_outbox" WHERE "idempotencyKey" = $1 OR "payload"->>'eventId' = $2`,
         [`agent-event:${privateReceipt.id}`, privateReceipt.id])
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_receipt_outbox_readback.after")
       expect(receiptOutbox.rows).toHaveLength(0)
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_dispatch_outbox_readback.before")
       const dispatch = await pool!.query(`SELECT "id" FROM "agent_outbox" WHERE "topic" = 'agent.subagent.dispatch' AND "idempotencyKey" = $1`,
         [`subagent-dispatch:${prepareTaskId}`])
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_dispatch_outbox_readback.after")
       expect(dispatch.rows).toHaveLength(1)
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_digest_rejection.before")
       await expect(appendRestartedPrepare({ ...reboundPrepareInput,
         handoff: { ...reboundPrepareInput.handoff, checkpointDigest: "f".repeat(64) } }))
         .rejects.toMatchObject({ code: "scheduled_prepare_graph_mismatch" })
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_digest_rejection.after")
 
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_runtime_imports.before")
       const [childRuntime, childStore, childManager, childRunner, childQueue, dispatchIdentity] = await Promise.all([
         import("./production-child-runtime.js"), import("./pg-store.js"), import("./manager.js"),
         import("../../queue/subagent-pause-dispatch.js"), import("../../queue/subagent-queue.js"), import("./dispatch-identity.js"),
       ])
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_runtime_imports.after")
       const profile: ModelAdapter["profile"] = {
         provider: "fixture", model: "scheduled-prepare-integration", nativeTools: true, structuredOutput: true, streaming: true,
         continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: false, supportsReasoningSummary: false,
