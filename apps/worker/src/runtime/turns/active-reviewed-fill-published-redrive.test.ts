@@ -47,8 +47,8 @@ function makePool(options: {
         if (options.commitFailure && commits === 2) throw new Error("commit acknowledgement unavailable")
       }
       if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK" || sql.includes("set_config")) return { rows: [], rowCount: 1 }
-      if (sql.includes('FROM "agent_outbox" dispatch')) {
-        const rows = options.nominationRows?.(values?.[2]) ?? [{ ...candidate }]
+      if (sql.includes("public.nominate_active_reviewed_fill_redrive_candidates")) {
+        const rows = options.nominationRows?.(values?.[0]) ?? [{ ...candidate }]
         return { rows, rowCount: rows.length }
       }
       if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: candidate.sessionId, userId: candidate.userId, status: "running" }], rowCount: 1 }
@@ -104,8 +104,9 @@ describe("published active reviewed Fill dispatch redrive", () => {
 
     const nextPage = makePool({ nominationRows })
     await expect(redriveActiveReviewedFillPublishedDispatches(nextPage.pool, queue, 1)).resolves.toBe(1)
-    const nomination = nextPage.bindings.find(({ sql }) => sql.includes('FROM "agent_outbox" dispatch'))
-    expect(nomination?.values?.[2]).toBe("dispatch-0")
+    const nomination = nextPage.bindings.find(({ sql }) => sql.includes("public.nominate_active_reviewed_fill_redrive_candidates"))
+    expect(nomination?.sql).not.toContain('"payload"')
+    expect(nomination?.values).toEqual(["dispatch-0", 1])
     expect(queue.add).toHaveBeenCalledWith("turn", payload, { jobId: turnJobId(candidate.turnId, 2), attempts: 5 })
   })
 

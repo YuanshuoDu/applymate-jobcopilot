@@ -1,8 +1,16 @@
 import { randomBytes, randomUUID } from "node:crypto"
+import { readFileSync } from "node:fs"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { Pool, type PoolClient } from "pg"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
+const REDRIVE_FUNCTION_OWNER = "applymate_active_fill_redrive_function_owner"
+const REDRIVE_CALLER_ROLE = "applymate_active_fill_redrive_caller"
+const REDRIVE_ROUTINE = "public.nominate_active_reviewed_fill_redrive_candidates(text,integer)"
+const REDRIVE_NOMINATION_SQL = `SELECT user_id,session_id,turn_id,dispatch_id FROM ${REDRIVE_ROUTINE}($1::text,$2::integer)`
+const redriveNominationInstaller = readFileSync(new URL(
+  "../../../../web/prisma/rls/active-reviewed-fill-redrive-nomination.sql", import.meta.url,
+), "utf8")
 
 function dedicatedDisposableUrl(): string | null {
   const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true"
@@ -48,12 +56,16 @@ type ProjectionRow = Readonly<{
   fillTurnUserId: string | null
 }>
 type HintRow = Readonly<{ sessionId: string; turnId: string; userId: string; rootTaskId: string }>
+type NominationRow = Readonly<{ user_id: string; session_id: string; turn_id: string; dispatch_id: string }>
 type EventRow = Readonly<{ taskId: string; type: string }>
 
 let admin: Pool | undefined
 let worker: Pool | undefined
 let missingGrant: Pool | undefined
 const createdRoles = new Set<string>()
+let redriveCandidates: NominationRow[] = []
+let rejectedCrossAggregateDispatchId = ""
+let redriveInstallerApplied = false
 
 const OWNER_HINT_SQL = `SELECT session."id" AS "sessionId", turn."id" AS "turnId", session."userId", turn."rootTaskId"
   FROM "agent_sessions" AS session
@@ -98,8 +110,59 @@ async function seedOwnerRows(owner: OwnerRows): Promise<void> {
   [owner.eventId, owner.applicationTaskId])
 }
 
-async function createLoginRole(roleName: string, password: string, omitFillTurnUserGrant: boolean): Promise<void> {
-  await admin!.query(`CREATE ROLE "${roleName}" LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS
+async function seedRedriveCandidates(): Promise<NominationRow[]> {
+  const rows: NominationRow[] = []
+  for (const owner of owners) {
+    const reclaimId = `lease-review-reclaim-${owner.sessionId}`
+    const dispatchId = `lease-review-dispatch-${owner.sessionId}`
+    const dispatchKey = `turn-dispatch:${owner.turnId}`
+    const dispatchOwnerId = `active-reviewed-fill-recovery:${reclaimId}`
+    if (owner === owners[0]) {
+      rejectedCrossAggregateDispatchId = `lease-review-a-cross-aggregate-${owner.sessionId}`
+      const crossAggregateKey = `turn-dispatch:cross-aggregate:${owner.turnId}`
+      const otherSessionId = owners[1]!.sessionId
+      await admin!.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload","publishedAt")
+        VALUES ($1,'agent.turn.dispatch',$2,$3,$4::jsonb,CURRENT_TIMESTAMP)`,
+      [rejectedCrossAggregateDispatchId, otherSessionId, crossAggregateKey,
+        JSON.stringify({ turnId: owner.turnId, sessionId: owner.sessionId, ownerId: dispatchOwnerId })])
+      await admin!.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")
+        VALUES ($1,'agent.reviewed-fill.active-dispatch-link.v1',$2,$3,$4::jsonb)`,
+      [`agent-active-reviewed-fill-cross-aggregate-link-${owner.sessionId}`, otherSessionId,
+        `active-reviewed-fill-cross-aggregate-link:${owner.sessionId}`,
+        JSON.stringify({ dispatchId: rejectedCrossAggregateDispatchId, dispatchKey: crossAggregateKey, dispatchOwnerId })])
+
+      const malformedId = ` ${owner.sessionId}`
+      const malformedKey = `turn-dispatch:malformed:${owner.turnId}`
+      await admin!.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload","publishedAt")
+        VALUES ($1,'agent.turn.dispatch',$2,$3,$4::jsonb,CURRENT_TIMESTAMP)`,
+      [malformedId, owner.sessionId, malformedKey,
+        JSON.stringify({ turnId: owner.turnId, sessionId: owner.sessionId, ownerId: dispatchOwnerId })])
+      await admin!.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")
+        VALUES ($1,'agent.reviewed-fill.active-dispatch-link.v1',$2,$3,$4::jsonb)`,
+      [`agent-active-reviewed-fill-malformed-link-${owner.sessionId}`, owner.sessionId,
+        `active-reviewed-fill-malformed-link:${owner.sessionId}`,
+        JSON.stringify({ dispatchId: malformedId, dispatchKey: malformedKey, dispatchOwnerId })])
+    }
+    await admin!.query(`UPDATE "agent_turns" SET "status"='queued',"source"='user',"executionMode"='canonical_task_graph',
+      "leaseOwnerId"=NULL,"leaseStartedAt"=NULL,"leaseExpiresAt"=NULL WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`,
+    [owner.turnId, owner.sessionId, owner.userId])
+    await admin!.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload","publishedAt","attemptCount")
+      VALUES ($1,'agent.turn.dispatch',$2,$3,$4::jsonb,CURRENT_TIMESTAMP,2)`,
+    [dispatchId, owner.sessionId, dispatchKey, JSON.stringify({ turnId: owner.turnId, sessionId: owner.sessionId, ownerId: dispatchOwnerId })])
+    await admin!.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")
+      VALUES ($1,'agent.reviewed-fill.active-dispatch-link.v1',$2,$3,$4::jsonb)`,
+    [`agent-active-reviewed-fill-dispatch-link:v1:${reclaimId}`, owner.sessionId,
+      `active-reviewed-fill-dispatch-link:v1:${reclaimId}`, JSON.stringify({
+        schemaVersion: "agent-harness.v2.active-reviewed-fill-dispatch-link.v1", state: "armed",
+        dispatchId, dispatchKey, dispatchOwnerId,
+      })])
+    rows.push({ user_id: owner.userId, session_id: owner.sessionId, turn_id: owner.turnId, dispatch_id: dispatchId })
+  }
+  return rows
+}
+
+async function createLoginRole(roleName: string, password: string, omitFillTurnUserGrant: boolean, inherit = false): Promise<void> {
+  await admin!.query(`CREATE ROLE "${roleName}" LOGIN ${inherit ? "INHERIT" : "NOINHERIT"} NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS
     CONNECTION LIMIT 2 PASSWORD '${password}'`)
   createdRoles.add(roleName)
   await admin!.query(`GRANT USAGE ON SCHEMA public TO "${roleName}"`)
@@ -166,16 +229,25 @@ describeWithPostgres("reviewed Fill private read projection on a restricted disp
     const rls = await admin.query<{ relation: string; enabled: boolean }>(`SELECT relation.relname AS relation, relation.relrowsecurity AS enabled
       FROM pg_class AS relation JOIN pg_namespace AS namespace ON namespace.oid=relation.relnamespace
       WHERE namespace.nspname='public' AND relation.relname=ANY($1::text[])
-      ORDER BY relation.relname`, [["agent_sessions", "agent_turns", "application_tasks", "application_task_events"]])
-    expect(rls.rows).toEqual(["agent_sessions", "agent_turns", "application_task_events", "application_tasks"].map(relation => ({
+      ORDER BY relation.relname`, [["agent_outbox", "agent_sessions", "agent_turns", "application_tasks", "application_task_events"]])
+    expect(rls.rows).toEqual(["agent_outbox", "agent_sessions", "agent_turns", "application_task_events", "application_tasks"].map(relation => ({
       relation, enabled: true,
     })))
     await Promise.all(owners.map(seedOwnerRows))
+    redriveCandidates = await seedRedriveCandidates()
 
     const workerPassword = randomBytes(32).toString("hex")
     const missingPassword = randomBytes(32).toString("hex")
-    await createLoginRole(roles.worker, workerPassword, false)
+    await createLoginRole(roles.worker, workerPassword, false, true)
     await createLoginRole(roles.missing, missingPassword, true)
+    await admin.query(redriveNominationInstaller)
+    redriveInstallerApplied = true
+    const unassigned = await admin.query<{ memberCount: string }>(`SELECT count(*)::text AS "memberCount"
+      FROM pg_catalog.pg_auth_members AS membership
+      JOIN pg_catalog.pg_roles AS capability ON capability.oid=membership.roleid
+      WHERE capability.rolname=$1`, [REDRIVE_CALLER_ROLE])
+    expect(unassigned.rows).toEqual([{ memberCount: "0" }])
+    await admin.query(`GRANT "${REDRIVE_CALLER_ROLE}" TO "${roles.worker}"`)
     const workerRole = await admin.query<{ canLogin: boolean; superuser: boolean; bypassRls: boolean }>(
       `SELECT rolcanlogin AS "canLogin", rolsuper AS superuser, rolbypassrls AS "bypassRls" FROM pg_roles WHERE rolname=$1`,
     [roles.worker])
@@ -196,9 +268,21 @@ describeWithPostgres("reviewed Fill private read projection on a restricted disp
       if (cleanupFailed) throw new Error("reviewed_fill_role_fixture_cleanup_failed")
       return
     }
+    if (redriveInstallerApplied && createdRoles.has(roles.worker)) {
+      try { await admin.query(`REVOKE "${REDRIVE_CALLER_ROLE}" FROM "${roles.worker}"`) } catch { cleanupFailed = true }
+    }
     for (const roleName of createdRoles) {
       try { await admin.query(`DROP OWNED BY "${roleName}"`) } catch { cleanupFailed = true }
       try { await admin.query(`DROP ROLE IF EXISTS "${roleName}"`) } catch { cleanupFailed = true }
+    }
+    try { await admin.query(`DELETE FROM "agent_outbox" WHERE "aggregateId"=ANY($1::text[])`, [owners.map(owner => owner.sessionId)]) }
+    catch { cleanupFailed = true }
+    if (redriveInstallerApplied) {
+      try { await admin.query(`DROP FUNCTION IF EXISTS ${REDRIVE_ROUTINE}`) } catch { cleanupFailed = true }
+      for (const roleName of [REDRIVE_CALLER_ROLE, REDRIVE_FUNCTION_OWNER]) {
+        try { await admin.query(`DROP OWNED BY "${roleName}"`) } catch { cleanupFailed = true }
+        try { await admin.query(`DROP ROLE IF EXISTS "${roleName}"`) } catch { cleanupFailed = true }
+      }
     }
     try { await admin.query(`DELETE FROM "User" WHERE "id"=ANY($1::text[])`, [owners.map(owner => owner.userId)]) }
     catch { cleanupFailed = true }
@@ -258,4 +342,102 @@ describeWithPostgres("reviewed Fill private read projection on a restricted disp
       `SELECT "body","data" FROM "application_task_events" WHERE "taskId"=$1`, [owner.applicationTaskId]))
     expect(error).toBe("42501")
   })
+
+  it("nominates only bounded cross-owner IDs through a closed definer and requires test-only caller membership", async () => {
+    const posture = await withClient(worker!, client => client.query<{ currentUser: string; userId: string | null; rlsActive: boolean }>(`SELECT
+      current_user AS "currentUser", current_setting('app.user_id',true) AS "userId",
+      row_security_active('public.agent_outbox'::regclass) AS "rlsActive"`))
+    expect(posture.rows).toEqual([{ currentUser: roles.worker, userId: null, rlsActive: true }])
+
+    const ordered = [...redriveCandidates].sort((left, right) => left.dispatch_id < right.dispatch_id ? -1 : 1)
+    const first = await withClient(worker!, client => client.query<NominationRow>(REDRIVE_NOMINATION_SQL, [null, 1]))
+    expect(first.rows).toEqual([ordered[0]])
+    expect(Object.keys(first.rows[0]!).sort()).toEqual(["dispatch_id", "session_id", "turn_id", "user_id"])
+    const second = await withClient(worker!, client => client.query<NominationRow>(REDRIVE_NOMINATION_SQL, [first.rows[0]!.dispatch_id, 1]))
+    expect(second.rows).toEqual([ordered[1]])
+    expect([first.rows[0]?.dispatch_id, second.rows[0]?.dispatch_id]).not.toContain(rejectedCrossAggregateDispatchId)
+    await expect(withClient(worker!, client => client.query(REDRIVE_NOMINATION_SQL, [second.rows[0]!.dispatch_id, 1])))
+      .resolves.toMatchObject({ rows: [] })
+    for (const [cursor, size] of [[null, 0], [null, 51], [" ", 1], ["x".repeat(513), 1]] as const) {
+      await expect(withClient(worker!, client => client.query(REDRIVE_NOMINATION_SQL, [cursor, size])))
+        .rejects.toMatchObject({ code: "22023" })
+    }
+
+    const [owner, foreign] = owners as [OwnerRows, OwnerRows]
+    await expect(withTenant(worker!, owner.userId, async client => {
+      const row = await client.query(OWNER_HINT_SQL, [foreign.sessionId, foreign.turnId])
+      return row.rows
+    })).resolves.toEqual([])
+    await expect(withClient(worker!, client => client.query(`SELECT "payload" FROM "agent_outbox" LIMIT 1`)))
+      .rejects.toMatchObject({ code: "42501" })
+    await expect(withClient(missingGrant!, client => client.query(REDRIVE_NOMINATION_SQL, [null, 1])))
+      .rejects.toMatchObject({ code: "42501" })
+
+    const routine = await admin!.query<{ owner: string; securityDefiner: boolean; config: string[] }>(`SELECT
+      pg_catalog.pg_get_userbyid(proowner) AS owner, prosecdef AS "securityDefiner", proconfig AS config
+      FROM pg_catalog.pg_proc WHERE oid=pg_catalog.to_regprocedure($1)`, [REDRIVE_ROUTINE])
+    expect(routine.rows).toHaveLength(1)
+    expect(routine.rows[0]?.owner).toBe(REDRIVE_FUNCTION_OWNER)
+    expect(routine.rows[0]?.securityDefiner).toBe(true)
+    expect(routine.rows[0]?.config).toEqual(expect.arrayContaining(["search_path=pg_catalog, pg_temp", "row_security=off"]))
+
+    const roleState = await admin!.query<{ name: string; login: boolean; superuser: boolean; bypassRls: boolean; inherit: boolean }>(`SELECT
+      rolname AS name, rolcanlogin AS login, rolsuper AS superuser, rolbypassrls AS "bypassRls", rolinherit AS inherit
+      FROM pg_catalog.pg_roles WHERE rolname=ANY($1::text[]) ORDER BY rolname`, [[REDRIVE_CALLER_ROLE, REDRIVE_FUNCTION_OWNER]])
+    expect(roleState.rows).toEqual([
+      { name: REDRIVE_CALLER_ROLE, login: false, superuser: false, bypassRls: false, inherit: false },
+      { name: REDRIVE_FUNCTION_OWNER, login: false, superuser: false, bypassRls: true, inherit: false },
+    ])
+    const membership = await admin!.query<{ member: string }>(`SELECT member.rolname AS member
+      FROM pg_catalog.pg_auth_members AS membership
+      JOIN pg_catalog.pg_roles AS capability ON capability.oid=membership.roleid
+      JOIN pg_catalog.pg_roles AS member ON member.oid=membership.member
+      WHERE capability.rolname=$1 ORDER BY member.rolname`, [REDRIVE_CALLER_ROLE])
+    expect(membership.rows).toEqual([{ member: roles.worker }])
+    const rights = await admin!.query<{ relation: string; tableSelect: boolean; tableWrite: boolean; schemaCreate: boolean }>(`SELECT
+      relation.relname AS relation, pg_catalog.has_table_privilege($1,relation.oid,'SELECT') AS "tableSelect",
+      pg_catalog.has_table_privilege($1,relation.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') AS "tableWrite",
+      pg_catalog.has_schema_privilege($1,'public','CREATE') AS "schemaCreate"
+      FROM pg_catalog.pg_class AS relation JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid=relation.relnamespace
+      WHERE namespace.nspname='public' AND relation.relname=ANY($2::text[]) ORDER BY relation.relname`,
+    [REDRIVE_FUNCTION_OWNER, ["agent_outbox", "agent_sessions", "agent_turns"]])
+    expect(rights.rows).toEqual(["agent_outbox", "agent_sessions", "agent_turns"].map(relation => ({
+      relation, tableSelect: false, tableWrite: false, schemaCreate: false,
+    })))
+    const columnRights = await admin!.query<{ relation: string; column: string; readable: boolean }>(`SELECT
+      relation.relname AS relation, attribute.attname AS column,
+      pg_catalog.has_column_privilege($1,relation.oid,attribute.attnum,'SELECT') AS readable
+      FROM pg_catalog.pg_class AS relation JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid=relation.relnamespace
+      JOIN pg_catalog.pg_attribute AS attribute ON attribute.attrelid=relation.oid
+      WHERE namespace.nspname='public' AND relation.relname=ANY($2::text[])
+        AND attribute.attnum>0 AND NOT attribute.attisdropped ORDER BY relation.relname,attribute.attname`,
+    [REDRIVE_FUNCTION_OWNER, ["agent_outbox", "agent_sessions", "agent_turns"]])
+    const grantedColumns = columnRights.rows.filter(row => row.readable).map(row => `${row.relation}.${row.column}`).sort()
+    expect(grantedColumns).toEqual([
+      "agent_outbox.aggregateId", "agent_outbox.id", "agent_outbox.idempotencyKey", "agent_outbox.publishedAt",
+      "agent_outbox.payload", "agent_outbox.topic", "agent_sessions.id", "agent_sessions.status", "agent_sessions.userId",
+      "agent_turns.executionMode", "agent_turns.id", "agent_turns.leaseExpiresAt", "agent_turns.leaseOwnerId",
+      "agent_turns.leaseStartedAt", "agent_turns.sessionId", "agent_turns.source", "agent_turns.status", "agent_turns.userId",
+    ].sort())
+    const callerTableAccess = await admin!.query<{ table: string; selectable: boolean; writable: boolean }>(`SELECT
+      relation.relname AS table, pg_catalog.has_table_privilege($1,relation.oid,'SELECT')
+        OR pg_catalog.has_any_column_privilege($1,relation.oid,'SELECT') AS selectable,
+      pg_catalog.has_table_privilege($1,relation.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+        OR pg_catalog.has_any_column_privilege($1,relation.oid,'INSERT,UPDATE,REFERENCES') AS writable
+      FROM pg_catalog.pg_class AS relation JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid=relation.relnamespace
+      WHERE namespace.nspname='public' AND relation.relname=ANY($2::text[]) ORDER BY relation.relname`,
+    [REDRIVE_CALLER_ROLE, ["agent_outbox", "agent_sessions", "agent_turns"]])
+    expect(callerTableAccess.rows).toEqual(["agent_outbox", "agent_sessions", "agent_turns"].map(table => ({
+      table, selectable: false, writable: false,
+    })))
+    const acl = await admin!.query<{ grantee: string | null; privilege: string }>(`SELECT role.rolname AS grantee, acl.privilege_type AS privilege
+      FROM pg_catalog.pg_proc AS routine
+      CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(routine.proacl,pg_catalog.acldefault('f',routine.proowner))) AS acl
+      LEFT JOIN pg_catalog.pg_roles AS role ON role.oid=acl.grantee
+      WHERE routine.oid=pg_catalog.to_regprocedure($1) ORDER BY grantee NULLS FIRST, privilege`, [REDRIVE_ROUTINE])
+    expect(acl.rows.some(row => row.grantee === null)).toBe(false)
+    expect(acl.rows.every(row => [REDRIVE_CALLER_ROLE, REDRIVE_FUNCTION_OWNER].includes(row.grantee ?? "")
+      && row.privilege === "EXECUTE")).toBe(true)
+    expect(acl.rows.some(row => row.grantee === REDRIVE_CALLER_ROLE)).toBe(true)
+  }, 15_000)
 })

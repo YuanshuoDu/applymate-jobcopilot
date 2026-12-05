@@ -30,20 +30,9 @@ export async function redriveActiveReviewedFillPublishedDispatches(
 
 async function nominate(pool: LeasePool, limit: number): Promise<Candidate[]> {
   const query = async (cursor: string | null) => withTransaction(pool, async client => {
-    const result = await client.query<Candidate>(`SELECT turn."userId",turn."sessionId",turn."id" AS "turnId",dispatch."id" AS "dispatchId"
-      FROM "agent_outbox" dispatch
-      JOIN "agent_turns" turn ON turn."id"=dispatch."payload"->>'turnId' AND turn."sessionId"=dispatch."payload"->>'sessionId'
-      JOIN "agent_sessions" session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
-      WHERE dispatch."topic"=$1 AND dispatch."publishedAt" IS NOT NULL
-        AND COALESCE(dispatch."payload"->>'ownerId','') LIKE $2
-        AND turn."source"='user' AND turn."executionMode"='canonical_task_graph' AND turn."status"='queued'
-        AND turn."leaseOwnerId" IS NULL AND turn."leaseStartedAt" IS NULL AND turn."leaseExpiresAt" IS NULL
-        AND ` + OPEN_SESSION + ` AND ($3::text IS NULL OR dispatch."id">$3)
-        AND EXISTS (SELECT 1 FROM "agent_outbox" link WHERE link."topic"=$4 AND link."aggregateId"=dispatch."aggregateId"
-          AND link."payload"->>'dispatchId'=dispatch."id" AND link."payload"->>'dispatchKey'=dispatch."idempotencyKey'
-          AND link."payload"->>'dispatchOwnerId'=dispatch."payload"->>'ownerId')
-      ORDER BY dispatch."id" ASC LIMIT $5`, [TURN_DISPATCH_TOPIC, "active-reviewed-fill-recovery:%", cursor,
-      "agent.reviewed-fill.active-dispatch-link.v1", limit])
+    const result = await client.query<Candidate>(`SELECT user_id AS "userId", session_id AS "sessionId",
+      turn_id AS "turnId", dispatch_id AS "dispatchId"
+      FROM public.nominate_active_reviewed_fill_redrive_candidates($1::text,$2::integer)`, [cursor, limit])
     return result.rows
   })
   try {
