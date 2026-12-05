@@ -4,7 +4,7 @@ import { isSafeSponsorshipJobLabel, numberedSponsorshipJobLabel,
 
 describe("terminal sponsorship job label", () => {
   it("reads only owner-scoped public display fields under a share lock", async () => {
-    const query = vi.fn(async () => ({ rows: [{ company: "Acme", role: "Senior Engineer", location: "Dublin" }] }))
+    const query = vi.fn(async (..._args: unknown[]) => ({ rows: [{ company: "Acme", role: "Senior Engineer", location: "Dublin" }] }))
     await expect(readOwnedSponsorshipJobLabelWithClient({ query } as never, {
       userId: "user-1", jobId: "job-1", protectedIds: ["job-1", "user-1"],
     })).resolves.toBe("Acme — Senior Engineer — Dublin")

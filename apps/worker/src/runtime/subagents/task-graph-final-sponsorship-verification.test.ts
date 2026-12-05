@@ -66,7 +66,7 @@ describe("final sponsorship verification projection", () => {
   it("rejects a malformed sponsorship marker instead of bypassing final verification", async () => {
     const loaded = { ...({ rootTaskId: "root-1", item: { id: "item-1", revision: 7 }, snapshot: { nodes: [] }, state: { revision: 7 } } as unknown as LoadedGraph),
       tasks: new Map([[
-        "control-1", { id: "control-1", role: "auditor", taskType: "native_verification", status: "completed", failureReason: null,
+        "control-1", { id: "control-1", role: "auditor", taskType: "native_verification", status: "completed" as const, failureReason: null,
           result: null, expectedOutputSchema: { schemaVersion: "agent-harness.v2.native-verifier-control.v1", target: { kind: "sponsorship_source" } },
         },
       ]]) }
