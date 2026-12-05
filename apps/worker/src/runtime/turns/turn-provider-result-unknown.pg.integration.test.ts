@@ -28,6 +28,10 @@ const describeWithPostgres = databaseUrl ? describe : describe.skip
 const webRequire = createRequire(new URL("../../../../web/package.json", import.meta.url))
 const fixturePath = fileURLToPath(new URL("./turn-provider-result-unknown-process.fixture.mjs", import.meta.url))
 const workerCwd = fileURLToPath(new URL("../../../", import.meta.url))
+const safeAckPhases = new Set(["ACK_PHASE_BEGIN", "ACK_PHASE_CHRONOLOGY_LOCK", "ACK_PHASE_SESSION_LOCK", "ACK_PHASE_TURN_LOCK",
+  "ACK_PHASE_STEP_READ", "ACK_PHASE_AGENDA_READ", "ACK_PHASE_MODEL_START_READ", "ACK_PHASE_TERMINAL_ROOT_WRITTEN",
+  "ACK_PHASE_COMMIT_ACK_DROPPED", "ACK_PHASE_ROLLBACK_RETURNED", "ACK_PHASE_RUNTIME_READY", "ACK_PHASE_EXECUTE_ENTERED",
+  "ACK_PHASE_EXECUTE_RETURNED", "ACK_PHASE_JOB_RETURNED", "ACK_PHASE_FIXTURE_CAUGHT", "ACK_PHASE_POOL_END", "ACK_PHASE_POOL_ENDED"])
 type Prisma = { $disconnect(): Promise<void> }
 type Start = { start(input: { sessionId: string; userId: string; clientMessageId: string; source: "user"; objective: string;
   content: readonly { type: "text"; text: string }[]; verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v1";
@@ -89,7 +93,8 @@ async function waitForLine(child: Child, prefix: string, timeoutMs: number): Pro
     if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Worker exited before ${prefix}`)
     await new Promise(resolve => setTimeout(resolve, 25))
   }
-  throw new Error(`Timed out waiting for ${prefix}`)
+  const phases = [...new Set(child.lines.map(value => value.split(/[\s{]/, 1)[0]).filter(value => safeAckPhases.has(value)))]
+  throw new Error(`Timed out waiting for ${prefix}; observed phases: ${phases.join(",") || "none"}`)
 }
 
 async function waitForExit(child: Child, timeoutMs: number): Promise<void> {
