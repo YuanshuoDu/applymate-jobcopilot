@@ -166,6 +166,16 @@ describe("TaskGraph canonical verification receipt validation", () => {
       .toThrow("task_graph_verification_output_invalid")
   })
 
+  it("defers malformed archived jobs.get input to the sponsorship candidate binder without projecting evidence", () => {
+    const output = { $ref: DISCOVERY_REF, sizeBytes: 9000, sha256: "a".repeat(64) }
+    const items = validateTaskGraphVerificationItems(readPair("get-call", "jobs.get",
+      { jobId: JOB_ID, unexpected: true }, output, 0), scope)
+    const outcomes = new Map([["get-call", "completed" as const]])
+
+    expect(() => canonicalTaskGraphReadObservations(items, outcomes)).toThrow("task_graph_verification_output_invalid")
+    expect(canonicalTaskGraphReadObservations(items, outcomes, { allowArchivedSponsorshipJobsGet: true })).toEqual([])
+  })
+
   it("rejects durable reads whose requested reference or chunk metadata does not match", () => {
     const bytes = Buffer.from(JSON.stringify(discoveryOutput()), "utf8")
     const digest = createHash("sha256").update(bytes).digest("hex")

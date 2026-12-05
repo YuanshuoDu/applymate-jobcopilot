@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { Buffer } from "node:buffer"
 import { parseDurableDiscoveryReference } from "./child-durable-discovery.js"
-import { isCanonicalJobId, redactJobReadOutput } from "../tools/job-read-output-redaction.js"
+import { redactJobReadOutput } from "../tools/job-read-output-redaction.js"
 import type { TaskGraphReplayReceipt } from "./task-graph-pg-event-validation.js"
 
 export type TaskGraphVerificationScope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string; parentTaskId: string; taskId: string; attemptCount: number }>
@@ -86,9 +86,9 @@ export function canonicalTaskGraphReadObservations(
       if (jobs.some(job => !job.source || job.observedSource === undefined || job.location === undefined)) throw new Error("task_graph_verification_output_invalid")
       projected = { jobs }
     } else if (toolName === "jobs.get" && options.allowArchivedSponsorshipJobsGet === true
-      && content.toolVersion === "1" && validArchivedSponsorshipJobsGet(content, row)) {
-      // The private sponsorship reader rebinds this exact reference and proof. Do not
-      // turn an archived listing into generic TaskGraph evidence.
+      && content.toolVersion === "1" && validArchivedSponsorshipJobsGet(row)) {
+      // Sponsorship candidate attribution and archive proof revalidation happen later.
+      // Do not turn archived listings into generic TaskGraph evidence.
       continue
     } else if (toolName === "jobs.get" && row && (row.job === null || record(row.job) && text((row.job as Row).id))) {
       if (row.job === null) projected = { job: null }
@@ -122,9 +122,9 @@ export function canonicalTaskGraphReadObservations(
   return observations
 }
 
-function validArchivedSponsorshipJobsGet(call: Row, output: Row | undefined): boolean {
-  const input = exactRecord(call.input, ["jobId"]), reference = output && exactRecord(output, ["$ref", "sizeBytes", "sha256"])
-  return Boolean(input && isCanonicalJobId(input.jobId) && reference
+function validArchivedSponsorshipJobsGet(output: Row | undefined): boolean {
+  const reference = output && exactRecord(output, ["$ref", "sizeBytes", "sha256"])
+  return Boolean(reference
     && typeof reference.$ref === "string" && TOOL_RESULT_REF.test(reference.$ref)
     && Number.isSafeInteger(reference.sizeBytes) && (reference.sizeBytes as number) > 0
     && (reference.sizeBytes as number) <= MAX_ARCHIVED_RESULT_BYTES

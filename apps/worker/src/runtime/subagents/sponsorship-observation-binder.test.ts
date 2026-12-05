@@ -52,7 +52,7 @@ function receipt(jobValue: unknown = job, inputJobId = jobId, status: "completed
   ]
 }
 
-function runtime(input: { items?: readonly unknown[]; current?: unknown; callCount?: number; resultCount?: number; taskMatches?: boolean; taskResult?: unknown; failTaskLookup?: boolean } = {}) {
+function runtime(input: { items?: readonly unknown[]; receiptRows?: readonly unknown[]; events?: readonly unknown[]; current?: unknown; callCount?: number; resultCount?: number; taskMatches?: boolean; taskResult?: unknown; failTaskLookup?: boolean } = {}) {
   const taskResult = input.taskResult ?? durableTaskResult
   let transactionAborted = false
   const client = {
@@ -72,6 +72,8 @@ function runtime(input: { items?: readonly unknown[]; current?: unknown; callCou
       if (sql.includes('FROM "sub_agent_tasks"')) return { rows: input.taskMatches === false ? [] : [{ result: taskResult, context: task.context }] }
       if (sql.includes("COUNT(*) FILTER")) return { rows: [{ callCount: input.callCount ?? input.items?.filter(item => (item as { type: string }).type === "tool_call").length ?? 1,
         resultCount: input.resultCount ?? input.items?.filter(item => (item as { type: string }).type === "tool_result").length ?? 1 }] }
+      if (sql.includes('SELECT item."id"')) return { rows: [...input.receiptRows ?? []] }
+      if (sql.includes('SELECT event."id"')) return { rows: [...input.events ?? []] }
       throw new Error("unexpected query")
     }), release: vi.fn(),
   }
@@ -171,6 +173,38 @@ describe("same-Job sponsorship observation receipt binder", () => {
     ])
     expect(mocks.readSource).not.toHaveBeenCalled()
     expect(mocks.getJob).not.toHaveBeenCalled()
+  })
+
+  it("keeps archived receipt input attribution through the real loader without generic evidence", async () => {
+    const result = twoCandidateResult(), reference = {
+      $ref: "tool-result-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", sizeBytes: 9000, sha256: "a".repeat(64),
+    }
+    const [call, receiptResult] = receipt(null, jobId)
+    const callRow = { ...call, sessionId: task.sessionId, turnId: task.turnId, taskId: task.id, rootTaskId: task.rootTaskId,
+      turnRootTaskId: task.rootTaskId, joinedStepId: call.stepId, stepStatus: "completed", status: "completed", revision: 2,
+      content: { ...call.content, input: { jobId, unexpected: true } } }
+    const resultRow = { ...receiptResult, sessionId: task.sessionId, turnId: task.turnId, taskId: task.id, rootTaskId: task.rootTaskId,
+      turnRootTaskId: task.rootTaskId, joinedStepId: receiptResult.stepId, stepStatus: "completed", status: "completed", revision: 1,
+      content: { ...receiptResult.content, output: reference } }
+    const receiptRows = [callRow, resultRow]
+    const events = [
+      { id: "started", itemId: callRow.id, taskId: task.id, correlationId: "call-1", type: "tool_call.started", sequence: 1,
+        payload: { taskId: task.id, toolCallId: "call-1", toolName: "jobs.get" } },
+      { id: "completed", itemId: callRow.id, taskId: task.id, correlationId: "call-1", type: "tool_call.completed", sequence: 2,
+        payload: { taskId: task.id, toolCallId: "call-1", toolName: "jobs.get", status: "completed", errorCode: null } },
+    ]
+    const f = runtime({ taskResult: result, items: receiptRows, receiptRows, events })
+    const loader = await vi.importActual<typeof import("./task-graph-pg-verification-receipts.js")>("./task-graph-pg-verification-receipts.js")
+    mocks.load.mockImplementation(loader.loadTaskGraphSponsorshipReceipts)
+    const observations = await readSponsorshipWaitObservations(f.pool as never, { ...task, result }) ?? []
+
+    expect(observations).toMatchObject([
+      { jobId, observation: { status: "unavailable", reason: "invalid_receipt" } },
+      { jobId: secondJobId, observation: { status: "not_checked", reason: "not_performed" } },
+    ])
+    expect(f.client.query).toHaveBeenCalledWith(expect.stringContaining('SELECT item."id"'), expect.any(Array))
+    expect(mocks.readSource).not.toHaveBeenCalled()
+    expect(JSON.stringify(observations)).not.toContain(reference.$ref)
   })
 
   it("fails closed for every candidate when a malformed jobs.get target cannot be attributed", async () => {
