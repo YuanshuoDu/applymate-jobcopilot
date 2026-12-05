@@ -4,7 +4,7 @@ import type { LeasePool, TurnJobPayload } from "./lease.js"
 import { RUNNABLE_SESSION } from "../session-gate.js"
 import { hasActiveReviewedFillSubmitGenerationCapture } from "./active-reviewed-fill-dispatch-recovery.js"
 import {
-  GENERIC_TURN_DISPATCH_OUTBOX_ALLOWED,
+  GENERIC_TURN_DISPATCH_ALLOWED,
   hasReservedTurnDispatchOwner,
   TURN_DISPATCH_TOPIC,
   turnDispatchKey,
@@ -54,7 +54,7 @@ export async function ensureQueuedTurnDispatches(
      WHERE turn."status" = 'queued' AND turn."leaseOwnerId" IS NULL
        AND (turn."source" <> 'automation' OR turn."executionMode" = 'canonical_task_graph')
        AND (dispatch."id" IS NULL OR dispatch."publishedAt" IS NOT NULL)
-       AND ${GENERIC_TURN_DISPATCH_OUTBOX_ALLOWED}
+       AND ${GENERIC_TURN_DISPATCH_ALLOWED}
      ORDER BY turn."createdAt" ASC, turn."id" ASC
      LIMIT $2 FOR UPDATE OF turn, session SKIP LOCKED`,
     [TURN_DISPATCH_TOPIC, limit],

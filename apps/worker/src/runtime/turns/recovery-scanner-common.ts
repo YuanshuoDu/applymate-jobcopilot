@@ -7,13 +7,12 @@ export const TURN_DISPATCH_TOPIC = "agent.turn.dispatch"
 export const TURN_DISPATCH_MAX_BATCH = 50
 export const TURN_DISPATCH_LINEAGE_ERROR = "turn_dispatch_lineage_mismatch"
 export const ACTIVE_REVIEWED_FILL_RECOVERY_OWNER_PREFIX = "active-reviewed-fill-recovery:"
-const RESERVED_TURN_DISPATCH_KEY_ALLOWED = `NOT EXISTS (
+export const GENERIC_TURN_DISPATCH_ALLOWED = `NOT EXISTS (
   SELECT 1 FROM "agent_outbox" AS reservedDispatch
   WHERE reservedDispatch."idempotencyKey" = 'turn-dispatch:' || turn."id"
     AND COALESCE(reservedDispatch."payload"->>'ownerId', '') LIKE '${ACTIVE_REVIEWED_FILL_RECOVERY_OWNER_PREFIX}%'
 )`
-export const GENERIC_TURN_DISPATCH_OUTBOX_ALLOWED = RESERVED_TURN_DISPATCH_KEY_ALLOWED
-export const GENERIC_TURN_DISPATCH_ALLOWED = RESERVED_TURN_DISPATCH_KEY_ALLOWED
+export const GENERIC_TURN_DISPATCH_OUTBOX_ALLOWED = `COALESCE(dispatch."payload"->>'ownerId', '') NOT LIKE '${ACTIVE_REVIEWED_FILL_RECOVERY_OWNER_PREFIX}%'`
 
 /** Treat a reserved owner as private even when the remaining payload is malformed. */
 export function hasReservedTurnDispatchOwner(payload: unknown): boolean {
