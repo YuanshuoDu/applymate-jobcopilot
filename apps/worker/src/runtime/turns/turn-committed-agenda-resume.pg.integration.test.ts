@@ -146,6 +146,7 @@ describeWithPostgres("committed Objective Step on disposable PostgreSQL", () => 
       const lease = await claimTurnLease(pool, { sessionId, turnId, ownerId: `agenda-worker-${suffix}` }, new Date(), 300_000)
       const root = await createPgRootTaskStore(pool).ensure({ lease, goal: objective, modelProfileSnapshot: toRepositoryJson(profile) })
       const initialState = await loadCanonicalTurnState(pool, lease)
+      if (!initialState.ordinaryObjectiveContextBinding) throw new Error("fixture_ordinary_objective_binding_missing")
       const owner = executionOwnerFence({ kind: "turn", taskId: root.id, lease })
       if (owner.kind !== "turn") throw new Error("fixture_turn_owner_expected")
       const realStore = createPgTurnEngineStore(pool)
@@ -161,7 +162,7 @@ describeWithPostgres("committed Objective Step on disposable PostgreSQL", () => 
       const originalStream = vi.fn(async function* () { throw new Error("fixture_original_model_unexpected") })
       const builder = () => new StepContextBuilder(createPgInputClaimStore(pool, { userId }), createPgContextOwnerFence(pool))
       const options: TurnEngineOptions = { lease, rootTaskId: root.id, scope: { userId }, goal: objective,
-        snapshot: initialState.snapshot,
+        snapshot: initialState.snapshot, ordinaryObjectiveContextBinding: initialState.ordinaryObjectiveContextBinding,
         contextBuilder: builder(), store: originalStore, model: { id: "fixture-original", profile, stream: originalStream },
         tools: [], executeTool: async () => { throw new Error("fixture_tool_unexpected") }, rootInputId: initialState.rootInputId ?? started.inputId,
         signal: originalAbort.signal, maxSteps: 4 }
