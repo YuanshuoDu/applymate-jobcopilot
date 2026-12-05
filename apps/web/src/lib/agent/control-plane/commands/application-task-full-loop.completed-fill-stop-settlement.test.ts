@@ -10,13 +10,14 @@ type Options = Parameters<typeof requireCompletedFillStopSettlement>[0]
 const resourceHash = "a".repeat(64), materialHash = "b".repeat(64), answersHash = "c".repeat(64), nonceHash = "d".repeat(64)
 const sha = (value: string) => createHash("sha256").update(value).digest("hex")
 const completedAt = "2026-12-01T10:00:00.000Z"
+const PRIVATE_TOPIC = "application.completed-fill.dispatch.v1"
 const counts = (requests: number, accepts = requests, receipts = accepts) => ({
   reviewedReceiverRequestCount: requests, reviewedReceiverAcceptedCount: accepts, reviewedReceiverReceiptCount: receipts,
 })
 const applies = { state: "submitted", authenticatedStop: "too_late", dispatchAcknowledged: true, receiverReceipts: 1 }
 const stops = { state: "stopped", authenticatedStop: "stop_requested", dispatchAcknowledged: false, receiverReceipts: 0 }
 
-async function fixture(order: Options["order"] = "stop-first") {
+async function fixture(order: Options["order"] = "stop-first", dispatchTopic?: Options["dispatchTopic"]) {
   const dispatched = order === "grant-first"
   const identity = {
     userId: "full-loop-user-synthetic", sessionId: "original-session", fillTurnId: "original-fill", applicationTaskId: "original-task", jobId: "original-job",
@@ -80,7 +81,7 @@ async function fixture(order: Options["order"] = "stop-first") {
     errorCode: dispatched ? null : "browser_manual",
   }
   const outbox = {
-    id: `application-submit-outbox-${digest}`, topic: "application.submit.dispatch", aggregateId: identity.sessionId,
+    id: `application-submit-outbox-${digest}`, topic: dispatchTopic ?? "application.submit.dispatch", aggregateId: identity.sessionId,
     idempotencyKey: `application-submit:${digest}`, publishedAt: new Date("2026-12-01T10:01:00Z"), lastError: null,
     attemptCount: 1, payload: intent,
   }
@@ -115,7 +116,7 @@ async function fixture(order: Options["order"] = "stop-first") {
     agentEvent: { findMany: vi.fn().mockResolvedValue([consumption]) },
     agentActionReservation: { count: vi.fn().mockResolvedValue(0) },
     submissionAttempt: { findMany: vi.fn().mockResolvedValue([attempt]) },
-    agentOutbox: { findMany: vi.fn().mockResolvedValue([outbox]) },
+    agentOutbox: { findMany: vi.fn(({ where }: { where: { topic: string } }) => Promise.resolve(where.topic === outbox.topic ? [outbox] : [])) },
     applicationTaskEvent: { findMany: vi.fn().mockResolvedValue(events) },
   }
   const $transaction = vi.fn(async (operation: (value: typeof tx) => Promise<void>, _options: unknown) => operation(tx))
@@ -127,6 +128,7 @@ async function fixture(order: Options["order"] = "stop-first") {
   const assertGuarded = vi.fn()
   const options: Options = {
     assertGuarded, db: { $transaction } as unknown as Options["db"], queue: { getJob }, intent, originalFill, order,
+    ...(dispatchTopic ? { dispatchTopic } : {}),
     web: { outcome: dispatched ? "too_late" : "stop_requested", waitedForWorker: dispatched },
     receiverBaseline: counts(3), readReceiver, readWorker, signal: controller.signal,
   }
@@ -172,6 +174,20 @@ describe("durable completed Fill Stop results", () => {
     const submitted = await fixture("grant-first")
     submitted.tx.applicationTaskEvent.findMany.mockResolvedValueOnce(submitted.events.filter(event => event !== submitted.evidence))
     await expect(submitted.run()).resolves.toEqual(applies)
+  })
+
+  it("reads the actual private-v1 outbox only when that topic is explicitly selected", async () => {
+    const privateDispatch = await fixture("grant-first", PRIVATE_TOPIC)
+    await expect(privateDispatch.run()).resolves.toEqual(applies)
+    expect(privateDispatch.tx.agentOutbox.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ topic: PRIVATE_TOPIC }),
+    }))
+
+    const defaultLegacy = await fixture("grant-first", PRIVATE_TOPIC)
+    await expect(defaultLegacy.run({ dispatchTopic: undefined })).rejects.toThrow(failure("outbox"))
+    expect(defaultLegacy.tx.agentOutbox.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ topic: "application.submit.dispatch" }),
+    }))
   })
 
   it("keeps a durable uncertain checkpoint distinct from either successful order", async () => {

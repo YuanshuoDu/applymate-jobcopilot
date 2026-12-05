@@ -23,6 +23,7 @@ type Options = Readonly<{
   db: Pick<PrismaClient, "$transaction">
   queue: { getJob(id: string): Promise<QueueJob | null | undefined> }
   intent: Intent
+  dispatchTopic?: "application.submit.dispatch" | "application.completed-fill.dispatch.v1"
   originalFill: OriginalFill
   order: "stop-first" | "grant-first"
   web: Readonly<{ outcome: "stop_requested" | "too_late" | "submitted" | "uncertain"; waitedForWorker: boolean }>
@@ -36,6 +37,7 @@ type Settlement = Readonly<{ state: "stopped"; authenticatedStop: "stop_requeste
 type TaskEvent = { id: string; type: string; actor: string; body: string; data: unknown }
 const DATABASE = "applymate_agent_brain_ci"
 const SUBMIT_TOPIC = "application.submit.dispatch"
+const PRIVATE_SUBMIT_TOPIC = "application.completed-fill.dispatch.v1"
 const BUDGET_MS = 6_000
 const sha = (value: string) => createHash("sha256").update(value).digest("hex")
 const only = <T>(rows: T[]) => rows.length === 1 ? rows[0] : undefined
@@ -47,6 +49,7 @@ function fail(label: string): never { throw new SettlementError("completed_fill_
 /** Requires the observed order and the actual guarded queue/receiver after the original Fill has settled. */
 export async function requireCompletedFillStopSettlement(options: Options): Promise<Settlement> {
   const intent = { ...options.intent, submitPayload: { ...options.intent.submitPayload } }
+  const dispatchTopic = options.dispatchTopic ?? SUBMIT_TOPIC
   const { order } = options, web = { ...options.web }, receiverBaseline = { ...options.receiverBaseline }
   const originalFill = { ...options.originalFill }
   const sent = order === "grant-first", expected = sent ? 1 : 0
@@ -56,7 +59,8 @@ export async function requireCompletedFillStopSettlement(options: Options): Prom
     options.assertGuarded()
     if ((order !== "stop-first" && order !== "grant-first") || !matchesApplyTaskSubmitPayload(intent.submitPayload, intent)
       || !isApprovalHash(intent.constraintHash)
-      || intent.workerTaskId !== `apply-submit-${digest}` || intent.receiptId !== `application-fill:${intent.applicationTaskId}:${intent.fillTurnId}`) fail("scope")
+      || intent.workerTaskId !== `apply-submit-${digest}` || intent.receiptId !== `application-fill:${intent.applicationTaskId}:${intent.fillTurnId}`
+      || (dispatchTopic !== SUBMIT_TOPIC && dispatchTopic !== PRIVATE_SUBMIT_TOPIC)) fail("scope")
     if (!originalFill.rootTaskId?.trim() || !count(originalFill.revision) || !count(originalFill.leaseVersion) || originalFill.leaseVersion < 1
       || !count(originalFill.stepOrdinal) || originalFill.stepOrdinal < 1 || !Number.isFinite(Date.parse(originalFill.completedAt))
       || typeof originalFill.terminalEventSequence !== "bigint" || originalFill.terminalEventSequence <= BigInt(0)
@@ -74,7 +78,7 @@ export async function requireCompletedFillStopSettlement(options: Options): Prom
       if (!["active", "waiting", "paused", "completed"].includes(queueState)) fail("queue")
       await delay(25, undefined, { signal })
     }
-    await bounded(signal, () => readDurable(options.db, intent, originalFill, digest, sent))
+    await bounded(signal, () => readDurable(options.db, intent, originalFill, digest, sent, dispatchTopic))
     const [receiver, worker] = await bounded(signal, () => Promise.all([options.readReceiver(), options.readWorker()]))
     const counters = (value: ReceiverStats) => [value.reviewedReceiverRequestCount, value.reviewedReceiverAcceptedCount, value.reviewedReceiverReceiptCount]
     const before = counters(receiverBaseline), after = counters(receiver)
@@ -89,7 +93,7 @@ export async function requireCompletedFillStopSettlement(options: Options): Prom
   }
 }
 
-async function readDurable(db: Options["db"], intent: Intent, fill: OriginalFill, digest: string, sent: boolean): Promise<void> {
+async function readDurable(db: Options["db"], intent: Intent, fill: OriginalFill, digest: string, sent: boolean, dispatchTopic: string): Promise<void> {
   const { submitPayload, ...binding } = intent
   const { applicationTaskId, userId, sessionId, fillTurnId, jobId, workerTaskId, receiptId, constraintHash } = binding
   const toolCallId = `application-submit:${applicationTaskId}`, key = `application-submit:${digest}`, outboxId = `application-submit-outbox-${digest}`
@@ -116,7 +120,7 @@ async function readDurable(db: Options["db"], intent: Intent, fill: OriginalFill
       ] }, take: 2 }),
       tx.agentActionReservation.count({ where: { OR: [{ approvalId: receiptId }, { userId, sessionId, turnId: fillTurnId, jobId, toolCallId, action: "submit_application" }] } }),
       tx.submissionAttempt.findMany({ where: { OR: [{ receiptId }, { userId, jobId }] }, take: 2 }),
-      tx.agentOutbox.findMany({ where: { topic: SUBMIT_TOPIC, OR: [{ aggregateId: sessionId }, { id: outboxId }, { idempotencyKey: key }] }, take: 2 }),
+      tx.agentOutbox.findMany({ where: { topic: dispatchTopic, OR: [{ aggregateId: sessionId }, { id: outboxId }, { idempotencyKey: key }] }, take: 2 }),
       tx.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: { in: [
         "submission_queued", "submission_execution_started", "submission_execution_settled", "submission_stop_protocol", "submission_evidence_recorded", "submitted",
       ] } }, take: 8, select: { id: true, type: true, actor: true, body: true, data: true } }),
@@ -143,7 +147,7 @@ async function readDurable(db: Options["db"], intent: Intent, fill: OriginalFill
         ? attempt.state !== "submitted" || attempt.responseRef !== `application:${applicationTaskId}` || attempt.errorCode !== null
         : attempt.responseRef !== null || !(attempt.state === "reserved" && attempt.errorCode === null
           || attempt.state === "failed" && typeof attempt.errorCode === "string" && attempt.errorCode.trim()))) fail("reservation")
-    if (outbox?.id !== outboxId || outbox.topic !== SUBMIT_TOPIC || outbox.aggregateId !== sessionId || outbox.idempotencyKey !== key || !outbox.publishedAt
+    if (outbox?.id !== outboxId || outbox.topic !== dispatchTopic || outbox.aggregateId !== sessionId || outbox.idempotencyKey !== key || !outbox.publishedAt
       || outbox.lastError !== null || outbox.attemptCount < 1 || !equal(outbox.payload, intent)) fail("outbox")
     requireEvents(events, binding, attempt, sent)
   }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, maxWait: 1_000, timeout: 3_000 })
