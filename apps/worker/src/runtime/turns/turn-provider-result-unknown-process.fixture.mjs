@@ -1,5 +1,6 @@
 import { Pool } from "pg"
 import { createCanonicalTurnRuntime } from "../canonical-turn-runtime.ts"
+import { closeSharedRedisConnections } from "../../redis.js"
 import { runTurnJob } from "./turn-queue.ts"
 
 const [, , mode, raw] = process.argv
@@ -7,6 +8,7 @@ const input = JSON.parse(raw)
 const pool = new Pool({ connectionString: process.env.AGENT_RUNTIME_PG_TEST_URL, max: 3 })
 const ackPhases = new Set()
 let recoveryClient = null
+let runtime
 function ackPhase(name) {
   if (mode === "recover-unknown-ack-lost" && !ackPhases.has(name)) {
     ackPhases.add(name)
@@ -165,7 +167,7 @@ try {
     canonicalAutomationEnabled: false,
     turnBoundaryCompactionEnabled: false,
   }
-  const runtime = await createCanonicalTurnRuntime(pool, {
+  runtime = await createCanonicalTurnRuntime(pool, {
     workerId: input.payload.ownerId,
     productionFlags,
     taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
@@ -194,7 +196,6 @@ try {
   })
   ackPhase("ACK_PHASE_JOB_RETURNED")
   process.stdout.write(`RECOVERY_RESULT ${JSON.stringify({ status: result.status, summary: result.summary ?? null, modelFactoryCalls })}\n`)
-  await runtime.close()
 } catch (error) {
   const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "fixture_failed"
   ackPhase("ACK_PHASE_FIXTURE_CAUGHT")
@@ -206,7 +207,17 @@ try {
     process.exitCode = 1
   }
 } finally {
-  ackPhase("ACK_PHASE_POOL_END")
-  await pool.end()
-  ackPhase("ACK_PHASE_POOL_ENDED")
+  try {
+    await runtime?.close()
+  } finally {
+    ackPhase("ACK_PHASE_REDIS_CLOSE")
+    try {
+      await closeSharedRedisConnections()
+      ackPhase("ACK_PHASE_REDIS_CLOSED")
+    } finally {
+      ackPhase("ACK_PHASE_POOL_END")
+      await pool.end()
+      ackPhase("ACK_PHASE_POOL_ENDED")
+    }
+  }
 }

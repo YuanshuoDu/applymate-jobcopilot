@@ -38,7 +38,7 @@ const safeAckPhases = new Set([...safeRecoveryStages.map(phase => `ACK_PHASE_REC
   "ACK_PHASE_RECOVERY_CONTEXT_BINDING_ROWS_0", "ACK_PHASE_RECOVERY_CONTEXT_BINDING_ROWS_1", "ACK_PHASE_RECOVERY_CONTEXT_BINDING_ROWS_MULTIPLE",
   "ACK_PHASE_RECOVERY_TERMINAL_ROOT_WRITTEN", "ACK_PHASE_RECOVERY_COMMITTED_WITHOUT_TERMINAL", "ACK_PHASE_RECOVERY_COMMIT_ACK_DROPPED",
   "ACK_PHASE_RECOVERY_ROLLBACK_RETURNED", "ACK_PHASE_RUNTIME_READY", "ACK_PHASE_EXECUTE_ENTERED", "ACK_PHASE_EXECUTE_RETURNED",
-  "ACK_PHASE_JOB_RETURNED", "ACK_PHASE_FIXTURE_CAUGHT", "ACK_PHASE_POOL_END", "ACK_PHASE_POOL_ENDED"])
+  "ACK_PHASE_JOB_RETURNED", "ACK_PHASE_FIXTURE_CAUGHT", "ACK_PHASE_REDIS_CLOSE", "ACK_PHASE_REDIS_CLOSED", "ACK_PHASE_POOL_END", "ACK_PHASE_POOL_ENDED"])
 const safeAckFailures = new Set(["ACK_PHASE_FAILURE_TERMINAL_COMMITTED", "ACK_PHASE_FAILURE_TERMINAL_UNCERTAIN", "ACK_PHASE_FAILURE_IDENTITY",
   "ACK_PHASE_FAILURE_CONTEXT", "ACK_PHASE_FAILURE_EVIDENCE", "ACK_PHASE_FAILURE_DUPLICATE", "ACK_PHASE_FAILURE_EVENT_CONFLICT",
   "ACK_PHASE_FAILURE_STEP_CONFLICT", "ACK_PHASE_FAILURE_TURN_CONFLICT", "ACK_PHASE_FAILURE_ROOT_CONFLICT",
@@ -122,7 +122,8 @@ type ExitPhase = "initial-worker-kill" | "recovery-worker-after-ack-loss" | "sto
 function safeExitStatus(child: Child): string {
   const exitCode = child.exitCode === null ? "null" : child.exitCode === 0 ? "0" : "nonzero"
   const signalCode = child.signalCode === null ? "null" : child.signalCode === "SIGKILL" ? "SIGKILL" : "other"
-  return `exitCode=${exitCode};signalCode=${signalCode}`
+  const phases = observedAckPhases(child)
+  return `exitCode=${exitCode};signalCode=${signalCode};redisClosed=${phases.includes("ACK_PHASE_REDIS_CLOSED")};poolEnded=${phases.includes("ACK_PHASE_POOL_ENDED")}`
 }
 
 async function waitForExit(child: Child, timeoutMs: number, phase: ExitPhase): Promise<void> {
