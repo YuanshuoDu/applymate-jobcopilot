@@ -188,6 +188,53 @@ describe("private completed Fill browser", () => {
     release()
     await expect(result).resolves.toEqual({ state: "acknowledged_and_received" })
   })
+  it("keeps an exact arm until a late native route enters after the reviewed flow returns", async () => {
+    const f = await fixture()
+    let routeEntered!: () => Promise<void>
+    let liveAfterArm: (() => boolean) | undefined
+    f.armRoute.mockImplementation(async (_intent, protection, current) => {
+      f.state.armedSubmissionIntent = destination
+      f.state.submissionFenceTimer = setTimeout(() => { f.state.submissionFenceUnavailable = true }, 30_000)
+      f.state.submissionRouteState.cleanup = vi.fn(async () => undefined)
+      liveAfterArm = current
+      const callback = mocks.protection.mock.calls.at(-1)?.[0]
+      routeEntered = async () => {
+        expect(f.state.armedSubmissionIntent).toEqual(destination)
+        f.state.submissionCandidateSeen = true
+        clearTimeout(f.state.submissionFenceTimer!)
+        f.state.submissionFenceTimer = null
+        const held = await callback.prepareHeld({} as Request, callback.attemptToken)
+        if (!held) throw new Error("completed_fill_route_unavailable")
+        await held.continue(new AbortController().signal)
+        f.state.submissionRequestStarted = true
+        mocks.outcome.mockReturnValue("dispatch_acknowledged")
+      }
+      return Boolean(protection)
+    })
+    const options = validateCompletedFillBrowserOptions(f.context, f.options)!
+    const result = runCompletedFillBrowserStrategy(f.context, f.page, options, f.runReviewed, f.armRoute)
+    await vi.waitFor(() => expect(liveAfterArm).toBeDefined())
+    await vi.waitFor(() => expect(liveAfterArm?.()).toBe(false))
+    expect(f.state.armedSubmissionIntent).toEqual(destination)
+    expect(f.page.close).not.toHaveBeenCalled()
+    await routeEntered()
+    await expect(result).resolves.toEqual({ state: "acknowledged_and_received" })
+    expect(f.state.submissionRequestStarted).toBe(true)
+    expect(f.prepareHeld).toHaveBeenCalledOnce()
+    expect(f.proceed).toHaveBeenCalledOnce()
+    expect(f.page.close).toHaveBeenCalledOnce()
+    expect(f.state.submissionRouteState.cleanup).toBeNull()
+  })
+  it("does not wait for a route when the reviewed flow never establishes an arm", async () => {
+    const f = await fixture()
+    f.runReviewed.mockImplementation(async () => ({ status: "manual", turns: 0, durationMs: 1, log: [] }))
+    const options = validateCompletedFillBrowserOptions(f.context, f.options)!
+    await expect(runCompletedFillBrowserStrategy(f.context, f.page, options, f.runReviewed, f.armRoute))
+      .resolves.toEqual({ state: "uncertain", dispatchAcknowledged: false, receiptVerified: false })
+    expect(f.armRoute).not.toHaveBeenCalled()
+    expect(f.page.close).toHaveBeenCalledOnce()
+    expect(f.state.armedSubmissionIntent).toBeNull()
+  })
   it("does not turn a wrong-token receiver into a submission", async () => {
     const f = await fixture(); f.observeReceipt.mockResolvedValue({ status: "received", attemptToken: "wrong" })
     const options = validateCompletedFillBrowserOptions(f.context, f.options)!
