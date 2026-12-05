@@ -27,13 +27,22 @@ function matchingLegacyRows(rows: unknown[]): unknown[] {
   })
 }
 
-function pool(rows: unknown[] = [], sessionStatus: string | null = "running", queuedRows: unknown[] = [], legacyRows: unknown[] = [], lineageRows: readonly unknown[] = [{ id: "turn_1" }]) {
+function pool(
+  rows: unknown[] = [], sessionStatus: string | null = "running", queuedRows: unknown[] = [], legacyRows: unknown[] = [],
+  lineageRows: readonly unknown[] = [{ id: "turn_1" }], captured = false, captureReadError?: Error,
+) {
   const calls: Array<[string, unknown[]?]> = []
   const open = sessionStatus !== null && !["aborted", "archived"].includes(sessionStatus)
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push([sql, params])
-      if (sql.includes("WITH stale")) return open ? { rows: [{ id: "turn_1", sessionId: "session_1", leaseVersion: 9 }], rowCount: 1 } : { rows: [], rowCount: 0 }
+      if (sql.includes("current_setting")) return { rows: [{ value: "" }], rowCount: 1 }
+      if (sql.includes("set_config")) return { rows: [], rowCount: 1 }
+      if (sql.includes('"application_task_events"')) {
+        if (captureReadError) throw captureReadError
+        return { rows: [{ found: captured }], rowCount: 1 }
+      }
+      if (sql.includes("WITH stale")) return open ? { rows: [{ id: "turn_1", sessionId: "session_1", userId: "user_1", leaseVersion: 9 }], rowCount: 1 } : { rows: [], rowCount: 0 }
       if (sql.includes("WITH candidates AS")) {
         const candidates = matchingLegacyRows(legacyRows)
         return open ? { rows: candidates, rowCount: candidates.length } : { rows: [], rowCount: 0 }
@@ -92,6 +101,40 @@ describe("Turn recovery scanner", () => {
     expect(sql).toContain('session."status" NOT IN (\'aborted\', \'archived\')')
     expect(sql).not.toContain('controlGate')
     expect(sql.match(/session\."status" NOT IN/g)?.length).toBeGreaterThanOrEqual(2)
+    expect(fake.calls.some(([query]) => query.includes('"application_task_events"'))).toBe(false)
+  })
+
+  it("keeps an opt-in captured reclaim out of the generic dispatch writer", async () => {
+    const fake = pool([], "running", [], [], [{ id: "turn_1" }], true)
+
+    const report = await recoverTurnQueue(
+      fake.pool,
+      { add: vi.fn() },
+      "owner_1",
+      new Date("2026-09-01T00:00:00.000Z"),
+      { activeReviewedFillDispatchRecovery: true },
+    )
+
+    expect(report.reclaimed).toBe(1)
+    expect(fake.calls.some(([query]) => query.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+    expect(fake.calls.some(([query]) => query.includes('"application_task_events"'))).toBe(true)
+    expect(fake.calls.some(([query]) => query.includes('UPDATE "agent_outbox" AS "agent_outbox"'))).toBe(false)
+  })
+
+  it("rolls back opt-in reclaim when scoped capture evidence is unavailable", async () => {
+    const error = new Error("capture read unavailable")
+    const fake = pool([], "running", [], [], [{ id: "turn_1" }], false, error)
+
+    await expect(recoverTurnQueue(
+      fake.pool,
+      { add: vi.fn() },
+      "owner_1",
+      new Date("2026-09-01T00:00:00.000Z"),
+      { activeReviewedFillDispatchRecovery: true },
+    )).rejects.toBe(error)
+
+    expect(fake.calls.some(([query]) => query === "ROLLBACK")).toBe(true)
+    expect(fake.calls.some(([query]) => query.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
   })
 
   it("persists a deduplicated dispatch intent before queueing", async () => {

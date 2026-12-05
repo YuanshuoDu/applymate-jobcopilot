@@ -9,10 +9,15 @@ type DispatchState = { id: string; attemptCount: number; publishedAt: string | n
 
 function fixture(initial: DispatchState | null = {
   id: "dispatch_1", attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00", payload: {},
-}, turn: { source?: string; executionMode?: string | null } = {}) {
-  const state: { dispatch: DispatchState | null } = { dispatch: initial }
+}, turn: { source?: string; executionMode?: string | null } = {}, captured = false) {
+  const state: { dispatch: DispatchState | null; captured: boolean; captureAtLateCas: boolean } = {
+    dispatch: initial, captured, captureAtLateCas: false,
+  }
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
+      if (sql.startsWith("SELECT") && sql.includes('FROM "application_tasks" AS app') && sql.includes('"application_task_events"')) {
+        return { rows: [{ found: state.captured }], rowCount: 1 }
+      }
       if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"') && sql.includes('FROM "agent_outbox" AS dispatch')) {
         const dispatch = state.dispatch
         return dispatch && dispatch.publishedAt === null
@@ -32,9 +37,10 @@ function fixture(initial: DispatchState | null = {
         const modeAllowsRecovery = turn.source !== "automation" || turn.executionMode === "canonical_task_graph"
         return {
           rows: modeAllowsRecovery ? [{
-            id: "turn_1", sessionId: "session_1", dispatchId: dispatch?.id ?? null,
+            id: "turn_1", sessionId: "session_1", userId: "user_1", dispatchId: dispatch?.id ?? null,
             dispatchAttemptCount: dispatch?.attemptCount ?? null,
             dispatchPublishedAt: dispatch?.publishedAt ?? null,
+            dispatchPayload: dispatch?.payload ?? null,
           }] : [],
           rowCount: modeAllowsRecovery ? 1 : 0,
         }
@@ -50,6 +56,10 @@ function fixture(initial: DispatchState | null = {
         return { rows: [], rowCount: 0 }
       }
       if (sql.includes('UPDATE "agent_outbox" AS dispatch')) {
+        if (state.captureAtLateCas) {
+          state.captured = true
+          return { rows: [], rowCount: 0 }
+        }
         const dispatch = state.dispatch
         const matchesSnapshot = dispatch !== null && dispatch.id === params?.[1]
           && dispatch.attemptCount === params?.[5]
@@ -198,6 +208,61 @@ describe("queued Turn dispatch repair", () => {
 
     await expect(ensureQueuedTurnDispatches(fake.pool, queue, "recovery_3", 50)).resolves.toBe(0)
 
+    expect(fake.state.dispatch).toMatchObject({ attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00" })
+  })
+
+  it("does not generically re-arm a captured Turn when the private receipt is unavailable", async () => {
+    const fake = fixture(undefined, {}, true)
+    const queue: TurnDispatchQueue = { add: vi.fn(), getJobState: vi.fn().mockResolvedValue("failed") }
+
+    const result = await ensureQueuedTurnDispatches(fake.pool, queue, "generic-owner", 10, true)
+    expect(result).toBe(0)
+
+    expect(queue.getJobState).toHaveBeenCalledWith(turnKey("turn_1", 2))
+    expect(fake.state.dispatch).toMatchObject({ attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00" })
+    expect(fake.client.query.mock.calls.some(([sql]) => String(sql).includes('UPDATE "agent_outbox" AS dispatch'))).toBe(false)
+    const captureRead = fake.client.query.mock.calls.find(([sql]) => String(sql).includes('"application_task_events"'))
+    expect(captureRead?.[1]).toEqual(["turn_1", "session_1", "user_1", "reviewed_fill_submit_generation_captured"])
+  })
+
+  it("does not create a generic dispatch for a captured queued Turn with no exact outbox row", async () => {
+    const fake = fixture(null, {}, true)
+    const queue: TurnDispatchQueue = { add: vi.fn() }
+
+    await expect(ensureQueuedTurnDispatches(fake.pool, queue, "generic-owner", 10, true)).resolves.toBe(0)
+
+    expect(fake.client.query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "agent_outbox"'))).toBe(false)
+    expect(fake.client.query.mock.calls.some(([sql]) => String(sql).includes('"application_task_events"'))).toBe(true)
+  })
+
+  it("keeps the opt-in capture check in the late re-arm CAS", async () => {
+    const fake = fixture()
+    fake.state.captureAtLateCas = true
+    const queue: TurnDispatchQueue = { add: vi.fn(), getJobState: vi.fn().mockResolvedValue("failed") }
+
+    await expect(ensureQueuedTurnDispatches(fake.pool, queue, "generic-owner", 10, true)).resolves.toBe(0)
+
+    const update = fake.client.query.mock.calls.find(([sql]) => String(sql).includes('UPDATE "agent_outbox" AS dispatch'))
+    expect(update?.[0]).toContain('NOT EXISTS (SELECT 1 FROM "application_tasks" AS app')
+    expect(update?.[0]).toContain('event."type" = $10')
+    expect(update?.[1]?.[9]).toBe("reviewed_fill_submit_generation_captured")
+    expect(fake.state.dispatch).toMatchObject({ attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00" })
+  })
+
+  it("excludes even a malformed reserved owner prefix before ordinary recovery", async () => {
+    const fake = fixture({
+      id: "dispatch_1", attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00",
+      payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "active-reviewed-fill-recovery:" },
+    })
+    const queue: TurnDispatchQueue = { add: vi.fn(), getJobState: vi.fn().mockResolvedValue("failed") }
+
+    await expect(ensureQueuedTurnDispatches(fake.pool, queue, "generic-owner", 10)).resolves.toBe(0)
+
+    expect(queue.getJobState).not.toHaveBeenCalled()
+    expect(fake.client.query.mock.calls.some(([sql]) => String(sql).includes('"application_task_events"'))).toBe(false)
+    const scan = fake.client.query.mock.calls.find(([sql]) => String(sql).includes('FROM "agent_turns" AS turn'))?.[0] ?? ""
+    expect(scan).toContain('COALESCE(dispatch."payload"->>\'ownerId\', \'\') NOT LIKE \'active-reviewed-fill-recovery:%\'')
+    expect(scan.indexOf('NOT LIKE \'active-reviewed-fill-recovery:%\'')).toBeLessThan(scan.indexOf("LIMIT $2"))
     expect(fake.state.dispatch).toMatchObject({ attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00" })
   })
 

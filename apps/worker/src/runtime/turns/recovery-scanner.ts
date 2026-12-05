@@ -31,21 +31,26 @@ export interface RecoveryReport {
   dispatched: number
 }
 
+export type TurnRecoveryOptions = Readonly<{ activeReviewedFillDispatchRecovery?: boolean }>
+
 export async function recoverTurnQueue(
   pool: LeasePool,
   queue: TurnDispatchQueue,
   ownerId = `recovery-${randomUUID()}`,
   now = new Date(),
+  options: TurnRecoveryOptions = {},
 ): Promise<RecoveryReport> {
   await reconcilePendingSessionControls(pool).catch((error: unknown) => {
     console.error("[turn-recovery] session control scan failed:", error)
   })
   const legacyRepaired = await repairLegacyTurnDispatchAggregates(pool, TURN_DISPATCH_MAX_BATCH)
-  const reclaimed = await reclaimExpiredTurns(pool, now, TURN_DISPATCH_MAX_BATCH)
+  const activeRecovery = options.activeReviewedFillDispatchRecovery === true
+  const reclaimed = await reclaimExpiredTurns(pool, now, TURN_DISPATCH_MAX_BATCH, activeRecovery)
   for (const turn of reclaimed) {
+    if (turn.activeReviewedFillCaptured) continue
     await persistTurnDispatch(pool, { turnId: turn.turnId, sessionId: turn.sessionId, ownerId }, true)
   }
-  const repaired = legacyRepaired + await ensureQueuedTurnDispatches(pool, queue, ownerId, TURN_DISPATCH_MAX_BATCH)
+  const repaired = legacyRepaired + await ensureQueuedTurnDispatches(pool, queue, ownerId, TURN_DISPATCH_MAX_BATCH, activeRecovery)
   const dispatched = await dispatchPendingTurnOutbox(pool, queue)
   return { reclaimed: reclaimed.length, repaired, dispatched }
 }

@@ -144,6 +144,36 @@ describe("recovery scanner persistence helpers", () => {
     expect(stale).toContain("SKIP LOCKED")
     expect(stale).toContain('(turn."source" <> \'automation\' OR turn."executionMode" = \'canonical_task_graph\')')
     expect(fake.calls.some(([sql]) => sql.includes('WHERE turn."id" = stale."id"'))).toBe(true)
+    expect(fake.calls.some(([sql]) => sql.includes('"application_task_events"'))).toBe(false)
+  })
+
+  it("keeps an existing reserved dispatch out of ordinary lease reclaim", async () => {
+    const fake = fakePool(sql => sql.includes("WITH stale") ? { rows: [], rowCount: 0 } : {})
+
+    await expect(reclaimExpiredTurns(fake.pool, recoveryNow, 10)).resolves.toEqual([])
+
+    const stale = fake.calls.find(([sql]) => sql.includes("WITH stale"))?.[0] ?? ""
+    expect(stale).toContain('reservedDispatch."payload"->>\'ownerId\'')
+    expect(stale).toContain("active-reviewed-fill-recovery:%")
+  })
+
+  it("marks an exact captured origin from the same opt-in reclaim transaction", async () => {
+    const fake = fakePool(sql => {
+      if (sql.includes("WITH stale")) return { rows: [{ id: "turn-1", sessionId: "session-1", userId: "user-1", leaseVersion: 8 }], rowCount: 1 }
+      if (sql.includes("current_setting")) return { rows: [{ value: "" }] }
+      if (sql.includes('"application_task_events"')) return { rows: [{ found: true }], rowCount: 1 }
+      return {}
+    })
+
+    await expect(reclaimExpiredTurns(fake.pool, recoveryNow, 10, true)).resolves.toEqual([
+      { turnId: "turn-1", sessionId: "session-1", previousLeaseVersion: 7, activeReviewedFillCaptured: true },
+    ])
+
+    const reclaim = fake.calls.findIndex(([sql]) => sql.includes("WITH stale"))
+    const scopedRead = fake.calls.findIndex(([sql]) => sql.includes('"application_task_events"'))
+    expect(reclaim).toBeGreaterThan(-1)
+    expect(scopedRead).toBeGreaterThan(reclaim)
+    expect(fake.calls[scopedRead]?.[1]).toEqual(["turn-1", "session-1", "user-1", "reviewed_fill_submit_generation_captured"])
   })
 
   it("leaves unresolved and legacy automation Turns to their AgentRun retry", async () => {

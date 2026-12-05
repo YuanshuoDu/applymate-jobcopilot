@@ -7,6 +7,8 @@ import {
   TURN_DISPATCH_LINEAGE_ERROR,
   TURN_DISPATCH_MAX_BATCH,
   TURN_DISPATCH_TOPIC,
+  GENERIC_TURN_DISPATCH_OUTBOX_ALLOWED,
+  hasReservedTurnDispatchOwner,
   turnJobId,
   withTransaction,
   type TurnDispatchQueue,
@@ -29,6 +31,7 @@ export async function dispatchPendingTurnOutbox(
          ON session."id" = dispatch."aggregateId"
         AND ${RUNNABLE_SESSION}
        WHERE dispatch."topic" = $1 AND dispatch."publishedAt" IS NULL
+         AND ${GENERIC_TURN_DISPATCH_OUTBOX_ALLOWED}
          AND NOT EXISTS (
            SELECT 1
            FROM "agent_turns" AS heldTurn
@@ -50,6 +53,7 @@ export async function dispatchPendingTurnOutbox(
   })
   let dispatched = 0
   for (const row of rows) {
+    if (hasReservedTurnDispatchOwner(row.payload)) continue
     const payload = parseTurnJobPayload(row.payload)
     if (!payload) {
       await recordTurnDlq(pool, row.payload, 1, "schema_invalid_payload", new Error("Turn dispatch outbox payload is invalid"))

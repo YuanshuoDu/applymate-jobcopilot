@@ -5,20 +5,23 @@ import { hashAgentReceiptValue } from "@jobcopilot/shared"
 import { hashApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol"
 import type { LeasePool, TurnJobPayload } from "./lease.js"
 import { OPEN_SESSION, RUNNABLE_SESSION } from "../session-gate.js"
+import { hasActiveReviewedFillSubmitGenerationCapture } from "./active-reviewed-fill-dispatch-recovery.js"
 import {
   payloadJson,
   TURN_DISPATCH_LINEAGE_ERROR,
   TURN_DISPATCH_MAX_BATCH,
   TURN_DISPATCH_TOPIC,
+  ACTIVE_REVIEWED_FILL_RECOVERY_OWNER_PREFIX,
+  GENERIC_TURN_DISPATCH_ALLOWED,
   turnDispatchKey,
   withTransaction,
   type ReclaimedTurn,
 } from "./recovery-scanner-common.js"
 /** Reclaims stale in-progress rows and exact scheduled Gate waits. */
-export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: number): Promise<ReclaimedTurn[]> {
+export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: number, activeReviewedFillDispatchRecovery = false): Promise<ReclaimedTurn[]> {
   if (!Number.isInteger(limit) || limit < 1) throw new RangeError("Recovery limit must be positive")
   return withTransaction(pool, async (client) => {
-    const result = await client.query<{ id: string; sessionId: string; leaseVersion: number }>(
+    const result = await client.query<{ id: string; sessionId: string; userId: string; leaseVersion: number }>(
       `WITH stale AS (
          SELECT turn."id"
          FROM "agent_turns" AS turn
@@ -28,6 +31,7 @@ export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: num
          WHERE turn."status" = 'in_progress'
            AND (turn."leaseExpiresAt" IS NULL OR turn."leaseExpiresAt" <= $1)
            AND (turn."source" <> 'automation' OR turn."executionMode" = 'canonical_task_graph')
+           AND ${GENERIC_TURN_DISPATCH_ALLOWED}
          ORDER BY turn."updatedAt" ASC, turn."id" ASC
          LIMIT $2 FOR UPDATE OF turn, session SKIP LOCKED
        )
@@ -38,15 +42,23 @@ export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: num
        FROM stale
        WHERE turn."id" = stale."id"
          AND (turn."source" <> 'automation' OR turn."executionMode" = 'canonical_task_graph')
+         AND ${GENERIC_TURN_DISPATCH_ALLOWED}
          AND EXISTS (
            SELECT 1 FROM "agent_sessions" AS session
            WHERE session."id" = turn."sessionId"
              AND ${RUNNABLE_SESSION}
          )
-       RETURNING turn."id", turn."sessionId", turn."leaseVersion"`,
+        RETURNING turn."id", turn."sessionId", turn."userId", turn."leaseVersion"`,
       [now, limit],
     )
-    const reclaimed = result.rows.map((row) => ({ turnId: row.id, sessionId: row.sessionId, previousLeaseVersion: row.leaseVersion - 1 }))
+    const reclaimed: ReclaimedTurn[] = []
+    for (const row of result.rows) {
+      const captured = activeReviewedFillDispatchRecovery && await hasActiveReviewedFillSubmitGenerationCapture(client, {
+        userId: row.userId, sessionId: row.sessionId, turnId: row.id,
+      })
+      reclaimed.push({ turnId: row.id, sessionId: row.sessionId, previousLeaseVersion: row.leaseVersion - 1,
+        ...(captured ? { activeReviewedFillCaptured: true } : {}) })
+    }
     return [...reclaimed, ...await reclaimExpiredScheduledGateTurns(client, now, limit - reclaimed.length)]
   })
 }
@@ -228,7 +240,8 @@ export async function persistTurnDispatchInTransaction(
   const conflictClause = resetPublished
     ? `ON CONFLICT ("idempotencyKey") DO UPDATE SET "payload" = EXCLUDED."payload", "publishedAt" = NULL, "lastError" = NULL, "attemptCount" = "agent_outbox"."attemptCount" + 1
        WHERE "agent_outbox"."topic" = EXCLUDED."topic"
-         AND "agent_outbox"."aggregateId" = EXCLUDED."aggregateId"`
+         AND "agent_outbox"."aggregateId" = EXCLUDED."aggregateId"
+         AND COALESCE("agent_outbox"."payload"->>'ownerId', '') NOT LIKE '${ACTIVE_REVIEWED_FILL_RECOVERY_OWNER_PREFIX}%'`
     : `ON CONFLICT ("idempotencyKey") DO NOTHING`
   const written = await client.query(
     `INSERT INTO "agent_outbox" ("id", "topic", "aggregateId", "idempotencyKey", "payload")
@@ -278,6 +291,7 @@ export async function repairLegacyTurnDispatchAggregates(pool: LeasePool, limit 
           AND dispatch."idempotencyKey" = 'turn-dispatch:' || turn."id"
           AND dispatch."payload"->>'turnId' = turn."id"
           AND dispatch."payload"->>'sessionId' = session."id"
+          AND COALESCE(dispatch."payload"->>'ownerId', '') NOT LIKE '${ACTIVE_REVIEWED_FILL_RECOVERY_OWNER_PREFIX}%'
          WHERE ${OPEN_SESSION}
          ORDER BY dispatch."createdAt" ASC, dispatch."id" ASC
          LIMIT $2 FOR UPDATE OF session, turn, dispatch SKIP LOCKED
@@ -292,6 +306,7 @@ export async function repairLegacyTurnDispatchAggregates(pool: LeasePool, limit 
          AND dispatch."idempotencyKey" = 'turn-dispatch:' || candidates."turnId"
          AND dispatch."payload"->>'turnId' = candidates."turnId"
          AND dispatch."payload"->>'sessionId' = candidates."sessionId"
+         AND COALESCE(dispatch."payload"->>'ownerId', '') NOT LIKE '${ACTIVE_REVIEWED_FILL_RECOVERY_OWNER_PREFIX}%'
        RETURNING dispatch."id"`,
       [TURN_DISPATCH_TOPIC, limit],
     )

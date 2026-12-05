@@ -35,6 +35,28 @@ describe("recovery scanner queue delivery", () => {
     expect(client.release).toHaveBeenCalledTimes(2)
   })
 
+  it("never sends a reserved row through generic delivery or DLQ", async () => {
+    const payload = { turnId: "turn-1", sessionId: "session-1", ownerId: "active-reviewed-fill-recovery:" }
+    const calls: string[] = []
+    const client = {
+      query: vi.fn(async (sql: string) => {
+        calls.push(sql)
+        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) return { rows: [{ id: "private-1", aggregateId: "session-1", payload, attemptCount: 0 }], rowCount: 1 }
+        return { rows: [], rowCount: 1 }
+      }),
+      release: vi.fn(),
+    }
+    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool
+    const queue = { add: vi.fn().mockResolvedValue(undefined) }
+
+    await expect(dispatchPendingTurnOutbox(pool, queue)).resolves.toBe(0)
+
+    expect(calls[1]).toContain('COALESCE(dispatch."payload"->>\'ownerId\', \'\') NOT LIKE \'active-reviewed-fill-recovery:%\'')
+    expect(queue.add).not.toHaveBeenCalled()
+    expect(calls.some(sql => sql.includes('SET "attemptCount" = "attemptCount" + 1'))).toBe(false)
+    expect(calls.some(sql => sql.includes('INSERT INTO "agent_dead_letters"'))).toBe(false)
+  })
+
   it("does not let older safely held automation rows starve a later canonical dispatch", async () => {
     const heldRows = [
       { id: "unresolved-dispatch", aggregateId: "session-1", payload: { turnId: "turn-unresolved", sessionId: "session-1", ownerId: "agent-run:turn-unresolved" }, attemptCount: 0, publishedAt: null as Date | null },
