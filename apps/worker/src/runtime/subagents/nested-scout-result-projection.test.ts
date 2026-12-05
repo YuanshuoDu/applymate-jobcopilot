@@ -149,6 +149,18 @@ describe("nested Scout result projection", () => {
     ] })
   })
 
+  it("discards a truncated optional sidecar but rejects a truncated Scout result", () => {
+    const candidates = [{ jobId: "job-a", source: "greenhouse" }]
+    const structuredResult = scoutResult(candidates)
+    const sidecarTruncated = projectNestedScoutResults([waitTask("child-a", structuredResult, {
+      result: { status: "completed", structuredResult, sponsorshipObservations: { $truncated: true } },
+    })], ["child-a"])
+
+    expect(sidecarTruncated).toEqual({ availability: "available", children: [{ taskId: "child-a", taskStatus: "completed", candidates }] })
+    expect(projectNestedScoutResults([waitTask("child-a", { ...structuredResult, $truncated: true })], ["child-a"]))
+      .toEqual({ availability: "unavailable" })
+  })
+
   it.each([
     ["foreign child identity", [waitTask("foreign-child", scoutResult())], ["child-a"]],
     ["duplicate child identity", [waitTask("child-a", scoutResult()), waitTask("child-a", scoutResult())], ["child-a", "child-b"]],

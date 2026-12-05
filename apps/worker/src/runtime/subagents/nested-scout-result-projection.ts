@@ -29,7 +29,8 @@ const UNAVAILABLE: NestedScoutResultProjection = Object.freeze({ availability: "
 /**
  * Projects only the expected completed direct Scout children from a wait result.
  * Stored child results must retain their completed wrapper and validated Scout
- * payload; text-only, truncated, partial, or foreign results fail closed.
+ * payload; core truncation, partial, and foreign results fail closed. Optional
+ * sponsorship sidecars are projected only when their own closed shape is valid.
  */
 export function projectNestedScoutResults(
   value: unknown,
@@ -60,8 +61,9 @@ export function projectNestedScoutResults(
       const task = tasksById.get(taskId)
       if (!task) return UNAVAILABLE
       const wrapper = safeRecord(task.result)
+      const wrapperCore = wrapper && Object.fromEntries(Object.entries(wrapper).filter(([key]) => key !== "sponsorshipObservations"))
       if (!wrapper || wrapper.status !== "completed" || !Object.hasOwn(wrapper, "structuredResult")
-        || !safeJsonData(wrapper)) return UNAVAILABLE
+        || !safeJsonData(wrapperCore)) return UNAVAILABLE
 
       const result = validateRoleResult(wrapper.structuredResult, "scout")
       if (result.status !== "completed") return UNAVAILABLE
@@ -98,7 +100,7 @@ export function projectNestedScoutResults(
 function readSponsorshipObservations(value: Record<string, unknown>, candidateIds: readonly string[]): readonly SponsorshipWaitObservation[] | null | undefined {
   if (!Object.hasOwn(value, "sponsorshipObservations")) return undefined
   const rows = value.sponsorshipObservations
-  if (!denseArray(rows, MAX_CANDIDATES) || rows.length !== candidateIds.length || rows.length === 0) return null
+  if (!safeJsonData(rows) || !denseArray(rows, MAX_CANDIDATES) || rows.length !== candidateIds.length || rows.length === 0) return null
   const observations: SponsorshipWaitObservation[] = []
   const seen = new Set<string>()
   for (const [index, item] of rows.entries()) {
