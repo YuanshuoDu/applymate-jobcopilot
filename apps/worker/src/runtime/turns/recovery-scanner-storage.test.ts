@@ -147,14 +147,17 @@ describe("recovery scanner persistence helpers", () => {
     expect(fake.calls.some(([sql]) => sql.includes('"application_task_events"'))).toBe(false)
   })
 
-  it("keeps an existing reserved dispatch out of ordinary lease reclaim", async () => {
+  it("keeps an exact reserved dispatch key out of ordinary lease reclaim even if its topic or aggregate is malformed", async () => {
     const fake = fakePool(sql => sql.includes("WITH stale") ? { rows: [], rowCount: 0 } : {})
 
     await expect(reclaimExpiredTurns(fake.pool, recoveryNow, 10)).resolves.toEqual([])
 
     const stale = fake.calls.find(([sql]) => sql.includes("WITH stale"))?.[0] ?? ""
+    expect(stale).toContain(`reservedDispatch."idempotencyKey" = 'turn-dispatch:' || turn."id"`)
     expect(stale).toContain('reservedDispatch."payload"->>\'ownerId\'')
     expect(stale).toContain("active-reviewed-fill-recovery:%")
+    expect(stale).not.toContain('reservedDispatch."topic"')
+    expect(stale).not.toContain('reservedDispatch."aggregateId"')
   })
 
   it("marks an exact captured origin from the same opt-in reclaim transaction", async () => {

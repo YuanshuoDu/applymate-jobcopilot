@@ -5,7 +5,7 @@ import { dispatchPendingTurnOutbox } from "./recovery-scanner-delivery.js"
 import { ensureQueuedTurnDispatches } from "./recovery-scanner-queue-repair.js"
 import { attachTurnDispatchStateProbe, turnJobId, type TurnDispatchQueue } from "./recovery-scanner-common.js"
 
-type DispatchState = { id: string; attemptCount: number; publishedAt: string | null; payload: unknown }
+type DispatchState = { id: string; attemptCount: number; publishedAt: string | null; payload: unknown; topic?: string; aggregateId?: string; idempotencyKey?: string }
 
 function fixture(initial: DispatchState | null = {
   id: "dispatch_1", attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00", payload: {},
@@ -35,12 +35,21 @@ function fixture(initial: DispatchState | null = {
       if (sql.includes('LEFT JOIN "agent_outbox" AS dispatch')) {
         const dispatch = state.dispatch
         const modeAllowsRecovery = turn.source !== "automation" || turn.executionMode === "canonical_task_graph"
+        const malformedReservedKey = dispatch?.idempotencyKey === "turn-dispatch:turn_1"
+          && typeof dispatch.payload === "object" && dispatch.payload !== null
+          && "ownerId" in dispatch.payload && typeof dispatch.payload.ownerId === "string"
+          && dispatch.payload.ownerId.startsWith("active-reviewed-fill-recovery:")
+        const exactKeyGuard = sql.includes('reservedDispatch."idempotencyKey" = \'turn-dispatch:\' || turn."id"')
+        if (malformedReservedKey && exactKeyGuard) return { rows: [], rowCount: 0 }
+        const joinMatches = !dispatch || ((dispatch.topic ?? "agent.turn.dispatch") === "agent.turn.dispatch"
+          && (dispatch.aggregateId ?? "session_1") === "session_1"
+          && (dispatch.idempotencyKey ?? "turn-dispatch:turn_1") === "turn-dispatch:turn_1")
         return {
           rows: modeAllowsRecovery ? [{
-            id: "turn_1", sessionId: "session_1", userId: "user_1", dispatchId: dispatch?.id ?? null,
-            dispatchAttemptCount: dispatch?.attemptCount ?? null,
-            dispatchPublishedAt: dispatch?.publishedAt ?? null,
-            dispatchPayload: dispatch?.payload ?? null,
+            id: "turn_1", sessionId: "session_1", userId: "user_1", dispatchId: joinMatches ? dispatch?.id ?? null : null,
+            dispatchAttemptCount: joinMatches ? dispatch?.attemptCount ?? null : null,
+            dispatchPublishedAt: joinMatches ? dispatch?.publishedAt ?? null : null,
+            dispatchPayload: joinMatches ? dispatch?.payload ?? null : null,
           }] : [],
           rowCount: modeAllowsRecovery ? 1 : 0,
         }
@@ -261,9 +270,30 @@ describe("queued Turn dispatch repair", () => {
     expect(queue.getJobState).not.toHaveBeenCalled()
     expect(fake.client.query.mock.calls.some(([sql]) => String(sql).includes('"application_task_events"'))).toBe(false)
     const scan = fake.client.query.mock.calls.find(([sql]) => String(sql).includes('FROM "agent_turns" AS turn'))?.[0] ?? ""
-    expect(scan).toContain('COALESCE(dispatch."payload"->>\'ownerId\', \'\') NOT LIKE \'active-reviewed-fill-recovery:%\'')
-    expect(scan.indexOf('NOT LIKE \'active-reviewed-fill-recovery:%\'')).toBeLessThan(scan.indexOf("LIMIT $2"))
+    expect(scan).toContain('reservedDispatch."idempotencyKey" = \'turn-dispatch:\' || turn."id"')
+    expect(scan).toContain('reservedDispatch."payload"->>\'ownerId\'')
+    expect(scan).not.toContain('reservedDispatch."topic"')
+    expect(scan).not.toContain('reservedDispatch."aggregateId"')
+    expect(scan.indexOf('reservedDispatch."idempotencyKey"')).toBeLessThan(scan.indexOf("LIMIT $2"))
     expect(fake.state.dispatch).toMatchObject({ attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00" })
+  })
+
+  it("does not create a generic dispatch when a reserved key has malformed topic or aggregate metadata", async () => {
+    const fake = fixture({
+      id: "dispatch_1", attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00",
+      payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "active-reviewed-fill-recovery:reclaim_1" },
+      topic: "malformed-topic", aggregateId: "foreign-session", idempotencyKey: "turn-dispatch:turn_1",
+    })
+    const queue: TurnDispatchQueue = { add: vi.fn() }
+
+    await expect(ensureQueuedTurnDispatches(fake.pool, queue, "generic-owner", 10)).resolves.toBe(0)
+
+    const select = fake.client.query.mock.calls.find(([sql]) => String(sql).includes('LEFT JOIN "agent_outbox" AS dispatch'))?.[0] ?? ""
+    expect(select).toContain('reservedDispatch."idempotencyKey" = \'turn-dispatch:\' || turn."id"')
+    expect(select).not.toContain('reservedDispatch."topic"')
+    expect(select).not.toContain('reservedDispatch."aggregateId"')
+    expect(fake.client.query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "agent_outbox"'))).toBe(false)
+    expect(queue.add).not.toHaveBeenCalled()
   })
 
   it.each([null, "legacy_pipeline_adapter"] as const)(
