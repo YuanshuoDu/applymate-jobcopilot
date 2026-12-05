@@ -46,6 +46,12 @@ export { normalizeExternalApiErrorCode, sharedExternalApiErrorCode, type Externa
 export { getAzureManagementToken, type AzureManagementTokenCredential } from "./azure-management.js";
 export { canonicalJson, CanonicalJsonError, hashContent } from "./canonical-json.js";
 export {
+  SELECTED_JOB_BATCH_REVIEWED_PROOF_SCHEMA,
+  hashSelectedJobBatchReviewedProof,
+  parseSelectedJobBatchReviewedProof,
+  type SelectedJobBatchReviewedProof,
+} from "./agent-selected-job-batch-reviewed-proof.js";
+export {
   DISCOVERY_PERSONA_BYTE_LIMIT,
   DISCOVERY_PERSONA_FACT_LIMIT,
   DISCOVERY_PERSONA_PROJECTION_SCHEMA,
