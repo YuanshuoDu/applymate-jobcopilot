@@ -102,17 +102,21 @@ function startProcess(mode: string, input: unknown): Child {
   return child
 }
 
+function observedAckPhases(child: Child): string[] {
+  return [...new Set(child.lines.map(value => value.split(/[\s{]/, 1)[0]).filter(value => safeAckPhases.has(value)))]
+}
+
 async function waitForLine(child: Child, prefix: string, timeoutMs: number): Promise<string> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     const line = child.lines.find(value => value.startsWith(prefix))
     if (line) return line
     const failure = child.lines.find(value => safeAckFailures.has(value))
-    if (failure) throw new Error(`Worker reached ${failure} before ${prefix}`)
+    if (failure) throw new Error(`Worker reached ${failure} before ${prefix}; phases: ${observedAckPhases(child).join(",") || "none"}`)
     if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Worker exited before ${prefix}`)
     await new Promise(resolve => setTimeout(resolve, 25))
   }
-  const phases = [...new Set(child.lines.map(value => value.split(/[\s{]/, 1)[0]).filter(value => safeAckPhases.has(value)))]
+  const phases = observedAckPhases(child)
   throw new Error(`Timed out waiting for ${prefix}; observed phases: ${phases.join(",") || "none"}`)
 }
 
