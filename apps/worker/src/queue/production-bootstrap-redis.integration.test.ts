@@ -205,7 +205,7 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
         state.claimAttempts.push({ turnId: String(turnId), sessionId: String(sessionId), ownerId: String(ownerId) })
         if (state.turn.status !== "queued" || state.turn.id !== turnId || state.turn.sessionId !== sessionId) return none
         if (!normalizedSql.includes('NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($6, $7) OR left("idempotencyKey", length($8)) = $8)')
-          || !normalizedSql.includes('NOT EXISTS (SELECT 1 FROM "application_task_events" AS event JOIN "application_tasks" AS app'))
+          || !normalizedSql.includes('NOT EXISTS (SELECT 1 FROM "application_task_events" AS event JOIN "application_tasks" AS app')
           || values.length !== 8 || values[5] !== `reviewed-fill-terminal-only:${state.turn.id}`
           || values[6] !== `reviewed-fill-terminal-only-recovery:${state.turn.id}`
           || values[7] !== `active-reviewed-fill-reclaim:v1:${state.turn.id}:`) {
