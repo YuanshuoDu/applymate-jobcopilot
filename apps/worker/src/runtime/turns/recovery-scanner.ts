@@ -60,13 +60,14 @@ export function startTurnRecoveryScanner(
   queue: TurnDispatchQueue,
   ownerId = `recovery-${randomUUID()}`,
   intervalMs = TURN_DISPATCH_POLL_MS,
+  options: TurnRecoveryOptions = {},
 ) {
   if (!Number.isInteger(intervalMs) || intervalMs < 1) throw new RangeError("Recovery interval must be positive")
   let closed = false
   let inFlight: Promise<unknown> | null = null
   const run = () => {
     if (closed || inFlight) return
-    const current = recoverTurnQueue(pool, queue, ownerId).catch((error) => {
+    const current = recoverTurnQueue(pool, queue, ownerId, new Date(), options).catch((error) => {
       console.error("[turn-recovery] scan failed:", error)
     }).finally(() => { if (inFlight === current) inFlight = null })
     inFlight = current

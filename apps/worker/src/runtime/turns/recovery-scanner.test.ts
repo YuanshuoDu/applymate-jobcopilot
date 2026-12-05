@@ -10,7 +10,7 @@ vi.mock("./active-reviewed-fill-dispatch-recovery.js", async (importOriginal) =>
   reclaimExpiredActiveReviewedFillTurn: activeReviewedFillRecovery.reclaim,
 }))
 
-import { dispatchPendingTurnOutbox, persistTurnDispatch, reclaimExpiredTurns, repairLegacyTurnDispatchAggregates, recoverTurnQueue, turnJobId } from "./recovery-scanner.js"
+import { dispatchPendingTurnOutbox, persistTurnDispatch, reclaimExpiredTurns, repairLegacyTurnDispatchAggregates, recoverTurnQueue, startTurnRecoveryScanner, turnJobId } from "./recovery-scanner.js"
 import { markTurnDispatchClaimed } from "./turn-queue.js"
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -159,6 +159,28 @@ describe("Turn recovery scanner", () => {
       && sql.includes('SELECT dispatch."id"'))?.[0] ?? ""
     expect(delivery).toContain("active-reviewed-fill-recovery:%")
     expect(delivery).toContain("OR COALESCE(dispatch.\"payload\"->>'ownerId'")
+  })
+
+  it("keeps periodic recovery default-off", async () => {
+    const fake = pool([], "running", [], [], [{ id: "turn_1" }])
+    const scanner = startTurnRecoveryScanner(fake.pool, { add: vi.fn() }, "owner_1", 60_000)
+    await scanner.close()
+
+    expect(activeReviewedFillRecovery.reclaim).not.toHaveBeenCalled()
+    expect(fake.calls.some(([query]) => query.includes('"application_task_events"'))).toBe(false)
+  })
+
+  it("passes explicit private recovery only to periodic recovery passes", async () => {
+    const fake = pool([], "running", [], [], [{ id: "turn_1" }])
+    const scanner = startTurnRecoveryScanner(fake.pool, { add: vi.fn() }, "owner_1", 60_000, {
+      activeReviewedFillDispatchRecovery: true,
+    })
+    await scanner.close()
+
+    expect(activeReviewedFillRecovery.reclaim).toHaveBeenCalledOnce()
+    expect(activeReviewedFillRecovery.reclaim).toHaveBeenCalledWith(fake.pool, {
+      userId: "user_1", sessionId: "session_1", turnId: "turn_1",
+    }, expect.any(Date))
   })
 
   it("persists a deduplicated dispatch intent before queueing", async () => {
