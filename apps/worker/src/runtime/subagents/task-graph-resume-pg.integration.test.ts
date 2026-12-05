@@ -19986,7 +19986,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   }, 120_000)
 
 
-  it("resumes successive confirmed replans after a Root Worker process crash", async () => {
+  it("records unknown usage without replaying a Root request started before a Worker crash", async () => {
     const value = successiveReplanProcessOwner
     const [{ TURN_QUEUE_NAME }, subagentQueue, turnDispatch] = await Promise.all([
       import("../turns/turn-queue.js"), import("../../queue/subagent-queue.js"), import("../turns/recovery-scanner.js"),
@@ -20035,6 +20035,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let seattleTaskId = ""
     let dublinTaskId = ""
     let berlinTaskId = ""
+    let crashStepId = ""
+    let crashStepCount = 0
+    let crashModelStartEventId = ""
+    let crashAgendaEventId = ""
     type AcceptedLocationSteer = ObjectiveLocationSteerFixtureResult & {
       readonly expectedRevision: number
       readonly expectedLeaseVersion: number
@@ -20287,25 +20291,6 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         [value.sessionId, value.turnId, rootTaskId, toolCallId, value.userId])
       return result.rows.length === 1 && result.rows[0]?.status === "completed"
         && record(result.rows[0]?.output)?.status === "accepted"
-    }
-    const readSearchCount = async (taskId: string) => {
-      const result = await pool!.query<{ status: string; attemptCount: number; calls: number; results: number }>(
-        `SELECT task."status", task."attemptCount",
-           (SELECT COUNT(*)::int FROM "agent_items" call
-            WHERE call."sessionId" = task."sessionId" AND call."turnId" = task."turnId" AND call."taskId" = task."id"
-              AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'jobs.search') AS "calls",
-           (SELECT COUNT(*)::int FROM "agent_items" result
-            WHERE result."sessionId" = task."sessionId" AND result."turnId" = task."turnId" AND result."taskId" = task."id"
-              AND result."type" = 'tool_result' AND result."content"->>'toolCallId' IN
-                (SELECT call."content"->>'toolCallId' FROM "agent_items" call
-                 WHERE call."sessionId" = task."sessionId" AND call."turnId" = task."turnId" AND call."taskId" = task."id"
-                   AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'jobs.search')) AS "results"
-         FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
-         JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
-         WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4
-           AND task."parentTaskId" = $4 AND turn."rootTaskId" = $4 AND session."userId" = $5 AND turn."userId" = $5`,
-        [taskId, value.sessionId, value.turnId, rootTaskId, value.userId])
-      return result.rows[0]
     }
     const readSteerFailureBoundary = async (
       phase: "dublin" | "berlin",
@@ -20787,6 +20772,61 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         || berlinPlanCallsBeforeCrash.length !== 0) {
         throw new Error("Berlin input was not consumed by the completed Root inspection Step before any plan")
       }
+      const crashBoundary = await pool!.query<{
+        stepId: string; stepAttempt: number; stepStatus: string; stepError: string | null; agendaEvents: number
+        agendaEventId: string | null; modelStarts: number; modelCompletions: number
+        modelUsageEvents: number; modelFailures: number; modelStartedEventId: string | null; modelStartSequence: string | null
+        rootStepCount: number
+      }>(`SELECT step."id" AS "stepId", step."attempt" AS "stepAttempt", step."status" AS "stepStatus",
+          step."errorCode" AS "stepError",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='cognitive.agenda'
+            AND event."correlationId"=step."id") AS "agendaEvents",
+          (SELECT event."id" FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='cognitive.agenda'
+            AND event."correlationId"=step."id" ORDER BY event."sequence" LIMIT 1) AS "agendaEventId",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.started'
+            AND event."correlationId"=step."id") AS "modelStarts",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.completed'
+            AND event."correlationId"=step."id") AS "modelCompletions",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.usage'
+            AND event."correlationId"=step."id") AS "modelUsageEvents",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.failed'
+            AND event."correlationId"=step."id") AS "modelFailures",
+          (SELECT event."id" FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.started'
+            AND event."correlationId"=step."id" ORDER BY event."sequence" LIMIT 1) AS "modelStartedEventId",
+          (SELECT event."sequence"::text FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.started'
+            AND event."correlationId"=step."id" ORDER BY event."sequence" LIMIT 1) AS "modelStartSequence",
+          (SELECT COUNT(*)::int FROM "agent_steps" AS rootStep WHERE rootStep."sessionId"=turn."sessionId"
+            AND rootStep."turnId"=turn."id" AND rootStep."taskId"=root."id") AS "rootStepCount"
+        FROM "agent_turns" AS turn
+        JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=$3
+        JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
+          AND root."turnId"=turn."id" AND root."rootTaskId"=root."id" AND root."parentTaskId" IS NULL
+        JOIN LATERAL (SELECT "id", "status", "errorCode" FROM "agent_steps" WHERE "sessionId"=turn."sessionId"
+          AND "turnId"=turn."id" AND "taskId"=root."id" ORDER BY "ordinal" DESC, "attempt" DESC LIMIT 1) AS step ON true
+        WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=root."id"
+          AND turn."status"='in_progress' AND turn."leaseOwnerId"=$4 AND turn."leaseVersion"=$5
+        LIMIT 2`, [value.turnId, value.sessionId, value.userId, turnAtCut.leaseOwnerId, turnAtCut.leaseVersion])
+      const startedStep = crashBoundary.rows[0]
+      if (crashBoundary.rows.length !== 1 || !startedStep || startedStep.stepStatus !== "streaming"
+        || startedStep.stepAttempt !== 1 || startedStep.stepError !== null || startedStep.agendaEvents !== 1
+        || !startedStep.agendaEventId || startedStep.modelStarts !== 1 || !startedStep.modelStartedEventId
+        || startedStep.modelCompletions !== 0 || startedStep.modelUsageEvents !== 0 || startedStep.modelFailures !== 0
+        || startedStep.rootStepCount < 1 || startedStep.stepId === consumedStepId || !startedStep.modelStartSequence
+        || BigInt(startedStep.modelStartSequence) <= BigInt(acceptedSecond.sequence)) {
+        throw new Error("Crash cut was not after one exact Root model start with no result or usage")
+      }
+      crashStepId = startedStep.stepId
+      crashStepCount = startedStep.rootStepCount
+      crashModelStartEventId = startedStep.modelStartedEventId
+      crashAgendaEventId = startedStep.agendaEventId
       nodes = await graphNodes()
       if (nodes.some(node => node.key === "scout-berlin-final")) {
         throw new Error("Berlin node appeared before the crash-cut recovery")
@@ -20826,221 +20866,96 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       resumeWorker = startTaskGraphRestartWorker("resume-successive-replan", { ...fixtureInput, dublinAttemptBeforeRestart }, {
         ...workerEnv, NODE_ENV: "test", AGENT_RUNTIME_PG_TEST_RECOVERY_TRACE_TASK_ID: dublinTaskId,
       })
-      const context = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_CONTEXT ", 90_000)
-      assertMarker(context, "P3_SUCCESSIVE_REPLAN_CONTEXT ",
-        { unresolvedSteeringCuePresent: true, berlinScopePresent: true, priorRetirementPresent: true, planToolAvailable: true,
-          rootLeaseMatchesProcess: true })
-      const resumedTurn = await currentTurn()
-      if (resumeWorker.pid === firstWorker.pid || resumedTurn.status !== "in_progress"
-        || !resumedTurn.leaseOwnerId || !(resumedTurn.leaseExpiresAt instanceof Date)
-        || resumedTurn.leaseExpiresAt.getTime() <= Date.now()
-        || resumedTurn.leaseVersion <= turnAtCut.leaseVersion) {
-        throw new Error("Replacement Root Worker did not acquire a distinct newer lease")
-      }
-      const planAccepted = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_PLAN_ACCEPTED ", 90_000)
-      assertMarker(planAccepted, "P3_SUCCESSIVE_REPLAN_PLAN_ACCEPTED ",
-        { accepted: true, berlinNodePresent: true, acceptedPlanCount: 1, rootLeaseMatchesProcess: true })
-      const berlinPlanCalls = await readPlanCallsForKey("scout-berlin-final")
-      if (berlinPlanCalls.length !== 1 || !await readPlanResultStatus(berlinPlanCalls[0]!.toolCallId)) {
-        throw new Error("Replacement Worker did not persist exactly one accepted Berlin plan")
-      }
-      berlinTaskId = (await graphNodes()).find(node => node.key === "scout-berlin-final")?.taskId ?? ""
-      if (!berlinTaskId) throw new Error("Replacement Worker omitted its Berlin Scout task identity")
-      const berlinRefresh = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_BERLIN_REFRESHED ", 90_000)
-      assertMarker(berlinRefresh, "P3_SUCCESSIVE_REPLAN_BERLIN_REFRESHED ", {
-        listResultPresent: true, dublinSearchHeld: true, dublinRunning: true, berlinVerified: true,
-        graphRevisionMatches: true, graphRevisionAdvanced: true,
+      const unknownTerminal = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_UNKNOWN_TERMINAL ", 90_000)
+      assertMarker(unknownTerminal, "P3_SUCCESSIVE_REPLAN_UNKNOWN_TERMINAL ", {
+        terminalStatePersisted: true, exactStepReceipt: true, receiptMatchesReplacementLease: true,
+        modelStartHasNoResult: true, usageUnknown: true, noProviderReplay: true, noBerlinPlan: true, providerRequests: 0,
       })
-      let dublinInterrupt: string
-      try {
-        dublinInterrupt = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_DUBLIN_INTERRUPT_REQUESTED ", 90_000)
-      } catch {
-        throw new Error("Dublin post-plan boundary="
-          + JSON.stringify(await readSteerFailureBoundary("berlin", acceptedBerlin, resumeWorker)))
+      const terminalState = await pool!.query<{
+        turnStatus: string; turnError: string | null; turnOwner: string | null; turnLeaseExpiresAt: Date | null
+        turnLeaseVersion: number; rootStatus: string; rootError: string | null; rootOwner: string | null
+        rootLeaseExpiresAt: Date | null; stepId: string; stepAttempt: number; stepStatus: string; stepError: string | null
+        modelStarts: number; modelStartEventId: string | null; modelCompletions: number; modelUsageEvents: number
+        modelFailures: number; receiptCount: number; receipt: unknown; rootStepCount: number
+        stepFailureEvents: number; turnFailureEvents: number; finalAnswers: number
+      }>(`SELECT turn."status" AS "turnStatus", turn."error" AS "turnError",
+          turn."leaseOwnerId" AS "turnOwner", turn."leaseExpiresAt" AS "turnLeaseExpiresAt",
+          turn."leaseVersion" AS "turnLeaseVersion", root."status" AS "rootStatus",
+          root."failureReason" AS "rootError", root."leaseOwner" AS "rootOwner",
+          root."leaseExpiresAt" AS "rootLeaseExpiresAt", step."id" AS "stepId",
+          step."attempt" AS "stepAttempt", step."status" AS "stepStatus", step."errorCode" AS "stepError",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.started'
+            AND event."correlationId"=step."id") AS "modelStarts",
+          (SELECT event."id" FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.started'
+            AND event."correlationId"=step."id" ORDER BY event."sequence" LIMIT 1) AS "modelStartEventId",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.completed'
+            AND event."correlationId"=step."id") AS "modelCompletions",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.usage'
+            AND event."correlationId"=step."id") AS "modelUsageEvents",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.failed'
+            AND event."correlationId"=step."id") AS "modelFailures",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id"
+            AND event."type"='agent.plan.provider_result_unknown_receipt' AND event."correlationId"=step."id") AS "receiptCount",
+          (SELECT event."payload" FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id"
+            AND event."type"='agent.plan.provider_result_unknown_receipt' AND event."correlationId"=step."id"
+            ORDER BY event."sequence" LIMIT 1) AS "receipt",
+          (SELECT COUNT(*)::int FROM "agent_steps" AS rootStep WHERE rootStep."sessionId"=turn."sessionId"
+            AND rootStep."turnId"=turn."id" AND rootStep."taskId"=root."id") AS "rootStepCount",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='step.completed'
+            AND event."correlationId"=step."id" AND event."payload"->>'errorCode'='provider_result_unknown') AS "stepFailureEvents",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='turn.failed'
+            AND event."correlationId"=turn."id" AND event."payload"->>'errorCode'='provider_result_unknown') AS "turnFailureEvents",
+          (SELECT COUNT(*)::int FROM "agent_items" AS item WHERE item."sessionId"=turn."sessionId"
+            AND item."turnId"=turn."id" AND item."taskId"=root."id" AND item."type"='agent_message'
+            AND item."phase"='final_answer' AND item."status"='completed') AS "finalAnswers"
+        FROM "agent_turns" AS turn
+        JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=$3
+        JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
+          AND root."turnId"=turn."id" AND root."rootTaskId"=root."id" AND root."parentTaskId" IS NULL
+        JOIN "agent_steps" AS step ON step."id"=$4 AND step."sessionId"=turn."sessionId"
+          AND step."turnId"=turn."id" AND step."taskId"=root."id"
+        WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=root."id"
+        LIMIT 2`, [value.turnId, value.sessionId, value.userId, crashStepId, rootTaskId])
+      const terminal = terminalState.rows[0]
+      const receipt = record(terminal?.receipt)
+      if (terminalState.rows.length !== 1 || !terminal || terminal.stepId !== crashStepId
+        || terminal.turnStatus !== "failed" || terminal.turnError !== "provider_result_unknown"
+        || terminal.turnOwner !== null || terminal.turnLeaseExpiresAt !== null
+        || terminal.turnLeaseVersion <= turnAtCut.leaseVersion
+        || terminal.rootStatus !== "failed" || terminal.rootError !== "provider_result_unknown"
+        || terminal.rootOwner !== null || terminal.rootLeaseExpiresAt !== null
+        || terminal.stepAttempt !== 1 || terminal.stepStatus !== "failed" || terminal.stepError !== "provider_result_unknown"
+        || terminal.modelStarts !== 1 || terminal.modelStartEventId !== crashModelStartEventId
+        || terminal.modelCompletions !== 0 || terminal.modelUsageEvents !== 0 || terminal.modelFailures !== 0
+        || terminal.receiptCount !== 1 || terminal.rootStepCount !== crashStepCount
+        || terminal.stepFailureEvents !== 1 || terminal.turnFailureEvents !== 1 || terminal.finalAnswers !== 0
+        || receipt?.schemaVersion !== "agent-harness.v2.provider-result-unknown.v1"
+        || receipt.userId !== value.userId || receipt.sessionId !== value.sessionId || receipt.turnId !== value.turnId
+        || receipt.rootTaskId !== rootTaskId || receipt.stepId !== crashStepId
+        || typeof receipt.terminalOwnerId !== "string" || receipt.terminalOwnerId === turnAtCut.leaseOwnerId
+        || Number(receipt.terminalLeaseVersion) !== terminal.turnLeaseVersion
+        || receipt.agendaEventId !== crashAgendaEventId
+        || typeof receipt.contextDigest !== "string" || !/^[a-f0-9]{64}$/.test(receipt.contextDigest)
+        || receipt.modelStartedEventId !== crashModelStartEventId || receipt.modelFailedEventId !== null
+        || receipt.usage !== "unknown") {
+        throw new Error("Restarted Root did not persist one exact unknown-result terminal for the original model start")
       }
-      const dublinInterruptPrefix = "P3_SUCCESSIVE_REPLAN_DUBLIN_INTERRUPT_REQUESTED "
-      const dublinInterruptState = record(JSON.parse(dublinInterrupt.slice(dublinInterruptPrefix.length)) as unknown)
-      const liveLeaseBound = dublinInterruptState?.liveLeaseBound === true
-      const workerAcknowledged = dublinInterruptState?.workerAcknowledged === true
-      expect(Object.keys(dublinInterruptState ?? {}).sort()).toEqual([
-        "interruptRequestAccepted", "liveLeaseBound", "workerAcknowledged", "rootLeaseMatchesProcess",
-      ].sort())
-      expect(dublinInterruptState).toMatchObject({ interruptRequestAccepted: true, rootLeaseMatchesProcess: true })
-      expect(liveLeaseBound).not.toBe(workerAcknowledged)
-      assertMarker(dublinInterrupt, dublinInterruptPrefix, {
-        interruptRequestAccepted: true, liveLeaseBound, workerAcknowledged, rootLeaseMatchesProcess: true,
-      })
-      if (workerAcknowledged) {
-        expect(await readRetirement(dublinTaskId, "scout-dublin-replacement")).toBe(true)
+      const berlinPlansAfterRestart = await readPlanCallsForKey("scout-berlin-final")
+      if (berlinPlansAfterRestart.length !== 0 || await countSuccessiveBerlinPlans(rootTaskId) !== 0
+        || (await graphNodes()).some(node => node.key === "scout-berlin-final")
+        || resumeWorker.output.some(line => line.includes("P3_SUCCESSIVE_REPLAN_PROVIDER_REPLAY "))) {
+        throw new Error("Unknown provider recovery replayed the Root model or accepted a Berlin plan")
       }
       resumeWorker.stdin?.write("release-dublin\n")
-      const finalMarker = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_FINAL ", 90_000)
-      assertMarker(finalMarker, "P3_SUCCESSIVE_REPLAN_FINAL ",
-        { turnCompleted: true })
-      const finalWaitResult = await pool!.query<{ callStatus: string; resultStatus: string | null; output: unknown }>(
-        `SELECT call."status" AS "callStatus", result."status" AS "resultStatus", result."content"->'output' AS "output"
-           FROM "agent_items" AS call
-           JOIN "agent_sessions" AS session ON session."id" = call."sessionId"
-           JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId"
-           LEFT JOIN "agent_items" AS result ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId"
-             AND result."taskId" = call."taskId" AND result."stepId" = call."stepId" AND result."type" = 'tool_result'
-             AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
-          WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $3 AND call."type" = 'tool_call'
-            AND call."content"->>'toolCallId' = $4 AND call."content"->>'toolName' = 'agent.wait'
-            AND turn."rootTaskId" = $3 AND turn."userId" = $5 AND session."userId" = $5`,
-        [value.sessionId, value.turnId, rootTaskId, `p3-1248-final-wait:${value.turnId}`, value.userId])
-      expect(finalWaitResult.rows).toHaveLength(1)
-      const finalWaitOutput = record(finalWaitResult.rows[0]?.output)
-      const finalWaitTasks = Array.isArray(finalWaitOutput?.tasks) ? finalWaitOutput.tasks.map(record) : []
-      expect(finalWaitResult.rows[0]).toMatchObject({ callStatus: "completed", resultStatus: "completed" })
-      expect(finalWaitOutput?.status).toBe("ready")
-      expect(finalWaitTasks).toHaveLength(2)
-      expect(finalWaitTasks.some(task => task?.taskId === dublinTaskId && task.status === "interrupted")).toBe(true)
-      expect(finalWaitTasks.some(task => task?.taskId === berlinTaskId && task.status === "completed")).toBe(true)
-
-      const finalTurnDispatches = await pool!.query<{ payload: unknown; attemptCount: number; publishedAt: Date | null }>(
-        `SELECT dispatch."payload", dispatch."attemptCount", dispatch."publishedAt"
-         FROM "agent_outbox" AS dispatch
-         JOIN "agent_sessions" AS session ON session."id" = $1 AND session."userId" = $3
-         JOIN "agent_turns" AS turn ON turn."id" = $2 AND turn."sessionId" = $1 AND turn."userId" = $3
-           AND turn."rootTaskId" = $4
-         WHERE dispatch."aggregateId" = turn."sessionId" AND dispatch."topic" = $5
-           AND dispatch."idempotencyKey" = $6`,
-        [value.sessionId, value.turnId, value.userId, rootTaskId, turnDispatch.TURN_DISPATCH_TOPIC,
-          turnDispatch.turnDispatchKey(value.turnId)])
-      const finalDispatchRow = finalTurnDispatches.rows[0]
-      const finalPayload = finalDispatchRow ? fixtureTurnDispatchPayloadForOwner(finalDispatchRow.payload, value) : null
-      const finalGeneration = finalDispatchRow
-        ? fixtureDispatchGenerations(finalDispatchRow.attemptCount, finalDispatchRow.publishedAt)
-          .find(entry => entry.currentGeneration)?.generation : undefined
-      if (finalTurnDispatches.rows.length !== 1 || !finalPayload || finalGeneration === undefined
-        || !turnQueueName || !redis) throw new Error("Final Root dispatch identity was not exact")
-      const finalRootJobId = turnDispatch.turnJobId(value.turnId, finalGeneration)
-      const finalRootIdentity: FixtureQueueJobIdentity = { queueName: turnQueueName, kind: "turn",
-        jobId: finalRootJobId, sessionId: value.sessionId, turnId: value.turnId, ownerId: finalPayload.ownerId,
-        generation: finalGeneration, currentGeneration: true }
-      const finalTurnQueue = new Queue(turnQueueName, { connection: redis, skipVersionCheck: true })
-      try {
-        await finalTurnQueue.waitUntilReady()
-        const finalRootJob = await finalTurnQueue.getJob(finalRootJobId)
-        if (!finalRootJob || finalRootJob.name !== "turn" || !fixtureJobPayloadMatches(finalRootIdentity, finalRootJob.data)) {
-          throw new Error("Completed Turn did not retain its exact current Root dispatch")
-        }
-        const ackDeadline = Date.now() + 10_000
-        let finalRootJobState = await finalRootJob.getState()
-        while (finalRootJobState !== "completed" && Date.now() < ackDeadline) {
-          if (finalRootJobState === "failed") throw new Error("Final Root dispatch was failed before acknowledgement")
-          await new Promise(resolve => setTimeout(resolve, 25))
-          finalRootJobState = await finalRootJob.getState()
-        }
-        if (finalRootJobState !== "completed") {
-          throw new Error("Final Root dispatch was not acknowledged before fixture shutdown")
-        }
-      } finally { await finalTurnQueue.close() }
-
-      const historicalDublin = killedDublinDispatch
-      if (!historicalDublin || historicalDublin.kind !== "subagent" || !redis) {
-        throw new Error("The exact pre-crash Dublin dispatch identity was not retained")
-      }
-      const retiredDublinBeforeSettling = await readTask(dublinTaskId)
-      if (!retiredDublinBeforeSettling || retiredDublinBeforeSettling.status !== "interrupted"
-        || retiredDublinBeforeSettling.attemptCount <= dublinAttemptBeforeRestart) {
-        throw new Error("Dublin was not durably interrupted after its resumed attempt before stale dispatch settlement")
-      }
-      const latestDublinDispatchRows = await readDublinDispatch()
-      const latestDublinDispatch = latestDublinDispatchRows.rows[0]
-      const latestDublinPayload = parseSubagentJobPayload(latestDublinDispatch?.payload)
-      const latestDublinGeneration = latestDublinDispatch
-        ? fixtureDispatchGenerations(latestDublinDispatch.attemptCount, latestDublinDispatch.publishedAt)
-          .find(entry => entry.currentGeneration)?.generation : undefined
-      if (latestDublinDispatchRows.rows.length !== 1 || !latestDublinDispatch || !latestDublinPayload
-        || latestDublinPayload.taskId !== dublinTaskId || latestDublinPayload.sessionId !== value.sessionId
-        || latestDublinPayload.rootTaskId !== rootTaskId || latestDublinPayload.ownerId === historicalDublin.ownerId
-        || latestDublinDispatch.publishedAt === null || latestDublinGeneration === undefined
-        || latestDublinGeneration <= historicalDublin.generation) {
-        throw new Error("Dublin recovery did not publish a newer owner-bound dispatch generation")
-      }
-      await stopProcessFixture(resumeWorker)
-
-      const finalTurn = await pool!.query<{ status: string; rootTaskId: string | null }>(
-        `SELECT turn."status", turn."rootTaskId" FROM "agent_turns" AS turn
-         JOIN "agent_sessions" AS session ON session."id" = turn."sessionId"
-         WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND session."userId" = $3`,
-        [value.turnId, value.sessionId, value.userId])
-      const nodesAtFinal = await graphNodes()
-      const seattleFinal = await readTask(seattleTaskId)
-      const dublinFinal = await readTask(dublinTaskId)
-      const berlinFinal = await readTask(berlinTaskId)
-      if (finalTurn.rows.length !== 1 || finalTurn.rows[0]?.status !== "completed"
-        || finalTurn.rows[0]?.rootTaskId !== rootTaskId
-        || !seattleFinal || seattleFinal.status !== "interrupted"
-        || !dublinFinal || dublinFinal.status !== "interrupted"
-        || dublinFinal.attemptCount <= dublinAttemptBeforeRestart
-        || !berlinFinal || berlinFinal.status !== "completed" || berlinFinal.role !== "scout"
-        || !await readRetirement(seattleTaskId, "scout-seattle")
-        || !await readRetirement(dublinTaskId, "scout-dublin-replacement")) {
-        throw new Error("Final same-Turn restart state lost exact retirement acknowledgements or Berlin completion")
-      }
-      const berlinResult = record(berlinFinal.result)
-      const structuredBerlin = record(berlinResult?.structuredResult)
-      const candidates = Array.isArray(structuredBerlin?.candidates) ? structuredBerlin.candidates.map(record) : []
-      if (candidates.length !== 1 || candidates[0]?.jobId !== berlinJobId) {
-        throw new Error("Final Berlin Scout result was not the exact synthetic fixture Job")
-      }
-      const sourceCounts = await Promise.all([seattleTaskId, dublinTaskId, berlinTaskId].map(readSearchCount))
-      if (sourceCounts.length !== 3 || sourceCounts.some((row, index) => !row || row.calls !== 1 || row.results !== 1
-        || row.attemptCount < 1 || row.status !== (index === 2 ? "completed" : "interrupted"))) {
-        throw new Error("A fixture Scout search call/result was duplicated or missing across process restart")
-      }
-      const finalItem = await pool!.query<{ content: unknown }>(
-        `SELECT item."content" FROM "agent_items" AS item
-         JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
-         JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = item."sessionId"
-         WHERE item."sessionId" = $1 AND item."turnId" = $2 AND item."taskId" = $3
-           AND item."type" = 'agent_message' AND item."phase" = 'final_answer' AND item."status" = 'completed'
-           AND turn."rootTaskId" = $3 AND turn."userId" = $4 AND session."userId" = $4 ORDER BY item."createdAt" DESC LIMIT 1`,
-        [value.sessionId, value.turnId, rootTaskId, value.userId])
-      const finalContent = record(finalItem.rows[0]?.content)
-      const sourceManifest = record(finalContent?.taskGraphSources)
-      const currentSources = Array.isArray(sourceManifest?.sources) ? sourceManifest.sources.map(record) : []
-      const currentIndices = currentSources.map(source => source?.nodeIndex)
-      const retiredIndices = Array.isArray(sourceManifest?.retiredNodeIndices) ? sourceManifest.retiredNodeIndices : []
-      if (finalItem.rows.length !== 1 || sourceManifest?.schemaVersion !== "agent-harness.v2.task-graph-sources.v3"
-        || JSON.stringify(retiredIndices) !== JSON.stringify([0, 1]) || JSON.stringify(currentIndices) !== JSON.stringify([2])
-        || currentSources[0]?.taskStatus !== "completed" || currentSources[0]?.role !== "scout"
-        || !nodesAtFinal.some(node => node.key === "scout-seattle" && node.taskId === seattleTaskId)
-        || !nodesAtFinal.some(node => node.key === "scout-dublin-replacement" && node.taskId === dublinTaskId)
-        || !nodesAtFinal.some(node => node.key === "scout-berlin-final" && node.taskId === berlinTaskId)) {
-        throw new Error("Final source manifest did not preserve both retirements and Berlin-only current evidence")
-      }
-      const berlinInputAfter = await pool!.query<{ status: string; acceptedSequence: string; consumedByStepId: string | null }>(
-        `SELECT "status", "acceptedSequence", "consumedByStepId" FROM "agent_inputs"
-         WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3 AND "targetTurnId" = $4`,
-        [acceptedBerlin?.inputId, value.userId, value.sessionId, value.turnId])
-      const berlinPlanCallsFinal = await readPlanCallsForKey("scout-berlin-final")
-      const retirementCounts = await pool!.query<{ count: number }>(
-        `SELECT COUNT(*)::int AS "count" FROM "agent_events" AS event
-         JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
-         JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
-         WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."type" = $3
-           AND event."taskId" = ANY($4::text[]) AND event."itemId" = $5 AND turn."rootTaskId" = $7
-           AND turn."userId" = $6 AND session."userId" = $6`,
-        [value.sessionId, value.turnId, TASK_GRAPH_SUPERSEDED_SCOUT_RETIREMENT_EVENT_TYPE,
-          [seattleTaskId, dublinTaskId], taskGraphItemId(rootTaskId), value.userId, rootTaskId])
-      const rootToolCalls = await pool!.query<{ toolName: string | null }>(
-        `SELECT item."content"->>'toolName' AS "toolName" FROM "agent_items" AS item
-         JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
-         JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = item."sessionId"
-         WHERE item."sessionId" = $1 AND item."turnId" = $2 AND item."taskId" = $3 AND item."type" = 'tool_call'
-           AND turn."rootTaskId" = $3 AND turn."userId" = $4 AND session."userId" = $4`,
-        [value.sessionId, value.turnId, rootTaskId, value.userId])
-      const allowedRootTools = new Set(["agent.plan", "agent.wait", "agent.list", "agent.retire_superseded_scout"])
-      if (berlinInputAfter.rows.length !== 1 || berlinInputAfter.rows[0]?.status !== "consumed"
-        || String(berlinInputAfter.rows[0]?.acceptedSequence) !== String(acceptedBerlin?.sequence)
-        || !berlinInputAfter.rows[0]?.consumedByStepId || berlinPlanCallsFinal.length !== 1
-        || retirementCounts.rows[0]?.count !== 2 || rootToolCalls.rows.some(row => !allowedRootTools.has(row.toolName ?? ""))) {
-        throw new Error("Final Root history duplicated a plan/retirement or admitted a non-orchestration tool")
-      }
       firstWorker.historicalSubagentCleanupEligible = true
     } finally {
       if (firstWorker) await killProcessFixture(firstWorker).catch(() => undefined)
@@ -27571,7 +27486,69 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         denial = receipt.rows[0]
         if (!denial) await new Promise(resolve => setTimeout(resolve, 50))
       }
-      expect(denial).toEqual({ blocker: "objective_task_graph_root_tool_disabled", errorCode: "invalid_output", jobsSearchCallCount: "0" })
+      expect(denial).toEqual({ blocker: null, errorCode: "provider_result_unknown", jobsSearchCallCount: "0" })
+      const unknownResult = await pool!.query<{
+        rootTaskId: string; turnStatus: string; turnError: string | null; turnLeaseVersion: number
+        stepId: string; stepAttempt: number; stepStatus: string; stepError: string | null
+        modelStarts: number; modelStartedEventId: string | null; modelCompletions: number; modelUsageEvents: number
+        modelFailures: number; modelFailedEventId: string | null; agendaEventId: string | null
+        receiptCount: number; receipt: unknown
+      }>(`SELECT root."id" AS "rootTaskId", turn."status" AS "turnStatus", turn."error" AS "turnError",
+          turn."leaseVersion" AS "turnLeaseVersion", step."id" AS "stepId", step."attempt" AS "stepAttempt",
+          step."status" AS "stepStatus", step."errorCode" AS "stepError",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.started'
+            AND event."correlationId"=step."id") AS "modelStarts",
+          (SELECT event."id" FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.started'
+            AND event."correlationId"=step."id" ORDER BY event."sequence" LIMIT 1) AS "modelStartedEventId",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.completed'
+            AND event."correlationId"=step."id") AS "modelCompletions",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.usage'
+            AND event."correlationId"=step."id") AS "modelUsageEvents",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.failed'
+            AND event."correlationId"=step."id") AS "modelFailures",
+          (SELECT event."id" FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.failed'
+            AND event."correlationId"=step."id" ORDER BY event."sequence" LIMIT 1) AS "modelFailedEventId",
+          (SELECT event."id" FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='cognitive.agenda'
+            AND event."correlationId"=step."id" ORDER BY event."sequence" LIMIT 1) AS "agendaEventId",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id"
+            AND event."type"='agent.plan.provider_result_unknown_receipt' AND event."correlationId"=step."id") AS "receiptCount",
+          (SELECT event."payload" FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=root."id"
+            AND event."type"='agent.plan.provider_result_unknown_receipt' AND event."correlationId"=step."id"
+            ORDER BY event."sequence" LIMIT 1) AS "receipt"
+        FROM "agent_turns" AS turn
+        JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=$3
+        JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
+          AND root."turnId"=turn."id" AND root."rootTaskId"=root."id" AND root."parentTaskId" IS NULL
+        JOIN LATERAL (SELECT "id", "attempt", "status", "errorCode" FROM "agent_steps"
+          WHERE "sessionId"=turn."sessionId" AND "turnId"=turn."id" AND "taskId"=root."id"
+          ORDER BY "ordinal" DESC, "attempt" DESC LIMIT 1) AS step ON true
+        WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=root."id"
+        LIMIT 2`, [value.turnId, value.sessionId, value.userId])
+      expect(unknownResult.rows).toHaveLength(1)
+      const proof = unknownResult.rows[0]!
+      const unknownReceipt = record(proof.receipt)
+      expect(proof).toMatchObject({ rootTaskId: root?.id, turnStatus: "failed", turnError: "provider_result_unknown",
+        stepAttempt: 1, stepStatus: "failed", stepError: "provider_result_unknown", modelStarts: 1,
+        modelCompletions: 0, modelUsageEvents: 0, receiptCount: 1 })
+      expect(proof.modelFailures).toBeLessThanOrEqual(1)
+      expect(proof.modelStartedEventId).toBeTruthy()
+      expect(proof.agendaEventId).toBeTruthy()
+      expect(unknownReceipt).toMatchObject({ schemaVersion: "agent-harness.v2.provider-result-unknown.v1",
+        userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId: proof.rootTaskId,
+        stepId: proof.stepId, terminalOwnerId: value.ownerId, terminalLeaseVersion: proof.turnLeaseVersion,
+        agendaEventId: proof.agendaEventId,
+        modelStartedEventId: proof.modelStartedEventId, usage: "unknown" })
+      expect(unknownReceipt?.modelFailedEventId).toBe(proof.modelFailures === 0 ? null : proof.modelFailedEventId)
+      expect(unknownReceipt?.contextDigest).toEqual(expect.stringMatching(/^[a-f0-9]{64}$/))
     } finally {
       releaseRootDenialProbe.resolve()
       releaseScoutExecution.resolve()

@@ -97,6 +97,7 @@ let successiveRecoveryTrace
 let successiveRecoveryTraceEmitted = false
 const successiveChildLeases = new Map()
 let successiveRootLease = null
+let successiveRootProviderRequests = 0
 const queuedCommands = []
 const commandWaiters = new Map()
 process.stdin.setEncoding("utf8")
@@ -2132,9 +2133,7 @@ async function successiveChildModel({ task }) {
 function startSuccessiveReplanRuntime(ownerId, resume, calls) {
   let initialWaitIssued = false, dublinPlanIssued = false, seattleRetirementIssued = false
   let dublinStartedObserved = false, dublinRefreshIssued = false, dublinGraphRefreshVerified = false
-  let firstRetirementWaitIssued = false, berlinInspectionIssued = false, berlinPlanIssued = false
-  let berlinRefreshIssued = false, dublinRetirementIssued = false, finalWaitIssued = false, finalListIssued = false
-  let dublinReclaimAttempt
+  let firstRetirementWaitIssued = false, berlinInspectionIssued = false
   return createCanonicalTurnRuntime(pool, {
     workerId: ownerId, productionFlags: flags(), taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
     taskGraphTemplates: TASK_GRAPH_TEMPLATES, authorizeUsage: async () => noReservationUsageAuthorization(),
@@ -2142,6 +2141,11 @@ function startSuccessiveReplanRuntime(ownerId, resume, calls) {
       return { adapter: {
         id: resume ? "p3-1248-successive-resume-model" : "p3-1248-successive-first-model", profile: modelProfile(),
         async *stream(request) {
+          successiveRootProviderRequests += 1
+          if (resume) {
+            say("P3_SUCCESSIVE_REPLAN_PROVIDER_REPLAY " + JSON.stringify({ requestStarted: true }))
+            throw new Error("p3_successive_replan_unknown_provider_replay_forbidden")
+          }
           const facts = successiveRequestFacts(request), graph = facts.graph, nodes = facts.nodes
           const seattle = nodes.find(node => node?.key === successiveSeattleKey)
           const dublin = nodes.find(node => node?.key === successiveDublinKey)
@@ -2264,169 +2268,78 @@ function startSuccessiveReplanRuntime(ownerId, resume, calls) {
             }
             throw new Error("p3_successive_replan_first_worker_state_invalid")
           }
-          if (!berlinPlanIssued && !berlin) {
-            const prior = seattle && dublin ? await readSuccessiveRetirement(rootTaskId, successiveSeattleKey,
-              seattle.taskId, dublin.taskId, calls.retireSeattle) : null
-            const planCount = await countSuccessiveBerlinPlans(rootTaskId)
-            if (!seattle || !dublin || !facts.unresolvedSteeringCuePresent || !facts.berlinScopePresent || !prior
-              || planCount !== 0 || typeof graph?.revision !== "number"
-              || !request.tools.some(tool => record(tool)?.name === "agent.plan")) {
-              throw new Error("p3_successive_replan_resume_context_invalid")
-            }
-            say("P3_SUCCESSIVE_REPLAN_CONTEXT " + JSON.stringify({
-              unresolvedSteeringCuePresent: facts.unresolvedSteeringCuePresent,
-              berlinScopePresent: true, priorRetirementPresent: true, planToolAvailable: true,
-              rootLeaseMatchesProcess: await requireSuccessiveRootLeaseMatchesProcess(rootTaskId),
-            }))
-            berlinPlanIssued = true
-            yield toolCall(calls.berlinPlan, "agent.plan", { expectedRevision: graph.revision,
-              nodes: [successiveLocationNode(successiveBerlinKey, "Berlin")] })
-            yield { type: "completed", finishReason: "tool_calls" }; return
-          }
-          if (berlin && !dublinRetirementIssued) {
-            const plan = record(latestToolResult(request, calls.berlinPlan))
-            const berlinTaskId = acceptedNodeTaskId(request, calls.berlinPlan, successiveBerlinKey) ?? berlin.taskId
-            const planCount = await countSuccessiveBerlinPlans(rootTaskId)
-            if (plan?.status !== "accepted" || typeof plan.revision !== "number"
-              || typeof berlinTaskId !== "string" || berlinTaskId !== berlin.taskId || typeof dublin?.taskId !== "string"
-              || planCount !== 1 || typeof graph?.revision !== "number"
-              || !request.tools.some(tool => record(tool)?.name === "agent.retire_superseded_scout")) {
-              throw new Error("p3_successive_replan_berlin_plan_receipt_invalid")
-            }
-            if (!berlinRefreshIssued) {
-              say("P3_SUCCESSIVE_REPLAN_PLAN_ACCEPTED " + JSON.stringify({
-                accepted: true, berlinNodePresent: true, acceptedPlanCount: 1,
-                rootLeaseMatchesProcess: await requireSuccessiveRootLeaseMatchesProcess(rootTaskId),
-              }))
-              const dublinLease = await waitForSuccessiveDublinReclaim(rootTaskId, dublin?.taskId, ids.dublinAttemptBeforeRestart)
-              dublinReclaimAttempt = dublinLease.attemptCount
-              await waitForSuccessiveChildSearchHeld(dublin?.taskId)
-              const activeDublin = await successiveTaskRow(rootTaskId, dublin?.taskId)
-              const verifiedBerlin = await waitForSuccessiveBerlinVerified(rootTaskId, berlinTaskId, ids.berlinJobId)
-              if (!activeDublin || activeDublin.status !== "running" || activeDublin.role !== "scout"
-                || activeDublin.attemptCount !== dublinLease.attemptCount
-                || !observedSuccessiveLeaseMatches(rootTaskId, activeDublin)
-                || !(activeDublin.leaseExpiresAt instanceof Date) || activeDublin.leaseExpiresAt.getTime() <= Date.now()
-                || activeDublin.interruptRequestedAt !== null || !successiveBerlinResultVerified(verifiedBerlin, ids.berlinJobId)
-                || !request.tools.some(tool => record(tool)?.name === "agent.list")) {
-                throw new Error("p3_successive_replan_children_not_stable_for_refresh")
-              }
-              berlinRefreshIssued = true
-              yield toolCall(calls.berlinRefresh, "agent.list", { includeTerminal: true })
-              yield { type: "completed", finishReason: "tool_calls" }; return
-            }
-            const listing = record(latestToolResult(request, calls.berlinRefresh))
-            const listed = Array.isArray(listing?.tasks) ? listing.tasks.map(record) : []
-            const persistedRevision = await successiveGraphRevision(rootTaskId)
-            const activeDublin = await successiveTaskRow(rootTaskId, dublin?.taskId)
-            const verifiedBerlin = await successiveTaskRow(rootTaskId, berlinTaskId)
-            const dublinListed = listed.filter(task => task?.taskId === dublin?.taskId && task.status === "running").length === 1
-            const berlinListed = listed.filter(task => task?.taskId === berlinTaskId && task.status === "completed").length === 1
-            if (!listing || !dublinListed || !berlinListed || !activeDublin || activeDublin.status !== "running"
-              || !Number.isSafeInteger(dublinReclaimAttempt) || activeDublin.attemptCount !== dublinReclaimAttempt
-              || !observedSuccessiveLeaseMatches(rootTaskId, activeDublin)
-              || !(activeDublin.leaseExpiresAt instanceof Date) || activeDublin.leaseExpiresAt.getTime() <= Date.now()
-              || activeDublin.interruptRequestedAt !== null || !successiveBerlinResultVerified(verifiedBerlin, ids.berlinJobId)
-              || typeof graph.revision !== "number" || graph.revision !== persistedRevision || graph.revision <= plan.revision
-              || berlin.status !== "completed" || dublin.status !== "running") {
-              throw new Error("p3_successive_replan_berlin_refresh_invalid")
-            }
-            say("P3_SUCCESSIVE_REPLAN_BERLIN_REFRESHED " + JSON.stringify({ listResultPresent: true,
-              dublinSearchHeld: true, dublinRunning: true, berlinVerified: true,
-              graphRevisionMatches: true, graphRevisionAdvanced: true }))
-            dublinRetirementIssued = true
-            yield toolCall(calls.retireDublin, "agent.retire_superseded_scout", {
-              expectedRevision: graph.revision, taskId: dublin.taskId,
-            })
-            yield { type: "completed", finishReason: "tool_calls" }; return
-          }
-          if (dublinRetirementIssued && !finalWaitIssued) {
-            const retirement = record(latestToolResult(request, calls.retireDublin))
-            const dublinRow = await successiveTaskRow(rootTaskId, dublin?.taskId)
-            const expectedAttempt = dublinReclaimAttempt
-            const acceptedAttempt = Number.isSafeInteger(expectedAttempt)
-              && expectedAttempt > ids.dublinAttemptBeforeRestart
-              && retirement?.attempt === expectedAttempt && dublinRow?.attemptCount === expectedAttempt
-            const liveLeaseBound = !!acceptedAttempt && dublinRow?.status === "running"
-              && dublinRow.interruptRequestedAt instanceof Date && observedSuccessiveLeaseMatches(rootTaskId, dublinRow)
-              && dublinRow.leaseExpiresAt instanceof Date && dublinRow.leaseExpiresAt.getTime() > Date.now()
-            const retirementProof = acceptedAttempt && !liveLeaseBound
-              ? await readSuccessiveRetirement(rootTaskId, successiveDublinKey, dublin.taskId, berlin.taskId, calls.retireDublin)
-              : null
-            const workerAcknowledged = !!retirementProof && retirementProof.receipt.attempt === expectedAttempt
-              && retirementProof.task.attemptCount === expectedAttempt && retirementProof.task.status === "interrupted"
-              && retirementProof.task.interruptRequestedAt instanceof Date && retirementProof.task.leaseOwner === null
-              && retirementProof.task.leaseExpiresAt === null
-            if (retirement?.status !== "interrupt_requested" || retirement.taskId !== dublin?.taskId
-              || !dublinRow || dublinRow.role !== "scout" || !acceptedAttempt
-              || liveLeaseBound === workerAcknowledged
-              || !request.tools.some(tool => record(tool)?.name === "agent.wait")) {
-              throw new Error("p3_successive_replan_dublin_retirement_result_invalid")
-            }
-            say("P3_SUCCESSIVE_REPLAN_DUBLIN_INTERRUPT_REQUESTED " + JSON.stringify({ interruptRequestAccepted: true,
-              liveLeaseBound, workerAcknowledged,
-              rootLeaseMatchesProcess: await requireSuccessiveRootLeaseMatchesProcess(rootTaskId) }))
-            finalWaitIssued = true
-            yield toolCall(calls.finalWait, "agent.wait", successiveWaitArgs(calls.finalWaitKey, [dublin.taskId, berlin.taskId]))
-            yield { type: "completed", finishReason: "tool_calls" }; return
-          }
-          if (finalWaitIssued && !finalListIssued) {
-            const outcome = record(latestToolResult(request, calls.finalWait))
-            const tasks = Array.isArray(outcome?.tasks) ? outcome.tasks.map(record) : []
-            if (outcome?.status !== "ready" || !tasks.some(task => task?.taskId === dublin?.taskId && task.status === "interrupted")
-              || !tasks.some(task => task?.taskId === berlin?.taskId && task.status === "completed")
-              || !request.tools.some(tool => record(tool)?.name === "agent.list")) {
-              throw new Error("p3_successive_replan_final_wait_invalid")
-            }
-            finalListIssued = true
-            yield toolCall(calls.finalList, "agent.list", { includeTerminal: true })
-            yield { type: "completed", finishReason: "tool_calls" }; return
-          }
-          if (finalListIssued) {
-            const listing = record(latestToolResult(request, calls.finalList))
-            const tasks = Array.isArray(listing?.tasks) ? listing.tasks.map(record) : []
-            if (!tasks.some(task => task?.taskId === seattle?.taskId && task.status === "interrupted")
-              || !tasks.some(task => task?.taskId === dublin?.taskId && task.status === "interrupted")
-              || !tasks.some(task => task?.taskId === berlin?.taskId && task.status === "completed")) {
-              throw new Error("p3_successive_replan_final_list_invalid")
-            }
-            yield { type: "text_delta", text: JSON.stringify({ schemaVersion: "agent-harness.v2.final",
-              response: "The confirmed Berlin search is complete." }) }
-            yield { type: "completed", finishReason: "stop" }; return
-          }
           throw new Error("p3_successive_replan_resume_state_invalid")
         },
       }, registry: {}, candidates: [] }
     },
   })
 }
-async function waitForSuccessiveTurnCompletion(rootTaskId, timeoutMs = 120_000) {
+async function waitForSuccessiveUnknownTerminal(rootTaskId, timeoutMs = 90_000) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    const [{ rows: turns }, { rows: graphs }] = await Promise.all([
-      pool.query(`
-        SELECT turn."status" FROM "agent_turns" AS turn
-        JOIN "agent_sessions" AS session ON session."id" = turn."sessionId"
-        WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
-          AND session."userId" = $3 AND turn."rootTaskId" = $4 LIMIT 2`,
-      [ids.turnId, ids.sessionId, ids.userId, rootTaskId]),
-      pool.query(`
-        SELECT graph."id" FROM "agent_items" AS graph
-        JOIN "agent_sessions" AS session ON session."id" = graph."sessionId"
-        JOIN "agent_turns" AS turn ON turn."id" = graph."turnId" AND turn."sessionId" = graph."sessionId"
-        WHERE graph."id" = $1 AND graph."taskId" = $2 AND graph."sessionId" = $3 AND graph."turnId" = $4
-          AND graph."type" = 'task_graph' AND session."userId" = $5 AND turn."userId" = $5
-          AND turn."rootTaskId" = $2 LIMIT 2`,
-      [taskGraphItemId(rootTaskId), rootTaskId, ids.sessionId, ids.turnId, ids.userId]),
-    ])
-    if (turns.length === 1 && graphs.length === 1 && turns[0]?.status === "completed") {
-      const marker = { turnCompleted: true }
-      say("P3_SUCCESSIVE_REPLAN_FINAL " + JSON.stringify(marker))
-      return
+    const { rows } = await pool.query(`
+      SELECT turn."status" AS "turnStatus", turn."error" AS "turnError", turn."leaseOwnerId" AS "turnOwner",
+        turn."leaseVersion", root."status" AS "rootStatus", root."failureReason" AS "rootError",
+        step."id" AS "stepId", step."status" AS "stepStatus", step."errorCode" AS "stepError",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+          AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.started'
+          AND event."correlationId"=step."id") AS "modelStarts",
+        (SELECT event."id" FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+          AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.started'
+          AND event."correlationId"=step."id" ORDER BY event."sequence" LIMIT 1) AS "modelStartedEventId",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+          AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.completed'
+          AND event."correlationId"=step."id") AS "modelCompletions",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+          AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.usage'
+          AND event."correlationId"=step."id") AS "modelUsageEvents",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+          AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.failed'
+          AND event."correlationId"=step."id") AS "modelFailures",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+          AND event."turnId"=turn."id" AND event."taskId"=root."id"
+          AND event."type"='agent.plan.provider_result_unknown_receipt' AND event."correlationId"=step."id") AS "receiptCount",
+        (SELECT event."payload" FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+          AND event."turnId"=turn."id" AND event."taskId"=root."id"
+          AND event."type"='agent.plan.provider_result_unknown_receipt' AND event."correlationId"=step."id"
+          ORDER BY event."sequence" LIMIT 1) AS "receipt"
+      FROM "agent_turns" AS turn
+      JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=$3
+      JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
+        AND root."turnId"=turn."id" AND root."rootTaskId"=root."id" AND root."parentTaskId" IS NULL
+      JOIN LATERAL (SELECT "id", "status", "errorCode" FROM "agent_steps" WHERE "sessionId"=turn."sessionId"
+        AND "turnId"=turn."id" AND "taskId"=root."id" ORDER BY "ordinal" DESC, "attempt" DESC LIMIT 1) AS step ON true
+      WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=root."id"
+      LIMIT 2`, [ids.turnId, ids.sessionId, ids.userId])
+    const row = rows.length === 1 ? rows[0] : null
+    if (row?.turnStatus === "failed") {
+      const receipt = record(row.receipt)
+      const lease = successiveRootLease
+      const exact = row.turnError === "provider_result_unknown" && row.rootStatus === "failed"
+        && row.rootError === "provider_result_unknown" && row.stepStatus === "failed" && row.stepError === "provider_result_unknown"
+        && row.modelStarts === 1 && typeof row.modelStartedEventId === "string" && row.modelCompletions === 0
+        && row.modelUsageEvents === 0 && row.modelFailures === 0 && row.receiptCount === 1 && !!lease
+        && receipt?.schemaVersion === "agent-harness.v2.provider-result-unknown.v1"
+        && receipt.userId === ids.userId && receipt.sessionId === ids.sessionId && receipt.turnId === ids.turnId
+        && receipt.rootTaskId === rootTaskId && receipt.stepId === row.stepId
+        && receipt.terminalOwnerId === lease.ownerId && Number(receipt.terminalLeaseVersion) === lease.leaseVersion
+        && typeof receipt.agendaEventId === "string" && receipt.agendaEventId.length > 0
+        && typeof receipt.contextDigest === "string" && /^[a-f0-9]{64}$/.test(receipt.contextDigest)
+        && receipt.modelStartedEventId === row.modelStartedEventId && receipt.modelFailedEventId === null
+        && receipt.usage === "unknown"
+      const berlinPlans = await countSuccessiveBerlinPlans(rootTaskId)
+      if (!exact || successiveRootProviderRequests !== 0 || berlinPlans !== 0) {
+        throw new Error("p3_successive_replan_unknown_terminal_invalid")
+      }
+      return { terminalStatePersisted: true, exactStepReceipt: true, receiptMatchesReplacementLease: true,
+        modelStartHasNoResult: true, usageUnknown: true, noProviderReplay: true, noBerlinPlan: true }
+    }
+    if (row?.turnStatus === "completed") {
+      throw new Error("p3_successive_replan_completed_after_unknown_provider_cut")
     }
     await sleep(25)
   }
-  throw new Error("p3_successive_replan_turn_not_completed")
+  throw new Error("p3_successive_replan_unknown_terminal_not_committed")
 }
 async function runSuccessiveReplanWorker(resume) {
   if (resume) armSuccessiveRecoveryTrace()
@@ -2454,7 +2367,11 @@ async function runSuccessiveReplanWorker(resume) {
     subagents: { intervalMs: 10, async execute({ lease }) { return executeSuccessiveChild({ lease }, childExecutor) } },
   })
   const rootTaskId = await waitForSuccessiveRootId()
-  if (resume) await waitForSuccessiveTurnCompletion(rootTaskId)
+  if (resume) {
+    const marker = await waitForSuccessiveUnknownTerminal(rootTaskId)
+    say("P3_SUCCESSIVE_REPLAN_UNKNOWN_TERMINAL " + JSON.stringify({ ...marker,
+      providerRequests: successiveRootProviderRequests }))
+  }
   else {
     await waitForSuccessiveInitialWait(rootTaskId, calls)
     await waitForSuccessiveFirstRetirement(rootTaskId, calls)
