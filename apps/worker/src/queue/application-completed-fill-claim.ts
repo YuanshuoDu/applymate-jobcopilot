@@ -52,10 +52,12 @@ export async function claimCompletedFillSubmission(
   scope = Object.freeze({ ...scope })
   target = Object.freeze({ ...target, submitPayload: Object.freeze({ ...target.submitPayload }) })
   if (ledger) {
-    const keys: readonly (keyof ApplicationSubmissionStartScope)[] = ["userId", "sessionId", "turnId", "fillTurnId", "applicationTaskId",
-      "jobId", "approvalId", "constraintHash", "workerTaskId", "executionId"]
-    if (!ledger.scope || keys.some(key => ledger!.scope[key] !== scope[key])) throw new Error("completed_fill_claim_unavailable")
-    ledger = Object.freeze({ ...ledger, scope })
+    try {
+      const keys: readonly (keyof ApplicationSubmissionStartScope)[] = ["userId", "sessionId", "turnId", "fillTurnId", "applicationTaskId",
+        "jobId", "approvalId", "constraintHash", "workerTaskId", "executionId"]
+      if (!ledger.scope || keys.some(key => ledger!.scope[key] !== scope[key])) throw new Error("completed_fill_claim_unavailable")
+      ledger = Object.freeze({ ...ledger, scope })
+    } catch { throw new Error("completed_fill_claim_unavailable") }
   }
   const client = await pool.connect()
   let open = false, beginSent = false, commitSent = false, discard = false
