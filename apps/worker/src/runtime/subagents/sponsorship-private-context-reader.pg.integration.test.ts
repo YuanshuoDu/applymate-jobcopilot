@@ -691,7 +691,12 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       const terminalIdentity = executionOwnerFence({ kind: "turn", taskId: root.id, lease: currentRootLease })
       if (terminalIdentity.kind !== "turn") throw new Error("Fixture terminal owner was not a root Turn")
       const candidateTransactions: string[] = []
-      const captureCandidate = async () => {
+      type ExpectedStatus = "supported" | "not_supported" | "not_checked"
+      type ExpectedSponsorshipProjection = Readonly<{
+        statusSet: readonly ExpectedStatus[]
+        rows: readonly Readonly<{ jobLabel: string; status: ExpectedStatus }>[]
+      }>
+      const captureCandidate = async (expected: ExpectedSponsorshipProjection) => {
         const client = await db.connect()
         try {
           await client.query("BEGIN")
@@ -702,7 +707,12 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
           if (!decision.ok || !decision[TASK_GRAPH_FINAL_SUMMARY_BINDING]) throw new Error("Current TaskGraph candidate binding unavailable")
           const binding = decision[TASK_GRAPH_FINAL_SUMMARY_BINDING]
           const statuses = readFinalSponsorshipStatuses(binding.summary)
-          expect(statuses && new Set(statuses)).toEqual(new Set(["supported", "not_supported"]))
+          expect(statuses && new Set(statuses)).toEqual(new Set(expected.statusSet))
+          const rows = readFinalSponsorshipRows(binding.summary)
+          expect(rows?.length).toBe(expected.rows.length)
+          expect(rows?.map(({ label, status }) => ({ jobLabel: label.replace(/^Job \d+ — /, ""), status }))
+            .sort((left, right) => left.jobLabel.localeCompare(right.jobLabel)))
+            .toEqual([...expected.rows].sort((left, right) => left.jobLabel.localeCompare(right.jobLabel)))
           await client.query("COMMIT")
           candidateTransactions.push(String(transaction.rows[0]?.txid))
           return binding
@@ -710,6 +720,13 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
           await client.query("ROLLBACK").catch(() => undefined)
           throw error
         } finally { client.release() }
+      }
+      const twoJobProjection: ExpectedSponsorshipProjection = {
+        statusSet: ["supported", "not_supported"],
+        rows: [
+          { jobLabel: "Fixture Employer 1 — Backend Engineer — Ireland", status: "supported" },
+          { jobLabel: "Fixture Employer 2 — Backend Engineer — Ireland", status: "not_supported" },
+        ],
       }
       const inspectCurrentGraph = async () => {
         const client = await db.connect()
@@ -789,18 +806,18 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         idempotencyKey: `turn:${value.turnId}:event:step-completed:${terminalStepId}`,
         payload: { taskId: root.id, stepId: terminalStepId, status: "completed" } })
 
-      const sourceCandidate = await captureCandidate()
+      const sourceCandidate = await captureCandidate(twoJobProjection)
       await db.query(`UPDATE "Job" SET "description" = 'Source changed after candidate capture.' WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId])
       await rejectStaleCandidateCommit(sourceCandidate)
       await db.query(`UPDATE "Job" SET "description" = $3 WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId,
         "For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-SPONSORSHIP-FINAL-CANARY."])
 
-      const labelCandidate = await captureCandidate()
+      const labelCandidate = await captureCandidate(twoJobProjection)
       await db.query(`UPDATE "Job" SET "company" = 'Changed Employer' WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId])
       await rejectStaleCandidateCommit(labelCandidate)
       await db.query(`UPDATE "Job" SET "company" = 'Fixture Employer 1' WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId])
 
-      const graphCandidate = await captureCandidate()
+      const graphCandidate = await captureCandidate(twoJobProjection)
       const graphItemId = taskGraphItemId(root.id)
       const oldGraphRevision = await db.query<{ revision: number }>(`SELECT "revision" FROM "agent_items"
         WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "type" = 'task_graph'`,
@@ -844,7 +861,13 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0, now: new Date() })
       await finishScout({ pool: db, tasks, store: engine, router: runtimeForScout().router, child: driftChild, jobId: value.unlistedJobId, candidateIndex: 2,
         url: "https://jobs.example.test/unlisted" })
-      const terminalBinding = await captureCandidate()
+      const terminalBinding = await captureCandidate({
+        statusSet: ["supported", "not_supported", "not_checked"],
+        rows: [
+          ...twoJobProjection.rows,
+          { jobLabel: "Unlisted Employer — Backend Engineer — Ireland", status: "not_checked" },
+        ],
+      })
       expect(terminalBinding.graphRevision).toBe(Number(newGraphRevision.rows[0]?.revision))
       const finalStatuses = readFinalSponsorshipStatuses(terminalBinding.summary)
       expect(finalStatuses && new Set(finalStatuses)).toEqual(new Set(["supported", "not_supported", "not_checked"]))
