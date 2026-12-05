@@ -9,7 +9,7 @@ vi.mock("ioredis", () => ({ Redis: vi.fn().mockImplementation(() => ({ disconnec
 
 import { enqueueSubagentTask } from "../queue/subagent-queue.js"
 import { dispatchPendingTurnOutbox } from "./turns/recovery-scanner.js"
-import { claimTurnLease, TurnPrivateCompletionPendingError, type TurnJobPayload, type TurnLease } from "./turns/lease.js"
+import { activeReviewedFillReclaimKeyPrefix, claimTurnLease, TurnPrivateCompletionPendingError, type TurnJobPayload, type TurnLease } from "./turns/lease.js"
 import { applicationFillTerminalOnlyRecoveryKey } from "./wakeup/application-fill-terminal-only-recovery-schema.js"
 import { runTurnJob } from "./turns/turn-queue.js"
 import { executeSpawn, executeWaitSubagents } from "./tools/coordination-executors.js"
@@ -192,6 +192,17 @@ class IntegrationPg {
       const activeReviewedFillReclaim = this.outbox.some(row => row.idempotencyKey.startsWith(String(activePrefix)))
       this.afterPrivateCompletionRead?.()
       return { rows: [{ privateCompletion: found, activeReviewedFillReclaim, capturedReviewedFillGeneration: false }], rowCount: 1 }
+    }
+    if (trimmed.startsWith('SELECT\n    EXISTS (SELECT 1 FROM "agent_outbox" WHERE left("idempotencyKey",length($1))=$1) AS reclaim,')
+      && sql.includes("AS captured,") && sql.includes("AS linked")) {
+      const [prefix, turnId, sessionId, userId, dispatchId, dispatchKey] = values
+      const dispatch = this.outbox.find(row => row.id === dispatchId && row.idempotencyKey === dispatchKey)
+      if (values.length !== 6 || turnId !== this.state.turn.id || sessionId !== this.state.turn.sessionId
+        || userId !== this.state.turn.userId || prefix !== activeReviewedFillReclaimKeyPrefix(this.state.turn.id)
+        || !dispatch || dispatch.topic !== "agent.turn.dispatch" || dispatch.aggregateId !== this.state.turn.sessionId) {
+        throw new Error("Unexpected active Fill dispatch marker scope in coordination fixture")
+      }
+      return { rows: [{ reclaim: false, captured: false, linked: false }], rowCount: 1 }
     }
     if (sql.includes('SELECT clock_timestamp() AS "checkedAt"')) return { rows: [{ checkedAt: NOW }], rowCount: 1 }
     if (sql.includes('MIN(COALESCE(wait."nextReconcileAt", wait."suspendedAt"))')) {
