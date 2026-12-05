@@ -21,9 +21,14 @@ interface RouteContext {
 }
 
 const ACTIVE_STATUSES = ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user"] as const
+const MAX_ROOT_TASK_ID_LENGTH = 128
+const MODEL_SETTINGS_RECOVERY_TAGS = new Map<string, "settings_changed" | "settings_unconfirmed">([
+  ["model_settings_version_conflict", "settings_changed"],
+  ["usage_model_settings_unconfirmed", "settings_unconfirmed"],
+])
 
 const TURN_SELECT = {
-  id: true, sessionId: true, source: true, executionMode: true, status: true, revision: true, input: true,
+  id: true, sessionId: true, source: true, executionMode: true, status: true, revision: true, input: true, rootTaskId: true,
   createdAt: true, updatedAt: true, completedAt: true,
   steps: {
     where: { status: { in: [...ACTIVE_STATUSES] } }, orderBy: [{ ordinal: "desc" }, { attempt: "desc" }], take: 1,
@@ -35,8 +40,7 @@ const TURN_SELECT = {
   },
 } satisfies Prisma.AgentTurnSelect
 
-const ACTIVE_TURN_SELECT = { ...TURN_SELECT, executionMode: true, rootTaskId: true } satisfies Prisma.AgentTurnSelect
-type ActiveTurnQueryRow = TurnQueryRow & Readonly<{ executionMode: string | null; rootTaskId: string | null }>
+type TurnWithRootQueryRow = TurnQueryRow & Readonly<{ executionMode: string | null; rootTaskId: string | null }>
 
 function hasObjectiveTaskGraphIntent(value: unknown): boolean {
   const input = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
@@ -45,7 +49,7 @@ function hasObjectiveTaskGraphIntent(value: unknown): boolean {
     && "kind" in intent && intent.kind === "objective_task_graph_execution"
 }
 
-function activeTurnProjection(row: ActiveTurnQueryRow | null, locationScope: ActiveTurnLocationScopeProjection | null) {
+function activeTurnProjection(row: TurnWithRootQueryRow | null, locationScope: ActiveTurnLocationScopeProjection | null) {
   if (!row) return null
   const input = row.input && typeof row.input === "object" && !Array.isArray(row.input)
     ? row.input as Record<string, unknown>
@@ -65,6 +69,40 @@ function activeTurnProjection(row: ActiveTurnQueryRow | null, locationScope: Act
   }
 }
 
+function currentRootWaitTarget(row: TurnWithRootQueryRow | null) {
+  const rootTaskId = row?.rootTaskId
+  if (row?.status !== "waiting_for_dependency" || typeof rootTaskId !== "string"
+    || rootTaskId.length < 1 || rootTaskId.length > MAX_ROOT_TASK_ID_LENGTH || rootTaskId.trim() !== rootTaskId) return undefined
+  return { turn: turnDto(row), rootTaskId }
+}
+
+function terminalFailureRootId(row: TurnWithRootQueryRow): string | null {
+  return row.status === "failed" && row.completedAt ? row.rootTaskId : null
+}
+
+async function projectTurnPage(tx: Prisma.TransactionClient, rows: TurnWithRootQueryRow[], sessionId: string, userId: string) {
+  const rootIds = [...new Set(rows.map(terminalFailureRootId).filter((id): id is string => Boolean(id)))]
+  if (!rootIds.length) return rows.map(turnDto)
+  const roots = await tx.subAgentTask.findMany({
+    where: {
+      id: { in: rootIds }, sessionId, session: { userId },
+      role: "orchestrator", taskType: "root", parentTaskId: null, status: "failed",
+      completedAt: { not: null }, closedAt: null, leaseOwner: null, leaseExpiresAt: null, nextAttemptAt: null,
+      failureReason: { in: [...MODEL_SETTINGS_RECOVERY_TAGS.keys()] },
+    },
+    select: { id: true, sessionId: true, turnId: true, rootTaskId: true, failureReason: true },
+  })
+  const rootsById = new Map(roots.map(root => [root.id, root]))
+  return rows.map(row => {
+    const projected = turnDto(row)
+    const rootId = terminalFailureRootId(row)
+    const root = rootId ? rootsById.get(rootId) : undefined
+    if (!root || root.sessionId !== row.sessionId || root.turnId !== row.id || root.rootTaskId !== rootId) return projected
+    const modelSettingsRecovery = MODEL_SETTINGS_RECOVERY_TAGS.get(root.failureReason ?? "")
+    return modelSettingsRecovery ? { ...projected, modelSettingsRecovery } : projected
+  })
+}
+
 export async function GET(request: NextRequest, context: RouteContext) {
   const auth = await requireAuth(request)
   if (isErrorResponse(auth)) return auth
@@ -75,19 +113,21 @@ export async function GET(request: NextRequest, context: RouteContext) {
   const session = await db.agentSession.findFirst({ where: { id: sessionId, userId: auth.userId }, select: { id: true } })
   if (!session) return sessionNotFound()
 
-  const [rows, activeState, queuedInputCount] = await Promise.all([
-    db.agentTurn.findMany({
-      where: { sessionId, userId: auth.userId, ...afterCursor(page.cursor) },
-      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-      take: page.limit + 1,
-      select: TURN_SELECT,
-    }),
+  const [snapshot, queuedInputCount] = await Promise.all([
     db.$transaction(async tx => {
+      const rows = await tx.agentTurn.findMany({
+        where: { sessionId, userId: auth.userId, ...afterCursor(page.cursor) },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        take: page.limit + 1,
+        select: TURN_SELECT,
+      })
+      const result = pageResult(rows, page, "turns", sessionId)
+      const turns = await projectTurnPage(tx, result.rows, sessionId, auth.userId)
       const activeTurn = await tx.agentTurn.findFirst({
         where: { sessionId, userId: auth.userId, status: { in: [...ACTIVE_STATUSES] } },
-        orderBy: { createdAt: "asc" }, select: ACTIVE_TURN_SELECT,
+        orderBy: { createdAt: "asc" }, select: TURN_SELECT,
       })
-      const activeRow = activeTurn as ActiveTurnQueryRow | null
+      const activeRow = activeTurn as TurnWithRootQueryRow | null
       const canProjectLocationScope = objectiveLocationVerificationEnabled() && activeRow?.source === "user"
         && activeRow.executionMode === "canonical_task_graph" && typeof activeRow.rootTaskId === "string"
         && Boolean(activeRow.rootTaskId.trim()) && hasObjectiveTaskGraphIntent(activeRow.input)
@@ -95,19 +135,20 @@ export async function GET(request: NextRequest, context: RouteContext) {
       const locationScope = canProjectLocationScope ? await readActiveTurnLocationScope(tx, {
         userId: auth.userId, sessionId, turnId: activeRow.id, rootTaskId: activeRow.rootTaskId,
       }) : null
-      return { activeRow, locationScope }
+      return { turns, page: result.page, activeRow, locationScope }
     }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }),
     db.agentInput.count({ where: { sessionId, userId: auth.userId, status: "accepted", delivery: "follow_up" } }),
   ])
-  const result = pageResult(rows as TurnQueryRow[], page, "turns", sessionId)
-  const activeProjection = activeTurnProjection(activeState.activeRow, activeState.locationScope)
+  const activeProjection = activeTurnProjection(snapshot.activeRow, snapshot.locationScope)
+  const currentRootWait = currentRootWaitTarget(snapshot.activeRow)
   return ok({
     schemaVersion,
-    turns: result.rows.map(turnDto),
-    page: result.page,
+    turns: snapshot.turns,
+    page: snapshot.page,
     projection: {
       activeTurnId: activeProjection?.id ?? null,
       activeTurn: activeProjection,
+      ...(currentRootWait ? { currentRootWaitTarget: currentRootWait } : {}),
       queuedInputCount,
     },
   })

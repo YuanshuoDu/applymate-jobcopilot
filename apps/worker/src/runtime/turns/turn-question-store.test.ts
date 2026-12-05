@@ -1,17 +1,24 @@
 import { createHash } from "node:crypto"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import { describe, expect, it, vi } from "vitest"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { SessionPauseRequestedError, OPEN_SESSION, SESSION_WORK_ADMISSION } from "../session-gate.js"
-import { buildTurnQuestionScheduledChoiceBinding, createTurnScheduledPrepareChoiceContent, scheduledAnalyzeCheckpointEvidence, TurnQuestionStoreError,
-  turnScheduledPrepareChoiceWaitId, type TurnQuestionIntentEnvelope } from "./turn-question-contract.js"
+import { buildTurnQuestionScheduledChoiceBinding, createTurnScheduledPrepareChoiceContent, OBJECTIVE_ANALYST_LOCATION_PURPOSE,
+  OBJECTIVE_ANALYST_LOCATION_QUESTION, parseTurnQuestionArguments, scheduledAnalyzeCheckpointEvidence, TurnQuestionStoreError,
+  TurnQuestionSteeringRefreshCommittedError, TurnQuestionSteeringRefreshRequiredError, turnScheduledPrepareChoiceWaitId,
+  type TurnQuestionIntentEnvelope } from "./turn-question-contract.js"
 import { createPgTurnQuestionStore } from "./turn-question-store.js"
 import { questionId, questionItemId, type TurnQuestionPool } from "./turn-question-store-guards.js"
 import { appendTurnQuestionPlanningObservation, prepareTurnQuestionPlanningObservation } from "./turn-question-planning-store.js"
+import { retirePreparedQuestionForSteering } from "./turn-question-store-steering-refresh.js"
 import { readTurnQuestionPlanningWait } from "./turn-question-planning-history.js"
-import type { TurnQuestionPlanningReceipt } from "./turn-question-planning-contract.js"
+import { TURN_QUESTION_PLANNING_SCHEMA_VERSION, type TurnQuestionPlanningReceipt } from "./turn-question-planning-contract.js"
 import { issueNativeQuestionControlReceipt } from "./native-question-attestation.js"
 
-vi.mock("./turn-question-planning-store.js", () => ({ prepareTurnQuestionPlanningObservation: vi.fn(), appendTurnQuestionPlanningObservation: vi.fn() }))
+vi.mock("./turn-question-planning-store.js", () => ({
+  prepareTurnQuestionPlanningObservation: vi.fn(), appendTurnQuestionPlanningObservation: vi.fn(),
+}))
+vi.mock("./turn-question-store-steering-refresh.js", () => ({ retirePreparedQuestionForSteering: vi.fn() }))
 vi.mock("./turn-question-planning-history.js", () => ({ readTurnQuestionPlanningWait: vi.fn() }))
 
 const now = new Date("2026-10-06T10:00:00.000Z")
@@ -100,6 +107,7 @@ type FixtureOptions = {
   readonly itemStatus?: string | null
   readonly itemContent?: Record<string, unknown>
   readonly callInput?: unknown
+  readonly objectiveInput?: unknown
   readonly callStatus?: string
   readonly callRowStatus?: string
   readonly callContentStatus?: string | null
@@ -118,6 +126,7 @@ type FixtureOptions = {
 function fixture(options: FixtureOptions = {}): Fixture {
   vi.mocked(prepareTurnQuestionPlanningObservation).mockReset().mockResolvedValue(null)
   vi.mocked(appendTurnQuestionPlanningObservation).mockReset().mockResolvedValue(undefined)
+  vi.mocked(retirePreparedQuestionForSteering).mockReset().mockResolvedValue(undefined)
   vi.mocked(readTurnQuestionPlanningWait).mockReset().mockResolvedValue(null)
   const calls: Array<{ sql: string; values?: readonly unknown[] }> = []
   let sequence = 0
@@ -138,6 +147,9 @@ function fixture(options: FixtureOptions = {}): Fixture {
       if (sql.includes(SESSION_WORK_ADMISSION)) return options.pauseAdmission ? { rows: [], rowCount: 0 } : { rows: [{ id: owner.sessionId }], rowCount: 1 }
       if (sql.includes('SELECT session."id" FROM "agent_sessions" AS session')) return { rows: [{ id: owner.sessionId }], rowCount: 1 }
       if (sql.includes('SELECT turn."id"')) return { rows: [{ id: owner.turnId, status: options.turnStatus ?? "in_progress", revision: 7 }], rowCount: 1 }
+      if (sql.includes('SELECT turn."input", root."goal"')) return { rows: options.objectiveInput ? [{
+        input: options.objectiveInput, goal: "Discover roles", successCriteria: [], attemptCount: 1, inputThroughSequence: "2",
+      }] : [] }
       if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ allowedActions: [], leaseOwner: owner.ownerId, attemptCount: 1 }], rowCount: 1 }
       if (sql.includes('FROM "agent_items" AS callItem')) return { rows: [{
         stepId, ordinal: 1, stepStatus, stepErrorCode, finishReason: stepFinishReason, inputTokens: stepInputTokens, outputTokens: stepOutputTokens,
@@ -172,6 +184,7 @@ function fixture(options: FixtureOptions = {}): Fixture {
       if (sql.includes('UPDATE "agent_turns" SET "status"')) return { rows: [{ revision: 8 }], rowCount: 1 }
       if (sql.includes('SELECT COUNT(*) AS "count"')) return { rows: [{ count: 1 }], rowCount: 1 }
       if (sql.includes('UPDATE "agent_sessions" SET "eventSequence"')) return { rows: [{ eventSequence: ++sequence }], rowCount: 1 }
+      if (sql.includes('UPDATE "agent_sessions" AS session')) return { rows: [{ eventSequence: ++sequence }], rowCount: 1 }
       if (sql.includes('INSERT INTO "agent_items"')) return { rows: [], rowCount: 1 }
       if (sql.includes('UPDATE "agent_items"')) return { rows: [], rowCount: 1 }
       if (sql.includes('FROM "agent_events"') && sql.includes('"idempotencyKey" = ANY')) {
@@ -198,6 +211,46 @@ function fixture(options: FixtureOptions = {}): Fixture {
 }
 
 describe("PostgreSQL native question store", () => {
+  it.each([false, true])("stores only the public Question projection and keeps its provenance in the wait transaction (rollback %s)", async rollback => {
+    const args = { purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE }, waitId = questionId(owner, stepId, toolCallId)
+    const attestation = issueNativeQuestionControlReceipt({
+      identity: { ...owner, stepId }, toolCallId, toolName: "agent.ask_user", toolVersion: "1",
+      actorRole: "orchestrator", capabilities: ["canManageChildren"], requestInput: args, effectiveInput: args,
+      toolOutput: parseTurnQuestionArguments(args),
+    })!.attestation
+    const f = fixture({ callInput: args,
+      resultOutput: { question: "[REDACTED]", choices: [] }, resultContentPatch: { nativeQuestionAttestation: attestation },
+      objectiveInput: { goal: "Discover roles", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+        verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v2",
+          requirements: [{ id: "where", check: { kind: "candidate_location_in", locations: ["Dublin", "Berlin"] } }] } },
+      ...(rollback ? { failure: { includes: 'UPDATE "agent_turns" SET "status"', error: new Error("test wait transition failure") } } : {}),
+    })
+    vi.mocked(prepareTurnQuestionPlanningObservation).mockResolvedValue({
+      schemaVersion: TURN_QUESTION_PLANNING_SCHEMA_VERSION, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId,
+      stepId, toolCallId, waitId, questionItemId: questionItemId(waitId), observedPlanRevision: 3, graphRevisionAtAsk: 3,
+      pendingSteers: [], inputCheckpoint: { throughSequence: "2", consumedInputIds: [] },
+    })
+    const pending = f.store.waitForQuestion({ owner, stepId, toolCallId, now })
+    if (rollback) await expect(pending).rejects.toThrow("test wait transition failure")
+    else await expect(pending).resolves.toEqual({ status: "waiting_for_user", disposition: "created",
+      waitId, itemId: questionItemId(waitId), turnId: owner.turnId, toolCallId, nextTurnRevision: 8 })
+    const privateIndex = f.calls.findIndex(({ sql, values }) => sql.includes('INSERT INTO "agent_events"') && values?.[6] === "agent.plan.objective_location_question")
+    const questionIndex = f.calls.findIndex(({ sql }) => sql.includes('INSERT INTO "agent_items"'))
+    expect(privateIndex).toBeGreaterThan(f.calls.findIndex(({ sql }) => sql === "BEGIN"))
+    expect(questionIndex).toBeGreaterThan(privateIndex)
+    expect(JSON.parse(String(f.calls[privateIndex]!.values?.[10]))).toMatchObject({
+      userId: owner.userId, rootTaskId: owner.rootTaskId, rootAttemptCount: 1, callItemId: "call-item-1", resultItemId: "result-item-1",
+      waitId, graphRevisionAtAsk: 3, locations: ["berlin", "dublin"],
+    })
+    expect(JSON.parse(String(f.calls[questionIndex]!.values?.[5]))).toEqual({ waitKind: "question", questionId: waitId,
+      toolCallId, stage: "user_input", question: OBJECTIVE_ANALYST_LOCATION_QUESTION,
+      options: [{ label: "berlin", value: expect.any(String) }, { label: "dublin", value: expect.any(String) }], answer: null, answerAvailable: false })
+    expect(f.calls.at(-1)?.sql).toBe(rollback ? "ROLLBACK" : "COMMIT")
+    const outboxes = f.calls.filter(({ sql }) => sql.includes('INSERT INTO "agent_outbox"'))
+    expect(outboxes).toHaveLength(rollback ? 0 : 2)
+    expect(JSON.stringify(outboxes)).not.toMatch(/objective_location_question|objectiveScopeDigest|rootAttemptCount|resultItemId/)
+  })
+
   it("atomically writes the question, absolute Step usage, wait state, events, and outboxes", async () => {
     const f = fixture()
     const receipt = await f.store.waitForQuestion({ owner, stepId, toolCallId, now })
@@ -279,6 +332,17 @@ describe("PostgreSQL native question store", () => {
     expect(vi.mocked(prepareTurnQuestionPlanningObservation).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(appendTurnQuestionPlanningObservation).mock.invocationCallOrder[0]!)
     expect(observation).toBeGreaterThan(Math.max(questionInsert, turnWait, itemStarted))
     expect(appendTurnQuestionPlanningObservation).toHaveBeenCalledWith(f.client, prepared, owner.userId)
+  })
+
+  it("retires a stale prepared question atomically and returns a refresh receipt", async () => {
+    const f = fixture()
+    vi.mocked(prepareTurnQuestionPlanningObservation).mockRejectedValue(new TurnQuestionSteeringRefreshRequiredError())
+    await expect(f.store.waitForQuestion({ owner, stepId, toolCallId, now })).rejects.toBeInstanceOf(TurnQuestionSteeringRefreshCommittedError)
+    expect(retirePreparedQuestionForSteering).toHaveBeenCalledWith(f.client, expect.objectContaining({ owner, stepId, toolCallId,
+      callItemId: "call-item-1", resultItemId: "result-item-1", usage: { inputTokens: 12, outputTokens: 4, estimatedCostUsd: 0.001 }, now }))
+    expect(f.calls.some(call => call.sql.includes("'question'") || call.sql.includes('UPDATE "agent_turns" SET "status"'))).toBe(false)
+    expect(f.calls.findIndex(call => call.sql === "COMMIT")).toBeGreaterThan(-1)
+    expect(f.calls.some(call => call.sql === "ROLLBACK")).toBe(false)
   })
 
   it("rolls the complete question wait back when appending its planning observation fails", async () => {

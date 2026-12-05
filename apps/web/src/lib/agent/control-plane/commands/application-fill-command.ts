@@ -1,5 +1,6 @@
 import { Prisma, type PrismaClient } from "@prisma/client"
 
+import { requirePersistedRootBudgetSnapshot } from "../root-output-token-budget"
 import { interruptActiveTurn } from "./execution-cancellation"
 import { AgentCommandError, invalidCommand, isUniqueViolation } from "./errors"
 import { assertApplicationFillPreflight, assertApplicationFillRetryReady, lockApplicationFillTask } from "./application-fill-preflight"
@@ -126,7 +127,17 @@ async function createFillTurn(
   applicationTaskId: string,
   resumeSession = false,
 ): Promise<CommandResult> {
-  const turn = await createRootTurn(tx, identity, CONTENT)
+  // A bound predecessor has already passed the retry or user-answer resume checks.
+  let budgetSnapshot: Prisma.InputJsonValue | undefined
+  if (task.fillTurnId) {
+    const predecessor = await tx.agentTurn.findFirst({
+      where: { id: task.fillTurnId, sessionId: identity.sessionId, userId: identity.userId },
+      select: { budgetSnapshot: true },
+    })
+    if (!predecessor) throw new AgentCommandError("retry_target_invalid", "The bound application fill Turn is unavailable", 409)
+    budgetSnapshot = requirePersistedRootBudgetSnapshot(predecessor.budgetSnapshot)
+  }
+  const turn = await createRootTurn(tx, identity, CONTENT, undefined, undefined, undefined, undefined, undefined, { budgetSnapshot })
   const accepted = await acceptInputFacts(tx, identity, CONTENT, turn, "follow_up", "started", true)
   const claim = await tx.applicationTask.updateMany({
     where: { id: applicationTaskId, userId: identity.userId, sessionId: identity.sessionId,
