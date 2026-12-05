@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const sessionControlRecovery = vi.hoisted(() => ({ run: vi.fn() }))
 const activeReviewedFillRecovery = vi.hoisted(() => ({ reclaim: vi.fn() }))
+const activeReviewedFillRedrive = vi.hoisted(() => ({ run: vi.fn() }))
 
 vi.mock("ioredis", () => ({ Redis: vi.fn().mockImplementation(() => ({ disconnect: vi.fn() })) }))
 vi.mock("../session-control/pause-recovery.js", () => ({ reconcilePendingSessionControls: sessionControlRecovery.run }))
@@ -9,8 +10,9 @@ vi.mock("./active-reviewed-fill-dispatch-recovery.js", async (importOriginal) =>
   ...await importOriginal<typeof import("./active-reviewed-fill-dispatch-recovery.js")>(),
   reclaimExpiredActiveReviewedFillTurn: activeReviewedFillRecovery.reclaim,
 }))
+vi.mock("./active-reviewed-fill-published-redrive.js", () => ({ redriveActiveReviewedFillPublishedDispatches: activeReviewedFillRedrive.run }))
 
-import { dispatchPendingTurnOutbox, persistTurnDispatch, reclaimExpiredTurns, repairLegacyTurnDispatchAggregates, recoverTurnQueue, startTurnRecoveryScanner, turnJobId } from "./recovery-scanner.js"
+import { TURN_DISPATCH_MAX_BATCH, dispatchPendingTurnOutbox, persistTurnDispatch, reclaimExpiredTurns, repairLegacyTurnDispatchAggregates, recoverTurnQueue, startTurnRecoveryScanner, turnJobId } from "./recovery-scanner.js"
 import { markTurnDispatchClaimed } from "./turn-queue.js"
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -68,6 +70,7 @@ describe("Turn recovery scanner", () => {
   beforeEach(() => {
     sessionControlRecovery.run.mockReset().mockResolvedValue({ scanned: 0, reconciled: 0, failed: 0 })
     activeReviewedFillRecovery.reclaim.mockReset().mockResolvedValue(null)
+    activeReviewedFillRedrive.run.mockReset().mockResolvedValue(0)
   })
 
   it("includes pause and resume reconciliation in each root recovery pass", async () => {
@@ -167,6 +170,7 @@ describe("Turn recovery scanner", () => {
     await scanner.close()
 
     expect(activeReviewedFillRecovery.reclaim).not.toHaveBeenCalled()
+    expect(activeReviewedFillRedrive.run).not.toHaveBeenCalled()
     expect(fake.calls.some(([query]) => query.includes('"application_task_events"'))).toBe(false)
   })
 
@@ -178,6 +182,7 @@ describe("Turn recovery scanner", () => {
     await scanner.close()
 
     expect(activeReviewedFillRecovery.reclaim).toHaveBeenCalledOnce()
+    expect(activeReviewedFillRedrive.run).toHaveBeenCalledWith(fake.pool, expect.anything(), TURN_DISPATCH_MAX_BATCH)
     expect(activeReviewedFillRecovery.reclaim).toHaveBeenCalledWith(fake.pool, {
       userId: "user_1", sessionId: "session_1", turnId: "turn_1",
     }, expect.any(Date))

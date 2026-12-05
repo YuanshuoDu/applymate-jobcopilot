@@ -5,6 +5,7 @@ import type { LeasePool } from "./lease.js"
 import { TURN_DISPATCH_MAX_BATCH, type TurnDispatchQueue } from "./recovery-scanner-common.js"
 import { ensureQueuedTurnDispatches } from "./recovery-scanner-queue-repair.js"
 import { dispatchPendingTurnOutbox } from "./recovery-scanner-delivery.js"
+import { redriveActiveReviewedFillPublishedDispatches } from "./active-reviewed-fill-published-redrive.js"
 import { reconcilePendingSessionControls } from "../session-control/pause-recovery.js"
 import {
   persistTurnDispatch,
@@ -52,7 +53,8 @@ export async function recoverTurnQueue(
   }
   const repaired = legacyRepaired + await ensureQueuedTurnDispatches(pool, queue, ownerId, TURN_DISPATCH_MAX_BATCH, activeRecovery)
   const dispatched = await dispatchPendingTurnOutbox(pool, queue, TURN_DISPATCH_MAX_BATCH, activeRecovery)
-  return { reclaimed: reclaimed.length, repaired, dispatched }
+  const redriven = activeRecovery ? await redriveActiveReviewedFillPublishedDispatches(pool, queue, TURN_DISPATCH_MAX_BATCH) : 0
+  return { reclaimed: reclaimed.length, repaired, dispatched: dispatched + redriven }
 }
 
 export function startTurnRecoveryScanner(
