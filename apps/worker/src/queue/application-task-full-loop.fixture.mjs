@@ -7,7 +7,7 @@ import { HOST, fixtureModel, required, safeBlockedTarget } from "./application-t
 import { REVIEWED_SOURCE_GOAL, reviewedChildModel, reviewedPlanModel } from "./application-task-full-loop.reviewed-source.fixture.mjs"
 import { REVIEWED_FILL_BRIDGE_PATH, createReviewedSiteState, forwardReviewedFillBridge, installReviewedSubmitStopBarrier, listen } from "./application-task-full-loop.reviewed-handoff.fixture.mjs"
 import { applicationFillStageTrace, traceApplicationFillExecutor } from "./application-task-full-loop.trace-support.mjs"
-const [, , mode] = process.argv
+const [, , mode] = process.argv, privateControlMode = mode === "reviewed-completed-fill-worker"
 const SOCKET = process.env.APPLICATION_TASK_FULL_LOOP_SOCKET_PATH
 const stageObserver = process.env.APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST === "true" ? applicationFillStageTrace() : undefined
 const tls = async () => {
@@ -172,7 +172,7 @@ async function startWorker({ reviewedSource = false } = {}) {
   })
   let bootstrap
   await withCloakContext(userId, async page => {
-    const response = await page.goto("https://boards.greenhouse.io/example/jobs/1")
+    const response = await page.goto(privateControlMode ? "https://boards.greenhouse.io/example-reviewed-submit/jobs/1" : "https://boards.greenhouse.io/example/jobs/1")
     if (response?.status() !== 200) throw new Error("application_task_full_loop_browser_warmup_http_status_unexpected")
     if (await page.title() !== "Fixture Application") throw new Error("application_task_full_loop_browser_warmup_title_unexpected")
   })
@@ -207,33 +207,23 @@ async function startWorker({ reviewedSource = false } = {}) {
     }),
   })
   const reviewedWakeups = reviewedSource ? (await import("../runtime/wakeup/consumer.ts")).startAgentWakeupConsumer(pool) : undefined
-  const publisher = outbox.startApplicationSubmitOutboxPublisher(pool, queue.applyQueue, { pollMs: 250 })
-  queue.applyWorker.on("active", job => say(`APPLY_JOB_ACTIVE ${job?.id ?? "unknown"} attemptsMade=${job?.attemptsMade ?? -1} attemptsStarted=${job?.attemptsStarted ?? -1} stalledCounter=${job?.stalledCounter ?? -1}`))
-  queue.applyWorker.on("stalled", (jobId, previousState) => say(`APPLY_JOB_STALLED ${jobId} previousState=${previousState}`))
-  queue.applyWorker.on("failed", (job, error) => say(`APPLY_JOB_FAILED ${job?.id ?? "unknown"} ${error.message}`))
+  const publisher = privateControlMode ? await (await import("./application-task-full-loop.completed-fill-control.fixture.mjs")).createCompletedFillControl({ pool, ordinaryWorker: queue.applyWorker, say }) : outbox.startApplicationSubmitOutboxPublisher(pool, queue.applyQueue, { pollMs: 250 })
+  if (!privateControlMode) { queue.applyWorker.on("active", job => say(`APPLY_JOB_ACTIVE ${job?.id ?? "unknown"} attemptsMade=${job?.attemptsMade ?? -1} attemptsStarted=${job?.attemptsStarted ?? -1} stalledCounter=${job?.stalledCounter ?? -1}`)); queue.applyWorker.on("stalled", (jobId, previousState) => say(`APPLY_JOB_STALLED ${jobId} previousState=${previousState}`)); queue.applyWorker.on("failed", (job, error) => say(`APPLY_JOB_FAILED ${job?.id ?? "unknown"} ${error.message}`)) }
   const turns = bootstrap?.turns.worker
-  turns?.on("active", job => say(`TURN_JOB_ACTIVE ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"}`))
-  turns?.on("completed", (job, result) => say(`TURN_JOB_COMPLETED ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"} status=${result?.status ?? "unknown"}`))
-  turns?.on("failed", (job, error) => say(`TURN_JOB_FAILED ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"} ${error.message}`))
-  turns?.on("error", error => say(`TURN_WORKER_ERROR ${error.message}`)); turns?.on("stalled", jobId => say(`TURN_JOB_STALLED ${jobId}`))
+  if (!privateControlMode) { turns?.on("active", job => say(`TURN_JOB_ACTIVE ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"}`)); turns?.on("completed", (job, result) => say(`TURN_JOB_COMPLETED ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"} status=${result?.status ?? "unknown"}`)); turns?.on("failed", (job, error) => say(`TURN_JOB_FAILED ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"} ${error.message}`)); turns?.on("error", error => say(`TURN_WORKER_ERROR ${error.message}`)); turns?.on("stalled", jobId => say(`TURN_JOB_STALLED ${jobId}`)) }
   const subagents = bootstrap?.subagents?.queue.worker
-  subagents?.on("active", job => say(`SUBAGENT_JOB_ACTIVE ${job?.id ?? "unknown"} taskId=${job?.data?.taskId ?? "unknown"}`))
-  subagents?.on("completed", (job, result) => say(`SUBAGENT_JOB_COMPLETED ${job?.id ?? "unknown"} taskId=${job?.data?.taskId ?? "unknown"} status=${result?.status ?? "unknown"}`))
-  subagents?.on("failed", (job, error) => say(`SUBAGENT_JOB_FAILED ${job?.id ?? "unknown"} taskId=${job?.data?.taskId ?? "unknown"} ${error.message}`))
-  subagents?.on("error", error => say(`SUBAGENT_WORKER_ERROR ${error.message}`)); subagents?.on("stalled", jobId => say(`SUBAGENT_JOB_STALLED ${jobId}`))
+  if (!privateControlMode) { subagents?.on("active", job => say(`SUBAGENT_JOB_ACTIVE ${job?.id ?? "unknown"} taskId=${job?.data?.taskId ?? "unknown"}`)); subagents?.on("completed", (job, result) => say(`SUBAGENT_JOB_COMPLETED ${job?.id ?? "unknown"} taskId=${job?.data?.taskId ?? "unknown"} status=${result?.status ?? "unknown"}`)); subagents?.on("failed", (job, error) => say(`SUBAGENT_JOB_FAILED ${job?.id ?? "unknown"} taskId=${job?.data?.taskId ?? "unknown"} ${error.message}`)); subagents?.on("error", error => say(`SUBAGENT_WORKER_ERROR ${error.message}`)); subagents?.on("stalled", jobId => say(`SUBAGENT_JOB_STALLED ${jobId}`)) }
   if (!turns || !subagents) throw new Error("canonical_turn_or_subagent_consumer_missing")
-  void queue.applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")); say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
+  if (!privateControlMode) void queue.applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")); say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
   say("WORKER_READY")
   process.stdin.setEncoding("utf8"); let buffer = ""
   await new Promise(resolve => process.stdin.on("data", chunk => {
     buffer += chunk; const lines = buffer.split("\n")
     buffer = lines.pop() ?? ""
-    if (lines.some(line => line.trim() === "shutdown")) {
-      say("WORKER_SHUTDOWN_ENTER stdinSignal")
-      stopBarrier?.close()
-      process.stdin.destroy()
-      say("WORKER_SHUTDOWN_COMPLETE stdinSignal")
-      resolve()
+    if (privateControlMode && buffer.length > 4_096) { buffer = ""; void publisher.accept("x".repeat(4_097)) }
+    for (const line of lines.map(value => value.trim())) {
+      if (line === "shutdown") { say("WORKER_SHUTDOWN_ENTER stdinSignal"); stopBarrier?.close(); process.stdin.destroy(); say("WORKER_SHUTDOWN_COMPLETE stdinSignal"); resolve(); return }
+      if (privateControlMode) void publisher.accept(line)
     }
   }))
   for (const [stage, close] of [
@@ -246,5 +236,5 @@ async function startWorker({ reviewedSource = false } = {}) {
 }
 if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()
-else if (mode === "reviewed-worker" || mode === "reviewed-stop-worker") await startWorker({ reviewedSource: true })
+else if (mode === "reviewed-worker" || mode === "reviewed-stop-worker" || privateControlMode) await startWorker({ reviewedSource: true })
 else throw new Error("fixture_mode_must_be_site_or_worker")

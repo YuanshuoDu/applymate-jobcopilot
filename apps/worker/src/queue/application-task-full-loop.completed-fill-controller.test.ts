@@ -24,7 +24,7 @@ import { createCompletedFillController } from "./application-task-full-loop.comp
 const identity = Object.freeze({ applicationTaskId: "task-1", constraintHash: "a".repeat(64), fillTurnId: "fill-1", jobId: "job-1",
   receiptId: "approval-1", sessionId: "session-1", userId: "full-loop-user-1", workerTaskId: "worker-task-1" })
 const target = Object.freeze({ ...identity, dispatchTopic: "application.completed-fill.dispatch.v1",
-  submitPayload: Object.freeze({ applyUrl: "https://boards.greenhouse.io/example/jobs/1" }) })
+  submitPayload: Object.freeze({ applyUrl: "https://boards.greenhouse.io/example-reviewed-submit/jobs/1" }) })
 const scope = Object.freeze({ ...identity, approvalId: identity.receiptId, turnId: identity.fillTurnId, executionId: "execution-1" })
 const binding = Object.freeze({ completedFillBinding: true }), handoff = Object.freeze({ completedFillHandoff: true })
 
@@ -34,15 +34,23 @@ function deferred() {
   return { promise, resolve }
 }
 
-function fakeTransport() {
-  const request = Object.freeze({ exactSyntheticRequest: true }), attemptToken = "one-use-token"
-  return Object.freeze({ request, attemptToken, continue: vi.fn(async () => Object.freeze({ status: "started", attemptToken })),
-    close: vi.fn(async () => "closed" as const) })
+function fakeTransport(token = "one-use-token") {
+  const handle = { request: undefined as unknown, attemptToken: token,
+    continue: vi.fn(async () => Object.freeze({ status: "started", attemptToken: token })),
+    close: vi.fn(async () => "closed" as const) }
+  const adapter = Object.freeze({
+    prepareHeld: vi.fn(async (request: unknown, attemptToken: string) => {
+      handle.request = request; handle.attemptToken = attemptToken
+      return handle
+    }),
+    observeReceipt: vi.fn(async () => Object.freeze({ status: "received", attemptToken: token })),
+  })
+  return { adapter, handle }
 }
 
 function setup(order: "stop-first" | "grant-first") {
   const queue = Object.freeze({ privateQueue: true }), ordinaryWorker = Object.freeze({ stoppedOrdinaryWorker: true })
-  const pool = Object.freeze({ connect: vi.fn() }), input = { identity, order, ordinaryWorker, pool, queue, prepareInertTransport: vi.fn(async () => fakeTransport()) }
+  const pool = Object.freeze({ connect: vi.fn() }), input = { identity, order, ordinaryWorker, pool, queue, prepareInertTransport: vi.fn(async () => fakeTransport().adapter) }
   const runGate = deferred()
   const worker = { run: mocks.run, close: mocks.close, on: vi.fn((event: string, handler: (...args: unknown[]) => void) => {
     mocks.listeners.set(event, handler); return worker
@@ -60,7 +68,8 @@ function setup(order: "stop-first" | "grant-first") {
       const callbacks = mocks.readyInput as { afterArmed: (signal: AbortSignal) => Promise<void>; prepareInertTransport: (...args: unknown[]) => Promise<unknown> }
       await callbacks.afterArmed(new AbortController().signal)
       if (order === "grant-first") {
-        const handle = await callbacks.prepareInertTransport({}, {}, "one-use-token", Object.freeze({ firstName: "Ada", resumeTempPath: "resume.pdf" })) as ReturnType<typeof fakeTransport>
+        const adapter = await callbacks.prepareInertTransport({}, {}, "one-use-token", Object.freeze({ firstName: "Ada", resumeTempPath: "resume.pdf" })) as ReturnType<typeof fakeTransport>["adapter"]
+        const handle = await adapter.prepareHeld(Object.freeze({ exactSyntheticRequest: true }), "one-use-token")
         await handle.continue(new AbortController().signal)
       }
     }
@@ -134,29 +143,34 @@ describe("completed Fill isolated controller", () => {
 
   it("joins transport preparation and closes a handle returned after shutdown", async () => {
     const f = setup("grant-first")
-    let returnTransport!: (value: ReturnType<typeof fakeTransport>) => void
-    f.input.prepareInertTransport.mockImplementation(() => new Promise(resolve => { returnTransport = resolve }))
+    const source = fakeTransport()
+    let returnTransport!: (value: ReturnType<typeof fakeTransport>["handle"]) => void
+    source.adapter.prepareHeld.mockImplementation(() => new Promise(resolve => { returnTransport = resolve }))
+    f.input.prepareInertTransport.mockResolvedValue(source.adapter)
     const controller = await createCompletedFillController(f.input)
     controller.start()
     const ready = mocks.workerInput?.onReady as (...args: unknown[]) => Promise<void>
     const running = ready(scope, binding, handoff)
-    await vi.waitFor(() => expect(f.input.prepareInertTransport).toHaveBeenCalledOnce())
+    await vi.waitFor(() => expect(source.adapter.prepareHeld).toHaveBeenCalledOnce())
 
     let shutdownFinished = false
     const shutdown = controller.shutdown().then(result => { shutdownFinished = true; return result })
     await vi.waitFor(() => expect(mocks.close).toHaveBeenCalledOnce())
     expect(shutdownFinished).toBe(false)
     const late = fakeTransport()
-    returnTransport(late)
+    const request = source.adapter.prepareHeld.mock.calls[0]![0]
+    late.handle.request = request
+    late.handle.attemptToken = "one-use-token"
+    returnTransport(late.handle)
     await expect(running).rejects.toThrow()
     await expect(shutdown).resolves.toBe("closed")
-    expect(late.close).toHaveBeenCalledOnce()
-    expect(late.continue).not.toHaveBeenCalled()
+    expect(late.handle.close).toHaveBeenCalledOnce()
+    expect(late.handle.continue).not.toHaveBeenCalled()
   })
 
   it("does not close the same owned transport twice after a duplicate preparation", async () => {
     const f = setup("grant-first"), source = fakeTransport()
-    f.input.prepareInertTransport.mockResolvedValue(source)
+    f.input.prepareInertTransport.mockResolvedValue(source.adapter)
     const controller = await createCompletedFillController(f.input)
     controller.start()
     const ready = mocks.workerInput?.onReady as (...args: unknown[]) => Promise<void>
@@ -164,10 +178,10 @@ describe("completed Fill isolated controller", () => {
     await controller.waitForPhase("ack_before_release")
     const prepare = mocks.readyInput?.prepareInertTransport as (...args: unknown[]) => Promise<unknown>
     await expect(prepare({}, {}, "duplicate-token", Object.freeze({ firstName: "Ada", resumeTempPath: "resume.pdf" })))
-      .rejects.toThrow("completed_fill_barrier_transport_unavailable")
+      .rejects.toThrow("completed_fill_controller_unavailable")
     await expect(controller.shutdown()).resolves.toBe("closed")
     await expect(running).rejects.toThrow()
-    expect(source.close).toHaveBeenCalledOnce()
+    expect(source.handle.close).toHaveBeenCalledOnce()
   })
 
   it("rejects malformed controller inputs before reading or constructing a Worker", async () => {
@@ -182,7 +196,7 @@ describe("completed Fill guarded component composition", () => {
   it.each([["stop-first", "armed_before_grant"], ["grant-first", "ack_before_release"]] as const)(
     "binds the persisted target through the actual guarded Worker and execution for %s",
     async (order, phase) => {
-      const url = "https://boards.greenhouse.io/example/jobs/1"
+      const url = "https://boards.greenhouse.io/example-reviewed-submit/jobs/1"
       const identity = { applicationTaskId: "compose-task", constraintHash: "b".repeat(64), fillTurnId: "compose-fill",
         jobId: "compose-job", receiptId: "compose-approval", sessionId: "compose-session", userId: "full-loop-user-compose", workerTaskId: "" }
       const digest = createHash("sha256").update(JSON.stringify([identity.applicationTaskId, identity.fillTurnId, identity.receiptId])).digest("hex")
@@ -208,9 +222,7 @@ describe("completed Fill guarded component composition", () => {
       let queuePaused = true
       let wakeWorker: (() => void) | undefined
       const listeners = new Map<string, (...args: unknown[]) => void>()
-      const transport = Object.freeze({ request: Object.freeze({ synthetic: true }), attemptToken: "composed-token",
-        continue: vi.fn(async () => Object.freeze({ status: "started", attemptToken: "composed-token" })),
-        close: vi.fn(async () => "closed" as const) })
+      const transport = fakeTransport("composed-token")
       const job = { id: identity.workerTaskId, data: submitPayload, token: "composed-lock-token", attemptsStarted: 1, attemptsMade: 0,
         opts: { attempts: 3, backoff: 100 }, getState: vi.fn(async () => queuePaused ? "paused" as const : "waiting" as const),
         extendLock: vi.fn(async () => 1) }
@@ -298,12 +310,13 @@ describe("completed Fill guarded component composition", () => {
       })
       vi.doMock("./apply-browser-session.js", () => ({ runCompletedFillBrowserSession: async (_context: unknown, options: {
         afterArmed?: (signal: AbortSignal) => Promise<void>; prepareTransport: (...args: unknown[]) => Promise<{
-          continue(signal: AbortSignal): Promise<unknown> }>; scope: unknown; completedFillBinding: unknown
+          prepareHeld(request: unknown, token: string): Promise<{ continue(signal: AbortSignal): Promise<unknown> }> }>; scope: unknown; completedFillBinding: unknown
       }) => {
         const signal = new AbortController().signal
         await options.afterArmed?.(signal)
         if (order === "grant-first") {
-          const held = await options.prepareTransport({}, {}, "composed-token")
+          const adapter = await options.prepareTransport({}, {}, "composed-token")
+          const held = await adapter.prepareHeld(Object.freeze({ synthetic: true }), "composed-token")
           await held.continue(signal)
         }
         const result = Object.freeze({ state: "uncertain" })
@@ -336,7 +349,7 @@ describe("completed Fill guarded component composition", () => {
         const { createCompletedFillDispatchQueue } = await import("./apply-queue.js")
         const privateQueue = createCompletedFillDispatchQueue()
         const controller = await compose({ identity: Object.freeze(identity), order, ordinaryWorker: idleWorker, pool,
-          prepareInertTransport: async () => transport, queue: privateQueue })
+          prepareInertTransport: async () => transport.adapter, queue: privateQueue })
         expect(databaseQueries.filter(sql => sql === "COMMIT")).toHaveLength(1)
         expect(privateWorker).toBeDefined()
         expect(privateWorkerOptions).toMatchObject({ connection: redisConnection, autorun: false, concurrency: 1 })
@@ -350,13 +363,13 @@ describe("completed Fill guarded component composition", () => {
         await privateQueue.resume()
         await expect(phaseWait).resolves.toBe(phase)
         expect(privateQueue.resume).toHaveBeenCalledOnce()
-        expect(transport.continue).toHaveBeenCalledTimes(order === "grant-first" ? 1 : 0)
+        expect(transport.handle.continue).toHaveBeenCalledTimes(order === "grant-first" ? 1 : 0)
         expect(controller.release(phase)).toBe(true)
         await expect(controller.waitForSettlement()).resolves.toBe("completed")
         expect(databaseQueries.filter(sql => sql === "COMMIT")).toHaveLength(2)
         expect(pool.connect).toHaveBeenCalled()
         await expect(controller.shutdown()).resolves.toBe("closed")
-        expect(transport.close).toHaveBeenCalledTimes(order === "grant-first" ? 1 : 0)
+        expect(transport.handle.close).toHaveBeenCalledTimes(order === "grant-first" ? 1 : 0)
       } finally { vi.unstubAllEnvs(); vi.resetModules() }
     },
   )

@@ -9,14 +9,37 @@ const INPUT_KEYS = "identity,order,ordinaryWorker,pool,prepareInertTransport,que
 
 function unavailable() { return new Error("completed_fill_controller_unavailable") }
 
-async function closeUnownedTransport(value) {
+async function closeUnownedTransport(value, expectedRequest, expectedToken) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
   try {
     const keys = Reflect.ownKeys(value), read = key => Object.getOwnPropertyDescriptor(value, key)?.value
     const request = read("request"), token = read("attemptToken"), proceed = read("continue"), close = read("close")
     if (keys.length !== 4 || !["request", "attemptToken", "continue", "close"].every(key => keys.includes(key))
-      || !request || typeof token !== "string" || !token || typeof proceed !== "function" || typeof close !== "function") return false
+      || request !== expectedRequest || token !== expectedToken || typeof proceed !== "function" || typeof close !== "function") return false
     return await close.call(value) === "closed"
+  } catch { return false }
+}
+
+function exactAdapter(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  try {
+    const prototype = Object.getPrototypeOf(value), keys = Reflect.ownKeys(value), read = key => Object.getOwnPropertyDescriptor(value, key)
+    if ((prototype !== Object.prototype && prototype !== null) || !Object.isFrozen(value)) return null
+    if (keys.length !== 2 || !keys.includes("prepareHeld") || !keys.includes("observeReceipt")) return null
+    const prepareHeld = read("prepareHeld"), observeReceipt = read("observeReceipt")
+    if (!prepareHeld?.enumerable || !("value" in prepareHeld) || typeof prepareHeld.value !== "function"
+      || !observeReceipt?.enumerable || !("value" in observeReceipt) || typeof observeReceipt.value !== "function") return null
+    return Object.freeze({ prepareHeld: prepareHeld.value, observeReceipt: observeReceipt.value })
+  } catch { return null }
+}
+
+function exactHandle(value, request, attemptToken) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  try {
+    const keys = Reflect.ownKeys(value), read = key => Object.getOwnPropertyDescriptor(value, key)?.value
+    return keys.length === 4 && ["request", "attemptToken", "continue", "close"].every(key => keys.includes(key))
+      && read("request") === request && read("attemptToken") === attemptToken
+      && typeof read("continue") === "function" && typeof read("close") === "function"
   } catch { return false }
 }
 
@@ -57,7 +80,7 @@ export async function createCompletedFillController(inputValue) {
   let started = false, closed = false, phaseWaited = false, phaseReleased = false, executionStarted = false
   let executionOutcome = "unavailable", executionPromise, shutdownPromise, runPromise = Promise.resolve()
   let settleRequested = false, lateTransportCloseUnconfirmed = false
-  let ownedTransport
+  let ownedTransport, adapterUsed = false
   const pendingTransports = new Set()
   let completeSettlement
   const settlement = new Promise(resolve => { completeSettlement = resolve })
@@ -66,26 +89,41 @@ export async function createCompletedFillController(inputValue) {
     return barriers.afterArmed(signal)
   }
   const prepareInertTransport = async (page, intent, token, resumeContext) => {
-    if (!started || closed || !Object.isFrozen(resumeContext)
+    if (!started || closed || adapterUsed || !Object.isFrozen(resumeContext)
       || Object.keys(resumeContext).sort().join(",") !== "firstName,resumeTempPath"
       || typeof resumeContext.firstName !== "string" || !resumeContext.firstName.trim()
       || typeof resumeContext.resumeTempPath !== "string" || !resumeContext.resumeTempPath.trim()) throw unavailable()
-    const pending = Promise.resolve().then(() => input.prepareInertTransport(page, intent, token, resumeContext)).then(async handle => {
-      if (!handle) return null
-      if (closed) {
-        if (handle === ownedTransport) return null
-        if (!await closeUnownedTransport(handle)) lateTransportCloseUnconfirmed = true
-        return null
-      }
-      try {
-        const decorated = barriers.decorateTransport(handle)
-        ownedTransport = handle
-        return decorated
-      }
-      catch (error) {
-        if (handle !== ownedTransport && !await closeUnownedTransport(handle)) lateTransportCloseUnconfirmed = true
-        throw error
-      }
+    adapterUsed = true
+    const pending = Promise.resolve().then(() => input.prepareInertTransport(page, intent, token, resumeContext)).then(adapterValue => {
+      const adapter = exactAdapter(adapterValue)
+      if (!adapter || closed) return null
+      return Object.freeze({
+        async prepareHeld(request, attemptToken, route) {
+          if (closed || ownedTransport || typeof attemptToken !== "string" || !attemptToken) return null
+          const preparing = Promise.resolve().then(() => adapter.prepareHeld.call(adapterValue, request, attemptToken, route))
+          pendingTransports.add(preparing)
+          try {
+            const handle = await preparing
+            if (!handle) return null
+            if (closed) {
+              if (!await closeUnownedTransport(handle, request, attemptToken)) lateTransportCloseUnconfirmed = true
+              return null
+            }
+            if (!exactHandle(handle, request, attemptToken)) return null
+            ownedTransport = handle
+            try { return barriers.decorateTransport(handle) }
+            catch {
+              ownedTransport = undefined
+              if (!await closeUnownedTransport(handle, request, attemptToken)) lateTransportCloseUnconfirmed = true
+              throw unavailable()
+            }
+          } finally { pendingTransports.delete(preparing) }
+        },
+        observeReceipt(signal) {
+          if (closed || !ownedTransport) return Promise.resolve(undefined)
+          return adapter.observeReceipt.call(adapterValue, signal)
+        },
+      })
     })
     pendingTransports.add(pending)
     try { return await pending } finally { pendingTransports.delete(pending) }
