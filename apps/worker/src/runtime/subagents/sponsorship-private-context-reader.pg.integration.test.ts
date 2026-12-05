@@ -14,9 +14,13 @@ import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
 import { TurnExecutionEventWriter, executeToolWithItems, type PersistedToolExecutionReceipt } from "../turns/turn-execution-events.js"
 import type { TurnExecutionOptions, TurnExecutionStore } from "../turns/turn-execution-types.js"
 import { checkTaskGraphTerminalVerification } from "../turns/turn-execution-completion-gate.js"
+import { buildCognitiveActionAgenda } from "../turns/cognitive-action-agenda.js"
+import { buildCognitiveAgendaStepReceipt } from "../turns/cognitive-agenda-progress-delta.js"
+import { cognitiveAgendaReceiptIdempotencyKey, COGNITIVE_AGENDA_EVENT_TYPE } from "../turns/cognitive-agenda-receipt.js"
 import { commitTurnTerminal } from "../turns/turn-engine-terminal-commit.js"
 import { toRepositoryJson } from "../turns/turn-engine-types.js"
 import { claimTurnLease, type TurnLease } from "../turns/lease.js"
+import type { StepContext } from "../context/step-context-builder.js"
 import { createCanonicalTurnTerminalGuard } from "../canonical-turn-native-verification-runtime.js"
 import { finalizeTurn, serializeFinalResponse } from "../finalizer.js"
 import { buildGroundedTaskGraphFinalResponse } from "./task-graph-final-response.js"
@@ -444,15 +448,30 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     }
     const startStep = (identity: ExecutionOwnerFence, stepId: string) => engine.startStep({ owner: identity, stepId, ordinal: 0,
       attempt: 1, inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL, now: new Date() })
+    const persistRootAgenda = async (stepId: string) => {
+      const graph = await db.query<{ revision: number }>(`SELECT "revision" FROM "agent_items"
+        WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "type" = 'task_graph'`,
+      [taskGraphItemId(root.id), value.sessionId, value.turnId, root.id])
+      const context: StepContext = { schemaVersion: "agent-harness.v2", sessionId: value.sessionId, turnId: value.turnId, stepId,
+        inputThroughSequence: 0n, consumedInputIds: [], blocks: [], canonicalJson: "{}", taskGraphRevision: Number(graph.rows[0]?.revision ?? 0) }
+      const receipt = buildCognitiveAgendaStepReceipt({ scope: { sessionId: value.sessionId, turnId: value.turnId, taskId: root.id, stepId },
+        rootTaskId: root.id, agenda: buildCognitiveActionAgenda(context), context, inputThroughSequence: 0n, consumedInputIds: [] })
+      const key = cognitiveAgendaReceiptIdempotencyKey(stepId)
+      if (!receipt || !key) throw new Error("Sponsorship final witness could not build the canonical root agenda")
+      const options = toolOptions({ identity: rootIdentity(), store: engine, router: runtimeForRoot().router,
+        actorRole: "orchestrator", capabilities: [] })
+      await new TurnExecutionEventWriter(options).append(COGNITIVE_AGENDA_EVENT_TYPE, stepId, null, receipt, key)
+    }
     const graphPort = createPgTaskGraphCommandPort(db as unknown as PgSubagentPool)
     const appendNative = graphPort.appendNativeCoordination
     if (!appendNative) throw new Error("Fixture TaskGraph native command port is unavailable")
     const graphTaskIds: string[] = []
 
-    const initialGraphStep = await startStep(rootIdentity(), `p3-sponsorship-final-plan-${value.suffix}`)
     for (let index = 0; index < value.jobIds.length; index += 1) {
+      const planStep = await startStep(rootIdentity(), `p3-sponsorship-final-plan-${value.suffix}-${index}`)
+      await persistRootAgenda(planStep.id)
       const scope: TaskGraphNativeCommandInput["scope"] = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
-        rootTaskId: root.id, parentTaskId: root.id, stepId: initialGraphStep.id,
+        rootTaskId: root.id, parentTaskId: root.id, stepId: planStep.id,
         turnLeaseOwner: currentRootLease.ownerId, turnLeaseVersion: currentRootLease.leaseVersion,
         parentLeaseOwner: currentRootLease.ownerId, parentAttemptCount: 1 }
       const request: TaskGraphNativeCommandInput = { scope, request: {
@@ -463,9 +482,9 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       const receipt = await appendNative(request)
       expect(receipt.child).toMatchObject({ role: "scout", taskType: "job_discovery", status: "queued" })
       graphTaskIds.push(receipt.child.taskId)
+      await engine.updateStep({ owner: rootIdentity(), stepId: planStep.id, status: "completed", finishReason: "tool_calls",
+        errorCode: null, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
     }
-    await engine.updateStep({ owner: rootIdentity(), stepId: initialGraphStep.id, status: "completed", finishReason: "stop",
-      errorCode: null, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
 
     const policy = defaultSubagentPolicy()
     const childLeases: SubagentLease[] = []
@@ -682,6 +701,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       expect(oldGraphRevision.rows).toHaveLength(1)
       expect(graphCandidate.graphRevision).toBe(Number(oldGraphRevision.rows[0]?.revision))
       const graphStep = await startStep(rootIdentity(), `p3-sponsorship-final-graph-drift-${value.suffix}`)
+      await persistRootAgenda(graphStep.id)
       const driftScope: TaskGraphNativeCommandInput["scope"] = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
         rootTaskId: root.id, parentTaskId: root.id, stepId: graphStep.id, turnLeaseOwner: currentRootLease.ownerId,
         turnLeaseVersion: currentRootLease.leaseVersion, parentLeaseOwner: currentRootLease.ownerId, parentAttemptCount: 1 }
