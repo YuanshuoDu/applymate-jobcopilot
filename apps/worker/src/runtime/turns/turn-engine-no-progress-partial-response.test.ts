@@ -38,7 +38,7 @@ describe("Scout budget partial-progress final response", () => {
     [{ verifiedScoutCount: 2, budgetStoppedScoutCount: 1 }, "2 Scout tasks passed verification. 1 Scout task stopped"],
   ] as const)("formats Scout task counts and keeps the failed terminal envelope %#", (progress, counts) => {
     const projected = projectNoProgressScoutResponse(progress, fallback)
-    const text = `The search did not finish. ${counts} because the shared output budget available at the time was insufficient. That search scope remains unverified.`
+    const text = `The search did not finish. ${counts} because the shared output budget available at the time was insufficient. That search scope remains unverified. To try only the unverified scope, send a new message describing what remains to be searched. Retry starts a new Turn with the original goal; it does not resume unfinished tasks.`
     expect(projected.final).toEqual({
       schemaVersion: "agent-harness.v2.final",
       goal: "Complete the search",

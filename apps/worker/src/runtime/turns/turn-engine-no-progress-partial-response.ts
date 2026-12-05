@@ -23,6 +23,8 @@ export function projectNoProgressScoutResponse(
     `${verified} passed verification.`,
     `${stopped} stopped because the shared output budget available at the time was insufficient.`,
     "That search scope remains unverified.",
+    "To try only the unverified scope, send a new message describing what remains to be searched.",
+    "Retry starts a new Turn with the original goal; it does not resume unfinished tasks.",
   ].join(" ")
   const { denial } = fallback
   const final = finalizeTurn({
