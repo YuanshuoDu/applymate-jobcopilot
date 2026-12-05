@@ -14,7 +14,7 @@ type FixtureSupport = {
     turnQueueFactory(options: QueueOptions): unknown
     turnRecoveryFactory(pool: object, queue: object, ownerId: string, intervalMs: number): unknown
   }
-  createHeldWorkerTurnQueueFactory(createTurnQueue(options: QueueOptions): unknown): (options: QueueOptions) => unknown
+  createHeldWorkerTurnQueueFactory(createTurnQueue: (options: QueueOptions) => unknown): (options: QueueOptions) => unknown
   holdFinalFillResponse<T extends FixtureModel>(model: T, report(marker: string): void, hold?: () => Promise<void>): T
   rejectModelExecution<T extends FixtureModel>(model: T, report(marker: string): void): T
 }
