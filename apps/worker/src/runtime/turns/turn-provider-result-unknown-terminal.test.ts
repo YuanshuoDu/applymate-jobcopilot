@@ -93,7 +93,7 @@ describe("provider result unknown terminal writer", () => {
     await commitProviderResultUnknownWithClient(fake.client, owner, "step-2", "agenda-2", contextDigest, now, chronologyLock, fake.appendEvents)
     const inputs = fake.appendEvents.mock.calls[0]?.[0] ?? []
     expect(inputs[2]?.payload).toMatchObject({ modelStartedEventId: "model-start-2", modelFailedEventId: "model-failed-2", usage: "unknown" })
-    expect(inputs[1]?.payload).toEqual({ turnId: owner.turnId, taskId: owner.rootTaskId, errorCode: "provider_result_unknown" })
+    expect(inputs[1]?.payload).toEqual({ turnId: owner.turnId, taskId: owner.rootTaskId, errorCode: "provider_result_unknown", finalItemId: null })
   })
 
   it.each(["missing evidence", "stop or owner fence", "existing terminal receipt"])("does not write for %s", async reason => {
