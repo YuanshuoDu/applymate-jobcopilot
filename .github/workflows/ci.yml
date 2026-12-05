@@ -1485,6 +1485,48 @@ jobs:
         env:
           AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
         run: pnpm --filter @jobcopilot/worker exec vitest run src/runtime/turns/recovery-scanner-lock-order-pg.integration.test.ts
+  sponsorship-private-context-postgres:
+    name: Private sponsorship context PostgreSQL integration
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: applymate_agent_brain_ci
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d applymate_agent_brain_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      CI: "true"
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+      AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+      AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+      AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - *prepare-agent-runtime-candidate-role
+      - *apply-agent-runtime-migrations
+      - *generate-agent-runtime-prisma
+      - *build-agent-runtime-worker
+      - name: Verify private sponsorship context wait binding on isolated disposable PostgreSQL
+        run: |
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$DATABASE_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/subagents/sponsorship-private-context-reader.pg.integration.test.ts
   agent-native-v3-restart:
     name: Native v3 Objective history restart on disposable PostgreSQL and Redis
     runs-on: ubuntu-24.04
