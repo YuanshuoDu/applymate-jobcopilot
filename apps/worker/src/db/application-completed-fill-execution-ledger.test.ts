@@ -71,18 +71,25 @@ describe("completed Fill execution ledger transaction primitives", () => {
 
   it("binds Stop to the same exact execution, lease and reservation", async () => {
     const f = client()
-    expect(await markCompletedFillExecutionStoppedWithClient(f.client, identity, "attempt")).toBe(true)
+    expect(await markCompletedFillExecutionStoppedWithClient(f.client, identity, "attempt", "fresh")).toBe(true)
     const [sql, values] = f.query.mock.calls[0] as unknown as [string, unknown[]]
     expect(sql).toContain("public.completed_fill_execution_stop_v1(")
-    expect(values.at(-1)).toBe("attempt")
+    expect(values.slice(-2)).toEqual(["attempt", false])
     expect(values[14]).toBe(identity.queueLeaseHash)
     expect(sql).not.toMatch(/\b(COMMIT|BEGIN|ROLLBACK)\b/i)
   })
 
   it("rejects an invalid Stop reservation without querying", async () => {
     const f = client()
-    expect(await markCompletedFillExecutionStoppedWithClient(f.client, identity, " attempt ")).toBe(false)
+    expect(await markCompletedFillExecutionStoppedWithClient(f.client, identity, " attempt ", "fresh")).toBe(false)
     expect(f.query).not.toHaveBeenCalled()
+  })
+
+  it("requests an explicitly read-only Stop replay", async () => {
+    const f = client()
+    expect(await markCompletedFillExecutionStoppedWithClient(f.client, identity, "attempt", "replay")).toBe(true)
+    const values = (f.query.mock.calls[0] as unknown as [string, unknown[]])[1]
+    expect(values.slice(-2)).toEqual(["attempt", true])
   })
 
   it.each(["armed", "granted"] as const)("binds %s to the exact execution and reservation", async transition => {

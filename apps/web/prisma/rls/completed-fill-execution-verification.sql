@@ -150,7 +150,7 @@ DECLARE
   functions oid[] := ARRAY[
     'public.completed_fill_execution_claim_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
     'public.completed_fill_execution_unknown_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
-    'public.completed_fill_execution_stop_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
+    'public.completed_fill_execution_stop_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text,boolean)'::regprocedure::oid,
     'public.completed_fill_execution_transition_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
     'public.completed_fill_execution_recovery_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
     'public.completed_fill_execution_granted_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
@@ -163,6 +163,21 @@ BEGIN
       AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolinherit AND NOT rolbypassrls;
   IF capability IS NULL OR EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members WHERE member = capability)
     OR (worker_login IS NULL) <> (web_login IS NULL) THEN RAISE EXCEPTION 'completed_fill_capability_not_isolated'; END IF;
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_proc AS fn JOIN pg_catalog.pg_namespace AS ns ON ns.oid = fn.pronamespace
+    WHERE ns.nspname = 'public' AND fn.proname IN ('completed_fill_execution_claim_v1', 'completed_fill_execution_unknown_v1',
+      'completed_fill_execution_stop_v1', 'completed_fill_execution_transition_v1', 'completed_fill_execution_recovery_v1',
+      'completed_fill_execution_granted_v1', 'completed_fill_execution_stage_v1', 'completed_fill_execution_publish_v1')
+      AND NOT (fn.oid = ANY(functions))) THEN RAISE EXCEPTION 'completed_fill_unexpected_function_version'; END IF;
+  -- The role may have acquired unrelated privileges after the first installer committed.
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_shdepend AS dep
+    WHERE dep.refclassid = 'pg_catalog.pg_authid'::regclass AND dep.refobjid = capability
+      AND dep.deptype IN ('a', 'o', 'r', 'i') AND NOT (dep.deptype = 'a'
+        AND dep.dbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+        AND ((dep.classid = 'pg_catalog.pg_proc'::regclass AND dep.objid = ANY(functions) AND dep.objsubid = 0)
+          OR (dep.classid = 'pg_catalog.pg_namespace'::regclass AND dep.objid = 'public'::regnamespace AND dep.objsubid = 0))))
+    OR EXISTS (SELECT 1 FROM pg_catalog.pg_namespace AS ns CROSS JOIN LATERAL pg_catalog.aclexplode(ns.nspacl) AS entry
+      WHERE ns.oid = 'public'::regnamespace AND entry.grantee = capability AND (entry.privilege_type <> 'USAGE' OR entry.is_grantable))
+    THEN RAISE EXCEPTION 'completed_fill_unexpected_capability_privilege'; END IF;
   IF worker_login IS NULL AND EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members WHERE roleid = capability) THEN
     RAISE EXCEPTION 'completed_fill_capability_not_isolated';
   END IF;

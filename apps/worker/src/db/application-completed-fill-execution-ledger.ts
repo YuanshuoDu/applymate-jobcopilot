@@ -79,13 +79,13 @@ export async function markCompletedFillExecutionUnknownWithClient(client: Client
 
 /** Caller must verify the exact Stop-before-grant proof and close the attempt in this transaction first. */
 export async function markCompletedFillExecutionStoppedWithClient(
-  client: Client, input: CompletedFillLedgerIdentity, attemptId: string,
+  client: Client, input: CompletedFillLedgerIdentity, attemptId: string, mode: "fresh" | "replay",
 ): Promise<boolean> {
-  if (!valid(input) || !validId(attemptId)) return false
+  if (!valid(input) || !validId(attemptId) || (mode !== "fresh" && mode !== "replay")) return false
   const result = await client.query<{ applied: boolean }>(`SELECT public.completed_fill_execution_stop_v1(
     $1::text, $2::integer, $3::text, $4::text, $5::text, $6::text, $7::text, $8::text,
-    $9::text, $10::text, $11::text, $12::text, $13::text, $14::text, $15::text, $16::text) AS applied`,
-  [...values(input), attemptId])
+    $9::text, $10::text, $11::text, $12::text, $13::text, $14::text, $15::text, $16::text, $17::boolean) AS applied`,
+  [...values(input), attemptId, mode === "replay"])
   return result.rowCount === 1 && result.rows.length === 1 && result.rows[0]?.applied === true
 }
 
