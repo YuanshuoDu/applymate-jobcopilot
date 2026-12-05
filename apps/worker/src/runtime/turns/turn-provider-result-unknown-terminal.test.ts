@@ -65,7 +65,7 @@ describe("provider result unknown terminal writer", () => {
     expect(result).toMatchObject({ status: "provider_result_unknown", errorCode: "provider_result_unknown", receiptEventId: "saved-3" })
     expect(inputs.map(event => event.type)).toEqual(["step.completed", "turn.failed", "agent.plan.provider_result_unknown_receipt"])
     expect(inputs[0]?.payload).toEqual({ stepId: "step-1", status: "failed", errorCode: "provider_result_unknown", taskId: owner.rootTaskId })
-    expect(inputs[1]?.payload).toEqual({ turnId: owner.turnId, taskId: owner.rootTaskId, errorCode: "provider_result_unknown" })
+    expect(inputs[1]?.payload).toEqual({ turnId: owner.turnId, taskId: owner.rootTaskId, errorCode: "provider_result_unknown", finalItemId: null })
     expect(receipt).toEqual({ schemaVersion: "agent-harness.v2.provider-result-unknown.v1", userId: owner.userId,
       sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId, stepId: "step-1",
       terminalOwnerId: owner.ownerId, terminalLeaseVersion: owner.leaseVersion, agendaEventId: "agenda-1",

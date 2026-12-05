@@ -113,7 +113,7 @@ export async function commitProviderResultUnknownWithClient(client: TurnEngineQu
       payload: { stepId, status: "failed", errorCode: ERROR_CODE, taskId: owner.rootTaskId } },
     { owner, id: `${prefix}turn-failed:${ERROR_CODE}`, itemId: null, type: "turn.failed", correlationId: owner.turnId,
       causationId: null, idempotencyKey: `${prefix}turn-failed:${ERROR_CODE}`,
-      payload: { turnId: owner.turnId, taskId: owner.rootTaskId, errorCode: ERROR_CODE } },
+      payload: { turnId: owner.turnId, taskId: owner.rootTaskId, errorCode: ERROR_CODE, finalItemId: null } },
     { owner, id: `${prefix}provider-result-unknown:${stepId}`, itemId: null, type: "agent.plan.provider_result_unknown_receipt",
       correlationId: stepId, causationId: null, idempotencyKey: `${prefix}provider-result-unknown:${stepId}`, payload: receipt },
   ]
