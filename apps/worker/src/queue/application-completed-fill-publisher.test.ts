@@ -56,7 +56,7 @@ function lockedSource(published = false, userId = identity.userId) {
 }
 function fixture(options: Readonly<{
   published?: boolean; jobState?: string; addFails?: boolean; commitFails?: boolean; rollbackFails?: boolean;
-  promoteLeavesDelayed?: boolean; lockedUserId?: string
+  promoteLeavesDelayed?: boolean; lockedUserId?: string; jobUrl?: string
 }> = {}) {
   const row = sourceRow(options.published)
   const events: string[] = []
@@ -80,6 +80,7 @@ function fixture(options: Readonly<{
     getJob: queueGetJob,
     add: queueAdd,
   } as unknown as Queue<ApplyTaskPayload>
+  let sourceLockReads = 0
   const client = {
     query: vi.fn(async (sql: string) => {
       if (sql === "BEGIN") { events.push("begin"); return { command: "BEGIN", rowCount: null, rows: [] } }
@@ -89,8 +90,16 @@ function fixture(options: Readonly<{
         return { command: "COMMIT", rowCount: null, rows: [] }
       }
       if (sql === "ROLLBACK") { events.push("rollback"); return { command: options.rollbackFails ? "COMMIT" : "ROLLBACK", rowCount: null, rows: [] } }
-      if (sql.includes("completed_fill_execution_private_source_lock_v1")) return { command: "SELECT", rowCount: 1, rows: [lockedSource(options.published, options.lockedUserId)] }
-      if (sql.includes("FROM \"Job\"")) return { command: "SELECT", rowCount: 1, rows: [{ url: submitPayload.applyUrl }] }
+      if (sql.includes("completed_fill_execution_private_source_lock_v1")) {
+        sourceLockReads++
+        events.push(sourceLockReads === 1 ? "source-lock" : "source-revalidate")
+        if (sourceLockReads > 1 && options.jobUrl) return { command: "SELECT", rowCount: 0, rows: [] }
+        return { command: "SELECT", rowCount: 1, rows: [lockedSource(options.published, options.lockedUserId)] }
+      }
+      if (sql.includes("FROM \"Job\"")) {
+        events.push("job-lock")
+        return { command: "SELECT", rowCount: 1, rows: [{ url: options.jobUrl ?? submitPayload.applyUrl }] }
+      }
       if (sql.includes("FROM \"agent_approvals\"")) return { command: "SELECT", rowCount: 1, rows: [{ resourceHash: "b".repeat(64) }] }
       if (sql.includes("completed_fill_execution_stage_v1")) return { command: "SELECT", rowCount: 1, rows: [{ applied: true }] }
       return { command: "SELECT", rowCount: 1, rows: [] }
@@ -156,6 +165,16 @@ describe("private completed Fill outbox publisher", () => {
     expect(f.client.query).toHaveBeenCalledWith(expect.stringContaining("private_source_lock_v1"), [f.row.id, identity.userId])
     expect(mocks.readiness).not.toHaveBeenCalled()
     expect(f.queueAdd).not.toHaveBeenCalled()
+  })
+
+  it("rejects a Job URL changed between candidate discovery and the locked source recheck", async () => {
+    const f = fixture({ jobUrl: "https://jobs.example/changed" })
+    await expect(publishCompletedFillDispatchBatch({ enabled: true, pool: f.pool, queue: f.queue })).resolves.toBe(0)
+    expect(f.events.indexOf("job-lock")).toBeLessThan(f.events.indexOf("source-revalidate"))
+    expect(f.client.query.mock.calls.filter(([sql]) => sql.includes("private_source_lock_v1"))).toHaveLength(2)
+    expect(f.queueAdd).not.toHaveBeenCalled()
+    expect(mocks.acknowledge).not.toHaveBeenCalled()
+    expect(f.events).toContain("rollback")
   })
 
   it("holds the exact original stable job, atomically acknowledges both outboxes, then promotes", async () => {
