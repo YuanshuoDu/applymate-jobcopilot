@@ -34,7 +34,7 @@ const usageRouteMocks = vi.hoisted(() => ({
   database: null as unknown,
   resolveAiAccess: vi.fn(),
   getEffectiveEntitlements: vi.fn(),
-  loadWorkerAiConfig: vi.fn(),
+  loadWorkerAgentAiRoute: vi.fn(),
 }))
 
 vi.mock("@/lib/db", () => ({ db: usageRouteMocks.database }))
@@ -42,7 +42,10 @@ vi.mock("@/lib/entitlements", () => ({
   resolveAiAccess: usageRouteMocks.resolveAiAccess,
   getEffectiveEntitlements: usageRouteMocks.getEffectiveEntitlements,
 }))
-vi.mock("@jobcopilot/shared/llm", () => ({ loadWorkerAiConfig: usageRouteMocks.loadWorkerAiConfig }))
+vi.mock("@jobcopilot/shared/llm", async importOriginal => ({
+  ...await importOriginal<typeof import("@jobcopilot/shared/llm")>(),
+  loadWorkerAgentAiRoute: usageRouteMocks.loadWorkerAgentAiRoute,
+}))
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const RUNTIME_ROLE = "agent_runtime_p1_test"
@@ -934,8 +937,8 @@ describeWithPostgres("PostgreSQL subagent claim and attempt fencing (P1 acceptan
     usageRouteMocks.database = createPgUsageDatabase(executionPool)
     usageRouteMocks.resolveAiAccess.mockResolvedValue("allowed")
     usageRouteMocks.getEffectiveEntitlements.mockResolvedValue({ limits: { ai_credits: 10 } })
-    usageRouteMocks.loadWorkerAiConfig.mockResolvedValue({
-      provider: "fixture", model: "fixture-model", apiKey: "server-only-fixture-key",
+    usageRouteMocks.loadWorkerAgentAiRoute.mockResolvedValue({
+      source: "agent", config: { provider: "fixture", model: "fixture-model", credentialSource: "user" },
     })
     vi.stubEnv("AGENT_WORKER_SECRET", "fixture-worker-secret")
     // @ts-expect-error The Worker Vitest alias resolves this allowlisted Web route at runtime.
@@ -977,6 +980,19 @@ describeWithPostgres("PostgreSQL subagent claim and attempt fencing (P1 acceptan
       const owner = input.executionOwner
       if (!owner || owner.kind !== "task") throw new Error("Expected the production child task owner envelope")
       inputByTask.set(owner.taskId, input)
+      if (captured.length === 0) {
+        const beforeWrongModel = await usageSnapshot(adminPool!, userA.userId, usageMonth)
+        await expect(bridge({ ...input, provider: "caller-provider", model: "caller-model" }))
+          .rejects.toMatchObject({ code: "model_not_authorized" })
+        expect(requests.at(-1)).toMatchObject({ status: 403, body: { operation: "authorize", input: { stepId: input.stepId } } })
+        expect(await usageSnapshot(adminPool!, userA.userId, usageMonth)).toEqual(beforeWrongModel)
+        const reservations = await adminPool!.query(
+          `SELECT "id" FROM "agent_root_usage_reservations"
+            WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "stepId" = $5`,
+          [userA.userId, input.sessionId, input.turnId, owner.taskId, input.stepId],
+        )
+        expect(reservations.rows).toEqual([])
+      }
       // This untrusted field must be ignored: the route derives credential source
       // from the server-side config loaded for the user.
       const callerInput = Object.assign({}, input, { credentialSource: "platform" })
@@ -1125,8 +1141,8 @@ describeWithPostgres("PostgreSQL subagent claim and attempt fencing (P1 acceptan
         usageSnapshot(adminPool!, userA.userId, usageMonth), usageSnapshot(adminPool!, userB.userId, usageMonth),
       ])
       await expect(bridge({ ...captured[0]!.input, userId: userB.userId })).rejects.toMatchObject({ code: "usage_fence_rejected" })
-      await expect(bridge({ ...captured[0]!.input, provider: "caller-provider", model: "caller-model" }))
-        .rejects.toMatchObject({ code: "model_not_authorized" })
+      await expect(bridge({ ...replay.input, provider: "caller-provider", model: "caller-model" }))
+        .rejects.toMatchObject({ code: "usage_fence_rejected" })
       expect(await Promise.all([
         usageSnapshot(adminPool!, userA.userId, usageMonth), usageSnapshot(adminPool!, userB.userId, usageMonth),
       ])).toEqual(beforeForeign)
@@ -1138,6 +1154,7 @@ describeWithPostgres("PostgreSQL subagent claim and attempt fencing (P1 acceptan
       expect(startRequests.map(request => request.body.input?.operationId))
         .toEqual(expect.arrayContaining(captured.map(value => value.operationId)))
       expect(authorizeRequests.filter(request => request.status === 409).map(request => request.response)).toEqual([
+        expect.objectContaining({ code: "usage_fence_rejected" }),
         expect.objectContaining({ code: "usage_fence_rejected" }),
         expect.objectContaining({ code: "usage_fence_rejected" }),
       ])
