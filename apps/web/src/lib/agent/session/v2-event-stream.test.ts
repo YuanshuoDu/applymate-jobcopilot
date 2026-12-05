@@ -586,6 +586,7 @@ describe("V2 agent event stream", () => {
     const privateUnknownResultReceiptEnvelope = {
       ...privateEnvelope,
       id: "private-unknown-result-receipt",
+      itemId: null,
       type: "agent.plan.provider_result_unknown_receipt",
       payload: {
         ownerId: "PRIVATE_UNKNOWN_RECEIPT_OWNER",
@@ -682,7 +683,11 @@ describe("V2 agent event stream", () => {
         1, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "$",
       )
       expect(connection.xread).toHaveBeenNthCalledWith(
-        2, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "10-0",
+        2, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "9-0",
+      )
+      await waitFor(() => vi.mocked(connection.xread).mock.calls.length >= 3)
+      expect(connection.xread).toHaveBeenNthCalledWith(
+        3, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "12-0",
       )
     } finally {
       controller.abort()

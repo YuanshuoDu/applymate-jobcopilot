@@ -12,18 +12,18 @@ const step = { id: scope.stepId, sessionId: scope.sessionId, turnId: scope.turnI
 
 function receiptEvent(overrides: { event?: Record<string, unknown>; payload?: Record<string, unknown> } = {}) {
   const prefix = `turn:${scope.turnId}:event:`
+  const payload = {
+    schemaVersion: "agent-harness.v2.provider-result-unknown.v1", ...scope, terminalOwnerId: "terminal-owner",
+    terminalLeaseVersion: 7, agendaEventId, contextDigest: digest, modelStartedEventId: "model-start-1",
+    modelFailedEventId: null, usage: "unknown",
+  }
   return {
     id: `${prefix}provider-result-unknown:${scope.stepId}`, sessionId: scope.sessionId, turnId: scope.turnId,
     taskId: scope.rootTaskId, itemId: null, type: "agent.plan.provider_result_unknown_receipt", actor: "orchestrator",
     correlationId: scope.stepId, causationId: `${prefix}turn-failed:provider_result_unknown`,
     idempotencyKey: `${prefix}provider-result-unknown:${scope.stepId}`,
-    payload: {
-      schemaVersion: "agent-harness.v2.provider-result-unknown.v1", ...scope, terminalOwnerId: "terminal-owner",
-      terminalLeaseVersion: 7, agendaEventId, contextDigest: digest, modelStartedEventId: "model-start-1",
-      modelFailedEventId: null, usage: "unknown",
-    },
     ...overrides.event,
-    ...(overrides.payload ? { payload: { ...overrides.payload } } : {}),
+    payload: { ...payload, ...overrides.payload },
   }
 }
 

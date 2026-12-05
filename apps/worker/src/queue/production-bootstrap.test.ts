@@ -142,7 +142,7 @@ async function compositionRuntime(): Promise<{ runtime: CanonicalTurnRuntime; to
     toolPolicySnapshot: { role: "orchestrator", capabilities: ["read"] }, budgetSnapshot: { limits: { maxSteps: 2 } },
     snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
   }
-  const runtime = await createCanonicalTurnRuntime({ connect: vi.fn() } as never, {
+  const runtime = await createCanonicalTurnRuntime(emptyUnknownResultRecoveryPool() as never, {
     workerId: "worker_fixture", manager, stateLoader: async () => state,
     selectedJobPreparationLoader: async () => undefined,
     modelRuntimeFactory: async () => ({ adapter: model, registry: {} as never, candidates: [] }),
@@ -189,11 +189,29 @@ async function coordinationRuntime(input: { workerId?: string; manager: AgentTre
     contextBuilderFactory: () => new StepContextBuilder({ scope: { userId: "user_fixture" }, withTransaction: async work => work({ getCheckpoint: async () => ({ inputThroughSequence: 0n, consumedInputIds: [] }), claimInputs: async () => ({ inputs: [], newlyClaimedInputIds: [] }), persistCheckpoint: async () => undefined }) } satisfies InputClaimStore),
     authorizeUsage: vi.fn(async () => ({ outputReservationRequired: false, maxOutputTokens: null, settleUnknown: async () => undefined, settle: vi.fn(async () => undefined) })),
   }
-  const runtime = await createCanonicalTurnRuntime(input.pool ?? ({ connect: vi.fn() } as never), runtimeOptions)
+  const runtime = await createCanonicalTurnRuntime(input.pool ?? (emptyUnknownResultRecoveryPool() as never), runtimeOptions)
   return { runtime, execute: runtime.execute }
 }
 
 type DurableCompositionRow = Record<string, unknown>
+
+function emptyUnknownResultRecoveryPool() {
+  return {
+    connect: vi.fn(async () => ({
+      query: vi.fn(async (sql: string) => {
+        if (sql === "BEGIN") return { command: "BEGIN", rows: [], rowCount: 0 }
+        if (sql.startsWith("SELECT set_config")) return { rows: [], rowCount: 1 }
+        if (sql.includes("pg_advisory_xact_lock")) return { rows: [], rowCount: 1 }
+        if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "42" }], rowCount: 1 }
+        if (sql === "COMMIT") return { command: "COMMIT", rows: [], rowCount: 0 }
+        if (sql === "ROLLBACK") return { command: "ROLLBACK", rows: [], rowCount: 0 }
+        if (sql.includes('FROM "agent_sessions"')) return { rows: [], rowCount: 0 }
+        throw new Error("unexpected_empty_unknown_result_recovery_sql")
+      }),
+      release: vi.fn(),
+    })),
+  }
+}
 
 /**
  * A small PostgreSQL-shaped state machine for the composition test. It keeps
