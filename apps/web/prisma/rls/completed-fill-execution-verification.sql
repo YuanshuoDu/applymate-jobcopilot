@@ -106,25 +106,7 @@ CREATE OR REPLACE FUNCTION public.completed_fill_execution_publish_v1(
   p_outbox text, p_dispatch text
 ) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN
-  IF current_setting('app.user_id', true) IS DISTINCT FROM p_user THEN RETURN false; END IF;
-  UPDATE public."submission_execution_outbox" AS dispatch
-    SET "state" = 'published', "updatedAt" = statement_timestamp() AT TIME ZONE 'UTC'
-    FROM public."submission_execution" AS execution
-    WHERE execution."id" = p_id AND execution."version" = 1 AND execution."generation" = p_generation AND execution."userId" = p_user
-      AND execution."sessionId" = p_session AND execution."fillTurnId" = p_fill AND execution."sourceTurnId" = p_source
-      AND execution."applicationTaskId" = p_application AND execution."jobId" = p_job AND execution."approvalId" = p_approval
-      AND execution."workerTaskId" = p_worker AND execution."constraintHash" = p_constraint AND execution."artifactHash" = p_artifact
-      AND execution."state" = 'queued' AND dispatch."executionId" = execution."id" AND dispatch."generation" = execution."generation"
-      AND dispatch."id" = p_outbox AND dispatch."dispatchKey" = p_dispatch AND dispatch."queueJobId" = p_worker AND dispatch."state" = 'pending';
-  IF FOUND THEN RETURN true; END IF;
-  RETURN EXISTS (SELECT 1 FROM public."submission_execution" AS execution JOIN public."submission_execution_outbox" AS dispatch
-    ON dispatch."executionId" = execution."id" AND dispatch."generation" = execution."generation"
-    WHERE execution."id" = p_id AND execution."version" = 1 AND execution."generation" = p_generation AND execution."userId" = p_user
-      AND execution."sessionId" = p_session AND execution."fillTurnId" = p_fill AND execution."sourceTurnId" = p_source
-      AND execution."applicationTaskId" = p_application AND execution."jobId" = p_job AND execution."approvalId" = p_approval
-      AND execution."workerTaskId" = p_worker AND execution."constraintHash" = p_constraint AND execution."artifactHash" = p_artifact
-      AND execution."state" = 'queued' AND dispatch."id" = p_outbox AND dispatch."dispatchKey" = p_dispatch
-      AND dispatch."queueJobId" = p_worker AND dispatch."state" = 'published');
+  RETURN false;
 END; $$;
 REVOKE ALL ON FUNCTION public.completed_fill_execution_publish_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text) FROM PUBLIC;
 
@@ -134,11 +116,15 @@ BEGIN
     REVOKE ALL ON FUNCTION public.completed_fill_execution_granted_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
     REVOKE ALL ON FUNCTION public.completed_fill_execution_stage_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
     REVOKE ALL ON FUNCTION public.completed_fill_execution_publish_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
+    REVOKE ALL ON FUNCTION public.completed_fill_execution_dispatch_state_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
+    REVOKE ALL ON FUNCTION public.completed_fill_execution_publish_v2(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text) FROM applymate_candidate;
   END IF;
 END; $$;
 GRANT EXECUTE ON FUNCTION public.completed_fill_execution_granted_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
 GRANT EXECUTE ON FUNCTION public.completed_fill_execution_stage_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
 GRANT EXECUTE ON FUNCTION public.completed_fill_execution_publish_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
+GRANT EXECUTE ON FUNCTION public.completed_fill_execution_dispatch_state_v1(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
+GRANT EXECUTE ON FUNCTION public.completed_fill_execution_publish_v2(text, integer, text, text, text, text, text, text, text, text, text, text, text, text, text, text) TO applymate_completed_fill_capability;
 
 DO $$
 DECLARE
@@ -155,7 +141,9 @@ DECLARE
     'public.completed_fill_execution_recovery_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
     'public.completed_fill_execution_granted_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
     'public.completed_fill_execution_stage_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
-    'public.completed_fill_execution_publish_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid
+    'public.completed_fill_execution_publish_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
+    'public.completed_fill_execution_dispatch_state_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
+    'public.completed_fill_execution_publish_v2(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid
   ];
 BEGIN
   SELECT oid INTO capability FROM pg_catalog.pg_roles
@@ -166,7 +154,8 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_proc AS fn JOIN pg_catalog.pg_namespace AS ns ON ns.oid = fn.pronamespace
     WHERE ns.nspname = 'public' AND fn.proname IN ('completed_fill_execution_claim_v1', 'completed_fill_execution_unknown_v1',
       'completed_fill_execution_stop_v1', 'completed_fill_execution_transition_v1', 'completed_fill_execution_recovery_v1',
-      'completed_fill_execution_granted_v1', 'completed_fill_execution_stage_v1', 'completed_fill_execution_publish_v1')
+      'completed_fill_execution_granted_v1', 'completed_fill_execution_stage_v1', 'completed_fill_execution_publish_v1',
+      'completed_fill_execution_dispatch_state_v1', 'completed_fill_execution_publish_v2')
       AND NOT (fn.oid = ANY(functions))) THEN RAISE EXCEPTION 'completed_fill_unexpected_function_version'; END IF;
   -- The role may have acquired unrelated privileges after the first installer committed.
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_shdepend AS dep

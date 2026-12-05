@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import type { Pool, PoolClient } from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
+import { COMPLETED_FILL_DISPATCH_TOPIC, type CompletedFillDispatchTarget } from "../db/completed-fill-dispatch-intent.js"
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 
 const mocks = vi.hoisted(() => ({ queued: vi.fn(), post: vi.fn(), claim: vi.fn(), fence: vi.fn(), bind: vi.fn(), ledger: vi.fn(), selection: vi.fn() }))
@@ -109,6 +110,39 @@ describe("completed Fill atomic claim", () => {
     expect(mocks.claim.mock.invocationCallOrder[0]).toBeLessThan(mocks.post.mock.invocationCallOrder[0]!)
     expect(mocks.post.mock.invocationCallOrder[0]).toBeLessThan(f.query.mock.invocationCallOrder.at(-1)!)
     expect(f.query.mock.calls.at(-1)?.[0]).toBe("COMMIT")
+  })
+  it("locks only the closed private topic and omits the process marker from persisted JSON comparison", async () => {
+    const f = fixture()
+    const original = f.query.getMockImplementation()!
+    f.query.mockImplementation(async sql => sql.includes('"resourceHash"')
+      ? { command: "SELECT", rows: [{ resourceHash: ledger.artifactHash }] } : original(sql))
+    const privateTarget: CompletedFillDispatchTarget = {
+      ...target, dispatchTopic: COMPLETED_FILL_DISPATCH_TOPIC,
+      submitPayload: { ...target.submitPayload, personaId: "server-side" },
+    }
+    await expect(claimCompletedFillSubmission(f.pool, scope, privateTarget, () => true, ledger)).resolves.toBe(binding)
+    const delivery = f.query.mock.calls.find(([sql]) => sql.includes('outbox."payload"'))
+    expect(delivery?.[0]).toContain('outbox."topic" = $9')
+    expect(delivery?.[1]?.[8]).toBe(COMPLETED_FILL_DISPATCH_TOPIC)
+    expect(JSON.parse(String(delivery?.[1]?.[5]))).not.toHaveProperty("dispatchTopic")
+    expect(mocks.ledger).toHaveBeenCalledOnce()
+  })
+  it("rejects private work without its published ledger identity before connecting", async () => {
+    const f = fixture()
+    const privateTarget: CompletedFillDispatchTarget = { ...target, dispatchTopic: COMPLETED_FILL_DISPATCH_TOPIC,
+      submitPayload: { ...target.submitPayload, personaId: "server-side" } }
+    await expect(claimCompletedFillSubmission(f.pool, scope, privateTarget, () => true))
+      .rejects.toThrow("completed_fill_claim_unavailable")
+    expect(f.pool.connect).not.toHaveBeenCalled()
+    expect(f.query).not.toHaveBeenCalled()
+    expect(mocks.ledger).not.toHaveBeenCalled()
+  })
+  it("rejects an unknown dispatch marker before any claim or delivery read", async () => {
+    const f = fixture()
+    const invalid = { ...target, dispatchTopic: "application.completed-fill.dispatch.v2" } as unknown as CompletedFillDispatchTarget
+    await expect(claimCompletedFillSubmission(f.pool, scope, invalid, () => true)).rejects.toThrow("completed_fill_claim_unavailable")
+    expect(f.query.mock.calls.some(([sql]) => sql.includes('outbox."payload"'))).toBe(false)
+    expect(mocks.claim).not.toHaveBeenCalled()
   })
   it("releases only the committed frozen target, once, for the exact binding", async () => {
     const f = fixture(); const mutable = { ...target, submitPayload: { ...target.submitPayload } }

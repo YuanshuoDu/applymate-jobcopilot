@@ -2,7 +2,10 @@ import type { PoolClient } from "pg"
 import { describe, expect, it, vi } from "vitest"
 import { claimCompletedFillExecutionWithClient, isCompletedFillExecutionGrantedWithClient, markCompletedFillExecutionStoppedWithClient, markCompletedFillExecutionUnknownWithClient,
   readCompletedFillExecutionForRecoveryWithClient,
+  readCompletedFillDispatchStateWithClient,
+  publishCompletedFillDispatchWithClient,
   transitionCompletedFillExecutionWithClient,
+  type CompletedFillDispatchIdentity,
   type CompletedFillLedgerIdentity } from "./application-completed-fill-execution-ledger.js"
 
 const identity: CompletedFillLedgerIdentity = {
@@ -10,6 +13,13 @@ const identity: CompletedFillLedgerIdentity = {
     jobId: "job", approvalId: "approval", workerTaskId: "worker", executionId: "execution", constraintHash: "a".repeat(64) },
   ledgerId: "ledger", sourceTurnId: "source", artifactHash: "b".repeat(64), generation: 1,
   dispatchKey: "dispatch", queueLeaseHash: "c".repeat(64),
+}
+const dispatchIdentity: CompletedFillDispatchIdentity = {
+  scope: { userId: "user", sessionId: "session", turnId: "fill", fillTurnId: "fill", applicationTaskId: "application",
+    jobId: "job", approvalId: "approval", constraintHash: "a".repeat(64), workerTaskId: "apply-submit-" + "d".repeat(64) },
+  ledgerId: "ledger", outboxId: "dispatch-outbox", sourceTurnId: "source", artifactHash: "b".repeat(64), generation: 1,
+  dispatchKey: "dispatch", queueJobId: "apply-submit-" + "d".repeat(64), sourceOutboxId: "application-submit-outbox-" + "d".repeat(64),
+  sourceIdempotencyKey: "application-submit:" + "d".repeat(64),
 }
 function client(result: { rowCount: number; rows: unknown[] } = { rowCount: 1, rows: [{ applied: true }] }) {
   const query = vi.fn(async () => result)
@@ -118,6 +128,52 @@ describe("completed Fill execution ledger transaction primitives", () => {
     const result = await readCompletedFillExecutionForRecoveryWithClient(f.client, { ...other, scope })
     expect(result).toMatchObject({ state: "claimed", identity, attemptId: null, claimedAtMs: row.claimedAt.getTime(), deadlineAtMs: row.deadlineAt.getTime() })
     expect(Object.isFrozen(result)).toBe(true)
+  })
+
+  it("reads only the exact queued-generation and source publication state on the caller's client", async () => {
+    const f = client({ rowCount: 1, rows: [{ executionState: "queued", dispatchState: "published", sourcePublished: true }] })
+    await expect(readCompletedFillDispatchStateWithClient(f.client, dispatchIdentity)).resolves.toEqual({
+      executionState: "queued", dispatchState: "published", sourcePublished: true,
+    })
+    const [sql, values] = f.query.mock.calls[0] as unknown as [string, unknown[]]
+    expect(sql).toContain("completed_fill_execution_dispatch_state_v1")
+    expect(values).toEqual(["ledger", 1, "user", "session", "fill", "source", "application", "job", "approval",
+      dispatchIdentity.scope.workerTaskId, "a".repeat(64), "b".repeat(64), "dispatch-outbox", "dispatch",
+      dispatchIdentity.sourceOutboxId, dispatchIdentity.sourceIdempotencyKey])
+    expect(sql).not.toMatch(/\b(UPDATE|INSERT|DELETE|COMMIT|BEGIN|ROLLBACK)\b/i)
+  })
+
+  it.each([
+    { rowCount: 0, rows: [] }, { rowCount: 1, rows: [{ executionState: "queued", dispatchState: "pending", sourcePublished: true }] },
+    { rowCount: 1, rows: [{ executionState: "running", dispatchState: "pending", sourcePublished: false }] },
+    { rowCount: 1, rows: [{ executionState: "queued", dispatchState: "pending", sourcePublished: false, extra: true }] },
+  ])("fails closed for missing or inconsistent dispatch state", async result => {
+    const f = client(result)
+    expect(await readCompletedFillDispatchStateWithClient(f.client, dispatchIdentity)).toBeNull()
+  })
+
+  it.each([
+    { sourceOutboxId: "foreign-outbox" },
+    { sourceIdempotencyKey: "foreign-key" },
+    { queueJobId: "apply-submit-" + "e".repeat(64) },
+  ])("rejects a dispatch identity whose original source keys do not match the stable worker job", async changes => {
+    const f = client()
+    expect(await readCompletedFillDispatchStateWithClient(f.client, { ...dispatchIdentity, ...changes })).toBeNull()
+    expect(f.query).not.toHaveBeenCalled()
+  })
+
+  it("atomically acknowledges the typed and source outboxes only on an exact database boolean", async () => {
+    const f = client({ rowCount: 1, rows: [{ applied: true }] })
+    expect(await publishCompletedFillDispatchWithClient(f.client, dispatchIdentity)).toBe(true)
+    const [sql, values] = f.query.mock.calls[0] as unknown as [string, unknown[]]
+    expect(sql).toContain("completed_fill_execution_publish_v2")
+    expect(values.slice(-2)).toEqual([dispatchIdentity.sourceOutboxId, dispatchIdentity.sourceIdempotencyKey])
+    expect(sql).not.toMatch(/\b(COMMIT|BEGIN|ROLLBACK)\b/i)
+    for (const result of [{ rowCount: 0, rows: [] }, { rowCount: 1, rows: [{ applied: false }] },
+      { rowCount: 1, rows: [{ applied: true, extra: true }] }]) {
+      const failed = client(result)
+      expect(await publishCompletedFillDispatchWithClient(failed.client, dispatchIdentity)).toBe(false)
+    }
   })
 
   it.each([

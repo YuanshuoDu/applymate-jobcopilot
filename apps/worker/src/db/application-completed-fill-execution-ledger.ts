@@ -22,6 +22,16 @@ export type CompletedFillRecoveryRead = Readonly<{
   claimedAtMs: number
   deadlineAtMs: number
 }>
+export type CompletedFillDispatchIdentity = Readonly<{
+  scope: Readonly<Omit<ApplicationSubmissionStartScope, "executionId">>
+  ledgerId: string; outboxId: string; sourceTurnId: string; artifactHash: string; generation: number
+  dispatchKey: string; queueJobId: string; sourceOutboxId: string; sourceIdempotencyKey: string
+}>
+export type CompletedFillDispatchState = Readonly<{
+  executionState: "queued" | "claimed" | "armed" | "granted" | "stopped" | "unknown"
+  dispatchState: "pending" | "published" | "closed"
+  sourcePublished: boolean
+}>
 
 type Client = Pick<PoolClient, "query">
 const validId = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 256
@@ -54,6 +64,60 @@ function values(input: CompletedFillLedgerIdentity): readonly unknown[] {
   return [input.ledgerId, input.generation, s.userId, s.sessionId, s.fillTurnId, input.sourceTurnId,
     s.applicationTaskId, s.jobId, s.approvalId, s.workerTaskId, s.executionId, s.constraintHash,
     input.artifactHash, input.dispatchKey, input.queueLeaseHash]
+}
+
+function dispatchValues(input: CompletedFillDispatchIdentity): readonly unknown[] {
+  const s = input.scope
+  return [input.ledgerId, input.generation, s.userId, s.sessionId, s.fillTurnId, input.sourceTurnId,
+    s.applicationTaskId, s.jobId, s.approvalId, s.workerTaskId, s.constraintHash, input.artifactHash,
+    input.outboxId, input.dispatchKey, input.sourceOutboxId, input.sourceIdempotencyKey]
+}
+
+function validDispatch(input: CompletedFillDispatchIdentity): boolean {
+  try {
+    const s = input.scope, suffix = s.workerTaskId.slice("apply-submit-".length)
+    return !!s && s.turnId === s.fillTurnId && [s.userId, s.sessionId, s.turnId, s.fillTurnId, s.applicationTaskId,
+      s.jobId, s.approvalId, s.workerTaskId, input.ledgerId, input.outboxId, input.sourceTurnId, input.dispatchKey,
+      input.queueJobId, input.sourceOutboxId, input.sourceIdempotencyKey].every(validId)
+      && s.workerTaskId.startsWith("apply-submit-") && /^[a-f0-9]{64}$/.test(suffix)
+      && input.sourceTurnId !== s.fillTurnId
+      && input.queueJobId === s.workerTaskId && input.sourceOutboxId === `application-submit-outbox-${suffix}`
+      && input.sourceIdempotencyKey === `application-submit:${suffix}`
+      && validHash(s.constraintHash) && validHash(input.artifactHash)
+      && Number.isSafeInteger(input.generation) && input.generation > 0 && input.generation <= 2_147_483_647
+  } catch { return false }
+}
+
+/** Reads only the exact queued-generation and original-source acknowledgement state. */
+export async function readCompletedFillDispatchStateWithClient(
+  client: Client, input: CompletedFillDispatchIdentity,
+): Promise<CompletedFillDispatchState | null> {
+  if (!validDispatch(input)) return null
+  const result = await client.query<Record<string, unknown>>(`SELECT "executionState", "dispatchState", "sourcePublished"
+    FROM public.completed_fill_execution_dispatch_state_v1(
+      $1::text, $2::integer, $3::text, $4::text, $5::text, $6::text, $7::text, $8::text,
+      $9::text, $10::text, $11::text, $12::text, $13::text, $14::text, $15::text, $16::text)`, dispatchValues(input))
+  const row = result.rows[0]
+  if (result.rowCount !== 1 || result.rows.length !== 1 || !row
+    || Object.keys(row).sort().join(",") !== "dispatchState,executionState,sourcePublished"
+    || !["queued", "claimed", "armed", "granted", "stopped", "unknown"].includes(String(row.executionState))
+    || !["pending", "published", "closed"].includes(String(row.dispatchState)) || typeof row.sourcePublished !== "boolean") return null
+  if ((row.dispatchState === "pending" && row.sourcePublished) || (row.dispatchState === "published" && !row.sourcePublished)) return null
+  return Object.freeze({ executionState: row.executionState as CompletedFillDispatchState["executionState"],
+    dispatchState: row.dispatchState as CompletedFillDispatchState["dispatchState"], sourcePublished: row.sourcePublished })
+}
+
+/** Atomically acknowledges the exact source outbox and typed dispatch after Queue identity was verified. */
+export async function publishCompletedFillDispatchWithClient(
+  client: Client, input: CompletedFillDispatchIdentity,
+): Promise<boolean> {
+  if (!validDispatch(input)) return false
+  const result = await client.query<{ applied: boolean }>(`SELECT public.completed_fill_execution_publish_v2(
+    $1::text, $2::integer, $3::text, $4::text, $5::text, $6::text, $7::text, $8::text,
+    $9::text, $10::text, $11::text, $12::text, $13::text, $14::text, $15::text, $16::text) AS applied`, dispatchValues(input))
+  const row = result.rows[0]
+  return result.rowCount === 1 && result.rows.length === 1 && !!row
+    && Object.keys(row).sort().join(",") === "applied" && row.applied === true
 }
 
 /**
