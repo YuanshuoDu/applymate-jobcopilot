@@ -72,10 +72,28 @@ async function rejected(operation: Promise<unknown>): Promise<boolean> {
 }
 function resumedFailureCategory(error: unknown): string {
   if (!error || typeof error !== "object") return "non_error"
-  const value = error as { code?: unknown; message?: unknown }
+  const value = error as { code?: unknown; message?: unknown; name?: unknown }
   if (value.code === "persistence_conflict") return "engine_persistence_conflict"
   if (value.message === "pre_agenda_commit_unconfirmed") return "step_commit_unconfirmed"
   if (value.message === "committed_agenda_model_start_invalid") return "model_start_rejected"
+  const messageCategories: Readonly<Record<string, string>> = {
+    agenda_context_binding_invalid: "agenda_binding_invalid",
+    agenda_context_binding_conflict: "agenda_binding_conflict",
+    agenda_context_binding_target_invalid: "agenda_binding_target_invalid",
+    agenda_context_binding_receipt_missing: "agenda_receipt_missing",
+    agenda_context_binding_receipt_conflict: "agenda_receipt_conflict",
+    agenda_context_model_start_scope_invalid: "model_start_scope_invalid",
+    agenda_context_model_start_receipt_missing: "model_start_receipt_missing",
+    agenda_context_binding_required: "agenda_binding_required",
+    turn_budget_limit_invalid: "budget_limit_invalid",
+    turn_budget_usage_invalid: "budget_usage_invalid",
+    root_step_budget_required_steps_invalid: "step_budget_invalid",
+    execution_lost: "execution_lost",
+  }
+  if (typeof value.message === "string" && messageCategories[value.message]) return messageCategories[value.message]!
+  if (value.name === "TypeError") return "type_error"
+  if (value.name === "DatabaseError" || value.name === "PostgresError") return "database_error"
+  if (value.name === "AbortError") return "aborted"
   if (typeof value.code === "string") return "coded_error"
   return "other"
 }
