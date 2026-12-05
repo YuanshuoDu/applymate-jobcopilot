@@ -1233,14 +1233,21 @@ const OWNER_BUILD_DIAGNOSTIC_CODES = new Set([
   "55P03", "57000", "57014", "57P01", "checkpoint_conflict", "invalid_output", "lease_conflict", "persistence_conflict",
 ])
 const OWNER_BUILD_DIAGNOSTIC_SYSTEM_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EPIPE"])
+const OWNER_BUILD_DIAGNOSTIC_FENCE_MESSAGES = new Set([
+  "task_graph_scope_invalid", "task_graph_session_fenced", "task_graph_turn_fenced",
+  "task_graph_parent_fenced", "task_graph_step_fenced", "root_task_history_current_root_fenced",
+  "root_task_history_current_step_fenced", "root_task_history_current_turn_fenced",
+])
 
 function ownerBuildErrorDiagnostic(error: unknown): Readonly<{ errorName: string; errorCode: string }> {
   try {
-    const row = error && typeof error === "object" ? error as { name?: unknown; code?: unknown } : undefined
+    const row = error && typeof error === "object" ? error as { name?: unknown; code?: unknown; message?: unknown } : undefined
     const name = typeof row?.name === "string" && OWNER_BUILD_DIAGNOSTIC_NAMES.has(row.name) ? row.name : "other"
     const rawCode = row?.code
-    const code = typeof rawCode === "string" && (OWNER_BUILD_DIAGNOSTIC_CODES.has(rawCode)
-      || OWNER_BUILD_DIAGNOSTIC_SYSTEM_CODES.has(rawCode)) ? rawCode : "other"
+    const code = rawCode === undefined && typeof row?.message === "string" && OWNER_BUILD_DIAGNOSTIC_FENCE_MESSAGES.has(row.message)
+      ? row.message
+      : typeof rawCode === "string" && (OWNER_BUILD_DIAGNOSTIC_CODES.has(rawCode)
+        || OWNER_BUILD_DIAGNOSTIC_SYSTEM_CODES.has(rawCode)) ? rawCode : "other"
     return { errorName: name, errorCode: code }
   } catch { return { errorName: "other", errorCode: "other" } }
 }
@@ -1418,7 +1425,7 @@ describe("native v3 probe failure checkpoint", () => {
     process: { exitCode: null, signalCode: null } as ChildProcess, markers: new Set(markers), failed, joined: false,
   })
 
-  it("exposes only explicitly allowlisted error names and codes", () => {
+  it("exposes only explicitly allowlisted error names, codes, and exact fence messages", () => {
     expect(ownerBuildErrorDiagnostic({ name: "DatabaseError", code: "55P03" }))
       .toEqual({ errorName: "DatabaseError", errorCode: "55P03" })
     expect(ownerBuildErrorDiagnostic({ name: "Error", code: "persistence_conflict" }))
@@ -1429,6 +1436,16 @@ describe("native v3 probe failure checkpoint", () => {
       .toEqual({ errorName: "Error", errorCode: "other" })
     expect(ownerBuildErrorDiagnostic({ name: "PrivateErrorName", code: "ZZ999" }))
       .toEqual({ errorName: "other", errorCode: "other" })
+
+    for (const message of OWNER_BUILD_DIAGNOSTIC_FENCE_MESSAGES) {
+      expect(ownerBuildErrorDiagnostic(new Error(message))).toEqual({ errorName: "Error", errorCode: message })
+    }
+    expect(ownerBuildErrorDiagnostic(new Error("task_graph_step_fenced:private-root-id")))
+      .toEqual({ errorName: "Error", errorCode: "other" })
+    expect(ownerBuildErrorDiagnostic({ name: "Error", code: "ZZ999", message: "task_graph_step_fenced" }))
+      .toEqual({ errorName: "Error", errorCode: "other" })
+    expect(ownerBuildErrorDiagnostic(new Error("private-root-id")))
+      .toEqual({ errorName: "Error", errorCode: "other" })
   })
 
   it("reports the exact accepted-input scope and distinguishes model selection from a failed watcher", async () => {
